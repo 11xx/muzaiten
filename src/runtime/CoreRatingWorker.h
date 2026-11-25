@@ -5,6 +5,8 @@
 
 #include <QThreadPool>
 
+#include <set>
+
 class CoreRatingWorker final : public QObject {
     Q_OBJECT
 public:
@@ -36,11 +38,13 @@ private:
     void retire(std::int64_t intent, std::string attempt, std::shared_ptr<Publication> proof);
     void cleanup(std::int64_t intent, std::string attempt, std::shared_ptr<Publication> proof);
     void recoverConflict(std::int64_t intent, std::string attempt, std::shared_ptr<Publication> proof);
+    void deferJournal(std::int64_t intent, const muzaiten::domain::CoreError &error);
     void failed(const muzaiten::domain::CoreError &error);
     void idle();
 
     muzaiten::domain::DomainCoordinator &owner;
     QThreadPool files;
     std::int64_t cursor = 0, retriedIntent = 0;
+    std::set<std::int64_t> deferredJournals;
     bool active = false, requested = false, closing = false, recovering = true, recoveryNeeded = true;
 };

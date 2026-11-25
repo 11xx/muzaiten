@@ -1773,8 +1773,48 @@ namespace {
 
 struct AuthorizedBindingTarget {
     std::string target;
+    std::vector<std::string> links;
+    std::vector<std::string> playsRecording;
     std::string release;
 };
+
+std::optional<std::vector<std::string>> decodeStringList(const musicdata::Value &value)
+{
+    const auto *items = musicdata::get<musicdata::Value::Array>(&value);
+    if (!items) return {};
+    std::vector<std::string> result;
+    result.reserve(items->size());
+    for (const auto &item : *items) {
+        const auto text = musicdata::asText(item);
+        if (text.empty()) return {};
+        result.emplace_back(text);
+    }
+    return result;
+}
+
+std::vector<std::string> decodeActRecordingGroup(musicdata::ByteView encoded)
+{
+    try {
+        const auto decoded = musicdata::decodeRecord(encoded);
+        const auto *basis = musicdata::get<musicdata::Value::Array>(&decoded);
+        if (!basis || basis->empty()) return {};
+        std::optional<musicdata::Value> unpacked;
+        if (const auto *fresh = musicdata::get<musicdata::Bytes>(&basis->front())) {
+            unpacked = musicdata::decodeRecord(*fresh);
+            basis = musicdata::get<musicdata::Value::Array>(&*unpacked);
+        }
+        if (!basis || basis->size() != 2) return {};
+        auto recordings = decodeStringList((*basis)[1]);
+        if (!recordings || recordings->empty()) return {};
+        for (const auto &id : *recordings) {
+            if (musicdata::prefix(id) != "recording") return {};
+        }
+        std::ranges::sort(*recordings);
+        return std::move(*recordings);
+    } catch (const musicdata::CodecError &) {
+        return {};
+    }
+}
 
 std::vector<AuthorizedBindingTarget> decodeIntentBindingTargets(musicdata::ByteView encoded)
 {
@@ -1788,8 +1828,11 @@ std::vector<AuthorizedBindingTarget> decodeIntentBindingTargets(musicdata::ByteV
             const auto *fields = musicdata::get<musicdata::Value::Array>(&entry);
             if (!fields || fields->size() != 4) return {};
             const auto target = musicdata::asText((*fields)[0]);
-            if (target.empty()) return {};
-            targets.push_back({std::string(target), std::string(musicdata::asText((*fields)[3]))});
+            auto links = decodeStringList((*fields)[1]);
+            auto plays = decodeStringList((*fields)[2]);
+            if (target.empty() || !links || !plays) return {};
+            targets.push_back({std::string(target), std::move(*links), std::move(*plays),
+                std::string(musicdata::asText((*fields)[3]))});
         }
     } catch (const musicdata::CodecError &) {
         return {};
@@ -1797,8 +1840,17 @@ std::vector<AuthorizedBindingTarget> decodeIntentBindingTargets(musicdata::ByteV
     return targets;
 }
 
-std::optional<CaptureReconcileTarget> resolvePriorCapture(const Database &db, std::string_view fileId,
-    std::string_view intentEvidence)
+bool trackPlaysRecording(const Database &db, std::string_view trackId, std::string_view recordingId)
+{
+    return Query(db, R"(SELECT 1 FROM identity t
+        JOIN track tr ON tr.track_rid=t.rid
+        JOIN link_key k ON k.from_rid=t.rid
+        WHERE t.public_id=?1 AND k.relation='plays-recording' AND k.to_term=?2 AND k.state=3
+        LIMIT 1)", trackId, recordingId).next();
+}
+
+std::optional<CaptureReconcileTarget> resolvePriorCapture(const Database &db, RowId fileRid, std::string_view fileId,
+    std::string_view intentEvidence, std::span<const AuthorizedBindingTarget> intentTargets)
 {
     Query primary(db, R"(SELECT e.rid,e.origin_rid,s.public_id,r.body
         FROM identity i JOIN evidence e ON e.rid=i.rid
@@ -1834,6 +1886,38 @@ std::optional<CaptureReconcileTarget> resolvePriorCapture(const Database &db, st
             else if (kind == "work" && !target.work) target.work.emplace(subject);
         }
     }
+    if (!target.track) {
+        // Position metadata may be removed while the scanner retains its held track slot.
+        // Recover the retained track from the durable authorization or verified held capture.
+        std::optional<std::string> authorizedTrack;
+        bool multipleAuthorized = false;
+        for (const auto &binding : intentTargets) {
+            if (musicdata::prefix(binding.target) != "track") continue;
+            if (!trackPlaysRecording(db, binding.target, target.recording)) continue;
+            if (authorizedTrack && *authorizedTrack != binding.target) {
+                multipleAuthorized = true;
+                break;
+            }
+            authorizedTrack = binding.target;
+        }
+        if (authorizedTrack && !multipleAuthorized) {
+            target.track = std::move(*authorizedTrack);
+        } else {
+            Query heldTrack(db, R"(SELECT c.track FROM ops_file_capture c
+                WHERE c.file_rid=?1 AND c.recording=?2 AND c.track IS NOT NULL)", fileRid, target.recording);
+            if (heldTrack.next()) {
+                const auto candidate = heldTrack.text(0);
+                const bool anchored = Query(db, R"(SELECT 1 FROM ops_file_slot_assertion o
+                        JOIN identity t ON t.rid=o.track_rid
+                        WHERE o.file_rid=?1 AND t.public_id=?2
+                    UNION ALL SELECT 1 FROM link_key k
+                        WHERE k.from_rid=?1 AND k.relation='file-of' AND k.to_term=?2 AND k.state=3
+                    LIMIT 1)", fileRid, candidate).next();
+                if (anchored && trackPlaysRecording(db, candidate, target.recording))
+                    target.track.emplace(candidate);
+            }
+        }
+    }
     if (target.track && !target.release) {
         Query owner(db, R"(SELECT r.public_id FROM identity t JOIN track tr ON tr.track_rid=t.rid
             JOIN identity r ON r.rid=tr.release_rid WHERE t.public_id=?1)", *target.track);
@@ -1842,33 +1926,70 @@ std::optional<CaptureReconcileTarget> resolvePriorCapture(const Database &db, st
     return target;
 }
 
-bool intentTargetsAccepted(const Database &db, RowId fileRid, std::span<const AuthorizedBindingTarget> targets)
+bool intentTargetsAccepted(const Database &db, RowId fileRid, std::span<const AuthorizedBindingTarget> targets,
+    std::span<const std::string> authorizedRecordings, std::span<const std::string> liveRecordings)
 {
-    if (targets.empty()) return false;
+    if (targets.empty() || authorizedRecordings.empty() || liveRecordings.empty()) return false;
+    const auto inRecordingGroup = [&](std::string_view recording) {
+        return std::ranges::binary_search(authorizedRecordings, recording)
+            && std::ranges::binary_search(liveRecordings, recording);
+    };
+    GraphBudget budget;
     for (const auto &binding : targets) {
         if (!Query(db, R"(SELECT 1 FROM link_key
                 WHERE from_rid=?1 AND relation='file-of' AND to_term=?2 AND state=3)",
                 fileRid, binding.target).next())
             return false;
-        if (musicdata::prefix(binding.target) != "track") continue;
+        const auto kind = musicdata::prefix(binding.target);
+        if (kind == "recording") {
+            if (!inRecordingGroup(binding.target)) return false;
+            continue;
+        }
+        if (kind != "track") return false;
         if (!binding.release.empty() && !Query(db, R"(SELECT 1 FROM identity t
                 JOIN track tr ON tr.track_rid=t.rid JOIN identity r ON r.rid=tr.release_rid
                 WHERE t.public_id=?1 AND r.public_id=?2)", binding.target, binding.release).next())
             return false;
-        Query plays(db, R"(SELECT COALESCE(sum(CASE WHEN k.state=3 THEN 1 ELSE 0 END),0),
-                COALESCE(sum(CASE WHEN k.state=4 THEN 1 ELSE 0 END),0)
-            FROM identity t JOIN link_key k ON k.from_rid=t.rid
-            WHERE t.public_id=?1 AND k.relation='plays-recording' AND k.state IN (3,4))", binding.target);
-        if (!plays.next() || plays.integer(0) == 0 || plays.integer(1) != 0)
-            return false;
+        if (binding.playsRecording.empty()) return false;
+        const auto trackGroup = readCanonical(db, AliasRelation::SameAs, binding.target, GraphTrust{}, budget);
+        for (const auto &playRevision : binding.playsRecording) {
+            Query witnessed(db, R"(SELECT src.public_id,k.to_term,k.state,l.state,
+                    EXISTS(SELECT 1 FROM link_head h WHERE h.k=k.k AND h.rid=l.rid)
+                FROM identity rev
+                JOIN link l ON l.rid=rev.rid
+                JOIN link_key k ON k.k=l.k
+                JOIN identity src ON src.rid=k.from_rid
+                WHERE rev.public_id=?1 AND k.relation='plays-recording')", playRevision);
+            if (!witnessed.next()
+                || witnessed.integer(2) != static_cast<RowId>(musicdata::LinkState::Accepted)
+                || witnessed.text(3) != "accepted"
+                || witnessed.integer(4) == 0
+                || !std::ranges::binary_search(trackGroup.members, witnessed.text(0))
+                || !inRecordingGroup(witnessed.text(1)))
+                return false;
+        }
+        bool hasAcceptedPlay = false;
+        for (const auto &trackMember : trackGroup.members) {
+            Query plays(db, R"(SELECT k.to_term,k.state
+                FROM identity t JOIN link_key k ON k.from_rid=t.rid
+                WHERE t.public_id=?1 AND k.relation='plays-recording' AND k.state IN (3,4))", trackMember);
+            while (plays.next()) {
+                if (plays.integer(1) != static_cast<RowId>(musicdata::LinkState::Accepted)
+                    || !inRecordingGroup(plays.text(0)))
+                    return false;
+                hasAcceptedPlay = true;
+            }
+        }
+        if (!hasAcceptedPlay) return false;
     }
     return true;
 }
 
 bool intentLineageCurrent(const Database &db, RowId fileRid, std::span<const AuthorizedBindingTarget> targets,
+    std::span<const std::string> authorizedRecordings, std::span<const std::string> liveRecordings,
     std::string_view currentEvidence, const std::optional<std::string> &currentWhole)
 {
-    if (!intentTargetsAccepted(db, fileRid, targets)) return false;
+    if (!intentTargetsAccepted(db, fileRid, targets, authorizedRecordings, liveRecordings)) return false;
     for (const auto &binding : targets) {
         if (Query(db, R"(SELECT 1 FROM ops_binding_source s
                 JOIN link_key k ON k.from_rid=s.file_rid AND k.relation='file-of' AND k.to_term=s.target
@@ -1934,8 +2055,9 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
             fail(CoreErrorCode::WrongOwner, "Rating completion requires the local owner");
         Transaction tx(db->sql);
         Query held(db->sql, R"(SELECT i.disposition,i.attempt,p.attempt,p.settled,i.file_rid,i.version,i.evidence,
-                i.native,p.manifest,i.binding
-            FROM ops_rating_intent i LEFT JOIN ops_rating_publication p ON p.intent=i.intent
+                i.native,p.manifest,i.binding,a.recording,a.basis
+            FROM ops_rating_intent i JOIN ops_rating_act a ON a.edit=i.edit
+            LEFT JOIN ops_rating_publication p ON p.intent=i.intent
             WHERE i.intent=?1)", intent);
         if (!held.next() || (journal ? held.text(2) != attempt : held.text(1) != attempt || !held.null(2)))
             fail(CoreErrorCode::StaleRevision, "Rating attempt changed before completion");
@@ -2006,6 +2128,14 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
             const auto rawBinding = held.bytes(9);
             const musicdata::Bytes intentBindingBytes(rawBinding.begin(), rawBinding.end());
             const auto intentTargets = decodeIntentBindingTargets(intentBindingBytes);
+            const std::string actRecording(held.text(10));
+            const auto authorizedRecordings = decodeActRecordingGroup(held.bytes(11));
+            const bool validActGroup = !authorizedRecordings.empty()
+                && std::ranges::binary_search(authorizedRecordings, actRecording);
+            GraphBudget groupBudget;
+            const auto liveRecordings = validActGroup
+                ? readCanonical(db->sql, AliasRelation::SameAs, actRecording, GraphTrust{}, groupBudget).members
+                : std::vector<std::string>{};
             const auto packed = encodeRatingWitness(published->witness);
             write(db->sql, "UPDATE ops_rating_intent SET delivered_native=?2 WHERE intent=?1", intent, musicdata::ByteView(packed));
             const std::string beforeHex = proof ? proof->beforeHash.toHex().toStdString() : std::string{};
@@ -2047,7 +2177,7 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
                             WHERE file_rid=?1 AND capture_evidence=?2 AND digest=?3 LIMIT 1)",
                             fileRid, intentEvidence, beforeHex).next();
                     const auto priorCapture = !intentEvidence.empty()
-                        ? resolvePriorCapture(db->sql, fileId, intentEvidence)
+                        ? resolvePriorCapture(db->sql, fileRid, fileId, intentEvidence, intentTargets)
                         : std::nullopt;
                     const bool hasAuthorizedCapture = intentEvidence.empty() || priorCapture.has_value();
 
@@ -2087,7 +2217,7 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
                         && hasAuthorizedCapture && capMatchesPrior
                         && scannerCapturedSameObject && capVersion == placementVersion
                         && capWitness == published->witness
-                        && intentTargetsAccepted(db->sql, fileRid, intentTargets);
+                        && intentTargetsAccepted(db->sql, fileRid, intentTargets, authorizedRecordings, liveRecordings);
                     const bool canAdmitNow = hasAuthorizedCapture
                         && (proof.has_value()
                             || (!hasCap && placementPresent && placementVersion == intentVersion && !placementPending)
@@ -2122,7 +2252,8 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
                         }
                         const auto finalWhole = published->content
                             ? std::optional(published->content->whole().sha256) : capWhole;
-                        if (intentLineageCurrent(db->sql, fileRid, intentTargets, capEvidence, finalWhole))
+                        if (intentLineageCurrent(db->sql, fileRid, intentTargets, authorizedRecordings, liveRecordings,
+                                capEvidence, finalWhole))
                             captureCurrent = true;
                     } else if (canAdmitNow) {
                         std::optional<FilePlacementHandle> handle;
@@ -2155,7 +2286,8 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
                             const auto finalWhole = published->content
                                 ? std::optional(published->content->whole().sha256)
                                 : (hasCap && capWitness && *capWitness == published->witness ? capWhole : std::nullopt);
-                            if (intentLineageCurrent(db->sql, fileRid, intentTargets, admitted.evidence, finalWhole)) {
+                            if (intentLineageCurrent(db->sql, fileRid, intentTargets, authorizedRecordings, liveRecordings,
+                                    admitted.evidence, finalWhole)) {
                                 if (priorCapture) {
                                     if (const auto refreshed = refreshReconciledIntentBinding(db->sql, fileRid, fileId,
                                             intentBindingBytes, *priorCapture, captureChange.invalidation)) {

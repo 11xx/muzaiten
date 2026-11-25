@@ -143,6 +143,7 @@ void CoreRatingWorker::wake()
     active = true;
     cursor = 0;
     retriedIntent = 0;
+    deferredJournals.clear();
     recovering = std::exchange(recoveryNeeded, false);
     next();
 }
@@ -164,6 +165,7 @@ void CoreRatingWorker::next()
         if (item->journal) {
             auto &journal = *item->journal;
             cursor = journal.intent;
+            if (deferredJournals.contains(journal.intent)) return next();
             auto proof = Publication::restore(journal.manifest);
             if (!proof) {
                 emit notice(proof.error(), 10000);
@@ -223,7 +225,13 @@ void CoreRatingWorker::prepare(std::int64_t intent, std::string attempt)
                     onFileLane([proof] {
                         proof->cleanup(Publication::State::Unchanged);
                         return true;
-                    }, [this, error = result.error()](bool) { failed(error); });
+                    }, [this, error = result.error()](bool) {
+                        if (error.code == CoreErrorCode::StaleRevision) {
+                            emit notice(QString::fromStdString(error.detail), 10000);
+                            return next();
+                        }
+                        failed(error);
+                    });
                 });
             if (!saved) {
                 onFileLane([proof] {
@@ -287,6 +295,8 @@ void CoreRatingWorker::complete(std::int64_t intent, std::string attempt, State 
                     emit notice(QStringLiteral("File changed during rating publication; preserved copy kept at %1")
                         .arg(QFile::decodeName(QByteArray::fromStdString(preserved))), 10000);
                 }
+                if (saved.error().code == CoreErrorCode::StaleRevision)
+                    return deferJournal(intent, saved.error());
                 return failed(saved.error());
             }
             if (retriedIntent == intent) retriedIntent = 0;
@@ -308,11 +318,16 @@ void CoreRatingWorker::retire(std::int64_t intent, std::string attempt, std::sha
 {
     onFileLane([proof] { return proof->retireOriginal(); }, [this, intent, attempt = std::move(attempt)](bool removed) {
         if (!removed) {
+            recoveryNeeded = true;
             emit notice(QStringLiteral("The rating was written, but its recovery original needs attention"), 10000);
             return next();
         }
-        const auto done = owner.finishRatingRetirement(this, intent, attempt, [this](CoreResult<void> result) {
-            if (!result) return failed(result.error());
+        const auto done = owner.finishRatingRetirement(this, intent, attempt, [this, intent](CoreResult<void> result) {
+            if (!result) {
+                if (result.error().code == CoreErrorCode::StaleRevision)
+                    return deferJournal(intent, result.error());
+                return failed(result.error());
+            }
             emit changed();
             next();
         });
@@ -325,11 +340,16 @@ void CoreRatingWorker::cleanup(std::int64_t intent, std::string attempt, std::sh
     onFileLane([proof] { return proof->cleanup(Publication::State::Unchanged); },
         [this, intent, attempt = std::move(attempt)](bool removed) {
             if (!removed) {
+                recoveryNeeded = true;
                 emit notice(QStringLiteral("Rating recovery staging needs attention"), 10000);
                 return next();
             }
-            const auto done = owner.finishRatingCleanup(this, intent, attempt, [this](CoreResult<void> result) {
-                if (!result) return failed(result.error());
+            const auto done = owner.finishRatingCleanup(this, intent, attempt, [this, intent](CoreResult<void> result) {
+                if (!result) {
+                    if (result.error().code == CoreErrorCode::StaleRevision)
+                        return deferJournal(intent, result.error());
+                    return failed(result.error());
+                }
                 emit changed();
                 next();
             });
@@ -345,21 +365,36 @@ void CoreRatingWorker::recoverConflict(std::int64_t intent, std::string attempt,
         return std::pair{std::string{}, proof->cleanup(Publication::State::Conflict)};
     }, [this, intent, attempt = std::move(attempt)](std::pair<std::string, bool> result) {
         if (!result.first.empty()) {
+            recoveryNeeded = true;
             emit notice(QStringLiteral("File changed during rating publication; preserved copy kept at %1")
                 .arg(QFile::decodeName(QByteArray::fromStdString(result.first))), 10000);
             return next();
         }
         if (!result.second) {
+            recoveryNeeded = true;
             emit notice(QStringLiteral("Rating recovery staging needs attention"), 10000);
             return next();
         }
-        const auto done = owner.finishRatingCleanup(this, intent, attempt, [this](CoreResult<void> finished) {
-            if (!finished) return failed(finished.error());
+        const auto done = owner.finishRatingCleanup(this, intent, attempt, [this, intent](CoreResult<void> finished) {
+            if (!finished) {
+                if (finished.error().code == CoreErrorCode::StaleRevision)
+                    return deferJournal(intent, finished.error());
+                return failed(finished.error());
+            }
             emit changed();
             next();
         });
         if (!done) failed(done.error());
     });
+}
+
+void CoreRatingWorker::deferJournal(std::int64_t intent, const CoreError &error)
+{
+    retriedIntent = 0;
+    deferredJournals.insert(intent);
+    recoveryNeeded = true;
+    emit notice(QString::fromStdString(error.detail), 10000);
+    next();
 }
 
 void CoreRatingWorker::failed(const CoreError &error)

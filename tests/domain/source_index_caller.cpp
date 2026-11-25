@@ -4469,6 +4469,296 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
             }
         }
 
+        // Same-millisecond independent file-of retraction followed by a replacement scanner capture
+        // must never be reattached by recovery; exact scanner retraction revision ownership is required.
+        {
+            const auto relPath = std::string("sub/same-ms-independent-retract.flac");
+            const auto targetPath = subDir.filePath(u"same-ms-independent-retract.flac"_s);
+            media(subDir, u"same-ms-independent-retract.flac"_s);
+            retag(targetPath, "Same Millisecond Retraction Track", "1", {});
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.scan(mediaRoot);
+                runtime.stop();
+            }
+            const auto original = readPlainCapture(mediaRoot, relPath);
+            require(original.track.has_value(), "Expected positioned capture for same-millisecond retraction test");
+            std::int64_t intentId = 0;
+            std::string attemptId;
+            std::string backupPath;
+            const std::int64_t targetAt = QDateTime::currentMSecsSinceEpoch() + 600000;
+            {
+                auto writer = open(path, d::DomainOpen::ExistingPair);
+                const auto install = take(take(d::CoreStore::open(corePath)).installation());
+                const auto outcome = take(submit<d::CoreCommandOutcome>(*writer, ratingCommand(corePath, targetPath, id("edit"), 87)));
+                intentId = outcome.ratingTargets.front().id;
+                attemptId = id("edit");
+                take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attemptId,
+                    d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
+                auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot);
+                require(stage.has_value(), "Could not prepare same-millisecond retraction fixture");
+                auto pub = scanner::RatingFilePublication::prepare(*stage);
+                require(pub.has_value(), "Could not prepare same-millisecond retraction publication");
+                backupPath = pub->originalBackupPath();
+                take(await<d::CoreResult<void>>([&](auto reply) {
+                    take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                }));
+                require(pub->publish() == scanner::RatingFilePublication::State::Published,
+                    "Could not publish same-millisecond retraction fixture");
+                const auto heads = take(take(d::CoreStore::open(corePath)).linkHeads(
+                    {original.file, "file-of", d::EntityTarget{original.recording}}));
+                require(heads.heads.ids.size() == 1, "Expected single accepted file-of head");
+                m::Value::Array parents;
+                parents.push_back(text(heads.heads.ids.front()));
+                write(*writer, id("edit"), {record(m::RecordKind::Link, id("link"), {
+                    {"origin", text(install.writerOrigin)}, {"from", text(original.file)},
+                    {"relation", text("file-of")}, {"to", text(original.recording)},
+                    {"state", text("retracted")}, {"at", number(static_cast<std::uint64_t>(targetAt))},
+                    {"supersedes", {std::move(parents)}}})});
+                const auto retractedState = coreSql(profile, generation,
+                    "SELECT k.state FROM link_key k JOIN identity i ON i.rid=k.from_rid "
+                    "WHERE i.public_id=?1 AND k.relation='file-of' AND k.to_term=?2",
+                    {original.file, original.recording});
+                require(retractedState.size() == 1 && retractedState[0][0] == std::string("0"),
+                    "Independent same-millisecond retraction did not deactivate file-of head");
+            }
+            // Pin prior observed_at to targetAt - 1 so the replacement capture commits at exact timestamp targetAt.
+            {
+                const auto dbPath = QDir(profile.profile().data).filePath(
+                    u"generations/"_s + QString::fromStdString(generation.text()) + u"/core.sqlite"_s);
+                sqlite3 *raw = nullptr;
+                require(sqlite3_open_v2(QFile::encodeName(dbPath).constData(), &raw, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK,
+                    "Cannot open Core SQLite to align replacement capture timestamp");
+                const auto closeDb = qScopeGuard([&] { sqlite3_close(raw); });
+                sqlite3_stmt *stmt = nullptr;
+                require(sqlite3_prepare_v2(raw,
+                    "UPDATE ops_file_capture SET observed_at=?1 WHERE file_rid=(SELECT rid FROM identity WHERE public_id=?2)",
+                    -1, &stmt, nullptr) == SQLITE_OK, sqlite3_errmsg(raw));
+                const auto finalize = qScopeGuard([&] { sqlite3_finalize(stmt); });
+                require(sqlite3_bind_int64(stmt, 1, targetAt - 1) == SQLITE_OK
+                    && sqlite3_bind_text(stmt, 2, original.file.data(), static_cast<int>(original.file.size()), SQLITE_TRANSIENT) == SQLITE_OK
+                    && sqlite3_step(stmt) == SQLITE_DONE
+                    && sqlite3_changes(raw) == 1, "Failed to pin prior observed_at for same-millisecond test");
+            }
+            {
+                auto writer = open(path, d::DomainOpen::ExistingPair);
+                const auto saved = area + u"/saved-same-ms.flac"_s;
+                const auto stranger = media(QDir(area), u"stranger-same-ms.flac"_s);
+                retag(stranger, "Same Millisecond Stranger", "8", {});
+                require(QFile::rename(targetPath, saved) && QFile::rename(stranger, targetPath),
+                    "Could not swap stranger for same-millisecond test");
+                runScannerCapture(*writer, targetPath, relPath, false);
+                const auto after = coreSql(profile, generation,
+                    "SELECT c.observed_at, c.recording FROM ops_file_capture c JOIN identity i ON i.rid=c.file_rid WHERE i.public_id=?1",
+                    {original.file});
+                require(after.size() == 1 && after[0][0] == std::to_string(targetAt) && after[0][1] != original.recording,
+                    "Replacement scanner capture did not share the exact millisecond timestamp with independent retraction");
+                require(QFile::rename(targetPath, stranger) && QFile::rename(saved, targetPath),
+                    "Could not restore published output for same-millisecond test");
+            }
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+                waitRatingIdle(runtime);
+                const auto rows = coreSql(profile, generation,
+                    "SELECT i.disposition, p.settled FROM ops_rating_intent i "
+                    "LEFT JOIN ops_rating_publication p ON p.intent=i.intent WHERE i.intent=?1",
+                    {std::to_string(intentId)});
+                require(rows.size() == 1 && rows[0][0] == std::string("0") && rows[0][1] == std::string("0"),
+                    "Recovery settled Published across a same-millisecond independent file-of retraction");
+                const auto origState = coreSql(profile, generation,
+                    "SELECT k.state FROM link_key k JOIN identity i ON i.rid=k.from_rid "
+                    "WHERE i.public_id=?1 AND k.relation='file-of' AND k.to_term=?2",
+                    {original.file, original.recording});
+                require(origState.size() == 1 && origState[0][0] == std::string("0"),
+                    "Recovery reversed a same-millisecond independent file-of retraction");
+                require(QFileInfo::exists(QFile::decodeName(backupPath.c_str())),
+                    "Refused same-millisecond recovery retired side/original");
+                runtime.stop();
+            }
+            if (!backupPath.empty()) unlink(backupPath.c_str());
+            for (const auto &side : subDir.entryList({u".muzaiten-rating-edit_*"_s}, QDir::Dirs | QDir::Hidden))
+                QDir(subDir.filePath(side)).removeRecursively();
+            {
+                auto writer = open(path, d::DomainOpen::ExistingPair);
+                take(await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
+                    take(writer->settleRatingPublication(&*writer, intentId, attemptId,
+                        d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), true));
+                }));
+                take(await<d::CoreResult<void>>([&](auto reply) {
+                    take(writer->finishRatingCleanup(&*writer, intentId, attemptId, std::move(reply)));
+                }));
+            }
+        }
+
+        // Retargeting a positioned track's plays-recording link to an unrelated recording before settlement
+        // must refuse Published and preserve both the independent edit and side/original.
+        {
+            const auto relPath = std::string("sub/retarget-play-a.flac");
+            const auto otherRelPath = std::string("sub/retarget-play-b.flac");
+            const auto targetPath = subDir.filePath(u"retarget-play-a.flac"_s);
+            const auto otherPath = subDir.filePath(u"retarget-play-b.flac"_s);
+            media(subDir, u"retarget-play-a.flac"_s);
+            retag(targetPath, "Retarget Play Original", "1", {});
+            media(subDir, u"retarget-play-b.flac"_s);
+            retag(otherPath, "Retarget Play Unrelated B", "2", {});
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.scan(mediaRoot);
+                runtime.stop();
+            }
+            const auto original = readPlainCapture(mediaRoot, relPath);
+            const auto other = readPlainCapture(mediaRoot, otherRelPath);
+            require(original.track.has_value() && other.recording != original.recording,
+                "Expected distinct positioned track and unrelated recording B for retarget test");
+            std::int64_t intentId = 0;
+            std::string attemptId;
+            std::string backupPath;
+            {
+                auto writer = open(path, d::DomainOpen::ExistingPair);
+                const auto install = take(take(d::CoreStore::open(corePath)).installation());
+                const auto outcome = take(submit<d::CoreCommandOutcome>(*writer, ratingCommand(corePath, targetPath, id("edit"), 87)));
+                intentId = outcome.ratingTargets.front().id;
+                attemptId = id("edit");
+                take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attemptId,
+                    d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
+                auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot);
+                require(stage.has_value(), "Could not prepare plays-recording retarget fixture");
+                auto pub = scanner::RatingFilePublication::prepare(*stage);
+                require(pub.has_value(), "Could not prepare plays-recording retarget publication");
+                backupPath = pub->originalBackupPath();
+                take(await<d::CoreResult<void>>([&](auto reply) {
+                    take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                }));
+                require(pub->publish() == scanner::RatingFilePublication::State::Published,
+                    "Could not publish plays-recording retarget fixture");
+                const auto playHeads = take(take(d::CoreStore::open(corePath)).linkHeads(
+                    {*original.track, "plays-recording", d::EntityTarget{original.recording}}));
+                require(playHeads.heads.ids.size() == 1, "Expected single accepted plays-recording head");
+                write(*writer, id("edit"), {
+                    link(id("link"), install.writerOrigin, *original.track, "plays-recording",
+                        original.recording, "retracted", playHeads.heads.ids.front()),
+                    link(id("link"), install.writerOrigin, *original.track, "plays-recording",
+                        other.recording, "accepted")});
+            }
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+                waitRatingIdle(runtime);
+                const auto rows = coreSql(profile, generation,
+                    "SELECT i.disposition, p.settled FROM ops_rating_intent i "
+                    "LEFT JOIN ops_rating_publication p ON p.intent=i.intent WHERE i.intent=?1",
+                    {std::to_string(intentId)});
+                require(rows.size() == 1 && rows[0][0] == std::string("0") && rows[0][1] == std::string("0"),
+                    "Settlement acknowledged Published despite retargeted plays-recording link");
+                const auto edges = coreSql(profile, generation,
+                    "SELECT k.to_term, k.state FROM link_key k JOIN identity t ON t.rid=k.from_rid "
+                    "WHERE t.public_id=?1 AND k.relation='plays-recording' ORDER BY k.state",
+                    {*original.track});
+                require(edges.size() == 2 && edges[0][0] == original.recording && edges[0][1] == std::string("0")
+                    && edges[1][0] == other.recording && edges[1][1] == std::string("3"),
+                    "Settlement altered independent plays-recording retarget edit");
+                require(QFileInfo::exists(QFile::decodeName(backupPath.c_str())),
+                    "Refused retarget settlement retired side/original");
+                runtime.stop();
+            }
+            if (!backupPath.empty()) unlink(backupPath.c_str());
+            for (const auto &side : subDir.entryList({u".muzaiten-rating-edit_*"_s}, QDir::Dirs | QDir::Hidden))
+                QDir(subDir.filePath(side)).removeRecursively();
+            {
+                auto writer = open(path, d::DomainOpen::ExistingPair);
+                take(await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
+                    take(writer->settleRatingPublication(&*writer, intentId, attemptId,
+                        d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), true));
+                }));
+                take(await<d::CoreResult<void>>([&](auto reply) {
+                    take(writer->finishRatingCleanup(&*writer, intentId, attemptId, std::move(reply)));
+                }));
+            }
+        }
+
+        // Ordinary rating on a scanner-retained track after removing DISCNUMBER must settle Published,
+        // retire side/original, keep playback Original, and support subsequent ratings.
+        {
+            const auto relPath = std::string("sub/retained-disc-loss.flac");
+            const auto targetPath = subDir.filePath(u"retained-disc-loss.flac"_s);
+            media(subDir, u"retained-disc-loss.flac"_s);
+            retag(targetPath, "Retained Track Disc Loss", "1", {});
+            {
+                TagLib::FileRef ref(QFile::encodeName(targetPath).constData(), false);
+                require(!ref.isNull(), "Could not open retained-track fixture for initial rating tag");
+                auto props = ref.file()->properties();
+                props.replace("RATING", TagLib::StringList("85"));
+                props.replace("FMPS_RATING", TagLib::StringList("0.85"));
+                require(ref.file()->setProperties(props).isEmpty() && ref.file()->save(),
+                    "Could not write initial rating on retained-track fixture");
+            }
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.scan(mediaRoot);
+                runtime.stop();
+            }
+            const auto initial = capture(corePath, mediaRoot, relPath);
+            require(initial.capture.track.has_value() && !initial.edition.empty(),
+                "Retained-track fixture lacked initial positioned track");
+            {
+                TagLib::FileRef ref(QFile::encodeName(targetPath).constData(), false);
+                require(!ref.isNull(), "Could not open retained-track fixture to strip DISCNUMBER");
+                auto props = ref.file()->properties();
+                props.erase("DISCNUMBER");
+                require(ref.file()->setProperties(props).isEmpty() && ref.file()->save(),
+                    "Could not remove DISCNUMBER from retained-track fixture");
+            }
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.scan(mediaRoot, true);
+                const auto afterLoss = capture(corePath, mediaRoot, relPath);
+                require(afterLoss.capture.recording == initial.capture.recording
+                    && afterLoss.capture.track == initial.capture.track
+                    && afterLoss.capture.evidence != initial.capture.evidence,
+                    "Forced scan after DISCNUMBER removal did not retain track while advancing evidence");
+                const rt::SourceWindow retainedWindow{rt::SourceOccurrence{"retained-disc-loss",
+                    initial.capture.recording, rt::OccurrenceSource{initial.placement.handle.file, {},
+                    initial.capture.track}, initial.edition}};
+
+                const auto [edit1, state1] = rateThroughRuntime(runtime, corePath, targetPath, 87);
+                require(state1 == d::RatingIntentState::Published,
+                    "Ordinary rating after DISCNUMBER removal did not settle Published");
+                const auto row1 = coreSql(profile, generation,
+                    "SELECT i.disposition, p.settled FROM ops_rating_intent i "
+                    "LEFT JOIN ops_rating_publication p ON p.intent=i.intent WHERE i.edit=?1", {edit1});
+                require(row1.size() == 1 && row1[0][0] == std::string("12") && row1[0][1] == std::string("1"),
+                    "Ordinary rating after DISCNUMBER removal did not record Published (12, 1)");
+                require(subDir.entryList({u".muzaiten-rating-edit_*"_s}, QDir::Dirs | QDir::Hidden).isEmpty(),
+                    "Ordinary rating after DISCNUMBER removal did not retire side/original");
+                {
+                    TagLib::FileRef ref(QFile::encodeName(targetPath).constData(), false);
+                    require(!ref.isNull() && ref.file()->properties().value("RATING") == TagLib::StringList("87"),
+                        "Ordinary rating after DISCNUMBER removal did not write RATING=87");
+                }
+                const auto afterRate1 = capture(corePath, mediaRoot, relPath);
+                require(afterRate1.capture.recording == initial.capture.recording
+                    && afterRate1.capture.track == initial.capture.track,
+                    "Ordinary rating after DISCNUMBER removal lost retained recording or track");
+                expect(lookup(runtime.caller, retainedWindow, {}, {}).decisions, 0, rt::SourceReason::Original,
+                    initial.placement.handle.file);
+
+                const auto [edit2, state2] = rateThroughRuntime(runtime, corePath, targetPath, 90);
+                require(state2 == d::RatingIntentState::Published,
+                    "Subsequent rating after DISCNUMBER removal did not settle Published");
+                const auto act2 = coreSql(profile, generation,
+                    "SELECT recording FROM ops_rating_act WHERE edit=?1", {edit2});
+                require(act2.size() == 1 && act2[0][0] == initial.capture.recording,
+                    "Subsequent rating after DISCNUMBER removal drifted from original recording");
+                {
+                    TagLib::FileRef ref(QFile::encodeName(targetPath).constData(), false);
+                    require(!ref.isNull() && ref.file()->properties().value("RATING") == TagLib::StringList("90"),
+                        "Subsequent rating after DISCNUMBER removal did not write RATING=90");
+                }
+                runtime.stop();
+            }
+        }
+
         // Temporarily unavailable scan root returning between publication and settlement must not settle
         // Published or retire side/original until an available scan clears ops_file_root_unavailable.
         {
@@ -4561,6 +4851,170 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 require(nextAct.size() == 1 && nextAct[0][0] == original.capture.recording,
                     "Subsequent rating after available root recovery targeted a different recording");
                 runtime.stop();
+            }
+        }
+
+        // Cross-root progress: a deferred journal on root A (whether from an unavailable root or an
+        // independent retraction) must not starve native rating work on an independent available root B.
+        {
+            const auto rootA = area + u"/cross-root-a"_s;
+            const auto awayA = area + u"/cross-root-a-away"_s;
+            const auto rootB = area + u"/cross-root-b"_s;
+            require(QDir().mkpath(rootA) && QDir().mkpath(rootB), "Missing cross-root fixture directories");
+            const auto fileA = media(QDir(rootA), u"a.flac"_s);
+            const auto fileB = media(QDir(rootB), u"b.flac"_s);
+            retag(fileA, "Cross Root Track A", "1", {});
+            retag(fileB, "Cross Root Track B", "2", {});
+            for (const auto &target : {fileA, fileB}) {
+                TagLib::FileRef ref(QFile::encodeName(target).constData(), false);
+                require(!ref.isNull(), "Could not open cross-root fixture for initial rating");
+                auto props = ref.file()->properties();
+                props.replace("RATING", TagLib::StringList("85"));
+                props.replace("FMPS_RATING", TagLib::StringList("0.85"));
+                require(ref.file()->setProperties(props).isEmpty() && ref.file()->save(),
+                    "Could not write initial rating on cross-root fixture");
+            }
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.scan(rootA);
+                runtime.scan(rootB);
+                runtime.stop();
+            }
+            const auto capA = capture(corePath, rootA, "a.flac");
+            std::int64_t intentA = 0;
+            std::string backupA;
+            {
+                auto writer = open(path, d::DomainOpen::ExistingPair);
+                const auto outcome = take(submit<d::CoreCommandOutcome>(*writer,
+                    ratingCommand(corePath, fileA, id("edit"), 87)));
+                intentA = outcome.ratingTargets.front().id;
+                const auto attemptA = id("edit");
+                take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attemptA,
+                    d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentA, {}}, {}}));
+                auto stage = scanner::prepareCoreRatingMirror(corePath, intentA, attemptA, stageRoot);
+                require(stage.has_value(), "Could not prepare cross-root A mirror");
+                auto pub = scanner::RatingFilePublication::prepare(*stage);
+                require(pub.has_value(), "Could not prepare cross-root A publication");
+                backupA = pub->originalBackupPath();
+                take(await<d::CoreResult<void>>([&](auto reply) {
+                    take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                }));
+                require(pub->publish() == scanner::RatingFilePublication::State::Published,
+                    "Could not publish cross-root A fixture");
+                require(QDir().rename(rootA, awayA), "Could not move cross-root A away");
+                const auto scan = take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{id("edit"),
+                    d::BeginFileScan{rootA.toStdString()}, {}}));
+                take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{id("edit"),
+                    d::FinishFileScan{*scan.fileScan, false, ScanRootAvailability::Unavailable, {}}, {}}));
+                require(QDir().rename(awayA, rootA), "Could not restore cross-root A directory");
+            }
+            {
+                ScanRuntime runtime(profile, generation);
+                const auto [editB, stateB] = rateThroughRuntime(runtime, corePath, fileB, 91);
+                require(stateB == d::RatingIntentState::Published,
+                    "Unavailable root A starved native rating on independent available root B");
+                const auto rowB = coreSql(profile, generation,
+                    "SELECT i.disposition, p.settled FROM ops_rating_intent i "
+                    "LEFT JOIN ops_rating_publication p ON p.intent=i.intent WHERE i.edit=?1", {editB});
+                require(rowB.size() == 1 && rowB[0][0] == std::string("12") && rowB[0][1] == std::string("1"),
+                    "Root B rating did not settle Published (12, 1) while root A was unavailable");
+                require(QDir(rootB).entryList({u".muzaiten-rating-edit_*"_s}, QDir::Dirs | QDir::Hidden).isEmpty(),
+                    "Root B rating did not retire its side directory");
+                {
+                    TagLib::FileRef ref(QFile::encodeName(fileB).constData(), false);
+                    require(!ref.isNull() && ref.file()->properties().value("RATING") == TagLib::StringList("91"),
+                        "Root B physical tag did not update to 91 while root A was unavailable");
+                }
+                const auto rowAWhileUnavailable = coreSql(profile, generation,
+                    "SELECT i.disposition, p.settled FROM ops_rating_intent i "
+                    "LEFT JOIN ops_rating_publication p ON p.intent=i.intent WHERE i.intent=?1",
+                    {std::to_string(intentA)});
+                require(rowAWhileUnavailable.size() == 1 && rowAWhileUnavailable[0][0] == std::string("0")
+                    && rowAWhileUnavailable[0][1] == std::string("0")
+                    && QFileInfo::exists(QFile::decodeName(backupA.c_str())),
+                    "Root A did not remain deferred with side/original intact while unavailable");
+
+                // Scanning root A available must unblock and settle A cleanly.
+                runtime.scan(rootA);
+                require(QTest::qWaitFor([&] {
+                    const auto rows = coreSql(profile, generation,
+                        "SELECT i.disposition, p.settled FROM ops_rating_intent i "
+                        "LEFT JOIN ops_rating_publication p ON p.intent=i.intent WHERE i.intent=?1",
+                        {std::to_string(intentA)});
+                    return rows.size() == 1 && rows[0][0] == std::string("12") && rows[0][1] == std::string("1");
+                }, 10000), "Available scan of root A did not settle deferred journal after root B completed");
+                waitRatingIdle(runtime);
+                require(QDir(rootA).entryList({u".muzaiten-rating-edit_*"_s}, QDir::Dirs | QDir::Hidden).isEmpty(),
+                    "Settled root A journal did not retire side/original");
+                runtime.stop();
+            }
+
+            // A journal blocked by an independent retraction on root A must also not starve root B.
+            std::int64_t blockedIntentA = 0;
+            std::string blockedAttemptA;
+            std::string blockedBackupA;
+            {
+                auto writer = open(path, d::DomainOpen::ExistingPair);
+                const auto install = take(take(d::CoreStore::open(corePath)).installation());
+                const auto outcome = take(submit<d::CoreCommandOutcome>(*writer,
+                    ratingCommand(corePath, fileA, id("edit"), 89)));
+                blockedIntentA = outcome.ratingTargets.front().id;
+                blockedAttemptA = id("edit");
+                take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{blockedAttemptA,
+                    d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, blockedIntentA, {}}, {}}));
+                auto stage = scanner::prepareCoreRatingMirror(corePath, blockedIntentA, blockedAttemptA, stageRoot);
+                require(stage.has_value(), "Could not prepare retracted cross-root A mirror");
+                auto pub = scanner::RatingFilePublication::prepare(*stage);
+                require(pub.has_value(), "Could not prepare retracted cross-root A publication");
+                blockedBackupA = pub->originalBackupPath();
+                take(await<d::CoreResult<void>>([&](auto reply) {
+                    take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                }));
+                require(pub->publish() == scanner::RatingFilePublication::State::Published,
+                    "Could not publish retracted cross-root A fixture");
+                const auto heads = take(take(d::CoreStore::open(corePath)).linkHeads(
+                    {capA.placement.handle.file, "file-of", d::EntityTarget{capA.capture.recording}}));
+                require(heads.heads.ids.size() == 1, "Expected single accepted file-of head on cross-root A");
+                write(*writer, id("edit"), {link(id("link"), install.writerOrigin,
+                    capA.placement.handle.file, "file-of", capA.capture.recording, "retracted", heads.heads.ids.front())});
+            }
+            {
+                ScanRuntime runtime(profile, generation);
+                const auto [editB2, stateB2] = rateThroughRuntime(runtime, corePath, fileB, 95);
+                require(stateB2 == d::RatingIntentState::Published,
+                    "Independent-retraction blocked journal on root A starved rating on root B");
+                const auto rowB2 = coreSql(profile, generation,
+                    "SELECT i.disposition, p.settled FROM ops_rating_intent i "
+                    "LEFT JOIN ops_rating_publication p ON p.intent=i.intent WHERE i.edit=?1", {editB2});
+                require(rowB2.size() == 1 && rowB2[0][0] == std::string("12") && rowB2[0][1] == std::string("1"),
+                    "Root B rating did not settle Published (12, 1) while root A was retraction-blocked");
+                {
+                    TagLib::FileRef ref(QFile::encodeName(fileB).constData(), false);
+                    require(!ref.isNull() && ref.file()->properties().value("RATING") == TagLib::StringList("95"),
+                        "Root B physical tag did not update to 95 while root A was retraction-blocked");
+                }
+                const auto rowABlocked = coreSql(profile, generation,
+                    "SELECT i.disposition, p.settled FROM ops_rating_intent i "
+                    "LEFT JOIN ops_rating_publication p ON p.intent=i.intent WHERE i.intent=?1",
+                    {std::to_string(blockedIntentA)});
+                require(rowABlocked.size() == 1 && rowABlocked[0][0] == std::string("0")
+                    && rowABlocked[0][1] == std::string("0")
+                    && QFileInfo::exists(QFile::decodeName(blockedBackupA.c_str())),
+                    "Retraction-blocked root A did not remain deferred with side/original intact");
+                runtime.stop();
+            }
+            if (!blockedBackupA.empty()) unlink(blockedBackupA.c_str());
+            for (const auto &side : QDir(rootA).entryList({u".muzaiten-rating-edit_*"_s}, QDir::Dirs | QDir::Hidden))
+                QDir(QDir(rootA).filePath(side)).removeRecursively();
+            {
+                auto writer = open(path, d::DomainOpen::ExistingPair);
+                take(await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
+                    take(writer->settleRatingPublication(&*writer, blockedIntentA, blockedAttemptA,
+                        d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), true));
+                }));
+                take(await<d::CoreResult<void>>([&](auto reply) {
+                    take(writer->finishRatingCleanup(&*writer, blockedIntentA, blockedAttemptA, std::move(reply)));
+                }));
             }
         }
 
