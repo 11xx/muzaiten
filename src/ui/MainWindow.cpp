@@ -5204,7 +5204,7 @@ void MainWindow::showLastFmSettings()
                 *current = view;
                 state->confirming = false;
                 state->confirmTimer->stop();
-                const bool owned = view.backend.has_value() || view.legacy;
+                const bool owned = view.backend.has_value() || view.legacyActive;
                 const bool connected = view.result == ScrobbleSessions::Result::Ok;
                 status->setText(connected && !view.account.isEmpty() ? QStringLiteral("Connected as %1").arg(view.account)
                                                                  : scrobbleStorageOutcome(view.result));

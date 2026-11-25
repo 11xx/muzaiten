@@ -22,12 +22,13 @@ ScrobbleSessions::ScrobbleSessions(Database &settings, ExtensionSecrets &secrets
     : m_settings(settings), m_retained(std::move(retained)), m_secrets(secrets), m_connection(QStringLiteral("scrobbler-sessions-") + newSlot()),
       m_database(QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), m_connection))
 {
+    if (path.isEmpty()) return;
     m_database.setDatabaseName(path);
-    m_database.setConnectOptions(QStringLiteral("QSQLITE_BUSY_TIMEOUT=0"));
+    m_database.setConnectOptions(QStringLiteral("QSQLITE_BUSY_TIMEOUT=5000"));
     if (!m_database.open()) return;
     // Route changes share the lifetime of the library that holds the legacy rows.
     QSqlQuery query(m_database);
-    if (!query.exec(QStringLiteral("PRAGMA synchronous=EXTRA"))
+    if (!query.exec(QStringLiteral("PRAGMA synchronous=FULL"))
         || !query.exec(QStringLiteral("CREATE TABLE IF NOT EXISTS scrobbler_session_routes("
                                       "id TEXT PRIMARY KEY, backend TEXT NOT NULL, slot TEXT NOT NULL, account TEXT NOT NULL)"))
         || !query.exec(QStringLiteral("SELECT id, backend, slot, account FROM scrobbler_session_routes"))) return;
@@ -48,6 +49,7 @@ ScrobbleSessions::ScrobbleSessions(Database &settings, ExtensionSecrets &secrets
 ScrobbleSessions::~ScrobbleSessions()
 {
     invalidateAll();
+    if (m_database.isOpen()) m_database.close();
     m_database = QSqlDatabase();
     QSqlDatabase::removeDatabase(m_connection);
 }

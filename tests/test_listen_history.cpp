@@ -1,4 +1,6 @@
+#include "StoreFixtureFile.h"
 #include "scrobble/ListenHistoryStore.h"
+#include "scrobble/ScrobbleDeliveryStore.h"
 
 #include <QFileInfo>
 #include <QJsonDocument>
@@ -44,6 +46,10 @@ private slots:
     void historyRowsSummarizeDeliveryAcrossDestinations();
     void migratesLegacyFlagsOnce();
     void migrationLeavesLegacyColumnsInPlace();
+    void bridgedClearPendingPreservesSentAndAvoidsDoubleCounting();
+    void bridgedClearPendingRollsBackAtomicallyOnError();
+    void bridgedForgetDestinationPurgesAdoptedAndLegacyRows();
+    void bridgedForgetDestinationRollsBackAtomicallyOnError();
 
 private:
     // A history database as an earlier build left it: fixed owed_*/sent_*
@@ -931,6 +937,220 @@ void TestListenHistory::migrationLeavesLegacyColumnsInPlace()
         db.close();
     }
     QSqlDatabase::removeDatabase(connection);
+}
+
+void TestListenHistory::bridgedClearPendingPreservesSentAndAvoidsDoubleCounting()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString historyPath = dir.filePath(QStringLiteral("history.sqlite"));
+    const QString deliveryPath = dir.filePath(QStringLiteral("scrobble-delivery.sqlite"));
+    const QString target = QStringLiteral("4f32f046-df07-4be8-9d8b-6d7a8e6f1b2c");
+    const QString other = QStringLiteral("5e97b3c7-5a40-4d1f-bfdc-d9a5cf8e205f");
+
+    ListenHistoryStore store(historyPath);
+    QVERIFY(store.isOpen());
+
+    const qint64 bridgedSent = store.recordListen(makeTrack(QStringLiteral("Bridged Sent")), 1000, {target});
+    const qint64 bridgedPending = store.recordListen(makeTrack(QStringLiteral("Bridged Pending")), 2000, {target, other});
+    const qint64 bridgedAlreadyCleared = store.recordListen(makeTrack(QStringLiteral("Bridged Cleared")), 3000, {target});
+    const qint64 legacyPending = store.recordListen(makeTrack(QStringLiteral("Legacy Pending")), 4000, {target});
+    const qint64 legacySent = store.recordListen(makeTrack(QStringLiteral("Legacy Sent")), 5000, {target});
+    QVERIFY(bridgedSent > 0 && bridgedPending > 0 && bridgedAlreadyCleared > 0 && legacyPending > 0 && legacySent > 0);
+    store.markSent(target, {legacySent});
+
+    {
+        ScrobbleDeliveryStore delivery({StoreFixtureFile::at(deliveryPath), ScrobbleDeliveryStore::legacyGeneration});
+        QVERIFY(delivery.isOpen());
+        QVERIFY(delivery.seedLegacy(bridgedSent, 1000, makeTrack(QStringLiteral("Bridged Sent")), target, true));
+        QVERIFY(delivery.seedLegacy(bridgedPending, 2000, makeTrack(QStringLiteral("Bridged Pending")), target, false));
+        QVERIFY(delivery.seedLegacy(bridgedPending, 2000, makeTrack(QStringLiteral("Bridged Pending")), other, false));
+        QVERIFY(delivery.seedLegacy(bridgedAlreadyCleared, 3000, makeTrack(QStringLiteral("Bridged Cleared")), target, false));
+    }
+    // Simulate a row that was previously cleared while adopted (ready=0, sent=0).
+    {
+        const QString conn = QStringLiteral("bridged-clear-seed");
+        {
+            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
+            db.setDatabaseName(deliveryPath);
+            QVERIFY(db.open());
+            QSqlQuery update(db);
+            update.prepare(QStringLiteral("UPDATE scrobble_delivery SET ready=0 WHERE generation_id=? AND listen_id=? AND destination_id=?"));
+            update.addBindValue(ScrobbleDeliveryStore::legacyGeneration);
+            update.addBindValue(QStringLiteral("legacy:%1").arg(bridgedAlreadyCleared));
+            update.addBindValue(target);
+            QVERIFY(update.exec());
+            QCOMPARE(update.numRowsAffected(), 1);
+            db.close();
+        }
+        QSqlDatabase::removeDatabase(conn);
+    }
+
+    QVERIFY(store.bindBridgedDeliveries(deliveryPath));
+    QCOMPARE(store.pendingCount(target), 2);
+    QCOMPARE(store.sentCount(target), 2);
+    QCOMPARE(store.pendingCount(other), 1);
+
+    // Must clear only bridgedPending + legacyPending without double-counting or
+    // deleting the legacy row backing bridgedSent.
+    QCOMPARE(store.clearPending(target), 2);
+    QCOMPARE(store.pendingCount(target), 0);
+    QCOMPARE(store.sentCount(target), 2);
+    QCOMPARE(store.pendingCount(other), 1);
+    QVERIFY(store.unsent(target, 10).isEmpty());
+
+    const auto rows = store.historyRows(10);
+    QCOMPARE(rows.size(), 5);
+    QHash<qint64, ListenHistoryStore::HistoryRow> byId;
+    for (const auto &row : rows) byId.insert(row.id, row);
+
+    QVERIFY(byId.value(bridgedSent).owedTo(target));
+    QVERIFY(byId.value(bridgedSent).sentTo(target));
+    QVERIFY(byId.value(legacySent).owedTo(target));
+    QVERIFY(byId.value(legacySent).sentTo(target));
+    QVERIFY(!byId.value(bridgedPending).owedTo(target));
+    QVERIFY(byId.value(bridgedPending).owedTo(other));
+    QVERIFY(!byId.value(bridgedPending).sentTo(other));
+    QVERIFY(!byId.value(bridgedAlreadyCleared).owedTo(target));
+    QVERIFY(!byId.value(legacyPending).owedTo(target));
+
+    // A second clearPending is an exact no-op.
+    QCOMPARE(store.clearPending(target), 0);
+}
+
+void TestListenHistory::bridgedClearPendingRollsBackAtomicallyOnError()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString historyPath = dir.filePath(QStringLiteral("history.sqlite"));
+    const QString deliveryPath = dir.filePath(QStringLiteral("scrobble-delivery.sqlite"));
+    const QString target = QStringLiteral("4f32f046-df07-4be8-9d8b-6d7a8e6f1b2c");
+
+    ListenHistoryStore store(historyPath);
+    QVERIFY(store.isOpen());
+    const qint64 bridgedPending = store.recordListen(makeTrack(QStringLiteral("Bridged")), 1000, {target});
+    const qint64 legacyPending = store.recordListen(makeTrack(QStringLiteral("Legacy")), 2000, {target});
+    QVERIFY(bridgedPending > 0 && legacyPending > 0);
+    {
+        ScrobbleDeliveryStore delivery({StoreFixtureFile::at(deliveryPath), ScrobbleDeliveryStore::legacyGeneration});
+        QVERIFY(delivery.isOpen());
+        QVERIFY(delivery.seedLegacy(bridgedPending, 1000, makeTrack(QStringLiteral("Bridged")), target, false));
+    }
+    QVERIFY(store.bindBridgedDeliveries(deliveryPath));
+
+    const QString conn = QStringLiteral("bridged-clear-trigger");
+    {
+        QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
+        db.setDatabaseName(historyPath);
+        QVERIFY(db.open());
+        QSqlQuery trigger(db);
+        QVERIFY(trigger.exec(QStringLiteral(
+            "CREATE TRIGGER reject_delivery_delete BEFORE DELETE ON listen_deliveries "
+            "BEGIN SELECT RAISE(ABORT, 'delete rejected'); END")));
+        db.close();
+    }
+    QSqlDatabase::removeDatabase(conn);
+
+    QCOMPARE(store.clearPending(target), -1);
+    QCOMPARE(store.pendingCount(target), 2);
+    ScrobbleDeliveryStore verify({StoreFixtureFile::at(deliveryPath), ScrobbleDeliveryStore::legacyGeneration});
+    QVERIFY(verify.isOpen());
+    QCOMPARE(verify.count(target, false), 1);
+}
+
+void TestListenHistory::bridgedForgetDestinationPurgesAdoptedAndLegacyRows()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString historyPath = dir.filePath(QStringLiteral("history.sqlite"));
+    const QString deliveryPath = dir.filePath(QStringLiteral("scrobble-delivery.sqlite"));
+    const QString target = QStringLiteral("4f32f046-df07-4be8-9d8b-6d7a8e6f1b2c");
+    const QString other = QStringLiteral("5e97b3c7-5a40-4d1f-bfdc-d9a5cf8e205f");
+
+    ListenHistoryStore store(historyPath);
+    QVERIFY(store.isOpen());
+    const qint64 first = store.recordListen(makeTrack(QStringLiteral("One")), 1000, {target, other});
+    const qint64 second = store.recordListen(makeTrack(QStringLiteral("Two")), 2000, {target, other});
+    QVERIFY(first > 0 && second > 0);
+    store.markSent(target, {first});
+
+    {
+        ScrobbleDeliveryStore legacy({StoreFixtureFile::at(deliveryPath), ScrobbleDeliveryStore::legacyGeneration});
+        QVERIFY(legacy.isOpen());
+        QVERIFY(legacy.seedLegacy(first, 1000, makeTrack(QStringLiteral("One")), target, true));
+        QVERIFY(legacy.seedLegacy(second, 2000, makeTrack(QStringLiteral("Two")), target, false));
+        QVERIFY(legacy.seedLegacy(second, 2000, makeTrack(QStringLiteral("Two")), other, false));
+
+        ScrobbleDeliveryStore adopted({StoreFixtureFile::at(deliveryPath), QStringLiteral("adopted-gen-1")});
+        QVERIFY(adopted.isOpen());
+        QCOMPARE(adopted.owe({QStringLiteral("listen_0123456789abcdef0123456789"), 3000,
+                              makeTrack(QStringLiteral("Adopted Only"))}, {target, other}, true), 2);
+    }
+
+    QVERIFY(store.bindBridgedDeliveries(deliveryPath));
+    QVERIFY(store.forgetDestination(target) > 0);
+    QCOMPARE(store.pendingCount(target), 0);
+    QCOMPARE(store.sentCount(target), 0);
+    QCOMPARE(store.pendingCount(other), 2);
+    QCOMPARE(store.totalCount(), 2);
+
+    const QString conn = QStringLiteral("bridged-forget-check");
+    {
+        QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
+        db.setDatabaseName(deliveryPath);
+        QVERIFY(db.open());
+        QSqlQuery count(db);
+        count.prepare(QStringLiteral("SELECT COUNT(*) FROM scrobble_delivery WHERE destination_id = ?"));
+        count.bindValue(0, target);
+        QVERIFY(count.exec() && count.next());
+        QCOMPARE(count.value(0).toInt(), 0);
+        count.finish();
+
+        count.bindValue(0, other);
+        QVERIFY(count.exec() && count.next());
+        QCOMPARE(count.value(0).toInt(), 2);
+        db.close();
+    }
+    QSqlDatabase::removeDatabase(conn);
+}
+
+void TestListenHistory::bridgedForgetDestinationRollsBackAtomicallyOnError()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString historyPath = dir.filePath(QStringLiteral("history.sqlite"));
+    const QString deliveryPath = dir.filePath(QStringLiteral("scrobble-delivery.sqlite"));
+    const QString target = QStringLiteral("4f32f046-df07-4be8-9d8b-6d7a8e6f1b2c");
+
+    ListenHistoryStore store(historyPath);
+    QVERIFY(store.isOpen());
+    const qint64 listen = store.recordListen(makeTrack(QStringLiteral("Keep")), 1000, {target});
+    QVERIFY(listen > 0);
+    {
+        ScrobbleDeliveryStore legacy({StoreFixtureFile::at(deliveryPath), ScrobbleDeliveryStore::legacyGeneration});
+        QVERIFY(legacy.isOpen());
+        QVERIFY(legacy.seedLegacy(listen, 1000, makeTrack(QStringLiteral("Keep")), target, false));
+    }
+    QVERIFY(store.bindBridgedDeliveries(deliveryPath));
+
+    const QString conn = QStringLiteral("bridged-forget-trigger");
+    {
+        QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
+        db.setDatabaseName(historyPath);
+        QVERIFY(db.open());
+        QSqlQuery trigger(db);
+        QVERIFY(trigger.exec(QStringLiteral(
+            "CREATE TRIGGER reject_forget_delete BEFORE DELETE ON listen_deliveries "
+            "BEGIN SELECT RAISE(ABORT, 'forget delete rejected'); END")));
+        db.close();
+    }
+    QSqlDatabase::removeDatabase(conn);
+
+    QCOMPARE(store.forgetDestination(target), -1);
+    QCOMPARE(store.pendingCount(target), 1);
+    ScrobbleDeliveryStore verify({StoreFixtureFile::at(deliveryPath), ScrobbleDeliveryStore::legacyGeneration});
+    QVERIFY(verify.isOpen());
+    QCOMPARE(verify.count(target, false), 1);
 }
 
 QTEST_GUILESS_MAIN(TestListenHistory)

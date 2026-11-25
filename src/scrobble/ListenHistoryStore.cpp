@@ -623,11 +623,20 @@ QList<ListenHistoryStore::Listen> ListenHistoryStore::unsent(const QString &dest
 
 bool ListenHistoryStore::bindBridgedDeliveries(const QString &file)
 {
-    if (!isOpen()) return false;
+    if (!isOpen() || file.isEmpty()) {
+        m_lastError = QStringLiteral("Legacy delivery ledger path is unavailable");
+        return false;
+    }
     SqlUtil::Query query(m_db);
-    if (!query.prepare(QStringLiteral("ATTACH DATABASE ? AS adopted"))) return false;
+    if (!query.prepare(QStringLiteral("ATTACH DATABASE ? AS adopted"))) {
+        m_lastError = query.lastError().text();
+        return false;
+    }
     query.addBindValue(file);
     m_bridgedDeliveries = query.exec();
+    if (!m_bridgedDeliveries) {
+        m_lastError = query.lastError().text();
+    }
     return m_bridgedDeliveries;
 }
 
@@ -702,26 +711,51 @@ void ListenHistoryStore::markSent(const QString &destinationId, const QList<qint
 int ListenHistoryStore::clearPending(const QString &destinationId)
 {
     MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::clearPending");
-    if (!m_db.isOpen() || destinationId.isEmpty()) {
+    if (!m_db.isOpen()) {
+        return -1;
+    }
+    if (destinationId.isEmpty()) {
         return 0;
     }
     // Dropping the obligation, not the listen: local history is permanent and
     // deliveries already completed stay recorded as completed.
+    SqlUtil::Savepoint transaction(m_db, &m_lastError);
+    if (!transaction.active()) {
+        return -1;
+    }
     SqlUtil::Query query(m_db);
     int bridged = 0;
     if (m_bridgedDeliveries) {
-        query.prepare(QStringLiteral("UPDATE adopted.scrobble_delivery SET ready=0 WHERE generation_id='legacy-installation'"
-            " AND destination_id=? AND sent=0 AND ready=1"));
+        if (!query.prepare(QStringLiteral(
+                "UPDATE adopted.scrobble_delivery SET ready=0 WHERE generation_id='legacy-installation'"
+                " AND destination_id=? AND sent=0 AND ready=1"))) {
+            m_lastError = query.lastError().text();
+            return -1;
+        }
         query.addBindValue(destinationId);
-        if (!query.exec()) return -1;
+        if (!query.exec()) {
+            m_lastError = query.lastError().text();
+            return -1;
+        }
         bridged = query.numRowsAffected();
     }
-    query.prepare(QStringLiteral("DELETE FROM listen_deliveries WHERE destination_id = ? AND sent = 0"));
+    const auto bridge = m_bridgedDeliveries ? QStringLiteral(
+        " AND NOT EXISTS(SELECT 1 FROM adopted.scrobble_delivery a WHERE a.generation_id='legacy-installation'"
+        " AND a.listen_id='legacy:'||listen_deliveries.listen_id AND a.destination_id=listen_deliveries.destination_id)") : QString();
+    if (!query.prepare(QStringLiteral("DELETE FROM listen_deliveries WHERE destination_id = ? AND sent = 0") + bridge)) {
+        m_lastError = query.lastError().text();
+        return -1;
+    }
     query.addBindValue(destinationId);
     if (!query.exec()) {
-        return 0;
+        m_lastError = query.lastError().text();
+        return -1;
     }
-    return query.numRowsAffected() + bridged;
+    const int native = query.numRowsAffected();
+    if (!transaction.commit()) {
+        return -1;
+    }
+    return native + bridged;
 }
 
 int ListenHistoryStore::markOwed(const QString &destinationId, const QList<qint64> &ids)
@@ -756,13 +790,38 @@ int ListenHistoryStore::forgetDestination(const QString &destinationId)
     if (!m_db.isOpen() || destinationId.isEmpty()) {
         return -1;
     }
-    SqlUtil::Query query(m_db);
-    query.prepare(QStringLiteral("DELETE FROM listen_deliveries WHERE destination_id = ?"));
-    query.addBindValue(destinationId);
-    if (!query.exec()) {
+    SqlUtil::Savepoint transaction(m_db, &m_lastError);
+    if (!transaction.active()) {
         return -1;
     }
-    return query.numRowsAffected();
+    SqlUtil::Query query(m_db);
+    int removed = 0;
+    if (m_bridgedDeliveries) {
+        if (!query.prepare(QStringLiteral("DELETE FROM adopted.scrobble_delivery WHERE destination_id = ?"))) {
+            m_lastError = query.lastError().text();
+            return -1;
+        }
+        query.addBindValue(destinationId);
+        if (!query.exec()) {
+            m_lastError = query.lastError().text();
+            return -1;
+        }
+        removed += query.numRowsAffected();
+    }
+    if (!query.prepare(QStringLiteral("DELETE FROM listen_deliveries WHERE destination_id = ?"))) {
+        m_lastError = query.lastError().text();
+        return -1;
+    }
+    query.addBindValue(destinationId);
+    if (!query.exec()) {
+        m_lastError = query.lastError().text();
+        return -1;
+    }
+    removed += query.numRowsAffected();
+    if (!transaction.commit()) {
+        return -1;
+    }
+    return removed;
 }
 
 int ListenHistoryStore::HistoryRow::sentCount() const

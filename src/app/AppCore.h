@@ -349,6 +349,7 @@ private:
     void setupMprisWiring();
     void configureScrobbleDestination(const ScrobbleDestination &destination);
     void invalidateScrobbleDestination(const QString &id);
+    void restoreScrobblePermit(const QString &id);
     QString startListenBrainzBackfill(bool manual);
     void setupScrobbleWiring();
     void publishExternalControls();

@@ -316,7 +316,8 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
         m_listenHistory = std::make_unique<ListenHistoryStore>(listenHistoryPath());
         if (!m_listenHistory->isOpen())
             StartupStorage::fail(QStringLiteral("history"), listenHistoryPath(), m_listenHistory->lastError());
-        m_historyWriter = new HistoryWriter(legacyHistoryFile(), this);
+        m_historyWriter = new HistoryWriter(legacyHistoryFile(),
+            m_deliveryPath.legacyBridge ? m_deliveryPath.file : StoreFile{}, this);
         connect(m_historyWriter, &HistoryWriter::writeFailed, this, [this](quint64, const QString &error) {
             emit notice(QStringLiteral("Listening history write failed: %1").arg(error), 15000);
         });
@@ -1042,6 +1043,7 @@ void AppCore::removeScrobbleDestination(const QString &id)
     disconnectScrobbleCredential(id, [this, id, finish](Result result) {
         if (result != Result::Ok) {
             finish({Stage::CredentialFailed, result});
+            restoreScrobblePermit(id);
             return;
         }
         const auto remove = [this, id, finish](bool cleaned) {
@@ -1102,11 +1104,11 @@ void AppCore::reconfigureScrobblers()
     const bool offlineChanged = m_scrobbleUploadsAllowed != uploadAllowed;
     m_scrobbleUploadsAllowed = uploadAllowed;
     QString key = scrobbleApplicationSetting(QStringLiteral("lastfm.apiKey")).trimmed();
-    if (key.isEmpty() && !m_deliveryPath.legacyBridge) key = QString::fromLocal8Bit(qgetenv("LASTFM_API_KEY")).trimmed();
-    if (key.isEmpty() && !m_deliveryPath.legacyBridge) key = QString::fromStdString(LastFmCredentials::defaultApiKey()).trimmed();
+    if (key.isEmpty()) key = QString::fromLocal8Bit(qgetenv("LASTFM_API_KEY")).trimmed();
+    if (key.isEmpty()) key = QString::fromStdString(LastFmCredentials::defaultApiKey()).trimmed();
     QString secret = scrobbleApplicationSetting(QStringLiteral("lastfm.sharedSecret")).trimmed();
-    if (secret.isEmpty() && !m_deliveryPath.legacyBridge) secret = QString::fromLocal8Bit(qgetenv("LASTFM_SHARED_SECRET")).trimmed();
-    if (secret.isEmpty() && !m_deliveryPath.legacyBridge) secret = QString::fromStdString(LastFmCredentials::defaultSharedSecret()).trimmed();
+    if (secret.isEmpty()) secret = QString::fromLocal8Bit(qgetenv("LASTFM_SHARED_SECRET")).trimmed();
+    if (secret.isEmpty()) secret = QString::fromStdString(LastFmCredentials::defaultSharedSecret()).trimmed();
     const bool appCredentialsChanged = m_lastFmAppCredentials != qMakePair(key, secret);
     m_lastFmAppCredentials = {key, secret};
 
@@ -1212,9 +1214,20 @@ void AppCore::disconnectScrobbleCredential(const QString &id, ScrobbleSessions::
                 emit scrobbleDestinationDisabled(id, {});
             }
             retryScrobbleCredential(id);
+        } else {
+            restoreScrobblePermit(id);
         }
         done(result);
     });
+}
+
+void AppCore::restoreScrobblePermit(const QString &id)
+{
+    if (m_shutdownStarted || m_removingScrobblers.contains(id) || m_scrobbleSessions->busy(id)) return;
+    invalidateScrobbleDestination(id);
+    if (const auto *destination = m_configuredScrobblers.find(id)) configureScrobbleDestination(*destination);
+    if (id == ScrobbleDestinationConfig::listenBrainzId())
+        maybeAutoResumeListenBrainzBackfill();
 }
 
 void AppCore::retryScrobbleCredential(const QString &id)

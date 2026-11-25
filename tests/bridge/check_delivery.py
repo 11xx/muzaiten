@@ -1,6 +1,7 @@
 """Exercise the ordinary legacy and selected workers against loopback."""
 from collections import Counter
 from contextlib import closing, contextmanager
+import hashlib
 import http.server
 import json
 from pathlib import Path
@@ -11,6 +12,7 @@ import sys
 import threading
 import time
 import unittest
+from urllib.parse import parse_qs
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_cutover as cutover
@@ -287,6 +289,120 @@ os._exit(0)
                 time.sleep(0.4)
             self.assertEqual(events, [("/service-1/1/submit-listens", "rotated", STAMP + 32)])
             self.assertEqual(case.originals(), before)
+
+    def test_bridged_lastfm_env_credentials_and_storage_selector(self):
+        requests = []
+
+        class LastFmHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode("utf-8")
+                fields = {k: v[0] for k, v in parse_qs(raw, keep_blank_values=True).items()}
+                requests.append(fields)
+                expected_sig = hashlib.md5(
+                    ("".join(f"{k}{fields[k]}" for k in sorted(fields) if k not in {"format", "callback", "api_sig"})
+                     + "synthetic-bridge-env-secret").encode("utf-8")
+                ).hexdigest()
+                ok = (fields.get("method") == "track.scrobble"
+                      and fields.get("api_key") == "synthetic-bridge-env-key"
+                      and fields.get("sk") == "private-lastfm-session"
+                      and fields.get("api_sig") == expected_sig)
+                if ok:
+                    body = b'<lfm status="ok"><scrobbles accepted="1" ignored="0"><scrobble><ignoredMessage code="0"/></scrobble></scrobbles></lfm>'
+                else:
+                    body = b'<lfm status="failed"><error code="10">Invalid API key</error></lfm>'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/xml")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        with cutover.LegacyCutover().fixture() as case, \
+                http.server.ThreadingHTTPServer(("127.0.0.1", 0), LastFmHandler) as service:
+            worker = threading.Thread(target=service.serve_forever, daemon=True)
+            worker.start()
+            try:
+                endpoint = f"http://127.0.0.1:{service.server_port}/2.0/"
+                document = {"version": 1, "destinations": [
+                    {"id": "lastfm", "name": "Last.fm", "apiRoot": "", "enabled": True, "type": "lastfm"},
+                    {"id": "listenbrainz", "name": "ListenBrainz", "apiRoot": "https://api.listenbrainz.org/1",
+                     "enabled": False, "type": "listenbrainz"},
+                ]}
+                with prep.connect(case.library) as db, db:
+                    db.execute("DELETE FROM app_settings WHERE key IN ('lastfm.apiKey','lastfm.sharedSecret')")
+                    db.execute("INSERT OR REPLACE INTO app_settings VALUES('scrobble.offline','true','2026-01-01')")
+                    db.execute("INSERT OR REPLACE INTO app_settings VALUES('scrobble.destinations',?,'2026-01-01')", (json.dumps(document),))
+                    db.execute("INSERT OR REPLACE INTO app_settings VALUES('lastfm.sessionKey','private-lastfm-session','2026-01-01')")
+                    db.execute("INSERT OR REPLACE INTO app_settings VALUES('lastfm.username','fixture','2026-01-01')")
+                add_listen(case, 31, ["lastfm"])
+                before = case.originals()
+                generation = case.prepare("lastfm-env")["generation"]
+                case.cutover("confirm")
+                ledger = case.data / "generations" / generation / "bridge-runtime/state/scrobble-delivery.sqlite"
+
+                base_env = dict(case.env,
+                                MUZAITEN_BRIDGE_DELIVERY_FIXTURE=str(case.root),
+                                MUZAITEN_BRIDGE_LASTFM_ENDPOINT=endpoint,
+                                LASTFM_API_KEY="synthetic-bridge-env-key",
+                                LASTFM_SHARED_SECRET="synthetic-bridge-env-secret")
+                selected_env = dict(base_env, MUZAITEN_STORE_GENERATION="selected")
+                case.run_cli(AUTHORITY, "bridgedLastFmEnvUpload", env=selected_env)
+                self.assertEqual(len(requests), 1)
+                self.assertEqual(requests[0].get("api_key"), "synthetic-bridge-env-key")
+                self.assertEqual(requests[0].get("track[0]"), "Synthetic listen 31")
+                self.assertEqual(states(ledger)[("legacy:31", "lastfm")], (1, 1))
+                self.assertEqual(case.originals(), before)
+
+                case.cutover("rollback")
+                add_listen(case, 32, ["lastfm"])
+                case.run_cli(AUTHORITY, "bridgedLastFmEnvUploadRollback", env=base_env)
+                self.assertEqual(len(requests), 2)
+                self.assertEqual(requests[1].get("api_key"), "synthetic-bridge-env-key")
+                self.assertEqual(requests[1].get("track[0]"), "Synthetic listen 32")
+                with closing(sqlite3.connect(case.history.as_uri() + "?mode=ro", uri=True)) as db:
+                    self.assertEqual(db.execute("SELECT sent FROM listen_deliveries WHERE listen_id=32 AND destination_id='lastfm'").fetchone(), (1,))
+
+                case.run_cli(AUTHORITY, "bridgedLastFmStorageAfterDisconnect", env=base_env)
+            finally:
+                service.shutdown()
+                worker.join(timeout=5)
+
+    def test_rolled_back_remove_destination_purges_bridged_ledger(self):
+        with cutover.LegacyCutover().fixture() as case, loopback() as (port, _events):
+            source_routes(case, port)
+            with prep.connect(case.library) as db, db:
+                db.execute("INSERT INTO app_settings VALUES('scrobble.offline','true','2026-01-01')")
+            add_listen(case, 31, IDS[:2])
+            generation = case.prepare("rollback-remove")["generation"]
+            case.cutover("confirm")
+            ledger = case.data / "generations" / generation / "bridge-runtime/state/scrobble-delivery.sqlite"
+            with prep.connect(ledger) as db, db:
+                for target in IDS[:2]:
+                    db.execute(
+                        "INSERT INTO scrobble_delivery(generation_id,listen_id,destination_id,listened_at,track,ready,sent)"
+                        " VALUES(?,?,?,?,?,1,0)",
+                        (generation, "listen_0123456789abcdef0123456789", target, STAMP + 50,
+                         b'{"title":"Adopted track","artist":"Fixture"}'),
+                    )
+            case.cutover("rollback")
+            add_listen(case, 32, IDS[:2])
+
+            rollback_env = dict(case.env, MUZAITEN_BRIDGE_DELIVERY_FIXTURE=str(case.root))
+            case.run_cli(AUTHORITY, "rolledBackRemoveDestination", env=rollback_env)
+
+            with closing(sqlite3.connect(case.history.as_uri() + "?mode=ro", uri=True)) as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM listen_deliveries WHERE destination_id=?",
+                                            (IDS[0],)).fetchone(), (0,))
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM listen_deliveries WHERE destination_id=?",
+                                            (IDS[1],)).fetchone(), (2,))
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM listens WHERE id IN (31, 32)").fetchone(), (2,))
+            with closing(sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True)) as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM scrobble_delivery WHERE destination_id=?",
+                                            (IDS[0],)).fetchone(), (0,))
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM scrobble_delivery WHERE destination_id=?",
+                                            (IDS[1],)).fetchone(), (2,))
 
 
 if __name__ == "__main__":

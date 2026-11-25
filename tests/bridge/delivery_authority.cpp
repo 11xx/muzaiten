@@ -1,3 +1,4 @@
+#include "NavigationFixture.h"
 #include "RuntimeFixture.h"
 #include "app/AppPaths.h"
 #include "app/StorePathChecks.h"
@@ -7,12 +8,23 @@
 #include "extensions/ExtensionLibrary.h"
 #include "extensions/ExtensionSecrets.h"
 #include "extensions/ExtensionTypes.h"
+#include "scrobble/LastFmScrobbler.h"
+#include "scrobble/ListenHistoryStore.h"
 #include "scrobble/ScrobbleDeliveryStore.h"
 
+#include <QAction>
+#include <QApplication>
+#include <QComboBox>
+#include <QDialog>
 #include <QDir>
 #include <QFileInfo>
+#include <QPointer>
+#include <QPushButton>
+#include <QScopeGuard>
 #include <QSignalSpy>
 #include <QTest>
+#include <QTimer>
+#include <QUrl>
 
 #define private public
 #include "extensions/ExtensionHost.h"
@@ -186,7 +198,140 @@ private slots:
 
         QVERIFY(runtime.shutdown());
     }
+
+    void bridgedLastFmEnvUpload()
+    {
+        const auto endpoint = qEnvironmentVariable("MUZAITEN_BRIDGE_LASTFM_ENDPOINT");
+        QVERIFY(!endpoint.isEmpty());
+        RuntimeFixture runtime;
+        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+        auto &core = runtime.core();
+        QVERIFY(core.stores().legacyBridge());
+
+        QVERIFY(QMetaObject::invokeMethod(core.lastFmScrobbler(), "setApiEndpoint",
+                                          Qt::BlockingQueuedConnection, Q_ARG(QUrl, QUrl(endpoint))));
+        core.setScrobbleOffline(false);
+
+        const auto delivery = StoreGeneration::select().scrobbleDelivery();
+        ScrobbleDeliveryStore held({delivery, ScrobbleDeliveryStore::legacyGeneration});
+        QVERIFY(held.isOpen());
+        QTRY_VERIFY_WITH_TIMEOUT(held.count(ScrobbleDestinationConfig::lastFmId(), false) == 0
+                                 && held.count(ScrobbleDestinationConfig::lastFmId(), true) >= 1, 10000);
+        core.setScrobbleOffline(true);
+        QVERIFY(runtime.shutdown());
+    }
+
+    void bridgedLastFmEnvUploadRollback()
+    {
+        const auto endpoint = qEnvironmentVariable("MUZAITEN_BRIDGE_LASTFM_ENDPOINT");
+        QVERIFY(!endpoint.isEmpty());
+        RuntimeFixture runtime;
+        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+        auto &core = runtime.core();
+        QVERIFY(!core.stores().legacyBridge());
+        QVERIFY(core.listenHistory() != nullptr);
+
+        const int sentBefore = core.listenHistory()->sentCount(ScrobbleDestinationConfig::lastFmId());
+        QVERIFY(QMetaObject::invokeMethod(core.lastFmScrobbler(), "setApiEndpoint",
+                                          Qt::BlockingQueuedConnection, Q_ARG(QUrl, QUrl(endpoint))));
+        core.setScrobbleOffline(false);
+
+        QTRY_COMPARE_WITH_TIMEOUT(core.listenHistory()->sentCount(ScrobbleDestinationConfig::lastFmId()),
+                                  sentBefore + 1, 10000);
+        core.setScrobbleOffline(true);
+        QVERIFY(runtime.shutdown());
+    }
+
+    void bridgedLastFmStorageAfterDisconnect()
+    {
+        NavigationFixture runtime([] { return new RuntimeTest::InertPlayback; });
+        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+        auto &core = runtime.core();
+        const auto lastFm = ScrobbleDestinationConfig::lastFmId();
+
+        const auto statusOf = [&core, &lastFm]() {
+            const auto observed = std::make_shared<std::optional<ScrobbleSessions::Status>>();
+            core.scrobbleCredentialStatus(lastFm, [observed](auto status) { *observed = status; });
+            if (!QTest::qWaitFor([observed] { return observed->has_value(); }, 6000))
+                return ScrobbleSessions::Status{};
+            return **observed;
+        };
+
+        const auto before = statusOf();
+        QVERIFY(before.legacy);
+        QVERIFY(before.legacyActive);
+        QVERIFY(!before.backend.has_value());
+
+        const auto disconnected = std::make_shared<std::optional<Result>>();
+        core.disconnectScrobbleCredential(lastFm, [disconnected](Result r) { *disconnected = r; });
+        QTRY_VERIFY(disconnected->has_value());
+        QCOMPARE(**disconnected, Result::Ok);
+
+        const auto after = statusOf();
+        QVERIFY(after.legacy);
+        QVERIFY(!after.legacyActive);
+        QVERIFY(!after.backend.has_value());
+        QCOMPARE(after.result, Result::Missing);
+
+        auto window = runtime.makeWindow();
+        QVERIFY(window);
+        QAction *lastFmAction = nullptr;
+        for (auto *candidate : window->findChildren<QAction *>()) {
+            if (candidate->text() == u"Last.fm API settings…"_s) {
+                lastFmAction = candidate;
+                break;
+            }
+        }
+        QVERIFY(lastFmAction != nullptr);
+
+        bool exercised = false;
+        bool storageEnabled = false;
+        QString buttonText;
+        QTimer timer;
+        timer.setSingleShot(true);
+        QObject::connect(&timer, &QTimer::timeout, window.get(), [&] {
+            QPointer<QDialog> dialog(qobject_cast<QDialog *>(QApplication::activeModalWidget()));
+            if (!dialog) return;
+            const auto close = qScopeGuard([dialog] { if (dialog && dialog->isVisible()) dialog->reject(); });
+            auto *actionButton = dialog->findChild<QPushButton *>(u"lastfm.accountAction"_s);
+            auto *storage = dialog->findChild<QComboBox *>(u"scrobbleStorageChoice"_s);
+            if (!actionButton || !storage) return;
+            if (!QTest::qWaitFor([actionButton] {
+                return actionButton->isEnabled() && actionButton->text() == u"Log in to Last.fm"_s;
+            }, 6000)) return;
+            buttonText = actionButton->text();
+            storageEnabled = storage->isEnabled();
+            exercised = true;
+        });
+        timer.start(0);
+        lastFmAction->trigger();
+        QVERIFY(exercised);
+        QCOMPARE(buttonText, u"Log in to Last.fm"_s);
+        QVERIFY2(storageEnabled, "Last.fm storage selector must be enabled after disconnect on bridged profiles");
+
+        window.reset();
+        QVERIFY(runtime.shutdown());
+    }
+
+    void rolledBackRemoveDestination()
+    {
+        const auto removeId = u"00000000-0000-4000-8000-000000000001"_s;
+        RuntimeFixture runtime;
+        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+        auto &core = runtime.core();
+        QVERIFY(!core.stores().legacyBridge());
+        QVERIFY(core.scrobbleDestinations().find(removeId) != nullptr);
+
+        QSignalSpy removals(&core, &AppCore::scrobbleRemovalChanged);
+        core.removeScrobbleDestination(removeId);
+        QTRY_VERIFY_WITH_TIMEOUT(std::ranges::any_of(removals, [&](const QList<QVariant> &entry) {
+            return entry.value(0).toString() == removeId
+                && entry.value(1).value<ScrobbleRemovalStatus>().stage == ScrobbleRemovalStatus::Stage::Removed;
+        }), 10000);
+        QVERIFY(core.scrobbleDestinations().find(removeId) == nullptr);
+        QVERIFY(runtime.shutdown());
+    }
 };
 
-QTEST_GUILESS_MAIN(LegacyDeliveryAuthority)
+QTEST_MAIN(LegacyDeliveryAuthority)
 #include "delivery_authority.moc"

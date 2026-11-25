@@ -24,14 +24,15 @@ set_tests_properties(test_legacy_preparation PROPERTIES TIMEOUT 90 LABELS public
 
 add_executable(test_legacy_delivery_authority delivery_authority.cpp)
 target_include_directories(test_legacy_delivery_authority PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
-target_link_libraries(test_legacy_delivery_authority PRIVATE muzaiten_runtime muzaiten_domain Qt6::Test)
+target_link_libraries(test_legacy_delivery_authority PRIVATE muzaiten_app muzaiten_ui_app muzaiten_domain Qt6::Test)
 target_compile_features(test_legacy_delivery_authority PRIVATE cxx_std_26)
 
 add_test(NAME test_legacy_delivery
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_delivery.py"
         "$<TARGET_FILE:muzaitenctl>" "$<TARGET_FILE:muzaiten>" "${MUZAITEN_MUSICDATA_CONTRACT}"
         "$<TARGET_FILE:test_legacy_delivery_authority>")
-set_tests_properties(test_legacy_delivery PROPERTIES TIMEOUT 110 LABELS publication)
+set_tests_properties(test_legacy_delivery PROPERTIES TIMEOUT 150 LABELS publication
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QPA_PLATFORMTHEME=")
 
 add_executable(test_migrated_playback_caller migrated_playback.cpp)
 target_include_directories(test_migrated_playback_caller PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
