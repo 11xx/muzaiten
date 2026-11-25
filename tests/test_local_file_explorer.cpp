@@ -3769,6 +3769,16 @@ void LocalFileExplorerTest::playerBarPersonalEditsSurviveFrontierAdvances()
     grid->activateCurrentAlbum();
     QTRY_COMPARE(table->rowCount(), 2);
     const QVector tracks{panelTrack(table, 0), panelTrack(table, 1)};
+    int catalogueSignals = 0;
+    QObject::connect(desktop.client(), &CoreClient::localCatalogueChanged, desktop.window(), [&] {
+        ++catalogueSignals;
+    });
+    const auto frontierBeforePlayback = currentFrontier();
+    const auto signalsBeforePlayback = catalogueSignals;
+    {
+        const auto initialQueue = domain::CoreStore::open(pair->corePath())->currentQueue();
+        QVERIFY(initialQueue && !*initialQueue);
+    }
     desktop.client()->post([tracks](AppCore &core) {
         core.player()->resetQueue(tracks);
         core.player()->playAt(0, false, true);
@@ -3780,11 +3790,6 @@ void LocalFileExplorerTest::playerBarPersonalEditsSurviveFrontierAdvances()
     auto *details = desktop.window()->findChild<QToolButton *>(u"playerPersonalDetails"_s);
     QVERIFY(heart && clear && strip && details);
     QTRY_VERIFY(heart->isVisible() && details->isVisible());
-
-    int catalogueSignals = 0;
-    QObject::connect(desktop.client(), &CoreClient::localCatalogueChanged, desktop.window(), [&] {
-        ++catalogueSignals;
-    });
 
     const auto submitCore = [&](domain::CoreCommand command) -> bool {
         auto done = std::make_shared<std::atomic_bool>(false);
@@ -3823,17 +3828,23 @@ void LocalFileExplorerTest::playerBarPersonalEditsSurviveFrontierAdvances()
         return domain::QueueOccurrenceInput{{}, {md::encodeRecord(body)}};
     };
 
-    // Wait for QueueSession's automatic 500 ms queue save to advance Core's frontier without
-    // emitting localCatalogueChanged, then click Like in PlayerBar.
-    const auto frontierBeforeAutoSave = currentFrontier();
-    const auto signalsBeforeAutoSave = catalogueSignals;
-    QTRY_VERIFY_WITH_TIMEOUT(currentFrontier() > frontierBeforeAutoSave, 3000);
+    // Wait for QueueSession's automatic queue save to persist the played queue and advance Core's
+    // frontier from the pre-playback baseline without emitting localCatalogueChanged, then apply a
+    // separate post-presentation cursor advance before clicking Like in PlayerBar.
+    QTRY_VERIFY_WITH_TIMEOUT([&] {
+        if (currentFrontier() <= frontierBeforePlayback) return false;
+        const auto queue = domain::CoreStore::open(pair->corePath())->currentQueue();
+        return queue && *queue && (*queue)->occurrences.size() == 2
+            && (*queue)->metadata.currentIndex == 0;
+    }(), 5000);
     const auto currentQueue = domain::CoreStore::open(pair->corePath())->currentQueue();
     QVERIFY(currentQueue && *currentQueue);
     const auto currentQueueKey = (*currentQueue)->metadata.key;
+    const auto frontierBeforeCursor = currentFrontier();
     QVERIFY(submitCore({md::TypeId::mint("edit").format(),
         domain::QueueCommand{domain::UpdateQueueCursor{currentQueueKey, 0, 1}}, {}}));
-    QCOMPARE(catalogueSignals, signalsBeforeAutoSave);
+    QVERIFY(currentFrontier() > frontierBeforeCursor);
+    QCOMPARE(catalogueSignals, signalsBeforePlayback);
     QTest::mouseClick(heart, Qt::LeftButton);
     QTRY_VERIFY_WITH_TIMEOUT(held(first).preference.value == Preference::Like, 5000);
     QTRY_COMPARE(heart->accessibleName(), u"Clear like"_s);

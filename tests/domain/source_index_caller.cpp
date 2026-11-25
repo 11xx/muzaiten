@@ -1432,13 +1432,16 @@ int qualifyRatingIntents()
     const auto first = media(root, u"first.flac"_s);
     const auto second = media(root, u"second.flac"_s);
     const auto third = media(root, u"edition.flac"_s);
+    const auto fourth = media(root, u"split-alias.flac"_s);
     retag(first, "Same Title", "1", {});
     retag(second, "Same Title", "2", {});
     retag(third, "Same Title", "1", afterCode);
+    retag(fourth, "Split Alias", "3", {});
     stamp(second, 519394100);
     const auto original = fileContents(first);
     const auto secondOriginal = fileContents(second);
     const auto thirdOriginal = fileContents(third);
+    const auto fourthOriginal = fileContents(fourth);
 
     {
         ScanRuntime runtime(profile, generation);
@@ -1448,7 +1451,11 @@ int qualifyRatingIntents()
     const auto a = capture(core, root.path(), "first.flac");
     const auto b = capture(core, root.path(), "second.flac");
     const auto edition = capture(core, root.path(), "edition.flac");
+    const auto splitTarget = capture(core, root.path(), "split-alias.flac");
     require(a.edition != edition.edition && a.capture.recording != edition.capture.recording
+        && splitTarget.capture.recording != a.capture.recording
+        && splitTarget.capture.recording != b.capture.recording
+        && splitTarget.capture.recording != edition.capture.recording
         && a.capture.witness == scanPathWitness(first.toStdString()), "Rating fixtures lack independent edition or native evidence");
     std::cout << "Begin intent-only media checks" << std::endl;
 
@@ -1688,9 +1695,92 @@ int qualifyRatingIntents()
         && activeScore(selection.recording) == 35,
         "A new recording match rearmed an old file mirror");
 
+    // Verify EditLocalRating revalidates expectedSubject inside the write transaction when
+    // two unrated aliases split between the paired read and commit.
+    const auto displayedAlias = id("recording");
+    const auto directAliasLink = id("link");
+    write(*owner, "split-alias-fixture", {
+        record(m::RecordKind::Recording, displayedAlias, {{"title", text("Split Alias Displayed")}}),
+        link(directAliasLink, origin, displayedAlias, "same-as", splitTarget.capture.recording)});
+    const auto splitSelection = take(take(d::CoreStore::open(core)).ratingSelection(fourth.toStdString()));
+    require(splitSelection.has_value() && splitSelection->recording == splitTarget.capture.recording
+        && prior(displayedAlias).heads.empty() && prior(splitTarget.capture.recording).heads.empty(),
+        "Split-alias fixture did not start with two unrated aliases");
+    {
+        const auto emptySubject = submit<d::CoreCommandOutcome>(*owner, d::CoreCommand{id("edit"),
+            d::EditLocalRating{*splitSelection, 123, {77}, std::vector<std::string>{}, std::string{}}, {}});
+        require(!emptySubject && emptySubject.error().code == d::CoreErrorCode::Rejected,
+            "Empty expectedSubject was not rejected");
+        const auto wrongKind = submit<d::CoreCommandOutcome>(*owner, d::CoreCommand{id("edit"),
+            d::EditLocalRating{*splitSelection, 123, {77}, std::vector<std::string>{}, id("file")}, {}});
+        require(!wrongKind && wrongKind.error().code == d::CoreErrorCode::Rejected,
+            "Non-recording expectedSubject was not rejected");
+        const auto oversized = owner->submit(nullptr, d::CoreCommand{id("edit"),
+            d::EditLocalRating{*splitSelection, 123, {77}, std::vector<std::string>{}, std::string(129, 'a')}, {}}, {});
+        require(!oversized && oversized.error().code == d::CoreErrorCode::ResourceRefused,
+            "Oversized expectedSubject was not refused");
+    }
+    const auto directRetract = id("link");
+    write(*owner, "split-alias-retract-direct", {
+        link(directRetract, origin, displayedAlias, "same-as", splitTarget.capture.recording, "retracted", directAliasLink)});
+    {
+        const auto splitEdit = id("edit");
+        const auto staleSplit = submit<d::CoreCommandOutcome>(*owner, d::CoreCommand{splitEdit,
+            d::EditLocalRating{*splitSelection, 123, {77}, std::vector<std::string>{}, displayedAlias}, {}});
+        require(!staleSplit && staleSplit.error().code == d::CoreErrorCode::StaleRevision
+            && prior(displayedAlias).heads.empty() && prior(splitTarget.capture.recording).heads.empty()
+            && take(take(d::CoreStore::open(core)).ratingIntents(splitEdit)).empty(),
+            "EditLocalRating committed across an unrated alias split");
+    }
+    const auto runtimeAliasLink = id("link");
+    write(*owner, "split-alias-relink-runtime", {
+        link(runtimeAliasLink, origin, displayedAlias, "same-as", splitTarget.capture.recording, "accepted", directRetract)});
+
     owner.reset();
+    std::string runtimeSplitRevision;
     {
         ScanRuntime runtime(profile, generation);
+        // Reproduce an alias split queued between RatingSyncService::applyIsolatedRating's
+        // pinned paired read and its EditLocalRating write transaction.
+        std::optional<Track> splitTrack;
+        runtime.caller.post([&runtime, &splitTrack, fourth](AppCore &app) {
+            app.ratingSyncService()->selectTrackForRating(fourth, [&runtime, &splitTrack](Track selectedTrack, QString error) {
+                QMetaObject::invokeMethod(&runtime.caller, [&splitTrack, selectedTrack = std::move(selectedTrack), error = std::move(error)]() mutable {
+                    require(error.isEmpty(), "Split-alias selection failed: " + error.toStdString());
+                    splitTrack = std::move(selectedTrack);
+                }, Qt::QueuedConnection);
+            });
+        });
+        require(QTest::qWaitFor([&] { return splitTrack.has_value() && splitTrack->localFile.has_value(); }, 8000),
+            "Split-alias track selection did not arrive");
+        splitTrack->localCatalogue.emplace().recording = QString::fromStdString(displayedAlias);
+
+        std::optional<RatingEditAck> splitAck;
+        std::optional<QString> splitError;
+        runtime.caller.post([&runtime, &splitAck, &splitError, &runtimeSplitRevision, track = *splitTrack, runtimeAliasLink](AppCore &app) {
+            auto *ratings = app.ratingSyncService();
+            ratings->applyIsolatedRating(track, 77, [&runtime, &splitAck](RatingEditAck reply) {
+                QMetaObject::invokeMethod(&runtime.caller, [&splitAck, reply = std::move(reply)]() mutable {
+                    splitAck = std::move(reply);
+                }, Qt::QueuedConnection);
+            }, u"test"_s, {}, std::vector<std::string>{});
+            ratings->splitRecording(runtimeAliasLink, [&runtime, &splitError, &runtimeSplitRevision](std::string revision, QString error) {
+                QMetaObject::invokeMethod(&runtime.caller, [&splitError, &runtimeSplitRevision,
+                    revision = std::move(revision), error = std::move(error)]() mutable {
+                    runtimeSplitRevision = std::move(revision);
+                    splitError = std::move(error);
+                }, Qt::QueuedConnection);
+            });
+        });
+        require(QTest::qWaitFor([&] { return splitAck.has_value() && splitError.has_value(); }, 10000),
+            "Interleaved alias split and rating did not settle");
+        require(splitError->isEmpty() && !runtimeSplitRevision.empty(),
+            "Interleaved alias split failed: " + splitError->toStdString());
+        require(!splitAck->error.isEmpty() && splitAck->error.contains(u"binding changed"_s) && splitAck->edit.isEmpty(),
+            "RatingSyncService committed across an unrated alias split: " + splitAck->error.toStdString());
+        require(prior(displayedAlias).heads.empty() && prior(splitTarget.capture.recording).heads.empty(),
+            "Interleaved alias split leaked a rating to one of the unrated recordings");
+
         std::optional<int> acknowledged;
         QObject::connect(&runtime.host, &RuntimeHost::ratingChanged, &runtime.caller,
             [&](const QString &changed, int value, bool user) {
@@ -1721,7 +1811,33 @@ int qualifyRatingIntents()
         require(legacyClean.ok() && *legacyClean.value, "Isolated rating actions entered the legacy writer");
         runtime.stop();
     }
-    require(fileContents(second) == secondOriginal && fileContents(third) == thirdOriginal,
+    // Positive control and idempotency fingerprint check for expectedSubject when aliases stay joined.
+    owner = open(path, d::DomainOpen::ExistingPair);
+    write(*owner, "split-alias-relink-positive", {
+        link(id("link"), origin, displayedAlias, "same-as", splitTarget.capture.recording, "accepted", runtimeSplitRevision)});
+    {
+        const auto joinedEdit = id("edit");
+        const d::CoreCommand joinedCommand{joinedEdit,
+            d::EditLocalRating{*splitSelection, 124, {77}, std::vector<std::string>{}, displayedAlias}, {}};
+        const auto committed = take(submit<d::CoreCommandOutcome>(*owner, joinedCommand));
+        require(!committed.replayed && committed.revisions.size() == 1
+            && activeScore(displayedAlias) == 77 && activeScore(splitTarget.capture.recording) == 77,
+            "EditLocalRating with matching expectedSubject failed while aliases remained joined");
+        const auto replayed = take(submit<d::CoreCommandOutcome>(*owner, joinedCommand));
+        require(replayed.replayed && replayed.revisions == committed.revisions,
+            "EditLocalRating with matching expectedSubject did not replay cleanly");
+        const auto mismatchedSubject = submit<d::CoreCommandOutcome>(*owner, d::CoreCommand{joinedEdit,
+            d::EditLocalRating{*splitSelection, 124, {77}, std::vector<std::string>{}, splitTarget.capture.recording}, {}});
+        require(!mismatchedSubject && mismatchedSubject.error().detail == "WRITE-EDIT-REUSED",
+            "Reusing command ID with a different expectedSubject was not rejected");
+        const auto omittedSubject = submit<d::CoreCommandOutcome>(*owner, d::CoreCommand{joinedEdit,
+            d::EditLocalRating{*splitSelection, 124, {77}, std::vector<std::string>{}, std::nullopt}, {}});
+        require(!omittedSubject && omittedSubject.error().detail == "WRITE-EDIT-REUSED",
+            "Reusing command ID without expectedSubject was not rejected");
+    }
+    owner.reset();
+    require(fileContents(second) == secondOriginal && fileContents(third) == thirdOriginal
+        && fileContents(fourth) == fourthOriginal,
         "Runtime edited a diverged peer or a separate edition");
     std::cout << "Rating atomicity, crash recovery, guarded stages and RuntimeHost passed; replay " << retryMs << " ms" << std::endl;
     return 0;

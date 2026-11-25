@@ -42,7 +42,8 @@ public:
     void selectTrackForRating(QString path, std::function<void(Track, QString)> reply);
     void applyIsolatedRating(const Track &track, int rating, std::function<void(RatingEditAck)> reply,
                              QString surface = {}, std::function<bool()> stillCurrent = {},
-                             std::optional<std::vector<std::string>> expectedHeads = {});
+                             std::optional<std::vector<std::string>> expectedHeads = {},
+                             QString expectedSubject = {});
     void editPersonalAnnotation(QString subject, const QString &preference, int rating,
         std::optional<std::vector<std::string>> expectedHeads, std::function<void(QString, QString)> reply);
     bool isolated() const { return m_isolated; }

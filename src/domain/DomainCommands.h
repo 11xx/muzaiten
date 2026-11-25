@@ -69,6 +69,7 @@ struct EditLocalRating {
     std::int64_t at;
     RatingEdit value;
     std::optional<std::vector<std::string>> expectedHeads = {};
+    std::optional<std::string> expectedSubject = {};
 };
 
 struct ChangeRatingIntent {

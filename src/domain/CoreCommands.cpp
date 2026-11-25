@@ -886,6 +886,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
             checkIdentity(local->selected.file, "file");
             checkIdentity(edit->listener, "listener");
             checkIdentity(edit->subject, "recording");
+            if (local->expectedSubject) checkIdentity(*local->expectedSubject, "recording");
             CommandFingerprint hash;
             hash.add(QByteArrayView(reinterpret_cast<const char *>(body.data()), static_cast<qsizetype>(body.size())));
             for (const auto *id : {&edit->listener, &edit->subject, &local->selected.file})
@@ -894,6 +895,10 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
             if (local->selected.selectedSource) {
                 const auto native = encodeRatingWitness(*local->selected.selectedSource);
                 hash.add(QByteArrayView(reinterpret_cast<const char *>(native.data()), static_cast<qsizetype>(native.size())));
+            }
+            if (local->expectedSubject) {
+                hash.add("expected-subject");
+                hash.add(QByteArrayView(*local->expectedSubject));
             }
             body = hash.result(HashedAct::LocalRating);
         }
@@ -1061,7 +1066,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         }
     }
     if (edit) {
-        group.emplace(editGroup(db, *edit, budget));
+        if (!local) group.emplace(editGroup(db, *edit, budget));
         if (const auto id = identityRow(db, command.id)) {
             if (local) requireReachable(false);
             auto prior = readHeldEdit(db, *id, *group, act, cancelled);
@@ -1087,6 +1092,12 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
             const auto installation = readInstallation(db);
             if (edit->listener != installation.listener || (local->value.score && *local->value.score > 100))
                 fail(CoreErrorCode::Rejected, "Invalid local recording rating");
+            group.emplace(editGroup(db, *edit, budget));
+            if (local->expectedSubject) {
+                checkAnnotationSubject(db, *local->expectedSubject);
+                if (!std::ranges::binary_search(group->subjects.members, *local->expectedSubject))
+                    fail(CoreErrorCode::StaleRevision, "The selected recording binding changed");
+            }
             checkLocalRatingSelection(db, local->selected, group->subjects, cancelled);
             previousRating = !originalHeads(db, *group, "rating/1", budget).empty();
         }

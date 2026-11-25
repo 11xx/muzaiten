@@ -647,7 +647,7 @@ void RatingSyncController::save(Track track, const Snapshot &snapshot, const QSt
         if (preference.isEmpty() && track.localFile) {
             core.ratingSyncService()->applyIsolatedRating(track, rating, [reply](RatingEditAck result) {
                 reply(result.error);
-            }, source, player ? std::function<bool()>(current) : std::function<bool()>(), expectedHeads);
+            }, source, player ? std::function<bool()>(current) : std::function<bool()>(), expectedHeads, subject);
         } else {
             core.ratingSyncService()->editPersonalAnnotation(subject, preference, rating, expectedHeads,
                 [reply](QString, QString error) { reply(error); });

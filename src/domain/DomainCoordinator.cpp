@@ -242,6 +242,7 @@ std::size_t boundedBytes(const CoreCommand &command)
         boundedCoordinate(local->selected.recording);
         boundedCoordinate(local->selected.file);
         boundedExpectedHeads(local->expectedHeads);
+        if (local->expectedSubject) boundedCoordinate(*local->expectedSubject);
         return 0;
     }
     if (const auto *intent = std::get_if<ChangeRatingIntent>(&command.body)) {
