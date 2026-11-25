@@ -21,6 +21,7 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMessageBox>
 #include <QPointer>
 #include <QPushButton>
@@ -377,6 +378,18 @@ private slots:
         QTRY_VERIFY(disconnected->has_value());
         QCOMPARE(**disconnected, Result::Ok);
 
+        // Frontend environment and CoreClient must only expose retained Last.fm
+        // application settings, never retained user session keys or user tokens.
+        QCOMPARE(runtime.client()->scrobbleApplicationSetting(u"lastfm.apiKey"_s), u"source-explicit-lastfm-key"_s);
+        QCOMPARE(runtime.client()->scrobbleApplicationSetting(u"lastfm.sharedSecret"_s), u"source-explicit-lastfm-secret"_s);
+        QVERIFY(runtime.client()->scrobbleApplicationSetting(u"lastfm.sessionKey"_s).isEmpty());
+        QVERIFY(runtime.client()->scrobbleApplicationSetting(u"listenbrainz.token"_s).isEmpty());
+        QVERIFY(runtime.client()->scrobbleApplicationSetting(ScrobbleDestinationConfig::tokenSettingKey(target)).isEmpty());
+        QCOMPARE(runtime.client()->lastFmApplicationFallback(u"lastfm.apiKey"_s),
+                 CoreClient::LastFmApplicationFallback::RetainedProfile);
+        QCOMPARE(runtime.client()->lastFmApplicationFallback(u"lastfm.sharedSecret"_s),
+                 CoreClient::LastFmApplicationFallback::RetainedProfile);
+
         auto window = runtime.makeWindow();
         QVERIFY(window);
         QAction *lastFmAction = nullptr;
@@ -393,6 +406,8 @@ private slots:
         QSignalSpy authUrlReady(runtime.client(), &CoreClient::lastFmAuthenticationUrlReady);
 
         bool clickedLogin = false;
+        QString keyPlaceholder;
+        QString secretPlaceholder;
         QTimer timer;
         timer.setSingleShot(true);
         QObject::connect(&timer, &QTimer::timeout, window.get(), [&] {
@@ -401,7 +416,11 @@ private slots:
             const auto close = qScopeGuard([dialog] { if (dialog && dialog->isVisible()) dialog->reject(); });
             auto *actionButton = dialog->findChild<QPushButton *>(u"lastfm.accountAction"_s);
             auto *storage = dialog->findChild<QComboBox *>(u"scrobbleStorageChoice"_s);
-            if (!actionButton || !storage) return;
+            auto *apiKey = dialog->findChild<QLineEdit *>(u"lastfm.apiKey"_s);
+            auto *sharedSecret = dialog->findChild<QLineEdit *>(u"lastfm.sharedSecret"_s);
+            if (!actionButton || !storage || !apiKey || !sharedSecret) return;
+            keyPlaceholder = apiKey->placeholderText();
+            secretPlaceholder = sharedSecret->placeholderText();
             if (!QTest::qWaitFor([actionButton] {
                 return actionButton->isEnabled() && actionButton->text() == u"Log in to Last.fm"_s;
             }, 6000)) return;
@@ -412,6 +431,10 @@ private slots:
         timer.start(0);
         lastFmAction->trigger();
         QVERIFY(clickedLogin);
+        QCOMPARE(keyPlaceholder, u"Using retained profile setting (leave blank)"_s);
+        QCOMPARE(secretPlaceholder, u"Using retained profile setting (leave blank)"_s);
+        QVERIFY(!keyPlaceholder.contains(QChar(0x2014)));
+        QVERIFY(!secretPlaceholder.contains(QChar(0x2014)));
         QVERIFY(!authUrlReady.isEmpty());
         QVERIFY(authUrlReady.first().first().toUrl().toString().contains(u"api_key=source-explicit-lastfm-key"_s));
 

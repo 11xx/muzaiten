@@ -124,8 +124,16 @@ public:
     bool isReady() const { return m_ready; }
     bool radioLoading() const { return m_snapshot.radioLoading; }
     PlaybackProfile activePlaybackProfile() const { return m_snapshot.playbackProfile; }
+    enum class LastFmApplicationFallback {
+        None,
+        RetainedProfile,
+        Environment,
+        BuiltInDefault,
+    };
     ScrobbleDestinationSet scrobbleDestinations() const;
     QString scrobbleApplicationSetting(const QString &key) const;
+    QString retainedLastFmApplicationSetting(const QString &key) const;
+    LastFmApplicationFallback lastFmApplicationFallback(const QString &key) const;
     QPair<QString, QString> lastFmApplicationCredentials() const;
     void removeScrobbleDestination(const QString &id, LibraryWriter &writer);
     const QHash<QString, ScrobbleRemovalStatus> &scrobbleRemovals() const { return m_scrobbleRemovals; }

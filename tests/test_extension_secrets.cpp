@@ -1,6 +1,7 @@
 #include "RuntimeFixture.h"
 #include "NavigationFixture.h"
 #include "db/Database.h"
+#include "db/SettingsMirror.h"
 #include "scrobble/LastFmScrobbler.h"
 #include "scrobble/ListenBrainzHub.h"
 #include "scrobble/ListenHistoryStore.h"
@@ -36,6 +37,7 @@
 #include <QInputDialog>
 #include <QLineEdit>
 #include <QPushButton>
+#include <QToolButton>
 #include <QSemaphore>
 #include <QThreadPool>
 #include <QtConcurrentRun>
@@ -2881,6 +2883,62 @@ private slots:
             QCOMPARE(server.countFor(u"/active/"_s), before + 1);
         }
 
+        // 6b. HTTP 200 arriving WHILE keyring Delete is held open, followed by
+        // Delete denial, must settle the retained 200 once without a second POST.
+        {
+            const int before = server.countFor(u"/active/"_s);
+            server.holdPrefix = u"/active/"_s;
+            QVERIFY(history->recordListen(owedTrack(), 1700000165, {activeId}) > 0);
+            core.listenBrainzHub()->uploadBacklog(activeId);
+            QTRY_COMPARE_WITH_TIMEOUT(server.heldSockets.size(), 1, 10000);
+            QCOMPARE(server.countFor(u"/active/"_s), before + 1);
+
+            fixture.mode = FaultService::HoldDelete;
+            const int deletesBefore = fixture.deletes;
+            const auto disconnected = std::make_shared<std::optional<SecretResult>>();
+            core.disconnectScrobbleCredential(activeId, [disconnected](SecretResult r) { *disconnected = r; });
+            QTRY_VERIFY(fixture.deletes == deletesBefore + 1 && !fixture.held.member().isEmpty());
+
+            // Release HTTP 200 while Delete is still held open.
+            server.holdPrefix.clear();
+            server.releaseHeld(200);
+            QTest::qWait(200);
+            QCOMPARE(history->pendingCount(activeId), 1);
+
+            // Now deny Delete: restoring the surviving route must settle the
+            // retained HTTP 200 once with zero second POST.
+            fixture.mode = FaultService::PersistentItemPersistentDefault;
+            QVERIFY(fixture.release({QVariant::fromValue(QDBusObjectPath(u"/org/freedesktop/secrets/prompt/fixture"_s))}));
+            QTRY_VERIFY(disconnected->has_value());
+            QCOMPARE(**disconnected, SecretResult::Denied);
+
+            QTRY_COMPARE_WITH_TIMEOUT(history->pendingCount(activeId), 0, 10000);
+            QTest::qWait(250);
+            QCOMPARE(server.countFor(u"/active/"_s), before + 1);
+        }
+
+        // 6c. Switching uploads offline and back online while HTTP 200 is held
+        // must keep tracking the live request and send zero duplicate POST.
+        {
+            const int before = server.countFor(u"/active/"_s);
+            server.holdPrefix = u"/active/"_s;
+            QVERIFY(history->recordListen(owedTrack(), 1700000168, {activeId}) > 0);
+            core.listenBrainzHub()->uploadBacklog(activeId);
+            QTRY_COMPARE_WITH_TIMEOUT(server.heldSockets.size(), 1, 10000);
+            QCOMPARE(server.countFor(u"/active/"_s), before + 1);
+
+            setOffline(core, true);
+            setOffline(core, false);
+            QTest::qWait(300);
+            QCOMPARE(server.countFor(u"/active/"_s), before + 1);
+            QCOMPARE(history->pendingCount(activeId), 1);
+
+            server.holdPrefix.clear();
+            server.releaseHeld(200);
+            QTRY_COMPARE_WITH_TIMEOUT(history->pendingCount(activeId), 0, 10000);
+            QCOMPARE(server.countFor(u"/active/"_s), before + 1);
+        }
+
         // 7. An actual endpoint change invalidates the old in-flight submission
         // so its stale failure cannot disable the new route.
         {
@@ -2907,6 +2965,103 @@ private slots:
         }
 
         QVERIFY(live.runtime.shutdown());
+    }
+
+    // Ordinary profiles must not expose user session credentials through
+    // CoreClient::scrobbleApplicationSetting and must advertise accurate
+    // per-field fallback copy in the Last.fm drawer.
+    void ordinaryLastFmDrawerPlaceholdersAndFrontendHygiene()
+    {
+        const QByteArray savedKey = qgetenv("LASTFM_API_KEY");
+        const QByteArray savedSecret = qgetenv("LASTFM_SHARED_SECRET");
+        const auto restoreEnv = qScopeGuard([&] {
+            if (savedKey.isNull()) qunsetenv("LASTFM_API_KEY");
+            else qputenv("LASTFM_API_KEY", savedKey);
+            if (savedSecret.isNull()) qunsetenv("LASTFM_SHARED_SECRET");
+            else qputenv("LASTFM_SHARED_SECRET", savedSecret);
+        });
+
+        qputenv("LASTFM_API_KEY", "ordinary-env-lastfm-key");
+        qputenv("LASTFM_SHARED_SECRET", "ordinary-env-lastfm-secret");
+
+        NavigationFixture runtime([] { return new RuntimeTest::InertPlayback; });
+        QVERIFY(runtime.start());
+        auto &core = runtime.core();
+        auto *client = runtime.client();
+
+        // Persist explicit editable Last.fm app credentials and user session secrets.
+        QVERIFY(core.database()->setSetting(u"lastfm.apiKey"_s, u"ordinary-explicit-key"_s));
+        QVERIFY(core.database()->setSetting(u"lastfm.sharedSecret"_s, u"ordinary-explicit-secret"_s));
+        QVERIFY(core.database()->setSetting(u"lastfm.sessionKey"_s, u"ordinary-user-session-secret"_s));
+        QVERIFY(core.database()->setSetting(u"listenbrainz.token"_s, u"ordinary-lb-user-token"_s));
+        {
+            const auto flushed = std::make_shared<std::optional<bool>>();
+            core.database()->settingsMirror()->flush(this, [flushed](bool ok) { *flushed = ok; });
+            QTRY_VERIFY(flushed->has_value() && **flushed);
+        }
+
+        // Frontend application-setting accessor must never expose user session credentials.
+        QCOMPARE(client->scrobbleApplicationSetting(u"lastfm.apiKey"_s), u"ordinary-explicit-key"_s);
+        QCOMPARE(client->scrobbleApplicationSetting(u"lastfm.sharedSecret"_s), u"ordinary-explicit-secret"_s);
+        QVERIFY(client->scrobbleApplicationSetting(u"lastfm.sessionKey"_s).isEmpty());
+        QVERIFY(client->scrobbleApplicationSetting(u"listenbrainz.token"_s).isEmpty());
+        QCOMPARE(client->lastFmApplicationFallback(u"lastfm.apiKey"_s),
+                 CoreClient::LastFmApplicationFallback::Environment);
+        QCOMPARE(client->lastFmApplicationFallback(u"lastfm.sharedSecret"_s),
+                 CoreClient::LastFmApplicationFallback::Environment);
+
+        auto window = runtime.makeWindow();
+        QVERIFY(window);
+        auto *lastFmAction = menuAction(*window, u"Last.fm API settings…"_s);
+        QVERIFY(lastFmAction);
+
+        // 1. With explicit editable values AND env defaults on an ordinary profile,
+        // placeholders must advertise environment fallback (not retained profile),
+        // and clearing both fields must resolve to the environment pair.
+        QString keyPlaceholderEnv;
+        QString secretPlaceholderEnv;
+        driveDialog(*window, [lastFmAction] { lastFmAction->trigger(); }, [&](QDialog &dialog) {
+            auto *apiKey = dialog.findChild<QLineEdit *>(u"lastfm.apiKey"_s);
+            auto *sharedSecret = dialog.findChild<QLineEdit *>(u"lastfm.sharedSecret"_s);
+            QVERIFY(apiKey && sharedSecret);
+            QCOMPARE(apiKey->text(), u"ordinary-explicit-key"_s);
+            QCOMPARE(sharedSecret->text(), u"ordinary-explicit-secret"_s);
+            keyPlaceholderEnv = apiKey->placeholderText();
+            secretPlaceholderEnv = sharedSecret->placeholderText();
+            apiKey->clear();
+            sharedSecret->clear();
+        });
+        QCOMPARE(keyPlaceholderEnv, u"Using environment setting (leave blank)"_s);
+        QCOMPARE(secretPlaceholderEnv, u"Using environment setting (leave blank)"_s);
+        QVERIFY(!keyPlaceholderEnv.contains(QChar(0x2014)));
+        QVERIFY(!secretPlaceholderEnv.contains(QChar(0x2014)));
+        QCOMPARE(client->lastFmApplicationCredentials(),
+                 (QPair<QString, QString>{u"ordinary-env-lastfm-key"_s, u"ordinary-env-lastfm-secret"_s}));
+
+        // 2. With env defaults cleared (and empty build defaults), the drawer
+        // must open expanded with required placeholders per field.
+        qunsetenv("LASTFM_API_KEY");
+        qunsetenv("LASTFM_SHARED_SECRET");
+        QString keyPlaceholderNone;
+        QString secretPlaceholderNone;
+        bool drawerExpanded = false;
+        driveDialog(*window, [lastFmAction] { lastFmAction->trigger(); }, [&](QDialog &dialog) {
+            auto *apiKey = dialog.findChild<QLineEdit *>(u"lastfm.apiKey"_s);
+            auto *sharedSecret = dialog.findChild<QLineEdit *>(u"lastfm.sharedSecret"_s);
+            auto *toggle = dialog.findChild<QToolButton *>(u"lastfm.credentialsDrawerToggle"_s);
+            QVERIFY(apiKey && sharedSecret && toggle);
+            keyPlaceholderNone = apiKey->placeholderText();
+            secretPlaceholderNone = sharedSecret->placeholderText();
+            drawerExpanded = toggle->isChecked();
+        });
+        QCOMPARE(keyPlaceholderNone, u"Required: your Last.fm API key"_s);
+        QCOMPARE(secretPlaceholderNone, u"Required: your Last.fm shared secret"_s);
+        QVERIFY(drawerExpanded);
+        QVERIFY(!keyPlaceholderNone.contains(QChar(0x2014)));
+        QVERIFY(!secretPlaceholderNone.contains(QChar(0x2014)));
+
+        window.reset();
+        QVERIFY(runtime.shutdown());
     }
 
     // The prior process shut down after the storage and upstream failures.

@@ -1000,6 +1000,9 @@ ExtensionSecrets &AppCore::scrobbleSecrets() const
 
 QString AppCore::scrobbleApplicationSetting(const QString &key) const
 {
+    if (key != QLatin1String("lastfm.apiKey") && key != QLatin1String("lastfm.sharedSecret")) {
+        return {};
+    }
     const auto configured = scrobbleSettings().setting(key);
     if (!configured.isEmpty()) return configured;
     if (m_deliveryPath.legacyBridge && m_selectedHistory) return m_retainedScrobbles.value(key);

@@ -53,18 +53,20 @@ private:
         QString account = {};
     };
     struct PendingDisconnect {
-        Backend backend;
+        std::optional<Backend> backend;
         QString slot;
+        bool clearLegacy = false;
         bool deleted = false;
     };
 
     QString legacy(const QString &id) const;
     QString originalSetting(const QString &key) const;
     Route route(const QString &id) const;
-    bool publish(const QString &id, const Route &route);
-    bool markPendingDisconnect(const QString &id, Backend backend, const QString &slot);
+    bool publish(const QString &id, const Route &route, bool keepPendingLegacyCleanup = false);
+    bool markPendingDisconnect(const QString &id, Backend backend, const QString &slot, bool clearLegacy);
     bool clearPendingDisconnect(const QString &id);
-    void finishDisconnectCleanup(const QString &id, const Done &done);
+    void completeLegacyDisconnectCleanup(const QString &id, Done done);
+    void finalizePendingDisconnect(const QString &id, bool clearLegacy, Done done);
     bool startMutation(const QString &id, const Done &done);
     void finishMutation(const QString &id, const Done &done, Result result);
     void copy(const QString &id, Backend backend, Value input, bool adopting, Done done, Epoch auth = {}, QString account = {});

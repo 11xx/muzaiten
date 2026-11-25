@@ -212,10 +212,15 @@ public:
     // Drops the destination's undelivered obligations, leaving local history and
     // anything already delivered intact. Returns rows dropped.
     int clearPending(const QString &destinationId);
+    int clearPending(const QStringList &destinationIds);
     // Enqueues listens for a destination that does not already owe them.
     int markOwed(const QString &destinationId, const QList<qint64> &ids);
+    int markOwed(const QHash<QString, QList<qint64>> &idsByDestination,
+                 QHash<QString, int> *perDestinationCounts = nullptr);
     // Forgets a destination entirely: every delivery row it owns, sent or not.
     int forgetDestination(const QString &destinationId);
+
+    static bool ensureBridgedPendingOpSchema(QSqlDatabase &database, QString *error = nullptr);
 
     QList<HistoryRow> historyRows(int limit, int offset = 0) const;
 
@@ -264,9 +269,11 @@ private:
     // two reserved destinations, once, under its own idempotence marker.
     bool migrateLegacyDeliveries();
     int deliveryCount(const QString &destinationId, bool sent) const;
+    bool ensureMainFullSync();
+    bool flushMainWalSync();
     bool ensureAdoptedWriteDb();
     bool reconcilePendingBridgedOps();
-    void clearPendingBridgedOps(const QStringList &opIds);
+    bool clearPendingBridgedOps(const QStringList &opIds, bool recordError);
     bool deleteLegacyDeliveriesByIds(const QString &destinationId, const QList<qint64> &ids, int *deletedCount);
     QString bridgedPendingOpFilter(const QString &deliveryAlias, bool clearOnlyNonBridged = false,
                                    const QString &adoptedAlias = {}) const;
@@ -279,8 +286,12 @@ private:
     QStringList m_pendingBatchCleanupOps;
     bool m_readOnly = false;
     bool m_inBatch = false;
+    bool m_batchHasWrites = false;
+    bool m_batchDirtiedMain = false;
+    bool m_mainSyncFull = false;
     bool m_ready = false;
     bool m_bridgedDeliveries = false;
     bool m_hasBridgedPendingOpsTable = false;
+    bool m_hasBridgedPendingListensTable = false;
     mutable QString m_lastError;
 };

@@ -5122,24 +5122,35 @@ void MainWindow::showLastFmSettings()
         : m_librarySettings;
 
     // --- Credentials drawer ---
-    // Collapsed by default when build/env defaults or retained profile settings
-    // supply both key and secret; expanded otherwise so users who must supply
-    // their own see the fields.
-    const bool hasDefaults = hasDefaultLastFmCredentials();
-    const bool hasRetainedCredentials = m_core
-        && !m_core->scrobbleApplicationSetting(QStringLiteral("lastfm.apiKey")).trimmed().isEmpty()
-        && !m_core->scrobbleApplicationSetting(QStringLiteral("lastfm.sharedSecret")).trimmed().isEmpty();
-    const bool hasFallbackCredentials = hasDefaults || hasRetainedCredentials;
-    const QString keyPlaceholder = hasRetainedCredentials
-        ? QStringLiteral("Using retained profile setting (leave blank)")
-        : (hasDefaults ? QStringLiteral("Using built-in default (leave blank)")
-                       : QStringLiteral("Required: your Last.fm API key"));
-    const QString secretPlaceholder = hasRetainedCredentials
-        ? QStringLiteral("Using retained profile setting (leave blank)")
-        : (hasDefaults ? QStringLiteral("Using built-in default (leave blank)")
-                       : QStringLiteral("Required: your Last.fm shared secret"));
+    // Collapsed by default when fallback sources supply both key and secret;
+    // expanded otherwise so users who must supply their own see the fields.
+    using Fallback = CoreClient::LastFmApplicationFallback;
+    const Fallback keyFallback = m_core
+        ? m_core->lastFmApplicationFallback(QStringLiteral("lastfm.apiKey"))
+        : Fallback::None;
+    const Fallback secretFallback = m_core
+        ? m_core->lastFmApplicationFallback(QStringLiteral("lastfm.sharedSecret"))
+        : Fallback::None;
+    const bool hasFallbackCredentials =
+        keyFallback != Fallback::None && secretFallback != Fallback::None;
+    const auto placeholderFor = [](Fallback fallback, const QString &requiredCopy) {
+        switch (fallback) {
+        case Fallback::RetainedProfile:
+            return QStringLiteral("Using retained profile setting (leave blank)");
+        case Fallback::Environment:
+            return QStringLiteral("Using environment setting (leave blank)");
+        case Fallback::BuiltInDefault:
+            return QStringLiteral("Using built-in default (leave blank)");
+        case Fallback::None:
+            return requiredCopy;
+        }
+        Q_UNREACHABLE();
+    };
+    const QString keyPlaceholder = placeholderFor(keyFallback, QStringLiteral("Required: your Last.fm API key"));
+    const QString secretPlaceholder = placeholderFor(secretFallback, QStringLiteral("Required: your Last.fm shared secret"));
 
     auto *drawerToggle = new QToolButton(&dialog);
+    drawerToggle->setObjectName(QStringLiteral("lastfm.credentialsDrawerToggle"));
     drawerToggle->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     drawerToggle->setText(QStringLiteral("API credentials"));
     drawerToggle->setCheckable(true);
@@ -5152,6 +5163,8 @@ void MainWindow::showLastFmSettings()
     form->setContentsMargins(16, 0, 0, 0);
     auto *apiKey = new QLineEdit(scrobbleSettings->setting(QStringLiteral("lastfm.apiKey")), credWidget);
     auto *sharedSecret = new QLineEdit(scrobbleSettings->setting(QStringLiteral("lastfm.sharedSecret")), credWidget);
+    apiKey->setObjectName(QStringLiteral("lastfm.apiKey"));
+    sharedSecret->setObjectName(QStringLiteral("lastfm.sharedSecret"));
     apiKey->setPlaceholderText(keyPlaceholder);
     sharedSecret->setPlaceholderText(secretPlaceholder);
     sharedSecret->setEchoMode(QLineEdit::Password);

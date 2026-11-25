@@ -24,11 +24,16 @@ class SnapshotPublisher;
 class SettingsMirror;
 namespace muzaiten::domain { class GenerationId; class CorePath; class HistoryPath; struct PlaylistCommand; }
 
+struct RetainedLastFmApplicationConfig {
+    QString apiKey;
+    QString sharedSecret;
+};
+
 struct RuntimeEnvironment {
     std::shared_ptr<SettingsMirror> stateSettings;
     std::shared_ptr<SettingsMirror> librarySettings;
     std::shared_ptr<SettingsMirror> scrobbleSettings;
-    QHash<QString, QString> retainedScrobbleSettings;
+    RetainedLastFmApplicationConfig retainedLastFmApplication;
     StoreFile libraryPath, playlistPath, historyPath, settingsPath;
     QString featuresPath, artworkPath;
     QStringList storageWarnings;

@@ -3,6 +3,7 @@
 #include "scrobble/ScrobbleDeliveryStore.h"
 
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -10,6 +11,7 @@
 #include <QSqlDatabase>
 #include <QSqlQuery>
 #include <QTemporaryDir>
+#include <QUuid>
 #include <QVariant>
 #include <QtTest>
 
@@ -55,6 +57,11 @@ private slots:
     void bridgedClearAndForgetLeaveBothStoresUntouchedOnAdoptedFailure();
     void bridgedClearAndForgetRecoverAfterInterruptionBetweenWalCommits();
     void bridgedMarkOwedRestoresClearedBridgedAndNativeAndPreservesSent();
+    void bridgedClearForgetAndReconcileSyncHistoryWalBeforeIntentRetirement();
+    void bridgedMixedMarkOwedRecoversCompleteSelectionAfterInterruption();
+    void bridgedSurvivingClearIntentBlocksLaterMarkOwedUntilRetired();
+    void bridgedMultiDestinationClearPendingRollsBackAllOnSecondDestinationFailure();
+    void scrobbleQueueRetriesAfterTemporaryReconciliationFailure();
 
 private:
     // A history database as an earlier build left it: fixed owed_*/sent_*
@@ -1472,6 +1479,492 @@ void TestListenHistory::bridgedMarkOwedRestoresClearedBridgedAndNativeAndPreserv
     QVERIFY(byId.value(bridgedSent).owedTo(target) && byId.value(bridgedSent).sentTo(target));
     QVERIFY(byId.value(nativePending).owedTo(target) && !byId.value(nativePending).sentTo(target));
     QVERIFY(byId.value(nativeSent).owedTo(target) && byId.value(nativeSent).sentTo(target));
+}
+
+void TestListenHistory::bridgedClearForgetAndReconcileSyncHistoryWalBeforeIntentRetirement()
+{
+    auto mainSyncLevel = [](const ListenHistoryStore &store) {
+        const QString connName = QStringLiteral("muzaiten-history-%1").arg(reinterpret_cast<quintptr>(&store));
+        QSqlDatabase db = QSqlDatabase::database(connName, false);
+        if (!db.isValid() || !db.isOpen()) return -1;
+        QSqlQuery q(db);
+        if (!q.exec(QStringLiteral("PRAGMA main.synchronous")) || !q.next()) return -1;
+        return q.value(0).toInt();
+    };
+    auto copyDbAndSidecars = [](const QString &srcDb, const QString &dstDb) {
+        for (const QString &suffix : {QString(), QStringLiteral("-wal"), QStringLiteral("-shm")}) {
+            const QString src = srcDb + suffix;
+            const QString dst = dstDb + suffix;
+            QFile::remove(dst);
+            if (QFile::exists(src) && !QFile::copy(src, dst)) return false;
+        }
+        return true;
+    };
+
+    // 1. Direct clearPending and forgetDestination enable PRAGMA main.synchronous=FULL
+    // and produce a durable live WAL snapshot before connection close.
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString historyPath = dir.filePath(QStringLiteral("history.sqlite"));
+        const QString deliveryPath = dir.filePath(QStringLiteral("scrobble-delivery.sqlite"));
+        const QString target = QStringLiteral("4f32f046-df07-4be8-9d8b-6d7a8e6f1b2c");
+
+        ListenHistoryStore store(historyPath);
+        QVERIFY(store.isOpen());
+        QCOMPARE(mainSyncLevel(store), 1); // NORMAL before bridge binding
+        const qint64 bridged = store.recordListen(makeTrack(QStringLiteral("Bridged")), 1000, {target});
+        const qint64 native = store.recordListen(makeTrack(QStringLiteral("Native")), 2000, {target});
+        QVERIFY(bridged > 0 && native > 0);
+        {
+            ScrobbleDeliveryStore delivery({StoreFixtureFile::at(deliveryPath), ScrobbleDeliveryStore::legacyGeneration});
+            QVERIFY(delivery.isOpen());
+            QVERIFY(delivery.seedLegacy(bridged, 1000, makeTrack(QStringLiteral("Bridged")), target, false));
+        }
+        QVERIFY(store.bindBridgedDeliveries(deliveryPath));
+        QCOMPARE(mainSyncLevel(store), 2); // FULL once bridged
+
+        QCOMPARE(store.clearPending(target), 2);
+        QCOMPARE(mainSyncLevel(store), 2);
+
+        // Snapshot both DBs and WALs BEFORE closing `store`.
+        QTemporaryDir snapDir;
+        QVERIFY(snapDir.isValid());
+        const QString snapHistory = snapDir.filePath(QStringLiteral("history.sqlite"));
+        const QString snapDelivery = snapDir.filePath(QStringLiteral("scrobble-delivery.sqlite"));
+        QVERIFY(copyDbAndSidecars(historyPath, snapHistory));
+        QVERIFY(copyDbAndSidecars(deliveryPath, snapDelivery));
+        {
+            ListenHistoryStore ro(snapHistory, ListenHistoryStore::Access::ReadOnly);
+            QVERIFY(ro.isOpen());
+            QVERIFY(ro.bindBridgedDeliveries(snapDelivery));
+            QCOMPARE(ro.pendingCount(target), 0);
+            QVERIFY(ro.unsent(target, 10).isEmpty());
+        }
+    }
+
+    // 2. Batched clearPending and forgetDestination enable FULL sync before beginBatch
+    // and sync main before commitBatch retires the pending op intent.
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString historyPath = dir.filePath(QStringLiteral("history.sqlite"));
+        const QString deliveryPath = dir.filePath(QStringLiteral("scrobble-delivery.sqlite"));
+        const QString target = QStringLiteral("4f32f046-df07-4be8-9d8b-6d7a8e6f1b2c");
+        {
+            ListenHistoryStore seed(historyPath);
+            QVERIFY(seed.isOpen());
+            const qint64 bridged = seed.recordListen(makeTrack(QStringLiteral("Bridged")), 1000, {target});
+            const qint64 native = seed.recordListen(makeTrack(QStringLiteral("Native")), 2000, {target});
+            QVERIFY(bridged > 0 && native > 0);
+            ScrobbleDeliveryStore delivery({StoreFixtureFile::at(deliveryPath), ScrobbleDeliveryStore::legacyGeneration});
+            QVERIFY(delivery.isOpen());
+            QVERIFY(delivery.seedLegacy(bridged, 1000, makeTrack(QStringLiteral("Bridged")), target, false));
+        }
+
+        ListenHistoryStore writer(historyPath);
+        QVERIFY(writer.isOpen());
+        writer.setBridgedDeliveriesPath(deliveryPath);
+        QCOMPARE(mainSyncLevel(writer), 2);
+        QVERIFY(writer.beginBatch());
+        QCOMPARE(mainSyncLevel(writer), 2);
+        QCOMPARE(writer.forgetDestination(target), 3);
+        QVERIFY(writer.commitBatch());
+        QCOMPARE(mainSyncLevel(writer), 2);
+
+        QTemporaryDir snapDir;
+        QVERIFY(snapDir.isValid());
+        const QString snapHistory = snapDir.filePath(QStringLiteral("history.sqlite"));
+        const QString snapDelivery = snapDir.filePath(QStringLiteral("scrobble-delivery.sqlite"));
+        QVERIFY(copyDbAndSidecars(historyPath, snapHistory));
+        QVERIFY(copyDbAndSidecars(deliveryPath, snapDelivery));
+        {
+            ListenHistoryStore ro(snapHistory, ListenHistoryStore::Access::ReadOnly);
+            QVERIFY(ro.isOpen());
+            QVERIFY(ro.bindBridgedDeliveries(snapDelivery));
+            QCOMPARE(ro.pendingCount(target), 0);
+            QCOMPARE(ro.sentCount(target), 0);
+        }
+    }
+
+    // 3. Reconciliation on reopen uses PRAGMA main.synchronous=FULL before retiring the intent.
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString historyPath = dir.filePath(QStringLiteral("history.sqlite"));
+        const QString deliveryPath = dir.filePath(QStringLiteral("scrobble-delivery.sqlite"));
+        const QString target = QStringLiteral("4f32f046-df07-4be8-9d8b-6d7a8e6f1b2c");
+        qint64 native = 0;
+        {
+            ListenHistoryStore seed(historyPath);
+            QVERIFY(seed.isOpen());
+            native = seed.recordListen(makeTrack(QStringLiteral("Native")), 1000, {target});
+            QVERIFY(native > 0);
+            ScrobbleDeliveryStore delivery({StoreFixtureFile::at(deliveryPath), ScrobbleDeliveryStore::legacyGeneration});
+            QVERIFY(delivery.isOpen());
+        }
+        {
+            const QString conn = QStringLiteral("seed-reconcile-sync");
+            {
+                QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
+                db.setDatabaseName(deliveryPath);
+                QVERIFY(db.open());
+                QSqlQuery q(db);
+                QVERIFY(q.prepare(QStringLiteral(
+                    "INSERT INTO scrobble_bridge_pending_op(op_id, kind, destination_id, cutoff_listen_id) "
+                    "VALUES('op-sync-1', 'clear_pending', ?, ?)")));
+                q.addBindValue(target);
+                q.addBindValue(native);
+                QVERIFY(q.exec());
+                db.close();
+            }
+            QSqlDatabase::removeDatabase(conn);
+        }
+
+        ListenHistoryStore reopened(historyPath);
+        QVERIFY(reopened.isOpen());
+        QVERIFY(reopened.bindBridgedDeliveries(deliveryPath));
+        QCOMPARE(mainSyncLevel(reopened), 2);
+        QCOMPARE(reopened.pendingCount(target), 0);
+    }
+}
+
+void TestListenHistory::bridgedMixedMarkOwedRecoversCompleteSelectionAfterInterruption()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString historyPath = dir.filePath(QStringLiteral("history.sqlite"));
+    const QString deliveryPath = dir.filePath(QStringLiteral("scrobble-delivery.sqlite"));
+    const QString target = ListenHistoryStore::LastFm;
+
+    qint64 bridged = 0;
+    qint64 native = 0;
+    {
+        ListenHistoryStore seed(historyPath);
+        QVERIFY(seed.isOpen());
+        bridged = seed.recordListen(makeTrack(QStringLiteral("Bridged")), 1000, {target});
+        native = seed.recordListen(makeTrack(QStringLiteral("Native")), 2000, {target});
+        QVERIFY(bridged > 0 && native > 0);
+        ScrobbleDeliveryStore delivery({StoreFixtureFile::at(deliveryPath), ScrobbleDeliveryStore::legacyGeneration});
+        QVERIFY(delivery.isOpen());
+        QVERIFY(delivery.seedLegacy(bridged, 1000, makeTrack(QStringLiteral("Bridged")), target, false));
+        QVERIFY(seed.bindBridgedDeliveries(deliveryPath));
+        QCOMPARE(seed.clearPending(target), 2);
+        QCOMPARE(seed.pendingCount(target), 0);
+    }
+
+    auto pendingOpCount = [&](const QString &table) {
+        const QString conn = QStringLiteral("mark-owed-count-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+        int count = -1;
+        {
+            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
+            db.setDatabaseName(deliveryPath);
+            if (db.open()) {
+                QSqlQuery q(db);
+                if (q.exec(QStringLiteral("SELECT COUNT(*) FROM ") + table) && q.next()) {
+                    count = q.value(0).toInt();
+                }
+                db.close();
+            }
+        }
+        QSqlDatabase::removeDatabase(conn);
+        return count;
+    };
+
+    // Simulate interruption / EIO on history.sqlite-wal after Phase 1 committed
+    // adopted.scrobble_delivery + durable mark_owed intent: rolling back the
+    // history batch leaves main without native's delivery row while the intent
+    // remains durable in scrobble-delivery.sqlite.
+    {
+        ListenHistoryStore writer(historyPath);
+        QVERIFY(writer.isOpen());
+        writer.setBridgedDeliveriesPath(deliveryPath);
+        QVERIFY(writer.beginBatch());
+        QCOMPARE(writer.markOwed(target, {bridged, native}), 2);
+        writer.rollbackBatch();
+    }
+    QCOMPARE(pendingOpCount(QStringLiteral("scrobble_bridge_pending_op")), 1);
+    QCOMPARE(pendingOpCount(QStringLiteral("scrobble_bridge_pending_listen")), 2);
+
+    // Read-only reopen sees the complete selected set (both bridged and native).
+    {
+        ListenHistoryStore ro(historyPath, ListenHistoryStore::Access::ReadOnly);
+        QVERIFY(ro.isOpen());
+        QVERIFY(ro.bindBridgedDeliveries(deliveryPath));
+        QCOMPARE(ro.pendingCount(target), 2);
+        const auto nativeUnsent = ro.unsent(target, 10);
+        QCOMPARE(nativeUnsent.size(), 1);
+        QCOMPARE(nativeUnsent.first().id, native);
+
+        const auto rows = ro.historyRows(10);
+        QHash<qint64, ListenHistoryStore::HistoryRow> byId;
+        for (const auto &row : rows) byId.insert(row.id, row);
+        QVERIFY(byId.value(bridged).owedTo(target) && !byId.value(bridged).sentTo(target));
+        QVERIFY(byId.value(native).owedTo(target) && !byId.value(native).sentTo(target));
+    }
+
+    // Read-write reopen reconciles main, retires the mark_owed intent, and
+    // preserves both listens as pending.
+    {
+        ListenHistoryStore rw(historyPath);
+        QVERIFY(rw.isOpen());
+        QVERIFY(rw.bindBridgedDeliveries(deliveryPath));
+        QCOMPARE(pendingOpCount(QStringLiteral("scrobble_bridge_pending_op")), 0);
+        QCOMPARE(pendingOpCount(QStringLiteral("scrobble_bridge_pending_listen")), 0);
+        QCOMPARE(rw.pendingCount(target), 2);
+        const auto nativeUnsent = rw.unsent(target, 10);
+        QCOMPARE(nativeUnsent.size(), 1);
+        QCOMPARE(nativeUnsent.first().id, native);
+    }
+}
+
+void TestListenHistory::bridgedSurvivingClearIntentBlocksLaterMarkOwedUntilRetired()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString historyPath = dir.filePath(QStringLiteral("history.sqlite"));
+    const QString deliveryPath = dir.filePath(QStringLiteral("scrobble-delivery.sqlite"));
+    const QString target = ListenHistoryStore::LastFm;
+
+    qint64 bridged = 0;
+    qint64 native = 0;
+    {
+        ListenHistoryStore seed(historyPath);
+        QVERIFY(seed.isOpen());
+        bridged = seed.recordListen(makeTrack(QStringLiteral("Bridged")), 1000, {target});
+        native = seed.recordListen(makeTrack(QStringLiteral("Native")), 2000, {target});
+        QVERIFY(bridged > 0 && native > 0);
+        ScrobbleDeliveryStore delivery({StoreFixtureFile::at(deliveryPath), ScrobbleDeliveryStore::legacyGeneration});
+        QVERIFY(delivery.isOpen());
+        QVERIFY(delivery.seedLegacy(bridged, 1000, makeTrack(QStringLiteral("Bridged")), target, false));
+    }
+
+    auto execDelivery = [&](const QString &sql) {
+        const QString conn = QStringLiteral("surviving-op-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+        bool ok = false;
+        {
+            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
+            db.setDatabaseName(deliveryPath);
+            if (db.open()) {
+                QSqlQuery q(db);
+                ok = q.exec(sql);
+                db.close();
+            }
+        }
+        QSqlDatabase::removeDatabase(conn);
+        return ok;
+    };
+
+    // Block deletion of scrobble_bridge_pending_op so clearPending leaves its
+    // clear_pending intent unretired.
+    QVERIFY(execDelivery(QStringLiteral(
+        "CREATE TRIGGER reject_pending_op_delete BEFORE DELETE ON scrobble_bridge_pending_op "
+        "BEGIN SELECT RAISE(ABORT, 'retire blocked'); END")));
+
+    {
+        ListenHistoryStore store(historyPath);
+        QVERIFY(store.isOpen());
+        QVERIFY(store.bindBridgedDeliveries(deliveryPath));
+        QCOMPARE(store.clearPending(target), 2);
+        QCOMPARE(store.pendingCount(target), 0);
+
+        // Subsequent markOwed must fail while the earlier clear intent cannot retire.
+        QCOMPARE(store.markOwed(target, {bridged, native}), -1);
+    }
+
+    // Batched writer markOwed must also fail while the stale clear intent cannot retire.
+    {
+        ListenHistoryStore writer(historyPath);
+        QVERIFY(writer.isOpen());
+        writer.setBridgedDeliveriesPath(deliveryPath);
+        QVERIFY(writer.beginBatch());
+        QCOMPARE(writer.markOwed(target, {bridged, native}), -1);
+        writer.rollbackBatch();
+    }
+
+    // Reopening read-write cannot report bound while retirement is blocked.
+    {
+        ListenHistoryStore blocked(historyPath);
+        QVERIFY(blocked.isOpen());
+        QVERIFY(!blocked.bindBridgedDeliveries(deliveryPath));
+    }
+
+    // Lift the trigger: recovery retires the stale clear intent cleanly and
+    // subsequent markOwed survives all future read-write and read-only binds.
+    QVERIFY(execDelivery(QStringLiteral("DROP TRIGGER reject_pending_op_delete")));
+
+    {
+        ListenHistoryStore writer(historyPath);
+        QVERIFY(writer.isOpen());
+        writer.setBridgedDeliveriesPath(deliveryPath);
+        QVERIFY(writer.beginBatch());
+        QCOMPARE(writer.markOwed(target, {bridged, native}), 2);
+        QVERIFY(writer.commitBatch());
+    }
+
+    {
+        ListenHistoryStore rw(historyPath);
+        QVERIFY(rw.isOpen());
+        QVERIFY(rw.bindBridgedDeliveries(deliveryPath));
+        QCOMPARE(rw.pendingCount(target), 2);
+        const auto nativeUnsent = rw.unsent(target, 10);
+        QCOMPARE(nativeUnsent.size(), 1);
+        QCOMPARE(nativeUnsent.first().id, native);
+    }
+    {
+        ListenHistoryStore ro(historyPath, ListenHistoryStore::Access::ReadOnly);
+        QVERIFY(ro.isOpen());
+        QVERIFY(ro.bindBridgedDeliveries(deliveryPath));
+        QCOMPARE(ro.pendingCount(target), 2);
+        const auto nativeUnsent = ro.unsent(target, 10);
+        QCOMPARE(nativeUnsent.size(), 1);
+        QCOMPARE(nativeUnsent.first().id, native);
+    }
+}
+
+void TestListenHistory::bridgedMultiDestinationClearPendingRollsBackAllOnSecondDestinationFailure()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString historyPath = dir.filePath(QStringLiteral("history.sqlite"));
+    const QString deliveryPath = dir.filePath(QStringLiteral("scrobble-delivery.sqlite"));
+    const QString lastFm = ListenHistoryStore::LastFm;
+    const QString lb = ListenHistoryStore::ListenBrainz;
+
+    {
+        ListenHistoryStore seed(historyPath);
+        QVERIFY(seed.isOpen());
+        const qint64 l1 = seed.recordListen(makeTrack(QStringLiteral("One")), 1000, {lastFm, lb});
+        const qint64 l2 = seed.recordListen(makeTrack(QStringLiteral("Two")), 2000, {lastFm, lb});
+        QVERIFY(l1 > 0 && l2 > 0);
+        seed.markSent(lb, {l1});
+        ScrobbleDeliveryStore delivery({StoreFixtureFile::at(deliveryPath), ScrobbleDeliveryStore::legacyGeneration});
+        QVERIFY(delivery.isOpen());
+        QVERIFY(delivery.seedLegacy(l1, 1000, makeTrack(QStringLiteral("One")), lastFm, false));
+        QVERIFY(delivery.seedLegacy(l1, 1000, makeTrack(QStringLiteral("One")), lb, true));
+        QVERIFY(delivery.seedLegacy(l2, 2000, makeTrack(QStringLiteral("Two")), lb, false));
+    }
+
+    auto execDelivery = [&](const QString &sql) {
+        const QString conn = QStringLiteral("multi-clear-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+        bool ok = false;
+        {
+            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
+            db.setDatabaseName(deliveryPath);
+            if (db.open()) {
+                QSqlQuery q(db);
+                ok = q.exec(sql);
+                db.close();
+            }
+        }
+        QSqlDatabase::removeDatabase(conn);
+        return ok;
+    };
+
+    QVERIFY(execDelivery(QStringLiteral(
+        "CREATE TRIGGER reject_lb_update BEFORE UPDATE ON scrobble_delivery "
+        "WHEN OLD.destination_id = 'listenbrainz' "
+        "BEGIN SELECT RAISE(ABORT, 'second destination rejected'); END")));
+
+    ListenHistoryStore store(historyPath);
+    QVERIFY(store.isOpen());
+    QVERIFY(store.bindBridgedDeliveries(deliveryPath));
+    QCOMPARE(store.pendingCount(lastFm), 2);
+    QCOMPARE(store.pendingCount(lb), 1);
+    QCOMPARE(store.sentCount(lb), 1);
+
+    // Clearing both destinations together must fail atomically with zero
+    // pending listens cleared for either Last.fm or ListenBrainz.
+    QCOMPARE(store.clearPending(QStringList{lastFm, lb}), -1);
+    QCOMPARE(store.pendingCount(lastFm), 2);
+    QCOMPARE(store.pendingCount(lb), 1);
+    QCOMPARE(store.sentCount(lb), 1);
+
+    QVERIFY(execDelivery(QStringLiteral("DROP TRIGGER reject_lb_update")));
+    QCOMPARE(store.clearPending(QStringList{lastFm, lb}), 3);
+    QCOMPARE(store.pendingCount(lastFm), 0);
+    QCOMPARE(store.pendingCount(lb), 0);
+    QCOMPARE(store.sentCount(lb), 1);
+}
+
+void TestListenHistory::scrobbleQueueRetriesAfterTemporaryReconciliationFailure()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString historyPath = dir.filePath(QStringLiteral("history.sqlite"));
+    const QString deliveryPath = dir.filePath(QStringLiteral("scrobble-delivery.sqlite"));
+    const QString target = ListenHistoryStore::ListenBrainz;
+
+    qint64 second = 0;
+    {
+        ListenHistoryStore seed(historyPath);
+        QVERIFY(seed.isOpen());
+        QVERIFY(seed.recordListen(makeTrack(QStringLiteral("One")), 1000, {target}) > 0);
+        second = seed.recordListen(makeTrack(QStringLiteral("Two")), 2000, {target});
+        QVERIFY(second > 0);
+        ScrobbleDeliveryStore delivery({StoreFixtureFile::at(deliveryPath), ScrobbleDeliveryStore::legacyGeneration});
+        QVERIFY(delivery.isOpen());
+    }
+    {
+        const QString conn = QStringLiteral("queue-retry-seed");
+        {
+            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
+            db.setDatabaseName(deliveryPath);
+            QVERIFY(db.open());
+            QSqlQuery q(db);
+            QVERIFY(q.prepare(QStringLiteral(
+                "INSERT INTO scrobble_bridge_pending_op(op_id, kind, destination_id, cutoff_listen_id) "
+                "VALUES('op-queue-1', 'clear_pending', ?, ?)")));
+            q.addBindValue(target);
+            q.addBindValue(second);
+            QVERIFY(q.exec());
+            db.close();
+        }
+        QSqlDatabase::removeDatabase(conn);
+    }
+    auto execHistory = [&](const QString &sql) {
+        const QString conn = QStringLiteral("queue-retry-hist-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+        bool ok = false;
+        {
+            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
+            db.setDatabaseName(historyPath);
+            if (db.open()) {
+                QSqlQuery q(db);
+                ok = q.exec(sql);
+                db.close();
+            }
+        }
+        QSqlDatabase::removeDatabase(conn);
+        return ok;
+    };
+
+    QVERIFY(execHistory(QStringLiteral(
+        "CREATE TRIGGER reject_queue_replay_delete BEFORE DELETE ON listen_deliveries "
+        "BEGIN SELECT RAISE(ABORT, 'temporary replay refusal'); END")));
+
+    const StoreFile legacyFile = StoreFixtureFile::at(historyPath);
+    const ScrobbleDeliveryPath deliverySpec{StoreFixtureFile::at(deliveryPath), {}, /*legacyBridge=*/true};
+    ScrobbleQueue queue;
+    queue.select(legacyFile, deliverySpec);
+    QVERIFY(!queue.isOpen());
+
+    // Lift the fault and record a third listen; reselecting the exact same
+    // paths on the existing ScrobbleQueue must retry, reconcile, and reopen.
+    QVERIFY(execHistory(QStringLiteral("DROP TRIGGER reject_queue_replay_delete")));
+    qint64 third = 0;
+    {
+        ListenHistoryStore extra(historyPath);
+        QVERIFY(extra.isOpen());
+        third = extra.recordListen(makeTrack(QStringLiteral("Three")), 3000, {target});
+        QVERIFY(third > 0);
+    }
+
+    queue.select(legacyFile, deliverySpec);
+    QVERIFY(queue.isOpen());
+    QCOMPARE(queue.pendingCount(target), 1);
+    const auto deliverable = queue.unsent(target, 10);
+    QCOMPARE(deliverable.size(), 1);
+    QCOMPARE(deliverable.first().id, QString::number(third));
 }
 
 QTEST_GUILESS_MAIN(TestListenHistory)

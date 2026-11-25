@@ -15,6 +15,7 @@
 #include <QUrl>
 
 #include <memory>
+#include <optional>
 
 class QNetworkReply;
 
@@ -78,15 +79,34 @@ private:
         NowPlaying,
         Scrobble,
     };
-    struct InFlightScrobble {
-        QPointer<QNetworkReply> reply;
-        ScrobblePermit permit;
+    struct RouteKey {
         QUrl apiEndpoint;
         QString apiKey;
         QString sharedSecret;
         QString sessionKey;
         QString historyPath;
         ScrobbleDeliveryPath deliveryPath;
+
+        bool operator==(const RouteKey &other) const = default;
+        bool isValid() const
+        {
+            return apiEndpoint.isValid() && !apiEndpoint.isEmpty()
+                && !apiKey.isEmpty() && !sharedSecret.isEmpty() && !sessionKey.isEmpty();
+        }
+    };
+    struct CompletedScrobbleOutcome {
+        QStringList submittedIds;
+        LastFmApi::Response response;
+        bool networkError = false;
+        QString transportMessage;
+    };
+    struct InFlightScrobble {
+        QPointer<QNetworkReply> reply;
+        ScrobblePermit permit;
+        RouteKey route;
+        QStringList submittedIds;
+        bool paused = false;
+        std::optional<CompletedScrobbleOutcome> completed;
     };
 
     ScrobblePermit m_sessionPermit;
@@ -95,6 +115,12 @@ private:
     ScrobbleDeliveryPath m_deliveryPath;
     quint64 m_authAttempt = 0;
     quint64 m_authGeneration = 0;
+    RouteKey currentRoute() const;
+    bool matchesPausedRoute(const QString &trimmedKey, const QString &trimmedSecret, const QString &trimmedSession,
+                            const StoreFile &history, const ScrobbleDeliveryPath &delivery) const;
+    void applyConfiguration(ScrobblePermit permit, bool enabled, bool uploadAllowed, const QString &apiKey,
+                            const QString &sharedSecret, const QString &sessionKey, const StoreFile &history,
+                            const ScrobbleDeliveryPath &delivery, bool updatePermit, bool preserveSameRouteInFlight);
     bool canUpload() const;
     void submitNowPlaying(const Track &track);
     void submitNowPlayingForTrackStart(const Track &track);

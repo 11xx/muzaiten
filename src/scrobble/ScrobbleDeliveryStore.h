@@ -79,6 +79,7 @@ private:
 class ScrobbleQueue final {
 public:
     void select(const StoreFile &legacy, const ScrobbleDeliveryPath &delivery);
+    bool ensureOpen();
     bool isOpen() const;
     QList<ScrobbleDeliveryStore::Listen> unsent(const QString &destination, int limit) const;
     bool markSent(const QString &destination, const QStringList &ids);

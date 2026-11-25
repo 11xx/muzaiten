@@ -456,17 +456,51 @@ ScrobbleDestinationSet CoreClient::scrobbleDestinations() const
     });
 }
 
+QString CoreClient::retainedLastFmApplicationSetting(const QString &key) const
+{
+    const bool isApiKey = (key == QLatin1String("lastfm.apiKey"));
+    const bool isSecret = (key == QLatin1String("lastfm.sharedSecret"));
+    if (!isApiKey && !isSecret) return {};
+    if (m_environment.scrobbleDelivery.legacyBridge && m_environment.selectedHistory) {
+        return isApiKey ? m_environment.retainedLastFmApplication.apiKey.trimmed()
+                        : m_environment.retainedLastFmApplication.sharedSecret.trimmed();
+    }
+    if (m_environment.scrobbleSettings && m_environment.librarySettings
+        && m_environment.scrobbleSettings != m_environment.librarySettings) {
+        return m_environment.librarySettings->setting(key).trimmed();
+    }
+    return {};
+}
+
+CoreClient::LastFmApplicationFallback CoreClient::lastFmApplicationFallback(const QString &key) const
+{
+    const bool isApiKey = (key == QLatin1String("lastfm.apiKey"));
+    const bool isSecret = (key == QLatin1String("lastfm.sharedSecret"));
+    if (!isApiKey && !isSecret) return LastFmApplicationFallback::None;
+    if (!retainedLastFmApplicationSetting(key).isEmpty()) {
+        return LastFmApplicationFallback::RetainedProfile;
+    }
+    const char *envVar = isApiKey ? "LASTFM_API_KEY" : "LASTFM_SHARED_SECRET";
+    if (!QString::fromLocal8Bit(qgetenv(envVar)).trimmed().isEmpty()) {
+        return LastFmApplicationFallback::Environment;
+    }
+    const std::string buildDefault = isApiKey ? LastFmCredentials::defaultApiKey()
+                                              : LastFmCredentials::defaultSharedSecret();
+    if (!QString::fromStdString(buildDefault).trimmed().isEmpty()) {
+        return LastFmApplicationFallback::BuiltInDefault;
+    }
+    return LastFmApplicationFallback::None;
+}
+
 QString CoreClient::scrobbleApplicationSetting(const QString &key) const
 {
+    if (key != QLatin1String("lastfm.apiKey") && key != QLatin1String("lastfm.sharedSecret")) {
+        return {};
+    }
     const auto operational = m_environment.scrobbleSettings ? m_environment.scrobbleSettings : m_environment.librarySettings;
     const QString configured = operational ? operational->setting(key) : QString();
     if (!configured.isEmpty()) return configured;
-    if (m_environment.scrobbleDelivery.legacyBridge && m_environment.selectedHistory)
-        return m_environment.retainedScrobbleSettings.value(key);
-    if (m_environment.scrobbleSettings && m_environment.librarySettings
-        && m_environment.scrobbleSettings != m_environment.librarySettings)
-        return m_environment.librarySettings->setting(key);
-    return {};
+    return retainedLastFmApplicationSetting(key);
 }
 
 QPair<QString, QString> CoreClient::lastFmApplicationCredentials() const

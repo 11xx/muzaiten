@@ -327,8 +327,13 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
             QObject::connect(core.backend(), &PlaybackBackend::errorOccurred, host, [receiver](QString reason) {
                 if (receiver) emit receiver->playerEvent(QStringLiteral("error"), {}, reason);
             }, Qt::QueuedConnection);
+            RetainedLastFmApplicationConfig retainedLastFm;
+            if (core.m_deliveryPath.legacyBridge && core.m_selectedHistory) {
+                retainedLastFm.apiKey = core.m_retainedScrobbles.value(QStringLiteral("lastfm.apiKey")).trimmed();
+                retainedLastFm.sharedSecret = core.m_retainedScrobbles.value(QStringLiteral("lastfm.sharedSecret")).trimmed();
+            }
             RuntimeEnvironment environment{core.settings()->mirror(), core.database()->settingsMirror(),
-                core.scrobbleSettings().settingsMirror(), core.m_retainedScrobbles,
+                core.scrobbleSettings().settingsMirror(), std::move(retainedLastFm),
                 generation.library(false), pair ? StoreFile{} : generation.playlists(false), core.legacyHistoryFile(), generation.settings(false),
                 generation.features(false), generation.artwork(false), core.storageWarnings(),
                 core.ratingSyncService()->isolated(),

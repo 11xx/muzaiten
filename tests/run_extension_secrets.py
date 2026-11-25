@@ -181,6 +181,7 @@ def inside(binary, fixture, kind, preload, root):
         child(binary, fixture, "retainedAfterFaults", app)
         child(binary, fixture, "volatileKeyringProbe", root / "volatile")
         child(binary, fixture, "hostFailedDisconnectAndRemovalRestorePermit", root / "permit-restore")
+        child(binary, fixture, "ordinaryLastFmDrawerPlaceholdersAndFrontendHygiene", root / "lastfm-drawer")
     elif kind == "host-removal":
         keyring_run(binary, fixture, "hostRemovalSurvivesClose", app, LD_PRELOAD=preload,
                     MUZAITEN_TEST_KEYRING_DELETE_GATE=str(root))

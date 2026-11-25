@@ -24,6 +24,8 @@
 #include <QTemporaryDir>
 #include <QTest>
 #include <QSignalSpy>
+#include <QSqlDatabase>
+#include <QSqlQuery>
 #include <QUuid>
 #include <memory>
 #include <optional>
@@ -98,6 +100,7 @@ private slots:
     void togglingADestinationDoesNotDismissTheMenu();
     void theEntryUnderTheCursorIsWashedInTheHighlight();
     void rolledBackBridgedClearAndQueueSelectedRestoresBoth();
+    void rolledBackBridgedMultiDestinationClearRollsBackAllOnFailure();
 
 private:
     std::unique_ptr<QTemporaryDir> m_dir;
@@ -489,6 +492,95 @@ void ListeningHistoryPanelTest::rolledBackBridgedClearAndQueueSelectedRestoresBo
 
     QTRY_VERIFY(summaryText(&panel).contains(QStringLiteral("2 pending, 1 sent")));
     QVERIFY2(lastStatus.contains(QStringLiteral("Marked 2 history listens")), qPrintable(lastStatus));
+}
+
+void ListeningHistoryPanelTest::rolledBackBridgedMultiDestinationClearRollsBackAllOnFailure()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString deliveryPath = dir.filePath(QStringLiteral("scrobble-delivery.sqlite"));
+    const LibraryReader::Paths paths{
+        StoreFixtureFile::at(dir.filePath(QStringLiteral("library.sqlite"))),
+        StoreFixtureFile::at(dir.filePath(QStringLiteral("playlists.sqlite"))),
+        StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite"))),
+        dir.filePath(QStringLiteral("features.sqlite")),
+        {},
+        {StoreFixtureFile::at(deliveryPath), {}, /*legacyBridge=*/true}};
+    const QString lastFm = ScrobbleDestinationConfig::lastFmId();
+    const QString lb = ScrobbleDestinationConfig::listenBrainzId();
+    const ScrobbleDestinationSet destinations = ScrobbleDestinationConfig::defaults();
+    {
+        Database library(QUuid::createUuid().toString());
+        QVERIFY2(library.open(paths.library.path()), qPrintable(library.lastError()));
+        PlaylistDatabase playlists(QUuid::createUuid().toString());
+        QVERIFY2(playlists.open(paths.playlists.path()), qPrintable(playlists.lastError()));
+        ListenHistoryStore history(paths.history.path());
+        QVERIFY2(history.isOpen(), qPrintable(history.lastError()));
+        const qint64 first = history.recordListen(makeTrack(QStringLiteral("First")), 1000, {lastFm, lb});
+        const qint64 second = history.recordListen(makeTrack(QStringLiteral("Second")), 2000, {lastFm, lb});
+        QVERIFY(first > 0 && second > 0);
+        history.markSent(lb, {first});
+        ScrobbleDeliveryStore delivery({StoreFixtureFile::at(deliveryPath), ScrobbleDeliveryStore::legacyGeneration});
+        QVERIFY(delivery.isOpen());
+        QVERIFY(delivery.seedLegacy(first, 1000, makeTrack(QStringLiteral("First")), lastFm, false));
+        QVERIFY(delivery.seedLegacy(first, 1000, makeTrack(QStringLiteral("First")), lb, true));
+        QVERIFY(delivery.seedLegacy(second, 2000, makeTrack(QStringLiteral("Second")), lb, false));
+    }
+
+    auto execDelivery = [&](const QString &sql) {
+        const QString conn = QStringLiteral("panel-multi-clear-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+        bool ok = false;
+        {
+            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
+            db.setDatabaseName(deliveryPath);
+            if (db.open()) {
+                QSqlQuery q(db);
+                ok = q.exec(sql);
+                db.close();
+            }
+        }
+        QSqlDatabase::removeDatabase(conn);
+        return ok;
+    };
+
+    LibraryReader reader(paths);
+    LibraryWriter writer(paths);
+    auto stopWorkers = qScopeGuard([&] {
+        QSignalSpy readerStopped(&reader, &LibraryReader::stopped);
+        QSignalSpy writerStopped(&writer, &LibraryWriter::stopped);
+        reader.stop();
+        writer.stop();
+        QVERIFY(QTest::qWaitFor([&] { return !readerStopped.isEmpty() && !writerStopped.isEmpty(); }, 10000));
+    });
+
+    ListeningHistoryPanel panel(&reader, &writer, destinations);
+    QTRY_VERIFY(panel.findChild<QTableView *>()->model()->rowCount() == 2);
+    destinationAction(&panel, lastFm)->trigger();
+    destinationAction(&panel, lb)->trigger();
+    QTRY_VERIFY(summaryText(&panel).contains(QStringLiteral("3 pending, 1 sent")));
+
+    QVERIFY(execDelivery(QStringLiteral(
+        "CREATE TRIGGER reject_panel_lb_clear BEFORE UPDATE ON scrobble_delivery "
+        "WHEN OLD.destination_id = 'listenbrainz' "
+        "BEGIN SELECT RAISE(ABORT, 'simulated second destination failure'); END")));
+
+    QSignalSpy writeFailed(&writer, &LibraryWriter::writeFailed);
+    button(&panel, QStringLiteral("Clear backlog"))->click();
+    QTRY_COMPARE(writeFailed.count(), 1);
+
+    // Neither Last.fm nor ListenBrainz may have been partially cleared.
+    {
+        ListenHistoryStore inspect(paths.history.path(), ListenHistoryStore::Access::ReadOnly);
+        QVERIFY(inspect.isOpen());
+        QVERIFY(inspect.bindBridgedDeliveries(deliveryPath));
+        QCOMPARE(inspect.pendingCount(lastFm), 2);
+        QCOMPARE(inspect.pendingCount(lb), 1);
+        QCOMPARE(inspect.sentCount(lb), 1);
+    }
+
+    QVERIFY(execDelivery(QStringLiteral("DROP TRIGGER reject_panel_lb_clear")));
+    button(&panel, QStringLiteral("Clear backlog"))->click();
+    QTRY_VERIFY(summaryText(&panel).contains(QStringLiteral("0 pending, 1 sent")));
 }
 
 // The menus take their hover treatment from the application style, installed
