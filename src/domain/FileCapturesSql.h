@@ -4,6 +4,7 @@
 #include "domain/DomainCommands.h"
 #include "musicdata/TransformRecords.h"
 
+#include <map>
 #include <optional>
 #include <string>
 
@@ -19,6 +20,14 @@ struct CaptureReconcileTarget {
     std::optional<std::string> work;
     musicdata::Value subjectEvidence = musicdata::object();
 };
+
+struct WitnessedTrackSlot {
+    std::string release;
+    std::string track;
+};
+
+std::map<std::string, WitnessedTrackSlot, std::less<>> witnessedFileTrackSlots(const Database &db,
+    RowId file, std::string_view recording, std::optional<RowId> maxCaptureEvidenceRid = {});
 
 FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapture &command,
     const std::function<bool()> &cancelled, CatalogueCommit &commit,

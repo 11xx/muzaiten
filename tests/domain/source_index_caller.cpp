@@ -5871,6 +5871,607 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
             }
         }
 
+        // An independent retracted head beside the scanner's accepted head on an interim replacement
+        // recording or track projects Conflicted (4). Both direct recovery and an ordinary scanner
+        // capture of the restored output before recovery must preserve the conflict and both heads,
+        // keep the journal unsettled, and leave side/original intact.
+        for (const bool contestTrack : {false, true}) {
+            for (const bool rescanBeforeRecovery : {false, true}) {
+                const auto stem = std::string(contestTrack ? "contested-retracted-track-" : "contested-retracted-rec-")
+                    + (rescanBeforeRecovery ? "rescan" : "direct");
+                const auto relPath = "sub/" + stem + ".flac";
+                const auto targetPath = subDir.filePath(QString::fromStdString(stem + ".flac"));
+                media(subDir, QString::fromStdString(stem + ".flac"));
+                retag(targetPath, contestTrack ? "Contested Retracted Track" : "Contested Retracted Recording", "1", {});
+                {
+                    TagLib::FileRef ref(QFile::encodeName(targetPath).constData(), false);
+                    require(!ref.isNull(), "Could not open contested-retracted fixture for initial rating");
+                    auto props = ref.file()->properties();
+                    props.replace("RATING", TagLib::StringList("85"));
+                    props.replace("FMPS_RATING", TagLib::StringList("0.85"));
+                    require(ref.file()->setProperties(props).isEmpty() && ref.file()->save(),
+                        "Could not write initial rating on contested-retracted fixture");
+                }
+                {
+                    ScanRuntime runtime(profile, generation);
+                    runtime.scan(mediaRoot);
+                    runtime.stop();
+                }
+                const auto original = readPlainCapture(mediaRoot, relPath);
+                require(original.track.has_value(), "Expected positioned original capture for contested-retracted test");
+                std::int64_t intentId = 0;
+                std::string attemptId;
+                std::string backupPath;
+                QByteArray backupDigest;
+                std::string contestedTarget;
+                std::vector<std::string> expectedHeads;
+                {
+                    auto writer = open(path, d::DomainOpen::ExistingPair);
+                    const auto install = take(take(d::CoreStore::open(corePath)).installation());
+                    const auto outcome = take(submit<d::CoreCommandOutcome>(*writer,
+                        ratingCommand(corePath, targetPath, id("edit"), 87)));
+                    intentId = outcome.ratingTargets.front().id;
+                    attemptId = id("edit");
+                    take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attemptId,
+                        d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
+                    auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot);
+                    require(stage.has_value(), "Could not prepare contested-retracted rating mirror");
+                    auto pub = scanner::RatingFilePublication::prepare(*stage);
+                    require(pub.has_value(), "Could not prepare contested-retracted publication");
+                    backupPath = pub->originalBackupPath();
+                    take(await<d::CoreResult<void>>([&](auto reply) {
+                        take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                    }));
+                    require(pub->publish() == scanner::RatingFilePublication::State::Published,
+                        "Could not publish contested-retracted fixture");
+                    backupDigest = digest(QFile::decodeName(backupPath.c_str()));
+
+                    const auto savedPublished = area + u"/saved-"_s + QString::fromStdString(stem) + u".flac"_s;
+                    const auto strangerPath = area + u"/stranger-"_s + QString::fromStdString(stem) + u".flac"_s;
+                    QProcess ffmpeg;
+                    const auto freq = contestTrack
+                        ? (rescanBeforeRecovery ? u"sine=frequency=821:sample_rate=48000"_s : u"sine=frequency=811:sample_rate=48000"_s)
+                        : (rescanBeforeRecovery ? u"sine=frequency=797:sample_rate=48000"_s : u"sine=frequency=787:sample_rate=48000"_s);
+                    ffmpeg.start(u"ffmpeg"_s, {u"-v"_s, u"error"_s, u"-f"_s, u"lavfi"_s,
+                        u"-i"_s, freq, u"-t"_s, u"0.35"_s, u"-threads"_s, u"1"_s, u"-c:a"_s, u"flac"_s, strangerPath});
+                    require(ffmpeg.waitForFinished(10000) && ffmpeg.exitCode() == 0,
+                        "Could not create stranger for contested-retracted test");
+                    {
+                        TagLib::FileRef ref(QFile::encodeName(strangerPath).constData(), false);
+                        require(!ref.isNull(), "Could not tag stranger for contested-retracted test");
+                        TagLib::PropertyMap props;
+                        props.insert("TITLE", TagLib::String("Contested Retracted Stranger"));
+                        props.insert("ALBUM", TagLib::String("Contested Retracted Album"));
+                        props.insert("DISCNUMBER", TagLib::String("1"));
+                        props.insert("TRACKNUMBER", TagLib::String("1"));
+                        require(ref.file()->setProperties(props).isEmpty() && ref.file()->save(),
+                            "Could not save stranger tags for contested-retracted test");
+                    }
+                    require(QFile::rename(targetPath, savedPublished) && QFile::rename(strangerPath, targetPath),
+                        "Could not swap stranger into contested-retracted path");
+                    runScannerCapture(*writer, targetPath, relPath, true);
+                    const auto duringBounce = readPlainCapture(mediaRoot, relPath);
+                    require(duringBounce.recording != original.recording
+                        && duringBounce.track.has_value() && *duringBounce.track != *original.track,
+                        "Interim stranger capture did not mint distinct recording and track");
+                    contestedTarget = contestTrack ? *duringBounce.track : duringBounce.recording;
+                    write(*writer, id("edit"), {link(id("link"), install.writerOrigin,
+                        original.file, "file-of", contestedTarget, "retracted")});
+                    const auto preHeads = take(take(d::CoreStore::open(corePath)).linkHeads(
+                        {original.file, "file-of", d::EntityTarget{contestedTarget}}));
+                    require(preHeads.state == d::LinkState::Conflicted && preHeads.heads.ids.size() == 2,
+                        "Independent retracted head beside scanner accepted head did not produce Conflicted (4)");
+                    expectedHeads = preHeads.heads.ids;
+                    require(QFile::rename(targetPath, strangerPath) && QFile::rename(savedPublished, targetPath),
+                        "Could not restore published inode for contested-retracted test");
+                    QFile::remove(strangerPath);
+                    if (rescanBeforeRecovery) {
+                        runScannerCapture(*writer, targetPath, relPath, true);
+                        const auto afterRescan = take(take(d::CoreStore::open(corePath)).linkHeads(
+                            {original.file, "file-of", d::EntityTarget{contestedTarget}}));
+                        require(afterRescan.state == d::LinkState::Conflicted && afterRescan.heads.ids == expectedHeads,
+                            "Ordinary scanner capture cleared a Conflicted file-of key formed with an independent retracted head");
+                    }
+                }
+                {
+                    ScanRuntime runtime(profile, generation);
+                    runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+                    waitRatingIdle(runtime);
+                    const auto rows = coreSql(profile, generation,
+                        "SELECT i.disposition, p.settled FROM ops_rating_intent i "
+                        "LEFT JOIN ops_rating_publication p ON p.intent=i.intent WHERE i.intent=?1",
+                        {std::to_string(intentId)});
+                    require(rows.size() == 1 && rows[0][0] == std::string("0") && rows[0][1] == std::string("0"),
+                        "Recovery settled Published despite Conflicted file-of key with independent retracted head");
+                    const auto postHeads = take(take(d::CoreStore::open(corePath)).linkHeads(
+                        {original.file, "file-of", d::EntityTarget{contestedTarget}}));
+                    require(postHeads.state == d::LinkState::Conflicted && postHeads.heads.ids == expectedHeads,
+                        "Recovery mutated Conflicted file-of key heads away from Conflicted (4)");
+                    require(QFileInfo::exists(QFile::decodeName(backupPath.c_str()))
+                        && digest(QFile::decodeName(backupPath.c_str())) == backupDigest,
+                        "Refused contested-retracted recovery removed or modified side/original");
+                    runtime.stop();
+                }
+                if (!backupPath.empty()) unlink(backupPath.c_str());
+                for (const auto &side : subDir.entryList({u".muzaiten-rating-edit_*"_s}, QDir::Dirs | QDir::Hidden))
+                    QDir(subDir.filePath(side)).removeRecursively();
+                {
+                    auto writer = open(path, d::DomainOpen::ExistingPair);
+                    take(await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
+                        take(writer->settleRatingPublication(&*writer, intentId, attemptId,
+                            d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), true));
+                    }));
+                    take(await<d::CoreResult<void>>([&](auto reply) {
+                        take(writer->finishRatingCleanup(&*writer, intentId, attemptId, std::move(reply)));
+                    }));
+                }
+            }
+        }
+
+        // Restarting the rating worker while an unavailable scan root is physically absent must defer
+        // non-terminal Matching and Published journals without settling ExternalConflict, preserve
+        // terminal Cancelled/Superseded no-op cleanup, keep other available roots unstarved, and
+        // automatically settle both deferred journals when the exact directory returns and scans available.
+        {
+            const auto offlineRoot = area + u"/offline-unavail-root"_s;
+            const auto awayOfflineRoot = area + u"/offline-unavail-root-away"_s;
+            const auto peerRoot = area + u"/offline-unavail-peer"_s;
+            require(QDir().mkpath(offlineRoot) && QDir().mkpath(peerRoot),
+                "Missing offline-unavailable fixture directories");
+            const auto makeOfflineRated = [&](const QString &dir, const QString &name, const char *title, const char *trackNo) {
+                const auto filePath = media(QDir(dir), name);
+                retag(filePath, title, trackNo, {});
+                TagLib::FileRef ref(QFile::encodeName(filePath).constData(), false);
+                require(!ref.isNull(), "Could not open offline-unavailable fixture for initial rating");
+                auto props = ref.file()->properties();
+                props.replace("RATING", TagLib::StringList("85"));
+                props.replace("FMPS_RATING", TagLib::StringList("0.85"));
+                require(ref.file()->setProperties(props).isEmpty() && ref.file()->save(),
+                    "Could not write initial 85 rating on offline-unavailable fixture");
+                return filePath;
+            };
+            const auto matchingFile = makeOfflineRated(offlineRoot, u"matching-noop.flac"_s, "Offline Matching", "1");
+            const auto publishedFile = makeOfflineRated(offlineRoot, u"published-write.flac"_s, "Offline Published", "2");
+            const auto cancelFile = makeOfflineRated(offlineRoot, u"cancelled-noop.flac"_s, "Offline Cancelled", "3");
+            const auto supersedeFile = makeOfflineRated(offlineRoot, u"superseded-noop.flac"_s, "Offline Superseded", "4");
+            const auto peerFile = makeOfflineRated(peerRoot, u"peer.flac"_s, "Available Peer", "5");
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.scan(offlineRoot);
+                runtime.scan(peerRoot);
+                runtime.stop();
+            }
+            const auto matchingDigestBefore = digest(matchingFile);
+            std::int64_t matchingIntent = 0, publishedIntent = 0, cancelIntent = 0, supersedeIntent = 0;
+            std::string publishedSideRel;
+            QByteArray backupDigest;
+            {
+                auto writer = open(path, d::DomainOpen::ExistingPair);
+                const auto stageMatching = [&](const QString &filePath, std::string &attemptOut) {
+                    const auto outcome = take(submit<d::CoreCommandOutcome>(*writer,
+                        ratingCommand(corePath, filePath, id("edit"), 85)));
+                    const auto intentId = outcome.ratingTargets.front().id;
+                    attemptOut = id("edit");
+                    take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attemptOut,
+                        d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
+                    auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptOut, stageRoot);
+                    require(stage.has_value(), "Could not prepare offline no-op mirror");
+                    auto pub = scanner::RatingFilePublication::prepare(*stage);
+                    require(pub.has_value() && pub->originalBackupPath().empty(),
+                        "Expected no-op publication manifest for offline Matching test");
+                    take(await<d::CoreResult<void>>([&](auto reply) {
+                        take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                    }));
+                    return intentId;
+                };
+                std::string matchingAttempt, cancelAttempt, supersedeAttempt;
+                matchingIntent = stageMatching(matchingFile, matchingAttempt);
+                cancelIntent = stageMatching(cancelFile, cancelAttempt);
+                supersedeIntent = stageMatching(supersedeFile, supersedeAttempt);
+
+                take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{id("edit"),
+                    d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Cancel, cancelIntent, cancelAttempt}, {}}));
+                take(submit<d::CoreCommandOutcome>(*writer, ratingCommand(corePath, supersedeFile, id("edit"), 60)));
+
+                const auto pubOutcome = take(submit<d::CoreCommandOutcome>(*writer,
+                    ratingCommand(corePath, publishedFile, id("edit"), 87)));
+                publishedIntent = pubOutcome.ratingTargets.front().id;
+                const auto pubAttempt = id("edit");
+                take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{pubAttempt,
+                    d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, publishedIntent, {}}, {}}));
+                auto stage = scanner::prepareCoreRatingMirror(corePath, publishedIntent, pubAttempt, stageRoot);
+                require(stage.has_value(), "Could not prepare offline Published mirror");
+                auto pub = scanner::RatingFilePublication::prepare(*stage);
+                require(pub.has_value(), "Could not prepare offline Published publication");
+                const auto backupPath = pub->originalBackupPath();
+                publishedSideRel = QDir(offlineRoot).relativeFilePath(QFile::decodeName(backupPath.c_str())).toStdString();
+                take(await<d::CoreResult<void>>([&](auto reply) {
+                    take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                }));
+                require(pub->publish() == scanner::RatingFilePublication::State::Published,
+                    "Could not publish offline Published fixture");
+                backupDigest = digest(QFile::decodeName(backupPath.c_str()));
+
+                // Move the entire scan root away and mark it unavailable before restarting the worker.
+                require(QDir().rename(offlineRoot, awayOfflineRoot), "Could not move offline scan root away");
+                const auto scan = take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{id("edit"),
+                    d::BeginFileScan{offlineRoot.toStdString()}, {}}));
+                take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{id("edit"),
+                    d::FinishFileScan{*scan.fileScan, false, ScanRootAvailability::Unavailable, {}}, {}}));
+            }
+            const auto awayBackupPath = QDir(awayOfflineRoot).filePath(QString::fromStdString(publishedSideRel));
+            require(QFileInfo::exists(awayBackupPath) && digest(awayBackupPath) == backupDigest,
+                "Expected side/original to remain intact inside moved-away offline root");
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+                waitRatingIdle(runtime);
+                const auto [peerEdit, peerState] = rateThroughRuntime(runtime, corePath, peerFile, 92);
+                require(peerState == d::RatingIntentState::Published,
+                    "Offline unavailable root starved rating on an independent available peer root");
+                const auto peerRow = coreSql(profile, generation,
+                    "SELECT i.disposition, p.settled FROM ops_rating_intent i "
+                    "LEFT JOIN ops_rating_publication p ON p.intent=i.intent WHERE i.edit=?1", {peerEdit});
+                require(peerRow.size() == 1 && peerRow[0][0] == std::string("12") && peerRow[0][1] == std::string("1"),
+                    "Available peer root rating did not settle Published (12, 1)");
+                {
+                    TagLib::FileRef ref(QFile::encodeName(peerFile).constData(), false);
+                    require(!ref.isNull() && ref.file()->properties().value("RATING") == TagLib::StringList("92"),
+                        "Available peer root did not write RATING=92 while other root was offline");
+                }
+                const auto queryIntent = [&](std::int64_t idValue) {
+                    return coreSql(profile, generation,
+                        "SELECT i.disposition, p.settled FROM ops_rating_intent i "
+                        "LEFT JOIN ops_rating_publication p ON p.intent=i.intent WHERE i.intent=?1",
+                        {std::to_string(idValue)});
+                };
+                const auto matchRow = queryIntent(matchingIntent);
+                require(matchRow.size() == 1 && matchRow[0][0] == std::string("0") && matchRow[0][1] == std::string("0"),
+                    "Offline unavailable root settled pending Matching no-op as ExternalConflict instead of deferring");
+                const auto pubRow = queryIntent(publishedIntent);
+                require(pubRow.size() == 1 && pubRow[0][0] == std::string("0") && pubRow[0][1] == std::string("0"),
+                    "Offline unavailable root settled Published write as ExternalConflict instead of deferring");
+                const auto cancelRow = queryIntent(cancelIntent);
+                require(cancelRow.size() == 1 && cancelRow[0][0] == std::string("9") && !cancelRow[0][1].has_value(),
+                    "Offline unavailable root failed to preserve Cancelled no-op and clean up its journal");
+                const auto supersedeRow = queryIntent(supersedeIntent);
+                require(supersedeRow.size() == 1 && supersedeRow[0][0] == std::string("8") && !supersedeRow[0][1].has_value(),
+                    "Offline unavailable root failed to preserve Superseded no-op and clean up its journal");
+                require(QFileInfo::exists(awayBackupPath) && digest(awayBackupPath) == backupDigest,
+                    "Offline unavailable deferral altered side/original");
+                require(std::ranges::none_of(runtime.notices, [](const QString &msg) {
+                    return msg.contains(QChar(0x2014));
+                }), "Offline unavailable deferral notice contained an em-dash");
+
+                // Return the exact same directory and run an available scan: both journals must settle cleanly.
+                require(QDir().rename(awayOfflineRoot, offlineRoot), "Could not return offline scan root directory");
+                runtime.scan(offlineRoot);
+                require(QTest::qWaitFor([&] {
+                    const auto matchStatus = queryIntent(matchingIntent);
+                    const auto pubStatus = queryIntent(publishedIntent);
+                    return matchStatus.size() == 1 && matchStatus[0][0] == std::string("11") && matchStatus[0][1] == std::string("1")
+                        && pubStatus.size() == 1 && pubStatus[0][0] == std::string("12") && pubStatus[0][1] == std::string("1");
+                }, 10000), "Returning offline root and running available scan did not settle Matching and Published");
+                waitRatingIdle(runtime);
+                require(QDir(offlineRoot).entryList({u".muzaiten-rating-edit_*"_s}, QDir::Dirs | QDir::Hidden).isEmpty(),
+                    "Settled Published journal after offline root return did not retire side/original");
+                require(digest(matchingFile) == matchingDigestBefore,
+                    "Recovered Matching no-op modified FLAC bytes on disk");
+                {
+                    TagLib::FileRef refM(QFile::encodeName(matchingFile).constData(), false);
+                    TagLib::FileRef refP(QFile::encodeName(publishedFile).constData(), false);
+                    require(!refM.isNull() && refM.file()->properties().value("RATING") == TagLib::StringList("85")
+                        && !refP.isNull() && refP.file()->properties().value("RATING") == TagLib::StringList("87"),
+                        "Recovered offline root files did not preserve expected RATING tags");
+                }
+                require(coreSql(profile, generation,
+                    "SELECT count(*) FROM ops_file_root_unavailable u JOIN ops_file_root r ON r.root=u.root "
+                    "WHERE r.absolute_path=?1", {offlineRoot.toStdString()})[0][0] == std::string("0"),
+                    "Available scan did not clear ops_file_root_unavailable for returned offline root");
+                runtime.stop();
+            }
+        }
+
+        // Retargeting a replacement's inactive disc-3 track's plays-recording link to the original
+        // recording must never allow historical slot recovery to import that replacement track or
+        // release into the original file's assignments, for both positioned and unpositioned originals.
+        {
+            const auto relPath = std::string("sub/retarget-stranger-slot.flac");
+            const auto targetPath = subDir.filePath(u"retarget-stranger-slot.flac"_s);
+            media(subDir, u"retarget-stranger-slot.flac"_s);
+            retag(targetPath, "Retarget Stranger Slot", "1", {});
+            {
+                TagLib::FileRef ref(QFile::encodeName(targetPath).constData(), false);
+                require(!ref.isNull(), "Could not open retarget-stranger fixture for disc 1");
+                auto props = ref.file()->properties();
+                props.replace("DISCNUMBER", TagLib::StringList("1"));
+                props.replace("RATING", TagLib::StringList("85"));
+                props.replace("FMPS_RATING", TagLib::StringList("0.85"));
+                require(ref.file()->setProperties(props).isEmpty() && ref.file()->save(),
+                    "Could not write initial disc 1 tags on retarget-stranger fixture");
+            }
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.scan(mediaRoot);
+                runtime.stop();
+            }
+            const auto disc1 = capture(corePath, mediaRoot, relPath);
+            require(disc1.capture.track.has_value() && !disc1.edition.empty(),
+                "Retarget-stranger fixture lacked initial disc 1 track");
+            {
+                TagLib::FileRef ref(QFile::encodeName(targetPath).constData(), false);
+                require(!ref.isNull(), "Could not open retarget-stranger fixture for disc 2");
+                auto props = ref.file()->properties();
+                props.replace("DISCNUMBER", TagLib::StringList("2"));
+                require(ref.file()->setProperties(props).isEmpty() && ref.file()->save(),
+                    "Could not write disc 2 tag on retarget-stranger fixture");
+            }
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.scan(mediaRoot, true);
+                runtime.stop();
+            }
+            const auto disc2 = capture(corePath, mediaRoot, relPath);
+            require(disc2.capture.recording == disc1.capture.recording && disc2.capture.track.has_value()
+                && *disc2.capture.track != *disc1.capture.track,
+                "Retarget-stranger fixture did not establish distinct disc 2 slot");
+            {
+                TagLib::FileRef ref(QFile::encodeName(targetPath).constData(), false);
+                require(!ref.isNull(), "Could not open retarget-stranger fixture to strip DISCNUMBER");
+                auto props = ref.file()->properties();
+                props.erase("DISCNUMBER");
+                require(ref.file()->setProperties(props).isEmpty() && ref.file()->save(),
+                    "Could not strip DISCNUMBER on retarget-stranger fixture");
+            }
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.scan(mediaRoot, true);
+                runtime.stop();
+            }
+            std::int64_t intentId = 0;
+            std::string strangerDisc3Track;
+            std::string strangerDisc3Edition;
+            {
+                auto writer = open(path, d::DomainOpen::ExistingPair);
+                const auto install = take(take(d::CoreStore::open(corePath)).installation());
+                const auto outcome = take(submit<d::CoreCommandOutcome>(*writer,
+                    ratingCommand(corePath, targetPath, id("edit"), 87)));
+                intentId = outcome.ratingTargets.front().id;
+                const auto attemptId = id("edit");
+                take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attemptId,
+                    d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
+                auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot);
+                require(stage.has_value(), "Could not prepare retarget-stranger rating mirror");
+                auto pub = scanner::RatingFilePublication::prepare(*stage);
+                require(pub.has_value(), "Could not prepare retarget-stranger publication");
+                take(await<d::CoreResult<void>>([&](auto reply) {
+                    take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                }));
+                require(pub->publish() == scanner::RatingFilePublication::State::Published,
+                    "Could not publish retarget-stranger fixture");
+
+                const auto savedPublished = area + u"/saved-retarget-stranger.flac"_s;
+                const auto strangerPath = area + u"/stranger-retarget-slot.flac"_s;
+                QProcess ffmpeg;
+                ffmpeg.start(u"ffmpeg"_s, {u"-v"_s, u"error"_s, u"-f"_s, u"lavfi"_s,
+                    u"-i"_s, u"sine=frequency=947:sample_rate=48000"_s,
+                    u"-t"_s, u"0.35"_s, u"-threads"_s, u"1"_s, u"-c:a"_s, u"flac"_s, strangerPath});
+                require(ffmpeg.waitForFinished(10000) && ffmpeg.exitCode() == 0,
+                    "Could not create replacement for retarget-stranger test");
+                {
+                    TagLib::FileRef ref(QFile::encodeName(strangerPath).constData(), false);
+                    require(!ref.isNull(), "Could not tag replacement disc 3 for retarget-stranger test");
+                    TagLib::PropertyMap props;
+                    props.insert("TITLE", TagLib::String("Retarget Stranger"));
+                    props.insert("ALBUM", TagLib::String("Retarget Stranger Album"));
+                    props.insert("DISCNUMBER", TagLib::String("3"));
+                    props.insert("TRACKNUMBER", TagLib::String("1"));
+                    require(ref.file()->setProperties(props).isEmpty() && ref.file()->save(),
+                        "Could not save replacement disc 3 tags for retarget-stranger test");
+                }
+                require(QFile::rename(targetPath, savedPublished) && QFile::rename(strangerPath, targetPath),
+                    "Could not swap replacement into retarget-stranger path");
+                runScannerCapture(*writer, targetPath, relPath, true);
+                const auto strangerD3 = capture(corePath, mediaRoot, relPath);
+                require(strangerD3.capture.recording != disc1.capture.recording && strangerD3.capture.track.has_value(),
+                    "Replacement disc 3 capture did not detach from original recording");
+                strangerDisc3Track = *strangerD3.capture.track;
+                strangerDisc3Edition = strangerD3.edition;
+
+                // Advance replacement to disc 4 so replacement's disc-3 file-of becomes Inactive (0).
+                {
+                    TagLib::FileRef ref(QFile::encodeName(targetPath).constData(), false);
+                    require(!ref.isNull(), "Could not retag replacement to disc 4");
+                    auto props = ref.file()->properties();
+                    props.replace("DISCNUMBER", TagLib::StringList("4"));
+                    require(ref.file()->setProperties(props).isEmpty() && ref.file()->save(),
+                        "Could not save replacement disc 4 tag");
+                }
+                runScannerCapture(*writer, targetPath, relPath, true);
+                require(take(take(d::CoreStore::open(corePath)).linkHeads(
+                    {disc1.placement.handle.file, "file-of", d::EntityTarget{strangerDisc3Track}})).state
+                        == d::LinkState::Inactive,
+                    "Replacement disc 3 file-of did not become Inactive (0) after disc 4 capture");
+
+                // Independently retarget the replacement's inactive disc-3 track to play the original recording.
+                const auto replPlayHeads = take(take(d::CoreStore::open(corePath)).linkHeads(
+                    {strangerDisc3Track, "plays-recording", d::EntityTarget{strangerD3.capture.recording}}));
+                require(replPlayHeads.heads.ids.size() == 1,
+                    "Expected single accepted plays-recording head on replacement disc 3 track");
+                write(*writer, id("edit"), {
+                    link(id("link"), install.writerOrigin, strangerDisc3Track, "plays-recording",
+                        strangerD3.capture.recording, "retracted", replPlayHeads.heads.ids.front()),
+                    link(id("link"), install.writerOrigin, strangerDisc3Track, "plays-recording",
+                        disc1.capture.recording, "accepted")});
+                require(QFile::rename(targetPath, strangerPath) && QFile::rename(savedPublished, targetPath),
+                    "Could not restore published inode for retarget-stranger test");
+                QFile::remove(strangerPath);
+            }
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+                require(QTest::qWaitFor([&] {
+                    const auto rows = coreSql(profile, generation,
+                        "SELECT i.disposition, p.settled FROM ops_rating_intent i "
+                        "LEFT JOIN ops_rating_publication p ON p.intent=i.intent WHERE i.intent=?1",
+                        {std::to_string(intentId)});
+                    return rows.size() == 1 && rows[0][0] == std::string("12") && rows[0][1] == std::string("1");
+                }, 10000), "Retarget-stranger bounce recovery did not settle Published (12, 1)");
+                waitRatingIdle(runtime);
+                require(subDir.entryList({u".muzaiten-rating-edit_*"_s}, QDir::Dirs | QDir::Hidden).isEmpty(),
+                    "Retarget-stranger bounce recovery did not retire side directory");
+
+                // Setting DISCNUMBER=1 must still reuse original disc 1 slot (same-capture provenance).
+                {
+                    TagLib::FileRef ref(QFile::encodeName(targetPath).constData(), false);
+                    require(!ref.isNull(), "Could not set DISCNUMBER=1 on retarget-stranger fixture");
+                    auto props = ref.file()->properties();
+                    props.replace("DISCNUMBER", TagLib::StringList("1"));
+                    require(ref.file()->setProperties(props).isEmpty() && ref.file()->save(),
+                        "Could not save DISCNUMBER=1 on retarget-stranger fixture");
+                }
+                runtime.scan(mediaRoot, true);
+                const auto backToDisc1 = capture(corePath, mediaRoot, relPath);
+                require(backToDisc1.capture.recording == disc1.capture.recording
+                    && backToDisc1.capture.track == disc1.capture.track && backToDisc1.edition == disc1.edition,
+                    "Same-capture provenance failed to reuse original disc 1 slot");
+
+                // Setting DISCNUMBER=3 for the first time must mint a fresh disc 3 track and release,
+                // leaving the retargeted replacement disc 3 track Inactive (0).
+                {
+                    TagLib::FileRef ref(QFile::encodeName(targetPath).constData(), false);
+                    require(!ref.isNull(), "Could not set DISCNUMBER=3 on retarget-stranger fixture");
+                    auto props = ref.file()->properties();
+                    props.replace("DISCNUMBER", TagLib::StringList("3"));
+                    require(ref.file()->setProperties(props).isEmpty() && ref.file()->save(),
+                        "Could not save DISCNUMBER=3 on retarget-stranger fixture");
+                }
+                runtime.scan(mediaRoot, true);
+                const auto afterDisc3 = capture(corePath, mediaRoot, relPath);
+                require(afterDisc3.capture.recording == disc1.capture.recording
+                    && afterDisc3.capture.track.has_value()
+                    && *afterDisc3.capture.track != strangerDisc3Track
+                    && afterDisc3.edition != strangerDisc3Edition,
+                    "Historical slot recovery imported a replacement's retargeted disc 3 track or release");
+                require(take(take(d::CoreStore::open(corePath)).linkHeads(
+                    {disc1.placement.handle.file, "file-of", d::EntityTarget{strangerDisc3Track}})).state
+                        == d::LinkState::Inactive,
+                    "Replacement's retargeted disc 3 track did not stay Inactive (0)");
+                runtime.stop();
+            }
+
+            // Unpositioned original must also refuse importing a replacement's retargeted inactive track.
+            const auto unposRel = std::string("sub/retarget-stranger-unpos.flac");
+            const auto unposPath = subDir.filePath(u"retarget-stranger-unpos.flac"_s);
+            media(subDir, u"retarget-stranger-unpos.flac"_s);
+            {
+                TagLib::FileRef ref(QFile::encodeName(unposPath).constData(), false);
+                require(!ref.isNull(), "Could not open unpositioned retarget-stranger fixture");
+                TagLib::PropertyMap props;
+                props.insert("TITLE", TagLib::String("Unpositioned Original"));
+                props.insert("RATING", TagLib::String("85"));
+                props.insert("FMPS_RATING", TagLib::String("0.85"));
+                require(ref.file()->setProperties(props).isEmpty() && ref.file()->save(),
+                    "Could not write unpositioned original tags");
+            }
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.scan(mediaRoot);
+                runtime.stop();
+            }
+            const auto unposOrig = readPlainCapture(mediaRoot, unposRel);
+            require(!unposOrig.track.has_value(), "Expected unpositioned original capture without track");
+            std::int64_t unposIntent = 0;
+            std::string unposStrangerTrack;
+            {
+                auto writer = open(path, d::DomainOpen::ExistingPair);
+                const auto install = take(take(d::CoreStore::open(corePath)).installation());
+                const auto outcome = take(submit<d::CoreCommandOutcome>(*writer,
+                    ratingCommand(corePath, unposPath, id("edit"), 87)));
+                unposIntent = outcome.ratingTargets.front().id;
+                const auto attemptId = id("edit");
+                take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attemptId,
+                    d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, unposIntent, {}}, {}}));
+                auto stage = scanner::prepareCoreRatingMirror(corePath, unposIntent, attemptId, stageRoot);
+                require(stage.has_value(), "Could not prepare unpositioned retarget-stranger mirror");
+                auto pub = scanner::RatingFilePublication::prepare(*stage);
+                require(pub.has_value(), "Could not prepare unpositioned retarget-stranger publication");
+                take(await<d::CoreResult<void>>([&](auto reply) {
+                    take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                }));
+                require(pub->publish() == scanner::RatingFilePublication::State::Published,
+                    "Could not publish unpositioned retarget-stranger fixture");
+
+                const auto savedPublished = area + u"/saved-retarget-unpos.flac"_s;
+                const auto strangerPath = area + u"/stranger-retarget-unpos.flac"_s;
+                QProcess ffmpeg;
+                ffmpeg.start(u"ffmpeg"_s, {u"-v"_s, u"error"_s, u"-f"_s, u"lavfi"_s,
+                    u"-i"_s, u"sine=frequency=967:sample_rate=48000"_s,
+                    u"-t"_s, u"0.35"_s, u"-threads"_s, u"1"_s, u"-c:a"_s, u"flac"_s, strangerPath});
+                require(ffmpeg.waitForFinished(10000) && ffmpeg.exitCode() == 0,
+                    "Could not create replacement for unpositioned retarget-stranger test");
+                {
+                    TagLib::FileRef ref(QFile::encodeName(strangerPath).constData(), false);
+                    require(!ref.isNull(), "Could not tag unpositioned test replacement disc 3");
+                    TagLib::PropertyMap props;
+                    props.insert("TITLE", TagLib::String("Unpos Stranger"));
+                    props.insert("ALBUM", TagLib::String("Unpos Stranger Album"));
+                    props.insert("DISCNUMBER", TagLib::String("3"));
+                    props.insert("TRACKNUMBER", TagLib::String("1"));
+                    require(ref.file()->setProperties(props).isEmpty() && ref.file()->save(),
+                        "Could not save unpositioned test replacement disc 3 tags");
+                }
+                require(QFile::rename(unposPath, savedPublished) && QFile::rename(strangerPath, unposPath),
+                    "Could not swap replacement into unpositioned retarget-stranger path");
+                runScannerCapture(*writer, unposPath, unposRel, true);
+                const auto strangerD3 = readPlainCapture(mediaRoot, unposRel);
+                require(strangerD3.recording != unposOrig.recording && strangerD3.track.has_value(),
+                    "Replacement capture did not detach from unpositioned original");
+                unposStrangerTrack = *strangerD3.track;
+                {
+                    TagLib::FileRef ref(QFile::encodeName(unposPath).constData(), false);
+                    require(!ref.isNull(), "Could not retag unpositioned test replacement to disc 4");
+                    auto props = ref.file()->properties();
+                    props.replace("DISCNUMBER", TagLib::StringList("4"));
+                    require(ref.file()->setProperties(props).isEmpty() && ref.file()->save(),
+                        "Could not save unpositioned test replacement disc 4 tag");
+                }
+                runScannerCapture(*writer, unposPath, unposRel, true);
+                const auto replPlayHeads = take(take(d::CoreStore::open(corePath)).linkHeads(
+                    {unposStrangerTrack, "plays-recording", d::EntityTarget{strangerD3.recording}}));
+                require(replPlayHeads.heads.ids.size() == 1,
+                    "Expected single accepted plays-recording head on unpositioned test replacement track");
+                write(*writer, id("edit"), {
+                    link(id("link"), install.writerOrigin, unposStrangerTrack, "plays-recording",
+                        strangerD3.recording, "retracted", replPlayHeads.heads.ids.front()),
+                    link(id("link"), install.writerOrigin, unposStrangerTrack, "plays-recording",
+                        unposOrig.recording, "accepted")});
+                require(QFile::rename(unposPath, strangerPath) && QFile::rename(savedPublished, unposPath),
+                    "Could not restore published inode for unpositioned retarget-stranger test");
+                QFile::remove(strangerPath);
+            }
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+                require(QTest::qWaitFor([&] {
+                    const auto rows = coreSql(profile, generation,
+                        "SELECT i.disposition, p.settled FROM ops_rating_intent i "
+                        "LEFT JOIN ops_rating_publication p ON p.intent=i.intent WHERE i.intent=?1",
+                        {std::to_string(unposIntent)});
+                    return rows.size() == 1 && rows[0][0] == std::string("12") && rows[0][1] == std::string("1");
+                }, 10000), "Unpositioned retarget-stranger bounce recovery did not settle Published (12, 1)");
+                waitRatingIdle(runtime);
+                const auto recovered = readPlainCapture(mediaRoot, unposRel);
+                require(recovered.recording == unposOrig.recording && !recovered.track.has_value(),
+                    "Unpositioned original recovery imported a replacement's retargeted track");
+                require(take(take(d::CoreStore::open(corePath)).linkHeads(
+                    {unposOrig.file, "file-of", d::EntityTarget{unposStrangerTrack}})).state
+                        == d::LinkState::Inactive,
+                    "Replacement's retargeted track became active on unpositioned original recovery");
+                runtime.stop();
+            }
+        }
+
         // Proofless scanner capture after scan-root inode replacement must clear stale root_inode and whole digest.
         {
             const auto prooflessRoot = area + u"/proofless-root"_s;

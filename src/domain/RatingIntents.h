@@ -69,6 +69,7 @@ struct RatingJournalEntry {
     QByteArray manifest;
     bool settled = false;
     RatingIntentState disposition = RatingIntentState::Pending;
+    bool rootUnavailable = false;
 };
 
 struct RatingPublicationSettlement {

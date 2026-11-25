@@ -1650,7 +1650,10 @@ CoreResult<std::vector<RatingJournalEntry>> CoreStore::ratingJournals(std::int64
         if (!db || db->version < ratingIntentSchemaVersion) fail(CoreErrorCode::Unopened, "Rating store is unavailable");
         std::vector<RatingJournalEntry> result;
         if (!localRatingInstallation(db->sql)) return result;
-        Query rows(db->sql, R"(SELECT p.intent,p.attempt,p.manifest,p.settled,i.disposition
+        Query rows(db->sql, R"(SELECT p.intent,p.attempt,p.manifest,p.settled,i.disposition,
+                EXISTS(SELECT 1 FROM ops_file_placement fp
+                    JOIN ops_file_root_unavailable u ON u.root=fp.root
+                    WHERE fp.file_rid=i.file_rid)
             FROM ops_rating_publication p JOIN ops_rating_intent i ON i.intent=p.intent
             JOIN ops_rating_act a ON a.edit=i.edit
             WHERE p.intent>?1 AND a.installation=?2 AND a.generation=?3 AND
@@ -1663,7 +1666,8 @@ CoreResult<std::vector<RatingJournalEntry>> CoreStore::ratingJournals(std::int64
             const auto bytes = rows.bytes(2);
             result.push_back({rows.integer(0), std::string(rows.text(1)),
                 QByteArray(reinterpret_cast<const char *>(bytes.data()), static_cast<qsizetype>(bytes.size())),
-                rows.integer(3) != 0, static_cast<RatingIntentState>(rows.integer(4))});
+                rows.integer(3) != 0, static_cast<RatingIntentState>(rows.integer(4)),
+                rows.integer(5) != 0});
         }
         return result;
     });
@@ -1918,15 +1922,9 @@ std::optional<CaptureReconcileTarget> resolvePriorCapture(const Database &db, Ro
                     target.track.emplace(candidate);
             }
             if (!target.track) {
-                Query asserted(db, R"(SELECT t.public_id FROM ops_file_slot_assertion o
-                    JOIN identity t ON t.rid=o.track_rid
-                    JOIN link_key k ON k.from_rid=t.rid AND k.relation='plays-recording'
-                        AND k.to_term=?2 AND k.state=3
-                    WHERE o.file_rid=?1 LIMIT 2)", fileRid, target.recording);
-                if (asserted.next()) {
-                    std::string candidate(asserted.text(0));
-                    if (!asserted.next()) target.track.emplace(std::move(candidate));
-                }
+                const auto witnessed = witnessedFileTrackSlots(db, fileRid, target.recording, primary.integer(0));
+                if (witnessed.size() == 1)
+                    target.track.emplace(witnessed.begin()->second.track);
             }
         }
     }
@@ -2224,6 +2222,14 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
             return {settledState, preserved, needsCleanup};
         }
 
+        const auto previous = static_cast<RatingIntentState>(held.integer(0));
+        const bool terminalPrior = previous == RatingIntentState::Superseded || previous == RatingIntentState::Cancelled;
+        const bool terminalNoOp = terminalPrior && proof && proof->sideName.empty();
+        if (journal && !terminalNoOp && Query(db->sql, R"(SELECT 1 FROM ops_file_placement p
+                JOIN ops_file_root_unavailable u ON u.root=p.root
+                WHERE p.file_rid=?1 LIMIT 1)", held.integer(4)).next())
+            fail(CoreErrorCode::StaleRevision, "Rating scan root is currently unavailable");
+
         const auto matchingLive = [&] {
             if (!journal || !proof || !proof->sideName.empty()) return false;
             if (!held.null(7)) {
@@ -2258,9 +2264,6 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
             state = RatingIntentState::ExternalConflict;
         if (state == RatingIntentState::Published && !publishedFileMatches())
             state = RatingIntentState::ExternalConflict;
-
-        const auto previous = static_cast<RatingIntentState>(held.integer(0));
-        const bool terminalPrior = previous == RatingIntentState::Superseded || previous == RatingIntentState::Cancelled;
 
         CatalogueCommit captureChange;
         std::optional<CompleteFileCapture> capture;

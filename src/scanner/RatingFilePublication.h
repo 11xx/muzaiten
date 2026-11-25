@@ -18,6 +18,7 @@ public:
     using RatingPublicationProof::originalBackupPath;
     using RatingPublicationProof::preservedOriginalPath;
     const std::string &path() const { return sourcePath; }
+    bool hasStage() const { return !sideName.empty(); }
     const ScanReadWitness &preparedFile() const { return output; }
     const QByteArray &outputDigest() const { return outputHash; }
     const FileRatingFields &expectedFields() const { return intendedFields; }

@@ -172,6 +172,13 @@ void CoreRatingWorker::next()
                 return next();
             }
             auto publication = std::make_shared<Publication>(std::move(*proof));
+            const bool terminalPrior = journal.disposition == State::Cancelled
+                || journal.disposition == State::Superseded;
+            const bool terminalNoOp = !journal.settled && terminalPrior && !publication->hasStage();
+            if (journal.rootUnavailable && !terminalNoOp) {
+                return deferJournal(journal.intent,
+                    {CoreErrorCode::StaleRevision, "Rating scan root is currently unavailable"});
+            }
             if (journal.settled) {
                 if (journal.disposition == State::Published)
                     return retire(journal.intent, std::move(journal.attempt), std::move(publication));
