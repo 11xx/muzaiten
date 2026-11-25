@@ -149,6 +149,33 @@ void addQueueMetadata(Value &section, Query &row)
     setMember(*editMember(section, "extensions"), "org.muzaiten.recovery-queue.v1", std::move(queue));
 }
 
+std::string historicalSectionDigest(std::string_view segmentDigestHex, std::string_view playlist,
+    const std::vector<HistoricalSectionRow> &rows)
+{
+    Sha256 hash;
+    constexpr std::string_view tag = checkpointHistoricalSectionKind;
+    hash.add({reinterpret_cast<const std::uint8_t *>(tag.data()), tag.size()});
+    hash.add(encodeRecord(stringValue(segmentDigestHex)));
+    hash.add(encodeRecord(stringValue(playlist)));
+    for (const auto &row : rows) {
+        Value::Array entry;
+        entry.push_back(stringValue(recordName(row.kind)));
+        entry.push_back(signedNumber(row.seq));
+        entry.push_back(Value{row.body});
+        hash.add(encodeRecord(Value{std::move(entry)}));
+    }
+    return hex(hash.finish());
+}
+
+bool validLowerHexDigest(std::string_view text)
+{
+    if (text.size() != 64) return false;
+    for (const char ch : text) {
+        if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) return false;
+    }
+    return true;
+}
+
 int archiveRowGroup(RecordKind kind)
 {
     if (kind == Occurrence) return 0;
@@ -194,10 +221,10 @@ std::string archiveSnapshotDigest(const std::vector<ArchiveSnapshotRow> &rows)
     return hex(hash.finish());
 }
 
-std::map<std::string, InertExtensionRecord> loadInertExtensionsById(const Database &core,
+std::map<std::string, std::vector<InertExtensionRecord>> loadInertExtensionsById(const Database &core,
     const std::function<void()> &check)
 {
-    std::map<std::string, InertExtensionRecord> result;
+    std::map<std::string, std::vector<InertExtensionRecord>> result;
     if (!Query(core, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ops_portable_inert'").next())
         return result;
     Query rows(core, R"(SELECT lower(hex(e.digest)),e.seq,e.carrier,e.body
@@ -215,7 +242,7 @@ std::map<std::string, InertExtensionRecord> loadInertExtensionsById(const Databa
         }
         const auto extId = std::string(textMember(body, "id"));
         if (extId.empty()) continue;
-        result.try_emplace(extId, InertExtensionRecord{
+        result[extId].push_back(InertExtensionRecord{
             std::string(rows.text(0)),
             rows.integer(1),
             static_cast<Carrier>(rows.integer(2)),
@@ -482,24 +509,27 @@ void CheckpointInventory::collectPortable(const Database &core, std::string_view
                     continue;
                 }
                 const auto inertIt = inertExtById.find(target);
-                if (inertIt == inertExtById.end()) {
+                if (inertIt == inertExtById.end() || inertIt->second.empty()) {
                     write(db, "INSERT OR IGNORE INTO passage_missing_target VALUES(?1)",
                         "Cannot publish checkpoint losslessly. An extension targets an extension absent from the checkpoint");
                     continue;
                 }
-                Value inertBody;
-                try {
-                    inertBody = decodeRecord(inertIt->second.body);
-                    checkRecordShape(Ext, inertBody, inertIt->second.carrier, ValueProfile::Muzaiten);
-                    checkSemanticRecord(Ext, inertBody);
-                } catch (const CodecError &error) {
-                    fail(CoreErrorCode::RecoveryRequired, std::string("Invalid inert portable extension: ") + error.what());
-                }
-                if (!isPortableConfigurationExt(inertBody) || textMember(inertBody, "id") != target)
-                    fail(CoreErrorCode::RecoveryRequired, "Invalid inert portable extension dependency");
                 usedInertExtIds.insert(target);
                 if (!visitedExt.emplace(format, target).second) continue;
-                checkPassageTargets(format, inertBody);
+                for (const auto &inertEntry : inertIt->second) {
+                    check();
+                    Value inertBody;
+                    try {
+                        inertBody = decodeRecord(inertEntry.body);
+                        checkRecordShape(Ext, inertBody, inertEntry.carrier, ValueProfile::Muzaiten);
+                        checkSemanticRecord(Ext, inertBody);
+                    } catch (const CodecError &error) {
+                        fail(CoreErrorCode::RecoveryRequired, std::string("Invalid inert portable extension: ") + error.what());
+                    }
+                    if (!isPortableConfigurationExt(inertBody) || textMember(inertBody, "id") != target)
+                        fail(CoreErrorCode::RecoveryRequired, "Invalid inert portable extension dependency");
+                    checkPassageTargets(format, inertBody);
+                }
                 continue;
             }
             if (kind == "playlist") {
@@ -549,14 +579,16 @@ void CheckpointInventory::collectPortable(const Database &core, std::string_view
 
     for (const auto &extId : usedInertExtIds) {
         check();
-        const auto &inert = inertExtById.at(extId);
-        auto value = object();
-        setMember(value, "digest", stringValue(inert.digestHex));
-        setMember(value, "carrier", stringValue(
-            inert.carrier == Carrier::Mzt ? "mzt" : inert.carrier == Carrier::Mhm ? "mhm" : "mlb"));
-        setMember(value, "sequence", signedNumber(inert.seq));
-        setMember(value, "body", decodeRecord(inert.body));
-        archivePortable(checkpointInertExtensionKind, origin, std::move(value));
+        for (const auto &inert : inertExtById.at(extId)) {
+            check();
+            auto value = object();
+            setMember(value, "digest", stringValue(inert.digestHex));
+            setMember(value, "carrier", stringValue(
+                inert.carrier == Carrier::Mzt ? "mzt" : inert.carrier == Carrier::Mhm ? "mhm" : "mlb"));
+            setMember(value, "sequence", signedNumber(inert.seq));
+            setMember(value, "body", decodeRecord(inert.body));
+            archivePortable(checkpointInertExtensionKind, origin, std::move(value));
+        }
     }
 
     Query proposals(core, R"(SELECT i.public_id,lower(hex(p.digest)),p.header,p.retired,c.carrier,p.playlist_rid,
@@ -1469,7 +1501,15 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
 
             std::map<std::string, Bytes> prevWireExtById;
             std::map<std::string, Bytes> prevPassageExtById;
-            std::map<std::string, Bytes> prevInertExtById;
+            std::map<std::string, std::vector<Bytes>> prevInertExtById;
+            struct PrevInertRowKey {
+                std::string playlist;
+                Carrier carrier = Carrier::Mlb;
+                RecordKind kind = Ext;
+                Bytes body;
+                bool operator==(const PrevInertRowKey &) const = default;
+            };
+            std::map<std::pair<std::string, RowId>, PrevInertRowKey> prevInertRows;
             std::set<std::string> prevReferencedTargets;
             struct PrevProposalRow {
                 RecordKind kind;
@@ -1515,10 +1555,16 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
                         continue;
                     }
                     if (extKind == "org.muzaiten.recovery-portable-passage/1") {
+                        const auto &about = items(member(*body, "about"));
                         const auto *payload = member(*body, "value");
                         const auto *extBody = payload ? member(*payload, "body") : nullptr;
+                        if (about.size() != 1 || asText(about[0]) != manifest.lineage.coreOrigin)
+                            fail(CoreErrorCode::RecoveryRequired, "Recovery passage has another checkpoint origin");
                         if (!payload || !extBody)
                             fail(CoreErrorCode::RecoveryRequired, "Invalid recovery passage in checkpoint");
+                        const auto seq = integerField(*payload, "sequence");
+                        if (seq < 1)
+                            fail(CoreErrorCode::RecoveryRequired, "Invalid scoped recovery passage");
                         const auto format = parseCarrier(textMember(*payload, "carrier"));
                         for (const auto &target : items(member(*extBody, "about"))) {
                             const auto targetId = asText(target);
@@ -1531,9 +1577,18 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
                         continue;
                     }
                     if (extKind == checkpointInertExtensionKind) {
+                        const auto &about = items(member(*body, "about"));
+                        if (about.size() != 1 || asText(about[0]) != manifest.lineage.coreOrigin)
+                            fail(CoreErrorCode::RecoveryRequired, "Recovery inert extension has another checkpoint origin");
+                        if (textMember(*body, "class") != "private")
+                            fail(CoreErrorCode::RecoveryRequired, "Invalid recovery inert extension class");
                         const auto *payload = member(*body, "value");
                         const auto *extBody = payload ? member(*payload, "body") : nullptr;
                         if (!payload || !extBody)
+                            fail(CoreErrorCode::RecoveryRequired, "Invalid recovery inert extension in checkpoint");
+                        const auto dig = std::string(textMember(*payload, "digest"));
+                        const auto seq = integerField(*payload, "sequence");
+                        if (!validLowerHexDigest(dig) || seq < 0)
                             fail(CoreErrorCode::RecoveryRequired, "Invalid recovery inert extension in checkpoint");
                         const auto format = parseCarrier(textMember(*payload, "carrier"));
                         try {
@@ -1543,9 +1598,14 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
                             fail(CoreErrorCode::RecoveryRequired, std::string("Invalid recovery inert extension: ") + error.what());
                         }
                         const auto extId = std::string(textMember(*extBody, "id"));
-                        if (extId.empty() || !isPortableConfigurationExt(*extBody))
+                        if (extId.empty() || prefix(extId) != "ext" || !isPortableConfigurationExt(*extBody))
                             fail(CoreErrorCode::RecoveryRequired, "Invalid recovery inert extension in checkpoint");
-                        prevInertExtById.try_emplace(extId, encodeRecord(*extBody));
+                        const auto extRaw = encodeRecord(*extBody);
+                        const PrevInertRowKey rowKey{{}, format, Ext, extRaw};
+                        const auto [rowIt, rowInserted] = prevInertRows.try_emplace({dig, seq}, rowKey);
+                        if (!rowInserted && !(rowIt->second == rowKey))
+                            fail(CoreErrorCode::RecoveryRequired, "Contradictory recovery inert extension");
+                        if (rowInserted) prevInertExtById[extId].push_back(extRaw);
                         continue;
                     }
                     if (extKind == "org.muzaiten.recovery-portable-order-proposal/1") {
@@ -1581,19 +1641,28 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
                         const auto *payload = member(*body, "value");
                         if (about.size() != 1 || !payload)
                             fail(CoreErrorCode::RecoveryRequired, "Invalid recovery historical section in checkpoint");
+                        if (textMember(*body, "class") != "private")
+                            fail(CoreErrorCode::RecoveryRequired, "Invalid recovery historical section class");
                         const auto playlist = std::string(asText(about[0]));
                         const auto dig = std::string(textMember(*payload, "digest"));
                         const auto format = parseCarrier(textMember(*payload, "carrier"));
                         const auto recKind = recordKind(textMember(*payload, "record"));
                         const auto seq = integerField(*payload, "sequence");
                         const auto *recBody = member(*payload, "body");
-                        if (dig.size() != 64 || seq < 0 || !recBody || format == Carrier::Mhm)
+                        if (!validLowerHexDigest(dig) || seq < 0 || !recBody || format == Carrier::Mhm)
                             fail(CoreErrorCode::RecoveryRequired, "Invalid recovery historical section in checkpoint");
+                        const auto rawRow = encodeRecord(*recBody);
+                        const PrevInertRowKey rowKey{playlist, format, recKind, rawRow};
+                        const auto [inertIt, inertInserted] = prevInertRows.try_emplace({dig, seq}, rowKey);
+                        if (!inertInserted && !(inertIt->second == rowKey))
+                            fail(CoreErrorCode::RecoveryRequired, "Contradictory recovery historical section row");
                         auto [it, inserted] = prevHistorical.try_emplace({dig, playlist}, PrevHistUnit{format, {}, {}});
                         if (!inserted && it->second.carrier != format)
                             fail(CoreErrorCode::RecoveryRequired, "Recovery historical section mixes carrier formats");
-                        const auto rawRow = encodeRecord(*recBody);
-                        it->second.rowsBySeq.try_emplace(seq, HistoricalSectionRow{recKind, seq, rawRow});
+                        const auto [rowIt, rowInserted] = it->second.rowsBySeq.try_emplace(
+                            seq, HistoricalSectionRow{recKind, seq, rawRow});
+                        if (!rowInserted && (rowIt->second.kind != recKind || rowIt->second.body != rawRow))
+                            fail(CoreErrorCode::RecoveryRequired, "Contradictory recovery historical section row");
                         const bool isHdr = (recKind == Header && format == Carrier::Mzt)
                             || (recKind == Section && format == Carrier::Mlb);
                         if (!isHdr) collectRecIds(recKind, *recBody, it->second.definedIds);
@@ -1945,16 +2014,25 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
                         continue;
                     }
                     if (kind == "ext") {
-                        const Bytes *nextBody = nullptr;
-                        if (const auto wireIt = prevWireExtById.find(target); wireIt != prevWireExtById.end()) nextBody = &wireIt->second;
-                        else if (const auto passIt = prevPassageExtById.find(target); passIt != prevPassageExtById.end()) nextBody = &passIt->second;
-                        else if (const auto inertIt = prevInertExtById.find(target); inertIt != prevInertExtById.end()) nextBody = &inertIt->second;
-                        if (!nextBody)
-                            fail(CoreErrorCode::RecoveryRequired,
-                                "Cannot compact checkpoint losslessly. An extension targets an extension absent from the checkpoint");
-                        if (!prevVisitedExt.emplace(format, target).second) continue;
-                        checkPrevExt(format, decodeRecord(*nextBody));
-                        continue;
+                        if (const auto wireIt = prevWireExtById.find(target); wireIt != prevWireExtById.end()) {
+                            if (!prevVisitedExt.emplace(format, target).second) continue;
+                            checkPrevExt(format, decodeRecord(wireIt->second));
+                            continue;
+                        }
+                        if (const auto passIt = prevPassageExtById.find(target); passIt != prevPassageExtById.end()) {
+                            if (!prevVisitedExt.emplace(format, target).second) continue;
+                            checkPrevExt(format, decodeRecord(passIt->second));
+                            continue;
+                        }
+                        if (const auto inertIt = prevInertExtById.find(target);
+                            inertIt != prevInertExtById.end() && !inertIt->second.empty()) {
+                            if (!prevVisitedExt.emplace(format, target).second) continue;
+                            for (const auto &rawBody : inertIt->second)
+                                checkPrevExt(format, decodeRecord(rawBody));
+                            continue;
+                        }
+                        fail(CoreErrorCode::RecoveryRequired,
+                            "Cannot compact checkpoint losslessly. An extension targets an extension absent from the checkpoint");
                     }
                     if (!prevHoldsTarget(target))
                         fail(CoreErrorCode::RecoveryRequired,
@@ -2010,9 +2088,10 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
                     validateHistoricalSection(Carrier::Mlb, ancPlaylist, ancRows, checkCancel,
                         CoreErrorCode::RecoveryRequired, prevHoldsTarget);
                     const auto segDigestHex = std::string(ancSecs.text(4));
+                    const auto sectionDigestHex = historicalSectionDigest(segDigestHex, ancPlaylist, ancRows);
                     for (const auto &row : ancRows) {
                         auto payload = object();
-                        setMember(payload, "digest", stringValue(segDigestHex));
+                        setMember(payload, "digest", stringValue(sectionDigestHex));
                         setMember(payload, "carrier", stringValue("mlb"));
                         setMember(payload, "record", stringValue(recordName(row.kind)));
                         setMember(payload, "sequence", signedNumber(row.seq));

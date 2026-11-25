@@ -104,6 +104,7 @@ add_test(NAME test_domain_checkpoint
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_checkpoint.py"
         "$<TARGET_FILE:test_domain_checkpoint_caller>" "$<TARGET_FILE:test_domain_core_caller>"
         "$<TARGET_FILE:muzaitenctl>" "$<TARGET_FILE:mdm-conform>")
+set_tests_properties(test_domain_checkpoint PROPERTIES TIMEOUT 600)
 
 add_executable(test_domain_survivor_caller survivor_caller.cpp)
 set_target_properties(test_domain_survivor_caller PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)

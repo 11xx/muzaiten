@@ -27,7 +27,7 @@ struct InertExtensionRecord {
     musicdata::Bytes body;
 };
 
-std::map<std::string, InertExtensionRecord> loadInertExtensionsById(const Database &core,
+std::map<std::string, std::vector<InertExtensionRecord>> loadInertExtensionsById(const Database &core,
     const std::function<void()> &check);
 
 struct ArchiveSnapshotRow {

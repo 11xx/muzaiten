@@ -1732,7 +1732,7 @@ void upsertFact(const Database &scratchDb, ScratchCompare::Side side, RecordKind
         static_cast<RowId>(side), static_cast<RowId>(kind), key, body);
 }
 
-void projectCutForStore(ScratchCompare &scratch, SurvivorStoreKind store,
+void projectCutForStore(ScratchCompare &scratch, SurvivorStoreKind store, std::string_view cutCoreOrigin,
     std::optional<GenreSettings> &cutGenreSettings, const std::function<bool()> &cancelled)
 {
     Transaction tx(scratch.db);
@@ -1775,8 +1775,15 @@ void projectCutForStore(ScratchCompare &scratch, SurvivorStoreKind store,
     std::vector<LegacyArchiveRow> legacyArchiveRows;
     std::map<std::pair<std::string, std::string>, CutHistoricalSection> cutHistoricalSections;
     std::map<std::string, Bytes> cutWireExtById;
-    std::map<std::string, Bytes> cutInertExtById;
-    std::map<std::pair<std::string, RowId>, Bytes> cutInertByKey;
+    std::map<std::string, std::vector<Bytes>> cutInertExtById;
+    struct CutInertRowKey {
+        std::string playlist;
+        Carrier carrier = Carrier::Mlb;
+        RecordKind kind = Ext;
+        Bytes body;
+        bool operator==(const CutInertRowKey &) const = default;
+    };
+    std::map<std::pair<std::string, RowId>, CutInertRowKey> cutInertRows;
     std::set<std::string> cutReferencedTargets;
     while (rows.next()) {
         checkStop(cancelled);
@@ -1866,6 +1873,11 @@ void projectCutForStore(ScratchCompare &scratch, SurvivorStoreKind store,
                 const auto rowRaw = encodeRecord(rowBody);
                 const auto payloadBytes = encodeRecord(payload);
 
+                const CutInertRowKey inertKey{playlist, format, recKind, rowRaw};
+                const auto [inertIt, inertInserted] = cutInertRows.try_emplace({dig, seq}, inertKey);
+                if (!inertInserted && !(inertIt->second == inertKey))
+                    fail(CoreErrorCode::RecoveryRequired, "Contradictory recovery historical section row");
+
                 const auto key = std::pair{dig, playlist};
                 auto [it, inserted] = cutHistoricalSections.try_emplace(key, CutHistoricalSection{format, seg, {}, {}});
                 auto &sec = it->second;
@@ -1880,7 +1892,8 @@ void projectCutForStore(ScratchCompare &scratch, SurvivorStoreKind store,
                 continue;
             }
             if (extName == inertExtKind) {
-                (void)recoveryOwner(body, "origin");
+                if (recoveryOwner(body, "origin") != cutCoreOrigin)
+                    fail(CoreErrorCode::RecoveryRequired, "Recovery inert extension has another checkpoint origin");
                 if (textMember(body, "class") != "private")
                     fail(CoreErrorCode::RecoveryRequired, "Invalid recovery inert extension class");
                 const auto &payload = recoveryMap(body, "value");
@@ -1904,19 +1917,24 @@ void projectCutForStore(ScratchCompare &scratch, SurvivorStoreKind store,
                     fail(CoreErrorCode::RecoveryRequired, "Recovery inert extension must be a portable configuration");
                 const auto extRaw = encodeRecord(extBody);
                 const auto payloadBytes = encodeRecord(payload);
-                const auto [it, inserted] = cutInertByKey.try_emplace({dig, seq}, extRaw);
-                if (!inserted && it->second != extRaw)
+                const CutInertRowKey inertKey{{}, format, Ext, extRaw};
+                const auto [it, inserted] = cutInertRows.try_emplace({dig, seq}, inertKey);
+                if (!inserted && !(it->second == inertKey))
                     fail(CoreErrorCode::RecoveryRequired, "Contradictory recovery inert extension");
-                cutInertExtById.try_emplace(extId, extRaw);
+                if (inserted) cutInertExtById[extId].push_back(extRaw);
                 write(scratch.db, R"(INSERT INTO inert_ext VALUES(0,?1,?2,?3)
                     ON CONFLICT(side,digest,seq) DO UPDATE SET body=excluded.body)",
                     dig, seq, ByteView(payloadBytes));
                 continue;
             }
             if (extName == passageKind) {
+                if (recoveryOwner(body, "origin") != cutCoreOrigin)
+                    fail(CoreErrorCode::RecoveryRequired, "Recovery passage has another checkpoint origin");
                 const auto &payload = recoveryMap(body, "value");
                 const auto dig = recoveryDigest(payload, "digest");
                 const auto seq = integerField(payload, "sequence");
+                if (seq < 1)
+                    fail(CoreErrorCode::RecoveryRequired, "Invalid scoped recovery passage");
                 (void)recoveryPassageCarrier(recoveryText(payload, "carrier"));
                 const auto &extBody = recoveryMap(payload, "body");
                 for (const auto &target : items(member(extBody, "about"))) {
@@ -2191,6 +2209,7 @@ void projectCutForStore(ScratchCompare &scratch, SurvivorStoreKind store,
         std::map<std::string, LegacyOccSeen> legacyOccSeen;
         std::map<std::pair<std::string, RowId>, LegacyCtrlSeen> legacyCtrlSeen;
         std::map<std::string, std::vector<HistoricalSectionRow>> selectedLegacyRetired;
+        std::map<std::string, std::vector<ArchiveSnapshotRow>> selectedLegacyActiveFormers;
 
         for (auto it = legacyArchiveRows.rbegin(); it != legacyArchiveRows.rend(); ++it) {
             stopFn();
@@ -2269,8 +2288,37 @@ void projectCutForStore(ScratchCompare &scratch, SurvivorStoreKind store,
             if (isRetired) {
                 selectedLegacyRetired[row.playlist].push_back({row.kind, row.seq, row.body});
             } else {
+                selectedLegacyActiveFormers[row.playlist].push_back({row.kind, row.seq, row.body});
+            }
+        }
+
+        for (auto &[playlist, legacyFormers] : selectedLegacyActiveFormers) {
+            stopFn();
+            const auto &headerBody = cutSectionHeaders.at(playlist);
+            const auto *sources = member(headerBody, "sources");
+            const auto *srcArr = (sources && !marked(sources) && !std::holds_alternative<std::monostate>(sources->data))
+                ? get<Value::Array>(sources) : nullptr;
+            std::vector<ArchiveSnapshotRow> kept;
+            for (auto &entry : legacyFormers) {
+                const auto body = decodeRecord(entry.body);
+                if (const auto *src = member(member(body, "source"), "source");
+                    src && !marked(src) && !std::holds_alternative<std::monostate>(src->data)) {
+                    const auto *n = get<std::uint64_t>(src);
+                    if (!n || !srcArr || *n >= srcArr->size()) continue;
+                }
+                kept.push_back(std::move(entry));
+            }
+            if (kept.empty()) continue;
+            sortArchiveSnapshotRows(kept);
+            std::vector<HistoricalSectionRow> unitRows;
+            unitRows.reserve(kept.size());
+            for (const auto &entry : kept) unitRows.push_back({entry.kind, entry.seq, entry.body});
+            validateArchivedSectionRows(headerBody, false, unitRows, stopFn,
+                CoreErrorCode::RecoveryRequired, isCutTargetHeld);
+            for (const auto &entry : kept) {
+                stopFn();
                 write(scratch.db, "INSERT OR IGNORE INTO retired_row VALUES(0,?1,?2,?3,?4)",
-                    row.playlist, static_cast<RowId>(row.kind), row.seq, ByteView(row.body));
+                    playlist, static_cast<RowId>(entry.kind), entry.seq, ByteView(entry.body));
             }
         }
 
@@ -2367,24 +2415,28 @@ void projectCutForStore(ScratchCompare &scratch, SurvivorStoreKind store,
                     continue;
                 }
                 if (kind == "ext") {
-                    std::optional<Bytes> targetBody;
                     if (const auto wireIt = cutWireExtById.find(target); wireIt != cutWireExtById.end()) {
-                        targetBody = wireIt->second;
-                    } else if (const auto inertIt = cutInertExtById.find(target); inertIt != cutInertExtById.end()) {
-                        targetBody = inertIt->second;
-                    } else {
-                        Query passExt(scratch.db, "SELECT body FROM cut_passage_ext WHERE key=?1 LIMIT 1", target);
-                        if (passExt.next()) {
-                            const auto raw = passExt.bytes(0);
-                            targetBody.emplace(raw.begin(), raw.end());
-                        }
+                        if (!visitedCutExt.emplace(passageCarrier, target).second) continue;
+                        checkCutExt(passageCarrier, decodeRecord(wireIt->second));
+                        continue;
                     }
-                    if (!targetBody)
-                        fail(CoreErrorCode::RecoveryRequired,
-                            "Checkpoint cut extension targets an extension absent from the checkpoint");
-                    if (!visitedCutExt.emplace(passageCarrier, target).second) continue;
-                    checkCutExt(passageCarrier, decodeRecord(*targetBody));
-                    continue;
+                    if (const auto inertIt = cutInertExtById.find(target);
+                        inertIt != cutInertExtById.end() && !inertIt->second.empty()) {
+                        if (!visitedCutExt.emplace(passageCarrier, target).second) continue;
+                        for (const auto &rawBody : inertIt->second)
+                            checkCutExt(passageCarrier, decodeRecord(rawBody));
+                        continue;
+                    }
+                    Query passExt(scratch.db, "SELECT body FROM cut_passage_ext WHERE key=?1 LIMIT 1", target);
+                    if (passExt.next()) {
+                        const auto raw = passExt.bytes(0);
+                        const Bytes copy(raw.begin(), raw.end());
+                        if (!visitedCutExt.emplace(passageCarrier, target).second) continue;
+                        checkCutExt(passageCarrier, decodeRecord(copy));
+                        continue;
+                    }
+                    fail(CoreErrorCode::RecoveryRequired,
+                        "Checkpoint cut extension targets an extension absent from the checkpoint");
                 }
                 if (kind == "playlist") {
                     if (!cutSectionRetired.contains(target))
@@ -2529,10 +2581,10 @@ void collectCoreSurvivor(const Database &core, int version, ScratchCompare &scra
         const auto sectionSql = version >= queueSchemaVersion
             ? R"(SELECT p.playlist_rid,i.public_id,p.retired,p.header,
                 q.role,q.queue_key,q.name,q.current_index,q.play_next_index,q.source_kind,q.source_playlist,
-                q.source_name,q.saved_at,q.ring_seq,q.radio_session
+                q.source_name,q.saved_at,q.ring_seq,q.radio_session,p.kind
                 FROM playlist p JOIN identity i ON i.rid=p.playlist_rid LEFT JOIN ops_queue_doc q USING(playlist_rid))"
             : R"(SELECT p.playlist_rid,i.public_id,p.retired,p.header,
-                NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL
+                NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,p.kind
                 FROM playlist p JOIN identity i ON i.rid=p.playlist_rid)";
         Query sections(core, sectionSql);
         while (sections.next()) {
@@ -2541,6 +2593,8 @@ void collectCoreSurvivor(const Database &core, int version, ScratchCompare &scra
             const auto playlist = std::string(sections.text(1));
             const bool retired = sections.integer(2) != 0;
             auto header = portableBundleSection(decodeRecord(sections.bytes(3)), retired);
+            if (textMember(header, "kind") != sections.text(15))
+                fail(CoreErrorCode::RecoveryRequired, "Playlist document kind disagrees with its header");
             addQueueMetadata(header, sections);
             const auto headerBytes = encodeRecord(header);
             write(scratch.db, "INSERT INTO section_row VALUES(1,?1,?2,0,'',?3)",
@@ -2685,20 +2739,23 @@ void collectCoreSurvivor(const Database &core, int version, ScratchCompare &scra
                         continue;
                     }
                     const auto inertIt = survInertExtById.find(targetId);
-                    if (inertIt == survInertExtById.end()) continue;
-                    Value inertBody;
-                    try {
-                        inertBody = decodeRecord(inertIt->second.body);
-                        checkRecordShape(Ext, inertBody, inertIt->second.carrier, ValueProfile::Muzaiten);
-                        checkSemanticRecord(Ext, inertBody);
-                    } catch (const CodecError &) {
-                        continue;
-                    }
-                    if (!isPortableConfigurationExt(inertBody) || textMember(inertBody, "id") != targetId)
-                        continue;
+                    if (inertIt == survInertExtById.end() || inertIt->second.empty()) continue;
                     survUsedInertExtIds.insert(targetId);
                     if (!survVisitedExt.emplace(passageCarrier, targetId).second) continue;
-                    collectSurvPassageTargets(passageCarrier, inertBody);
+                    for (const auto &inertEntry : inertIt->second) {
+                        stopFn();
+                        Value inertBody;
+                        try {
+                            inertBody = decodeRecord(inertEntry.body);
+                            checkRecordShape(Ext, inertBody, inertEntry.carrier, ValueProfile::Muzaiten);
+                            checkSemanticRecord(Ext, inertBody);
+                        } catch (const CodecError &) {
+                            continue;
+                        }
+                        if (!isPortableConfigurationExt(inertBody) || textMember(inertBody, "id") != targetId)
+                            continue;
+                        collectSurvPassageTargets(passageCarrier, inertBody);
+                    }
                 }
             }
         };
@@ -2726,17 +2783,29 @@ void collectCoreSurvivor(const Database &core, int version, ScratchCompare &scra
 
         for (const auto &extId : survUsedInertExtIds) {
             stopFn();
-            const auto &inert = survInertExtById.at(extId);
-            auto value = object();
-            setMember(value, "digest", stringValue(inert.digestHex));
-            setMember(value, "carrier", stringValue(
-                inert.carrier == Carrier::Mzt ? "mzt" : inert.carrier == Carrier::Mhm ? "mhm" : "mlb"));
-            setMember(value, "sequence", signedValue(inert.seq));
-            setMember(value, "body", decodeRecord(inert.body));
-            const auto encoded = encodeRecord(value);
-            write(scratch.db, R"(INSERT INTO inert_ext VALUES(1,?1,?2,?3)
-                ON CONFLICT(side,digest,seq) DO UPDATE SET body=excluded.body)",
-                inert.digestHex, inert.seq, ByteView(encoded));
+            for (const auto &inert : survInertExtById.at(extId)) {
+                stopFn();
+                Value inertBody;
+                try {
+                    inertBody = decodeRecord(inert.body);
+                    checkRecordShape(Ext, inertBody, inert.carrier, ValueProfile::Muzaiten);
+                    checkSemanticRecord(Ext, inertBody);
+                } catch (const CodecError &) {
+                    continue;
+                }
+                if (!isPortableConfigurationExt(inertBody) || textMember(inertBody, "id") != extId)
+                    continue;
+                auto value = object();
+                setMember(value, "digest", stringValue(inert.digestHex));
+                setMember(value, "carrier", stringValue(
+                    inert.carrier == Carrier::Mzt ? "mzt" : inert.carrier == Carrier::Mhm ? "mhm" : "mlb"));
+                setMember(value, "sequence", signedValue(inert.seq));
+                setMember(value, "body", std::move(inertBody));
+                const auto encoded = encodeRecord(value);
+                write(scratch.db, R"(INSERT INTO inert_ext VALUES(1,?1,?2,?3)
+                    ON CONFLICT(side,digest,seq) DO UPDATE SET body=excluded.body)",
+                    inert.digestHex, inert.seq, ByteView(encoded));
+            }
         }
 
         const auto proposalSql = version >= restoreProposalSchemaVersion
@@ -3714,7 +3783,7 @@ SurvivorInspectionReport runInspection(const InspectSurvivor &request, Checkpoin
         tx.commit();
     }
     std::optional<GenreSettings> cutGenreSettings;
-    projectCutForStore(scratch, report.survivor.store, cutGenreSettings, cancelled);
+    projectCutForStore(scratch, report.survivor.store, cutLineage.coreOrigin, cutGenreSettings, cancelled);
 
     if (checkedHeader.store == SurvivorStoreKind::Core) {
         std::optional<GenreSettings> survGenreSettings;
