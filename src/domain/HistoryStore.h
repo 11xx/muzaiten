@@ -14,6 +14,7 @@ struct SelectedGenerationRecord {
 };
 
 struct ActivationSelectionReceipt {
+    std::uint64_t version = 2;
     GenerationId installedGeneration;
     std::string operation;
     GenerationId priorGeneration;
@@ -44,6 +45,10 @@ public:
     // activation or fresh-restore receipt.
     static CoreResult<void> validateNonLegacySelection(
         const AppPaths::Profile &profile, const SelectedGenerationRecord &selected);
+    // Refuses opening a generation that is currently pinned as an unpublished
+    // restore staging target in .muzaiten-restore.owner.
+    static CoreResult<void> checkNotUnpublishedRestoreStage(
+        const AppPaths::Profile &profile, const GenerationId &generation);
     bool storesExist() const;
     const CorePath &corePath() const { return core; }
 

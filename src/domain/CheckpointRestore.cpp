@@ -44,6 +44,7 @@ constexpr auto selectedTempName = ".selected.cbor.tmp";
 constexpr auto stageOwnerName = ".muzaiten-restore.owner";
 constexpr auto stageOwnerTempName = ".muzaiten-restore.owner.tmp";
 constexpr std::string_view stagePrefix = ".muzaiten-restore-";
+constexpr std::string_view reclaimPrefix = ".muzaiten-reclaim-";
 
 struct Descriptor {
     explicit Descriptor(int descriptor) : fd(descriptor) {}
@@ -718,7 +719,13 @@ struct UsedStageOwner {
     std::string stage, priorGeneration, operation;
     std::uint64_t dev = 0, ino = 0;
     std::optional<StagedStoreCut> stagedCut;
+    bool reclaiming = false;
 };
+
+std::string reclaimStageName(std::string_view stage)
+{
+    return std::string(reclaimPrefix) + std::string(stage);
+}
 
 Value usedStageOwnerValue(const UsedStageOwner &owner)
 {
@@ -738,6 +745,8 @@ Value usedStageOwnerValue(const UsedStageOwner &owner)
         setMember(body, "history_stamp_serial", Value{owner.stagedCut->historyStampSerial});
         setMember(body, "history_stamp_token", stringValue(owner.stagedCut->historyStampToken));
     }
+    if (owner.reclaiming)
+        setMember(body, "reclaiming", Value{true});
     return body;
 }
 
@@ -750,7 +759,8 @@ UsedStageOwner decodeUsedStageOwner(ByteView raw)
         std::string(textMember(saved, "operation")),
         requiredUnsigned(saved, "dev", "Invalid activation staging owner device"),
         requiredUnsigned(saved, "ino", "Invalid activation staging owner inode"),
-        std::nullopt
+        std::nullopt,
+        false
     };
     const bool hasCut = member(saved, "core_frontier") || member(saved, "history_frontier")
         || member(saved, "core_stamp_serial") || member(saved, "core_stamp_token")
@@ -774,9 +784,16 @@ UsedStageOwner decodeUsedStageOwner(ByteView raw)
             fail(CoreErrorCode::UnsafePath, "Invalid activation staging cut metadata");
         owner.stagedCut = std::move(cut);
     }
+    if (const auto *reclaimingVal = member(saved, "reclaiming")) {
+        const auto *flag = get<bool>(reclaimingVal);
+        if (!flag || !*flag)
+            fail(CoreErrorCode::UnsafePath, "Invalid activation staging ownership record");
+        owner.reclaiming = true;
+    }
     if (textMember(saved, "kind") != "used-generation" || !validLeafName(owner.stage)
         || !GenerationId::parse(owner.stage) || !GenerationId::parse(owner.priorGeneration)
-        || owner.stage == owner.priorGeneration || owner.operation.empty()
+        || owner.stage == owner.priorGeneration || owner.operation.empty() || owner.operation.size() > 128
+        || owner.operation.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_") != std::string::npos
         || (owner.dev == 0) != (owner.ino == 0)
         || !std::ranges::equal(encodeRecord(usedStageOwnerValue(owner)), raw))
         fail(CoreErrorCode::UnsafePath, "Invalid activation staging ownership record");
@@ -804,59 +821,92 @@ void removeTempSelectedIfPresent(int generationsFd)
         ioFailure("Cannot remove staged selection pointer");
 }
 
-void removeOwnedUsedStage(int generationsFd, const UsedStageOwner &owner, bool leaseHeld = false)
+void unlinkStageLock(int generationsFd, std::string_view stage, bool leaseHeld)
 {
-    const auto lockName = owner.stage + ".lock";
+    const auto lockName = std::string(stage) + ".lock";
     Descriptor lockFd(-1);
     if (!leaseHeld) {
         struct stat lockInfo{};
-        if (::fstatat(generationsFd, lockName.c_str(), &lockInfo, AT_SYMLINK_NOFOLLOW) == 0) {
-            checkOwnedFileStat(lockInfo, true);
-            lockFd.fd = ::openat(generationsFd, lockName.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-            if (lockFd.fd < 0) fail(CoreErrorCode::UnsafePath, "Cannot open interrupted generation lease");
-            if (::flock(lockFd.fd, LOCK_EX | LOCK_NB) != 0)
-                fail(errno == EWOULDBLOCK ? CoreErrorCode::Busy : CoreErrorCode::Storage,
-                    "Interrupted generation stage is busy");
-        } else if (errno != ENOENT) {
+        if (::fstatat(generationsFd, lockName.c_str(), &lockInfo, AT_SYMLINK_NOFOLLOW) != 0) {
+            if (errno == ENOENT) return;
             ioFailure("Cannot inspect interrupted generation lease");
         }
+        checkOwnedFileStat(lockInfo, true);
+        lockFd.fd = ::openat(generationsFd, lockName.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (lockFd.fd < 0) fail(CoreErrorCode::UnsafePath, "Cannot open interrupted generation lease");
+        if (::flock(lockFd.fd, LOCK_EX | LOCK_NB) != 0)
+            fail(errno == EWOULDBLOCK ? CoreErrorCode::Busy : CoreErrorCode::Storage,
+                "Interrupted generation stage is busy");
     }
+    if (::unlinkat(generationsFd, lockName.c_str(), 0) != 0 && errno != ENOENT)
+        ioFailure("Cannot remove interrupted generation lease");
+}
 
-    const Descriptor stageFd(::openat(generationsFd, owner.stage.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
-    if (stageFd.fd >= 0) {
+bool quarantineUsedStageDir(int generationsFd, UsedStageOwner &owner, const ActivationProgress &progress = {})
+{
+    {
+        const Descriptor stageFd(::openat(generationsFd, owner.stage.c_str(),
+            O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+        if (stageFd.fd < 0) {
+            if (errno == ENOENT) return false;
+            fail(CoreErrorCode::UnsafePath, "Cannot open interrupted activation staging generation");
+        }
         const auto info = privateDirectory(stageFd.fd);
         if (owner.dev == 0 && owner.ino == 0) {
-            struct stat receiptStat{};
-            if (::fstatat(stageFd.fd, activationReceiptName, &receiptStat, AT_SYMLINK_NOFOLLOW) == 0)
-                fail(CoreErrorCode::UnsafePath, "Unpinned activation stage already holds a receipt");
-            if (errno != ENOENT) ioFailure("Cannot inspect unpinned activation stage");
+            owner.dev = static_cast<std::uint64_t>(info.st_dev);
+            owner.ino = static_cast<std::uint64_t>(info.st_ino);
         } else if (static_cast<std::uint64_t>(info.st_dev) != owner.dev
             || static_cast<std::uint64_t>(info.st_ino) != owner.ino) {
             fail(CoreErrorCode::UnsafePath, "Activation staging directory does not match its ownership record");
         }
-        removeOwnedGenerationDir(stageFd.fd);
-        if (::unlinkat(generationsFd, owner.stage.c_str(), AT_REMOVEDIR) != 0)
-            ioFailure("Cannot remove interrupted activation staging generation");
-    } else if (errno != ENOENT) {
-        fail(CoreErrorCode::UnsafePath, "Cannot open interrupted activation staging generation");
     }
+    const auto reclaimName = reclaimStageName(owner.stage);
+    // Atomically move the staged directory to a dot-prefixed name outside the
+    // generation namespace before deleting any contents or clearing ownership.
+    if (::renameat2(generationsFd, owner.stage.c_str(), generationsFd, reclaimName.c_str(), RENAME_NOREPLACE) != 0)
+        ioFailure("Cannot quarantine interrupted activation staging generation");
+    sync(generationsFd);
+    if (progress) progress(ActivationPhase::AfterReclaimQuarantine);
+    owner.reclaiming = true;
+    writeUsedStageOwner(generationsFd, owner);
+    if (progress) progress(ActivationPhase::AfterReclaimOwnerMarked);
+    return true;
+}
 
-    if (leaseHeld || lockFd.fd >= 0) {
-        if (::unlinkat(generationsFd, lockName.c_str(), 0) != 0 && errno != ENOENT)
-            ioFailure("Cannot remove interrupted generation lease");
+void removeQuarantinedUsedStage(int generationsFd, const UsedStageOwner &owner, bool leaseHeld)
+{
+    const auto reclaimName = reclaimStageName(owner.stage);
+    const Descriptor reclaimFd(::openat(generationsFd, reclaimName.c_str(),
+        O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+    if (reclaimFd.fd >= 0) {
+        const auto info = privateDirectory(reclaimFd.fd);
+        if (owner.dev == 0 || owner.ino == 0
+            || static_cast<std::uint64_t>(info.st_dev) != owner.dev
+            || static_cast<std::uint64_t>(info.st_ino) != owner.ino)
+            fail(CoreErrorCode::UnsafePath,
+                "Quarantined activation staging directory does not match its ownership record");
+        removeOwnedGenerationDir(reclaimFd.fd);
+        if (::unlinkat(generationsFd, reclaimName.c_str(), AT_REMOVEDIR) != 0)
+            ioFailure("Cannot remove quarantined activation staging generation");
+    } else if (errno != ENOENT) {
+        fail(CoreErrorCode::UnsafePath, "Cannot open quarantined activation staging generation");
     }
-    removeTempSelectedIfPresent(generationsFd);
+    unlinkStageLock(generationsFd, owner.stage, leaseHeld);
+    sync(generationsFd);
 }
 
 class OwnedUsedStage {
 public:
     OwnedUsedStage(int dirFd, const GenerationId &generation, const std::string &priorGeneration,
-        const std::string &operation)
+        const std::string &operation, ActivationProgress phaseProgress = {})
         : generationsFd(dirFd),
-          owner{generation.text(), priorGeneration, operation, 0, 0, std::nullopt}
+          owner{generation.text(), priorGeneration, operation, 0, 0, std::nullopt, false},
+          progress(std::move(phaseProgress))
     {
         writeUsedStageOwner(generationsFd, owner);
     }
+
+    std::shared_ptr<GenerationLease> *leaseSlot() { return &stageLease; }
 
     void recordCreatedInode()
     {
@@ -878,8 +928,26 @@ public:
     {
         if (published) return;
         try {
-            removeOwnedUsedStage(generationsFd, owner);
-            clearFreshStageOwner(generationsFd, true);
+            if (progress) progress(ActivationPhase::BeforeStageCleanup);
+            if (stageLease) {
+                if (quarantineUsedStageDir(generationsFd, owner)) {
+                    removeQuarantinedUsedStage(generationsFd, owner, /*leaseHeld=*/true);
+                } else {
+                    unlinkStageLock(generationsFd, owner.stage, /*leaseHeld=*/true);
+                    sync(generationsFd);
+                }
+                stageLease.reset();
+                removeTempSelectedIfPresent(generationsFd);
+                clearFreshStageOwner(generationsFd, true);
+            } else {
+                struct stat stageInfo{};
+                if (::fstatat(generationsFd, owner.stage.c_str(), &stageInfo, AT_SYMLINK_NOFOLLOW) != 0
+                    && errno == ENOENT) {
+                    unlinkStageLock(generationsFd, owner.stage, /*leaseHeld=*/false);
+                    removeTempSelectedIfPresent(generationsFd);
+                    clearFreshStageOwner(generationsFd, true);
+                }
+            }
         } catch (...) {
         }
     }
@@ -892,10 +960,13 @@ public:
 private:
     int generationsFd;
     UsedStageOwner owner;
+    ActivationProgress progress;
+    std::shared_ptr<GenerationLease> stageLease;
     bool published = false;
 };
 
 struct ActivationReceipt {
+    std::uint64_t version = 2;
     CheckpointActivationOutcome outcome;
     bool acceptPrefix = false;
     std::string explicitListener;
@@ -906,7 +977,7 @@ struct ActivationReceipt {
 Value activationReceiptValue(const ActivationReceipt &record)
 {
     auto body = object();
-    setMember(body, "version", Value{std::uint64_t(1)});
+    setMember(body, "version", Value{record.version});
     setMember(body, "operation", stringValue(record.outcome.operation));
     setMember(body, "prior_generation", stringValue(record.outcome.priorGeneration));
     setMember(body, "local_listener", stringValue(record.outcome.localListener));
@@ -918,7 +989,7 @@ Value activationReceiptValue(const ActivationReceipt &record)
     setMember(body, "digest", Value{Bytes(record.outcome.point.digest.begin(), record.outcome.point.digest.end())});
     setMember(body, "accept_prefix", Value{record.acceptPrefix});
     setMember(body, "explicit_listener", stringValue(record.explicitListener));
-    if (!record.priorOperation.empty())
+    if (record.version >= 2 && !record.priorOperation.empty())
         setMember(body, "prior_operation", stringValue(record.priorOperation));
     if (!record.legacyAdoption.empty())
         setMember(body, "legacy_adoption", stringValue(record.legacyAdoption));
@@ -943,20 +1014,28 @@ std::optional<ActivationReceipt> readActivationReceipt(const fs::path &generatio
     const auto *digestBytes = get<Bytes>(member(saved, "digest"));
     const auto &src = items(member(saved, "source"));
     const auto &inst = items(member(saved, "installed"));
-    if (!version || *version != 1 || !acceptPrefix || !digestBytes || digestBytes->size() != 32
+    if (!version || (*version != 1 && *version != 2) || !acceptPrefix || !digestBytes || digestBytes->size() != 32
         || src.size() != 3 || inst.size() != 3)
         fail(CoreErrorCode::Rejected, "Malformed activation receipt");
     ActivationReceipt parsed;
+    parsed.version = *version;
     parsed.acceptPrefix = *acceptPrefix;
     parsed.explicitListener = std::string(textMember(saved, "explicit_listener"));
     if (const auto *priorOpVal = member(saved, "prior_operation")) {
+        if (*version == 1)
+            fail(CoreErrorCode::Rejected, "Malformed activation receipt");
         const auto *priorOpText = get<std::string>(priorOpVal);
         if (!priorOpText || priorOpText->empty())
             fail(CoreErrorCode::Rejected, "Malformed activation receipt");
         checkOperationId(*priorOpText);
         parsed.priorOperation = *priorOpText;
     }
-    parsed.legacyAdoption = std::string(textMember(saved, "legacy_adoption"));
+    if (const auto *legacyVal = member(saved, "legacy_adoption")) {
+        const auto *legacyText = get<std::string>(legacyVal);
+        if (!legacyText || legacyText->empty())
+            fail(CoreErrorCode::Rejected, "Malformed activation receipt");
+        parsed.legacyAdoption = *legacyText;
+    }
     parsed.outcome.operation = std::string(textMember(saved, "operation"));
     parsed.outcome.priorGeneration = std::string(textMember(saved, "prior_generation"));
     parsed.outcome.localListener = std::string(textMember(saved, "local_listener"));
@@ -1068,6 +1147,20 @@ bool isUnpublishedInFlightStage(const AppPaths::Profile &profile, int generation
     }
 }
 
+bool hasMatchingStagedPointer(int generationsFd, const UsedStageOwner &owner)
+{
+    try {
+        const auto stagedPointer = readPrivateFileAt(generationsFd, selectedTempName, 4096,
+            CoreErrorCode::RecoveryRequired, "Invalid staged selection pointer");
+        if (!stagedPointer) return false;
+        const auto expectedPointer = encodeRecord(
+            selectedGenerationValue(owner.stage, owner.operation, owner.priorGeneration));
+        return std::ranges::equal(*stagedPointer, expectedPointer);
+    } catch (const Failure &) {
+        return false;
+    }
+}
+
 bool reclaimUsedStage(const AppPaths::Profile &profile, const fs::path &generationsDir, int generationsFd,
     const std::optional<SelectedGenerationRecord> &selected, std::string_view protectedPrior,
     const ActivationProgress &progress = {})
@@ -1092,8 +1185,11 @@ bool reclaimUsedStage(const AppPaths::Profile &profile, const fs::path &generati
         }
         return changed;
     }
-    const auto owner = decodeUsedStageOwner(*raw);
+    UsedStageOwner owner = decodeUsedStageOwner(*raw);
     if (selected && selected->generation.text() == owner.stage) {
+        if (owner.reclaiming)
+            fail(CoreErrorCode::RecoveryRequired,
+                "Selected generation conflicts with an interrupted reclaim");
         // Activation already published selected.cbor before exiting; keep the published generation.
         removeTempSelectedIfPresent(generationsFd);
         clearFreshStageOwner(generationsFd, false);
@@ -1102,73 +1198,119 @@ bool reclaimUsedStage(const AppPaths::Profile &profile, const fs::path &generati
     if (owner.stage == protectedPrior)
         fail(CoreErrorCode::UnsafePath, "Activation ownership record points to the protected prior generation");
 
-    if (owner.stagedCut) {
-        const auto stageGen = checkedResult(GenerationId::parse(owner.stage));
-        const auto stagePath = checkedResult(HistoryPath::checked(profile, stageGen));
-        std::shared_ptr<GenerationLease> stageLease;
+    const auto reclaimName = reclaimStageName(owner.stage);
+    const auto statEntry = [&](const char *name, const char *errMsg) {
+        struct stat info{};
+        if (::fstatat(generationsFd, name, &info, AT_SYMLINK_NOFOLLOW) == 0) return true;
+        if (errno == ENOENT) return false;
+        ioFailure(errMsg);
+        return false;
+    };
+    const bool stageExists = statEntry(owner.stage.c_str(), "Cannot inspect interrupted activation staging generation");
+    const bool reclaimExists = statEntry(reclaimName.c_str(), "Cannot inspect quarantined activation staging generation");
+
+    if (owner.reclaiming) {
+        if (stageExists)
+            fail(CoreErrorCode::UnsafePath,
+                "Reclaiming activation staging generation unexpectedly exists");
+        removeQuarantinedUsedStage(generationsFd, owner, /*leaseHeld=*/false);
+        removeTempSelectedIfPresent(generationsFd);
+        clearFreshStageOwner(generationsFd, false);
+        return true;
+    }
+
+    if (stageExists && reclaimExists)
+        fail(CoreErrorCode::UnsafePath,
+            "Activation staging directory conflicts with a quarantined reclaim directory");
+
+    if (!stageExists && reclaimExists) {
         {
-            const Descriptor stageFd(::openat(generationsFd, owner.stage.c_str(),
+            const Descriptor reclaimFd(::openat(generationsFd, reclaimName.c_str(),
                 O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
-            if (stageFd.fd < 0) {
-                if (errno == ENOENT)
+            if (reclaimFd.fd < 0)
+                fail(CoreErrorCode::UnsafePath, "Cannot open quarantined activation staging generation");
+            const auto info = privateDirectory(reclaimFd.fd);
+            if (owner.dev == 0 && owner.ino == 0) {
+                struct stat receiptStat{};
+                if (::fstatat(reclaimFd.fd, activationReceiptName, &receiptStat, AT_SYMLINK_NOFOLLOW) == 0)
                     fail(CoreErrorCode::RecoveryRequired,
-                        "Prepared activation staging directory is missing");
-                fail(CoreErrorCode::UnsafePath, "Cannot open interrupted activation staging generation");
+                        "Quarantined unpinned activation stage unexpectedly holds a receipt");
+                if (errno != ENOENT)
+                    ioFailure("Cannot inspect quarantined activation stage");
+                owner.dev = static_cast<std::uint64_t>(info.st_dev);
+                owner.ino = static_cast<std::uint64_t>(info.st_ino);
+            } else if (static_cast<std::uint64_t>(info.st_dev) != owner.dev
+                || static_cast<std::uint64_t>(info.st_ino) != owner.ino) {
+                fail(CoreErrorCode::RecoveryRequired,
+                    "Quarantined activation staging directory does not match its ownership record");
             }
-            const auto info = privateDirectory(stageFd.fd);
+            if (owner.stagedCut && !hasMatchingStagedPointer(generationsFd, owner))
+                fail(CoreErrorCode::RecoveryRequired,
+                    "Quarantined activation staging directory may already have been published");
+        }
+        owner.reclaiming = true;
+        writeUsedStageOwner(generationsFd, owner);
+        removeQuarantinedUsedStage(generationsFd, owner, /*leaseHeld=*/false);
+        removeTempSelectedIfPresent(generationsFd);
+        clearFreshStageOwner(generationsFd, false);
+        return true;
+    }
+
+    if (!stageExists && !reclaimExists) {
+        if (owner.stagedCut)
+            fail(CoreErrorCode::RecoveryRequired,
+                "Prepared activation staging directory is missing");
+        unlinkStageLock(generationsFd, owner.stage, /*leaseHeld=*/false);
+        sync(generationsFd);
+        removeTempSelectedIfPresent(generationsFd);
+        clearFreshStageOwner(generationsFd, false);
+        return true;
+    }
+
+    const auto stageGen = checkedResult(GenerationId::parse(owner.stage));
+    const auto stagePath = checkedResult(HistoryPath::checked(profile, stageGen));
+    std::shared_ptr<GenerationLease> stageLease;
+    {
+        const Descriptor stageFd(::openat(generationsFd, owner.stage.c_str(),
+            O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+        if (stageFd.fd < 0)
+            fail(CoreErrorCode::UnsafePath, "Cannot open interrupted activation staging generation");
+        const auto info = privateDirectory(stageFd.fd);
+        if (owner.stagedCut) {
             if (owner.dev == 0 || owner.ino == 0
                 || static_cast<std::uint64_t>(info.st_dev) != owner.dev
                 || static_cast<std::uint64_t>(info.st_ino) != owner.ino)
                 fail(CoreErrorCode::RecoveryRequired,
                     "Activation staging directory may already have been published");
-
             // Acquire the generation's exclusive writer lease before the final cut
-            // check and hold it through directory deletion so no concurrent writer
-            // can commit after the cut is verified.
+            // check and hold it through atomic namespace quarantine and deletion so
+            // no concurrent writer can commit after the cut is verified.
             stageLease = GenerationLease::acquire(stagePath.corePath(), false);
             stageLease->publishReaders();
-
             if (!isUnpublishedInFlightStage(profile, generationsFd, generationsDir, owner))
                 fail(CoreErrorCode::RecoveryRequired,
                     "Activation staging directory may already have been published");
-
             if (progress) progress(ActivationPhase::BeforeReclaimDelete);
-
-            if (::unlinkat(stageFd.fd, activationReceiptName, 0) != 0 && errno != ENOENT)
-                ioFailure("Cannot remove interrupted activation receipt");
-            if (::unlinkat(stageFd.fd, activationReceiptTempName, 0) != 0 && errno != ENOENT)
-                ioFailure("Cannot remove temporary activation receipt");
-            sync(stageFd.fd);
-        }
-
-        UsedStageOwner reclaiming = owner;
-        reclaiming.stagedCut.reset();
-        writeUsedStageOwner(generationsFd, reclaiming);
-
-        removeOwnedUsedStage(generationsFd, reclaiming, /*leaseHeld=*/true);
-        stageLease.reset();
-        clearFreshStageOwner(generationsFd, false);
-        return true;
-    }
-
-    {
-        const Descriptor stageFd(::openat(generationsFd, owner.stage.c_str(),
-            O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
-        if (stageFd.fd >= 0) {
-            (void)privateDirectory(stageFd.fd);
+        } else {
+            if ((owner.dev != 0 || owner.ino != 0)
+                && (static_cast<std::uint64_t>(info.st_dev) != owner.dev
+                    || static_cast<std::uint64_t>(info.st_ino) != owner.ino))
+                fail(CoreErrorCode::UnsafePath,
+                    "Activation staging directory does not match its ownership record");
             struct stat receiptStat{};
             if (::fstatat(stageFd.fd, activationReceiptName, &receiptStat, AT_SYMLINK_NOFOLLOW) == 0)
                 fail(CoreErrorCode::RecoveryRequired,
                     "Activation staging directory may already have been published");
             if (errno != ENOENT)
                 ioFailure("Cannot inspect activation receipt in staged generation");
-        } else if (errno != ENOENT) {
-            fail(CoreErrorCode::UnsafePath, "Cannot open interrupted activation staging generation");
+            stageLease = GenerationLease::acquire(stagePath.corePath(), false);
         }
     }
-    // Remove the staged generation directory before unlinking .selected.cbor.tmp so
-    // an interruption during reclaim never strips the unpublished-stage proof first.
-    removeOwnedUsedStage(generationsFd, owner, /*leaseHeld=*/false);
+
+    (void)quarantineUsedStageDir(generationsFd, owner, progress);
+    removeQuarantinedUsedStage(generationsFd, owner, /*leaseHeld=*/true);
+    stageLease.reset();
+    removeTempSelectedIfPresent(generationsFd);
     clearFreshStageOwner(generationsFd, false);
     return true;
 }
@@ -1183,8 +1325,8 @@ std::optional<SelectedGenerationRecord> readOptionalSelected(const AppPaths::Pro
 
 // A profile with a fresh-restore receipt, a prepared activation generation, or any
 // published activation receipt must carry selected.cbor. Only a provably unpublished
-// stage pinned by .muzaiten-restore.owner and a matching .selected.cbor.tmp with zero
-// post-staging store writes is allowed before publication completes.
+// stage (or its quarantined reclaim directory) pinned by .muzaiten-restore.owner is
+// allowed before publication completes.
 void checkNoReceiptsWithoutSelected(const AppPaths::Profile &profile, const fs::path &generationsDir,
     int destFd, int generationsFd, std::string_view protectedPrior)
 {
@@ -1204,14 +1346,82 @@ void checkNoReceiptsWithoutSelected(const AppPaths::Profile &profile, const fs::
         inFlightStage = decodeUsedStageOwner(*rawOwner);
     }
 
-    bool inFlightIsUnpublished = false;
-    if (inFlightStage && inFlightStage->stagedCut) {
-        if (inFlightStage->stage == protectedPrior
-            || !isUnpublishedInFlightStage(profile, generationsFd, generationsDir, *inFlightStage)) {
+    std::string exemptDirName;
+    std::uint64_t exemptDev = 0;
+    std::uint64_t exemptIno = 0;
+    if (inFlightStage) {
+        if (inFlightStage->stage == protectedPrior) {
             fail(CoreErrorCode::RecoveryRequired,
                 "Selected store generation pointer is missing for a profile with existing restore or activation receipts");
         }
-        inFlightIsUnpublished = true;
+        const auto reclaimName = reclaimStageName(inFlightStage->stage);
+        struct stat stageInfo{};
+        const bool stageExists = ::fstatat(generationsFd, inFlightStage->stage.c_str(), &stageInfo, AT_SYMLINK_NOFOLLOW) == 0;
+        if (!stageExists && errno != ENOENT)
+            fail(CoreErrorCode::RecoveryRequired,
+                "Cannot inspect activation staging directory while selected store generation pointer is missing");
+        struct stat reclaimInfo{};
+        const bool reclaimExists = ::fstatat(generationsFd, reclaimName.c_str(), &reclaimInfo, AT_SYMLINK_NOFOLLOW) == 0;
+        if (!reclaimExists && errno != ENOENT)
+            fail(CoreErrorCode::RecoveryRequired,
+                "Cannot inspect quarantined staging directory while selected store generation pointer is missing");
+
+        if (inFlightStage->reclaiming) {
+            if (stageExists)
+                fail(CoreErrorCode::RecoveryRequired,
+                    "Selected store generation pointer is missing for a profile with existing restore or activation receipts");
+            if (reclaimExists) {
+                const Descriptor reclaimFd(::openat(generationsFd, reclaimName.c_str(),
+                    O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+                if (reclaimFd.fd < 0)
+                    fail(CoreErrorCode::RecoveryRequired,
+                        "Cannot inspect quarantined staging directory while selected store generation pointer is missing");
+                const auto info = privateDirectory(reclaimFd.fd);
+                if (inFlightStage->dev == 0 || inFlightStage->ino == 0
+                    || static_cast<std::uint64_t>(info.st_dev) != inFlightStage->dev
+                    || static_cast<std::uint64_t>(info.st_ino) != inFlightStage->ino)
+                    fail(CoreErrorCode::RecoveryRequired,
+                        "Selected store generation pointer is missing for a profile with existing restore or activation receipts");
+                exemptDirName = reclaimName;
+                exemptDev = inFlightStage->dev;
+                exemptIno = inFlightStage->ino;
+            }
+        } else if (stageExists && reclaimExists) {
+            fail(CoreErrorCode::RecoveryRequired,
+                "Selected store generation pointer is missing for a profile with existing restore or activation receipts");
+        } else if (!stageExists && reclaimExists) {
+            const Descriptor reclaimFd(::openat(generationsFd, reclaimName.c_str(),
+                O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+            if (reclaimFd.fd < 0)
+                fail(CoreErrorCode::RecoveryRequired,
+                    "Cannot inspect quarantined staging directory while selected store generation pointer is missing");
+            const auto info = privateDirectory(reclaimFd.fd);
+            if ((inFlightStage->dev != 0 || inFlightStage->ino != 0)
+                && (static_cast<std::uint64_t>(info.st_dev) != inFlightStage->dev
+                    || static_cast<std::uint64_t>(info.st_ino) != inFlightStage->ino))
+                fail(CoreErrorCode::RecoveryRequired,
+                    "Selected store generation pointer is missing for a profile with existing restore or activation receipts");
+            if (inFlightStage->stagedCut) {
+                if (!hasMatchingStagedPointer(generationsFd, *inFlightStage))
+                    fail(CoreErrorCode::RecoveryRequired,
+                        "Selected store generation pointer is missing for a profile with existing restore or activation receipts");
+                exemptDirName = reclaimName;
+                exemptDev = static_cast<std::uint64_t>(info.st_dev);
+                exemptIno = static_cast<std::uint64_t>(info.st_ino);
+            }
+        } else if (stageExists) {
+            if (inFlightStage->stagedCut) {
+                if (!isUnpublishedInFlightStage(profile, generationsFd, generationsDir, *inFlightStage))
+                    fail(CoreErrorCode::RecoveryRequired,
+                        "Selected store generation pointer is missing for a profile with existing restore or activation receipts");
+                exemptDirName = inFlightStage->stage;
+                exemptDev = inFlightStage->dev;
+                exemptIno = inFlightStage->ino;
+            }
+        } else if (inFlightStage->stagedCut) {
+            fail(CoreErrorCode::RecoveryRequired,
+                "Selected store generation pointer is missing for a profile with existing restore or activation receipts");
+        }
     }
 
     const int scanFd = ::openat(generationsFd, ".", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
@@ -1249,10 +1459,10 @@ void checkNoReceiptsWithoutSelected(const AppPaths::Profile &profile, const fs::
         }
         struct stat receiptInfo{};
         if (::fstatat(childFd.fd, activationReceiptName, &receiptInfo, AT_SYMLINK_NOFOLLOW) == 0) {
-            if (inFlightIsUnpublished && inFlightStage
-                && name == inFlightStage->stage
-                && static_cast<std::uint64_t>(entryInfo.st_dev) == inFlightStage->dev
-                && static_cast<std::uint64_t>(entryInfo.st_ino) == inFlightStage->ino) {
+            if (!exemptDirName.empty()
+                && name == exemptDirName
+                && static_cast<std::uint64_t>(entryInfo.st_dev) == exemptDev
+                && static_cast<std::uint64_t>(entryInfo.st_ino) == exemptIno) {
                 errno = 0;
                 continue;
             }
@@ -1269,14 +1479,36 @@ void checkNoReceiptsWithoutSelected(const AppPaths::Profile &profile, const fs::
         ioFailure("Cannot enumerate generations directory");
 }
 
+struct LegacyAdoptionRoot {
+    std::string anchor;
+    std::string operation;
+};
+
+LegacyAdoptionRoot decodeLegacyAdoptionRoot(ByteView raw)
+{
+    const auto receipt = QJsonDocument::fromJson(QByteArrayView(
+        reinterpret_cast<const char *>(raw.data()), static_cast<qsizetype>(raw.size())).toByteArray()).object();
+    const auto input = receipt.value(QStringLiteral("input")).toObject();
+    const auto anchor = receipt.value(QStringLiteral("generation")).toString().toStdString();
+    const auto operation = input.value(QStringLiteral("operation")).toString().toStdString();
+    if (receipt.value(QStringLiteral("schema")) != QStringLiteral("muzaiten-legacy-preparation/2")
+        || receipt.value(QStringLiteral("prior_selector")) != QStringLiteral("legacy")
+        || !GenerationId::parse(anchor))
+        fail(CoreErrorCode::RecoveryRequired, "Invalid legacy adoption receipt");
+    checkOperationId(operation);
+    return {anchor, operation};
+}
+
 void checkOperationNotReusedInChain(const AppPaths::Profile &profile, const fs::path &generationsDir,
-    std::string_view startGeneration, std::string_view operation)
+    std::string_view startGeneration, std::string_view operation,
+    const std::optional<LegacyAdoptionRoot> &legacyRoot, bool hasSelected)
 {
     std::set<std::string> visited;
+    std::set<std::string> seenOperations;
     std::string cursor(startGeneration);
     bool walkedReceipt = false;
+    bool requirePriorOperation = false;
     std::string expectedPriorOperation;
-    std::string lastLegacyAdoption;
     bool reachedRoot = false;
     for (int depth = 0; depth < 1024 && !cursor.empty(); ++depth) {
         if (!visited.insert(cursor).second)
@@ -1286,25 +1518,58 @@ void checkOperationNotReusedInChain(const AppPaths::Profile &profile, const fs::
             reachedRoot = true;
             break;
         }
-        if (walkedReceipt && expectedPriorOperation != receipt->outcome.operation)
+        if (legacyRoot) {
+            if (receipt->legacyAdoption != legacyRoot->anchor)
+                fail(CoreErrorCode::RecoveryRequired,
+                    "Legacy successor lineage does not match the local adoption");
+        } else if (!receipt->legacyAdoption.empty()) {
+            fail(CoreErrorCode::RecoveryRequired,
+                "Non-legacy activation lineage references a legacy adoption");
+        }
+        if (walkedReceipt && requirePriorOperation
+            && (expectedPriorOperation.empty() || expectedPriorOperation != receipt->outcome.operation))
             fail(CoreErrorCode::RecoveryRequired,
                 "Activation receipt lineage does not match its prior operation");
+        if (!seenOperations.insert(receipt->outcome.operation).second)
+            fail(CoreErrorCode::RecoveryRequired,
+                "Activation receipt lineage reuses an earlier operation ID");
         if (receipt->outcome.operation == operation)
             fail(CoreErrorCode::WrongOwner, "Activation operation ID was already used by an earlier generation");
         walkedReceipt = true;
+        requirePriorOperation = receipt->version >= 2;
         expectedPriorOperation = receipt->priorOperation;
-        lastLegacyAdoption = receipt->legacyAdoption;
         cursor = receipt->outcome.priorGeneration;
     }
     if (!reachedRoot || cursor.empty())
         fail(CoreErrorCode::RecoveryRequired, "Activation receipt lineage does not terminate at a root generation");
     const std::string &rootGen = cursor;
+
+    if (legacyRoot) {
+        if (rootGen != legacyRoot->anchor)
+            fail(CoreErrorCode::RecoveryRequired,
+                "Legacy successor lineage does not terminate at the adopted generation");
+        if (seenOperations.contains(legacyRoot->operation))
+            fail(CoreErrorCode::RecoveryRequired,
+                "Legacy successor lineage reuses the adoption operation ID");
+        if (walkedReceipt && requirePriorOperation
+            && (expectedPriorOperation.empty() || expectedPriorOperation != legacyRoot->operation))
+            fail(CoreErrorCode::RecoveryRequired,
+                "Legacy adoption operation does not match the lineage");
+        if (legacyRoot->operation == operation)
+            fail(CoreErrorCode::WrongOwner, "Activation operation ID was already used by the legacy adoption");
+        return;
+    }
+
     const auto freshRestore = HistoryPath::readFreshRestoreReceipt(profile);
     if (freshRestore) {
         if (freshRestore->installedGeneration.text() != rootGen)
             fail(CoreErrorCode::RecoveryRequired,
                 "Restore receipt installed generation does not match the lineage root");
-        if (walkedReceipt && expectedPriorOperation != freshRestore->operation)
+        if (seenOperations.contains(freshRestore->operation))
+            fail(CoreErrorCode::RecoveryRequired,
+                "Activation receipt lineage reuses the initial restore operation ID");
+        if (walkedReceipt && requirePriorOperation
+            && (expectedPriorOperation.empty() || expectedPriorOperation != freshRestore->operation))
             fail(CoreErrorCode::RecoveryRequired,
                 "Restore receipt operation does not match the lineage");
         const auto [rootCore, rootHistory] = reopen(
@@ -1320,14 +1585,12 @@ void checkOperationNotReusedInChain(const AppPaths::Profile &profile, const fs::
     } else if (freshRestore.error().code != CoreErrorCode::Unopened) {
         fail(CoreErrorCode::RecoveryRequired, freshRestore.error().detail);
     } else if (walkedReceipt && !expectedPriorOperation.empty()) {
-        if (lastLegacyAdoption.empty())
-            fail(CoreErrorCode::RecoveryRequired,
-                "Restore receipt is missing for a lineage whose root was selected");
-        if (expectedPriorOperation == operation)
-            fail(CoreErrorCode::WrongOwner, "Activation operation ID was already used by an earlier generation");
+        fail(CoreErrorCode::RecoveryRequired,
+            "Restore receipt is missing for a lineage whose root was selected");
+    } else if (!walkedReceipt && hasSelected) {
+        fail(CoreErrorCode::RecoveryRequired,
+            "Restore receipt is missing for a selected root generation");
     }
-    if (walkedReceipt && !expectedPriorOperation.empty() && expectedPriorOperation == operation)
-        fail(CoreErrorCode::WrongOwner, "Activation operation ID was already used by the initial restore");
 }
 
 void verifyReconciliationEffect(const CoreStore &core, std::string_view localListener,
@@ -1551,7 +1814,10 @@ CheckpointActivationOutcome activate(const ActivateCheckpointRestore &command, C
     if (selected && selected->generation.text() != command.priorGeneration)
         fail(CoreErrorCode::StaleRevision, "Selected generation has changed since preview; confirmation is stale");
 
-    checkOperationNotReusedInChain(profile, generationsDir, command.priorGeneration, command.operation);
+    std::optional<LegacyAdoptionRoot> legacyRoot;
+    if (managed) legacyRoot = decodeLegacyAdoptionRoot(*managed);
+    checkOperationNotReusedInChain(profile, generationsDir, command.priorGeneration, command.operation,
+        legacyRoot, selected.has_value());
 
     const auto priorPath = checkedResult(HistoryPath::checked(profile, priorGen));
     if (!priorPath.storesExist())
@@ -1618,7 +1884,7 @@ CheckpointActivationOutcome activate(const ActivateCheckpointRestore &command, C
     const auto newGen = GenerationId::mint();
     if (newGen.text() == command.priorGeneration)
         fail(CoreErrorCode::Storage, "Minted generation collided with the prior generation");
-    OwnedUsedStage staging(generationsFd.fd, newGen, command.priorGeneration, command.operation);
+    OwnedUsedStage staging(generationsFd.fd, newGen, command.priorGeneration, command.operation, progress);
     const auto newPath = checkedResult(HistoryPath::checked(profile, newGen));
     const UsedPrior prior{
         &PairProtocol::sql(priorCore),
@@ -1628,14 +1894,12 @@ CheckpointActivationOutcome activate(const ActivateCheckpointRestore &command, C
         command.reconciliation,
         reconciledListener ? std::string_view(*reconciledListener) : std::string_view{}
     };
+    // Acquire and retain a single unbroken exclusive GenerationLease inside staging
+    // from before CoreStore::open(Initialize) through verification, receipt write,
+    // selector publication, and any error or cancellation teardown.
     PairProtocol::restoreUsed(newPath, stage, {priorMeta.listener, command.lineage.coreOrigin, &prior}, stop,
-        [&] { staging.recordCreatedInode(); });
-
-    // Hold the new generation's exclusive lease from verification through publication
-    // so no external writer can mutate it after stagedCut is recorded. Declared after
-    // staging so any exception releases the lease before ~OwnedUsedStage reclaims.
-    auto newLease = GenerationLease::acquire(newPath.corePath(), false);
-    newLease->publishReaders();
+        [&] { staging.recordCreatedInode(); }, staging.leaseSlot());
+    if (progress) progress(ActivationPhase::BeforeVerifyNewStage);
 
     const auto [newCore, newHistory] = reopen(command.destination, newGen, true);
     if (newCore.localGeneration != newGen.text() || newHistory.localGeneration != newGen.text()
@@ -1669,13 +1933,14 @@ CheckpointActivationOutcome activate(const ActivateCheckpointRestore &command, C
     };
     const std::string priorOperation = selected ? selected->operation : std::string{};
     const ActivationReceipt receiptRecord{
-        outcome, command.acceptPrefix, command.listener, priorOperation, command.legacyAdoption};
+        2, outcome, command.acceptPrefix, command.listener, priorOperation, command.legacyAdoption};
     const auto newGenDir = generationsDir / newGen.text();
     // Write and sync .selected.cbor.tmp before recording stagedCut in the ownership
     // record so any crash once stagedCut is durable always leaves a complete
     // temporary selector until renameat publishes selected.cbor.
     writeSelectedGenerationAt(generationsFd.fd, newGen.text(), command.operation, command.priorGeneration, true);
     sync(generationsFd.fd);
+    if (progress) progress(ActivationPhase::BeforeStagedCutRecord);
     staging.recordStagedCut(stagedCut);
     writeActivationReceipt(newGenDir, receiptRecord, progress);
     if (managed) {

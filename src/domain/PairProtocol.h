@@ -56,7 +56,8 @@ struct PairProtocol {
         const std::function<void(const CoreInstallation &, const HistoryInstallation &)> &checkOwners,
         const std::function<std::size_t(const Database &)> &enrich, const PortableStop &stop);
     static void restoreUsed(const HistoryPath &path, const PortableStage &stage, const OwnCheckpoint &choice,
-        const PortableStop &stop, const std::function<void()> &onStageCreated = {});
+        const PortableStop &stop, const std::function<void()> &onStageCreated = {},
+        std::shared_ptr<GenerationLease> *heldLease = nullptr);
     static PairedCut cut(const CoreStore &core, const HistoryStore &history);
     static CoreResult<std::vector<std::string>> effects(const HistoryStore &history,
         std::uint64_t sequence, std::string_view after, unsigned limit);

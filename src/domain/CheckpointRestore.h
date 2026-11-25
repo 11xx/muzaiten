@@ -131,8 +131,13 @@ struct CheckpointActivationOutcome {
 
 enum class ActivationPhase {
     BeforeReclaimDelete,
+    AfterReclaimQuarantine,
+    AfterReclaimOwnerMarked,
+    BeforeVerifyNewStage,
+    BeforeStagedCutRecord,
     BeforeReceiptPublish,
     AfterReceiptPublish,
+    BeforeStageCleanup,
 };
 using ActivationProgress = std::function<void(ActivationPhase)>;
 

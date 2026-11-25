@@ -443,6 +443,181 @@ sys.stdin.read()
         self.assertTrue(json.loads(self.run_cli(prep.APP, "--check-storage", env=self.selected()).stdout)["ok"])
         self.assertEqual({row["alias"] for row in aliases("selected")}, {"before", "after"})
 
+        # Substituting prior_operation on a legacy successor (single-step or multi-step) must
+        # refuse storage checks, selected writes, preview, exact replay, and reuse of the adoption
+        # operation while preserving staged files.
+        def replace_cbor_text_field(raw, key, old, new):
+            target = encode_cbor_text(key) + encode_cbor_text(old)
+            self.assertEqual(raw.count(target), 1)
+            return raw.replace(target, encode_cbor_text(key) + encode_cbor_text(new))
+
+        def decode_cbor(raw, offset=0):
+            head = raw[offset]
+            major = head >> 5
+            info = head & 0x1F
+            offset += 1
+            if info < 24:
+                arg = info
+            elif info == 24:
+                arg = raw[offset]
+                offset += 1
+            elif info == 25:
+                arg = int.from_bytes(raw[offset:offset + 2], "big")
+                offset += 2
+            elif info == 26:
+                arg = int.from_bytes(raw[offset:offset + 4], "big")
+                offset += 4
+            elif info == 27:
+                arg = int.from_bytes(raw[offset:offset + 8], "big")
+                offset += 8
+            else:
+                raise ValueError(f"Unsupported CBOR info {info}")
+            if major == 0:
+                return arg, offset
+            if major == 2:
+                return raw[offset:offset + arg], offset + arg
+            if major == 3:
+                return raw[offset:offset + arg].decode("utf-8"), offset + arg
+            if major == 4:
+                items = []
+                for _ in range(arg):
+                    item, offset = decode_cbor(raw, offset)
+                    items.append(item)
+                return items, offset
+            if major == 5:
+                mapping = {}
+                for _ in range(arg):
+                    k, offset = decode_cbor(raw, offset)
+                    v, offset = decode_cbor(raw, offset)
+                    mapping[k] = v
+                return mapping, offset
+            if major == 7:
+                if info == 20:
+                    return False, offset
+                if info == 21:
+                    return True, offset
+                if info == 22:
+                    return None, offset
+            raise ValueError(f"Unsupported CBOR major {major}/{info}")
+
+        def encode_cbor_head(major, value):
+            prefix = major << 5
+            if value < 24:
+                return bytes([prefix | value])
+            if value < 256:
+                return bytes([prefix | 24, value])
+            if value < 65536:
+                return bytes([prefix | 25]) + value.to_bytes(2, "big")
+            if value < (1 << 32):
+                return bytes([prefix | 26]) + value.to_bytes(4, "big")
+            return bytes([prefix | 27]) + value.to_bytes(8, "big")
+
+        def encode_cbor_value(value):
+            if isinstance(value, bool):
+                return b"\xf5" if value else b"\xf4"
+            if value is None:
+                return b"\xf6"
+            if isinstance(value, int):
+                return encode_cbor_head(0, value)
+            if isinstance(value, (bytes, bytearray)):
+                return encode_cbor_head(2, len(value)) + bytes(value)
+            if isinstance(value, str):
+                raw = value.encode("utf-8")
+                return encode_cbor_head(3, len(raw)) + raw
+            if isinstance(value, list):
+                return encode_cbor_head(4, len(value)) + b"".join(encode_cbor_value(i) for i in value)
+            if isinstance(value, dict):
+                entries = [(encode_cbor_value(k), encode_cbor_value(v)) for k, v in value.items()]
+                entries.sort(key=lambda item: item[0])
+                return encode_cbor_head(5, len(entries)) + b"".join(k + v for k, v in entries)
+            raise TypeError(type(value))
+
+        # Reusing the legacy adoption operation ("successor") on the valid successor must refuse.
+        reuse_adopt_cmd = [prep.CTL, "checkpoint", "activate", *point, successor, "successor",
+                           "--own-library", "--bridge-successor", adopted]
+        self.run_cli(*reuse_adopt_cmd, expected=1, env=self.selected())
+
+        # Substituting prior_operation from "successor" to "other-op" must refuse all selectors,
+        # preview, exact replay, adoption-op reuse, and fresh activation while preserving .selected.cbor.tmp.
+        stage_tmp = self.data / "generations/.selected.cbor.tmp"
+        stage_tmp.write_bytes(selection)
+        stage_tmp.chmod(0o600)
+        tampered_prior_op = replace_cbor_text_field(valid_act_receipt, "prior_operation", "successor", "other-op")
+        try:
+            act_receipt.write_bytes(tampered_prior_op)
+            act_receipt.chmod(0o600)
+            for sel_label, env in selectors:
+                with self.subTest(tampered_prior_op=sel_label):
+                    self.run_cli(prep.APP, "--check-storage", env=env, expected=2)
+                    self.run_cli(prep.CTL, "genre-alias", "set", "blocked", f"prior-op-{sel_label}",
+                                 env=env, expected=1)
+            self.run_cli(prep.CTL, "checkpoint", "preview", *point, env=self.selected(), expected=1)
+            self.run_cli(*replay_command, expected=1, env=self.selected())
+            self.run_cli(*reuse_adopt_cmd, expected=1, env=self.selected())
+            self.run_cli(prep.CTL, "checkpoint", "activate", *point, successor, "fresh-blocked",
+                         "--own-library", "--bridge-successor", adopted, expected=1, env=self.selected())
+            self.assertEqual(act_receipt.read_bytes(), tampered_prior_op)
+            self.assertTrue(stage_tmp.is_file())
+        finally:
+            act_receipt.write_bytes(valid_act_receipt)
+            act_receipt.chmod(0o600)
+
+        # Genuine version-1 legacy successor receipt (without prior_operation) stays readable,
+        # writable, replayable, and still refuses reusing the adoption operation.
+        parsed_v2, parsed_end = decode_cbor(valid_act_receipt)
+        self.assertEqual(parsed_end, len(valid_act_receipt))
+        self.assertEqual(parsed_v2["version"], 2)
+        self.assertEqual(parsed_v2["prior_operation"], "successor")
+        v1_legacy_map = {k: v for k, v in parsed_v2.items() if k != "prior_operation"}
+        v1_legacy_map["version"] = 1
+        try:
+            act_receipt.write_bytes(encode_cbor_value(v1_legacy_map))
+            act_receipt.chmod(0o600)
+            self.assertTrue(json.loads(self.run_cli(prep.APP, "--check-storage", env=self.selected()).stdout)["ok"])
+            self.assertTrue(json.loads(self.run_cli(*replay_command, env=self.selected()).stdout)["replayed"])
+            self.run_cli(*reuse_adopt_cmd, expected=1, env=self.selected())
+        finally:
+            act_receipt.write_bytes(valid_act_receipt)
+            act_receipt.chmod(0o600)
+
+        # Chain a second legacy successor (adopted -> successor -> successor2) and verify tampering
+        # prior_operation on EITHER hop refuses storage checks, writes, preview, replay, and op reuse.
+        second_cmd = [prep.CTL, "checkpoint", "activate", *point, successor, "restored-second",
+                      "--own-library", "--bridge-successor", adopted]
+        second_reply = json.loads(self.run_cli(*second_cmd, env=self.selected()).stdout)
+        successor2 = second_reply["installed"]["installation"]
+        self.assertNotIn(successor2, (adopted, successor))
+        self.assertFalse(stage_tmp.exists())
+        self.assertTrue(json.loads(self.run_cli(prep.APP, "--check-storage", env=self.selected()).stdout)["ok"])
+        self.run_cli(prep.CTL, "checkpoint", "activate", *point, successor2, "successor",
+                     "--own-library", "--bridge-successor", adopted, expected=1, env=self.selected())
+        self.run_cli(prep.CTL, "checkpoint", "activate", *point, successor2, "restored",
+                     "--own-library", "--bridge-successor", adopted, expected=1, env=self.selected())
+
+        act_receipt2 = self.data / "generations" / successor2 / "activation-receipt.cbor"
+        valid_act_receipt2 = act_receipt2.read_bytes()
+        for hop_label, target_path, orig_bytes, bad_bytes in (
+            ("hop1-root-op", act_receipt, valid_act_receipt, tampered_prior_op),
+            ("hop2-mid-op", act_receipt2, valid_act_receipt2,
+             replace_cbor_text_field(valid_act_receipt2, "prior_operation", "restored", "other-mid")),
+        ):
+            try:
+                target_path.write_bytes(bad_bytes)
+                target_path.chmod(0o600)
+                with self.subTest(multi_hop_tamper=hop_label):
+                    self.run_cli(prep.APP, "--check-storage", env=self.selected(), expected=2)
+                    self.run_cli(prep.CTL, "genre-alias", "set", "blocked", f"multi-{hop_label}",
+                                 env=self.selected(), expected=1)
+                    self.run_cli(prep.CTL, "checkpoint", "preview", *point, env=self.selected(), expected=1)
+                    self.run_cli(*second_cmd, expected=1, env=self.selected())
+                    self.run_cli(prep.CTL, "checkpoint", "activate", *point, successor2, "successor",
+                                 "--own-library", "--bridge-successor", adopted, expected=1, env=self.selected())
+            finally:
+                target_path.write_bytes(orig_bytes)
+                target_path.chmod(0o600)
+        self.assertTrue(json.loads(self.run_cli(prep.APP, "--check-storage", env=self.selected()).stdout)["ok"])
+        self.assertTrue(json.loads(self.run_cli(*second_cmd, env=self.selected()).stdout)["replayed"])
+
     @contextmanager
     def fixture(self):
         self.setUp()

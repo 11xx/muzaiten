@@ -493,9 +493,10 @@ CoreResult<ActivationSelectionReceipt> HistoryPath::readActivationSelectionRecei
         const auto *legacyAdoptionVal = findMember("legacy_adoption");
         const auto *legacyAdoption = legacyAdoptionVal ? std::get_if<std::string>(&legacyAdoptionVal->data) : nullptr;
 
-        if (!version || *version != 1 || !acceptPrefix || !digestBytes || digestBytes->size() != 32
+        if (!version || (*version != 1 && *version != 2) || !acceptPrefix || !digestBytes || digestBytes->size() != 32
             || !operation || !priorText || !localListener || !reconciledListener || !reconciliation
             || !pointGen || !explicitListener || !source || !installed
+            || (*version == 1 && priorOperationVal)
             || (priorOperationVal && (!priorOperation || priorOperation->empty()))
             || (legacyAdoptionVal && (!legacyAdoption || legacyAdoption->empty())))
             return std::unexpected(CoreError{CoreErrorCode::Rejected, "Malformed activation receipt"});
@@ -526,7 +527,7 @@ CoreResult<ActivationSelectionReceipt> HistoryPath::readActivationSelectionRecei
             return std::unexpected(CoreError{CoreErrorCode::Rejected, "Invalid legacy adoption anchor in activation receipt"});
 
         Value::Map expected;
-        expected.emplace_back(Value{std::string("version")}, Value{std::uint64_t(1)});
+        expected.emplace_back(Value{std::string("version")}, Value{*version});
         expected.emplace_back(Value{std::string("operation")}, Value{*operation});
         expected.emplace_back(Value{std::string("prior_generation")}, Value{*priorText});
         expected.emplace_back(Value{std::string("local_listener")}, Value{*localListener});
@@ -545,7 +546,7 @@ CoreResult<ActivationSelectionReceipt> HistoryPath::readActivationSelectionRecei
         if (!std::ranges::equal(encodeRecord(Value{std::move(expected)}), raw))
             return std::unexpected(CoreError{CoreErrorCode::Rejected, "Non-canonical activation receipt"});
 
-        return ActivationSelectionReceipt{*installedGen, *operation, *priorGen,
+        return ActivationSelectionReceipt{*version, *installedGen, *operation, *priorGen,
             priorOperation ? *priorOperation : std::string{},
             legacyAdoption ? *legacyAdoption : std::string{}};
     } catch (const musicdata::CodecError &error) {
@@ -707,7 +708,8 @@ CoreResult<void> HistoryPath::validateNonLegacySelection(
                 return {};
             }
             if (restored.error().code == CoreErrorCode::Unopened)
-                return {};
+                return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+                    "Selected store generation is missing its restore receipt"});
             return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
                 "Selected store generation does not match its restore receipt"});
         }
@@ -732,6 +734,7 @@ CoreResult<void> HistoryPath::validateNonLegacySelection(
     std::set<std::string> visited{selected.generation.text()};
     std::set<std::string> operations{selected.operation};
     GenerationId cursor = activation->priorGeneration;
+    bool requirePriorOperation = activation->version >= 2;
     std::string expectedPriorOperation = activation->priorOperation;
     bool reachedRoot = false;
     for (int depth = 0; depth < 1024; ++depth) {
@@ -748,11 +751,13 @@ CoreResult<void> HistoryPath::validateNonLegacySelection(
                 "Selected store generation lineage has an invalid ancestor receipt"});
         }
         if (!ancestor->legacyAdoption.empty()
-            || expectedPriorOperation != ancestor->operation
+            || (requirePriorOperation
+                && (expectedPriorOperation.empty() || expectedPriorOperation != ancestor->operation))
             || !operations.insert(ancestor->operation).second)
             return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
                 "Selected store generation lineage is inconsistent"});
         cursor = ancestor->priorGeneration;
+        requirePriorOperation = ancestor->version >= 2;
         expectedPriorOperation = ancestor->priorOperation;
     }
     if (!reachedRoot)
@@ -766,7 +771,8 @@ CoreResult<void> HistoryPath::validateNonLegacySelection(
     if (restored) {
         if (restored->installedGeneration.text() != cursor.text()
             || operations.contains(restored->operation)
-            || expectedPriorOperation != restored->operation)
+            || (requirePriorOperation
+                && (expectedPriorOperation.empty() || expectedPriorOperation != restored->operation)))
             return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
                 "Selected store generation lineage does not match its restore receipt"});
         const auto rootPath = HistoryPath::checked(profile, restored->installedGeneration);
@@ -779,6 +785,154 @@ CoreResult<void> HistoryPath::validateNonLegacySelection(
             "Selected store generation does not match its restore receipt"});
     }
     return {};
+}
+
+CoreResult<void> HistoryPath::checkNotUnpublishedRestoreStage(
+    const AppPaths::Profile &profile, const GenerationId &generation)
+{
+    const auto validGen = GenerationId::parse(generation.text());
+    if (!validGen) return std::unexpected(validGen.error());
+    const auto ownerPath = generationPointerFile(profile, ".muzaiten-restore.owner",
+        QStringLiteral("Restore staging ownership file uses an alias"));
+    if (!ownerPath) return std::unexpected(ownerPath.error());
+
+    const int fd = ::open(ownerPath->c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
+        if (errno == ENOENT) return {};
+        return std::unexpected(CoreError{errno == ELOOP ? CoreErrorCode::UnsafePath : CoreErrorCode::Storage,
+            "Cannot open activation staging ownership file"});
+    }
+    struct Guard {
+        int descriptor;
+        ~Guard() { ::close(descriptor); }
+    } guard{fd};
+
+    struct stat info{};
+    if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_uid != geteuid()
+        || info.st_nlink != 1 || (info.st_mode & 077) || info.st_size <= 0 || info.st_size > 4096)
+        return std::unexpected(CoreError{CoreErrorCode::UnsafePath,
+            "Invalid activation staging ownership file"});
+
+    musicdata::Bytes raw(static_cast<std::size_t>(info.st_size));
+    for (std::size_t offset = 0; offset < raw.size();) {
+        const auto count = ::read(fd, raw.data() + offset, raw.size() - offset);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0)
+            return std::unexpected(CoreError{CoreErrorCode::Storage,
+                "Cannot read activation staging ownership file"});
+        offset += static_cast<std::size_t>(count);
+    }
+
+    try {
+        using namespace musicdata;
+        const auto saved = decodeRecord(raw, 32768);
+        const auto *entries = std::get_if<Value::Map>(&saved.data);
+        if (!entries)
+            return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+                "Invalid activation staging ownership file"});
+        const auto findMember = [&](std::string_view key) -> const Value * {
+            for (const auto &[k, v] : *entries) {
+                if (const auto *entryName = std::get_if<std::string>(&k.data); entryName && *entryName == key)
+                    return &v;
+            }
+            return nullptr;
+        };
+        const auto requiredText = [&](std::string_view key) -> const std::string * {
+            const auto *val = findMember(key);
+            return val ? std::get_if<std::string>(&val->data) : nullptr;
+        };
+        const auto requiredUnsigned = [&](std::string_view key) -> const std::uint64_t * {
+            const auto *val = findMember(key);
+            return val ? std::get_if<std::uint64_t>(&val->data) : nullptr;
+        };
+
+        const auto *version = requiredUnsigned("version");
+        const auto *kind = requiredText("kind");
+        const auto *stage = requiredText("stage");
+        const auto *priorGeneration = requiredText("prior_generation");
+        const auto *operation = requiredText("operation");
+        const auto *dev = requiredUnsigned("dev");
+        const auto *ino = requiredUnsigned("ino");
+        if (!version || *version != 1 || !kind || *kind != "used-generation"
+            || !stage || !priorGeneration || !operation || !dev || !ino
+            || !GenerationId::parse(*stage) || !GenerationId::parse(*priorGeneration)
+            || *stage == *priorGeneration || operation->empty() || operation->size() > 128
+            || operation->find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_") != std::string::npos
+            || (*dev == 0) != (*ino == 0))
+            return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+                "Invalid activation staging ownership file"});
+
+        const bool hasCut = findMember("core_frontier") || findMember("history_frontier")
+            || findMember("core_stamp_serial") || findMember("core_stamp_token")
+            || findMember("history_stamp_serial") || findMember("history_stamp_token");
+        const std::uint64_t *coreFrontier = nullptr;
+        const std::uint64_t *historyFrontier = nullptr;
+        const std::uint64_t *coreStampSerial = nullptr;
+        const std::string *coreStampToken = nullptr;
+        const std::uint64_t *historyStampSerial = nullptr;
+        const std::string *historyStampToken = nullptr;
+        if (hasCut) {
+            coreFrontier = requiredUnsigned("core_frontier");
+            historyFrontier = requiredUnsigned("history_frontier");
+            coreStampSerial = requiredUnsigned("core_stamp_serial");
+            coreStampToken = requiredText("core_stamp_token");
+            historyStampSerial = requiredUnsigned("history_stamp_serial");
+            historyStampToken = requiredText("history_stamp_token");
+            if (!coreFrontier || !historyFrontier || !coreStampSerial || !coreStampToken
+                || !historyStampSerial || !historyStampToken || *dev == 0 || *ino == 0
+                || (*coreStampSerial == 0) != coreStampToken->empty()
+                || (*historyStampSerial == 0) != historyStampToken->empty())
+                return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+                    "Invalid activation staging ownership file"});
+        }
+
+        bool reclaiming = false;
+        if (const auto *reclaimingVal = findMember("reclaiming")) {
+            const auto *flag = std::get_if<bool>(&reclaimingVal->data);
+            if (!flag || !*flag)
+                return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+                    "Invalid activation staging ownership file"});
+            reclaiming = true;
+        }
+
+        Value::Map expected;
+        expected.emplace_back(Value{std::string("version")}, Value{std::uint64_t(1)});
+        expected.emplace_back(Value{std::string("kind")}, Value{std::string("used-generation")});
+        expected.emplace_back(Value{std::string("stage")}, Value{*stage});
+        expected.emplace_back(Value{std::string("dev")}, Value{*dev});
+        expected.emplace_back(Value{std::string("ino")}, Value{*ino});
+        expected.emplace_back(Value{std::string("prior_generation")}, Value{*priorGeneration});
+        expected.emplace_back(Value{std::string("operation")}, Value{*operation});
+        if (hasCut) {
+            expected.emplace_back(Value{std::string("core_frontier")}, Value{*coreFrontier});
+            expected.emplace_back(Value{std::string("history_frontier")}, Value{*historyFrontier});
+            expected.emplace_back(Value{std::string("core_stamp_serial")}, Value{*coreStampSerial});
+            expected.emplace_back(Value{std::string("core_stamp_token")}, Value{*coreStampToken});
+            expected.emplace_back(Value{std::string("history_stamp_serial")}, Value{*historyStampSerial});
+            expected.emplace_back(Value{std::string("history_stamp_token")}, Value{*historyStampToken});
+        }
+        if (reclaiming)
+            expected.emplace_back(Value{std::string("reclaiming")}, Value{true});
+        if (!std::ranges::equal(encodeRecord(Value{std::move(expected)}), raw))
+            return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+                "Invalid activation staging ownership file"});
+
+        if (*stage != validGen->text())
+            return {};
+        if (reclaiming)
+            return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+                "Store generation is an unfinished restore stage"});
+        const auto selected = readSelectedGeneration(profile);
+        if (selected && selected->generation.text() == validGen->text()
+            && selected->operation == *operation
+            && selected->priorGeneration == *priorGeneration)
+            return {};
+        return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+            "Store generation is an unfinished restore stage"});
+    } catch (const musicdata::CodecError &) {
+        return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+            "Invalid activation staging ownership file"});
+    }
 }
 
 CoreResult<HistoryPath> HistoryPath::checked(const AppPaths::Profile &profile, const GenerationId &generation,

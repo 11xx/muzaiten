@@ -13,6 +13,7 @@
 #include <cerrno>
 #include <expected>
 #include <fcntl.h>
+#include <set>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -56,6 +57,8 @@ void validateContainedProfile(const AppPaths::Profile &profile, const std::files
                              child(child(profile.root, "data"), "extensions"),
                              child(child(profile.data, "generations"), "selected.cbor"),
                              child(child(profile.data, "generations"), ".selected.cbor.tmp"),
+                             child(child(profile.data, "generations"), ".muzaiten-restore.owner"),
+                             child(child(profile.data, "generations"), ".muzaiten-restore.owner.tmp"),
                              child(child(profile.data, "generations"), muzaiten::domain::legacyAdoptionName),
                              child(child(profile.data, "generations"), muzaiten::domain::legacyRollbackName),
                              child(profile.cache, "extensions"), child(profile.cache, "mpd-artwork"),
@@ -204,12 +207,68 @@ muzaiten::domain::ActivationSelectionReceipt validateSuccessorReceipt(const AppP
     return *activation;
 }
 
+muzaiten::domain::ActivationSelectionReceipt validateLegacySuccessorChain(const AppPaths::Profile &profile,
+    const QString &parent, const ValidatedAdoption &adoption, const QString &generation)
+{
+    using namespace muzaiten::domain;
+    const auto anchorText = adoption.anchor.toStdString();
+    const auto adoptionOp = adoption.operation.toStdString();
+    std::set<std::string> visited;
+    std::set<std::string> operations;
+    std::string cursor = generation.toStdString();
+    bool walkedAny = false;
+    bool requirePriorOperation = false;
+    std::string expectedPriorOperation;
+    std::optional<ActivationSelectionReceipt> head;
+    for (int depth = 0; depth < 1024; ++depth) {
+        if (cursor == anchorText) {
+            if (!walkedAny)
+                throw StoreGeneration::Refusal(QDir(parent).filePath(generation),
+                    QStringLiteral("This generation does not descend from the local legacy adoption"));
+            const auto anchorGen = GenerationId::parse(anchorText);
+            if (!anchorGen)
+                throw StoreGeneration::Refusal(QDir(parent).filePath(adoption.anchor),
+                    QStringLiteral("The legacy adoption receipt does not belong to this installation"));
+            const auto anchorAct = HistoryPath::readActivationSelectionReceipt(profile, *anchorGen);
+            if (anchorAct || anchorAct.error().code != CoreErrorCode::Unopened)
+                throw StoreGeneration::Refusal(child(QDir(parent).filePath(adoption.anchor), "activation-receipt.cbor"),
+                    QStringLiteral("The adopted legacy generation carries an unexpected activation receipt"));
+            if (operations.contains(adoptionOp)
+                || (requirePriorOperation
+                    && (expectedPriorOperation.empty() || expectedPriorOperation != adoptionOp)))
+                throw StoreGeneration::Refusal(child(QDir(parent).filePath(generation), "activation-receipt.cbor"),
+                    QStringLiteral("This generation does not descend from the local legacy adoption"));
+            return *head;
+        }
+        if (!visited.insert(cursor).second)
+            throw StoreGeneration::Refusal(QDir(parent).filePath(QString::fromStdString(cursor)),
+                QStringLiteral("This generation does not descend from the local legacy adoption"));
+        const auto currentName = QString::fromStdString(cursor);
+        const auto activation = validateSuccessorReceipt(profile, parent, adoption.anchor, currentName);
+        if (!operations.insert(activation.operation).second)
+            throw StoreGeneration::Refusal(child(QDir(parent).filePath(currentName), "activation-receipt.cbor"),
+                QStringLiteral("This generation does not descend from the local legacy adoption"));
+        if (walkedAny && requirePriorOperation
+            && (expectedPriorOperation.empty() || expectedPriorOperation != activation.operation))
+            throw StoreGeneration::Refusal(child(QDir(parent).filePath(generation), "activation-receipt.cbor"),
+                QStringLiteral("This generation does not descend from the local legacy adoption"));
+        if (!walkedAny) {
+            head = activation;
+            walkedAny = true;
+        }
+        requirePriorOperation = activation.version >= 2;
+        expectedPriorOperation = activation.priorOperation;
+        cursor = activation.priorGeneration.text();
+    }
+    throw StoreGeneration::Refusal(QDir(parent).filePath(generation),
+        QStringLiteral("This generation does not descend from the local legacy adoption"));
+}
+
 enum class LegacyAdoptionStatus { None, Interrupted, Selected, RolledBack };
 
 struct InspectedLegacyAdoption {
     LegacyAdoptionStatus status = LegacyAdoptionStatus::None;
-    QString anchor;
-    bool deliveryContinuity = false;
+    ValidatedAdoption adoption;
 };
 
 InspectedLegacyAdoption inspectLegacyAdoption(const AppPaths::Profile &profile)
@@ -239,7 +298,7 @@ InspectedLegacyAdoption inspectLegacyAdoption(const AppPaths::Profile &profile)
 
     if (selectedMissing && rollbackMissing) {
         const auto adoption = validateAdoptionReceipt(profile, parent, adoptionPath, *receipt, false);
-        return {LegacyAdoptionStatus::Interrupted, adoption.anchor, adoption.deliveryContinuity};
+        return {LegacyAdoptionStatus::Interrupted, adoption};
     }
     if (selected && rollback)
         throw StoreGeneration::Refusal(parent, QStringLiteral("The current selector differs from the reviewed legacy adoption"));
@@ -250,25 +309,29 @@ InspectedLegacyAdoption inspectLegacyAdoption(const AppPaths::Profile &profile)
             rollback->operation != adoption.operation.toStdString() ||
             !rollback->priorGeneration.empty())
             throw StoreGeneration::Refusal(rollbackPath, QStringLiteral("The legacy rollback receipt does not match the reviewed adoption"));
-        return {LegacyAdoptionStatus::RolledBack, adoption.anchor, adoption.deliveryContinuity};
+        return {LegacyAdoptionStatus::RolledBack, adoption};
     }
 
     const auto selectedGen = QString::fromStdString(selected->generation.text());
     if (selectedGen == adoption.anchor) {
         if (selected->operation != adoption.operation.toStdString() || !selected->priorGeneration.empty())
             throw StoreGeneration::Refusal(selectedPath, QStringLiteral("The current selector differs from the reviewed legacy adoption"));
+        const auto anchorAct = HistoryPath::readActivationSelectionReceipt(profile, selected->generation);
+        if (anchorAct || anchorAct.error().code != CoreErrorCode::Unopened)
+            throw StoreGeneration::Refusal(child(QDir(parent).filePath(selectedGen), "activation-receipt.cbor"),
+                QStringLiteral("The adopted legacy generation carries an unexpected activation receipt"));
     } else {
         if (selected->operation.empty() || selected->priorGeneration.empty() ||
             selected->priorGeneration == selected->generation.text())
             throw StoreGeneration::Refusal(selectedPath, QStringLiteral("The current selector differs from the reviewed legacy adoption"));
-        const auto activation = validateSuccessorReceipt(profile, parent, adoption.anchor, selectedGen);
+        const auto activation = validateLegacySuccessorChain(profile, parent, adoption, selectedGen);
         if (selected->operation != activation.operation ||
             selected->priorGeneration != activation.priorGeneration.text() ||
             activation.installedGeneration.text() != selected->generation.text() ||
             activation.legacyAdoption != adoption.anchor.toStdString())
             throw StoreGeneration::Refusal(selectedPath, QStringLiteral("The current selector differs from the reviewed legacy adoption"));
     }
-    return {LegacyAdoptionStatus::Selected, adoption.anchor, adoption.deliveryContinuity};
+    return {LegacyAdoptionStatus::Selected, adoption};
 }
 
 }
@@ -307,9 +370,9 @@ QString StoreGeneration::legacyAdoptionAnchor(const AppPaths::Profile &profile, 
         throw Refusal(parent, QStringLiteral("Finish the interrupted legacy adoption before opening the library"));
     if (!GenerationId::parse(generation.toStdString()))
         throw Refusal(name, QStringLiteral("The legacy adoption receipt does not belong to this installation"));
-    if (inspected.anchor == generation) return inspected.anchor;
-    validateSuccessorReceipt(profile, parent, inspected.anchor, generation);
-    return inspected.anchor;
+    if (inspected.adoption.anchor == generation) return inspected.adoption.anchor;
+    validateLegacySuccessorChain(profile, parent, inspected.adoption, generation);
+    return inspected.adoption.anchor;
 }
 
 std::optional<AppPaths::Profile> StoreGeneration::legacyContinuityProfile() const
@@ -317,9 +380,9 @@ std::optional<AppPaths::Profile> StoreGeneration::legacyContinuityProfile() cons
     const auto inspected = inspectLegacyAdoption(m_profile);
     if (inspected.status == LegacyAdoptionStatus::None ||
         inspected.status == LegacyAdoptionStatus::Interrupted ||
-        !inspected.deliveryContinuity)
+        !inspected.adoption.deliveryContinuity)
         return {};
-    auto profile = bridgeProfile(m_profile, inspected.anchor);
+    auto profile = bridgeProfile(m_profile, inspected.adoption.anchor);
     const auto path = child(profile.state, "scrobble-delivery.sqlite");
     StorePaths::checkDatabase(path, StorePaths::absolute(profile.root), true);
     if (!QFileInfo::exists(path))
@@ -392,6 +455,9 @@ StoreGeneration StoreGeneration::select(const QStringList &explicitStorePaths, D
             if (id) {
                 auto path = HistoryPath::checked(profile, *id);
                 if (!path) throw Refusal(profile.root, QString::fromStdString(path.error().detail));
+                if (const auto stageCheck = HistoryPath::checkNotUnpublishedRestoreStage(profile, *id); !stageCheck)
+                    throw Refusal(child(parent, ".muzaiten-restore.owner"),
+                        QString::fromStdString(stageCheck.error().detail));
                 if (path->storesExist()) {
                     const auto genName = QString::fromStdString(id->text());
                     StorePaths::contained(QDir(profile.cache).filePath(QStringLiteral("search-index-%1.cache").arg(genName)),

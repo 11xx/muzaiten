@@ -888,9 +888,11 @@ void PairProtocol::restoreFresh(const HistoryPath &path, const PortableStage &st
 }
 
 void PairProtocol::restoreUsed(const HistoryPath &path, const PortableStage &stage, const OwnCheckpoint &choice,
-    const PortableStop &stop, const std::function<void()> &onStageCreated)
+    const PortableStop &stop, const std::function<void()> &onStageCreated,
+    std::shared_ptr<GenerationLease> *heldLease)
 {
     auto owner = GenerationLease::acquire(path.corePath(), true);
+    if (heldLease) *heldLease = owner;
     auto core = checkedResult(CoreStore::open(path.corePath(), CoreOpen::Initialize, owner, true, stop));
     if (onStageCreated) onStageCreated();
     const auto installation = checkedResult(core.installation());

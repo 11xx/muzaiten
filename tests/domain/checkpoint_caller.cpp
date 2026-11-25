@@ -517,12 +517,17 @@ int activatePhase(int argc, char **argv)
     require(argc == 14 || argc == 15,
         "Expected mode, phase, source, lineage, point, destination, prior, operation, reconciliation and optional listener");
     const std::string_view mode(argv[2]);
-    require(mode == "pause" || mode == "interrupt", "Unknown activation phase mode");
+    require(mode == "pause" || mode == "interrupt" || mode == "cancel-pause-cleanup", "Unknown activation phase mode");
     const std::string_view phaseName(argv[3]);
     ActivationPhase targetPhase{};
     if (phaseName == "before-reclaim-delete") targetPhase = ActivationPhase::BeforeReclaimDelete;
+    else if (phaseName == "after-reclaim-quarantine") targetPhase = ActivationPhase::AfterReclaimQuarantine;
+    else if (phaseName == "after-reclaim-owner-marked") targetPhase = ActivationPhase::AfterReclaimOwnerMarked;
+    else if (phaseName == "before-verify-new-stage") targetPhase = ActivationPhase::BeforeVerifyNewStage;
+    else if (phaseName == "before-staged-cut-record") targetPhase = ActivationPhase::BeforeStagedCutRecord;
     else if (phaseName == "before-receipt-publish") targetPhase = ActivationPhase::BeforeReceiptPublish;
     else if (phaseName == "after-receipt-publish") targetPhase = ActivationPhase::AfterReceiptPublish;
+    else if (phaseName == "before-stage-cleanup") targetPhase = ActivationPhase::BeforeStageCleanup;
     else throw std::runtime_error("Unknown activation phase");
 
     ListenerReconciliation reconciliation = ListenerReconciliation::None;
@@ -545,7 +550,19 @@ int activatePhase(int argc, char **argv)
     request.reconciliation = reconciliation;
     if (argc == 15) request.listener = argv[14];
 
-    const auto result = activateCheckpointRestore(request, {}, {}, [&](ActivationPhase at) {
+    bool cancelled = false;
+    const auto result = activateCheckpointRestore(request, {}, [&] { return cancelled; }, [&](ActivationPhase at) {
+        if (mode == "cancel-pause-cleanup") {
+            if (at == targetPhase) {
+                cancelled = true;
+                return;
+            }
+            if (at == ActivationPhase::BeforeStageCleanup && cancelled) {
+                std::cout << "paused" << std::endl;
+                require(std::cin.get() == '\n', "Activation cleanup pause was interrupted");
+            }
+            return;
+        }
         if (at != targetPhase) return;
         if (mode == "interrupt") ::kill(::getpid(), SIGKILL);
         std::cout << "paused" << std::endl;
@@ -553,6 +570,7 @@ int activatePhase(int argc, char **argv)
     });
     if (!result) {
         std::cerr << result.error().detail << '\n';
+        if (result.error().code == CoreErrorCode::Cancelled) return 130;
         return result.error().code == CoreErrorCode::Busy ? 4 : 1;
     }
     const QJsonObject out{
