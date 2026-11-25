@@ -851,12 +851,14 @@ void PairProtocol::verifyWritable(const HistoryPath &path, const PortableStop &s
 
 std::size_t PairProtocol::enrichLegacyPlaylistMatches(const HistoryPath &path,
     const std::shared_ptr<GenerationLease> &owner,
+    const std::function<void(const CoreInstallation &, const HistoryInstallation &)> &checkOwners,
     const std::function<std::size_t(const Database &)> &enrich, const PortableStop &stop)
 {
     checkCancelled(stop);
     auto core = checkedResult(CoreStore::open(path.corePath(), CoreOpen::WriteExisting, owner, true, stop));
     const auto installation = checkedResult(core.installation());
     auto history = checkedResult(HistoryStore::open(path, HistoryOpen::WriteExisting, owner, &installation));
+    checkOwners(installation, checkedResult(history.installation()));
     const HistoryCall useHistory = [&](auto use) { use(history); };
     start(core, useHistory);
     if (!cut(core, history).complete()) recovery("Legacy matches require a settled Core and History pair");

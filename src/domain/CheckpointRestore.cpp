@@ -506,7 +506,7 @@ void writeReceipt(const fs::path &root, const CheckpointRestoreOutcome &record)
     sync(file.fd);
 }
 
-std::pair<CoreInstallation, HistoryInstallation> reopen(const HistoryPath &path, bool checkPages, bool settled = true)
+std::pair<CoreInstallation, HistoryInstallation> reopen(const HistoryPath &path, bool checkPages)
 {
     const auto core = checkedResult(CoreStore::open(path.corePath()));
     const auto history = checkedResult(HistoryStore::open(path));
@@ -517,7 +517,7 @@ std::pair<CoreInstallation, HistoryInstallation> reopen(const HistoryPath &path,
                 fail(CoreErrorCode::RecoveryRequired, "Restored store failed its integrity check");
         }
     }
-    if (settled && !PairProtocol::cut(core, history).complete())
+    if (!PairProtocol::cut(core, history).complete())
         fail(CoreErrorCode::RecoveryRequired, "Restored stores do not form a settled pair");
     return {checkedResult(core.installation()), checkedResult(history.installation())};
 }
@@ -1627,11 +1627,16 @@ CoreResult<QJsonObject> selectLegacyPair(const LegacyPreparation &command, Legac
         const auto owner = GenerationLease::acquire(currentPath.corePath(), false);
         owner->publishReaders();
         const bool enrichMatches = action == LegacyCutover::RecoverMatches;
-        const auto [core, history] = reopen(currentPath, false, !enrichMatches);
-        if (core.listener != receipt["listener"].toString().toStdString() ||
-            core.writerOrigin != receipt["core_origin"].toString().toStdString() ||
-            history.writerOrigin != receipt["history_origin"].toString().toStdString())
-            fail(CoreErrorCode::WrongOwner, "Prepared pair identities differ from the receipt");
+        const auto checkOwners = [&](const CoreInstallation &core, const HistoryInstallation &history) {
+            if (core.listener != receipt["listener"].toString().toStdString() ||
+                core.writerOrigin != receipt["core_origin"].toString().toStdString() ||
+                history.writerOrigin != receipt["history_origin"].toString().toStdString())
+                fail(CoreErrorCode::WrongOwner, "Prepared pair identities differ from the receipt");
+        };
+        if (!enrichMatches) {
+            const auto [core, history] = reopen(currentPath, false);
+            checkOwners(core, history);
+        }
 
         const bool initial = !selected && !rollback;
         const bool publish = (initial && action == LegacyCutover::Confirm) ||
@@ -1682,7 +1687,7 @@ CoreResult<QJsonObject> selectLegacyPair(const LegacyPreparation &command, Legac
                 sync(parent.fd);
             });
         } else if (enrichMatches) {
-            addedMatches = PairProtocol::enrichLegacyPlaylistMatches(currentPath, owner, [&](const Database &db) {
+            addedMatches = PairProtocol::enrichLegacyPlaylistMatches(currentPath, owner, checkOwners, [&](const Database &db) {
                 const auto added = admitLegacyPlaylistMatches(db, command, receipt, playlistMatches, stop);
                 recheck({});
                 return added;
