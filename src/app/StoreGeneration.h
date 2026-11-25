@@ -28,6 +28,7 @@ public:
     static StoreGeneration select();
     void checkIsolatedProfile() const;
     void checkAdoptionProfile() const;
+    static bool interruptedLegacyAdoption(const AppPaths::Profile &profile);
     static QString legacyAdoptionAnchor(const AppPaths::Profile &profile, const QString &generation);
     std::optional<AppPaths::Profile> legacyContinuityProfile() const;
     QString legacySourceIdentity() const;

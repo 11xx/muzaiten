@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import time
 
 
 caller, core, ctl, codec = map(Path, sys.argv[1:5])
@@ -605,6 +606,21 @@ def used_activation_and_reconciliation(root):
         finally:
             held.kill()
             held.communicate(timeout=15)
+
+    # An aged runtime lock file must not be treated as time-stale (setStaleLockTime(0)).
+    state_b = app_b.profile / "state"
+    state_b.mkdir(mode=0o700, exist_ok=True)
+    lock_b = state_b / "muzaiten.lock"
+    lock_body = f"{os.getpid()}\nmuzaiten\nforeign-host.invalid\n"
+    lock_b.write_text(lock_body)
+    old_time = time.time() - 120
+    os.utime(lock_b, (old_time, old_time))
+    try:
+        run(*base_act, "op-aged-lock", "--own-library", "--link-listeners", env=env_b,
+            status=4, contains="active muzaiten instance")
+        assert lock_b.is_file() and lock_b.read_text() == lock_body
+    finally:
+        lock_b.unlink(missing_ok=True)
 
     # Confirmed --link-listeners activates a fresh generation, preserves prior, replays, and rejects stale confirmation.
     linked = json.loads(run(*base_act, "op-link", "--own-library", "--link-listeners", env=env_b))

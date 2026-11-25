@@ -194,6 +194,11 @@ def run_case():
         prepared = case.prepare("migrated-playback")
         selected = case.cutover("confirm")
         assert selected["selected"] == prepared["generation"], selected
+        initial_state = case.data / "generations" / prepared["generation"] / "bridge-runtime/state"
+        initial_witness = initial_state / ".legacy-playback.sqlite"
+        assert initial_witness.is_file() and (initial_witness.stat().st_mode & 0o777) == 0o600
+        assert not list(initial_state.glob(".legacy-playback.sqlite.stage*"))
+        assert not (case.workspace / "legacy-bridge/cut").exists()
 
         exercise(case, "scan")
         exercise(case, "play")

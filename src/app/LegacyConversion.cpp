@@ -35,10 +35,12 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <fcntl.h>
 #include <linux/openat2.h>
 #include <limits>
 #include <map>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -58,6 +60,7 @@ constexpr auto queueKey = "org.muzaiten.recovery-queue.v1";
 constexpr auto metadataBytes = 4 << 20;
 constexpr auto ratingReadLimit = 32LL << 20;
 constexpr auto playbackWitnessName = ".legacy-playback.sqlite";
+constexpr auto playbackWitnessStageName = ".legacy-playback.sqlite.stage";
 constexpr auto playbackWitnessAppId = 1297763408; // MZLP
 
 std::optional<ScanReadWitness> directMediaWitness(const std::string &path)
@@ -1335,12 +1338,58 @@ void retainPlaybackWitnesses(const Capture &source, const LegacyPreparation &req
             request.operation, request.sourceDigest).next())
         fail(CoreErrorCode::WrongOwner, "Playback assignments do not belong to the adopted legacy cut");
 
+    const auto staged = state / playbackWitnessStageName;
+    StorePaths::checkDatabase(QFile::decodeName(staged.c_str()), state, true);
+    const int parent = ::open(state.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (parent < 0) fail(CoreErrorCode::Storage, "Cannot open legacy playback witness directory");
+    struct DirectoryGuard {
+        int fd;
+        ~DirectoryGuard() { if (fd >= 0) ::close(fd); }
+    } parentGuard{parent};
+    struct stat stateInfo{};
+    if (::fstat(parent, &stateInfo) != 0 || !S_ISDIR(stateInfo.st_mode) ||
+        stateInfo.st_uid != ::geteuid() || (stateInfo.st_mode & 077))
+        fail(CoreErrorCode::UnsafePath, "Legacy playback witness directory must be private");
+
+    const auto removeStageFile = [&](const char *name) {
+        struct stat info{};
+        if (::fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW) != 0) {
+            if (errno == ENOENT) return;
+            fail(CoreErrorCode::UnsafePath, "Cannot inspect staged legacy playback witnesses");
+        }
+        if (!S_ISREG(info.st_mode) || info.st_uid != ::geteuid() || info.st_nlink != 1 || (info.st_mode & 077))
+            fail(CoreErrorCode::UnsafePath, "Staged legacy playback witnesses must be private");
+        if (::unlinkat(parent, name, 0) != 0 && errno != ENOENT)
+            fail(CoreErrorCode::Storage, "Cannot remove interrupted legacy playback witnesses");
+    };
+    const std::string stageJournal = std::string(playbackWitnessStageName) + "-journal";
+    removeStageFile(playbackWitnessStageName);
+    removeStageFile(stageJournal.c_str());
+
     const auto original = StorePaths::absolute(source.path(Store::Library));
     const Database library(original, false);
-    QTemporaryFile temporary(QFile::decodeName((original.parent_path() / "playback.XXXXXX").c_str()));
-    if (!temporary.open()) fail(CoreErrorCode::Storage, "Cannot stage legacy playback witnesses");
-    const auto staged = StorePaths::absolute(temporary.fileName());
-    temporary.close();
+    const int stageFd = ::openat(parent, playbackWitnessStageName,
+        O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (stageFd < 0 || ::fchmod(stageFd, 0600) != 0) {
+        if (stageFd >= 0) {
+            ::close(stageFd);
+            ::unlinkat(parent, playbackWitnessStageName, 0);
+        }
+        fail(CoreErrorCode::Storage, "Cannot stage legacy playback witnesses");
+    }
+    ::close(stageFd);
+    struct StageGuard {
+        int dir;
+        const char *stage;
+        const char *journal;
+        bool published = false;
+        ~StageGuard()
+        {
+            if (published) return;
+            ::unlinkat(dir, journal, 0);
+            ::unlinkat(dir, stage, 0);
+        }
+    } stageGuard{parent, playbackWitnessStageName, stageJournal.c_str()};
     {
         const Database output(staged, true);
         output.exec(R"(PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA application_id=1297763408;
@@ -1381,12 +1430,16 @@ void retainPlaybackWitnesses(const Capture &source, const LegacyPreparation &req
         transaction.commit();
     }
     checkCancelled(options.stopped);
-    if (::renameat2(AT_FDCWD, staged.c_str(), AT_FDCWD, target.c_str(), RENAME_NOREPLACE) != 0)
+    {
+        const int syncFd = ::openat(parent, playbackWitnessStageName, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        const bool synced = syncFd >= 0 && ::fsync(syncFd) == 0;
+        if (syncFd >= 0) ::close(syncFd);
+        if (!synced) fail(CoreErrorCode::Storage, "Cannot sync staged legacy playback witnesses");
+    }
+    if (::renameat2(parent, playbackWitnessStageName, parent, playbackWitnessName, RENAME_NOREPLACE) != 0)
         fail(CoreErrorCode::Storage, "Cannot publish legacy playback witnesses");
-    const int parent = ::open(state.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    const bool synced = parent >= 0 && ::fsync(parent) == 0;
-    if (parent >= 0) ::close(parent);
-    if (!synced) fail(CoreErrorCode::Storage, "Cannot sync legacy playback witnesses");
+    stageGuard.published = true;
+    if (::fsync(parent) != 0) fail(CoreErrorCode::Storage, "Cannot sync legacy playback witnesses");
 }
 
 namespace {

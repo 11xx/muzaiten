@@ -399,8 +399,23 @@ private:
             for (const auto &suffix : {QString(), QStringLiteral("-wal"), QStringLiteral("-shm"), QStringLiteral("-journal")})
                 known.append(mainName(store) + suffix);
         }
+        const auto isLegacyPlaybackStage = [&](const QString &entry) {
+            QStringView stem(entry);
+            if (stem.endsWith(QStringLiteral("-journal"))) stem.chop(8);
+            if (!stem.startsWith(QStringLiteral("playback.")) || stem.size() != 15) return false;
+            for (const QChar ch : stem.sliced(9)) {
+                const auto u = ch.unicode();
+                if (!((u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z') || (u >= '0' && u <= '9') || u == '_' || u == '-'))
+                    return false;
+            }
+            struct stat entryInfo{};
+            return ::lstat(QFile::encodeName(pathIn(m_path, entry)).constData(), &entryInfo) == 0 &&
+                S_ISREG(entryInfo.st_mode) && entryInfo.st_uid == ::geteuid() && entryInfo.st_nlink == 1 &&
+                !(entryInfo.st_mode & (S_IWGRP | S_IWOTH));
+        };
         for (const auto &entry : entries)
-            if (!known.contains(entry)) fail(QStringLiteral("Unexpected files in the scratch cut directory"));
+            if (!known.contains(entry) && !isLegacyPlaybackStage(entry))
+                fail(QStringLiteral("Unexpected files in the scratch cut directory"));
         for (const auto &entry : entries)
             if (!QFile::remove(pathIn(m_path, entry))) fail(QStringLiteral("Cannot remove the private SQLite copy"));
         if (!QFile::remove(markerPath) || !QDir().rmdir(m_path))

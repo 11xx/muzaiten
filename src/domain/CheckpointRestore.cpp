@@ -1036,6 +1036,7 @@ CheckpointActivationOutcome activate(const ActivateCheckpointRestore &command, C
         if (::lstat(lockPath.c_str(), &lockStat) == 0 && !S_ISREG(lockStat.st_mode))
             fail(CoreErrorCode::UnsafePath, "Destination runtime lock is not a regular file");
         auto lock = std::make_unique<QLockFile>(QFile::decodeName(lockPath.c_str()));
+        lock->setStaleLockTime(0);
         if (!lock->tryLock(0))
             fail(CoreErrorCode::Busy, "An active muzaiten instance holds the destination profile");
         runtimeLock = std::move(lock);

@@ -25,6 +25,8 @@ constexpr auto historyName = "history.sqlite";
 constexpr auto settingsName = "state.sqlite";
 constexpr auto featuresName = "features.sqlite";
 constexpr auto artworkName = "artwork.sqlite";
+constexpr auto selectedGenerationName = "selected.cbor";
+constexpr auto legacyRollbackName = ".legacy-rollback.cbor";
 
 QString child(const QString &dir, const char *name)
 {
@@ -144,6 +146,15 @@ LegacySource::ProfileLease::~ProfileLease()
     if (m_fd >= 0) ::close(m_fd);
 }
 
+bool StoreGeneration::interruptedLegacyAdoption(const AppPaths::Profile &profile)
+{
+    const auto parent = QDir(profile.data).filePath(QStringLiteral("generations"));
+    if (!entryPresent(child(parent, muzaiten::domain::legacyAdoptionName))) return false;
+    const bool hasSelected = StorePaths::privateFile(StorePaths::absolute(child(parent, selectedGenerationName))).has_value();
+    const bool hasRollback = StorePaths::privateFile(StorePaths::absolute(child(parent, legacyRollbackName))).has_value();
+    return !hasSelected && !hasRollback;
+}
+
 QString StoreGeneration::legacyAdoptionAnchor(const AppPaths::Profile &profile, const QString &generation)
 {
     using namespace muzaiten::domain;
@@ -151,6 +162,8 @@ QString StoreGeneration::legacyAdoptionAnchor(const AppPaths::Profile &profile, 
     const auto name = child(parent, legacyAdoptionName);
     const auto receipt = readBridgeReceipt(name);
     if (!receipt) return {};
+    if (interruptedLegacyAdoption(profile))
+        throw Refusal(parent, QStringLiteral("Finish the interrupted legacy adoption before opening the library"));
     const auto anchor = receipt->value(QStringLiteral("generation")).toString();
     const auto validId = [](const QString &id) { return bool(GenerationId::parse(id.toStdString())); };
     if (receipt->value(QStringLiteral("schema")) != QStringLiteral("muzaiten-legacy-preparation/2") ||
@@ -181,7 +194,8 @@ std::optional<AppPaths::Profile> StoreGeneration::legacyContinuityProfile() cons
     const auto receipt = readBridgeReceipt(parent.filePath(QString::fromLatin1(legacyAdoptionName)));
     if (!receipt || !receipt->value(QStringLiteral("delivery_continuity")).toBool()) return {};
     const auto current = HistoryPath::readSelectedGeneration(m_profile);
-    if (!current && !QFileInfo::exists(parent.filePath(QStringLiteral(".legacy-rollback.cbor")))) return {};
+    if (!current && !StorePaths::privateFile(StorePaths::absolute(parent.filePath(QString::fromLatin1(legacyRollbackName)))))
+        return {};
     const auto anchor = legacyAdoptionAnchor(m_profile, current ? QString::fromStdString(current->generation.text())
         : receipt->value(QStringLiteral("generation")).toString());
     auto profile = bridgeProfile(m_profile, anchor);
@@ -223,23 +237,35 @@ StoreGeneration StoreGeneration::select(const QStringList &explicitStorePaths, D
     using namespace muzaiten::domain;
     auto request = qEnvironmentVariable("MUZAITEN_STORE_GENERATION").trimmed();
     const bool ordinary = profile.root.isEmpty();
-    std::shared_ptr<LegacySource::ProfileLease> selectorLease;
-    if (ordinary && request.isEmpty() && domain != DomainSelection::LegacyBridge) {
-        // Hold the source lease while choosing and using either side of the switch.
-        selectorLease = std::make_shared<LegacySource::ProfileLease>(StoreGeneration(profile), false);
-        const auto parent = QDir(profile.data).filePath(QStringLiteral("generations"));
-        if (entryPresent(child(parent, "selected.cbor"))) {
-            request = QStringLiteral("selected");
-        } else if (entryPresent(child(parent, legacyAdoptionName)) && !entryPresent(child(parent, ".legacy-rollback.cbor"))) {
+    const auto parent = QDir(profile.data).filePath(QStringLiteral("generations"));
+    const auto checkInterrupted = [&] {
+        if (interruptedLegacyAdoption(profile))
             throw Refusal(parent, QStringLiteral("Finish the interrupted legacy adoption before opening the library"));
+    };
+    std::shared_ptr<LegacySource::ProfileLease> selectorLease;
+    if (domain != DomainSelection::LegacyBridge) {
+        if (ordinary && request.isEmpty()) {
+            // Hold the source lease while choosing and using either side of the switch.
+            selectorLease = std::make_shared<LegacySource::ProfileLease>(StoreGeneration(profile), false);
+            if (entryPresent(child(parent, selectedGenerationName))) {
+                request = QStringLiteral("selected");
+            } else {
+                checkInterrupted();
+            }
+        } else if (request.isEmpty() || request == QLatin1String("legacy")) {
+            selectorLease = std::make_shared<LegacySource::ProfileLease>(StoreGeneration(profile), false);
+            checkInterrupted();
         }
     }
     if (!request.isEmpty() && request != QLatin1String("legacy")) {
-        if (ordinary &&
-            entryPresent(QDir(profile.data).filePath(QStringLiteral("generations/") + QString::fromLatin1(legacyAdoptionName)))) {
+        if (ordinary && entryPresent(child(parent, legacyAdoptionName))) {
             StorePaths::ordinaryDataRoot(profile);
         } else {
             validateDarkProfile(profile, explicitStorePaths);
+        }
+        if (domain != DomainSelection::LegacyBridge) {
+            if (!selectorLease) selectorLease = std::make_shared<LegacySource::ProfileLease>(StoreGeneration(profile), false);
+            checkInterrupted();
         }
         if (domain != DomainSelection::Unavailable) {
             std::optional<GenerationId> id;

@@ -188,6 +188,60 @@ db.close()
         self.assertIn("ownership marker", json.loads(result.stdout)["issues"][0]["error"])
         self.assertEqual(fingerprint(cut), before)
 
+    def test_legacy_playback_stage_cut_reclaimed_and_foreign_file_refused(self):
+        scratch = self.root.parent / "scratch-playback"
+        cut = scratch / "legacy-bridge" / "cut"
+
+        def make_owned_cut():
+            cut.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            cut.mkdir(mode=0o700)
+            info = cut.stat()
+            marker = cut / f".muzaiten-legacy-cut-v1-{info.st_dev}-{info.st_ino}"
+            marker.write_bytes(b"")
+            marker.chmod(0o600)
+            return marker
+
+        make_owned_cut()
+        for name in ("playback.Ab12Cd", "playback.Ab12Cd-journal"):
+            staged = cut / name
+            staged.write_bytes(b"interrupted")
+            staged.chmod(0o600)
+        result = self.run_cmd([*self.command, "--scratch", scratch])
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+        self.assertFalse(cut.exists())
+
+        make_owned_cut()
+        foreign = cut / "unrelated.txt"
+        foreign.write_bytes(b"keep")
+        foreign.chmod(0o600)
+        refused = self.run_cmd([*self.command, "--scratch", scratch])
+        self.assertEqual(refused.returncode, 2, (refused.stdout, refused.stderr))
+        self.assertIn("Unexpected files in the scratch cut directory", json.loads(refused.stdout)["issues"][0]["error"])
+        self.assertEqual(foreign.read_bytes(), b"keep")
+        shutil.rmtree(cut)
+
+        external = self.root.parent / "external-target"
+        external.write_bytes(b"outside")
+        external.chmod(0o600)
+        make_owned_cut()
+        link = cut / "playback.Ab12Cd"
+        link.symlink_to(external)
+        refused_link = self.run_cmd([*self.command, "--scratch", scratch])
+        self.assertEqual(refused_link.returncode, 2, (refused_link.stdout, refused_link.stderr))
+        self.assertIn("Unexpected files in the scratch cut directory", json.loads(refused_link.stdout)["issues"][0]["error"])
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(external.read_bytes(), b"outside")
+        shutil.rmtree(cut)
+
+        make_owned_cut()
+        hardlink = cut / "playback.Xy90Za"
+        os.link(external, hardlink)
+        refused_hardlink = self.run_cmd([*self.command, "--scratch", scratch])
+        self.assertEqual(refused_hardlink.returncode, 2, (refused_hardlink.stdout, refused_hardlink.stderr))
+        self.assertIn("Unexpected files in the scratch cut directory", json.loads(refused_hardlink.stdout)["issues"][0]["error"])
+        self.assertTrue(hardlink.exists())
+        self.assertEqual(external.read_bytes(), b"outside")
+
     def test_live_native_owner(self):
         # Keep the real runtime open and wait for its IPC owner to publish.
         with connect(self.library) as db, db:

@@ -389,6 +389,69 @@ sys.stdin.read()
         os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
         self.assertIn("media file changed", self.cutover("confirm", 2)["issues"][0]["error"])
 
+    def test_interrupted_adoption_recovery_and_selector_refusal(self):
+        receipt = self.prepare("interrupted")
+        generation = receipt["generation"]
+        self.assertEqual(self.cutover("confirm")["selected"], generation)
+
+        # Model an interrupted confirm after .legacy-adoption.json, generation move,
+        # and bridge-runtime creation, before .legacy-playback.sqlite and selected.cbor.
+        pointer = self.data / "generations/selected.cbor"
+        pointer.unlink()
+        state = self.data / "generations" / generation / "bridge-runtime/state"
+        witness = state / ".legacy-playback.sqlite"
+        witness.unlink()
+        for name in (".legacy-playback.sqlite.stage", ".legacy-playback.sqlite.stage-journal"):
+            leftover = state / name
+            leftover.write_bytes(b"interrupted-stage")
+            leftover.chmod(0o600)
+
+        cut = self.workspace / "legacy-bridge/cut"
+        cut.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        cut.mkdir(mode=0o700)
+        cut_info = cut.stat()
+        marker = cut / f".muzaiten-legacy-cut-v1-{cut_info.st_dev}-{cut_info.st_ino}"
+        marker.write_bytes(b"")
+        marker.chmod(0o600)
+        for name in ("playback.Ab12Cd", "playback.Ab12Cd-journal"):
+            old_stage = cut / name
+            old_stage.write_bytes(b"interrupted-cut-stage")
+            old_stage.chmod(0o600)
+
+        before_originals = self.originals()
+        before_pair = prep.fingerprint(self.data / "generations" / generation)
+
+        unset_env = {key: value for key, value in self.env.items() if key != "MUZAITEN_STORE_GENERATION"}
+        selectors = (
+            ("unset", unset_env),
+            ("selected", self.selected("selected")),
+            ("explicit", self.selected(generation)),
+            ("legacy", self.selected("legacy")),
+        )
+        for label, env in selectors:
+            with self.subTest(selector=label):
+                app_refusal = self.run_cli(prep.APP, "--check-storage", env=env, expected=2)
+                self.assertIn("interrupted legacy adoption", app_refusal.stderr + app_refusal.stdout)
+                ctl_refusal = self.run_cli(prep.CTL, "genre-alias", "set", "blocked", label, env=env, expected=1)
+                self.assertIn("interrupted legacy adoption", ctl_refusal.stderr + ctl_refusal.stdout)
+        facts_refusal = self.run_cli(prep.CTL, "--json", "legacy-bridge", "facts",
+                                     env=self.selected(generation), expected=2)
+        self.assertIn("interrupted legacy adoption", facts_refusal.stderr + facts_refusal.stdout)
+        self.assertEqual(self.originals(), before_originals)
+        self.assertEqual(prep.fingerprint(self.data / "generations" / generation), before_pair)
+
+        recovered = self.cutover("confirm")
+        self.assertEqual(recovered["selected"], generation)
+        self.assertFalse(recovered["replayed"])
+        self.assertTrue(pointer.is_file())
+        self.assertTrue(witness.is_file())
+        self.assertEqual(witness.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(list(state.glob(".legacy-playback.sqlite.stage*")))
+        self.assertFalse(cut.exists())
+        with prep.connect(witness) as db:
+            self.assertEqual(db.execute("PRAGMA application_id").fetchone(), (1297763408,))
+        self.assertTrue(json.loads(self.run_cli(prep.APP, "--check-storage", env=self.selected()).stdout)["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()
