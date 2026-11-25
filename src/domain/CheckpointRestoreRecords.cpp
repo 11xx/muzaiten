@@ -146,28 +146,49 @@ void restoreArchive(const Database &db, const Value &ext, const Value &payload)
 
 void restoreRetiredAncestors(const Database &db, const PortableStage &stage, const PortableStop &stop)
 {
-    Query retired(db, R"(SELECT i.public_id FROM playlist p JOIN identity i ON i.rid=p.playlist_rid
-        WHERE p.retired=1 AND NOT EXISTS(SELECT 1 FROM occurrence o WHERE o.playlist_rid=p.playlist_rid)
-        AND NOT EXISTS(SELECT 1 FROM playlist_history h WHERE h.playlist_rid=p.playlist_rid))");
+    const auto concreteValue = [](const Value *value) {
+        return value && !marked(value) && !std::holds_alternative<std::monostate>(value->data);
+    };
+    Query retired(db, R"(SELECT p.playlist_rid,i.public_id,p.header,
+            EXISTS(SELECT 1 FROM occurrence o WHERE o.playlist_rid=p.playlist_rid),
+            EXISTS(SELECT 1 FROM playlist_history h WHERE h.playlist_rid=p.playlist_rid)
+        FROM playlist p JOIN identity i ON i.rid=p.playlist_rid WHERE p.retired=1)");
     while (retired.next()) {
         checkCancelled(stop);
-        const auto id = retired.text(0);
+        const auto playlistRow = retired.integer(0);
+        const auto id = std::string(retired.text(1));
+        auto heldHeader = decodeRecord(retired.bytes(2));
+        const bool needOccurrences = retired.integer(3) == 0;
+        const bool needHistory = retired.integer(4) == 0;
+        const bool needSources = !concreteValue(member(heldHeader, "sources"));
+        if (!needOccurrences && !needHistory && !needSources) continue;
         Query ancestors(stage.rows(), "SELECT position,body FROM incoming WHERE kind=?1 AND owner=?2 ORDER BY position DESC",
             RowId(Section), id);
         while (ancestors.next()) {
             checkCancelled(stop);
-            const auto header = decodeRecord(ancestors.bytes(1));
+            auto header = decodeRecord(ancestors.bytes(1));
             const auto *retiredFlag = get<bool>(member(header, "retired"));
             if (retiredFlag && *retiredFlag) continue;
-            Query rows(stage.rows(), R"(SELECT kind,body FROM incoming
-                WHERE section=?1 AND kind>?2 AND kind<?3 ORDER BY position)",
-                ancestors.integer(0), RowId(Section), RowId(Trailer));
-            RowId place = 0, control = 0;
-            while (rows.next()) {
-                checkCancelled(stop);
-                const auto kind = static_cast<RecordKind>(rows.integer(0));
-                const auto sequence = kind == Occurrence ? place++ : kind == Former ? -1 : control++;
-                restoreArchivedOrderRow(db, id, kind, sequence, rows.bytes(1));
+            if (needSources) {
+                if (auto *sources = editMember(header, "sources"); concreteValue(sources)) {
+                    setMember(heldHeader, "sources", std::move(*sources));
+                    checkRecordShape(Header, heldHeader, Carrier::Mzt, ValueProfile::Muzaiten);
+                    write(db, "UPDATE playlist SET header=?2 WHERE playlist_rid=?1", playlistRow, encodeRecord(heldHeader));
+                }
+            }
+            if (needOccurrences || needHistory) {
+                Query rows(stage.rows(), R"(SELECT kind,body FROM incoming
+                    WHERE section=?1 AND kind>?2 AND kind<?3 ORDER BY position)",
+                    ancestors.integer(0), RowId(Section), RowId(Trailer));
+                RowId place = 0, control = 0;
+                while (rows.next()) {
+                    checkCancelled(stop);
+                    const auto kind = static_cast<RecordKind>(rows.integer(0));
+                    const bool isPlace = kind == Occurrence || kind == Former;
+                    const auto sequence = kind == Occurrence ? place++ : kind == Former ? -1 : control++;
+                    if ((isPlace && !needOccurrences) || (!isPlace && !needHistory)) continue;
+                    restoreArchivedOrderRow(db, id, kind, sequence, rows.bytes(1));
+                }
             }
             break;
         }

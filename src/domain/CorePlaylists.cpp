@@ -508,11 +508,12 @@ PortableOrderOutcome admitPortableOrder(const Database &db, const Database &stag
     const auto revisionName = textMember(header, "revision");
     const auto timestamp = get<std::uint64_t>(member(header, "updated_at"));
     const auto time = timestamp && *timestamp <= INT64_MAX ? static_cast<RowId>(*timestamp) : 0;
-    const auto bytes = encodeRecord(header);
+    auto bytes = encodeRecord(header);
     const auto row = holdIdentity(db, id);
     Query held(db, "SELECT kind,header,retired FROM playlist WHERE playlist_rid=?1", row);
     const bool exists = held.next();
     bool accept = !exists;
+    std::optional<Value> previousHeader;
     if (exists) {
         if (held.text(0) != kind) fail(CoreErrorCode::WrongOwner, "Portable order has another document kind");
         if (kind == "queue" && Query(db, R"(SELECT 1 FROM ops_queue_doc WHERE playlist_rid=?1 AND role<>'saved')", row).next())
@@ -523,8 +524,8 @@ PortableOrderOutcome admitPortableOrder(const Database &db, const Database &stag
         const auto *base = member(header, "base_revision");
         const bool precondition = !concrete(base) || sameValue(base, old);
         if (retired == (held.integer(2) != 0) && precondition && oldRevision == revision
-            && sameOrder(db, stage, row, start, checkStop)
-            && (historyDepth(previous) != 1 || historyDepth(header) != 2
+            && (retired || sameOrder(db, stage, row, start, checkStop))
+            && (retired || historyDepth(previous) != 1 || historyDepth(header) != 2
                 || retainsOrderHistory(db, stage, row, start, checkStop))) {
             if (!refinePortableOrder(db, stage, row, start, previous, header, checkStop))
                 return PortableOrderOutcome::Unchanged;
@@ -540,6 +541,7 @@ PortableOrderOutcome admitPortableOrder(const Database &db, const Database &stag
                 }
             }
         }
+        previousHeader = std::move(previous);
     }
 
     if (!accept) {
@@ -564,11 +566,21 @@ PortableOrderOutcome admitPortableOrder(const Database &db, const Database &stag
         return PortableOrderOutcome::Proposal;
     }
 
+    if (retired && previousHeader && !concrete(member(header, "sources"))) {
+        if (auto *sources = editMember(*previousHeader, "sources"); concrete(sources)) {
+            setMember(header, "sources", std::move(*sources));
+            checkRecordShape(Header, header, Carrier::Mzt, ValueProfile::Muzaiten);
+            bytes = encodeRecord(header);
+        }
+    }
+
     write(db, R"(INSERT INTO playlist VALUES(?1,?2,?3,?4,?5,?6)
         ON CONFLICT(playlist_rid) DO UPDATE SET retired=excluded.retired,current_revision=excluded.current_revision,
             updated_at=excluded.updated_at,header=excluded.header)", row, kind, RowId(retired), revisionName, time, ByteView(bytes));
-    write(db, "UPDATE occurrence SET current=0,place=NULL WHERE playlist_rid=?1 AND current=1", row);
-    write(db, "DELETE FROM playlist_history WHERE playlist_rid=?1", row);
+    if (!retired) {
+        write(db, "UPDATE occurrence SET current=0,place=NULL WHERE playlist_rid=?1 AND current=1", row);
+        write(db, "DELETE FROM playlist_history WHERE playlist_rid=?1", row);
+    }
 
     Query records(stage, "SELECT kind,id,body FROM incoming WHERE section=?1 AND kind>?2 AND kind<?3 ORDER BY position",
         start, RowId(Section), RowId(Trailer));

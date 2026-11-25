@@ -749,6 +749,47 @@ def retired_section_extensions(root):
     first_rows = app.dump(first)
     assert expected_kinds <= {r["kind"] for r in records(first_rows, "ext")}
 
+    # Capture the exact pre-retirement occurrences and full-history controls
+    # of the MLB playlist, plus a pre-retirement copy for legacy recovery checks.
+    expected_sources = [{"locator": "https://example.invalid/source-a"}]
+    live_core = app.profile / "data" / "generations" / app.generation / "core.sqlite"
+    with closing(sqlite3.connect(f"{live_core.as_uri()}?mode=ro", uri=True)) as db:
+        orig_full_history = db.execute(
+            "SELECT h.seq, h.kind, h.record_id, h.body FROM playlist_history h "
+            "JOIN identity i ON i.rid=h.playlist_rid WHERE i.public_id=? ORDER BY h.seq",
+            (playlist_id,),
+        ).fetchall()
+        orig_full_occs = db.execute(
+            "SELECT oi.public_id, o.current, o.place, o.body FROM occurrence o "
+            "JOIN identity oi ON oi.rid=o.occurrence_rid "
+            "JOIN identity pi ON pi.rid=o.playlist_rid WHERE pi.public_id=? ORDER BY oi.public_id",
+            (playlist_id,),
+        ).fetchall()
+    assert [(seq, kind, rid) for seq, kind, rid, _ in orig_full_history] == [
+        (0, "version", ver_1),
+        (1, "version", ver_2),
+        (2, "revision", rev_1),
+        (3, "revision", rev_2),
+        (4, "trace", None),
+        (5, "trace", None),
+        (6, "baseline", None),
+        (7, "proposal", prop_1),
+    ], orig_full_history
+    assert [(oid, cur, place) for oid, cur, place, _ in orig_full_occs] == [
+        (occ_active, 1, 0),
+        (occ_former, 0, None),
+    ], orig_full_occs
+    expected_archived_full_rows = {
+        ("occurrence", 0, orig_full_occs[0][3].hex()),
+        ("former", -1, orig_full_occs[1][3].hex()),
+        *((kind, seq, body.hex()) for seq, kind, _, body in orig_full_history),
+    }
+
+    legacy_profile = root / "legacy-retire-profile"
+    legacy_folder = root / "legacy-retire-ckpt"
+    shutil.copytree(app.profile, legacy_profile)
+    shutil.copytree(folder, legacy_folder, symlinks=True)
+
     # Retire the full-history playlist (via MLB delta), the orders playlist (via
     # UpdatePlaylist), and the saved queue (via RemoveQueueSnapshots), then advance.
     retire_mlb_rows = [
@@ -777,17 +818,29 @@ def retired_section_extensions(root):
     app.write("compact", status=1, contains="Cannot compact checkpoint losslessly (MLB-CLOSURE)")
     assert app.verify(first)["segments"] == second["segments"]
 
-    # Standalone single-file export succeeds while preserving both retired section
-    # rows and scoped extension passages inside recovery extensions.
+    def check_archived_bundle(rows, label):
+        archived_passages = [
+            r["value"]["body"]["kind"] for r in records(rows, "ext")
+            if r["kind"] == "org.muzaiten.recovery-portable-passage/1"
+        ]
+        assert expected_kinds <= set(archived_passages), (label, archived_passages)
+        full_section = next(s for s in records(rows, "section") if s["playlist"] == playlist_id)
+        assert full_section.get("retired") is True and full_section.get("sources") == expected_sources, (
+            label, full_section)
+        archived_full_rows = {
+            (r["value"]["record"], r["value"]["sequence"], r["value"]["body"]["$bytes"])
+            for r in records(rows, "ext")
+            if r["kind"] == "org.muzaiten.recovery-retired-section-row/1" and r.get("about") == [playlist_id]
+        }
+        assert archived_full_rows == expected_archived_full_rows, (label, archived_full_rows)
+
+    # Standalone single-file export succeeds while preserving retired section
+    # occurrences, full-history controls, section sources, and scoped passages.
     standalone = root / "retired-ext-standalone.mlb"
     app.call("export-file", standalone)
     run(codec, standalone, "--profile", "muzaiten")
     standalone_rows = [json.loads(line) for line in run(codec, "dump", standalone, "--profile", "muzaiten").splitlines()]
-    archived_passages = [
-        r["value"]["body"]["kind"] for r in records(standalone_rows, "ext")
-        if r["kind"] == "org.muzaiten.recovery-portable-passage/1"
-    ]
-    assert expected_kinds <= set(archived_passages), archived_passages
+    check_archived_bundle(standalone_rows, "standalone")
 
     # Negative controls: genuinely dropping a previously protected extension or
     # recording holding from Core must still fail advance with RecoveryRequired.
@@ -830,36 +883,147 @@ def retired_section_extensions(root):
     assert after_roll["segments"][:-1] == rolled["segments"] and len(after_roll["segments"]) == 3
     assert app.verify(first)["segments"] == after_roll["segments"]
 
+    def assert_restored_retired(core_db, label, *, expect_exact_places=True):
+        with closing(sqlite3.connect(f"{core_db.as_uri()}?mode=ro", uri=True)) as db:
+            restored_exts = {kind for (kind,) in db.execute("SELECT kind FROM ext")}
+            assert expected_kinds <= restored_exts, (label, expected_kinds, restored_exts)
+            restored_targets = {
+                target for (target,) in db.execute(
+                    "SELECT ti.public_id FROM ext_about a JOIN identity ti ON ti.rid=a.target_rid"
+                )
+            }
+            assert {occ_active, occ_former, ver_1, rev_1, prop_1, ep_1, ext_occ_id,
+                    orders_occ, orders_rev, queue_occ} <= restored_targets, (label, restored_targets)
+            retired_flags = dict(db.execute(
+                "SELECT i.public_id, p.retired FROM playlist p JOIN identity i ON i.rid=p.playlist_rid"
+            ).fetchall())
+            assert retired_flags[playlist_id] == 1 and retired_flags[orders_id] == 1 and retired_flags[queue_id] == 1
+            full_header_blob = db.execute(
+                "SELECT p.header FROM playlist p JOIN identity i ON i.rid=p.playlist_rid WHERE i.public_id=?",
+                (playlist_id,),
+            ).fetchone()[0]
+            assert b"https://example.invalid/source-a" in full_header_blob, (label, full_header_blob)
+            restored_full_occs = db.execute(
+                "SELECT oi.public_id, o.current, o.place, o.body FROM occurrence o "
+                "JOIN identity oi ON oi.rid=o.occurrence_rid "
+                "JOIN identity pi ON pi.rid=o.playlist_rid WHERE pi.public_id=? ORDER BY oi.public_id",
+                (playlist_id,),
+            ).fetchall()
+            if expect_exact_places:
+                assert restored_full_occs == orig_full_occs, (label, restored_full_occs)
+            else:
+                assert {row[0] for row in restored_full_occs} == {occ_active, occ_former}, (label, restored_full_occs)
+            restored_occurrences = {
+                oid for (oid,) in db.execute(
+                    "SELECT oi.public_id FROM occurrence o JOIN identity oi ON oi.rid=o.occurrence_rid"
+                )
+            }
+            assert {occ_active, occ_former, orders_occ, queue_occ} <= restored_occurrences, (label, restored_occurrences)
+            restored_full_history = db.execute(
+                "SELECT h.seq, h.kind, h.record_id, h.body FROM playlist_history h "
+                "JOIN identity i ON i.rid=h.playlist_rid WHERE i.public_id=? ORDER BY h.seq",
+                (playlist_id,),
+            ).fetchall()
+            assert restored_full_history == orig_full_history, (label, restored_full_history)
+            restored_orders_revs = {
+                rid for (rid,) in db.execute(
+                    "SELECT h.record_id FROM playlist_history h JOIN identity i ON i.rid=h.playlist_rid WHERE i.public_id=?",
+                    (orders_id,),
+                )
+            }
+            assert orders_rev in restored_orders_revs, (label, restored_orders_revs)
+
     restored_root = root / "retired-ext-restored"
     reopened = restore_pair(app, after_roll, restored_root, "restore-retired-exts")
     restored_gen = reopened["installed"]["installation"]
     restored_core = restored_root / "data" / "generations" / restored_gen / "core.sqlite"
-    with closing(sqlite3.connect(f"{restored_core.as_uri()}?mode=ro", uri=True)) as db:
-        restored_exts = {kind for (kind,) in db.execute("SELECT kind FROM ext")}
-        assert expected_kinds <= restored_exts, (expected_kinds, restored_exts)
-        retired_flags = dict(db.execute(
-            "SELECT i.public_id, p.retired FROM playlist p JOIN identity i ON i.rid=p.playlist_rid"
-        ).fetchall())
-        assert retired_flags[playlist_id] == 1 and retired_flags[orders_id] == 1 and retired_flags[queue_id] == 1
-        restored_occurrences = {
-            oid for (oid,) in db.execute(
-                "SELECT oi.public_id FROM occurrence o JOIN identity oi ON oi.rid=o.occurrence_rid"
-            )
-        }
-        assert {occ_active, occ_former, orders_occ, queue_occ} <= restored_occurrences, restored_occurrences
-        restored_orders_revs = {
-            rid for (rid,) in db.execute(
-                "SELECT h.record_id FROM playlist_history h JOIN identity i ON i.rid=h.playlist_rid WHERE i.public_id=?",
-                (orders_id,),
-            )
-        }
-        assert orders_rev in restored_orders_revs, restored_orders_revs
+    assert_restored_retired(restored_core, "first-restore")
+
+    # Fresh backup from the restored store preserves every retired target body
+    # and survives a second restore cleanly.
     rebackup = root / "retired-ext-rebackup"
     rebackup.mkdir(mode=0o700)
     rebackup_env = dict(os.environ, MUZAITEN_STATE_ROOT=str(restored_root), MUZAITEN_STORE_GENERATION=restored_gen)
     recheckpoint = json.loads(run(ctl, "checkpoint", "advance", rebackup, env=rebackup_env))
     assert recheckpoint["published"] and len(recheckpoint["segments"]) == 1
-    print("Verified retired playlist and queue section extensions across advance, rollover, standalone export, restore and negative controls")
+    rebackup_seg = rebackup / "_".join(lineage(recheckpoint)) / (point(recheckpoint)["generation"] + ".mlb")
+    rebackup_rows = [json.loads(line) for line in run(codec, "dump", rebackup_seg, "--profile", "muzaiten").splitlines()]
+    check_archived_bundle(rebackup_rows, "rebackup")
+
+    restored_root_2 = root / "retired-ext-restored-second"
+    rebackup_tip = point(recheckpoint)
+    reopened_2 = json.loads(run(
+        ctl, "checkpoint", "restore", rebackup, *lineage(recheckpoint),
+        rebackup_tip["generation"], rebackup_tip["sha256"],
+        restored_root_2, "restore-retired-exts-second", "--own-library", env=rebackup_env,
+    ))
+    restored_core_2 = restored_root_2 / "data" / "generations" / reopened_2["installed"]["installation"] / "core.sqlite"
+    assert_restored_retired(restored_core_2, "second-restore")
+
+    # Legacy checkpoint chains where only retired occurrences were archived
+    # recover missing playlist_history controls and section sources from the
+    # active ancestor on restore and carry them through fresh re-backup + restore.
+    legacy_env = dict(os.environ, MUZAITEN_STATE_ROOT=str(legacy_profile), MUZAITEN_STORE_GENERATION=app.generation)
+    assert json.loads(run(ctl, "--json", "import", retire_mlb, "--base", full_mlb, env=legacy_env))["playlists"] == 1
+    run(caller, legacy_profile, app.generation, "retire-playlist", orders_id)
+    run(caller, legacy_profile, app.generation, "retire-queue", queue_id)
+    legacy_core = legacy_profile / "data" / "generations" / app.generation / "core.sqlite"
+    with closing(sqlite3.connect(legacy_core)) as db:
+        with db:
+            db.execute(
+                "DELETE FROM playlist_history WHERE playlist_rid=(SELECT rid FROM identity WHERE public_id=?)",
+                (playlist_id,),
+            )
+            db.execute(
+                "UPDATE occurrence SET current=0, place=NULL WHERE playlist_rid=(SELECT rid FROM identity WHERE public_id=?)",
+                (playlist_id,),
+            )
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    legacy_second = json.loads(run(ctl, "checkpoint", "advance", legacy_folder, env=legacy_env))
+    assert legacy_second["published"] and len(legacy_second["segments"]) == 2
+    legacy_ns = legacy_folder / "_".join(lineage(legacy_second))
+    legacy_seg_paths = [legacy_ns / (seg["generation"] + ".mlb") for seg in legacy_second["segments"]]
+    legacy_seg2_rows = [
+        json.loads(line) for line in run(
+            codec, "dump", legacy_seg_paths[1], "--base", legacy_seg_paths[0], "--profile", "muzaiten"
+        ).splitlines()
+    ]
+    legacy_archived_kinds = [
+        r["value"]["record"] for r in records(legacy_seg2_rows, "ext")
+        if r["kind"] == "org.muzaiten.recovery-retired-section-row/1" and r.get("about") == [playlist_id]
+    ]
+    assert legacy_archived_kinds == ["former", "former"], legacy_archived_kinds
+
+    legacy_restored_1 = root / "legacy-retired-restored-1"
+    legacy_tip = point(legacy_second)
+    legacy_out_1 = json.loads(run(
+        ctl, "checkpoint", "restore", legacy_folder, *lineage(legacy_second),
+        legacy_tip["generation"], legacy_tip["sha256"],
+        legacy_restored_1, "restore-legacy-1", "--own-library", env=legacy_env,
+    ))
+    legacy_gen_1 = legacy_out_1["installed"]["installation"]
+    assert_restored_retired(
+        legacy_restored_1 / "data" / "generations" / legacy_gen_1 / "core.sqlite",
+        "legacy-first-restore",
+        expect_exact_places=False,
+    )
+    legacy_rebackup = root / "legacy-retired-rebackup"
+    legacy_rebackup.mkdir(mode=0o700)
+    legacy_re_env = dict(os.environ, MUZAITEN_STATE_ROOT=str(legacy_restored_1), MUZAITEN_STORE_GENERATION=legacy_gen_1)
+    legacy_reckpt = json.loads(run(ctl, "checkpoint", "advance", legacy_rebackup, env=legacy_re_env))
+    legacy_restored_2 = root / "legacy-retired-restored-2"
+    legacy_re_tip = point(legacy_reckpt)
+    legacy_out_2 = json.loads(run(
+        ctl, "checkpoint", "restore", legacy_rebackup, *lineage(legacy_reckpt),
+        legacy_re_tip["generation"], legacy_re_tip["sha256"],
+        legacy_restored_2, "restore-legacy-2", "--own-library", env=legacy_re_env,
+    ))
+    assert_restored_retired(
+        legacy_restored_2 / "data" / "generations" / legacy_out_2["installed"]["installation"] / "core.sqlite",
+        "legacy-second-restore",
+        expect_exact_places=False,
+    )
+    print("Verified retired playlist and queue section extensions across advance, rollover, standalone export, restore, re-backup, second restore, legacy ancestor recovery and negative controls")
 
 
 with TemporaryDirectory(prefix="checkpoint-") as temporary:
