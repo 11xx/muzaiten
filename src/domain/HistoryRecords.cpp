@@ -232,7 +232,7 @@ void Admission::add(const HistoryRecord &record)
 {
     checkCancelled(cancelled);
     budget.step();
-    auto value = decodeRecord(record.body, CatalogueBatch::maxBytes);
+    auto value = decodeRecord(record.body, historyRecordDecodeBudget);
     checkRecordShape(record.kind, value, batch.carrier, batch.profile);
     checkSemanticRecord(record.kind, value);
     requireOwner(value, record.kind);
@@ -243,7 +243,7 @@ void Admission::add(const HistoryRecord &record)
     if (existing.next()) {
         const auto raw = existing.bytes(0);
         if (std::ranges::equal(raw, record.body)) return;
-        auto joined = decodeRecord(raw, CatalogueBatch::maxBytes);
+        auto joined = decodeRecord(raw, historyRecordDecodeBudget);
         joinImmutableRecord(record.kind, joined, value);
         auto encoded = encodeRecord(joined);
         if (std::ranges::equal(raw, encoded)) return;
@@ -407,7 +407,7 @@ HistoryCommit admitHistory(const Database &sql, const HistoryBatch &batch, const
         for (const auto &record : batch.records) {
             if (record.kind != Listen) continue;
             checkCancelled(cancelled);
-            const auto body = decodeRecord(record.body);
+            const auto body = decodeRecord(record.body, historyRecordDecodeBudget);
             write(sql, R"(INSERT INTO history_timeline
                 SELECT l.rid,l.utc_order,l.public_id,0 FROM history_identity i
                 JOIN history_listen l ON l.rid=i.rid WHERE i.public_id=?1

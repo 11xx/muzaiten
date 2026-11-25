@@ -1,3 +1,4 @@
+#include "DomainStoreFixture.h"
 #include "ProcessCoordinator.h"
 
 #include "domain/Checkpoint.h"
@@ -235,6 +236,76 @@ int run(int argc, char **argv)
     if (cmd == "init") {
         require(argc == 4, "Usage: init <profile> <generation>");
         auto owner = openPair(argv[2], argv[3], DomainOpen::InitializePair);
+        printJson(QJsonObject{{"ok", true}});
+        return 0;
+    }
+
+    if (cmd == "seed-v8-edited-excluded") {
+        require(argc == 4, "Usage: seed-v8-edited-excluded <profile> <generation>");
+        auto owner = openPair(argv[2], argv[3], DomainOpen::InitializePair);
+        edit(*owner, "grant-actor", SetOriginTrust{actorOrigin, UserTrust::Grant});
+        const auto listenerId = TypeId::mint("listener").format();
+        const auto historyId = TypeId::mint("history").format();
+        const auto listen1 = TypeId::mint("listen").format();
+        const auto listen2 = TypeId::mint("listen").format();
+        const auto editId = TypeId::mint("edit").format();
+        auto lineage = object();
+        setMember(lineage, "id", stringValue(historyId));
+        setMember(lineage, "listener", stringValue(listenerId));
+        setMember(lineage, "kind", stringValue("native"));
+        const auto makeExtListen = [&](std::string_view id, std::uint64_t utc) {
+            auto at = object();
+            setMember(at, "utc", number(utc));
+            setMember(at, "precision", stringValue("millisecond"));
+            setMember(at, "anchor", stringValue("start"));
+            auto row = object();
+            setMember(row, "id", stringValue(id));
+            setMember(row, "at", std::move(at));
+            setMember(row, "history", stringValue(historyId));
+            setMember(row, "origin", stringValue(actorOrigin));
+            setMember(row, "recording", stringValue(recordingA));
+            setMember(row, "witness", stringValue("native-player"));
+            return encodeRecord(row);
+        };
+        auto excl = object();
+        setMember(excl, "id", stringValue(TypeId::mint("annotation").format()));
+        setMember(excl, "listener", stringValue(listenerId));
+        setMember(excl, "subject", stringValue(listen1));
+        setMember(excl, "kind", stringValue("excluded/1"));
+        setMember(excl, "state", stringValue("set"));
+        setMember(excl, "value", object());
+        setMember(excl, "origin", stringValue(actorOrigin));
+        setMember(excl, "edit", stringValue(editId));
+        setMember(excl, "supersedes", Value{Value::Array{}});
+        setMember(excl, "at", number(200));
+        AdmitCatalogue corr;
+        corr.records.push_back(recordingItem(recordingA, "Edited exclusion recording"));
+        const auto cross = submit<CrossStoreOutcome>(*owner, CrossStoreCommand{"seed-edited-excluded", {
+            .catalogue = std::move(corr), .requiredRecording = recordingA,
+            .history = {
+                {History, encodeRecord(lineage)},
+                {Listen, makeExtListen(listen1, 200)},
+                {Listen, makeExtListen(listen2, 201)},
+                {Annotation, encodeRecord(excl)},
+            }}});
+        require(cross.historyChanged && !cross.quarantine, "Failed to seed edited excluded/1 listen");
+        printJson(QJsonObject{{"ok", true}, {"listen", QString::fromStdString(listen1)}});
+        return 0;
+    }
+
+    if (cmd == "open-history-writer") {
+        require(argc == 4, "Usage: open-history-writer <profile> <generation>");
+        qputenv("MUZAITEN_STATE_ROOT", argv[2]);
+        const auto path = take(HistoryPath::checked(AppPaths::resolveProfile(), take(GenerationId::parse(argv[3]))));
+        auto store = take(DomainStoreFixture::open(path, HistoryOpen::WriteExisting));
+        (void)take(store.installation());
+        printJson(QJsonObject{{"ok", true}});
+        return 0;
+    }
+
+    if (cmd == "refresh-pair") {
+        require(argc == 4, "Usage: refresh-pair <profile> <generation>");
+        auto owner = openPair(argv[2], argv[3], DomainOpen::ExistingPair);
         printJson(QJsonObject{{"ok", true}});
         return 0;
     }

@@ -716,6 +716,76 @@ def test_survivor_suite(root: Path):
     rep_v8 = run_json("inspect", hist_v8_dir / "history.sqlite", standalone_ckpt, *lineage_args(cut_standalone))
     assert rep_v8["relation"] == "at_cut" and rep_v8["survivor"]["schema_version"] == 8 and rep_v8["changes"] == [], rep_v8
 
+    # 5c. History v8 -> v9 migration queuing dirty listens reports counts_dirty=true
+    # before paired refresh (both via cut.dirty=1 and via non-empty history_count_dirty
+    # when cut.dirty=0), and returns to counts_dirty=false after paired refresh.
+    mig_prof = root / "hist-v9-mig-profile"
+    mig_gen = run("mint").strip()
+    run_json("seed-v8-edited-excluded", mig_prof, mig_gen)
+    mig_ckpt = root / "hist-v9-mig-ckpt"
+    mig_ckpt.mkdir(mode=0o700)
+    mig_cut = run_json("checkpoint", mig_prof, mig_gen, mig_ckpt, "advance")
+    con = sqlite3.connect(gen_dir(mig_prof, mig_gen) / "history.sqlite")
+    try:
+        con.execute("DROP TABLE history_count_edit_origin")
+        con.execute("CREATE INDEX history_count_subject ON history_assertion_key(kind,second,third,first)")
+        con.execute("PRAGMA user_version = 8")
+        con.commit()
+        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        con.close()
+    run_json("open-history-writer", mig_prof, mig_gen)
+
+    mig_dirty_dir = root / "hist-v9-mig-dirty"
+    shutil.copytree(gen_dir(mig_prof, mig_gen), mig_dirty_dir)
+    remove_peer(mig_dirty_dir, "core")
+    con = sqlite3.connect(mig_dirty_dir / "history.sqlite")
+    try:
+        assert con.execute("PRAGMA user_version").fetchone() == (9,)
+        assert con.execute("SELECT dirty FROM history_count_cut WHERE singleton=1").fetchone() == (1,)
+        assert con.execute("SELECT count(*) FROM history_count_dirty").fetchone()[0] > 0
+    finally:
+        con.close()
+    rep_mig_dirty = run_json("inspect", mig_dirty_dir / "history.sqlite", mig_ckpt, *lineage_args(mig_cut))
+    assert rep_mig_dirty["survivor"]["schema_version"] == 9, rep_mig_dirty
+    assert rep_mig_dirty["pair"]["counts_dirty"] is True, rep_mig_dirty
+    assert "derived_counts_not_current" in {u["kind"] for u in rep_mig_dirty["uncertainties"]}, rep_mig_dirty
+    if ctl is not None:
+        cli_mig_dirty = run_ctl_json(
+            "checkpoint", "survivor", mig_ckpt, *lineage_args(mig_cut),
+            mig_dirty_dir / "history.sqlite", env=no_profile_env(),
+        )
+        assert cli_mig_dirty == rep_mig_dirty
+
+    # Targeted dirty queue with history_count_cut.dirty=0 must still report counts_dirty=true.
+    mig_queue_dir = root / "hist-v9-mig-queue-only"
+    shutil.copytree(mig_dirty_dir, mig_queue_dir)
+    con = sqlite3.connect(mig_queue_dir / "history.sqlite")
+    try:
+        con.execute("UPDATE history_count_cut SET dirty = 0 WHERE singleton = 1")
+        con.commit()
+        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        con.close()
+    rep_mig_queue = run_json("inspect", mig_queue_dir / "history.sqlite", mig_ckpt, *lineage_args(mig_cut))
+    assert rep_mig_queue["pair"]["counts_dirty"] is True, rep_mig_queue
+    assert "derived_counts_not_current" in {u["kind"] for u in rep_mig_queue["uncertainties"]}, rep_mig_queue
+
+    # Paired reopen refreshes counts and clears both dirty markers.
+    run_json("refresh-pair", mig_prof, mig_gen)
+    mig_clean_dir = root / "hist-v9-mig-clean"
+    shutil.copytree(gen_dir(mig_prof, mig_gen), mig_clean_dir)
+    remove_peer(mig_clean_dir, "core")
+    rep_mig_clean = run_json("inspect", mig_clean_dir / "history.sqlite", mig_ckpt, *lineage_args(mig_cut))
+    assert rep_mig_clean["pair"]["counts_dirty"] is False, rep_mig_clean
+    assert "derived_counts_not_current" not in {u["kind"] for u in rep_mig_clean["uncertainties"]}, rep_mig_clean
+    if ctl is not None:
+        cli_mig_clean = run_ctl_json(
+            "checkpoint", "survivor", mig_ckpt, *lineage_args(mig_cut),
+            mig_clean_dir / "history.sqlite", env=no_profile_env(),
+        )
+        assert cli_mig_clean == rep_mig_clean
+
     # 6. Retained uncheckpointed WAL after writer SIGKILL (no -shm, read-only source),
     # including WAL-only same-ID disclosures, uncommitted WAL tail, lost-WAL divergence, and hot rollback journal!
     cut1_pair = root / "cut1-pair"

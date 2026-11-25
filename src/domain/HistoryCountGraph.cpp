@@ -82,7 +82,7 @@ std::vector<HistoryCountGraph::Revision> HistoryCountGraph::revisions(RowId key)
     Query rows(db, R"(SELECT v.rid,r.body FROM history_revision v JOIN history_record r USING(rid) WHERE v.k=?1)", key);
     while (rows.next()) {
         checkCancelled(cancelled);
-        const auto body = decodeRecord(rows.bytes(1), CatalogueBatch::maxRecordBytes * 4);
+        const auto body = decodeRecord(rows.bytes(1), historyRecordDecodeBudget);
         const auto origin = textMember(body, "origin");
         if (!trusted(origin)) continue;
         const auto edit = textMember(body, "edit");
@@ -236,7 +236,7 @@ RecordingBinding HistoryCountGraph::entry(const Play &held, ListenBinding *detai
         detail->reason = negative ? BindingReason::WitnessRejected : BindingReason::NoClaim;
         if (!negative) {
             const auto body = findHistory(db, held.id);
-            if (body && marked(member(decodeRecord(body->body, CatalogueBatch::maxRecordBytes * 4), "recording")))
+            if (body && marked(member(decodeRecord(body->body, historyRecordDecodeBudget), "recording")))
                 detail->reason = BindingReason::WitnessWithheld;
         }
     }
@@ -283,7 +283,7 @@ unsigned HistoryCountGraph::qualification(const Play &held, std::string_view pol
         WHERE e.subject_rid=?1 AND e.kind='qualified/1')", held.rid);
     while (rows.next()) {
         checkCancelled(cancelled);
-        const auto body = decodeRecord(rows.bytes(0), CatalogueBatch::maxRecordBytes * 4);
+        const auto body = decodeRecord(rows.bytes(0), historyRecordDecodeBudget);
         const auto *value = member(body, "value");
         const auto *answer = get<bool>(member(value, "qualified"));
         if (answer && text(member(value, "policy")) == policy && trusted(textMember(body, "origin")))
@@ -302,7 +302,7 @@ bool HistoryCountGraph::coherent(std::string_view edit)
     const auto inspect = [&](Query &rows) {
         while (valid && rows.next()) {
             checkCancelled(cancelled);
-            const auto body = decodeRecord(rows.bytes(0), CatalogueBatch::maxRecordBytes * 4);
+            const auto body = decodeRecord(rows.bytes(0), historyRecordDecodeBudget);
             const auto origin = textMember(body, "origin");
             if (textMember(body, "edit") != edit || !trusted(origin)) continue;
             const auto kind = textMember(body, "kind");

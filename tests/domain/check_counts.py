@@ -522,7 +522,44 @@ def history_edit_trust_invalidation(make_pair, root):
     assert after == upgraded.view(recording=R, trust=with_listen_stranger), after
     assert after["buckets"]["counted"] == 1 and after["buckets"]["exclusion_conflict"] == 2
     upgraded.verify()
-    print("History-only co-edited trust invalidation, crash recovery and v4 schema upgrade verified")
+
+    # Upgrading a v8 History store containing a valid large edited annotation
+    # (>4 MiB decoded value tree, <=32 MiB admission budget) succeeds cleanly
+    # for both unrelated and co-edited annotations without RESOURCE-REFUSED.
+    large_v8 = seed_pair(root / "upgrade-v8-large")
+    large_edit = identity("edit", 99)
+    large_samples = [0] * 140000
+    large_v8.observe("seed-large", core=[row("recording")], history=[
+        listen(1, recording=R),
+        annotation(20, A3, kind="org.example.samples/1", value={"samples": large_samples},
+                   at=100, origin=STRANGER, edit=large_edit),
+        annotation(21, A3, kind="org.example.coedited-samples/1", value={"samples": large_samples},
+                   at=100, origin=STRANGER, edit=edit_listen),
+    ])
+    with closing(sqlite3.connect(large_v8.history)) as db:
+        body_len = db.execute(
+            "SELECT length(r.body) FROM history_identity i JOIN history_record r USING(rid) WHERE i.public_id=?",
+            (identity("annotation", 20),),
+        ).fetchone()[0]
+        assert body_len > 140000, body_len
+        with db:
+            db.execute("DROP TABLE history_count_edit_origin")
+            db.execute("CREATE INDEX history_count_subject ON history_assertion_key(kind,second,third,first)")
+            db.execute("PRAGMA user_version=8")
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    for target in (R, other_recording):
+        assert large_v8.view(recording=target) == large_v8.view(recording=target, trust=SELECTED)
+    with closing(sqlite3.connect(large_v8.history)) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (9,)
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='history_count_subject'").fetchone()
+        origins = set(db.execute("SELECT origin, edit FROM history_count_edit_origin").fetchall())
+        assert (STRANGER, large_edit) in origins and (STRANGER, edit_listen) in origins, origins
+    large_v8.call("trust", "grant-large-stranger", STRANGER, "grant")
+    large_after = large_v8.view(recording=R)
+    assert large_after == large_v8.view(recording=R, trust=with_listen_stranger), large_after
+    assert large_after["buckets"]["counted"] == 1 and large_after["buckets"]["exclusion_conflict"] == 2
+    large_v8.verify()
+    print("History-only co-edited trust invalidation, crash recovery, v4 and large-annotation v8 upgrades verified")
 
 
 def schema2(pair):

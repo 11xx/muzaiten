@@ -1224,7 +1224,8 @@ void inspectHistoryPairAndInFlight(const Database &db, int version, std::uint64_
         if (cut.next()) {
             const auto appliedSeq = static_cast<RowId>(pair.applied.value_or(0));
             if (cut.integer(2) != 0 || cut.integer(0) != appliedSeq
-                || static_cast<std::uint64_t>(std::max<RowId>(0, cut.integer(1))) != frontier)
+                || static_cast<std::uint64_t>(std::max<RowId>(0, cut.integer(1))) != frontier
+                || pragma(db, "SELECT EXISTS(SELECT 1 FROM history_count_dirty)") != 0)
                 pair.countsDirty = true;
         }
     }

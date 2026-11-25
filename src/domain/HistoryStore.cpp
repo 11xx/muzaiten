@@ -95,7 +95,7 @@ void installPairSchema(const Database &sql)
     Query records(sql, "SELECT kind,body FROM history_record");
     while (records.next())
         indexHistoryProvenance(sql, recordKind(records.text(0)),
-            decodeRecord(records.bytes(1), CatalogueBatch::maxBytes));
+            decodeRecord(records.bytes(1), historyRecordDecodeBudget));
     sql.exec(("PRAGMA user_version=" + std::to_string(pairedHistorySchemaVersion)).c_str());
 }
 
@@ -109,7 +109,7 @@ void installCountSchema(const Database &sql)
     Query annotations(sql, R"(SELECT r.rid,r.body FROM history_assertion_key k
         JOIN history_revision v USING(k) JOIN history_record r USING(rid) WHERE k.kind='annotation')");
     while (annotations.next()) {
-        const auto body = decodeRecord(annotations.bytes(1), CatalogueBatch::maxRecordBytes * 4);
+        const auto body = decodeRecord(annotations.bytes(1), historyRecordDecodeBudget);
         const auto edit = textMember(body, "edit");
         if (!edit.empty()) write(sql, "INSERT INTO history_count_edit VALUES(?1,?2)", edit, annotations.integer(0));
     }
@@ -159,13 +159,15 @@ void upgradeCountEditOrigin(const Database &sql)
     sql.exec(historyCountEditOriginSchema);
     Query edits(sql, "SELECT e.edit,r.body FROM history_count_edit e JOIN history_record r USING(rid)");
     while (edits.next()) {
-        const auto body = decodeRecord(edits.bytes(1), CatalogueBatch::maxRecordBytes * 4);
+        const auto body = decodeRecord(edits.bytes(1), historyRecordDecodeBudget);
         if (const auto origin = textMember(body, "origin"); !origin.empty())
             write(sql, "INSERT OR IGNORE INTO history_count_edit_origin VALUES(?1,?2)", origin, edits.text(0));
     }
     sql.exec(R"(INSERT OR IGNORE INTO history_count_dirty
         SELECT k.second FROM history_count_edit e JOIN history_revision v USING(rid)
         JOIN history_assertion_key k USING(k) WHERE k.kind='annotation' AND k.third='excluded/1')");
+    if (sqlite3_changes(sql.get()) > 0)
+        sql.exec("UPDATE history_count_cut SET dirty=1 WHERE singleton=1");
     sql.exec(("PRAGMA user_version=" + std::to_string(historySchemaVersion)).c_str());
 }
 
