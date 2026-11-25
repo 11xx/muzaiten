@@ -1408,6 +1408,32 @@ def retired_section_lineage_and_archive_integrity(root):
             prefix = bytes([0x99]) + struct.pack(">H", n)
         return prefix + b"".join(items_bytes)
 
+    def encode_cbor_val(v) -> bytes:
+        if v is None:
+            return b"\xf6"
+        if isinstance(v, bool):
+            return b"\xf5" if v else b"\xf4"
+        if isinstance(v, int):
+            return encode_cbor_int(v)
+        if isinstance(v, bytes):
+            return encode_cbor_bytes(v)
+        if isinstance(v, str):
+            return encode_cbor_text(v)
+        if isinstance(v, list):
+            return encode_cbor_array([encode_cbor_val(item) for item in v])
+        if isinstance(v, dict):
+            encoded_pairs = [(encode_cbor_val(k), encode_cbor_val(val)) for k, val in v.items()]
+            encoded_pairs.sort(key=lambda pair: (len(pair[0]), pair[0]))
+            n = len(encoded_pairs)
+            if n < 24:
+                prefix = bytes([0xa0 | n])
+            elif n < 256:
+                prefix = bytes([0xb8, n])
+            else:
+                prefix = bytes([0xb9]) + struct.pack(">H", n)
+            return prefix + b"".join(k + val for k, val in encoded_pairs)
+        raise TypeError(f"Unsupported CBOR value: {type(v)!r}")
+
     def archive_snapshot_digest(entries):
         def sort_key(item):
             rec, seq, raw_body = item
@@ -1457,6 +1483,31 @@ def retired_section_lineage_and_archive_integrity(root):
             env=no_prof, status=status, contains=contains,
         )
         return json.loads(out) if status == 0 and out else None
+
+    def inspect_lone_history(app, summary, label, *, status=0, contains=None):
+        surv_dir = base_dir / f"surv-hist-{label}"
+        shutil.copytree(app.profile / "data" / "generations" / app.generation, surv_dir)
+        for suffix in ("", "-wal", "-shm", "-journal", ".accepted", ".lock"):
+            peer = surv_dir / f"core.sqlite{suffix}"
+            if peer.exists() or peer.is_symlink():
+                peer.unlink()
+        tip = point(summary)
+        no_prof = dict(os.environ, MUZAITEN_STATE_ROOT=str(base_dir / "absent-profile"),
+                       MUZAITEN_STORE_GENERATION="unavailable")
+        out = run(
+            ctl, "--json", "checkpoint", "survivor", app.folder, *lineage(summary),
+            tip["generation"], tip["sha256"], surv_dir / "history.sqlite",
+            env=no_prof, status=status, contains=contains,
+        )
+        return json.loads(out) if status == 0 and out else None
+
+    def make_mzt(tag, header, contents=()):
+        path = base_dir / f"{tag}.mzt"
+        rows = [{"header": header}, *contents]
+        raw = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows).encode()
+        digest = run(caller, path, "unused", "encode-mzt", input_bytes=raw).strip()
+        run(codec, path, "--profile", "muzaiten")
+        return path, digest, None
 
     def retired_sec(base=rev_2, rev=rev_2, **extra):
         return dict(kind="playlist", playlist=playlist_id, revision=rev, base_revision=base,
@@ -3264,6 +3315,400 @@ def retired_section_lineage_and_archive_integrity(root):
             )
         db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     p38_cap_app.write(status=1, contains="out of sequence")
+
+    # 39. Compacting a verified two-segment pre-manifest legacy chain retiring a
+    # full-history playlist (both rowless and partial missing former 11) emits
+    # the complete archive reconstructed from the active ancestor so the
+    # compacted root verifies, inspects at_cut, and restores identically twice.
+    f39_full = make_mlb("f39-full", 390, active_section, full_controls, shared=shared_rec)
+    f39_ret = make_mlb("f39-ret", 391, retired_sec(), parents=[f39_full])
+    for mode in ("rowless", "partial-no-former"):
+        c39_app = new_app(f"f39-{mode}")
+        assert imp(c39_app, f39_full)["playlists"] == 1
+        c39_seg1 = c39_app.write()
+        assert c39_seg1["published"] and len(c39_seg1["segments"]) == 1
+        assert imp(c39_app, f39_full, f39_ret)["playlists"] == 1
+        c39_seg2 = c39_app.write()
+        assert c39_seg2["published"] and len(c39_seg2["segments"]) == 2
+
+        def strip_legacy_tip(rows, drop_all=(mode == "rowless")):
+            out = []
+            for row in rows:
+                ext = row.get("ext")
+                if ext and ext["kind"] == "org.muzaiten.recovery-section-archive/1":
+                    continue
+                if ext and ext["kind"] == "org.muzaiten.recovery-retired-section-row/1":
+                    if drop_all or ext["value"].get("record") == "former":
+                        continue
+                    row = deepcopy(row)
+                    row["ext"]["value"].pop("snapshot", None)
+                out.append(row)
+            return out
+
+        c39_legacy = rewrite_tip(c39_app, c39_seg2, strip_legacy_tip)
+        c39_compacted = c39_app.write("compact")
+        assert c39_compacted["published"] and len(c39_compacted["segments"]) == 1, (mode, c39_compacted)
+        assert c39_app.verify(c39_compacted)["segments"] == c39_compacted["segments"]
+        c39_surv = inspect_lone_core(c39_app, c39_compacted, f"f39-{mode}")
+        assert c39_surv["relation"] == "at_cut" and c39_surv["changes"] == [], (mode, c39_surv)
+        for tag, st in zip(("r1", "r2"), restore_twice(c39_app, f"f39-{mode}", summary=c39_compacted)):
+            assert_resolved_full_controls(
+                st, f"f39-{mode}-{tag}",
+                expected_places=[occ_active, occ_former],
+                expected_sources=[src_a],
+                expected_occ_sources={occ_active: src_a, occ_former: src_a},
+            )
+
+    # 40. Batched import refuses conflicting playlist-to-queue document kind
+    # changes on the same playlist ID (matching staged import), and mismatched
+    # proposal or persisted section header kinds are refused at capture,
+    # own restore, lone-Core inspection, and lone-History inspection.
+    f40_pl_base = make_mlb(
+        "f40-pl-base", 400,
+        dict(thin_sec, revision=rev_1),
+        full_controls[:1], shared=shared_rec,
+    )
+    f40_q_stale = make_mlb(
+        "f40-q-stale", 401,
+        {"kind": "queue", "playlist": playlist_id, "revision": rev_77,
+         "base_revision": rev_99, "name": "Conflicting queue", "sources": [src_a]},
+        [listen_next_occ], parents=[f40_pl_base],
+    )
+    f40_staged_app = new_app("f40-staged")
+    assert imp(f40_staged_app, f40_pl_base)["playlists"] == 1
+    f40_staged_err = imp(f40_staged_app, f40_pl_base, f40_q_stale, status=1)
+    assert f40_staged_err["code"] == "wrong-owner" and "another document kind" in f40_staged_err["error"], f40_staged_err
+    f40_batched_app = new_app("f40-batched")
+    f40_batched_err = imp(f40_batched_app, f40_pl_base, f40_q_stale, status=1)
+    assert f40_batched_err["code"] == "wrong-owner" and "another document kind" in f40_batched_err["error"], f40_batched_err
+
+    f40_prop_app = new_app("f40-prop-kind")
+    assert imp(f40_prop_app, p38_other)["playlists"] == 1
+    assert imp(f40_prop_app, p38_competing)["proposals"] == 1
+    f40_ckpt = f40_prop_app.write()
+    assert f40_ckpt["published"] and len(f40_ckpt["segments"]) == 1
+
+    def flip_proposal_kind(rows):
+        changed = False
+        for row in rows:
+            ext = row.get("ext")
+            if (ext and ext["kind"] == "org.muzaiten.recovery-portable-order-proposal/1"
+                    and ext["value"].get("record") == "header"):
+                row["ext"]["value"]["body"]["kind"] = "queue"
+                changed = True
+        assert changed
+        return rows
+
+    f40_tampered = rewrite_tip(f40_prop_app, f40_ckpt, flip_proposal_kind)
+    f40_dest = base_dir / "f40-prop-kind-refused"
+    restore_pair(f40_prop_app, f40_tampered, f40_dest, "op-f40-prop", status=1, contains="proposal header")
+    assert not (f40_dest / "data" / "generations").exists()
+    inspect_lone_core(f40_prop_app, f40_tampered, "f40-prop-kind", status=1, contains="proposal header")
+    inspect_lone_history(f40_prop_app, f40_tampered, "f40-prop-kind", status=1, contains="proposal header")
+
+    f40_cap_app = new_app("f40-cap-prop-kind")
+    assert imp(f40_cap_app, p38_other)["playlists"] == 1
+    assert imp(f40_cap_app, p38_competing)["proposals"] == 1
+    with closing(sqlite3.connect(core_path(f40_cap_app))) as db:
+        with db:
+            p_rid, p_dig, raw_hdr = db.execute(
+                "SELECT playlist_rid, digest, header FROM ops_portable_proposal LIMIT 1"
+            ).fetchone()
+            hdr = decode_cbor(raw_hdr)
+            hdr["kind"] = "queue"
+            db.execute("UPDATE ops_portable_proposal SET header=? WHERE playlist_rid=? AND digest=?",
+                       (encode_cbor_val(hdr), p_rid, p_dig))
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    f40_cap_app.write(status=1, contains="proposal header")
+
+    f40_sec_app = new_app("f40-cap-sec-kind")
+    assert imp(f40_sec_app, p38_other)["playlists"] == 1
+    with closing(sqlite3.connect(core_path(f40_sec_app))) as db:
+        with db:
+            db.execute("UPDATE playlist SET kind='queue' WHERE playlist_rid=(SELECT rid FROM identity WHERE public_id=?)",
+                       (playlist_id,))
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    f40_sec_app.write(status=1, contains="disagrees with its header")
+
+    # 41. A native-valid private MLB carrying a named subjectless configuration
+    # (stored in ops_portable_inert) and a personal note targeting that ID plus
+    # a held occurrence succeeds across fresh capture, incremental advance,
+    # compaction, two restores, and lone-Core / lone-History survivor inspection,
+    # without promoting the configuration into active record/ext holdings.
+    f41_cfg_id = make_id("ext", 410)
+    f41_note_id = make_id("ext", 411)
+    f41_cfg_row = {"ext": {"id": f41_cfg_id, "kind": "org.example.f41-cfg/1",
+                           "class": "private", "value": {"mode": "strict"}}}
+    f41_note_row = {"ext": {"id": f41_note_id, "kind": "org.example.f41-note/1",
+                            "class": "personal", "about": [f41_cfg_id, occ_active],
+                            "value": "note-about-cfg"}}
+    f41_base = make_mlb("f41-base", 410, dict(thin_sec, revision=rev_1),
+                        full_controls[:1], shared=shared_rec)
+    f41_next = make_mlb("f41-next", 411, dict(thin_sec, revision=rev_2, base_revision=rev_1),
+                        full_controls[:1], parents=[f41_base],
+                        shared=[f41_cfg_row, f41_note_row])
+    f41_fresh_doc = make_mlb("f41-fresh", 412, thin_sec, full_controls[:1],
+                             shared=[rec_row, f41_cfg_row, f41_note_row])
+
+    def assert_inert_cfg_state(db_path, tag):
+        with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)) as db:
+            inert_exts = [
+                decode_cbor(b) for (b,) in db.execute(
+                    "SELECT body FROM ops_portable_inert WHERE kind='ext'"
+                )
+            ]
+            named_inert = [e for e in inert_exts if e.get("id")]
+            assert [e["id"] for e in named_inert] == [f41_cfg_id], (tag, named_inert)
+            assert named_inert[0]["kind"] == "org.example.f41-cfg/1" and named_inert[0]["value"] == {"mode": "strict"}, (tag, named_inert)
+            assert db.execute(
+                "SELECT count(*) FROM record r JOIN identity i ON i.rid=r.rid WHERE i.public_id=?",
+                (f41_cfg_id,),
+            ).fetchone()[0] == 0, (tag, "inert config must not be in record")
+            assert db.execute(
+                "SELECT count(*) FROM ext e JOIN identity i ON i.rid=e.rid WHERE i.public_id=?",
+                (f41_cfg_id,),
+            ).fetchone()[0] == 0, (tag, "inert config must not be in ext")
+            note_targets = {
+                t for (t,) in db.execute(
+                    "SELECT ti.public_id FROM ext_about a "
+                    "JOIN identity ei ON ei.rid=a.ext_rid "
+                    "JOIN identity ti ON ti.rid=a.target_rid WHERE ei.public_id=?",
+                    (f41_note_id,),
+                )
+            }
+            assert note_targets == {f41_cfg_id, occ_active}, (tag, note_targets)
+
+    # 41a. Fresh capture, verify, restore twice, survivor inspection.
+    f41_fresh_app = new_app("f41-fresh")
+    assert imp(f41_fresh_app, f41_fresh_doc)["playlists"] == 1
+    assert_inert_cfg_state(core_path(f41_fresh_app), "f41-fresh-live")
+    f41_fresh_ckpt = f41_fresh_app.write()
+    assert f41_fresh_ckpt["published"] and len(f41_fresh_ckpt["segments"]) == 1
+    assert f41_fresh_app.verify(f41_fresh_ckpt)["segments"] == f41_fresh_ckpt["segments"]
+    f41_fresh_dump = f41_fresh_app.dump(f41_fresh_ckpt)
+    assert any(
+        r["kind"] == "org.muzaiten.recovery-portable-inert-extension/1"
+        and r["value"]["body"].get("id") == f41_cfg_id
+        for r in records(f41_fresh_dump, "ext")
+    ), f41_fresh_dump
+    assert not any(r.get("id") == f41_cfg_id for r in records(f41_fresh_dump, "ext")), f41_fresh_dump
+    for surv_fn, lbl in ((inspect_lone_core, "f41-fresh-core"), (inspect_lone_history, "f41-fresh-hist")):
+        surv = surv_fn(f41_fresh_app, f41_fresh_ckpt, lbl)
+        assert surv["relation"] == "at_cut" and surv["changes"] == [], (lbl, surv)
+
+    f41_dest_1 = base_dir / "f41-fresh-r1"
+    f41_res_1 = restore_pair(f41_fresh_app, f41_fresh_ckpt, f41_dest_1, "op-f41-r1")
+    f41_gen_1 = f41_res_1["installed"]["installation"]
+    assert_inert_cfg_state(f41_dest_1 / "data" / "generations" / f41_gen_1 / "core.sqlite", "f41-fresh-r1")
+    f41_rebackup = base_dir / "f41-fresh-rebackup"
+    f41_rebackup.mkdir(mode=0o700)
+    f41_re_env = dict(os.environ, MUZAITEN_STATE_ROOT=str(f41_dest_1), MUZAITEN_STORE_GENERATION=f41_gen_1)
+    f41_re_ckpt = json.loads(run(ctl, "checkpoint", "advance", f41_rebackup, env=f41_re_env))
+    f41_dest_2 = base_dir / "f41-fresh-r2"
+    f41_re_tip = point(f41_re_ckpt)
+    f41_res_2 = json.loads(run(
+        ctl, "checkpoint", "restore", f41_rebackup, *lineage(f41_re_ckpt),
+        f41_re_tip["generation"], f41_re_tip["sha256"],
+        f41_dest_2, "op-f41-r2", "--own-library", env=f41_re_env,
+    ))
+    assert_inert_cfg_state(
+        f41_dest_2 / "data" / "generations" / f41_res_2["installed"]["installation"] / "core.sqlite",
+        "f41-fresh-r2",
+    )
+
+    # 41b. Incremental advance from an earlier good checkpoint and compaction.
+    f41_inc_app = new_app("f41-inc")
+    assert imp(f41_inc_app, f41_base)["playlists"] == 1
+    f41_seg1 = f41_inc_app.write()
+    assert f41_seg1["published"] and len(f41_seg1["segments"]) == 1
+    assert imp(f41_inc_app, f41_base, f41_next)["playlists"] == 1
+    assert_inert_cfg_state(core_path(f41_inc_app), "f41-inc-live")
+    f41_seg2 = f41_inc_app.write()
+    assert f41_seg2["published"] and len(f41_seg2["segments"]) == 2
+    assert f41_inc_app.verify(f41_seg2)["segments"] == f41_seg2["segments"]
+    f41_inc_surv = inspect_lone_core(f41_inc_app, f41_seg2, "f41-inc-seg2")
+    assert f41_inc_surv["relation"] == "at_cut" and f41_inc_surv["changes"] == [], f41_inc_surv
+    f41_inc_compact = f41_inc_app.write("compact")
+    assert f41_inc_compact["published"] and len(f41_inc_compact["segments"]) == 1
+    assert f41_inc_app.verify(f41_inc_compact)["segments"] == f41_inc_compact["segments"]
+    f41_inc_c_surv = inspect_lone_core(f41_inc_app, f41_inc_compact, "f41-inc-compact")
+    assert f41_inc_c_surv["relation"] == "at_cut" and f41_inc_c_surv["changes"] == [], f41_inc_c_surv
+    f41_inc_r1 = base_dir / "f41-inc-r1"
+    f41_inc_res = restore_pair(f41_inc_app, f41_inc_compact, f41_inc_r1, "op-f41-inc-r1")
+    assert_inert_cfg_state(
+        f41_inc_r1 / "data" / "generations" / f41_inc_res["installed"]["installation"] / "core.sqlite",
+        "f41-inc-compact-r1",
+    )
+
+    # 41c. Negative controls: stripping the inert extension envelope from the
+    # cut is refused at restore and survivor inspection; deleting the inert
+    # config in Core is refused at capture and reported divergent at inspection.
+    f41_intact_folder = base_dir / "f41-fresh-ckpt-intact"
+    shutil.copytree(f41_fresh_app.folder, f41_intact_folder, symlinks=True)
+    f41_stripped = rewrite_tip(
+        f41_fresh_app, f41_fresh_ckpt,
+        lambda rows: [
+            r for r in rows
+            if r.get("ext", {}).get("kind") != "org.muzaiten.recovery-portable-inert-extension/1"
+        ],
+    )
+    f41_neg_dest = base_dir / "f41-neg-refused"
+    restore_pair(f41_fresh_app, f41_stripped, f41_neg_dest, "op-f41-neg", status=1, contains="absent from the checkpoint")
+    assert not (f41_neg_dest / "data" / "generations").exists()
+    inspect_lone_core(f41_fresh_app, f41_stripped, "f41-neg-core", status=1, contains="absent from the checkpoint")
+    inspect_lone_history(f41_fresh_app, f41_stripped, "f41-neg-hist", status=1, contains="absent from the checkpoint")
+
+    with closing(sqlite3.connect(core_path(f41_fresh_app))) as db:
+        with db:
+            db.execute("DELETE FROM ops_portable_inert WHERE kind='ext'")
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    f41_fresh_app.folder = f41_intact_folder
+    f41_lost_surv = inspect_lone_core(f41_fresh_app, f41_fresh_ckpt, "f41-lost-inert")
+    assert f41_lost_surv["relation"] == "divergent", f41_lost_surv
+    assert any(
+        c["record_type"] == "inert-extension" and c["kind"] == "missing_from_survivor"
+        for c in f41_lost_surv["changes"]
+    ), f41_lost_surv["changes"]
+    f41_fresh_app.folder = base_dir / "f41-lost-cap-ckpt"
+    f41_fresh_app.folder.mkdir(mode=0o700)
+    f41_fresh_app.write(status=1, contains="absent from the checkpoint")
+
+    # 42. An unheld typed recording reference inside a competing proposal or a
+    # preserved historical section is refused at capture, own restore,
+    # lone-Core inspection, and lone-History inspection.
+    f42_missing_rec = make_id("recording", 991)
+    f42_prop_app = new_app("f42-prop-rec")
+    assert imp(f42_prop_app, p38_other)["playlists"] == 1
+    assert imp(f42_prop_app, p38_competing)["proposals"] == 1
+    f42_prop_ckpt = f42_prop_app.write()
+
+    def corrupt_prop_recording(rows):
+        changed = False
+        for row in rows:
+            ext = row.get("ext")
+            if (ext and ext["kind"] == "org.muzaiten.recovery-portable-order-proposal/1"
+                    and ext["value"].get("record") == "occurrence"):
+                row["ext"]["value"]["body"]["recording"] = f42_missing_rec
+                changed = True
+        assert changed
+        return rows
+
+    f42_prop_tampered = rewrite_tip(f42_prop_app, f42_prop_ckpt, corrupt_prop_recording)
+    f42_prop_dest = base_dir / "f42-prop-refused"
+    restore_pair(f42_prop_app, f42_prop_tampered, f42_prop_dest, "op-f42-prop", status=1, contains="MLB-CLOSURE")
+    assert not (f42_prop_dest / "data" / "generations").exists()
+    inspect_lone_core(f42_prop_app, f42_prop_tampered, "f42-prop-core", status=1, contains="MLB-CLOSURE")
+    inspect_lone_history(f42_prop_app, f42_prop_tampered, "f42-prop-hist", status=1, contains="MLB-CLOSURE")
+
+    with closing(sqlite3.connect(core_path(f42_prop_app))) as db:
+        with db:
+            p_rid, p_dig, p_seq, p_body = db.execute(
+                "SELECT playlist_rid, digest, seq, body FROM ops_portable_proposal_record WHERE kind='occurrence' LIMIT 1"
+            ).fetchone()
+            occ_obj = decode_cbor(p_body)
+            occ_obj["recording"] = f42_missing_rec
+            db.execute(
+                "UPDATE ops_portable_proposal_record SET body=? WHERE playlist_rid=? AND digest=? AND seq=?",
+                (encode_cbor_val(occ_obj), p_rid, p_dig, p_seq),
+            )
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    f42_prop_app.folder = base_dir / "f42-prop-cap-ckpt"
+    f42_prop_app.folder.mkdir(mode=0o700)
+    f42_prop_app.write(status=1, contains="MLB-CLOSURE")
+
+    f42_hist_app = new_app("f42-hist-rec")
+    assert imp(f42_hist_app, h29_full)["playlists"] == 1
+    assert imp(f42_hist_app, h29_full, h29_hl)["playlists"] == 1
+    f42_hist_ckpt = f42_hist_app.write()
+
+    def corrupt_hist_recording(rows):
+        changed = False
+        for row in rows:
+            ext = row.get("ext")
+            if (ext and ext["kind"] == "org.muzaiten.recovery-historical-section/1"
+                    and ext["value"].get("record") == "occurrence"):
+                row["ext"]["value"]["body"]["recording"] = f42_missing_rec
+                changed = True
+        assert changed
+        return rows
+
+    f42_hist_tampered = rewrite_tip(f42_hist_app, f42_hist_ckpt, corrupt_hist_recording)
+    f42_hist_dest = base_dir / "f42-hist-refused"
+    restore_pair(f42_hist_app, f42_hist_tampered, f42_hist_dest, "op-f42-hist", status=1, contains="MLB-CLOSURE")
+    assert not (f42_hist_dest / "data" / "generations").exists()
+    inspect_lone_core(f42_hist_app, f42_hist_tampered, "f42-hist-core", status=1, contains="MLB-CLOSURE")
+    inspect_lone_history(f42_hist_app, f42_hist_tampered, "f42-hist-hist", status=1, contains="MLB-CLOSURE")
+
+    with closing(sqlite3.connect(core_path(f42_hist_app))) as db:
+        with db:
+            h_dig, h_seq, h_body = db.execute(
+                "SELECT digest, seq, body FROM ops_portable_inert WHERE lower(hex(digest))=? AND kind='occurrence' LIMIT 1",
+                (h29_full[1],),
+            ).fetchone()
+            occ_obj = decode_cbor(h_body)
+            occ_obj["recording"] = f42_missing_rec
+            db.execute("UPDATE ops_portable_inert SET body=? WHERE digest=? AND seq=?",
+                       (encode_cbor_val(occ_obj), h_dig, h_seq))
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    f42_hist_app.folder = base_dir / "f42-hist-cap-ckpt"
+    f42_hist_app.folder.mkdir(mode=0o700)
+    f42_hist_app.write(status=1, contains="MLB-CLOSURE")
+
+    # 43. Originating-carrier retirement rules for competing proposals reject
+    # retired MZT proposals (both full-history and empty) with REC-SCHEMA and
+    # retired non-empty MLB proposals with MLB-SECTION at capture, own restore,
+    # lone-Core inspection, and lone-History inspection.
+    f43_mzt_full = make_mzt(
+        "f43-mzt-full",
+        {"format": "mzt", "version": 1, "draft": 4, "profile": "private", "kind": "playlist",
+         "playlist": playlist_id, "revision": rev_2, "name": "Full MZT proposal",
+         "origin": "origin_00000000000000000000000001", "history": "full", "sources": [src_a]},
+        [rec_row, *full_controls],
+    )
+    f43_mzt_empty = make_mzt(
+        "f43-mzt-empty",
+        {"format": "mzt", "version": 1, "draft": 4, "profile": "private", "kind": "playlist",
+         "playlist": playlist_id, "revision": rev_99, "name": "Empty MZT proposal",
+         "origin": "origin_00000000000000000000000001"},
+        [],
+    )
+    for label, prop_doc, expected_code in (
+        ("mzt-full", f43_mzt_full, "REC-SCHEMA"),
+        ("mzt-empty", f43_mzt_empty, "REC-SCHEMA"),
+        ("mlb-full", p38_competing, "MLB-SECTION"),
+    ):
+        f43_app = new_app(f"f43-{label}")
+        assert imp(f43_app, p38_other)["playlists"] == 1
+        assert imp(f43_app, prop_doc)["proposals"] == 1
+        f43_ckpt = f43_app.write()
+        assert f43_ckpt["published"] and len(f43_ckpt["segments"]) == 1
+
+        def set_proposal_retired(rows):
+            changed = False
+            for row in rows:
+                ext = row.get("ext")
+                if (ext and ext["kind"] == "org.muzaiten.recovery-portable-order-proposal/1"
+                        and ext["value"].get("record") == "header"):
+                    row["ext"]["value"]["retired"] = True
+                    changed = True
+            assert changed
+            return rows
+
+        f43_tampered = rewrite_tip(f43_app, f43_ckpt, set_proposal_retired)
+        f43_dest = base_dir / f"f43-{label}-refused"
+        restore_pair(f43_app, f43_tampered, f43_dest, f"op-f43-{label}", status=1, contains=expected_code)
+        assert not (f43_dest / "data" / "generations").exists()
+        inspect_lone_core(f43_app, f43_tampered, f"f43-{label}-core", status=1, contains=expected_code)
+        inspect_lone_history(f43_app, f43_tampered, f"f43-{label}-hist", status=1, contains=expected_code)
+
+        # Also test SQLite retired=1 mutation (with and without header retired flag) at capture.
+        with closing(sqlite3.connect(core_path(f43_app))) as db:
+            with db:
+                db.execute("UPDATE ops_portable_proposal SET retired=1")
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        f43_app.folder = base_dir / f"f43-{label}-cap-ckpt"
+        f43_app.folder.mkdir(mode=0o700)
+        f43_app.write(status=1, contains=expected_code)
 
     print("Verified archive manifests, historical contexts, listen witnesses, source provenance, batched import retention, history refinement, empty retirements, and full-history native reorder")
 

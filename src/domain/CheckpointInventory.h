@@ -5,6 +5,7 @@
 #include "domain/CoreSql.h"
 #include "musicdata/TransformRecords.h"
 
+#include <map>
 #include <set>
 
 class QJsonObject;
@@ -17,6 +18,17 @@ inline constexpr auto checkpointListenerMember = "org.muzaiten.recovery-listener
 inline constexpr auto checkpointArchiveManifestKind = "org.muzaiten.recovery-section-archive/1";
 inline constexpr auto checkpointArchiveRowKind = "org.muzaiten.recovery-retired-section-row/1";
 inline constexpr auto checkpointHistoricalSectionKind = "org.muzaiten.recovery-historical-section/1";
+inline constexpr auto checkpointInertExtensionKind = "org.muzaiten.recovery-portable-inert-extension/1";
+
+struct InertExtensionRecord {
+    std::string digestHex;
+    std::int64_t seq = 0;
+    musicdata::Carrier carrier = musicdata::Carrier::Mlb;
+    musicdata::Bytes body;
+};
+
+std::map<std::string, InertExtensionRecord> loadInertExtensionsById(const Database &core,
+    const std::function<void()> &check);
 
 struct ArchiveSnapshotRow {
     musicdata::RecordKind kind;
@@ -51,7 +63,7 @@ public:
     void begin(musicdata::Carrier) override;
     void record(musicdata::Carrier, musicdata::RecordKind kind, const musicdata::Value &body,
         musicdata::ByteView raw) override;
-    void finish(const musicdata::Digest &) override {}
+    void finish(const musicdata::Digest &digest) override;
 
     musicdata::Digest writeDocument(std::ostream &output, Side side, const CheckpointManifest &manifest,
         const musicdata::BundleRecoveryPoint *base, CheckpointMetrics &metrics, const std::function<bool()> &cancelled);
@@ -78,6 +90,11 @@ private:
     Database db;
     std::string previousSection;
     RowId previousSeq = 0;
+    RowId previousSegment = 0;
+    RowId previousSectionId = 0;
+    RowId previousSectionRowSeq = 0;
+    RowId previousStatePos = 0;
+    RowId previousLegacyArchivePos = 0;
 };
 
 musicdata::Value checkpointFrontier(const CheckpointManifest &manifest);

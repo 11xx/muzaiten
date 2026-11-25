@@ -2,6 +2,8 @@
 
 #include "domain/DomainCommands.h"
 
+#include <set>
+
 namespace muzaiten::domain::detail {
 class Database;
 musicdata::Value portableBundleSection(musicdata::Value header, bool retired);
@@ -35,16 +37,21 @@ struct HistoricalSectionRow {
     musicdata::Bytes body;
 };
 bool carrierRequiresTarget(musicdata::Carrier carrier, std::string_view kind);
+bool isPortableConfigurationExt(const musicdata::Value &body);
+bool coreHoldsTarget(const Database &core, std::string_view target);
 void validateArchivedSectionRows(const musicdata::Value &header, bool retired,
     const std::vector<HistoricalSectionRow> &orderedRows, const std::function<void()> &checkStop,
-    CoreErrorCode errorCode = CoreErrorCode::RecoveryRequired);
+    CoreErrorCode errorCode = CoreErrorCode::RecoveryRequired,
+    const std::function<bool(std::string_view)> &isTargetHeld = {});
 void validateHistoricalSection(musicdata::Carrier carrier, std::string_view playlist,
     const std::vector<HistoricalSectionRow> &rows, const std::function<void()> &checkStop,
-    CoreErrorCode errorCode = CoreErrorCode::RecoveryRequired);
+    CoreErrorCode errorCode = CoreErrorCode::RecoveryRequired,
+    const std::function<bool(std::string_view)> &isTargetHeld = {});
 void validatePortableProposal(musicdata::Carrier carrier, std::string_view playlist,
-    const musicdata::Value &header, bool retired,
+    std::string_view expectedKind, const musicdata::Value &header, bool retired,
     const std::vector<HistoricalSectionRow> &orderedRows, const std::function<void()> &checkStop,
-    CoreErrorCode errorCode = CoreErrorCode::RecoveryRequired);
+    CoreErrorCode errorCode = CoreErrorCode::RecoveryRequired,
+    const std::function<bool(std::string_view)> &isTargetHeld = {});
 struct ActiveSectionRow {
     musicdata::RecordKind kind;
     std::int64_t seq = 0;
@@ -61,6 +68,17 @@ struct RetiredSourceRow {
     std::string id;
     musicdata::Bytes body;
 };
+struct LegacyActiveAncestor {
+    musicdata::Value header;
+    std::vector<RetiredSourceRow> occurrences;
+    std::vector<RetiredSourceRow> formers;
+    std::vector<RetiredSourceRow> controls;
+};
+bool reconstructLegacyRetiredArchive(std::string_view playlistId, musicdata::Value &header,
+    std::vector<HistoricalSectionRow> &rows, const std::vector<LegacyActiveAncestor> &activeAncestors,
+    const std::set<std::string> &allReferencedTargets, const std::set<std::string> &proposalCoveredTargets,
+    const std::function<void()> &checkStop, CoreErrorCode errorCode = CoreErrorCode::RecoveryRequired,
+    const std::function<bool(std::string_view)> &isTargetHeld = {});
 ActiveSectionPartition partitionActiveSectionRows(const Database &db, std::int64_t playlistRow,
     const musicdata::Value &header, const std::function<void()> &checkStop);
 void mergeRetiredHistoricalContext(const Database &db, std::int64_t playlistRow, std::string_view playlistId,

@@ -1874,7 +1874,7 @@ void validatePlaylistCoordinates(const Database &db, std::int64_t playlistRow, c
 
 void validateArchivedSectionRows(const Value &header, bool retired,
     const std::vector<HistoricalSectionRow> &orderedRows, const std::function<void()> &checkStop,
-    CoreErrorCode errorCode)
+    CoreErrorCode errorCode, const std::function<bool(std::string_view)> &isTargetHeld)
 try {
     using enum RecordKind;
     std::size_t sourceCount = 0;
@@ -1914,6 +1914,16 @@ try {
         auto body = decodeRecord(entry.body);
         checkRecordShape(entry.kind, body, Carrier::Mzt, ValueProfile::Muzaiten);
         checkSemanticRecord(entry.kind, body);
+        if (isTargetHeld) {
+            recordReferences(Carrier::Mlb, entry.kind, body, [&](std::string_view target, ReferenceSlot slot) {
+                if (slot == ReferenceSlot::Alias) return;
+                const auto expectedKind = prefix(target);
+                if (!carrierRequiresTarget(Carrier::Mlb, expectedKind)) return;
+                if (!isTargetHeld(target))
+                    fail(errorCode, "Archived section record references an unheld " + std::string(expectedKind)
+                        + " (MLB-CLOSURE)");
+            });
+        }
 
         if (entry.kind == Occurrence || entry.kind == Former) {
             const auto occId = std::string(textMember(body, "id"));
@@ -1989,7 +1999,7 @@ private:
 
 void validateHistoricalSection(Carrier carrier, std::string_view playlist,
     const std::vector<HistoricalSectionRow> &rows, const std::function<void()> &checkStop,
-    CoreErrorCode errorCode)
+    CoreErrorCode errorCode, const std::function<bool(std::string_view)> &isTargetHeld)
 try {
     using enum RecordKind;
     if (carrier != Carrier::Mzt && carrier != Carrier::Mlb)
@@ -2047,6 +2057,16 @@ try {
         auto body = decodeRecord(rows[i].body);
         checkRecordShape(kind, body, carrier, ValueProfile::Muzaiten);
         checkSemanticRecord(kind, body);
+        if (isTargetHeld) {
+            recordReferences(carrier, kind, body, [&](std::string_view target, ReferenceSlot slot) {
+                if (slot == ReferenceSlot::Alias) return;
+                const auto expectedKind = prefix(target);
+                if (!carrierRequiresTarget(carrier, expectedKind)) return;
+                if (!isTargetHeld(target))
+                    fail(errorCode, "Section record references an unheld " + std::string(expectedKind)
+                        + (carrier == Carrier::Mlb ? " (MLB-CLOSURE)" : " (ID-REF-UNRESOLVED)"));
+            });
+        }
         decodedRows.emplace_back(kind, decodeRecord(rows[i].body));
 
         if (kind == Occurrence || kind == Former) {
@@ -2151,9 +2171,32 @@ bool carrierRequiresTarget(Carrier carrier, std::string_view kind)
     return !oneOf(kind, "listener|origin|run|edit");
 }
 
-void validatePortableProposal(Carrier carrier, std::string_view playlist,
+bool isPortableConfigurationExt(const Value &body)
+{
+    const auto name = textMember(body, "kind");
+    return items(member(body, "about")).empty() || name.starts_with("org.muzaiten.recovery-")
+        || name == "org.muzaiten.delivery-obligation/1";
+}
+
+bool coreHoldsTarget(const Database &core, std::string_view target)
+{
+    const auto kind = prefix(target);
+    if (kind == "track") {
+        return Query(core, R"(SELECT 1 FROM identity i JOIN track t ON t.track_rid=i.rid
+            WHERE i.public_id=?1 LIMIT 1)", target).next();
+    }
+    if (kind == "playlist") {
+        return Query(core, R"(SELECT 1 FROM identity i JOIN playlist p ON p.playlist_rid=i.rid
+            WHERE i.public_id=?1 LIMIT 1)", target).next();
+    }
+    return Query(core, R"(SELECT 1 FROM identity i JOIN record r USING(rid)
+        WHERE i.public_id=?1 AND r.kind=?2 LIMIT 1)", target, kind).next();
+}
+
+void validatePortableProposal(Carrier carrier, std::string_view playlist, std::string_view expectedKind,
     const Value &header, bool retired, const std::vector<HistoricalSectionRow> &orderedRows,
-    const std::function<void()> &checkStop, CoreErrorCode errorCode)
+    const std::function<void()> &checkStop, CoreErrorCode errorCode,
+    const std::function<bool(std::string_view)> &isTargetHeld)
 try {
     using enum RecordKind;
     if (carrier != Carrier::Mzt && carrier != Carrier::Mlb)
@@ -2162,6 +2205,8 @@ try {
     checkSemanticRecord(Header, header);
     if (textMember(header, "playlist") != playlist)
         fail(errorCode, "Portable order proposal header disagrees with playlist owner");
+    if (!expectedKind.empty() && textMember(header, "kind") != expectedKind)
+        fail(errorCode, "Portable order proposal header disagrees with playlist kind");
     if (const auto *hdrRetired = get<bool>(member(header, "retired")); hdrRetired && *hdrRetired)
         fail(errorCode, "Portable order proposal header cannot declare retired");
 
@@ -2173,18 +2218,16 @@ try {
     }
 
     if (retired) {
-        if (orderedRows.empty()) return;
-        std::vector<HistoricalSectionRow> normalized;
-        normalized.reserve(orderedRows.size());
-        RowId placeSeq = 0;
-        RowId controlSeq = 0;
-        for (const auto &row : orderedRows) {
-            checkStop();
-            if (row.kind == Occurrence) normalized.push_back({Occurrence, placeSeq++, row.body});
-            else if (row.kind == Former) normalized.push_back({Former, -1, row.body});
-            else normalized.push_back({row.kind, controlSeq++, row.body});
-        }
-        validateArchivedSectionRows(header, true, normalized, checkStop, errorCode);
+        if (carrier == Carrier::Mzt)
+            fail(errorCode, "MZT portable order proposal cannot be retired (REC-SCHEMA)");
+        if (!orderedRows.empty())
+            fail(errorCode, "Retired MLB portable order proposal cannot carry section rows (MLB-SECTION)");
+        auto secHeader = portableBundleSection(decodeRecord(encodeRecord(header)), false);
+        setMember(secHeader, "retired", Value{true});
+        checkRecordShape(Section, secHeader, Carrier::Mlb, ValueProfile::Muzaiten);
+        checkSemanticRecord(Section, secHeader);
+        if (concrete(member(header, "history")))
+            fail(errorCode, "Retired MLB portable order proposal cannot declare history (MLB-SECTION)");
         return;
     }
 
@@ -2197,7 +2240,7 @@ try {
         sectionRows.push_back({Section, -1, encodeRecord(secHeader)});
     }
     for (const auto &row : orderedRows) sectionRows.push_back(row);
-    validateHistoricalSection(carrier, playlist, sectionRows, checkStop, errorCode);
+    validateHistoricalSection(carrier, playlist, sectionRows, checkStop, errorCode, isTargetHeld);
 } catch (const CodecError &error) {
     fail(errorCode, std::string("Invalid portable order proposal: ") + error.what());
 } catch (const Failure &failure) {
@@ -2224,8 +2267,9 @@ bool rowlessRetiredOrderNeedsRepair(const Database &db, const Database &stage, s
     };
     const auto row = identityRow(db, playlist);
     if (!row) return false;
-    Query held(db, "SELECT header,retired FROM playlist WHERE playlist_rid=?1", *row);
+    Query held(db, "SELECT header,retired,kind FROM playlist WHERE playlist_rid=?1", *row);
     if (!held.next() || held.integer(1) == 0 || !isRowlessPlaylist(db, *row)) return false;
+    const auto heldKind = std::string(held.text(2));
     const auto previous = decodeRecord(held.bytes(0));
     const auto oldRevision = encodeRecord(*member(previous, "revision"));
 
@@ -2238,6 +2282,9 @@ bool rowlessRetiredOrderNeedsRepair(const Database &db, const Database &stage, s
     const auto sections = loadStageSections(stage, playlist, start, checkStop);
     if (sections.empty() || !sections.back().retired || validPrefixLength(sections) != sections.size())
         return false;
+    for (const auto &sec : sections) {
+        if (textMember(sec.header, "kind") != heldKind) return false;
+    }
     return retiredArchiveAddsMaterialState(db, stage, *row, previous, sections, sections.size() - 1,
         true, &previous, std::nullopt, checkStop);
 }
@@ -2343,16 +2390,21 @@ PortableOrderOutcome admitPortableOrder(const Database &db, const Database &stag
     const auto sections = loadStageSections(stage, id, start, checkStop);
     if (sections.empty() || sections.back().position != start)
         fail(CoreErrorCode::Storage, "Portable section is missing from staging");
+    const auto batchKind = exists ? std::string(held.text(0)) : std::string(textMember(sections.front().header, "kind"));
+    for (const auto &sec : sections) {
+        if (textMember(sec.header, "kind") != batchKind)
+            fail(CoreErrorCode::WrongOwner, "Portable order has another document kind");
+    }
     const auto validLen = validPrefixLength(sections);
     const bool chainValid = validLen == sections.size();
 
     if (!exists) {
         if (chainValid) {
             if (retired) {
-                installRetiredSectionArchive(db, stage, row, id, kind, header, sections, sections.size() - 1,
+                installRetiredSectionArchive(db, stage, row, id, batchKind, header, sections, sections.size() - 1,
                     false, nullptr, std::nullopt, restoreQueue, checkStop);
             } else {
-                installActiveSection(db, stage, row, id, kind, header, start, segment, nullptr, &sections,
+                installActiveSection(db, stage, row, id, batchKind, header, start, segment, nullptr, &sections,
                     sections.size() - 1, std::nullopt, restoreQueue, checkStop);
             }
             return {.current = true};
@@ -2361,11 +2413,12 @@ PortableOrderOutcome admitPortableOrder(const Database &db, const Database &stag
         // record the stale tip as an inspectable proposal.
         const auto &prefixTip = sections[validLen - 1];
         auto prefixHeader = decodeRecord(encodeRecord(prefixTip.header));
+        const auto prefixKind = std::string(textMember(prefixHeader, "kind"));
         if (prefixTip.retired) {
-            installRetiredSectionArchive(db, stage, row, id, kind, prefixHeader, sections, validLen - 1,
+            installRetiredSectionArchive(db, stage, row, id, prefixKind, prefixHeader, sections, validLen - 1,
                 false, nullptr, std::nullopt, restoreQueue, checkStop);
         } else {
-            installActiveSection(db, stage, row, id, kind, prefixHeader, prefixTip.position,
+            installActiveSection(db, stage, row, id, prefixKind, prefixHeader, prefixTip.position,
                 ByteView(prefixTip.segmentDigest), nullptr, &sections, validLen - 1, std::nullopt, restoreQueue, checkStop);
         }
         recordPortableProposal(db, stage, row, carrier, ByteView(bytes), retired, start, segment, digest, checkStop);
@@ -2839,6 +2892,732 @@ void mergeRetiredHistoricalContext(const Database &db, std::int64_t playlistRow,
         checkRecordShape(Header, heldHeader, Carrier::Mzt, ValueProfile::Muzaiten);
         write(db, "UPDATE playlist SET header=?2 WHERE playlist_rid=?1", row, encodeRecord(heldHeader));
     }
+}
+
+namespace {
+
+struct LegacyResolvedControls {
+    struct ResolvedRevision {
+        std::vector<std::string> order;
+        std::string occurrence;
+        std::string below;
+        bool operator==(const ResolvedRevision &) const = default;
+    };
+    bool valid = true;
+    std::map<std::string, std::vector<std::string>> versionObserved;
+    std::map<std::string, ResolvedRevision> revisionTargets;
+    std::map<std::string, std::string> episodeOccurrence;
+    std::vector<std::vector<std::string>> baselines;
+    std::map<std::string, std::vector<std::pair<std::string, std::string>>> proposalChanges;
+    std::set<std::string> referencedOccurrences;
+};
+
+LegacyResolvedControls resolveLegacyControlTargets(const std::vector<RetiredSourceRow> &controls,
+    const std::vector<std::string> &places)
+{
+    using enum RecordKind;
+    LegacyResolvedControls out;
+    const auto resolveIndex = [&](const Value *entry, std::string &target) -> bool {
+        const auto *idx = get<std::uint64_t>(entry);
+        if (!idx || *idx >= places.size()) {
+            out.valid = false;
+            return false;
+        }
+        target = places[*idx];
+        out.referencedOccurrences.insert(target);
+        return true;
+    };
+    std::vector<std::string> previousOrder;
+    for (const auto &ctrl : controls) {
+        const auto body = decodeRecord(ctrl.body);
+        switch (ctrl.kind) {
+        case Version: {
+            std::vector<std::string> observed;
+            for (const auto &entry : items(member(body, "observed"))) {
+                std::string occ;
+                if (!resolveIndex(&entry, occ)) return out;
+                observed.push_back(std::move(occ));
+            }
+            if (!ctrl.id.empty()) out.versionObserved.emplace(ctrl.id, std::move(observed));
+            break;
+        }
+        case Revision: {
+            LegacyResolvedControls::ResolvedRevision rev;
+            for (const auto &segment : items(member(body, "order"))) {
+                if (const auto *run = get<Value::Array>(&segment)) {
+                    if (run->size() != 2) { out.valid = false; return out; }
+                    const auto *start = get<std::uint64_t>(&(*run)[0]);
+                    const auto *length = get<std::uint64_t>(&(*run)[1]);
+                    if (!start || !length || *length == 0
+                        || *start > previousOrder.size() || *length > previousOrder.size() - *start) {
+                        out.valid = false;
+                        return out;
+                    }
+                    using Diff = std::vector<std::string>::difference_type;
+                    rev.order.insert(rev.order.end(),
+                        previousOrder.begin() + static_cast<Diff>(*start),
+                        previousOrder.begin() + static_cast<Diff>(*start + *length));
+                } else {
+                    std::string occ;
+                    if (!resolveIndex(&segment, occ)) return out;
+                    rev.order.push_back(std::move(occ));
+                }
+            }
+            if (const auto *occ = member(body, "occurrence")) {
+                if (!resolveIndex(occ, rev.occurrence)) return out;
+            }
+            if (const auto *below = member(body, "below")) {
+                if (!resolveIndex(below, rev.below)) return out;
+            }
+            previousOrder = rev.order;
+            if (!ctrl.id.empty()) out.revisionTargets.emplace(ctrl.id, std::move(rev));
+            break;
+        }
+        case Trace: {
+            std::string occ;
+            if (!resolveIndex(member(body, "occurrence"), occ)) return out;
+            for (const auto &episode : items(member(body, "episodes"))) {
+                if (const auto epId = textMember(episode, "id"); !epId.empty())
+                    out.episodeOccurrence.emplace(std::string(epId), occ);
+            }
+            break;
+        }
+        case Baseline: {
+            std::vector<std::string> order;
+            for (const auto &entry : items(member(body, "order"))) {
+                std::string occ;
+                if (!resolveIndex(&entry, occ)) return out;
+                order.push_back(std::move(occ));
+            }
+            out.baselines.push_back(std::move(order));
+            break;
+        }
+        case Proposal: {
+            std::vector<std::pair<std::string, std::string>> changes;
+            for (const auto &change : items(member(body, "changes"))) {
+                std::string occ, below;
+                if (!resolveIndex(member(change, "occurrence"), occ)) return out;
+                if (const auto *belowVal = member(change, "below")) {
+                    if (!resolveIndex(belowVal, below)) return out;
+                }
+                changes.emplace_back(std::move(occ), std::move(below));
+            }
+            if (!ctrl.id.empty()) out.proposalChanges.emplace(ctrl.id, std::move(changes));
+            break;
+        }
+        default: break;
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+bool reconstructLegacyRetiredArchive(std::string_view playlistId, Value &header,
+    std::vector<HistoricalSectionRow> &rows, const std::vector<LegacyActiveAncestor> &activeAncestors,
+    const std::set<std::string> &allReferencedTargets, const std::set<std::string> &proposalCoveredTargets,
+    const std::function<void()> &checkStop, CoreErrorCode errorCode,
+    const std::function<bool(std::string_view)> &isTargetHeld)
+try {
+    (void)playlistId;
+    using enum RecordKind;
+    struct HeldOcc {
+        std::string id;
+        bool current = false;
+        std::optional<RowId> place;
+        Bytes raw;
+    };
+    struct HeldControl {
+        RecordKind kind = Version;
+        RowId seq = 0;
+        std::string id;
+        Bytes body;
+    };
+
+    std::vector<HeldOcc> heldOccs;
+    std::vector<HeldControl> heldControls;
+    std::set<std::string> initialOccIds;
+    std::set<RowId> initialCtrlSeqs;
+    for (const auto &entry : rows) {
+        checkStop();
+        const auto body = decodeRecord(entry.body);
+        checkRecordShape(entry.kind, body, Carrier::Mzt, ValueProfile::Muzaiten);
+        checkSemanticRecord(entry.kind, body);
+        if (entry.kind == Occurrence || entry.kind == Former) {
+            if ((entry.kind == Former && entry.seq != -1) || (entry.kind == Occurrence && entry.seq < 0))
+                fail(errorCode, "Invalid archived occurrence position");
+            const auto occId = std::string(textMember(body, "id"));
+            if (occId.empty() || !initialOccIds.insert(occId).second)
+                fail(errorCode, "Contradictory archived occurrence");
+            heldOccs.push_back({
+                occId,
+                entry.kind == Occurrence,
+                entry.kind == Occurrence ? std::optional<RowId>(entry.seq) : std::nullopt,
+                entry.body,
+            });
+        } else if (entry.kind >= Version && entry.kind <= Binding && entry.seq >= 0) {
+            if (!initialCtrlSeqs.insert(entry.seq).second)
+                fail(errorCode, "Contradictory archived order history");
+            heldControls.push_back({entry.kind, entry.seq, std::string(textMember(body, "id")), entry.body});
+        } else {
+            fail(errorCode, "Invalid archived section row position");
+        }
+    }
+
+    const auto sortHeldOccs = [&] {
+        std::ranges::sort(heldOccs, [](const HeldOcc &a, const HeldOcc &b) {
+            if (a.current != b.current) return a.current > b.current;
+            if (a.current) {
+                const RowId pa = a.place.value_or(-1);
+                const RowId pb = b.place.value_or(-1);
+                if (pa != pb) return pa < pb;
+            }
+            return a.id < b.id;
+        });
+    };
+    const auto sortHeldControls = [&] {
+        std::ranges::sort(heldControls, [](const HeldControl &a, const HeldControl &b) {
+            return a.seq < b.seq;
+        });
+    };
+    const auto buildUnitRows = [&] {
+        sortHeldOccs();
+        sortHeldControls();
+        std::vector<HistoricalSectionRow> out;
+        out.reserve(heldOccs.size() + heldControls.size());
+        for (const auto &occ : heldOccs) {
+            out.push_back({occ.current ? Occurrence : Former,
+                occ.current ? occ.place.value_or(0) : RowId(-1), occ.raw});
+        }
+        for (const auto &ctrl : heldControls)
+            out.push_back({ctrl.kind, ctrl.seq, ctrl.body});
+        return out;
+    };
+    const auto toControlSourceRows = [&] {
+        std::vector<RetiredSourceRow> out;
+        out.reserve(heldControls.size());
+        for (const auto &ctrl : heldControls)
+            out.push_back({ctrl.kind, ctrl.id, ctrl.body});
+        return out;
+    };
+    const auto collectHeldTargets = [&] {
+        std::set<std::string> targets = proposalCoveredTargets;
+        for (const auto &occ : heldOccs) targets.insert(occ.id);
+        for (const auto &ctrl : heldControls) {
+            if (!ctrl.id.empty()) targets.insert(ctrl.id);
+            if (ctrl.kind == Trace) {
+                const auto body = decodeRecord(ctrl.body);
+                for (const auto &episode : items(member(body, "episodes"))) {
+                    if (const auto epId = textMember(episode, "id"); !epId.empty())
+                        targets.emplace(epId);
+                }
+            }
+        }
+        return targets;
+    };
+    const auto hasNumericSource = [](const Value &occBody) -> std::optional<std::uint64_t> {
+        const auto *src = member(member(occBody, "source"), "source");
+        if (!src || marked(src) || std::holds_alternative<std::monostate>(src->data)) return std::nullopt;
+        if (const auto *n = get<std::uint64_t>(src)) return *n;
+        return std::nullopt;
+    };
+
+    sortHeldOccs();
+    sortHeldControls();
+    auto heldTargets = collectHeldTargets();
+    bool headerChanged = false;
+    bool handledPrimaryAncestor = false;
+
+    for (const auto &anc : activeAncestors) {
+        checkStop();
+        std::set<std::string> ancPlaceIds, ancControlIds;
+        for (const auto &entry : anc.occurrences) ancPlaceIds.insert(entry.id);
+        for (const auto &entry : anc.formers) ancPlaceIds.insert(entry.id);
+        for (const auto &entry : anc.controls) {
+            if (!entry.id.empty()) ancControlIds.insert(entry.id);
+            if (entry.kind == Trace) {
+                const auto body = decodeRecord(entry.body);
+                for (const auto &episode : items(member(body, "episodes"))) {
+                    if (const auto epId = textMember(episode, "id"); !epId.empty())
+                        ancControlIds.emplace(epId);
+                }
+            }
+        }
+
+        std::set<std::string> missingPlaceIds, missingControlIds;
+        for (const auto &pid : ancPlaceIds) {
+            if (allReferencedTargets.contains(pid) && !heldTargets.contains(pid))
+                missingPlaceIds.insert(pid);
+        }
+        for (const auto &cid : ancControlIds) {
+            if (allReferencedTargets.contains(cid) && !heldTargets.contains(cid))
+                missingControlIds.insert(cid);
+        }
+
+        if (handledPrimaryAncestor) {
+            const bool heldAllRevisions = std::ranges::all_of(heldControls,
+                [](const auto &ctrl) { return ctrl.kind == Revision; });
+            const bool canMergeControls = heldControls.empty() || heldAllRevisions;
+            const bool mergeControls = canMergeControls && !missingControlIds.empty();
+            if (!mergeControls && missingPlaceIds.empty()) continue;
+
+            std::vector<RetiredSourceRow> ancPlaces;
+            if (mergeControls) {
+                ancPlaces.reserve(anc.occurrences.size() + anc.formers.size());
+                for (const auto &entry : anc.occurrences) ancPlaces.push_back(entry);
+                for (const auto &entry : anc.formers) ancPlaces.push_back(entry);
+            } else {
+                for (const auto &entry : anc.occurrences) {
+                    if (missingPlaceIds.contains(entry.id)) ancPlaces.push_back(entry);
+                }
+                for (const auto &entry : anc.formers) {
+                    if (missingPlaceIds.contains(entry.id)) ancPlaces.push_back(entry);
+                }
+            }
+
+            sortHeldOccs();
+            Order preMergePlaces;
+            std::set<std::string> writtenIds;
+            for (const auto &occ : heldOccs) {
+                preMergePlaces.push_back(occ.id);
+                writtenIds.insert(occ.id);
+            }
+
+            Value::Array mergedSources;
+            if (const auto *heldSources = member(header, "sources"); concrete(heldSources)) {
+                if (const auto *arr = get<Value::Array>(heldSources)) {
+                    mergedSources.reserve(arr->size());
+                    for (const auto &entry : *arr) mergedSources.push_back(decodeRecord(encodeRecord(entry)));
+                }
+            }
+            const std::size_t initialSourceCount = mergedSources.size();
+            const Value *ancestorSources = member(anc.header, "sources");
+            std::vector<std::size_t> ancSrcMap;
+            if (mergeControls && ancestorSources && concrete(ancestorSources))
+                ancSrcMap = mergeSourceTable(mergedSources, ancestorSources);
+
+            bool addedOccurrences = false;
+            for (const auto &occ : ancPlaces) {
+                checkStop();
+                if (writtenIds.contains(occ.id)) continue;
+                auto body = decodeRecord(occ.body);
+                if (mergeControls) remapOccurrenceSource(body, ancSrcMap);
+                else remapSingleOccurrenceSource(body, ancestorSources, mergedSources);
+                heldOccs.push_back({occ.id, false, std::nullopt, encodeRecord(body)});
+                writtenIds.insert(occ.id);
+                addedOccurrences = true;
+            }
+
+            sortHeldOccs();
+            std::map<std::string, std::size_t> finalIndex;
+            for (std::size_t idx = 0; idx < heldOccs.size(); ++idx)
+                finalIndex.emplace(heldOccs[idx].id, idx);
+
+            if (mergeControls && !anc.controls.empty() && (heldControls.empty() || heldAllRevisions)) {
+                std::vector<std::size_t> ancPositions;
+                ancPositions.reserve(ancPlaces.size());
+                for (const auto &entry : ancPlaces) {
+                    const auto found = finalIndex.find(entry.id);
+                    if (found == finalIndex.end())
+                        fail(errorCode, "Merged historical occurrence is missing");
+                    ancPositions.push_back(found->second);
+                }
+
+                std::vector<std::pair<std::string, Bytes>> versions, revisions, baselines, proposals, bindings;
+                std::vector<std::pair<std::uint64_t, Bytes>> traces;
+                std::set<std::string> ancRevIds;
+                for (const auto &entry : anc.controls) {
+                    checkStop();
+                    auto body = decodeRecord(entry.body);
+                    remapPlaylistHistoryPlaces(entry.kind, body, ancPositions);
+                    remapPlaylistHistorySources(entry.kind, body, ancSrcMap);
+                    auto encoded = encodeRecord(body);
+                    switch (entry.kind) {
+                    case Version: versions.emplace_back(entry.id, std::move(encoded)); break;
+                    case Revision:
+                        if (!entry.id.empty()) ancRevIds.insert(entry.id);
+                        revisions.emplace_back(entry.id, std::move(encoded));
+                        break;
+                    case Trace: {
+                        const auto *occIdx = get<std::uint64_t>(member(body, "occurrence"));
+                        if (!occIdx) fail(errorCode, "Invalid merged trace occurrence index");
+                        traces.emplace_back(*occIdx, std::move(encoded));
+                        break;
+                    }
+                    case Baseline: baselines.emplace_back(entry.id, std::move(encoded)); break;
+                    case Proposal: proposals.emplace_back(entry.id, std::move(encoded)); break;
+                    case Binding: bindings.emplace_back(entry.id, std::move(encoded)); break;
+                    default: break;
+                    }
+                }
+
+                if (!heldControls.empty()) {
+                    std::vector<std::size_t> preToFinal;
+                    preToFinal.reserve(preMergePlaces.size());
+                    for (const auto &occId : preMergePlaces) preToFinal.push_back(finalIndex.at(occId));
+                    Order prevOrder;
+                    std::vector<std::size_t> localRevMap;
+                    localRevMap.reserve(heldControls.size());
+                    for (const auto &entry : heldControls) {
+                        checkStop();
+                        auto body = decodeRecord(entry.body);
+                        auto currentOrder = decodeOrder(body, prevOrder, preMergePlaces);
+                        prevOrder = currentOrder;
+                        if (!entry.id.empty() && ancRevIds.contains(entry.id)) {
+                            std::size_t existingIdx = 0;
+                            for (std::size_t i = 0; i < revisions.size(); ++i) {
+                                if (revisions[i].first == entry.id) {
+                                    existingIdx = i;
+                                    break;
+                                }
+                            }
+                            localRevMap.push_back(existingIdx);
+                            continue;
+                        }
+                        Value::Array literalOrder;
+                        literalOrder.reserve(currentOrder.size());
+                        for (const auto &occId : currentOrder) literalOrder.push_back(number(finalIndex.at(occId)));
+                        setMember(body, "order", Value{std::move(literalOrder)});
+                        for (const auto field : {"occurrence", "below"}) {
+                            if (auto *place = editMember(body, field)) {
+                                const auto idx = uintValue(*place);
+                                if (idx >= preToFinal.size())
+                                    fail(errorCode, "Playlist history place index out of range");
+                                *place = number(preToFinal[idx]);
+                            }
+                        }
+                        if (auto *restored = editMember(body, "restored")) {
+                            const auto oldIdx = uintValue(*restored);
+                            if (oldIdx >= localRevMap.size())
+                                fail(errorCode, "Revision undo target out of range");
+                            *restored = number(localRevMap[oldIdx]);
+                        }
+                        localRevMap.push_back(revisions.size());
+                        revisions.emplace_back(entry.id, encodeRecord(body));
+                    }
+                }
+
+                std::ranges::sort(traces, {}, &std::pair<std::uint64_t, Bytes>::first);
+                heldControls.clear();
+                RowId seq = 0;
+                const auto pushBucket = [&](RecordKind kind, const std::vector<std::pair<std::string, Bytes>> &bucket) {
+                    for (const auto &[recId, raw] : bucket)
+                        heldControls.push_back({kind, seq++, recId, raw});
+                };
+                pushBucket(Version, versions);
+                pushBucket(Revision, revisions);
+                for (const auto &[occIdx, raw] : traces) {
+                    (void)occIdx;
+                    heldControls.push_back({Trace, seq++, {}, raw});
+                }
+                pushBucket(Baseline, baselines);
+                pushBucket(Proposal, proposals);
+                pushBucket(Binding, bindings);
+            } else if (addedOccurrences && !heldControls.empty()) {
+                std::vector<std::size_t> positions;
+                positions.reserve(preMergePlaces.size());
+                bool identityPlaces = true;
+                for (const auto &occId : preMergePlaces) {
+                    const auto mapped = finalIndex.at(occId);
+                    if (mapped != positions.size()) identityPlaces = false;
+                    positions.push_back(mapped);
+                }
+                if (!identityPlaces) {
+                    std::vector<HeldControl> rebuilt;
+                    RowId seq = 0;
+                    std::vector<std::pair<std::uint64_t, Bytes>> remappedTraces;
+                    const auto flushTraces = [&] {
+                        if (remappedTraces.empty()) return;
+                        std::ranges::sort(remappedTraces, {}, &std::pair<std::uint64_t, Bytes>::first);
+                        for (const auto &[occIdx, raw] : remappedTraces) {
+                            (void)occIdx;
+                            rebuilt.push_back({Trace, seq++, {}, raw});
+                        }
+                        remappedTraces.clear();
+                    };
+                    for (const auto &entry : heldControls) {
+                        checkStop();
+                        auto body = decodeRecord(entry.body);
+                        remapPlaylistHistoryPlaces(entry.kind, body, positions);
+                        auto encoded = encodeRecord(body);
+                        if (entry.kind == Trace) {
+                            const auto *occIdx = get<std::uint64_t>(member(body, "occurrence"));
+                            if (!occIdx) fail(errorCode, "Invalid remapped trace occurrence index");
+                            remappedTraces.emplace_back(*occIdx, std::move(encoded));
+                        } else {
+                            flushTraces();
+                            rebuilt.push_back({entry.kind, seq++, entry.id, std::move(encoded)});
+                        }
+                    }
+                    flushTraces();
+                    heldControls = std::move(rebuilt);
+                }
+            }
+
+            if (!mergedSources.empty() && mergedSources.size() != initialSourceCount) {
+                setMember(header, "sources", Value{std::move(mergedSources)});
+                headerChanged = true;
+            }
+            heldTargets = collectHeldTargets();
+            continue;
+        }
+        handledPrimaryAncestor = true;
+
+        const bool needOccurrences = heldOccs.empty();
+        const bool needHistory = heldControls.empty();
+        const bool needSources = !concrete(member(header, "sources"));
+
+        bool coordsValid = true;
+        try {
+            validateArchivedSectionRows(header, true, buildUnitRows(), checkStop, errorCode);
+        } catch (const Failure &failure) {
+            if (failure.error.code == CoreErrorCode::Cancelled) throw;
+            coordsValid = false;
+        }
+
+        const auto *heldRev = member(header, "revision");
+        const auto *heldBaseRev = member(header, "base_revision");
+        const auto *ancRev = member(anc.header, "revision");
+        const bool sameRevision = heldRev && ancRev && encodeRecord(*heldRev) == encodeRecord(*ancRev);
+        const bool baseMatchesAncestor = concrete(heldBaseRev) && ancRev
+            && encodeRecord(*heldBaseRev) == encodeRecord(*ancRev);
+        const bool ancHasNeededTarget = !missingPlaceIds.empty() || !missingControlIds.empty();
+
+        const auto sameControls = [&] {
+            if (heldControls.size() != anc.controls.size()) return false;
+            for (std::size_t i = 0; i < heldControls.size(); ++i) {
+                if (heldControls[i].kind != anc.controls[i].kind
+                    || heldControls[i].body != anc.controls[i].body)
+                    return false;
+            }
+            return true;
+        };
+
+        std::vector<std::string> heldPlaceIds, ancOrderedPlaceIds;
+        std::set<std::string> heldPlaceSet;
+        heldPlaceIds.reserve(heldOccs.size());
+        for (const auto &occ : heldOccs) {
+            heldPlaceIds.push_back(occ.id);
+            heldPlaceSet.insert(occ.id);
+        }
+        ancOrderedPlaceIds.reserve(anc.occurrences.size() + anc.formers.size());
+        for (const auto &entry : anc.occurrences) ancOrderedPlaceIds.push_back(entry.id);
+        for (const auto &entry : anc.formers) ancOrderedPlaceIds.push_back(entry.id);
+
+        const auto heldRes = resolveLegacyControlTargets(toControlSourceRows(), heldPlaceIds);
+        const auto ancRes = resolveLegacyControlTargets(anc.controls, ancOrderedPlaceIds);
+
+        const auto sameControlIdentitySet = [&] {
+            if (heldControls.size() != anc.controls.size() || anc.controls.empty()) return false;
+            for (std::size_t i = 0; i < heldControls.size(); ++i) {
+                if (heldControls[i].kind != anc.controls[i].kind
+                    || heldControls[i].id != anc.controls[i].id)
+                    return false;
+            }
+            if (heldRes.episodeOccurrence.size() != ancRes.episodeOccurrence.size()) return false;
+            for (const auto &[epId, _] : ancRes.episodeOccurrence) {
+                if (!heldRes.episodeOccurrence.contains(epId)) return false;
+            }
+            return true;
+        };
+
+        const bool exactSameControls = sameControls();
+        const bool matchingControlSet = exactSameControls || sameControlIdentitySet();
+        bool controlIdentityMismatch = !heldControls.empty() && !heldRes.valid;
+        if (!heldControls.empty() && !anc.controls.empty() && heldRes.valid && ancRes.valid) {
+            for (const auto &[verId, heldObs] : heldRes.versionObserved) {
+                if (const auto it = ancRes.versionObserved.find(verId); it != ancRes.versionObserved.end() && it->second != heldObs)
+                    controlIdentityMismatch = true;
+            }
+            for (const auto &[revId, heldRevTarget] : heldRes.revisionTargets) {
+                if (const auto it = ancRes.revisionTargets.find(revId); it != ancRes.revisionTargets.end() && !(it->second == heldRevTarget))
+                    controlIdentityMismatch = true;
+            }
+            for (const auto &[epId, heldEpOcc] : heldRes.episodeOccurrence) {
+                if (const auto it = ancRes.episodeOccurrence.find(epId); it != ancRes.episodeOccurrence.end() && it->second != heldEpOcc)
+                    controlIdentityMismatch = true;
+            }
+            for (const auto &[propId, heldProp] : heldRes.proposalChanges) {
+                if (const auto it = ancRes.proposalChanges.find(propId); it != ancRes.proposalChanges.end() && it->second != heldProp)
+                    controlIdentityMismatch = true;
+            }
+            if (matchingControlSet) {
+                if (heldRes.baselines != ancRes.baselines) controlIdentityMismatch = true;
+                for (const auto &occId : ancRes.referencedOccurrences) {
+                    if (!heldPlaceSet.contains(occId)) controlIdentityMismatch = true;
+                }
+            }
+        }
+
+        bool missingAncControlOcc = false;
+        for (const auto &occId : ancRes.referencedOccurrences) {
+            if (!heldPlaceSet.contains(occId)) {
+                missingAncControlOcc = true;
+                break;
+            }
+        }
+
+        bool hasCurrentHeld = false;
+        for (const auto &occ : heldOccs) hasCurrentHeld |= occ.current;
+        const bool recoverEmptyLegacy = needOccurrences
+            && (sameRevision || baseMatchesAncestor || ancHasNeededTarget);
+        const bool recoverMissingHistory = needHistory && !anc.controls.empty()
+            && (sameRevision || baseMatchesAncestor || ancHasNeededTarget);
+        const bool canRecoverPartial = matchingControlSet
+            && (exactSameControls || missingAncControlOcc || !hasCurrentHeld);
+        const bool recoverPartial = !needOccurrences && !needHistory
+            && (!coordsValid || controlIdentityMismatch
+                || (!hasCurrentHeld && !anc.occurrences.empty()))
+            && !anc.controls.empty() && canRecoverPartial;
+        if (controlIdentityMismatch && !recoverPartial)
+            fail(errorCode, "Archived playlist controls disagree with ancestor occurrence identities");
+
+        bool restoredFromAncestor = false;
+        if (recoverEmptyLegacy || recoverMissingHistory || recoverPartial) {
+            std::map<std::string, std::size_t> heldMap;
+            std::set<RowId> usedPlaces;
+            bool hasCurrent = false;
+            for (std::size_t idx = 0; idx < heldOccs.size(); ++idx) {
+                hasCurrent |= heldOccs[idx].current;
+                if (heldOccs[idx].current && heldOccs[idx].place) usedPlaces.insert(*heldOccs[idx].place);
+                heldMap.emplace(heldOccs[idx].id, idx);
+            }
+
+            if (!hasCurrent) {
+                RowId place = 0;
+                for (const auto &entry : anc.occurrences) {
+                    checkStop();
+                    if (const auto found = heldMap.find(entry.id); found != heldMap.end()) {
+                        heldOccs[found->second].current = true;
+                        heldOccs[found->second].place = place++;
+                    } else {
+                        heldOccs.push_back({entry.id, true, place++, entry.body});
+                    }
+                    restoredFromAncestor = true;
+                }
+                for (const auto &entry : anc.formers) {
+                    checkStop();
+                    if (!heldMap.contains(entry.id)) {
+                        heldOccs.push_back({entry.id, false, std::nullopt, entry.body});
+                        restoredFromAncestor = true;
+                    }
+                }
+            } else {
+                for (std::size_t i = 0; i < anc.occurrences.size(); ++i) {
+                    checkStop();
+                    const auto &entry = anc.occurrences[i];
+                    if (!heldMap.contains(entry.id)) {
+                        const bool fitCurrent = recoverPartial && !usedPlaces.contains(RowId(i));
+                        heldOccs.push_back({entry.id, fitCurrent,
+                            fitCurrent ? std::optional<RowId>(RowId(i)) : std::nullopt, entry.body});
+                        if (fitCurrent) usedPlaces.insert(RowId(i));
+                        restoredFromAncestor = true;
+                    }
+                }
+                for (const auto &entry : anc.formers) {
+                    checkStop();
+                    if (!heldMap.contains(entry.id)) {
+                        heldOccs.push_back({entry.id, false, std::nullopt, entry.body});
+                        restoredFromAncestor = true;
+                    }
+                }
+            }
+
+            sortHeldOccs();
+            if ((recoverMissingHistory || recoverPartial) && !anc.controls.empty()) {
+                std::map<std::string, std::size_t> finalIndex;
+                for (std::size_t idx = 0; idx < heldOccs.size(); ++idx)
+                    finalIndex.emplace(heldOccs[idx].id, idx);
+                std::vector<std::size_t> positions;
+                positions.reserve(anc.occurrences.size() + anc.formers.size());
+                bool identityMap = true;
+                const auto addPlace = [&](const std::string &occId) {
+                    const auto mapped = finalIndex.at(occId);
+                    if (mapped != positions.size()) identityMap = false;
+                    positions.push_back(mapped);
+                };
+                for (const auto &entry : anc.occurrences) addPlace(entry.id);
+                for (const auto &entry : anc.formers) addPlace(entry.id);
+
+                if (needHistory || !identityMap || !exactSameControls) {
+                    heldControls.clear();
+                    RowId control = 0;
+                    if (identityMap) {
+                        for (const auto &entry : anc.controls) {
+                            checkStop();
+                            heldControls.push_back({entry.kind, control++, entry.id, entry.body});
+                        }
+                    } else {
+                        std::vector<std::pair<std::uint64_t, Bytes>> remappedTraces;
+                        const auto flushTraces = [&] {
+                            if (remappedTraces.empty()) return;
+                            std::ranges::sort(remappedTraces, {}, &std::pair<std::uint64_t, Bytes>::first);
+                            for (const auto &[occIdx, raw] : remappedTraces) {
+                                (void)occIdx;
+                                heldControls.push_back({Trace, control++, {}, raw});
+                            }
+                            remappedTraces.clear();
+                        };
+                        for (const auto &entry : anc.controls) {
+                            checkStop();
+                            auto body = decodeRecord(entry.body);
+                            remapPlaylistHistoryPlaces(entry.kind, body, positions);
+                            auto encoded = encodeRecord(body);
+                            if (entry.kind == Trace) {
+                                const auto *occIdx = get<std::uint64_t>(member(body, "occurrence"));
+                                if (!occIdx) fail(errorCode, "Invalid restored trace occurrence index");
+                                remappedTraces.emplace_back(*occIdx, std::move(encoded));
+                            } else {
+                                flushTraces();
+                                heldControls.push_back({entry.kind, control++, entry.id, std::move(encoded)});
+                            }
+                        }
+                        flushTraces();
+                    }
+                    restoredFromAncestor = true;
+                }
+            }
+            if (restoredFromAncestor) heldTargets = collectHeldTargets();
+        }
+
+        if (const auto *ancestorSources = member(anc.header, "sources");
+            (!heldOccs.empty() || !heldControls.empty())
+            && concrete(ancestorSources) && !sourcesPreservePrefix(ancestorSources, member(header, "sources"))) {
+            std::map<std::string, Bytes> ancestorOccBodies;
+            for (const auto &entry : anc.occurrences) ancestorOccBodies.emplace(entry.id, entry.body);
+            for (const auto &entry : anc.formers) ancestorOccBodies.emplace(entry.id, entry.body);
+
+            const auto *ancArr = get<Value::Array>(ancestorSources);
+            const auto *heldArr = concrete(member(header, "sources"))
+                ? get<Value::Array>(member(header, "sources")) : nullptr;
+            const bool rowsFromAncestor = sameRevision || restoredFromAncestor
+                || (needSources && (!heldOccs.empty() || !heldControls.empty()));
+
+            if (rowsFromAncestor) {
+                for (const auto &occ : heldOccs) {
+                    if (ancestorOccBodies.contains(occ.id)) continue;
+                    const auto srcIdx = hasNumericSource(decodeRecord(occ.raw));
+                    if (!srcIdx) continue;
+                    if (!ancArr || *srcIdx >= ancArr->size()
+                        || (heldArr && *srcIdx < heldArr->size()
+                            && encodeRecord((*heldArr)[*srcIdx]) != encodeRecord((*ancArr)[*srcIdx])))
+                        fail(errorCode, "Contradictory archived playlist sources");
+                }
+                setMember(header, "sources", decodeRecord(encodeRecord(*ancestorSources)));
+                headerChanged = true;
+            }
+        }
+        if (allReferencedTargets.empty()) break;
+    }
+
+    rows = buildUnitRows();
+    validateArchivedSectionRows(header, true, rows, checkStop, errorCode, isTargetHeld);
+    return headerChanged;
+} catch (const CodecError &error) {
+    fail(errorCode, std::string("Invalid legacy archived section: ") + error.what());
+} catch (const Failure &failure) {
+    if (failure.error.code == CoreErrorCode::Cancelled || failure.error.code == errorCode) throw;
+    fail(errorCode, failure.error.detail);
 }
 
 bool restoreArchivedActiveFormer(const Database &db, std::string_view playlist, ByteView bytes)

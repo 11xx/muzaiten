@@ -1815,6 +1815,169 @@ def test_survivor_suite(root: Path):
             assert occ_rows == [(s_occ_12, 1, 0), (s_occ_11, 0, None), (s_occ_13, 0, None)], occ_rows
             assert hist_count == 9, hist_count
 
+        # 11k. Lone History survivor inspection validates cut integrity just as
+        # strictly as lone Core and refuses a cut missing a required passage target.
+        hs_hist_only = root / "surv-hs-hist-only"
+        shutil.copytree(gen_dir(hs_prof, hs_gen), hs_hist_only)
+        remove_peer(hs_hist_only, "core")
+        rep_hs_hist = run_json("inspect", hs_hist_only / "history.sqlite", hs_ckpt, *lineage_args(hs_cut))
+        assert rep_hs_hist["relation"] == "at_cut" and rep_hs_hist["changes"] == [], rep_hs_hist
+        cli_hs_hist = run_ctl_json("checkpoint", "survivor", hs_ckpt, *lineage_args(hs_cut),
+                                   hs_hist_only / "history.sqlite", env=no_profile_env())
+        assert cli_hs_hist == rep_hs_hist
+
+        run("inspect", hs_hist_only / "history.sqlite", mp_ckpt, *lineage_args(mp_cut),
+            status=2, contains="recovery_required:")
+        run_ctl("checkpoint", "survivor", mp_ckpt, *lineage_args(mp_cut),
+                hs_hist_only / "history.sqlite", status=1, contains="absent from the checkpoint",
+                env=no_profile_env())
+
+        # 11l. A two-segment cut whose first segment holds the full-history
+        # section defining a referenced proposal and whose second segment
+        # supersedes it without explicit historical envelopes inspects at_cut
+        # for both lone Core and lone History and restores the proposal twice.
+        a7_prof = root / "surv-ancestor-passage"
+        a7_gen = run("mint").strip()
+        run_json("init", a7_prof, a7_gen)
+        a7_env = selected_env(a7_prof, a7_gen)
+        assert imp_mlb(a7_env, hs_a)["playlists"] == 1
+        a7_ckpt = root / "surv-a7-ckpt"
+        a7_ckpt.mkdir(mode=0o700)
+        a7_cut1 = run_json("checkpoint", a7_prof, a7_gen, a7_ckpt, "advance")
+        assert a7_cut1["published"] and len(a7_cut1["segments"]) == 1
+
+        assert imp_mlb(a7_env, hs_a, hs_b)["playlists"] == 1
+        con = sqlite3.connect(gen_dir(a7_prof, a7_gen) / "core.sqlite")
+        try:
+            with con:
+                con.execute("DELETE FROM ops_portable_inert WHERE lower(hex(digest))=?", (hs_a[1],))
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            con.close()
+        a7_cut2 = run_json("checkpoint", a7_prof, a7_gen, a7_ckpt, "advance")
+        assert a7_cut2["published"] and len(a7_cut2["segments"]) == 2
+        a7_ns = a7_ckpt / f"{a7_cut2['installation']}_{a7_cut2['core_origin']}_{a7_cut2['history_origin']}"
+        a7_seg1 = a7_ns / f"{a7_cut2['segments'][0]['generation']}.mlb"
+        a7_seg2 = a7_ns / f"{a7_cut2['segments'][1]['generation']}.mlb"
+        a7_seg2_rows = [json.loads(line) for line in subprocess.run(
+            [str(codec), "dump", str(a7_seg2), "--base", str(a7_seg1), "--profile", "muzaiten"],
+            capture_output=True, text=True, check=True, timeout=60,
+        ).stdout.splitlines()]
+        assert not any(
+            row.get("ext", {}).get("kind") == "org.muzaiten.recovery-historical-section/1"
+            for row in a7_seg2_rows
+        ), a7_seg2_rows
+
+        a7_core = root / "surv-a7-core"
+        shutil.copytree(gen_dir(a7_prof, a7_gen), a7_core)
+        remove_peer(a7_core, "history")
+        rep_a7_core = run_json("inspect", a7_core / "core.sqlite", a7_ckpt, *lineage_args(a7_cut2))
+        assert rep_a7_core["relation"] == "at_cut" and rep_a7_core["changes"] == [], rep_a7_core
+        cli_a7_core = run_ctl_json("checkpoint", "survivor", a7_ckpt, *lineage_args(a7_cut2),
+                                   a7_core / "core.sqlite", env=no_profile_env())
+        assert cli_a7_core == rep_a7_core
+
+        a7_hist = root / "surv-a7-hist"
+        shutil.copytree(gen_dir(a7_prof, a7_gen), a7_hist)
+        remove_peer(a7_hist, "core")
+        rep_a7_hist = run_json("inspect", a7_hist / "history.sqlite", a7_ckpt, *lineage_args(a7_cut2))
+        assert rep_a7_hist["relation"] == "at_cut" and rep_a7_hist["changes"] == [], rep_a7_hist
+        cli_a7_hist = run_ctl_json("checkpoint", "survivor", a7_ckpt, *lineage_args(a7_cut2),
+                                   a7_hist / "history.sqlite", env=no_profile_env())
+        assert cli_a7_hist == rep_a7_hist
+
+        a7_r1 = root / "surv-a7-r1"
+        a7_res1 = run_json("restore", a7_ckpt, *lineage_args(a7_cut2), a7_r1, "restore-a7-1")
+        a7_rebackup = root / "surv-a7-rebackup"
+        a7_rebackup.mkdir(mode=0o700)
+        a7_recut = run_json("checkpoint", a7_r1, a7_res1["installation"], a7_rebackup, "advance")
+        a7_r2 = root / "surv-a7-r2"
+        a7_res2 = run_json("restore", a7_rebackup, *lineage_args(a7_recut), a7_r2, "restore-a7-2")
+        for tag, rdir, rgen in (("r1", a7_r1, a7_res1["installation"]), ("r2", a7_r2, a7_res2["installation"])):
+            with sqlite3.connect(gen_dir(rdir, rgen) / "core.sqlite") as adb:
+                prop_rows = adb.execute(
+                    "SELECT body FROM ops_portable_inert WHERE kind='proposal'"
+                ).fetchall()
+                assert any(s_prop_30.encode() in b for (b,) in prop_rows), (tag, prop_rows)
+
+        # 11m. Removing only former occurrence 11 from the retirement tip of a
+        # two-segment pre-manifest chain (keeping current occurrence 12 and all
+        # eight controls) reconstructs the partial archive from the active
+        # ancestor so unchanged lone Core and lone History inspect at_cut with
+        # zero changes and own restore recovers every occurrence and control.
+        pr_prof = root / "surv-partial-legacy-ret"
+        pr_gen = run("mint").strip()
+        run_json("init", pr_prof, pr_gen)
+        pr_env = selected_env(pr_prof, pr_gen)
+        pr_a = write_mlb("pr-a", 795, s_full_sec, s_full_rows, shared=[s_rec])
+        pr_ret = write_mlb("pr-ret", 796, {
+            "kind": "playlist", "playlist": s_playlist, "revision": s_rev_31,
+            "base_revision": s_rev_31, "retired": True, "name": "Retired",
+        }, parents=[pr_a])
+        assert imp_mlb(pr_env, pr_a)["playlists"] == 1
+        pr_ckpt = root / "surv-pr-ckpt"
+        pr_ckpt.mkdir(mode=0o700)
+        assert run_json("checkpoint", pr_prof, pr_gen, pr_ckpt, "advance")["published"]
+        assert imp_mlb(pr_env, pr_a, pr_ret)["playlists"] == 1
+        pr_cut2 = run_json("checkpoint", pr_prof, pr_gen, pr_ckpt, "advance")
+        assert len(pr_cut2["segments"]) == 2
+        pr_ns = pr_ckpt / f"{pr_cut2['installation']}_{pr_cut2['core_origin']}_{pr_cut2['history_origin']}"
+        pr_seg1 = pr_ns / f"{pr_cut2['segments'][0]['generation']}.mlb"
+        pr_seg2 = pr_ns / f"{pr_cut2['segments'][1]['generation']}.mlb"
+        pr_seg2_rows = [json.loads(line) for line in subprocess.run(
+            [str(codec), "dump", str(pr_seg2), "--base", str(pr_seg1), "--profile", "muzaiten"],
+            capture_output=True, text=True, check=True, timeout=60,
+        ).stdout.splitlines()]
+        pr_partial = []
+        pr_dropped_former = 0
+        for row in pr_seg2_rows:
+            if "trailer" in row:
+                continue
+            ext = row.get("ext")
+            if ext and ext["kind"] == "org.muzaiten.recovery-section-archive/1":
+                continue
+            if ext and ext["kind"] == "org.muzaiten.recovery-retired-section-row/1":
+                if ext["value"].get("record") == "former":
+                    pr_dropped_former += 1
+                    continue
+                row = json.loads(json.dumps(row))
+                row["ext"]["value"].pop("snapshot", None)
+            pr_partial.append(row)
+        assert pr_dropped_former == 1, pr_dropped_former
+        pr_seg2_sha = run("encode-mlb", pr_seg2, input_bytes="".join(
+            json.dumps(r, separators=(",", ":")) + "\n" for r in pr_partial).encode()).strip()
+        pr_manifest = pr_ns / "current.cbor"
+        pr_manifest.write_bytes(pr_manifest.read_bytes().replace(
+            bytes.fromhex(pr_cut2["segments"][1]["sha256"]), bytes.fromhex(pr_seg2_sha)))
+        pr_cut2["segments"][1]["sha256"] = pr_seg2_sha
+        pr_cut2["tip"]["sha256"] = pr_seg2_sha
+
+        pr_core = root / "surv-pr-core"
+        shutil.copytree(gen_dir(pr_prof, pr_gen), pr_core)
+        remove_peer(pr_core, "history")
+        rep_pr = run_json("inspect", pr_core / "core.sqlite", pr_ckpt, *lineage_args(pr_cut2))
+        assert rep_pr["relation"] == "at_cut" and rep_pr["changes"] == [], rep_pr
+        cli_pr = run_ctl_json("checkpoint", "survivor", pr_ckpt, *lineage_args(pr_cut2),
+                              pr_core / "core.sqlite", env=no_profile_env())
+        assert cli_pr == rep_pr
+
+        pr_hist = root / "surv-pr-hist"
+        shutil.copytree(gen_dir(pr_prof, pr_gen), pr_hist)
+        remove_peer(pr_hist, "core")
+        rep_pr_hist = run_json("inspect", pr_hist / "history.sqlite", pr_ckpt, *lineage_args(pr_cut2))
+        assert rep_pr_hist["relation"] == "at_cut" and rep_pr_hist["changes"] == [], rep_pr_hist
+
+        pr_restored = root / "surv-pr-restored"
+        pr_res = run_json("restore", pr_ckpt, *lineage_args(pr_cut2), pr_restored, "restore-pr-1")
+        with sqlite3.connect(gen_dir(pr_restored, pr_res["installation"]) / "core.sqlite") as pdb:
+            occ_rows = pdb.execute(
+                "SELECT i.public_id, o.current, o.place FROM occurrence o JOIN identity i ON i.rid=o.occurrence_rid "
+                "ORDER BY o.current DESC, o.place, i.public_id"
+            ).fetchall()
+            hist_count = pdb.execute("SELECT count(*) FROM playlist_history").fetchone()[0]
+            assert occ_rows == [(s_occ_12, 1, 0), (s_occ_11, 0, None)], occ_rows
+            assert hist_count == 8, hist_count
+
     print("Verified Core and History survivor inspection, CLI route, genre settings, bounded pending work, lock preservation, WAL/journal/witness recovery and refusal preservation")
 
 
