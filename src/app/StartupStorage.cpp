@@ -6,6 +6,7 @@
 #include "db/SqlUtil.h"
 #include "features/FeatureStore.h"
 
+#include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QMap>
@@ -17,9 +18,39 @@
 
 #include <algorithm>
 #include <optional>
+#include <sys/stat.h>
 
 namespace StartupStorage {
 namespace {
+
+struct DirectoryStat {
+    dev_t dev = 0;
+    ino_t ino = 0;
+    mode_t mode = 0;
+
+    bool sameDirectory(const DirectoryStat &other) const
+    {
+        return dev == other.dev && ino == other.ino;
+    }
+
+    bool isOwnerOnly() const
+    {
+        constexpr mode_t unwanted = 0077 | S_ISUID | S_ISGID | S_ISVTX;
+        return (mode & unwanted) == 0;
+    }
+};
+
+std::optional<DirectoryStat> statDirectory(const QString &path)
+{
+    if (path.isEmpty()) {
+        return std::nullopt;
+    }
+    struct stat info{};
+    if (::stat(QFile::encodeName(path).constData(), &info) != 0 || !S_ISDIR(info.st_mode)) {
+        return std::nullopt;
+    }
+    return DirectoryStat{info.st_dev, info.st_ino, info.st_mode};
+}
 
 struct StorageProbe {
     QString name;
@@ -184,10 +215,20 @@ Report inspect(const StoreGeneration &generation, bool legacyStores)
         const QString error = inspectStore(store, generation.profile().cache);
         if (!error.isEmpty()) report.issues.append({store.name, store.path, error, store.owner.has_value()});
     }
+    const auto profileConfigStat = statDirectory(profileConfigPath);
+    const auto runtimeConfigStat = statDirectory(runtimeConfigPath);
+    if (!profileConfigError.isEmpty() && profileConfigStat && profileConfigStat->isOwnerOnly()) {
+        profileConfigError.clear();
+    }
+    if (!runtimeConfigError.isEmpty() && runtimeConfigStat && runtimeConfigStat->isOwnerOnly()) {
+        runtimeConfigError.clear();
+    }
+    const bool samePhysicalConfig = profileConfigStat && runtimeConfigStat
+        && profileConfigStat->sameDirectory(*runtimeConfigStat);
     if (!profileConfigError.isEmpty()) {
         report.issues.append({QStringLiteral("config"), profileConfigPath, profileConfigError, false});
     }
-    if (!runtimeConfigError.isEmpty()) {
+    if (!runtimeConfigError.isEmpty() && !(samePhysicalConfig && !profileConfigError.isEmpty())) {
         report.issues.append({QStringLiteral("config"), runtimeConfigPath, runtimeConfigError, false});
     }
     return report;

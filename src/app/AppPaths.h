@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QString>
+#include <QStringList>
 
 // Resolves the application's on-disk locations following the XDG Base Directory
 // spec, with explicit overrides. Directory accessors create directories when
@@ -32,6 +33,7 @@ struct Profile {
     bool stateExplicit = false;
     bool cacheExplicit = false;
     bool configExplicit = false;
+    QStringList protectedExplicitPaths = {};
 
     QString installationPath() const { return root.isEmpty() ? data : root; }
 };

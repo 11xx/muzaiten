@@ -2006,8 +2006,147 @@ private slots:
             QCOMPARE(modeOf(realData2) & 0700, mode_t(0700));
             QCOMPARE(openProbe(realState2, true).result, SecretResult::Ok);
             QCOMPARE(openProbe(realState2, false).result, SecretResult::Ok);
+
+            // Relative dangling state aliases containing missing/.. resolve to the
+            // configured state directory so sibling data creation keeps state at 0700.
+            {
+                const QString dottedBase1 = base.filePath(u"dotted-alias-child"_s);
+                QCOMPARE(::mkdir(QFile::encodeName(dottedBase1).constData(), 0700), 0);
+                const QString dottedStateLink1 = QDir(dottedBase1).filePath(u"state-link"_s);
+                QCOMPARE(::symlink("state/missing/..", QFile::encodeName(dottedStateLink1).constData()), 0);
+                const QString dottedRealState1 = QDir(dottedBase1).filePath(u"state"_s);
+                const QString dottedData1 = QDir(dottedBase1).filePath(u"state/missing/data"_s);
+                qApp->setProperty("muzaiten.stateDir", dottedStateLink1);
+                qApp->setProperty("muzaiten.dataDir", dottedData1);
+                const AppPaths::Profile dottedProfile1 = AppPaths::resolveProfile();
+                QCOMPARE(AppPaths::dataDir(dottedProfile1, true), dottedData1);
+                QCOMPARE(AppPaths::stateDir(dottedProfile1, true), dottedStateLink1);
+                struct stat linkStat{};
+                struct stat realStat{};
+                QCOMPARE(::stat(QFile::encodeName(dottedStateLink1).constData(), &linkStat), 0);
+                QCOMPARE(::stat(QFile::encodeName(dottedRealState1).constData(), &realStat), 0);
+                QCOMPARE(linkStat.st_dev, realStat.st_dev);
+                QCOMPARE(linkStat.st_ino, realStat.st_ino);
+                QCOMPARE(realStat.st_mode & 0077, mode_t(0));
+                QCOMPARE(realStat.st_mode & 0700, mode_t(0700));
+                QCOMPARE(modeOf(dottedData1) & 0077, mode_t(0));
+                QCOMPARE(modeOf(dottedData1) & 0700, mode_t(0700));
+                QCOMPARE(openProbe(dottedRealState1, true).result, SecretResult::Ok);
+
+                const QString dottedBase2 = base.filePath(u"dotted-alias-sibling"_s);
+                QCOMPARE(::mkdir(QFile::encodeName(dottedBase2).constData(), 0700), 0);
+                const QString dottedStateLink2 = QDir(dottedBase2).filePath(u"state-link"_s);
+                QCOMPARE(::symlink("missing/../state", QFile::encodeName(dottedStateLink2).constData()), 0);
+                const QString dottedRealState2 = QDir(dottedBase2).filePath(u"state"_s);
+                const QString dottedData2 = QDir(dottedRealState2).filePath(u"data"_s);
+                qApp->setProperty("muzaiten.stateDir", dottedStateLink2);
+                qApp->setProperty("muzaiten.dataDir", dottedData2);
+                const AppPaths::Profile dottedProfile2 = AppPaths::resolveProfile();
+                QCOMPARE(AppPaths::dataDir(dottedProfile2, true), dottedData2);
+                QCOMPARE(modeOf(dottedRealState2) & 0077, mode_t(0));
+                QCOMPARE(modeOf(dottedRealState2) & 0700, mode_t(0700));
+                QCOMPARE(AppPaths::stateDir(dottedProfile2, true), dottedStateLink2);
+                QCOMPARE(::stat(QFile::encodeName(dottedStateLink2).constData(), &linkStat), 0);
+                QCOMPARE(::stat(QFile::encodeName(dottedRealState2).constData(), &realStat), 0);
+                QCOMPARE(linkStat.st_dev, realStat.st_dev);
+                QCOMPARE(linkStat.st_ino, realStat.st_ino);
+                QCOMPARE(realStat.st_mode & 0077, mode_t(0));
+                QCOMPARE(realStat.st_mode & 0700, mode_t(0700));
+                QCOMPARE(openProbe(dottedRealState2, true).result, SecretResult::Ok);
+
+                // Unresolved profile targets preserve restrictive 0700 ancestor creation.
+                const QString loopBase = base.filePath(u"unresolved-loop-base"_s);
+                QCOMPARE(::mkdir(QFile::encodeName(loopBase).constData(), 0700), 0);
+                const QString loopA = QDir(loopBase).filePath(u"loop-a"_s);
+                const QString loopB = QDir(loopBase).filePath(u"loop-b"_s);
+                QCOMPARE(::symlink("loop-b", QFile::encodeName(loopA).constData()), 0);
+                QCOMPARE(::symlink("loop-a", QFile::encodeName(loopB).constData()), 0);
+                const QString ambiguousParent = QDir(loopBase).filePath(u"ambiguous-parent"_s);
+                const QString ambiguousData = QDir(ambiguousParent).filePath(u"data"_s);
+                qApp->setProperty("muzaiten.stateDir", loopA);
+                qApp->setProperty("muzaiten.dataDir", ambiguousData);
+                const AppPaths::Profile loopProfile = AppPaths::resolveProfile();
+                QCOMPARE(AppPaths::dataDir(loopProfile, true), ambiguousData);
+                QCOMPARE(modeOf(ambiguousParent) & 0077, mode_t(0));
+                QCOMPARE(modeOf(ambiguousParent) & 0700, mode_t(0700));
+                QCOMPARE(modeOf(ambiguousData) & 0077, mode_t(0));
+                QCOMPARE(modeOf(ambiguousData) & 0700, mode_t(0700));
+            }
+
+            // Dangling absolute and relative state aliases (both parent and leaf)
+            // create missing targets at 0700 even when stateDir runs before dataDir.
+            for (const bool absoluteTarget : {false, true}) {
+                const QString suffix = absoluteTarget ? u"abs"_s : u"rel"_s;
+                const QString danglingBase = base.filePath(u"dangling-state-"_s + suffix);
+                QCOMPARE(::mkdir(QFile::encodeName(danglingBase).constData(), 0700), 0);
+
+                // Parent dangling alias.
+                const QString parentAlias = QDir(danglingBase).filePath(u"parent-alias"_s);
+                const QString parentTarget = QDir(danglingBase).filePath(u"missing-parent"_s);
+                const QByteArray parentLinkValue = absoluteTarget
+                    ? QFile::encodeName(parentTarget)
+                    : QByteArray("missing-parent");
+                QCOMPARE(::symlink(parentLinkValue.constData(), QFile::encodeName(parentAlias).constData()), 0);
+                const QString stateViaParent = QDir(parentAlias).filePath(u"state"_s);
+                const QString realParentState = QDir(parentTarget).filePath(u"state"_s);
+                const QString realParentData = QDir(realParentState).filePath(u"data"_s);
+                qApp->setProperty("muzaiten.stateDir", stateViaParent);
+                qApp->setProperty("muzaiten.dataDir", realParentData);
+                const AppPaths::Profile parentProfile = AppPaths::resolveProfile();
+                QCOMPARE(AppPaths::stateDir(parentProfile, true), stateViaParent);
+                QCOMPARE(modeOf(realParentState) & 0077, mode_t(0));
+                QCOMPARE(modeOf(realParentState) & 0700, mode_t(0700));
+                QCOMPARE(AppPaths::dataDir(parentProfile, true), realParentData);
+                QCOMPARE(modeOf(realParentData) & 0077, mode_t(0));
+                QCOMPARE(modeOf(realParentData) & 0700, mode_t(0700));
+                QCOMPARE(openProbe(realParentState, true).result, SecretResult::Ok);
+
+                // Leaf dangling alias.
+                const QString leafAlias = QDir(danglingBase).filePath(u"leaf-alias"_s);
+                const QString realLeafState = QDir(danglingBase).filePath(u"missing-leaf-state"_s);
+                const QByteArray leafLinkValue = absoluteTarget
+                    ? QFile::encodeName(realLeafState)
+                    : QByteArray("missing-leaf-state");
+                QCOMPARE(::symlink(leafLinkValue.constData(), QFile::encodeName(leafAlias).constData()), 0);
+                const QString realLeafData = QDir(realLeafState).filePath(u"data"_s);
+                qApp->setProperty("muzaiten.stateDir", leafAlias);
+                qApp->setProperty("muzaiten.dataDir", realLeafData);
+                const AppPaths::Profile leafProfile = AppPaths::resolveProfile();
+                QCOMPARE(AppPaths::stateDir(leafProfile, true), leafAlias);
+                QCOMPARE(modeOf(realLeafState) & 0077, mode_t(0));
+                QCOMPARE(modeOf(realLeafState) & 0700, mode_t(0700));
+                QCOMPARE(AppPaths::dataDir(leafProfile, true), realLeafData);
+                QCOMPARE(modeOf(realLeafData) & 0077, mode_t(0));
+                QCOMPARE(modeOf(realLeafData) & 0700, mode_t(0700));
+                QCOMPARE(openProbe(realLeafState, true).result, SecretResult::Ok);
+            }
             qApp->setProperty("muzaiten.dataDir", QVariant());
             qApp->setProperty("muzaiten.stateDir", QVariant());
+
+            // Protected explicit paths carried onto a derived runtime profile preserve
+            // the target directory's mode even when accessed through a managed runtime category.
+            {
+                const QString derivedRoot = base.filePath(u"derived-protected-root"_s);
+                const QString derivedConfig = QDir(derivedRoot).filePath(u"config"_s);
+                QVERIFY(QDir().mkpath(derivedRoot));
+                QCOMPARE(::mkdir(QFile::encodeName(derivedConfig).constData(), 0755), 0);
+                QCOMPARE(::chmod(QFile::encodeName(derivedConfig).constData(), 02755), 0);
+                const QString explicitAlias = base.filePath(u"derived-explicit-alias"_s);
+                QCOMPARE(::symlink(QFile::encodeName(derivedConfig).constData(),
+                                   QFile::encodeName(explicitAlias).constData()), 0);
+                AppPaths::Profile derivedProfile{
+                    derivedRoot,
+                    QDir(derivedRoot).filePath(u"data"_s),
+                    QDir(derivedRoot).filePath(u"state"_s),
+                    QDir(derivedRoot).filePath(u"cache"_s),
+                    derivedConfig,
+                };
+                derivedProfile.protectedExplicitPaths = {explicitAlias};
+                QString configErr;
+                QCOMPARE(AppPaths::configDir(derivedProfile, true, &configErr), derivedConfig);
+                QVERIFY(configErr.isEmpty());
+                QCOMPARE(modeOf(derivedConfig) & 07777, mode_t(02755));
+            }
 
             // An explicit override for one category sharing a pre-existing 02775 default directory
             // for another category suppresses automatic repair on that directory (direct or via symlink).

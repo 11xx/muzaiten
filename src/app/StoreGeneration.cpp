@@ -120,6 +120,16 @@ AppPaths::Profile bridgeProfile(const AppPaths::Profile &profile, const QString 
     if (native != StorePaths::absolute(root))
         throw StoreGeneration::Refusal(root, QStringLiteral("The bridge runtime directory uses an alias"));
     AppPaths::Profile result{root, child(root, "data"), child(root, "state"), child(root, "cache"), child(root, "config")};
+    result.protectedExplicitPaths = profile.protectedExplicitPaths;
+    const auto protectExplicit = [&result](const QString &path, bool isExplicit) {
+        if (isExplicit && !path.isEmpty() && !result.protectedExplicitPaths.contains(path)) {
+            result.protectedExplicitPaths.append(path);
+        }
+    };
+    protectExplicit(profile.data, profile.dataExplicit);
+    protectExplicit(profile.state, profile.stateExplicit);
+    protectExplicit(profile.cache, profile.cacheExplicit);
+    protectExplicit(profile.config, profile.configExplicit);
     validateContainedProfile(result, native, {});
     return result;
 }

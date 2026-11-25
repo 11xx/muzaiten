@@ -8,11 +8,17 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 APP = Path(sys.argv.pop(1)).resolve()
+CTL = APP.with_name("muzaitenctl")
+CONTRACT = Path(__file__).resolve().parent / "musicdata/contract.tar.gz"
 STORES = {"library": "data/library.sqlite", "playlists": "data/playlists.sqlite",
           "state": "state/state.sqlite", "history": "data/history.sqlite"}
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "bridge"))
+import legacy_fixture
 
 
 class StartupStorageTest(unittest.TestCase):
@@ -309,6 +315,312 @@ class StartupStorageTest(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(config_dir.stat().st_mode), 0o300)
             finally:
                 config_dir.chmod(0o700)
+
+    def _clean_env(self, root):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("MUZAITEN_")}
+        for kind in ("DATA", "STATE", "CACHE", "CONFIG"):
+            env[f"XDG_{kind}_HOME"] = str(root / f"xdg-{kind.lower()}")
+        run_dir = root / "run"
+        run_dir.mkdir(mode=0o700, exist_ok=True)
+        env.update(
+            QT_QPA_PLATFORM="offscreen",
+            MUZAITEN_DEMO_SILENT_AUDIO="1",
+            XDG_RUNTIME_DIR=str(run_dir),
+            TMPDIR=str(root),
+            LISTENBRAINZ_TOKEN="",
+            LASTFM_API_KEY="",
+            LASTFM_SHARED_SECRET="",
+        )
+        return env
+
+    def _wait_for_ipc_status(self, proc, ctl_env, timeout=15):
+        deadline = time.monotonic() + timeout
+        last_err = ""
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                _, stderr = proc.communicate(timeout=5)
+                self.fail(f"muzaiten exited early with code {proc.returncode}: {stderr}")
+            status = subprocess.run(
+                [str(CTL), "--json", "status"],
+                env=ctl_env, capture_output=True, text=True, timeout=6,
+            )
+            if status.returncode == 0:
+                return json.loads(status.stdout)
+            last_err = status.stderr
+            time.sleep(0.05)
+        self.fail(f"Timed out waiting for muzaiten IPC status: {last_err}")
+
+    def _prepare_confirmed_isolated_bridge(self, tmp_path):
+        root = tmp_path / "source"
+        data = root / "data"
+        state = root / "state"
+        workspace = tmp_path / "workspace"
+        root.mkdir(mode=0o700)
+        state.mkdir(mode=0o700)
+        workspace.mkdir(mode=0o700)
+        legacy_fixture.seed(CONTRACT, data)
+        (data / ".synthetic-legacy-bridge").unlink()
+        (data / "observations.json").unlink()
+        shutil.move(data / "state.sqlite", state / "state.sqlite")
+        env = self._clean_env(tmp_path)
+        env["MUZAITEN_STATE_ROOT"] = str(root)
+        env["MUZAITEN_STORE_GENERATION"] = "legacy"
+        base_cmd = [str(CTL), "--json", "legacy-bridge"]
+
+        inspected = subprocess.run(base_cmd + ["inspect"], env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(inspected.returncode, 0, inspected.stderr)
+        source_digest = json.loads(inspected.stdout)["source_digest"]
+
+        prepared = subprocess.run(
+            base_cmd + ["prepare", str(workspace), "bridge-storage-test", source_digest],
+            env=env, capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(prepared.returncode, 0, prepared.stderr)
+        receipt = json.loads(prepared.stdout)
+        generation = receipt["generation"]
+
+        confirmed = subprocess.run(
+            base_cmd + [
+                "confirm", str(workspace), "bridge-storage-test",
+                source_digest, receipt["preparation_digest"], "--prior", "legacy",
+            ],
+            env=env, capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(confirmed.returncode, 0, confirmed.stderr)
+        self.assertEqual(json.loads(confirmed.stdout)["selected"], generation)
+
+        selected_env = dict(env, MUZAITEN_STORE_GENERATION="selected")
+        runtime_config = data / "generations" / generation / "bridge-runtime/config"
+        return root, generation, runtime_config, selected_env
+
+    def test_dangling_dotted_state_alias_creates_private_state_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = self._clean_env(root)
+
+            # Case 1: relative alias state/missing/.. becomes valid when sibling data creates missing.
+            case1 = root / "child-dotdot"
+            case1.mkdir(mode=0o700)
+            state_alias1 = case1 / "state-link"
+            state_alias1.symlink_to("state/missing/..", target_is_directory=True)
+            real_state1 = case1 / "state"
+            data_dir1 = case1 / "state/missing/data"
+            result = subprocess.run(
+                [str(APP), "--check-storage", "--state-dir", str(state_alias1), "--data-dir", str(data_dir1)],
+                env=env, capture_output=True, text=True, timeout=15, umask=0o002,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads(result.stdout.strip().splitlines()[-1])
+            self.assertEqual(report["code"], "ready")
+            self.assertTrue(os.path.samefile(state_alias1, real_state1))
+            for created in (real_state1, data_dir1):
+                mode = stat.S_IMODE(created.stat().st_mode)
+                self.assertEqual(mode & 0o077, 0)
+                self.assertEqual(mode & 0o700, 0o700)
+
+            # Case 2: relative alias missing/../state resolves through missing/.. to state.
+            case2 = root / "sibling-dotdot"
+            case2.mkdir(mode=0o700)
+            state_alias2 = case2 / "state-link"
+            state_alias2.symlink_to("missing/../state", target_is_directory=True)
+            real_state2 = case2 / "state"
+            data_dir2 = real_state2 / "data"
+            result = subprocess.run(
+                [str(APP), "--check-storage", "--state-dir", str(state_alias2), "--data-dir", str(data_dir2)],
+                env=env, capture_output=True, text=True, timeout=15, umask=0o002,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads(result.stdout.strip().splitlines()[-1])
+            self.assertEqual(report["code"], "ready")
+            self.assertTrue(os.path.samefile(state_alias2, real_state2))
+            for created in (real_state2, data_dir2):
+                mode = stat.S_IMODE(created.stat().st_mode)
+                self.assertEqual(mode & 0o077, 0)
+                self.assertEqual(mode & 0o700, 0o700)
+
+    def test_fresh_desktop_startup_through_dangling_state_alias(self):
+        self.assertTrue(CTL.is_file(), f"Missing muzaitenctl next to {APP}")
+        for kind in ("parent", "leaf"):
+            for absolute_target in (False, True):
+                with self.subTest(kind=kind, absolute=absolute_target), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    env = self._clean_env(root)
+                    if kind == "parent":
+                        missing_parent = root / "missing-parent"
+                        alias = root / "state-parent-alias"
+                        alias.symlink_to(
+                            str(missing_parent) if absolute_target else "missing-parent",
+                            target_is_directory=True,
+                        )
+                        state_arg = alias / "state"
+                        real_state = missing_parent / "state"
+                    else:
+                        real_state = root / "missing-state"
+                        alias = root / "state-leaf-alias"
+                        alias.symlink_to(
+                            str(real_state) if absolute_target else "missing-state",
+                            target_is_directory=True,
+                        )
+                        state_arg = alias
+                    real_data = real_state / "data"
+
+                    ctl_env = dict(env, MUZAITEN_STATE_DIR=str(state_arg), MUZAITEN_DATA_DIR=str(real_data))
+                    with subprocess.Popen(
+                        [str(APP), "--state-dir", str(state_arg), "--data-dir", str(real_data)],
+                        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, umask=0o002,
+                    ) as app:
+                        try:
+                            status = self._wait_for_ipc_status(app, ctl_env)
+                            self.assertIsInstance(status, dict)
+                        finally:
+                            if app.poll() is None:
+                                app.terminate()
+                            try:
+                                app.communicate(timeout=10)
+                            except subprocess.TimeoutExpired:
+                                app.kill()
+                                app.communicate()
+
+                    self.assertTrue(os.path.samefile(state_arg, real_state))
+                    for created in (real_state, real_data):
+                        mode = stat.S_IMODE(created.stat().st_mode)
+                        self.assertEqual(mode & 0o077, 0)
+                        self.assertEqual(mode & 0o700, 0o700)
+
+    def test_confirmed_bridge_runtime_config_preserves_explicit_cache_bind_mount(self):
+        if os.geteuid() == 0:
+            self.skipTest("root bypasses permissions")
+        if shutil.which("bwrap") is None:
+            self.skipTest("bwrap is required for bind-mount verification")
+        self.assertTrue(CTL.is_file(), f"Missing muzaitenctl next to {APP}")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            root, generation, runtime_config, selected_env = self._prepare_confirmed_isolated_bridge(tmp_path)
+            shared_phys = tmp_path / "shared-explicit-cache"
+            shared_phys.mkdir(mode=0o755)
+            shared_phys.chmod(0o2755)
+            explicit_cache = root / "explicit-cache"
+            explicit_cache.mkdir(mode=0o700)
+            runtime_config.mkdir(parents=True, mode=0o700, exist_ok=True)
+            self.assertEqual(stat.S_IMODE(shared_phys.stat().st_mode), 0o2755)
+
+            bwrap_prefix = [
+                "bwrap", "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+                "--bind", str(tmp_path), str(tmp_path),
+                "--bind", str(shared_phys), str(explicit_cache),
+                "--bind", str(shared_phys), str(runtime_config),
+                "--",
+            ]
+
+            check = subprocess.run(
+                bwrap_prefix + [str(APP), "--check-storage", "--state-root", str(root), "--cache-dir", str(explicit_cache)],
+                env=selected_env, capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(check.returncode, 0, check.stderr)
+            report = json.loads(check.stdout.strip().splitlines()[-1])
+            self.assertEqual(report["code"], "ready", report)
+            self.assertEqual(stat.S_IMODE(shared_phys.stat().st_mode), 0o2755)
+
+            with subprocess.Popen(
+                bwrap_prefix + [str(APP), "--state-root", str(root), "--cache-dir", str(explicit_cache)],
+                env=selected_env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+            ) as app:
+                try:
+                    status = self._wait_for_ipc_status(app, selected_env)
+                    self.assertEqual(status.get("generation"), generation)
+                finally:
+                    if app.poll() is None:
+                        app.terminate()
+                    try:
+                        app.communicate(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        app.kill()
+                        app.communicate()
+
+            self.assertEqual(stat.S_IMODE(shared_phys.stat().st_mode), 0o2755)
+
+    def test_confirmed_bridge_config_health_reconciles_physical_inode(self):
+        if os.geteuid() == 0:
+            self.skipTest("root bypasses permissions")
+        if shutil.which("bwrap") is None:
+            self.skipTest("bwrap is required for bind-mount verification")
+        self.assertTrue(CTL.is_file(), f"Missing muzaitenctl next to {APP}")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            root, _, runtime_config, selected_env = self._prepare_confirmed_isolated_bridge(tmp_path)
+            home_config = root / "config"
+            home_config.mkdir(mode=0o700, exist_ok=True)
+            runtime_config.mkdir(parents=True, mode=0o700, exist_ok=True)
+
+            shared_phys = tmp_path / "shared-config-phys"
+            shared_phys.mkdir(mode=0o755)
+            shared_phys.chmod(0o755)
+
+            # Case 1: two read-only bind views to one physical 0755 directory report one optional config issue.
+            two_ro = subprocess.run(
+                [
+                    "bwrap", "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+                    "--bind", str(tmp_path), str(tmp_path),
+                    "--ro-bind", str(shared_phys), str(home_config),
+                    "--ro-bind", str(shared_phys), str(runtime_config),
+                    "--", str(APP), "--check-storage", "--state-root", str(root),
+                ],
+                env=selected_env, capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(two_ro.returncode, 0, two_ro.stderr)
+            two_ro_report = json.loads(two_ro.stdout.strip().splitlines()[-1])
+            self.assertTrue(two_ro_report["ok"])
+            self.assertEqual(two_ro_report["code"], "degraded")
+            self.assertEqual(len(two_ro_report["issues"]), 1, two_ro_report)
+            self.assertEqual(two_ro_report["issues"][0]["store"], "config")
+            self.assertFalse(two_ro_report["issues"][0]["required"])
+            self.assertEqual(stat.S_IMODE(shared_phys.stat().st_mode), 0o755)
+
+            # Case 2: home read-only + runtime writable bind view to the same 0755 directory
+            # repairs to 0700 and reports ready immediately on the first invocation.
+            mixed = subprocess.run(
+                [
+                    "bwrap", "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+                    "--bind", str(tmp_path), str(tmp_path),
+                    "--ro-bind", str(shared_phys), str(home_config),
+                    "--bind", str(shared_phys), str(runtime_config),
+                    "--", str(APP), "--check-storage", "--state-root", str(root),
+                ],
+                env=selected_env, capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(mixed.returncode, 0, mixed.stderr)
+            mixed_report = json.loads(mixed.stdout.strip().splitlines()[-1])
+            self.assertTrue(mixed_report["ok"])
+            self.assertEqual(mixed_report["code"], "ready", mixed_report)
+            self.assertEqual(mixed_report["issues"], [])
+            self.assertEqual(stat.S_IMODE(shared_phys.stat().st_mode), 0o700)
+
+            # Case 3: two distinct physical 0755 directories both read-only report two separate config issues.
+            phys_home = tmp_path / "distinct-home-config"
+            phys_runtime = tmp_path / "distinct-runtime-config"
+            phys_home.mkdir(mode=0o755)
+            phys_home.chmod(0o755)
+            phys_runtime.mkdir(mode=0o755)
+            phys_runtime.chmod(0o755)
+            distinct_ro = subprocess.run(
+                [
+                    "bwrap", "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+                    "--bind", str(tmp_path), str(tmp_path),
+                    "--ro-bind", str(phys_home), str(home_config),
+                    "--ro-bind", str(phys_runtime), str(runtime_config),
+                    "--", str(APP), "--check-storage", "--state-root", str(root),
+                ],
+                env=selected_env, capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(distinct_ro.returncode, 0, distinct_ro.stderr)
+            distinct_report = json.loads(distinct_ro.stdout.strip().splitlines()[-1])
+            self.assertTrue(distinct_report["ok"])
+            self.assertEqual(distinct_report["code"], "degraded")
+            self.assertEqual(len(distinct_report["issues"]), 2, distinct_report)
+            self.assertTrue(all(i["store"] == "config" and not i["required"] for i in distinct_report["issues"]))
+            self.assertEqual({i["path"] for i in distinct_report["issues"]}, {str(home_config), str(runtime_config)})
+            self.assertEqual(stat.S_IMODE(phys_home.stat().st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE(phys_runtime.stat().st_mode), 0o755)
 
 
 if __name__ == "__main__":
