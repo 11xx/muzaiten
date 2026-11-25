@@ -35,8 +35,8 @@ void validateFile(const std::filesystem::path &file)
 
 }
 
-AdapterDatabase::AdapterDatabase(const std::filesystem::path &state, const std::function<bool()> &callback,
-    bool initialize) : cancelled(callback)
+AdapterDatabase::AdapterDatabase(const std::filesystem::path &state, const TransformContext &context,
+    bool initialize) : cancelled(context.options.cancelled)
 {
     checkpoint();
     requireRule(!state.empty(), "ADAPTER-IO");

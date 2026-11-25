@@ -293,7 +293,7 @@ def bundle_dependencies(files):
                     attribution={}, value={"member": "text", "value": "raw claim"})
     ext_ep = {"ext": {"kind": "test.episode-note/1", "about": [identity("episode", 1)], "value": 2}}
     ext_pl = {"ext": {"kind": "test.playlist-note/1", "about": [playlist, artist2], "value": 1}}
-    share_root = files.document("sharing-root.mlb", "mlb", [
+    share_shared = [
         share_root_hdr,
         row("artist", name="Artist One", extensions={"test.art": 1}),
         row("artist", 2, name="Extension-Only Artist"),
@@ -310,6 +310,9 @@ def bundle_dependencies(files):
         annotation(1, recording, listener=listener, kind="rating/1", value=80, extensions={"test.ann": 1}),
         annotation(2, recording, listener=listener, kind="test.custom/1", value="opaque"),
         ext_ep, ext_pl,
+    ]
+    share_root = files.document("sharing-root.mlb", "mlb", [
+        *share_shared,
         {"section": personal_sec},
         occ3, occ1, former2, ver_rec, rev_open, rev_remove, *traces, base_rec, *bindings,
     ])
@@ -399,6 +402,62 @@ def bundle_dependencies(files):
     assert digest_out[0]["header"]["sources"] == {"$withheld": "unclassified"}
     assert files.bodies(digest_out, "occurrence")[0]["text"] == {"$withheld": "unclassified"}
     assert files.bodies(digest_out, "occurrence")[0]["source"] == {"$withheld": "unclassified"}
+    out.unlink()
+
+    # Binding sort keys allocate their CBOR tuple payloads from the transform
+    # memory budget, so large binding sets are refused before publication.
+    budget_bindings = [
+        {"binding": {"service": "s" * 1024 + f"{n:02d}", "key": {"$withheld": "private"}}}
+        for n in range(32)
+    ]
+    budget_root = files.document("sharing-binding-budget.mlb", "mlb", [
+        *share_shared,
+        {"section": personal_sec},
+        occ3, occ1, former2, ver_rec, rev_open, rev_remove, *traces, base_rec, *budget_bindings,
+    ])
+    files.run(budget_root)
+    files.run("extract", budget_root, playlist, out, "--transform-bytes", "60000", code=3, rule="RESOURCE-REFUSED")
+    assert not out.exists() and not list(files.root.glob(".mdm-stage-*"))
+    budget_report = files.run("extract", budget_root, playlist, out, "--transform-bytes", "131072", "--metrics")
+    files.run(out)
+    budget_metrics = json.loads(budget_report.stderr.splitlines()[-1])
+    assert budget_metrics["peak_retained_bytes"] > 60000, budget_metrics
+    assert len(files.bodies(files.inspect(out), "binding")) == 32
+    out.unlink()
+
+    # Explicit empty version.sources contains no source index to strip and stays
+    # [] when the extracted header lacks a concrete sources table.
+    no_sources_sec = {k: v for k, v in personal_sec.items() if k != "sources"}
+    occ3_nosrc = {"occurrence": {**occ3["occurrence"], "source": {"raw": "passage"}}}
+    occ1_nosrc = {"occurrence": {**occ1["occurrence"], "source": {"raw": "second"}}}
+    former2_nosrc = {"former": {**former2["former"], "source": {"raw": "former passage"}}}
+    ver_empty_src = row("version", observed=[0, 1, 2], sources=[], extensions={"test.ver": 1})
+    empty_sources_root = files.document("sharing-empty-version-sources.mlb", "mlb", [
+        *share_shared,
+        {"section": no_sources_sec},
+        occ3_nosrc, occ1_nosrc, former2_nosrc, ver_empty_src, rev_open, rev_remove, *traces, base_rec, *bindings,
+    ])
+    files.run(empty_sources_root)
+    files.run("extract", empty_sources_root, playlist, out)
+    files.run(out)
+    extracted_empty = files.inspect(out)
+    assert "sources" not in extracted_empty[0]["header"]
+    assert files.bodies(extracted_empty, "version")[0]["sources"] == []
+    out.unlink()
+
+    withheld_empty_root = files.document("sharing-withheld-empty-version-sources.mlb", "mlb", [
+        *share_shared,
+        {"section": personal_sec},
+        occ3, occ1, former2, ver_empty_src, rev_open, rev_remove, *traces, base_rec, *bindings,
+    ])
+    withheld_empty_tip = sharing_delta("sharing-withheld-empty-version-sources-tip.mlb",
+                                       withheld_empty_root, 2, ["personal"])
+    files.run(withheld_empty_tip, "--base", withheld_empty_root)
+    files.run("extract", withheld_empty_tip, playlist, out, "--base", withheld_empty_root)
+    files.run(out)
+    extracted_withheld_empty = files.inspect(out)
+    assert extracted_withheld_empty[0]["header"]["sources"] == {"$withheld": "unclassified"}
+    assert files.bodies(extracted_withheld_empty, "version")[0]["sources"] == []
     out.unlink()
 
 

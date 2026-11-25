@@ -330,7 +330,7 @@ TransformReport exportAdapterHistory(const std::filesystem::path &state, const H
     const auto listeners = selectionNames(selection.listeners, "listener", context);
     auto histories = selection.histories ? selectionNames(*selection.histories, "history", context)
                                          : ExportNames(&context.memory);
-    AdapterDatabase db(state, settings.cancelled);
+    AdapterDatabase db(state, context);
     ensureHoldingIndex(db, context);
     AdapterTransaction transaction(db);
     HistoryExport selected(db, context);

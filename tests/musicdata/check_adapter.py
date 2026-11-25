@@ -691,6 +691,15 @@ def same_order_different_revision_places(cli, codec, root):
     assert body("occurrence", records(run(cli, "dump", out3))) == [saved2]
 
 
+def stateful_cancellation(control, contract, root):
+    scratch = root / "stateful-cancel"
+    scratch.mkdir()
+    minimal = root / "minimal.mzt"
+    with tarfile.open(contract) as archive:
+        minimal.write_bytes(archive.extractfile("vectors/valid/minimal/doc.mzt").read())
+    run(control, "stateful-cancel", scratch, minimal)
+
+
 def main():
     cli, codec, control, contract = map(Path, sys.argv[1:])
     # State and rollback journals use the build filesystem.
@@ -705,6 +714,7 @@ def main():
         history_claim_attribution(cli, codec, control, root)
         same_descriptor(cli, codec, root)
         history_identity(cli, codec, control, contract, root)
+        stateful_cancellation(control, contract, root)
 
 
 if __name__ == "__main__":

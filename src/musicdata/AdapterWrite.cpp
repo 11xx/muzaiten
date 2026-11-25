@@ -245,7 +245,7 @@ try {
     TransformContext context(settings);
     OutputStage staged({}, context);
     {
-        AdapterDatabase db(state, settings.cancelled);
+        AdapterDatabase db(state, context);
         AdapterTransaction transaction(db, true);
         const auto edit = supplied ? std::string(requestedEdit) : TypeId::mint("edit").format();
         ViewHoldings holdings(db, context);

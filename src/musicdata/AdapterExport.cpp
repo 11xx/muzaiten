@@ -309,7 +309,7 @@ TransformReport exportAdapterPlaylist(const std::filesystem::path &state, std::s
 {
     requireRule(TypeId::parse(playlist).prefix == "playlist", "ADAPTER-PLAYLIST");
     TransformContext context(options.io);
-    AdapterDatabase db(state, options.io.cancelled);
+    AdapterDatabase db(state, context);
     ensureHoldingIndex(db, context);
     AdapterTransaction transaction(db);
     AdapterQuery active(db, "SELECT document,header FROM playlists WHERE id=?1");

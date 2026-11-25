@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ReaderRules.h"
+#include "TransformIO.h"
 
 #include <sqlite3.h>
 
@@ -36,8 +36,9 @@ private:
 
 class AdapterDatabase {
 public:
-    AdapterDatabase(const std::filesystem::path &state, const std::function<bool()> &cancelled,
+    AdapterDatabase(const std::filesystem::path &state, const TransformContext &context,
         bool initialize = false);
+    AdapterDatabase(const std::filesystem::path &, TransformContext &&, bool = false) = delete;
     void check(int status) const;
     void execute(const char *sql);
     [[nodiscard]] sqlite3_int64 schemaVersion();

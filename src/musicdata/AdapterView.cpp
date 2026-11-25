@@ -491,7 +491,7 @@ try {
     TransformContext context(settings);
     OutputStage staged({}, context);
     {
-        AdapterDatabase db(state, settings.cancelled);
+        AdapterDatabase db(state, context);
         AdapterTransaction transaction(db);
         ViewHoldings holdings(db, context);
         ViewOutput json(staged.output(), context);

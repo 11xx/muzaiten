@@ -4,6 +4,7 @@
 #include "SharingProjection.h"
 
 #include <algorithm>
+#include <array>
 #include <unordered_map>
 
 namespace muzaiten::musicdata {
@@ -287,7 +288,7 @@ void sortBindings(TransformRecords &records, TransformContext &context)
         return;
     struct Key {
         std::size_t index;
-        Bytes tuple;
+        std::pmr::vector<std::uint8_t> tuple;
         Digest digest;
     };
     std::pmr::vector<Key> keys(&context.memory);
@@ -295,12 +296,19 @@ void sortBindings(TransformRecords &records, TransformContext &context)
     for (auto it = start; it != end; ++it) {
         context.checkpoint();
         const auto [kind, body] = decodeNamed(it->bytes, context);
-        Bytes tuple{0x83};
-        for (const auto name : {"service", "account", "key"}) {
-            const auto *field = member(body, name);
-            const auto bytes = field ? encodeRecord(*field) : Bytes{0xf6};
-            tuple.insert(tuple.end(), bytes.begin(), bytes.end());
+        constexpr std::array<std::string_view, 3> fieldNames{"service", "account", "key"};
+        std::array<Bytes, 3> encodedFields;
+        std::size_t tupleSize = 1;
+        for (std::size_t i = 0; i < fieldNames.size(); ++i) {
+            const auto *field = member(body, fieldNames[i]);
+            encodedFields[i] = field ? encodeRecord(*field) : Bytes{0xf6};
+            tupleSize += encodedFields[i].size();
         }
+        std::pmr::vector<std::uint8_t> tuple(&context.memory);
+        tuple.reserve(tupleSize);
+        tuple.push_back(0x83);
+        for (const auto &bytes : encodedFields)
+            tuple.insert(tuple.end(), bytes.begin(), bytes.end());
         keys.push_back({static_cast<std::size_t>(it - records.begin()), std::move(tuple), valueDigest(body)});
     }
     std::ranges::sort(keys, [](const Key &a, const Key &b) {
@@ -498,7 +506,8 @@ void redactSharingExtract(Value &header, TransformRecords &records, TransformCon
                 if (auto *source = editMember(body, "source"); get<Value::Map>(source))
                     eraseMember(*source, "source");
             } else if (kind == Version) {
-                eraseMember(body, "sources");
+                if (!items(member(body, "sources")).empty())
+                    eraseMember(body, "sources");
             }
         }
         auto encoded = encodeNamed(kind, body);
