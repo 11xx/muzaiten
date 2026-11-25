@@ -60,40 +60,72 @@ struct Settled {
     bool untouched = false;
     std::string preservedOriginal = {};
     std::shared_ptr<const RatingPublicationRead> read = {};
+    bool rootUnreachable = false;
 };
 
-Settled verifyFile(const CorePath &corePath, std::int64_t intent, const RatingFilePublication &publication)
+Settled verifyFile(const CorePath &corePath, std::int64_t intent, const RatingFilePublication &publication,
+    std::string rootPath, const std::string &rootDevice, const std::string &rootInode, bool allowOfflineRoot)
 {
+    std::optional<std::pair<std::string, std::string>> placement;
+    const auto ensureRoot = [&] {
+        if (!rootPath.empty()) return;
+        if (auto reader = CoreStore::open(corePath)) {
+            if (auto loaded = reader->ratingIntentPlacement(intent); loaded && *loaded) {
+                placement = std::move(*loaded);
+                rootPath = placement->first;
+            }
+        }
+    };
+    const auto rootReachable = [&] {
+        if (allowOfflineRoot) return true;
+        ensureRoot();
+        return rootPath.empty() || publication.scanRootReachable(rootPath, rootDevice, rootInode);
+    };
+    if (!rootReachable())
+        return {RatingFilePublication::State::Retry, false, {}, {}, true};
     std::optional<ScanReadWitness> verified;
     bool untouched = false;
     std::string preservedOriginal;
     const auto state = publication.settle(&verified, &untouched, &preservedOriginal);
-    if (state != RatingFilePublication::State::Published)
-        return {state, untouched, std::move(preservedOriginal), {}};
+    if (state != RatingFilePublication::State::Published) {
+        if (state == RatingFilePublication::State::Conflict && !rootReachable())
+            return {RatingFilePublication::State::Retry, false, {}, {}, true};
+        return {state, untouched, std::move(preservedOriginal), {}, false};
+    }
     Track track;
     MetadataBlob::FullMetadata metadata;
     const auto &expected = publication.preparedFile();
     const auto actual = TagReader().readObserved(publication.path(), expected.signature, track, metadata);
-    if (!actual || actual != verified || muzaiten::observeFileRating(metadata).fields != publication.expectedFields())
-        return {RatingFilePublication::State::Conflict, false, publication.preservedOriginalPath(), {}};
+    if (!actual || actual != verified || muzaiten::observeFileRating(metadata).fields != publication.expectedFields()) {
+        if (!rootReachable())
+            return {RatingFilePublication::State::Retry, false, {}, {}, true};
+        return {RatingFilePublication::State::Conflict, false, publication.preservedOriginalPath(), {}, false};
+    }
     const auto encoded = MetadataBlob::encode(metadata);
     track.fullMetadataBlob = encoded.data;
     track.fullMetadataRawSize = encoded.rawSize;
     std::shared_ptr<const binding::FileContentProof> content;
-    if (auto reader = CoreStore::open(corePath)) {
-        if (auto placement = reader->ratingIntentPlacement(intent); placement && *placement) {
-            const auto &[rootPath, relativePath] = **placement;
-            const auto expectedPath = rootPath + (rootPath == "/" ? "" : "/") + relativePath;
-            if (expectedPath == publication.path()) {
-                content = binding::FileContentProof::readVerified(rootPath, relativePath, *actual, track,
-                    publication.outputDigest().toHex().toStdString());
-                if (!content && scanPathWitness(publication.path()) != *actual)
-                    return {RatingFilePublication::State::Conflict, false, publication.preservedOriginalPath(), {}};
+    if (!placement) {
+        if (auto reader = CoreStore::open(corePath)) {
+            if (auto loaded = reader->ratingIntentPlacement(intent); loaded && *loaded)
+                placement = std::move(*loaded);
+        }
+    }
+    if (placement) {
+        const auto &[placedRoot, relativePath] = *placement;
+        const auto expectedPath = placedRoot + (placedRoot == "/" ? "" : "/") + relativePath;
+        if (expectedPath == publication.path()) {
+            content = binding::FileContentProof::readVerified(placedRoot, relativePath, *actual, track,
+                publication.outputDigest().toHex().toStdString());
+            if (!content && scanPathWitness(publication.path()) != *actual) {
+                if (!rootReachable())
+                    return {RatingFilePublication::State::Retry, false, {}, {}, true};
+                return {RatingFilePublication::State::Conflict, false, publication.preservedOriginalPath(), {}, false};
             }
         }
     }
     return {state, false, {}, std::make_shared<RatingPublicationRead>(
-        RatingPublicationRead{*actual, FileTagCapture(track), std::move(content)})};
+        RatingPublicationRead{*actual, FileTagCapture(track), std::move(content)}), false};
 }
 
 struct NextWork {
@@ -186,7 +218,9 @@ void CoreRatingWorker::next()
                     return recoverConflict(journal.intent, std::move(journal.attempt), std::move(publication));
                 return cleanup(journal.intent, std::move(journal.attempt), std::move(publication));
             }
-            return verify(journal.intent, std::move(journal.attempt), std::move(publication), Publication::State::Unchanged);
+            return verify(journal.intent, std::move(journal.attempt), std::move(publication),
+                Publication::State::Unchanged, std::move(journal.rootPath), std::move(journal.rootDevice),
+                std::move(journal.rootInode), terminalNoOp);
         }
         if (recovering) {
             recovering = false;
@@ -262,10 +296,18 @@ void CoreRatingWorker::publish(Claim claim, std::shared_ptr<Publication> proof)
 }
 
 void CoreRatingWorker::verify(std::int64_t intent, std::string attempt, std::shared_ptr<Publication> proof,
-    Publication::State operation)
+    Publication::State operation, std::string rootPath, std::string rootDevice, std::string rootInode,
+    bool allowOfflineRoot)
 {
-    onFileLane([path = owner.ratingCorePath(), intent, proof] { return verifyFile(path, intent, *proof); },
+    onFileLane([path = owner.ratingCorePath(), intent, proof, rootPath = std::move(rootPath),
+        rootDevice = std::move(rootDevice), rootInode = std::move(rootInode), allowOfflineRoot]() mutable {
+        return verifyFile(path, intent, *proof, std::move(rootPath), rootDevice, rootInode, allowOfflineRoot);
+    },
         [this, intent, attempt, proof, operation](Settled result) {
+            if (result.rootUnreachable) {
+                return deferJournal(intent,
+                    {CoreErrorCode::StaleRevision, "Rating scan root is currently unavailable"});
+            }
             const auto verdict = result.state;
             using Result = Publication::State;
             State state = State::ExternalConflict;

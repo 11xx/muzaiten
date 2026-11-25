@@ -70,6 +70,9 @@ struct RatingJournalEntry {
     bool settled = false;
     RatingIntentState disposition = RatingIntentState::Pending;
     bool rootUnavailable = false;
+    std::string rootPath = {};
+    std::string rootDevice = {};
+    std::string rootInode = {};
 };
 
 struct RatingPublicationSettlement {

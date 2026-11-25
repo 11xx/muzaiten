@@ -250,7 +250,7 @@ void CoreScanStore::stampRoot(const Run &run, QString error, ScanRootAvailabilit
         complete ? std::make_shared<const binding::PlacementWalk>(*m_walk) : nullptr};
     send(run.id, {commandId(), std::move(finished), {}}, [this, id = run.id, availability](auto outcome) {
         if (!outcome) emit failed(id, errorText(outcome.error()));
-        else if (availability == ScanRootAvailability::Available && outcome->catalogueChanged && m_onRootAvailable)
+        else if (availability == ScanRootAvailability::Available && m_onRootAvailable)
             m_onRootAvailable();
     });
 }

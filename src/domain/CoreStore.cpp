@@ -1653,9 +1653,15 @@ CoreResult<std::vector<RatingJournalEntry>> CoreStore::ratingJournals(std::int64
         Query rows(db->sql, R"(SELECT p.intent,p.attempt,p.manifest,p.settled,i.disposition,
                 EXISTS(SELECT 1 FROM ops_file_placement fp
                     JOIN ops_file_root_unavailable u ON u.root=fp.root
-                    WHERE fp.file_rid=i.file_rid)
+                    WHERE fp.file_rid=i.file_rid),
+                r.absolute_path,COALESCE(w.root_device,br.device),COALESCE(w.root_inode,br.inode)
             FROM ops_rating_publication p JOIN ops_rating_intent i ON i.intent=p.intent
             JOIN ops_rating_act a ON a.edit=i.edit
+            LEFT JOIN ops_file_placement fp ON fp.file_rid=i.file_rid
+            LEFT JOIN ops_file_root r ON r.root=fp.root
+            LEFT JOIN ops_file_capture c ON c.file_rid=i.file_rid
+            LEFT JOIN ops_binding_content w ON w.file_rid=c.file_rid AND w.version=c.version
+            LEFT JOIN ops_binding_root br ON br.root=fp.root
             WHERE p.intent>?1 AND a.installation=?2 AND a.generation=?3 AND
             (p.settled=0
                 OR (i.disposition=12 AND i.delivered_native IS NOT NULL AND substr(p.manifest,1,4)=x'00000001')
@@ -1667,7 +1673,10 @@ CoreResult<std::vector<RatingJournalEntry>> CoreStore::ratingJournals(std::int64
             result.push_back({rows.integer(0), std::string(rows.text(1)),
                 QByteArray(reinterpret_cast<const char *>(bytes.data()), static_cast<qsizetype>(bytes.size())),
                 rows.integer(3) != 0, static_cast<RatingIntentState>(rows.integer(4)),
-                rows.integer(5) != 0});
+                rows.integer(5) != 0,
+                rows.null(6) ? std::string{} : std::string(rows.text(6)),
+                rows.null(7) ? std::string{} : std::string(rows.text(7)),
+                rows.null(8) ? std::string{} : std::string(rows.text(8))});
         }
         return result;
     });
@@ -1867,6 +1876,7 @@ std::optional<CaptureReconcileTarget> resolvePriorCapture(const Database &db, Ro
     if (!primarySource || musicdata::textMember(*primarySource, "file") != fileId) return {};
     CaptureReconcileTarget target;
     target.recording = std::string(primary.text(2));
+    target.evidenceRid = primary.integer(0);
     musicdata::setMember(target.subjectEvidence, target.recording, musicdata::stringValue(intentEvidence));
     const auto *observedAt = musicdata::get<std::uint64_t>(musicdata::member(primaryBody, "at"));
     if (!primary.null(1) && observedAt) {
@@ -1893,7 +1903,8 @@ std::optional<CaptureReconcileTarget> resolvePriorCapture(const Database &db, Ro
     }
     if (!target.track) {
         // Position metadata may be removed while the scanner retains its held track slot.
-        // Recover the retained track from the durable authorization or verified held capture.
+        // Recover the retained track only from durable authorization or capture history
+        // recorded at or before the authorized evidence cutoff.
         std::optional<std::string> authorizedTrack;
         bool multipleAuthorized = false;
         for (const auto &binding : intentTargets) {
@@ -1908,27 +1919,53 @@ std::optional<CaptureReconcileTarget> resolvePriorCapture(const Database &db, Ro
         if (authorizedTrack && !multipleAuthorized) {
             target.track = std::move(*authorizedTrack);
         } else {
-            Query heldTrack(db, R"(SELECT c.track FROM ops_file_capture c
+            const auto witnessed = witnessedFileTrackSlots(db, fileRid, target.recording, primary.integer(0));
+            Query heldTrack(db, R"(SELECT c.track,c.evidence FROM ops_file_capture c
                 WHERE c.file_rid=?1 AND c.recording=?2 AND c.track IS NOT NULL)", fileRid, target.recording);
             if (heldTrack.next()) {
                 const auto candidate = heldTrack.text(0);
-                const bool anchored = Query(db, R"(SELECT 1 FROM ops_file_slot_assertion o
-                        JOIN identity t ON t.rid=o.track_rid
-                        WHERE o.file_rid=?1 AND t.public_id=?2
-                    UNION ALL SELECT 1 FROM link_key k
-                        WHERE k.from_rid=?1 AND k.relation='file-of' AND k.to_term=?2 AND k.state=3
-                    LIMIT 1)", fileRid, candidate).next();
-                if (anchored && trackPlaysRecording(db, candidate, target.recording))
-                    target.track.emplace(candidate);
+                const auto heldEvidenceRid = identityRow(db, heldTrack.text(1));
+                const bool atOrBeforeAuth = heldEvidenceRid && *heldEvidenceRid <= primary.integer(0);
+                const bool preAuthWitnessed = std::ranges::any_of(witnessed, [&](const auto &entry) {
+                    return entry.second.track == candidate;
+                });
+                if ((atOrBeforeAuth || preAuthWitnessed)
+                    && trackPlaysRecording(db, candidate, target.recording)) {
+                    const bool anchored = Query(db, R"(SELECT 1 FROM ops_file_slot_assertion o
+                            JOIN identity t ON t.rid=o.track_rid
+                            WHERE o.file_rid=?1 AND t.public_id=?2
+                        UNION ALL SELECT 1 FROM link_key k
+                            WHERE k.from_rid=?1 AND k.relation='file-of' AND k.to_term=?2 AND k.state=3
+                        LIMIT 1)", fileRid, candidate).next();
+                    if (anchored) target.track.emplace(candidate);
+                }
             }
-            if (!target.track) {
-                const auto witnessed = witnessedFileTrackSlots(db, fileRid, target.recording, primary.integer(0));
-                if (witnessed.size() == 1)
-                    target.track.emplace(witnessed.begin()->second.track);
-            }
+            if (!target.track && witnessed.size() == 1)
+                target.track.emplace(witnessed.begin()->second.track);
         }
     }
     return target;
+}
+
+bool hasInterveningCapture(const Database &db, std::string_view fileId, RowId authEvidenceRid,
+    std::string_view currentEvidence)
+{
+    const auto currentRid = identityRow(db, currentEvidence);
+    if (!currentRid || *currentRid <= authEvidenceRid) return false;
+    const auto writerOriginRid = identityRow(db, readInstallation(db).writerOrigin);
+    if (!writerOriginRid) return true;
+    Query rows(db, R"(SELECT r.body FROM evidence e
+        JOIN entity s ON s.rid=e.subject_rid AND s.kind='recording'
+        JOIN record r ON r.rid=e.rid
+        WHERE e.origin_rid=?1 AND e.kind='private-metadata/1'
+          AND e.rid>?2 AND e.rid<?3)",
+        *writerOriginRid, authEvidenceRid, *currentRid);
+    while (rows.next()) {
+        const auto body = musicdata::decodeRecord(rows.bytes(0));
+        const auto *source = musicdata::member(musicdata::member(body, "value"), "source");
+        if (source && musicdata::textMember(*source, "file") == fileId) return true;
+    }
+    return false;
 }
 
 bool hasRestoredLineage(const Database &db, RowId fileRid,
@@ -2225,10 +2262,26 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
         const auto previous = static_cast<RatingIntentState>(held.integer(0));
         const bool terminalPrior = previous == RatingIntentState::Superseded || previous == RatingIntentState::Cancelled;
         const bool terminalNoOp = terminalPrior && proof && proof->sideName.empty();
-        if (journal && !terminalNoOp && Query(db->sql, R"(SELECT 1 FROM ops_file_placement p
-                JOIN ops_file_root_unavailable u ON u.root=p.root
-                WHERE p.file_rid=?1 LIMIT 1)", held.integer(4)).next())
-            fail(CoreErrorCode::StaleRevision, "Rating scan root is currently unavailable");
+        std::string journalRootPath, journalRootDevice, journalRootInode;
+        if (journal && !terminalNoOp) {
+            Query rootRow(db->sql, R"(SELECT r.absolute_path,
+                    EXISTS(SELECT 1 FROM ops_file_root_unavailable u WHERE u.root=p.root),
+                    COALESCE(w.root_device,br.device),COALESCE(w.root_inode,br.inode)
+                FROM ops_file_placement p JOIN ops_file_root r ON r.root=p.root
+                LEFT JOIN ops_file_capture c ON c.file_rid=p.file_rid
+                LEFT JOIN ops_binding_content w ON w.file_rid=c.file_rid AND w.version=c.version
+                LEFT JOIN ops_binding_root br ON br.root=p.root
+                WHERE p.file_rid=?1 LIMIT 1)", held.integer(4));
+            if (rootRow.next()) {
+                if (rootRow.integer(1) != 0)
+                    fail(CoreErrorCode::StaleRevision, "Rating scan root is currently unavailable");
+                journalRootPath = std::string(rootRow.text(0));
+                if (!rootRow.null(2)) journalRootDevice = std::string(rootRow.text(2));
+                if (!rootRow.null(3)) journalRootInode = std::string(rootRow.text(3));
+                if (proof && !proof->scanRootReachable(journalRootPath, journalRootDevice, journalRootInode))
+                    fail(CoreErrorCode::StaleRevision, "Rating scan root is currently unavailable");
+            }
+        }
 
         const auto matchingLive = [&] {
             if (!journal || !proof || !proof->sideName.empty()) return false;
@@ -2264,6 +2317,10 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
             state = RatingIntentState::ExternalConflict;
         if (state == RatingIntentState::Published && !publishedFileMatches())
             state = RatingIntentState::ExternalConflict;
+        if (journal && !terminalNoOp && state == RatingIntentState::ExternalConflict && proof
+            && !journalRootPath.empty()
+            && !proof->scanRootReachable(journalRootPath, journalRootDevice, journalRootInode))
+            fail(CoreErrorCode::StaleRevision, "Rating scan root is currently unavailable");
 
         CatalogueCommit captureChange;
         std::optional<CompleteFileCapture> capture;
@@ -2413,8 +2470,10 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
                     const auto pendingSourceProof = hasMatchingSource
                         ? std::optional<std::pair<std::string_view, std::string_view>>({intentEvidence, beforeHex})
                         : std::nullopt;
+                    const bool cleanCaptureHistory = !priorCapture || !priorCapture->evidenceRid
+                        || !hasInterveningCapture(db->sql, fileId, *priorCapture->evidenceRid, capEvidence);
                     const bool scannerAdmittedPublished = placementPresent && !placementPending && !hasFailure
-                        && hasAuthorizedCapture && capMatchesPrior
+                        && hasAuthorizedCapture && capMatchesPrior && cleanCaptureHistory
                         && scannerCapturedSameObject && capVersion == placementVersion
                         && capWitness == published->witness
                         && intentTargetsAccepted(db->sql, fileRid, intentTargets, authorizedRecordings, liveRecordings,

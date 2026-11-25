@@ -18,6 +18,7 @@ struct CaptureReconcileTarget {
     std::optional<std::string> track;
     std::optional<std::string> releaseGroup;
     std::optional<std::string> work;
+    std::optional<RowId> evidenceRid;
     musicdata::Value subjectEvidence = musicdata::object();
 };
 

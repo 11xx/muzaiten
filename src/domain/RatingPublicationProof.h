@@ -23,6 +23,8 @@ struct RatingPublicationProof {
     std::string originalBackupPath() const;
     std::string preservedOriginalPath() const;
     bool verifyAnchoredWitness(const ScanReadWitness &expected) const;
+    bool scanRootReachable(std::string_view rootPath,
+        std::string_view expectedRootDevice = {}, std::string_view expectedRootInode = {}) const;
 };
 
 }

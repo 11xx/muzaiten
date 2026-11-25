@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <limits>
 #include <map>
+#include <set>
 
 namespace muzaiten::domain {
 
@@ -400,45 +401,206 @@ void keepRecordingRevision(const Database &db, RowId file, std::string_view revi
 
 using SlotRevisions = std::vector<std::pair<std::string, std::string>>;
 
+struct DeferredSlot {
+    std::string scanner;
+    std::vector<std::string> blockers;
+    bool operator==(const DeferredSlot &) const = default;
+};
+
+using DeferredSlots = std::map<std::string, DeferredSlot, std::less<>>;
+
+DeferredSlots loadDeferredSlots(const Value &assignments)
+{
+    DeferredSlots result;
+    const auto *saved = get<Value::Map>(member(assignments, "deferredSlots"));
+    if (!saved) return result;
+    for (const auto &[track, entry] : *saved) {
+        const auto trackId = asText(track);
+        const auto scannerId = textMember(entry, "scanner");
+        if (trackId.empty() || scannerId.empty()) continue;
+        std::vector<std::string> blockers;
+        for (const auto &item : items(member(entry, "blockers"))) {
+            const auto blockerId = asText(item);
+            if (!blockerId.empty()) blockers.emplace_back(blockerId);
+        }
+        std::ranges::sort(blockers);
+        blockers.erase(std::ranges::unique(blockers).begin(), blockers.end());
+        if (!blockers.empty())
+            result.emplace(std::string(trackId), DeferredSlot{std::string(scannerId), std::move(blockers)});
+    }
+    return result;
+}
+
+void storeDeferredSlots(const Database &db, RowId file, Value &assignments, const DeferredSlots &deferredSlots)
+{
+    auto active = object();
+    bool hasEntries = false;
+    for (const auto &[track, entry] : deferredSlots) {
+        if (entry.scanner.empty() || entry.blockers.empty()) continue;
+        if (!Query(db, R"(SELECT 1 FROM ops_file_slot_assertion o
+                JOIN link l ON l.rid=o.revision_rid JOIN link_key k ON k.k=l.k
+                    AND k.from_rid=o.file_rid AND k.to_rid=o.track_rid AND k.relation='file-of'
+                JOIN identity i ON i.rid=l.rid JOIN link_head h ON h.k=l.k AND h.rid=l.rid
+                WHERE o.file_rid=?1 AND k.to_term=?2 AND i.public_id=?3 AND l.state='accepted')",
+                file, track, entry.scanner).next())
+            continue;
+        auto item = object();
+        setMember(item, "scanner", stringValue(entry.scanner));
+        Value::Array blockers;
+        blockers.reserve(entry.blockers.size());
+        for (const auto &blocker : entry.blockers) blockers.push_back(stringValue(blocker));
+        setMember(item, "blockers", Value{std::move(blockers)});
+        setMember(active, track, std::move(item));
+        hasEntries = true;
+    }
+    if (hasEntries)
+        setMember(assignments, "deferredSlots", std::move(active));
+    else
+        eraseMember(assignments, "deferredSlots");
+}
+
+bool canResolveDeferredSlot(const Database &db, RowId key, RowId scannerRid,
+    const std::vector<std::string> &blockers,
+    const std::vector<std::tuple<RowId, std::string, std::string>> &concurrentHeads)
+{
+    if (blockers.empty() || concurrentHeads.empty()) return false;
+    for (const auto &[rid, id, state] : concurrentHeads) {
+        if (state != "retracted") return false;
+    }
+
+    std::map<RowId, std::vector<RowId>> parentsByChild;
+    Query edges(db, "SELECT child,parent FROM link_parent WHERE k=?1 AND disposition=1", key);
+    while (edges.next())
+        parentsByChild[edges.integer(0)].push_back(edges.integer(1));
+
+    std::map<RowId, std::string> stateByRid;
+    Query revisions(db, "SELECT rid,state FROM link WHERE k=?1", key);
+    while (revisions.next())
+        stateByRid.emplace(revisions.integer(0), std::string(revisions.text(1)));
+
+    const auto ancestorsOf = [&](RowId start, bool includeStart) {
+        std::set<RowId> visited;
+        std::vector<RowId> stack;
+        if (includeStart) visited.insert(start);
+        stack.push_back(start);
+        while (!stack.empty()) {
+            const auto current = stack.back();
+            stack.pop_back();
+            const auto found = parentsByChild.find(current);
+            if (found == parentsByChild.end()) continue;
+            for (const RowId parent : found->second) {
+                if (visited.insert(parent).second) stack.push_back(parent);
+            }
+        }
+        return visited;
+    };
+
+    const auto scannerAncestors = ancestorsOf(scannerRid, true);
+
+    std::set<RowId> blockerRids;
+    for (const auto &blockerId : blockers) {
+        const auto rid = identityRow(db, blockerId);
+        if (!rid) continue;
+        const auto state = stateByRid.find(*rid);
+        if (state == stateByRid.end() || state->second != "accepted") continue;
+        if (scannerAncestors.contains(*rid)) continue;
+        blockerRids.insert(*rid);
+    }
+    if (blockerRids.empty()) return false;
+
+    for (const auto &[otherRid, otherId, otherState] : concurrentHeads) {
+        const auto otherAncestors = ancestorsOf(otherRid, false);
+        for (const RowId ancestor : otherAncestors) {
+            if (scannerAncestors.contains(ancestor)) return false;
+        }
+        bool reachesBlocker = false;
+        std::set<RowId> acceptedVisited;
+        std::vector<RowId> stack;
+        stack.push_back(otherRid);
+        while (!stack.empty() && !reachesBlocker) {
+            const auto node = stack.back();
+            stack.pop_back();
+            const auto found = parentsByChild.find(node);
+            if (found == parentsByChild.end()) continue;
+            for (const RowId parent : found->second) {
+                const auto state = stateByRid.find(parent);
+                if (state == stateByRid.end() || state->second != "accepted") continue;
+                if (blockerRids.contains(parent)) {
+                    reachesBlocker = true;
+                    break;
+                }
+                if (acceptedVisited.insert(parent).second) stack.push_back(parent);
+            }
+        }
+        if (!reachesBlocker) return false;
+    }
+    return true;
+}
+
 SlotRevisions observeSlot(const Database &db, AdmitCatalogue &batch, RowId file,
     const scanner::FileObservationIds &ids, std::string_view current,
-    bool allowResolvedDeferral, std::optional<std::string_view> priorTrack)
+    bool allowResolvedDeferral, DeferredSlots &deferredSlots)
 {
     SlotRevisions revisions;
+    if (!current.empty()) deferredSlots.erase(std::string(current));
     // Retract an obsolete scanner-owned slot only when the key is Accepted with no
-    // concurrent heads, or when settling a previously deferred slot whose competing
-    // independent acceptances were explicitly withdrawn while no rating journal is open.
-    Query obsolete(db, R"(SELECT k.to_term,i.public_id FROM ops_file_slot_assertion o
+    // concurrent heads, or when settling a slot previously deferred by competing
+    // independent accepted support that was explicitly withdrawn while no rating journal is open.
+    Query obsolete(db, R"(SELECT k.k,k.to_term,l.rid,i.public_id,k.state
+        FROM ops_file_slot_assertion o
         JOIN link l ON l.rid=o.revision_rid JOIN link_key k ON k.k=l.k
             AND k.from_rid=o.file_rid AND k.to_rid=o.track_rid AND k.relation='file-of'
         JOIN identity i ON i.rid=l.rid JOIN link_head h ON h.k=l.k AND h.rid=l.rid
-        WHERE o.file_rid=?1 AND k.to_term<>?2 AND l.state='accepted'
-        AND (
-            (k.state=3 AND NOT EXISTS (
-                SELECT 1 FROM link_head other WHERE other.k=l.k AND other.rid<>l.rid
-            ))
-            OR (?3<>0 AND ?4 IS NOT NULL AND k.to_term<>?4
-                AND NOT EXISTS (
-                    SELECT 1 FROM ops_rating_intent ri
-                    JOIN ops_rating_publication rp ON rp.intent=ri.intent
-                    WHERE ri.file_rid=o.file_rid AND rp.settled=0
-                )
-                AND NOT EXISTS (
-                    SELECT 1 FROM link_head other JOIN link support ON support.rid=other.rid
-                    WHERE other.k=l.k AND other.rid<>l.rid
-                      AND (support.state<>'retracted'
-                          OR NOT EXISTS (
-                              SELECT 1 FROM link_parent p JOIN link prev ON prev.rid=p.parent
-                              WHERE p.child=other.rid AND p.k=l.k AND p.disposition=1
-                                AND prev.state='accepted'
-                          ))
-                ))
-        ))",
-        file, current, RowId(allowResolvedDeferral), priorTrack);
+        WHERE o.file_rid=?1 AND k.to_term<>?2 AND l.state='accepted')",
+        file, current);
+    std::optional<bool> hasOpenJournal;
+    const auto openJournal = [&] {
+        if (!hasOpenJournal) {
+            hasOpenJournal = Query(db, R"(SELECT 1 FROM ops_rating_intent ri
+                JOIN ops_rating_publication rp ON rp.intent=ri.intent
+                WHERE ri.file_rid=?1 AND rp.settled=0 LIMIT 1)", file).next();
+        }
+        return *hasOpenJournal;
+    };
     while (obsolete.next()) {
-        const auto old = obsolete.text(0);
-        revisions.emplace_back(old, appendBinding(db, batch, ids, ids.file, "file-of", old,
-            "retracted", obsolete.text(1)));
+        const auto key = obsolete.integer(0);
+        const std::string old(obsolete.text(1));
+        const auto scannerRid = obsolete.integer(2);
+        const std::string scannerId(obsolete.text(3));
+        const auto keyState = obsolete.integer(4);
+
+        std::vector<std::tuple<RowId, std::string, std::string>> concurrent;
+        Query others(db, R"(SELECT other.rid,i.public_id,support.state
+            FROM link_head other JOIN link support ON support.rid=other.rid
+            JOIN identity i ON i.rid=other.rid
+            WHERE other.k=?1 AND other.rid<>?2)", key, scannerRid);
+        while (others.next())
+            concurrent.emplace_back(others.integer(0), std::string(others.text(1)), std::string(others.text(2)));
+
+        if (keyState == static_cast<RowId>(LinkState::Accepted) && concurrent.empty()) {
+            deferredSlots.erase(old);
+            revisions.emplace_back(old, appendBinding(db, batch, ids, ids.file, "file-of", old,
+                "retracted", scannerId));
+            continue;
+        }
+        if (allowResolvedDeferral && keyState == static_cast<RowId>(LinkState::Accepted) && !concurrent.empty()
+            && std::ranges::all_of(concurrent, [](const auto &head) { return std::get<2>(head) == "accepted"; })) {
+            std::vector<std::string> blockers;
+            blockers.reserve(concurrent.size());
+            for (const auto &head : concurrent) blockers.push_back(std::get<1>(head));
+            std::ranges::sort(blockers);
+            deferredSlots[old] = DeferredSlot{scannerId, std::move(blockers)};
+            continue;
+        }
+        if (allowResolvedDeferral && !concurrent.empty() && !openJournal()) {
+            const auto deferred = deferredSlots.find(old);
+            if (deferred != deferredSlots.end() && deferred->second.scanner == scannerId
+                && canResolveDeferredSlot(db, key, scannerRid, deferred->second.blockers, concurrent)) {
+                deferredSlots.erase(deferred);
+                revisions.emplace_back(old, appendBinding(db, batch, ids, ids.file, "file-of", old,
+                    "retracted", scannerId));
+            }
+        }
     }
 
     if (current.empty() || accepted(db, ids.file, "file-of", current)) return revisions;
@@ -733,7 +895,11 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
     const bool reconciling = recordingPolicy == CaptureRecordingPolicy::Reconcile;
     const auto targetTrack = reconciling && reconcile->track
         ? std::optional<std::string_view>(*reconcile->track) : std::nullopt;
-    const bool reconcileDiffers = reconciling && (!held || old.text(1) != reconcile->recording || oldTrack != targetTrack);
+    const auto oldEvidenceRid = held ? identityRow(db, old.text(3)) : std::nullopt;
+    const bool postAuthCapture = reconciling && reconcile->evidenceRid
+        && (!oldEvidenceRid || *oldEvidenceRid > *reconcile->evidenceRid);
+    const bool reconcileDiffers = reconciling
+        && (!held || old.text(1) != reconcile->recording || oldTrack != targetTrack || postAuthCapture);
     const bool detached = held && (reconcileDiffers
         || (recordingPolicy == CaptureRecordingPolicy::Automatic
             && replacement(db, file.rid, old, command, prepared->recordingFields(), priorComparison, stream, sameArchive)));
@@ -741,6 +907,7 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
     auto oldAssignments = held ? decodeRecord(old.bytes(0)) : object();
     auto retractedRecordings = loadRetractedRecordings(oldAssignments);
     auto assignments = retained ? std::move(oldAssignments) : object();
+    auto deferredSlots = retained ? loadDeferredSlots(assignments) : DeferredSlots{};
     auto comparable = object();
     setMember(comparable, "duration", Value{static_cast<std::uint64_t>(track.durationMs)});
     setMember(comparable, "stream", std::move(stream));
@@ -765,15 +932,19 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
         const auto recording = observeRecording(db, batch, file.rid, ids, old.text(1), reconciling, retractedRecordings);
         SlotRevisions observedSlots;
         if (!old.null(2) && (prepared->releasePosition() || reconciling))
-            observedSlots = observeSlot(db, batch, file.rid, ids, old.text(2), !reconciling, oldTrack);
+            observedSlots = observeSlot(db, batch, file.rid, ids, old.text(2), !reconciling, deferredSlots);
         if (!batch.records.empty()) {
             commit = acceptBatch(db, batch, cancelled);
             keepRecordingRevision(db, file.rid, recording);
             keepSlotRevisions(db, file.rid, observedSlots);
         }
-        write(db, R"(UPDATE ops_file_capture SET version=?2,byte_size=?3,mtime_seconds=?4,mtime_nanoseconds=?5,comparable=?6
-            WHERE file_rid=?1)", file.rid, version, signature.size, signature.mtimeSeconds, *signature.mtimeNanoseconds,
-            ByteView(comparison));
+        storeDeferredSlots(db, file.rid, assignments, deferredSlots);
+        const auto updatedAssignments = encodeRecord(assignments);
+        if (updatedAssignments.size() > 256 * 1024)
+            fail(CoreErrorCode::ResourceRefused, "File assignments exceed the byte limit");
+        write(db, R"(UPDATE ops_file_capture SET version=?2,byte_size=?3,mtime_seconds=?4,mtime_nanoseconds=?5,
+            assignments=?6,comparable=?7 WHERE file_rid=?1)", file.rid, version, signature.size, signature.mtimeSeconds,
+            *signature.mtimeNanoseconds, ByteView(updatedAssignments), ByteView(comparison));
         saveBindingContent(db, file.rid, version, command);
         queueBindingFile(db, target.handle.file);
         commit.changedLocalFiles.push_back(target.handle.file);
@@ -809,10 +980,11 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
     }
     if (reconciling) {
         // Recover every unambiguously witnessed position-to-track and
-        // position-to-release assignment for this file and recording so
-        // restoring a previously observed disc or track position after
-        // reconciliation reuses its original identities.
-        for (const auto &[heldKey, slot] : witnessedSlots(db, file.rid, reconcile->recording)) {
+        // position-to-release assignment recorded up to the authorized capture
+        // so restoring a previously observed disc or track position after
+        // reconciliation reuses its original identities without importing
+        // post-authorization captures.
+        for (const auto &[heldKey, slot] : witnessedSlots(db, file.rid, reconcile->recording, reconcile->evidenceRid)) {
             if (reconcileDiffers || !member(assignments, "release" + heldKey))
                 setMember(assignments, "release" + heldKey, stringValue(slot.release));
             if (reconcileDiffers || !member(assignments, "track" + heldKey))
@@ -864,7 +1036,7 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
         : (reconciling && reconcile->track ? std::string_view(*reconcile->track) : std::string_view{});
     SlotRevisions slotRevisions;
     if (detached || !desiredSlot.empty())
-        slotRevisions = observeSlot(db, *batch, file.rid, ids, desiredSlot, retained && !reconciling, oldTrack);
+        slotRevisions = observeSlot(db, *batch, file.rid, ids, desiredSlot, retained && !reconciling, deferredSlots);
     if (ids.releaseTrack)
         bindSource(db, *batch, ids, ids.releaseTrack->subject, "plays-recording", ids.recording.subject);
     auto evidenceBySubject = object();
@@ -885,6 +1057,7 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
     }
     storeRetractedRecordings(db, file.rid, assignments, retractedRecordings);
     keepSlotRevisions(db, file.rid, slotRevisions);
+    storeDeferredSlots(db, file.rid, assignments, deferredSlots);
     // Missing or ambiguous position metadata does not retract an accepted
     // binding. A new witnessed position supplies the next local slot.
     auto slot = !desiredSlot.empty() ? std::optional<std::string>(desiredSlot) : std::nullopt;

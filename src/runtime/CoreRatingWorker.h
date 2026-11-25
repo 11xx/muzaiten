@@ -31,7 +31,8 @@ private:
     void prepare(std::int64_t intent, std::string attempt);
     void publish(Claim claim, std::shared_ptr<Publication> proof);
     void verify(std::int64_t intent, std::string attempt, std::shared_ptr<Publication> proof,
-        Publication::State operation);
+        Publication::State operation, std::string rootPath = {}, std::string rootDevice = {},
+        std::string rootInode = {}, bool allowOfflineRoot = false);
     void complete(std::int64_t intent, std::string attempt, State state, std::shared_ptr<Publication> proof = {},
         bool untouched = false, std::string preservedOriginal = {},
         std::shared_ptr<const muzaiten::domain::RatingPublicationRead> published = {});

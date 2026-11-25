@@ -17,6 +17,7 @@ public:
     using RatingPublicationProof::manifest;
     using RatingPublicationProof::originalBackupPath;
     using RatingPublicationProof::preservedOriginalPath;
+    using RatingPublicationProof::scanRootReachable;
     const std::string &path() const { return sourcePath; }
     bool hasStage() const { return !sideName.empty(); }
     const ScanReadWitness &preparedFile() const { return output; }

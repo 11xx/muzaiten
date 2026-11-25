@@ -6,6 +6,8 @@
 #include <QIODevice>
 
 #include <algorithm>
+#include <cerrno>
+#include <dirent.h>
 #include <fcntl.h>
 #include <linux/openat2.h>
 #include <sys/stat.h>
@@ -173,6 +175,63 @@ bool RatingPublicationProof::verifyAnchoredWitness(const ScanReadWitness &expect
     const ScopedFd fresh(openAnchoredFolder(folder));
     return fresh && fstat(fresh, &afterParent) == 0
         && afterParent.st_dev == parentDevice && afterParent.st_ino == parentInode;
+}
+
+namespace {
+
+enum class DirectoryProbe { Empty, NonEmpty, Unreadable };
+
+DirectoryProbe probeDirectoryContents(int dirFd)
+{
+    const int dupFd = dup(dirFd);
+    if (dupFd < 0) return DirectoryProbe::Unreadable;
+    DIR *dir = fdopendir(dupFd);
+    if (!dir) {
+        close(dupFd);
+        return DirectoryProbe::Unreadable;
+    }
+    rewinddir(dir);
+    DirectoryProbe state = DirectoryProbe::Empty;
+    errno = 0;
+    while (const dirent *entry = readdir(dir)) {
+        if (std::string_view(entry->d_name) == "." || std::string_view(entry->d_name) == "..")
+            continue;
+        state = DirectoryProbe::NonEmpty;
+        break;
+    }
+    if (errno != 0) state = DirectoryProbe::Unreadable;
+    closedir(dir);
+    return state;
+}
+
+}
+
+bool RatingPublicationProof::scanRootReachable(std::string_view rootPath,
+    std::string_view expectedRootDevice, std::string_view expectedRootInode) const
+{
+    if (rootPath.empty()) return true;
+    if (rootPath.front() != '/') return false;
+    const ScopedFd rootFd(openAnchoredFolder(std::string(rootPath)));
+    struct stat rootStat {};
+    if (!rootFd || fstat(rootFd, &rootStat) != 0 || !S_ISDIR(rootStat.st_mode))
+        return false;
+    bool identityChanged = false;
+    if (!expectedRootDevice.empty() && !expectedRootInode.empty()) {
+        identityChanged = std::to_string(rootStat.st_dev) != expectedRootDevice
+            || std::to_string(rootStat.st_ino) != expectedRootInode;
+    } else if (parentDevice != 0) {
+        const auto [folder, name] = splitLocator(sourcePath);
+        if (rootStat.st_dev != parentDevice)
+            identityChanged = true;
+        else if (folder == rootPath && parentInode != 0 && rootStat.st_ino != parentInode)
+            identityChanged = true;
+    }
+    if (identityChanged) {
+        const auto contents = probeDirectoryContents(rootFd);
+        if (contents != DirectoryProbe::NonEmpty)
+            return false;
+    }
+    return true;
 }
 
 }
