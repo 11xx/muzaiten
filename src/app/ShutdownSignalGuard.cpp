@@ -3,8 +3,10 @@
 #include <QObject>
 #include <QSocketNotifier>
 
+#include <array>
 #include <atomic>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <fcntl.h>
 #include <pthread.h>
@@ -14,6 +16,9 @@
 #include <utility>
 
 namespace {
+
+constexpr std::size_t kSignalSlotCount = 128;
+constexpr std::size_t kInvalidSlot = ~std::size_t{0};
 
 constexpr std::uint64_t kSignalReceivedBit = std::uint64_t{1} << 0;
 constexpr std::uint64_t kTeardownBit = std::uint64_t{1} << 1;
@@ -26,6 +31,8 @@ constexpr unsigned kGenerationShift = kTerminatingShift + kTerminatingBits;
 constexpr unsigned kGenerationBits = 64 - kGenerationShift;
 constexpr std::uint64_t kGenerationMask = (std::uint64_t{1} << kGenerationBits) - 1;
 
+static_assert(kSignalSlotCount > 0);
+static_assert(kInvalidSlot >= kSignalSlotCount);
 static_assert(kGenerationShift == 16);
 static_assert(kGenerationBits == 48);
 static_assert((kSignalReceivedBit & kTeardownBit) == 0);
@@ -85,18 +92,28 @@ void drainChannel(int fd) noexcept
 }
 
 std::atomic<int> g_shutdownSignalWriteFd{-1};
+// Per-slot state word:
 // Bit 0: signal received; bit 1: teardown started; bits 2..15: active
 // forced-termination handlers; bits 16..63: nonzero guard generation.
-// Zero indicates no active guard.
-std::atomic<std::uint64_t> g_shutdownSignalState{0};
+// Zero indicates no active guard owns the slot.
+std::array<std::atomic<std::uint64_t>, kSignalSlotCount> g_slotStates{};
+// Counts SA_RESETHAND signal deliveries observed during teardown against
+// completed handler invocations so a slot with an in-flight retired handler is
+// skipped until that handler returns.
+std::array<std::atomic<std::uint64_t>, kSignalSlotCount> g_slotExpectedCompletions{};
+std::array<std::atomic<std::uint64_t>, kSignalSlotCount> g_slotCompletedHandlers{};
+std::atomic<std::size_t> g_nextSlotIndex{0};
 std::atomic<std::uint64_t> g_nextShutdownGeneration{0};
 std::atomic<ShutdownSignalGuard::WriteFn> g_shutdownSignalWriteFn{&::write};
+std::atomic<ShutdownSignalGuard::BeforeLoadFn> g_shutdownSignalBeforeLoadFn{nullptr};
 std::atomic<ShutdownSignalGuard::BeforeClaimFn> g_shutdownSignalBeforeClaimFn{nullptr};
 std::atomic<ShutdownSignalGuard::BeforeTerminateFn> g_shutdownSignalBeforeTerminateFn{nullptr};
 std::atomic<ShutdownSignalGuard::RaiseFn> g_shutdownSignalRaiseFn{&::raise};
 static_assert(std::atomic<int>::is_always_lock_free);
+static_assert(std::atomic<std::size_t>::is_always_lock_free);
 static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
 static_assert(std::atomic<ShutdownSignalGuard::WriteFn>::is_always_lock_free);
+static_assert(std::atomic<ShutdownSignalGuard::BeforeLoadFn>::is_always_lock_free);
 static_assert(std::atomic<ShutdownSignalGuard::BeforeClaimFn>::is_always_lock_free);
 static_assert(std::atomic<ShutdownSignalGuard::BeforeTerminateFn>::is_always_lock_free);
 static_assert(std::atomic<ShutdownSignalGuard::RaiseFn>::is_always_lock_free);
@@ -112,30 +129,88 @@ std::uint64_t nextGeneration() noexcept
     }
 }
 
-void handleShutdownSignal(int sig)
+std::size_t allocateSignalSlot(std::uint64_t generation) noexcept
 {
-    const int savedErrno = errno;
-    std::uint64_t state = g_shutdownSignalState.load(std::memory_order_acquire);
+    const std::size_t start = g_nextSlotIndex.fetch_add(1, std::memory_order_relaxed) % kSignalSlotCount;
+    const std::uint64_t activeState = encodeActiveState(generation);
+
+    for (std::size_t i = 0; i < kSignalSlotCount; ++i) {
+        const std::size_t slot = (start + i) % kSignalSlotCount;
+        if (g_slotStates[slot].load(std::memory_order_acquire) != 0) {
+            continue;
+        }
+        const std::uint64_t expected = g_slotExpectedCompletions[slot].load(std::memory_order_acquire);
+        const std::uint64_t completed = g_slotCompletedHandlers[slot].load(std::memory_order_acquire);
+        if (completed < expected) {
+            continue;
+        }
+        std::uint64_t zero = 0;
+        if (g_slotStates[slot].compare_exchange_strong(
+                zero, activeState, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            const std::uint64_t expectedAfter =
+                g_slotExpectedCompletions[slot].load(std::memory_order_acquire);
+            const std::uint64_t completedAfter =
+                g_slotCompletedHandlers[slot].load(std::memory_order_acquire);
+            if (completedAfter >= expectedAfter) {
+                if (completedAfter > expectedAfter) {
+                    g_slotExpectedCompletions[slot].store(completedAfter, std::memory_order_release);
+                }
+                return slot;
+            }
+            g_slotStates[slot].store(0, std::memory_order_release);
+        }
+    }
+
+    for (std::size_t i = 0; i < kSignalSlotCount; ++i) {
+        const std::size_t slot = (start + i) % kSignalSlotCount;
+        std::uint64_t zero = 0;
+        if (g_slotStates[slot].compare_exchange_strong(
+                zero, activeState, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            const std::uint64_t completed = g_slotCompletedHandlers[slot].load(std::memory_order_acquire);
+            g_slotExpectedCompletions[slot].store(completed, std::memory_order_release);
+            return slot;
+        }
+    }
+
+    return kInvalidSlot;
+}
+
+struct HandlerExitGuard {
+    std::size_t slot;
+    int savedErrno;
+
+    ~HandlerExitGuard() noexcept
+    {
+        g_slotCompletedHandlers[slot].fetch_add(1, std::memory_order_release);
+        errno = savedErrno;
+    }
+};
+
+void handleShutdownSignalForSlot(std::size_t slot, int sig)
+{
+    const HandlerExitGuard exitGuard{slot, errno};
+    if (const auto beforeLoadFn = g_shutdownSignalBeforeLoadFn.load(std::memory_order_acquire)) {
+        beforeLoadFn(sig);
+    }
+    auto &slotState = g_slotStates[slot];
+    std::uint64_t state = slotState.load(std::memory_order_acquire);
     const std::uint64_t initialGeneration = decodeGeneration(state);
     if (initialGeneration == 0 || (state & kTeardownBit) != 0) {
-        errno = savedErrno;
         return;
     }
     if (const auto beforeClaimFn = g_shutdownSignalBeforeClaimFn.load(std::memory_order_acquire)) {
         beforeClaimFn();
-        state = g_shutdownSignalState.load(std::memory_order_acquire);
+        state = slotState.load(std::memory_order_acquire);
     }
     for (;;) {
         if (decodeGeneration(state) != initialGeneration || (state & kTeardownBit) != 0) {
-            errno = savedErrno;
             return;
         }
         if ((state & kSignalReceivedBit) != 0) {
             if (decodeTerminatingCount(state) == kMaxTerminatingCount) {
-                errno = savedErrno;
                 return;
             }
-            if (!g_shutdownSignalState.compare_exchange_weak(
+            if (!slotState.compare_exchange_weak(
                     state,
                     state + kTerminatingUnit,
                     std::memory_order_acq_rel,
@@ -156,11 +231,10 @@ void handleShutdownSignal(int sig)
             ::pthread_sigmask(SIG_UNBLOCK, &unblock, nullptr);
             const auto raiseFn = g_shutdownSignalRaiseFn.load(std::memory_order_acquire);
             (void)raiseFn(sig);
-            g_shutdownSignalState.fetch_sub(kTerminatingUnit, std::memory_order_acq_rel);
-            errno = savedErrno;
+            slotState.fetch_sub(kTerminatingUnit, std::memory_order_acq_rel);
             return;
         }
-        if (g_shutdownSignalState.compare_exchange_weak(
+        if (slotState.compare_exchange_weak(
                 state,
                 state | kSignalReceivedBit,
                 std::memory_order_acq_rel,
@@ -175,8 +249,21 @@ void handleShutdownSignal(int sig)
         const ssize_t written = writeFn(fd, &byte, 1);
         (void)written;
     }
-    errno = savedErrno;
 }
+
+template <std::size_t Slot>
+void handleShutdownSignalSlot(int sig)
+{
+    handleShutdownSignalForSlot(Slot, sig);
+}
+
+template <std::size_t... Slots>
+constexpr std::array<void (*)(int), sizeof...(Slots)> makeSlotHandlers(std::index_sequence<Slots...>) noexcept
+{
+    return {&handleShutdownSignalSlot<Slots>...};
+}
+
+constexpr auto kSlotHandlers = makeSlotHandlers(std::make_index_sequence<kSignalSlotCount>{});
 
 } // namespace
 
@@ -188,18 +275,24 @@ ShutdownSignalGuard::ShutdownSignalGuard(QObject *parent, std::function<void()> 
         return;
     }
 
-    m_generation = nextGeneration();
+    const std::uint64_t generation = nextGeneration();
+    const std::size_t slot = allocateSignalSlot(generation);
+    if (slot == kInvalidSlot) {
+        return;
+    }
+
+    m_slot = slot;
+    m_generation = generation;
     drainChannel(channel.readFd);
     g_shutdownSignalWriteFd.store(channel.writeFd, std::memory_order_release);
-    g_shutdownSignalState.store(encodeActiveState(m_generation), std::memory_order_release);
 
     m_notifier = new QSocketNotifier(channel.readFd, QSocketNotifier::Read, parent);
     QObject::connect(m_notifier, &QSocketNotifier::activated, m_notifier, [this, readFd = channel.readFd] {
         drainChannel(readFd);
-        if (m_notified) {
+        if (m_notified || m_slot >= kSignalSlotCount) {
             return;
         }
-        const std::uint64_t state = g_shutdownSignalState.load(std::memory_order_acquire);
+        const std::uint64_t state = g_slotStates[m_slot].load(std::memory_order_acquire);
         if (decodeGeneration(state) != m_generation
             || (state & kSignalReceivedBit) == 0
             || (state & kTeardownBit) != 0) {
@@ -212,8 +305,10 @@ ShutdownSignalGuard::ShutdownSignalGuard(QObject *parent, std::function<void()> 
     });
 
     struct sigaction action{};
-    action.sa_handler = handleShutdownSignal;
+    action.sa_handler = kSlotHandlers[m_slot];
     sigemptyset(&action.sa_mask);
+    sigaddset(&action.sa_mask, SIGTERM);
+    sigaddset(&action.sa_mask, SIGINT);
     action.sa_flags = SA_RESTART | SA_RESETHAND;
     if (::sigaction(SIGTERM, &action, &m_oldTerm) == 0) {
         m_installedTerm = true;
@@ -225,10 +320,12 @@ ShutdownSignalGuard::ShutdownSignalGuard(QObject *parent, std::function<void()> 
 
 ShutdownSignalGuard::~ShutdownSignalGuard()
 {
-    if (m_generation != 0) {
-        std::uint64_t state = g_shutdownSignalState.load(std::memory_order_acquire);
+    const bool hasSlot = m_slot < kSignalSlotCount && m_generation != 0;
+    if (hasSlot) {
+        auto &slotState = g_slotStates[m_slot];
+        std::uint64_t state = slotState.load(std::memory_order_acquire);
         while (decodeGeneration(state) == m_generation && (state & kTeardownBit) == 0) {
-            if (g_shutdownSignalState.compare_exchange_weak(
+            if (slotState.compare_exchange_weak(
                     state,
                     state | kTeardownBit,
                     std::memory_order_acq_rel,
@@ -239,25 +336,47 @@ ShutdownSignalGuard::~ShutdownSignalGuard()
         }
         while (decodeGeneration(state) == m_generation && decodeTerminatingCount(state) != 0) {
             ::sched_yield();
-            state = g_shutdownSignalState.load(std::memory_order_acquire);
+            state = slotState.load(std::memory_order_acquire);
         }
     }
+
+    std::uint64_t dispatched = 0;
+    const auto expectedHandler = hasSlot ? kSlotHandlers[m_slot] : nullptr;
     if (m_installedTerm) {
-        ::sigaction(SIGTERM, &m_oldTerm, nullptr);
+        struct sigaction previousTerm{};
+        const bool stillInstalled = ::sigaction(SIGTERM, &m_oldTerm, &previousTerm) == 0
+            && expectedHandler != nullptr
+            && (previousTerm.sa_flags & SA_SIGINFO) == 0
+            && previousTerm.sa_handler == expectedHandler;
+        if (!stillInstalled) {
+            ++dispatched;
+        }
     }
     if (m_installedInt) {
-        ::sigaction(SIGINT, &m_oldInt, nullptr);
+        struct sigaction previousInt{};
+        const bool stillInstalled = ::sigaction(SIGINT, &m_oldInt, &previousInt) == 0
+            && expectedHandler != nullptr
+            && (previousInt.sa_flags & SA_SIGINFO) == 0
+            && previousInt.sa_handler == expectedHandler;
+        if (!stillInstalled) {
+            ++dispatched;
+        }
     }
-    if (m_generation != 0) {
-        std::uint64_t state = g_shutdownSignalState.load(std::memory_order_acquire);
+
+    if (hasSlot) {
+        if (dispatched != 0) {
+            g_slotExpectedCompletions[m_slot].fetch_add(dispatched, std::memory_order_acq_rel);
+        }
+        auto &slotState = g_slotStates[m_slot];
+        std::uint64_t state = slotState.load(std::memory_order_acquire);
         while (decodeGeneration(state) == m_generation) {
-            if (g_shutdownSignalState.compare_exchange_weak(
+            if (slotState.compare_exchange_weak(
                     state, 0, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                g_shutdownSignalWriteFd.store(-1, std::memory_order_release);
                 break;
             }
         }
     }
+
     if (m_notifier != nullptr) {
         m_notifier->setEnabled(false);
         delete m_notifier;
@@ -269,6 +388,11 @@ ShutdownSignalGuard::~ShutdownSignalGuard()
 ShutdownSignalGuard::WriteFn ShutdownSignalGuard::setWriteFnForTesting(WriteFn fn) noexcept
 {
     return g_shutdownSignalWriteFn.exchange(fn ? fn : &::write, std::memory_order_acq_rel);
+}
+
+ShutdownSignalGuard::BeforeLoadFn ShutdownSignalGuard::setBeforeLoadFnForTesting(BeforeLoadFn fn) noexcept
+{
+    return g_shutdownSignalBeforeLoadFn.exchange(fn, std::memory_order_acq_rel);
 }
 
 ShutdownSignalGuard::BeforeClaimFn ShutdownSignalGuard::setBeforeClaimFnForTesting(BeforeClaimFn fn) noexcept
