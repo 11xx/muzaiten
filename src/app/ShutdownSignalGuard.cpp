@@ -23,8 +23,9 @@ constexpr std::size_t kInvalidSlot = ~std::size_t{0};
 constexpr std::uint64_t kSignalReceivedBit = std::uint64_t{1} << 0;
 constexpr std::uint64_t kTeardownBit = std::uint64_t{1} << 1;
 constexpr std::uint64_t kBothInstalledBit = std::uint64_t{1} << 2;
-constexpr unsigned kTerminatingShift = 3;
-constexpr unsigned kTerminatingBits = 13;
+constexpr std::uint64_t kForcedTerminationBit = std::uint64_t{1} << 3;
+constexpr unsigned kTerminatingShift = 4;
+constexpr unsigned kTerminatingBits = 12;
 constexpr std::uint64_t kMaxTerminatingCount = (std::uint64_t{1} << kTerminatingBits) - 1;
 constexpr std::uint64_t kTerminatingUnit = std::uint64_t{1} << kTerminatingShift;
 constexpr std::uint64_t kTerminatingMask = kMaxTerminatingCount << kTerminatingShift;
@@ -38,8 +39,10 @@ static_assert(kGenerationShift == 16);
 static_assert(kGenerationBits == 48);
 static_assert((kSignalReceivedBit & kTeardownBit) == 0);
 static_assert(((kSignalReceivedBit | kTeardownBit) & kBothInstalledBit) == 0);
-static_assert(((kSignalReceivedBit | kTeardownBit | kBothInstalledBit) & kTerminatingMask) == 0);
-static_assert(((kSignalReceivedBit | kTeardownBit | kBothInstalledBit | kTerminatingMask)
+static_assert(((kSignalReceivedBit | kTeardownBit | kBothInstalledBit) & kForcedTerminationBit) == 0);
+static_assert(((kSignalReceivedBit | kTeardownBit | kBothInstalledBit | kForcedTerminationBit)
+               & kTerminatingMask) == 0);
+static_assert(((kSignalReceivedBit | kTeardownBit | kBothInstalledBit | kForcedTerminationBit | kTerminatingMask)
                & (kGenerationMask << kGenerationShift)) == 0);
 
 constexpr std::uint64_t encodeActiveState(std::uint64_t generation) noexcept
@@ -96,10 +99,11 @@ void drainChannel(int fd) noexcept
 
 std::atomic<int> g_shutdownSignalWriteFd{-1};
 // Per-slot state word:
-// Bit 0: signal received; bit 1: teardown started; bit 2: both signals
-// installed; bits 3..15: active forced-termination handlers; bits 16..63:
-// nonzero guard generation. Zero indicates no active guard owns the slot,
-// and teardown with generation zero reserves a slot during allocation.
+// Bit 0: graceful signal received; bit 1: teardown started; bit 2: both signals
+// installed; bit 3: forced termination claimed; bits 4..15: active
+// forced-termination handlers (at most one); bits 16..63: nonzero guard
+// generation. Zero indicates no active guard owns the slot, and teardown with
+// generation zero reserves a slot during allocation.
 std::array<std::atomic<std::uint64_t>, kSignalSlotCount> g_slotStates{};
 // Counts SA_RESETHAND signal deliveries observed during teardown against
 // completed handler invocations so a slot with an in-flight retired handler is
@@ -222,7 +226,9 @@ void handleShutdownSignalForSlot(std::size_t slot, int sig)
     auto &slotState = g_slotStates[slot];
     std::uint64_t state = slotState.load(std::memory_order_acquire);
     const std::uint64_t initialGeneration = decodeGeneration(state);
-    if (initialGeneration == 0 || (state & kTeardownBit) != 0) {
+    if (initialGeneration == 0
+        || (state & (kTeardownBit | kForcedTerminationBit)) != 0
+        || decodeTerminatingCount(state) != 0) {
         return;
     }
     if (const auto beforeClaimFn = g_shutdownSignalBeforeClaimFn.load(std::memory_order_acquire)) {
@@ -230,7 +236,9 @@ void handleShutdownSignalForSlot(std::size_t slot, int sig)
         state = slotState.load(std::memory_order_acquire);
     }
     for (;;) {
-        if (decodeGeneration(state) != initialGeneration || (state & kTeardownBit) != 0) {
+        if (decodeGeneration(state) != initialGeneration
+            || (state & (kTeardownBit | kForcedTerminationBit)) != 0
+            || decodeTerminatingCount(state) != 0) {
             return;
         }
         bool otherDelivered = false;
@@ -238,18 +246,20 @@ void handleShutdownSignalForSlot(std::size_t slot, int sig)
             && (state & kBothInstalledBit) != 0
             && otherSignalDisarmed(slot, sig)) {
             state = slotState.load(std::memory_order_acquire);
-            if (decodeGeneration(state) != initialGeneration || (state & kTeardownBit) != 0) {
+            if (decodeGeneration(state) != initialGeneration
+                || (state & (kTeardownBit | kForcedTerminationBit)) != 0
+                || decodeTerminatingCount(state) != 0) {
                 return;
             }
             otherDelivered = true;
         }
         if ((state & kSignalReceivedBit) != 0 || otherDelivered) {
-            if (decodeTerminatingCount(state) == kMaxTerminatingCount) {
-                return;
-            }
+            // At most one handler per guard commits to forced termination,
+            // leaving kSignalReceivedBit untouched so an unscheduled graceful
+            // wake cannot fire from a delayed pipe byte while termination runs.
             if (!slotState.compare_exchange_weak(
                     state,
-                    (state | kSignalReceivedBit) + kTerminatingUnit,
+                    (state | kForcedTerminationBit) + kTerminatingUnit,
                     std::memory_order_acq_rel,
                     std::memory_order_acquire)) {
                 continue;
@@ -318,7 +328,8 @@ ShutdownSignalGuard::ShutdownSignalGuard(QObject *parent, std::function<void()> 
         const std::uint64_t state = g_slotStates[m_slot].load(std::memory_order_acquire);
         if (decodeGeneration(state) != m_generation
             || (state & kSignalReceivedBit) == 0
-            || (state & kTeardownBit) != 0) {
+            || (state & (kTeardownBit | kForcedTerminationBit)) != 0
+            || decodeTerminatingCount(state) != 0) {
             return;
         }
         m_notified = true;
