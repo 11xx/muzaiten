@@ -48,6 +48,12 @@ std::atomic<int> g_raiseSignal{0};
 std::atomic<bool> g_raiseSawDefaultHandler{false};
 std::atomic<bool> g_raiseSawUnblockedSignal{false};
 std::atomic<bool> g_raiseSawTeardownIncomplete{false};
+std::atomic<bool> g_afterInstallEntered{false};
+std::atomic<bool> g_afterInstallRelease{false};
+std::atomic<bool> g_afterInstallSawBothBlocked{false};
+std::atomic<bool> g_beforeLoadSecondEntered{false};
+std::atomic<bool> g_installWorkerReturned{false};
+std::atomic<bool> g_installWorker1Joined{false};
 static_assert(std::atomic<bool>::is_always_lock_free);
 static_assert(std::atomic<int>::is_always_lock_free);
 
@@ -78,6 +84,37 @@ void pausedBeforeLoadForSigHook(int sig)
     g_beforeLoadSignal.store(sig, std::memory_order_release);
     g_beforeLoadEntered.store(true, std::memory_order_release);
     while (!g_beforeLoadRelease.load(std::memory_order_acquire)) {
+    }
+}
+
+void pausedFirstObserveSecondBeforeLoadHook(int sig)
+{
+    if (sig == g_beforeLoadPauseSig.load(std::memory_order_acquire)) {
+        g_beforeLoadSignal.store(sig, std::memory_order_release);
+        g_beforeLoadEntered.store(true, std::memory_order_release);
+        while (!g_beforeLoadRelease.load(std::memory_order_acquire)) {
+        }
+        return;
+    }
+    g_beforeLoadSecondEntered.store(true, std::memory_order_release);
+}
+
+void observeBeforeLoadHook(int sig)
+{
+    g_beforeLoadSignal.store(sig, std::memory_order_release);
+    g_beforeLoadEntered.store(true, std::memory_order_release);
+}
+
+void pausedAfterInstallActionsHook()
+{
+    sigset_t mask{};
+    sigemptyset(&mask);
+    const bool bothBlocked = ::pthread_sigmask(SIG_SETMASK, nullptr, &mask) == 0
+        && sigismember(&mask, SIGTERM) == 1
+        && sigismember(&mask, SIGINT) == 1;
+    g_afterInstallSawBothBlocked.store(bothBlocked, std::memory_order_release);
+    g_afterInstallEntered.store(true, std::memory_order_release);
+    while (!g_afterInstallRelease.load(std::memory_order_acquire)) {
     }
 }
 
@@ -513,6 +550,157 @@ int runDelayedWriteDuringForcedTerminationChild(int argc, char **argv, int first
     ::_exit(8);
 }
 
+int runInstallOverlapChild(
+    int argc, char **argv, int firstSig, int secondSig, bool releaseFirstAfterTerminateClaim)
+{
+    QCoreApplication app(argc, argv);
+    sigset_t both{};
+    sigemptyset(&both);
+    sigaddset(&both, SIGTERM);
+    sigaddset(&both, SIGINT);
+    ::pthread_sigmask(SIG_BLOCK, &both, nullptr);
+
+    g_afterInstallEntered.store(false, std::memory_order_release);
+    g_afterInstallRelease.store(false, std::memory_order_release);
+    g_afterInstallSawBothBlocked.store(false, std::memory_order_release);
+    g_beforeLoadPauseSig.store(firstSig, std::memory_order_release);
+    g_beforeLoadEntered.store(false, std::memory_order_release);
+    g_beforeLoadRelease.store(false, std::memory_order_release);
+    g_beforeLoadSignal.store(0, std::memory_order_release);
+    g_beforeLoadSecondEntered.store(false, std::memory_order_release);
+    g_installWorkerReturned.store(false, std::memory_order_release);
+    g_installWorker1Joined.store(false, std::memory_order_release);
+    g_beforeTerminatePauseSig.store(secondSig, std::memory_order_release);
+    g_beforeTerminateEntered.store(false, std::memory_order_release);
+    g_beforeTerminateRelease.store(false, std::memory_order_release);
+    g_beforeTerminateSignal.store(0, std::memory_order_release);
+    g_beforeTerminateCount.store(0, std::memory_order_release);
+
+    ShutdownSignalGuard::setAfterInstallActionsFnForTesting(&pausedAfterInstallActionsHook);
+    ShutdownSignalGuard::setBeforeLoadFnForTesting(&pausedFirstObserveSecondBeforeLoadHook);
+    if (releaseFirstAfterTerminateClaim) {
+        ShutdownSignalGuard::setBeforeTerminateFnForTesting(&pausedBeforeTerminateForSigHook);
+    }
+
+    std::thread driver([firstSig, secondSig, releaseFirstAfterTerminateClaim] {
+        const auto afterInstallDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!g_afterInstallEntered.load(std::memory_order_acquire)
+               && std::chrono::steady_clock::now() < afterInstallDeadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (!g_afterInstallEntered.load(std::memory_order_acquire)
+            || !g_afterInstallSawBothBlocked.load(std::memory_order_acquire)) {
+            ::_exit(2);
+        }
+
+        std::thread worker1([firstSig] {
+            sigset_t unblockFirst{};
+            sigemptyset(&unblockFirst);
+            sigaddset(&unblockFirst, firstSig);
+            ::pthread_sigmask(SIG_UNBLOCK, &unblockFirst, nullptr);
+            ::pthread_kill(::pthread_self(), firstSig);
+        });
+
+        const auto firstDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!g_beforeLoadEntered.load(std::memory_order_acquire)
+               && std::chrono::steady_clock::now() < firstDeadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (!g_beforeLoadEntered.load(std::memory_order_acquire)
+            || g_beforeLoadSignal.load(std::memory_order_acquire) != firstSig) {
+            ::_exit(3);
+        }
+
+        std::thread worker2([secondSig] {
+            sigset_t unblockSecond{};
+            sigemptyset(&unblockSecond);
+            sigaddset(&unblockSecond, secondSig);
+            ::pthread_sigmask(SIG_UNBLOCK, &unblockSecond, nullptr);
+            ::pthread_kill(::pthread_self(), secondSig);
+            g_installWorkerReturned.store(true, std::memory_order_release);
+        });
+
+        const auto secondDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!g_beforeLoadSecondEntered.load(std::memory_order_acquire)
+               && std::chrono::steady_clock::now() < secondDeadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (!g_beforeLoadSecondEntered.load(std::memory_order_acquire)) {
+            ::_exit(4);
+        }
+
+        // While installation is still unpublished, the second signal must wait
+        // rather than claiming graceful shutdown or terminating early.
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        if (g_installWorkerReturned.load(std::memory_order_acquire)) {
+            ::_exit(5);
+        }
+        if (releaseFirstAfterTerminateClaim
+            && g_beforeTerminateEntered.load(std::memory_order_acquire)) {
+            ::_exit(6);
+        }
+
+        g_afterInstallRelease.store(true, std::memory_order_release);
+
+        if (releaseFirstAfterTerminateClaim) {
+            worker1.join();
+            g_installWorker1Joined.store(true, std::memory_order_release);
+            worker2.join();
+        } else {
+            worker2.join();
+            ::_exit(7);
+        }
+    });
+
+    int calls = 0;
+    ShutdownSignalGuard guard(&app, [&] { ++calls; });
+
+    if (releaseFirstAfterTerminateClaim) {
+        const auto terminateDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!g_beforeTerminateEntered.load(std::memory_order_acquire)
+               && std::chrono::steady_clock::now() < terminateDeadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (!g_beforeTerminateEntered.load(std::memory_order_acquire)
+            || g_beforeTerminateSignal.load(std::memory_order_acquire) != secondSig) {
+            ::_exit(7);
+        }
+
+        g_beforeLoadRelease.store(true, std::memory_order_release);
+
+        const auto joinDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!g_installWorker1Joined.load(std::memory_order_acquire)
+               && std::chrono::steady_clock::now() < joinDeadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (!g_installWorker1Joined.load(std::memory_order_acquire)) {
+            ::_exit(8);
+        }
+        if (g_beforeTerminateCount.load(std::memory_order_acquire) != 1) {
+            ::_exit(9);
+        }
+
+        pumpChildEvents(app, std::chrono::milliseconds(50));
+        if (calls != 0) {
+            ::_exit(10);
+        }
+
+        g_beforeTerminateRelease.store(true, std::memory_order_release);
+        driver.join();
+        ::_exit(11);
+    }
+
+    const auto waitDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < waitDeadline) {
+        app.processEvents(QEventLoop::AllEvents, 10);
+        if (calls != 0) {
+            ::_exit(8);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ::_exit(9);
+}
+
 int waitForChildTermination(const char *mode)
 {
     const QByteArray exe = QFile::encodeName(QCoreApplication::applicationFilePath());
@@ -559,6 +747,7 @@ private:
     void runDelayedBeforeLoadScenario(int firstSig, int secondSig, bool signalSuccessorFirst, int intermediateGuards);
     void runFullQuarantineScenario(int firstSig, int secondSig);
     void runTeardownWaitsForForcedTerminationScenario(int firstSig, int secondSig);
+    void runSingleSignalDuringInstallScenario(int sig);
 
 private slots:
     void concurrentWriteDuringTeardownNeverHitsEbadf();
@@ -577,6 +766,8 @@ private slots:
     void fullSlotQuarantineRefusesReuseUntilHandlerCompletesIntThenTerm();
     void teardownWaitsForInFlightForcedTerminationTermThenInt();
     void teardownWaitsForInFlightForcedTerminationIntThenTerm();
+    void singleSigtermDuringInstallInvokesCallbackOnce();
+    void singleSigintDuringInstallInvokesCallbackOnce();
     void firstSignalInvokesCallback();
     void callbackMayDestroyGuard();
     void secondSignalRestoresDefaultAndTerminates();
@@ -591,6 +782,10 @@ private slots:
     void retiredDelayedWriteDuringForcedTerminationNeverWakesSuccessorIntThenTerm();
     void forcedTerminationDuringTeardownTerminatesSynchronouslyTermThenInt();
     void forcedTerminationDuringTeardownTerminatesSynchronouslyIntThenTerm();
+    void installOverlapTermThenIntTerminatesSynchronouslyWithSigint();
+    void installOverlapIntThenTermTerminatesSynchronouslyWithSigterm();
+    void installOverlapResumeFirstTermThenIntTerminatesWithSigint();
+    void installOverlapResumeFirstIntThenTermTerminatesWithSigterm();
 };
 
 void ShutdownSignalGuardTest::runDelayedWriteScenario(DelayedWriteOrder order)
@@ -1467,6 +1662,157 @@ void ShutdownSignalGuardTest::teardownWaitsForInFlightForcedTerminationIntThenTe
     runTeardownWaitsForForcedTerminationScenario(SIGINT, SIGTERM);
 }
 
+void ShutdownSignalGuardTest::runSingleSignalDuringInstallScenario(int sig)
+{
+    const int otherSig = (sig == SIGTERM) ? SIGINT : SIGTERM;
+
+    struct sigaction customTerm{};
+    customTerm.sa_handler = &sentinelSignalHandler;
+    sigemptyset(&customTerm.sa_mask);
+    sigaddset(&customTerm.sa_mask, SIGUSR1);
+    customTerm.sa_flags = SA_NODEFER;
+
+    struct sigaction customInt{};
+    customInt.sa_handler = &sentinelSignalHandler;
+    sigemptyset(&customInt.sa_mask);
+    sigaddset(&customInt.sa_mask, SIGUSR2);
+    customInt.sa_flags = SA_RESTART;
+
+    struct sigaction originalTerm{};
+    struct sigaction originalInt{};
+    QCOMPARE(::sigaction(SIGTERM, &customTerm, &originalTerm), 0);
+    QCOMPARE(::sigaction(SIGINT, &customInt, &originalInt), 0);
+    const auto restoreOriginalActions = qScopeGuard([&] {
+        ::sigaction(SIGTERM, &originalTerm, nullptr);
+        ::sigaction(SIGINT, &originalInt, nullptr);
+    });
+
+    struct sigaction installedTerm{};
+    struct sigaction installedInt{};
+    QCOMPARE(::sigaction(SIGTERM, nullptr, &installedTerm), 0);
+    QCOMPARE(::sigaction(SIGINT, nullptr, &installedInt), 0);
+
+    // Leave sig unblocked and otherSig blocked on the constructing thread so
+    // the test verifies both temporary masking during installation and exact
+    // signal-mask restoration afterward.
+    sigset_t previousMask{};
+    QCOMPARE(::pthread_sigmask(SIG_SETMASK, nullptr, &previousMask), 0);
+    const auto restoreMask = qScopeGuard([&] {
+        ::pthread_sigmask(SIG_SETMASK, &previousMask, nullptr);
+    });
+
+    sigset_t unblockTarget{};
+    sigemptyset(&unblockTarget);
+    sigaddset(&unblockTarget, sig);
+    sigset_t blockOther{};
+    sigemptyset(&blockOther);
+    sigaddset(&blockOther, otherSig);
+    QCOMPARE(::pthread_sigmask(SIG_UNBLOCK, &unblockTarget, nullptr), 0);
+    QCOMPARE(::pthread_sigmask(SIG_BLOCK, &blockOther, nullptr), 0);
+
+    g_afterInstallEntered.store(false, std::memory_order_release);
+    g_afterInstallRelease.store(false, std::memory_order_release);
+    g_afterInstallSawBothBlocked.store(false, std::memory_order_release);
+    g_beforeLoadEntered.store(false, std::memory_order_release);
+    g_beforeLoadSignal.store(0, std::memory_order_release);
+    g_installWorkerReturned.store(false, std::memory_order_release);
+
+    const auto previousAfterInstall =
+        ShutdownSignalGuard::setAfterInstallActionsFnForTesting(&pausedAfterInstallActionsHook);
+    const auto previousBeforeLoad =
+        ShutdownSignalGuard::setBeforeLoadFnForTesting(&observeBeforeLoadHook);
+    const auto restoreHooks = qScopeGuard([&] {
+        g_afterInstallRelease.store(true, std::memory_order_release);
+        ShutdownSignalGuard::setAfterInstallActionsFnForTesting(previousAfterInstall);
+        ShutdownSignalGuard::setBeforeLoadFnForTesting(previousBeforeLoad);
+    });
+
+    std::atomic<bool> driverSawEnter{false};
+    std::atomic<bool> workerWaitedForInstall{false};
+    std::thread worker;
+    std::thread driver([&] {
+        const auto afterInstallDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!g_afterInstallEntered.load(std::memory_order_acquire)
+               && std::chrono::steady_clock::now() < afterInstallDeadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (!g_afterInstallEntered.load(std::memory_order_acquire)) {
+            g_afterInstallRelease.store(true, std::memory_order_release);
+            return;
+        }
+        driverSawEnter.store(true, std::memory_order_release);
+
+        worker = std::thread([sig, otherSig] {
+            sigset_t blockSet{};
+            sigemptyset(&blockSet);
+            sigaddset(&blockSet, otherSig);
+            ::pthread_sigmask(SIG_BLOCK, &blockSet, nullptr);
+            sigset_t unblockSet{};
+            sigemptyset(&unblockSet);
+            sigaddset(&unblockSet, sig);
+            ::pthread_sigmask(SIG_UNBLOCK, &unblockSet, nullptr);
+            ::pthread_kill(::pthread_self(), sig);
+            g_installWorkerReturned.store(true, std::memory_order_release);
+        });
+
+        const auto loadDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!g_beforeLoadEntered.load(std::memory_order_acquire)
+               && std::chrono::steady_clock::now() < loadDeadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (g_beforeLoadEntered.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            workerWaitedForInstall.store(
+                !g_installWorkerReturned.load(std::memory_order_acquire), std::memory_order_release);
+        }
+        g_afterInstallRelease.store(true, std::memory_order_release);
+    });
+    const auto joinThreads = qScopeGuard([&] {
+        g_afterInstallRelease.store(true, std::memory_order_release);
+        if (driver.joinable()) driver.join();
+        if (worker.joinable()) worker.join();
+    });
+
+    int calls = 0;
+    auto guard = std::make_unique<ShutdownSignalGuard>(this, [&] { ++calls; });
+
+    sigset_t maskAfterInstall{};
+    sigemptyset(&maskAfterInstall);
+    QCOMPARE(::pthread_sigmask(SIG_SETMASK, nullptr, &maskAfterInstall), 0);
+    QCOMPARE(sigismember(&maskAfterInstall, sig), 0);
+    QCOMPARE(sigismember(&maskAfterInstall, otherSig), 1);
+
+    driver.join();
+    if (worker.joinable()) {
+        worker.join();
+    }
+
+    QVERIFY(driverSawEnter.load(std::memory_order_acquire));
+    QVERIFY(g_afterInstallSawBothBlocked.load(std::memory_order_acquire));
+    QVERIFY(g_beforeLoadEntered.load(std::memory_order_acquire));
+    QCOMPARE(g_beforeLoadSignal.load(std::memory_order_acquire), sig);
+    QVERIFY(workerWaitedForInstall.load(std::memory_order_acquire));
+    QVERIFY(g_installWorkerReturned.load(std::memory_order_acquire));
+
+    QTRY_COMPARE(calls, 1);
+    QTest::qWait(50);
+    QCOMPARE(calls, 1);
+
+    guard.reset();
+    verifyRestoredAction(SIGTERM, installedTerm, SIGUSR1, SIGUSR2);
+    verifyRestoredAction(SIGINT, installedInt, SIGUSR2, SIGUSR1);
+}
+
+void ShutdownSignalGuardTest::singleSigtermDuringInstallInvokesCallbackOnce()
+{
+    runSingleSignalDuringInstallScenario(SIGTERM);
+}
+
+void ShutdownSignalGuardTest::singleSigintDuringInstallInvokesCallbackOnce()
+{
+    runSingleSignalDuringInstallScenario(SIGINT);
+}
+
 void ShutdownSignalGuardTest::firstSignalInvokesCallback()
 {
     sigset_t unblockTerm{};
@@ -1602,6 +1948,38 @@ void ShutdownSignalGuardTest::forcedTerminationDuringTeardownTerminatesSynchrono
     QCOMPARE(WTERMSIG(status), SIGTERM);
 }
 
+void ShutdownSignalGuardTest::installOverlapTermThenIntTerminatesSynchronouslyWithSigint()
+{
+    const int status = waitForChildTermination("install-overlap-term-int");
+    QVERIFY(status >= 0);
+    QVERIFY2(WIFSIGNALED(status), qPrintable(QStringLiteral("Expected signal termination, status=%1").arg(status)));
+    QCOMPARE(WTERMSIG(status), SIGINT);
+}
+
+void ShutdownSignalGuardTest::installOverlapIntThenTermTerminatesSynchronouslyWithSigterm()
+{
+    const int status = waitForChildTermination("install-overlap-int-term");
+    QVERIFY(status >= 0);
+    QVERIFY2(WIFSIGNALED(status), qPrintable(QStringLiteral("Expected signal termination, status=%1").arg(status)));
+    QCOMPARE(WTERMSIG(status), SIGTERM);
+}
+
+void ShutdownSignalGuardTest::installOverlapResumeFirstTermThenIntTerminatesWithSigint()
+{
+    const int status = waitForChildTermination("install-overlap-resume-term-int");
+    QVERIFY(status >= 0);
+    QVERIFY2(WIFSIGNALED(status), qPrintable(QStringLiteral("Expected signal termination, status=%1").arg(status)));
+    QCOMPARE(WTERMSIG(status), SIGINT);
+}
+
+void ShutdownSignalGuardTest::installOverlapResumeFirstIntThenTermTerminatesWithSigterm()
+{
+    const int status = waitForChildTermination("install-overlap-resume-int-term");
+    QVERIFY(status >= 0);
+    QVERIFY2(WIFSIGNALED(status), qPrintable(QStringLiteral("Expected signal termination, status=%1").arg(status)));
+    QCOMPARE(WTERMSIG(status), SIGTERM);
+}
+
 int main(int argc, char **argv)
 {
     const QByteArray childMode = qgetenv("MUZAITEN_SIGNAL_GUARD_CHILD_MODE");
@@ -1640,6 +2018,18 @@ int main(int argc, char **argv)
     }
     if (childMode == "teardown-int-term") {
         return runTeardownContentionChild(argc, argv, SIGINT, SIGTERM);
+    }
+    if (childMode == "install-overlap-term-int") {
+        return runInstallOverlapChild(argc, argv, SIGTERM, SIGINT, false);
+    }
+    if (childMode == "install-overlap-int-term") {
+        return runInstallOverlapChild(argc, argv, SIGINT, SIGTERM, false);
+    }
+    if (childMode == "install-overlap-resume-term-int") {
+        return runInstallOverlapChild(argc, argv, SIGTERM, SIGINT, true);
+    }
+    if (childMode == "install-overlap-resume-int-term") {
+        return runInstallOverlapChild(argc, argv, SIGINT, SIGTERM, true);
     }
     QCoreApplication app(argc, argv);
     ShutdownSignalGuardTest test;

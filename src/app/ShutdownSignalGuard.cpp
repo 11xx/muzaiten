@@ -24,8 +24,9 @@ constexpr std::uint64_t kSignalReceivedBit = std::uint64_t{1} << 0;
 constexpr std::uint64_t kTeardownBit = std::uint64_t{1} << 1;
 constexpr std::uint64_t kBothInstalledBit = std::uint64_t{1} << 2;
 constexpr std::uint64_t kForcedTerminationBit = std::uint64_t{1} << 3;
-constexpr unsigned kTerminatingShift = 4;
-constexpr unsigned kTerminatingBits = 12;
+constexpr std::uint64_t kInstallingBit = std::uint64_t{1} << 4;
+constexpr unsigned kTerminatingShift = 5;
+constexpr unsigned kTerminatingBits = 11;
 constexpr std::uint64_t kMaxTerminatingCount = (std::uint64_t{1} << kTerminatingBits) - 1;
 constexpr std::uint64_t kTerminatingUnit = std::uint64_t{1} << kTerminatingShift;
 constexpr std::uint64_t kTerminatingMask = kMaxTerminatingCount << kTerminatingShift;
@@ -41,8 +42,11 @@ static_assert((kSignalReceivedBit & kTeardownBit) == 0);
 static_assert(((kSignalReceivedBit | kTeardownBit) & kBothInstalledBit) == 0);
 static_assert(((kSignalReceivedBit | kTeardownBit | kBothInstalledBit) & kForcedTerminationBit) == 0);
 static_assert(((kSignalReceivedBit | kTeardownBit | kBothInstalledBit | kForcedTerminationBit)
+               & kInstallingBit) == 0);
+static_assert(((kSignalReceivedBit | kTeardownBit | kBothInstalledBit | kForcedTerminationBit | kInstallingBit)
                & kTerminatingMask) == 0);
-static_assert(((kSignalReceivedBit | kTeardownBit | kBothInstalledBit | kForcedTerminationBit | kTerminatingMask)
+static_assert(((kSignalReceivedBit | kTeardownBit | kBothInstalledBit | kForcedTerminationBit | kInstallingBit
+                | kTerminatingMask)
                & (kGenerationMask << kGenerationShift)) == 0);
 
 constexpr std::uint64_t encodeActiveState(std::uint64_t generation) noexcept
@@ -100,10 +104,11 @@ void drainChannel(int fd) noexcept
 std::atomic<int> g_shutdownSignalWriteFd{-1};
 // Per-slot state word:
 // Bit 0: graceful signal received; bit 1: teardown started; bit 2: both signals
-// installed; bit 3: forced termination claimed; bits 4..15: active
-// forced-termination handlers (at most one); bits 16..63: nonzero guard
-// generation. Zero indicates no active guard owns the slot, and teardown with
-// generation zero reserves a slot during allocation.
+// installed; bit 3: forced termination claimed; bit 4: signal installation in
+// progress; bits 5..15: active forced-termination handlers (at most one);
+// bits 16..63: nonzero guard generation. Zero indicates no active guard owns
+// the slot, and teardown with generation zero reserves a slot during
+// allocation.
 std::array<std::atomic<std::uint64_t>, kSignalSlotCount> g_slotStates{};
 // Counts SA_RESETHAND signal deliveries observed during teardown against
 // completed handler invocations so a slot with an in-flight retired handler is
@@ -117,6 +122,7 @@ std::atomic<ShutdownSignalGuard::BeforeLoadFn> g_shutdownSignalBeforeLoadFn{null
 std::atomic<ShutdownSignalGuard::BeforeClaimFn> g_shutdownSignalBeforeClaimFn{nullptr};
 std::atomic<ShutdownSignalGuard::BeforeTerminateFn> g_shutdownSignalBeforeTerminateFn{nullptr};
 std::atomic<ShutdownSignalGuard::RaiseFn> g_shutdownSignalRaiseFn{&::raise};
+std::atomic<ShutdownSignalGuard::AfterInstallActionsFn> g_shutdownSignalAfterInstallActionsFn{nullptr};
 static_assert(std::atomic<int>::is_always_lock_free);
 static_assert(std::atomic<std::size_t>::is_always_lock_free);
 static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
@@ -125,6 +131,7 @@ static_assert(std::atomic<ShutdownSignalGuard::BeforeLoadFn>::is_always_lock_fre
 static_assert(std::atomic<ShutdownSignalGuard::BeforeClaimFn>::is_always_lock_free);
 static_assert(std::atomic<ShutdownSignalGuard::BeforeTerminateFn>::is_always_lock_free);
 static_assert(std::atomic<ShutdownSignalGuard::RaiseFn>::is_always_lock_free);
+static_assert(std::atomic<ShutdownSignalGuard::AfterInstallActionsFn>::is_always_lock_free);
 
 std::uint64_t nextGeneration() noexcept
 {
@@ -140,7 +147,7 @@ std::uint64_t nextGeneration() noexcept
 std::size_t allocateSignalSlot(std::uint64_t generation) noexcept
 {
     const std::size_t start = g_nextSlotIndex.fetch_add(1, std::memory_order_relaxed) % kSignalSlotCount;
-    const std::uint64_t activeState = encodeActiveState(generation);
+    const std::uint64_t activeState = encodeActiveState(generation) | kInstallingBit;
 
     for (std::size_t i = 0; i < kSignalSlotCount; ++i) {
         const std::size_t slot = (start + i) % kSignalSlotCount;
@@ -226,7 +233,13 @@ void handleShutdownSignalForSlot(std::size_t slot, int sig)
     auto &slotState = g_slotStates[slot];
     std::uint64_t state = slotState.load(std::memory_order_acquire);
     const std::uint64_t initialGeneration = decodeGeneration(state);
-    if (initialGeneration == 0
+    if (initialGeneration == 0) {
+        return;
+    }
+    while (decodeGeneration(state) == initialGeneration && (state & kInstallingBit) != 0) {
+        state = slotState.load(std::memory_order_acquire);
+    }
+    if (decodeGeneration(state) != initialGeneration
         || (state & (kTeardownBit | kForcedTerminationBit)) != 0
         || decodeTerminatingCount(state) != 0) {
         return;
@@ -298,6 +311,54 @@ void handleShutdownSignalForSlot(std::size_t slot, int sig)
     }
 }
 
+struct SlotReleaseGuard {
+    std::size_t slot;
+    bool active = true;
+
+    ~SlotReleaseGuard() noexcept
+    {
+        if (active) {
+            g_slotStates[slot].store(0, std::memory_order_release);
+        }
+    }
+};
+
+struct InstallFinishGuard {
+    std::size_t slot;
+    std::uint64_t generation;
+    const bool &installedTerm;
+    const bool &installedInt;
+    bool masked;
+    const sigset_t &previousMask;
+    bool finished = false;
+
+    void finish() noexcept
+    {
+        if (finished) {
+            return;
+        }
+        finished = true;
+        auto &slotState = g_slotStates[slot];
+        std::uint64_t state = slotState.load(std::memory_order_acquire);
+        const std::uint64_t installedBits = (installedTerm && installedInt) ? kBothInstalledBit : 0;
+        while (decodeGeneration(state) == generation && (state & kInstallingBit) != 0) {
+            const std::uint64_t next = (state & ~kInstallingBit) | installedBits;
+            if (slotState.compare_exchange_weak(
+                    state, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                break;
+            }
+        }
+        if (masked) {
+            ::pthread_sigmask(SIG_SETMASK, &previousMask, nullptr);
+        }
+    }
+
+    ~InstallFinishGuard() noexcept
+    {
+        finish();
+    }
+};
+
 } // namespace
 
 ShutdownSignalGuard::ShutdownSignalGuard(QObject *parent, std::function<void()> onShutdown)
@@ -313,6 +374,7 @@ ShutdownSignalGuard::ShutdownSignalGuard(QObject *parent, std::function<void()> 
     if (slot == kInvalidSlot) {
         return;
     }
+    SlotReleaseGuard slotRelease{slot};
 
     m_slot = slot;
     m_generation = generation;
@@ -328,7 +390,7 @@ ShutdownSignalGuard::ShutdownSignalGuard(QObject *parent, std::function<void()> 
         const std::uint64_t state = g_slotStates[m_slot].load(std::memory_order_acquire);
         if (decodeGeneration(state) != m_generation
             || (state & kSignalReceivedBit) == 0
-            || (state & (kTeardownBit | kForcedTerminationBit)) != 0
+            || (state & (kTeardownBit | kForcedTerminationBit | kInstallingBit)) != 0
             || decodeTerminatingCount(state) != 0) {
             return;
         }
@@ -337,6 +399,20 @@ ShutdownSignalGuard::ShutdownSignalGuard(QObject *parent, std::function<void()> 
             callback();
         }
     });
+
+    slotRelease.active = false;
+
+    // Block SIGTERM and SIGINT on the constructing thread while installing
+    // both actions so neither signal can preempt publication and spin on
+    // kInstallingBit on this thread.
+    sigset_t installMask{};
+    sigemptyset(&installMask);
+    sigaddset(&installMask, SIGTERM);
+    sigaddset(&installMask, SIGINT);
+    sigset_t previousMask{};
+    const bool maskedForInstall = ::pthread_sigmask(SIG_BLOCK, &installMask, &previousMask) == 0;
+    InstallFinishGuard installFinish{
+        m_slot, m_generation, m_installedTerm, m_installedInt, maskedForInstall, previousMask};
 
     struct sigaction action{};
     action.sa_handler = kSlotHandlers[m_slot];
@@ -350,9 +426,11 @@ ShutdownSignalGuard::ShutdownSignalGuard(QObject *parent, std::function<void()> 
     if (::sigaction(SIGINT, &action, &m_oldInt) == 0) {
         m_installedInt = true;
     }
-    if (m_installedTerm && m_installedInt) {
-        g_slotStates[m_slot].fetch_or(kBothInstalledBit, std::memory_order_release);
+    if (const auto afterInstallActionsFn =
+            g_shutdownSignalAfterInstallActionsFn.load(std::memory_order_acquire)) {
+        afterInstallActionsFn();
     }
+    installFinish.finish();
 }
 
 ShutdownSignalGuard::~ShutdownSignalGuard()
@@ -442,4 +520,10 @@ ShutdownSignalGuard::BeforeTerminateFn ShutdownSignalGuard::setBeforeTerminateFn
 ShutdownSignalGuard::RaiseFn ShutdownSignalGuard::setRaiseFnForTesting(RaiseFn fn) noexcept
 {
     return g_shutdownSignalRaiseFn.exchange(fn ? fn : &::raise, std::memory_order_acq_rel);
+}
+
+ShutdownSignalGuard::AfterInstallActionsFn ShutdownSignalGuard::setAfterInstallActionsFnForTesting(
+    AfterInstallActionsFn fn) noexcept
+{
+    return g_shutdownSignalAfterInstallActionsFn.exchange(fn, std::memory_order_acq_rel);
 }

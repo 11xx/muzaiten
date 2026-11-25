@@ -16,10 +16,12 @@ class QSocketNotifier;
 // signal handler trampoline and per-slot lock-free atomic state so a signal
 // delivered to a retiring guard cannot alias a successor guard's state even if
 // delayed before its first atomic load, while SA_RESETHAND returns each
-// delivered signal directly to SIG_DFL. A second signal for the same active
-// guard forces synchronous default-disposition termination, and teardown waits
-// for any in-flight forced termination before restoring prior signal actions
-// or retiring the guard.
+// delivered signal directly to SIG_DFL. Signal installation completes
+// atomically with respect to handlers by blocking SIGTERM and SIGINT on the
+// constructing thread until both actions are installed and published. A second
+// signal for the same active guard forces synchronous default-disposition
+// termination, and teardown waits for any in-flight forced termination before
+// restoring prior signal actions or retiring the guard.
 class ShutdownSignalGuard final {
 public:
     using WriteFn = ssize_t (*)(int fd, const void *buf, size_t count);
@@ -27,6 +29,7 @@ public:
     using BeforeClaimFn = void (*)();
     using BeforeTerminateFn = void (*)(int sig);
     using RaiseFn = int (*)(int sig);
+    using AfterInstallActionsFn = void (*)();
 
     ShutdownSignalGuard(QObject *parent, std::function<void()> onShutdown);
     ~ShutdownSignalGuard();
@@ -39,6 +42,7 @@ public:
     static BeforeClaimFn setBeforeClaimFnForTesting(BeforeClaimFn fn) noexcept;
     static BeforeTerminateFn setBeforeTerminateFnForTesting(BeforeTerminateFn fn) noexcept;
     static RaiseFn setRaiseFnForTesting(RaiseFn fn) noexcept;
+    static AfterInstallActionsFn setAfterInstallActionsFnForTesting(AfterInstallActionsFn fn) noexcept;
 
 private:
     std::function<void()> m_onShutdown;
