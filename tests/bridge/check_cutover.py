@@ -122,6 +122,118 @@ sys.stdin.read()
                 owner.communicate(timeout=8)
         self.assertFalse((self.data / "generations/selected.cbor").exists())
 
+    def test_playlist_match_evidence_replay(self):
+        kind = "org.muzaiten.legacy-playlist-match/1"
+        candidates = ["/private/z.flac", "file:/private/a.flac", "/private/z.flac"]
+        with prep.connect(self.data / "playlists.sqlite") as db, db:
+            db.execute("UPDATE playlist_items SET status='multi',track_path=NULL,source_text=?,query=?,"
+                       "candidates=?,external_id=? WHERE id=12",
+                       ("original source", "original query", json.dumps(candidates), "original external"))
+            db.execute("UPDATE playlist_items SET status='pending',track_path=NULL,source_text=? WHERE id=13",
+                       ("pending source",))
+            db.execute("UPDATE playlist_items SET status='matched',track_path=? WHERE id=14",
+                       (prep.legacy_fixture.track(2),))
+
+        receipt = self.prepare("playlist-match-evidence")
+        self.cutover("confirm")
+        folder = self.data / "generations" / receipt["generation"]
+        core = folder / "core.sqlite"
+        selector = folder.parent / "selected.cbor"
+        before = selector.read_bytes(), self.originals()
+        lineage = self.workspace / ".legacy-lineage.sqlite"
+        with prep.connect(lineage) as db:
+            ids = dict(db.execute("SELECT coordinate,id FROM assigned WHERE kind='occurrence'"))
+
+        def evidence():
+            with prep.connect(core) as db:
+                return {subject: (key, origin, body) for subject, key, origin, body in db.execute("""SELECT
+                    item.public_id, holding.public_id, origin.public_id, record.body FROM evidence
+                    JOIN record USING(rid) JOIN identity holding USING(rid)
+                    JOIN identity item ON item.rid=subject_rid JOIN identity origin ON origin.rid=origin_rid
+                    WHERE evidence.kind=?""", (kind,))}
+
+        def text(value):
+            raw = value.encode()
+            self.assertLess(len(raw), 24)
+            return bytes([0x60 + len(raw)]) + raw
+
+        def occurrences():
+            with prep.connect(core) as db:
+                return db.execute("SELECT * FROM occurrence ORDER BY occurrence_rid").fetchall()
+
+        expected = evidence()
+        self.assertEqual(set(expected), {ids[f"playlist-item:{row}"] for row in range(11, 15)})
+        _, origin, multi = expected[ids["playlist-item:12"]]
+        self.assertEqual(origin, receipt["source_origin"])
+        for key, value in (("class", "private"), ("source_text", "original source"),
+                           ("query", "original query"), ("external_id", "original external")):
+            self.assertIn(text(key) + text(value), multi)
+        self.assertIn(text("candidates") + b"\x83" + b"".join(map(text, candidates)), multi)
+        for key in ("added_at", "modified_at"):
+            self.assertIn(text(key) + b"\x1a" + prep.legacy_fixture.TIME.to_bytes(4, "big"), multi)
+        pending = expected[ids["playlist-item:13"]][2]
+        self.assertIn(text("candidates") + b"\x80", pending)
+        self.assertIn(text("source_text") + text("pending source"), pending)
+
+        # Model an adopted generation from a writer that omitted match evidence.
+        # The current occurrence bodies may contain newer edits or tombstones.
+        with prep.connect(core) as db, db:
+            held = db.execute("SELECT rid FROM evidence WHERE kind=?", (kind,)).fetchall()
+            db.execute("DELETE FROM evidence WHERE kind=?", (kind,))
+            db.executemany("DELETE FROM record WHERE rid=?", held)
+            db.executemany("DELETE FROM identity WHERE rid=?", held)
+            db.execute("UPDATE occurrence SET current=0,place=NULL WHERE occurrence_rid="
+                       "(SELECT rid FROM identity WHERE public_id=?)", (ids["playlist-item:13"],))
+            db.execute("UPDATE occurrence SET place=2 WHERE occurrence_rid=(SELECT rid FROM identity WHERE public_id=?)",
+                       (ids["playlist-item:14"],))
+            def chosen(item):
+                return db.execute("""SELECT r.public_id,f.public_id,r.rid,f.rid,o.body FROM occurrence o
+                    JOIN identity i ON i.rid=o.occurrence_rid JOIN identity r ON r.rid=o.recording_rid
+                    JOIN identity f ON f.rid=o.bound_to_rid WHERE i.public_id=?""", (item,)).fetchone()
+            old_recording, old_file, _, _, body = chosen(ids["playlist-item:11"])
+            recording, file, recording_rid, file_rid, _ = chosen(ids["playlist-item:14"])
+            self.assertNotEqual((old_recording, old_file), (recording, file))
+            self.assertIn(text("Item 0"), body)
+            body = body.replace(text("Item 0"), text("Edited"))
+            body = body.replace(old_recording.encode(), recording.encode()).replace(old_file.encode(), file.encode())
+            db.execute("UPDATE occurrence SET body=?,recording_rid=?,bound_to_rid=? WHERE occurrence_rid="
+                       "(SELECT rid FROM identity WHERE public_id=?)",
+                       (body, recording_rid, file_rid, ids["playlist-item:11"]))
+        current = occurrences()
+
+        # A registry coordinate for another row of the same playlist cannot attach evidence.
+        a, b = ids["playlist-item:12"], ids["playlist-item:13"]
+        def assign(db, coordinate, identity):
+            db.execute("UPDATE assigned SET id=? WHERE kind='occurrence' AND coordinate=?", (identity, coordinate))
+        with prep.connect(lineage) as db, db:
+            assign(db, "playlist-item:12", "unused")
+            assign(db, "playlist-item:13", a)
+            assign(db, "playlist-item:12", b)
+        self.assertIn("does not match", self.cutover("recover-matches", 2)["issues"][0]["error"])
+        self.assertEqual(evidence(), {})
+        self.assertEqual(occurrences(), current)
+        with prep.connect(lineage) as db, db:
+            assign(db, "playlist-item:12", "unused")
+            assign(db, "playlist-item:13", b)
+            assign(db, "playlist-item:12", a)
+
+        witnesses = {path: path.read_bytes() for path in folder.glob("*.sqlite.accepted")}
+        self.assertEqual(len(witnesses), 2)
+        reply = self.cutover("recover-matches")
+        self.assertTrue(reply["replayed"])
+        self.assertEqual(reply["playlist_match_evidence_added"], len(expected))
+        self.assertEqual(evidence(), expected)
+        self.assertEqual(occurrences(), current)
+
+        # Retry after Core's transaction reached disk but the witnesses did not.
+        for path, saved in witnesses.items():
+            path.write_bytes(saved)
+        self.assertEqual(self.cutover("recover-matches")["playlist_match_evidence_added"], 0)
+        self.assertEqual(evidence(), expected)
+        self.assertEqual(occurrences(), current)
+        self.assertEqual((selector.read_bytes(), self.originals()), before)
+        self.assertTrue(json.loads(self.run_cli(prep.APP, "--check-storage", env=self.selected()).stdout)["ok"])
+
     def test_existing_selector_is_preserved(self):
         with LegacyCutover().fixture() as earlier:
             old = earlier.prepare("earlier")

@@ -56,6 +56,7 @@ int runLegacyBridge(QStringList arguments, bool json)
     const bool preparing = verb == QLatin1String("prepare");
     std::optional<LegacyCutover> action;
     if (verb == QLatin1String("confirm")) action = LegacyCutover::Confirm;
+    if (verb == QLatin1String("recover-matches")) action = LegacyCutover::RecoverMatches;
     if (verb == QLatin1String("rollback")) action = LegacyCutover::Rollback;
     if (verb == QLatin1String("resume")) action = LegacyCutover::Resume;
     const auto required = preparing ? 3 : 6;
@@ -73,7 +74,7 @@ int runLegacyBridge(QStringList arguments, bool json)
             (action && (arguments.at(4) != QLatin1String("--prior") || arguments.at(5) != QLatin1String("legacy"))))) {
         QTextStream(stderr) << "Usage: muzaitenctl [--json] legacy-bridge inspect [--scratch DIRECTORY]\n"
             << "       muzaitenctl [--json] legacy-bridge prepare WORKSPACE OPERATION SOURCE_DIGEST [--media-root DIRECTORY]\n"
-            << "       muzaitenctl [--json] legacy-bridge confirm|rollback|resume WORKSPACE OPERATION SOURCE_DIGEST PREPARATION_DIGEST --prior legacy [--media-root DIRECTORY]\n"
+            << "       muzaitenctl [--json] legacy-bridge confirm|rollback|resume|recover-matches WORKSPACE OPERATION SOURCE_DIGEST PREPARATION_DIGEST --prior legacy [--media-root DIRECTORY]\n"
             << "       resume also accepts --current-source INSPECTED_SHA256 after reviewing the current legacy library\n"
             << "       muzaitenctl [--json] legacy-bridge facts [AFTER_EVIDENCE_ID]\n";
         return 1;
@@ -115,7 +116,7 @@ int runLegacyBridge(QStringList arguments, bool json)
                 return QFileInfo(directory).isDir() && QFileInfo(directory).canonicalFilePath() == directory;
             };
             const QRegularExpression sha(QStringLiteral("\\A[a-f0-9]{64}\\z"));
-            const bool mediaPath = action == LegacyCutover::Rollback
+            const bool mediaPath = action == LegacyCutover::Rollback || action == LegacyCutover::RecoverMatches
                 ? QDir::isAbsolutePath(media) && QDir::cleanPath(media) == media : directDirectory(media);
             if (!directDirectory(workspace) || (!media.isEmpty() && !mediaPath) ||
                 !sha.match(digest).hasMatch() || (action && !sha.match(reviewed).hasMatch()) ||
@@ -181,6 +182,8 @@ int runLegacyBridge(QStringList arguments, bool json)
                     [&](const AppPaths::Profile &runtime) {
                         LegacySource::retainPlaybackWitnesses(*source, command, runtime, options);
                         source->recheck();
+                    }, [&](std::string_view origin, std::string_view sourceGeneration, const LegacyMatchVisitor &visit) {
+                        LegacySource::visitPlaylistMatches(*source, command, options, origin, sourceGeneration, visit);
                     }, options.stopped);
             if (!prepared) return abort(QString::fromStdString(prepared.error().detail));
             QTextStream(stdout) << QJsonDocument(*prepared).toJson(json ? QJsonDocument::Compact : QJsonDocument::Indented)

@@ -120,6 +120,15 @@ moves the pair into the source profile and publishes its selection. Keep
 the workspace receipt for retry and rollback. Repeat the command after a
 lost reply to discover the selection.
 
+The bridge keeps the original playlist text, query, candidate paths in
+their supplied order, external ID and timestamps as private evidence for
+each imported occurrence. On an active adoption, use
+`legacy-bridge recover-matches` with the
+same review arguments to recover this evidence from the original legacy
+databases and lineage registry. The JSON field `playlist_match_evidence_added`
+counts evidence records added by that run. Recovery adds only missing records
+and preserves playlist edits, order, removal history and playback witnesses.
+
 Confirmation retains playback evidence privately for previously scanned
 files in enabled legacy library roots. The native file must match the
 legacy size and modification time, and its change time must precede the

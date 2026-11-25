@@ -51,6 +51,9 @@ struct PairProtocol {
     static void restoreFresh(const HistoryPath &path, const PortableStage &stage, const OwnCheckpoint &choice,
         const PortableStop &stop);
     static void verifyWritable(const HistoryPath &path, const PortableStop &stop);
+    static std::size_t enrichLegacyPlaylistMatches(const HistoryPath &path,
+        const std::shared_ptr<GenerationLease> &owner,
+        const std::function<std::size_t(const Database &)> &enrich, const PortableStop &stop);
     static void restoreUsed(const HistoryPath &path, const PortableStage &stage, const OwnCheckpoint &choice,
         const PortableStop &stop, const std::function<void()> &onStageCreated = {});
     static PairedCut cut(const CoreStore &core, const HistoryStore &history);

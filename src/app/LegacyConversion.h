@@ -11,6 +11,9 @@ namespace LegacySource {
 
 muzaiten::domain::LegacyPreparedRecords convert(const Capture &source,
     const muzaiten::domain::LegacyPreparation &request, const CaptureOptions &options);
+void visitPlaylistMatches(const Capture &source, const muzaiten::domain::LegacyPreparation &request,
+    const CaptureOptions &options, std::string_view origin, std::string_view sourceGeneration,
+    const muzaiten::domain::LegacyMatchVisitor &visit);
 void verifyMedia(const muzaiten::domain::LegacyPreparation &request, const QString &digest,
     const CaptureOptions &options);
 void copyLibraryScope(const Capture &source, const QString &runtimeLibrary, bool ordinaryInstallation,

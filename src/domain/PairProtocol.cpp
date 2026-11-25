@@ -849,6 +849,36 @@ void PairProtocol::verifyWritable(const HistoryPath &path, const PortableStop &s
     const Transaction historyWrite(sql(history));
 }
 
+std::size_t PairProtocol::enrichLegacyPlaylistMatches(const HistoryPath &path,
+    const std::shared_ptr<GenerationLease> &owner,
+    const std::function<std::size_t(const Database &)> &enrich, const PortableStop &stop)
+{
+    checkCancelled(stop);
+    auto core = checkedResult(CoreStore::open(path.corePath(), CoreOpen::WriteExisting, owner, true, stop));
+    const auto installation = checkedResult(core.installation());
+    auto history = checkedResult(HistoryStore::open(path, HistoryOpen::WriteExisting, owner, &installation));
+    const HistoryCall useHistory = [&](auto use) { use(history); };
+    start(core, useHistory);
+    if (!cut(core, history).complete()) recovery("Legacy matches require a settled Core and History pair");
+
+    const auto &db = sql(core);
+    std::size_t added;
+    {
+        Transaction tx(db);
+        added = enrich(db);
+        checkCancelled(stop);
+        if (added) {
+            recordStamp(db);
+            core.commitSources(tx, {readInstallation(db).frontier, true, {}, {}}, stop);
+        }
+    }
+    if (added) recover(core, useHistory);
+    if (!cut(core, history).complete()) recovery("Legacy matches could not settle the paired cut");
+    for (const auto *store : {&db, &sql(history)})
+        store->check(sqlite3_wal_checkpoint_v2(store->get(), "main", SQLITE_CHECKPOINT_FULL, nullptr, nullptr));
+    return added;
+}
+
 void PairProtocol::restoreFresh(const HistoryPath &path, const PortableStage &stage, const OwnCheckpoint &choice,
     const PortableStop &stop)
 {

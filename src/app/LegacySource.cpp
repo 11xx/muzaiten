@@ -562,7 +562,7 @@ int ReadStore::version(bool allowEmpty) const
         table("schema_migrations", "version, applied_at");
         table("playlists", "id, name, comment, created_at, updated_at");
         table("playlist_items", "id, playlist_id, ordinal, track_path, title_snapshot, artist_snapshot, album_snapshot, "
-                                "duration_ms, added_at, modified_at, status, candidates, external_id, source_text");
+                                "duration_ms, added_at, modified_at, status, comment, query, candidates, external_id, source_text");
         bool scanMissing = false;
         const auto columns = prepare("PRAGMA main.table_xinfo(playlist_items)");
         while (next(columns)) {

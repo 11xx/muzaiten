@@ -100,6 +100,40 @@ std::string coordinate(std::string_view kind, RowId row)
     return std::string(kind) + ':' + std::to_string(row);
 }
 
+constexpr auto playlistMatchColumns = "source_text,query,candidates,external_id,added_at,modified_at";
+
+Value playlistMatch(std::string_view occurrence, std::string_view origin, const Query &row, int first)
+{
+    auto value = object();
+    for (const auto &[offset, name] : {std::pair{0, "source_text"}, {1, "query"}, {3, "external_id"}})
+        if (!row.null(first + offset)) setMember(value, name, text(row.text(first + offset)));
+    for (const auto &[offset, name] : {std::pair{4, "added_at"}, {5, "modified_at"}})
+        if (!row.null(first + offset)) setMember(value, name, number(row.integer(first + offset)));
+
+    Value::Array candidates;
+    if (const auto raw = row.text(first + 2); !raw.empty()) {
+        if (raw.size() > CatalogueBatch::maxRecordBytes)
+            fail(CoreErrorCode::ResourceRefused, "Legacy playlist candidates exceed the record limit");
+        const auto parsed = QJsonDocument::fromJson(QByteArray(raw.data(), static_cast<qsizetype>(raw.size())));
+        if (!parsed.isArray()) fail(CoreErrorCode::Rejected, "Invalid legacy playlist candidates");
+        for (const auto candidate : parsed.array()) {
+            if (!candidate.isString()) fail(CoreErrorCode::Rejected, "Invalid legacy playlist candidate path");
+            candidates.push_back(text(candidate.toString().toStdString()));
+        }
+    }
+    setMember(value, "candidates", Value{std::move(candidates)});
+    auto body = fields({{"subject", text(occurrence)}, {"kind", text(legacyPlaylistMatchKind)},
+        {"value", std::move(value)}, {"origin", text(origin)}, {"class", text("private")},
+        {"method", text("native-bridge")}, {"at", number(0)}, {"attribution", object()}});
+    const auto digest = valueDigest(body);
+    TypeId identity{"evidence", {}};
+    std::copy_n(digest.begin(), identity.uuid.size(), identity.uuid.begin());
+    identity.uuid[6] = (identity.uuid[6] & 0x0f) | 0x80;
+    identity.uuid[8] = (identity.uuid[8] & 0x3f) | 0x80;
+    setMember(body, "id", text(identity.format()));
+    return body;
+}
+
 std::string unavailable(std::string_view original)
 {
     return "unavailable:" + hex(valueDigest(text(original)));
@@ -319,6 +353,24 @@ private:
         return registry;
     }
 };
+
+Database readLineage(const LegacyPreparation &request)
+{
+    const auto file = request.workspace / ".legacy-lineage.sqlite";
+    StorePaths::checkDatabase(QFile::decodeName(file.c_str()), request.workspace, true);
+    const auto info = StorePaths::privateFile(file);
+    if (!info || (info->st_mode & 077))
+        fail(CoreErrorCode::WrongOwner, "The private lineage registry is unavailable");
+    return Database(file, false);
+}
+
+std::string requiredAssignment(const Database &registry, std::string_view kind, std::string_view key)
+{
+    Query assigned(registry, "SELECT id FROM assigned WHERE kind=?1 AND coordinate=?2", kind, key);
+    if (!assigned.next() || TypeId::parse(assigned.text(0)).prefix != kind)
+        fail(CoreErrorCode::WrongOwner, "Legacy playlist recovery is missing a valid lineage assignment");
+    return std::string(assigned.text(0));
+}
 
 struct HoldingIds {
     std::string recording, file;
@@ -843,7 +895,7 @@ void Converter::playlistRows()
         emitRecord(Section, section);
         Query items(playlists, std::string(R"(SELECT id,ordinal,track_path,title_snapshot,artist_snapshot,album_snapshot,
             duration_ms,status,comment,)") + (scanMissing ? "scan_missing" : "NULL") +
-            " FROM playlist_items WHERE playlist_id=?1 ORDER BY ordinal,id", lists.integer(0));
+            ',' + playlistMatchColumns + " FROM playlist_items WHERE playlist_id=?1 ORDER BY ordinal,id", lists.integer(0));
         std::optional<RowId> previous;
         while (items.next()) {
             if (previous && *previous == items.integer(1))
@@ -861,9 +913,11 @@ void Converter::playlistRows()
                 {"status", text(status)}});
             if (!items.null(8)) setMember(details, "comment", text(items.text(8)));
             if (!items.null(9)) setMember(details, "scan_missing", yes(items.integer(9) == 1));
-            emitRecord(Occurrence, occurrence(coordinate("playlist-item", items.integer(0)), items.text(2),
+            const auto row = occurrence(coordinate("playlist-item", items.integer(0)), items.text(2),
                 std::move(display), status == "missing" ? "missing" :
-                resolved ? "resolved" : "unresolved", std::move(details)));
+                resolved ? "resolved" : "unresolved", std::move(details));
+            emitRecord(Occurrence, row);
+            emitRecord(Evidence, playlistMatch(textMember(row, "id"), origin, items, 10));
         }
     }
 }
@@ -1176,15 +1230,42 @@ muzaiten::domain::LegacyPreparedRecords convert(const Capture &source,
     return Converter(source, request, options.stopped).run();
 }
 
+void visitPlaylistMatches(const Capture &source, const LegacyPreparation &request, const CaptureOptions &options,
+    std::string_view origin, std::string_view sourceGeneration, const LegacyMatchVisitor &visit)
+{
+    if (source.originIdentity().toStdString() != request.sourceIdentity ||
+        source.preview()["source_digest"].toString().toStdString() != request.sourceDigest)
+        fail(CoreErrorCode::StaleRevision, "Playlist matches require the exact adopted legacy cut");
+    const auto registry = readLineage(request);
+    const Transaction snapshot(registry, false);
+    if (pragma(registry, "PRAGMA application_id") != 1297763394 ||
+        !Query(registry, "SELECT 1 FROM legacy_source WHERE identity=?1", request.sourceIdentity).next() ||
+        !Query(registry, "SELECT 1 FROM preparation WHERE operation=?1 AND digest=?2 AND media_root=?3",
+            request.operation, request.sourceDigest, request.mediaRoot).next() ||
+        requiredAssignment(registry, "origin", "legacy") != origin ||
+        requiredAssignment(registry, "generation", request.sourceDigest) != sourceGeneration)
+        fail(CoreErrorCode::WrongOwner, "Playlist matches belong to another legacy preparation");
+
+    const Database playlists(StorePaths::absolute(source.path(Store::Playlists)), false);
+    verifyClosure(playlists, options.stopped);
+    Query rows(playlists, std::string("SELECT playlist_id,id,ordinal,") + playlistMatchColumns +
+        " FROM playlist_items ORDER BY playlist_id,ordinal,id");
+    std::optional<RowId> inputPlaylist;
+    std::string playlist;
+    while (rows.next()) {
+        checkCancelled(options.stopped);
+        if (inputPlaylist != rows.integer(0)) {
+            inputPlaylist = rows.integer(0);
+            playlist = requiredAssignment(registry, "playlist", coordinate("playlist", *inputPlaylist));
+        }
+        const auto occurrence = requiredAssignment(registry, "occurrence", coordinate("playlist-item", rows.integer(1)));
+        visit(playlist, rows.integer(1), rows.integer(2), playlistMatch(occurrence, origin, rows, 3));
+    }
+}
+
 void verifyMedia(const LegacyPreparation &request, const QString &digest, const CaptureOptions &options)
 {
-    const auto file = request.workspace / ".legacy-lineage.sqlite";
-    const auto name = QFile::decodeName(file.c_str());
-    StorePaths::checkDatabase(name, request.workspace, true);
-    const auto info = StorePaths::privateFile(file);
-    if (!info || (info->st_mode & 077))
-        fail(CoreErrorCode::WrongOwner, "The private lineage registry is unavailable");
-    const Database registry(file, false);
+    const auto registry = readLineage(request);
     if (pragma(registry, "PRAGMA application_id") != 1297763394 ||
         !Query(registry, "SELECT 1 FROM legacy_source WHERE identity=?1", request.sourceIdentity).next() ||
         mediaDigest(registry, request, options.stopped, true) != digest)

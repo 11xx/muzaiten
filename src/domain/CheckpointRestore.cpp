@@ -506,7 +506,7 @@ void writeReceipt(const fs::path &root, const CheckpointRestoreOutcome &record)
     sync(file.fd);
 }
 
-std::pair<CoreInstallation, HistoryInstallation> reopen(const HistoryPath &path, bool checkPages)
+std::pair<CoreInstallation, HistoryInstallation> reopen(const HistoryPath &path, bool checkPages, bool settled = true)
 {
     const auto core = checkedResult(CoreStore::open(path.corePath()));
     const auto history = checkedResult(HistoryStore::open(path));
@@ -517,7 +517,7 @@ std::pair<CoreInstallation, HistoryInstallation> reopen(const HistoryPath &path,
                 fail(CoreErrorCode::RecoveryRequired, "Restored store failed its integrity check");
         }
     }
-    if (!PairProtocol::cut(core, history).complete())
+    if (settled && !PairProtocol::cut(core, history).complete())
         fail(CoreErrorCode::RecoveryRequired, "Restored stores do not form a settled pair");
     return {checkedResult(core.installation()), checkedResult(history.installation())};
 }
@@ -1316,6 +1316,90 @@ void checkPreparedFootprint(int fd, bool moved)
     if (errno != 0) ioFailure("Cannot enumerate the prepared pair");
 }
 
+std::size_t admitLegacyPlaylistMatches(const Database &db, const LegacyPreparation &command,
+    const QJsonObject &receipt, const ReadLegacyPlaylistMatches &readMatches, const PortableStop &stop)
+{
+    const auto origin = receipt["source_origin"].toString().toStdString();
+    const auto generation = receipt["preview"].toObject()["source_generation"].toString().toStdString();
+    checkIdentity(origin, "origin");
+    checkIdentity(generation, "generation");
+    if (!Query(db, R"(SELECT 1 FROM principal_trust t JOIN identity i ON i.rid=t.origin_rid
+        WHERE i.public_id=?1 AND t.basis='predecessor')", origin).next())
+        fail(CoreErrorCode::WrongOwner, "Legacy playlist evidence requires the adopted predecessor origin");
+
+    const auto digest = valueDigest(stringValue(command.sourceDigest));
+    Query originals(db, R"(SELECT kind,body FROM ops_portable_inert
+        WHERE digest=?1 AND carrier=?2 AND kind IN ('section','occurrence') ORDER BY seq)",
+        ByteView(digest), RowId(Carrier::Mlb));
+    std::string originalPlaylist;
+    const auto nextOriginal = [&]() -> std::optional<Value> {
+        while (originals.next()) {
+            checkCancelled(stop);
+            auto body = decodeRecord(originals.bytes(1));
+            if (originals.text(0) == "section") {
+                originalPlaylist = textMember(body, "kind") == "playlist" ? textMember(body, "playlist") : "";
+            } else if (!originalPlaylist.empty()) {
+                return body;
+            }
+        }
+        return {};
+    };
+    const auto hasCoordinate = [](const Value &body, const char *key, RowId coordinate) {
+        const auto *value = member(body, key);
+        if (coordinate < 0) {
+            const auto *actual = get<Negative>(value);
+            return actual && actual->argument == static_cast<std::uint64_t>(-(coordinate + 1));
+        }
+        const auto *actual = get<std::uint64_t>(value);
+        return actual && *actual == static_cast<std::uint64_t>(coordinate);
+    };
+    std::vector<Bytes> pending;
+    std::size_t count = 0, bytes = 0;
+    const auto flush = [&] {
+        if (pending.empty()) return;
+        std::vector<CatalogueRecord> records;
+        records.reserve(pending.size());
+        for (const auto &body : pending) records.push_back({RecordKind::Evidence, body});
+        (void)acceptCatalogue(db, {{Carrier::Mlb, origin, generation, {}, ValueProfile::Muzaiten, true}, records}, stop);
+        count += pending.size();
+        pending.clear();
+        bytes = 0;
+    };
+
+    readMatches(origin, generation, [&](std::string_view playlist, RowId row, RowId ordinal, const Value &evidence) {
+        if (textMember(evidence, "origin") != origin || textMember(evidence, "kind") != legacyPlaylistMatchKind ||
+            textMember(evidence, "class") != "private" || textMember(evidence, "method") != "native-bridge")
+            fail(CoreErrorCode::WrongOwner, "Invalid legacy playlist evidence provenance");
+        const auto subject = textMember(evidence, "subject");
+        const auto original = nextOriginal();
+        const auto *legacy = original ? member(member(*original, "extensions"), "org.muzaiten.legacy-source.v1") : nullptr;
+        if (!legacy || originalPlaylist != playlist || textMember(*original, "id") != subject ||
+            !hasCoordinate(*legacy, "row", row) || !hasCoordinate(*legacy, "ordinal", ordinal) ||
+            !Query(db, R"(SELECT 1 FROM occurrence o JOIN identity i ON i.rid=o.occurrence_rid
+                JOIN playlist p USING(playlist_rid) JOIN identity owner ON owner.rid=o.playlist_rid
+                JOIN ops_portable_occurrence_owner binding ON binding.id=i.public_id AND binding.owner=owner.public_id
+                WHERE i.public_id=?1 AND owner.public_id=?2 AND p.kind='playlist')", subject, playlist).next())
+            fail(CoreErrorCode::WrongOwner, "Legacy occurrence does not match its adopted playlist and row");
+
+        auto body = encodeRecord(evidence);
+        if (body.size() > CatalogueBatch::maxRecordBytes)
+            fail(CoreErrorCode::ResourceRefused, "Legacy playlist evidence exceeds the record limit");
+        Query held(db, R"(SELECT r.body FROM record r JOIN identity i USING(rid)
+            WHERE i.public_id=?1)", textMember(evidence, "id"));
+        if (held.next()) {
+            if (!std::ranges::equal(held.bytes(0), body))
+                fail(CoreErrorCode::WrongOwner, "Existing legacy playlist evidence differs from the reviewed cut");
+            return;
+        }
+        if (pending.size() == CatalogueBatch::maxRecords || body.size() > CatalogueBatch::maxBytes - bytes) flush();
+        bytes += body.size();
+        pending.push_back(std::move(body));
+    });
+    if (nextOriginal()) fail(CoreErrorCode::WrongOwner, "Legacy cut is missing an adopted playlist row");
+    flush();
+    return count;
+}
+
 }
 
 CoreResult<QJsonObject> prepareLegacyPair(const LegacyPreparation &command,
@@ -1472,7 +1556,8 @@ CoreResult<QJsonObject> prepareLegacyPair(const LegacyPreparation &command,
 
 CoreResult<QJsonObject> selectLegacyPair(const LegacyPreparation &command, LegacyCutover action,
     const QString &digest, const fs::path &publicationScratch, const LegacyPairFence &fence, const LegacyRecheck &recheck,
-    const PrepareLegacyRuntime &initializeRuntime, const PrepareLegacyRuntime &retainPlayback, const PortableStop &stop)
+    const PrepareLegacyRuntime &initializeRuntime, const PrepareLegacyRuntime &retainPlayback,
+    const ReadLegacyPlaylistMatches &playlistMatches, const PortableStop &stop)
 {
     return storeResult([&] {
         checkOperationId(command.operation);
@@ -1523,6 +1608,8 @@ CoreResult<QJsonObject> selectLegacyPair(const LegacyPreparation &command, Legac
                 selected->operation != command.operation || !selected->priorGeneration.empty())) ||
             (rollback && (!adoption || selected || *rollback != selection)))
             fail(CoreErrorCode::StaleRevision, "The current selector differs from the reviewed legacy adoption");
+        if (action == LegacyCutover::RecoverMatches && !(adoption && selected && !rollback))
+            fail(CoreErrorCode::WrongOwner, "Playlist match recovery requires the active reviewed legacy adoption");
         if (action != LegacyCutover::Confirm && (!adoption || (!selected && !rollback)))
             fail(CoreErrorCode::Rejected, "Complete the original legacy confirmation first");
 
@@ -1539,7 +1626,8 @@ CoreResult<QJsonObject> selectLegacyPair(const LegacyPreparation &command, Legac
             fail(CoreErrorCode::WrongOwner, "Prepared generation changed or uses a different filesystem");
         const auto owner = GenerationLease::acquire(currentPath.corePath(), false);
         owner->publishReaders();
-        const auto [core, history] = reopen(currentPath, false);
+        const bool enrichMatches = action == LegacyCutover::RecoverMatches;
+        const auto [core, history] = reopen(currentPath, false, !enrichMatches);
         if (core.listener != receipt["listener"].toString().toStdString() ||
             core.writerOrigin != receipt["core_origin"].toString().toStdString() ||
             history.writerOrigin != receipt["history_origin"].toString().toStdString())
@@ -1549,7 +1637,8 @@ CoreResult<QJsonObject> selectLegacyPair(const LegacyPreparation &command, Legac
         const bool publish = (initial && action == LegacyCutover::Confirm) ||
             (rollback && action == LegacyCutover::Resume);
         const bool revert = selected && action == LegacyCutover::Rollback;
-        bool replayed = !publish && !revert;
+        const bool replayed = !publish && !revert;
+        std::size_t addedMatches = 0;
         const auto runtime = profileAt(generationDir / "bridge-runtime");
         if (!replayed) {
             if (initial) checkPreparedFootprint(held.fd, moved);
@@ -1592,12 +1681,19 @@ CoreResult<QJsonObject> selectLegacyPair(const LegacyPreparation &command, Legac
                     ioFailure("Cannot change the legacy generation selector");
                 sync(parent.fd);
             });
+        } else if (enrichMatches) {
+            addedMatches = PairProtocol::enrichLegacyPlaylistMatches(currentPath, owner, [&](const Database &db) {
+                const auto added = admitLegacyPlaylistMatches(db, command, receipt, playlistMatches, stop);
+                recheck({});
+                return added;
+            }, stop);
         } else if (selected && action == LegacyCutover::Confirm) {
             recheck({});
             retainPlayback(runtime);
         }
         const bool active = (selected && !revert) || publish;
         return QJsonObject{{"ok", true}, {"generation", receipt["generation"]}, {"replayed", replayed},
+            {"playlist_match_evidence_added", static_cast<qint64>(addedMatches)},
             {"prior_selector", QStringLiteral("legacy")},
             {"selected", active ? receipt["generation"] : QJsonValue(QStringLiteral("legacy"))},
             {"delivery", receipt["delivery_continuity"].toBool() ? QStringLiteral("local-ledger") : QStringLiteral("dormant")},
