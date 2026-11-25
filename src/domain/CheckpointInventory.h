@@ -31,6 +31,7 @@ public:
         const musicdata::BundleRecoveryPoint *base, CheckpointMetrics &metrics, const std::function<bool()> &cancelled);
     std::uint64_t bytes() const;
     bool requiresOccurrenceAncestor() const;
+    void pruneExtensions(const std::function<bool()> &cancelled);
     void placeListenWitnesses(const std::function<bool()> &cancelled);
     bool compareAdvance(const std::function<bool()> &cancelled);
 

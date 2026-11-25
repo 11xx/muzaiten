@@ -488,16 +488,6 @@ void CheckpointInventory::capture(const PairedRead &read, CheckpointManifest &ma
             check();
             write(db, "INSERT OR IGNORE INTO section_target VALUES(?1)", tracks.text(0));
         }
-        db.exec(R"(WITH RECURSIVE missing(key) AS (
-            SELECT e.key FROM extension_target e WHERE
-                e.target NOT GLOB 'listener_*' AND e.target NOT GLOB 'origin_*'
-                AND e.target NOT GLOB 'edit_*' AND e.target NOT GLOB 'run_*'
-                AND NOT EXISTS(SELECT 1 FROM fact f WHERE f.side=0 AND f.kind=e.kind AND f.key=e.target)
-                AND NOT EXISTS(SELECT 1 FROM section s WHERE s.side=0 AND s.id=e.target AND s.kind=18)
-                AND NOT EXISTS(SELECT 1 FROM place p WHERE p.id=e.target)
-                AND NOT EXISTS(SELECT 1 FROM section_target t WHERE t.id=e.target)
-            UNION SELECT e.key FROM extension_target e JOIN missing m ON e.target=m.key
-        ) DELETE FROM fact WHERE side=0 AND kind=17 AND key IN (SELECT key FROM missing))");
         collectTrust(core, check);
         if (auto settings = checkpointGenreSettings(core))
             shared(Held, Ext, *settings, encodeNamed(Ext, *settings));
@@ -546,6 +536,16 @@ void CheckpointInventory::record(Carrier, RecordKind kind, const Value &body, By
     if (kind == Header || kind == Trailer) return;
     if (kind == Occurrence || kind == Former)
         write(db, "INSERT OR IGNORE INTO place VALUES(?1)", textMember(body, "id"));
+    if (kind == Version || kind == Revision || kind == Proposal) {
+        if (const auto id = textMember(body, "id"); !id.empty())
+            write(db, "INSERT OR IGNORE INTO section_target VALUES(?1)", id);
+    }
+    if (kind == Trace) {
+        for (const auto &episode : items(member(body, "episodes"))) {
+            if (const auto id = textMember(episode, "id"); !id.empty())
+                write(db, "INSERT OR IGNORE INTO section_target VALUES(?1)", id);
+        }
+    }
     if (kind == Section) {
         previousSection = textMember(body, "playlist");
         previousSeq = 0;
@@ -578,6 +578,33 @@ bool CheckpointInventory::requiresOccurrenceAncestor() const
 {
     return Query(db, R"(SELECT 1 FROM listen_place link WHERE NOT EXISTS
         (SELECT 1 FROM place p WHERE p.id=link.place) LIMIT 1)").next();
+}
+
+void CheckpointInventory::pruneExtensions(const std::function<bool()> &cancelled)
+{
+    // Prune extensions whose targets are absent from both live holdings and any
+    // replayed ancestor sections so retired-section targets remain protected.
+    const Check check = [&] { cancel(cancelled); };
+    check();
+    ScanProgress progress(db, check);
+    try {
+        Transaction tx(db);
+        db.exec(R"(WITH RECURSIVE missing(key) AS (
+            SELECT e.key FROM extension_target e WHERE
+                e.target NOT GLOB 'listener_*' AND e.target NOT GLOB 'origin_*'
+                AND e.target NOT GLOB 'edit_*' AND e.target NOT GLOB 'run_*'
+                AND NOT EXISTS(SELECT 1 FROM fact f WHERE f.side=0 AND f.kind=e.kind AND f.key=e.target)
+                AND NOT EXISTS(SELECT 1 FROM section s WHERE s.side=0 AND s.id=e.target AND s.kind=18)
+                AND NOT EXISTS(SELECT 1 FROM place p WHERE p.id=e.target)
+                AND NOT EXISTS(SELECT 1 FROM section_target t WHERE t.id=e.target)
+            UNION SELECT e.key FROM extension_target e JOIN missing m ON e.target=m.key
+        ) DELETE FROM fact WHERE side=0 AND kind=17 AND key IN (SELECT key FROM missing))");
+        tx.commit();
+        check();
+    } catch (...) {
+        if (progress.failure) std::rethrow_exception(progress.failure);
+        throw;
+    }
 }
 
 void CheckpointInventory::placeListenWitnesses(const std::function<bool()> &cancelled)

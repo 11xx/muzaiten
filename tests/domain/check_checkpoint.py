@@ -1,11 +1,13 @@
 """Exercise the actual isolated writer, domain commands and a fresh CLI reader."""
 
+from contextlib import closing
 import json
 import os
 from pathlib import Path
 import select
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -16,8 +18,8 @@ landing = "--landing" in sys.argv[5:]
 RECORDING = "recording_00000000000000000000000001"
 
 
-def run(*args, env=None, status=0, contains=None):
-    result = subprocess.run(args, env=env, capture_output=True, timeout=35)
+def run(*args, env=None, status=0, contains=None, input_bytes=None):
+    result = subprocess.run(args, env=env, input=input_bytes, capture_output=True, timeout=35)
     assert result.returncode == status, (args, result)
     if contains:
         assert contains.encode() in result.stderr, (args, result)
@@ -624,6 +626,242 @@ def used_activation_and_reconciliation(root):
     assert advanced["installation"] == new_gen
 
 
+def retired_section_extensions(root):
+    folder = root / "retired-section-ext"
+    folder.mkdir(mode=0o700)
+    app = Installation(root / "retired-section-ext-profile", folder)
+
+    def make_doc(path, verb, rows, bases=()):
+        payload = "".join(json.dumps(row, separators=(",", ":")) + "\n" for row in rows).encode()
+        digest = run(caller, path, "unused", verb, input_bytes=payload).strip()
+        base_args = [arg for base in bases for arg in ("--base", base)]
+        run(codec, path, *base_args, "--profile", "muzaiten")
+        return path, digest
+
+    playlist_id = "playlist_00000000000000000000000010"
+    occ_active = "occurrence_00000000000000000000000010"
+    occ_former = "occurrence_00000000000000000000000011"
+    ver_1 = "version_00000000000000000000000010"
+    ver_2 = "version_00000000000000000000000011"
+    rev_1 = "revision_00000000000000000000000010"
+    rev_2 = "revision_00000000000000000000000011"
+    ep_1 = "episode_00000000000000000000000010"
+    ep_2 = "episode_00000000000000000000000011"
+    prop_1 = "proposal_00000000000000000000000010"
+    ext_occ_id = "ext_00000000000000000000000010"
+    mlb_gen_1 = "generation_00000000000000000000000010"
+    mlb_gen_2 = "generation_00000000000000000000000011"
+
+    # Full-history playlist in MLB with subject-bearing extensions targeting an
+    # active occurrence, former occurrence, version, revision, proposal, trace
+    # episode, and a chained extension referencing the identified occurrence ext.
+    playlist_exts = [
+        {"ext": {"id": ext_occ_id, "kind": "org.example.retired-occ/1", "class": "personal",
+                 "about": [occ_active], "value": "occ-note"}},
+        {"ext": {"kind": "org.example.retired-chain/1", "class": "personal",
+                 "about": [ext_occ_id], "value": "chained-occ-note"}},
+        {"ext": {"kind": "org.example.retired-ep/1", "class": "personal",
+                 "about": [ep_1], "value": "episode-note"}},
+        {"ext": {"kind": "org.example.retired-former/1", "class": "personal",
+                 "about": [occ_former], "value": "former-note"}},
+        {"ext": {"kind": "org.example.retired-prop/1", "class": "personal",
+                 "about": [prop_1], "value": "proposal-note"}},
+        {"ext": {"kind": "org.example.retired-rev/1", "class": "personal",
+                 "about": [rev_1], "value": "revision-note"}},
+        {"ext": {"kind": "org.example.retired-ver/1", "class": "personal",
+                 "about": [ver_1], "value": "version-note"}},
+    ]
+    playlist_exts.sort(key=lambda r: r["ext"]["kind"])
+    full_mlb_rows = [
+        {"header": {"format": "mlb", "version": 1, "draft": 4, "profile": "private",
+                    "generation": mlb_gen_1, "origin": "origin_00000000000000000000000001",
+                    "created_at": 1000,
+                    "coverage": {"current_state": "complete", "causal_history": "partial"},
+                    "inventory": {"listeners": [], "histories": [], "playlists": [playlist_id], "collections": []}}},
+        {"recording": {"id": RECORDING, "title": "First Light"}},
+        *playlist_exts,
+        {"section": {"kind": "playlist", "playlist": playlist_id, "revision": rev_2,
+                     "name": "Full history playlist", "history": "full",
+                     "sources": [{"locator": "https://example.invalid/source-a"}]}},
+        {"occurrence": {"id": occ_active, "recording": RECORDING, "status": "resolved",
+                        "display": {"title": "First Light"}, "source": {"source": 0, "row": "r-1"}}},
+        {"former": {"id": occ_former, "recording": RECORDING, "status": "resolved",
+                    "display": {"title": "Removed"}, "source": {"source": 0, "row": "r-2"}}},
+        {"version": {"id": ver_1, "sources": [0], "observed": [0, 1]}},
+        {"version": {"id": ver_2, "sources": [0], "after_revision": 0, "observed": [0]}},
+        {"revision": {"id": rev_1, "cause": "first-source-version", "order": [0, 1], "version": 0}},
+        {"revision": {"id": rev_2, "cause": "remove", "order": [[0, 1]], "occurrence": 1}},
+        {"trace": {"occurrence": 0, "episodes": [{"id": ep_1, "version": 0}]}},
+        {"trace": {"occurrence": 1, "episodes": [{"id": ep_2, "version": 0, "closed": 1}]}},
+        {"baseline": {"order": [0, 1]}},
+        {"proposal": {"id": prop_1, "version": 1, "base": 0,
+                      "changes": [{"kind": "absence", "occurrence": 1}]}},
+    ]
+
+    # Orders-history playlist retired via local UpdatePlaylist command.
+    orders_id = "playlist_00000000000000000000000015"
+    orders_occ = "occurrence_00000000000000000000000015"
+    orders_rev = "revision_00000000000000000000000015"
+    orders_exts = [
+        {"ext": {"kind": "org.example.retired-orders-occ/1", "class": "personal",
+                 "about": [orders_occ], "value": "orders-occ-note"}},
+        {"ext": {"kind": "org.example.retired-orders-rev/1", "class": "personal",
+                 "about": [orders_rev], "value": "orders-rev-note"}},
+    ]
+    orders_rows = [
+        {"header": {"format": "mzt", "version": 1, "draft": 4, "profile": "private", "kind": "playlist",
+                    "playlist": orders_id, "revision": orders_rev, "name": "Local orders playlist",
+                    "origin": "origin_00000000000000000000000001", "history": "orders"}},
+        {"recording": {"id": RECORDING, "title": "First Light"}},
+        {"occurrence": {"id": orders_occ, "recording": RECORDING, "status": "resolved",
+                        "display": {"title": "First Light"}}},
+        {"revision": {"id": orders_rev, "cause": "snapshot", "order": [0]}},
+        *orders_exts,
+    ]
+
+    # Saved queue retired via RemoveQueueSnapshots command.
+    queue_id = "playlist_00000000000000000000000020"
+    queue_occ = "occurrence_00000000000000000000000020"
+    queue_ext = {"ext": {"kind": "org.example.retired-queue-occ/1", "class": "personal",
+                         "about": [queue_occ], "value": "queue-occ-note"}}
+    queue_rows = [
+        {"header": {"format": "mzt", "version": 1, "draft": 4, "profile": "private", "kind": "queue",
+                    "playlist": queue_id, "revision": "revision_00000000000000000000000020",
+                    "name": "Imported saved queue", "origin": "origin_00000000000000000000000001"}},
+        {"recording": {"id": RECORDING, "title": "First Light"}},
+        {"occurrence": {"id": queue_occ, "recording": RECORDING, "status": "resolved",
+                        "display": {"title": "Queued"}}},
+        queue_ext,
+    ]
+
+    full_mlb, full_digest = make_doc(root / "full-ext.mlb", "encode-mlb", full_mlb_rows)
+    orders_mzt, _ = make_doc(root / "orders-ext.mzt", "encode-mzt", orders_rows)
+    queue_mzt, _ = make_doc(root / "queue-ext.mzt", "encode-mzt", queue_rows)
+    assert json.loads(run(ctl, "--json", "import", full_mlb, env=app.env))["playlists"] == 1
+    assert json.loads(run(ctl, "--json", "import", orders_mzt, env=app.env))["playlists"] == 1
+    assert json.loads(run(ctl, "--json", "import", queue_mzt, env=app.env))["playlists"] == 1
+
+    all_exts = playlist_exts + orders_exts + [queue_ext]
+    expected_kinds = {r["ext"]["kind"] for r in all_exts}
+
+    first = app.write()
+    assert first["published"] and len(first["segments"]) == 1
+    first_rows = app.dump(first)
+    assert expected_kinds <= {r["kind"] for r in records(first_rows, "ext")}
+
+    # Retire the full-history playlist (via MLB delta), the orders playlist (via
+    # UpdatePlaylist), and the saved queue (via RemoveQueueSnapshots), then advance.
+    retire_mlb_rows = [
+        {"header": {"format": "mlb", "version": 1, "draft": 4, "profile": "private",
+                    "generation": mlb_gen_2, "origin": "origin_00000000000000000000000001",
+                    "created_at": 2000,
+                    "base": {"generation": mlb_gen_1, "sha256": {"$bytes": full_digest}},
+                    "coverage": {"current_state": "complete", "causal_history": "partial"},
+                    "inventory": {"listeners": [], "histories": [], "playlists": [playlist_id], "collections": []}}},
+        {"section": {"kind": "playlist", "playlist": playlist_id, "revision": rev_2,
+                     "base_revision": rev_2, "retired": True, "name": "Full history playlist"}},
+    ]
+    retire_mlb, _ = make_doc(root / "full-retire.mlb", "encode-mlb", retire_mlb_rows, bases=(full_mlb,))
+    assert json.loads(run(ctl, "--json", "import", retire_mlb, "--base", full_mlb, env=app.env))["playlists"] == 1
+    app.call("retire-playlist", orders_id)
+    app.call("retire-queue", queue_id)
+
+    second = app.write()
+    assert second["published"] and len(second["segments"]) == 2
+    assert app.verify(first)["segments"] == second["segments"]
+    retry = app.write()
+    assert not retry["published"] and retry["segments"] == second["segments"]
+
+    # Compaction into one standalone root cannot represent top-level extensions
+    # targeting retired section rows without an ancestor segment.
+    app.write("compact", status=1, contains="Cannot compact checkpoint losslessly (MLB-CLOSURE)")
+    assert app.verify(first)["segments"] == second["segments"]
+
+    # Standalone single-file export succeeds while preserving both retired section
+    # rows and scoped extension passages inside recovery extensions.
+    standalone = root / "retired-ext-standalone.mlb"
+    app.call("export-file", standalone)
+    run(codec, standalone, "--profile", "muzaiten")
+    standalone_rows = [json.loads(line) for line in run(codec, "dump", standalone, "--profile", "muzaiten").splitlines()]
+    archived_passages = [
+        r["value"]["body"]["kind"] for r in records(standalone_rows, "ext")
+        if r["kind"] == "org.muzaiten.recovery-portable-passage/1"
+    ]
+    assert expected_kinds <= set(archived_passages), archived_passages
+
+    # Negative controls: genuinely dropping a previously protected extension or
+    # recording holding from Core must still fail advance with RecoveryRequired.
+    for label, sql in (
+        ("dropped-ext",
+         f"DELETE FROM ext_about WHERE ext_rid=(SELECT rid FROM identity WHERE public_id='{ext_occ_id}');"
+         f"DELETE FROM ext WHERE rid=(SELECT rid FROM identity WHERE public_id='{ext_occ_id}');"
+         f"DELETE FROM record WHERE rid=(SELECT rid FROM identity WHERE public_id='{ext_occ_id}');"),
+        ("dropped-recording",
+         "DELETE FROM entity WHERE rid=(SELECT rid FROM identity WHERE public_id='recording_00000000000000000000000002');"
+         "DELETE FROM record WHERE rid=(SELECT rid FROM identity WHERE public_id='recording_00000000000000000000000002');"),
+    ):
+        tampered_profile = root / f"neg-{label}-profile"
+        tampered_folder = root / f"neg-{label}-ckpt"
+        shutil.copytree(app.profile, tampered_profile)
+        shutil.copytree(folder, tampered_folder, symlinks=True)
+        core_db = tampered_profile / "data" / "generations" / app.generation / "core.sqlite"
+        with closing(sqlite3.connect(core_db)) as db:
+            db.executescript(sql)
+            db.commit()
+        tampered_env = dict(os.environ, MUZAITEN_STATE_ROOT=str(tampered_profile),
+                            MUZAITEN_STORE_GENERATION=app.generation)
+        run(ctl, "checkpoint", "advance", tampered_folder, env=tampered_env,
+            status=1, contains="The store has lost previously protected holdings")
+
+    # Advance through 16 segments, roll over keeping Segment 1 as ancestor, and restore.
+    previous = second
+    for depth in range(3, 17):
+        app.call("append")
+        advanced = app.write()
+        assert advanced["segments"][:-1] == previous["segments"] and len(advanced["segments"]) == depth
+        previous = advanced
+    app.call("append")
+    app.write(status=3, contains="Checkpoint chain reached 16 segments")
+    assert app.call("rollover", folder).strip() == "published 2"
+    rolled = app.verify(first)
+    assert rolled["segments"][0] == first["segments"][0] and len(rolled["segments"]) == 2
+    app.call("append")
+    after_roll = app.write()
+    assert after_roll["segments"][:-1] == rolled["segments"] and len(after_roll["segments"]) == 3
+    assert app.verify(first)["segments"] == after_roll["segments"]
+
+    restored_root = root / "retired-ext-restored"
+    reopened = restore_pair(app, after_roll, restored_root, "restore-retired-exts")
+    restored_gen = reopened["installed"]["installation"]
+    restored_core = restored_root / "data" / "generations" / restored_gen / "core.sqlite"
+    with closing(sqlite3.connect(f"{restored_core.as_uri()}?mode=ro", uri=True)) as db:
+        restored_exts = {kind for (kind,) in db.execute("SELECT kind FROM ext")}
+        assert expected_kinds <= restored_exts, (expected_kinds, restored_exts)
+        retired_flags = dict(db.execute(
+            "SELECT i.public_id, p.retired FROM playlist p JOIN identity i ON i.rid=p.playlist_rid"
+        ).fetchall())
+        assert retired_flags[playlist_id] == 1 and retired_flags[orders_id] == 1 and retired_flags[queue_id] == 1
+        restored_occurrences = {
+            oid for (oid,) in db.execute(
+                "SELECT oi.public_id FROM occurrence o JOIN identity oi ON oi.rid=o.occurrence_rid"
+            )
+        }
+        assert {occ_active, occ_former, orders_occ, queue_occ} <= restored_occurrences, restored_occurrences
+        restored_orders_revs = {
+            rid for (rid,) in db.execute(
+                "SELECT h.record_id FROM playlist_history h JOIN identity i ON i.rid=h.playlist_rid WHERE i.public_id=?",
+                (orders_id,),
+            )
+        }
+        assert orders_rev in restored_orders_revs, restored_orders_revs
+    rebackup = root / "retired-ext-rebackup"
+    rebackup.mkdir(mode=0o700)
+    rebackup_env = dict(os.environ, MUZAITEN_STATE_ROOT=str(restored_root), MUZAITEN_STORE_GENERATION=restored_gen)
+    recheckpoint = json.loads(run(ctl, "checkpoint", "advance", rebackup, env=rebackup_env))
+    assert recheckpoint["published"] and len(recheckpoint["segments"]) == 1
+    print("Verified retired playlist and queue section extensions across advance, rollover, standalone export, restore and negative controls")
+
+
 with TemporaryDirectory(prefix="checkpoint-") as temporary:
     root = Path(temporary)
     fixture(root)
@@ -631,6 +869,7 @@ with TemporaryDirectory(prefix="checkpoint-") as temporary:
         restored_cut(root)
         disclosed_listen_places(root)
         uncompactable(root)
+        retired_section_extensions(root)
         interrupted_first_root(root)
         concurrent_publishers(root)
         used_activation_and_reconciliation(root)

@@ -1011,6 +1011,7 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
         next.capturedAtMs = prior->capturedAtMs;
     } else {
         next.cut = cut;
+        inventory.pruneExtensions(stop);
         inventory.placeListenWitnesses(stop);
         if (prior) {
             const bool changed = advanced(cut, prior->cut);
@@ -1198,6 +1199,7 @@ CoreResult<DomainRequest> exportCheckpointFile(DomainCoordinator &owner, QObject
                 // fallback when its definition needs a recovery ancestor.
                 if (inventory.requiresOccurrenceAncestor())
                     fail(CoreErrorCode::RecoveryRequired, "Cannot export one file losslessly. A listen needs an earlier occurrence definition");
+                inventory.pruneExtensions(stop);
                 inventory.placeListenWitnesses(stop);
                 out.manifest.segments.back().digest = inventory.writeDocument(
                     stage.output(), CheckpointInventory::Held, out.manifest, nullptr, out.metrics, stop);
