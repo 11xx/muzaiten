@@ -937,7 +937,7 @@ add_library(muzaiten_store_paths STATIC
     src/app/AppPaths.cpp src/app/StorePathChecks.cpp src/domain/CorePath.cpp)
 set_target_properties(muzaiten_store_paths PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 muzaiten_configure_library(muzaiten_store_paths)
-target_link_libraries(muzaiten_store_paths PUBLIC Qt6::Core PRIVATE muzaiten_musicdata)
+target_link_libraries(muzaiten_store_paths PUBLIC Qt6::Core PRIVATE muzaiten_musicdata ${MUZAITEN_SQLITE_TARGET})
 
 add_library(muzaiten_domain STATIC
     src/domain/CoreStore.cpp

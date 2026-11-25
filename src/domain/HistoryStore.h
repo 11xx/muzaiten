@@ -23,6 +23,9 @@ struct ActivationSelectionReceipt {
 struct FreshRestoreSelectionReceipt {
     GenerationId installedGeneration;
     std::string operation;
+    std::string localListener;
+    std::string coreOrigin;
+    std::string historyOrigin;
 };
 
 class HistoryPath {

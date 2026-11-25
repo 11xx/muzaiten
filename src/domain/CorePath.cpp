@@ -7,11 +7,17 @@
 #include "musicdata/TypeId.h"
 
 #include <QFile>
+#include <QUrl>
+
+#include <sqlite3.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <fcntl.h>
+#include <memory>
 #include <set>
+#include <span>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -167,6 +173,134 @@ CoreResult<SelectedGenerationRecord> readGenerationPointer(const AppPaths::Profi
     } catch (const musicdata::CodecError &error) {
         return std::unexpected(CoreError{CoreErrorCode::Rejected, error.what()});
     }
+}
+
+struct SqliteConnection {
+    sqlite3 *db = nullptr;
+    ~SqliteConnection() { if (db) sqlite3_close_v2(db); }
+    SqliteConnection(const SqliteConnection &) = delete;
+    SqliteConnection &operator=(const SqliteConnection &) = delete;
+    SqliteConnection() = default;
+};
+
+struct SqliteStatement {
+    sqlite3_stmt *stmt = nullptr;
+    ~SqliteStatement() { if (stmt) sqlite3_finalize(stmt); }
+    SqliteStatement(const SqliteStatement &) = delete;
+    SqliteStatement &operator=(const SqliteStatement &) = delete;
+    SqliteStatement() = default;
+};
+
+bool checkSqliteApplicationId(const fs::path &file, std::uint32_t expectedAppId)
+{
+    auto *vfs = sqlite3_vfs_find(nullptr);
+    if (!vfs) return false;
+    auto name = file.native();
+    name.append(3, '\0');
+    const auto dispose = [](sqlite3_file *raw) {
+        if (raw && raw->pMethods) raw->pMethods->xClose(raw);
+        sqlite3_free(raw);
+    };
+    std::unique_ptr<sqlite3_file, decltype(dispose)> raw(
+        static_cast<sqlite3_file *>(sqlite3_malloc(vfs->szOsFile)), dispose);
+    if (!raw) return false;
+    raw->pMethods = nullptr;
+    int flags = SQLITE_OPEN_MAIN_DB | SQLITE_OPEN_READONLY;
+#ifdef SQLITE_OPEN_NOFOLLOW
+    flags |= SQLITE_OPEN_NOFOLLOW;
+#endif
+    if (vfs->xOpen(vfs, name.c_str(), raw.get(), flags, nullptr) != SQLITE_OK)
+        return false;
+    std::array<unsigned char, 100> header{};
+    if (raw->pMethods->xRead(raw.get(), header.data(), static_cast<int>(header.size()), 0) != SQLITE_OK)
+        return false;
+    constexpr std::string_view magic("SQLite format 3\0", 16);
+    if (!std::ranges::equal(magic, std::span(header).first(16)))
+        return false;
+    std::uint32_t appId = 0;
+    for (const auto byte : std::span(header).subspan(68, 4))
+        appId = (appId << 8) | static_cast<std::uint32_t>(byte);
+    return appId == expectedAppId;
+}
+
+bool openReadOnlySqlite(const fs::path &file, std::uint32_t expectedAppId, SqliteConnection &out)
+{
+    try {
+        if (StorePaths::privateFile(file.native() + "-journal").has_value())
+            return false;
+    } catch (const StorePaths::Refusal &) {
+        return false;
+    }
+    if (!checkSqliteApplicationId(file, expectedAppId))
+        return false;
+    const auto encoded = QUrl::toPercentEncoding(displayPath(file), "/");
+    const std::string uri = "file:" + encoded.toStdString() + "?readonly_shm=1";
+    int flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_URI;
+#ifdef SQLITE_OPEN_NOFOLLOW
+    flags |= SQLITE_OPEN_NOFOLLOW;
+#endif
+    if (sqlite3_open_v2(uri.c_str(), &out.db, flags, nullptr) != SQLITE_OK || !out.db)
+        return false;
+    if (sqlite3_busy_timeout(out.db, 1500) != SQLITE_OK)
+        return false;
+    if (sqlite3_exec(out.db, "PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;", nullptr, nullptr, nullptr) != SQLITE_OK)
+        return false;
+    SqliteStatement appCheck;
+    if (sqlite3_prepare_v2(out.db, "PRAGMA application_id", -1, &appCheck.stmt, nullptr) != SQLITE_OK
+        || sqlite3_step(appCheck.stmt) != SQLITE_ROW)
+        return false;
+    const auto appRow = sqlite3_column_int64(appCheck.stmt, 0);
+    return appRow >= 0 && static_cast<std::uint64_t>(appRow) == expectedAppId;
+}
+
+bool columnTextEquals(sqlite3_stmt *stmt, int col, std::string_view expected)
+{
+    if (sqlite3_column_type(stmt, col) != SQLITE_TEXT) return false;
+    const auto *raw = reinterpret_cast<const char *>(sqlite3_column_text(stmt, col));
+    const int len = sqlite3_column_bytes(stmt, col);
+    if (!raw || len < 0) return false;
+    return std::string_view(raw, static_cast<std::size_t>(len)) == expected;
+}
+
+bool verifyFreshRestoreRootStores(const fs::path &coreFile, const fs::path &historyFile,
+    const FreshRestoreSelectionReceipt &restored)
+{
+    constexpr std::uint32_t coreApplicationId = 0x4d5a434f;
+    constexpr std::uint32_t historyApplicationId = 0x4d5a4849;
+
+    SqliteConnection coreDb;
+    if (!openReadOnlySqlite(coreFile, coreApplicationId, coreDb))
+        return false;
+    {
+        SqliteStatement row;
+        if (sqlite3_prepare_v2(coreDb.db,
+                "SELECT local_generation,listener_id,writer_origin FROM core_meta WHERE singleton=1",
+                -1, &row.stmt, nullptr) != SQLITE_OK
+            || sqlite3_step(row.stmt) != SQLITE_ROW)
+            return false;
+        if (!columnTextEquals(row.stmt, 0, restored.installedGeneration.text())
+            || !columnTextEquals(row.stmt, 1, restored.localListener)
+            || !columnTextEquals(row.stmt, 2, restored.coreOrigin))
+            return false;
+    }
+
+    SqliteConnection historyDb;
+    if (!openReadOnlySqlite(historyFile, historyApplicationId, historyDb))
+        return false;
+    {
+        SqliteStatement row;
+        if (sqlite3_prepare_v2(historyDb.db,
+                "SELECT local_generation,listener_id,writer_origin,core_writer_origin FROM history_meta WHERE singleton=1",
+                -1, &row.stmt, nullptr) != SQLITE_OK
+            || sqlite3_step(row.stmt) != SQLITE_ROW)
+            return false;
+        if (!columnTextEquals(row.stmt, 0, restored.installedGeneration.text())
+            || !columnTextEquals(row.stmt, 1, restored.localListener)
+            || !columnTextEquals(row.stmt, 2, restored.historyOrigin)
+            || !columnTextEquals(row.stmt, 3, restored.coreOrigin))
+            return false;
+    }
+    return true;
 }
 }
 
@@ -515,6 +649,11 @@ CoreResult<FreshRestoreSelectionReceipt> HistoryPath::readFreshRestoreReceipt(
         const auto installedGen = GenerationId::parse(std::get<std::string>((*installed)[0].data));
         if (!installedGen)
             return std::unexpected(CoreError{CoreErrorCode::Rejected, "Invalid generation lineage in restore receipt"});
+        const std::string coreOrigin = std::get<std::string>((*installed)[1].data);
+        const std::string historyOrigin = std::get<std::string>((*installed)[2].data);
+        if (!isCanonicalTypeId(coreOrigin, "origin") || !isCanonicalTypeId(historyOrigin, "origin")
+            || coreOrigin == historyOrigin)
+            return std::unexpected(CoreError{CoreErrorCode::Rejected, "Invalid origin lineage in restore receipt"});
 
         Value::Map expected;
         expected.emplace_back(Value{std::string("version")}, Value{std::uint64_t(1)});
@@ -527,7 +666,7 @@ CoreResult<FreshRestoreSelectionReceipt> HistoryPath::readFreshRestoreReceipt(
         if (!std::ranges::equal(encodeRecord(Value{std::move(expected)}), raw))
             return std::unexpected(CoreError{CoreErrorCode::Rejected, "Non-canonical restore receipt"});
 
-        return FreshRestoreSelectionReceipt{*installedGen, *operation};
+        return FreshRestoreSelectionReceipt{*installedGen, *operation, *listener, coreOrigin, historyOrigin};
     } catch (const musicdata::CodecError &error) {
         return std::unexpected(CoreError{CoreErrorCode::Rejected, error.what()});
     }
@@ -551,7 +690,8 @@ CoreResult<void> HistoryPath::validateNonLegacySelection(
             const auto restored = readFreshRestoreReceipt(profile);
             if (restored) {
                 if (restored->installedGeneration.text() != selected.generation.text()
-                    || restored->operation != selected.operation)
+                    || restored->operation != selected.operation
+                    || !verifyFreshRestoreRootStores(selectedPath->core.file, selectedPath->file, *restored))
                     return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
                         "Selected store generation does not match its restore receipt"});
                 return {};
@@ -609,6 +749,11 @@ CoreResult<void> HistoryPath::validateNonLegacySelection(
     if (restored) {
         if (restored->installedGeneration.text() != cursor.text()
             || operations.contains(restored->operation))
+            return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+                "Selected store generation lineage does not match its restore receipt"});
+        const auto rootPath = HistoryPath::checked(profile, restored->installedGeneration);
+        if (!rootPath || !rootPath->storesExist()
+            || !verifyFreshRestoreRootStores(rootPath->core.file, rootPath->file, *restored))
             return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
                 "Selected store generation lineage does not match its restore receipt"});
     } else if (restored.error().code != CoreErrorCode::Unopened) {
