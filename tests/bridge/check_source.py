@@ -211,6 +211,34 @@ db.close()
         self.assertFalse(cut.exists())
 
         make_owned_cut()
+        for name in ("playback.Ab12Cd", "playback.Ab12Cd-journal"):
+            staged = cut / name
+            staged.write_bytes(b"interrupted")
+            staged.chmod(0o600)
+        backup = cut / "playback.backup"
+        backup.write_bytes(b"user-backup")
+        backup.chmod(0o644)
+        refused_backup = self.run_cmd([*self.command, "--scratch", scratch])
+        self.assertEqual(refused_backup.returncode, 2, (refused_backup.stdout, refused_backup.stderr))
+        self.assertIn("Unexpected files in the scratch cut directory",
+                      json.loads(refused_backup.stdout)["issues"][0]["error"])
+        self.assertEqual(backup.read_bytes(), b"user-backup")
+        self.assertEqual((cut / "playback.Ab12Cd").read_bytes(), b"interrupted")
+        self.assertEqual((cut / "playback.Ab12Cd-journal").read_bytes(), b"interrupted")
+        shutil.rmtree(cut)
+
+        make_owned_cut()
+        bad_journal = cut / "playback.Ab12Cd-journal"
+        bad_journal.write_bytes(b"non-private-journal")
+        bad_journal.chmod(0o644)
+        refused_journal = self.run_cmd([*self.command, "--scratch", scratch])
+        self.assertEqual(refused_journal.returncode, 2, (refused_journal.stdout, refused_journal.stderr))
+        self.assertIn("Unexpected files in the scratch cut directory",
+                      json.loads(refused_journal.stdout)["issues"][0]["error"])
+        self.assertEqual(bad_journal.read_bytes(), b"non-private-journal")
+        shutil.rmtree(cut)
+
+        make_owned_cut()
         foreign = cut / "unrelated.txt"
         foreign.write_bytes(b"keep")
         foreign.chmod(0o600)

@@ -344,7 +344,7 @@ void Dialog::finish(const QString &verb, int exit)
             const auto item = issue.toObject();
             const auto error = item.value(u"error"_s).toString();
             const auto owner = label(item.value(u"store"_s).toString());
-            if (!error.isEmpty()) errors << (owner.isEmpty() ? error : u"%1 — %2"_s.arg(owner, error));
+            if (!error.isEmpty()) errors << (owner.isEmpty() ? error : u"%1: %2"_s.arg(owner, error));
         }
         status->setText(exit == 130 ? u"Cancelled."_s : errors.isEmpty() ? u"Could not complete the legacy operation."_s
             : errors.join(u'\n'));

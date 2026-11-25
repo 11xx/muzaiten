@@ -411,7 +411,7 @@ private:
             struct stat entryInfo{};
             return ::lstat(QFile::encodeName(pathIn(m_path, entry)).constData(), &entryInfo) == 0 &&
                 S_ISREG(entryInfo.st_mode) && entryInfo.st_uid == ::geteuid() && entryInfo.st_nlink == 1 &&
-                !(entryInfo.st_mode & (S_IWGRP | S_IWOTH));
+                (entryInfo.st_mode & 07777) == 0600;
         };
         for (const auto &entry : entries)
             if (!known.contains(entry) && !isLegacyPlaybackStage(entry))

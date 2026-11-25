@@ -452,6 +452,99 @@ sys.stdin.read()
             self.assertEqual(db.execute("PRAGMA application_id").fetchone(), (1297763408,))
         self.assertTrue(json.loads(self.run_cli(prep.APP, "--check-storage", env=self.selected()).stdout)["ok"])
 
+    def test_existing_witness_validation_and_directory_sync_retry(self):
+        receipt = self.prepare("witness-validation")
+        generation = receipt["generation"]
+        self.assertEqual(self.cutover("confirm")["selected"], generation)
+
+        pointer = self.data / "generations/selected.cbor"
+        state = self.data / "generations" / generation / "bridge-runtime/state"
+        witness = state / ".legacy-playback.sqlite"
+        valid_bytes = witness.read_bytes()
+
+        # Interrupt selection so confirm re-enters retainPlaybackWitnesses with
+        # an existing .legacy-playback.sqlite file on disk.
+        pointer.unlink()
+
+        witness.chmod(0o644)
+        refused_mode = self.cutover("confirm", 2)
+        self.assertIn("private", refused_mode["issues"][0]["error"])
+        self.assertFalse(pointer.exists())
+        self.assertEqual(witness.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(witness.read_bytes(), valid_bytes)
+
+        witness.write_bytes(b"")
+        witness.chmod(0o600)
+        refused_empty = self.cutover("confirm", 2)
+        self.assertIn("Invalid playback witness database", refused_empty["issues"][0]["error"])
+        self.assertFalse(pointer.exists())
+        self.assertEqual(witness.read_bytes(), b"")
+
+        witness.unlink()
+        with closing(sqlite3.connect(witness)) as db, db:
+            db.execute("PRAGMA application_id = 1297763408")
+            db.execute("CREATE TABLE unrelated(value INTEGER)")
+        witness.chmod(0o600)
+        wrong_schema_bytes = witness.read_bytes()
+        refused_schema = self.cutover("confirm", 2)
+        self.assertIn("Invalid playback witness database", refused_schema["issues"][0]["error"])
+        self.assertFalse(pointer.exists())
+        self.assertEqual(witness.read_bytes(), wrong_schema_bytes)
+
+        witness.write_bytes(b"not-a-sqlite-database")
+        witness.chmod(0o600)
+        refused_corrupt = self.cutover("confirm", 2)
+        self.assertFalse(pointer.exists())
+        self.assertEqual(witness.read_bytes(), b"not-a-sqlite-database")
+        self.assertTrue(refused_corrupt["issues"][0]["error"])
+
+        witness.unlink()
+        recovered = self.cutover("confirm")
+        self.assertEqual(recovered["selected"], generation)
+        self.assertFalse(recovered["replayed"])
+        self.assertTrue(pointer.is_file())
+        self.assertTrue(witness.is_file())
+        self.assertEqual(witness.stat().st_mode & 0o777, 0o600)
+
+        if shutil.which("strace"):
+            args = [*self.command, "confirm", self.workspace, self.operation, self.source_digest,
+                    self.receipt["preparation_digest"], "--prior", "legacy"]
+            baseline_trace = self.root.parent / "witness-repair-fsync.trace"
+            witness.unlink()
+            baseline = self.run_cli("strace", "-f", "-qq", "-yy", "-P", state, "-e", "trace=fsync",
+                                    "-o", baseline_trace, *args)
+            self.assertTrue(json.loads(baseline.stdout)["replayed"])
+            self.assertTrue(witness.is_file())
+            dir_fsyncs = [line for line in baseline_trace.read_text().splitlines()
+                          if f"<{state}>" in line and "fsync(" in line]
+            self.assertGreaterEqual(len(dir_fsyncs), 1, dir_fsyncs)
+
+            # Inject EIO on the post-rename directory sync after rename publishes
+            # .legacy-playback.sqlite on an already-selected adoption.
+            witness.unlink()
+            eio_trace = self.root.parent / "witness-post-rename-eio.trace"
+            failed = self.run_cli("strace", "-f", "-qq", "-yy", "-P", state, "-e", "trace=fsync",
+                                  "-e", f"inject=fsync:error=EIO:when={len(dir_fsyncs)}",
+                                  "-o", eio_trace, *args, expected=2)
+            self.assertIn("Cannot sync legacy playback witnesses", json.loads(failed.stdout)["issues"][0]["error"])
+            self.assertTrue(witness.is_file())
+
+            # While bridge-runtime/state sync still fails, retrying confirm with
+            # the valid witness already on disk must fail rather than report durability.
+            retry_eio_trace = self.root.parent / "witness-retry-eio.trace"
+            retry_failed = self.run_cli("strace", "-f", "-qq", "-yy", "-P", state, "-e", "trace=fsync",
+                                        "-e", "inject=fsync:error=EIO", "-o", retry_eio_trace, *args, expected=2)
+            self.assertIn("Cannot sync legacy playback witnesses", json.loads(retry_failed.stdout)["issues"][0]["error"])
+
+            # Once directory sync succeeds, confirm replay succeeds and syncs state.
+            retry_ok_trace = self.root.parent / "witness-retry-ok.trace"
+            replayed = self.run_cli("strace", "-f", "-qq", "-yy", "-P", state, "-e", "trace=fsync",
+                                    "-o", retry_ok_trace, *args)
+            self.assertTrue(json.loads(replayed.stdout)["replayed"])
+            retry_fsyncs = [line for line in retry_ok_trace.read_text().splitlines()
+                            if f"<{state}>" in line and "fsync(" in line and "= 0" in line]
+            self.assertGreaterEqual(len(retry_fsyncs), 1, retry_ok_trace.read_text())
+
 
 if __name__ == "__main__":
     unittest.main()
