@@ -5,6 +5,7 @@
 #include <span>
 #include <utility>
 
+class CoreScanStore;
 class ScanPipeline;
 
 namespace muzaiten::domain::binding {
@@ -27,6 +28,7 @@ public:
     std::span<const ScanFileChange> changes() const { return observed; }
 
 private:
+    friend class ::CoreScanStore;
     friend class ::ScanPipeline;
     PlacementWalk(FileScanToken scan, std::string root, RootIdentity identity)
         : token(std::move(scan)), absoluteRoot(std::move(root)), rootIdentity(identity) {}

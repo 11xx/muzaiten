@@ -1,5 +1,6 @@
 #include "scanner/CoreScanStore.h"
 
+#include "core/ScanReadWitness.h"
 #include "db/Database.h"
 #include "scanner/ScanDelivery.h"
 #include "scanner/ScanPipeline.h"
@@ -9,6 +10,8 @@
 #include <QUuid>
 
 #include <algorithm>
+#include <cerrno>
+#include <sys/stat.h>
 
 using namespace muzaiten::domain;
 
@@ -108,6 +111,7 @@ void CoreScanStore::configurePipeline(ScanPipeline *pipeline, const Run &run,
     const auto root = run.rootPath.toUtf8().toStdString();
     const auto token = m_activeRoot = std::make_shared<std::optional<Token>>();
     m_walk.reset();
+    m_revalidatedChanges.clear();
     pipeline->selectPlacementObserver([this, token]() -> std::optional<ScanPipeline::Options::ObservePlacements> {
         if (!*token) return {};
         return ScanPipeline::Options::ObservePlacements{**token, [this](binding::PlacementWalk walk) {
@@ -128,25 +132,7 @@ void CoreScanStore::configurePipeline(ScanPipeline *pipeline, const Run &run,
     }, Qt::DirectConnection);
     connect(pipeline, &ScanPipeline::filePlacementsReady, this, [this, id = run.id, token, root, delivery](ScanFileChanges changes) {
         QMetaObject::invokeMethod(this, [this, id, token, root, delivery, changes = std::move(changes)]() mutable {
-            if (delivery->state().closed) { delivery->release(); return; }
-            QStringList missing, present;
-            qsizetype seen = 0;
-            for (const auto &change : changes) {
-                if (change.signature) ++seen;
-                if (change.signature && !change.expectedVersion) continue;
-                const auto path = absolute(root, change.relativePath);
-                const auto display = QString::fromStdString(path);
-                if (display.toStdString() == path)
-                    (change.signature ? present : missing).push_back(display);
-            }
-            send(id, {commandId(), UpdateFilePlacements{**token, std::move(changes)}, {}},
-                [this, id, delivery, seen, missing = std::move(missing), present = std::move(present)](auto outcome) {
-                    if (!outcome) { refuse(id, delivery, errorText(outcome.error())); return; }
-                    if (seen) emit placeholdersCommitted(id, seen);
-                    if (!missing.isEmpty()) emit missingCommitted(missing);
-                    if (!present.isEmpty()) emit presentCommitted(present);
-                    delivery->release();
-                });
+            commitPlacements(id, token, std::move(root), delivery, std::move(changes), 3);
         }, Qt::QueuedConnection);
     }, Qt::DirectConnection);
     pipeline->selectFilePlacements([path = m_path, token]() -> std::expected<ScanPipeline::PlacementMap, QString> {
@@ -193,6 +179,106 @@ void CoreScanStore::send(quint64 run, CoreCommand command, Reply reply)
     auto submitted = m_owner->submit(this, std::move(command), delivered);
     if (submitted) m_inFlight.insert(run, *submitted);
     else delivered(std::unexpected(submitted.error()));
+}
+
+void CoreScanStore::commitPlacements(quint64 run, const std::shared_ptr<std::optional<Token>> &token,
+    std::string root, const std::shared_ptr<ScanDelivery> &delivery,
+    ScanFileChanges changes, int remainingRetries)
+{
+    if (m_stopped || delivery->state().closed) { delivery->release(); return; }
+    if (changes.empty()) { delivery->release(); return; }
+    if (!token || !*token) {
+        refuse(run, delivery, QStringLiteral("File scan token is unavailable"));
+        return;
+    }
+    QStringList missing, present;
+    qsizetype seen = 0;
+    for (const auto &change : changes) {
+        if (change.signature) ++seen;
+        if (change.signature && !change.expectedVersion) continue;
+        const auto path = absolute(root, change.relativePath);
+        const auto display = QString::fromStdString(path);
+        if (display.toStdString() == path)
+            (change.signature ? present : missing).push_back(display);
+    }
+    ScanFileChanges sentChanges = remainingRetries > 0 ? changes : ScanFileChanges{};
+    send(run, {commandId(), UpdateFilePlacements{**token, std::move(changes)}, {}},
+        [this, run, token, root = std::move(root), delivery, seen,
+         missing = std::move(missing), present = std::move(present),
+         sentChanges = std::move(sentChanges), remainingRetries](auto outcome) mutable {
+            if (outcome) {
+                if (seen) emit placeholdersCommitted(run, seen);
+                if (!missing.isEmpty()) emit missingCommitted(missing);
+                if (!present.isEmpty()) emit presentCommitted(present);
+                delivery->release();
+                return;
+            }
+            if (m_stopped || delivery->state().closed) {
+                delivery->release();
+                return;
+            }
+            if (outcome.error().code == CoreErrorCode::StaleRevision && remainingRetries > 0) {
+                if (auto reader = CoreStore::open(m_path)) {
+                    const auto liveRoot = reader->fileRoot(root);
+                    if (liveRoot && *liveRoot && **liveRoot == **token) {
+                        ScanFileChanges revalidated;
+                        revalidated.reserve(sentChanges.size());
+                        bool anyChanged = false;
+                        bool ok = true;
+                        for (auto &change : sentChanges) {
+                            auto current = reader->filePlacement((**token).root, change.relativePath);
+                            if (!current) {
+                                ok = false;
+                                break;
+                            }
+                            const bool versionChanged = current->has_value() != change.expectedVersion.has_value()
+                                || (*current && (**current).handle.version != *change.expectedVersion);
+                            if (!versionChanged) {
+                                revalidated.push_back(std::move(change));
+                                continue;
+                            }
+                            anyChanged = true;
+                            change.expectedVersion = *current
+                                ? std::optional((**current).handle.version) : std::nullopt;
+                            const auto fullPath = absolute(root, change.relativePath);
+                            struct stat info {};
+                            const int rc = lstat(fullPath.c_str(), &info);
+                            bool drop = false;
+                            if (rc == 0) {
+                                if (const auto witness = scanReadWitness(info)) {
+                                    change.signature = witness->signature;
+                                } else if (*current && (**current).present) {
+                                    change.signature = std::nullopt;
+                                    change.reread = false;
+                                } else {
+                                    drop = true;
+                                }
+                            } else if (errno == ENOENT || errno == ENOTDIR) {
+                                if (*current && (**current).present) {
+                                    change.signature = std::nullopt;
+                                    change.reread = false;
+                                } else {
+                                    drop = true;
+                                }
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                            m_revalidatedChanges[change.relativePath] = drop
+                                ? std::nullopt : std::optional(change);
+                            if (!drop)
+                                revalidated.push_back(std::move(change));
+                        }
+                        if (ok && anyChanged) {
+                            commitPlacements(run, token, std::move(root), delivery,
+                                std::move(revalidated), remainingRetries - 1);
+                            return;
+                        }
+                    }
+                }
+            }
+            refuse(run, delivery, errorText(outcome.error()));
+        });
 }
 
 void CoreScanStore::admit(quint64 run, const std::shared_ptr<ScanDelivery> &delivery, PendingFileRead file,
@@ -246,6 +332,24 @@ void CoreScanStore::stampRoot(const Run &run, QString error, ScanRootAvailabilit
 {
     if (!m_activeRoot || !*m_activeRoot) return;
     const auto complete = error.isEmpty() && m_walk && m_walk->scan() == **m_activeRoot;
+    if (complete && !m_revalidatedChanges.empty()) {
+        auto &observed = m_walk->observed;
+        for (auto it = observed.begin(); it != observed.end(); ) {
+            const auto updated = m_revalidatedChanges.find(it->relativePath);
+            if (updated == m_revalidatedChanges.end()) {
+                ++it;
+                continue;
+            }
+            if (!updated->second) {
+                it = observed.erase(it);
+                continue;
+            }
+            it->signature = updated->second->signature;
+            it->reread = updated->second->reread;
+            ++it;
+        }
+    }
+    m_revalidatedChanges.clear();
     FinishFileScan finished{**m_activeRoot, error.isEmpty(), availability,
         complete ? std::make_shared<const binding::PlacementWalk>(*m_walk) : nullptr};
     send(run.id, {commandId(), std::move(finished), {}}, [this, id = run.id, availability](auto outcome) {

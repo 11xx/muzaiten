@@ -6,6 +6,7 @@
 #include <QPointer>
 
 #include <atomic>
+#include <unordered_map>
 
 class Database;
 
@@ -46,6 +47,9 @@ private:
     using Reply = muzaiten::domain::DomainCoordinator::CoreReply;
 
     void send(quint64 run, muzaiten::domain::CoreCommand command, Reply reply);
+    void commitPlacements(quint64 run, const std::shared_ptr<std::optional<Token>> &token,
+        std::string root, const std::shared_ptr<ScanDelivery> &delivery,
+        ScanFileChanges changes, int remainingRetries);
     void admit(quint64 run, const std::shared_ptr<ScanDelivery> &delivery,
         muzaiten::domain::PendingFileRead file, std::optional<ScanReadWitness> witness,
         std::shared_ptr<const Track> track, std::shared_ptr<const muzaiten::domain::binding::FileContentProof> content);
@@ -61,6 +65,7 @@ private:
     QPointer<muzaiten::domain::DomainCoordinator> m_owner;
     std::shared_ptr<std::optional<Token>> m_activeRoot;
     std::optional<muzaiten::domain::binding::PlacementWalk> m_walk;
+    std::unordered_map<std::string, std::optional<ScanFileChange>> m_revalidatedChanges;
     QHash<quint64, Request> m_inFlight;
     struct CaptureCounts { qint64 committed = 0, deferred = 0; };
     QHash<quint64, CaptureCounts> m_counts;

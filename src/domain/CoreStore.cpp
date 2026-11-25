@@ -1644,17 +1644,46 @@ CoreResult<std::vector<RatingReviewRow>> CoreStore::ratingDifferences(std::strin
     });
 }
 
+namespace {
+
+std::vector<std::pair<std::string, std::string>> confirmedAvailableRoots(const Database &db, RowId root)
+{
+    std::vector<std::pair<std::string, std::string>> roots;
+    if (Query(db, "SELECT 1 FROM ops_file_root_unavailable WHERE root=?1", root).next())
+        return roots;
+    Query rows(db, R"(SELECT br.device,br.inode
+        FROM ops_binding_root br
+        JOIN ops_file_scan_result sr ON sr.root=br.root AND sr.epoch=br.epoch AND sr.succeeded=1
+        WHERE br.root=?1
+        UNION
+        SELECT w.root_device,w.root_inode
+        FROM ops_file_placement p
+        JOIN ops_file_capture c ON c.file_rid=p.file_rid
+        JOIN ops_binding_content w ON w.file_rid=c.file_rid AND w.version=c.version
+        WHERE p.root=?1 AND p.present=1
+            AND w.root_device IS NOT NULL AND w.root_inode IS NOT NULL)", root);
+    while (rows.next()) {
+        if (!rows.null(0) && !rows.null(1))
+            roots.emplace_back(std::string(rows.text(0)), std::string(rows.text(1)));
+    }
+    return roots;
+}
+
+}
+
 CoreResult<std::vector<RatingJournalEntry>> CoreStore::ratingJournals(std::int64_t after) const
 {
     return storeResult([&] {
         if (!db || db->version < ratingIntentSchemaVersion) fail(CoreErrorCode::Unopened, "Rating store is unavailable");
         std::vector<RatingJournalEntry> result;
         if (!localRatingInstallation(db->sql)) return result;
+        std::map<RowId, std::vector<std::pair<std::string, std::string>>> confirmedByRoot;
         Query rows(db->sql, R"(SELECT p.intent,p.attempt,p.manifest,p.settled,i.disposition,
                 EXISTS(SELECT 1 FROM ops_file_placement fp
                     JOIN ops_file_root_unavailable u ON u.root=fp.root
                     WHERE fp.file_rid=i.file_rid),
-                r.absolute_path,COALESCE(w.root_device,br.device),COALESCE(w.root_inode,br.inode)
+                r.absolute_path,COALESCE(w.root_device,br.device),COALESCE(w.root_inode,br.inode),
+                fp.root
             FROM ops_rating_publication p JOIN ops_rating_intent i ON i.intent=p.intent
             JOIN ops_rating_act a ON a.edit=i.edit
             LEFT JOIN ops_file_placement fp ON fp.file_rid=i.file_rid
@@ -1670,13 +1699,22 @@ CoreResult<std::vector<RatingJournalEntry>> CoreStore::ratingJournals(std::int64
             readInstallation(db->sql).localGeneration, maxRatingIntentPage);
         while (rows.next()) {
             const auto bytes = rows.bytes(2);
+            const bool unavailable = rows.integer(5) != 0;
+            std::vector<std::pair<std::string, std::string>> confirmed;
+            if (!unavailable && !rows.null(9)) {
+                const auto rootId = rows.integer(9);
+                auto [it, inserted] = confirmedByRoot.try_emplace(rootId);
+                if (inserted) it->second = confirmedAvailableRoots(db->sql, rootId);
+                confirmed = it->second;
+            }
             result.push_back({rows.integer(0), std::string(rows.text(1)),
                 QByteArray(reinterpret_cast<const char *>(bytes.data()), static_cast<qsizetype>(bytes.size())),
                 rows.integer(3) != 0, static_cast<RatingIntentState>(rows.integer(4)),
-                rows.integer(5) != 0,
+                unavailable,
                 rows.null(6) ? std::string{} : std::string(rows.text(6)),
                 rows.null(7) ? std::string{} : std::string(rows.text(7)),
-                rows.null(8) ? std::string{} : std::string(rows.text(8))});
+                rows.null(8) ? std::string{} : std::string(rows.text(8)),
+                std::move(confirmed)});
         }
         return result;
     });
@@ -2308,8 +2346,9 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
         const bool terminalPrior = previous == RatingIntentState::Superseded || previous == RatingIntentState::Cancelled;
         const bool terminalNoOp = terminalPrior && proof && proof->sideName.empty();
         std::string journalRootPath, journalRootDevice, journalRootInode;
+        std::vector<std::pair<std::string, std::string>> confirmedRoots;
         if (journal && !terminalNoOp) {
-            Query rootRow(db->sql, R"(SELECT r.absolute_path,
+            Query rootRow(db->sql, R"(SELECT p.root,r.absolute_path,
                     EXISTS(SELECT 1 FROM ops_file_root_unavailable u WHERE u.root=p.root),
                     COALESCE(w.root_device,br.device),COALESCE(w.root_inode,br.inode)
                 FROM ops_file_placement p JOIN ops_file_root r ON r.root=p.root
@@ -2318,12 +2357,13 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
                 LEFT JOIN ops_binding_root br ON br.root=p.root
                 WHERE p.file_rid=?1 LIMIT 1)", held.integer(4));
             if (rootRow.next()) {
-                if (rootRow.integer(1) != 0)
+                if (rootRow.integer(2) != 0)
                     fail(CoreErrorCode::StaleRevision, "Rating scan root is currently unavailable");
-                journalRootPath = std::string(rootRow.text(0));
-                if (!rootRow.null(2)) journalRootDevice = std::string(rootRow.text(2));
-                if (!rootRow.null(3)) journalRootInode = std::string(rootRow.text(3));
-                if (proof && !proof->scanRootReachable(journalRootPath, journalRootDevice, journalRootInode))
+                journalRootPath = std::string(rootRow.text(1));
+                if (!rootRow.null(3)) journalRootDevice = std::string(rootRow.text(3));
+                if (!rootRow.null(4)) journalRootInode = std::string(rootRow.text(4));
+                confirmedRoots = confirmedAvailableRoots(db->sql, rootRow.integer(0));
+                if (proof && !proof->scanRootReachable(journalRootPath, journalRootDevice, journalRootInode, confirmedRoots))
                     fail(CoreErrorCode::StaleRevision, "Rating scan root is currently unavailable");
             }
         }
@@ -2364,7 +2404,7 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
             state = RatingIntentState::ExternalConflict;
         if (journal && !terminalNoOp && state == RatingIntentState::ExternalConflict && proof
             && !journalRootPath.empty()
-            && !proof->scanRootReachable(journalRootPath, journalRootDevice, journalRootInode))
+            && !proof->scanRootReachable(journalRootPath, journalRootDevice, journalRootInode, confirmedRoots))
             fail(CoreErrorCode::StaleRevision, "Rating scan root is currently unavailable");
 
         CatalogueCommit captureChange;

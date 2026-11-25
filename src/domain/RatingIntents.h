@@ -7,6 +7,7 @@
 
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace muzaiten::domain {
@@ -73,6 +74,7 @@ struct RatingJournalEntry {
     std::string rootPath = {};
     std::string rootDevice = {};
     std::string rootInode = {};
+    std::vector<std::pair<std::string, std::string>> confirmedRoots = {};
 };
 
 struct RatingPublicationSettlement {

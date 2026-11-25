@@ -4,8 +4,10 @@
 #include "core/ScanFile.h"
 
 #include <expected>
+#include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace muzaiten::domain {
 
@@ -24,7 +26,8 @@ struct RatingPublicationProof {
     std::string preservedOriginalPath() const;
     bool verifyAnchoredWitness(const ScanReadWitness &expected) const;
     bool scanRootReachable(std::string_view rootPath,
-        std::string_view expectedRootDevice = {}, std::string_view expectedRootInode = {}) const;
+        std::string_view expectedRootDevice = {}, std::string_view expectedRootInode = {},
+        std::span<const std::pair<std::string, std::string>> confirmedRoots = {}) const;
 };
 
 }

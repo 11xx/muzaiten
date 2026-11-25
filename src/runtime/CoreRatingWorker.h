@@ -6,6 +6,8 @@
 #include <QThreadPool>
 
 #include <set>
+#include <utility>
+#include <vector>
 
 class CoreRatingWorker final : public QObject {
     Q_OBJECT
@@ -32,7 +34,8 @@ private:
     void publish(Claim claim, std::shared_ptr<Publication> proof);
     void verify(std::int64_t intent, std::string attempt, std::shared_ptr<Publication> proof,
         Publication::State operation, std::string rootPath = {}, std::string rootDevice = {},
-        std::string rootInode = {}, bool allowOfflineRoot = false);
+        std::string rootInode = {}, std::vector<std::pair<std::string, std::string>> confirmedRoots = {},
+        bool allowOfflineRoot = false);
     void complete(std::int64_t intent, std::string attempt, State state, std::shared_ptr<Publication> proof = {},
         bool untouched = false, std::string preservedOriginal = {},
         std::shared_ptr<const muzaiten::domain::RatingPublicationRead> published = {});
