@@ -1696,8 +1696,9 @@ def retired_section_lineage_and_archive_integrity(root):
             assert header["revision"] == rev_2 and [p[0] for p in places] == [occ_active, occ_former] and len(history) == 8
 
     # 7. Partially archived occurrence sets with out-of-bounds control indices
-    # recover missing places from a verified active ancestor when available,
-    # and refuse restore before installation when no ancestor can supply them.
+    # are refused when backed by an authoritative archive manifest, while
+    # pre-manifest legacy archives recover missing places from a verified active
+    # ancestor when available and refuse restore when no ancestor can supply them.
     part_app = new_app("f7-partial-recover")
     assert imp(part_app, base_full)["playlists"] == 1
     assert part_app.write()["published"]
@@ -1707,8 +1708,13 @@ def retired_section_lineage_and_archive_integrity(root):
             db.execute("DELETE FROM occurrence WHERE occurrence_rid=(SELECT rid FROM identity WHERE public_id=?)",
                        (occ_former,))
         db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    part_seg2 = part_app.write()
-    assert part_seg2["published"] and len(part_seg2["segments"]) == 2
+    part_seg2_manifest = part_app.write()
+    assert part_seg2_manifest["published"] and len(part_seg2_manifest["segments"]) == 2
+    part_refused_dest = base_dir / "f7-manifest-refused"
+    restore_pair(part_app, part_seg2_manifest, part_refused_dest, "op-f7-manifest-refuse",
+                 status=1, contains="out of range")
+    assert not (part_refused_dest / "data" / "generations").exists()
+    part_seg2 = strip_archive_manifest(part_app, part_seg2_manifest)
     for tag, st in zip(("r1", "r2"), restore_twice(part_app, "f7-partial-recover", summary=part_seg2)):
         assert_resolved_full_controls(
             st, f"f7-recover-{tag}",
@@ -1828,9 +1834,10 @@ def retired_section_lineage_and_archive_integrity(root):
         assert [p[0] for p in places] == [occ_active] and hist == [], (tag, places, hist)
         assert hdr["sources"][places[0][3]["source"]["source"]] == src_b
 
-    # 10. Dropped former occurrences that leave control indices in-bounds are
-    # detected against the verified ancestor control identities, recovered and
-    # remapped on restore, while contradictory control identities are refused.
+    # 10. Pre-manifest legacy archives with dropped former occurrences that leave
+    # control indices in-bounds are detected against the verified ancestor control
+    # identities, recovered and remapped on restore, while contradictory legacy
+    # control identities are refused.
     p10_full = make_mlb("f10-full", 100, active_section, full_controls, shared=shared_rec)
     p10_other_ext = {"ext": {"kind": "org.example.f10-other/1", "class": "personal", "about": [occ_other], "value": "other-note"}}
     p10_mid = make_mlb("f10-mid", 101, dict(thin_sec, revision=rev_77, base_revision=rev_2),
@@ -1848,7 +1855,8 @@ def retired_section_lineage_and_archive_integrity(root):
             db.execute("DELETE FROM occurrence WHERE occurrence_rid=(SELECT rid FROM identity WHERE public_id=?)",
                        (occ_former,))
         db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    for tag, st in zip(("r1", "r2"), restore_twice(inrange_app, "f10-inrange")):
+    inrange_seg2 = strip_archive_manifest(inrange_app, inrange_app.write())
+    for tag, st in zip(("r1", "r2"), restore_twice(inrange_app, "f10-inrange", summary=inrange_seg2)):
         assert_resolved_full_controls(
             st, f"f10-inrange-{tag}",
             expected_places=[occ_active, occ_former, occ_other],
@@ -1871,7 +1879,8 @@ def retired_section_lineage_and_archive_integrity(root):
                        (decoy_rid, old_row[1], old_row[4], old_row[5], old_row[6],
                         old_row[7].replace(occ_former.encode(), occ_old.encode())))
         db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    for tag, st in zip(("r1", "r2"), restore_twice(decoy_app, "f10-decoy")):
+    decoy_seg2 = strip_archive_manifest(decoy_app, decoy_app.write())
+    for tag, st in zip(("r1", "r2"), restore_twice(decoy_app, "f10-decoy", summary=decoy_seg2)):
         assert_resolved_full_controls(
             st, f"f10-decoy-{tag}",
             expected_places=[occ_active, occ_old, occ_former],
@@ -1895,7 +1904,7 @@ def retired_section_lineage_and_archive_integrity(root):
             db.execute("UPDATE playlist_history SET body=? WHERE playlist_rid=? AND seq=?",
                        (trace_rows[1][1].replace(ep_2.encode(), ep_1.encode()), rid, trace_rows[1][0]))
         db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    contra_seg2 = contra_app.write()
+    contra_seg2 = strip_archive_manifest(contra_app, contra_app.write())
     contra_dest = base_dir / "f10-contra-dest"
     restore_pair(contra_app, contra_seg2, contra_dest, "op-f10-contra", status=1, contains="disagree")
     assert not (contra_dest / "data" / "generations").exists()
@@ -2654,6 +2663,209 @@ def retired_section_lineage_and_archive_integrity(root):
             assert ids == [occ_active, occ_old, occ_former] and len(hist) == 8, (label, tag, ids, len(hist))
             traces = [body for kind, _, body in hist if kind == "trace"]
             assert {t["episodes"][0]["id"]: ids[t["occurrence"]] for t in traces} == {ep_1: occ_active, ep_2: occ_former}
+
+    # 32. Valid same-revision anonymous baseline change ([0,1] -> [0]) before
+    # retirement restores cleanly across both two-segment advance and fresh root.
+    b32_root = make_mlb("f32-root", 320, active_section, full_controls, shared=shared_rec)
+    b32_ctrls = deepcopy(full_controls)
+    b32_ctrls[8]["baseline"]["order"] = [0]
+    b32_desc = make_mlb("f32-desc", 321, dict(active_section, base_revision=rev_2), b32_ctrls, parents=[b32_root])
+    b32_ret = make_mlb("f32-ret", 322, retired_sec(base=rev_2, rev=rev_2), parents=[b32_root, b32_desc])
+    b32_app = new_app("f32-baseline")
+    assert imp(b32_app, b32_root)["playlists"] == 1
+    assert b32_app.write()["published"]
+    assert imp(b32_app, b32_root, b32_desc)["playlists"] == 1
+    assert imp(b32_app, b32_root, b32_desc, b32_ret)["playlists"] == 1
+    b32_adv = b32_app.write()
+    assert b32_adv["published"] and len(b32_adv["segments"]) == 2
+    for tag, st in [("live", read_state(core_path(b32_app))),
+                    *zip(("adv-r1", "adv-r2"), restore_twice(b32_app, "f32-adv", summary=b32_adv))]:
+        ret, hdr, places, hist, _ = st
+        assert ret is True and hdr["revision"] == rev_2 and [p[0] for p in places] == [occ_active, occ_former], (tag, ret, hdr, places)
+        assert len(hist) == 8 and hist[6][0] == "baseline" and hist[6][2]["order"] == [0], (tag, hist)
+    b32_app.folder = base_dir / "f32-fresh"
+    b32_app.folder.mkdir(mode=0o700)
+    for tag, st in zip(("fresh-r1", "fresh-r2"), restore_twice(b32_app, "f32-fresh")):
+        ret, hdr, places, hist, _ = st
+        assert ret is True and hdr["revision"] == rev_2 and [p[0] for p in places] == [occ_active, occ_former], (tag, ret, hdr, places)
+        assert len(hist) == 8 and hist[6][0] == "baseline" and hist[6][2]["order"] == [0], (tag, hist)
+
+    # 33. Own-library restore refuses a checkpoint whose portable extension
+    # passage lacks its target (single historical proposal row removed, all
+    # historical envelopes removed, or a chained extension target removed).
+    def rewrite_tip(app, summary, transform):
+        rows = [json.loads(line) for line in run(
+            codec, "dump", *app.with_base(summary), "--profile", "muzaiten"
+        ).splitlines()]
+        rewritten = transform([r for r in rows if "trailer" not in r])
+        payload = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rewritten).encode()
+        files = app.files(summary)
+        new_sha = run(caller, files[-1], "unused", "encode-mlb", input_bytes=payload).strip()
+        old_sha = point(summary)["sha256"]
+        manifest = app.directory(summary) / "current.cbor"
+        manifest.write_bytes(manifest.read_bytes().replace(bytes.fromhex(old_sha), bytes.fromhex(new_sha)))
+        updated = deepcopy(summary)
+        updated["segments"][-1]["sha256"] = new_sha
+        assert app.verify(updated)["segments"] == updated["segments"]
+        return updated
+
+    p33_ext_prop = {"ext": {"id": make_id("ext", 330), "kind": "org.example.f33-prop/1",
+                            "class": "personal", "about": [prop_1], "value": "prop-note"}}
+    p33_ext_chain = {"ext": {"kind": "org.example.f33-chain/1", "class": "personal",
+                             "about": [make_id("ext", 330)], "value": "chain-note"}}
+    p33_full = make_mlb("f33-full", 330, active_section, full_controls, shared=[rec_row, p33_ext_chain, p33_ext_prop])
+    p33_hl = make_mlb("f33-hl", 331, dict(thin_sec, revision=rev_77, base_revision=rev_2, sources=[src_a]),
+                      [listen_next_occ], parents=[p33_full])
+    for mode in ("drop-proposal-row", "drop-all-historical", "drop-chained-ext"):
+        p33_app = new_app(f"f33-{mode}")
+        assert imp(p33_app, p33_full)["playlists"] == 1
+        assert imp(p33_app, p33_full, p33_hl)["playlists"] == 1
+        p33_ckpt = p33_app.write()
+        assert p33_ckpt["published"] and len(p33_ckpt["segments"]) == 1
+
+        def strip_target(rows, current_mode=mode):
+            out = []
+            removed = 0
+            for row in rows:
+                ext = row.get("ext")
+                if ext and ext["kind"] == "org.muzaiten.recovery-historical-section/1":
+                    if current_mode == "drop-all-historical":
+                        removed += 1
+                        continue
+                    if current_mode == "drop-proposal-row" and ext["value"].get("record") == "proposal":
+                        removed += 1
+                        continue
+                if current_mode == "drop-chained-ext" and ext:
+                    if ext.get("id") == make_id("ext", 330):
+                        removed += 1
+                        continue
+                    if (ext["kind"] == "org.muzaiten.recovery-portable-passage/1"
+                            and ext["value"].get("body", {}).get("id") == make_id("ext", 330)):
+                        removed += 1
+                        continue
+                out.append(row)
+            assert removed > 0, (current_mode, removed)
+            return out
+
+        tampered_ckpt = rewrite_tip(p33_app, p33_ckpt, strip_target)
+        p33_dest = base_dir / f"f33-{mode}-refused"
+        restore_pair(p33_app, tampered_ckpt, p33_dest, f"op-f33-{mode}",
+                     status=1, contains="absent from the checkpoint")
+        assert not (p33_dest / "data" / "generations").exists(), (mode, "must not install generation")
+
+    # 34. A historical trace whose episode opens at a version that never observed
+    # its occurrence is rejected with HIST-EPISODE at capture and restore.
+    def mutate_former_trace_version(raw_cbor: bytes) -> bytes:
+        # In the two-version fixture, former trace has {"episodes":[{"closed":1,"id":...,"version":0}],"occurrence":1}.
+        needle = b"version\x00"
+        assert needle in raw_cbor, raw_cbor
+        return raw_cbor.replace(needle, b"version\x01", 1)
+
+    h34_capture_app = new_app("f34-hist-capture")
+    assert imp(h34_capture_app, h29_full)["playlists"] == 1
+    assert imp(h34_capture_app, h29_full, h29_hl)["playlists"] == 1
+    with closing(sqlite3.connect(core_path(h34_capture_app))) as db:
+        with db:
+            trace_rows = db.execute(
+                "SELECT digest, seq, body FROM ops_portable_inert WHERE kind='trace' ORDER BY seq"
+            ).fetchall()
+            former_trace = next(r for r in trace_rows if ep_2.encode() in r[2])
+            db.execute("UPDATE ops_portable_inert SET body=? WHERE digest=? AND seq=?",
+                       (mutate_former_trace_version(former_trace[2]), former_trace[0], former_trace[1]))
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    h34_capture_app.write(status=1, contains="HIST-EPISODE")
+
+    h34_restore_app = new_app("f34-hist-restore")
+    assert imp(h34_restore_app, h29_full)["playlists"] == 1
+    assert imp(h34_restore_app, h29_full, h29_hl)["playlists"] == 1
+    h34_ckpt = h34_restore_app.write()
+
+    def mutate_hist_trace(rows):
+        changed = False
+        for row in rows:
+            ext = row.get("ext")
+            if (ext and ext["kind"] == "org.muzaiten.recovery-historical-section/1"
+                    and ext["value"].get("record") == "trace"
+                    and ext["value"]["body"].get("occurrence") == 1):
+                ext["value"]["body"]["episodes"][0]["version"] = 1
+                changed = True
+        assert changed
+        return rows
+
+    h34_tampered = rewrite_tip(h34_restore_app, h34_ckpt, mutate_hist_trace)
+    h34_dest = base_dir / "f34-hist-restore-refused"
+    restore_pair(h34_restore_app, h34_tampered, h34_dest, "op-f34-hist", status=1, contains="HIST-EPISODE")
+    assert not (h34_dest / "data" / "generations").exists()
+
+    h34_ret_app = new_app("f34-ret-restore")
+    assert imp(h34_ret_app, no_ext_full, no_ext_ret)["playlists"] == 1
+    with closing(sqlite3.connect(core_path(h34_ret_app))) as db:
+        with db:
+            rid = db.execute("SELECT rid FROM identity WHERE public_id=?", (playlist_id,)).fetchone()[0]
+            trace_rows = db.execute(
+                "SELECT seq, body FROM playlist_history WHERE playlist_rid=? AND kind='trace' ORDER BY seq",
+                (rid,),
+            ).fetchall()
+            former_trace = next(r for r in trace_rows if ep_2.encode() in r[1])
+            db.execute("UPDATE playlist_history SET body=? WHERE playlist_rid=? AND seq=?",
+                       (mutate_former_trace_version(former_trace[1]), rid, former_trace[0]))
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    h34_ret_ckpt = h34_ret_app.write()
+    h34_ret_dest = base_dir / "f34-ret-restore-refused"
+    restore_pair(h34_ret_app, h34_ret_ckpt, h34_ret_dest, "op-f34-ret", status=1, contains="HIST-EPISODE")
+    assert not (h34_ret_dest / "data" / "generations").exists()
+
+    # 35. Refining a historyless playlist with an identical two-slot source table
+    # (or prefix / higher-multiplicity source table) preserves distinct source
+    # slot coordinates instead of collapsing equal entries to slot 0.
+    dup_ctrls = deepcopy(full_controls)
+    dup_ctrls[1]["former"]["source"]["source"] = 1
+    dup_ctrls[2]["version"]["sources"] = [0, 1]
+    dup_ctrls[3]["version"]["sources"] = [0, 1]
+    dup_full_sec = dict(active_section, sources=[src_a, src_a])
+    dup_thin_sec = {k: v for k, v in dup_full_sec.items() if k != "history"}
+    dup_full_doc = make_mlb("f35-dup-full", 350, dup_full_sec, dup_ctrls, shared=shared_rec)
+    dup_thin_doc = make_mlb("f35-dup-thin", 351, dup_thin_sec, dup_ctrls[:1], shared=shared_rec)
+
+    for mode in ("direct", "refine-equal", "refine-higher-mult"):
+        d_app = new_app(f"f35-{mode}")
+        if mode == "refine-equal":
+            assert imp(d_app, dup_thin_doc)["playlists"] == 1
+        elif mode == "refine-higher-mult":
+            dup_one_doc = make_mlb("f35-dup-one", 352, dict(dup_thin_sec, sources=[src_a]),
+                                   dup_ctrls[:1], shared=shared_rec)
+            assert imp(d_app, dup_one_doc)["playlists"] == 1
+        d_out = imp(d_app, dup_full_doc)
+        assert d_out["playlists"] == 1 and d_out["proposals"] == 0, (mode, d_out)
+        d_export = base_dir / f"f35-{mode}.mzt"
+        run(ctl, "export", "playlist", playlist_id, d_export, env=d_app.env)
+        run(codec, d_export, "--profile", "muzaiten")
+        d_dumped = [json.loads(line) for line in run(codec, "dump", d_export, "--profile", "muzaiten").splitlines()]
+        assert d_dumped[0]["header"]["sources"] == [src_a, src_a], (mode, d_dumped[0])
+        versions = [r["version"]["sources"] for r in d_dumped if "version" in r]
+        assert versions == [[0, 1], [0, 1]], (mode, versions)
+        formers = [r["former"]["source"]["source"] for r in d_dumped if "former" in r]
+        assert formers == [1], (mode, formers)
+
+    # Also verify prefix preservation when a retained private former appends a
+    # third distinct source entry ([src_a, src_a, src_b]).
+    dup_priv_first = make_mlb("f35-priv-first", 353, dict(thin_sec, revision=rev_09, sources=[src_b]),
+                              [old_occ], shared=shared_rec)
+    dup_priv_thin = make_mlb("f35-priv-thin", 354, dict(dup_thin_sec, base_revision=rev_09),
+                             dup_ctrls[:1], parents=[dup_priv_first])
+    dp_app = new_app("f35-refine-prefix")
+    assert imp(dp_app, dup_priv_first)["playlists"] == 1
+    observe_occ(dp_app, occ_old, 580)
+    assert imp(dp_app, dup_priv_first, dup_priv_thin)["playlists"] == 1
+    dp_out = imp(dp_app, dup_full_doc)
+    assert dp_out["playlists"] == 1 and dp_out["proposals"] == 0, dp_out
+    dp_export = base_dir / "f35-refine-prefix.mzt"
+    run(ctl, "export", "playlist", playlist_id, dp_export, env=dp_app.env)
+    run(codec, dp_export, "--profile", "muzaiten")
+    dp_dumped = [json.loads(line) for line in run(codec, "dump", dp_export, "--profile", "muzaiten").splitlines()]
+    assert dp_dumped[0]["header"]["sources"] == [src_a, src_a, src_b], dp_dumped[0]
+    assert [r["version"]["sources"] for r in dp_dumped if "version" in r] == [[0, 1], [0, 1]], dp_dumped
+    assert [r["former"]["source"]["source"] for r in dp_dumped if "former" in r] == [1], dp_dumped
 
     print("Verified archive manifests, historical contexts, listen witnesses, source provenance, batched import retention, history refinement, empty retirements, and full-history native reorder")
 

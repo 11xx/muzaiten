@@ -619,6 +619,14 @@ void restoreRetiredAncestors(const Database &db, const PortableStage &stage,
         const auto id = std::string(retired.text(1));
         auto heldHeader = decodeRecord(retired.bytes(2));
 
+        // Manifest-backed retired archives are authoritative snapshots; validate
+        // them strictly against their own coordinates and reserve ancestor
+        // reconstruction and control comparison for pre-manifest legacy chains.
+        if (manifests.contains(id)) {
+            validatePlaylistCoordinates(db, playlistRow, heldHeader, checkStop);
+            continue;
+        }
+
         struct HeldOcc {
             RowId rid;
             std::string id;
@@ -676,7 +684,6 @@ void restoreRetiredAncestors(const Database &db, const PortableStage &stage,
         auto heldOccs = loadHeldOccs();
         auto heldControls = loadHeldControls();
         auto heldTargets = collectHeldTargets(heldOccs, heldControls);
-        const bool hasManifest = manifests.contains(id);
 
         Query ancestors(stage.rows(), "SELECT position,body FROM incoming WHERE kind=?1 AND owner=?2 ORDER BY position DESC",
             RowId(Section), id);
@@ -732,9 +739,6 @@ void restoreRetiredAncestors(const Database &db, const PortableStage &stage,
                 // Earlier verified active ancestors supply any still-missing
                 // extension- or listen-referenced historical context past a
                 // historyless intermediate section for pre-manifest archives.
-                // Manifest-backed snapshots keep exact manifest membership and
-                // rely on ops_portable_inert for separately referenced histories.
-                if (hasManifest) continue;
                 const bool canMergeControls = heldControls.empty()
                     || std::ranges::all_of(heldControls, [](const auto &ctrl) { return ctrl.kind == Revision; });
                 const bool mergeControls = canMergeControls && !missingControlIds.empty();
@@ -857,15 +861,15 @@ void restoreRetiredAncestors(const Database &db, const PortableStage &stage,
 
             bool hasCurrentHeld = false;
             for (const auto &occ : heldOccs) hasCurrentHeld |= occ.current;
-            const bool recoverEmptyLegacy = !hasManifest && needOccurrences
+            const bool recoverEmptyLegacy = needOccurrences
                 && (sameRevision || baseMatchesAncestor || ancHasNeededTarget);
-            const bool recoverMissingHistory = !hasManifest && needHistory && !ancestorControls.empty()
+            const bool recoverMissingHistory = needHistory && !ancestorControls.empty()
                 && (sameRevision || baseMatchesAncestor || ancHasNeededTarget);
             const bool canRecoverPartial = matchingControlSet
-                && (exactSameControls || missingAncControlOcc || (!hasManifest && !hasCurrentHeld));
+                && (exactSameControls || missingAncControlOcc || !hasCurrentHeld);
             const bool recoverPartial = !needOccurrences && !needHistory
                 && (!coordsValid || controlIdentityMismatch
-                    || (!hasManifest && !hasCurrentHeld && !ancestorOccurrences.empty()))
+                    || (!hasCurrentHeld && !ancestorOccurrences.empty()))
                 && !ancestorControls.empty() && canRecoverPartial;
             if (controlIdentityMismatch && !recoverPartial)
                 fail(CoreErrorCode::WrongOwner, "Archived playlist controls disagree with ancestor occurrence identities");
@@ -993,10 +997,10 @@ void restoreRetiredAncestors(const Database &db, const PortableStage &stage,
             }
 
             // Repair archived source coordinates against the verified active
-            // ancestor only for pre-manifest archives when provenance establishes
+            // ancestor for pre-manifest archives when provenance establishes
             // the rows belong to it.
             if (const auto *ancestorSources = member(header, "sources");
-                !hasManifest && (!heldOccs.empty() || !heldControls.empty())
+                (!heldOccs.empty() || !heldControls.empty())
                 && concreteValue(ancestorSources) && !sourcesPreservePrefix(ancestorSources, member(heldHeader, "sources"))) {
                 std::map<std::string, Bytes> ancestorOccBodies;
                 for (const auto &entry : ancestorOccurrences) ancestorOccBodies.emplace(entry.id, entry.body);
@@ -1005,7 +1009,7 @@ void restoreRetiredAncestors(const Database &db, const PortableStage &stage,
                 const auto *ancArr = get<Value::Array>(ancestorSources);
                 const auto *heldArr = concreteValue(member(heldHeader, "sources"))
                     ? get<Value::Array>(member(heldHeader, "sources")) : nullptr;
-                const bool rowsFromAncestor = (!hasManifest && sameRevision) || restoredFromAncestor
+                const bool rowsFromAncestor = sameRevision || restoredFromAncestor
                     || (needSources && (!heldOccs.empty() || !heldControls.empty()));
 
                 if (rowsFromAncestor) {
@@ -1830,6 +1834,131 @@ bool allLogicalPreferencesEqual(const AnnotationView &view, PersonalState state,
     return true;
 }
 
+void validateRestoredPassageClosure(const Database &db, const std::function<void()> &checkStop)
+{
+    std::set<std::string> neededSectionTargets;
+    std::set<std::string> visitingExt;
+    std::set<std::string> visitedExt;
+
+    std::function<void(const Value &)> checkExtBody = [&](const Value &extBody) {
+        for (const auto &targetVal : items(member(extBody, "about"))) {
+            checkStop();
+            const auto target = std::string(asText(targetVal));
+            const auto kind = prefix(target);
+            if (oneOf(kind, "listener|origin|edit|run")) continue;
+            if (oneOf(kind, "occurrence|version|revision|proposal|episode")) {
+                neededSectionTargets.insert(target);
+                continue;
+            }
+            if (kind == "ext") {
+                Query extRow(db, R"(SELECT r.body FROM identity i JOIN record r USING(rid)
+                    WHERE i.public_id=?1 AND r.kind='ext')", target);
+                if (!extRow.next())
+                    fail(CoreErrorCode::RecoveryRequired,
+                        "Cannot restore checkpoint. An extension targets an extension absent from the checkpoint");
+                if (visitingExt.contains(target))
+                    fail(CoreErrorCode::RecoveryRequired, "Cyclic portable extension reference");
+                if (visitedExt.contains(target)) continue;
+                visitingExt.insert(target);
+                checkExtBody(decodeRecord(extRow.bytes(0)));
+                visitingExt.erase(target);
+                visitedExt.insert(target);
+                continue;
+            }
+            if (kind == "playlist") {
+                if (!Query(db, R"(SELECT 1 FROM identity i JOIN playlist p ON p.playlist_rid=i.rid
+                        WHERE i.public_id=?1)", target).next())
+                    fail(CoreErrorCode::RecoveryRequired,
+                        "Cannot restore checkpoint. An extension targets a playlist absent from the checkpoint");
+                continue;
+            }
+            if (kind == "track") {
+                if (!Query(db, R"(SELECT 1 FROM identity i JOIN track t ON t.track_rid=i.rid
+                        WHERE i.public_id=?1)", target).next())
+                    fail(CoreErrorCode::RecoveryRequired,
+                        "Cannot restore checkpoint. An extension targets a track absent from the checkpoint");
+                continue;
+            }
+            const bool heldInCore = Query(db, R"(SELECT 1 FROM identity i JOIN record r USING(rid)
+                WHERE i.public_id=?1 AND r.kind=?2)", target, kind).next();
+            const bool heldInHistory = !heldInCore && Query(db, R"(SELECT 1 FROM history_identity i
+                JOIN history_record r USING(rid) WHERE i.public_id=?1 AND r.kind=?2)", target, kind).next();
+            if (!heldInCore && !heldInHistory)
+                fail(CoreErrorCode::RecoveryRequired,
+                    "Cannot restore checkpoint. An extension targets a record absent from the checkpoint");
+        }
+    };
+
+    {
+        Query passages(db, "SELECT body FROM ops_portable_extension_source ORDER BY digest, seq");
+        while (passages.next()) {
+            checkStop();
+            const auto body = decodeRecord(passages.bytes(0));
+            const auto id = std::string(textMember(body, "id"));
+            if (!id.empty()) visitingExt.insert(id);
+            checkExtBody(body);
+            if (!id.empty()) {
+                visitingExt.erase(id);
+                visitedExt.insert(id);
+            }
+        }
+    }
+
+    if (neededSectionTargets.empty()) return;
+
+    std::set<std::string> coveredTargets;
+    {
+        Query occs(db, "SELECT i.public_id FROM occurrence o JOIN identity i ON i.rid=o.occurrence_rid");
+        while (occs.next()) {
+            checkStop();
+            coveredTargets.emplace(occs.text(0));
+        }
+        Query hist(db, "SELECT kind,coalesce(record_id,''),body FROM playlist_history");
+        while (hist.next()) {
+            checkStop();
+            if (!hist.text(1).empty()) coveredTargets.emplace(hist.text(1));
+            if (recordKind(hist.text(0)) == Trace) {
+                const auto body = decodeRecord(hist.bytes(2));
+                for (const auto &episode : items(member(body, "episodes"))) {
+                    if (const auto epId = textMember(episode, "id"); !epId.empty())
+                        coveredTargets.emplace(epId);
+                }
+            }
+        }
+        Query props(db, "SELECT kind,body FROM ops_portable_proposal_record");
+        while (props.next()) {
+            checkStop();
+            const auto recKind = recordKind(props.text(0));
+            const auto body = decodeRecord(props.bytes(1));
+            if (recKind == Occurrence || recKind == Former || recKind == Version
+                || recKind == Revision || recKind == Proposal) {
+                if (const auto recId = textMember(body, "id"); !recId.empty())
+                    coveredTargets.emplace(recId);
+            } else if (recKind == Trace) {
+                for (const auto &episode : items(member(body, "episodes"))) {
+                    if (const auto epId = textMember(episode, "id"); !epId.empty())
+                        coveredTargets.emplace(epId);
+                }
+            }
+        }
+    }
+
+    std::set<std::string> uncovered;
+    for (const auto &target : neededSectionTargets) {
+        if (!coveredTargets.contains(target)) uncovered.insert(target);
+    }
+    if (uncovered.empty()) return;
+
+    const auto historical = collectProtectedHistoricalSections(db, uncovered, checkStop);
+    for (const auto &sec : historical) {
+        for (const auto &recId : sec.definedIds) uncovered.erase(recId);
+    }
+    if (!uncovered.empty()) {
+        fail(CoreErrorCode::RecoveryRequired,
+            "Cannot restore checkpoint. An extension targets a section record absent from the checkpoint");
+    }
+}
+
 std::string findHeldAliasIn(const Database &db, const AliasGroup &group)
 {
     for (const auto &member : group.members) {
@@ -1899,6 +2028,7 @@ void restoreCheckpointRecords(const Database &db, const PortableStage &stage, co
         for (const auto &[seq, row] : sec.rowsBySeq) ordered.push_back(row);
         validateHistoricalSection(sec.carrier, key.second, ordered, checkStop, CoreErrorCode::RecoveryRequired);
     }
+    validateRestoredPassageClosure(db, checkStop);
     outcome.historyFrontier = historyFrontier(db, changedHistory || outcome.historyFrontier == 0);
     catalogue.changed = true;
     catalogue.frontier = commitFrontier(db, true);

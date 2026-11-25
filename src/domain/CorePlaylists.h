@@ -34,6 +34,9 @@ struct HistoricalSectionRow {
     std::int64_t seq = 0;
     musicdata::Bytes body;
 };
+void validateArchivedSectionRows(const musicdata::Value &header, bool retired,
+    const std::vector<HistoricalSectionRow> &orderedRows, const std::function<void()> &checkStop,
+    CoreErrorCode errorCode = CoreErrorCode::RecoveryRequired);
 void validateHistoricalSection(musicdata::Carrier carrier, std::string_view playlist,
     const std::vector<HistoricalSectionRow> &rows, const std::function<void()> &checkStop,
     CoreErrorCode errorCode = CoreErrorCode::RecoveryRequired);

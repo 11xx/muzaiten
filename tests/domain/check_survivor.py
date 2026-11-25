@@ -159,6 +159,21 @@ def encode_cbor_text(text: str) -> bytes:
     return bytes([0x79]) + struct.pack(">H", n) + raw
 
 
+def encode_cbor_int(n: int) -> bytes:
+    if n >= 0:
+        if n < 24:
+            return bytes([n])
+        if n < 256:
+            return bytes([0x18, n])
+        return bytes([0x19]) + struct.pack(">H", n)
+    v = -1 - n
+    if v < 24:
+        return bytes([0x20 | v])
+    if v < 256:
+        return bytes([0x38, v])
+    return bytes([0x39]) + struct.pack(">H", v)
+
+
 def encode_cbor_array(items: list[bytes]) -> bytes:
     n = len(items)
     if n < 24:
@@ -1372,6 +1387,237 @@ def test_survivor_suite(root: Path):
         cli_pe = run_ctl_json("checkpoint", "survivor", pe_ckpt, *lineage_args(pe_cut),
                               pe_surv / "core.sqlite", env=no_profile_env())
         assert cli_pe == rep_pe
+
+        # 11e. Survivor inspection refuses a correctly hashed retired archive
+        # with a hole in its current occurrence positions (0 -> 4) before
+        # reporting any relation, even when a synthetic Core has the same hole.
+        hole_prof = root / "surv-hole-archive"
+        hole_gen = run("mint").strip()
+        run_json("init", hole_prof, hole_gen)
+        hole_env = selected_env(hole_prof, hole_gen)
+        hole_a = write_mlb("hole-a", 750, s_thin_sec, [s_full_rows[0]], shared=[s_rec])
+        hole_ret = write_mlb("hole-ret", 751, {
+            "kind": "playlist", "playlist": s_playlist, "revision": s_rev_31,
+            "base_revision": s_rev_31, "retired": True, "name": "Retired",
+        }, parents=[hole_a])
+        assert imp_mlb(hole_env, hole_a, hole_ret)["playlists"] == 1
+        hole_ckpt = root / "surv-hole-ckpt"
+        hole_ckpt.mkdir(mode=0o700)
+        hole_cut = run_json("checkpoint", hole_prof, hole_gen, hole_ckpt, "advance")
+        hole_ns = hole_ckpt / f"{hole_cut['installation']}_{hole_cut['core_origin']}_{hole_cut['history_origin']}"
+        hole_seg = hole_ns / f"{hole_cut['tip']['generation']}.mlb"
+        hole_dumped = [json.loads(line) for line in subprocess.run(
+            [str(codec), "dump", str(hole_seg), "--profile", "muzaiten"],
+            capture_output=True, text=True, check=True, timeout=60,
+        ).stdout.splitlines()]
+        hole_occ_bytes = None
+        for row in hole_dumped:
+            if "ext" in row and row["ext"]["kind"] == "org.muzaiten.recovery-retired-section-row/1":
+                val = row["ext"]["value"]
+                assert val["record"] == "occurrence" and val["sequence"] == 0, val
+                hole_occ_bytes = bytes.fromhex(val["body"]["$bytes"])
+        assert hole_occ_bytes is not None
+        hole_entry_cbor = encode_cbor_array([
+            encode_cbor_text("occurrence"),
+            encode_cbor_int(4),
+            encode_cbor_bytes(hole_occ_bytes),
+        ])
+        hole_new_snap = hashlib.sha256(
+            b"org.muzaiten.recovery-section-archive/1" + hole_entry_cbor
+        ).hexdigest()
+        hole_rewritten = []
+        for row in hole_dumped:
+            if "trailer" in row:
+                continue
+            if "ext" in row and row["ext"]["kind"] == "org.muzaiten.recovery-section-archive/1":
+                row["ext"]["value"]["snapshot"] = hole_new_snap
+            elif "ext" in row and row["ext"]["kind"] == "org.muzaiten.recovery-retired-section-row/1":
+                row["ext"]["value"]["sequence"] = 4
+                row["ext"]["value"]["snapshot"] = hole_new_snap
+            hole_rewritten.append(row)
+        hole_raw = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in hole_rewritten).encode()
+        hole_new_sha = run("encode-mlb", hole_seg, input_bytes=hole_raw).strip()
+        hole_old_sha = hole_cut["tip"]["sha256"]
+        hole_manifest = hole_ns / "current.cbor"
+        hole_manifest.write_bytes(hole_manifest.read_bytes().replace(
+            bytes.fromhex(hole_old_sha), bytes.fromhex(hole_new_sha)))
+        hole_cut["tip"]["sha256"] = hole_new_sha
+        hole_cut["segments"][-1]["sha256"] = hole_new_sha
+
+        hole_surv_orig = root / "surv-hole-orig"
+        shutil.copytree(gen_dir(hole_prof, hole_gen), hole_surv_orig)
+        remove_peer(hole_surv_orig, "history")
+        run("inspect", hole_surv_orig / "core.sqlite", hole_ckpt, *lineage_args(hole_cut),
+            status=2, contains="Non-contiguous playlist occurrence positions")
+        run_ctl("checkpoint", "survivor", hole_ckpt, *lineage_args(hole_cut),
+                hole_surv_orig / "core.sqlite", status=1, contains="Non-contiguous", env=no_profile_env())
+
+        hole_surv_same = root / "surv-hole-same"
+        shutil.copytree(hole_surv_orig, hole_surv_same)
+        con = sqlite3.connect(hole_surv_same / "core.sqlite")
+        try:
+            with con:
+                con.execute("UPDATE occurrence SET place=4 WHERE current=1")
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            con.close()
+        run("inspect", hole_surv_same / "core.sqlite", hole_ckpt, *lineage_args(hole_cut),
+            status=2, contains="Non-contiguous playlist occurrence positions")
+
+        # 11f. Pre-manifest legacy chain retiring a playlist with current 12 and
+        # then reactivating it with only current 77 reports at_cut at both cuts.
+        leg_prof = root / "surv-legacy-reactivate"
+        leg_gen = run("mint").strip()
+        run_json("init", leg_prof, leg_gen)
+        leg_env = selected_env(leg_prof, leg_gen)
+        leg_a = write_mlb("leg-a", 760, s_thin_sec, [s_full_rows[0]], shared=[s_rec])
+        leg_ret = write_mlb("leg-ret", 761, {
+            "kind": "playlist", "playlist": s_playlist, "revision": s_rev_31,
+            "base_revision": s_rev_31, "retired": True, "name": "Retired",
+        }, parents=[leg_a])
+        leg_react = write_mlb("leg-react", 762, dict(s_thin_sec, revision=s_rev_77, base_revision=s_rev_31),
+                              [s_occ77_row], parents=[leg_a, leg_ret])
+        assert imp_mlb(leg_env, leg_a, leg_ret)["playlists"] == 1
+        leg_ckpt = root / "surv-leg-ckpt"
+        leg_ckpt.mkdir(mode=0o700)
+        leg_cut1 = run_json("checkpoint", leg_prof, leg_gen, leg_ckpt, "advance")
+        leg_core1 = root / "surv-leg-core1"
+        shutil.copytree(gen_dir(leg_prof, leg_gen), leg_core1)
+        remove_peer(leg_core1, "history")
+
+        assert imp_mlb(leg_env, leg_a, leg_ret, leg_react)["playlists"] == 1
+        leg_cut2 = run_json("checkpoint", leg_prof, leg_gen, leg_ckpt, "advance")
+        leg_core2 = root / "surv-leg-core2"
+        shutil.copytree(gen_dir(leg_prof, leg_gen), leg_core2)
+        remove_peer(leg_core2, "history")
+
+        leg_ns = leg_ckpt / f"{leg_cut2['installation']}_{leg_cut2['core_origin']}_{leg_cut2['history_origin']}"
+        seg1_path = leg_ns / f"{leg_cut2['segments'][0]['generation']}.mlb"
+        seg2_path = leg_ns / f"{leg_cut2['segments'][1]['generation']}.mlb"
+        seg1_rows = [json.loads(line) for line in subprocess.run(
+            [str(codec), "dump", str(seg1_path), "--profile", "muzaiten"],
+            capture_output=True, text=True, check=True, timeout=60,
+        ).stdout.splitlines()]
+        seg2_rows = [json.loads(line) for line in subprocess.run(
+            [str(codec), "dump", str(seg2_path), "--base", str(seg1_path), "--profile", "muzaiten"],
+            capture_output=True, text=True, check=True, timeout=60,
+        ).stdout.splitlines()]
+
+        def strip_legacy_rows(rows):
+            out = []
+            for row in rows:
+                if "trailer" in row:
+                    continue
+                if "ext" in row:
+                    ext = row["ext"]
+                    if ext["kind"] == "org.muzaiten.recovery-section-archive/1":
+                        continue
+                    if ext["kind"] == "org.muzaiten.recovery-retired-section-row/1":
+                        ext = json.loads(json.dumps(ext))
+                        ext["value"].pop("snapshot", None)
+                        row = {"ext": ext}
+                out.append(row)
+            return out
+
+        seg1_stripped = strip_legacy_rows(seg1_rows)
+        seg1_new_sha = run("encode-mlb", seg1_path, input_bytes="".join(
+            json.dumps(r, separators=(",", ":")) + "\n" for r in seg1_stripped).encode()).strip()
+        seg2_stripped = strip_legacy_rows(seg2_rows)
+        seg2_stripped[0]["header"]["base"]["sha256"] = {"$bytes": seg1_new_sha}
+        seg2_new_sha = run("encode-mlb", seg2_path, input_bytes="".join(
+            json.dumps(r, separators=(",", ":")) + "\n" for r in seg2_stripped).encode()).strip()
+        leg_manifest = leg_ns / "current.cbor"
+        raw_leg_manifest = leg_manifest.read_bytes()
+        raw_leg_manifest = raw_leg_manifest.replace(
+            bytes.fromhex(leg_cut2["segments"][0]["sha256"]), bytes.fromhex(seg1_new_sha))
+        raw_leg_manifest = raw_leg_manifest.replace(
+            bytes.fromhex(leg_cut2["segments"][1]["sha256"]), bytes.fromhex(seg2_new_sha))
+        leg_manifest.write_bytes(raw_leg_manifest)
+        leg_cut1["tip"]["sha256"] = seg1_new_sha
+        leg_cut1["segments"][0]["sha256"] = seg1_new_sha
+        leg_cut2["segments"][0]["sha256"] = seg1_new_sha
+        leg_cut2["segments"][1]["sha256"] = seg2_new_sha
+        leg_cut2["tip"]["sha256"] = seg2_new_sha
+
+        rep_leg1 = run_json("inspect", leg_core1 / "core.sqlite", leg_ckpt, *lineage_args(leg_cut1), "--accept-prefix")
+        assert rep_leg1["relation"] == "at_cut" and rep_leg1["changes"] == [], rep_leg1
+        rep_leg2 = run_json("inspect", leg_core2 / "core.sqlite", leg_ckpt, *lineage_args(leg_cut2))
+        assert rep_leg2["relation"] == "at_cut" and rep_leg2["changes"] == [], rep_leg2
+        leg_restored_root = root / "surv-leg-restored"
+        leg_restored = run_json("restore", leg_ckpt, *lineage_args(leg_cut2), leg_restored_root, "restore-leg-1")
+        with sqlite3.connect(gen_dir(leg_restored_root, leg_restored["installation"]) / "core.sqlite") as rdb:
+            rows_occ = rdb.execute(
+                "SELECT i.public_id, o.current, o.place FROM occurrence o JOIN identity i ON i.rid=o.occurrence_rid"
+            ).fetchall()
+            assert rows_occ == [(s_occ_77, 1, 0)], rows_occ
+
+        # 11g. Retiring an unrelated playlist after a fresh cut does not make
+        # pre-cut portable extensions already protected as passages appear newly added.
+        s_playlist_2 = make_id("playlist", 702)
+        s_rev_81 = make_id("revision", 81)
+        s_occ_81 = make_id("occurrence", 81)
+        s_other_sec = {
+            "kind": "playlist",
+            "playlist": s_playlist_2,
+            "revision": s_rev_81,
+            "name": "Unrelated playlist",
+            "sources": [s_src_a],
+        }
+        s_other_occ = {"occurrence": {"id": s_occ_81, "recording": RECORDING_A, "status": "resolved",
+                                      "display": {"title": "Other 81"}, "source": {"source": 0, "row": "r-81"}}}
+
+        def write_mlb_for(tag: str, num: int, pl_id: str, section: dict, contents=(), parents=(), shared=()):
+            path = root / f"{tag}.mlb"
+            gen_id = make_id("generation", num)
+            head = {
+                "format": "mlb",
+                "version": 1,
+                "draft": 4,
+                "profile": "private",
+                "generation": gen_id,
+                "origin": ACTOR_ORIGIN,
+                "created_at": num * 100,
+                "coverage": {"current_state": "complete", "causal_history": "partial"},
+                "inventory": {"listeners": [], "histories": [], "playlists": [pl_id], "collections": []},
+            }
+            if parents:
+                head["base"] = {"generation": parents[-1][2], "sha256": {"$bytes": parents[-1][1]}}
+            rows = [{"header": head}, *shared, {"section": section}, *contents]
+            raw = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows).encode()
+            digest = run("encode-mlb", path, input_bytes=raw).strip()
+            return path, digest, gen_id
+
+        ue_prof = root / "surv-unrelated-edit"
+        ue_gen = run("mint").strip()
+        run_json("init", ue_prof, ue_gen)
+        ue_env = selected_env(ue_prof, ue_gen)
+        ue_other_a = write_mlb_for("ue-other-a", 770, s_playlist_2, s_other_sec, [s_other_occ], shared=[s_rec])
+        ue_other_ret = write_mlb_for("ue-other-ret", 771, s_playlist_2, {
+            "kind": "playlist", "playlist": s_playlist_2, "revision": s_rev_81,
+            "base_revision": s_rev_81, "retired": True, "name": "Unrelated retired",
+        }, parents=[ue_other_a])
+        assert imp_mlb(ue_env, pe_a)["playlists"] == 1
+        assert imp_mlb(ue_env, pe_a, pe_b)["playlists"] == 1
+        assert imp_mlb(ue_env, ue_other_a)["playlists"] == 1
+        ue_ckpt = root / "surv-ue-ckpt"
+        ue_ckpt.mkdir(mode=0o700)
+        ue_cut = run_json("checkpoint", ue_prof, ue_gen, ue_ckpt, "advance")
+
+        ue_at_cut = root / "surv-ue-at-cut"
+        shutil.copytree(gen_dir(ue_prof, ue_gen), ue_at_cut)
+        remove_peer(ue_at_cut, "history")
+        rep_ue_cut = run_json("inspect", ue_at_cut / "core.sqlite", ue_ckpt, *lineage_args(ue_cut))
+        assert rep_ue_cut["relation"] == "at_cut" and rep_ue_cut["changes"] == [], rep_ue_cut
+
+        assert imp_mlb(ue_env, ue_other_a, ue_other_ret)["playlists"] == 1
+        ue_after = root / "surv-ue-after"
+        shutil.copytree(gen_dir(ue_prof, ue_gen), ue_after)
+        remove_peer(ue_after, "history")
+        rep_ue_after = run_json("inspect", ue_after / "core.sqlite", ue_ckpt, *lineage_args(ue_cut))
+        assert rep_ue_after["relation"] == "ahead_of_cut", rep_ue_after
+        assert any(c["category"] == "section" and c["id"] == s_playlist_2 for c in rep_ue_after["changes"]), rep_ue_after["changes"]
+        ext_changes = [c for c in rep_ue_after["changes"] if c["category"] == "holding" and c["record_type"] == "ext"]
+        assert ext_changes == [], ext_changes
 
     print("Verified Core and History survivor inspection, CLI route, genre settings, bounded pending work, lock preservation, WAL/journal/witness recovery and refusal preservation")
 
