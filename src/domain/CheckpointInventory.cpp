@@ -4,6 +4,7 @@
 #include "domain/CorePlaylists.h"
 #include "domain/PairProtocol.h"
 
+#include "musicdata/ReaderRules.h"
 #include "musicdata/RecordMerge.h"
 #include "musicdata/RecordReferences.h"
 
@@ -118,6 +119,8 @@ CheckpointInventory::CheckpointInventory(std::uint64_t budget)
         CREATE TABLE inventory(grouping TEXT, id TEXT, PRIMARY KEY(grouping,id)) WITHOUT ROWID;
         CREATE TABLE place(id TEXT PRIMARY KEY) WITHOUT ROWID;
         CREATE TABLE section_target(id TEXT PRIMARY KEY) WITHOUT ROWID;
+        CREATE TABLE archived_target(id TEXT PRIMARY KEY) WITHOUT ROWID;
+        CREATE TABLE passage_section_target(id TEXT PRIMARY KEY) WITHOUT ROWID;
         CREATE TABLE extension_target(key TEXT,target TEXT,kind INTEGER,PRIMARY KEY(key,target)) WITHOUT ROWID;
         CREATE INDEX extension_target_reverse ON extension_target(target,key);
         CREATE TABLE listen_place(id TEXT PRIMARY KEY, place TEXT NOT NULL) WITHOUT ROWID;
@@ -172,7 +175,13 @@ void CheckpointInventory::collectPortable(const Database &core, std::string_view
         setMember(value, "carrier", stringValue(passages.text(1)));
         setMember(value, "scope", decodeRecord(passages.bytes(2)));
         setMember(value, "sequence", signedNumber(passages.integer(3)));
-        setMember(value, "body", decodeRecord(passages.bytes(4)));
+        auto passageBody = decodeRecord(passages.bytes(4));
+        for (const auto &target : items(member(passageBody, "about"))) {
+            const auto targetId = asText(target);
+            if (oneOf(prefix(targetId), "occurrence|version|revision|proposal|episode"))
+                write(db, "INSERT OR IGNORE INTO passage_section_target VALUES(?1)", targetId);
+        }
+        setMember(value, "body", std::move(passageBody));
         archivePortable("org.muzaiten.recovery-portable-passage/1", origin, std::move(value));
     }
 
@@ -287,6 +296,7 @@ void CheckpointInventory::collectSections(const Database &core, const Check &che
         while (places.next()) {
             const auto kind = places.integer(0) ? Occurrence : Former;
             if (retired) {
+                write(db, "INSERT OR IGNORE INTO archived_target VALUES(?1)", places.text(2));
                 archivePlace(id, kind, places.null(1) ? -1 : places.integer(1), places.bytes(3));
             } else {
                 write(db, "INSERT OR IGNORE INTO place VALUES(?1)", places.text(2));
@@ -301,6 +311,13 @@ void CheckpointInventory::collectSections(const Database &core, const Check &che
             if (kind < Version || kind > Binding)
                 fail(CoreErrorCode::Rejected, "Unrecognized checkpoint playlist control");
             if (retired) {
+                if (!revisions.null(3))
+                    write(db, "INSERT OR IGNORE INTO archived_target VALUES(?1)", revisions.text(3));
+                if (kind == Trace) {
+                    const auto body = decodeRecord(revisions.bytes(2));
+                    for (const auto &episode : items(member(body, "episodes")))
+                        write(db, "INSERT OR IGNORE INTO archived_target VALUES(?1)", textMember(episode, "id"));
+                }
                 archivePlace(id, kind, revisions.integer(0), revisions.bytes(2));
             } else {
                 auto body = decodeRecord(revisions.bytes(2));
@@ -588,6 +605,17 @@ void CheckpointInventory::pruneExtensions(const std::function<bool()> &cancelled
     check();
     ScanProgress progress(db, check);
     try {
+        // Refuse lossy publication if a retained portable extension passage targets
+        // a section record that is absent from live sections, replayed ancestors, and
+        // retired-section archives.
+        if (Query(db, R"(SELECT 1 FROM passage_section_target p
+                WHERE NOT EXISTS(SELECT 1 FROM place pl WHERE pl.id=p.id)
+                  AND NOT EXISTS(SELECT 1 FROM section_target st WHERE st.id=p.id)
+                  AND NOT EXISTS(SELECT 1 FROM archived_target at WHERE at.id=p.id)
+                LIMIT 1)").next()) {
+            fail(CoreErrorCode::RecoveryRequired,
+                "Cannot publish checkpoint losslessly. An extension targets a section record absent from the checkpoint");
+        }
         Transaction tx(db);
         db.exec(R"(WITH RECURSIVE missing(key) AS (
             SELECT e.key FROM extension_target e WHERE

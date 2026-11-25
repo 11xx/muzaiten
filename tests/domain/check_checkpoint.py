@@ -1218,6 +1218,445 @@ def retired_section_extensions(root):
     print("Verified retired playlist and queue section extensions across advance, rollover, standalone export, restore, re-backup, second restore, legacy ancestor recovery, single-command base+retirement import, conflicting retirement sources and negative controls")
 
 
+def retired_section_lineage_and_archive_integrity(root):
+    from copy import deepcopy
+    base_dir = root / "retired-lineage-integrity"
+    base_dir.mkdir(mode=0o700)
+
+    def make_id(kind, number):
+        return f"{kind}_{str(number).rjust(26, '0')}"
+
+    playlist_id = make_id("playlist", 30)
+    occ_old = make_id("occurrence", 9)
+    occ_former = make_id("occurrence", 11)
+    occ_active = make_id("occurrence", 12)
+    occ_other = make_id("occurrence", 77)
+    assert occ_old < occ_former < occ_active < occ_other
+    ver_1 = make_id("version", 30)
+    ver_2 = make_id("version", 31)
+    rev_09 = make_id("revision", 9)
+    rev_1 = make_id("revision", 30)
+    rev_2 = make_id("revision", 31)
+    rev_51 = make_id("revision", 51)
+    rev_77 = make_id("revision", 77)
+    rev_99 = make_id("revision", 99)
+    ep_1 = make_id("episode", 30)
+    ep_2 = make_id("episode", 31)
+    prop_1 = make_id("proposal", 30)
+    ext_occ_id = make_id("ext", 30)
+
+    src_a = {"locator": "https://example.invalid/source-a"}
+    src_b = {"locator": "https://example.invalid/source-b"}
+    src_c = {"locator": "https://example.invalid/source-c"}
+
+    playlist_exts = sorted(
+        [
+            {"ext": {"id": ext_occ_id, "kind": "org.example.lin-occ/1", "class": "personal",
+                     "about": [occ_active], "value": "occ-note"}},
+            {"ext": {"kind": "org.example.lin-chain/1", "class": "personal",
+                     "about": [ext_occ_id], "value": "chain-note"}},
+            {"ext": {"kind": "org.example.lin-ep/1", "class": "personal",
+                     "about": [ep_1], "value": "ep-note"}},
+            {"ext": {"kind": "org.example.lin-former/1", "class": "personal",
+                     "about": [occ_former], "value": "former-note"}},
+            {"ext": {"kind": "org.example.lin-prop/1", "class": "personal",
+                     "about": [prop_1], "value": "prop-note"}},
+            {"ext": {"kind": "org.example.lin-rev/1", "class": "personal",
+                     "about": [rev_1], "value": "rev-note"}},
+            {"ext": {"kind": "org.example.lin-ver/1", "class": "personal",
+                     "about": [ver_1], "value": "ver-note"}},
+        ],
+        key=lambda row: row["ext"]["kind"],
+    )
+    rec_row = {"recording": {"id": RECORDING, "title": "First Light"}}
+    shared_all = [rec_row, *playlist_exts]
+    shared_rec = [rec_row]
+
+    active_section = {
+        "kind": "playlist",
+        "playlist": playlist_id,
+        "revision": rev_2,
+        "name": "Lineage playlist",
+        "history": "full",
+        "sources": [src_a],
+    }
+    full_controls = [
+        {"occurrence": {"id": occ_active, "recording": RECORDING, "status": "resolved",
+                        "display": {"title": "First Light"}, "source": {"source": 0, "row": "r-1"}}},
+        {"former": {"id": occ_former, "recording": RECORDING, "status": "resolved",
+                    "display": {"title": "Removed"}, "source": {"source": 0, "row": "r-2"}}},
+        {"version": {"id": ver_1, "sources": [0], "observed": [0, 1]}},
+        {"version": {"id": ver_2, "sources": [0], "after_revision": 0, "observed": [0]}},
+        {"revision": {"id": rev_1, "cause": "first-source-version", "order": [0, 1], "version": 0}},
+        {"revision": {"id": rev_2, "cause": "remove", "order": [[0, 1]], "occurrence": 1}},
+        {"trace": {"occurrence": 0, "episodes": [{"id": ep_1, "version": 0}]}},
+        {"trace": {"occurrence": 1, "episodes": [{"id": ep_2, "version": 0, "closed": 1}]}},
+        {"baseline": {"order": [0, 1]}},
+        {"proposal": {"id": prop_1, "version": 1, "base": 0,
+                      "changes": [{"kind": "absence", "occurrence": 1}]}},
+    ]
+
+    def make_mlb(tag, num, section, contents=(), parents=(), shared=()):
+        path = base_dir / f"{tag}.mlb"
+        gen = make_id("generation", num)
+        head = {
+            "format": "mlb",
+            "version": 1,
+            "draft": 4,
+            "profile": "private",
+            "generation": gen,
+            "origin": "origin_00000000000000000000000001",
+            "created_at": num * 100,
+            "coverage": {"current_state": "complete", "causal_history": "partial"},
+            "inventory": {"listeners": [], "histories": [], "playlists": [playlist_id], "collections": []},
+        }
+        if parents:
+            head["base"] = {"generation": parents[-1][2], "sha256": {"$bytes": parents[-1][1]}}
+        rows = [{"header": head}, *shared, {"section": section}, *contents]
+        raw = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows).encode()
+        digest = run(caller, path, "unused", "encode-mlb", input_bytes=raw).strip()
+        base_args = [arg for p, _, _ in parents for arg in ("--base", p)]
+        run(codec, path, *base_args, "--profile", "muzaiten")
+        return path, digest, gen
+
+    def retired_sec(base=rev_2, rev=rev_2, **extra):
+        return dict(kind="playlist", playlist=playlist_id, revision=rev, base_revision=base,
+                    retired=True, name="Retired", **extra)
+
+    def new_app(label):
+        ckpt = base_dir / f"{label}-ckpt"
+        ckpt.mkdir(mode=0o700)
+        return Installation(base_dir / f"{label}-profile", ckpt)
+
+    def core_path(app):
+        return app.profile / "data" / "generations" / app.generation / "core.sqlite"
+
+    def imp(app, *chain, status=0):
+        bases = [arg for path, _, _ in chain[:-1] for arg in ("--base", path)]
+        return json.loads(run(ctl, "--json", "import", chain[-1][0], *bases, env=app.env, status=status))
+
+    def read_state(db_path):
+        with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)) as db:
+            rid = db.execute("SELECT rid FROM identity WHERE public_id=?", (playlist_id,)).fetchone()[0]
+            ret, raw_hdr = db.execute("SELECT retired, header FROM playlist WHERE playlist_rid=?", (rid,)).fetchone()
+            places = [
+                (oid, cur, place, decode_cbor(body))
+                for oid, cur, place, body in db.execute(
+                    "SELECT i.public_id, o.current, o.place, o.body FROM occurrence o "
+                    "JOIN identity i ON i.rid=o.occurrence_rid WHERE o.playlist_rid=? "
+                    "ORDER BY o.current DESC, o.place, i.public_id",
+                    (rid,),
+                )
+            ]
+            history = [
+                (kind, rec_id, decode_cbor(body))
+                for kind, rec_id, body in db.execute(
+                    "SELECT kind, record_id, body FROM playlist_history WHERE playlist_rid=? ORDER BY seq",
+                    (rid,),
+                )
+            ]
+            ext_targets = {
+                target
+                for (target,) in db.execute(
+                    "SELECT ti.public_id FROM ext_about a JOIN identity ti ON ti.rid=a.target_rid"
+                )
+            }
+            return bool(ret), decode_cbor(raw_hdr), places, history, ext_targets
+
+    def restore_twice(app, label, summary=None):
+        first_ckpt = summary if summary is not None else app.write()
+        dest_1 = base_dir / f"{label}-restored-1"
+        res_1 = restore_pair(app, first_ckpt, dest_1, f"op-{label}-1")
+        gen_1 = res_1["installed"]["installation"]
+        folder_1 = base_dir / f"{label}-rebackup"
+        folder_1.mkdir(mode=0o700)
+        re_env = dict(os.environ, MUZAITEN_STATE_ROOT=str(dest_1), MUZAITEN_STORE_GENERATION=gen_1)
+        re_ckpt = json.loads(run(ctl, "checkpoint", "advance", folder_1, env=re_env))
+        dest_2 = base_dir / f"{label}-restored-2"
+        re_tip = point(re_ckpt)
+        res_2 = json.loads(run(
+            ctl, "checkpoint", "restore", folder_1, *lineage(re_ckpt),
+            re_tip["generation"], re_tip["sha256"], dest_2, f"op-{label}-2", "--own-library", env=re_env,
+        ))
+        gen_2 = res_2["installed"]["installation"]
+        return [
+            read_state(dest_1 / "data" / "generations" / gen_1 / "core.sqlite"),
+            read_state(dest_2 / "data" / "generations" / gen_2 / "core.sqlite"),
+        ]
+
+    def assert_resolved_full_controls(state, label, *, expected_places, expected_sources,
+                                      expected_occ_sources, expected_ver_source=src_a, expected_rev=rev_2):
+        ret, header, places, history, _ = state
+        assert ret is True and header["revision"] == expected_rev, (label, ret, header)
+        ids = [oid for oid, _, _, _ in places]
+        assert ids == expected_places, (label, ids, expected_places)
+        sources = header.get("sources", [])
+        assert sources == expected_sources, (label, sources, expected_sources)
+        by_id = {oid: body for oid, _, _, body in places}
+        for oid, expected_src in expected_occ_sources.items():
+            assert sources[by_id[oid]["source"]["source"]] == expected_src, (label, oid, by_id[oid], sources)
+        assert len(history) == 8, (label, len(history))
+        ver1_body = history[0][2]
+        ver2_body = history[1][2]
+        rev1_body = history[2][2]
+        rev2_body = history[3][2]
+        traces = [body for kind, _, body in history if kind == "trace"]
+        baseline_body = history[6][2]
+        prop_body = history[7][2]
+        assert [sources[i] for i in ver1_body["sources"]] == [expected_ver_source], (label, ver1_body, sources)
+        assert [sources[i] for i in ver2_body["sources"]] == [expected_ver_source], (label, ver2_body, sources)
+        assert [ids[i] for i in ver1_body["observed"]] == [occ_active, occ_former], (label, ver1_body, ids)
+        assert [ids[i] for i in ver2_body["observed"]] == [occ_active], (label, ver2_body, ids)
+        assert [ids[i] for i in rev1_body["order"]] == [occ_active, occ_former], (label, rev1_body, ids)
+        assert ids[rev2_body["occurrence"]] == occ_former, (label, rev2_body, ids)
+        assert {t["episodes"][0]["id"]: ids[t["occurrence"]] for t in traces} == {
+            ep_1: occ_active, ep_2: occ_former
+        }, (label, traces, ids)
+        assert [ids[i] for i in baseline_body["order"]] == [occ_active, occ_former], (label, baseline_body, ids)
+        assert ids[prop_body["changes"][0]["occurrence"]] == occ_former, (label, prop_body, ids)
+
+    # 1. Staged retirement with a retained earlier occurrence remaps history
+    # controls against the final canonical occurrence order and preserves the
+    # retained occurrence's source entry across both restores.
+    old_sec = {k: v for k, v in active_section.items() if k != "history"}
+    old_sec.update(revision=rev_09, sources=[src_b])
+    old_occ = deepcopy(full_controls[0])
+    old_occ["occurrence"]["id"] = occ_old
+    seg_first = make_mlb("f1-first", 10, old_sec, [old_occ], shared=shared_rec)
+    seg_second = make_mlb("f1-second", 11, dict(active_section, base_revision=rev_09),
+                          full_controls, parents=[seg_first], shared=shared_all)
+    seg_last = make_mlb("f1-last", 12, retired_sec(), parents=[seg_first, seg_second])
+
+    staged_app = new_app("f1-staged")
+    assert imp(staged_app, seg_first)["playlists"] == 1
+    staged_tip = imp(staged_app, seg_first, seg_second, seg_last)
+    assert staged_tip["playlists"] == 1 and staged_tip["proposals"] == 0, staged_tip
+    for tag, st in [("live", read_state(core_path(staged_app))),
+                    *zip(("r1", "r2"), restore_twice(staged_app, "f1-staged"))]:
+        assert_resolved_full_controls(
+            st, f"f1-staged-{tag}",
+            expected_places=[occ_active, occ_old, occ_former],
+            expected_sources=[src_a, src_b],
+            expected_occ_sources={occ_active: src_a, occ_old: src_b, occ_former: src_a},
+        )
+    assert imp(staged_app, seg_first, seg_second, seg_last)["replayed"] is True
+
+    # 2. Equal-revision retirement after an intervening reactivation applies
+    # the intervening active section and source-table extension identically
+    # across single, staged, and per-segment imports, and repeated retirement
+    # with a prefix source extension also applies cleanly.
+    thin_same_rev = {k: v for k, v in active_section.items() if k != "history"}
+    thin_root = make_mlb("f2-thin-root", 20, thin_same_rev, full_controls[:1], shared=shared_rec)
+    ret_1 = make_mlb("f2-ret-1", 21, retired_sec(), parents=[thin_root])
+    revive = make_mlb("f2-revive", 22, dict(active_section, base_revision=rev_2),
+                      full_controls, parents=[thin_root, ret_1], shared=shared_all)
+    ret_2 = make_mlb("f2-ret-2", 23, retired_sec(sources=[src_a, src_b]),
+                     parents=[thin_root, ret_1, revive])
+    for route in ("single", "staged", "each"):
+        r_app = new_app(f"f2-{route}")
+        if route != "single":
+            assert imp(r_app, thin_root, ret_1)["playlists"] == 1
+        if route == "each":
+            assert imp(r_app, thin_root, ret_1, revive)["playlists"] == 1
+        out = imp(r_app, thin_root, ret_1, revive, ret_2)
+        assert out["playlists"] == 1 and out["proposals"] == 0, (route, out)
+        for tag, st in [("live", read_state(core_path(r_app))),
+                        *zip(("r1", "r2"), restore_twice(r_app, f"f2-{route}"))]:
+            assert_resolved_full_controls(
+                st, f"f2-{route}-{tag}",
+                expected_places=[occ_active, occ_former],
+                expected_sources=[src_a, src_b],
+                expected_occ_sources={occ_active: src_a, occ_former: src_a},
+            )
+
+    seg_last_ext = make_mlb("f2-again-ret", 24, retired_sec(sources=[src_a, src_b]),
+                            parents=[seg_first, seg_second, seg_last])
+    again_app = new_app("f2-again-step")
+    assert imp(again_app, seg_first, seg_second, seg_last)["playlists"] == 1
+    again_out = imp(again_app, seg_first, seg_second, seg_last, seg_last_ext)
+    assert again_out["playlists"] == 1 and again_out["proposals"] == 0, again_out
+    for tag, st in [("live", read_state(core_path(again_app))),
+                    *zip(("r1", "r2"), restore_twice(again_app, "f2-again-step"))]:
+        assert_resolved_full_controls(
+            st, f"f2-again-{tag}",
+            expected_places=[occ_active, occ_former],
+            expected_sources=[src_a, src_b],
+            expected_occ_sources={occ_active: src_a, occ_former: src_a},
+        )
+
+    # 3. A historyless active ancestor between an earlier full-history section
+    # with targeted extensions and retirement retains the referenced history
+    # bodies and former occurrence across both restores, including when source
+    # tables differ, while refusing lossy active-only publication without prior
+    # ancestor coverage.
+    full_root = make_mlb("f3-full-root", 30, dict(active_section, sources=[src_b]),
+                         full_controls, shared=shared_all)
+    thin_next_sec = {k: v for k, v in active_section.items() if k != "history"}
+    thin_next_sec.update(revision=rev_51, base_revision=rev_2, sources=[src_a])
+    thin_next = make_mlb("f3-thin-next", 31, thin_next_sec, full_controls[:1], parents=[full_root])
+    thin_final = make_mlb("f3-thin-final", 32, retired_sec(base=rev_51, rev=rev_51),
+                          parents=[full_root, thin_next])
+
+    for mode in ("single", "staged"):
+        h_app = new_app(f"f3-{mode}")
+        if mode == "staged":
+            assert imp(h_app, full_root)["playlists"] == 1
+            assert imp(h_app, full_root, thin_next)["playlists"] == 1
+            # Publishing a fresh root while active and historyless would drop
+            # ver_1/former targets referenced by surviving extension passages.
+            h_app.write(status=1, contains="Cannot publish checkpoint losslessly")
+        out = imp(h_app, full_root, thin_next, thin_final)
+        assert out["playlists"] == 1 and out["proposals"] == 0, (mode, out)
+        for tag, st in [("live", read_state(core_path(h_app))),
+                        *zip(("r1", "r2"), restore_twice(h_app, f"f3-{mode}"))]:
+            assert_resolved_full_controls(
+                st, f"f3-{mode}-{tag}",
+                expected_places=[occ_active, occ_former],
+                expected_sources=[src_a, src_b],
+                expected_occ_sources={occ_active: src_a, occ_former: src_b},
+                expected_ver_source=src_b,
+                expected_rev=rev_51,
+            )
+            assert {occ_active, occ_former, ver_1, rev_1, prop_1, ep_1, ext_occ_id} <= st[4], (mode, tag, st[4])
+
+    # 4. Complete legacy archive whose retired header overwrote concrete sources
+    # with source-b repairs its source table from the verified active ancestor
+    # on own-library restore and preserves source-a through re-backup and restore.
+    base_full = make_mlb("f4-full", 40, active_section, full_controls, shared=shared_all)
+    base_retire = make_mlb("f4-retire", 41, retired_sec(), parents=[base_full])
+    legacy_src_app = new_app("f4-legacy-src")
+    assert imp(legacy_src_app, base_full)["playlists"] == 1
+    assert legacy_src_app.write()["published"]
+    assert imp(legacy_src_app, base_full, base_retire)["playlists"] == 1
+    with closing(sqlite3.connect(core_path(legacy_src_app))) as db:
+        with db:
+            rid = db.execute("SELECT rid FROM identity WHERE public_id=?", (playlist_id,)).fetchone()[0]
+            raw_hdr = db.execute("SELECT header FROM playlist WHERE playlist_rid=?", (rid,)).fetchone()[0]
+            assert b"source-a" in raw_hdr
+            db.execute("UPDATE playlist SET header=? WHERE playlist_rid=?",
+                       (raw_hdr.replace(b"source-a", b"source-b"), rid))
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    seg2 = legacy_src_app.write()
+    assert seg2["published"] and len(seg2["segments"]) == 2
+    for tag, st in zip(("r1", "r2"), restore_twice(legacy_src_app, "f4-legacy-src", summary=seg2)):
+        assert_resolved_full_controls(
+            st, f"f4-{tag}",
+            expected_places=[occ_active, occ_former],
+            expected_sources=[src_a],
+            expected_occ_sources={occ_active: src_a, occ_former: src_a},
+        )
+
+    # 5. Replaying an identical MLB import repairs a previously recorded rowless
+    # retired store while preserving receipt idempotence once healthy.
+    standalone_ret = make_mlb("f6-standalone-ret", 60, retired_sec())
+    hdr_donor = new_app("f5-hdr-donor")
+    assert imp(hdr_donor, standalone_ret)["playlists"] == 1
+    with closing(sqlite3.connect(f"{core_path(hdr_donor).as_uri()}?mode=ro", uri=True)) as db:
+        rowless_hdr_bytes = db.execute(
+            "SELECT p.header FROM playlist p JOIN identity i ON i.rid=p.playlist_rid WHERE i.public_id=?",
+            (playlist_id,),
+        ).fetchone()[0]
+    replay_app = new_app("f5-rowless-replay")
+    first_imp = imp(replay_app, base_full, base_retire)
+    assert first_imp["playlists"] == 1 and not first_imp["replayed"], first_imp
+    with closing(sqlite3.connect(core_path(replay_app))) as db:
+        with db:
+            rid = db.execute("SELECT rid FROM identity WHERE public_id=?", (playlist_id,)).fetchone()[0]
+            db.execute("DELETE FROM occurrence WHERE playlist_rid=?", (rid,))
+            db.execute("DELETE FROM playlist_history WHERE playlist_rid=?", (rid,))
+            db.execute("UPDATE playlist SET header=? WHERE playlist_rid=?", (rowless_hdr_bytes, rid))
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    # Unrepaired rowless store with surviving extension targets refuses lossy backup.
+    replay_app.write(status=1, contains="Cannot publish checkpoint losslessly")
+    repaired = imp(replay_app, base_full, base_retire)
+    assert repaired["playlists"] == 1 and repaired["proposals"] == 0 and repaired["replayed"] is False, repaired
+    assert repaired["core_frontier"] > first_imp["core_frontier"], (repaired, first_imp)
+    repeat_healthy = imp(replay_app, base_full, base_retire)
+    assert repeat_healthy["replayed"] is True and repeat_healthy["core_frontier"] == repaired["core_frontier"], repeat_healthy
+    for tag, st in [("live", read_state(core_path(replay_app))),
+                    *zip(("r1", "r2"), restore_twice(replay_app, "f5-rowless-replay"))]:
+        assert_resolved_full_controls(
+            st, f"f5-{tag}",
+            expected_places=[occ_active, occ_former],
+            expected_sources=[src_a],
+            expected_occ_sources={occ_active: src_a, occ_former: src_a},
+        )
+
+    # 6. Unlinked chains and broken base_revision preconditions never borrow
+    # ancestor rows into an unrelated retirement or install a stale tip.
+    other_occ = deepcopy(full_controls[0])
+    other_occ["occurrence"]["id"] = occ_other
+    other_active = make_mlb(
+        "f6-other-active", 61,
+        dict(kind="playlist", playlist=playlist_id, revision=rev_77, name="Other", sources=[src_c]),
+        [other_occ], shared=shared_rec,
+    )
+    for label, base_rev in (("stale-base", rev_2), ("matched-base", rev_77)):
+        other_tip = make_mlb(f"f6-other-tip-{label}", 62 if base_rev == rev_2 else 63,
+                             retired_sec(base=base_rev), parents=[other_active])
+        p_app = new_app(f"f6-{label}")
+        assert imp(p_app, standalone_ret)["playlists"] == 1
+        res = imp(p_app, other_active, other_tip)
+        assert res["playlists"] == 0 and res["proposals"] == 1, (label, res)
+        ret, header, places, history, _ = read_state(core_path(p_app))
+        assert ret is True and header["revision"] == rev_2 and places == [] and history == [], (label, places, history)
+
+    stale_tip = make_mlb("f6-stale-tip", 64, retired_sec(base=rev_99), parents=[seg_first, seg_second])
+    for route, prior in (("fresh", ()), ("held-root", (seg_first,)), ("held-full", (seg_first, seg_second))):
+        s_app = new_app(f"f6-stale-{route}")
+        if prior:
+            assert imp(s_app, *prior)["playlists"] == 1
+        out = imp(s_app, seg_first, seg_second, stale_tip)
+        assert out["proposals"] == 1, (route, out)
+        ret, header, places, history, _ = read_state(core_path(s_app))
+        assert ret is False, (route, ret, header)
+        if route == "held-root":
+            assert out["playlists"] == 0 and header["revision"] == rev_09 and [p[0] for p in places] == [occ_old]
+        else:
+            assert out["playlists"] == (1 if route == "fresh" else 0)
+            assert header["revision"] == rev_2 and [p[0] for p in places] == [occ_active, occ_former] and len(history) == 8
+
+    # 7. Partially archived occurrence sets with out-of-bounds control indices
+    # recover missing places from a verified active ancestor when available,
+    # and refuse restore before installation when no ancestor can supply them.
+    part_app = new_app("f7-partial-recover")
+    assert imp(part_app, base_full)["playlists"] == 1
+    assert part_app.write()["published"]
+    assert imp(part_app, base_full, base_retire)["playlists"] == 1
+    with closing(sqlite3.connect(core_path(part_app))) as db:
+        with db:
+            db.execute("DELETE FROM occurrence WHERE occurrence_rid=(SELECT rid FROM identity WHERE public_id=?)",
+                       (occ_former,))
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    part_seg2 = part_app.write()
+    assert part_seg2["published"] and len(part_seg2["segments"]) == 2
+    for tag, st in zip(("r1", "r2"), restore_twice(part_app, "f7-partial-recover", summary=part_seg2)):
+        assert_resolved_full_controls(
+            st, f"f7-recover-{tag}",
+            expected_places=[occ_active, occ_former],
+            expected_sources=[src_a],
+            expected_occ_sources={occ_active: src_a, occ_former: src_a},
+        )
+
+    no_ext_full = make_mlb("f7-noext-full", 70, active_section, full_controls, shared=shared_rec)
+    no_ext_ret = make_mlb("f7-noext-ret", 71, retired_sec(), parents=[no_ext_full])
+    corrupt_app = new_app("f7-partial-refuse")
+    assert imp(corrupt_app, no_ext_full, no_ext_ret)["playlists"] == 1
+    with closing(sqlite3.connect(core_path(corrupt_app))) as db:
+        with db:
+            db.execute("DELETE FROM occurrence WHERE occurrence_rid=(SELECT rid FROM identity WHERE public_id=?)",
+                       (occ_former,))
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    corrupt_root = corrupt_app.write()
+    assert corrupt_root["published"] and len(corrupt_root["segments"]) == 1
+    refused_dest = base_dir / "f7-refused-restore"
+    restore_pair(corrupt_app, corrupt_root, refused_dest, "op-f7-refuse", status=1,
+                 contains="out of range")
+    assert not (refused_dest / "data" / "generations").exists(), "Refused restore must not install a generation"
+
+    print("Verified staged retirement remapping, equal-revision reactivation, historyless ancestor context retention, legacy source repair, rowless replay repair, base_revision lineage checks, and partial archive coordinate validation")
+
+
 with TemporaryDirectory(prefix="checkpoint-") as temporary:
     root = Path(temporary)
     fixture(root)
@@ -1226,6 +1665,7 @@ with TemporaryDirectory(prefix="checkpoint-") as temporary:
         disclosed_listen_places(root)
         uncompactable(root)
         retired_section_extensions(root)
+        retired_section_lineage_and_archive_integrity(root)
         interrupted_first_root(root)
         concurrent_publishers(root)
         used_activation_and_reconciliation(root)

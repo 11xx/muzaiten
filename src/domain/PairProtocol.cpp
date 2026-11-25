@@ -783,7 +783,17 @@ PortableImportOutcome PairProtocol::importPortable(CoreStore &core, const Histor
     const auto &db = sql(core);
     if (const auto receipt = choice ? std::nullopt : portableReceipt(db, stage)) {
         recover(core, history, stop);
-        return *receipt;
+        if (!portableReceiptNeedsRepair(db, stage, stop))
+            return *receipt;
+        Transaction tx(db);
+        CatalogueCommit catalogue{};
+        catalogue.frontier = readInstallation(db).frontier;
+        const auto repaired = repairPortableReceipt(db, stage, *receipt, catalogue, stop);
+        recordStamp(db);
+        checkCancelled(stop);
+        core.commitSources(tx, catalogue, stop);
+        recover(core, history, stop);
+        return repaired;
     }
 
     checkCancelled(stop);
