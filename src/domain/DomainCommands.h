@@ -99,6 +99,7 @@ struct FileTagCapture {
 struct RatingPublicationRead {
     ScanReadWitness witness;
     FileTagCapture tags;
+    std::shared_ptr<const binding::FileContentProof> content = {};
 };
 
 struct CompleteFileCapture {

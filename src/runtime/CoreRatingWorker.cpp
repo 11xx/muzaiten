@@ -1,5 +1,7 @@
 #include "runtime/CoreRatingWorker.h"
 
+#include "core/ScanReadWitness.h"
+#include "domain/binding/FileContentProof.h"
 #include "musicdata/TypeId.h"
 #include "scanner/TagReader.h"
 
@@ -55,24 +57,43 @@ Prepared prepareFile(const CorePath &path, const std::filesystem::path &director
 
 struct Settled {
     RatingFilePublication::State state;
-    std::shared_ptr<const RatingPublicationRead> read;
+    bool untouched = false;
+    std::string preservedOriginal = {};
+    std::shared_ptr<const RatingPublicationRead> read = {};
 };
 
-Settled verifyFile(const RatingFilePublication &publication)
+Settled verifyFile(const CorePath &corePath, std::int64_t intent, const RatingFilePublication &publication)
 {
     std::optional<ScanReadWitness> verified;
-    const auto state = publication.settle(&verified);
-    if (state != RatingFilePublication::State::Published) return {state, {}};
+    bool untouched = false;
+    std::string preservedOriginal;
+    const auto state = publication.settle(&verified, &untouched, &preservedOriginal);
+    if (state != RatingFilePublication::State::Published)
+        return {state, untouched, std::move(preservedOriginal), {}};
     Track track;
     MetadataBlob::FullMetadata metadata;
     const auto &expected = publication.preparedFile();
     const auto actual = TagReader().readObserved(publication.path(), expected.signature, track, metadata);
     if (!actual || actual != verified || muzaiten::observeFileRating(metadata).fields != publication.expectedFields())
-        return {RatingFilePublication::State::Conflict, {}};
+        return {RatingFilePublication::State::Conflict, false, publication.originalBackupPath(), {}};
     const auto encoded = MetadataBlob::encode(metadata);
     track.fullMetadataBlob = encoded.data;
     track.fullMetadataRawSize = encoded.rawSize;
-    return {state, std::make_shared<RatingPublicationRead>(RatingPublicationRead{*actual, FileTagCapture(track)})};
+    std::shared_ptr<const binding::FileContentProof> content;
+    if (auto reader = CoreStore::open(corePath)) {
+        if (auto placement = reader->ratingIntentPlacement(intent); placement && *placement) {
+            const auto &[rootPath, relativePath] = **placement;
+            const auto expectedPath = rootPath + (rootPath == "/" ? "" : "/") + relativePath;
+            if (expectedPath == publication.path()) {
+                content = binding::FileContentProof::readVerified(rootPath, relativePath, *actual, track,
+                    publication.outputDigest().toHex().toStdString());
+                if (!content && scanPathWitness(publication.path()) != *actual)
+                    return {RatingFilePublication::State::Conflict, false, publication.originalBackupPath(), {}};
+            }
+        }
+    }
+    return {state, false, {}, std::make_shared<RatingPublicationRead>(
+        RatingPublicationRead{*actual, FileTagCapture(track), std::move(content)})};
 }
 
 struct NextWork {
@@ -221,27 +242,32 @@ void CoreRatingWorker::publish(Claim claim, std::shared_ptr<Publication> proof)
 void CoreRatingWorker::verify(std::int64_t intent, std::string attempt, std::shared_ptr<Publication> proof,
     Publication::State operation)
 {
-    onFileLane([proof] { return verifyFile(*proof); }, [this, intent, attempt, proof, operation](Settled result) {
-        const auto verdict = result.state;
-        using Result = Publication::State;
-        State state = State::ExternalConflict;
-        if (verdict == Result::Matching) state = State::Matching;
-        if (verdict == Result::Published) state = State::Published;
-        if (verdict == Result::Unchanged) {
-            if (recovering) state = State::Pending;
-            else if (operation == Result::Blocked) state = State::Blocked;
-            else if (operation == Result::Retry) state = State::Failed;
-            else state = State::Stale;
-        }
-        complete(intent, attempt, state, proof, verdict, std::move(result.read));
-    });
+    onFileLane([path = owner.ratingCorePath(), intent, proof] { return verifyFile(path, intent, *proof); },
+        [this, intent, attempt, proof, operation](Settled result) {
+            const auto verdict = result.state;
+            using Result = Publication::State;
+            State state = State::ExternalConflict;
+            if (verdict == Result::Matching) state = State::Matching;
+            if (verdict == Result::Published) state = State::Published;
+            if (verdict == Result::Unchanged) {
+                if (recovering) state = State::Pending;
+                else if (operation == Result::Blocked) state = State::Blocked;
+                else if (operation == Result::Retry) state = State::Failed;
+                else state = State::Stale;
+            }
+            if (!result.preservedOriginal.empty()) {
+                emit notice(QStringLiteral("File changed during rating publication; preserved copy kept at %1")
+                    .arg(QFile::decodeName(QByteArray::fromStdString(result.preservedOriginal))), 10000);
+            }
+            complete(intent, attempt, state, proof, verdict, result.untouched, std::move(result.read));
+        });
 }
 
 void CoreRatingWorker::complete(std::int64_t intent, std::string attempt, State state, std::shared_ptr<Publication> proof,
-    Publication::State verified, std::shared_ptr<const RatingPublicationRead> published)
+    Publication::State verified, bool untouched, std::shared_ptr<const RatingPublicationRead> published)
 {
     const auto sent = owner.settleRatingPublication(this, intent, attempt, state, bool(proof), std::move(published),
-        [this, intent, attempt, proof, verified, state](CoreResult<void> saved) {
+        [this, intent, attempt, proof, verified, untouched, state](CoreResult<void> saved) {
             if (!saved) {
                 if (saved.error().code == CoreErrorCode::StaleRevision && !proof) return next();
                 return failed(saved.error());
@@ -254,12 +280,12 @@ void CoreRatingWorker::complete(std::int64_t intent, std::string attempt, State 
                 cursor = intent - 1;
                 return next();
             }
-            if (!proof || verified != Publication::State::Unchanged) return next();
+            if (!proof || (!untouched && verified != Publication::State::Unchanged)) return next();
             onFileLane([proof, verified] {
                 proof->cleanup(verified);
                 return true;
             }, [this](bool) { next(); });
-        });
+        }, !untouched);
     if (!sent) failed(sent.error());
 }
 

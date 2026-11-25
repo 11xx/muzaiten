@@ -131,32 +131,83 @@ std::string_view databasePath(const Database &db)
     return sqlite3_db_filename(db.get(), "main");
 }
 
-// Restored placement can have a new scanner-owned recording and edition.
-// The qualified restore links are the older selected identity for those
-// bytes. Unrelated accepted or contested links still prevent a write.
+// Restored and moved placements can retain an older selected identity beside a
+// fresh scanner-owned recording and edition. Resolve the single inherited
+// recording group across qualified restored-binding/1 and local-move/1 links.
+// Unrelated accepted or contested links still prevent a write.
 std::optional<std::string> restoredRecording(const Database &db, CoreView &view, RowId file, const FileContext &capture)
 {
     if (!capture.captured() || !capture.native()) return {};
     const auto installation = readInstallation(db);
     const auto witness = capture.witness();
-    Query rows(db, R"(SELECT previous.recording FROM ops_binding_source source
-        JOIN ops_binding_restore previous ON previous.file_rid=source.former_rid AND previous.target=source.target
+    Query rows(db, R"(SELECT source.rule,source.target,previous.recording,
+            (source.capture_evidence=?2 AND source.digest=?3)
+        FROM ops_binding_source source
+        LEFT JOIN ops_binding_restore previous ON source.rule=?4
+            AND previous.file_rid=source.former_rid AND previous.target=source.target
+            AND previous.status='qualified'
         JOIN link_key k ON k.from_rid=source.file_rid AND k.relation='file-of' AND k.to_term=source.target
-        WHERE source.file_rid=?1 AND source.rule=?7 AND previous.status='qualified'
-            AND k.state=3 AND ((source.capture_evidence=?2 AND source.digest=?3) OR EXISTS (
-                SELECT 1 FROM ops_rating_intent i JOIN ops_rating_act a ON a.edit=i.edit
-                JOIN ops_rating_publication p ON p.intent=i.intent
-                WHERE i.file_rid=source.file_rid AND i.disposition=12 AND p.settled=1
-                  AND i.delivered_native=?4 AND a.recording=previous.recording AND a.generation=?5 AND a.installation=?6))
-        ORDER BY previous.recording)", file, capture.evidence(), capture.content(), ByteView(witness),
-        installation.localGeneration, databasePath(db), binding::restoredBindingRule);
-    std::optional<std::string> restored;
+        WHERE source.file_rid=?1 AND source.rule IN (?4,?5) AND k.state=3
+        ORDER BY source.target)", file, capture.evidence(), capture.content(),
+        binding::restoredBindingRule, binding::localMoveRule);
+    const auto delivered = [&](std::string_view recording) {
+        Query acts(db, R"(SELECT a.recording FROM ops_rating_intent i JOIN ops_rating_act a ON a.edit=i.edit
+            JOIN ops_rating_publication p ON p.intent=i.intent
+            WHERE i.file_rid=?1 AND i.disposition=12 AND p.settled=1
+              AND i.delivered_native=?2 AND a.generation=?3 AND a.installation=?4)",
+            file, ByteView(witness), installation.localGeneration, databasePath(db));
+        const auto &group = view.sourceGroup(recording);
+        while (acts.next()) {
+            view.budget.step();
+            if (view.sourceGroup(acts.text(0)).canonical == group.canonical) return true;
+        }
+        return false;
+    };
+    std::optional<std::string> inherited;
+    const auto accept = [&](std::string_view recording) {
+        if (!inherited) {
+            inherited.emplace(recording);
+            return true;
+        }
+        return view.sourceGroup(*inherited).canonical == view.sourceGroup(recording).canonical;
+    };
     while (rows.next()) {
         view.budget.step();
-        if (!restored) restored.emplace(rows.text(0));
-        else if (view.sourceGroup(*restored).canonical != view.sourceGroup(rows.text(0)).canonical) return {};
+        const auto rule = rows.text(0);
+        const auto target = rows.text(1);
+        const bool currentProof = rows.integer(3) != 0;
+        if (rule == binding::restoredBindingRule) {
+            if (rows.null(2)) continue;
+            const auto recording = rows.text(2);
+            if (!currentProof && !delivered(recording)) continue;
+            if (!accept(recording)) return {};
+            continue;
+        }
+        if (prefix(target) == "recording") {
+            if (!currentProof && !delivered(target)) continue;
+            if (!accept(target)) return {};
+            continue;
+        }
+        if (prefix(target) == "track") {
+            Query plays(db, R"(SELECT k.to_term,k.state FROM identity i JOIN link_key k ON k.from_rid=i.rid
+                WHERE i.public_id=?1 AND k.relation='plays-recording' AND k.state IN (3,4)
+                ORDER BY k.to_term)", target);
+            std::vector<std::string> candidates;
+            while (plays.next()) {
+                view.budget.step();
+                if (plays.integer(1) == static_cast<RowId>(LinkState::Conflicted)) return {};
+                candidates.emplace_back(plays.text(0));
+            }
+            bool matched = false;
+            for (const auto &recording : candidates) {
+                if (!currentProof && !delivered(recording)) continue;
+                matched = true;
+                if (!accept(recording)) return {};
+            }
+            if (!matched && currentProof) return {};
+        }
     }
-    return restored;
+    return inherited;
 }
 
 bool scannerAssociation(const Database &db, RowId file, RowId key)
@@ -174,6 +225,7 @@ State bindingState(const Database &db, CoreView &view, RowId file, const Recordi
     Query other(db, R"(SELECT to_term,state,k FROM link_key
         WHERE from_rid=?1 AND relation='file-of' AND state IN (2,3,4))", file);
     bool rejected = false;
+    std::map<std::string, RowId, std::less<>> acceptedKeys;
     while (other.next()) {
         view.budget.step();
         const auto state = static_cast<LinkState>(other.integer(1));
@@ -182,14 +234,21 @@ State bindingState(const Database &db, CoreView &view, RowId file, const Recordi
             continue;
         }
         if (state == LinkState::Conflicted) return State::BindingConflict;
-        if (std::ranges::none_of(source.bindings, [&](const auto &binding) { return binding.target == other.text(0); })
-            && (!restored || !scannerAssociation(db, file, other.integer(2))))
-            return State::BindingConflict;
+        if (std::ranges::none_of(source.bindings, [&](const auto &binding) { return binding.target == other.text(0); })) {
+            if (!restored || !scannerAssociation(db, file, other.integer(2)))
+                return State::BindingConflict;
+        } else {
+            acceptedKeys.emplace(other.text(0), other.integer(2));
+        }
     }
     if (source.bindings.empty()) return rejected ? State::Ineligible : State::Candidate;
     std::optional<std::string_view> edition;
     for (const auto &binding : source.bindings) {
         if (prefix(binding.target) != "track") continue;
+        if (restored) {
+            const auto key = acceptedKeys.find(binding.target);
+            if (key != acceptedKeys.end() && scannerAssociation(db, file, key->second)) continue;
+        }
         if (!binding.release || (edition && *edition != *binding.release))
             return State::BindingConflict;
         edition = *binding.release;

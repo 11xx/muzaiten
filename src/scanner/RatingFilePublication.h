@@ -17,13 +17,16 @@ public:
     using RatingPublicationProof::manifest;
     const std::string &path() const { return sourcePath; }
     const ScanReadWitness &preparedFile() const { return output; }
+    const QByteArray &outputDigest() const { return outputHash; }
     const FileRatingFields &expectedFields() const { return intendedFields; }
+    std::string originalBackupPath() const;
 
     // Only the fenced writer may substitute a stage. This does no streaming.
     State publish() const;
 
     // Worker operations. Recovery never publishes a previously staged output.
-    State settle(std::optional<ScanReadWitness> *published = nullptr) const;
+    State settle(std::optional<ScanReadWitness> *published = nullptr,
+        bool *untouched = nullptr, std::string *preservedOriginal = nullptr) const;
     void cleanup(State state) const;
     bool retireOriginal() const;
 

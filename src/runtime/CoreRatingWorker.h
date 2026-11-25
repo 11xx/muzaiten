@@ -31,7 +31,7 @@ private:
     void verify(std::int64_t intent, std::string attempt, std::shared_ptr<Publication> proof,
         Publication::State operation);
     void complete(std::int64_t intent, std::string attempt, State state, std::shared_ptr<Publication> proof = {},
-        Publication::State verified = Publication::State::Conflict,
+        Publication::State verified = Publication::State::Conflict, bool untouched = false,
         std::shared_ptr<const muzaiten::domain::RatingPublicationRead> published = {});
     void retire(std::int64_t intent, std::string attempt, std::shared_ptr<Publication> proof);
     void failed(const muzaiten::domain::CoreError &error);

@@ -111,7 +111,8 @@ public:
     CoreResult<DomainRequest> fenceRatingPublication(QObject *requester, RatingMirrorClaim claim,
         std::function<void()> publish, Ready reply);
     CoreResult<DomainRequest> settleRatingPublication(QObject *requester, std::int64_t intent, std::string attempt,
-        RatingIntentState state, bool journal, std::shared_ptr<const RatingPublicationRead> published, Ready reply);
+        RatingIntentState state, bool journal, std::shared_ptr<const RatingPublicationRead> published, Ready reply,
+        bool fileModified = true);
     const CorePath &ratingCorePath() const { return selected.corePath(); }
     std::filesystem::path ratingStageDirectory() const { return selected.corePath().file.parent_path() / "rating-staging"; }
 

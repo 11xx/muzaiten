@@ -93,8 +93,10 @@ bool sameVersion(const struct stat &before, const struct stat &after)
 
 class ReadBudget {
 public:
-    ReadBudget(std::uint64_t &readBytes, const std::function<bool()> &cancelled)
-        : count(readBytes), stopped(cancelled) {}
+    ReadBudget(std::uint64_t &readBytes, const std::function<bool()> &cancelled,
+        std::uint64_t limit = maxLocalBindingBytes)
+        : count(readBytes), maxBytes(limit), stopped(cancelled) {}
+    ReadBudget(std::uint64_t &, const std::function<bool()> &&, std::uint64_t = maxLocalBindingBytes) = delete;
 
     void checkpoint() const
     {
@@ -105,7 +107,7 @@ public:
     {
         while (!bytes.empty()) {
             checkpoint();
-            if (bytes.size() > maxLocalBindingBytes - count)
+            if (bytes.size() > maxBytes - count)
                 fail(CoreErrorCode::ResourceRefused, "Local binding byte budget exceeded");
             const auto size = pread(fd, bytes.data(), bytes.size(), static_cast<off_t>(offset));
             if (size < 0 && errno == EINTR) continue;
@@ -120,6 +122,7 @@ public:
 
 private:
     std::uint64_t &count;
+    std::uint64_t maxBytes;
     const std::function<bool()> &stopped;
 };
 
@@ -332,6 +335,45 @@ std::shared_ptr<const FileContentProof> FileContentProof::read(const PendingFile
             || currentRoot.st_ino != rootStat.st_ino) return {};
         auto current = openWithin(std::move(root), relative, O_PATH | O_NOFOLLOW | O_CLOEXEC);
         if (!current || fstat(current.get(), &info) != 0 || scanReadWitness(info) != witness) return {};
+        return std::shared_ptr<const FileContentProof>(new FileContentProof(
+            {ContentBasis::WholeFileSha256, std::move(*whole)}, std::move(pcm), describe(track),
+            track.durationMs, witness, {rootStat.st_dev, rootStat.st_ino}));
+    } catch (const detail::Failure &error) {
+        if (error.error.code == CoreErrorCode::ResourceRefused || error.error.code == CoreErrorCode::Cancelled) return {};
+        throw;
+    }
+}
+
+std::shared_ptr<const FileContentProof> FileContentProof::readVerified(std::string_view rootPath,
+    std::string_view relativePath, const ScanReadWitness &witness, const Track &track,
+    std::string_view expectedWhole)
+{
+    if (rootPath.empty() || rootPath.front() != '/' || relativePath.empty() || relativePath.front() == '/'
+        || track.durationMs <= 0 || witness.signature.size <= 0 || expectedWhole.size() != 64)
+        return {};
+    auto root = openRoot(rootPath);
+    struct stat rootStat {}, info {};
+    if (!root || fstat(root.get(), &rootStat) != 0) return {};
+    auto fd = openWithin(std::move(root), relativePath, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (!fd || fstat(fd.get(), &info) != 0 || scanReadWitness(info) != witness) return {};
+    const auto size = static_cast<std::uint64_t>(witness.signature.size);
+    std::uint64_t consumed = 0;
+    const auto limit = size <= std::numeric_limits<std::uint64_t>::max() - maxLocalBindingBytes
+        ? size + maxLocalBindingBytes : std::numeric_limits<std::uint64_t>::max();
+    const std::function<bool()> noCancel;
+    ReadBudget budget(consumed, noCancel, limit);
+    try {
+        auto whole = sha256(fd.get(), 0, size, budget);
+        if (!whole || *whole != expectedWhole) return {};
+        std::optional<ContentMatch> pcm;
+        if (size <= maxLocalBindingBytes / 2) pcm = wavePcm(fd.get(), size, budget);
+        root = openRoot(rootPath);
+        struct stat currentRoot {};
+        if (!root || fstat(root.get(), &currentRoot) != 0 || currentRoot.st_dev != rootStat.st_dev
+            || currentRoot.st_ino != rootStat.st_ino) return {};
+        auto current = openWithin(std::move(root), relativePath, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+        if (!current || fstat(current.get(), &info) != 0 || scanReadWitness(info) != witness) return {};
+        if (fstat(fd.get(), &info) != 0 || scanReadWitness(info) != witness) return {};
         return std::shared_ptr<const FileContentProof>(new FileContentProof(
             {ContentBasis::WholeFileSha256, std::move(*whole)}, std::move(pcm), describe(track),
             track.durationMs, witness, {rootStat.st_dev, rootStat.st_ino}));

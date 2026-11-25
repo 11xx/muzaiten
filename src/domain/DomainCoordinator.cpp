@@ -709,7 +709,8 @@ CoreResult<DomainRequest> DomainCoordinator::fenceRatingPublication(QObject *req
 }
 
 CoreResult<DomainRequest> DomainCoordinator::settleRatingPublication(QObject *requester, std::int64_t intent,
-    std::string attempt, RatingIntentState state, bool journal, std::shared_ptr<const RatingPublicationRead> published, Ready reply)
+    std::string attempt, RatingIntentState state, bool journal, std::shared_ptr<const RatingPublicationRead> published, Ready reply,
+    bool fileModified)
 {
     assertFrontend();
     if (phase != Phase::Ready || pendingCore >= maxPending)
@@ -719,9 +720,9 @@ CoreResult<DomainRequest> DomainCoordinator::settleRatingPublication(QObject *re
     Q_ASSERT(!requester || requester->thread() == thread());
     const QPointer interest(requester ? requester : this);
     return dispatch<void>(lanes->core, this,
-        [intent, attempt = std::move(attempt), state, journal, published = std::move(published), invalidated, captured]
+        [intent, attempt = std::move(attempt), state, journal, published = std::move(published), invalidated, captured, fileModified]
             (CoreStore &store, const auto &) {
-            return store.settleRatingPublication(intent, attempt, state, journal, published.get(), *invalidated, *captured);
+            return store.settleRatingPublication(intent, attempt, state, journal, published.get(), *invalidated, *captured, fileModified);
         }, [this, interest, captured, reply = std::move(reply)](CoreResult<void> result) {
             if (*captured) notifyBindingEvidence();
             if (interest && reply) reply(std::move(result));

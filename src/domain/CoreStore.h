@@ -352,6 +352,7 @@ public:
     CoreResult<std::vector<RatingIntentStatus>> ratingIntents(std::string_view edit,
         std::int64_t after = 0, unsigned limit = maxRatingIntentPage) const;
     CoreResult<RatingMirrorClaim> ratingMirrorClaim(std::int64_t intent, std::string_view attempt) const;
+    CoreResult<std::optional<std::pair<std::string, std::string>>> ratingIntentPlacement(std::int64_t intent) const;
 
     CoreResult<bool> hasOwnOriginTrust(std::string_view origin) const;
     CoreResult<std::optional<std::string>> observationIdentity(const ExtensionCatalogue::ObservationIdentity &key) const;
@@ -450,7 +451,8 @@ private:
     CoreResult<void> recordRatingJournal(const RatingMirrorClaim &claim, const QByteArray &manifest);
     CoreResult<void> fenceRatingPublication(const RatingMirrorClaim &claim, const std::function<void()> &publish);
     CoreResult<void> settleRatingPublication(std::int64_t intent, std::string_view attempt, RatingIntentState state,
-        bool journal, const RatingPublicationRead *published, bool &invalidated, bool &captured);
+        bool journal, const RatingPublicationRead *published, bool &invalidated, bool &captured,
+        bool fileModified = true);
     void startSourceIndex(std::shared_ptr<std::atomic<std::shared_ptr<const SourceIndex>>> output,
         const GenerationId &generation, const std::function<bool()> &cancelled);
     void commitSources(detail::Transaction &tx, const CatalogueCommit &change,

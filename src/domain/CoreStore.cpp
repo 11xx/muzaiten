@@ -14,6 +14,7 @@
 #include "domain/FilePlacementsSql.h"
 #include "domain/FileCapturesSql.h"
 #include "domain/binding/BindingWriter.h"
+#include "domain/binding/FileContentProof.h"
 #include "domain/binding/LocalBindingRestore.h"
 #include "domain/RatingIntentsSql.h"
 #include "domain/RatingPublicationProof.h"
@@ -1729,13 +1730,14 @@ CoreResult<void> CoreStore::fenceRatingPublication(const RatingMirrorClaim &clai
 }
 
 CoreResult<void> CoreStore::settleRatingPublication(std::int64_t intent, std::string_view attempt,
-    RatingIntentState state, bool journal, const RatingPublicationRead *published, bool &invalidated, bool &captured)
+    RatingIntentState state, bool journal, const RatingPublicationRead *published, bool &invalidated, bool &captured,
+    bool fileModified)
 {
     return storeResult([&] {
         if (!db || !db->writable || !localRatingInstallation(db->sql))
             fail(CoreErrorCode::WrongOwner, "Rating completion requires the local owner");
         Transaction tx(db->sql);
-        Query held(db->sql, R"(SELECT i.disposition,i.attempt,p.attempt,p.settled,i.file_rid,i.version
+        Query held(db->sql, R"(SELECT i.disposition,i.attempt,p.attempt,p.settled,i.file_rid,i.version,p.manifest
             FROM ops_rating_intent i LEFT JOIN ops_rating_publication p ON p.intent=i.intent
             WHERE i.intent=?1)", intent);
         if (!held.next() || (journal ? held.text(2) != attempt : held.text(1) != attempt || !held.null(2)))
@@ -1745,10 +1747,27 @@ CoreResult<void> CoreStore::settleRatingPublication(std::int64_t intent, std::st
             return;
         }
 
+        std::optional<RatingPublicationProof> proof;
+        if (journal && !held.null(6)) {
+            const auto raw = held.bytes(6);
+            auto restored = RatingPublicationProof::restore(QByteArray::fromRawData(
+                reinterpret_cast<const char *>(raw.data()), static_cast<qsizetype>(raw.size())));
+            if (!restored) fail(CoreErrorCode::Storage, "Invalid rating publication manifest");
+            proof = std::move(*restored);
+        }
+
         CatalogueCommit captureChange;
         std::optional<CompleteFileCapture> capture;
         const auto matches = [&] {
-            return published && scanPathWitness(published->tags.path.toStdString()) == published->witness;
+            if (!published || scanPathWitness(published->tags.path.toStdString()) != published->witness) return false;
+            if (published->content) {
+                if (published->content->witness() != published->witness
+                    || published->content->duration() != published->tags.duration)
+                    return false;
+                if (proof && published->content->whole().sha256 != proof->outputHash.toHex().toStdString())
+                    return false;
+            }
+            return true;
         };
         if (state == RatingIntentState::Published && !matches())
             state = RatingIntentState::ExternalConflict;
@@ -1765,21 +1784,40 @@ CoreResult<void> CoreStore::settleRatingPublication(std::int64_t intent, std::st
                 const std::string rel(placement.text(3));
                 const auto expectedPath = std::string(placement.text(2)) + (placement.text(2) == "/" ? "" : "/") + rel;
                 if (expectedPath == published->tags.path.toStdString()) {
+                    std::optional<std::pair<std::string, std::string>> priorSourceProof;
+                    Query prior(db->sql, R"(SELECT c.evidence,w.whole FROM ops_file_capture c
+                        JOIN ops_binding_content w ON w.file_rid=c.file_rid AND w.version=c.version
+                        WHERE c.file_rid=?1 AND c.version=?2 AND w.whole IS NOT NULL)",
+                        held.integer(4), held.integer(5));
+                    if (prior.next()) {
+                        if (!published->content)
+                            fail(CoreErrorCode::StaleRevision, "Published rating lacks its verified content proof");
+                        if (!proof || prior.text(1) == proof->beforeHash.toHex().toStdString())
+                            priorSourceProof.emplace(std::string(prior.text(0)), std::string(prior.text(1)));
+                    }
                     const UpdateFilePlacements update{root, {{rel, held.integer(5), published->witness.signature, true}}};
                     auto changed = updateFilePlacements(db->sql, update, {});
                     if (changed.handles.size() == 1) {
                         capture.emplace(CompleteFileCapture{{root, rel, changed.handles.front(), published->witness.signature},
-                            published->witness, published->tags});
-                        admitFileCapture(db->sql, *capture, {}, captureChange, true);
+                            published->witness, published->tags, published->content});
+                        const auto admitted = admitFileCapture(db->sql, *capture, {}, captureChange, true);
+                        if (priorSourceProof) {
+                            write(db->sql, R"(UPDATE ops_binding_source SET capture_evidence=?4,digest=?5
+                                WHERE file_rid=?1 AND capture_evidence=?2 AND digest=?3)",
+                                held.integer(4), priorSourceProof->first, priorSourceProof->second,
+                                admitted.evidence, published->content->whole().sha256);
+                        }
                     }
                 }
             }
         }
         const auto delivered = state == RatingIntentState::Matching || state == RatingIntentState::Published;
         const auto previous = static_cast<RatingIntentState>(held.integer(0));
+        const bool preserveTerminal = journal && !fileModified && state == RatingIntentState::ExternalConflict
+            && (previous == RatingIntentState::Superseded || previous == RatingIntentState::Cancelled);
         const bool updateDisposition = previous == RatingIntentState::Pending
             || (journal && delivered && (previous == RatingIntentState::Superseded || previous == RatingIntentState::Cancelled))
-            || (journal && state == RatingIntentState::ExternalConflict);
+            || (journal && state == RatingIntentState::ExternalConflict && !preserveTerminal);
         if (updateDisposition) {
             write(db->sql, "UPDATE ops_rating_intent SET disposition=?2 WHERE intent=?1",
                 intent, static_cast<RowId>(state));
@@ -1788,7 +1826,7 @@ CoreResult<void> CoreStore::settleRatingPublication(std::int64_t intent, std::st
             write(db->sql, "UPDATE ops_rating_intent SET attempt=NULL,claimed_frontier=NULL WHERE intent=?1", intent);
         if (journal) {
             if (state == RatingIntentState::Matching || state == RatingIntentState::Published
-                || state == RatingIntentState::ExternalConflict)
+                || (state == RatingIntentState::ExternalConflict && !preserveTerminal))
                 write(db->sql, "UPDATE ops_rating_publication SET settled=1 WHERE intent=?1", intent);
             else
                 write(db->sql, "DELETE FROM ops_rating_publication WHERE intent=?1", intent);
@@ -1832,6 +1870,19 @@ CoreResult<RatingMirrorClaim> CoreStore::ratingMirrorClaim(std::int64_t intent, 
         std::optional<Transaction> read;
         if (db->writable) read.emplace(db->sql, false);
         return readRatingClaim(db->sql, intent, attempt);
+    });
+}
+
+CoreResult<std::optional<std::pair<std::string, std::string>>> CoreStore::ratingIntentPlacement(std::int64_t intent) const
+{
+    return storeResult([&]() -> std::optional<std::pair<std::string, std::string>> {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < ratingIntentSchemaVersion) fail(CoreErrorCode::MigrationRequired, "Rating intents need the rating schema");
+        Query row(db->sql, R"(SELECT r.absolute_path,p.relative_path
+            FROM ops_rating_intent i JOIN ops_file_placement p ON p.file_rid=i.file_rid
+            JOIN ops_file_root r ON r.root=p.root WHERE i.intent=?1)", intent);
+        if (!row.next()) return {};
+        return std::pair<std::string, std::string>{std::string(row.text(0)), std::string(row.text(1))};
     });
 }
 
