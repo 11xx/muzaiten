@@ -18,13 +18,18 @@
 #include <QDir>
 #include <QFile>
 #include <QLockFile>
+#include <QUrl>
+
+#include <sqlite3.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstdlib>
 #include <dirent.h>
 #include <fcntl.h>
 #include <set>
+#include <span>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -221,7 +226,7 @@ void clearFreshStageOwner(int parentFd, bool syncParent)
     if (syncParent) sync(parentFd);
 }
 
-bool allowedGenerationFile(std::string_view name)
+bool allowedGenerationFile(std::string_view name, bool allowActivationFiles = true)
 {
     for (const std::string_view base : {"core.sqlite", "history.sqlite"}) {
         if (name == base) return true;
@@ -232,16 +237,18 @@ bool allowedGenerationFile(std::string_view name)
                 return true;
         }
     }
+    if (!allowActivationFiles) return false;
     return name == activationReceiptName || name == activationReceiptTempName || name == legacySuccessorName;
 }
 
-void removeOwnedDirectoryContents(int directoryFd, const std::function<void(std::string_view, bool, int)> &visitChild)
+void visitOwnedDirectoryContents(int directoryFd, bool strictPrivate,
+    const std::function<void(std::string_view, bool, int)> &visitChild)
 {
-    const int duplicate = ::dup(directoryFd);
-    if (duplicate < 0) ioFailure("Cannot enumerate restore staging directory");
-    DIR *stream = ::fdopendir(duplicate);
+    const int scanFd = ::openat(directoryFd, ".", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+    if (scanFd < 0) ioFailure("Cannot enumerate restore staging directory");
+    DIR *stream = ::fdopendir(scanFd);
     if (!stream) {
-        ::close(duplicate);
+        ::close(scanFd);
         ioFailure("Cannot read restore staging directory");
     }
     struct Guard {
@@ -262,7 +269,53 @@ void removeOwnedDirectoryContents(int directoryFd, const std::function<void(std:
                 fail(CoreErrorCode::UnsafePath, "Interrupted restore staging directory is not private");
             entries.emplace_back(name, true);
         } else {
-            checkOwnedFileStat(info);
+            checkOwnedFileStat(info, strictPrivate);
+            entries.emplace_back(name, false);
+        }
+        errno = 0;
+    }
+    if (errno != 0) ioFailure("Cannot scan interrupted restore staging directory");
+    for (const auto &[name, isDir] : entries) {
+        if (isDir) {
+            const Descriptor child(::openat(directoryFd, name.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+            if (child.fd < 0) fail(CoreErrorCode::UnsafePath, "Cannot open interrupted restore staging subdirectory");
+            privateDirectory(child.fd);
+            visitChild(name, true, child.fd);
+        } else {
+            visitChild(name, false, -1);
+        }
+    }
+}
+
+void removeOwnedDirectoryContents(int directoryFd, bool strictPrivate,
+    const std::function<void(std::string_view, bool, int)> &visitChild)
+{
+    const int scanFd = ::openat(directoryFd, ".", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+    if (scanFd < 0) ioFailure("Cannot enumerate restore staging directory");
+    DIR *stream = ::fdopendir(scanFd);
+    if (!stream) {
+        ::close(scanFd);
+        ioFailure("Cannot read restore staging directory");
+    }
+    struct Guard {
+        DIR *dir;
+        ~Guard() { ::closedir(dir); }
+    } guard{stream};
+
+    std::vector<std::pair<std::string, bool>> entries;
+    errno = 0;
+    while (auto *entry = ::readdir(stream)) {
+        const std::string_view name(entry->d_name);
+        if (name == "." || name == "..") continue;
+        struct stat info{};
+        if (::fstatat(directoryFd, entry->d_name, &info, AT_SYMLINK_NOFOLLOW) != 0)
+            ioFailure("Cannot inspect interrupted restore staging entry");
+        if (S_ISDIR(info.st_mode)) {
+            if (info.st_uid != geteuid() || (info.st_mode & 077))
+                fail(CoreErrorCode::UnsafePath, "Interrupted restore staging directory is not private");
+            entries.emplace_back(name, true);
+        } else {
+            checkOwnedFileStat(info, strictPrivate);
             entries.emplace_back(name, false);
         }
         errno = 0;
@@ -284,11 +337,53 @@ void removeOwnedDirectoryContents(int directoryFd, const std::function<void(std:
     }
 }
 
-void removeOwnedGenerationDir(int generationFd)
+void validateOwnedGenerationDir(int generationFd, bool allowActivationFiles = true)
 {
-    removeOwnedDirectoryContents(generationFd, [](std::string_view name, bool isDir, int) {
-        if (isDir || !allowedGenerationFile(name))
+    visitOwnedDirectoryContents(generationFd, true, [allowActivationFiles](std::string_view name, bool isDir, int) {
+        if (isDir || !allowedGenerationFile(name, allowActivationFiles))
             fail(CoreErrorCode::UnsafePath, "Unexpected entry in interrupted restore generation");
+    });
+}
+
+void removeOwnedGenerationDir(int generationFd, bool allowActivationFiles = true)
+{
+    validateOwnedGenerationDir(generationFd, allowActivationFiles);
+    removeOwnedDirectoryContents(generationFd, true, [allowActivationFiles](std::string_view name, bool isDir, int) {
+        if (isDir || !allowedGenerationFile(name, allowActivationFiles))
+            fail(CoreErrorCode::UnsafePath, "Unexpected entry in interrupted restore generation");
+    });
+}
+
+void validateOwnedFreshStage(int stageFd, const FreshStageOwner &owner)
+{
+    const auto lockName = owner.generation + ".lock";
+    visitOwnedDirectoryContents(stageFd, true, [&](std::string_view topName, bool topDir, int topFd) {
+        if (!topDir) {
+            if (topName != receiptName && topName != legacyReceiptName)
+                fail(CoreErrorCode::UnsafePath, "Unexpected file in interrupted restore stage");
+            return;
+        }
+        if (topName == "state" || topName == "cache" || topName == "config") {
+            visitOwnedDirectoryContents(topFd, true, [](std::string_view, bool, int) {
+                fail(CoreErrorCode::UnsafePath, "Unexpected entry in interrupted restore profile");
+            });
+            return;
+        }
+        if (topName != "data")
+            fail(CoreErrorCode::UnsafePath, "Unexpected directory in interrupted restore stage");
+        visitOwnedDirectoryContents(topFd, true, [&](std::string_view dataName, bool dataDir, int dataFd) {
+            if (!dataDir || dataName != "generations")
+                fail(CoreErrorCode::UnsafePath, "Unexpected entry in interrupted restore data directory");
+            visitOwnedDirectoryContents(dataFd, true, [&](std::string_view genName, bool genDir, int genFd) {
+                if (genDir) {
+                    if (genName != owner.generation)
+                        fail(CoreErrorCode::UnsafePath, "Unexpected generation in interrupted restore stage");
+                    validateOwnedGenerationDir(genFd, false);
+                } else if (genName != lockName && genName != selectedName) {
+                    fail(CoreErrorCode::UnsafePath, "Unexpected file in interrupted restore generations directory");
+                }
+            });
+        });
     });
 }
 
@@ -310,30 +405,32 @@ void removeOwnedFreshStage(int parentFd, const FreshStageOwner &owner)
     }
     if (static_cast<std::uint64_t>(info.st_dev) != owner.dev || static_cast<std::uint64_t>(info.st_ino) != owner.ino)
         fail(CoreErrorCode::UnsafePath, "Restore staging directory does not match its ownership record");
+    // Validate the entire staged tree before unlinking any entry or clearing ownership.
+    validateOwnedFreshStage(stageFd.fd, owner);
     const auto lockName = owner.generation + ".lock";
-    removeOwnedDirectoryContents(stageFd.fd, [&](std::string_view topName, bool topDir, int topFd) {
+    removeOwnedDirectoryContents(stageFd.fd, true, [&](std::string_view topName, bool topDir, int topFd) {
         if (!topDir) {
             if (topName != receiptName && topName != legacyReceiptName)
                 fail(CoreErrorCode::UnsafePath, "Unexpected file in interrupted restore stage");
             return;
         }
         if (topName == "state" || topName == "cache" || topName == "config") {
-            removeOwnedDirectoryContents(topFd, [](std::string_view, bool, int) {
+            removeOwnedDirectoryContents(topFd, true, [](std::string_view, bool, int) {
                 fail(CoreErrorCode::UnsafePath, "Unexpected entry in interrupted restore profile");
             });
             return;
         }
         if (topName != "data")
             fail(CoreErrorCode::UnsafePath, "Unexpected directory in interrupted restore stage");
-        removeOwnedDirectoryContents(topFd, [&](std::string_view dataName, bool dataDir, int dataFd) {
+        removeOwnedDirectoryContents(topFd, true, [&](std::string_view dataName, bool dataDir, int dataFd) {
             if (!dataDir || dataName != "generations")
                 fail(CoreErrorCode::UnsafePath, "Unexpected entry in interrupted restore data directory");
-            removeOwnedDirectoryContents(dataFd, [&](std::string_view genName, bool genDir, int genFd) {
+            removeOwnedDirectoryContents(dataFd, true, [&](std::string_view genName, bool genDir, int genFd) {
                 if (genDir) {
                     if (genName != owner.generation)
                         fail(CoreErrorCode::UnsafePath, "Unexpected generation in interrupted restore stage");
-                    removeOwnedGenerationDir(genFd);
-                } else if (genName != lockName && genName != "selected.cbor" && genName != ".selected.cbor.tmp") {
+                    removeOwnedGenerationDir(genFd, false);
+                } else if (genName != lockName && genName != selectedName) {
                     fail(CoreErrorCode::UnsafePath, "Unexpected file in interrupted restore generations directory");
                 }
             });
@@ -568,21 +665,42 @@ CheckpointRestoreOutcome replay(const RestoreCheckpoint &command)
         offset += count;
     }
     auto saved = decodeRecord(raw, 32768);
-    CheckpointRestoreOutcome outcome{command.operation, std::string(textMember(saved, "listener")),
-        command.lineage, {}, command.point, true};
+    const auto *version = get<std::uint64_t>(member(saved, "version"));
+    const auto *digestBytes = get<Bytes>(member(saved, "digest"));
+    const auto &src = items(member(saved, "source"));
     const auto &installed = items(member(saved, "installed"));
-    if (installed.size() != 3) fail(CoreErrorCode::Rejected, "Invalid restored installation");
-    outcome.installed = {std::string(asText(installed[0])), std::string(asText(installed[1])), std::string(asText(installed[2]))};
-    checkIdentity(outcome.listener, "listener");
-    const auto expected = receipt(outcome);
-    if (encodeRecord(saved) != encodeRecord(expected)
-        || (!command.listener.empty() && command.listener != outcome.listener))
+    if (!version || *version != 1 || !digestBytes || digestBytes->size() != 32
+        || src.size() != 3 || installed.size() != 3)
+        fail(CoreErrorCode::Rejected, "Invalid restored installation");
+    CheckpointRestoreOutcome stored{
+        std::string(textMember(saved, "operation")),
+        std::string(textMember(saved, "listener")),
+        {std::string(asText(src[0])), std::string(asText(src[1])), std::string(asText(src[2]))},
+        {std::string(asText(installed[0])), std::string(asText(installed[1])), std::string(asText(installed[2]))},
+        {std::string(textMember(saved, "generation")), {}},
+        true
+    };
+    std::ranges::copy(*digestBytes, stored.point.digest.begin());
+    checkOperationId(stored.operation);
+    checkIdentity(stored.listener, "listener");
+    if (!isCanonicalReceiptLineage(stored.source.installation, stored.source.coreOrigin, stored.source.historyOrigin,
+            stored.installed.installation, stored.installed.coreOrigin, stored.installed.historyOrigin,
+            stored.point.generation))
+        fail(CoreErrorCode::Rejected, "Invalid checkpoint lineage or recovery point in restore receipt");
+    const auto canonicalStored = encodeRecord(receipt(stored));
+    if (!std::ranges::equal(canonicalStored, raw))
+        fail(CoreErrorCode::Rejected, "Non-canonical restore receipt");
+
+    CheckpointRestoreOutcome expected{command.operation, stored.listener, command.lineage,
+        stored.installed, command.point, true};
+    if (!std::ranges::equal(canonicalStored, encodeRecord(receipt(expected)))
+        || (!command.listener.empty() && command.listener != stored.listener))
         fail(CoreErrorCode::WrongOwner, "Restore destination belongs to another operation or selection");
-    const auto [core, history] = reopen(command.destination, checkedResult(GenerationId::parse(outcome.installed.installation)), false);
-    if (core.writerOrigin != outcome.installed.coreOrigin || history.writerOrigin != outcome.installed.historyOrigin
-        || core.listener != outcome.listener || history.listener != outcome.listener)
+    const auto [core, history] = reopen(command.destination, checkedResult(GenerationId::parse(stored.installed.installation)), false);
+    if (core.writerOrigin != stored.installed.coreOrigin || history.writerOrigin != stored.installed.historyOrigin
+        || core.listener != stored.listener || history.listener != stored.listener)
         fail(CoreErrorCode::RecoveryRequired, "Restore outcome does not match the installed pair");
-    return outcome;
+    return stored;
 }
 
 void syncTree(const fs::path &directory, const PortableStop &stop)
@@ -1091,17 +1209,11 @@ std::optional<ActivationReceipt> readActivationReceipt(const fs::path &generatio
         fail(CoreErrorCode::RecoveryRequired, "Activation receipt does not match its generation directory");
     if (priorGen.text() == installedGen.text())
         fail(CoreErrorCode::Rejected, "Activation receipt has a self-referential prior generation");
-    if (!isCanonicalTypeId(parsed.outcome.source.coreOrigin, "origin")
-        || !isCanonicalTypeId(parsed.outcome.source.historyOrigin, "origin")
-        || parsed.outcome.source.coreOrigin == parsed.outcome.source.historyOrigin
-        || !isCanonicalTypeId(parsed.outcome.installed.coreOrigin, "origin")
-        || !isCanonicalTypeId(parsed.outcome.installed.historyOrigin, "origin")
-        || parsed.outcome.installed.coreOrigin == parsed.outcome.installed.historyOrigin
-        || parsed.outcome.installed.coreOrigin == parsed.outcome.source.coreOrigin
-        || parsed.outcome.installed.coreOrigin == parsed.outcome.source.historyOrigin
-        || parsed.outcome.installed.historyOrigin == parsed.outcome.source.coreOrigin
-        || parsed.outcome.installed.historyOrigin == parsed.outcome.source.historyOrigin)
-        fail(CoreErrorCode::Rejected, "Invalid origin lineage in activation receipt");
+    if (!isCanonicalReceiptLineage(parsed.outcome.source.installation, parsed.outcome.source.coreOrigin,
+            parsed.outcome.source.historyOrigin, parsed.outcome.installed.installation,
+            parsed.outcome.installed.coreOrigin, parsed.outcome.installed.historyOrigin,
+            parsed.outcome.point.generation))
+        fail(CoreErrorCode::Rejected, "Invalid checkpoint lineage or recovery point in activation receipt");
     if (!parsed.legacyAdoption.empty())
         (void)checkedResult(GenerationId::parse(parsed.legacyAdoption));
     if (!std::ranges::equal(encodeRecord(activationReceiptValue(parsed)), *raw))
@@ -2175,6 +2287,262 @@ std::optional<Bytes> readAdoption(int dir)
         "Invalid legacy adoption receipt");
 }
 
+bool deliveryStatUnchanged(const struct stat &before, const struct stat &after)
+{
+    return before.st_dev == after.st_dev && before.st_ino == after.st_ino
+        && before.st_size == after.st_size && before.st_mode == after.st_mode
+        && before.st_mtim.tv_sec == after.st_mtim.tv_sec
+        && before.st_mtim.tv_nsec == after.st_mtim.tv_nsec;
+}
+
+std::optional<struct stat> inspectDeliveryFile(const fs::path &file, bool required)
+{
+    struct stat info{};
+    if (::lstat(file.c_str(), &info) != 0) {
+        if (errno == ENOENT) {
+            if (required)
+                fail(CoreErrorCode::RecoveryRequired, "The adopted installation's delivery ledger is missing");
+            return std::nullopt;
+        }
+        fail(CoreErrorCode::UnsafePath, "Cannot inspect scrobble delivery database");
+    }
+    if (!S_ISREG(info.st_mode) || info.st_uid != ::geteuid() || info.st_nlink != 1)
+        fail(CoreErrorCode::UnsafePath, "Unsafe scrobble delivery database file");
+    if ((info.st_mode & 077) != 0)
+        fail(CoreErrorCode::UnsafePath, "Scrobble delivery database permissions are not private");
+    return info;
+}
+
+void copyDeliveryFileToScratch(const fs::path &source, const struct stat &expectedStat,
+    const fs::path &destination, const PortableStop &stop)
+{
+    const Descriptor src(::open(source.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+    if (src.fd < 0)
+        fail(CoreErrorCode::UnsafePath, "Cannot open scrobble delivery database");
+    struct stat openedStat{};
+    if (::fstat(src.fd, &openedStat) != 0 || !deliveryStatUnchanged(expectedStat, openedStat))
+        fail(CoreErrorCode::UnsafePath, "Scrobble delivery database changed during verification");
+    const Descriptor dst(::open(destination.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600));
+    if (dst.fd < 0)
+        ioFailure("Cannot stage scrobble delivery verification copy");
+    std::array<char, 65536> buffer{};
+    std::uint64_t copied = 0;
+    const auto expectedBytes = static_cast<std::uint64_t>(expectedStat.st_size);
+    while (copied < expectedBytes) {
+        checkCancelled(stop);
+        const auto chunk = static_cast<std::size_t>(std::min<std::uint64_t>(buffer.size(), expectedBytes - copied));
+        const auto count = ::pread(src.fd, buffer.data(), chunk, static_cast<off_t>(copied));
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0)
+            fail(CoreErrorCode::Storage, "Cannot read scrobble delivery database");
+        for (ssize_t written = 0; written < count;) {
+            const auto out = ::write(dst.fd, buffer.data() + written, static_cast<std::size_t>(count - written));
+            if (out < 0 && errno == EINTR) continue;
+            if (out <= 0)
+                ioFailure("Cannot write scrobble delivery verification copy");
+            written += out;
+        }
+        copied += static_cast<std::uint64_t>(count);
+    }
+    char extra = 0;
+    const auto eofCheck = ::pread(src.fd, &extra, 1, static_cast<off_t>(copied));
+    if (eofCheck != 0)
+        fail(CoreErrorCode::UnsafePath, "Scrobble delivery database changed during verification");
+}
+
+void validateLegacyDeliveryLedger(const AppPaths::Profile &checkedRuntime, const fs::path &publicationScratch,
+    std::string_view expectedSourceIdentity, bool requireLedger, const PortableStop &stop)
+{
+    const auto deliveryPath = QDir(checkedRuntime.state).filePath(QStringLiteral("scrobble-delivery.sqlite"));
+    StorePaths::checkDatabase(deliveryPath, StorePaths::absolute(checkedRuntime.root), true);
+    const auto stateDir = StorePaths::absolute(checkedRuntime.state);
+    StorePaths::privateFile(stateDir / ".legacy-delivery.lock");
+
+    const auto deliveryFile = stateDir / "scrobble-delivery.sqlite";
+    const auto walFile = fs::path(deliveryFile.native() + "-wal");
+    const auto shmFile = fs::path(deliveryFile.native() + "-shm");
+    const auto journalFile = fs::path(deliveryFile.native() + "-journal");
+
+    const auto mainInfo = inspectDeliveryFile(deliveryFile, requireLedger);
+    const auto walInfo = inspectDeliveryFile(walFile, false);
+    const auto shmInfo = inspectDeliveryFile(shmFile, false);
+    const auto journalInfo = inspectDeliveryFile(journalFile, false);
+
+    if (!mainInfo) {
+        if (walInfo || shmInfo || journalInfo)
+            fail(CoreErrorCode::UnsafePath, "Unexpected sidecar beside missing scrobble delivery database");
+        return;
+    }
+    if (mainInfo->st_size == 0) {
+        if (requireLedger)
+            fail(CoreErrorCode::RecoveryRequired, "The delivery ledger has no verified legacy source");
+        return;
+    }
+    {
+        const Descriptor headerFd(::open(deliveryFile.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+        if (headerFd.fd < 0)
+            fail(CoreErrorCode::UnsafePath, "Cannot open scrobble delivery database");
+        struct stat openedInfo{};
+        if (::fstat(headerFd.fd, &openedInfo) != 0 || !deliveryStatUnchanged(*mainInfo, openedInfo))
+            fail(CoreErrorCode::UnsafePath, "Scrobble delivery database changed during verification");
+        std::array<char, 100> header{};
+        if (mainInfo->st_size < static_cast<off_t>(header.size()))
+            fail(CoreErrorCode::RecoveryRequired, "The delivery ledger is not a valid SQLite database");
+        std::size_t readTotal = 0;
+        while (readTotal < header.size()) {
+            const auto count = ::pread(headerFd.fd, header.data() + readTotal,
+                header.size() - readTotal, static_cast<off_t>(readTotal));
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0)
+                fail(CoreErrorCode::Storage, "Cannot read scrobble delivery database header");
+            readTotal += static_cast<std::size_t>(count);
+        }
+        constexpr std::string_view sqliteMagic("SQLite format 3\0", 16);
+        if (!std::ranges::equal(sqliteMagic, std::span(header).first(16)))
+            fail(CoreErrorCode::RecoveryRequired, "The delivery ledger is not a valid SQLite database");
+    }
+
+    const bool hasWal = walInfo && walInfo->st_size > 0;
+    const bool hasJournal = journalInfo && journalInfo->st_size > 0;
+    struct ScratchDeliveryGuard {
+        fs::path base;
+        bool active = false;
+        void clean() const
+        {
+            if (!active) return;
+            for (const auto *suffix : {"", "-wal", "-shm", "-journal"})
+                (void)::unlink((base.native() + suffix).c_str());
+        }
+        ~ScratchDeliveryGuard() { clean(); }
+    } scratchGuard{publicationScratch / "scrobble-delivery.sqlite", hasWal || hasJournal};
+
+    std::string targetSpec;
+    int openFlags = SQLITE_OPEN_READONLY;
+#ifdef SQLITE_OPEN_NOFOLLOW
+    openFlags |= SQLITE_OPEN_NOFOLLOW;
+#endif
+    if (hasWal || hasJournal) {
+        constexpr std::uint64_t maxDeliveryCopyBytes = 512ULL << 20;
+        const std::uint64_t totalBytes = static_cast<std::uint64_t>(mainInfo->st_size)
+            + (hasWal ? static_cast<std::uint64_t>(walInfo->st_size) : 0)
+            + (hasJournal ? static_cast<std::uint64_t>(journalInfo->st_size) : 0);
+        if (totalBytes > maxDeliveryCopyBytes)
+            fail(CoreErrorCode::ResourceRefused, "Scrobble delivery database exceeds its verification size limit");
+        scratchGuard.clean();
+        copyDeliveryFileToScratch(deliveryFile, *mainInfo, scratchGuard.base, stop);
+        if (hasWal)
+            copyDeliveryFileToScratch(walFile, *walInfo, fs::path(scratchGuard.base.native() + "-wal"), stop);
+        if (hasJournal) {
+            copyDeliveryFileToScratch(journalFile, *journalInfo, fs::path(scratchGuard.base.native() + "-journal"), stop);
+            openFlags = (openFlags & ~SQLITE_OPEN_READONLY) | SQLITE_OPEN_READWRITE;
+        }
+        targetSpec = scratchGuard.base.native();
+    } else {
+        const auto encoded = QUrl::toPercentEncoding(deliveryPath, "/");
+        targetSpec = "file:" + encoded.toStdString() + "?immutable=1";
+        openFlags |= SQLITE_OPEN_URI;
+    }
+
+    struct DeliveryConnection {
+        sqlite3 *db = nullptr;
+        ~DeliveryConnection() { if (db) sqlite3_close_v2(db); }
+    } connection;
+    if (sqlite3_open_v2(targetSpec.c_str(), &connection.db, openFlags, nullptr) != SQLITE_OK || !connection.db)
+        fail(CoreErrorCode::RecoveryRequired, "Cannot open the delivery ledger");
+    if (sqlite3_busy_timeout(connection.db, 1500) != SQLITE_OK
+        || sqlite3_db_config(connection.db, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, nullptr) != SQLITE_OK
+        || sqlite3_db_config(connection.db, SQLITE_DBCONFIG_DQS_DML, 0, nullptr) != SQLITE_OK)
+        fail(CoreErrorCode::RecoveryRequired, "Cannot configure delivery ledger inspection");
+    if (!hasJournal && sqlite3_exec(connection.db, "PRAGMA query_only=ON;", nullptr, nullptr, nullptr) != SQLITE_OK)
+        fail(CoreErrorCode::RecoveryRequired, "Cannot configure read-only delivery ledger inspection");
+
+    struct DeliveryStatement {
+        sqlite3_stmt *stmt = nullptr;
+        ~DeliveryStatement() { if (stmt) sqlite3_finalize(stmt); }
+    };
+    const auto prepareReadOnly = [&](std::string_view sql, DeliveryStatement &out) {
+        return sqlite3_prepare_v3(connection.db, sql.data(), static_cast<int>(sql.size()),
+            SQLITE_PREPARE_NO_VTAB, &out.stmt, nullptr);
+    };
+
+    {
+        DeliveryStatement integrity;
+        if (prepareReadOnly("PRAGMA quick_check", integrity) != SQLITE_OK
+            || sqlite3_step(integrity.stmt) != SQLITE_ROW)
+            fail(CoreErrorCode::RecoveryRequired, "The delivery ledger failed its integrity check");
+        const auto *okText = reinterpret_cast<const char *>(sqlite3_column_text(integrity.stmt, 0));
+        const int okLen = sqlite3_column_bytes(integrity.stmt, 0);
+        if (sqlite3_column_type(integrity.stmt, 0) != SQLITE_TEXT || !okText || okLen != 2
+            || std::string_view(okText, 2) != "ok" || sqlite3_step(integrity.stmt) != SQLITE_DONE)
+            fail(CoreErrorCode::RecoveryRequired, "The delivery ledger failed its integrity check");
+    }
+
+    bool hasMetaTable = false;
+    {
+        DeliveryStatement tableCheck;
+        if (prepareReadOnly("SELECT 1 FROM sqlite_master WHERE type='table' AND name='scrobble_meta'", tableCheck) != SQLITE_OK)
+            fail(CoreErrorCode::RecoveryRequired, "The delivery ledger schema is invalid");
+        const int step = sqlite3_step(tableCheck.stmt);
+        if (step == SQLITE_ROW) hasMetaTable = true;
+        else if (step != SQLITE_DONE)
+            fail(CoreErrorCode::RecoveryRequired, "Cannot inspect the delivery ledger schema");
+    }
+
+    if (!hasMetaTable) {
+        if (requireLedger)
+            fail(CoreErrorCode::RecoveryRequired, "The delivery ledger has no verified legacy source");
+        DeliveryStatement anyObject;
+        if (prepareReadOnly("SELECT 1 FROM sqlite_master LIMIT 1", anyObject) != SQLITE_OK)
+            fail(CoreErrorCode::RecoveryRequired, "The delivery ledger schema is invalid");
+        const int step = sqlite3_step(anyObject.stmt);
+        if (step == SQLITE_ROW)
+            fail(CoreErrorCode::RecoveryRequired, "The delivery ledger schema is invalid");
+        if (step != SQLITE_DONE)
+            fail(CoreErrorCode::RecoveryRequired, "Cannot inspect the delivery ledger schema");
+    } else {
+        if (requireLedger) {
+            DeliveryStatement deliveryTableCheck;
+            if (prepareReadOnly("SELECT generation_id,listen_id,destination_id,listened_at,track,ready,sent "
+                    "FROM scrobble_delivery LIMIT 0", deliveryTableCheck) != SQLITE_OK)
+                fail(CoreErrorCode::RecoveryRequired, "The delivery ledger schema is invalid");
+        }
+        DeliveryStatement sourceQuery;
+        if (prepareReadOnly("SELECT value FROM scrobble_meta WHERE generation_id='legacy-installation' AND key='source'",
+                sourceQuery) != SQLITE_OK)
+            fail(CoreErrorCode::RecoveryRequired, "The delivery ledger has no verified legacy source");
+        const int step = sqlite3_step(sourceQuery.stmt);
+        if (step == SQLITE_ROW) {
+            const auto *rawSource = reinterpret_cast<const char *>(sqlite3_column_text(sourceQuery.stmt, 0));
+            const int rawLen = sqlite3_column_bytes(sourceQuery.stmt, 0);
+            const std::string_view recorded = (sqlite3_column_type(sourceQuery.stmt, 0) == SQLITE_TEXT
+                && rawSource && rawLen > 0)
+                ? std::string_view(rawSource, static_cast<std::size_t>(rawLen))
+                : std::string_view{};
+            if (recorded.empty()) {
+                if (requireLedger)
+                    fail(CoreErrorCode::RecoveryRequired, "The delivery ledger has no verified legacy source");
+            } else if (recorded != expectedSourceIdentity) {
+                fail(CoreErrorCode::WrongOwner, "The legacy installation does not own this delivery ledger");
+            }
+        } else if (step == SQLITE_DONE) {
+            if (requireLedger)
+                fail(CoreErrorCode::RecoveryRequired, "The delivery ledger has no verified legacy source");
+        } else {
+            fail(CoreErrorCode::RecoveryRequired, "Cannot read the delivery ledger");
+        }
+    }
+
+    const auto afterMain = inspectDeliveryFile(deliveryFile, true);
+    const auto afterWal = inspectDeliveryFile(walFile, false);
+    const auto afterJournal = inspectDeliveryFile(journalFile, false);
+    if (!afterMain || !deliveryStatUnchanged(*mainInfo, *afterMain)
+        || (walInfo.has_value() != afterWal.has_value())
+        || (walInfo && !deliveryStatUnchanged(*walInfo, *afterWal))
+        || (journalInfo.has_value() != afterJournal.has_value())
+        || (journalInfo && !deliveryStatUnchanged(*journalInfo, *afterJournal)))
+        fail(CoreErrorCode::UnsafePath, "Scrobble delivery database changed during verification");
+}
+
 void checkPreparedFootprint(int fd, bool moved)
 {
     const int copy = ::dup(fd);
@@ -2539,7 +2907,7 @@ CoreResult<QJsonObject> selectLegacyPair(const LegacyPreparation &command, Legac
         }
         std::size_t addedMatches = 0;
         const auto runtime = profileAt(generationDir / "bridge-runtime");
-        const auto validateRuntimeProfile = [&] {
+        const auto validateRuntimeProfile = [&](bool requireDeliveryLedger) {
             try {
                 const auto checked = StoreGeneration::bridgeRuntimeProfile(
                     command.home, QString::fromStdString(generation.text()));
@@ -2548,8 +2916,8 @@ CoreResult<QJsonObject> selectLegacyPair(const LegacyPreparation &command, Legac
                         fail(CoreErrorCode::UnsafePath, "Bridge runtime uses an aliased directory");
                 }
                 if (receipt["delivery_continuity"].toBool()) {
-                    const auto delivery = QDir(checked.state).filePath(QStringLiteral("scrobble-delivery.sqlite"));
-                    StorePaths::checkDatabase(delivery, StorePaths::absolute(checked.root), true);
+                    validateLegacyDeliveryLedger(checked, publicationScratch, command.sourceIdentity,
+                        requireDeliveryLedger, stop);
                 }
             } catch (const StorePaths::Refusal &failure) {
                 fail(CoreErrorCode::UnsafePath, failure.what());
@@ -2558,7 +2926,7 @@ CoreResult<QJsonObject> selectLegacyPair(const LegacyPreparation &command, Legac
         if (!replayed) {
             if (initial) {
                 checkPreparedFootprint(held.fd, moved);
-                validateRuntimeProfile();
+                validateRuntimeProfile(false);
             }
             const auto targetOwner = moved ? owner : GenerationLease::acquire(target.corePath(), true);
             fence(currentPath, [&](const QString &actual) {
@@ -2588,11 +2956,11 @@ CoreResult<QJsonObject> selectLegacyPair(const LegacyPreparation &command, Legac
                     }
                     initializeRuntime(runtime);
                     retainPlayback(runtime);
-                    validateRuntimeProfile();
+                    validateRuntimeProfile(true);
                     syncTree(StorePaths::absolute(runtime.root), stop);
                     sync(held.fd);
                 } else if (publish) {
-                    validateRuntimeProfile();
+                    validateRuntimeProfile(true);
                     retainPlayback(runtime);
                 }
                 checkCancelled(stop);
@@ -2615,7 +2983,7 @@ CoreResult<QJsonObject> selectLegacyPair(const LegacyPreparation &command, Legac
             sync(parent.fd);
         } else {
             if (selected && (action == LegacyCutover::Confirm || action == LegacyCutover::Resume)) {
-                validateRuntimeProfile();
+                validateRuntimeProfile(true);
                 recheck({});
                 retainPlayback(runtime);
             }

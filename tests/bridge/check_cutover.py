@@ -580,6 +580,29 @@ sys.stdin.read()
             act_receipt.write_bytes(valid_act_receipt)
             act_receipt.chmod(0o600)
 
+        # Non-canonical source installation or recovery-point generation in a legacy successor's
+        # activation-receipt.cbor must refuse storage checks, writes, matching replay, and chaining.
+        src_l_inst, src_l_core, src_l_hist = parsed_v2["source"]
+        for bad_label, bad_map, bad_point in (
+            ("legacy-bad-gen", dict(parsed_v2, generation="invalid"),
+             [point[0], src_l_inst, src_l_core, src_l_hist, "invalid", point[5], point[6]]),
+            ("legacy-bad-source-inst", dict(parsed_v2, source=["invalid", src_l_core, src_l_hist]),
+             [point[0], "invalid", src_l_core, src_l_hist, point[4], point[5], point[6]]),
+        ):
+            try:
+                act_receipt.write_bytes(encode_cbor_value(bad_map))
+                act_receipt.chmod(0o600)
+                self.run_cli(prep.APP, "--check-storage", env=self.selected(), expected=2)
+                self.run_cli(prep.CTL, "genre-alias", "set", "blocked", bad_label,
+                             env=self.selected(), expected=1)
+                self.run_cli(prep.CTL, "checkpoint", "activate", *bad_point, adopted, "restored",
+                             "--own-library", "--bridge-successor", adopted, expected=1, env=self.selected())
+                self.run_cli(prep.CTL, "checkpoint", "activate", *point, successor, f"chain-{bad_label}",
+                             "--own-library", "--bridge-successor", adopted, expected=1, env=self.selected())
+            finally:
+                act_receipt.write_bytes(valid_act_receipt)
+                act_receipt.chmod(0o600)
+
         # Chain a second legacy successor (adopted -> successor -> successor2) and verify tampering
         # prior_operation on EITHER hop refuses storage checks, writes, preview, replay, and op reuse.
         second_cmd = [prep.CTL, "checkpoint", "activate", *point, successor, "restored-second",
@@ -1640,6 +1663,170 @@ sys.stdin.read()
         self.assertFalse(recovered["replayed"])
         self.assertTrue(self.cutover("resume")["replayed"])
         self.assertTrue(self.cutover("confirm")["replayed"])
+        self.assertTrue(json.loads(self.run_cli(prep.APP, "--check-storage", env=self.selected()).stdout)["ok"])
+
+    def test_resume_and_confirm_validate_delivery_ledger(self):
+        receipt = self.prepare("delivery-ledger")
+        generation = receipt["generation"]
+        confirmed = self.cutover("confirm")
+        self.assertEqual(confirmed["selected"], generation)
+        self.assertEqual(confirmed["delivery"], "local-ledger")
+        self.assertEqual(self.cutover("rollback")["selected"], "legacy")
+
+        generations = self.data / "generations"
+        pointer = generations / "selected.cbor"
+        rollback_file = generations / ".legacy-rollback.cbor"
+        state = generations / generation / "bridge-runtime/state"
+        witness = state / ".legacy-playback.sqlite"
+        ledger = state / "scrobble-delivery.sqlite"
+        aside_ledger = self.root.parent / "saved-delivery-ledger.sqlite"
+        self.assertTrue(ledger.is_file())
+        self.assertEqual(ledger.stat().st_mode & 0o777, 0o600)
+        valid_rollback = rollback_file.read_bytes()
+        valid_witness = witness.read_bytes()
+        valid_ledger = ledger.read_bytes()
+        with prep.connect(ledger) as db:
+            (orig_source,) = db.execute(
+                "SELECT value FROM scrobble_meta WHERE generation_id='legacy-installation' AND key='source'"
+            ).fetchone()
+        foreign_source = ("1" if orig_source.startswith("0") else "0") * 64
+
+        def write_tampered_ledger(source_value):
+            ledger.write_bytes(valid_ledger)
+            ledger.chmod(0o600)
+            with closing(sqlite3.connect(ledger)) as db, db:
+                if source_value is None:
+                    db.execute(
+                        "DELETE FROM scrobble_meta WHERE generation_id='legacy-installation' AND key='source'"
+                    )
+                else:
+                    db.execute(
+                        "UPDATE scrobble_meta SET value=? WHERE generation_id='legacy-installation' AND key='source'",
+                        (source_value,),
+                    )
+            ledger.chmod(0o600)
+            return ledger.read_bytes()
+
+        # 1. Moving scrobble-delivery.sqlite aside must refuse rolled-back resume without
+        # consuming .legacy-rollback.cbor, publishing selected.cbor, or recreating the ledger.
+        ledger.rename(aside_ledger)
+        try:
+            missing_refusal = self.cutover("resume", 2)
+            self.assertIn("delivery ledger is missing", missing_refusal["issues"][0]["error"])
+            self.assertFalse(pointer.exists())
+            self.assertFalse(ledger.exists())
+            self.assertEqual(rollback_file.read_bytes(), valid_rollback)
+            self.assertEqual(witness.read_bytes(), valid_witness)
+        finally:
+            if not ledger.exists() and aside_ledger.exists():
+                aside_ledger.rename(ledger)
+
+        # 2. Replacing scrobble_meta source with a foreign identity must refuse rolled-back
+        # resume cleanly without mutating the ledger, sidecars, rollback receipt, or witness.
+        foreign_bytes = write_tampered_ledger(foreign_source)
+        foreign_refusal = self.cutover("resume", 2)
+        self.assertIn("does not own this delivery ledger", foreign_refusal["issues"][0]["error"])
+        self.assertFalse(pointer.exists())
+        self.assertEqual(rollback_file.read_bytes(), valid_rollback)
+        self.assertEqual(witness.read_bytes(), valid_witness)
+        self.assertEqual(ledger.read_bytes(), foreign_bytes)
+        self.assertFalse((state / "scrobble-delivery.sqlite-wal").exists())
+        self.assertFalse((state / "scrobble-delivery.sqlite-shm").exists())
+
+        # 3. An uncheckpointed WAL carrying a foreign source while the main file keeps the
+        # original source must also refuse rolled-back resume without touching bridge-runtime/state.
+        ledger.write_bytes(valid_ledger)
+        ledger.chmod(0o600)
+        self.run_cli(sys.executable, "-c", """
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("PRAGMA journal_mode=WAL")
+db.execute("PRAGMA wal_autocheckpoint=0")
+db.execute("UPDATE scrobble_meta SET value=? WHERE generation_id='legacy-installation' AND key='source'", (sys.argv[2],))
+db.commit()
+os._exit(0)
+""", ledger, foreign_source)
+        wal_path = state / "scrobble-delivery.sqlite-wal"
+        shm_path = state / "scrobble-delivery.sqlite-shm"
+        self.assertTrue(wal_path.is_file() and wal_path.stat().st_size > 0)
+        wal_bytes_before = wal_path.read_bytes()
+        wal_refusal = self.cutover("resume", 2)
+        self.assertIn("does not own this delivery ledger", wal_refusal["issues"][0]["error"])
+        self.assertFalse(pointer.exists())
+        self.assertEqual(rollback_file.read_bytes(), valid_rollback)
+        self.assertEqual(witness.read_bytes(), valid_witness)
+        self.assertEqual(wal_path.read_bytes(), wal_bytes_before)
+        for companion in (wal_path, shm_path):
+            if companion.exists():
+                companion.unlink()
+
+        # 4. Missing source metadata and non-private permissions must also refuse rolled-back resume.
+        no_source_bytes = write_tampered_ledger(None)
+        no_source_refusal = self.cutover("resume", 2)
+        self.assertIn("no verified legacy source", no_source_refusal["issues"][0]["error"])
+        self.assertFalse(pointer.exists())
+        self.assertEqual(rollback_file.read_bytes(), valid_rollback)
+        self.assertEqual(ledger.read_bytes(), no_source_bytes)
+
+        ledger.write_bytes(valid_ledger)
+        ledger.chmod(0o644)
+        mode_refusal = self.cutover("resume", 2)
+        self.assertIn("permissions are not private", mode_refusal["issues"][0]["error"])
+        self.assertFalse(pointer.exists())
+        self.assertEqual(rollback_file.read_bytes(), valid_rollback)
+        self.assertEqual(ledger.stat().st_mode & 0o777, 0o644)
+
+        # 5. Restoring the genuine 0600 delivery ledger allows resume to publish selected.cbor.
+        ledger.chmod(0o600)
+        resumed = self.cutover("resume")
+        self.assertEqual(resumed["selected"], generation)
+        self.assertFalse(resumed["replayed"])
+        self.assertTrue(pointer.is_file())
+        self.assertFalse(rollback_file.exists())
+        active_pointer = pointer.read_bytes()
+
+        # 6. While active, missing or foreign-source delivery ledgers must refuse BOTH active
+        # confirm replay and active resume replay without mutating selection or creating files.
+        ledger.rename(aside_ledger)
+        try:
+            self.assertIn("delivery ledger is missing", self.cutover("confirm", 2)["issues"][0]["error"])
+            self.assertIn("delivery ledger is missing", self.cutover("resume", 2)["issues"][0]["error"])
+            self.assertFalse(ledger.exists())
+            self.assertEqual(pointer.read_bytes(), active_pointer)
+            self.assertEqual(witness.read_bytes(), valid_witness)
+        finally:
+            if not ledger.exists() and aside_ledger.exists():
+                aside_ledger.rename(ledger)
+
+        foreign_active_bytes = write_tampered_ledger(foreign_source)
+        self.assertIn("does not own this delivery ledger", self.cutover("confirm", 2)["issues"][0]["error"])
+        self.assertIn("does not own this delivery ledger", self.cutover("resume", 2)["issues"][0]["error"])
+        self.assertEqual(pointer.read_bytes(), active_pointer)
+        self.assertEqual(witness.read_bytes(), valid_witness)
+        self.assertEqual(ledger.read_bytes(), foreign_active_bytes)
+
+        # 7. Interrupted confirm must refuse a foreign-source delivery ledger without overwriting it,
+        # while still recreating and seeding a genuinely missing ledger before publishing selected.cbor.
+        pointer.unlink()
+        interrupted_foreign = self.cutover("confirm", 2)
+        self.assertIn("does not own this delivery ledger", interrupted_foreign["issues"][0]["error"])
+        self.assertFalse(pointer.exists())
+        self.assertEqual(ledger.read_bytes(), foreign_active_bytes)
+
+        ledger.unlink()
+        reseeded = self.cutover("confirm")
+        self.assertEqual(reseeded["selected"], generation)
+        self.assertFalse(reseeded["replayed"])
+        self.assertTrue(pointer.is_file())
+        self.assertTrue(ledger.is_file())
+        self.assertEqual(ledger.stat().st_mode & 0o777, 0o600)
+        with prep.connect(ledger) as db:
+            self.assertEqual(
+                db.execute("SELECT value FROM scrobble_meta WHERE generation_id='legacy-installation' AND key='source'").fetchone(),
+                (orig_source,),
+            )
+        self.assertTrue(self.cutover("confirm")["replayed"])
+        self.assertTrue(self.cutover("resume")["replayed"])
         self.assertTrue(json.loads(self.run_cli(prep.APP, "--check-storage", env=self.selected()).stdout)["ok"])
 
 

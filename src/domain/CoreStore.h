@@ -71,6 +71,14 @@ bool isCanonicalTypeId(std::string_view value, std::string_view expectedPrefix);
 bool isConsistentActivationReconciliation(std::string_view reconciliation,
     std::string_view reconciledListener, std::string_view explicitListener);
 
+// Canonical checkpoint lineage and recovery-point identifier invariant shared
+// across activation and fresh-restore receipt readers.
+bool isCanonicalReceiptLineage(std::string_view sourceInstallation,
+    std::string_view sourceCoreOrigin, std::string_view sourceHistoryOrigin,
+    std::string_view installedInstallation,
+    std::string_view installedCoreOrigin, std::string_view installedHistoryOrigin,
+    std::string_view pointGeneration);
+
 class CorePath {
 public:
     const GenerationId &generationId() const { return generation; }

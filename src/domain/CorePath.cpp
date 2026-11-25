@@ -366,6 +366,27 @@ bool isConsistentActivationReconciliation(std::string_view reconciliation,
     return false;
 }
 
+bool isCanonicalReceiptLineage(std::string_view sourceInstallation,
+    std::string_view sourceCoreOrigin, std::string_view sourceHistoryOrigin,
+    std::string_view installedInstallation,
+    std::string_view installedCoreOrigin, std::string_view installedHistoryOrigin,
+    std::string_view pointGeneration)
+{
+    return GenerationId::parse(sourceInstallation).has_value()
+        && GenerationId::parse(installedInstallation).has_value()
+        && isCanonicalTypeId(pointGeneration, "generation")
+        && isCanonicalTypeId(sourceCoreOrigin, "origin")
+        && isCanonicalTypeId(sourceHistoryOrigin, "origin")
+        && sourceCoreOrigin != sourceHistoryOrigin
+        && isCanonicalTypeId(installedCoreOrigin, "origin")
+        && isCanonicalTypeId(installedHistoryOrigin, "origin")
+        && installedCoreOrigin != installedHistoryOrigin
+        && installedCoreOrigin != sourceCoreOrigin
+        && installedCoreOrigin != sourceHistoryOrigin
+        && installedHistoryOrigin != sourceCoreOrigin
+        && installedHistoryOrigin != sourceHistoryOrigin;
+}
+
 CoreResult<CorePath> CorePath::checked(const AppPaths::Profile &profile, const GenerationId &generation,
     const QString &explicitFile)
 {
@@ -578,21 +599,20 @@ CoreResult<ActivationSelectionReceipt> HistoryPath::readActivationSelectionRecei
                 "Inconsistent listener reconciliation in activation receipt"});
 
         const auto priorGen = GenerationId::parse(*priorText);
-        const auto installedGen = GenerationId::parse(std::get<std::string>((*installed)[0].data));
+        const std::string sourceInstallation = std::get<std::string>((*source)[0].data);
+        const std::string sourceCoreOrigin = std::get<std::string>((*source)[1].data);
+        const std::string sourceHistoryOrigin = std::get<std::string>((*source)[2].data);
+        const std::string installedInstallation = std::get<std::string>((*installed)[0].data);
+        const std::string installedCoreOrigin = std::get<std::string>((*installed)[1].data);
+        const std::string installedHistoryOrigin = std::get<std::string>((*installed)[2].data);
+        const auto installedGen = GenerationId::parse(installedInstallation);
         if (!priorGen || !installedGen || installedGen->text() != validGen->text()
             || priorGen->text() == installedGen->text())
             return std::unexpected(CoreError{CoreErrorCode::Rejected, "Invalid generation lineage in activation receipt"});
-        const std::string sourceCoreOrigin = std::get<std::string>((*source)[1].data);
-        const std::string sourceHistoryOrigin = std::get<std::string>((*source)[2].data);
-        const std::string installedCoreOrigin = std::get<std::string>((*installed)[1].data);
-        const std::string installedHistoryOrigin = std::get<std::string>((*installed)[2].data);
-        if (!isCanonicalTypeId(sourceCoreOrigin, "origin") || !isCanonicalTypeId(sourceHistoryOrigin, "origin")
-            || sourceCoreOrigin == sourceHistoryOrigin
-            || !isCanonicalTypeId(installedCoreOrigin, "origin") || !isCanonicalTypeId(installedHistoryOrigin, "origin")
-            || installedCoreOrigin == installedHistoryOrigin
-            || installedCoreOrigin == sourceCoreOrigin || installedCoreOrigin == sourceHistoryOrigin
-            || installedHistoryOrigin == sourceCoreOrigin || installedHistoryOrigin == sourceHistoryOrigin)
-            return std::unexpected(CoreError{CoreErrorCode::Rejected, "Invalid origin lineage in activation receipt"});
+        if (!isCanonicalReceiptLineage(sourceInstallation, sourceCoreOrigin, sourceHistoryOrigin,
+                installedInstallation, installedCoreOrigin, installedHistoryOrigin, *pointGen))
+            return std::unexpected(CoreError{CoreErrorCode::Rejected,
+                "Invalid checkpoint lineage or recovery point in activation receipt"});
         if (legacyAdoption && !GenerationId::parse(*legacyAdoption))
             return std::unexpected(CoreError{CoreErrorCode::Rejected, "Invalid legacy adoption anchor in activation receipt"});
 
@@ -728,14 +748,19 @@ CoreResult<FreshRestoreSelectionReceipt> HistoryPath::readFreshRestoreReceipt(
         if (!isCanonicalTypeId(*listener, "listener"))
             return std::unexpected(CoreError{CoreErrorCode::Rejected, "Invalid listener ID in restore receipt"});
 
-        const auto installedGen = GenerationId::parse(std::get<std::string>((*installed)[0].data));
-        if (!installedGen)
-            return std::unexpected(CoreError{CoreErrorCode::Rejected, "Invalid generation lineage in restore receipt"});
+        const std::string sourceInstallation = std::get<std::string>((*source)[0].data);
+        const std::string sourceCoreOrigin = std::get<std::string>((*source)[1].data);
+        const std::string sourceHistoryOrigin = std::get<std::string>((*source)[2].data);
+        const std::string installedInstallation = std::get<std::string>((*installed)[0].data);
         const std::string coreOrigin = std::get<std::string>((*installed)[1].data);
         const std::string historyOrigin = std::get<std::string>((*installed)[2].data);
-        if (!isCanonicalTypeId(coreOrigin, "origin") || !isCanonicalTypeId(historyOrigin, "origin")
-            || coreOrigin == historyOrigin)
-            return std::unexpected(CoreError{CoreErrorCode::Rejected, "Invalid origin lineage in restore receipt"});
+        const auto installedGen = GenerationId::parse(installedInstallation);
+        if (!installedGen)
+            return std::unexpected(CoreError{CoreErrorCode::Rejected, "Invalid generation lineage in restore receipt"});
+        if (!isCanonicalReceiptLineage(sourceInstallation, sourceCoreOrigin, sourceHistoryOrigin,
+                installedInstallation, coreOrigin, historyOrigin, *pointGen))
+            return std::unexpected(CoreError{CoreErrorCode::Rejected,
+                "Invalid checkpoint lineage or recovery point in restore receipt"});
 
         Value::Map expected;
         expected.emplace_back(Value{std::string("version")}, Value{std::uint64_t(1)});

@@ -394,7 +394,9 @@ private:
             info.st_nlink != 1 || (info.st_mode & 077))
             fail(QStringLiteral("The existing scratch cut has no valid Muzaiten ownership marker"));
         QStringList known{QStringLiteral("conversion.sqlite"), QStringLiteral("lineage.sqlite"),
-            QStringLiteral("lineage.sqlite-journal"), QString::fromLatin1(muzaiten::domain::legacySelectionStageName)};
+            QStringLiteral("lineage.sqlite-journal"), QString::fromLatin1(muzaiten::domain::legacySelectionStageName),
+            QStringLiteral("scrobble-delivery.sqlite"), QStringLiteral("scrobble-delivery.sqlite-wal"),
+            QStringLiteral("scrobble-delivery.sqlite-shm"), QStringLiteral("scrobble-delivery.sqlite-journal")};
         for (Store store : stores) {
             for (const auto &suffix : {QString(), QStringLiteral("-wal"), QStringLiteral("-shm"), QStringLiteral("-journal")})
                 known.append(mainName(store) + suffix);

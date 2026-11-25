@@ -2782,6 +2782,227 @@ def non_legacy_selection_and_portable_listener(root):
     assert not pa_owner.exists() and not pa_owner_tmp.exists() and not pa_temp_sel.exists()
     check_storage(pa_prof, "selected", status=0)
 
+    # 27. Fresh-profile restore stage reclaim must reject unexpected temp selectors
+    # (including .selected.cbor.tmp), unexpected activation files, and any non-private
+    # (0600-violating) staged file BEFORE unlinking any staged entry or clearing ownership.
+    fs_parent = root / "nl-fresh-stage-reclaim"
+    fs_parent.mkdir(mode=0o700)
+    fs_target = fs_parent / "target"
+    fs_cmd = [ctl, "checkpoint", "restore", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+              fs_target, "op-fresh-stage-reclaim", "--own-library"]
+    fs_initial = json.loads(run(*fs_cmd, env=no_store_env))
+    fs_gen = fs_initial["installed"]["installation"]
+    fs_stage = fs_parent / f".muzaiten-restore-{fs_gen}"
+    fs_target.rename(fs_stage)
+    fs_stage_stat = os.lstat(fs_stage)
+    fs_owner = fs_parent / ".muzaiten-restore.owner"
+    fs_owner_bytes = encode_cbor_value({
+        "version": 1,
+        "kind": "fresh-profile",
+        "stage": fs_stage.name,
+        "dev": fs_stage_stat.st_dev,
+        "ino": fs_stage_stat.st_ino,
+        "target": fs_target.name,
+        "generation": fs_gen,
+        "operation": "op-fresh-stage-reclaim",
+    })
+    fs_owner.write_bytes(fs_owner_bytes)
+    fs_owner.chmod(0o600)
+
+    # (a) Mode-0644 .selected.cbor.tmp under <stage>/data/generations must refuse and preserve
+    # the entire interrupted stage, .selected.cbor.tmp, and .muzaiten-restore.owner untouched.
+    fs_gens = fs_stage / "data/generations"
+    fs_tmp_sel = fs_gens / ".selected.cbor.tmp"
+    fs_tmp_sel.write_bytes(b"unrelated-fresh-temp-selector")
+    fs_tmp_sel.chmod(0o644)
+    before_fs_0644 = snapshot_tree(fs_parent)
+    run(*fs_cmd, env=no_store_env, status=1)
+    assert not fs_target.exists()
+    assert snapshot_tree(fs_parent) == before_fs_0644
+    assert fs_tmp_sel.read_bytes() == b"unrelated-fresh-temp-selector"
+    assert (fs_tmp_sel.stat().st_mode & 0o777) == 0o644
+    assert fs_owner.read_bytes() == fs_owner_bytes
+
+    # (b) Even mode-0600 .selected.cbor.tmp is unexpected in a fresh-profile stage and must refuse.
+    fs_tmp_sel.chmod(0o600)
+    before_fs_0600 = snapshot_tree(fs_parent)
+    run(*fs_cmd, env=no_store_env, status=1, contains="Unexpected file in interrupted restore generations directory")
+    assert not fs_target.exists()
+    assert snapshot_tree(fs_parent) == before_fs_0600
+    fs_tmp_sel.unlink()
+
+    # (c) Non-private (0644) legitimate files nested anywhere inside the stage must refuse
+    # before any recursive unlinking occurs.
+    for nested_file in (
+        fs_gens / "selected.cbor",
+        fs_stage / "checkpoint-restore.cbor",
+        fs_gens / fs_gen / "core.sqlite",
+    ):
+        orig_mode = nested_file.stat().st_mode & 0o777
+        nested_file.chmod(0o644)
+        try:
+            before_nested = snapshot_tree(fs_parent)
+            run(*fs_cmd, env=no_store_env, status=1, contains="Unexpected file in interrupted restore staging directory")
+            assert not fs_target.exists()
+            assert snapshot_tree(fs_parent) == before_nested
+        finally:
+            nested_file.chmod(orig_mode)
+
+    # (d) Unexpected activation receipt or stray profile file inside the fresh stage must refuse
+    # before any unlinking occurs.
+    for stray_file in (
+        fs_gens / fs_gen / "activation-receipt.cbor",
+        fs_stage / "state/stray-file",
+    ):
+        stray_file.write_bytes(b"unexpected-fresh-stage-entry")
+        stray_file.chmod(0o600)
+        try:
+            before_stray = snapshot_tree(fs_parent)
+            run(*fs_cmd, env=no_store_env, status=1)
+            assert not fs_target.exists()
+            assert snapshot_tree(fs_parent) == before_stray
+        finally:
+            stray_file.unlink()
+
+    # (e) Positive control: once only authentic 0600/0700 fresh-stage contents remain, retry
+    # reclaims the interrupted stage cleanly and publishes a valid replacement profile.
+    fs_recovered = json.loads(run(*fs_cmd, env=no_store_env))
+    assert not fs_recovered["replayed"]
+    assert fs_recovered["installed"]["installation"] != fs_gen
+    assert fs_target.is_dir() and not fs_stage.exists() and not fs_owner.exists()
+    check_storage(fs_target, "selected", status=0)
+
+    # 28. Receipt decoders must validate canonical source installation (localgen_...),
+    # source/installed origins (origin_...), and recovery-point generation (generation_...)
+    # across both fresh-restore and activation receipts before storage checks, replay,
+    # preview, or successor publication, while preserving valid offline replay.
+    ci_prof = root / "nl-canonical-receipt-ids"
+    ci_restore_cmd = [ctl, "checkpoint", "restore", folder_b, *lineage(sum_b), tip_b["generation"], tip_b["sha256"],
+                      ci_prof, "op-ci-root", "--own-library"]
+    ci_root = json.loads(run(*ci_restore_cmd, env=no_store_env))
+    g0_ci = ci_root["installed"]["installation"]
+    ci_env = selected_env(ci_prof, "selected")
+    ci_gens = ci_prof / "data/generations"
+    ci_root_receipt_path = ci_prof / "checkpoint-restore.cbor"
+    orig_ci_root_receipt = ci_root_receipt_path.read_bytes()
+    ci_root_map = decode_cbor_map(orig_ci_root_receipt)
+    src_b_inst, src_b_core, src_b_hist = ci_root_map["source"]
+    inst_ci_core = ci_root_map["installed"][1]
+
+    fresh_mutations = (
+        ("fresh-bad-point-gen", dict(ci_root_map, generation="invalid"),
+         [src_b_inst, src_b_core, src_b_hist], "invalid"),
+        ("fresh-wrong-prefix-gen", dict(ci_root_map, generation=src_b_inst),
+         [src_b_inst, src_b_core, src_b_hist], src_b_inst),
+        ("fresh-bad-source-inst", dict(ci_root_map, source=["invalid", src_b_core, src_b_hist]),
+         ["invalid", src_b_core, src_b_hist], tip_b["generation"]),
+        ("fresh-bad-source-core", dict(ci_root_map, source=[src_b_inst, "invalid", src_b_hist]),
+         [src_b_inst, "invalid", src_b_hist], tip_b["generation"]),
+        ("fresh-bad-source-hist", dict(ci_root_map, source=[src_b_inst, src_b_core, "invalid"]),
+         [src_b_inst, src_b_core, "invalid"], tip_b["generation"]),
+        ("fresh-dup-source-origin", dict(ci_root_map, source=[src_b_inst, src_b_core, src_b_core]),
+         [src_b_inst, src_b_core, src_b_core], tip_b["generation"]),
+        ("fresh-source-eq-installed-origin", dict(ci_root_map, source=[src_b_inst, inst_ci_core, src_b_hist]),
+         [src_b_inst, inst_ci_core, src_b_hist], tip_b["generation"]),
+    )
+    for label, mutated, match_lineage, match_gen in fresh_mutations:
+        ci_root_receipt_path.write_bytes(encode_cbor_value(mutated))
+        ci_root_receipt_path.chmod(0o600)
+        before_ci = snapshot_tree(ci_gens)
+        check_storage(ci_prof, "selected", status=2)
+        run(ctl, "genre-alias", "set", f"blocked-{label}", "should-fail", env=ci_env, status=1)
+        run(ctl, "checkpoint", "restore", folder_b, *match_lineage, match_gen, tip_b["sha256"],
+            ci_prof, "op-ci-root", "--own-library", env=no_store_env, status=1)
+        run(ctl, "checkpoint", "preview", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+            ci_prof, env=ci_env, status=1)
+        run(ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+            ci_prof, g0_ci, f"op-ci-succ-{label}", "--own-library", "--link-listeners", env=ci_env, status=1)
+        assert snapshot_tree(ci_gens) == before_ci
+
+    # Restore valid fresh-restore receipt and confirm offline replay still succeeds.
+    ci_root_receipt_path.write_bytes(orig_ci_root_receipt)
+    ci_root_receipt_path.chmod(0o600)
+    check_storage(ci_prof, "selected", status=0)
+    offline_b = folder_b.with_name("nl-src-b-offline")
+    folder_b.rename(offline_b)
+    try:
+        assert json.loads(run(*ci_restore_cmd, env=no_store_env)) == dict(ci_root, replayed=True)
+    finally:
+        offline_b.rename(folder_b)
+
+    # Activate g0 -> g1 with explicit --listener so offline replay is supported.
+    ci_act1_cmd = [ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+                   ci_prof, g0_ci, "op-ci-act1", "--own-library", "--link-listeners",
+                   "--listener", sum_a["local_listener"]]
+    ci_act1 = json.loads(run(*ci_act1_cmd, env=ci_env))
+    g1_ci = ci_act1["installed"]["installation"]
+    ci_act1_receipt_path = ci_gens / g1_ci / "activation-receipt.cbor"
+    orig_ci_act1_receipt = ci_act1_receipt_path.read_bytes()
+    ci_act1_map = decode_cbor_map(orig_ci_act1_receipt)
+    src_a_inst, src_a_core, src_a_hist = ci_act1_map["source"]
+
+    act_mutations = (
+        ("act-bad-point-gen", dict(ci_act1_map, generation="invalid"),
+         [src_a_inst, src_a_core, src_a_hist], "invalid"),
+        ("act-wrong-prefix-gen", dict(ci_act1_map, generation=src_a_inst),
+         [src_a_inst, src_a_core, src_a_hist], src_a_inst),
+        ("act-bad-source-inst", dict(ci_act1_map, source=["invalid", src_a_core, src_a_hist]),
+         ["invalid", src_a_core, src_a_hist], tip_a["generation"]),
+        ("act-bad-source-core", dict(ci_act1_map, source=[src_a_inst, "invalid", src_a_hist]),
+         [src_a_inst, "invalid", src_a_hist], tip_a["generation"]),
+        ("act-bad-source-hist", dict(ci_act1_map, source=[src_a_inst, src_a_core, "invalid"]),
+         [src_a_inst, src_a_core, "invalid"], tip_a["generation"]),
+    )
+    for label, mutated, match_lineage, match_gen in act_mutations:
+        ci_act1_receipt_path.write_bytes(encode_cbor_value(mutated))
+        ci_act1_receipt_path.chmod(0o600)
+        before_act = snapshot_tree(ci_gens)
+        check_storage(ci_prof, "selected", status=2)
+        run(ctl, "genre-alias", "set", f"blocked-{label}", "should-fail", env=ci_env, status=1)
+        run(ctl, "checkpoint", "activate", folder_a, *match_lineage, match_gen, tip_a["sha256"],
+            ci_prof, g0_ci, "op-ci-act1", "--own-library", "--link-listeners",
+            "--listener", sum_a["local_listener"], env=ci_env, status=1)
+        run(ctl, "checkpoint", "preview", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+            ci_prof, env=ci_env, status=1)
+        run(ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+            ci_prof, g1_ci, f"op-ci-succ2-{label}", "--own-library", "--link-listeners", env=ci_env, status=1)
+        assert snapshot_tree(ci_gens) == before_act
+
+    # Restore valid activation receipt and confirm offline replay still succeeds.
+    ci_act1_receipt_path.write_bytes(orig_ci_act1_receipt)
+    ci_act1_receipt_path.chmod(0o600)
+    check_storage(ci_prof, "selected", status=0)
+    offline_a2 = folder_a.with_name("nl-src-a-offline-ci")
+    folder_a.rename(offline_a2)
+    try:
+        assert json.loads(run(*ci_act1_cmd, env=ci_env)) == dict(ci_act1, replayed=True)
+    finally:
+        offline_a2.rename(folder_a)
+
+    # Chain g1 -> g2 and verify non-canonical source/point identifiers on ancestor g1 also refuse.
+    ci_act2_cmd = [ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+                   ci_prof, g1_ci, "op-ci-act2", "--own-library", "--link-listeners",
+                   "--listener", sum_a["local_listener"]]
+    ci_act2 = json.loads(run(*ci_act2_cmd, env=ci_env))
+    g2_ci = ci_act2["installed"]["installation"]
+    for label, mutated in (
+        ("anc-bad-point-gen", dict(ci_act1_map, generation="invalid")),
+        ("anc-bad-source-inst", dict(ci_act1_map, source=["invalid", src_a_core, src_a_hist])),
+    ):
+        ci_act1_receipt_path.write_bytes(encode_cbor_value(mutated))
+        ci_act1_receipt_path.chmod(0o600)
+        before_anc = snapshot_tree(ci_gens)
+        check_storage(ci_prof, "selected", status=2)
+        run(ctl, "genre-alias", "set", f"blocked-{label}", "should-fail", env=ci_env, status=1)
+        run(*ci_act2_cmd, env=ci_env, status=1)
+        run(ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+            ci_prof, g2_ci, f"op-ci-act3-{label}", "--own-library", "--link-listeners", env=ci_env, status=1)
+        assert snapshot_tree(ci_gens) == before_anc
+    ci_act1_receipt_path.write_bytes(orig_ci_act1_receipt)
+    ci_act1_receipt_path.chmod(0o600)
+    check_storage(ci_prof, "selected", status=0)
+    assert json.loads(run(*ci_act2_cmd, env=ci_env)) == dict(ci_act2, replayed=True)
+
 
 with TemporaryDirectory(prefix="checkpoint-") as temporary:
     root = Path(temporary)
