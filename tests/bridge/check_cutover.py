@@ -723,6 +723,60 @@ sys.stdin.read()
         self.assertTrue(json.loads(self.run_cli(prep.APP, "--check-storage", env=self.selected()).stdout)["ok"])
         self.assertTrue(json.loads(self.run_cli(*second_cmd, env=self.selected()).stdout)["replayed"])
 
+        # Surviving accepted-write witnesses or other store sidecars on a legacy successor ancestor
+        # must NOT allow treating the ancestor as receipt-only.
+        self.assertTrue((s1_dir / "core.sqlite.accepted").is_file())
+        s1_aside_dir = self.root.parent / "s1-store-aside"
+        s1_aside_dir.mkdir(mode=0o700)
+        moved_s1_files = []
+        for entry in sorted(s1_dir.iterdir()):
+            if entry.name in ("activation-receipt.cbor", ".legacy-successor.json"):
+                continue
+            dest = s1_aside_dir / entry.name
+            entry.rename(dest)
+            moved_s1_files.append((entry.name, dest))
+        try:
+            self.assertEqual(sorted(p.name for p in s1_dir.iterdir()),
+                             [".legacy-successor.json", "activation-receipt.cbor"])
+            # Positive control: a genuinely receipt-only legacy ancestor passes storage checks.
+            self.assertTrue(json.loads(self.run_cli(prep.APP, "--check-storage", env=self.selected()).stdout)["ok"])
+
+            for receipt_label, receipt_bytes in (("contradictory", tampered_s1_receipt), ("valid", valid_act_receipt)):
+                act_receipt.write_bytes(receipt_bytes)
+                act_receipt.chmod(0o600)
+                saved_sel = pointer.read_bytes()
+                sidecars = (
+                    ("core-accepted", "core.sqlite.accepted", (s1_aside_dir / "core.sqlite.accepted").read_bytes()),
+                    ("history-accepted", "history.sqlite.accepted",
+                     b"origin_01m00000000000000000000001\n1\ntoken\n"),
+                    ("core-accepted-stage", "core.sqlite.accepted.stage", b"staged-witness\n"),
+                    ("core-master-journal", "core.sqlite-mj123456", b"master-journal"),
+                )
+                for sc_label, sc_name, sc_bytes in sidecars:
+                    sc_path = s1_dir / sc_name
+                    sc_path.write_bytes(sc_bytes)
+                    sc_path.chmod(0o600)
+                    try:
+                        with self.subTest(legacy_ancestor_sidecar=(receipt_label, sc_label)):
+                            self.run_cli(prep.APP, "--check-storage", env=self.selected(), expected=2)
+                            self.run_cli(prep.CTL, "genre-alias", "set", "blocked",
+                                         f"sc-{receipt_label}-{sc_label}", env=self.selected(), expected=1)
+                            self.run_cli(prep.CTL, "checkpoint", "preview", *point, env=self.selected(), expected=1)
+                            self.run_cli(*second_cmd, expected=1, env=self.selected())
+                            self.run_cli(prep.CTL, "checkpoint", "activate", *point, successor2,
+                                         f"fresh-sc-{receipt_label}-{sc_label}",
+                                         "--own-library", "--bridge-successor", adopted, expected=1, env=self.selected())
+                            self.assertEqual(pointer.read_bytes(), saved_sel)
+                    finally:
+                        sc_path.unlink()
+        finally:
+            for name, aside in moved_s1_files:
+                aside.rename(s1_dir / name)
+            act_receipt.write_bytes(valid_act_receipt)
+            act_receipt.chmod(0o600)
+        self.assertTrue(json.loads(self.run_cli(prep.APP, "--check-storage", env=self.selected()).stdout)["ok"])
+        self.assertTrue(json.loads(self.run_cli(*second_cmd, env=self.selected()).stdout)["replayed"])
+
     def test_unexpected_anchor_activation_receipt_refuses_resume_and_confirm(self):
         receipt = self.prepare("anchor-receipt")
         generation = receipt["generation"]
@@ -1477,6 +1531,113 @@ sys.stdin.read()
 
         # Restoring 0o600 restores clean active resume replay, active confirm replay, and storage checks.
         witness.chmod(0o600)
+        self.assertTrue(self.cutover("resume")["replayed"])
+        self.assertTrue(self.cutover("confirm")["replayed"])
+        self.assertTrue(json.loads(self.run_cli(prep.APP, "--check-storage", env=self.selected()).stdout)["ok"])
+
+    def test_resume_and_confirm_validate_bridge_runtime_profile(self):
+        receipt = self.prepare("runtime-profile")
+        generation = receipt["generation"]
+        self.assertEqual(self.cutover("confirm")["selected"], generation)
+        self.assertEqual(self.cutover("rollback")["selected"], "legacy")
+
+        generations = self.data / "generations"
+        pointer = generations / "selected.cbor"
+        rollback_file = generations / ".legacy-rollback.cbor"
+        runtime = generations / generation / "bridge-runtime"
+        cache_dir = runtime / "cache"
+        config_file = runtime / "config/muzaiten.conf"
+        witness = runtime / "state/.legacy-playback.sqlite"
+        valid_rollback = rollback_file.read_bytes()
+        valid_witness = witness.read_bytes()
+        saved_cache = self.root.parent / "saved-bridge-cache"
+        outside_dir = self.root.parent / "outside-bridge-dir"
+        outside_dir.mkdir(mode=0o700)
+        outside_conf = outside_dir / "muzaiten.conf"
+        outside_conf.write_text("[general]\n", encoding="utf-8")
+
+        # Replacing bridge-runtime/cache with a regular file must refuse rolled-back resume
+        # while keeping .legacy-rollback.cbor and .legacy-playback.sqlite untouched.
+        cache_dir.rename(saved_cache)
+        try:
+            cache_dir.write_bytes(b"not-a-directory")
+            refused_file = self.cutover("resume", 2)
+            self.assertIn("not a directory", refused_file["issues"][0]["error"])
+            self.assertFalse(pointer.exists())
+            self.assertEqual(rollback_file.read_bytes(), valid_rollback)
+            self.assertEqual(witness.read_bytes(), valid_witness)
+            self.assertEqual(cache_dir.read_bytes(), b"not-a-directory")
+
+            # Escaping symlink for bridge-runtime/cache must also refuse rolled-back resume.
+            cache_dir.unlink()
+            cache_dir.symlink_to(outside_dir, target_is_directory=True)
+            refused_escape = self.cutover("resume", 2)
+            self.assertIn("escapes", refused_escape["issues"][0]["error"])
+            self.assertFalse(pointer.exists())
+            self.assertEqual(rollback_file.read_bytes(), valid_rollback)
+            self.assertEqual(witness.read_bytes(), valid_witness)
+
+            # Internal alias symlink for bridge-runtime/cache must also refuse rolled-back resume.
+            cache_dir.unlink()
+            cache_dir.symlink_to(runtime / "data", target_is_directory=True)
+            refused_alias = self.cutover("resume", 2)
+            self.assertIn("aliased directory", refused_alias["issues"][0]["error"])
+            self.assertFalse(pointer.exists())
+            self.assertEqual(rollback_file.read_bytes(), valid_rollback)
+            self.assertEqual(witness.read_bytes(), valid_witness)
+            cache_dir.unlink()
+        finally:
+            if not cache_dir.exists() and not cache_dir.is_symlink():
+                saved_cache.rename(cache_dir)
+
+        # Escaping symlink inside bridge-runtime/config must refuse rolled-back resume.
+        config_file.symlink_to(outside_conf)
+        try:
+            refused_conf = self.cutover("resume", 2)
+            self.assertIn("escapes", refused_conf["issues"][0]["error"])
+            self.assertFalse(pointer.exists())
+            self.assertEqual(rollback_file.read_bytes(), valid_rollback)
+            self.assertEqual(witness.read_bytes(), valid_witness)
+        finally:
+            config_file.unlink()
+
+        # Restoring valid bridge-runtime directories lets resume publish selected.cbor cleanly.
+        resumed = self.cutover("resume")
+        self.assertEqual(resumed["selected"], generation)
+        self.assertFalse(resumed["replayed"])
+        self.assertTrue(pointer.is_file())
+        self.assertFalse(rollback_file.exists())
+        self.assertTrue(json.loads(self.run_cli(prep.APP, "--check-storage", env=self.selected()).stdout)["ok"])
+        active_pointer = pointer.read_bytes()
+
+        # While active, replacing bridge-runtime/cache with a regular file must refuse
+        # active resume replay, active confirm replay, and storage checks without modifying state.
+        cache_dir.rename(saved_cache)
+        try:
+            cache_dir.write_bytes(b"not-a-directory")
+            active_resume = self.cutover("resume", 2)
+            self.assertIn("not a directory", active_resume["issues"][0]["error"])
+            active_confirm = self.cutover("confirm", 2)
+            self.assertIn("not a directory", active_confirm["issues"][0]["error"])
+            self.run_cli(prep.APP, "--check-storage", env=self.selected(), expected=2)
+            self.assertEqual(pointer.read_bytes(), active_pointer)
+            self.assertEqual(witness.read_bytes(), valid_witness)
+
+            # Interrupted confirm retry must also refuse when bridge-runtime/cache is not a directory.
+            pointer.unlink()
+            interrupted_confirm = self.cutover("confirm", 2)
+            self.assertIn("not a directory", interrupted_confirm["issues"][0]["error"])
+            self.assertFalse(pointer.exists())
+            self.assertEqual(witness.read_bytes(), valid_witness)
+            cache_dir.unlink()
+        finally:
+            if not cache_dir.exists() and not cache_dir.is_symlink():
+                saved_cache.rename(cache_dir)
+
+        # Restoring bridge-runtime/cache restores interrupted confirm recovery, replays, and storage checks.
+        recovered = self.cutover("confirm")
+        self.assertEqual(recovered["selected"], generation)
+        self.assertFalse(recovered["replayed"])
         self.assertTrue(self.cutover("resume")["replayed"])
         self.assertTrue(self.cutover("confirm")["replayed"])
         self.assertTrue(json.loads(self.run_cli(prep.APP, "--check-storage", env=self.selected()).stdout)["ok"])

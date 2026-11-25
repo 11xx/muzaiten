@@ -120,14 +120,7 @@ std::optional<QJsonObject> readBridgeReceipt(const QString &path)
 
 AppPaths::Profile bridgeProfile(const AppPaths::Profile &profile, const QString &anchor)
 {
-    const auto root = QDir(profile.data).filePath(QStringLiteral("generations/") + anchor + QStringLiteral("/bridge-runtime"));
-    const auto parent = profile.root.isEmpty() ? StorePaths::ordinaryDataRoot(profile) : StorePaths::isolatedRoot(profile);
-    const auto native = StorePaths::contained(root, parent);
-    if (native != StorePaths::absolute(root))
-        throw StoreGeneration::Refusal(root, QStringLiteral("The bridge runtime directory uses an alias"));
-    AppPaths::Profile result{root, child(root, "data"), child(root, "state"), child(root, "cache"), child(root, "config")};
-    validateContainedProfile(result, native, {});
-    return result;
+    return StoreGeneration::bridgeRuntimeProfile(profile, anchor);
 }
 
 bool validOperationId(std::string_view operation)
@@ -389,6 +382,18 @@ QString StoreGeneration::legacyAdoptionAnchor(const AppPaths::Profile &profile, 
     }
     validateLegacySuccessorChain(profile, parent, inspected.adoption, generation);
     return inspected.adoption.anchor;
+}
+
+AppPaths::Profile StoreGeneration::bridgeRuntimeProfile(const AppPaths::Profile &profile, const QString &anchor)
+{
+    const auto root = QDir(profile.data).filePath(QStringLiteral("generations/") + anchor + QStringLiteral("/bridge-runtime"));
+    const auto parent = profile.root.isEmpty() ? StorePaths::ordinaryDataRoot(profile) : StorePaths::isolatedRoot(profile);
+    const auto native = StorePaths::contained(root, parent);
+    if (native != StorePaths::absolute(root))
+        throw StoreGeneration::Refusal(root, QStringLiteral("The bridge runtime directory uses an alias"));
+    AppPaths::Profile result{root, child(root, "data"), child(root, "state"), child(root, "cache"), child(root, "config")};
+    validateContainedProfile(result, native, {});
+    return result;
 }
 
 std::optional<AppPaths::Profile> StoreGeneration::legacyContinuityProfile() const

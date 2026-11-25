@@ -15,6 +15,7 @@
 #include "musicdata/TransformRecords.h"
 #include "musicdata/Twin.h"
 
+#include <QDir>
 #include <QFile>
 #include <QLockFile>
 
@@ -191,20 +192,33 @@ void writeFreshStageOwner(int parentFd, const FreshStageOwner &owner)
     sync(parentFd);
 }
 
-void clearFreshStageOwner(int parentFd, bool syncParent)
-{
-    if (::unlinkat(parentFd, stageOwnerName, 0) != 0 && errno != ENOENT)
-        ioFailure("Cannot remove restore staging ownership");
-    if (::unlinkat(parentFd, stageOwnerTempName, 0) != 0 && errno != ENOENT)
-        ioFailure("Cannot remove temporary restore staging ownership");
-    if (syncParent) sync(parentFd);
-}
-
 void checkOwnedFileStat(const struct stat &info, bool strictPrivate = false)
 {
     const mode_t forbidden = strictPrivate ? 077 : (S_IWGRP | S_IWOTH);
     if (!S_ISREG(info.st_mode) || info.st_uid != geteuid() || (info.st_mode & forbidden) || info.st_nlink != 1)
         fail(CoreErrorCode::UnsafePath, "Unexpected file in interrupted restore staging directory");
+}
+
+bool hasOwnedTempFile(int parentFd, const char *name, const char *inspectError)
+{
+    struct stat info{};
+    if (::fstatat(parentFd, name, &info, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (errno == ENOENT) return false;
+        ioFailure(inspectError);
+    }
+    checkOwnedFileStat(info, true);
+    return true;
+}
+
+void clearFreshStageOwner(int parentFd, bool syncParent)
+{
+    if (hasOwnedTempFile(parentFd, stageOwnerTempName, "Cannot inspect temporary restore staging ownership")) {
+        if (::unlinkat(parentFd, stageOwnerTempName, 0) != 0 && errno != ENOENT)
+            ioFailure("Cannot remove temporary restore staging ownership");
+    }
+    if (::unlinkat(parentFd, stageOwnerName, 0) != 0 && errno != ENOENT)
+        ioFailure("Cannot remove restore staging ownership");
+    if (syncParent) sync(parentFd);
 }
 
 bool allowedGenerationFile(std::string_view name)
@@ -331,29 +345,25 @@ void removeOwnedFreshStage(int parentFd, const FreshStageOwner &owner)
 
 void removeTempOwnerIfPresent(int parentFd)
 {
-    struct stat info{};
-    if (::fstatat(parentFd, stageOwnerTempName, &info, AT_SYMLINK_NOFOLLOW) != 0) {
-        if (errno == ENOENT) return;
-        ioFailure("Cannot inspect temporary restore staging ownership");
-    }
-    checkOwnedFileStat(info, true);
+    if (!hasOwnedTempFile(parentFd, stageOwnerTempName, "Cannot inspect temporary restore staging ownership"))
+        return;
     if (::unlinkat(parentFd, stageOwnerTempName, 0) != 0 && errno != ENOENT)
         ioFailure("Cannot remove temporary restore staging ownership");
 }
 
 bool reclaimFreshStage(int parentFd)
 {
-    bool changed = false;
-    struct stat tempInfo{};
-    if (::fstatat(parentFd, stageOwnerTempName, &tempInfo, AT_SYMLINK_NOFOLLOW) == 0) {
-        removeTempOwnerIfPresent(parentFd);
-        changed = true;
-    } else if (errno != ENOENT) {
-        ioFailure("Cannot inspect temporary restore staging ownership");
-    }
+    const bool hasTemp = hasOwnedTempFile(parentFd, stageOwnerTempName,
+        "Cannot inspect temporary restore staging ownership");
     const auto raw = readPrivateFileAt(parentFd, stageOwnerName, 4096, CoreErrorCode::UnsafePath,
         "Invalid restore staging ownership file");
-    if (!raw) return changed;
+    if (!raw) {
+        if (hasTemp) {
+            removeTempOwnerIfPresent(parentFd);
+            return true;
+        }
+        return false;
+    }
     const auto owner = decodeFreshStageOwner(*raw);
     removeOwnedFreshStage(parentFd, owner);
     clearFreshStageOwner(parentFd, false);
@@ -817,12 +827,8 @@ void writeUsedStageOwner(int generationsFd, const UsedStageOwner &owner)
 
 void removeTempSelectedIfPresent(int generationsFd)
 {
-    struct stat info{};
-    if (::fstatat(generationsFd, selectedTempName, &info, AT_SYMLINK_NOFOLLOW) != 0) {
-        if (errno == ENOENT) return;
-        ioFailure("Cannot inspect staged selection pointer");
-    }
-    checkOwnedFileStat(info, true);
+    if (!hasOwnedTempFile(generationsFd, selectedTempName, "Cannot inspect staged selection pointer"))
+        return;
     if (::unlinkat(generationsFd, selectedTempName, 0) != 0 && errno != ENOENT)
         ioFailure("Cannot remove staged selection pointer");
 }
@@ -1265,25 +1271,21 @@ bool reclaimUsedStage(const AppPaths::Profile &profile, const fs::path &generati
     const std::optional<SelectedGenerationRecord> &selected, std::string_view protectedPrior,
     const ActivationProgress &progress = {})
 {
-    bool changed = false;
+    const auto validateRecoveryTemps = [&] {
+        const bool hasOwnerTemp = hasOwnedTempFile(generationsFd, stageOwnerTempName,
+            "Cannot inspect temporary activation staging ownership");
+        const bool hasSelectedTemp = hasOwnedTempFile(generationsFd, selectedTempName,
+            "Cannot inspect temporary selection pointer");
+        return std::pair{hasOwnerTemp, hasSelectedTemp};
+    };
+
     const auto raw = readPrivateFileAt(generationsFd, stageOwnerName, 4096, CoreErrorCode::UnsafePath,
         "Invalid activation staging ownership file");
     if (!raw) {
-        struct stat tempInfo{};
-        if (::fstatat(generationsFd, stageOwnerTempName, &tempInfo, AT_SYMLINK_NOFOLLOW) == 0) {
-            removeTempOwnerIfPresent(generationsFd);
-            changed = true;
-        } else if (errno != ENOENT) {
-            ioFailure("Cannot inspect temporary activation staging ownership");
-        }
-        struct stat selTempInfo{};
-        if (::fstatat(generationsFd, selectedTempName, &selTempInfo, AT_SYMLINK_NOFOLLOW) == 0) {
-            removeTempSelectedIfPresent(generationsFd);
-            changed = true;
-        } else if (errno != ENOENT) {
-            ioFailure("Cannot inspect temporary selection pointer");
-        }
-        return changed;
+        const auto [hasOwnerTemp, hasSelectedTemp] = validateRecoveryTemps();
+        if (hasOwnerTemp) removeTempOwnerIfPresent(generationsFd);
+        if (hasSelectedTemp) removeTempSelectedIfPresent(generationsFd);
+        return hasOwnerTemp || hasSelectedTemp;
     }
     UsedStageOwner owner = decodeUsedStageOwner(*raw);
     const auto privateName = usedStageName(owner.stage);
@@ -1305,6 +1307,8 @@ bool reclaimUsedStage(const AppPaths::Profile &profile, const fs::path &generati
             || owner.priorGeneration != selected->priorGeneration)
             fail(CoreErrorCode::RecoveryRequired,
                 "Selected generation conflicts with an interrupted reclaim");
+        // Validate every recovery temporary file before clearing any recovery evidence.
+        (void)validateRecoveryTemps();
         // Activation already published selected.cbor before exiting; keep the published generation.
         removeTempSelectedIfPresent(generationsFd);
         clearFreshStageOwner(generationsFd, false);
@@ -1316,14 +1320,6 @@ bool reclaimUsedStage(const AppPaths::Profile &profile, const fs::path &generati
         fail(CoreErrorCode::RecoveryRequired,
             "Activation ownership record points to a published generation in the selected lineage");
 
-    struct stat tempInfo{};
-    if (::fstatat(generationsFd, stageOwnerTempName, &tempInfo, AT_SYMLINK_NOFOLLOW) == 0) {
-        removeTempOwnerIfPresent(generationsFd);
-        changed = true;
-    } else if (errno != ENOENT) {
-        ioFailure("Cannot inspect temporary activation staging ownership");
-    }
-
     const int presentCount = int(privateExists) + int(publicExists) + int(reclaimExists);
     if (presentCount > 1)
         fail(CoreErrorCode::UnsafePath,
@@ -1333,6 +1329,7 @@ bool reclaimUsedStage(const AppPaths::Profile &profile, const fs::path &generati
         if (privateExists || publicExists)
             fail(CoreErrorCode::UnsafePath,
                 "Reclaiming activation staging generation unexpectedly exists");
+        (void)validateRecoveryTemps();
         removeQuarantinedUsedStage(generationsFd, owner, /*leaseHeld=*/false);
         removeTempSelectedIfPresent(generationsFd);
         clearFreshStageOwner(generationsFd, false);
@@ -1364,6 +1361,8 @@ bool reclaimUsedStage(const AppPaths::Profile &profile, const fs::path &generati
                 fail(CoreErrorCode::RecoveryRequired,
                     "Quarantined activation staging directory may already have been published");
         }
+        (void)validateRecoveryTemps();
+        removeTempOwnerIfPresent(generationsFd);
         owner.reclaiming = true;
         writeUsedStageOwner(generationsFd, owner);
         removeQuarantinedUsedStage(generationsFd, owner, /*leaseHeld=*/false);
@@ -1376,6 +1375,7 @@ bool reclaimUsedStage(const AppPaths::Profile &profile, const fs::path &generati
         if (owner.stagedCut)
             fail(CoreErrorCode::RecoveryRequired,
                 "Prepared activation staging directory is missing");
+        (void)validateRecoveryTemps();
         unlinkStageLock(generationsFd, owner.stage, /*leaseHeld=*/false);
         sync(generationsFd);
         removeTempSelectedIfPresent(generationsFd);
@@ -1416,6 +1416,7 @@ bool reclaimUsedStage(const AppPaths::Profile &profile, const fs::path &generati
             if (!isUnpublishedInFlightStage(profile, generationsFd, generationsDir, owner, privateExists))
                 fail(CoreErrorCode::RecoveryRequired,
                     "Activation staging directory may already have been published");
+            (void)validateRecoveryTemps();
             if (progress) progress(ActivationPhase::BeforeReclaimDelete);
         } else {
             // Private pre-cut staging directory (.muzaiten-stage-<gen>) is outside
@@ -1431,10 +1432,12 @@ bool reclaimUsedStage(const AppPaths::Profile &profile, const fs::path &generati
                     "Activation staging directory may already have been published");
             if (errno != ENOENT)
                 ioFailure("Cannot inspect activation receipt in staged generation");
+            (void)validateRecoveryTemps();
             stageLease = GenerationLease::acquire(stagePath.corePath(), false);
         }
     }
 
+    removeTempOwnerIfPresent(generationsFd);
     (void)quarantineUsedStageDir(generationsFd, owner, sourceName, progress);
     removeQuarantinedUsedStage(generationsFd, owner, /*leaseHeld=*/true);
     stageLease.reset();
@@ -2536,8 +2539,27 @@ CoreResult<QJsonObject> selectLegacyPair(const LegacyPreparation &command, Legac
         }
         std::size_t addedMatches = 0;
         const auto runtime = profileAt(generationDir / "bridge-runtime");
+        const auto validateRuntimeProfile = [&] {
+            try {
+                const auto checked = StoreGeneration::bridgeRuntimeProfile(
+                    command.home, QString::fromStdString(generation.text()));
+                for (const auto &path : {checked.root, checked.data, checked.state, checked.cache, checked.config}) {
+                    if (StorePaths::resolvedPath(path) != StorePaths::absolute(path))
+                        fail(CoreErrorCode::UnsafePath, "Bridge runtime uses an aliased directory");
+                }
+                if (receipt["delivery_continuity"].toBool()) {
+                    const auto delivery = QDir(checked.state).filePath(QStringLiteral("scrobble-delivery.sqlite"));
+                    StorePaths::checkDatabase(delivery, StorePaths::absolute(checked.root), true);
+                }
+            } catch (const StorePaths::Refusal &failure) {
+                fail(CoreErrorCode::UnsafePath, failure.what());
+            }
+        };
         if (!replayed) {
-            if (initial) checkPreparedFootprint(held.fd, moved);
+            if (initial) {
+                checkPreparedFootprint(held.fd, moved);
+                validateRuntimeProfile();
+            }
             const auto targetOwner = moved ? owner : GenerationLease::acquire(target.corePath(), true);
             fence(currentPath, [&](const QString &actual) {
                 if (initial && actual != receipt["pair_seal"].toString())
@@ -2566,11 +2588,11 @@ CoreResult<QJsonObject> selectLegacyPair(const LegacyPreparation &command, Legac
                     }
                     initializeRuntime(runtime);
                     retainPlayback(runtime);
+                    validateRuntimeProfile();
                     syncTree(StorePaths::absolute(runtime.root), stop);
                     sync(held.fd);
                 } else if (publish) {
-                    if (StorePaths::resolvedPath(runtime.state) != StorePaths::absolute(runtime.state))
-                        fail(CoreErrorCode::UnsafePath, "Bridge runtime uses an aliased directory");
+                    validateRuntimeProfile();
                     retainPlayback(runtime);
                 }
                 checkCancelled(stop);
@@ -2593,8 +2615,7 @@ CoreResult<QJsonObject> selectLegacyPair(const LegacyPreparation &command, Legac
             sync(parent.fd);
         } else {
             if (selected && (action == LegacyCutover::Confirm || action == LegacyCutover::Resume)) {
-                if (StorePaths::resolvedPath(runtime.state) != StorePaths::absolute(runtime.state))
-                    fail(CoreErrorCode::UnsafePath, "Bridge runtime uses an aliased directory");
+                validateRuntimeProfile();
                 recheck({});
                 retainPlayback(runtime);
             }

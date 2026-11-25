@@ -2410,6 +2410,8 @@ def non_legacy_selection_and_portable_listener(root):
     id_receipt_path.chmod(0o600)
     check_storage(id_prof, "selected", status=0)
     assert json.loads(run(*id_cmd, env=id_env)) == dict(id_act, replayed=True)
+    # Write on g1 so it carries a real native accepted-write witness before chaining g2.
+    run(ctl, "genre-alias", "set", "g1-witness-alias", "g1-witness-canonical", env=id_env)
 
     # Also chain g0 -> g1 -> g2 and verify tampering installed[1] on ancestor g1 refuses cleanly.
     id_cmd2 = [ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
@@ -2487,6 +2489,67 @@ def non_legacy_selection_and_portable_listener(root):
 
     id_receipt_path.write_bytes(orig_id_receipt)
     id_receipt_path.chmod(0o600)
+    check_storage(id_prof, "selected", status=0)
+    assert json.loads(run(*id_cmd2, env=id_env)) == dict(id_act2, replayed=True)
+
+    # 24c. An ancestor with any surviving store sidecar (including .accepted, .accepted.*,
+    # or SQLite master journals) without both databases must NOT be treated as receipt-only.
+    assert (g1_id_dir / "core.sqlite.accepted").is_file()
+    g1_aside_dir = root / "g1-id-store-aside"
+    g1_aside_dir.mkdir(mode=0o700)
+    moved_g1_files = []
+    for entry in sorted(g1_id_dir.iterdir()):
+        if entry.name == "activation-receipt.cbor":
+            continue
+        dest = g1_aside_dir / entry.name
+        entry.rename(dest)
+        moved_g1_files.append((entry.name, dest))
+    try:
+        assert [p.name for p in g1_id_dir.iterdir()] == ["activation-receipt.cbor"]
+        # Positive control: a genuinely receipt-only ancestor still passes storage checks.
+        check_storage(id_prof, "selected", status=0)
+
+        for receipt_label, receipt_bytes in (("contradictory", tampered_g1_receipt), ("valid", orig_id_receipt)):
+            id_receipt_path.write_bytes(receipt_bytes)
+            id_receipt_path.chmod(0o600)
+            sidecar_cases = (
+                ("core-accepted", "core.sqlite.accepted", (g1_aside_dir / "core.sqlite.accepted").read_bytes()),
+                ("history-accepted", "history.sqlite.accepted", b"origin_01m00000000000000000000001\n1\ntoken\n"),
+                ("core-accepted-stage", "core.sqlite.accepted.stage", b"staged-witness\n"),
+                ("history-master-journal", "history.sqlite-mj123456", b"master-journal"),
+            )
+            for sc_label, sc_name, sc_bytes in sidecar_cases:
+                sc_path = g1_id_dir / sc_name
+                sc_path.write_bytes(sc_bytes)
+                sc_path.chmod(0o600)
+                try:
+                    before_sc = snapshot_tree(id_gens)
+                    check_storage(id_prof, "selected", status=2)
+                    run(ctl, "genre-alias", "set", f"blocked-sc-{receipt_label}-{sc_label}", "should-fail",
+                        env=id_env, status=1)
+                    run(ctl, "checkpoint", "preview", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+                        id_prof, env=id_env, status=1)
+                    run(*id_cmd2, env=id_env, status=1)
+                    run(ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+                        id_prof, g2_id, f"op-id-sc-{receipt_label}-{sc_label}", "--own-library", "--link-listeners",
+                        env=id_env, status=1)
+                    assert snapshot_tree(id_gens) == before_sc
+                finally:
+                    sc_path.unlink()
+    finally:
+        for name, aside in moved_g1_files:
+            aside.rename(g1_id_dir / name)
+        id_receipt_path.write_bytes(orig_id_receipt)
+        id_receipt_path.chmod(0o600)
+
+    # A group-writable accepted-write witness on an ancestor must also be refused.
+    g1_core_acc = g1_id_dir / "core.sqlite.accepted"
+    g1_acc_mode = g1_core_acc.stat().st_mode & 0o777
+    g1_core_acc.chmod(0o660)
+    try:
+        check_storage(id_prof, "selected", status=2)
+    finally:
+        g1_core_acc.chmod(g1_acc_mode)
     check_storage(id_prof, "selected", status=0)
     assert json.loads(run(*id_cmd2, env=id_env)) == dict(id_act2, replayed=True)
 
@@ -2639,11 +2702,84 @@ def non_legacy_selection_and_portable_listener(root):
     pa_owner.unlink()
     pa_temp_sel.unlink()
     assert json.loads(run(*pa_g2_cmd, env=pa_env)) == dict(pa_g2_act, replayed=True)
-    pa_g3_act = json.loads(run(
-        ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
-        pa_prof, g2_pa, "op-pa-g3", "--own-library", "--link-listeners", env=pa_env,
-    ))
-    assert not pa_g3_act["replayed"] and pa_g3_act["installed"]["installation"] not in (g0_pa, g1_pa, g2_pa)
+    with subprocess.Popen(
+        [caller, "activate-phase", "pause", "after-stage-promote",
+         folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+         pa_prof, g2_pa, "op-pa-g3", "link"],
+        env=pa_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ) as paused_g3:
+        try:
+            assert select.select([paused_g3.stdout], [], [], 15)[0]
+            assert paused_g3.stdout.readline() == b"paused\n"
+            saved_g3_owner = pa_owner.read_bytes()
+            saved_g3_temp_sel = pa_temp_sel.read_bytes()
+            paused_g3.stdin.write(b"\n")
+            paused_g3.stdin.flush()
+            out, err = paused_g3.communicate(timeout=35)
+            assert paused_g3.returncode == 0, (out, err)
+            pa_g3_act = json.loads(out.decode())
+            g3_pa = pa_g3_act["installed"]["installation"]
+            assert not pa_g3_act["replayed"]
+        finally:
+            if paused_g3.poll() is None:
+                paused_g3.kill()
+                paused_g3.communicate(timeout=15)
+    assert g3_pa not in (g0_pa, g1_pa, g2_pa)
+    check_storage(pa_prof, "selected", status=0)
+
+    # 26b. Post-publication replay with a matching published owner must validate
+    # .muzaiten-restore.owner.tmp and .selected.cbor.tmp before clearing any recovery evidence.
+    pa_owner_tmp = pa_gens / ".muzaiten-restore.owner.tmp"
+    pa_g3_cmd = [ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+                 pa_prof, g2_pa, "op-pa-g3", "--own-library", "--link-listeners"]
+    unrelated_tmp_bytes = b"unrelated-temp-owner-bytes"
+
+    # (a) Non-private (0o644) .muzaiten-restore.owner.tmp alongside authentic matching owner and valid .selected.cbor.tmp.
+    pa_owner.write_bytes(saved_g3_owner)
+    pa_owner.chmod(0o600)
+    pa_temp_sel.write_bytes(saved_g3_temp_sel)
+    pa_temp_sel.chmod(0o600)
+    pa_owner_tmp.write_bytes(unrelated_tmp_bytes)
+    pa_owner_tmp.chmod(0o644)
+    before_bad_owner_tmp = snapshot_tree(pa_gens)
+    run(*pa_g3_cmd, env=pa_env, status=1, contains="Unexpected file in interrupted restore staging directory")
+    assert snapshot_tree(pa_gens) == before_bad_owner_tmp
+    assert pa_owner_tmp.read_bytes() == unrelated_tmp_bytes
+    assert (pa_owner_tmp.stat().st_mode & 0o777) == 0o644
+    assert pa_owner.read_bytes() == saved_g3_owner
+    assert pa_temp_sel.read_bytes() == saved_g3_temp_sel
+
+    # (b) Symlink at .muzaiten-restore.owner.tmp alongside authentic matching owner.
+    pa_owner_tmp.unlink()
+    outside_target = root / "pa-outside-owner-tmp"
+    outside_target.write_bytes(b"outside-data")
+    pa_owner_tmp.symlink_to(outside_target)
+    run(*pa_g3_cmd, env=pa_env, status=1, contains="Unexpected file in interrupted restore staging directory")
+    assert pa_owner_tmp.is_symlink() and os.readlink(pa_owner_tmp) == str(outside_target)
+    assert pa_owner.read_bytes() == saved_g3_owner
+    assert pa_temp_sel.read_bytes() == saved_g3_temp_sel
+    assert outside_target.read_bytes() == b"outside-data"
+    pa_owner_tmp.unlink()
+
+    # (c) Valid 0o600 .muzaiten-restore.owner.tmp alongside non-private (0o644) .selected.cbor.tmp.
+    pa_owner_tmp.write_bytes(saved_g3_owner)
+    pa_owner_tmp.chmod(0o600)
+    pa_temp_sel.chmod(0o644)
+    before_bad_sel_tmp = snapshot_tree(pa_gens)
+    run(*pa_g3_cmd, env=pa_env, status=1, contains="Unexpected file in interrupted restore staging directory")
+    assert snapshot_tree(pa_gens) == before_bad_sel_tmp
+    assert pa_owner.read_bytes() == saved_g3_owner
+    assert pa_owner_tmp.read_bytes() == saved_g3_owner
+    assert (pa_temp_sel.stat().st_mode & 0o777) == 0o644
+
+    # (d) Restoring strict 0o600 permissions on recovery temp files allows replay to clean them cleanly.
+    pa_temp_sel.chmod(0o600)
+    pa_g3_replayed = json.loads(run(*pa_g3_cmd, env=pa_env))
+    assert pa_g3_replayed["replayed"] is True
+    assert pa_g3_replayed["operation"] == "op-pa-g3"
+    assert pa_g3_replayed["prior_generation"] == g2_pa
+    assert pa_g3_replayed["installed"] == pa_g3_act["installed"]
+    assert not pa_owner.exists() and not pa_owner_tmp.exists() and not pa_temp_sel.exists()
     check_storage(pa_prof, "selected", status=0)
 
 

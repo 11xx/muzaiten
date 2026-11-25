@@ -30,6 +30,7 @@ public:
     void checkAdoptionProfile() const;
     static bool interruptedLegacyAdoption(const AppPaths::Profile &profile);
     static QString legacyAdoptionAnchor(const AppPaths::Profile &profile, const QString &generation);
+    static AppPaths::Profile bridgeRuntimeProfile(const AppPaths::Profile &profile, const QString &anchor);
     std::optional<AppPaths::Profile> legacyContinuityProfile() const;
     QString legacySourceIdentity() const;
 

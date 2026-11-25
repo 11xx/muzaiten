@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <dirent.h>
 #include <fcntl.h>
 #include <memory>
 #include <set>
@@ -302,6 +303,20 @@ bool verifyInstalledPairIdentity(const fs::path &coreFile, const fs::path &histo
             return false;
     }
     return true;
+}
+
+bool isRecognizedAncestorStoreEntry(std::string_view name)
+{
+    for (const std::string_view base : {"core.sqlite", "history.sqlite"}) {
+        if (name == base) return true;
+        if (name.starts_with(base)) {
+            const auto suffix = name.substr(base.size());
+            if (suffix == "-wal" || suffix == "-shm" || suffix == "-journal" || suffix == ".lock"
+                || suffix == ".accepted" || suffix.starts_with(".accepted.") || suffix.starts_with("-mj"))
+                return true;
+        }
+    }
+    return false;
 }
 
 bool verifyFreshRestoreRootStores(const fs::path &coreFile, const fs::path &historyFile,
@@ -762,17 +777,52 @@ CoreResult<void> HistoryPath::verifyOptionalAncestorStores(
     if (!path)
         return std::unexpected(path.error());
     try {
-        const auto hasFootprint = [](const fs::path &database) {
-            for (const auto *suffix : {"", "-wal", "-shm", "-journal", ".lock"}) {
-                if (StorePaths::privateFile(database.native() + suffix).has_value())
-                    return true;
+        const auto dirPath = path->core.file.parent_path();
+        const int dirFd = ::open(dirPath.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (dirFd < 0) {
+            return std::unexpected(CoreError{
+                errno == ELOOP || errno == ENOTDIR ? CoreErrorCode::UnsafePath : CoreErrorCode::Storage,
+                "Cannot open ancestor store generation directory"});
+        }
+        struct stat dirInfo{};
+        if (::fstat(dirFd, &dirInfo) != 0 || !S_ISDIR(dirInfo.st_mode)
+            || dirInfo.st_uid != geteuid() || (dirInfo.st_mode & 077)) {
+            ::close(dirFd);
+            return std::unexpected(CoreError{CoreErrorCode::UnsafePath,
+                "Invalid ancestor store generation directory"});
+        }
+        DIR *stream = ::fdopendir(dirFd);
+        if (!stream) {
+            ::close(dirFd);
+            return std::unexpected(CoreError{CoreErrorCode::Storage,
+                "Cannot read ancestor store generation directory"});
+        }
+        struct DirGuard {
+            DIR *dir;
+            ~DirGuard() { ::closedir(dir); }
+        } dirGuard{stream};
+
+        bool hasFootprint = false;
+        errno = 0;
+        while (const auto *entry = ::readdir(stream)) {
+            const std::string_view name(entry->d_name);
+            if (name == "." || name == ".." || !isRecognizedAncestorStoreEntry(name)) {
+                errno = 0;
+                continue;
             }
-            return false;
-        };
+            if (StorePaths::privateFile(dirPath / name).has_value())
+                hasFootprint = true;
+            errno = 0;
+        }
+        if (errno != 0) {
+            return std::unexpected(CoreError{CoreErrorCode::Storage,
+                "Cannot scan ancestor store generation directory"});
+        }
+
         const bool hasCore = StorePaths::privateFile(path->core.file).has_value();
         const bool hasHistory = StorePaths::privateFile(path->file).has_value();
         if (!hasCore && !hasHistory) {
-            if (hasFootprint(path->core.file) || hasFootprint(path->file))
+            if (hasFootprint)
                 return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
                     "Selected store generation lineage has an incomplete ancestor store pair"});
             return {};
