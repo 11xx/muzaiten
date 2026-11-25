@@ -381,6 +381,10 @@ def main(coordinator, caller, codec, native, reference=None):
         overlap.admit("seed", row("recording"))
         print(overlap.owner("lifecycle", RECORDING))
         assert state(overlap.file, "SELECT client_id FROM ops_command ORDER BY client_id")[0][0] == ("close-drain",)
+        observers = client("observers")
+        observers.owner("init")
+        observers.admit("seed", row("recording"))
+        print(observers.owner("transient-observers", RECORDING))
         edit_oracle(client("edit"), Fixture(codec), native, reference, root)
         measure(client("cost"))
 

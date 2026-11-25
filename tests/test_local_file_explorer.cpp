@@ -597,6 +597,7 @@ private slots:
     void portableImportDesktop();
     void legacyPlaylistIngress();
     void personalRatingControls();
+    void playerBarPersonalEditsSurviveFrontierAdvances();
     void remoteMetadataRedaction();
     void coreHistoryDesktop();
 };
@@ -3708,6 +3709,300 @@ void LocalFileExplorerTest::personalRatingControls()
     QTest::mouseClick(ratingStrip(ordinary), Qt::LeftButton, Qt::NoModifier, QPoint(49, 11));
     QTRY_COMPARE(radioQuery(ordinary, [a](AppCore &core) { return core.database()->trackRatingSnapshot(a).userRating0To100; }), 50);
     QVERIFY(ordinary.shutdown());
+}
+
+void LocalFileExplorerTest::playerBarPersonalEditsSurviveFrontierAdvances()
+{
+    using domain::PersonalState;
+    using domain::Preference;
+    QTemporaryDir state, media;
+    QVERIFY(state.isValid() && media.isValid());
+    const auto priorRoot = qgetenv("MUZAITEN_STATE_ROOT");
+    const QScopeGuard restore([priorRoot] { qputenv("MUZAITEN_STATE_ROOT", priorRoot); });
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+    const auto stores = StoreGeneration::select();
+    const auto generation = domain::GenerationId::mint();
+    QVERIFY(initializePair(stores.profile(), generation));
+    const auto pair = domain::HistoryPath::checked(stores.profile(), generation);
+    QVERIFY(pair);
+
+    EditionFixture edition;
+    const auto a = media.filePath(u"01-opening.wav"_s);
+    const auto b = media.filePath(u"02-second.wav"_s);
+    edition.firstCopies = {a};
+    edition.second = b;
+    constexpr auto mbid = "42084d2c-a2fd-415d-a316-cf568eb5d399";
+    QVERIFY(taggedAudio(a, mbid, "Frontier first", "1/1", "1/2"));
+    QVERIFY(taggedAudio(b, mbid, "Frontier second", "1/1", "2/2"));
+    QVERIFY(seedEditions(stores.profile(), generation, media.path(), {edition}));
+    const auto factory = [] { return new RuntimeTest::InertPlayback; };
+    {
+        NavigationFixture desktop(factory, RuntimeHost::Mode::Threaded);
+        QVERIFY(desktop.start({}, 10000, &generation));
+        QVERIFY(awaitScan(desktop, media.path()));
+        QVERIFY(desktop.shutdown());
+    }
+
+    const auto first = edition.recording1.toStdString();
+    const auto held = [&](const std::string &subject) {
+        const auto core = domain::CoreStore::open(pair->corePath());
+        const auto install = core->installation();
+        const std::array subjects{subject};
+        auto view = core->personalViews(install->listener, subjects);
+        return std::move(view->front());
+    };
+    const auto currentFrontier = [&] {
+        return domain::CoreStore::open(pair->corePath())->installation()->frontier;
+    };
+    const auto installation = *domain::CoreStore::open(pair->corePath())->installation();
+
+    NavigationFixture desktop(factory, RuntimeHost::Mode::Threaded);
+    QVERIFY2(desktop.start({}, 10000, &generation), qPrintable(desktop.startupError()));
+    desktop.showWindow();
+    desktop.window()->resize(1160, 760);
+    desktop.window()->activateWindow();
+    auto *table = desktop.window()->findChild<TrackTable *>();
+    auto *grid = desktop.window()->findChild<AlbumGrid *>();
+    QVERIFY(table && grid);
+    QTRY_COMPARE(grid->rowCount(), 1);
+    grid->setCurrentRow(0);
+    grid->activateCurrentAlbum();
+    QTRY_COMPARE(table->rowCount(), 2);
+    const QVector tracks{panelTrack(table, 0), panelTrack(table, 1)};
+    desktop.client()->post([tracks](AppCore &core) {
+        core.player()->resetQueue(tracks);
+        core.player()->playAt(0, false, true);
+    });
+    QTRY_COMPARE(desktop.client()->player()->currentTrack().path, a);
+    auto *heart = desktop.window()->findChild<QToolButton *>(u"playerPreference"_s);
+    auto *clear = desktop.window()->findChild<QToolButton *>(u"playerClearDislike"_s);
+    auto *strip = desktop.window()->findChild<QWidget *>(u"playerRating"_s);
+    auto *details = desktop.window()->findChild<QToolButton *>(u"playerPersonalDetails"_s);
+    QVERIFY(heart && clear && strip && details);
+    QTRY_VERIFY(heart->isVisible() && details->isVisible());
+
+    int catalogueSignals = 0;
+    QObject::connect(desktop.client(), &CoreClient::localCatalogueChanged, desktop.window(), [&] {
+        ++catalogueSignals;
+    });
+
+    const auto submitCore = [&](domain::CoreCommand command) -> bool {
+        auto done = std::make_shared<std::atomic_bool>(false);
+        auto ok = std::make_shared<std::atomic_bool>(false);
+        desktop.client()->post([command = std::move(command), done, ok](AppCore &core) mutable {
+            const auto sent = core.m_catalogueOwner->submit(&core, std::move(command),
+                [done, ok](domain::CoreResult<domain::CoreCommandOutcome> result) {
+                    ok->store(result.has_value());
+                    done->store(true);
+                });
+            if (!sent) done->store(true);
+        });
+        return QTest::qWaitFor([&] { return done->load(); }, 5000) && ok->load();
+    };
+    const auto submitGenre = [&](domain::GenreSettingsEdit edit) -> bool {
+        auto done = std::make_shared<std::atomic_bool>(false);
+        auto ok = std::make_shared<std::atomic_bool>(false);
+        desktop.client()->post([edit = std::move(edit), done, ok](AppCore &core) mutable {
+            core.editGenreSettings(std::move(edit), &core, [done, ok](domain::CoreResult<QString> result) {
+                ok->store(result.has_value());
+                done->store(true);
+            });
+        });
+        return QTest::qWaitFor([&] { return done->load(); }, 5000) && ok->load();
+    };
+    const auto queueInput = [&](const std::string &recording) {
+        auto body = md::object();
+        auto display = md::object();
+        md::setMember(display, "title", md::stringValue("Frontier first"));
+        md::setMember(display, "artist", md::stringValue("Fixture Artist"));
+        md::setMember(display, "album", md::stringValue("Fixture Album"));
+        md::setMember(display, "duration_ms", md::Value{std::uint64_t{800}});
+        md::setMember(body, "display", std::move(display));
+        md::setMember(body, "status", md::stringValue("resolved"));
+        md::setMember(body, "recording", md::stringValue(recording));
+        return domain::QueueOccurrenceInput{{}, {md::encodeRecord(body)}};
+    };
+
+    // Wait for QueueSession's automatic 500 ms queue save to advance Core's frontier without
+    // emitting localCatalogueChanged, then click Like in PlayerBar.
+    const auto frontierBeforeAutoSave = currentFrontier();
+    const auto signalsBeforeAutoSave = catalogueSignals;
+    QTRY_VERIFY_WITH_TIMEOUT(currentFrontier() > frontierBeforeAutoSave, 3000);
+    const auto currentQueue = domain::CoreStore::open(pair->corePath())->currentQueue();
+    QVERIFY(currentQueue && *currentQueue);
+    const auto currentQueueKey = (*currentQueue)->metadata.key;
+    QVERIFY(submitCore({md::TypeId::mint("edit").format(),
+        domain::QueueCommand{domain::UpdateQueueCursor{currentQueueKey, 0, 1}}, {}}));
+    QCOMPARE(catalogueSignals, signalsBeforeAutoSave);
+    QTest::mouseClick(heart, Qt::LeftButton);
+    QTRY_VERIFY_WITH_TIMEOUT(held(first).preference.value == Preference::Like, 5000);
+    QTRY_COMPARE(heart->accessibleName(), u"Clear like"_s);
+
+    // Advance Core's frontier via playlist and genre-settings writes, then trigger Dislike from PlayerBar.
+    const auto frontierBeforeDislike = currentFrontier();
+    const auto signalsBeforeDislike = catalogueSignals;
+    std::string playlistId;
+    {
+        auto done = std::make_shared<std::atomic_bool>(false);
+        auto created = std::make_shared<std::string>();
+        desktop.client()->post([done, created](AppCore &core) {
+            const auto sent = core.m_catalogueOwner->submit(&core,
+                domain::CoreCommand{md::TypeId::mint("edit").format(),
+                    domain::PlaylistCommand{domain::CreatePlaylist{"Frontier check", {}}}, {}},
+                [done, created](domain::CoreResult<domain::CoreCommandOutcome> result) {
+                    if (result && result->playlistId) *created = *result->playlistId;
+                    done->store(true);
+                });
+            if (!sent) done->store(true);
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(done->load(), 5000);
+        playlistId = *created;
+    }
+    QVERIFY(!playlistId.empty());
+    QVERIFY(submitGenre(domain::EditGenreAlias{u"alt rock"_s, u"rock"_s}));
+    QVERIFY(submitGenre(domain::EditIgnoredRadioGenre{u"spoken"_s, true, false}));
+    QVERIFY(currentFrontier() >= frontierBeforeDislike + 3);
+    QCOMPARE(catalogueSignals, signalsBeforeDislike);
+    {
+        bool triggeredDislike = false;
+        QTimer pick;
+        pick.setInterval(10);
+        QObject::connect(&pick, &QTimer::timeout, heart, [&] {
+            auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+            if (!menu) return;
+            for (auto *action : menu->actions()) {
+                if (action->text() != u"Dislike"_s) continue;
+                pick.stop();
+                action->trigger();
+                triggeredDislike = true;
+                menu->close();
+                return;
+            }
+        });
+        QTimer::singleShot(3000, heart, [] {
+            if (auto *menu = QApplication::activePopupWidget()) menu->close();
+        });
+        pick.start();
+        heart->showMenu();
+        QVERIFY(triggeredDislike);
+    }
+    QTRY_VERIFY_WITH_TIMEOUT(held(first).preference.value == Preference::Dislike, 5000);
+    QTRY_VERIFY(clear->isVisible());
+
+    // Advance Core's frontier via UpdateQueueCursor, playlist rename, and genre alias removal, then click Clear.
+    const auto frontierBeforeClear = currentFrontier();
+    const auto signalsBeforeClear = catalogueSignals;
+    QVERIFY(submitCore({md::TypeId::mint("edit").format(),
+        domain::QueueCommand{domain::UpdateQueueCursor{currentQueueKey, 0, 1}}, {}}));
+    QVERIFY(submitCore({md::TypeId::mint("edit").format(),
+        domain::PlaylistCommand{domain::UpdatePlaylist{playlistId, "Frontier renamed", {}}}, {}}));
+    QVERIFY(submitGenre(domain::EditGenreAlias{u"alt rock"_s, std::nullopt}));
+    QVERIFY(currentFrontier() >= frontierBeforeClear + 3);
+    QCOMPARE(catalogueSignals, signalsBeforeClear);
+    QTest::mouseClick(clear, Qt::LeftButton);
+    QTRY_COMPARE(held(first).preference.state, PersonalState::Cleared);
+    QTRY_VERIFY(!clear->isVisible());
+
+    // Advance Core's frontier via ReplaceCurrentQueue, playlist edit, and genre edit, then click Stars.
+    const auto frontierBeforeStars = currentFrontier();
+    const auto signalsBeforeStars = catalogueSignals;
+    domain::QueueMetadata replaceMeta;
+    replaceMeta.key = currentQueueKey;
+    replaceMeta.currentIndex = 0;
+    replaceMeta.playNextIndex = 1;
+    QVERIFY(submitCore({md::TypeId::mint("edit").format(),
+        domain::QueueCommand{domain::ReplaceCurrentQueue{
+            std::move(replaceMeta),
+            {queueInput(first), queueInput(edition.recording2.toStdString())}}}, {}}));
+    QVERIFY(submitCore({md::TypeId::mint("edit").format(),
+        domain::PlaylistCommand{domain::UpdatePlaylist{playlistId, "Frontier third", {}}}, {}}));
+    QVERIFY(submitGenre(domain::EditIgnoredRadioGenre{u"spoken"_s, false, false}));
+    QVERIFY(currentFrontier() >= frontierBeforeStars + 3);
+    QCOMPARE(catalogueSignals, signalsBeforeStars);
+    QTest::mouseClick(strip, Qt::LeftButton, Qt::NoModifier, QPoint(49, 11));
+    QTRY_COMPARE(held(first).active.score, std::optional<unsigned>(50));
+    QTRY_VERIFY(strip->toolTip().contains(u"50/100"_s));
+
+    // Negative control 1: competing rating write invalidates an already-open conflict dialog's snapshot.
+    const auto importedOrigin = mintId("origin");
+    const auto competingHead = mintId("annotation");
+    {
+        domain::AdmitCatalogue batch;
+        batch.origin = importedOrigin.toStdString();
+        const QJsonObject body{{"id", competingHead}, {"origin", importedOrigin}, {"subject", edition.recording1},
+            {"listener", QString::fromStdString(installation.listener)}, {"kind", "rating/1"}, {"at", 300},
+            {"state", "set"}, {"value", 20}, {"supersedes", QJsonArray{}}};
+        batch.records.push_back({md::RecordKind::Annotation,
+            md::buildTwinRecord((QJsonDocument(body).toJson(QJsonDocument::Compact) + '\n').toStdString())});
+        QVERIFY(submitCore({md::TypeId::mint("edit").format(), std::move(batch), {}}));
+        QVERIFY(submitCore({md::TypeId::mint("edit").format(),
+            domain::SetOriginTrust{importedOrigin.toStdString(), domain::UserTrust::Grant}, {}}));
+    }
+    QTRY_VERIFY(details->isVisible() && details->text() == u"Rating conflict"_s);
+    QTest::mouseClick(details, Qt::LeftButton);
+    QTRY_VERIFY(desktop.window()->findChild<QDialog *>(u"personalAnnotationDetails"_s));
+    auto *inspector = desktop.window()->findChild<QDialog *>(u"personalAnnotationDetails"_s);
+    QTRY_VERIFY(inspector->isVisible());
+    // Commit a competing rating while the inspector still holds the two-head conflict snapshot.
+    QVERIFY(submitCore({md::TypeId::mint("edit").format(),
+        domain::EditAnnotation{installation.listener, first, 400, domain::RatingEdit{95}}, {}}));
+    QCOMPARE(held(first).active.score, std::optional<unsigned>(95));
+    desktop.window()->statusBar()->clearMessage();
+    bool clickedClearRating = false;
+    for (auto *button : inspector->findChildren<QPushButton *>()) {
+        if (button->text() == u"Resolve by clearing rating"_s) {
+            QTest::mouseClick(button, Qt::LeftButton);
+            clickedClearRating = true;
+            break;
+        }
+    }
+    QVERIFY(clickedClearRating);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        desktop.window()->statusBar()->currentMessage().contains(u"Personal annotations changed before the edit"_s),
+        5000);
+    QCOMPARE(held(first).active.score, std::optional<unsigned>(95));
+
+    // Negative control 2: competing preference and rating writes fail with StaleRevision via RatingSyncService.
+    std::vector<std::string> stalePrefHeads, staleRatingHeads;
+    {
+        const auto view = held(first);
+        for (const auto &head : view.preference.group.heads) stalePrefHeads.push_back(head.id);
+        for (const auto &head : view.ratings.heads) staleRatingHeads.push_back(head.id);
+    }
+    QVERIFY(submitCore({md::TypeId::mint("edit").format(),
+        domain::EditAnnotation{installation.listener, first, 401, domain::PreferenceEdit{Preference::Like}}, {}}));
+    {
+        auto error = std::make_shared<QString>();
+        auto done = std::make_shared<std::atomic_bool>(false);
+        desktop.client()->post([subject = edition.recording1, stalePrefHeads, error, done](AppCore &core) {
+            core.ratingSyncService()->editPersonalAnnotation(subject, u"dislike"_s, -1, stalePrefHeads,
+                [error, done](QString, QString why) {
+                    *error = std::move(why);
+                    done->store(true);
+                });
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(done->load(), 5000);
+        QVERIFY2(error->contains(u"Personal annotations changed before the edit"_s), qPrintable(*error));
+        QVERIFY(held(first).preference.value == Preference::Like);
+    }
+    QVERIFY(submitCore({md::TypeId::mint("edit").format(),
+        domain::EditAnnotation{installation.listener, first, 402, domain::RatingEdit{30}}, {}}));
+    {
+        auto error = std::make_shared<QString>();
+        auto done = std::make_shared<std::atomic_bool>(false);
+        const auto playing = desktop.client()->player()->currentTrack();
+        desktop.client()->post([playing, staleRatingHeads, error, done](AppCore &core) {
+            core.ratingSyncService()->applyIsolatedRating(playing, 80, [error, done](RatingEditAck ack) {
+                *error = std::move(ack.error);
+                done->store(true);
+            }, u"player_bar"_s, {}, staleRatingHeads);
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(done->load(), 5000);
+        QVERIFY2(error->contains(u"Personal annotations changed before the edit"_s), qPrintable(*error));
+        QCOMPARE(held(first).active.score, std::optional<unsigned>(30));
+    }
+
+    QVERIFY(desktop.shutdown());
 }
 
 void LocalFileExplorerTest::portableImportDesktop_data()

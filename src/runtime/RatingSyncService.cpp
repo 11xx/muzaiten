@@ -72,7 +72,7 @@ void RatingSyncService::selectTrackForRating(QString path, std::function<void(Tr
 }
 
 void RatingSyncService::applyIsolatedRating(const Track &track, int rating, std::function<void(RatingEditAck)> reply,
-    QString surface, std::function<bool()> stillCurrent, std::optional<std::uint64_t> frontier)
+    QString surface, std::function<bool()> stillCurrent, std::optional<std::vector<std::string>> expectedHeads)
 {
     using namespace muzaiten::domain;
     const auto reject = [reply](QString error) { reply({std::move(error), {}, {}, {}, -1}); };
@@ -113,7 +113,7 @@ void RatingSyncService::applyIsolatedRating(const Track &track, int rating, std:
         }
         *selected = std::move(*selection);
         return {};
-    }, [this, selected, previous, reply, reject, id, at, rating, track, surface = std::move(surface), stillCurrent = std::move(stillCurrent), frontier](CoreResult<PairedCut> result) {
+    }, [this, selected, previous, reply, reject, id, at, rating, track, surface = std::move(surface), stillCurrent = std::move(stillCurrent), expectedHeads = std::move(expectedHeads)](CoreResult<PairedCut> result) {
         if (!result) {
             reject(QString::fromStdString(result.error().detail));
             return;
@@ -127,7 +127,7 @@ void RatingSyncService::applyIsolatedRating(const Track &track, int rating, std:
             return;
         }
         const RatingEdit value{rating < 0 ? std::nullopt : std::optional(static_cast<unsigned>(rating))};
-        auto sent = m_coreOwner->submit(this, {id, EditLocalRating{**selected, at, value}, frontier},
+        auto sent = m_coreOwner->submit(this, {id, EditLocalRating{**selected, at, value, expectedHeads}, {}},
             [this, reply, reject, selected, previous, id, track, surface, rating](CoreResult<CoreCommandOutcome> saved) {
                 if (!saved) {
                     reject(QString::fromStdString(saved.error().detail));
@@ -155,7 +155,7 @@ void RatingSyncService::applyIsolatedRating(const Track &track, int rating, std:
 }
 
 void RatingSyncService::editPersonalAnnotation(QString subject, const QString &preference, int rating,
-    std::optional<std::uint64_t> frontier, std::function<void(QString, QString)> reply)
+    std::optional<std::vector<std::string>> expectedHeads, std::function<void(QString, QString)> reply)
 {
     using namespace muzaiten::domain;
     const auto reject = [reply](const QString &why) { reply({}, why); };
@@ -176,14 +176,14 @@ void RatingSyncService::editPersonalAnnotation(QString subject, const QString &p
     const auto id = muzaiten::musicdata::TypeId::mint("edit").format();
     const auto at = QDateTime::currentMSecsSinceEpoch();
     EditAnnotation edit{installation->listener, subject.toStdString(), at, RatingEdit{
-        rating < 0 ? std::nullopt : std::optional(static_cast<unsigned>(rating))}};
+        rating < 0 ? std::nullopt : std::optional(static_cast<unsigned>(rating))}, std::move(expectedHeads)};
     if (!isRating) {
         PreferenceEdit value;
         if (preference == QLatin1String("like")) value.preference = Preference::Like;
         if (preference == QLatin1String("dislike")) value.preference = Preference::Dislike;
         edit.value = value;
     }
-    const auto result = m_coreOwner->submit(this, CoreCommand{id, std::move(edit), frontier},
+    const auto result = m_coreOwner->submit(this, CoreCommand{id, std::move(edit), {}},
         [reply, reject, id](CoreResult<CoreCommandOutcome> saved) {
             if (!saved) return reject(QString::fromStdString(saved.error().detail));
             reply(QString::fromStdString(id), {});

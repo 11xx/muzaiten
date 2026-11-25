@@ -51,6 +51,7 @@ struct EditAnnotation {
     std::string listener, subject;
     std::int64_t at;
     std::variant<RatingEdit, PreferenceEdit> value;
+    std::optional<std::vector<std::string>> expectedHeads = {};
 };
 
 enum class RadioAnnotation { NeverRadio, NoLearn, ContentPin };
@@ -67,6 +68,7 @@ struct EditLocalRating {
     RatingSelection selected;
     std::int64_t at;
     RatingEdit value;
+    std::optional<std::vector<std::string>> expectedHeads = {};
 };
 
 struct ChangeRatingIntent {

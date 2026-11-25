@@ -160,6 +160,16 @@ CoreCommandOutcome mintEdit(const Database &db, std::string_view id, const EditA
     GraphBudget budget(cancelled);
     const auto kind = textMember(act, "kind");
     auto keys = originalHeads(db, group, kind, budget);
+    if (edit.expectedHeads) {
+        std::vector<std::string> current;
+        for (const auto &[_, parents] : keys)
+            current.insert(current.end(), parents.begin(), parents.end());
+        std::ranges::sort(current);
+        auto expected = *edit.expectedHeads;
+        std::ranges::sort(expected);
+        if (current != expected)
+            fail(CoreErrorCode::StaleRevision, "Personal annotations changed before the edit");
+    }
     if (keys.empty()) {
         Query held(db, R"(SELECT 1 FROM identity i JOIN entity e USING(rid) WHERE i.public_id=?1
             UNION ALL SELECT 1 FROM identity i JOIN track t ON t.track_rid=i.rid WHERE i.public_id=?1)", edit.subject);
@@ -821,7 +831,8 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
     const auto *difference = std::get_if<ResolveRatingDifference>(&command.body);
     const auto *split = std::get_if<SplitRatingBinding>(&command.body);
     const auto localEdit = local
-        ? std::optional(EditAnnotation{local->selected.listener, local->selected.recording, local->at, local->value})
+        ? std::optional(EditAnnotation{local->selected.listener, local->selected.recording, local->at, local->value,
+            local->expectedHeads})
         : std::nullopt;
     const auto *edit = localEdit ? &*localEdit : std::get_if<EditAnnotation>(&command.body);
     const auto *batch = std::get_if<AdmitCatalogue>(&command.body);
@@ -859,6 +870,16 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         body = hash.result(queue ? HashedAct::Queue : HashedAct::Playlist);
     } else if (edit) {
         checkIdentity(command.id, "edit");
+        if (edit->expectedHeads) {
+            if (edit->expectedHeads->size() > CatalogueBatch::maxRecords)
+                fail(CoreErrorCode::ResourceRefused, "Expected annotation heads exceed the record limit");
+            std::set<std::string_view> seen;
+            for (const auto &head : *edit->expectedHeads) {
+                checkIdentity(head, "annotation");
+                if (!seen.insert(head).second)
+                    fail(CoreErrorCode::Rejected, "Duplicate expected annotation head");
+            }
+        }
         act = annotationAct(*edit, readInstallation(db).writerOrigin);
         body = encodeRecord(act);
         if (local) {

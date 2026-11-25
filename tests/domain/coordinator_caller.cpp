@@ -279,6 +279,187 @@ void lifecycle(DomainCoordinator &owner, const CorePath &corePath, const History
     close(*newOwner);
 }
 
+QueueMetadata queueMetadata(std::string key, std::string name, std::int64_t index, std::int64_t playNext)
+{
+    QueueMetadata meta;
+    meta.key = std::move(key);
+    meta.name = std::move(name);
+    meta.currentIndex = index;
+    meta.playNextIndex = playNext;
+    return meta;
+}
+
+PlaylistOccurrenceInput queueOccurrence(std::string_view title, const std::string &recording)
+{
+    auto body = object();
+    auto display = object();
+    setMember(display, "title", stringValue(title));
+    setMember(display, "artist", stringValue("Fixture Artist"));
+    setMember(display, "album", stringValue("Fixture Album"));
+    setMember(display, "duration_ms", Value{std::uint64_t{800}});
+    setMember(body, "display", std::move(display));
+    setMember(body, "status", stringValue("resolved"));
+    setMember(body, "recording", stringValue(recording));
+    return {encodeRecord(body)};
+}
+
+void transientObservers(DomainCoordinator &owner, const CorePath &corePath, const std::string &witness)
+{
+    unsigned bindingNotices = 0, catalogueNotices = 0, queueNotices = 0, snapshotNotices = 0, playlistNotices = 0;
+    unsigned projected = 0, projectedValid = 0, leakedReplies = 0, liveReplies = 0, liveOk = 0;
+    owner.observeBindingEvidence(&owner, [&] { ++bindingNotices; });
+    owner.observeCatalogueChanges(&owner, [&] { ++catalogueNotices; });
+    owner.observeQueueChanges(&owner, [&](bool snapshots) {
+        ++queueNotices;
+        if (snapshots) ++snapshotNotices;
+    });
+    owner.observePlaylistChanges(&owner, [&] { ++playlistNotices; });
+
+    const auto waitAndUnblock = [&] {
+        QTimer waiter;
+        waiter.setInterval(5);
+        int ticks = 0;
+        QObject::connect(&waiter, &QTimer::timeout, [&] {
+            if (!entered && ++ticks < 200) return;
+            waiter.stop();
+            resume.release();
+        });
+        waiter.start();
+        require(await<bool>([&](auto done) { owner.flush(nullptr, std::move(done)); }), "Observer flush failed");
+        require(entered.load(), "Expected Core writer lane to block before requester destruction");
+    };
+
+    const auto rec1 = TypeId::mint("recording").format();
+    const auto rec2 = TypeId::mint("recording").format();
+    const auto rec3 = TypeId::mint("recording").format();
+    const QueueOccurrenceInput item{{}, queueOccurrence("Track", witness)};
+
+    // Wave 1: destroy transient requesters before binding/catalogue/queue/projectEnqueue writes complete.
+    entered = false;
+    active = true;
+    take(owner.submit(nullptr, CoreCommand{"obs-block-1", oneRecording(rec1), {}},
+        [&](CoreResult<CoreCommandOutcome> result) {
+            if (result) ++liveOk;
+            ++liveReplies;
+        }));
+    {
+        auto transient = std::make_unique<QObject>();
+        take(owner.submit(transient.get(), CoreCommand{"obs-catalogue", oneRecording(rec2), {}},
+            [&](CoreResult<CoreCommandOutcome>) { ++leakedReplies; }));
+        transient.reset();
+    }
+    {
+        auto transient = std::make_unique<QObject>();
+        take(owner.submit(transient.get(), CoreCommand{"obs-queue", QueueCommand{ReplaceCurrentQueue{
+            queueMetadata("queue:current", {}, 0, 1), {item}}}, {}},
+            [&](CoreResult<CoreCommandOutcome>) { ++leakedReplies; }));
+        transient.reset();
+    }
+    {
+        auto transient = std::make_unique<QObject>();
+        take(owner.submit(transient.get(), CoreCommand{"obs-snapshot", QueueCommand{SaveNamedQueue{
+            queueMetadata("queue:named-transient", "Transient", 0, 1),
+            {item}}}, {}},
+            [&](CoreResult<CoreCommandOutcome>) { ++leakedReplies; },
+            [&](const CoreCommandOutcome *outcome) {
+                ++projected;
+                if (outcome && outcome->queueChanged && outcome->queueSnapshotsChanged) ++projectedValid;
+            }));
+        transient.reset();
+    }
+    waitAndUnblock();
+    require(liveReplies == 1 && liveOk == 1 && leakedReplies == 0, "Transient requester reply leaked or failed");
+    require(bindingNotices == 2 && catalogueNotices == 2, "Binding or catalogue observer dropped on dead requester");
+    require(queueNotices == 2 && snapshotNotices == 1 && projected == 1 && projectedValid == 1,
+        "Queue observer or projection dropped on dead requester");
+
+    // Wave 2: destroy a transient requester before a playlist write completes.
+    entered = false;
+    take(owner.submit(nullptr, CoreCommand{"obs-block-2", oneRecording(rec3), {}},
+        [&](CoreResult<CoreCommandOutcome> result) {
+            if (result) ++liveOk;
+            ++liveReplies;
+        }));
+    {
+        auto transient = std::make_unique<QObject>();
+        take(owner.submit(transient.get(), CoreCommand{"obs-playlist", PlaylistCommand{CreatePlaylist{
+            "Transient playlist", "Description"}}, {}},
+            [&](CoreResult<CoreCommandOutcome>) { ++leakedReplies; }));
+        transient.reset();
+    }
+    waitAndUnblock();
+    active = false;
+    require(liveReplies == 2 && liveOk == 2 && leakedReplies == 0, "Transient playlist requester reply leaked or failed");
+    require(playlistNotices == 1 && bindingNotices == 3 && catalogueNotices == 3,
+        "Playlist observer dropped on dead requester");
+
+    // Verify per-annotation expectedHeads survives unrelated queue/playlist/genre frontier bumps
+    // while rejecting competing writes to the same personal annotation kind.
+    const auto frontierOf = [&] { return take(take(CoreStore::open(corePath)).installation()).frontier; };
+    const auto listener = take(take(CoreStore::open(corePath)).installation()).listener;
+    const auto frontierBefore = frontierOf();
+    command<CoreCommandOutcome>(owner, CoreCommand{"cursor-bump",
+        QueueCommand{UpdateQueueCursor{"queue:current", 0, 1}}, {}});
+    command<CoreCommandOutcome>(owner, CoreCommand{"queue-bump",
+        QueueCommand{ReplaceCurrentQueue{queueMetadata("queue:current", {}, 0, 1),
+            {item}}}, {}});
+    command<CoreCommandOutcome>(owner, CoreCommand{"playlist-bump",
+        PlaylistCommand{CreatePlaylist{"Frontier bump", {}}}, {}});
+    take(await<CoreResult<QString>>([&](auto done) {
+        take(owner.submit(&owner, GenreSettingsEdit{EditGenreAlias{QStringLiteral("alt rock"), QStringLiteral("rock")}},
+            std::move(done)));
+    }));
+    require(frontierOf() >= frontierBefore + 4, "Queue, playlist, and genre writes did not advance Core frontier");
+
+    const auto edit1 = command<CoreCommandOutcome>(owner, CoreCommand{TypeId::mint("edit").format(),
+        EditAnnotation{listener, witness, 100, RatingEdit{80}, std::vector<std::string>{}}, {}});
+    require(edit1.revisions.size() == 1, "Initial expectedHeads rating edit failed");
+
+    const auto staleEmpty = await<CoreResult<CoreCommandOutcome>>([&](auto done) {
+        take(owner.submit(&owner, CoreCommand{TypeId::mint("edit").format(),
+            EditAnnotation{listener, witness, 101, RatingEdit{60}, std::vector<std::string>{}}, {}}, std::move(done)));
+    });
+    require(!staleEmpty && staleEmpty.error().code == CoreErrorCode::StaleRevision,
+        "Stale empty expectedHeads was not rejected");
+
+    const auto pref1 = command<CoreCommandOutcome>(owner, CoreCommand{TypeId::mint("edit").format(),
+        EditAnnotation{listener, witness, 102, PreferenceEdit{Preference::Like}, std::vector<std::string>{}}, {}});
+    require(pref1.revisions.size() == 1, "Preference edit with independent empty expectedHeads failed");
+
+    const auto stalePref = await<CoreResult<CoreCommandOutcome>>([&](auto done) {
+        take(owner.submit(&owner, CoreCommand{TypeId::mint("edit").format(),
+            EditAnnotation{listener, witness, 103, PreferenceEdit{Preference::Dislike}, std::vector<std::string>{}}, {}},
+            std::move(done)));
+    });
+    require(!stalePref && stalePref.error().code == CoreErrorCode::StaleRevision,
+        "Competing preference edit with stale expectedHeads was not rejected");
+
+    command<CoreCommandOutcome>(owner, CoreCommand{"cursor-bump-2",
+        QueueCommand{UpdateQueueCursor{"queue:current", 0, 1}}, {}});
+    const auto edit2 = command<CoreCommandOutcome>(owner, CoreCommand{TypeId::mint("edit").format(),
+        EditAnnotation{listener, witness, 104, RatingEdit{90}, edit1.revisions}, {}});
+    require(edit2.revisions.size() == 1 && edit2.revisions != edit1.revisions,
+        "Rating edit with matching expectedHeads failed after queue cursor save");
+
+    const auto staleHead = await<CoreResult<CoreCommandOutcome>>([&](auto done) {
+        take(owner.submit(&owner, CoreCommand{TypeId::mint("edit").format(),
+            EditAnnotation{listener, witness, 105, RatingEdit{40}, edit1.revisions}, {}}, std::move(done)));
+    });
+    require(!staleHead && staleHead.error().code == CoreErrorCode::StaleRevision,
+        "Superseded expectedHeads was not rejected");
+
+    const auto dupHead = await<CoreResult<CoreCommandOutcome>>([&](auto done) {
+        take(owner.submit(&owner, CoreCommand{TypeId::mint("edit").format(),
+            EditAnnotation{listener, witness, 106, RatingEdit{40},
+                std::vector<std::string>{edit2.revisions.front(), edit2.revisions.front()}}, {}}, std::move(done)));
+    });
+    require(!dupHead && dupHead.error().code == CoreErrorCode::Rejected,
+        "Duplicate expectedHeads entry was not rejected");
+
+    std::cout << "transient requester observers, queue projection, and per-annotation expectedHeads verified\n";
+    close(owner);
+}
+
 int run(int argc, char **argv)
 {
     require(argc >= 4, "Expected root, generation, operation");
@@ -288,7 +469,7 @@ int run(int argc, char **argv)
     const auto path = take(HistoryPath::checked(profile, generation));
     const auto core = take(CorePath::checked(profile, generation));
     const std::string_view op(argv[3]);
-    if (op == "lifecycle") control = Control::Block;
+    if (op == "lifecycle" || op == "transient-observers") control = Control::Block;
     if (op == "before") control = Control::BeforeCommit;
     if (op == "after") control = Control::AfterCommit;
     if (op == "fault") control = Control::FailReceipt;
@@ -321,6 +502,10 @@ int run(int argc, char **argv)
     } else if (op == "lifecycle") {
         require(argc == 5, "Expected a held recording");
         lifecycle(*owner, core, path, argv[4]);
+        return 0;
+    } else if (op == "transient-observers") {
+        require(argc == 5, "Expected a held recording");
+        transientObservers(*owner, core, argv[4]);
         return 0;
     } else {
         require(argc >= 6, "Expected command ID and frontier");

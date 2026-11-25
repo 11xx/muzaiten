@@ -391,6 +391,15 @@ QString headValue(const AnnotationHead &head)
     return stateText(head.state);
 }
 
+std::vector<std::string> annotationHeadIds(const AnnotationView &view)
+{
+    std::vector<std::string> ids;
+    ids.reserve(view.heads.size());
+    for (const auto &head : view.heads) ids.push_back(head.id);
+    std::ranges::sort(ids);
+    return ids;
+}
+
 } // namespace
 
 void RatingSyncController::presentTrack(const Track &track)
@@ -621,8 +630,10 @@ void RatingSyncController::save(Track track, const Snapshot &snapshot, const QSt
     const QString &source, bool player)
 {
     const auto subject = QString::fromStdString(snapshot.view->subject);
+    auto expectedHeads = annotationHeadIds(preference.isEmpty() ? snapshot.view->ratings
+                                                                : snapshot.view->preference.group);
     m_window.m_core->post([receiver = QPointer(this), track = std::move(track), subject, preference, rating, source,
-                           frontier = snapshot.frontier, player](AppCore &core) {
+                           expectedHeads = std::move(expectedHeads), player](AppCore &core) {
         const auto reply = [receiver](const QString &error) {
             if (error.isEmpty() || !receiver) return;
             QMetaObject::invokeMethod(receiver, [receiver, error] {
@@ -636,9 +647,10 @@ void RatingSyncController::save(Track track, const Snapshot &snapshot, const QSt
         if (preference.isEmpty() && track.localFile) {
             core.ratingSyncService()->applyIsolatedRating(track, rating, [reply](RatingEditAck result) {
                 reply(result.error);
-            }, source, player ? std::function<bool()>(current) : std::function<bool()>(), frontier);
+            }, source, player ? std::function<bool()>(current) : std::function<bool()>(), expectedHeads);
         } else {
-            core.ratingSyncService()->editPersonalAnnotation(subject, preference, rating, frontier, [reply](QString, QString error) { reply(error); });
+            core.ratingSyncService()->editPersonalAnnotation(subject, preference, rating, expectedHeads,
+                [reply](QString, QString error) { reply(error); });
         }
     });
 }

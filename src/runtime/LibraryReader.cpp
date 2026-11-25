@@ -829,7 +829,7 @@ void LibraryReader::personalAnnotations(QObject *context, Async::Revision revisi
             }
             const std::array subjects{std::move(original)};
             auto views = requireRead(core.personalViews(install.listener, subjects, {}, {{}, cancelled}));
-            *result = {std::make_shared<const PersonalView>(std::move(views.front())), install.frontier};
+            *result = {std::make_shared<const PersonalView>(std::move(views.front()))};
         }, [result, done = std::move(done)](auto id, auto completedRevision, auto status, auto error) {
             done(localResult(id, completedRevision, status, std::move(error), std::move(*result)));
         });

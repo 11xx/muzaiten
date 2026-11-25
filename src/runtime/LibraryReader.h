@@ -149,7 +149,6 @@ public:
         std::function<void(Async::Result<PlaylistSnapshot>)> done);
     struct PersonalAnnotations {
         std::shared_ptr<const muzaiten::domain::PersonalView> view;
-        std::uint64_t frontier;
     };
     void personalAnnotations(QObject *context, Async::Revision revision, QString subject, Track file,
         std::function<void(Async::Result<PersonalAnnotations>)> done);
