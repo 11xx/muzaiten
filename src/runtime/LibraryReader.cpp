@@ -650,8 +650,10 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                             if (!member(details, "added_at")) item.addedAt = number(*value, "added_at");
                             if (!member(details, "modified_at")) item.modifiedAt = number(*value, "modified_at");
                             for (const auto &candidate : muzaiten::musicdata::items(member(value, "candidates"))) {
-                                if (const auto *path = get<std::string>(&candidate))
-                                    item.candidatePaths.append(QString::fromStdString(*path));
+                                if (const auto *locator = get<std::string>(&candidate)) {
+                                    budget.accept(sizeof(QString) + locator->size() * sizeof(QChar));
+                                    item.candidatePaths.append(QString::fromStdString(*locator));
+                                }
                             }
                         }
                     }

@@ -2839,6 +2839,7 @@ void LocalFileExplorerTest::playlistOriginalCandidates()
         QCOMPARE(record(2).path, stale);
         QCOMPARE(record(1).title, u"Original candidate unavailable"_s);
         QVERIFY(!record(1).localFile);
+        QVERIFY(saveShot(&dialog, u"11-original-playlist-candidates"_s));
         click(1);
         QTest::keyClick(box, Qt::Key_Return);
         QVERIFY(dialog.isVisible() && chosen.isEmpty());

@@ -5950,7 +5950,7 @@ void MainWindow::openCorePlaylistModal(qint64 playlistId, qint64 itemId, const Q
         *paths = *persistedPaths;
         dialog->setAddedPaths(*paths);
         if (itemId) {
-            if (original.status == PlaylistItemStatus::MultiMatch) {
+            if (!original.candidatePaths.isEmpty()) {
                 dialog->setOriginalCandidatePaths(original.candidatePaths);
                 dialog->setQueryText(original.query);
             } else {

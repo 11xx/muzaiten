@@ -37,7 +37,7 @@ Play, Add to queue and Play next use current local file selections.
 Changes to the player queue are independent of the playlist.
 
 Choose **Edit match** or press **e** on a playlist item to choose its file.
-When an unresolved item has original candidates, the editor shows them in
+When an item has original candidates, the editor shows them in
 their saved order above any text search results, even with an empty search box.
 Unavailable candidates are labeled and cannot be selected as the match.
 Type to search the current catalogue for other files. Click a row or use the
