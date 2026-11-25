@@ -29,7 +29,9 @@ using namespace musicdata;
 using enum RecordKind;
 
 constexpr auto trustKind = "org.muzaiten.recovery-trust/1";
-constexpr auto archiveKind = "org.muzaiten.recovery-retired-section-row/1";
+constexpr auto archiveKind = checkpointArchiveRowKind;
+constexpr auto archiveManifestKind = checkpointArchiveManifestKind;
+constexpr auto historicalSectionKind = checkpointHistoricalSectionKind;
 constexpr auto occurrenceKind = "org.muzaiten.recovery-listen-occurrence/1";
 constexpr auto passageKind = "org.muzaiten.recovery-portable-passage/1";
 constexpr auto proposalKind = "org.muzaiten.recovery-portable-order-proposal/1";
@@ -129,73 +131,233 @@ void restoreQueues(const Database &db, const PortableStop &stop)
     }
 }
 
-struct ArchiveRestoreState {
-    std::map<RowId, std::vector<std::string>> activePreArchivePlaces;
-    std::map<std::string, RowId> occSegment;
-    std::map<std::pair<RowId, RowId>, RowId> ctrlSegment;
+struct RestoredArchiveManifest {
+    bool retired = false;
+    std::uint64_t count = 0;
+    std::string snapshot;
+    RowId segment = 0;
 };
 
-void restoreArchive(const Database &db, const PortableStage &stage, const Value &ext, const Value &payload, RowId segment,
-    ArchiveRestoreState &state)
+struct ArchiveRestoreResult {
+    std::map<std::string, RestoredArchiveManifest> manifests;
+    std::map<RowId, std::vector<std::string>> activePreArchivePlaces;
+};
+
+int archiveRowGroup(RecordKind kind)
 {
-    const auto playlist = owner(ext, "playlist");
-    Query section(db, R"(SELECT p.playlist_rid,p.retired FROM playlist p JOIN identity i ON i.rid=p.playlist_rid
-        WHERE i.public_id=?1)", playlist);
-    if (!section.next()) fail(CoreErrorCode::Unheld, "Archived row has no held playlist");
-    const auto playlistRow = section.integer(0);
-    const bool playlistRetired = section.integer(1) != 0;
-    const auto kind = recordKind(requiredText(payload, "record"));
-    if (kind != Occurrence && kind != Former && (kind < Version || kind > Binding))
-        fail(CoreErrorCode::Rejected, "Unknown archived section row kind");
-    const auto *raw = get<Bytes>(member(payload, "body"));
-    if (!raw) fail(CoreErrorCode::Rejected, "Invalid archived section row");
-    const auto seq = integer(payload, "sequence");
-    if (!playlistRetired) {
-        if (kind != Former || seq != -1) return;
-        Query priorSec(stage.rows(), R"(SELECT body FROM incoming
-            WHERE kind=?1 AND owner=?2 AND segment<=?3 ORDER BY position DESC LIMIT 1)",
-            RowId(Section), playlist, segment);
-        if (priorSec.next()) {
-            const auto secBody = decodeRecord(priorSec.bytes(0));
-            const auto *retFlag = get<bool>(member(secBody, "retired"));
-            if (retFlag && *retFlag) return;
-        }
-    } else {
-        Query laterSec(stage.rows(), R"(SELECT body FROM incoming
-            WHERE kind=?1 AND owner=?2 AND segment>?3 ORDER BY position DESC)",
-            RowId(Section), playlist, segment);
-        while (laterSec.next()) {
-            const auto secBody = decodeRecord(laterSec.bytes(0));
-            const auto *retFlag = get<bool>(member(secBody, "retired"));
-            if (!retFlag || !*retFlag) return;
+    if (kind == Occurrence) return 0;
+    if (kind == Former) return 1;
+    return 2;
+}
+
+ArchiveRestoreResult restoreSectionArchives(const Database &db, const PortableStage &stage, const PortableStop &stop)
+{
+    ArchiveRestoreResult result;
+    std::map<RowId, std::set<std::string>> standardActiveOccs;
+    {
+        Query active(db, R"(SELECT o.playlist_rid,i.public_id FROM occurrence o
+            JOIN playlist p USING(playlist_rid) JOIN identity i ON i.rid=o.occurrence_rid
+            WHERE p.retired=0)");
+        while (active.next()) {
+            checkCancelled(stop);
+            standardActiveOccs[active.integer(0)].emplace(active.text(1));
         }
     }
-    if (kind == Occurrence || kind == Former) {
-        const auto occId = std::string(textMember(decodeRecord(*raw), "id"));
-        if (!occId.empty()) {
-            if (const auto it = state.occSegment.find(occId); it != state.occSegment.end() && it->second > segment)
-                return;
-            state.occSegment.emplace(occId, segment);
+
+    struct TaggedRowKey {
+        RecordKind kind;
+        RowId seq;
+        Bytes body;
+        auto operator<=>(const TaggedRowKey &) const = default;
+    };
+    struct LegacyArchiveRow {
+        std::string playlist;
+        RecordKind kind;
+        RowId seq;
+        Bytes body;
+        RowId segment;
+    };
+
+    std::map<std::pair<std::string, std::string>, std::set<TaggedRowKey>> snapshotRows;
+    std::vector<LegacyArchiveRow> legacyRows;
+    {
+        Query rows(stage.rows(), "SELECT body,segment FROM incoming WHERE kind=?1 ORDER BY position", RowId(Ext));
+        while (rows.next()) {
+            checkCancelled(stop);
+            const auto ext = decodeRecord(rows.bytes(0));
+            const auto kindName = textMember(ext, "kind");
+            const auto segment = rows.integer(1);
+            if (kindName == archiveManifestKind) {
+                const auto playlist = std::string(owner(ext, "playlist"));
+                if (textMember(ext, "class") != "private")
+                    fail(CoreErrorCode::Rejected, "Invalid archived section manifest class");
+                const auto &payload = mapMember(ext, "value");
+                const auto *retiredFlag = get<bool>(member(payload, "retired"));
+                if (!retiredFlag) fail(CoreErrorCode::Rejected, "Invalid archived section manifest state");
+                const auto count = integer(payload, "count");
+                if (count < 0) fail(CoreErrorCode::Rejected, "Invalid archived section manifest count");
+                (void)digest(payload, "snapshot");
+                const auto snapshot = std::string(requiredText(payload, "snapshot"));
+                const auto generation = requiredText(payload, "generation");
+                checkIdentity(generation, "generation");
+                if (const auto it = result.manifests.find(playlist);
+                    it != result.manifests.end() && it->second.segment == segment)
+                    fail(CoreErrorCode::Rejected, "Duplicate archived section manifest in segment");
+                result.manifests[playlist] = {*retiredFlag, static_cast<std::uint64_t>(count), snapshot, segment};
+            } else if (kindName == archiveKind) {
+                const auto playlist = std::string(owner(ext, "playlist"));
+                const auto &payload = mapMember(ext, "value");
+                const auto recKind = recordKind(requiredText(payload, "record"));
+                if (recKind != Occurrence && recKind != Former && (recKind < Version || recKind > Binding))
+                    fail(CoreErrorCode::Rejected, "Unknown archived section row kind");
+                const auto *raw = get<Bytes>(member(payload, "body"));
+                if (!raw) fail(CoreErrorCode::Rejected, "Invalid archived section row");
+                const auto seq = integer(payload, "sequence");
+                if (member(payload, "snapshot")) {
+                    (void)digest(payload, "snapshot");
+                    const auto snapshot = std::string(requiredText(payload, "snapshot"));
+                    snapshotRows[{playlist, snapshot}].insert({recKind, seq, *raw});
+                } else {
+                    legacyRows.push_back({playlist, recKind, seq, *raw, segment});
+                }
+            }
         }
-    } else {
-        const auto ctrlKey = std::pair{playlistRow, seq};
-        if (const auto it = state.ctrlSegment.find(ctrlKey); it != state.ctrlSegment.end() && it->second > segment)
+    }
+
+    const auto installActiveFormer = [&](RowId playlistRow, std::string_view playlist, ByteView raw) {
+        const auto body = decodeRecord(raw);
+        checkRecordShape(Former, body, Carrier::Mzt, ValueProfile::Muzaiten);
+        checkSemanticRecord(Former, body);
+        const auto occId = std::string(textMember(body, "id"));
+        if (const auto stdIt = standardActiveOccs.find(playlistRow);
+            stdIt != standardActiveOccs.end() && stdIt->second.contains(occId)) {
+            Query ownerCheck(db, R"(SELECT o.playlist_rid FROM occurrence o JOIN identity i ON i.rid=o.occurrence_rid
+                WHERE i.public_id=?1)", occId);
+            if (!ownerCheck.next() || ownerCheck.integer(0) != playlistRow)
+                fail(CoreErrorCode::WrongOwner, "Contradictory archived occurrence");
             return;
-        state.ctrlSegment.emplace(ctrlKey, segment);
-    }
-    if (!playlistRetired) {
+        }
         std::vector<std::string> prePlaces;
-        const bool firstForPlaylist = !state.activePreArchivePlaces.contains(playlistRow);
+        const bool firstForPlaylist = !result.activePreArchivePlaces.contains(playlistRow);
         if (firstForPlaylist) {
             Query ordered(db, R"(SELECT i.public_id FROM occurrence o JOIN identity i ON i.rid=o.occurrence_rid
                 WHERE o.playlist_rid=?1 ORDER BY o.current DESC,o.place,i.public_id)", playlistRow);
             while (ordered.next()) prePlaces.emplace_back(ordered.text(0));
         }
-        if (restoreArchivedActiveFormer(db, playlist, *raw) && firstForPlaylist)
-            state.activePreArchivePlaces.emplace(playlistRow, std::move(prePlaces));
-        return;
+        if (restoreArchivedActiveFormer(db, playlist, raw) && firstForPlaylist)
+            result.activePreArchivePlaces.emplace(playlistRow, std::move(prePlaces));
+    };
+
+    // Manifest-backed playlists use their latest authoritative snapshot exclusively.
+    for (const auto &[playlist, manifest] : result.manifests) {
+        checkCancelled(stop);
+        Query section(db, R"(SELECT p.playlist_rid,p.retired FROM playlist p JOIN identity i ON i.rid=p.playlist_rid
+            WHERE i.public_id=?1)", playlist);
+        if (!section.next()) fail(CoreErrorCode::Unheld, "Archived section has no held playlist");
+        const auto playlistRow = section.integer(0);
+        const bool playlistRetired = section.integer(1) != 0;
+        if (playlistRetired != manifest.retired)
+            fail(CoreErrorCode::RecoveryRequired, "Archived section manifest disagrees with playlist state");
+
+        std::vector<ArchiveSnapshotRow> orderedRows;
+        if (const auto it = snapshotRows.find({playlist, manifest.snapshot}); it != snapshotRows.end()) {
+            orderedRows.reserve(it->second.size());
+            for (const auto &entry : it->second)
+                orderedRows.push_back({entry.kind, entry.seq, entry.body});
+        }
+        if (orderedRows.size() != manifest.count)
+            fail(CoreErrorCode::RecoveryRequired, "Archived section snapshot is incomplete or inconsistent");
+
+        std::ranges::sort(orderedRows, [](const ArchiveSnapshotRow &a, const ArchiveSnapshotRow &b) {
+            const int ga = archiveRowGroup(a.kind);
+            const int gb = archiveRowGroup(b.kind);
+            if (ga != gb) return ga < gb;
+            if (ga == 1) {
+                const auto idA = std::string(textMember(decodeRecord(a.body), "id"));
+                const auto idB = std::string(textMember(decodeRecord(b.body), "id"));
+                if (idA != idB) return idA < idB;
+                return a.body < b.body;
+            }
+            if (a.seq != b.seq) return a.seq < b.seq;
+            if (a.kind != b.kind) return a.kind < b.kind;
+            return a.body < b.body;
+        });
+        if (archiveSnapshotDigest(orderedRows) != manifest.snapshot)
+            fail(CoreErrorCode::RecoveryRequired, "Archived section snapshot digest mismatch");
+
+        if (playlistRetired) {
+            for (const auto &entry : orderedRows) {
+                checkCancelled(stop);
+                restoreArchivedOrderRow(db, playlist, entry.kind, entry.seq, entry.body);
+            }
+        } else {
+            for (const auto &entry : orderedRows) {
+                checkCancelled(stop);
+                if (entry.kind != Former || entry.seq != -1)
+                    fail(CoreErrorCode::Rejected, "Invalid archived active former row");
+                installActiveFormer(playlistRow, playlist, entry.body);
+            }
+        }
     }
-    restoreArchivedOrderRow(db, playlist, kind, seq, *raw);
+
+    // Legacy checkpoints without section-archive manifests fall back to newest-segment-first rows.
+    std::map<std::string, RowId> occSegment;
+    std::map<std::pair<RowId, RowId>, RowId> ctrlSegment;
+    for (auto it = legacyRows.rbegin(); it != legacyRows.rend(); ++it) {
+        checkCancelled(stop);
+        const auto &row = *it;
+        if (result.manifests.contains(row.playlist)) continue;
+        Query section(db, R"(SELECT p.playlist_rid,p.retired FROM playlist p JOIN identity i ON i.rid=p.playlist_rid
+            WHERE i.public_id=?1)", row.playlist);
+        if (!section.next()) fail(CoreErrorCode::Unheld, "Archived row has no held playlist");
+        const auto playlistRow = section.integer(0);
+        const bool playlistRetired = section.integer(1) != 0;
+        if (!playlistRetired) {
+            if (row.kind != Former || row.seq != -1) continue;
+            Query priorSec(stage.rows(), R"(SELECT body FROM incoming
+                WHERE kind=?1 AND owner=?2 AND segment<=?3 ORDER BY position DESC LIMIT 1)",
+                RowId(Section), row.playlist, row.segment);
+            if (priorSec.next()) {
+                const auto secBody = decodeRecord(priorSec.bytes(0));
+                const auto *retFlag = get<bool>(member(secBody, "retired"));
+                if (retFlag && *retFlag) continue;
+            }
+        } else {
+            Query laterSec(stage.rows(), R"(SELECT body FROM incoming
+                WHERE kind=?1 AND owner=?2 AND segment>?3 ORDER BY position DESC)",
+                RowId(Section), row.playlist, row.segment);
+            bool superseded = false;
+            while (laterSec.next()) {
+                const auto secBody = decodeRecord(laterSec.bytes(0));
+                const auto *retFlag = get<bool>(member(secBody, "retired"));
+                if (!retFlag || !*retFlag) {
+                    superseded = true;
+                    break;
+                }
+            }
+            if (superseded) continue;
+        }
+        if (row.kind == Occurrence || row.kind == Former) {
+            const auto occId = std::string(textMember(decodeRecord(row.body), "id"));
+            if (!occId.empty()) {
+                if (const auto seen = occSegment.find(occId); seen != occSegment.end() && seen->second > row.segment)
+                    continue;
+                occSegment.emplace(occId, row.segment);
+            }
+        } else {
+            const auto ctrlKey = std::pair{playlistRow, row.seq};
+            if (const auto seen = ctrlSegment.find(ctrlKey); seen != ctrlSegment.end() && seen->second > row.segment)
+                continue;
+            ctrlSegment.emplace(ctrlKey, row.segment);
+        }
+        if (!playlistRetired) {
+            installActiveFormer(playlistRow, row.playlist, row.body);
+        } else {
+            restoreArchivedOrderRow(db, row.playlist, row.kind, row.seq, row.body);
+        }
+    }
+
+    return result;
 }
 
 void finalizeActiveArchivedFormers(const Database &db,
@@ -393,7 +555,8 @@ ResolvedControls resolveControlTargets(const std::vector<RetiredSourceRow> &cont
     return out;
 }
 
-void restoreRetiredAncestors(const Database &db, const PortableStage &stage, const PortableStop &stop)
+void restoreRetiredAncestors(const Database &db, const PortableStage &stage,
+    const std::map<std::string, RestoredArchiveManifest> &manifests, const PortableStop &stop)
 {
     const auto checkStop = [&] { checkCancelled(stop); };
     const auto concreteValue = [](const Value *value) {
@@ -533,6 +696,9 @@ void restoreRetiredAncestors(const Database &db, const PortableStage &stage, con
         auto heldOccs = loadHeldOccs();
         auto heldControls = loadHeldControls();
         auto heldTargets = collectHeldTargets(heldOccs, heldControls);
+        const auto manifestIt = manifests.find(id);
+        const bool hasManifest = manifestIt != manifests.end();
+        const bool authoritativeEmpty = hasManifest && manifestIt->second.count == 0;
 
         Query ancestors(stage.rows(), "SELECT position,body FROM incoming WHERE kind=?1 AND owner=?2 ORDER BY position DESC",
             RowId(Section), id);
@@ -587,9 +753,15 @@ void restoreRetiredAncestors(const Database &db, const PortableStage &stage, con
             if (handledPrimaryAncestor) {
                 // Earlier verified active ancestors supply any still-missing
                 // extension- or listen-referenced historical context past a
-                // historyless intermediate section.
-                if (missingPlaceIds.empty() && missingControlIds.empty()) continue;
-                const bool mergeControls = !missingControlIds.empty();
+                // historyless intermediate section. When the retired playlist
+                // already holds a distinct full history or an authoritative
+                // empty snapshot, earlier historical controls remain in
+                // ops_portable_inert rather than being merged into playlist_history.
+                if (authoritativeEmpty) continue;
+                const bool canMergeControls = heldControls.empty()
+                    || std::ranges::all_of(heldControls, [](const auto &ctrl) { return ctrl.kind == Revision; });
+                const bool mergeControls = canMergeControls && !missingControlIds.empty();
+                if (!mergeControls && missingPlaceIds.empty()) continue;
                 std::vector<RetiredSourceRow> ancPlaces;
                 if (mergeControls) {
                     ancPlaces.reserve(ancestorOccurrences.size() + ancestorFormers.size());
@@ -708,9 +880,9 @@ void restoreRetiredAncestors(const Database &db, const PortableStage &stage, con
 
             bool hasCurrentHeld = false;
             for (const auto &occ : heldOccs) hasCurrentHeld |= occ.current;
-            const bool recoverEmptyLegacy = needOccurrences
+            const bool recoverEmptyLegacy = !authoritativeEmpty && needOccurrences
                 && (sameRevision || baseMatchesAncestor || ancHasNeededTarget);
-            const bool recoverMissingHistory = needHistory && !ancestorControls.empty()
+            const bool recoverMissingHistory = !authoritativeEmpty && needHistory && !ancestorControls.empty()
                 && (sameRevision || baseMatchesAncestor || ancHasNeededTarget);
             const bool canRecoverPartial = matchingControlSet
                 && (exactSameControls || missingAncControlOcc || !hasCurrentHeld);
@@ -845,41 +1017,17 @@ void restoreRetiredAncestors(const Database &db, const PortableStage &stage, con
             // Repair archived source coordinates against the verified active
             // ancestor only when provenance establishes the rows belong to it.
             if (const auto *ancestorSources = member(header, "sources");
-                concreteValue(ancestorSources) && !sourcesPreservePrefix(ancestorSources, member(heldHeader, "sources"))) {
+                !authoritativeEmpty && (!heldOccs.empty() || !heldControls.empty())
+                && concreteValue(ancestorSources) && !sourcesPreservePrefix(ancestorSources, member(heldHeader, "sources"))) {
                 std::map<std::string, Bytes> ancestorOccBodies;
                 for (const auto &entry : ancestorOccurrences) ancestorOccBodies.emplace(entry.id, entry.body);
                 for (const auto &entry : ancestorFormers) ancestorOccBodies.emplace(entry.id, entry.body);
-                std::map<std::string, Bytes> ancestorVerBodies;
-                for (const auto &entry : ancestorControls) {
-                    if (entry.kind == Version && !entry.id.empty())
-                        ancestorVerBodies.emplace(entry.id, entry.body);
-                }
 
                 const auto *ancArr = get<Value::Array>(ancestorSources);
                 const auto *heldArr = concreteValue(member(heldHeader, "sources"))
                     ? get<Value::Array>(member(heldHeader, "sources")) : nullptr;
-                const auto sourceIndexDisagrees = [&](std::uint64_t idx) {
-                    if (!ancArr || idx >= ancArr->size()) return false;
-                    return !heldArr || idx >= heldArr->size()
-                        || encodeRecord((*heldArr)[idx]) != encodeRecord((*ancArr)[idx]);
-                };
-                bool rowsFromAncestor = sameRevision || restoredFromAncestor
+                const bool rowsFromAncestor = (!hasManifest && sameRevision) || restoredFromAncestor
                     || (needSources && (!heldOccs.empty() || !heldControls.empty()));
-                if (!rowsFromAncestor) {
-                    for (const auto &ctrl : heldControls) {
-                        if (ctrl.kind != Version || ctrl.id.empty()) continue;
-                        const auto found = ancestorVerBodies.find(ctrl.id);
-                        if (found != ancestorVerBodies.end() && found->second == ctrl.body) {
-                            for (const auto &src : items(member(decodeRecord(ctrl.body), "sources"))) {
-                                if (const auto *idx = get<std::uint64_t>(&src); idx && sourceIndexDisagrees(*idx)) {
-                                    rowsFromAncestor = true;
-                                    break;
-                                }
-                            }
-                            if (rowsFromAncestor) break;
-                        }
-                    }
-                }
 
                 if (rowsFromAncestor) {
                     for (const auto &occ : heldOccs) {
@@ -1024,6 +1172,44 @@ void restoreProposal(const Database &db, const Value &ext, const Value &payload,
         if (!prior.next() || prior.text(0) != recordName(kind) || !std::ranges::equal(prior.bytes(1), bytes))
             fail(CoreErrorCode::WrongOwner, "Contradictory recovery proposal row");
     }
+}
+
+void restoreHistoricalSection(const Database &db, const Value &ext, const Value &payload)
+{
+    const auto playlist = owner(ext, "playlist");
+    const auto hashed = digest(payload, "digest");
+    const auto format = carrier(requiredText(payload, "carrier"));
+    if (format == Carrier::Mhm) fail(CoreErrorCode::Rejected, "History cannot carry a historical section");
+    const auto kind = recordKind(requiredText(payload, "record"));
+    const auto sequence = integer(payload, "sequence");
+    if (sequence < 0) fail(CoreErrorCode::Rejected, "Invalid recovery historical section sequence");
+    const bool isHeader = (kind == Header && format == Carrier::Mzt) || (kind == Section && format == Carrier::Mlb);
+    if (!isHeader && (kind < Occurrence || kind > Binding))
+        fail(CoreErrorCode::Rejected, "Invalid recovery historical section record kind");
+    const auto &body = mapMember(payload, "body");
+    const auto bytes = encodeRecord(body);
+    Query held(db, R"(SELECT p.playlist_rid,p.kind FROM playlist p JOIN identity i ON i.rid=p.playlist_rid
+        WHERE i.public_id=?1)", playlist);
+    if (!held.next()) fail(CoreErrorCode::Unheld, "Recovery historical section needs a held playlist");
+    checkRecordShape(kind, body, format, ValueProfile::Muzaiten);
+    checkSemanticRecord(kind, body);
+    if (isHeader) {
+        if (textMember(body, "playlist") != playlist || textMember(body, "kind") != held.text(1))
+            fail(CoreErrorCode::WrongOwner, "Invalid recovery historical section header");
+    } else if (kind == Occurrence || kind == Former) {
+        const auto id = textMember(body, "id");
+        write(db, "INSERT OR IGNORE INTO ops_portable_occurrence_owner VALUES(?1,?2)", id, playlist);
+        Query prior(db, "SELECT owner FROM ops_portable_occurrence_owner WHERE id=?1", id);
+        if (!prior.next() || prior.text(0) != playlist)
+            fail(CoreErrorCode::WrongOwner, "Recovery historical occurrence has another owner");
+    }
+    write(db, "INSERT OR IGNORE INTO ops_portable_inert VALUES(?1,?2,?3,?4,?5)",
+        view(hashed), sequence, RowId(format), recordName(kind), ByteView(bytes));
+    Query prior(db, "SELECT carrier,kind,body FROM ops_portable_inert WHERE digest=?1 AND seq=?2",
+        view(hashed), sequence);
+    if (!prior.next() || prior.integer(0) != RowId(format) || prior.text(1) != recordName(kind)
+        || !std::ranges::equal(prior.bytes(2), bytes))
+        fail(CoreErrorCode::WrongOwner, "Contradictory recovery historical section row");
 }
 
 void restoreEvent(const Database &db, const Value &ext, const Value &payload)
@@ -1678,18 +1864,8 @@ void restoreCheckpointRecords(const Database &db, const PortableStage &stage, co
     CatalogueCommit &catalogue, PortableImportOutcome &outcome, const PortableStop &stop)
 {
     bool changedHistory = false;
-    ArchiveRestoreState archiveState;
+    auto archiveState = restoreSectionArchives(db, stage, stop);
     {
-        // Process archived section snapshots newest-segment-first so updated
-        // active-former or retired-section snapshots supersede older segments
-        // while preserving same-segment contradiction checks.
-        Query reverseExts(stage.rows(), "SELECT body,segment FROM incoming WHERE kind=?1 ORDER BY position DESC", RowId(Ext));
-        while (reverseExts.next()) {
-            checkCancelled(stop);
-            const auto ext = decodeRecord(reverseExts.bytes(0));
-            if (textMember(ext, "kind") == archiveKind)
-                restoreArchive(db, stage, ext, mapMember(ext, "value"), reverseExts.integer(1), archiveState);
-        }
         auto rows = extensions(stage);
         while (rows.next()) {
             checkCancelled(stop);
@@ -1699,7 +1875,7 @@ void restoreCheckpointRecords(const Database &db, const PortableStage &stage, co
         }
     }
     finalizeActiveArchivedFormers(db, archiveState.activePreArchivePlaces, stop);
-    restoreRetiredAncestors(db, stage, stop);
+    restoreRetiredAncestors(db, stage, archiveState.manifests, stop);
     restoreQueues(db, stop);
     auto rows = extensions(stage);
     while (rows.next()) {
@@ -1715,6 +1891,8 @@ void restoreCheckpointRecords(const Database &db, const PortableStage &stage, co
             restorePassage(db, ext, mapMember(ext, "value"), catalogue, stop);
         } else if (kind == proposalKind) {
             restoreProposal(db, ext, mapMember(ext, "value"), false);
+        } else if (kind == historicalSectionKind) {
+            restoreHistoricalSection(db, ext, mapMember(ext, "value"));
         } else if (kind.starts_with(eventPrefix)) {
             restoreEvent(db, ext, mapMember(ext, "value"));
             changedHistory = true;

@@ -460,6 +460,11 @@ int run(int argc, char **argv)
     } else if (command == "retire-playlist") {
         require(argc == 5, "Expected playlist identity");
         edit(*owner, "retire-playlist-" + std::string(argv[4]), PlaylistCommand{UpdatePlaylist{argv[4], {}, {}, true}});
+    } else if (command == "reorder-playlist") {
+        require(argc >= 6, "Expected command id, playlist identity, and ordered occurrences");
+        std::vector<std::string> order;
+        for (int i = 6; i < argc; ++i) order.emplace_back(argv[i]);
+        edit(*owner, argv[4], PlaylistCommand{ReorderPlaylistOccurrences{argv[5], std::move(order)}});
     } else if (command == "retire-queue") {
         require(argc == 5, "Expected queue key");
         edit(*owner, "retire-queue-" + std::string(argv[4]), QueueCommand{RemoveQueueSnapshots{{argv[4]}}});

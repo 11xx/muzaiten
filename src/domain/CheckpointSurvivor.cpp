@@ -49,7 +49,8 @@ namespace fs = std::filesystem;
 constexpr std::size_t maxWitnessBytes = 512;
 constexpr std::size_t maxChangedFieldNames = 8;
 constexpr auto trustKind = "org.muzaiten.recovery-trust/1";
-constexpr auto archiveKind = "org.muzaiten.recovery-retired-section-row/1";
+constexpr auto archiveKind = checkpointArchiveRowKind;
+constexpr auto archiveManifestKind = checkpointArchiveManifestKind;
 constexpr auto occurrenceKind = "org.muzaiten.recovery-listen-occurrence/1";
 constexpr auto passageKind = "org.muzaiten.recovery-portable-passage/1";
 constexpr auto proposalKind = "org.muzaiten.recovery-portable-order-proposal/1";
@@ -1587,6 +1588,17 @@ void projectCutForStore(ScratchCompare &scratch, SurvivorStoreKind store,
     Query rows(scratch.db, "SELECT segment,kind,id,owner,body FROM cut_incoming ORDER BY pos");
     RowId latestTrustSegment = -1;
     std::optional<RowId> latestGenreSegment;
+    struct CutArchiveManifest {
+        bool retired = false;
+        std::string snapshot;
+    };
+    struct CutArchiveRow {
+        RowId kind = 0;
+        RowId seq = 0;
+        Bytes body;
+    };
+    std::map<std::string, CutArchiveManifest> latestArchiveManifest;
+    std::map<std::pair<std::string, std::string>, std::vector<CutArchiveRow>> archiveSnapshotRows;
     while (rows.next()) {
         checkStop(cancelled);
         const auto seg = rows.integer(0);
@@ -1620,6 +1632,19 @@ void projectCutForStore(ScratchCompare &scratch, SurvivorStoreKind store,
                 }
                 continue;
             }
+            if (extName == archiveManifestKind) {
+                if (store == SurvivorStoreKind::Core) {
+                    const auto &about = items(member(body, "about"));
+                    const auto *payload = member(body, "value");
+                    const auto *retiredFlag = payload ? get<bool>(member(*payload, "retired")) : nullptr;
+                    if (about.size() == 1 && payload && retiredFlag) {
+                        const auto snap = textMember(*payload, "snapshot");
+                        if (snap.size() == 64)
+                            latestArchiveManifest[std::string(asText(about[0]))] = {*retiredFlag, std::string(snap)};
+                    }
+                }
+                continue;
+            }
             if (extName == archiveKind) {
                 if (store == SurvivorStoreKind::Core) {
                     const auto &about = items(member(body, "about"));
@@ -1629,8 +1654,9 @@ void projectCutForStore(ScratchCompare &scratch, SurvivorStoreKind store,
                         if (rowBytes) {
                             const auto rowKind = recordKind(textMember(*payload, "record"));
                             const auto seq = integerField(*payload, "sequence");
-                            write(scratch.db, "INSERT OR IGNORE INTO retired_row VALUES(0,?1,?2,?3,?4)",
-                                asText(about[0]), static_cast<RowId>(rowKind), seq, ByteView(*rowBytes));
+                            const auto snap = std::string(textMember(*payload, "snapshot"));
+                            archiveSnapshotRows[{std::string(asText(about[0])), snap}].push_back(
+                                {static_cast<RowId>(rowKind), seq, *rowBytes});
                         }
                     }
                 }
@@ -1712,15 +1738,34 @@ void projectCutForStore(ScratchCompare &scratch, SurvivorStoreKind store,
     }
 
     if (store == SurvivorStoreKind::Core) {
-        // Fill retired_row from cut_last_active for older checkpoints that retired
-        // a section without emitting recovery-retired-section-row/1 records.
-        Query retiredSections(scratch.db, "SELECT playlist,body FROM section_row WHERE side=0 AND kind=?1",
+        Query sections(scratch.db, "SELECT playlist,body FROM section_row WHERE side=0 AND kind=?1",
             static_cast<RowId>(Section));
-        while (retiredSections.next()) {
-            const auto playlist = retiredSections.text(0);
-            const auto header = decodeRecord(retiredSections.bytes(1));
+        while (sections.next()) {
+            const auto playlist = std::string(sections.text(0));
+            const auto header = decodeRecord(sections.bytes(1));
             const auto *retired = get<bool>(member(header, "retired"));
-            if (!retired || !*retired) continue;
+            const bool isRetired = retired && *retired;
+            if (const auto manifestIt = latestArchiveManifest.find(playlist);
+                manifestIt != latestArchiveManifest.end()) {
+                if (const auto rowIt = archiveSnapshotRows.find({playlist, manifestIt->second.snapshot});
+                    rowIt != archiveSnapshotRows.end()) {
+                    for (const auto &entry : rowIt->second) {
+                        write(scratch.db, "INSERT OR IGNORE INTO retired_row VALUES(0,?1,?2,?3,?4)",
+                            playlist, entry.kind, entry.seq, ByteView(entry.body));
+                    }
+                }
+                continue;
+            }
+            if (const auto legacyIt = archiveSnapshotRows.find({playlist, ""});
+                legacyIt != archiveSnapshotRows.end()) {
+                for (const auto &entry : legacyIt->second) {
+                    write(scratch.db, "INSERT OR IGNORE INTO retired_row VALUES(0,?1,?2,?3,?4)",
+                        playlist, entry.kind, entry.seq, ByteView(entry.body));
+                }
+            }
+            if (!isRetired) continue;
+            // Fill retired_row from cut_last_active for older checkpoints that retired
+            // a section without emitting recovery-section-archive/1 or retired-row records.
             Query already(scratch.db, "SELECT 1 FROM retired_row WHERE side=0 AND playlist=?1 LIMIT 1", playlist);
             if (already.next()) continue;
             write(scratch.db, R"(INSERT OR IGNORE INTO retired_row

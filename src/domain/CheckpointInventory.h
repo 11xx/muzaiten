@@ -11,6 +11,17 @@ namespace muzaiten::domain::detail {
 QJsonObject checkpointEventBody(const QJsonObject &source);
 
 inline constexpr auto checkpointListenerMember = "org.muzaiten.recovery-listener.v1";
+inline constexpr auto checkpointArchiveManifestKind = "org.muzaiten.recovery-section-archive/1";
+inline constexpr auto checkpointArchiveRowKind = "org.muzaiten.recovery-retired-section-row/1";
+inline constexpr auto checkpointHistoricalSectionKind = "org.muzaiten.recovery-historical-section/1";
+
+struct ArchiveSnapshotRow {
+    musicdata::RecordKind kind;
+    RowId seq = 0;
+    musicdata::Bytes body;
+};
+
+std::string archiveSnapshotDigest(const std::vector<ArchiveSnapshotRow> &rows);
 
 class CheckpointInventory final : public musicdata::RecordVisitor {
 public:
@@ -40,7 +51,8 @@ private:
     void section(Side side, std::string_view playlist, musicdata::RecordKind kind, RowId seq,
         std::string_view order, musicdata::ByteView raw);
     void holding(musicdata::RecordKind kind, std::string_view id, musicdata::ByteView body);
-    void archivePlace(std::string_view playlist, musicdata::RecordKind kind, RowId seq, musicdata::ByteView raw);
+    void recordArchiveSnapshot(std::string_view playlist, bool retired,
+        const std::vector<ArchiveSnapshotRow> &rows);
     void archivePortable(std::string_view name, std::string_view owner, musicdata::Value payload);
     void collectPortable(const Database &core, std::string_view origin, const std::function<void()> &check);
     void collectSections(const Database &core, const std::function<void()> &check);
