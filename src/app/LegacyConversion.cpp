@@ -40,6 +40,7 @@
 #include <linux/openat2.h>
 #include <limits>
 #include <map>
+#include <span>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -1255,18 +1256,152 @@ bool hasTable(const Database &db, std::string_view name)
     return Query(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1", name).next();
 }
 
+struct WitnessColumnSpec {
+    std::string_view name;
+    std::string_view type;
+    RowId pk;
+};
+
+constexpr std::array<WitnessColumnSpec, 11> automaticWitnessColumns{{
+    {"file", "TEXT", 1},
+    {"recording", "TEXT", 2},
+    {"path", "TEXT", 0},
+    {"device", "TEXT", 0},
+    {"inode", "TEXT", 0},
+    {"bytes", "INTEGER", 0},
+    {"mtime", "INTEGER", 0},
+    {"mtime_ns", "INTEGER", 0},
+    {"ctime", "INTEGER", 0},
+    {"ctime_ns", "INTEGER", 0},
+    {"duration", "INTEGER", 0},
+}};
+
+constexpr std::array<WitnessColumnSpec, 13> reviewedWitnessColumns{{
+    {"file", "TEXT", 1},
+    {"recording", "TEXT", 2},
+    {"path", "TEXT", 0},
+    {"device", "TEXT", 0},
+    {"inode", "TEXT", 0},
+    {"bytes", "INTEGER", 0},
+    {"mtime", "INTEGER", 0},
+    {"mtime_ns", "INTEGER", 0},
+    {"ctime", "INTEGER", 0},
+    {"ctime_ns", "INTEGER", 0},
+    {"duration", "INTEGER", 0},
+    {"reviewed_at", "INTEGER", 0},
+    {"review_digest", "TEXT", 0},
+}};
+
+bool equalAsciiIgnoreCase(std::string_view a, std::string_view b)
+{
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const auto ca = static_cast<unsigned char>(a[i]);
+        const auto cb = static_cast<unsigned char>(b[i]);
+        const auto lower = [](unsigned char c) { return c >= 'A' && c <= 'Z' ? static_cast<unsigned char>(c - 'A' + 'a') : c; };
+        if (lower(ca) != lower(cb)) return false;
+    }
+    return true;
+}
+
+void verifyPrepareWitnessStatement(const Database &db, std::string_view sql)
+{
+    sqlite3_stmt *raw = nullptr;
+    const int status = sqlite3_prepare_v2(db.get(), sql.data(), static_cast<int>(sql.size()), &raw, nullptr);
+    const std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> statement(raw, sqlite3_finalize);
+    if (status == SQLITE_OK) return;
+    if ((status & 0xff) == SQLITE_ERROR)
+        fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+    db.check(status);
+}
+
+void validateWitnessTableSchema(const Database &db, std::string_view table,
+    std::span<const WitnessColumnSpec> expected)
+{
+    Query ddl(db, "SELECT sql FROM sqlite_master WHERE type='table' AND name=?1", table);
+    if (!ddl.next() || ddl.null(0))
+        fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+    const auto definition = QString::fromUtf8(ddl.text(0).data(), static_cast<qsizetype>(ddl.text(0).size()));
+    if (definition.contains(QRegularExpression(QStringLiteral("\\bCHECK\\b"), QRegularExpression::CaseInsensitiveOption)))
+        fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+
+    Query columns(db, "PRAGMA table_xinfo(" + std::string(table) + ")");
+    std::size_t index = 0;
+    while (columns.next()) {
+        if (index >= expected.size())
+            fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+        const auto &spec = expected[index];
+        if (columns.integer(0) != static_cast<RowId>(index) ||
+            columns.text(1) != spec.name ||
+            !equalAsciiIgnoreCase(columns.text(2), spec.type) ||
+            columns.integer(3) != 1 ||
+            !columns.null(4) ||
+            columns.integer(5) != spec.pk ||
+            columns.integer(6) != 0)
+            fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+        ++index;
+    }
+    if (index != expected.size())
+        fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+
+    if (Query(db, "PRAGMA foreign_key_list(" + std::string(table) + ")").next())
+        fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+
+    Query indexes(db, "PRAGMA index_list(" + std::string(table) + ")");
+    if (!indexes.next())
+        fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+    const auto indexName = std::string(indexes.text(1));
+    const bool validPrimaryIndex = indexes.integer(2) == 1 && indexes.text(3) == "pk" && indexes.integer(4) == 0 &&
+        !indexName.empty() &&
+        indexName.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_") == std::string::npos;
+    if (!validPrimaryIndex || indexes.next())
+        fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+
+    Query keyInfo(db, "PRAGMA index_xinfo(\"" + indexName + "\")");
+    int keyColumns = 0;
+    while (keyInfo.next()) {
+        if (keyInfo.integer(5) == 0) continue;
+        if ((keyColumns == 0 && (keyInfo.integer(0) != 0 || keyInfo.integer(1) != 0 ||
+                keyInfo.text(2) != "file" || keyInfo.integer(3) != 0 || keyInfo.text(4) != "BINARY")) ||
+            (keyColumns == 1 && (keyInfo.integer(0) != 1 || keyInfo.integer(1) != 1 ||
+                keyInfo.text(2) != "recording" || keyInfo.integer(3) != 0 || keyInfo.text(4) != "BINARY")) ||
+            keyColumns >= 2)
+            fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+        ++keyColumns;
+    }
+    if (keyColumns != 2)
+        fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+}
+
 void validatePlaybackWitnesses(const Database &db)
 {
+    Query unexpected(db, R"(SELECT 1 FROM sqlite_master
+        WHERE NOT (type='table' AND (name IN ('witness','reviewed_witness') OR name GLOB 'sqlite_stat[1-4]'))
+          AND NOT (type='index' AND sql IS NULL AND tbl_name IN ('witness','reviewed_witness')))");
+    if (unexpected.next())
+        fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+
     const bool hasAutomatic = hasTable(db, "witness");
     const bool hasReviewed = hasTable(db, "reviewed_witness");
     if (!hasAutomatic && !hasReviewed)
         fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
     if (hasAutomatic) {
+        validateWitnessTableSchema(db, "witness", automaticWitnessColumns);
+        verifyPrepareWitnessStatement(db,
+            "EXPLAIN INSERT INTO witness VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)"
+            " ON CONFLICT(file,recording) DO NOTHING");
         Query rows(db, "SELECT path,device,inode,ctime,ctime_ns,bytes,mtime,mtime_ns,duration "
                        "FROM witness WHERE file='' AND recording='' LIMIT 1");
         (void)rows.next();
     }
     if (hasReviewed) {
+        validateWitnessTableSchema(db, "reviewed_witness", reviewedWitnessColumns);
+        verifyPrepareWitnessStatement(db,
+            "EXPLAIN INSERT INTO reviewed_witness VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)"
+            " ON CONFLICT(file,recording) DO UPDATE SET path=excluded.path,device=excluded.device,inode=excluded.inode,"
+            "bytes=excluded.bytes,mtime=excluded.mtime,mtime_ns=excluded.mtime_ns,ctime=excluded.ctime,"
+            "ctime_ns=excluded.ctime_ns,duration=excluded.duration,reviewed_at=excluded.reviewed_at,"
+            "review_digest=excluded.review_digest");
         Query rows(db, "SELECT path,device,inode,ctime,ctime_ns,bytes,mtime,mtime_ns,duration,"
                        "reviewed_at,review_digest FROM reviewed_witness WHERE file='' AND recording='' LIMIT 1");
         (void)rows.next();
@@ -1835,6 +1970,7 @@ void publishRelinks(const std::filesystem::path &state, const RelinkPreview &pre
 {
     const auto target = state / playbackWitnessName;
     const auto existing = readPlaybackWitnesses(target);
+    if (existing) validatePlaybackWitnesses(*existing);
     QTemporaryFile stage(QFile::decodeName((state / "relink-stage.XXXXXX").c_str()));
     if (!stage.open() || !stage.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner))
         fail(CoreErrorCode::Storage, "Cannot stage reviewed playback witnesses");

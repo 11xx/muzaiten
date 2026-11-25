@@ -498,6 +498,56 @@ sys.stdin.read()
         self.assertEqual(witness.read_bytes(), b"not-a-sqlite-database")
         self.assertTrue(refused_corrupt["issues"][0]["error"])
 
+        # A reviewed_witness or witness table without PRIMARY KEY(file, recording)
+        # cannot satisfy ON CONFLICT(file, recording) upserts and must be refused.
+        for label, ddl in (
+            ("reviewed_without_pk",
+             "CREATE TABLE reviewed_witness(file TEXT NOT NULL,recording TEXT NOT NULL,path TEXT NOT NULL,"
+             "device TEXT NOT NULL,inode TEXT NOT NULL,bytes INTEGER NOT NULL,mtime INTEGER NOT NULL,"
+             "mtime_ns INTEGER NOT NULL,ctime INTEGER NOT NULL,ctime_ns INTEGER NOT NULL,duration INTEGER NOT NULL,"
+             "reviewed_at INTEGER NOT NULL,review_digest TEXT NOT NULL)"),
+            ("reviewed_swapped_columns",
+             "CREATE TABLE reviewed_witness(recording TEXT NOT NULL,file TEXT NOT NULL,path TEXT NOT NULL,"
+             "device TEXT NOT NULL,inode TEXT NOT NULL,bytes INTEGER NOT NULL,mtime INTEGER NOT NULL,"
+             "mtime_ns INTEGER NOT NULL,ctime INTEGER NOT NULL,ctime_ns INTEGER NOT NULL,duration INTEGER NOT NULL,"
+             "reviewed_at INTEGER NOT NULL,review_digest TEXT NOT NULL,PRIMARY KEY(file,recording)) WITHOUT ROWID"),
+            ("witness_without_pk",
+             "CREATE TABLE witness(file TEXT NOT NULL,recording TEXT NOT NULL,path TEXT NOT NULL,"
+             "device TEXT NOT NULL,inode TEXT NOT NULL,bytes INTEGER NOT NULL,mtime INTEGER NOT NULL,"
+             "mtime_ns INTEGER NOT NULL,ctime INTEGER NOT NULL,ctime_ns INTEGER NOT NULL,duration INTEGER NOT NULL)"),
+        ):
+            with self.subTest(witness_schema=label):
+                witness.unlink()
+                with closing(sqlite3.connect(witness)) as db, db:
+                    db.execute("PRAGMA application_id = 1297763408")
+                    db.execute(ddl)
+                    self.assertEqual(db.execute("PRAGMA quick_check").fetchone(), ("ok",))
+                witness.chmod(0o600)
+                bad_bytes = witness.read_bytes()
+                refused_pk = self.cutover("confirm", 2)
+                self.assertIn("Invalid playback witness database", refused_pk["issues"][0]["error"])
+                self.assertFalse(pointer.exists())
+                self.assertEqual(witness.read_bytes(), bad_bytes)
+
+        # Positive control: a reviewed_witness table matching the writer schema passes confirm.
+        witness.unlink()
+        with closing(sqlite3.connect(witness)) as db, db:
+            db.execute("PRAGMA application_id = 1297763408")
+            db.execute(
+                "CREATE TABLE reviewed_witness(file TEXT NOT NULL,recording TEXT NOT NULL,path TEXT NOT NULL,"
+                "device TEXT NOT NULL,inode TEXT NOT NULL,bytes INTEGER NOT NULL,mtime INTEGER NOT NULL,"
+                "mtime_ns INTEGER NOT NULL,ctime INTEGER NOT NULL,ctime_ns INTEGER NOT NULL,duration INTEGER NOT NULL,"
+                "reviewed_at INTEGER NOT NULL,review_digest TEXT NOT NULL,PRIMARY KEY(file,recording)) WITHOUT ROWID"
+            )
+        witness.chmod(0o600)
+        reviewed_only_bytes = witness.read_bytes()
+        accepted_reviewed = self.cutover("confirm")
+        self.assertEqual(accepted_reviewed["selected"], generation)
+        self.assertFalse(accepted_reviewed["replayed"])
+        self.assertTrue(pointer.is_file())
+        self.assertEqual(witness.read_bytes(), reviewed_only_bytes)
+
+        pointer.unlink()
         witness.unlink()
         recovered = self.cutover("confirm")
         self.assertEqual(recovered["selected"], generation)
@@ -544,6 +594,181 @@ sys.stdin.read()
             retry_fsyncs = [line for line in retry_ok_trace.read_text().splitlines()
                             if f"<{state}>" in line and "fsync(" in line and "= 0" in line]
             self.assertGreaterEqual(len(retry_fsyncs), 1, retry_ok_trace.read_text())
+
+    def test_selector_directory_sync_retry_on_confirm_rollback_and_resume(self):
+        if not shutil.which("strace"):
+            self.skipTest("strace is required for directory fsync fault injection")
+
+        receipt = self.prepare("selector-fsync")
+        generation = receipt["generation"]
+        self.assertEqual(self.cutover("confirm")["selected"], generation)
+
+        generations = self.data / "generations"
+        pointer = generations / "selected.cbor"
+        rollback_file = generations / ".legacy-rollback.cbor"
+
+        def cutover_args(verb):
+            return [*self.command, verb, self.workspace, self.operation, self.source_digest,
+                    self.receipt["preparation_digest"], "--prior", "legacy"]
+
+        def successful_dir_fsyncs(trace_path):
+            return [line for line in trace_path.read_text().splitlines()
+                    if f"<{generations}>" in line and "fsync(" in line and "= 0" in line]
+
+        # Measure generations directory fsyncs during interrupted confirm publication.
+        pointer.unlink()
+        confirm_base = self.root.parent / "selector-confirm-base.trace"
+        self.run_cli("strace", "-f", "-qq", "-yy", "-P", generations, "-e", "trace=fsync",
+                     "-o", confirm_base, *cutover_args("confirm"))
+        confirm_sync_count = len(successful_dir_fsyncs(confirm_base))
+        self.assertGreaterEqual(confirm_sync_count, 1, confirm_base.read_text())
+
+        # Fail the post-publication generations directory fsync on interrupted confirm.
+        pointer.unlink()
+        confirm_eio = self.root.parent / "selector-confirm-eio.trace"
+        failed_confirm = self.run_cli("strace", "-f", "-qq", "-yy", "-P", generations, "-e", "trace=fsync",
+                                      "-e", f"inject=fsync:error=EIO:when={confirm_sync_count}",
+                                      "-o", confirm_eio, *cutover_args("confirm"), expected=2)
+        self.assertIn("Cannot sync", json.loads(failed_confirm.stdout)["issues"][0]["error"])
+        self.assertTrue(pointer.is_file())
+
+        # Retrying confirm while generations directory fsync still fails must refuse.
+        confirm_retry_eio = self.root.parent / "selector-confirm-retry-eio.trace"
+        retry_failed_confirm = self.run_cli("strace", "-f", "-qq", "-yy", "-P", generations, "-e", "trace=fsync",
+                                            "-e", "inject=fsync:error=EIO",
+                                            "-o", confirm_retry_eio, *cutover_args("confirm"), expected=2)
+        self.assertIn("Cannot sync", json.loads(retry_failed_confirm.stdout)["issues"][0]["error"])
+
+        # Once generations directory fsync succeeds, confirm replay succeeds and syncs it.
+        confirm_retry_ok = self.root.parent / "selector-confirm-retry-ok.trace"
+        replayed_confirm = self.run_cli("strace", "-f", "-qq", "-yy", "-P", generations, "-e", "trace=fsync",
+                                        "-o", confirm_retry_ok, *cutover_args("confirm"))
+        self.assertTrue(json.loads(replayed_confirm.stdout)["replayed"])
+        self.assertGreaterEqual(len(successful_dir_fsyncs(confirm_retry_ok)), 1, confirm_retry_ok.read_text())
+
+        # Fail generations directory fsync right after rollback renames selected.cbor.
+        rollback_eio = self.root.parent / "selector-rollback-eio.trace"
+        failed_rollback = self.run_cli("strace", "-f", "-qq", "-yy", "-P", generations, "-e", "trace=fsync",
+                                       "-e", "inject=fsync:error=EIO:when=1",
+                                       "-o", rollback_eio, *cutover_args("rollback"), expected=2)
+        self.assertIn("Cannot sync", json.loads(failed_rollback.stdout)["issues"][0]["error"])
+        self.assertFalse(pointer.exists())
+        self.assertTrue(rollback_file.is_file())
+
+        # Retrying rollback while generations directory fsync still fails must refuse.
+        rollback_retry_eio = self.root.parent / "selector-rollback-retry-eio.trace"
+        retry_failed_rollback = self.run_cli("strace", "-f", "-qq", "-yy", "-P", generations, "-e", "trace=fsync",
+                                             "-e", "inject=fsync:error=EIO",
+                                             "-o", rollback_retry_eio, *cutover_args("rollback"), expected=2)
+        self.assertIn("Cannot sync", json.loads(retry_failed_rollback.stdout)["issues"][0]["error"])
+
+        # Once generations directory fsync succeeds, rollback replay succeeds and syncs it.
+        rollback_retry_ok = self.root.parent / "selector-rollback-retry-ok.trace"
+        replayed_rollback = self.run_cli("strace", "-f", "-qq", "-yy", "-P", generations, "-e", "trace=fsync",
+                                         "-o", rollback_retry_ok, *cutover_args("rollback"))
+        rollback_body = json.loads(replayed_rollback.stdout)
+        self.assertTrue(rollback_body["replayed"])
+        self.assertEqual(rollback_body["selected"], "legacy")
+        self.assertGreaterEqual(len(successful_dir_fsyncs(rollback_retry_ok)), 1, rollback_retry_ok.read_text())
+
+        # Fail generations directory fsync right after resume renames .legacy-rollback.cbor.
+        resume_eio = self.root.parent / "selector-resume-eio.trace"
+        failed_resume = self.run_cli("strace", "-f", "-qq", "-yy", "-P", generations, "-e", "trace=fsync",
+                                     "-e", "inject=fsync:error=EIO:when=1",
+                                     "-o", resume_eio, *cutover_args("resume"), expected=2)
+        self.assertIn("Cannot sync", json.loads(failed_resume.stdout)["issues"][0]["error"])
+        self.assertTrue(pointer.is_file())
+        self.assertFalse(rollback_file.exists())
+
+        # Retrying resume while generations directory fsync still fails must refuse.
+        resume_retry_eio = self.root.parent / "selector-resume-retry-eio.trace"
+        retry_failed_resume = self.run_cli("strace", "-f", "-qq", "-yy", "-P", generations, "-e", "trace=fsync",
+                                           "-e", "inject=fsync:error=EIO",
+                                           "-o", resume_retry_eio, *cutover_args("resume"), expected=2)
+        self.assertIn("Cannot sync", json.loads(retry_failed_resume.stdout)["issues"][0]["error"])
+
+        # Once generations directory fsync succeeds, resume replay succeeds and syncs it.
+        resume_retry_ok = self.root.parent / "selector-resume-retry-ok.trace"
+        replayed_resume = self.run_cli("strace", "-f", "-qq", "-yy", "-P", generations, "-e", "trace=fsync",
+                                       "-o", resume_retry_ok, *cutover_args("resume"))
+        resume_body = json.loads(replayed_resume.stdout)
+        self.assertTrue(resume_body["replayed"])
+        self.assertEqual(resume_body["selected"], generation)
+        self.assertGreaterEqual(len(successful_dir_fsyncs(resume_retry_ok)), 1, resume_retry_ok.read_text())
+
+    def test_malformed_rollback_and_selector_refuse_both_libraries(self):
+        receipt = self.prepare("rollback-validation")
+        generation = receipt["generation"]
+        self.assertEqual(self.cutover("confirm")["selected"], generation)
+
+        generations = self.data / "generations"
+        pointer = generations / "selected.cbor"
+        rollback_file = generations / ".legacy-rollback.cbor"
+        valid_selected = pointer.read_bytes()
+
+        with LegacyCutover().fixture() as foreign:
+            foreign.prepare("foreign-op")
+            foreign.cutover("confirm")
+            foreign_cbor = (foreign.data / "generations/selected.cbor").read_bytes()
+
+        self.assertEqual(self.cutover("rollback")["selected"], "legacy")
+        self.assertFalse(pointer.exists())
+        self.assertTrue(rollback_file.is_file())
+        valid_rollback = rollback_file.read_bytes()
+        self.assertEqual(valid_rollback, valid_selected)
+
+        unset_env = {key: value for key, value in self.env.items() if key != "MUZAITEN_STORE_GENERATION"}
+        selectors = (
+            ("unset", unset_env),
+            ("legacy", self.selected("legacy")),
+            ("selected", self.selected("selected")),
+            ("explicit", self.selected(generation)),
+        )
+
+        # Positive control: a genuinely published rollback receipt allows both legacy
+        # and explicit generation checks.
+        for label, env in (("unset", unset_env), ("legacy", self.selected("legacy")),
+                           ("explicit", self.selected(generation))):
+            with self.subTest(positive_rollback=label):
+                self.assertTrue(json.loads(self.run_cli(prep.APP, "--check-storage", env=env).stdout)["ok"])
+
+        def assert_all_selectors_refused(path_to_preserve, expected_bytes):
+            for label, env in selectors:
+                with self.subTest(refused_selector=label):
+                    self.run_cli(prep.APP, "--check-storage", env=env, expected=2)
+                    self.run_cli(prep.CTL, "genre-alias", "set", "blocked", label, env=env, expected=1)
+            self.assertEqual(path_to_preserve.read_bytes(), expected_bytes)
+
+        # Malformed or foreign rollback receipts must refuse both libraries and stay untouched.
+        for label, bad_bytes in (("zero_byte", b""), ("garbage", b"rollback-marker"), ("foreign_cbor", foreign_cbor)):
+            with self.subTest(bad_rollback=label):
+                rollback_file.write_bytes(bad_bytes)
+                rollback_file.chmod(0o600)
+                self.cutover("resume", 2)
+                assert_all_selectors_refused(rollback_file, bad_bytes)
+        rollback_file.unlink()
+
+        # Malformed or foreign selected.cbor must also refuse both libraries and stay untouched.
+        for label, bad_bytes in (("zero_byte", b""), ("garbage", b"corrupt-selector"), ("foreign_cbor", foreign_cbor)):
+            with self.subTest(bad_selected=label):
+                pointer.write_bytes(bad_bytes)
+                pointer.chmod(0o600)
+                assert_all_selectors_refused(pointer, bad_bytes)
+
+        # Simultaneous valid selected.cbor and .legacy-rollback.cbor must also refuse both libraries.
+        pointer.write_bytes(valid_selected)
+        pointer.chmod(0o600)
+        rollback_file.write_bytes(valid_rollback)
+        rollback_file.chmod(0o600)
+        assert_all_selectors_refused(rollback_file, valid_rollback)
+        self.assertEqual(pointer.read_bytes(), valid_selected)
+
+        # Restoring only the genuinely published rollback receipt restores normal access.
+        pointer.unlink()
+        for label, env in (("unset", unset_env), ("legacy", self.selected("legacy")),
+                           ("explicit", self.selected(generation))):
+            with self.subTest(restored_rollback=label):
+                self.assertTrue(json.loads(self.run_cli(prep.APP, "--check-storage", env=env).stdout)["ok"])
 
 
 if __name__ == "__main__":

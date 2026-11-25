@@ -26,7 +26,6 @@ constexpr auto settingsName = "state.sqlite";
 constexpr auto featuresName = "features.sqlite";
 constexpr auto artworkName = "artwork.sqlite";
 constexpr auto selectedGenerationName = "selected.cbor";
-constexpr auto legacyRollbackName = ".legacy-rollback.cbor";
 
 QString child(const QString &dir, const char *name)
 {
@@ -57,6 +56,8 @@ void validateContainedProfile(const AppPaths::Profile &profile, const std::files
                              child(child(profile.root, "data"), "extensions"),
                              child(child(profile.data, "generations"), "selected.cbor"),
                              child(child(profile.data, "generations"), ".selected.cbor.tmp"),
+                             child(child(profile.data, "generations"), muzaiten::domain::legacyAdoptionName),
+                             child(child(profile.data, "generations"), muzaiten::domain::legacyRollbackName),
                              child(profile.cache, "extensions"), child(profile.cache, "mpd-artwork"),
                              child(profile.cache, "search-index.cache"), child(profile.state, "muzaiten.lock")}) {
         contained(path, root);
@@ -126,6 +127,134 @@ AppPaths::Profile bridgeProfile(const AppPaths::Profile &profile, const QString 
     return result;
 }
 
+bool validOperationId(std::string_view operation)
+{
+    return !operation.empty() && operation.size() <= 128 &&
+        operation.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_") == std::string_view::npos;
+}
+
+QString computeLegacySourceIdentity(const AppPaths::Profile &profile)
+{
+    QCryptographicHash identity(QCryptographicHash::Sha256);
+    const auto data = AppPaths::dataDir(profile, false);
+    const auto state = AppPaths::stateDir(profile, false);
+    for (const auto &path : {child(data, libraryName), child(data, playlistsName), child(data, historyName),
+                            child(state, settingsName)}) {
+        struct stat info{};
+        const auto native = QFile::encodeName(path);
+        if (::lstat(native.constData(), &info) != 0 || !S_ISREG(info.st_mode) || info.st_uid != ::geteuid() ||
+            info.st_nlink != 1)
+            throw StoreGeneration::Refusal(path, QStringLiteral("The original legacy store cannot be verified"));
+        identity.addData(native);
+        identity.addData(QByteArrayView("\0", 1));
+        identity.addData(QByteArray::number(qulonglong(info.st_dev)) + ':' + QByteArray::number(qulonglong(info.st_ino)));
+        identity.addData(QByteArrayView("\0", 1));
+    }
+    return QString::fromLatin1(identity.result().toHex());
+}
+
+struct ValidatedAdoption {
+    QString anchor;
+    QString operation;
+    bool deliveryContinuity = false;
+};
+
+ValidatedAdoption validateAdoptionReceipt(const AppPaths::Profile &profile, const QString &parent,
+    const QString &adoptionPath, const QJsonObject &receipt, bool requireInstalled)
+{
+    using namespace muzaiten::domain;
+    const auto input = receipt.value(QStringLiteral("input")).toObject();
+    const auto anchor = receipt.value(QStringLiteral("generation")).toString();
+    const auto operation = input.value(QStringLiteral("operation")).toString();
+    if (receipt.value(QStringLiteral("schema")) != QStringLiteral("muzaiten-legacy-preparation/2") ||
+        receipt.value(QStringLiteral("prior_selector")) != QStringLiteral("legacy") ||
+        input.value(QStringLiteral("home")) != profile.installationPath() ||
+        !GenerationId::parse(anchor.toStdString()) || !validOperationId(operation.toStdString()))
+        throw StoreGeneration::Refusal(adoptionPath, QStringLiteral("The legacy adoption receipt does not belong to this installation"));
+    if (requireInstalled) {
+        if (receipt.value(QStringLiteral("generation_identity")) != ownedDirectoryIdentity(QDir(parent).filePath(anchor)))
+            throw StoreGeneration::Refusal(adoptionPath, QStringLiteral("The legacy adoption receipt does not belong to this installation"));
+        if (profile.root.isEmpty() &&
+            input.value(QStringLiteral("source_identity")).toString() != computeLegacySourceIdentity(profile))
+            throw StoreGeneration::Refusal(adoptionPath, QStringLiteral("The selected library belongs to another legacy installation"));
+    }
+    return {anchor, operation, receipt.value(QStringLiteral("delivery_continuity")).toBool()};
+}
+
+void validateSuccessorReceipt(const AppPaths::Profile &profile, const QString &parent,
+    const QString &anchor, const QString &generation)
+{
+    const auto directory = QDir(parent).filePath(generation);
+    const auto successorFile = child(directory, muzaiten::domain::legacySuccessorName);
+    const auto successor = readBridgeReceipt(successorFile);
+    if (!successor || successor->value(QStringLiteral("schema")) != QStringLiteral("muzaiten-legacy-successor/1") ||
+        successor->value(QStringLiteral("anchor")) != anchor || successor->value(QStringLiteral("generation")) != generation ||
+        successor->value(QStringLiteral("generation_identity")) != ownedDirectoryIdentity(directory) ||
+        successor->value(QStringLiteral("home")) != profile.installationPath())
+        throw StoreGeneration::Refusal(successorFile, QStringLiteral("This generation does not descend from the local legacy adoption"));
+}
+
+enum class LegacyAdoptionStatus { None, Interrupted, Selected, RolledBack };
+
+struct InspectedLegacyAdoption {
+    LegacyAdoptionStatus status = LegacyAdoptionStatus::None;
+    QString anchor;
+    bool deliveryContinuity = false;
+};
+
+InspectedLegacyAdoption inspectLegacyAdoption(const AppPaths::Profile &profile)
+{
+    using namespace muzaiten::domain;
+    const auto parent = QDir(profile.data).filePath(QStringLiteral("generations"));
+    const auto adoptionPath = child(parent, legacyAdoptionName);
+    const auto rollbackPath = child(parent, legacyRollbackName);
+    if (!entryPresent(adoptionPath)) {
+        if (entryPresent(rollbackPath))
+            throw StoreGeneration::Refusal(rollbackPath, QStringLiteral("Invalid legacy rollback receipt"));
+        return {};
+    }
+    const auto receipt = readBridgeReceipt(adoptionPath);
+    if (!receipt) throw StoreGeneration::Refusal(adoptionPath, QStringLiteral("Invalid legacy adoption receipt"));
+
+    const auto selectedPath = child(parent, selectedGenerationName);
+    const auto selected = HistoryPath::readSelectedGeneration(profile);
+    const bool selectedMissing = !selected && selected.error().code == CoreErrorCode::Unopened;
+    if (!selected && !selectedMissing)
+        throw StoreGeneration::Refusal(selectedPath, QString::fromStdString(selected.error().detail));
+
+    const auto rollback = HistoryPath::readLegacyRollback(profile);
+    const bool rollbackMissing = !rollback && rollback.error().code == CoreErrorCode::Unopened;
+    if (!rollback && !rollbackMissing)
+        throw StoreGeneration::Refusal(rollbackPath, QString::fromStdString(rollback.error().detail));
+
+    if (selectedMissing && rollbackMissing) {
+        const auto adoption = validateAdoptionReceipt(profile, parent, adoptionPath, *receipt, false);
+        return {LegacyAdoptionStatus::Interrupted, adoption.anchor, adoption.deliveryContinuity};
+    }
+    if (selected && rollback)
+        throw StoreGeneration::Refusal(parent, QStringLiteral("The current selector differs from the reviewed legacy adoption"));
+
+    const auto adoption = validateAdoptionReceipt(profile, parent, adoptionPath, *receipt, true);
+    if (rollback) {
+        if (rollback->generation.text() != adoption.anchor.toStdString() ||
+            rollback->operation != adoption.operation.toStdString() ||
+            !rollback->priorGeneration.empty())
+            throw StoreGeneration::Refusal(rollbackPath, QStringLiteral("The legacy rollback receipt does not match the reviewed adoption"));
+        return {LegacyAdoptionStatus::RolledBack, adoption.anchor, adoption.deliveryContinuity};
+    }
+
+    const auto selectedGen = QString::fromStdString(selected->generation.text());
+    if (selectedGen == adoption.anchor) {
+        if (selected->operation != adoption.operation.toStdString() || !selected->priorGeneration.empty())
+            throw StoreGeneration::Refusal(selectedPath, QStringLiteral("The current selector differs from the reviewed legacy adoption"));
+    } else {
+        if (selected->operation.empty() || selected->priorGeneration.empty())
+            throw StoreGeneration::Refusal(selectedPath, QStringLiteral("The current selector differs from the reviewed legacy adoption"));
+        validateSuccessorReceipt(profile, parent, adoption.anchor, selectedGen);
+    }
+    return {LegacyAdoptionStatus::Selected, adoption.anchor, adoption.deliveryContinuity};
+}
+
 }
 
 LegacySource::ProfileLease::ProfileLease(const StoreGeneration &generation, bool create)
@@ -148,11 +277,7 @@ LegacySource::ProfileLease::~ProfileLease()
 
 bool StoreGeneration::interruptedLegacyAdoption(const AppPaths::Profile &profile)
 {
-    const auto parent = QDir(profile.data).filePath(QStringLiteral("generations"));
-    if (!entryPresent(child(parent, muzaiten::domain::legacyAdoptionName))) return false;
-    const bool hasSelected = StorePaths::privateFile(StorePaths::absolute(child(parent, selectedGenerationName))).has_value();
-    const bool hasRollback = StorePaths::privateFile(StorePaths::absolute(child(parent, legacyRollbackName))).has_value();
-    return !hasSelected && !hasRollback;
+    return inspectLegacyAdoption(profile).status == LegacyAdoptionStatus::Interrupted;
 }
 
 QString StoreGeneration::legacyAdoptionAnchor(const AppPaths::Profile &profile, const QString &generation)
@@ -160,45 +285,25 @@ QString StoreGeneration::legacyAdoptionAnchor(const AppPaths::Profile &profile, 
     using namespace muzaiten::domain;
     const auto parent = QDir(profile.data).filePath(QStringLiteral("generations"));
     const auto name = child(parent, legacyAdoptionName);
-    const auto receipt = readBridgeReceipt(name);
-    if (!receipt) return {};
-    if (interruptedLegacyAdoption(profile))
+    const auto inspected = inspectLegacyAdoption(profile);
+    if (inspected.status == LegacyAdoptionStatus::None) return {};
+    if (inspected.status == LegacyAdoptionStatus::Interrupted)
         throw Refusal(parent, QStringLiteral("Finish the interrupted legacy adoption before opening the library"));
-    const auto anchor = receipt->value(QStringLiteral("generation")).toString();
-    const auto validId = [](const QString &id) { return bool(GenerationId::parse(id.toStdString())); };
-    if (receipt->value(QStringLiteral("schema")) != QStringLiteral("muzaiten-legacy-preparation/2") ||
-        receipt->value(QStringLiteral("input")).toObject().value(QStringLiteral("home")) != profile.installationPath() ||
-        !validId(anchor) || !validId(generation) ||
-        receipt->value(QStringLiteral("generation_identity")) != ownedDirectoryIdentity(QDir(parent).filePath(anchor)))
+    if (!GenerationId::parse(generation.toStdString()))
         throw Refusal(name, QStringLiteral("The legacy adoption receipt does not belong to this installation"));
-    if (profile.root.isEmpty() && receipt->value(QStringLiteral("input")).toObject()
-            .value(QStringLiteral("source_identity")).toString() != StoreGeneration(profile).legacySourceIdentity())
-        throw Refusal(name, QStringLiteral("The selected library belongs to another legacy installation"));
-    if (anchor == generation) return anchor;
-
-    const auto directory = QDir(parent).filePath(generation);
-    const auto successorFile = child(directory, legacySuccessorName);
-    const auto successor = readBridgeReceipt(successorFile);
-    if (!successor || successor->value(QStringLiteral("schema")) != QStringLiteral("muzaiten-legacy-successor/1") ||
-        successor->value(QStringLiteral("anchor")) != anchor || successor->value(QStringLiteral("generation")) != generation ||
-        successor->value(QStringLiteral("generation_identity")) != ownedDirectoryIdentity(directory) ||
-        successor->value(QStringLiteral("home")) != profile.installationPath())
-        throw Refusal(successorFile, QStringLiteral("This generation does not descend from the local legacy adoption"));
-    return anchor;
+    if (inspected.anchor == generation) return inspected.anchor;
+    validateSuccessorReceipt(profile, parent, inspected.anchor, generation);
+    return inspected.anchor;
 }
 
 std::optional<AppPaths::Profile> StoreGeneration::legacyContinuityProfile() const
 {
-    using namespace muzaiten::domain;
-    const QDir parent(QDir(m_profile.data).filePath(QStringLiteral("generations")));
-    const auto receipt = readBridgeReceipt(parent.filePath(QString::fromLatin1(legacyAdoptionName)));
-    if (!receipt || !receipt->value(QStringLiteral("delivery_continuity")).toBool()) return {};
-    const auto current = HistoryPath::readSelectedGeneration(m_profile);
-    if (!current && !StorePaths::privateFile(StorePaths::absolute(parent.filePath(QString::fromLatin1(legacyRollbackName)))))
+    const auto inspected = inspectLegacyAdoption(m_profile);
+    if (inspected.status == LegacyAdoptionStatus::None ||
+        inspected.status == LegacyAdoptionStatus::Interrupted ||
+        !inspected.deliveryContinuity)
         return {};
-    const auto anchor = legacyAdoptionAnchor(m_profile, current ? QString::fromStdString(current->generation.text())
-        : receipt->value(QStringLiteral("generation")).toString());
-    auto profile = bridgeProfile(m_profile, anchor);
+    auto profile = bridgeProfile(m_profile, inspected.anchor);
     const auto path = child(profile.state, "scrobble-delivery.sqlite");
     StorePaths::checkDatabase(path, StorePaths::absolute(profile.root), true);
     if (!QFileInfo::exists(path))
@@ -208,22 +313,7 @@ std::optional<AppPaths::Profile> StoreGeneration::legacyContinuityProfile() cons
 
 QString StoreGeneration::legacySourceIdentity() const
 {
-    QCryptographicHash identity(QCryptographicHash::Sha256);
-    const auto data = AppPaths::dataDir(m_profile, false);
-    const auto state = AppPaths::stateDir(m_profile, false);
-    for (const auto &path : {child(data, libraryName), child(data, playlistsName), child(data, historyName),
-                            child(state, settingsName)}) {
-        struct stat info{};
-        const auto native = QFile::encodeName(path);
-        if (::lstat(native.constData(), &info) != 0 || !S_ISREG(info.st_mode) || info.st_uid != ::geteuid() ||
-            info.st_nlink != 1)
-            throw Refusal(path, QStringLiteral("The original legacy store cannot be verified"));
-        identity.addData(native);
-        identity.addData(QByteArrayView("\0", 1));
-        identity.addData(QByteArray::number(qulonglong(info.st_dev)) + ':' + QByteArray::number(qulonglong(info.st_ino)));
-        identity.addData(QByteArrayView("\0", 1));
-    }
-    return QString::fromLatin1(identity.result().toHex());
+    return computeLegacySourceIdentity(m_profile);
 }
 
 StoreGeneration StoreGeneration::select()

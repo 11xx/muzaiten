@@ -19,6 +19,7 @@ public:
         const QString &explicitFile = {});
     static CoreResult<std::filesystem::path> selectedFile(const AppPaths::Profile &profile);
     static CoreResult<SelectedGenerationRecord> readSelectedGeneration(const AppPaths::Profile &profile);
+    static CoreResult<SelectedGenerationRecord> readLegacyRollback(const AppPaths::Profile &profile);
     bool storesExist() const;
     const CorePath &corePath() const { return core; }
 

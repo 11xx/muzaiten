@@ -1,9 +1,14 @@
 #include "app/AppPaths.h"
+#include "app/StoreGeneration.h"
+#include "domain/HistoryStore.h"
+#include "musicdata/Cbor.h"
 #include "ui/LegacyAdoptionDialog.h"
 
 #include <QDialog>
 #include <QDir>
 #include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
 #include <QPushButton>
 #include <QTemporaryDir>
@@ -28,6 +33,33 @@ void writePrivateFile(const QString &path, const QByteArray &content)
     QCOMPARE(file.write(content), content.size());
     file.close();
     QCOMPARE(::chmod(QFile::encodeName(path).constData(), 0600), 0);
+}
+
+QByteArray readAllBytes(const QString &path)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) return {};
+    return file.readAll();
+}
+
+QString directoryIdentity(const QString &path)
+{
+    QDir().mkpath(path);
+    ::chmod(QFile::encodeName(path).constData(), 0700);
+    struct stat info{};
+    if (::lstat(QFile::encodeName(path).constData(), &info) != 0) return {};
+    return QStringLiteral("%1:%2").arg(qulonglong(info.st_dev)).arg(qulonglong(info.st_ino));
+}
+
+QByteArray encodeSelectionRecord(const std::string &generation, const std::string &operation)
+{
+    using namespace muzaiten::musicdata;
+    Value::Map entries;
+    entries.emplace_back(Value{std::string("version")}, Value{std::uint64_t(1)});
+    entries.emplace_back(Value{std::string("generation")}, Value{generation});
+    entries.emplace_back(Value{std::string("operation")}, Value{operation});
+    const auto raw = encodeRecord(Value{std::move(entries)});
+    return QByteArray(reinterpret_cast<const char *>(raw.data()), static_cast<qsizetype>(raw.size()));
 }
 
 struct ScopedEnv {
@@ -66,12 +98,18 @@ private slots:
         QVERIFY(dir.isValid());
         std::vector<std::unique_ptr<ScopedEnv>> overrides;
         AppPaths::Profile profile;
+        QString sourceIdentity = u"isolated-source-identity"_s;
         if (isolated) {
             profile = {dir.path(), dir.path() + u"/data"_s, dir.path() + u"/state"_s,
                        dir.path() + u"/cache"_s, dir.path() + u"/config"_s};
+            for (const auto &sub : {profile.data, profile.state, profile.cache, profile.config}) {
+                QVERIFY(QDir().mkpath(sub));
+                QCOMPARE(::chmod(QFile::encodeName(sub).constData(), 0700), 0);
+            }
         } else {
             for (const auto *name : {"MUZAITEN_STATE_ROOT", "MUZAITEN_DEV_STATE", "MUZAITEN_DATA_DIR",
-                                     "MUZAITEN_STATE_DIR", "MUZAITEN_CACHE_DIR", "MUZAITEN_CONFIG_DIR"}) {
+                                     "MUZAITEN_STATE_DIR", "MUZAITEN_CACHE_DIR", "MUZAITEN_CONFIG_DIR",
+                                     "MUZAITEN_STORE_GENERATION"}) {
                 overrides.push_back(std::make_unique<ScopedEnv>(name, QByteArray{}));
             }
             for (const auto &[var, sub] : {std::pair{"XDG_DATA_HOME", "/xdg-data"},
@@ -84,10 +122,32 @@ private slots:
             }
             profile = AppPaths::ordinaryProfile();
             QVERIFY(profile.root.isEmpty());
+            for (const auto &file : {profile.data + u"/library.sqlite"_s, profile.data + u"/playlists.sqlite"_s,
+                                     profile.data + u"/history.sqlite"_s, profile.state + u"/state.sqlite"_s}) {
+                writePrivateFile(file, "legacy-store-fixture");
+            }
+            sourceIdentity = StoreGeneration::select().legacySourceIdentity();
         }
         const auto generations = profile.data + u"/generations"_s;
         const auto receipt = generations + u"/.legacy-adoption.json"_s;
+        const auto selected = generations + u"/selected.cbor"_s;
         const auto rollback = generations + u"/.legacy-rollback.cbor"_s;
+        const auto anchor = muzaiten::domain::GenerationId::mint().text();
+        const auto anchorText = QString::fromStdString(anchor);
+        const std::string operation = "dialog-cutover";
+        const auto generationIdentity = directoryIdentity(generations + u'/' + anchorText);
+        QVERIFY(!generationIdentity.isEmpty());
+        const QByteArray validReceipt = QJsonDocument(QJsonObject{
+            {u"schema"_s, u"muzaiten-legacy-preparation/2"_s},
+            {u"prior_selector"_s, u"legacy"_s},
+            {u"generation"_s, anchorText},
+            {u"generation_identity"_s, generationIdentity},
+            {u"input"_s, QJsonObject{
+                {u"operation"_s, QString::fromStdString(operation)},
+                {u"home"_s, profile.installationPath()},
+                {u"source_identity"_s, sourceIdentity},
+            }},
+        }).toJson(QJsonDocument::Compact);
 
         // Clean legacy profile allows opening the library.
         {
@@ -100,7 +160,7 @@ private slots:
 
             // If adoption becomes interrupted while the dialog is open, clicking
             // Open library must refuse without closing or launching.
-            writePrivateFile(receipt, R"({"schema":"muzaiten-legacy-preparation/2"})");
+            writePrivateFile(receipt, validReceipt);
             reopen->click();
             QCOMPARE(dialog->result(), 0);
             QVERIFY(!reopen->isEnabled());
@@ -119,8 +179,43 @@ private slots:
             QVERIFY(!status->text().contains(QChar(0x2014)));
         }
 
-        // Once rolled back, Open library becomes available again.
-        writePrivateFile(rollback, "rollback-marker");
+        // Malformed or mismatched rollback receipts must keep Open library disabled
+        // and preserve the original file bytes on disk.
+        const std::vector<QByteArray> invalidRollbacks = {
+            QByteArray{},
+            QByteArray("rollback-marker"),
+            encodeSelectionRecord(anchor, "other-operation"),
+            encodeSelectionRecord(muzaiten::domain::GenerationId::mint().text(), operation),
+        };
+        for (const auto &bad : invalidRollbacks) {
+            writePrivateFile(rollback, bad);
+            const auto dialog = LegacyAdoptionDialog::create(profile);
+            auto *reopen = dialog->findChild<QPushButton *>(u"legacyReopen"_s);
+            auto *status = dialog->findChild<QLabel *>(u"legacyAdoptionStatus"_s);
+            QVERIFY(reopen && status);
+            QVERIFY(!reopen->isEnabled());
+            QCOMPARE(status->text(), u"Cannot read the selected generation."_s);
+            QCOMPARE(readAllBytes(rollback), bad);
+        }
+        QVERIFY(QFile::remove(rollback));
+
+        // Corrupt selected.cbor must also keep Open library disabled and remain untouched.
+        const QByteArray corruptSelected("not-cbor");
+        writePrivateFile(selected, corruptSelected);
+        {
+            const auto dialog = LegacyAdoptionDialog::create(profile);
+            auto *reopen = dialog->findChild<QPushButton *>(u"legacyReopen"_s);
+            auto *status = dialog->findChild<QLabel *>(u"legacyAdoptionStatus"_s);
+            QVERIFY(reopen && status);
+            QVERIFY(!reopen->isEnabled());
+            QCOMPARE(status->text(), u"Cannot read the selected generation."_s);
+            QCOMPARE(readAllBytes(selected), corruptSelected);
+        }
+        QVERIFY(QFile::remove(selected));
+
+        // Once a valid rollback receipt matching the adoption is present, Open library becomes available again.
+        writePrivateFile(rollback, encodeSelectionRecord(anchor, operation));
+        QVERIFY(muzaiten::domain::HistoryPath::readLegacyRollback(profile).has_value());
         {
             const auto dialog = LegacyAdoptionDialog::create(profile);
             auto *reopen = dialog->findChild<QPushButton *>(u"legacyReopen"_s);

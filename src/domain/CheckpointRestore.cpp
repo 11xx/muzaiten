@@ -1503,6 +1503,7 @@ CoreResult<QJsonObject> prepareLegacyPair(const LegacyPreparation &command,
             result.insert("reviewable", saved["prior_selector"] == QStringLiteral("legacy") &&
                 seal(path) == saved["pair_seal"].toString());
             result.insert("preparation_digest", legacyDigest(*raw));
+            if (!reclaimed) sync(parent.fd);
             return result;
         }
         if (errno != ENOENT) fail(CoreErrorCode::UnsafePath, "Legacy preparation destination is unsafe");
@@ -1602,8 +1603,7 @@ CoreResult<QJsonObject> selectLegacyPair(const LegacyPreparation &command, Legac
             fail(CoreErrorCode::WrongOwner, "This installation already has another legacy adoption");
         const auto selected = readOptionalSelected(command.home);
         const auto selection = encodeRecord(selectedGenerationValue(generation.text(), command.operation));
-        constexpr auto rolledBack = ".legacy-rollback.cbor";
-        const auto rollback = readPrivateFileAt(parent.fd, rolledBack, 4096,
+        const auto rollback = readPrivateFileAt(parent.fd, legacyRollbackName, 4096,
             CoreErrorCode::WrongOwner, "Invalid legacy rollback receipt");
         if ((selected && (!adoption || selected->generation.text() != generation.text() ||
                 selected->operation != command.operation || !selected->priorGeneration.empty())) ||
@@ -1681,11 +1681,14 @@ CoreResult<QJsonObject> selectLegacyPair(const LegacyPreparation &command, Legac
                 }
                 checkCancelled(stop);
                 recheck(publish ? receipt["preview"].toObject()["media_witness_digest"].toString() : QString());
-                if (initial) publishLegacyFile(parent.fd, scratch.fd, selectedName, selection, stop);
-                else if (::renameat2(parent.fd, revert ? selectedName : rolledBack, parent.fd,
-                         revert ? rolledBack : selectedName, RENAME_NOREPLACE) != 0)
-                    ioFailure("Cannot change the legacy generation selector");
-                sync(parent.fd);
+                if (initial) {
+                    publishLegacyFile(parent.fd, scratch.fd, selectedName, selection, stop);
+                } else {
+                    if (::renameat2(parent.fd, revert ? selectedName : legacyRollbackName, parent.fd,
+                             revert ? legacyRollbackName : selectedName, RENAME_NOREPLACE) != 0)
+                        ioFailure("Cannot change the legacy generation selector");
+                    sync(parent.fd);
+                }
             });
         } else if (enrichMatches) {
             addedMatches = PairProtocol::enrichLegacyPlaylistMatches(currentPath, owner, checkOwners, [&](const Database &db) {
@@ -1693,9 +1696,13 @@ CoreResult<QJsonObject> selectLegacyPair(const LegacyPreparation &command, Legac
                 recheck({});
                 return added;
             }, stop);
-        } else if (selected && action == LegacyCutover::Confirm) {
-            recheck({});
-            retainPlayback(runtime);
+            sync(parent.fd);
+        } else {
+            if (selected && action == LegacyCutover::Confirm) {
+                recheck({});
+                retainPlayback(runtime);
+            }
+            sync(parent.fd);
         }
         const bool active = (selected && !revert) || publish;
         return QJsonObject{{"ok", true}, {"generation", receipt["generation"]}, {"replayed", replayed},
