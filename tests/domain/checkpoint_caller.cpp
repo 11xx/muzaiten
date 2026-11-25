@@ -2,6 +2,9 @@
 
 #include "domain/Checkpoint.h"
 #include "domain/CheckpointRestore.h"
+#include "musicdata/DocumentTraversal.h"
+#include "musicdata/Framing.h"
+#include "musicdata/ReaderRules.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
 #include "musicdata/Twin.h"
@@ -15,8 +18,10 @@
 
 #include <algorithm>
 #include <csignal>
+#include <fstream>
 #include <iostream>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 using namespace muzaiten::domain;
@@ -413,8 +418,106 @@ void restoreControl(int argc, char **argv)
     std::cout << result.error().detail << '\n';
 }
 
+void stripListener(const std::filesystem::path &srcNamespace, const std::filesystem::path &dstNamespace)
+{
+    std::ifstream manifestIn(srcNamespace / "current.cbor", std::ios::binary);
+    require(manifestIn.good(), "Cannot open source checkpoint manifest");
+    const Bytes manifestRaw((std::istreambuf_iterator<char>(manifestIn)), std::istreambuf_iterator<char>());
+    auto manifest = decodeRecord(manifestRaw, 1024 * 1024);
+    auto *manifestEntries = std::get_if<Value::Map>(&manifest.data);
+    require(manifestEntries != nullptr, "Manifest must be a CBOR map");
+    Value *segmentsVal = nullptr;
+    for (auto &[k, v] : *manifestEntries) {
+        if (const auto *name = std::get_if<std::string>(&k.data); name && *name == "segments") {
+            segmentsVal = &v;
+            break;
+        }
+    }
+    auto *segments = segmentsVal ? std::get_if<Value::Array>(&segmentsVal->data) : nullptr;
+    require(segments && segments->size() == 1, "Expected a single-segment checkpoint manifest");
+    const std::string gen(textMember(segments->front(), "generation"));
+    require(!gen.empty(), "Missing segment generation");
+
+    std::filesystem::create_directories(dstNamespace);
+    require(::chmod(dstNamespace.c_str(), 0700) == 0, "Cannot set namespace permissions");
+
+    const auto srcSegment = srcNamespace / (gen + ".mlb");
+    const auto dstSegment = dstNamespace / (gen + ".mlb");
+    std::ifstream in(srcSegment, std::ios::binary);
+    require(in.good(), "Cannot open source segment");
+    std::ofstream out(dstSegment, std::ios::binary | std::ios::trunc);
+    require(out.good(), "Cannot create destination segment");
+
+    struct StripVisitor final : RecordVisitor {
+        explicit StripVisitor(std::ostream &stream) : writer(stream, Carrier::Mlb) {}
+        FrameWriter writer;
+        Sha256 sha;
+        Digest digest{};
+
+        void record(Carrier, RecordKind kind, const Value &, ByteView raw) override
+        {
+            if (kind == Header) {
+                auto envelope = decodeRecord(raw);
+                auto &body = std::get<Value::Map>(envelope.data).front().second;
+                auto &fields = std::get<Value::Map>(body.data);
+                for (auto it = fields.begin(); it != fields.end(); ++it) {
+                    if (const auto *name = std::get_if<std::string>(&it->first.data); name && *name == "extensions") {
+                        auto &ext = std::get<Value::Map>(it->second.data);
+                        std::erase_if(ext, [](const auto &entry) {
+                            const auto *key = std::get_if<std::string>(&entry.first.data);
+                            return key && *key == "org.muzaiten.recovery-listener.v1";
+                        });
+                        if (ext.empty()) fields.erase(it);
+                        break;
+                    }
+                }
+                const auto encoded = encodeRecord(envelope);
+                sha.add(encoded);
+                writer.writeRecord(encoded);
+            } else if (kind == Trailer) {
+                digest = sha.finish();
+                auto envelope = decodeRecord(raw);
+                auto &body = std::get<Value::Map>(envelope.data).front().second;
+                setMember(body, "sha256", Value{Bytes(digest.begin(), digest.end())});
+                writer.writeRecord(encodeRecord(envelope));
+            } else {
+                sha.add(raw);
+                writer.writeRecord(raw);
+            }
+        }
+
+        void finish(const Digest &) override { writer.finish(); }
+    };
+
+    StripVisitor visitor(out);
+    StructureOptions options{};
+    options.profile = ValueProfile::Muzaiten;
+    (void)traverseDocument(in, options, &visitor);
+    out.close();
+    require(out.good(), "Failed writing stripped segment");
+    require(::chmod(dstSegment.c_str(), 0600) == 0, "Cannot set segment permissions");
+
+    setMember(segments->front(), "sha256", Value{Bytes(visitor.digest.begin(), visitor.digest.end())});
+    const auto updatedManifest = encodeRecord(manifest);
+    const auto dstManifest = dstNamespace / "current.cbor";
+    std::ofstream manifestOut(dstManifest, std::ios::binary | std::ios::trunc);
+    manifestOut.write(reinterpret_cast<const char *>(updatedManifest.data()),
+        static_cast<std::streamsize>(updatedManifest.size()));
+    manifestOut.close();
+    require(manifestOut.good(), "Failed writing stripped manifest");
+    require(::chmod(dstManifest.c_str(), 0600) == 0, "Cannot set manifest permissions");
+
+    const QByteArray hex = QByteArray(reinterpret_cast<const char *>(visitor.digest.data()),
+        static_cast<qsizetype>(visitor.digest.size())).toHex();
+    std::cout << hex.constData() << '\n';
+}
+
 int run(int argc, char **argv)
 {
+    if (argc == 4 && std::string_view(argv[1]) == "strip-listener") {
+        stripListener(argv[2], argv[3]);
+        return 0;
+    }
     require(argc >= 4, "Expected isolated root, generation and command");
     if (std::string_view(argv[3]) == "restore-control") {
         restoreControl(argc, argv);

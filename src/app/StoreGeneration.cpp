@@ -380,15 +380,10 @@ StoreGeneration StoreGeneration::select(const QStringList &explicitStorePaths, D
             if (pointer) {
                 auto selected = HistoryPath::readSelectedGeneration(profile);
                 if (!selected) throw Refusal(profile.root, QString::fromStdString(selected.error().detail));
-                if (!selected->priorGeneration.empty() && !entryPresent(child(parent, legacyAdoptionName))) {
-                    const auto activation = HistoryPath::readActivationSelectionReceipt(profile, selected->generation);
-                    if (!activation ||
-                        activation->installedGeneration.text() != selected->generation.text() ||
-                        activation->operation != selected->operation ||
-                        activation->priorGeneration.text() != selected->priorGeneration ||
-                        !activation->legacyAdoption.empty())
+                if (!entryPresent(child(parent, legacyAdoptionName))) {
+                    if (const auto valid = HistoryPath::validateNonLegacySelection(profile, *selected); !valid)
                         throw Refusal(child(parent, selectedGenerationName),
-                            QStringLiteral("Selected store generation does not match its activation receipt"));
+                            QString::fromStdString(valid.error().detail));
                 }
                 id = std::move(selected->generation);
             } else if (auto parsed = GenerationId::parse(request.toStdString())) {

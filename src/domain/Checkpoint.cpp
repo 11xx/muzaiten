@@ -113,8 +113,7 @@ void requireDirectory(const fs::path &path, const CheckpointDirectoryIdentity &e
 
 void checkIdentity(std::string_view id, std::string_view expected)
 {
-    const auto parsed = TypeId::parse(id);
-    if (parsed.prefix != expected || parsed.format() != id)
+    if (!isCanonicalTypeId(id, expected))
         fail(CoreErrorCode::Rejected, "Invalid checkpoint identity");
 }
 

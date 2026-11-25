@@ -13,8 +13,11 @@ import time
 
 
 caller, core, ctl, codec = map(Path, sys.argv[1:5])
-landing = "--landing" in sys.argv[5:]
+extra_args = sys.argv[5:]
+landing = "--landing" in extra_args
+app_bin = next((Path(arg) for arg in extra_args if arg != "--landing"), ctl.with_name("muzaiten"))
 RECORDING = "recording_00000000000000000000000001"
+PORTABLE_LISTENER = "listener_00000000000000000000000001"
 
 
 def run(*args, env=None, status=0, contains=None):
@@ -640,6 +643,210 @@ def used_activation_and_reconciliation(root):
     assert advanced["installation"] == new_gen
 
 
+def encode_cbor_text(value):
+    raw = value.encode("utf-8")
+    if len(raw) < 24:
+        return bytes([0x60 + len(raw)]) + raw
+    if len(raw) < 256:
+        return bytes([0x78, len(raw)]) + raw
+    return bytes([0x79]) + len(raw).to_bytes(2, "big") + raw
+
+
+def encode_selected_cbor(generation_id, operation, prior_generation=None):
+    entries = [
+        (encode_cbor_text("version"), b"\x01"),
+        (encode_cbor_text("generation"), encode_cbor_text(generation_id)),
+        (encode_cbor_text("operation"), encode_cbor_text(operation)),
+    ]
+    if prior_generation is not None:
+        entries.append((encode_cbor_text("prior_generation"), encode_cbor_text(prior_generation)))
+    entries.sort(key=lambda item: item[0])
+    return bytes([0xa0 + len(entries)]) + b"".join(k + v for k, v in entries)
+
+
+def check_storage(profile, selector, status=0):
+    env = dict(os.environ, QT_QPA_PLATFORM="offscreen", MUZAITEN_STATE_ROOT=str(profile),
+               MUZAITEN_STORE_GENERATION=selector)
+    result = subprocess.run([str(app_bin), "--check-storage"], env=env, capture_output=True, timeout=35)
+    assert result.returncode == status, (profile, selector, result)
+    if status == 0:
+        assert json.loads(result.stdout.decode())["ok"] is True, result.stdout
+    return result
+
+
+def non_legacy_selection_and_portable_listener(root):
+    # Prepare two genuine source checkpoints plus a listener-omitted checkpoint.
+    folder_a = root / "nl-src-a"
+    folder_a.mkdir(mode=0o700)
+    app_a = Installation(root / "nl-prof-a", folder_a)
+    app_a.call("edit-restored-rating")
+    sum_a = app_a.write()
+
+    folder_b = root / "nl-src-b"
+    folder_b.mkdir(mode=0o700)
+    app_b = Installation(root / "nl-prof-b", folder_b)
+    app_b.call("edit-restored-rating")
+    sum_b = app_b.write()
+    tip_b = point(sum_b)
+
+    folder_omitted = root / "nl-src-omitted"
+    folder_omitted.mkdir(mode=0o700)
+    src_ns = app_a.directory(sum_a)
+    dst_ns = folder_omitted / src_ns.name
+    omitted_sha = run(caller, "strip-listener", src_ns, dst_ns).strip()
+    omitted_gen = point(sum_a)["generation"]
+    no_store_env = dict(os.environ, MUZAITEN_STATE_ROOT=str(root / "nl-absent"),
+                        MUZAITEN_STORE_GENERATION="unavailable")
+    verified_omitted = json.loads(run(ctl, "checkpoint", "verify", folder_omitted, *lineage(sum_a), env=no_store_env))
+    assert verified_omitted["local_listener"] is None
+    assert point(verified_omitted) == {"generation": omitted_gen, "sha256": omitted_sha}
+
+    def selected_env(profile, selector="selected"):
+        return dict(os.environ, MUZAITEN_STATE_ROOT=str(profile), MUZAITEN_STORE_GENERATION=selector)
+
+    def alias_list(profile, selector="selected"):
+        return json.loads(run(ctl, "--json", "genre-alias", "list", env=selected_env(profile, selector)))
+
+    # 1a. Locally minted UUIDv7 local listener with a portable non-UUIDv7 reconciled listener.
+    prof_rec = root / "nl-portable-reconciled"
+    fresh_rec = restore_pair(app_b, sum_b, prof_rec, "op-fresh-rec")
+    g0_rec = fresh_rec["installed"]["installation"]
+    act_rec_cmd = [ctl, "checkpoint", "activate", folder_omitted, *lineage(sum_a), omitted_gen, omitted_sha,
+                   prof_rec, g0_rec, "op-portable-rec", "--own-library", "--link-listeners",
+                   "--listener", PORTABLE_LISTENER]
+    act_rec = json.loads(run(*act_rec_cmd, env=selected_env(prof_rec, "selected")))
+    assert act_rec["local_listener"] == sum_b["local_listener"]
+    assert act_rec["reconciled_listener"] == PORTABLE_LISTENER and not act_rec["replayed"]
+    g1_rec = act_rec["installed"]["installation"]
+    assert json.loads(run(*act_rec_cmd, env=selected_env(prof_rec, "selected"))) == dict(act_rec, replayed=True)
+    check_storage(prof_rec, "selected", status=0)
+    run(ctl, "genre-alias", "set", "portable-rec", "canonical-rec", env=selected_env(prof_rec, "selected"))
+    expected_rec = [{"alias": "portable-rec", "canonical": "canonical-rec"}]
+    assert alias_list(prof_rec, "selected") == expected_rec
+    assert alias_list(prof_rec, g1_rec) == expected_rec
+    assert json.loads(run(*act_rec_cmd, env=selected_env(prof_rec, "selected"))) == dict(act_rec, replayed=True)
+
+    # 1b. Freshly restored portable non-UUIDv7 local listener followed by activation.
+    prof_local = root / "nl-portable-local"
+    fresh_local = json.loads(run(
+        ctl, "checkpoint", "restore", folder_omitted, *lineage(sum_a), omitted_gen, omitted_sha,
+        prof_local, "op-fresh-portable-local", "--own-library", "--listener", PORTABLE_LISTENER,
+        env=no_store_env,
+    ))
+    assert fresh_local["local_listener"] == PORTABLE_LISTENER
+    g0_local = fresh_local["installed"]["installation"]
+    check_storage(prof_local, "selected", status=0)
+    run(ctl, "genre-alias", "set", "fresh-portable", "canonical-fresh", env=selected_env(prof_local, "selected"))
+    assert alias_list(prof_local, "selected") == [{"alias": "fresh-portable", "canonical": "canonical-fresh"}]
+
+    act_local_cmd = [ctl, "checkpoint", "activate", folder_b, *lineage(sum_b), tip_b["generation"], tip_b["sha256"],
+                     prof_local, g0_local, "op-act-portable-local", "--own-library", "--link-listeners"]
+    act_local = json.loads(run(*act_local_cmd, env=selected_env(prof_local, "selected")))
+    assert act_local["local_listener"] == PORTABLE_LISTENER
+    assert act_local["reconciled_listener"] == sum_b["local_listener"] and not act_local["replayed"]
+    g1_local = act_local["installed"]["installation"]
+    assert json.loads(run(*act_local_cmd, env=selected_env(prof_local, "selected"))) == dict(act_local, replayed=True)
+    check_storage(prof_local, "selected", status=0)
+    run(ctl, "genre-alias", "set", "portable-local", "canonical-local", env=selected_env(prof_local, "selected"))
+    assert {"alias": "portable-local", "canonical": "canonical-local"} in alias_list(prof_local, "selected")
+    assert {"alias": "portable-local", "canonical": "canonical-local"} in alias_list(prof_local, g1_local)
+    assert json.loads(run(*act_local_cmd, env=selected_env(prof_local, "selected"))) == dict(act_local, replayed=True)
+
+    # 2. Non-legacy fresh restore positive control and stripped prior_generation refusal.
+    prof_nl = root / "nl-consistency"
+    fresh_nl = restore_pair(app_a, sum_a, prof_nl, "op-fresh-nl")
+    g0 = fresh_nl["installed"]["installation"]
+    gens_dir = prof_nl / "data/generations"
+    pointer = gens_dir / "selected.cbor"
+    assert pointer.read_bytes() == encode_selected_cbor(g0, "op-fresh-nl")
+    fresh_receipt = gens_dir / g0 / "activation-receipt.cbor"
+    assert not fresh_receipt.exists()
+
+    # Legitimate fresh restore without prior_generation or activation-receipt.cbor opens and writes cleanly.
+    check_storage(prof_nl, "selected", status=0)
+    run(ctl, "genre-alias", "set", "fresh-keep", "canonical-keep", env=selected_env(prof_nl, "selected"))
+    assert alias_list(prof_nl, "selected") == [{"alias": "fresh-keep", "canonical": "canonical-keep"}]
+
+    # A stray corrupt or symlinked activation-receipt.cbor on a fresh restore must refuse selected access.
+    fresh_receipt.write_bytes(b"corrupt-receipt")
+    fresh_receipt.chmod(0o600)
+    check_storage(prof_nl, "selected", status=2)
+    run(ctl, "genre-alias", "set", "blocked-stray", "canonical-blocked",
+        env=selected_env(prof_nl, "selected"), status=1)
+    assert fresh_receipt.read_bytes() == b"corrupt-receipt"
+    fresh_receipt.unlink()
+    fresh_receipt.symlink_to(gens_dir / "dangling-target")
+    check_storage(prof_nl, "selected", status=2)
+    run(ctl, "genre-alias", "set", "blocked-symlink", "canonical-blocked",
+        env=selected_env(prof_nl, "selected"), status=1)
+    fresh_receipt.unlink()
+    check_storage(prof_nl, "selected", status=0)
+
+    # Perform a genuine non-legacy activation (g0 -> g1).
+    act_nl_cmd = [ctl, "checkpoint", "activate", folder_b, *lineage(sum_b), tip_b["generation"], tip_b["sha256"],
+                  prof_nl, g0, "op-nl-act", "--own-library", "--link-listeners"]
+    act_nl = json.loads(run(*act_nl_cmd, env=selected_env(prof_nl, "selected")))
+    g1 = act_nl["installed"]["installation"]
+    assert g1 != g0 and not act_nl["replayed"]
+    valid_selected = pointer.read_bytes()
+    assert valid_selected == encode_selected_cbor(g1, "op-nl-act", g0)
+    act_receipt = gens_dir / g1 / "activation-receipt.cbor"
+    valid_receipt = act_receipt.read_bytes()
+    check_storage(prof_nl, "selected", status=0)
+    assert json.loads(run(*act_nl_cmd, env=selected_env(prof_nl, "selected"))) == dict(act_nl, replayed=True)
+
+    # Removing only prior_generation from selected.cbor must refuse selected storage checks,
+    # selected writes, and replay while leaving files untouched.
+    stripped_selected = encode_selected_cbor(g1, "op-nl-act")
+    pointer.write_bytes(stripped_selected)
+    pointer.chmod(0o600)
+    check_storage(prof_nl, "selected", status=2)
+    run(ctl, "genre-alias", "set", "blocked-no-prior", "should-fail",
+        env=selected_env(prof_nl, "selected"), status=1)
+    assert all(row["alias"] != "blocked-no-prior" for row in alias_list(prof_nl, g1))
+    run(*act_nl_cmd, env=selected_env(prof_nl, "selected"), status=1)
+    assert pointer.read_bytes() == stripped_selected
+    assert act_receipt.read_bytes() == valid_receipt
+
+    # Restoring genuine selected.cbor restores selected startup, writes, and replay.
+    pointer.write_bytes(valid_selected)
+    pointer.chmod(0o600)
+    check_storage(prof_nl, "selected", status=0)
+    run(ctl, "genre-alias", "set", "restored-ok", "canonical-ok", env=selected_env(prof_nl, "selected"))
+    assert {"alias": "restored-ok", "canonical": "canonical-ok"} in alias_list(prof_nl, g1)
+    assert json.loads(run(*act_nl_cmd, env=selected_env(prof_nl, "selected"))) == dict(act_nl, replayed=True)
+
+    # 3. Fresh checkpoint activate against an inconsistent non-legacy selected.cbor must refuse
+    # and preserve selected.cbor, activation-receipt.cbor, and the generations directory untouched.
+    before_entries = sorted(p.name for p in gens_dir.iterdir())
+    for label, bad_selected in (
+        ("tampered-op", encode_selected_cbor(g1, "op-tampered", g0)),
+        ("stripped-prior", stripped_selected),
+    ):
+        pointer.write_bytes(bad_selected)
+        pointer.chmod(0o600)
+        check_storage(prof_nl, "selected", status=2)
+        run(ctl, "checkpoint", "preview", folder_b, *lineage(sum_b), tip_b["generation"], tip_b["sha256"],
+            prof_nl, env=selected_env(prof_nl, "selected"), status=1)
+        run(ctl, "checkpoint", "activate", folder_b, *lineage(sum_b), tip_b["generation"], tip_b["sha256"],
+            prof_nl, g1, f"op-fresh-{label}", "--own-library", "--link-listeners",
+            env=selected_env(prof_nl, "selected"), status=1)
+        assert pointer.read_bytes() == bad_selected
+        assert act_receipt.read_bytes() == valid_receipt
+        assert sorted(p.name for p in gens_dir.iterdir()) == before_entries
+
+    # Restoring genuine selected.cbor allows a fresh chained activation to succeed.
+    pointer.write_bytes(valid_selected)
+    pointer.chmod(0o600)
+    chained_cmd = [ctl, "checkpoint", "activate", folder_b, *lineage(sum_b), tip_b["generation"], tip_b["sha256"],
+                   prof_nl, g1, "op-chained-after-restore", "--own-library", "--link-listeners"]
+    chained = json.loads(run(*chained_cmd, env=selected_env(prof_nl, "selected")))
+    g2 = chained["installed"]["installation"]
+    assert g2 != g1 and not chained["replayed"]
+    check_storage(prof_nl, "selected", status=0)
+    assert json.loads(run(*chained_cmd, env=selected_env(prof_nl, "selected"))) == dict(chained, replayed=True)
+
+
 with TemporaryDirectory(prefix="checkpoint-") as temporary:
     root = Path(temporary)
     fixture(root)
@@ -650,3 +857,4 @@ with TemporaryDirectory(prefix="checkpoint-") as temporary:
         interrupted_first_root(root)
         concurrent_publishers(root)
         used_activation_and_reconciliation(root)
+        non_legacy_selection_and_portable_listener(root)

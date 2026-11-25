@@ -908,8 +908,10 @@ std::optional<ActivationReceipt> readActivationReceipt(const fs::path &generatio
     parsed.outcome.installed = {std::string(asText(inst[0])), std::string(asText(inst[1])), std::string(asText(inst[2]))};
     parsed.outcome.point.generation = std::string(textMember(saved, "generation"));
     std::ranges::copy(*digestBytes, parsed.outcome.point.digest.begin());
-    checkIdentity(parsed.outcome.localListener, "listener");
-    if (parsed.outcome.reconciledListener) checkIdentity(*parsed.outcome.reconciledListener, "listener");
+    if (!isCanonicalTypeId(parsed.outcome.localListener, "listener")
+        || (parsed.outcome.reconciledListener && !isCanonicalTypeId(*parsed.outcome.reconciledListener, "listener"))
+        || (!parsed.explicitListener.empty() && !isCanonicalTypeId(parsed.explicitListener, "listener")))
+        fail(CoreErrorCode::Rejected, "Invalid listener ID in activation receipt");
     checkOperationId(parsed.outcome.operation);
     const auto priorGen = checkedResult(GenerationId::parse(parsed.outcome.priorGeneration));
     const auto installedGen = checkedResult(GenerationId::parse(parsed.outcome.installed.installation));
@@ -1007,6 +1009,10 @@ CheckpointRestorePreview preview(const PreviewCheckpointRestore &command, Checkp
     result.legacyAdoption = legacyAnchor(profile, priorText);
     if (!result.legacyAdoption.empty() && !selected)
         fail(CoreErrorCode::StaleRevision, "Select the adopted generation before reviewing its successor");
+    if (result.legacyAdoption.empty() && selected) {
+        if (auto valid = HistoryPath::validateNonLegacySelection(profile, *selected); !valid)
+            throw Failure{std::move(valid.error())};
+    }
     return result;
 }
 
@@ -1078,6 +1084,10 @@ CheckpointActivationOutcome activate(const ActivateCheckpointRestore &command, C
         fail(CoreErrorCode::StaleRevision, "The reviewed adoption does not match the current installation");
     if (!managed && !command.legacyAdoption.empty())
         fail(CoreErrorCode::WrongOwner, "This installation has no reviewed legacy adoption");
+    if (!managed && selected) {
+        if (auto valid = HistoryPath::validateNonLegacySelection(profile, *selected); !valid)
+            throw Failure{std::move(valid.error())};
+    }
 
     const bool reclaimed = reclaimUsedStage(generationsFd.fd, selected, command.priorGeneration);
     if (reclaimed) sync(generationsFd.fd);

@@ -64,6 +64,9 @@ private:
     std::string id;
 };
 
+// Canonical portable TypeID check shared across checkpoint and selection readers.
+bool isCanonicalTypeId(std::string_view value, std::string_view expectedPrefix);
+
 class CorePath {
 public:
     const GenerationId &generationId() const { return generation; }

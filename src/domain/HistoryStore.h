@@ -29,6 +29,9 @@ public:
     static CoreResult<SelectedGenerationRecord> readLegacyRollback(const AppPaths::Profile &profile);
     static CoreResult<ActivationSelectionReceipt> readActivationSelectionReceipt(
         const AppPaths::Profile &profile, const GenerationId &generation);
+    // Validates a non-legacy selection pointer against any activation receipt for that generation.
+    static CoreResult<void> validateNonLegacySelection(
+        const AppPaths::Profile &profile, const SelectedGenerationRecord &selected);
     bool storesExist() const;
     const CorePath &corePath() const { return core; }
 

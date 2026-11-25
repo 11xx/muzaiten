@@ -186,6 +186,16 @@ CoreResult<GenerationId> GenerationId::parse(std::string_view value)
     return std::unexpected(CoreError{CoreErrorCode::UnsafePath, "Invalid local generation ID"});
 }
 
+bool isCanonicalTypeId(std::string_view value, std::string_view expectedPrefix)
+{
+    try {
+        const auto decoded = TypeId::parse(value);
+        return decoded.prefix == expectedPrefix && decoded.format() == value;
+    } catch (const musicdata::CodecError &) {
+        return false;
+    }
+}
+
 CoreResult<CorePath> CorePath::checked(const AppPaths::Profile &profile, const GenerationId &generation,
     const QString &explicitFile)
 {
@@ -315,16 +325,6 @@ CoreResult<ActivationSelectionReceipt> HistoryPath::readActivationSelectionRecei
             }
             return out;
         };
-        const auto validListenerId = [](std::string_view id) {
-            try {
-                const auto decoded = TypeId::parse(id);
-                return decoded.prefix == "listener" && (decoded.uuid[6] >> 4) == 7
-                    && (decoded.uuid[8] >> 6) == 2 && decoded.format() == id;
-            } catch (const CodecError &) {
-                return false;
-            }
-        };
-
         const auto *versionVal = findMember("version");
         const auto *version = versionVal ? std::get_if<std::uint64_t>(&versionVal->data) : nullptr;
         const auto *acceptPrefixVal = findMember("accept_prefix");
@@ -354,7 +354,9 @@ CoreResult<ActivationSelectionReceipt> HistoryPath::readActivationSelectionRecei
             return std::unexpected(CoreError{CoreErrorCode::Rejected, "Invalid operation ID in activation receipt"});
         if (*reconciliation != "none" && *reconciliation != "link" && *reconciliation != "keep-separate")
             return std::unexpected(CoreError{CoreErrorCode::Rejected, "Invalid listener reconciliation record"});
-        if (!validListenerId(*localListener) || (!reconciledListener->empty() && !validListenerId(*reconciledListener)))
+        if (!isCanonicalTypeId(*localListener, "listener")
+            || (!reconciledListener->empty() && !isCanonicalTypeId(*reconciledListener, "listener"))
+            || (!explicitListener->empty() && !isCanonicalTypeId(*explicitListener, "listener")))
             return std::unexpected(CoreError{CoreErrorCode::Rejected, "Invalid listener ID in activation receipt"});
 
         const auto priorGen = GenerationId::parse(*priorText);
@@ -388,6 +390,28 @@ CoreResult<ActivationSelectionReceipt> HistoryPath::readActivationSelectionRecei
     } catch (const musicdata::CodecError &error) {
         return std::unexpected(CoreError{CoreErrorCode::Rejected, error.what()});
     }
+}
+
+CoreResult<void> HistoryPath::validateNonLegacySelection(
+    const AppPaths::Profile &profile, const SelectedGenerationRecord &selected)
+{
+    const auto activation = readActivationSelectionReceipt(profile, selected.generation);
+    if (!activation) {
+        // Fresh restores carry no predecessor and write no activation receipt.
+        if (activation.error().code == CoreErrorCode::Unopened && selected.priorGeneration.empty())
+            return {};
+        return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+            "Selected store generation does not match its activation receipt"});
+    }
+    if (activation->installedGeneration.text() != selected.generation.text()
+        || activation->operation != selected.operation
+        || selected.priorGeneration.empty()
+        || activation->priorGeneration.text() != selected.priorGeneration
+        || activation->priorGeneration.text() == selected.generation.text()
+        || !activation->legacyAdoption.empty())
+        return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+            "Selected store generation does not match its activation receipt"});
+    return {};
 }
 
 CoreResult<HistoryPath> HistoryPath::checked(const AppPaths::Profile &profile, const GenerationId &generation,
