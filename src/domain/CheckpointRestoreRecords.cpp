@@ -1128,15 +1128,8 @@ void restorePassage(const Database &db, const Value &ext, const Value &payload,
     const auto format = carrier(name);
     const auto sequence = integer(payload, "sequence");
     const auto &source = mapMember(payload, "scope");
-    for (const auto &entry : *get<Value::Map>(&source)) {
-        if (!oneOf(asText(entry.first), "playlist|selection|generation|origin"))
-            fail(CoreErrorCode::Rejected, "Invalid recovery passage scope");
-    }
     const auto &body = mapMember(payload, "body");
-    const auto kind = textMember(body, "kind");
-    if (sequence < 1 || items(member(body, "about")).empty() || kind.starts_with("org.muzaiten.recovery-")
-        || kind == "org.muzaiten.delivery-obligation/1")
-        fail(CoreErrorCode::Rejected, "Invalid scoped recovery passage");
+    validateRecoveryPassageFields(format, sequence, source, body, CoreErrorCode::Rejected);
     const auto scopeBytes = encodeRecord(source);
     const auto raw = encodeRecord(body);
     write(db, "INSERT OR IGNORE INTO ops_portable_scope VALUES(?1,?2,?3)", view(hashed), name, ByteView(scopeBytes));
@@ -1161,7 +1154,8 @@ void restorePassage(const Database &db, const Value &ext, const Value &payload,
         fail(CoreErrorCode::WrongOwner, "Recovery passage disagrees about its source record");
 }
 
-void restoreProposal(const Database &db, const Value &ext, const Value &payload, bool headers)
+void restoreProposal(const Database &db, const Value &ext, const Value &payload, bool headers,
+    std::map<std::pair<RowId, Bytes>, std::optional<Bytes>> *seenHeaderSegments = nullptr)
 {
     const auto sequence = integer(payload, "sequence");
     if ((sequence == -1) != headers) return;
@@ -1182,6 +1176,12 @@ void restoreProposal(const Database &db, const Value &ext, const Value &payload,
             fail(CoreErrorCode::WrongOwner, "Invalid recovery proposal header");
         const auto format = carrier(requiredText(payload, "carrier"));
         if (format == Carrier::Mhm) fail(CoreErrorCode::Rejected, "History cannot carry an order proposal");
+        std::optional<Bytes> segBytes;
+        if (member(payload, "segment")) {
+            const auto segment = digest(payload, "segment");
+            const auto segView = view(segment);
+            segBytes.emplace(segView.begin(), segView.end());
+        }
         write(db, "INSERT OR IGNORE INTO ops_portable_proposal VALUES(?1,?2,?3,?4)",
             row, view(hashed), ByteView(bytes), RowId(*retired));
         write(db, "INSERT OR IGNORE INTO ops_portable_proposal_carrier VALUES(?1,?2,?3)", row, view(hashed), RowId(format));
@@ -1191,12 +1191,19 @@ void restoreProposal(const Database &db, const Value &ext, const Value &payload,
         if (!prior.next() || !std::ranges::equal(prior.bytes(0), bytes) || prior.integer(1) != *retired
             || prior.integer(2) != RowId(format))
             fail(CoreErrorCode::WrongOwner, "Contradictory recovery proposal header");
-        if (member(payload, "segment")) {
-            const auto segment = digest(payload, "segment");
-            write(db, "INSERT OR IGNORE INTO ops_portable_proposal_segment VALUES(?1,?2,?3)", row, view(hashed), view(segment));
+        if (seenHeaderSegments) {
+            const auto hashView = view(hashed);
+            const Bytes hashKey(hashView.begin(), hashView.end());
+            const auto [segIt, segInserted] = seenHeaderSegments->try_emplace({row, hashKey}, segBytes);
+            if (!segInserted && segIt->second != segBytes)
+                fail(CoreErrorCode::WrongOwner, "Contradictory recovery proposal segment");
+        }
+        if (segBytes) {
+            write(db, "INSERT OR IGNORE INTO ops_portable_proposal_segment VALUES(?1,?2,?3)",
+                row, view(hashed), ByteView(*segBytes));
             Query priorSegment(db, "SELECT segment FROM ops_portable_proposal_segment WHERE playlist_rid=?1 AND digest=?2",
                 row, view(hashed));
-            if (!priorSegment.next() || !std::ranges::equal(priorSegment.bytes(0), view(segment)))
+            if (!priorSegment.next() || !std::ranges::equal(priorSegment.bytes(0), ByteView(*segBytes)))
                 fail(CoreErrorCode::WrongOwner, "Contradictory recovery proposal segment");
         }
     } else {
@@ -1510,10 +1517,16 @@ void mergeCoreRecordsFrom(const Database &target, const Database &priorCore, std
             if (portableConfiguration(body)) continue;
             scopedExtRids.insert(scoped.integer(4));
             const auto scopeDigest = scoped.bytes(0);
+            if (scoped.type(0) != SQLITE_BLOB || scopeDigest.size() != 32)
+                fail(CoreErrorCode::RecoveryRequired, "Prior scoped extension has an invalid source digest");
             const auto carrierName = scoped.text(1);
             const auto scopeBytes = scoped.bytes(2);
             const auto scopeMap = decodeRecord(scopeBytes);
             const auto format = carrier(carrierName);
+            if (scoped.type(3) != SQLITE_INTEGER)
+                fail(CoreErrorCode::RecoveryRequired, "Prior scoped extension has an invalid sequence");
+            const auto seq = scoped.integer(3);
+            validateRecoveryPassageFields(format, seq, scopeMap, body, CoreErrorCode::RecoveryRequired);
             write(target, "INSERT OR IGNORE INTO ops_portable_scope VALUES(?1,?2,?3)",
                 scopeDigest, carrierName, scopeBytes);
             Query checkScope(target, "SELECT carrier,scope FROM ops_portable_scope WHERE digest=?1", scopeDigest);
@@ -1530,7 +1543,12 @@ void mergeCoreRecordsFrom(const Database &target, const Database &priorCore, std
                 : Query(target, "SELECT e.rid FROM identity i JOIN ext e USING(rid) WHERE i.public_id=?1", id);
             if (!held.next()) fail(CoreErrorCode::Storage, "Merged scoped extension holding is missing");
             write(target, "INSERT OR IGNORE INTO ops_portable_extension_source VALUES(?1,?2,?3,?4)",
-                scopeDigest, scoped.integer(3), held.integer(0), raw);
+                scopeDigest, seq, held.integer(0), raw);
+            Query checkSrc(target, "SELECT ext_rid,body FROM ops_portable_extension_source WHERE digest=?1 AND seq=?2",
+                scopeDigest, seq);
+            if (!checkSrc.next() || checkSrc.integer(0) != held.integer(0)
+                || !std::ranges::equal(checkSrc.bytes(1), raw))
+                fail(CoreErrorCode::WrongOwner, "Prior scoped extension disagrees about its source record");
         }
     }
 
@@ -1570,6 +1588,11 @@ void mergeCoreRecordsFrom(const Database &target, const Database &priorCore, std
             const auto bodyBytes = inert.bytes(3);
             write(target, "INSERT OR IGNORE INTO ops_portable_inert VALUES(?1,?2,?3,'ext',?4)",
                 dig, seq, fmt, bodyBytes);
+            Query checkInert(target, "SELECT carrier,kind,body FROM ops_portable_inert WHERE digest=?1 AND seq=?2",
+                dig, seq);
+            if (!checkInert.next() || checkInert.integer(0) != fmt || checkInert.text(1) != "ext"
+                || !std::ranges::equal(checkInert.bytes(2), bodyBytes))
+                fail(CoreErrorCode::WrongOwner, "Prior inert portable extension conflicts with restored row");
         }
     }
 }
@@ -1716,57 +1739,98 @@ void mergePriorPlaylistsAndQueues(const Database &db, const Database &priorCore,
                 WHERE o.playlist_rid=?1 AND o.current=1 ORDER BY o.place)", existingRow);
             while (rows.next()) currentOrder.emplace_back(rows.text(0));
         }
-        if (existing.integer(2) == retired && existing.text(3) == revision && priorOrder == currentOrder)
-            continue;
-
-        // Preserve divergent prior order as an inspectable portable proposal.
-        struct ProposalRow {
-            std::string kind;
-            Bytes body;
+        const auto checkStop = [&] { checkCancelled(stop); };
+        const auto preservePriorFormers = [&](const Value &priorHdr, const std::vector<RetiredSourceRow> &formers) {
+            if (formers.empty()) return;
+            Query existingHeaderRow(db, "SELECT header FROM playlist WHERE playlist_rid=?1", existingRow);
+            if (!existingHeaderRow.next())
+                fail(CoreErrorCode::Storage, "Restored playlist header is missing");
+            auto existingHeader = decodeRecord(existingHeaderRow.bytes(0));
+            mergeRetiredHistoricalContext(db, existingRow, playlistId, existingHeader,
+                member(priorHdr, "sources"), formers, {}, false, checkStop);
+            validatePlaylistCoordinates(db, existingRow, existingHeader, checkStop);
         };
+
+        if (existing.integer(2) == retired && existing.text(3) == revision && priorOrder == currentOrder) {
+            std::vector<RetiredSourceRow> extraFormers;
+            Query priorFormers(priorCore, R"(SELECT oi.public_id,o.body FROM occurrence o
+                JOIN identity oi ON oi.rid=o.occurrence_rid
+                WHERE o.playlist_rid=?1 AND o.current=0 ORDER BY oi.public_id)", priorRow);
+            while (priorFormers.next()) {
+                checkStop();
+                const auto raw = priorFormers.bytes(1);
+                extraFormers.push_back({Former, std::string(priorFormers.text(0)), {raw.begin(), raw.end()}});
+            }
+            if (!extraFormers.empty())
+                preservePriorFormers(decodeRecord(headerBytes), extraFormers);
+            continue;
+        }
+
+        // Preserve divergent prior order as a valid portable proposal, keeping
+        // unreferenced private formers separately on the held playlist so
+        // retained extensions and listens stay closed without violating wire rules.
         Value proposalHeader = decodeRecord(headerBytes);
         if (retired != 0) eraseMember(proposalHeader, "history");
         const auto proposalHeaderBytes = encodeRecord(proposalHeader);
-        std::vector<ProposalRow> rows;
+        std::vector<HistoricalSectionRow> proposalRows;
+        std::vector<RetiredSourceRow> preservedFormers;
         Sha256 hash;
         hash.add(proposalHeaderBytes);
         if (retired == 0) {
-            Query cur(priorCore, R"(SELECT oi.public_id,o.body FROM occurrence o JOIN identity oi ON oi.rid=o.occurrence_rid
-                WHERE o.playlist_rid=?1 AND o.current=1 ORDER BY o.place)", priorRow);
-            while (cur.next()) {
-                checkCancelled(stop);
-                const auto occId = cur.text(0);
-                write(db, "INSERT OR IGNORE INTO ops_portable_occurrence_owner VALUES(?1,?2)", occId, playlistId);
-                const auto raw = cur.bytes(1);
-                hash.add(raw);
-                rows.push_back({"occurrence", {raw.begin(), raw.end()}});
+            const auto part = partitionActiveSectionRows(priorCore, priorRow, proposalHeader, checkStop);
+            RowId seq = 0;
+            for (const auto &placeRow : part.wirePlaces) {
+                checkStop();
+                write(db, "INSERT OR IGNORE INTO ops_portable_occurrence_owner VALUES(?1,?2)", placeRow.id, playlistId);
+                Query ownerCheck(db, "SELECT owner FROM ops_portable_occurrence_owner WHERE id=?1", placeRow.id);
+                if (!ownerCheck.next() || ownerCheck.text(0) != playlistId)
+                    fail(CoreErrorCode::WrongOwner, "Prior proposal occurrence belongs to another playlist");
+                hash.add(placeRow.body);
+                proposalRows.push_back({placeRow.kind, seq++, placeRow.body});
             }
-            Query former(priorCore, R"(SELECT oi.public_id,o.body FROM occurrence o JOIN identity oi ON oi.rid=o.occurrence_rid
-                WHERE o.playlist_rid=?1 AND o.current=0 ORDER BY oi.public_id)", priorRow);
-            while (former.next()) {
-                checkCancelled(stop);
-                const auto occId = former.text(0);
-                write(db, "INSERT OR IGNORE INTO ops_portable_occurrence_owner VALUES(?1,?2)", occId, playlistId);
-                const auto raw = former.bytes(1);
-                hash.add(raw);
-                rows.push_back({"former", {raw.begin(), raw.end()}});
+            for (const auto &ctrlRow : part.wireControls) {
+                checkStop();
+                hash.add(ctrlRow.body);
+                proposalRows.push_back({ctrlRow.kind, seq++, ctrlRow.body});
             }
-            Query hist(priorCore, "SELECT kind,body FROM playlist_history WHERE playlist_rid=?1 ORDER BY seq", priorRow);
-            while (hist.next()) {
-                checkCancelled(stop);
-                const auto raw = hist.bytes(1);
-                hash.add(raw);
-                rows.push_back({std::string(hist.text(0)), {raw.begin(), raw.end()}});
+            for (const auto &formerRow : part.archivedFormers) {
+                checkStop();
+                preservedFormers.push_back({Former, formerRow.id, formerRow.body});
+            }
+        } else {
+            Query priorOccs(priorCore, R"(SELECT oi.public_id,o.body FROM occurrence o
+                JOIN identity oi ON oi.rid=o.occurrence_rid
+                WHERE o.playlist_rid=?1 ORDER BY o.current DESC,o.place,oi.public_id)", priorRow);
+            while (priorOccs.next()) {
+                checkStop();
+                const auto raw = priorOccs.bytes(1);
+                preservedFormers.push_back({Former, std::string(priorOccs.text(0)), {raw.begin(), raw.end()}});
             }
         }
+        preservePriorFormers(proposalHeader, preservedFormers);
+        const auto isTargetHeld = [&](std::string_view target) { return restoredTargetHeld(db, target); };
+        validatePortableProposal(Carrier::Mlb, playlistId, kind, proposalHeader, retired != 0,
+            proposalRows, checkStop, CoreErrorCode::RecoveryRequired, isTargetHeld);
+
         const auto proposalDigest = hash.finish();
         write(db, "INSERT OR IGNORE INTO ops_portable_proposal VALUES(?1,?2,?3,?4)",
             existingRow, ByteView(proposalDigest), ByteView(proposalHeaderBytes), retired);
         write(db, "INSERT OR IGNORE INTO ops_portable_proposal_carrier VALUES(?1,?2,?3)",
             existingRow, ByteView(proposalDigest), RowId(Carrier::Mlb));
-        for (RowId seq = 0; seq < static_cast<RowId>(rows.size()); ++seq) {
+        Query checkProp(db, R"(SELECT header,retired,carrier FROM ops_portable_proposal
+            JOIN ops_portable_proposal_carrier USING(playlist_rid,digest)
+            WHERE playlist_rid=?1 AND digest=?2)", existingRow, ByteView(proposalDigest));
+        if (!checkProp.next() || !std::ranges::equal(checkProp.bytes(0), ByteView(proposalHeaderBytes))
+            || checkProp.integer(1) != retired || checkProp.integer(2) != RowId(Carrier::Mlb))
+            fail(CoreErrorCode::WrongOwner, "Prior order proposal conflicts with restored proposal header");
+        for (const auto &entry : proposalRows) {
             write(db, "INSERT OR IGNORE INTO ops_portable_proposal_record VALUES(?1,?2,?3,?4,?5)",
-                existingRow, ByteView(proposalDigest), seq, rows[seq].kind, ByteView(rows[seq].body));
+                existingRow, ByteView(proposalDigest), entry.seq, recordName(entry.kind), ByteView(entry.body));
+            Query checkRec(db, R"(SELECT kind,body FROM ops_portable_proposal_record
+                WHERE playlist_rid=?1 AND digest=?2 AND seq=?3)", existingRow, ByteView(proposalDigest), entry.seq);
+            if (!checkRec.next() || checkRec.text(0) != recordName(entry.kind)
+                || !std::ranges::equal(checkRec.bytes(1), ByteView(entry.body)))
+                fail(CoreErrorCode::WrongOwner, "Prior order proposal conflicts with restored proposal row");
         }
     }
 
@@ -1778,37 +1842,77 @@ void mergePriorPlaylistsAndQueues(const Database &db, const Database &priorCore,
         while (proposals.next()) {
             checkCancelled(stop);
             const auto priorRow = proposals.integer(0);
-            const auto playlistId = proposals.text(1);
+            const auto playlistId = std::string(proposals.text(1));
             const auto propDigest = proposals.bytes(2);
+            if (proposals.type(2) != SQLITE_BLOB || propDigest.size() != 32)
+                fail(CoreErrorCode::RecoveryRequired, "Prior order proposal has an invalid digest");
             const auto targetRow = identity(db, playlistId);
             Query targetPl(db, "SELECT kind FROM playlist WHERE playlist_rid=?1", targetRow);
             if (!targetPl.next()) continue;
-            const auto propHeader = decodeRecord(proposals.bytes(3));
+            const auto propHeaderBytes = proposals.bytes(3);
+            const auto propHeader = decodeRecord(propHeaderBytes);
             if (textMember(propHeader, "kind") != targetPl.text(0))
                 fail(CoreErrorCode::WrongOwner, "Prior order proposal has a conflicting document kind");
-            write(db, "INSERT OR IGNORE INTO ops_portable_proposal VALUES(?1,?2,?3,?4)",
-                targetRow, propDigest, proposals.bytes(3), proposals.integer(4));
-            RowId propCarrier = RowId(Carrier::Mlb);
+            const auto propRetired = proposals.integer(4);
+            Carrier propCarrier = Carrier::Mlb;
             if (hasCarrier) {
                 Query c(priorCore, "SELECT carrier FROM ops_portable_proposal_carrier WHERE playlist_rid=?1 AND digest=?2",
                     priorRow, propDigest);
-                if (c.next()) propCarrier = c.integer(0);
+                if (c.next()) {
+                    if (c.type(0) != SQLITE_INTEGER)
+                        fail(CoreErrorCode::RecoveryRequired, "Prior order proposal has an invalid source carrier");
+                    propCarrier = strictCarrierValue(c.integer(0), false, CoreErrorCode::RecoveryRequired);
+                }
             }
+            write(db, "INSERT OR IGNORE INTO ops_portable_proposal VALUES(?1,?2,?3,?4)",
+                targetRow, propDigest, propHeaderBytes, propRetired);
             write(db, "INSERT OR IGNORE INTO ops_portable_proposal_carrier VALUES(?1,?2,?3)",
-                targetRow, propDigest, propCarrier);
+                targetRow, propDigest, RowId(propCarrier));
+            Query checkProp(db, R"(SELECT header,retired,carrier FROM ops_portable_proposal
+                JOIN ops_portable_proposal_carrier USING(playlist_rid,digest)
+                WHERE playlist_rid=?1 AND digest=?2)", targetRow, propDigest);
+            if (!checkProp.next() || !std::ranges::equal(checkProp.bytes(0), propHeaderBytes)
+                || checkProp.integer(1) != propRetired || checkProp.integer(2) != RowId(propCarrier))
+                fail(CoreErrorCode::WrongOwner, "Prior order proposal conflicts with restored proposal header");
             if (hasSegment) {
                 Query s(priorCore, "SELECT segment FROM ops_portable_proposal_segment WHERE playlist_rid=?1 AND digest=?2",
                     priorRow, propDigest);
-                if (s.next())
+                if (s.next()) {
+                    const auto seg = s.bytes(0);
+                    if (s.type(0) != SQLITE_BLOB || seg.size() != 32)
+                        fail(CoreErrorCode::RecoveryRequired, "Prior order proposal has an invalid segment digest");
                     write(db, "INSERT OR IGNORE INTO ops_portable_proposal_segment VALUES(?1,?2,?3)",
-                        targetRow, propDigest, s.bytes(0));
+                        targetRow, propDigest, seg);
+                    Query checkSeg(db, "SELECT segment FROM ops_portable_proposal_segment WHERE playlist_rid=?1 AND digest=?2",
+                        targetRow, propDigest);
+                    if (!checkSeg.next() || !std::ranges::equal(checkSeg.bytes(0), seg))
+                        fail(CoreErrorCode::WrongOwner, "Prior order proposal conflicts with restored proposal segment");
+                }
             }
             Query recs(priorCore, R"(SELECT seq,kind,body FROM ops_portable_proposal_record
                 WHERE playlist_rid=?1 AND digest=?2 ORDER BY seq)", priorRow, propDigest);
             while (recs.next()) {
                 checkCancelled(stop);
+                const auto seq = recs.integer(0);
+                const auto recKindName = recs.text(1);
+                const auto recKind = recordKind(recKindName);
+                const auto raw = recs.bytes(2);
+                if (recKind == Occurrence || recKind == Former) {
+                    const auto occId = textMember(decodeRecord(raw), "id");
+                    if (!occId.empty()) {
+                        write(db, "INSERT OR IGNORE INTO ops_portable_occurrence_owner VALUES(?1,?2)", occId, playlistId);
+                        Query ownerCheck(db, "SELECT owner FROM ops_portable_occurrence_owner WHERE id=?1", occId);
+                        if (!ownerCheck.next() || ownerCheck.text(0) != playlistId)
+                            fail(CoreErrorCode::WrongOwner, "Prior proposal occurrence belongs to another playlist");
+                    }
+                }
                 write(db, "INSERT OR IGNORE INTO ops_portable_proposal_record VALUES(?1,?2,?3,?4,?5)",
-                    targetRow, propDigest, recs.integer(0), recs.text(1), recs.bytes(2));
+                    targetRow, propDigest, seq, recKindName, raw);
+                Query checkRec(db, R"(SELECT kind,body FROM ops_portable_proposal_record
+                    WHERE playlist_rid=?1 AND digest=?2 AND seq=?3)", targetRow, propDigest, seq);
+                if (!checkRec.next() || checkRec.text(0) != recKindName
+                    || !std::ranges::equal(checkRec.bytes(1), raw))
+                    fail(CoreErrorCode::WrongOwner, "Prior order proposal conflicts with restored proposal row");
             }
         }
     }
@@ -1984,11 +2088,13 @@ void validateRestoredProposals(const Database &db, const std::function<void()> &
     }
 }
 
-void validateRestoredPassageClosure(const Database &db, const std::function<void()> &checkStop)
+void validateRestoredPassageClosure(const Database &db, const std::function<void()> &checkStop,
+    const Database *priorCoreForHistorical = nullptr)
 {
     const auto inertExtById = loadInertExtensionsById(db, checkStop);
     std::set<std::string> neededSectionTargets;
     std::set<std::pair<Carrier, std::string>> visitedExt;
+    std::set<std::pair<Carrier, std::string>> visitedInertExt;
 
     std::function<void(Carrier, const Value &)> checkExtBody = [&](Carrier passageCarrier, const Value &extBody) {
         for (const auto &targetVal : items(member(extBody, "about"))) {
@@ -2001,31 +2107,30 @@ void validateRestoredPassageClosure(const Database &db, const std::function<void
                 continue;
             }
             if (kind == "ext") {
+                bool found = false;
                 Query extRow(db, R"(SELECT r.body FROM identity i JOIN record r USING(rid)
                     WHERE i.public_id=?1 AND r.kind='ext')", target);
                 if (extRow.next()) {
-                    if (!visitedExt.emplace(passageCarrier, target).second) continue;
-                    checkExtBody(passageCarrier, decodeRecord(extRow.bytes(0)));
-                    continue;
+                    found = true;
+                    if (visitedExt.emplace(passageCarrier, target).second)
+                        checkExtBody(passageCarrier, decodeRecord(extRow.bytes(0)));
                 }
                 const auto inertIt = inertExtById.find(target);
-                if (inertIt == inertExtById.end() || inertIt->second.empty())
+                if (inertIt != inertExtById.end() && !inertIt->second.empty()) {
+                    found = true;
+                    if (visitedInertExt.emplace(passageCarrier, target).second) {
+                        for (const auto &inertEntry : inertIt->second) {
+                            checkStop();
+                            Value inertBody;
+                            (void)validateInertExtensionRecord(inertEntry, target, inertBody,
+                                CoreErrorCode::RecoveryRequired);
+                            checkExtBody(passageCarrier, inertBody);
+                        }
+                    }
+                }
+                if (!found) {
                     fail(CoreErrorCode::RecoveryRequired,
                         "Cannot restore checkpoint. An extension targets an extension absent from the checkpoint");
-                if (!visitedExt.emplace(passageCarrier, target).second) continue;
-                for (const auto &inertEntry : inertIt->second) {
-                    checkStop();
-                    Value inertBody;
-                    try {
-                        inertBody = decodeRecord(inertEntry.body);
-                        checkRecordShape(Ext, inertBody, inertEntry.carrier, ValueProfile::Muzaiten);
-                        checkSemanticRecord(Ext, inertBody);
-                    } catch (const CodecError &error) {
-                        fail(CoreErrorCode::RecoveryRequired, std::string("Invalid inert portable extension: ") + error.what());
-                    }
-                    if (!isPortableConfigurationExt(inertBody) || textMember(inertBody, "id") != target)
-                        fail(CoreErrorCode::RecoveryRequired, "Invalid inert portable extension dependency");
-                    checkExtBody(passageCarrier, inertBody);
                 }
                 continue;
             }
@@ -2115,6 +2220,48 @@ void validateRestoredPassageClosure(const Database &db, const std::function<void
     for (const auto &sec : historical) {
         for (const auto &recId : sec.definedIds) uncovered.erase(recId);
     }
+    if (!uncovered.empty() && priorCoreForHistorical && hasTable(*priorCoreForHistorical, "ops_portable_inert")) {
+        const auto priorSections = collectProtectedHistoricalSections(*priorCoreForHistorical, uncovered, checkStop);
+        for (const auto &sec : priorSections) {
+            checkStop();
+            if (!validLowerHexDigest(sec.digestHex))
+                fail(CoreErrorCode::RecoveryRequired, "Invalid prior historical section digest");
+            const auto rawDigest = QByteArray::fromHex(QByteArray::fromStdString(sec.digestHex));
+            if (rawDigest.size() != 32)
+                fail(CoreErrorCode::RecoveryRequired, "Invalid prior historical section digest");
+            const auto digView = view(rawDigest);
+            Query heldPl(db, R"(SELECT p.kind FROM playlist p JOIN identity i ON i.rid=p.playlist_rid
+                WHERE i.public_id=?1)", sec.playlistId);
+            if (!heldPl.next()) continue;
+            if (sec.rows.empty() || textMember(decodeRecord(sec.rows.front().body), "kind") != heldPl.text(0))
+                fail(CoreErrorCode::WrongOwner, "Prior historical section disagrees with playlist kind");
+            for (const auto &row : sec.rows) {
+                checkStop();
+                if (row.kind == Occurrence || row.kind == Former) {
+                    const auto occId = textMember(decodeRecord(row.body), "id");
+                    if (!occId.empty()) {
+                        write(db, "INSERT OR IGNORE INTO ops_portable_occurrence_owner VALUES(?1,?2)",
+                            occId, sec.playlistId);
+                        Query ownerCheck(db, "SELECT owner FROM ops_portable_occurrence_owner WHERE id=?1", occId);
+                        if (!ownerCheck.next() || ownerCheck.text(0) != sec.playlistId)
+                            fail(CoreErrorCode::WrongOwner, "Prior historical occurrence belongs to another playlist");
+                    }
+                }
+                write(db, "INSERT OR IGNORE INTO ops_portable_inert VALUES(?1,?2,?3,?4,?5)",
+                    digView, row.seq, RowId(sec.carrier), recordName(row.kind), ByteView(row.body));
+                Query checkInert(db, "SELECT carrier,kind,body FROM ops_portable_inert WHERE digest=?1 AND seq=?2",
+                    digView, row.seq);
+                if (!checkInert.next() || checkInert.integer(0) != RowId(sec.carrier)
+                    || checkInert.text(1) != recordName(row.kind)
+                    || !std::ranges::equal(checkInert.bytes(2), ByteView(row.body)))
+                    fail(CoreErrorCode::WrongOwner, "Prior historical section row conflicts with restored row");
+            }
+        }
+        const auto mergedHistorical = collectProtectedHistoricalSections(db, uncovered, checkStop);
+        for (const auto &sec : mergedHistorical) {
+            for (const auto &recId : sec.definedIds) uncovered.erase(recId);
+        }
+    }
     if (!uncovered.empty()) {
         fail(CoreErrorCode::RecoveryRequired,
             "Cannot restore checkpoint. An extension targets a section record absent from the checkpoint");
@@ -2149,12 +2296,13 @@ void restoreCheckpointRecords(const Database &db, const PortableStage &stage, co
     bool changedHistory = false;
     auto archiveState = restoreSectionArchives(db, stage, stop);
     {
+        std::map<std::pair<RowId, Bytes>, std::optional<Bytes>> seenProposalHeaderSegments;
         auto rows = extensions(stage);
         while (rows.next()) {
             checkCancelled(stop);
             const auto ext = decodeRecord(rows.bytes(0));
             if (textMember(ext, "kind") == proposalKind)
-                restoreProposal(db, ext, mapMember(ext, "value"), true);
+                restoreProposal(db, ext, mapMember(ext, "value"), true, &seenProposalHeaderSegments);
         }
     }
     finalizeActiveArchivedFormers(db, archiveState.activePreArchivePlaces, stop);
@@ -2277,6 +2425,11 @@ void mergePriorGeneration(const Database &db, const OwnCheckpoint &choice,
             historyChanged = true;
         }
     }
+
+    const auto checkStop = [&] { checkCancelled(stop); };
+    const auto isRestoredTargetHeld = [&](std::string_view target) { return restoredTargetHeld(db, target); };
+    validateRestoredProposals(db, checkStop, isRestoredTargetHeld);
+    validateRestoredPassageClosure(db, checkStop, &priorCore);
 
     outcome.historyFrontier = historyFrontier(db, historyChanged || outcome.historyFrontier == 0);
     catalogue.changed = true;

@@ -22,10 +22,22 @@ inline constexpr auto checkpointInertExtensionKind = "org.muzaiten.recovery-port
 
 struct InertExtensionRecord {
     std::string digestHex;
+    std::size_t digestBytes = 0;
+    bool digestIsBlob = false;
     std::int64_t seq = 0;
-    musicdata::Carrier carrier = musicdata::Carrier::Mlb;
+    std::int64_t rawCarrier = 0;
     musicdata::Bytes body;
 };
+
+bool validLowerHexDigest(std::string_view text);
+musicdata::Carrier strictCarrierValue(RowId raw, bool allowMhm,
+    CoreErrorCode errorCode = CoreErrorCode::RecoveryRequired);
+std::string_view strictCarrierName(musicdata::Carrier format, bool allowMhm,
+    CoreErrorCode errorCode = CoreErrorCode::RecoveryRequired);
+musicdata::Carrier validateInertExtensionRecord(const InertExtensionRecord &record, std::string_view expectedId,
+    musicdata::Value &decodedBody, CoreErrorCode errorCode = CoreErrorCode::RecoveryRequired);
+void validateRecoveryPassageFields(musicdata::Carrier format, RowId sequence, const musicdata::Value &scope,
+    const musicdata::Value &body, CoreErrorCode errorCode = CoreErrorCode::RecoveryRequired);
 
 std::map<std::string, std::vector<InertExtensionRecord>> loadInertExtensionsById(const Database &core,
     const std::function<void()> &check);
@@ -60,6 +72,8 @@ public:
 
     void replay(const std::function<void(musicdata::RecordVisitor &)> &read);
     void resetPrevious();
+    void snapshotPriorAncestors();
+    bool prepareRolloverCandidate(const std::function<bool()> &cancelled);
     void begin(musicdata::Carrier) override;
     void record(musicdata::Carrier, musicdata::RecordKind kind, const musicdata::Value &body,
         musicdata::ByteView raw) override;
@@ -89,12 +103,14 @@ private:
 
     Database db;
     std::string previousSection;
+    std::map<std::string, std::string> previousSectionKinds;
     RowId previousSeq = 0;
     RowId previousSegment = 0;
     RowId previousSectionId = 0;
     RowId previousSectionRowSeq = 0;
     RowId previousStatePos = 0;
     RowId previousLegacyArchivePos = 0;
+    RowId previousHistoricalExtPos = 0;
 };
 
 musicdata::Value checkpointFrontier(const CheckpointManifest &manifest);

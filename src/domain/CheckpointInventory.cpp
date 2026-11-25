@@ -7,6 +7,7 @@
 #include "musicdata/ReaderRules.h"
 #include "musicdata/RecordMerge.h"
 #include "musicdata/RecordReferences.h"
+#include "musicdata/TypeId.h"
 
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -167,6 +168,39 @@ std::string historicalSectionDigest(std::string_view segmentDigestHex, std::stri
     return hex(hash.finish());
 }
 
+int archiveRowGroup(RecordKind kind)
+{
+    if (kind == Occurrence) return 0;
+    if (kind == Former) return 1;
+    return 2;
+}
+
+void collectSectionRowIds(RecordKind kind, const Value &body, std::set<std::string> &out)
+{
+    if (kind == Occurrence || kind == Former || kind == Version || kind == Revision || kind == Proposal) {
+        if (const auto recId = textMember(body, "id"); !recId.empty())
+            out.emplace(recId);
+    } else if (kind == Trace) {
+        for (const auto &episode : items(member(body, "episodes"))) {
+            if (const auto epId = textMember(episode, "id"); !epId.empty())
+                out.emplace(epId);
+        }
+    }
+}
+
+void checkCheckpointIdentity(std::string_view id, std::string_view expected, CoreErrorCode errorCode)
+{
+    try {
+        const auto parsed = TypeId::parse(id);
+        if (parsed.prefix != expected || parsed.format() != id)
+            fail(errorCode, "Invalid checkpoint recovery identity");
+    } catch (const CodecError &) {
+        fail(errorCode, "Invalid checkpoint recovery identity");
+    }
+}
+
+} // namespace
+
 bool validLowerHexDigest(std::string_view text)
 {
     if (text.size() != 64) return false;
@@ -176,14 +210,75 @@ bool validLowerHexDigest(std::string_view text)
     return true;
 }
 
-int archiveRowGroup(RecordKind kind)
+Carrier strictCarrierValue(RowId raw, bool allowMhm, CoreErrorCode errorCode)
 {
-    if (kind == Occurrence) return 0;
-    if (kind == Former) return 1;
-    return 2;
+    static_assert(static_cast<RowId>(Carrier::Mzt) == 0);
+    static_assert(static_cast<RowId>(Carrier::Mhm) == 1);
+    static_assert(static_cast<RowId>(Carrier::Mlb) == 2);
+    if (raw == static_cast<RowId>(Carrier::Mzt)) return Carrier::Mzt;
+    if (raw == static_cast<RowId>(Carrier::Mhm)) {
+        if (!allowMhm) fail(errorCode, "History carrier is not allowed for this portable record");
+        return Carrier::Mhm;
+    }
+    if (raw == static_cast<RowId>(Carrier::Mlb)) return Carrier::Mlb;
+    fail(errorCode, "Invalid portable carrier in store metadata");
 }
 
-} // namespace
+std::string_view strictCarrierName(Carrier format, bool allowMhm, CoreErrorCode errorCode)
+{
+    switch (format) {
+    case Carrier::Mzt: return "mzt";
+    case Carrier::Mhm:
+        if (!allowMhm) fail(errorCode, "History carrier is not allowed for this portable record");
+        return "mhm";
+    case Carrier::Mlb: return "mlb";
+    }
+    fail(errorCode, "Invalid portable carrier in store metadata");
+}
+
+Carrier validateInertExtensionRecord(const InertExtensionRecord &record, std::string_view expectedId,
+    Value &decodedBody, CoreErrorCode errorCode)
+{
+    if (!record.digestIsBlob || record.digestBytes != 32 || !validLowerHexDigest(record.digestHex))
+        fail(errorCode, "Invalid inert portable extension digest");
+    if (record.seq < 0)
+        fail(errorCode, "Invalid inert portable extension sequence");
+    const auto format = strictCarrierValue(record.rawCarrier, true, errorCode);
+    try {
+        decodedBody = decodeRecord(record.body);
+        checkRecordShape(Ext, decodedBody, format, ValueProfile::Muzaiten);
+        checkSemanticRecord(Ext, decodedBody);
+    } catch (const CodecError &error) {
+        fail(errorCode, std::string("Invalid inert portable extension: ") + error.what());
+    }
+    if (!isPortableConfigurationExt(decodedBody) || textMember(decodedBody, "id") != expectedId)
+        fail(errorCode, "Invalid inert portable extension dependency");
+    return format;
+}
+
+void validateRecoveryPassageFields(Carrier format, RowId sequence, const Value &scope,
+    const Value &body, CoreErrorCode errorCode)
+{
+    const auto *scopeMap = get<Value::Map>(&scope);
+    if (!scopeMap)
+        fail(errorCode, "Invalid recovery passage scope");
+    for (const auto &entry : *scopeMap) {
+        if (!oneOf(asText(entry.first), "playlist|selection|generation|origin"))
+            fail(errorCode, "Invalid recovery passage scope");
+    }
+    if (!get<Value::Map>(&body))
+        fail(errorCode, "Invalid scoped recovery passage");
+    const auto kind = textMember(body, "kind");
+    if (sequence < 1 || items(member(body, "about")).empty() || kind.starts_with("org.muzaiten.recovery-")
+        || kind == "org.muzaiten.delivery-obligation/1")
+        fail(errorCode, "Invalid scoped recovery passage");
+    try {
+        checkRecordShape(Ext, body, format, ValueProfile::Muzaiten);
+        checkSemanticRecord(Ext, body);
+    } catch (const CodecError &error) {
+        fail(errorCode, std::string("Invalid scoped recovery passage: ") + error.what());
+    }
+}
 
 void sortArchiveSnapshotRows(std::vector<ArchiveSnapshotRow> &rows)
 {
@@ -227,13 +322,13 @@ std::map<std::string, std::vector<InertExtensionRecord>> loadInertExtensionsById
     std::map<std::string, std::vector<InertExtensionRecord>> result;
     if (!Query(core, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ops_portable_inert'").next())
         return result;
-    Query rows(core, R"(SELECT lower(hex(e.digest)),e.seq,e.carrier,e.body
+    Query rows(core, R"(SELECT e.digest,lower(hex(e.digest)),e.seq,e.carrier,e.body
         FROM ops_portable_inert e
         WHERE e.kind='ext'
         ORDER BY e.digest,e.seq)");
     while (rows.next()) {
         check();
-        const auto raw = rows.bytes(3);
+        const auto raw = rows.bytes(4);
         Value body;
         try {
             body = decodeRecord(raw);
@@ -242,10 +337,16 @@ std::map<std::string, std::vector<InertExtensionRecord>> loadInertExtensionsById
         }
         const auto extId = std::string(textMember(body, "id"));
         if (extId.empty()) continue;
+        const bool isBlob = rows.type(0) == SQLITE_BLOB;
+        const auto digBytes = isBlob ? rows.bytes(0).size() : 0;
+        const auto rawCarrier = rows.type(3) == SQLITE_INTEGER ? rows.integer(3) : RowId(-1);
+        const auto seq = rows.type(2) == SQLITE_INTEGER ? rows.integer(2) : RowId(-1);
         result[extId].push_back(InertExtensionRecord{
-            std::string(rows.text(0)),
-            rows.integer(1),
-            static_cast<Carrier>(rows.integer(2)),
+            std::string(rows.text(1)),
+            digBytes,
+            isBlob,
+            seq,
+            rawCarrier,
             {raw.begin(), raw.end()},
         });
     }
@@ -287,7 +388,12 @@ std::vector<ProtectedHistoricalSection> collectProtectedHistoricalSections(const
     const bool hasProposalSegment =
         Query(core, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ops_portable_proposal_segment'").next();
 
-    std::vector<ProtectedHistoricalSection> sections;
+    struct CandidateHistoricalSection {
+        ProtectedHistoricalSection section;
+        std::string coordError;
+        RowId rawCarrier = -1;
+    };
+    std::vector<CandidateHistoricalSection> sections;
     {
         Query rows(core, R"(SELECT e.digest,lower(hex(e.digest)),e.seq,e.carrier,e.kind,e.body
             FROM ops_portable_inert e
@@ -298,11 +404,16 @@ std::vector<ProtectedHistoricalSection> collectProtectedHistoricalSections(const
         bool activeCapture = false;
         while (rows.next()) {
             check();
+            const bool digIsBlob = rows.type(0) == SQLITE_BLOB;
             const auto digView = rows.bytes(0);
             const Bytes dig(digView.begin(), digView.end());
+            const auto digHex = std::string(rows.text(1));
+            const bool seqValid = rows.type(2) == SQLITE_INTEGER && rows.integer(2) >= 0;
+            const auto seq = rows.integer(2);
+            const bool carrierInt = rows.type(3) == SQLITE_INTEGER;
+            const auto rawCarrier = carrierInt ? rows.integer(3) : RowId(-1);
             const auto kindName = std::string(rows.text(4));
             const auto recKind = recordKind(kindName);
-            const auto format = static_cast<Carrier>(rows.integer(3));
             const auto raw = rows.bytes(5);
             if (dig != currentDigest) {
                 currentDigest = dig;
@@ -310,9 +421,17 @@ std::vector<ProtectedHistoricalSection> collectProtectedHistoricalSections(const
             }
             if (recKind == Header || recKind == Section) {
                 activeCapture = false;
-                if (!((recKind == Header && format == Carrier::Mzt) || (recKind == Section && format == Carrier::Mlb)))
+                const bool validMzt = recKind == Header && rawCarrier == static_cast<RowId>(Carrier::Mzt);
+                const bool validMlb = recKind == Section && rawCarrier == static_cast<RowId>(Carrier::Mlb);
+                if (!validMzt && !validMlb
+                    && rawCarrier == static_cast<RowId>(Carrier::Mhm))
                     continue;
-                const auto hdr = decodeRecord(raw);
+                Value hdr;
+                try {
+                    hdr = decodeRecord(raw);
+                } catch (const CodecError &) {
+                    continue;
+                }
                 const auto *retFlag = get<bool>(member(hdr, "retired"));
                 const auto playlistId = std::string(textMember(hdr, "playlist"));
                 if (playlistId.empty() || (retFlag && *retFlag)) continue;
@@ -325,46 +444,55 @@ std::vector<ProtectedHistoricalSection> collectProtectedHistoricalSections(const
                 if (hasProposalSegment && Query(core, R"(SELECT 1 FROM ops_portable_proposal_segment
                         WHERE playlist_rid=?1 AND segment=?2 LIMIT 1)", hp.rid, ByteView(dig)).next())
                     continue;
-                sections.push_back({std::string(rows.text(1)), format, playlistId, {}, {}});
-                sections.back().rows.push_back({recKind, rows.integer(2), {raw.begin(), raw.end()}});
+                CandidateHistoricalSection cand;
+                cand.section.digestHex = digHex;
+                cand.section.carrier = validMzt ? Carrier::Mzt : Carrier::Mlb;
+                cand.section.playlistId = playlistId;
+                cand.rawCarrier = rawCarrier;
+                if (!digIsBlob || digView.size() != 32 || !validLowerHexDigest(digHex))
+                    cand.coordError = "Invalid historical section digest";
+                else if (!seqValid)
+                    cand.coordError = "Invalid historical section sequence";
+                else if (!validMzt && !validMlb)
+                    cand.coordError = "Invalid historical section carrier";
+                cand.section.rows.push_back({recKind, seq, {raw.begin(), raw.end()}});
+                sections.push_back(std::move(cand));
                 activeCapture = true;
                 continue;
             }
             if (!activeCapture || sections.empty()) continue;
-            auto &sec = sections.back();
-            if (format != sec.carrier)
-                fail(CoreErrorCode::RecoveryRequired, "Historical section mixes carrier formats");
-            const auto body = decodeRecord(raw);
-            if (recKind == Occurrence || recKind == Former || recKind == Version
-                || recKind == Revision || recKind == Proposal) {
-                if (const auto recId = textMember(body, "id"); !recId.empty())
-                    sec.definedIds.emplace(recId);
-            } else if (recKind == Trace) {
-                for (const auto &episode : items(member(body, "episodes"))) {
-                    if (const auto epId = textMember(episode, "id"); !epId.empty())
-                        sec.definedIds.emplace(epId);
-                }
+            auto &cand = sections.back();
+            if (!digIsBlob || digView.size() != 32 || !validLowerHexDigest(digHex)) {
+                if (cand.coordError.empty()) cand.coordError = "Invalid historical section digest";
+            } else if (!seqValid) {
+                if (cand.coordError.empty()) cand.coordError = "Invalid historical section sequence";
+            } else if (rawCarrier != cand.rawCarrier) {
+                if (cand.coordError.empty()) cand.coordError = "Historical section mixes carrier formats";
             }
-            sec.rows.push_back({recKind, rows.integer(2), {raw.begin(), raw.end()}});
+            const auto body = decodeRecord(raw);
+            collectSectionRowIds(recKind, body, cand.section.definedIds);
+            cand.section.rows.push_back({recKind, seq, {raw.begin(), raw.end()}});
         }
     }
 
     const auto isHeld = [&](std::string_view target) { return coreHoldsTarget(core, target); };
-    for (auto &sec : sections) {
+    for (auto &cand : sections) {
         check();
         if (uncovered.empty()) break;
         bool coversNeeded = false;
-        for (const auto &id : sec.definedIds) {
+        for (const auto &id : cand.section.definedIds) {
             if (uncovered.contains(id)) {
                 coversNeeded = true;
                 break;
             }
         }
         if (!coversNeeded) continue;
-        validateHistoricalSection(sec.carrier, sec.playlistId, sec.rows, check,
+        if (!cand.coordError.empty())
+            fail(CoreErrorCode::RecoveryRequired, cand.coordError);
+        validateHistoricalSection(cand.section.carrier, cand.section.playlistId, cand.section.rows, check,
             CoreErrorCode::RecoveryRequired, isHeld);
-        for (const auto &id : sec.definedIds) uncovered.erase(id);
-        selected.push_back(std::move(sec));
+        for (const auto &id : cand.section.definedIds) uncovered.erase(id);
+        selected.push_back(std::move(cand.section));
     }
     return selected;
 }
@@ -391,13 +519,18 @@ CheckpointInventory::CheckpointInventory(std::uint64_t budget)
             PRIMARY KEY(ext,raw)) WITHOUT ROWID;
         CREATE TABLE changed(id TEXT PRIMARY KEY) WITHOUT ROWID;
         CREATE TABLE inventory(grouping TEXT, id TEXT, PRIMARY KEY(grouping,id)) WITHOUT ROWID;
-        CREATE TABLE place(id TEXT PRIMARY KEY) WITHOUT ROWID;
         CREATE TABLE held_place(id TEXT PRIMARY KEY) WITHOUT ROWID;
+        CREATE TABLE prev_place(id TEXT PRIMARY KEY) WITHOUT ROWID;
         CREATE TABLE archived_place(id TEXT PRIMARY KEY) WITHOUT ROWID;
-        CREATE TABLE section_target(id TEXT PRIMARY KEY) WITHOUT ROWID;
+        CREATE TABLE held_section_target(id TEXT PRIMARY KEY) WITHOUT ROWID;
+        CREATE TABLE prev_section_target(id TEXT PRIMARY KEY) WITHOUT ROWID;
+        CREATE TABLE held_track(id TEXT PRIMARY KEY) WITHOUT ROWID;
         CREATE TABLE archived_target(id TEXT PRIMARY KEY) WITHOUT ROWID;
         CREATE TABLE proposal_target(id TEXT PRIMARY KEY) WITHOUT ROWID;
         CREATE TABLE historical_target(id TEXT PRIMARY KEY) WITHOUT ROWID;
+        CREATE TABLE rollover_historical_target(id TEXT PRIMARY KEY) WITHOUT ROWID;
+        CREATE TABLE rollover_historical_ext(ext TEXT NOT NULL, raw BLOB NOT NULL,
+            PRIMARY KEY(ext,raw)) WITHOUT ROWID;
         CREATE TABLE passage_section_target(id TEXT PRIMARY KEY) WITHOUT ROWID;
         CREATE TABLE passage_missing_target(detail TEXT PRIMARY KEY) WITHOUT ROWID;
         CREATE TABLE extension_target(key TEXT,target TEXT,kind INTEGER,PRIMARY KEY(key,target)) WITHOUT ROWID;
@@ -412,6 +545,18 @@ CheckpointInventory::CheckpointInventory(std::uint64_t budget)
         CREATE TABLE prev_ancestor_row(section_id INTEGER NOT NULL, seq INTEGER NOT NULL,
             kind INTEGER NOT NULL, row_id TEXT NOT NULL, body BLOB NOT NULL,
             PRIMARY KEY(section_id,seq)) WITHOUT ROWID;
+        CREATE TABLE prev_historical_ext(pos INTEGER PRIMARY KEY, segment INTEGER NOT NULL,
+            playlist TEXT NOT NULL, digest TEXT NOT NULL, carrier INTEGER NOT NULL,
+            record_kind INTEGER NOT NULL, seq INTEGER NOT NULL, body BLOB NOT NULL, raw BLOB NOT NULL);
+        CREATE TABLE saved_segment_digest(segment INTEGER PRIMARY KEY, digest TEXT NOT NULL) WITHOUT ROWID;
+        CREATE TABLE saved_ancestor_section(section_id INTEGER PRIMARY KEY, playlist TEXT NOT NULL,
+            segment INTEGER NOT NULL, retired INTEGER NOT NULL, header BLOB NOT NULL);
+        CREATE TABLE saved_ancestor_row(section_id INTEGER NOT NULL, seq INTEGER NOT NULL,
+            kind INTEGER NOT NULL, row_id TEXT NOT NULL, body BLOB NOT NULL,
+            PRIMARY KEY(section_id,seq)) WITHOUT ROWID;
+        CREATE TABLE saved_historical_ext(pos INTEGER PRIMARY KEY, segment INTEGER NOT NULL,
+            playlist TEXT NOT NULL, digest TEXT NOT NULL, carrier INTEGER NOT NULL,
+            record_kind INTEGER NOT NULL, seq INTEGER NOT NULL, body BLOB NOT NULL, raw BLOB NOT NULL);
         CREATE TABLE prev_legacy_archive_row(pos INTEGER PRIMARY KEY, segment INTEGER NOT NULL,
             playlist TEXT NOT NULL, record_kind TEXT NOT NULL, seq INTEGER NOT NULL,
             body BLOB NOT NULL, raw BLOB NOT NULL);
@@ -467,6 +612,7 @@ void CheckpointInventory::collectPortable(const Database &core, std::string_view
     const auto inertExtById = loadInertExtensionsById(core, check);
     std::set<std::string> usedInertExtIds;
     std::set<std::pair<Carrier, std::string>> visitedExt;
+    std::set<std::pair<Carrier, std::string>> visitedInertExt;
     const auto heldInCapture = [&](std::string_view target) -> bool {
         const auto kind = prefix(target);
         if (kind == "track") {
@@ -501,34 +647,31 @@ void CheckpointInventory::collectPortable(const Database &core, std::string_view
                 continue;
             }
             if (kind == "ext") {
+                bool found = false;
                 Query extRow(core, R"(SELECT r.body FROM identity i JOIN record r USING(rid)
                     WHERE i.public_id=?1 AND r.kind='ext')", target);
                 if (extRow.next()) {
-                    if (!visitedExt.emplace(format, target).second) continue;
-                    checkPassageTargets(format, decodeRecord(extRow.bytes(0)));
-                    continue;
+                    found = true;
+                    if (visitedExt.emplace(format, target).second)
+                        checkPassageTargets(format, decodeRecord(extRow.bytes(0)));
                 }
                 const auto inertIt = inertExtById.find(target);
-                if (inertIt == inertExtById.end() || inertIt->second.empty()) {
+                if (inertIt != inertExtById.end() && !inertIt->second.empty()) {
+                    found = true;
+                    usedInertExtIds.insert(target);
+                    if (visitedInertExt.emplace(format, target).second) {
+                        for (const auto &inertEntry : inertIt->second) {
+                            check();
+                            Value inertBody;
+                            (void)validateInertExtensionRecord(inertEntry, target, inertBody,
+                                CoreErrorCode::RecoveryRequired);
+                            checkPassageTargets(format, inertBody);
+                        }
+                    }
+                }
+                if (!found) {
                     write(db, "INSERT OR IGNORE INTO passage_missing_target VALUES(?1)",
                         "Cannot publish checkpoint losslessly. An extension targets an extension absent from the checkpoint");
-                    continue;
-                }
-                usedInertExtIds.insert(target);
-                if (!visitedExt.emplace(format, target).second) continue;
-                for (const auto &inertEntry : inertIt->second) {
-                    check();
-                    Value inertBody;
-                    try {
-                        inertBody = decodeRecord(inertEntry.body);
-                        checkRecordShape(Ext, inertBody, inertEntry.carrier, ValueProfile::Muzaiten);
-                        checkSemanticRecord(Ext, inertBody);
-                    } catch (const CodecError &error) {
-                        fail(CoreErrorCode::RecoveryRequired, std::string("Invalid inert portable extension: ") + error.what());
-                    }
-                    if (!isPortableConfigurationExt(inertBody) || textMember(inertBody, "id") != target)
-                        fail(CoreErrorCode::RecoveryRequired, "Invalid inert portable extension dependency");
-                    checkPassageTargets(format, inertBody);
                 }
                 continue;
             }
@@ -558,18 +701,31 @@ void CheckpointInventory::collectPortable(const Database &core, std::string_view
         }
     };
 
-    Query passages(core, R"(SELECT lower(hex(s.digest)),s.carrier,s.scope,p.seq,p.body FROM ops_portable_scope s
+    Query passages(core, R"(SELECT s.digest,lower(hex(s.digest)),s.carrier,s.scope,p.seq,p.body FROM ops_portable_scope s
         JOIN ops_portable_extension_source p USING(digest))");
     while (passages.next()) {
         check();
-        const auto carrierName = passages.text(1);
+        const auto digHex = std::string(passages.text(1));
+        if (passages.type(0) != SQLITE_BLOB || passages.bytes(0).size() != 32 || !validLowerHexDigest(digHex))
+            fail(CoreErrorCode::RecoveryRequired, "Invalid scoped portable passage digest");
+        const auto carrierName = passages.text(2);
         const auto passageCarrier = parseCarrier(carrierName);
+        if (passages.type(4) != SQLITE_INTEGER)
+            fail(CoreErrorCode::RecoveryRequired, "Invalid scoped portable passage sequence");
+        const auto seq = passages.integer(4);
+        Value scopeVal, passageBody;
+        try {
+            scopeVal = decodeRecord(passages.bytes(3));
+            passageBody = decodeRecord(passages.bytes(5));
+        } catch (const CodecError &error) {
+            fail(CoreErrorCode::RecoveryRequired, std::string("Invalid scoped portable passage: ") + error.what());
+        }
+        validateRecoveryPassageFields(passageCarrier, seq, scopeVal, passageBody, CoreErrorCode::RecoveryRequired);
         auto value = object();
-        setMember(value, "digest", stringValue(passages.text(0)));
+        setMember(value, "digest", stringValue(digHex));
         setMember(value, "carrier", stringValue(carrierName));
-        setMember(value, "scope", decodeRecord(passages.bytes(2)));
-        setMember(value, "sequence", signedNumber(passages.integer(3)));
-        auto passageBody = decodeRecord(passages.bytes(4));
+        setMember(value, "scope", std::move(scopeVal));
+        setMember(value, "sequence", signedNumber(seq));
         if (const auto extId = textMember(passageBody, "id"); !extId.empty())
             visitedExt.emplace(passageCarrier, std::string(extId));
         checkPassageTargets(passageCarrier, passageBody);
@@ -581,18 +737,20 @@ void CheckpointInventory::collectPortable(const Database &core, std::string_view
         check();
         for (const auto &inert : inertExtById.at(extId)) {
             check();
+            Value inertBody;
+            const auto format = validateInertExtensionRecord(inert, extId, inertBody,
+                CoreErrorCode::RecoveryRequired);
             auto value = object();
             setMember(value, "digest", stringValue(inert.digestHex));
-            setMember(value, "carrier", stringValue(
-                inert.carrier == Carrier::Mzt ? "mzt" : inert.carrier == Carrier::Mhm ? "mhm" : "mlb"));
+            setMember(value, "carrier", stringValue(strictCarrierName(format, true)));
             setMember(value, "sequence", signedNumber(inert.seq));
-            setMember(value, "body", decodeRecord(inert.body));
+            setMember(value, "body", std::move(inertBody));
             archivePortable(checkpointInertExtensionKind, origin, std::move(value));
         }
     }
 
     Query proposals(core, R"(SELECT i.public_id,lower(hex(p.digest)),p.header,p.retired,c.carrier,p.playlist_rid,
-            p.digest,CASE WHEN g.segment IS NOT NULL THEN lower(hex(g.segment)) END,pl.kind
+            p.digest,CASE WHEN g.segment IS NOT NULL THEN lower(hex(g.segment)) END,pl.kind,g.segment
         FROM ops_portable_proposal p JOIN identity i ON i.rid=p.playlist_rid
         JOIN playlist pl ON pl.playlist_rid=p.playlist_rid
         LEFT JOIN ops_portable_proposal_carrier c USING(playlist_rid,digest)
@@ -601,9 +759,16 @@ void CheckpointInventory::collectPortable(const Database &core, std::string_view
         check();
         const auto playlistId = std::string(proposals.text(0));
         const auto digestHex = std::string(proposals.text(1));
+        if (proposals.type(6) != SQLITE_BLOB || proposals.bytes(6).size() != 32 || !validLowerHexDigest(digestHex))
+            fail(CoreErrorCode::RecoveryRequired, "Invalid portable order proposal digest");
         const bool retired = proposals.integer(3) != 0;
-        if (proposals.null(4)) fail(CoreErrorCode::RecoveryRequired, "Portable order proposal has no source carrier");
-        const auto carrier = static_cast<Carrier>(proposals.integer(4));
+        if (proposals.null(4) || proposals.type(4) != SQLITE_INTEGER)
+            fail(CoreErrorCode::RecoveryRequired, "Portable order proposal has no valid source carrier");
+        const auto carrier = strictCarrierValue(proposals.integer(4), false, CoreErrorCode::RecoveryRequired);
+        if (!proposals.null(7)
+            && (proposals.type(9) != SQLITE_BLOB || proposals.bytes(9).size() != 32
+                || !validLowerHexDigest(proposals.text(7))))
+            fail(CoreErrorCode::RecoveryRequired, "Invalid portable order proposal segment digest");
         const auto headerBody = decodeRecord(proposals.bytes(2));
         const auto plKind = std::string(proposals.text(8));
 
@@ -626,7 +791,7 @@ void CheckpointInventory::collectPortable(const Database &core, std::string_view
         setMember(header, "sequence", signedNumber(-1));
         setMember(header, "body", decodeRecord(proposals.bytes(2)));
         setMember(header, "retired", Value{retired});
-        setMember(header, "carrier", stringValue(carrier == Carrier::Mzt ? "mzt" : "mlb"));
+        setMember(header, "carrier", stringValue(strictCarrierName(carrier, false)));
         if (!proposals.null(7))
             setMember(header, "segment", stringValue(proposals.text(7)));
         constexpr auto proposalKind = "org.muzaiten.recovery-portable-order-proposal/1";
@@ -660,8 +825,8 @@ void CheckpointInventory::collectPortable(const Database &core, std::string_view
     std::set<std::string> uncovered;
     {
         Query missing(db, R"(SELECT p.id FROM passage_section_target p
-            WHERE NOT EXISTS(SELECT 1 FROM place pl WHERE pl.id=p.id)
-              AND NOT EXISTS(SELECT 1 FROM section_target st WHERE st.id=p.id)
+            WHERE NOT EXISTS(SELECT 1 FROM held_place pl WHERE pl.id=p.id)
+              AND NOT EXISTS(SELECT 1 FROM held_section_target st WHERE st.id=p.id)
               AND NOT EXISTS(SELECT 1 FROM archived_target at WHERE at.id=p.id)
               AND NOT EXISTS(SELECT 1 FROM proposal_target pt WHERE pt.id=p.id))");
         while (missing.next()) {
@@ -675,7 +840,7 @@ void CheckpointInventory::collectPortable(const Database &core, std::string_view
             check();
             auto value = object();
             setMember(value, "digest", stringValue(sec.digestHex));
-            setMember(value, "carrier", stringValue(sec.carrier == Carrier::Mzt ? "mzt" : "mlb"));
+            setMember(value, "carrier", stringValue(strictCarrierName(sec.carrier, false)));
             setMember(value, "record", stringValue(recordName(row.kind)));
             setMember(value, "sequence", signedNumber(row.seq));
             setMember(value, "body", decodeRecord(row.body));
@@ -799,7 +964,6 @@ void CheckpointInventory::collectSections(const Database &core, const Check &che
         } else {
             const auto part = partitionActiveSectionRows(core, row, header, check);
             for (const auto &placeRow : part.wirePlaces) {
-                write(db, "INSERT OR IGNORE INTO place VALUES(?1)", placeRow.id);
                 write(db, "INSERT OR IGNORE INTO held_place VALUES(?1)", placeRow.id);
                 auto body = decodeRecord(placeRow.body);
                 section(Held, id, placeRow.kind, placeRow.seq,
@@ -814,10 +978,10 @@ void CheckpointInventory::collectSections(const Database &core, const Check &che
             for (const auto &ctrlRow : part.wireControls) {
                 auto body = decodeRecord(ctrlRow.body);
                 if (!ctrlRow.id.empty())
-                    write(db, "INSERT OR IGNORE INTO section_target VALUES(?1)", ctrlRow.id);
+                    write(db, "INSERT OR IGNORE INTO held_section_target VALUES(?1)", ctrlRow.id);
                 if (ctrlRow.kind == Trace) {
                     for (const auto &episode : items(member(body, "episodes")))
-                        write(db, "INSERT OR IGNORE INTO section_target VALUES(?1)", textMember(episode, "id"));
+                        write(db, "INSERT OR IGNORE INTO held_section_target VALUES(?1)", textMember(episode, "id"));
                 }
                 section(Held, id, ctrlRow.kind, ctrlRow.seq, {}, encodeNamed(ctrlRow.kind, body));
             }
@@ -1004,12 +1168,19 @@ void CheckpointInventory::capture(const PairedRead &read, CheckpointManifest &ma
             }
         }
         collectSections(core, check);
+        {
+            Query allTracks(core, R"(SELECT i.public_id FROM track t JOIN identity i ON i.rid=t.track_rid)");
+            while (allTracks.next()) {
+                check();
+                write(db, "INSERT OR IGNORE INTO held_track VALUES(?1)", allTracks.text(0));
+            }
+        }
         collectPortable(core, manifest.lineage.coreOrigin, check);
         Query tracks(core, R"(SELECT DISTINCT i.public_id FROM ext_about a JOIN track t ON t.track_rid=a.target_rid
             JOIN identity i ON i.rid=t.track_rid)");
         while (tracks.next()) {
             check();
-            write(db, "INSERT OR IGNORE INTO section_target VALUES(?1)", tracks.text(0));
+            write(db, "INSERT OR IGNORE INTO held_section_target VALUES(?1)", tracks.text(0));
         }
         collectTrust(core, check);
         if (auto settings = checkpointGenreSettings(core))
@@ -1045,17 +1216,38 @@ void CheckpointInventory::resetPrevious()
     Transaction tx(db);
     db.exec(R"(DELETE FROM fact WHERE side=1; DELETE FROM section WHERE side=1;
         DELETE FROM archive_state WHERE side=1; DELETE FROM archive_row WHERE side=1;
-        DELETE FROM changed; DELETE FROM prev_segment_digest; DELETE FROM prev_section_state;
+        DELETE FROM changed; DELETE FROM prev_place; DELETE FROM prev_section_target;
+        DELETE FROM prev_segment_digest; DELETE FROM prev_section_state;
         DELETE FROM prev_ancestor_section; DELETE FROM prev_ancestor_row;
+        DELETE FROM prev_historical_ext; DELETE FROM rollover_historical_ext;
+        DELETE FROM rollover_historical_target;
         DELETE FROM prev_legacy_archive_row; DELETE FROM prev_track;)");
     tx.commit();
     previousSection.clear();
+    previousSectionKinds.clear();
     previousSeq = 0;
     previousSegment = 0;
     previousSectionId = 0;
     previousSectionRowSeq = 0;
     previousStatePos = 0;
     previousLegacyArchivePos = 0;
+    previousHistoricalExtPos = 0;
+}
+
+void CheckpointInventory::snapshotPriorAncestors()
+{
+    Transaction tx(db);
+    db.exec(R"(
+        DELETE FROM saved_segment_digest;
+        DELETE FROM saved_ancestor_section;
+        DELETE FROM saved_ancestor_row;
+        DELETE FROM saved_historical_ext;
+        INSERT INTO saved_segment_digest SELECT segment,digest FROM prev_segment_digest;
+        INSERT INTO saved_ancestor_section SELECT section_id,playlist,segment,retired,header FROM prev_ancestor_section;
+        INSERT INTO saved_ancestor_row SELECT section_id,seq,kind,row_id,body FROM prev_ancestor_row;
+        INSERT INTO saved_historical_ext SELECT pos,segment,playlist,digest,carrier,record_kind,seq,body,raw FROM prev_historical_ext;
+    )");
+    tx.commit();
 }
 
 void CheckpointInventory::begin(Carrier)
@@ -1074,19 +1266,25 @@ void CheckpointInventory::record(Carrier, RecordKind kind, const Value &body, By
 {
     if (kind == Header || kind == Trailer) return;
     if (kind == Occurrence || kind == Former)
-        write(db, "INSERT OR IGNORE INTO place VALUES(?1)", textMember(body, "id"));
+        write(db, "INSERT OR IGNORE INTO prev_place VALUES(?1)", textMember(body, "id"));
     if (kind == Version || kind == Revision || kind == Proposal) {
         if (const auto id = textMember(body, "id"); !id.empty())
-            write(db, "INSERT OR IGNORE INTO section_target VALUES(?1)", id);
+            write(db, "INSERT OR IGNORE INTO prev_section_target VALUES(?1)", id);
     }
     if (kind == Trace) {
         for (const auto &episode : items(member(body, "episodes"))) {
             if (const auto id = textMember(episode, "id"); !id.empty())
-                write(db, "INSERT OR IGNORE INTO section_target VALUES(?1)", id);
+                write(db, "INSERT OR IGNORE INTO prev_section_target VALUES(?1)", id);
         }
     }
     if (kind == Section) {
         previousSection = textMember(body, "playlist");
+        const auto secKind = std::string(textMember(body, "kind"));
+        if (previousSection.empty() || secKind.empty())
+            fail(CoreErrorCode::RecoveryRequired, "Checkpoint section is missing its playlist identity or kind");
+        const auto [kindIt, kindInserted] = previousSectionKinds.try_emplace(previousSection, secKind);
+        if (!kindInserted && kindIt->second != secKind)
+            fail(CoreErrorCode::RecoveryRequired, "Checkpoint chain changes playlist document kind");
         previousSeq = 0;
         const auto *retiredFlag = get<bool>(member(body, "retired"));
         const RowId retired = (retiredFlag && *retiredFlag) ? 1 : 0;
@@ -1153,6 +1351,32 @@ void CheckpointInventory::record(Carrier, RecordKind kind, const Value &body, By
                 }
                 return;
             }
+            if (extKind == checkpointHistoricalSectionKind) {
+                const auto &about = items(member(body, "about"));
+                const auto *payload = member(body, "value");
+                const auto *recBody = payload ? member(*payload, "body") : nullptr;
+                if (about.size() == 1 && payload && recBody && get<Value::Map>(recBody)
+                    && textMember(body, "class") == "private") {
+                    const auto dig = textMember(*payload, "digest");
+                    const auto carrierName = textMember(*payload, "carrier");
+                    const auto recName = textMember(*payload, "record");
+                    if (validLowerHexDigest(dig) && (carrierName == "mzt" || carrierName == "mlb")) {
+                        try {
+                            const auto seq = integerField(*payload, "sequence");
+                            const auto rk = recordKind(recName);
+                            if (seq >= 0) {
+                                const auto fmt = carrierName == "mzt" ? Carrier::Mzt : Carrier::Mlb;
+                                const auto bodyRaw = encodeRecord(*recBody);
+                                write(db, "INSERT INTO prev_historical_ext VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                                    ++previousHistoricalExtPos, previousSegment, asText(about[0]), dig,
+                                    static_cast<RowId>(fmt), rank(rk), seq, ByteView(bodyRaw), raw);
+                            }
+                        } catch (const CodecError &) {
+                        } catch (const Failure &) {
+                        }
+                    }
+                }
+            }
         }
         if (immutableRecord(kind)) {
             const auto id = textMember(body, "id");
@@ -1175,7 +1399,7 @@ void CheckpointInventory::record(Carrier, RecordKind kind, const Value &body, By
 bool CheckpointInventory::requiresOccurrenceAncestor() const
 {
     return Query(db, R"(SELECT 1 FROM listen_place link WHERE NOT EXISTS
-        (SELECT 1 FROM place p WHERE p.id=link.place) LIMIT 1)").next();
+        (SELECT 1 FROM held_place p WHERE p.id=link.place) LIMIT 1)").next();
 }
 
 void CheckpointInventory::pruneExtensions(const std::function<bool()> &cancelled)
@@ -1193,8 +1417,10 @@ void CheckpointInventory::pruneExtensions(const std::function<bool()> &cancelled
                 AND e.target NOT GLOB 'edit_*' AND e.target NOT GLOB 'run_*'
                 AND NOT EXISTS(SELECT 1 FROM fact f WHERE f.side=0 AND f.kind=e.kind AND f.key=e.target)
                 AND NOT EXISTS(SELECT 1 FROM section s WHERE s.side=0 AND s.id=e.target AND s.kind=18)
-                AND NOT EXISTS(SELECT 1 FROM place p WHERE p.id=e.target)
-                AND NOT EXISTS(SELECT 1 FROM section_target t WHERE t.id=e.target)
+                AND NOT EXISTS(SELECT 1 FROM held_place p WHERE p.id=e.target)
+                AND NOT EXISTS(SELECT 1 FROM prev_place p WHERE p.id=e.target)
+                AND NOT EXISTS(SELECT 1 FROM held_section_target t WHERE t.id=e.target)
+                AND NOT EXISTS(SELECT 1 FROM prev_section_target t WHERE t.id=e.target)
             UNION SELECT e.key FROM extension_target e JOIN missing m ON e.target=m.key
         ) DELETE FROM fact WHERE side=0 AND kind=17 AND key IN (SELECT key FROM missing))");
         tx.commit();
@@ -1204,6 +1430,114 @@ void CheckpointInventory::pruneExtensions(const std::function<bool()> &cancelled
         throw;
     }
 }
+
+namespace {
+
+struct StoredHistoricalUnit {
+    Carrier carrier = Carrier::Mlb;
+    RowId maxSegment = 0;
+    std::map<RowId, HistoricalSectionRow> rowsBySeq;
+    std::map<RowId, Bytes> rawExtBySeq;
+    std::set<std::string> definedIds;
+    bool valid = true;
+};
+
+std::map<std::pair<std::string, std::string>, StoredHistoricalUnit> loadStoredHistoricalUnits(
+    const Database &db, std::string_view tableName, const Check &check)
+{
+    std::map<std::pair<std::string, std::string>, StoredHistoricalUnit> units;
+    struct RowKey {
+        std::string playlist;
+        Carrier carrier = Carrier::Mlb;
+        RecordKind kind = Ext;
+        Bytes body;
+        bool operator==(const RowKey &) const = default;
+    };
+    std::map<std::pair<std::string, RowId>, RowKey> seen;
+    const std::string sql = "SELECT segment,playlist,digest,carrier,record_kind,seq,body,raw FROM "
+        + std::string(tableName) + " ORDER BY pos";
+    Query rows(db, sql);
+    while (rows.next()) {
+        check();
+        const auto seg = rows.integer(0);
+        const auto playlist = std::string(rows.text(1));
+        const auto dig = std::string(rows.text(2));
+        const auto fmt = static_cast<Carrier>(rows.integer(3));
+        const auto rk = static_cast<RecordKind>(rows.integer(4));
+        const auto seq = rows.integer(5);
+        const auto bodyView = rows.bytes(6);
+        const auto rawView = rows.bytes(7);
+        const Bytes bodyBytes(bodyView.begin(), bodyView.end());
+        const Bytes rawBytes(rawView.begin(), rawView.end());
+        const auto key = std::pair{dig, playlist};
+        auto [it, inserted] = units.try_emplace(key, StoredHistoricalUnit{fmt, seg, {}, {}, {}, true});
+        auto &unit = it->second;
+        if (!inserted && unit.carrier != fmt) {
+            unit.valid = false;
+            continue;
+        }
+        unit.maxSegment = std::max(unit.maxSegment, seg);
+        const RowKey rowKey{playlist, fmt, rk, bodyBytes};
+        const auto [seenIt, seenInserted] = seen.try_emplace({dig, seq}, rowKey);
+        if (!seenInserted && !(seenIt->second == rowKey)) {
+            unit.valid = false;
+            continue;
+        }
+        const auto [rowIt, rowInserted] = unit.rowsBySeq.try_emplace(seq, HistoricalSectionRow{rk, seq, bodyBytes});
+        if (!rowInserted && (rowIt->second.kind != rk || rowIt->second.body != bodyBytes)) {
+            unit.valid = false;
+            continue;
+        }
+        unit.rawExtBySeq.try_emplace(seq, rawBytes);
+        const bool isHdr = (rk == Header && fmt == Carrier::Mzt) || (rk == Section && fmt == Carrier::Mlb);
+        if (!isHdr) {
+            try {
+                collectSectionRowIds(rk, decodeRecord(bodyBytes), unit.definedIds);
+            } catch (const CodecError &) {
+                unit.valid = false;
+            }
+        }
+    }
+    return units;
+}
+
+std::map<std::string, Value> loadHeldSectionHeaders(const Database &db, const Check &check)
+{
+    std::map<std::string, Value> headers;
+    Query secs(db, "SELECT id,raw FROM section WHERE side=0 AND kind=18 ORDER BY id");
+    while (secs.next()) {
+        check();
+        const auto wrapped = decodeRecord(secs.bytes(1));
+        if (const auto *secBody = member(wrapped, "section"))
+            headers.emplace(std::string(secs.text(0)), decodeRecord(encodeRecord(*secBody)));
+    }
+    return headers;
+}
+
+std::function<bool(std::string_view)> makeHeldTargetChecker(const Database &db,
+    const std::map<std::string, Value> &heldHeaders)
+{
+    return [&db, &heldHeaders](std::string_view target) -> bool {
+        const auto kind = prefix(target);
+        if (kind == "track")
+            return Query(db, "SELECT 1 FROM held_track WHERE id=?1 LIMIT 1", target).next();
+        if (kind == "playlist")
+            return heldHeaders.contains(std::string(target));
+        if (kind == "ext") {
+            return Query(db, "SELECT 1 FROM fact WHERE side=0 AND kind=17 AND key=?1 LIMIT 1", target).next();
+        }
+        std::optional<RecordKind> recKind;
+        try {
+            recKind = recordKind(kind);
+        } catch (const CodecError &) {
+            return false;
+        }
+        return Query(db, "SELECT 1 FROM fact WHERE side=0 AND kind=?1 AND key=?2 LIMIT 1",
+            rank(*recKind), target).next();
+    };
+}
+
+} // namespace
 
 void CheckpointInventory::validatePassages(const std::function<bool()> &cancelled) const
 {
@@ -1215,16 +1549,274 @@ void CheckpointInventory::validatePassages(const std::function<bool()> &cancelle
     // Refuse lossy publication if a retained portable extension passage targets
     // a section record absent from live sections, replayed ancestors, archives,
     // proposals, and preserved historical section contexts.
-    if (Query(db, R"(SELECT 1 FROM passage_section_target p
-            WHERE NOT EXISTS(SELECT 1 FROM place pl WHERE pl.id=p.id)
-              AND NOT EXISTS(SELECT 1 FROM section_target st WHERE st.id=p.id)
+    std::set<std::string> uncovered;
+    {
+        Query missing(db, R"(SELECT p.id FROM passage_section_target p
+            WHERE NOT EXISTS(SELECT 1 FROM held_place pl WHERE pl.id=p.id)
+              AND NOT EXISTS(SELECT 1 FROM prev_place pl WHERE pl.id=p.id)
+              AND NOT EXISTS(SELECT 1 FROM held_section_target st WHERE st.id=p.id)
+              AND NOT EXISTS(SELECT 1 FROM prev_section_target st WHERE st.id=p.id)
               AND NOT EXISTS(SELECT 1 FROM archived_target at WHERE at.id=p.id)
               AND NOT EXISTS(SELECT 1 FROM proposal_target pt WHERE pt.id=p.id)
               AND NOT EXISTS(SELECT 1 FROM historical_target ht WHERE ht.id=p.id)
-            LIMIT 1)").next()) {
+              AND NOT EXISTS(SELECT 1 FROM rollover_historical_target rt WHERE rt.id=p.id))");
+        while (missing.next()) {
+            check();
+            uncovered.emplace(missing.text(0));
+        }
+    }
+    if (!uncovered.empty()) {
+        const auto heldHeaders = loadHeldSectionHeaders(db, check);
+        const auto heldTargetCheck = makeHeldTargetChecker(db, heldHeaders);
+        const auto units = loadStoredHistoricalUnits(db, "prev_historical_ext", check);
+        for (const auto &[key, unit] : units) {
+            check();
+            if (uncovered.empty()) break;
+            if (!unit.valid) continue;
+            const auto hdrIt = heldHeaders.find(key.second);
+            if (hdrIt == heldHeaders.end()) continue;
+            bool covers = false;
+            for (const auto &id : unit.definedIds) {
+                if (uncovered.contains(id)) {
+                    covers = true;
+                    break;
+                }
+            }
+            if (!covers) continue;
+            std::vector<HistoricalSectionRow> ordered;
+            ordered.reserve(unit.rowsBySeq.size());
+            for (const auto &[seq, row] : unit.rowsBySeq) ordered.push_back(row);
+            if (ordered.empty()
+                || textMember(decodeRecord(ordered.front().body), "kind") != textMember(hdrIt->second, "kind"))
+                continue;
+            try {
+                validateHistoricalSection(unit.carrier, key.second, ordered, check,
+                    CoreErrorCode::RecoveryRequired, heldTargetCheck);
+            } catch (const Failure &failure) {
+                if (failure.error.code == CoreErrorCode::Cancelled) throw;
+                continue;
+            }
+            for (const auto &id : unit.definedIds) uncovered.erase(id);
+        }
+    }
+    if (!uncovered.empty()) {
         fail(CoreErrorCode::RecoveryRequired,
             "Cannot publish checkpoint losslessly. An extension targets a section record absent from the checkpoint");
     }
+}
+
+bool CheckpointInventory::prepareRolloverCandidate(const std::function<bool()> &cancelled)
+{
+    const Check check = [&] { cancel(cancelled); };
+    check();
+    Query missingNonSection(db, "SELECT detail FROM passage_missing_target ORDER BY detail LIMIT 1");
+    if (missingNonSection.next())
+        fail(CoreErrorCode::RecoveryRequired, std::string(missingNonSection.text(0)));
+
+    Transaction tx(db);
+    db.exec("DELETE FROM rollover_historical_ext; DELETE FROM rollover_historical_target;");
+
+    std::set<std::string> uncovered;
+    {
+        Query missing(db, R"(SELECT p.id FROM passage_section_target p
+            WHERE NOT EXISTS(SELECT 1 FROM held_place pl WHERE pl.id=p.id)
+              AND NOT EXISTS(SELECT 1 FROM prev_place pl WHERE pl.id=p.id)
+              AND NOT EXISTS(SELECT 1 FROM held_section_target st WHERE st.id=p.id)
+              AND NOT EXISTS(SELECT 1 FROM prev_section_target st WHERE st.id=p.id)
+              AND NOT EXISTS(SELECT 1 FROM archived_target at WHERE at.id=p.id)
+              AND NOT EXISTS(SELECT 1 FROM proposal_target pt WHERE pt.id=p.id)
+              AND NOT EXISTS(SELECT 1 FROM historical_target ht WHERE ht.id=p.id))");
+        while (missing.next()) {
+            check();
+            uncovered.emplace(missing.text(0));
+        }
+    }
+    if (uncovered.empty()) {
+        tx.commit();
+        return true;
+    }
+
+    const auto heldHeaders = loadHeldSectionHeaders(db, check);
+    const auto heldTargetCheck = makeHeldTargetChecker(db, heldHeaders);
+
+    // First account for validated historical section envelopes already present
+    // in the candidate's retained ancestor prefix.
+    {
+        const auto prefixUnits = loadStoredHistoricalUnits(db, "prev_historical_ext", check);
+        for (const auto &[key, unit] : prefixUnits) {
+            check();
+            if (uncovered.empty()) break;
+            if (!unit.valid) continue;
+            const auto hdrIt = heldHeaders.find(key.second);
+            if (hdrIt == heldHeaders.end()) continue;
+            bool covers = false;
+            for (const auto &id : unit.definedIds) {
+                if (uncovered.contains(id)) {
+                    covers = true;
+                    break;
+                }
+            }
+            if (!covers) continue;
+            std::vector<HistoricalSectionRow> ordered;
+            ordered.reserve(unit.rowsBySeq.size());
+            for (const auto &[seq, row] : unit.rowsBySeq) ordered.push_back(row);
+            if (ordered.empty()
+                || textMember(decodeRecord(ordered.front().body), "kind") != textMember(hdrIt->second, "kind"))
+                continue;
+            try {
+                validateHistoricalSection(unit.carrier, key.second, ordered, check,
+                    CoreErrorCode::RecoveryRequired, heldTargetCheck);
+            } catch (const Failure &failure) {
+                if (failure.error.code == CoreErrorCode::Cancelled) throw;
+                continue;
+            }
+            for (const auto &id : unit.definedIds) uncovered.erase(id);
+        }
+    }
+
+    // Materialize any still-uncovered historical section definitions from prior
+    // recovery-historical-section/1 envelopes or verified active native ancestor
+    // sections into the rolled-over tip so the published root is self-contained.
+    if (!uncovered.empty()) {
+        const auto savedUnits = loadStoredHistoricalUnits(db, "saved_historical_ext", check);
+        using UnitKey = std::pair<std::string, std::string>;
+        std::vector<UnitKey> orderedKeys;
+        orderedKeys.reserve(savedUnits.size());
+        for (const auto &[key, _] : savedUnits) orderedKeys.push_back(key);
+        std::ranges::sort(orderedKeys, [&](const UnitKey &a, const UnitKey &b) {
+            const auto &ua = savedUnits.at(a);
+            const auto &ub = savedUnits.at(b);
+            if (ua.maxSegment != ub.maxSegment) return ua.maxSegment > ub.maxSegment;
+            return a < b;
+        });
+        for (const auto &key : orderedKeys) {
+            check();
+            if (uncovered.empty()) break;
+            const auto &unit = savedUnits.at(key);
+            if (!unit.valid) continue;
+            const auto hdrIt = heldHeaders.find(key.second);
+            if (hdrIt == heldHeaders.end()) continue;
+            bool covers = false;
+            for (const auto &id : unit.definedIds) {
+                if (uncovered.contains(id)) {
+                    covers = true;
+                    break;
+                }
+            }
+            if (!covers) continue;
+            std::vector<HistoricalSectionRow> ordered;
+            ordered.reserve(unit.rowsBySeq.size());
+            for (const auto &[seq, row] : unit.rowsBySeq) ordered.push_back(row);
+            if (ordered.empty()
+                || textMember(decodeRecord(ordered.front().body), "kind") != textMember(hdrIt->second, "kind"))
+                continue;
+            try {
+                validateHistoricalSection(unit.carrier, key.second, ordered, check,
+                    CoreErrorCode::RecoveryRequired, heldTargetCheck);
+            } catch (const Failure &failure) {
+                if (failure.error.code == CoreErrorCode::Cancelled) throw;
+                continue;
+            }
+            for (const auto &[seq, rawExt] : unit.rawExtBySeq) {
+                (void)seq;
+                write(db, "INSERT OR IGNORE INTO rollover_historical_ext VALUES(?1,?2)",
+                    checkpointHistoricalSectionKind, ByteView(rawExt));
+            }
+            for (const auto &id : unit.definedIds) {
+                write(db, "INSERT OR IGNORE INTO rollover_historical_target VALUES(?1)", id);
+                uncovered.erase(id);
+            }
+        }
+    }
+
+    if (!uncovered.empty()) {
+        std::map<std::string, std::pair<bool, bool>> heldRetiredState;
+        {
+            Query states(db, "SELECT playlist,retired,count FROM archive_state WHERE side=0");
+            while (states.next()) {
+                check();
+                heldRetiredState.emplace(std::string(states.text(0)),
+                    std::pair{states.integer(1) != 0, states.integer(2) > 0});
+            }
+        }
+        Query ancSecs(db, R"(SELECT a.section_id,a.playlist,a.segment,a.header,d.digest
+            FROM saved_ancestor_section a JOIN saved_segment_digest d USING(segment)
+            WHERE a.retired=0 ORDER BY a.section_id DESC)");
+        while (ancSecs.next() && !uncovered.empty()) {
+            check();
+            const auto ancPlaylist = std::string(ancSecs.text(1));
+            const auto hdrIt = heldHeaders.find(ancPlaylist);
+            if (hdrIt == heldHeaders.end()) continue;
+            const auto ancHeaderRawView = ancSecs.bytes(3);
+            const Bytes ancHeaderRaw(ancHeaderRawView.begin(), ancHeaderRawView.end());
+            const auto ancHeader = decodeRecord(ancHeaderRaw);
+            if (textMember(ancHeader, "kind") != textMember(hdrIt->second, "kind")) continue;
+            if (const auto retIt = heldRetiredState.find(ancPlaylist);
+                retIt != heldRetiredState.end() && retIt->second.first && !retIt->second.second
+                && textMember(hdrIt->second, "revision") == textMember(ancHeader, "revision"))
+                continue;
+            std::vector<HistoricalSectionRow> ancRows;
+            ancRows.push_back({Section, 0, ancHeaderRaw});
+            std::set<std::string> ancIds;
+            Query rows(db, R"(SELECT seq,kind,body FROM saved_ancestor_row
+                WHERE section_id=?1 ORDER BY seq)", ancSecs.integer(0));
+            while (rows.next()) {
+                check();
+                const auto rk = static_cast<RecordKind>(rows.integer(1));
+                const auto raw = rows.bytes(2);
+                const Bytes bodyBytes(raw.begin(), raw.end());
+                collectSectionRowIds(rk, decodeRecord(bodyBytes), ancIds);
+                ancRows.push_back({rk, rows.integer(0) + 1, bodyBytes});
+            }
+            bool covers = false;
+            for (const auto &id : ancIds) {
+                if (uncovered.contains(id)) {
+                    covers = true;
+                    break;
+                }
+            }
+            if (!covers) continue;
+            try {
+                validateHistoricalSection(Carrier::Mlb, ancPlaylist, ancRows, check,
+                    CoreErrorCode::RecoveryRequired, heldTargetCheck);
+            } catch (const Failure &failure) {
+                if (failure.error.code == CoreErrorCode::Cancelled) throw;
+                continue;
+            }
+            const auto segDigestHex = std::string(ancSecs.text(4));
+            const auto sectionDigestHex = historicalSectionDigest(segDigestHex, ancPlaylist, ancRows);
+            for (const auto &row : ancRows) {
+                auto payload = object();
+                setMember(payload, "digest", stringValue(sectionDigestHex));
+                setMember(payload, "carrier", stringValue("mlb"));
+                setMember(payload, "record", stringValue(recordName(row.kind)));
+                setMember(payload, "sequence", signedNumber(row.seq));
+                setMember(payload, "body", decodeRecord(row.body));
+                auto ext = object();
+                setMember(ext, "kind", stringValue(checkpointHistoricalSectionKind));
+                setMember(ext, "class", stringValue("private"));
+                Value::Array about;
+                about.push_back(stringValue(ancPlaylist));
+                setMember(ext, "about", Value{std::move(about)});
+                setMember(ext, "value", std::move(payload));
+                const auto rawExt = encodeNamed(Ext, ext);
+                write(db, "INSERT OR IGNORE INTO rollover_historical_ext VALUES(?1,?2)",
+                    checkpointHistoricalSectionKind, ByteView(rawExt));
+            }
+            for (const auto &id : ancIds) {
+                write(db, "INSERT OR IGNORE INTO rollover_historical_target VALUES(?1)", id);
+                uncovered.erase(id);
+            }
+        }
+    }
+
+    if (!uncovered.empty()) {
+        db.exec("DELETE FROM rollover_historical_ext; DELETE FROM rollover_historical_target;");
+        tx.commit();
+        return false;
+    }
+    tx.commit();
+    return true;
 }
 
 void CheckpointInventory::placeListenWitnesses(const std::function<bool()> &cancelled)
@@ -1239,7 +1831,8 @@ void CheckpointInventory::placeListenWitnesses(const std::function<bool()> &canc
         FROM listen_place link
         LEFT JOIN fact cur ON cur.side=0 AND cur.kind=?1 AND cur.key=link.id
         LEFT JOIN fact old ON old.side=1 AND old.kind=?1 AND old.key=link.id
-        LEFT JOIN place p ON p.id=link.place ORDER BY link.id)", rank(Listen));
+        LEFT JOIN (SELECT id FROM held_place UNION SELECT id FROM prev_place) p ON p.id=link.place
+        ORDER BY link.id)", rank(Listen));
     while (rows.next()) {
         cancel(cancelled);
         const auto id = rows.text(0);
@@ -1300,10 +1893,16 @@ bool CheckpointInventory::compareAdvance(const std::function<bool()> &cancelled)
 
     // Section coordinates differ between the snapshot and the wire observer.
     // Compare each stream in its original order, using the canonical records.
-    Query sections(db, "SELECT id FROM section WHERE side=0 AND kind=18 ORDER BY id");
+    Query sections(db, "SELECT id,raw FROM section WHERE side=0 AND kind=18 ORDER BY id");
     while (sections.next()) {
         cancel(cancelled);
-        const auto id = sections.text(0);
+        const auto id = std::string(sections.text(0));
+        if (const auto prevKindIt = previousSectionKinds.find(id); prevKindIt != previousSectionKinds.end()) {
+            const auto wrapped = decodeRecord(sections.bytes(1));
+            const auto *secBody = member(wrapped, "section");
+            if (!secBody || textMember(*secBody, "kind") != prevKindIt->second)
+                fail(CoreErrorCode::RecoveryRequired, "Checkpoint chain changes playlist document kind");
+        }
         constexpr auto sql = "SELECT raw FROM section WHERE side=?1 AND id=?2 ORDER BY kind,seq,pos";
         Query current(db, sql, Held, id), previous(db, sql, Previous, id);
         bool differs = false;
@@ -1416,6 +2015,9 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
             }
         };
         if (side == Held) {
+            db.exec(R"(INSERT OR IGNORE INTO emit_archive_ext
+                SELECT r.ext,r.raw FROM rollover_historical_ext r
+                WHERE NOT EXISTS(SELECT 1 FROM fact cur WHERE cur.side=0 AND cur.kind=17 AND cur.raw=r.raw))");
             Query states(db, "SELECT playlist,retired,count,snapshot FROM archive_state WHERE side=0 ORDER BY playlist");
             while (states.next()) {
                 cancel(cancelled);
@@ -1502,6 +2104,8 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
             std::map<std::string, Bytes> prevWireExtById;
             std::map<std::string, Bytes> prevPassageExtById;
             std::map<std::string, std::vector<Bytes>> prevInertExtById;
+            std::map<std::string, std::pair<Carrier, Bytes>> prevPassageScopes;
+            std::map<std::pair<std::string, RowId>, Bytes> prevPassageRecords;
             struct PrevInertRowKey {
                 std::string playlist;
                 Carrier carrier = Carrier::Mlb;
@@ -1520,6 +2124,8 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
                 bool hasHeader = false;
                 Carrier carrier = Carrier::Mlb;
                 bool retired = false;
+                Bytes headerBytes;
+                std::optional<std::string> segment;
                 Value header;
                 std::map<RowId, PrevProposalRow> rowsBySeq;
             };
@@ -1557,23 +2163,49 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
                     if (extKind == "org.muzaiten.recovery-portable-passage/1") {
                         const auto &about = items(member(*body, "about"));
                         const auto *payload = member(*body, "value");
+                        const auto *scopeVal = payload ? member(*payload, "scope") : nullptr;
                         const auto *extBody = payload ? member(*payload, "body") : nullptr;
                         if (about.size() != 1 || asText(about[0]) != manifest.lineage.coreOrigin)
                             fail(CoreErrorCode::RecoveryRequired, "Recovery passage has another checkpoint origin");
-                        if (!payload || !extBody)
+                        if (!payload || !get<Value::Map>(payload) || !scopeVal || !extBody)
                             fail(CoreErrorCode::RecoveryRequired, "Invalid recovery passage in checkpoint");
+                        const auto dig = std::string(textMember(*payload, "digest"));
+                        if (!validLowerHexDigest(dig))
+                            fail(CoreErrorCode::RecoveryRequired, "Invalid recovery source digest");
                         const auto seq = integerField(*payload, "sequence");
-                        if (seq < 1)
-                            fail(CoreErrorCode::RecoveryRequired, "Invalid scoped recovery passage");
                         const auto format = parseCarrier(textMember(*payload, "carrier"));
+                        validateRecoveryPassageFields(format, seq, *scopeVal, *extBody,
+                            CoreErrorCode::RecoveryRequired);
+                        const auto scopeBytes = encodeRecord(*scopeVal);
+                        const auto [scopeIt, scopeInserted] = prevPassageScopes.try_emplace(
+                            dig, std::pair{format, scopeBytes});
+                        if (!scopeInserted && (scopeIt->second.first != format || scopeIt->second.second != scopeBytes))
+                            fail(CoreErrorCode::RecoveryRequired, "Recovery passage disagrees about its source scope");
+                        const auto extRaw = encodeRecord(*extBody);
+                        const auto [recIt, recInserted] = prevPassageRecords.try_emplace({dig, seq}, extRaw);
+                        if (!recInserted && recIt->second != extRaw)
+                            fail(CoreErrorCode::RecoveryRequired, "Recovery passage disagrees about its source record");
                         for (const auto &target : items(member(*extBody, "about"))) {
                             const auto targetId = asText(target);
                             if (oneOf(prefix(targetId), "occurrence|version|revision|proposal|episode"))
                                 prevReferencedTargets.emplace(targetId);
                         }
-                        if (const auto extId = textMember(*extBody, "id"); !extId.empty())
-                            prevPassageExtById.try_emplace(std::string(extId), encodeRecord(*extBody));
-                        prevPassages.emplace_back(format, decodeRecord(encodeRecord(*extBody)));
+                        if (const auto extId = textMember(*extBody, "id"); !extId.empty()) {
+                            const auto key = std::string(extId);
+                            auto [passIt, passInserted] = prevPassageExtById.try_emplace(key, extRaw);
+                            if (!passInserted && passIt->second != extRaw) {
+                                try {
+                                    auto earlier = decodeRecord(passIt->second);
+                                    auto incoming = decodeRecord(extRaw);
+                                    joinImmutableRecord(Ext, earlier, incoming);
+                                    passIt->second = encodeRecord(earlier);
+                                } catch (const CodecError &error) {
+                                    fail(CoreErrorCode::RecoveryRequired,
+                                        std::string("Contradictory recovery passage extension: ") + error.what());
+                                }
+                            }
+                        }
+                        prevPassages.emplace_back(format, decodeRecord(extRaw));
                         continue;
                     }
                     if (extKind == checkpointInertExtensionKind) {
@@ -1611,14 +2243,15 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
                     if (extKind == "org.muzaiten.recovery-portable-order-proposal/1") {
                         const auto &about = items(member(*body, "about"));
                         const auto *payload = member(*body, "value");
-                        if (about.size() != 1 || !payload)
+                        if (about.size() != 1 || !payload || !get<Value::Map>(payload))
                             fail(CoreErrorCode::RecoveryRequired, "Invalid recovery proposal in checkpoint");
                         const auto playlist = std::string(asText(about[0]));
+                        checkCheckpointIdentity(playlist, "playlist", CoreErrorCode::RecoveryRequired);
                         const auto dig = std::string(textMember(*payload, "digest"));
                         const auto seq = integerField(*payload, "sequence");
                         const auto recName = textMember(*payload, "record");
                         const auto *recBody = member(*payload, "body");
-                        if (dig.size() != 64 || !recBody)
+                        if (!validLowerHexDigest(dig) || !recBody || !get<Value::Map>(recBody))
                             fail(CoreErrorCode::RecoveryRequired, "Invalid recovery proposal in checkpoint");
                         auto &unit = prevProposals[{playlist, dig}];
                         if (seq == -1) {
@@ -1626,13 +2259,44 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
                             const auto format = parseCarrier(textMember(*payload, "carrier"));
                             if (recName != "header" || !retFlag || format == Carrier::Mhm)
                                 fail(CoreErrorCode::RecoveryRequired, "Invalid recovery proposal header in checkpoint");
-                            unit.hasHeader = true;
-                            unit.carrier = format;
-                            unit.retired = *retFlag;
-                            unit.header = decodeRecord(encodeRecord(*recBody));
+                            std::optional<std::string> segOpt;
+                            if (const auto *segVal = member(*payload, "segment")) {
+                                const auto segText = asText(*segVal);
+                                if (!validLowerHexDigest(segText))
+                                    fail(CoreErrorCode::RecoveryRequired, "Invalid recovery proposal segment digest");
+                                segOpt = std::string(segText);
+                            }
+                            const auto rawHeader = encodeRecord(*recBody);
+                            if (unit.hasHeader) {
+                                if (unit.carrier != format || unit.retired != *retFlag
+                                    || unit.headerBytes != rawHeader)
+                                    fail(CoreErrorCode::RecoveryRequired, "Contradictory recovery proposal header");
+                                if (unit.segment != segOpt)
+                                    fail(CoreErrorCode::RecoveryRequired, "Contradictory recovery proposal segment");
+                            } else {
+                                unit.hasHeader = true;
+                                unit.carrier = format;
+                                unit.retired = *retFlag;
+                                unit.headerBytes = rawHeader;
+                                unit.segment = std::move(segOpt);
+                                unit.header = decodeRecord(rawHeader);
+                            }
+                        } else if (seq >= 0) {
+                            RecordKind recKind = Ext;
+                            try {
+                                recKind = recordKind(recName);
+                            } catch (const CodecError &) {
+                                fail(CoreErrorCode::RecoveryRequired, "Invalid recovery proposal row");
+                            }
+                            if (recKind <= Section || recKind >= Trailer)
+                                fail(CoreErrorCode::RecoveryRequired, "Invalid recovery proposal row");
+                            const auto rawRow = encodeRecord(*recBody);
+                            const auto [rowIt, rowInserted] = unit.rowsBySeq.try_emplace(
+                                seq, PrevProposalRow{recKind, seq, rawRow});
+                            if (!rowInserted && (rowIt->second.kind != recKind || rowIt->second.rawBody != rawRow))
+                                fail(CoreErrorCode::RecoveryRequired, "Contradictory recovery proposal row");
                         } else {
-                            const auto recKind = recordKind(recName);
-                            unit.rowsBySeq.try_emplace(seq, PrevProposalRow{recKind, seq, encodeRecord(*recBody)});
+                            fail(CoreErrorCode::RecoveryRequired, "Invalid recovery proposal row");
                         }
                         continue;
                     }
@@ -2002,7 +2666,22 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
                 for (const auto &id : hist.definedIds) prevCoveredTargets.insert(id);
             }
             std::set<std::string> prevNeededSectionTargets;
-            std::set<std::pair<Carrier, std::string>> prevVisitedExt;
+            std::set<std::pair<Carrier, std::string>> prevVisitedWireExt;
+            std::set<std::pair<Carrier, std::string>> prevVisitedPassageExt;
+            std::set<std::pair<Carrier, std::string>> prevVisitedInertExt;
+            for (const auto &[extId, passRaw] : prevPassageExtById) {
+                if (const auto wireIt = prevWireExtById.find(extId);
+                    wireIt != prevWireExtById.end() && wireIt->second != passRaw) {
+                    try {
+                        auto earlier = decodeRecord(wireIt->second);
+                        auto incoming = decodeRecord(passRaw);
+                        joinImmutableRecord(Ext, earlier, incoming);
+                    } catch (const CodecError &error) {
+                        fail(CoreErrorCode::RecoveryRequired,
+                            std::string("Contradictory recovery passage extension: ") + error.what());
+                    }
+                }
+            }
             std::function<void(Carrier, const Value &)> checkPrevExt = [&](Carrier format, const Value &extBody) {
                 for (const auto &targetVal : items(member(extBody, "about"))) {
                     checkCancel();
@@ -2014,25 +2693,30 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
                         continue;
                     }
                     if (kind == "ext") {
+                        bool found = false;
                         if (const auto wireIt = prevWireExtById.find(target); wireIt != prevWireExtById.end()) {
-                            if (!prevVisitedExt.emplace(format, target).second) continue;
-                            checkPrevExt(format, decodeRecord(wireIt->second));
-                            continue;
+                            found = true;
+                            if (prevVisitedWireExt.emplace(format, target).second)
+                                checkPrevExt(format, decodeRecord(wireIt->second));
                         }
                         if (const auto passIt = prevPassageExtById.find(target); passIt != prevPassageExtById.end()) {
-                            if (!prevVisitedExt.emplace(format, target).second) continue;
-                            checkPrevExt(format, decodeRecord(passIt->second));
-                            continue;
+                            found = true;
+                            if (prevVisitedPassageExt.emplace(format, target).second)
+                                checkPrevExt(format, decodeRecord(passIt->second));
                         }
                         if (const auto inertIt = prevInertExtById.find(target);
                             inertIt != prevInertExtById.end() && !inertIt->second.empty()) {
-                            if (!prevVisitedExt.emplace(format, target).second) continue;
-                            for (const auto &rawBody : inertIt->second)
-                                checkPrevExt(format, decodeRecord(rawBody));
-                            continue;
+                            found = true;
+                            if (prevVisitedInertExt.emplace(format, target).second) {
+                                for (const auto &rawBody : inertIt->second)
+                                    checkPrevExt(format, decodeRecord(rawBody));
+                            }
                         }
-                        fail(CoreErrorCode::RecoveryRequired,
-                            "Cannot compact checkpoint losslessly. An extension targets an extension absent from the checkpoint");
+                        if (!found) {
+                            fail(CoreErrorCode::RecoveryRequired,
+                                "Cannot compact checkpoint losslessly. An extension targets an extension absent from the checkpoint");
+                        }
+                        continue;
                     }
                     if (!prevHoldsTarget(target))
                         fail(CoreErrorCode::RecoveryRequired,
@@ -2041,7 +2725,7 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
             };
             for (const auto &[format, extBody] : prevPassages) {
                 if (const auto extId = textMember(extBody, "id"); !extId.empty())
-                    prevVisitedExt.emplace(format, std::string(extId));
+                    prevVisitedPassageExt.emplace(format, std::string(extId));
                 checkPrevExt(format, extBody);
             }
             std::set<std::string> prevUncovered;

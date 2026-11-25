@@ -2336,6 +2336,16 @@ PortableOrderOutcome admitPortableOrder(const Database &db, const Database &stag
     const auto row = holdIdentity(db, id);
 
     if (ownRestore) {
+        if (carrier == Carrier::Mlb) {
+            Query stagedSections(stage, "SELECT body FROM incoming WHERE kind=?1 AND owner=?2 ORDER BY position",
+                RowId(Section), id);
+            while (stagedSections.next()) {
+                checkStop();
+                const auto secHeader = decodeRecord(stagedSections.bytes(0));
+                if (textMember(secHeader, "kind") != kind)
+                    fail(CoreErrorCode::WrongOwner, "Portable order has another document kind");
+            }
+        }
         write(db, R"(INSERT INTO playlist VALUES(?1,?2,?3,?4,?5,?6)
             ON CONFLICT(playlist_rid) DO UPDATE SET retired=excluded.retired,current_revision=excluded.current_revision,
                 updated_at=excluded.updated_at,header=excluded.header)", row, kind, RowId(retired), revisionName, time, ByteView(bytes));
