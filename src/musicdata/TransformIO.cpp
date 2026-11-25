@@ -13,6 +13,16 @@ void checkCancellation(const std::function<bool()> &cancelled)
     requireRule(!cancelled || !cancelled(), "CANCELLED");
 }
 
+std::function<bool()> composeCancellation(const std::function<bool()> &first,
+    const std::function<bool()> &second)
+{
+    if (!first)
+        return second;
+    if (!second)
+        return first;
+    return [first, second] { return first() || second(); };
+}
+
 void checkOutputIo(bool ok)
 {
     if (ok) return;
@@ -20,6 +30,14 @@ void checkOutputIo(bool ok)
     throw CodecError(code == ENOSPC || code == EDQUOT || code == EFBIG ? "RESOURCE-REFUSED" : "TRANSFORM-IO");
 }
 
+}
+
+TransformContext::TransformContext(const TransformOptions &settings)
+    : options(settings), memory(settings.limits.retainedBytes)
+{
+    auto combined = composeCancellation(options.cancelled, options.reader.cancelled);
+    options.cancelled = combined;
+    options.reader.cancelled = std::move(combined);
 }
 
 void TransformContext::checkpoint() const

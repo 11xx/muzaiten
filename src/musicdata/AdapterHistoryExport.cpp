@@ -19,7 +19,8 @@ class HistoryExport {
 public:
     HistoryExport(AdapterDatabase &db, TransformContext &owner)
         : records(&owner.memory), context(owner), nodes(&owner.memory), pending(&owner.memory),
-          linkGroups(&owner.memory), audioSources(&owner.memory), byId(db, "SELECT raw FROM holdings WHERE key=?1"),
+          linkGroups(&owner.memory), audioSources(&owner.memory),
+          byId(db, "SELECT h.raw FROM holdings h JOIN identities i ON i.id=h.key WHERE h.key=?1 AND i.kind=?2"),
           byAnchor(db, "SELECT h.key,h.raw FROM holding_index i JOIN holdings h USING(key) "
                        "WHERE i.anchor=?1 AND i.role=?2"),
           trackOwner(db, "SELECT owner FROM identities WHERE id=?1 AND kind='track'"),
@@ -42,7 +43,7 @@ private:
 
     void promote(std::string_view id, Tier tier);
     void promoteNode(std::string_view name, Node &node, Tier tier);
-    void add(std::string_view id, ByteView raw, Tier tier);
+    void add(std::string_view id, ByteView raw, Tier tier, std::string_view expectedKind = {});
     void audio(std::string_view id);
     void indexTracks(const Value &release, std::size_t record);
     void useTrackWitness(std::string_view track, std::string_view owner);
@@ -95,13 +96,16 @@ void HistoryExport::promoteNode(std::string_view name, Node &node, Tier tier)
 
 void HistoryExport::promote(std::string_view id, Tier tier)
 {
-    if (id.empty() || !historyRecordKind(prefix(id)))
+    const auto expected = prefix(id);
+    if (id.empty() || !historyRecordKind(expected))
         return;
     if (const auto it = nodes.find(id); it != nodes.end()) {
-        promoteNode(it->first, it->second, tier);
+        if (it->second.record != missing && (it->second.inlineTrack
+            ? expected == "track" : recordName(records[it->second.record].kind) == expected))
+            promoteNode(it->first, it->second, tier);
         return;
     }
-    if (prefix(id) == "track") {
+    if (expected == "track") {
         trackOwner.bind(1, id);
         const auto owner = trackOwner.next() ? Name(trackOwner.text(0), &context.memory) : Name(&context.memory);
         trackOwner.reset();
@@ -109,23 +113,27 @@ void HistoryExport::promote(std::string_view id, Tier tier)
         if (!nodes.contains(id))
             useTrackWitness(id, owner);
         if (const auto it = nodes.find(id); it != nodes.end()) {
-            promoteNode(it->first, it->second, tier);
+            if (it->second.record != missing && it->second.inlineTrack)
+                promoteNode(it->first, it->second, tier);
             return;
         }
     } else {
         byId.bind(1, id);
+        byId.bind(2, expected);
         if (byId.next())
-            add(id, byId.bytes(0), tier);
+            add(id, byId.bytes(0), tier, expected);
         byId.reset();
     }
     nodes.try_emplace(Name(id, &context.memory));
 }
 
-void HistoryExport::add(std::string_view id, ByteView raw, Tier tier)
+void HistoryExport::add(std::string_view id, ByteView raw, Tier tier, std::string_view expectedKind)
 {
     const auto it = nodes.try_emplace(Name(id, &context.memory)).first;
     if (it->second.record == missing) {
         const auto [kind, body] = decodeNamed(raw, context);
+        if (!expectedKind.empty())
+            requireRule(recordName(kind) == expectedKind, "ADAPTER-STATE");
         it->second.record = records.size();
         records.emplace_back(kind, raw, &context.memory);
         if (kind == Release)

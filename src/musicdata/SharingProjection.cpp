@@ -45,6 +45,7 @@ void admitRecords(TransformRecords &records, Value &header, Carrier carrier, Sha
 {
     const auto *selection = member(member(header, "selection"), "histories");
     const auto profile = context.options.reader.structure.profile;
+    bool hasSources = carrier == Carrier::Mzt && get<Value::Array>(member(header, "sources")) != nullptr;
     std::erase_if(records, [&](TransformRecord &record) {
         context.checkpoint();
         auto [kind, body] = decodeNamed(record.bytes, context);
@@ -59,6 +60,8 @@ void admitRecords(TransformRecords &records, Value &header, Carrier carrier, Sha
             requireRule(kind != Section && kind != Occurrence, "PRIV-SHARING-ORDER");
             return omit();
         }
+        if (kind == Section)
+            hasSources = get<Value::Array>(member(body, "sources")) != nullptr;
         if (derived.contains(textMember(body, "recording"))) {
             if (kind == Occurrence || (kind == Listen && (carrier == Carrier::Mlb
                     || containsName(selection, textMember(body, "history")))))
@@ -79,7 +82,7 @@ void admitRecords(TransformRecords &records, Value &header, Carrier carrier, Sha
             return omit();
         }
 
-        if (kind == Occurrence && !get<Value::Array>(member(header, "sources"))) {
+        if (kind == Occurrence && !hasSources) {
             if (auto *source = editMember(body, "source"); get<Value::Map>(source))
                 eraseMember(*source, "source");
         }

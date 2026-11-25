@@ -356,11 +356,43 @@ def concrete_subject(store, _):
     assert result["subject"] == RECORDING and result["supersedes"] == [] and "cites" not in result
 
 
+def held_occurrence_subject(store, _):
+    """Held MZT occurrences live in places and keep their concrete subject key on initial writes."""
+    o1, o2, o3, o4 = (identity("occurrence", n) for n in (1, 2, 3, 4))
+    absorbed = put_document(
+        store.fixture, store.directory, "occ-base.mzt", "mzt",
+        mzt(), row("recording"),
+        link(1, o1, o2, "same-as", state="accepted"),
+        link(2, o2, o3, "same-as", state="accepted"),
+        link(3, o2, o4, "same-as", state="accepted"),
+        occurrence(2),
+    )
+    store.absorb(absorbed)
+    # Held o2 must not fall back to unheld canonical o1.
+    written, = invoke(store, DEFAULT | {"subject": o2, "kind": "test.place/1",
+                                        "value": "on-held", "edit": identity("edit", 1)})["minted"]
+    assert written["subject"] == o2 and written["supersedes"] == []
+    # Unheld o3 for a fresh kind falls back to canonical o1.
+    fallback, = invoke(store, DEFAULT | {"subject": o3, "kind": "test.place-fallback/1",
+                                         "value": "on-unheld", "edit": identity("edit", 2)})["minted"]
+    assert fallback["subject"] == o1 and fallback["supersedes"] == []
+    # Proposal-only o4 is not in places and falls back to canonical o1.
+    proposal = put_document(
+        store.fixture, store.directory, "occ-proposal.mzt", "mzt",
+        mzt(), row("recording"),
+        occurrence(4),
+    )
+    assert run(store.cli, "import", store.state, proposal) == b'{"outcome":"proposal"}\n'
+    prop_write, = invoke(store, DEFAULT | {"subject": o4, "kind": "test.place-proposal/1",
+                                           "value": "on-proposal", "edit": identity("edit", 3)})["minted"]
+    assert prop_write["subject"] == o1 and prop_write["supersedes"] == []
+
+
 if __name__ == "__main__":
     cli, codec, control = sys.argv[1:]
     fixture = Fixture(codec)
     with TemporaryDirectory(prefix="mdm-adapter-write-") as path:
         root = Path(path)
         for exercise in (fanout, exact_values, refusals, processes, listen_scope, concrete_subject,
-                         held_subject_kind, projected_subject_kind):
+                         held_subject_kind, projected_subject_kind, held_occurrence_subject):
             exercise(Store(cli, fixture, root / exercise.__name__), control)

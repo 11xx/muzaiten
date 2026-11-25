@@ -474,6 +474,8 @@ ImportOutcome importAdapterDocument(const std::filesystem::path &state, const st
                     }
                 }
                 selectedHeader = encodeNamed(Header, held);
+            } else if (!proposal) {
+                passage = Passage::Keep;
             }
         } else {
             selectedHeader = encodeNamed(Header, header);
@@ -504,7 +506,7 @@ ImportOutcome importAdapterDocument(const std::filesystem::path &state, const st
 
     if (!proposal) {
         const bool mzt = read.carrier == Carrier::Mzt;
-        absorption.absorbRecords(mzt, mzt && (!selected || sameRevision), passage);
+        absorption.absorbRecords(mzt, mzt, passage);
         if (mzt && !selectedHeader.empty()) {
             AdapterQuery save(db, "INSERT INTO playlists VALUES(?1,?2,?3) "
                 "ON CONFLICT(id) DO UPDATE SET document=excluded.document,header=excluded.header");

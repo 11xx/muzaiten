@@ -126,6 +126,7 @@ public:
     explicit SharingRules(const Value &header, Carrier carrier);
     void check(RecordKind kind, const Value &body, ValueProfile profile) const;
     [[nodiscard]] bool enabled() const { return sharing; }
+    [[nodiscard]] SharePolicy sharePolicy() const { return policy; }
 
 private:
     void admit(std::string_view category) const;

@@ -84,6 +84,7 @@ std::optional<int> runTransformCommand(int argc, char **argv)
             const auto value = next();
             if (!oneOf(value, {"public", "personal", "unclassified"}))
                 throw std::invalid_argument("Expected public, personal or unclassified");
+            sharing.includePublic |= value == "public";
             sharing.includePersonal |= value == "personal";
             sharing.includeUnclassified |= value == "unclassified";
         } else if (arg == "--serialized-bytes")

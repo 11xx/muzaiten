@@ -490,7 +490,7 @@ void checkRecordShape(RecordKind kind, const Value &body, Carrier carrier, Value
     if (kind == RecordKind::Section)
         require(oneOf(textMember(body, "kind"), "playlist|queue"), "MLB-SECTION");
     if (kind == RecordKind::Evidence
-        && oneOf(textMember(body, "kind"), "catalogue-image/1|private-image/1|catalogue-metadata/1")) {
+        && oneOf(textMember(body, "kind"), "catalogue-image/1|catalogue-metadata/1")) {
         if (const auto *ref = member(*member(body, "attribution"), "ref");
             ref && std::holds_alternative<std::string>(ref->data))
             require(!identity(*ref, "listing"), "ID-KIND");

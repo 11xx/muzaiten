@@ -569,6 +569,127 @@ def extension_identity_exports(cli, codec, root):
             actual = body("ext", records(run(cli, "dump", output)))
             assert sorted(actual, key=lambda note: note["value"]) == notes
 
+    # Identified ext records whose TypeID prefix is evidence_, link_, or history_
+    # must not be promoted by cites or history selection.
+    prefix_state = root / "extension-prefix-state"
+    run(cli, "init", prefix_state)
+    ev_ext, link_ext, hist_ext = identity("evidence", 50), identity("link", 50), identity("history", 50)
+    real_ev, real_hist = identity("evidence", 1), identity("history", 1)
+    unselected = identity("recording", 50)
+    other_listener = identity("listener", 2)
+    ext_holder = put_document(
+        fixture, root, "ext-prefix-holder", "mhm",
+        archive_header("mhm", 10, listeners=[other_listener], histories=[]),
+        recording(unselected, "Unselected"),
+        row("annotation", 10, listener=other_listener, subject=unselected, kind="comment/1",
+            value="anchor", state="set", supersedes=[], origin=identity("origin"), at=0),
+        {"ext": {"id": ev_ext, "kind": "example.ext-a/1", "about": [unselected], "value": 1}},
+        {"ext": {"id": link_ext, "kind": "example.ext-b/1", "about": [unselected], "value": 2}},
+        {"ext": {"id": hist_ext, "kind": "example.ext-c/1", "about": [unselected], "value": 3}},
+    )
+    citing_header = archive_header("mhm", 11, listeners=[L1], histories=[real_hist])
+    citing_header["header"]["coverage"]["causal_history"] = "partial"
+    citing = put_document(
+        fixture, root, "ext-prefix-citing", "mhm",
+        citing_header,
+        recording(R1, "Selected"),
+        row("history", 1, listener=L1, kind="native"),
+        row("evidence", 1, subject=R1, kind="claim/1", value={"member": "title", "value": "Alt"},
+            attribution={}, method="test", at=0),
+        link(1, R1, "isrc:GBAAA1234567", "identified-by", cites=[ev_ext]),
+        row("annotation", 1, listener=L1, subject=R1, kind="rating/1", value=60, state="set",
+            supersedes=[], cites=[real_ev, ev_ext, link_ext], origin=identity("origin"), at=0),
+    )
+    run(cli, "import", prefix_state, ext_holder)
+    run(cli, "import", prefix_state, citing)
+    sel = root / "ext-prefix-selection.json"
+    sel.write_text(json.dumps({"listeners": [L1], "histories": [real_hist, hist_ext]}))
+    for profile in ("private", "sharing"):
+        out = root / f"ext-prefix-{profile}.mhm"
+        run(cli, "export-history", prefix_state, sel, profile, out, *([policy] if profile == "sharing" else []))
+        run(cli, out)
+        exported = records(run(cli, "dump", out))
+        assert not body("ext", exported)
+        assert [e["id"] for e in body("evidence", exported)] == [real_ev]
+        assert [h["id"] for h in body("history", exported)] == [real_hist]
+
+
+def same_order_different_revision_places(cli, codec, root):
+    fixture = Fixture(codec)
+    state = root / "same-order-rev-state"
+    run(cli, "init", state)
+
+    # Sharing-then-private round-trip of content-digest MZTs fills withheld
+    # occurrence fields even when the two documents carry different digests.
+    file_rec = row("file", locator="file:///synthetic/track.flac")
+    occ_priv = occurrence(1, bound_to=identity("file"), text="Concrete note",
+                          source={"source": 0, "raw": "from-private"})
+    rec_row = recording(R1, "Song")
+    digest_bytes = sha256(fixture.record(rec_row) + fixture.record(file_rec) + fixture.record(occ_priv)).hexdigest()
+    private_mzt = put_document(
+        fixture, root, "digest-private.mzt", "mzt",
+        mzt(revision={"$bytes": digest_bytes}, sources=[{"locator": "priv-src"}]),
+        rec_row, file_rec, occ_priv,
+    )
+    sharing_mzt = root / "digest-sharing.mzt"
+    run(cli, "project", private_mzt, sharing_mzt)
+    assert records(run(cli, "dump", sharing_mzt))[0]["header"]["revision"] != {"$bytes": digest_bytes}
+    assert run(cli, "import", state, sharing_mzt) == b""
+    assert run(cli, "import", state, private_mzt) == b""
+    out = root / "digest-roundtrip.mzt"
+    run(cli, "export", state, P1, "private", out)
+    run(cli, out)
+    exported = records(run(cli, "dump", out))
+    saved_occ, = body("occurrence", exported)
+    assert saved_occ["bound_to"] == identity("file")
+    assert saved_occ["text"] == "Concrete note"
+    assert not isinstance(saved_occ.get("source"), dict) or "source" not in saved_occ["source"]
+    assert [f["id"] for f in body("file", exported)] == [identity("file")]
+
+    # Same-order different-revision MZT records claim/1 for concrete disagreements
+    # without overwriting held places or adopting foreign source indices.
+    state2 = root / "same-order-claim-state"
+    run(cli, "init", state2)
+    first = put_document(
+        fixture, root, "rev-first.mzt", "mzt",
+        mzt(revision=identity("revision", 1)),
+        rec_row, occurrence(1, text="First note"),
+    )
+    second = put_document(
+        fixture, root, "rev-second.mzt", "mzt",
+        mzt(revision=identity("revision", 2), origin=identity("origin", 2),
+            sources=[{"locator": "second-src"}]),
+        rec_row,
+        {"occurrence": {"id": O1, "recording": R1, "status": "resolved",
+                        "display": {"title": "Second display"}, "text": "Second note",
+                        "source": {"source": 0, "raw": "second"}}},
+    )
+    assert run(cli, "import", state2, first) == b""
+    assert run(cli, "import", state2, second) == b""
+    out2 = root / "rev-claims.mzt"
+    run(cli, "export", state2, P1, "private", out2)
+    run(cli, out2)
+    exported2 = records(run(cli, "dump", out2))
+    saved2, = body("occurrence", exported2)
+    assert saved2["text"] == "First note"
+    assert saved2["display"] == {"title": "Track 1"}
+    assert "source" not in saved2
+    claims = {(c["subject"], c["value"]["member"]): c["value"]["value"]
+              for c in body("evidence", exported2) if c["kind"] == "claim/1"}
+    assert claims[(O1, "text")] == "Second note"
+    assert claims[(O1, "display")] == {"title": "Second display"}
+
+    # Different occurrence order remains a proposal and leaves held places untouched.
+    reordered = put_document(
+        fixture, root, "rev-proposal.mzt", "mzt",
+        mzt(revision=identity("revision", 1)),
+        rec_row, occurrence(2, text="Proposed"), occurrence(1, text="Proposed"),
+    )
+    assert run(cli, "import", state2, reordered) == b'{"outcome":"proposal"}\n'
+    out3 = root / "rev-after-proposal.mzt"
+    run(cli, "export", state2, P1, "private", out3)
+    assert body("occurrence", records(run(cli, "dump", out3))) == [saved2]
+
 
 def main():
     cli, codec, control, contract = map(Path, sys.argv[1:])
@@ -579,6 +700,7 @@ def main():
         cross_playlist_private_origin(cli, codec, root)
         selected_history(cli, codec, root)
         extension_identity_exports(cli, codec, root)
+        same_order_different_revision_places(cli, codec, root)
         nested_history_witnesses(cli, codec, root)
         history_claim_attribution(cli, codec, control, root)
         same_descriptor(cli, codec, root)

@@ -196,6 +196,103 @@ def bundle_dependencies(files):
     assert json.loads(failure.stderr)["recovery_point"] is None
     assert not out.exists()
 
+    # Null ancestor entity fields populate from deltas without minting claims,
+    # while concrete disagreements still emit claim/1 observations.
+    artist = identity("artist")
+    null_root_hdr = archive_header("mlb", 1, playlists=[playlist])
+    null_root = files.document("null-root.mlb", "mlb", [
+        null_root_hdr,
+        row("artist", name="Original Artist"),
+        row("recording", title=None, duration_ms=1000),
+        link(1, recording, artist, "credited-to"),
+        section, *places(recording, 1),
+    ])
+    null_delta_hdr = archive_header("mlb", 2)
+    null_delta_hdr["header"]["base"] = {
+        "generation": identity("generation", 1),
+        "sha256": {"$bytes": digest(files.fixture, null_root.read_bytes())},
+    }
+    null_delta = files.document("null-delta.mlb", "mlb", [
+        null_delta_hdr,
+        row("artist", name=None),
+        row("recording", title="Populated Title", duration_ms=2000),
+    ])
+    files.run("extract", null_delta, playlist, out, "--base", null_root)
+    merged = files.inspect(out)
+    assert files.bodies(merged, "recording") == [{"id": recording, "title": "Populated Title", "duration_ms": 1000}]
+    assert files.bodies(merged, "artist") == [{"id": artist, "name": "Original Artist"}]
+    claims = files.bodies(merged, "evidence")
+    assert len(claims) == 1 and claims[0]["kind"] == "claim/1"
+    assert claims[0]["value"] == {"member": "duration_ms", "value": 2000}
+    out.unlink()
+
+    # Sharing MLB sections carry personal-class fields that are unclassified on
+    # MZT headers; extraction redacts them and strips dangling source indices.
+    def sharing_mlb(name, included, sec_body, *section_records):
+        hdr = archive_header("mlb", 1, playlists=[playlist])
+        hdr["header"]["profile"] = "sharing"
+        hdr["header"]["projection"] = {"included": included}
+        hdr["header"]["coverage"] = {"current_state": "partial", "causal_history": "complete"}
+        return files.document(name, "mlb", [hdr, row("recording"), {"section": sec_body}, *section_records])
+
+    personal_sec = {
+        "playlist": playlist, "revision": identity("revision", 2), "kind": "playlist",
+        "sources": [{"locator": "s0"}], "partial": ["p0"], "losses": ["l0"],
+        "base_revision": identity("revision", 9),
+        "visibility": "unlisted", "collaborative": True, "voting": False, "history": "full",
+    }
+    former_personal = {"former": {"id": identity("occurrence", 2), "recording": recording, "status": "resolved",
+                                  "display": {}, "source": {"$withheld": "unclassified"}}}
+    ver_rec = row("version", observed=[0, 1], sources=[0])
+    rev_open = row("revision", 1, cause="first-source-version", order=[0, 1], version=0)
+    rev_remove = row("revision", 2, cause="remove", order=[[0, 1]], occurrence=1)
+    traces = [
+        {"trace": {"occurrence": 0, "episodes": [{"id": identity("episode", 1), "version": 0}]}},
+        {"trace": {"occurrence": 1, "episodes": [{"id": identity("episode", 2), "version": 0, "closed": 1}]}},
+    ]
+    base_rec = {"baseline": {"order": [0, 1]}}
+    sharing_personal = sharing_mlb("sharing-personal.mlb", ["personal"], personal_sec,
+                                   *places(recording, 1), former_personal, ver_rec, rev_open, rev_remove, *traces, base_rec)
+    files.run("extract", sharing_personal, playlist, out)
+    files.run(out)
+    extracted = files.inspect(out)
+    out_hdr = extracted[0]["header"]
+    assert out_hdr["profile"] == "sharing" and out_hdr["projection"] == {"included": ["personal"]}
+    for field in ("sources", "partial", "losses", "base_revision"):
+        assert out_hdr[field] == {"$withheld": "unclassified"}, (field, out_hdr)
+    assert out_hdr["visibility"] == "unlisted" and out_hdr["collaborative"] is True and out_hdr["voting"] is False
+    assert files.bodies(extracted, "former")[0]["source"] == {"$withheld": "unclassified"}
+    assert "sources" not in files.bodies(extracted, "version")[0]
+    out.unlink()
+
+    occ_with_source = row("occurrence", 1, recording=recording, status="resolved", display={},
+                          source={"source": 0, "note": "occ"})
+    former_both = {"former": {"id": identity("occurrence", 2), "recording": recording, "status": "resolved",
+                              "display": {}, "source": {"source": 0, "note": "kept"}}}
+    sharing_both = sharing_mlb("sharing-both.mlb", ["personal", "unclassified"], personal_sec,
+                               occ_with_source, former_both, ver_rec, rev_open, rev_remove, *traces, base_rec)
+    files.run("extract", sharing_both, playlist, out)
+    files.run(out)
+    extracted_both = files.inspect(out)
+    assert extracted_both[0]["header"]["sources"] == [{"locator": "s0"}]
+    assert files.bodies(extracted_both, "occurrence")[0]["source"] == {"source": 0, "note": "occ"}
+    assert files.bodies(extracted_both, "former")[0]["source"] == {"source": 0, "note": "kept"}
+    assert files.bodies(extracted_both, "version")[0]["sources"] == [0]
+    out.unlink()
+
+    content_sec = {
+        "playlist": playlist, "revision": {"$bytes": "00" * 32}, "kind": "playlist",
+        "sources": [{"locator": "s0"}],
+    }
+    content_occ = row("occurrence", 1, recording=recording, status="resolved", display={})
+    # Compute the real content digest for the MLB section.
+    content_sec["revision"] = {"$bytes": sha256(files.fixture.record(content_occ)).hexdigest()}
+    sharing_digest = sharing_mlb("sharing-digest.mlb", ["personal"], content_sec, content_occ)
+    files.run("extract", sharing_digest, playlist, out)
+    files.run(out)
+    assert files.inspect(out)[0]["header"]["sources"] == {"$withheld": "unclassified"}
+    out.unlink()
+
 
 def nested_projection(files):
     recording, artist, release = identity("recording"), identity("artist"), identity("release")
@@ -361,7 +458,14 @@ def check_sharing(files):
     out.unlink()
     alias_input = files.input("conformance/scenarios/sharing-private-derived/input-0.mzt")
     files.run("project", alias_input, out)
+    assert files.inspect(out)[0]["header"]["projection"] == {"included": []}
     assert [r["id"] for r in files.bodies(files.inspect(out), "recording")] == [recording]
+    out.unlink()
+    files.run("project", alias_input, out, "--include", "public")
+    assert files.inspect(out)[0]["header"]["projection"] == {"included": ["public"]}
+    out.unlink()
+    files.run("project", alias_input, out, "--include", "public", "--include", "personal")
+    assert files.inspect(out)[0]["header"]["projection"] == {"included": ["personal", "public"]}
     out.unlink()
     selected = files.inspect(alias_input)[:-1]
     files.bodies(selected, "occurrence")[0]["recording"] = identity("recording", 2)

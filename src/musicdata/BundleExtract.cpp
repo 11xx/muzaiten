@@ -114,7 +114,7 @@ void joinHoldings(TransformRecords &records, TransformContext &context)
                 if (field == "id" || marked(&value) || std::holds_alternative<std::monostate>(value.data))
                     continue;
                 const auto *held = member(old, field);
-                if (!held || marked(held))
+                if (!held || marked(held) || std::holds_alternative<std::monostate>(held->data))
                     setMember(old, field, std::move(value));
                 else if (valueDigest(*held) != valueDigest(value))
                     appendClaim(claims, knownClaims, id, field, value, context);
@@ -331,6 +331,35 @@ try {
             setMember(header, field, std::move(*value));
     }
     setMember(header, "format", stringValue("mzt"));
+    if (textMember(header, "profile") == "sharing") {
+        const SharingRules rules(header, Carrier::Mzt);
+        const auto before = valueDigest(header);
+        requireRule(redactSharing(Header, header, Carrier::Mzt,
+            context.options.reader.structure.profile, rules.sharePolicy()), "PRIV-SHARING-HEADER");
+        if (before != valueDigest(header))
+            context.report.playlistFieldsWithheld = true;
+        if (!get<Value::Array>(member(header, "sources"))) {
+            for (auto &record : document.shared) {
+                context.checkpoint();
+                if (record.kind == Occurrence || record.kind == Former) {
+                    auto [kind, body] = decodeNamed(record.bytes, context);
+                    if (auto *source = editMember(body, "source");
+                        get<Value::Map>(source) && member(*source, "source")) {
+                        eraseMember(*source, "source");
+                        record.replace(encodeNamed(kind, body));
+                        if (record.kind == Occurrence)
+                            context.report.playlistFieldsWithheld = true;
+                    }
+                } else if (record.kind == Version) {
+                    auto [kind, body] = decodeNamed(record.bytes, context);
+                    if (member(body, "sources")) {
+                        eraseMember(body, "sources");
+                        record.replace(encodeNamed(kind, body));
+                    }
+                }
+            }
+        }
+    }
     writeCheckedDocument(Carrier::Mzt, header, document.shared, destination, context, true);
     return context.result();
 } catch (const std::bad_alloc &) {
