@@ -12,13 +12,15 @@ class QObject;
 class QSocketNotifier;
 
 // Bridges SIGTERM and SIGINT onto a Qt event loop callback using an
-// async-signal-safe process-lifetime self-pipe. Delivery is scoped to the
-// guard generation that received the signal so delayed writes from a retired
-// guard do not wake its successor. A second signal for the active guard
+// async-signal-safe process-lifetime self-pipe. Signal claiming and pipe
+// delivery are scoped to the guard generation observed when the handler
+// entered, so a signal in flight across guard handoff cannot wake or
+// terminate a successor guard. A second signal for the same active guard
 // restores SIG_DFL and re-raises so a stalled shutdown remains interruptible.
 class ShutdownSignalGuard final {
 public:
     using WriteFn = ssize_t (*)(int fd, const void *buf, size_t count);
+    using BeforeClaimFn = void (*)();
 
     ShutdownSignalGuard(QObject *parent, std::function<void()> onShutdown);
     ~ShutdownSignalGuard();
@@ -27,6 +29,7 @@ public:
     ShutdownSignalGuard &operator=(const ShutdownSignalGuard &) = delete;
 
     static WriteFn setWriteFnForTesting(WriteFn fn) noexcept;
+    static BeforeClaimFn setBeforeClaimFnForTesting(BeforeClaimFn fn) noexcept;
 
 private:
     std::function<void()> m_onShutdown;

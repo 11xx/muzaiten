@@ -21,6 +21,9 @@ std::atomic<bool> g_hookEntered{false};
 std::atomic<bool> g_hookRelease{false};
 std::atomic<ssize_t> g_hookResult{0};
 std::atomic<int> g_hookErrno{-1};
+std::atomic<bool> g_beforeClaimEntered{false};
+std::atomic<bool> g_beforeClaimRelease{false};
+static_assert(std::atomic<bool>::is_always_lock_free);
 
 ssize_t pausedWriteHook(int fd, const void *buf, size_t count)
 {
@@ -31,6 +34,13 @@ ssize_t pausedWriteHook(int fd, const void *buf, size_t count)
     g_hookErrno.store(result < 0 ? errno : 0, std::memory_order_release);
     g_hookResult.store(result, std::memory_order_release);
     return result;
+}
+
+void pausedBeforeClaimHook()
+{
+    g_beforeClaimEntered.store(true, std::memory_order_release);
+    while (!g_beforeClaimRelease.load(std::memory_order_acquire)) {
+    }
 }
 
 void sentinelSignalHandler(int)
@@ -74,12 +84,22 @@ private:
         ReleaseAfterSecondGuardSignal,
     };
 
+    enum class DelayedClaimOrder {
+        ReleaseAfterSecondGuard,
+        ReleaseAfterSecondGuardSignal,
+        ReleaseSecondSignalAfterSecondGuard,
+    };
+
     void runDelayedWriteScenario(DelayedWriteOrder order);
+    void runDelayedClaimScenario(DelayedClaimOrder order);
 
 private slots:
     void concurrentWriteDuringTeardownNeverHitsEbadf();
     void delayedWriteAfterNextGuardInstallNeverWakesIt();
     void delayedWriteAfterNextGuardSignalNeverFiresTwice();
+    void delayedClaimAfterNextGuardInstallNeverWakesIt();
+    void delayedClaimAfterNextGuardSignalNeverTerminates();
+    void delayedSecondSignalAfterNextGuardInstallNeverTerminates();
     void firstSignalInvokesCallback();
     void callbackMayDestroyGuard();
     void secondSignalRestoresDefaultAndTerminates();
@@ -227,6 +247,147 @@ void ShutdownSignalGuardTest::delayedWriteAfterNextGuardInstallNeverWakesIt()
 void ShutdownSignalGuardTest::delayedWriteAfterNextGuardSignalNeverFiresTwice()
 {
     runDelayedWriteScenario(DelayedWriteOrder::ReleaseAfterSecondGuardSignal);
+}
+
+void ShutdownSignalGuardTest::runDelayedClaimScenario(DelayedClaimOrder order)
+{
+    struct sigaction customTerm{};
+    customTerm.sa_handler = &sentinelSignalHandler;
+    sigemptyset(&customTerm.sa_mask);
+    sigaddset(&customTerm.sa_mask, SIGUSR1);
+    customTerm.sa_flags = SA_NODEFER;
+
+    struct sigaction customInt{};
+    customInt.sa_handler = &sentinelSignalHandler;
+    sigemptyset(&customInt.sa_mask);
+    sigaddset(&customInt.sa_mask, SIGUSR2);
+    customInt.sa_flags = SA_RESTART;
+
+    struct sigaction originalTerm{};
+    struct sigaction originalInt{};
+    QCOMPARE(::sigaction(SIGTERM, &customTerm, &originalTerm), 0);
+    QCOMPARE(::sigaction(SIGINT, &customInt, &originalInt), 0);
+    const auto restoreOriginalActions = qScopeGuard([&] {
+        ::sigaction(SIGTERM, &originalTerm, nullptr);
+        ::sigaction(SIGINT, &originalInt, nullptr);
+    });
+
+    struct sigaction installedTerm{};
+    struct sigaction installedInt{};
+    QCOMPARE(::sigaction(SIGTERM, nullptr, &installedTerm), 0);
+    QCOMPARE(::sigaction(SIGINT, nullptr, &installedInt), 0);
+
+    sigset_t blockTerm{};
+    sigemptyset(&blockTerm);
+    sigaddset(&blockTerm, SIGTERM);
+    sigset_t previousMask{};
+    QCOMPARE(::pthread_sigmask(SIG_BLOCK, &blockTerm, &previousMask), 0);
+    const auto restoreMask = qScopeGuard([&] {
+        ::pthread_sigmask(SIG_SETMASK, &previousMask, nullptr);
+    });
+
+    g_beforeClaimEntered.store(false, std::memory_order_release);
+    g_beforeClaimRelease.store(false, std::memory_order_release);
+
+    const auto previousBeforeClaim = ShutdownSignalGuard::setBeforeClaimFnForTesting(nullptr);
+    const auto restoreBeforeClaim = qScopeGuard([&] {
+        g_beforeClaimRelease.store(true, std::memory_order_release);
+        ShutdownSignalGuard::setBeforeClaimFnForTesting(previousBeforeClaim);
+    });
+
+    int guard1Calls = 0;
+    auto guard = std::make_unique<ShutdownSignalGuard>(this, [&] { ++guard1Calls; });
+    int guard2Calls = 0;
+    std::unique_ptr<ShutdownSignalGuard> secondGuard;
+
+    if (order == DelayedClaimOrder::ReleaseSecondSignalAfterSecondGuard) {
+        QCOMPARE(::pthread_sigmask(SIG_UNBLOCK, &blockTerm, nullptr), 0);
+        QCOMPARE(::raise(SIGTERM), 0);
+        QTRY_COMPARE(guard1Calls, 1);
+        QCOMPARE(::pthread_sigmask(SIG_BLOCK, &blockTerm, nullptr), 0);
+    }
+
+    ShutdownSignalGuard::setBeforeClaimFnForTesting(&pausedBeforeClaimHook);
+
+    std::thread worker([&] {
+        sigset_t unblockTerm{};
+        sigemptyset(&unblockTerm);
+        sigaddset(&unblockTerm, SIGTERM);
+        ::pthread_sigmask(SIG_UNBLOCK, &unblockTerm, nullptr);
+        ::pthread_kill(::pthread_self(), SIGTERM);
+    });
+    const auto joinWorker = qScopeGuard([&] {
+        g_beforeClaimRelease.store(true, std::memory_order_release);
+        if (worker.joinable()) worker.join();
+    });
+
+    QVERIFY(QTest::qWaitFor([] { return g_beforeClaimEntered.load(std::memory_order_acquire); }, 5000));
+
+    // Destroy the first guard while its signal handler is paused after loading
+    // the initial generation state and before claiming or re-raising.
+    guard.reset();
+    verifyRestoredAction(SIGTERM, installedTerm, SIGUSR1, SIGUSR2);
+    verifyRestoredAction(SIGINT, installedInt, SIGUSR2, SIGUSR1);
+
+    ShutdownSignalGuard::setBeforeClaimFnForTesting(previousBeforeClaim);
+
+    secondGuard = std::make_unique<ShutdownSignalGuard>(this, [&] { ++guard2Calls; });
+    struct sigaction secondGuardTerm{};
+    QCOMPARE(::sigaction(SIGTERM, nullptr, &secondGuardTerm), 0);
+    QVERIFY(secondGuardTerm.sa_handler != SIG_DFL);
+
+    if (order == DelayedClaimOrder::ReleaseAfterSecondGuardSignal) {
+        QCOMPARE(::pthread_sigmask(SIG_UNBLOCK, &blockTerm, nullptr), 0);
+        QCOMPARE(::raise(SIGTERM), 0);
+        QTRY_COMPARE(guard2Calls, 1);
+
+        g_beforeClaimRelease.store(true, std::memory_order_release);
+        worker.join();
+        QTest::qWait(50);
+
+        struct sigaction currentTerm{};
+        QCOMPARE(::sigaction(SIGTERM, nullptr, &currentTerm), 0);
+        QVERIFY(currentTerm.sa_handler == secondGuardTerm.sa_handler);
+        QCOMPARE(guard1Calls, 0);
+        QCOMPARE(guard2Calls, 1);
+    } else {
+        g_beforeClaimRelease.store(true, std::memory_order_release);
+        worker.join();
+        QTest::qWait(50);
+
+        struct sigaction currentTerm{};
+        QCOMPARE(::sigaction(SIGTERM, nullptr, &currentTerm), 0);
+        QVERIFY(currentTerm.sa_handler == secondGuardTerm.sa_handler);
+        QCOMPARE(guard1Calls, order == DelayedClaimOrder::ReleaseSecondSignalAfterSecondGuard ? 1 : 0);
+        QCOMPARE(guard2Calls, 0);
+
+        // After ignoring the retired guard's signal, a real SIGTERM for the
+        // successor guard must still fire its callback exactly once.
+        QCOMPARE(::pthread_sigmask(SIG_UNBLOCK, &blockTerm, nullptr), 0);
+        QCOMPARE(::raise(SIGTERM), 0);
+        QTRY_COMPARE(guard2Calls, 1);
+        QTest::qWait(50);
+        QCOMPARE(guard2Calls, 1);
+    }
+
+    secondGuard.reset();
+    verifyRestoredAction(SIGTERM, installedTerm, SIGUSR1, SIGUSR2);
+    verifyRestoredAction(SIGINT, installedInt, SIGUSR2, SIGUSR1);
+}
+
+void ShutdownSignalGuardTest::delayedClaimAfterNextGuardInstallNeverWakesIt()
+{
+    runDelayedClaimScenario(DelayedClaimOrder::ReleaseAfterSecondGuard);
+}
+
+void ShutdownSignalGuardTest::delayedClaimAfterNextGuardSignalNeverTerminates()
+{
+    runDelayedClaimScenario(DelayedClaimOrder::ReleaseAfterSecondGuardSignal);
+}
+
+void ShutdownSignalGuardTest::delayedSecondSignalAfterNextGuardInstallNeverTerminates()
+{
+    runDelayedClaimScenario(DelayedClaimOrder::ReleaseSecondSignalAfterSecondGuard);
 }
 
 void ShutdownSignalGuardTest::firstSignalInvokesCallback()

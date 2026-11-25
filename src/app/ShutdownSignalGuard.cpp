@@ -71,20 +71,34 @@ std::atomic<int> g_shutdownSignalWriteFd{-1};
 std::atomic<std::uint64_t> g_shutdownSignalState{0};
 std::atomic<std::uint64_t> g_nextShutdownGeneration{0};
 std::atomic<ShutdownSignalGuard::WriteFn> g_shutdownSignalWriteFn{&::write};
+std::atomic<ShutdownSignalGuard::BeforeClaimFn> g_shutdownSignalBeforeClaimFn{nullptr};
 static_assert(std::atomic<int>::is_always_lock_free);
 static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
 static_assert(std::atomic<ShutdownSignalGuard::WriteFn>::is_always_lock_free);
+static_assert(std::atomic<ShutdownSignalGuard::BeforeClaimFn>::is_always_lock_free);
 
 void handleShutdownSignal(int sig)
 {
     const int savedErrno = errno;
     std::uint64_t state = g_shutdownSignalState.load(std::memory_order_acquire);
+    const std::uint64_t initialGeneration = decodeGeneration(state);
+    if (initialGeneration == 0) {
+        errno = savedErrno;
+        return;
+    }
+    if (const auto beforeClaimFn = g_shutdownSignalBeforeClaimFn.load(std::memory_order_acquire)) {
+        beforeClaimFn();
+    }
     for (;;) {
-        if (state == 0) {
+        if (decodeGeneration(state) != initialGeneration) {
             errno = savedErrno;
             return;
         }
         if ((state & kSignalReceivedBit) != 0) {
+            if (g_shutdownSignalState.load(std::memory_order_acquire) != encodeReceivedState(initialGeneration)) {
+                errno = savedErrno;
+                return;
+            }
             struct sigaction dfl{};
             dfl.sa_handler = SIG_DFL;
             sigemptyset(&dfl.sa_mask);
@@ -182,4 +196,9 @@ ShutdownSignalGuard::~ShutdownSignalGuard()
 ShutdownSignalGuard::WriteFn ShutdownSignalGuard::setWriteFnForTesting(WriteFn fn) noexcept
 {
     return g_shutdownSignalWriteFn.exchange(fn ? fn : &::write, std::memory_order_acq_rel);
+}
+
+ShutdownSignalGuard::BeforeClaimFn ShutdownSignalGuard::setBeforeClaimFnForTesting(BeforeClaimFn fn) noexcept
+{
+    return g_shutdownSignalBeforeClaimFn.exchange(fn, std::memory_order_acq_rel);
 }
