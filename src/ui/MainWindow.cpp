@@ -4856,7 +4856,9 @@ void MainWindow::showScrobblingDialog(ScrobblingDialog::Tab tab)
                     const bool legacy = status.legacyActive;
                     const QString text = status.result == ScrobbleSessions::Result::Ok
                         ? legacy ? QStringLiteral("Legacy copy") : QStringLiteral("Credential available")
-                        : scrobbleStorageOutcome(status.result);
+                        : status.result == ScrobbleSessions::Result::Missing && status.environmentActive
+                            ? QStringLiteral("Environment variable")
+                            : scrobbleStorageOutcome(status.result);
                     done(text);
                 }, Qt::QueuedConnection);
             });

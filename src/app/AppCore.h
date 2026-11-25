@@ -352,6 +352,7 @@ private:
     void configureScrobbleDestination(const ScrobbleDestination &destination, bool preserveSameRouteInFlight = false);
     void invalidateScrobbleDestination(const QString &id);
     void restoreScrobblePermit(const QString &id);
+    void finishScrobbleCredentialChange(const QString &id, bool preserveSameRouteInFlight);
     QString startListenBrainzBackfill(bool manual);
     void setupScrobbleWiring();
     void publishExternalControls();

@@ -367,11 +367,18 @@ bool ScrobbleQueue::markSent(const QString &destination, const QStringList &ids)
         else local.append(id);
     }
     if (!bridged.isEmpty() && (!m_bridge || !m_bridge->markSent(destination, bridged))) return false;
+    if (local.isEmpty()) return true;
     if (m_delivery) return m_delivery->markSent(destination, local);
+    if (!m_legacy) return false;
     QList<qint64> legacyIds;
-    for (const auto &id : local) legacyIds.append(id.toLongLong());
-    m_legacy->markSent(destination, legacyIds);
-    return true;
+    legacyIds.reserve(local.size());
+    for (const auto &id : local) {
+        bool ok = false;
+        const qint64 parsed = id.toLongLong(&ok);
+        if (!ok || parsed <= 0) return false;
+        legacyIds.append(parsed);
+    }
+    return m_legacy->markSent(destination, legacyIds);
 }
 
 int ScrobbleQueue::pendingCount(const QString &destination) const

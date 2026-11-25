@@ -42,10 +42,10 @@ ScrobbleSessions::ScrobbleSessions(Database &settings, ExtensionSecrets &secrets
                                       "id TEXT PRIMARY KEY, backend TEXT NOT NULL, slot TEXT NOT NULL, account TEXT NOT NULL)"))
         || !query.exec(QStringLiteral("CREATE TABLE IF NOT EXISTS scrobbler_session_disconnects("
                                       "id TEXT PRIMARY KEY, backend TEXT NOT NULL, slot TEXT NOT NULL, "
-                                      "clear_legacy INTEGER NOT NULL DEFAULT 0)"))
+                                      "clear_legacy INTEGER)"))
         || !SqlUtil::ensureColumn(m_database, QStringLiteral("scrobbler_session_disconnects"),
                                   QStringLiteral("clear_legacy"),
-                                  QStringLiteral("clear_legacy INTEGER NOT NULL DEFAULT 0"), nullptr)
+                                  QStringLiteral("clear_legacy INTEGER"), nullptr)
         || !query.exec(QStringLiteral("SELECT id, backend, slot, account FROM scrobbler_session_routes"))) return;
 
     while (query.next()) {
@@ -63,7 +63,9 @@ ScrobbleSessions::ScrobbleSessions(Database &settings, ExtensionSecrets &secrets
         const QString backendName = query.value(1).toString();
         const auto backend = parseBackend(backendName);
         const QString slot = query.value(2).toString();
-        const bool clearLegacy = query.value(3).toInt() != 0;
+        // Rows upgraded from the 3-column disconnect table carry NULL here;
+        // infer legacy cleanup from profile authority while preserving explicit 0/1 values.
+        const bool clearLegacy = query.value(3).isNull() ? !bool(m_retained) : (query.value(3).toInt() != 0);
         if ((!backend && backendName != QLatin1String("disconnected"))
             || (slot != QLatin1String("initial") && !ScrobbleDestinationConfig::isCustomId(slot))) return;
         m_pendingDisconnects.insert(id, {backend, slot, clearLegacy, !backend.has_value()});
@@ -202,9 +204,12 @@ ScrobbleSessions::Status ScrobbleSessions::status(const QString &id) const
         ? originalSetting(QStringLiteral("lastfm.username")) : selected.account;
     const auto pending = m_pendingDisconnects.constFind(id);
     const bool pendingDeleted = pending != m_pendingDisconnects.cend() && pending->deleted;
+    const bool environmentActive = !pendingDeleted && !m_retained && legacyActive && !exists
+        && id == ScrobbleDestinationConfig::listenBrainzId()
+        && bool(secret(QString::fromLocal8Bit(qgetenv("LISTENBRAINZ_TOKEN")).trimmed()));
     return {pendingDeleted ? std::nullopt : selected.backend, exists, exists && legacyActive, bool(m_retained),
             !m_ready || pendingDeleted ? Result::Unavailable : busy(id) ? Result::Busy : Result::Missing,
-            pendingDeleted ? QString() : account};
+            pendingDeleted ? QString() : account, environmentActive};
 }
 
 void ScrobbleSessions::request(const QString &id, const Route &selected, Operation operation,

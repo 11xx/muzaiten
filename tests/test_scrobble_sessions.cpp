@@ -553,6 +553,185 @@ private slots:
         QSqlDatabase::removeDatabase(checkConn);
         QCOMPARE(persisted, u"retained-source-token"_s);
     }
+
+    void legacyThreeColumnPendingDisconnectUpgradeInfersAuthority()
+    {
+        const auto id = ScrobbleDestinationConfig::listenBrainzId();
+        const QString key = ScrobbleSessions::legacyKey(id);
+
+        const auto runCase = [&](bool bridged) {
+            QTemporaryDir dir;
+            QVERIFY(dir.isValid());
+            const QString dbPath = dir.filePath(u"library.sqlite"_s);
+            const QString stateDir = dir.filePath(u"state"_s);
+            QVERIFY(QDir().mkpath(stateDir));
+            QCOMPARE(::chmod(QFile::encodeName(stateDir).constData(), 0700), 0);
+
+            Database db(u"sessions-legacy-upgrade-"_s + QUuid::createUuid().toString(QUuid::WithoutBraces));
+            QVERIFY2(db.open(dbPath), qPrintable(db.lastError()));
+            const QString initialToken = bridged ? u"retained-upgrade-token"_s : u"ordinary-upgrade-token"_s;
+            QVERIFY(db.setSetting(key, initialToken));
+            {
+                const auto flushed = std::make_shared<std::optional<bool>>();
+                db.settingsMirror()->flush(this, [flushed](bool ok) { *flushed = ok; });
+                QTRY_VERIFY(flushed->has_value() && **flushed);
+            }
+
+            const auto execSql = [&](const QString &sql) {
+                const QString conn = u"sessions-upg-exec-"_s + QUuid::createUuid().toString(QUuid::WithoutBraces);
+                bool ok = false;
+                {
+                    QSqlDatabase tdb = QSqlDatabase::addDatabase(u"QSQLITE"_s, conn);
+                    tdb.setDatabaseName(dbPath);
+                    if (tdb.open()) {
+                        QSqlQuery q(tdb);
+                        ok = q.exec(sql);
+                        tdb.close();
+                    }
+                }
+                QSqlDatabase::removeDatabase(conn);
+                return ok;
+            };
+            const auto sqlLegacyValue = [&]() -> std::optional<QString> {
+                const QString conn = u"sessions-upg-val-"_s + QUuid::createUuid().toString(QUuid::WithoutBraces);
+                std::optional<QString> found;
+                {
+                    QSqlDatabase inspect = QSqlDatabase::addDatabase(u"QSQLITE"_s, conn);
+                    inspect.setDatabaseName(dbPath);
+                    if (inspect.open()) {
+                        QSqlQuery q(inspect);
+                        if (q.prepare(u"SELECT value FROM app_settings WHERE key = ?"_s)) {
+                            q.addBindValue(key);
+                            if (q.exec() && q.next()) found = q.value(0).toString();
+                        }
+                        inspect.close();
+                    }
+                }
+                QSqlDatabase::removeDatabase(conn);
+                return found;
+            };
+            const auto pendingCount = [&]() {
+                const QString conn = u"sessions-upg-cnt-"_s + QUuid::createUuid().toString(QUuid::WithoutBraces);
+                int count = -1;
+                {
+                    QSqlDatabase inspect = QSqlDatabase::addDatabase(u"QSQLITE"_s, conn);
+                    inspect.setDatabaseName(dbPath);
+                    if (inspect.open()) {
+                        QSqlQuery q(inspect);
+                        if (q.exec(u"SELECT COUNT(*) FROM scrobbler_session_disconnects"_s) && q.next()) {
+                            count = q.value(0).toInt();
+                        }
+                        inspect.close();
+                    }
+                }
+                QSqlDatabase::removeDatabase(conn);
+                return count;
+            };
+
+            ScrobbleSessions::RetainedSettings retained;
+            if (bridged) {
+                retained = [key, initialToken](const QString &k) { return k == key ? initialToken : QString(); };
+            }
+
+            ExtensionSecrets secrets({dir.path()}, stateDir, Backend::Passphrase);
+            secrets.openVault(true, ExtensionSecrets::passphrase(u"upgrade-test-passphrase"_s));
+            QTRY_VERIFY(secrets.vaultState().unlocked);
+
+            {
+                ScrobbleSessions sessions(db, secrets, dbPath, retained);
+                const auto adopted = std::make_shared<std::optional<Result>>();
+                sessions.adopt(id, Backend::Passphrase, [adopted](Result r) { *adopted = r; });
+                QTRY_VERIFY(adopted->has_value());
+                QCOMPARE(**adopted, Result::Ok);
+
+                QVERIFY(execSql(u"CREATE TRIGGER reject_upg_route_update BEFORE UPDATE ON scrobbler_session_routes "
+                                "BEGIN SELECT RAISE(ABORT, 'route update blocked'); END"_s));
+                const auto disconnected = std::make_shared<std::optional<Result>>();
+                sessions.disconnect(id, [disconnected](Result r) { *disconnected = r; });
+                QTRY_VERIFY(disconnected->has_value());
+                QCOMPARE(**disconnected, Result::Unavailable);
+                QCOMPARE(pendingCount(), 1);
+                QVERIFY(execSql(u"DROP TRIGGER reject_upg_route_update"_s));
+            }
+
+            // Downgrade pending disconnect table to the 3-column schema to
+            // exercise upgrading an interrupted disconnect.
+            QVERIFY(execSql(u"ALTER TABLE scrobbler_session_disconnects DROP COLUMN clear_legacy"_s));
+
+            {
+                ScrobbleSessions reopened(db, secrets, dbPath, retained);
+                const auto recovered = std::make_shared<std::optional<Result>>();
+                reopened.read(id, [recovered](Result r, QByteArrayView) { *recovered = r; });
+                QTRY_VERIFY(recovered->has_value());
+                QCOMPARE(**recovered, Result::Missing);
+                QCOMPARE(persistedBackend(dbPath, id), u"disconnected"_s);
+                QCOMPARE(pendingCount(), 0);
+                if (bridged) {
+                    QCOMPARE(sqlLegacyValue(), std::optional<QString>(initialToken));
+                } else {
+                    QVERIFY(!sqlLegacyValue().has_value());
+                }
+            }
+        };
+
+        runCase(/*bridged=*/false);
+        runCase(/*bridged=*/true);
+    }
+
+    void environmentOnlyStatusReflectsAuthorityAndSuppression()
+    {
+        const QByteArray savedEnv = qgetenv("LISTENBRAINZ_TOKEN");
+        const auto restoreEnv = qScopeGuard([&] {
+            if (savedEnv.isNull()) qunsetenv("LISTENBRAINZ_TOKEN");
+            else qputenv("LISTENBRAINZ_TOKEN", savedEnv);
+        });
+        qputenv("LISTENBRAINZ_TOKEN", "synthetic-env-session-status");
+
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString dbPath = dir.filePath(u"library.sqlite"_s);
+        const QString stateDir = dir.filePath(u"state"_s);
+        QVERIFY(QDir().mkpath(stateDir));
+        QCOMPARE(::chmod(QFile::encodeName(stateDir).constData(), 0700), 0);
+
+        Database db(u"sessions-env-status-"_s + QUuid::createUuid().toString(QUuid::WithoutBraces));
+        QVERIFY2(db.open(dbPath), qPrintable(db.lastError()));
+        ExtensionSecrets secrets({dir.path()}, stateDir, Backend::Passphrase);
+        const auto id = ScrobbleDestinationConfig::listenBrainzId();
+
+        // Bridged profiles never advertise an active environment fallback.
+        {
+            ScrobbleSessions bridged(db, secrets, dbPath, [](const QString &) { return QString(); });
+            const auto view = bridged.status(id);
+            QVERIFY(!view.environmentActive);
+            QVERIFY(!view.legacyActive);
+            QVERIFY(!view.backend.has_value());
+        }
+
+        // Ordinary profile with LISTENBRAINZ_TOKEN active: non-secret status
+        // reports environmentActive until explicitly disconnected.
+        {
+            ScrobbleSessions ordinary(db, secrets, dbPath);
+            const auto before = ordinary.status(id);
+            QVERIFY(before.environmentActive);
+            QVERIFY(!before.legacyActive);
+            QVERIFY(!before.backend.has_value());
+
+            const auto disconnected = std::make_shared<std::optional<Result>>();
+            ordinary.disconnect(id, [disconnected](Result r) { *disconnected = r; });
+            QTRY_VERIFY(disconnected->has_value());
+            QCOMPARE(**disconnected, Result::Ok);
+
+            const auto after = ordinary.status(id);
+            QVERIFY(!after.environmentActive);
+            QVERIFY(!after.legacyActive);
+            QVERIFY(!after.backend.has_value());
+
+            std::optional<Result> uploadRead;
+            ordinary.read(id, [&](Result r, QByteArrayView) { uploadRead = r; }, /*upload=*/true);
+            QCOMPARE(uploadRead, std::optional<Result>(Result::Missing));
+        }
+    }
 };
 
 QTEST_GUILESS_MAIN(ScrobbleSessionsTest)

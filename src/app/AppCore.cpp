@@ -1148,7 +1148,9 @@ void AppCore::reconfigureScrobblers()
         const bool addressChanged = old && old->apiRoot != destination.apiRoot;
         if (applicationChanged && m_lastFmAuthPermit) cancelLastFmAuthentication();
         if (addressChanged || applicationChanged) invalidateScrobbleDestination(destination.id);
-        if (!old || offlineChanged || applicationChanged || *old != destination) configureScrobbleDestination(destination);
+        if (!old || offlineChanged || applicationChanged || *old != destination) {
+            configureScrobbleDestination(destination, /*preserveSameRouteInFlight=*/!addressChanged && !applicationChanged);
+        }
     }
 }
 
@@ -1159,6 +1161,8 @@ void AppCore::configureScrobbleDestination(const ScrobbleDestination &destinatio
     const auto configured = [this, destination, permit, preserveSameRouteInFlight](ScrobbleSessions::Result result, QByteArrayView value) {
         const auto *active = m_configuredScrobblers.find(destination.id);
         if (!scrobbleCurrent(permit) || m_shutdownStarted || !active || *active != destination) return;
+        const bool credentialPending = result == ScrobbleSessions::Result::Busy
+            || result == ScrobbleSessions::Result::Locked;
         const auto token = result == ScrobbleSessions::Result::Ok ? QString::fromUtf8(value) : QString();
         const auto current = m_player->currentTrack();
         const bool playing = m_playback->state() == PlaybackBackend::State::Playing;
@@ -1169,15 +1173,15 @@ void AppCore::configureScrobbleDestination(const ScrobbleDestination &destinatio
             QMetaObject::invokeMethod(worker,
                 [worker, permit, enabled = destination.enabled, online = m_scrobbleUploadsAllowed,
                  credentials = m_lastFmAppCredentials, token, history, delivery, current, playing,
-                 preserveSameRouteInFlight] {
+                 preserveSameRouteInFlight, credentialPending] {
                 if (!scrobbleCurrent(permit)) return;
                 worker->configureWithPermit(permit, enabled, online, credentials.first, credentials.second, token,
-                                            history, delivery, preserveSameRouteInFlight);
+                                            history, delivery, preserveSameRouteInFlight, credentialPending);
                 if (!current.path.isEmpty()) worker->adoptCurrentTrack(current, playing);
             }, Qt::QueuedConnection);
         } else {
             m_listenBrainzHub->configureDestination(destination, m_scrobbleUploadsAllowed, token, history, permit,
-                                                    delivery, preserveSameRouteInFlight);
+                                                    delivery, preserveSameRouteInFlight, credentialPending);
             if (!current.path.isEmpty()) m_listenBrainzHub->adoptCurrentTrack(current, playing);
         }
     };
@@ -1242,7 +1246,7 @@ void AppCore::disconnectScrobbleCredential(const QString &id, ScrobbleSessions::
                 setScrobbleDestinations(destinations);
                 emit scrobbleDestinationDisabled(id, {});
             }
-            retryScrobbleCredential(id);
+            finishScrobbleCredentialChange(id, /*preserveSameRouteInFlight=*/false);
         } else {
             restoreScrobblePermit(id);
         }
@@ -1262,16 +1266,25 @@ void AppCore::restoreScrobblePermit(const QString &id)
     }
 }
 
-void AppCore::retryScrobbleCredential(const QString &id)
+void AppCore::finishScrobbleCredentialChange(const QString &id, bool preserveSameRouteInFlight)
 {
     if (m_shutdownStarted) return;
-    invalidateScrobbleDestination(id);
-    if (const auto *destination = m_configuredScrobblers.find(id)) configureScrobbleDestination(*destination);
+    if (!m_scrobbleSessions->busy(id)) {
+        invalidateScrobbleDestination(id);
+    }
+    if (const auto *destination = m_configuredScrobblers.find(id)) {
+        configureScrobbleDestination(*destination, preserveSameRouteInFlight);
+    }
     emit scrobbleCredentialsChanged(id);
     if (id == ScrobbleDestinationConfig::listenBrainzId()) {
         if (m_backfillRunning || m_backfillCredentialPending) m_backfillResumePending = true;
         else maybeAutoResumeListenBrainzBackfill();
     }
+}
+
+void AppCore::retryScrobbleCredential(const QString &id)
+{
+    finishScrobbleCredentialChange(id, /*preserveSameRouteInFlight=*/true);
 }
 
 void AppCore::testScrobbleCredential(const QString &id, quint64 requestId, const QString &apiRoot)

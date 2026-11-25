@@ -11,6 +11,7 @@
 #include "extensions/ExtensionSecretVault.h"
 #include "player/PlaybackSessionEvent.h"
 #include "ui/ExtensionsDialog.h"
+#include "ui/ScrobbleCredentialsDialog.h"
 
 #include <QComboBox>
 #include <QDesktopServices>
@@ -2939,6 +2940,64 @@ private slots:
             QCOMPARE(server.countFor(u"/active/"_s), before + 1);
         }
 
+        // 6d. Toggling uploads offline and back online while keyring Delete is
+        // held (Busy credential read) must preserve the in-flight submission
+        // and settle the retained HTTP 200 once after Delete is denied.
+        {
+            const int before = server.countFor(u"/active/"_s);
+            server.holdPrefix = u"/active/"_s;
+            QVERIFY(history->recordListen(owedTrack(), 1700000169, {activeId}) > 0);
+            core.listenBrainzHub()->uploadBacklog(activeId);
+            QTRY_COMPARE_WITH_TIMEOUT(server.heldSockets.size(), 1, 10000);
+            QCOMPARE(server.countFor(u"/active/"_s), before + 1);
+
+            fixture.mode = FaultService::HoldDelete;
+            const int deletesBefore = fixture.deletes;
+            const auto disconnected = std::make_shared<std::optional<SecretResult>>();
+            core.disconnectScrobbleCredential(activeId, [disconnected](SecretResult r) { *disconnected = r; });
+            QTRY_VERIFY(fixture.deletes == deletesBefore + 1 && !fixture.held.member().isEmpty());
+
+            setOffline(core, true);
+            setOffline(core, false);
+            QTest::qWait(150);
+
+            server.holdPrefix.clear();
+            server.releaseHeld(200);
+            QTest::qWait(200);
+            QCOMPARE(history->pendingCount(activeId), 1);
+
+            fixture.mode = FaultService::PersistentItemPersistentDefault;
+            QVERIFY(fixture.release({QVariant::fromValue(QDBusObjectPath(u"/org/freedesktop/secrets/prompt/fixture"_s))}));
+            QTRY_VERIFY(disconnected->has_value());
+            QCOMPARE(**disconnected, SecretResult::Denied);
+
+            QTRY_COMPARE_WITH_TIMEOUT(history->pendingCount(activeId), 0, 10000);
+            QTest::qWait(250);
+            QCOMPARE(server.countFor(u"/active/"_s), before + 1);
+        }
+
+        // 6e. Explicit credential retry ("Resume scrobbling") while a POST is
+        // in flight on the same route must preserve the outstanding request
+        // without issuing a duplicate POST.
+        {
+            const int before = server.countFor(u"/active/"_s);
+            server.holdPrefix = u"/active/"_s;
+            QVERIFY(history->recordListen(owedTrack(), 1700000171, {activeId}) > 0);
+            core.listenBrainzHub()->uploadBacklog(activeId);
+            QTRY_COMPARE_WITH_TIMEOUT(server.heldSockets.size(), 1, 10000);
+            QCOMPARE(server.countFor(u"/active/"_s), before + 1);
+
+            core.retryScrobbleCredential(activeId);
+            QTest::qWait(300);
+            QCOMPARE(server.countFor(u"/active/"_s), before + 1);
+            QCOMPARE(history->pendingCount(activeId), 1);
+
+            server.holdPrefix.clear();
+            server.releaseHeld(200);
+            QTRY_COMPARE_WITH_TIMEOUT(history->pendingCount(activeId), 0, 10000);
+            QCOMPARE(server.countFor(u"/active/"_s), before + 1);
+        }
+
         // 7. An actual endpoint change invalidates the old in-flight submission
         // so its stale failure cannot disable the new route.
         {
@@ -3059,6 +3118,97 @@ private slots:
         QVERIFY(drawerExpanded);
         QVERIFY(!keyPlaceholderNone.contains(QChar(0x2014)));
         QVERIFY(!secretPlaceholderNone.contains(QChar(0x2014)));
+
+        window.reset();
+        QVERIFY(runtime.shutdown());
+    }
+
+    // An ordinary profile with only LISTENBRAINZ_TOKEN active must display a
+    // non-secret status in the credentials dialog and allow disconnecting to
+    // suppress the environment fallback.
+    void ordinaryEnvironmentOnlyListenBrainzDisconnectDialog()
+    {
+        const QByteArray savedToken = qgetenv("LISTENBRAINZ_TOKEN");
+        const auto restoreEnv = qScopeGuard([&] {
+            if (savedToken.isNull()) qunsetenv("LISTENBRAINZ_TOKEN");
+            else qputenv("LISTENBRAINZ_TOKEN", savedToken);
+        });
+        qputenv("LISTENBRAINZ_TOKEN", "synthetic-env-dialog-session");
+
+        NavigationFixture runtime([] { return new RuntimeTest::InertPlayback; });
+        QVERIFY(runtime.start());
+        auto &core = runtime.core();
+        core.setScrobbleOffline(true);
+
+        const auto dst = ScrobbleDestinationConfig::listenBrainzId();
+        const auto destinations = core.scrobbleDestinations();
+        const auto *lb = destinations.find(dst);
+        QVERIFY(lb != nullptr);
+
+        const auto uploadReadAvailable = [&]() {
+            ScrobbleSessions reader(*core.database(), core.scrobbleSecrets(), core.databasePath());
+            bool ok = false;
+            reader.read(dst, [&](SecretResult r, QByteArrayView v) {
+                ok = r == SecretResult::Ok && v == "synthetic-env-dialog-session";
+            }, /*upload=*/true);
+            return ok;
+        };
+        QVERIFY(uploadReadAvailable());
+
+        auto window = runtime.makeWindow();
+        QVERIFY(window);
+
+        QString beforeStatus;
+        QString promptText;
+        QString afterStatus;
+        bool beforeDisconnectEnabled = false;
+        bool afterDisconnectDisabled = false;
+
+        QTimer timer;
+        timer.setSingleShot(true);
+        QObject::connect(&timer, &QTimer::timeout, window.get(), [&] {
+            QPointer<QDialog> dialog(qobject_cast<QDialog *>(QApplication::activeModalWidget()));
+            if (!dialog) return;
+            const auto close = qScopeGuard([dialog] { if (dialog && dialog->isVisible()) dialog->reject(); });
+            auto *statusLabel = dialog->findChild<QLabel *>(u"scrobbleCredentialStatus"_s);
+            auto *disconnectBtn = dialog->findChild<QPushButton *>(u"scrobbleDisconnect"_s);
+            auto *resultLabel = dialog->findChild<QLabel *>(u"scrobbleCredentialResult"_s);
+            if (!statusLabel || !disconnectBtn || !resultLabel) return;
+            if (!QTest::qWaitFor([statusLabel, disconnectBtn] {
+                return statusLabel->text().contains(u"LISTENBRAINZ_TOKEN"_s) && disconnectBtn->isEnabled();
+            }, 6000)) return;
+            beforeStatus = statusLabel->text();
+            beforeDisconnectEnabled = disconnectBtn->isEnabled();
+
+            QTimer confirmTimer;
+            confirmTimer.setSingleShot(true);
+            QObject::connect(&confirmTimer, &QTimer::timeout, dialog.data(), [&] {
+                auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+                if (!box) return;
+                promptText = box->text();
+                if (auto *yes = box->button(QMessageBox::Yes)) yes->click();
+            });
+            confirmTimer.start(0);
+            disconnectBtn->click();
+
+            afterDisconnectDisabled = QTest::qWaitFor([statusLabel, disconnectBtn, resultLabel] {
+                return resultLabel->text() == u"Disconnected."_s
+                    && statusLabel->text() == u"No credential in this storage"_s
+                    && !disconnectBtn->isEnabled();
+            }, 6000);
+            afterStatus = statusLabel->text();
+        });
+        timer.start(0);
+        showScrobbleCredentials(*runtime.client(), window.get(), *lb);
+
+        QVERIFY(beforeDisconnectEnabled);
+        QVERIFY(afterDisconnectDisabled);
+        QVERIFY(!beforeStatus.contains(u"synthetic-env-dialog-session"_s));
+        QVERIFY(!beforeStatus.contains(QChar(0x2014)));
+        QVERIFY(promptText.contains(u"ignore the environment token"_s));
+        QVERIFY(!promptText.contains(QChar(0x2014)));
+        QCOMPARE(afterStatus, u"No credential in this storage"_s);
+        QVERIFY(!uploadReadAvailable());
 
         window.reset();
         QVERIFY(runtime.shutdown());

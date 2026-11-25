@@ -208,7 +208,7 @@ public:
     int pendingCount(const QString &destinationId) const;
     int sentCount(const QString &destinationId) const;
     int totalCount() const;
-    void markSent(const QString &destinationId, const QList<qint64> &ids);
+    bool markSent(const QString &destinationId, const QList<qint64> &ids);
     // Drops the destination's undelivered obligations, leaving local history and
     // anything already delivered intact. Returns rows dropped.
     int clearPending(const QString &destinationId);
@@ -273,6 +273,7 @@ private:
     bool flushMainWalSync();
     bool ensureAdoptedWriteDb();
     bool reconcilePendingBridgedOps();
+    bool reconcileAndLockAdopted(bool keepCleanLock);
     bool clearPendingBridgedOps(const QStringList &opIds, bool recordError);
     bool deleteLegacyDeliveriesByIds(const QString &destinationId, const QList<qint64> &ids, int *deletedCount);
     QString bridgedPendingOpFilter(const QString &deliveryAlias, bool clearOnlyNonBridged = false,

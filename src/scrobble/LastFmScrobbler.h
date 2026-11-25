@@ -34,7 +34,8 @@ public:
     void setSessionPermit(ScrobblePermit permit);
     void configureWithPermit(ScrobblePermit permit, bool enabled, bool uploadAllowed, const QString &apiKey,
                              const QString &sharedSecret, const QString &sessionKey, const StoreFile &history,
-                             const ScrobbleDeliveryPath &delivery = {}, bool preserveSameRouteInFlight = false);
+                             const ScrobbleDeliveryPath &delivery = {}, bool preserveSameRouteInFlight = false,
+                             bool credentialPending = false);
 
 public slots:
     // uploadAllowed=false is the offline buffer: credentials stay configured
@@ -120,7 +121,9 @@ private:
                             const StoreFile &history, const ScrobbleDeliveryPath &delivery) const;
     void applyConfiguration(ScrobblePermit permit, bool enabled, bool uploadAllowed, const QString &apiKey,
                             const QString &sharedSecret, const QString &sessionKey, const StoreFile &history,
-                            const ScrobbleDeliveryPath &delivery, bool updatePermit, bool preserveSameRouteInFlight);
+                            const ScrobbleDeliveryPath &delivery, bool updatePermit, bool preserveSameRouteInFlight,
+                            bool credentialPending);
+    void settleCompletedScrobble();
     bool canUpload() const;
     void submitNowPlaying(const Track &track);
     void submitNowPlayingForTrackStart(const Track &track);

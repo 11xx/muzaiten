@@ -27,6 +27,7 @@ public:
         bool legacyRetained = false;
         Result result = Result::Missing;
         QString account = {};
+        bool environmentActive = false;
     };
 
     ScrobbleSessions(Database &settings, ExtensionSecrets &secrets, const QString &path,

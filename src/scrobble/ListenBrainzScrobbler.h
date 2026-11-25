@@ -42,7 +42,7 @@ public:
     void configureWithPermit(ScrobblePermit permit, const QString &destinationId, const QString &displayName,
                              const QString &apiRoot, bool enabled, bool uploadAllowed, const QString &token,
                              const StoreFile &history, const ScrobbleDeliveryPath &delivery = {},
-                             bool preserveSameRouteInFlight = false);
+                             bool preserveSameRouteInFlight = false, bool credentialPending = false);
 
 public slots:
     // Binds this scrobbler to one destination and its credentials.
@@ -128,8 +128,8 @@ private:
     void applyConfiguration(ScrobblePermit permit, const QString &destinationId, const QString &displayName,
                             const QString &apiRoot, bool enabled, bool uploadAllowed, const QString &token,
                             const StoreFile &history, const ScrobbleDeliveryPath &delivery,
-                            bool updatePermit, bool preserveSameRouteInFlight);
-    void settleListenOutcome(const CompletedListenOutcome &outcome);
+                            bool updatePermit, bool preserveSameRouteInFlight, bool credentialPending);
+    void settleCompletedListen();
     bool canUpload() const;
     void submitPlayingNow(const Track &track);
     void submitPlayingNowForTrackStart(const Track &track);
