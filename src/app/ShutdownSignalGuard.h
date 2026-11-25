@@ -12,25 +12,19 @@ class QObject;
 class QSocketNotifier;
 
 // Bridges SIGTERM and SIGINT onto a Qt event loop callback using an
-// async-signal-safe process-lifetime self-pipe. Each guard claims a distinct
-// signal handler trampoline and per-slot lock-free atomic state so a signal
-// delivered to a retiring guard cannot alias a successor guard's state even if
-// delayed before its first atomic load, while SA_RESETHAND returns each
-// delivered signal directly to SIG_DFL. Signal installation completes
-// atomically with respect to handlers by blocking SIGTERM and SIGINT on the
-// constructing thread until both actions are installed and published. A second
-// signal for the same active guard forces synchronous default-disposition
-// termination with that second signal, and teardown waits for any in-flight
-// forced termination before restoring prior signal actions or retiring the
-// guard.
+// async-signal-safe process-lifetime self-pipe and SA_RESTART | SA_RESETHAND.
+// The first handled SIGTERM or SIGINT triggers the shutdown callback once, and
+// SA_RESETHAND resets each signal's disposition to SIG_DFL atomically in the
+// kernel upon first delivery so repeating that signal terminates a stalled
+// shutdown immediately via SIG_DFL. Distinct per-slot handler trampolines with
+// completion quarantine isolate retired guards from successors; exhausting all
+// slots leaves prior signal dispositions untouched. Destruction restores the
+// prior SIGTERM and SIGINT actions.
 class ShutdownSignalGuard final {
 public:
     using WriteFn = ssize_t (*)(int fd, const void *buf, size_t count);
     using BeforeLoadFn = void (*)(int sig);
     using BeforeClaimFn = void (*)();
-    using BeforeTerminateFn = void (*)(int sig);
-    using RaiseFn = int (*)(int sig);
-    using AfterInstallActionsFn = void (*)();
 
     ShutdownSignalGuard(QObject *parent, std::function<void()> onShutdown);
     ~ShutdownSignalGuard();
@@ -41,9 +35,6 @@ public:
     static WriteFn setWriteFnForTesting(WriteFn fn) noexcept;
     static BeforeLoadFn setBeforeLoadFnForTesting(BeforeLoadFn fn) noexcept;
     static BeforeClaimFn setBeforeClaimFnForTesting(BeforeClaimFn fn) noexcept;
-    static BeforeTerminateFn setBeforeTerminateFnForTesting(BeforeTerminateFn fn) noexcept;
-    static RaiseFn setRaiseFnForTesting(RaiseFn fn) noexcept;
-    static AfterInstallActionsFn setAfterInstallActionsFnForTesting(AfterInstallActionsFn fn) noexcept;
 
 private:
     std::function<void()> m_onShutdown;
