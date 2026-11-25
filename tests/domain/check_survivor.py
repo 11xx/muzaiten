@@ -702,6 +702,20 @@ def test_survivor_suite(root: Path):
     assert rep_std["relation"] == "at_cut", rep_std
     assert rep_std["changes"] == [], rep_std["changes"]
 
+    # Earlier History schema 8 (with history_count_subject and history_recovery_occurrence) is accepted cleanly.
+    hist_v8_dir = root / "hist-schema8"
+    shutil.copytree(hist_standalone_dir, hist_v8_dir)
+    con = sqlite3.connect(hist_v8_dir / "history.sqlite")
+    try:
+        con.execute("DROP TABLE history_count_edit_origin")
+        con.execute("CREATE INDEX history_count_subject ON history_assertion_key(kind,second,third,first)")
+        con.execute("PRAGMA user_version = 8")
+        con.commit()
+    finally:
+        con.close()
+    rep_v8 = run_json("inspect", hist_v8_dir / "history.sqlite", standalone_ckpt, *lineage_args(cut_standalone))
+    assert rep_v8["relation"] == "at_cut" and rep_v8["survivor"]["schema_version"] == 8 and rep_v8["changes"] == [], rep_v8
+
     # 6. Retained uncheckpointed WAL after writer SIGKILL (no -shm, read-only source),
     # including WAL-only same-ID disclosures, uncommitted WAL tail, lost-WAL divergence, and hot rollback journal!
     cut1_pair = root / "cut1-pair"

@@ -74,14 +74,14 @@ def migrate(root, label):
         inspect(root, info, "--migrate", error="not authorized", MZT_TEST_DENY_SOURCE_COMMIT="1")
         # History has committed its own schema upgrade before Core attempts
         # the source backfill. Both sets of facts and receipts must survive.
-        assert state(directory, (6, 8)) == before
+        assert state(directory, (6, 9)) == before
         assert core.read_bytes() == original
         with closing(sqlite3.connect(core)) as db:
             assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='ops_source_group'").fetchone()
     inspect(root, info, "--migrate")
-    assert state(directory, (20, 8)) == before
+    assert state(directory, (20, 9)) == before
     inspect(root, info, "--reopen")
-    assert state(directory, (20, 8)) == before
+    assert state(directory, (20, 9)) == before
     with closing(sqlite3.connect(core)) as db:
         assert db.execute("SELECT canonical FROM ops_source_group").fetchall() == (
             [(paired.R,)] if label == "sources" else [])

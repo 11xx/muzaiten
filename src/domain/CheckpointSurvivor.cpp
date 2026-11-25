@@ -962,6 +962,9 @@ void verifyHistorySchemaAndMeta(const Database &db, unsigned headerVersion, Surv
         definitions.insert(std::begin(historyPairSchema), std::end(historyPairSchema));
     if (version >= static_cast<RowId>(componentHistorySchemaVersion))
         definitions.insert(std::begin(historyCountSchema), std::end(historyCountSchema));
+    if (version >= static_cast<RowId>(componentHistorySchemaVersion)
+        && version < static_cast<RowId>(historySchemaVersion))
+        definitions.insert(historyCountSubjectV3);
     if (version == static_cast<RowId>(componentHistorySchemaVersion)) {
         definitions.insert(historyCountComponentV3);
         definitions.insert(historyCountScopeV3);
@@ -974,7 +977,10 @@ void verifyHistorySchemaAndMeta(const Database &db, unsigned headerVersion, Surv
         definitions.insert(std::begin(historyTimelineSchema), std::end(historyTimelineSchema));
     if (version >= static_cast<RowId>(selectionHistorySchemaVersion))
         definitions.insert(std::begin(historySelectionIndexes), std::end(historySelectionIndexes));
-    if (version >= static_cast<RowId>(historySchemaVersion)) definitions.insert(recoveryOccurrenceSchema);
+    if (version >= static_cast<RowId>(recoveryOccurrenceHistorySchemaVersion))
+        definitions.insert(recoveryOccurrenceSchema);
+    if (version >= static_cast<RowId>(historySchemaVersion))
+        definitions.insert(historyCountEditOriginSchema);
 
     Query objects(db, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
         AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
@@ -1917,7 +1923,7 @@ void collectHistorySurvivor(const Database &history, int version, ScratchCompare
         if (kind <= Header || kind >= Section) continue;
         upsertFact(scratch.db, ScratchCompare::Survivor, kind, records.text(1), records.bytes(2));
     }
-    if (version >= static_cast<int>(historySchemaVersion)) {
+    if (version >= static_cast<int>(recoveryOccurrenceHistorySchemaVersion)) {
         Query witnesses(history, "SELECT listen,occurrence FROM history_recovery_occurrence ORDER BY listen");
         while (witnesses.next()) {
             checkStop(cancelled);

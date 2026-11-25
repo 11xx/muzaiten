@@ -10,6 +10,13 @@ inline constexpr auto historyCountComponentV3 = R"(CREATE TABLE history_count_co
         rule TEXT NOT NULL
     ))";
 inline constexpr auto historyCountScopeV3 = "CREATE INDEX history_count_scope ON history_count_component(listener,root)";
+inline constexpr auto historyCountSubjectV3 = "CREATE INDEX history_count_subject ON history_assertion_key(kind,second,third,first)";
+
+inline constexpr auto historyCountEditOriginSchema = R"(CREATE TABLE history_count_edit_origin(
+        origin TEXT NOT NULL,
+        edit TEXT NOT NULL,
+        PRIMARY KEY(origin,edit)
+    ) WITHOUT ROWID)";
 
 inline constexpr const char *historyCountSchema[] = {
     R"(CREATE TABLE history_count_base(
@@ -58,7 +65,6 @@ inline constexpr const char *historyCountSchema[] = {
         PRIMARY KEY(edit,rid)
     ) WITHOUT ROWID)",
     "CREATE INDEX history_count_qualified ON history_evidence(subject_rid) WHERE kind='qualified/1'",
-    "CREATE INDEX history_count_subject ON history_assertion_key(kind,second,third,first)",
     "CREATE INDEX history_count_effect ON ops_dirty_listen(listen_id,seq)",
     R"(CREATE TRIGGER history_count_listen_insert AFTER INSERT ON history_listen BEGIN
         INSERT INTO history_count_base VALUES(new.history_rid,COALESCE(new.recording_id,''),1)

@@ -14,7 +14,7 @@ from tempfile import TemporaryDirectory
 tests = Path(__file__).resolve().parent
 sys.path[:0] = [str(tests), str(tests.parent / "musicdata")]
 
-from check_paired import A1, A2, A5, ACTOR, B, C, H, L, R, Pair, scoped
+from check_paired import A1, A2, A3, A5, ACTOR, B, C, H, L, R, STRANGER, Pair, scoped
 from check_history import MARK, listen
 from check_reader import annotation, link, row
 from check_structure import identity
@@ -397,6 +397,134 @@ def singleton_cancel(make_pair, root):
     print("Cancellation before derived commit preserves one excluded native play on retry and restart")
 
 
+def history_edit_trust_invalidation(make_pair, root):
+    """Origin trust changes invalidate excluded/1 counts sharing a History-only edit."""
+    edit_listen = identity("edit", 1)
+    edit_lineage = identity("edit", 2)
+    stranger_lineage = identity("origin", 7)
+    other_recording = B
+    a4 = identity("listen", 4)
+
+    def seed_pair(path):
+        pair = make_pair(path)
+        pair.call("init")
+        pair.call("trust", "grant-actor", ACTOR, "grant")
+        clear_a1 = annotation(3, A1, kind="excluded/1", state="cleared", at=200,
+                              origin=ACTOR, supersedes=[identity("annotation", 1)])
+        del clear_a1["annotation"]["value"]
+        clear_a4 = annotation(7, a4, kind="excluded/1", state="cleared", at=200,
+                              origin=ACTOR, supersedes=[identity("annotation", 5)])
+        del clear_a4["annotation"]["value"]
+        pair.observe("seed", core=[row("recording"), row("recording", 2)], history=[
+            row("history", listener=L, kind="native"),
+            listen(1, recording=R), listen(2, recording=R), listen(3, recording=R),
+            listen(4, recording=other_recording), listen(5, recording=other_recording),
+            listen(6, recording=other_recording),
+            link(1, A1, A2, "same-listen", state="accepted", origin=ACTOR),
+            link(2, a4, A5, "same-listen", state="accepted", origin=ACTOR),
+            # Co-edited excluded/1 pair on {A1, A2} with a History-only sibling by STRANGER on A3.
+            annotation(1, A1, kind="excluded/1", value={}, at=100, origin=ACTOR, edit=edit_listen),
+            annotation(2, A2, kind="excluded/1", value={}, at=100, origin=ACTOR, edit=edit_listen),
+            clear_a1,
+            annotation(4, A3, kind="org.example.note/1", value="sibling", at=100, origin=STRANGER, edit=edit_listen),
+            # Co-edited excluded/1 pair on {a4, A5} with a History-only sibling by stranger_lineage on H.
+            annotation(5, a4, kind="excluded/1", value={}, at=100, origin=ACTOR, edit=edit_lineage),
+            annotation(6, A5, kind="excluded/1", value={}, at=100, origin=ACTOR, edit=edit_lineage),
+            clear_a4,
+            annotation(8, H, kind="org.example.note/1", value="lineage", at=100, origin=stranger_lineage, edit=edit_lineage),
+        ])
+        with closing(sqlite3.connect(pair.file)) as db:
+            assert db.execute("SELECT count(*) FROM annotation").fetchone() == (0,)
+        return pair
+
+    pair = seed_pair(root / "live")
+    with_listen_stranger = {"origins": [ACTOR, STRANGER]}
+    with_both_strangers = {"origins": [ACTOR, STRANGER, stranger_lineage]}
+    for target in (R, other_recording):
+        before = pair.view(recording=target)
+        assert before == pair.view(recording=target, trust=SELECTED), (target, before)
+        assert before["buckets"]["counted"] == 2 and before["buckets"]["merged"] == 1
+        assert before["buckets"]["exclusion_conflict"] == 0
+
+    # Granting trust to STRANGER makes edit_listen incoherent while edit_lineage remains coherent.
+    pair.call("trust", "grant-stranger", STRANGER, "grant")
+    with closing(sqlite3.connect(pair.history)) as db:
+        assert db.execute("SELECT dirty FROM history_count_cut WHERE singleton=1").fetchone() == (0,)
+    r_after = pair.view(recording=R)
+    assert r_after == pair.view(recording=R, trust=with_listen_stranger), r_after
+    assert r_after["buckets"]["counted"] == 1 and r_after["buckets"]["merged"] == 0
+    assert r_after["buckets"]["exclusion_conflict"] == 2
+    b_after = pair.view(recording=other_recording)
+    assert b_after == pair.view(recording=other_recording, trust=with_listen_stranger), b_after
+    assert b_after["buckets"]["counted"] == 2 and b_after["buckets"]["merged"] == 1
+    assert b_after["buckets"]["exclusion_conflict"] == 2
+    assert pair.view("recording-counts") == pair.view("recording-counts", trust=with_listen_stranger)
+
+    # Granting trust to stranger_lineage also makes edit_lineage incoherent (lineage-subject sibling).
+    pair.call("trust", "grant-lineage-stranger", stranger_lineage, "grant")
+    with closing(sqlite3.connect(pair.history)) as db:
+        assert db.execute("SELECT dirty FROM history_count_cut WHERE singleton=1").fetchone() == (0,)
+    for target in (R, other_recording):
+        granted = pair.view(recording=target)
+        assert granted == pair.view(recording=target, trust=with_both_strangers), (target, granted)
+        assert granted["buckets"]["counted"] == 1 and granted["buckets"]["merged"] == 0
+        assert granted["buckets"]["exclusion_conflict"] == 4
+    assert pair.view("recording-counts") == pair.view("recording-counts", trust=with_both_strangers)
+
+    # Revoking both origins restores edit coherence and persists across reopen.
+    pair.call("trust", "revoke-stranger", STRANGER, "revoke")
+    pair.call("trust", "revoke-lineage-stranger", stranger_lineage, "revoke")
+    with closing(sqlite3.connect(pair.history)) as db:
+        assert db.execute("SELECT dirty FROM history_count_cut WHERE singleton=1").fetchone() == (0,)
+    for target in (R, other_recording):
+        revoked = pair.view(recording=target)
+        assert revoked == pair.view(recording=target, trust=SELECTED), (target, revoked)
+        assert revoked["buckets"]["counted"] == 2 and revoked["buckets"]["merged"] == 1
+        assert revoked["buckets"]["exclusion_conflict"] == 0
+    assert pair.view("recording-counts") == pair.view("recording-counts", trust=SELECTED)
+    pair.verify()
+
+    # Crash recovery across trust invalidation converges to Selected trust on restart.
+    for fault in ("history-before", "history-after", "derived-before", "derived-after"):
+        crashed = seed_pair(root / f"crash-{fault}")
+        crashed.call("trust", "grant-stranger", STRANGER, "grant", fault=fault)
+        recovered = crashed.view(recording=R)
+        assert recovered == crashed.view(recording=R, trust=with_listen_stranger), (fault, recovered)
+        assert recovered["buckets"]["counted"] == 1 and recovered["buckets"]["exclusion_conflict"] == 2
+        crashed.verify()
+
+    # Upgrading an existing v4 History store drops history_count_subject, keeps
+    # ops_history_binding_target, backfills edit origins, and preserves count agreement.
+    upgraded = seed_pair(root / "upgrade-v4")
+    with closing(sqlite3.connect(upgraded.history)) as db:
+        with db:
+            db.execute("DROP TABLE history_count_edit_origin")
+            db.execute("DROP TABLE history_recovery_occurrence")
+            db.execute("DROP INDEX history_lineage_listener")
+            db.execute("DROP INDEX history_link_target")
+            db.execute("DROP TRIGGER history_timeline_native")
+            db.execute("DROP TABLE history_timeline")
+            db.execute("DROP TABLE history_runtime")
+            db.execute("CREATE INDEX history_count_subject ON history_assertion_key(kind,second,third,first)")
+            db.execute("PRAGMA user_version=4")
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    for target in (R, other_recording):
+        assert upgraded.view(recording=target) == upgraded.view(recording=target, trust=SELECTED)
+    with closing(sqlite3.connect(upgraded.history)) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (9,)
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='history_count_subject'").fetchone()
+        assert db.execute("SELECT 1 FROM sqlite_master WHERE name='ops_history_binding_target'").fetchone()
+        origins = set(db.execute("SELECT origin, edit FROM history_count_edit_origin").fetchall())
+        assert origins == {(ACTOR, edit_listen), (STRANGER, edit_listen),
+                           (ACTOR, edit_lineage), (stranger_lineage, edit_lineage)}
+    upgraded.call("trust", "grant-after-upgrade", STRANGER, "grant")
+    after = upgraded.view(recording=R)
+    assert after == upgraded.view(recording=R, trust=with_listen_stranger), after
+    assert after["buckets"]["counted"] == 1 and after["buckets"]["exclusion_conflict"] == 2
+    upgraded.verify()
+    print("History-only co-edited trust invalidation, crash recovery and v4 schema upgrade verified")
+
+
 def schema2(pair):
     """Reopen a populated schema 2 pair, preserving the original ledger and witnesses."""
     statements = ("SELECT * FROM ops_command", "SELECT * FROM ops_pair_receipt", "SELECT * FROM history_record",
@@ -409,7 +537,9 @@ def schema2(pair):
     assert [path.read_bytes() for path in paths] == witnesses
     assert old == _history_rows(pair.history, statements)
     with closing(sqlite3.connect(pair.history)) as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (8,)
+        assert db.execute("PRAGMA user_version").fetchone() == (9,)
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='history_count_subject'").fetchone()
+        assert db.execute("SELECT 1 FROM sqlite_master WHERE name='ops_history_binding_target'").fetchone()
     assert pair.single("listen", A2, "-", R, 1234).split()[1] == "1"
 
 
@@ -444,9 +574,12 @@ def schema3(pair):
     assert pair.view("binding", listen=A5)["entry"]["recording"] == R
     assert old == [private_rows(path) for path in stores]
     assert original == [path.read_bytes() for path in witnesses]
-    for path, version in zip(stores, (20, 8), strict=True):
+    for path, version in zip(stores, (20, 9), strict=True):
         with closing(sqlite3.connect(path)) as db:
             assert db.execute("PRAGMA user_version").fetchone() == (version,)
+            if path == pair.history:
+                assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='history_count_subject'").fetchone()
+                assert db.execute("SELECT 1 FROM sqlite_master WHERE name='ops_history_binding_target'").fetchone()
             if path == pair.file:
                 for table in ("ops_rating_act", "ops_rating_intent", "ops_rating_publication", "ops_queue_doc", "ops_genre_settings"):
                     assert db.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)
@@ -497,6 +630,7 @@ def main():
         out_of_order(make_pair, root / "out-of-order")
         singleton_transitions(make_pair, root / "singleton-transitions")
         singleton_cancel(make_pair, root / "singleton-cancel")
+        history_edit_trust_invalidation(make_pair, root / "edit-trust")
         singleton_cost(make_pair, root / "singleton-cost")
 
 

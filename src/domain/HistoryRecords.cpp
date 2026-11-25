@@ -161,7 +161,11 @@ void indexRevision(const Database &sql, RecordKind kind, RowId row, const Value 
     write(sql, "INSERT INTO history_revision VALUES(?1,?2,?3)", row, *key, textMember(body, "state"));
     if (kind == Annotation) {
         const auto edit = textMember(body, "edit");
-        if (!edit.empty()) write(sql, "INSERT INTO history_count_edit VALUES(?1,?2)", edit, row);
+        if (!edit.empty()) {
+            write(sql, "INSERT INTO history_count_edit VALUES(?1,?2)", edit, row);
+            if (const auto origin = textMember(body, "origin"); !origin.empty())
+                write(sql, "INSERT OR IGNORE INTO history_count_edit_origin VALUES(?1,?2)", origin, edit);
+        }
     }
     affected.insert(*key);
     for (const auto &value : items(member(body, "supersedes"))) {

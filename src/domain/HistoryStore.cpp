@@ -62,6 +62,8 @@ unsigned verifySchema(const Database &sql)
         definitions.insert(std::begin(historyPairSchema), std::end(historyPairSchema));
     if (version >= componentHistorySchemaVersion)
         definitions.insert(std::begin(historyCountSchema), std::end(historyCountSchema));
+    if (version >= componentHistorySchemaVersion && version < historySchemaVersion)
+        definitions.insert(historyCountSubjectV3);
     if (version == componentHistorySchemaVersion) {
         definitions.insert(historyCountComponentV3);
         definitions.insert(historyCountScopeV3);
@@ -74,7 +76,10 @@ unsigned verifySchema(const Database &sql)
         definitions.insert(std::begin(historyTimelineSchema), std::end(historyTimelineSchema));
     if (version >= selectionHistorySchemaVersion)
         definitions.insert(std::begin(historySelectionIndexes), std::end(historySelectionIndexes));
-    if (version >= historySchemaVersion) definitions.insert(recoveryOccurrenceSchema);
+    if (version >= recoveryOccurrenceHistorySchemaVersion)
+        definitions.insert(recoveryOccurrenceSchema);
+    if (version >= historySchemaVersion)
+        definitions.insert(historyCountEditOriginSchema);
     Query objects(sql, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
         AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
     while (objects.next())
@@ -145,6 +150,22 @@ void installSelectionIndexes(const Database &sql)
 void installRecoveryOccurrence(const Database &sql)
 {
     sql.exec(recoveryOccurrenceSchema);
+    sql.exec(("PRAGMA user_version=" + std::to_string(recoveryOccurrenceHistorySchemaVersion)).c_str());
+}
+
+void upgradeCountEditOrigin(const Database &sql)
+{
+    sql.exec("DROP INDEX IF EXISTS history_count_subject");
+    sql.exec(historyCountEditOriginSchema);
+    Query edits(sql, "SELECT e.edit,r.body FROM history_count_edit e JOIN history_record r USING(rid)");
+    while (edits.next()) {
+        const auto body = decodeRecord(edits.bytes(1), CatalogueBatch::maxRecordBytes * 4);
+        if (const auto origin = textMember(body, "origin"); !origin.empty())
+            write(sql, "INSERT OR IGNORE INTO history_count_edit_origin VALUES(?1,?2)", origin, edits.text(0));
+    }
+    sql.exec(R"(INSERT OR IGNORE INTO history_count_dirty
+        SELECT k.second FROM history_count_edit e JOIN history_revision v USING(rid)
+        JOIN history_assertion_key k USING(k) WHERE k.kind='annotation' AND k.third='excluded/1')");
     sql.exec(("PRAGMA user_version=" + std::to_string(historySchemaVersion)).c_str());
 }
 
@@ -158,6 +179,7 @@ void initialize(const Database &sql, const CoreInstallation &partner)
     installTimelineIndex(sql);
     installSelectionIndexes(sql);
     installRecoveryOccurrence(sql);
+    upgradeCountEditOrigin(sql);
     write(sql, "INSERT INTO history_meta VALUES(1,?1,?2,?3,?4,0,NULL)",
         partner.localGeneration, partner.listener, TypeId::mint("origin").format(), partner.writerOrigin);
     sql.exec(("PRAGMA application_id=" + std::to_string(historyApplicationId)).c_str());
@@ -337,7 +359,8 @@ CoreResult<HistoryStore> HistoryStore::open(const HistoryPath &path, HistoryOpen
                     if (version < runtimeHistorySchemaVersion) installRuntimeSchema(sql);
                     if (version < timelineHistorySchemaVersion) installTimelineIndex(sql);
                     if (version < selectionHistorySchemaVersion) installSelectionIndexes(sql);
-                    installRecoveryOccurrence(sql);
+                    if (version < recoveryOccurrenceHistorySchemaVersion) installRecoveryOccurrence(sql);
+                    if (version < historySchemaVersion) upgradeCountEditOrigin(sql);
                     migration.commit();
                 }
             }
@@ -370,7 +393,7 @@ CoreResult<std::optional<std::string>> HistoryStore::listenOccurrence(std::strin
         const auto body = decodeRecord(held->body);
         const auto occurrence = textMember(body, "occurrence");
         if (!occurrence.empty()) return std::string(occurrence);
-        if (pragma(sql, "PRAGMA user_version") < historySchemaVersion) return std::nullopt;
+        if (pragma(sql, "PRAGMA user_version") < recoveryOccurrenceHistorySchemaVersion) return std::nullopt;
         Query retained(sql, "SELECT occurrence FROM history_recovery_occurrence WHERE listen=?1", listen);
         return retained.next() ? std::optional(std::string(retained.text(0))) : std::nullopt;
     });

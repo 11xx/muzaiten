@@ -417,7 +417,7 @@ def rewind_schema(root):
         db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     before = pair.history.read_bytes()
     pair.single("listen", A2, "-", R, 1234)
-    assert state(pair.history, "PRAGMA user_version") == [[(8,)]]
+    assert state(pair.history, "PRAGMA user_version") == [[(9,)]]
     pair.history.write_bytes(before)
     pair.call("read", fail="acknowledged write witness")
     assert state(pair.history, "PRAGMA user_version") == [[(2,)]]
@@ -432,25 +432,29 @@ def migrate_history4(root):
     cut = pair.cut()
     with closing(sqlite3.connect(pair.history)) as db:
         with db:
+            db.execute("DROP TABLE history_count_edit_origin")
             db.execute("DROP INDEX history_lineage_listener")
             db.execute("DROP INDEX history_link_target")
             db.execute("DROP TRIGGER history_timeline_native")
             db.execute("DROP TABLE history_timeline")
             db.execute("DROP TABLE history_runtime")
             db.execute("DROP TABLE history_recovery_occurrence")
+            db.execute("CREATE INDEX history_count_subject ON history_assertion_key(kind,second,third,first)")
             db.execute("PRAGMA user_version=4")
         db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     paths = (pair.file, pair.history)
 
     def rows(path):
         with closing(sqlite3.connect(path)) as db:
-            names = db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT IN ('history_runtime','history_timeline','history_recovery_occurrence')")
+            names = db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT IN ('history_runtime','history_timeline','history_recovery_occurrence','history_count_edit_origin')")
             return {name: db.execute(f'SELECT * FROM "{name}" ORDER BY 1').fetchall() for name, in names}
 
     before = [rows(path) for path in paths]
     stamps = [Path(f"{path}.accepted").read_bytes() for path in paths]
     assert pair.cut() == cut
-    assert state(pair.history, "PRAGMA user_version") == [[(8,)]]
+    assert state(pair.history, "PRAGMA user_version") == [[(9,)]]
+    assert state(pair.history, "SELECT 1 FROM sqlite_master WHERE name='history_count_subject'",
+                 "SELECT 1 FROM sqlite_master WHERE name='ops_history_binding_target'") == [[], [(1,)]]
     assert [rows(path) for path in paths] == before
     assert [Path(f"{path}.accepted").read_bytes() for path in paths] == stamps
     assert pair.single("listen", A2, "-", R, 1234).split()[:2] == [original.split()[0], "1"]
@@ -483,7 +487,7 @@ def migrate(root):
             db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         Path(f"{store}.accepted").unlink()
     assert pair.cut() == "cut 2 2 0 0 0 0 1"
-    for store, previous, version in zip((pair.file, pair.history), prior, (20, 8)):
+    for store, previous, version in zip((pair.file, pair.history), prior, (20, 9)):
         with closing(sqlite3.connect(store)) as db:
             assert rows(db) == previous
             assert db.execute("PRAGMA user_version").fetchone() == (version,)
