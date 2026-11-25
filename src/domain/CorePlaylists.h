@@ -29,8 +29,31 @@ void remapPlaylistHistorySources(musicdata::RecordKind kind, musicdata::Value &b
     const std::vector<std::size_t> &sourceMap);
 void validatePlaylistCoordinates(const Database &db, std::int64_t playlistRow, const musicdata::Value &header,
     const std::function<void()> &checkStop);
+struct ActiveSectionRow {
+    musicdata::RecordKind kind;
+    std::int64_t seq = 0;
+    std::string id;
+    musicdata::Bytes body;
+};
+struct ActiveSectionPartition {
+    std::vector<ActiveSectionRow> wirePlaces;
+    std::vector<ActiveSectionRow> archivedFormers;
+    std::vector<ActiveSectionRow> wireControls;
+};
+struct RetiredSourceRow {
+    musicdata::RecordKind kind;
+    std::string id;
+    musicdata::Bytes body;
+};
+ActiveSectionPartition partitionActiveSectionRows(const Database &db, std::int64_t playlistRow,
+    const musicdata::Value &header, const std::function<void()> &checkStop);
+void mergeRetiredHistoricalContext(const Database &db, std::int64_t playlistRow, std::string_view playlistId,
+    musicdata::Value &heldHeader, const musicdata::Value *ancestorSources,
+    const std::vector<RetiredSourceRow> &ancestorPlaces, const std::vector<RetiredSourceRow> &ancestorControls,
+    bool mergeControls, const std::function<void()> &checkStop);
 void restoreArchivedOrderRow(const Database &db, std::string_view playlist, musicdata::RecordKind kind,
     std::int64_t sequence, musicdata::ByteView bytes);
+bool restoreArchivedActiveFormer(const Database &db, std::string_view playlist, musicdata::ByteView bytes);
 musicdata::Bytes queueFingerprint(const QueueCommand &command, std::optional<std::uint64_t> frontier);
 CoreCommandOutcome writeQueue(const Database &db, const QueueCommand &command, const std::function<bool()> &cancelled);
 void projectReplayedQueueAppend(const Database &db, CoreCommandOutcome &outcome);

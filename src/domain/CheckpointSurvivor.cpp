@@ -1809,33 +1809,37 @@ void collectCoreSurvivor(const Database &core, int version, ScratchCompare &scra
             write(scratch.db, "INSERT INTO section_row VALUES(1,?1,?2,0,'',?3)",
                 playlist, static_cast<RowId>(Section), ByteView(headerBytes));
 
-            Query places(core, R"(SELECT o.current,o.place,i.public_id,o.body
-                FROM occurrence o JOIN identity i ON i.rid=o.occurrence_rid WHERE o.playlist_rid=?1)", row);
-            while (places.next()) {
-                checkStop(cancelled);
-                const auto kind = places.integer(0) ? Occurrence : Former;
-                const auto bodyBytes = places.bytes(3);
-                if (retired) {
+            if (retired) {
+                Query places(core, R"(SELECT o.current,o.place,i.public_id,o.body
+                    FROM occurrence o JOIN identity i ON i.rid=o.occurrence_rid WHERE o.playlist_rid=?1)", row);
+                while (places.next()) {
+                    checkStop(cancelled);
+                    const auto kind = places.integer(0) ? Occurrence : Former;
                     write(scratch.db, "INSERT OR IGNORE INTO retired_row VALUES(1,?1,?2,?3,?4)",
-                        playlist, static_cast<RowId>(kind), places.null(1) ? RowId(-1) : places.integer(1), bodyBytes);
-                } else {
-                    const auto seq = places.null(1) ? RowId(0) : places.integer(1);
-                    const auto order = kind == Former ? places.text(2) : std::string_view{};
-                    write(scratch.db, "INSERT INTO section_row VALUES(1,?1,?2,?3,?4,?5)",
-                        playlist, static_cast<RowId>(kind), seq, order, bodyBytes);
+                        playlist, static_cast<RowId>(kind), places.null(1) ? RowId(-1) : places.integer(1), places.bytes(3));
                 }
-            }
-            Query revisions(core, "SELECT seq,kind,body FROM playlist_history WHERE playlist_rid=?1", row);
-            while (revisions.next()) {
-                checkStop(cancelled);
-                const auto kind = recordKind(revisions.text(1));
-                const auto bodyBytes = revisions.bytes(2);
-                if (retired) {
+                Query revisions(core, "SELECT seq,kind,body FROM playlist_history WHERE playlist_rid=?1", row);
+                while (revisions.next()) {
+                    checkStop(cancelled);
+                    const auto kind = recordKind(revisions.text(1));
                     write(scratch.db, "INSERT OR IGNORE INTO retired_row VALUES(1,?1,?2,?3,?4)",
-                        playlist, static_cast<RowId>(kind), revisions.integer(0), bodyBytes);
-                } else {
+                        playlist, static_cast<RowId>(kind), revisions.integer(0), revisions.bytes(2));
+                }
+            } else {
+                const auto part = partitionActiveSectionRows(core, row, header, [&] { checkStop(cancelled); });
+                for (const auto &placeRow : part.wirePlaces) {
+                    write(scratch.db, "INSERT INTO section_row VALUES(1,?1,?2,?3,?4,?5)",
+                        playlist, static_cast<RowId>(placeRow.kind), placeRow.seq,
+                        placeRow.kind == Former ? std::string_view(placeRow.id) : std::string_view{},
+                        ByteView(placeRow.body));
+                }
+                for (const auto &formerRow : part.archivedFormers) {
+                    write(scratch.db, "INSERT OR IGNORE INTO retired_row VALUES(1,?1,?2,-1,?3)",
+                        playlist, static_cast<RowId>(Former), ByteView(formerRow.body));
+                }
+                for (const auto &ctrlRow : part.wireControls) {
                     write(scratch.db, "INSERT INTO section_row VALUES(1,?1,?2,?3,'',?4)",
-                        playlist, static_cast<RowId>(kind), revisions.integer(0), bodyBytes);
+                        playlist, static_cast<RowId>(ctrlRow.kind), ctrlRow.seq, ByteView(ctrlRow.body));
                 }
             }
         }

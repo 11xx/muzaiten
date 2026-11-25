@@ -213,7 +213,24 @@ void CheckpointInventory::collectPortable(const Database &core, std::string_view
             ORDER BY seq)", proposals.integer(5), proposals.bytes(6));
         while (rows.next()) {
             check();
-            archivePortable(proposalKind, proposals.text(0), payload(rows.text(0), rows.integer(1), rows.bytes(2)));
+            const auto recKind = recordKind(rows.text(0));
+            auto recBody = decodeRecord(rows.bytes(2));
+            if (recKind == Occurrence || recKind == Former || recKind == Version
+                || recKind == Revision || recKind == Proposal) {
+                if (const auto recId = textMember(recBody, "id"); !recId.empty())
+                    write(db, "INSERT OR IGNORE INTO archived_target VALUES(?1)", recId);
+            } else if (recKind == Trace) {
+                for (const auto &episode : items(member(recBody, "episodes"))) {
+                    if (const auto epId = textMember(episode, "id"); !epId.empty())
+                        write(db, "INSERT OR IGNORE INTO archived_target VALUES(?1)", epId);
+                }
+            }
+            auto value = object();
+            setMember(value, "digest", stringValue(proposals.text(1)));
+            setMember(value, "record", stringValue(rows.text(0)));
+            setMember(value, "sequence", signedNumber(rows.integer(1)));
+            setMember(value, "body", std::move(recBody));
+            archivePortable(proposalKind, proposals.text(0), std::move(value));
         }
     }
 }
@@ -291,26 +308,19 @@ void CheckpointInventory::collectSections(const Database &core, const Check &che
         addQueueMetadata(header, sections);
         section(Held, id, Section, 0, {}, encodeNamed(Section, header));
 
-        Query places(core, R"(SELECT o.current,o.place,i.public_id,o.body
-            FROM occurrence o JOIN identity i ON i.rid=o.occurrence_rid WHERE o.playlist_rid=?1)", row);
-        while (places.next()) {
-            const auto kind = places.integer(0) ? Occurrence : Former;
-            if (retired) {
+        if (retired) {
+            Query places(core, R"(SELECT o.current,o.place,i.public_id,o.body
+                FROM occurrence o JOIN identity i ON i.rid=o.occurrence_rid WHERE o.playlist_rid=?1)", row);
+            while (places.next()) {
+                const auto kind = places.integer(0) ? Occurrence : Former;
                 write(db, "INSERT OR IGNORE INTO archived_target VALUES(?1)", places.text(2));
                 archivePlace(id, kind, places.null(1) ? -1 : places.integer(1), places.bytes(3));
-            } else {
-                write(db, "INSERT OR IGNORE INTO place VALUES(?1)", places.text(2));
-                auto body = decodeRecord(places.bytes(3));
-                section(Held, id, kind, places.integer(1), kind == Former ? places.text(2) : std::string_view{},
-                    encodeNamed(kind, body));
             }
-        }
-        Query revisions(core, "SELECT seq,kind,body,record_id FROM playlist_history WHERE playlist_rid=?1", row);
-        while (revisions.next()) {
-            const auto kind = recordKind(revisions.text(1));
-            if (kind < Version || kind > Binding)
-                fail(CoreErrorCode::Rejected, "Unrecognized checkpoint playlist control");
-            if (retired) {
+            Query revisions(core, "SELECT seq,kind,body,record_id FROM playlist_history WHERE playlist_rid=?1", row);
+            while (revisions.next()) {
+                const auto kind = recordKind(revisions.text(1));
+                if (kind < Version || kind > Binding)
+                    fail(CoreErrorCode::Rejected, "Unrecognized checkpoint playlist control");
                 if (!revisions.null(3))
                     write(db, "INSERT OR IGNORE INTO archived_target VALUES(?1)", revisions.text(3));
                 if (kind == Trace) {
@@ -319,14 +329,29 @@ void CheckpointInventory::collectSections(const Database &core, const Check &che
                         write(db, "INSERT OR IGNORE INTO archived_target VALUES(?1)", textMember(episode, "id"));
                 }
                 archivePlace(id, kind, revisions.integer(0), revisions.bytes(2));
-            } else {
-                auto body = decodeRecord(revisions.bytes(2));
-                if (!revisions.null(3))
-                    write(db, "INSERT OR IGNORE INTO section_target VALUES(?1)", revisions.text(3));
-                if (kind == Trace)
+            }
+        } else {
+            const auto part = partitionActiveSectionRows(core, row, header, check);
+            for (const auto &placeRow : part.wirePlaces) {
+                write(db, "INSERT OR IGNORE INTO place VALUES(?1)", placeRow.id);
+                auto body = decodeRecord(placeRow.body);
+                section(Held, id, placeRow.kind, placeRow.seq,
+                    placeRow.kind == Former ? std::string_view(placeRow.id) : std::string_view{},
+                    encodeNamed(placeRow.kind, body));
+            }
+            for (const auto &formerRow : part.archivedFormers) {
+                write(db, "INSERT OR IGNORE INTO archived_target VALUES(?1)", formerRow.id);
+                archivePlace(id, Former, -1, formerRow.body);
+            }
+            for (const auto &ctrlRow : part.wireControls) {
+                auto body = decodeRecord(ctrlRow.body);
+                if (!ctrlRow.id.empty())
+                    write(db, "INSERT OR IGNORE INTO section_target VALUES(?1)", ctrlRow.id);
+                if (ctrlRow.kind == Trace) {
                     for (const auto &episode : items(member(body, "episodes")))
                         write(db, "INSERT OR IGNORE INTO section_target VALUES(?1)", textMember(episode, "id"));
-                section(Held, id, kind, revisions.integer(0), {}, encodeNamed(kind, body));
+                }
+                section(Held, id, ctrlRow.kind, ctrlRow.seq, {}, encodeNamed(ctrlRow.kind, body));
             }
         }
     }
@@ -670,8 +695,12 @@ void CheckpointInventory::placeListenWitnesses(const std::function<bool()> &canc
         if (existing && !compatibleField && !legacyOmission)
             fail(CoreErrorCode::RecoveryRequired, "A protected listen has a different occurrence witness");
 
-        if (hadFallback || !useStandardField)
+        if (hadFallback || !useStandardField) {
+            if (!defined && !Query(db, "SELECT 1 FROM archived_target WHERE id=?1", place).next())
+                fail(CoreErrorCode::RecoveryRequired,
+                    "Cannot publish checkpoint losslessly. A listen references an occurrence absent from the checkpoint");
             shared(Held, Ext, fallback, encodeNamed(Ext, fallback));
+        }
         if (useStandardField) continue;
 
         auto current = decodeRecord(rows.bytes(2));
@@ -688,7 +717,8 @@ bool CheckpointInventory::compareAdvance(const std::function<bool()> &cancelled)
 {
     // Missing rows must never be silently interpreted as deletion. Whole
     // sections represent retirement explicitly, including evicted queues.
-    if (Query(db, R"(SELECT 1 FROM fact old WHERE old.side=1 AND NOT EXISTS
+    if (Query(db, R"(SELECT 1 FROM fact old WHERE old.side=1
+        AND old.ext<>'org.muzaiten.recovery-retired-section-row/1' AND NOT EXISTS
         (SELECT 1 FROM fact cur WHERE cur.side=0 AND cur.kind=old.kind AND cur.key=old.key) LIMIT 1)").next() ||
         Query(db, R"(SELECT 1 FROM section old WHERE old.side=1 AND old.kind=18 AND NOT EXISTS
         (SELECT 1 FROM section cur WHERE cur.side=0 AND cur.id=old.id AND cur.kind=18) LIMIT 1)").next())
