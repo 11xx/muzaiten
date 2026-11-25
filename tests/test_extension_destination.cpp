@@ -3,6 +3,7 @@
 #include "core/MediaRef.h"
 #include "db/Database.h"
 #include "db/SettingsMirror.h"
+#include "extensions/ExtensionArtworkWorker.h"
 #include "extensions/ExtensionHost.h"
 #include "scanner/ArtworkCache.h"
 #include "ui/AlbumArtView.h"
@@ -15,6 +16,7 @@
 
 #include <QAction>
 #include <QApplication>
+#include <QDeadlineTimer>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QEventLoop>
@@ -27,6 +29,7 @@
 #include <QListWidget>
 #include <QMenu>
 #include <QPushButton>
+#include <QScopeGuard>
 #include <QScrollBar>
 #include <QSignalSpy>
 #include <QSqlQuery>
@@ -34,7 +37,10 @@
 #include <QTemporaryDir>
 #include <QTimer>
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <sys/resource.h>
+#include <thread>
 
 using namespace Qt::StringLiterals;
 namespace {
@@ -1181,13 +1187,19 @@ private slots:
             QSignalSpy offerChanged(&host, &ExtensionHost::playbackArtworkChanged);
             QSignalSpy coverReady(&host, &ExtensionHost::playbackArtworkReady);
             std::optional<bool> shutdownClean;
+            std::optional<bool> nestedShutdownClean;
+            QObject::connect(&host, &ExtensionHost::playbackArtworkChanged, &host, [&] {
+                host.shutdown(std::chrono::milliseconds(1500), [&](bool clean) { nestedShutdownClean = clean; });
+            }, Qt::DirectConnection);
             QElapsedTimer timer;
             timer.start();
             host.shutdown(std::chrono::milliseconds(1500), [&](bool clean) { shutdownClean = clean; });
             QVERIFY(host.playbackArtwork().handle.isNull());
             QCOMPARE(offerChanged.size(), 1);
-            QTRY_VERIFY(shutdownClean.has_value());
+            QVERIFY(!nestedShutdownClean.has_value() || *nestedShutdownClean);
+            QTRY_VERIFY(shutdownClean.has_value() && nestedShutdownClean.has_value());
             QCOMPARE(*shutdownClean, true);
+            QCOMPARE(*nestedShutdownClean, true);
             QVERIFY2(timer.elapsed() < 1200, qPrintable(QString::number(timer.elapsed())));
             QCOMPARE(coverReady.size(), 0);
         }
@@ -1209,11 +1221,34 @@ private slots:
             QVERIFY(runtime.drain());
             runtime.core().player()->playAt(0);
             QTRY_VERIFY(!host.playbackArtwork().handle.isNull());
-            host.requestPlaybackArtwork(host.playbackArtwork().handle, {});
-            QTRY_VERIFY(fixture.traffic(amber).contains(u"staged-count:1"_s));
 
+            // Arm observers before triggering the request and hold the worker
+            // after decode admission until shutdown cancels its permit.
             QSignalSpy offerChanged(&host, &ExtensionHost::playbackArtworkChanged);
             QSignalSpy coverReady(&host, &ExtensionHost::playbackArtworkReady);
+            struct DecodeSync {
+                std::atomic_bool admitted{false};
+                std::atomic_bool sawCanceled{false};
+                std::atomic_bool release{false};
+            };
+            auto sync = std::make_shared<DecodeSync>();
+            ExtensionArtwork::setDecodeHookForTesting([sync](const ExtensionArtwork::Permit &permit) {
+                sync->admitted.store(true, std::memory_order_release);
+                const QDeadlineTimer safety(5000);
+                while (!sync->release.load(std::memory_order_acquire) && permit.active() && !safety.hasExpired()) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                sync->sawCanceled.store(!permit.active(), std::memory_order_release);
+            });
+            const auto clearDecodeHook = qScopeGuard([sync] {
+                sync->release.store(true, std::memory_order_release);
+                ExtensionArtwork::setDecodeHookForTesting({});
+            });
+
+            host.requestPlaybackArtwork(host.playbackArtwork().handle, {});
+            QTRY_VERIFY(sync->admitted.load(std::memory_order_acquire));
+            QCOMPARE(coverReady.size(), 0);
+
             std::optional<bool> shutdownClean;
             QElapsedTimer timer;
             timer.start();
@@ -1222,8 +1257,10 @@ private slots:
             QCOMPARE(offerChanged.size(), 1);
             QTRY_VERIFY(shutdownClean.has_value());
             QCOMPARE(*shutdownClean, true);
+            QVERIFY(sync->sawCanceled.load(std::memory_order_acquire));
             QVERIFY2(timer.elapsed() < 1200, qPrintable(QString::number(timer.elapsed())));
             QCOMPARE(coverReady.size(), 0);
+            QCOMPARE(fixture.traffic(amber).count(u"removed:large"_s), 0);
         }
 
         // Direct ExtensionHost::shutdown() while a playback artwork request is

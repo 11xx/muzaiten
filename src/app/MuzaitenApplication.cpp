@@ -1,5 +1,6 @@
 #include "app/MuzaitenApplication.h"
 
+#include "app/ShutdownSignalGuard.h"
 #include "core/Version.h"
 #include "ui/DesktopShell.h"
 #include "runtime/CoreClient.h"
@@ -24,119 +25,16 @@
 #include <QLoggingCategory>
 #include <QPointer>
 #include <QRegularExpression>
-#include <QSocketNotifier>
 #include <QStandardPaths>
 #include <QTimer>
 #include <QMessageBox>
 #include <QProcess>
-#include <atomic>
-#include <cerrno>
-#include <csignal>
-#include <fcntl.h>
 #include <functional>
 #include <QTextStream>
-#include <unistd.h>
 
 #include <taglib/tdebuglistener.h>
 
 namespace {
-
-std::atomic<int> g_shutdownSignalWriteFd{-1};
-std::atomic<bool> g_shutdownSignalReceived{false};
-static_assert(std::atomic<int>::is_always_lock_free);
-static_assert(std::atomic<bool>::is_always_lock_free);
-
-void handleShutdownSignal(int sig)
-{
-    const int savedErrno = errno;
-    if (g_shutdownSignalReceived.exchange(true, std::memory_order_acq_rel)) {
-        struct sigaction dfl{};
-        dfl.sa_handler = SIG_DFL;
-        sigemptyset(&dfl.sa_mask);
-        ::sigaction(sig, &dfl, nullptr);
-        ::raise(sig);
-        errno = savedErrno;
-        return;
-    }
-    const int fd = g_shutdownSignalWriteFd.load(std::memory_order_acquire);
-    if (fd >= 0) {
-        const unsigned char byte = static_cast<unsigned char>(sig);
-        const ssize_t written = ::write(fd, &byte, 1);
-        (void)written;
-    }
-    errno = savedErrno;
-}
-
-class ShutdownSignalGuard final {
-public:
-    ShutdownSignalGuard(QObject *parent, std::function<void()> onShutdown)
-        : m_onShutdown(std::move(onShutdown))
-    {
-        if (::pipe2(m_fds, O_NONBLOCK | O_CLOEXEC) != 0) {
-            m_fds[0] = -1;
-            m_fds[1] = -1;
-            return;
-        }
-        g_shutdownSignalReceived.store(false, std::memory_order_release);
-        g_shutdownSignalWriteFd.store(m_fds[1], std::memory_order_release);
-
-        struct sigaction action{};
-        action.sa_handler = handleShutdownSignal;
-        sigemptyset(&action.sa_mask);
-        action.sa_flags = SA_RESTART;
-        if (::sigaction(SIGTERM, &action, &m_oldTerm) == 0) {
-            m_installedTerm = true;
-        }
-        if (::sigaction(SIGINT, &action, &m_oldInt) == 0) {
-            m_installedInt = true;
-        }
-
-        m_notifier = new QSocketNotifier(m_fds[0], QSocketNotifier::Read, parent);
-        QObject::connect(m_notifier, &QSocketNotifier::activated, parent, [this] {
-            char buffer[32];
-            while (::read(m_fds[0], buffer, sizeof(buffer)) > 0) {
-            }
-            if (m_onShutdown) {
-                m_onShutdown();
-            }
-        });
-    }
-
-    ~ShutdownSignalGuard()
-    {
-        if (m_notifier != nullptr) {
-            m_notifier->setEnabled(false);
-            delete m_notifier;
-            m_notifier = nullptr;
-        }
-        if (m_installedTerm) {
-            ::sigaction(SIGTERM, &m_oldTerm, nullptr);
-        }
-        if (m_installedInt) {
-            ::sigaction(SIGINT, &m_oldInt, nullptr);
-        }
-        g_shutdownSignalWriteFd.store(-1, std::memory_order_release);
-        g_shutdownSignalReceived.store(false, std::memory_order_release);
-        if (m_fds[0] >= 0) {
-            ::close(m_fds[0]);
-        }
-        if (m_fds[1] >= 0) {
-            ::close(m_fds[1]);
-        }
-    }
-
-    ShutdownSignalGuard(const ShutdownSignalGuard &) = delete;
-    ShutdownSignalGuard &operator=(const ShutdownSignalGuard &) = delete;
-
-private:
-    std::function<void()> m_onShutdown;
-    int m_fds[2]{-1, -1};
-    struct sigaction m_oldTerm{};
-    struct sigaction m_oldInt{};
-    bool m_installedTerm = false;
-    bool m_installedInt = false;
-    QSocketNotifier *m_notifier = nullptr;
-};
 
 class TagLibQtDebugListener final : public TagLib::DebugListener {
 public:

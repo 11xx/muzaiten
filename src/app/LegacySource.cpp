@@ -9,6 +9,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QLockFile>
+#include <QSet>
 #include <QStorageInfo>
 #include <QUrl>
 #include <QtEndian>
@@ -466,6 +467,25 @@ public:
         next(prepare("SELECT " + columns + " FROM main." + name + " LIMIT 0"));
     }
 
+    void tableSchema(const QByteArray &name, const QByteArray &columns) const
+    {
+        if (!object("table", name)) fail(QStringLiteral("Unrecognized database schema. Expected table %1.").arg(QString::fromLatin1(name)));
+        QSet<QByteArray> actual;
+        const auto query = prepare("PRAGMA main.table_info(" + name + ")");
+        while (next(query)) {
+            const auto *column = reinterpret_cast<const char *>(sqlite3_column_text(query.get(), 1));
+            if (column != nullptr) {
+                actual.insert(QByteArray(column, sqlite3_column_bytes(query.get(), 1)).toLower());
+            }
+        }
+        for (const auto &raw : columns.split(',')) {
+            const auto column = raw.trimmed().toLower();
+            if (!column.isEmpty() && !actual.contains(column)) {
+                fail(QStringLiteral("Unrecognized database schema or unreadable SQLite contents"));
+            }
+        }
+    }
+
     qint64 count(const QByteArray &sql) const
     {
         const auto query = prepare(sql);
@@ -525,14 +545,20 @@ int ReadStore::version(bool allowEmpty, bool legacyStores) const
     if (!supported) fail(QStringLiteral("Unsupported schema version %1").arg(value));
 
     switch (m_store) {
-    case Store::Library:
+    case Store::Library: {
         table("schema_migrations", "version, applied_at");
+        static constexpr auto trackColumns =
+            "id, path, title, artist_name, album_title, filename, duration_ms, codec, "
+            "file_size, file_mtime, scanned_at, scan_error, rating_0_100, rating_source, "
+            "missing, missing_since, musicbrainz_recording_id, metadata_scanned, album_id, "
+            "album_artist_name, date, original_date, musicbrainz_release_id, musicbrainz_track_id, "
+            "track_number, disc_number, sample_rate_hz, bitrate_kbps, channels, bit_depth";
         if (legacyStores) {
-            table("tracks", "id, path, title, artist_name, album_title, filename, duration_ms, codec, "
-                            "file_size, file_mtime, scanned_at, scan_error, rating_0_100, rating_source, "
-                            "missing, missing_since, musicbrainz_recording_id, metadata_scanned, album_id, "
-                            "album_artist_name, date, original_date, musicbrainz_release_id, musicbrainz_track_id, "
-                            "track_number, disc_number, sample_rate_hz, bitrate_kbps, channels, bit_depth");
+            table("tracks", trackColumns);
+        } else {
+            // Selected-generation preflight validates the runtime tracks table
+            // using SQLite schema metadata without issuing a SELECT on tracks.
+            tableSchema("tracks", trackColumns);
         }
         table("albums", "id, musicbrainz_release_group_id");
         table("track_genres", "track_id, genre, genre_folded");
@@ -560,6 +586,7 @@ int ReadStore::version(bool allowEmpty, bool legacyStores) const
             fail(QStringLiteral("Library schema 19 has schema 20 MPD objects"));
         }
         break;
+    }
     case Store::Playlists: {
         table("schema_migrations", "version, applied_at");
         table("playlists", "id, name, comment, created_at, updated_at");

@@ -1,6 +1,8 @@
 #include "ipc/IpcServer.h"
 
+#include <QDateTime>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLockFile>
@@ -12,7 +14,10 @@
 
 #include <cerrno>
 #include <cstring>
+#include <ctime>
+#include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -58,6 +63,7 @@ private slots:
     void secondServerCannotStealLiveSocket();
     void recoversFreshDeadPidLockFile();
     void refusesLockFileOwnedByLiveProcess();
+    void recoversAgedIncompleteLockFile();
     void rejectsOversizedCompleteRequest();
     void deferredReplyKeepsRequestOrder();
 
@@ -249,6 +255,26 @@ void IpcServerTest::refusesLockFileOwnedByLiveProcess()
     IpcServer contender;
     QVERIFY(!contender.listen(path));
     QVERIFY(contender.lastError().contains(lockPath));
+}
+
+void IpcServerTest::recoversAgedIncompleteLockFile()
+{
+    const QString path = m_dir.filePath(QStringLiteral("aged-incomplete.sock"));
+    const QString lockPath = path + QStringLiteral(".lock");
+    {
+        QFile incomplete(lockPath);
+        QVERIFY(incomplete.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        incomplete.close();
+    }
+    const QByteArray nativeLock = QFile::encodeName(lockPath);
+    const std::time_t agedSeconds = std::time(nullptr) - 300;
+    const timespec times[2]{{agedSeconds, 0}, {agedSeconds, 0}};
+    QCOMPARE(::utimensat(AT_FDCWD, nativeLock.constData(), times, 0), 0);
+    QCOMPARE(QFileInfo(lockPath).size(), 0);
+    QVERIFY(QFileInfo(lockPath).lastModified().secsTo(QDateTime::currentDateTimeUtc()) >= 240);
+
+    IpcServer recovered;
+    QVERIFY2(recovered.listen(path), qPrintable(recovered.lastError()));
 }
 
 // Claim: a handler that defers its reply answers the request through the

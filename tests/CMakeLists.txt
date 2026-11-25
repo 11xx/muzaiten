@@ -922,6 +922,14 @@ target_compile_features(test_ipc_server PRIVATE cxx_std_26)
 add_test(NAME test_ipc_server COMMAND test_ipc_server)
 set_tests_properties(test_ipc_server PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
+add_executable(test_shutdown_signal_guard
+    test_shutdown_signal_guard.cpp
+)
+target_include_directories(test_shutdown_signal_guard PRIVATE ../src)
+target_link_libraries(test_shutdown_signal_guard PRIVATE muzaiten_core Qt6::Core Qt6::Test)
+target_compile_features(test_shutdown_signal_guard PRIVATE cxx_std_26)
+add_test(NAME test_shutdown_signal_guard COMMAND test_shutdown_signal_guard)
+
 add_executable(test_idle_release_controller
     test_idle_release_controller.cpp
 )

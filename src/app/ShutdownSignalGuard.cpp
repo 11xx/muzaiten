@@ -1,0 +1,135 @@
+#include "app/ShutdownSignalGuard.h"
+
+#include <QObject>
+#include <QSocketNotifier>
+
+#include <atomic>
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#include <utility>
+
+namespace {
+
+struct ProcessSignalChannel {
+    int readFd = -1;
+    int writeFd = -1;
+
+    ProcessSignalChannel() noexcept
+    {
+        int fds[2]{-1, -1};
+        if (::pipe2(fds, O_NONBLOCK | O_CLOEXEC) == 0) {
+            readFd = fds[0];
+            writeFd = fds[1];
+        }
+    }
+
+    // Keep both descriptors open for the process lifetime so a signal handler
+    // already executing on another thread can never write to a closed or
+    // reused descriptor during guard teardown.
+    ~ProcessSignalChannel() = default;
+};
+
+ProcessSignalChannel &signalChannel() noexcept
+{
+    static ProcessSignalChannel channel;
+    return channel;
+}
+
+void drainChannel(int fd) noexcept
+{
+    if (fd < 0) return;
+    char buffer[64];
+    for (;;) {
+        const ssize_t count = ::read(fd, buffer, sizeof(buffer));
+        if (count > 0) continue;
+        if (count < 0 && errno == EINTR) continue;
+        break;
+    }
+}
+
+std::atomic<int> g_shutdownSignalWriteFd{-1};
+std::atomic<bool> g_shutdownSignalReceived{false};
+std::atomic<ShutdownSignalGuard::WriteFn> g_shutdownSignalWriteFn{&::write};
+static_assert(std::atomic<int>::is_always_lock_free);
+static_assert(std::atomic<bool>::is_always_lock_free);
+static_assert(std::atomic<ShutdownSignalGuard::WriteFn>::is_always_lock_free);
+
+void handleShutdownSignal(int sig)
+{
+    const int savedErrno = errno;
+    if (g_shutdownSignalReceived.exchange(true, std::memory_order_acq_rel)) {
+        struct sigaction dfl{};
+        dfl.sa_handler = SIG_DFL;
+        sigemptyset(&dfl.sa_mask);
+        ::sigaction(sig, &dfl, nullptr);
+        ::raise(sig);
+        errno = savedErrno;
+        return;
+    }
+    const int fd = g_shutdownSignalWriteFd.load(std::memory_order_acquire);
+    if (fd >= 0) {
+        const unsigned char byte = static_cast<unsigned char>(sig);
+        const auto writeFn = g_shutdownSignalWriteFn.load(std::memory_order_acquire);
+        const ssize_t written = writeFn(fd, &byte, 1);
+        (void)written;
+    }
+    errno = savedErrno;
+}
+
+} // namespace
+
+ShutdownSignalGuard::ShutdownSignalGuard(QObject *parent, std::function<void()> onShutdown)
+    : m_onShutdown(std::move(onShutdown))
+{
+    const auto &channel = signalChannel();
+    if (channel.readFd < 0 || channel.writeFd < 0) {
+        return;
+    }
+
+    drainChannel(channel.readFd);
+    g_shutdownSignalReceived.store(false, std::memory_order_release);
+    g_shutdownSignalWriteFd.store(channel.writeFd, std::memory_order_release);
+
+    m_notifier = new QSocketNotifier(channel.readFd, QSocketNotifier::Read, parent);
+    QObject::connect(m_notifier, &QSocketNotifier::activated, m_notifier, [this, readFd = channel.readFd] {
+        drainChannel(readFd);
+        if (m_onShutdown) {
+            m_onShutdown();
+        }
+    });
+
+    struct sigaction action{};
+    action.sa_handler = handleShutdownSignal;
+    sigemptyset(&action.sa_mask);
+    action.sa_flags = SA_RESTART;
+    if (::sigaction(SIGTERM, &action, &m_oldTerm) == 0) {
+        m_installedTerm = true;
+    }
+    if (::sigaction(SIGINT, &action, &m_oldInt) == 0) {
+        m_installedInt = true;
+    }
+}
+
+ShutdownSignalGuard::~ShutdownSignalGuard()
+{
+    if (m_installedTerm) {
+        ::sigaction(SIGTERM, &m_oldTerm, nullptr);
+    }
+    if (m_installedInt) {
+        ::sigaction(SIGINT, &m_oldInt, nullptr);
+    }
+    g_shutdownSignalWriteFd.store(-1, std::memory_order_release);
+    g_shutdownSignalReceived.store(false, std::memory_order_release);
+    if (m_notifier != nullptr) {
+        m_notifier->setEnabled(false);
+        delete m_notifier;
+        m_notifier.clear();
+    }
+    drainChannel(signalChannel().readFd);
+}
+
+ShutdownSignalGuard::WriteFn ShutdownSignalGuard::setWriteFnForTesting(WriteFn fn) noexcept
+{
+    return g_shutdownSignalWriteFn.exchange(fn ? fn : &::write, std::memory_order_acq_rel);
+}
