@@ -17,6 +17,7 @@ struct ActivationSelectionReceipt {
     GenerationId installedGeneration;
     std::string operation;
     GenerationId priorGeneration;
+    std::string priorOperation;
     std::string legacyAdoption;
 };
 

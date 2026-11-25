@@ -1556,6 +1556,334 @@ def non_legacy_selection_and_portable_listener(root):
     ex_pointer.write_bytes(saved_ex_pointer)
     ex_pointer.chmod(0o600)
 
+    # 14. Reclaiming a prepared staged generation acquires its exclusive generation lease before
+    # checking stagedCut and holds that lease through directory deletion.
+    # 14a. First activation stopped before selector publish: a writer completing before retry
+    # advances the cut and causes retry to refuse while preserving the generation and write.
+    r1_folder = root / "nl-race-first-unused"
+    r1_folder.mkdir(mode=0o700)
+    r1_app = Installation(root / "nl-race-first", r1_folder)
+    r1_env = selected_env(r1_app.profile, "selected")
+    r1_gens = r1_app.profile / "data/generations"
+    r1_existing = {p.name for p in r1_gens.iterdir() if p.is_dir()}
+    run(caller, "activate-phase", "interrupt", "after-receipt-publish",
+        folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        r1_app.profile, r1_app.generation, "op-race-first", "link",
+        env=r1_env, status=-signal.SIGKILL)
+    r1_new = [p.name for p in r1_gens.iterdir() if p.is_dir() and p.name not in r1_existing]
+    assert len(r1_new) == 1
+    g1_r1 = r1_new[0]
+    assert not (r1_gens / "selected.cbor").exists()
+    assert (r1_gens / ".selected.cbor.tmp").is_file()
+    assert (r1_gens / ".muzaiten-restore.owner").is_file()
+    assert (r1_gens / g1_r1 / "activation-receipt.cbor").is_file()
+    run(ctl, "genre-alias", "set", "race-before-first", "keep-first", env=selected_env(r1_app.profile, g1_r1))
+    assert {"alias": "race-before-first", "canonical": "keep-first"} in alias_list(r1_app.profile, g1_r1)
+    before_r1 = snapshot_tree(r1_gens)
+    run(ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        r1_app.profile, r1_app.generation, "op-race-first", "--own-library", "--link-listeners",
+        env=r1_env, status=1)
+    assert snapshot_tree(r1_gens) == before_r1
+    assert {"alias": "race-before-first", "canonical": "keep-first"} in alias_list(r1_app.profile, g1_r1)
+
+    # 14b. Chained activation (selected.cbor present) exercises reclaim's exclusive generation lease
+    # directly on both sides of the lock: busy while held, blocking a writer during deletion,
+    # and refusing when a writer commits before the lock.
+    prof_r2 = root / "nl-race-chained"
+    g0_r2 = restore_pair(app_b, sum_b, prof_r2, "op-r2-root")["installed"]["installation"]
+    r2_env = selected_env(prof_r2, "selected")
+    r2_gens = prof_r2 / "data/generations"
+    r2_existing = {p.name for p in r2_gens.iterdir() if p.is_dir()}
+    run(caller, "activate-phase", "interrupt", "after-receipt-publish",
+        folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        prof_r2, g0_r2, "op-r2-chain", "link",
+        env=r2_env, status=-signal.SIGKILL)
+    r2_new = [p.name for p in r2_gens.iterdir() if p.is_dir() and p.name not in r2_existing]
+    assert len(r2_new) == 1
+    g1_r2 = r2_new[0]
+    assert (r2_gens / "selected.cbor").read_bytes() == encode_selected_cbor(g0_r2, "op-r2-root")
+    assert (r2_gens / ".selected.cbor.tmp").is_file()
+    assert (r2_gens / ".muzaiten-restore.owner").is_file()
+    assert (r2_gens / g1_r2 / "activation-receipt.cbor").is_file()
+
+    r2_hold_folder = root / "nl-race-hold-folder"
+    r2_hold_folder.mkdir(mode=0o700)
+    with subprocess.Popen([caller, prof_r2, g1_r2, "pause", r2_hold_folder, "1"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as held:
+        try:
+            assert select.select([held.stdout], [], [], 15)[0] and held.stdout.readline() == b"paused\n"
+            run(ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+                prof_r2, g0_r2, "op-r2-chain", "--own-library", "--link-listeners",
+                env=r2_env, status=4)
+            assert (r2_gens / g1_r2).is_dir()
+        finally:
+            held.kill()
+            held.communicate(timeout=15)
+
+    # Pause retry right after reclaim acquires the exclusive lease and verifies stagedCut:
+    # a concurrent writer targeting the staged generation must fail with busy, and resuming
+    # retry must remove the staged generation cleanly and publish the replacement.
+    with subprocess.Popen(
+        [caller, "activate-phase", "pause", "before-reclaim-delete",
+         folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+         prof_r2, g0_r2, "op-r2-chain", "link"],
+        env=r2_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ) as paused_reclaim:
+        try:
+            assert select.select([paused_reclaim.stdout], [], [], 15)[0]
+            assert paused_reclaim.stdout.readline() == b"paused\n"
+            run(ctl, "genre-alias", "set", "race-during-lock", "must-fail",
+                env=selected_env(prof_r2, g1_r2), status=1, contains="exclusive generation lease")
+            paused_reclaim.stdin.write(b"\n")
+            paused_reclaim.stdin.flush()
+            out, err = paused_reclaim.communicate(timeout=35)
+            assert paused_reclaim.returncode == 0, (out, err)
+            r2_retry = json.loads(out.decode())
+        finally:
+            if paused_reclaim.poll() is None:
+                paused_reclaim.kill()
+                paused_reclaim.communicate(timeout=15)
+    g2_r2 = r2_retry["installed"]["installation"]
+    assert not r2_retry["replayed"] and g2_r2 != g1_r2
+    assert not (r2_gens / g1_r2).exists()
+    assert not (r2_gens / ".muzaiten-restore.owner").exists()
+    assert not (r2_gens / ".selected.cbor.tmp").exists()
+    assert all(row["alias"] != "race-during-lock" for row in alias_list(prof_r2, "selected"))
+
+    # A writer committing to the staged generation BEFORE reclaim acquires the exclusive lease
+    # must cause retry to refuse with RecoveryRequired and preserve the generation and write.
+    r2_existing2 = {p.name for p in r2_gens.iterdir() if p.is_dir()}
+    run(caller, "activate-phase", "interrupt", "after-receipt-publish",
+        folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        prof_r2, g2_r2, "op-r2-chain2", "link",
+        env=r2_env, status=-signal.SIGKILL)
+    r2_new2 = [p.name for p in r2_gens.iterdir() if p.is_dir() and p.name not in r2_existing2]
+    assert len(r2_new2) == 1
+    g3_r2 = r2_new2[0]
+    run(ctl, "genre-alias", "set", "race-before-chained", "keep-chained", env=selected_env(prof_r2, g3_r2))
+    assert {"alias": "race-before-chained", "canonical": "keep-chained"} in alias_list(prof_r2, g3_r2)
+    before_r2_second = snapshot_tree(r2_gens)
+    run(ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        prof_r2, g2_r2, "op-r2-chain2", "--own-library", "--link-listeners",
+        env=r2_env, status=1)
+    assert snapshot_tree(r2_gens) == before_r2_second
+    assert {"alias": "race-before-chained", "canonical": "keep-chained"} in alias_list(prof_r2, g3_r2)
+
+    # 15. Retained owner with stagedCut must preserve a published generation even if BOTH
+    # selected.cbor and activation-receipt.cbor are removed (both clean and with user writes).
+    nr_folder = root / "nl-no-receipt-unused"
+    nr_folder.mkdir(mode=0o700)
+    nr_app = Installation(root / "nl-no-receipt", nr_folder)
+    nr_env = selected_env(nr_app.profile, "selected")
+    nr_gens = nr_app.profile / "data/generations"
+    nr_pointer = nr_gens / "selected.cbor"
+    nr_stage = nr_gens / ".selected.cbor.tmp"
+    nr_owner = nr_gens / ".muzaiten-restore.owner"
+    nr_cmd = [ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+              nr_app.profile, nr_app.generation, "op-no-receipt", "--own-library", "--link-listeners"]
+    nr_act = json.loads(run(*nr_cmd, env=nr_env))
+    g1_nr = nr_act["installed"]["installation"]
+    g1_nr_dir = nr_gens / g1_nr
+    g1_nr_stat = os.lstat(g1_nr_dir)
+    g1_nr_cut = read_staged_cut(g1_nr_dir)
+    nr_owner.write_bytes(encode_used_stage_owner_cbor(
+        g1_nr, g1_nr_stat.st_dev, g1_nr_stat.st_ino, nr_app.generation, "op-no-receipt", g1_nr_cut))
+    nr_owner.chmod(0o600)
+    valid_nr_pointer = nr_pointer.read_bytes()
+    nr_receipt_path = g1_nr_dir / "activation-receipt.cbor"
+    valid_nr_receipt = nr_receipt_path.read_bytes()
+
+    # 15a. Clean after-sync retained owner with both selected.cbor and activation-receipt.cbor removed.
+    nr_pointer.unlink()
+    nr_receipt_path.unlink()
+    before_nr_clean = snapshot_tree(nr_gens)
+    run(ctl, "checkpoint", "preview", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        nr_app.profile, "--prior-generation", nr_app.generation, env=nr_env,
+        status=1, contains="Selected store generation pointer is missing")
+    run(*nr_cmd, env=nr_env, status=1, contains="Selected store generation pointer is missing")
+    assert snapshot_tree(nr_gens) == before_nr_clean
+    assert g1_nr_dir.is_dir()
+
+    # 15b. After-sync retained owner with committed user write and both selected.cbor and
+    # activation-receipt.cbor removed (with and without .selected.cbor.tmp present).
+    nr_pointer.write_bytes(valid_nr_pointer)
+    nr_pointer.chmod(0o600)
+    nr_receipt_path.write_bytes(valid_nr_receipt)
+    nr_receipt_path.chmod(0o600)
+    check_storage(nr_app.profile, "selected", status=0)
+    run(ctl, "genre-alias", "set", "survive-no-receipt", "must-survive", env=nr_env)
+    assert {"alias": "survive-no-receipt", "canonical": "must-survive"} in alias_list(nr_app.profile, "selected")
+    nr_pointer.unlink()
+    nr_receipt_path.unlink()
+    for with_temp in (False, True):
+        if with_temp:
+            nr_stage.write_bytes(valid_nr_pointer)
+            nr_stage.chmod(0o600)
+        before_nr_dirty = snapshot_tree(nr_gens)
+        run(ctl, "checkpoint", "preview", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+            nr_app.profile, "--prior-generation", nr_app.generation, env=nr_env,
+            status=1, contains="Selected store generation pointer is missing")
+        run(*nr_cmd, env=nr_env, status=1, contains="Selected store generation pointer is missing")
+        assert snapshot_tree(nr_gens) == before_nr_dirty
+        assert g1_nr_dir.is_dir()
+        assert {"alias": "survive-no-receipt", "canonical": "must-survive"} in alias_list(nr_app.profile, g1_nr)
+    nr_stage.unlink(missing_ok=True)
+    nr_pointer.write_bytes(valid_nr_pointer)
+    nr_pointer.chmod(0o600)
+    nr_receipt_path.write_bytes(valid_nr_receipt)
+    nr_receipt_path.chmod(0o600)
+    assert json.loads(run(*nr_cmd, env=nr_env)) == dict(nr_act, replayed=True)
+    assert not nr_owner.exists()
+    assert {"alias": "survive-no-receipt", "canonical": "must-survive"} in alias_list(nr_app.profile, "selected")
+
+    # 16. Interrupting activation at both receipt publication boundaries (before the first write
+    # to the temporary receipt file and after atomic rename to activation-receipt.cbor) allows
+    # preview and exact retry to recover and reclaim cleanly.
+    for phase_label in ("before-receipt-publish", "after-receipt-publish"):
+        rp_folder = root / f"nl-{phase_label}-unused"
+        rp_folder.mkdir(mode=0o700)
+        rp_app = Installation(root / f"nl-{phase_label}", rp_folder)
+        rp_env = selected_env(rp_app.profile, "selected")
+        rp_gens = rp_app.profile / "data/generations"
+        rp_existing = {p.name for p in rp_gens.iterdir() if p.is_dir()}
+        rp_op = f"op-{phase_label}"
+        run(caller, "activate-phase", "interrupt", phase_label,
+            folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+            rp_app.profile, rp_app.generation, rp_op, "link",
+            env=rp_env, status=-signal.SIGKILL)
+        rp_new = [p.name for p in rp_gens.iterdir() if p.is_dir() and p.name not in rp_existing]
+        assert len(rp_new) == 1
+        g1_rp = rp_new[0]
+        g1_rp_dir = rp_gens / g1_rp
+        assert not (rp_gens / "selected.cbor").exists()
+        assert (rp_gens / ".selected.cbor.tmp").is_file()
+        assert (rp_gens / ".muzaiten-restore.owner").is_file()
+        if phase_label == "before-receipt-publish":
+            tmp_receipt = g1_rp_dir / ".activation-receipt.cbor.tmp"
+            assert tmp_receipt.is_file() and tmp_receipt.stat().st_size == 0
+            assert not (g1_rp_dir / "activation-receipt.cbor").exists()
+        else:
+            assert (g1_rp_dir / "activation-receipt.cbor").is_file()
+            assert (g1_rp_dir / "activation-receipt.cbor").stat().st_size > 0
+            assert not (g1_rp_dir / ".activation-receipt.cbor.tmp").exists()
+        rp_preview = json.loads(run(
+            ctl, "checkpoint", "preview", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+            rp_app.profile, "--prior-generation", rp_app.generation, env=rp_env,
+        ))
+        assert rp_preview["prior_generation"] == rp_app.generation
+        rp_retry = json.loads(run(
+            ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+            rp_app.profile, rp_app.generation, rp_op, "--own-library", "--link-listeners",
+            env=rp_env,
+        ))
+        assert not rp_retry["replayed"] and rp_retry["installed"]["installation"] != g1_rp
+        assert not g1_rp_dir.exists()
+        assert not (rp_gens / ".muzaiten-restore.owner").exists()
+        assert not (rp_gens / ".selected.cbor.tmp").exists()
+        assert (rp_gens / "selected.cbor").is_file()
+        check_storage(rp_app.profile, "selected", status=0)
+
+    # 17. Editing only operation in checkpoint-restore.cbor (or removing checkpoint-restore.cbor)
+    # after a chained successor exists must refuse storage checks, selected writes, preview,
+    # replay, and reuse of the original restore operation while preserving .selected.cbor.tmp.
+    prof_op = root / "nl-root-op-binding"
+    fr_op = restore_pair(app_b, sum_b, prof_op, "root-op-a")
+    g0_op = fr_op["installed"]["installation"]
+    op_succ_cmd = [ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+                   prof_op, g0_op, "op-succ-1", "--own-library", "--link-listeners"]
+    op_succ = json.loads(run(*op_succ_cmd, env=selected_env(prof_op, "selected")))
+    g1_op = op_succ["installed"]["installation"]
+    op_gens = prof_op / "data/generations"
+    op_root_receipt = prof_op / "checkpoint-restore.cbor"
+    orig_op_receipt = op_root_receipt.read_bytes()
+    op_stage = op_gens / ".selected.cbor.tmp"
+    op_stage.write_bytes((op_gens / "selected.cbor").read_bytes())
+    op_stage.chmod(0o600)
+
+    for label in ("edited-op", "deleted-receipt"):
+        if label == "edited-op":
+            op_root_receipt.write_bytes(replace_cbor_text_field(
+                orig_op_receipt, "operation", "root-op-a", "root-op-b"))
+            op_root_receipt.chmod(0o600)
+        else:
+            op_root_receipt.unlink()
+        before_op = snapshot_tree(op_gens)
+        check_storage(prof_op, "selected", status=2)
+        run(ctl, "genre-alias", "set", f"blocked-{label}", "should-fail",
+            env=selected_env(prof_op, "selected"), status=1)
+        assert all(row["alias"] != f"blocked-{label}" for row in alias_list(prof_op, g1_op))
+        run(ctl, "checkpoint", "preview", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+            prof_op, env=selected_env(prof_op, "selected"), status=1)
+        run(*op_succ_cmd, env=selected_env(prof_op, "selected"), status=1)
+        run(ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+            prof_op, g1_op, "root-op-a", "--own-library", "--link-listeners",
+            env=selected_env(prof_op, "selected"), status=1)
+        run(ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+            prof_op, g1_op, f"op-fresh-{label}", "--own-library", "--link-listeners",
+            env=selected_env(prof_op, "selected"), status=1)
+        assert snapshot_tree(op_gens) == before_op
+        assert op_stage.is_file()
+
+    op_root_receipt.write_bytes(orig_op_receipt)
+    op_root_receipt.chmod(0o600)
+    check_storage(prof_op, "selected", status=0)
+    run(ctl, "genre-alias", "set", "restored-op-ok", "canonical-op-ok", env=selected_env(prof_op, "selected"))
+    assert {"alias": "restored-op-ok", "canonical": "canonical-op-ok"} in alias_list(prof_op, "selected")
+    run(ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        prof_op, g1_op, "root-op-a", "--own-library", "--link-listeners",
+        env=selected_env(prof_op, "selected"), status=1, contains="initial restore")
+    assert op_stage.is_file()
+    assert json.loads(run(*op_succ_cmd, env=selected_env(prof_op, "selected"))) == dict(op_succ, replayed=True)
+    assert not op_stage.exists()
+
+    # 18. An external checkpoint mount parent with chmod 000 must not break explicit --listener
+    # replay or mask missing-selector diagnosis on preview or activate.
+    mount_parent = root / "nl-mount-parent"
+    mount_parent.mkdir(mode=0o700)
+    mount_src = mount_parent / "checkpoints"
+    shutil.copytree(folder_a, mount_src, symlinks=True)
+    mp_folder = root / "nl-mp-unused"
+    mp_folder.mkdir(mode=0o700)
+    mp_app = Installation(root / "nl-mount-denied", mp_folder)
+    mp_env = selected_env(mp_app.profile, "selected")
+    mp_cmd = [ctl, "checkpoint", "activate", mount_src, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+              mp_app.profile, mp_app.generation, "op-mount-explicit", "--own-library", "--link-listeners",
+              "--listener", sum_a["local_listener"]]
+    mp_act = json.loads(run(*mp_cmd, env=mp_env))
+    assert not mp_act["replayed"]
+    assert json.loads(run(*mp_cmd, env=mp_env)) == dict(mp_act, replayed=True)
+
+    mp_gens = mp_app.profile / "data/generations"
+    mp_pointer = mp_gens / "selected.cbor"
+    saved_mp_pointer = mp_pointer.read_bytes()
+    mp_stage = mp_gens / ".selected.cbor.tmp"
+    os.chmod(mount_parent, 0o000)
+    try:
+        assert json.loads(run(*mp_cmd, env=mp_env)) == dict(mp_act, replayed=True)
+        run(*mp_cmd[:-2], env=mp_env, status=1)
+        run(*mp_cmd[:-1], PORTABLE_LISTENER, env=mp_env, status=1)
+
+        mp_stage.write_bytes(saved_mp_pointer)
+        mp_stage.chmod(0o600)
+        mp_pointer.unlink()
+        before_mp_missing = snapshot_tree(mp_gens)
+        run(ctl, "checkpoint", "preview", mount_src, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+            mp_app.profile, "--prior-generation", mp_app.generation, env=mp_env,
+            status=1, contains="Selected store generation pointer is missing")
+        run(ctl, "checkpoint", "preview", mount_src, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+            mp_app.profile, env=mp_env,
+            status=1, contains="Selected store generation pointer is missing")
+        run(*mp_cmd, env=mp_env, status=1, contains="Selected store generation pointer is missing")
+        assert snapshot_tree(mp_gens) == before_mp_missing
+        assert mp_stage.is_file()
+
+        mp_pointer.write_bytes(saved_mp_pointer)
+        mp_pointer.chmod(0o600)
+        assert json.loads(run(*mp_cmd, env=mp_env)) == dict(mp_act, replayed=True)
+        assert not mp_stage.exists()
+    finally:
+        os.chmod(mount_parent, 0o700)
+
 
 with TemporaryDirectory(prefix="checkpoint-") as temporary:
     root = Path(temporary)

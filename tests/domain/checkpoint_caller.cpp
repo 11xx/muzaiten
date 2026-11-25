@@ -512,11 +512,71 @@ void stripListener(const std::filesystem::path &srcNamespace, const std::filesys
     std::cout << hex.constData() << '\n';
 }
 
+int activatePhase(int argc, char **argv)
+{
+    require(argc == 14 || argc == 15,
+        "Expected mode, phase, source, lineage, point, destination, prior, operation, reconciliation and optional listener");
+    const std::string_view mode(argv[2]);
+    require(mode == "pause" || mode == "interrupt", "Unknown activation phase mode");
+    const std::string_view phaseName(argv[3]);
+    ActivationPhase targetPhase{};
+    if (phaseName == "before-reclaim-delete") targetPhase = ActivationPhase::BeforeReclaimDelete;
+    else if (phaseName == "before-receipt-publish") targetPhase = ActivationPhase::BeforeReceiptPublish;
+    else if (phaseName == "after-receipt-publish") targetPhase = ActivationPhase::AfterReceiptPublish;
+    else throw std::runtime_error("Unknown activation phase");
+
+    ListenerReconciliation reconciliation = ListenerReconciliation::None;
+    const std::string_view recName(argv[13]);
+    if (recName == "none") reconciliation = ListenerReconciliation::None;
+    else if (recName == "link") reconciliation = ListenerReconciliation::Link;
+    else if (recName == "keep-separate") reconciliation = ListenerReconciliation::KeepSeparate;
+    else throw std::runtime_error("Unknown reconciliation mode");
+
+    const auto digest = QByteArray::fromHex(argv[9]);
+    ActivateCheckpointRestore request;
+    request.source = argv[4];
+    request.lineage = {argv[5], argv[6], argv[7]};
+    request.point.generation = argv[8];
+    require(digest.size() == std::ssize(request.point.digest), "Expected a checkpoint digest");
+    std::ranges::copy(digest, request.point.digest.begin());
+    request.destination = argv[10];
+    request.priorGeneration = argv[11];
+    request.operation = argv[12];
+    request.reconciliation = reconciliation;
+    if (argc == 15) request.listener = argv[14];
+
+    const auto result = activateCheckpointRestore(request, {}, {}, [&](ActivationPhase at) {
+        if (at != targetPhase) return;
+        if (mode == "interrupt") ::kill(::getpid(), SIGKILL);
+        std::cout << "paused" << std::endl;
+        require(std::cin.get() == '\n', "Activation pause was interrupted");
+    });
+    if (!result) {
+        std::cerr << result.error().detail << '\n';
+        return result.error().code == CoreErrorCode::Busy ? 4 : 1;
+    }
+    const QJsonObject out{
+        {"operation", QString::fromStdString(result->operation)},
+        {"prior_generation", QString::fromStdString(result->priorGeneration)},
+        {"installed", QJsonObject{
+            {"installation", QString::fromStdString(result->installed.installation)},
+            {"core_origin", QString::fromStdString(result->installed.coreOrigin)},
+            {"history_origin", QString::fromStdString(result->installed.historyOrigin)},
+        }},
+        {"replayed", result->replayed},
+    };
+    std::cout << QJsonDocument(out).toJson(QJsonDocument::Compact).constData() << '\n';
+    return 0;
+}
+
 int run(int argc, char **argv)
 {
     if (argc == 4 && std::string_view(argv[1]) == "strip-listener") {
         stripListener(argv[2], argv[3]);
         return 0;
+    }
+    if (argc >= 14 && std::string_view(argv[1]) == "activate-phase") {
+        return activatePhase(argc, argv);
     }
     require(argc >= 4, "Expected isolated root, generation and command");
     if (std::string_view(argv[3]) == "restore-control") {

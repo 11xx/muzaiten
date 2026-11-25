@@ -488,18 +488,25 @@ CoreResult<ActivationSelectionReceipt> HistoryPath::readActivationSelectionRecei
         const auto *explicitListener = requiredText("explicit_listener");
         auto source = requiredLineage("source");
         auto installed = requiredLineage("installed");
+        const auto *priorOperationVal = findMember("prior_operation");
+        const auto *priorOperation = priorOperationVal ? std::get_if<std::string>(&priorOperationVal->data) : nullptr;
         const auto *legacyAdoptionVal = findMember("legacy_adoption");
         const auto *legacyAdoption = legacyAdoptionVal ? std::get_if<std::string>(&legacyAdoptionVal->data) : nullptr;
 
         if (!version || *version != 1 || !acceptPrefix || !digestBytes || digestBytes->size() != 32
             || !operation || !priorText || !localListener || !reconciledListener || !reconciliation
             || !pointGen || !explicitListener || !source || !installed
+            || (priorOperationVal && (!priorOperation || priorOperation->empty()))
             || (legacyAdoptionVal && (!legacyAdoption || legacyAdoption->empty())))
             return std::unexpected(CoreError{CoreErrorCode::Rejected, "Malformed activation receipt"});
 
         if (operation->empty() || operation->size() > 128
             || operation->find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_") != std::string::npos)
             return std::unexpected(CoreError{CoreErrorCode::Rejected, "Invalid operation ID in activation receipt"});
+        if (priorOperation && (priorOperation->size() > 128
+                || priorOperation->find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_") != std::string::npos
+                || *priorOperation == *operation))
+            return std::unexpected(CoreError{CoreErrorCode::Rejected, "Invalid prior operation ID in activation receipt"});
         if (*reconciliation != "none" && *reconciliation != "link" && *reconciliation != "keep-separate")
             return std::unexpected(CoreError{CoreErrorCode::Rejected, "Invalid listener reconciliation record"});
         if (!isCanonicalTypeId(*localListener, "listener")
@@ -531,12 +538,15 @@ CoreResult<ActivationSelectionReceipt> HistoryPath::readActivationSelectionRecei
         expected.emplace_back(Value{std::string("digest")}, Value{*digestBytes});
         expected.emplace_back(Value{std::string("accept_prefix")}, Value{*acceptPrefix});
         expected.emplace_back(Value{std::string("explicit_listener")}, Value{*explicitListener});
+        if (priorOperation)
+            expected.emplace_back(Value{std::string("prior_operation")}, Value{*priorOperation});
         if (legacyAdoption)
             expected.emplace_back(Value{std::string("legacy_adoption")}, Value{*legacyAdoption});
         if (!std::ranges::equal(encodeRecord(Value{std::move(expected)}), raw))
             return std::unexpected(CoreError{CoreErrorCode::Rejected, "Non-canonical activation receipt"});
 
         return ActivationSelectionReceipt{*installedGen, *operation, *priorGen,
+            priorOperation ? *priorOperation : std::string{},
             legacyAdoption ? *legacyAdoption : std::string{}};
     } catch (const musicdata::CodecError &error) {
         return std::unexpected(CoreError{CoreErrorCode::Rejected, error.what()});
@@ -722,6 +732,7 @@ CoreResult<void> HistoryPath::validateNonLegacySelection(
     std::set<std::string> visited{selected.generation.text()};
     std::set<std::string> operations{selected.operation};
     GenerationId cursor = activation->priorGeneration;
+    std::string expectedPriorOperation = activation->priorOperation;
     bool reachedRoot = false;
     for (int depth = 0; depth < 1024; ++depth) {
         if (!visited.insert(cursor.text()).second)
@@ -736,19 +747,26 @@ CoreResult<void> HistoryPath::validateNonLegacySelection(
             return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
                 "Selected store generation lineage has an invalid ancestor receipt"});
         }
-        if (!ancestor->legacyAdoption.empty() || !operations.insert(ancestor->operation).second)
+        if (!ancestor->legacyAdoption.empty()
+            || expectedPriorOperation != ancestor->operation
+            || !operations.insert(ancestor->operation).second)
             return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
                 "Selected store generation lineage is inconsistent"});
         cursor = ancestor->priorGeneration;
+        expectedPriorOperation = ancestor->priorOperation;
     }
     if (!reachedRoot)
         return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
             "Activation receipt lineage does not terminate at a root generation"});
+    if (!expectedPriorOperation.empty() && operations.contains(expectedPriorOperation))
+        return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+            "Selected store generation lineage is inconsistent"});
 
     const auto restored = readFreshRestoreReceipt(profile);
     if (restored) {
         if (restored->installedGeneration.text() != cursor.text()
-            || operations.contains(restored->operation))
+            || operations.contains(restored->operation)
+            || expectedPriorOperation != restored->operation)
             return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
                 "Selected store generation lineage does not match its restore receipt"});
         const auto rootPath = HistoryPath::checked(profile, restored->installedGeneration);
@@ -756,7 +774,7 @@ CoreResult<void> HistoryPath::validateNonLegacySelection(
             || !verifyFreshRestoreRootStores(rootPath->core.file, rootPath->file, *restored))
             return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
                 "Selected store generation lineage does not match its restore receipt"});
-    } else if (restored.error().code != CoreErrorCode::Unopened) {
+    } else if (restored.error().code != CoreErrorCode::Unopened || !expectedPriorOperation.empty()) {
         return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
             "Selected store generation does not match its restore receipt"});
     }
