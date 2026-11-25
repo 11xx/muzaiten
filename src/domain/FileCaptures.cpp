@@ -129,6 +129,51 @@ std::optional<TrackSlotLayout> heldTrackSlot(const Database &db, std::string_vie
     return TrackSlotLayout{std::move(releaseId), *found};
 }
 
+struct WitnessedTrackSlot {
+    std::string release;
+    std::string track;
+};
+
+std::map<std::string, WitnessedTrackSlot, std::less<>> witnessedSlots(const Database &db, RowId file,
+    std::string_view recording)
+{
+    std::map<std::string, std::optional<WitnessedTrackSlot>, std::less<>> byKey;
+    Query tracks(db, R"(SELECT DISTINCT t.public_id
+        FROM (
+            SELECT o.track_rid AS rid FROM ops_file_slot_assertion o WHERE o.file_rid=?1
+            UNION
+            SELECT k.to_rid AS rid FROM link_key k
+            JOIN track tr ON tr.track_rid=k.to_rid
+            WHERE k.from_rid=?1 AND k.relation='file-of' AND k.state=3
+        ) candidates
+        JOIN identity t ON t.rid=candidates.rid
+        JOIN link_key play ON play.from_rid=t.rid AND play.relation='plays-recording'
+            AND play.to_term=?2 AND play.state=3
+        WHERE NOT EXISTS (
+            SELECT 1 FROM link_key other_play
+            WHERE other_play.from_rid=t.rid AND other_play.relation='plays-recording'
+              AND other_play.state IN (3,4) AND other_play.to_term<>?2
+        )
+        ORDER BY t.public_id)", file, recording);
+    while (tracks.next()) {
+        const std::string trackId(tracks.text(0));
+        const auto heldSlot = heldTrackSlot(db, trackId);
+        if (!heldSlot) continue;
+        const auto key = "/" + std::to_string(heldSlot->position.medium)
+            + "/" + std::to_string(heldSlot->position.track);
+        WitnessedTrackSlot slot{heldSlot->release, trackId};
+        auto [it, inserted] = byKey.try_emplace(key, std::move(slot));
+        if (!inserted && it->second
+            && (it->second->track != trackId || it->second->release != heldSlot->release))
+            it->second.reset();
+    }
+    std::map<std::string, WitnessedTrackSlot, std::less<>> result;
+    for (auto &[key, slot] : byKey) {
+        if (slot) result.emplace(key, std::move(*slot));
+    }
+    return result;
+}
+
 std::optional<EditionSlot> exactSlot(const Database &db, RowId file, std::string_view path,
     const scanner::FileReleasePosition &position)
 {
@@ -274,7 +319,7 @@ std::string retractRecording(const Database &db, AdmitCatalogue &batch, RowId fi
         JOIN identity i ON i.rid=l.rid JOIN link_head h ON h.k=l.k AND h.rid=l.rid
         WHERE o.file_rid=?1 AND l.state='accepted'
         AND NOT EXISTS (SELECT 1 FROM link_head other JOIN link support ON support.rid=other.rid
-            WHERE other.k=l.k AND other.rid<>l.rid AND support.state='accepted'))", file, recording);
+            WHERE other.k=l.k AND other.rid<>l.rid AND support.state<>'retracted'))", file, recording);
     if (owned.next())
         return appendBinding(db, batch, ids, ids.file, "file-of", recording, "retracted", owned.text(0));
     return {};
@@ -293,15 +338,15 @@ SlotRevisions observeSlot(const Database &db, AdmitCatalogue &batch, RowId file,
     const scanner::FileObservationIds &ids, std::string_view current)
 {
     SlotRevisions revisions;
-    // Replace only the writer's active revision. An independent accepted
-    // head beside a retraction would conflict.
+    // Replace only the writer's active revision when no non-retracted
+    // concurrent head would create or collapse a conflict.
     Query obsolete(db, R"(SELECT k.to_term,i.public_id FROM ops_file_slot_assertion o
         JOIN link l ON l.rid=o.revision_rid JOIN link_key k ON k.k=l.k
             AND k.from_rid=o.file_rid AND k.to_rid=o.track_rid AND k.relation='file-of'
         JOIN identity i ON i.rid=l.rid JOIN link_head h ON h.k=l.k AND h.rid=l.rid
         WHERE o.file_rid=?1 AND k.to_term<>?2 AND l.state='accepted'
         AND NOT EXISTS (SELECT 1 FROM link_head other JOIN link support ON support.rid=other.rid
-            WHERE other.k=l.k AND other.rid<>l.rid AND support.state='accepted'))",
+            WHERE other.k=l.k AND other.rid<>l.rid AND support.state<>'retracted'))",
         file, current);
     while (obsolete.next()) {
         const auto old = obsolete.text(0);
@@ -669,17 +714,26 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
             setMember(assignments, "track" + slotKey, stringValue(exact->track));
         }
     }
-    if (reconciling && reconcile->track) {
-        // Preserve the retained track's original position-to-track and
-        // position-to-release assignments from the held release layout even when
-        // the reconciled capture temporarily omits position tags.
-        if (const auto heldSlot = heldTrackSlot(db, *reconcile->track)) {
-            const auto heldKey = "/" + std::to_string(heldSlot->position.medium)
-                + "/" + std::to_string(heldSlot->position.track);
+    if (reconciling) {
+        // Recover every unambiguously witnessed position-to-track and
+        // position-to-release assignment for this file and recording so
+        // restoring a previously observed disc or track position after
+        // reconciliation reuses its original identities.
+        for (const auto &[heldKey, slot] : witnessedSlots(db, file.rid, reconcile->recording)) {
             if (reconcileDiffers || !member(assignments, "release" + heldKey))
-                setMember(assignments, "release" + heldKey, stringValue(heldSlot->release));
+                setMember(assignments, "release" + heldKey, stringValue(slot.release));
             if (reconcileDiffers || !member(assignments, "track" + heldKey))
-                setMember(assignments, "track" + heldKey, stringValue(*reconcile->track));
+                setMember(assignments, "track" + heldKey, stringValue(slot.track));
+        }
+        if (reconcile->track) {
+            if (const auto heldSlot = heldTrackSlot(db, *reconcile->track)) {
+                const auto heldKey = "/" + std::to_string(heldSlot->position.medium)
+                    + "/" + std::to_string(heldSlot->position.track);
+                if (reconcileDiffers || !member(assignments, "release" + heldKey))
+                    setMember(assignments, "release" + heldKey, stringValue(heldSlot->release));
+                if (reconcileDiffers || !member(assignments, "track" + heldKey))
+                    setMember(assignments, "track" + heldKey, stringValue(*reconcile->track));
+            }
         }
     }
     ids.recording = *subject(db, assignments, "recording", "recording", true);

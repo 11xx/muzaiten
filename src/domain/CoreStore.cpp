@@ -2259,12 +2259,64 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
         if (state == RatingIntentState::Published && !publishedFileMatches())
             state = RatingIntentState::ExternalConflict;
 
+        const auto previous = static_cast<RatingIntentState>(held.integer(0));
+        const bool terminalPrior = previous == RatingIntentState::Superseded || previous == RatingIntentState::Cancelled;
+
         CatalogueCommit captureChange;
         std::optional<CompleteFileCapture> capture;
         std::optional<std::pair<std::string, std::string>> verifiedRootLocation;
         bool reconciled = false;
+        if (state == RatingIntentState::Matching && !terminalPrior) {
+            const auto fileRid = held.integer(4);
+            const std::string intentEvidence = held.null(6) ? std::string{} : std::string(held.text(6));
+            const auto intentTargets = decodeIntentBindingTargets(held.bytes(9));
+            const std::string actRecording(held.text(10));
+            const auto authorizedRecordings = decodeActRecordingGroup(held.bytes(11));
+            const bool validActGroup = !authorizedRecordings.empty()
+                && std::ranges::binary_search(authorizedRecordings, actRecording);
+            GraphBudget groupBudget;
+            const auto liveRecordings = validActGroup
+                ? readCanonical(db->sql, AliasRelation::SameAs, actRecording, GraphTrust{}, groupBudget).members
+                : std::vector<std::string>{};
+            const std::string beforeHex = proof->beforeHash.toHex().toStdString();
+            Query current(db->sql, R"(SELECT p.present,p.pending,p.version,r.absolute_path,p.relative_path,
+                    NOT EXISTS(SELECT 1 FROM ops_file_root_unavailable u WHERE u.root=p.root),
+                    NOT EXISTS(SELECT 1 FROM ops_file_failure f WHERE f.file_rid=p.file_rid AND f.version=p.version),
+                    c.version,c.evidence,c.byte_size,c.mtime_seconds,c.mtime_nanoseconds,
+                    w.version,w.file_device,w.file_inode,w.ctime_seconds,w.ctime_nanoseconds,w.whole
+                FROM ops_file_placement p JOIN ops_file_root r ON r.root=p.root
+                LEFT JOIN ops_file_capture c ON c.file_rid=p.file_rid
+                LEFT JOIN ops_binding_content w ON w.file_rid=c.file_rid AND w.version=c.version
+                WHERE p.file_rid=?1)", fileRid);
+            if (!current.next() || !current.integer(0) || current.integer(1)
+                || !current.integer(5) || !current.integer(6)
+                || current.null(7) || current.integer(2) != current.integer(7))
+                fail(CoreErrorCode::StaleRevision, "Matching rating file placement or capture is not current");
+            const std::string rootPath(current.text(3));
+            const std::string expectedPath = rootPath + (rootPath == "/" ? "" : "/") + std::string(current.text(4));
+            if (expectedPath != proof->sourcePath)
+                fail(CoreErrorCode::StaleRevision, "Matching rating file locator changed before acknowledgement");
+            const ScanFileSignature capSig{current.integer(9), current.integer(10),
+                current.null(11) ? std::nullopt : std::optional(static_cast<int>(current.integer(11)))};
+            const auto capWitness = !current.null(12) ? readNativeCapture(current, 13, capSig) : std::nullopt;
+            if (!capWitness || *capWitness != proof->before)
+                fail(CoreErrorCode::StaleRevision, "Matching rating capture no longer matches the file");
+            const std::string capEvidence = current.null(8) ? intentEvidence : std::string(current.text(8));
+            const auto capWhole = !current.null(17)
+                ? std::optional<std::string>(std::string(current.text(17))) : std::nullopt;
+            if (capWhole && *capWhole != beforeHex)
+                fail(CoreErrorCode::StaleRevision, "Matching rating capture content no longer matches the file");
+            if (!intentLineageCurrent(db->sql, fileRid, intentTargets, authorizedRecordings, liveRecordings,
+                    capEvidence, capWhole))
+                fail(CoreErrorCode::StaleRevision, "Matching rating binding is no longer eligible");
+        }
         if (state == RatingIntentState::Published) {
             const auto fileRid = held.integer(4);
+            // Any pre-existing conflicted file-of link on the file must fail
+            // before capture reconciliation can touch link heads.
+            if (Query(db->sql, R"(SELECT 1 FROM link_key
+                    WHERE from_rid=?1 AND relation='file-of' AND state=4 LIMIT 1)", fileRid).next())
+                fail(CoreErrorCode::StaleRevision, "Published rating file has a conflicted binding");
             const auto intentVersion = held.integer(5);
             const std::string intentEvidence = held.null(6) ? std::string{} : std::string(held.text(6));
             const auto rawBinding = held.bytes(9);
@@ -2450,8 +2502,6 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
             if (!captureCurrent)
                 fail(CoreErrorCode::StaleRevision, "Published rating capture could not be reconciled");
         }
-        const auto previous = static_cast<RatingIntentState>(held.integer(0));
-        const bool terminalPrior = previous == RatingIntentState::Superseded || previous == RatingIntentState::Cancelled;
         const bool hasSideDir = proof && !proof->sideName.empty();
         const bool preserveTerminal = journal && terminalPrior
             && (state == RatingIntentState::Matching
