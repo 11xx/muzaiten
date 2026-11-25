@@ -910,6 +910,13 @@ std::optional<ActivationReceipt> readActivationReceipt(const fs::path &generatio
     std::ranges::copy(*digestBytes, parsed.outcome.point.digest.begin());
     checkIdentity(parsed.outcome.localListener, "listener");
     if (parsed.outcome.reconciledListener) checkIdentity(*parsed.outcome.reconciledListener, "listener");
+    checkOperationId(parsed.outcome.operation);
+    const auto priorGen = checkedResult(GenerationId::parse(parsed.outcome.priorGeneration));
+    const auto installedGen = checkedResult(GenerationId::parse(parsed.outcome.installed.installation));
+    if (priorGen.text() == installedGen.text())
+        fail(CoreErrorCode::Rejected, "Activation receipt has a self-referential prior generation");
+    if (!parsed.legacyAdoption.empty())
+        (void)checkedResult(GenerationId::parse(parsed.legacyAdoption));
     if (!std::ranges::equal(encodeRecord(activationReceiptValue(parsed)), *raw))
         fail(CoreErrorCode::Rejected, "Non-canonical activation receipt");
     return parsed;
@@ -1089,7 +1096,9 @@ CheckpointActivationOutcome activate(const ActivateCheckpointRestore &command, C
         expected.explicitListener = command.listener;
         expected.legacyAdoption = command.legacyAdoption;
         if (encodeRecord(activationReceiptValue(*saved)) != encodeRecord(activationReceiptValue(expected))
-            || saved->outcome.installed.installation != selected->generation.text())
+            || saved->outcome.installed.installation != selected->generation.text()
+            || selected->priorGeneration != saved->outcome.priorGeneration
+            || selected->priorGeneration == selected->generation.text())
             fail(CoreErrorCode::WrongOwner, "Activation operation ID belongs to another selection or reconciliation choice");
         const auto [core, history] = reopen(command.destination, selected->generation, false);
         if (core.writerOrigin != saved->outcome.installed.coreOrigin

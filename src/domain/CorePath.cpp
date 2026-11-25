@@ -144,8 +144,11 @@ CoreResult<SelectedGenerationRecord> readGenerationPointer(const AppPaths::Profi
             return std::unexpected(CoreError{CoreErrorCode::Rejected, std::string("Unsupported ") + label});
         const auto generation = GenerationId::parse(genText);
         if (!generation) return std::unexpected(generation.error());
-        if (!priorText.empty() && !GenerationId::parse(priorText))
-            return std::unexpected(CoreError{CoreErrorCode::UnsafePath, "Invalid prior generation in selection pointer"});
+        if (!priorText.empty()) {
+            const auto prior = GenerationId::parse(priorText);
+            if (!prior || prior->text() == generation->text())
+                return std::unexpected(CoreError{CoreErrorCode::UnsafePath, "Invalid prior generation in selection pointer"});
+        }
         if (operation.size() > 128)
             return std::unexpected(CoreError{CoreErrorCode::Rejected, "Invalid operation ID in selection pointer"});
 
@@ -223,6 +226,168 @@ CoreResult<SelectedGenerationRecord> HistoryPath::readLegacyRollback(const AppPa
         QStringLiteral("Legacy rollback receipt uses an alias"),
         "No legacy rollback receipt is configured",
         "legacy rollback receipt");
+}
+
+CoreResult<ActivationSelectionReceipt> HistoryPath::readActivationSelectionReceipt(
+    const AppPaths::Profile &profile, const GenerationId &generation)
+{
+    const auto validGen = GenerationId::parse(generation.text());
+    if (!validGen) return std::unexpected(validGen.error());
+    fs::path dirPath;
+    try {
+        const auto [root, data] = checkedProfileData(profile);
+        const auto generations = data / "generations";
+        checkedDirectory(displayPath(generations), data);
+        checkPrivateDirectories(root, generations);
+        dirPath = generations / validGen->text();
+        checkedDirectory(displayPath(dirPath), data);
+        checkPrivateDirectories(root, dirPath);
+    } catch (const StorePaths::Refusal &error) {
+        return std::unexpected(CoreError{CoreErrorCode::UnsafePath, error.what()});
+    }
+
+    struct Guard {
+        int descriptor;
+        ~Guard() { if (descriptor >= 0) ::close(descriptor); }
+    };
+    const Guard dirFd{::open(dirPath.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
+    if (dirFd.descriptor < 0) {
+        if (errno == ENOENT)
+            return std::unexpected(CoreError{CoreErrorCode::Unopened, "Missing activation receipt"});
+        return std::unexpected(CoreError{errno == ELOOP ? CoreErrorCode::UnsafePath : CoreErrorCode::Storage,
+            "Cannot open activation generation directory"});
+    }
+    struct stat dirInfo{};
+    if (::fstat(dirFd.descriptor, &dirInfo) != 0 || !S_ISDIR(dirInfo.st_mode)
+        || dirInfo.st_uid != geteuid() || (dirInfo.st_mode & 077))
+        return std::unexpected(CoreError{CoreErrorCode::UnsafePath, "Invalid activation generation directory"});
+
+    const Guard fileFd{::openat(dirFd.descriptor, "activation-receipt.cbor",
+        O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)};
+    if (fileFd.descriptor < 0) {
+        if (errno == ENOENT)
+            return std::unexpected(CoreError{CoreErrorCode::Unopened, "Missing activation receipt"});
+        return std::unexpected(CoreError{errno == ELOOP ? CoreErrorCode::UnsafePath : CoreErrorCode::Storage,
+            "Cannot open activation receipt"});
+    }
+    struct stat fileInfo{};
+    if (::fstat(fileFd.descriptor, &fileInfo) != 0 || !S_ISREG(fileInfo.st_mode)
+        || fileInfo.st_uid != geteuid() || fileInfo.st_nlink != 1 || (fileInfo.st_mode & 077)
+        || fileInfo.st_size <= 0 || fileInfo.st_size > 8192)
+        return std::unexpected(CoreError{CoreErrorCode::UnsafePath, "Invalid activation receipt"});
+
+    musicdata::Bytes raw(static_cast<std::size_t>(fileInfo.st_size));
+    for (std::size_t offset = 0; offset < raw.size();) {
+        const auto count = ::read(fileFd.descriptor, raw.data() + offset, raw.size() - offset);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0)
+            return std::unexpected(CoreError{CoreErrorCode::Storage, "Cannot read activation receipt"});
+        offset += static_cast<std::size_t>(count);
+    }
+
+    try {
+        using namespace musicdata;
+        const auto saved = decodeRecord(raw, 32768);
+        const auto *entries = std::get_if<Value::Map>(&saved.data);
+        if (!entries)
+            return std::unexpected(CoreError{CoreErrorCode::Rejected, "Malformed activation receipt"});
+        const auto findMember = [&](std::string_view key) -> const Value * {
+            for (const auto &[k, v] : *entries) {
+                if (const auto *entryName = std::get_if<std::string>(&k.data); entryName && *entryName == key)
+                    return &v;
+            }
+            return nullptr;
+        };
+        const auto requiredText = [&](std::string_view key) -> const std::string * {
+            const auto *val = findMember(key);
+            return val ? std::get_if<std::string>(&val->data) : nullptr;
+        };
+        const auto requiredLineage = [&](std::string_view key) -> std::optional<Value::Array> {
+            const auto *val = findMember(key);
+            const auto *arr = val ? std::get_if<Value::Array>(&val->data) : nullptr;
+            if (!arr || arr->size() != 3) return std::nullopt;
+            Value::Array out;
+            out.reserve(3);
+            for (const auto &item : *arr) {
+                const auto *s = std::get_if<std::string>(&item.data);
+                if (!s) return std::nullopt;
+                out.push_back(Value{*s});
+            }
+            return out;
+        };
+        const auto validListenerId = [](std::string_view id) {
+            try {
+                const auto decoded = TypeId::parse(id);
+                return decoded.prefix == "listener" && (decoded.uuid[6] >> 4) == 7
+                    && (decoded.uuid[8] >> 6) == 2 && decoded.format() == id;
+            } catch (const CodecError &) {
+                return false;
+            }
+        };
+
+        const auto *versionVal = findMember("version");
+        const auto *version = versionVal ? std::get_if<std::uint64_t>(&versionVal->data) : nullptr;
+        const auto *acceptPrefixVal = findMember("accept_prefix");
+        const auto *acceptPrefix = acceptPrefixVal ? std::get_if<bool>(&acceptPrefixVal->data) : nullptr;
+        const auto *digestVal = findMember("digest");
+        const auto *digestBytes = digestVal ? std::get_if<Bytes>(&digestVal->data) : nullptr;
+        const auto *operation = requiredText("operation");
+        const auto *priorText = requiredText("prior_generation");
+        const auto *localListener = requiredText("local_listener");
+        const auto *reconciledListener = requiredText("reconciled_listener");
+        const auto *reconciliation = requiredText("reconciliation");
+        const auto *pointGen = requiredText("generation");
+        const auto *explicitListener = requiredText("explicit_listener");
+        auto source = requiredLineage("source");
+        auto installed = requiredLineage("installed");
+        const auto *legacyAdoptionVal = findMember("legacy_adoption");
+        const auto *legacyAdoption = legacyAdoptionVal ? std::get_if<std::string>(&legacyAdoptionVal->data) : nullptr;
+
+        if (!version || *version != 1 || !acceptPrefix || !digestBytes || digestBytes->size() != 32
+            || !operation || !priorText || !localListener || !reconciledListener || !reconciliation
+            || !pointGen || !explicitListener || !source || !installed
+            || (legacyAdoptionVal && (!legacyAdoption || legacyAdoption->empty())))
+            return std::unexpected(CoreError{CoreErrorCode::Rejected, "Malformed activation receipt"});
+
+        if (operation->empty() || operation->size() > 128
+            || operation->find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_") != std::string::npos)
+            return std::unexpected(CoreError{CoreErrorCode::Rejected, "Invalid operation ID in activation receipt"});
+        if (*reconciliation != "none" && *reconciliation != "link" && *reconciliation != "keep-separate")
+            return std::unexpected(CoreError{CoreErrorCode::Rejected, "Invalid listener reconciliation record"});
+        if (!validListenerId(*localListener) || (!reconciledListener->empty() && !validListenerId(*reconciledListener)))
+            return std::unexpected(CoreError{CoreErrorCode::Rejected, "Invalid listener ID in activation receipt"});
+
+        const auto priorGen = GenerationId::parse(*priorText);
+        const auto installedGen = GenerationId::parse(std::get<std::string>((*installed)[0].data));
+        if (!priorGen || !installedGen || installedGen->text() != validGen->text()
+            || priorGen->text() == installedGen->text())
+            return std::unexpected(CoreError{CoreErrorCode::Rejected, "Invalid generation lineage in activation receipt"});
+        if (legacyAdoption && !GenerationId::parse(*legacyAdoption))
+            return std::unexpected(CoreError{CoreErrorCode::Rejected, "Invalid legacy adoption anchor in activation receipt"});
+
+        Value::Map expected;
+        expected.emplace_back(Value{std::string("version")}, Value{std::uint64_t(1)});
+        expected.emplace_back(Value{std::string("operation")}, Value{*operation});
+        expected.emplace_back(Value{std::string("prior_generation")}, Value{*priorText});
+        expected.emplace_back(Value{std::string("local_listener")}, Value{*localListener});
+        expected.emplace_back(Value{std::string("reconciled_listener")}, Value{*reconciledListener});
+        expected.emplace_back(Value{std::string("reconciliation")}, Value{*reconciliation});
+        expected.emplace_back(Value{std::string("source")}, Value{std::move(*source)});
+        expected.emplace_back(Value{std::string("installed")}, Value{std::move(*installed)});
+        expected.emplace_back(Value{std::string("generation")}, Value{*pointGen});
+        expected.emplace_back(Value{std::string("digest")}, Value{*digestBytes});
+        expected.emplace_back(Value{std::string("accept_prefix")}, Value{*acceptPrefix});
+        expected.emplace_back(Value{std::string("explicit_listener")}, Value{*explicitListener});
+        if (legacyAdoption)
+            expected.emplace_back(Value{std::string("legacy_adoption")}, Value{*legacyAdoption});
+        if (!std::ranges::equal(encodeRecord(Value{std::move(expected)}), raw))
+            return std::unexpected(CoreError{CoreErrorCode::Rejected, "Non-canonical activation receipt"});
+
+        return ActivationSelectionReceipt{*installedGen, *operation, *priorGen,
+            legacyAdoption ? *legacyAdoption : std::string{}};
+    } catch (const musicdata::CodecError &error) {
+        return std::unexpected(CoreError{CoreErrorCode::Rejected, error.what()});
+    }
 }
 
 CoreResult<HistoryPath> HistoryPath::checked(const AppPaths::Profile &profile, const GenerationId &generation,

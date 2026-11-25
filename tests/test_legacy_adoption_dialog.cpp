@@ -98,20 +98,21 @@ private slots:
         QVERIFY(dir.isValid());
         std::vector<std::unique_ptr<ScopedEnv>> overrides;
         AppPaths::Profile profile;
-        QString sourceIdentity = u"isolated-source-identity"_s;
+        QString sourceIdentity;
+        for (const auto *name : {"MUZAITEN_STATE_ROOT", "MUZAITEN_DEV_STATE", "MUZAITEN_DATA_DIR",
+                                 "MUZAITEN_STATE_DIR", "MUZAITEN_CACHE_DIR", "MUZAITEN_CONFIG_DIR",
+                                 "MUZAITEN_STORE_GENERATION"}) {
+            overrides.push_back(std::make_unique<ScopedEnv>(name, QByteArray{}));
+        }
         if (isolated) {
-            profile = {dir.path(), dir.path() + u"/data"_s, dir.path() + u"/state"_s,
-                       dir.path() + u"/cache"_s, dir.path() + u"/config"_s};
+            overrides.push_back(std::make_unique<ScopedEnv>("MUZAITEN_STATE_ROOT", QFile::encodeName(dir.path())));
+            profile = AppPaths::resolveProfile();
+            QVERIFY(!profile.root.isEmpty());
             for (const auto &sub : {profile.data, profile.state, profile.cache, profile.config}) {
                 QVERIFY(QDir().mkpath(sub));
                 QCOMPARE(::chmod(QFile::encodeName(sub).constData(), 0700), 0);
             }
         } else {
-            for (const auto *name : {"MUZAITEN_STATE_ROOT", "MUZAITEN_DEV_STATE", "MUZAITEN_DATA_DIR",
-                                     "MUZAITEN_STATE_DIR", "MUZAITEN_CACHE_DIR", "MUZAITEN_CONFIG_DIR",
-                                     "MUZAITEN_STORE_GENERATION"}) {
-                overrides.push_back(std::make_unique<ScopedEnv>(name, QByteArray{}));
-            }
             for (const auto &[var, sub] : {std::pair{"XDG_DATA_HOME", "/xdg-data"},
                                            {"XDG_STATE_HOME", "/xdg-state"},
                                            {"XDG_CACHE_HOME", "/xdg-cache"},
@@ -122,12 +123,13 @@ private slots:
             }
             profile = AppPaths::ordinaryProfile();
             QVERIFY(profile.root.isEmpty());
-            for (const auto &file : {profile.data + u"/library.sqlite"_s, profile.data + u"/playlists.sqlite"_s,
-                                     profile.data + u"/history.sqlite"_s, profile.state + u"/state.sqlite"_s}) {
-                writePrivateFile(file, "legacy-store-fixture");
-            }
-            sourceIdentity = StoreGeneration::select().legacySourceIdentity();
         }
+        for (const auto &file : {profile.data + u"/library.sqlite"_s, profile.data + u"/playlists.sqlite"_s,
+                                 profile.data + u"/history.sqlite"_s, profile.state + u"/state.sqlite"_s}) {
+            writePrivateFile(file, "legacy-store-fixture");
+        }
+        sourceIdentity = StoreGeneration::select().legacySourceIdentity();
+        QCOMPARE(sourceIdentity.size(), 64);
         const auto generations = profile.data + u"/generations"_s;
         const auto receipt = generations + u"/.legacy-adoption.json"_s;
         const auto selected = generations + u"/selected.cbor"_s;
@@ -223,6 +225,31 @@ private slots:
             QVERIFY(reopen && status);
             QVERIFY(reopen->isEnabled());
             QCOMPARE(status->text(), u"Legacy library selected"_s);
+        }
+
+        // Tampering input.source_identity in .legacy-adoption.json must disable Open library
+        // on both isolated and ordinary profiles and leave the receipt untouched.
+        const QString wrongSource = QString(64, sourceIdentity.startsWith(u'0') ? u'1' : u'0');
+        const QByteArray tamperedReceipt = QJsonDocument(QJsonObject{
+            {u"schema"_s, u"muzaiten-legacy-preparation/2"_s},
+            {u"prior_selector"_s, u"legacy"_s},
+            {u"generation"_s, anchorText},
+            {u"generation_identity"_s, generationIdentity},
+            {u"input"_s, QJsonObject{
+                {u"operation"_s, QString::fromStdString(operation)},
+                {u"home"_s, profile.installationPath()},
+                {u"source_identity"_s, wrongSource},
+            }},
+        }).toJson(QJsonDocument::Compact);
+        writePrivateFile(receipt, tamperedReceipt);
+        {
+            const auto dialog = LegacyAdoptionDialog::create(profile);
+            auto *reopen = dialog->findChild<QPushButton *>(u"legacyReopen"_s);
+            auto *status = dialog->findChild<QLabel *>(u"legacyAdoptionStatus"_s);
+            QVERIFY(reopen && status);
+            QVERIFY(!reopen->isEnabled());
+            QCOMPARE(status->text(), u"Cannot read the selected generation."_s);
+            QCOMPARE(readAllBytes(receipt), tamperedReceipt);
         }
     }
 };

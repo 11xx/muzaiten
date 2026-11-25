@@ -1292,6 +1292,18 @@ constexpr std::array<WitnessColumnSpec, 13> reviewedWitnessColumns{{
     {"review_digest", "TEXT", 0},
 }};
 
+constexpr std::string_view automaticWitnessTableBody =
+    "witness(file TEXT NOT NULL,recording TEXT NOT NULL,path TEXT NOT NULL,"
+    "device TEXT NOT NULL,inode TEXT NOT NULL,bytes INTEGER NOT NULL,mtime INTEGER NOT NULL,"
+    "mtime_ns INTEGER NOT NULL,ctime INTEGER NOT NULL,ctime_ns INTEGER NOT NULL,duration INTEGER NOT NULL,"
+    "PRIMARY KEY(file,recording)) WITHOUT ROWID";
+
+constexpr std::string_view reviewedWitnessTableBody =
+    "reviewed_witness(file TEXT NOT NULL,recording TEXT NOT NULL,path TEXT NOT NULL,"
+    "device TEXT NOT NULL,inode TEXT NOT NULL,bytes INTEGER NOT NULL,mtime INTEGER NOT NULL,"
+    "mtime_ns INTEGER NOT NULL,ctime INTEGER NOT NULL,ctime_ns INTEGER NOT NULL,duration INTEGER NOT NULL,"
+    "reviewed_at INTEGER NOT NULL,review_digest TEXT NOT NULL,PRIMARY KEY(file,recording)) WITHOUT ROWID";
+
 bool equalAsciiIgnoreCase(std::string_view a, std::string_view b)
 {
     if (a.size() != b.size()) return false;
@@ -1302,6 +1314,29 @@ bool equalAsciiIgnoreCase(std::string_view a, std::string_view b)
         if (lower(ca) != lower(cb)) return false;
     }
     return true;
+}
+
+std::optional<std::string> normalizeWitnessSql(std::string_view sql)
+{
+    std::string out;
+    out.reserve(sql.size());
+    bool pendingSpace = false;
+    for (const char ch : sql) {
+        const auto byte = static_cast<unsigned char>(ch);
+        if (byte == 0) return std::nullopt;
+        if (byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r' || byte == '\f' || byte == '\v') {
+            if (!out.empty() && out.back() != '(' && out.back() != ',') pendingSpace = true;
+            continue;
+        }
+        if (byte == '(' || byte == ',' || byte == ')') {
+            pendingSpace = false;
+        } else if (pendingSpace) {
+            out.push_back(' ');
+            pendingSpace = false;
+        }
+        out.push_back(ch);
+    }
+    return out;
 }
 
 void verifyPrepareWitnessStatement(const Database &db, std::string_view sql)
@@ -1316,14 +1351,26 @@ void verifyPrepareWitnessStatement(const Database &db, std::string_view sql)
 }
 
 void validateWitnessTableSchema(const Database &db, std::string_view table,
-    std::span<const WitnessColumnSpec> expected)
+    std::span<const WitnessColumnSpec> expected, std::string_view expectedTableBody)
 {
     Query ddl(db, "SELECT sql FROM sqlite_master WHERE type='table' AND name=?1", table);
     if (!ddl.next() || ddl.null(0))
         fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
-    const auto definition = QString::fromUtf8(ddl.text(0).data(), static_cast<qsizetype>(ddl.text(0).size()));
-    if (definition.contains(QRegularExpression(QStringLiteral("\\bCHECK\\b"), QRegularExpression::CaseInsensitiveOption)))
+    const auto normalized = normalizeWitnessSql(ddl.text(0));
+    const auto expectedDdl = std::string("CREATE TABLE ") + std::string(expectedTableBody);
+    if (!normalized || !equalAsciiIgnoreCase(*normalized, expectedDdl))
         fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+
+    // A WITHOUT ROWID table has no implicit _rowid_ column.
+    {
+        const auto rowidProbe = "SELECT _rowid_ FROM " + std::string(table) + " LIMIT 0";
+        sqlite3_stmt *raw = nullptr;
+        const int status = sqlite3_prepare_v2(db.get(), rowidProbe.c_str(), static_cast<int>(rowidProbe.size()), &raw, nullptr);
+        const std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> statement(raw, sqlite3_finalize);
+        if (status == SQLITE_OK)
+            fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+        if ((status & 0xff) != SQLITE_ERROR) db.check(status);
+    }
 
     Query columns(db, "PRAGMA table_xinfo(" + std::string(table) + ")");
     std::size_t index = 0;
@@ -1373,11 +1420,10 @@ void validateWitnessTableSchema(const Database &db, std::string_view table,
         fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
 }
 
-void validatePlaybackWitnesses(const Database &db)
+void validatePlaybackWitnessSchema(const Database &db)
 {
     Query unexpected(db, R"(SELECT 1 FROM sqlite_master
-        WHERE NOT (type='table' AND (name IN ('witness','reviewed_witness') OR name GLOB 'sqlite_stat[1-4]'))
-          AND NOT (type='index' AND sql IS NULL AND tbl_name IN ('witness','reviewed_witness')))");
+        WHERE NOT (type='table' AND (name IN ('witness','reviewed_witness') OR name GLOB 'sqlite_stat[1-4]')))");
     if (unexpected.next())
         fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
 
@@ -1386,7 +1432,7 @@ void validatePlaybackWitnesses(const Database &db)
     if (!hasAutomatic && !hasReviewed)
         fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
     if (hasAutomatic) {
-        validateWitnessTableSchema(db, "witness", automaticWitnessColumns);
+        validateWitnessTableSchema(db, "witness", automaticWitnessColumns, automaticWitnessTableBody);
         verifyPrepareWitnessStatement(db,
             "EXPLAIN INSERT INTO witness VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)"
             " ON CONFLICT(file,recording) DO NOTHING");
@@ -1395,7 +1441,7 @@ void validatePlaybackWitnesses(const Database &db)
         (void)rows.next();
     }
     if (hasReviewed) {
-        validateWitnessTableSchema(db, "reviewed_witness", reviewedWitnessColumns);
+        validateWitnessTableSchema(db, "reviewed_witness", reviewedWitnessColumns, reviewedWitnessTableBody);
         verifyPrepareWitnessStatement(db,
             "EXPLAIN INSERT INTO reviewed_witness VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)"
             " ON CONFLICT(file,recording) DO UPDATE SET path=excluded.path,device=excluded.device,inode=excluded.inode,"
@@ -1406,6 +1452,11 @@ void validatePlaybackWitnesses(const Database &db)
                        "reviewed_at,review_digest FROM reviewed_witness WHERE file='' AND recording='' LIMIT 1");
         (void)rows.next();
     }
+}
+
+void validatePlaybackWitnesses(const Database &db)
+{
+    validatePlaybackWitnessSchema(db);
     Query integrity(db, "PRAGMA quick_check");
     if (!integrity.next() || integrity.text(0) != "ok" || integrity.next())
         fail(CoreErrorCode::Storage, "Existing playback witness database failed integrity check");
@@ -1596,11 +1647,8 @@ void retainPlaybackWitnesses(const Capture &source, const LegacyPreparation &req
     stageGuard.ino = stageInfo.st_ino;
     {
         const Database output(staged, true);
-        output.exec(R"(PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA application_id=1297763408;
-            CREATE TABLE witness(file TEXT NOT NULL,recording TEXT NOT NULL,path TEXT NOT NULL,
-                device TEXT NOT NULL,inode TEXT NOT NULL,bytes INTEGER NOT NULL,mtime INTEGER NOT NULL,
-                mtime_ns INTEGER NOT NULL,ctime INTEGER NOT NULL,ctime_ns INTEGER NOT NULL,duration INTEGER NOT NULL,
-                PRIMARY KEY(file,recording)) WITHOUT ROWID)");
+        output.exec(("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA application_id=1297763408; "
+                     "CREATE TABLE " + std::string(automaticWitnessTableBody)).c_str());
         Transaction transaction(output);
         QSet<QByteArray> enabledRoots;
         Query roots(library, "SELECT path FROM scan_roots WHERE library_enabled=1");
@@ -1705,6 +1753,7 @@ bool PlaybackWitnesses::visitOriginal(CoreStore &core, std::string_view recordin
                 QStringLiteral("generations/") + anchor + QStringLiteral("/bridge-runtime/state")));
             m_witnesses = readPlaybackWitnesses(state / playbackWitnessName);
             if (m_witnesses) {
+                validatePlaybackWitnessSchema(*m_witnesses);
                 m_hasAutomatic = hasTable(*m_witnesses, "witness");
                 m_hasReviewed = hasTable(*m_witnesses, "reviewed_witness");
             }
@@ -1985,11 +2034,8 @@ void publishRelinks(const std::filesystem::path &state, const RelinkPreview &pre
             if (copied != SQLITE_DONE) output.check(copied);
             output.check(finished);
         }
-        output.exec(R"(PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA application_id=1297763408;
-            CREATE TABLE IF NOT EXISTS reviewed_witness(file TEXT NOT NULL,recording TEXT NOT NULL,path TEXT NOT NULL,
-                device TEXT NOT NULL,inode TEXT NOT NULL,bytes INTEGER NOT NULL,mtime INTEGER NOT NULL,
-                mtime_ns INTEGER NOT NULL,ctime INTEGER NOT NULL,ctime_ns INTEGER NOT NULL,duration INTEGER NOT NULL,
-                reviewed_at INTEGER NOT NULL,review_digest TEXT NOT NULL,PRIMARY KEY(file,recording)) WITHOUT ROWID)");
+        output.exec(("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA application_id=1297763408; "
+                     "CREATE TABLE IF NOT EXISTS " + std::string(reviewedWitnessTableBody)).c_str());
         Transaction transaction(output);
         const auto reviewedAt = QDateTime::currentSecsSinceEpoch();
         const auto digest = preview.digest.toStdString();
@@ -2043,10 +2089,14 @@ CoreResult<QJsonObject> confirmLegacyRelink(const StoreGeneration &generation, c
         lock.setStaleLockTime(0);
         if (!lock.tryLock(0)) fail(CoreErrorCode::Busy, "Muzaiten or an offline owner holds the profile lock");
 
+        const auto state = StorePaths::absolute(generation.runtimeProfile().state);
+        if (const auto existing = readPlaybackWitnesses(state / playbackWitnessName))
+            validatePlaybackWitnesses(*existing);
+
         auto preview = inspectRelinks(generation, includeDiffering, stopped);
         if (preview.digest != digest.toLower()) staleRelink();
         if (!preview.candidates.empty())
-            publishRelinks(StorePaths::absolute(generation.runtimeProfile().state), preview, stopped);
+            publishRelinks(state, preview, stopped);
         preview.report.insert("confirmed", static_cast<qint64>(preview.candidates.size()));
         return preview.report;
     });

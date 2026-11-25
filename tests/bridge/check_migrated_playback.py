@@ -1,9 +1,11 @@
 """Exercise automatic and reviewed playback through the adopted native runtime."""
 
+from contextlib import closing
 from datetime import datetime, timezone
 import json
 import os
 import socket
+import sqlite3
 from pathlib import Path
 import sys
 import time
@@ -172,6 +174,46 @@ def check_reviewed_relinks(exercise, *, differing):
 
         exercise(case, "play")
         if not differing:
+            # A witness table using non-canonical column collation (e.g. COLLATE RTRIM)
+            # must neither match a trailing-space file ID during playback nor pass relink-confirm.
+            valid_witness = witness.read_bytes()
+            with prep.connect(witness) as db:
+                row = db.execute("SELECT file,recording,path,device,inode,bytes,mtime,mtime_ns,ctime,ctime_ns,duration,"
+                                 "reviewed_at,review_digest FROM reviewed_witness").fetchone()
+                assert row is not None
+            for ddl, params in (
+                ("CREATE TABLE witness(file TEXT NOT NULL COLLATE RTRIM,recording TEXT NOT NULL,path TEXT NOT NULL,"
+                 "device TEXT NOT NULL,inode TEXT NOT NULL,bytes INTEGER NOT NULL,mtime INTEGER NOT NULL,"
+                 "mtime_ns INTEGER NOT NULL,ctime INTEGER NOT NULL,ctime_ns INTEGER NOT NULL,duration INTEGER NOT NULL,"
+                 "PRIMARY KEY(file COLLATE BINARY,recording COLLATE BINARY)) WITHOUT ROWID",
+                 (row[0] + " ", *row[1:11])),
+                ("CREATE TABLE reviewed_witness(file TEXT NOT NULL COLLATE RTRIM,recording TEXT NOT NULL,path TEXT NOT NULL,"
+                 "device TEXT NOT NULL,inode TEXT NOT NULL,bytes INTEGER NOT NULL,mtime INTEGER NOT NULL,"
+                 "mtime_ns INTEGER NOT NULL,ctime INTEGER NOT NULL,ctime_ns INTEGER NOT NULL,duration INTEGER NOT NULL,"
+                 "reviewed_at INTEGER NOT NULL,review_digest TEXT NOT NULL,"
+                 "PRIMARY KEY(file COLLATE BINARY,recording COLLATE BINARY)) WITHOUT ROWID",
+                 (row[0] + " ", *row[1:])),
+            ):
+                witness.unlink()
+                table = "reviewed_witness" if "reviewed_witness" in ddl else "witness"
+                with closing(sqlite3.connect(witness)) as db, db:
+                    db.execute("PRAGMA application_id = 1297763408")
+                    db.execute(ddl)
+                    placeholders = ",".join("?" * len(params))
+                    db.execute(f"INSERT INTO {table} VALUES({placeholders})", params)
+                witness.chmod(0o600)
+                rtrim_bytes = witness.read_bytes()
+                exercise(case, "blocked")
+                rtrim_preview = relink("relink-preview")
+                assert rtrim_preview["summary"]["eligible"] >= 1, rtrim_preview
+                refused_relink = relink("relink-confirm", rtrim_preview["review_digest"], expected=2)
+                assert refused_relink["code"] == "Refused", refused_relink
+                assert "Invalid playback witness database" in refused_relink["error"], refused_relink
+                assert witness.read_bytes() == rtrim_bytes
+            witness.write_bytes(valid_witness)
+            witness.chmod(0o600)
+            exercise(case, "play")
+
             replace_media(path, path.stat())
             exercise(case, "blocked")
             exercise(case, "scan")

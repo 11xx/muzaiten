@@ -13,6 +13,13 @@ struct SelectedGenerationRecord {
     std::string priorGeneration;
 };
 
+struct ActivationSelectionReceipt {
+    GenerationId installedGeneration;
+    std::string operation;
+    GenerationId priorGeneration;
+    std::string legacyAdoption;
+};
+
 class HistoryPath {
 public:
     static CoreResult<HistoryPath> checked(const AppPaths::Profile &profile, const GenerationId &generation,
@@ -20,6 +27,8 @@ public:
     static CoreResult<std::filesystem::path> selectedFile(const AppPaths::Profile &profile);
     static CoreResult<SelectedGenerationRecord> readSelectedGeneration(const AppPaths::Profile &profile);
     static CoreResult<SelectedGenerationRecord> readLegacyRollback(const AppPaths::Profile &profile);
+    static CoreResult<ActivationSelectionReceipt> readActivationSelectionReceipt(
+        const AppPaths::Profile &profile, const GenerationId &generation);
     bool storesExist() const;
     const CorePath &corePath() const { return core; }
 

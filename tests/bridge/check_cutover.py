@@ -366,6 +366,83 @@ sys.stdin.read()
         self.assertIn("stale", self.run_cli(*command, expected=1, env=self.selected()).stderr)
         self.assertEqual(pointer.read_bytes(), selection)
 
+        def encode_cbor_text(value):
+            raw = value.encode("utf-8")
+            if len(raw) < 24:
+                return bytes([0x60 + len(raw)]) + raw
+            if len(raw) < 256:
+                return bytes([0x78, len(raw)]) + raw
+            return bytes([0x79]) + len(raw).to_bytes(2, "big") + raw
+
+        def encode_selected_cbor(generation_id, operation, prior_generation=None):
+            entries = [
+                (encode_cbor_text("version"), b"\x01"),
+                (encode_cbor_text("generation"), encode_cbor_text(generation_id)),
+                (encode_cbor_text("operation"), encode_cbor_text(operation)),
+            ]
+            if prior_generation is not None:
+                entries.append((encode_cbor_text("prior_generation"), encode_cbor_text(prior_generation)))
+            entries.sort(key=lambda item: item[0])
+            return bytes([0xa0 + len(entries)]) + b"".join(k + v for k, v in entries)
+
+        self.assertEqual(encode_selected_cbor(successor, "restored", adopted), selection)
+        replay_command = [prep.CTL, "checkpoint", "activate", *point, adopted, "restored",
+                          "--own-library", "--bridge-successor", adopted]
+        unset_env = {key: value for key, value in self.env.items() if key != "MUZAITEN_STORE_GENERATION"}
+        selectors = (
+            ("unset", unset_env),
+            ("legacy", self.selected("legacy")),
+            ("selected", self.selected("selected")),
+            ("successor", self.selected(successor)),
+            ("anchor", self.selected(adopted)),
+        )
+        with LegacyCutover().fixture() as unrelated:
+            other_gen = unrelated.prepare("unrelated-prior")["generation"]
+
+        # Tampering selected.cbor's operation or prior_generation (including self-predecessor)
+        # must refuse storage checks, native writes, and activation replay while preserving selected.cbor.
+        for label, bad_pointer in (
+            ("mismatched_operation", encode_selected_cbor(successor, "other-operation", adopted)),
+            ("self_predecessor", encode_selected_cbor(successor, "restored", successor)),
+            ("mismatched_predecessor", encode_selected_cbor(successor, "restored", other_gen)),
+            ("missing_predecessor", encode_selected_cbor(successor, "restored")),
+        ):
+            with self.subTest(tampered_successor_pointer=label):
+                pointer.write_bytes(bad_pointer)
+                pointer.chmod(0o600)
+                for sel_label, env in selectors:
+                    with self.subTest(selector=sel_label):
+                        self.run_cli(prep.APP, "--check-storage", env=env, expected=2)
+                        self.run_cli(prep.CTL, "genre-alias", "set", "blocked", f"{label}-{sel_label}",
+                                     env=env, expected=1)
+                self.run_cli(*replay_command, expected=1, env=self.selected())
+                self.assertEqual(pointer.read_bytes(), bad_pointer)
+
+        # Restoring the genuine pointer restores storage checks and activation replay.
+        pointer.write_bytes(selection)
+        pointer.chmod(0o600)
+        self.assertTrue(json.loads(self.run_cli(prep.APP, "--check-storage", env=self.selected()).stdout)["ok"])
+        self.assertTrue(json.loads(self.run_cli(*replay_command, env=self.selected()).stdout)["replayed"])
+
+        # Corrupting or removing the successor's activation-receipt.cbor must also refuse access.
+        act_receipt = self.data / "generations" / successor / "activation-receipt.cbor"
+        valid_act_receipt = act_receipt.read_bytes()
+        try:
+            act_receipt.write_bytes(b"corrupt-receipt")
+            act_receipt.chmod(0o600)
+            for sel_label, env in selectors:
+                with self.subTest(corrupt_activation_receipt=sel_label):
+                    self.run_cli(prep.APP, "--check-storage", env=env, expected=2)
+                    self.run_cli(prep.CTL, "genre-alias", "set", "blocked", f"receipt-{sel_label}",
+                                 env=env, expected=1)
+            self.run_cli(*replay_command, expected=1, env=self.selected())
+            self.assertEqual(act_receipt.read_bytes(), b"corrupt-receipt")
+        finally:
+            act_receipt.write_bytes(valid_act_receipt)
+            act_receipt.chmod(0o600)
+        self.assertTrue(json.loads(self.run_cli(prep.APP, "--check-storage", env=self.selected()).stdout)["ok"])
+        self.assertEqual({row["alias"] for row in aliases("selected")}, {"before", "after"})
+
     @contextmanager
     def fixture(self):
         self.setUp()
@@ -515,6 +592,27 @@ sys.stdin.read()
              "CREATE TABLE witness(file TEXT NOT NULL,recording TEXT NOT NULL,path TEXT NOT NULL,"
              "device TEXT NOT NULL,inode TEXT NOT NULL,bytes INTEGER NOT NULL,mtime INTEGER NOT NULL,"
              "mtime_ns INTEGER NOT NULL,ctime INTEGER NOT NULL,ctime_ns INTEGER NOT NULL,duration INTEGER NOT NULL)"),
+            ("witness_collate_rtrim",
+             "CREATE TABLE witness(file TEXT NOT NULL COLLATE RTRIM,recording TEXT NOT NULL,path TEXT NOT NULL,"
+             "device TEXT NOT NULL,inode TEXT NOT NULL,bytes INTEGER NOT NULL,mtime INTEGER NOT NULL,"
+             "mtime_ns INTEGER NOT NULL,ctime INTEGER NOT NULL,ctime_ns INTEGER NOT NULL,duration INTEGER NOT NULL,"
+             "PRIMARY KEY(file COLLATE BINARY,recording COLLATE BINARY)) WITHOUT ROWID"),
+            ("reviewed_collate_rtrim",
+             "CREATE TABLE reviewed_witness(file TEXT NOT NULL COLLATE RTRIM,recording TEXT NOT NULL,path TEXT NOT NULL,"
+             "device TEXT NOT NULL,inode TEXT NOT NULL,bytes INTEGER NOT NULL,mtime INTEGER NOT NULL,"
+             "mtime_ns INTEGER NOT NULL,ctime INTEGER NOT NULL,ctime_ns INTEGER NOT NULL,duration INTEGER NOT NULL,"
+             "reviewed_at INTEGER NOT NULL,review_digest TEXT NOT NULL,"
+             "PRIMARY KEY(file COLLATE BINARY,recording COLLATE BINARY)) WITHOUT ROWID"),
+            ("witness_rowid_variant",
+             "CREATE TABLE witness(file TEXT NOT NULL,recording TEXT NOT NULL,path TEXT NOT NULL,"
+             "device TEXT NOT NULL,inode TEXT NOT NULL,bytes INTEGER NOT NULL,mtime INTEGER NOT NULL,"
+             "mtime_ns INTEGER NOT NULL,ctime INTEGER NOT NULL,ctime_ns INTEGER NOT NULL,duration INTEGER NOT NULL,"
+             "PRIMARY KEY(file,recording))"),
+            ("reviewed_rowid_variant",
+             "CREATE TABLE reviewed_witness(file TEXT NOT NULL,recording TEXT NOT NULL,path TEXT NOT NULL,"
+             "device TEXT NOT NULL,inode TEXT NOT NULL,bytes INTEGER NOT NULL,mtime INTEGER NOT NULL,"
+             "mtime_ns INTEGER NOT NULL,ctime INTEGER NOT NULL,ctime_ns INTEGER NOT NULL,duration INTEGER NOT NULL,"
+             "reviewed_at INTEGER NOT NULL,review_digest TEXT NOT NULL,PRIMARY KEY(file,recording))"),
         ):
             with self.subTest(witness_schema=label):
                 witness.unlink()
@@ -768,6 +866,39 @@ sys.stdin.read()
         for label, env in (("unset", unset_env), ("legacy", self.selected("legacy")),
                            ("explicit", self.selected(generation))):
             with self.subTest(restored_rollback=label):
+                self.assertTrue(json.loads(self.run_cli(prep.APP, "--check-storage", env=env).stdout)["ok"])
+
+        # Tampering input.source_identity in .legacy-adoption.json on an isolated profile must
+        # refuse resume, storage checks, and native writes across all selectors while preserving files.
+        adoption_file = generations / ".legacy-adoption.json"
+        valid_adoption = adoption_file.read_bytes()
+        parsed_adoption = json.loads(valid_adoption)
+        original_source = parsed_adoption["input"]["source_identity"]
+        parsed_adoption["input"]["source_identity"] = ("1" if original_source.startswith("0") else "0") * 64
+        tampered_adoption = json.dumps(parsed_adoption, separators=(",", ":")).encode("utf-8")
+
+        adoption_file.write_bytes(tampered_adoption)
+        adoption_file.chmod(0o600)
+        self.cutover("resume", 2)
+        assert_all_selectors_refused(adoption_file, tampered_adoption)
+        self.assertEqual(rollback_file.read_bytes(), valid_rollback)
+
+        # Also verify tampered source_identity refuses when selected.cbor is active.
+        adoption_file.write_bytes(valid_adoption)
+        adoption_file.chmod(0o600)
+        self.assertEqual(self.cutover("resume")["selected"], generation)
+        active_pointer = pointer.read_bytes()
+        adoption_file.write_bytes(tampered_adoption)
+        adoption_file.chmod(0o600)
+        assert_all_selectors_refused(adoption_file, tampered_adoption)
+        self.assertEqual(pointer.read_bytes(), active_pointer)
+
+        # Restoring the genuine adoption receipt restores normal access.
+        adoption_file.write_bytes(valid_adoption)
+        adoption_file.chmod(0o600)
+        for label, env in (("unset", unset_env), ("legacy", self.selected("legacy")),
+                           ("selected", self.selected("selected")), ("explicit", self.selected(generation))):
+            with self.subTest(restored_source_identity=label):
                 self.assertTrue(json.loads(self.run_cli(prep.APP, "--check-storage", env=env).stdout)["ok"])
 
 
