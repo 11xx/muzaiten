@@ -169,25 +169,144 @@ void restoreRetiredAncestors(const Database &db, const PortableStage &stage, con
             auto header = decodeRecord(ancestors.bytes(1));
             const auto *retiredFlag = get<bool>(member(header, "retired"));
             if (retiredFlag && *retiredFlag) continue;
-            if (needSources) {
-                if (auto *sources = editMember(header, "sources"); concreteValue(sources)) {
-                    setMember(heldHeader, "sources", std::move(*sources));
-                    checkRecordShape(Header, heldHeader, Carrier::Mzt, ValueProfile::Muzaiten);
-                    write(db, "UPDATE playlist SET header=?2 WHERE playlist_rid=?1", playlistRow, encodeRecord(heldHeader));
-                }
-            }
+
+            struct StageRow {
+                RecordKind kind;
+                std::string id;
+                Bytes body;
+            };
+            std::vector<StageRow> ancestorOccurrences, ancestorFormers, ancestorControls;
             if (needOccurrences || needHistory) {
-                Query rows(stage.rows(), R"(SELECT kind,body FROM incoming
+                Query rows(stage.rows(), R"(SELECT kind,id,body FROM incoming
                     WHERE section=?1 AND kind>?2 AND kind<?3 ORDER BY position)",
                     ancestors.integer(0), RowId(Section), RowId(Trailer));
-                RowId place = 0, control = 0;
                 while (rows.next()) {
                     checkCancelled(stop);
                     const auto kind = static_cast<RecordKind>(rows.integer(0));
-                    const bool isPlace = kind == Occurrence || kind == Former;
-                    const auto sequence = kind == Occurrence ? place++ : kind == Former ? -1 : control++;
-                    if ((isPlace && !needOccurrences) || (!isPlace && !needHistory)) continue;
-                    restoreArchivedOrderRow(db, id, kind, sequence, rows.bytes(1));
+                    const auto raw = rows.bytes(2);
+                    StageRow entry{kind, std::string(rows.text(1)), {raw.begin(), raw.end()}};
+                    if (kind == Occurrence) ancestorOccurrences.push_back(std::move(entry));
+                    else if (kind == Former) ancestorFormers.push_back(std::move(entry));
+                    else ancestorControls.push_back(std::move(entry));
+                }
+            }
+
+            bool restoredFromAncestor = false;
+            if (needOccurrences || (needHistory && !ancestorControls.empty())) {
+                std::map<std::string, RowId> held;
+                bool hasCurrent = false;
+                {
+                    Query existing(db, R"(SELECT o.occurrence_rid,i.public_id,o.current
+                        FROM occurrence o JOIN identity i ON i.rid=o.occurrence_rid
+                        WHERE o.playlist_rid=?1)", playlistRow);
+                    while (existing.next()) {
+                        checkCancelled(stop);
+                        hasCurrent |= existing.integer(2) != 0;
+                        held.emplace(std::string(existing.text(1)), existing.integer(0));
+                    }
+                }
+
+                // Restore the ancestor's place ordinals when legacy archives
+                // stored every retired occurrence as former (current=0).
+                if (!hasCurrent) {
+                    RowId place = 0;
+                    for (const auto &entry : ancestorOccurrences) {
+                        checkCancelled(stop);
+                        if (const auto found = held.find(entry.id); found != held.end()) {
+                            write(db, "UPDATE occurrence SET current=1,place=?2 WHERE occurrence_rid=?1",
+                                found->second, place++);
+                        } else {
+                            restoreArchivedOrderRow(db, id, Occurrence, place++, entry.body);
+                        }
+                        restoredFromAncestor = true;
+                    }
+                    for (const auto &entry : ancestorFormers) {
+                        checkCancelled(stop);
+                        if (!held.contains(entry.id)) {
+                            restoreArchivedOrderRow(db, id, Former, -1, entry.body);
+                            restoredFromAncestor = true;
+                        }
+                    }
+                } else {
+                    for (const auto &entry : ancestorOccurrences) {
+                        checkCancelled(stop);
+                        if (!held.contains(entry.id)) {
+                            restoreArchivedOrderRow(db, id, Former, -1, entry.body);
+                            restoredFromAncestor = true;
+                        }
+                    }
+                    for (const auto &entry : ancestorFormers) {
+                        checkCancelled(stop);
+                        if (!held.contains(entry.id)) {
+                            restoreArchivedOrderRow(db, id, Former, -1, entry.body);
+                            restoredFromAncestor = true;
+                        }
+                    }
+                }
+
+                if (needHistory && !ancestorControls.empty()) {
+                    std::map<std::string, std::size_t> finalIndex;
+                    {
+                        Query ordered(db, R"(SELECT i.public_id FROM occurrence o JOIN identity i ON i.rid=o.occurrence_rid
+                            WHERE o.playlist_rid=?1 ORDER BY o.current DESC,o.place,i.public_id)", playlistRow);
+                        std::size_t idx = 0;
+                        while (ordered.next()) {
+                            checkCancelled(stop);
+                            finalIndex.emplace(std::string(ordered.text(0)), idx++);
+                        }
+                    }
+                    std::vector<std::size_t> positions;
+                    positions.reserve(ancestorOccurrences.size() + ancestorFormers.size());
+                    bool identityMap = true;
+                    const auto addPlace = [&](const std::string &occId) {
+                        const auto mapped = finalIndex.at(occId);
+                        if (mapped != positions.size()) identityMap = false;
+                        positions.push_back(mapped);
+                    };
+                    for (const auto &entry : ancestorOccurrences) addPlace(entry.id);
+                    for (const auto &entry : ancestorFormers) addPlace(entry.id);
+
+                    RowId control = 0;
+                    if (identityMap) {
+                        for (const auto &entry : ancestorControls) {
+                            checkCancelled(stop);
+                            restoreArchivedOrderRow(db, id, entry.kind, control++, entry.body);
+                        }
+                    } else {
+                        std::vector<std::pair<std::uint64_t, Bytes>> remappedTraces;
+                        const auto flushTraces = [&] {
+                            if (remappedTraces.empty()) return;
+                            std::ranges::sort(remappedTraces, {}, &std::pair<std::uint64_t, Bytes>::first);
+                            for (const auto &[occIdx, raw] : remappedTraces)
+                                restoreArchivedOrderRow(db, id, Trace, control++, raw);
+                            remappedTraces.clear();
+                        };
+                        for (const auto &entry : ancestorControls) {
+                            checkCancelled(stop);
+                            auto body = decodeRecord(entry.body);
+                            remapPlaylistHistoryPlaces(entry.kind, body, positions);
+                            auto encoded = encodeRecord(body);
+                            if (entry.kind == Trace) {
+                                const auto *occIdx = get<std::uint64_t>(member(body, "occurrence"));
+                                if (!occIdx) fail(CoreErrorCode::Storage, "Invalid restored trace occurrence index");
+                                remappedTraces.emplace_back(*occIdx, std::move(encoded));
+                            } else {
+                                flushTraces();
+                                restoreArchivedOrderRow(db, id, entry.kind, control++, encoded);
+                            }
+                        }
+                        flushTraces();
+                    }
+                    restoredFromAncestor = true;
+                }
+            }
+
+            if (needSources || restoredFromAncestor) {
+                if (const auto *sources = member(header, "sources");
+                    concreteValue(sources) && !sourcesPreservePrefix(sources, member(heldHeader, "sources"))) {
+                    setMember(heldHeader, "sources", decodeRecord(encodeRecord(*sources)));
+                    checkRecordShape(Header, heldHeader, Carrier::Mzt, ValueProfile::Muzaiten);
+                    write(db, "UPDATE playlist SET header=?2 WHERE playlist_rid=?1", playlistRow, encodeRecord(heldHeader));
                 }
             }
             break;

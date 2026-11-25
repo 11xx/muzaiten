@@ -130,40 +130,7 @@ void publishRevision(const Database &db, RowId row, Value &header, std::string_v
 
 void remapHistoryPlaces(RecordKind kind, Value &body, const std::vector<std::size_t> &positions)
 {
-    const auto remap = [&](Value &place) { place = number(positions.at(uintValue(place))); };
-    const auto remapField = [&](Value &record, std::string_view field) {
-        if (auto *place = editMember(record, field)) remap(*place);
-    };
-    const auto array = [&](std::string_view field) -> Value::Array & {
-        auto *value = editMember(body, field);
-        auto *entries = value ? std::get_if<Value::Array>(&value->data) : nullptr;
-        if (!entries) fail(CoreErrorCode::Storage, "Invalid saved playlist history");
-        return *entries;
-    };
-    const auto remapArray = [&](std::string_view field) {
-        for (auto &entry : array(field)) {
-            // A span addresses the previous revision's sequence.
-            if (!get<Value::Array>(&entry)) remap(entry);
-        }
-    };
-    using enum RecordKind;
-    switch (kind) {
-    case Version: remapArray("observed"); break;
-    case Revision:
-        remapArray("order");
-        remapField(body, "occurrence");
-        remapField(body, "below");
-        break;
-    case Trace: remapField(body, "occurrence"); break;
-    case Proposal:
-        for (auto &change : array("changes")) {
-            remapField(change, "occurrence");
-            remapField(change, "below");
-        }
-        break;
-    case Baseline: remapArray("order"); break;
-    default: break;
-    }
+    remapPlaylistHistoryPlaces(kind, body, positions);
 }
 
 void saveFullOrderChange(const Database &db, RowId row, Value &header, const Order &order,
@@ -477,7 +444,133 @@ bool refinePortableOrder(const Database &db, const Database &stage, RowId playli
     return true;
 }
 
+struct AncestorSection {
+    RowId position = 0;
+    RowId segment = 0;
+    Value header;
+};
+
+std::optional<AncestorSection> latestActiveAncestor(const Database &stage, std::string_view playlist,
+    RowId beforePosition, const std::function<void()> &checkStop)
+{
+    Query ancestors(stage, R"(SELECT position,segment,body FROM incoming
+        WHERE kind=?1 AND owner=?2 AND position<?3 ORDER BY position DESC)",
+        RowId(RecordKind::Section), playlist, beforePosition);
+    while (ancestors.next()) {
+        checkStop();
+        auto header = decodeRecord(ancestors.bytes(2));
+        const auto *retired = get<bool>(member(header, "retired"));
+        if (retired && *retired) continue;
+        return AncestorSection{ancestors.integer(0), ancestors.integer(1), std::move(header)};
+    }
+    return std::nullopt;
+}
+
+bool chainPreconditionMatches(const Database &stage, std::string_view playlist, RowId afterSegment,
+    RowId upToPosition, const Value &heldRevision, const std::function<void()> &checkStop)
+{
+    Query sections(stage, R"(SELECT body FROM incoming
+        WHERE kind=?1 AND owner=?2 AND segment>?3 AND position<=?4 ORDER BY position)",
+        RowId(RecordKind::Section), playlist, afterSegment, upToPosition);
+    Value expected = decodeRecord(encodeRecord(heldRevision));
+    bool sawAny = false;
+    while (sections.next()) {
+        checkStop();
+        sawAny = true;
+        const auto body = decodeRecord(sections.bytes(0));
+        const auto *base = member(body, "base_revision");
+        if (concrete(base) && !sameValue(base, &expected)) return false;
+        const auto *rev = member(body, "revision");
+        if (!rev) return false;
+        expected = decodeRecord(encodeRecord(*rev));
+    }
+    return sawAny;
+}
+
+void materializeSectionRows(const Database &db, const Database &stage, RowId row, RowId sectionPos,
+    const std::function<void()> &checkStop)
+{
+    using enum RecordKind;
+    write(db, "UPDATE occurrence SET current=0,place=NULL WHERE playlist_rid=?1 AND current=1", row);
+    write(db, "DELETE FROM playlist_history WHERE playlist_rid=?1", row);
+    Query records(stage, "SELECT kind,id,body FROM incoming WHERE section=?1 AND kind>?2 AND kind<?3 ORDER BY position",
+        sectionPos, RowId(Section), RowId(Trailer));
+    RowId place = 0, seq = 0;
+    while (records.next()) {
+        checkStop();
+        const auto entry = static_cast<RecordKind>(records.integer(0));
+        const auto record = records.text(1);
+        const auto data = records.bytes(2);
+        if (entry == Occurrence || entry == Former) {
+            const auto occurrence = holdIdentity(db, record);
+            Query owner(db, "SELECT playlist_rid FROM occurrence WHERE occurrence_rid=?1", occurrence);
+            if (owner.next() && owner.integer(0) != row)
+                fail(CoreErrorCode::WrongOwner, "Occurrence already belongs to another playlist");
+            const auto body = decodeRecord(data);
+            saveOccurrence(db, row, occurrence, body);
+            if (entry == Occurrence)
+                write(db, "UPDATE occurrence SET current=1,place=?2 WHERE occurrence_rid=?1", occurrence, place++);
+        } else {
+            if (!record.empty()) holdIdentity(db, record);
+            write(db, "INSERT INTO playlist_history VALUES(?1,?2,?3,?4,?5)", row, seq++, recordName(entry),
+                record.empty() ? std::nullopt : std::optional(record), data);
+        }
+    }
+}
+
 } // namespace
+
+bool sourcesPreservePrefix(const Value *existing, const Value *incoming)
+{
+    if (!concrete(existing)) return true;
+    const auto *prior = get<Value::Array>(existing);
+    if (!prior || prior->empty()) return true;
+    if (!concrete(incoming)) return false;
+    const auto *next = get<Value::Array>(incoming);
+    if (!next || next->size() < prior->size()) return false;
+    for (std::size_t i = 0; i < prior->size(); ++i) {
+        if (encodeRecord((*prior)[i]) != encodeRecord((*next)[i])) return false;
+    }
+    return true;
+}
+
+void remapPlaylistHistoryPlaces(RecordKind kind, Value &body, const std::vector<std::size_t> &positions)
+{
+    const auto remap = [&](Value &place) { place = number(positions.at(uintValue(place))); };
+    const auto remapField = [&](Value &record, std::string_view field) {
+        if (auto *place = editMember(record, field)) remap(*place);
+    };
+    const auto array = [&](std::string_view field) -> Value::Array & {
+        auto *value = editMember(body, field);
+        auto *entries = value ? std::get_if<Value::Array>(&value->data) : nullptr;
+        if (!entries) fail(CoreErrorCode::Storage, "Invalid saved playlist history");
+        return *entries;
+    };
+    const auto remapArray = [&](std::string_view field) {
+        for (auto &entry : array(field)) {
+            // A span addresses the previous revision's sequence.
+            if (!get<Value::Array>(&entry)) remap(entry);
+        }
+    };
+    using enum RecordKind;
+    switch (kind) {
+    case Version: remapArray("observed"); break;
+    case Revision:
+        remapArray("order");
+        remapField(body, "occurrence");
+        remapField(body, "below");
+        break;
+    case Trace: remapField(body, "occurrence"); break;
+    case Proposal:
+        for (auto &change : array("changes")) {
+            remapField(change, "occurrence");
+            remapField(change, "below");
+        }
+        break;
+    case Baseline: remapArray("order"); break;
+    default: break;
+    }
+}
 
 Value portableBundleSection(Value header, bool retired)
 {
@@ -492,7 +585,7 @@ Value portableBundleSection(Value header, bool retired)
 
 PortableOrderOutcome admitPortableOrder(const Database &db, const Database &stage,
     Carrier carrier, Value &header, std::int64_t start, ByteView segment, ByteView digest,
-    const std::function<bool()> &cancelled, bool restoreQueue)
+    const std::function<bool()> &cancelled, bool restoreQueue, bool ownRestore)
 {
     using enum RecordKind;
     const auto checkStop = [&] {
@@ -514,6 +607,7 @@ PortableOrderOutcome admitPortableOrder(const Database &db, const Database &stag
     const bool exists = held.next();
     bool accept = !exists;
     std::optional<Value> previousHeader;
+    std::optional<RowId> heldSegment;
     if (exists) {
         if (held.text(0) != kind) fail(CoreErrorCode::WrongOwner, "Portable order has another document kind");
         if (kind == "queue" && Query(db, R"(SELECT 1 FROM ops_queue_doc WHERE playlist_rid=?1 AND role<>'saved')", row).next())
@@ -527,17 +621,35 @@ PortableOrderOutcome admitPortableOrder(const Database &db, const Database &stag
             && (retired || sameOrder(db, stage, row, start, checkStop))
             && (retired || historyDepth(previous) != 1 || historyDepth(header) != 2
                 || retainsOrderHistory(db, stage, row, start, checkStop))) {
-            if (!refinePortableOrder(db, stage, row, start, previous, header, checkStop))
+            bool backfilled = false;
+            if (retired && !ownRestore && carrier == Carrier::Mlb
+                && !Query(db, "SELECT 1 FROM occurrence WHERE playlist_rid=?1 LIMIT 1", row).next()
+                && !Query(db, "SELECT 1 FROM playlist_history WHERE playlist_rid=?1 LIMIT 1", row).next()) {
+                if (auto ancestor = latestActiveAncestor(stage, id, start, checkStop)) {
+                    materializeSectionRows(db, stage, row, ancestor->position, checkStop);
+                    if (const auto *priorSources = member(ancestor->header, "sources");
+                        concrete(priorSources) && !sourcesPreservePrefix(priorSources, member(previous, "sources"))) {
+                        setMember(previous, "sources", decodeRecord(encodeRecord(*priorSources)));
+                        checkRecordShape(Header, previous, Carrier::Mzt, ValueProfile::Muzaiten);
+                        write(db, "UPDATE playlist SET header=?2 WHERE playlist_rid=?1", row, encodeRecord(previous));
+                    }
+                    backfilled = true;
+                }
+            }
+            if (!refinePortableOrder(db, stage, row, start, previous, header, checkStop) && !backfilled)
                 return PortableOrderOutcome::Unchanged;
             return PortableOrderOutcome::Current;
         }
-        if (carrier == Carrier::Mlb && precondition) {
+        if (carrier == Carrier::Mlb) {
             Query source(db, "SELECT revision,segment FROM ops_portable_order WHERE playlist_rid=?1", row);
             if (source.next()) {
                 if (std::ranges::equal(source.bytes(1), segment)) return PortableOrderOutcome::Unchanged;
                 if (std::ranges::equal(source.bytes(0), oldRevision)) {
-                    Query ancestor(stage, "SELECT 1 FROM segments WHERE digest=?1", source.bytes(1));
-                    accept = ancestor.next();
+                    Query ancestor(stage, "SELECT segment FROM segments WHERE digest=?1", source.bytes(1));
+                    if (ancestor.next()) {
+                        heldSegment = ancestor.integer(0);
+                        accept = chainPreconditionMatches(stage, id, *heldSegment, start, *old, checkStop);
+                    }
                 }
             }
         }
@@ -566,9 +678,22 @@ PortableOrderOutcome admitPortableOrder(const Database &db, const Database &stag
         return PortableOrderOutcome::Proposal;
     }
 
-    if (retired && previousHeader && !concrete(member(header, "sources"))) {
-        if (auto *sources = editMember(*previousHeader, "sources"); concrete(sources)) {
-            setMember(header, "sources", std::move(*sources));
+    std::optional<AncestorSection> archivalAncestor;
+    if (retired && !ownRestore && carrier == Carrier::Mlb) {
+        if (auto ancestor = latestActiveAncestor(stage, id, start, checkStop)) {
+            if (!exists || (heldSegment && ancestor->segment > *heldSegment))
+                archivalAncestor = std::move(ancestor);
+        }
+    }
+
+    // Keep the source coordinate table consistent with the retained occurrences
+    // and history controls whenever a retirement header would shift or drop indexes.
+    const Value *archivalHeader = archivalAncestor ? &archivalAncestor->header
+        : previousHeader ? &*previousHeader : nullptr;
+    if (retired && archivalHeader) {
+        if (const auto *priorSources = member(*archivalHeader, "sources");
+            concrete(priorSources) && !sourcesPreservePrefix(priorSources, member(header, "sources"))) {
+            setMember(header, "sources", decodeRecord(encodeRecord(*priorSources)));
             checkRecordShape(Header, header, Carrier::Mzt, ValueProfile::Muzaiten);
             bytes = encodeRecord(header);
         }
@@ -577,34 +702,10 @@ PortableOrderOutcome admitPortableOrder(const Database &db, const Database &stag
     write(db, R"(INSERT INTO playlist VALUES(?1,?2,?3,?4,?5,?6)
         ON CONFLICT(playlist_rid) DO UPDATE SET retired=excluded.retired,current_revision=excluded.current_revision,
             updated_at=excluded.updated_at,header=excluded.header)", row, kind, RowId(retired), revisionName, time, ByteView(bytes));
-    if (!retired) {
-        write(db, "UPDATE occurrence SET current=0,place=NULL WHERE playlist_rid=?1 AND current=1", row);
-        write(db, "DELETE FROM playlist_history WHERE playlist_rid=?1", row);
-    }
-
-    Query records(stage, "SELECT kind,id,body FROM incoming WHERE section=?1 AND kind>?2 AND kind<?3 ORDER BY position",
-        start, RowId(Section), RowId(Trailer));
-    RowId place = 0, seq = 0;
-    while (records.next()) {
-        checkStop();
-        const auto entry = static_cast<RecordKind>(records.integer(0));
-        const auto record = records.text(1);
-        const auto data = records.bytes(2);
-        if (entry == Occurrence || entry == Former) {
-            const auto occurrence = holdIdentity(db, record);
-            Query owner(db, "SELECT playlist_rid FROM occurrence WHERE occurrence_rid=?1", occurrence);
-            if (owner.next() && owner.integer(0) != row)
-                fail(CoreErrorCode::WrongOwner, "Occurrence already belongs to another playlist");
-            const auto body = decodeRecord(data);
-            saveOccurrence(db, row, occurrence, body);
-            if (entry == Occurrence)
-                write(db, "UPDATE occurrence SET current=1,place=?2 WHERE occurrence_rid=?1", occurrence, place++);
-        } else {
-            if (!record.empty()) holdIdentity(db, record);
-            write(db, "INSERT INTO playlist_history VALUES(?1,?2,?3,?4,?5)", row, seq++, recordName(entry),
-                record.empty() ? std::nullopt : std::optional(record), data);
-        }
-    }
+    const std::optional<RowId> rowSection = !retired ? std::optional<RowId>(start)
+        : archivalAncestor ? std::optional<RowId>(archivalAncestor->position) : std::nullopt;
+    if (rowSection)
+        materializeSectionRows(db, stage, row, *rowSection, checkStop);
     if (kind == "queue" && !restoreQueue) {
         // An imported queue is a saved document. The active cursor and
         // playback queue belong to this installation.

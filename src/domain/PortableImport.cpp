@@ -262,7 +262,7 @@ void admitSections(const Database &db, const PortableStage &stage, const Portabl
         }
         const bool restoreQueue = ownRestore && member(member(header, "extensions"), "org.muzaiten.recovery-queue.v1");
         const auto outcome = admitPortableOrder(db, stage.rows(), carrier, header, sections.integer(0),
-            sections.bytes(3), stage.digest(), stop, restoreQueue);
+            sections.bytes(3), stage.digest(), stop, restoreQueue, ownRestore);
         if (outcome == PortableOrderOutcome::Current) ++result.playlists;
         if (outcome == PortableOrderOutcome::Proposal) ++result.proposals;
         changed |= outcome != PortableOrderOutcome::Unchanged;
