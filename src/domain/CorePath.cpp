@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <fcntl.h>
+#include <set>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -577,6 +578,43 @@ CoreResult<void> HistoryPath::validateNonLegacySelection(
     if (!selectedPath->storesExist())
         return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
             "Selected store generation stores do not exist"});
+
+    std::set<std::string> visited{selected.generation.text()};
+    std::set<std::string> operations{selected.operation};
+    GenerationId cursor = activation->priorGeneration;
+    bool reachedRoot = false;
+    for (int depth = 0; depth < 1024; ++depth) {
+        if (!visited.insert(cursor.text()).second)
+            return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+                "Activation receipt lineage contains a cycle"});
+        const auto ancestor = readActivationSelectionReceipt(profile, cursor);
+        if (!ancestor) {
+            if (ancestor.error().code == CoreErrorCode::Unopened) {
+                reachedRoot = true;
+                break;
+            }
+            return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+                "Selected store generation lineage has an invalid ancestor receipt"});
+        }
+        if (!ancestor->legacyAdoption.empty() || !operations.insert(ancestor->operation).second)
+            return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+                "Selected store generation lineage is inconsistent"});
+        cursor = ancestor->priorGeneration;
+    }
+    if (!reachedRoot)
+        return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+            "Activation receipt lineage does not terminate at a root generation"});
+
+    const auto restored = readFreshRestoreReceipt(profile);
+    if (restored) {
+        if (restored->installedGeneration.text() != cursor.text()
+            || operations.contains(restored->operation))
+            return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+                "Selected store generation lineage does not match its restore receipt"});
+    } else if (restored.error().code != CoreErrorCode::Unopened) {
+        return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+            "Selected store generation does not match its restore receipt"});
+    }
     return {};
 }
 

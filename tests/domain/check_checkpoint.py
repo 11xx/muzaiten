@@ -1063,6 +1063,235 @@ def non_legacy_selection_and_portable_listener(root):
         env=selected_env(prof_fresh, "selected"), status=1, contains="initial restore")
     assert snapshot_tree(fresh_gens) == before_reuse
 
+    # 7. Implicit --link-listeners replay must bind reconciled_listener to the pinned checkpoint's
+    # verified listener before accepting replay or reclaiming .selected.cbor.tmp.
+    tip_a = point(sum_a)
+    prof_imp = root / "nl-implicit-link-replay"
+    g0_imp = restore_pair(app_b, sum_b, prof_imp, "op-imp-fresh")["installed"]["installation"]
+    imp_cmd = [ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+               prof_imp, g0_imp, "op-imp-link", "--own-library", "--link-listeners"]
+    imp_act = json.loads(run(*imp_cmd, env=selected_env(prof_imp, "selected")))
+    assert imp_act["local_listener"] == sum_b["local_listener"]
+    assert imp_act["reconciled_listener"] == sum_a["local_listener"] and not imp_act["replayed"]
+    g1_imp = imp_act["installed"]["installation"]
+    imp_gens = prof_imp / "data/generations"
+    imp_receipt = imp_gens / g1_imp / "activation-receipt.cbor"
+    imp_raw = imp_receipt.read_bytes()
+    imp_stage = imp_gens / ".selected.cbor.tmp"
+    imp_stage.write_bytes((imp_gens / "selected.cbor").read_bytes())
+    imp_stage.chmod(0o600)
+    for substituted in (sum_b["local_listener"], PORTABLE_LISTENER):
+        imp_receipt.write_bytes(replace_cbor_text_field(
+            imp_raw, "reconciled_listener", sum_a["local_listener"], substituted))
+        imp_receipt.chmod(0o600)
+        before_imp = snapshot_tree(imp_gens)
+        run(*imp_cmd, env=selected_env(prof_imp, "selected"), status=1)
+        assert snapshot_tree(imp_gens) == before_imp
+        assert imp_stage.is_file()
+    imp_receipt.write_bytes(imp_raw)
+    imp_receipt.chmod(0o600)
+    replayed_imp = json.loads(run(*imp_cmd, env=selected_env(prof_imp, "selected")))
+    assert replayed_imp == dict(imp_act, replayed=True)
+    assert not imp_stage.exists()
+
+    # 8. Replacing checkpoint-restore.cbor with a foreign or damaged root receipt after a chained
+    # activation must refuse selection, preview, replay, and operation-ID reuse while preserving
+    # staged files; genuine pre-existing installations without a fresh-restore receipt still work.
+    prof_rb = root / "nl-root-receipt-binding"
+    g0_rb = restore_pair(app_b, sum_b, prof_rb, "restore-original")["installed"]["installation"]
+    rb_succ_cmd = [ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+                   prof_rb, g0_rb, "op-rb-succ", "--own-library", "--link-listeners"]
+    rb_succ = json.loads(run(*rb_succ_cmd, env=selected_env(prof_rb, "selected")))
+    g1_rb = rb_succ["installed"]["installation"]
+    rb_gens = prof_rb / "data/generations"
+    rb_root_receipt = prof_rb / "checkpoint-restore.cbor"
+    orig_rb_receipt = rb_root_receipt.read_bytes()
+    rb_stage = rb_gens / ".selected.cbor.tmp"
+    rb_stage.write_bytes((rb_gens / "selected.cbor").read_bytes())
+    rb_stage.chmod(0o600)
+
+    before_rb_reuse = snapshot_tree(rb_gens)
+    run(ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        prof_rb, g1_rb, "restore-original", "--own-library", "--link-listeners",
+        env=selected_env(prof_rb, "selected"), status=1, contains="initial restore")
+    assert snapshot_tree(rb_gens) == before_rb_reuse
+    assert rb_stage.is_file()
+
+    prof_foreign_rr = root / "nl-foreign-root-restore"
+    foreign_rr = restore_pair(app_b, sum_b, prof_foreign_rr, "op-foreign-restore")
+    assert foreign_rr["installed"]["installation"] != g0_rb
+    foreign_rr_bytes = (prof_foreign_rr / "checkpoint-restore.cbor").read_bytes()
+
+    for label in ("foreign", "corrupt", "symlink", "wrong-mode"):
+        if rb_root_receipt.is_symlink():
+            rb_root_receipt.unlink()
+        if label == "foreign":
+            rb_root_receipt.write_bytes(foreign_rr_bytes)
+            rb_root_receipt.chmod(0o600)
+        elif label == "corrupt":
+            rb_root_receipt.write_bytes(b"corrupt-root-receipt")
+            rb_root_receipt.chmod(0o600)
+        elif label == "symlink":
+            rb_root_receipt.unlink()
+            rb_root_receipt.symlink_to("missing-root-receipt")
+        else:
+            rb_root_receipt.write_bytes(orig_rb_receipt)
+            rb_root_receipt.chmod(0o644)
+        before_rb = snapshot_tree(rb_gens)
+        check_storage(prof_rb, "selected", status=2)
+        run(ctl, "genre-alias", "set", f"blocked-rb-{label}", "should-fail",
+            env=selected_env(prof_rb, "selected"), status=1)
+        assert all(row["alias"] != f"blocked-rb-{label}" for row in alias_list(prof_rb, g1_rb))
+        run(ctl, "checkpoint", "preview", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+            prof_rb, env=selected_env(prof_rb, "selected"), status=1)
+        run(*rb_succ_cmd, env=selected_env(prof_rb, "selected"), status=1)
+        run(ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+            prof_rb, g1_rb, "restore-original", "--own-library", "--link-listeners",
+            env=selected_env(prof_rb, "selected"), status=1)
+        run(ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+            prof_rb, g1_rb, f"op-rb-new-{label}", "--own-library", "--link-listeners",
+            env=selected_env(prof_rb, "selected"), status=1)
+        assert snapshot_tree(rb_gens) == before_rb
+        assert rb_stage.is_file()
+
+    if rb_root_receipt.is_symlink():
+        rb_root_receipt.unlink()
+    rb_root_receipt.write_bytes(orig_rb_receipt)
+    rb_root_receipt.chmod(0o600)
+    check_storage(prof_rb, "selected", status=0)
+    run(ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        prof_rb, g1_rb, "restore-original", "--own-library", "--link-listeners",
+        env=selected_env(prof_rb, "selected"), status=1, contains="initial restore")
+    assert rb_stage.is_file()
+    rb_next = json.loads(run(
+        ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        prof_rb, g1_rb, "op-rb-valid-next", "--own-library", "--link-listeners",
+        env=selected_env(prof_rb, "selected"),
+    ))
+    assert rb_next["installed"]["installation"] != g1_rb and not rb_next["replayed"]
+    assert not rb_stage.exists()
+
+    # 9. Deleting selected.cbor on a profile with existing restore or activation receipts must refuse
+    # preview and activation without reclaiming .selected.cbor.tmp or minting a duplicate generation,
+    # while preserving genuine first activation on an unselected installation without receipts.
+    prof_ms = root / "nl-missing-selector"
+    g0_ms = restore_pair(app_b, sum_b, prof_ms, "op-ms-fresh")["installed"]["installation"]
+    ms_cmd = [ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+              prof_ms, g0_ms, "stable-op", "--own-library", "--link-listeners"]
+    ms_act = json.loads(run(*ms_cmd, env=selected_env(prof_ms, "selected")))
+    g1_ms = ms_act["installed"]["installation"]
+    assert g1_ms != g0_ms and not ms_act["replayed"]
+    assert json.loads(run(*ms_cmd, env=selected_env(prof_ms, "selected"))) == dict(ms_act, replayed=True)
+
+    ms_gens = prof_ms / "data/generations"
+    ms_pointer = ms_gens / "selected.cbor"
+    valid_ms_pointer = ms_pointer.read_bytes()
+    ms_stage = ms_gens / ".selected.cbor.tmp"
+    ms_stage.write_bytes(valid_ms_pointer)
+    ms_stage.chmod(0o600)
+    ms_pointer.unlink()
+
+    before_ms = snapshot_tree(ms_gens)
+    check_storage(prof_ms, "selected", status=2)
+    run(ctl, "checkpoint", "preview", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        prof_ms, "--prior-generation", g0_ms, env=selected_env(prof_ms, "selected"),
+        status=1, contains="Selected store generation pointer is missing")
+    run(ctl, "checkpoint", "preview", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        prof_ms, env=selected_env(prof_ms, "selected"),
+        status=1, contains="Selected store generation pointer is missing")
+    run(*ms_cmd, env=selected_env(prof_ms, "selected"),
+        status=1, contains="Selected store generation pointer is missing")
+    run(ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        prof_ms, g0_ms, "op-ms-distinct", "--own-library", "--link-listeners",
+        env=selected_env(prof_ms, "selected"), status=1, contains="Selected store generation pointer is missing")
+    assert snapshot_tree(ms_gens) == before_ms
+    assert ms_stage.is_file()
+
+    # Restoring selected.cbor restores exact replay and reclaims .selected.cbor.tmp.
+    ms_pointer.write_bytes(valid_ms_pointer)
+    ms_pointer.chmod(0o600)
+    check_storage(prof_ms, "selected", status=0)
+    assert json.loads(run(*ms_cmd, env=selected_env(prof_ms, "selected"))) == dict(ms_act, replayed=True)
+    assert not ms_stage.exists()
+
+    # Missing selected.cbor on a fresh-restored profile with no activation receipts yet (including
+    # when checkpoint-restore.cbor is corrupt) must also refuse before reclaiming .selected.cbor.tmp.
+    prof_fms = root / "nl-fresh-missing-selector"
+    g0_fms = restore_pair(app_b, sum_b, prof_fms, "op-fms-fresh")["installed"]["installation"]
+    fms_gens = prof_fms / "data/generations"
+    fms_pointer = fms_gens / "selected.cbor"
+    fms_stage = fms_gens / ".selected.cbor.tmp"
+    fms_stage.write_bytes(fms_pointer.read_bytes())
+    fms_stage.chmod(0o600)
+    fms_pointer.unlink()
+    for corrupt_rr in (False, True):
+        if corrupt_rr:
+            (prof_fms / "checkpoint-restore.cbor").write_bytes(b"corrupt-restore")
+            (prof_fms / "checkpoint-restore.cbor").chmod(0o600)
+        before_fms = snapshot_tree(fms_gens)
+        run(ctl, "checkpoint", "preview", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+            prof_fms, "--prior-generation", g0_fms, env=selected_env(prof_fms, "selected"),
+            status=1, contains="Selected store generation pointer is missing")
+        run(ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+            prof_fms, g0_fms, "op-fms-act", "--own-library", "--link-listeners",
+            env=selected_env(prof_fms, "selected"), status=1, contains="Selected store generation pointer is missing")
+        assert snapshot_tree(fms_gens) == before_fms
+        assert fms_stage.is_file()
+
+    # Genuine unselected installation without checkpoint-restore.cbor or activation-receipt.cbor:
+    # first activation and chained activation succeed, and deleting selected.cbor afterward refuses
+    # because the activation receipt proves a selector was published.
+    pre_folder = root / "nl-pre-unused-folder"
+    pre_folder.mkdir(mode=0o700)
+    pre_app = Installation(root / "nl-preexisting-unselected", pre_folder)
+    assert not (pre_app.profile / "checkpoint-restore.cbor").exists()
+    assert not (pre_app.profile / "data/generations/selected.cbor").exists()
+    pre_env = dict(os.environ, MUZAITEN_STATE_ROOT=str(pre_app.profile))
+    pre_preview = json.loads(run(
+        ctl, "checkpoint", "preview", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        pre_app.profile, "--prior-generation", pre_app.generation, env=pre_env,
+    ))
+    assert pre_preview["prior_generation"] == pre_app.generation
+    pre_cmd = [ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+               pre_app.profile, pre_app.generation, "op-pre-first", "--own-library", "--link-listeners"]
+    pre_first = json.loads(run(*pre_cmd, env=pre_env))
+    g1_pre = pre_first["installed"]["installation"]
+    assert g1_pre != pre_app.generation and not pre_first["replayed"]
+    check_storage(pre_app.profile, "selected", status=0)
+
+    # Deleting selected.cbor with only an activation-receipt.cbor present (no checkpoint-restore.cbor)
+    # must refuse preview and retry without reclaiming .selected.cbor.tmp or minting a duplicate.
+    pre_gens = pre_app.profile / "data/generations"
+    pre_pointer = pre_gens / "selected.cbor"
+    valid_pre_pointer = pre_pointer.read_bytes()
+    pre_stage = pre_gens / ".selected.cbor.tmp"
+    pre_stage.write_bytes(valid_pre_pointer)
+    pre_stage.chmod(0o600)
+    pre_pointer.unlink()
+    before_pre_missing = snapshot_tree(pre_gens)
+    run(ctl, "checkpoint", "preview", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        pre_app.profile, "--prior-generation", pre_app.generation, env=pre_env,
+        status=1, contains="Selected store generation pointer is missing")
+    run(*pre_cmd, env=pre_env, status=1, contains="Selected store generation pointer is missing")
+    assert snapshot_tree(pre_gens) == before_pre_missing
+    assert pre_stage.is_file()
+
+    # Restoring selected.cbor allows replay, chained activation, and still blocks operation reuse.
+    pre_pointer.write_bytes(valid_pre_pointer)
+    pre_pointer.chmod(0o600)
+    assert json.loads(run(*pre_cmd, env=pre_env)) == dict(pre_first, replayed=True)
+    assert not pre_stage.exists()
+    pre_second = json.loads(run(
+        ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        pre_app.profile, g1_pre, "op-pre-second", "--own-library", "--link-listeners", env=pre_env,
+    ))
+    g2_pre = pre_second["installed"]["installation"]
+    assert g2_pre != g1_pre and not pre_second["replayed"]
+    check_storage(pre_app.profile, "selected", status=0)
+    run(ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        pre_app.profile, g2_pre, "op-pre-first", "--own-library", "--link-listeners", env=pre_env,
+        status=1, contains="earlier generation")
+
 
 with TemporaryDirectory(prefix="checkpoint-") as temporary:
     root = Path(temporary)

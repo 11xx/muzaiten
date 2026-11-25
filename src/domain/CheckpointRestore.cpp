@@ -880,7 +880,11 @@ Value activationReceiptValue(const ActivationReceipt &record)
 std::optional<ActivationReceipt> readActivationReceipt(const fs::path &generationDir)
 {
     const Descriptor dirFd(::open(generationDir.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
-    if (dirFd.fd < 0) return std::nullopt;
+    if (dirFd.fd < 0) {
+        if (errno == ENOENT) return std::nullopt;
+        fail(errno == ELOOP || errno == ENOTDIR ? CoreErrorCode::UnsafePath : CoreErrorCode::Storage,
+            "Cannot open activation generation directory");
+    }
     privateDirectory(dirFd.fd);
     const auto raw = readPrivateFileAt(dirFd.fd, activationReceiptName, 8192, CoreErrorCode::UnsafePath,
         "Invalid activation receipt");
@@ -918,6 +922,8 @@ std::optional<ActivationReceipt> readActivationReceipt(const fs::path &generatio
     checkOperationId(parsed.outcome.operation);
     const auto priorGen = checkedResult(GenerationId::parse(parsed.outcome.priorGeneration));
     const auto installedGen = checkedResult(GenerationId::parse(parsed.outcome.installed.installation));
+    if (installedGen.text() != generationDir.filename().string())
+        fail(CoreErrorCode::RecoveryRequired, "Activation receipt does not match its generation directory");
     if (priorGen.text() == installedGen.text())
         fail(CoreErrorCode::Rejected, "Activation receipt has a self-referential prior generation");
     if (!parsed.legacyAdoption.empty())
@@ -944,25 +950,113 @@ std::optional<SelectedGenerationRecord> readOptionalSelected(const AppPaths::Pro
     throw Failure{std::move(selected.error())};
 }
 
+// A profile with a fresh-restore receipt or any published activation receipt must
+// carry selected.cbor. Only an unpublished stage pinned by .muzaiten-restore.owner
+// on a previously unselected installation is allowed to hold an activation receipt
+// before publication completes.
+void checkNoReceiptsWithoutSelected(int destFd, int generationsFd, std::string_view protectedPrior)
+{
+    struct stat restoreStat{};
+    if (::fstatat(destFd, receiptName, &restoreStat, AT_SYMLINK_NOFOLLOW) == 0) {
+        fail(CoreErrorCode::RecoveryRequired,
+            "Selected store generation pointer is missing for a profile with existing restore or activation receipts");
+    }
+    if (errno != ENOENT) {
+        fail(CoreErrorCode::RecoveryRequired,
+            "Cannot inspect restore receipt while selected store generation pointer is missing");
+    }
+
+    std::optional<UsedStageOwner> inFlightStage;
+    if (const auto rawOwner = readPrivateFileAt(generationsFd, stageOwnerName, 4096, CoreErrorCode::UnsafePath,
+            "Invalid activation staging ownership file")) {
+        inFlightStage = decodeUsedStageOwner(*rawOwner);
+    }
+
+    const int scanFd = ::openat(generationsFd, ".", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+    if (scanFd < 0)
+        ioFailure("Cannot open generations directory for receipt inspection");
+    const auto closeDir = [](DIR *dir) { ::closedir(dir); };
+    const std::unique_ptr<DIR, decltype(closeDir)> stream(::fdopendir(scanFd), closeDir);
+    if (!stream) {
+        ::close(scanFd);
+        ioFailure("Cannot enumerate generations directory");
+    }
+
+    errno = 0;
+    while (const auto *entry = ::readdir(stream.get())) {
+        const std::string_view name(entry->d_name);
+        if (name == "." || name == "..") {
+            errno = 0;
+            continue;
+        }
+        struct stat entryInfo{};
+        if (::fstatat(generationsFd, entry->d_name, &entryInfo, AT_SYMLINK_NOFOLLOW) != 0)
+            ioFailure("Cannot inspect generations directory entry");
+        if (!S_ISDIR(entryInfo.st_mode)) {
+            errno = 0;
+            continue;
+        }
+        if (inFlightStage && inFlightStage->dev != 0 && inFlightStage->ino != 0
+            && name == inFlightStage->stage && name != protectedPrior
+            && static_cast<std::uint64_t>(entryInfo.st_dev) == inFlightStage->dev
+            && static_cast<std::uint64_t>(entryInfo.st_ino) == inFlightStage->ino) {
+            errno = 0;
+            continue;
+        }
+        const Descriptor childFd(::openat(generationsFd, entry->d_name, O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+        if (childFd.fd < 0) {
+            if (errno == ENOENT) {
+                errno = 0;
+                continue;
+            }
+            fail(CoreErrorCode::RecoveryRequired,
+                "Cannot inspect generation directory while selected store generation pointer is missing");
+        }
+        struct stat receiptInfo{};
+        if (::fstatat(childFd.fd, activationReceiptName, &receiptInfo, AT_SYMLINK_NOFOLLOW) == 0) {
+            fail(CoreErrorCode::RecoveryRequired,
+                "Selected store generation pointer is missing for a profile with existing restore or activation receipts");
+        }
+        if (errno != ENOENT) {
+            fail(CoreErrorCode::RecoveryRequired,
+                "Cannot inspect activation receipt while selected store generation pointer is missing");
+        }
+        errno = 0;
+    }
+    if (errno != 0)
+        ioFailure("Cannot enumerate generations directory");
+}
+
 void checkOperationNotReusedInChain(const AppPaths::Profile &profile, const fs::path &generationsDir,
     std::string_view startGeneration, std::string_view operation)
 {
     std::set<std::string> visited;
     std::string cursor(startGeneration);
+    bool reachedRoot = false;
     for (int depth = 0; depth < 1024 && !cursor.empty(); ++depth) {
-        if (!visited.insert(cursor).second) break;
+        if (!visited.insert(cursor).second)
+            fail(CoreErrorCode::RecoveryRequired, "Activation receipt lineage contains a cycle");
         const auto receipt = readActivationReceipt(generationsDir / cursor);
-        if (!receipt) break;
+        if (!receipt) {
+            reachedRoot = true;
+            break;
+        }
         if (receipt->outcome.operation == operation)
             fail(CoreErrorCode::WrongOwner, "Activation operation ID was already used by an earlier generation");
         cursor = receipt->outcome.priorGeneration;
     }
+    if (!reachedRoot || cursor.empty())
+        fail(CoreErrorCode::RecoveryRequired, "Activation receipt lineage does not terminate at a root generation");
+    const std::string &rootGen = cursor;
     const auto freshRestore = HistoryPath::readFreshRestoreReceipt(profile);
     if (freshRestore) {
+        if (freshRestore->installedGeneration.text() != rootGen)
+            fail(CoreErrorCode::RecoveryRequired,
+                "Restore receipt installed generation does not match the lineage root");
         if (freshRestore->operation == operation)
             fail(CoreErrorCode::WrongOwner, "Activation operation ID was already used by the initial restore");
     } else if (freshRestore.error().code != CoreErrorCode::Unopened) {
-        throw Failure{freshRestore.error()};
+        fail(CoreErrorCode::RecoveryRequired, freshRestore.error().detail);
     }
 }
 
@@ -992,8 +1086,22 @@ CheckpointRestorePreview preview(const PreviewCheckpointRestore &command, Checkp
 
     std::string priorText = command.priorGeneration;
     if (priorText.empty()) {
-        if (!selected)
+        if (!selected) {
+            const Descriptor destFd(::open(command.destination.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+            const auto generationsDir = command.destination / "data" / "generations";
+            const Descriptor generationsFd(destFd.fd < 0 ? -1 :
+                ::open(generationsDir.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+            if (destFd.fd >= 0 && generationsFd.fd >= 0) {
+                privateDirectory(destFd.fd);
+                privateDirectory(generationsFd.fd);
+                struct stat adoptionInfo{};
+                if (::fstatat(generationsFd.fd, legacyAdoptionName, &adoptionInfo, AT_SYMLINK_NOFOLLOW) != 0
+                    && errno == ENOENT) {
+                    checkNoReceiptsWithoutSelected(destFd.fd, generationsFd.fd, {});
+                }
+            }
             fail(CoreErrorCode::Unopened, "No selected generation is recorded; pass --prior-generation explicitly");
+        }
         priorText = selected->generation.text();
     } else if (selected && selected->generation.text() != priorText) {
         fail(CoreErrorCode::StaleRevision, "Requested prior generation does not match the selected generation");
@@ -1021,9 +1129,20 @@ CheckpointRestorePreview preview(const PreviewCheckpointRestore &command, Checkp
     result.legacyAdoption = legacyAnchor(profile, priorText);
     if (!result.legacyAdoption.empty() && !selected)
         fail(CoreErrorCode::StaleRevision, "Select the adopted generation before reviewing its successor");
-    if (result.legacyAdoption.empty() && selected) {
-        if (auto valid = HistoryPath::validateNonLegacySelection(profile, *selected); !valid)
-            throw Failure{std::move(valid.error())};
+    if (result.legacyAdoption.empty()) {
+        if (selected) {
+            if (auto valid = HistoryPath::validateNonLegacySelection(profile, *selected); !valid)
+                throw Failure{std::move(valid.error())};
+        } else {
+            const Descriptor destFd(::open(command.destination.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+            if (destFd.fd < 0) fail(CoreErrorCode::Unopened, "Restore destination profile does not exist");
+            privateDirectory(destFd.fd);
+            const auto generationsDir = command.destination / "data" / "generations";
+            const Descriptor generationsFd(::open(generationsDir.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+            if (generationsFd.fd < 0) fail(CoreErrorCode::Unopened, "Restore destination has no generations directory");
+            privateDirectory(generationsFd.fd);
+            checkNoReceiptsWithoutSelected(destFd.fd, generationsFd.fd, priorText);
+        }
     }
     return result;
 }
@@ -1096,9 +1215,13 @@ CheckpointActivationOutcome activate(const ActivateCheckpointRestore &command, C
         fail(CoreErrorCode::StaleRevision, "The reviewed adoption does not match the current installation");
     if (!managed && !command.legacyAdoption.empty())
         fail(CoreErrorCode::WrongOwner, "This installation has no reviewed legacy adoption");
-    if (!managed && selected) {
-        if (auto valid = HistoryPath::validateNonLegacySelection(profile, *selected); !valid)
-            throw Failure{std::move(valid.error())};
+    if (!managed) {
+        if (selected) {
+            if (auto valid = HistoryPath::validateNonLegacySelection(profile, *selected); !valid)
+                throw Failure{std::move(valid.error())};
+        } else {
+            checkNoReceiptsWithoutSelected(destFd.fd, generationsFd.fd, command.priorGeneration);
+        }
     }
 
     if (selected && selected->operation == command.operation) {
@@ -1124,6 +1247,23 @@ CheckpointActivationOutcome activate(const ActivateCheckpointRestore &command, C
             || selected->priorGeneration != saved->outcome.priorGeneration
             || selected->priorGeneration == selected->generation.text())
             fail(CoreErrorCode::WrongOwner, "Activation operation ID belongs to another selection or reconciliation choice");
+        if (command.reconciliation == ListenerReconciliation::Link) {
+            const auto selection = checkedResult(
+                inspectCheckpoint(command.source, command.lineage, command.point, limits, stop));
+            if (command.listener.empty()) {
+                if (selection.manifest.localListener.empty())
+                    fail(CoreErrorCode::RecoveryRequired,
+                        "Checkpoint listener is unavailable to verify implicit listener reconciliation");
+                expected.outcome.reconciledListener = selection.manifest.localListener;
+                if (encodeRecord(activationReceiptValue(*saved)) != encodeRecord(activationReceiptValue(expected)))
+                    fail(CoreErrorCode::WrongOwner,
+                        "Activation receipt reconciled listener does not match the pinned checkpoint");
+            } else if (!selection.manifest.localListener.empty()
+                && selection.manifest.localListener != command.listener) {
+                fail(CoreErrorCode::WrongOwner,
+                    "Explicit listener differs from the verified checkpoint listener");
+            }
+        }
         const auto [core, history] = reopen(command.destination, selected->generation, false);
         if (core.writerOrigin != saved->outcome.installed.coreOrigin
             || history.writerOrigin != saved->outcome.installed.historyOrigin
