@@ -163,12 +163,84 @@ bool soleAcceptedPlaysRecording(const Database &db, RowId trackRid, std::string_
         LIMIT 1)", trackRid, recording).next();
 }
 
+using DiscardedEvidenceRanges = std::vector<std::pair<std::string, std::string>>;
+
+DiscardedEvidenceRanges loadDiscardedEvidence(const Value &assignments)
+{
+    DiscardedEvidenceRanges result;
+    const auto *saved = get<Value::Array>(member(assignments, "discardedEvidence"));
+    if (!saved) return result;
+    for (const auto &entry : *saved) {
+        const auto *bounds = get<Value::Array>(&entry);
+        if (!bounds || bounds->size() != 2) continue;
+        const auto afterId = asText((*bounds)[0]);
+        const auto beforeId = asText((*bounds)[1]);
+        if (!afterId.empty() && !beforeId.empty())
+            result.emplace_back(std::string(afterId), std::string(beforeId));
+    }
+    return result;
+}
+
+std::vector<std::pair<RowId, RowId>> loadDiscardedEvidenceRids(const Database &db, RowId file)
+{
+    Query row(db, "SELECT assignments FROM ops_file_capture WHERE file_rid=?1", file);
+    if (!row.next()) return {};
+    const auto saved = loadDiscardedEvidence(decodeRecord(row.bytes(0)));
+    std::vector<std::pair<RowId, RowId>> resolved;
+    resolved.reserve(saved.size());
+    for (const auto &[afterId, beforeId] : saved) {
+        const auto afterRid = identityRow(db, afterId);
+        const auto beforeRid = identityRow(db, beforeId);
+        if (afterRid && beforeRid && *afterRid < *beforeRid)
+            resolved.emplace_back(*afterRid, *beforeRid);
+    }
+    return resolved;
+}
+
+void storeDiscardedEvidence(const Database &db, Value &assignments,
+    const DiscardedEvidenceRanges &discardedEvidence)
+{
+    struct Entry {
+        RowId afterRid;
+        RowId beforeRid;
+        std::string afterId;
+        std::string beforeId;
+    };
+    std::vector<Entry> entries;
+    entries.reserve(discardedEvidence.size());
+    for (const auto &[afterId, beforeId] : discardedEvidence) {
+        const auto afterRid = identityRow(db, afterId);
+        const auto beforeRid = identityRow(db, beforeId);
+        if (!afterRid || !beforeRid || *afterRid >= *beforeRid) continue;
+        entries.push_back({*afterRid, *beforeRid, afterId, beforeId});
+    }
+    std::ranges::sort(entries, [](const Entry &a, const Entry &b) {
+        if (a.afterRid != b.afterRid) return a.afterRid < b.afterRid;
+        return a.beforeRid > b.beforeRid;
+    });
+    Value::Array active;
+    std::optional<RowId> maxBefore;
+    for (const auto &entry : entries) {
+        if (maxBefore && entry.beforeRid <= *maxBefore) continue;
+        maxBefore = entry.beforeRid;
+        Value::Array bounds;
+        bounds.push_back(stringValue(entry.afterId));
+        bounds.push_back(stringValue(entry.beforeId));
+        active.push_back(Value{std::move(bounds)});
+    }
+    if (!active.empty())
+        setMember(assignments, "discardedEvidence", Value{std::move(active)});
+    else
+        eraseMember(assignments, "discardedEvidence");
+}
+
 std::map<std::string, WitnessedTrackSlot, std::less<>> witnessedSlots(const Database &db, RowId file,
     std::string_view recording, std::optional<RowId> maxCaptureEvidenceRid = {})
 {
     std::map<std::string, std::optional<WitnessedTrackSlot>, std::less<>> byKey;
     const auto writerOriginRid = identityRow(db, readInstallation(db).writerOrigin);
     if (!writerOriginRid) return {};
+    const auto discardedRanges = loadDiscardedEvidenceRids(db, file);
     const auto fileId = publicId(db, file);
     Query captures(db, R"(SELECT e.rid,r.body FROM identity rec
         JOIN evidence e ON e.subject_rid=rec.rid AND e.kind='private-metadata/1' AND e.origin_rid=?2
@@ -177,6 +249,10 @@ std::map<std::string, WitnessedTrackSlot, std::less<>> witnessedSlots(const Data
         ORDER BY e.rid)", recording, *writerOriginRid, maxCaptureEvidenceRid);
     while (captures.next()) {
         const auto captureRid = captures.integer(0);
+        if (std::ranges::any_of(discardedRanges, [&](const auto &range) {
+                return captureRid > range.first && captureRid < range.second;
+            }))
+            continue;
         const auto body = decodeRecord(captures.bytes(1));
         const auto *value = member(body, "value");
         const auto *source = member(value, "source");
@@ -509,12 +585,12 @@ bool canResolveDeferredSlot(const Database &db, RowId key, RowId scannerRid,
     if (blockerRids.empty()) return false;
 
     for (const auto &[otherRid, otherId, otherState] : concurrentHeads) {
-        const auto otherAncestors = ancestorsOf(otherRid, false);
+        const auto otherAncestors = ancestorsOf(otherRid, true);
         for (const RowId ancestor : otherAncestors) {
             if (scannerAncestors.contains(ancestor)) return false;
         }
         bool reachesBlocker = false;
-        std::set<RowId> acceptedVisited;
+        std::set<RowId> lineageVisited;
         std::vector<RowId> stack;
         stack.push_back(otherRid);
         while (!stack.empty() && !reachesBlocker) {
@@ -524,12 +600,14 @@ bool canResolveDeferredSlot(const Database &db, RowId key, RowId scannerRid,
             if (found == parentsByChild.end()) continue;
             for (const RowId parent : found->second) {
                 const auto state = stateByRid.find(parent);
-                if (state == stateByRid.end() || state->second != "accepted") continue;
+                if (state == stateByRid.end()
+                    || (state->second != "accepted" && state->second != "retracted"))
+                    continue;
                 if (blockerRids.contains(parent)) {
                     reachesBlocker = true;
                     break;
                 }
-                if (acceptedVisited.insert(parent).second) stack.push_back(parent);
+                if (lineageVisited.insert(parent).second) stack.push_back(parent);
             }
         }
         if (!reachesBlocker) return false;
@@ -906,6 +984,7 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
     const bool retained = held && !detached;
     auto oldAssignments = held ? decodeRecord(old.bytes(0)) : object();
     auto retractedRecordings = loadRetractedRecordings(oldAssignments);
+    auto discardedEvidence = loadDiscardedEvidence(oldAssignments);
     auto assignments = retained ? std::move(oldAssignments) : object();
     auto deferredSlots = retained ? loadDeferredSlots(assignments) : DeferredSlots{};
     auto comparable = object();
@@ -939,6 +1018,7 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
             keepSlotRevisions(db, file.rid, observedSlots);
         }
         storeDeferredSlots(db, file.rid, assignments, deferredSlots);
+        storeDiscardedEvidence(db, assignments, discardedEvidence);
         const auto updatedAssignments = encodeRecord(assignments);
         if (updatedAssignments.size() > 256 * 1024)
             fail(CoreErrorCode::ResourceRefused, "File assignments exceed the byte limit");
@@ -981,9 +1061,10 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
     if (reconciling) {
         // Recover every unambiguously witnessed position-to-track and
         // position-to-release assignment recorded up to the authorized capture
-        // so restoring a previously observed disc or track position after
+        // (excluding intervening captures discarded by reconciliation) so
+        // restoring a previously observed disc or track position after
         // reconciliation reuses its original identities without importing
-        // post-authorization captures.
+        // discarded post-authorization captures.
         for (const auto &[heldKey, slot] : witnessedSlots(db, file.rid, reconcile->recording, reconcile->evidenceRid)) {
             if (reconcileDiffers || !member(assignments, "release" + heldKey))
                 setMember(assignments, "release" + heldKey, stringValue(slot.release));
@@ -1058,6 +1139,11 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
     storeRetractedRecordings(db, file.rid, assignments, retractedRecordings);
     keepSlotRevisions(db, file.rid, slotRevisions);
     storeDeferredSlots(db, file.rid, assignments, deferredSlots);
+    if (postAuthCapture && reconcile && reconcile->evidenceRid) {
+        if (const auto authEvidenceId = publicId(db, *reconcile->evidenceRid); !authEvidenceId.empty())
+            discardedEvidence.emplace_back(authEvidenceId, ids.recording.evidence);
+    }
+    storeDiscardedEvidence(db, assignments, discardedEvidence);
     // Missing or ambiguous position metadata does not retract an accepted
     // binding. A new witnessed position supplies the next local slot.
     auto slot = !desiredSlot.empty() ? std::optional<std::string>(desiredSlot) : std::nullopt;

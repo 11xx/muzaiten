@@ -3393,6 +3393,87 @@ void creditAndSlotCorrections(const StoreGeneration &profile, const d::HistoryPa
             }
             run.stop();
         }
+
+        // Reaffirming a withdrawal along the disjoint independent branch (R2 -> R1 -> B) must
+        // release the previously deferred obsolete scanner slot to Inactive (0) and allow native
+        // rating edits, while scanner-ancestor retractions and unrecorded support remain Conflicted.
+        const auto reaffirmedFile = media(conflictRoot, u"reaffirmed-withdrawal.flac"_s);
+        {
+            TagLib::FileRef ref(QFile::encodeName(reaffirmedFile).constData(), false);
+            require(!ref.isNull(), "Could not open reaffirmed-withdrawal fixture");
+            TagLib::PropertyMap props;
+            props.insert("TITLE", TagLib::String("Reaffirmed Withdrawal"));
+            props.insert("ALBUM", TagLib::String("Slot Conflict Album"));
+            props.insert("DISCNUMBER", TagLib::String("1"));
+            props.insert("TRACKNUMBER", TagLib::String("1"));
+            props.insert("RATING", TagLib::String("85"));
+            props.insert("FMPS_RATING", TagLib::String("0.85"));
+            require(ref.file()->setProperties(props).isEmpty() && ref.file()->save(),
+                "Could not write reaffirmed-withdrawal disc 1 tags");
+        }
+        Captured reaffirmedDisc1;
+        {
+            ScanRuntime run(profile, generation);
+            run.scan(conflictRoot.path());
+            reaffirmedDisc1 = capture(core, conflictRoot.path(), "reaffirmed-withdrawal.flac");
+            run.stop();
+        }
+        const auto blockerId = id("link");
+        {
+            auto owner = open(path, d::DomainOpen::ExistingPair);
+            const auto origin = take(take(d::CoreStore::open(core)).installation()).writerOrigin;
+            write(*owner, "independent-accepted-blocker", {
+                link(blockerId, origin, reaffirmedDisc1.placement.handle.file, "file-of",
+                    *reaffirmedDisc1.capture.track, "accepted")});
+            const auto supported = take(take(d::CoreStore::open(core)).linkHeads(slotKey(reaffirmedDisc1)));
+            require(supported.state == m::LinkState::Accepted && supported.heads.ids.size() == 2,
+                "Expected Accepted key with scanner and independent heads before disc 2 move");
+        }
+        {
+            TagLib::FileRef ref(QFile::encodeName(reaffirmedFile).constData(), false);
+            require(!ref.isNull(), "Could not retag reaffirmed-withdrawal fixture to disc 2");
+            auto props = ref.file()->properties();
+            props.replace("DISCNUMBER", TagLib::StringList("2"));
+            require(ref.file()->setProperties(props).isEmpty() && ref.file()->save(),
+                "Could not save reaffirmed-withdrawal disc 2 tags");
+        }
+        {
+            ScanRuntime run(profile, generation);
+            run.scan(conflictRoot.path(), true);
+            const auto deferredHeads = take(take(d::CoreStore::open(core)).linkHeads(slotKey(reaffirmedDisc1)));
+            require(deferredHeads.state == m::LinkState::Accepted && deferredHeads.heads.ids.size() == 2,
+                "Expected disc 1 slot to stay deferred while independent blocker is accepted");
+            run.stop();
+        }
+        {
+            auto owner = open(path, d::DomainOpen::ExistingPair);
+            const auto origin = take(take(d::CoreStore::open(core)).installation()).writerOrigin;
+            const auto firstRetraction = id("link");
+            const auto secondRetraction = id("link");
+            write(*owner, "retract-independent-blocker", {
+                link(firstRetraction, origin, reaffirmedDisc1.placement.handle.file, "file-of",
+                    *reaffirmedDisc1.capture.track, "retracted", blockerId)});
+            write(*owner, "reaffirm-independent-withdrawal", {
+                link(secondRetraction, origin, reaffirmedDisc1.placement.handle.file, "file-of",
+                    *reaffirmedDisc1.capture.track, "retracted", firstRetraction)});
+            const auto conflicted = take(take(d::CoreStore::open(core)).linkHeads(slotKey(reaffirmedDisc1)));
+            require(conflicted.state == m::LinkState::Conflicted && conflicted.heads.ids.size() == 2,
+                "Reaffirmed withdrawal did not produce expected transient Conflicted state before scan");
+        }
+        {
+            ScanRuntime run(profile, generation);
+            run.scan(conflictRoot.path(), true);
+            const auto resolved = take(take(d::CoreStore::open(core)).linkHeads(slotKey(reaffirmedDisc1)));
+            require(resolved.state == m::LinkState::Inactive,
+                "Identical scan failed to retire deferred slot after reaffirmed independent withdrawal");
+            const auto [editId, ratingState] = rateThroughRuntime(run, core, reaffirmedFile, 91);
+            require(!editId.empty() && ratingState == d::RatingIntentState::Published,
+                "Native rating failed after reaffirmed independent withdrawal cleared obsolete slot");
+            TagLib::FileRef ref(QFile::encodeName(reaffirmedFile).constData(), false);
+            require(!ref.isNull() && ref.file()->properties().value("RATING") == TagLib::StringList("91"),
+                "Native rating did not persist RATING=91 after reaffirmed independent withdrawal");
+            run.stop();
+        }
     }
 }
 
@@ -6447,15 +6528,58 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     && QFileInfo::exists(QFile::decodeName(ctlReplacedBackup.c_str())),
                     "Accessible-root ExternalConflict did not preserve side/original");
 
-                // An unmounted empty mountpoint (empty replacement directory with a different inode)
-                // must also defer rather than settling ExternalConflict.
-                require(QDir().mkdir(silentOfflineRoot), "Could not create empty mountpoint stub");
+                // An unmounted mountpoint (different root inode), whether empty or containing
+                // unrelated non-audio entries like .keep, must defer rather than settling
+                // ExternalConflict, for both direct owner settlement and worker recovery.
+                require(QDir().mkdir(silentOfflineRoot), "Could not create mountpoint stub");
+                const auto keepFilePath = silentOfflineRoot + u"/.keep"_s;
+                const auto noteFilePath = silentOfflineRoot + u"/README.txt"_s;
+                {
+                    QFile keepFile(keepFilePath);
+                    QFile noteFile(noteFilePath);
+                    require(keepFile.open(QIODevice::WriteOnly) && keepFile.write("placeholder") > 0
+                        && noteFile.open(QIODevice::WriteOnly) && noteFile.write("unmounted") > 0,
+                        "Could not write unrelated non-audio marker files inside unmounted mountpoint");
+                }
                 runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
                 waitRatingIdle(runtime);
                 const auto mountMatchRow = queryIntent(offMatchIntent);
                 const auto mountPubRow = queryIntent(offPubIntent);
                 require(mountMatchRow.size() == 1 && mountMatchRow[0][0] == std::string("0") && mountMatchRow[0][1] == std::string("0")
                     && mountPubRow.size() == 1 && mountPubRow[0][0] == std::string("0") && mountPubRow[0][1] == std::string("0"),
+                    "Unmounted mountpoint containing .keep settled deferred journals as ExternalConflict");
+                runtime.stop();
+            }
+            {
+                auto writer = open(path, d::DomainOpen::ExistingPair);
+                const auto directKeepMatch = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
+                    take(writer->settleRatingPublication(&*writer, offMatchIntent, offMatchAttempt,
+                        d::RatingIntentState::Matching, true, {}, std::move(reply), false));
+                });
+                const auto directKeepConflictMatch = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
+                    take(writer->settleRatingPublication(&*writer, offMatchIntent, offMatchAttempt,
+                        d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), false));
+                });
+                const auto directKeepConflictPub = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
+                    take(writer->settleRatingPublication(&*writer, offPubIntent, offPubAttempt,
+                        d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), true));
+                });
+                require(!directKeepMatch && directKeepMatch.error().code == d::CoreErrorCode::StaleRevision
+                    && !directKeepConflictMatch && directKeepConflictMatch.error().code == d::CoreErrorCode::StaleRevision
+                    && !directKeepConflictPub && directKeepConflictPub.error().code == d::CoreErrorCode::StaleRevision,
+                    "Direct settlements on unmounted mountpoint containing .keep did not fail with StaleRevision");
+            }
+            require(QFile::remove(silentOfflineRoot + u"/.keep"_s)
+                && QFile::remove(silentOfflineRoot + u"/README.txt"_s),
+                "Could not remove marker files from unmounted mountpoint stub");
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+                waitRatingIdle(runtime);
+                const auto emptyMountMatchRow = queryIntent(offMatchIntent);
+                const auto emptyMountPubRow = queryIntent(offPubIntent);
+                require(emptyMountMatchRow.size() == 1 && emptyMountMatchRow[0][0] == std::string("0") && emptyMountMatchRow[0][1] == std::string("0")
+                    && emptyMountPubRow.size() == 1 && emptyMountPubRow[0][0] == std::string("0") && emptyMountPubRow[0][1] == std::string("0"),
                     "Unmounted empty mountpoint settled deferred journals as ExternalConflict");
                 require(QDir().rmdir(silentOfflineRoot), "Could not remove empty mountpoint stub");
 
@@ -6495,6 +6619,82 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
             }
             for (const auto &side : QDir(accessibleRoot).entryList({u".muzaiten-rating-edit_*"_s}, QDir::Dirs | QDir::Hidden))
                 QDir(QDir(accessibleRoot).filePath(side)).removeRecursively();
+
+            // Positive controls for changed-identity roots: a reorganized root retaining the
+            // target's album subdirectory (even with zero audio files left) and a changed root
+            // containing another recognized audio file must still finalize ExternalConflict.
+            {
+                const auto reorgRoot = area + u"/reorg-album-conflict"_s;
+                const auto reorgPrev = area + u"/reorg-album-conflict-prev"_s;
+                const auto reorgAlbum = reorgRoot + u"/album-a"_s;
+                const auto audioPeerRoot = area + u"/changed-root-audio-conflict"_s;
+                const auto audioPeerPrev = area + u"/changed-root-audio-conflict-prev"_s;
+                require(QDir().mkpath(reorgAlbum) && QDir().mkpath(audioPeerRoot),
+                    "Missing changed-root conflict control directories");
+                const auto reorgFile = makeRated(reorgAlbum, u"solo.flac"_s, "Reorg Album Control", "1");
+                const auto audioTarget = makeRated(audioPeerRoot, u"target.flac"_s, "Changed Root Target", "1");
+                const auto audioSibling = makeRated(audioPeerRoot, u"sibling.flac"_s, "Changed Root Sibling", "2");
+                {
+                    ScanRuntime runtime(profile, generation);
+                    runtime.scan(reorgRoot);
+                    runtime.scan(audioPeerRoot);
+                    runtime.stop();
+                }
+                std::int64_t reorgIntent = 0, audioPeerIntent = 0;
+                std::string reorgBackup, audioPeerBackup;
+                {
+                    auto writer = open(path, d::DomainOpen::ExistingPair);
+                    const auto stageOne = [&](const QString &filePath, std::string &backupOut) {
+                        const auto outcome = take(submit<d::CoreCommandOutcome>(*writer,
+                            ratingCommand(corePath, filePath, id("edit"), 87)));
+                        const auto intentId = outcome.ratingTargets.front().id;
+                        const auto attemptId = id("edit");
+                        take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attemptId,
+                            d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
+                        auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot);
+                        require(stage.has_value(), "Could not prepare changed-root control mirror");
+                        auto pub = scanner::RatingFilePublication::prepare(*stage);
+                        require(pub.has_value() && pub->hasStage(), "Expected staged manifest for changed-root control");
+                        backupOut = pub->originalBackupPath();
+                        take(await<d::CoreResult<void>>([&](auto reply) {
+                            take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                        }));
+                        require(pub->publish() == scanner::RatingFilePublication::State::Published,
+                            "Could not publish changed-root control fixture");
+                        return intentId;
+                    };
+                    reorgIntent = stageOne(reorgFile, reorgBackup);
+                    audioPeerIntent = stageOne(audioTarget, audioPeerBackup);
+
+                    // Reorganize reorgRoot to a new root inode retaining the album-a directory, then delete solo.flac.
+                    require(QDir().rename(reorgRoot, reorgPrev) && QDir().mkdir(reorgRoot)
+                        && QDir().rename(reorgPrev + u"/album-a"_s, reorgAlbum) && QFile::remove(reorgFile),
+                        "Could not reorganize album-retaining control root");
+                    // Replace audioPeerRoot with a new root inode containing only sibling.flac (target.flac missing).
+                    require(QDir().rename(audioPeerRoot, audioPeerPrev) && QDir().mkdir(audioPeerRoot)
+                        && QFile::rename(audioPeerPrev + u"/sibling.flac"_s, audioSibling),
+                        "Could not create changed-root audio-bearing control");
+                }
+                {
+                    ScanRuntime runtime(profile, generation);
+                    runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+                    waitRatingIdle(runtime);
+                    const auto reorgRow = queryIntent(reorgIntent);
+                    const auto audioRow = queryIntent(audioPeerIntent);
+                    require(reorgRow.size() == 1 && reorgRow[0][0] == std::string("15") && reorgRow[0][1] == std::string("1"),
+                        "Reorganized root retaining album subdirectory did not settle ExternalConflict (15, 1)");
+                    require(audioRow.size() == 1 && audioRow[0][0] == std::string("15") && audioRow[0][1] == std::string("1"),
+                        "Changed root containing another recognized audio file did not settle ExternalConflict (15, 1)");
+                    runtime.stop();
+                }
+                for (const auto &backup : {reorgBackup, audioPeerBackup}) {
+                    if (!backup.empty()) unlink(backup.c_str());
+                }
+                for (const auto &dirPath : {reorgAlbum, audioPeerPrev}) {
+                    for (const auto &side : QDir(dirPath).entryList({u".muzaiten-rating-edit_*"_s}, QDir::Dirs | QDir::Hidden))
+                        QDir(QDir(dirPath).filePath(side)).removeRecursively();
+                }
+            }
         }
 
         // Retargeting a replacement's inactive disc-3 track's plays-recording link to the original
@@ -6914,23 +7114,51 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 const auto settledCap = capture(corePath, mediaRoot, relPath);
                 require(settledCap.capture.track == disc1.capture.track && settledCap.edition == disc1.edition,
                     "Post-auth positioned recovery did not restore original disc 1 track and release");
+                const auto assignmentsContains = [&](const std::string &fileId, const std::string &needle) {
+                    const auto rows = coreSql(profile, generation,
+                        "SELECT instr(c.assignments, CAST(?2 AS BLOB)) FROM ops_file_capture c "
+                        "JOIN identity i ON i.rid=c.file_rid WHERE i.public_id=?1",
+                        {fileId, needle});
+                    return rows.size() == 1 && rows[0][0].has_value() && *rows[0][0] != "0";
+                };
+                require(!assignmentsContains(disc1.placement.handle.file, altDisc3Track)
+                    && !assignmentsContains(disc1.placement.handle.file, altDisc3Edition),
+                    "First recovery retained discarded alternate release B track or edition in assignments");
+
+                // A second ordinary rating (87 -> 91) authorized after recovery must settle (12, 1)
+                // without re-importing the discarded alternate release B slot into assignments.
+                const auto [secondEditId, secondRatingState] = rateThroughRuntime(runtime, corePath, targetPath, 91);
+                require(!secondEditId.empty() && secondRatingState == d::RatingIntentState::Published,
+                    "Second ordinary rating after post-auth positioned recovery did not settle Published (12, 1): state="
+                        + std::to_string(static_cast<int>(secondRatingState))
+                        + " rescanBeforeRecovery=" + std::to_string(rescanBeforeRecovery));
+                waitRatingIdle(runtime);
+                require(subDir.entryList({u".muzaiten-rating-edit_*"_s}, QDir::Dirs | QDir::Hidden).isEmpty(),
+                    "Second ordinary rating after post-auth positioned recovery did not retire side directory");
+                require(!assignmentsContains(disc1.placement.handle.file, altDisc3Track)
+                    && !assignmentsContains(disc1.placement.handle.file, altDisc3Edition),
+                    "Second ordinary rating re-imported discarded alternate release B track or edition into assignments");
+                require(take(take(d::CoreStore::open(corePath)).linkHeads(
+                    {disc1.placement.handle.file, "file-of", d::EntityTarget{altDisc3Track}})).state
+                        == d::LinkState::Inactive,
+                    "Second ordinary rating reactivated discarded alternate release B track");
 
                 // Restoring pre-authorization DISCNUMBER=2 must still reuse pre-authorization disc 2 slot.
-                tagPositioned(targetPath, "PostAuth Original", "Release A", "2", sharedRecMbid, origRelMbid, "87", "0.87");
+                tagPositioned(targetPath, "PostAuth Original", "Release A", "2", sharedRecMbid, origRelMbid, "91", "0.91");
                 runtime.scan(mediaRoot, true);
                 const auto restoredDisc2 = capture(corePath, mediaRoot, relPath);
                 require(restoredDisc2.capture.track == disc2.capture.track && restoredDisc2.edition == disc2.edition,
                     "Post-auth cutoff lost genuinely pre-authorization disc 2 track or release");
 
                 // Setting DISCNUMBER=3 must mint a fresh slot and leave the alternate release B slot Inactive (0).
-                tagPositioned(targetPath, "PostAuth Original", "Release A", "3", sharedRecMbid, origRelMbid, "87", "0.87");
+                tagPositioned(targetPath, "PostAuth Original", "Release A", "3", sharedRecMbid, origRelMbid, "91", "0.91");
                 runtime.scan(mediaRoot, true);
                 const auto freshDisc3 = capture(corePath, mediaRoot, relPath);
                 require(freshDisc3.capture.recording == disc1.capture.recording
                     && freshDisc3.capture.track.has_value()
                     && *freshDisc3.capture.track != altDisc3Track
                     && freshDisc3.edition != altDisc3Edition,
-                    "Recovery imported a post-authorization alternate release track or edition on DISCNUMBER=3");
+                    "Recovery or second rating imported a post-authorization alternate release track or edition on DISCNUMBER=3");
                 require(take(take(d::CoreStore::open(corePath)).linkHeads(
                     {disc1.placement.handle.file, "file-of", d::EntityTarget{altDisc3Track}})).state
                         == d::LinkState::Inactive,
@@ -7030,6 +7258,35 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     {unposOrig.file, "file-of", d::EntityTarget{altUnposTrack}})).state
                         == d::LinkState::Inactive,
                     "Post-authorization alternate track remained active after unpositioned recovery");
+
+                // A second ordinary rating (87 -> 91) on the unpositioned original must settle (12, 1),
+                // retire side/, keep ops_file_capture.track NULL, and never import the discarded track.
+                const auto [secondUnposEdit, secondUnposState] = rateThroughRuntime(runtime, corePath, unposPath, 91);
+                require(!secondUnposEdit.empty() && secondUnposState == d::RatingIntentState::Published,
+                    "Second ordinary rating on recovered unpositioned original stalled instead of settling Published (12, 1)");
+                waitRatingIdle(runtime);
+                require(subDir.entryList({u".muzaiten-rating-edit_*"_s}, QDir::Dirs | QDir::Hidden).isEmpty(),
+                    "Second ordinary rating on recovered unpositioned original left side directory behind");
+                {
+                    TagLib::FileRef ref(QFile::encodeName(unposPath).constData(), false);
+                    require(!ref.isNull() && ref.file()->properties().value("RATING") == TagLib::StringList("91"),
+                        "Second ordinary rating on recovered unpositioned original did not write RATING=91");
+                }
+                const auto afterSecondUnpos = readPlainCapture(mediaRoot, unposRel);
+                require(afterSecondUnpos.recording == unposOrig.recording && !afterSecondUnpos.track.has_value(),
+                    "Second ordinary rating on recovered unpositioned original imported a track slot");
+                {
+                    const auto rows = coreSql(profile, generation,
+                        "SELECT instr(c.assignments, CAST(?2 AS BLOB)), instr(c.assignments, CAST(?3 AS BLOB)) "
+                        "FROM ops_file_capture c JOIN identity i ON i.rid=c.file_rid WHERE i.public_id=?1",
+                        {unposOrig.file, altUnposTrack, altUnposEdition});
+                    require(rows.size() == 1 && rows[0][0] == std::string("0") && rows[0][1] == std::string("0"),
+                        "Second ordinary rating on recovered unpositioned original imported discarded alternate slot");
+                }
+                require(take(take(d::CoreStore::open(corePath)).linkHeads(
+                    {unposOrig.file, "file-of", d::EntityTarget{altUnposTrack}})).state
+                        == d::LinkState::Inactive,
+                    "Second ordinary rating on recovered unpositioned original reactivated alternate track");
 
                 // Tagging the restored unpositioned original with disc 3, track 1 must mint a fresh slot.
                 {

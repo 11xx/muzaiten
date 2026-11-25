@@ -1,5 +1,6 @@
 #include "domain/RatingPublicationProof.h"
 
+#include "core/AudioExtensions.h"
 #include "core/ScanReadWitness.h"
 
 #include <QDataStream>
@@ -7,6 +8,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <deque>
 #include <dirent.h>
 #include <fcntl.h>
 #include <linux/openat2.h>
@@ -179,29 +181,122 @@ bool RatingPublicationProof::verifyAnchoredWitness(const ScanReadWitness &expect
 
 namespace {
 
-enum class DirectoryProbe { Empty, NonEmpty, Unreadable };
-
-DirectoryProbe probeDirectoryContents(int dirFd)
+int openRelative(int rootFd, const std::string &relPath, std::uint64_t flags)
 {
-    const int dupFd = dup(dirFd);
-    if (dupFd < 0) return DirectoryProbe::Unreadable;
-    DIR *dir = fdopendir(dupFd);
-    if (!dir) {
-        close(dupFd);
-        return DirectoryProbe::Unreadable;
+    const open_how how{.flags = flags,
+        .mode = 0, .resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS};
+    return static_cast<int>(syscall(SYS_openat2, rootFd, relPath.c_str(), &how, sizeof(how)));
+}
+
+std::string relativePathUnderRoot(std::string_view rootPath, std::string_view filePath)
+{
+    while (rootPath.size() > 1 && rootPath.back() == '/')
+        rootPath.remove_suffix(1);
+    if (rootPath == "/") {
+        if (filePath.size() > 1 && filePath.front() == '/')
+            return std::string(filePath.substr(1));
+        return {};
     }
-    rewinddir(dir);
-    DirectoryProbe state = DirectoryProbe::Empty;
-    errno = 0;
-    while (const dirent *entry = readdir(dir)) {
-        if (std::string_view(entry->d_name) == "." || std::string_view(entry->d_name) == "..")
+    if (filePath.size() > rootPath.size() + 1
+        && filePath.starts_with(rootPath)
+        && filePath[rootPath.size()] == '/') {
+        return std::string(filePath.substr(rootPath.size() + 1));
+    }
+    return {};
+}
+
+bool hasAnchoredTargetOrParent(int rootFd, std::string_view rootPath, std::string_view sourcePath)
+{
+    const std::string relPath = relativePathUnderRoot(rootPath, sourcePath);
+    if (relPath.empty()) return false;
+
+    {
+        const ScopedFd targetFd(openRelative(rootFd, relPath, O_PATH | O_CLOEXEC));
+        struct stat targetStat {};
+        if (targetFd && fstat(targetFd, &targetStat) == 0 && S_ISREG(targetStat.st_mode))
+            return true;
+    }
+
+    const auto slash = relPath.rfind('/');
+    if (slash != std::string::npos && slash > 0) {
+        const std::string relParent = relPath.substr(0, slash);
+        const ScopedFd parentFd(openRelative(rootFd, relParent, O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        struct stat parentStat {};
+        if (parentFd && fstat(parentFd, &parentStat) == 0 && S_ISDIR(parentStat.st_mode))
+            return true;
+    }
+    return false;
+}
+
+bool rootContainsAudioFile(int rootFd)
+{
+    constexpr std::size_t maxDirs = 1024;
+    constexpr std::size_t maxEntries = 16384;
+    constexpr std::size_t maxDepth = 16;
+
+    struct PendingDir {
+        std::string relPath;
+        std::size_t depth;
+    };
+    std::deque<PendingDir> queue;
+    queue.push_back({{}, 0});
+    std::size_t visitedDirs = 0;
+    std::size_t visitedEntries = 0;
+
+    while (!queue.empty() && visitedDirs < maxDirs && visitedEntries < maxEntries) {
+        const auto current = std::move(queue.front());
+        queue.pop_front();
+        ++visitedDirs;
+
+        const int rawFd = current.relPath.empty()
+            ? dup(rootFd)
+            : openRelative(rootFd, current.relPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (rawFd < 0) continue;
+        DIR *dir = fdopendir(rawFd);
+        if (!dir) {
+            close(rawFd);
             continue;
-        state = DirectoryProbe::NonEmpty;
-        break;
+        }
+        rewinddir(dir);
+        const int dirFd = dirfd(dir);
+        while (visitedEntries < maxEntries) {
+            errno = 0;
+            const dirent *entry = readdir(dir);
+            if (!entry) break;
+            const std::string_view name(entry->d_name);
+            if (name == "." || name == "..") continue;
+            ++visitedEntries;
+
+            unsigned char type = entry->d_type;
+            struct stat st {};
+            bool hasStat = false;
+            if (type == DT_UNKNOWN) {
+                if (fstatat(dirFd, entry->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0)
+                    continue;
+                hasStat = true;
+                if (S_ISLNK(st.st_mode)) continue;
+                type = S_ISDIR(st.st_mode) ? DT_DIR : (S_ISREG(st.st_mode) ? DT_REG : DT_LNK);
+            }
+
+            if (type == DT_REG) {
+                if (!isSupportedAudioFilename(name)) continue;
+                if (!hasStat && fstatat(dirFd, entry->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0)
+                    continue;
+                if (S_ISREG(st.st_mode)) {
+                    closedir(dir);
+                    return true;
+                }
+            } else if (type == DT_DIR && current.depth < maxDepth
+                       && visitedDirs + queue.size() < maxDirs) {
+                std::string childRel = current.relPath.empty()
+                    ? std::string(name)
+                    : current.relPath + "/" + std::string(name);
+                queue.push_back({std::move(childRel), current.depth + 1});
+            }
+        }
+        closedir(dir);
     }
-    if (errno != 0) state = DirectoryProbe::Unreadable;
-    closedir(dir);
-    return state;
+    return false;
 }
 
 }
@@ -226,12 +321,10 @@ bool RatingPublicationProof::scanRootReachable(std::string_view rootPath,
         else if (folder == rootPath && parentInode != 0 && rootStat.st_ino != parentInode)
             identityChanged = true;
     }
-    if (identityChanged) {
-        const auto contents = probeDirectoryContents(rootFd);
-        if (contents != DirectoryProbe::NonEmpty)
-            return false;
-    }
-    return true;
+    if (!identityChanged)
+        return true;
+    return hasAnchoredTargetOrParent(rootFd, rootPath, sourcePath)
+        || rootContainsAudioFile(rootFd);
 }
 
 }

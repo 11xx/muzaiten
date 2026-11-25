@@ -2183,12 +2183,52 @@ bool intentLineageCurrent(const Database &db, RowId fileRid, std::span<const Aut
     return true;
 }
 
+bool scannerOwnedLinkSuccessor(const Database &db, RowId fileRid, std::string_view target,
+    const std::vector<std::string> &originalHeads, const std::vector<std::string> &currentHeads)
+{
+    if (originalHeads.size() != 1 || currentHeads.size() != 1 || originalHeads == currentHeads)
+        return false;
+    const auto headRid = identityRow(db, currentHeads.front());
+    if (!headRid) return false;
+    const auto kind = musicdata::prefix(target);
+    const bool owned = kind == "track"
+        ? Query(db, R"(SELECT 1 FROM ops_file_slot_assertion o
+                JOIN identity t ON t.rid=o.track_rid
+                WHERE o.file_rid=?1 AND t.public_id=?2 AND o.revision_rid=?3)",
+                fileRid, target, *headRid).next()
+        : (kind == "recording"
+            && Query(db, R"(SELECT 1 FROM ops_binding_scan_recording
+                WHERE file_rid=?1 AND revision_rid=?2)", fileRid, *headRid).next());
+    if (!owned) return false;
+    Query keyRow(db, R"(SELECT k FROM link_key
+        WHERE from_rid=?1 AND relation='file-of' AND to_term=?2)", fileRid, target);
+    if (!keyRow.next()) return false;
+    const auto key = keyRow.integer(0);
+    std::map<RowId, std::vector<RowId>> parents;
+    Query edges(db, "SELECT child,parent FROM link_parent WHERE k=?1 AND disposition=1", key);
+    while (edges.next()) parents[edges.integer(0)].push_back(edges.integer(1));
+    std::set<RowId> ancestors;
+    std::vector<RowId> stack{*headRid};
+    while (!stack.empty()) {
+        const auto cur = stack.back();
+        stack.pop_back();
+        if (const auto it = parents.find(cur); it != parents.end()) {
+            for (const RowId parent : it->second) {
+                if (ancestors.insert(parent).second) stack.push_back(parent);
+            }
+        }
+    }
+    return std::ranges::all_of(originalHeads, [&](const std::string &orig) {
+        const auto origRid = identityRow(db, orig);
+        return origRid && ancestors.contains(*origRid);
+    });
+}
+
 std::optional<musicdata::Bytes> refreshReconciledIntentBinding(const Database &db, RowId fileRid,
     std::string_view fileId, musicdata::ByteView originalBinding, const CaptureReconcileTarget &prior,
     const CoreInvalidation &invalidation)
 {
-    const auto reconciledTarget = [&](std::string_view target) {
-        if (target != prior.recording && (!prior.track || target != *prior.track)) return false;
+    const auto invalidatedTarget = [&](std::string_view target) {
         return std::ranges::any_of(invalidation.links, [&](const LinkKey &key) {
             const auto *endpoint = std::get_if<EntityTarget>(&key.to);
             return key.from == fileId && key.relation == "file-of" && endpoint && endpoint->id == target;
@@ -2202,7 +2242,7 @@ std::optional<musicdata::Bytes> refreshReconciledIntentBinding(const Database &d
         auto *fields = std::get_if<musicdata::Value::Array>(&entry.data);
         if (!fields || fields->size() != 4) return {};
         const auto target = musicdata::asText((*fields)[0]);
-        if (!reconciledTarget(target)) continue;
+        if (target != prior.recording && (!prior.track || target != *prior.track)) continue;
         std::vector<std::string> heads;
         Query linkRows(db, R"(SELECT i.public_id FROM link_key k
             JOIN link_head h ON h.k=k.k JOIN identity i ON i.rid=h.rid
@@ -2211,6 +2251,11 @@ std::optional<musicdata::Bytes> refreshReconciledIntentBinding(const Database &d
         while (linkRows.next()) heads.emplace_back(linkRows.text(0));
         if (heads.empty()) return {};
         std::ranges::sort(heads);
+        const auto originalHeads = decodeStringList((*fields)[1]);
+        if (!originalHeads) return {};
+        if (!invalidatedTarget(target)
+            && !scannerOwnedLinkSuccessor(db, fileRid, target, *originalHeads, heads))
+            continue;
         musicdata::Value::Array values;
         values.reserve(heads.size());
         for (const auto &head : heads) values.push_back(musicdata::Value{head});
