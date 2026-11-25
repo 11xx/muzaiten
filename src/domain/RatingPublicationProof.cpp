@@ -1,12 +1,45 @@
 #include "domain/RatingPublicationProof.h"
 
+#include "core/ScanReadWitness.h"
+
 #include <QDataStream>
 #include <QIODevice>
 
 #include <algorithm>
+#include <fcntl.h>
+#include <linux/openat2.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 namespace muzaiten::domain {
 namespace {
+
+class ScopedFd {
+public:
+    explicit ScopedFd(int descriptor = -1) : fd(descriptor) {}
+    ~ScopedFd() { if (fd >= 0) close(fd); }
+    ScopedFd(const ScopedFd &) = delete;
+    explicit operator bool() const { return fd >= 0; }
+    operator int() const { return fd; }
+
+private:
+    int fd;
+};
+
+int openAnchoredFolder(const std::string &path)
+{
+    const open_how how{.flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC,
+        .mode = 0, .resolve = RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS};
+    return static_cast<int>(syscall(SYS_openat2, AT_FDCWD, path.c_str(), &how, sizeof(how)));
+}
+
+std::pair<std::string, std::string> splitLocator(const std::string &path)
+{
+    const auto slash = path.rfind('/');
+    if (slash == std::string::npos) return {};
+    return {path.substr(0, std::max<std::size_t>(1, slash)), path.substr(slash + 1)};
+}
 
 void writeWitness(QDataStream &stream, const ScanReadWitness &value)
 {
@@ -94,6 +127,49 @@ std::expected<RatingPublicationProof, QString> RatingPublicationProof::restore(c
     pending.parentInode = parent;
     pending.sideInode = side;
     return pending;
+}
+
+std::string RatingPublicationProof::originalBackupPath() const
+{
+    if (sideName.empty()) return {};
+    const auto [folder, name] = splitLocator(sourcePath);
+    if (folder.empty()) return {};
+    return (folder == "/" ? "/" : folder + "/") + sideName + "/original";
+}
+
+std::string RatingPublicationProof::preservedOriginalPath() const
+{
+    if (sideName.empty()) return {};
+    const auto [folder, name] = splitLocator(sourcePath);
+    if (folder.empty()) return {};
+    const ScopedFd parent(openAnchoredFolder(folder));
+    if (!parent) return {};
+    const ScopedFd side(openat(parent, sideName.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+    struct stat sideInfo {}, originalInfo {};
+    if (!side || fstat(side, &sideInfo) != 0 || !S_ISDIR(sideInfo.st_mode)
+        || sideInfo.st_dev != parentDevice || sideInfo.st_ino != sideInode
+        || sideInfo.st_uid != geteuid() || (sideInfo.st_mode & 0777) != 0700)
+        return {};
+    if (fstatat(side, "original", &originalInfo, AT_SYMLINK_NOFOLLOW) != 0)
+        return {};
+    return originalBackupPath();
+}
+
+bool RatingPublicationProof::verifyAnchoredWitness(const ScanReadWitness &expected) const
+{
+    const auto [folder, name] = splitLocator(sourcePath);
+    if (folder.empty() || name.empty()) return false;
+    const ScopedFd parent(openAnchoredFolder(folder));
+    struct stat beforeParent {}, afterParent {}, fileInfo {};
+    if (!parent || fstat(parent, &beforeParent) != 0
+        || beforeParent.st_dev != parentDevice || beforeParent.st_ino != parentInode)
+        return false;
+    if (fstatat(parent, name.c_str(), &fileInfo, AT_SYMLINK_NOFOLLOW) != 0
+        || scanReadWitness(fileInfo) != expected)
+        return false;
+    const ScopedFd fresh(openAnchoredFolder(folder));
+    return fresh && fstat(fresh, &afterParent) == 0
+        && afterParent.st_dev == parentDevice && afterParent.st_ino == parentInode;
 }
 
 }

@@ -35,6 +35,8 @@ public:
         std::string_view relativePath, const ScanReadWitness &witness, const Track &track,
         std::string_view expectedWhole);
 
+    bool verifyLocation(std::string_view rootPath, std::string_view relativePath) const;
+
     const ContentMatch &whole() const { return m_whole; }
     const std::optional<ContentMatch> &pcm() const { return m_pcm; }
     std::span<const std::string> description() const { return m_fields; }

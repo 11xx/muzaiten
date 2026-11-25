@@ -348,6 +348,7 @@ public:
     CoreResult<std::vector<RatingReviewRow>> ratingDifferences(std::string_view recording,
         std::optional<std::string_view> split = {}) const;
     CoreResult<void> finishRatingRetirement(std::int64_t intent, std::string_view attempt);
+    CoreResult<void> finishRatingCleanup(std::int64_t intent, std::string_view attempt);
     CoreResult<std::vector<RatingJournalEntry>> ratingJournals(std::int64_t after = 0) const;
     CoreResult<std::vector<RatingIntentStatus>> ratingIntents(std::string_view edit,
         std::int64_t after = 0, unsigned limit = maxRatingIntentPage) const;
@@ -450,9 +451,9 @@ private:
     CoreResult<bool> applyMpdImport(const MpdCatalogue::Step &step, const std::function<bool()> &cancelled);
     CoreResult<void> recordRatingJournal(const RatingMirrorClaim &claim, const QByteArray &manifest);
     CoreResult<void> fenceRatingPublication(const RatingMirrorClaim &claim, const std::function<void()> &publish);
-    CoreResult<void> settleRatingPublication(std::int64_t intent, std::string_view attempt, RatingIntentState state,
-        bool journal, const RatingPublicationRead *published, bool &invalidated, bool &captured,
-        bool fileModified = true);
+    CoreResult<RatingPublicationSettlement> settleRatingPublication(std::int64_t intent, std::string_view attempt,
+        RatingIntentState state, bool journal, const RatingPublicationRead *published, bool &invalidated,
+        bool &captured, bool fileModified = true);
     void startSourceIndex(std::shared_ptr<std::atomic<std::shared_ptr<const SourceIndex>>> output,
         const GenerationId &generation, const std::function<bool()> &cancelled);
     void commitSources(detail::Transaction &tx, const CatalogueCommit &change,

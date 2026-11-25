@@ -169,7 +169,13 @@ void CoreRatingWorker::next()
                 return next();
             }
             auto publication = std::make_shared<Publication>(std::move(*proof));
-            if (journal.settled) return retire(journal.intent, std::move(journal.attempt), std::move(publication));
+            if (journal.settled) {
+                if (journal.disposition == State::Published)
+                    return retire(journal.intent, std::move(journal.attempt), std::move(publication));
+                if (journal.disposition == State::ExternalConflict)
+                    return recoverConflict(journal.intent, std::move(journal.attempt), std::move(publication));
+                return cleanup(journal.intent, std::move(journal.attempt), std::move(publication));
+            }
             return verify(journal.intent, std::move(journal.attempt), std::move(publication), Publication::State::Unchanged);
         }
         if (recovering) {
@@ -255,36 +261,44 @@ void CoreRatingWorker::verify(std::int64_t intent, std::string attempt, std::sha
                 else if (operation == Result::Retry) state = State::Failed;
                 else state = State::Stale;
             }
-            if (!result.preservedOriginal.empty()) {
-                emit notice(QStringLiteral("File changed during rating publication; preserved copy kept at %1")
-                    .arg(QFile::decodeName(QByteArray::fromStdString(result.preservedOriginal))), 10000);
-            }
-            complete(intent, attempt, state, proof, verdict, result.untouched, std::move(result.read));
+            complete(intent, attempt, state, proof, result.untouched, std::move(result.preservedOriginal),
+                std::move(result.read));
         });
 }
 
 void CoreRatingWorker::complete(std::int64_t intent, std::string attempt, State state, std::shared_ptr<Publication> proof,
-    Publication::State verified, bool untouched, std::shared_ptr<const RatingPublicationRead> published)
+    bool untouched, std::string preservedOriginal, std::shared_ptr<const RatingPublicationRead> published)
 {
     const auto sent = owner.settleRatingPublication(this, intent, attempt, state, bool(proof), std::move(published),
-        [this, intent, attempt, proof, verified, untouched, state](CoreResult<void> saved) {
+        [this, intent, attempt, proof, state, preserved = std::move(preservedOriginal)]
+            (CoreResult<RatingPublicationSettlement> saved) {
             if (!saved) {
                 if (saved.error().code == CoreErrorCode::StaleRevision && !proof) return next();
+                if (saved.error().code == CoreErrorCode::StaleRevision && proof
+                    && (state == State::Published || state == State::Matching) && retriedIntent != intent) {
+                    // Reacquire fresh root and content proofs once when the enclosing
+                    // directory or locator changed between verification and commit.
+                    retriedIntent = intent;
+                    return verify(intent, attempt, proof,
+                        state == State::Published ? Publication::State::Published : Publication::State::Matching);
+                }
+                if (!preserved.empty()) {
+                    emit notice(QStringLiteral("File changed during rating publication; preserved copy kept at %1")
+                        .arg(QFile::decodeName(QByteArray::fromStdString(preserved))), 10000);
+                }
                 return failed(saved.error());
             }
+            if (retriedIntent == intent) retriedIntent = 0;
             emit changed();
-            if (proof && state == State::Published) {
-                // Re-read the durable verdict before retiring anything. Core
-                // can downgrade a worker observation raced by a replacement.
-                recovering = true;
-                cursor = intent - 1;
-                return next();
+            if (!saved->preservedOriginal.empty()) {
+                emit notice(QStringLiteral("File changed during rating publication; preserved copy kept at %1")
+                    .arg(QFile::decodeName(QByteArray::fromStdString(saved->preservedOriginal))), 10000);
             }
-            if (!proof || (!untouched && verified != Publication::State::Unchanged)) return next();
-            onFileLane([proof, verified] {
-                proof->cleanup(verified);
-                return true;
-            }, [this](bool) { next(); });
+            if (proof && saved->disposition == State::Published)
+                return retire(intent, attempt, proof);
+            if (proof && saved->cleanupNeeded)
+                return cleanup(intent, attempt, proof);
+            next();
         }, !untouched);
     if (!sent) failed(sent.error());
 }
@@ -298,6 +312,48 @@ void CoreRatingWorker::retire(std::int64_t intent, std::string attempt, std::sha
         }
         const auto done = owner.finishRatingRetirement(this, intent, attempt, [this](CoreResult<void> result) {
             if (!result) return failed(result.error());
+            emit changed();
+            next();
+        });
+        if (!done) failed(done.error());
+    });
+}
+
+void CoreRatingWorker::cleanup(std::int64_t intent, std::string attempt, std::shared_ptr<Publication> proof)
+{
+    onFileLane([proof] { return proof->cleanup(Publication::State::Unchanged); },
+        [this, intent, attempt = std::move(attempt)](bool removed) {
+            if (!removed) {
+                emit notice(QStringLiteral("Rating recovery staging needs attention"), 10000);
+                return next();
+            }
+            const auto done = owner.finishRatingCleanup(this, intent, attempt, [this](CoreResult<void> result) {
+                if (!result) return failed(result.error());
+                emit changed();
+                next();
+            });
+            if (!done) failed(done.error());
+        });
+}
+
+void CoreRatingWorker::recoverConflict(std::int64_t intent, std::string attempt, std::shared_ptr<Publication> proof)
+{
+    onFileLane([proof] {
+        auto preserved = proof->preservedOriginalPath();
+        if (!preserved.empty()) return std::pair{std::move(preserved), false};
+        return std::pair{std::string{}, proof->cleanup(Publication::State::Conflict)};
+    }, [this, intent, attempt = std::move(attempt)](std::pair<std::string, bool> result) {
+        if (!result.first.empty()) {
+            emit notice(QStringLiteral("File changed during rating publication; preserved copy kept at %1")
+                .arg(QFile::decodeName(QByteArray::fromStdString(result.first))), 10000);
+            return next();
+        }
+        if (!result.second) {
+            emit notice(QStringLiteral("Rating recovery staging needs attention"), 10000);
+            return next();
+        }
+        const auto done = owner.finishRatingCleanup(this, intent, attempt, [this](CoreResult<void> finished) {
+            if (!finished) return failed(finished.error());
             emit changed();
             next();
         });

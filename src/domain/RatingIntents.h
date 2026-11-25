@@ -60,6 +60,7 @@ struct RatingReviewRow {
     std::optional<RatingDifference> difference = {};
     bool retirementPending = false;
     QByteArray observedBasis = {};
+    std::string preservedOriginal = {};
 };
 
 struct RatingJournalEntry {
@@ -67,6 +68,13 @@ struct RatingJournalEntry {
     std::string attempt;
     QByteArray manifest;
     bool settled = false;
+    RatingIntentState disposition = RatingIntentState::Pending;
+};
+
+struct RatingPublicationSettlement {
+    RatingIntentState disposition;
+    std::string preservedOriginal = {};
+    bool cleanupNeeded = false;
 };
 
 struct RatingMirrorClaim {

@@ -188,8 +188,15 @@ private:
                     : entry.observation.isEmpty() ? QStringLiteral("Unconfirmed") : entry.observation);
                 observed->setToolTip(entry.observation);
                 table->setItem(row, 3, observed);
-                table->setItem(row, 4, new QTableWidgetItem(entry.retirementPending
-                    ? QStringLiteral("Written, recovery needs attention") : stateLabel(entry.target.state)));
+                const auto outcomeText = entry.retirementPending
+                    ? QStringLiteral("Written, recovery needs attention")
+                    : !entry.preservedOriginal.empty()
+                        ? QStringLiteral("File changed during publication; preserved copy at %1")
+                            .arg(QFile::decodeName(QByteArray::fromStdString(entry.preservedOriginal)))
+                        : stateLabel(entry.target.state);
+                auto *outcome = new QTableWidgetItem(outcomeText);
+                if (!entry.preservedOriginal.empty()) outcome->setToolTip(outcomeText);
+                table->setItem(row, 4, outcome);
                 auto *basis = new QTableWidgetItem(entry.binding);
                 basis->setToolTip(entry.binding);
                 table->setItem(row, 5, basis);

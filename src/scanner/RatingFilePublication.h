@@ -15,11 +15,12 @@ public:
     static std::expected<RatingFilePublication, QString> restore(const QByteArray &manifest);
 
     using RatingPublicationProof::manifest;
+    using RatingPublicationProof::originalBackupPath;
+    using RatingPublicationProof::preservedOriginalPath;
     const std::string &path() const { return sourcePath; }
     const ScanReadWitness &preparedFile() const { return output; }
     const QByteArray &outputDigest() const { return outputHash; }
     const FileRatingFields &expectedFields() const { return intendedFields; }
-    std::string originalBackupPath() const;
 
     // Only the fenced writer may substitute a stage. This does no streaming.
     State publish() const;
@@ -27,7 +28,7 @@ public:
     // Worker operations. Recovery never publishes a previously staged output.
     State settle(std::optional<ScanReadWitness> *published = nullptr,
         bool *untouched = nullptr, std::string *preservedOriginal = nullptr) const;
-    void cleanup(State state) const;
+    bool cleanup(State state) const;
     bool retireOriginal() const;
 
 };

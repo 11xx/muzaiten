@@ -940,9 +940,9 @@ std::vector<RatingIntentStatus> readRatingIntents(const Database &db, std::strin
 std::vector<RatingReviewRow> readRatingReview(const Database &db, std::optional<RowId> before)
 {
     Query rows(db, R"(SELECT i.intent,f.public_id,i.disposition,i.attempt,a.recording,a.edit,a.score,i.file_rid,
-        EXISTS(SELECT 1 FROM ops_rating_publication p WHERE p.intent=i.intent AND p.settled=1
-            AND substr(p.manifest,1,4)<>x'00000002')
+        p.settled,p.manifest
         FROM ops_rating_intent i JOIN ops_rating_act a ON a.edit=i.edit JOIN identity f ON f.rid=i.file_rid
+        LEFT JOIN ops_rating_publication p ON p.intent=i.intent
         WHERE i.intent<?1 AND a.installation=?2 AND a.generation=?3 ORDER BY i.intent DESC LIMIT 32)",
         before.value_or(std::numeric_limits<RowId>::max()), databasePath(db), readInstallation(db).localGeneration);
     std::vector<RatingReviewRow> result;
@@ -956,7 +956,17 @@ std::vector<RatingReviewRow> readRatingReview(const Database &db, std::optional<
             capture.found ? capture.path() : std::string{},
             std::string(rows.text(4)), std::string(rows.text(5)),
             rows.null(6) ? std::nullopt : std::optional(static_cast<int>(rows.integer(6))), {}, {}, false, {}, {}});
-        item.retirementPending = item.target.state == State::Published && rows.integer(8);
+        if (!rows.null(8) && rows.integer(8) != 0 && !rows.null(9)) {
+            const auto raw = rows.bytes(9);
+            if (item.target.state == State::Published) {
+                item.retirementPending = raw.size() < 4 || raw[0] != 0 || raw[1] != 0 || raw[2] != 0 || raw[3] != 2;
+            } else if (item.target.state == State::ExternalConflict) {
+                if (const auto proof = RatingPublicationProof::restore(QByteArray::fromRawData(
+                        reinterpret_cast<const char *>(raw.data()), static_cast<qsizetype>(raw.size())))) {
+                    item.preservedOriginal = proof->preservedOriginalPath();
+                }
+            }
+        }
         if (capture.captured()) describeRatingFile(item, capture.metadata(view.budget));
         try {
             const auto act = activeAct(db, view, item.edit);
@@ -1114,7 +1124,7 @@ void changeRatingIntent(const Database &db, const ChangeRatingIntent &change, st
             change.intent, static_cast<RowId>(State::Cancelled));
         return;
     }
-    if (Query(db, "SELECT 1 FROM ops_rating_publication WHERE intent=?1 AND settled=0", change.intent).next())
+    if (Query(db, "SELECT 1 FROM ops_rating_publication WHERE intent=?1", change.intent).next())
         staleClaim();
     if (change.action == Action::Apply) {
         CoreView view(db, {});

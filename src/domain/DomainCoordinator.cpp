@@ -684,6 +684,18 @@ CoreResult<DomainRequest> DomainCoordinator::finishRatingRetirement(QObject *req
         }, std::move(reply), pendingCore);
 }
 
+CoreResult<DomainRequest> DomainCoordinator::finishRatingCleanup(QObject *requester, std::int64_t intent,
+    std::string attempt, Ready reply)
+{
+    assertFrontend();
+    if (phase != Phase::Ready || pendingCore >= maxPending)
+        return std::unexpected(admissionError(phase == Phase::Ready, pendingCore >= maxPending));
+    return dispatch<void>(lanes->core, requester,
+        [intent, attempt = std::move(attempt)](CoreStore &store, const auto &) {
+            return store.finishRatingCleanup(intent, attempt);
+        }, std::move(reply), pendingCore);
+}
+
 CoreResult<DomainRequest> DomainCoordinator::recordRatingJournal(QObject *requester, RatingMirrorClaim claim,
     QByteArray manifest, Ready reply)
 {
@@ -709,8 +721,8 @@ CoreResult<DomainRequest> DomainCoordinator::fenceRatingPublication(QObject *req
 }
 
 CoreResult<DomainRequest> DomainCoordinator::settleRatingPublication(QObject *requester, std::int64_t intent,
-    std::string attempt, RatingIntentState state, bool journal, std::shared_ptr<const RatingPublicationRead> published, Ready reply,
-    bool fileModified)
+    std::string attempt, RatingIntentState state, bool journal, std::shared_ptr<const RatingPublicationRead> published,
+    SettlementReply reply, bool fileModified)
 {
     assertFrontend();
     if (phase != Phase::Ready || pendingCore >= maxPending)
@@ -719,11 +731,11 @@ CoreResult<DomainRequest> DomainCoordinator::settleRatingPublication(QObject *re
     auto captured = std::make_shared<bool>(false);
     Q_ASSERT(!requester || requester->thread() == thread());
     const QPointer interest(requester ? requester : this);
-    return dispatch<void>(lanes->core, this,
+    return dispatch<RatingPublicationSettlement>(lanes->core, this,
         [intent, attempt = std::move(attempt), state, journal, published = std::move(published), invalidated, captured, fileModified]
             (CoreStore &store, const auto &) {
             return store.settleRatingPublication(intent, attempt, state, journal, published.get(), *invalidated, *captured, fileModified);
-        }, [this, interest, captured, reply = std::move(reply)](CoreResult<void> result) {
+        }, [this, interest, captured, reply = std::move(reply)](CoreResult<RatingPublicationSettlement> result) {
             if (*captured) notifyBindingEvidence();
             if (interest && reply) reply(std::move(result));
         }, pendingCore, 0, invalidated);

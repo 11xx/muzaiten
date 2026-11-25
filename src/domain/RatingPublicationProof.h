@@ -20,6 +20,9 @@ struct RatingPublicationProof {
     static bool validName(std::string_view name);
     QByteArray manifest() const;
     static std::expected<RatingPublicationProof, QString> restore(const QByteArray &manifest);
+    std::string originalBackupPath() const;
+    std::string preservedOriginalPath() const;
+    bool verifyAnchoredWitness(const ScanReadWitness &expected) const;
 };
 
 }

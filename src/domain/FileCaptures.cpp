@@ -450,6 +450,8 @@ void verifyFileRead(const Database &db, const CompleteFileCapture &command)
     path += command.target.relativePath;
     if (command.witness.signature != command.target.signature || scanPathWitness(path) != command.witness)
         fail(CoreErrorCode::StaleRevision, "Media changed after tag read");
+    if (command.content && !command.content->verifyLocation(root.text(0), command.target.relativePath))
+        fail(CoreErrorCode::StaleRevision, "Media scan root or locator changed after content proof");
 }
 
 FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapture &command,

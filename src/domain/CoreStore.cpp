@@ -1649,18 +1649,20 @@ CoreResult<std::vector<RatingJournalEntry>> CoreStore::ratingJournals(std::int64
         if (!db || db->version < ratingIntentSchemaVersion) fail(CoreErrorCode::Unopened, "Rating store is unavailable");
         std::vector<RatingJournalEntry> result;
         if (!localRatingInstallation(db->sql)) return result;
-        Query rows(db->sql, R"(SELECT p.intent,p.attempt,p.manifest,p.settled
+        Query rows(db->sql, R"(SELECT p.intent,p.attempt,p.manifest,p.settled,i.disposition
             FROM ops_rating_publication p JOIN ops_rating_intent i ON i.intent=p.intent
             JOIN ops_rating_act a ON a.edit=i.edit
             WHERE p.intent>?1 AND a.installation=?2 AND a.generation=?3 AND
-            (p.settled=0 OR (i.disposition=12 AND i.delivered_native IS NOT NULL
-                AND substr(p.manifest,1,4)=x'00000001'))
+            (p.settled=0
+                OR (i.disposition=12 AND i.delivered_native IS NOT NULL AND substr(p.manifest,1,4)=x'00000001')
+                OR (i.disposition<>11 AND i.disposition<>12 AND substr(p.manifest,1,4)=x'00000001'))
             ORDER BY p.intent LIMIT ?4)", after, sqlite3_db_filename(db->sql.get(), "main"),
             readInstallation(db->sql).localGeneration, maxRatingIntentPage);
         while (rows.next()) {
             const auto bytes = rows.bytes(2);
             result.push_back({rows.integer(0), std::string(rows.text(1)),
-                QByteArray(reinterpret_cast<const char *>(bytes.data()), static_cast<qsizetype>(bytes.size())), rows.integer(3) != 0});
+                QByteArray(reinterpret_cast<const char *>(bytes.data()), static_cast<qsizetype>(bytes.size())),
+                rows.integer(3) != 0, static_cast<RatingIntentState>(rows.integer(4))});
         }
         return result;
     });
@@ -1688,6 +1690,44 @@ CoreResult<void> CoreStore::finishRatingRetirement(std::int64_t intent, std::str
             write(db->sql, "UPDATE ops_rating_publication SET manifest=?2 WHERE intent=?1", intent,
                 musicdata::ByteView(reinterpret_cast<const std::uint8_t *>(receipt.constData()),
                     static_cast<std::size_t>(receipt.size())));
+            recordStamp(db->sql);
+        }
+        tx.commit();
+        PairProtocol::publish(*this);
+    });
+}
+
+CoreResult<void> CoreStore::finishRatingCleanup(std::int64_t intent, std::string_view attempt)
+{
+    return storeResult([&] {
+        if (!db || !db->writable || !localRatingInstallation(db->sql))
+            fail(CoreErrorCode::WrongOwner, "Rating cleanup requires the local owner");
+        Transaction tx(db->sql);
+        Query row(db->sql, R"(SELECT i.disposition,p.manifest FROM ops_rating_publication p
+            JOIN ops_rating_intent i ON i.intent=p.intent JOIN ops_rating_act a ON a.edit=i.edit
+            WHERE p.intent=?1 AND p.attempt=?2 AND p.settled=1 AND i.disposition NOT IN (11,12)
+                AND a.installation=?3 AND a.generation=?4)",
+            intent, attempt, sqlite3_db_filename(db->sql.get(), "main"), readInstallation(db->sql).localGeneration);
+        if (!row.next()) fail(CoreErrorCode::StaleRevision, "Rating cleanup lost its settled journal");
+        const auto disposition = static_cast<RatingIntentState>(row.integer(0));
+        const auto stored = row.bytes(1);
+        auto proof = RatingPublicationProof::restore(QByteArray::fromRawData(
+            reinterpret_cast<const char *>(stored.data()), static_cast<qsizetype>(stored.size())));
+        if (!proof || (disposition != RatingIntentState::ExternalConflict && proof->sideName.empty()))
+            fail(CoreErrorCode::Storage, "Invalid rating cleanup receipt");
+        if (disposition == RatingIntentState::ExternalConflict) {
+            if (!proof->preservedOriginalPath().empty())
+                fail(CoreErrorCode::StaleRevision, "Preserved rating original still requires attention");
+            if (!proof->retired) {
+                proof->retired = true;
+                const auto receipt = proof->manifest();
+                write(db->sql, "UPDATE ops_rating_publication SET manifest=?2 WHERE intent=?1", intent,
+                    musicdata::ByteView(reinterpret_cast<const std::uint8_t *>(receipt.constData()),
+                        static_cast<std::size_t>(receipt.size())));
+                recordStamp(db->sql);
+            }
+        } else {
+            write(db->sql, "DELETE FROM ops_rating_publication WHERE intent=?1", intent);
             recordStamp(db->sql);
         }
         tx.commit();
@@ -1729,37 +1769,61 @@ CoreResult<void> CoreStore::fenceRatingPublication(const RatingMirrorClaim &clai
     });
 }
 
-CoreResult<void> CoreStore::settleRatingPublication(std::int64_t intent, std::string_view attempt,
+CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::int64_t intent, std::string_view attempt,
     RatingIntentState state, bool journal, const RatingPublicationRead *published, bool &invalidated, bool &captured,
     bool fileModified)
 {
-    return storeResult([&] {
+    return storeResult([&]() -> RatingPublicationSettlement {
         if (!db || !db->writable || !localRatingInstallation(db->sql))
             fail(CoreErrorCode::WrongOwner, "Rating completion requires the local owner");
         Transaction tx(db->sql);
-        Query held(db->sql, R"(SELECT i.disposition,i.attempt,p.attempt,p.settled,i.file_rid,i.version,p.manifest
+        Query held(db->sql, R"(SELECT i.disposition,i.attempt,p.attempt,p.settled,i.file_rid,i.version,i.evidence,
+                i.native,p.manifest
             FROM ops_rating_intent i LEFT JOIN ops_rating_publication p ON p.intent=i.intent
             WHERE i.intent=?1)", intent);
         if (!held.next() || (journal ? held.text(2) != attempt : held.text(1) != attempt || !held.null(2)))
             fail(CoreErrorCode::StaleRevision, "Rating attempt changed before completion");
-        if (journal && held.integer(3)) {
-            PairProtocol::publish(*this);
-            return;
-        }
 
         std::optional<RatingPublicationProof> proof;
-        if (journal && !held.null(6)) {
-            const auto raw = held.bytes(6);
+        if (journal && !held.null(8)) {
+            const auto raw = held.bytes(8);
             auto restored = RatingPublicationProof::restore(QByteArray::fromRawData(
                 reinterpret_cast<const char *>(raw.data()), static_cast<qsizetype>(raw.size())));
             if (!restored) fail(CoreErrorCode::Storage, "Invalid rating publication manifest");
             proof = std::move(*restored);
         }
+        if (journal && held.integer(3)) {
+            const auto settledState = static_cast<RatingIntentState>(held.integer(0));
+            const auto preserved = settledState == RatingIntentState::ExternalConflict && proof
+                ? proof->preservedOriginalPath() : std::string{};
+            const bool needsCleanup = proof && !proof->sideName.empty() && !proof->retired
+                && settledState != RatingIntentState::Matching
+                && settledState != RatingIntentState::Published
+                && (settledState != RatingIntentState::ExternalConflict || preserved.empty());
+            PairProtocol::publish(*this);
+            return {settledState, preserved, needsCleanup};
+        }
 
-        CatalogueCommit captureChange;
-        std::optional<CompleteFileCapture> capture;
-        const auto matches = [&] {
-            if (!published || scanPathWitness(published->tags.path.toStdString()) != published->witness) return false;
+        const auto matchingLive = [&] {
+            if (!journal || !proof || !proof->sideName.empty()) return false;
+            if (!held.null(7)) {
+                const auto expectedBefore = encodeRatingWitness(proof->before);
+                if (!std::ranges::equal(held.bytes(7), expectedBefore)) return false;
+            }
+            return proof->verifyAnchoredWitness(proof->before);
+        };
+        const auto publishedFileMatches = [&] {
+            if (!published) return false;
+            if (proof) {
+                if (proof->sideName.empty() || proof->sourcePath != published->tags.path.toStdString()) return false;
+                if (published->witness.signature != proof->output.signature
+                    || published->witness.device != proof->output.device
+                    || published->witness.inode != proof->output.inode)
+                    return false;
+                if (!proof->verifyAnchoredWitness(published->witness)) return false;
+            } else if (scanPathWitness(published->tags.path.toStdString()) != published->witness) {
+                return false;
+            }
             if (published->content) {
                 if (published->content->witness() != published->witness
                     || published->content->duration() != published->tags.duration)
@@ -1769,83 +1833,223 @@ CoreResult<void> CoreStore::settleRatingPublication(std::int64_t intent, std::st
             }
             return true;
         };
-        if (state == RatingIntentState::Published && !matches())
+
+        if (state == RatingIntentState::Matching && !matchingLive())
             state = RatingIntentState::ExternalConflict;
+        if (state == RatingIntentState::Published && !publishedFileMatches())
+            state = RatingIntentState::ExternalConflict;
+
+        CatalogueCommit captureChange;
+        std::optional<CompleteFileCapture> capture;
+        std::optional<std::pair<std::string, std::string>> verifiedRootLocation;
+        bool reconciled = false;
         if (state == RatingIntentState::Published) {
             const auto packed = encodeRatingWitness(published->witness);
             write(db->sql, "UPDATE ops_rating_intent SET delivered_native=?2 WHERE intent=?1", intent, musicdata::ByteView(packed));
-            Query placement(db->sql, R"(SELECT p.root,r.epoch,r.absolute_path,p.relative_path
+            const auto fileRid = held.integer(4);
+            const auto intentVersion = held.integer(5);
+            const std::string intentEvidence = held.null(6) ? std::string{} : std::string(held.text(6));
+            const std::string beforeHex = proof ? proof->beforeHash.toHex().toStdString() : std::string{};
+            const std::string outputHex = proof ? proof->outputHash.toHex().toStdString() : std::string{};
+            Query placement(db->sql, R"(SELECT p.root,r.epoch,r.absolute_path,p.relative_path,p.version,p.pending,
+                    p.byte_size,p.mtime_seconds,p.mtime_nanoseconds,i.public_id
                 FROM ops_file_placement p JOIN ops_file_root r ON r.root=p.root
-                WHERE p.file_rid=?1 AND p.version=?2 AND p.present=1 AND p.pending=0
-                AND NOT EXISTS (SELECT 1 FROM ops_file_root_unavailable u WHERE u.root=p.root))",
-                held.integer(4), held.integer(5));
+                JOIN identity i ON i.rid=p.file_rid
+                WHERE p.file_rid=?1 AND p.present=1
+                  AND NOT EXISTS (SELECT 1 FROM ops_file_root_unavailable u WHERE u.root=p.root))",
+                fileRid);
             if (placement.next()) {
                 const FileScanToken root{placement.integer(0), placement.integer(1), readInstallation(db->sql).localGeneration};
+                const std::string rootPath(placement.text(2));
                 const std::string rel(placement.text(3));
-                const auto expectedPath = std::string(placement.text(2)) + (placement.text(2) == "/" ? "" : "/") + rel;
+                const auto expectedPath = rootPath + (rootPath == "/" ? "" : "/") + rel;
+                const std::string fileId(placement.text(9));
                 if (expectedPath == published->tags.path.toStdString()) {
-                    std::optional<std::pair<std::string, std::string>> priorSourceProof;
-                    Query prior(db->sql, R"(SELECT c.evidence,w.whole FROM ops_file_capture c
-                        JOIN ops_binding_content w ON w.file_rid=c.file_rid AND w.version=c.version
-                        WHERE c.file_rid=?1 AND c.version=?2 AND w.whole IS NOT NULL)",
-                        held.integer(4), held.integer(5));
-                    if (prior.next()) {
-                        if (!published->content)
-                            fail(CoreErrorCode::StaleRevision, "Published rating lacks its verified content proof");
-                        if (!proof || prior.text(1) == proof->beforeHash.toHex().toStdString())
-                            priorSourceProof.emplace(std::string(prior.text(0)), std::string(prior.text(1)));
+                    if (published->content && !published->content->verifyLocation(rootPath, rel)) {
+                        if (!publishedFileMatches())
+                            fail(CoreErrorCode::StaleRevision, "Published rating changed before acknowledgement");
+                        fail(CoreErrorCode::StaleRevision, "Published rating scan root or locator changed before acknowledgement");
                     }
-                    const UpdateFilePlacements update{root, {{rel, held.integer(5), published->witness.signature, true}}};
-                    auto changed = updateFilePlacements(db->sql, update, {});
-                    if (changed.handles.size() == 1) {
-                        capture.emplace(CompleteFileCapture{{root, rel, changed.handles.front(), published->witness.signature},
-                            published->witness, published->tags, published->content});
-                        const auto admitted = admitFileCapture(db->sql, *capture, {}, captureChange, true);
-                        if (priorSourceProof) {
-                            write(db->sql, R"(UPDATE ops_binding_source SET capture_evidence=?4,digest=?5
-                                WHERE file_rid=?1 AND capture_evidence=?2 AND digest=?3)",
-                                held.integer(4), priorSourceProof->first, priorSourceProof->second,
-                                admitted.evidence, published->content->whole().sha256);
+                    verifiedRootLocation.emplace(rootPath, rel);
+
+                    const auto placementVersion = placement.integer(4);
+                    const bool placementPending = placement.integer(5) != 0;
+                    const ScanFileSignature placementSig{placement.integer(6), placement.integer(7),
+                        placement.null(8) ? std::nullopt : std::optional(static_cast<int>(placement.integer(8)))};
+                    const bool hasFailure = Query(db->sql,
+                        "SELECT 1 FROM ops_file_failure WHERE file_rid=?1 AND version=?2",
+                        fileRid, placementVersion).next();
+                    const bool hasMatchingSource = proof && !intentEvidence.empty()
+                        && Query(db->sql, R"(SELECT 1 FROM ops_binding_source
+                            WHERE file_rid=?1 AND capture_evidence=?2 AND digest=?3 LIMIT 1)",
+                            fileRid, intentEvidence, beforeHex).next();
+
+                    Query cap(db->sql, R"(SELECT c.version,c.evidence,c.byte_size,c.mtime_seconds,c.mtime_nanoseconds,
+                            w.version,w.file_device,w.file_inode,w.ctime_seconds,w.ctime_nanoseconds,
+                            w.whole,w.root_device,w.root_inode
+                        FROM ops_file_capture c
+                        LEFT JOIN ops_binding_content w ON w.file_rid=c.file_rid AND w.version=c.version
+                        WHERE c.file_rid=?1)", fileRid);
+                    const bool hasCap = cap.next();
+                    const RowId capVersion = hasCap ? cap.integer(0) : 0;
+                    const std::string capEvidence = hasCap ? std::string(cap.text(1)) : std::string{};
+                    const ScanFileSignature capSig = hasCap
+                        ? ScanFileSignature{cap.integer(2), cap.integer(3),
+                            cap.null(4) ? std::nullopt : std::optional(static_cast<int>(cap.integer(4)))}
+                        : ScanFileSignature{};
+                    const auto capWitness = hasCap && !cap.null(5) ? readNativeCapture(cap, 6, capSig) : std::nullopt;
+                    const auto capWhole = hasCap && !cap.null(10) ? std::optional(std::string(cap.text(10))) : std::nullopt;
+                    const auto capRootDevice = hasCap && !cap.null(11) ? std::optional(std::string(cap.text(11))) : std::nullopt;
+                    const auto capRootInode = hasCap && !cap.null(12) ? std::optional(std::string(cap.text(12))) : std::nullopt;
+
+                    const bool requireContent = hasMatchingSource || capWhole.has_value()
+                        || (published->tags.duration > 0 && published->witness.signature.size > 0);
+                    const bool scannerCapturedSameObject = proof && hasCap && capWitness
+                        && capWitness->device == published->witness.device
+                        && capWitness->inode == published->witness.inode
+                        && capSig == published->witness.signature
+                        && (!capWhole || *capWhole == outputHex);
+                    const bool scannerAdmittedPublished = !placementPending && !hasFailure
+                        && scannerCapturedSameObject && capVersion == placementVersion
+                        && capWitness == published->witness;
+                    const bool canAdmitNow = (!hasCap && placementVersion == intentVersion && !placementPending)
+                        || (hasCap && capVersion == intentVersion
+                            && (intentEvidence.empty() || capEvidence == intentEvidence))
+                        || scannerCapturedSameObject;
+
+                    if (scannerAdmittedPublished) {
+                        const bool needsProof = !capWhole || !capRootDevice || !capRootInode
+                            || (published->content
+                                && (*capRootDevice != std::to_string(published->content->root().device)
+                                    || *capRootInode != std::to_string(published->content->root().inode)));
+                        if ((needsProof || hasMatchingSource) && !published->content && requireContent)
+                            fail(CoreErrorCode::StaleRevision, "Published rating lacks its verified content proof");
+                        if (published->content) {
+                            if (needsProof) {
+                                const CompleteFileCapture synthetic{{root, rel, {fileId, capVersion}, published->witness.signature},
+                                    published->witness, published->tags, published->content};
+                                saveBindingContent(db->sql, fileRid, capVersion, synthetic);
+                            }
+                            bool advancedSource = false;
+                            if (hasMatchingSource) {
+                                write(db->sql, R"(UPDATE ops_binding_source SET capture_evidence=?4,digest=?5
+                                    WHERE file_rid=?1 AND capture_evidence=?2 AND digest=?3)",
+                                    fileRid, intentEvidence, beforeHex,
+                                    capEvidence, published->content->whole().sha256);
+                                advancedSource = sqlite3_changes(db->sql.get()) > 0;
+                            }
+                            if (needsProof || advancedSource) {
+                                wakeBindingRoot(db->sql, root.root);
+                                queueBindingFile(db->sql, fileId);
+                                captureChange.changedLocalFiles.push_back(fileId);
+                                reconciled = true;
+                            }
+                        }
+                    } else if (canAdmitNow) {
+                        if (requireContent && !published->content)
+                            fail(CoreErrorCode::StaleRevision, "Published rating lacks its verified content proof");
+                        std::optional<FilePlacementHandle> handle;
+                        if (placementPending && placementSig == published->witness.signature) {
+                            handle.emplace(FilePlacementHandle{fileId, placementVersion});
+                        } else {
+                            const UpdateFilePlacements update{root, {{rel, placementVersion, published->witness.signature, true}}};
+                            auto changed = updateFilePlacements(db->sql, update, {});
+                            if (changed.handles.size() == 1) handle.emplace(std::move(changed.handles.front()));
+                        }
+                        if (handle) {
+                            capture.emplace(CompleteFileCapture{{root, rel, *handle, published->witness.signature},
+                                published->witness, published->tags, published->content});
+                            const auto admitted = admitFileCapture(db->sql, *capture, {}, captureChange, true);
+                            if (published->content) {
+                                if (hasMatchingSource) {
+                                    write(db->sql, R"(UPDATE ops_binding_source SET capture_evidence=?4,digest=?5
+                                        WHERE file_rid=?1 AND capture_evidence=?2 AND digest=?3)",
+                                        fileRid, intentEvidence, beforeHex,
+                                        admitted.evidence, published->content->whole().sha256);
+                                } else if (!proof && hasCap && capWhole) {
+                                    write(db->sql, R"(UPDATE ops_binding_source SET capture_evidence=?4,digest=?5
+                                        WHERE file_rid=?1 AND capture_evidence=?2 AND digest=?3)",
+                                        fileRid, capEvidence, *capWhole,
+                                        admitted.evidence, published->content->whole().sha256);
+                                }
+                            }
                         }
                     }
                 }
             }
         }
-        const auto delivered = state == RatingIntentState::Matching || state == RatingIntentState::Published;
         const auto previous = static_cast<RatingIntentState>(held.integer(0));
-        const bool preserveTerminal = journal && !fileModified && state == RatingIntentState::ExternalConflict
-            && (previous == RatingIntentState::Superseded || previous == RatingIntentState::Cancelled);
+        const bool terminalPrior = previous == RatingIntentState::Superseded || previous == RatingIntentState::Cancelled;
+        const bool preserveTerminal = journal && terminalPrior
+            && (state == RatingIntentState::Matching
+                || (!fileModified && state != RatingIntentState::Published));
         const bool updateDisposition = previous == RatingIntentState::Pending
-            || (journal && delivered && (previous == RatingIntentState::Superseded || previous == RatingIntentState::Cancelled))
-            || (journal && state == RatingIntentState::ExternalConflict && !preserveTerminal);
+            || (journal && terminalPrior && !preserveTerminal
+                && (state == RatingIntentState::Published || state == RatingIntentState::ExternalConflict));
+        const auto durableDisposition = updateDisposition ? state : previous;
         if (updateDisposition) {
             write(db->sql, "UPDATE ops_rating_intent SET disposition=?2 WHERE intent=?1",
                 intent, static_cast<RowId>(state));
         }
-        if (state == RatingIntentState::Pending)
+        if (updateDisposition && state == RatingIntentState::Pending)
             write(db->sql, "UPDATE ops_rating_intent SET attempt=NULL,claimed_frontier=NULL WHERE intent=?1", intent);
+
+        std::string preservedOriginal;
+        if (journal && proof && durableDisposition == RatingIntentState::ExternalConflict)
+            preservedOriginal = proof->preservedOriginalPath();
+
+        bool cleanupNeeded = false;
         if (journal) {
-            if (state == RatingIntentState::Matching || state == RatingIntentState::Published
-                || (state == RatingIntentState::ExternalConflict && !preserveTerminal))
-                write(db->sql, "UPDATE ops_rating_publication SET settled=1 WHERE intent=?1", intent);
-            else
+            const bool hasSideDir = proof && !proof->sideName.empty();
+            const bool keepJournalRow = durableDisposition == RatingIntentState::Matching
+                || durableDisposition == RatingIntentState::Published
+                || durableDisposition == RatingIntentState::ExternalConflict
+                || hasSideDir;
+            if (keepJournalRow) {
+                if (durableDisposition == RatingIntentState::ExternalConflict && !hasSideDir && proof && !proof->retired) {
+                    proof->retired = true;
+                    const auto receipt = proof->manifest();
+                    write(db->sql, "UPDATE ops_rating_publication SET settled=1,manifest=?2 WHERE intent=?1", intent,
+                        musicdata::ByteView(reinterpret_cast<const std::uint8_t *>(receipt.constData()),
+                            static_cast<std::size_t>(receipt.size())));
+                } else {
+                    write(db->sql, "UPDATE ops_rating_publication SET settled=1 WHERE intent=?1", intent);
+                }
+                cleanupNeeded = hasSideDir
+                    && durableDisposition != RatingIntentState::Published
+                    && durableDisposition != RatingIntentState::Matching
+                    && (durableDisposition != RatingIntentState::ExternalConflict || preservedOriginal.empty());
+            } else {
                 write(db->sql, "DELETE FROM ops_rating_publication WHERE intent=?1", intent);
+            }
         }
         if (updateDisposition || journal || state == RatingIntentState::Pending || state == RatingIntentState::Published)
             recordStamp(db->sql);
-        if (capture) {
+        const auto beforeCommit = [&] {
+            if (state == RatingIntentState::Published) {
+                if (!publishedFileMatches())
+                    fail(CoreErrorCode::StaleRevision, "Published rating changed before acknowledgement");
+                if (verifiedRootLocation && published && published->content
+                    && !published->content->verifyLocation(verifiedRootLocation->first, verifiedRootLocation->second))
+                    fail(CoreErrorCode::StaleRevision, "Published rating scan root or locator changed before acknowledgement");
+            } else if (durableDisposition == RatingIntentState::Matching && !matchingLive()) {
+                fail(CoreErrorCode::StaleRevision, "Matching rating changed before acknowledgement");
+            }
+            if (capture) verifyFileRead(db->sql, *capture);
+        };
+        if (capture || reconciled) {
             db->sql.exec("UPDATE ops_catalogue_revision SET revision=revision+1 WHERE singleton=1");
             queueBindingChanges(db->sql, captureChange.invalidation);
             const bool obligation = recordInvalidation(db->sql, captureChange);
-            db->sources.commit(tx, captureChange, {}, [&] { verifyFileRead(db->sql, *capture); });
+            db->sources.commit(tx, captureChange, {}, beforeCommit);
             invalidated = obligation;
             captured = !captureChange.changedLocalFiles.empty();
         } else {
-            if (state == RatingIntentState::Published && !matches())
-                fail(CoreErrorCode::StaleRevision, "Published rating changed before acknowledgement");
+            beforeCommit();
             tx.commit();
         }
         PairProtocol::publish(*this);
+        return {durableDisposition, std::move(preservedOriginal), cleanupNeeded};
     });
 }
 

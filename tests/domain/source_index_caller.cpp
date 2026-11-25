@@ -28,6 +28,7 @@
 #include <QPixmap>
 #include <QTableWidget>
 #include "scanner/CoreRatingMirror.h"
+#include "domain/binding/FileContentProof.h"
 #include "domain/binding/LocalBindingRestore.h"
 
 #include <QApplication>
@@ -1526,17 +1527,42 @@ void qualifyPublicationRecoveryAndRollback(const QDir &scratch)
         retag(p, title, "1", {});
         return p;
     };
+    const auto setRatingTags = [&](const QString &filePath, const char *ratingText, const char *fmpsText) {
+        TagLib::FileRef file(QFile::encodeName(filePath).constData(), false);
+        require(!file.isNull(), "Could not open recovery fixture for rating tags");
+        auto props = file.file()->properties();
+        props.replace("RATING", {TagLib::String(ratingText)});
+        props.replace("FMPS_RATING", {TagLib::String(fmpsText)});
+        require(file.file()->setProperties(props).isEmpty() && file.file()->save(),
+            "Could not save recovery fixture rating tags");
+    };
     const auto rollbackDirect = makeFixture(u"rollback-direct.flac"_s, "Rollback Direct");
     const auto rollbackWorker = makeFixture(u"rollback-worker.flac"_s, "Rollback Worker");
+    const auto rollbackCrashAfterAck = makeFixture(u"rollback-crash-after-ack.flac"_s, "Rollback Crash After Ack");
+    const auto rollbackCrashAfterCleanup = makeFixture(u"rollback-crash-after-cleanup.flac"_s, "Rollback Crash After Cleanup");
     const auto cancelEdit = makeFixture(u"cancel-external.flac"_s, "Cancel External");
     const auto supersedeEdit = makeFixture(u"supersede-external.flac"_s, "Supersede External");
+    const auto matchingCancel = makeFixture(u"matching-cancel.flac"_s, "Matching Cancel");
+    const auto matchingSupersede = makeFixture(u"matching-supersede.flac"_s, "Matching Supersede");
+    const auto matchingRace = makeFixture(u"matching-race.flac"_s, "Matching Race");
+    const auto coreConflict = makeFixture(u"core-conflict.flac"_s, "Core Conflict");
     const auto displacedVacant = makeFixture(u"displaced-vacant.flac"_s, "Displaced Vacant");
     const auto displacedOccupied = makeFixture(u"displaced-occupied.flac"_s, "Displaced Occupied");
     const auto publishedConflict = makeFixture(u"published-conflict.flac"_s, "Published Conflict");
+    setRatingTags(matchingCancel, "85", "0.85");
+    setRatingTags(matchingSupersede, "85", "0.85");
+    setRatingTags(matchingRace, "85", "0.85");
+
+    const auto reorgRootPath = area + u"/reorg-root"_s;
+    const auto reorgAlbumPath = reorgRootPath + u"/album"_s;
+    require(QDir().mkpath(reorgAlbumPath), "Missing reorg fixture directory");
+    const auto reorgFile = media(QDir(reorgAlbumPath), u"reorg.flac"_s);
+    retag(reorgFile, "Root Reorg Track", "1", {});
 
     {
         ScanRuntime runtime(profile, generation);
         runtime.scan(mediaDir.path());
+        runtime.scan(reorgRootPath);
         runtime.stop();
     }
 
@@ -1599,11 +1625,17 @@ void qualifyPublicationRecoveryAndRollback(const QDir &scratch)
         require(item.publication.settle(&published, &untouched, &preserved) == PubState::Unchanged
             && untouched && preserved.empty() && !published,
             "Rollback with advanced ctime was misclassified instead of Unchanged");
-        take(await<d::CoreResult<void>>([&](auto reply) {
+        const auto settledDirect = take(await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
             take(owner->settleRatingPublication(&*owner, item.intent, item.attempt, State::Stale, true, {},
                 std::move(reply), !untouched));
         }));
-        item.publication.cleanup(PubState::Unchanged);
+        require(settledDirect.disposition == State::Stale && settledDirect.cleanupNeeded
+            && intentRow(item.intent) == std::pair{State::Stale, std::optional<int>{1}},
+            "Rollback settlement did not retain recoverable cleanup obligation");
+        require(item.publication.cleanup(PubState::Unchanged), "Rollback cleanup did not durably remove side output");
+        take(await<d::CoreResult<void>>([&](auto reply) {
+            take(owner->finishRatingCleanup(&*owner, item.intent, item.attempt, std::move(reply)));
+        }));
         require(intentRow(item.intent) == std::pair{State::Stale, std::optional<int>{}}
             && sideDirs().isEmpty() && fileContents(rollbackDirect) == origBytes,
             "Rollback cleanup failed to clear journal or side directory");
@@ -1634,6 +1666,53 @@ void qualifyPublicationRecoveryAndRollback(const QDir &scratch)
         owner = open(path, d::DomainOpen::ExistingPair);
     }
 
+    // 2b. Interruption immediately after rollback settlement (before cleanup) and after cleanup (before cleanup ack).
+    for (const bool preCleaned : {false, true}) {
+        const auto &target = preCleaned ? rollbackCrashAfterCleanup : rollbackCrashAfterAck;
+        auto item = stageJournal(*owner, target, 87);
+        const auto backupPath = item.publication.originalBackupPath();
+        const auto origBytes = fileContents(target);
+        QTest::qWait(20);
+        require(std::rename(QFile::encodeName(target).constData(), backupPath.c_str()) == 0
+            && std::rename(backupPath.c_str(), QFile::encodeName(target).constData()) == 0,
+            "Could not simulate rollback crash fixture");
+        std::optional<ScanReadWitness> published;
+        bool untouched = false;
+        std::string preserved;
+        require(item.publication.settle(&published, &untouched, &preserved) == PubState::Unchanged && untouched,
+            "Rollback crash fixture did not settle Unchanged");
+        const auto settled = take(await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
+            take(owner->settleRatingPublication(&*owner, item.intent, item.attempt, State::Stale, true, {},
+                std::move(reply), !untouched));
+        }));
+        require(settled.disposition == State::Stale && settled.cleanupNeeded,
+            "Rollback settlement did not signal cleanup obligation");
+        if (preCleaned) {
+            require(item.publication.cleanup(PubState::Unchanged) && sideDirs().isEmpty(),
+                "Pre-cleanup did not remove side directory");
+        } else {
+            require(!sideDirs().isEmpty(), "Expected staged side/output to remain before crash recovery");
+        }
+        require(intentRow(item.intent) == std::pair{State::Stale, std::optional<int>{1}},
+            "Cleanup obligation journal row missing before restart");
+        const auto intentId = item.intent;
+        owner.reset();
+        {
+            ScanRuntime runtime(profile, generation);
+            runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+            require(QTest::qWaitFor([&] { return intentRow(intentId) == std::pair{State::Stale, std::optional<int>{}}; }, 10000),
+                "Restart recovery did not complete rollback cleanup obligation");
+            waitRatingIdle(runtime);
+            require(std::ranges::all_of(runtime.notices, [](const QString &msg) {
+                return msg == u"Library metadata complete"_s;
+            }), "Rollback cleanup recovery emitted unexpected notices: " + runtime.notices.join(u" | "_s).toStdString());
+            runtime.stop();
+        }
+        require(sideDirs().isEmpty() && fileContents(target) == origBytes,
+            "Restart recovery orphaned side/output or modified rolled-back target");
+        owner = open(path, d::DomainOpen::ExistingPair);
+    }
+
     // 3. Pre-publish fence rejection on Cancelled and Superseded preserves terminal state across external edits.
     for (const bool supersede : {false, true}) {
         const auto &target = supersede ? supersedeEdit : cancelEdit;
@@ -1661,15 +1740,238 @@ void qualifyPublicationRecoveryAndRollback(const QDir &scratch)
         require(item.publication.settle(&published, &untouched, &preserved) == PubState::Conflict
             && untouched && preserved.empty(),
             "Pre-publish external edit did not report untouched conflict");
-        take(await<d::CoreResult<void>>([&](auto reply) {
+        const auto settled = take(await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
             take(owner->settleRatingPublication(&*owner, item.intent, item.attempt, State::ExternalConflict, true, {},
                 std::move(reply), !untouched));
         }));
-        item.publication.cleanup(PubState::Conflict);
         const auto expectedState = supersede ? State::Superseded : State::Cancelled;
+        require(settled.disposition == expectedState && settled.cleanupNeeded
+            && item.publication.cleanup(PubState::Conflict),
+            "External edit after fence rejection failed to preserve terminal state or clean up output");
+        take(await<d::CoreResult<void>>([&](auto reply) {
+            take(owner->finishRatingCleanup(&*owner, item.intent, item.attempt, std::move(reply)));
+        }));
         require(intentRow(item.intent) == std::pair{expectedState, std::optional<int>{}}
             && sideDirs().isEmpty() && digest(target) == extDigest,
             "External edit after pre-publish fence rejection overwrote Cancelled/Superseded or orphaned output");
+    }
+
+    // 3b. Cancelled and Superseded already-matching prepared mirrors stay durable across restart.
+    for (const bool supersede : {false, true}) {
+        const auto &target = supersede ? matchingSupersede : matchingCancel;
+        const auto origBytes = fileContents(target);
+        auto item = stageJournal(*owner, target, 85);
+        require(item.publication.originalBackupPath().empty(), "Expected no-op already-matching manifest");
+        if (supersede) {
+            take(submit<d::CoreCommandOutcome>(*owner, ratingCommand(core, target, id("edit"), 60)));
+        } else {
+            take(submit<d::CoreCommandOutcome>(*owner, d::CoreCommand{id("edit"),
+                d::ChangeRatingIntent{Action::Cancel, item.intent, item.attempt}, {}}));
+        }
+        const auto expectedState = supersede ? State::Superseded : State::Cancelled;
+        require(intentRow(item.intent) == std::pair{expectedState, std::optional<int>{0}},
+            "Expected unsettled terminal matching intent before restart");
+        const auto intentId = item.intent;
+        owner.reset();
+        {
+            ScanRuntime runtime(profile, generation);
+            runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+            require(QTest::qWaitFor([&] { return intentRow(intentId) == std::pair{expectedState, std::optional<int>{}}; }, 10000),
+                "Restart recovery overwrote Cancelled/Superseded already-matching mirror");
+            waitRatingIdle(runtime);
+            runtime.stop();
+        }
+        require(intentRow(intentId) == std::pair{expectedState, std::optional<int>{}},
+            "Already-matching mirror did not retain terminal state after restart");
+        owner = open(path, d::DomainOpen::ExistingPair);
+        if (!supersede) {
+            require(fileContents(target) == origBytes, "Cancelled already-matching mirror modified file");
+            const auto followupEdit = take(submit<d::CoreCommandOutcome>(*owner, ratingCommand(core, target, id("edit"), 70)));
+            require(followupEdit.ratingTargets.size() == 1
+                && followupEdit.ratingTargets.front().state == State::NeedsApply,
+                "Cancelled already-matching mirror was mistakenly treated as delivered by overwriteState");
+        }
+    }
+
+    // 3c. Post-verification replacement on an initially matching file settles ExternalConflict, not Matching.
+    {
+        auto item = stageJournal(*owner, matchingRace, 85);
+        require(item.publication.originalBackupPath().empty(), "Expected no-op already-matching manifest for race check");
+        std::optional<ScanReadWitness> published;
+        bool untouched = false;
+        std::string preserved;
+        require(item.publication.settle(&published, &untouched, &preserved) == PubState::Matching && untouched,
+            "Matching race fixture did not verify Matching before replacement");
+        const auto replacement = media(QDir(area), u"matching-replaced-33.flac"_s);
+        retag(replacement, "Matching Race", "1", {});
+        setRatingTags(replacement, "33", "0.33");
+        const auto replacedDigest = digest(replacement);
+        require(std::rename(QFile::encodeName(replacement).constData(), QFile::encodeName(matchingRace).constData()) == 0,
+            "Could not replace matching fixture before settlement");
+        const auto settled = take(await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
+            take(owner->settleRatingPublication(&*owner, item.intent, item.attempt, State::Matching, true, {},
+                std::move(reply), !untouched));
+        }));
+        require(settled.disposition == State::ExternalConflict && settled.preservedOriginal.empty() && !settled.cleanupNeeded,
+            "Post-verification replacement on initially matching file settled Matching instead of ExternalConflict");
+        require(intentRow(item.intent) == std::pair{State::ExternalConflict, std::optional<int>{1}}
+            && digest(matchingRace) == replacedDigest,
+            "Matching race did not persist ExternalConflict receipt");
+        const auto intentId = item.intent;
+        owner.reset();
+        {
+            ScanRuntime runtime(profile, generation);
+            runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+            waitRatingIdle(runtime);
+            require(std::ranges::all_of(runtime.notices, [](const QString &msg) {
+                return msg == u"Library metadata complete"_s;
+            }) && intentRow(intentId) == std::pair{State::ExternalConflict, std::optional<int>{1}},
+                "Restart after Matching->ExternalConflict downgrade behaved unexpectedly: "
+                + runtime.notices.join(u" | "_s).toStdString());
+            runtime.stop();
+        }
+        owner = open(path, d::DomainOpen::ExistingPair);
+    }
+
+    // 3d. Core-detected replacement after worker verification exposes preserved side/original in reply, review, and restart.
+    {
+        auto item = stageJournal(*owner, coreConflict, 87);
+        const auto origDigest = digest(coreConflict);
+        const auto backupPath = item.publication.originalBackupPath();
+        require(item.publication.publish() == PubState::Published, "Could not publish core-conflict fixture");
+        std::optional<ScanReadWitness> verified;
+        bool untouched = false;
+        std::string preserved;
+        require(item.publication.settle(&verified, &untouched, &preserved) == PubState::Published && verified,
+            "Core-conflict fixture did not verify Published before replacement");
+        Track track;
+        MetadataBlob::FullMetadata meta;
+        const auto observed = TagReader().readObserved(item.publication.path(), item.publication.preparedFile().signature, track, meta);
+        require(observed && observed == verified, "Could not read tags for core-conflict fixture");
+        const auto encoded = MetadataBlob::encode(meta);
+        track.fullMetadataBlob = encoded.data;
+        track.fullMetadataRawSize = encoded.rawSize;
+        const auto content = d::binding::FileContentProof::readVerified(mediaDir.path().toStdString(),
+            "core-conflict.flac", *observed, track, item.publication.outputDigest().toHex().toStdString());
+        require(content != nullptr, "Could not compute content proof for core-conflict fixture");
+        auto read = std::make_shared<d::RatingPublicationRead>(d::RatingPublicationRead{*observed, d::FileTagCapture(track), content});
+
+        const auto external = media(QDir(area), u"ext-core-conflict.flac"_s);
+        retag(external, "External Core Replacement", "1", {});
+        const auto extDigest = digest(external);
+        require(std::rename(QFile::encodeName(external).constData(), QFile::encodeName(coreConflict).constData()) == 0,
+            "Could not replace published file before Core settlement");
+
+        const auto settled = take(await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
+            take(owner->settleRatingPublication(&*owner, item.intent, item.attempt, State::Published, true, read,
+                std::move(reply), true));
+        }));
+        require(settled.disposition == State::ExternalConflict && settled.preservedOriginal == backupPath && !settled.cleanupNeeded,
+            "Core-detected replacement did not return ExternalConflict with preserved original path");
+        require(intentRow(item.intent) == std::pair{State::ExternalConflict, std::optional<int>{1}}
+            && digest(coreConflict) == extDigest && digest(QFile::decodeName(backupPath.c_str())) == origDigest,
+            "Core-detected replacement lost external occupant or preserved original");
+        {
+            const auto reviewRows = take(take(d::CoreStore::open(core)).ratingReview({}));
+            const auto rowIt = std::ranges::find(reviewRows, item.intent, [](const auto &r) { return r.target.id; });
+            require(rowIt != reviewRows.end() && rowIt->target.state == State::ExternalConflict
+                && rowIt->preservedOriginal == backupPath,
+                "ratingReview did not expose preserved original path for Core-detected conflict");
+        }
+        owner.reset();
+        QStringList restartNotices;
+        {
+            ScanRuntime runtime(profile, generation);
+            runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+            waitRatingIdle(runtime);
+            restartNotices = runtime.notices;
+            runtime.stop();
+        }
+        const auto expectedPath = QFile::decodeName(backupPath.c_str());
+        require(std::ranges::any_of(restartNotices, [&](const QString &msg) {
+            return msg.contains(expectedPath) && !msg.contains(QChar(0x2014));
+        }), "Restart recovery did not disclose preserved original path for Core-detected conflict: "
+            + restartNotices.join(u" | "_s).toStdString());
+        require(digest(QFile::decodeName(backupPath.c_str())) == origDigest,
+            "Restart recovery removed preserved original");
+        require(unlink(backupPath.c_str()) == 0, "Could not clean up core-conflict preserved original");
+        for (const auto &side : sideDirs()) QDir(mediaDir.filePath(side)).removeRecursively();
+        owner = open(path, d::DomainOpen::ExistingPair);
+    }
+
+    // 3e. Replaced library root between worker verification and settlement rejects stale root inode and recovers cleanly.
+    {
+        auto item = stageJournal(*owner, reorgFile, 87);
+        require(item.publication.publish() == PubState::Published, "Could not publish reorg fixture");
+        std::optional<ScanReadWitness> verified;
+        bool untouched = false;
+        std::string preserved;
+        require(item.publication.settle(&verified, &untouched, &preserved) == PubState::Published && verified,
+            "Reorg fixture did not verify Published");
+        struct stat oldRootStat {}, oldAlbumStat {};
+        require(lstat(QFile::encodeName(reorgRootPath).constData(), &oldRootStat) == 0
+            && lstat(QFile::encodeName(reorgAlbumPath).constData(), &oldAlbumStat) == 0,
+            "Missing initial reorg root stat");
+        Track track;
+        MetadataBlob::FullMetadata meta;
+        const auto observed = TagReader().readObserved(item.publication.path(), item.publication.preparedFile().signature, track, meta);
+        require(observed && observed == verified, "Could not read tags for reorg fixture");
+        const auto encoded = MetadataBlob::encode(meta);
+        track.fullMetadataBlob = encoded.data;
+        track.fullMetadataRawSize = encoded.rawSize;
+        const auto staleContent = d::binding::FileContentProof::readVerified(reorgRootPath.toStdString(),
+            "album/reorg.flac", *observed, track, item.publication.outputDigest().toHex().toStdString());
+        require(staleContent != nullptr && staleContent->root().inode == oldRootStat.st_ino,
+            "Could not build pre-reorg content proof");
+        auto staleRead = std::make_shared<d::RatingPublicationRead>(
+            d::RatingPublicationRead{*observed, d::FileTagCapture(track), staleContent});
+        const auto publishedHex = digest(reorgFile).toHex().toStdString();
+
+        const auto movedOldRoot = area + u"/reorg-root-old"_s;
+        require(QDir().rename(reorgRootPath, movedOldRoot)
+            && QDir().mkdir(reorgRootPath)
+            && QDir().rename(movedOldRoot + u"/album"_s, reorgAlbumPath),
+            "Could not reorganize library root while retaining album and file inodes");
+        struct stat newRootStat {}, newAlbumStat {};
+        require(lstat(QFile::encodeName(reorgRootPath).constData(), &newRootStat) == 0
+            && lstat(QFile::encodeName(reorgAlbumPath).constData(), &newAlbumStat) == 0
+            && newRootStat.st_ino != oldRootStat.st_ino
+            && newAlbumStat.st_ino == oldAlbumStat.st_ino
+            && scanPathWitness(reorgFile.toStdString()) == observed,
+            "Root reorganization did not replace root inode while keeping album and file intact");
+
+        const auto rejected = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
+            take(owner->settleRatingPublication(&*owner, item.intent, item.attempt, State::Published, true, staleRead,
+                std::move(reply), true));
+        });
+        require(!rejected && rejected.error().code == d::CoreErrorCode::StaleRevision,
+            "Settlement accepted a stale scan-root inode after library root replacement");
+        require(intentRow(item.intent) == std::pair{State::Pending, std::optional<int>{0}},
+            "Stale scan-root settlement did not leave journal unsettled for recovery");
+        const auto intentId = item.intent;
+        owner.reset();
+        {
+            ScanRuntime runtime(profile, generation);
+            runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+            require(QTest::qWaitFor([&] { return intentRow(intentId) == std::pair{State::Published, std::optional<int>{1}}; }, 10000),
+                "Recovery did not reacquire fresh scan-root proof after root replacement");
+            waitRatingIdle(runtime);
+            runtime.stop();
+        }
+        const auto proofRows = coreSql(profile, generation,
+            "SELECT w.whole, w.root_device, w.root_inode FROM ops_binding_content w "
+            "JOIN ops_file_capture c ON c.file_rid=w.file_rid AND c.version=w.version "
+            "JOIN ops_file_placement p ON p.file_rid=w.file_rid "
+            "JOIN ops_file_root r ON r.root=p.root "
+            "WHERE r.absolute_path=?1 AND p.relative_path='album/reorg.flac'",
+            {reorgRootPath.toStdString()});
+        require(proofRows.size() == 1 && proofRows[0][0] == publishedHex
+            && proofRows[0][1] == std::to_string(newRootStat.st_dev)
+            && proofRows[0][2] == std::to_string(newRootStat.st_ino),
+            "Recovery committed the stale scan-root inode instead of the replacement root inode");
+        require(QDir(reorgAlbumPath).entryList({u".muzaiten-rating-edit_*"_s}, QDir::Dirs | QDir::Hidden).isEmpty(),
+            "Reorg recovery did not retire staging directory");
+        owner = open(path, d::DomainOpen::ExistingPair);
     }
 
     // 4. Crash after external atomic replacement was moved to side/original restores E to vacant library path.
@@ -1765,11 +2067,15 @@ void qualifyPublicationRecoveryAndRollback(const QDir &scratch)
         require(item.publication.settle(&published, &untouched, &preserved) == PubState::Conflict
             && !untouched && preserved == backupPath,
             "Post-publish mutation did not report modified conflict with preserved original path");
-        take(await<d::CoreResult<void>>([&](auto reply) {
+        const auto settledConflict = take(await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
             take(owner->settleRatingPublication(&*owner, item.intent, item.attempt, State::ExternalConflict, true, {},
                 std::move(reply), !untouched));
         }));
-        item.publication.cleanup(PubState::Conflict);
+        require(settledConflict.disposition == State::ExternalConflict && settledConflict.preservedOriginal == backupPath
+            && !settledConflict.cleanupNeeded,
+            "Post-publish conflict did not disclose preserved original");
+        require(!item.publication.cleanup(PubState::Conflict),
+            "Cleanup unexpectedly removed staging while preserved original remained");
         require(intentRow(item.intent) == std::pair{State::ExternalConflict, std::optional<int>{1}}
             && digest(QFile::decodeName(backupPath.c_str())) == origDigest,
             "Post-publish conflict failed to record ExternalConflict or deleted preserved original");
@@ -1992,10 +2298,14 @@ int qualifyRatingIntents()
     });
     require(!refused && refused.error().code == d::CoreErrorCode::StaleRevision && fileContents(first) == original,
         "A superseded rating claim changed the actual source file");
-    take(await<d::CoreResult<void>>([&](auto reply) {
+    const auto settledStale = take(await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
         take(owner->settleRatingPublication(&*owner, firstIntent, attemptFirst, State::Stale, true, {}, std::move(reply)));
     }));
-    publication->cleanup(scanner::RatingFilePublication::State::Unchanged);
+    require(settledStale.cleanupNeeded && publication->cleanup(scanner::RatingFilePublication::State::Unchanged),
+        "Stale publication cleanup did not remove staged output");
+    take(await<d::CoreResult<void>>([&](auto reply) {
+        take(owner->finishRatingCleanup(&*owner, firstIntent, attemptFirst, std::move(reply)));
+    }));
     const auto clearView = prior(selection.recording);
     require(clearView.heads.size() == 1 && clearView.heads.front().state == d::PersonalState::Cleared
         && !scanner::checkCoreRatingStage(core, *stage)
@@ -3390,6 +3700,291 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
             }), "Rated local-move/1 file lost binding proof or source linkage");
         }
         runtime.stop();
+    }
+
+    // Double move (move A->B -> rate -> move B->C -> rate again) must preserve the single original
+    // inherited lineage across chained moves for both ungrouped and MBID-grouped files.
+    const auto movedUngrouped2 = subDir.filePath(u"ungrouped-moved-2.flac"_s);
+    const auto movedGrouped2 = subDir.filePath(u"grouped-moved-2.flac"_s);
+    require(QFile::rename(movedUngrouped, movedUngrouped2) && QFile::rename(movedGrouped, movedGrouped2),
+        "Could not perform second move on rated fixtures");
+    {
+        ScanRuntime runtime(profile, generation);
+        runtime.scan(mediaRoot);
+        const auto secondMoveUngrouped = capture(corePath, mediaRoot, "sub/ungrouped-moved-2.flac");
+        const auto secondMoveGrouped = capture(corePath, mediaRoot, "sub/grouped-moved-2.flac");
+        const auto ungroupedSources = coreSql(profile, generation,
+            "SELECT s.target FROM identity i JOIN ops_binding_source s ON s.file_rid=i.rid "
+            "WHERE i.public_id=?1 ORDER BY s.target", {secondMoveUngrouped.placement.handle.file});
+        require(!ungroupedSources.empty()
+            && std::ranges::any_of(ungroupedSources, [&](const auto &r) { return r[0] == initialUngrouped.capture.recording; })
+            && std::ranges::none_of(ungroupedSources, [&](const auto &r) {
+                return r[0] != initialUngrouped.capture.recording && r[0] != initialUngrouped.capture.track;
+            }), "Second move propagated intermediate provisional scanner recordings into ops_binding_source");
+        expect(lookup(runtime.caller, ungroupedWindow, {}, {}).decisions, 0, rt::SourceReason::LocalAlternative,
+            secondMoveUngrouped.placement.handle.file);
+        expect(lookup(runtime.caller, groupedWindow, {}, {}).decisions, 0, rt::SourceReason::LocalAlternative,
+            secondMoveGrouped.placement.handle.file);
+        {
+            const auto reader = take(d::CoreStore::open(corePath));
+            const auto sel2 = take(reader.ratingSelection(movedUngrouped2.toStdString()));
+            require(sel2.has_value() && sel2->recording == initialUngrouped.capture.recording
+                && sel2->file == secondMoveUngrouped.placement.handle.file,
+                "Second verified move made ungrouped rated file unselectable");
+            const auto groupedSel2 = take(reader.ratingSelection(movedGrouped2.toStdString()));
+            require(groupedSel2.has_value() && groupedSel2->file == secondMoveGrouped.placement.handle.file,
+                "Second verified move made MBID-grouped rated file unselectable");
+        }
+        const auto [edit2, state2] = rateThroughRuntime(runtime, corePath, movedUngrouped2, 64);
+        require(state2 == d::RatingIntentState::Published,
+            "Rating after second move on ungrouped file did not publish: " + std::to_string(static_cast<int>(state2)));
+        const auto [gEdit2, gState2] = rateThroughRuntime(runtime, corePath, movedGrouped2, 55);
+        require(gState2 == d::RatingIntentState::Published,
+            "Rating after second move on MBID-grouped file did not publish: " + std::to_string(static_cast<int>(gState2)));
+        (void)edit2;
+        (void)gEdit2;
+        TagLib::FileRef check2(QFile::encodeName(movedUngrouped2).constData());
+        require(!check2.isNull() && check2.properties().value("RATING").toString() == TagLib::String("64"),
+            "Second-move rating was not written to disk");
+        expect(lookup(runtime.caller, ungroupedWindow, {}, {}).decisions, 0, rt::SourceReason::LocalAlternative,
+            secondMoveUngrouped.placement.handle.file);
+        runtime.stop();
+    }
+
+    // Negative control: independent competing binding on an intermediate moved file stays ineligible across another move.
+    {
+        const auto compA = media(subDir, u"comp-a.flac"_s);
+        retag(compA, "Competing Chain Track", "1", {});
+        {
+            ScanRuntime runtime(profile, generation);
+            runtime.scan(mediaRoot);
+            runtime.stop();
+        }
+        const auto compB = subDir.filePath(u"comp-b.flac"_s);
+        require(QFile::rename(compA, compB), "Could not move competing-chain fixture A->B");
+        {
+            ScanRuntime runtime(profile, generation);
+            runtime.scan(mediaRoot);
+            runtime.stop();
+        }
+        const auto mid = capture(corePath, mediaRoot, "sub/comp-b.flac");
+        {
+            auto writer = open(path, d::DomainOpen::ExistingPair);
+            const auto install = take(take(d::CoreStore::open(corePath)).installation());
+            write(*writer, "independent-intermediate-binding", {
+                link(id("link"), install.writerOrigin, mid.placement.handle.file, "file-of", mid.capture.recording)});
+        }
+        const auto compC = subDir.filePath(u"comp-c.flac"_s);
+        require(QFile::rename(compB, compC), "Could not move competing-chain fixture B->C");
+        {
+            ScanRuntime runtime(profile, generation);
+            runtime.scan(mediaRoot);
+            require(!take(take(d::CoreStore::open(corePath)).ratingSelection(compC.toStdString())).has_value(),
+                "Independent competing binding on intermediate placement became selectable after move");
+            runtime.stop();
+        }
+    }
+
+    // Scanner admits the exact published output (both proof-bearing and proof-less) before recovery settles,
+    // plus negative control preserving independent replacements.
+    {
+        namespace scanner = muzaiten::scanner;
+        const auto stageRoot = area + u"/race-stages"_s;
+        require(QDir().mkpath(stageRoot) && chmod(QFile::encodeName(stageRoot).constData(), 0700) == 0,
+            "Missing scanner-race stage root");
+        const auto runScannerCapture = [&](d::DomainCoordinator &writer, const QString &filePath,
+            const std::string &relPath, bool withProof) {
+            const auto beforeCap = capture(corePath, mediaRoot, relPath);
+            const auto liveWitness = scanPathWitness(filePath.toStdString());
+            require(liveWitness.has_value(), "Missing live witness for scanner-before-settlement fixture");
+            const auto scan = take(submit<d::CoreCommandOutcome>(writer,
+                d::CoreCommand{id("edit"), d::BeginFileScan{mediaRoot.toStdString()}, {}}));
+            require(scan.fileScan.has_value(), "Could not start scanner-race scan");
+            const auto placed = take(submit<d::CoreCommandOutcome>(writer,
+                d::CoreCommand{id("edit"), d::UpdateFilePlacements{*scan.fileScan,
+                    {{relPath, beforeCap.placement.handle.version, liveWitness->signature, true}}}, {}}));
+            require(placed.filePlacements.size() == 1, "Could not advance placement in scanner race");
+            Track track;
+            MetadataBlob::FullMetadata meta;
+            const auto readWitness = TagReader().readObserved(filePath.toStdString(), liveWitness->signature, track, meta);
+            require(readWitness && readWitness == liveWitness, "Could not read tags in scanner race");
+            const auto encoded = MetadataBlob::encode(meta);
+            track.fullMetadataBlob = encoded.data;
+            track.fullMetadataRawSize = encoded.rawSize;
+            std::shared_ptr<const d::binding::FileContentProof> proof;
+            if (withProof) {
+                proof = d::binding::FileContentProof::readVerified(mediaRoot.toStdString(), relPath,
+                    *liveWitness, track, digest(filePath).toHex().toStdString());
+                require(proof != nullptr, "Could not build proof-bearing scanner capture");
+            }
+            take(submit<d::CoreCommandOutcome>(writer, d::CoreCommand{id("edit"),
+                d::CompleteFileCapture{{*scan.fileScan, relPath, placed.filePlacements.front(), liveWitness->signature},
+                    *liveWitness, d::FileTagCapture(track), std::move(proof)}, {}}));
+            take(submit<d::CoreCommandOutcome>(writer, d::CoreCommand{id("edit"),
+                d::FinishFileScan{*scan.fileScan, true, ScanRootAvailability::Available, {}}, {}}));
+        };
+
+        for (const bool withProof : {true, false}) {
+            const QString prefix = withProof ? u"race-proof"_s : u"race-proofless"_s;
+            const auto srcPath = media(subDir, prefix + u"-a.flac"_s);
+            retag(srcPath, withProof ? "Race Proof Track" : "Race Proofless Track", "1", {});
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.scan(mediaRoot);
+                runtime.stop();
+            }
+            const auto orig = capture(corePath, mediaRoot, ("sub/" + prefix + "-a.flac").toStdString());
+            const auto dstRel = ("sub/" + prefix + "-b.flac").toStdString();
+            const auto dstPath = subDir.filePath(prefix + u"-b.flac"_s);
+            require(QFile::rename(srcPath, dstPath), "Could not move scanner-race fixture");
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.scan(mediaRoot);
+                runtime.stop();
+            }
+            const auto movedCap = capture(corePath, mediaRoot, dstRel);
+            const rt::SourceWindow raceWindow{rt::SourceOccurrence{prefix.toStdString(), orig.capture.recording,
+                rt::OccurrenceSource{orig.placement.handle.file, {}, orig.capture.track}, orig.edition}};
+
+            std::int64_t intentId = 0;
+            {
+                auto writer = open(path, d::DomainOpen::ExistingPair);
+                const auto editId = id("edit");
+                const auto outcome = take(submit<d::CoreCommandOutcome>(*writer, ratingCommand(corePath, dstPath, editId, 88)));
+                require(outcome.ratingTargets.size() == 1 && outcome.ratingTargets.front().state == d::RatingIntentState::Pending,
+                    "Scanner-race intent was not pending");
+                intentId = outcome.ratingTargets.front().id;
+                const auto attemptId = id("edit");
+                take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attemptId,
+                    d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
+                auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot);
+                require(stage.has_value(), "Could not prepare scanner-race rating mirror");
+                auto pub = scanner::RatingFilePublication::prepare(*stage);
+                require(pub.has_value(), "Could not prepare scanner-race publication");
+                take(await<d::CoreResult<void>>([&](auto reply) {
+                    take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                }));
+                require(pub->publish() == scanner::RatingFilePublication::State::Published,
+                    "Could not publish scanner-race file");
+                runScannerCapture(*writer, dstPath, dstRel, withProof);
+                const auto staleEntry = writer->sourceIndex()->find(orig.capture.recording);
+                require(!staleEntry || std::ranges::none_of(staleEntry->sources, [&](const auto &src) {
+                    return src.accepted.id == movedCap.placement.handle.file;
+                }), "Expected scanner capture before settlement to temporarily drop moved file from SourceIndex");
+            }
+            const auto publishedHex = digest(dstPath).toHex().toStdString();
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+                require(QTest::qWaitFor([&] {
+                    const auto rows = coreSql(profile, generation,
+                        "SELECT i.disposition, p.settled FROM ops_rating_intent i "
+                        "LEFT JOIN ops_rating_publication p ON p.intent=i.intent WHERE i.intent=?1",
+                        {std::to_string(intentId)});
+                    return rows.size() == 1 && rows[0][0] == std::string("12") && rows[0][1] == std::string("1");
+                }, 10000), "Scanner-before-settlement recovery did not settle Published");
+                waitRatingIdle(runtime);
+                expect(lookup(runtime.caller, raceWindow, {}, {}).decisions, 0, rt::SourceReason::LocalAlternative,
+                    movedCap.placement.handle.file);
+                runtime.stop();
+            }
+            struct stat rootStat {};
+            require(lstat(QFile::encodeName(mediaRoot).constData(), &rootStat) == 0, "Missing media root stat");
+            const auto updated = capture(corePath, mediaRoot, dstRel);
+            const auto rows = coreSql(profile, generation,
+                "SELECT s.capture_evidence, s.digest, w.whole, w.root_device, w.root_inode "
+                "FROM identity i JOIN ops_binding_source s ON s.file_rid=i.rid "
+                "JOIN ops_file_capture c ON c.file_rid=i.rid "
+                "JOIN ops_binding_content w ON w.file_rid=i.rid AND w.version=c.version "
+                "WHERE i.public_id=?1", {updated.placement.handle.file});
+            require(!rows.empty() && std::ranges::all_of(rows, [&](const auto &r) {
+                return r[0] == updated.capture.evidence && r[1] == publishedHex && r[2] == publishedHex
+                    && r[3] == std::to_string(rootStat.st_dev) && r[4] == std::to_string(rootStat.st_ino);
+            }), "Scanner-before-settlement recovery left ops_binding_source or ops_binding_content stale");
+            require(subDir.entryList({u".muzaiten-rating-edit_*"_s}, QDir::Dirs | QDir::Hidden).isEmpty(),
+                "Scanner-before-settlement recovery did not retire side directory");
+
+            // Confirm persistence across a second restart and a forced rescan.
+            {
+                ScanRuntime verifyRestart(profile, generation);
+                expect(lookup(verifyRestart.caller, raceWindow, {}, {}).decisions, 0, rt::SourceReason::LocalAlternative,
+                    movedCap.placement.handle.file);
+                verifyRestart.scan(mediaRoot, true);
+                expect(lookup(verifyRestart.caller, raceWindow, {}, {}).decisions, 0, rt::SourceReason::LocalAlternative,
+                    movedCap.placement.handle.file);
+                verifyRestart.stop();
+            }
+        }
+
+        // Negative control: independent replacement scanned before recovery must NOT advance ops_binding_source.
+        {
+            const auto srcPath = media(subDir, u"race-ext-a.flac"_s);
+            retag(srcPath, "Race Independent Track", "1", {});
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.scan(mediaRoot);
+                runtime.stop();
+            }
+            const auto orig = capture(corePath, mediaRoot, "sub/race-ext-a.flac");
+            const auto dstPath = subDir.filePath(u"race-ext-b.flac"_s);
+            require(QFile::rename(srcPath, dstPath), "Could not move independent-replacement race fixture");
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.scan(mediaRoot);
+                runtime.stop();
+            }
+            const auto movedCap = capture(corePath, mediaRoot, "sub/race-ext-b.flac");
+            const auto preSourceHex = digest(dstPath).toHex().toStdString();
+            std::int64_t intentId = 0;
+            std::string backupPath;
+            QByteArray replacementDigest;
+            {
+                auto writer = open(path, d::DomainOpen::ExistingPair);
+                const auto editId = id("edit");
+                const auto outcome = take(submit<d::CoreCommandOutcome>(*writer, ratingCommand(corePath, dstPath, editId, 88)));
+                intentId = outcome.ratingTargets.front().id;
+                const auto attemptId = id("edit");
+                take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attemptId,
+                    d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
+                auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot);
+                require(stage.has_value(), "Could not prepare independent-replacement mirror");
+                auto pub = scanner::RatingFilePublication::prepare(*stage);
+                require(pub.has_value(), "Could not prepare independent-replacement publication");
+                backupPath = pub->originalBackupPath();
+                take(await<d::CoreResult<void>>([&](auto reply) {
+                    take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                }));
+                require(pub->publish() == scanner::RatingFilePublication::State::Published,
+                    "Could not publish independent-replacement fixture");
+                const auto extFile = media(QDir(area), u"race-independent-replacement.flac"_s);
+                retag(extFile, "Completely Different Song", "9", {});
+                replacementDigest = digest(extFile);
+                require(std::rename(QFile::encodeName(extFile).constData(), QFile::encodeName(dstPath).constData()) == 0,
+                    "Could not install independent replacement");
+                runScannerCapture(*writer, dstPath, "sub/race-ext-b.flac", true);
+            }
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+                require(QTest::qWaitFor([&] {
+                    const auto rows = coreSql(profile, generation,
+                        "SELECT disposition FROM ops_rating_intent WHERE intent=?1", {std::to_string(intentId)});
+                    return rows.size() == 1 && rows[0][0] == std::string("15");
+                }, 10000), "Independent replacement before recovery did not settle ExternalConflict");
+                waitRatingIdle(runtime);
+                runtime.stop();
+            }
+            const auto srcRows = coreSql(profile, generation,
+                "SELECT s.digest FROM identity i JOIN ops_binding_source s ON s.file_rid=i.rid WHERE i.public_id=?1",
+                {movedCap.placement.handle.file});
+            require(!srcRows.empty() && std::ranges::all_of(srcRows, [&](const auto &r) {
+                return r[0] == preSourceHex;
+            }) && digest(dstPath) == replacementDigest,
+                "Independent replacement wrongly advanced ops_binding_source or altered replacement file");
+            if (!backupPath.empty()) unlink(backupPath.c_str());
+            for (const auto &side : subDir.entryList({u".muzaiten-rating-edit_*"_s}, QDir::Dirs | QDir::Hidden))
+                QDir(subDir.filePath(side)).removeRecursively();
+        }
     }
 
     // Negative control: genuine multi-edition conflict on a non-inherited file must still be rejected.

@@ -16,9 +16,13 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdlib>
+#include <fcntl.h>
 #include <map>
 #include <ranges>
 #include <set>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <utility>
 
 namespace muzaiten::domain::detail {
 namespace {
@@ -606,6 +610,75 @@ constexpr std::string_view liveProofs = R"(SELECT w.file_rid,w.first_serial,w.wh
     WHERE p.present=1 AND p.pending=0 AND c.byte_size=p.byte_size AND c.mtime_seconds=p.mtime_seconds
         AND c.mtime_nanoseconds IS p.mtime_nanoseconds AND )";
 
+bool hasTable(const Database &db, std::string_view name)
+{
+    return Query(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1", name).next();
+}
+
+bool provisionalScannerRecording(const Database &db, RowId former, const std::string &recordingId)
+{
+    const auto recordingRid = identityRow(db, recordingId);
+    if (!recordingRid) return false;
+    if (Query(db, R"(SELECT 1 FROM link_key k JOIN link_head h ON h.k=k.k JOIN link l ON l.rid=h.rid
+        WHERE k.from_rid=?1 AND k.relation='file-of' AND k.to_term=?2 AND l.state='accepted'
+          AND NOT EXISTS (SELECT 1 FROM ops_binding_scan_recording r WHERE r.file_rid=?1 AND r.revision_rid=h.rid)
+        LIMIT 1)", former, recordingId).next())
+        return false;
+    if (Query(db, R"(SELECT 1 FROM link_key
+        WHERE to_rid=?1 AND relation IN ('file-of','listing-of') AND state IN (3,4)
+          AND NOT (relation='file-of' AND from_rid=?2)
+        LIMIT 1)", *recordingRid, former).next())
+        return false;
+    if (Query(db, "SELECT 1 FROM annotation_key WHERE subject_rid=?1 LIMIT 1", *recordingRid).next())
+        return false;
+    if (Query(db, R"(SELECT 1 FROM link_key k JOIN link_head h ON h.k=k.k JOIN link l ON l.rid=h.rid
+        WHERE k.relation='same-as' AND (k.from_rid=?1 OR k.to_rid=?1) AND l.state='accepted'
+          AND NOT EXISTS (SELECT 1 FROM ops_binding_revision own WHERE own.revision=h.rid AND own.rule=?2)
+        LIMIT 1)", *recordingRid, recordingMbidRule).next())
+        return false;
+    if (hasTable(db, "occurrence")
+        && Query(db, "SELECT 1 FROM occurrence WHERE recording_rid=?1 LIMIT 1", *recordingRid).next())
+        return false;
+    if (hasTable(db, "ops_rating_act")
+        && Query(db, "SELECT 1 FROM ops_rating_act WHERE recording=?1 LIMIT 1", recordingId).next())
+        return false;
+    return true;
+}
+
+bool provisionalScannerTrack(const Database &db, RowId former, const std::string &trackId,
+    const std::string &recordingId)
+{
+    const auto trackRid = identityRow(db, trackId);
+    if (!trackRid) return false;
+    if (Query(db, R"(SELECT 1 FROM link_key k JOIN link_head h ON h.k=k.k JOIN link l ON l.rid=h.rid
+        WHERE k.from_rid=?1 AND k.relation='file-of' AND k.to_term=?2 AND l.state='accepted'
+          AND NOT EXISTS (SELECT 1 FROM ops_file_slot_assertion s
+              WHERE s.file_rid=?1 AND s.track_rid=?3 AND s.revision_rid=h.rid)
+        LIMIT 1)", former, trackId, *trackRid).next())
+        return false;
+    if (Query(db, R"(SELECT 1 FROM link_key
+        WHERE to_rid=?1 AND relation IN ('file-of','listing-of') AND state IN (3,4)
+          AND NOT (relation='file-of' AND from_rid=?2)
+        LIMIT 1)", *trackRid, former).next())
+        return false;
+    Query owner(db, "SELECT release_rid FROM track WHERE track_rid=?1", *trackRid);
+    if (!owner.next()) return false;
+    const auto releaseRid = owner.integer(0);
+    if (Query(db, "SELECT 1 FROM track WHERE release_rid=?1 AND track_rid<>?2 LIMIT 1", releaseRid, *trackRid).next())
+        return false;
+    if (Query(db, "SELECT 1 FROM annotation_key WHERE subject_rid IN (?1,?2) LIMIT 1", *trackRid, releaseRid).next())
+        return false;
+    if (Query(db, R"(SELECT 1 FROM link_key k JOIN link_head h ON h.k=k.k JOIN link l ON l.rid=h.rid
+        WHERE k.relation='same-as' AND (k.from_rid IN (?1,?2) OR k.to_rid IN (?1,?2)) AND l.state='accepted'
+        LIMIT 1)", *trackRid, releaseRid).next())
+        return false;
+    if (Query(db, R"(SELECT 1 FROM link_key
+        WHERE from_rid=?1 AND relation='plays-recording' AND state IN (3,4) AND to_term<>?2
+        LIMIT 1)", *trackRid, recordingId).next())
+        return false;
+    return true;
+}
+
 bool retireScannerMembership(const Database &db, RowId file, const LinkKey &key, GraphBudget &budget,
     std::vector<Action> &actions)
 {
@@ -687,16 +760,57 @@ std::string_view planMove(const Database &db, RowId former, const ApplyFileBindi
     if (plausible > 1 || seen.size() >= static_cast<std::size_t>(cap)) return "ambiguous";
     if (!winner) return plausible ? "conflicting-evidence" : "no-verified-candidate";
 
-    std::vector<std::string> targets{std::string(old.text(10))};
-    if (!old.null(11)) targets.emplace_back(old.text(11));
+    std::vector<std::string> targets;
+    std::set<std::string> inheritedSet, transfer;
     Query inherited(db, R"(SELECT target,rule FROM ops_binding_source
         WHERE file_rid=?1 AND digest=?2 ORDER BY target LIMIT ?3)", former, old.text(3), RowId(maxLocalBindingChanges + 1));
-    std::set<std::string> transfer;
     while (inherited.next()) {
         if (targets.size() >= maxLocalBindingChanges) return "input-limit";
         std::string target(inherited.text(0));
         if (inherited.text(1) == localMoveRule) transfer.insert(target);
+        inheritedSet.insert(target);
         targets.push_back(std::move(target));
+    }
+    const auto hasLiveTarget = [&](const std::string &target) {
+        const LinkKey oldLink{std::string(old.text(9)), "file-of", EntityTarget{target}};
+        if (summarize(heads(db, oldLink, budget)).state == LinkState::Accepted) return true;
+        const bool already = Query(db, R"(SELECT 1 FROM ops_binding_source
+            WHERE file_rid=?1 AND target=?2 AND former_rid=?3 AND rule=?4
+                AND capture_evidence=?5 AND digest=?6)", winner->file, target, former, localMoveRule,
+            winner->evidence, winner->digest).next();
+        if (!already) return false;
+        const LinkKey newLink{candidateId, "file-of", EntityTarget{target}};
+        return summarize(heads(db, newLink, budget)).state == LinkState::Accepted;
+    };
+    const bool hasInheritedLineage = std::ranges::any_of(inheritedSet, [&](const std::string &target) {
+        if (prefix(target) == "recording") return hasLiveTarget(target);
+        if (prefix(target) != "track" || !hasLiveTarget(target)) return false;
+        const auto row = identityRow(db, target);
+        return row && Query(db, R"(SELECT 1 FROM link_key
+            WHERE from_rid=?1 AND relation='plays-recording' AND state=3 LIMIT 1)", *row).next();
+    });
+    const std::string captureRecording(old.text(10));
+    std::vector<LinkKey> provisionalRetire;
+    // Skip forwarding a purely provisional intermediate scanner recording/track
+    // once an authoritative inherited lineage already anchors the moved file.
+    const bool skipCaptureRecording = hasInheritedLineage && !inheritedSet.contains(captureRecording)
+        && provisionalScannerRecording(db, former, captureRecording);
+    if (skipCaptureRecording) {
+        provisionalRetire.push_back({std::string(old.text(9)), "file-of", EntityTarget{captureRecording}});
+    } else {
+        if (targets.size() >= maxLocalBindingChanges) return "input-limit";
+        targets.push_back(captureRecording);
+    }
+    if (!old.null(11)) {
+        const std::string captureTrack(old.text(11));
+        const bool skipCaptureTrack = skipCaptureRecording && !inheritedSet.contains(captureTrack)
+            && provisionalScannerTrack(db, former, captureTrack, captureRecording);
+        if (skipCaptureTrack) {
+            provisionalRetire.push_back({std::string(old.text(9)), "file-of", EntityTarget{captureTrack}});
+        } else {
+            if (targets.size() >= maxLocalBindingChanges) return "input-limit";
+            targets.push_back(captureTrack);
+        }
     }
     std::ranges::sort(targets);
     const auto tail = std::ranges::unique(targets);
@@ -741,8 +855,12 @@ std::string_view planMove(const Database &db, RowId former, const ApplyFileBindi
             });
         }
     }
-    return std::ranges::any_of(sources, [&](const auto &source) { return source.former == former; })
-        ? deferred ? "independent-support" : "qualified" : "source-unverified";
+    const bool movedAny = std::ranges::any_of(sources, [&](const auto &source) { return source.former == former; });
+    if (movedAny) {
+        for (const auto &oldLink : provisionalRetire)
+            deferred |= retireScannerMembership(db, former, oldLink, budget, actions);
+    }
+    return movedAny ? (deferred ? "independent-support" : "qualified") : "source-unverified";
 }
 
 void planMoves(const Database &db, const ApplyFileBindings &command, RootCoverage &coverage, GraphBudget &budget,
@@ -1220,6 +1338,69 @@ CoreCommandOutcome applyFileBindings(const Database &db, std::string_view id, co
     result.bindings = BindingRunOutcome{command.scanRun, count, actions.size() - count, newSources,
         pending, more, tags.limited || recordings.limited};
     return result;
+}
+
+}
+
+namespace muzaiten::domain::binding {
+namespace {
+
+class ProofFd {
+public:
+    explicit ProofFd(int descriptor = -1) : value(descriptor) {}
+    ~ProofFd() { if (value >= 0) close(value); }
+    ProofFd(ProofFd &&other) noexcept : value(std::exchange(other.value, -1)) {}
+    ProofFd &operator=(ProofFd &&other) noexcept
+    {
+        std::swap(value, other.value);
+        return *this;
+    }
+    int get() const { return value; }
+    explicit operator bool() const { return value >= 0; }
+
+private:
+    int value;
+};
+
+constexpr int proofRootFlags = O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+
+ProofFd openProofWithin(ProofFd parent, std::string_view path, int leafFlags)
+{
+    for (;;) {
+        const auto slash = path.find('/');
+        const auto name = std::string(path.substr(0, slash));
+        const auto flags = slash == path.npos ? leafFlags : proofRootFlags;
+        ProofFd child(openat(parent.get(), name.c_str(), flags));
+        if (!child || slash == path.npos) return child;
+        parent = std::move(child);
+        path.remove_prefix(slash + 1);
+    }
+}
+
+ProofFd openProofRoot(std::string_view path)
+{
+    ProofFd root(open("/", proofRootFlags));
+    if (root && path != "/") root = openProofWithin(std::move(root), path.substr(1), proofRootFlags);
+    return root;
+}
+
+}
+
+bool FileContentProof::verifyLocation(std::string_view rootPath, std::string_view relativePath) const
+{
+    if (rootPath.empty() || rootPath.front() != '/' || relativePath.empty() || relativePath.front() == '/')
+        return false;
+    auto root = openProofRoot(rootPath);
+    struct stat rootStat {}, info {}, afterRoot {};
+    if (!root || fstat(root.get(), &rootStat) != 0
+        || RootIdentity{rootStat.st_dev, rootStat.st_ino} != m_root)
+        return false;
+    auto current = openProofWithin(std::move(root), relativePath, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    if (!current || fstat(current.get(), &info) != 0 || scanReadWitness(info) != m_witness)
+        return false;
+    auto again = openProofRoot(rootPath);
+    return again && fstat(again.get(), &afterRoot) == 0
+        && RootIdentity{afterRoot.st_dev, afterRoot.st_ino} == m_root;
 }
 
 }
