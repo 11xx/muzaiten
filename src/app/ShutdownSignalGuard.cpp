@@ -25,8 +25,16 @@ constexpr std::uint64_t kTeardownBit = std::uint64_t{1} << 1;
 constexpr std::uint64_t kBothInstalledBit = std::uint64_t{1} << 2;
 constexpr std::uint64_t kForcedTerminationBit = std::uint64_t{1} << 3;
 constexpr std::uint64_t kInstallingBit = std::uint64_t{1} << 4;
-constexpr unsigned kTerminatingShift = 5;
-constexpr unsigned kTerminatingBits = 11;
+constexpr std::uint64_t kTermInstalledBit = std::uint64_t{1} << 5;
+constexpr std::uint64_t kIntInstalledBit = std::uint64_t{1} << 6;
+constexpr unsigned kFirstSignalShift = 7;
+constexpr unsigned kFirstSignalBits = 2;
+constexpr std::uint64_t kFirstSignalNone = 0;
+constexpr std::uint64_t kFirstSignalTerm = 1;
+constexpr std::uint64_t kFirstSignalInt = 2;
+constexpr std::uint64_t kFirstSignalMask = ((std::uint64_t{1} << kFirstSignalBits) - 1) << kFirstSignalShift;
+constexpr unsigned kTerminatingShift = kFirstSignalShift + kFirstSignalBits;
+constexpr unsigned kTerminatingBits = 7;
 constexpr std::uint64_t kMaxTerminatingCount = (std::uint64_t{1} << kTerminatingBits) - 1;
 constexpr std::uint64_t kTerminatingUnit = std::uint64_t{1} << kTerminatingShift;
 constexpr std::uint64_t kTerminatingMask = kMaxTerminatingCount << kTerminatingShift;
@@ -36,6 +44,8 @@ constexpr std::uint64_t kGenerationMask = (std::uint64_t{1} << kGenerationBits) 
 
 static_assert(kSignalSlotCount > 0);
 static_assert(kInvalidSlot >= kSignalSlotCount);
+static_assert(kFirstSignalShift == 7);
+static_assert(kTerminatingShift == 9);
 static_assert(kGenerationShift == 16);
 static_assert(kGenerationBits == 48);
 static_assert((kSignalReceivedBit & kTeardownBit) == 0);
@@ -44,9 +54,18 @@ static_assert(((kSignalReceivedBit | kTeardownBit | kBothInstalledBit) & kForced
 static_assert(((kSignalReceivedBit | kTeardownBit | kBothInstalledBit | kForcedTerminationBit)
                & kInstallingBit) == 0);
 static_assert(((kSignalReceivedBit | kTeardownBit | kBothInstalledBit | kForcedTerminationBit | kInstallingBit)
+               & kTermInstalledBit) == 0);
+static_assert(((kSignalReceivedBit | kTeardownBit | kBothInstalledBit | kForcedTerminationBit | kInstallingBit
+                | kTermInstalledBit)
+               & kIntInstalledBit) == 0);
+static_assert(((kSignalReceivedBit | kTeardownBit | kBothInstalledBit | kForcedTerminationBit | kInstallingBit
+                | kTermInstalledBit | kIntInstalledBit)
+               & kFirstSignalMask) == 0);
+static_assert(((kSignalReceivedBit | kTeardownBit | kBothInstalledBit | kForcedTerminationBit | kInstallingBit
+                | kTermInstalledBit | kIntInstalledBit | kFirstSignalMask)
                & kTerminatingMask) == 0);
 static_assert(((kSignalReceivedBit | kTeardownBit | kBothInstalledBit | kForcedTerminationBit | kInstallingBit
-                | kTerminatingMask)
+                | kTermInstalledBit | kIntInstalledBit | kFirstSignalMask | kTerminatingMask)
                & (kGenerationMask << kGenerationShift)) == 0);
 
 constexpr std::uint64_t encodeActiveState(std::uint64_t generation) noexcept
@@ -62,6 +81,40 @@ constexpr std::uint64_t decodeGeneration(std::uint64_t state) noexcept
 constexpr std::uint64_t decodeTerminatingCount(std::uint64_t state) noexcept
 {
     return (state & kTerminatingMask) >> kTerminatingShift;
+}
+
+constexpr std::uint64_t encodeFirstSignal(int sig) noexcept
+{
+    if (sig == SIGTERM) {
+        return kFirstSignalTerm << kFirstSignalShift;
+    }
+    if (sig == SIGINT) {
+        return kFirstSignalInt << kFirstSignalShift;
+    }
+    return kFirstSignalNone;
+}
+
+constexpr int decodeFirstSignal(std::uint64_t state) noexcept
+{
+    const std::uint64_t code = (state & kFirstSignalMask) >> kFirstSignalShift;
+    if (code == kFirstSignalTerm) {
+        return SIGTERM;
+    }
+    if (code == kFirstSignalInt) {
+        return SIGINT;
+    }
+    return 0;
+}
+
+constexpr int otherSignalFor(int sig) noexcept
+{
+    if (sig == SIGTERM) {
+        return SIGINT;
+    }
+    if (sig == SIGINT) {
+        return SIGTERM;
+    }
+    return 0;
 }
 
 struct ProcessSignalChannel {
@@ -105,10 +158,11 @@ std::atomic<int> g_shutdownSignalWriteFd{-1};
 // Per-slot state word:
 // Bit 0: graceful signal received; bit 1: teardown started; bit 2: both signals
 // installed; bit 3: forced termination claimed; bit 4: signal installation in
-// progress; bits 5..15: active forced-termination handlers (at most one);
-// bits 16..63: nonzero guard generation. Zero indicates no active guard owns
-// the slot, and teardown with generation zero reserves a slot during
-// allocation.
+// progress; bit 5: SIGTERM installed; bit 6: SIGINT installed; bits 7..8: first
+// delivered signal (0 none, 1 SIGTERM, 2 SIGINT); bits 9..15: active
+// forced-termination handlers (at most one); bits 16..63: nonzero guard
+// generation. Zero indicates no active guard owns the slot, and teardown with
+// generation zero reserves a slot during allocation.
 std::array<std::atomic<std::uint64_t>, kSignalSlotCount> g_slotStates{};
 // Counts SA_RESETHAND signal deliveries observed during teardown against
 // completed handler invocations so a slot with an in-flight retired handler is
@@ -198,12 +252,8 @@ constexpr auto kSlotHandlers = makeSlotHandlers(std::make_index_sequence<kSignal
 
 bool otherSignalDisarmed(std::size_t slot, int sig) noexcept
 {
-    int otherSig = 0;
-    if (sig == SIGTERM) {
-        otherSig = SIGINT;
-    } else if (sig == SIGINT) {
-        otherSig = SIGTERM;
-    } else {
+    const int otherSig = otherSignalFor(sig);
+    if (otherSig == 0) {
         return false;
     }
     struct sigaction current{};
@@ -236,6 +286,27 @@ void handleShutdownSignalForSlot(std::size_t slot, int sig)
     if (initialGeneration == 0) {
         return;
     }
+    const std::uint64_t encodedSig = encodeFirstSignal(sig);
+    if (encodedSig != 0
+        && decodeFirstSignal(state) == 0
+        && (state & (kTeardownBit | kForcedTerminationBit)) == 0
+        && decodeTerminatingCount(state) == 0) {
+        const bool otherInstalled =
+            (sig == SIGINT) ? ((state & kTermInstalledBit) != 0) : ((state & kIntInstalledBit) != 0);
+        if (!otherInstalled || !otherSignalDisarmed(slot, sig)) {
+            while (decodeGeneration(state) == initialGeneration
+                   && decodeFirstSignal(state) == 0
+                   && (state & (kTeardownBit | kForcedTerminationBit)) == 0
+                   && decodeTerminatingCount(state) == 0) {
+                const std::uint64_t next = state | encodedSig;
+                if (slotState.compare_exchange_weak(
+                        state, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    state = next;
+                    break;
+                }
+            }
+        }
+    }
     while (decodeGeneration(state) == initialGeneration && (state & kInstallingBit) != 0) {
         state = slotState.load(std::memory_order_acquire);
     }
@@ -267,6 +338,8 @@ void handleShutdownSignalForSlot(std::size_t slot, int sig)
             otherDelivered = true;
         }
         if ((state & kSignalReceivedBit) != 0 || otherDelivered) {
+            const int firstSig = decodeFirstSignal(state);
+            const int fatalSig = (firstSig != 0 && firstSig == sig) ? otherSignalFor(sig) : sig;
             // At most one handler per guard commits to forced termination,
             // leaving kSignalReceivedBit untouched so an unscheduled graceful
             // wake cannot fire from a delayed pipe byte while termination runs.
@@ -279,24 +352,26 @@ void handleShutdownSignalForSlot(std::size_t slot, int sig)
             }
             if (const auto beforeTerminateFn =
                     g_shutdownSignalBeforeTerminateFn.load(std::memory_order_acquire)) {
-                beforeTerminateFn(sig);
+                beforeTerminateFn(fatalSig);
             }
             struct sigaction dfl{};
             dfl.sa_handler = SIG_DFL;
             sigemptyset(&dfl.sa_mask);
-            ::sigaction(sig, &dfl, nullptr);
+            ::sigaction(fatalSig, &dfl, nullptr);
             sigset_t unblock{};
             sigemptyset(&unblock);
-            sigaddset(&unblock, sig);
+            sigaddset(&unblock, fatalSig);
             ::pthread_sigmask(SIG_UNBLOCK, &unblock, nullptr);
             const auto raiseFn = g_shutdownSignalRaiseFn.load(std::memory_order_acquire);
-            (void)raiseFn(sig);
+            (void)raiseFn(fatalSig);
             slotState.fetch_sub(kTerminatingUnit, std::memory_order_acq_rel);
             return;
         }
+        const std::uint64_t next =
+            state | kSignalReceivedBit | (decodeFirstSignal(state) == 0 ? encodedSig : 0);
         if (slotState.compare_exchange_weak(
                 state,
-                state | kSignalReceivedBit,
+                next,
                 std::memory_order_acq_rel,
                 std::memory_order_acquire)) {
             break;
@@ -421,9 +496,11 @@ ShutdownSignalGuard::ShutdownSignalGuard(QObject *parent, std::function<void()> 
     sigaddset(&action.sa_mask, SIGINT);
     action.sa_flags = SA_RESTART | SA_RESETHAND;
     if (::sigaction(SIGTERM, &action, &m_oldTerm) == 0) {
+        g_slotStates[m_slot].fetch_or(kTermInstalledBit, std::memory_order_release);
         m_installedTerm = true;
     }
     if (::sigaction(SIGINT, &action, &m_oldInt) == 0) {
+        g_slotStates[m_slot].fetch_or(kIntInstalledBit, std::memory_order_release);
         m_installedInt = true;
     }
     if (const auto afterInstallActionsFn =

@@ -20,8 +20,9 @@ class QSocketNotifier;
 // atomically with respect to handlers by blocking SIGTERM and SIGINT on the
 // constructing thread until both actions are installed and published. A second
 // signal for the same active guard forces synchronous default-disposition
-// termination, and teardown waits for any in-flight forced termination before
-// restoring prior signal actions or retiring the guard.
+// termination with that second signal, and teardown waits for any in-flight
+// forced termination before restoring prior signal actions or retiring the
+// guard.
 class ShutdownSignalGuard final {
 public:
     using WriteFn = ssize_t (*)(int fd, const void *buf, size_t count);
