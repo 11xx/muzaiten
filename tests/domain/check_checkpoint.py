@@ -1,5 +1,6 @@
 """Exercise the actual isolated writer, domain commands and a fresh CLI reader."""
 
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -1648,25 +1649,49 @@ def non_legacy_selection_and_portable_listener(root):
     ex_pointer.write_bytes(saved_ex_pointer)
     ex_pointer.chmod(0o600)
 
-    # 14. Unpublished restore stages are blocked from external opening by StoreGeneration::select,
-    # and reclaiming a prepared staged generation acquires its exclusive generation lease before
-    # checking stagedCut and holds that lease through atomic quarantine and deletion.
-    # 14a. First activation stopped before selector publish: external CLI refuses opening the
-    # unpublished stage, and an out-of-band direct store write advancing the cut causes retry
-    # to refuse while preserving the generation and write.
+    # 14. Unpublished restore stages are blocked from external opening by StoreGeneration::select
+    # AND direct DomainCoordinator writers, and reclaiming a promoted staged generation acquires
+    # its exclusive generation lease before checking stagedCut and holds that lease through atomic
+    # quarantine and deletion.
+    def assert_lock_held(lock_file):
+        with open(lock_file, "r+b") as handle:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            raise AssertionError(f"Expected exclusive lease on {lock_file}")
+
+    def simulate_pre_guard_write(gens_dir, prof_dir, gen_id, cmd_name="append"):
+        # Simulate a writer that predates the .muzaiten-restore.owner guard by moving the
+        # ownership file aside only for the direct write, then restoring it intact.
+        owner_file = gens_dir / ".muzaiten-restore.owner"
+        saved_owner = owner_file.read_bytes()
+        owner_file.unlink()
+        try:
+            run(caller, prof_dir, gen_id, cmd_name)
+        finally:
+            owner_file.write_bytes(saved_owner)
+            owner_file.chmod(0o600)
+
+    # 14a. First activation stopped after promotion and before selector publish: BOTH external CLI
+    # and direct DomainCoordinator refuse opening the unpublished stage, and a simulated pre-guard
+    # direct write advancing the cut causes retry to refuse while preserving the generation and write.
     r1_folder = root / "nl-race-first-unused"
     r1_folder.mkdir(mode=0o700)
     r1_app = Installation(root / "nl-race-first", r1_folder)
     r1_env = selected_env(r1_app.profile, "selected")
     r1_gens = r1_app.profile / "data/generations"
     r1_existing = {p.name for p in r1_gens.iterdir() if p.is_dir()}
-    run(caller, "activate-phase", "interrupt", "after-receipt-publish",
+    run(caller, "activate-phase", "interrupt", "after-stage-promote",
         folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
         r1_app.profile, r1_app.generation, "op-race-first", "link",
         env=r1_env, status=-signal.SIGKILL)
     r1_new = [p.name for p in r1_gens.iterdir() if p.is_dir() and p.name not in r1_existing]
     assert len(r1_new) == 1
     g1_r1 = r1_new[0]
+    assert not g1_r1.startswith(".")
+    assert not (r1_gens / f".muzaiten-stage-{g1_r1}").exists()
     assert not (r1_gens / "selected.cbor").exists()
     assert (r1_gens / ".selected.cbor.tmp").is_file()
     assert (r1_gens / ".muzaiten-restore.owner").is_file()
@@ -1676,8 +1701,10 @@ def non_legacy_selection_and_portable_listener(root):
         env=selected_env(r1_app.profile, g1_r1), status=1, contains="unfinished restore stage")
     run(ctl, "--json", "genre-alias", "list",
         env=selected_env(r1_app.profile, g1_r1), status=1, contains="unfinished restore stage")
+    run(caller, r1_app.profile, g1_r1, "append",
+        status=1, contains="unfinished restore stage")
     cut_before_r1 = read_staged_cut(r1_gens / g1_r1)
-    run(caller, r1_app.profile, g1_r1, "edit-restored-rating")
+    simulate_pre_guard_write(r1_gens, r1_app.profile, g1_r1, "append")
     cut_after_r1 = read_staged_cut(r1_gens / g1_r1)
     assert cut_after_r1 != cut_before_r1
     before_r1 = snapshot_tree(r1_gens)
@@ -1688,20 +1715,22 @@ def non_legacy_selection_and_portable_listener(root):
     assert read_staged_cut(r1_gens / g1_r1) == cut_after_r1
 
     # 14b. Chained activation (selected.cbor present) exercises both the unpublished-stage refusal
-    # and reclaim's exclusive generation lease on both sides of the lock: busy while held, blocking
-    # direct writers during quarantine/deletion, and refusing if a direct write advances the cut.
+    # (CLI + direct DomainCoordinator) and reclaim's exclusive generation lease on both sides of the
+    # lock: busy while held, holding LOCK_EX during quarantine/deletion, and refusing if a pre-guard
+    # writer advances the cut.
     prof_r2 = root / "nl-race-chained"
     g0_r2 = restore_pair(app_b, sum_b, prof_r2, "op-r2-root")["installed"]["installation"]
     r2_env = selected_env(prof_r2, "selected")
     r2_gens = prof_r2 / "data/generations"
     r2_existing = {p.name for p in r2_gens.iterdir() if p.is_dir()}
-    run(caller, "activate-phase", "interrupt", "after-receipt-publish",
+    run(caller, "activate-phase", "interrupt", "after-stage-promote",
         folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
         prof_r2, g0_r2, "op-r2-chain", "link",
         env=r2_env, status=-signal.SIGKILL)
     r2_new = [p.name for p in r2_gens.iterdir() if p.is_dir() and p.name not in r2_existing]
     assert len(r2_new) == 1
     g1_r2 = r2_new[0]
+    assert not g1_r2.startswith(".")
     assert (r2_gens / "selected.cbor").read_bytes() == encode_selected_cbor(g0_r2, "op-r2-root")
     assert (r2_gens / ".selected.cbor.tmp").is_file()
     assert (r2_gens / ".muzaiten-restore.owner").is_file()
@@ -1709,26 +1738,24 @@ def non_legacy_selection_and_portable_listener(root):
     check_storage(prof_r2, g1_r2, status=2)
     run(ctl, "genre-alias", "set", "race-blocked-cli", "must-fail",
         env=selected_env(prof_r2, g1_r2), status=1, contains="unfinished restore stage")
+    run(caller, prof_r2, g1_r2, "append",
+        status=1, contains="unfinished restore stage")
     # The already-selected prior generation remains readable and writable.
     check_storage(prof_r2, "selected", status=0)
 
-    r2_hold_folder = root / "nl-race-hold-folder"
-    r2_hold_folder.mkdir(mode=0o700)
-    with subprocess.Popen([caller, prof_r2, g1_r2, "pause", r2_hold_folder, "1"],
-                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as held:
+    with open(r2_gens / f"{g1_r2}.lock", "r+b") as external_lock:
+        fcntl.flock(external_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
-            assert select.select([held.stdout], [], [], 15)[0] and held.stdout.readline() == b"paused\n"
             run(ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
                 prof_r2, g0_r2, "op-r2-chain", "--own-library", "--link-listeners",
                 env=r2_env, status=4)
             assert (r2_gens / g1_r2).is_dir()
         finally:
-            held.kill()
-            held.communicate(timeout=15)
+            fcntl.flock(external_lock.fileno(), fcntl.LOCK_UN)
 
     # Pause retry right after reclaim acquires the exclusive lease and verifies stagedCut:
-    # external CLI refuses with unfinished restore stage, direct writer fails with exclusive lease,
-    # and resuming retry removes the staged generation cleanly and publishes the replacement.
+    # external CLI and direct DomainCoordinator refuse with unfinished restore stage, the OS
+    # exclusive generation lease is held, and resuming retry removes the staged generation cleanly.
     with subprocess.Popen(
         [caller, "activate-phase", "pause", "before-reclaim-delete",
          folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
@@ -1738,10 +1765,11 @@ def non_legacy_selection_and_portable_listener(root):
         try:
             assert select.select([paused_reclaim.stdout], [], [], 15)[0]
             assert paused_reclaim.stdout.readline() == b"paused\n"
+            assert_lock_held(r2_gens / f"{g1_r2}.lock")
             run(ctl, "genre-alias", "set", "race-during-lock", "must-fail",
                 env=selected_env(prof_r2, g1_r2), status=1, contains="unfinished restore stage")
             run(caller, prof_r2, g1_r2, "edit-restored-rating",
-                status=1, contains="exclusive generation lease")
+                status=1, contains="unfinished restore stage")
             paused_reclaim.stdin.write(b"\n")
             paused_reclaim.stdin.flush()
             out, err = paused_reclaim.communicate(timeout=35)
@@ -1759,10 +1787,10 @@ def non_legacy_selection_and_portable_listener(root):
     assert not (r2_gens / ".selected.cbor.tmp").exists()
     assert all(row["alias"] != "race-during-lock" for row in alias_list(prof_r2, "selected"))
 
-    # A direct store write committing to the staged generation BEFORE reclaim acquires the exclusive
-    # lease must cause retry to refuse with RecoveryRequired and preserve the generation and write.
+    # A simulated pre-guard write committing to the promoted staged generation BEFORE reclaim
+    # acquires the exclusive lease must cause retry to refuse and preserve the generation and write.
     r2_existing2 = {p.name for p in r2_gens.iterdir() if p.is_dir()}
-    run(caller, "activate-phase", "interrupt", "after-receipt-publish",
+    run(caller, "activate-phase", "interrupt", "after-stage-promote",
         folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
         prof_r2, g2_r2, "op-r2-chain2", "link",
         env=r2_env, status=-signal.SIGKILL)
@@ -1771,8 +1799,10 @@ def non_legacy_selection_and_portable_listener(root):
     g3_r2 = r2_new2[0]
     run(ctl, "genre-alias", "set", "race-before-chained", "keep-chained",
         env=selected_env(prof_r2, g3_r2), status=1, contains="unfinished restore stage")
+    run(caller, prof_r2, g3_r2, "edit-restored-rating",
+        status=1, contains="unfinished restore stage")
     cut_before_r2 = read_staged_cut(r2_gens / g3_r2)
-    run(caller, prof_r2, g3_r2, "edit-restored-rating")
+    simulate_pre_guard_write(r2_gens, prof_r2, g3_r2, "edit-restored-rating")
     cut_after_r2 = read_staged_cut(r2_gens / g3_r2)
     assert cut_after_r2 != cut_before_r2
     before_r2_second = snapshot_tree(r2_gens)
@@ -1850,10 +1880,10 @@ def non_legacy_selection_and_portable_listener(root):
     assert not nr_owner.exists()
     assert {"alias": "survive-no-receipt", "canonical": "must-survive"} in alias_list(nr_app.profile, "selected")
 
-    # 16. Interrupting activation at both receipt publication boundaries (before the first write
-    # to the temporary receipt file and after atomic rename to activation-receipt.cbor) allows
-    # preview and exact retry to recover and reclaim cleanly.
-    for phase_label in ("before-receipt-publish", "after-receipt-publish"):
+    # 16. Interrupting activation at receipt publication and stage promotion boundaries allows
+    # preview and exact retry to recover and reclaim cleanly, keeping pre-promotion stages inside
+    # the private .muzaiten-stage-<gen> namespace.
+    for phase_label in ("before-receipt-publish", "after-receipt-publish", "after-stage-promote"):
         rp_folder = root / f"nl-{phase_label}-unused"
         rp_folder.mkdir(mode=0o700)
         rp_app = Installation(root / f"nl-{phase_label}", rp_folder)
@@ -1867,8 +1897,16 @@ def non_legacy_selection_and_portable_listener(root):
             env=rp_env, status=-signal.SIGKILL)
         rp_new = [p.name for p in rp_gens.iterdir() if p.is_dir() and p.name not in rp_existing]
         assert len(rp_new) == 1
-        g1_rp = rp_new[0]
-        g1_rp_dir = rp_gens / g1_rp
+        rp_owner_map = decode_cbor_map((rp_gens / ".muzaiten-restore.owner").read_bytes())
+        g1_rp = rp_owner_map["stage"]
+        if phase_label == "after-stage-promote":
+            assert rp_new[0] == g1_rp
+            assert not (rp_gens / f".muzaiten-stage-{g1_rp}").exists()
+            g1_rp_dir = rp_gens / g1_rp
+        else:
+            assert rp_new[0] == f".muzaiten-stage-{g1_rp}"
+            assert not (rp_gens / g1_rp).exists()
+            g1_rp_dir = rp_gens / f".muzaiten-stage-{g1_rp}"
         assert not (rp_gens / "selected.cbor").exists()
         assert (rp_gens / ".selected.cbor.tmp").is_file()
         assert (rp_gens / ".muzaiten-restore.owner").is_file()
@@ -1892,6 +1930,8 @@ def non_legacy_selection_and_portable_listener(root):
         ))
         assert not rp_retry["replayed"] and rp_retry["installed"]["installation"] != g1_rp
         assert not g1_rp_dir.exists()
+        assert not (rp_gens / g1_rp).exists()
+        assert not (rp_gens / f".muzaiten-stage-{g1_rp}").exists()
         assert not (rp_gens / ".muzaiten-restore.owner").exists()
         assert not (rp_gens / ".selected.cbor.tmp").exists()
         assert (rp_gens / "selected.cbor").is_file()
@@ -1998,9 +2038,12 @@ def non_legacy_selection_and_portable_listener(root):
     finally:
         os.chmod(mount_parent, 0o700)
 
-    # 19. Unpublished-stage refusal and atomic quarantine recovery across pre-cut and reclaim crash states.
-    # 19a. Interruption after .selected.cbor.tmp sync and before stagedCut is recorded must refuse
-    # external opening of the staged generation while allowing clean retry reclaim.
+    # 19. Unpublished-stage refusal, private creation namespace, and atomic quarantine recovery
+    # across pre-cut and reclaim crash states.
+    # 19a. Interruption before stagedCut is recorded leaves the new generation inside the private
+    # .muzaiten-stage-<gen> directory (absent from the public GenerationId namespace), so neither
+    # StoreGeneration::select nor direct DomainCoordinator writers nor pre-guard binaries can open
+    # or mutate <gen>, while exact retry reclaims the private stage cleanly.
     pc_prof = root / "nl-pre-cut-crash"
     g0_pc = restore_pair(app_b, sum_b, pc_prof, "op-pc-root")["installed"]["installation"]
     pc_env = selected_env(pc_prof, "selected")
@@ -2011,25 +2054,57 @@ def non_legacy_selection_and_portable_listener(root):
         pc_prof, g0_pc, "op-pc-act", "link",
         env=pc_env, status=-signal.SIGKILL)
     pc_new = [p.name for p in pc_gens.iterdir() if p.is_dir() and p.name not in pc_existing]
-    assert len(pc_new) == 1
-    g1_pc = pc_new[0]
     pc_owner_map = decode_cbor_map((pc_gens / ".muzaiten-restore.owner").read_bytes())
-    assert pc_owner_map["stage"] == g1_pc and "core_frontier" not in pc_owner_map
+    g1_pc = pc_owner_map["stage"]
+    assert pc_new == [f".muzaiten-stage-{g1_pc}"]
+    assert not (pc_gens / g1_pc).exists()
+    assert "core_frontier" not in pc_owner_map
     assert (pc_gens / ".selected.cbor.tmp").is_file()
     check_storage(pc_prof, g1_pc, status=2)
     run(ctl, "genre-alias", "set", "blocked-pre-cut", "must-fail",
         env=selected_env(pc_prof, g1_pc), status=1, contains="unfinished restore stage")
     run(ctl, "--json", "genre-alias", "list",
         env=selected_env(pc_prof, g1_pc), status=1, contains="unfinished restore stage")
+    run(caller, pc_prof, g1_pc, "append", status=1, contains="unfinished restore stage")
+    # Also verify a direct DomainCoordinator open cannot find <newGen> even if a pre-guard
+    # caller ignored .muzaiten-restore.owner: <newGen> does not exist in generations/.
+    pc_owner_bytes = (pc_gens / ".muzaiten-restore.owner").read_bytes()
+    (pc_gens / ".muzaiten-restore.owner").unlink()
+    try:
+        run(caller, pc_prof, g1_pc, "append", status=1, contains="Cannot find")
+    finally:
+        (pc_gens / ".muzaiten-restore.owner").write_bytes(pc_owner_bytes)
+        (pc_gens / ".muzaiten-restore.owner").chmod(0o600)
     check_storage(pc_prof, "selected", status=0)
     pc_retry = json.loads(run(
         ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
         pc_prof, g0_pc, "op-pc-act", "--own-library", "--link-listeners", env=pc_env,
     ))
     assert not pc_retry["replayed"] and pc_retry["installed"]["installation"] != g1_pc
-    assert not (pc_gens / g1_pc).exists() and not (pc_gens / f".muzaiten-reclaim-{g1_pc}").exists()
+    assert not (pc_gens / g1_pc).exists() and not (pc_gens / f".muzaiten-stage-{g1_pc}").exists()
+    assert not (pc_gens / f".muzaiten-reclaim-{g1_pc}").exists()
     assert not (pc_gens / ".muzaiten-restore.owner").exists() and not (pc_gens / ".selected.cbor.tmp").exists()
     check_storage(pc_prof, "selected", status=0)
+
+    # A populated generation already sitting in the public GenerationId namespace without a
+    # durable stagedCut in .muzaiten-restore.owner must NEVER be deleted on retry.
+    pc_pub_prof = root / "nl-pre-cut-public-refuse"
+    g0_pcp = restore_pair(app_b, sum_b, pc_pub_prof, "op-pcp-root")["installed"]["installation"]
+    pcp_env = selected_env(pc_pub_prof, "selected")
+    pcp_gens = pc_pub_prof / "data/generations"
+    run(caller, "activate-phase", "interrupt", "before-staged-cut-record",
+        folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        pc_pub_prof, g0_pcp, "op-pcp-act", "link",
+        env=pcp_env, status=-signal.SIGKILL)
+    pcp_owner_map = decode_cbor_map((pcp_gens / ".muzaiten-restore.owner").read_bytes())
+    g1_pcp = pcp_owner_map["stage"]
+    (pcp_gens / f".muzaiten-stage-{g1_pcp}").rename(pcp_gens / g1_pcp)
+    before_pcp = snapshot_tree(pcp_gens)
+    run(ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        pc_pub_prof, g0_pcp, "op-pcp-act", "--own-library", "--link-listeners",
+        env=pcp_env, status=1, contains="durable staged cut")
+    assert snapshot_tree(pcp_gens) == before_pcp
+    assert (pcp_gens / g1_pcp).is_dir()
 
     # 19b. Interruption during reclaim right after atomic namespace quarantine (both before and
     # after marking reclaiming=true in .muzaiten-restore.owner) leaves the stage outside the
@@ -2050,7 +2125,7 @@ def non_legacy_selection_and_portable_listener(root):
             rq_gens = rq_prof / "data/generations"
             rq_existing = {p.name for p in rq_gens.iterdir() if p.is_dir()}
             rq_op = f"op-rq-{tag}"
-            run(caller, "activate-phase", "interrupt", "after-receipt-publish",
+            run(caller, "activate-phase", "interrupt", "after-stage-promote",
                 folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
                 rq_prof, rq_prior, rq_op, "link",
                 env=rq_env, status=-signal.SIGKILL)
@@ -2091,7 +2166,7 @@ def non_legacy_selection_and_portable_listener(root):
             assert not (rq_gens / ".selected.cbor.tmp").exists()
             check_storage(rq_prof, "selected", status=0)
 
-    # 20. Unbroken exclusive GenerationLease from restoreUsed through post-restore verification.
+    # 20. Unbroken exclusive GenerationLease and private staging namespace through verification.
     bv_prof = root / "nl-before-verify-lease"
     g0_bv = restore_pair(app_b, sum_b, bv_prof, "op-bv-root")["installed"]["installation"]
     bv_env = selected_env(bv_prof, "selected")
@@ -2107,12 +2182,15 @@ def non_legacy_selection_and_portable_listener(root):
             assert select.select([paused_verify.stdout], [], [], 15)[0]
             assert paused_verify.stdout.readline() == b"paused\n"
             bv_new = [p.name for p in bv_gens.iterdir() if p.is_dir() and p.name not in bv_existing]
-            assert len(bv_new) == 1
-            g1_bv = bv_new[0]
+            bv_owner_map = decode_cbor_map((bv_gens / ".muzaiten-restore.owner").read_bytes())
+            g1_bv = bv_owner_map["stage"]
+            assert bv_new == [f".muzaiten-stage-{g1_bv}"]
+            assert not (bv_gens / g1_bv).exists()
+            assert_lock_held(bv_gens / f"{g1_bv}.lock")
             run(ctl, "genre-alias", "set", "blocked-before-verify", "must-fail",
                 env=selected_env(bv_prof, g1_bv), status=1, contains="unfinished restore stage")
             run(caller, bv_prof, g1_bv, "edit-restored-rating",
-                status=1, contains="exclusive generation lease")
+                status=1, contains="unfinished restore stage")
             paused_verify.stdin.write(b"\n")
             paused_verify.stdin.flush()
             out, err = paused_verify.communicate(timeout=35)
@@ -2125,7 +2203,7 @@ def non_legacy_selection_and_portable_listener(root):
                 paused_verify.communicate(timeout=15)
     check_storage(bv_prof, "selected", status=0)
 
-    # 21. Cancellation after receipt publication retains the original exclusive lease continuously
+    # 21. Cancellation after stage promotion retains the original exclusive lease continuously
     # into staging teardown so no external or direct writer can commit before directory removal.
     cc_prof = root / "nl-cancel-cleanup-lease"
     g0_cc = restore_pair(app_b, sum_b, cc_prof, "op-cc-root")["installed"]["installation"]
@@ -2133,7 +2211,7 @@ def non_legacy_selection_and_portable_listener(root):
     cc_gens = cc_prof / "data/generations"
     cc_existing = {p.name for p in cc_gens.iterdir() if p.is_dir()}
     with subprocess.Popen(
-        [caller, "activate-phase", "cancel-pause-cleanup", "after-receipt-publish",
+        [caller, "activate-phase", "cancel-pause-cleanup", "after-stage-promote",
          folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
          cc_prof, g0_cc, "op-cc-act", "link"],
         env=cc_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -2144,12 +2222,14 @@ def non_legacy_selection_and_portable_listener(root):
             cc_new = [p.name for p in cc_gens.iterdir() if p.is_dir() and p.name not in cc_existing]
             assert len(cc_new) == 1
             g1_cc = cc_new[0]
+            assert not g1_cc.startswith(".")
             assert (cc_gens / g1_cc / "activation-receipt.cbor").is_file()
             assert (cc_gens / ".muzaiten-restore.owner").is_file()
+            assert_lock_held(cc_gens / f"{g1_cc}.lock")
             run(ctl, "genre-alias", "set", "blocked-cancel-cleanup", "must-fail",
                 env=selected_env(cc_prof, g1_cc), status=1, contains="unfinished restore stage")
             run(caller, cc_prof, g1_cc, "edit-restored-rating",
-                status=1, contains="exclusive generation lease")
+                status=1, contains="unfinished restore stage")
             paused_cancel.stdin.write(b"\n")
             paused_cancel.stdin.flush()
             out, err = paused_cancel.communicate(timeout=35)
@@ -2159,6 +2239,7 @@ def non_legacy_selection_and_portable_listener(root):
                 paused_cancel.kill()
                 paused_cancel.communicate(timeout=15)
     assert not (cc_gens / g1_cc).exists()
+    assert not (cc_gens / f".muzaiten-stage-{g1_cc}").exists()
     assert not (cc_gens / f".muzaiten-reclaim-{g1_cc}").exists()
     assert not (cc_gens / ".muzaiten-restore.owner").exists()
     assert not (cc_gens / ".selected.cbor.tmp").exists()
@@ -2269,6 +2350,160 @@ def non_legacy_selection_and_portable_listener(root):
     # Also confirm the earlier genuine unselected-root installation wrote a version-2 receipt without prior_operation.
     pre_v2_map = decode_cbor_map((pre_gens / g1_pre / "activation-receipt.cbor").read_bytes())
     assert pre_v2_map["version"] == 2 and "prior_operation" not in pre_v2_map
+
+    def make_uuidv7_typeid(prefix, seq):
+        alphabet = "0123456789abcdefghjkmnpqrstvwxyz"
+        raw = bytearray(16)
+        raw[0:6] = (1_700_000_000_000 + seq).to_bytes(6, "big")
+        raw[6] = 0x70 | ((seq >> 8) & 0x0F)
+        raw[7] = seq & 0xFF
+        raw[8] = 0x80 | ((seq >> 16) & 0x3F)
+        raw[9:16] = seq.to_bytes(7, "big")
+        pending = 0
+        bits = 2
+        chars = []
+        for byte in raw:
+            pending = (pending << 8) | byte
+            bits += 8
+            while bits >= 5:
+                bits -= 5
+                chars.append(alphabet[(pending >> bits) & 31])
+        return f"{prefix}_{''.join(chars)}"
+
+    # 24. Modifying installed origins or local_listener in a v2 activation-receipt.cbor
+    # (on either the selected head or an existing ancestor) must refuse storage checks,
+    # selected writes, preview, exact replay, and fresh successor activation.
+    id_prof = root / "nl-installed-identity"
+    g0_id = restore_pair(app_b, sum_b, id_prof, "op-id-root")["installed"]["installation"]
+    id_env = selected_env(id_prof, "selected")
+    id_cmd = [ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+              id_prof, g0_id, "op-id-succ1", "--own-library", "--link-listeners"]
+    id_act = json.loads(run(*id_cmd, env=id_env))
+    g1_id = id_act["installed"]["installation"]
+    id_gens = id_prof / "data/generations"
+    id_receipt_path = id_gens / g1_id / "activation-receipt.cbor"
+    orig_id_receipt = id_receipt_path.read_bytes()
+    id_map = decode_cbor_map(orig_id_receipt)
+    distinct_origin_a = make_uuidv7_typeid("origin", 9001)
+    distinct_origin_b = make_uuidv7_typeid("origin", 9002)
+
+    for label, mutated in (
+        ("installed-core-eq-source", dict(id_map, installed=[id_map["installed"][0], id_map["source"][1], id_map["installed"][2]])),
+        ("installed-core-foreign", dict(id_map, installed=[id_map["installed"][0], distinct_origin_a, id_map["installed"][2]])),
+        ("installed-history-foreign", dict(id_map, installed=[id_map["installed"][0], id_map["installed"][1], distinct_origin_b])),
+        ("local-listener-foreign", dict(id_map, local_listener=PORTABLE_LISTENER)),
+    ):
+        id_receipt_path.write_bytes(encode_cbor_value(mutated))
+        id_receipt_path.chmod(0o600)
+        before_id = snapshot_tree(id_gens)
+        check_storage(id_prof, "selected", status=2)
+        run(ctl, "genre-alias", "set", f"blocked-{label}", "should-fail", env=id_env, status=1)
+        run(ctl, "checkpoint", "preview", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+            id_prof, env=id_env, status=1)
+        run(*id_cmd, env=id_env, status=1)
+        run(ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+            id_prof, g1_id, f"op-id-fresh-{label}", "--own-library", "--link-listeners",
+            env=id_env, status=1)
+        assert snapshot_tree(id_gens) == before_id
+
+    id_receipt_path.write_bytes(orig_id_receipt)
+    id_receipt_path.chmod(0o600)
+    check_storage(id_prof, "selected", status=0)
+    assert json.loads(run(*id_cmd, env=id_env)) == dict(id_act, replayed=True)
+
+    # Also chain g0 -> g1 -> g2 and verify tampering installed[1] on ancestor g1 refuses cleanly.
+    id_cmd2 = [ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+               id_prof, g1_id, "op-id-succ2", "--own-library", "--link-listeners"]
+    id_act2 = json.loads(run(*id_cmd2, env=id_env))
+    g2_id = id_act2["installed"]["installation"]
+    id_receipt_path.write_bytes(encode_cbor_value(
+        dict(id_map, installed=[id_map["installed"][0], distinct_origin_a, id_map["installed"][2]])))
+    id_receipt_path.chmod(0o600)
+    before_id_anc = snapshot_tree(id_gens)
+    check_storage(id_prof, "selected", status=2)
+    run(ctl, "genre-alias", "set", "blocked-anc-id", "should-fail", env=id_env, status=1)
+    run(ctl, "checkpoint", "preview", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        id_prof, env=id_env, status=1)
+    run(*id_cmd2, env=id_env, status=1)
+    run(ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        id_prof, g2_id, "op-id-succ3", "--own-library", "--link-listeners", env=id_env, status=1)
+    assert snapshot_tree(id_gens) == before_id_anc
+    id_receipt_path.write_bytes(orig_id_receipt)
+    id_receipt_path.chmod(0o600)
+    check_storage(id_prof, "selected", status=0)
+
+    # 25. Non-legacy lineage depth limit (1024 activation hops): hop 1023 -> 1024 publishes cleanly
+    # and passes --check-storage, selected writes, and replay; attempting hop 1025 is refused by
+    # both preview and activate before staging or switching selected.cbor.
+    dp_prof = root / "nl-depth-limit"
+    g0_dp = restore_pair(app_b, sum_b, dp_prof, "op-dp-0")["installed"]["installation"]
+    dp_env = selected_env(dp_prof, "selected")
+    dp_gens = dp_prof / "data/generations"
+    dp_act1 = json.loads(run(
+        ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        dp_prof, g0_dp, "op-dp-1023", "--own-library", "--link-listeners", env=dp_env,
+    ))
+    g1023_dp = dp_act1["installed"]["installation"]
+    dp_tip_receipt_path = dp_gens / g1023_dp / "activation-receipt.cbor"
+    dp_template = decode_cbor_map(dp_tip_receipt_path.read_bytes())
+    prev_gen = g0_dp
+    prev_op = "op-dp-0"
+    for hop in range(1, 1023):
+        hop_gen = make_uuidv7_typeid("localgen", 20000 + hop)
+        hop_op = f"op-dp-{hop}"
+        hop_dir = dp_gens / hop_gen
+        hop_dir.mkdir(mode=0o700)
+        hop_map = dict(
+            dp_template,
+            operation=hop_op,
+            prior_generation=prev_gen,
+            prior_operation=prev_op,
+            installed=[
+                hop_gen,
+                make_uuidv7_typeid("origin", 30000 + hop * 2),
+                make_uuidv7_typeid("origin", 30000 + hop * 2 + 1),
+            ],
+        )
+        hop_receipt = hop_dir / "activation-receipt.cbor"
+        hop_receipt.write_bytes(encode_cbor_value(hop_map))
+        hop_receipt.chmod(0o600)
+        prev_gen = hop_gen
+        prev_op = hop_op
+    dp_tip_map = dict(dp_template, prior_generation=prev_gen, prior_operation=prev_op)
+    dp_tip_receipt_path.write_bytes(encode_cbor_value(dp_tip_map))
+    dp_tip_receipt_path.chmod(0o600)
+    dp_pointer = dp_gens / "selected.cbor"
+    dp_pointer.write_bytes(encode_selected_cbor(g1023_dp, "op-dp-1023", prev_gen))
+    dp_pointer.chmod(0o600)
+
+    # Depth 1023 passes storage checks and preview; publishing hop 1024 succeeds and stays readable.
+    check_storage(dp_prof, "selected", status=0)
+    dp_prev_1023 = json.loads(run(
+        ctl, "checkpoint", "preview", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        dp_prof, env=dp_env,
+    ))
+    assert dp_prev_1023["prior_generation"] == g1023_dp
+    dp_cmd_1024 = [ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+                   dp_prof, g1023_dp, "op-dp-1024", "--own-library", "--link-listeners"]
+    dp_act_1024 = json.loads(run(*dp_cmd_1024, env=dp_env))
+    g1024_dp = dp_act_1024["installed"]["installation"]
+    assert not dp_act_1024["replayed"] and g1024_dp != g1023_dp
+    check_storage(dp_prof, "selected", status=0)
+    run(ctl, "genre-alias", "set", "depth-1024-ok", "canonical-1024", env=dp_env)
+    assert {"alias": "depth-1024-ok", "canonical": "canonical-1024"} in alias_list(dp_prof, "selected")
+    assert json.loads(run(*dp_cmd_1024, env=dp_env)) == dict(dp_act_1024, replayed=True)
+
+    # Attempting hop 1025 is refused by both preview and activate without modifying selected.cbor.
+    before_dp_1025 = dp_pointer.read_bytes()
+    run(ctl, "checkpoint", "preview", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        dp_prof, env=dp_env, status=3, contains="maximum depth")
+    run(ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        dp_prof, g1024_dp, "op-dp-1025", "--own-library", "--link-listeners",
+        env=dp_env, status=3, contains="maximum depth")
+    assert dp_pointer.read_bytes() == before_dp_1025
+    assert not (dp_gens / ".muzaiten-restore.owner").exists()
+    assert not (dp_gens / ".selected.cbor.tmp").exists()
+    check_storage(dp_prof, "selected", status=0)
 
 
 with TemporaryDirectory(prefix="checkpoint-") as temporary:

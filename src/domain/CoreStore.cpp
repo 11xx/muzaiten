@@ -1,4 +1,5 @@
 #include "domain/CoreStore.h"
+#include "domain/HistoryStore.h"
 #include "domain/CorePlaylists.h"
 #include "domain/LegacyPreparation.h"
 
@@ -541,9 +542,11 @@ CoreResult<CoreStore> CoreStore::open(const CorePath &path, CoreOpen mode,
         if (owned != bool(lease) || (lease && !lease->covers(path)))
             fail(CoreErrorCode::WrongOwner, "Core owner operation requires the selected generation lease");
         const auto recheck = [&] {
-            checkedResult(CorePath::checked(path.profile, path.generation, QFile::decodeName(path.file.c_str())));
+            checkedResult(path.recheck());
         };
         recheck();
+        if (writable && !path.isStaging())
+            checkedResult(HistoryPath::checkNotUnpublishedRestoreStage(path.profile, path.generation));
         const auto history = path.file.parent_path() / "history.sqlite";
         const bool paired = forcePaired || privateFileExists(history);
         if (forcePaired && mode == CoreOpen::Initialize) {

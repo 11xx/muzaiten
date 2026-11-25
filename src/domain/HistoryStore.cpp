@@ -282,7 +282,9 @@ CoreResult<HistoryStore> HistoryStore::open(const HistoryPath &path, HistoryOpen
         const bool owner = mode != HistoryOpen::ReadSnapshot;
         if (owner != bool(lease) || (owner && (!lease->covers(path.core) || !partner)))
             fail(CoreErrorCode::WrongOwner, "History write requires the selected generation lease");
-        checkedResult(HistoryPath::checked(path.core.profile, path.core.generation, QFile::decodeName(path.file.c_str())));
+        checkedResult(path.recheck());
+        if (owner && !path.core.isStaging())
+            checkedResult(HistoryPath::checkNotUnpublishedRestoreStage(path.core.profile, path.core.generation));
         unsigned headerVersion = 0;
         if (!fresh) {
             const auto header = readDiskHeader(path.file);

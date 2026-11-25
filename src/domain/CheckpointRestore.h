@@ -137,6 +137,7 @@ enum class ActivationPhase {
     BeforeStagedCutRecord,
     BeforeReceiptPublish,
     AfterReceiptPublish,
+    AfterStagePromote,
     BeforeStageCleanup,
 };
 using ActivationProgress = std::function<void(ActivationPhase)>;

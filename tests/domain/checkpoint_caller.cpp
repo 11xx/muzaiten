@@ -527,6 +527,7 @@ int activatePhase(int argc, char **argv)
     else if (phaseName == "before-staged-cut-record") targetPhase = ActivationPhase::BeforeStagedCutRecord;
     else if (phaseName == "before-receipt-publish") targetPhase = ActivationPhase::BeforeReceiptPublish;
     else if (phaseName == "after-receipt-publish") targetPhase = ActivationPhase::AfterReceiptPublish;
+    else if (phaseName == "after-stage-promote") targetPhase = ActivationPhase::AfterStagePromote;
     else if (phaseName == "before-stage-cleanup") targetPhase = ActivationPhase::BeforeStageCleanup;
     else throw std::runtime_error("Unknown activation phase");
 

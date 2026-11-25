@@ -31,7 +31,7 @@ void eraseIdle(const std::filesystem::path &directory, const LocalUse &use)
 
 std::shared_ptr<GenerationLease> GenerationLease::acquire(const CorePath &path, bool initialize)
 {
-    checkedResult(CorePath::checked(path.profile, path.generation));
+    checkedResult(path.recheck());
     auto lease = std::shared_ptr<GenerationLease>(new GenerationLease(path.file.parent_path()));
     {
         const std::scoped_lock lock(usesMutex);
@@ -51,7 +51,7 @@ std::shared_ptr<GenerationLease> GenerationLease::acquire(const CorePath &path, 
             fail(errno == ENOENT ? CoreErrorCode::Unopened : CoreErrorCode::UnsafePath,
                 "Cannot find the selected domain generation");
     }
-    checkedResult(CorePath::checked(path.profile, path.generation));
+    checkedResult(path.recheck());
     const auto lockFile = parent / (path.generation.text() + ".lock");
     lease->fd = ::open(lockFile.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
     if (lease->fd < 0)

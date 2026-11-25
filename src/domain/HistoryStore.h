@@ -13,6 +13,10 @@ struct SelectedGenerationRecord {
     std::string priorGeneration;
 };
 
+// Maximum number of activation hops allowed from a selected generation back to
+// its root or legacy adoption anchor.
+inline constexpr int kMaxActivationLineageDepth = 1024;
+
 struct ActivationSelectionReceipt {
     std::uint64_t version = 2;
     GenerationId installedGeneration;
@@ -20,6 +24,9 @@ struct ActivationSelectionReceipt {
     GenerationId priorGeneration;
     std::string priorOperation;
     std::string legacyAdoption;
+    std::string localListener;
+    std::string installedCoreOrigin;
+    std::string installedHistoryOrigin;
 };
 
 struct FreshRestoreSelectionReceipt {
@@ -34,6 +41,10 @@ class HistoryPath {
 public:
     static CoreResult<HistoryPath> checked(const AppPaths::Profile &profile, const GenerationId &generation,
         const QString &explicitFile = {});
+    // Internal helper for restore activation staging inside a dot-prefixed
+    // directory (.muzaiten-stage-<generation>) outside the GenerationId namespace.
+    static CoreResult<HistoryPath> forStagingDirectory(const AppPaths::Profile &profile,
+        const GenerationId &generation, std::string_view stageDirectory);
     static CoreResult<std::filesystem::path> selectedFile(const AppPaths::Profile &profile);
     static CoreResult<SelectedGenerationRecord> readSelectedGeneration(const AppPaths::Profile &profile);
     static CoreResult<SelectedGenerationRecord> readLegacyRollback(const AppPaths::Profile &profile);
@@ -41,6 +52,10 @@ public:
         const AppPaths::Profile &profile, const GenerationId &generation);
     static CoreResult<FreshRestoreSelectionReceipt> readFreshRestoreReceipt(
         const AppPaths::Profile &profile);
+    // Verifies that a generation's Core and History stores match the installed
+    // generation, listener, and writer origins recorded in its activation receipt.
+    static CoreResult<void> verifyActivationSelectionStores(
+        const AppPaths::Profile &profile, const ActivationSelectionReceipt &activation);
     // Validates a non-legacy selection pointer against its generation stores and any
     // activation or fresh-restore receipt.
     static CoreResult<void> validateNonLegacySelection(
@@ -58,6 +73,7 @@ private:
     friend struct DomainStoreFixture;
     HistoryPath(CorePath partner, std::filesystem::path path)
         : core(std::move(partner)), file(std::move(path)) {}
+    CoreResult<void> recheck() const;
     CorePath core;
     std::filesystem::path file;
 };

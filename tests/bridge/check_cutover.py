@@ -618,6 +618,294 @@ sys.stdin.read()
         self.assertTrue(json.loads(self.run_cli(prep.APP, "--check-storage", env=self.selected()).stdout)["ok"])
         self.assertTrue(json.loads(self.run_cli(*second_cmd, env=self.selected()).stdout)["replayed"])
 
+        def make_uuidv7_typeid(prefix, seq):
+            alphabet = "0123456789abcdefghjkmnpqrstvwxyz"
+            raw = bytearray(16)
+            raw[0:6] = (1_700_000_000_000 + seq).to_bytes(6, "big")
+            raw[6] = 0x70 | ((seq >> 8) & 0x0F)
+            raw[7] = seq & 0xFF
+            raw[8] = 0x80 | ((seq >> 16) & 0x3F)
+            raw[9:16] = seq.to_bytes(7, "big")
+            pending = 0
+            bits = 2
+            chars = []
+            for byte in raw:
+                pending = (pending << 8) | byte
+                bits += 8
+                while bits >= 5:
+                    bits -= 5
+                    chars.append(alphabet[(pending >> bits) & 31])
+            return f"{prefix}_{''.join(chars)}"
+
+        # Modifying installed[1] in a legacy v2 activation-receipt.cbor (on either the selected
+        # head or an existing ancestor) must refuse storage checks, selected writes, preview,
+        # exact replay, and fresh successor activation without switching selected.cbor.
+        parsed_s2, _ = decode_cbor(valid_act_receipt2)
+        foreign_origin = make_uuidv7_typeid("origin", 9101)
+        for label, target_path, orig_bytes, parsed_map, new_origin in (
+            ("head-eq-source", act_receipt2, valid_act_receipt2, parsed_s2, parsed_s2["source"][1]),
+            ("head-foreign", act_receipt2, valid_act_receipt2, parsed_s2, foreign_origin),
+            ("ancestor-foreign", act_receipt, valid_act_receipt, parsed_v2, foreign_origin),
+        ):
+            mutated = dict(parsed_map, installed=[parsed_map["installed"][0], new_origin, parsed_map["installed"][2]])
+            saved_sel = pointer.read_bytes()
+            try:
+                target_path.write_bytes(encode_cbor_value(mutated))
+                target_path.chmod(0o600)
+                with self.subTest(legacy_installed_origin=label):
+                    self.run_cli(prep.APP, "--check-storage", env=self.selected(), expected=2)
+                    self.run_cli(prep.CTL, "genre-alias", "set", "blocked", f"origin-{label}",
+                                 env=self.selected(), expected=1)
+                    self.run_cli(prep.CTL, "checkpoint", "preview", *point, env=self.selected(), expected=1)
+                    self.run_cli(*second_cmd, expected=1, env=self.selected())
+                    self.run_cli(prep.CTL, "checkpoint", "activate", *point, successor2, f"fresh-{label}",
+                                 "--own-library", "--bridge-successor", adopted, expected=1, env=self.selected())
+                    self.assertEqual(pointer.read_bytes(), saved_sel)
+            finally:
+                target_path.write_bytes(orig_bytes)
+                target_path.chmod(0o600)
+        self.assertTrue(json.loads(self.run_cli(prep.APP, "--check-storage", env=self.selected()).stdout)["ok"])
+        self.assertTrue(json.loads(self.run_cli(*second_cmd, env=self.selected()).stdout)["replayed"])
+
+    def test_unexpected_anchor_activation_receipt_refuses_resume_and_confirm(self):
+        receipt = self.prepare("anchor-receipt")
+        generation = receipt["generation"]
+        self.assertEqual(self.cutover("confirm")["selected"], generation)
+        self.assertEqual(self.cutover("rollback")["selected"], "legacy")
+
+        generations = self.data / "generations"
+        pointer = generations / "selected.cbor"
+        rollback_file = generations / ".legacy-rollback.cbor"
+        anchor_receipt = generations / generation / "activation-receipt.cbor"
+        valid_rollback = rollback_file.read_bytes()
+
+        # Placing an unexpected activation-receipt.cbor in the rolled-back anchor must make
+        # resume and confirm refuse while preserving .legacy-rollback.cbor untouched.
+        anchor_receipt.write_bytes(b"unexpected-receipt")
+        anchor_receipt.chmod(0o600)
+        resume_refusal = self.cutover("resume", 2)
+        self.assertIn("unexpected activation receipt", resume_refusal["issues"][0]["error"])
+        self.assertFalse(pointer.exists())
+        self.assertEqual(rollback_file.read_bytes(), valid_rollback)
+        confirm_refusal = self.cutover("confirm", 2)
+        self.assertIn("unexpected activation receipt", confirm_refusal["issues"][0]["error"])
+        self.assertFalse(pointer.exists())
+        self.assertEqual(rollback_file.read_bytes(), valid_rollback)
+        self.run_cli(prep.APP, "--check-storage", env=self.selected(generation), expected=2)
+
+        # Removing the unexpected receipt restores resume and startup checks.
+        anchor_receipt.unlink()
+        self.assertEqual(self.cutover("resume")["selected"], generation)
+        self.assertTrue(pointer.is_file())
+        self.assertFalse(rollback_file.exists())
+        self.assertTrue(json.loads(self.run_cli(prep.APP, "--check-storage", env=self.selected()).stdout)["ok"])
+
+        # While the anchor is active, an unexpected activation-receipt.cbor must also cause
+        # confirm replay and resume replay to refuse instead of reporting replayed=true.
+        active_pointer = pointer.read_bytes()
+        anchor_receipt.write_bytes(b"unexpected-active-receipt")
+        anchor_receipt.chmod(0o600)
+        self.run_cli(prep.APP, "--check-storage", env=self.selected(), expected=2)
+        active_confirm_refusal = self.cutover("confirm", 2)
+        self.assertIn("unexpected activation receipt", active_confirm_refusal["issues"][0]["error"])
+        active_resume_refusal = self.cutover("resume", 2)
+        self.assertIn("unexpected activation receipt", active_resume_refusal["issues"][0]["error"])
+        self.assertEqual(pointer.read_bytes(), active_pointer)
+
+        anchor_receipt.unlink()
+        self.assertTrue(json.loads(self.run_cli(prep.APP, "--check-storage", env=self.selected()).stdout)["ok"])
+        self.assertTrue(self.cutover("confirm")["replayed"])
+
+    def test_legacy_successor_depth_limit_matches_reader(self):
+        adopted = self.prepare("depth-adopt")["generation"]
+        self.cutover("confirm")
+        folder = self.root.parent / "depth-recovery"
+        folder.mkdir(mode=0o700)
+        checkpoint = json.loads(self.run_cli(prep.CTL, "checkpoint", "advance", folder,
+                                             env=self.selected()).stdout)
+        tip = checkpoint["segments"][-1]
+        point = [folder, *(checkpoint[key] for key in ("installation", "core_origin", "history_origin")),
+                 tip["generation"], tip["sha256"], self.root]
+        first_reply = json.loads(self.run_cli(
+            prep.CTL, "checkpoint", "activate", *point, adopted, "depth-1023",
+            "--own-library", "--bridge-successor", adopted, env=self.selected()).stdout)
+        g1023 = first_reply["installed"]["installation"]
+
+        def decode_cbor(raw, offset=0):
+            head = raw[offset]
+            major = head >> 5
+            info = head & 0x1F
+            offset += 1
+            if info < 24:
+                arg = info
+            elif info == 24:
+                arg = raw[offset]
+                offset += 1
+            elif info == 25:
+                arg = int.from_bytes(raw[offset:offset + 2], "big")
+                offset += 2
+            elif info == 26:
+                arg = int.from_bytes(raw[offset:offset + 4], "big")
+                offset += 4
+            elif info == 27:
+                arg = int.from_bytes(raw[offset:offset + 8], "big")
+                offset += 8
+            else:
+                raise ValueError(f"Unsupported CBOR info {info}")
+            if major == 0:
+                return arg, offset
+            if major == 2:
+                return raw[offset:offset + arg], offset + arg
+            if major == 3:
+                return raw[offset:offset + arg].decode("utf-8"), offset + arg
+            if major == 4:
+                items = []
+                for _ in range(arg):
+                    item, offset = decode_cbor(raw, offset)
+                    items.append(item)
+                return items, offset
+            if major == 5:
+                mapping = {}
+                for _ in range(arg):
+                    k, offset = decode_cbor(raw, offset)
+                    v, offset = decode_cbor(raw, offset)
+                    mapping[k] = v
+                return mapping, offset
+            if major == 7:
+                if info == 20:
+                    return False, offset
+                if info == 21:
+                    return True, offset
+                if info == 22:
+                    return None, offset
+            raise ValueError(f"Unsupported CBOR major {major}/{info}")
+
+        def encode_cbor_head(major, value):
+            prefix = major << 5
+            if value < 24:
+                return bytes([prefix | value])
+            if value < 256:
+                return bytes([prefix | 24, value])
+            if value < 65536:
+                return bytes([prefix | 25]) + value.to_bytes(2, "big")
+            if value < (1 << 32):
+                return bytes([prefix | 26]) + value.to_bytes(4, "big")
+            return bytes([prefix | 27]) + value.to_bytes(8, "big")
+
+        def encode_cbor_value(value):
+            if isinstance(value, bool):
+                return b"\xf5" if value else b"\xf4"
+            if value is None:
+                return b"\xf6"
+            if isinstance(value, int):
+                return encode_cbor_head(0, value)
+            if isinstance(value, (bytes, bytearray)):
+                return encode_cbor_head(2, len(value)) + bytes(value)
+            if isinstance(value, str):
+                raw = value.encode("utf-8")
+                return encode_cbor_head(3, len(raw)) + raw
+            if isinstance(value, list):
+                return encode_cbor_head(4, len(value)) + b"".join(encode_cbor_value(i) for i in value)
+            if isinstance(value, dict):
+                entries = [(encode_cbor_value(k), encode_cbor_value(v)) for k, v in value.items()]
+                entries.sort(key=lambda item: item[0])
+                return encode_cbor_head(5, len(entries)) + b"".join(k + v for k, v in entries)
+            raise TypeError(type(value))
+
+        def make_uuidv7_typeid(prefix, seq):
+            alphabet = "0123456789abcdefghjkmnpqrstvwxyz"
+            raw = bytearray(16)
+            raw[0:6] = (1_700_000_000_000 + seq).to_bytes(6, "big")
+            raw[6] = 0x70 | ((seq >> 8) & 0x0F)
+            raw[7] = seq & 0xFF
+            raw[8] = 0x80 | ((seq >> 16) & 0x3F)
+            raw[9:16] = seq.to_bytes(7, "big")
+            pending = 0
+            bits = 2
+            chars = []
+            for byte in raw:
+                pending = (pending << 8) | byte
+                bits += 8
+                while bits >= 5:
+                    bits -= 5
+                    chars.append(alphabet[(pending >> bits) & 31])
+            return f"{prefix}_{''.join(chars)}"
+
+        generations = self.data / "generations"
+        tip_receipt_path = generations / g1023 / "activation-receipt.cbor"
+        template, _ = decode_cbor(tip_receipt_path.read_bytes())
+        prev_gen = adopted
+        prev_op = "depth-adopt"
+        for hop in range(1, 1023):
+            hop_gen = make_uuidv7_typeid("localgen", 40000 + hop)
+            hop_op = f"depth-{hop}"
+            hop_dir = generations / hop_gen
+            hop_dir.mkdir(mode=0o700)
+            hop_stat = os.lstat(hop_dir)
+            hop_succ = hop_dir / ".legacy-successor.json"
+            hop_succ.write_text(json.dumps({
+                "schema": "muzaiten-legacy-successor/1",
+                "anchor": adopted,
+                "home": str(self.root),
+                "generation": hop_gen,
+                "generation_identity": f"{hop_stat.st_dev}:{hop_stat.st_ino}",
+            }, separators=(",", ":")))
+            hop_succ.chmod(0o600)
+            hop_map = dict(
+                template,
+                operation=hop_op,
+                prior_generation=prev_gen,
+                prior_operation=prev_op,
+                installed=[
+                    hop_gen,
+                    make_uuidv7_typeid("origin", 50000 + hop * 2),
+                    make_uuidv7_typeid("origin", 50000 + hop * 2 + 1),
+                ],
+            )
+            hop_receipt = hop_dir / "activation-receipt.cbor"
+            hop_receipt.write_bytes(encode_cbor_value(hop_map))
+            hop_receipt.chmod(0o600)
+            prev_gen = hop_gen
+            prev_op = hop_op
+
+        tip_receipt_path.write_bytes(encode_cbor_value(
+            dict(template, prior_generation=prev_gen, prior_operation=prev_op)))
+        tip_receipt_path.chmod(0o600)
+        pointer = generations / "selected.cbor"
+        pointer.write_bytes(encode_cbor_value({
+            "version": 1,
+            "generation": g1023,
+            "operation": "depth-1023",
+            "prior_generation": prev_gen,
+        }))
+        pointer.chmod(0o600)
+
+        # Depth 1023 passes --check-storage and preview; publishing hop 1024 succeeds and stays readable.
+        self.assertTrue(json.loads(self.run_cli(prep.APP, "--check-storage", env=self.selected()).stdout)["ok"])
+        preview_1023 = json.loads(self.run_cli(prep.CTL, "checkpoint", "preview", *point, env=self.selected()).stdout)
+        self.assertEqual(preview_1023["prior_generation"], g1023)
+        cmd_1024 = [prep.CTL, "checkpoint", "activate", *point, g1023, "depth-1024",
+                    "--own-library", "--bridge-successor", adopted]
+        reply_1024 = json.loads(self.run_cli(*cmd_1024, env=self.selected()).stdout)
+        g1024 = reply_1024["installed"]["installation"]
+        self.assertFalse(reply_1024["replayed"])
+        self.assertNotEqual(g1024, g1023)
+        self.assertTrue(json.loads(self.run_cli(prep.APP, "--check-storage", env=self.selected()).stdout)["ok"])
+        self.run_cli(prep.CTL, "genre-alias", "set", "legacy-depth-1024", "canonical-1024", env=self.selected())
+        self.assertTrue(json.loads(self.run_cli(*cmd_1024, env=self.selected()).stdout)["replayed"])
+
+        # Attempting hop 1025 is refused by both preview and activate before switching selected.cbor.
+        pointer_1024 = pointer.read_bytes()
+        prev_1025 = self.run_cli(prep.CTL, "checkpoint", "preview", *point, env=self.selected(), expected=3)
+        self.assertIn("maximum depth", prev_1025.stderr)
+        act_1025 = self.run_cli(prep.CTL, "checkpoint", "activate", *point, g1024, "depth-1025",
+                                "--own-library", "--bridge-successor", adopted, env=self.selected(), expected=3)
+        self.assertIn("maximum depth", act_1025.stderr)
+        self.assertEqual(pointer.read_bytes(), pointer_1024)
+        self.assertFalse((generations / ".muzaiten-restore.owner").exists())
+        self.assertFalse((generations / ".selected.cbor.tmp").exists())
+        self.assertTrue(json.loads(self.run_cli(prep.APP, "--check-storage", env=self.selected()).stdout)["ok"])
+
     @contextmanager
     def fixture(self):
         self.setUp()

@@ -262,8 +262,9 @@ bool columnTextEquals(sqlite3_stmt *stmt, int col, std::string_view expected)
     return std::string_view(raw, static_cast<std::size_t>(len)) == expected;
 }
 
-bool verifyFreshRestoreRootStores(const fs::path &coreFile, const fs::path &historyFile,
-    const FreshRestoreSelectionReceipt &restored)
+bool verifyInstalledPairIdentity(const fs::path &coreFile, const fs::path &historyFile,
+    std::string_view expectedGeneration, std::string_view expectedListener,
+    std::string_view expectedCoreOrigin, std::string_view expectedHistoryOrigin)
 {
     constexpr std::uint32_t coreApplicationId = 0x4d5a434f;
     constexpr std::uint32_t historyApplicationId = 0x4d5a4849;
@@ -278,9 +279,9 @@ bool verifyFreshRestoreRootStores(const fs::path &coreFile, const fs::path &hist
                 -1, &row.stmt, nullptr) != SQLITE_OK
             || sqlite3_step(row.stmt) != SQLITE_ROW)
             return false;
-        if (!columnTextEquals(row.stmt, 0, restored.installedGeneration.text())
-            || !columnTextEquals(row.stmt, 1, restored.localListener)
-            || !columnTextEquals(row.stmt, 2, restored.coreOrigin))
+        if (!columnTextEquals(row.stmt, 0, expectedGeneration)
+            || !columnTextEquals(row.stmt, 1, expectedListener)
+            || !columnTextEquals(row.stmt, 2, expectedCoreOrigin))
             return false;
     }
 
@@ -294,13 +295,20 @@ bool verifyFreshRestoreRootStores(const fs::path &coreFile, const fs::path &hist
                 -1, &row.stmt, nullptr) != SQLITE_OK
             || sqlite3_step(row.stmt) != SQLITE_ROW)
             return false;
-        if (!columnTextEquals(row.stmt, 0, restored.installedGeneration.text())
-            || !columnTextEquals(row.stmt, 1, restored.localListener)
-            || !columnTextEquals(row.stmt, 2, restored.historyOrigin)
-            || !columnTextEquals(row.stmt, 3, restored.coreOrigin))
+        if (!columnTextEquals(row.stmt, 0, expectedGeneration)
+            || !columnTextEquals(row.stmt, 1, expectedListener)
+            || !columnTextEquals(row.stmt, 2, expectedHistoryOrigin)
+            || !columnTextEquals(row.stmt, 3, expectedCoreOrigin))
             return false;
     }
     return true;
+}
+
+bool verifyFreshRestoreRootStores(const fs::path &coreFile, const fs::path &historyFile,
+    const FreshRestoreSelectionReceipt &restored)
+{
+    return verifyInstalledPairIdentity(coreFile, historyFile, restored.installedGeneration.text(),
+        restored.localListener, restored.coreOrigin, restored.historyOrigin);
 }
 }
 
@@ -361,6 +369,42 @@ CoreResult<CorePath> CorePath::checked(const AppPaths::Profile &profile, const G
     } catch (const StorePaths::Refusal &error) {
         return std::unexpected(CoreError{CoreErrorCode::UnsafePath, error.what()});
     }
+}
+
+CoreResult<CorePath> CorePath::checkedStaging(const AppPaths::Profile &profile, const GenerationId &generation,
+    std::string_view stageDirectory)
+{
+    const auto valid = GenerationId::parse(generation.text());
+    if (!valid)
+        return std::unexpected(valid.error());
+    const std::string expectedStage = ".muzaiten-stage-" + valid->text();
+    if (stageDirectory != expectedStage)
+        return std::unexpected(CoreError{CoreErrorCode::UnsafePath, "Invalid activation staging directory name"});
+    try {
+        const auto [root, data] = checkedProfileData(profile);
+        const auto directory = data / "generations" / expectedStage;
+        checkedDirectory(displayPath(directory), data);
+        checkPrivateDirectories(root, directory);
+        const auto file = directory / "core.sqlite";
+        StorePaths::checkDatabase(displayPath(file), data, true);
+        return CorePath(profile, generation, file, true);
+    } catch (const StorePaths::Refusal &error) {
+        return std::unexpected(CoreError{CoreErrorCode::UnsafePath, error.what()});
+    }
+}
+
+CoreResult<void> CorePath::recheck() const
+{
+    if (staging) {
+        const auto verified = checkedStaging(profile, generation, file.parent_path().filename().string());
+        if (!verified) return std::unexpected(verified.error());
+        if (verified->file != file)
+            return std::unexpected(CoreError{CoreErrorCode::UnsafePath, "Staging Core path changed"});
+        return {};
+    }
+    const auto verified = checked(profile, generation, displayPath(file));
+    if (!verified) return std::unexpected(verified.error());
+    return {};
 }
 
 CoreResult<fs::path> HistoryPath::selectedFile(const AppPaths::Profile &profile)
@@ -523,6 +567,17 @@ CoreResult<ActivationSelectionReceipt> HistoryPath::readActivationSelectionRecei
         if (!priorGen || !installedGen || installedGen->text() != validGen->text()
             || priorGen->text() == installedGen->text())
             return std::unexpected(CoreError{CoreErrorCode::Rejected, "Invalid generation lineage in activation receipt"});
+        const std::string sourceCoreOrigin = std::get<std::string>((*source)[1].data);
+        const std::string sourceHistoryOrigin = std::get<std::string>((*source)[2].data);
+        const std::string installedCoreOrigin = std::get<std::string>((*installed)[1].data);
+        const std::string installedHistoryOrigin = std::get<std::string>((*installed)[2].data);
+        if (!isCanonicalTypeId(sourceCoreOrigin, "origin") || !isCanonicalTypeId(sourceHistoryOrigin, "origin")
+            || sourceCoreOrigin == sourceHistoryOrigin
+            || !isCanonicalTypeId(installedCoreOrigin, "origin") || !isCanonicalTypeId(installedHistoryOrigin, "origin")
+            || installedCoreOrigin == installedHistoryOrigin
+            || installedCoreOrigin == sourceCoreOrigin || installedCoreOrigin == sourceHistoryOrigin
+            || installedHistoryOrigin == sourceCoreOrigin || installedHistoryOrigin == sourceHistoryOrigin)
+            return std::unexpected(CoreError{CoreErrorCode::Rejected, "Invalid origin lineage in activation receipt"});
         if (legacyAdoption && !GenerationId::parse(*legacyAdoption))
             return std::unexpected(CoreError{CoreErrorCode::Rejected, "Invalid legacy adoption anchor in activation receipt"});
 
@@ -548,7 +603,8 @@ CoreResult<ActivationSelectionReceipt> HistoryPath::readActivationSelectionRecei
 
         return ActivationSelectionReceipt{*version, *installedGen, *operation, *priorGen,
             priorOperation ? *priorOperation : std::string{},
-            legacyAdoption ? *legacyAdoption : std::string{}};
+            legacyAdoption ? *legacyAdoption : std::string{},
+            *localListener, installedCoreOrigin, installedHistoryOrigin};
     } catch (const musicdata::CodecError &error) {
         return std::unexpected(CoreError{CoreErrorCode::Rejected, error.what()});
     }
@@ -683,6 +739,22 @@ CoreResult<FreshRestoreSelectionReceipt> HistoryPath::readFreshRestoreReceipt(
     }
 }
 
+CoreResult<void> HistoryPath::verifyActivationSelectionStores(
+    const AppPaths::Profile &profile, const ActivationSelectionReceipt &activation)
+{
+    const auto path = HistoryPath::checked(profile, activation.installedGeneration);
+    if (!path)
+        return std::unexpected(path.error());
+    if (!path->storesExist())
+        return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+            "Selected store generation stores do not exist"});
+    if (!verifyInstalledPairIdentity(path->core.file, path->file, activation.installedGeneration.text(),
+            activation.localListener, activation.installedCoreOrigin, activation.installedHistoryOrigin))
+        return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+            "Selected store generation does not match its activation receipt"});
+    return {};
+}
+
 CoreResult<void> HistoryPath::validateNonLegacySelection(
     const AppPaths::Profile &profile, const SelectedGenerationRecord &selected)
 {
@@ -724,45 +796,44 @@ CoreResult<void> HistoryPath::validateNonLegacySelection(
         || !activation->legacyAdoption.empty())
         return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
             "Selected store generation does not match its activation receipt"});
-    const auto selectedPath = HistoryPath::checked(profile, selected.generation);
-    if (!selectedPath)
-        return std::unexpected(selectedPath.error());
-    if (!selectedPath->storesExist())
-        return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
-            "Selected store generation stores do not exist"});
+    if (const auto validStores = verifyActivationSelectionStores(profile, *activation); !validStores)
+        return std::unexpected(validStores.error());
 
     std::set<std::string> visited{selected.generation.text()};
     std::set<std::string> operations{selected.operation};
     GenerationId cursor = activation->priorGeneration;
     bool requirePriorOperation = activation->version >= 2;
     std::string expectedPriorOperation = activation->priorOperation;
-    bool reachedRoot = false;
-    for (int depth = 0; depth < 1024; ++depth) {
+    int hops = 1;
+    for (;;) {
         if (!visited.insert(cursor.text()).second)
             return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
                 "Activation receipt lineage contains a cycle"});
         const auto ancestor = readActivationSelectionReceipt(profile, cursor);
         if (!ancestor) {
-            if (ancestor.error().code == CoreErrorCode::Unopened) {
-                reachedRoot = true;
+            if (ancestor.error().code == CoreErrorCode::Unopened)
                 break;
-            }
             return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
                 "Selected store generation lineage has an invalid ancestor receipt"});
         }
+        if (++hops > kMaxActivationLineageDepth)
+            return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+                "Activation receipt lineage exceeds the maximum depth"});
         if (!ancestor->legacyAdoption.empty()
             || (requirePriorOperation
                 && (expectedPriorOperation.empty() || expectedPriorOperation != ancestor->operation))
             || !operations.insert(ancestor->operation).second)
             return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
                 "Selected store generation lineage is inconsistent"});
+        const auto ancestorPath = HistoryPath::checked(profile, cursor);
+        if (ancestorPath && ancestorPath->storesExist()) {
+            if (const auto validAncestor = verifyActivationSelectionStores(profile, *ancestor); !validAncestor)
+                return std::unexpected(validAncestor.error());
+        }
         cursor = ancestor->priorGeneration;
         requirePriorOperation = ancestor->version >= 2;
         expectedPriorOperation = ancestor->priorOperation;
     }
-    if (!reachedRoot)
-        return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
-            "Activation receipt lineage does not terminate at a root generation"});
     if (!expectedPriorOperation.empty() && operations.contains(expectedPriorOperation))
         return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
             "Selected store generation lineage is inconsistent"});
@@ -953,6 +1024,39 @@ CoreResult<HistoryPath> HistoryPath::checked(const AppPaths::Profile &profile, c
     } catch (const StorePaths::Refusal &error) {
         return std::unexpected(CoreError{CoreErrorCode::UnsafePath, error.what()});
     }
+}
+
+CoreResult<HistoryPath> HistoryPath::forStagingDirectory(const AppPaths::Profile &profile,
+    const GenerationId &generation, std::string_view stageDirectory)
+{
+    auto core = CorePath::checkedStaging(profile, generation, stageDirectory);
+    if (!core) return std::unexpected(core.error());
+    const auto file = core->file.parent_path() / "history.sqlite";
+    try {
+        StorePaths::checkDatabase(displayPath(file), StorePaths::absolute(profile.data), true);
+        for (const auto &database : {core->file, file}) {
+            for (const auto *suffix : {"", "-wal", "-shm", "-journal", ".lock"})
+                StorePaths::privateFile(database.native() + suffix);
+        }
+        return HistoryPath(std::move(*core), file);
+    } catch (const StorePaths::Refusal &error) {
+        return std::unexpected(CoreError{CoreErrorCode::UnsafePath, error.what()});
+    }
+}
+
+CoreResult<void> HistoryPath::recheck() const
+{
+    if (core.isStaging()) {
+        const auto verified = forStagingDirectory(core.profile, core.generation,
+            core.file.parent_path().filename().string());
+        if (!verified) return std::unexpected(verified.error());
+        if (verified->file != file)
+            return std::unexpected(CoreError{CoreErrorCode::UnsafePath, "Staging History path changed"});
+        return {};
+    }
+    const auto verified = checked(core.profile, core.generation, displayPath(file));
+    if (!verified) return std::unexpected(verified.error());
+    return {};
 }
 
 bool HistoryPath::storesExist() const

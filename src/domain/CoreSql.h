@@ -45,7 +45,8 @@ template<class T>
 T checkedResult(CoreResult<T> result)
 {
     if (!result) throw Failure{std::move(result.error())};
-    return std::move(*result);
+    if constexpr (!std::is_void_v<T>)
+        return std::move(*result);
 }
 
 struct DiskHeader {
