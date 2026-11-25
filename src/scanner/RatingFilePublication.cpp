@@ -244,6 +244,13 @@ std::expected<RatingFilePublication, QString> RatingFilePublication::prepare(con
         return std::unexpected(QStringLiteral("The file parent is unavailable, linked or on another device"));
     pending.parentDevice = parent->st_dev;
     pending.parentInode = parent->st_ino;
+    if (!stage.rootPath().empty()) {
+        auto mounts = observeNestedMounts(stage.rootPath(), pending.sourcePath,
+            pending.parentDevice, pending.parentInode);
+        if (!mounts)
+            return std::unexpected(QStringLiteral("The file scan root or parent changed during preparation"));
+        pending.nestedMounts = std::move(*mounts);
+    }
     const bool matching = stage.prepared().status == PreparedRatingMirror::Status::AlreadyMatching;
     const Descriptor source(openat(target.parent, target.name.c_str(),
         (matching ? O_RDONLY : O_RDWR) | sourceFlags));

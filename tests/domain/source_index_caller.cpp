@@ -201,6 +201,11 @@ std::atomic_uint64_t bindingVmSteps{0}, bindingStatements{0};
 std::binary_semaphore resumeReceipt{0};
 std::atomic_bool dropCaptureAck{false}, denyBindingCommit{false}, dropBindingAck{false};
 std::atomic_bool crashRatingBeforeCommit{false}, dropRatingAck{false}, measureRatingSql{false};
+std::mutex placementHookMutex;
+std::function<void()> onPlacementRootSelect;
+std::function<void()> onPlacementRowWrite;
+int placementRootSelectSkip = 0;
+int placementRowWriteSkip = 0;
 
 std::atomic_uint64_t bindingRuns = 0;
 thread_local bool measuringRuntime = false, projectedForFault = false, captureInTransaction = false, bindingInTransaction = false;
@@ -301,8 +306,30 @@ int instrument(sqlite3 *db, char **, const sqlite3_api_routines *)
             ratingInTransaction = true;
             if (denyCoreCommit) projectedForFault = true;
         }
-        if (sql.starts_with("INSERT INTO ops_file_placement") || sql.starts_with("UPDATE ops_file_placement"))
+        if (sql.starts_with("SELECT r.absolute_path FROM ops_file_root r JOIN core_meta")
+            && sqlite3_db_readonly(sqlite3_db_handle(static_cast<sqlite3_stmt *>(statement)), "main") == 0) {
+            std::function<void()> hook;
+            {
+                std::lock_guard lock(placementHookMutex);
+                if (onPlacementRootSelect) {
+                    if (placementRootSelectSkip > 0) --placementRootSelectSkip;
+                    else hook = std::exchange(onPlacementRootSelect, {});
+                }
+            }
+            if (hook) hook();
+        }
+        if (sql.starts_with("INSERT INTO ops_file_placement") || sql.starts_with("UPDATE ops_file_placement")) {
             ++placementWrites;
+            std::function<void()> hook;
+            {
+                std::lock_guard lock(placementHookMutex);
+                if (onPlacementRowWrite) {
+                    if (placementRowWriteSkip > 0) --placementRowWriteSkip;
+                    else hook = std::exchange(onPlacementRowWrite, {});
+                }
+            }
+            if (hook) hook();
+        }
         if (sql.starts_with("INSERT INTO ops_file_capture") || sql.starts_with("UPDATE ops_file_capture")) {
             ++capturesWritten;
             captureInTransaction = true;
@@ -7829,6 +7856,428 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                         "Retained-root stale placement retry did not record available walk for original root inode");
                 }
                 QDir(keepRoot).removeRecursively();
+
+                // Case C: Root replacement between UpdateFilePlacements submission and Core owner
+                // execution must roll back sightings, losses, mid-transaction swaps, and retries.
+                const auto clearPlacementHooks = qScopeGuard([&] {
+                    std::lock_guard lock(placementHookMutex);
+                    onPlacementRootSelect = {};
+                    onPlacementRowWrite = {};
+                    placementRootSelectSkip = 0;
+                    placementRowWriteSkip = 0;
+                });
+
+                // Subcase C1: Restore root B right before Core owner executes the second
+                // UpdateFilePlacements batch (missing-file loss for track.flac).
+                {
+                    const auto lossRoot = area + u"/queued-loss-root"_s;
+                    const auto lossAwayB = area + u"/queued-loss-away-b"_s;
+                    const auto lossAwayA = area + u"/queued-loss-away-a"_s;
+                    const auto cleanLoss = qScopeGuard([&] {
+                        QDir(lossRoot).removeRecursively();
+                        QDir(lossAwayB).removeRecursively();
+                        QDir(lossAwayA).removeRecursively();
+                    });
+                    require(QDir().mkpath(lossRoot), "Could not create queued-loss root B");
+                    const auto trackB = makeRated(lossRoot, u"track.flac"_s, "Queued Loss Original", "1");
+                    {
+                        ScanRuntime runtime(profile, generation);
+                        runtime.scan(lossRoot);
+                        runtime.stop();
+                    }
+                    const auto preRow = coreSql(profile, generation,
+                        "SELECT p.version, p.present FROM ops_file_placement p "
+                        "JOIN ops_file_root r ON r.root=p.root WHERE r.absolute_path=?1 AND p.relative_path='track.flac'",
+                        {lossRoot.toStdString()});
+                    require(preRow.size() == 1 && preRow[0][0] == std::string("2") && preRow[0][1] == std::string("1"),
+                        "Expected queued-loss track.flac at version 2, present 1 before forced scan");
+                    const auto trackBDigest = digest(trackB);
+
+                    require(QDir().rename(lossRoot, lossAwayB) && QDir().mkpath(lossRoot),
+                        "Could not swap root B aside for directory A");
+                    makeRated(lossRoot, u"other.flac"_s, "Queued Loss Directory A", "2");
+
+                    auto writer = open(path, d::DomainOpen::ExistingPair);
+                    bool swapped = false;
+                    {
+                        std::lock_guard lock(placementHookMutex);
+                        // Skip batch 1's entry select and beforeCommit select so we fire on batch 2 entry (loss batch).
+                        placementRootSelectSkip = 2;
+                        onPlacementRootSelect = [&] {
+                            require(QDir().rename(lossRoot, lossAwayA) && QDir().rename(lossAwayB, lossRoot),
+                                "Could not restore root B before loss batch execution");
+                            swapped = true;
+                        };
+                    }
+                    const auto scanErr = runDirectCoreScan(*writer, lossRoot, true);
+                    require(swapped && scanErr == u"Source directory changed during enumeration"_s,
+                        "Queued loss batch did not abort when root B was restored before owner execution: "
+                            + scanErr.toStdString());
+
+                    const auto postRow = coreSql(profile, generation,
+                        "SELECT p.version, p.present FROM ops_file_placement p "
+                        "JOIN ops_file_root r ON r.root=p.root WHERE r.absolute_path=?1 AND p.relative_path='track.flac'",
+                        {lossRoot.toStdString()});
+                    require(postRow.size() == 1 && postRow[0][0] == std::string("2") && postRow[0][1] == std::string("1"),
+                        "Queued loss batch committed disappearance after root B was restored");
+                    const auto lossCount = coreSql(profile, generation,
+                        "SELECT count(*) FROM ops_binding_loss l JOIN ops_file_placement p ON p.file_rid=l.file_rid "
+                        "JOIN ops_file_root r ON r.root=p.root WHERE r.absolute_path=?1",
+                        {lossRoot.toStdString()})[0][0];
+                    require(lossCount == std::string("0"),
+                        "Queued loss batch recorded ops_binding_loss after root B was restored");
+                    const auto walkRow = coreSql(profile, generation,
+                        "SELECT sr.succeeded, EXISTS(SELECT 1 FROM ops_binding_root br WHERE br.root=r.root) "
+                        "FROM ops_file_root r JOIN ops_file_scan_result sr ON sr.root=r.root "
+                        "WHERE r.absolute_path=?1", {lossRoot.toStdString()});
+                    require(walkRow.size() == 1 && walkRow[0][0] == std::string("0") && walkRow[0][1] == std::string("0"),
+                        "Queued loss swap scan recorded succeeded=1 or retained ops_binding_root");
+                    require(digest(trackB) == trackBDigest, "Queued loss swap disturbed original track.flac");
+                }
+
+                // Subcase C2: Restore root B right before Core owner executes the first
+                // UpdateFilePlacements batch (sighting of other.flac).
+                {
+                    const auto sightRoot = area + u"/queued-sighting-root"_s;
+                    const auto sightAwayB = area + u"/queued-sighting-away-b"_s;
+                    const auto sightAwayA = area + u"/queued-sighting-away-a"_s;
+                    const auto cleanSight = qScopeGuard([&] {
+                        QDir(sightRoot).removeRecursively();
+                        QDir(sightAwayB).removeRecursively();
+                        QDir(sightAwayA).removeRecursively();
+                    });
+                    require(QDir().mkpath(sightRoot), "Could not create queued-sighting root B");
+                    const auto trackB = makeRated(sightRoot, u"track.flac"_s, "Queued Sighting Original", "1");
+                    {
+                        ScanRuntime runtime(profile, generation);
+                        runtime.scan(sightRoot);
+                        runtime.stop();
+                    }
+                    const auto trackBDigest = digest(trackB);
+                    require(QDir().rename(sightRoot, sightAwayB) && QDir().mkpath(sightRoot),
+                        "Could not swap sighting root B aside for directory A");
+                    makeRated(sightRoot, u"other.flac"_s, "Queued Sighting Directory A", "2");
+
+                    auto writer = open(path, d::DomainOpen::ExistingPair);
+                    bool swapped = false;
+                    {
+                        std::lock_guard lock(placementHookMutex);
+                        placementRootSelectSkip = 0;
+                        onPlacementRootSelect = [&] {
+                            require(QDir().rename(sightRoot, sightAwayA) && QDir().rename(sightAwayB, sightRoot),
+                                "Could not restore root B before sighting batch execution");
+                            swapped = true;
+                        };
+                    }
+                    const auto scanErr = runDirectCoreScan(*writer, sightRoot, true);
+                    require(swapped && scanErr == u"Source directory changed during enumeration"_s,
+                        "Queued sighting batch did not abort when root B was restored before owner execution: "
+                            + scanErr.toStdString());
+
+                    const auto phantomCount = coreSql(profile, generation,
+                        "SELECT count(*) FROM ops_file_placement p JOIN ops_file_root r ON r.root=p.root "
+                        "WHERE r.absolute_path=?1 AND p.relative_path='other.flac'",
+                        {sightRoot.toStdString()})[0][0];
+                    require(phantomCount == std::string("0"),
+                        "Queued sighting batch admitted phantom other.flac after root B was restored");
+                    const auto trackRow = coreSql(profile, generation,
+                        "SELECT p.version, p.present FROM ops_file_placement p JOIN ops_file_root r ON r.root=p.root "
+                        "WHERE r.absolute_path=?1 AND p.relative_path='track.flac'",
+                        {sightRoot.toStdString()});
+                    require(trackRow.size() == 1 && trackRow[0][0] == std::string("2") && trackRow[0][1] == std::string("1"),
+                        "Queued sighting abort altered intact track.flac placement");
+                    require(digest(trackB) == trackBDigest, "Queued sighting abort disturbed track.flac");
+                }
+
+                // Subcase C3: Restore root B mid-transaction after UPDATE ops_file_placement and
+                // before beforeCommit so the durable boundary rolls back the placement loss.
+                {
+                    const auto midRoot = area + u"/queued-midtx-root"_s;
+                    const auto midAwayB = area + u"/queued-midtx-away-b"_s;
+                    const auto midAwayA = area + u"/queued-midtx-away-a"_s;
+                    const auto cleanMid = qScopeGuard([&] {
+                        QDir(midRoot).removeRecursively();
+                        QDir(midAwayB).removeRecursively();
+                        QDir(midAwayA).removeRecursively();
+                    });
+                    require(QDir().mkpath(midRoot), "Could not create mid-transaction root B");
+                    const auto trackB = makeRated(midRoot, u"track.flac"_s, "MidTx Original", "1");
+                    {
+                        ScanRuntime runtime(profile, generation);
+                        runtime.scan(midRoot);
+                        runtime.stop();
+                    }
+                    require(QDir().rename(midRoot, midAwayB) && QDir().mkpath(midRoot),
+                        "Could not swap mid-tx root B aside for directory A");
+                    makeRated(midRoot, u"other.flac"_s, "MidTx Directory A", "2");
+
+                    auto writer = open(path, d::DomainOpen::ExistingPair);
+                    bool swapped = false;
+                    {
+                        std::lock_guard lock(placementHookMutex);
+                        // Skip batch 1's INSERT of other.flac so the hook fires on batch 2's UPDATE of track.flac.
+                        placementRowWriteSkip = 1;
+                        onPlacementRowWrite = [&] {
+                            require(QDir().rename(midRoot, midAwayA) && QDir().rename(midAwayB, midRoot),
+                                "Could not restore root B mid-transaction before commit");
+                            swapped = true;
+                        };
+                    }
+                    const auto scanErr = runDirectCoreScan(*writer, midRoot, true);
+                    require(swapped && scanErr == u"Source directory changed during enumeration"_s,
+                        "Mid-transaction root swap did not roll back at beforeCommit: " + scanErr.toStdString());
+                    const auto postRow = coreSql(profile, generation,
+                        "SELECT p.version, p.present FROM ops_file_placement p JOIN ops_file_root r ON r.root=p.root "
+                        "WHERE r.absolute_path=?1 AND p.relative_path='track.flac'",
+                        {midRoot.toStdString()});
+                    require(postRow.size() == 1 && postRow[0][0] == std::string("2") && postRow[0][1] == std::string("1"),
+                        "Mid-transaction root swap committed placement loss instead of rolling back");
+                    const auto lossCount = coreSql(profile, generation,
+                        "SELECT count(*) FROM ops_binding_loss l JOIN ops_file_placement p ON p.file_rid=l.file_rid "
+                        "JOIN ops_file_root r ON r.root=p.root WHERE r.absolute_path=?1",
+                        {midRoot.toStdString()})[0][0];
+                    require(lossCount == std::string("0"),
+                        "Mid-transaction root swap leaked ops_binding_loss after rollback");
+                }
+
+                // Subcase C4: Swap root between a StaleRevision retry submission and Core owner
+                // execution; the retry must be rejected and rolled back cleanly.
+                {
+                    const auto retrySwapRoot = area + u"/queued-retry-swap-root"_s;
+                    const auto retrySwapAway = area + u"/queued-retry-swap-away"_s;
+                    const auto cleanRetrySwap = qScopeGuard([&] {
+                        QDir(retrySwapRoot).removeRecursively();
+                        QDir(retrySwapAway).removeRecursively();
+                    });
+                    require(QDir().mkpath(retrySwapRoot), "Could not create queued-retry-swap root");
+                    const auto retryTrack = makeRated(retrySwapRoot, u"track.flac"_s, "Queued Retry Swap", "1");
+                    {
+                        ScanRuntime runtime(profile, generation);
+                        runtime.scan(retrySwapRoot);
+                        runtime.stop();
+                    }
+                    QByteArray publishedDigest;
+                    {
+                        auto writer = open(path, d::DomainOpen::ExistingPair);
+                        std::string retryAttempt;
+                        std::shared_ptr<const d::RatingPublicationRead> retryRead;
+                        std::unique_ptr<scanner::RatingFilePublication> retryPub;
+                        const auto retryIntent = stageRacePublished(*writer, retrySwapRoot, retryTrack,
+                            retryAttempt, retryRead, retryPub);
+                        publishedDigest = digest(retryTrack);
+
+                        bool swappedBeforeRetry = false;
+                        {
+                            std::lock_guard lock(placementHookMutex);
+                            // Initial batch runs 1 select and fails on version mismatch before beforeCommit;
+                            // fire on the 2nd select (entry of the StaleRevision retry submission).
+                            placementRootSelectSkip = 1;
+                            onPlacementRootSelect = [&] {
+                                require(QDir().rename(retrySwapRoot, retrySwapAway) && QDir().mkdir(retrySwapRoot),
+                                    "Could not replace root before StaleRevision retry execution");
+                                swappedBeforeRetry = true;
+                            };
+                        }
+                        const auto retryErr = runDirectCoreScan(*writer, retrySwapRoot, true, {}, [&] {
+                            const auto settled = take(await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
+                                take(writer->settleRatingPublication(&*writer, retryIntent, retryAttempt,
+                                    d::RatingIntentState::Published, true, retryRead, std::move(reply), true));
+                            }));
+                            require(settled.disposition == d::RatingIntentState::Published,
+                                "Could not settle concurrent 87 publication before queued retry swap");
+                            require(retryPub->retireOriginal(), "Could not retire queued-retry-swap original");
+                            take(await<d::CoreResult<void>>([&](auto reply) {
+                                take(writer->finishRatingRetirement(&*writer, retryIntent, retryAttempt, std::move(reply)));
+                            }));
+                        });
+                        require(swappedBeforeRetry && retryErr == u"Source directory changed during enumeration"_s,
+                            "Queued StaleRevision retry did not reject root replacement at Core owner: "
+                                + retryErr.toStdString());
+                        const auto placementRow = coreSql(profile, generation,
+                            "SELECT p.version, p.present FROM ops_file_placement p "
+                            "JOIN ops_file_root r ON r.root=p.root WHERE r.absolute_path=?1 AND p.relative_path='track.flac'",
+                            {retrySwapRoot.toStdString()});
+                        require(placementRow.size() == 1 && placementRow[0][0] == std::string("4")
+                            && placementRow[0][1] == std::string("1"),
+                            "Queued StaleRevision retry modified placement after root replacement");
+                        const auto walkRow = coreSql(profile, generation,
+                            "SELECT sr.succeeded, EXISTS(SELECT 1 FROM ops_binding_root br WHERE br.root=r.root) "
+                            "FROM ops_file_root r JOIN ops_file_scan_result sr ON sr.root=r.root "
+                            "WHERE r.absolute_path=?1", {retrySwapRoot.toStdString()});
+                        require(walkRow.size() == 1 && walkRow[0][0] == std::string("0")
+                            && walkRow[0][1] == std::string("0"),
+                            "Queued StaleRevision retry recorded succeeded=1 or retained ops_binding_root");
+                    }
+                    require(QDir(retrySwapRoot).removeRecursively() && QDir().rename(retrySwapAway, retrySwapRoot),
+                        "Could not restore queued-retry-swap original root");
+                    require(digest(retryTrack) == publishedDigest,
+                        "Restored queued-retry-swap root lost intact published file");
+                }
+            }
+
+            // An unscanned substitute root containing only a 0-byte or corrupt non-audio file with
+            // an audio suffix must never confirm reachability or finalize ExternalConflict, while
+            // restoring the original root settles both 85 and 87 cleanly.
+            {
+                const auto stubRoot = area + u"/unreadable-audio-stub-root"_s;
+                const auto stubAway = area + u"/unreadable-audio-stub-away"_s;
+                const auto stubAlbum = stubRoot + u"/album"_s;
+                const auto cleanStub = qScopeGuard([&] {
+                    QDir(stubRoot).removeRecursively();
+                    QDir(stubAway).removeRecursively();
+                });
+                require(QDir().mkpath(stubAlbum), "Could not create unreadable-audio-stub root");
+                const auto stubMatch = makeRated(stubAlbum, u"rated-match.flac"_s, "Stub Audio Match", "1");
+                const auto stubPub = makeRated(stubAlbum, u"rated-pub.flac"_s, "Stub Audio Pub", "2");
+                {
+                    ScanRuntime runtime(profile, generation);
+                    runtime.scan(stubRoot);
+                    runtime.stop();
+                }
+                const auto stubMatchDigest = digest(stubMatch);
+                std::int64_t stubMatchIntent = 0, stubPubIntent = 0;
+                std::string stubMatchAttempt, stubPubAttempt, stubPubBackupRel;
+                QByteArray stubPubDigest, stubPubBackupDigest;
+                {
+                    auto writer = open(path, d::DomainOpen::ExistingPair);
+                    const auto mOut = take(submit<d::CoreCommandOutcome>(*writer,
+                        ratingCommand(corePath, stubMatch, id("edit"), 85)));
+                    stubMatchIntent = mOut.ratingTargets.front().id;
+                    stubMatchAttempt = id("edit");
+                    take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{stubMatchAttempt,
+                        d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, stubMatchIntent, {}}, {}}));
+                    auto mStage = scanner::prepareCoreRatingMirror(corePath, stubMatchIntent, stubMatchAttempt, stageRoot);
+                    require(mStage.has_value(), "Could not prepare unreadable-audio-stub 85 mirror");
+                    auto mPub = scanner::RatingFilePublication::prepare(*mStage);
+                    require(mPub.has_value() && !mPub->hasStage(), "Expected no-op manifest for unreadable-audio-stub 85");
+                    take(await<d::CoreResult<void>>([&](auto reply) {
+                        take(writer->recordRatingJournal(&*writer, mStage->claim(), mPub->manifest(), std::move(reply)));
+                    }));
+
+                    const auto pOut = take(submit<d::CoreCommandOutcome>(*writer,
+                        ratingCommand(corePath, stubPub, id("edit"), 87)));
+                    stubPubIntent = pOut.ratingTargets.front().id;
+                    stubPubAttempt = id("edit");
+                    take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{stubPubAttempt,
+                        d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, stubPubIntent, {}}, {}}));
+                    auto pStage = scanner::prepareCoreRatingMirror(corePath, stubPubIntent, stubPubAttempt, stageRoot);
+                    require(pStage.has_value(), "Could not prepare unreadable-audio-stub 87 mirror");
+                    auto pPub = scanner::RatingFilePublication::prepare(*pStage);
+                    require(pPub.has_value() && pPub->hasStage(), "Expected staged manifest for unreadable-audio-stub 87");
+                    const auto backupPath = pPub->originalBackupPath();
+                    take(await<d::CoreResult<void>>([&](auto reply) {
+                        take(writer->recordRatingJournal(&*writer, pStage->claim(), pPub->manifest(), std::move(reply)));
+                    }));
+                    require(pPub->publish() == scanner::RatingFilePublication::State::Published,
+                        "Could not publish unreadable-audio-stub 87 fixture");
+                    stubPubBackupRel = QDir(stubRoot).relativeFilePath(QFile::decodeName(backupPath.c_str())).toStdString();
+                    stubPubDigest = digest(stubPub);
+                    stubPubBackupDigest = digest(QFile::decodeName(backupPath.c_str()));
+
+                    // Move original library aside and expose a new root with a 0-byte .flac file.
+                    require(QDir().rename(stubRoot, stubAway) && QDir().mkpath(stubAlbum),
+                        "Could not expose unscanned substitute root with new inodes");
+                    {
+                        QFile zeroFlac(stubAlbum + u"/unreadable-audio.flac"_s);
+                        require(zeroFlac.open(QIODevice::WriteOnly | QIODevice::Truncate),
+                            "Could not create 0-byte unreadable-audio.flac stub");
+                    }
+
+                    const auto directZeroM = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
+                        take(writer->settleRatingPublication(&*writer, stubMatchIntent, stubMatchAttempt,
+                            d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), false));
+                    });
+                    const auto directZeroP = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
+                        take(writer->settleRatingPublication(&*writer, stubPubIntent, stubPubAttempt,
+                            d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), true));
+                    });
+                    require(!directZeroM && directZeroM.error().code == d::CoreErrorCode::StaleRevision
+                        && !directZeroP && directZeroP.error().code == d::CoreErrorCode::StaleRevision,
+                        "Zero-byte .flac in unscanned substitute root allowed direct ExternalConflict");
+                }
+                const auto stubAwayBackup = QDir(stubAway).filePath(QString::fromStdString(stubPubBackupRel));
+                {
+                    ScanRuntime runtime(profile, generation);
+                    runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+                    waitRatingIdle(runtime);
+                    const auto mRow = queryIntent(stubMatchIntent);
+                    const auto pRow = queryIntent(stubPubIntent);
+                    require(mRow.size() == 1 && mRow[0][0] == std::string("0") && mRow[0][1] == std::string("0")
+                        && pRow.size() == 1 && pRow[0][0] == std::string("0") && pRow[0][1] == std::string("0"),
+                        "Zero-byte .flac in unscanned substitute root settled ExternalConflict during recovery");
+                    require(QFileInfo::exists(stubAwayBackup) && digest(stubAwayBackup) == stubPubBackupDigest,
+                        "Deferred 0-byte .flac recovery disturbed side/original");
+                    runtime.stop();
+                }
+
+                // Replace the 0-byte stub with corrupt non-audio bytes and a truncated header stub.
+                require(QFile::remove(stubAlbum + u"/unreadable-audio.flac"_s),
+                    "Could not remove 0-byte .flac stub");
+                {
+                    QFile corruptFlac(stubAlbum + u"/corrupt-audio.flac"_s);
+                    require(corruptFlac.open(QIODevice::WriteOnly | QIODevice::Truncate)
+                        && corruptFlac.write("not valid flac audio payload at all") > 0,
+                        "Could not write corrupt non-audio .flac stub");
+                    QFile truncFlac(stubAlbum + u"/truncated-header.flac"_s);
+                    require(truncFlac.open(QIODevice::WriteOnly | QIODevice::Truncate)
+                        && truncFlac.write("fLaC", 4) == 4,
+                        "Could not write truncated header .flac stub");
+                }
+                {
+                    auto writer = open(path, d::DomainOpen::ExistingPair);
+                    const auto directCorruptM = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
+                        take(writer->settleRatingPublication(&*writer, stubMatchIntent, stubMatchAttempt,
+                            d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), false));
+                    });
+                    const auto directCorruptP = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
+                        take(writer->settleRatingPublication(&*writer, stubPubIntent, stubPubAttempt,
+                            d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), true));
+                    });
+                    require(!directCorruptM && directCorruptM.error().code == d::CoreErrorCode::StaleRevision
+                        && !directCorruptP && directCorruptP.error().code == d::CoreErrorCode::StaleRevision,
+                        "Corrupt non-audio .flac in unscanned substitute root allowed direct ExternalConflict");
+                }
+                {
+                    ScanRuntime runtime(profile, generation);
+                    runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+                    waitRatingIdle(runtime);
+                    const auto mRow = queryIntent(stubMatchIntent);
+                    const auto pRow = queryIntent(stubPubIntent);
+                    require(mRow.size() == 1 && mRow[0][0] == std::string("0") && mRow[0][1] == std::string("0")
+                        && pRow.size() == 1 && pRow[0][0] == std::string("0") && pRow[0][1] == std::string("0"),
+                        "Corrupt non-audio .flac in unscanned substitute root settled ExternalConflict during recovery");
+                    require(QFileInfo::exists(stubAwayBackup) && digest(stubAwayBackup) == stubPubBackupDigest,
+                        "Deferred corrupt .flac recovery disturbed side/original");
+                    runtime.stop();
+                }
+
+                // Restore original directory, rescan, and restart: both 85 and 87 settle cleanly.
+                require(QDir(stubRoot).removeRecursively() && QDir().rename(stubAway, stubRoot),
+                    "Could not restore original unreadable-audio-stub root");
+                {
+                    ScanRuntime runtime(profile, generation);
+                    runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+                    runtime.scan(stubRoot);
+                    require(QTest::qWaitFor([&] {
+                        const auto mRow = queryIntent(stubMatchIntent);
+                        const auto pRow = queryIntent(stubPubIntent);
+                        return mRow.size() == 1 && mRow[0][0] == std::string("11") && mRow[0][1] == std::string("1")
+                            && pRow.size() == 1 && pRow[0][0] == std::string("12") && pRow[0][1] == std::string("1");
+                    }, 10000), "Restored root after unreadable-audio stub deferral did not settle Matching and Published");
+                    waitRatingIdle(runtime);
+                    require(QDir(stubAlbum).entryList({u".muzaiten-rating-edit_*"_s}, QDir::Dirs | QDir::Hidden).isEmpty(),
+                        "Restored root after unreadable-audio stub deferral did not retire side/original");
+                    require(digest(stubMatch) == stubMatchDigest && digest(stubPub) == stubPubDigest,
+                        "Restored root after unreadable-audio stub deferral altered file digests");
+                    {
+                        TagLib::FileRef refM(QFile::encodeName(stubMatch).constData(), false);
+                        TagLib::FileRef refP(QFile::encodeName(stubPub).constData(), false);
+                        require(!refM.isNull() && refM.file()->properties().value("RATING") == TagLib::StringList("85")
+                            && !refP.isNull() && refP.file()->properties().value("RATING") == TagLib::StringList("87"),
+                            "Restored root after unreadable-audio stub deferral did not preserve RATING 85 and 87");
+                    }
+                    runtime.stop();
+                }
             }
         }
 
@@ -9525,24 +9974,40 @@ int nestedMountRegression(const char *scratchPath)
 
     const QString stageRoot = rootArea + u"/stage"_s;
     const QString library = rootArea + u"/library"_s;
+    const QString sameFsMount = library + u"/album-samefs"_s;
+    const QString sameFsBacking = rootArea + u"/backing-samefs"_s;
     const QString albumMount = library + u"/album"_s;
     const QString backing = rootArea + u"/backing"_s;
-    require(QDir().mkpath(albumMount) && QDir().mkpath(backing)
+    const QString plainAlbum = library + u"/plain-album"_s;
+    const QString plainSub = plainAlbum + u"/sub"_s;
+    require(QDir().mkpath(sameFsMount) && QDir().mkpath(sameFsBacking)
+        && QDir().mkpath(albumMount) && QDir().mkpath(backing)
+        && QDir().mkpath(plainSub)
         && mkdir(QFile::encodeName(stageRoot).constData(), 0700) == 0,
         "Could not create nested-mount regression directories");
 
-    {
-        QFile readme(albumMount + u"/README.txt"_s);
+    for (const QString &mountDir : {sameFsMount, albumMount}) {
+        QFile readme(mountDir + u"/README.txt"_s);
         require(readme.open(QIODevice::WriteOnly) && readme.write("underlying unmounted album stub") > 0,
             "Could not create underlying album/README.txt");
     }
 
+    struct stat underlyingSameFsStat {};
+    require(lstat(QFile::encodeName(sameFsMount).constData(), &underlyingSameFsStat) == 0,
+        "Could not stat underlying same-fs mountpoint directory");
+
+    bool sameFsMounted = false;
     bool backingMounted = false;
     bool albumMounted = false;
     const auto cleanupMounts = qScopeGuard([&] {
+        if (sameFsMounted) umount2(QFile::encodeName(sameFsMount).constData(), 0);
         if (albumMounted) umount2(QFile::encodeName(albumMount).constData(), 0);
         if (backingMounted) umount2(QFile::encodeName(backing).constData(), 0);
     });
+    require(mount(QFile::encodeName(sameFsBacking).constData(), QFile::encodeName(sameFsMount).constData(),
+        nullptr, MS_BIND, nullptr) == 0,
+        "Could not bind-mount same-filesystem backing directory onto library/album-samefs");
+    sameFsMounted = true;
     require(mount("tmpfs", QFile::encodeName(backing).constData(), "tmpfs", 0, nullptr) == 0,
         "Could not mount private tmpfs backing volume for nested-mount regression");
     backingMounted = true;
@@ -9551,11 +10016,16 @@ int nestedMountRegression(const char *scratchPath)
         "Could not bind-mount backing volume onto library/album");
     albumMounted = true;
 
-    struct stat libStat {}, albumStat {};
+    struct stat libStat {}, sameFsStat {}, sameFsBackingStat {}, albumStat {};
     require(lstat(QFile::encodeName(library).constData(), &libStat) == 0
+        && lstat(QFile::encodeName(sameFsMount).constData(), &sameFsStat) == 0
+        && lstat(QFile::encodeName(sameFsBacking).constData(), &sameFsBackingStat) == 0
         && lstat(QFile::encodeName(albumMount).constData(), &albumStat) == 0
+        && libStat.st_dev == sameFsStat.st_dev
+        && sameFsStat.st_ino == sameFsBackingStat.st_ino
+        && sameFsStat.st_ino != underlyingSameFsStat.st_ino
         && libStat.st_dev != albumStat.st_dev,
-        "Nested album mount did not land on a distinct device from library root");
+        "Nested mounts did not establish both same-filesystem and distinct-filesystem bind boundaries");
 
     const auto makeNestedRated = [&](const QString &dirPath, const QString &fileName, const char *title, const char *pos) {
         const auto filePath = media(QDir(dirPath), fileName);
@@ -9571,14 +10041,28 @@ int nestedMountRegression(const char *scratchPath)
     };
 
     // Include an audio sibling directly under library on the host device to verify it cannot
-    // override unmounting of the nested album filesystem.
+    // override unmounting of either nested album volume.
     makeNestedRated(library, u"host-sibling.flac"_s, "Host Sibling", "9");
+
+    // Control 1: same-filesystem bind mount fixtures.
+    const auto sameFsMatch = makeNestedRated(sameFsMount, u"match.flac"_s, "SameFs Mount Match", "1");
+    const auto sameFsPub = makeNestedRated(sameFsMount, u"pub.flac"_s, "SameFs Mount Pub", "2");
+    const auto sameFsDelFile = makeNestedRated(sameFsMount, u"del-file.flac"_s, "SameFs Mount Del File", "3");
+    const QString sameFsSub = sameFsMount + u"/sub"_s;
+    require(QDir().mkpath(sameFsSub), "Could not create same-fs nested mount sub-album directory");
+    const auto sameFsDelDirTrack = makeNestedRated(sameFsSub, u"del-dir.flac"_s, "SameFs Mount Del Dir", "4");
+
+    // Control 2: distinct-filesystem (tmpfs) bind mount fixtures.
     const auto nestedMatch = makeNestedRated(albumMount, u"match.flac"_s, "Nested Mount Match", "1");
     const auto nestedPub = makeNestedRated(albumMount, u"pub.flac"_s, "Nested Mount Pub", "2");
     const auto delFile = makeNestedRated(albumMount, u"del-file.flac"_s, "Nested Mount Del File", "3");
     const QString nestedSub = albumMount + u"/sub"_s;
     require(QDir().mkpath(nestedSub), "Could not create nested mount sub-album directory");
     const auto delDirTrack = makeNestedRated(nestedSub, u"del-dir.flac"_s, "Nested Mount Del Dir", "4");
+
+    // Control 4: ordinary directories with no bind mount.
+    const auto plainDelFile = makeNestedRated(plainAlbum, u"plain-del.flac"_s, "Plain Del File", "5");
+    const auto plainDelDirTrack = makeNestedRated(plainSub, u"plain-sub.flac"_s, "Plain Del Dir", "6");
 
     {
         ScanRuntime runtime(profile, generation);
@@ -9610,6 +10094,111 @@ int nestedMountRegression(const char *scratchPath)
         return intentId;
     };
 
+    // Exercise Control 1: same-filesystem bind mount unmount/rebind on both 85 and 87.
+    const auto sameFsMatchDigest = digest(sameFsMatch);
+    std::int64_t sameFsMatchIntent = 0, sameFsPubIntent = 0;
+    std::string sameFsMatchAttempt, sameFsPubAttempt, sameFsPubBackupRel;
+    QByteArray sameFsPubDigest, sameFsPubBackupDigest;
+    {
+        auto writer = open(path, d::DomainOpen::ExistingPair);
+        sameFsMatchIntent = stageNoOp(*writer, sameFsMatch, sameFsMatchAttempt);
+
+        const auto pOut = take(submit<d::CoreCommandOutcome>(*writer,
+            ratingCommand(corePath, sameFsPub, id("edit"), 87)));
+        sameFsPubIntent = pOut.ratingTargets.front().id;
+        sameFsPubAttempt = id("edit");
+        take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{sameFsPubAttempt,
+            d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, sameFsPubIntent, {}}, {}}));
+        auto pStage = muzaiten::scanner::prepareCoreRatingMirror(corePath, sameFsPubIntent, sameFsPubAttempt, stageRoot);
+        require(pStage.has_value(), "Could not prepare same-fs nested-mount 87 mirror");
+        auto pPub = muzaiten::scanner::RatingFilePublication::prepare(*pStage);
+        require(pPub.has_value() && pPub->hasStage(), "Expected staged manifest for same-fs nested-mount 87");
+        const auto pubBackup = pPub->originalBackupPath();
+        const auto restoredManifest = d::RatingPublicationProof::restore(pPub->manifest());
+        require(restoredManifest.has_value() && restoredManifest->nestedMounts.size() == 1
+            && restoredManifest->nestedMounts.front().relativePath == "album-samefs"
+            && restoredManifest->nestedMounts.front().device == static_cast<std::uint64_t>(sameFsBackingStat.st_dev)
+            && restoredManifest->nestedMounts.front().inode == static_cast<std::uint64_t>(sameFsBackingStat.st_ino),
+            "Same-fs nested-mount manifest did not persist exact nested mount boundary identity");
+        take(await<d::CoreResult<void>>([&](auto reply) {
+            take(writer->recordRatingJournal(&*writer, pStage->claim(), pPub->manifest(), std::move(reply)));
+        }));
+        require(pPub->publish() == muzaiten::scanner::RatingFilePublication::State::Published,
+            "Could not publish same-fs nested-mount 87 fixture");
+        sameFsPubBackupRel = QDir(sameFsMount).relativeFilePath(QFile::decodeName(pubBackup.c_str())).toStdString();
+        sameFsPubDigest = digest(sameFsPub);
+        sameFsPubBackupDigest = digest(QFile::decodeName(pubBackup.c_str()));
+
+        // Unmount only library/album-samefs: root keeps (dev, ino) AND exposed album keeps same st_dev.
+        require(umount2(QFile::encodeName(sameFsMount).constData(), 0) == 0,
+            "Could not unmount same-fs nested album volume");
+        sameFsMounted = false;
+        struct stat libAfter {}, exposedAfter {};
+        require(lstat(QFile::encodeName(library).constData(), &libAfter) == 0
+            && libAfter.st_dev == libStat.st_dev && libAfter.st_ino == libStat.st_ino
+            && lstat(QFile::encodeName(sameFsMount).constData(), &exposedAfter) == 0
+            && exposedAfter.st_dev == libStat.st_dev
+            && exposedAfter.st_ino == underlyingSameFsStat.st_ino,
+            "Unmounting same-fs bind mount did not expose underlying same-device directory");
+
+        const auto directM = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
+            take(writer->settleRatingPublication(&*writer, sameFsMatchIntent, sameFsMatchAttempt,
+                d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), false));
+        });
+        const auto directP = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
+            take(writer->settleRatingPublication(&*writer, sameFsPubIntent, sameFsPubAttempt,
+                d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), true));
+        });
+        require(!directM && directM.error().code == d::CoreErrorCode::StaleRevision
+            && !directP && directP.error().code == d::CoreErrorCode::StaleRevision,
+            "Direct settlement bypassed unmounted same-fs nested album bind mount");
+    }
+    {
+        ScanRuntime runtime(profile, generation);
+        runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+        waitRatingIdle(runtime);
+        const auto mRow = queryIntent(sameFsMatchIntent);
+        const auto pRow = queryIntent(sameFsPubIntent);
+        require(mRow.size() == 1 && mRow[0][0] == std::string("0") && mRow[0][1] == std::string("0")
+            && pRow.size() == 1 && pRow[0][0] == std::string("0") && pRow[0][1] == std::string("0"),
+            "Worker recovery finalized ExternalConflict after unmounting same-fs nested album bind mount");
+        const auto backingBackup = QDir(sameFsBacking).filePath(QString::fromStdString(sameFsPubBackupRel));
+        require(QFileInfo::exists(backingBackup) && digest(backingBackup) == sameFsPubBackupDigest,
+            "Deferred same-fs nested-mount recovery disturbed backing side/original");
+        runtime.stop();
+    }
+
+    // Rebind the exact same-fs backing directory and rescan: both journals must settle cleanly.
+    require(mount(QFile::encodeName(sameFsBacking).constData(), QFile::encodeName(sameFsMount).constData(),
+        nullptr, MS_BIND, nullptr) == 0,
+        "Could not rebind same-fs nested album volume");
+    sameFsMounted = true;
+    {
+        ScanRuntime runtime(profile, generation);
+        runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+        runtime.scan(library);
+        require(QTest::qWaitFor([&] {
+            const auto mRow = queryIntent(sameFsMatchIntent);
+            const auto pRow = queryIntent(sameFsPubIntent);
+            return mRow.size() == 1 && mRow[0][0] == std::string("11") && mRow[0][1] == std::string("1")
+                && pRow.size() == 1 && pRow[0][0] == std::string("12") && pRow[0][1] == std::string("1");
+        }, 10000), "Rebound same-fs nested album volume did not settle Matching and Published");
+        waitRatingIdle(runtime);
+        require(QDir(sameFsMount).entryList({u".muzaiten-rating-edit_*"_s}, QDir::Dirs | QDir::Hidden).isEmpty(),
+            "Rebound same-fs nested album Published journal did not retire side/original");
+        require(digest(sameFsMatch) == sameFsMatchDigest && digest(sameFsPub) == sameFsPubDigest,
+            "Rebound same-fs nested album recovery altered file digests");
+        {
+            TagLib::FileRef refM(QFile::encodeName(sameFsMatch).constData(), false);
+            TagLib::FileRef refP(QFile::encodeName(sameFsPub).constData(), false);
+            require(!refM.isNull() && refM.file()->properties().value("RATING") == TagLib::StringList("85")
+                && !refP.isNull() && refP.file()->properties().value("RATING") == TagLib::StringList("87"),
+                "Rebound same-fs nested album files did not preserve RATING 85 and 87");
+        }
+        runtime.stop();
+    }
+
+    // Exercise Control 2: distinct-filesystem (tmpfs) nested mount unmount/remount.
     const auto matchDigest = digest(nestedMatch);
     std::int64_t matchIntent = 0, pubIntent = 0;
     std::string matchAttempt, pubAttempt, pubBackupRel;
@@ -9707,26 +10296,38 @@ int nestedMountRegression(const char *scratchPath)
         runtime.stop();
     }
 
-    // Ordinary file deletion and subdirectory deletion inside the still-mounted nested volume
-    // must remain eligible for ExternalConflict (15, 1).
+    // Controls 3 and 4: ordinary file and subdirectory deletion inside still-mounted bind mounts
+    // (both same-filesystem and distinct-filesystem) AND with no bind mount must finalize ExternalConflict (15, 1).
+    std::int64_t sameFsDelFileIntent = 0, sameFsDelDirIntent = 0;
     std::int64_t delFileIntent = 0, delDirIntent = 0;
+    std::int64_t plainDelFileIntent = 0, plainDelDirIntent = 0;
     {
         auto writer = open(path, d::DomainOpen::ExistingPair);
-        std::string delFileAttempt, delDirAttempt;
-        delFileIntent = stageNoOp(*writer, delFile, delFileAttempt);
-        delDirIntent = stageNoOp(*writer, delDirTrack, delDirAttempt);
-        require(QFile::remove(delFile) && QDir(nestedSub).removeRecursively(),
-            "Could not delete control file and subdirectory on still-mounted nested volume");
+        std::string a1, a2, a3, a4, a5, a6;
+        sameFsDelFileIntent = stageNoOp(*writer, sameFsDelFile, a1);
+        sameFsDelDirIntent = stageNoOp(*writer, sameFsDelDirTrack, a2);
+        delFileIntent = stageNoOp(*writer, delFile, a3);
+        delDirIntent = stageNoOp(*writer, delDirTrack, a4);
+        plainDelFileIntent = stageNoOp(*writer, plainDelFile, a5);
+        plainDelDirIntent = stageNoOp(*writer, plainDelDirTrack, a6);
+        require(QFile::remove(sameFsDelFile) && QDir(sameFsSub).removeRecursively()
+            && QFile::remove(delFile) && QDir(nestedSub).removeRecursively()
+            && QFile::remove(plainDelFile) && QDir(plainSub).removeRecursively(),
+            "Could not delete control files and subdirectories on mounted volumes and plain root");
     }
     {
         ScanRuntime runtime(profile, generation);
         runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
         require(QTest::qWaitFor([&] {
-            const auto fRow = queryIntent(delFileIntent);
-            const auto dRow = queryIntent(delDirIntent);
-            return fRow.size() == 1 && fRow[0][0] == std::string("15") && fRow[0][1] == std::string("1")
-                && dRow.size() == 1 && dRow[0][0] == std::string("15") && dRow[0][1] == std::string("1");
-        }, 10000), "Ordinary file or subdirectory deletion on still-mounted nested volume did not settle ExternalConflict");
+            for (const auto intentId : {sameFsDelFileIntent, sameFsDelDirIntent,
+                                        delFileIntent, delDirIntent,
+                                        plainDelFileIntent, plainDelDirIntent}) {
+                const auto row = queryIntent(intentId);
+                if (row.size() != 1 || row[0][0] != std::string("15") || row[0][1] != std::string("1"))
+                    return false;
+            }
+            return true;
+        }, 10000), "Ordinary file or subdirectory deletion on still-mounted or plain volume did not settle ExternalConflict");
         waitRatingIdle(runtime);
         runtime.stop();
     }

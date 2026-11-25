@@ -1556,6 +1556,17 @@ bool binding::FileContentProof::verifyLocation(std::string_view rootPath, std::s
     return verifyProofLocation(rootPath, relativePath, m_root, m_witness);
 }
 
+std::optional<binding::RootIdentity> binding::FileContentProof::observeRoot(std::string_view rootPath)
+{
+    if (rootPath.empty() || rootPath.front() != '/')
+        return {};
+    auto root = openProofRoot(rootPath);
+    struct stat rootStat {};
+    if (!root || fstat(root.get(), &rootStat) != 0 || !S_ISDIR(rootStat.st_mode))
+        return {};
+    return binding::RootIdentity{rootStat.st_dev, rootStat.st_ino};
+}
+
 std::optional<binding::RootIdentity> binding::FileContentProof::observeRoot(std::string_view rootPath,
     std::string_view relativePath, const ScanReadWitness &witness)
 {

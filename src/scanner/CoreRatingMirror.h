@@ -14,17 +14,19 @@ public:
     const domain::RatingMirrorClaim &claim() const { return authorization; }
     const VerifiedRatingFile &before() const { return original; }
     const PreparedRatingMirror &prepared() const { return staged; }
+    const std::string &rootPath() const { return scanRoot; }
 
 private:
     CoreRatingStage(domain::RatingMirrorClaim claim, VerifiedRatingFile before, PreparedRatingMirror prepared,
-        std::unique_ptr<QTemporaryDir> directory)
+        std::unique_ptr<QTemporaryDir> directory, std::string root)
         : authorization(std::move(claim)), original(std::move(before)), staged(std::move(prepared)),
-          stagingDirectory(std::move(directory)) {}
+          stagingDirectory(std::move(directory)), scanRoot(std::move(root)) {}
 
     domain::RatingMirrorClaim authorization;
     VerifiedRatingFile original;
     PreparedRatingMirror staged;
     std::unique_ptr<QTemporaryDir> stagingDirectory;
+    std::string scanRoot;
 
     friend std::expected<CoreRatingStage, CoreRatingStageError> prepareCoreRatingMirror(
         const domain::CorePath &, std::int64_t, std::string_view, const QString &);

@@ -12,11 +12,6 @@ namespace muzaiten::domain::binding {
 
 inline constexpr std::size_t maxLocalBindingChanges = 64;
 
-struct RootIdentity {
-    std::uint64_t device, inode;
-    bool operator==(const RootIdentity &) const = default;
-};
-
 // A complete DirectoryWalker pass whose batches drained through ScanDelivery.
 // The writer must acknowledge only committed batches for the selected token.
 class PlacementWalk {

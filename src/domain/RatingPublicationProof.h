@@ -4,22 +4,34 @@
 #include "core/ScanFile.h"
 
 #include <expected>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace muzaiten::domain {
 
 struct RatingPublicationProof {
+    struct NestedMount {
+        std::string relativePath;
+        std::uint64_t device = 0, inode = 0;
+        bool operator==(const NestedMount &) const = default;
+    };
+
     std::string sourcePath, sideName;
     ScanReadWitness before, output;
     QByteArray beforeHash, outputHash, attributes, preservedHeader, preservedTail;
     FileRatingFields previousFields, intendedFields;
     std::uint64_t parentDevice = 0, parentInode = 0, sideInode = 0;
     bool retired = false;
+    std::vector<NestedMount> nestedMounts = {};
 
     static bool validName(std::string_view name);
+    static std::optional<std::vector<NestedMount>> observeNestedMounts(
+        std::string_view rootPath, std::string_view sourcePath,
+        std::uint64_t expectedParentDevice = 0, std::uint64_t expectedParentInode = 0);
     QByteArray manifest() const;
     static std::expected<RatingPublicationProof, QString> restore(const QByteArray &manifest);
     std::string originalBackupPath() const;

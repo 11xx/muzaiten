@@ -6,6 +6,10 @@
 #include <QDataStream>
 #include <QIODevice>
 
+#include <taglib/audioproperties.h>
+#include <taglib/fileref.h>
+#include <taglib/tfilestream.h>
+
 #include <algorithm>
 #include <cerrno>
 #include <deque>
@@ -15,21 +19,52 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <utility>
 
 namespace muzaiten::domain {
 namespace {
+
+constexpr quint32 nestedMountExtensionMagic = 0x4d4e5431u;
+constexpr std::size_t maxNestedMounts = 32;
 
 class ScopedFd {
 public:
     explicit ScopedFd(int descriptor = -1) : fd(descriptor) {}
     ~ScopedFd() { if (fd >= 0) close(fd); }
+    ScopedFd(ScopedFd &&other) noexcept : fd(std::exchange(other.fd, -1)) {}
+    ScopedFd &operator=(ScopedFd &&other) noexcept
+    {
+        if (this != &other) {
+            if (fd >= 0) close(fd);
+            fd = std::exchange(other.fd, -1);
+        }
+        return *this;
+    }
     ScopedFd(const ScopedFd &) = delete;
+    ScopedFd &operator=(const ScopedFd &) = delete;
     explicit operator bool() const { return fd >= 0; }
     operator int() const { return fd; }
 
 private:
     int fd;
 };
+
+bool validRelativeMountPath(const QByteArray &rel)
+{
+    if (rel.isEmpty() || rel.startsWith('/') || rel.endsWith('/') || rel.contains('\0'))
+        return false;
+    std::string_view view(rel.constData(), static_cast<std::size_t>(rel.size()));
+    while (!view.empty()) {
+        const auto slash = view.find('/');
+        const auto part = view.substr(0, slash);
+        if (part.empty() || part == "." || part == "..")
+            return false;
+        if (slash == std::string_view::npos)
+            break;
+        view.remove_prefix(slash + 1);
+    }
+    return true;
+}
 
 int openAnchoredFolder(const std::string &path)
 {
@@ -100,6 +135,13 @@ QByteArray RatingPublicationProof::manifest() const
     stream << beforeHash << outputHash << attributes << preservedHeader << preservedTail;
     writeFields(stream, previousFields);
     writeFields(stream, intendedFields);
+    if (!nestedMounts.empty()) {
+        stream << nestedMountExtensionMagic << quint32(nestedMounts.size());
+        for (const auto &mount : nestedMounts) {
+            stream << QByteArray::fromStdString(mount.relativePath)
+                << quint64(mount.device) << quint64(mount.inode);
+        }
+    }
     return encoded;
 }
 
@@ -118,12 +160,39 @@ std::expected<RatingPublicationProof, QString> RatingPublicationProof::restore(c
     stream >> pending.beforeHash >> pending.outputHash >> pending.attributes >> pending.preservedHeader >> pending.preservedTail;
     pending.previousFields = readFields(stream);
     pending.intendedFields = readFields(stream);
-    if ((version != 1 && version != 2) || stream.status() != QDataStream::Ok || !stream.atEnd()
+    if ((version != 1 && version != 2) || stream.status() != QDataStream::Ok
         || !path.startsWith('/') || path.contains('\0') || path.endsWith('/')
         || (!name.isEmpty() && !validName(name.toStdString())) || pending.beforeHash.size() != 32
         || pending.outputHash.size() != 32 || pending.attributes.size() != 32
         || pending.preservedHeader.size() != 32 || pending.preservedTail.size() != 32)
         return std::unexpected(QStringLiteral("Invalid rating journal"));
+    if (!stream.atEnd()) {
+        quint32 magic = 0, count = 0;
+        stream >> magic >> count;
+        if (stream.status() != QDataStream::Ok || magic != nestedMountExtensionMagic
+            || count == 0 || count > maxNestedMounts)
+            return std::unexpected(QStringLiteral("Invalid rating journal"));
+        pending.nestedMounts.reserve(count);
+        for (quint32 i = 0; i < count; ++i) {
+            QByteArray rel;
+            quint64 mntDevice = 0, mntInode = 0;
+            stream >> rel >> mntDevice >> mntInode;
+            if (stream.status() != QDataStream::Ok || !validRelativeMountPath(rel)
+                || mntDevice == 0 || mntInode == 0)
+                return std::unexpected(QStringLiteral("Invalid rating journal"));
+            std::string relStr = rel.toStdString();
+            if (!pending.nestedMounts.empty()) {
+                const auto &prev = pending.nestedMounts.back().relativePath;
+                if (relStr.size() <= prev.size() + 1
+                    || !relStr.starts_with(prev)
+                    || relStr[prev.size()] != '/')
+                    return std::unexpected(QStringLiteral("Invalid rating journal"));
+            }
+            pending.nestedMounts.push_back({std::move(relStr), mntDevice, mntInode});
+        }
+        if (stream.status() != QDataStream::Ok || !stream.atEnd())
+            return std::unexpected(QStringLiteral("Invalid rating journal"));
+    }
     pending.retired = version == 2;
     pending.sourcePath = path.toStdString();
     pending.sideName = name.toStdString();
@@ -232,11 +301,91 @@ bool hasAnchoredTargetOrParent(int rootFd, std::string_view rootPath, std::strin
     return false;
 }
 
+struct DirMountInfo {
+    std::uint64_t device = 0;
+    std::uint64_t inode = 0;
+    std::uint64_t mountId = 0;
+    std::uint32_t mountIdMask = 0;
+};
+
+std::optional<DirMountInfo> statDirMount(int dirFd)
+{
+    struct stat st {};
+    if (fstat(dirFd, &st) != 0 || !S_ISDIR(st.st_mode))
+        return {};
+    DirMountInfo info;
+    info.device = static_cast<std::uint64_t>(st.st_dev);
+    info.inode = static_cast<std::uint64_t>(st.st_ino);
+
+    struct statx stx {};
+    unsigned int mask = STATX_BASIC_STATS;
+#ifdef STATX_MNT_ID_UNIQUE
+    mask |= STATX_MNT_ID_UNIQUE;
+#endif
+#ifdef STATX_MNT_ID
+    mask |= STATX_MNT_ID;
+#endif
+    int rc = statx(dirFd, "", AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW, mask, &stx);
+#ifdef STATX_MNT_ID_UNIQUE
+    if (rc != 0 && errno == EINVAL) {
+        unsigned int fallback = STATX_BASIC_STATS;
+#ifdef STATX_MNT_ID
+        fallback |= STATX_MNT_ID;
+#endif
+        rc = statx(dirFd, "", AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW, fallback, &stx);
+    }
+#endif
+    if (rc == 0) {
+#ifdef STATX_MNT_ID_UNIQUE
+        if (stx.stx_mask & STATX_MNT_ID_UNIQUE) {
+            info.mountId = static_cast<std::uint64_t>(stx.stx_mnt_id);
+            info.mountIdMask = STATX_MNT_ID_UNIQUE;
+        } else
+#endif
+#ifdef STATX_MNT_ID
+        if (stx.stx_mask & STATX_MNT_ID) {
+            info.mountId = static_cast<std::uint64_t>(stx.stx_mnt_id);
+            info.mountIdMask = STATX_MNT_ID;
+        }
+#endif
+    }
+    return info;
+}
+
+bool isReadableAudioFile(int dirFd, const char *name)
+{
+    const ScopedFd fd(openat(dirFd, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+    if (!fd) return false;
+    struct stat st {};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0)
+        return false;
+
+    class NamedStream final : public TagLib::FileStream {
+    public:
+        NamedStream(const QByteArray &descriptorPath, const QByteArray &fileName)
+            : TagLib::FileStream(descriptorPath.constData(), true), nativeName(fileName) {}
+        TagLib::FileName name() const override { return nativeName.constData(); }
+
+    private:
+        const QByteArray &nativeName;
+    };
+
+    const QByteArray descriptorPath = QByteArrayLiteral("/proc/self/fd/") + QByteArray::number(int(fd));
+    const QByteArray nativeName(name);
+    NamedStream stream(descriptorPath, nativeName);
+    if (!stream.isOpen()) return false;
+    TagLib::FileRef file(&stream, /*readAudioProperties=*/true);
+    if (file.isNull()) return false;
+    const TagLib::AudioProperties *audio = file.audioProperties();
+    return audio != nullptr && audio->sampleRate() > 0 && audio->channels() > 0;
+}
+
 bool rootContainsAudioFile(int rootFd)
 {
     constexpr std::size_t maxDirs = 1024;
     constexpr std::size_t maxEntries = 16384;
     constexpr std::size_t maxDepth = 16;
+    constexpr std::size_t maxAudioProbes = 64;
 
     struct PendingDir {
         std::string relPath;
@@ -246,6 +395,7 @@ bool rootContainsAudioFile(int rootFd)
     queue.push_back({{}, 0});
     std::size_t visitedDirs = 0;
     std::size_t visitedEntries = 0;
+    std::size_t probedAudio = 0;
 
     while (!queue.empty() && visitedDirs < maxDirs && visitedEntries < maxEntries) {
         const auto current = std::move(queue.front());
@@ -286,7 +436,12 @@ bool rootContainsAudioFile(int rootFd)
                 if (!isSupportedAudioFilename(name)) continue;
                 if (!hasStat && fstatat(dirFd, entry->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0)
                     continue;
-                if (S_ISREG(st.st_mode)) {
+                if (!S_ISREG(st.st_mode) || st.st_size <= 0)
+                    continue;
+                if (probedAudio >= maxAudioProbes)
+                    continue;
+                ++probedAudio;
+                if (isReadableAudioFile(dirFd, entry->d_name)) {
                     closedir(dir);
                     return true;
                 }
@@ -304,8 +459,25 @@ bool rootContainsAudioFile(int rootFd)
 }
 
 bool nestedParentVolumeReachable(int rootFd, std::uint64_t rootDevice,
-    std::string_view relParent, std::uint64_t expectedParentDevice)
+    std::string_view relParent, std::uint64_t expectedParentDevice,
+    std::span<const RatingPublicationProof::NestedMount> nestedMounts)
 {
+    for (const auto &boundary : nestedMounts) {
+        if (boundary.relativePath.empty() || boundary.device == 0 || boundary.inode == 0)
+            return false;
+        if (relParent != boundary.relativePath
+            && !(relParent.size() > boundary.relativePath.size()
+                 && relParent.starts_with(boundary.relativePath)
+                 && relParent[boundary.relativePath.size()] == '/'))
+            return false;
+        const ScopedFd mountFd(openRelative(rootFd, boundary.relativePath,
+            O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        struct stat mountStat {};
+        if (!mountFd || fstat(mountFd, &mountStat) != 0 || !S_ISDIR(mountStat.st_mode)
+            || static_cast<std::uint64_t>(mountStat.st_dev) != boundary.device
+            || static_cast<std::uint64_t>(mountStat.st_ino) != boundary.inode)
+            return false;
+    }
     if (expectedParentDevice == 0)
         return true;
     std::string_view prefix = relParent;
@@ -314,7 +486,7 @@ bool nestedParentVolumeReachable(int rootFd, std::uint64_t rootDevice,
         if (dirFd) {
             struct stat st {};
             if (fstat(dirFd, &st) == 0 && S_ISDIR(st.st_mode))
-                return st.st_dev == expectedParentDevice;
+                return static_cast<std::uint64_t>(st.st_dev) == expectedParentDevice;
             return false;
         }
         if (errno != ENOENT && errno != ENOTDIR)
@@ -327,6 +499,70 @@ bool nestedParentVolumeReachable(int rootFd, std::uint64_t rootDevice,
     return rootDevice == expectedParentDevice;
 }
 
+}
+
+std::optional<std::vector<RatingPublicationProof::NestedMount>> RatingPublicationProof::observeNestedMounts(
+    std::string_view rootPath, std::string_view sourcePath,
+    std::uint64_t expectedParentDevice, std::uint64_t expectedParentInode)
+{
+    if (rootPath.empty() || rootPath.front() != '/')
+        return {};
+    const std::string relPath = relativePathUnderRoot(rootPath, sourcePath);
+    if (relPath.empty())
+        return {};
+    const auto slash = relPath.rfind('/');
+    if (slash == std::string::npos || slash == 0)
+        return std::vector<NestedMount>{};
+    const std::string_view relParent(relPath.data(), slash);
+
+    ScopedFd currentFd(openAnchoredFolder(std::string(rootPath)));
+    if (!currentFd) return {};
+    const auto rootInfo = statDirMount(currentFd);
+    if (!rootInfo) return {};
+
+    auto prev = *rootInfo;
+    std::vector<NestedMount> boundaries;
+    std::string relPrefix;
+    std::string_view remaining = relParent;
+    while (!remaining.empty()) {
+        const auto nextSlash = remaining.find('/');
+        const auto part = remaining.substr(0, nextSlash);
+        if (part.empty() || part == "." || part == "..")
+            return {};
+        const std::string component(part);
+        ScopedFd childFd(openat(currentFd, component.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+        if (!childFd) return {};
+        const auto child = statDirMount(childFd);
+        if (!child) return {};
+
+        if (!relPrefix.empty()) relPrefix.push_back('/');
+        relPrefix.append(part);
+
+        const bool deviceChanged = child->device != prev.device;
+        const bool mountIdChanged = prev.mountIdMask != 0 && prev.mountIdMask == child->mountIdMask
+            && child->mountId != prev.mountId;
+        if (deviceChanged || mountIdChanged) {
+            if (boundaries.size() >= maxNestedMounts) return {};
+            boundaries.push_back({relPrefix, child->device, child->inode});
+        }
+        prev = *child;
+        currentFd = std::move(childFd);
+        if (nextSlash == std::string_view::npos) break;
+        remaining.remove_prefix(nextSlash + 1);
+    }
+
+    if (expectedParentDevice != 0 && expectedParentInode != 0
+        && (prev.device != expectedParentDevice || prev.inode != expectedParentInode))
+        return {};
+
+    const ScopedFd confirmRoot(openAnchoredFolder(std::string(rootPath)));
+    struct stat confirmStat {};
+    if (!confirmRoot || fstat(confirmRoot, &confirmStat) != 0 || !S_ISDIR(confirmStat.st_mode)
+        || static_cast<std::uint64_t>(confirmStat.st_dev) != rootInfo->device
+        || static_cast<std::uint64_t>(confirmStat.st_ino) != rootInfo->inode)
+        return {};
+
+    return boundaries;
 }
 
 bool RatingPublicationProof::scanRootReachable(std::string_view rootPath,
@@ -357,22 +593,26 @@ bool RatingPublicationProof::scanRootReachable(std::string_view rootPath,
         rootIdentityMatched = rootStat.st_dev == parentDevice && rootStat.st_ino == parentInode;
     }
 
+    const bool hasNestedBoundary = !relParent.empty()
+        && (!nestedMounts.empty() || (parentDevice != 0 && rootStat.st_dev != parentDevice));
+
     if (rootIdentityMatched) {
-        if (!relParent.empty() && parentDevice != 0)
-            return nestedParentVolumeReachable(rootFd, rootStat.st_dev, relParent, parentDevice);
+        if (!relParent.empty() && (parentDevice != 0 || !nestedMounts.empty()))
+            return nestedParentVolumeReachable(rootFd, rootStat.st_dev, relParent, parentDevice, nestedMounts);
         return true;
     }
 
     for (const auto &[dev, ino] : confirmedRoots) {
-        if (!dev.empty() && !ino.empty() && dev == currentDevice && ino == currentInode)
+        if (!dev.empty() && !ino.empty() && dev == currentDevice && ino == currentInode) {
+            if (!hasExpectedRoot && hasNestedBoundary)
+                return nestedParentVolumeReachable(rootFd, rootStat.st_dev, relParent, parentDevice, nestedMounts);
             return true;
+        }
     }
     if (hasAnchoredTargetOrParent(rootFd, rootPath, sourcePath, parentDevice, parentInode))
         return true;
-    if (!hasExpectedRoot && !relParent.empty() && parentDevice != 0
-        && rootStat.st_dev != parentDevice) {
-        return nestedParentVolumeReachable(rootFd, rootStat.st_dev, relParent, parentDevice);
-    }
+    if (!hasExpectedRoot && hasNestedBoundary)
+        return nestedParentVolumeReachable(rootFd, rootStat.st_dev, relParent, parentDevice, nestedMounts);
     return rootContainsAudioFile(rootFd);
 }
 

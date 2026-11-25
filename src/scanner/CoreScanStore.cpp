@@ -311,14 +311,16 @@ void CoreScanStore::commitPlacements(quint64 run, const std::shared_ptr<std::opt
         return;
     }
     const auto expectedRoot = walkedRoot ? walkedRoot->get() : std::nullopt;
-    if (expectedRoot) {
-        const auto check = verifyEnumeratedRoot(root, *expectedRoot);
-        if (check.status != RootCheckStatus::Matched) {
-            m_rootChanged = true;
-            m_rootChangeUnavailable = check.status == RootCheckStatus::Unavailable;
-            refuse(run, delivery, QStringLiteral("Source directory changed during enumeration"));
-            return;
-        }
+    if (!expectedRoot) {
+        refuse(run, delivery, QStringLiteral("Enumerated root identity is unavailable"));
+        return;
+    }
+    const auto check = verifyEnumeratedRoot(root, *expectedRoot);
+    if (check.status != RootCheckStatus::Matched) {
+        m_rootChanged = true;
+        m_rootChangeUnavailable = check.status == RootCheckStatus::Unavailable;
+        refuse(run, delivery, QStringLiteral("Source directory changed during enumeration"));
+        return;
     }
     QStringList missing, present;
     qsizetype seen = 0;
@@ -331,7 +333,7 @@ void CoreScanStore::commitPlacements(quint64 run, const std::shared_ptr<std::opt
             (change.signature ? present : missing).push_back(display);
     }
     ScanFileChanges sentChanges = remainingRetries > 0 ? changes : ScanFileChanges{};
-    send(run, {commandId(), UpdateFilePlacements{**token, std::move(changes)}, {}},
+    send(run, {commandId(), UpdateFilePlacements{**token, std::move(changes), expectedRoot}, {}},
         [this, run, token, walkedRoot, expectedRoot, root = std::move(root), delivery, seen,
          missing = std::move(missing), present = std::move(present),
          sentChanges = std::move(sentChanges), remainingRetries](auto outcome) mutable {
@@ -344,6 +346,14 @@ void CoreScanStore::commitPlacements(quint64 run, const std::shared_ptr<std::opt
             }
             if (m_stopped || delivery->state().closed) {
                 delivery->release();
+                return;
+            }
+            if (outcome.error().code == CoreErrorCode::StaleRevision
+                && outcome.error().detail == "Source directory changed during enumeration") {
+                m_rootChanged = true;
+                const auto rootCheck = verifyEnumeratedRoot(root, *expectedRoot);
+                m_rootChangeUnavailable = rootCheck.status == RootCheckStatus::Unavailable;
+                refuse(run, delivery, QStringLiteral("Source directory changed during enumeration"));
                 return;
             }
             if (outcome.error().code == CoreErrorCode::StaleRevision && remainingRetries > 0 && expectedRoot) {

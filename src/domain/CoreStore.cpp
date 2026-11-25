@@ -2928,8 +2928,11 @@ CoreResult<CoreCommandOutcome> CoreStore::execute(const CoreCommand &command,
     return storeResult([&] {
         if (!db || !db->writable) fail(CoreErrorCode::WrongOwner, "Core command requires the owner");
         const auto *capture = std::get_if<CompleteFileCapture>(&command.body);
+        const auto *placements = std::get_if<UpdateFilePlacements>(&command.body);
         std::function<void()> beforeCommit;
         if (capture) beforeCommit = [&] { verifyFileRead(db->sql, *capture, true); };
+        if (placements && placements->enumeratedRoot)
+            beforeCommit = [&] { verifyPlacementRoot(db->sql, *placements); };
         if (std::holds_alternative<ApplyFileBindings>(command.body))
             beforeCommit = [&] { verifyBindingSources(db->sql, command.id); };
         auto outcome = detail::executeCoreCommand(db->sql, command, cancelled, invalidated,
