@@ -1932,6 +1932,7 @@ public:
     }
     std::optional<PlaybackArtwork> checkedPlaybackArtwork()
     {
+        if (shuttingDown) return {};
         const auto *source = player ? player->currentServiceArtworkSource() : nullptr;
         if (!source || source->connectionId.isEmpty()) return {};
         auto *entry = find(source->extensionId);
@@ -2917,6 +2918,10 @@ void ExtensionHost::shutdown(std::chrono::milliseconds budget, std::function<voi
         return;
     }
     d->shuttingDown = true;
+    d->refreshPlaybackArtwork();
+    d->waitingPlaybackCover = {};
+    if (const auto pending = std::exchange(d->playbackCoverRequest, 0)) d->abandonArtwork(pending, u"canceled"_s);
+    d->abandonNavigationArtwork(this, u"canceled"_s);
     for (auto &[id, entry] : d->entries) d->clearLibraryCursors(entry);
     for (const auto &route : d->catalogueRoutes.keys()) d->failCatalogueRoute(route, 0, u"extension_unavailable"_s);
     d->secrets.stop();

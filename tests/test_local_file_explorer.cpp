@@ -4390,10 +4390,39 @@ void LocalFileExplorerTest::portableControls()
     const auto stores = StoreGeneration::select();
     const auto generation = domain::GenerationId::mint();
     QVERIFY(initializePair(stores.profile(), generation));
+    const auto stereoTaggedAudio = [](const QString &path, const char *title) {
+        if (!QDir().mkpath(QFileInfo(path).absolutePath())) return false;
+        {
+            QFile file(path);
+            if (!file.open(QIODevice::WriteOnly)) return false;
+            QDataStream stream(&file);
+            stream.setByteOrder(QDataStream::LittleEndian);
+            constexpr quint32 rate = 8000;
+            constexpr quint32 bytes = rate * 4;
+            stream.writeRawData("RIFF", 4);
+            stream << quint32{36 + bytes};
+            stream.writeRawData("WAVEfmt ", 8);
+            stream << quint32{16} << quint16{1} << quint16{2} << rate << quint32{rate * 4} << quint16{4} << quint16{16};
+            stream.writeRawData("data", 4);
+            stream << bytes;
+            stream.writeRawData(QByteArray(bytes, '\0').constData(), bytes);
+            if (stream.status() != QDataStream::Ok) return false;
+        }
+        TagLib::FileRef file(QFile::encodeName(path).constData(), false);
+        if (file.isNull()) return false;
+        TagLib::PropertyMap tags;
+        tags.insert("TITLE", TagLib::String(title));
+        tags.insert("ARTIST", TagLib::StringList{TagLib::String("Exact performer"), TagLib::String("Guest performer")});
+        tags.insert("ALBUMARTIST", TagLib::String("Exact album artist"));
+        tags.insert("ALBUM", TagLib::String("Colliding edition"));
+        tags.insert("TRACKNUMBER", TagLib::String("2/4"));
+        tags.insert("DISCNUMBER", TagLib::String("1/2"));
+        return file.file()->setProperties(tags).isEmpty() && file.file()->save();
+    };
     const auto a = media.filePath(u"first.wav"_s);
     const auto b = media.filePath(u"second.wav"_s);
-    QVERIFY(taggedAudio(a, nullptr, "Portable first"));
-    QVERIFY(taggedAudio(b, nullptr, "Portable second"));
+    QVERIFY(stereoTaggedAudio(a, "Portable first"));
+    QVERIFY(stereoTaggedAudio(b, "Portable second"));
     const auto c = media.filePath(u"third.wav"_s);
     const auto d = media.filePath(u"fourth.wav"_s);
     QVERIFY(taggedAudio(c, nullptr, "Radio candidate one"));
@@ -4428,13 +4457,33 @@ void LocalFileExplorerTest::portableControls()
         const QScopeGuard close([&] { sqlite3_close(analysis); });
         const auto schema = QByteArray("CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT);"
             "INSERT INTO meta VALUES('schema_version','5');"
-            "CREATE TABLE files(path TEXT PRIMARY KEY,content_group_id INTEGER,status TEXT);");
+            "CREATE TABLE files(path TEXT PRIMARY KEY,content_group_id INTEGER,status TEXT);"
+            "CREATE TABLE analysis_file_sources(path TEXT PRIMARY KEY,file_version TEXT NOT NULL,"
+            "content_key TEXT,scalar_version TEXT);");
         QCOMPARE(sqlite3_exec(analysis, schema.constData(), nullptr, nullptr, nullptr), SQLITE_OK);
         for (const auto &path : {a, b, media.filePath(u"missing.wav"_s)}) {
             auto *sql = sqlite3_mprintf("INSERT INTO files VALUES(%Q,7,'ok')", QFile::encodeName(path).constData());
             const auto result = sqlite3_exec(analysis, sql, nullptr, nullptr, nullptr);
             sqlite3_free(sql);
             QCOMPARE(result, SQLITE_OK);
+        }
+        sqlite3_stmt *proof = nullptr;
+        QCOMPARE(sqlite3_prepare_v2(analysis, "INSERT INTO analysis_file_sources VALUES(?1,?2,?3,NULL)",
+            -1, &proof, nullptr), SQLITE_OK);
+        const QScopeGuard finalizeProof([&] { sqlite3_finalize(proof); });
+        for (const auto &path : {a, b}) {
+            const auto encoded = QFile::encodeName(path);
+            const auto source = AnalysisSource::observe(path);
+            QVERIFY(source);
+            qint64 budget = AnalysisSource::maxFileBytes;
+            const auto version = AnalysisSource::version(*source).toUtf8();
+            const auto key = AnalysisSource::contentKey(path, *source, budget).toUtf8();
+            QVERIFY(!key.isEmpty());
+            sqlite3_bind_text(proof, 1, encoded.constData(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(proof, 2, version.constData(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(proof, 3, key.constData(), -1, SQLITE_TRANSIENT);
+            QCOMPARE(sqlite3_step(proof), SQLITE_DONE);
+            sqlite3_reset(proof);
         }
     }
 

@@ -91,6 +91,7 @@ void DesktopShell::start(const StoreGeneration &generation, const muzaiten::doma
 
 void DesktopShell::initializeFrontend()
 {
+    if (m_quitting) return;
     const auto &environment = m_client->environment();
     const LibraryReader::Paths paths{environment.libraryPath, environment.playlistPath,
                                       environment.historyPath, environment.featuresPath,
@@ -113,6 +114,7 @@ void DesktopShell::initializeFrontend()
         if (key == QStringLiteral("tray.alwaysVisible")) updateTray();
     });
     if (m_showWhenReady) showWindow();
+    if (m_quitting) return;
     emit ready();
 }
 void DesktopShell::showWindow()
@@ -122,19 +124,26 @@ void DesktopShell::showWindow()
     m_releaseTimer->stop();
     ++m_showGeneration;
     if (!m_window) {
-        QScopedValueRollback<bool> creating(m_creatingWindow, true);
-        const auto &environment = m_client->environment();
-        m_window = new MainWindow(m_client, m_reader, m_writer, environment.stateSettings.get(),
-                                  environment.librarySettings.get(), m_artwork);
-        m_window->setCloseHandler([this] { releaseWindow(); });
-        if (m_legacyAdoptionEnabled) {
-            m_window->setLegacyAdoptionHandler([this] {
-                emit legacyAdoptionRequested();
-                quit();
-            });
+        {
+            QScopedValueRollback<bool> creating(m_creatingWindow, true);
+            const auto &environment = m_client->environment();
+            m_window = new MainWindow(m_client, m_reader, m_writer, environment.stateSettings.get(),
+                                      environment.librarySettings.get(), m_artwork);
+            m_window->setCloseHandler([this] { releaseWindow(); });
+            if (m_legacyAdoptionEnabled) {
+                m_window->setLegacyAdoptionHandler([this] {
+                    emit legacyAdoptionRequested();
+                    quit();
+                });
+            }
+            if (!m_storageWarnings.isEmpty() && !m_client->snapshot().pendingDsdTakeover)
+                m_window->statusBar()->showMessage(m_storageWarnings.join(QStringLiteral("; ")), 15000);
         }
-        if (!m_storageWarnings.isEmpty() && !m_client->snapshot().pendingDsdTakeover)
-            m_window->statusBar()->showMessage(m_storageWarnings.join(QStringLiteral("; ")), 15000);
+        if (m_quitAfterCreate) {
+            m_quitAfterCreate = false;
+            quit();
+            return;
+        }
     }
     m_client->post([](AppCore &core) {
         core.setFrontendAvailable(true);
@@ -142,8 +151,10 @@ void DesktopShell::showWindow()
     });
     if (m_window->isMinimized()) m_window->setWindowState(m_window->windowState() & ~Qt::WindowMinimized);
     m_window->show();
+    if (m_quitting || !m_window) return;
     m_window->raise();
     m_window->activateWindow();
+    if (m_quitting || !m_window) return;
     if (!m_recoveryOffered && m_client->environment().localCatalogue && qApp->property("muzaiten.demoScreensDir").toString().isEmpty()) {
         m_recoveryOffered = true;
         RecoveryFolderDialog::offer(*m_client, m_window);
@@ -198,6 +209,10 @@ void DesktopShell::updateTray()
 }
 void DesktopShell::quit()
 {
+    if (m_creatingWindow) {
+        m_quitAfterCreate = true;
+        return;
+    }
     if (m_quitting) return;
     m_quitting = true;
     releaseWindow();

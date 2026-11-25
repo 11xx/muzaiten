@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import sqlite3
 import stat
@@ -741,6 +742,33 @@ class StartupStorageTest(unittest.TestCase):
             self.assertEqual({i["path"] for i in distinct_report["issues"]}, {str(home_config), str(runtime_config)})
             self.assertEqual(stat.S_IMODE(phys_home.stat().st_mode), 0o755)
             self.assertEqual(stat.S_IMODE(phys_runtime.stat().st_mode), 0o755)
+
+    def test_sigterm_graceful_shutdown_removes_lock_and_allows_immediate_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = self._clean_env(root)
+            env["MUZAITEN_STATE_ROOT"] = str(root)
+            state_dir = root / "state"
+            socket_path = self._ipc_socket_path(state_dir, env)
+            lock_path = state_dir / "muzaiten.lock"
+
+            for attempt in range(2):
+                with self.subTest(attempt=attempt):
+                    with subprocess.Popen(
+                        [str(APP), "--state-root", str(root)],
+                        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                    ) as app:
+                        try:
+                            self._wait_for_ipc_socket(app, socket_path)
+                            self.assertTrue(lock_path.exists())
+                            app.send_signal(signal.SIGTERM)
+                            _, stderr = app.communicate(timeout=10)
+                            self.assertEqual(app.returncode, 0, stderr)
+                        finally:
+                            if app.poll() is None:
+                                app.kill()
+                                app.communicate()
+                    self.assertFalse(lock_path.exists())
 
 
 if __name__ == "__main__":

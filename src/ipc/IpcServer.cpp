@@ -85,6 +85,7 @@ bool IpcServer::listen(QString path, QString lockPath)
 {
     if (lockPath.isEmpty()) lockPath = path + QStringLiteral(".lock");
     auto lock = std::make_unique<QLockFile>(lockPath);
+    lock->setStaleLockTime(0);
     if (!lock->tryLock(0)) {
         m_lastError = QStringLiteral("another muzaiten instance already owns %1").arg(lockPath);
         return false;

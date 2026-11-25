@@ -3,7 +3,10 @@
 #include <QFile>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLockFile>
 #include <QLocalSocket>
+#include <QProcess>
+#include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QTest>
 
@@ -53,6 +56,8 @@ private slots:
     void rejectsMalformedRequests();
     void handlesMultipleRequestsPerConnection();
     void secondServerCannotStealLiveSocket();
+    void recoversFreshDeadPidLockFile();
+    void refusesLockFileOwnedByLiveProcess();
     void rejectsOversizedCompleteRequest();
     void deferredReplyKeepsRequestOrder();
 
@@ -170,6 +175,80 @@ void IpcServerTest::secondServerCannotStealLiveSocket()
     const QJsonObject reply = roundTrip(R"({"command":"echo","args":{"still":true}})");
     QVERIFY(reply.value("ok").toBool());
     QCOMPARE(reply.value("echoed").toObject().value("still").toBool(), true);
+}
+
+void IpcServerTest::recoversFreshDeadPidLockFile()
+{
+    const QString path = m_dir.filePath(QStringLiteral("dead-pid.sock"));
+    const QString lockPath = path + QStringLiteral(".lock");
+    QByteArray templateLock;
+    {
+        QLockFile seed(lockPath);
+        QVERIFY(seed.tryLock(0));
+        QFile file(lockPath);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        templateLock = file.readAll();
+        seed.unlock();
+    }
+    const qsizetype firstNewline = templateLock.indexOf('\n');
+    QVERIFY(firstNewline > 0);
+
+    QProcess child;
+    child.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("echo $$")});
+    QVERIFY(child.waitForFinished(5000));
+    QCOMPARE(child.exitCode(), 0);
+    bool ok = false;
+    const qint64 deadPid = child.readAllStandardOutput().trimmed().toLongLong(&ok);
+    QVERIFY(ok && deadPid > 0);
+
+    QFile stale(lockPath);
+    QVERIFY(stale.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    const QByteArray payload = QByteArray::number(deadPid) + templateLock.mid(firstNewline);
+    QCOMPARE(stale.write(payload), payload.size());
+    stale.close();
+
+    IpcServer recovered;
+    QVERIFY2(recovered.listen(path), qPrintable(recovered.lastError()));
+}
+
+void IpcServerTest::refusesLockFileOwnedByLiveProcess()
+{
+    const QString path = m_dir.filePath(QStringLiteral("live-pid.sock"));
+    const QString lockPath = path + QStringLiteral(".lock");
+    QByteArray templateLock;
+    {
+        QLockFile seed(lockPath);
+        QVERIFY(seed.tryLock(0));
+        QFile file(lockPath);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        templateLock = file.readAll();
+        seed.unlock();
+    }
+    const QList<QByteArray> lines = templateLock.split('\n');
+    QVERIFY(lines.size() >= 3);
+
+    QProcess holder;
+    holder.start(QStringLiteral("/bin/sleep"), {QStringLiteral("30")});
+    QVERIFY(holder.waitForStarted(5000));
+    const QScopeGuard stopHolder([&] {
+        holder.kill();
+        holder.waitForFinished(5000);
+    });
+    const qint64 livePid = holder.processId();
+    QVERIFY(livePid > 0);
+
+    QList<QByteArray> liveLines = lines;
+    liveLines[0] = QByteArray::number(livePid);
+    liveLines[1] = QByteArrayLiteral("sleep");
+    QFile lockFile(lockPath);
+    QVERIFY(lockFile.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    const QByteArray payload = liveLines.join('\n');
+    QCOMPARE(lockFile.write(payload), payload.size());
+    lockFile.close();
+
+    IpcServer contender;
+    QVERIFY(!contender.listen(path));
+    QVERIFY(contender.lastError().contains(lockPath));
 }
 
 // Claim: a handler that defers its reply answers the request through the
