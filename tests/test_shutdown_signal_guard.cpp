@@ -33,6 +33,20 @@ ssize_t pausedWriteHook(int fd, const void *buf, size_t count)
     return result;
 }
 
+void sentinelSignalHandler(int)
+{
+}
+
+void verifyRestoredAction(int sig, const struct sigaction &expected, int expectedMaskedSig, int expectedUnmaskedSig)
+{
+    struct sigaction restored{};
+    QCOMPARE(::sigaction(sig, nullptr, &restored), 0);
+    QVERIFY(restored.sa_handler == expected.sa_handler);
+    QCOMPARE(restored.sa_flags, expected.sa_flags);
+    QCOMPARE(sigismember(&restored.sa_mask, expectedMaskedSig), 1);
+    QCOMPARE(sigismember(&restored.sa_mask, expectedUnmaskedSig), 0);
+}
+
 int runSecondSignalChild(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
@@ -53,14 +67,52 @@ int runSecondSignalChild(int argc, char **argv)
 class ShutdownSignalGuardTest final : public QObject {
     Q_OBJECT
 
+private:
+    enum class DelayedWriteOrder {
+        ReleaseBeforeSecondGuard,
+        ReleaseAfterSecondGuard,
+        ReleaseAfterSecondGuardSignal,
+    };
+
+    void runDelayedWriteScenario(DelayedWriteOrder order);
+
 private slots:
     void concurrentWriteDuringTeardownNeverHitsEbadf();
+    void delayedWriteAfterNextGuardInstallNeverWakesIt();
+    void delayedWriteAfterNextGuardSignalNeverFiresTwice();
     void firstSignalInvokesCallback();
+    void callbackMayDestroyGuard();
     void secondSignalRestoresDefaultAndTerminates();
 };
 
-void ShutdownSignalGuardTest::concurrentWriteDuringTeardownNeverHitsEbadf()
+void ShutdownSignalGuardTest::runDelayedWriteScenario(DelayedWriteOrder order)
 {
+    struct sigaction customTerm{};
+    customTerm.sa_handler = &sentinelSignalHandler;
+    sigemptyset(&customTerm.sa_mask);
+    sigaddset(&customTerm.sa_mask, SIGUSR1);
+    customTerm.sa_flags = SA_NODEFER;
+
+    struct sigaction customInt{};
+    customInt.sa_handler = &sentinelSignalHandler;
+    sigemptyset(&customInt.sa_mask);
+    sigaddset(&customInt.sa_mask, SIGUSR2);
+    customInt.sa_flags = SA_RESTART;
+
+    struct sigaction originalTerm{};
+    struct sigaction originalInt{};
+    QCOMPARE(::sigaction(SIGTERM, &customTerm, &originalTerm), 0);
+    QCOMPARE(::sigaction(SIGINT, &customInt, &originalInt), 0);
+    const auto restoreOriginalActions = qScopeGuard([&] {
+        ::sigaction(SIGTERM, &originalTerm, nullptr);
+        ::sigaction(SIGINT, &originalInt, nullptr);
+    });
+
+    struct sigaction installedTerm{};
+    struct sigaction installedInt{};
+    QCOMPARE(::sigaction(SIGTERM, nullptr, &installedTerm), 0);
+    QCOMPARE(::sigaction(SIGINT, nullptr, &installedInt), 0);
+
     sigset_t blockTerm{};
     sigemptyset(&blockTerm);
     sigaddset(&blockTerm, SIGTERM);
@@ -83,6 +135,8 @@ void ShutdownSignalGuardTest::concurrentWriteDuringTeardownNeverHitsEbadf()
 
     int guard1Calls = 0;
     auto guard = std::make_unique<ShutdownSignalGuard>(this, [&] { ++guard1Calls; });
+    int guard2Calls = 0;
+    std::unique_ptr<ShutdownSignalGuard> secondGuard;
 
     std::thread worker([&] {
         sigset_t unblockTerm{};
@@ -98,24 +152,81 @@ void ShutdownSignalGuardTest::concurrentWriteDuringTeardownNeverHitsEbadf()
 
     QVERIFY(QTest::qWaitFor([] { return g_hookEntered.load(std::memory_order_acquire); }, 5000));
 
-    // Destroy the guard on the Qt thread while the worker thread's signal
-    // handler is paused right before write(). The process-lifetime pipe must
-    // remain valid so the resumed write() succeeds without EBADF.
+    // Destroy the first guard while the worker's signal handler is paused
+    // before write(). Prior signal actions must be restored immediately while
+    // the process-lifetime pipe stays valid for the delayed write.
     guard.reset();
-    g_hookRelease.store(true, std::memory_order_release);
-    worker.join();
+    verifyRestoredAction(SIGTERM, installedTerm, SIGUSR1, SIGUSR2);
+    verifyRestoredAction(SIGINT, installedInt, SIGUSR2, SIGUSR1);
 
-    QCOMPARE(g_hookResult.load(std::memory_order_acquire), ssize_t(1));
-    QCOMPARE(g_hookErrno.load(std::memory_order_acquire), 0);
-    QCOMPARE(guard1Calls, 0);
-
-    // A subsequent guard must drain any trailing bytes written after the prior
-    // guard's teardown instead of firing a spurious shutdown callback.
     ShutdownSignalGuard::setWriteFnForTesting(previousWrite);
-    int guard2Calls = 0;
-    ShutdownSignalGuard secondGuard(this, [&] { ++guard2Calls; });
-    QTest::qWait(50);
-    QCOMPARE(guard2Calls, 0);
+
+    if (order == DelayedWriteOrder::ReleaseBeforeSecondGuard) {
+        g_hookRelease.store(true, std::memory_order_release);
+        worker.join();
+        QCOMPARE(g_hookResult.load(std::memory_order_acquire), ssize_t(1));
+        QCOMPARE(g_hookErrno.load(std::memory_order_acquire), 0);
+        QCOMPARE(guard1Calls, 0);
+
+        secondGuard = std::make_unique<ShutdownSignalGuard>(this, [&] { ++guard2Calls; });
+        QTest::qWait(50);
+        QCOMPARE(guard2Calls, 0);
+    } else if (order == DelayedWriteOrder::ReleaseAfterSecondGuard) {
+        secondGuard = std::make_unique<ShutdownSignalGuard>(this, [&] { ++guard2Calls; });
+
+        g_hookRelease.store(true, std::memory_order_release);
+        worker.join();
+        QCOMPARE(g_hookResult.load(std::memory_order_acquire), ssize_t(1));
+        QCOMPARE(g_hookErrno.load(std::memory_order_acquire), 0);
+        QCOMPARE(guard1Calls, 0);
+
+        QTest::qWait(50);
+        QCOMPARE(guard2Calls, 0);
+    } else {
+        secondGuard = std::make_unique<ShutdownSignalGuard>(this, [&] { ++guard2Calls; });
+
+        QCOMPARE(::pthread_sigmask(SIG_UNBLOCK, &blockTerm, nullptr), 0);
+        QCOMPARE(::raise(SIGTERM), 0);
+        QTRY_COMPARE(guard2Calls, 1);
+
+        g_hookRelease.store(true, std::memory_order_release);
+        worker.join();
+        QCOMPARE(g_hookResult.load(std::memory_order_acquire), ssize_t(1));
+        QCOMPARE(g_hookErrno.load(std::memory_order_acquire), 0);
+        QCOMPARE(guard1Calls, 0);
+
+        QTest::qWait(50);
+        QCOMPARE(guard2Calls, 1);
+    }
+
+    if (order != DelayedWriteOrder::ReleaseAfterSecondGuardSignal) {
+        // After ignoring the retired guard's write, a real SIGTERM for the
+        // successor guard must still fire its callback exactly once.
+        QCOMPARE(::pthread_sigmask(SIG_UNBLOCK, &blockTerm, nullptr), 0);
+        QCOMPARE(::raise(SIGTERM), 0);
+        QTRY_COMPARE(guard2Calls, 1);
+        QTest::qWait(50);
+        QCOMPARE(guard2Calls, 1);
+    }
+
+    secondGuard.reset();
+    verifyRestoredAction(SIGTERM, installedTerm, SIGUSR1, SIGUSR2);
+    verifyRestoredAction(SIGINT, installedInt, SIGUSR2, SIGUSR1);
+}
+
+void ShutdownSignalGuardTest::concurrentWriteDuringTeardownNeverHitsEbadf()
+{
+    runDelayedWriteScenario(DelayedWriteOrder::ReleaseBeforeSecondGuard);
+}
+
+void ShutdownSignalGuardTest::delayedWriteAfterNextGuardInstallNeverWakesIt()
+{
+    runDelayedWriteScenario(DelayedWriteOrder::ReleaseAfterSecondGuard);
+}
+
+void ShutdownSignalGuardTest::delayedWriteAfterNextGuardSignalNeverFiresTwice()
+{
+    runDelayedWriteScenario(DelayedWriteOrder::ReleaseAfterSecondGuardSignal);
 }
 
 void ShutdownSignalGuardTest::firstSignalInvokesCallback()
@@ -133,6 +244,28 @@ void ShutdownSignalGuardTest::firstSignalInvokesCallback()
     ShutdownSignalGuard guard(this, [&] { ++calls; });
     QCOMPARE(::raise(SIGTERM), 0);
     QTRY_COMPARE(calls, 1);
+}
+
+void ShutdownSignalGuardTest::callbackMayDestroyGuard()
+{
+    sigset_t unblockTerm{};
+    sigemptyset(&unblockTerm);
+    sigaddset(&unblockTerm, SIGTERM);
+    sigset_t previousMask{};
+    QCOMPARE(::pthread_sigmask(SIG_UNBLOCK, &unblockTerm, &previousMask), 0);
+    const auto restoreMask = qScopeGuard([&] {
+        ::pthread_sigmask(SIG_SETMASK, &previousMask, nullptr);
+    });
+
+    int calls = 0;
+    std::unique_ptr<ShutdownSignalGuard> guard;
+    guard = std::make_unique<ShutdownSignalGuard>(this, [&] {
+        ++calls;
+        guard.reset();
+    });
+    QCOMPARE(::raise(SIGTERM), 0);
+    QTRY_COMPARE(calls, 1);
+    QVERIFY(guard == nullptr);
 }
 
 void ShutdownSignalGuardTest::secondSignalRestoresDefaultAndTerminates()
