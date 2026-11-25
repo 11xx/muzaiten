@@ -4004,7 +4004,11 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
             "Missing scanner-race stage root");
         const auto runScannerCapture = [&](d::DomainCoordinator &writer, const QString &filePath,
             const std::string &relPath, bool withProof) {
-            const auto beforeCap = capture(corePath, mediaRoot, relPath);
+            const auto reader = take(d::CoreStore::open(corePath));
+            const auto rootToken = take(reader.fileRoot(mediaRoot.toStdString()));
+            require(rootToken.has_value(), "Missing scanner root for scanner-before-settlement fixture");
+            const auto beforePlacement = take(reader.filePlacement(rootToken->root, relPath));
+            require(beforePlacement.has_value(), "Missing placement for scanner-before-settlement fixture");
             const auto liveWitness = scanPathWitness(filePath.toStdString());
             require(liveWitness.has_value(), "Missing live witness for scanner-before-settlement fixture");
             const auto scan = take(submit<d::CoreCommandOutcome>(writer,
@@ -4012,7 +4016,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
             require(scan.fileScan.has_value(), "Could not start scanner-race scan");
             const auto placed = take(submit<d::CoreCommandOutcome>(writer,
                 d::CoreCommand{id("edit"), d::UpdateFilePlacements{*scan.fileScan,
-                    {{relPath, beforeCap.placement.handle.version, liveWitness->signature, true}}}, {}}));
+                    {{relPath, beforePlacement->handle.version, liveWitness->signature, true}}}, {}}));
             require(placed.filePlacements.size() == 1, "Could not advance placement in scanner race");
             Track track;
             MetadataBlob::FullMetadata meta;
@@ -4210,6 +4214,352 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 runtime.scan(mediaRoot, true);
                 expect(lookup(runtime.caller, bounceWindow, {}, {}).decisions, 0, rt::SourceReason::LocalAlternative,
                     movedCap.placement.handle.file);
+                runtime.stop();
+            }
+        }
+
+        // Plain unmoved FLAC with zero ops_binding_source rows: interim stranger bounce in both scanner
+        // orders (recaptureOutput=false and recaptureOutput=true), for both unpositioned and positioned files,
+        // must reconcile the original authorized recording and track/edition instead of minting a third identity.
+        struct PlainCapture {
+            std::string file;
+            std::string recording;
+            std::optional<std::string> track;
+            std::optional<std::string> edition;
+        };
+        const auto readPlainCapture = [&](const QString &root, std::string_view rel) -> PlainCapture {
+            const auto reader = take(d::CoreStore::open(corePath));
+            const auto token = take(reader.fileRoot(root.toStdString()));
+            require(token.has_value(), "Missing root for plain capture read");
+            const auto placed = take(reader.filePlacement(token->root, rel));
+            require(placed.has_value(), "Missing placement for plain capture read");
+            const auto cap = take(reader.currentFileCapture(placed->handle.file));
+            require(cap.has_value(), "Missing current capture for plain capture read");
+            std::optional<std::string> edition;
+            if (cap->track) {
+                const auto held = take(reader.find(*cap->track));
+                require(held && held->release, "Captured track has no held edition");
+                edition = *held->release;
+            }
+            return {placed->handle.file, cap->recording, cap->track, std::move(edition)};
+        };
+        for (const bool positioned : {false, true}) {
+            for (const bool recaptureOutput : {false, true}) {
+                const QString tag = QStringLiteral("plain-bounce-%1-%2")
+                    .arg(positioned ? u"pos"_s : u"unpos"_s, recaptureOutput ? u"recap"_s : u"norecap"_s);
+                const auto relPath = ("sub/" + tag + ".flac").toStdString();
+                const auto targetPath = subDir.filePath(tag + u".flac"_s);
+                media(subDir, tag + u".flac"_s);
+                if (positioned) {
+                    retag(targetPath, "Plain Bounce Positioned", "1", {});
+                } else {
+                    TagLib::FileRef ref(QFile::encodeName(targetPath).constData(), false);
+                    require(!ref.isNull(), "Could not open unpositioned plain-bounce fixture");
+                    TagLib::PropertyMap props;
+                    props.insert("TITLE", TagLib::String("Plain Bounce Unpositioned"));
+                    props.insert("ALBUM", TagLib::String("Fixture Album"));
+                    props.insert("ARTIST", TagLib::String("Fixture Artist"));
+                    props.insert("TRACKNUMBER", TagLib::String("1"));
+                    require(ref.file()->setProperties(props).isEmpty() && ref.file()->save(),
+                        "Could not write unpositioned plain-bounce tags");
+                }
+                {
+                    ScanRuntime runtime(profile, generation);
+                    runtime.scan(mediaRoot);
+                    runtime.stop();
+                }
+                const auto original = readPlainCapture(mediaRoot, relPath);
+                require(positioned == original.track.has_value(),
+                    "Plain-bounce fixture track positioning did not match case");
+                const auto sourceCountBefore = coreSql(profile, generation,
+                    "SELECT count(*) FROM ops_binding_source s JOIN identity i ON i.rid=s.file_rid WHERE i.public_id=?1",
+                    {original.file});
+                require(sourceCountBefore.size() == 1 && sourceCountBefore[0][0] == std::string("0"),
+                    "Plain-bounce fixture unexpectedly had ops_binding_source rows");
+                const rt::SourceWindow origWindow{rt::SourceOccurrence{tag.toStdString(), original.recording,
+                    rt::OccurrenceSource{original.file, {}, original.track}, original.edition}};
+
+                std::int64_t intentId = 0;
+                std::string editId;
+                std::string strangerRecording;
+                std::string thirdRecording;
+                {
+                    auto writer = open(path, d::DomainOpen::ExistingPair);
+                    editId = id("edit");
+                    const auto outcome = take(submit<d::CoreCommandOutcome>(*writer, ratingCommand(corePath, targetPath, editId, 87)));
+                    require(outcome.ratingTargets.size() == 1 && outcome.ratingTargets.front().state == d::RatingIntentState::Pending,
+                        "Plain-bounce intent was not pending");
+                    intentId = outcome.ratingTargets.front().id;
+                    const auto attemptId = id("edit");
+                    take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attemptId,
+                        d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
+                    auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot);
+                    require(stage.has_value(), "Could not prepare plain-bounce rating mirror");
+                    auto pub = scanner::RatingFilePublication::prepare(*stage);
+                    require(pub.has_value(), "Could not prepare plain-bounce publication");
+                    take(await<d::CoreResult<void>>([&](auto reply) {
+                        take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                    }));
+                    require(pub->publish() == scanner::RatingFilePublication::State::Published,
+                        "Could not publish plain-bounce fixture");
+                    const auto saved = area + u"/saved-"_s + tag + u".flac"_s;
+                    const auto stranger = media(QDir(area), u"stranger-"_s + tag + u".flac"_s);
+                    retag(stranger, "Different Plain Bounce Song", "7", {});
+                    require(QFile::rename(targetPath, saved) && QFile::rename(stranger, targetPath),
+                        "Could not swap stranger into plain-bounce target");
+                    runScannerCapture(*writer, targetPath, relPath, false);
+                    strangerRecording = readPlainCapture(mediaRoot, relPath).recording;
+                    require(strangerRecording != original.recording,
+                        "Stranger scan did not detach from original recording");
+                    require(QFile::rename(targetPath, stranger) && QFile::rename(saved, targetPath),
+                        "Could not restore published output for plain-bounce recovery");
+                    if (recaptureOutput) {
+                        runScannerCapture(*writer, targetPath, relPath, false);
+                        thirdRecording = readPlainCapture(mediaRoot, relPath).recording;
+                        require(thirdRecording != original.recording && thirdRecording != strangerRecording,
+                            "Recaptured output did not mint an interim third recording before recovery");
+                    }
+                }
+                {
+                    ScanRuntime runtime(profile, generation);
+                    runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+                    require(QTest::qWaitFor([&] {
+                        const auto rows = coreSql(profile, generation,
+                            "SELECT i.disposition, p.settled FROM ops_rating_intent i "
+                            "LEFT JOIN ops_rating_publication p ON p.intent=i.intent WHERE i.intent=?1",
+                            {std::to_string(intentId)});
+                        return rows.size() == 1 && rows[0][0] == std::string("12") && rows[0][1] == std::string("1");
+                    }, 10000), "Plain-bounce recovery did not settle Published (" + tag.toStdString() + ")");
+                    waitRatingIdle(runtime);
+                    require(subDir.entryList({u".muzaiten-rating-edit_*"_s}, QDir::Dirs | QDir::Hidden).isEmpty(),
+                        "Plain-bounce recovery did not retire side directory");
+                    const auto recovered = readPlainCapture(mediaRoot, relPath);
+                    require(recovered.recording == original.recording
+                        && recovered.track == original.track
+                        && recovered.edition == original.edition,
+                        "Plain-bounce recovery lost original recording or edition (" + tag.toStdString() + ")");
+                    const auto origRecLink = coreSql(profile, generation,
+                        "SELECT k.state FROM link_key k JOIN identity i ON i.rid=k.from_rid "
+                        "WHERE i.public_id=?1 AND k.relation='file-of' AND k.to_term=?2",
+                        {original.file, original.recording});
+                    require(origRecLink.size() == 1 && origRecLink[0][0] == std::string("3"),
+                        "Plain-bounce recovery did not reactivate original recording file-of link");
+                    if (original.track) {
+                        const auto origTrackLink = coreSql(profile, generation,
+                            "SELECT k.state FROM link_key k JOIN identity i ON i.rid=k.from_rid "
+                            "WHERE i.public_id=?1 AND k.relation='file-of' AND k.to_term=?2",
+                            {original.file, *original.track});
+                        require(origTrackLink.size() == 1 && origTrackLink[0][0] == std::string("3"),
+                            "Plain-bounce recovery did not reactivate original track file-of link");
+                    }
+                    const auto strangerLink = coreSql(profile, generation,
+                        "SELECT k.state FROM link_key k JOIN identity i ON i.rid=k.from_rid "
+                        "WHERE i.public_id=?1 AND k.relation='file-of' AND k.to_term=?2",
+                        {original.file, strangerRecording});
+                    require(strangerLink.size() == 1 && strangerLink[0][0] == std::string("0"),
+                        "Plain-bounce recovery left stranger recording file-of link active");
+                    if (!thirdRecording.empty()) {
+                        const auto thirdLink = coreSql(profile, generation,
+                            "SELECT k.state FROM link_key k JOIN identity i ON i.rid=k.from_rid "
+                            "WHERE i.public_id=?1 AND k.relation='file-of' AND k.to_term=?2",
+                            {original.file, thirdRecording});
+                        require(thirdLink.size() == 1 && thirdLink[0][0] == std::string("0"),
+                            "Plain-bounce recovery left interim third recording file-of link active");
+                        require(coreSql(profile, generation,
+                            "SELECT count(*) FROM ops_source_group WHERE canonical=?1", {thirdRecording})[0][0] == std::string("0"),
+                            "Plain-bounce recovery left interim third recording in ops_source_group");
+                    }
+                    require(coreSql(profile, generation,
+                        "SELECT count(*) FROM ops_source_group WHERE canonical=?1", {original.recording})[0][0] == std::string("1"),
+                        "Plain-bounce recovery did not restore original recording in ops_source_group");
+                    require(coreSql(profile, generation,
+                        "SELECT count(*) FROM ops_binding_source s JOIN identity i ON i.rid=s.file_rid WHERE i.public_id=?1",
+                        {original.file})[0][0] == std::string("0"),
+                        "Plain-bounce recovery unexpectedly created ops_binding_source rows");
+                    expect(lookup(runtime.caller, origWindow, {}, {}).decisions, 0, rt::SourceReason::Original,
+                        original.file);
+
+                    // Forced rescan and subsequent native rating must remain on the original recording.
+                    runtime.scan(mediaRoot, true);
+                    const auto rescanned = readPlainCapture(mediaRoot, relPath);
+                    require(rescanned.recording == original.recording
+                        && rescanned.track == original.track,
+                        "Forced rescan after plain-bounce recovery drifted from original recording");
+                    expect(lookup(runtime.caller, origWindow, {}, {}).decisions, 0, rt::SourceReason::Original,
+                        original.file);
+                    const auto [followEdit, followState] = rateThroughRuntime(runtime, corePath, targetPath, 90);
+                    require(followState == d::RatingIntentState::Published,
+                        "Subsequent rating after plain-bounce recovery did not settle Published");
+                    const auto actRec = coreSql(profile, generation,
+                        "SELECT recording FROM ops_rating_act WHERE edit=?1", {followEdit});
+                    require(actRec.size() == 1 && actRec[0][0] == original.recording,
+                        "Subsequent rating after plain-bounce recovery targeted a different recording");
+                    runtime.stop();
+                }
+            }
+        }
+
+        // Negative control: independent retraction of the original recording's file-of link before recovery
+        // must not be overridden by reconciliation; settlement refuses Published and preserves the journal.
+        {
+            const auto relPath = std::string("sub/plain-independent-retract.flac");
+            const auto targetPath = subDir.filePath(u"plain-independent-retract.flac"_s);
+            media(subDir, u"plain-independent-retract.flac"_s);
+            retag(targetPath, "Independent Retraction Control", "1", {});
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.scan(mediaRoot);
+                runtime.stop();
+            }
+            const auto original = capture(corePath, mediaRoot, relPath);
+            std::int64_t intentId = 0;
+            std::string attemptId;
+            std::string backupPath;
+            {
+                auto writer = open(path, d::DomainOpen::ExistingPair);
+                const auto install = take(take(d::CoreStore::open(corePath)).installation());
+                const auto outcome = take(submit<d::CoreCommandOutcome>(*writer, ratingCommand(corePath, targetPath, id("edit"), 87)));
+                intentId = outcome.ratingTargets.front().id;
+                attemptId = id("edit");
+                take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attemptId,
+                    d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
+                auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot);
+                require(stage.has_value(), "Could not prepare independent-retraction fixture");
+                auto pub = scanner::RatingFilePublication::prepare(*stage);
+                require(pub.has_value(), "Could not prepare independent-retraction publication");
+                backupPath = pub->originalBackupPath();
+                take(await<d::CoreResult<void>>([&](auto reply) {
+                    take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                }));
+                require(pub->publish() == scanner::RatingFilePublication::State::Published,
+                    "Could not publish independent-retraction fixture");
+                const auto heads = take(take(d::CoreStore::open(corePath)).linkHeads(
+                    {original.placement.handle.file, "file-of", d::EntityTarget{original.capture.recording}}));
+                require(heads.heads.ids.size() == 1, "Expected single accepted file-of head");
+                write(*writer, id("edit"), {link(id("link"), install.writerOrigin,
+                    original.placement.handle.file, "file-of", original.capture.recording, "retracted", heads.heads.ids.front())});
+            }
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+                waitRatingIdle(runtime);
+                const auto rows = coreSql(profile, generation,
+                    "SELECT i.disposition, p.settled FROM ops_rating_intent i "
+                    "LEFT JOIN ops_rating_publication p ON p.intent=i.intent WHERE i.intent=?1",
+                    {std::to_string(intentId)});
+                require(rows.size() == 1 && rows[0][0] == std::string("0") && rows[0][1] == std::string("0"),
+                    "Settlement acknowledged Published despite an independent retraction of original recording");
+                require(QFileInfo::exists(QFile::decodeName(backupPath.c_str())),
+                    "Refused settlement retired recovery original after independent retraction");
+                runtime.stop();
+            }
+            // Close out the negative-control journal and staging directory before subsequent fixtures.
+            if (!backupPath.empty()) unlink(backupPath.c_str());
+            for (const auto &side : subDir.entryList({u".muzaiten-rating-edit_*"_s}, QDir::Dirs | QDir::Hidden))
+                QDir(subDir.filePath(side)).removeRecursively();
+            {
+                auto writer = open(path, d::DomainOpen::ExistingPair);
+                take(await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
+                    take(writer->settleRatingPublication(&*writer, intentId, attemptId,
+                        d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), true));
+                }));
+                take(await<d::CoreResult<void>>([&](auto reply) {
+                    take(writer->finishRatingCleanup(&*writer, intentId, attemptId, std::move(reply)));
+                }));
+            }
+        }
+
+        // Temporarily unavailable scan root returning between publication and settlement must not settle
+        // Published or retire side/original until an available scan clears ops_file_root_unavailable.
+        {
+            const auto unavailRoot = area + u"/unavail-root"_s;
+            const auto awayRoot = area + u"/unavail-root-away"_s;
+            require(QDir().mkpath(unavailRoot), "Missing unavailable-root fixture directory");
+            const auto unavailFile = media(QDir(unavailRoot), u"track.flac"_s);
+            retag(unavailFile, "Unavailable Root Track", "1", {});
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.scan(unavailRoot);
+                runtime.stop();
+            }
+            const auto original = capture(corePath, unavailRoot, "track.flac");
+            const rt::SourceWindow unavailWindow{rt::SourceOccurrence{"unavail-root", original.capture.recording,
+                rt::OccurrenceSource{original.placement.handle.file, {}, original.capture.track}, original.edition}};
+            std::int64_t intentId = 0;
+            std::string backupPath;
+            {
+                auto writer = open(path, d::DomainOpen::ExistingPair);
+                const auto outcome = take(submit<d::CoreCommandOutcome>(*writer,
+                    ratingCommand(corePath, unavailFile, id("edit"), 87)));
+                intentId = outcome.ratingTargets.front().id;
+                const auto attemptId = id("edit");
+                take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attemptId,
+                    d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
+                auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot);
+                require(stage.has_value(), "Could not prepare unavailable-root rating mirror");
+                auto pub = scanner::RatingFilePublication::prepare(*stage);
+                require(pub.has_value(), "Could not prepare unavailable-root publication");
+                backupPath = pub->originalBackupPath();
+                take(await<d::CoreResult<void>>([&](auto reply) {
+                    take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                }));
+                require(pub->publish() == scanner::RatingFilePublication::State::Published,
+                    "Could not publish unavailable-root fixture");
+                require(QDir().rename(unavailRoot, awayRoot), "Could not move unavailable root away");
+                const auto scan = take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{id("edit"),
+                    d::BeginFileScan{unavailRoot.toStdString()}, {}}));
+                take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{id("edit"),
+                    d::FinishFileScan{*scan.fileScan, false, ScanRootAvailability::Unavailable, {}}, {}}));
+                require(QDir().rename(awayRoot, unavailRoot), "Could not restore unavailable root directory");
+            }
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+                waitRatingIdle(runtime);
+                const auto beforeScan = coreSql(profile, generation,
+                    "SELECT i.disposition, p.settled FROM ops_rating_intent i "
+                    "LEFT JOIN ops_rating_publication p ON p.intent=i.intent WHERE i.intent=?1",
+                    {std::to_string(intentId)});
+                require(beforeScan.size() == 1 && beforeScan[0][0] == std::string("0") && beforeScan[0][1] == std::string("0"),
+                    "Settlement acknowledged Published while scan root remained unavailable");
+                require(QFileInfo::exists(QFile::decodeName(backupPath.c_str())),
+                    "Recovery retired side/original while scan root remained unavailable");
+                require(coreSql(profile, generation,
+                    "SELECT count(*) FROM ops_file_root_unavailable u JOIN ops_file_root r ON r.root=u.root "
+                    "WHERE r.absolute_path=?1", {unavailRoot.toStdString()})[0][0] == std::string("1"),
+                    "Expected ops_file_root_unavailable to remain set before an available scan");
+                expect(lookup(runtime.caller, unavailWindow, {}, {}).decisions, 0, rt::SourceReason::Unavailable, "");
+                require(!take(take(d::CoreStore::open(corePath)).ratingSelection(unavailFile.toStdString())).has_value(),
+                    "Unavailable root remained selectable for rating before an available scan");
+                require(std::ranges::none_of(runtime.notices, [](const QString &msg) {
+                    return msg.contains(QChar(0x2014));
+                }), "Unavailable-root notice contained an em-dash");
+
+                // Completing an available scan clears ops_file_root_unavailable and wakes rating recovery.
+                runtime.scan(unavailRoot);
+                require(QTest::qWaitFor([&] {
+                    const auto rows = coreSql(profile, generation,
+                        "SELECT i.disposition, p.settled FROM ops_rating_intent i "
+                        "LEFT JOIN ops_rating_publication p ON p.intent=i.intent WHERE i.intent=?1",
+                        {std::to_string(intentId)});
+                    return rows.size() == 1 && rows[0][0] == std::string("12") && rows[0][1] == std::string("1");
+                }, 10000), "Available root scan did not settle deferred Published journal");
+                waitRatingIdle(runtime);
+                require(QDir(unavailRoot).entryList({u".muzaiten-rating-edit_*"_s}, QDir::Dirs | QDir::Hidden).isEmpty(),
+                    "Deferred recovery after available scan did not retire side directory");
+                require(coreSql(profile, generation,
+                    "SELECT count(*) FROM ops_file_root_unavailable u JOIN ops_file_root r ON r.root=u.root "
+                    "WHERE r.absolute_path=?1", {unavailRoot.toStdString()})[0][0] == std::string("0"),
+                    "Available scan did not clear ops_file_root_unavailable");
+                expect(lookup(runtime.caller, unavailWindow, {}, {}).decisions, 0, rt::SourceReason::Original,
+                    original.placement.handle.file);
+                const auto [nextEdit, nextState] = rateThroughRuntime(runtime, corePath, unavailFile, 90);
+                require(nextState == d::RatingIntentState::Published,
+                    "Subsequent rating after available root recovery did not settle Published");
+                const auto nextAct = coreSql(profile, generation,
+                    "SELECT recording FROM ops_rating_act WHERE edit=?1", {nextEdit});
+                require(nextAct.size() == 1 && nextAct[0][0] == original.capture.recording,
+                    "Subsequent rating after available root recovery targeted a different recording");
                 runtime.stop();
             }
         }

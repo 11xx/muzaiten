@@ -142,6 +142,7 @@ void CoreRatingWorker::wake()
     }
     active = true;
     cursor = 0;
+    retriedIntent = 0;
     recovering = std::exchange(recoveryNeeded, false);
     next();
 }

@@ -426,6 +426,11 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     m_importService = new ImportService(m_stores.library(false), scanner ? StoreFile{} : m_stores.playlists(false),
         scanner != nullptr, this);
     m_ratingSyncService = new RatingSyncService(m_stores.library(false), *m_database, *m_player, this, scanner != nullptr);
+    if (m_coreScanStore) {
+        m_coreScanStore->setRootAvailableCallback([this] {
+            if (m_ratingSyncService) m_ratingSyncService->startCoreRatingWorker();
+        });
+    }
     m_analysisService = new AnalysisService(m_stores.library(false), m_stores.settings(false), featuresPath(), this);
     connect(m_scanService, &ScanService::notice, this, &AppCore::notice);
     connect(m_importService, &ImportService::notice, this, &AppCore::notice);

@@ -16,6 +16,7 @@ public:
     CoreScanStore(muzaiten::domain::CorePath path, Database &configuration);
 
     void bind(muzaiten::domain::DomainCoordinator &owner);
+    void setRootAvailableCallback(std::function<void()> callback) { m_onRootAvailable = std::move(callback); }
     bool ownsFilePlacements() const override { return true; }
     qint64 committedCaptures(quint64 run) const override;
     qint64 deferredCaptures(quint64 run) const override;
@@ -65,6 +66,7 @@ private:
     QHash<quint64, CaptureCounts> m_counts;
     quint64 m_previousScan = 0, m_previousFill = 0;
     std::shared_ptr<std::atomic_uint64_t> m_contentBudget;
+    std::function<void()> m_onRootAvailable;
     bool m_reconcileQueued = false, m_evidenceChanged = false;
     bool m_stopped = false;
 };

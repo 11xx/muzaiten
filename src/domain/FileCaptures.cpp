@@ -153,21 +153,78 @@ std::string appendBinding(const Database &db, AdmitCatalogue &batch, const scann
 void bindSource(const Database &db, AdmitCatalogue &batch, const scanner::FileObservationIds &ids,
     std::string_view from, std::string_view relation, std::string_view to)
 {
-    if (!accepted(db, from, relation, to))
-        appendBinding(db, batch, ids, from, relation, to, "accepted");
+    if (accepted(db, from, relation, to)) return;
+    if (Query(db, R"(SELECT 1 FROM identity i JOIN link_key k ON k.from_rid=i.rid
+        JOIN link_head h ON h.k=k.k
+        WHERE i.public_id=?1 AND k.relation=?2 AND k.to_term=?3 LIMIT 1)",
+        from, relation, to).next())
+        return;
+    appendBinding(db, batch, ids, from, relation, to, "accepted");
+}
+
+// Verify that a retracted scanner file-of link was withdrawn solely by a
+// scanner replacement capture on the same file, not by an independent edit
+// or a move-retirement binding rule.
+bool scannerReplacementRetraction(const Database &db, RowId file, std::string_view fileId,
+    std::string_view recording, RowId headRid)
+{
+    const auto writerOriginRid = identityRow(db, readInstallation(db).writerOrigin);
+    if (!writerOriginRid) return false;
+    Query head(db, R"(SELECT l.state,l.origin_rid,l.private_derived,r.body,
+            EXISTS(SELECT 1 FROM ops_binding_revision b WHERE b.revision=l.rid),
+            EXISTS(SELECT 1 FROM cites c WHERE c.revision_rid=l.rid)
+        FROM link l JOIN record r ON r.rid=l.rid WHERE l.rid=?1)", headRid);
+    if (!head.next() || head.text(0) != "retracted" || head.integer(1) != *writerOriginRid
+        || head.integer(2) != 0 || head.integer(4) != 0 || head.integer(5) != 0)
+        return false;
+    const auto headBody = decodeRecord(head.bytes(3));
+    if (member(headBody, "rule")) return false;
+    const auto *linkAt = get<std::uint64_t>(member(headBody, "at"));
+    if (!linkAt) return false;
+
+    Query parent(db, R"(SELECT pl.state,pl.origin_rid,pl.private_derived,pr.body,
+            EXISTS(SELECT 1 FROM ops_binding_revision b WHERE b.revision=p.parent),
+            EXISTS(SELECT 1 FROM cites c WHERE c.revision_rid=p.parent)
+        FROM link_parent p JOIN link pl ON pl.rid=p.parent JOIN record pr ON pr.rid=p.parent
+        WHERE p.child=?1 LIMIT 2)", headRid);
+    if (!parent.next() || parent.text(0) != "accepted" || parent.integer(1) != *writerOriginRid
+        || parent.integer(2) != 0 || parent.integer(4) != 0 || parent.integer(5) != 0)
+        return false;
+    if (member(decodeRecord(parent.bytes(3)), "rule") || parent.next())
+        return false;
+
+    Query replacementEvidence(db, R"(SELECT k.to_term,r.body
+        FROM link_key k
+        JOIN evidence e ON e.subject_rid=k.to_rid AND e.kind='private-metadata/1' AND e.origin_rid=?3
+        JOIN record r ON r.rid=e.rid
+        WHERE k.from_rid=?1 AND k.relation='file-of' AND k.to_term<>?2 AND k.to_rid IS NOT NULL)",
+        file, recording, *writerOriginRid);
+    while (replacementEvidence.next()) {
+        if (prefix(replacementEvidence.text(0)) != "recording") continue;
+        const auto ev = decodeRecord(replacementEvidence.bytes(1));
+        const auto *evAt = get<std::uint64_t>(member(ev, "at"));
+        const auto *source = member(member(ev, "value"), "source");
+        if (evAt && *evAt == *linkAt && source && textMember(*source, "file") == fileId)
+            return true;
+    }
+    return false;
 }
 
 std::string observeRecording(const Database &db, AdmitCatalogue &batch, RowId file,
-    const scanner::FileObservationIds &ids, std::string_view recording)
+    const scanner::FileObservationIds &ids, std::string_view recording, bool allowScannerReattach = false)
 {
     if (accepted(db, ids.file, "file-of", recording)) return {};
-    Query recorded(db, R"(SELECT i.public_id,l.state,o.revision_rid IS NOT NULL FROM link_key k
+    Query recorded(db, R"(SELECT i.public_id,l.state,o.revision_rid IS NOT NULL,l.rid
+        FROM link_key k
         JOIN link_head h ON h.k=k.k JOIN link l ON l.rid=h.rid JOIN identity i ON i.rid=l.rid
         LEFT JOIN ops_binding_scan_recording o ON o.file_rid=k.from_rid AND o.revision_rid=l.rid
         WHERE k.from_rid=?1 AND k.relation='file-of' AND k.to_term=?2 LIMIT 2)", file, recording);
     std::string parent;
     if (recorded.next()) {
-        if (!recorded.integer(2) || recorded.text(1) != "retracted") return {};
+        const bool owned = recorded.integer(2) != 0
+            || (allowScannerReattach
+                && scannerReplacementRetraction(db, file, ids.file, recording, recorded.integer(3)));
+        if (!owned || recorded.text(1) != "retracted") return {};
         parent = recorded.text(0);
         if (recorded.next()) return {};
     }
@@ -221,7 +278,7 @@ SlotRevisions observeSlot(const Database &db, AdmitCatalogue &batch, RowId file,
     Query existing(db, R"(SELECT i.public_id,l.state,o.revision_rid IS NOT NULL FROM link_key k
         JOIN link_head h ON h.k=k.k JOIN link l ON l.rid=h.rid JOIN identity i ON i.rid=l.rid
         LEFT JOIN ops_file_slot_assertion o ON o.file_rid=k.from_rid AND o.track_rid=k.to_rid AND o.revision_rid=l.rid
-        WHERE k.from_rid=?1 AND k.relation='file-of' AND k.to_term=?2 AND l.state<>'accepted' LIMIT 2)", file, current);
+        WHERE k.from_rid=?1 AND k.relation='file-of' AND k.to_term=?2 LIMIT 2)", file, current);
     std::string parent;
     if (existing.next()) {
         if (!existing.integer(2) || existing.text(1) != "retracted") return revisions;
@@ -465,8 +522,11 @@ void verifyFileRead(const Database &db, const CompleteFileCapture &command, bool
 }
 
 FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapture &command,
-    const std::function<bool()> &cancelled, CatalogueCommit &commit, CaptureRecordingPolicy recordingPolicy)
+    const std::function<bool()> &cancelled, CatalogueCommit &commit, CaptureRecordingPolicy recordingPolicy,
+    const CaptureReconcileTarget *reconcile)
 {
+    if (recordingPolicy == CaptureRecordingPolicy::Reconcile && (!reconcile || reconcile->recording.empty()))
+        fail(CoreErrorCode::Rejected, "Capture reconciliation requires its authorized recording");
     const auto &target = command.target;
     const auto file = locate(db, target);
     verifyFileRead(db, command);
@@ -496,7 +556,12 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
     auto stream = streamParameters(track);
     const bool sameArchive = held && std::ranges::equal(old.bytes(4), bytes(track.fullMetadataBlob))
         && old.integer(5) == track.fullMetadataRawSize;
-    const bool detached = held && (recordingPolicy == CaptureRecordingPolicy::Detach
+    const auto oldTrack = held && !old.null(2) ? std::optional<std::string_view>(old.text(2)) : std::nullopt;
+    const bool reconciling = recordingPolicy == CaptureRecordingPolicy::Reconcile;
+    const auto targetTrack = reconciling && reconcile->track
+        ? std::optional<std::string_view>(*reconcile->track) : std::nullopt;
+    const bool reconcileDiffers = reconciling && (!held || old.text(1) != reconcile->recording || oldTrack != targetTrack);
+    const bool detached = held && (reconcileDiffers
         || (recordingPolicy == CaptureRecordingPolicy::Automatic
             && replacement(db, file.rid, old, command, prepared->recordingFields(), priorComparison, stream, sameArchive)));
     const bool retained = held && !detached;
@@ -522,7 +587,7 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
         commit.frontier = installation.frontier;
         AdmitCatalogue batch;
         batch.origin = ids.origin;
-        const auto recording = observeRecording(db, batch, file.rid, ids, old.text(1));
+        const auto recording = observeRecording(db, batch, file.rid, ids, old.text(1), reconciling);
         SlotRevisions observedSlots;
         if (prepared->releasePosition() && !old.null(2))
             observedSlots = observeSlot(db, batch, file.rid, ids, old.text(2));
@@ -541,19 +606,33 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
     }
 
     const auto &position = prepared->releasePosition();
-    const auto exact = !held && position ? exactSlot(db, file.rid, file.path, *position) : std::nullopt;
-    if (exact) setMember(assignments, "recording", stringValue(exact->recording));
-    ids.recording = *subject(db, assignments, "recording", "recording", true);
     const auto slotKey = position ? "/" + std::to_string(position->medium) + "/" + std::to_string(position->track) : "";
-    if (exact) {
-        setMember(assignments, "release" + slotKey, stringValue(exact->edition));
-        setMember(assignments, "track" + slotKey, stringValue(exact->track));
+    if (reconcileDiffers) {
+        setMember(assignments, "recording", stringValue(reconcile->recording));
+        if (reconcile->release)
+            setMember(assignments, "release" + slotKey, stringValue(*reconcile->release));
+        if (reconcile->track && position)
+            setMember(assignments, "track" + slotKey, stringValue(*reconcile->track));
+        if (reconcile->releaseGroup)
+            setMember(assignments, "group", stringValue(*reconcile->releaseGroup));
+        if (reconcile->work)
+            setMember(assignments, "work", stringValue(*reconcile->work));
+    } else {
+        const auto exact = !held && position ? exactSlot(db, file.rid, file.path, *position) : std::nullopt;
+        if (exact) {
+            setMember(assignments, "recording", stringValue(exact->recording));
+            setMember(assignments, "release" + slotKey, stringValue(exact->edition));
+            setMember(assignments, "track" + slotKey, stringValue(exact->track));
+        }
     }
+    ids.recording = *subject(db, assignments, "recording", "recording", true);
     ids.release = subject(db, assignments, "release" + slotKey, "release", prepared->releaseFields().has_value());
     ids.releaseTrack = subject(db, assignments, "track" + slotKey, "track", prepared->trackFields().has_value());
     ids.releaseGroup = subject(db, assignments, "group", "release_group", prepared->releaseGroupFields().has_value());
     ids.work = subject(db, assignments, "work", "work", prepared->workFields().has_value());
-    const auto previous = retained ? decodeRecord(old.bytes(8)) : object();
+    const auto previous = retained ? decodeRecord(old.bytes(8))
+        : reconcileDiffers ? decodeRecord(encodeRecord(reconcile->subjectEvidence))
+        : object();
     ids.performers = credits(db, assignments, "performer", prepared->performers(), previous,
         ids.recording.subject, ids.file);
     if (ids.release)
@@ -568,8 +647,9 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
         // supply a competing release body or append to an existing edition.
         std::erase_if(batch->records, [](const auto &record) { return record.kind == RecordKind::Release; });
     }
-    if (detached) retractRecording(db, *batch, file.rid, ids, old.text(1));
-    const auto recordingRevision = observeRecording(db, *batch, file.rid, ids, ids.recording.subject);
+    const bool changedRecording = detached && old.text(1) != ids.recording.subject;
+    if (changedRecording) retractRecording(db, *batch, file.rid, ids, old.text(1));
+    const auto recordingRevision = observeRecording(db, *batch, file.rid, ids, ids.recording.subject, reconciling);
     SlotRevisions slotRevisions;
     if (detached || ids.releaseTrack)
         slotRevisions = observeSlot(db, *batch, file.rid, ids,
@@ -584,7 +664,10 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
         }
     }
     commit = acceptBatch(db, *batch, cancelled);
-    keepRecordingRevision(db, file.rid, recordingRevision);
+    if (!recordingRevision.empty())
+        keepRecordingRevision(db, file.rid, recordingRevision);
+    else if (changedRecording)
+        write(db, "DELETE FROM ops_binding_scan_recording WHERE file_rid=?1", file.rid);
     keepSlotRevisions(db, file.rid, slotRevisions);
     // Missing or ambiguous position metadata does not retract an accepted
     // binding. A new witnessed position supplies the next local slot.
