@@ -22,8 +22,9 @@ constexpr std::size_t kInvalidSlot = ~std::size_t{0};
 
 constexpr std::uint64_t kSignalReceivedBit = std::uint64_t{1} << 0;
 constexpr std::uint64_t kTeardownBit = std::uint64_t{1} << 1;
-constexpr unsigned kTerminatingShift = 2;
-constexpr unsigned kTerminatingBits = 14;
+constexpr std::uint64_t kBothInstalledBit = std::uint64_t{1} << 2;
+constexpr unsigned kTerminatingShift = 3;
+constexpr unsigned kTerminatingBits = 13;
 constexpr std::uint64_t kMaxTerminatingCount = (std::uint64_t{1} << kTerminatingBits) - 1;
 constexpr std::uint64_t kTerminatingUnit = std::uint64_t{1} << kTerminatingShift;
 constexpr std::uint64_t kTerminatingMask = kMaxTerminatingCount << kTerminatingShift;
@@ -36,8 +37,10 @@ static_assert(kInvalidSlot >= kSignalSlotCount);
 static_assert(kGenerationShift == 16);
 static_assert(kGenerationBits == 48);
 static_assert((kSignalReceivedBit & kTeardownBit) == 0);
-static_assert(((kSignalReceivedBit | kTeardownBit) & kTerminatingMask) == 0);
-static_assert(((kSignalReceivedBit | kTeardownBit | kTerminatingMask) & (kGenerationMask << kGenerationShift)) == 0);
+static_assert(((kSignalReceivedBit | kTeardownBit) & kBothInstalledBit) == 0);
+static_assert(((kSignalReceivedBit | kTeardownBit | kBothInstalledBit) & kTerminatingMask) == 0);
+static_assert(((kSignalReceivedBit | kTeardownBit | kBothInstalledBit | kTerminatingMask)
+               & (kGenerationMask << kGenerationShift)) == 0);
 
 constexpr std::uint64_t encodeActiveState(std::uint64_t generation) noexcept
 {
@@ -93,9 +96,10 @@ void drainChannel(int fd) noexcept
 
 std::atomic<int> g_shutdownSignalWriteFd{-1};
 // Per-slot state word:
-// Bit 0: signal received; bit 1: teardown started; bits 2..15: active
-// forced-termination handlers; bits 16..63: nonzero guard generation.
-// Zero indicates no active guard owns the slot.
+// Bit 0: signal received; bit 1: teardown started; bit 2: both signals
+// installed; bits 3..15: active forced-termination handlers; bits 16..63:
+// nonzero guard generation. Zero indicates no active guard owns the slot,
+// and teardown with generation zero reserves a slot during allocation.
 std::array<std::atomic<std::uint64_t>, kSignalSlotCount> g_slotStates{};
 // Counts SA_RESETHAND signal deliveries observed during teardown against
 // completed handler invocations so a slot with an in-flight retired handler is
@@ -146,7 +150,7 @@ std::size_t allocateSignalSlot(std::uint64_t generation) noexcept
         }
         std::uint64_t zero = 0;
         if (g_slotStates[slot].compare_exchange_strong(
-                zero, activeState, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                zero, kTeardownBit, std::memory_order_acq_rel, std::memory_order_acquire)) {
             const std::uint64_t expectedAfter =
                 g_slotExpectedCompletions[slot].load(std::memory_order_acquire);
             const std::uint64_t completedAfter =
@@ -155,24 +159,47 @@ std::size_t allocateSignalSlot(std::uint64_t generation) noexcept
                 if (completedAfter > expectedAfter) {
                     g_slotExpectedCompletions[slot].store(completedAfter, std::memory_order_release);
                 }
+                g_slotStates[slot].store(activeState, std::memory_order_release);
                 return slot;
             }
             g_slotStates[slot].store(0, std::memory_order_release);
         }
     }
 
-    for (std::size_t i = 0; i < kSignalSlotCount; ++i) {
-        const std::size_t slot = (start + i) % kSignalSlotCount;
-        std::uint64_t zero = 0;
-        if (g_slotStates[slot].compare_exchange_strong(
-                zero, activeState, std::memory_order_acq_rel, std::memory_order_acquire)) {
-            const std::uint64_t completed = g_slotCompletedHandlers[slot].load(std::memory_order_acquire);
-            g_slotExpectedCompletions[slot].store(completed, std::memory_order_release);
-            return slot;
-        }
-    }
-
     return kInvalidSlot;
+}
+
+void handleShutdownSignalForSlot(std::size_t slot, int sig);
+
+template <std::size_t Slot>
+void handleShutdownSignalSlot(int sig)
+{
+    handleShutdownSignalForSlot(Slot, sig);
+}
+
+template <std::size_t... Slots>
+constexpr std::array<void (*)(int), sizeof...(Slots)> makeSlotHandlers(std::index_sequence<Slots...>) noexcept
+{
+    return {&handleShutdownSignalSlot<Slots>...};
+}
+
+constexpr auto kSlotHandlers = makeSlotHandlers(std::make_index_sequence<kSignalSlotCount>{});
+
+bool otherSignalDisarmed(std::size_t slot, int sig) noexcept
+{
+    int otherSig = 0;
+    if (sig == SIGTERM) {
+        otherSig = SIGINT;
+    } else if (sig == SIGINT) {
+        otherSig = SIGTERM;
+    } else {
+        return false;
+    }
+    struct sigaction current{};
+    if (::sigaction(otherSig, nullptr, &current) != 0) {
+        return false;
+    }
+    return (current.sa_flags & SA_SIGINFO) != 0 || current.sa_handler != kSlotHandlers[slot];
 }
 
 struct HandlerExitGuard {
@@ -206,13 +233,23 @@ void handleShutdownSignalForSlot(std::size_t slot, int sig)
         if (decodeGeneration(state) != initialGeneration || (state & kTeardownBit) != 0) {
             return;
         }
-        if ((state & kSignalReceivedBit) != 0) {
+        bool otherDelivered = false;
+        if ((state & kSignalReceivedBit) == 0
+            && (state & kBothInstalledBit) != 0
+            && otherSignalDisarmed(slot, sig)) {
+            state = slotState.load(std::memory_order_acquire);
+            if (decodeGeneration(state) != initialGeneration || (state & kTeardownBit) != 0) {
+                return;
+            }
+            otherDelivered = true;
+        }
+        if ((state & kSignalReceivedBit) != 0 || otherDelivered) {
             if (decodeTerminatingCount(state) == kMaxTerminatingCount) {
                 return;
             }
             if (!slotState.compare_exchange_weak(
                     state,
-                    state + kTerminatingUnit,
+                    (state | kSignalReceivedBit) + kTerminatingUnit,
                     std::memory_order_acq_rel,
                     std::memory_order_acquire)) {
                 continue;
@@ -250,20 +287,6 @@ void handleShutdownSignalForSlot(std::size_t slot, int sig)
         (void)written;
     }
 }
-
-template <std::size_t Slot>
-void handleShutdownSignalSlot(int sig)
-{
-    handleShutdownSignalForSlot(Slot, sig);
-}
-
-template <std::size_t... Slots>
-constexpr std::array<void (*)(int), sizeof...(Slots)> makeSlotHandlers(std::index_sequence<Slots...>) noexcept
-{
-    return {&handleShutdownSignalSlot<Slots>...};
-}
-
-constexpr auto kSlotHandlers = makeSlotHandlers(std::make_index_sequence<kSignalSlotCount>{});
 
 } // namespace
 
@@ -316,36 +339,39 @@ ShutdownSignalGuard::ShutdownSignalGuard(QObject *parent, std::function<void()> 
     if (::sigaction(SIGINT, &action, &m_oldInt) == 0) {
         m_installedInt = true;
     }
+    if (m_installedTerm && m_installedInt) {
+        g_slotStates[m_slot].fetch_or(kBothInstalledBit, std::memory_order_release);
+    }
 }
 
 ShutdownSignalGuard::~ShutdownSignalGuard()
 {
-    const bool hasSlot = m_slot < kSignalSlotCount && m_generation != 0;
-    if (hasSlot) {
-        auto &slotState = g_slotStates[m_slot];
-        std::uint64_t state = slotState.load(std::memory_order_acquire);
-        while (decodeGeneration(state) == m_generation && (state & kTeardownBit) == 0) {
-            if (slotState.compare_exchange_weak(
-                    state,
-                    state | kTeardownBit,
-                    std::memory_order_acq_rel,
-                    std::memory_order_acquire)) {
-                state |= kTeardownBit;
-                break;
-            }
+    if (m_slot >= kSignalSlotCount || m_generation == 0) {
+        return;
+    }
+
+    auto &slotState = g_slotStates[m_slot];
+    std::uint64_t state = slotState.load(std::memory_order_acquire);
+    while (decodeGeneration(state) == m_generation && (state & kTeardownBit) == 0) {
+        if (slotState.compare_exchange_weak(
+                state,
+                state | kTeardownBit,
+                std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+            state |= kTeardownBit;
+            break;
         }
-        while (decodeGeneration(state) == m_generation && decodeTerminatingCount(state) != 0) {
-            ::sched_yield();
-            state = slotState.load(std::memory_order_acquire);
-        }
+    }
+    while (decodeGeneration(state) == m_generation && decodeTerminatingCount(state) != 0) {
+        ::sched_yield();
+        state = slotState.load(std::memory_order_acquire);
     }
 
     std::uint64_t dispatched = 0;
-    const auto expectedHandler = hasSlot ? kSlotHandlers[m_slot] : nullptr;
+    const auto expectedHandler = kSlotHandlers[m_slot];
     if (m_installedTerm) {
         struct sigaction previousTerm{};
         const bool stillInstalled = ::sigaction(SIGTERM, &m_oldTerm, &previousTerm) == 0
-            && expectedHandler != nullptr
             && (previousTerm.sa_flags & SA_SIGINFO) == 0
             && previousTerm.sa_handler == expectedHandler;
         if (!stillInstalled) {
@@ -355,7 +381,6 @@ ShutdownSignalGuard::~ShutdownSignalGuard()
     if (m_installedInt) {
         struct sigaction previousInt{};
         const bool stillInstalled = ::sigaction(SIGINT, &m_oldInt, &previousInt) == 0
-            && expectedHandler != nullptr
             && (previousInt.sa_flags & SA_SIGINFO) == 0
             && previousInt.sa_handler == expectedHandler;
         if (!stillInstalled) {
@@ -363,17 +388,14 @@ ShutdownSignalGuard::~ShutdownSignalGuard()
         }
     }
 
-    if (hasSlot) {
-        if (dispatched != 0) {
-            g_slotExpectedCompletions[m_slot].fetch_add(dispatched, std::memory_order_acq_rel);
-        }
-        auto &slotState = g_slotStates[m_slot];
-        std::uint64_t state = slotState.load(std::memory_order_acquire);
-        while (decodeGeneration(state) == m_generation) {
-            if (slotState.compare_exchange_weak(
-                    state, 0, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                break;
-            }
+    if (dispatched != 0) {
+        g_slotExpectedCompletions[m_slot].fetch_add(dispatched, std::memory_order_acq_rel);
+    }
+    state = slotState.load(std::memory_order_acquire);
+    while (decodeGeneration(state) == m_generation) {
+        if (slotState.compare_exchange_weak(
+                state, 0, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            break;
         }
     }
 

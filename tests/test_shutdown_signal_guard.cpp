@@ -6,15 +6,18 @@
 #include <QScopeGuard>
 #include <QTest>
 
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
+#include <fcntl.h>
 #include <memory>
 #include <pthread.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <vector>
 
 namespace {
 
@@ -22,9 +25,15 @@ std::atomic<bool> g_hookEntered{false};
 std::atomic<bool> g_hookRelease{false};
 std::atomic<ssize_t> g_hookResult{0};
 std::atomic<int> g_hookErrno{-1};
+constexpr std::size_t kQuarantineSlotCount = 128;
+
 std::atomic<bool> g_beforeLoadEntered{false};
 std::atomic<bool> g_beforeLoadRelease{false};
 std::atomic<int> g_beforeLoadSignal{0};
+std::atomic<int> g_beforeLoadPauseSig{0};
+std::atomic<int> g_multiBeforeLoadSignal{0};
+std::atomic<int> g_multiBeforeLoadEntered{0};
+std::array<std::atomic<int>, kQuarantineSlotCount> g_multiBeforeLoadReadFds{};
 std::atomic<bool> g_beforeClaimEntered{false};
 std::atomic<bool> g_beforeClaimRelease{false};
 std::atomic<bool> g_beforeTerminateEntered{false};
@@ -56,6 +65,44 @@ void pausedBeforeLoadHook(int sig)
     g_beforeLoadSignal.store(sig, std::memory_order_release);
     g_beforeLoadEntered.store(true, std::memory_order_release);
     while (!g_beforeLoadRelease.load(std::memory_order_acquire)) {
+    }
+}
+
+void pausedBeforeLoadForSigHook(int sig)
+{
+    if (sig != g_beforeLoadPauseSig.load(std::memory_order_acquire)) {
+        return;
+    }
+    g_beforeLoadSignal.store(sig, std::memory_order_release);
+    g_beforeLoadEntered.store(true, std::memory_order_release);
+    while (!g_beforeLoadRelease.load(std::memory_order_acquire)) {
+    }
+}
+
+void multiPausedBeforeLoadHook(int sig)
+{
+    const int targetSig = g_multiBeforeLoadSignal.load(std::memory_order_acquire);
+    if (targetSig != 0 && sig != targetSig) {
+        return;
+    }
+    const int index = g_multiBeforeLoadEntered.fetch_add(1, std::memory_order_acq_rel);
+    if (index < 0 || static_cast<std::size_t>(index) >= kQuarantineSlotCount) {
+        return;
+    }
+    const int readFd = g_multiBeforeLoadReadFds[static_cast<std::size_t>(index)].load(std::memory_order_acquire);
+    if (readFd < 0) {
+        return;
+    }
+    char byte = 0;
+    for (;;) {
+        const ssize_t n = ::read(readFd, &byte, 1);
+        if (n > 0) {
+            break;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        break;
     }
 }
 
@@ -198,6 +245,54 @@ int runTeardownContentionChild(int argc, char **argv, int firstSig, int secondSi
     ::_exit(6);
 }
 
+int runOverlappingCrossSignalChild(int argc, char **argv, int firstSig, int secondSig)
+{
+    QCoreApplication app(argc, argv);
+    sigset_t both{};
+    sigemptyset(&both);
+    sigaddset(&both, SIGTERM);
+    sigaddset(&both, SIGINT);
+    ::pthread_sigmask(SIG_BLOCK, &both, nullptr);
+
+    int calls = 0;
+    ShutdownSignalGuard guard(&app, [&] { ++calls; });
+
+    g_beforeLoadPauseSig.store(firstSig, std::memory_order_release);
+    g_beforeLoadEntered.store(false, std::memory_order_release);
+    g_beforeLoadRelease.store(false, std::memory_order_release);
+    g_beforeLoadSignal.store(0, std::memory_order_release);
+    ShutdownSignalGuard::setBeforeLoadFnForTesting(&pausedBeforeLoadForSigHook);
+
+    std::thread worker([firstSig] {
+        sigset_t unblockFirst{};
+        sigemptyset(&unblockFirst);
+        sigaddset(&unblockFirst, firstSig);
+        ::pthread_sigmask(SIG_UNBLOCK, &unblockFirst, nullptr);
+        ::pthread_kill(::pthread_self(), firstSig);
+    });
+
+    const auto hookDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!g_beforeLoadEntered.load(std::memory_order_acquire)
+           && std::chrono::steady_clock::now() < hookDeadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (!g_beforeLoadEntered.load(std::memory_order_acquire)
+        || g_beforeLoadSignal.load(std::memory_order_acquire) != firstSig) {
+        ::_exit(4);
+    }
+
+    // Keep the first signal paused before its first state load while raising
+    // the second cross-signal on another thread. Forced termination must occur
+    // synchronously with secondSig before raise() returns.
+    sigset_t unblockSecond{};
+    sigemptyset(&unblockSecond);
+    sigaddset(&unblockSecond, secondSig);
+    ::pthread_sigmask(SIG_UNBLOCK, &unblockSecond, nullptr);
+    ::raise(secondSig);
+
+    ::_exit(5);
+}
+
 int waitForChildTermination(const char *mode)
 {
     const QByteArray exe = QFile::encodeName(QCoreApplication::applicationFilePath());
@@ -242,6 +337,7 @@ private:
     void runDelayedWriteScenario(DelayedWriteOrder order);
     void runDelayedClaimScenario(DelayedClaimOrder order);
     void runDelayedBeforeLoadScenario(int firstSig, int secondSig, bool signalSuccessorFirst, int intermediateGuards);
+    void runFullQuarantineScenario(int firstSig, int secondSig);
     void runTeardownWaitsForForcedTerminationScenario(int firstSig, int secondSig);
 
 private slots:
@@ -257,6 +353,8 @@ private slots:
     void delayedCrossSignalIntThenTermBeforeLoadNeverWakesIdleSuccessor();
     void delayedCrossSignalIntThenTermBeforeLoadNeverTerminatesSignaledSuccessor();
     void delayedBeforeLoadSkipsQuarantinedSlotAcrossRingWrap();
+    void fullSlotQuarantineRefusesReuseUntilHandlerCompletesTermThenInt();
+    void fullSlotQuarantineRefusesReuseUntilHandlerCompletesIntThenTerm();
     void teardownWaitsForInFlightForcedTerminationTermThenInt();
     void teardownWaitsForInFlightForcedTerminationIntThenTerm();
     void firstSignalInvokesCallback();
@@ -265,6 +363,8 @@ private slots:
     void secondSigintTerminatesWithSigint();
     void crossSignalTermThenIntTerminatesWithSigint();
     void crossSignalIntThenTermTerminatesWithSigterm();
+    void overlappingCrossSignalTermThenIntTerminatesSynchronouslyWithSigint();
+    void overlappingCrossSignalIntThenTermTerminatesSynchronouslyWithSigterm();
     void forcedTerminationDuringTeardownTerminatesSynchronouslyTermThenInt();
     void forcedTerminationDuringTeardownTerminatesSynchronouslyIntThenTerm();
 };
@@ -918,6 +1018,221 @@ void ShutdownSignalGuardTest::delayedBeforeLoadSkipsQuarantinedSlotAcrossRingWra
     runDelayedBeforeLoadScenario(SIGTERM, SIGINT, true, 140);
 }
 
+void ShutdownSignalGuardTest::runFullQuarantineScenario(int firstSig, int secondSig)
+{
+    struct sigaction customTerm{};
+    customTerm.sa_handler = &sentinelSignalHandler;
+    sigemptyset(&customTerm.sa_mask);
+    sigaddset(&customTerm.sa_mask, SIGUSR1);
+    customTerm.sa_flags = SA_NODEFER;
+
+    struct sigaction customInt{};
+    customInt.sa_handler = &sentinelSignalHandler;
+    sigemptyset(&customInt.sa_mask);
+    sigaddset(&customInt.sa_mask, SIGUSR2);
+    customInt.sa_flags = SA_RESTART;
+
+    struct sigaction originalTerm{};
+    struct sigaction originalInt{};
+    QCOMPARE(::sigaction(SIGTERM, &customTerm, &originalTerm), 0);
+    QCOMPARE(::sigaction(SIGINT, &customInt, &originalInt), 0);
+    const auto restoreOriginalActions = qScopeGuard([&] {
+        ::sigaction(SIGTERM, &originalTerm, nullptr);
+        ::sigaction(SIGINT, &originalInt, nullptr);
+    });
+
+    struct sigaction installedTerm{};
+    struct sigaction installedInt{};
+    QCOMPARE(::sigaction(SIGTERM, nullptr, &installedTerm), 0);
+    QCOMPARE(::sigaction(SIGINT, nullptr, &installedInt), 0);
+
+    sigset_t blockBoth{};
+    sigemptyset(&blockBoth);
+    sigaddset(&blockBoth, SIGTERM);
+    sigaddset(&blockBoth, SIGINT);
+    sigset_t previousMask{};
+    QCOMPARE(::pthread_sigmask(SIG_BLOCK, &blockBoth, &previousMask), 0);
+    const auto restoreMask = qScopeGuard([&] {
+        ::pthread_sigmask(SIG_SETMASK, &previousMask, nullptr);
+    });
+
+    std::array<int, kQuarantineSlotCount> readFds{};
+    std::array<int, kQuarantineSlotCount> writeFds{};
+    readFds.fill(-1);
+    writeFds.fill(-1);
+    for (std::size_t i = 0; i < kQuarantineSlotCount; ++i) {
+        g_multiBeforeLoadReadFds[i].store(-1, std::memory_order_release);
+    }
+
+    const auto closePipes = qScopeGuard([&] {
+        for (std::size_t i = 0; i < kQuarantineSlotCount; ++i) {
+            g_multiBeforeLoadReadFds[i].store(-1, std::memory_order_release);
+            if (readFds[i] >= 0) {
+                ::close(readFds[i]);
+                readFds[i] = -1;
+            }
+            if (writeFds[i] >= 0) {
+                ::close(writeFds[i]);
+                writeFds[i] = -1;
+            }
+        }
+    });
+
+    for (std::size_t i = 0; i < kQuarantineSlotCount; ++i) {
+        int fds[2]{-1, -1};
+        QCOMPARE(::pipe2(fds, O_CLOEXEC), 0);
+        readFds[i] = fds[0];
+        writeFds[i] = fds[1];
+        g_multiBeforeLoadReadFds[i].store(readFds[i], std::memory_order_release);
+    }
+
+    g_multiBeforeLoadSignal.store(secondSig, std::memory_order_release);
+    g_multiBeforeLoadEntered.store(0, std::memory_order_release);
+
+    const auto previousBeforeLoad = ShutdownSignalGuard::setBeforeLoadFnForTesting(nullptr);
+    const auto restoreBeforeLoad = qScopeGuard([&] {
+        ShutdownSignalGuard::setBeforeLoadFnForTesting(previousBeforeLoad);
+    });
+
+    std::vector<std::thread> workers;
+    workers.reserve(kQuarantineSlotCount);
+    std::array<bool, kQuarantineSlotCount> released{};
+    released.fill(false);
+
+    const auto releaseWorker = [&](std::size_t index) {
+        if (index < kQuarantineSlotCount && !released[index]) {
+            released[index] = true;
+            if (writeFds[index] >= 0) {
+                const char wake = 1;
+                const ssize_t written = ::write(writeFds[index], &wake, 1);
+                (void)written;
+            }
+        }
+        if (index < workers.size() && workers[index].joinable()) {
+            workers[index].join();
+        }
+    };
+
+    const auto joinWorkers = qScopeGuard([&] {
+        for (std::size_t i = 0; i < kQuarantineSlotCount; ++i) {
+            releaseWorker(i);
+        }
+    });
+
+    sigset_t unblockFirst{};
+    sigemptyset(&unblockFirst);
+    sigaddset(&unblockFirst, firstSig);
+
+    void (*oldestHandler)(int) = nullptr;
+    for (std::size_t i = 0; i < kQuarantineSlotCount; ++i) {
+        int guardCalls = 0;
+        auto guard = std::make_unique<ShutdownSignalGuard>(this, [&] { ++guardCalls; });
+
+        struct sigaction activeFirst{};
+        struct sigaction activeSecond{};
+        QCOMPARE(::sigaction(firstSig, nullptr, &activeFirst), 0);
+        QCOMPARE(::sigaction(secondSig, nullptr, &activeSecond), 0);
+        QVERIFY(activeFirst.sa_handler != SIG_DFL && activeFirst.sa_handler != &sentinelSignalHandler);
+        QVERIFY(activeSecond.sa_handler != SIG_DFL && activeSecond.sa_handler != &sentinelSignalHandler);
+        if (i == 0) {
+            oldestHandler = activeSecond.sa_handler;
+        }
+
+        QCOMPARE(::pthread_sigmask(SIG_UNBLOCK, &unblockFirst, nullptr), 0);
+        QCOMPARE(::raise(firstSig), 0);
+        const auto callbackDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (guardCalls == 0 && std::chrono::steady_clock::now() < callbackDeadline) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+        }
+        QCOMPARE(guardCalls, 1);
+        QCOMPARE(::pthread_sigmask(SIG_BLOCK, &unblockFirst, nullptr), 0);
+
+        ShutdownSignalGuard::setBeforeLoadFnForTesting(&multiPausedBeforeLoadHook);
+        workers.emplace_back([secondSig] {
+            sigset_t unblockSecond{};
+            sigemptyset(&unblockSecond);
+            sigaddset(&unblockSecond, secondSig);
+            ::pthread_sigmask(SIG_UNBLOCK, &unblockSecond, nullptr);
+            ::pthread_kill(::pthread_self(), secondSig);
+        });
+
+        const int expectedEntered = static_cast<int>(i + 1);
+        const auto enterDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (g_multiBeforeLoadEntered.load(std::memory_order_acquire) < expectedEntered
+               && std::chrono::steady_clock::now() < enterDeadline) {
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+        QCOMPARE(g_multiBeforeLoadEntered.load(std::memory_order_acquire), expectedEntered);
+
+        guard.reset();
+        ShutdownSignalGuard::setBeforeLoadFnForTesting(previousBeforeLoad);
+    }
+
+    verifyRestoredAction(SIGTERM, installedTerm, SIGUSR1, SIGUSR2);
+    verifyRestoredAction(SIGINT, installedInt, SIGUSR2, SIGUSR1);
+
+    // With all signal slots quarantined, a new guard must refuse to steal a
+    // quarantined slot and leave the prior signal dispositions untouched.
+    int guard129Calls = 0;
+    auto guard129 = std::make_unique<ShutdownSignalGuard>(this, [&] { ++guard129Calls; });
+    verifyRestoredAction(SIGTERM, installedTerm, SIGUSR1, SIGUSR2);
+    verifyRestoredAction(SIGINT, installedInt, SIGUSR2, SIGUSR1);
+
+    // Releasing a quarantined handler while the unattached 129th guard is live
+    // must neither wake nor terminate it, and must free that slot for reuse.
+    releaseWorker(0);
+    QTest::qWait(50);
+    QCOMPARE(guard129Calls, 0);
+    verifyRestoredAction(SIGTERM, installedTerm, SIGUSR1, SIGUSR2);
+    verifyRestoredAction(SIGINT, installedInt, SIGUSR2, SIGUSR1);
+
+    guard129.reset();
+    verifyRestoredAction(SIGTERM, installedTerm, SIGUSR1, SIGUSR2);
+    verifyRestoredAction(SIGINT, installedInt, SIGUSR2, SIGUSR1);
+
+    // A subsequent guard must immediately acquire the newly completed slot and
+    // handle a real SIGTERM cleanly once while other slots remain quarantined.
+    int guard130Calls = 0;
+    auto guard130 = std::make_unique<ShutdownSignalGuard>(this, [&] { ++guard130Calls; });
+
+    struct sigaction guard130Term{};
+    struct sigaction guard130Int{};
+    QCOMPARE(::sigaction(SIGTERM, nullptr, &guard130Term), 0);
+    QCOMPARE(::sigaction(SIGINT, nullptr, &guard130Int), 0);
+    QVERIFY(guard130Term.sa_handler == oldestHandler);
+    QVERIFY(guard130Int.sa_handler == oldestHandler);
+
+    releaseWorker(1);
+    QTest::qWait(50);
+    QCOMPARE(guard130Calls, 0);
+
+    sigset_t unblockTerm{};
+    sigemptyset(&unblockTerm);
+    sigaddset(&unblockTerm, SIGTERM);
+    QCOMPARE(::pthread_sigmask(SIG_UNBLOCK, &unblockTerm, nullptr), 0);
+    QCOMPARE(::raise(SIGTERM), 0);
+    QTRY_COMPARE(guard130Calls, 1);
+    QCOMPARE(::pthread_sigmask(SIG_BLOCK, &unblockTerm, nullptr), 0);
+
+    releaseWorker(2);
+    QTest::qWait(50);
+    QCOMPARE(guard130Calls, 1);
+
+    guard130.reset();
+    verifyRestoredAction(SIGTERM, installedTerm, SIGUSR1, SIGUSR2);
+    verifyRestoredAction(SIGINT, installedInt, SIGUSR2, SIGUSR1);
+}
+
+void ShutdownSignalGuardTest::fullSlotQuarantineRefusesReuseUntilHandlerCompletesTermThenInt()
+{
+    runFullQuarantineScenario(SIGTERM, SIGINT);
+}
+
+void ShutdownSignalGuardTest::fullSlotQuarantineRefusesReuseUntilHandlerCompletesIntThenTerm()
+{
+    runFullQuarantineScenario(SIGINT, SIGTERM);
+}
+
 void ShutdownSignalGuardTest::teardownWaitsForInFlightForcedTerminationTermThenInt()
 {
     runTeardownWaitsForForcedTerminationScenario(SIGTERM, SIGINT);
@@ -999,6 +1314,22 @@ void ShutdownSignalGuardTest::crossSignalIntThenTermTerminatesWithSigterm()
     QCOMPARE(WTERMSIG(status), SIGTERM);
 }
 
+void ShutdownSignalGuardTest::overlappingCrossSignalTermThenIntTerminatesSynchronouslyWithSigint()
+{
+    const int status = waitForChildTermination("overlap-term-int");
+    QVERIFY(status >= 0);
+    QVERIFY2(WIFSIGNALED(status), qPrintable(QStringLiteral("Expected signal termination, status=%1").arg(status)));
+    QCOMPARE(WTERMSIG(status), SIGINT);
+}
+
+void ShutdownSignalGuardTest::overlappingCrossSignalIntThenTermTerminatesSynchronouslyWithSigterm()
+{
+    const int status = waitForChildTermination("overlap-int-term");
+    QVERIFY(status >= 0);
+    QVERIFY2(WIFSIGNALED(status), qPrintable(QStringLiteral("Expected signal termination, status=%1").arg(status)));
+    QCOMPARE(WTERMSIG(status), SIGTERM);
+}
+
 void ShutdownSignalGuardTest::forcedTerminationDuringTeardownTerminatesSynchronouslyTermThenInt()
 {
     const int status = waitForChildTermination("teardown-term-int");
@@ -1029,6 +1360,12 @@ int main(int argc, char **argv)
     }
     if (childMode == "int-term") {
         return runSignalTerminationChild(argc, argv, SIGINT, SIGTERM, true);
+    }
+    if (childMode == "overlap-term-int") {
+        return runOverlappingCrossSignalChild(argc, argv, SIGTERM, SIGINT);
+    }
+    if (childMode == "overlap-int-term") {
+        return runOverlappingCrossSignalChild(argc, argv, SIGINT, SIGTERM);
     }
     if (childMode == "teardown-term-int") {
         return runTeardownContentionChild(argc, argv, SIGTERM, SIGINT);
