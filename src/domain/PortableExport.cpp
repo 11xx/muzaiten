@@ -470,7 +470,6 @@ try {
     options.reader.structure.profile = ValueProfile::Muzaiten;
     options.reader.structure.decodedBudget = 256ULL << 20;
     options.cancelled = [&] { return stop() || (command.cancelled && command.cancelled->load()); };
-    options.reader.cancelled = options.cancelled;
     TransformContext context(options);
     TransformRecords records(&context.memory);
     ExportNames knownDerived(&context.memory);

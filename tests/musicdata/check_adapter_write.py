@@ -386,6 +386,19 @@ def held_occurrence_subject(store, _):
     prop_write, = invoke(store, DEFAULT | {"subject": o4, "kind": "test.place-proposal/1",
                                            "value": "on-proposal", "edit": identity("edit", 3)})["minted"]
     assert prop_write["subject"] == o1 and prop_write["supersedes"] == []
+    # Occurrence lookup joins identities to places using both primary keys.
+    with sqlite3.connect(store.database) as db:
+        plan = [
+            row[3]
+            for row in db.execute(
+                "EXPLAIN QUERY PLAN SELECT p.raw FROM identities i JOIN places p "
+                "ON p.playlist=i.owner AND p.id=i.id WHERE i.id=?1 LIMIT 1",
+                (o2,),
+            ).fetchall()
+        ]
+    assert any("SEARCH i USING PRIMARY KEY" in step for step in plan), plan
+    assert any("SEARCH p USING PRIMARY KEY" in step for step in plan), plan
+    assert not any("SCAN" in step for step in plan), plan
 
 
 if __name__ == "__main__":

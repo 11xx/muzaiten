@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <fcntl.h>
+#include <memory>
 #include <unistd.h>
 
 namespace muzaiten::musicdata {
@@ -13,14 +14,24 @@ void checkCancellation(const std::function<bool()> &cancelled)
     requireRule(!cancelled || !cancelled(), "CANCELLED");
 }
 
-std::function<bool()> composeCancellation(const std::function<bool()> &first,
-    const std::function<bool()> &second)
+struct SharedCancellation {
+    std::function<bool()> first;
+    std::function<bool()> second;
+
+    bool operator()() const
+    {
+        return (first && first()) || (second && second());
+    }
+};
+
+// Share one live cancellation state across transform checkpoints, I/O buffers,
+// and by-value reader copies so stateful predicates are never duplicated.
+std::function<bool()> shareCancellation(std::function<bool()> first, std::function<bool()> second)
 {
-    if (!first)
-        return second;
-    if (!second)
-        return first;
-    return [first, second] { return first() || second(); };
+    if (!first && !second)
+        return {};
+    auto state = std::make_shared<SharedCancellation>(SharedCancellation{std::move(first), std::move(second)});
+    return [state = std::move(state)] { return (*state)(); };
 }
 
 void checkOutputIo(bool ok)
@@ -35,9 +46,9 @@ void checkOutputIo(bool ok)
 TransformContext::TransformContext(const TransformOptions &settings)
     : options(settings), memory(settings.limits.retainedBytes)
 {
-    auto combined = composeCancellation(options.cancelled, options.reader.cancelled);
-    options.cancelled = combined;
-    options.reader.cancelled = std::move(combined);
+    auto shared = shareCancellation(std::move(options.cancelled), std::move(options.reader.cancelled));
+    options.cancelled = shared;
+    options.reader.cancelled = std::move(shared);
 }
 
 void TransformContext::checkpoint() const

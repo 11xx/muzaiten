@@ -226,71 +226,179 @@ def bundle_dependencies(files):
     assert claims[0]["value"] == {"member": "duration_ms", "value": 2000}
     out.unlink()
 
-    # Sharing MLB sections carry personal-class fields that are unclassified on
-    # MZT headers; extraction redacts them and strips dangling source indices.
-    def sharing_mlb(name, included, sec_body, *section_records):
-        hdr = archive_header("mlb", 1, playlists=[playlist])
+    # Sharing MLB extraction enforces the tip's MZT disclosure policy across
+    # inherited header and body records while preserving admitted history,
+    # references, and occurrence order.
+    def sharing_delta(name, base_file, generation_n, included):
+        hdr = archive_header("mlb", generation_n)
         hdr["header"]["profile"] = "sharing"
         hdr["header"]["projection"] = {"included": included}
         hdr["header"]["coverage"] = {"current_state": "partial", "causal_history": "complete"}
-        return files.document(name, "mlb", [hdr, row("recording"), {"section": sec_body}, *section_records])
+        hdr["header"]["base"] = {
+            "generation": identity("generation", 1),
+            "sha256": {"$bytes": digest(files.fixture, base_file.read_bytes())},
+        }
+        return files.document(name, "mlb", [hdr])
 
+    listener = identity("listener")
+    artist2 = identity("artist", 2)
+    recording2 = identity("recording", 2)
+    release = identity("release")
+    track = identity("track")
+    listing = identity("listing")
+    share_root_hdr = archive_header("mlb", 1, listeners=[listener], playlists=[playlist])
+    share_root_hdr["header"]["profile"] = "sharing"
+    share_root_hdr["header"]["projection"] = {"included": ["personal", "unclassified"]}
+    share_root_hdr["header"]["coverage"] = {"current_state": "partial", "causal_history": "complete"}
     personal_sec = {
         "playlist": playlist, "revision": identity("revision", 2), "kind": "playlist",
         "sources": [{"locator": "s0"}], "partial": ["p0"], "losses": ["l0"],
         "base_revision": identity("revision", 9),
         "visibility": "unlisted", "collaborative": True, "voting": False, "history": "full",
+        "extensions": {"test.sec": 1},
     }
-    former_personal = {"former": {"id": identity("occurrence", 2), "recording": recording, "status": "resolved",
-                                  "display": {}, "source": {"$withheld": "unclassified"}}}
-    ver_rec = row("version", observed=[0, 1], sources=[0])
-    rev_open = row("revision", 1, cause="first-source-version", order=[0, 1], version=0)
-    rev_remove = row("revision", 2, cause="remove", order=[[0, 1]], occurrence=1)
+    occ3 = row("occurrence", 3, recording=recording, status="resolved", display={"title": "First"},
+               text="first note", fields=[["k", "v"]], source={"source": 0, "raw": "passage"},
+               extensions={"test.occ": 1})
+    occ1 = row("occurrence", 1, recording=recording, status="resolved", display={"title": "Second"},
+               source={"source": 0, "raw": "second"})
+    former2 = {"former": {"id": identity("occurrence", 2), "recording": recording2, "status": "resolved",
+                          "display": {}, "text": "former note", "source": {"source": 0, "raw": "former passage"}}}
+    ver_rec = row("version", observed=[0, 1, 2], sources=[0], extensions={"test.ver": 1})
+    rev_open = row("revision", 1, cause="first-source-version", order=[0, 1, 2], version=0, extensions={"test.rev": 1})
+    rev_remove = row("revision", 2, cause="remove", order=[[0, 2]], occurrence=2)
     traces = [
-        {"trace": {"occurrence": 0, "episodes": [{"id": identity("episode", 1), "version": 0}]}},
-        {"trace": {"occurrence": 1, "episodes": [{"id": identity("episode", 2), "version": 0, "closed": 1}]}},
+        {"trace": {"occurrence": 0, "episodes": [{"id": identity("episode", 1), "version": 0}],
+                   "added_at": [{"episode": 0, "version": 0, "position": 1, "text": "2026-01-01"}],
+                   "extensions": {"test.tr": 1}}},
+        {"trace": {"occurrence": 1, "episodes": [{"id": identity("episode", 2), "version": 0}]}},
+        {"trace": {"occurrence": 2, "episodes": [{"id": identity("episode", 3), "version": 0, "closed": 1}]}},
     ]
-    base_rec = {"baseline": {"order": [0, 1]}}
-    sharing_personal = sharing_mlb("sharing-personal.mlb", ["personal"], personal_sec,
-                                   *places(recording, 1), former_personal, ver_rec, rev_open, rev_remove, *traces, base_rec)
-    files.run("extract", sharing_personal, playlist, out)
+    base_rec = {"baseline": {"order": [0, 1, 2], "extensions": {"test.base": 1}}}
+    bindings = sorted(
+        [
+            {"binding": {"service": "example", "account": {"$withheld": "private"},
+                         "key": {"$withheld": "private"}, "baseline_revision": identity("revision", 1),
+                         "extensions": {"test.b": 1}}},
+            {"binding": {"service": "example", "account": {"$withheld": "private"},
+                         "key": {"$withheld": "private"}, "baseline_revision": identity("revision", 2),
+                         "extensions": {"test.b": 2}}},
+        ],
+        key=lambda rec: sha256(files.fixture.record(rec)[9:]).digest(),
+    )
+    pub_claim = row("evidence", 1, subject=recording, kind="claim/1", method="test", at=0,
+                    attribution={"ref": identity("evidence", 2)},
+                    value={"member": "title", "value": "Alt Title"})
+    raw_claim = row("evidence", 2, subject=identity("occurrence", 1), kind="claim/1", method="test", at=0,
+                    attribution={}, value={"member": "text", "value": "raw claim"})
+    ext_ep = {"ext": {"kind": "test.episode-note/1", "about": [identity("episode", 1)], "value": 2}}
+    ext_pl = {"ext": {"kind": "test.playlist-note/1", "about": [playlist, artist2], "value": 1}}
+    share_root = files.document("sharing-root.mlb", "mlb", [
+        share_root_hdr,
+        row("artist", name="Artist One", extensions={"test.art": 1}),
+        row("artist", 2, name="Extension-Only Artist"),
+        row("release", title="Album", media=[{"position": 1, "tracks": [
+            {"id": track, "position": 1, "title": "T1", "extensions": {"test.trk": 1}}]}]),
+        row("recording", title="Song One", extensions={"test.rec": 1}),
+        row("recording", 2, title="Former Song"),
+        row("listing", service="example", key="k1", scope="public",
+            quality=[{"codec": "flac", "extensions": {"test.q": 1}}]),
+        pub_claim, raw_claim,
+        link(1, track, recording, "plays-recording", state="accepted"),
+        link(2, listing, recording, "listing-of", state="accepted"),
+        link(3, recording, artist, "credited-to", state="accepted", extensions={"test.lnk": 1}),
+        annotation(1, recording, listener=listener, kind="rating/1", value=80, extensions={"test.ann": 1}),
+        annotation(2, recording, listener=listener, kind="test.custom/1", value="opaque"),
+        ext_ep, ext_pl,
+        {"section": personal_sec},
+        occ3, occ1, former2, ver_rec, rev_open, rev_remove, *traces, base_rec, *bindings,
+    ])
+    files.run(share_root)
+
+    # Full sharing root preserves unclassified and personal fields.
+    files.run("extract", share_root, playlist, out)
+    files.run(out)
+    extracted_both = files.inspect(out)
+    assert extracted_both[0]["header"]["sources"] == [{"locator": "s0"}]
+    assert [b["id"] for b in files.bodies(extracted_both, "occurrence")] == [
+        identity("occurrence", 3), identity("occurrence", 1)]
+    assert files.bodies(extracted_both, "occurrence")[0]["source"] == {"source": 0, "raw": "passage"}
+    assert files.bodies(extracted_both, "former")[0]["source"] == {"source": 0, "raw": "former passage"}
+    assert files.bodies(extracted_both, "version")[0]["sources"] == [0]
+    assert [a["id"] for a in files.bodies(extracted_both, "artist")] == [artist, artist2]
+    assert len(files.bodies(extracted_both, "ext")) == 2
+    out.unlink()
+
+    # Narrowing tip drops unclassified while retaining admitted personal history,
+    # references, and occurrence order, pruning unreachable records and marking
+    # dangling optional attribution references.
+    tip_personal = sharing_delta("sharing-tip-personal.mlb", share_root, 2, ["personal"])
+    files.run(tip_personal, "--base", share_root)
+    files.run("extract", tip_personal, playlist, out, "--base", share_root)
     files.run(out)
     extracted = files.inspect(out)
     out_hdr = extracted[0]["header"]
     assert out_hdr["profile"] == "sharing" and out_hdr["projection"] == {"included": ["personal"]}
-    for field in ("sources", "partial", "losses", "base_revision"):
+    for field in ("sources", "partial", "losses", "base_revision", "extensions"):
         assert out_hdr[field] == {"$withheld": "unclassified"}, (field, out_hdr)
-    assert out_hdr["visibility"] == "unlisted" and out_hdr["collaborative"] is True and out_hdr["voting"] is False
-    assert files.bodies(extracted, "former")[0]["source"] == {"$withheld": "unclassified"}
-    assert "sources" not in files.bodies(extracted, "version")[0]
+    assert out_hdr["visibility"] == "unlisted" and out_hdr["collaborative"] is True
+    assert out_hdr["voting"] is False and out_hdr["history"] == "full"
+    occs = files.bodies(extracted, "occurrence")
+    assert [b["id"] for b in occs] == [identity("occurrence", 3), identity("occurrence", 1)]
+    for field in ("text", "fields", "source", "extensions"):
+        assert occs[0][field] == {"$withheld": "unclassified"}, (field, occs[0])
+    assert occs[1]["source"] == {"$withheld": "unclassified"}
+    formers = files.bodies(extracted, "former")
+    assert len(formers) == 1 and formers[0]["id"] == identity("occurrence", 2)
+    assert formers[0]["text"] == {"$withheld": "unclassified"}
+    assert formers[0]["source"] == {"$withheld": "unclassified"}
+    versions = files.bodies(extracted, "version")
+    assert len(versions) == 1 and "sources" not in versions[0]
+    assert versions[0]["extensions"] == {"$withheld": "unclassified"}
+    assert len(files.bodies(extracted, "revision")) == 2
+    extracted_traces = files.bodies(extracted, "trace")
+    assert len(extracted_traces) == 3 and "added_at" not in extracted_traces[0]
+    assert extracted_traces[0]["extensions"] == {"$withheld": "unclassified"}
+    assert files.bodies(extracted, "baseline")[0]["extensions"] == {"$withheld": "unclassified"}
+    extracted_bindings = files.bodies(extracted, "binding")
+    assert len(extracted_bindings) == 2
+    assert all(b["extensions"] == {"$withheld": "unclassified"} for b in extracted_bindings)
+    assert [a["id"] for a in files.bodies(extracted, "artist")] == [artist]
+    assert files.bodies(extracted, "release")[0]["media"][0]["tracks"][0]["extensions"] == {
+        "$withheld": "unclassified"}
+    assert files.bodies(extracted, "listing")[0]["quality"][0]["extensions"] == {"$withheld": "unclassified"}
+    ev = files.bodies(extracted, "evidence")
+    assert [e["id"] for e in ev] == [identity("evidence", 1)]
+    assert ev[0]["attribution"]["ref"] == {"$withheld": "private"}
+    assert [a["id"] for a in files.bodies(extracted, "annotation")] == [identity("annotation", 1)]
+    assert files.bodies(extracted, "annotation")[0]["extensions"] == {"$withheld": "unclassified"}
+    assert len(files.bodies(extracted, "link")) == 3
+    assert not files.bodies(extracted, "ext")
     out.unlink()
 
-    occ_with_source = row("occurrence", 1, recording=recording, status="resolved", display={},
-                          source={"source": 0, "note": "occ"})
-    former_both = {"former": {"id": identity("occurrence", 2), "recording": recording, "status": "resolved",
-                              "display": {}, "source": {"source": 0, "note": "kept"}}}
-    sharing_both = sharing_mlb("sharing-both.mlb", ["personal", "unclassified"], personal_sec,
-                               occ_with_source, former_both, ver_rec, rev_open, rev_remove, *traces, base_rec)
-    files.run("extract", sharing_both, playlist, out)
-    files.run(out)
-    extracted_both = files.inspect(out)
-    assert extracted_both[0]["header"]["sources"] == [{"locator": "s0"}]
-    assert files.bodies(extracted_both, "occurrence")[0]["source"] == {"source": 0, "note": "occ"}
-    assert files.bodies(extracted_both, "former")[0]["source"] == {"source": 0, "note": "kept"}
-    assert files.bodies(extracted_both, "version")[0]["sources"] == [0]
-    out.unlink()
-
+    # Content-hash section revision recomputes over the redacted MZT body.
+    content_hdr = archive_header("mlb", 1, playlists=[playlist])
+    content_hdr["header"]["profile"] = "sharing"
+    content_hdr["header"]["projection"] = {"included": ["personal", "unclassified"]}
+    content_hdr["header"]["coverage"] = {"current_state": "partial", "causal_history": "complete"}
     content_sec = {
         "playlist": playlist, "revision": {"$bytes": "00" * 32}, "kind": "playlist",
         "sources": [{"locator": "s0"}],
     }
-    content_occ = row("occurrence", 1, recording=recording, status="resolved", display={})
-    # Compute the real content digest for the MLB section.
+    content_occ = row("occurrence", 1, recording=recording, status="resolved", display={},
+                      text="note", source={"source": 0, "raw": "passage"})
     content_sec["revision"] = {"$bytes": sha256(files.fixture.record(content_occ)).hexdigest()}
-    sharing_digest = sharing_mlb("sharing-digest.mlb", ["personal"], content_sec, content_occ)
-    files.run("extract", sharing_digest, playlist, out)
+    sharing_digest_root = files.document("sharing-digest-root.mlb", "mlb", [
+        content_hdr, row("recording"), {"section": content_sec}, content_occ,
+    ])
+    sharing_digest_tip = sharing_delta("sharing-digest-tip.mlb", sharing_digest_root, 2, ["personal"])
+    files.run(sharing_digest_tip, "--base", sharing_digest_root)
+    files.run("extract", sharing_digest_tip, playlist, out, "--base", sharing_digest_root)
     files.run(out)
-    assert files.inspect(out)[0]["header"]["sources"] == {"$withheld": "unclassified"}
+    digest_out = files.inspect(out)
+    assert digest_out[0]["header"]["sources"] == {"$withheld": "unclassified"}
+    assert files.bodies(digest_out, "occurrence")[0]["text"] == {"$withheld": "unclassified"}
+    assert files.bodies(digest_out, "occurrence")[0]["source"] == {"$withheld": "unclassified"}
     out.unlink()
 
 
@@ -526,7 +634,11 @@ def resources(files, controls):
     target.unlink()
     cancelled = files.root / "cancel"
     cancelled.mkdir()
-    subprocess.run([controls, source, cancelled], check=True, timeout=20)
+    alias_vector = files.input(
+        "alias-external-endpoint.mzt",
+        files.contract.extractfile("vectors/valid/alias-external-endpoint/doc.mzt").read(),
+    )
+    subprocess.run([controls, source, cancelled, alias_vector], check=True, timeout=20)
     assert not list(files.root.glob(".mdm-stage-*"))
     print("Route boundary, late corruption, cancellation, budget and publication controls passed")
 

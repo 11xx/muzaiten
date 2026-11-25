@@ -96,7 +96,6 @@ DocumentRead readPortableInput(const std::filesystem::path &tip,
     options.reader.structure.profile = ValueProfile::Muzaiten;
     options.reader.structure.decodedBudget = limits.decodedBytes;
     options.reader.retainedBudget = limits.graphBytes;
-    options.reader.cancelled = cancelled;
     options.cancelled = cancelled;
     TransformContext context(options);
     RegularInput file;

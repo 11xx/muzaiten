@@ -32,9 +32,10 @@ void requiresRule(const char *rule, Work work)
 int main(int argc, char **argv)
 try {
     static_assert(mztRouteSerializedLimit == 1073741824);
-    if (argc != 3)
+    if (argc != 3 && argc != 4)
         return 1;
     const fs::path input(argv[1]), directory(argv[2]);
+    const fs::path aliasInput = argc == 4 ? fs::path(argv[3]) : input;
     const auto limit = fs::file_size(input);
     unsigned reads = 0;
     try {
@@ -185,6 +186,83 @@ try {
         });
         if (!projectReaderHit || !fs::is_empty(directory))
             return 14;
+
+        // Stateful predicates share one live instance across transform I/O and
+        // strict reader checkpoints without copying mutable state.
+        const auto aliasLimit = fs::file_size(aliasInput);
+        requiresRule("CANCELLED", [&] {
+            (void)readMztForImport(aliasInput, {}, [n = 0]() mutable { return ++n >= 16; }, aliasLimit);
+        });
+        unsigned statefulCalls = 0;
+        requiresRule("CANCELLED", [&] {
+            (void)readMztForImport(aliasInput, {}, [n = 0, &statefulCalls]() mutable {
+                ++statefulCalls;
+                return ++n >= 16;
+            }, aliasLimit);
+        });
+        if (statefulCalls != 16)
+            return 15;
+
+        // readPortableInput polls its single predicate once per checkpoint and
+        // shares stateful predicate state across I/O and strict validation.
+        PortableInputLimits aliasBounds;
+        aliasBounds.mztBytes = aliasLimit;
+        unsigned missingPolls = 0;
+        Records missingRecords;
+        requiresRule("FRAME-IO", [&] {
+            (void)readPortableInput(directory / "absent.mzt", {}, missingRecords, [&] {
+                ++missingPolls;
+                return false;
+            }, aliasBounds);
+        });
+        if (missingPolls != 1)
+            return 16;
+
+        unsigned portableCalls = 0;
+        Records portableRecords;
+        requiresRule("CANCELLED", [&] {
+            (void)readPortableInput(aliasInput, {}, portableRecords, [n = 0, &portableCalls]() mutable {
+                ++portableCalls;
+                return ++n >= 16;
+            }, aliasBounds);
+        });
+        if (portableCalls != 16)
+            return 17;
+
+        // Distinct transform and reader predicates both remain active with
+        // single-poll evaluation and short-circuiting.
+        {
+            unsigned firstCalls = 0, secondCalls = 0;
+            ReaderOptions readerOpts;
+            readerOpts.cancelled = [n = 0, &secondCalls]() mutable {
+                ++secondCalls;
+                return ++n >= 10;
+            };
+            requiresRule("CANCELLED", [&] {
+                (void)readMztForImport(aliasInput, readerOpts, [n = 0, &firstCalls]() mutable {
+                    ++firstCalls;
+                    return ++n >= 20;
+                }, aliasLimit);
+            });
+            if (firstCalls != 10 || secondCalls != 10)
+                return 18;
+        }
+        {
+            unsigned firstCalls = 0, secondCalls = 0;
+            ReaderOptions readerOpts;
+            readerOpts.cancelled = [n = 0, &secondCalls]() mutable {
+                ++secondCalls;
+                return ++n >= 15;
+            };
+            requiresRule("CANCELLED", [&] {
+                (void)readMztForImport(aliasInput, readerOpts, [n = 0, &firstCalls]() mutable {
+                    ++firstCalls;
+                    return ++n >= 8;
+                }, aliasLimit);
+            });
+            if (firstCalls != 8 || secondCalls != 7)
+                return 19;
+        }
     }
 
     // MLB sharing projection tracks each active section's redacted sources table.

@@ -86,7 +86,7 @@ ViewHoldings::ViewHoldings(AdapterDatabase &database, TransformContext &owner)
     : db(database), context(owner), version(db.schemaVersion()), byId(db, "SELECT raw FROM holdings WHERE key=?1"),
       extension(db, "SELECT 1 FROM identities i JOIN holdings h ON h.key=i.id WHERE i.id=?1 AND i.kind='ext'"),
       trackOwner(db, "SELECT owner FROM identities WHERE id=?1 AND kind='track'"),
-      placeById(db, "SELECT raw FROM places WHERE id=?1 LIMIT 1")
+      placeById(db, "SELECT p.raw FROM identities i JOIN places p ON p.playlist=i.owner AND p.id=i.id WHERE i.id=?1 LIMIT 1")
 {
 }
 
