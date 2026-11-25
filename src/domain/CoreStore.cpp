@@ -1851,12 +1851,12 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
             const std::string intentEvidence = held.null(6) ? std::string{} : std::string(held.text(6));
             const std::string beforeHex = proof ? proof->beforeHash.toHex().toStdString() : std::string{};
             const std::string outputHex = proof ? proof->outputHash.toHex().toStdString() : std::string{};
+            bool captureCurrent = false;
             Query placement(db->sql, R"(SELECT p.root,r.epoch,r.absolute_path,p.relative_path,p.version,p.pending,
-                    p.byte_size,p.mtime_seconds,p.mtime_nanoseconds,i.public_id
+                    p.byte_size,p.mtime_seconds,p.mtime_nanoseconds,i.public_id,p.present
                 FROM ops_file_placement p JOIN ops_file_root r ON r.root=p.root
                 JOIN identity i ON i.rid=p.file_rid
-                WHERE p.file_rid=?1 AND p.present=1
-                  AND NOT EXISTS (SELECT 1 FROM ops_file_root_unavailable u WHERE u.root=p.root))",
+                WHERE p.file_rid=?1)",
                 fileRid);
             if (placement.next()) {
                 const FileScanToken root{placement.integer(0), placement.integer(1), readInstallation(db->sql).localGeneration};
@@ -1864,6 +1864,7 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
                 const std::string rel(placement.text(3));
                 const auto expectedPath = rootPath + (rootPath == "/" ? "" : "/") + rel;
                 const std::string fileId(placement.text(9));
+                const bool placementPresent = placement.integer(10) != 0;
                 if (expectedPath == published->tags.path.toStdString()) {
                     if (published->content && !published->content->verifyLocation(rootPath, rel)) {
                         if (!publishedFileMatches())
@@ -1886,7 +1887,7 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
 
                     Query cap(db->sql, R"(SELECT c.version,c.evidence,c.byte_size,c.mtime_seconds,c.mtime_nanoseconds,
                             w.version,w.file_device,w.file_inode,w.ctime_seconds,w.ctime_nanoseconds,
-                            w.whole,w.root_device,w.root_inode
+                            w.whole,w.root_device,w.root_inode,c.recording
                         FROM ops_file_capture c
                         LEFT JOIN ops_binding_content w ON w.file_rid=c.file_rid AND w.version=c.version
                         WHERE c.file_rid=?1)", fileRid);
@@ -1901,29 +1902,31 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
                     const auto capWhole = hasCap && !cap.null(10) ? std::optional(std::string(cap.text(10))) : std::nullopt;
                     const auto capRootDevice = hasCap && !cap.null(11) ? std::optional(std::string(cap.text(11))) : std::nullopt;
                     const auto capRootInode = hasCap && !cap.null(12) ? std::optional(std::string(cap.text(12))) : std::nullopt;
+                    const std::string capRecording = hasCap ? std::string(cap.text(13)) : std::string{};
 
                     const bool requireContent = hasMatchingSource || capWhole.has_value()
                         || (published->tags.duration > 0 && published->witness.signature.size > 0);
+                    if (requireContent && !published->content)
+                        fail(CoreErrorCode::StaleRevision, "Published rating lacks its verified content proof");
+
                     const bool scannerCapturedSameObject = proof && hasCap && capWitness
                         && capWitness->device == published->witness.device
                         && capWitness->inode == published->witness.inode
                         && capSig == published->witness.signature
                         && (!capWhole || *capWhole == outputHex);
-                    const bool scannerAdmittedPublished = !placementPending && !hasFailure
+                    const bool scannerAdmittedPublished = placementPresent && !placementPending && !hasFailure
                         && scannerCapturedSameObject && capVersion == placementVersion
                         && capWitness == published->witness;
-                    const bool canAdmitNow = (!hasCap && placementVersion == intentVersion && !placementPending)
-                        || (hasCap && capVersion == intentVersion
-                            && (intentEvidence.empty() || capEvidence == intentEvidence))
-                        || scannerCapturedSameObject;
+                    const bool canAdmitNow = proof.has_value()
+                        || (!hasCap && placementPresent && placementVersion == intentVersion && !placementPending)
+                        || (hasCap && placementPresent && capVersion == intentVersion
+                            && (intentEvidence.empty() || capEvidence == intentEvidence));
 
                     if (scannerAdmittedPublished) {
                         const bool needsProof = !capWhole || !capRootDevice || !capRootInode
                             || (published->content
                                 && (*capRootDevice != std::to_string(published->content->root().device)
                                     || *capRootInode != std::to_string(published->content->root().inode)));
-                        if ((needsProof || hasMatchingSource) && !published->content && requireContent)
-                            fail(CoreErrorCode::StaleRevision, "Published rating lacks its verified content proof");
                         if (published->content) {
                             if (needsProof) {
                                 const CompleteFileCapture synthetic{{root, rel, {fileId, capVersion}, published->witness.signature},
@@ -1945,11 +1948,10 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
                                 reconciled = true;
                             }
                         }
+                        captureCurrent = true;
                     } else if (canAdmitNow) {
-                        if (requireContent && !published->content)
-                            fail(CoreErrorCode::StaleRevision, "Published rating lacks its verified content proof");
                         std::optional<FilePlacementHandle> handle;
-                        if (placementPending && placementSig == published->witness.signature) {
+                        if (placementPresent && placementPending && placementSig == published->witness.signature) {
                             handle.emplace(FilePlacementHandle{fileId, placementVersion});
                         } else {
                             const UpdateFilePlacements update{root, {{rel, placementVersion, published->witness.signature, true}}};
@@ -1957,9 +1959,17 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
                             if (changed.handles.size() == 1) handle.emplace(std::move(changed.handles.front()));
                         }
                         if (handle) {
+                            auto recordingPolicy = CaptureRecordingPolicy::Preserve;
+                            if (hasCap && !intentEvidence.empty() && !scannerCapturedSameObject) {
+                                Query priorSubject(db->sql, R"(SELECT s.public_id FROM identity e
+                                    JOIN evidence ev ON ev.rid=e.rid JOIN identity s ON s.rid=ev.subject_rid
+                                    WHERE e.public_id=?1)", intentEvidence);
+                                if (priorSubject.next() && capRecording != priorSubject.text(0))
+                                    recordingPolicy = CaptureRecordingPolicy::Detach;
+                            }
                             capture.emplace(CompleteFileCapture{{root, rel, *handle, published->witness.signature},
                                 published->witness, published->tags, published->content});
-                            const auto admitted = admitFileCapture(db->sql, *capture, {}, captureChange, true);
+                            const auto admitted = admitFileCapture(db->sql, *capture, {}, captureChange, recordingPolicy);
                             if (published->content) {
                                 if (hasMatchingSource) {
                                     write(db->sql, R"(UPDATE ops_binding_source SET capture_evidence=?4,digest=?5
@@ -1973,15 +1983,20 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
                                         admitted.evidence, published->content->whole().sha256);
                                 }
                             }
+                            captureCurrent = true;
                         }
                     }
                 }
             }
+            if (!captureCurrent)
+                fail(CoreErrorCode::StaleRevision, "Published rating capture could not be reconciled");
         }
         const auto previous = static_cast<RatingIntentState>(held.integer(0));
         const bool terminalPrior = previous == RatingIntentState::Superseded || previous == RatingIntentState::Cancelled;
+        const bool hasSideDir = proof && !proof->sideName.empty();
         const bool preserveTerminal = journal && terminalPrior
             && (state == RatingIntentState::Matching
+                || !hasSideDir
                 || (!fileModified && state != RatingIntentState::Published));
         const bool updateDisposition = previous == RatingIntentState::Pending
             || (journal && terminalPrior && !preserveTerminal
@@ -2000,7 +2015,6 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
 
         bool cleanupNeeded = false;
         if (journal) {
-            const bool hasSideDir = proof && !proof->sideName.empty();
             const bool keepJournalRow = durableDisposition == RatingIntentState::Matching
                 || durableDisposition == RatingIntentState::Published
                 || durableDisposition == RatingIntentState::ExternalConflict
@@ -2035,7 +2049,7 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
             } else if (durableDisposition == RatingIntentState::Matching && !matchingLive()) {
                 fail(CoreErrorCode::StaleRevision, "Matching rating changed before acknowledgement");
             }
-            if (capture) verifyFileRead(db->sql, *capture);
+            if (capture) verifyFileRead(db->sql, *capture, true);
         };
         if (capture || reconciled) {
             db->sql.exec("UPDATE ops_catalogue_revision SET revision=revision+1 WHERE singleton=1");
@@ -2203,7 +2217,7 @@ CoreResult<CoreCommandOutcome> CoreStore::execute(const CoreCommand &command,
         if (!db || !db->writable) fail(CoreErrorCode::WrongOwner, "Core command requires the owner");
         const auto *capture = std::get_if<CompleteFileCapture>(&command.body);
         std::function<void()> beforeCommit;
-        if (capture) beforeCommit = [&] { verifyFileRead(db->sql, *capture); };
+        if (capture) beforeCommit = [&] { verifyFileRead(db->sql, *capture, true); };
         if (std::holds_alternative<ApplyFileBindings>(command.body))
             beforeCommit = [&] { verifyBindingSources(db->sql, command.id); };
         auto outcome = detail::executeCoreCommand(db->sql, command, cancelled, invalidated,

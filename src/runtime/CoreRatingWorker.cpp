@@ -75,7 +75,7 @@ Settled verifyFile(const CorePath &corePath, std::int64_t intent, const RatingFi
     const auto &expected = publication.preparedFile();
     const auto actual = TagReader().readObserved(publication.path(), expected.signature, track, metadata);
     if (!actual || actual != verified || muzaiten::observeFileRating(metadata).fields != publication.expectedFields())
-        return {RatingFilePublication::State::Conflict, false, publication.originalBackupPath(), {}};
+        return {RatingFilePublication::State::Conflict, false, publication.preservedOriginalPath(), {}};
     const auto encoded = MetadataBlob::encode(metadata);
     track.fullMetadataBlob = encoded.data;
     track.fullMetadataRawSize = encoded.rawSize;
@@ -88,7 +88,7 @@ Settled verifyFile(const CorePath &corePath, std::int64_t intent, const RatingFi
                 content = binding::FileContentProof::readVerified(rootPath, relativePath, *actual, track,
                     publication.outputDigest().toHex().toStdString());
                 if (!content && scanPathWitness(publication.path()) != *actual)
-                    return {RatingFilePublication::State::Conflict, false, publication.originalBackupPath(), {}};
+                    return {RatingFilePublication::State::Conflict, false, publication.preservedOriginalPath(), {}};
             }
         }
     }

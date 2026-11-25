@@ -341,13 +341,13 @@ State RatingFilePublication::settle(std::optional<ScanReadWitness> *published,
 {
     if (untouched) *untouched = false;
     if (preservedOriginal) preservedOriginal->clear();
-    const Target target(sourcePath);
-    const char *name = target.name.c_str();
-    if (!target.anchored(parentDevice, parentInode)) return State::Conflict;
     if (sideName.empty()) {
         if (untouched) *untouched = true;
         return verifyAnchoredWitness(before) ? State::Matching : State::Conflict;
     }
+    const Target target(sourcePath);
+    const char *name = target.name.c_str();
+    if (!target.anchored(parentDevice, parentInode)) return State::Conflict;
     const Descriptor side(openat(target.parent, sideName.c_str(), O_DIRECTORY | O_RDONLY | sourceFlags));
     if (!safeSide(side, parentDevice, sideInode)) return State::Conflict;
     const Descriptor original(openat(side, "original", O_RDONLY | sourceFlags));
@@ -383,7 +383,7 @@ State RatingFilePublication::settle(std::optional<ScanReadWitness> *published,
         if (untouched) *untouched = true;
         return expectedOriginal ? State::Unchanged : State::Conflict;
     }
-    if (preservedOriginal && !absent(side, "original")) *preservedOriginal = originalBackupPath();
+    if (preservedOriginal) *preservedOriginal = preservedOriginalPath();
     return State::Conflict;
 }
 

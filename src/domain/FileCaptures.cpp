@@ -441,7 +441,7 @@ auto credits(const Database &db, Value &assignments, std::string_view role,
 
 }
 
-void verifyFileRead(const Database &db, const CompleteFileCapture &command)
+void verifyFileRead(const Database &db, const CompleteFileCapture &command, bool verifyStoredRoot)
 {
     Query root(db, "SELECT absolute_path FROM ops_file_root WHERE root=?1", command.target.scan.root);
     if (!root.next()) fail(CoreErrorCode::StaleRevision, "File read root vanished");
@@ -452,10 +452,20 @@ void verifyFileRead(const Database &db, const CompleteFileCapture &command)
         fail(CoreErrorCode::StaleRevision, "Media changed after tag read");
     if (command.content && !command.content->verifyLocation(root.text(0), command.target.relativePath))
         fail(CoreErrorCode::StaleRevision, "Media scan root or locator changed after content proof");
+    if (!command.content && verifyStoredRoot) {
+        Query stored(db, R"(SELECT w.root_device,w.root_inode FROM identity i
+            JOIN ops_file_placement p ON p.file_rid=i.rid
+            JOIN ops_binding_content w ON w.file_rid=p.file_rid AND w.version=p.version
+            WHERE i.public_id=?1 AND p.pending=0 AND w.root_device IS NOT NULL AND w.root_inode IS NOT NULL)",
+            command.target.handle.file);
+        if (stored.next() && !verifyAnchoredLocation(root.text(0), command.target.relativePath,
+                stored.text(0), stored.text(1), command.witness))
+            fail(CoreErrorCode::StaleRevision, "Media scan root or locator changed after capture");
+    }
 }
 
 FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapture &command,
-    const std::function<bool()> &cancelled, CatalogueCommit &commit, bool preserveRecording)
+    const std::function<bool()> &cancelled, CatalogueCommit &commit, CaptureRecordingPolicy recordingPolicy)
 {
     const auto &target = command.target;
     const auto file = locate(db, target);
@@ -486,8 +496,9 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
     auto stream = streamParameters(track);
     const bool sameArchive = held && std::ranges::equal(old.bytes(4), bytes(track.fullMetadataBlob))
         && old.integer(5) == track.fullMetadataRawSize;
-    const bool detached = held && !preserveRecording
-        && replacement(db, file.rid, old, command, prepared->recordingFields(), priorComparison, stream, sameArchive);
+    const bool detached = held && (recordingPolicy == CaptureRecordingPolicy::Detach
+        || (recordingPolicy == CaptureRecordingPolicy::Automatic
+            && replacement(db, file.rid, old, command, prepared->recordingFields(), priorComparison, stream, sameArchive)));
     const bool retained = held && !detached;
     auto assignments = retained ? decodeRecord(old.bytes(0)) : object();
     auto comparable = object();

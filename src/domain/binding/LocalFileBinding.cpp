@@ -52,7 +52,12 @@ Fd openWithin(Fd parent, std::string_view path, int leafFlags, int *error = null
 {
     for (;;) {
         const auto slash = path.find('/');
-        const auto name = std::string(path.substr(0, slash));
+        const auto part = path.substr(0, slash);
+        if (part.empty() || part == "." || part == "..") {
+            if (error) *error = EINVAL;
+            return Fd();
+        }
+        const auto name = std::string(part);
         const auto flags = slash == path.npos ? leafFlags : rootFlags;
         Fd child(openat(parent.get(), name.c_str(), flags));
         if (!child && error) *error = errno;
@@ -318,10 +323,14 @@ std::shared_ptr<const FileContentProof> FileContentProof::read(const PendingFile
     const auto release = qScopeGuard([&] { bytesRead.fetch_sub(reserved - consumed); });
 
     auto root = openRoot(rootPath);
-    struct stat rootStat {}, info {};
+    struct stat rootStat {}, beforeRoot {}, info {};
     if (!root || fstat(root.get(), &rootStat) != 0) return {};
     auto fd = openWithin(std::move(root), relative, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (!fd || fstat(fd.get(), &info) != 0 || scanReadWitness(info) != witness) return {};
+    auto confirmRoot = openRoot(rootPath);
+    if (!confirmRoot || fstat(confirmRoot.get(), &beforeRoot) != 0
+        || beforeRoot.st_dev != rootStat.st_dev || beforeRoot.st_ino != rootStat.st_ino)
+        return {};
     ReadBudget budget(consumed, cancelled);
     try {
         auto whole = sha256(fd.get(), 0, size, budget);
@@ -329,15 +338,12 @@ std::shared_ptr<const FileContentProof> FileContentProof::read(const PendingFile
         std::optional<ContentMatch> pcm;
         if (needPcm) pcm = wavePcm(fd.get(), size, budget);
         budget.checkpoint();
-        root = openRoot(rootPath);
-        struct stat currentRoot {};
-        if (!root || fstat(root.get(), &currentRoot) != 0 || currentRoot.st_dev != rootStat.st_dev
-            || currentRoot.st_ino != rootStat.st_ino) return {};
-        auto current = openWithin(std::move(root), relative, O_PATH | O_NOFOLLOW | O_CLOEXEC);
-        if (!current || fstat(current.get(), &info) != 0 || scanReadWitness(info) != witness) return {};
-        return std::shared_ptr<const FileContentProof>(new FileContentProof(
+        if (fstat(fd.get(), &info) != 0 || scanReadWitness(info) != witness) return {};
+        auto result = std::shared_ptr<const FileContentProof>(new FileContentProof(
             {ContentBasis::WholeFileSha256, std::move(*whole)}, std::move(pcm), describe(track),
             track.durationMs, witness, {rootStat.st_dev, rootStat.st_ino}));
+        if (!result->verifyLocation(rootPath, relative)) return {};
+        return result;
     } catch (const detail::Failure &error) {
         if (error.error.code == CoreErrorCode::ResourceRefused || error.error.code == CoreErrorCode::Cancelled) return {};
         throw;
@@ -352,10 +358,14 @@ std::shared_ptr<const FileContentProof> FileContentProof::readVerified(std::stri
         || track.durationMs <= 0 || witness.signature.size <= 0 || expectedWhole.size() != 64)
         return {};
     auto root = openRoot(rootPath);
-    struct stat rootStat {}, info {};
+    struct stat rootStat {}, beforeRoot {}, info {};
     if (!root || fstat(root.get(), &rootStat) != 0) return {};
     auto fd = openWithin(std::move(root), relativePath, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (!fd || fstat(fd.get(), &info) != 0 || scanReadWitness(info) != witness) return {};
+    auto confirmRoot = openRoot(rootPath);
+    if (!confirmRoot || fstat(confirmRoot.get(), &beforeRoot) != 0
+        || beforeRoot.st_dev != rootStat.st_dev || beforeRoot.st_ino != rootStat.st_ino)
+        return {};
     const auto size = static_cast<std::uint64_t>(witness.signature.size);
     std::uint64_t consumed = 0;
     const auto limit = size <= std::numeric_limits<std::uint64_t>::max() - maxLocalBindingBytes
@@ -367,16 +377,12 @@ std::shared_ptr<const FileContentProof> FileContentProof::readVerified(std::stri
         if (!whole || *whole != expectedWhole) return {};
         std::optional<ContentMatch> pcm;
         if (size <= maxLocalBindingBytes / 2) pcm = wavePcm(fd.get(), size, budget);
-        root = openRoot(rootPath);
-        struct stat currentRoot {};
-        if (!root || fstat(root.get(), &currentRoot) != 0 || currentRoot.st_dev != rootStat.st_dev
-            || currentRoot.st_ino != rootStat.st_ino) return {};
-        auto current = openWithin(std::move(root), relativePath, O_PATH | O_NOFOLLOW | O_CLOEXEC);
-        if (!current || fstat(current.get(), &info) != 0 || scanReadWitness(info) != witness) return {};
         if (fstat(fd.get(), &info) != 0 || scanReadWitness(info) != witness) return {};
-        return std::shared_ptr<const FileContentProof>(new FileContentProof(
+        auto result = std::shared_ptr<const FileContentProof>(new FileContentProof(
             {ContentBasis::WholeFileSha256, std::move(*whole)}, std::move(pcm), describe(track),
             track.durationMs, witness, {rootStat.st_dev, rootStat.st_ino}));
+        if (!result->verifyLocation(rootPath, relativePath)) return {};
+        return result;
     } catch (const detail::Failure &error) {
         if (error.error.code == CoreErrorCode::ResourceRefused || error.error.code == CoreErrorCode::Cancelled) return {};
         throw;

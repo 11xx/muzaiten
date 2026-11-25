@@ -1540,6 +1540,7 @@ void qualifyPublicationRecoveryAndRollback(const QDir &scratch)
     const auto rollbackWorker = makeFixture(u"rollback-worker.flac"_s, "Rollback Worker");
     const auto rollbackCrashAfterAck = makeFixture(u"rollback-crash-after-ack.flac"_s, "Rollback Crash After Ack");
     const auto rollbackCrashAfterCleanup = makeFixture(u"rollback-crash-after-cleanup.flac"_s, "Rollback Crash After Cleanup");
+    const auto cleanupGateFile = makeFixture(u"cleanup-gate.flac"_s, "Cleanup Gate");
     const auto cancelEdit = makeFixture(u"cancel-external.flac"_s, "Cancel External");
     const auto supersedeEdit = makeFixture(u"supersede-external.flac"_s, "Supersede External");
     const auto matchingCancel = makeFixture(u"matching-cancel.flac"_s, "Matching Cancel");
@@ -1553,6 +1554,15 @@ void qualifyPublicationRecoveryAndRollback(const QDir &scratch)
     setRatingTags(matchingSupersede, "85", "0.85");
     setRatingTags(matchingRace, "85", "0.85");
 
+    const auto noopMovedRoot = area + u"/noop-moved"_s;
+    require(QDir().mkpath(noopMovedRoot), "Missing moved-parent noop fixture directory");
+    const auto noopCancelMoved = media(QDir(noopMovedRoot), u"noop-cancel-moved.flac"_s);
+    const auto noopSupersedeMoved = media(QDir(noopMovedRoot), u"noop-supersede-moved.flac"_s);
+    retag(noopCancelMoved, "Noop Cancel Moved", "1", {});
+    retag(noopSupersedeMoved, "Noop Supersede Moved", "1", {});
+    setRatingTags(noopCancelMoved, "85", "0.85");
+    setRatingTags(noopSupersedeMoved, "85", "0.85");
+
     const auto reorgRootPath = area + u"/reorg-root"_s;
     const auto reorgAlbumPath = reorgRootPath + u"/album"_s;
     require(QDir().mkpath(reorgAlbumPath), "Missing reorg fixture directory");
@@ -1562,6 +1572,7 @@ void qualifyPublicationRecoveryAndRollback(const QDir &scratch)
     {
         ScanRuntime runtime(profile, generation);
         runtime.scan(mediaDir.path());
+        runtime.scan(noopMovedRoot);
         runtime.scan(reorgRootPath);
         runtime.stop();
     }
@@ -1713,6 +1724,43 @@ void qualifyPublicationRecoveryAndRollback(const QDir &scratch)
         owner = open(path, d::DomainOpen::ExistingPair);
     }
 
+    // 2c. Pending rollback cleanup obligation gates Claim/Apply, is idempotent, and unblocks after acknowledgement.
+    {
+        auto item = stageJournal(*owner, cleanupGateFile, 83);
+        const auto initialBytes = fileContents(cleanupGateFile);
+        bool untouched = false;
+        require(item.publication.settle(nullptr, &untouched) == PubState::Unchanged && untouched,
+            "Cleanup-gate fixture did not settle Unchanged");
+        const auto settled = take(await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
+            take(owner->settleRatingPublication(&*owner, item.intent, item.attempt, State::Pending, true, {},
+                std::move(reply), false));
+        }));
+        const auto version = take(take(d::CoreStore::open(core)).ratingSelection(cleanupGateFile.toStdString()))->version;
+        const auto claim = submit<d::CoreCommandOutcome>(*owner,
+            d::CoreCommand{id("edit"), d::ChangeRatingIntent{Action::Claim, item.intent, {}}, {}});
+        const auto apply = submit<d::CoreCommandOutcome>(*owner,
+            d::CoreCommand{id("edit"), d::ChangeRatingIntent{Action::Apply, item.intent, {}, version}, {}});
+        const auto queue = take(take(d::CoreStore::open(core)).ratingIntents(""));
+        const auto journals = take(take(d::CoreStore::open(core)).ratingJournals());
+        require(settled.cleanupNeeded
+            && !claim && claim.error().code == d::CoreErrorCode::StaleRevision
+            && !apply && apply.error().code == d::CoreErrorCode::StaleRevision
+            && queue.empty() && journals.size() == 1 && journals.front().intent == item.intent,
+            "Rollback cleanup obligation did not gate Claim/Apply or surface exclusively via recovery journals");
+        require(item.publication.cleanup(PubState::Unchanged) && item.publication.cleanup(PubState::Unchanged),
+            "Rollback staging cleanup was not idempotent");
+        take(await<d::CoreResult<void>>([&](auto reply) {
+            take(owner->finishRatingCleanup(&*owner, item.intent, item.attempt, std::move(reply)));
+        }));
+        const auto retryAttempt = id("edit");
+        const auto retryClaim = submit<d::CoreCommandOutcome>(*owner,
+            d::CoreCommand{retryAttempt, d::ChangeRatingIntent{Action::Claim, item.intent, {}}, {}});
+        require(retryClaim.has_value() && sideDirs().isEmpty() && fileContents(cleanupGateFile) == initialBytes,
+            "Cleanup acknowledgement did not unblock subsequent Claim cleanly");
+        take(submit<d::CoreCommandOutcome>(*owner,
+            d::CoreCommand{id("edit"), d::ChangeRatingIntent{Action::Cancel, item.intent, retryAttempt}, {}}));
+    }
+
     // 3. Pre-publish fence rejection on Cancelled and Superseded preserves terminal state across external edits.
     for (const bool supersede : {false, true}) {
         const auto &target = supersede ? supersedeEdit : cancelEdit;
@@ -1791,6 +1839,39 @@ void qualifyPublicationRecoveryAndRollback(const QDir &scratch)
                 && followupEdit.ratingTargets.front().state == State::NeedsApply,
                 "Cancelled already-matching mirror was mistakenly treated as delivered by overwriteState");
         }
+    }
+
+    // 3b-moved. Cancelled and Superseded no-op manifests preserve terminal state even after parent directory moves.
+    {
+        auto cancelItem = stageJournal(*owner, noopCancelMoved, 85);
+        auto supersedeItem = stageJournal(*owner, noopSupersedeMoved, 85);
+        require(cancelItem.publication.originalBackupPath().empty()
+            && supersedeItem.publication.originalBackupPath().empty(),
+            "Expected no-op manifests for moved-parent recovery test");
+        take(submit<d::CoreCommandOutcome>(*owner, d::CoreCommand{id("edit"),
+            d::ChangeRatingIntent{Action::Cancel, cancelItem.intent, cancelItem.attempt}, {}}));
+        take(submit<d::CoreCommandOutcome>(*owner, ratingCommand(core, noopSupersedeMoved, id("edit"), 65)));
+        const auto cancelBytes = fileContents(noopCancelMoved);
+        const auto supersedeBytes = fileContents(noopSupersedeMoved);
+        const auto movedAway = noopMovedRoot + u"-away"_s;
+        require(QDir().rename(noopMovedRoot, movedAway), "Could not move parent directory away for no-op test");
+        const auto cancelId = cancelItem.intent;
+        const auto supersedeId = supersedeItem.intent;
+        owner.reset();
+        {
+            ScanRuntime runtime(profile, generation);
+            runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+            require(QTest::qWaitFor([&] {
+                return intentRow(cancelId) == std::pair{State::Cancelled, std::optional<int>{}}
+                    && intentRow(supersedeId) == std::pair{State::Superseded, std::optional<int>{}};
+            }, 10000), "Moved-parent restart recovery overwrote Cancelled/Superseded no-op intents");
+            waitRatingIdle(runtime);
+            runtime.stop();
+        }
+        require(fileContents(movedAway + u"/noop-cancel-moved.flac"_s) == cancelBytes
+            && fileContents(movedAway + u"/noop-supersede-moved.flac"_s) == supersedeBytes,
+            "Moved-parent no-op recovery disturbed audio bytes");
+        owner = open(path, d::DomainOpen::ExistingPair);
     }
 
     // 3c. Post-verification replacement on an initially matching file settles ExternalConflict, not Matching.
@@ -1894,7 +1975,42 @@ void qualifyPublicationRecoveryAndRollback(const QDir &scratch)
             + restartNotices.join(u" | "_s).toStdString());
         require(digest(QFile::decodeName(backupPath.c_str())) == origDigest,
             "Restart recovery removed preserved original");
-        require(unlink(backupPath.c_str()) == 0, "Could not clean up core-conflict preserved original");
+        // Replacing side/original with a dangling or live symlink must not advertise a preserved original.
+        {
+            const std::string heldBackup = backupPath + "-held";
+            require(std::rename(backupPath.c_str(), heldBackup.c_str()) == 0
+                && symlink("no-such-object", backupPath.c_str()) == 0,
+                "Could not substitute dangling symlink at side/original");
+            {
+                const auto reviewRows = take(take(d::CoreStore::open(core)).ratingReview({}));
+                const auto rowIt = std::ranges::find(reviewRows, item.intent, [](const auto &r) { return r.target.id; });
+                require(rowIt != reviewRows.end() && rowIt->preservedOriginal.empty(),
+                    "ratingReview advertised a dangling symlink as a preserved original");
+            }
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+                waitRatingIdle(runtime);
+                require(std::ranges::none_of(runtime.notices, [&](const QString &msg) {
+                    return msg.contains(expectedPath);
+                }), "Restart recovery advertised a dangling symlink as a preserved copy");
+                struct stat linkStat {};
+                require(lstat(backupPath.c_str(), &linkStat) == 0 && S_ISLNK(linkStat.st_mode),
+                    "Restart recovery deleted foreign symlink at side/original");
+                runtime.stop();
+            }
+            require(unlink(backupPath.c_str()) == 0
+                && symlink(heldBackup.c_str(), backupPath.c_str()) == 0,
+                "Could not substitute live symlink at side/original");
+            {
+                const auto reviewRows = take(take(d::CoreStore::open(core)).ratingReview({}));
+                const auto rowIt = std::ranges::find(reviewRows, item.intent, [](const auto &r) { return r.target.id; });
+                require(rowIt != reviewRows.end() && rowIt->preservedOriginal.empty(),
+                    "ratingReview advertised a live symlink as a preserved original");
+            }
+            require(unlink(backupPath.c_str()) == 0 && unlink(heldBackup.c_str()) == 0,
+                "Could not clean up substituted symlink backup");
+        }
         for (const auto &side : sideDirs()) QDir(mediaDir.filePath(side)).removeRecursively();
         owner = open(path, d::DomainOpen::ExistingPair);
     }
@@ -1971,6 +2087,26 @@ void qualifyPublicationRecoveryAndRollback(const QDir &scratch)
             "Recovery committed the stale scan-root inode instead of the replacement root inode");
         require(QDir(reorgAlbumPath).entryList({u".muzaiten-rating-edit_*"_s}, QDir::Dirs | QDir::Hidden).isEmpty(),
             "Reorg recovery did not retire staging directory");
+        // Verify FileContentProof rejects symlinked scan roots and stale root identities.
+        {
+            const auto currentWitness = scanPathWitness(reorgFile.toStdString()).value();
+            Track verifyTrack;
+            MetadataBlob::FullMetadata verifyMeta;
+            require(TagReader().readObserved(reorgFile.toStdString(), currentWitness.signature, verifyTrack, verifyMeta)
+                == currentWitness, "Could not read reorg file for root verification check");
+            const auto linkRoot = area + u"/reorg-root-symlink"_s;
+            require(symlink(QFile::encodeName(reorgRootPath).constData(), QFile::encodeName(linkRoot).constData()) == 0,
+                "Could not create symlinked root fixture");
+            require(!d::binding::FileContentProof::readVerified(linkRoot.toStdString(), "album/reorg.flac",
+                currentWitness, verifyTrack, publishedHex),
+                "FileContentProof::readVerified accepted a symlinked scan root");
+            const auto validProof = d::binding::FileContentProof::readVerified(reorgRootPath.toStdString(),
+                "album/reorg.flac", currentWitness, verifyTrack, publishedHex);
+            require(validProof && validProof->verifyLocation(reorgRootPath.toStdString(), "album/reorg.flac")
+                && !validProof->verifyLocation(linkRoot.toStdString(), "album/reorg.flac"),
+                "FileContentProof::verifyLocation did not distinguish real and symlinked roots");
+            require(unlink(QFile::encodeName(linkRoot).constData()) == 0, "Could not clean up symlinked root");
+        }
         owner = open(path, d::DomainOpen::ExistingPair);
     }
 
@@ -3751,36 +3887,110 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
         runtime.stop();
     }
 
-    // Negative control: independent competing binding on an intermediate moved file stays ineligible across another move.
-    {
-        const auto compA = media(subDir, u"comp-a.flac"_s);
-        retag(compA, "Competing Chain Track", "1", {});
+    // Negative controls: independent support on an intermediate moved placement prevents both silent bypass and retirement.
+    for (const auto *kind : {"file-of", "plays-recording", "plays-recording-same", "listing-of",
+             "listing-of-track", "same-as", "same-as-track", "annotation", "occurrence", "rating-act", "ext-about"}) {
+        const QString tag = QString::fromLatin1(kind);
+        const auto compA = media(subDir, u"comp-"_s + tag + u"-a.flac"_s);
+        retag(compA, ("Competing " + std::string(kind)).c_str(), "1", {});
         {
             ScanRuntime runtime(profile, generation);
             runtime.scan(mediaRoot);
             runtime.stop();
         }
-        const auto compB = subDir.filePath(u"comp-b.flac"_s);
+        if (std::string_view(kind) == "rating-act") {
+            ScanRuntime runtime(profile, generation);
+            setting(runtime, u"core.binding.local-move/1"_s, u"false"_s);
+            runtime.stop();
+        }
+        const auto compB = subDir.filePath(u"comp-"_s + tag + u"-b.flac"_s);
         require(QFile::rename(compA, compB), "Could not move competing-chain fixture A->B");
         {
             ScanRuntime runtime(profile, generation);
             runtime.scan(mediaRoot);
             runtime.stop();
         }
-        const auto mid = capture(corePath, mediaRoot, "sub/comp-b.flac");
-        {
+        const auto relB = ("sub/comp-" + std::string(kind) + "-b.flac");
+        const auto mid = capture(corePath, mediaRoot, relB);
+        const auto &rec = mid.capture.recording;
+        const auto &trk = mid.capture.track.value();
+        if (std::string_view(kind) == "rating-act") {
+            {
+                auto writer = open(path, d::DomainOpen::ExistingPair);
+                const auto cmd = ratingCommand(corePath, compB, id("edit"), 50);
+                const auto edit = take(submit<d::CoreCommandOutcome>(*writer, cmd));
+                require(std::get<d::EditLocalRating>(cmd.body).selected.recording == rec,
+                    "rating-act fixture did not target intermediate recording");
+                take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{id("edit"),
+                    d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Cancel, edit.ratingTargets[0].id, {}}, {}}));
+            }
+            ScanRuntime runtime(profile, generation);
+            setting(runtime, u"core.binding.local-move/1"_s, u"true"_s);
+            runtime.scan(mediaRoot, true);
+            runtime.stop();
+            require(!coreSql(profile, generation, "SELECT edit FROM ops_rating_act WHERE recording=?1", {rec}).empty(),
+                "rating-act fixture lost ops_rating_act");
+        } else {
             auto writer = open(path, d::DomainOpen::ExistingPair);
             const auto install = take(take(d::CoreStore::open(corePath)).installation());
-            write(*writer, "independent-intermediate-binding", {
-                link(id("link"), install.writerOrigin, mid.placement.handle.file, "file-of", mid.capture.recording)});
+            const auto &originId = install.writerOrigin;
+            if (std::string_view(kind) == "file-of") {
+                write(*writer, id("edit"), {link(id("link"), originId, mid.placement.handle.file, "file-of", rec)});
+            } else if (std::string_view(kind) == "plays-recording") {
+                const auto otherTrack = id("track");
+                write(*writer, id("edit"), {release(id("release"), otherTrack),
+                    link(id("link"), originId, otherTrack, "plays-recording", rec)});
+            } else if (std::string_view(kind) == "plays-recording-same") {
+                write(*writer, id("edit"), {link(id("link"), originId, trk, "plays-recording", rec)});
+            } else if (std::string_view(kind) == "listing-of" || std::string_view(kind) == "listing-of-track") {
+                const auto l = id("listing");
+                write(*writer, id("edit"), {listing(l, "alpha"),
+                    link(id("link"), originId, l, "listing-of", std::string_view(kind) == "listing-of-track" ? trk : rec)});
+            } else if (std::string_view(kind) == "same-as") {
+                const auto otherRec = id("recording");
+                write(*writer, id("edit"), {record(m::RecordKind::Recording, otherRec),
+                    link(id("link"), originId, rec, "same-as", otherRec)});
+            } else if (std::string_view(kind) == "same-as-track") {
+                const auto otherTrack = id("track");
+                write(*writer, id("edit"), {release(id("release"), otherTrack),
+                    link(id("link"), originId, trk, "same-as", otherTrack)});
+            } else if (std::string_view(kind) == "annotation") {
+                write(*writer, id("edit"), {record(m::RecordKind::Annotation, id("annotation"),
+                    {{"origin", text(originId)}, {"listener", text(install.listener)}, {"subject", text(rec)},
+                        {"kind", text("rating/1")}, {"state", text("set")}, {"value", number(50)},
+                        {"at", number(25)}, {"edit", text(id("edit"))}, {"supersedes", m::Value{m::Value::Array{}}}})});
+            } else if (std::string_view(kind) == "occurrence") {
+                auto occ = object({{"display", object({{"title", text("Held track")}})},
+                    {"recording", text(rec)}, {"status", text("resolved")}});
+                take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{id("edit"),
+                    d::PlaylistCommand{d::CreatePlaylist{"Probe", "", "manual", "private", false, false,
+                        {{m::encodeRecord(occ)}}}}, install.frontier}));
+            } else if (std::string_view(kind) == "ext-about") {
+                write(*writer, id("edit"), {record(m::RecordKind::Ext, id("ext"),
+                    {{"kind", text("org.muzaiten.test-ext/1")}, {"class", text("private")},
+                        {"about", arrayOf(text(rec))}, {"value", m::object()}})});
+            }
         }
-        const auto compC = subDir.filePath(u"comp-c.flac"_s);
+        require(!take(take(d::CoreStore::open(corePath)).ratingSelection(compB.toStdString())).has_value(),
+            std::string("Independent intermediate support (") + kind + ") stayed selectable before next move");
+        const auto compC = subDir.filePath(u"comp-"_s + tag + u"-c.flac"_s);
         require(QFile::rename(compB, compC), "Could not move competing-chain fixture B->C");
         {
             ScanRuntime runtime(profile, generation);
             runtime.scan(mediaRoot);
-            require(!take(take(d::CoreStore::open(corePath)).ratingSelection(compC.toStdString())).has_value(),
-                "Independent competing binding on intermediate placement became selectable after move");
+            const auto relC = ("sub/comp-" + std::string(kind) + "-c.flac");
+            const auto end = capture(corePath, mediaRoot, relC);
+            const auto carriedRows = coreSql(profile, generation,
+                "SELECT s.target FROM ops_binding_source s JOIN identity i ON s.file_rid=i.rid WHERE i.public_id=?1",
+                {end.placement.handle.file});
+            const auto carries = [&](const std::string &targetId) {
+                return std::ranges::any_of(carriedRows, [&](const auto &r) { return r[0] == targetId; });
+            };
+            const bool trackOnly = std::string_view(kind) == "listing-of-track"
+                || std::string_view(kind) == "same-as-track";
+            require(!take(take(d::CoreStore::open(corePath)).ratingSelection(compC.toStdString())).has_value()
+                && carries(trk) && (trackOnly || carries(rec)),
+                std::string("Independent intermediate support (") + kind + ") was retired across move");
             runtime.stop();
         }
     }
@@ -3914,6 +4124,152 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     movedCap.placement.handle.file);
                 verifyRestart.stop();
             }
+        }
+
+        // Interim stranger file scanned at the target path before the published inode returns must reconcile
+        // capture, content proof, ops_binding_source, and SourceIndex for both proof-bearing and proofless scans.
+        for (const bool withProof : {true, false}) {
+            const QString prefix = withProof ? u"bounce-proof"_s : u"bounce-proofless"_s;
+            const auto srcPath = media(subDir, prefix + u"-a.flac"_s);
+            retag(srcPath, withProof ? "Bounce Proof Track" : "Bounce Proofless Track", "1", {});
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.scan(mediaRoot);
+                runtime.stop();
+            }
+            const auto orig = capture(corePath, mediaRoot, ("sub/" + prefix + "-a.flac").toStdString());
+            const auto dstRel = ("sub/" + prefix + "-b.flac").toStdString();
+            const auto dstPath = subDir.filePath(prefix + u"-b.flac"_s);
+            require(QFile::rename(srcPath, dstPath), "Could not move bounce fixture");
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.scan(mediaRoot);
+                runtime.stop();
+            }
+            const auto movedCap = capture(corePath, mediaRoot, dstRel);
+            const rt::SourceWindow bounceWindow{rt::SourceOccurrence{prefix.toStdString(), orig.capture.recording,
+                rt::OccurrenceSource{orig.placement.handle.file, {}, orig.capture.track}, orig.edition}};
+            std::int64_t intentId = 0;
+            std::string strangerRecording;
+            {
+                auto writer = open(path, d::DomainOpen::ExistingPair);
+                const auto editId = id("edit");
+                const auto outcome = take(submit<d::CoreCommandOutcome>(*writer, ratingCommand(corePath, dstPath, editId, 88)));
+                intentId = outcome.ratingTargets.front().id;
+                const auto attemptId = id("edit");
+                take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attemptId,
+                    d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
+                auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot);
+                require(stage.has_value(), "Could not prepare bounce rating mirror");
+                auto pub = scanner::RatingFilePublication::prepare(*stage);
+                require(pub.has_value(), "Could not prepare bounce publication");
+                take(await<d::CoreResult<void>>([&](auto reply) {
+                    take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                }));
+                require(pub->publish() == scanner::RatingFilePublication::State::Published,
+                    "Could not publish bounce file");
+                const auto saved = area + u"/saved-"_s + prefix;
+                const auto stranger = media(QDir(area), u"stranger-"_s + prefix + u".flac"_s);
+                retag(stranger, "Independent Interim Capture", "8", {});
+                require(QFile::rename(dstPath, saved) && QFile::rename(stranger, dstPath),
+                    "Could not swap interim stranger into bounce target");
+                runScannerCapture(*writer, dstPath, dstRel, withProof);
+                strangerRecording = capture(corePath, mediaRoot, dstRel).capture.recording;
+                require(QFile::rename(dstPath, stranger) && QFile::rename(saved, dstPath),
+                    "Could not restore published inode for bounce recovery");
+            }
+            const auto publishedHex = digest(dstPath).toHex().toStdString();
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+                require(QTest::qWaitFor([&] {
+                    const auto rows = coreSql(profile, generation,
+                        "SELECT i.disposition, p.settled FROM ops_rating_intent i "
+                        "LEFT JOIN ops_rating_publication p ON p.intent=i.intent WHERE i.intent=?1",
+                        {std::to_string(intentId)});
+                    return rows.size() == 1 && rows[0][0] == std::string("12") && rows[0][1] == std::string("1");
+                }, 10000), "Bounce recovery did not settle Published");
+                waitRatingIdle(runtime);
+                expect(lookup(runtime.caller, bounceWindow, {}, {}).decisions, 0, rt::SourceReason::LocalAlternative,
+                    movedCap.placement.handle.file);
+                const auto updated = capture(corePath, mediaRoot, dstRel);
+                require(updated.capture.recording != strangerRecording,
+                    "Bounce reconciliation reused interim stranger recording");
+                const auto rows = coreSql(profile, generation,
+                    "SELECT s.capture_evidence, s.digest, w.whole FROM identity i "
+                    "JOIN ops_binding_source s ON s.file_rid=i.rid "
+                    "JOIN ops_file_capture c ON c.file_rid=i.rid "
+                    "JOIN ops_binding_content w ON w.file_rid=i.rid AND w.version=c.version "
+                    "WHERE i.public_id=?1", {updated.placement.handle.file});
+                require(!rows.empty() && std::ranges::all_of(rows, [&](const auto &r) {
+                    return r[0] == updated.capture.evidence && r[1] == publishedHex && r[2] == publishedHex;
+                }), "Bounce reconciliation left ops_binding_source or ops_binding_content stale");
+                const auto sel = take(take(d::CoreStore::open(corePath)).ratingSelection(dstPath.toStdString()));
+                require(sel && sel->recording == orig.capture.recording,
+                    "Bounce reconciliation broke ratingSelection on restored published file");
+                runtime.scan(mediaRoot, true);
+                expect(lookup(runtime.caller, bounceWindow, {}, {}).decisions, 0, rt::SourceReason::LocalAlternative,
+                    movedCap.placement.handle.file);
+                runtime.stop();
+            }
+        }
+
+        // Proofless scanner capture after scan-root inode replacement must clear stale root_inode and whole digest.
+        {
+            const auto prooflessRoot = area + u"/proofless-root"_s;
+            const auto prooflessSub = prooflessRoot + u"/sub"_s;
+            require(QDir().mkpath(prooflessSub), "Missing proofless-root fixture directory");
+            const auto prooflessFile = media(QDir(prooflessSub), u"steady.flac"_s);
+            retag(prooflessFile, "Proofless Root Track", "1", {});
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.scan(prooflessRoot, false, false, true);
+                runtime.stop();
+            }
+            const auto oldCap = capture(corePath, prooflessRoot, "sub/steady.flac");
+            struct stat oldRootStat {}, newRootStat {};
+            require(lstat(QFile::encodeName(prooflessRoot).constData(), &oldRootStat) == 0,
+                "Missing initial proofless root stat");
+            const auto queryProof = [&] {
+                return coreSql(profile, generation,
+                    "SELECT w.root_inode, w.whole, w.version, c.version FROM ops_binding_content w "
+                    "JOIN ops_file_capture c USING(file_rid) JOIN identity i ON i.rid=w.file_rid "
+                    "WHERE i.public_id=?1", {oldCap.placement.handle.file});
+            };
+            const auto pre = queryProof();
+            require(pre.size() == 1 && pre[0][0] == std::to_string(oldRootStat.st_ino) && pre[0][1].has_value(),
+                "Initial proofless-root fixture lacked content proof");
+            const auto leafBefore = scanPathWitness(prooflessFile.toStdString());
+            const auto previousRoot = prooflessRoot + u"-previous"_s;
+            require(QDir().rename(prooflessRoot, previousRoot) && QDir().mkdir(prooflessRoot)
+                && QDir().rename(previousRoot + u"/sub"_s, prooflessSub),
+                "Could not replace proofless scan root directory");
+            require(lstat(QFile::encodeName(prooflessRoot).constData(), &newRootStat) == 0
+                && newRootStat.st_ino != oldRootStat.st_ino, "Replacement root kept old inode");
+            {
+                auto writer = open(path, d::DomainOpen::ExistingPair);
+                const auto liveWitness = scanPathWitness(prooflessFile.toStdString()).value();
+                const auto scan = take(submit<d::CoreCommandOutcome>(*writer,
+                    d::CoreCommand{id("edit"), d::BeginFileScan{prooflessRoot.toStdString()}, {}}));
+                const auto placed = take(submit<d::CoreCommandOutcome>(*writer,
+                    d::CoreCommand{id("edit"), d::UpdateFilePlacements{*scan.fileScan,
+                        {{"sub/steady.flac", oldCap.placement.handle.version, liveWitness.signature, true}}}, {}}));
+                Track track;
+                MetadataBlob::FullMetadata meta;
+                require(TagReader().readObserved(prooflessFile.toStdString(), liveWitness.signature, track, meta)
+                    == liveWitness, "Could not read tags for proofless root capture");
+                const auto encoded = MetadataBlob::encode(meta);
+                track.fullMetadataBlob = encoded.data;
+                track.fullMetadataRawSize = encoded.rawSize;
+                take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{id("edit"),
+                    d::CompleteFileCapture{{*scan.fileScan, "sub/steady.flac", placed.filePlacements.front(),
+                        liveWitness.signature}, liveWitness, d::FileTagCapture(track), {}}, {}}));
+            }
+            const auto post = queryProof();
+            require(post.size() == 1 && !post[0][0].has_value() && !post[0][1].has_value()
+                && post[0][2] == post[0][3] && std::stoll(*post[0][2]) > std::stoll(*pre[0][2])
+                && scanPathWitness(prooflessFile.toStdString()) == leafBefore,
+                "Proofless capture after root replacement retained stale root_inode or whole digest");
         }
 
         // Negative control: independent replacement scanned before recovery must NOT advance ops_binding_source.

@@ -143,14 +143,17 @@ std::string RatingPublicationProof::preservedOriginalPath() const
     const auto [folder, name] = splitLocator(sourcePath);
     if (folder.empty()) return {};
     const ScopedFd parent(openAnchoredFolder(folder));
-    if (!parent) return {};
+    struct stat parentInfo {}, sideInfo {}, originalInfo {};
+    if (!parent || fstat(parent, &parentInfo) != 0
+        || parentInfo.st_dev != parentDevice || parentInfo.st_ino != parentInode)
+        return {};
     const ScopedFd side(openat(parent, sideName.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
-    struct stat sideInfo {}, originalInfo {};
     if (!side || fstat(side, &sideInfo) != 0 || !S_ISDIR(sideInfo.st_mode)
         || sideInfo.st_dev != parentDevice || sideInfo.st_ino != sideInode
         || sideInfo.st_uid != geteuid() || (sideInfo.st_mode & 0777) != 0700)
         return {};
-    if (fstatat(side, "original", &originalInfo, AT_SYMLINK_NOFOLLOW) != 0)
+    if (fstatat(side, "original", &originalInfo, AT_SYMLINK_NOFOLLOW) != 0
+        || !S_ISREG(originalInfo.st_mode) || originalInfo.st_dev != parentDevice)
         return {};
     return originalBackupPath();
 }
