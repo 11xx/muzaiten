@@ -172,6 +172,8 @@ class LegacyDelivery(unittest.TestCase):
             self.assertFalse(json.loads(refused.stdout)["ok"])
             self.assertEqual(case.cutover("resume")["selected"], generation)
             self.assertTrue(json.loads(case.run_cli(*case.command, "facts").stdout)["ok"])
+            case.run_cli(AUTHORITY, "ordinarySharedSecrets",
+                         env=dict(env, MUZAITEN_BRIDGE_DELIVERY_FIXTURE=str(case.root)))
 
     def test_unknown_reply_remains_pending(self):
         release = threading.Event()

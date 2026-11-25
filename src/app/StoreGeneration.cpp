@@ -120,6 +120,16 @@ AppPaths::Profile bridgeProfile(const AppPaths::Profile &profile, const QString 
     if (native != StorePaths::absolute(root))
         throw StoreGeneration::Refusal(root, QStringLiteral("The bridge runtime directory uses an alias"));
     AppPaths::Profile result{root, child(root, "data"), child(root, "state"), child(root, "cache"), child(root, "config")};
+    result.protectedExplicitPaths = profile.protectedExplicitPaths;
+    const auto protectExplicit = [&result](const QString &path, bool isExplicit) {
+        if (isExplicit && !path.isEmpty() && !result.protectedExplicitPaths.contains(path)) {
+            result.protectedExplicitPaths.append(path);
+        }
+    };
+    protectExplicit(profile.data, profile.dataExplicit);
+    protectExplicit(profile.state, profile.stateExplicit);
+    protectExplicit(profile.cache, profile.cacheExplicit);
+    protectExplicit(profile.config, profile.configExplicit);
     validateContainedProfile(result, native, {});
     return result;
 }
@@ -302,7 +312,10 @@ StoreGeneration StoreGeneration::process(const QStringList &explicitStorePaths, 
         auto paths = selection->runtimeProfile();
         if (selection->legacyBridge() && selection->profile().root.isEmpty()) {
             paths.config = selection->profile().config;
+            paths.configExplicit = selection->profile().configExplicit;
             paths.cache = selection->profile().cache;
+            paths.cacheExplicit = selection->profile().cacheExplicit;
+            paths.cacheUsesConfig = selection->profile().cacheUsesConfig;
         }
         AppPaths::useProcessProfile(paths);
         return true;

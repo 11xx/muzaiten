@@ -184,7 +184,10 @@ void ScrobbleSessions::probe(const QString &id, Backend backend, Done done)
 {
     if (!m_ready) { done(Result::Unavailable); return; }
     const auto selected = route(id);
-    request(id, {backend, selected.slot}, Operation::Get, {},
+    // Rotation writes into a fresh slot in the destination collection, so probe
+    // that target destination rather than only the existing credential slot.
+    const Route target{backend, selected.backend ? newSlot() : selected.slot};
+    request(id, target, Operation::Probe, {},
         [done = std::move(done)](Result result, QByteArrayView) { done(result); });
 }
 

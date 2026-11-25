@@ -948,10 +948,14 @@ void AppCore::initializeScrobbleDelivery()
             if (m_selectedHistory) {
                 const auto source = QDir(home.data).filePath(QStringLiteral("library.sqlite"));
                 m_retainedScrobbles = LegacySource::readOriginalScrobbleSettings(source, bridge->cache);
-                const auto state = AppPaths::stateDir(home, false);
-                const auto data = QDir(AppPaths::dataDir(home, false)).filePath(QStringLiteral("extensions-data"));
-                m_bridgeSecrets = std::make_unique<ExtensionSecrets>(
-                    QStringList{home.root, home.config, state, data}, state, ExtensionSecretBackend::Keyring);
+                // On ordinary adopted profiles, ExtensionHost runs on home and owns the
+                // shared ExtensionSecrets instance; only isolated roots need a separate one.
+                if (!home.root.isEmpty()) {
+                    const auto state = AppPaths::stateDir(home, false);
+                    const auto data = QDir(AppPaths::dataDir(home, false)).filePath(QStringLiteral("extensions-data"));
+                    m_bridgeSecrets = std::make_unique<ExtensionSecrets>(
+                        QStringList{home.root, home.config, state, data}, state, ExtensionSecretBackend::Keyring);
+                }
             } else {
                 m_scrobbleSettingsPath = QDir(bridge->data).filePath(QStringLiteral("library.sqlite"));
                 m_operationalScrobbles = std::make_unique<Database>(QStringLiteral("shared-scrobble-routes"));
