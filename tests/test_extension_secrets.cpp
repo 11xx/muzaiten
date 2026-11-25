@@ -41,6 +41,7 @@
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <cerrno>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -2053,6 +2054,111 @@ private slots:
                 QCOMPARE(realStat.st_mode & 0077, mode_t(0));
                 QCOMPARE(realStat.st_mode & 0700, mode_t(0700));
                 QCOMPARE(openProbe(dottedRealState2, true).result, SecretResult::Ok);
+
+                // Re-entering a just-created parent through a second symlink alias
+                // keeps the configured state directory directly below it private (0700).
+                for (const bool absoluteSecondAlias : {false, true}) {
+                    for (const bool stateViaAlias : {false, true}) {
+                        const QString suffix = QStringLiteral("%1-%2")
+                            .arg(absoluteSecondAlias ? u"abs"_s : u"rel"_s,
+                                 stateViaAlias ? u"alias"_s : u"direct"_s);
+                        const QString reenterBase = base.filePath(u"reenter-parent-"_s + suffix);
+                        QCOMPARE(::mkdir(QFile::encodeName(reenterBase).constData(), 0700), 0);
+                        const QString realParent = QDir(reenterBase).filePath(u"parent"_s);
+                        const QString secondAlias = QDir(reenterBase).filePath(u"parent-alias"_s);
+                        const QByteArray secondTarget = absoluteSecondAlias
+                            ? QFile::encodeName(realParent)
+                            : QByteArray("parent");
+                        QCOMPARE(::symlink(secondTarget.constData(),
+                                           QFile::encodeName(secondAlias).constData()), 0);
+                        const QString entryAlias = QDir(reenterBase).filePath(u"data-entry"_s);
+                        QCOMPARE(::symlink("parent/../parent-alias",
+                                           QFile::encodeName(entryAlias).constData()), 0);
+
+                        const QString realState = QDir(realParent).filePath(u"state"_s);
+                        const QString configuredState = stateViaAlias
+                            ? QDir(secondAlias).filePath(u"state"_s)
+                            : realState;
+                        const QString configuredData = QDir(entryAlias).filePath(u"state/data"_s);
+                        const QString realData = QDir(realState).filePath(u"data"_s);
+                        qApp->setProperty("muzaiten.stateDir", configuredState);
+                        qApp->setProperty("muzaiten.dataDir", configuredData);
+                        const AppPaths::Profile reenterProfile = AppPaths::resolveProfile();
+                        QCOMPARE(AppPaths::dataDir(reenterProfile, true), configuredData);
+                        QCOMPARE(modeOf(realState) & 0077, mode_t(0));
+                        QCOMPARE(modeOf(realState) & 0700, mode_t(0700));
+                        QCOMPARE(modeOf(realData) & 0077, mode_t(0));
+                        QCOMPARE(modeOf(realData) & 0700, mode_t(0700));
+                        QCOMPARE(AppPaths::stateDir(reenterProfile, true), configuredState);
+                        QCOMPARE(::stat(QFile::encodeName(secondAlias).constData(), &linkStat), 0);
+                        QCOMPARE(::stat(QFile::encodeName(realParent).constData(), &realStat), 0);
+                        QCOMPARE(linkStat.st_dev, realStat.st_dev);
+                        QCOMPARE(linkStat.st_ino, realStat.st_ino);
+                        QCOMPARE(openProbe(realState, true).result, SecretResult::Ok);
+                    }
+                }
+
+                // Dangling aliases whose symlink target contains raw non-UTF-8 bytes create
+                // the exact raw-byte target at 0700 without U+FFFD replacement siblings.
+                {
+                    const QString rawBase = base.filePath(u"raw-nonutf8-alias"_s);
+                    QCOMPARE(::mkdir(QFile::encodeName(rawBase).constData(), 0700), 0);
+                    const QByteArray rawBaseBytes = QFile::encodeName(rawBase);
+
+                    const QString leafAlias = QDir(rawBase).filePath(u"state-leaf-alias"_s);
+                    const QByteArray leafTargetBytes("state-\xe9", 7);
+                    const QByteArray rawLeafTarget = rawBaseBytes + '/' + leafTargetBytes;
+                    const QByteArray mangledLeafTarget = rawBaseBytes + "/state-\xef\xbf\xbd";
+                    QCOMPARE(::symlink(leafTargetBytes.constData(),
+                                       QFile::encodeName(leafAlias).constData()), 0);
+                    const QString plainData = QDir(rawBase).filePath(u"plain-data"_s);
+                    qApp->setProperty("muzaiten.stateDir", leafAlias);
+                    qApp->setProperty("muzaiten.dataDir", plainData);
+                    const AppPaths::Profile rawLeafProfile = AppPaths::resolveProfile();
+                    QCOMPARE(AppPaths::stateDir(rawLeafProfile, true), leafAlias);
+                    struct stat rawTargetStat{};
+                    struct stat rawLinkStat{};
+                    struct stat mangledStat{};
+                    QCOMPARE(::lstat(rawLeafTarget.constData(), &rawTargetStat), 0);
+                    QVERIFY(S_ISDIR(rawTargetStat.st_mode));
+                    QCOMPARE(rawTargetStat.st_mode & 0077, mode_t(0));
+                    QCOMPARE(rawTargetStat.st_mode & 0700, mode_t(0700));
+                    QCOMPARE(::stat(QFile::encodeName(leafAlias).constData(), &rawLinkStat), 0);
+                    QCOMPARE(rawLinkStat.st_dev, rawTargetStat.st_dev);
+                    QCOMPARE(rawLinkStat.st_ino, rawTargetStat.st_ino);
+                    errno = 0;
+                    QCOMPARE(::lstat(mangledLeafTarget.constData(), &mangledStat), -1);
+                    QCOMPARE(errno, ENOENT);
+
+                    const QString nestedAlias = QDir(rawBase).filePath(u"state-nested-alias"_s);
+                    const QByteArray nestedTargetBytes("missing-\xe9/state-\xe9", 17);
+                    const QByteArray rawNestedState = rawBaseBytes + '/' + nestedTargetBytes;
+                    const QByteArray rawNestedData = rawNestedState + "/data";
+                    const QByteArray mangledNestedParent = rawBaseBytes + "/missing-\xef\xbf\xbd";
+                    QCOMPARE(::symlink(nestedTargetBytes.constData(),
+                                       QFile::encodeName(nestedAlias).constData()), 0);
+                    const QString nestedData = QDir(nestedAlias).filePath(u"data"_s);
+                    qApp->setProperty("muzaiten.stateDir", nestedAlias);
+                    qApp->setProperty("muzaiten.dataDir", nestedData);
+                    const AppPaths::Profile rawNestedProfile = AppPaths::resolveProfile();
+                    QCOMPARE(AppPaths::dataDir(rawNestedProfile, true), nestedData);
+                    QCOMPARE(AppPaths::stateDir(rawNestedProfile, true), nestedAlias);
+                    QCOMPARE(::lstat(rawNestedState.constData(), &rawTargetStat), 0);
+                    QVERIFY(S_ISDIR(rawTargetStat.st_mode));
+                    QCOMPARE(rawTargetStat.st_mode & 0077, mode_t(0));
+                    QCOMPARE(rawTargetStat.st_mode & 0700, mode_t(0700));
+                    QCOMPARE(::stat(QFile::encodeName(nestedAlias).constData(), &rawLinkStat), 0);
+                    QCOMPARE(rawLinkStat.st_dev, rawTargetStat.st_dev);
+                    QCOMPARE(rawLinkStat.st_ino, rawTargetStat.st_ino);
+                    struct stat rawDataStat{};
+                    QCOMPARE(::lstat(rawNestedData.constData(), &rawDataStat), 0);
+                    QVERIFY(S_ISDIR(rawDataStat.st_mode));
+                    QCOMPARE(rawDataStat.st_mode & 0077, mode_t(0));
+                    QCOMPARE(rawDataStat.st_mode & 0700, mode_t(0700));
+                    errno = 0;
+                    QCOMPARE(::lstat(mangledNestedParent.constData(), &mangledStat), -1);
+                    QCOMPARE(errno, ENOENT);
+                }
 
                 // Unresolved profile targets preserve restrictive 0700 ancestor creation.
                 const QString loopBase = base.filePath(u"unresolved-loop-base"_s);

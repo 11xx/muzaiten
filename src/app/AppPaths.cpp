@@ -1,9 +1,11 @@
 #include "app/AppPaths.h"
 
+#include <QByteArray>
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QList>
 #include <QSettings>
 
 #include <algorithm>
@@ -54,7 +56,7 @@ struct DirId {
 struct TargetPath {
     QString cleanPath;
     DirId anchor{};
-    QStringList missingSuffix;
+    QList<QByteArray> missingSuffix;
     bool valid = false;
 };
 
@@ -68,24 +70,45 @@ struct WalkAnchor {
     qsizetype depth = 0;
 };
 
-bool isValidComponent(const QString &part)
+QList<QByteArray> splitRawPath(const QByteArray &rawPath)
 {
-    return !part.isEmpty() && part != QLatin1String(".") && part != QLatin1String("..")
-        && !part.contains(QChar::Null);
+    QList<QByteArray> parts;
+    qsizetype start = 0;
+    const qsizetype size = rawPath.size();
+    while (start < size) {
+        while (start < size && rawPath.at(start) == '/') {
+            ++start;
+        }
+        if (start >= size) {
+            break;
+        }
+        qsizetype end = start;
+        while (end < size && rawPath.at(end) != '/') {
+            ++end;
+        }
+        parts.append(rawPath.mid(start, end - start));
+        start = end;
+    }
+    return parts;
 }
 
-std::optional<QString> readSymlinkTarget(int dirFd, const char *name)
+bool isValidComponent(const QByteArray &part)
+{
+    return !part.isEmpty() && part != "." && part != ".." && !part.contains('\0');
+}
+
+std::optional<QByteArray> readSymlinkTarget(int dirFd, const char *name)
 {
     QByteArray buf(4097, '\0');
     const ssize_t len = ::readlinkat(dirFd, name, buf.data(), buf.size());
     if (len <= 0 || len >= buf.size()) {
         return std::nullopt;
     }
-    return QFile::decodeName(buf.left(len));
+    return buf.left(len);
 }
 
 // Resolve a directory path to the physical (st_dev, st_ino) identity of its deepest
-// existing directory ancestor plus any remaining missing path components.
+// existing directory ancestor plus any remaining missing raw path components.
 TargetPath resolveTargetPath(const QString &dir)
 {
     TargetPath result;
@@ -97,8 +120,12 @@ TargetPath resolveTargetPath(const QString &dir)
         return result;
     }
     result.cleanPath = path;
-    QStringList pending = path.split(QLatin1Char('/'), Qt::SkipEmptyParts);
-    for (const QString &part : pending) {
+    const QByteArray rawPath = QFile::encodeName(path);
+    if (rawPath.isEmpty() || !rawPath.startsWith('/')) {
+        return {};
+    }
+    QList<QByteArray> pending = splitRawPath(rawPath);
+    for (const QByteArray &part : pending) {
         if (!isValidComponent(part)) {
             return {};
         }
@@ -116,18 +143,18 @@ TargetPath resolveTargetPath(const QString &dir)
 
     constexpr int kMaxSymlinks = 40;
     int symlinksFollowed = 0;
-    QStringList suffix;
+    QList<QByteArray> suffix;
     qsizetype index = 0;
     while (index < pending.size()) {
-        const QString part = pending.at(index);
-        if (part.isEmpty() || part == QLatin1String(".")) {
+        const QByteArray part = pending.at(index);
+        if (part.isEmpty() || part == ".") {
             ++index;
             continue;
         }
-        if (part.contains(QChar::Null)) {
+        if (part.contains('\0')) {
             return result;
         }
-        if (part == QLatin1String("..")) {
+        if (part == "..") {
             if (!suffix.isEmpty()) {
                 suffix.removeLast();
                 ++index;
@@ -150,8 +177,7 @@ TargetPath resolveTargetPath(const QString &dir)
             ++index;
             continue;
         }
-        const QByteArray encoded = QFile::encodeName(part);
-        const int next = ::openat(curFd.get(), encoded.constData(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+        const int next = ::openat(curFd.get(), part.constData(), O_PATH | O_DIRECTORY | O_CLOEXEC);
         if (next >= 0) {
             if (::fstat(next, &info) != 0) {
                 ::close(next);
@@ -164,17 +190,17 @@ TargetPath resolveTargetPath(const QString &dir)
         }
         if (errno == ENOENT) {
             struct stat entry{};
-            if (::fstatat(curFd.get(), encoded.constData(), &entry, AT_SYMLINK_NOFOLLOW) == 0) {
+            if (::fstatat(curFd.get(), part.constData(), &entry, AT_SYMLINK_NOFOLLOW) == 0) {
                 if (!S_ISLNK(entry.st_mode) || ++symlinksFollowed > kMaxSymlinks) {
                     return result;
                 }
-                // Expand dangling symlinks so aliases pointing into missing directories
-                // resolve to the same physical anchor and missing suffix.
-                const auto linkTarget = readSymlinkTarget(curFd.get(), encoded.constData());
+                // Expand dangling symlinks as raw POSIX bytes so aliases pointing into
+                // missing directories resolve to the exact physical anchor and suffix.
+                const auto linkTarget = readSymlinkTarget(curFd.get(), part.constData());
                 if (!linkTarget) {
                     return result;
                 }
-                if (linkTarget->startsWith(QLatin1Char('/'))) {
+                if (linkTarget->startsWith('/')) {
                     const int rootFd = ::open("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
                     if (rootFd < 0 || ::fstat(rootFd, &info) != 0) {
                         if (rootFd >= 0) {
@@ -185,7 +211,7 @@ TargetPath resolveTargetPath(const QString &dir)
                     curFd.reset(rootFd);
                     result.anchor = {info.st_dev, info.st_ino};
                 }
-                QStringList nextPending = linkTarget->split(QLatin1Char('/'), Qt::SkipEmptyParts);
+                QList<QByteArray> nextPending = splitRawPath(*linkTarget);
                 for (qsizetype rest = index + 1; rest < pending.size(); ++rest) {
                     nextPending.append(pending.at(rest));
                 }
@@ -270,8 +296,8 @@ std::vector<TargetPath> explicitDirectoryTargets(const Profile &profile)
 
 bool matchesProfileTarget(const std::vector<TargetPath> &targets,
                           const std::vector<WalkAnchor> &anchors,
-                          const QStringList &relPath,
-                          const QString &nextPart)
+                          const QList<QByteArray> &relPath,
+                          const QByteArray &nextPart)
 {
     for (const WalkAnchor &walk : anchors) {
         const qsizetype suffixLen = relPath.size() - walk.depth + 1;
@@ -406,17 +432,20 @@ QString ensure(const Profile &profile, const QString &dir, const char *category,
     if (path.isEmpty() || !path.startsWith(QLatin1Char('/')) || path == QLatin1String("/")) {
         return dir;
     }
-    const QStringList parts = path.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+    const QByteArray rawPath = QFile::encodeName(path);
+    if (rawPath.isEmpty() || !rawPath.startsWith('/')) {
+        return dir;
+    }
+    const QList<QByteArray> parts = splitRawPath(rawPath);
     if (parts.isEmpty()) {
         return dir;
     }
-    for (const QString &part : parts) {
+    for (const QByteArray &part : parts) {
         if (!isValidComponent(part)) {
             return dir;
         }
     }
 
-    const ProfileTargets profileTargets = profileDirectoryTargets(profile);
     const std::vector<TargetPath> explicitTargets = explicitDirectoryTargets(profile);
     const bool managed = isManagedDirectory(profile, path, category, explicitOverride, explicitTargets);
 
@@ -429,8 +458,8 @@ QString ensure(const Profile &profile, const QString &dir, const char *category,
         return dir;
     }
 
-    QStringList pending = parts;
-    QStringList relPath;
+    QList<QByteArray> pending = parts;
+    QList<QByteArray> relPath;
     relPath.reserve(pending.size());
     bool sawSymlink = false;
     constexpr int kMaxSymlinks = 40;
@@ -440,16 +469,16 @@ QString ensure(const Profile &profile, const QString &dir, const char *category,
     walkAnchors.push_back({{rootInfo.st_dev, rootInfo.st_ino}, 0});
 
     qsizetype index = 0;
-    const auto expandSymlink = [&](const QByteArray &encoded, qsizetype currentIndex) -> bool {
+    const auto expandSymlink = [&](const QByteArray &name, qsizetype currentIndex) -> bool {
         if (++symlinksFollowed > kMaxSymlinks) {
             return false;
         }
-        const auto linkTarget = readSymlinkTarget(parentFd.get(), encoded.constData());
+        const auto linkTarget = readSymlinkTarget(parentFd.get(), name.constData());
         if (!linkTarget) {
             return false;
         }
         sawSymlink = true;
-        if (linkTarget->startsWith(QLatin1Char('/'))) {
+        if (linkTarget->startsWith('/')) {
             const int rootFd = ::open("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
             struct stat info{};
             if (rootFd < 0 || ::fstat(rootFd, &info) != 0) {
@@ -471,12 +500,12 @@ QString ensure(const Profile &profile, const QString &dir, const char *category,
             walkAnchors.clear();
             walkAnchors.push_back({{info.st_dev, info.st_ino}, 0});
         }
-        QStringList nextPending;
-        for (const QString &comp : linkTarget->split(QLatin1Char('/'), Qt::SkipEmptyParts)) {
-            if (comp.isEmpty() || comp == QLatin1String(".")) {
+        QList<QByteArray> nextPending;
+        for (const QByteArray &comp : splitRawPath(*linkTarget)) {
+            if (comp.isEmpty() || comp == ".") {
                 continue;
             }
-            if (comp.contains(QChar::Null)) {
+            if (comp.contains('\0')) {
                 return false;
             }
             nextPending.append(comp);
@@ -490,16 +519,16 @@ QString ensure(const Profile &profile, const QString &dir, const char *category,
     };
 
     while (index < pending.size()) {
-        const QString part = pending.at(index);
-        if (part.isEmpty() || part == QLatin1String(".")) {
+        const QByteArray part = pending.at(index);
+        if (part.isEmpty() || part == ".") {
             ++index;
             continue;
         }
-        if (part.contains(QChar::Null)) {
+        if (part.contains('\0')) {
             return dir;
         }
         const bool isLast = (index + 1 == pending.size());
-        if (part == QLatin1String("..")) {
+        if (part == "..") {
             const int parent = ::openat(parentFd.get(), "..", O_PATH | O_DIRECTORY | O_CLOEXEC);
             if (parent < 0) {
                 return dir;
@@ -518,6 +547,10 @@ QString ensure(const Profile &profile, const QString &dir, const char *category,
                 }
                 if (walkAnchors.empty() || walkAnchors.back().depth < relPath.size()) {
                     walkAnchors.push_back({upId, relPath.size()});
+                } else if (walkAnchors.back().dir != upId) {
+                    relPath.clear();
+                    walkAnchors.clear();
+                    walkAnchors.push_back({upId, 0});
                 }
             } else {
                 walkAnchors.clear();
@@ -527,9 +560,8 @@ QString ensure(const Profile &profile, const QString &dir, const char *category,
             continue;
         }
 
-        const QByteArray encoded = QFile::encodeName(part);
         if (isLast) {
-            const bool created = ::mkdirat(parentFd.get(), encoded.constData(), 0700) == 0;
+            const bool created = ::mkdirat(parentFd.get(), part.constData(), 0700) == 0;
             if (created) {
                 return dir;
             }
@@ -537,14 +569,14 @@ QString ensure(const Profile &profile, const QString &dir, const char *category,
                 return dir;
             }
             struct stat entry{};
-            if (::fstatat(parentFd.get(), encoded.constData(), &entry, AT_SYMLINK_NOFOLLOW) == 0
+            if (::fstatat(parentFd.get(), part.constData(), &entry, AT_SYMLINK_NOFOLLOW) == 0
                 && S_ISLNK(entry.st_mode)) {
-                Fd targetFd(::openat(parentFd.get(), encoded.constData(), O_PATH | O_DIRECTORY | O_CLOEXEC));
+                Fd targetFd(::openat(parentFd.get(), part.constData(), O_PATH | O_DIRECTORY | O_CLOEXEC));
                 if (targetFd) {
                     return dir;
                 }
                 if (errno == ENOENT) {
-                    if (!expandSymlink(encoded, index)) {
+                    if (!expandSymlink(part, index)) {
                         return dir;
                     }
                     continue;
@@ -552,12 +584,12 @@ QString ensure(const Profile &profile, const QString &dir, const char *category,
                 return dir;
             }
             if (managed && !sawSymlink) {
-                tightenPinnedDir(parentFd.get(), encoded.constData(), explicitTargets, error);
+                tightenPinnedDir(parentFd.get(), part.constData(), explicitTargets, error);
             }
             return dir;
         }
 
-        int next = ::openat(parentFd.get(), encoded.constData(), O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int next = ::openat(parentFd.get(), part.constData(), O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (next >= 0) {
             struct stat info{};
             if (::fstat(next, &info) != 0) {
@@ -571,37 +603,40 @@ QString ensure(const Profile &profile, const QString &dir, const char *category,
             continue;
         }
         if (errno == ENOENT) {
+            // Re-resolve profile targets against live physical directory identities so
+            // newly created parents re-entered through aliases still match reliably.
+            const ProfileTargets profileTargets = profileDirectoryTargets(profile);
             const bool isProfileDir = profileTargets.hasUnresolved
                 || matchesProfileTarget(profileTargets.targets, walkAnchors, relPath, part);
-            const bool made = ::mkdirat(parentFd.get(), encoded.constData(), isProfileDir ? 0700 : 0777) == 0;
+            const bool made = ::mkdirat(parentFd.get(), part.constData(), isProfileDir ? 0700 : 0777) == 0;
             if (!made && errno != EEXIST) {
                 return dir;
             }
-            next = ::openat(parentFd.get(), encoded.constData(), O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            next = ::openat(parentFd.get(), part.constData(), O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
             if (next < 0) {
                 return dir;
             }
-            relPath.append(part);
-            if (!made) {
-                struct stat info{};
-                if (::fstat(next, &info) == 0) {
-                    walkAnchors.push_back({{info.st_dev, info.st_ino}, relPath.size()});
-                }
+            struct stat info{};
+            if (::fstat(next, &info) != 0) {
+                ::close(next);
+                return dir;
             }
+            relPath.append(part);
+            walkAnchors.push_back({{info.st_dev, info.st_ino}, relPath.size()});
             parentFd.reset(next);
             ++index;
             continue;
         }
         if (errno == ELOOP || errno == ENOTDIR) {
             struct stat entry{};
-            if (::fstatat(parentFd.get(), encoded.constData(), &entry, AT_SYMLINK_NOFOLLOW) != 0
+            if (::fstatat(parentFd.get(), part.constData(), &entry, AT_SYMLINK_NOFOLLOW) != 0
                 || !S_ISLNK(entry.st_mode)) {
                 return dir;
             }
             // Allow existing or dangling directory aliases when creating missing
             // directories, but never repair pre-existing directories through symlinks.
             sawSymlink = true;
-            next = ::openat(parentFd.get(), encoded.constData(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+            next = ::openat(parentFd.get(), part.constData(), O_PATH | O_DIRECTORY | O_CLOEXEC);
             if (next >= 0) {
                 struct stat info{};
                 if (::fstat(next, &info) != 0) {
@@ -616,7 +651,7 @@ QString ensure(const Profile &profile, const QString &dir, const char *category,
                 continue;
             }
             if (errno == ENOENT) {
-                if (!expandSymlink(encoded, index)) {
+                if (!expandSymlink(part, index)) {
                     return dir;
                 }
                 continue;

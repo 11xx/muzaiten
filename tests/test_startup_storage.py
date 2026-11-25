@@ -1,8 +1,10 @@
 """Exercise startup diagnostics against isolated essential stores."""
+import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import sqlite3
 import stat
 import subprocess
@@ -333,22 +335,36 @@ class StartupStorageTest(unittest.TestCase):
         )
         return env
 
-    def _wait_for_ipc_status(self, proc, ctl_env, timeout=15):
+    def _ipc_socket_path(self, state_dir, env):
+        digest = hashlib.sha1(os.path.abspath(str(state_dir)).encode("utf-8")).hexdigest()[:8]
+        runtime_dir = env.get("XDG_RUNTIME_DIR", "").strip() or tempfile.gettempdir()
+        return Path(runtime_dir) / f"muzaiten-{digest}.sock"
+
+    def _wait_for_ipc_socket(self, proc, socket_path, timeout=15):
         deadline = time.monotonic() + timeout
         last_err = ""
         while time.monotonic() < deadline:
             if proc.poll() is not None:
                 _, stderr = proc.communicate(timeout=5)
                 self.fail(f"muzaiten exited early with code {proc.returncode}: {stderr}")
-            status = subprocess.run(
-                [str(CTL), "--json", "status"],
-                env=ctl_env, capture_output=True, text=True, timeout=6,
-            )
-            if status.returncode == 0:
-                return json.loads(status.stdout)
-            last_err = status.stderr
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                    probe.settimeout(1.0)
+                    probe.connect(str(socket_path))
+                    return
+            except OSError as exc:
+                last_err = str(exc)
             time.sleep(0.05)
-        self.fail(f"Timed out waiting for muzaiten IPC status: {last_err}")
+        self.fail(f"Timed out waiting for muzaiten IPC socket {socket_path}: {last_err}")
+
+    def _wait_for_ipc_status(self, proc, ctl_env, state_dir, timeout=15):
+        self._wait_for_ipc_socket(proc, self._ipc_socket_path(state_dir, ctl_env), timeout=timeout)
+        status = subprocess.run(
+            [str(CTL), "--json", "status"],
+            env=ctl_env, capture_output=True, text=True, timeout=6,
+        )
+        self.assertEqual(status.returncode, 0, status.stderr)
+        return json.loads(status.stdout)
 
     def _prepare_confirmed_isolated_bridge(self, tmp_path):
         root = tmp_path / "source"
@@ -438,6 +454,94 @@ class StartupStorageTest(unittest.TestCase):
                 self.assertEqual(mode & 0o077, 0)
                 self.assertEqual(mode & 0o700, 0o700)
 
+            # Case 3: data path creates a missing parent and re-enters it through a second alias
+            # with the configured state directory immediately below that parent.
+            for absolute_second_alias in (False, True):
+                for state_via_alias in (False, True):
+                    label = f"{'abs' if absolute_second_alias else 'rel'}-{'alias' if state_via_alias else 'direct'}"
+                    with self.subTest(reenter=label):
+                        case3 = root / f"reenter-{label}"
+                        case3.mkdir(mode=0o700)
+                        real_parent = case3 / "parent"
+                        second_alias = case3 / "parent-alias"
+                        second_alias.symlink_to(
+                            str(real_parent) if absolute_second_alias else "parent",
+                            target_is_directory=True,
+                        )
+                        data_entry = case3 / "data-entry"
+                        data_entry.symlink_to("parent/../parent-alias", target_is_directory=True)
+                        real_state3 = real_parent / "state"
+                        configured_state3 = (second_alias / "state") if state_via_alias else real_state3
+                        configured_data3 = data_entry / "state/data"
+                        real_data3 = real_state3 / "data"
+                        result = subprocess.run(
+                            [
+                                str(APP), "--check-storage",
+                                "--state-dir", str(configured_state3),
+                                "--data-dir", str(configured_data3),
+                            ],
+                            env=env, capture_output=True, text=True, timeout=15, umask=0o002,
+                        )
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        report = json.loads(result.stdout.strip().splitlines()[-1])
+                        self.assertEqual(report["code"], "ready")
+                        self.assertTrue(os.path.samefile(second_alias, real_parent))
+                        self.assertTrue(os.path.samefile(configured_state3, real_state3))
+                        for created in (real_state3, real_data3):
+                            mode = stat.S_IMODE(created.stat().st_mode)
+                            self.assertEqual(mode & 0o077, 0)
+                            self.assertEqual(mode & 0o700, 0o700)
+
+    def test_dangling_non_utf8_state_alias_creates_exact_private_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = self._clean_env(root)
+            raw_root = os.fsencode(root)
+
+            # Dangling leaf alias ending in raw non-UTF-8 byte 0xe9.
+            leaf_alias_bytes = raw_root + b"/state-leaf-alias"
+            raw_leaf_target = raw_root + b"/state-\xe9"
+            mangled_leaf_target = raw_root + b"/state-\xef\xbf\xbd"
+            os.symlink(b"state-\xe9", leaf_alias_bytes)
+            result = subprocess.run(
+                [str(APP), "--check-storage", "--state-dir", str(root / "state-leaf-alias")],
+                env=env, capture_output=True, text=True, timeout=15, umask=0o002,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads(result.stdout.strip().splitlines()[-1])
+            self.assertEqual(report["code"], "ready")
+            target_stat = os.lstat(raw_leaf_target)
+            self.assertTrue(stat.S_ISDIR(target_stat.st_mode))
+            self.assertEqual(stat.S_IMODE(target_stat.st_mode) & 0o077, 0)
+            self.assertEqual(stat.S_IMODE(target_stat.st_mode) & 0o700, 0o700)
+            self.assertTrue(os.path.samefile(leaf_alias_bytes, raw_leaf_target))
+            self.assertFalse(os.path.lexists(mangled_leaf_target))
+
+            # Dangling nested alias with raw non-UTF-8 byte 0xe9 when dataDir runs before stateDir.
+            nested_alias_bytes = raw_root + b"/state-nested-alias"
+            raw_nested_state = raw_root + b"/missing-\xe9/state-\xe9"
+            raw_nested_data = raw_nested_state + b"/data"
+            mangled_nested_parent = raw_root + b"/missing-\xef\xbf\xbd"
+            os.symlink(b"missing-\xe9/state-\xe9", nested_alias_bytes)
+            result = subprocess.run(
+                [
+                    str(APP), "--check-storage",
+                    "--state-dir", str(root / "state-nested-alias"),
+                    "--data-dir", str(root / "state-nested-alias/data"),
+                ],
+                env=env, capture_output=True, text=True, timeout=15, umask=0o002,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads(result.stdout.strip().splitlines()[-1])
+            self.assertEqual(report["code"], "ready")
+            self.assertTrue(os.path.samefile(nested_alias_bytes, raw_nested_state))
+            for raw_created in (raw_nested_state, raw_nested_data):
+                created_stat = os.lstat(raw_created)
+                self.assertTrue(stat.S_ISDIR(created_stat.st_mode))
+                self.assertEqual(stat.S_IMODE(created_stat.st_mode) & 0o077, 0)
+                self.assertEqual(stat.S_IMODE(created_stat.st_mode) & 0o700, 0o700)
+            self.assertFalse(os.path.lexists(mangled_nested_parent))
+
     def test_fresh_desktop_startup_through_dangling_state_alias(self):
         self.assertTrue(CTL.is_file(), f"Missing muzaitenctl next to {APP}")
         for kind in ("parent", "leaf"):
@@ -463,6 +567,9 @@ class StartupStorageTest(unittest.TestCase):
                         )
                         state_arg = alias
                     real_data = real_state / "data"
+                    socket_path = self._ipc_socket_path(state_arg, env)
+                    self.assertFalse(real_state.exists())
+                    self.assertFalse(state_arg.exists())
 
                     ctl_env = dict(env, MUZAITEN_STATE_DIR=str(state_arg), MUZAITEN_DATA_DIR=str(real_data))
                     with subprocess.Popen(
@@ -470,7 +577,20 @@ class StartupStorageTest(unittest.TestCase):
                         env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, umask=0o002,
                     ) as app:
                         try:
-                            status = self._wait_for_ipc_status(app, ctl_env)
+                            # Wait directly on the desktop IPC socket without invoking muzaitenctl
+                            # so the client cannot create the dangling state target on behalf of the app.
+                            self._wait_for_ipc_socket(app, socket_path)
+                            self.assertTrue(os.path.samefile(state_arg, real_state))
+                            for created in (real_state, real_data):
+                                mode = stat.S_IMODE(created.stat().st_mode)
+                                self.assertEqual(mode & 0o077, 0)
+                                self.assertEqual(mode & 0o700, 0o700)
+                            status_proc = subprocess.run(
+                                [str(CTL), "--json", "status"],
+                                env=ctl_env, capture_output=True, text=True, timeout=6,
+                            )
+                            self.assertEqual(status_proc.returncode, 0, status_proc.stderr)
+                            status = json.loads(status_proc.stdout)
                             self.assertIsInstance(status, dict)
                         finally:
                             if app.poll() is None:
@@ -526,7 +646,7 @@ class StartupStorageTest(unittest.TestCase):
                 env=selected_env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
             ) as app:
                 try:
-                    status = self._wait_for_ipc_status(app, selected_env)
+                    status = self._wait_for_ipc_status(app, selected_env, root / "state")
                     self.assertEqual(status.get("generation"), generation)
                 finally:
                     if app.poll() is None:
