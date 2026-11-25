@@ -10,6 +10,7 @@
 #include <QList>
 #include <QNetworkAccessManager>
 #include <QObject>
+#include <QPointer>
 #include <QTimer>
 #include <QUrl>
 
@@ -30,6 +31,9 @@ public:
     ~LastFmScrobbler() override;
 
     void setSessionPermit(ScrobblePermit permit);
+    void configureWithPermit(ScrobblePermit permit, bool enabled, bool uploadAllowed, const QString &apiKey,
+                             const QString &sharedSecret, const QString &sessionKey, const StoreFile &history,
+                             const ScrobbleDeliveryPath &delivery = {}, bool preserveSameRouteInFlight = false);
 
 public slots:
     // uploadAllowed=false is the offline buffer: credentials stay configured
@@ -74,8 +78,21 @@ private:
         NowPlaying,
         Scrobble,
     };
+    struct InFlightScrobble {
+        QPointer<QNetworkReply> reply;
+        ScrobblePermit permit;
+        QUrl apiEndpoint;
+        QString apiKey;
+        QString sharedSecret;
+        QString sessionKey;
+        QString historyPath;
+        ScrobbleDeliveryPath deliveryPath;
+    };
 
     ScrobblePermit m_sessionPermit;
+    std::shared_ptr<InFlightScrobble> m_inFlightScrobble;
+    QString m_historyPath;
+    ScrobbleDeliveryPath m_deliveryPath;
     quint64 m_authAttempt = 0;
     quint64 m_authGeneration = 0;
     bool canUpload() const;

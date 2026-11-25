@@ -181,6 +181,8 @@ void DesktopShell::releaseWindow(bool saveRuntimeState)
     const auto &environment = m_client->environment();
     if (environment.stateSettings) environment.stateSettings->flush(this);
     if (environment.librarySettings) environment.librarySettings->flush(this);
+    if (environment.scrobbleSettings && environment.scrobbleSettings != environment.librarySettings)
+        environment.scrobbleSettings->flush(this);
     if (hadWindow) {
         m_client->post([saveRuntimeState](AppCore &core) {
             core.setFrontendAvailable(false);

@@ -10,6 +10,7 @@
 #include <QList>
 #include <QNetworkAccessManager>
 #include <QObject>
+#include <QPointer>
 #include <QTimer>
 
 #include <memory>
@@ -36,6 +37,10 @@ public:
     QString destinationId() const { return m_destinationId; }
 
     void setSessionPermit(ScrobblePermit permit);
+    void configureWithPermit(ScrobblePermit permit, const QString &destinationId, const QString &displayName,
+                             const QString &apiRoot, bool enabled, bool uploadAllowed, const QString &token,
+                             const StoreFile &history, const ScrobbleDeliveryPath &delivery = {},
+                             bool preserveSameRouteInFlight = false);
 
 public slots:
     // Binds this scrobbler to one destination and its credentials.
@@ -82,8 +87,20 @@ private:
         PlayingNow,
         Listen,
     };
+    struct InFlightListen {
+        QPointer<QNetworkReply> reply;
+        ScrobblePermit permit;
+        QString destinationId;
+        QString apiRoot;
+        QString token;
+        QString historyPath;
+        ScrobbleDeliveryPath deliveryPath;
+    };
 
     ScrobblePermit m_sessionPermit;
+    std::shared_ptr<InFlightListen> m_inFlightListen;
+    QString m_historyPath;
+    ScrobbleDeliveryPath m_deliveryPath;
     bool canUpload() const;
     void submitPlayingNow(const Track &track);
     void submitPlayingNowForTrackStart(const Track &track);

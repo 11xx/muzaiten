@@ -328,6 +328,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                 if (receiver) emit receiver->playerEvent(QStringLiteral("error"), {}, reason);
             }, Qt::QueuedConnection);
             RuntimeEnvironment environment{core.settings()->mirror(), core.database()->settingsMirror(),
+                core.scrobbleSettings().settingsMirror(), core.m_retainedScrobbles,
                 generation.library(false), pair ? StoreFile{} : generation.playlists(false), core.legacyHistoryFile(), generation.settings(false),
                 generation.features(false), generation.artwork(false), core.storageWarnings(),
                 core.ratingSyncService()->isolated(),

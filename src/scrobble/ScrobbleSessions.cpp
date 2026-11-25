@@ -4,6 +4,7 @@
 #include "db/SettingsMirror.h"
 #include "scrobble/ScrobbleDestination.h"
 
+#include <QScopeGuard>
 #include <QSqlQuery>
 #include <QSqlError>
 #include <QUuid>
@@ -16,6 +17,13 @@ using Result = ScrobbleSessions::Result;
 using Operation = ExtensionSecrets::HostOperation;
 
 QString newSlot() { return QUuid::createUuid().toString(QUuid::WithoutBraces); }
+
+std::optional<Backend> parseBackend(const QString &name)
+{
+    for (const auto candidate : {Backend::Keyring, Backend::Passphrase, Backend::SessionMemory})
+        if (extensionSecretBackendName(candidate) == name) return candidate;
+    return std::nullopt;
+}
 }
 
 ScrobbleSessions::ScrobbleSessions(Database &settings, ExtensionSecrets &secrets, const QString &path, RetainedSettings retained)
@@ -31,17 +39,26 @@ ScrobbleSessions::ScrobbleSessions(Database &settings, ExtensionSecrets &secrets
     if (!query.exec(QStringLiteral("PRAGMA synchronous=FULL"))
         || !query.exec(QStringLiteral("CREATE TABLE IF NOT EXISTS scrobbler_session_routes("
                                       "id TEXT PRIMARY KEY, backend TEXT NOT NULL, slot TEXT NOT NULL, account TEXT NOT NULL)"))
+        || !query.exec(QStringLiteral("CREATE TABLE IF NOT EXISTS scrobbler_session_disconnects("
+                                      "id TEXT PRIMARY KEY, backend TEXT NOT NULL, slot TEXT NOT NULL)"))
         || !query.exec(QStringLiteral("SELECT id, backend, slot, account FROM scrobbler_session_routes"))) return;
 
     while (query.next()) {
         const QString backend = query.value(1).toString();
-        std::optional<Backend> selected;
-        for (const auto candidate : {Backend::Keyring, Backend::Passphrase, Backend::SessionMemory})
-            if (extensionSecretBackendName(candidate) == backend) selected = candidate;
+        const auto selected = parseBackend(backend);
         const QString slot = query.value(2).toString();
         if ((!selected && backend != QLatin1String("disconnected"))
             || (slot != QLatin1String("initial") && !ScrobbleDestinationConfig::isCustomId(slot))) return;
         m_routes.insert(query.value(0).toString(), {selected, slot, query.value(3).toString()});
+    }
+    if (query.lastError().isValid()) return;
+    if (!query.exec(QStringLiteral("SELECT id, backend, slot FROM scrobbler_session_disconnects"))) return;
+    while (query.next()) {
+        const QString id = query.value(0).toString();
+        const auto backend = parseBackend(query.value(1).toString());
+        const QString slot = query.value(2).toString();
+        if (!backend || (slot != QLatin1String("initial") && !ScrobbleDestinationConfig::isCustomId(slot))) return;
+        m_pendingDisconnects.insert(id, {*backend, slot, false});
     }
     m_ready = !query.lastError().isValid();
 }
@@ -90,6 +107,8 @@ ScrobbleSessions::Route ScrobbleSessions::route(const QString &id) const
 bool ScrobbleSessions::publish(const QString &id, const Route &selected)
 {
     QSqlQuery query(m_database);
+    if (!query.exec(QStringLiteral("BEGIN IMMEDIATE"))) return false;
+    auto rollback = qScopeGuard([this] { QSqlQuery(m_database).exec(QStringLiteral("ROLLBACK")); });
     if (!query.prepare(QStringLiteral("INSERT INTO scrobbler_session_routes VALUES(?,?,?,?) ON CONFLICT(id) "
                                       "DO UPDATE SET backend=excluded.backend, slot=excluded.slot, account=excluded.account"))) return false;
     query.addBindValue(id);
@@ -98,7 +117,36 @@ bool ScrobbleSessions::publish(const QString &id, const Route &selected)
     query.addBindValue(selected.slot);
     query.addBindValue(selected.account.isNull() ? QStringLiteral("") : selected.account);
     if (!query.exec()) return false;
+    if (!query.prepare(QStringLiteral("DELETE FROM scrobbler_session_disconnects WHERE id = ?"))) return false;
+    query.addBindValue(id);
+    if (!query.exec()) return false;
+    if (!query.exec(QStringLiteral("COMMIT"))) return false;
+    rollback.dismiss();
     m_routes.insert(id, selected);
+    m_pendingDisconnects.remove(id);
+    return true;
+}
+
+bool ScrobbleSessions::markPendingDisconnect(const QString &id, Backend backend, const QString &slot)
+{
+    QSqlQuery query(m_database);
+    if (!query.prepare(QStringLiteral("INSERT INTO scrobbler_session_disconnects(id, backend, slot) VALUES(?,?,?) "
+                                      "ON CONFLICT(id) DO UPDATE SET backend=excluded.backend, slot=excluded.slot"))) return false;
+    query.addBindValue(id);
+    query.addBindValue(extensionSecretBackendName(backend));
+    query.addBindValue(slot);
+    if (!query.exec()) return false;
+    m_pendingDisconnects.insert(id, {backend, slot, false});
+    return true;
+}
+
+bool ScrobbleSessions::clearPendingDisconnect(const QString &id)
+{
+    QSqlQuery query(m_database);
+    if (!query.prepare(QStringLiteral("DELETE FROM scrobbler_session_disconnects WHERE id = ?"))) return false;
+    query.addBindValue(id);
+    if (!query.exec()) return false;
+    m_pendingDisconnects.remove(id);
     return true;
 }
 
@@ -127,8 +175,11 @@ ScrobbleSessions::Status ScrobbleSessions::status(const QString &id) const
     const bool legacyActive = !m_routes.contains(id);
     const auto account = id == ScrobbleDestinationConfig::lastFmId() && legacyActive
         ? originalSetting(QStringLiteral("lastfm.username")) : selected.account;
-    return {selected.backend, exists, exists && legacyActive,
-            !m_ready ? Result::Unavailable : busy(id) ? Result::Busy : Result::Missing, account};
+    const auto pending = m_pendingDisconnects.constFind(id);
+    const bool pendingDeleted = pending != m_pendingDisconnects.cend() && pending->deleted;
+    return {pendingDeleted ? std::nullopt : selected.backend, exists, exists && legacyActive, bool(m_retained),
+            !m_ready || pendingDeleted ? Result::Unavailable : busy(id) ? Result::Busy : Result::Missing,
+            pendingDeleted ? QString() : account};
 }
 
 void ScrobbleSessions::request(const QString &id, const Route &selected, Operation operation,
@@ -144,6 +195,32 @@ void ScrobbleSessions::read(const QString &id, ExtensionSecrets::Reply reply, bo
     if (!m_ready || legacyKey(id).isEmpty()) { reply(Result::Unavailable, {}); return; }
     if (busy(id)) { reply(Result::Busy, {}); return; }
     const auto selected = route(id);
+    if (const auto pendingIt = m_pendingDisconnects.constFind(id); pendingIt != m_pendingDisconnects.cend()) {
+        const auto pending = *pendingIt;
+        if (pending.deleted || !selected.backend || *selected.backend != pending.backend || selected.slot != pending.slot) {
+            if (!publish(id, {{}, newSlot()})) { reply(Result::Unavailable, {}); return; }
+            reply(Result::Missing, {});
+            return;
+        }
+        // Reconcile an interrupted disconnect against the secret backend before
+        // advertising the route as active or disconnected.
+        request(id, selected, Operation::Get, {}, [this, id, selected, reply = std::move(reply)](Result result, QByteArrayView value) {
+            if (result == Result::Missing) {
+                if (!publish(id, {{}, newSlot()})) {
+                    if (auto it = m_pendingDisconnects.find(id); it != m_pendingDisconnects.end()) it->deleted = true;
+                    reply(Result::Unavailable, {});
+                    return;
+                }
+                reply(Result::Missing, {});
+                return;
+            }
+            if (result == Result::Ok) {
+                clearPendingDisconnect(id);
+            }
+            reply(result, value);
+        });
+        return;
+    }
     if (selected.backend) { request(id, selected, Operation::Get, {}, std::move(reply)); return; }
     auto value = m_routes.contains(id) ? Value{} : secret(legacy(id));
     if (!value && upload && !m_retained && !m_routes.contains(id) && id == ScrobbleDestinationConfig::listenBrainzId())
@@ -175,6 +252,10 @@ void ScrobbleSessions::adopt(const QString &id, Backend backend, Done done)
 
 void ScrobbleSessions::store(const QString &id, Backend backend, Value value, Done done, Epoch auth, QString account)
 {
+    if (const auto pendingIt = m_pendingDisconnects.constFind(id);
+        pendingIt != m_pendingDisconnects.cend() && pendingIt->deleted) {
+        if (!publish(id, {{}, newSlot()})) { done(Result::Unavailable); return; }
+    }
     const auto selected = route(id);
     if (!value) { done(Result::Missing); return; }
     if ((selected.backend && backend != selected.backend)
@@ -219,23 +300,51 @@ void ScrobbleSessions::copy(const QString &id, Backend backend, Value value, boo
     }, std::move(auth));
 }
 
+void ScrobbleSessions::finishDisconnectCleanup(const QString &id, const Done &done)
+{
+    if (m_retained || legacy(id).isEmpty()) {
+        finishMutation(id, done, Result::Ok);
+        return;
+    }
+    if (m_settings.removeSetting(legacyKey(id))) {
+        m_settings.settingsMirror()->flush(this, [this, id, done](bool ok) {
+            finishMutation(id, done, ok ? Result::Ok : Result::Unavailable);
+        });
+        return;
+    }
+    finishMutation(id, done, Result::Unavailable);
+}
+
 void ScrobbleSessions::disconnect(const QString &id, Done done)
 {
     if (!startMutation(id, done)) return;
-    const auto finish = [this, id, done = std::move(done)](Result result, QByteArrayView) {
-        if (result == Result::Ok || result == Result::Missing) {
-            if (!publish(id, {{}, newSlot()})) result = Result::Unavailable;
-            else if (m_retained || legacy(id).isEmpty()) result = Result::Ok;
-            else if (m_settings.removeSetting(legacyKey(id))) {
-                m_settings.settingsMirror()->flush(this, [this, id, done](bool ok) {
-                    finishMutation(id, done, ok ? Result::Ok : Result::Unavailable);
-                });
-                return;
-            } else result = Result::Unavailable;
-        }
-        finishMutation(id, done, result);
-    };
     const auto selected = route(id);
-    if (selected.backend) request(id, selected, Operation::Delete, {}, finish);
-    else finish(Result::Missing, {});
+    if (!selected.backend) {
+        if (!publish(id, {{}, newSlot()})) {
+            finishMutation(id, done, Result::Unavailable);
+            return;
+        }
+        finishDisconnectCleanup(id, done);
+        return;
+    }
+    // Persist the disconnect intent before deleting the backend secret so a
+    // routes-database timeout aborts with both route and credential intact, and
+    // a later failure after deletion remains durably recoverable.
+    if (!markPendingDisconnect(id, *selected.backend, selected.slot)) {
+        finishMutation(id, done, Result::Unavailable);
+        return;
+    }
+    request(id, selected, Operation::Delete, {}, [this, id, done = std::move(done)](Result result, QByteArrayView) {
+        if (result == Result::Ok || result == Result::Missing) {
+            if (auto it = m_pendingDisconnects.find(id); it != m_pendingDisconnects.end()) it->deleted = true;
+            if (!publish(id, {{}, newSlot()})) {
+                finishMutation(id, done, Result::Unavailable);
+                return;
+            }
+            finishDisconnectCleanup(id, done);
+            return;
+        }
+        clearPendingDisconnect(id);
+        finishMutation(id, done, result);
+    });
 }

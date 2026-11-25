@@ -11,13 +11,17 @@
 #include "scrobble/LastFmScrobbler.h"
 #include "scrobble/ListenHistoryStore.h"
 #include "scrobble/ScrobbleDeliveryStore.h"
+#include "ui/ScrobbleCredentialsDialog.h"
 
 #include <QAction>
 #include <QApplication>
 #include <QComboBox>
+#include <QDesktopServices>
 #include <QDialog>
 #include <QDir>
 #include <QFileInfo>
+#include <QLabel>
+#include <QMessageBox>
 #include <QPointer>
 #include <QPushButton>
 #include <QScopeGuard>
@@ -316,21 +320,188 @@ private slots:
     void rolledBackRemoveDestination()
     {
         const auto removeId = u"00000000-0000-4000-8000-000000000001"_s;
-        RuntimeFixture runtime;
+        NavigationFixture runtime([] { return new RuntimeTest::InertPlayback; });
         QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
         auto &core = runtime.core();
+        auto *client = runtime.client();
+        auto *writer = runtime.writer();
         QVERIFY(!core.stores().legacyBridge());
         QVERIFY(core.scrobbleDestinations().find(removeId) != nullptr);
+        QVERIFY(client->scrobbleDestinations().find(removeId) != nullptr);
 
-        QSignalSpy removals(&core, &AppCore::scrobbleRemovalChanged);
-        core.removeScrobbleDestination(removeId);
+        QSignalSpy removals(client, &CoreClient::scrobbleRemovalChanged);
+        client->removeScrobbleDestination(removeId, *writer);
         QTRY_VERIFY_WITH_TIMEOUT(std::ranges::any_of(removals, [&](const QList<QVariant> &entry) {
             return entry.value(0).toString() == removeId
                 && entry.value(1).value<ScrobbleRemovalStatus>().stage == ScrobbleRemovalStatus::Stage::Removed;
         }), 10000);
         QVERIFY(core.scrobbleDestinations().find(removeId) == nullptr);
+        QVERIFY2(client->scrobbleDestinations().find(removeId) == nullptr,
+                 "Rolled-back CoreClient must read operational scrobble destinations after removal");
+        QVERIFY(!client->scrobbleRemovals().contains(removeId));
+
+        // Repeated removal of an already-absent ID must resolve cleanly instead of stalling at Removing.
+        removals.clear();
+        client->removeScrobbleDestination(removeId, *writer);
+        QTRY_VERIFY_WITH_TIMEOUT(std::ranges::any_of(removals, [&](const QList<QVariant> &entry) {
+            return entry.value(0).toString() == removeId
+                && entry.value(1).value<ScrobbleRemovalStatus>().stage == ScrobbleRemovalStatus::Stage::Removed;
+        }), 10000);
+        QVERIFY(!client->scrobbleRemovals().contains(removeId));
         QVERIFY(runtime.shutdown());
     }
+
+    void adoptedLastFmExplicitLoginMatchesDelivery()
+    {
+        const auto endpoint = qEnvironmentVariable("MUZAITEN_BRIDGE_LASTFM_ENDPOINT");
+        QVERIFY(!endpoint.isEmpty());
+        NavigationFixture runtime([] { return new RuntimeTest::InertPlayback; });
+        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+        auto &core = runtime.core();
+        QVERIFY(core.stores().legacyBridge());
+
+        QVERIFY(QMetaObject::invokeMethod(core.lastFmScrobbler(), "setApiEndpoint",
+                                          Qt::BlockingQueuedConnection, Q_ARG(QUrl, QUrl(endpoint))));
+        core.setScrobbleOffline(false);
+
+        const auto delivery = StoreGeneration::select().scrobbleDelivery();
+        ScrobbleDeliveryStore held({delivery, ScrobbleDeliveryStore::legacyGeneration});
+        QVERIFY(held.isOpen());
+        QTRY_VERIFY_WITH_TIMEOUT(held.count(ScrobbleDestinationConfig::lastFmId(), false) == 0
+                                 && held.count(ScrobbleDestinationConfig::lastFmId(), true) >= 1, 10000);
+        core.setScrobbleOffline(true);
+
+        const auto lastFm = ScrobbleDestinationConfig::lastFmId();
+        const auto disconnected = std::make_shared<std::optional<Result>>();
+        core.disconnectScrobbleCredential(lastFm, [disconnected](Result r) { *disconnected = r; });
+        QTRY_VERIFY(disconnected->has_value());
+        QCOMPARE(**disconnected, Result::Ok);
+
+        auto window = runtime.makeWindow();
+        QVERIFY(window);
+        QAction *lastFmAction = nullptr;
+        for (auto *candidate : window->findChildren<QAction *>()) {
+            if (candidate->text() == u"Last.fm API settings…"_s) {
+                lastFmAction = candidate;
+                break;
+            }
+        }
+        QVERIFY(lastFmAction != nullptr);
+
+        QDesktopServices::setUrlHandler(u"https"_s, this, "ignoreBrowserUrl");
+        const auto unsetHandler = qScopeGuard([] { QDesktopServices::unsetUrlHandler(u"https"_s); });
+        QSignalSpy authUrlReady(runtime.client(), &CoreClient::lastFmAuthenticationUrlReady);
+
+        bool clickedLogin = false;
+        QTimer timer;
+        timer.setSingleShot(true);
+        QObject::connect(&timer, &QTimer::timeout, window.get(), [&] {
+            QPointer<QDialog> dialog(qobject_cast<QDialog *>(QApplication::activeModalWidget()));
+            if (!dialog) return;
+            const auto close = qScopeGuard([dialog] { if (dialog && dialog->isVisible()) dialog->reject(); });
+            auto *actionButton = dialog->findChild<QPushButton *>(u"lastfm.accountAction"_s);
+            auto *storage = dialog->findChild<QComboBox *>(u"scrobbleStorageChoice"_s);
+            if (!actionButton || !storage) return;
+            if (!QTest::qWaitFor([actionButton] {
+                return actionButton->isEnabled() && actionButton->text() == u"Log in to Last.fm"_s;
+            }, 6000)) return;
+            storage->setCurrentIndex(storage->findData(static_cast<int>(Backend::SessionMemory)));
+            actionButton->click();
+            clickedLogin = QTest::qWaitFor([&authUrlReady] { return !authUrlReady.isEmpty(); }, 6000);
+        });
+        timer.start(0);
+        lastFmAction->trigger();
+        QVERIFY(clickedLogin);
+        QVERIFY(!authUrlReady.isEmpty());
+        QVERIFY(authUrlReady.first().first().toUrl().toString().contains(u"api_key=source-explicit-lastfm-key"_s));
+
+        window.reset();
+        QVERIFY(runtime.shutdown());
+    }
+
+    void adoptedLastFmCredentialsDialogBeforeAndAfterDisconnect()
+    {
+        NavigationFixture runtime([] { return new RuntimeTest::InertPlayback; });
+        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+        auto &core = runtime.core();
+        QVERIFY(core.stores().legacyBridge());
+
+        auto window = runtime.makeWindow();
+        QVERIFY(window);
+        const auto destinations = runtime.client()->scrobbleDestinations();
+        const auto *lastFm = destinations.find(ScrobbleDestinationConfig::lastFmId());
+        QVERIFY(lastFm != nullptr);
+
+        bool beforeVerified = false;
+        bool afterVerified = false;
+        QString promptText;
+
+        QTimer timer;
+        timer.setSingleShot(true);
+        QObject::connect(&timer, &QTimer::timeout, window.get(), [&] {
+            QPointer<QDialog> dialog(qobject_cast<QDialog *>(QApplication::activeModalWidget()));
+            if (!dialog) return;
+            const auto close = qScopeGuard([dialog] { if (dialog && dialog->isVisible()) dialog->reject(); });
+            auto *legacy = dialog->findChild<QLabel *>(u"scrobbleLegacyStatus"_s);
+            auto *disconnectBtn = dialog->findChild<QPushButton *>(u"scrobbleDisconnect"_s);
+            auto *result = dialog->findChild<QLabel *>(u"scrobbleCredentialResult"_s);
+            if (!legacy || !disconnectBtn || !result) return;
+            if (!QTest::qWaitFor([legacy, disconnectBtn] {
+                return legacy->text().contains(u"legacy settings copy is present"_s) && disconnectBtn->isEnabled();
+            }, 6000)) return;
+            beforeVerified = true;
+
+            // Clicking Disconnect must accurately state that the retained legacy copy is kept.
+            QTimer confirmTimer;
+            confirmTimer.setSingleShot(true);
+            QObject::connect(&confirmTimer, &QTimer::timeout, dialog.data(), [&] {
+                auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+                if (!box) return;
+                promptText = box->text();
+                if (auto *yes = box->button(QMessageBox::Yes)) yes->click();
+            });
+            confirmTimer.start(0);
+            disconnectBtn->click();
+
+            afterVerified = QTest::qWaitFor([legacy, disconnectBtn, result] {
+                return result->text() == u"Disconnected."_s
+                    && legacy->text().contains(u"retained and inactive"_s)
+                    && !disconnectBtn->isEnabled();
+            }, 6000);
+        });
+        timer.start(0);
+        showScrobbleCredentials(*runtime.client(), window.get(), *lastFm);
+        QVERIFY(beforeVerified);
+        QVERIFY(afterVerified);
+        QVERIFY2(promptText.contains(u"original settings copy and pending listens are kept"_s), qPrintable(promptText));
+        QVERIFY2(!promptText.contains(u"Remove the active credential and any legacy settings copy"_s), qPrintable(promptText));
+        QVERIFY2(!promptText.contains(QChar(0x2014)), qPrintable(promptText));
+
+        // Reopening the Credentials dialog after disconnect must keep Disconnect disabled.
+        bool reopenedDisabled = false;
+        QTimer reopenTimer;
+        reopenTimer.setSingleShot(true);
+        QObject::connect(&reopenTimer, &QTimer::timeout, window.get(), [&] {
+            QPointer<QDialog> dialog(qobject_cast<QDialog *>(QApplication::activeModalWidget()));
+            if (!dialog) return;
+            const auto close = qScopeGuard([dialog] { if (dialog && dialog->isVisible()) dialog->reject(); });
+            auto *legacy = dialog->findChild<QLabel *>(u"scrobbleLegacyStatus"_s);
+            auto *disconnectBtn = dialog->findChild<QPushButton *>(u"scrobbleDisconnect"_s);
+            if (!legacy || !disconnectBtn) return;
+            reopenedDisabled = QTest::qWaitFor([legacy, disconnectBtn] {
+                return legacy->text().contains(u"retained and inactive"_s) && !disconnectBtn->isEnabled();
+            }, 6000);
+        });
+        reopenTimer.start(0);
+        showScrobbleCredentials(*runtime.client(), window.get(), *lastFm);
+        QVERIFY(reopenedDisabled);
+
+        window.reset();
+        QVERIFY(runtime.shutdown());
+    }
+
+public slots:
+    void ignoreBrowserUrl(const QUrl &) {}
 };
 
 QTEST_MAIN(LegacyDeliveryAuthority)

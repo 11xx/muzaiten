@@ -1,5 +1,6 @@
 #include "StoreFixtureFile.h"
 #include "scrobble/ListenHistoryStore.h"
+#include "scrobble/ScrobbleDeliveryStore.h"
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
 #include "runtime/LibraryReader.h"
@@ -15,6 +16,7 @@
 #include <QImage>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QScopeGuard>
 #include <QStyle>
 #include <QStyleOptionMenuItem>
 #include <QPushButton>
@@ -95,6 +97,7 @@ private slots:
     void adoptingAChangedSetKeepsSurvivingPicks();
     void togglingADestinationDoesNotDismissTheMenu();
     void theEntryUnderTheCursorIsWashedInTheHighlight();
+    void rolledBackBridgedClearAndQueueSelectedRestoresBoth();
 
 private:
     std::unique_ptr<QTemporaryDir> m_dir;
@@ -423,6 +426,69 @@ void ListeningHistoryPanelTest::theEntryUnderTheCursorIsWashedInTheHighlight()
         }
     }
     QVERIFY(moved);
+}
+
+void ListeningHistoryPanelTest::rolledBackBridgedClearAndQueueSelectedRestoresBoth()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString deliveryPath = dir.filePath(QStringLiteral("scrobble-delivery.sqlite"));
+    const LibraryReader::Paths paths{
+        StoreFixtureFile::at(dir.filePath(QStringLiteral("library.sqlite"))),
+        StoreFixtureFile::at(dir.filePath(QStringLiteral("playlists.sqlite"))),
+        StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite"))),
+        dir.filePath(QStringLiteral("features.sqlite")),
+        {},
+        {StoreFixtureFile::at(deliveryPath), {}, /*legacyBridge=*/true}};
+    const QString lastFm = ScrobbleDestinationConfig::lastFmId();
+    const ScrobbleDestinationSet destinations = ScrobbleDestinationConfig::defaults();
+    {
+        Database library(QUuid::createUuid().toString());
+        QVERIFY2(library.open(paths.library.path()), qPrintable(library.lastError()));
+        PlaylistDatabase playlists(QUuid::createUuid().toString());
+        QVERIFY2(playlists.open(paths.playlists.path()), qPrintable(playlists.lastError()));
+        ListenHistoryStore history(paths.history.path());
+        QVERIFY2(history.isOpen(), qPrintable(history.lastError()));
+        const qint64 bridgedPending = history.recordListen(makeTrack(QStringLiteral("Bridged Pending")), 1000, {lastFm});
+        const qint64 bridgedSent = history.recordListen(makeTrack(QStringLiteral("Bridged Sent")), 2000, {lastFm});
+        const qint64 nativePending = history.recordListen(makeTrack(QStringLiteral("Native Pending")), 3000, {lastFm});
+        QVERIFY(bridgedPending > 0 && bridgedSent > 0 && nativePending > 0);
+        ScrobbleDeliveryStore delivery({StoreFixtureFile::at(deliveryPath), ScrobbleDeliveryStore::legacyGeneration});
+        QVERIFY(delivery.isOpen());
+        QVERIFY(delivery.seedLegacy(bridgedPending, 1000, makeTrack(QStringLiteral("Bridged Pending")), lastFm, false));
+        QVERIFY(delivery.seedLegacy(bridgedSent, 2000, makeTrack(QStringLiteral("Bridged Sent")), lastFm, true));
+    }
+
+    LibraryReader reader(paths);
+    LibraryWriter writer(paths);
+    auto stopWorkers = qScopeGuard([&] {
+        QSignalSpy readerStopped(&reader, &LibraryReader::stopped);
+        QSignalSpy writerStopped(&writer, &LibraryWriter::stopped);
+        reader.stop();
+        writer.stop();
+        QVERIFY(QTest::qWaitFor([&] { return !readerStopped.isEmpty() && !writerStopped.isEmpty(); }, 10000));
+    });
+
+    ListeningHistoryPanel panel(&reader, &writer, destinations);
+    QTRY_VERIFY(panel.findChild<QTableView *>()->model()->rowCount() == 3);
+    destinationAction(&panel, lastFm)->trigger();
+    QTRY_VERIFY(summaryText(&panel).contains(QStringLiteral("2 pending, 1 sent")));
+
+    QString lastStatus;
+    connect(&panel, &ListeningHistoryPanel::statusMessageRequested, &panel,
+            [&lastStatus](const QString &msg, int) { lastStatus = msg; });
+
+    button(&panel, QStringLiteral("Clear backlog"))->click();
+    QTRY_VERIFY(summaryText(&panel).contains(QStringLiteral("0 pending, 1 sent")));
+
+    panel.findChild<QTableView *>()->selectAll();
+    auto *queueBtn = button(&panel, QStringLiteral("Scrobble selected"));
+    QVERIFY(queueBtn != nullptr);
+    QTRY_VERIFY(queueBtn->isEnabled());
+    queueBtn->click();
+
+    QTRY_VERIFY(summaryText(&panel).contains(QStringLiteral("2 pending, 1 sent")));
+    QVERIFY2(lastStatus.contains(QStringLiteral("Marked 2 history listens")), qPrintable(lastStatus));
 }
 
 // The menus take their hover treatment from the application style, installed

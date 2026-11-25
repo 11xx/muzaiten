@@ -24,6 +24,7 @@ public:
         std::optional<Backend> backend;
         bool legacy = false;
         bool legacyActive = false;
+        bool legacyRetained = false;
         Result result = Result::Missing;
         QString account = {};
     };
@@ -51,11 +52,19 @@ private:
         QString slot;
         QString account = {};
     };
+    struct PendingDisconnect {
+        Backend backend;
+        QString slot;
+        bool deleted = false;
+    };
 
     QString legacy(const QString &id) const;
     QString originalSetting(const QString &key) const;
     Route route(const QString &id) const;
     bool publish(const QString &id, const Route &route);
+    bool markPendingDisconnect(const QString &id, Backend backend, const QString &slot);
+    bool clearPendingDisconnect(const QString &id);
+    void finishDisconnectCleanup(const QString &id, const Done &done);
     bool startMutation(const QString &id, const Done &done);
     void finishMutation(const QString &id, const Done &done, Result result);
     void copy(const QString &id, Backend backend, Value input, bool adopting, Done done, Epoch auth = {}, QString account = {});
@@ -68,6 +77,7 @@ private:
     QString m_connection;
     QSqlDatabase m_database;
     QHash<QString, Route> m_routes;
+    QHash<QString, PendingDisconnect> m_pendingDisconnects;
     QHash<QString, Epoch> m_epochs;
     QSet<QString> m_mutating;
     bool m_ready = false;

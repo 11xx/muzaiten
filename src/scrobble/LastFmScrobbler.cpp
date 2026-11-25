@@ -75,12 +75,56 @@ void LastFmScrobbler::setSessionPermit(ScrobblePermit permit)
 {
     if (m_sessionPermit == permit) return;
     m_sessionPermit = std::move(permit);
+    m_inFlightScrobble.reset();
     m_scrobbleSubmissionInFlight = false;
     m_announcedNowPlayingPath.clear();
 }
 
+void LastFmScrobbler::configureWithPermit(ScrobblePermit permit, bool enabled, bool uploadAllowed,
+                                          const QString &apiKey, const QString &sharedSecret,
+                                          const QString &sessionKey, const StoreFile &history,
+                                          const ScrobbleDeliveryPath &delivery, bool preserveSameRouteInFlight)
+{
+    const QString trimmedKey = apiKey.trimmed();
+    const QString trimmedSecret = sharedSecret.trimmed();
+    const QString trimmedSession = sessionKey.trimmed();
+    const bool keepInFlight = preserveSameRouteInFlight
+        && m_inFlightScrobble
+        && m_inFlightScrobble->reply
+        && enabled && uploadAllowed
+        && !trimmedKey.isEmpty() && !trimmedSecret.isEmpty() && !trimmedSession.isEmpty()
+        && scrobbleCurrent(permit)
+        && m_inFlightScrobble->apiEndpoint == m_apiEndpoint
+        && m_inFlightScrobble->apiKey == trimmedKey
+        && m_inFlightScrobble->sharedSecret == trimmedSecret
+        && m_inFlightScrobble->sessionKey == trimmedSession
+        && m_inFlightScrobble->historyPath == history.path()
+        && m_inFlightScrobble->deliveryPath == delivery;
+    if (keepInFlight) {
+        m_sessionPermit = std::move(permit);
+        m_inFlightScrobble->permit = m_sessionPermit;
+        m_scrobbleSubmissionInFlight = true;
+    } else if (m_sessionPermit != permit) {
+        setSessionPermit(std::move(permit));
+    } else if (m_inFlightScrobble
+               && (m_inFlightScrobble->apiEndpoint != m_apiEndpoint
+                   || m_inFlightScrobble->apiKey != trimmedKey
+                   || m_inFlightScrobble->sharedSecret != trimmedSecret
+                   || m_inFlightScrobble->sessionKey != trimmedSession
+                   || m_inFlightScrobble->historyPath != history.path()
+                   || !(m_inFlightScrobble->deliveryPath == delivery)
+                   || !enabled || !uploadAllowed)) {
+        m_inFlightScrobble.reset();
+        m_scrobbleSubmissionInFlight = false;
+    }
+    configure(enabled, uploadAllowed, apiKey, sharedSecret, sessionKey, history, delivery);
+}
+
 void LastFmScrobbler::setApiEndpoint(QUrl endpoint)
 {
+    if (m_apiEndpoint != endpoint) {
+        m_inFlightScrobble.reset();
+    }
     m_apiEndpoint = std::move(endpoint);
 }
 
@@ -91,8 +135,12 @@ void LastFmScrobbler::configure(bool enabled, bool uploadAllowed, const QString 
     m_apiKey = apiKey.trimmed();
     m_sharedSecret = sharedSecret.trimmed();
     m_sessionKey = sessionKey.trimmed();
+    m_historyPath = history.path();
+    m_deliveryPath = delivery;
     m_history.select(history, delivery);
     if (!canUpload()) {
+        m_inFlightScrobble.reset();
+        m_scrobbleSubmissionInFlight = false;
         m_retryTimer->stop();
         // Nothing is being announced any more, so whatever was announced before
         // is no longer standing on the service: forget it and let a later
@@ -319,11 +367,33 @@ void LastFmScrobbler::postParams(LastFmApi::Params params, RequestKind kind, con
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::SameOriginRedirectPolicy);
     request.setRawHeader("Accept", "application/xml");
 
+    std::shared_ptr<InFlightScrobble> inFlight;
+    if (kind == RequestKind::Scrobble) {
+        inFlight = std::make_shared<InFlightScrobble>();
+        inFlight->permit = m_sessionPermit;
+        inFlight->apiEndpoint = m_apiEndpoint;
+        inFlight->apiKey = m_apiKey;
+        inFlight->sharedSecret = m_sharedSecret;
+        inFlight->sessionKey = m_sessionKey;
+        inFlight->historyPath = m_historyPath;
+        inFlight->deliveryPath = m_deliveryPath;
+        m_inFlightScrobble = inFlight;
+    }
+
     QNetworkReply *reply = m_network->post(request, LastFmApi::formBody(params));
+    if (inFlight) {
+        inFlight->reply = reply;
+    }
     connect(reply, &QNetworkReply::finished, this, [this, reply, kind, submittedIds, generation = m_authGeneration,
-                                                        permit = m_sessionPermit]() {
+                                                        permit = m_sessionPermit, inFlight]() {
         const bool auth = kind == RequestKind::AuthToken || kind == RequestKind::AuthSession;
-        if (auth ? generation != m_authGeneration : !scrobbleCurrent(permit)) {
+        const bool currentInFlight = (kind == RequestKind::Scrobble && inFlight && m_inFlightScrobble == inFlight);
+        const ScrobblePermit activePermit = (kind == RequestKind::Scrobble && inFlight) ? inFlight->permit : permit;
+        if (currentInFlight) {
+            m_inFlightScrobble.reset();
+            m_scrobbleSubmissionInFlight = false;
+        }
+        if (auth ? generation != m_authGeneration : !scrobbleCurrent(activePermit)) {
             reply->deleteLater();
             return;
         }

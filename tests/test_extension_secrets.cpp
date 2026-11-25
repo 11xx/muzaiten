@@ -2612,12 +2612,30 @@ private slots:
             explicit LoopbackScrobbleServer(QObject *parent = nullptr) : QTcpServer(parent) {}
             QStringList paths;
             QStringList tokens;
+            QString holdPrefix;
+            QList<QPointer<QTcpSocket>> heldSockets;
             int countFor(const QString &prefix) const
             {
                 int hits = 0;
                 for (const auto &path : paths)
                     if (path.startsWith(prefix)) ++hits;
                 return hits;
+            }
+            void releaseHeld(int httpStatus = 200, const QByteArray &body = R"({"status":"ok"})")
+            {
+                const auto sockets = std::exchange(heldSockets, {});
+                const QByteArray statusLine = httpStatus == 200 ? QByteArrayLiteral("HTTP/1.1 200 OK")
+                                                                : QByteArray("HTTP/1.1 ") + QByteArray::number(httpStatus) + " Error";
+                for (const auto &socket : sockets) {
+                    if (!socket) continue;
+                    socket->write(statusLine + "\r\n"
+                                  "Content-Type: application/json\r\n"
+                                  "Content-Length: " + QByteArray::number(body.size()) + "\r\n"
+                                  "Connection: close\r\n\r\n" + body);
+                    socket->flush();
+                    socket->disconnectFromHost();
+                    socket->deleteLater();
+                }
             }
         protected:
             void incomingConnection(qintptr handle) override
@@ -2639,8 +2657,10 @@ private slots:
                     }
                     if (buffer.size() < headerEnd + 4 + contentLength) return;
                     const auto firstLine = lines.value(0).trimmed().split(' ');
+                    QString path;
                     if (firstLine.value(0) == "POST") {
-                        paths.append(QString::fromUtf8(firstLine.value(1)));
+                        path = QString::fromUtf8(firstLine.value(1));
+                        paths.append(path);
                         QString auth;
                         for (const auto &rawLine : lines) {
                             const auto line = rawLine.trimmed();
@@ -2649,6 +2669,11 @@ private slots:
                         }
                         tokens.append(auth);
                     }
+                    m_buffers.remove(socket);
+                    if (!holdPrefix.isEmpty() && path.startsWith(holdPrefix)) {
+                        heldSockets.append(socket);
+                        return;
+                    }
                     const QByteArray body(R"({"status":"ok"})");
                     socket->write("HTTP/1.1 200 OK\r\n"
                                   "Content-Type: application/json\r\n"
@@ -2656,7 +2681,6 @@ private slots:
                                   "Connection: close\r\n\r\n" + body);
                     socket->flush();
                     socket->disconnectFromHost();
-                    m_buffers.remove(socket);
                     socket->deleteLater();
                 });
             }
@@ -2827,6 +2851,59 @@ private slots:
             QVERIFY(!core.scrobbleDestinations().find(disabledInFlightId)->enabled);
             QCOMPARE(history->pendingCount(disabledInFlightId), 1);
             QCOMPARE(server.countFor(u"/disabled-in-flight/"_s), 0);
+        }
+
+        // 6. A failed disconnect while an HTTP POST is awaiting its reply must
+        // preserve the in-flight submission without issuing a duplicate POST,
+        // and settle the listen once when the original reply arrives.
+        {
+            const int before = server.countFor(u"/active/"_s);
+            server.holdPrefix = u"/active/"_s;
+            QVERIFY(history->recordListen(owedTrack(), 1700000160, {activeId}) > 0);
+            core.listenBrainzHub()->uploadBacklog(activeId);
+            QTRY_COMPARE_WITH_TIMEOUT(server.heldSockets.size(), 1, 10000);
+            QCOMPARE(server.countFor(u"/active/"_s), before + 1);
+
+            const auto disconnected = std::make_shared<std::optional<SecretResult>>();
+            core.disconnectScrobbleCredential(activeId, [disconnected](SecretResult r) { *disconnected = r; });
+            QTRY_VERIFY(disconnected->has_value());
+            QCOMPARE(**disconnected, SecretResult::Denied);
+
+            // Restoring the same route must not launch a second POST while the
+            // first reply is still held.
+            QTest::qWait(300);
+            QCOMPARE(server.countFor(u"/active/"_s), before + 1);
+            QCOMPARE(history->pendingCount(activeId), 1);
+
+            server.holdPrefix.clear();
+            server.releaseHeld(200);
+            QTRY_COMPARE_WITH_TIMEOUT(history->pendingCount(activeId), 0, 10000);
+            QCOMPARE(server.countFor(u"/active/"_s), before + 1);
+        }
+
+        // 7. An actual endpoint change invalidates the old in-flight submission
+        // so its stale failure cannot disable the new route.
+        {
+            const int before = server.countFor(u"/active/"_s);
+            server.holdPrefix = u"/active/"_s;
+            QVERIFY(history->recordListen(owedTrack(), 1700000170, {activeId}) > 0);
+            core.listenBrainzHub()->uploadBacklog(activeId);
+            QTRY_COMPARE_WITH_TIMEOUT(server.heldSockets.size(), 1, 10000);
+            QCOMPARE(server.countFor(u"/active/"_s), before + 1);
+
+            server.holdPrefix.clear();
+            auto moved = core.scrobbleDestinations();
+            for (auto &item : moved.items) {
+                if (item.id == activeId) item.apiRoot = endpoint(u"/active-moved"_s);
+            }
+            core.setScrobbleDestinations(moved);
+            QTRY_COMPARE_WITH_TIMEOUT(history->pendingCount(activeId), 0, 10000);
+            QCOMPARE(server.countFor(u"/active-moved/"_s), 1);
+
+            // Releasing a 401 on the superseded route must not disable activeId.
+            server.releaseHeld(401, R"({"code":401,"error":"stale"})");
+            QTest::qWait(250);
+            QVERIFY(core.scrobbleDestinations().find(activeId)->enabled);
         }
 
         QVERIFY(live.runtime.shutdown());

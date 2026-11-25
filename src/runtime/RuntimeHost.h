@@ -27,6 +27,8 @@ namespace muzaiten::domain { class GenerationId; class CorePath; class HistoryPa
 struct RuntimeEnvironment {
     std::shared_ptr<SettingsMirror> stateSettings;
     std::shared_ptr<SettingsMirror> librarySettings;
+    std::shared_ptr<SettingsMirror> scrobbleSettings;
+    QHash<QString, QString> retainedScrobbleSettings;
     StoreFile libraryPath, playlistPath, historyPath, settingsPath;
     QString featuresPath, artworkPath;
     QStringList storageWarnings;

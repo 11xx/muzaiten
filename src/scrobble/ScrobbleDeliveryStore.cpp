@@ -69,7 +69,12 @@ ScrobbleDeliveryStore::ScrobbleDeliveryStore(const ScrobbleDeliveryPath &path)
             ON scrobble_delivery(generation_id,destination_id,ready,sent,listened_at,listen_id))"))
         && execute(query, QStringLiteral(R"(CREATE TABLE IF NOT EXISTS scrobble_meta(
             generation_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
-            PRIMARY KEY(generation_id,key)) WITHOUT ROWID)"));
+            PRIMARY KEY(generation_id,key)) WITHOUT ROWID)"))
+        && execute(query, QStringLiteral(R"(CREATE TABLE IF NOT EXISTS scrobble_bridge_pending_op(
+            op_id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL CHECK(kind IN('clear_pending','forget_destination')),
+            destination_id TEXT NOT NULL,
+            cutoff_listen_id INTEGER NOT NULL) WITHOUT ROWID)"));
     if (!m_ready && m_error.isEmpty()) m_error = QStringLiteral("Cannot enable scrobble delivery WAL mode");
 }
 

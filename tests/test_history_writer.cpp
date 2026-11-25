@@ -3,6 +3,8 @@
 #include "scrobble/ScrobbleDeliveryStore.h"
 
 #include <QEventLoop>
+#include <QFile>
+#include <QScopeGuard>
 #include <QSignalSpy>
 #include <QSqlDatabase>
 #include <QSqlQuery>
@@ -12,6 +14,7 @@
 #include <QUuid>
 #include <memory>
 #include <stdexcept>
+#include <sys/stat.h>
 
 namespace {
 class WriterFixture final {
@@ -205,6 +208,91 @@ private slots:
         QTRY_VERIFY(failed->done);
         QVERIFY(failed->ok);
         QCOMPARE(deliveryRowsFor(deliveryPath, other), 2);
+    }
+
+    void unavailableBridgedLedgerPreservesLocalListensAndFailsForgetUntilRestored()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString historyPath = dir.filePath(QStringLiteral("history.sqlite"));
+        const QString deliveryPath = dir.filePath(QStringLiteral("scrobble-delivery.sqlite"));
+        const QString target = QStringLiteral("4f32f046-df07-4be8-9d8b-6d7a8e6f1b2c");
+
+        Track seeded;
+        seeded.path = QStringLiteral("/music/seeded.flac");
+        seeded.title = QStringLiteral("Seeded");
+        seeded.artistName = QStringLiteral("Artist");
+        seeded.durationMs = 180000;
+        {
+            ListenHistoryStore seed(historyPath);
+            QVERIFY(seed.isOpen());
+            const qint64 listen = seed.recordListen(seeded, 1000, {target});
+            QVERIFY(listen > 0);
+            ScrobbleDeliveryStore legacy({StoreFixtureFile::at(deliveryPath), ScrobbleDeliveryStore::legacyGeneration});
+            QVERIFY(legacy.isOpen());
+            QVERIFY(legacy.seedLegacy(listen, 1000, seeded, target, false));
+        }
+
+        const auto restorePerms = qScopeGuard([&] {
+            ::chmod(QFile::encodeName(deliveryPath).constData(), 0600);
+        });
+        QCOMPARE(::chmod(QFile::encodeName(deliveryPath).constData(), 0000), 0);
+
+        WriterFixture fixture(historyPath, deliveryPath);
+        QSignalSpy writeFailed(&fixture.writer, &HistoryWriter::writeFailed);
+
+        // Unrelated local listening history must commit without touching the
+        // unavailable scrobble delivery ledger.
+        Track first = seeded;
+        first.title = QStringLiteral("First Local");
+        const auto recordedFirst = std::make_shared<Completion>();
+        fixture.writer.recordListen(first, 1001, {}, [recordedFirst](Async::Result<qint64> result) {
+            recordedFirst->ok = result.ok() && *result.value > 0;
+            recordedFirst->done = true;
+        });
+        QTRY_VERIFY(recordedFirst->done);
+        QVERIFY(recordedFirst->ok);
+        QCOMPARE(writeFailed.count(), 0);
+
+        // Operations that actually mutate bridged deliveries must fail until
+        // ledger readability is restored.
+        const auto failedForget = std::make_shared<Completion>();
+        fixture.writer.write([target](ListenHistoryStore &store) { return store.forgetDestination(target); },
+            [failedForget](Async::Result<qint64> result) {
+                failedForget->ok = result.status == Async::Status::Failed;
+                failedForget->done = true;
+            });
+        QTRY_VERIFY(failedForget->done);
+        QVERIFY(failedForget->ok);
+        QCOMPARE(writeFailed.count(), 1);
+
+        // Subsequent local listens still commit while the ledger remains unreadable.
+        Track second = seeded;
+        second.title = QStringLiteral("Second Local");
+        const auto recordedSecond = std::make_shared<Completion>();
+        fixture.writer.recordListen(second, 1002, {}, [recordedSecond](Async::Result<qint64> result) {
+            recordedSecond->ok = result.ok() && *result.value > 0;
+            recordedSecond->done = true;
+        });
+        QTRY_VERIFY(recordedSecond->done);
+        QVERIFY(recordedSecond->ok);
+
+        // Restore readability and verify forgetDestination now purges both stores.
+        QCOMPARE(::chmod(QFile::encodeName(deliveryPath).constData(), 0600), 0);
+        const auto recoveredForget = std::make_shared<Completion>();
+        fixture.writer.write([target](ListenHistoryStore &store) { return store.forgetDestination(target); },
+            [recoveredForget](Async::Result<qint64> result) {
+                recoveredForget->ok = result.ok() && *result.value > 0;
+                recoveredForget->done = true;
+            });
+        QTRY_VERIFY(recoveredForget->done);
+        QVERIFY(recoveredForget->ok);
+        QCOMPARE(deliveryRowsFor(deliveryPath, target), 0);
+
+        ListenHistoryStore inspect(historyPath);
+        QVERIFY(inspect.isOpen());
+        QCOMPARE(inspect.totalCount(), 3);
+        QCOMPARE(inspect.pendingCount(target), 0);
     }
 };
 

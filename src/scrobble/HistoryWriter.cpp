@@ -19,12 +19,8 @@ public:
             error = history.lastError();
             return false;
         }
-        if (!bridged.isEmpty() && !history.bindBridgedDeliveries(bridged.path())) {
-            error = history.lastError().isEmpty()
-                ? QStringLiteral("Could not open the legacy delivery ledger")
-                : history.lastError();
-            return false;
-        }
+        if (!bridged.isEmpty())
+            history.setBridgedDeliveriesPath(bridged.path());
         ready = true;
         return true;
     }

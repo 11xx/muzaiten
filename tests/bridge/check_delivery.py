@@ -369,6 +369,96 @@ os._exit(0)
                 service.shutdown()
                 worker.join(timeout=5)
 
+    def test_adopted_lastfm_explicit_credentials_shared_with_login_and_dialog(self):
+        requests = []
+
+        class LastFmHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode("utf-8")
+                fields = {k: v[0] for k, v in parse_qs(raw, keep_blank_values=True).items()}
+                requests.append(fields)
+                expected_sig = hashlib.md5(
+                    ("".join(f"{k}{fields[k]}" for k in sorted(fields) if k not in {"format", "callback", "api_sig"})
+                     + "source-explicit-lastfm-secret").encode("utf-8")
+                ).hexdigest()
+                method = fields.get("method")
+                key_ok = (fields.get("api_key") == "source-explicit-lastfm-key"
+                          and fields.get("api_sig") == expected_sig)
+                if method == "track.scrobble" and key_ok and fields.get("sk") == "private-lastfm-session":
+                    body = b'<lfm status="ok"><scrobbles accepted="1" ignored="0"><scrobble><ignoredMessage code="0"/></scrobble></scrobbles></lfm>'
+                elif method == "auth.getToken" and key_ok:
+                    body = b'<lfm status="ok"><token>synthetic-auth-token</token></lfm>'
+                else:
+                    body = b'<lfm status="failed"><error code="10">Invalid API key</error></lfm>'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/xml")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        with cutover.LegacyCutover().fixture() as case, \
+                http.server.ThreadingHTTPServer(("127.0.0.1", 0), LastFmHandler) as service:
+            worker = threading.Thread(target=service.serve_forever, daemon=True)
+            worker.start()
+            try:
+                endpoint = f"http://127.0.0.1:{service.server_port}/2.0/"
+                document = {"version": 1, "destinations": [
+                    {"id": "lastfm", "name": "Last.fm", "apiRoot": "", "enabled": True, "type": "lastfm"},
+                    {"id": "listenbrainz", "name": "ListenBrainz", "apiRoot": "https://api.listenbrainz.org/1",
+                     "enabled": False, "type": "listenbrainz"},
+                ]}
+                with prep.connect(case.library) as db, db:
+                    db.execute("INSERT OR REPLACE INTO app_settings VALUES('lastfm.apiKey','source-explicit-lastfm-key','2026-01-01')")
+                    db.execute("INSERT OR REPLACE INTO app_settings VALUES('lastfm.sharedSecret','source-explicit-lastfm-secret','2026-01-01')")
+                    db.execute("INSERT OR REPLACE INTO app_settings VALUES('scrobble.offline','true','2026-01-01')")
+                    db.execute("INSERT OR REPLACE INTO app_settings VALUES('scrobble.destinations',?,'2026-01-01')", (json.dumps(document),))
+                    db.execute("INSERT OR REPLACE INTO app_settings VALUES('lastfm.sessionKey','private-lastfm-session','2026-01-01')")
+                    db.execute("INSERT OR REPLACE INTO app_settings VALUES('lastfm.username','fixture','2026-01-01')")
+                add_listen(case, 31, ["lastfm"])
+                before = case.originals()
+                generation = case.prepare("lastfm-explicit")["generation"]
+                case.cutover("confirm")
+                selected_env = dict(case.env,
+                                    MUZAITEN_STORE_GENERATION="selected",
+                                    MUZAITEN_BRIDGE_DELIVERY_FIXTURE=str(case.root),
+                                    MUZAITEN_BRIDGE_LASTFM_ENDPOINT=endpoint,
+                                    LASTFM_API_KEY="competing-env-lastfm-key",
+                                    LASTFM_SHARED_SECRET="competing-env-lastfm-secret")
+                case.run_cli(AUTHORITY, "adoptedLastFmExplicitLoginMatchesDelivery", env=selected_env)
+                methods = [r.get("method") for r in requests]
+                self.assertIn("track.scrobble", methods)
+                self.assertIn("auth.getToken", methods)
+                for req in requests:
+                    if req.get("method") in {"track.scrobble", "auth.getToken"}:
+                        self.assertEqual(req.get("api_key"), "source-explicit-lastfm-key")
+                self.assertEqual(case.originals(), before)
+            finally:
+                service.shutdown()
+                worker.join(timeout=5)
+
+        with cutover.LegacyCutover().fixture() as case:
+            document = {"version": 1, "destinations": [
+                {"id": "lastfm", "name": "Last.fm", "apiRoot": "", "enabled": True, "type": "lastfm"},
+                {"id": "listenbrainz", "name": "ListenBrainz", "apiRoot": "https://api.listenbrainz.org/1",
+                 "enabled": False, "type": "listenbrainz"},
+            ]}
+            with prep.connect(case.library) as db, db:
+                db.execute("INSERT OR REPLACE INTO app_settings VALUES('scrobble.offline','true','2026-01-01')")
+                db.execute("INSERT OR REPLACE INTO app_settings VALUES('scrobble.destinations',?,'2026-01-01')", (json.dumps(document),))
+                db.execute("INSERT OR REPLACE INTO app_settings VALUES('lastfm.sessionKey','private-lastfm-session','2026-01-01')")
+                db.execute("INSERT OR REPLACE INTO app_settings VALUES('lastfm.username','fixture','2026-01-01')")
+            before = case.originals()
+            case.prepare("lastfm-creds-dialog")
+            case.cutover("confirm")
+            selected_env = dict(case.env,
+                                MUZAITEN_STORE_GENERATION="selected",
+                                MUZAITEN_BRIDGE_DELIVERY_FIXTURE=str(case.root))
+            case.run_cli(AUTHORITY, "adoptedLastFmCredentialsDialogBeforeAndAfterDisconnect", env=selected_env)
+            self.assertEqual(case.originals(), before)
+
     def test_rolled_back_remove_destination_purges_bridged_ledger(self):
         with cutover.LegacyCutover().fixture() as case, loopback() as (port, _events):
             source_routes(case, port)

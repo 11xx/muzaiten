@@ -9,6 +9,7 @@
 #include "db/SettingsMirror.h"
 #include "runtime/LibraryWriter.h"
 #include "runtime/OutputController.h"
+#include "scrobble/LastFmCredentials.h"
 #include <QMetaObject>
 
 BackendClient::BackendClient(CoreClient &client) : QObject(&client), m_client(client) {}
@@ -449,14 +450,40 @@ void CoreClient::acceptSnapshot(PlayerSnapshot snapshot)
 
 ScrobbleDestinationSet CoreClient::scrobbleDestinations() const
 {
-    return ScrobbleDestinationConfig::load([settings = m_environment.librarySettings](const QString &key) {
+    const auto settings = m_environment.scrobbleSettings ? m_environment.scrobbleSettings : m_environment.librarySettings;
+    return ScrobbleDestinationConfig::load([settings](const QString &key) {
         return settings ? settings->setting(key) : QString();
     });
+}
+
+QString CoreClient::scrobbleApplicationSetting(const QString &key) const
+{
+    const auto operational = m_environment.scrobbleSettings ? m_environment.scrobbleSettings : m_environment.librarySettings;
+    const QString configured = operational ? operational->setting(key) : QString();
+    if (!configured.isEmpty()) return configured;
+    if (m_environment.scrobbleDelivery.legacyBridge && m_environment.selectedHistory)
+        return m_environment.retainedScrobbleSettings.value(key);
+    if (m_environment.scrobbleSettings && m_environment.librarySettings
+        && m_environment.scrobbleSettings != m_environment.librarySettings)
+        return m_environment.librarySettings->setting(key);
+    return {};
+}
+
+QPair<QString, QString> CoreClient::lastFmApplicationCredentials() const
+{
+    QString key = scrobbleApplicationSetting(QStringLiteral("lastfm.apiKey")).trimmed();
+    if (key.isEmpty()) key = QString::fromLocal8Bit(qgetenv("LASTFM_API_KEY")).trimmed();
+    if (key.isEmpty()) key = QString::fromStdString(LastFmCredentials::defaultApiKey()).trimmed();
+    QString secret = scrobbleApplicationSetting(QStringLiteral("lastfm.sharedSecret")).trimmed();
+    if (secret.isEmpty()) secret = QString::fromLocal8Bit(qgetenv("LASTFM_SHARED_SECRET")).trimmed();
+    if (secret.isEmpty()) secret = QString::fromStdString(LastFmCredentials::defaultSharedSecret()).trimmed();
+    return {key, secret};
 }
 
 void CoreClient::removeScrobbleDestination(const QString &id, LibraryWriter &writer)
 {
     using Stage = ScrobbleRemovalStatus::Stage;
+    if (!ScrobbleDestinationConfig::isCustomId(id)) return;
     const auto pending = m_scrobbleRemovals.constFind(id);
     if (pending != m_scrobbleRemovals.cend() && pending->stage == Stage::Removing) return;
     acceptScrobbleRemoval(id, {Stage::Removing});

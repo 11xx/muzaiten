@@ -203,6 +203,7 @@ public:
     // order). Delivery is per destination throughout: one destination's backlog,
     // failures, or removal never touch another's.
     QList<Listen> unsent(const QString &destinationId, int limit) const;
+    void setBridgedDeliveriesPath(const QString &file);
     bool bindBridgedDeliveries(const QString &file);
     int pendingCount(const QString &destinationId) const;
     int sentCount(const QString &destinationId) const;
@@ -263,10 +264,23 @@ private:
     // two reserved destinations, once, under its own idempotence marker.
     bool migrateLegacyDeliveries();
     int deliveryCount(const QString &destinationId, bool sent) const;
+    bool ensureAdoptedWriteDb();
+    bool reconcilePendingBridgedOps();
+    void clearPendingBridgedOps(const QStringList &opIds);
+    bool deleteLegacyDeliveriesByIds(const QString &destinationId, const QList<qint64> &ids, int *deletedCount);
+    QString bridgedPendingOpFilter(const QString &deliveryAlias, bool clearOnlyNonBridged = false,
+                                   const QString &adoptedAlias = {}) const;
 
     QString m_connectionName;
+    QString m_adoptedConnectionName;
     QSqlDatabase m_db;
+    QSqlDatabase m_adoptedDb;
+    QString m_bridgedDeliveriesPath;
+    QStringList m_pendingBatchCleanupOps;
+    bool m_readOnly = false;
+    bool m_inBatch = false;
     bool m_ready = false;
     bool m_bridgedDeliveries = false;
+    bool m_hasBridgedPendingOpsTable = false;
     mutable QString m_lastError;
 };

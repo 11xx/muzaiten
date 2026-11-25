@@ -125,6 +125,8 @@ public:
     bool radioLoading() const { return m_snapshot.radioLoading; }
     PlaybackProfile activePlaybackProfile() const { return m_snapshot.playbackProfile; }
     ScrobbleDestinationSet scrobbleDestinations() const;
+    QString scrobbleApplicationSetting(const QString &key) const;
+    QPair<QString, QString> lastFmApplicationCredentials() const;
     void removeScrobbleDestination(const QString &id, LibraryWriter &writer);
     const QHash<QString, ScrobbleRemovalStatus> &scrobbleRemovals() const { return m_scrobbleRemovals; }
     AppCore::BackfillStatus backfillStatus() const { return m_snapshot.backfill; }
