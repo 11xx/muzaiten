@@ -161,6 +161,31 @@ The shared installation ledger preserves acknowledgements across rollback
 and resume. `legacy-bridge facts` shows retained album ratings and aggregate
 provider play counts, with an evidence ID for paging.
 
+### Review migrated local playback bindings
+
+Scan the enabled music roots in the adopted generation first. Close the
+player before confirming.
+
+```sh
+muzaitenctl legacy-bridge relink-preview
+muzaitenctl legacy-bridge relink-confirm REVIEW_DIGEST
+```
+
+Preview reads the adopted library, active playlists, and current and saved
+queues. It lists unresolved local bindings with a verified scan capture,
+compares legacy and current file metadata, and prints a review digest. Use
+`--json` for structured output with schema `muzaiten-legacy-relink/1`.
+The default includes pairs with matching size and whole-second modification
+time and durations within 50 ms when both are known. Use
+`--include-differing` on both commands to review and accept pairs with
+differences. Tags help identify the files during review.
+
+Confirm accepts the matching digest under the profile lock. If the digest
+is stale, run preview again and review the current candidates. A confirmed
+binding applies to every eligible occurrence of that file and recording
+pair. The scan capture and on-disk file must still agree when playback opens
+the file. A replacement requires a fresh scan and review.
+
 ## Transport and queue
 
 ```sh

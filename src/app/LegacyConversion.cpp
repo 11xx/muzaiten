@@ -5,13 +5,16 @@
 #include "core/FileRatingObservation.h"
 #include "core/ScanReadWitness.h"
 #include "db/LegacyRating.h"
+#include "db/AsyncStoreWorker.h"
 #include "domain/Checkpoint.h"
 #include "domain/CheckpointInventory.h"
 #include "domain/CheckpointGenreSettings.h"
 #include "domain/FilePlacementsSql.h"
 #include "domain/HistoryRecords.h"
+#include "ipc/IpcSocket.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TypeId.h"
+#include "runtime/LocalCatalogue.h"
 #include "scanner/TagReader.h"
 #include "scrobble/ScrobbleDeliveryStore.h"
 #include "scrobble/ScrobbleDestination.h"
@@ -21,6 +24,8 @@
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QLockFile>
+#include <QRegularExpression>
 #include <QSet>
 #include <QTemporaryFile>
 #include <QUrl>
@@ -33,10 +38,13 @@
 #include <fcntl.h>
 #include <linux/openat2.h>
 #include <limits>
+#include <map>
 #include <sys/syscall.h>
 #include <unistd.h>
 
 namespace LegacySource {
+using Database = muzaiten::domain::detail::Database;
+
 namespace {
 
 using namespace muzaiten;
@@ -1381,6 +1389,56 @@ void retainPlaybackWitnesses(const Capture &source, const LegacyPreparation &req
     if (!synced) fail(CoreErrorCode::Storage, "Cannot sync legacy playback witnesses");
 }
 
+namespace {
+
+void requireRead(CoreResult<void> result)
+{
+    if (!result) throw Failure{std::move(result.error())};
+}
+
+bool pathEnabled(std::string_view path, const std::optional<std::vector<std::string>> &roots)
+{
+    return roots && std::ranges::any_of(*roots, [&](const auto &root) {
+        return path.starts_with(root == "/" ? root : root + '/');
+    });
+}
+
+bool durationsAgree(RowId first, RowId second)
+{
+    return first > 0 && second > 0 && std::max(first, second) - std::min(first, second) <= 50;
+}
+
+std::unique_ptr<Database> readPlaybackWitnesses(const std::filesystem::path &path)
+{
+    StorePaths::checkDatabase(QFile::decodeName(path.c_str()), path.parent_path(), true);
+    const auto info = StorePaths::privateFile(path);
+    if (!info) return {};
+    if (info->st_mode & 077) fail(CoreErrorCode::UnsafePath, "Playback witness database must be private");
+    auto db = std::make_unique<Database>(path, false, true);
+    if (pragma(*db, "PRAGMA application_id") != playbackWitnessAppId)
+        fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+    return db;
+}
+
+bool hasTable(const Database &db, std::string_view name)
+{
+    return Query(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1", name).next();
+}
+
+bool acceptedFileBinding(CoreStore &core, std::string_view file, std::string_view recording)
+{
+    const auto binding = checkedResult(core.linkHeads({std::string(file), "file-of", EntityTarget{std::string(recording)}}));
+    return binding.state == LinkState::Accepted && !binding.negative;
+}
+
+std::string fileLocator(CoreStore &core, std::string_view file)
+{
+    const auto held = checkedResult(core.find(file));
+    return held && held->kind == "file" ? std::string(textMember(decodeRecord(held->body), "locator")) : std::string();
+}
+
+} // namespace
+
 PlaybackWitnesses::PlaybackWitnesses(const CorePath &path) : m_path(path) {}
 PlaybackWitnesses::~PlaybackWitnesses() = default;
 
@@ -1397,42 +1455,352 @@ bool PlaybackWitnesses::visitOriginal(CoreStore &core, std::string_view recordin
             if (anchor.isEmpty()) return false;
             const auto state = StorePaths::absolute(QDir(profile.data).filePath(
                 QStringLiteral("generations/") + anchor + QStringLiteral("/bridge-runtime/state")));
-            const auto name = state / playbackWitnessName;
-            StorePaths::checkDatabase(QFile::decodeName(name.c_str()), StorePaths::absolute(profile.data), true);
-            const auto info = StorePaths::privateFile(name);
-            if (!info || (info->st_mode & 077)) return false;
-            auto local = std::make_unique<Database>(name, false);
-            if (pragma(*local, "PRAGMA application_id") != playbackWitnessAppId) return false;
-            m_witnesses = std::move(local);
+            m_witnesses = readPlaybackWitnesses(state / playbackWitnessName);
+            if (m_witnesses) {
+                m_hasAutomatic = hasTable(*m_witnesses, "witness");
+                m_hasReviewed = hasTable(*m_witnesses, "reviewed_witness");
+            }
         }
         if (!m_witnesses) return false;
-        Query row(*m_witnesses, R"(SELECT path,device,inode,ctime,ctime_ns,bytes,mtime,mtime_ns,duration FROM witness
-            WHERE file=?1 AND recording=?2)", file, recording);
-        if (!row.next()) return false;
-        const auto path = std::string(row.text(0));
-        if (std::ranges::none_of(*roots, [&](const auto &root) {
-                return path.starts_with(root == "/" ? root : root + '/');
-            })) return false;
-        const auto witness = storedFileWitness(row, 1,
-            {row.integer(5), row.integer(6), static_cast<int>(row.integer(7))});
-        if (!witness) return false;
-        const auto duration = row.integer(8);
-        bool found = false;
-        const auto checked = core.visitCapturedLocalFile(path, *witness, [&](const LocalDirectoryFile &capture) {
-            if (duration > 0 && (capture.durationMs <= 0 ||
-                std::max<std::int64_t>(duration, capture.durationMs) - std::min<std::int64_t>(duration, capture.durationMs) > 50)) return;
-            if (directMediaWitness(path) != witness) return;
-            const auto binding = core.linkHeads({std::string(file), "file-of", EntityTarget{std::string(recording)}});
-            if (!binding || binding->state != LinkState::Accepted || binding->negative) return;
-            const auto held = core.find(file);
-            if (!held || !*held || (**held).kind != "file" || textMember(decodeRecord((**held).body), "locator") != locator(path))
-                return;
-            found = true;
-            visit(capture);
-        });
-        return checked && found;
+        const auto verify = [&](std::string_view table) {
+            Query row(*m_witnesses, std::string("SELECT path,device,inode,ctime,ctime_ns,bytes,mtime,mtime_ns,duration FROM ")
+                + std::string(table) + " WHERE file=?1 AND recording=?2", file, recording);
+            if (!row.next()) return false;
+            const auto path = std::string(row.text(0));
+            if (!pathEnabled(path, roots)) return false;
+            const auto witness = storedFileWitness(row, 1,
+                {row.integer(5), row.integer(6), static_cast<int>(row.integer(7))});
+            if (!witness) return false;
+            const auto duration = row.integer(8);
+            bool found = false;
+            requireRead(core.visitCapturedLocalFile(path, *witness, [&](const LocalDirectoryFile &capture) {
+                if (duration > 0 && !durationsAgree(duration, capture.durationMs)) return;
+                if (directMediaWitness(path) != witness || !acceptedFileBinding(core, file, recording) ||
+                    fileLocator(core, file) != locator(path)) return;
+                found = true;
+                visit(capture);
+            }));
+            return found;
+        };
+        return (m_hasAutomatic && verify("witness")) || (m_hasReviewed && verify("reviewed_witness"));
     });
     return result.value_or(false);
+}
+
+namespace {
+
+struct RelinkReferences {
+    RowId playlists = 0, queues = 0;
+    bool legacyOccurrence = false;
+    Value display;
+};
+
+struct RelinkCandidate {
+    std::string file, recording, path;
+    ScanReadWitness witness;
+    RowId duration;
+};
+
+struct RelinkPreview {
+    QJsonObject report;
+    std::vector<RelinkCandidate> candidates;
+    QString digest;
+};
+
+std::shared_ptr<const CorePath> relinkCore(const StoreGeneration &generation)
+{
+    const auto selected = generation.selectedCore();
+    if (!selected || !generation.legacyBridge())
+        fail(CoreErrorCode::Unopened, "Choose an adopted Core generation for reviewed relinks");
+    return selected;
+}
+
+bool changedSinceCapture(CoreStore &core, std::string_view path, const ScanReadWitness &live)
+{
+    for (auto slash = path.rfind('/'); slash != path.npos; slash = slash ? path.rfind('/', slash - 1) : path.npos) {
+        const auto root = checkedResult(core.fileRoot(path.substr(0, slash ? slash : 1)));
+        if (!root) continue;
+        const auto file = checkedResult(core.filePlacement(root->root, path.substr(slash + 1)));
+        if (file && file->present && !file->pending && file->captured && *file->captured != live) return true;
+    }
+    return false;
+}
+
+std::optional<std::vector<std::string>> relinkRoots(const StoreGeneration &generation)
+{
+    const auto library = generation.library(false).path();
+    StorePaths::checkDatabase(library, StorePaths::absolute(generation.runtimeProfile().data), true);
+    const auto path = StorePaths::absolute(library);
+    const auto wal = path.native() + "-wal";
+    const auto journal = path.native() + "-journal";
+    const auto stamp = directMediaWitness(path.native());
+    if (!stamp) fail(CoreErrorCode::Unopened, "Cannot open the adopted library's scan roots");
+    if (StorePaths::privateFile(journal))
+        fail(CoreErrorCode::Busy, "The adopted library requires journal recovery");
+
+    const auto walStamp = StorePaths::privateFile(wal);
+    std::optional<std::vector<std::string>> roots(std::in_place);
+    constexpr auto select = "SELECT path FROM scan_roots WHERE library_enabled=1 ORDER BY path";
+    if (walStamp && walStamp->st_size > 0) {
+        if (!StorePaths::privateFile(path.native() + "-shm"))
+            fail(CoreErrorCode::Busy, "The adopted library requires WAL recovery");
+        const Database config(path, false, true);
+        Query enabled(config, select);
+        while (enabled.next()) roots->emplace_back(enabled.text(0));
+        return roots;
+    }
+
+    // A checkpointed WAL database may have no sidecars. Immutable mode reads
+    // its main file without opening a WAL, and the stamps fence this read.
+    const auto uri = QUrl::fromLocalFile(library).toEncoded() + "?immutable=1";
+    sqlite3 *raw = nullptr;
+    const int opened = sqlite3_open_v2(uri.constData(), &raw, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOFOLLOW, nullptr);
+    const std::unique_ptr<sqlite3, decltype(&sqlite3_close_v2)> config(raw, sqlite3_close_v2);
+    if (opened != SQLITE_OK ||
+        sqlite3_db_config(config.get(), SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, nullptr) != SQLITE_OK ||
+        sqlite3_exec(config.get(), select, [](void *output, int, char **row, char **) {
+            if (row[0]) static_cast<std::vector<std::string> *>(output)->emplace_back(row[0]);
+            return 0;
+        }, &*roots, nullptr) != SQLITE_OK)
+        fail(CoreErrorCode::Storage, "Cannot read the adopted library's scan roots");
+    const auto afterWal = StorePaths::privateFile(wal);
+    if (directMediaWitness(path.native()) != stamp || (afterWal && afterWal->st_size > 0) ||
+        StorePaths::privateFile(journal))
+        fail(CoreErrorCode::Busy, "The adopted library's scan roots changed during preview");
+    return roots;
+}
+
+RelinkPreview inspectRelinks(const StoreGeneration &generation, bool includeDiffering, const std::function<bool()> &stopped)
+{
+    const auto selected = relinkCore(generation);
+    auto core = checkedResult(CoreStore::open(*selected));
+    const auto roots = relinkRoots(generation);
+
+    std::map<std::pair<std::string, std::string>, RelinkReferences> references;
+    const auto collect = [&](const Value &body, bool queue) {
+        checkCancelled(stopped);
+        const auto file = textMember(body, "bound_to");
+        const auto recording = textMember(body, "recording");
+        const auto *extensions = member(body, "extensions");
+        if (textMember(body, "status") != "resolved" || !file.starts_with("file_") ||
+            !recording.starts_with("recording_") || !textMember(body, "connection").empty()) return;
+        const auto *pin = get<std::string>(member(member(member(extensions, "org.muzaiten"), "queue"), "pinned_release"));
+        if (queue && pin && !pin->empty()) return;
+        auto &reference = references[{std::string(file), std::string(recording)}];
+        if (queue) ++reference.queues;
+        else ++reference.playlists;
+        reference.legacyOccurrence |= member(extensions, legacyKey) != nullptr;
+        if (const auto *display = member(body, "display"); display && std::holds_alternative<std::monostate>(reference.display.data))
+            reference.display = decodeRecord(encodeRecord(*display));
+    };
+    for (const auto &playlist : checkedResult(core.playlists()))
+        for (const auto &row : checkedResult(core.playlistOccurrences(textMember(playlist.header, "playlist"))))
+            collect(row.body, false);
+    if (const auto current = checkedResult(core.currentQueue()))
+        for (const auto &row : current->occurrences) collect(row.body, true);
+    for (const auto &queue : checkedResult(core.savedQueues()))
+        for (const auto &row : queue.occurrences) collect(row.body, true);
+
+    RowId alreadyLinked = 0, absent = 0, diskChanged = 0, excluded = 0;
+    PlaybackWitnesses bridge(*selected);
+    RelinkPreview result;
+    QJsonArray rows;
+    Value::Array digestRows;
+    for (const auto &[key, reference] : references) {
+        checkCancelled(stopped);
+        const auto &[file, recording] = key;
+        const auto address = fileLocator(core, file);
+        const auto path = localPath(address);
+        if (path.empty() || address != locator(path) || !acceptedFileBinding(core, file, recording)) continue;
+
+        std::optional<Value> legacy;
+        requireRead(core.visitBridgedLocalFile(file, path, [&](std::string_view subject, const Value &columns) {
+            if (subject == recording && textMember(columns, "path") == path && !legacy)
+                legacy = decodeRecord(encodeRecord(columns));
+        }));
+        if (!legacy && !reference.legacyOccurrence) continue;
+
+        bool resolved = bridge.visitOriginal(core, recording, file, roots, [](const auto &) {});
+        if (!resolved) {
+            checkedResult(core.resolvePlaylistRecording(recording, file, roots, [&](const LocalDirectoryFile &capture) {
+                resolved = !LocalCatalogue::representablePath(capture.path).isEmpty();
+            }, stopped));
+        }
+        if (resolved) {
+            ++alreadyLinked;
+            continue;
+        }
+        if (!pathEnabled(path, roots)) {
+            ++absent;
+            continue;
+        }
+        const auto live = directMediaWitness(path);
+        if (!live) {
+            ++absent;
+            continue;
+        }
+
+        const auto integer = [](const Value *value) -> QJsonValue {
+            if (const auto *positive = get<std::uint64_t>(value); positive && *positive <= std::numeric_limits<RowId>::max())
+                return static_cast<qint64>(*positive);
+            if (const auto *negative = get<Negative>(value); negative && negative->argument <= std::numeric_limits<RowId>::max())
+                return -1 - static_cast<qint64>(negative->argument);
+            return {};
+        };
+        const auto columns = legacy ? &*legacy : nullptr;
+        const auto legacyBytes = integer(member(columns, "file_size"));
+        const auto legacyMtime = integer(member(columns, "file_mtime"));
+        auto legacyDuration = integer(member(columns, "duration_ms"));
+        if (legacyDuration.isNull()) legacyDuration = integer(member(reference.display, "duration_ms"));
+        const auto tag = [&](std::string_view column, std::string_view display) {
+            auto value = columns ? textMember(*columns, column) : std::string_view{};
+            if (value.empty()) value = textMember(reference.display, display);
+            return QString::fromUtf8(value.data(), static_cast<qsizetype>(value.size()));
+        };
+
+        bool inspected = false;
+        requireRead(core.visitCapturedLocalFile(path, {}, [&](const LocalDirectoryFile &capture) {
+            inspected = true;
+            if (capture.observed != *live || directMediaWitness(path) != live) {
+                ++diskChanged;
+                return;
+            }
+            const auto &signature = live->signature;
+            const bool bytesMatch = !legacyBytes.isNull() && legacyBytes.toInteger() == signature.size;
+            const bool mtimeMatch = !legacyMtime.isNull() && legacyMtime.toInteger() == signature.mtimeSeconds;
+            const auto previousDuration = legacyDuration.toInteger();
+            const bool durationMatch = previousDuration <= 0 || capture.durationMs <= 0 ||
+                durationsAgree(previousDuration, capture.durationMs);
+            const bool compatible = bytesMatch && mtimeMatch && durationMatch;
+            if (!compatible && !includeDiffering) {
+                ++excluded;
+                return;
+            }
+
+            const auto displayPath = LocalCatalogue::representablePath(path);
+            Track track;
+            try {
+                track = LocalCatalogue::projectLocalFile(capture, displayPath).first;
+            } catch (const AsyncStoreRejection &error) {
+                fail(CoreErrorCode::Rejected, error.what());
+            }
+            rows.append(QJsonObject{
+                {"path", displayPath}, {"file", QString::fromStdString(file)}, {"recording", QString::fromStdString(recording)},
+                {"scanner_file", QString::fromUtf8(capture.id.data(), static_cast<qsizetype>(capture.id.size()))},
+                {"playlist_occurrences", reference.playlists},
+                {"queue_occurrences", reference.queues}, {"legacy_bytes", legacyBytes}, {"current_bytes", qint64(signature.size)},
+                {"bytes_match", bytesMatch}, {"legacy_mtime", legacyMtime}, {"current_mtime", qint64(signature.mtimeSeconds)},
+                {"mtime_match", mtimeMatch}, {"legacy_duration_ms", legacyDuration}, {"current_duration_ms", qint64(capture.durationMs)},
+                {"duration_match", durationMatch}, {"legacy_title", tag("title", "title")}, {"current_title", track.title},
+                {"legacy_artist", tag("artist_name", "artist")}, {"current_artist", track.artistName},
+                {"legacy_album", tag("album_title", "album")}, {"current_album", track.albumTitle},
+                {"classification", compatible ? "compatible" : "metadata_differs"}});
+            result.candidates.push_back({file, recording, path, *live, capture.durationMs});
+            digestRows.push_back(array({text(file), text(recording), text(path), Value{live->device}, Value{live->inode},
+                number(signature.size), number(signature.mtimeSeconds), number(*signature.mtimeNanoseconds),
+                number(live->ctimeSeconds), number(live->ctimeNanoseconds), number(capture.durationMs)}));
+        }));
+        if (!inspected) {
+            if (changedSinceCapture(core, path, *live)) ++diskChanged;
+            else ++absent;
+        }
+    }
+    result.digest = QString::fromStdString(hex(valueDigest(Value{std::move(digestRows)})));
+    result.report = {{"schema", "muzaiten-legacy-relink/1"}, {"review_digest", result.digest},
+        {"include_differing", includeDiffering}, {"candidates", rows},
+        {"summary", QJsonObject{{"eligible", rows.size()}, {"already_linked", alreadyLinked},
+            {"absent_or_unscanned", absent}, {"disk_changed", diskChanged}, {"differing_excluded", excluded}}}};
+    return result;
+}
+
+void staleRelink()
+{
+    fail(CoreErrorCode::StaleRevision, "Reviewed relink candidates changed; run relink-preview again");
+}
+
+void publishRelinks(const std::filesystem::path &state, const RelinkPreview &preview, const std::function<bool()> &stopped)
+{
+    const auto target = state / playbackWitnessName;
+    const auto existing = readPlaybackWitnesses(target);
+    QTemporaryFile stage(QFile::decodeName((state / "relink-stage.XXXXXX").c_str()));
+    if (!stage.open() || !stage.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner))
+        fail(CoreErrorCode::Storage, "Cannot stage reviewed playback witnesses");
+    const auto staged = StorePaths::absolute(stage.fileName());
+    {
+        const Database output(staged, true);
+        if (existing) {
+            auto *backup = sqlite3_backup_init(output.get(), "main", existing->get(), "main");
+            if (!backup) fail(CoreErrorCode::Storage, "Cannot copy the existing playback witness database");
+            const int copied = sqlite3_backup_step(backup, -1);
+            const int finished = sqlite3_backup_finish(backup);
+            if (copied != SQLITE_DONE) output.check(copied);
+            output.check(finished);
+        }
+        output.exec(R"(PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA application_id=1297763408;
+            CREATE TABLE IF NOT EXISTS reviewed_witness(file TEXT NOT NULL,recording TEXT NOT NULL,path TEXT NOT NULL,
+                device TEXT NOT NULL,inode TEXT NOT NULL,bytes INTEGER NOT NULL,mtime INTEGER NOT NULL,
+                mtime_ns INTEGER NOT NULL,ctime INTEGER NOT NULL,ctime_ns INTEGER NOT NULL,duration INTEGER NOT NULL,
+                reviewed_at INTEGER NOT NULL,review_digest TEXT NOT NULL,PRIMARY KEY(file,recording)) WITHOUT ROWID)");
+        Transaction transaction(output);
+        const auto reviewedAt = QDateTime::currentSecsSinceEpoch();
+        const auto digest = preview.digest.toStdString();
+        for (const auto &candidate : preview.candidates) {
+            checkCancelled(stopped);
+            const auto &witness = candidate.witness;
+            write(output, R"(INSERT INTO reviewed_witness VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+                ON CONFLICT(file,recording) DO UPDATE SET path=excluded.path,device=excluded.device,inode=excluded.inode,
+                bytes=excluded.bytes,mtime=excluded.mtime,mtime_ns=excluded.mtime_ns,ctime=excluded.ctime,
+                ctime_ns=excluded.ctime_ns,duration=excluded.duration,reviewed_at=excluded.reviewed_at,
+                review_digest=excluded.review_digest)", candidate.file, candidate.recording, candidate.path,
+                std::to_string(witness.device), std::to_string(witness.inode), witness.signature.size,
+                witness.signature.mtimeSeconds, *witness.signature.mtimeNanoseconds, witness.ctimeSeconds,
+                witness.ctimeNanoseconds, candidate.duration, reviewedAt, digest);
+        }
+        transaction.commit();
+    }
+    if (::fsync(stage.handle()) != 0) fail(CoreErrorCode::Storage, "Cannot sync staged playback witnesses");
+    for (const auto &candidate : preview.candidates)
+        if (directMediaWitness(candidate.path) != candidate.witness) staleRelink();
+    checkCancelled(stopped);
+
+    const int parent = ::open(state.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (parent < 0) fail(CoreErrorCode::Storage, "Cannot open playback witness directory");
+    const bool published = ::renameat(parent, staged.filename().c_str(), parent, playbackWitnessName) == 0;
+    const bool synced = published && ::fsync(parent) == 0;
+    ::close(parent);
+    if (!published) fail(CoreErrorCode::Storage, "Cannot publish reviewed playback witnesses");
+    stage.setAutoRemove(false);
+    if (!synced) fail(CoreErrorCode::Storage, "Reviewed playback witnesses were published but the directory could not be synced");
+}
+
+} // namespace
+
+CoreResult<QJsonObject> previewLegacyRelink(const StoreGeneration &generation, bool includeDiffering,
+    const std::function<bool()> &stopped)
+{
+    return storeResult([&] { return inspectRelinks(generation, includeDiffering, stopped).report; });
+}
+
+CoreResult<QJsonObject> confirmLegacyRelink(const StoreGeneration &generation, const QString &digest,
+    bool includeDiffering, const std::function<bool()> &stopped)
+{
+    return storeResult([&] {
+        const QRegularExpression sha(QStringLiteral("\\A[0-9a-fA-F]{64}\\z"));
+        if (!sha.match(digest).hasMatch()) fail(CoreErrorCode::Rejected, "Enter the 64-digit review digest from relink-preview");
+        relinkCore(generation);
+        const auto lockPath = IpcSocket::lockPath(generation.profile().state);
+        StorePaths::privateFile(StorePaths::absolute(lockPath));
+        QLockFile lock(lockPath);
+        lock.setStaleLockTime(0);
+        if (!lock.tryLock(0)) fail(CoreErrorCode::Busy, "Muzaiten or an offline owner holds the profile lock");
+
+        auto preview = inspectRelinks(generation, includeDiffering, stopped);
+        if (preview.digest != digest.toLower()) staleRelink();
+        if (!preview.candidates.empty())
+            publishRelinks(StorePaths::absolute(generation.runtimeProfile().state), preview, stopped);
+        preview.report.insert("confirmed", static_cast<qint64>(preview.candidates.size()));
+        return preview.report;
+    });
 }
 
 void stageDeliveryContinuity(const Capture &source, const LegacyPreparation &request, const QString &runtimeLibrary,

@@ -1,8 +1,9 @@
-"""Adopt a native queue and verify dispatch against an independently scanned file."""
+"""Exercise automatic and reviewed playback through the adopted native runtime."""
 
 from datetime import datetime, timezone
 import json
 import os
+import socket
 from pathlib import Path
 import sys
 import time
@@ -11,21 +12,34 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from check_cutover import LegacyCutover, prep
 
 
-def use_real_media(case):
+def use_real_media(case, *, unproven=False, differing=False):
     media = case.data / "media"
     path = media / "02.mp3"
     stamp = path.stat()
     while int(time.time()) <= int(stamp.st_ctime):
         time.sleep(0.025)
     scanned_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    if unproven:
+        # Keep the legacy size and mtime but invalidate automatic ctime ordering.
+        while int(time.time()) <= int(datetime.fromisoformat(scanned_at).replace(tzinfo=timezone.utc).timestamp()):
+            time.sleep(0.025)
+        path.chmod(0o600)
     original = prep.legacy_fixture.track(2)
     with prep.connect(case.library) as db, db:
         # The native scan reads actual metadata. The cut retains a successful legacy row
         # with an independently recorded timestamp and the pre-existing clear revision.
         db.execute("INSERT INTO scan_roots(path,created_at) VALUES(?,datetime('now'))", (str(media),))
         db.execute("UPDATE tracks SET path=?,parent_dir=?,file_size=?,file_mtime=?,scanned_at=?,"
-                   "metadata_scanned=1,duration_ms=NULL WHERE path=?",
-                   (str(path), str(media), stamp.st_size, int(stamp.st_mtime), scanned_at, original))
+                   "metadata_scanned=1,duration_ms=? WHERE path=?",
+                   (str(path), str(media), stamp.st_size + differing, int(stamp.st_mtime), scanned_at,
+                    999999 if differing else None, original))
+        if unproven:
+            proven = media / "01.flac"
+            stat = proven.stat()
+            db.execute("UPDATE tracks SET path=?,parent_dir=?,file_size=?,file_mtime=?,scanned_at=?,"
+                       "metadata_scanned=1,duration_ms=NULL WHERE path=?",
+                       (str(proven), str(media), stat.st_size, int(stat.st_mtime), scanned_at,
+                        prep.legacy_fixture.track(1)))
         db.execute("UPDATE user_track_flags SET track_path=? WHERE track_path=?", (str(path), original))
     with prep.connect(case.history) as db, db:
         db.execute("UPDATE rating_events SET track_path=? WHERE track_path=?",
@@ -40,6 +54,131 @@ def use_real_media(case):
             json.loads(changed)
             db.execute("UPDATE settings SET value=? WHERE key=?", (changed, key))
     return path, stamp
+
+
+def replace_media(path, stamp):
+    replacement = path.with_name("replacement.mp3")
+    changed = bytearray(path.read_bytes())
+    changed[len(changed) // 2] ^= 1
+    replacement.write_bytes(changed)
+    os.utime(replacement, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    replacement.replace(path)
+    assert path.stat().st_ino != stamp.st_ino
+
+
+def check_reviewed_relinks(exercise, *, differing):
+    with LegacyCutover().fixture() as case:
+        path, stamp = use_real_media(case, unproven=True, differing=differing)
+
+        def relink(*args, expected=0, env=None):
+            return json.loads(case.run_cli(*case.command, *args, expected=expected, env=env or case.selected()).stdout)
+
+        if not differing:
+            for args in (("relink-preview",), ("relink-confirm", "0" * 64)):
+                refused = relink(*args, expected=2, env=case.env)
+                assert refused["code"] == "Unopened", refused
+
+        prepared = case.prepare("reviewed-relink")
+        case.cutover("confirm")
+        exercise(case, "scan")
+        exercise(case, "blocked")
+
+        generation = case.data / "generations" / prepared["generation"]
+        state = generation / "bridge-runtime/state"
+        witness = state / ".legacy-playback.sqlite"
+        with prep.connect(witness) as db:
+            automatic = db.execute("SELECT * FROM witness").fetchall()
+            assert [row[2] for row in automatic] == [str(path.with_name("01.flac"))], automatic
+            assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='reviewed_witness'").fetchall()
+        if differing:
+            # A profile without a sidecar also supports an explicit review.
+            witness.unlink()
+        before = prep.fingerprint(case.root)
+        opts = ("--include-differing",) if differing else ()
+        preview = relink("relink-preview", *opts)
+        assert preview["schema"] == "muzaiten-legacy-relink/1", preview
+        assert preview == relink("relink-preview", *opts), preview
+        assert preview["summary"]["eligible"] == 1, preview
+        candidate, = preview["candidates"]
+        assert candidate["path"] == str(path), candidate
+        assert candidate["playlist_occurrences"] == 1 and candidate["queue_occurrences"] == 3, candidate
+        assert candidate["scanner_file"] != candidate["file"], candidate
+        assert candidate["mtime_match"], candidate
+        digest = preview["review_digest"]
+        assert len(digest) == 64 and int(digest, 16), digest
+        if differing:
+            assert candidate["classification"] == "metadata_differs", candidate
+            assert not candidate["bytes_match"] and not candidate["duration_match"], candidate
+            compatible = relink("relink-preview", "--compatible-only")
+            assert compatible["summary"]["differing_excluded"] == 1 and not compatible["candidates"], compatible
+            assert relink("relink-confirm", digest, expected=2)["code"] == "StaleRevision"
+        else:
+            assert candidate["classification"] == "compatible", candidate
+            assert candidate["bytes_match"] and candidate["duration_match"], candidate
+            plain = case.run_cli(prep.CTL, "legacy-bridge", "relink-preview", env=case.selected()).stdout
+            assert all(value in plain for value in (str(path), "compatible", "Legacy", "Current", digest)), plain
+            assert relink("relink-confirm", "0" * 64, expected=2)["code"] == "StaleRevision"
+            lock = case.state / "muzaiten.lock"
+            lock.write_text(f"{os.getpid()}\n{Path('/proc/self/comm').read_text().strip()}\n{socket.gethostname()}\n")
+            try:
+                assert relink("relink-confirm", digest, expected=2)["code"] == "Busy"
+                assert lock.is_file()
+            finally:
+                lock.unlink()
+        assert prep.fingerprint(case.root) == before
+
+        if not differing:
+            replace_media(path, stamp)
+            before = prep.fingerprint(case.root)
+            stale = relink("relink-confirm", digest, expected=2)
+            assert stale["code"] == "StaleRevision", stale
+            assert relink("relink-preview")["summary"]["disk_changed"] == 1
+            assert prep.fingerprint(case.root) == before
+
+            exercise(case, "scan")
+            before = prep.fingerprint(case.root)
+            preview = relink("relink-preview")
+            assert prep.fingerprint(case.root) == before
+            assert preview["summary"]["eligible"] == 1, preview
+            assert preview["review_digest"] != digest, preview
+            digest = preview["review_digest"]
+
+        before = prep.fingerprint(case.root)
+        confirmed = relink("relink-confirm", digest, *opts)
+        assert confirmed["confirmed"] == 1, confirmed
+        relative_witness = str(witness.relative_to(case.root))
+        after = prep.fingerprint(case.root)
+        after.pop(relative_witness)
+        before.pop(relative_witness, None)
+        # Includes the Core occurrences, recording/alias/annotation tables, scan
+        # captures, History listens, and selected generation pointer.
+        assert before == after
+        assert witness.stat().st_mode & 0o777 == 0o600
+        assert not list(state.glob("relink-stage.*"))
+        with prep.connect(witness) as db:
+            assert db.execute("PRAGMA application_id").fetchone() == (1297763408,)
+            if not differing:
+                assert db.execute("SELECT * FROM witness").fetchall() == automatic
+            else:
+                assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='witness'").fetchall()
+            assert db.execute("SELECT file,recording,path,duration,review_digest FROM reviewed_witness").fetchall() == [
+                (candidate["file"], candidate["recording"], str(path), candidate["current_duration_ms"], digest)
+            ]
+        remaining = relink("relink-preview", *opts)
+        assert not remaining["candidates"] and remaining["summary"]["already_linked"] == 1, remaining
+        before = prep.fingerprint(case.root)
+        assert relink("relink-confirm", digest, *opts, expected=2)["code"] == "StaleRevision"
+        assert prep.fingerprint(case.root) == before
+
+        exercise(case, "play")
+        if not differing:
+            replace_media(path, path.stat())
+            exercise(case, "blocked")
+            exercise(case, "scan")
+            refreshed = relink("relink-preview")
+            assert refreshed["summary"]["eligible"] == 1 and refreshed["review_digest"] != digest, refreshed
+            assert relink("relink-confirm", refreshed["review_digest"])["confirmed"] == 1
+        exercise(case, "saved")
 
 
 def run_case():
@@ -69,25 +208,15 @@ def run_case():
 
         # Keep the original pathname, byte length, and exact mtime. The fresh scan must
         # finish, but the substituted inode must remain unavailable to the old occurrence.
-        replacement = path.with_name("replacement.mp3")
-        changed = bytearray(path.read_bytes())
-        changed[len(changed) // 2] ^= 1
-        replacement.write_bytes(changed)
-        os.utime(replacement, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
-        replacement.replace(path)
-        assert path.stat().st_ino != stamp.st_ino
+        replace_media(path, stamp)
         exercise(case, "scan")
         exercise(case, "blocked")
         witness.rename(case.workspace / "replayed-playback-proof.sqlite")
         assert case.cutover("confirm")["replayed"]
         exercise(case, "blocked")
 
-    with LegacyCutover().fixture() as case:
-        use_real_media(case)
-        case.prepare("saved-migrated-playback")
-        case.cutover("confirm")
-        exercise(case, "scan")
-        exercise(case, "saved")
+    check_reviewed_relinks(exercise, differing=False)
+    check_reviewed_relinks(exercise, differing=True)
 
 
 if __name__ == "__main__":

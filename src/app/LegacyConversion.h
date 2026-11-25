@@ -24,6 +24,11 @@ void retainPlaybackWitnesses(const Capture &source, const muzaiten::domain::Lega
 void stageDeliveryContinuity(const Capture &source, const muzaiten::domain::LegacyPreparation &request,
     const QString &runtimeLibrary, const StoreFile &delivery, const CaptureOptions &options);
 
+muzaiten::domain::CoreResult<QJsonObject> previewLegacyRelink(const StoreGeneration &generation,
+    bool includeDiffering, const std::function<bool()> &stopped);
+muzaiten::domain::CoreResult<QJsonObject> confirmLegacyRelink(const StoreGeneration &generation,
+    const QString &digest, bool includeDiffering, const std::function<bool()> &stopped);
+
 class PlaybackWitnesses {
 public:
     explicit PlaybackWitnesses(const muzaiten::domain::CorePath &path);
@@ -35,6 +40,7 @@ public:
 private:
     const muzaiten::domain::CorePath &m_path;
     bool m_opened = false;
+    bool m_hasAutomatic = false, m_hasReviewed = false;
     std::unique_ptr<muzaiten::domain::detail::Database> m_witnesses;
 };
 

@@ -132,6 +132,7 @@ private slots:
         const auto migrated = std::ranges::find(items, QString::fromStdString(bound), &PlaylistItem::boundSourceId);
         QVERIFY(migrated != items.end());
         QCOMPARE(migrated->trackPath, available ? path : QString{});
+        QCOMPARE(migrated->status, available ? PlaylistItemStatus::Matched : PlaylistItemStatus::Missing);
         if (available) {
             const auto track = snapshot->value->tracks.value(migrated->occurrenceId);
             QVERIFY(track.localCatalogue && track.localFile && track.hasUserRating);
@@ -139,6 +140,7 @@ private slots:
             QCOMPARE(track.effectiveRating0To100, -1);
         }
 
+        const auto priorStarts = backend->starts.size();
         if (phase == u"saved"_s) {
             const auto named = core->savedQueues();
             QVERIFY(named && named->size() == 1 && named->front().occurrences.size() == 2);
@@ -155,7 +157,7 @@ private slots:
             QVERIFY(!reply.isEmpty() && !reply.contains(u"error"_s));
         }
         if (available) {
-            QTRY_COMPARE(backend->starts, QList<QUrl>{QUrl::fromLocalFile(path)});
+            QTRY_COMPARE(backend->starts.sliced(priorStarts), QList<QUrl>{QUrl::fromLocalFile(path)});
             const auto &playing = runtime.core().player()->currentTrack();
             if (phase == u"play"_s) QCOMPARE(playing.queueOccurrenceId, occurrence);
             QVERIFY(playing.localCatalogue && playing.hasUserRating);

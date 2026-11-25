@@ -18,6 +18,9 @@
   for an isolated profile. Rollback retains post-adoption edits, and the
   selected facts report preserves legacy album ratings and aggregate
   playcounts as private evidence.
+- `muzaitenctl legacy-bridge relink-preview` and `relink-confirm` let users
+  review scanned local files for unresolved migrated playlist and queue
+  bindings while preserving occurrence, recording, rating, and listen IDs.
 - History 9 bridge conversion preserves coincident provider observations and
   their private evidence, including when accounts share a provider row ID.
 - The isolated desktop can review a legacy library, confirm adoption, roll

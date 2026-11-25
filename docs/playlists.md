@@ -47,7 +47,11 @@ also confirms. A successful match keeps the item in place.
 An adopted legacy playlist or queue can play its original local file when
 the installation retained evidence for the original binding and a current
 scan verifies that file. The occurrence and its recording rating keep their
-original identities. A replaced file at the same path needs its own binding.
+original identities. When file continuity is unproven, an explicit
+[reviewed relink](cli.md#review-migrated-local-playback-bindings) can authorize
+the verified current scan capture for the original binding. Review preserves
+the playlist and queue occurrence IDs, recording, ratings, and listen history.
+Playback requires the file to continue matching the accepted scan capture.
 
 ### Portable files in an isolated generation
 

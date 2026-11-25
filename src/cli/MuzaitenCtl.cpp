@@ -117,6 +117,8 @@ void printUsage()
         "  legacy-bridge inspect [--scratch DIRECTORY]  inspect a closed legacy profile\n"
         "  legacy-bridge prepare WORKSPACE OPERATION DIGEST [--media-root DIRECTORY]\n"
         "  legacy-bridge confirm|rollback|resume WORKSPACE OPERATION SOURCE_DIGEST PREPARATION_DIGEST --prior legacy [--media-root DIRECTORY]\n"
+        "  legacy-bridge relink-preview [--include-differing]  inspect migrated local playback bindings\n"
+        "  legacy-bridge relink-confirm REVIEW_DIGEST [--include-differing]\n"
         "  legacy-bridge facts [AFTER_EVIDENCE_ID]  inspect recovered private facts\n"
         "  checkpoint advance|compact <private-directory>\n"
         "  checkpoint verify <private-directory> <installation> <core-origin> <history-origin>\n"

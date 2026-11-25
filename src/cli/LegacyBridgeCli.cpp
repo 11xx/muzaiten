@@ -11,6 +11,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QRegularExpression>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QTextStream>
 #include <QUuid>
@@ -40,6 +41,78 @@ int refuse(const StartupStorage::Report &report, bool json)
     return cancelled ? 130 : 2;
 }
 
+int runRelink(const QString &verb, QStringList arguments, bool json, const std::function<bool()> &stopped)
+{
+    const bool confirm = verb == QLatin1String("relink-confirm");
+    const auto digest = confirm && !arguments.isEmpty() ? arguments.takeFirst() : QString();
+    const bool includeDiffering = arguments == QStringList{QStringLiteral("--include-differing")};
+    const bool compatibleOnly = arguments == QStringList{QStringLiteral("--compatible-only")};
+    if ((!arguments.isEmpty() && !includeDiffering && !compatibleOnly) || (confirm && digest.isEmpty())) {
+        QTextStream(stderr) << "Usage: muzaitenctl [--json] legacy-bridge relink-preview [--compatible-only|--include-differing]\n"
+            << "       muzaitenctl [--json] legacy-bridge relink-confirm REVIEW_DIGEST [--include-differing]\n";
+        return 1;
+    }
+    const auto generation = StoreGeneration::process({}, StoreGeneration::DomainSelection::Enabled);
+    const auto result = confirm ? LegacySource::confirmLegacyRelink(generation, digest, includeDiffering, stopped)
+                                : LegacySource::previewLegacyRelink(generation, includeDiffering, stopped);
+    if (!result) {
+        const auto &error = result.error();
+        const auto message = QString::fromStdString(error.detail);
+        if (json) {
+            using enum muzaiten::domain::CoreErrorCode;
+            const char *code = "Refused";
+            switch (error.code) {
+            case StaleRevision: code = "StaleRevision"; break;
+            case Busy: code = "Busy"; break;
+            case Unopened: code = "Unopened"; break;
+            default: break;
+            }
+            QTextStream(stdout) << QJsonDocument(QJsonObject{{"schema", "muzaiten-legacy-relink/1"},
+                {"code", code}, {"error", message}}).toJson(QJsonDocument::Compact) << '\n';
+        } else {
+            QTextStream(stderr) << message << '\n';
+        }
+        return cancelled ? 130 : 2;
+    }
+
+    QTextStream out(stdout);
+    if (json) {
+        out << QJsonDocument(*result).toJson(QJsonDocument::Compact) << '\n';
+        return 0;
+    }
+    if (confirm) {
+        out << "Confirmed relinks: " << result->value("confirmed").toInteger() << '\n';
+        return 0;
+    }
+    const auto summary = result->value("summary").toObject();
+    out << "Eligible pairs: " << summary.value("eligible").toInteger()
+        << ". Already linked: " << summary.value("already_linked").toInteger()
+        << ". Absent or unscanned: " << summary.value("absent_or_unscanned").toInteger()
+        << ". Changed on disk: " << summary.value("disk_changed").toInteger()
+        << ". Differing and excluded: " << summary.value("differing_excluded").toInteger() << ".\n";
+    for (const auto entry : result->value("candidates").toArray()) {
+        const auto row = entry.toObject();
+        const auto value = [&](const char *key) {
+            const auto field = row.value(QLatin1String(key));
+            if (field.isDouble()) return QString::number(field.toInteger());
+            if (field.isString()) return field.toString();
+            return QStringLiteral("(unknown)");
+        };
+        out << "\n" << value("classification") << "\t" << value("path") << '\n'
+            << "  File " << value("file") << ", recording " << value("recording")
+            << ", scanner file " << value("scanner_file") << '\n'
+            << "  Occurrences: " << value("playlist_occurrences") << " playlist, " << value("queue_occurrences") << " queue\n"
+            << "  Field\tLegacy\tCurrent\n";
+        for (const auto field : {"bytes", "mtime", "duration_ms", "title", "artist", "album"}) {
+            const auto legacy = QByteArray("legacy_") + field;
+            const auto current = QByteArray("current_") + field;
+            out << "  " << field << '\t' << value(legacy.constData()) << '\t' << value(current.constData()) << '\n';
+        }
+    }
+    out << "\nReview digest: " << result->value("review_digest").toString() << '\n';
+    return 0;
+}
+
 } // namespace
 
 int runLegacyBridge(QStringList arguments, bool json)
@@ -52,6 +125,7 @@ int runLegacyBridge(QStringList arguments, bool json)
         options.scratchParent = QDir(arguments.takeLast()).absolutePath();
         arguments.removeLast();
     }
+    const bool relinking = verb == QLatin1String("relink-preview") || verb == QLatin1String("relink-confirm");
     const bool readingFacts = verb == QLatin1String("facts") && arguments.size() <= 1;
     const bool preparing = verb == QLatin1String("prepare");
     std::optional<LegacyCutover> action;
@@ -70,12 +144,14 @@ int runLegacyBridge(QStringList arguments, bool json)
             resumedDigest = arguments.at(i + 1);
         else { badOptions = true; break; }
     }
-    if (!readingFacts && !inspecting && ((!preparing && !action) || arguments.size() < required || badOptions ||
+    if (!relinking && !readingFacts && !inspecting && ((!preparing && !action) || arguments.size() < required || badOptions ||
             (action && (arguments.at(4) != QLatin1String("--prior") || arguments.at(5) != QLatin1String("legacy"))))) {
         QTextStream(stderr) << "Usage: muzaitenctl [--json] legacy-bridge inspect [--scratch DIRECTORY]\n"
             << "       muzaitenctl [--json] legacy-bridge prepare WORKSPACE OPERATION SOURCE_DIGEST [--media-root DIRECTORY]\n"
             << "       muzaitenctl [--json] legacy-bridge confirm|rollback|resume|recover-matches WORKSPACE OPERATION SOURCE_DIGEST PREPARATION_DIGEST --prior legacy [--media-root DIRECTORY]\n"
             << "       resume also accepts --current-source INSPECTED_SHA256 after reviewing the current legacy library\n"
+            << "       muzaitenctl [--json] legacy-bridge relink-preview [--include-differing]\n"
+            << "       muzaitenctl [--json] legacy-bridge relink-confirm REVIEW_DIGEST [--include-differing]\n"
             << "       muzaitenctl [--json] legacy-bridge facts [AFTER_EVIDENCE_ID]\n";
         return 1;
     }
@@ -84,6 +160,7 @@ int runLegacyBridge(QStringList arguments, bool json)
     std::signal(SIGTERM, interrupt);
     options.stopped = [] { return cancelled != 0; };
     try {
+        if (relinking) return runRelink(verb, arguments, json, options.stopped);
         const auto generation = StoreGeneration::process({}, readingFacts ? StoreGeneration::DomainSelection::Enabled
             : StoreGeneration::DomainSelection::LegacyBridge);
         if (readingFacts) {
