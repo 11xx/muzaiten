@@ -32,6 +32,7 @@ public:
     ~LastFmScrobbler() override;
 
     void setSessionPermit(ScrobblePermit permit);
+    void retireInFlight();
     void configureWithPermit(ScrobblePermit permit, bool enabled, bool uploadAllowed, const QString &apiKey,
                              const QString &sharedSecret, const QString &sessionKey, const StoreFile &history,
                              const ScrobbleDeliveryPath &delivery = {}, bool preserveSameRouteInFlight = false,
@@ -106,7 +107,6 @@ private:
         ScrobblePermit permit;
         RouteKey route;
         QStringList submittedIds;
-        bool paused = false;
         std::optional<CompletedScrobbleOutcome> completed;
     };
 

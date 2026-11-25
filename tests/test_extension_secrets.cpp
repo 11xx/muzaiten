@@ -4,6 +4,7 @@
 #include "db/SettingsMirror.h"
 #include "scrobble/LastFmScrobbler.h"
 #include "scrobble/ListenBrainzHub.h"
+#include "scrobble/ListenBrainzUrl.h"
 #include "scrobble/ListenHistoryStore.h"
 #include "app/AppPaths.h"
 #include "core/MediaRef.h"
@@ -3211,6 +3212,121 @@ private slots:
         QVERIFY(!uploadReadAvailable());
 
         window.reset();
+        QVERIFY(runtime.shutdown());
+    }
+
+    void confirmedOfflineDisconnectRetiresStaleHttpFailure()
+    {
+        class HoldingListenServer final : public QTcpServer {
+        public:
+            QStringList paths;
+            QList<QPointer<QTcpSocket>> held;
+
+            void releaseOne(int status, const QByteArray &body)
+            {
+                if (held.isEmpty()) return;
+                QPointer<QTcpSocket> socket = held.takeFirst();
+                if (!socket) return;
+                const QByteArray statusLine = status == 200
+                    ? QByteArrayLiteral("HTTP/1.1 200 OK")
+                    : QByteArray("HTTP/1.1 ") + QByteArray::number(status) + " Error";
+                socket->write(statusLine + "\r\nContent-Type: application/json\r\nContent-Length: "
+                              + QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+                socket->flush();
+                socket->disconnectFromHost();
+                socket->deleteLater();
+            }
+
+        protected:
+            void incomingConnection(qintptr handle) override
+            {
+                auto *socket = new QTcpSocket(this);
+                socket->setSocketDescriptor(handle);
+                connect(socket, &QTcpSocket::readyRead, this, [this, socket]() {
+                    m_buffers[socket] += socket->readAll();
+                    const QByteArray &buffer = m_buffers[socket];
+                    const int headerEnd = buffer.indexOf("\r\n\r\n");
+                    if (headerEnd < 0) return;
+                    const QByteArray head = buffer.left(headerEnd);
+                    int contentLength = 0;
+                    const auto lines = head.split('\n');
+                    for (const QByteArray &rawLine : lines) {
+                        const QByteArray line = rawLine.trimmed();
+                        if (line.toLower().startsWith("content-length:")) {
+                            contentLength = line.mid(15).trimmed().toInt();
+                        }
+                    }
+                    if (buffer.size() < headerEnd + 4 + contentLength) return;
+                    const auto firstLine = lines.value(0).trimmed().split(' ');
+                    if (firstLine.value(0) == "POST") {
+                        paths.append(QString::fromUtf8(firstLine.value(1)));
+                    }
+                    m_buffers.remove(socket);
+                    held.append(socket);
+                });
+            }
+
+        private:
+            QHash<QTcpSocket *, QByteArray> m_buffers;
+        };
+
+        NavigationFixture runtime([] { return new RuntimeTest::InertPlayback; });
+        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+        auto &core = runtime.core();
+        core.setScrobbleOffline(true);
+
+        HoldingListenServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        const QString apiRoot = ListenBrainzUrl::normalizeBase(
+            QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort())).apiRoot;
+
+        auto configs = core.scrobbleDestinations();
+        const QString id = configs.addCustom(u"Offline disconnect fixture"_s, apiRoot, true);
+        core.setScrobbleDestinations(configs);
+
+        const auto connectSameToken = [&]() {
+            const auto stored = std::make_shared<std::optional<SecretResult>>();
+            core.storeScrobbleCredential(id, ExtensionSecretBackend::SessionMemory,
+                                         ScrobbleSessions::secret(u"same-session-token"_s),
+                                         [stored](SecretResult r) { *stored = r; });
+            QTRY_VERIFY(stored->has_value());
+            QCOMPARE(**stored, SecretResult::Ok);
+        };
+        connectSameToken();
+
+        auto *history = core.listenHistory();
+        QVERIFY(history);
+        QVERIFY(history->recordListen(owedTrack(), 1700000501, {id}) > 0);
+        core.setScrobbleOffline(false);
+        QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
+        QCOMPARE(server.paths.size(), 1);
+
+        // Go offline, confirm disconnect while offline, release a 401 from the
+        // original request, reconnect with the same token, and return online.
+        core.setScrobbleOffline(true);
+        QTest::qWait(100);
+        const auto disconnected = std::make_shared<std::optional<SecretResult>>();
+        core.disconnectScrobbleCredential(id, [disconnected](SecretResult r) { *disconnected = r; });
+        QTRY_VERIFY(disconnected->has_value());
+        QCOMPARE(**disconnected, SecretResult::Ok);
+
+        server.releaseOne(401, R"({"code":401,"error":"old credential"})");
+        QTest::qWait(100);
+
+        connectSameToken();
+        QVERIFY(core.scrobbleDestinations().find(id) != nullptr);
+        QVERIFY(core.scrobbleDestinations().find(id)->enabled);
+        core.setScrobbleOffline(false);
+
+        QTRY_COMPARE_WITH_TIMEOUT(server.paths.size(), 2, 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
+        QVERIFY(core.scrobbleDestinations().find(id)->enabled);
+
+        server.releaseOne(200, R"({"status":"ok"})");
+        QTRY_COMPARE_WITH_TIMEOUT(history->pendingCount(id), 0, 10000);
+        QCOMPARE(history->sentCount(id), 1);
+        QVERIFY(core.scrobbleDestinations().find(id)->enabled);
+
         QVERIFY(runtime.shutdown());
     }
 

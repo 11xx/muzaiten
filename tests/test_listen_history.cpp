@@ -64,6 +64,8 @@ private slots:
     void scrobbleQueueRetriesAfterTemporaryReconciliationFailure();
     void bridgedConcurrentReconcileAndMarkOwedDoNotEraseRequeue();
     void bridgedMarkSentMaterializesPendingMarkOwedAndVerifiesAffectedIds();
+    void bridgedBatchedMutationsDoNotDeadlockWithConcurrentReconciler();
+    void scrobbleQueueAndStoresEnforceDeliverySettlementContract();
 
 private:
     // A history database as an earlier build left it: fixed owed_*/sent_*
@@ -2020,11 +2022,11 @@ void TestListenHistory::bridgedConcurrentReconcileAndMarkOwedDoNotEraseRequeue()
                         .arg(native).arg(target)));
 
     // Open both worker connections on their own threads before locking
-    // history.sqlite so the uploader blocks mid-reconcile (after taking
-    // delivery.sqlite's write lock and reading the clear intent) rather than
-    // in ListenHistoryStore's constructor.
+    // delivery.sqlite so the uploader blocks mid-reconcile (after acquiring
+    // main's write lock in strict main -> adopted order and waiting on
+    // delivery.sqlite) while the concurrent writer attempts a batched requeue.
     std::barrier opened(3);
-    std::barrier histLocked(2);
+    std::barrier deliveryLocked(2);
     std::barrier startWriter(2);
 
     std::atomic<bool> uploaderDone{false};
@@ -2032,7 +2034,7 @@ void TestListenHistory::bridgedConcurrentReconcileAndMarkOwedDoNotEraseRequeue()
     std::jthread uploader([&] {
         ListenHistoryStore queueHistory(historyPath);
         opened.arrive_and_wait();
-        histLocked.arrive_and_wait();
+        deliveryLocked.arrive_and_wait();
         if (queueHistory.isOpen()) {
             uploaderBound = queueHistory.bindBridgedDeliveries(deliveryPath);
         }
@@ -2056,28 +2058,29 @@ void TestListenHistory::bridgedConcurrentReconcileAndMarkOwedDoNotEraseRequeue()
 
     opened.arrive_and_wait();
 
-    const QString histLockConn = QStringLiteral("conc-hist-lock-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-    QSqlDatabase histLock = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), histLockConn);
-    histLock.setDatabaseName(historyPath);
-    QVERIFY(histLock.open());
-    const auto closeHistLock = qScopeGuard([&] {
-        if (histLock.isOpen()) {
-            QSqlQuery(histLock).exec(QStringLiteral("ROLLBACK"));
-            histLock.close();
+    const QString delLockConn = QStringLiteral("conc-del-lock-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+    QSqlDatabase delLock = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), delLockConn);
+    delLock.setDatabaseName(deliveryPath);
+    QVERIFY(delLock.open());
+    const auto closeDelLock = qScopeGuard([&] {
+        if (delLock.isOpen()) {
+            QSqlQuery(delLock).exec(QStringLiteral("ROLLBACK"));
+            delLock.close();
         }
-        histLock = QSqlDatabase();
-        QSqlDatabase::removeDatabase(histLockConn);
+        delLock = QSqlDatabase();
+        QSqlDatabase::removeDatabase(delLockConn);
     });
-    QVERIFY(QSqlQuery(histLock).exec(QStringLiteral("BEGIN IMMEDIATE")));
-    histLocked.arrive_and_wait();
+    QVERIFY(QSqlQuery(delLock).exec(QStringLiteral("BEGIN IMMEDIATE")));
+    deliveryLocked.arrive_and_wait();
 
-    // Wait until the uploader thread holds delivery.sqlite's write lock.
-    const auto deliveryWriteLocked = [&] {
+    // Wait until the uploader thread holds history.sqlite's write lock (proving
+    // main -> adopted lock order) while waiting on delivery.sqlite.
+    const auto historyWriteLocked = [&] {
         const QString probeConn = QStringLiteral("conc-probe-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
         bool locked = false;
         {
             QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), probeConn);
-            db.setDatabaseName(deliveryPath);
+            db.setDatabaseName(historyPath);
             db.setConnectOptions(QStringLiteral("QSQLITE_BUSY_TIMEOUT=10"));
             if (db.open()) {
                 QSqlQuery q(db);
@@ -2092,20 +2095,20 @@ void TestListenHistory::bridgedConcurrentReconcileAndMarkOwedDoNotEraseRequeue()
         QSqlDatabase::removeDatabase(probeConn);
         return locked;
     };
-    QTRY_VERIFY_WITH_TIMEOUT(deliveryWriteLocked(), 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(historyWriteLocked(), 5000);
     QVERIFY(!uploaderDone.load());
 
-    // Release the concurrent History writer requeue while the uploader is paused
-    // mid-reconcile. Serialization on delivery.sqlite must hold the writer
-    // behind the uploader's replay and retirement.
+    // Release the concurrent History writer requeue while the uploader holds
+    // main mid-reconcile. Global main -> adopted ordering holds the writer
+    // cleanly behind the uploader's replay and retirement.
     startWriter.arrive_and_wait();
     QTest::qWait(100);
     QVERIFY(!writerDone.load());
 
-    // Release history.sqlite so the uploader finishes replay + retirement and
+    // Release delivery.sqlite so the uploader finishes replay + retirement and
     // the writer then commits the requeue cleanly without losing native.
-    QVERIFY(QSqlQuery(histLock).exec(QStringLiteral("ROLLBACK")));
-    histLock.close();
+    QVERIFY(QSqlQuery(delLock).exec(QStringLiteral("ROLLBACK")));
+    delLock.close();
 
     uploader.join();
     requeuer.join();
@@ -2202,6 +2205,232 @@ void TestListenHistory::bridgedMarkSentMaterializesPendingMarkOwedAndVerifiesAff
     QVERIFY(reopened.bindBridgedDeliveries(deliveryPath));
     QCOMPARE(reopened.pendingCount(target), 0);
     QCOMPARE(reopened.sentCount(target), 2);
+}
+
+void TestListenHistory::bridgedBatchedMutationsDoNotDeadlockWithConcurrentReconciler()
+{
+    enum class Mode { Clear, MarkOwed, Forget };
+    for (const Mode mode : {Mode::Clear, Mode::MarkOwed, Mode::Forget}) {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString historyPath = dir.filePath(QStringLiteral("history.sqlite"));
+        const QString deliveryPath = dir.filePath(QStringLiteral("scrobble-delivery.sqlite"));
+        const QString dst = ListenHistoryStore::LastFm;
+
+        ListenHistoryStore writer(historyPath);
+        QVERIFY(writer.isOpen());
+        const qint64 bridged = writer.recordListen(makeTrack(QStringLiteral("Bridged")), 1001, {dst});
+        const qint64 native = writer.recordListen(makeTrack(QStringLiteral("Native")), 1002, {dst});
+        QVERIFY(bridged > 0 && native > 0);
+        {
+            ScrobbleDeliveryStore ledger({StoreFixtureFile::at(deliveryPath), ScrobbleDeliveryStore::legacyGeneration});
+            QVERIFY(ledger.isOpen());
+            QVERIFY(ledger.seedLegacy(bridged, 1001, makeTrack(QStringLiteral("Bridged")), dst, false));
+        }
+        writer.setBridgedDeliveriesPath(deliveryPath);
+        if (mode == Mode::MarkOwed) {
+            QCOMPARE(writer.clearPending(dst), 2);
+        }
+
+        // Keep an already-open second connection that enters bindBridgedDeliveries()
+        // immediately after Phase 1 commits its adopted pending intent while the
+        // outer History batch still holds main's write lock.
+        std::barrier ready(2);
+        std::barrier startReconcile(2);
+        std::atomic<bool> reconcilerEntered{false};
+        std::atomic<bool> reconcilerDone{false};
+        bool reconcilerOk = false;
+        QString reconcilerError;
+        std::jthread other([&] {
+            ListenHistoryStore uploader(historyPath);
+            const bool initialOk = uploader.isOpen() && uploader.bindBridgedDeliveries(deliveryPath);
+            ready.arrive_and_wait();
+            if (!initialOk) {
+                reconcilerError = uploader.lastError();
+                reconcilerDone.store(true);
+                return;
+            }
+            startReconcile.arrive_and_wait();
+            reconcilerEntered.store(true);
+            reconcilerOk = uploader.bindBridgedDeliveries(deliveryPath);
+            reconcilerError = uploader.lastError();
+            reconcilerDone.store(true);
+        });
+
+        ready.arrive_and_wait();
+
+        const auto deliveryWriteLocked = [&] {
+            const QString probeConn = QStringLiteral("lock-order-probe-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+            bool locked = false;
+            {
+                QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), probeConn);
+                db.setDatabaseName(deliveryPath);
+                db.setConnectOptions(QStringLiteral("QSQLITE_BUSY_TIMEOUT=10"));
+                if (db.open()) {
+                    QSqlQuery q(db);
+                    if (q.exec(QStringLiteral("BEGIN IMMEDIATE"))) {
+                        q.exec(QStringLiteral("ROLLBACK"));
+                    } else {
+                        locked = true;
+                    }
+                    db.close();
+                }
+            }
+            QSqlDatabase::removeDatabase(probeConn);
+            return locked;
+        };
+
+        QElapsedTimer elapsed;
+        elapsed.start();
+        QVERIFY(writer.beginBatch());
+        const int count = mode == Mode::MarkOwed
+            ? writer.markOwed(dst, {bridged, native})
+            : mode == Mode::Forget ? writer.forgetDestination(dst)
+                                   : writer.clearPending(dst);
+        QCOMPARE(count, mode == Mode::Forget ? 3 : 2);
+
+        // Release the second connection right after Phase 1 committed its
+        // durable intent on delivery.sqlite and while writer still holds main.
+        // Because the reconciler acquires main before adopted, it must wait on
+        // main without grabbing delivery.sqlite out of order.
+        startReconcile.arrive_and_wait();
+        QTRY_VERIFY_WITH_TIMEOUT(reconcilerEntered.load(), 2000);
+        QTest::qWait(120);
+        QVERIFY(!reconcilerDone.load());
+        QVERIFY(!deliveryWriteLocked());
+
+        QVERIFY2(writer.commitBatch(), qPrintable(writer.lastError()));
+        other.join();
+
+        QVERIFY2(reconcilerOk, qPrintable(reconcilerError));
+        QVERIFY2(elapsed.elapsed() < 3000, "Lock-order inversion caused a busy timeout");
+
+        ListenHistoryStore ro(historyPath, ListenHistoryStore::Access::ReadOnly);
+        QVERIFY(ro.isOpen());
+        QVERIFY(ro.bindBridgedDeliveries(deliveryPath));
+        QCOMPARE(ro.pendingCount(dst), mode == Mode::MarkOwed ? 2 : 0);
+        QCOMPARE(ro.sentCount(dst), 0);
+
+        const QString checkConn = QStringLiteral("lock-order-ops-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+        int pendingOps = -1;
+        {
+            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), checkConn);
+            db.setDatabaseName(deliveryPath);
+            QVERIFY(db.open());
+            QSqlQuery q(db);
+            QVERIFY(q.exec(QStringLiteral("SELECT COUNT(*) FROM scrobble_bridge_pending_op")) && q.next());
+            pendingOps = q.value(0).toInt();
+            db.close();
+        }
+        QSqlDatabase::removeDatabase(checkConn);
+        QCOMPARE(pendingOps, 0);
+    }
+}
+
+void TestListenHistory::scrobbleQueueAndStoresEnforceDeliverySettlementContract()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString historyPath = dir.filePath(QStringLiteral("history.sqlite"));
+    const QString deliveryPath = dir.filePath(QStringLiteral("scrobble-delivery.sqlite"));
+    const QString dst = ListenHistoryStore::ListenBrainz;
+    const Track bridgedTrack = makeTrack(QStringLiteral("BridgedContract"));
+    const Track nativeTrack = makeTrack(QStringLiteral("NativeContract"));
+
+    auto execSql = [](const QString &dbPath, const QString &sql) {
+        const QString conn = QStringLiteral("settle-sql-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+        bool ok = false;
+        {
+            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
+            db.setDatabaseName(dbPath);
+            if (db.open()) {
+                QSqlQuery q(db);
+                ok = q.exec(sql);
+                db.close();
+            }
+        }
+        QSqlDatabase::removeDatabase(conn);
+        return ok;
+    };
+
+    ListenHistoryStore writer(historyPath);
+    QVERIFY(writer.isOpen());
+    const qint64 bridgedId = writer.recordListen(bridgedTrack, 1001, {dst});
+    const qint64 nativeId = writer.recordListen(nativeTrack, 1002, {dst});
+    const qint64 clearedNativeId = writer.recordListen(makeTrack(QStringLiteral("ClearedNative")), 1003, {dst});
+    QVERIFY(bridgedId > 0 && nativeId > 0 && clearedNativeId > 0);
+    {
+        ScrobbleDeliveryStore ledger({StoreFixtureFile::at(deliveryPath), ScrobbleDeliveryStore::legacyGeneration});
+        QVERIFY(ledger.isOpen());
+        QVERIFY(ledger.seedLegacy(bridgedId, 1001, bridgedTrack, dst, false));
+    }
+
+    ScrobbleQueue queue;
+    queue.select(StoreFixtureFile::at(historyPath), {StoreFixtureFile::at(deliveryPath), {}, true});
+    QVERIFY(queue.isOpen());
+
+    // Direct markSent rejects nonexistent bridged and native IDs.
+    QVERIFY(!queue.markSent(dst, {QStringLiteral("legacy:999999")}));
+    QVERIFY(!queue.markSent(dst, {QStringLiteral("999999")}));
+
+    // A BEFORE UPDATE OF sent RAISE(IGNORE) trigger on scrobble_delivery leaves
+    // the obligation unsent; both markSent and settleDelivered must report failure.
+    QVERIFY(execSql(deliveryPath, QStringLiteral(
+        "CREATE TRIGGER ignore_delivery_sent BEFORE UPDATE OF sent ON scrobble_delivery "
+        "BEGIN SELECT RAISE(IGNORE); END")));
+    QVERIFY(!queue.markSent(dst, {QStringLiteral("legacy:") + QString::number(bridgedId)}));
+    int settledCount = -1;
+    QCOMPARE(queue.settleDelivered(dst, {QStringLiteral("legacy:") + QString::number(bridgedId)}, &settledCount),
+             DeliverySettlement::Failed);
+    QCOMPARE(settledCount, 0);
+    QVERIFY(execSql(deliveryPath, QStringLiteral("DROP TRIGGER ignore_delivery_sent")));
+
+    // After removing the trigger, settlement marks the bridged row sent, and a
+    // repeat settlement reports ClearedOrAlreadySent while markSent stays true.
+    QCOMPARE(queue.settleDelivered(dst, {QStringLiteral("legacy:") + QString::number(bridgedId)}, &settledCount),
+             DeliverySettlement::Settled);
+    QCOMPARE(settledCount, 1);
+    QCOMPARE(queue.settleDelivered(dst, {QStringLiteral("legacy:") + QString::number(bridgedId)}, &settledCount),
+             DeliverySettlement::ClearedOrAlreadySent);
+    QCOMPARE(settledCount, 0);
+    QVERIFY(queue.markSent(dst, {QStringLiteral("legacy:") + QString::number(bridgedId)}));
+
+    // A BEFORE UPDATE OF sent RAISE(IGNORE) trigger on listen_deliveries also
+    // fails both markSent and settleDelivered on the native store.
+    QVERIFY(execSql(historyPath, QStringLiteral(
+        "CREATE TRIGGER ignore_history_sent BEFORE UPDATE OF sent ON listen_deliveries "
+        "BEGIN SELECT RAISE(IGNORE); END")));
+    QVERIFY(!writer.markSent(dst, {nativeId}));
+    QCOMPARE(writer.settleDelivered(dst, {nativeId}, &settledCount), DeliverySettlement::Failed);
+    QCOMPARE(settledCount, 0);
+    QVERIFY(execSql(historyPath, QStringLiteral("DROP TRIGGER ignore_history_sent")));
+
+    // Settle nativeId cleanly, then bind the bridged ledger and clear
+    // clearedNativeId; verify settleDelivered distinguishes intentional
+    // cancellation from failure on both native and bridged stores.
+    QVERIFY(writer.bindBridgedDeliveries(deliveryPath));
+    QCOMPARE(writer.settleDelivered(dst, {nativeId}, &settledCount), DeliverySettlement::Settled);
+    QCOMPARE(settledCount, 1);
+    QCOMPARE(writer.clearPending(dst), 1);
+    QVERIFY(!writer.markSent(dst, {clearedNativeId}));
+    QCOMPARE(writer.settleDelivered(dst, {clearedNativeId}, &settledCount), DeliverySettlement::ClearedOrAlreadySent);
+    QCOMPARE(settledCount, 0);
+
+    // Clear a bridged legacy obligation (ready=0, sent=0) and verify the
+    // delivery store rejects strict markSent while settleDelivered reports
+    // ClearedOrAlreadySent instead of Failed.
+    const qint64 clearedBridgedId = writer.recordListen(makeTrack(QStringLiteral("ClearedBridged")), 1004, {dst});
+    QVERIFY(clearedBridgedId > 0);
+    {
+        ScrobbleDeliveryStore ledger({StoreFixtureFile::at(deliveryPath), ScrobbleDeliveryStore::legacyGeneration});
+        QVERIFY(ledger.isOpen());
+        QVERIFY(ledger.seedLegacy(clearedBridgedId, 1004, makeTrack(QStringLiteral("ClearedBridged")), dst, false));
+    }
+    QCOMPARE(writer.clearPending(dst), 1);
+    const QString clearedBridgedKey = QStringLiteral("legacy:") + QString::number(clearedBridgedId);
+    QVERIFY(!queue.markSent(dst, {clearedBridgedKey}));
+    QCOMPARE(queue.settleDelivered(dst, {clearedBridgedKey}, &settledCount), DeliverySettlement::ClearedOrAlreadySent);
+    QCOMPARE(settledCount, 0);
 }
 
 QTEST_GUILESS_MAIN(TestListenHistory)

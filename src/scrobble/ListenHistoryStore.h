@@ -11,6 +11,18 @@
 #include <QStringList>
 #include <QVector>
 
+#include <memory>
+
+namespace SqlUtil {
+class Savepoint;
+}
+
+enum class DeliverySettlement {
+    Settled,
+    ClearedOrAlreadySent,
+    Failed,
+};
+
 // Always-on local listening history, independent of any scrobbling service.
 // Every completed listen is recorded here (full track snapshot, timestamped to
 // the second the track started playing). Per-service `owed_*` flags capture
@@ -208,6 +220,8 @@ public:
     int pendingCount(const QString &destinationId) const;
     int sentCount(const QString &destinationId) const;
     int totalCount() const;
+    DeliverySettlement settleDelivered(const QString &destinationId, const QList<qint64> &ids,
+                                       int *settledCount = nullptr);
     bool markSent(const QString &destinationId, const QList<qint64> &ids);
     // Drops the destination's undelivered obligations, leaving local history and
     // anything already delivered intact. Returns rows dropped.
@@ -271,9 +285,12 @@ private:
     int deliveryCount(const QString &destinationId, bool sent) const;
     bool ensureMainFullSync();
     bool flushMainWalSync();
+    bool acquireMainWriteLock();
     bool ensureAdoptedWriteDb();
     bool reconcilePendingBridgedOps();
-    bool reconcileAndLockAdopted(bool keepCleanLock);
+    bool reconcileAndLockBridged(std::unique_ptr<SqlUtil::Savepoint> &mainTx, bool keepCleanLocks);
+    DeliverySettlement settleDeliveredImpl(const QString &destinationId, const QList<qint64> &ids,
+                                           bool requireAllPresent, int *settledCount);
     bool clearPendingBridgedOps(const QStringList &opIds, bool recordError);
     bool deleteLegacyDeliveriesByIds(const QString &destinationId, const QList<qint64> &ids, int *deletedCount);
     QString bridgedPendingOpFilter(const QString &deliveryAlias, bool clearOnlyNonBridged = false,

@@ -183,6 +183,7 @@ def inside(binary, fixture, kind, preload, root):
         child(binary, fixture, "hostFailedDisconnectAndRemovalRestorePermit", root / "permit-restore")
         child(binary, fixture, "ordinaryLastFmDrawerPlaceholdersAndFrontendHygiene", root / "lastfm-drawer")
         child(binary, fixture, "ordinaryEnvironmentOnlyListenBrainzDisconnectDialog", root / "env-only-dialog")
+        child(binary, fixture, "confirmedOfflineDisconnectRetiresStaleHttpFailure", root / "offline-disconnect-retire")
     elif kind == "host-removal":
         keyring_run(binary, fixture, "hostRemovalSurvivesClose", app, LD_PRELOAD=preload,
                     MUZAITEN_TEST_KEYRING_DELETE_GATE=str(root))

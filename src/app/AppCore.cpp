@@ -1157,6 +1157,13 @@ void AppCore::reconfigureScrobblers()
 void AppCore::configureScrobbleDestination(const ScrobbleDestination &destination, bool preserveSameRouteInFlight)
 {
     if (m_shutdownStarted || m_removingScrobblers.contains(destination.id)) return;
+    if (!preserveSameRouteInFlight) {
+        if (destination.type == ScrobbleDestination::Type::LastFm) {
+            QMetaObject::invokeMethod(m_lastFmScrobbler, &LastFmScrobbler::retireInFlight, Qt::QueuedConnection);
+        } else {
+            m_listenBrainzHub->retireInFlight(destination.id);
+        }
+    }
     const auto permit = m_scrobbleSessions->epoch(destination.id);
     const auto configured = [this, destination, permit, preserveSameRouteInFlight](ScrobbleSessions::Result result, QByteArrayView value) {
         const auto *active = m_configuredScrobblers.find(destination.id);
@@ -1174,7 +1181,10 @@ void AppCore::configureScrobbleDestination(const ScrobbleDestination &destinatio
                 [worker, permit, enabled = destination.enabled, online = m_scrobbleUploadsAllowed,
                  credentials = m_lastFmAppCredentials, token, history, delivery, current, playing,
                  preserveSameRouteInFlight, credentialPending] {
-                if (!scrobbleCurrent(permit)) return;
+                if (!scrobbleCurrent(permit)) {
+                    if (!preserveSameRouteInFlight) worker->retireInFlight();
+                    return;
+                }
                 worker->configureWithPermit(permit, enabled, online, credentials.first, credentials.second, token,
                                             history, delivery, preserveSameRouteInFlight, credentialPending);
                 if (!current.path.isEmpty()) worker->adoptCurrentTrack(current, playing);

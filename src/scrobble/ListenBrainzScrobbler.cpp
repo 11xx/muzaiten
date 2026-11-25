@@ -94,6 +94,12 @@ void ListenBrainzScrobbler::setSessionPermit(ScrobblePermit permit)
     m_announcedPlayingNowPath.clear();
 }
 
+void ListenBrainzScrobbler::retireInFlight()
+{
+    m_inFlightListen.reset();
+    m_listenSubmissionInFlight = false;
+}
+
 void ListenBrainzScrobbler::applyConfiguration(ScrobblePermit permit, const QString &destinationId,
                                                const QString &displayName, const QString &apiRoot,
                                                bool enabled, bool uploadAllowed, const QString &token,
@@ -104,7 +110,6 @@ void ListenBrainzScrobbler::applyConfiguration(ScrobblePermit permit, const QStr
     const QString trimmedToken = token.trimmed();
     const RouteKey newRoute{destinationId, apiRoot, trimmedToken, history.path(), delivery};
     const ScrobblePermit effectivePermit = updatePermit ? permit : m_sessionPermit;
-    const bool samePermit = !updatePermit || m_sessionPermit == permit;
     const bool activeConfig = enabled && uploadAllowed && !credentialPending
         && scrobbleCurrent(effectivePermit) && newRoute.isValid();
     const bool holdInFlight = enabled && (!uploadAllowed || credentialPending) && scrobbleCurrent(effectivePermit);
@@ -112,14 +117,11 @@ void ListenBrainzScrobbler::applyConfiguration(ScrobblePermit permit, const QStr
     if (m_inFlightListen) {
         if (!m_inFlightListen->reply && !m_inFlightListen->completed.has_value()) {
             m_inFlightListen.reset();
-        } else if (activeConfig && m_inFlightListen->route == newRoute
-                   && (preserveSameRouteInFlight || samePermit || m_inFlightListen->paused)) {
+        } else if (preserveSameRouteInFlight && activeConfig && m_inFlightListen->route == newRoute) {
             m_inFlightListen->permit = effectivePermit;
-            m_inFlightListen->paused = false;
-        } else if (holdInFlight && (preserveSameRouteInFlight || samePermit || m_inFlightListen->paused)
+        } else if (preserveSameRouteInFlight && holdInFlight
                    && matchesPausedRoute(destinationId, apiRoot, trimmedToken, history, delivery)) {
             m_inFlightListen->permit = effectivePermit;
-            m_inFlightListen->paused = true;
         } else {
             m_inFlightListen.reset();
         }
@@ -266,9 +268,15 @@ void ListenBrainzScrobbler::uploadBacklog()
             listens.append(listenObject(row.track, row.listenedAtSecs));
             submittedIds.push_back(row.id);
         }
-        if (!m_history.markSent(m_destinationId, skippedIds)) return;
         if (!skippedIds.isEmpty()) {
-            emit backlogProcessed(m_destinationId, 0, static_cast<int>(skippedIds.size()), m_history.pendingCount(m_destinationId));
+            int skippedSettled = 0;
+            if (m_history.settleDelivered(m_destinationId, skippedIds, &skippedSettled)
+                == DeliverySettlement::Failed) {
+                return;
+            }
+            if (skippedSettled > 0) {
+                emit backlogProcessed(m_destinationId, 0, skippedSettled, m_history.pendingCount(m_destinationId));
+            }
         }
         if (skippedIds.isEmpty() && listens.isEmpty()) {
             return;
@@ -530,15 +538,20 @@ void ListenBrainzScrobbler::settleCompletedListen()
         m_retryTimer->start(60000);
     }
     if (!outcome.submittedIds.isEmpty()) {
-        if (!m_history.ensureOpen() || !m_history.markSent(m_destinationId, outcome.submittedIds)) {
+        int settledCount = 0;
+        if (!m_history.ensureOpen()
+            || m_history.settleDelivered(m_destinationId, outcome.submittedIds, &settledCount)
+                == DeliverySettlement::Failed) {
             emit submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
             return;
         }
         if (m_inFlightListen == inFlight) {
             m_inFlightListen.reset();
         }
-        emit backlogProcessed(m_destinationId, static_cast<int>(outcome.submittedIds.size()), 0,
-                              m_history.pendingCount(m_destinationId));
+        if (settledCount > 0) {
+            emit backlogProcessed(m_destinationId, settledCount, 0,
+                                  m_history.pendingCount(m_destinationId));
+        }
         // Keep draining until the backlog is empty.
         uploadBacklog();
         return;
@@ -600,12 +613,15 @@ void ListenBrainzScrobbler::handleSubmissionFinished(QNetworkReply *reply, Submi
         m_retryTimer->start(60000);
     }
     if (kind == SubmissionKind::Listen && !submittedIds.isEmpty() && m_history.isOpen()) {
-        if (!m_history.markSent(m_destinationId, submittedIds)) {
+        int settledCount = 0;
+        if (m_history.settleDelivered(m_destinationId, submittedIds, &settledCount) == DeliverySettlement::Failed) {
             emit submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
             reply->deleteLater();
             return;
         }
-        emit backlogProcessed(m_destinationId, static_cast<int>(submittedIds.size()), 0, m_history.pendingCount(m_destinationId));
+        if (settledCount > 0) {
+            emit backlogProcessed(m_destinationId, settledCount, 0, m_history.pendingCount(m_destinationId));
+        }
         // Keep draining until the backlog is empty.
         uploadBacklog();
     }

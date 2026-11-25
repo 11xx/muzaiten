@@ -39,6 +39,7 @@ public:
     QString destinationId() const { return m_destinationId; }
 
     void setSessionPermit(ScrobblePermit permit);
+    void retireInFlight();
     void configureWithPermit(ScrobblePermit permit, const QString &destinationId, const QString &displayName,
                              const QString &apiRoot, bool enabled, bool uploadAllowed, const QString &token,
                              const StoreFile &history, const ScrobbleDeliveryPath &delivery = {},
@@ -114,7 +115,6 @@ private:
         ScrobblePermit permit;
         RouteKey route;
         QStringList submittedIds;
-        bool paused = false;
         std::optional<CompletedListenOutcome> completed;
     };
 

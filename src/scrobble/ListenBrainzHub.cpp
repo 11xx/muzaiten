@@ -59,7 +59,8 @@ void ListenBrainzHub::configure(const ScrobbleDestinationSet &destinations,
         }
         live.insert(destination.id);
 
-        configureDestination(destination, uploadAllowed, tokenFor(destination.id), history, {});
+        configureDestination(destination, uploadAllowed, tokenFor(destination.id), history, {},
+                             {}, /*preserveSameRouteInFlight=*/true);
     }
 
     for (auto it = m_scrobblers.begin(); it != m_scrobblers.end();) {
@@ -88,11 +89,22 @@ void ListenBrainzHub::configureDestination(const ScrobbleDestination &destinatio
     QMetaObject::invokeMethod(scrobbler,
         [scrobbler, destination, uploadAllowed, token, history, permit, delivery,
          preserveSameRouteInFlight, credentialPending] {
-        if (!scrobbleCurrent(permit)) return;
+        if (!scrobbleCurrent(permit)) {
+            if (!preserveSameRouteInFlight) scrobbler->retireInFlight();
+            return;
+        }
         scrobbler->configureWithPermit(permit, destination.id, destination.name, destination.apiRoot,
                                        destination.enabled, uploadAllowed, token, history, delivery,
                                        preserveSameRouteInFlight, credentialPending);
     }, Qt::QueuedConnection);
+}
+
+void ListenBrainzHub::retireInFlight(const QString &id)
+{
+    if (m_stopping) return;
+    if (auto *scrobbler = m_scrobblers.value(id)) {
+        QMetaObject::invokeMethod(scrobbler, &ListenBrainzScrobbler::retireInFlight, Qt::QueuedConnection);
+    }
 }
 
 void ListenBrainzHub::removeDestination(const QString &id)

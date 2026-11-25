@@ -66,7 +66,7 @@ private:
     bool publish(const QString &id, const Route &route, bool keepPendingLegacyCleanup = false);
     bool markPendingDisconnect(const QString &id, Backend backend, const QString &slot, bool clearLegacy);
     bool clearPendingDisconnect(const QString &id);
-    void completeLegacyDisconnectCleanup(const QString &id, Done done);
+    void completeLegacyDisconnectCleanup(const QString &id, bool clearLegacy, Done done);
     void finalizePendingDisconnect(const QString &id, bool clearLegacy, Done done);
     bool startMutation(const QString &id, const Done &done);
     void finishMutation(const QString &id, const Done &done, Result result);

@@ -235,7 +235,7 @@ void ScrobbleSessions::read(const QString &id, ExtensionSecrets::Reply reply, bo
                 reply(r == Result::Ok ? Result::Missing : Result::Unavailable, {});
             };
             if (!pending.backend && !selected.backend && m_routes.contains(id)) {
-                completeLegacyDisconnectCleanup(id, std::move(finishRecovery));
+                completeLegacyDisconnectCleanup(id, pending.clearLegacy, std::move(finishRecovery));
                 return;
             }
             finalizePendingDisconnect(id, pending.clearLegacy, std::move(finishRecovery));
@@ -303,7 +303,7 @@ void ScrobbleSessions::store(const QString &id, Backend backend, Value value, Do
             if (r != Result::Ok) { done(Result::Unavailable); return; }
             store(id, backend, std::move(value), std::move(done), std::move(auth), std::move(account));
         };
-        if (routeAlreadyDisconnected) completeLegacyDisconnectCleanup(id, std::move(resume));
+        if (routeAlreadyDisconnected) completeLegacyDisconnectCleanup(id, clearLegacy, std::move(resume));
         else finalizePendingDisconnect(id, clearLegacy, std::move(resume));
         return;
     }
@@ -351,9 +351,9 @@ void ScrobbleSessions::copy(const QString &id, Backend backend, Value value, boo
     }, std::move(auth));
 }
 
-void ScrobbleSessions::completeLegacyDisconnectCleanup(const QString &id, Done done)
+void ScrobbleSessions::completeLegacyDisconnectCleanup(const QString &id, bool clearLegacy, Done done)
 {
-    if (m_retained) {
+    if (!clearLegacy || m_retained) {
         done(clearPendingDisconnect(id) ? Result::Ok : Result::Unavailable);
         return;
     }
@@ -384,7 +384,7 @@ void ScrobbleSessions::finalizePendingDisconnect(const QString &id, bool clearLe
         done(Result::Ok);
         return;
     }
-    completeLegacyDisconnectCleanup(id, std::move(done));
+    completeLegacyDisconnectCleanup(id, clearLegacy, std::move(done));
 }
 
 void ScrobbleSessions::disconnect(const QString &id, Done done)

@@ -732,6 +732,117 @@ private slots:
             QCOMPARE(uploadRead, std::optional<Result>(Result::Missing));
         }
     }
+
+    void publishedDisconnectedPendingRowHonorsExplicitClearLegacyFlag()
+    {
+        const auto id = ScrobbleDestinationConfig::listenBrainzId();
+        const QString key = ScrobbleSessions::legacyKey(id);
+
+        for (const bool viaStore : {false, true}) {
+            for (const int clearLegacyFlag : {0, 1}) {
+                QTemporaryDir dir;
+                QVERIFY(dir.isValid());
+                const QString dbPath = dir.filePath(u"library.sqlite"_s);
+                const QString stateDir = dir.filePath(u"state"_s);
+                QVERIFY(QDir().mkpath(stateDir));
+                QCOMPARE(::chmod(QFile::encodeName(stateDir).constData(), 0700), 0);
+
+                Database db(u"sessions-published-flag-"_s + QUuid::createUuid().toString(QUuid::WithoutBraces));
+                QVERIFY2(db.open(dbPath), qPrintable(db.lastError()));
+                QVERIFY(db.setSetting(key, u"ordinary-legacy-token"_s));
+                {
+                    const auto flushed = std::make_shared<std::optional<bool>>();
+                    db.settingsMirror()->flush(this, [flushed](bool ok) { *flushed = ok; });
+                    QTRY_VERIFY(flushed->has_value() && **flushed);
+                }
+
+                ExtensionSecrets secrets({dir.path()}, stateDir, Backend::SessionMemory);
+                {
+                    ScrobbleSessions init(db, secrets, dbPath);
+                    QCOMPARE(init.status(id).result, Result::Missing);
+                }
+
+                const auto execSql = [&](const QString &sql) {
+                    const QString conn = u"sessions-pub-exec-"_s + QUuid::createUuid().toString(QUuid::WithoutBraces);
+                    bool ok = false;
+                    {
+                        QSqlDatabase tdb = QSqlDatabase::addDatabase(u"QSQLITE"_s, conn);
+                        tdb.setDatabaseName(dbPath);
+                        if (tdb.open()) {
+                            QSqlQuery q(tdb);
+                            ok = q.exec(sql);
+                            tdb.close();
+                        }
+                    }
+                    QSqlDatabase::removeDatabase(conn);
+                    return ok;
+                };
+                const auto sqlLegacyValue = [&]() -> std::optional<QString> {
+                    const QString conn = u"sessions-pub-val-"_s + QUuid::createUuid().toString(QUuid::WithoutBraces);
+                    std::optional<QString> found;
+                    {
+                        QSqlDatabase inspect = QSqlDatabase::addDatabase(u"QSQLITE"_s, conn);
+                        inspect.setDatabaseName(dbPath);
+                        if (inspect.open()) {
+                            QSqlQuery q(inspect);
+                            if (q.prepare(u"SELECT value FROM app_settings WHERE key = ?"_s)) {
+                                q.addBindValue(key);
+                                if (q.exec() && q.next()) found = q.value(0).toString();
+                            }
+                            inspect.close();
+                        }
+                    }
+                    QSqlDatabase::removeDatabase(conn);
+                    return found;
+                };
+                const auto pendingCount = [&]() {
+                    const QString conn = u"sessions-pub-cnt-"_s + QUuid::createUuid().toString(QUuid::WithoutBraces);
+                    int count = -1;
+                    {
+                        QSqlDatabase inspect = QSqlDatabase::addDatabase(u"QSQLITE"_s, conn);
+                        inspect.setDatabaseName(dbPath);
+                        if (inspect.open()) {
+                            QSqlQuery q(inspect);
+                            if (q.exec(u"SELECT COUNT(*) FROM scrobbler_session_disconnects"_s) && q.next()) {
+                                count = q.value(0).toInt();
+                            }
+                            inspect.close();
+                        }
+                    }
+                    QSqlDatabase::removeDatabase(conn);
+                    return count;
+                };
+
+                QVERIFY(execSql(QStringLiteral(
+                    "INSERT INTO scrobbler_session_routes(id, backend, slot, account) "
+                    "VALUES('%1', 'disconnected', 'initial', '')").arg(id)));
+                QVERIFY(execSql(QStringLiteral(
+                    "INSERT INTO scrobbler_session_disconnects(id, backend, slot, clear_legacy) "
+                    "VALUES('%1', 'disconnected', 'initial', %2)").arg(id).arg(clearLegacyFlag)));
+
+                ScrobbleSessions reopened(db, secrets, dbPath);
+                if (!viaStore) {
+                    const auto recovered = std::make_shared<std::optional<Result>>();
+                    reopened.read(id, [recovered](Result r, QByteArrayView) { *recovered = r; });
+                    QTRY_VERIFY(recovered->has_value());
+                    QCOMPARE(**recovered, Result::Missing);
+                } else {
+                    const auto stored = std::make_shared<std::optional<Result>>();
+                    reopened.store(id, Backend::SessionMemory, ScrobbleSessions::secret(u"fresh-session"_s),
+                                   [stored](Result r) { *stored = r; });
+                    QTRY_VERIFY(stored->has_value());
+                    QCOMPARE(**stored, Result::Ok);
+                }
+
+                QCOMPARE(pendingCount(), 0);
+                if (clearLegacyFlag == 0) {
+                    QCOMPARE(sqlLegacyValue(), std::optional<QString>(u"ordinary-legacy-token"_s));
+                } else {
+                    QVERIFY(!sqlLegacyValue().has_value());
+                }
+            }
+        }
+    }
 };
 
 QTEST_GUILESS_MAIN(ScrobbleSessionsTest)

@@ -101,6 +101,12 @@ void LastFmScrobbler::setSessionPermit(ScrobblePermit permit)
     m_announcedNowPlayingPath.clear();
 }
 
+void LastFmScrobbler::retireInFlight()
+{
+    m_inFlightScrobble.reset();
+    m_scrobbleSubmissionInFlight = false;
+}
+
 void LastFmScrobbler::applyConfiguration(ScrobblePermit permit, bool enabled, bool uploadAllowed,
                                          const QString &apiKey, const QString &sharedSecret,
                                          const QString &sessionKey, const StoreFile &history,
@@ -112,7 +118,6 @@ void LastFmScrobbler::applyConfiguration(ScrobblePermit permit, bool enabled, bo
     const QString trimmedSession = sessionKey.trimmed();
     const RouteKey newRoute{m_apiEndpoint, trimmedKey, trimmedSecret, trimmedSession, history.path(), delivery};
     const ScrobblePermit effectivePermit = updatePermit ? permit : m_sessionPermit;
-    const bool samePermit = !updatePermit || m_sessionPermit == permit;
     const bool activeConfig = enabled && uploadAllowed && !credentialPending
         && scrobbleCurrent(effectivePermit) && newRoute.isValid();
     const bool holdInFlight = enabled && (!uploadAllowed || credentialPending) && scrobbleCurrent(effectivePermit);
@@ -120,14 +125,11 @@ void LastFmScrobbler::applyConfiguration(ScrobblePermit permit, bool enabled, bo
     if (m_inFlightScrobble) {
         if (!m_inFlightScrobble->reply && !m_inFlightScrobble->completed.has_value()) {
             m_inFlightScrobble.reset();
-        } else if (activeConfig && m_inFlightScrobble->route == newRoute
-                   && (preserveSameRouteInFlight || samePermit || m_inFlightScrobble->paused)) {
+        } else if (preserveSameRouteInFlight && activeConfig && m_inFlightScrobble->route == newRoute) {
             m_inFlightScrobble->permit = effectivePermit;
-            m_inFlightScrobble->paused = false;
-        } else if (holdInFlight && (preserveSameRouteInFlight || samePermit || m_inFlightScrobble->paused)
+        } else if (preserveSameRouteInFlight && holdInFlight
                    && matchesPausedRoute(trimmedKey, trimmedSecret, trimmedSession, history, delivery)) {
             m_inFlightScrobble->permit = effectivePermit;
-            m_inFlightScrobble->paused = true;
         } else {
             m_inFlightScrobble.reset();
         }
@@ -332,9 +334,15 @@ void LastFmScrobbler::uploadBacklog()
             batch.push_back(LastFmApi::scrobbleFromTrack(row.track, row.listenedAtSecs));
             submittedIds.push_back(row.id);
         }
-        if (!m_history.markSent(ListenHistoryStore::LastFm, skippedIds)) return;
         if (!skippedIds.isEmpty()) {
-            emit backlogProcessed(0, static_cast<int>(skippedIds.size()), m_history.pendingCount(ListenHistoryStore::LastFm));
+            int skippedSettled = 0;
+            if (m_history.settleDelivered(ListenHistoryStore::LastFm, skippedIds, &skippedSettled)
+                == DeliverySettlement::Failed) {
+                return;
+            }
+            if (skippedSettled > 0) {
+                emit backlogProcessed(0, skippedSettled, m_history.pendingCount(ListenHistoryStore::LastFm));
+            }
         }
         if (skippedIds.isEmpty() && batch.isEmpty()) {
             return;
@@ -580,15 +588,20 @@ void LastFmScrobbler::settleCompletedScrobble()
     const CompletedScrobbleOutcome outcome = *inFlight->completed;
     if (outcome.response.parsed && outcome.response.ok) {
         if (!outcome.submittedIds.isEmpty()) {
-            if (!m_history.ensureOpen() || !m_history.markSent(ListenHistoryStore::LastFm, outcome.submittedIds)) {
+            int settledCount = 0;
+            if (!m_history.ensureOpen()
+                || m_history.settleDelivered(ListenHistoryStore::LastFm, outcome.submittedIds, &settledCount)
+                    == DeliverySettlement::Failed) {
                 emit submissionFailed(QStringLiteral("Could not save scrobble delivery"));
                 return;
             }
             if (m_inFlightScrobble == inFlight) {
                 m_inFlightScrobble.reset();
             }
-            emit backlogProcessed(static_cast<int>(outcome.submittedIds.size()), 0,
-                                  m_history.pendingCount(ListenHistoryStore::LastFm));
+            if (settledCount > 0) {
+                emit backlogProcessed(settledCount, 0,
+                                      m_history.pendingCount(ListenHistoryStore::LastFm));
+            }
         } else if (m_inFlightScrobble == inFlight) {
             m_inFlightScrobble.reset();
         }
@@ -603,7 +616,9 @@ void LastFmScrobbler::settleCompletedScrobble()
 
     if (action == LastFmApi::FailureAction::DropSubmitted) {
         if (!outcome.submittedIds.isEmpty()
-            && (!m_history.ensureOpen() || !m_history.markSent(ListenHistoryStore::LastFm, outcome.submittedIds))) {
+            && (!m_history.ensureOpen()
+                || m_history.settleDelivered(ListenHistoryStore::LastFm, outcome.submittedIds)
+                    == DeliverySettlement::Failed)) {
             emit submissionFailed(QStringLiteral("Could not save scrobble delivery"));
             return;
         }
@@ -641,11 +656,15 @@ void LastFmScrobbler::handleScrobbleResponse(const LastFmApi::Response &response
 {
     if (response.parsed && response.ok) {
         if (m_history.ensureOpen()) {
-            if (!m_history.markSent(ListenHistoryStore::LastFm, submittedIds)) {
+            int settledCount = 0;
+            if (m_history.settleDelivered(ListenHistoryStore::LastFm, submittedIds, &settledCount)
+                == DeliverySettlement::Failed) {
                 emit submissionFailed(QStringLiteral("Could not save scrobble delivery"));
                 return;
             }
-            emit backlogProcessed(static_cast<int>(submittedIds.size()), 0, m_history.pendingCount(ListenHistoryStore::LastFm));
+            if (settledCount > 0) {
+                emit backlogProcessed(settledCount, 0, m_history.pendingCount(ListenHistoryStore::LastFm));
+            }
         }
         // Keep draining until the backlog is empty.
         uploadBacklog();
@@ -663,7 +682,7 @@ void LastFmScrobbler::handleScrobbleResponse(const LastFmApi::Response &response
         return;
     case LastFmApi::FailureAction::DropSubmitted:
         if (m_history.ensureOpen()) {
-            m_history.markSent(ListenHistoryStore::LastFm, submittedIds);
+            m_history.settleDelivered(ListenHistoryStore::LastFm, submittedIds);
         }
         emit submissionFailed(message);
         return;
