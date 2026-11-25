@@ -153,6 +153,13 @@ Report inspect(const StoreGeneration &generation, bool legacyStores)
     QString profileDataError;
     QString runtimeStateError;
     QString profileCacheError;
+    QString profileConfigError;
+    QString runtimeConfigError;
+    const QString profileConfigPath = AppPaths::configDir(generation.profile(), true, &profileConfigError);
+    QString runtimeConfigPath;
+    if (generation.legacyBridge() && generation.runtimeProfile().config != generation.profile().config) {
+        runtimeConfigPath = AppPaths::configDir(generation.runtimeProfile(), true, &runtimeConfigError);
+    }
     (void)AppPaths::dataDir(generation.runtimeProfile(), true, &runtimeDataError);
     if (generation.legacyBridge()) {
         (void)AppPaths::dataDir(generation.profile(), true, &profileDataError);
@@ -176,6 +183,12 @@ Report inspect(const StoreGeneration &generation, bool legacyStores)
         if (!legacyStores && (store.owner == Store::Playlists || store.owner == Store::History)) continue;
         const QString error = inspectStore(store, generation.profile().cache);
         if (!error.isEmpty()) report.issues.append({store.name, store.path, error, store.owner.has_value()});
+    }
+    if (!profileConfigError.isEmpty()) {
+        report.issues.append({QStringLiteral("config"), profileConfigPath, profileConfigError, false});
+    }
+    if (!runtimeConfigError.isEmpty()) {
+        report.issues.append({QStringLiteral("config"), runtimeConfigPath, runtimeConfigError, false});
     }
     return report;
 }

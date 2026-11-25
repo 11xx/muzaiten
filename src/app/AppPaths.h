@@ -47,6 +47,7 @@ QString requestedDataDir();
 QString dataDir(const Profile &profile, bool create, QString *error = nullptr);
 QString stateDir(const Profile &profile, bool create, QString *error = nullptr);
 QString cacheDir(const Profile &profile, bool create, QString *error = nullptr);
+QString configDir(const Profile &profile, bool create, QString *error = nullptr);
 
 QString stateDir();  // XDG_STATE_HOME - state.sqlite, pending-scrobble queues
 QString cacheDir();  // XDG_CACHE_HOME - artwork.sqlite, mpd-artwork/

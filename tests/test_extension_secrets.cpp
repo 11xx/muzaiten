@@ -39,6 +39,7 @@
 #include <QtConcurrentRun>
 #include <QScopeGuard>
 #include <QSignalSpy>
+#include <QTemporaryDir>
 #include <QTimer>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -1946,7 +1947,8 @@ private slots:
             QCOMPARE(modeOf(managedXdgState) & 07777, mode_t(0700));
 
             // Nested missing explicit overrides create every profile directory privately (0700)
-            // in either access order under umask 0002, so the passphrase vault opens cleanly.
+            // in either access order under umask 0002, including through a stable symlink alias,
+            // so the passphrase vault opens cleanly.
             const QString nestedStateRoot = base.filePath(u"nested-state-override"_s);
             const QString nestedDataInState = QDir(nestedStateRoot).filePath(u"data"_s);
             qApp->setProperty("muzaiten.stateDir", nestedStateRoot);
@@ -1969,33 +1971,122 @@ private slots:
             QCOMPARE(modeOf(nestedStateInData) & 07777, mode_t(0700));
             QCOMPARE(openProbe(nestedStateInData, true).result, SecretResult::Ok);
 
-            // Creating new private directories inside a pre-existing 02775 setgid parent
-            // preserves the parent's 02775 mode and strips inherited setgid from new leaves and roots.
-            const QString sgidParent = base.filePath(u"shared-sgid-parent"_s);
-            QCOMPARE(::mkdir(QFile::encodeName(sgidParent).constData(), 0775), 0);
-            QCOMPARE(::chmod(QFile::encodeName(sgidParent).constData(), 02775), 0);
-            QCOMPARE(modeOf(sgidParent) & 07777, mode_t(02775));
-            const QString sgidNestedState = QDir(sgidParent).filePath(u"state"_s);
-            qApp->setProperty("muzaiten.dataDir", sgidParent);
-            qApp->setProperty("muzaiten.stateDir", sgidNestedState);
-            const AppPaths::Profile sgidNested = AppPaths::resolveProfile();
-            QCOMPARE(AppPaths::stateDir(sgidNested, true), sgidNestedState);
-            QCOMPARE(AppPaths::dataDir(sgidNested, true), sgidParent);
-            QCOMPARE(modeOf(sgidParent) & 07777, mode_t(02775));
-            QCOMPARE(modeOf(sgidNestedState) & 07777, mode_t(0700));
-            QCOMPARE(openProbe(sgidNestedState, true).result, SecretResult::Ok);
-
+            const QString aliasRealBase = base.filePath(u"alias-nested-real"_s);
+            const QString aliasLinkBase = base.filePath(u"alias-nested-link"_s);
+            QCOMPARE(::mkdir(QFile::encodeName(aliasRealBase).constData(), 0700), 0);
+            QCOMPARE(::symlink(QFile::encodeName(aliasRealBase).constData(),
+                               QFile::encodeName(aliasLinkBase).constData()), 0);
+            // Spelling 1: data through canonical base, state through symlink alias.
+            const QString aliasState1 = QDir(aliasLinkBase).filePath(u"state-via-alias"_s);
+            const QString realState1 = QDir(aliasRealBase).filePath(u"state-via-alias"_s);
+            const QString realData1 = QDir(realState1).filePath(u"data"_s);
+            qApp->setProperty("muzaiten.stateDir", aliasState1);
+            qApp->setProperty("muzaiten.dataDir", realData1);
+            const AppPaths::Profile aliasedNested1 = AppPaths::resolveProfile();
+            QCOMPARE(AppPaths::dataDir(aliasedNested1, true), realData1);
+            QCOMPARE(AppPaths::stateDir(aliasedNested1, true), aliasState1);
+            QCOMPARE(modeOf(realState1) & 0077, mode_t(0));
+            QCOMPARE(modeOf(realState1) & 0700, mode_t(0700));
+            QCOMPARE(modeOf(realData1) & 0077, mode_t(0));
+            QCOMPARE(modeOf(realData1) & 0700, mode_t(0700));
+            QCOMPARE(openProbe(realState1, true).result, SecretResult::Ok);
+            QCOMPARE(openProbe(realState1, false).result, SecretResult::Ok);
+            // Spelling 2: data through symlink alias, state through canonical base.
+            const QString realState2 = QDir(aliasRealBase).filePath(u"state-via-real"_s);
+            const QString aliasData2 = QDir(aliasLinkBase).filePath(u"state-via-real/data"_s);
+            const QString realData2 = QDir(realState2).filePath(u"data"_s);
+            qApp->setProperty("muzaiten.stateDir", realState2);
+            qApp->setProperty("muzaiten.dataDir", aliasData2);
+            const AppPaths::Profile aliasedNested2 = AppPaths::resolveProfile();
+            QCOMPARE(AppPaths::dataDir(aliasedNested2, true), aliasData2);
+            QCOMPARE(AppPaths::stateDir(aliasedNested2, true), realState2);
+            QCOMPARE(modeOf(realState2) & 0077, mode_t(0));
+            QCOMPARE(modeOf(realState2) & 0700, mode_t(0700));
+            QCOMPARE(modeOf(realData2) & 0077, mode_t(0));
+            QCOMPARE(modeOf(realData2) & 0700, mode_t(0700));
+            QCOMPARE(openProbe(realState2, true).result, SecretResult::Ok);
+            QCOMPARE(openProbe(realState2, false).result, SecretResult::Ok);
             qApp->setProperty("muzaiten.dataDir", QVariant());
             qApp->setProperty("muzaiten.stateDir", QVariant());
-            const QString sgidCombinedRoot = QDir(sgidParent).filePath(u"combined-root"_s);
-            qApp->setProperty("muzaiten.stateRoot", sgidCombinedRoot);
-            const AppPaths::Profile sgidCombined = AppPaths::resolveProfile();
-            QCOMPARE(AppPaths::stateDir(sgidCombined, true), QDir(sgidCombinedRoot).filePath(u"state"_s));
-            QCOMPARE(modeOf(sgidParent) & 07777, mode_t(02775));
-            QCOMPARE(modeOf(sgidCombinedRoot) & 07777, mode_t(0700));
-            QCOMPARE(modeOf(QDir(sgidCombinedRoot).filePath(u"state"_s)) & 07777, mode_t(0700));
-            QCOMPARE(openProbe(QDir(sgidCombinedRoot).filePath(u"state"_s), true).result, SecretResult::Ok);
-            qApp->setProperty("muzaiten.stateRoot", QVariant());
+
+            // An explicit override for one category sharing a pre-existing 02775 default directory
+            // for another category suppresses automatic repair on that directory (direct or via symlink).
+            const QString sharedXdgRoot = base.filePath(u"shared-explicit-category"_s);
+            const QString sharedXdgState = QDir(sharedXdgRoot).filePath(u"state"_s);
+            const QString sharedDefaultState = QDir(sharedXdgState).filePath(u"muzaiten"_s);
+            QVERIFY(QDir().mkpath(sharedXdgState));
+            QCOMPARE(::mkdir(QFile::encodeName(sharedDefaultState).constData(), 0775), 0);
+            QCOMPARE(::chmod(QFile::encodeName(sharedDefaultState).constData(), 02775), 0);
+            QCOMPARE(modeOf(sharedDefaultState) & 07777, mode_t(02775));
+            qputenv("XDG_STATE_HOME", QFile::encodeName(sharedXdgState));
+            qputenv("XDG_DATA_HOME", QFile::encodeName(QDir(sharedXdgRoot).filePath(u"data"_s)));
+            qputenv("XDG_CACHE_HOME", QFile::encodeName(QDir(sharedXdgRoot).filePath(u"cache"_s)));
+            qputenv("XDG_CONFIG_HOME", QFile::encodeName(QDir(sharedXdgRoot).filePath(u"config"_s)));
+
+            qApp->setProperty("muzaiten.cacheDir", sharedDefaultState);
+            const AppPaths::Profile directShared = AppPaths::resolveProfile();
+            QVERIFY(directShared.cacheExplicit);
+            QVERIFY(!directShared.stateExplicit);
+            QCOMPARE(AppPaths::stateDir(directShared, true), sharedDefaultState);
+            QCOMPARE(AppPaths::cacheDir(directShared, true), sharedDefaultState);
+            QCOMPARE(modeOf(sharedDefaultState) & 07777, mode_t(02775));
+
+            const QString sharedCacheAlias = QDir(sharedXdgRoot).filePath(u"cache-alias"_s);
+            QCOMPARE(::symlink(QFile::encodeName(sharedDefaultState).constData(),
+                               QFile::encodeName(sharedCacheAlias).constData()), 0);
+            qApp->setProperty("muzaiten.cacheDir", sharedCacheAlias);
+            const AppPaths::Profile aliasShared = AppPaths::resolveProfile();
+            QVERIFY(aliasShared.cacheExplicit);
+            QVERIFY(!aliasShared.stateExplicit);
+            QCOMPARE(AppPaths::stateDir(aliasShared, true), sharedDefaultState);
+            QCOMPARE(modeOf(sharedDefaultState) & 07777, mode_t(02775));
+            qApp->setProperty("muzaiten.cacheDir", QVariant());
+
+            // Creating new private directories inside a pre-existing 02775 setgid parent
+            // preserves the parent's 02775 mode and creates owner-only leaves and roots
+            // with zero group/other permissions on both tmpfs and Btrfs, opening the vault cleanly.
+            const auto verifySetgidParent = [&](const QDir &probeBase) {
+                const QString sgidParent = probeBase.filePath(u"shared-sgid-parent"_s);
+                QCOMPARE(::mkdir(QFile::encodeName(sgidParent).constData(), 0775), 0);
+                QCOMPARE(::chmod(QFile::encodeName(sgidParent).constData(), 02775), 0);
+                QCOMPARE(modeOf(sgidParent) & 07777, mode_t(02775));
+                const QString sgidNestedState = QDir(sgidParent).filePath(u"state"_s);
+                qApp->setProperty("muzaiten.dataDir", sgidParent);
+                qApp->setProperty("muzaiten.stateDir", sgidNestedState);
+                const AppPaths::Profile sgidNested = AppPaths::resolveProfile();
+                QCOMPARE(AppPaths::stateDir(sgidNested, true), sgidNestedState);
+                QCOMPARE(AppPaths::dataDir(sgidNested, true), sgidParent);
+                QCOMPARE(modeOf(sgidParent) & 07777, mode_t(02775));
+                QVERIFY(S_ISDIR(modeOf(sgidNestedState)));
+                QCOMPARE(modeOf(sgidNestedState) & 0077, mode_t(0));
+                QCOMPARE(modeOf(sgidNestedState) & 0700, mode_t(0700));
+                QCOMPARE(openProbe(sgidNestedState, true).result, SecretResult::Ok);
+                QCOMPARE(openProbe(sgidNestedState, false).result, SecretResult::Ok);
+
+                qApp->setProperty("muzaiten.dataDir", QVariant());
+                qApp->setProperty("muzaiten.stateDir", QVariant());
+                const QString sgidCombinedRoot = QDir(sgidParent).filePath(u"combined-root"_s);
+                const QString sgidCombinedState = QDir(sgidCombinedRoot).filePath(u"state"_s);
+                qApp->setProperty("muzaiten.stateRoot", sgidCombinedRoot);
+                const AppPaths::Profile sgidCombined = AppPaths::resolveProfile();
+                QCOMPARE(AppPaths::stateDir(sgidCombined, true), sgidCombinedState);
+                QCOMPARE(modeOf(sgidParent) & 07777, mode_t(02775));
+                QVERIFY(S_ISDIR(modeOf(sgidCombinedRoot)));
+                QCOMPARE(modeOf(sgidCombinedRoot) & 0077, mode_t(0));
+                QCOMPARE(modeOf(sgidCombinedRoot) & 0700, mode_t(0700));
+                QVERIFY(S_ISDIR(modeOf(sgidCombinedState)));
+                QCOMPARE(modeOf(sgidCombinedState) & 0077, mode_t(0));
+                QCOMPARE(modeOf(sgidCombinedState) & 0700, mode_t(0700));
+                QCOMPARE(openProbe(sgidCombinedState, true).result, SecretResult::Ok);
+                QCOMPARE(openProbe(sgidCombinedState, false).result, SecretResult::Ok);
+                qApp->setProperty("muzaiten.stateRoot", QVariant());
+            };
+            verifySetgidParent(base);
+            QTemporaryDir buildFsProbe(QDir(QCoreApplication::applicationDirPath())
+                                           .filePath(u"sgid-fs-probe-XXXXXX"_s));
+            if (buildFsProbe.isValid()) {
+                verifySetgidParent(QDir(buildFsProbe.path()));
+            }
         }
 
         // Negative control: a managed leaf symlink is not followed and its broad target stays refused.
