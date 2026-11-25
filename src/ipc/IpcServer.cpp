@@ -85,6 +85,10 @@ bool IpcServer::listen(QString path, QString lockPath)
 {
     if (lockPath.isEmpty()) lockPath = path + QStringLiteral(".lock");
     auto lock = std::make_unique<QLockFile>(lockPath);
+    // Keep QLockFile's default stale lock time so dead-PID locks on this host
+    // recover immediately, live owners are refused, and aged incomplete
+    // lockfiles (for example a 0-byte file left by a crash before PID write)
+    // still recover.
     if (!lock->tryLock(0)) {
         m_lastError = QStringLiteral("another muzaiten instance already owns %1").arg(lockPath);
         return false;

@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import sqlite3
 import stat
@@ -741,6 +742,119 @@ class StartupStorageTest(unittest.TestCase):
             self.assertEqual({i["path"] for i in distinct_report["issues"]}, {str(home_config), str(runtime_config)})
             self.assertEqual(stat.S_IMODE(phys_home.stat().st_mode), 0o755)
             self.assertEqual(stat.S_IMODE(phys_runtime.stat().st_mode), 0o755)
+
+    def test_sigterm_graceful_shutdown_removes_lock_and_allows_immediate_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = self._clean_env(root)
+            env["MUZAITEN_STATE_ROOT"] = str(root)
+            state_dir = root / "state"
+            socket_path = self._ipc_socket_path(state_dir, env)
+            lock_path = state_dir / "muzaiten.lock"
+
+            for attempt in range(2):
+                with self.subTest(attempt=attempt):
+                    with subprocess.Popen(
+                        [str(APP), "--state-root", str(root)],
+                        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                    ) as app:
+                        try:
+                            self._wait_for_ipc_socket(app, socket_path)
+                            self.assertTrue(lock_path.exists())
+                            app.send_signal(signal.SIGTERM)
+                            _, stderr = app.communicate(timeout=10)
+                            self.assertEqual(app.returncode, 0, stderr)
+                        finally:
+                            if app.poll() is None:
+                                app.kill()
+                                app.communicate()
+                    self.assertFalse(lock_path.exists())
+
+    def test_selected_core_preflight_rejects_damaged_tracks_schema(self):
+        self.assertTrue(CTL.is_file(), f"Missing muzaitenctl next to {APP}")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            root, generation, _, selected_env = self._prepare_confirmed_isolated_bridge(tmp_path)
+            bridge_library = root / "data/generations" / generation / "bridge-runtime/data/library.sqlite"
+            self.assertTrue(bridge_library.is_file(), f"Missing bridge runtime library at {bridge_library}")
+
+            # Build an unbridged named Core/History pair alongside its runtime library.sqlite.
+            unbridged = tmp_path / "unbridged"
+            unbridged_gen = unbridged / "data/generations" / generation
+            unbridged_gen.mkdir(parents=True, mode=0o700)
+            source_gen = root / "data/generations" / generation
+            for name in ("core.sqlite", "history.sqlite", "core.sqlite.accepted", "history.sqlite.accepted"):
+                src = source_gen / name
+                if src.is_file():
+                    shutil.copy2(src, unbridged_gen / name)
+            unbridged_library = unbridged / "data/library.sqlite"
+            shutil.copy2(bridge_library, unbridged_library)
+            unbridged_xdg = tmp_path / "unbridged-xdg"
+            unbridged_xdg.mkdir(mode=0o700)
+            unbridged_env = self._clean_env(unbridged_xdg)
+            unbridged_env["MUZAITEN_STATE_ROOT"] = str(unbridged)
+            unbridged_env["MUZAITEN_STORE_GENERATION"] = generation
+
+            cases = [
+                ("confirmed-bridge", root, bridge_library, selected_env),
+                ("unbridged-pair", unbridged, unbridged_library, unbridged_env),
+            ]
+            for label, state_root, library_path, env in cases:
+                with self.subTest(case=label):
+                    healthy = subprocess.run(
+                        [str(APP), "--check-storage", "--state-root", str(state_root)],
+                        env=env, capture_output=True, text=True, timeout=20,
+                    )
+                    self.assertEqual(healthy.returncode, 0, healthy.stderr)
+                    healthy_report = json.loads(healthy.stdout.strip().splitlines()[-1])
+                    self.assertEqual(healthy_report["code"], "ready", healthy_report)
+                    self.assertEqual(healthy_report["issues"], [])
+
+                    db = sqlite3.connect(library_path)
+                    try:
+                        with db:
+                            triggers = db.execute(
+                                "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='tracks'"
+                            ).fetchall()
+                            for (trigger_name,) in triggers:
+                                db.execute(f'DROP TRIGGER "{trigger_name}"')
+                            db.execute("ALTER TABLE tracks DROP COLUMN bit_depth")
+                    finally:
+                        db.close()
+                    missing_col = subprocess.run(
+                        [str(APP), "--check-storage", "--state-root", str(state_root)],
+                        env=env, capture_output=True, text=True, timeout=20,
+                    )
+                    self.assertEqual(missing_col.returncode, 2, missing_col.stdout + missing_col.stderr)
+                    col_report = json.loads(missing_col.stdout.strip().splitlines()[-1])
+                    self.assertFalse(col_report["ok"])
+                    self.assertEqual(col_report["code"], "storage_unavailable", col_report)
+                    self.assertTrue(
+                        any(i["store"] == "library" and i["required"] for i in col_report["issues"]),
+                        col_report,
+                    )
+
+                    db = sqlite3.connect(library_path)
+                    try:
+                        with db:
+                            db.execute("DROP TABLE tracks")
+                    finally:
+                        db.close()
+                    missing_table = subprocess.run(
+                        [str(APP), "--check-storage", "--state-root", str(state_root)],
+                        env=env, capture_output=True, text=True, timeout=20,
+                    )
+                    self.assertEqual(missing_table.returncode, 2, missing_table.stdout + missing_table.stderr)
+                    table_report = json.loads(missing_table.stdout.strip().splitlines()[-1])
+                    self.assertFalse(table_report["ok"])
+                    self.assertEqual(table_report["code"], "storage_unavailable", table_report)
+                    self.assertTrue(
+                        any(
+                            i["store"] == "library" and i["required"] and "tracks" in i["error"]
+                            for i in table_report["issues"]
+                        ),
+                        table_report,
+                    )
 
 
 if __name__ == "__main__":

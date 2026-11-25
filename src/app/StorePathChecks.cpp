@@ -19,17 +19,32 @@ fs::path absolute(const QString &path)
 }
 
 // Canonicalize every existing prefix. A missing suffix can be checked against
-// the nearest existing ancestor, but even a dangling link must resolve.
+// the nearest existing ancestor, but even a dangling link must resolve, and
+// parent traversal after a missing component is refused so lexical folding
+// cannot bypass uncanonicalized symlinks.
 fs::path resolvedPath(const QString &path)
 {
     const auto input = absolute(path);
     auto resolved = input.root_path();
+    bool missing = false;
     for (const auto &part : input.relative_path()) {
+        if (missing) {
+            if (part == "..") {
+                throw Refusal(path, QStringLiteral("Cannot verify an isolated store path"));
+            }
+            resolved /= part;
+            continue;
+        }
         resolved /= part;
         std::error_code error;
         const auto status = fs::symlink_status(resolved, error);
-        if (error == std::errc::no_such_file_or_directory) continue;
-        if (!error && fs::is_symlink(status)) resolved = fs::canonical(resolved, error);
+        if (error == std::errc::no_such_file_or_directory) {
+            missing = true;
+            continue;
+        }
+        if (!error && (fs::is_symlink(status) || part == "..")) {
+            resolved = fs::canonical(resolved, error);
+        }
         if (error) {
             throw Refusal(path, QStringLiteral("Cannot verify an isolated store path"));
         }

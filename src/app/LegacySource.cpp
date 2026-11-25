@@ -9,6 +9,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QLockFile>
+#include <QSet>
 #include <QStorageInfo>
 #include <QUrl>
 #include <QtEndian>
@@ -466,6 +467,25 @@ public:
         next(prepare("SELECT " + columns + " FROM main." + name + " LIMIT 0"));
     }
 
+    void tableSchema(const QByteArray &name, const QByteArray &columns) const
+    {
+        if (!object("table", name)) fail(QStringLiteral("Unrecognized database schema. Expected table %1.").arg(QString::fromLatin1(name)));
+        QSet<QByteArray> actual;
+        const auto query = prepare("PRAGMA main.table_info(" + name + ")");
+        while (next(query)) {
+            const auto *column = reinterpret_cast<const char *>(sqlite3_column_text(query.get(), 1));
+            if (column != nullptr) {
+                actual.insert(QByteArray(column, sqlite3_column_bytes(query.get(), 1)).toLower());
+            }
+        }
+        for (const auto &raw : columns.split(',')) {
+            const auto column = raw.trimmed().toLower();
+            if (!column.isEmpty() && !actual.contains(column)) {
+                fail(QStringLiteral("Unrecognized database schema or unreadable SQLite contents"));
+            }
+        }
+    }
+
     qint64 count(const QByteArray &sql) const
     {
         const auto query = prepare(sql);
@@ -481,7 +501,7 @@ public:
             fail(QStringLiteral("The SQLite copy did not pass its quick integrity check"));
     }
 
-    int version(bool allowEmpty) const;
+    int version(bool allowEmpty, bool legacyStores = true) const;
     QJsonObject counts(int version) const;
 
     [[noreturn]] void fail(const QString &reason) const { refuse(m_store, m_source, reason); }
@@ -493,7 +513,7 @@ private:
     std::unique_ptr<sqlite3, decltype(&sqlite3_close_v2)> m_db{nullptr, sqlite3_close_v2};
 };
 
-int ReadStore::version(bool allowEmpty) const
+int ReadStore::version(bool allowEmpty, bool legacyStores) const
 {
     if (allowEmpty && !next(prepare("SELECT 1 FROM sqlite_master LIMIT 1"))) return 0;
     const bool migrations = m_store == Store::Library || m_store == Store::Playlists;
@@ -525,13 +545,21 @@ int ReadStore::version(bool allowEmpty) const
     if (!supported) fail(QStringLiteral("Unsupported schema version %1").arg(value));
 
     switch (m_store) {
-    case Store::Library:
+    case Store::Library: {
         table("schema_migrations", "version, applied_at");
-        table("tracks", "id, path, title, artist_name, album_title, filename, duration_ms, codec, "
-                        "file_size, file_mtime, scanned_at, scan_error, rating_0_100, rating_source, "
-                        "missing, missing_since, musicbrainz_recording_id, metadata_scanned, album_id, "
-                        "album_artist_name, date, original_date, musicbrainz_release_id, musicbrainz_track_id, "
-                        "track_number, disc_number, sample_rate_hz, bitrate_kbps, channels, bit_depth");
+        static constexpr auto trackColumns =
+            "id, path, title, artist_name, album_title, filename, duration_ms, codec, "
+            "file_size, file_mtime, scanned_at, scan_error, rating_0_100, rating_source, "
+            "missing, missing_since, musicbrainz_recording_id, metadata_scanned, album_id, "
+            "album_artist_name, date, original_date, musicbrainz_release_id, musicbrainz_track_id, "
+            "track_number, disc_number, sample_rate_hz, bitrate_kbps, channels, bit_depth";
+        if (legacyStores) {
+            table("tracks", trackColumns);
+        } else {
+            // Selected-generation preflight validates the runtime tracks table
+            // using SQLite schema metadata without issuing a SELECT on tracks.
+            tableSchema("tracks", trackColumns);
+        }
         table("albums", "id, musicbrainz_release_group_id");
         table("track_genres", "track_id, genre, genre_folded");
         table("genre_aliases", "alias_folded, canonical_folded");
@@ -558,6 +586,7 @@ int ReadStore::version(bool allowEmpty) const
             fail(QStringLiteral("Library schema 19 has schema 20 MPD objects"));
         }
         break;
+    }
     case Store::Playlists: {
         table("schema_migrations", "version, applied_at");
         table("playlists", "id, name, comment, created_at, updated_at");
@@ -703,15 +732,15 @@ QJsonObject ReadStore::counts(int version) const
 
 } // namespace
 
-void inspectForStartup(Store store, const QString &path, const QString &scratchParent)
+void inspectForStartup(Store store, const QString &path, const QString &scratchParent, bool legacyStores)
 {
     LockedStore source(store, path);
     if (source.walPresent && source.wal->size()) {
         Scratch scratch(scratchParent, QStringLiteral("legacy-startup"), source.bytes());
         source.copy(scratch.path(store), {});
-        ReadStore(store, path, scratch.path(store), false).version(true);
+        ReadStore(store, path, scratch.path(store), false).version(true, legacyStores);
     } else {
-        ReadStore(store, path, path, true).version(true);
+        ReadStore(store, path, path, true).version(true, legacyStores);
     }
     source.checkUnchanged();
 }

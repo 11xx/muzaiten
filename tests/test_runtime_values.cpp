@@ -1,6 +1,7 @@
 #include "core/MediaRef.h"
 #include "player/PlaybackSessionTracker.h"
 
+#include <QJsonObject>
 #include <QSignalSpy>
 #include <QtTest>
 
@@ -68,7 +69,7 @@ void RuntimeValuesTest::realPlaybackAccumulatesRenderedProgress()
     QSignalSpy events(&tracker, &PlaybackSessionTracker::eventReady);
     Track track;
     track.path = QStringLiteral("playing.flac");
-    tracker.stage(track, {}, true);
+    tracker.stage(track, QJsonObject{}, true);
     tracker.stateChanged(PlaybackBackend::State::Playing);
     tracker.sample(0);
     QTest::qWait(200);
@@ -87,7 +88,7 @@ void RuntimeValuesTest::gaplessPairsNaturalEndWithNextSession()
     QSignalSpy events(&tracker, &PlaybackSessionTracker::eventReady);
     Track first;
     first.path = QStringLiteral("first.flac");
-    tracker.stage(first, {}, false);
+    tracker.stage(first, QJsonObject{}, false);
     tracker.stateChanged(PlaybackBackend::State::Playing);
     tracker.sample(0);
     tracker.sample(10);
@@ -95,7 +96,7 @@ void RuntimeValuesTest::gaplessPairsNaturalEndWithNextSession()
     const auto outgoing = qvariant_cast<PlaybackSessionEvent>(events.first().at(0));
     Track second;
     second.path = QStringLiteral("second.flac");
-    tracker.gapless(second, {});
+    tracker.gapless(second, QJsonObject{});
     QCOMPARE(events.count(), 3);
     const auto ended = qvariant_cast<PlaybackSessionEvent>(events.at(1).at(0));
     const auto started = qvariant_cast<PlaybackSessionEvent>(events.at(2).at(0));
@@ -113,7 +114,7 @@ void RuntimeValuesTest::pausedPrerollIsNotAStartedPlay()
     QSignalSpy events(&tracker, &PlaybackSessionTracker::eventReady);
     Track track;
     track.path = QStringLiteral("paused.flac");
-    tracker.stage(track, {}, false);
+    tracker.stage(track, QJsonObject{}, false);
     tracker.stateChanged(PlaybackBackend::State::Paused);
     tracker.sample(0);
     tracker.end(PlaybackSessionEvent::EndReason::Stopped);

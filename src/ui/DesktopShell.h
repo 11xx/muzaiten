@@ -54,6 +54,7 @@ private:
     quint64 m_showGeneration = 0;
     bool m_showWhenReady = true;
     bool m_creatingWindow = false;
+    bool m_quitAfterCreate = false;
     bool m_recoveryOffered = false;
     bool m_legacyAdoptionEnabled = false;
     bool m_quitting = false;

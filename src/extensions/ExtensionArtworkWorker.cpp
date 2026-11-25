@@ -14,10 +14,12 @@
 #include <fcntl.h>
 #include <jpeglib.h>
 #include <linux/openat2.h>
+#include <mutex>
 #include <png.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <utility>
 #include <zlib.h>
 
 using namespace Qt::StringLiterals;
@@ -37,6 +39,18 @@ std::optional<CacheKey> cacheKey(const ExtensionCatalogue::Session &session,
 }
 
 namespace {
+
+std::mutex g_decodeHookMutex;
+DecodeHook g_decodeHook;
+std::atomic_bool g_hasDecodeHook{false};
+
+DecodeHook currentDecodeHook()
+{
+    if (!g_hasDecodeHook.load(std::memory_order_acquire)) return {};
+    std::scoped_lock lock(g_decodeHookMutex);
+    return g_decodeHook;
+}
+
 QByteArray squareRendition(const Image &image, Size size, const Permit &permit)
 {
     const int side = static_cast<int>(size);
@@ -170,6 +184,7 @@ bool pngRows(png_structp png, png_infop info, Image &image, const ExtensionCatal
         return false;
     auto *pixels = reinterpret_cast<png_bytep>(image.rgba.data());
     if (passes > 1) std::memset(pixels, 0, static_cast<size_t>(image.rgba.size()));
+    if (const auto hook = currentDecodeHook()) hook(permit);
     for (int pass = 0; pass < passes; ++pass) {
         for (int row = 0; row < image.height; ++row) {
             if (!permit.active()) return false;
@@ -264,6 +279,7 @@ bool jpegRows(jpeg_decompress_struct &jpeg, JpegError &handler, Image &image,
     if (!jpeg_start_decompress(&jpeg) || jpeg.output_width != jpeg.image_width
         || jpeg.output_height != jpeg.image_height || jpeg.output_components != 4) return false;
     auto *pixels = reinterpret_cast<JSAMPLE *>(image.rgba.data());
+    if (const auto hook = currentDecodeHook()) hook(permit);
     while (jpeg.output_scanline < jpeg.output_height) {
         if (!permit.active()) return false;
         auto *row = pixels + qsizetype(jpeg.output_scanline) * image.width * 4;
@@ -383,5 +399,13 @@ CheckedImage verify(const Root &root, const StagedFile &file, const ExtensionCat
         image.rendition = std::move(scaled);
     }
     return {std::move(image), {}};
+}
+
+DecodeHook setDecodeHookForTesting(DecodeHook hook)
+{
+    std::scoped_lock lock(g_decodeHookMutex);
+    auto previous = std::exchange(g_decodeHook, std::move(hook));
+    g_hasDecodeHook.store(static_cast<bool>(g_decodeHook), std::memory_order_release);
+    return previous;
 }
 }

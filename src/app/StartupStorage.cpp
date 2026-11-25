@@ -63,7 +63,7 @@ struct StorageProbe {
     QString directoryError;
 };
 
-QString inspectStore(const StorageProbe &store, const QString &scratchParent)
+QString inspectStore(const StorageProbe &store, const QString &scratchParent, bool legacyStores)
 {
     if (!store.directoryError.isEmpty()) {
         return store.directoryError;
@@ -91,7 +91,7 @@ QString inspectStore(const StorageProbe &store, const QString &scratchParent)
     }
     if (store.owner) {
         try {
-            LegacySource::inspectForStartup(*store.owner, store.path, scratchParent);
+            LegacySource::inspectForStartup(*store.owner, store.path, scratchParent, legacyStores);
         } catch (const Failure &failure) {
             return failure.report.issues.first().error;
         }
@@ -212,7 +212,7 @@ Report inspect(const StoreGeneration &generation, bool legacyStores)
     Report report;
     for (const auto &store : stores) {
         if (!legacyStores && (store.owner == Store::Playlists || store.owner == Store::History)) continue;
-        const QString error = inspectStore(store, generation.profile().cache);
+        const QString error = inspectStore(store, generation.profile().cache, legacyStores);
         if (!error.isEmpty()) report.issues.append({store.name, store.path, error, store.owner.has_value()});
     }
     const auto profileConfigStat = statDirectory(profileConfigPath);

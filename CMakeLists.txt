@@ -175,6 +175,7 @@ set(MUZAITEN_SOURCES
     src/app/LegacyConversion.cpp
     src/app/DemoScreens.cpp
     src/app/MuzaitenApplication.cpp
+    src/app/ShutdownSignalGuard.cpp
     src/core/GenreTags.cpp
     src/core/HumanQuantity.cpp
     src/core/MetadataBlob.cpp
@@ -362,6 +363,7 @@ set(MUZAITEN_HEADERS
     src/app/AppPaths.h
     src/app/DemoScreens.h
     src/app/MuzaitenApplication.h
+    src/app/ShutdownSignalGuard.h
     src/core/Album.h
     src/core/Artist.h
     src/core/GenreTags.h
@@ -520,6 +522,7 @@ set(MUZAITEN_HEADERS
 )
 
 set(MUZAITEN_CORE_SOURCES
+    src/app/ShutdownSignalGuard.cpp
     src/app/StoreGeneration.cpp
     src/core/AsyncResult.h
     src/core/MediaRef.cpp

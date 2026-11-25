@@ -1,5 +1,6 @@
 #include "app/MuzaitenApplication.h"
 
+#include "app/ShutdownSignalGuard.h"
 #include "core/Version.h"
 #include "ui/DesktopShell.h"
 #include "runtime/CoreClient.h"
@@ -22,6 +23,7 @@
 #include <QJsonObject>
 #include <QLocalSocket>
 #include <QLoggingCategory>
+#include <QPointer>
 #include <QRegularExpression>
 #include <QStandardPaths>
 #include <QTimer>
@@ -172,9 +174,22 @@ int MuzaitenApplication::run() try
     int result = 0;
     bool restarting = false;
     bool adopting = false;
+    bool shutdownRequested = false;
+    QPointer<DesktopShell> activeShell;
+    ShutdownSignalGuard shutdownSignals(this, [this, &activeShell, &restarting, &adopting, &shutdownRequested] {
+        shutdownRequested = true;
+        restarting = false;
+        adopting = false;
+        if (activeShell) {
+            activeShell->quit();
+        } else {
+            quit();
+        }
+    });
     std::function<void()> start;
-    start = [this, &start, &result, &restarting, &generation, &adopting, demoScreensDir] {
+    start = [this, &start, &result, &restarting, &generation, &adopting, &shutdownRequested, &activeShell, demoScreensDir] {
         auto *shell = new DesktopShell(this);
+        activeShell = shell;
         if (demoScreensDir.isEmpty()) {
             try {
                 generation.checkAdoptionProfile();
@@ -184,11 +199,14 @@ int MuzaitenApplication::run() try
             }
         }
         connect(shell, &DesktopShell::legacyAdoptionRequested, this, [&adopting] { adopting = true; });
-        connect(shell, &DesktopShell::stopped, this, [this, shell, &start, &result, &restarting, &adopting, &generation](bool clean) {
+        connect(shell, &DesktopShell::stopped, this, [this, shell, &start, &result, &restarting, &adopting, &shutdownRequested, &activeShell, &generation](bool clean) {
+            if (activeShell == shell) {
+                activeShell.clear();
+            }
             shell->deleteLater();
-            if (restarting) { restarting = false; start(); }
+            if (restarting && !shutdownRequested) { restarting = false; start(); }
             else {
-                if (adopting && clean) {
+                if (adopting && clean && !shutdownRequested) {
                     const auto &profile = generation.profile();
                     if (!QProcess::startDetached(applicationFilePath(), {QStringLiteral("--legacy-adoption"),
                             QStringLiteral("--state-root"), profile.root, QStringLiteral("--data-dir"), profile.data,
