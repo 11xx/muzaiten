@@ -7,26 +7,44 @@
 #include <cerrno>
 #include <cstdint>
 #include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
+#include <signal.h>
 #include <unistd.h>
 #include <utility>
 
 namespace {
 
-constexpr std::uint64_t kSignalReceivedBit = std::uint64_t{1};
+constexpr std::uint64_t kSignalReceivedBit = std::uint64_t{1} << 0;
+constexpr std::uint64_t kTeardownBit = std::uint64_t{1} << 1;
+constexpr unsigned kTerminatingShift = 2;
+constexpr unsigned kTerminatingBits = 14;
+constexpr std::uint64_t kMaxTerminatingCount = (std::uint64_t{1} << kTerminatingBits) - 1;
+constexpr std::uint64_t kTerminatingUnit = std::uint64_t{1} << kTerminatingShift;
+constexpr std::uint64_t kTerminatingMask = kMaxTerminatingCount << kTerminatingShift;
+constexpr unsigned kGenerationShift = kTerminatingShift + kTerminatingBits;
+constexpr unsigned kGenerationBits = 64 - kGenerationShift;
+constexpr std::uint64_t kGenerationMask = (std::uint64_t{1} << kGenerationBits) - 1;
+
+static_assert(kGenerationShift == 16);
+static_assert(kGenerationBits == 48);
+static_assert((kSignalReceivedBit & kTeardownBit) == 0);
+static_assert(((kSignalReceivedBit | kTeardownBit) & kTerminatingMask) == 0);
+static_assert(((kSignalReceivedBit | kTeardownBit | kTerminatingMask) & (kGenerationMask << kGenerationShift)) == 0);
 
 constexpr std::uint64_t encodeActiveState(std::uint64_t generation) noexcept
 {
-    return generation << 1;
-}
-
-constexpr std::uint64_t encodeReceivedState(std::uint64_t generation) noexcept
-{
-    return (generation << 1) | kSignalReceivedBit;
+    return generation << kGenerationShift;
 }
 
 constexpr std::uint64_t decodeGeneration(std::uint64_t state) noexcept
 {
-    return state >> 1;
+    return state >> kGenerationShift;
+}
+
+constexpr std::uint64_t decodeTerminatingCount(std::uint64_t state) noexcept
+{
+    return (state & kTerminatingMask) >> kTerminatingShift;
 }
 
 struct ProcessSignalChannel {
@@ -67,43 +85,78 @@ void drainChannel(int fd) noexcept
 }
 
 std::atomic<int> g_shutdownSignalWriteFd{-1};
-// Encodes (generation << 1) | receivedBit; 0 indicates no active guard.
+// Bit 0: signal received; bit 1: teardown started; bits 2..15: active
+// forced-termination handlers; bits 16..63: nonzero guard generation.
+// Zero indicates no active guard.
 std::atomic<std::uint64_t> g_shutdownSignalState{0};
 std::atomic<std::uint64_t> g_nextShutdownGeneration{0};
 std::atomic<ShutdownSignalGuard::WriteFn> g_shutdownSignalWriteFn{&::write};
 std::atomic<ShutdownSignalGuard::BeforeClaimFn> g_shutdownSignalBeforeClaimFn{nullptr};
+std::atomic<ShutdownSignalGuard::BeforeTerminateFn> g_shutdownSignalBeforeTerminateFn{nullptr};
+std::atomic<ShutdownSignalGuard::RaiseFn> g_shutdownSignalRaiseFn{&::raise};
 static_assert(std::atomic<int>::is_always_lock_free);
 static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
 static_assert(std::atomic<ShutdownSignalGuard::WriteFn>::is_always_lock_free);
 static_assert(std::atomic<ShutdownSignalGuard::BeforeClaimFn>::is_always_lock_free);
+static_assert(std::atomic<ShutdownSignalGuard::BeforeTerminateFn>::is_always_lock_free);
+static_assert(std::atomic<ShutdownSignalGuard::RaiseFn>::is_always_lock_free);
+
+std::uint64_t nextGeneration() noexcept
+{
+    for (;;) {
+        const std::uint64_t generation =
+            (g_nextShutdownGeneration.fetch_add(1, std::memory_order_relaxed) + 1) & kGenerationMask;
+        if (generation != 0) {
+            return generation;
+        }
+    }
+}
 
 void handleShutdownSignal(int sig)
 {
     const int savedErrno = errno;
     std::uint64_t state = g_shutdownSignalState.load(std::memory_order_acquire);
     const std::uint64_t initialGeneration = decodeGeneration(state);
-    if (initialGeneration == 0) {
+    if (initialGeneration == 0 || (state & kTeardownBit) != 0) {
         errno = savedErrno;
         return;
     }
     if (const auto beforeClaimFn = g_shutdownSignalBeforeClaimFn.load(std::memory_order_acquire)) {
         beforeClaimFn();
+        state = g_shutdownSignalState.load(std::memory_order_acquire);
     }
     for (;;) {
-        if (decodeGeneration(state) != initialGeneration) {
+        if (decodeGeneration(state) != initialGeneration || (state & kTeardownBit) != 0) {
             errno = savedErrno;
             return;
         }
         if ((state & kSignalReceivedBit) != 0) {
-            if (g_shutdownSignalState.load(std::memory_order_acquire) != encodeReceivedState(initialGeneration)) {
+            if (decodeTerminatingCount(state) == kMaxTerminatingCount) {
                 errno = savedErrno;
                 return;
+            }
+            if (!g_shutdownSignalState.compare_exchange_weak(
+                    state,
+                    state + kTerminatingUnit,
+                    std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                continue;
+            }
+            if (const auto beforeTerminateFn =
+                    g_shutdownSignalBeforeTerminateFn.load(std::memory_order_acquire)) {
+                beforeTerminateFn(sig);
             }
             struct sigaction dfl{};
             dfl.sa_handler = SIG_DFL;
             sigemptyset(&dfl.sa_mask);
             ::sigaction(sig, &dfl, nullptr);
-            ::raise(sig);
+            sigset_t unblock{};
+            sigemptyset(&unblock);
+            sigaddset(&unblock, sig);
+            ::pthread_sigmask(SIG_UNBLOCK, &unblock, nullptr);
+            const auto raiseFn = g_shutdownSignalRaiseFn.load(std::memory_order_acquire);
+            (void)raiseFn(sig);
+            g_shutdownSignalState.fetch_sub(kTerminatingUnit, std::memory_order_acq_rel);
             errno = savedErrno;
             return;
         }
@@ -135,7 +188,7 @@ ShutdownSignalGuard::ShutdownSignalGuard(QObject *parent, std::function<void()> 
         return;
     }
 
-    m_generation = g_nextShutdownGeneration.fetch_add(1, std::memory_order_relaxed) + 1;
+    m_generation = nextGeneration();
     drainChannel(channel.readFd);
     g_shutdownSignalWriteFd.store(channel.writeFd, std::memory_order_release);
     g_shutdownSignalState.store(encodeActiveState(m_generation), std::memory_order_release);
@@ -146,7 +199,10 @@ ShutdownSignalGuard::ShutdownSignalGuard(QObject *parent, std::function<void()> 
         if (m_notified) {
             return;
         }
-        if (g_shutdownSignalState.load(std::memory_order_acquire) != encodeReceivedState(m_generation)) {
+        const std::uint64_t state = g_shutdownSignalState.load(std::memory_order_acquire);
+        if (decodeGeneration(state) != m_generation
+            || (state & kSignalReceivedBit) == 0
+            || (state & kTeardownBit) != 0) {
             return;
         }
         m_notified = true;
@@ -158,7 +214,7 @@ ShutdownSignalGuard::ShutdownSignalGuard(QObject *parent, std::function<void()> 
     struct sigaction action{};
     action.sa_handler = handleShutdownSignal;
     sigemptyset(&action.sa_mask);
-    action.sa_flags = SA_RESTART;
+    action.sa_flags = SA_RESTART | SA_RESETHAND;
     if (::sigaction(SIGTERM, &action, &m_oldTerm) == 0) {
         m_installedTerm = true;
     }
@@ -169,6 +225,23 @@ ShutdownSignalGuard::ShutdownSignalGuard(QObject *parent, std::function<void()> 
 
 ShutdownSignalGuard::~ShutdownSignalGuard()
 {
+    if (m_generation != 0) {
+        std::uint64_t state = g_shutdownSignalState.load(std::memory_order_acquire);
+        while (decodeGeneration(state) == m_generation && (state & kTeardownBit) == 0) {
+            if (g_shutdownSignalState.compare_exchange_weak(
+                    state,
+                    state | kTeardownBit,
+                    std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                state |= kTeardownBit;
+                break;
+            }
+        }
+        while (decodeGeneration(state) == m_generation && decodeTerminatingCount(state) != 0) {
+            ::sched_yield();
+            state = g_shutdownSignalState.load(std::memory_order_acquire);
+        }
+    }
     if (m_installedTerm) {
         ::sigaction(SIGTERM, &m_oldTerm, nullptr);
     }
@@ -201,4 +274,15 @@ ShutdownSignalGuard::WriteFn ShutdownSignalGuard::setWriteFnForTesting(WriteFn f
 ShutdownSignalGuard::BeforeClaimFn ShutdownSignalGuard::setBeforeClaimFnForTesting(BeforeClaimFn fn) noexcept
 {
     return g_shutdownSignalBeforeClaimFn.exchange(fn, std::memory_order_acq_rel);
+}
+
+ShutdownSignalGuard::BeforeTerminateFn ShutdownSignalGuard::setBeforeTerminateFnForTesting(
+    BeforeTerminateFn fn) noexcept
+{
+    return g_shutdownSignalBeforeTerminateFn.exchange(fn, std::memory_order_acq_rel);
+}
+
+ShutdownSignalGuard::RaiseFn ShutdownSignalGuard::setRaiseFnForTesting(RaiseFn fn) noexcept
+{
+    return g_shutdownSignalRaiseFn.exchange(fn ? fn : &::raise, std::memory_order_acq_rel);
 }
