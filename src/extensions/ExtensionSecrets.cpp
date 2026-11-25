@@ -127,7 +127,8 @@ public:
         if (item && task.operation == Operation::Delete) return remove(item);
         if (item && task.operation == Operation::PutIfMissing) return {Result::Conflict, {}, false};
 
-        // A search with no match must still distinguish a locked or inaccessible default collection.
+        // A search with no match must still distinguish a locked or inaccessible default collection,
+        // and persistent destinations must verify collection persistence before reporting Missing.
         const char *collection = nullptr;
         g_autoptr(GVariant) alias = nullptr;
         if (!item) {
@@ -142,8 +143,6 @@ public:
             g_autoptr(GVariant) value = g_variant_get_variant(boxed);
             if (!g_variant_is_of_type(value, G_VARIANT_TYPE_BOOLEAN)) return answer;
             if (g_variant_get_boolean(value)) return {Result::Locked, {}, {}};
-            if (task.operation != Operation::Put && task.operation != Operation::PutIfMissing)
-                return {Result::Missing, {}, {}};
         }
         if (!task.current()) return {Result::Cancelled, {}, {}};
         if (task.persistentDestination) {
@@ -156,6 +155,8 @@ public:
                                                   : g_str_equal(collection, session)))
                 return {Result::VolatileDestination, {}, false};
         }
+        if (!item && task.operation != Operation::Put && task.operation != Operation::PutIfMissing)
+            return {Result::Missing, {}, {}};
 
         // Libsecret negotiates and encodes the encrypted session. Wire calls pin its owner
         // and leave prompt objects unopened.
@@ -636,6 +637,7 @@ void ExtensionSecrets::openVault(bool create, Value passphrase)
     if (!passphrase || !idle()) {
         d->vaultResult(passphrase ? Result::Busy : Result::InvalidPassphrase);
         d->notify();
+        if (vaultChanged) vaultChanged();
         return;
     }
     d->vaultState.opening = true;
@@ -656,6 +658,7 @@ void ExtensionSecrets::openVault(bool create, Value passphrase)
         if (vaultChanged) vaultChanged();
     });
     d->notify();
+    if (vaultChanged) vaultChanged();
 }
 
 void ExtensionSecrets::lockVault()

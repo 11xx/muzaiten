@@ -6,7 +6,11 @@
 #include <QFileInfo>
 #include <QSettings>
 
+#include <cerrno>
+#include <fcntl.h>
 #include <optional>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace AppPaths {
 
@@ -16,10 +20,33 @@ constexpr auto kAppSubdir = "muzaiten";
 constexpr auto kConfigFileName = "muzaiten.conf";
 std::optional<Profile> processProfile;
 
+// Create Muzaiten's leaf profile directory with owner-only permissions and
+// tighten an existing user-owned non-symlink directory without following symlinks.
 QString ensure(const QString &dir, bool create)
 {
-    if (create && !dir.isEmpty()) {
-        QDir().mkpath(dir);
+    if (!create || dir.isEmpty()) {
+        return dir;
+    }
+    const QString path = QDir::cleanPath(QDir(dir).absolutePath());
+    if (path.isEmpty() || path == QLatin1String("/")) {
+        return dir;
+    }
+    const QString parent = QFileInfo(path).path();
+    if (!parent.isEmpty() && parent != path) {
+        QDir().mkpath(parent);
+    }
+    const QByteArray encoded = QFile::encodeName(path);
+    if (::mkdir(encoded.constData(), 0700) != 0 && errno != EEXIST) {
+        return dir;
+    }
+    const int fd = ::open(encoded.constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd >= 0) {
+        struct stat info{};
+        if (::fstat(fd, &info) == 0 && S_ISDIR(info.st_mode) && info.st_uid == ::geteuid()
+            && (info.st_mode & 0077) != 0) {
+            (void)::fchmod(fd, static_cast<mode_t>(info.st_mode & 0700));
+        }
+        ::close(fd);
     }
     return dir;
 }

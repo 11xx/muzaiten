@@ -1,9 +1,19 @@
 #include "RuntimeFixture.h"
 #include "db/Database.h"
+#include "extensions/CatalogueObservation.h"
+#include "extensions/ExtensionArtwork.h"
+#include "extensions/ExtensionLibrary.h"
+#include "extensions/ExtensionSecrets.h"
+#include "extensions/ExtensionTypes.h"
 #include "scrobble/ScrobbleDeliveryStore.h"
 
 #include <QDir>
+#include <QSignalSpy>
 #include <QTest>
+
+#define private public
+#include "extensions/ExtensionHost.h"
+#undef private
 
 using namespace Qt::StringLiterals;
 
@@ -28,9 +38,13 @@ class LegacyDeliveryAuthority final : public QObject {
 private slots:
     void initTestCase()
     {
-        QVERIFY(qEnvironmentVariable("MUZAITEN_BRIDGE_DELIVERY_FIXTURE") ==
-            qEnvironmentVariable("MUZAITEN_STATE_ROOT"));
-        QVERIFY(!qEnvironmentVariableIsEmpty("MUZAITEN_BRIDGE_DELIVERY_FIXTURE"));
+        const auto fixture = qEnvironmentVariable("MUZAITEN_BRIDGE_DELIVERY_FIXTURE");
+        QVERIFY(!fixture.isEmpty());
+        if (fixture == u"ordinary"_s) {
+            QVERIFY(qEnvironmentVariableIsEmpty("MUZAITEN_STATE_ROOT"));
+        } else {
+            QCOMPARE(fixture, qEnvironmentVariable("MUZAITEN_STATE_ROOT"));
+        }
     }
 
     void seed()
@@ -61,6 +75,9 @@ private slots:
         RuntimeFixture runtime;
         QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
         auto &core = runtime.core();
+        QVERIFY(!core.stores().profile().root.isEmpty());
+        QVERIFY(core.stores().legacyBridge());
+        QVERIFY(&core.scrobbleSecrets() != &core.extensionHost()->nativeSecrets());
         QCOMPARE(credential(core), Result::Locked);
         core.scrobbleSecrets().openVault(false, ExtensionSecrets::passphrase(u"incorrect phrase"_s));
         QTRY_VERIFY(!core.scrobbleSecrets().vaultState().opening);
@@ -68,6 +85,7 @@ private slots:
         QCOMPARE(credential(core), Result::Locked);
         core.scrobbleSecrets().openVault(false, ExtensionSecrets::passphrase(passphrase));
         QTRY_VERIFY(core.scrobbleSecrets().vaultState().unlocked);
+        QVERIFY(!core.extensionHost()->secretVaultState().unlocked);
 
         const auto result = std::make_shared<std::optional<Result>>();
         core.storeScrobbleCredential(target, Backend::Passphrase,
@@ -89,12 +107,57 @@ private slots:
         auto &core = runtime.core();
         core.scrobbleSecrets().openVault(false, ExtensionSecrets::passphrase(passphrase));
         QTRY_VERIFY(core.scrobbleSecrets().vaultState().unlocked);
+        QVERIFY(!core.extensionHost()->secretVaultState().unlocked);
         QCOMPARE(credential(core), Result::Ok);
         const auto result = std::make_shared<std::optional<Result>>();
         core.disconnectScrobbleCredential(target, [result](auto value) { *result = value; });
         QTRY_VERIFY(result->has_value());
         QCOMPARE(**result, Result::Ok);
         QCOMPARE(credential(core), Result::Missing);
+        QVERIFY(runtime.shutdown());
+    }
+
+    void ordinarySharedSecrets()
+    {
+        RuntimeFixture runtime;
+        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+        auto &core = runtime.core();
+        QVERIFY(core.stores().profile().root.isEmpty());
+        QVERIFY(core.stores().legacyBridge());
+        QCOMPARE(&core.scrobbleSecrets(), &core.extensionHost()->nativeSecrets());
+
+        QSignalSpy scrobbleChanged(&core, &AppCore::scrobbleCredentialsChanged);
+        QSignalSpy hostVaultChanged(core.extensionHost(), &ExtensionHost::secretVaultChanged);
+
+        core.extensionHost()->openSecretVault(true, ExtensionSecrets::passphrase(passphrase));
+        QTRY_VERIFY(core.extensionHost()->secretVaultState().unlocked);
+        QVERIFY(core.scrobbleSecrets().vaultState().unlocked);
+        QVERIFY(!hostVaultChanged.isEmpty());
+        QVERIFY(!scrobbleChanged.isEmpty());
+
+        // Concurrent requests from extensions and scrobblers serialize through the shared instance.
+        const auto extResult = std::make_shared<std::optional<Result>>();
+        const auto scrobbleResult = std::make_shared<std::optional<Result>>();
+        core.extensionHost()->nativeSecrets().selectBackend(Backend::Passphrase);
+        core.extensionHost()->nativeSecrets().request(u"fixture.ext"_s, QByteArrayLiteral("fp"), u"conn"_s,
+            u"slot"_s, ExtensionSecrets::Operation::Put, QByteArrayLiteral("value"),
+            QDeadlineTimer(5000, Qt::PreciseTimer), [] { return true; },
+            [extResult](Result r, QByteArrayView) { *extResult = r; });
+        core.scrobbleSecrets().requestScrobbler(Backend::Passphrase, target, u"initial"_s,
+            ExtensionSecrets::HostOperation::Get, {}, [] { return true; },
+            [scrobbleResult](Result r, QByteArrayView) { *scrobbleResult = r; });
+        QTRY_VERIFY(extResult->has_value() && scrobbleResult->has_value());
+        QCOMPARE(**extResult, Result::Ok);
+        QCOMPARE(**scrobbleResult, Result::Missing);
+
+        core.scrobbleSecrets().lockVault();
+        QVERIFY(!core.scrobbleSecrets().vaultState().unlocked);
+        QVERIFY(!core.extensionHost()->secretVaultState().unlocked);
+
+        core.scrobbleSecrets().openVault(false, ExtensionSecrets::passphrase(passphrase));
+        QTRY_VERIFY(core.scrobbleSecrets().vaultState().unlocked);
+        QVERIFY(core.extensionHost()->secretVaultState().unlocked);
+
         QVERIFY(runtime.shutdown());
     }
 };

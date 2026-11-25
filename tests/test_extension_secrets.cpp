@@ -4,6 +4,7 @@
 #include "scrobble/LastFmScrobbler.h"
 #include "scrobble/ListenBrainzHub.h"
 #include "scrobble/ListenHistoryStore.h"
+#include "app/AppPaths.h"
 #include "core/MediaRef.h"
 #include "extensions/ExtensionHost.h"
 #include "extensions/ExtensionSecretVault.h"
@@ -33,8 +34,10 @@
 #include <QThreadPool>
 #include <QtConcurrentRun>
 #include <QScopeGuard>
+#include <QSignalSpy>
 #include <QTimer>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <QLabel>
 
@@ -129,7 +132,7 @@ public:
 
 class FaultService final : public QDBusVirtualObject {
 public:
-    enum Mode { Denied, Locked, LockedDefault, HoldSearch, DeletePrompt, HoldDelete };
+    enum Mode { Denied, Locked, LockedDefault, HoldSearch, DeletePrompt, HoldDelete, VolatileDefault, PersistentDefault };
     Mode mode = Denied;
     int searches = 0, deletes = 0, continuationCalls = 0, dismissed = 0;
     QDBusMessage held;
@@ -186,6 +189,15 @@ public:
                 QDBusObjectPath(u"/org/freedesktop/secrets/collection/fixture"_s))));
         if (mode == LockedDefault && message.member() == u"Get"_s)
             return connection.send(message.createReply(QVariant::fromValue(QDBusVariant(true))));
+        if ((mode == VolatileDefault || mode == PersistentDefault) && message.member() == u"ReadAlias"_s) {
+            const auto name = message.arguments().value(0).toString();
+            const QString path = mode == VolatileDefault || name == u"session"_s
+                ? u"/org/freedesktop/secrets/collection/session"_s
+                : u"/org/freedesktop/secrets/collection/login"_s;
+            return connection.send(message.createReply(QVariant::fromValue(QDBusObjectPath(path))));
+        }
+        if ((mode == VolatileDefault || mode == PersistentDefault) && message.member() == u"Get"_s)
+            return connection.send(message.createReply(QVariant::fromValue(QDBusVariant(false))));
         return connection.send(message.createErrorReply(QDBusError::UnknownMethod, u"unexpected call"_s));
     }
     bool release(const QVariantList &reply)
@@ -1509,6 +1521,223 @@ private slots:
         }
         QCOMPARE(ExtensionSecretVault::access(root, probeScope, opened.key, probeInterrupted,
             SecretOperation::Get, {}, output, [] { return true; }), SecretResult::Missing);
+    }
+
+    void stateDirPermissionsAndVault()
+    {
+        const mode_t previousUmask = ::umask(0002);
+        const auto restoreUmask = qScopeGuard([previousUmask] { ::umask(previousUmask); });
+
+        const QDir base(qEnvironmentVariable("MUZAITEN_STATE_ROOT"));
+        const auto modeOf = [](const QString &path) -> mode_t {
+            struct stat info{};
+            return ::lstat(QFile::encodeName(path).constData(), &info) == 0 ? info.st_mode : 0;
+        };
+
+        // Fresh profile directories created under umask 0002 get 0700 and open the vault.
+        const QString freshRoot = base.filePath(u"fresh-umask"_s);
+        const AppPaths::Profile fresh{
+            freshRoot,
+            QDir(freshRoot).filePath(u"data"_s),
+            QDir(freshRoot).filePath(u"state"_s),
+            QDir(freshRoot).filePath(u"cache"_s),
+            QDir(freshRoot).filePath(u"config"_s),
+        };
+        const QString freshState = AppPaths::stateDir(fresh, true);
+        const QString freshData = AppPaths::dataDir(fresh, true);
+        QVERIFY(S_ISDIR(modeOf(freshState)));
+        QCOMPARE(modeOf(freshState) & 0777, mode_t(0700));
+        QVERIFY(S_ISDIR(modeOf(freshData)));
+        QCOMPARE(modeOf(freshData) & 0777, mode_t(0700));
+        QCOMPARE(openProbe(freshState, true).result, SecretResult::Ok);
+        QCOMPARE(openProbe(freshState, false).result, SecretResult::Ok);
+
+        // An existing user-owned broad state directory is tightened to 0700.
+        const QString broadRoot = base.filePath(u"broad-owned"_s);
+        const QString broadState = QDir(broadRoot).filePath(u"state"_s);
+        QVERIFY(QDir().mkpath(broadRoot));
+        QCOMPARE(::mkdir(QFile::encodeName(broadState).constData(), 0775), 0);
+        QCOMPARE(::chmod(QFile::encodeName(broadState).constData(), 0775), 0);
+        QCOMPARE(modeOf(broadState) & 0777, mode_t(0775));
+        const AppPaths::Profile broad{broadRoot, QDir(broadRoot).filePath(u"data"_s), broadState,
+            QDir(broadRoot).filePath(u"cache"_s), QDir(broadRoot).filePath(u"config"_s)};
+        QCOMPARE(AppPaths::stateDir(broad, true), broadState);
+        QCOMPARE(modeOf(broadState) & 0777, mode_t(0700));
+        QCOMPARE(openProbe(broadState, true).result, SecretResult::Ok);
+
+        // An existing user-owned read-only directory keeps its read-only owner bits.
+        const QString roRoot = base.filePath(u"readonly-owned"_s);
+        const QString roState = QDir(roRoot).filePath(u"state"_s);
+        QVERIFY(QDir().mkpath(roRoot));
+        QCOMPARE(::mkdir(QFile::encodeName(roState).constData(), 0755), 0);
+        QCOMPARE(::chmod(QFile::encodeName(roState).constData(), 0555), 0);
+        const auto restoreRo = qScopeGuard([roState] { ::chmod(QFile::encodeName(roState).constData(), 0700); });
+        const AppPaths::Profile roProfile{roRoot, QDir(roRoot).filePath(u"data"_s), roState,
+            QDir(roRoot).filePath(u"cache"_s), QDir(roRoot).filePath(u"config"_s)};
+        QCOMPARE(AppPaths::stateDir(roProfile, true), roState);
+        QCOMPARE(modeOf(roState) & 0777, mode_t(0500));
+
+        // Negative control: a symlink leaf is not followed and its broad target stays refused.
+        const QString symTarget = base.filePath(u"symlink-target"_s);
+        const QString symLink = base.filePath(u"symlink-state"_s);
+        QCOMPARE(::mkdir(QFile::encodeName(symTarget).constData(), 0775), 0);
+        QCOMPARE(::chmod(QFile::encodeName(symTarget).constData(), 0775), 0);
+        QCOMPARE(::symlink(QFile::encodeName(symTarget).constData(), QFile::encodeName(symLink).constData()), 0);
+        const AppPaths::Profile symProfile{base.path(), base.filePath(u"sym-data"_s), symLink,
+            base.filePath(u"sym-cache"_s), base.filePath(u"sym-config"_s)};
+        QCOMPARE(AppPaths::stateDir(symProfile, true), symLink);
+        QVERIFY(S_ISLNK(modeOf(symLink)));
+        QCOMPARE(modeOf(symTarget) & 0777, mode_t(0775));
+        QCOMPARE(openProbe(symLink, true).result, SecretResult::Damaged);
+        QCOMPARE(openProbe(symTarget, true).result, SecretResult::Denied);
+
+        // Negative control: tampered group-writable or other-writable directories stay refused.
+        for (const mode_t mode : {mode_t(0775), mode_t(0757)}) {
+            const QString tampered = base.filePath(QStringLiteral("tampered-%1").arg(mode, 0, 8));
+            QCOMPARE(::mkdir(QFile::encodeName(tampered).constData(), 0700), 0);
+            QCOMPARE(::chmod(QFile::encodeName(tampered).constData(), mode), 0);
+            QCOMPARE(openProbe(tampered, true).result, SecretResult::Denied);
+        }
+
+        // Negative control: a non-owned directory is never modified and is refused.
+        if (::geteuid() != 0) {
+            QString foreign;
+            mode_t before = 0;
+            for (const QString &candidate : {u"/var/tmp"_s, u"/tmp"_s, u"/"_s}) {
+                struct stat info{};
+                if (::lstat(QFile::encodeName(candidate).constData(), &info) == 0
+                    && S_ISDIR(info.st_mode) && info.st_uid != ::geteuid()) {
+                    foreign = candidate;
+                    before = info.st_mode;
+                    break;
+                }
+            }
+            QVERIFY(!foreign.isEmpty());
+            const AppPaths::Profile foreignProfile{{}, {}, foreign, {}, {}};
+            QCOMPARE(AppPaths::stateDir(foreignProfile, true), foreign);
+            QCOMPARE(modeOf(foreign), before);
+            QCOMPARE(openProbe(foreign, true).result, SecretResult::Denied);
+        }
+    }
+
+    void openVaultNotifications()
+    {
+        const QDir base(qEnvironmentVariable("MUZAITEN_STATE_ROOT"));
+        const QString state = base.filePath(u"state"_s);
+        QCOMPARE(::mkdir(QFile::encodeName(state).constData(), 0700), 0);
+        ExtensionSecrets secrets({base.path(), base.filePath(u"config"_s), state, base.filePath(u"data"_s)},
+                                 state, ExtensionSecretBackend::Passphrase);
+
+        QList<ExtensionSecrets::VaultState> events;
+        secrets.vaultChanged = [&] { events.append(secrets.vaultState()); };
+
+        // Synchronous invalid passphrase rejection notifies vaultChanged immediately.
+        secrets.openVault(true, {});
+        QCOMPARE(events.size(), 1);
+        QVERIFY(!events.first().opening);
+        QVERIFY(!events.first().unlocked);
+        QCOMPARE(events.first().result, SecretResult::InvalidPassphrase);
+
+        // Starting vault creation notifies vaultChanged synchronously with opening=true.
+        events.clear();
+        secrets.openVault(true, ExtensionSecrets::passphrase(passphrase));
+        QCOMPARE(events.size(), 1);
+        QVERIFY(events.first().opening);
+        QVERIFY(!events.first().unlocked);
+        QTRY_COMPARE(events.size(), 2);
+        QVERIFY(!events.last().opening);
+        QVERIFY(events.last().unlocked);
+        QCOMPARE(events.last().result, SecretResult::Ok);
+
+        // Hold the worker pool so idle() is false, then verify synchronous Busy rejection notifies vaultChanged.
+        secrets.lockVault();
+        QVERIFY(!secrets.vaultState().unlocked);
+        events.clear();
+
+        auto *pool = QThreadPool::globalInstance();
+        const int oldLimit = pool->maxThreadCount();
+        pool->setMaxThreadCount(1);
+        QSemaphore workerStarted, releaseWorker;
+        auto blocker = QtConcurrent::run([&] {
+            workerStarted.release();
+            releaseWorker.acquire();
+        });
+        const auto cleanup = qScopeGuard([&] {
+            releaseWorker.release();
+            blocker.waitForFinished();
+            pool->setMaxThreadCount(oldLimit);
+            (void)QTest::qWaitFor([&] { return secrets.idle(); }, 5000);
+        });
+        QVERIFY(workerStarted.tryAcquire(1, 2000));
+
+        const auto queuedDone = std::make_shared<std::atomic_bool>(false);
+        secrets.requestScrobbler(ExtensionSecretBackend::Keyring, officialId, u"initial"_s,
+            ExtensionSecrets::HostOperation::Get, {}, [] { return true; },
+            [queuedDone](SecretResult, QByteArrayView) { queuedDone->store(true); });
+        QVERIFY(!secrets.idle());
+
+        secrets.openVault(false, ExtensionSecrets::passphrase(passphrase));
+        QCOMPARE(events.size(), 1);
+        QVERIFY(!events.first().opening);
+        QVERIFY(!events.first().unlocked);
+        QCOMPARE(events.first().result, SecretResult::Busy);
+
+        releaseWorker.release();
+        QTRY_VERIFY(queuedDone->load() && secrets.idle());
+    }
+
+    void volatileKeyringProbe()
+    {
+        FaultService fixture(u"synthetic-volatile-keyring"_s);
+        QVERIFY(fixture.start());
+        fixture.mode = FaultService::VolatileDefault;
+
+        Fixture f;
+        QVERIFY(f.start());
+        auto &core = f.runtime.core();
+
+        // A persistent scrobbler read rejects a volatile session keyring even when no item exists yet.
+        const auto probeResult = std::make_shared<std::optional<SecretResult>>();
+        core.scrobbleSecrets().requestScrobbler(ExtensionSecretBackend::Keyring, lastFmId, u"initial"_s,
+            ExtensionSecrets::HostOperation::Get, {}, [] { return true; },
+            [probeResult](SecretResult result, QByteArrayView) { *probeResult = result; });
+        QTRY_VERIFY(probeResult->has_value());
+        QCOMPARE(**probeResult, SecretResult::VolatileDestination);
+
+        // Delete does not require a persistent destination and reports Missing.
+        probeResult->reset();
+        core.scrobbleSecrets().requestScrobbler(ExtensionSecretBackend::Keyring, lastFmId, u"initial"_s,
+            ExtensionSecrets::HostOperation::Delete, {}, [] { return true; },
+            [probeResult](SecretResult result, QByteArrayView) { *probeResult = result; });
+        QTRY_VERIFY(probeResult->has_value());
+        QCOMPARE(**probeResult, SecretResult::Missing);
+
+        // Non-persistent extension Get still reports Missing.
+        probeResult->reset();
+        core.scrobbleSecrets().request(first, QByteArrayLiteral("fp"), u"conn"_s, slot,
+            SecretOperation::Get, {}, QDeadlineTimer(5000, Qt::PreciseTimer), [] { return true; },
+            [probeResult](SecretResult result, QByteArrayView) { *probeResult = result; });
+        QTRY_VERIFY(probeResult->has_value());
+        QCOMPARE(**probeResult, SecretResult::Missing);
+
+        // Last.fm authentication stops at the storage probe instead of launching browser OAuth.
+        QSignalSpy authFailed(&core, &AppCore::lastFmAuthenticationFailed);
+        QSignalSpy authUrl(&core, &AppCore::lastFmAuthenticationUrlReady);
+        core.startLastFmAuthentication(u"synthetic-key"_s, u"synthetic-secret"_s, ExtensionSecretBackend::Keyring);
+        QTRY_COMPARE(authFailed.size(), 1);
+        QVERIFY(authFailed.first().first().toString().contains(u"credential storage is unavailable"_s));
+        QCOMPARE(authUrl.size(), 0);
+
+        // Positive control: a persistent default collection reports Missing when absent.
+        fixture.mode = FaultService::PersistentDefault;
+        probeResult->reset();
+        core.scrobbleSecrets().requestScrobbler(ExtensionSecretBackend::Keyring, lastFmId, u"initial"_s,
+            ExtensionSecrets::HostOperation::Get, {}, [] { return true; },
+            [probeResult](SecretResult result, QByteArrayView) { *probeResult = result; });
+        QTRY_VERIFY(probeResult->has_value());
+        QCOMPARE(**probeResult, SecretResult::Missing);
+
+        QVERIFY(f.runtime.shutdown());
     }
 
     // The prior process shut down after the storage and upstream failures.
