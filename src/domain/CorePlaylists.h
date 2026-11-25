@@ -34,11 +34,16 @@ struct HistoricalSectionRow {
     std::int64_t seq = 0;
     musicdata::Bytes body;
 };
+bool carrierRequiresTarget(musicdata::Carrier carrier, std::string_view kind);
 void validateArchivedSectionRows(const musicdata::Value &header, bool retired,
     const std::vector<HistoricalSectionRow> &orderedRows, const std::function<void()> &checkStop,
     CoreErrorCode errorCode = CoreErrorCode::RecoveryRequired);
 void validateHistoricalSection(musicdata::Carrier carrier, std::string_view playlist,
     const std::vector<HistoricalSectionRow> &rows, const std::function<void()> &checkStop,
+    CoreErrorCode errorCode = CoreErrorCode::RecoveryRequired);
+void validatePortableProposal(musicdata::Carrier carrier, std::string_view playlist,
+    const musicdata::Value &header, bool retired,
+    const std::vector<HistoricalSectionRow> &orderedRows, const std::function<void()> &checkStop,
     CoreErrorCode errorCode = CoreErrorCode::RecoveryRequired);
 struct ActiveSectionRow {
     musicdata::RecordKind kind;

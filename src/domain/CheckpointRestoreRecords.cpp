@@ -318,7 +318,8 @@ ArchiveRestoreResult restoreSectionArchives(const Database &db, const PortableSt
             if (superseded) continue;
         }
         if (row.kind == Occurrence || row.kind == Former) {
-            const auto occId = std::string(textMember(decodeRecord(row.body), "id"));
+            const auto rowBody = decodeRecord(row.body);
+            const auto occId = std::string(textMember(rowBody, "id"));
             if (!occId.empty()) {
                 if (const auto seen = occSegment.find(occId); seen != occSegment.end() && seen->second > row.segment)
                     continue;
@@ -1141,6 +1142,9 @@ void restoreProposal(const Database &db, const Value &ext, const Value &payload,
     } else {
         if (sequence < 0 || kind <= Section || kind >= Trailer)
             fail(CoreErrorCode::Rejected, "Invalid recovery proposal row");
+        if (!Query(db, "SELECT 1 FROM ops_portable_proposal WHERE playlist_rid=?1 AND digest=?2 LIMIT 1",
+                row, view(hashed)).next())
+            fail(CoreErrorCode::RecoveryRequired, "Recovery proposal row has no header");
         if (kind == Occurrence || kind == Former) {
             const auto id = textMember(body, "id");
             write(db, "INSERT OR IGNORE INTO ops_portable_occurrence_owner VALUES(?1,?2)", id, playlist);
@@ -1834,18 +1838,47 @@ bool allLogicalPreferencesEqual(const AnnotationView &view, PersonalState state,
     return true;
 }
 
+void validateRestoredProposals(const Database &db, const std::function<void()> &checkStop)
+{
+    Query proposals(db, R"(SELECT p.playlist_rid,i.public_id,p.digest,p.header,p.retired,c.carrier
+        FROM ops_portable_proposal p JOIN identity i ON i.rid=p.playlist_rid
+        LEFT JOIN ops_portable_proposal_carrier c USING(playlist_rid,digest)
+        ORDER BY p.playlist_rid,p.digest)");
+    while (proposals.next()) {
+        checkStop();
+        if (proposals.null(5))
+            fail(CoreErrorCode::RecoveryRequired, "Restored order proposal has no source carrier");
+        const auto playlistRow = proposals.integer(0);
+        const auto playlistId = std::string(proposals.text(1));
+        const auto propDigest = proposals.bytes(2);
+        const auto headerBody = decodeRecord(proposals.bytes(3));
+        const bool retired = proposals.integer(4) != 0;
+        const auto propCarrier = static_cast<Carrier>(proposals.integer(5));
+
+        std::vector<HistoricalSectionRow> ordered;
+        Query rows(db, R"(SELECT seq,kind,body FROM ops_portable_proposal_record
+            WHERE playlist_rid=?1 AND digest=?2 ORDER BY seq)", playlistRow, propDigest);
+        while (rows.next()) {
+            checkStop();
+            const auto raw = rows.bytes(2);
+            ordered.push_back({recordKind(rows.text(1)), rows.integer(0), {raw.begin(), raw.end()}});
+        }
+        validatePortableProposal(propCarrier, playlistId, headerBody, retired, ordered,
+            checkStop, CoreErrorCode::RecoveryRequired);
+    }
+}
+
 void validateRestoredPassageClosure(const Database &db, const std::function<void()> &checkStop)
 {
     std::set<std::string> neededSectionTargets;
-    std::set<std::string> visitingExt;
-    std::set<std::string> visitedExt;
+    std::set<std::pair<Carrier, std::string>> visitedExt;
 
-    std::function<void(const Value &)> checkExtBody = [&](const Value &extBody) {
+    std::function<void(Carrier, const Value &)> checkExtBody = [&](Carrier passageCarrier, const Value &extBody) {
         for (const auto &targetVal : items(member(extBody, "about"))) {
             checkStop();
             const auto target = std::string(asText(targetVal));
             const auto kind = prefix(target);
-            if (oneOf(kind, "listener|origin|edit|run")) continue;
+            if (!carrierRequiresTarget(passageCarrier, kind)) continue;
             if (oneOf(kind, "occurrence|version|revision|proposal|episode")) {
                 neededSectionTargets.insert(target);
                 continue;
@@ -1856,13 +1889,8 @@ void validateRestoredPassageClosure(const Database &db, const std::function<void
                 if (!extRow.next())
                     fail(CoreErrorCode::RecoveryRequired,
                         "Cannot restore checkpoint. An extension targets an extension absent from the checkpoint");
-                if (visitingExt.contains(target))
-                    fail(CoreErrorCode::RecoveryRequired, "Cyclic portable extension reference");
-                if (visitedExt.contains(target)) continue;
-                visitingExt.insert(target);
-                checkExtBody(decodeRecord(extRow.bytes(0)));
-                visitingExt.erase(target);
-                visitedExt.insert(target);
+                if (!visitedExt.emplace(passageCarrier, target).second) continue;
+                checkExtBody(passageCarrier, decodeRecord(extRow.bytes(0)));
                 continue;
             }
             if (kind == "playlist") {
@@ -1890,17 +1918,15 @@ void validateRestoredPassageClosure(const Database &db, const std::function<void
     };
 
     {
-        Query passages(db, "SELECT body FROM ops_portable_extension_source ORDER BY digest, seq");
+        Query passages(db, R"(SELECT s.carrier,p.body FROM ops_portable_extension_source p
+            JOIN ops_portable_scope s USING(digest) ORDER BY p.digest,p.seq)");
         while (passages.next()) {
             checkStop();
-            const auto body = decodeRecord(passages.bytes(0));
-            const auto id = std::string(textMember(body, "id"));
-            if (!id.empty()) visitingExt.insert(id);
-            checkExtBody(body);
-            if (!id.empty()) {
-                visitingExt.erase(id);
-                visitedExt.insert(id);
-            }
+            const auto passageCarrier = carrier(passages.text(0));
+            const auto body = decodeRecord(passages.bytes(1));
+            if (const auto id = textMember(body, "id"); !id.empty())
+                visitedExt.emplace(passageCarrier, std::string(id));
+            checkExtBody(passageCarrier, body);
         }
     }
 
@@ -2028,6 +2054,7 @@ void restoreCheckpointRecords(const Database &db, const PortableStage &stage, co
         for (const auto &[seq, row] : sec.rowsBySeq) ordered.push_back(row);
         validateHistoricalSection(sec.carrier, key.second, ordered, checkStop, CoreErrorCode::RecoveryRequired);
     }
+    validateRestoredProposals(db, checkStop);
     validateRestoredPassageClosure(db, checkStop);
     outcome.historyFrontier = historyFrontier(db, changedHistory || outcome.historyFrontier == 0);
     catalogue.changed = true;

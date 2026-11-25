@@ -436,8 +436,11 @@ void encodeDocument(const std::filesystem::path &outputPath, Carrier carrier)
 int run(int argc, char **argv)
 {
     require(argc >= 4, "Expected isolated root, generation and command");
-    if (std::string_view(argv[3]) == "encode-mzt" || std::string_view(argv[3]) == "encode-mlb") {
-        encodeDocument(argv[1], std::string_view(argv[3]) == "encode-mlb" ? Carrier::Mlb : Carrier::Mzt);
+    if (std::string_view(argv[3]) == "encode-mzt" || std::string_view(argv[3]) == "encode-mlb"
+        || std::string_view(argv[3]) == "encode-mhm") {
+        const auto format = std::string_view(argv[3]) == "encode-mlb" ? Carrier::Mlb
+            : std::string_view(argv[3]) == "encode-mhm" ? Carrier::Mhm : Carrier::Mzt;
+        encodeDocument(argv[1], format);
         return 0;
     }
     if (std::string_view(argv[3]) == "restore-control") {

@@ -1018,6 +1018,7 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
             const bool different = inventory.compareAdvance(stop);
             if (!changed && different)
                 fail(CoreErrorCode::RecoveryRequired, "Store data changed without an advancing source frontier");
+            inventory.validatePassages(stop);
             if (!changed && !prior->localListener.empty()) {
                 work.outcome.manifest = *prior;
                 return;
@@ -1026,6 +1027,8 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
                 fail(CoreErrorCode::ResourceRefused, "Checkpoint chain reached 16 segments. Verified chain retained at "
                     + pointLabel(prior->segments.back()) + ". Advancing requires a lossless standalone root");
             next.segments = prior->segments;
+        } else {
+            inventory.validatePassages(stop);
         }
     }
 
@@ -1200,6 +1203,7 @@ CoreResult<DomainRequest> exportCheckpointFile(DomainCoordinator &owner, QObject
                 if (inventory.requiresOccurrenceAncestor())
                     fail(CoreErrorCode::RecoveryRequired, "Cannot export one file losslessly. A listen needs an earlier occurrence definition");
                 inventory.pruneExtensions(stop);
+                inventory.validatePassages(stop);
                 inventory.placeListenWitnesses(stop);
                 out.manifest.segments.back().digest = inventory.writeDocument(
                     stage.output(), CheckpointInventory::Held, out.manifest, nullptr, out.metrics, stop);

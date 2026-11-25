@@ -1619,6 +1619,202 @@ def test_survivor_suite(root: Path):
         ext_changes = [c for c in rep_ue_after["changes"] if c["category"] == "holding" and c["record_type"] == "ext"]
         assert ext_changes == [], ext_changes
 
+        # 11h. Promoting a listened legacy private former into a standard former
+        # in a subsequent full-history section reports at_cut with zero changes
+        # across both cuts of a pre-manifest legacy chain.
+        s_src_b = {"locator": "https://example.invalid/source-b"}
+        s_rev_09 = make_id("revision", 9)
+        s_rev_10 = make_id("revision", 10)
+        s_occ_11_cur_b = {"occurrence": {"id": s_occ_11, "recording": RECORDING_A, "status": "resolved",
+                                         "display": {"title": "Track 11"}, "source": {"source": 0, "row": "r-2"}}}
+        lp_prof = root / "surv-legacy-promote"
+        lp_gen = run("mint").strip()
+        run_json("init", lp_prof, lp_gen)
+        lp_env = selected_env(lp_prof, lp_gen)
+        lp_a = write_mlb("lp-a", 780, dict(s_thin_sec, revision=s_rev_09, sources=[s_src_b]),
+                         [s_occ_11_cur_b], shared=[s_rec])
+        lp_b = write_mlb("lp-b", 781, dict(s_thin_sec, revision=s_rev_10, base_revision=s_rev_09, sources=[s_src_a]),
+                         [s_full_rows[0]], parents=[lp_a])
+        lp_c = write_mlb("lp-c", 782, dict(s_full_sec, base_revision=s_rev_10),
+                         s_full_rows, parents=[lp_a, lp_b])
+        assert imp_mlb(lp_env, lp_a)["playlists"] == 1
+        run_json("listen-occ", lp_prof, lp_gen, s_occ_11)
+        assert imp_mlb(lp_env, lp_a, lp_b)["playlists"] == 1
+        lp_ckpt = root / "surv-lp-ckpt"
+        lp_ckpt.mkdir(mode=0o700)
+        lp_cut1 = run_json("checkpoint", lp_prof, lp_gen, lp_ckpt, "advance")
+        lp_core1 = root / "surv-lp-core1"
+        shutil.copytree(gen_dir(lp_prof, lp_gen), lp_core1)
+        remove_peer(lp_core1, "history")
+
+        assert imp_mlb(lp_env, lp_a, lp_b, lp_c)["playlists"] == 1
+        lp_cut2 = run_json("checkpoint", lp_prof, lp_gen, lp_ckpt, "advance")
+        lp_core2 = root / "surv-lp-core2"
+        shutil.copytree(gen_dir(lp_prof, lp_gen), lp_core2)
+        remove_peer(lp_core2, "history")
+
+        lp_ns = lp_ckpt / f"{lp_cut2['installation']}_{lp_cut2['core_origin']}_{lp_cut2['history_origin']}"
+        lp_seg1_path = lp_ns / f"{lp_cut2['segments'][0]['generation']}.mlb"
+        lp_seg2_path = lp_ns / f"{lp_cut2['segments'][1]['generation']}.mlb"
+        lp_seg1_rows = [json.loads(line) for line in subprocess.run(
+            [str(codec), "dump", str(lp_seg1_path), "--profile", "muzaiten"],
+            capture_output=True, text=True, check=True, timeout=60,
+        ).stdout.splitlines()]
+        lp_seg2_rows = [json.loads(line) for line in subprocess.run(
+            [str(codec), "dump", str(lp_seg2_path), "--base", str(lp_seg1_path), "--profile", "muzaiten"],
+            capture_output=True, text=True, check=True, timeout=60,
+        ).stdout.splitlines()]
+        lp_seg1_stripped = strip_legacy_rows(lp_seg1_rows)
+        lp_seg1_sha = run("encode-mlb", lp_seg1_path, input_bytes="".join(
+            json.dumps(r, separators=(",", ":")) + "\n" for r in lp_seg1_stripped).encode()).strip()
+        lp_seg2_stripped = strip_legacy_rows(lp_seg2_rows)
+        lp_seg2_stripped[0]["header"]["base"]["sha256"] = {"$bytes": lp_seg1_sha}
+        lp_seg2_sha = run("encode-mlb", lp_seg2_path, input_bytes="".join(
+            json.dumps(r, separators=(",", ":")) + "\n" for r in lp_seg2_stripped).encode()).strip()
+        lp_manifest = lp_ns / "current.cbor"
+        lp_raw_manifest = lp_manifest.read_bytes()
+        lp_raw_manifest = lp_raw_manifest.replace(
+            bytes.fromhex(lp_cut2["segments"][0]["sha256"]), bytes.fromhex(lp_seg1_sha))
+        lp_raw_manifest = lp_raw_manifest.replace(
+            bytes.fromhex(lp_cut2["segments"][1]["sha256"]), bytes.fromhex(lp_seg2_sha))
+        lp_manifest.write_bytes(lp_raw_manifest)
+        lp_cut1["tip"]["sha256"] = lp_seg1_sha
+        lp_cut1["segments"][0]["sha256"] = lp_seg1_sha
+        lp_cut2["segments"][0]["sha256"] = lp_seg1_sha
+        lp_cut2["segments"][1]["sha256"] = lp_seg2_sha
+        lp_cut2["tip"]["sha256"] = lp_seg2_sha
+
+        rep_lp1 = run_json("inspect", lp_core1 / "core.sqlite", lp_ckpt, *lineage_args(lp_cut1), "--accept-prefix")
+        assert rep_lp1["relation"] == "at_cut" and rep_lp1["changes"] == [], rep_lp1
+        rep_lp2 = run_json("inspect", lp_core2 / "core.sqlite", lp_ckpt, *lineage_args(lp_cut2))
+        assert rep_lp2["relation"] == "at_cut" and rep_lp2["changes"] == [], rep_lp2
+        cli_lp2 = run_ctl_json("checkpoint", "survivor", lp_ckpt, *lineage_args(lp_cut2),
+                               lp_core2 / "core.sqlite", env=no_profile_env())
+        assert cli_lp2 == rep_lp2
+
+        # 11i. Removing all eleven historical envelopes defining a proposal
+        # passage's sole target is refused with recovery_required against both
+        # an intact Core and a broken Core lacking the same historical context.
+        mp_ckpt = root / "surv-mp-ckpt"
+        shutil.copytree(hs_ckpt, mp_ckpt, symlinks=True)
+        mp_cut = json.loads(json.dumps(hs_cut))
+        mp_ns = mp_ckpt / f"{mp_cut['installation']}_{mp_cut['core_origin']}_{mp_cut['history_origin']}"
+        mp_seg = mp_ns / f"{mp_cut['tip']['generation']}.mlb"
+        mp_dumped = [json.loads(line) for line in subprocess.run(
+            [str(codec), "dump", str(mp_seg), "--profile", "muzaiten"],
+            capture_output=True, text=True, check=True, timeout=60,
+        ).stdout.splitlines()]
+        mp_stripped = []
+        mp_removed = 0
+        for row in mp_dumped:
+            if "trailer" in row:
+                continue
+            if "ext" in row and row["ext"]["kind"] == "org.muzaiten.recovery-historical-section/1":
+                mp_removed += 1
+                continue
+            mp_stripped.append(row)
+        assert mp_removed == 11, mp_removed
+        mp_new_sha = run("encode-mlb", mp_seg, input_bytes="".join(
+            json.dumps(r, separators=(",", ":")) + "\n" for r in mp_stripped).encode()).strip()
+        mp_old_sha = mp_cut["tip"]["sha256"]
+        mp_manifest = mp_ns / "current.cbor"
+        mp_manifest.write_bytes(mp_manifest.read_bytes().replace(
+            bytes.fromhex(mp_old_sha), bytes.fromhex(mp_new_sha)))
+        mp_cut["tip"]["sha256"] = mp_new_sha
+        mp_cut["segments"][-1]["sha256"] = mp_new_sha
+
+        for label, core_copy in (("intact", hs_exact), ("broken", hs_lost)):
+            run("inspect", core_copy / "core.sqlite", mp_ckpt, *lineage_args(mp_cut),
+                status=2, contains="recovery_required:")
+            run_ctl("checkpoint", "survivor", mp_ckpt, *lineage_args(mp_cut),
+                    core_copy / "core.sqlite", status=1, contains="absent from the checkpoint",
+                    env=no_profile_env())
+
+        # 11j. A two-segment legacy chain with one current occurrence (12), two
+        # former occurrences (11 and 13), and nine controls followed by a
+        # rowless legacy retirement preserves every former and inspects at_cut.
+        s_occ_13 = make_id("occurrence", 13)
+        s_rev_32 = make_id("revision", 32)
+        s_ep_3 = make_id("episode", 3)
+        mf_sec = dict(s_full_sec, revision=s_rev_32)
+        mf_rows = [
+            {"occurrence": {"id": s_occ_12, "recording": RECORDING_A, "status": "resolved",
+                            "display": {"title": "Track 12"}, "source": {"source": 0, "row": "r-12"}}},
+            {"former": {"id": s_occ_11, "recording": RECORDING_A, "status": "resolved",
+                        "display": {"title": "Track 11"}, "source": {"source": 0, "row": "r-11"}}},
+            {"former": {"id": s_occ_13, "recording": RECORDING_A, "status": "resolved",
+                        "display": {"title": "Track 13"}, "source": {"source": 0, "row": "r-13"}}},
+            {"version": {"id": s_ver_30, "sources": [0], "observed": [0, 1, 2]}},
+            {"version": {"id": s_ver_31, "sources": [0], "after_revision": 1, "observed": [0]}},
+            {"revision": {"id": s_rev_30, "cause": "first-source-version", "order": [0, 1, 2], "version": 0}},
+            {"revision": {"id": s_rev_31, "cause": "remove", "order": [[0, 1], [2, 1]], "occurrence": 1}},
+            {"revision": {"id": s_rev_32, "cause": "remove", "order": [[0, 1]], "occurrence": 2}},
+            {"trace": {"occurrence": 0, "episodes": [{"id": s_ep_1, "version": 0}]}},
+            {"trace": {"occurrence": 1, "episodes": [{"id": s_ep_2, "version": 0, "closed": 1}]}},
+            {"trace": {"occurrence": 2, "episodes": [{"id": s_ep_3, "version": 0, "closed": 2}]}},
+            {"baseline": {"order": [0, 1, 2]}},
+        ]
+        mf_prof = root / "surv-legacy-two-formers"
+        mf_gen = run("mint").strip()
+        run_json("init", mf_prof, mf_gen)
+        mf_env = selected_env(mf_prof, mf_gen)
+        mf_a = write_mlb("mf-a", 790, mf_sec, mf_rows, shared=[s_rec])
+        mf_ret = write_mlb("mf-ret", 791, {
+            "kind": "playlist", "playlist": s_playlist, "revision": s_rev_32,
+            "base_revision": s_rev_32, "retired": True, "name": "Retired",
+        }, parents=[mf_a])
+        assert imp_mlb(mf_env, mf_a)["playlists"] == 1
+        mf_ckpt = root / "surv-mf-ckpt"
+        mf_ckpt.mkdir(mode=0o700)
+        assert run_json("checkpoint", mf_prof, mf_gen, mf_ckpt, "advance")["published"]
+        assert imp_mlb(mf_env, mf_a, mf_ret)["playlists"] == 1
+        mf_cut2 = run_json("checkpoint", mf_prof, mf_gen, mf_ckpt, "advance")
+        assert len(mf_cut2["segments"]) == 2
+        mf_ns = mf_ckpt / f"{mf_cut2['installation']}_{mf_cut2['core_origin']}_{mf_cut2['history_origin']}"
+        mf_seg1 = mf_ns / f"{mf_cut2['segments'][0]['generation']}.mlb"
+        mf_seg2 = mf_ns / f"{mf_cut2['segments'][1]['generation']}.mlb"
+        mf_seg2_rows = [json.loads(line) for line in subprocess.run(
+            [str(codec), "dump", str(mf_seg2), "--base", str(mf_seg1), "--profile", "muzaiten"],
+            capture_output=True, text=True, check=True, timeout=60,
+        ).stdout.splitlines()]
+        mf_rowless = [
+            row for row in mf_seg2_rows
+            if "trailer" not in row
+            and not (
+                "ext" in row
+                and row["ext"]["kind"] in (
+                    "org.muzaiten.recovery-section-archive/1",
+                    "org.muzaiten.recovery-retired-section-row/1",
+                )
+            )
+        ]
+        mf_seg2_sha = run("encode-mlb", mf_seg2, input_bytes="".join(
+            json.dumps(r, separators=(",", ":")) + "\n" for r in mf_rowless).encode()).strip()
+        mf_manifest = mf_ns / "current.cbor"
+        mf_manifest.write_bytes(mf_manifest.read_bytes().replace(
+            bytes.fromhex(mf_cut2["segments"][1]["sha256"]), bytes.fromhex(mf_seg2_sha)))
+        mf_cut2["segments"][1]["sha256"] = mf_seg2_sha
+        mf_cut2["tip"]["sha256"] = mf_seg2_sha
+
+        mf_core = root / "surv-mf-core"
+        shutil.copytree(gen_dir(mf_prof, mf_gen), mf_core)
+        remove_peer(mf_core, "history")
+        rep_mf = run_json("inspect", mf_core / "core.sqlite", mf_ckpt, *lineage_args(mf_cut2))
+        assert rep_mf["relation"] == "at_cut" and rep_mf["changes"] == [], rep_mf
+        cli_mf = run_ctl_json("checkpoint", "survivor", mf_ckpt, *lineage_args(mf_cut2),
+                              mf_core / "core.sqlite", env=no_profile_env())
+        assert cli_mf == rep_mf
+        mf_restored = root / "surv-mf-restored"
+        mf_res = run_json("restore", mf_ckpt, *lineage_args(mf_cut2), mf_restored, "restore-mf-1")
+        with sqlite3.connect(gen_dir(mf_restored, mf_res["installation"]) / "core.sqlite") as mdb:
+            occ_rows = mdb.execute(
+                "SELECT i.public_id, o.current, o.place FROM occurrence o JOIN identity i ON i.rid=o.occurrence_rid "
+                "ORDER BY o.current DESC, o.place, i.public_id"
+            ).fetchall()
+            hist_count = mdb.execute("SELECT count(*) FROM playlist_history").fetchone()[0]
+            assert occ_rows == [(s_occ_12, 1, 0), (s_occ_11, 0, None), (s_occ_13, 0, None)], occ_rows
+            assert hist_count == 9, hist_count
+
     print("Verified Core and History survivor inspection, CLI route, genre settings, bounded pending work, lock preservation, WAL/journal/witness recovery and refusal preservation")
 
 

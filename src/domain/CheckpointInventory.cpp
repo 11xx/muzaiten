@@ -165,8 +165,10 @@ void sortArchiveSnapshotRows(std::vector<ArchiveSnapshotRow> &rows)
         const int gb = archiveRowGroup(b.kind);
         if (ga != gb) return ga < gb;
         if (ga == 1) {
-            const auto idA = std::string(textMember(decodeRecord(a.body), "id"));
-            const auto idB = std::string(textMember(decodeRecord(b.body), "id"));
+            const auto valA = decodeRecord(a.body);
+            const auto valB = decodeRecord(b.body);
+            const auto idA = textMember(valA, "id");
+            const auto idB = textMember(valB, "id");
             if (idA != idB) return idA < idB;
             return a.body < b.body;
         }
@@ -334,6 +336,7 @@ CheckpointInventory::CheckpointInventory(std::uint64_t budget)
         CREATE TABLE proposal_target(id TEXT PRIMARY KEY) WITHOUT ROWID;
         CREATE TABLE historical_target(id TEXT PRIMARY KEY) WITHOUT ROWID;
         CREATE TABLE passage_section_target(id TEXT PRIMARY KEY) WITHOUT ROWID;
+        CREATE TABLE passage_missing_target(detail TEXT PRIMARY KEY) WITHOUT ROWID;
         CREATE TABLE extension_target(key TEXT,target TEXT,kind INTEGER,PRIMARY KEY(key,target)) WITHOUT ROWID;
         CREATE INDEX extension_target_reverse ON extension_target(target,key);
         CREATE TABLE listen_place(id TEXT PRIMARY KEY, place TEXT NOT NULL) WITHOUT ROWID;
@@ -379,21 +382,76 @@ void CheckpointInventory::archivePortable(std::string_view name, std::string_vie
 
 void CheckpointInventory::collectPortable(const Database &core, std::string_view origin, const Check &check)
 {
+    const auto parseCarrier = [](std::string_view name) {
+        if (name == "mzt") return Carrier::Mzt;
+        if (name == "mhm") return Carrier::Mhm;
+        if (name == "mlb") return Carrier::Mlb;
+        fail(CoreErrorCode::RecoveryRequired, "Unknown portable passage carrier");
+    };
+    std::set<std::pair<Carrier, std::string>> visitedExt;
+    std::function<void(Carrier, const Value &)> checkPassageTargets = [&](Carrier format, const Value &extBody) {
+        for (const auto &targetVal : items(member(extBody, "about"))) {
+            check();
+            const auto target = std::string(asText(targetVal));
+            const auto kind = prefix(target);
+            if (!carrierRequiresTarget(format, kind)) continue;
+            if (oneOf(kind, "occurrence|version|revision|proposal|episode")) {
+                write(db, "INSERT OR IGNORE INTO passage_section_target VALUES(?1)", target);
+                continue;
+            }
+            if (kind == "ext") {
+                Query extRow(core, R"(SELECT r.body FROM identity i JOIN record r USING(rid)
+                    WHERE i.public_id=?1 AND r.kind='ext')", target);
+                if (!extRow.next()) {
+                    write(db, "INSERT OR IGNORE INTO passage_missing_target VALUES(?1)",
+                        "Cannot publish checkpoint losslessly. An extension targets an extension absent from the checkpoint");
+                    continue;
+                }
+                if (!visitedExt.emplace(format, target).second) continue;
+                checkPassageTargets(format, decodeRecord(extRow.bytes(0)));
+                continue;
+            }
+            if (kind == "playlist") {
+                if (!Query(db, "SELECT 1 FROM section WHERE side=0 AND id=?1 AND kind=18 LIMIT 1", target).next())
+                    write(db, "INSERT OR IGNORE INTO passage_missing_target VALUES(?1)",
+                        "Cannot publish checkpoint losslessly. An extension targets a playlist absent from the checkpoint");
+                continue;
+            }
+            if (kind == "track") {
+                if (!Query(core, R"(SELECT 1 FROM identity i JOIN track t ON t.track_rid=i.rid
+                        WHERE i.public_id=?1 LIMIT 1)", target).next())
+                    write(db, "INSERT OR IGNORE INTO passage_missing_target VALUES(?1)",
+                        "Cannot publish checkpoint losslessly. An extension targets a track absent from the checkpoint");
+                continue;
+            }
+            std::optional<RecordKind> recKind;
+            try {
+                recKind = recordKind(kind);
+            } catch (const CodecError &) {
+                recKind.reset();
+            }
+            if (!recKind || !Query(db, "SELECT 1 FROM fact WHERE side=0 AND kind=?1 AND key=?2 LIMIT 1",
+                    rank(*recKind), target).next())
+                write(db, "INSERT OR IGNORE INTO passage_missing_target VALUES(?1)",
+                    "Cannot publish checkpoint losslessly. An extension targets a record absent from the checkpoint");
+        }
+    };
+
     Query passages(core, R"(SELECT lower(hex(s.digest)),s.carrier,s.scope,p.seq,p.body FROM ops_portable_scope s
         JOIN ops_portable_extension_source p USING(digest))");
     while (passages.next()) {
         check();
+        const auto carrierName = passages.text(1);
+        const auto passageCarrier = parseCarrier(carrierName);
         auto value = object();
         setMember(value, "digest", stringValue(passages.text(0)));
-        setMember(value, "carrier", stringValue(passages.text(1)));
+        setMember(value, "carrier", stringValue(carrierName));
         setMember(value, "scope", decodeRecord(passages.bytes(2)));
         setMember(value, "sequence", signedNumber(passages.integer(3)));
         auto passageBody = decodeRecord(passages.bytes(4));
-        for (const auto &target : items(member(passageBody, "about"))) {
-            const auto targetId = asText(target);
-            if (oneOf(prefix(targetId), "occurrence|version|revision|proposal|episode"))
-                write(db, "INSERT OR IGNORE INTO passage_section_target VALUES(?1)", targetId);
-        }
+        if (const auto extId = textMember(passageBody, "id"); !extId.empty())
+            visitedExt.emplace(passageCarrier, std::string(extId));
+        checkPassageTargets(passageCarrier, passageBody);
         setMember(value, "body", std::move(passageBody));
         archivePortable("org.muzaiten.recovery-portable-passage/1", origin, std::move(value));
     }
@@ -405,45 +463,57 @@ void CheckpointInventory::collectPortable(const Database &core, std::string_view
         LEFT JOIN ops_portable_proposal_segment g USING(playlist_rid,digest))");
     while (proposals.next()) {
         check();
-        const auto payload = [&](std::string_view kind, RowId seq, ByteView body) {
-            auto value = object();
-            setMember(value, "digest", stringValue(proposals.text(1)));
-            setMember(value, "record", stringValue(kind));
-            setMember(value, "sequence", signedNumber(seq));
-            setMember(value, "body", decodeRecord(body));
-            return value;
-        };
-        auto header = payload("header", -1, proposals.bytes(2));
-        setMember(header, "retired", Value{proposals.integer(3) != 0});
+        const auto playlistId = std::string(proposals.text(0));
+        const auto digestHex = std::string(proposals.text(1));
+        const bool retired = proposals.integer(3) != 0;
         if (proposals.null(4)) fail(CoreErrorCode::RecoveryRequired, "Portable order proposal has no source carrier");
         const auto carrier = static_cast<Carrier>(proposals.integer(4));
+        const auto headerBody = decodeRecord(proposals.bytes(2));
+
+        std::vector<HistoricalSectionRow> orderedRows;
+        {
+            Query rows(core, R"(SELECT kind,seq,body FROM ops_portable_proposal_record WHERE playlist_rid=?1 AND digest=?2
+                ORDER BY seq)", proposals.integer(5), proposals.bytes(6));
+            while (rows.next()) {
+                check();
+                const auto raw = rows.bytes(2);
+                orderedRows.push_back({recordKind(rows.text(0)), rows.integer(1), {raw.begin(), raw.end()}});
+            }
+        }
+        validatePortableProposal(carrier, playlistId, headerBody, retired, orderedRows,
+            check, CoreErrorCode::RecoveryRequired);
+
+        auto header = object();
+        setMember(header, "digest", stringValue(digestHex));
+        setMember(header, "record", stringValue("header"));
+        setMember(header, "sequence", signedNumber(-1));
+        setMember(header, "body", decodeRecord(proposals.bytes(2)));
+        setMember(header, "retired", Value{retired});
         setMember(header, "carrier", stringValue(carrier == Carrier::Mzt ? "mzt" : "mlb"));
         if (!proposals.null(7))
             setMember(header, "segment", stringValue(proposals.text(7)));
         constexpr auto proposalKind = "org.muzaiten.recovery-portable-order-proposal/1";
-        archivePortable(proposalKind, proposals.text(0), std::move(header));
-        Query rows(core, R"(SELECT kind,seq,body FROM ops_portable_proposal_record WHERE playlist_rid=?1 AND digest=?2
-            ORDER BY seq)", proposals.integer(5), proposals.bytes(6));
-        while (rows.next()) {
+        archivePortable(proposalKind, playlistId, std::move(header));
+
+        for (const auto &entry : orderedRows) {
             check();
-            const auto recKind = recordKind(rows.text(0));
-            auto recBody = decodeRecord(rows.bytes(2));
-            if (recKind == Occurrence || recKind == Former || recKind == Version
-                || recKind == Revision || recKind == Proposal) {
+            auto recBody = decodeRecord(entry.body);
+            if (entry.kind == Occurrence || entry.kind == Former || entry.kind == Version
+                || entry.kind == Revision || entry.kind == Proposal) {
                 if (const auto recId = textMember(recBody, "id"); !recId.empty())
                     write(db, "INSERT OR IGNORE INTO proposal_target VALUES(?1)", recId);
-            } else if (recKind == Trace) {
+            } else if (entry.kind == Trace) {
                 for (const auto &episode : items(member(recBody, "episodes"))) {
                     if (const auto epId = textMember(episode, "id"); !epId.empty())
                         write(db, "INSERT OR IGNORE INTO proposal_target VALUES(?1)", epId);
                 }
             }
             auto value = object();
-            setMember(value, "digest", stringValue(proposals.text(1)));
-            setMember(value, "record", stringValue(rows.text(0)));
-            setMember(value, "sequence", signedNumber(rows.integer(1)));
+            setMember(value, "digest", stringValue(digestHex));
+            setMember(value, "record", stringValue(recordName(entry.kind)));
+            setMember(value, "sequence", signedNumber(entry.seq));
             setMember(value, "body", std::move(recBody));
-            archivePortable(proposalKind, proposals.text(0), std::move(value));
+            archivePortable(proposalKind, playlistId, std::move(value));
         }
     }
 
@@ -612,6 +682,12 @@ void CheckpointInventory::collectSections(const Database &core, const Check &che
                 section(Held, id, ctrlRow.kind, ctrlRow.seq, {}, encodeNamed(ctrlRow.kind, body));
             }
         }
+        sortArchiveSnapshotRows(archiveRows);
+        std::vector<HistoricalSectionRow> unitRows;
+        unitRows.reserve(archiveRows.size());
+        for (const auto &entry : archiveRows)
+            unitRows.push_back({entry.kind, entry.seq, entry.body});
+        validateArchivedSectionRows(header, retired, unitRows, check, CoreErrorCode::RecoveryRequired);
         recordArchiveSnapshot(id, retired, archiveRows);
     }
 }
@@ -926,19 +1002,6 @@ void CheckpointInventory::pruneExtensions(const std::function<bool()> &cancelled
     check();
     ScanProgress progress(db, check);
     try {
-        // Refuse lossy publication if a retained portable extension passage targets
-        // a section record absent from live sections, replayed ancestors, archives,
-        // proposals, and preserved historical section contexts.
-        if (Query(db, R"(SELECT 1 FROM passage_section_target p
-                WHERE NOT EXISTS(SELECT 1 FROM place pl WHERE pl.id=p.id)
-                  AND NOT EXISTS(SELECT 1 FROM section_target st WHERE st.id=p.id)
-                  AND NOT EXISTS(SELECT 1 FROM archived_target at WHERE at.id=p.id)
-                  AND NOT EXISTS(SELECT 1 FROM proposal_target pt WHERE pt.id=p.id)
-                  AND NOT EXISTS(SELECT 1 FROM historical_target ht WHERE ht.id=p.id)
-                LIMIT 1)").next()) {
-            fail(CoreErrorCode::RecoveryRequired,
-                "Cannot publish checkpoint losslessly. An extension targets a section record absent from the checkpoint");
-        }
         Transaction tx(db);
         db.exec(R"(WITH RECURSIVE missing(key) AS (
             SELECT e.key FROM extension_target e WHERE
@@ -955,6 +1018,28 @@ void CheckpointInventory::pruneExtensions(const std::function<bool()> &cancelled
     } catch (...) {
         if (progress.failure) std::rethrow_exception(progress.failure);
         throw;
+    }
+}
+
+void CheckpointInventory::validatePassages(const std::function<bool()> &cancelled) const
+{
+    const Check check = [&] { cancel(cancelled); };
+    check();
+    Query missingNonSection(db, "SELECT detail FROM passage_missing_target ORDER BY detail LIMIT 1");
+    if (missingNonSection.next())
+        fail(CoreErrorCode::RecoveryRequired, std::string(missingNonSection.text(0)));
+    // Refuse lossy publication if a retained portable extension passage targets
+    // a section record absent from live sections, replayed ancestors, archives,
+    // proposals, and preserved historical section contexts.
+    if (Query(db, R"(SELECT 1 FROM passage_section_target p
+            WHERE NOT EXISTS(SELECT 1 FROM place pl WHERE pl.id=p.id)
+              AND NOT EXISTS(SELECT 1 FROM section_target st WHERE st.id=p.id)
+              AND NOT EXISTS(SELECT 1 FROM archived_target at WHERE at.id=p.id)
+              AND NOT EXISTS(SELECT 1 FROM proposal_target pt WHERE pt.id=p.id)
+              AND NOT EXISTS(SELECT 1 FROM historical_target ht WHERE ht.id=p.id)
+            LIMIT 1)").next()) {
+        fail(CoreErrorCode::RecoveryRequired,
+            "Cannot publish checkpoint losslessly. An extension targets a section record absent from the checkpoint");
     }
 }
 

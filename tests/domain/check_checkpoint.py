@@ -1,6 +1,7 @@
 """Exercise the actual isolated writer, domain commands and a fresh CLI reader."""
 
 from contextlib import closing
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import select
 import shutil
 import signal
 import sqlite3
+import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -1344,6 +1346,118 @@ def retired_section_lineage_and_archive_integrity(root):
         run(codec, path, *base_args, "--profile", "muzaiten")
         return path, digest, gen
 
+    def make_mhm(tag, num, listener, history, contents=()):
+        path = base_dir / f"{tag}.mhm"
+        gen = make_id("generation", num)
+        head = {
+            "format": "mhm",
+            "version": 1,
+            "draft": 4,
+            "profile": "private",
+            "generation": gen,
+            "origin": "origin_00000000000000000000000001",
+            "created_at": num * 100,
+            "coverage": {"current_state": "complete", "causal_history": "complete"},
+            "selection": {"listeners": [listener], "histories": [history]},
+            "inventory": {"listeners": [listener], "histories": [history]},
+        }
+        rows = [{"header": head}, *contents]
+        raw = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows).encode()
+        digest = run(caller, path, "unused", "encode-mhm", input_bytes=raw).strip()
+        run(codec, path, "--profile", "muzaiten")
+        return path, digest, gen
+
+    def encode_cbor_bytes(data: bytes) -> bytes:
+        n = len(data)
+        if n < 24:
+            return bytes([0x40 | n]) + data
+        if n < 256:
+            return bytes([0x58, n]) + data
+        return bytes([0x59]) + struct.pack(">H", n) + data
+
+    def encode_cbor_text(text: str) -> bytes:
+        raw = text.encode("utf-8")
+        n = len(raw)
+        if n < 24:
+            return bytes([0x60 | n]) + raw
+        if n < 256:
+            return bytes([0x78, n]) + raw
+        return bytes([0x79]) + struct.pack(">H", n) + raw
+
+    def encode_cbor_int(n: int) -> bytes:
+        if n >= 0:
+            if n < 24:
+                return bytes([n])
+            if n < 256:
+                return bytes([0x18, n])
+            return bytes([0x19]) + struct.pack(">H", n)
+        v = -1 - n
+        if v < 24:
+            return bytes([0x20 | v])
+        if v < 256:
+            return bytes([0x38, v])
+        return bytes([0x39]) + struct.pack(">H", v)
+
+    def encode_cbor_array(items_bytes: list[bytes]) -> bytes:
+        n = len(items_bytes)
+        if n < 24:
+            prefix = bytes([0x80 | n])
+        elif n < 256:
+            prefix = bytes([0x98, n])
+        else:
+            prefix = bytes([0x99]) + struct.pack(">H", n)
+        return prefix + b"".join(items_bytes)
+
+    def archive_snapshot_digest(entries):
+        def sort_key(item):
+            rec, seq, raw_body = item
+            group = 0 if rec == "occurrence" else 1 if rec == "former" else 2
+            if group == 1:
+                return (group, decode_cbor(raw_body).get("id", ""), raw_body)
+            return (group, seq, rec, raw_body)
+
+        h = hashlib.sha256(b"org.muzaiten.recovery-section-archive/1")
+        for rec, seq, raw_body in sorted(entries, key=sort_key):
+            h.update(encode_cbor_array([
+                encode_cbor_text(rec),
+                encode_cbor_int(seq),
+                encode_cbor_bytes(raw_body),
+            ]))
+        return h.hexdigest()
+
+    def rewrite_tip(app, summary, transform):
+        rows = [json.loads(line) for line in run(
+            codec, "dump", *app.with_base(summary), "--profile", "muzaiten"
+        ).splitlines()]
+        rewritten = transform([r for r in rows if "trailer" not in r])
+        payload = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rewritten).encode()
+        files = app.files(summary)
+        new_sha = run(caller, files[-1], "unused", "encode-mlb", input_bytes=payload).strip()
+        old_sha = point(summary)["sha256"]
+        manifest = app.directory(summary) / "current.cbor"
+        manifest.write_bytes(manifest.read_bytes().replace(bytes.fromhex(old_sha), bytes.fromhex(new_sha)))
+        updated = deepcopy(summary)
+        updated["segments"][-1]["sha256"] = new_sha
+        assert app.verify(updated)["segments"] == updated["segments"]
+        return updated
+
+    def inspect_lone_core(app, summary, label, *, status=0, contains=None):
+        surv_dir = base_dir / f"surv-{label}"
+        shutil.copytree(app.profile / "data" / "generations" / app.generation, surv_dir)
+        for suffix in ("", "-wal", "-shm", "-journal", ".accepted", ".lock"):
+            peer = surv_dir / f"history.sqlite{suffix}"
+            if peer.exists() or peer.is_symlink():
+                peer.unlink()
+        tip = point(summary)
+        no_prof = dict(os.environ, MUZAITEN_STATE_ROOT=str(base_dir / "absent-profile"),
+                       MUZAITEN_STORE_GENERATION="unavailable")
+        out = run(
+            ctl, "--json", "checkpoint", "survivor", app.folder, *lineage(summary),
+            tip["generation"], tip["sha256"], surv_dir / "core.sqlite",
+            env=no_prof, status=status, contains=contains,
+        )
+        return json.loads(out) if status == 0 and out else None
+
     def retired_sec(base=rev_2, rev=rev_2, **extra):
         return dict(kind="playlist", playlist=playlist_id, revision=rev, base_revision=base,
                     retired=True, name="Retired", **extra)
@@ -1696,20 +1810,42 @@ def retired_section_lineage_and_archive_integrity(root):
             assert header["revision"] == rev_2 and [p[0] for p in places] == [occ_active, occ_former] and len(history) == 8
 
     # 7. Partially archived occurrence sets with out-of-bounds control indices
-    # are refused when backed by an authoritative archive manifest, while
-    # pre-manifest legacy archives recover missing places from a verified active
-    # ancestor when available and refuse restore when no ancestor can supply them.
+    # are refused at capture and when backed by an authoritative archive
+    # manifest, while pre-manifest legacy archives recover missing places from
+    # a verified active ancestor when available and refuse restore otherwise.
+    def drop_former_from_manifest(rows):
+        remaining_entries = []
+        out = []
+        removed = 0
+        for row in rows:
+            ext = row.get("ext")
+            if ext and ext["kind"] == "org.muzaiten.recovery-retired-section-row/1":
+                val = ext["value"]
+                if val.get("record") == "former" and decode_cbor(bytes.fromhex(val["body"]["$bytes"])).get("id") == occ_former:
+                    removed += 1
+                    continue
+                remaining_entries.append((val["record"], val["sequence"], bytes.fromhex(val["body"]["$bytes"])))
+            out.append(row)
+        assert removed == 1, removed
+        new_snap = archive_snapshot_digest(remaining_entries)
+        for row in out:
+            ext = row.get("ext")
+            if not ext:
+                continue
+            if ext["kind"] == "org.muzaiten.recovery-section-archive/1":
+                ext["value"]["count"] = len(remaining_entries)
+                ext["value"]["snapshot"] = new_snap
+            elif ext["kind"] == "org.muzaiten.recovery-retired-section-row/1":
+                ext["value"]["snapshot"] = new_snap
+        return out
+
     part_app = new_app("f7-partial-recover")
     assert imp(part_app, base_full)["playlists"] == 1
     assert part_app.write()["published"]
     assert imp(part_app, base_full, base_retire)["playlists"] == 1
-    with closing(sqlite3.connect(core_path(part_app))) as db:
-        with db:
-            db.execute("DELETE FROM occurrence WHERE occurrence_rid=(SELECT rid FROM identity WHERE public_id=?)",
-                       (occ_former,))
-        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    part_seg2_manifest = part_app.write()
-    assert part_seg2_manifest["published"] and len(part_seg2_manifest["segments"]) == 2
+    part_valid_seg2 = part_app.write()
+    assert part_valid_seg2["published"] and len(part_valid_seg2["segments"]) == 2
+    part_seg2_manifest = rewrite_tip(part_app, part_valid_seg2, drop_former_from_manifest)
     part_refused_dest = base_dir / "f7-manifest-refused"
     restore_pair(part_app, part_seg2_manifest, part_refused_dest, "op-f7-manifest-refuse",
                  status=1, contains="out of range")
@@ -1727,17 +1863,21 @@ def retired_section_lineage_and_archive_integrity(root):
     no_ext_ret = make_mlb("f7-noext-ret", 71, retired_sec(), parents=[no_ext_full])
     corrupt_app = new_app("f7-partial-refuse")
     assert imp(corrupt_app, no_ext_full, no_ext_ret)["playlists"] == 1
+    corrupt_valid_root = corrupt_app.write()
+    assert corrupt_valid_root["published"] and len(corrupt_valid_root["segments"]) == 1
+    corrupt_tampered = rewrite_tip(corrupt_app, corrupt_valid_root, drop_former_from_manifest)
+    refused_dest = base_dir / "f7-refused-restore"
+    restore_pair(corrupt_app, corrupt_tampered, refused_dest, "op-f7-refuse", status=1,
+                 contains="out of range")
+    assert not (refused_dest / "data" / "generations").exists(), "Refused restore must not install a generation"
     with closing(sqlite3.connect(core_path(corrupt_app))) as db:
         with db:
             db.execute("DELETE FROM occurrence WHERE occurrence_rid=(SELECT rid FROM identity WHERE public_id=?)",
                        (occ_former,))
         db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    corrupt_root = corrupt_app.write()
-    assert corrupt_root["published"] and len(corrupt_root["segments"]) == 1
-    refused_dest = base_dir / "f7-refused-restore"
-    restore_pair(corrupt_app, corrupt_root, refused_dest, "op-f7-refuse", status=1,
-                 contains="out of range")
-    assert not (refused_dest / "data" / "generations").exists(), "Refused restore must not install a generation"
+    corrupt_app.folder = base_dir / "f7-capture-refuse-ckpt"
+    corrupt_app.folder.mkdir(mode=0o700)
+    corrupt_app.write(status=1, contains="out of range")
 
     # 8. Active playlist updates retain History-referenced prior occurrences as
     # formers with preserved source context and remapped active controls, and
@@ -2693,22 +2833,6 @@ def retired_section_lineage_and_archive_integrity(root):
     # 33. Own-library restore refuses a checkpoint whose portable extension
     # passage lacks its target (single historical proposal row removed, all
     # historical envelopes removed, or a chained extension target removed).
-    def rewrite_tip(app, summary, transform):
-        rows = [json.loads(line) for line in run(
-            codec, "dump", *app.with_base(summary), "--profile", "muzaiten"
-        ).splitlines()]
-        rewritten = transform([r for r in rows if "trailer" not in r])
-        payload = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rewritten).encode()
-        files = app.files(summary)
-        new_sha = run(caller, files[-1], "unused", "encode-mlb", input_bytes=payload).strip()
-        old_sha = point(summary)["sha256"]
-        manifest = app.directory(summary) / "current.cbor"
-        manifest.write_bytes(manifest.read_bytes().replace(bytes.fromhex(old_sha), bytes.fromhex(new_sha)))
-        updated = deepcopy(summary)
-        updated["segments"][-1]["sha256"] = new_sha
-        assert app.verify(updated)["segments"] == updated["segments"]
-        return updated
-
     p33_ext_prop = {"ext": {"id": make_id("ext", 330), "kind": "org.example.f33-prop/1",
                             "class": "personal", "about": [prop_1], "value": "prop-note"}}
     p33_ext_chain = {"ext": {"kind": "org.example.f33-chain/1", "class": "personal",
@@ -2797,7 +2921,7 @@ def retired_section_lineage_and_archive_integrity(root):
     restore_pair(h34_restore_app, h34_tampered, h34_dest, "op-f34-hist", status=1, contains="HIST-EPISODE")
     assert not (h34_dest / "data" / "generations").exists()
 
-    h34_ret_app = new_app("f34-ret-restore")
+    h34_ret_app = new_app("f34-ret-capture-refuse")
     assert imp(h34_ret_app, no_ext_full, no_ext_ret)["playlists"] == 1
     with closing(sqlite3.connect(core_path(h34_ret_app))) as db:
         with db:
@@ -2810,10 +2934,42 @@ def retired_section_lineage_and_archive_integrity(root):
             db.execute("UPDATE playlist_history SET body=? WHERE playlist_rid=? AND seq=?",
                        (mutate_former_trace_version(former_trace[1]), rid, former_trace[0]))
         db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    h34_ret_ckpt = h34_ret_app.write()
+    h34_ret_app.write(status=1, contains="HIST-EPISODE")
+
+    h34_ret_restore_app = new_app("f34-ret-restore-refuse")
+    assert imp(h34_ret_restore_app, no_ext_full, no_ext_ret)["playlists"] == 1
+    h34_ret_valid = h34_ret_restore_app.write()
+
+    def mutate_retired_trace(rows):
+        entries = []
+        changed = False
+        for row in rows:
+            ext = row.get("ext")
+            if ext and ext["kind"] == "org.muzaiten.recovery-retired-section-row/1":
+                val = ext["value"]
+                raw_body = bytes.fromhex(val["body"]["$bytes"])
+                if val.get("record") == "trace" and ep_2.encode() in raw_body:
+                    raw_body = mutate_former_trace_version(raw_body)
+                    val["body"]["$bytes"] = raw_body.hex()
+                    changed = True
+                entries.append((val["record"], val["sequence"], raw_body))
+        assert changed
+        new_snap = archive_snapshot_digest(entries)
+        for row in rows:
+            ext = row.get("ext")
+            if not ext:
+                continue
+            if ext["kind"] == "org.muzaiten.recovery-section-archive/1":
+                ext["value"]["snapshot"] = new_snap
+            elif ext["kind"] == "org.muzaiten.recovery-retired-section-row/1":
+                ext["value"]["snapshot"] = new_snap
+        return rows
+
+    h34_ret_tampered = rewrite_tip(h34_ret_restore_app, h34_ret_valid, mutate_retired_trace)
     h34_ret_dest = base_dir / "f34-ret-restore-refused"
-    restore_pair(h34_ret_app, h34_ret_ckpt, h34_ret_dest, "op-f34-ret", status=1, contains="HIST-EPISODE")
+    restore_pair(h34_ret_restore_app, h34_ret_tampered, h34_ret_dest, "op-f34-ret", status=1, contains="HIST-EPISODE")
     assert not (h34_ret_dest / "data" / "generations").exists()
+    inspect_lone_core(h34_ret_restore_app, h34_ret_tampered, "f34-ret-tampered", status=1, contains="HIST-EPISODE")
 
     # 35. Refining a historyless playlist with an identical two-slot source table
     # (or prefix / higher-multiplicity source table) preserves distinct source
@@ -2866,6 +3022,248 @@ def retired_section_lineage_and_archive_integrity(root):
     assert dp_dumped[0]["header"]["sources"] == [src_a, src_a, src_b], dp_dumped[0]
     assert [r["version"]["sources"] for r in dp_dumped if "version" in r] == [[0, 1], [0, 1]], dp_dumped
     assert [r["former"]["source"]["source"] for r in dp_dumped if "former" in r] == [1], dp_dumped
+
+    # 36. Valid private MHM imports with extensions referencing a selected listen
+    # and an external playlist or external occurrence advance, verify, restore
+    # twice, inspect at_cut, and preserve the external identifiers, while missing
+    # targets required by MHM are still refused.
+    mhm_listener = make_id("listener", 360)
+    mhm_history = make_id("history", 360)
+    mhm_listen = make_id("listen", 360)
+    mhm_rec = make_id("recording", 360)
+    mhm_ext_playlist = make_id("playlist", 9360)
+    mhm_ext_occ = make_id("occurrence", 9360)
+    mhm_base_rows = [
+        {"recording": {"id": mhm_rec, "title": "MHM Track"}},
+        {"history": {"id": mhm_history, "listener": mhm_listener, "kind": "native"}},
+        {"listen": {
+            "id": mhm_listen, "history": mhm_history,
+            "origin": "origin_00000000000000000000000001",
+            "at": {"utc": 1000, "anchor": "start", "precision": "millisecond"},
+            "recording": mhm_rec, "witness": "native-player",
+        }},
+    ]
+    for label, ext_target, num in (
+        ("ext-playlist", mhm_ext_playlist, 360),
+        ("ext-occurrence", mhm_ext_occ, 361),
+    ):
+        mhm_ext_row = {"ext": {
+            "id": make_id("ext", num),
+            "kind": f"org.example.mhm-{label}/1",
+            "class": "personal",
+            "about": [mhm_listen, ext_target],
+            "value": f"note-{label}",
+        }}
+        mhm_doc = make_mhm(f"f36-{label}", num, mhm_listener, mhm_history, [*mhm_base_rows, mhm_ext_row])
+        mhm_app = new_app(f"f36-{label}")
+        mhm_imp = imp(mhm_app, mhm_doc)
+        assert mhm_imp["listens"] == 1 and mhm_imp["playlists"] == 0, (label, mhm_imp)
+        mhm_ckpt = mhm_app.write()
+        assert mhm_ckpt["published"] and len(mhm_ckpt["segments"]) == 1, (label, mhm_ckpt)
+        assert mhm_app.verify(mhm_ckpt)["segments"] == mhm_ckpt["segments"]
+        mhm_surv = inspect_lone_core(mhm_app, mhm_ckpt, f"f36-{label}")
+        assert mhm_surv["relation"] == "at_cut" and mhm_surv["changes"] == [], (label, mhm_surv)
+
+        mhm_dest_1 = base_dir / f"f36-{label}-restored-1"
+        mhm_res_1 = restore_pair(mhm_app, mhm_ckpt, mhm_dest_1, f"op-f36-{label}-1")
+        mhm_gen_1 = mhm_res_1["installed"]["installation"]
+        mhm_rebackup = base_dir / f"f36-{label}-rebackup"
+        mhm_rebackup.mkdir(mode=0o700)
+        mhm_re_env = dict(os.environ, MUZAITEN_STATE_ROOT=str(mhm_dest_1), MUZAITEN_STORE_GENERATION=mhm_gen_1)
+        mhm_reckpt = json.loads(run(ctl, "checkpoint", "advance", mhm_rebackup, env=mhm_re_env))
+        assert mhm_reckpt["published"] and len(mhm_reckpt["segments"]) == 1
+        mhm_dest_2 = base_dir / f"f36-{label}-restored-2"
+        mhm_re_tip = point(mhm_reckpt)
+        mhm_res_2 = json.loads(run(
+            ctl, "checkpoint", "restore", mhm_rebackup, *lineage(mhm_reckpt),
+            mhm_re_tip["generation"], mhm_re_tip["sha256"],
+            mhm_dest_2, f"op-f36-{label}-2", "--own-library", env=mhm_re_env,
+        ))
+        mhm_gen_2 = mhm_res_2["installed"]["installation"]
+        for tag, db_path in (
+            ("live", core_path(mhm_app)),
+            ("r1", mhm_dest_1 / "data" / "generations" / mhm_gen_1 / "core.sqlite"),
+            ("r2", mhm_dest_2 / "data" / "generations" / mhm_gen_2 / "core.sqlite"),
+        ):
+            with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)) as db:
+                targets = {
+                    t for (t,) in db.execute(
+                        "SELECT ti.public_id FROM ext_about a JOIN identity ti ON ti.rid=a.target_rid"
+                    )
+                }
+                carriers = [
+                    c for (c,) in db.execute("SELECT carrier FROM ops_portable_scope")
+                ]
+                passage_bodies = [
+                    decode_cbor(b) for (b,) in db.execute("SELECT body FROM ops_portable_extension_source")
+                ]
+                assert {mhm_listen, ext_target} <= targets, (label, tag, targets)
+                assert "mhm" in carriers, (label, tag, carriers)
+                assert any(ext_target in p.get("about", []) for p in passage_bodies), (label, tag, passage_bodies)
+
+    # Negative control: MHM extension targeting a missing required MHM record
+    # (recording or listen) is refused at fresh capture, own restore, and survivor inspection.
+    mhm_req_ext = {"ext": {
+        "id": make_id("ext", 362),
+        "kind": "org.example.mhm-req-rec/1",
+        "class": "personal",
+        "about": [mhm_listen, mhm_rec],
+        "value": "note-rec",
+    }}
+    mhm_req_doc = make_mhm("f36-req-rec", 362, mhm_listener, mhm_history, [*mhm_base_rows, mhm_req_ext])
+    mhm_neg_app = new_app("f36-req-neg")
+    assert imp(mhm_neg_app, mhm_req_doc)["listens"] == 1
+    mhm_neg_ckpt = mhm_neg_app.write()
+    mhm_neg_tampered = rewrite_tip(
+        mhm_neg_app, mhm_neg_ckpt,
+        lambda rows: [
+            (
+                {**r, "listen": {k: v for k, v in r["listen"].items() if k != "recording"}}
+                if "listen" in r and r["listen"]["id"] == mhm_listen
+                else r
+            )
+            for r in rows
+            if r.get("recording", {}).get("id") != mhm_rec
+            and r.get("ext", {}).get("id") != make_id("ext", 362)
+        ],
+    )
+    mhm_neg_dest = base_dir / "f36-req-neg-refused"
+    restore_pair(mhm_neg_app, mhm_neg_tampered, mhm_neg_dest, "op-f36-neg", status=1, contains="Core owner is unheld")
+    assert not (mhm_neg_dest / "data" / "generations").exists()
+    inspect_lone_core(mhm_neg_app, mhm_neg_tampered, "f36-req-neg", status=1, contains="absent from the checkpoint")
+    with closing(sqlite3.connect(core_path(mhm_neg_app))) as db:
+        with db:
+            db.execute("DELETE FROM entity WHERE rid=(SELECT rid FROM identity WHERE public_id=?)", (mhm_rec,))
+            db.execute("DELETE FROM record WHERE rid=(SELECT rid FROM identity WHERE public_id=?)", (mhm_rec,))
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    mhm_neg_app.folder = base_dir / "f36-req-neg-cap-ckpt"
+    mhm_neg_app.folder.mkdir(mode=0o700)
+    mhm_neg_app.write(status=1, contains="absent from the checkpoint")
+
+    # Also verify a missing required MHM listen target is refused at closure in
+    # restore and survivor inspection (and at fresh capture).
+    mhm_listen_neg_app = new_app("f36-listen-neg")
+    assert imp(mhm_listen_neg_app, mhm_req_doc)["listens"] == 1
+    mhm_listen_ckpt = mhm_listen_neg_app.write()
+    mhm_listen_tampered = rewrite_tip(
+        mhm_listen_neg_app, mhm_listen_ckpt,
+        lambda rows: [
+            r for r in rows
+            if r.get("listen", {}).get("id") != mhm_listen
+            and r.get("ext", {}).get("id") != make_id("ext", 362)
+        ],
+    )
+    mhm_listen_dest = base_dir / "f36-listen-neg-refused"
+    restore_pair(mhm_listen_neg_app, mhm_listen_tampered, mhm_listen_dest, "op-f36-listen-neg",
+                 status=1, contains="absent from the checkpoint")
+    assert not (mhm_listen_dest / "data" / "generations").exists()
+    inspect_lone_core(mhm_listen_neg_app, mhm_listen_tampered, "f36-listen-neg",
+                      status=1, contains="absent from the checkpoint")
+
+    # 37. A valid closed cycle of named extensions (A <-> B) anchored to a held
+    # occurrence imports, captures, verifies, restores twice, and inspects
+    # at_cut, while missing targets reachable from the cycle are still refused.
+    cyc_a_id = make_id("ext", 370)
+    cyc_b_id = make_id("ext", 371)
+    cyc_exts = [
+        {"ext": {"id": cyc_a_id, "kind": "org.example.f37-a/1", "class": "personal",
+                 "about": [cyc_b_id, occ_active], "value": "cycle-a"}},
+        {"ext": {"id": cyc_b_id, "kind": "org.example.f37-b/1", "class": "personal",
+                 "about": [cyc_a_id], "value": "cycle-b"}},
+    ]
+    cyc_doc = make_mlb("f37-cycle", 370, thin_sec, full_controls[:1], shared=[rec_row, *cyc_exts])
+    cyc_app = new_app("f37-cycle")
+    assert imp(cyc_app, cyc_doc)["playlists"] == 1
+    cyc_ckpt = cyc_app.write()
+    assert cyc_ckpt["published"] and len(cyc_ckpt["segments"]) == 1
+    cyc_dump = cyc_app.dump(cyc_ckpt)
+    cyc_wire_ids = {r["id"]: r["about"] for r in records(cyc_dump, "ext") if r.get("id") in (cyc_a_id, cyc_b_id)}
+    assert cyc_wire_ids == {cyc_a_id: [cyc_b_id, occ_active], cyc_b_id: [cyc_a_id]}, cyc_wire_ids
+    cyc_surv = inspect_lone_core(cyc_app, cyc_ckpt, "f37-cycle")
+    assert cyc_surv["relation"] == "at_cut" and cyc_surv["changes"] == [], cyc_surv
+    for tag, st in zip(("r1", "r2"), restore_twice(cyc_app, "f37-cycle", summary=cyc_ckpt)):
+        ret, hdr, places, hist, ext_targets = st
+        assert ret is False and [p[0] for p in places] == [occ_active], (tag, ret, places)
+        assert {cyc_a_id, cyc_b_id, occ_active} <= ext_targets, (tag, ext_targets)
+
+    # Negative control: removing B from the checkpoint leaves A's cycle edge
+    # dangling and is refused at both own restore and survivor inspection.
+    cyc_tampered = rewrite_tip(
+        cyc_app, cyc_ckpt,
+        lambda rows: [
+            r for r in rows
+            if r.get("ext", {}).get("id") not in (cyc_a_id, cyc_b_id)
+            and not (
+                r.get("ext", {}).get("kind") == "org.muzaiten.recovery-portable-passage/1"
+                and r["ext"]["value"].get("body", {}).get("id") == cyc_b_id
+            )
+        ],
+    )
+    cyc_neg_dest = base_dir / "f37-cycle-neg-refused"
+    restore_pair(cyc_app, cyc_tampered, cyc_neg_dest, "op-f37-neg", status=1, contains="absent from the checkpoint")
+    assert not (cyc_neg_dest / "data" / "generations").exists()
+    inspect_lone_core(cyc_app, cyc_tampered, "f37-cycle-neg", status=1, contains="absent from the checkpoint")
+
+    # 38. Removing the second version envelope from a competing order proposal
+    # section (with or without contiguous renumbering) is refused at own
+    # restore and survivor inspection, and deleting it in Core is refused at capture.
+    p38_other = make_mlb("f38-other", 380, dict(thin_sec, revision=rev_77), [listen_next_occ], shared=shared_rec)
+    p38_prop_ext = {"ext": {"kind": "org.example.f38-prop/1", "class": "personal",
+                            "about": [prop_1], "value": "prop-note"}}
+    p38_competing = make_mlb("f38-competing", 381, active_section, full_controls, shared=[rec_row, p38_prop_ext])
+    for mode in ("drop-ver2", "drop-ver2-renumber"):
+        p38_app = new_app(f"f38-{mode}")
+        assert imp(p38_app, p38_other)["playlists"] == 1
+        p38_imp = imp(p38_app, p38_competing)
+        assert p38_imp["playlists"] == 0 and p38_imp["proposals"] == 1, (mode, p38_imp)
+        p38_ckpt = p38_app.write()
+        assert p38_ckpt["published"] and len(p38_ckpt["segments"]) == 1
+
+        def strip_prop_ver2(rows, renumber=(mode == "drop-ver2-renumber")):
+            removed_seq = None
+            for row in rows:
+                ext = row.get("ext")
+                if ext and ext["kind"] == "org.muzaiten.recovery-portable-order-proposal/1":
+                    val = ext["value"]
+                    if val.get("record") == "version" and val.get("body", {}).get("id") == ver_2:
+                        removed_seq = val["sequence"]
+                        break
+            assert removed_seq is not None, (mode, "version 31 proposal row not found")
+            out = []
+            for row in rows:
+                ext = row.get("ext")
+                if ext and ext["kind"] == "org.muzaiten.recovery-portable-order-proposal/1":
+                    val = ext["value"]
+                    if val.get("record") == "version" and val.get("body", {}).get("id") == ver_2:
+                        continue
+                    if renumber and val.get("sequence", -1) > removed_seq:
+                        row = deepcopy(row)
+                        row["ext"]["value"]["sequence"] = val["sequence"] - 1
+                out.append(row)
+            return out
+
+        p38_tampered = rewrite_tip(p38_app, p38_ckpt, strip_prop_ver2)
+        p38_dest = base_dir / f"f38-{mode}-refused"
+        expected_err = "out of range" if mode == "drop-ver2-renumber" else "out of sequence"
+        restore_pair(p38_app, p38_tampered, p38_dest, f"op-f38-{mode}", status=1, contains=expected_err)
+        assert not (p38_dest / "data" / "generations").exists()
+        inspect_lone_core(p38_app, p38_tampered, f"f38-{mode}", status=1, contains=expected_err)
+
+    p38_cap_app = new_app("f38-capture-refuse")
+    assert imp(p38_cap_app, p38_other)["playlists"] == 1
+    assert imp(p38_cap_app, p38_competing)["proposals"] == 1
+    with closing(sqlite3.connect(core_path(p38_cap_app))) as db:
+        with db:
+            ver_rows = db.execute(
+                "SELECT playlist_rid, digest, seq, body FROM ops_portable_proposal_record WHERE kind='version' ORDER BY seq"
+            ).fetchall()
+            target_row = next(r for r in ver_rows if ver_2.encode() in r[3])
+            db.execute(
+                "DELETE FROM ops_portable_proposal_record WHERE playlist_rid=? AND digest=? AND seq=?",
+                (target_row[0], target_row[1], target_row[2]),
+            )
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    p38_cap_app.write(status=1, contains="out of sequence")
 
     print("Verified archive manifests, historical contexts, listen witnesses, source provenance, batched import retention, history refinement, empty retirements, and full-history native reorder")
 

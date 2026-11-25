@@ -4,6 +4,7 @@
 #include "musicdata/PlaylistHistory.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/RecordMerge.h"
+#include "musicdata/RecordReferences.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
 
@@ -2138,6 +2139,67 @@ try {
     nativeHistory.finish();
 } catch (const CodecError &error) {
     fail(errorCode, std::string("Invalid historical section: ") + error.what());
+} catch (const Failure &failure) {
+    if (failure.error.code == CoreErrorCode::Cancelled || failure.error.code == errorCode) throw;
+    fail(errorCode, failure.error.detail);
+}
+
+bool carrierRequiresTarget(Carrier carrier, std::string_view kind)
+{
+    if (carrier == Carrier::Mzt) return true;
+    if (carrier == Carrier::Mhm) return historyRecordKind(kind);
+    return !oneOf(kind, "listener|origin|run|edit");
+}
+
+void validatePortableProposal(Carrier carrier, std::string_view playlist,
+    const Value &header, bool retired, const std::vector<HistoricalSectionRow> &orderedRows,
+    const std::function<void()> &checkStop, CoreErrorCode errorCode)
+try {
+    using enum RecordKind;
+    if (carrier != Carrier::Mzt && carrier != Carrier::Mlb)
+        fail(errorCode, "Portable order proposal has an unsupported carrier");
+    checkRecordShape(Header, header, Carrier::Mzt, ValueProfile::Muzaiten);
+    checkSemanticRecord(Header, header);
+    if (textMember(header, "playlist") != playlist)
+        fail(errorCode, "Portable order proposal header disagrees with playlist owner");
+    if (const auto *hdrRetired = get<bool>(member(header, "retired")); hdrRetired && *hdrRetired)
+        fail(errorCode, "Portable order proposal header cannot declare retired");
+
+    RowId expectedSeq = 0;
+    for (const auto &row : orderedRows) {
+        checkStop();
+        if (row.seq != expectedSeq++)
+            fail(errorCode, "Portable order proposal rows are missing or out of sequence");
+    }
+
+    if (retired) {
+        if (orderedRows.empty()) return;
+        std::vector<HistoricalSectionRow> normalized;
+        normalized.reserve(orderedRows.size());
+        RowId placeSeq = 0;
+        RowId controlSeq = 0;
+        for (const auto &row : orderedRows) {
+            checkStop();
+            if (row.kind == Occurrence) normalized.push_back({Occurrence, placeSeq++, row.body});
+            else if (row.kind == Former) normalized.push_back({Former, -1, row.body});
+            else normalized.push_back({row.kind, controlSeq++, row.body});
+        }
+        validateArchivedSectionRows(header, true, normalized, checkStop, errorCode);
+        return;
+    }
+
+    std::vector<HistoricalSectionRow> sectionRows;
+    sectionRows.reserve(orderedRows.size() + 1);
+    if (carrier == Carrier::Mzt) {
+        sectionRows.push_back({Header, -1, encodeRecord(header)});
+    } else {
+        auto secHeader = portableBundleSection(decodeRecord(encodeRecord(header)), false);
+        sectionRows.push_back({Section, -1, encodeRecord(secHeader)});
+    }
+    for (const auto &row : orderedRows) sectionRows.push_back(row);
+    validateHistoricalSection(carrier, playlist, sectionRows, checkStop, errorCode);
+} catch (const CodecError &error) {
+    fail(errorCode, std::string("Invalid portable order proposal: ") + error.what());
 } catch (const Failure &failure) {
     if (failure.error.code == CoreErrorCode::Cancelled || failure.error.code == errorCode) throw;
     fail(errorCode, failure.error.detail);

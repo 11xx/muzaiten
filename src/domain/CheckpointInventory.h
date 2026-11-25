@@ -58,6 +58,7 @@ public:
     std::uint64_t bytes() const;
     bool requiresOccurrenceAncestor() const;
     void pruneExtensions(const std::function<bool()> &cancelled);
+    void validatePassages(const std::function<bool()> &cancelled) const;
     void placeListenWitnesses(const std::function<bool()> &cancelled);
     bool compareAdvance(const std::function<bool()> &cancelled);
 
