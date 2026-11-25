@@ -16,6 +16,7 @@
 #include <QMessageBox>
 #include <QNetworkProxy>
 #include <QSslConfiguration>
+#include <QDBusArgument>
 #include <QDBusConnection>
 #include <QDBusMessage>
 #include <QDBusObjectPath>
@@ -132,9 +133,23 @@ public:
 
 class FaultService final : public QDBusVirtualObject {
 public:
-    enum Mode { Denied, Locked, LockedDefault, HoldSearch, DeletePrompt, HoldDelete, VolatileDefault, PersistentDefault };
+    enum Mode {
+        Denied,
+        Locked,
+        LockedDefault,
+        HoldSearch,
+        DeletePrompt,
+        HoldDelete,
+        VolatileDefault,
+        PersistentDefault,
+        PersistentItemVolatileDefault,
+        PersistentItemPersistentDefault,
+        VolatileItemVolatileDefault,
+    };
     Mode mode = Denied;
-    int searches = 0, deletes = 0, continuationCalls = 0, dismissed = 0;
+    int searches = 0, deletes = 0, continuationCalls = 0, dismissed = 0, secretReadAttempts = 0;
+    QString persistentSlot;
+    QString lastSearchedSlot;
     QDBusMessage held;
     explicit FaultService(QString name)
         : busName(std::move(name)), bus(QDBusConnection::connectToBus(QDBusConnection::SessionBus, busName)) {}
@@ -152,21 +167,48 @@ public:
         bus = QDBusConnection(QString());
     }
     QString introspect(const QString &) const override { return {}; }
-    static QVariantList matches(bool unlocked, bool locked)
+    static QVariantList matches(bool unlocked, bool locked,
+                                const QString &path = u"/org/freedesktop/secrets/collection/fixture/item"_s)
     {
-        const QList<QDBusObjectPath> item{QDBusObjectPath(u"/org/freedesktop/secrets/collection/fixture/item"_s)};
+        const QList<QDBusObjectPath> item{QDBusObjectPath(path)};
         return {QVariant::fromValue(unlocked ? item : QList<QDBusObjectPath>{}),
                 QVariant::fromValue(locked ? item : QList<QDBusObjectPath>{})};
+    }
+    static QString extractSlot(const QDBusMessage &message)
+    {
+        if (message.arguments().isEmpty() || !message.arguments().first().canConvert<QDBusArgument>()) return {};
+        const auto map = message.arguments().first().value<QDBusArgument>();
+        QString slot;
+        map.beginMap();
+        while (!map.atEnd()) {
+            QString key, value;
+            map.beginMapEntry();
+            map >> key >> value;
+            map.endMapEntry();
+            if (key == u"org.11xx.muzaiten.slot"_s) slot = value;
+        }
+        map.endMap();
+        return slot;
     }
     bool handleMessage(const QDBusMessage &message, const QDBusConnection &connection) override
     {
         if (message.member() == u"SearchItems"_s) {
             ++searches;
+            lastSearchedSlot = extractSlot(message);
             if (mode == Denied)
                 return connection.send(message.createErrorReply(QDBusError::AccessDenied, u"fixture refusal"_s));
             if (mode == HoldSearch) {
                 held = message;
                 return true;
+            }
+            if (mode == PersistentItemVolatileDefault || mode == PersistentItemPersistentDefault) {
+                const bool hit = persistentSlot.isEmpty() || lastSearchedSlot == persistentSlot;
+                return connection.send(message.createReply(
+                    matches(hit, false, u"/org/freedesktop/secrets/collection/login/item"_s)));
+            }
+            if (mode == VolatileItemVolatileDefault) {
+                return connection.send(message.createReply(
+                    matches(true, false, u"/org/freedesktop/secrets/collection/session/item"_s)));
             }
             return connection.send(message.createReply(matches(mode == DeletePrompt || mode == HoldDelete, mode == Locked)));
         }
@@ -189,15 +231,21 @@ public:
                 QDBusObjectPath(u"/org/freedesktop/secrets/collection/fixture"_s))));
         if (mode == LockedDefault && message.member() == u"Get"_s)
             return connection.send(message.createReply(QVariant::fromValue(QDBusVariant(true))));
-        if ((mode == VolatileDefault || mode == PersistentDefault) && message.member() == u"ReadAlias"_s) {
+        const bool aliasMode = mode == VolatileDefault || mode == PersistentDefault
+            || mode == PersistentItemVolatileDefault || mode == PersistentItemPersistentDefault
+            || mode == VolatileItemVolatileDefault;
+        const bool volatileDefault = mode == VolatileDefault || mode == PersistentItemVolatileDefault
+            || mode == VolatileItemVolatileDefault;
+        if (aliasMode && message.member() == u"ReadAlias"_s) {
             const auto name = message.arguments().value(0).toString();
-            const QString path = mode == VolatileDefault || name == u"session"_s
+            const QString path = volatileDefault || name == u"session"_s
                 ? u"/org/freedesktop/secrets/collection/session"_s
                 : u"/org/freedesktop/secrets/collection/login"_s;
             return connection.send(message.createReply(QVariant::fromValue(QDBusObjectPath(path))));
         }
-        if ((mode == VolatileDefault || mode == PersistentDefault) && message.member() == u"Get"_s)
+        if (aliasMode && message.member() == u"Get"_s)
             return connection.send(message.createReply(QVariant::fromValue(QDBusVariant(false))));
+        ++secretReadAttempts;
         return connection.send(message.createErrorReply(QDBusError::UnknownMethod, u"unexpected call"_s));
     }
     bool release(const QVariantList &reply)
@@ -1534,7 +1582,7 @@ private slots:
             return ::lstat(QFile::encodeName(path).constData(), &info) == 0 ? info.st_mode : 0;
         };
 
-        // Fresh profile directories created under umask 0002 get 0700 and open the vault.
+        // Fresh combined profile root and leaves created under umask 0002 get 0700 and open the vault.
         const QString freshRoot = base.filePath(u"fresh-umask"_s);
         const AppPaths::Profile fresh{
             freshRoot,
@@ -1545,14 +1593,34 @@ private slots:
         };
         const QString freshState = AppPaths::stateDir(fresh, true);
         const QString freshData = AppPaths::dataDir(fresh, true);
+        QVERIFY(S_ISDIR(modeOf(freshRoot)));
+        QCOMPARE(modeOf(freshRoot) & 07777, mode_t(0700));
         QVERIFY(S_ISDIR(modeOf(freshState)));
-        QCOMPARE(modeOf(freshState) & 0777, mode_t(0700));
+        QCOMPARE(modeOf(freshState) & 07777, mode_t(0700));
         QVERIFY(S_ISDIR(modeOf(freshData)));
-        QCOMPARE(modeOf(freshData) & 0777, mode_t(0700));
+        QCOMPARE(modeOf(freshData) & 07777, mode_t(0700));
         QCOMPARE(openProbe(freshState, true).result, SecretResult::Ok);
         QCOMPARE(openProbe(freshState, false).result, SecretResult::Ok);
 
-        // An existing user-owned broad state directory is tightened to 0700.
+        // A stable profile-root symlink alias still creates missing leaves privately.
+        const QString aliasTarget = base.filePath(u"alias-target"_s);
+        const QString aliasRoot = base.filePath(u"alias-root"_s);
+        QCOMPARE(::mkdir(QFile::encodeName(aliasTarget).constData(), 0700), 0);
+        QCOMPARE(::symlink(QFile::encodeName(aliasTarget).constData(), QFile::encodeName(aliasRoot).constData()), 0);
+        const AppPaths::Profile aliasProfile{
+            aliasRoot,
+            QDir(aliasRoot).filePath(u"data"_s),
+            QDir(aliasRoot).filePath(u"state"_s),
+            QDir(aliasRoot).filePath(u"cache"_s),
+            QDir(aliasRoot).filePath(u"config"_s),
+        };
+        QCOMPARE(AppPaths::stateDir(aliasProfile, true), QDir(aliasRoot).filePath(u"state"_s));
+        const QString aliasRealState = QDir(aliasTarget).filePath(u"state"_s);
+        QVERIFY(S_ISDIR(modeOf(aliasRealState)));
+        QCOMPARE(modeOf(aliasRealState) & 07777, mode_t(0700));
+        QCOMPARE(openProbe(aliasRealState, true).result, SecretResult::Ok);
+
+        // An existing user-owned broad managed directory is tightened to 0700.
         const QString broadRoot = base.filePath(u"broad-owned"_s);
         const QString broadState = QDir(broadRoot).filePath(u"state"_s);
         QVERIFY(QDir().mkpath(broadRoot));
@@ -1562,10 +1630,10 @@ private slots:
         const AppPaths::Profile broad{broadRoot, QDir(broadRoot).filePath(u"data"_s), broadState,
             QDir(broadRoot).filePath(u"cache"_s), QDir(broadRoot).filePath(u"config"_s)};
         QCOMPARE(AppPaths::stateDir(broad, true), broadState);
-        QCOMPARE(modeOf(broadState) & 0777, mode_t(0700));
+        QCOMPARE(modeOf(broadState) & 07777, mode_t(0700));
         QCOMPARE(openProbe(broadState, true).result, SecretResult::Ok);
 
-        // An existing user-owned read-only directory keeps its read-only owner bits.
+        // An existing user-owned read-only managed directory keeps its read-only owner bits.
         const QString roRoot = base.filePath(u"readonly-owned"_s);
         const QString roState = QDir(roRoot).filePath(u"state"_s);
         QVERIFY(QDir().mkpath(roRoot));
@@ -1575,21 +1643,145 @@ private slots:
         const AppPaths::Profile roProfile{roRoot, QDir(roRoot).filePath(u"data"_s), roState,
             QDir(roRoot).filePath(u"cache"_s), QDir(roRoot).filePath(u"config"_s)};
         QCOMPARE(AppPaths::stateDir(roProfile, true), roState);
-        QCOMPARE(modeOf(roState) & 0777, mode_t(0500));
+        QCOMPARE(modeOf(roState) & 07777, mode_t(0500));
 
-        // Negative control: a symlink leaf is not followed and its broad target stays refused.
+        // An unreadable managed directory (0330) strips group/other bits without granting owner read.
+        const QString unreadableRoot = base.filePath(u"unreadable-owned"_s);
+        const QString unreadableState = QDir(unreadableRoot).filePath(u"state"_s);
+        QVERIFY(QDir().mkpath(unreadableRoot));
+        QCOMPARE(::mkdir(QFile::encodeName(unreadableState).constData(), 0700), 0);
+        QCOMPARE(::chmod(QFile::encodeName(unreadableState).constData(), 0330), 0);
+        const auto restoreUnreadable = qScopeGuard([unreadableState] {
+            ::chmod(QFile::encodeName(unreadableState).constData(), 0700);
+        });
+        QCOMPARE(modeOf(unreadableState) & 07777, mode_t(0330));
+        const AppPaths::Profile unreadableProfile{unreadableRoot, QDir(unreadableRoot).filePath(u"data"_s),
+            unreadableState, QDir(unreadableRoot).filePath(u"cache"_s), QDir(unreadableRoot).filePath(u"config"_s)};
+        QCOMPARE(AppPaths::stateDir(unreadableProfile, true), unreadableState);
+        QCOMPARE(modeOf(unreadableState) & 07777, mode_t(0300));
+
+        // Explicit CLI, env, and INI overrides preserve pre-existing shared directory permissions (02775),
+        // while missing explicit leaves are still created privately (0700) and managed XDG defaults repair.
+        {
+            const QByteArray savedStateRoot = qgetenv("MUZAITEN_STATE_ROOT");
+            const QByteArray savedCacheEnv = qgetenv("MUZAITEN_CACHE_DIR");
+            const QByteArray savedXdgConfig = qgetenv("XDG_CONFIG_HOME");
+            const QByteArray savedXdgState = qgetenv("XDG_STATE_HOME");
+            const QByteArray savedXdgData = qgetenv("XDG_DATA_HOME");
+            const QByteArray savedXdgCache = qgetenv("XDG_CACHE_HOME");
+            const QVariant savedCliCache = qApp->property("muzaiten.cacheDir");
+            const auto restoreEnv = qScopeGuard([&] {
+                qApp->setProperty("muzaiten.cacheDir", savedCliCache);
+                qputenv("MUZAITEN_STATE_ROOT", savedStateRoot);
+                if (savedCacheEnv.isNull()) qunsetenv("MUZAITEN_CACHE_DIR");
+                else qputenv("MUZAITEN_CACHE_DIR", savedCacheEnv);
+                qputenv("XDG_CONFIG_HOME", savedXdgConfig);
+                qputenv("XDG_STATE_HOME", savedXdgState);
+                qputenv("XDG_DATA_HOME", savedXdgData);
+                qputenv("XDG_CACHE_HOME", savedXdgCache);
+            });
+
+            // CLI --cache-dir pointing at an existing shared 02775 directory keeps 02775.
+            const QString cliSharedCache = base.filePath(u"shared-cli-cache"_s);
+            QCOMPARE(::mkdir(QFile::encodeName(cliSharedCache).constData(), 0775), 0);
+            QCOMPARE(::chmod(QFile::encodeName(cliSharedCache).constData(), 02775), 0);
+            QCOMPARE(modeOf(cliSharedCache) & 07777, mode_t(02775));
+            qApp->setProperty("muzaiten.cacheDir", cliSharedCache);
+            const AppPaths::Profile cliProfile = AppPaths::resolveProfile();
+            QCOMPARE(cliProfile.cache, cliSharedCache);
+            QVERIFY(cliProfile.cacheExplicit);
+            QCOMPARE(AppPaths::cacheDir(cliProfile, true), cliSharedCache);
+            QCOMPARE(modeOf(cliSharedCache) & 07777, mode_t(02775));
+
+            // Missing explicit --cache-dir leaf is created privately (0700).
+            const QString cliMissingCache = base.filePath(u"missing-cli-cache"_s);
+            qApp->setProperty("muzaiten.cacheDir", cliMissingCache);
+            const AppPaths::Profile cliMissingProfile = AppPaths::resolveProfile();
+            QCOMPARE(AppPaths::cacheDir(cliMissingProfile, true), cliMissingCache);
+            QVERIFY(S_ISDIR(modeOf(cliMissingCache)));
+            QCOMPARE(modeOf(cliMissingCache) & 07777, mode_t(0700));
+            qApp->setProperty("muzaiten.cacheDir", QVariant());
+
+            // Env MUZAITEN_CACHE_DIR pointing at an existing 02775 dir (even named "muzaiten") keeps 02775.
+            const QString envSharedCache = base.filePath(u"shared-env/muzaiten"_s);
+            QVERIFY(QDir().mkpath(QFileInfo(envSharedCache).path()));
+            QCOMPARE(::mkdir(QFile::encodeName(envSharedCache).constData(), 0775), 0);
+            QCOMPARE(::chmod(QFile::encodeName(envSharedCache).constData(), 02775), 0);
+            QCOMPARE(modeOf(envSharedCache) & 07777, mode_t(02775));
+            qputenv("MUZAITEN_CACHE_DIR", QFile::encodeName(envSharedCache));
+            const AppPaths::Profile envProfile = AppPaths::resolveProfile();
+            QCOMPARE(envProfile.cache, envSharedCache);
+            QVERIFY(envProfile.cacheExplicit);
+            QCOMPARE(AppPaths::cacheDir(envProfile, true), envSharedCache);
+            QCOMPARE(modeOf(envSharedCache) & 07777, mode_t(02775));
+            qunsetenv("MUZAITEN_CACHE_DIR");
+
+            // INI [paths] cache override keeps 02775 while managed XDG default state repairs to 0700.
+            qunsetenv("MUZAITEN_STATE_ROOT");
+            const QString xdgRoot = base.filePath(u"xdg-resolver"_s);
+            const QString xdgConfig = QDir(xdgRoot).filePath(u"config"_s);
+            const QString xdgState = QDir(xdgRoot).filePath(u"state"_s);
+            const QString xdgData = QDir(xdgRoot).filePath(u"data"_s);
+            const QString xdgCache = QDir(xdgRoot).filePath(u"cache"_s);
+            QVERIFY(QDir().mkpath(QDir(xdgConfig).filePath(u"muzaiten"_s)));
+            QVERIFY(QDir().mkpath(xdgState));
+            const QString managedXdgState = QDir(xdgState).filePath(u"muzaiten"_s);
+            QCOMPARE(::mkdir(QFile::encodeName(managedXdgState).constData(), 0775), 0);
+            QCOMPARE(::chmod(QFile::encodeName(managedXdgState).constData(), 0775), 0);
+            const QString iniSharedCache = base.filePath(u"shared-ini-cache"_s);
+            QCOMPARE(::mkdir(QFile::encodeName(iniSharedCache).constData(), 0775), 0);
+            QCOMPARE(::chmod(QFile::encodeName(iniSharedCache).constData(), 02775), 0);
+            QFile conf(QDir(xdgConfig).filePath(u"muzaiten/muzaiten.conf"_s));
+            QVERIFY(conf.open(QIODevice::WriteOnly | QIODevice::Text));
+            QVERIFY(conf.write(QByteArray("[paths]\ncache=") + iniSharedCache.toUtf8() + '\n') > 0);
+            conf.close();
+            qputenv("XDG_CONFIG_HOME", QFile::encodeName(xdgConfig));
+            qputenv("XDG_STATE_HOME", QFile::encodeName(xdgState));
+            qputenv("XDG_DATA_HOME", QFile::encodeName(xdgData));
+            qputenv("XDG_CACHE_HOME", QFile::encodeName(xdgCache));
+
+            const AppPaths::Profile iniProfile = AppPaths::resolveProfile();
+            QCOMPARE(iniProfile.cache, iniSharedCache);
+            QVERIFY(iniProfile.cacheExplicit);
+            QCOMPARE(iniProfile.state, managedXdgState);
+            QVERIFY(!iniProfile.stateExplicit);
+            QCOMPARE(AppPaths::cacheDir(iniProfile, true), iniSharedCache);
+            QCOMPARE(modeOf(iniSharedCache) & 07777, mode_t(02775));
+            QCOMPARE(AppPaths::stateDir(iniProfile, true), managedXdgState);
+            QCOMPARE(modeOf(managedXdgState) & 07777, mode_t(0700));
+        }
+
+        // Negative control: a managed leaf symlink is not followed and its broad target stays refused.
+        const QString symLeafRoot = base.filePath(u"symlink-leaf-root"_s);
         const QString symTarget = base.filePath(u"symlink-target"_s);
-        const QString symLink = base.filePath(u"symlink-state"_s);
+        const QString symLink = QDir(symLeafRoot).filePath(u"state"_s);
+        QVERIFY(QDir().mkpath(symLeafRoot));
         QCOMPARE(::mkdir(QFile::encodeName(symTarget).constData(), 0775), 0);
         QCOMPARE(::chmod(QFile::encodeName(symTarget).constData(), 0775), 0);
         QCOMPARE(::symlink(QFile::encodeName(symTarget).constData(), QFile::encodeName(symLink).constData()), 0);
-        const AppPaths::Profile symProfile{base.path(), base.filePath(u"sym-data"_s), symLink,
-            base.filePath(u"sym-cache"_s), base.filePath(u"sym-config"_s)};
+        const AppPaths::Profile symProfile{symLeafRoot, QDir(symLeafRoot).filePath(u"data"_s), symLink,
+            QDir(symLeafRoot).filePath(u"cache"_s), QDir(symLeafRoot).filePath(u"config"_s)};
         QCOMPARE(AppPaths::stateDir(symProfile, true), symLink);
         QVERIFY(S_ISLNK(modeOf(symLink)));
         QCOMPARE(modeOf(symTarget) & 0777, mode_t(0775));
         QCOMPARE(openProbe(symLink, true).result, SecretResult::Damaged);
         QCOMPARE(openProbe(symTarget, true).result, SecretResult::Denied);
+
+        // Negative control: a parent symlink prevents permission repair on an existing leaf.
+        const QString realParent = base.filePath(u"symlink-parent-real"_s);
+        const QString realParentState = QDir(realParent).filePath(u"state"_s);
+        const QString symParent = base.filePath(u"symlink-parent-link"_s);
+        QVERIFY(QDir().mkpath(realParent));
+        QCOMPARE(::mkdir(QFile::encodeName(realParentState).constData(), 0775), 0);
+        QCOMPARE(::chmod(QFile::encodeName(realParentState).constData(), 0775), 0);
+        QCOMPARE(::symlink(QFile::encodeName(realParent).constData(), QFile::encodeName(symParent).constData()), 0);
+        const AppPaths::Profile symParentProfile{symParent, QDir(symParent).filePath(u"data"_s),
+            QDir(symParent).filePath(u"state"_s), QDir(symParent).filePath(u"cache"_s),
+            QDir(symParent).filePath(u"config"_s)};
+        QCOMPARE(AppPaths::stateDir(symParentProfile, true), QDir(symParent).filePath(u"state"_s));
+        QVERIFY(S_ISLNK(modeOf(symParent)));
+        QCOMPARE(modeOf(realParentState) & 0777, mode_t(0775));
+        QCOMPARE(openProbe(realParentState, true).result, SecretResult::Denied);
 
         // Negative control: tampered group-writable or other-writable directories stay refused.
         for (const mode_t mode : {mode_t(0775), mode_t(0757)}) {
@@ -1599,24 +1791,25 @@ private slots:
             QCOMPARE(openProbe(tampered, true).result, SecretResult::Denied);
         }
 
-        // Negative control: a non-owned directory is never modified and is refused.
+        // Negative control: a foreign-owned directory whose mode passes the writability check is never modified and is refused.
         if (::geteuid() != 0) {
             QString foreign;
             mode_t before = 0;
-            for (const QString &candidate : {u"/var/tmp"_s, u"/tmp"_s, u"/"_s}) {
+            for (const QString &candidate : {u"/usr"_s, u"/etc"_s, u"/"_s}) {
                 struct stat info{};
                 if (::lstat(QFile::encodeName(candidate).constData(), &info) == 0
-                    && S_ISDIR(info.st_mode) && info.st_uid != ::geteuid()) {
+                    && S_ISDIR(info.st_mode) && info.st_uid != ::geteuid() && (info.st_mode & 0022) == 0) {
                     foreign = candidate;
                     before = info.st_mode;
                     break;
                 }
             }
             QVERIFY(!foreign.isEmpty());
+            QCOMPARE(before & 0022, mode_t(0));
             const AppPaths::Profile foreignProfile{{}, {}, foreign, {}, {}};
             QCOMPARE(AppPaths::stateDir(foreignProfile, true), foreign);
             QCOMPARE(modeOf(foreign), before);
-            QCOMPARE(openProbe(foreign, true).result, SecretResult::Denied);
+            QCOMPARE(openProbe(foreign, false).result, SecretResult::Denied);
         }
     }
 
@@ -1692,52 +1885,130 @@ private slots:
         QVERIFY(fixture.start());
         fixture.mode = FaultService::VolatileDefault;
 
-        Fixture f;
-        QVERIFY(f.start());
-        auto &core = f.runtime.core();
+        {
+            Fixture f;
+            QVERIFY(f.start());
+            auto &core = f.runtime.core();
 
-        // A persistent scrobbler read rejects a volatile session keyring even when no item exists yet.
-        const auto probeResult = std::make_shared<std::optional<SecretResult>>();
-        core.scrobbleSecrets().requestScrobbler(ExtensionSecretBackend::Keyring, lastFmId, u"initial"_s,
-            ExtensionSecrets::HostOperation::Get, {}, [] { return true; },
-            [probeResult](SecretResult result, QByteArrayView) { *probeResult = result; });
-        QTRY_VERIFY(probeResult->has_value());
-        QCOMPARE(**probeResult, SecretResult::VolatileDestination);
+            // A persistent scrobbler read rejects a volatile session keyring even when no item exists yet.
+            const auto probeResult = std::make_shared<std::optional<SecretResult>>();
+            core.scrobbleSecrets().requestScrobbler(ExtensionSecretBackend::Keyring, lastFmId, u"initial"_s,
+                ExtensionSecrets::HostOperation::Get, {}, [] { return true; },
+                [probeResult](SecretResult result, QByteArrayView) { *probeResult = result; });
+            QTRY_VERIFY(probeResult->has_value());
+            QCOMPARE(**probeResult, SecretResult::VolatileDestination);
+            const QString initialSlotKey = fixture.lastSearchedSlot;
+            QVERIFY(!initialSlotKey.isEmpty());
 
-        // Delete does not require a persistent destination and reports Missing.
-        probeResult->reset();
-        core.scrobbleSecrets().requestScrobbler(ExtensionSecretBackend::Keyring, lastFmId, u"initial"_s,
-            ExtensionSecrets::HostOperation::Delete, {}, [] { return true; },
-            [probeResult](SecretResult result, QByteArrayView) { *probeResult = result; });
-        QTRY_VERIFY(probeResult->has_value());
-        QCOMPARE(**probeResult, SecretResult::Missing);
+            // Delete does not require a persistent destination and reports Missing.
+            probeResult->reset();
+            core.scrobbleSecrets().requestScrobbler(ExtensionSecretBackend::Keyring, lastFmId, u"initial"_s,
+                ExtensionSecrets::HostOperation::Delete, {}, [] { return true; },
+                [probeResult](SecretResult result, QByteArrayView) { *probeResult = result; });
+            QTRY_VERIFY(probeResult->has_value());
+            QCOMPARE(**probeResult, SecretResult::Missing);
 
-        // Non-persistent extension Get still reports Missing.
-        probeResult->reset();
-        core.scrobbleSecrets().request(first, QByteArrayLiteral("fp"), u"conn"_s, slot,
-            SecretOperation::Get, {}, QDeadlineTimer(5000, Qt::PreciseTimer), [] { return true; },
-            [probeResult](SecretResult result, QByteArrayView) { *probeResult = result; });
-        QTRY_VERIFY(probeResult->has_value());
-        QCOMPARE(**probeResult, SecretResult::Missing);
+            // Non-persistent extension Get still reports Missing.
+            probeResult->reset();
+            core.scrobbleSecrets().request(first, QByteArrayLiteral("fp"), u"conn"_s, slot,
+                SecretOperation::Get, {}, QDeadlineTimer(5000, Qt::PreciseTimer), [] { return true; },
+                [probeResult](SecretResult result, QByteArrayView) { *probeResult = result; });
+            QTRY_VERIFY(probeResult->has_value());
+            QCOMPARE(**probeResult, SecretResult::Missing);
 
-        // Last.fm authentication stops at the storage probe instead of launching browser OAuth.
-        QSignalSpy authFailed(&core, &AppCore::lastFmAuthenticationFailed);
-        QSignalSpy authUrl(&core, &AppCore::lastFmAuthenticationUrlReady);
-        core.startLastFmAuthentication(u"synthetic-key"_s, u"synthetic-secret"_s, ExtensionSecretBackend::Keyring);
-        QTRY_COMPARE(authFailed.size(), 1);
-        QVERIFY(authFailed.first().first().toString().contains(u"credential storage is unavailable"_s));
-        QCOMPARE(authUrl.size(), 0);
+            // Last.fm authentication stops at the storage probe instead of launching browser OAuth.
+            QSignalSpy authFailed(&core, &AppCore::lastFmAuthenticationFailed);
+            QSignalSpy authUrl(&core, &AppCore::lastFmAuthenticationUrlReady);
+            core.startLastFmAuthentication(u"synthetic-key"_s, u"synthetic-secret"_s, ExtensionSecretBackend::Keyring);
+            QTRY_COMPARE(authFailed.size(), 1);
+            QVERIFY(authFailed.first().first().toString().contains(u"credential storage is unavailable"_s));
+            QCOMPARE(authUrl.size(), 0);
 
-        // Positive control: a persistent default collection reports Missing when absent.
-        fixture.mode = FaultService::PersistentDefault;
-        probeResult->reset();
-        core.scrobbleSecrets().requestScrobbler(ExtensionSecretBackend::Keyring, lastFmId, u"initial"_s,
-            ExtensionSecrets::HostOperation::Get, {}, [] { return true; },
-            [probeResult](SecretResult result, QByteArrayView) { *probeResult = result; });
-        QTRY_VERIFY(probeResult->has_value());
-        QCOMPARE(**probeResult, SecretResult::Missing);
+            // Existing persistent item + volatile default: destination Probe rejects with VolatileDestination,
+            // while an ordinary Get of that existing persistent item proceeds past the persistence check.
+            fixture.persistentSlot = initialSlotKey;
+            fixture.mode = FaultService::PersistentItemVolatileDefault;
+            const int readsBeforeProbe = fixture.secretReadAttempts;
+            probeResult->reset();
+            core.scrobbleSecrets().requestScrobbler(ExtensionSecretBackend::Keyring, lastFmId, u"initial"_s,
+                ExtensionSecrets::HostOperation::Probe, {}, [] { return true; },
+                [probeResult](SecretResult result, QByteArrayView) { *probeResult = result; });
+            QTRY_VERIFY(probeResult->has_value());
+            QCOMPARE(**probeResult, SecretResult::VolatileDestination);
+            QCOMPARE(fixture.secretReadAttempts, readsBeforeProbe);
 
-        QVERIFY(f.runtime.shutdown());
+            probeResult->reset();
+            core.scrobbleSecrets().requestScrobbler(ExtensionSecretBackend::Keyring, lastFmId, u"initial"_s,
+                ExtensionSecrets::HostOperation::Get, {}, [] { return true; },
+                [probeResult](SecretResult result, QByteArrayView) { *probeResult = result; });
+            QTRY_VERIFY(probeResult->has_value());
+            QVERIFY(**probeResult != SecretResult::VolatileDestination);
+            QVERIFY(fixture.secretReadAttempts > readsBeforeProbe);
+
+            // Existing item in the volatile session collection is still rejected on ordinary Get.
+            fixture.mode = FaultService::VolatileItemVolatileDefault;
+            const int readsBeforeVolatileItem = fixture.secretReadAttempts;
+            probeResult->reset();
+            core.scrobbleSecrets().requestScrobbler(ExtensionSecretBackend::Keyring, lastFmId, u"initial"_s,
+                ExtensionSecrets::HostOperation::Get, {}, [] { return true; },
+                [probeResult](SecretResult result, QByteArrayView) { *probeResult = result; });
+            QTRY_VERIFY(probeResult->has_value());
+            QCOMPARE(**probeResult, SecretResult::VolatileDestination);
+            QCOMPARE(fixture.secretReadAttempts, readsBeforeVolatileItem);
+
+            // Positive control: a persistent default collection reports Ok on an existing persistent item
+            // and Missing when absent.
+            fixture.mode = FaultService::PersistentItemPersistentDefault;
+            probeResult->reset();
+            core.scrobbleSecrets().requestScrobbler(ExtensionSecretBackend::Keyring, lastFmId, u"initial"_s,
+                ExtensionSecrets::HostOperation::Probe, {}, [] { return true; },
+                [probeResult](SecretResult result, QByteArrayView) { *probeResult = result; });
+            QTRY_VERIFY(probeResult->has_value());
+            QCOMPARE(**probeResult, SecretResult::Ok);
+
+            fixture.mode = FaultService::PersistentDefault;
+            probeResult->reset();
+            core.scrobbleSecrets().requestScrobbler(ExtensionSecretBackend::Keyring, lastFmId, u"initial"_s,
+                ExtensionSecrets::HostOperation::Get, {}, [] { return true; },
+                [probeResult](SecretResult result, QByteArrayView) { *probeResult = result; });
+            QTRY_VERIFY(probeResult->has_value());
+            QCOMPARE(**probeResult, SecretResult::Missing);
+
+            QVERIFY(f.runtime.shutdown());
+        }
+
+        // Seed an active Last.fm keyring route and verify Authorize again rotation probes a fresh slot
+        // and rejects a volatile default collection before browser OAuth starts.
+        {
+            const QString libraryPath = QDir(qEnvironmentVariable("MUZAITEN_STATE_ROOT")).filePath(u"data/library.sqlite"_s);
+            const QString connName = u"volatile-rotation-seed"_s;
+            {
+                QSqlDatabase db = QSqlDatabase::addDatabase(u"QSQLITE"_s, connName);
+                db.setDatabaseName(libraryPath);
+                QVERIFY(db.open());
+                QSqlQuery query(db);
+                QVERIFY(query.exec(u"INSERT OR REPLACE INTO scrobbler_session_routes(id, backend, slot, account) "
+                                   "VALUES('lastfm', 'keyring', 'initial', 'fixture')"_s));
+            }
+            QSqlDatabase::removeDatabase(connName);
+
+            fixture.mode = FaultService::PersistentItemVolatileDefault;
+            Fixture rotated;
+            QVERIFY(rotated.start());
+            auto &core = rotated.runtime.core();
+            const QString existingKey = fixture.persistentSlot;
+            QVERIFY(!existingKey.isEmpty());
+
+            QSignalSpy authFailed(&core, &AppCore::lastFmAuthenticationFailed);
+            QSignalSpy authUrl(&core, &AppCore::lastFmAuthenticationUrlReady);
+            core.startLastFmAuthentication(u"synthetic-key"_s, u"synthetic-secret"_s, ExtensionSecretBackend::Keyring);
+            QTRY_COMPARE(authFailed.size(), 1);
+            QVERIFY(authFailed.first().first().toString().contains(u"credential storage is unavailable"_s));
+            QCOMPARE(authUrl.size(), 0);
+            QVERIFY(fixture.lastSearchedSlot != existingKey);
+
+            QVERIFY(rotated.runtime.shutdown());
+        }
     }
 
     // The prior process shut down after the storage and upstream failures.

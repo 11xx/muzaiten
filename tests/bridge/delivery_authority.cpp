@@ -1,4 +1,6 @@
 #include "RuntimeFixture.h"
+#include "app/AppPaths.h"
+#include "app/StorePathChecks.h"
 #include "db/Database.h"
 #include "extensions/CatalogueObservation.h"
 #include "extensions/ExtensionArtwork.h"
@@ -8,6 +10,7 @@
 #include "scrobble/ScrobbleDeliveryStore.h"
 
 #include <QDir>
+#include <QFileInfo>
 #include <QSignalSpy>
 #include <QTest>
 
@@ -40,8 +43,31 @@ private slots:
     {
         const auto fixture = qEnvironmentVariable("MUZAITEN_BRIDGE_DELIVERY_FIXTURE");
         QVERIFY(!fixture.isEmpty());
-        if (fixture == u"ordinary"_s) {
-            QVERIFY(qEnvironmentVariableIsEmpty("MUZAITEN_STATE_ROOT"));
+        QVERIFY(QDir::isAbsolutePath(fixture));
+        QVERIFY(QFileInfo(fixture).isDir());
+        if (qEnvironmentVariableIsEmpty("MUZAITEN_STATE_ROOT")) {
+            const auto fixtureRoot = StorePaths::resolvedPath(fixture);
+            const auto strictlyUnderFixture = [&fixtureRoot](const QString &path) {
+                if (path.isEmpty() || !QDir::isAbsolutePath(path)) return false;
+                const auto resolved = StorePaths::resolvedPath(path);
+                return StorePaths::within(resolved, fixtureRoot) && resolved != fixtureRoot;
+            };
+            for (const char *overrideVar : {"MUZAITEN_DEV_STATE", "MUZAITEN_DATA_DIR", "MUZAITEN_STATE_DIR",
+                                            "MUZAITEN_CONFIG_DIR", "MUZAITEN_CACHE_DIR"}) {
+                QVERIFY2(qEnvironmentVariableIsEmpty(overrideVar), overrideVar);
+            }
+            for (const char *xdgVar : {"XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"}) {
+                const auto value = qEnvironmentVariable(xdgVar);
+                QVERIFY2(strictlyUnderFixture(value), xdgVar);
+            }
+            const auto resolved = AppPaths::resolveProfile();
+            const auto ordinary = AppPaths::ordinaryProfile();
+            QVERIFY(resolved.root.isEmpty());
+            QVERIFY(ordinary.root.isEmpty());
+            for (const auto &path : {resolved.data, resolved.state, resolved.config, resolved.cache,
+                                     ordinary.data, ordinary.state, ordinary.config, ordinary.cache}) {
+                QVERIFY2(strictlyUnderFixture(path), qPrintable(path));
+            }
         } else {
             QCOMPARE(fixture, qEnvironmentVariable("MUZAITEN_STATE_ROOT"));
         }

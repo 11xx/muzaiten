@@ -46,6 +46,7 @@ struct Task {
     bool persistentDestination = false;
     std::optional<Backend> hostBackend = {};
     bool verify = false;
+    bool probeDestination = false;
     bool current() const { return !deadline.hasExpired() && active(); }
 };
 
@@ -128,10 +129,10 @@ public:
         if (item && task.operation == Operation::PutIfMissing) return {Result::Conflict, {}, false};
 
         // A search with no match must still distinguish a locked or inaccessible default collection,
-        // and persistent destinations must verify collection persistence before reporting Missing.
+        // and destination probes must check the default collection even when an existing item matches.
         const char *collection = nullptr;
         g_autoptr(GVariant) alias = nullptr;
-        if (!item) {
+        if (!item || task.probeDestination) {
             alias = call(servicePath, serviceInterface, "ReadAlias", g_variant_new("(s)", "default"), "(o)");
             if (!alias) return answer;
             g_variant_get(alias, "(&o)", &collection);
@@ -151,10 +152,15 @@ public:
             if (!sessionAlias) return answer;
             const char *session = nullptr;
             g_variant_get(sessionAlias, "(&o)", &session);
-            if (!g_str_equal(session, "/") && (item ? QByteArray(item).startsWith(QByteArray(session) + '/')
-                                                  : g_str_equal(collection, session)))
-                return {Result::VolatileDestination, {}, false};
+            if (!g_str_equal(session, "/")) {
+                const bool itemVolatile = item && QByteArray(item).startsWith(QByteArray(session) + '/');
+                const bool defaultVolatile = collection && g_str_equal(collection, session);
+                if (itemVolatile || defaultVolatile)
+                    return {Result::VolatileDestination, {}, false};
+            }
         }
+        if (task.probeDestination)
+            return {item ? Result::Ok : Result::Missing, {}, {}};
         if (!item && task.operation != Operation::Put && task.operation != Operation::PutIfMissing)
             return {Result::Missing, {}, {}};
 
@@ -742,10 +748,12 @@ void ExtensionSecrets::requestScrobbler(Backend backend, const QString &destinat
     if (operation == HostOperation::Copy) access = Operation::PutIfMissing;
     if (operation == HostOperation::Delete) access = Operation::Delete;
     const bool verify = operation == HostOperation::Copy;
+    const bool probeDestination = operation == HostOperation::Probe;
     d->pending.enqueue({d->scrobblerKey(destination, incarnation), std::move(value), access,
         QDeadlineTimer(8000, Qt::PreciseTimer),
         [epoch = d->vaultEpoch, vault, active = std::move(active)] { return (!vault || *epoch) && active(); },
-        std::move(reply), nullptr, backend == Backend::Keyring && operation != HostOperation::Delete, backend, verify});
+        std::move(reply), nullptr, backend == Backend::Keyring && operation != HostOperation::Delete, backend, verify,
+        probeDestination});
     d->dispatch();
 }
 

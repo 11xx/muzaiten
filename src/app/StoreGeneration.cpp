@@ -302,7 +302,10 @@ StoreGeneration StoreGeneration::process(const QStringList &explicitStorePaths, 
         auto paths = selection->runtimeProfile();
         if (selection->legacyBridge() && selection->profile().root.isEmpty()) {
             paths.config = selection->profile().config;
+            paths.configExplicit = selection->profile().configExplicit;
             paths.cache = selection->profile().cache;
+            paths.cacheExplicit = selection->profile().cacheExplicit;
+            paths.cacheUsesConfig = selection->profile().cacheUsesConfig;
         }
         AppPaths::useProcessProfile(paths);
         return true;

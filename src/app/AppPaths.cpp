@@ -7,6 +7,7 @@
 #include <QSettings>
 
 #include <cerrno>
+#include <cstdio>
 #include <fcntl.h>
 #include <optional>
 #include <sys/stat.h>
@@ -20,33 +21,163 @@ constexpr auto kAppSubdir = "muzaiten";
 constexpr auto kConfigFileName = "muzaiten.conf";
 std::optional<Profile> processProfile;
 
-// Create Muzaiten's leaf profile directory with owner-only permissions and
-// tighten an existing user-owned non-symlink directory without following symlinks.
-QString ensure(const QString &dir, bool create)
+class Fd {
+public:
+    explicit Fd(int fd = -1) : m_fd(fd) {}
+    ~Fd() { reset(-1); }
+    Fd(const Fd &) = delete;
+    Fd &operator=(const Fd &) = delete;
+    void reset(int fd)
+    {
+        if (m_fd >= 0) {
+            ::close(m_fd);
+        }
+        m_fd = fd;
+    }
+    int get() const { return m_fd; }
+    explicit operator bool() const { return m_fd >= 0; }
+
+private:
+    int m_fd;
+};
+
+bool isManagedDirectory(const Profile &profile, const QString &cleanPath, const char *category, bool explicitOverride)
+{
+    if (explicitOverride || cleanPath.isEmpty()) {
+        return false;
+    }
+    if (!profile.root.isEmpty()) {
+        const QString cleanRoot = QDir::cleanPath(QDir(profile.root).absolutePath());
+        const QString expected = QDir::cleanPath(QDir(cleanRoot).filePath(QString::fromLatin1(category)));
+        if (cleanPath == expected) {
+            return true;
+        }
+    }
+    return QFileInfo(cleanPath).fileName() == QLatin1String(kAppSubdir);
+}
+
+void tightenPinnedDir(int parentFd, const char *name)
+{
+    constexpr mode_t unwanted = 0077 | S_ISUID | S_ISGID | S_ISVTX;
+    Fd fd(::openat(parentFd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    if (fd) {
+        struct stat info{};
+        if (::fstat(fd.get(), &info) == 0 && S_ISDIR(info.st_mode) && info.st_uid == ::geteuid()
+            && (info.st_mode & unwanted) != 0) {
+            (void)::fchmod(fd.get(), static_cast<mode_t>(info.st_mode & 0700));
+        }
+        return;
+    }
+    if (errno != EACCES) {
+        return;
+    }
+    // Unreadable owner-owned directories (for example mode 0330) reject O_RDONLY;
+    // pin the directory inode with O_PATH and strip non-owner bits via /proc/self/fd
+    // without granting owner read permission or re-resolving pathnames.
+    fd.reset(::openat(parentFd, name, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    if (!fd) {
+        return;
+    }
+    struct stat info{};
+    if (::fstat(fd.get(), &info) == 0 && S_ISDIR(info.st_mode) && info.st_uid == ::geteuid()
+        && (info.st_mode & unwanted) != 0) {
+        char procPath[64];
+        std::snprintf(procPath, sizeof(procPath), "/proc/self/fd/%d", fd.get());
+        (void)::chmod(procPath, static_cast<mode_t>(info.st_mode & 0700));
+    }
+}
+
+// Create missing profile directories privately through a pinned parent descriptor.
+// Repair permissions on pre-existing directories only when they are Muzaiten-managed
+// and reached without traversing symlinks.
+QString ensure(const Profile &profile, const QString &dir, const char *category, bool explicitOverride, bool create)
 {
     if (!create || dir.isEmpty()) {
         return dir;
     }
     const QString path = QDir::cleanPath(QDir(dir).absolutePath());
-    if (path.isEmpty() || path == QLatin1String("/")) {
+    if (path.isEmpty() || !path.startsWith(QLatin1Char('/')) || path == QLatin1String("/")) {
         return dir;
     }
-    const QString parent = QFileInfo(path).path();
-    if (!parent.isEmpty() && parent != path) {
-        QDir().mkpath(parent);
-    }
-    const QByteArray encoded = QFile::encodeName(path);
-    if (::mkdir(encoded.constData(), 0700) != 0 && errno != EEXIST) {
+    const QStringList parts = path.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+    if (parts.isEmpty()) {
         return dir;
     }
-    const int fd = ::open(encoded.constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd >= 0) {
-        struct stat info{};
-        if (::fstat(fd, &info) == 0 && S_ISDIR(info.st_mode) && info.st_uid == ::geteuid()
-            && (info.st_mode & 0077) != 0) {
-            (void)::fchmod(fd, static_cast<mode_t>(info.st_mode & 0700));
+    for (const QString &part : parts) {
+        if (part.isEmpty() || part == QLatin1String(".") || part == QLatin1String("..") || part.contains(QChar::Null)) {
+            return dir;
         }
-        ::close(fd);
+    }
+
+    const QString cleanRoot = profile.root.isEmpty()
+        ? QString()
+        : QDir::cleanPath(QDir(profile.root).absolutePath());
+    const bool managed = isManagedDirectory(profile, path, category, explicitOverride);
+
+    Fd parentFd(::open("/", O_PATH | O_DIRECTORY | O_CLOEXEC));
+    if (!parentFd) {
+        return dir;
+    }
+
+    bool sawParentSymlink = false;
+    QString walked;
+    for (qsizetype i = 0; i + 1 < parts.size(); ++i) {
+        const QString &part = parts.at(i);
+        walked += QLatin1Char('/');
+        walked += part;
+        const QByteArray encoded = QFile::encodeName(part);
+        int next = ::openat(parentFd.get(), encoded.constData(), O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (next >= 0) {
+            parentFd.reset(next);
+            continue;
+        }
+        if (errno == ENOENT) {
+            const bool isProfileRoot = !cleanRoot.isEmpty() && walked == cleanRoot;
+            const bool made = ::mkdirat(parentFd.get(), encoded.constData(), isProfileRoot ? 0700 : 0777) == 0;
+            if (!made && errno != EEXIST) {
+                return dir;
+            }
+            if (made && isProfileRoot) {
+                tightenPinnedDir(parentFd.get(), encoded.constData());
+            }
+            next = ::openat(parentFd.get(), encoded.constData(), O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (next < 0) {
+                return dir;
+            }
+            parentFd.reset(next);
+            continue;
+        }
+        if (errno == ELOOP || errno == ENOTDIR) {
+            struct stat entry{};
+            if (::fstatat(parentFd.get(), encoded.constData(), &entry, AT_SYMLINK_NOFOLLOW) != 0
+                || !S_ISLNK(entry.st_mode)) {
+                return dir;
+            }
+            // Allow existing directory aliases (such as a symlinked profile root)
+            // when creating missing leaves, but never repair pre-existing directories
+            // through a symlinked ancestor.
+            sawParentSymlink = true;
+            next = ::openat(parentFd.get(), encoded.constData(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+            if (next < 0) {
+                return dir;
+            }
+            parentFd.reset(next);
+            continue;
+        }
+        return dir;
+    }
+
+    const QByteArray encodedLeaf = QFile::encodeName(parts.constLast());
+    const bool created = ::mkdirat(parentFd.get(), encodedLeaf.constData(), 0700) == 0;
+    if (!created && errno != EEXIST) {
+        return dir;
+    }
+    if (created) {
+        tightenPinnedDir(parentFd.get(), encodedLeaf.constData());
+        return dir;
+    }
+    if (managed && !sawParentSymlink) {
+        tightenPinnedDir(parentFd.get(), encodedLeaf.constData());
     }
     return dir;
 }
@@ -86,19 +217,24 @@ QString combinedRoot()
     return {};
 }
 
-QString overrideDir(const char *flagProperty, const char *envVar, const QString &root, const char *subdir)
+struct ResolvedOverride {
+    QString path;
+    bool isExplicit = false;
+};
+
+ResolvedOverride overrideDir(const char *flagProperty, const char *envVar, const QString &root, const char *subdir)
 {
     if (qApp != nullptr) {
         const QString flag = qApp->property(flagProperty).toString().trimmed();
         if (!flag.isEmpty()) {
-            return QDir(expandUser(flag)).absolutePath();
+            return {QDir(expandUser(flag)).absolutePath(), true};
         }
     }
     const QString fromEnv = qEnvironmentVariable(envVar).trimmed();
     if (!fromEnv.isEmpty()) {
-        return QDir(expandUser(fromEnv)).absolutePath();
+        return {QDir(expandUser(fromEnv)).absolutePath(), true};
     }
-    return root.isEmpty() ? QString() : QDir(root).filePath(QString::fromLatin1(subdir));
+    return {root.isEmpty() ? QString() : QDir(root).filePath(QString::fromLatin1(subdir)), false};
 }
 
 QString xdgDir(const char *xdgVar, const char *xdgFallback)
@@ -108,15 +244,18 @@ QString xdgDir(const char *xdgVar, const char *xdgFallback)
     return QDir(base).filePath(QString::fromLatin1(kAppSubdir));
 }
 
-QString configuredDataOverride(const QString &root)
+ResolvedOverride configuredDataOverride(const QString &root)
 {
     return overrideDir("muzaiten.dataDir", "MUZAITEN_DATA_DIR", root, "data");
 }
 
-QString configDirectory(const QString &root, const QString &fallback)
+ResolvedOverride configDirectory(const QString &root, const QString &fallback)
 {
-    const QString path = overrideDir("muzaiten.configDir", "MUZAITEN_CONFIG_DIR", root, "config");
-    return path.isEmpty() ? fallback : path;
+    auto resolved = overrideDir("muzaiten.configDir", "MUZAITEN_CONFIG_DIR", root, "config");
+    if (resolved.path.isEmpty()) {
+        resolved.path = fallback;
+    }
+    return resolved;
 }
 
 QString settingPath(const QSettings *settings, const QString &key, const QString &fallback)
@@ -132,21 +271,28 @@ Profile withConfigDefaults(Profile profile, const Profile &defaults)
     if ((profile.data.isEmpty() || profile.state.isEmpty() || profile.cache.isEmpty()) && QFileInfo::exists(file)) {
         settings.emplace(file, QSettings::IniFormat);
     }
-    const auto fill = [&settings](QString &dir, bool &usesConfig, const QString &fallback, const QString &key) {
+    const auto fill = [&settings](QString &dir, bool &usesConfig, bool &isExplicit, const QString &fallback, const QString &key) {
         if (!dir.isEmpty()) return;
         usesConfig = true;
-        dir = settingPath(settings ? &*settings : nullptr, key, fallback);
+        const QString configured = settings ? settings->value(key).toString().trimmed() : QString();
+        if (!configured.isEmpty()) {
+            isExplicit = true;
+            dir = QDir(expandUser(configured)).absolutePath();
+        } else {
+            isExplicit = false;
+            dir = fallback;
+        }
     };
-    fill(profile.data, profile.dataUsesConfig, defaults.data, QStringLiteral("paths/data"));
-    fill(profile.state, profile.stateUsesConfig, defaults.state, QStringLiteral("paths/state"));
-    fill(profile.cache, profile.cacheUsesConfig, defaults.cache, QStringLiteral("paths/cache"));
+    fill(profile.data, profile.dataUsesConfig, profile.dataExplicit, defaults.data, QStringLiteral("paths/data"));
+    fill(profile.state, profile.stateUsesConfig, profile.stateExplicit, defaults.state, QStringLiteral("paths/state"));
+    fill(profile.cache, profile.cacheUsesConfig, profile.cacheExplicit, defaults.cache, QStringLiteral("paths/cache"));
     return profile;
 }
 
-QString profileDir(const Profile &profile, const QString &dir, bool usesConfig, bool create)
+QString profileDir(const Profile &profile, const QString &dir, const char *category, bool usesConfig, bool explicitOverride, bool create)
 {
-    if (usesConfig) ensure(profile.config, create);
-    return ensure(dir, create);
+    if (usesConfig) ensure(profile, profile.config, "config", profile.configExplicit, create);
+    return ensure(profile, dir, category, explicitOverride, create);
 }
 
 } // namespace
@@ -167,11 +313,21 @@ Profile resolveProfile()
 {
     const auto defaults = xdgProfile();
     const QString root = combinedRoot();
-    return withConfigDefaults({root,
-        configuredDataOverride(root),
-        overrideDir("muzaiten.stateDir", "MUZAITEN_STATE_DIR", root, "state"),
-        overrideDir("muzaiten.cacheDir", "MUZAITEN_CACHE_DIR", root, "cache"),
-        configDirectory(root, defaults.config)}, defaults);
+    const auto data = configuredDataOverride(root);
+    const auto state = overrideDir("muzaiten.stateDir", "MUZAITEN_STATE_DIR", root, "state");
+    const auto cache = overrideDir("muzaiten.cacheDir", "MUZAITEN_CACHE_DIR", root, "cache");
+    const auto config = configDirectory(root, defaults.config);
+    return withConfigDefaults(Profile{
+        .root = root,
+        .data = data.path,
+        .state = state.path,
+        .cache = cache.path,
+        .config = config.path,
+        .dataExplicit = data.isExplicit,
+        .stateExplicit = state.isExplicit,
+        .cacheExplicit = cache.isExplicit,
+        .configExplicit = config.isExplicit,
+    }, defaults);
 }
 
 void useProcessProfile(const Profile &profile)
@@ -183,27 +339,27 @@ void useProcessProfile(const Profile &profile)
 QString requestedDataDir()
 {
     const QString root = combinedRoot();
-    const QString path = configuredDataOverride(root);
-    if (!path.isEmpty()) return path;
+    const auto override = configuredDataOverride(root);
+    if (!override.path.isEmpty()) return override.path;
     const auto defaults = xdgProfile();
-    const QString file = QDir(configDirectory(root, defaults.config)).filePath(QString::fromLatin1(kConfigFileName));
+    const QString file = QDir(configDirectory(root, defaults.config).path).filePath(QString::fromLatin1(kConfigFileName));
     const QSettings settings(file, QSettings::IniFormat);
     return settingPath(&settings, QStringLiteral("paths/data"), defaults.data);
 }
 
 QString dataDir(const Profile &profile, bool create)
 {
-    return profileDir(profile, profile.data, profile.dataUsesConfig, create);
+    return profileDir(profile, profile.data, "data", profile.dataUsesConfig, profile.dataExplicit, create);
 }
 
 QString stateDir(const Profile &profile, bool create)
 {
-    return profileDir(profile, profile.state, profile.stateUsesConfig, create);
+    return profileDir(profile, profile.state, "state", profile.stateUsesConfig, profile.stateExplicit, create);
 }
 
 QString cacheDir(const Profile &profile, bool create)
 {
-    return profileDir(profile, profile.cache, profile.cacheUsesConfig, create);
+    return profileDir(profile, profile.cache, "cache", profile.cacheUsesConfig, profile.cacheExplicit, create);
 }
 
 QString stateDir()
@@ -218,12 +374,14 @@ QString cacheDir()
 
 QString configDir()
 {
-    return ensure(processProfile ? processProfile->config : resolveProfile().config, true);
+    const Profile profile = processProfile ? *processProfile : resolveProfile();
+    return ensure(profile, profile.config, "config", profile.configExplicit, true);
 }
 
 void writeDefaultConfigIfMissing(const Profile &profile)
 {
-    const QString path = QDir(ensure(profile.config, true)).filePath(QString::fromLatin1(kConfigFileName));
+    const QString path = QDir(ensure(profile, profile.config, "config", profile.configExplicit, true))
+        .filePath(QString::fromLatin1(kConfigFileName));
     if (QFileInfo::exists(path)) {
         return;
     }

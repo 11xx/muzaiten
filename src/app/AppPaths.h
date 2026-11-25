@@ -28,6 +28,10 @@ struct Profile {
     bool dataUsesConfig = false;
     bool stateUsesConfig = false;
     bool cacheUsesConfig = false;
+    bool dataExplicit = false;
+    bool stateExplicit = false;
+    bool cacheExplicit = false;
+    bool configExplicit = false;
 
     QString installationPath() const { return root.isEmpty() ? data : root; }
 };
