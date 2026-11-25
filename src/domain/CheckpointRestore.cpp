@@ -912,6 +912,9 @@ std::optional<ActivationReceipt> readActivationReceipt(const fs::path &generatio
         || (parsed.outcome.reconciledListener && !isCanonicalTypeId(*parsed.outcome.reconciledListener, "listener"))
         || (!parsed.explicitListener.empty() && !isCanonicalTypeId(parsed.explicitListener, "listener")))
         fail(CoreErrorCode::Rejected, "Invalid listener ID in activation receipt");
+    if (!isConsistentActivationReconciliation(reconciliationName(parsed.outcome.reconciliation),
+            parsed.outcome.reconciledListener.value_or(""), parsed.explicitListener))
+        fail(CoreErrorCode::Rejected, "Inconsistent listener reconciliation in activation receipt");
     checkOperationId(parsed.outcome.operation);
     const auto priorGen = checkedResult(GenerationId::parse(parsed.outcome.priorGeneration));
     const auto installedGen = checkedResult(GenerationId::parse(parsed.outcome.installed.installation));
@@ -941,8 +944,8 @@ std::optional<SelectedGenerationRecord> readOptionalSelected(const AppPaths::Pro
     throw Failure{std::move(selected.error())};
 }
 
-void checkOperationNotReusedInChain(const fs::path &generationsDir, std::string_view startGeneration,
-    std::string_view operation)
+void checkOperationNotReusedInChain(const AppPaths::Profile &profile, const fs::path &generationsDir,
+    std::string_view startGeneration, std::string_view operation)
 {
     std::set<std::string> visited;
     std::string cursor(startGeneration);
@@ -954,6 +957,13 @@ void checkOperationNotReusedInChain(const fs::path &generationsDir, std::string_
             fail(CoreErrorCode::WrongOwner, "Activation operation ID was already used by an earlier generation");
         cursor = receipt->outcome.priorGeneration;
     }
+    const auto freshRestore = HistoryPath::readFreshRestoreReceipt(profile);
+    if (freshRestore) {
+        if (freshRestore->operation == operation)
+            fail(CoreErrorCode::WrongOwner, "Activation operation ID was already used by the initial restore");
+    } else if (freshRestore.error().code != CoreErrorCode::Unopened) {
+        throw Failure{freshRestore.error()};
+    }
 }
 
 void verifyReconciliationEffect(const CoreStore &core, std::string_view localListener,
@@ -962,9 +972,11 @@ void verifyReconciliationEffect(const CoreStore &core, std::string_view localLis
 {
     GraphBudget budget(stop);
     const auto group = readCanonical(PairProtocol::sql(core), AliasRelation::SameListener, localListener, GraphTrust{}, budget);
-    if (mode == ListenerReconciliation::Link && reconciledListener) {
-        if (!std::ranges::binary_search(group.members, *reconciledListener))
+    if (mode == ListenerReconciliation::Link) {
+        if (!reconciledListener || !std::ranges::binary_search(group.members, *reconciledListener))
             fail(CoreErrorCode::RecoveryRequired, "Reconciled listener is not active in the restored generation");
+    } else if (reconciledListener) {
+        fail(CoreErrorCode::RecoveryRequired, "Unexpected reconciled listener for non-linking reconciliation");
     } else if (mode == ListenerReconciliation::KeepSeparate && sourceListener && !alreadyLinked) {
         if (std::ranges::binary_search(group.members, *sourceListener))
             fail(CoreErrorCode::RecoveryRequired, "Separate listener was unexpectedly linked");
@@ -1089,9 +1101,6 @@ CheckpointActivationOutcome activate(const ActivateCheckpointRestore &command, C
             throw Failure{std::move(valid.error())};
     }
 
-    const bool reclaimed = reclaimUsedStage(generationsFd.fd, selected, command.priorGeneration);
-    if (reclaimed) sync(generationsFd.fd);
-
     if (selected && selected->operation == command.operation) {
         const auto saved = readActivationReceipt(generationsDir / selected->generation.text());
         if (!saved)
@@ -1100,6 +1109,11 @@ CheckpointActivationOutcome activate(const ActivateCheckpointRestore &command, C
         expected.outcome.operation = command.operation;
         expected.outcome.priorGeneration = command.priorGeneration;
         expected.outcome.reconciliation = command.reconciliation;
+        if (command.reconciliation != ListenerReconciliation::Link) {
+            expected.outcome.reconciledListener.reset();
+        } else if (!command.listener.empty()) {
+            expected.outcome.reconciledListener = command.listener;
+        }
         expected.outcome.source = command.lineage;
         expected.outcome.point = command.point;
         expected.acceptPrefix = command.acceptPrefix;
@@ -1120,6 +1134,7 @@ CheckpointActivationOutcome activate(const ActivateCheckpointRestore &command, C
             checkedResult(HistoryPath::checked(profile, selected->generation)).corePath()));
         verifyReconciliationEffect(coreSnap, saved->outcome.localListener, saved->outcome.reconciliation,
             saved->outcome.reconciledListener, std::nullopt, false, stop);
+        (void)reclaimUsedStage(generationsFd.fd, selected, command.priorGeneration);
         sync(generationsFd.fd);
         auto outcome = saved->outcome;
         outcome.replayed = true;
@@ -1129,11 +1144,14 @@ CheckpointActivationOutcome activate(const ActivateCheckpointRestore &command, C
     if (selected && selected->generation.text() != command.priorGeneration)
         fail(CoreErrorCode::StaleRevision, "Selected generation has changed since preview; confirmation is stale");
 
-    checkOperationNotReusedInChain(generationsDir, command.priorGeneration, command.operation);
+    checkOperationNotReusedInChain(profile, generationsDir, command.priorGeneration, command.operation);
 
     const auto priorPath = checkedResult(HistoryPath::checked(profile, priorGen));
     if (!priorPath.storesExist())
         fail(CoreErrorCode::Unopened, "Prior generation stores do not exist");
+
+    const bool reclaimed = reclaimUsedStage(generationsFd.fd, selected, command.priorGeneration);
+    if (reclaimed) sync(generationsFd.fd);
 
     auto priorLease = GenerationLease::acquire(priorPath.corePath(), false);
     priorLease->publishReaders();

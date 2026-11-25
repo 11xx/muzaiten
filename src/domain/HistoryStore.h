@@ -20,6 +20,11 @@ struct ActivationSelectionReceipt {
     std::string legacyAdoption;
 };
 
+struct FreshRestoreSelectionReceipt {
+    GenerationId installedGeneration;
+    std::string operation;
+};
+
 class HistoryPath {
 public:
     static CoreResult<HistoryPath> checked(const AppPaths::Profile &profile, const GenerationId &generation,
@@ -29,7 +34,10 @@ public:
     static CoreResult<SelectedGenerationRecord> readLegacyRollback(const AppPaths::Profile &profile);
     static CoreResult<ActivationSelectionReceipt> readActivationSelectionReceipt(
         const AppPaths::Profile &profile, const GenerationId &generation);
-    // Validates a non-legacy selection pointer against any activation receipt for that generation.
+    static CoreResult<FreshRestoreSelectionReceipt> readFreshRestoreReceipt(
+        const AppPaths::Profile &profile);
+    // Validates a non-legacy selection pointer against its generation stores and any
+    // activation or fresh-restore receipt.
     static CoreResult<void> validateNonLegacySelection(
         const AppPaths::Profile &profile, const SelectedGenerationRecord &selected);
     bool storesExist() const;

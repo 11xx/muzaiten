@@ -196,6 +196,18 @@ bool isCanonicalTypeId(std::string_view value, std::string_view expectedPrefix)
     }
 }
 
+bool isConsistentActivationReconciliation(std::string_view reconciliation,
+    std::string_view reconciledListener, std::string_view explicitListener)
+{
+    if (reconciliation == "link")
+        return !reconciledListener.empty() && (explicitListener.empty() || reconciledListener == explicitListener);
+    if (reconciliation == "none")
+        return reconciledListener.empty();
+    if (reconciliation == "keep-separate")
+        return reconciledListener.empty() && explicitListener.empty();
+    return false;
+}
+
 CoreResult<CorePath> CorePath::checked(const AppPaths::Profile &profile, const GenerationId &generation,
     const QString &explicitFile)
 {
@@ -263,7 +275,8 @@ CoreResult<ActivationSelectionReceipt> HistoryPath::readActivationSelectionRecei
     const Guard dirFd{::open(dirPath.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
     if (dirFd.descriptor < 0) {
         if (errno == ENOENT)
-            return std::unexpected(CoreError{CoreErrorCode::Unopened, "Missing activation receipt"});
+            return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+                "Selected generation directory does not exist"});
         return std::unexpected(CoreError{errno == ELOOP ? CoreErrorCode::UnsafePath : CoreErrorCode::Storage,
             "Cannot open activation generation directory"});
     }
@@ -358,6 +371,9 @@ CoreResult<ActivationSelectionReceipt> HistoryPath::readActivationSelectionRecei
             || (!reconciledListener->empty() && !isCanonicalTypeId(*reconciledListener, "listener"))
             || (!explicitListener->empty() && !isCanonicalTypeId(*explicitListener, "listener")))
             return std::unexpected(CoreError{CoreErrorCode::Rejected, "Invalid listener ID in activation receipt"});
+        if (!isConsistentActivationReconciliation(*reconciliation, *reconciledListener, *explicitListener))
+            return std::unexpected(CoreError{CoreErrorCode::Rejected,
+                "Inconsistent listener reconciliation in activation receipt"});
 
         const auto priorGen = GenerationId::parse(*priorText);
         const auto installedGen = GenerationId::parse(std::get<std::string>((*installed)[0].data));
@@ -392,14 +408,158 @@ CoreResult<ActivationSelectionReceipt> HistoryPath::readActivationSelectionRecei
     }
 }
 
+CoreResult<FreshRestoreSelectionReceipt> HistoryPath::readFreshRestoreReceipt(
+    const AppPaths::Profile &profile)
+{
+    if (profile.root.isEmpty())
+        return std::unexpected(CoreError{CoreErrorCode::Unopened, "Missing restore receipt"});
+    fs::path rootPath;
+    try {
+        const auto [root, data] = checkedProfileData(profile);
+        (void)data;
+        rootPath = root;
+    } catch (const StorePaths::Refusal &error) {
+        return std::unexpected(CoreError{CoreErrorCode::UnsafePath, error.what()});
+    }
+
+    struct Guard {
+        int descriptor;
+        ~Guard() { if (descriptor >= 0) ::close(descriptor); }
+    };
+    const Guard dirFd{::open(rootPath.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
+    if (dirFd.descriptor < 0) {
+        if (errno == ENOENT)
+            return std::unexpected(CoreError{CoreErrorCode::Unopened, "Missing restore receipt"});
+        return std::unexpected(CoreError{errno == ELOOP ? CoreErrorCode::UnsafePath : CoreErrorCode::Storage,
+            "Cannot open restore profile directory"});
+    }
+    struct stat dirInfo{};
+    if (::fstat(dirFd.descriptor, &dirInfo) != 0 || !S_ISDIR(dirInfo.st_mode)
+        || dirInfo.st_uid != geteuid() || (dirInfo.st_mode & (S_IWGRP | S_IWOTH)))
+        return std::unexpected(CoreError{CoreErrorCode::UnsafePath, "Invalid restore profile directory"});
+
+    const Guard fileFd{::openat(dirFd.descriptor, "checkpoint-restore.cbor",
+        O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)};
+    if (fileFd.descriptor < 0) {
+        if (errno == ENOENT)
+            return std::unexpected(CoreError{CoreErrorCode::Unopened, "Missing restore receipt"});
+        return std::unexpected(CoreError{errno == ELOOP ? CoreErrorCode::UnsafePath : CoreErrorCode::Storage,
+            "Cannot open restore receipt"});
+    }
+    struct stat fileInfo{};
+    if (::fstat(fileFd.descriptor, &fileInfo) != 0 || !S_ISREG(fileInfo.st_mode)
+        || fileInfo.st_uid != geteuid() || fileInfo.st_nlink != 1 || (fileInfo.st_mode & 077)
+        || fileInfo.st_size <= 0 || fileInfo.st_size > 4096)
+        return std::unexpected(CoreError{CoreErrorCode::UnsafePath, "Invalid restore receipt"});
+
+    musicdata::Bytes raw(static_cast<std::size_t>(fileInfo.st_size));
+    for (std::size_t offset = 0; offset < raw.size();) {
+        const auto count = ::read(fileFd.descriptor, raw.data() + offset, raw.size() - offset);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0)
+            return std::unexpected(CoreError{CoreErrorCode::Storage, "Cannot read restore receipt"});
+        offset += static_cast<std::size_t>(count);
+    }
+
+    try {
+        using namespace musicdata;
+        const auto saved = decodeRecord(raw, 32768);
+        const auto *entries = std::get_if<Value::Map>(&saved.data);
+        if (!entries)
+            return std::unexpected(CoreError{CoreErrorCode::Rejected, "Malformed restore receipt"});
+        const auto findMember = [&](std::string_view key) -> const Value * {
+            for (const auto &[k, v] : *entries) {
+                if (const auto *entryName = std::get_if<std::string>(&k.data); entryName && *entryName == key)
+                    return &v;
+            }
+            return nullptr;
+        };
+        const auto requiredText = [&](std::string_view key) -> const std::string * {
+            const auto *val = findMember(key);
+            return val ? std::get_if<std::string>(&val->data) : nullptr;
+        };
+        const auto requiredLineage = [&](std::string_view key) -> std::optional<Value::Array> {
+            const auto *val = findMember(key);
+            const auto *arr = val ? std::get_if<Value::Array>(&val->data) : nullptr;
+            if (!arr || arr->size() != 3) return std::nullopt;
+            Value::Array out;
+            out.reserve(3);
+            for (const auto &item : *arr) {
+                const auto *s = std::get_if<std::string>(&item.data);
+                if (!s) return std::nullopt;
+                out.push_back(Value{*s});
+            }
+            return out;
+        };
+        const auto *versionVal = findMember("version");
+        const auto *version = versionVal ? std::get_if<std::uint64_t>(&versionVal->data) : nullptr;
+        const auto *digestVal = findMember("digest");
+        const auto *digestBytes = digestVal ? std::get_if<Bytes>(&digestVal->data) : nullptr;
+        const auto *operation = requiredText("operation");
+        const auto *listener = requiredText("listener");
+        const auto *pointGen = requiredText("generation");
+        auto source = requiredLineage("source");
+        auto installed = requiredLineage("installed");
+
+        if (!version || *version != 1 || !digestBytes || digestBytes->size() != 32
+            || !operation || !listener || !pointGen || !source || !installed)
+            return std::unexpected(CoreError{CoreErrorCode::Rejected, "Malformed restore receipt"});
+
+        if (operation->empty() || operation->size() > 128
+            || operation->find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_") != std::string::npos)
+            return std::unexpected(CoreError{CoreErrorCode::Rejected, "Invalid operation ID in restore receipt"});
+        if (!isCanonicalTypeId(*listener, "listener"))
+            return std::unexpected(CoreError{CoreErrorCode::Rejected, "Invalid listener ID in restore receipt"});
+
+        const auto installedGen = GenerationId::parse(std::get<std::string>((*installed)[0].data));
+        if (!installedGen)
+            return std::unexpected(CoreError{CoreErrorCode::Rejected, "Invalid generation lineage in restore receipt"});
+
+        Value::Map expected;
+        expected.emplace_back(Value{std::string("version")}, Value{std::uint64_t(1)});
+        expected.emplace_back(Value{std::string("operation")}, Value{*operation});
+        expected.emplace_back(Value{std::string("listener")}, Value{*listener});
+        expected.emplace_back(Value{std::string("source")}, Value{std::move(*source)});
+        expected.emplace_back(Value{std::string("installed")}, Value{std::move(*installed)});
+        expected.emplace_back(Value{std::string("generation")}, Value{*pointGen});
+        expected.emplace_back(Value{std::string("digest")}, Value{*digestBytes});
+        if (!std::ranges::equal(encodeRecord(Value{std::move(expected)}), raw))
+            return std::unexpected(CoreError{CoreErrorCode::Rejected, "Non-canonical restore receipt"});
+
+        return FreshRestoreSelectionReceipt{*installedGen, *operation};
+    } catch (const musicdata::CodecError &error) {
+        return std::unexpected(CoreError{CoreErrorCode::Rejected, error.what()});
+    }
+}
+
 CoreResult<void> HistoryPath::validateNonLegacySelection(
     const AppPaths::Profile &profile, const SelectedGenerationRecord &selected)
 {
     const auto activation = readActivationSelectionReceipt(profile, selected.generation);
     if (!activation) {
+        if (activation.error().code == CoreErrorCode::RecoveryRequired)
+            return std::unexpected(activation.error());
         // Fresh restores carry no predecessor and write no activation receipt.
-        if (activation.error().code == CoreErrorCode::Unopened && selected.priorGeneration.empty())
-            return {};
+        if (activation.error().code == CoreErrorCode::Unopened && selected.priorGeneration.empty()) {
+            const auto selectedPath = HistoryPath::checked(profile, selected.generation);
+            if (!selectedPath)
+                return std::unexpected(selectedPath.error());
+            if (!selectedPath->storesExist())
+                return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+                    "Selected store generation stores do not exist"});
+            const auto restored = readFreshRestoreReceipt(profile);
+            if (restored) {
+                if (restored->installedGeneration.text() != selected.generation.text()
+                    || restored->operation != selected.operation)
+                    return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+                        "Selected store generation does not match its restore receipt"});
+                return {};
+            }
+            if (restored.error().code == CoreErrorCode::Unopened)
+                return {};
+            return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+                "Selected store generation does not match its restore receipt"});
+        }
         return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
             "Selected store generation does not match its activation receipt"});
     }
@@ -411,6 +571,12 @@ CoreResult<void> HistoryPath::validateNonLegacySelection(
         || !activation->legacyAdoption.empty())
         return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
             "Selected store generation does not match its activation receipt"});
+    const auto selectedPath = HistoryPath::checked(profile, selected.generation);
+    if (!selectedPath)
+        return std::unexpected(selectedPath.error());
+    if (!selectedPath->storesExist())
+        return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+            "Selected store generation stores do not exist"});
     return {};
 }
 

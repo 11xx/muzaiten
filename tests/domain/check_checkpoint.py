@@ -664,6 +664,21 @@ def encode_selected_cbor(generation_id, operation, prior_generation=None):
     return bytes([0xa0 + len(entries)]) + b"".join(k + v for k, v in entries)
 
 
+def replace_cbor_text_field(raw, key, old, new):
+    target = encode_cbor_text(key) + encode_cbor_text(old)
+    assert raw.count(target) == 1, (key, old)
+    return raw.replace(target, encode_cbor_text(key) + encode_cbor_text(new))
+
+
+def snapshot_tree(directory):
+    out = {}
+    for entry in sorted(directory.rglob("*")):
+        st = entry.lstat()
+        value = os.readlink(entry) if entry.is_symlink() else (entry.read_bytes() if entry.is_file() else None)
+        out[str(entry.relative_to(directory))] = (st.st_ino, st.st_mode, value)
+    return out
+
+
 def check_storage(profile, selector, status=0):
     env = dict(os.environ, QT_QPA_PLATFORM="offscreen", MUZAITEN_STATE_ROOT=str(profile),
                MUZAITEN_STORE_GENERATION=selector)
@@ -845,6 +860,208 @@ def non_legacy_selection_and_portable_listener(root):
     assert g2 != g1 and not chained["replayed"]
     check_storage(prof_nl, "selected", status=0)
     assert json.loads(run(*chained_cmd, env=selected_env(prof_nl, "selected"))) == dict(chained, replayed=True)
+
+    # 4. Inconsistent listener reconciliation fields in activation-receipt.cbor must refuse
+    # selection, writes, preview, replay, and fresh activation without altering staged files.
+    prof_inv = root / "nl-reconcile-explicit"
+    fresh_inv = restore_pair(app_b, sum_b, prof_inv, "op-fresh-inv")
+    g0_inv = fresh_inv["installed"]["installation"]
+    inv_act_cmd = [ctl, "checkpoint", "activate", folder_omitted, *lineage(sum_a), omitted_gen, omitted_sha,
+                   prof_inv, g0_inv, "op-explicit-inv", "--own-library", "--link-listeners",
+                   "--listener", PORTABLE_LISTENER]
+    inv_act = json.loads(run(*inv_act_cmd, env=selected_env(prof_inv, "selected")))
+    g1_inv = inv_act["installed"]["installation"]
+    inv_gens = prof_inv / "data/generations"
+    inv_receipt = inv_gens / g1_inv / "activation-receipt.cbor"
+    inv_raw = inv_receipt.read_bytes()
+    inv_stage = inv_gens / ".selected.cbor.tmp"
+    inv_stage.write_bytes((inv_gens / "selected.cbor").read_bytes())
+    inv_stage.chmod(0o600)
+    for label, substituted in (("absent", ""), ("local", sum_b["local_listener"])):
+        inv_receipt.write_bytes(replace_cbor_text_field(inv_raw, "reconciled_listener", PORTABLE_LISTENER, substituted))
+        inv_receipt.chmod(0o600)
+        before_inv = snapshot_tree(inv_gens)
+        check_storage(prof_inv, "selected", status=2)
+        run(ctl, "genre-alias", "set", f"blocked-rec-{label}", "should-fail",
+            env=selected_env(prof_inv, "selected"), status=1)
+        assert all(row["alias"] != f"blocked-rec-{label}" for row in alias_list(prof_inv, g1_inv))
+        run(ctl, "checkpoint", "preview", folder_omitted, *lineage(sum_a), omitted_gen, omitted_sha,
+            prof_inv, "--listener", PORTABLE_LISTENER, env=selected_env(prof_inv, "selected"), status=1)
+        run(*inv_act_cmd, env=selected_env(prof_inv, "selected"), status=1)
+        run(ctl, "checkpoint", "activate", folder_omitted, *lineage(sum_a), omitted_gen, omitted_sha,
+            prof_inv, g1_inv, f"op-adv-{label}", "--own-library", "--link-listeners",
+            "--listener", PORTABLE_LISTENER, env=selected_env(prof_inv, "selected"), status=1)
+        assert snapshot_tree(inv_gens) == before_inv
+    inv_receipt.write_bytes(inv_raw)
+    inv_receipt.chmod(0o600)
+    check_storage(prof_inv, "selected", status=0)
+    replayed_inv = json.loads(run(*inv_act_cmd, env=selected_env(prof_inv, "selected")))
+    assert replayed_inv == dict(inv_act, replayed=True)
+    assert not inv_stage.exists()
+
+    # Non-linking activation receipts must keep reconciled_listener (and for keep-separate,
+    # explicit_listener) empty.
+    prof_sep = root / "nl-reconcile-sep"
+    g0_sep = restore_pair(app_b, sum_b, prof_sep, "op-fresh-sep")["installed"]["installation"]
+    sep_cmd = [ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), point(sum_a)["generation"],
+               point(sum_a)["sha256"], prof_sep, g0_sep, "op-sep-inv", "--own-library", "--keep-separate"]
+    sep_act = json.loads(run(*sep_cmd, env=selected_env(prof_sep, "selected")))
+    g1_sep = sep_act["installed"]["installation"]
+    sep_receipt = prof_sep / "data/generations" / g1_sep / "activation-receipt.cbor"
+    sep_raw = sep_receipt.read_bytes()
+    for field in ("reconciled_listener", "explicit_listener"):
+        sep_receipt.write_bytes(replace_cbor_text_field(sep_raw, field, "", PORTABLE_LISTENER))
+        sep_receipt.chmod(0o600)
+        check_storage(prof_sep, "selected", status=2)
+        run(ctl, "genre-alias", "set", f"blocked-sep-{field}", "should-fail",
+            env=selected_env(prof_sep, "selected"), status=1)
+        assert all(row["alias"] != f"blocked-sep-{field}" for row in alias_list(prof_sep, g1_sep))
+        run(*sep_cmd, env=selected_env(prof_sep, "selected"), status=1)
+    sep_receipt.write_bytes(sep_raw)
+    sep_receipt.chmod(0o600)
+    check_storage(prof_sep, "selected", status=0)
+    assert json.loads(run(*sep_cmd, env=selected_env(prof_sep, "selected"))) == dict(sep_act, replayed=True)
+
+    # Same-listener activations permit both none (with empty reconciled_listener) and explicit
+    # --link-listeners (with reconciled_listener equal to local_listener), while rejecting
+    # reconciled_listener on a none receipt.
+    prof_same = root / "nl-reconcile-same"
+    g0_same = restore_pair(app_a, sum_a, prof_same, "op-fresh-same")["installed"]["installation"]
+    same_none_cmd = [ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), point(sum_a)["generation"],
+                     point(sum_a)["sha256"], prof_same, g0_same, "op-same-none", "--own-library"]
+    same_none = json.loads(run(*same_none_cmd, env=selected_env(prof_same, "selected")))
+    assert same_none["reconciliation"] == "none" and same_none["reconciled_listener"] is None
+    g1_same = same_none["installed"]["installation"]
+    same_receipt = prof_same / "data/generations" / g1_same / "activation-receipt.cbor"
+    same_raw = same_receipt.read_bytes()
+    same_receipt.write_bytes(replace_cbor_text_field(same_raw, "reconciled_listener", "", sum_a["local_listener"]))
+    same_receipt.chmod(0o600)
+    check_storage(prof_same, "selected", status=2)
+    run(ctl, "genre-alias", "set", "blocked-none-rec", "should-fail",
+        env=selected_env(prof_same, "selected"), status=1)
+    run(*same_none_cmd, env=selected_env(prof_same, "selected"), status=1)
+    same_receipt.write_bytes(same_raw)
+    same_receipt.chmod(0o600)
+    check_storage(prof_same, "selected", status=0)
+    assert json.loads(run(*same_none_cmd, env=selected_env(prof_same, "selected"))) == dict(same_none, replayed=True)
+
+    same_link_cmd = [ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), point(sum_a)["generation"],
+                     point(sum_a)["sha256"], prof_same, g1_same, "op-same-link", "--own-library", "--link-listeners"]
+    same_link = json.loads(run(*same_link_cmd, env=selected_env(prof_same, "selected")))
+    assert same_link["reconciliation"] == "link" and same_link["reconciled_listener"] == sum_a["local_listener"]
+    check_storage(prof_same, "selected", status=0)
+    run(ctl, "genre-alias", "set", "same-link-ok", "canonical-same", env=selected_env(prof_same, "selected"))
+    assert {"alias": "same-link-ok", "canonical": "canonical-same"} in alias_list(prof_same, "selected")
+    assert json.loads(run(*same_link_cmd, env=selected_env(prof_same, "selected"))) == dict(same_link, replayed=True)
+
+    # 5. Fresh-restore root receipt cross-check against selected.cbor and operation-ID reuse.
+    prof_fresh = root / "nl-fresh-root-receipt"
+    fresh_root = restore_pair(app_b, sum_b, prof_fresh, "op-fresh-root")
+    g0_fresh = fresh_root["installed"]["installation"]
+    fresh_gens = prof_fresh / "data/generations"
+    fresh_pointer = fresh_gens / "selected.cbor"
+    fresh_root_receipt = prof_fresh / "checkpoint-restore.cbor"
+    orig_fresh_pointer = fresh_pointer.read_bytes()
+    orig_root_receipt = fresh_root_receipt.read_bytes()
+    assert orig_fresh_pointer == encode_selected_cbor(g0_fresh, "op-fresh-root")
+    assert not (fresh_gens / g0_fresh / "activation-receipt.cbor").exists()
+
+    fresh_stage = fresh_gens / ".selected.cbor.tmp"
+    fresh_stage.write_bytes(orig_fresh_pointer)
+    fresh_stage.chmod(0o600)
+
+    # Changing selected.cbor's operation on a fresh restore must refuse storage checks, writes,
+    # preview, and activation reuse of the original restore operation ID.
+    mismatched_pointer = encode_selected_cbor(g0_fresh, "op-fresh-mismatched")
+    fresh_pointer.write_bytes(mismatched_pointer)
+    fresh_pointer.chmod(0o600)
+    before_fresh = snapshot_tree(fresh_gens)
+    check_storage(prof_fresh, "selected", status=2)
+    run(ctl, "genre-alias", "set", "blocked-fresh-op", "should-fail",
+        env=selected_env(prof_fresh, "selected"), status=1)
+    assert all(row["alias"] != "blocked-fresh-op" for row in alias_list(prof_fresh, g0_fresh))
+    run(ctl, "checkpoint", "preview", folder_b, *lineage(sum_b), tip_b["generation"], tip_b["sha256"],
+        prof_fresh, env=selected_env(prof_fresh, "selected"), status=1)
+    run(ctl, "checkpoint", "activate", folder_b, *lineage(sum_b), tip_b["generation"], tip_b["sha256"],
+        prof_fresh, g0_fresh, "op-fresh-root", "--own-library",
+        env=selected_env(prof_fresh, "selected"), status=1)
+    assert snapshot_tree(fresh_gens) == before_fresh
+    assert fresh_root_receipt.read_bytes() == orig_root_receipt
+
+    # Corrupt, symlinked, or non-private checkpoint-restore.cbor must also refuse selection.
+    fresh_pointer.write_bytes(orig_fresh_pointer)
+    fresh_pointer.chmod(0o600)
+    for label in ("corrupt", "symlink", "wrong-mode"):
+        if label == "corrupt":
+            fresh_root_receipt.write_bytes(b"corrupt-restore-receipt")
+            fresh_root_receipt.chmod(0o600)
+        elif label == "symlink":
+            fresh_root_receipt.unlink()
+            fresh_root_receipt.symlink_to("missing-restore-receipt")
+        else:
+            fresh_root_receipt.chmod(0o644)
+        before_rr = snapshot_tree(fresh_gens)
+        check_storage(prof_fresh, "selected", status=2)
+        run(ctl, "genre-alias", "set", f"blocked-rr-{label}", "should-fail",
+            env=selected_env(prof_fresh, "selected"), status=1)
+        assert all(row["alias"] != f"blocked-rr-{label}" for row in alias_list(prof_fresh, g0_fresh))
+        run(ctl, "checkpoint", "preview", folder_b, *lineage(sum_b), tip_b["generation"], tip_b["sha256"],
+            prof_fresh, env=selected_env(prof_fresh, "selected"), status=1)
+        run(ctl, "checkpoint", "activate", folder_b, *lineage(sum_b), tip_b["generation"], tip_b["sha256"],
+            prof_fresh, g0_fresh, f"op-rr-{label}", "--own-library",
+            env=selected_env(prof_fresh, "selected"), status=1)
+        assert snapshot_tree(fresh_gens) == before_rr
+        if fresh_root_receipt.is_symlink():
+            fresh_root_receipt.unlink()
+        fresh_root_receipt.write_bytes(orig_root_receipt)
+        fresh_root_receipt.chmod(0o600)
+
+    # 6. Missing or unpopulated selected generation directory must refuse before reclaiming
+    # a pending .selected.cbor.tmp.
+    missing_gen = run(core, "mint").strip()
+    fresh_pointer.write_bytes(encode_selected_cbor(missing_gen, "op-fresh-root"))
+    fresh_pointer.chmod(0o600)
+    before_missing = snapshot_tree(fresh_gens)
+    check_storage(prof_fresh, "selected", status=2)
+    run(ctl, "genre-alias", "set", "blocked-missing-gen", "should-fail",
+        env=selected_env(prof_fresh, "selected"), status=1)
+    run(ctl, "checkpoint", "activate", folder_b, *lineage(sum_b), tip_b["generation"], tip_b["sha256"],
+        prof_fresh, missing_gen, "op-missing-gen", "--own-library",
+        env=selected_env(prof_fresh, "selected"), status=1)
+    assert snapshot_tree(fresh_gens) == before_missing
+    assert fresh_stage.is_file()
+
+    empty_gen = run(core, "mint").strip()
+    (fresh_gens / empty_gen).mkdir(mode=0o700)
+    fresh_pointer.write_bytes(encode_selected_cbor(empty_gen, "op-fresh-root"))
+    fresh_pointer.chmod(0o600)
+    before_empty = snapshot_tree(fresh_gens)
+    check_storage(prof_fresh, "selected", status=2)
+    run(ctl, "checkpoint", "activate", folder_b, *lineage(sum_b), tip_b["generation"], tip_b["sha256"],
+        prof_fresh, empty_gen, "op-empty-gen", "--own-library",
+        env=selected_env(prof_fresh, "selected"), status=1)
+    assert snapshot_tree(fresh_gens) == before_empty
+    assert fresh_stage.is_file()
+    (fresh_gens / empty_gen).rmdir()
+
+    # Restoring the genuine fresh-restore pointer allows activation, cleans the pending stage,
+    # and still blocks reuse of the initial restore operation ID in later chained activations.
+    fresh_pointer.write_bytes(orig_fresh_pointer)
+    fresh_pointer.chmod(0o600)
+    check_storage(prof_fresh, "selected", status=0)
+    first_after_fresh = json.loads(run(
+        ctl, "checkpoint", "activate", folder_b, *lineage(sum_b), tip_b["generation"], tip_b["sha256"],
+        prof_fresh, g0_fresh, "op-after-fresh-root", "--own-library",
+        env=selected_env(prof_fresh, "selected"),
+    ))
+    g1_fresh = first_after_fresh["installed"]["installation"]
+    assert g1_fresh != g0_fresh and not first_after_fresh["replayed"]
+    assert not fresh_stage.exists()
+    before_reuse = snapshot_tree(fresh_gens)
+    run(ctl, "checkpoint", "activate", folder_b, *lineage(sum_b), tip_b["generation"], tip_b["sha256"],
+        prof_fresh, g1_fresh, "op-fresh-root", "--own-library",
+        env=selected_env(prof_fresh, "selected"), status=1, contains="initial restore")
+    assert snapshot_tree(fresh_gens) == before_reuse
 
 
 with TemporaryDirectory(prefix="checkpoint-") as temporary:

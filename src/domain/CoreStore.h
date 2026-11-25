@@ -67,6 +67,10 @@ private:
 // Canonical portable TypeID check shared across checkpoint and selection readers.
 bool isCanonicalTypeId(std::string_view value, std::string_view expectedPrefix);
 
+// Canonical listener reconciliation invariant shared across activation receipt readers.
+bool isConsistentActivationReconciliation(std::string_view reconciliation,
+    std::string_view reconciledListener, std::string_view explicitListener);
+
 class CorePath {
 public:
     const GenerationId &generationId() const { return generation; }
