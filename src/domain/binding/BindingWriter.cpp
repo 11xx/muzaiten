@@ -685,7 +685,8 @@ std::string_view planMove(const Database &db, RowId former, const ApplyFileBindi
         FROM ops_binding_loss l JOIN ops_file_placement p ON p.file_rid=l.file_rid AND p.version=l.version
         JOIN ops_file_root r ON r.root=p.root AND r.epoch>=l.epoch
         JOIN ops_binding_root walked ON walked.root=r.root AND walked.epoch=r.epoch AND walked.overflow=0
-        JOIN ops_binding_content w ON w.file_rid=p.file_rid AND walked.device=w.root_device AND walked.inode=w.root_inode
+        JOIN ops_binding_content w ON w.file_rid=p.file_rid AND w.whole IS NOT NULL
+            AND walked.device=w.root_device AND walked.inode=w.root_inode
         JOIN ops_file_capture c ON c.file_rid=p.file_rid AND c.version=w.version
         JOIN identity i ON i.rid=p.file_rid
         WHERE l.file_rid=?1 AND p.present=0 AND r.root=l.root)", former);
@@ -1147,6 +1148,7 @@ bool provisionalScannerTrack(const Database &db, RowId former, std::string_view 
 void saveBindingContent(const Database &db, RowId file, RowId version, const CompleteFileCapture &command)
 {
     const auto &proof = command.content;
+    const auto observedRoot = proof ? std::optional(proof->root()) : command.rootIdentity;
     const auto fileDevice = std::to_string(command.witness.device);
     const auto fileInode = std::to_string(command.witness.inode);
     Query current(db, R"(SELECT file_device,file_inode,ctime_seconds,ctime_nanoseconds,whole,root_device,root_inode
@@ -1159,6 +1161,10 @@ void saveBindingContent(const Database &db, RowId file, RowId version, const Com
             keepExisting = !current.null(4) && !current.null(5) && !current.null(6)
                 && current.text(5) == std::to_string(proof->root().device)
                 && current.text(6) == std::to_string(proof->root().inode);
+        } else if (observedRoot) {
+            keepExisting = !current.null(5) && !current.null(6)
+                && current.text(5) == std::to_string(observedRoot->device)
+                && current.text(6) == std::to_string(observedRoot->inode);
         } else if (current.null(4) && current.null(5) && current.null(6)) {
             keepExisting = true;
         } else if (!current.null(4) && !current.null(5) && !current.null(6)) {
@@ -1171,14 +1177,17 @@ void saveBindingContent(const Database &db, RowId file, RowId version, const Com
             return;
         }
     }
+    const auto rootDevice = observedRoot ? std::optional(std::to_string(observedRoot->device)) : std::nullopt;
+    const auto rootInode = observedRoot ? std::optional(std::to_string(observedRoot->inode)) : std::nullopt;
     write(db, R"(INSERT INTO ops_binding_content(file_rid,first_serial,version,duration,
-            file_device,file_inode,ctime_seconds,ctime_nanoseconds)
-        VALUES(?1,(SELECT COALESCE(max(serial),0)+1 FROM ops_stamp),?2,?3,?4,?5,?6,?7)
-        ON CONFLICT(file_rid) DO UPDATE SET version=excluded.version,root_device=NULL,root_inode=NULL,
+            root_device,root_inode,file_device,file_inode,ctime_seconds,ctime_nanoseconds)
+        VALUES(?1,(SELECT COALESCE(max(serial),0)+1 FROM ops_stamp),?2,?3,?4,?5,?6,?7,?8,?9)
+        ON CONFLICT(file_rid) DO UPDATE SET version=excluded.version,
+        root_device=excluded.root_device,root_inode=excluded.root_inode,
         file_device=excluded.file_device,file_inode=excluded.file_inode,ctime_seconds=excluded.ctime_seconds,
         ctime_nanoseconds=excluded.ctime_nanoseconds,whole=NULL,pcm=NULL,
         rate=NULL,frames=NULL,duration=excluded.duration,description=NULL)", file, version, command.tags.duration,
-        fileDevice, fileInode, command.witness.ctimeSeconds, RowId(command.witness.ctimeNanoseconds));
+        rootDevice, rootInode, fileDevice, fileInode, command.witness.ctimeSeconds, RowId(command.witness.ctimeNanoseconds));
     if (!proof) return;
     if (proof->witness() != command.witness || proof->duration() != command.tags.duration)
         fail(CoreErrorCode::Rejected, "Content proof is for another file read");
@@ -1212,6 +1221,8 @@ void recordBindingWalk(const Database &db, const FinishFileScan &command)
     const auto &walk = *command.walk;
     if (walk.scan() != command.scan || findFileRoot(db, walk.root()) != command.scan)
         fail(CoreErrorCode::StaleRevision, "Completed walk belongs to another scan");
+    if (!currentRoot(walk.root(), std::to_string(walk.identity().device), std::to_string(walk.identity().inode)))
+        fail(CoreErrorCode::StaleRevision, "Completed walk scan root changed before acknowledgement");
     for (const auto &change : walk.changes()) {
         const auto placement = readFilePlacement(db, command.scan.root, change.relativePath);
         if (!placement || placement->handle.version <= change.expectedVersion.value_or(0)
@@ -1543,6 +1554,39 @@ bool verifyProofLocation(std::string_view rootPath, std::string_view relativePat
 bool binding::FileContentProof::verifyLocation(std::string_view rootPath, std::string_view relativePath) const
 {
     return verifyProofLocation(rootPath, relativePath, m_root, m_witness);
+}
+
+std::optional<binding::RootIdentity> binding::FileContentProof::observeRoot(std::string_view rootPath,
+    std::string_view relativePath, const ScanReadWitness &witness)
+{
+    if (rootPath.empty() || rootPath.front() != '/' || relativePath.empty() || relativePath.front() == '/')
+        return {};
+    auto root = openProofRoot(rootPath);
+    struct stat rootStat {}, confirmStat {}, info {};
+    if (!root || fstat(root.get(), &rootStat) != 0 || !S_ISDIR(rootStat.st_mode))
+        return {};
+    auto locator = openProofWithin(std::move(root), relativePath, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    if (!locator || fstat(locator.get(), &info) != 0 || scanReadWitness(info) != witness)
+        return {};
+    auto confirmRoot = openProofRoot(rootPath);
+    if (!confirmRoot || fstat(confirmRoot.get(), &confirmStat) != 0
+        || confirmStat.st_dev != rootStat.st_dev || confirmStat.st_ino != rootStat.st_ino)
+        return {};
+    return binding::RootIdentity{rootStat.st_dev, rootStat.st_ino};
+}
+
+std::optional<binding::RootIdentity> binding::FileContentProof::observeRoot(const PendingFileRead &file,
+    const ScanReadWitness &witness)
+{
+    const auto &path = file.absolutePath;
+    const auto &relative = file.target.relativePath;
+    if (!path.ends_with(relative) || path.size() <= relative.size())
+        return {};
+    const auto prefix = std::string_view(path).substr(0, path.size() - relative.size());
+    if (!prefix.ends_with('/'))
+        return {};
+    const auto rootPath = prefix.size() == 1 ? prefix : prefix.substr(0, prefix.size() - 1);
+    return observeRoot(rootPath, relative, witness);
 }
 
 bool detail::verifyAnchoredLocation(std::string_view rootPath, std::string_view relativePath,

@@ -353,7 +353,14 @@ public:
     CoreResult<std::vector<RatingIntentStatus>> ratingIntents(std::string_view edit,
         std::int64_t after = 0, unsigned limit = maxRatingIntentPage) const;
     CoreResult<RatingMirrorClaim> ratingMirrorClaim(std::int64_t intent, std::string_view attempt) const;
+    struct RatingIntentRootContext {
+        std::string rootPath, relativePath;
+        bool rootUnavailable = false;
+        std::string rootDevice = {}, rootInode = {};
+        std::vector<std::pair<std::string, std::string>> confirmedRoots = {};
+    };
     CoreResult<std::optional<std::pair<std::string, std::string>>> ratingIntentPlacement(std::int64_t intent) const;
+    CoreResult<std::optional<RatingIntentRootContext>> ratingIntentRoot(std::int64_t intent) const;
 
     CoreResult<bool> hasOwnOriginTrust(std::string_view origin) const;
     CoreResult<std::optional<std::string>> observationIdentity(const ExtensionCatalogue::ObservationIdentity &key) const;

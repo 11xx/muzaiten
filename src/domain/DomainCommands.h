@@ -107,6 +107,7 @@ struct CompleteFileCapture {
     ScanReadWitness witness;
     FileTagCapture tags;
     std::shared_ptr<const binding::FileContentProof> content = {};
+    std::optional<binding::RootIdentity> rootIdentity = {};
 };
 
 struct DeferFileCapture {

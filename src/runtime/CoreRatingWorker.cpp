@@ -64,22 +64,32 @@ struct Settled {
 };
 
 Settled verifyFile(const CorePath &corePath, std::int64_t intent, const RatingFilePublication &publication,
-    std::string rootPath, const std::string &rootDevice, const std::string &rootInode,
-    const std::vector<std::pair<std::string, std::string>> &confirmedRoots, bool allowOfflineRoot)
+    std::string rootPath, std::string rootDevice, std::string rootInode,
+    std::vector<std::pair<std::string, std::string>> confirmedRoots, bool allowOfflineRoot)
 {
     std::optional<std::pair<std::string, std::string>> placement;
+    bool rootUnavailable = false;
     const auto ensureRoot = [&] {
         if (!rootPath.empty()) return;
         if (auto reader = CoreStore::open(corePath)) {
-            if (auto loaded = reader->ratingIntentPlacement(intent); loaded && *loaded) {
-                placement = std::move(*loaded);
-                rootPath = placement->first;
+            if (auto loaded = reader->ratingIntentRoot(intent); loaded && *loaded) {
+                auto &context = **loaded;
+                placement.emplace(context.rootPath, context.relativePath);
+                rootPath = std::move(context.rootPath);
+                rootUnavailable = context.rootUnavailable;
+                if (rootDevice.empty() && rootInode.empty()) {
+                    rootDevice = std::move(context.rootDevice);
+                    rootInode = std::move(context.rootInode);
+                }
+                if (confirmedRoots.empty())
+                    confirmedRoots = std::move(context.confirmedRoots);
             }
         }
     };
     const auto rootReachable = [&] {
         if (allowOfflineRoot) return true;
         ensureRoot();
+        if (rootUnavailable) return false;
         return rootPath.empty() || publication.scanRootReachable(rootPath, rootDevice, rootInode, confirmedRoots);
     };
     if (!rootReachable())
@@ -303,8 +313,8 @@ void CoreRatingWorker::verify(std::int64_t intent, std::string attempt, std::sha
     onFileLane([path = owner.ratingCorePath(), intent, proof, rootPath = std::move(rootPath),
         rootDevice = std::move(rootDevice), rootInode = std::move(rootInode),
         confirmedRoots = std::move(confirmedRoots), allowOfflineRoot]() mutable {
-        return verifyFile(path, intent, *proof, std::move(rootPath), rootDevice, rootInode,
-            confirmedRoots, allowOfflineRoot);
+        return verifyFile(path, intent, *proof, std::move(rootPath), std::move(rootDevice), std::move(rootInode),
+            std::move(confirmedRoots), allowOfflineRoot);
     },
         [this, intent, attempt, proof, operation](Settled result) {
             if (result.rootUnreachable) {

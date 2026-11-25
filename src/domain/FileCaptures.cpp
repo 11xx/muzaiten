@@ -920,9 +920,15 @@ void verifyFileRead(const Database &db, const CompleteFileCapture &command, bool
     path += command.target.relativePath;
     if (command.witness.signature != command.target.signature || scanPathWitness(path) != command.witness)
         fail(CoreErrorCode::StaleRevision, "Media changed after tag read");
+    if (command.content && command.rootIdentity && *command.rootIdentity != command.content->root())
+        fail(CoreErrorCode::Rejected, "File root identity disagrees with content proof");
     if (command.content && !command.content->verifyLocation(root.text(0), command.target.relativePath))
         fail(CoreErrorCode::StaleRevision, "Media scan root or locator changed after content proof");
-    if (!command.content && verifyStoredRoot) {
+    if (!command.content && command.rootIdentity
+        && !verifyAnchoredLocation(root.text(0), command.target.relativePath,
+            std::to_string(command.rootIdentity->device), std::to_string(command.rootIdentity->inode), command.witness))
+        fail(CoreErrorCode::StaleRevision, "Media scan root or locator changed after capture");
+    if (!command.content && !command.rootIdentity && verifyStoredRoot) {
         Query stored(db, R"(SELECT w.root_device,w.root_inode FROM identity i
             JOIN ops_file_placement p ON p.file_rid=i.rid
             JOIN ops_binding_content w ON w.file_rid=p.file_rid AND w.version=p.version

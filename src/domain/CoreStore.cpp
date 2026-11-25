@@ -1651,20 +1651,32 @@ std::vector<std::pair<std::string, std::string>> confirmedAvailableRoots(const D
     std::vector<std::pair<std::string, std::string>> roots;
     if (Query(db, "SELECT 1 FROM ops_file_root_unavailable WHERE root=?1", root).next())
         return roots;
-    Query rows(db, R"(SELECT br.device,br.inode
+    Query walk(db, R"(SELECT br.device,br.inode
         FROM ops_binding_root br
+        JOIN ops_file_root r ON r.root=br.root AND r.epoch=br.epoch
         JOIN ops_file_scan_result sr ON sr.root=br.root AND sr.epoch=br.epoch AND sr.succeeded=1
-        WHERE br.root=?1
-        UNION
-        SELECT w.root_device,w.root_inode
+        WHERE br.root=?1)", root);
+    while (walk.next()) {
+        if (!walk.null(0) && !walk.null(1))
+            roots.emplace_back(std::string(walk.text(0)), std::string(walk.text(1)));
+    }
+    if (!roots.empty())
+        return roots;
+    Query siblings(db, R"(SELECT DISTINCT w.root_device,w.root_inode
         FROM ops_file_placement p
-        JOIN ops_file_capture c ON c.file_rid=p.file_rid
+        JOIN ops_file_root r ON r.root=p.root
+        JOIN ops_file_scan_result sr ON sr.root=r.root AND sr.epoch=r.epoch AND sr.succeeded=1
+        JOIN ops_file_capture c ON c.file_rid=p.file_rid AND c.version=p.version
         JOIN ops_binding_content w ON w.file_rid=c.file_rid AND w.version=c.version
-        WHERE p.root=?1 AND p.present=1
+        WHERE p.root=?1 AND p.present=1 AND p.pending=0
+            AND c.byte_size=p.byte_size AND c.mtime_seconds=p.mtime_seconds
+            AND c.mtime_nanoseconds IS p.mtime_nanoseconds
+            AND NOT EXISTS (SELECT 1 FROM ops_file_failure f
+                WHERE f.file_rid=p.file_rid AND f.version=p.version)
             AND w.root_device IS NOT NULL AND w.root_inode IS NOT NULL)", root);
-    while (rows.next()) {
-        if (!rows.null(0) && !rows.null(1))
-            roots.emplace_back(std::string(rows.text(0)), std::string(rows.text(1)));
+    while (siblings.next()) {
+        if (!siblings.null(0) && !siblings.null(1))
+            roots.emplace_back(std::string(siblings.text(0)), std::string(siblings.text(1)));
     }
     return roots;
 }
@@ -1796,6 +1808,22 @@ CoreResult<void> CoreStore::recordRatingJournal(const RatingMirrorClaim &claim, 
             fail(CoreErrorCode::StaleRevision, "Rating claim changed before recording the prepared file");
         if (manifest.isEmpty() || manifest.size() > 8192)
             fail(CoreErrorCode::ResourceRefused, "Rating journal entry exceeds the proof limit");
+        Query missingRoot(db->sql, R"(SELECT p.file_rid,r.absolute_path,p.relative_path,w.version
+            FROM ops_rating_intent i
+            JOIN ops_file_placement p ON p.file_rid=i.file_rid
+            JOIN ops_file_root r ON r.root=p.root
+            JOIN ops_file_capture c ON c.file_rid=p.file_rid AND c.version=p.version
+            JOIN ops_binding_content w ON w.file_rid=c.file_rid AND w.version=c.version
+            WHERE i.intent=?1 AND (w.root_device IS NULL OR w.root_inode IS NULL))", claim.intent);
+        if (missingRoot.next()) {
+            if (const auto observed = binding::FileContentProof::observeRoot(
+                    missingRoot.text(1), missingRoot.text(2), claim.witness)) {
+                write(db->sql, R"(UPDATE ops_binding_content SET root_device=?2,root_inode=?3
+                    WHERE file_rid=?1 AND version=?4 AND (root_device IS NULL OR root_inode IS NULL))",
+                    missingRoot.integer(0), std::to_string(observed->device), std::to_string(observed->inode),
+                    missingRoot.integer(3));
+            }
+        }
         write(db->sql, "INSERT INTO ops_rating_publication(intent,attempt,manifest) VALUES(?1,?2,?3)",
             claim.intent, claim.attempt, musicdata::ByteView(reinterpret_cast<const std::uint8_t *>(manifest.constData()),
                 static_cast<std::size_t>(manifest.size())));
@@ -2757,6 +2785,34 @@ CoreResult<std::optional<std::pair<std::string, std::string>>> CoreStore::rating
             JOIN ops_file_root r ON r.root=p.root WHERE i.intent=?1)", intent);
         if (!row.next()) return {};
         return std::pair<std::string, std::string>{std::string(row.text(0)), std::string(row.text(1))};
+    });
+}
+
+CoreResult<std::optional<CoreStore::RatingIntentRootContext>> CoreStore::ratingIntentRoot(std::int64_t intent) const
+{
+    return storeResult([&]() -> std::optional<RatingIntentRootContext> {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < ratingIntentSchemaVersion) fail(CoreErrorCode::MigrationRequired, "Rating intents need the rating schema");
+        Query row(db->sql, R"(SELECT p.root,r.absolute_path,p.relative_path,
+                EXISTS(SELECT 1 FROM ops_file_root_unavailable u WHERE u.root=p.root),
+                COALESCE(w.root_device,br.device),COALESCE(w.root_inode,br.inode)
+            FROM ops_rating_intent i
+            JOIN ops_file_placement p ON p.file_rid=i.file_rid
+            JOIN ops_file_root r ON r.root=p.root
+            LEFT JOIN ops_file_capture c ON c.file_rid=p.file_rid
+            LEFT JOIN ops_binding_content w ON w.file_rid=c.file_rid AND w.version=c.version
+            LEFT JOIN ops_binding_root br ON br.root=p.root
+            WHERE i.intent=?1 LIMIT 1)", intent);
+        if (!row.next()) return {};
+        RatingIntentRootContext context;
+        context.rootPath = std::string(row.text(1));
+        context.relativePath = std::string(row.text(2));
+        context.rootUnavailable = row.integer(3) != 0;
+        if (!row.null(4)) context.rootDevice = std::string(row.text(4));
+        if (!row.null(5)) context.rootInode = std::string(row.text(5));
+        if (!context.rootUnavailable)
+            context.confirmedRoots = confirmedAvailableRoots(db->sql, row.integer(0));
+        return context;
     });
 }
 

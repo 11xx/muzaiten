@@ -42,17 +42,20 @@ public:
     void submitPresent(const Run &, QStringList, std::shared_ptr<ScanDelivery>) override;
 
 private:
+    struct EnumeratedRoot;
     using Request = muzaiten::domain::DomainRequest;
     using Token = muzaiten::domain::FileScanToken;
     using Reply = muzaiten::domain::DomainCoordinator::CoreReply;
 
     void send(quint64 run, muzaiten::domain::CoreCommand command, Reply reply);
     void commitPlacements(quint64 run, const std::shared_ptr<std::optional<Token>> &token,
+        const std::shared_ptr<EnumeratedRoot> &walkedRoot,
         std::string root, const std::shared_ptr<ScanDelivery> &delivery,
         ScanFileChanges changes, int remainingRetries);
     void admit(quint64 run, const std::shared_ptr<ScanDelivery> &delivery,
         muzaiten::domain::PendingFileRead file, std::optional<ScanReadWitness> witness,
-        std::shared_ptr<const Track> track, std::shared_ptr<const muzaiten::domain::binding::FileContentProof> content);
+        std::shared_ptr<const Track> track, std::shared_ptr<const muzaiten::domain::binding::FileContentProof> content,
+        std::optional<muzaiten::domain::binding::RootIdentity> rootIdentity);
     void defer(quint64 run, const std::shared_ptr<ScanDelivery> &delivery,
         muzaiten::domain::FileCaptureTarget target);
     void reconcileEvidence();
@@ -64,8 +67,11 @@ private:
     Database &m_configuration;
     QPointer<muzaiten::domain::DomainCoordinator> m_owner;
     std::shared_ptr<std::optional<Token>> m_activeRoot;
+    std::shared_ptr<EnumeratedRoot> m_enumeratedRoot;
     std::optional<muzaiten::domain::binding::PlacementWalk> m_walk;
     std::unordered_map<std::string, std::optional<ScanFileChange>> m_revalidatedChanges;
+    bool m_rootChanged = false;
+    bool m_rootChangeUnavailable = false;
     QHash<quint64, Request> m_inFlight;
     struct CaptureCounts { qint64 committed = 0, deferred = 0; };
     QHash<quint64, CaptureCounts> m_counts;

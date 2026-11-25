@@ -303,6 +303,30 @@ bool rootContainsAudioFile(int rootFd)
     return false;
 }
 
+bool nestedParentVolumeReachable(int rootFd, std::uint64_t rootDevice,
+    std::string_view relParent, std::uint64_t expectedParentDevice)
+{
+    if (expectedParentDevice == 0)
+        return true;
+    std::string_view prefix = relParent;
+    while (!prefix.empty()) {
+        const ScopedFd dirFd(openRelative(rootFd, std::string(prefix), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        if (dirFd) {
+            struct stat st {};
+            if (fstat(dirFd, &st) == 0 && S_ISDIR(st.st_mode))
+                return st.st_dev == expectedParentDevice;
+            return false;
+        }
+        if (errno != ENOENT && errno != ENOTDIR)
+            return false;
+        const auto slash = prefix.rfind('/');
+        if (slash == std::string_view::npos)
+            break;
+        prefix = prefix.substr(0, slash);
+    }
+    return rootDevice == expectedParentDevice;
+}
+
 }
 
 bool RatingPublicationProof::scanRootReachable(std::string_view rootPath,
@@ -317,25 +341,39 @@ bool RatingPublicationProof::scanRootReachable(std::string_view rootPath,
         return false;
     const std::string currentDevice = std::to_string(rootStat.st_dev);
     const std::string currentInode = std::to_string(rootStat.st_ino);
-    bool identityChanged = false;
-    if (!expectedRootDevice.empty() && !expectedRootInode.empty()) {
-        identityChanged = currentDevice != expectedRootDevice
-            || currentInode != expectedRootInode;
-    } else if (parentDevice != 0) {
-        const auto [folder, name] = splitLocator(sourcePath);
-        if (rootStat.st_dev != parentDevice)
-            identityChanged = true;
-        else if (folder == rootPath && parentInode != 0 && rootStat.st_ino != parentInode)
-            identityChanged = true;
+
+    const std::string relPath = relativePathUnderRoot(rootPath, sourcePath);
+    const auto slash = relPath.rfind('/');
+    const std::string_view relParent = (slash != std::string::npos && slash > 0)
+        ? std::string_view(relPath).substr(0, slash)
+        : std::string_view{};
+
+    const bool hasExpectedRoot = !expectedRootDevice.empty() && !expectedRootInode.empty();
+    bool rootIdentityMatched = false;
+    if (hasExpectedRoot) {
+        rootIdentityMatched = currentDevice == expectedRootDevice
+            && currentInode == expectedRootInode;
+    } else if (relParent.empty() && !relPath.empty() && parentDevice != 0 && parentInode != 0) {
+        rootIdentityMatched = rootStat.st_dev == parentDevice && rootStat.st_ino == parentInode;
     }
-    if (!identityChanged)
+
+    if (rootIdentityMatched) {
+        if (!relParent.empty() && parentDevice != 0)
+            return nestedParentVolumeReachable(rootFd, rootStat.st_dev, relParent, parentDevice);
         return true;
+    }
+
     for (const auto &[dev, ino] : confirmedRoots) {
         if (!dev.empty() && !ino.empty() && dev == currentDevice && ino == currentInode)
             return true;
     }
-    return hasAnchoredTargetOrParent(rootFd, rootPath, sourcePath, parentDevice, parentInode)
-        || rootContainsAudioFile(rootFd);
+    if (hasAnchoredTargetOrParent(rootFd, rootPath, sourcePath, parentDevice, parentInode))
+        return true;
+    if (!hasExpectedRoot && !relParent.empty() && parentDevice != 0
+        && rootStat.st_dev != parentDevice) {
+        return nestedParentVolumeReachable(rootFd, rootStat.st_dev, relParent, parentDevice);
+    }
+    return rootContainsAudioFile(rootFd);
 }
 
 }
