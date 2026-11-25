@@ -381,7 +381,7 @@ bool sameOrder(const Database &db, const Database &stage, RowId playlist, RowId 
 }
 
 bool retainsOrderHistory(const Database &db, const Database &stage, RowId playlist, RowId start,
-    const std::function<void()> &checkStop)
+    const Value &heldHeader, const std::function<void()> &checkStop)
 {
     const auto retained = [&](Query held, Query incoming) {
         if (!held.next()) return true;
@@ -391,11 +391,27 @@ bool retainsOrderHistory(const Database &db, const Database &stage, RowId playli
         }
         return false;
     };
-    return retained(Query(db, "SELECT record_id FROM playlist_history WHERE playlist_rid=?1 AND kind='revision' ORDER BY seq", playlist),
-                    Query(stage, "SELECT id FROM incoming WHERE section=?1 AND kind=?2 ORDER BY position", start, RowId(RecordKind::Revision)))
-        && retained(Query(db, R"(SELECT i.public_id FROM occurrence o JOIN identity i ON i.rid=o.occurrence_rid
-                        WHERE o.playlist_rid=?1 AND o.current=0 ORDER BY i.public_id)", playlist),
-                    Query(stage, "SELECT id FROM incoming WHERE section=?1 AND kind=?2 ORDER BY id", start, RowId(RecordKind::Former)));
+    if (!retained(
+            Query(db, "SELECT record_id FROM playlist_history WHERE playlist_rid=?1 AND kind='revision' ORDER BY seq", playlist),
+            Query(stage, "SELECT id FROM incoming WHERE section=?1 AND kind=?2 ORDER BY position", start, RowId(RecordKind::Revision))))
+        return false;
+
+    const auto part = partitionActiveSectionRows(db, playlist, heldHeader, checkStop);
+    std::vector<std::string> heldWireFormers;
+    for (const auto &place : part.wirePlaces) {
+        if (place.kind == RecordKind::Former) heldWireFormers.push_back(place.id);
+    }
+    if (heldWireFormers.empty()) return true;
+    std::ranges::sort(heldWireFormers);
+    std::size_t idx = 0;
+    Query incomingFormers(stage, "SELECT id FROM incoming WHERE section=?1 AND kind=?2 ORDER BY id",
+        start, RowId(RecordKind::Former));
+    while (incomingFormers.next()) {
+        checkStop();
+        if (heldWireFormers[idx] == incomingFormers.text(0) && ++idx == heldWireFormers.size())
+            return true;
+    }
+    return false;
 }
 
 struct StageOccRow {
@@ -419,14 +435,78 @@ bool refinePortableOrder(const Database &db, const Database &stage, RowId playli
     const bool compatibleOrdering = !concrete(ordering) || sameValue(ordering, member(incoming, "ordering"));
     bool changed = joinEntityFields(held, incoming, ignoredConflict,
         "format|version|draft|playlist|kind|revision|base_revision|profile|projection|history|sources|partial|losses|origin|requires");
-    const bool sameSources = sameValue(member(held, "sources"), member(incoming, "sources"));
-    if (!concrete(member(held, "sources")) && !sameSources) {
-        if (const auto *source = member(incoming, "sources"); concrete(source)) {
-            setMember(held, "sources", decodeRecord(encodeRecord(*source)));
-            changed = true;
+    const auto *heldSourcesVal = member(held, "sources");
+    const auto *incomingSourcesVal = member(incoming, "sources");
+    if (!concrete(heldSourcesVal) && concrete(incomingSourcesVal)) {
+        setMember(held, "sources", decodeRecord(encodeRecord(*incomingSourcesVal)));
+        heldSourcesVal = member(held, "sources");
+        changed = true;
+    }
+
+    std::optional<std::vector<std::size_t>> sourceMap;
+    if (!concrete(incomingSourcesVal)) {
+        sourceMap.emplace();
+    } else if (concrete(heldSourcesVal)) {
+        const auto *heldArr = get<Value::Array>(heldSourcesVal);
+        const auto *incArr = get<Value::Array>(incomingSourcesVal);
+        if (heldArr && incArr) {
+            std::vector<std::size_t> map;
+            map.reserve(incArr->size());
+            bool allFound = true;
+            for (const auto &entry : *incArr) {
+                const auto encoded = encodeRecord(entry);
+                std::optional<std::size_t> found;
+                for (std::size_t i = 0; i < heldArr->size(); ++i) {
+                    if (encodeRecord((*heldArr)[i]) == encoded) {
+                        found = i;
+                        break;
+                    }
+                }
+                if (!found) {
+                    allFound = false;
+                    break;
+                }
+                map.push_back(*found);
+            }
+            if (allFound) {
+                sourceMap = std::move(map);
+            } else {
+                // When held sources belong solely to retained private formers,
+                // append incoming source entries while keeping private indices intact.
+                const auto part = partitionActiveSectionRows(db, playlist, held, checkStop);
+                bool wireUsesSource = false;
+                for (const auto &placeRow : part.wirePlaces) {
+                    const auto body = decodeRecord(placeRow.body);
+                    if (const auto *src = member(member(body, "source"), "source");
+                        src && !marked(src) && !std::holds_alternative<std::monostate>(src->data)) {
+                        wireUsesSource = true;
+                        break;
+                    }
+                }
+                if (!wireUsesSource) {
+                    for (const auto &ctrlRow : part.wireControls) {
+                        if (ctrlRow.kind != Version) continue;
+                        const auto body = decodeRecord(ctrlRow.body);
+                        if (!items(member(body, "sources")).empty()) {
+                            wireUsesSource = true;
+                            break;
+                        }
+                    }
+                }
+                if (!wireUsesSource) {
+                    Value::Array mergedSources;
+                    mergedSources.reserve(heldArr->size() + incArr->size());
+                    for (const auto &entry : *heldArr)
+                        mergedSources.push_back(decodeRecord(encodeRecord(entry)));
+                    sourceMap = mergeSourceTable(mergedSources, incomingSourcesVal);
+                    setMember(held, "sources", Value{std::move(mergedSources)});
+                    changed = true;
+                }
+            }
         }
     }
-    const bool sourceCompatible = sameValue(member(held, "sources"), member(incoming, "sources"));
+    const bool sourceCompatible = sourceMap.has_value();
+
     Query places(stage, R"(SELECT id,body FROM incoming WHERE section=?1 AND kind=?2 ORDER BY position)",
         start, RowId(Occurrence));
     while (places.next()) {
@@ -437,6 +517,7 @@ bool refinePortableOrder(const Database &db, const Database &stage, RowId playli
         if (!current.next()) fail(CoreErrorCode::Storage, "Selected portable occurrence is missing");
         auto place = decodeRecord(current.bytes(1));
         auto observation = decodeRecord(places.bytes(1));
+        if (sourceCompatible) remapOccurrenceSource(observation, *sourceMap);
         const auto excluded = sourceCompatible ? "recording|status|display" : "recording|status|display|source";
         if (joinEntityFields(place, observation, ignoredConflict, excluded)) {
             checkRecordShape(Occurrence, place, Carrier::Mzt, ValueProfile::Muzaiten);
@@ -446,13 +527,15 @@ bool refinePortableOrder(const Database &db, const Database &stage, RowId playli
     }
 
     // The incoming history's source and occurrence indices belong to the same
-    // passage, while extra retained formers may already occupy stored positions.
+    // passage, while extra retained formers may already occupy stored positions
+    // and retain private source table suffix entries.
     if (historyDepth(incoming) > historyDepth(held) && sourceCompatible && compatibleOrdering) {
         const auto playlistId = textMember(held, "playlist");
-        const auto incomingPlaces = loadStageOccurrences(stage, start, checkStop);
-        for (const auto &occ : incomingPlaces) {
+        auto incomingPlaces = loadStageOccurrences(stage, start, checkStop);
+        for (auto &occ : incomingPlaces) {
             checkStop();
             if (occ.kind != Former) continue;
+            remapOccurrenceSource(occ.body, *sourceMap);
             const auto occRid = holdIdentity(db, occ.id);
             Query owner(db, "SELECT playlist_rid FROM occurrence WHERE occurrence_rid=?1", occRid);
             if (owner.next() && owner.integer(0) != playlist)
@@ -460,7 +543,7 @@ bool refinePortableOrder(const Database &db, const Database &stage, RowId playli
             saveOccurrence(db, playlist, occRid, occ.body);
             write(db, "INSERT OR IGNORE INTO ops_portable_occurrence_owner VALUES(?1,?2)", occ.id, playlistId);
         }
-        writeRemappedControls(db, stage, playlist, start, incomingPlaces, {}, checkStop);
+        writeRemappedControls(db, stage, playlist, start, incomingPlaces, *sourceMap, checkStop);
         for (const auto field : {"history", "partial", "losses"}) {
             if (auto *value = editMember(incoming, field))
                 setMember(held, field, std::move(*value));
@@ -954,7 +1037,8 @@ struct RetiredArchivePlan {
     std::vector<RowId> deletedExistingRids;
     std::vector<StageOccRow> primaryOccs;
     std::vector<StageOccRow> extraHistoryOccs;
-    std::vector<std::pair<std::size_t, StageOccRow>> referencedExtras;
+    std::vector<std::pair<std::size_t, StageOccRow>> newerReferencedExtras;
+    std::vector<std::pair<std::size_t, StageOccRow>> olderReferencedExtras;
     Value::Array mergedSources;
 };
 
@@ -1008,13 +1092,16 @@ RetiredArchivePlan buildRetiredArchivePlan(const Database &db, const Database &s
 
     if (plan.primaryIdx)
         plan.primaryOccs = loadStageOccurrences(stage, lineage[*plan.primaryIdx].position, checkStop);
-    if (plan.historyIdx && plan.historyIdx != plan.primaryIdx)
+    std::set<std::string> historyRequiredIds;
+    if (plan.historyIdx && plan.historyIdx != plan.primaryIdx) {
         plan.extraHistoryOccs = loadStageOccurrences(stage, lineage[*plan.historyIdx].position, checkStop);
+        for (const auto &occ : plan.extraHistoryOccs) historyRequiredIds.insert(occ.id);
+    }
 
-    // Collect earlier active sections that define extension- or listen-targeted
-    // occurrences absent from the primary and history-bearing sections, applying
-    // the same retention and newest-predecessor rules as active admission when
-    // an intervening active section supersedes held rows.
+    // Resolve each retained occurrence's body and source independently from the
+    // newest applicable predecessor (strictly newer staged sections, then held
+    // Core rows, then older staged sections including any separate history
+    // context) rather than letting an older history section preclaim IDs.
     {
         std::set<std::string> known;
         if (plan.primaryIdx) {
@@ -1022,7 +1109,6 @@ RetiredArchivePlan buildRetiredArchivePlan(const Database &db, const Database &s
         } else {
             for (const auto &occ : plan.existingOccs) known.insert(occ.id);
         }
-        for (const auto &occ : plan.extraHistoryOccs) known.insert(occ.id);
 
         std::optional<std::set<std::string>> listened;
         const auto isReferenced = [&](std::optional<RowId> occRid, const std::string &occId) {
@@ -1036,36 +1122,37 @@ RetiredArchivePlan buildRetiredArchivePlan(const Database &db, const Database &s
             if (!listened) listened = listenedOccurrences(db, checkStop);
             return listened->contains(occId);
         };
-        const auto scanStaged = [&](bool strictlyNewerOnly, bool olderOnly) {
+        const auto scanStaged = [&](bool strictlyNewerOnly, bool olderOnly,
+            std::vector<std::pair<std::size_t, StageOccRow>> &out) {
             for (std::size_t i = targetIdx; i-- > 0;) {
-                if (lineage[i].retired || i == plan.primaryIdx || i == plan.historyIdx) continue;
+                if (lineage[i].retired || i == plan.primaryIdx) continue;
                 if (strictlyNewerOnly && heldSegment && lineage[i].segment <= *heldSegment) continue;
                 if (olderOnly && (!heldSegment || lineage[i].segment > *heldSegment)) continue;
                 for (auto &occ : loadStageOccurrences(stage, lineage[i].position, checkStop)) {
                     if (known.contains(occ.id)) continue;
-                    if (isReferenced(std::nullopt, occ.id)) {
+                    if (historyRequiredIds.contains(occ.id) || isReferenced(std::nullopt, occ.id)) {
                         known.insert(occ.id);
-                        plan.referencedExtras.emplace_back(i, std::move(occ));
+                        out.emplace_back(i, std::move(occ));
                     }
                 }
             }
         };
 
         if (plan.primaryIdx) {
-            scanStaged(true, false);
+            scanStaged(true, false, plan.newerReferencedExtras);
             for (const auto &old : plan.existingOccs) {
                 checkStop();
                 if (known.contains(old.id)) continue;
-                if (isReferenced(old.rid, old.id)) {
+                if (historyRequiredIds.contains(old.id) || isReferenced(old.rid, old.id)) {
                     known.insert(old.id);
                     plan.retainedExistingOccs.push_back({old.rid, old.id, decodeRecord(encodeRecord(old.body))});
                 } else {
                     plan.deletedExistingRids.push_back(old.rid);
                 }
             }
-            if (heldSegment) scanStaged(false, true);
+            if (heldSegment) scanStaged(false, true, plan.olderReferencedExtras);
         } else {
-            scanStaged(false, false);
+            scanStaged(false, false, plan.olderReferencedExtras);
         }
     }
 
@@ -1121,7 +1208,8 @@ bool retiredArchiveAddsMaterialState(const Database &db, const Database &stage, 
 {
     const auto plan = buildRetiredArchivePlan(db, stage, row, header, lineage, targetIdx,
         exists, previousHeader, heldSegment, checkStop);
-    if (!plan.primaryOccs.empty() || !plan.extraHistoryOccs.empty() || !plan.referencedExtras.empty())
+    if (!plan.primaryOccs.empty() || !plan.extraHistoryOccs.empty()
+        || !plan.newerReferencedExtras.empty() || !plan.olderReferencedExtras.empty())
         return true;
     if (plan.historyIdx.has_value()) return true;
     if (!plan.mergedSources.empty()
@@ -1146,7 +1234,8 @@ void installRetiredSectionArchive(const Database &db, const Database &stage, Row
     auto &deletedExistingRids = plan.deletedExistingRids;
     auto &primaryOccs = plan.primaryOccs;
     auto &extraHistoryOccs = plan.extraHistoryOccs;
-    auto &referencedExtras = plan.referencedExtras;
+    auto &newerReferencedExtras = plan.newerReferencedExtras;
+    auto &olderReferencedExtras = plan.olderReferencedExtras;
     auto &mergedSources = plan.mergedSources;
     const bool heldHasControls = plan.heldHasControls;
     std::set<std::string> writtenIds;
@@ -1162,6 +1251,21 @@ void installRetiredSectionArchive(const Database &db, const Database &stage, Row
         ON CONFLICT(playlist_rid) DO UPDATE SET retired=1,current_revision=excluded.current_revision,
             updated_at=excluded.updated_at,header=excluded.header)",
         row, kind, revisionName, time, ByteView(initialBytes));
+
+    const auto writeExtraList = [&](std::vector<std::pair<std::size_t, StageOccRow>> &extras) {
+        for (auto &[secIdx, occ] : extras) {
+            checkStop();
+            if (writtenIds.contains(occ.id)) continue;
+            const auto occRid = holdIdentity(db, occ.id);
+            Query owner(db, "SELECT playlist_rid FROM occurrence WHERE occurrence_rid=?1", occRid);
+            if (owner.next() && owner.integer(0) != row)
+                fail(CoreErrorCode::WrongOwner, "Occurrence already belongs to another playlist");
+            remapSingleOccurrenceSource(occ.body, member(lineage[secIdx].header, "sources"), mergedSources);
+            saveOccurrence(db, row, occRid, occ.body);
+            write(db, "INSERT OR IGNORE INTO ops_portable_occurrence_owner VALUES(?1,?2)", occ.id, id);
+            writtenIds.insert(occ.id);
+        }
+    };
 
     if (primaryIdx) {
         write(db, "UPDATE occurrence SET current=0,place=NULL WHERE playlist_rid=?1 AND current=1", row);
@@ -1185,7 +1289,9 @@ void installRetiredSectionArchive(const Database &db, const Database &stage, Row
             writtenIds.insert(occ.id);
         }
 
-        // Preserve only referenced prior occurrences as formers while keeping their original source entries.
+        writeExtraList(newerReferencedExtras);
+
+        // Preserve retained held occurrences as formers while keeping their original source entries.
         if (!retainedExistingOccs.empty()) {
             const Value *priorSources = previousHeader ? member(*previousHeader, "sources") : nullptr;
             for (auto &old : retainedExistingOccs) {
@@ -1200,49 +1306,20 @@ void installRetiredSectionArchive(const Database &db, const Database &stage, Row
         for (const auto &old : existingOccs) writtenIds.insert(old.id);
     }
 
+    writeExtraList(olderReferencedExtras);
+
     const std::vector<StageOccRow> *historyOccs = nullptr;
     std::vector<std::size_t> historySrcMap;
     if (historyIdx) {
-        if (historyIdx == primaryIdx) {
-            historyOccs = &primaryOccs;
-        } else {
-            historyOccs = &extraHistoryOccs;
-        }
+        historyOccs = (historyIdx == primaryIdx) ? &primaryOccs : &extraHistoryOccs;
         historySrcMap = mergeSourceTable(mergedSources, member(lineage[*historyIdx].header, "sources"));
-        if (historyIdx != primaryIdx) {
-            for (auto &occ : extraHistoryOccs) {
-                checkStop();
-                if (writtenIds.contains(occ.id)) continue;
-                const auto occRid = holdIdentity(db, occ.id);
-                Query owner(db, "SELECT playlist_rid FROM occurrence WHERE occurrence_rid=?1", occRid);
-                if (owner.next() && owner.integer(0) != row)
-                    fail(CoreErrorCode::WrongOwner, "Occurrence already belongs to another playlist");
-                remapOccurrenceSource(occ.body, historySrcMap);
-                saveOccurrence(db, row, occRid, occ.body);
-                write(db, "INSERT OR IGNORE INTO ops_portable_occurrence_owner VALUES(?1,?2)", occ.id, id);
-                writtenIds.insert(occ.id);
-            }
-        }
-    }
-
-    for (auto &[secIdx, occ] : referencedExtras) {
-        checkStop();
-        if (writtenIds.contains(occ.id)) continue;
-        const auto occRid = holdIdentity(db, occ.id);
-        Query owner(db, "SELECT playlist_rid FROM occurrence WHERE occurrence_rid=?1", occRid);
-        if (owner.next() && owner.integer(0) != row)
-            fail(CoreErrorCode::WrongOwner, "Occurrence already belongs to another playlist");
-        remapSingleOccurrenceSource(occ.body, member(lineage[secIdx].header, "sources"), mergedSources);
-        saveOccurrence(db, row, occRid, occ.body);
-        write(db, "INSERT OR IGNORE INTO ops_portable_occurrence_owner VALUES(?1,?2)", occ.id, id);
-        writtenIds.insert(occ.id);
     }
 
     if (historyIdx) {
         writeRemappedControls(db, stage, row, lineage[*historyIdx].position, *historyOccs, historySrcMap, checkStop);
     } else if (primaryIdx) {
         write(db, "DELETE FROM playlist_history WHERE playlist_rid=?1", row);
-    } else if (heldHasControls && !referencedExtras.empty()) {
+    } else if (heldHasControls && (!newerReferencedExtras.empty() || !olderReferencedExtras.empty())) {
         std::map<std::string, std::size_t> finalIndex;
         {
             Query ordered(db, R"(SELECT i.public_id FROM occurrence o JOIN identity i ON i.rid=o.occurrence_rid
@@ -1451,6 +1528,166 @@ void remapPlaylistHistorySources(RecordKind kind, Value &body, const std::vector
     }
 }
 
+namespace {
+
+struct ValidatedControlRow {
+    RecordKind kind;
+    Value body;
+};
+
+void validateControlCoordinates(const std::vector<ValidatedControlRow> &controls,
+    const std::vector<std::vector<std::uint64_t>> &versionObserved, std::size_t revisionCount,
+    std::size_t proposalCount, std::size_t placeCount, std::size_t sourceCount,
+    bool requireSequentialTraces, const std::function<void()> &checkStop, CoreErrorCode errorCode)
+{
+    using enum RecordKind;
+    const std::size_t versionCount = versionObserved.size();
+    const auto checkedUint = [&](const Value &value, const char *detail) -> std::uint64_t {
+        const auto *n = get<std::uint64_t>(&value);
+        if (!n) fail(errorCode, detail);
+        return *n;
+    };
+    const auto checkDistinctPlaces = [&](const std::vector<std::uint64_t> &indices, const char *detail) {
+        auto sorted = indices;
+        std::ranges::sort(sorted);
+        if (!sorted.empty() && (sorted.back() >= placeCount || std::ranges::adjacent_find(sorted) != sorted.end()))
+            fail(errorCode, detail);
+    };
+    const auto checkOptionalPlace = [&](const Value &record, std::string_view field, const char *detail)
+        -> std::optional<std::uint64_t> {
+        const auto *entry = member(record, field);
+        if (!entry) return std::nullopt;
+        const auto idx = checkedUint(*entry, detail);
+        if (idx >= placeCount) fail(errorCode, detail);
+        return idx;
+    };
+    const auto checkOptionalLimit = [&](const Value &record, std::string_view field, std::size_t limit, const char *detail) {
+        if (const auto *entry = member(record, field)) {
+            if (checkedUint(*entry, detail) >= limit) fail(errorCode, detail);
+        }
+    };
+
+    std::vector<std::uint64_t> previousOrder;
+    std::size_t currentRev = 0;
+    std::size_t traceIndex = 0;
+    std::optional<std::uint64_t> lastTraceOcc;
+    std::optional<std::uint64_t> lastVersionBoundary;
+    for (const auto &control : controls) {
+        checkStop();
+        const auto &body = control.body;
+        switch (control.kind) {
+        case Version: {
+            for (const auto &src : items(member(body, "sources"))) {
+                if (checkedUint(src, "Version source index out of range") >= sourceCount)
+                    fail(errorCode, "Version source index out of range");
+            }
+            std::vector<std::uint64_t> observed;
+            for (const auto &entry : items(member(body, "observed")))
+                observed.push_back(checkedUint(entry, "Version occurrence index out of range"));
+            checkDistinctPlaces(observed, "Version occurrence index out of range");
+            checkOptionalLimit(body, "after_revision", revisionCount, "Version revision boundary out of range");
+            if (requireSequentialTraces) {
+                if (const auto *after = member(body, "after_revision")) {
+                    const auto boundary = checkedUint(*after, "Version revision boundary out of range");
+                    if (lastVersionBoundary && boundary < *lastVersionBoundary)
+                        fail(errorCode, "Version revision boundaries are out of order");
+                    lastVersionBoundary = boundary;
+                } else if (lastVersionBoundary) {
+                    fail(errorCode, "Version revision boundaries are out of order");
+                }
+            }
+            break;
+        }
+        case Revision: {
+            std::vector<std::uint64_t> order;
+            for (const auto &segment : items(member(body, "order"))) {
+                if (const auto *run = get<Value::Array>(&segment)) {
+                    if (run->size() != 2) fail(errorCode, "Invalid revision order span");
+                    const auto spanStart = checkedUint((*run)[0], "Invalid revision order span");
+                    const auto spanLength = checkedUint((*run)[1], "Invalid revision order span");
+                    if (spanLength == 0 || spanStart > previousOrder.size() || spanLength > previousOrder.size() - spanStart)
+                        fail(errorCode, "Revision order span out of range");
+                    using Diff = std::vector<std::uint64_t>::difference_type;
+                    order.insert(order.end(), previousOrder.begin() + static_cast<Diff>(spanStart),
+                        previousOrder.begin() + static_cast<Diff>(spanStart + spanLength));
+                } else {
+                    const auto idx = checkedUint(segment, "Revision occurrence index out of range");
+                    if (idx >= placeCount) fail(errorCode, "Revision occurrence index out of range");
+                    order.push_back(idx);
+                }
+            }
+            checkDistinctPlaces(order, "Revision order contains invalid occurrence index");
+            previousOrder = std::move(order);
+            const auto occ = checkOptionalPlace(body, "occurrence", "Revision occurrence reference out of range");
+            const auto below = checkOptionalPlace(body, "below", "Revision placement reference out of range");
+            if (occ && below && *occ == *below)
+                fail(errorCode, "Revision placement references the moved occurrence");
+            checkOptionalLimit(body, "version", versionCount, "Revision version reference out of range");
+            checkOptionalLimit(body, "proposal", proposalCount, "Revision proposal reference out of range");
+            checkOptionalLimit(body, "restored", currentRev, "Revision undo target out of range");
+            ++currentRev;
+            break;
+        }
+        case Trace: {
+            const auto *occVal = member(body, "occurrence");
+            if (!occVal) fail(errorCode, "Trace occurrence index is missing");
+            const auto occ = checkedUint(*occVal, "Trace occurrence index out of range");
+            if (occ >= placeCount || (lastTraceOcc && occ <= *lastTraceOcc)
+                || (requireSequentialTraces && occ != traceIndex))
+                fail(errorCode, "Trace occurrence index out of range");
+            lastTraceOcc = occ;
+            ++traceIndex;
+            const auto &episodes = items(member(body, "episodes"));
+            if (episodes.empty()) fail(errorCode, "Trace has no episodes");
+            for (const auto &episode : episodes) {
+                checkOptionalLimit(episode, "version", versionCount, "Trace episode version out of range");
+                checkOptionalLimit(episode, "revision", revisionCount, "Trace episode revision out of range");
+                checkOptionalLimit(episode, "closed", revisionCount, "Trace episode close revision out of range");
+            }
+            for (const auto &added : items(member(body, "added_at"))) {
+                const auto *epField = member(added, "episode");
+                const auto *verField = member(added, "version");
+                const auto *posField = member(added, "position");
+                if (!epField || !verField || !posField)
+                    fail(errorCode, "Trace added_at coordinate is missing");
+                const auto epIdx = checkedUint(*epField, "Trace added_at coordinate out of range");
+                const auto verIdx = checkedUint(*verField, "Trace added_at coordinate out of range");
+                const auto pos = checkedUint(*posField, "Trace added_at coordinate out of range");
+                if (epIdx >= episodes.size() || verIdx >= versionCount || pos == 0
+                    || pos > versionObserved[verIdx].size() || versionObserved[verIdx][pos - 1] != occ)
+                    fail(errorCode, "Trace added_at coordinate out of range");
+            }
+            break;
+        }
+        case Baseline: {
+            std::vector<std::uint64_t> order;
+            for (const auto &entry : items(member(body, "order")))
+                order.push_back(checkedUint(entry, "Baseline occurrence index out of range"));
+            checkDistinctPlaces(order, "Baseline occurrence index out of range");
+            break;
+        }
+        case Proposal: {
+            if (!member(body, "version") || !member(body, "base"))
+                fail(errorCode, "Proposal reference is missing");
+            checkOptionalLimit(body, "version", versionCount, "Proposal version reference out of range");
+            checkOptionalLimit(body, "base", revisionCount, "Proposal base revision out of range");
+            for (const auto &change : items(member(body, "changes"))) {
+                const auto occ = checkOptionalPlace(change, "occurrence", "Proposal change occurrence out of range");
+                if (!occ) fail(errorCode, "Proposal change occurrence is missing");
+                const auto below = checkOptionalPlace(change, "below", "Proposal change placement out of range");
+                if (below && *below == *occ)
+                    fail(errorCode, "Proposal change placement references itself");
+                checkOptionalLimit(change, "applied", revisionCount, "Proposal change applied revision out of range");
+            }
+            break;
+        }
+        default: break;
+        }
+    }
+}
+
+} // namespace
+
 void validatePlaylistCoordinates(const Database &db, std::int64_t playlistRow, const Value &header,
     const std::function<void()> &checkStop)
 {
@@ -1487,11 +1724,7 @@ void validatePlaylistCoordinates(const Database &db, std::int64_t playlistRow, c
         }
     }
 
-    struct ControlRow {
-        RecordKind kind;
-        Value body;
-    };
-    std::vector<ControlRow> controls;
+    std::vector<ValidatedControlRow> controls;
     std::vector<std::vector<std::uint64_t>> versionObserved;
     std::size_t revisionCount = 0, proposalCount = 0;
     {
@@ -1513,124 +1746,132 @@ void validatePlaylistCoordinates(const Database &db, std::int64_t playlistRow, c
             controls.push_back({kind, std::move(body)});
         }
     }
-    const std::size_t versionCount = versionObserved.size();
 
-    const auto checkDistinctPlaces = [&](const std::vector<std::uint64_t> &indices, const char *detail) {
-        auto sorted = indices;
-        std::ranges::sort(sorted);
-        if (!sorted.empty() && (sorted.back() >= placeCount || std::ranges::adjacent_find(sorted) != sorted.end()))
-            fail(CoreErrorCode::Rejected, detail);
-    };
-    const auto checkOptionalPlace = [&](const Value &record, std::string_view field, const char *detail)
-        -> std::optional<std::uint64_t> {
-        const auto *entry = member(record, field);
-        if (!entry) return std::nullopt;
-        const auto idx = uintValue(*entry);
-        if (idx >= placeCount) fail(CoreErrorCode::Rejected, detail);
-        return idx;
-    };
-    const auto checkOptionalLimit = [&](const Value &record, std::string_view field, std::size_t limit, const char *detail) {
-        if (const auto *entry = member(record, field)) {
-            if (uintValue(*entry) >= limit) fail(CoreErrorCode::Rejected, detail);
-        }
-    };
+    validateControlCoordinates(controls, versionObserved, revisionCount, proposalCount,
+        placeCount, sourceCount, false, checkStop, CoreErrorCode::Rejected);
+}
 
-    std::vector<std::uint64_t> previousOrder;
-    std::size_t currentRev = 0;
-    std::optional<std::uint64_t> lastTraceOcc;
-    for (const auto &control : controls) {
-        checkStop();
-        const auto &body = control.body;
-        switch (control.kind) {
-        case Version: {
-            for (const auto &src : items(member(body, "sources"))) {
-                if (uintValue(src) >= sourceCount)
-                    fail(CoreErrorCode::Rejected, "Version source index out of range");
-            }
-            std::vector<std::uint64_t> observed;
-            for (const auto &entry : items(member(body, "observed")))
-                observed.push_back(uintValue(entry));
-            checkDistinctPlaces(observed, "Version occurrence index out of range");
-            checkOptionalLimit(body, "after_revision", revisionCount, "Version revision boundary out of range");
-            break;
-        }
-        case Revision: {
-            std::vector<std::uint64_t> order;
-            for (const auto &segment : items(member(body, "order"))) {
-                if (const auto *run = get<Value::Array>(&segment)) {
-                    if (run->size() != 2) fail(CoreErrorCode::Rejected, "Invalid revision order span");
-                    const auto spanStart = uintValue((*run)[0]);
-                    const auto spanLength = uintValue((*run)[1]);
-                    if (spanLength == 0 || spanStart > previousOrder.size() || spanLength > previousOrder.size() - spanStart)
-                        fail(CoreErrorCode::Rejected, "Revision order span out of range");
-                    using Diff = std::vector<std::uint64_t>::difference_type;
-                    order.insert(order.end(), previousOrder.begin() + static_cast<Diff>(spanStart),
-                        previousOrder.begin() + static_cast<Diff>(spanStart + spanLength));
-                } else {
-                    const auto idx = uintValue(segment);
-                    if (idx >= placeCount) fail(CoreErrorCode::Rejected, "Revision occurrence index out of range");
-                    order.push_back(idx);
-                }
-            }
-            checkDistinctPlaces(order, "Revision order contains invalid occurrence index");
-            previousOrder = std::move(order);
-            const auto occ = checkOptionalPlace(body, "occurrence", "Revision occurrence reference out of range");
-            const auto below = checkOptionalPlace(body, "below", "Revision placement reference out of range");
-            if (occ && below && *occ == *below)
-                fail(CoreErrorCode::Rejected, "Revision placement references the moved occurrence");
-            checkOptionalLimit(body, "version", versionCount, "Revision version reference out of range");
-            checkOptionalLimit(body, "proposal", proposalCount, "Revision proposal reference out of range");
-            checkOptionalLimit(body, "restored", currentRev, "Revision undo target out of range");
-            ++currentRev;
-            break;
-        }
-        case Trace: {
-            const auto *occVal = member(body, "occurrence");
-            if (!occVal) fail(CoreErrorCode::Rejected, "Trace occurrence index is missing");
-            const auto occ = uintValue(*occVal);
-            if (occ >= placeCount || (lastTraceOcc && occ <= *lastTraceOcc))
-                fail(CoreErrorCode::Rejected, "Trace occurrence index out of range");
-            lastTraceOcc = occ;
-            const auto &episodes = items(member(body, "episodes"));
-            if (episodes.empty()) fail(CoreErrorCode::Rejected, "Trace has no episodes");
-            for (const auto &episode : episodes) {
-                checkOptionalLimit(episode, "version", versionCount, "Trace episode version out of range");
-                checkOptionalLimit(episode, "revision", revisionCount, "Trace episode revision out of range");
-                checkOptionalLimit(episode, "closed", revisionCount, "Trace episode close revision out of range");
-            }
-            for (const auto &added : items(member(body, "added_at"))) {
-                const auto epIdx = uintValue(*member(added, "episode"));
-                const auto verIdx = uintValue(*member(added, "version"));
-                const auto pos = uintValue(*member(added, "position"));
-                if (epIdx >= episodes.size() || verIdx >= versionCount || pos == 0
-                    || pos > versionObserved[verIdx].size() || versionObserved[verIdx][pos - 1] != occ)
-                    fail(CoreErrorCode::Rejected, "Trace added_at coordinate out of range");
-            }
-            break;
-        }
-        case Baseline: {
-            std::vector<std::uint64_t> order;
-            for (const auto &entry : items(member(body, "order")))
-                order.push_back(uintValue(entry));
-            checkDistinctPlaces(order, "Baseline occurrence index out of range");
-            break;
-        }
-        case Proposal: {
-            checkOptionalLimit(body, "version", versionCount, "Proposal version reference out of range");
-            checkOptionalLimit(body, "base", revisionCount, "Proposal base revision out of range");
-            for (const auto &change : items(member(body, "changes"))) {
-                const auto occ = checkOptionalPlace(change, "occurrence", "Proposal change occurrence out of range");
-                if (!occ) fail(CoreErrorCode::Rejected, "Proposal change occurrence is missing");
-                const auto below = checkOptionalPlace(change, "below", "Proposal change placement out of range");
-                if (below && *below == *occ)
-                    fail(CoreErrorCode::Rejected, "Proposal change placement references itself");
-                checkOptionalLimit(change, "applied", revisionCount, "Proposal change applied revision out of range");
-            }
-            break;
-        }
-        default: break;
-        }
+void validateHistoricalSection(Carrier carrier, std::string_view playlist,
+    const std::vector<HistoricalSectionRow> &rows, const std::function<void()> &checkStop,
+    CoreErrorCode errorCode)
+try {
+    using enum RecordKind;
+    if (carrier != Carrier::Mzt && carrier != Carrier::Mlb)
+        fail(errorCode, "Historical section has an unsupported carrier");
+    if (rows.empty())
+        fail(errorCode, "Historical section is empty");
+
+    const auto expectedHeaderKind = carrier == Carrier::Mzt ? Header : Section;
+    if (rows.front().kind != expectedHeaderKind)
+        fail(errorCode, "Historical section is missing its leading header");
+
+    const auto header = decodeRecord(rows.front().body);
+    checkRecordShape(expectedHeaderKind, header, carrier, ValueProfile::Muzaiten);
+    checkSemanticRecord(expectedHeaderKind, header);
+    if (textMember(header, "playlist") != playlist)
+        fail(errorCode, "Historical section header disagrees with playlist owner");
+    if (const auto *retired = get<bool>(member(header, "retired")); retired && *retired)
+        fail(errorCode, "Historical section header cannot be retired");
+
+    enum class HistoryMode { None, Orders, Full };
+    HistoryMode mode = HistoryMode::None;
+    if (const auto *historyField = member(header, "history")) {
+        const auto modeName = asText(*historyField);
+        if (modeName == "orders") mode = HistoryMode::Orders;
+        else if (modeName == "full") mode = HistoryMode::Full;
+        else fail(errorCode, "Historical section has an unrecognized history mode");
     }
+
+    std::size_t sourceCount = 0;
+    if (const auto *sources = member(header, "sources"); concrete(sources)) {
+        const auto *arr = get<Value::Array>(sources);
+        if (!arr) fail(errorCode, "Invalid historical section sources table");
+        sourceCount = arr->size();
+    }
+
+    std::size_t placeCount = 0;
+    std::set<std::string> seenPlaceIds;
+    std::string lastFormerId;
+    RecordKind prevKind = Occurrence;
+    std::vector<ValidatedControlRow> controls;
+    std::vector<std::vector<std::uint64_t>> versionObserved;
+    std::size_t revisionCount = 0, proposalCount = 0, traceCount = 0, baselineCount = 0;
+
+    for (std::size_t i = 1; i < rows.size(); ++i) {
+        checkStop();
+        const auto kind = rows[i].kind;
+        if (kind < Occurrence || kind > Binding)
+            fail(errorCode, "Historical section contains an invalid record kind");
+        if (i > 1 && kind < prevKind)
+            fail(errorCode, "Historical section records are out of wire order");
+        prevKind = kind;
+
+        auto body = decodeRecord(rows[i].body);
+        checkRecordShape(kind, body, carrier, ValueProfile::Muzaiten);
+        checkSemanticRecord(kind, body);
+
+        if (kind == Occurrence || kind == Former) {
+            if (kind == Former && mode == HistoryMode::None)
+                fail(errorCode, "Historical section carries a former without declared history");
+            const auto occId = std::string(textMember(body, "id"));
+            if (occId.empty() || !seenPlaceIds.insert(occId).second)
+                fail(errorCode, "Historical section has a missing or duplicate occurrence ID");
+            if (kind == Former) {
+                if (!lastFormerId.empty() && occId <= lastFormerId)
+                    fail(errorCode, "Historical section formers are not strictly sorted");
+                lastFormerId = occId;
+            }
+            if (const auto *src = member(member(body, "source"), "source");
+                src && !marked(src) && !std::holds_alternative<std::monostate>(src->data)) {
+                const auto *n = get<std::uint64_t>(src);
+                if (!n || *n >= sourceCount)
+                    fail(errorCode, "Historical occurrence source index out of range");
+            }
+            ++placeCount;
+            continue;
+        }
+
+        if (mode == HistoryMode::None)
+            fail(errorCode, "Historical section carries history controls without declared history");
+        if (mode == HistoryMode::Orders && kind != Revision)
+            fail(errorCode, "Orders-only historical section carries a full-history control");
+
+        if (kind == Version) {
+            std::vector<std::uint64_t> observed;
+            for (const auto &entry : items(member(body, "observed"))) {
+                const auto *n = get<std::uint64_t>(&entry);
+                if (!n) fail(errorCode, "Historical version occurrence index is invalid");
+                observed.push_back(*n);
+            }
+            versionObserved.push_back(std::move(observed));
+        } else if (kind == Revision) {
+            ++revisionCount;
+        } else if (kind == Trace) {
+            ++traceCount;
+        } else if (kind == Baseline) {
+            ++baselineCount;
+        } else if (kind == Proposal) {
+            ++proposalCount;
+        }
+        controls.push_back({kind, std::move(body)});
+    }
+
+    if (mode != HistoryMode::None && revisionCount == 0)
+        fail(errorCode, "Historical section with declared history has no revisions");
+    if (mode == HistoryMode::Full) {
+        if (baselineCount != 1)
+            fail(errorCode, "Full historical section must contain exactly one baseline");
+        if (traceCount != placeCount)
+            fail(errorCode, "Full historical section trace count disagrees with occurrences");
+    }
+
+    validateControlCoordinates(controls, versionObserved, revisionCount, proposalCount,
+        placeCount, sourceCount, true, checkStop, errorCode);
+} catch (const CodecError &error) {
+    fail(errorCode, std::string("Invalid historical section: ") + error.what());
+} catch (const Failure &failure) {
+    if (failure.error.code == CoreErrorCode::Cancelled || failure.error.code == errorCode) throw;
+    fail(errorCode, failure.error.detail);
 }
 
 Value portableBundleSection(Value header, bool retired)
@@ -1758,7 +1999,7 @@ PortableOrderOutcome admitPortableOrder(const Database &db, const Database &stag
         if (retired == (held.integer(2) != 0) && precondition && oldRevision == revision
             && (retired || sameOrder(db, stage, row, start, checkStop))
             && (retired || historyDepth(previous) != 1 || historyDepth(header) != 2
-                || retainsOrderHistory(db, stage, row, start, checkStop))) {
+                || retainsOrderHistory(db, stage, row, start, previous, checkStop))) {
             if (!refinePortableOrder(db, stage, row, start, previous, header, checkStop))
                 return {};
             return {.current = true};
@@ -1879,7 +2120,7 @@ PortableOrderOutcome admitPortableOrder(const Database &db, const Database &stag
         && precondition && oldRevision == revision
         && (retired || sameOrder(db, stage, row, start, checkStop))
         && (retired || historyDepth(previous) != 1 || historyDepth(header) != 2
-            || retainsOrderHistory(db, stage, row, start, checkStop))) {
+            || retainsOrderHistory(db, stage, row, start, previous, checkStop))) {
         if (!refinePortableOrder(db, stage, row, start, previous, header, checkStop))
             return {};
         return {.current = true};

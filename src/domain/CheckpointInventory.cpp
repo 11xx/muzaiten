@@ -149,7 +149,32 @@ void addQueueMetadata(Value &section, Query &row)
     setMember(*editMember(section, "extensions"), "org.muzaiten.recovery-queue.v1", std::move(queue));
 }
 
+int archiveRowGroup(RecordKind kind)
+{
+    if (kind == Occurrence) return 0;
+    if (kind == Former) return 1;
+    return 2;
+}
+
 } // namespace
+
+void sortArchiveSnapshotRows(std::vector<ArchiveSnapshotRow> &rows)
+{
+    std::ranges::sort(rows, [](const ArchiveSnapshotRow &a, const ArchiveSnapshotRow &b) {
+        const int ga = archiveRowGroup(a.kind);
+        const int gb = archiveRowGroup(b.kind);
+        if (ga != gb) return ga < gb;
+        if (ga == 1) {
+            const auto idA = std::string(textMember(decodeRecord(a.body), "id"));
+            const auto idB = std::string(textMember(decodeRecord(b.body), "id"));
+            if (idA != idB) return idA < idB;
+            return a.body < b.body;
+        }
+        if (a.seq != b.seq) return a.seq < b.seq;
+        if (a.kind != b.kind) return a.kind < b.kind;
+        return a.body < b.body;
+    });
+}
 
 std::string archiveSnapshotDigest(const std::vector<ArchiveSnapshotRow> &rows)
 {
@@ -165,6 +190,118 @@ std::string archiveSnapshotDigest(const std::vector<ArchiveSnapshotRow> &rows)
         hash.add(encoded);
     }
     return hex(hash.finish());
+}
+
+std::vector<ProtectedHistoricalSection> collectProtectedHistoricalSections(const Database &core,
+    std::set<std::string> uncovered, const std::function<void()> &check)
+{
+    std::vector<ProtectedHistoricalSection> selected;
+    if (uncovered.empty()
+        || !Query(core, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ops_portable_inert'").next())
+        return selected;
+
+    struct HeldPlaylistInfo {
+        RowId rid = 0;
+        bool retired = false;
+        std::string revision;
+        bool hasRows = false;
+    };
+    std::map<std::string, HeldPlaylistInfo> heldPlaylists;
+    {
+        Query held(core, R"(SELECT p.playlist_rid,i.public_id,p.retired,p.current_revision,
+            (EXISTS(SELECT 1 FROM occurrence o WHERE o.playlist_rid=p.playlist_rid)
+             OR EXISTS(SELECT 1 FROM playlist_history h WHERE h.playlist_rid=p.playlist_rid))
+            FROM playlist p JOIN identity i ON i.rid=p.playlist_rid)");
+        while (held.next()) {
+            check();
+            heldPlaylists.emplace(std::string(held.text(1)), HeldPlaylistInfo{
+                held.integer(0),
+                held.integer(2) != 0,
+                std::string(held.text(3)),
+                held.integer(4) != 0,
+            });
+        }
+    }
+    const bool hasProposalSegment =
+        Query(core, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ops_portable_proposal_segment'").next();
+
+    std::vector<ProtectedHistoricalSection> sections;
+    {
+        Query rows(core, R"(SELECT e.digest,lower(hex(e.digest)),e.seq,e.carrier,e.kind,e.body
+            FROM ops_portable_inert e
+            LEFT JOIN ops_portable_import imp ON imp.digest=e.digest
+            WHERE e.kind IN ('header','section','occurrence','former','version','revision','trace','baseline','proposal','binding')
+            ORDER BY coalesce(imp.core_frontier,0) DESC,e.digest,e.seq)");
+        Bytes currentDigest;
+        bool activeCapture = false;
+        while (rows.next()) {
+            check();
+            const auto digView = rows.bytes(0);
+            const Bytes dig(digView.begin(), digView.end());
+            const auto kindName = std::string(rows.text(4));
+            const auto recKind = recordKind(kindName);
+            const auto format = static_cast<Carrier>(rows.integer(3));
+            const auto raw = rows.bytes(5);
+            if (dig != currentDigest) {
+                currentDigest = dig;
+                activeCapture = false;
+            }
+            if (recKind == Header || recKind == Section) {
+                activeCapture = false;
+                if (!((recKind == Header && format == Carrier::Mzt) || (recKind == Section && format == Carrier::Mlb)))
+                    continue;
+                const auto hdr = decodeRecord(raw);
+                const auto *retFlag = get<bool>(member(hdr, "retired"));
+                const auto playlistId = std::string(textMember(hdr, "playlist"));
+                if (playlistId.empty() || (retFlag && *retFlag)) continue;
+                const auto hpIt = heldPlaylists.find(playlistId);
+                if (hpIt == heldPlaylists.end()) continue;
+                const auto &hp = hpIt->second;
+                // Do not mask an unrepaired rowless retired holding at the same revision.
+                if (hp.retired && !hp.hasRows && hp.revision == textMember(hdr, "revision")) continue;
+                if (hasProposalSegment && Query(core, R"(SELECT 1 FROM ops_portable_proposal_segment
+                        WHERE playlist_rid=?1 AND segment=?2 LIMIT 1)", hp.rid, ByteView(dig)).next())
+                    continue;
+                sections.push_back({std::string(rows.text(1)), format, playlistId, {}, {}});
+                sections.back().rows.push_back({recKind, rows.integer(2), {raw.begin(), raw.end()}});
+                activeCapture = true;
+                continue;
+            }
+            if (!activeCapture || sections.empty()) continue;
+            auto &sec = sections.back();
+            if (format != sec.carrier)
+                fail(CoreErrorCode::RecoveryRequired, "Historical section mixes carrier formats");
+            const auto body = decodeRecord(raw);
+            if (recKind == Occurrence || recKind == Former || recKind == Version
+                || recKind == Revision || recKind == Proposal) {
+                if (const auto recId = textMember(body, "id"); !recId.empty())
+                    sec.definedIds.emplace(recId);
+            } else if (recKind == Trace) {
+                for (const auto &episode : items(member(body, "episodes"))) {
+                    if (const auto epId = textMember(episode, "id"); !epId.empty())
+                        sec.definedIds.emplace(epId);
+                }
+            }
+            sec.rows.push_back({recKind, rows.integer(2), {raw.begin(), raw.end()}});
+        }
+    }
+
+    for (auto &sec : sections) {
+        check();
+        if (uncovered.empty()) break;
+        bool coversNeeded = false;
+        for (const auto &id : sec.definedIds) {
+            if (uncovered.contains(id)) {
+                coversNeeded = true;
+                break;
+            }
+        }
+        if (!coversNeeded) continue;
+        validateHistoricalSection(sec.carrier, sec.playlistId, sec.rows, check, CoreErrorCode::RecoveryRequired);
+        for (const auto &id : sec.definedIds) uncovered.erase(id);
+        selected.push_back(std::move(sec));
+    }
+    return selected;
 }
 
 CheckpointInventory::CheckpointInventory(std::uint64_t budget)
@@ -325,128 +462,20 @@ void CheckpointInventory::collectPortable(const Database &core, std::string_view
             uncovered.emplace(missing.text(0));
         }
     }
-    if (!uncovered.empty()
-        && Query(core, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ops_portable_inert'").next()) {
-        struct HeldPlaylistInfo {
-            RowId rid = 0;
-            bool retired = false;
-            std::string revision;
-            bool hasRows = false;
-        };
-        std::map<std::string, HeldPlaylistInfo> heldPlaylists;
-        {
-            Query held(core, R"(SELECT p.playlist_rid,i.public_id,p.retired,p.current_revision,
-                (EXISTS(SELECT 1 FROM occurrence o WHERE o.playlist_rid=p.playlist_rid)
-                 OR EXISTS(SELECT 1 FROM playlist_history h WHERE h.playlist_rid=p.playlist_rid))
-                FROM playlist p JOIN identity i ON i.rid=p.playlist_rid)");
-            while (held.next()) {
-                check();
-                heldPlaylists.emplace(std::string(held.text(1)), HeldPlaylistInfo{
-                    held.integer(0),
-                    held.integer(2) != 0,
-                    std::string(held.text(3)),
-                    held.integer(4) != 0,
-                });
-            }
-        }
-        const bool hasProposalSegment =
-            Query(core, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ops_portable_proposal_segment'").next();
-
-        struct InertRow {
-            RowId seq = 0;
-            std::string kindName;
-            Bytes body;
-        };
-        struct InertSection {
-            std::string digestHex;
-            Carrier carrier = Carrier::Mlb;
-            std::string playlistId;
-            std::vector<InertRow> rows;
-            std::set<std::string> definedIds;
-        };
-        std::vector<InertSection> sections;
-        {
-            Query rows(core, R"(SELECT e.digest,lower(hex(e.digest)),e.seq,e.carrier,e.kind,e.body
-                FROM ops_portable_inert e
-                LEFT JOIN ops_portable_import imp ON imp.digest=e.digest
-                WHERE e.kind IN ('header','section','occurrence','former','version','revision','trace','baseline','proposal','binding')
-                ORDER BY coalesce(imp.core_frontier,0) DESC,e.digest,e.seq)");
-            Bytes currentDigest;
-            bool activeCapture = false;
-            while (rows.next()) {
-                check();
-                const auto digView = rows.bytes(0);
-                const Bytes dig(digView.begin(), digView.end());
-                const auto kindName = std::string(rows.text(4));
-                const auto recKind = recordKind(kindName);
-                const auto raw = rows.bytes(5);
-                if (dig != currentDigest) {
-                    currentDigest = dig;
-                    activeCapture = false;
-                }
-                if (recKind == Header || recKind == Section) {
-                    activeCapture = false;
-                    const auto hdr = decodeRecord(raw);
-                    const auto *retFlag = get<bool>(member(hdr, "retired"));
-                    const auto playlistId = std::string(textMember(hdr, "playlist"));
-                    if (playlistId.empty() || (retFlag && *retFlag)) continue;
-                    const auto hpIt = heldPlaylists.find(playlistId);
-                    if (hpIt == heldPlaylists.end()) continue;
-                    const auto &hp = hpIt->second;
-                    // Do not mask an unrepaired rowless retired holding at the same revision.
-                    if (hp.retired && !hp.hasRows && hp.revision == textMember(hdr, "revision")) continue;
-                    if (hasProposalSegment && Query(core, R"(SELECT 1 FROM ops_portable_proposal_segment
-                            WHERE playlist_rid=?1 AND segment=?2 LIMIT 1)", hp.rid, ByteView(dig)).next())
-                        continue;
-                    const auto format = static_cast<Carrier>(rows.integer(3));
-                    if (format != Carrier::Mzt && format != Carrier::Mlb) continue;
-                    sections.push_back({std::string(rows.text(1)), format, playlistId, {}, {}});
-                    sections.back().rows.push_back({rows.integer(2), kindName, {raw.begin(), raw.end()}});
-                    activeCapture = true;
-                    continue;
-                }
-                if (!activeCapture || sections.empty()) continue;
-                auto &sec = sections.back();
-                const auto body = decodeRecord(raw);
-                if (recKind == Occurrence || recKind == Former || recKind == Version
-                    || recKind == Revision || recKind == Proposal) {
-                    if (const auto recId = textMember(body, "id"); !recId.empty())
-                        sec.definedIds.emplace(recId);
-                } else if (recKind == Trace) {
-                    for (const auto &episode : items(member(body, "episodes"))) {
-                        if (const auto epId = textMember(episode, "id"); !epId.empty())
-                            sec.definedIds.emplace(epId);
-                    }
-                }
-                sec.rows.push_back({rows.integer(2), kindName, {raw.begin(), raw.end()}});
-            }
-        }
-        for (const auto &sec : sections) {
+    for (const auto &sec : collectProtectedHistoricalSections(core, std::move(uncovered), check)) {
+        check();
+        for (const auto &row : sec.rows) {
             check();
-            if (uncovered.empty()) break;
-            bool coversNeeded = false;
-            for (const auto &id : sec.definedIds) {
-                if (uncovered.contains(id)) {
-                    coversNeeded = true;
-                    break;
-                }
-            }
-            if (!coversNeeded) continue;
-            for (const auto &row : sec.rows) {
-                check();
-                auto value = object();
-                setMember(value, "digest", stringValue(sec.digestHex));
-                setMember(value, "carrier", stringValue(sec.carrier == Carrier::Mzt ? "mzt" : "mlb"));
-                setMember(value, "record", stringValue(row.kindName));
-                setMember(value, "sequence", signedNumber(row.seq));
-                setMember(value, "body", decodeRecord(row.body));
-                archivePortable(checkpointHistoricalSectionKind, sec.playlistId, std::move(value));
-            }
-            for (const auto &id : sec.definedIds) {
-                write(db, "INSERT OR IGNORE INTO historical_target VALUES(?1)", id);
-                uncovered.erase(id);
-            }
+            auto value = object();
+            setMember(value, "digest", stringValue(sec.digestHex));
+            setMember(value, "carrier", stringValue(sec.carrier == Carrier::Mzt ? "mzt" : "mlb"));
+            setMember(value, "record", stringValue(recordName(row.kind)));
+            setMember(value, "sequence", signedNumber(row.seq));
+            setMember(value, "body", decodeRecord(row.body));
+            archivePortable(checkpointHistoricalSectionKind, sec.playlistId, std::move(value));
         }
+        for (const auto &id : sec.definedIds)
+            write(db, "INSERT OR IGNORE INTO historical_target VALUES(?1)", id);
     }
 }
 

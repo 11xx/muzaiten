@@ -143,13 +143,6 @@ struct ArchiveRestoreResult {
     std::map<RowId, std::vector<std::string>> activePreArchivePlaces;
 };
 
-int archiveRowGroup(RecordKind kind)
-{
-    if (kind == Occurrence) return 0;
-    if (kind == Former) return 1;
-    return 2;
-}
-
 ArchiveRestoreResult restoreSectionArchives(const Database &db, const PortableStage &stage, const PortableStop &stop)
 {
     ArchiveRestoreResult result;
@@ -268,20 +261,7 @@ ArchiveRestoreResult restoreSectionArchives(const Database &db, const PortableSt
         if (orderedRows.size() != manifest.count)
             fail(CoreErrorCode::RecoveryRequired, "Archived section snapshot is incomplete or inconsistent");
 
-        std::ranges::sort(orderedRows, [](const ArchiveSnapshotRow &a, const ArchiveSnapshotRow &b) {
-            const int ga = archiveRowGroup(a.kind);
-            const int gb = archiveRowGroup(b.kind);
-            if (ga != gb) return ga < gb;
-            if (ga == 1) {
-                const auto idA = std::string(textMember(decodeRecord(a.body), "id"));
-                const auto idB = std::string(textMember(decodeRecord(b.body), "id"));
-                if (idA != idB) return idA < idB;
-                return a.body < b.body;
-            }
-            if (a.seq != b.seq) return a.seq < b.seq;
-            if (a.kind != b.kind) return a.kind < b.kind;
-            return a.body < b.body;
-        });
+        sortArchiveSnapshotRows(orderedRows);
         if (archiveSnapshotDigest(orderedRows) != manifest.snapshot)
             fail(CoreErrorCode::RecoveryRequired, "Archived section snapshot digest mismatch");
 
@@ -696,9 +676,7 @@ void restoreRetiredAncestors(const Database &db, const PortableStage &stage,
         auto heldOccs = loadHeldOccs();
         auto heldControls = loadHeldControls();
         auto heldTargets = collectHeldTargets(heldOccs, heldControls);
-        const auto manifestIt = manifests.find(id);
-        const bool hasManifest = manifestIt != manifests.end();
-        const bool authoritativeEmpty = hasManifest && manifestIt->second.count == 0;
+        const bool hasManifest = manifests.contains(id);
 
         Query ancestors(stage.rows(), "SELECT position,body FROM incoming WHERE kind=?1 AND owner=?2 ORDER BY position DESC",
             RowId(Section), id);
@@ -753,11 +731,10 @@ void restoreRetiredAncestors(const Database &db, const PortableStage &stage,
             if (handledPrimaryAncestor) {
                 // Earlier verified active ancestors supply any still-missing
                 // extension- or listen-referenced historical context past a
-                // historyless intermediate section. When the retired playlist
-                // already holds a distinct full history or an authoritative
-                // empty snapshot, earlier historical controls remain in
-                // ops_portable_inert rather than being merged into playlist_history.
-                if (authoritativeEmpty) continue;
+                // historyless intermediate section for pre-manifest archives.
+                // Manifest-backed snapshots keep exact manifest membership and
+                // rely on ops_portable_inert for separately referenced histories.
+                if (hasManifest) continue;
                 const bool canMergeControls = heldControls.empty()
                     || std::ranges::all_of(heldControls, [](const auto &ctrl) { return ctrl.kind == Revision; });
                 const bool mergeControls = canMergeControls && !missingControlIds.empty();
@@ -880,14 +857,15 @@ void restoreRetiredAncestors(const Database &db, const PortableStage &stage,
 
             bool hasCurrentHeld = false;
             for (const auto &occ : heldOccs) hasCurrentHeld |= occ.current;
-            const bool recoverEmptyLegacy = !authoritativeEmpty && needOccurrences
+            const bool recoverEmptyLegacy = !hasManifest && needOccurrences
                 && (sameRevision || baseMatchesAncestor || ancHasNeededTarget);
-            const bool recoverMissingHistory = !authoritativeEmpty && needHistory && !ancestorControls.empty()
+            const bool recoverMissingHistory = !hasManifest && needHistory && !ancestorControls.empty()
                 && (sameRevision || baseMatchesAncestor || ancHasNeededTarget);
             const bool canRecoverPartial = matchingControlSet
-                && (exactSameControls || missingAncControlOcc || !hasCurrentHeld);
+                && (exactSameControls || missingAncControlOcc || (!hasManifest && !hasCurrentHeld));
             const bool recoverPartial = !needOccurrences && !needHistory
-                && (!coordsValid || controlIdentityMismatch || (!hasCurrentHeld && !ancestorOccurrences.empty()))
+                && (!coordsValid || controlIdentityMismatch
+                    || (!hasManifest && !hasCurrentHeld && !ancestorOccurrences.empty()))
                 && !ancestorControls.empty() && canRecoverPartial;
             if (controlIdentityMismatch && !recoverPartial)
                 fail(CoreErrorCode::WrongOwner, "Archived playlist controls disagree with ancestor occurrence identities");
@@ -1015,9 +993,10 @@ void restoreRetiredAncestors(const Database &db, const PortableStage &stage,
             }
 
             // Repair archived source coordinates against the verified active
-            // ancestor only when provenance establishes the rows belong to it.
+            // ancestor only for pre-manifest archives when provenance establishes
+            // the rows belong to it.
             if (const auto *ancestorSources = member(header, "sources");
-                !authoritativeEmpty && (!heldOccs.empty() || !heldControls.empty())
+                !hasManifest && (!heldOccs.empty() || !heldControls.empty())
                 && concreteValue(ancestorSources) && !sourcesPreservePrefix(ancestorSources, member(heldHeader, "sources"))) {
                 std::map<std::string, Bytes> ancestorOccBodies;
                 for (const auto &entry : ancestorOccurrences) ancestorOccBodies.emplace(entry.id, entry.body);
@@ -1174,7 +1153,13 @@ void restoreProposal(const Database &db, const Value &ext, const Value &payload,
     }
 }
 
-void restoreHistoricalSection(const Database &db, const Value &ext, const Value &payload)
+struct RestoredHistoricalSection {
+    Carrier carrier = Carrier::Mlb;
+    std::map<RowId, HistoricalSectionRow> rowsBySeq;
+};
+
+void restoreHistoricalSection(const Database &db, const Value &ext, const Value &payload,
+    std::map<std::pair<Bytes, std::string>, RestoredHistoricalSection> &collected)
 {
     const auto playlist = owner(ext, "playlist");
     const auto hashed = digest(payload, "digest");
@@ -1210,6 +1195,13 @@ void restoreHistoricalSection(const Database &db, const Value &ext, const Value 
     if (!prior.next() || prior.integer(0) != RowId(format) || prior.text(1) != recordName(kind)
         || !std::ranges::equal(prior.bytes(2), bytes))
         fail(CoreErrorCode::WrongOwner, "Contradictory recovery historical section row");
+
+    const auto digView = view(hashed);
+    const auto key = std::pair{Bytes(digView.begin(), digView.end()), std::string(playlist)};
+    auto [it, inserted] = collected.try_emplace(key, RestoredHistoricalSection{format, {}});
+    if (!inserted && it->second.carrier != format)
+        fail(CoreErrorCode::RecoveryRequired, "Recovery historical section mixes carrier formats");
+    it->second.rowsBySeq.try_emplace(sequence, HistoricalSectionRow{kind, sequence, bytes});
 }
 
 void restoreEvent(const Database &db, const Value &ext, const Value &payload)
@@ -1877,6 +1869,7 @@ void restoreCheckpointRecords(const Database &db, const PortableStage &stage, co
     finalizeActiveArchivedFormers(db, archiveState.activePreArchivePlaces, stop);
     restoreRetiredAncestors(db, stage, archiveState.manifests, stop);
     restoreQueues(db, stop);
+    std::map<std::pair<Bytes, std::string>, RestoredHistoricalSection> restoredHistoricalSections;
     auto rows = extensions(stage);
     while (rows.next()) {
         checkCancelled(stop);
@@ -1892,11 +1885,19 @@ void restoreCheckpointRecords(const Database &db, const PortableStage &stage, co
         } else if (kind == proposalKind) {
             restoreProposal(db, ext, mapMember(ext, "value"), false);
         } else if (kind == historicalSectionKind) {
-            restoreHistoricalSection(db, ext, mapMember(ext, "value"));
+            restoreHistoricalSection(db, ext, mapMember(ext, "value"), restoredHistoricalSections);
         } else if (kind.starts_with(eventPrefix)) {
             restoreEvent(db, ext, mapMember(ext, "value"));
             changedHistory = true;
         }
+    }
+    const auto checkStop = [&] { checkCancelled(stop); };
+    for (const auto &[key, sec] : restoredHistoricalSections) {
+        checkStop();
+        std::vector<HistoricalSectionRow> ordered;
+        ordered.reserve(sec.rowsBySeq.size());
+        for (const auto &[seq, row] : sec.rowsBySeq) ordered.push_back(row);
+        validateHistoricalSection(sec.carrier, key.second, ordered, checkStop, CoreErrorCode::RecoveryRequired);
     }
     outcome.historyFrontier = historyFrontier(db, changedHistory || outcome.historyFrontier == 0);
     catalogue.changed = true;

@@ -6,6 +6,7 @@
 #include "domain/CheckpointSurvivor.h"
 #include "domain/CheckpointSurvivorJson.h"
 #include "musicdata/TransformRecords.h"
+#include "musicdata/Twin.h"
 #include "musicdata/TypeId.h"
 
 #include <QByteArray>
@@ -16,6 +17,7 @@
 #include <QTimer>
 
 #include <csignal>
+#include <fstream>
 #include <iostream>
 #include <sqlite3.h>
 #include <stdexcept>
@@ -230,6 +232,35 @@ int run(int argc, char **argv)
 
     if (cmd == "mint") {
         std::cout << GenerationId::mint().text() << '\n';
+        return 0;
+    }
+
+    if (cmd == "encode-mlb") {
+        require(argc == 3, "Usage: encode-mlb <output-path>");
+        std::ofstream output(argv[2], std::ios::binary | std::ios::trunc);
+        require(bool(output), "Cannot open MLB output file");
+        DocumentWriter writer(output, Carrier::Mlb);
+        for (std::string line; std::getline(std::cin, line);) {
+            if (line.empty()) continue;
+            const auto raw = buildTwinRecord(line + '\n');
+            const auto record = decodeRecord(raw);
+            const auto *named = get<Value::Map>(&record);
+            require(named && named->size() == 1, "Expected one named document record");
+            writer.add(recordKind(asText(named->front().first)), raw);
+        }
+        const auto digest = writer.finish();
+        output.flush();
+        require(bool(output), "Failed writing MLB output file");
+        std::cout << hexDigest(digest) << '\n';
+        return 0;
+    }
+
+    if (cmd == "listen-occ") {
+        require(argc == 5, "Usage: listen-occ <profile> <generation> <occurrence-id>");
+        auto owner = openPair(argv[2], argv[3], DomainOpen::ExistingPair);
+        auto play = makeListen(101, {}, argv[4]);
+        const auto res = submit<NativeListenOutcome>(*owner, std::move(play));
+        printJson(QJsonObject{{"id", QString::fromStdString(res.id)}});
         return 0;
     }
 

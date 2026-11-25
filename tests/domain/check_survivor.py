@@ -24,8 +24,8 @@ WAL_LISTEN = "listen_00000000000000000000000042"
 ACTOR_ORIGIN = "origin_00000000000000000000000001"
 
 
-def run(*args, status=0, contains=None, env=None):
-    result = subprocess.run([str(caller), *map(str, args)], capture_output=True, timeout=60, env=env)
+def run(*args, status=0, contains=None, env=None, input_bytes=None):
+    result = subprocess.run([str(caller), *map(str, args)], input=input_bytes, capture_output=True, timeout=60, env=env)
     assert result.returncode == status, (args, result.returncode, result.stdout, result.stderr)
     if contains:
         assert contains.encode() in result.stderr, (args, result.stderr)
@@ -1131,6 +1131,247 @@ def test_survivor_suite(root: Path):
     before_corrupt = snapshot_tree(corrupt_dir)
     run("inspect", corrupt_db, cut1_ckpt, *lineage_args(cut1), status=2)
     assert snapshot_tree(corrupt_dir) == before_corrupt
+
+    # 11. Survivor inspection checks active private formers, protected historical
+    # section contexts, incomplete archive manifests, and private-former extension
+    # projection parity against fresh cuts.
+    if ctl is not None and codec is not None:
+        def make_id(prefix: str, n: int) -> str:
+            return f"{prefix}_{n:026d}"
+
+        s_playlist = make_id("playlist", 701)
+        s_occ_12 = make_id("occurrence", 12)
+        s_occ_11 = make_id("occurrence", 11)
+        s_occ_77 = make_id("occurrence", 77)
+        s_ver_30 = make_id("version", 30)
+        s_ver_31 = make_id("version", 31)
+        s_rev_30 = make_id("revision", 30)
+        s_rev_31 = make_id("revision", 31)
+        s_rev_77 = make_id("revision", 77)
+        s_ep_1 = make_id("episode", 1)
+        s_ep_2 = make_id("episode", 2)
+        s_prop_30 = make_id("proposal", 30)
+        s_ext_occ = make_id("ext", 31)
+        s_src_a = {"locator": "https://example.invalid/source-a"}
+        s_rec = {"recording": {"id": RECORDING_A, "title": "Survivor Track"}}
+
+        s_full_sec = {
+            "kind": "playlist",
+            "playlist": s_playlist,
+            "revision": s_rev_31,
+            "name": "Survivor playlist",
+            "history": "full",
+            "sources": [s_src_a],
+        }
+        s_thin_sec = {k: v for k, v in s_full_sec.items() if k != "history"}
+        s_full_rows = [
+            {"occurrence": {"id": s_occ_12, "recording": RECORDING_A, "status": "resolved",
+                            "display": {"title": "Track 12"}, "source": {"source": 0, "row": "r-1"}}},
+            {"former": {"id": s_occ_11, "recording": RECORDING_A, "status": "resolved",
+                        "display": {"title": "Track 11"}, "source": {"source": 0, "row": "r-2"}}},
+            {"version": {"id": s_ver_30, "sources": [0], "observed": [0, 1]}},
+            {"version": {"id": s_ver_31, "sources": [0], "after_revision": 0, "observed": [0]}},
+            {"revision": {"id": s_rev_30, "cause": "first-source-version", "order": [0, 1], "version": 0}},
+            {"revision": {"id": s_rev_31, "cause": "remove", "order": [[0, 1]], "occurrence": 1}},
+            {"trace": {"occurrence": 0, "episodes": [{"id": s_ep_1, "version": 0}]}},
+            {"trace": {"occurrence": 1, "episodes": [{"id": s_ep_2, "version": 0, "closed": 1}]}},
+            {"baseline": {"order": [0, 1]}},
+            {"proposal": {"id": s_prop_30, "version": 1, "base": 0,
+                          "changes": [{"kind": "absence", "occurrence": 1}]}},
+        ]
+        s_occ77_row = {"occurrence": {"id": s_occ_77, "recording": RECORDING_A, "status": "resolved",
+                                      "display": {"title": "Track 77"}, "source": {"source": 0, "row": "r-77"}}}
+
+        def write_mlb(tag: str, num: int, section: dict, contents=(), parents=(), shared=()):
+            path = root / f"{tag}.mlb"
+            gen_id = make_id("generation", num)
+            head = {
+                "format": "mlb",
+                "version": 1,
+                "draft": 4,
+                "profile": "private",
+                "generation": gen_id,
+                "origin": ACTOR_ORIGIN,
+                "created_at": num * 100,
+                "coverage": {"current_state": "complete", "causal_history": "partial"},
+                "inventory": {"listeners": [], "histories": [], "playlists": [s_playlist], "collections": []},
+            }
+            if parents:
+                head["base"] = {"generation": parents[-1][2], "sha256": {"$bytes": parents[-1][1]}}
+            rows = [{"header": head}, *shared, {"section": section}, *contents]
+            raw = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows).encode()
+            digest = run("encode-mlb", path, input_bytes=raw).strip()
+            return path, digest, gen_id
+
+        def imp_mlb(env, *chain):
+            base_args = [arg for p, _, _ in chain[:-1] for arg in ("--base", str(p))]
+            return run_ctl_json("--json", "import", str(chain[-1][0]), *base_args, env=env)
+
+        # 11a. Missing listen-referenced active private former reports divergent.
+        pf_prof = root / "surv-private-former"
+        pf_gen = run("mint").strip()
+        run_json("init", pf_prof, pf_gen)
+        pf_env = selected_env(pf_prof, pf_gen)
+        pf_a = write_mlb("pf-a", 710, s_thin_sec, [s_full_rows[0]], shared=[s_rec])
+        pf_b = write_mlb("pf-b", 711, dict(s_thin_sec, revision=s_rev_77, base_revision=s_rev_31),
+                         [s_occ77_row], parents=[pf_a])
+        assert imp_mlb(pf_env, pf_a)["playlists"] == 1
+        run_json("listen-occ", pf_prof, pf_gen, s_occ_12)
+        assert imp_mlb(pf_env, pf_a, pf_b)["playlists"] == 1
+        pf_ckpt = root / "surv-pf-ckpt"
+        pf_ckpt.mkdir(mode=0o700)
+        pf_cut = run_json("checkpoint", pf_prof, pf_gen, pf_ckpt, "advance")
+
+        pf_exact = root / "surv-pf-exact"
+        shutil.copytree(gen_dir(pf_prof, pf_gen), pf_exact)
+        remove_peer(pf_exact, "history")
+        rep_pf_exact = run_json("inspect", pf_exact / "core.sqlite", pf_ckpt, *lineage_args(pf_cut))
+        assert rep_pf_exact["relation"] == "at_cut" and rep_pf_exact["changes"] == [], rep_pf_exact
+
+        pf_missing = root / "surv-pf-missing"
+        shutil.copytree(pf_exact, pf_missing)
+        con = sqlite3.connect(pf_missing / "core.sqlite")
+        try:
+            with con:
+                con.execute("DELETE FROM occurrence WHERE occurrence_rid=(SELECT rid FROM identity WHERE public_id=?)",
+                            (s_occ_12,))
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            con.close()
+        rep_pf_missing = run_json("inspect", pf_missing / "core.sqlite", pf_ckpt, *lineage_args(pf_cut))
+        assert rep_pf_missing["relation"] == "divergent", rep_pf_missing
+        assert rep_pf_missing["summary"]["missing_from_survivor"] >= 1, rep_pf_missing["summary"]
+        assert any(c["category"] == "section" and c["kind"] == "missing_from_survivor"
+                   and c["record_type"] == "occurrence" and c["id"] == s_occ_12
+                   for c in rep_pf_missing["changes"]), rep_pf_missing["changes"]
+
+        # 11b. Loss of an extension's only historical context reports divergent.
+        hs_ext = {"ext": {"kind": "org.example.surv-prop/1", "class": "personal",
+                          "about": [s_prop_30], "value": "prop-note"}}
+        hs_prof = root / "surv-hist-ctx"
+        hs_gen = run("mint").strip()
+        run_json("init", hs_prof, hs_gen)
+        hs_env = selected_env(hs_prof, hs_gen)
+        hs_a = write_mlb("hs-a", 720, s_full_sec, s_full_rows, shared=[s_rec, hs_ext])
+        hs_b = write_mlb("hs-b", 721, dict(s_thin_sec, revision=s_rev_77, base_revision=s_rev_31),
+                         [s_occ77_row], parents=[hs_a])
+        assert imp_mlb(hs_env, hs_a)["playlists"] == 1
+        assert imp_mlb(hs_env, hs_a, hs_b)["playlists"] == 1
+        hs_ckpt = root / "surv-hs-ckpt"
+        hs_ckpt.mkdir(mode=0o700)
+        hs_cut = run_json("checkpoint", hs_prof, hs_gen, hs_ckpt, "advance")
+
+        hs_exact = root / "surv-hs-exact"
+        shutil.copytree(gen_dir(hs_prof, hs_gen), hs_exact)
+        remove_peer(hs_exact, "history")
+        rep_hs_exact = run_json("inspect", hs_exact / "core.sqlite", hs_ckpt, *lineage_args(hs_cut))
+        assert rep_hs_exact["relation"] == "at_cut" and rep_hs_exact["changes"] == [], rep_hs_exact
+
+        hs_lost = root / "surv-hs-lost"
+        shutil.copytree(hs_exact, hs_lost)
+        con = sqlite3.connect(hs_lost / "core.sqlite")
+        try:
+            with con:
+                con.execute("DELETE FROM ops_portable_inert WHERE lower(hex(digest))=?", (hs_a[1],))
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            con.close()
+        rep_hs_lost = run_json("inspect", hs_lost / "core.sqlite", hs_ckpt, *lineage_args(hs_cut))
+        assert rep_hs_lost["relation"] == "divergent", rep_hs_lost
+        assert rep_hs_lost["summary"]["missing_from_survivor"] >= 1, rep_hs_lost["summary"]
+        assert any(c["record_type"] == "historical-section" and c["kind"] == "missing_from_survivor"
+                   and c["id"].startswith(hs_a[1] + "#")
+                   for c in rep_hs_lost["changes"]), rep_hs_lost["changes"]
+
+        # 11c. Incomplete section archive manifest (count 1 -> 2) is refused with
+        # recovery_required before reporting any relation.
+        im_prof = root / "surv-incomplete-manifest"
+        im_gen = run("mint").strip()
+        run_json("init", im_prof, im_gen)
+        im_env = selected_env(im_prof, im_gen)
+        im_a = write_mlb("im-a", 730, s_thin_sec, [s_full_rows[0]], shared=[s_rec])
+        im_ret = write_mlb("im-ret", 731, {
+            "kind": "playlist", "playlist": s_playlist, "revision": s_rev_31,
+            "base_revision": s_rev_31, "retired": True, "name": "Retired",
+        }, parents=[im_a])
+        assert imp_mlb(im_env, im_a, im_ret)["playlists"] == 1
+        im_ckpt = root / "surv-im-ckpt"
+        im_ckpt.mkdir(mode=0o700)
+        im_cut = run_json("checkpoint", im_prof, im_gen, im_ckpt, "advance")
+        im_ns = im_ckpt / f"{im_cut['installation']}_{im_cut['core_origin']}_{im_cut['history_origin']}"
+        im_seg = im_ns / f"{im_cut['tip']['generation']}.mlb"
+        im_dumped = [json.loads(line) for line in subprocess.run(
+            [str(codec), "dump", str(im_seg), "--profile", "muzaiten"],
+            capture_output=True, text=True, check=True, timeout=60,
+        ).stdout.splitlines()]
+        im_rewritten = []
+        bumped = False
+        for row in im_dumped:
+            if "trailer" in row:
+                continue
+            if "ext" in row and row["ext"]["kind"] == "org.muzaiten.recovery-section-archive/1":
+                assert row["ext"]["value"]["count"] == 1, row
+                row["ext"]["value"]["count"] = 2
+                bumped = True
+            im_rewritten.append(row)
+        assert bumped
+        im_raw = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in im_rewritten).encode()
+        im_new_sha = run("encode-mlb", im_seg, input_bytes=im_raw).strip()
+        im_old_sha = im_cut["tip"]["sha256"]
+        im_manifest = im_ns / "current.cbor"
+        im_manifest.write_bytes(im_manifest.read_bytes().replace(bytes.fromhex(im_old_sha), bytes.fromhex(im_new_sha)))
+        im_cut["tip"]["sha256"] = im_new_sha
+        im_cut["segments"][-1]["sha256"] = im_new_sha
+
+        im_surv = root / "surv-im-core"
+        shutil.copytree(gen_dir(im_prof, im_gen), im_surv)
+        remove_peer(im_surv, "history")
+        run("inspect", im_surv / "core.sqlite", im_ckpt, *lineage_args(im_cut),
+            status=2, contains="recovery_required:")
+        run_ctl("checkpoint", "survivor", im_ckpt, *lineage_args(im_cut),
+                im_surv / "core.sqlite", status=1, contains="incomplete", env=no_profile_env())
+
+        # 11d. Unchanged Core with a portable extension targeting a retained
+        # private former reports at_cut with zero spurious extension holdings.
+        pe_exts = sorted(
+            [
+                {"ext": {"id": s_ext_occ, "kind": "org.example.lin-occ/1", "class": "personal",
+                         "about": [s_occ_12], "value": "occ-note"}},
+                {"ext": {"kind": "org.example.lin-ext/1", "class": "personal",
+                         "about": [s_ext_occ], "value": "ext-note"}},
+                {"ext": {"kind": "org.example.lin-former/1", "class": "personal",
+                         "about": [s_occ_11], "value": "former-note"}},
+                {"ext": {"kind": "org.example.lin-ep/1", "class": "personal",
+                         "about": [s_ep_1], "value": "ep-note"}},
+                {"ext": {"kind": "org.example.lin-prop/1", "class": "personal",
+                         "about": [s_prop_30], "value": "prop-note"}},
+                {"ext": {"kind": "org.example.lin-rev/1", "class": "personal",
+                         "about": [s_rev_30], "value": "rev-note"}},
+                {"ext": {"kind": "org.example.lin-ver/1", "class": "personal",
+                         "about": [s_ver_30], "value": "ver-note"}},
+            ],
+            key=lambda row: row["ext"]["kind"],
+        )
+        pe_prof = root / "surv-private-former-ext"
+        pe_gen = run("mint").strip()
+        run_json("init", pe_prof, pe_gen)
+        pe_env = selected_env(pe_prof, pe_gen)
+        pe_a = write_mlb("pe-a", 740, s_full_sec, s_full_rows, shared=[s_rec, *pe_exts])
+        pe_b = write_mlb("pe-b", 741, dict(s_thin_sec, revision=s_rev_77, base_revision=s_rev_31),
+                         [s_full_rows[0]], parents=[pe_a])
+        assert imp_mlb(pe_env, pe_a)["playlists"] == 1
+        assert imp_mlb(pe_env, pe_a, pe_b)["playlists"] == 1
+        pe_ckpt = root / "surv-pe-ckpt"
+        pe_ckpt.mkdir(mode=0o700)
+        pe_cut = run_json("checkpoint", pe_prof, pe_gen, pe_ckpt, "advance")
+        pe_surv = root / "surv-pe-core"
+        shutil.copytree(gen_dir(pe_prof, pe_gen), pe_surv)
+        remove_peer(pe_surv, "history")
+        rep_pe = run_json("inspect", pe_surv / "core.sqlite", pe_ckpt, *lineage_args(pe_cut))
+        assert rep_pe["relation"] == "at_cut" and rep_pe["changes"] == [], rep_pe
+        cli_pe = run_ctl_json("checkpoint", "survivor", pe_ckpt, *lineage_args(pe_cut),
+                              pe_surv / "core.sqlite", env=no_profile_env())
+        assert cli_pe == rep_pe
 
     print("Verified Core and History survivor inspection, CLI route, genre settings, bounded pending work, lock preservation, WAL/journal/witness recovery and refusal preservation")
 

@@ -1,8 +1,11 @@
 #pragma once
 
 #include "domain/Checkpoint.h"
+#include "domain/CorePlaylists.h"
 #include "domain/CoreSql.h"
 #include "musicdata/TransformRecords.h"
+
+#include <set>
 
 class QJsonObject;
 
@@ -21,7 +24,19 @@ struct ArchiveSnapshotRow {
     musicdata::Bytes body;
 };
 
+void sortArchiveSnapshotRows(std::vector<ArchiveSnapshotRow> &rows);
 std::string archiveSnapshotDigest(const std::vector<ArchiveSnapshotRow> &rows);
+
+struct ProtectedHistoricalSection {
+    std::string digestHex;
+    musicdata::Carrier carrier = musicdata::Carrier::Mlb;
+    std::string playlistId;
+    std::vector<HistoricalSectionRow> rows;
+    std::set<std::string> definedIds;
+};
+
+std::vector<ProtectedHistoricalSection> collectProtectedHistoricalSections(const Database &core,
+    std::set<std::string> uncovered, const std::function<void()> &check);
 
 class CheckpointInventory final : public musicdata::RecordVisitor {
 public:

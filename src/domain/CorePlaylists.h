@@ -29,6 +29,14 @@ void remapPlaylistHistorySources(musicdata::RecordKind kind, musicdata::Value &b
     const std::vector<std::size_t> &sourceMap);
 void validatePlaylistCoordinates(const Database &db, std::int64_t playlistRow, const musicdata::Value &header,
     const std::function<void()> &checkStop);
+struct HistoricalSectionRow {
+    musicdata::RecordKind kind;
+    std::int64_t seq = 0;
+    musicdata::Bytes body;
+};
+void validateHistoricalSection(musicdata::Carrier carrier, std::string_view playlist,
+    const std::vector<HistoricalSectionRow> &rows, const std::function<void()> &checkStop,
+    CoreErrorCode errorCode = CoreErrorCode::RecoveryRequired);
 struct ActiveSectionRow {
     musicdata::RecordKind kind;
     std::int64_t seq = 0;
