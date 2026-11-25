@@ -19,10 +19,13 @@
 #include <QDBusArgument>
 #include <QDBusConnection>
 #include <QDBusMessage>
+#include <QDBusMetaType>
 #include <QDBusObjectPath>
 #include <QDBusVirtualObject>
 #include <QDBusVariant>
+#include <QMessageAuthenticationCode>
 #include <algorithm>
+#include <array>
 #include <QDir>
 #include <QFile>
 #include <QJsonArray>
@@ -43,6 +46,30 @@
 #include <QLabel>
 
 using namespace Qt::StringLiterals;
+
+struct SecretTransfer {
+    QDBusObjectPath session;
+    QByteArray parameters;
+    QByteArray value;
+    QString contentType;
+};
+Q_DECLARE_METATYPE(SecretTransfer)
+
+QDBusArgument &operator<<(QDBusArgument &arg, const SecretTransfer &secret)
+{
+    arg.beginStructure();
+    arg << secret.session << secret.parameters << secret.value << secret.contentType;
+    arg.endStructure();
+    return arg;
+}
+
+const QDBusArgument &operator>>(const QDBusArgument &arg, SecretTransfer &secret)
+{
+    arg.beginStructure();
+    arg >> secret.session >> secret.parameters >> secret.value >> secret.contentType;
+    arg.endStructure();
+    return arg;
+}
 
 namespace {
 const auto first = u"fixture.first"_s;
@@ -131,6 +158,118 @@ public:
     }
 };
 
+QByteArray aes128CbcEncrypt(QByteArrayView key, QByteArrayView iv, QByteArrayView plaintext)
+{
+    static constexpr std::array<uint8_t, 256> sbox = {
+        0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+        0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
+        0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+        0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
+        0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
+        0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
+        0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
+        0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
+        0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
+        0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
+        0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
+        0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
+        0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
+        0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
+        0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+        0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
+    };
+    static constexpr std::array<uint8_t, 10> rcon = {
+        0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36,
+    };
+    const auto xtime = [](uint8_t x) -> uint8_t {
+        return static_cast<uint8_t>((x << 1) ^ ((x & 0x80u) ? 0x1bu : 0x00u));
+    };
+
+    std::array<uint8_t, 176> roundKeys{};
+    for (int i = 0; i < 16; ++i) roundKeys[static_cast<size_t>(i)] = static_cast<uint8_t>(key[i]);
+    for (int word = 4; word < 44; ++word) {
+        std::array<uint8_t, 4> tmp{
+            roundKeys[static_cast<size_t>(4 * (word - 1) + 0)],
+            roundKeys[static_cast<size_t>(4 * (word - 1) + 1)],
+            roundKeys[static_cast<size_t>(4 * (word - 1) + 2)],
+            roundKeys[static_cast<size_t>(4 * (word - 1) + 3)],
+        };
+        if (word % 4 == 0) {
+            tmp = {sbox[tmp[1]], sbox[tmp[2]], sbox[tmp[3]], sbox[tmp[0]]};
+            tmp[0] ^= rcon[static_cast<size_t>(word / 4 - 1)];
+        }
+        for (int b = 0; b < 4; ++b) {
+            roundKeys[static_cast<size_t>(4 * word + b)] =
+                roundKeys[static_cast<size_t>(4 * (word - 4) + b)] ^ tmp[static_cast<size_t>(b)];
+        }
+    }
+
+    const auto encryptBlock = [&](std::array<uint8_t, 16> &state) {
+        const auto addRoundKey = [&](int round) {
+            for (int i = 0; i < 16; ++i)
+                state[static_cast<size_t>(i)] ^= roundKeys[static_cast<size_t>(16 * round + i)];
+        };
+        addRoundKey(0);
+        for (int round = 1; round <= 10; ++round) {
+            for (auto &byte : state) byte = sbox[byte];
+            const std::array<uint8_t, 16> shifted{
+                state[0], state[5], state[10], state[15],
+                state[4], state[9], state[14], state[3],
+                state[8], state[13], state[2], state[7],
+                state[12], state[1], state[6], state[11],
+            };
+            state = shifted;
+            if (round < 10) {
+                for (int col = 0; col < 4; ++col) {
+                    const size_t o = static_cast<size_t>(4 * col);
+                    const uint8_t a0 = state[o], a1 = state[o + 1], a2 = state[o + 2], a3 = state[o + 3];
+                    const uint8_t t = a0 ^ a1 ^ a2 ^ a3;
+                    state[o + 0] = a0 ^ t ^ xtime(a0 ^ a1);
+                    state[o + 1] = a1 ^ t ^ xtime(a1 ^ a2);
+                    state[o + 2] = a2 ^ t ^ xtime(a2 ^ a3);
+                    state[o + 3] = a3 ^ t ^ xtime(a3 ^ a0);
+                }
+            }
+            addRoundKey(round);
+        }
+    };
+
+    const qsizetype padLen = 16 - (plaintext.size() % 16);
+    QByteArray padded;
+    padded.reserve(plaintext.size() + padLen);
+    padded.append(plaintext);
+    padded.append(padLen, static_cast<char>(padLen));
+
+    std::array<uint8_t, 16> prev{};
+    for (int i = 0; i < 16; ++i) prev[static_cast<size_t>(i)] = static_cast<uint8_t>(iv[i]);
+
+    QByteArray output;
+    output.reserve(padded.size());
+    for (qsizetype offset = 0; offset < padded.size(); offset += 16) {
+        std::array<uint8_t, 16> block{};
+        for (int i = 0; i < 16; ++i)
+            block[static_cast<size_t>(i)] = static_cast<uint8_t>(padded[offset + i]) ^ prev[static_cast<size_t>(i)];
+        encryptBlock(block);
+        prev = block;
+        output.append(reinterpret_cast<const char *>(block.data()), 16);
+    }
+    return output;
+}
+
+QByteArray deriveDhSessionKey(QByteArrayView clientPublicKey)
+{
+    // With server private exponent b = 1 and generator g = 2 over RFC 2409
+    // Second Oakley Group (1024-bit MODP), the server public key is 2 and
+    // the shared secret is the client public key left-padded to 128 bytes.
+    QByteArray ikm(128, '\0');
+    const qsizetype copySize = qMin<qsizetype>(clientPublicKey.size(), 128);
+    std::memcpy(ikm.data() + (128 - copySize), clientPublicKey.data() + (clientPublicKey.size() - copySize),
+                static_cast<size_t>(copySize));
+    const QByteArray prk = QMessageAuthenticationCode::hash(ikm, QByteArray(32, '\0'), QCryptographicHash::Sha256);
+    const QByteArray okm = QMessageAuthenticationCode::hash(QByteArray(1, '\x01'), prk, QCryptographicHash::Sha256);
+    return okm.left(16);
+}
+
 class FaultService final : public QDBusVirtualObject {
 public:
     enum Mode {
@@ -147,12 +286,17 @@ public:
         VolatileItemVolatileDefault,
     };
     Mode mode = Denied;
-    int searches = 0, deletes = 0, continuationCalls = 0, dismissed = 0, secretReadAttempts = 0;
+    int searches = 0, deletes = 0, continuationCalls = 0, dismissed = 0, secretReadAttempts = 0, sessionsClosed = 0;
     QString persistentSlot;
     QString lastSearchedSlot;
+    QByteArray persistentSecret = QByteArrayLiteral("synthetic-persistent-keyring-secret");
+    QByteArray sessionAesKey;
     QDBusMessage held;
     explicit FaultService(QString name)
-        : busName(std::move(name)), bus(QDBusConnection::connectToBus(QDBusConnection::SessionBus, busName)) {}
+        : busName(std::move(name)), bus(QDBusConnection::connectToBus(QDBusConnection::SessionBus, busName))
+    {
+        qDBusRegisterMetaType<SecretTransfer>();
+    }
     ~FaultService() override { stop(); }
     bool start()
     {
@@ -243,9 +387,54 @@ public:
                 : u"/org/freedesktop/secrets/collection/login"_s;
             return connection.send(message.createReply(QVariant::fromValue(QDBusObjectPath(path))));
         }
-        if (aliasMode && message.member() == u"Get"_s)
+        if (aliasMode && message.member() == u"GetAll"_s) {
+            const QList<QDBusObjectPath> collections{
+                QDBusObjectPath(u"/org/freedesktop/secrets/collection/login"_s),
+                QDBusObjectPath(u"/org/freedesktop/secrets/collection/session"_s),
+            };
+            const QVariantMap properties{{u"Collections"_s, QVariant::fromValue(collections)}};
+            return connection.send(message.createReply(QVariant::fromValue(properties)));
+        }
+        if (aliasMode && message.member() == u"Get"_s) {
+            if (message.arguments().value(1).toString() == u"Collections"_s) {
+                const QList<QDBusObjectPath> collections{
+                    QDBusObjectPath(u"/org/freedesktop/secrets/collection/login"_s),
+                    QDBusObjectPath(u"/org/freedesktop/secrets/collection/session"_s),
+                };
+                return connection.send(message.createReply(QVariant::fromValue(QDBusVariant(QVariant::fromValue(collections)))));
+            }
             return connection.send(message.createReply(QVariant::fromValue(QDBusVariant(false))));
-        ++secretReadAttempts;
+        }
+        if (aliasMode && message.member() == u"OpenSession"_s) {
+            const QString algorithm = message.arguments().value(0).toString();
+            const QByteArray clientKey = qvariant_cast<QDBusVariant>(message.arguments().value(1)).variant().toByteArray();
+            if (algorithm != u"dh-ietf1024-sha256-aes128-cbc-pkcs7"_s || clientKey.isEmpty() || clientKey.size() > 128)
+                return connection.send(message.createErrorReply(QDBusError::NotSupported, u"unsupported algorithm"_s));
+            sessionAesKey = deriveDhSessionKey(clientKey);
+            return connection.send(message.createReply(QVariantList{
+                QVariant::fromValue(QDBusVariant(QByteArray(1, '\x02'))),
+                QVariant::fromValue(QDBusObjectPath(u"/org/freedesktop/secrets/session/fixture"_s)),
+            }));
+        }
+        if (aliasMode && message.member() == u"GetSecret"_s) {
+            ++secretReadAttempts;
+            const auto session = qvariant_cast<QDBusObjectPath>(message.arguments().value(0));
+            if (session.path() != u"/org/freedesktop/secrets/session/fixture"_s || sessionAesKey.size() != 16)
+                return connection.send(message.createErrorReply(QDBusError::InvalidArgs, u"invalid session"_s));
+            const QByteArray iv("\x10\x21\x32\x43\x54\x65\x76\x87\x98\xa9\xba\xcb\xdc\xed\xfe\x0f", 16);
+            const SecretTransfer transfer{
+                session,
+                iv,
+                aes128CbcEncrypt(sessionAesKey, iv, persistentSecret),
+                u"text/plain; charset=utf-8"_s,
+            };
+            return connection.send(message.createReply(QVariant::fromValue(transfer)));
+        }
+        if (aliasMode && message.member() == u"Close"_s) {
+            sessionAesKey.clear();
+            ++sessionsClosed;
+            return connection.send(message.createReply());
+        }
         return connection.send(message.createErrorReply(QDBusError::UnknownMethod, u"unexpected call"_s));
     }
     bool release(const QVariantList &reply)
@@ -1670,8 +1859,14 @@ private slots:
             const QByteArray savedXdgData = qgetenv("XDG_DATA_HOME");
             const QByteArray savedXdgCache = qgetenv("XDG_CACHE_HOME");
             const QVariant savedCliCache = qApp->property("muzaiten.cacheDir");
+            const QVariant savedCliData = qApp->property("muzaiten.dataDir");
+            const QVariant savedCliState = qApp->property("muzaiten.stateDir");
+            const QVariant savedCliRoot = qApp->property("muzaiten.stateRoot");
             const auto restoreEnv = qScopeGuard([&] {
                 qApp->setProperty("muzaiten.cacheDir", savedCliCache);
+                qApp->setProperty("muzaiten.dataDir", savedCliData);
+                qApp->setProperty("muzaiten.stateDir", savedCliState);
+                qApp->setProperty("muzaiten.stateRoot", savedCliRoot);
                 qputenv("MUZAITEN_STATE_ROOT", savedStateRoot);
                 if (savedCacheEnv.isNull()) qunsetenv("MUZAITEN_CACHE_DIR");
                 else qputenv("MUZAITEN_CACHE_DIR", savedCacheEnv);
@@ -1749,6 +1944,58 @@ private slots:
             QCOMPARE(modeOf(iniSharedCache) & 07777, mode_t(02775));
             QCOMPARE(AppPaths::stateDir(iniProfile, true), managedXdgState);
             QCOMPARE(modeOf(managedXdgState) & 07777, mode_t(0700));
+
+            // Nested missing explicit overrides create every profile directory privately (0700)
+            // in either access order under umask 0002, so the passphrase vault opens cleanly.
+            const QString nestedStateRoot = base.filePath(u"nested-state-override"_s);
+            const QString nestedDataInState = QDir(nestedStateRoot).filePath(u"data"_s);
+            qApp->setProperty("muzaiten.stateDir", nestedStateRoot);
+            qApp->setProperty("muzaiten.dataDir", nestedDataInState);
+            const AppPaths::Profile dataInsideState = AppPaths::resolveProfile();
+            QCOMPARE(AppPaths::dataDir(dataInsideState, true), nestedDataInState);
+            QCOMPARE(AppPaths::stateDir(dataInsideState, true), nestedStateRoot);
+            QCOMPARE(modeOf(nestedStateRoot) & 07777, mode_t(0700));
+            QCOMPARE(modeOf(nestedDataInState) & 07777, mode_t(0700));
+            QCOMPARE(openProbe(nestedStateRoot, true).result, SecretResult::Ok);
+
+            const QString nestedDataRoot = base.filePath(u"nested-data-override"_s);
+            const QString nestedStateInData = QDir(nestedDataRoot).filePath(u"state"_s);
+            qApp->setProperty("muzaiten.dataDir", nestedDataRoot);
+            qApp->setProperty("muzaiten.stateDir", nestedStateInData);
+            const AppPaths::Profile stateInsideData = AppPaths::resolveProfile();
+            QCOMPARE(AppPaths::stateDir(stateInsideData, true), nestedStateInData);
+            QCOMPARE(AppPaths::dataDir(stateInsideData, true), nestedDataRoot);
+            QCOMPARE(modeOf(nestedDataRoot) & 07777, mode_t(0700));
+            QCOMPARE(modeOf(nestedStateInData) & 07777, mode_t(0700));
+            QCOMPARE(openProbe(nestedStateInData, true).result, SecretResult::Ok);
+
+            // Creating new private directories inside a pre-existing 02775 setgid parent
+            // preserves the parent's 02775 mode and strips inherited setgid from new leaves and roots.
+            const QString sgidParent = base.filePath(u"shared-sgid-parent"_s);
+            QCOMPARE(::mkdir(QFile::encodeName(sgidParent).constData(), 0775), 0);
+            QCOMPARE(::chmod(QFile::encodeName(sgidParent).constData(), 02775), 0);
+            QCOMPARE(modeOf(sgidParent) & 07777, mode_t(02775));
+            const QString sgidNestedState = QDir(sgidParent).filePath(u"state"_s);
+            qApp->setProperty("muzaiten.dataDir", sgidParent);
+            qApp->setProperty("muzaiten.stateDir", sgidNestedState);
+            const AppPaths::Profile sgidNested = AppPaths::resolveProfile();
+            QCOMPARE(AppPaths::stateDir(sgidNested, true), sgidNestedState);
+            QCOMPARE(AppPaths::dataDir(sgidNested, true), sgidParent);
+            QCOMPARE(modeOf(sgidParent) & 07777, mode_t(02775));
+            QCOMPARE(modeOf(sgidNestedState) & 07777, mode_t(0700));
+            QCOMPARE(openProbe(sgidNestedState, true).result, SecretResult::Ok);
+
+            qApp->setProperty("muzaiten.dataDir", QVariant());
+            qApp->setProperty("muzaiten.stateDir", QVariant());
+            const QString sgidCombinedRoot = QDir(sgidParent).filePath(u"combined-root"_s);
+            qApp->setProperty("muzaiten.stateRoot", sgidCombinedRoot);
+            const AppPaths::Profile sgidCombined = AppPaths::resolveProfile();
+            QCOMPARE(AppPaths::stateDir(sgidCombined, true), QDir(sgidCombinedRoot).filePath(u"state"_s));
+            QCOMPARE(modeOf(sgidParent) & 07777, mode_t(02775));
+            QCOMPARE(modeOf(sgidCombinedRoot) & 07777, mode_t(0700));
+            QCOMPARE(modeOf(QDir(sgidCombinedRoot).filePath(u"state"_s)) & 07777, mode_t(0700));
+            QCOMPARE(openProbe(QDir(sgidCombinedRoot).filePath(u"state"_s), true).result, SecretResult::Ok);
+            qApp->setProperty("muzaiten.stateRoot", QVariant());
         }
 
         // Negative control: a managed leaf symlink is not followed and its broad target stays refused.
@@ -1937,13 +2184,19 @@ private slots:
             QCOMPARE(**probeResult, SecretResult::VolatileDestination);
             QCOMPARE(fixture.secretReadAttempts, readsBeforeProbe);
 
+            const auto probeValue = std::make_shared<QByteArray>();
             probeResult->reset();
             core.scrobbleSecrets().requestScrobbler(ExtensionSecretBackend::Keyring, lastFmId, u"initial"_s,
                 ExtensionSecrets::HostOperation::Get, {}, [] { return true; },
-                [probeResult](SecretResult result, QByteArrayView) { *probeResult = result; });
+                [probeResult, probeValue](SecretResult result, QByteArrayView value) {
+                    *probeValue = value.toByteArray();
+                    *probeResult = result;
+                });
             QTRY_VERIFY(probeResult->has_value());
-            QVERIFY(**probeResult != SecretResult::VolatileDestination);
-            QVERIFY(fixture.secretReadAttempts > readsBeforeProbe);
+            QCOMPARE(**probeResult, SecretResult::Ok);
+            QCOMPARE(*probeValue, fixture.persistentSecret);
+            QCOMPARE(fixture.secretReadAttempts, readsBeforeProbe + 1);
+            QCOMPARE(fixture.sessionsClosed, 1);
 
             // Existing item in the volatile session collection is still rejected on ordinary Get.
             fixture.mode = FaultService::VolatileItemVolatileDefault;

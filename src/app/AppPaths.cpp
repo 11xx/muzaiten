@@ -8,9 +8,12 @@
 
 #include <cerrno>
 #include <cstdio>
+#include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
 #include <optional>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 namespace AppPaths {
@@ -56,41 +59,143 @@ bool isManagedDirectory(const Profile &profile, const QString &cleanPath, const 
     return QFileInfo(cleanPath).fileName() == QLatin1String(kAppSubdir);
 }
 
-void tightenPinnedDir(int parentFd, const char *name)
+QStringList cleanProfileDirectories(const Profile &profile)
 {
-    constexpr mode_t unwanted = 0077 | S_ISUID | S_ISGID | S_ISVTX;
-    Fd fd(::openat(parentFd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
-    if (fd) {
-        struct stat info{};
-        if (::fstat(fd.get(), &info) == 0 && S_ISDIR(info.st_mode) && info.st_uid == ::geteuid()
-            && (info.st_mode & unwanted) != 0) {
-            (void)::fchmod(fd.get(), static_cast<mode_t>(info.st_mode & 0700));
+    QStringList dirs;
+    dirs.reserve(5);
+    for (const QString *candidate : {&profile.root, &profile.data, &profile.state, &profile.cache, &profile.config}) {
+        if (candidate->isEmpty()) {
+            continue;
         }
-        return;
+        const QString clean = QDir::cleanPath(QDir(*candidate).absolutePath());
+        if (!clean.isEmpty() && clean != QLatin1String("/") && !dirs.contains(clean)) {
+            dirs.append(clean);
+        }
     }
-    if (errno != EACCES) {
-        return;
+    return dirs;
+}
+
+bool chmodPinnedPathFd(int fd, mode_t mode)
+{
+#if defined(SYS_fchmodat2) && defined(AT_EMPTY_PATH)
+    if (::syscall(SYS_fchmodat2, fd, "", mode, AT_EMPTY_PATH) == 0) {
+        return true;
     }
-    // Unreadable owner-owned directories (for example mode 0330) reject O_RDONLY;
-    // pin the directory inode with O_PATH and strip non-owner bits via /proc/self/fd
-    // without granting owner read permission or re-resolving pathnames.
-    fd.reset(::openat(parentFd, name, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    if (errno != ENOSYS && errno != EINVAL && errno != EOPNOTSUPP) {
+        return false;
+    }
+#endif
+    char procPath[64];
+    std::snprintf(procPath, sizeof(procPath), "/proc/self/fd/%d", fd);
+    return ::chmod(procPath, mode) == 0;
+}
+
+bool isEmptyDirectory(int dirFd)
+{
+    const int dupFd = ::fcntl(dirFd, F_DUPFD_CLOEXEC, 0);
+    if (dupFd < 0) {
+        return false;
+    }
+    DIR *dir = ::fdopendir(dupFd);
+    if (!dir) {
+        ::close(dupFd);
+        return false;
+    }
+    bool empty = true;
+    while (true) {
+        errno = 0;
+        const struct dirent *entry = ::readdir(dir);
+        if (!entry) {
+            if (errno != 0) {
+                empty = false;
+            }
+            break;
+        }
+        if (std::strcmp(entry->d_name, ".") != 0 && std::strcmp(entry->d_name, "..") != 0) {
+            empty = false;
+            break;
+        }
+    }
+    ::closedir(dir);
+    return empty;
+}
+
+void stripInheritedSetgid(int parentFd, const char *name, const struct stat &parentInfo)
+{
+    Fd fd(::openat(parentFd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
     if (!fd) {
         return;
     }
     struct stat info{};
-    if (::fstat(fd.get(), &info) == 0 && S_ISDIR(info.st_mode) && info.st_uid == ::geteuid()
-        && (info.st_mode & unwanted) != 0) {
-        char procPath[64];
-        std::snprintf(procPath, sizeof(procPath), "/proc/self/fd/%d", fd.get());
-        (void)::chmod(procPath, static_cast<mode_t>(info.st_mode & 0700));
+    if (::fstat(fd.get(), &info) != 0) {
+        return;
     }
+    // Strip only inherited S_ISGID from an empty private directory matching
+    // what mkdirat(parentFd, name, 0700) just created inside a setgid parent.
+    if (!S_ISDIR(info.st_mode) || info.st_dev != parentInfo.st_dev
+        || info.st_uid != ::geteuid() || info.st_gid != parentInfo.st_gid
+        || (info.st_mode & (0077 | S_ISUID | S_ISVTX)) != 0
+        || (info.st_mode & S_ISGID) == 0
+        || info.st_nlink != 2
+        || !isEmptyDirectory(fd.get())) {
+        return;
+    }
+    (void)::fchmod(fd.get(), static_cast<mode_t>((info.st_mode & 07777) & ~S_ISGID));
+}
+
+bool tightenPinnedDir(int parentFd, const char *name, QString *error)
+{
+    constexpr mode_t unwanted = 0077 | S_ISUID | S_ISGID | S_ISVTX;
+    const auto fail = [error](int err) {
+        if (error && error->isEmpty()) {
+            *error = QStringLiteral("Could not tighten storage directory permissions: %1")
+                         .arg(QString::fromLocal8Bit(std::strerror(err)));
+        }
+        return false;
+    };
+
+    Fd fd(::openat(parentFd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    if (fd) {
+        struct stat info{};
+        if (::fstat(fd.get(), &info) != 0) {
+            return fail(errno);
+        }
+        if (!S_ISDIR(info.st_mode) || info.st_uid != ::geteuid() || (info.st_mode & unwanted) == 0) {
+            return true;
+        }
+        if (::fchmod(fd.get(), static_cast<mode_t>(info.st_mode & 0700)) != 0) {
+            return fail(errno);
+        }
+        return true;
+    }
+    if (errno != EACCES) {
+        return true;
+    }
+    // Unreadable owner-owned directories (for example mode 0330) reject O_RDONLY;
+    // pin the directory inode with O_PATH and strip non-owner bits through the
+    // descriptor without granting owner read permission or re-resolving pathnames.
+    fd.reset(::openat(parentFd, name, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    if (!fd) {
+        return fail(errno);
+    }
+    struct stat info{};
+    if (::fstat(fd.get(), &info) != 0) {
+        return fail(errno);
+    }
+    if (!S_ISDIR(info.st_mode) || info.st_uid != ::geteuid() || (info.st_mode & unwanted) == 0) {
+        return true;
+    }
+    if (!chmodPinnedPathFd(fd.get(), static_cast<mode_t>(info.st_mode & 0700))) {
+        return fail(errno);
+    }
+    return true;
 }
 
 // Create missing profile directories privately through a pinned parent descriptor.
 // Repair permissions on pre-existing directories only when they are Muzaiten-managed
 // and reached without traversing symlinks.
-QString ensure(const Profile &profile, const QString &dir, const char *category, bool explicitOverride, bool create)
+QString ensure(const Profile &profile, const QString &dir, const char *category, bool explicitOverride, bool create,
+               QString *error = nullptr)
 {
     if (!create || dir.isEmpty()) {
         return dir;
@@ -109,9 +214,7 @@ QString ensure(const Profile &profile, const QString &dir, const char *category,
         }
     }
 
-    const QString cleanRoot = profile.root.isEmpty()
-        ? QString()
-        : QDir::cleanPath(QDir(profile.root).absolutePath());
+    const QStringList profileDirs = cleanProfileDirectories(profile);
     const bool managed = isManagedDirectory(profile, path, category, explicitOverride);
 
     Fd parentFd(::open("/", O_PATH | O_DIRECTORY | O_CLOEXEC));
@@ -132,13 +235,17 @@ QString ensure(const Profile &profile, const QString &dir, const char *category,
             continue;
         }
         if (errno == ENOENT) {
-            const bool isProfileRoot = !cleanRoot.isEmpty() && walked == cleanRoot;
-            const bool made = ::mkdirat(parentFd.get(), encoded.constData(), isProfileRoot ? 0700 : 0777) == 0;
+            const bool isProfileDir = profileDirs.contains(walked);
+            struct stat parentInfo{};
+            const bool parentHasSetgid = isProfileDir
+                && ::fstat(parentFd.get(), &parentInfo) == 0
+                && (parentInfo.st_mode & S_ISGID) != 0;
+            const bool made = ::mkdirat(parentFd.get(), encoded.constData(), isProfileDir ? 0700 : 0777) == 0;
             if (!made && errno != EEXIST) {
                 return dir;
             }
-            if (made && isProfileRoot) {
-                tightenPinnedDir(parentFd.get(), encoded.constData());
+            if (made && parentHasSetgid) {
+                stripInheritedSetgid(parentFd.get(), encoded.constData(), parentInfo);
             }
             next = ::openat(parentFd.get(), encoded.constData(), O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
             if (next < 0) {
@@ -168,16 +275,21 @@ QString ensure(const Profile &profile, const QString &dir, const char *category,
     }
 
     const QByteArray encodedLeaf = QFile::encodeName(parts.constLast());
+    struct stat parentInfo{};
+    const bool parentHasSetgid = ::fstat(parentFd.get(), &parentInfo) == 0
+        && (parentInfo.st_mode & S_ISGID) != 0;
     const bool created = ::mkdirat(parentFd.get(), encodedLeaf.constData(), 0700) == 0;
     if (!created && errno != EEXIST) {
         return dir;
     }
     if (created) {
-        tightenPinnedDir(parentFd.get(), encodedLeaf.constData());
+        if (parentHasSetgid) {
+            stripInheritedSetgid(parentFd.get(), encodedLeaf.constData(), parentInfo);
+        }
         return dir;
     }
     if (managed && !sawParentSymlink) {
-        tightenPinnedDir(parentFd.get(), encodedLeaf.constData());
+        tightenPinnedDir(parentFd.get(), encodedLeaf.constData(), error);
     }
     return dir;
 }
@@ -289,10 +401,11 @@ Profile withConfigDefaults(Profile profile, const Profile &defaults)
     return profile;
 }
 
-QString profileDir(const Profile &profile, const QString &dir, const char *category, bool usesConfig, bool explicitOverride, bool create)
+QString profileDir(const Profile &profile, const QString &dir, const char *category, bool usesConfig,
+                   bool explicitOverride, bool create, QString *error)
 {
-    if (usesConfig) ensure(profile, profile.config, "config", profile.configExplicit, create);
-    return ensure(profile, dir, category, explicitOverride, create);
+    if (usesConfig) ensure(profile, profile.config, "config", profile.configExplicit, create, nullptr);
+    return ensure(profile, dir, category, explicitOverride, create, error);
 }
 
 } // namespace
@@ -347,19 +460,19 @@ QString requestedDataDir()
     return settingPath(&settings, QStringLiteral("paths/data"), defaults.data);
 }
 
-QString dataDir(const Profile &profile, bool create)
+QString dataDir(const Profile &profile, bool create, QString *error)
 {
-    return profileDir(profile, profile.data, "data", profile.dataUsesConfig, profile.dataExplicit, create);
+    return profileDir(profile, profile.data, "data", profile.dataUsesConfig, profile.dataExplicit, create, error);
 }
 
-QString stateDir(const Profile &profile, bool create)
+QString stateDir(const Profile &profile, bool create, QString *error)
 {
-    return profileDir(profile, profile.state, "state", profile.stateUsesConfig, profile.stateExplicit, create);
+    return profileDir(profile, profile.state, "state", profile.stateUsesConfig, profile.stateExplicit, create, error);
 }
 
-QString cacheDir(const Profile &profile, bool create)
+QString cacheDir(const Profile &profile, bool create, QString *error)
 {
-    return profileDir(profile, profile.cache, "cache", profile.cacheUsesConfig, profile.cacheExplicit, create);
+    return profileDir(profile, profile.cache, "cache", profile.cacheUsesConfig, profile.cacheExplicit, create, error);
 }
 
 QString stateDir()

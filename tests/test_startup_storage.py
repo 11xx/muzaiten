@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -127,6 +128,71 @@ class StartupStorageTest(unittest.TestCase):
             result, report = self.run_app(root)
             self.assertEqual(result.returncode, 2)
             self.assertEqual(report["issues"][0]["store"], "library")
+
+    def test_nested_missing_overrides_are_private_and_ready(self):
+        base_env = {k: v for k, v in os.environ.items() if not k.startswith("MUZAITEN_")}
+        base_env.update(QT_QPA_PLATFORM="offscreen", MUZAITEN_DEMO_SILENT_AUDIO="1")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for kind in ("DATA", "STATE", "CACHE", "CONFIG"):
+                base_env[f"XDG_{kind}_HOME"] = str(root / f"xdg-{kind.lower()}")
+
+            # Data nested under missing state override (data is created first during --check-storage).
+            nested_state = root / "nested-state"
+            data_in_state = nested_state / "data"
+            result = subprocess.run(
+                [str(APP), "--check-storage", "--state-dir", str(nested_state), "--data-dir", str(data_in_state)],
+                env=base_env, capture_output=True, text=True, timeout=15, umask=0o002,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads(result.stdout.strip().splitlines()[-1])
+            self.assertEqual(report["code"], "ready")
+            self.assertEqual(stat.S_IMODE(nested_state.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(data_in_state.stat().st_mode), 0o700)
+
+            # State nested under missing data override.
+            nested_data = root / "nested-data"
+            state_in_data = nested_data / "state"
+            result = subprocess.run(
+                [str(APP), "--check-storage", "--data-dir", str(nested_data), "--state-dir", str(state_in_data)],
+                env=base_env, capture_output=True, text=True, timeout=15, umask=0o002,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads(result.stdout.strip().splitlines()[-1])
+            self.assertEqual(report["code"], "ready")
+            self.assertEqual(stat.S_IMODE(nested_data.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(state_in_data.stat().st_mode), 0o700)
+
+            # Pre-existing shared 02775 data override keeps 02775 while nested missing state gets 0700.
+            shared_data = root / "shared-data"
+            shared_data.mkdir(mode=0o775)
+            shared_data.chmod(0o2775)
+            nested_child_state = shared_data / "state"
+            result = subprocess.run(
+                [str(APP), "--check-storage", "--data-dir", str(shared_data), "--state-dir", str(nested_child_state)],
+                env=base_env, capture_output=True, text=True, timeout=15, umask=0o002,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads(result.stdout.strip().splitlines()[-1])
+            self.assertEqual(report["code"], "ready")
+            self.assertEqual(stat.S_IMODE(shared_data.stat().st_mode), 0o2775)
+            self.assertEqual(stat.S_IMODE(nested_child_state.stat().st_mode), 0o700)
+
+    def test_unreadable_managed_cache_dir_repairs_mode(self):
+        if os.geteuid() == 0:
+            self.skipTest("root bypasses permissions")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / "cache"
+            cache.mkdir(mode=0o700)
+            cache.chmod(0o330)
+            try:
+                result, report = self.run_app(root, check=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(report["code"], "ready")
+                self.assertEqual(stat.S_IMODE(cache.stat().st_mode), 0o300)
+            finally:
+                cache.chmod(0o700)
 
 
 if __name__ == "__main__":
