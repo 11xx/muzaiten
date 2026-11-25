@@ -94,6 +94,41 @@ struct EditionSlot {
     std::string edition, track, recording;
 };
 
+struct TrackSlotLayout {
+    std::string release;
+    scanner::FileReleasePosition position;
+};
+
+std::optional<TrackSlotLayout> heldTrackSlot(const Database &db, std::string_view trackId)
+{
+    Query row(db, R"(SELECT e.public_id,b.body FROM identity t
+        JOIN track owned ON owned.track_rid=t.rid
+        JOIN identity e ON e.rid=owned.release_rid
+        JOIN record b ON b.rid=e.rid
+        WHERE t.public_id=?1)", trackId);
+    if (!row.next()) return {};
+    std::string releaseId(row.text(0));
+    const auto edition = decodeRecord(row.bytes(1));
+    std::optional<scanner::FileReleasePosition> found;
+    unsigned matching = 0;
+    for (const auto &medium : items(member(edition, "media"))) {
+        const auto *mediumNumber = get<std::uint64_t>(member(medium, "position"));
+        if (!mediumNumber || *mediumNumber == 0 || *mediumNumber > std::numeric_limits<unsigned>::max())
+            continue;
+        for (const auto &track : items(member(medium, "tracks"))) {
+            const auto *trackNumber = get<std::uint64_t>(member(track, "position"));
+            if (!trackNumber || *trackNumber == 0 || *trackNumber > std::numeric_limits<unsigned>::max())
+                continue;
+            if (textMember(track, "id") != trackId) continue;
+            found = scanner::FileReleasePosition{
+                static_cast<unsigned>(*mediumNumber), static_cast<unsigned>(*trackNumber)};
+            ++matching;
+        }
+    }
+    if (matching != 1 || !found) return {};
+    return TrackSlotLayout{std::move(releaseId), *found};
+}
+
 std::optional<EditionSlot> exactSlot(const Database &db, RowId file, std::string_view path,
     const scanner::FileReleasePosition &position)
 {
@@ -613,8 +648,15 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
         setMember(assignments, "recording", stringValue(reconcile->recording));
         if (reconcile->release)
             setMember(assignments, "release" + slotKey, stringValue(*reconcile->release));
-        if (reconcile->track && position)
+        if (reconcile->track && position) {
             setMember(assignments, "track" + slotKey, stringValue(*reconcile->track));
+            if (!member(assignments, "release" + slotKey)) {
+                Query owner(db, R"(SELECT r.public_id FROM identity t JOIN track tr ON tr.track_rid=t.rid
+                    JOIN identity r ON r.rid=tr.release_rid WHERE t.public_id=?1)", *reconcile->track);
+                if (owner.next())
+                    setMember(assignments, "release" + slotKey, stringValue(owner.text(0)));
+            }
+        }
         if (reconcile->releaseGroup)
             setMember(assignments, "group", stringValue(*reconcile->releaseGroup));
         if (reconcile->work)
@@ -625,6 +667,19 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
             setMember(assignments, "recording", stringValue(exact->recording));
             setMember(assignments, "release" + slotKey, stringValue(exact->edition));
             setMember(assignments, "track" + slotKey, stringValue(exact->track));
+        }
+    }
+    if (reconciling && reconcile->track) {
+        // Preserve the retained track's original position-to-track and
+        // position-to-release assignments from the held release layout even when
+        // the reconciled capture temporarily omits position tags.
+        if (const auto heldSlot = heldTrackSlot(db, *reconcile->track)) {
+            const auto heldKey = "/" + std::to_string(heldSlot->position.medium)
+                + "/" + std::to_string(heldSlot->position.track);
+            if (reconcileDiffers || !member(assignments, "release" + heldKey))
+                setMember(assignments, "release" + heldKey, stringValue(heldSlot->release));
+            if (reconcileDiffers || !member(assignments, "track" + heldKey))
+                setMember(assignments, "track" + heldKey, stringValue(*reconcile->track));
         }
     }
     ids.recording = *subject(db, assignments, "recording", "recording", true);

@@ -5018,6 +5018,374 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
             }
         }
 
+        // Adding an independent accepted file-of link to an unrelated recording before settlement
+        // must refuse Published and preserve the independent edit, unsettled journal, and side/original.
+        {
+            const auto relPath = std::string("sub/competing-file-of-a.flac");
+            const auto otherRelPath = std::string("sub/competing-file-of-b.flac");
+            const auto targetPath = subDir.filePath(u"competing-file-of-a.flac"_s);
+            const auto otherPath = subDir.filePath(u"competing-file-of-b.flac"_s);
+            media(subDir, u"competing-file-of-a.flac"_s);
+            retag(targetPath, "Competing FileOf Track A", "1", {});
+            media(subDir, u"competing-file-of-b.flac"_s);
+            retag(otherPath, "Competing FileOf Track B", "2", {});
+            {
+                TagLib::FileRef ref(QFile::encodeName(targetPath).constData(), false);
+                require(!ref.isNull(), "Could not open competing file-of fixture for initial rating");
+                auto props = ref.file()->properties();
+                props.replace("RATING", TagLib::StringList("85"));
+                props.replace("FMPS_RATING", TagLib::StringList("0.85"));
+                require(ref.file()->setProperties(props).isEmpty() && ref.file()->save(),
+                    "Could not write initial rating on competing file-of fixture");
+            }
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.scan(mediaRoot);
+                runtime.stop();
+            }
+            const auto original = readPlainCapture(mediaRoot, relPath);
+            const auto other = readPlainCapture(mediaRoot, otherRelPath);
+            require(original.track.has_value() && other.recording != original.recording,
+                "Expected distinct positioned track and unrelated recording B for competing file-of test");
+            std::int64_t intentId = 0;
+            std::string attemptId;
+            std::string backupPath;
+            {
+                auto writer = open(path, d::DomainOpen::ExistingPair);
+                const auto install = take(take(d::CoreStore::open(corePath)).installation());
+                const auto outcome = take(submit<d::CoreCommandOutcome>(*writer, ratingCommand(corePath, targetPath, id("edit"), 87)));
+                intentId = outcome.ratingTargets.front().id;
+                attemptId = id("edit");
+                take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attemptId,
+                    d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
+                auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot);
+                require(stage.has_value(), "Could not prepare competing file-of mirror");
+                auto pub = scanner::RatingFilePublication::prepare(*stage);
+                require(pub.has_value(), "Could not prepare competing file-of publication");
+                backupPath = pub->originalBackupPath();
+                take(await<d::CoreResult<void>>([&](auto reply) {
+                    take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                }));
+                require(pub->publish() == scanner::RatingFilePublication::State::Published,
+                    "Could not publish competing file-of fixture");
+                write(*writer, id("edit"), {link(id("link"), install.writerOrigin,
+                    original.file, "file-of", other.recording, "accepted")});
+            }
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+                waitRatingIdle(runtime);
+                const auto rows = coreSql(profile, generation,
+                    "SELECT i.disposition, p.settled FROM ops_rating_intent i "
+                    "LEFT JOIN ops_rating_publication p ON p.intent=i.intent WHERE i.intent=?1",
+                    {std::to_string(intentId)});
+                require(rows.size() == 1 && rows[0][0] == std::string("0") && rows[0][1] == std::string("0"),
+                    "Settlement acknowledged Published despite competing live file-of recording link");
+                const auto edges = coreSql(profile, generation,
+                    "SELECT k.to_term, k.state FROM link_key k JOIN identity f ON f.rid=k.from_rid "
+                    "WHERE f.public_id=?1 AND k.relation='file-of' AND k.state=3 ORDER BY k.to_term",
+                    {original.file});
+                std::vector<std::string> expectedTargets{original.recording, other.recording, *original.track};
+                std::ranges::sort(expectedTargets);
+                require(edges.size() == 3
+                    && edges[0][0] == expectedTargets[0]
+                    && edges[1][0] == expectedTargets[1]
+                    && edges[2][0] == expectedTargets[2],
+                    "Settlement altered competing live file-of edges");
+                require(QFileInfo::exists(QFile::decodeName(backupPath.c_str())),
+                    "Refused competing file-of settlement retired side/original");
+                require(!take(take(d::CoreStore::open(corePath)).ratingSelection(targetPath.toStdString())).has_value(),
+                    "Ambiguous file with competing live file-of link remained selectable");
+                runtime.stop();
+            }
+            if (!backupPath.empty()) unlink(backupPath.c_str());
+            for (const auto &side : subDir.entryList({u".muzaiten-rating-edit_*"_s}, QDir::Dirs | QDir::Hidden))
+                QDir(subDir.filePath(side)).removeRecursively();
+            {
+                auto writer = open(path, d::DomainOpen::ExistingPair);
+                take(await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
+                    take(writer->settleRatingPublication(&*writer, intentId, attemptId,
+                        d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), true));
+                }));
+                take(await<d::CoreResult<void>>([&](auto reply) {
+                    take(writer->finishRatingCleanup(&*writer, intentId, attemptId, std::move(reply)));
+                }));
+            }
+        }
+
+        // Pre-existing or newly accepted same-as between tracks playing unrelated recordings must be
+        // refused at selection, edit authorization, and the pre-publication fence before modifying disk bytes.
+        {
+            const auto relA = std::string("sub/aliased-tracks-a.flac");
+            const auto relB = std::string("sub/aliased-tracks-b.flac");
+            const auto pathA = subDir.filePath(u"aliased-tracks-a.flac"_s);
+            const auto pathB = subDir.filePath(u"aliased-tracks-b.flac"_s);
+            media(subDir, u"aliased-tracks-a.flac"_s);
+            retag(pathA, "Aliased Track A", "1", {});
+            media(subDir, u"aliased-tracks-b.flac"_s);
+            retag(pathB, "Aliased Track B", "2", {});
+            {
+                TagLib::FileRef ref(QFile::encodeName(pathA).constData(), false);
+                require(!ref.isNull(), "Could not open aliased-track A fixture for initial rating");
+                auto props = ref.file()->properties();
+                props.replace("RATING", TagLib::StringList("85"));
+                props.replace("FMPS_RATING", TagLib::StringList("0.85"));
+                require(ref.file()->setProperties(props).isEmpty() && ref.file()->save(),
+                    "Could not write initial rating on aliased-track A fixture");
+            }
+            const auto fenceRelA = std::string("sub/aliased-fence-a.flac");
+            const auto fenceRelB = std::string("sub/aliased-fence-b.flac");
+            const auto fencePathA = subDir.filePath(u"aliased-fence-a.flac"_s);
+            const auto fencePathB = subDir.filePath(u"aliased-fence-b.flac"_s);
+            media(subDir, u"aliased-fence-a.flac"_s);
+            retag(fencePathA, "Aliased Fence A", "1", {});
+            media(subDir, u"aliased-fence-b.flac"_s);
+            retag(fencePathB, "Aliased Fence B", "2", {});
+            {
+                TagLib::FileRef ref(QFile::encodeName(fencePathA).constData(), false);
+                require(!ref.isNull(), "Could not open aliased-fence A fixture for initial rating");
+                auto props = ref.file()->properties();
+                props.replace("RATING", TagLib::StringList("85"));
+                props.replace("FMPS_RATING", TagLib::StringList("0.85"));
+                require(ref.file()->setProperties(props).isEmpty() && ref.file()->save(),
+                    "Could not write initial rating on aliased-fence A fixture");
+            }
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.scan(mediaRoot);
+                runtime.stop();
+            }
+            const auto capA = readPlainCapture(mediaRoot, relA);
+            const auto capB = readPlainCapture(mediaRoot, relB);
+            require(capA.track.has_value() && capB.track.has_value()
+                && capA.recording != capB.recording && *capA.track != *capB.track,
+                "Expected distinct positioned tracks and unrelated recordings for track-alias test");
+            const auto staleSelection = take(take(d::CoreStore::open(corePath)).ratingSelection(pathA.toStdString()));
+            require(staleSelection.has_value(), "Expected selectable file before track alias ambiguity");
+            const auto bytesBeforeA = digest(pathA);
+            {
+                auto writer = open(path, d::DomainOpen::ExistingPair);
+                const auto install = take(take(d::CoreStore::open(corePath)).installation());
+                write(*writer, id("edit"), {link(id("link"), install.writerOrigin,
+                    *capA.track, "same-as", *capB.track, "accepted")});
+                require(!take(take(d::CoreStore::open(corePath)).ratingSelection(pathA.toStdString())).has_value(),
+                    "Pre-existing track alias ambiguity remained selectable for rating");
+                const auto rejected = submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{id("edit"),
+                    d::EditLocalRating{*staleSelection, 123, {87u}}, {}});
+                require(!rejected && rejected.error().code == d::CoreErrorCode::StaleRevision,
+                    "Pre-existing track alias ambiguity was not rejected during rating authorization");
+            }
+            require(digest(pathA) == bytesBeforeA,
+                "Rejected pre-existing track alias ambiguity modified FLAC bytes on disk");
+            {
+                TagLib::FileRef ref(QFile::encodeName(pathA).constData(), false);
+                require(!ref.isNull() && ref.file()->properties().value("RATING") == TagLib::StringList("85"),
+                    "Rejected pre-existing track alias ambiguity altered RATING tag");
+            }
+            require(coreSql(profile, generation,
+                "SELECT count(*) FROM ops_rating_intent i JOIN identity f ON f.rid=i.file_rid WHERE f.public_id=?1",
+                {capA.file})[0][0] == std::string("0"),
+                "Rejected pre-existing track alias ambiguity created a rating intent");
+            require(subDir.entryList({u".muzaiten-rating-edit_*"_s}, QDir::Dirs | QDir::Hidden).isEmpty(),
+                "Rejected pre-existing track alias ambiguity left a staging directory");
+
+            // Track alias ambiguity introduced after authorization must fail at the pre-publication fence
+            // without running publication or altering bytes on disk.
+            const auto fenceCapA = readPlainCapture(mediaRoot, fenceRelA);
+            const auto fenceCapB = readPlainCapture(mediaRoot, fenceRelB);
+            require(fenceCapA.track.has_value() && fenceCapB.track.has_value()
+                && fenceCapA.recording != fenceCapB.recording && *fenceCapA.track != *fenceCapB.track,
+                "Expected distinct positioned tracks for pre-publication fence alias test");
+            const auto bytesBeforeFence = digest(fencePathA);
+            std::int64_t fenceIntent = 0;
+            std::string fenceAttempt;
+            {
+                auto writer = open(path, d::DomainOpen::ExistingPair);
+                const auto install = take(take(d::CoreStore::open(corePath)).installation());
+                const auto outcome = take(submit<d::CoreCommandOutcome>(*writer,
+                    ratingCommand(corePath, fencePathA, id("edit"), 87)));
+                fenceIntent = outcome.ratingTargets.front().id;
+                fenceAttempt = id("edit");
+                take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{fenceAttempt,
+                    d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, fenceIntent, {}}, {}}));
+                auto stage = scanner::prepareCoreRatingMirror(corePath, fenceIntent, fenceAttempt, stageRoot);
+                require(stage.has_value(), "Could not prepare track-alias fence fixture");
+                auto pub = scanner::RatingFilePublication::prepare(*stage);
+                require(pub.has_value(), "Could not prepare track-alias fence publication");
+                take(await<d::CoreResult<void>>([&](auto reply) {
+                    take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                }));
+                write(*writer, id("edit"), {link(id("link"), install.writerOrigin,
+                    *fenceCapA.track, "same-as", *fenceCapB.track, "accepted")});
+                bool publishCalled = false;
+                const auto fenced = await<d::CoreResult<void>>([&](auto reply) {
+                    take(writer->fenceRatingPublication(&*writer, stage->claim(), [&] {
+                        publishCalled = true;
+                        (void)pub->publish();
+                    }, std::move(reply)));
+                });
+                require(!fenced && fenced.error().code == d::CoreErrorCode::StaleRevision && !publishCalled,
+                    "Pre-publication fence did not reject track alias ambiguity before writing tags");
+                require(pub->cleanup(scanner::RatingFilePublication::State::Unchanged),
+                    "Could not clean up fenced track-alias publication staging");
+                take(await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
+                    take(writer->settleRatingPublication(&*writer, fenceIntent, fenceAttempt,
+                        d::RatingIntentState::Stale, true, {}, std::move(reply), false));
+                }));
+                take(await<d::CoreResult<void>>([&](auto reply) {
+                    take(writer->finishRatingCleanup(&*writer, fenceIntent, fenceAttempt, std::move(reply)));
+                }));
+            }
+            require(digest(fencePathA) == bytesBeforeFence,
+                "Fenced track alias ambiguity modified FLAC bytes on disk");
+            {
+                TagLib::FileRef ref(QFile::encodeName(fencePathA).constData(), false);
+                require(!ref.isNull() && ref.file()->properties().value("RATING") == TagLib::StringList("85"),
+                    "Fenced track alias ambiguity altered RATING tag");
+            }
+            require(subDir.entryList({u".muzaiten-rating-edit_*"_s}, QDir::Dirs | QDir::Hidden).isEmpty(),
+                "Fenced track alias ambiguity left staging behind");
+        }
+
+        // Reconciling a bounce while DISCNUMBER is absent must recover the original position-to-track
+        // and position-to-release assignments so restoring DISCNUMBER=1 preserves the track, release,
+        // accepted file-of link, and edition-pinned Original playback.
+        {
+            const auto relPath = std::string("sub/rebound-disc-restore.flac");
+            const auto targetPath = subDir.filePath(u"rebound-disc-restore.flac"_s);
+            media(subDir, u"rebound-disc-restore.flac"_s);
+            retag(targetPath, "Rebound Disc Restore Track", "1", {});
+            {
+                TagLib::FileRef ref(QFile::encodeName(targetPath).constData(), false);
+                require(!ref.isNull(), "Could not open rebound-disc-restore fixture for initial rating");
+                auto props = ref.file()->properties();
+                props.replace("RATING", TagLib::StringList("85"));
+                props.replace("FMPS_RATING", TagLib::StringList("0.85"));
+                require(ref.file()->setProperties(props).isEmpty() && ref.file()->save(),
+                    "Could not write initial rating on rebound-disc-restore fixture");
+            }
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.scan(mediaRoot);
+                runtime.stop();
+            }
+            const auto initial = capture(corePath, mediaRoot, relPath);
+            require(initial.capture.track.has_value() && !initial.edition.empty(),
+                "Rebound-disc-restore fixture lacked initial positioned track and edition");
+            const rt::SourceWindow editionWindow{rt::SourceOccurrence{"rebound-disc-restore",
+                initial.capture.recording, rt::OccurrenceSource{initial.placement.handle.file, {},
+                initial.capture.track}, initial.edition}};
+            {
+                TagLib::FileRef ref(QFile::encodeName(targetPath).constData(), false);
+                require(!ref.isNull(), "Could not open rebound-disc-restore fixture to remove DISCNUMBER");
+                auto props = ref.file()->properties();
+                props.erase("DISCNUMBER");
+                require(ref.file()->setProperties(props).isEmpty() && ref.file()->save(),
+                    "Could not remove DISCNUMBER from rebound-disc-restore fixture");
+            }
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.scan(mediaRoot, true);
+                runtime.stop();
+            }
+            const auto afterStrip = capture(corePath, mediaRoot, relPath);
+            require(afterStrip.capture.recording == initial.capture.recording
+                && afterStrip.capture.track == initial.capture.track,
+                "Removing DISCNUMBER before bounce did not retain original recording and track");
+            std::int64_t intentId = 0;
+            {
+                auto writer = open(path, d::DomainOpen::ExistingPair);
+                const auto outcome = take(submit<d::CoreCommandOutcome>(*writer,
+                    ratingCommand(corePath, targetPath, id("edit"), 87)));
+                intentId = outcome.ratingTargets.front().id;
+                const auto attemptId = id("edit");
+                take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attemptId,
+                    d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
+                auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot);
+                require(stage.has_value(), "Could not prepare rebound-disc-restore rating mirror");
+                auto pub = scanner::RatingFilePublication::prepare(*stage);
+                require(pub.has_value(), "Could not prepare rebound-disc-restore publication");
+                take(await<d::CoreResult<void>>([&](auto reply) {
+                    take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                }));
+                require(pub->publish() == scanner::RatingFilePublication::State::Published,
+                    "Could not publish rebound-disc-restore fixture");
+
+                const auto savedPublished = area + u"/saved-rebound-disc.flac"_s;
+                const auto strangerPath = area + u"/stranger-rebound-disc.flac"_s;
+                QProcess ffmpeg;
+                ffmpeg.start(u"ffmpeg"_s, {u"-v"_s, u"error"_s, u"-f"_s, u"lavfi"_s,
+                    u"-i"_s, u"sine=frequency=829:sample_rate=48000"_s,
+                    u"-t"_s, u"0.35"_s, u"-threads"_s, u"1"_s, u"-c:a"_s, u"flac"_s, strangerPath});
+                require(ffmpeg.waitForFinished(10000) && ffmpeg.exitCode() == 0,
+                    "Could not create different-media stranger for rebound-disc-restore test");
+                {
+                    TagLib::FileRef ref(QFile::encodeName(strangerPath).constData(), false);
+                    require(!ref.isNull(), "Could not tag stranger for rebound-disc-restore test");
+                    TagLib::PropertyMap props;
+                    props.insert("TITLE", TagLib::String("Different Piece Stranger"));
+                    require(ref.file()->setProperties(props).isEmpty() && ref.file()->save(),
+                        "Could not save stranger tags for rebound-disc-restore test");
+                }
+                require(QFile::rename(targetPath, savedPublished) && QFile::rename(strangerPath, targetPath),
+                    "Could not swap stranger into rebound-disc-restore path");
+                runScannerCapture(*writer, targetPath, relPath, true);
+                const auto duringBounce = readPlainCapture(mediaRoot, relPath);
+                require(duringBounce.recording != initial.capture.recording && !duringBounce.track.has_value(),
+                    "Different-media bounce did not temporarily detach original capture");
+                require(QFile::rename(targetPath, strangerPath) && QFile::rename(savedPublished, targetPath),
+                    "Could not restore published inode for rebound-disc-restore test");
+                QFile::remove(strangerPath);
+            }
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+                require(QTest::qWaitFor([&] {
+                    const auto rows = coreSql(profile, generation,
+                        "SELECT i.disposition, p.settled FROM ops_rating_intent i "
+                        "LEFT JOIN ops_rating_publication p ON p.intent=i.intent WHERE i.intent=?1",
+                        {std::to_string(intentId)});
+                    return rows.size() == 1 && rows[0][0] == std::string("12") && rows[0][1] == std::string("1");
+                }, 10000), "Bounce recovery without DISCNUMBER did not settle Published (12, 1)");
+                waitRatingIdle(runtime);
+                require(subDir.entryList({u".muzaiten-rating-edit_*"_s}, QDir::Dirs | QDir::Hidden).isEmpty(),
+                    "Bounce recovery without DISCNUMBER did not retire side directory");
+                const auto afterRecovery = capture(corePath, mediaRoot, relPath);
+                require(afterRecovery.capture.recording == initial.capture.recording
+                    && afterRecovery.capture.track == initial.capture.track
+                    && afterRecovery.edition == initial.edition,
+                    "Bounce recovery without DISCNUMBER did not restore original recording, track, and edition");
+                expect(lookup(runtime.caller, editionWindow, {}, {}).decisions, 0, rt::SourceReason::Original,
+                    initial.placement.handle.file);
+
+                // Restoring DISCNUMBER=1 and rescanning must reuse the exact original track and release.
+                {
+                    TagLib::FileRef ref(QFile::encodeName(targetPath).constData(), false);
+                    require(!ref.isNull(), "Could not open rebound-disc-restore fixture to restore DISCNUMBER=1");
+                    auto props = ref.file()->properties();
+                    props.replace("DISCNUMBER", TagLib::StringList("1"));
+                    require(ref.file()->setProperties(props).isEmpty() && ref.file()->save(),
+                        "Could not restore DISCNUMBER=1 on rebound-disc-restore fixture");
+                }
+                runtime.scan(mediaRoot, true);
+                const auto afterRestore = capture(corePath, mediaRoot, relPath);
+                require(afterRestore.capture.recording == initial.capture.recording
+                    && afterRestore.capture.track == initial.capture.track
+                    && afterRestore.edition == initial.edition,
+                    "Restoring DISCNUMBER=1 after bounce recovery minted a different track or release");
+                const auto trackLinks = coreSql(profile, generation,
+                    "SELECT k.to_term, k.state FROM link_key k JOIN identity f ON f.rid=k.from_rid "
+                    "WHERE f.public_id=?1 AND k.relation='file-of' AND k.to_term LIKE 'track_%' ORDER BY k.to_term",
+                    {initial.placement.handle.file});
+                require(trackLinks.size() == 1 && trackLinks[0][0] == *initial.capture.track
+                    && trackLinks[0][1] == std::string("3"),
+                    "Restoring DISCNUMBER=1 after bounce recovery retracted or duplicated the track file-of link");
+                expect(lookup(runtime.caller, editionWindow, {}, {}).decisions, 0, rt::SourceReason::Original,
+                    initial.placement.handle.file);
+                runtime.stop();
+            }
+        }
+
         // Proofless scanner capture after scan-root inode replacement must clear stale root_inode and whole digest.
         {
             const auto prooflessRoot = area + u"/proofless-root"_s;

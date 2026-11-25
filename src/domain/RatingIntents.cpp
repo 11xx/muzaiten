@@ -193,15 +193,21 @@ std::optional<std::string> restoredRecording(const Database &db, CoreView &view,
             continue;
         }
         if (prefix(target) == "track") {
-            Query plays(db, R"(SELECT k.to_term,k.state FROM identity i JOIN link_key k ON k.from_rid=i.rid
-                WHERE i.public_id=?1 AND k.relation='plays-recording' AND k.state IN (3,4)
-                ORDER BY k.to_term)", target);
+            const auto trackGroup = readCanonical(db, AliasRelation::SameAs, target, GraphTrust{}, view.budget);
             std::vector<std::string> candidates;
-            while (plays.next()) {
-                view.budget.step();
-                if (plays.integer(1) == static_cast<RowId>(LinkState::Conflicted)) return {};
-                candidates.emplace_back(plays.text(0));
+            for (const auto &trackMember : trackGroup.members) {
+                Query plays(db, R"(SELECT k.to_term,k.state FROM identity i JOIN link_key k ON k.from_rid=i.rid
+                    WHERE i.public_id=?1 AND k.relation='plays-recording' AND k.state IN (3,4)
+                    ORDER BY k.to_term)", trackMember);
+                while (plays.next()) {
+                    view.budget.step();
+                    if (plays.integer(1) == static_cast<RowId>(LinkState::Conflicted)) return {};
+                    candidates.emplace_back(plays.text(0));
+                }
             }
+            std::ranges::sort(candidates);
+            const auto tail = std::ranges::unique(candidates);
+            candidates.erase(tail.begin(), tail.end());
             bool matched = false;
             for (const auto &recording : candidates) {
                 if (!currentProof && !delivered(recording)) continue;
@@ -251,14 +257,20 @@ State bindingState(const Database &db, CoreView &view, RowId file, const Recordi
         if (!binding.release || (edition && *edition != *binding.release))
             return State::BindingConflict;
         edition = *binding.release;
-        Query plays(db, R"(SELECT k.to_term,k.state FROM identity i JOIN link_key k ON k.from_rid=i.rid
-            WHERE i.public_id=?1 AND k.relation='plays-recording' AND k.state IN (3,4))", binding.target);
-        while (plays.next()) {
-            view.budget.step();
-            if (plays.integer(1) == static_cast<RowId>(LinkState::Conflicted)
-                || !std::ranges::binary_search(recordings.members, plays.text(0)))
-                return State::BindingConflict;
+        const auto trackGroup = readCanonical(db, AliasRelation::SameAs, binding.target, GraphTrust{}, view.budget);
+        bool hasAcceptedPlay = false;
+        for (const auto &trackMember : trackGroup.members) {
+            Query plays(db, R"(SELECT k.to_term,k.state FROM identity i JOIN link_key k ON k.from_rid=i.rid
+                WHERE i.public_id=?1 AND k.relation='plays-recording' AND k.state IN (3,4))", trackMember);
+            while (plays.next()) {
+                view.budget.step();
+                if (plays.integer(1) == static_cast<RowId>(LinkState::Conflicted)
+                    || !std::ranges::binary_search(recordings.members, plays.text(0)))
+                    return State::BindingConflict;
+                hasAcceptedPlay = true;
+            }
         }
+        if (!hasAcceptedPlay) return State::BindingConflict;
     }
     return State::Pending;
 }
