@@ -1776,7 +1776,77 @@ os._exit(0)
         self.assertEqual(rollback_file.read_bytes(), valid_rollback)
         self.assertEqual(ledger.stat().st_mode & 0o777, 0o644)
 
+        # 4b. Mode 0400 (read-only) and mode 0700 on a DELETE-mode ledger, non-0600 sidecar
+        # modes, and a read-only (0500) bridge-runtime/state directory must refuse rolled-back
+        # resume cleanly before publishing selected.cbor.
+        ledger.write_bytes(valid_ledger)
+        ledger.chmod(0o600)
+        with closing(sqlite3.connect(ledger)) as db:
+            db.execute("PRAGMA journal_mode=DELETE").fetchall()
+        delete_mode_ledger = ledger.read_bytes()
+        for bad_mode in (0o400, 0o700):
+            ledger.chmod(bad_mode)
+            try:
+                ro_refusal = self.cutover("resume", 2)
+                self.assertIn("0600", ro_refusal["issues"][0]["error"])
+                self.assertFalse(pointer.exists())
+                self.assertEqual(rollback_file.read_bytes(), valid_rollback)
+                self.assertEqual(ledger.stat().st_mode & 0o777, bad_mode)
+            finally:
+                ledger.chmod(0o600)
+
+        for sidecar_name in ("scrobble-delivery.sqlite-wal", "scrobble-delivery.sqlite-shm",
+                             "scrobble-delivery.sqlite-journal"):
+            sidecar = state / sidecar_name
+            sidecar.write_bytes(b"")
+            sidecar.chmod(0o400)
+            try:
+                sc_refusal = self.cutover("resume", 2)
+                self.assertIn("0600", sc_refusal["issues"][0]["error"])
+                self.assertFalse(pointer.exists())
+                self.assertEqual(rollback_file.read_bytes(), valid_rollback)
+            finally:
+                sidecar.unlink()
+
+        state.chmod(0o500)
+        try:
+            dir_refusal = self.cutover("resume", 2)
+            self.assertIn("0700", dir_refusal["issues"][0]["error"])
+            self.assertFalse(pointer.exists())
+            self.assertEqual(rollback_file.read_bytes(), valid_rollback)
+        finally:
+            state.chmod(0o700)
+
+        # 4c. Replacing scrobble_delivery with a VIEW and dropping scrobble_pending (or
+        # dropping scrobble_pending alone) must refuse rolled-back resume cleanly so desktop
+        # startup never fails with "views may not be indexed".
+        ledger.write_bytes(delete_mode_ledger)
+        ledger.chmod(0o600)
+        with closing(sqlite3.connect(ledger)) as db, db:
+            db.execute("DROP INDEX scrobble_pending")
+        no_index_bytes = ledger.read_bytes()
+        no_index_refusal = self.cutover("resume", 2)
+        self.assertIn("schema is invalid", no_index_refusal["issues"][0]["error"])
+        self.assertFalse(pointer.exists())
+        self.assertEqual(rollback_file.read_bytes(), valid_rollback)
+        self.assertEqual(ledger.read_bytes(), no_index_bytes)
+
+        with closing(sqlite3.connect(ledger)) as db, db:
+            db.execute("DROP TABLE scrobble_delivery")
+            db.execute(
+                "CREATE VIEW scrobble_delivery AS "
+                "SELECT '' AS generation_id, '' AS listen_id, '' AS destination_id, "
+                "0 AS listened_at, X'' AS track, 0 AS ready, 0 AS sent WHERE 0"
+            )
+        view_bytes = ledger.read_bytes()
+        view_refusal = self.cutover("resume", 2)
+        self.assertIn("schema is invalid", view_refusal["issues"][0]["error"])
+        self.assertFalse(pointer.exists())
+        self.assertEqual(rollback_file.read_bytes(), valid_rollback)
+        self.assertEqual(ledger.read_bytes(), view_bytes)
+
         # 5. Restoring the genuine 0600 delivery ledger allows resume to publish selected.cbor.
+        ledger.write_bytes(valid_ledger)
         ledger.chmod(0o600)
         resumed = self.cutover("resume")
         self.assertEqual(resumed["selected"], generation)
@@ -1785,8 +1855,9 @@ os._exit(0)
         self.assertFalse(rollback_file.exists())
         active_pointer = pointer.read_bytes()
 
-        # 6. While active, missing or foreign-source delivery ledgers must refuse BOTH active
-        # confirm replay and active resume replay without mutating selection or creating files.
+        # 6. While active, missing, foreign-source, read-only (0400), or view-replaced
+        # delivery ledgers must refuse BOTH active confirm replay and active resume replay
+        # without mutating selection or creating files.
         ledger.rename(aside_ledger)
         try:
             self.assertIn("delivery ledger is missing", self.cutover("confirm", 2)["issues"][0]["error"])
@@ -1797,6 +1868,22 @@ os._exit(0)
         finally:
             if not ledger.exists() and aside_ledger.exists():
                 aside_ledger.rename(ledger)
+
+        ledger.write_bytes(delete_mode_ledger)
+        ledger.chmod(0o400)
+        try:
+            self.assertIn("0600", self.cutover("confirm", 2)["issues"][0]["error"])
+            self.assertIn("0600", self.cutover("resume", 2)["issues"][0]["error"])
+            self.assertEqual(pointer.read_bytes(), active_pointer)
+        finally:
+            ledger.chmod(0o600)
+
+        ledger.write_bytes(view_bytes)
+        ledger.chmod(0o600)
+        self.assertIn("schema is invalid", self.cutover("confirm", 2)["issues"][0]["error"])
+        self.assertIn("schema is invalid", self.cutover("resume", 2)["issues"][0]["error"])
+        self.assertEqual(pointer.read_bytes(), active_pointer)
+        self.assertEqual(ledger.read_bytes(), view_bytes)
 
         foreign_active_bytes = write_tampered_ledger(foreign_source)
         self.assertIn("does not own this delivery ledger", self.cutover("confirm", 2)["issues"][0]["error"])

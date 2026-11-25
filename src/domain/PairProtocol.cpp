@@ -882,9 +882,9 @@ std::size_t PairProtocol::enrichLegacyPlaylistMatches(const HistoryPath &path,
 }
 
 void PairProtocol::restoreFresh(const HistoryPath &path, const PortableStage &stage, const OwnCheckpoint &choice,
-    const PortableStop &stop)
+    const PortableStop &stop, std::shared_ptr<GenerationLease> *heldLease)
 {
-    restoreUsed(path, stage, choice, stop, {});
+    restoreUsed(path, stage, choice, stop, {}, heldLease);
 }
 
 void PairProtocol::restoreUsed(const HistoryPath &path, const PortableStage &stage, const OwnCheckpoint &choice,

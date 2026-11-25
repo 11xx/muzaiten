@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstdlib>
 #include <dirent.h>
 #include <fcntl.h>
 #include <memory>
@@ -21,6 +22,7 @@
 #include <span>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <vector>
 
 namespace muzaiten::domain {
 namespace {
@@ -177,8 +179,25 @@ CoreResult<SelectedGenerationRecord> readGenerationPointer(const AppPaths::Profi
 }
 
 struct SqliteConnection {
+    fs::path scratchDir;
     sqlite3 *db = nullptr;
-    ~SqliteConnection() { if (db) sqlite3_close_v2(db); }
+
+    void reset()
+    {
+        if (db) {
+            sqlite3_close_v2(db);
+            db = nullptr;
+        }
+        if (!scratchDir.empty()) {
+            const auto base = scratchDir / "store.sqlite";
+            for (const auto *suffix : {"", "-journal", "-wal", "-shm"})
+                (void)::unlink((base.native() + suffix).c_str());
+            (void)::rmdir(scratchDir.c_str());
+            scratchDir.clear();
+        }
+    }
+
+    ~SqliteConnection() { reset(); }
     SqliteConnection(const SqliteConnection &) = delete;
     SqliteConnection &operator=(const SqliteConnection &) = delete;
     SqliteConnection() = default;
@@ -191,6 +210,184 @@ struct SqliteStatement {
     SqliteStatement &operator=(const SqliteStatement &) = delete;
     SqliteStatement() = default;
 };
+
+bool statUnchanged(const struct stat &before, const struct stat &after)
+{
+    return before.st_dev == after.st_dev && before.st_ino == after.st_ino
+        && before.st_size == after.st_size && before.st_mode == after.st_mode
+        && before.st_mtim.tv_sec == after.st_mtim.tv_sec
+        && before.st_mtim.tv_nsec == after.st_mtim.tv_nsec;
+}
+
+bool copyStoreFileToScratch(const fs::path &source, const struct stat &expectedStat, const fs::path &destination)
+{
+    const int src = ::open(source.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (src < 0) return false;
+    struct FdGuard {
+        int fd;
+        ~FdGuard() { if (fd >= 0) ::close(fd); }
+    } srcGuard{src};
+
+    struct stat openedStat{};
+    if (::fstat(src, &openedStat) != 0 || !statUnchanged(expectedStat, openedStat))
+        return false;
+
+    const int dst = ::open(destination.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (dst < 0) return false;
+    FdGuard dstGuard{dst};
+
+    std::array<char, 65536> buffer{};
+    std::uint64_t copied = 0;
+    const auto expectedBytes = static_cast<std::uint64_t>(expectedStat.st_size);
+    while (copied < expectedBytes) {
+        const auto chunk = static_cast<std::size_t>(std::min<std::uint64_t>(buffer.size(), expectedBytes - copied));
+        const auto count = ::pread(src, buffer.data(), chunk, static_cast<off_t>(copied));
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return false;
+        for (ssize_t written = 0; written < count;) {
+            const auto out = ::write(dst, buffer.data() + written, static_cast<std::size_t>(count - written));
+            if (out < 0 && errno == EINTR) continue;
+            if (out <= 0) return false;
+            written += out;
+        }
+        copied += static_cast<std::uint64_t>(count);
+    }
+    char extra = 0;
+    return ::pread(src, &extra, 1, static_cast<off_t>(copied)) == 0;
+}
+
+bool hasSqliteMagicHeader(const fs::path &file, const struct stat &expectedStat)
+{
+    if (expectedStat.st_size < 100) return false;
+    const int fd = ::open(file.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return false;
+    struct FdGuard {
+        int fd;
+        ~FdGuard() { if (fd >= 0) ::close(fd); }
+    } guard{fd};
+    struct stat openedStat{};
+    if (::fstat(fd, &openedStat) != 0 || !statUnchanged(expectedStat, openedStat))
+        return false;
+    std::array<char, 16> magic{};
+    std::size_t offset = 0;
+    while (offset < magic.size()) {
+        const auto count = ::pread(fd, magic.data() + offset, magic.size() - offset, static_cast<off_t>(offset));
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return false;
+        offset += static_cast<std::size_t>(count);
+    }
+    constexpr std::string_view expected("SQLite format 3\0", 16);
+    return std::ranges::equal(expected, magic);
+}
+
+bool openRecoveredScratchSqlite(const fs::path &file, const struct stat &mainInfo,
+    const std::optional<struct stat> &journalInfo, const std::optional<struct stat> &walInfo,
+    std::uint32_t expectedAppId, SqliteConnection &out)
+{
+    out.reset();
+    constexpr std::uint64_t maxCopyBytes = 1ULL << 30;
+    const std::uint64_t totalBytes = static_cast<std::uint64_t>(mainInfo.st_size)
+        + (journalInfo ? static_cast<std::uint64_t>(journalInfo->st_size) : 0)
+        + (walInfo ? static_cast<std::uint64_t>(walInfo->st_size) : 0);
+    if (totalBytes > maxCopyBytes || !hasSqliteMagicHeader(file, mainInfo))
+        return false;
+
+    fs::path tempBase;
+    try {
+        tempBase = fs::temp_directory_path();
+    } catch (const fs::filesystem_error &) {
+        tempBase = "/tmp";
+    }
+    std::string dirTemplate = (tempBase / "muzaiten-id-XXXXXX").native();
+    std::vector<char> mutableTemplate(dirTemplate.begin(), dirTemplate.end());
+    mutableTemplate.push_back('\0');
+    if (!::mkdtemp(mutableTemplate.data()))
+        return false;
+    out.scratchDir = fs::path(mutableTemplate.data());
+
+    const auto scratchDb = out.scratchDir / "store.sqlite";
+    const auto journalFile = fs::path(file.native() + "-journal");
+    const auto walFile = fs::path(file.native() + "-wal");
+    if (!copyStoreFileToScratch(file, mainInfo, scratchDb)) {
+        out.reset();
+        return false;
+    }
+    if (journalInfo && !copyStoreFileToScratch(journalFile, *journalInfo, fs::path(scratchDb.native() + "-journal"))) {
+        out.reset();
+        return false;
+    }
+    if (walInfo && !copyStoreFileToScratch(walFile, *walInfo, fs::path(scratchDb.native() + "-wal"))) {
+        out.reset();
+        return false;
+    }
+
+    try {
+        const auto afterMain = StorePaths::privateFile(file);
+        const auto afterJournal = StorePaths::privateFile(journalFile);
+        const auto afterWal = StorePaths::privateFile(walFile);
+        if (!afterMain || !statUnchanged(mainInfo, *afterMain)
+            || journalInfo.has_value() != afterJournal.has_value()
+            || (journalInfo && !statUnchanged(*journalInfo, *afterJournal))
+            || walInfo.has_value() != afterWal.has_value()
+            || (walInfo && !statUnchanged(*walInfo, *afterWal))) {
+            out.reset();
+            return false;
+        }
+    } catch (const StorePaths::Refusal &) {
+        out.reset();
+        return false;
+    }
+
+    int flags = SQLITE_OPEN_READWRITE;
+#ifdef SQLITE_OPEN_NOFOLLOW
+    flags |= SQLITE_OPEN_NOFOLLOW;
+#endif
+    if (sqlite3_open_v2(scratchDb.c_str(), &out.db, flags, nullptr) != SQLITE_OK || !out.db) {
+        out.reset();
+        return false;
+    }
+    if (sqlite3_busy_timeout(out.db, 1500) != SQLITE_OK
+        || sqlite3_db_config(out.db, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, nullptr) != SQLITE_OK
+        || sqlite3_db_config(out.db, SQLITE_DBCONFIG_DQS_DML, 0, nullptr) != SQLITE_OK) {
+        out.reset();
+        return false;
+    }
+    // Reading application_id on the read-write scratch copy rolls back any hot
+    // rollback journal or recovers an uncheckpointed WAL without touching the real store.
+    {
+        SqliteStatement appCheck;
+        if (sqlite3_prepare_v3(out.db, "PRAGMA application_id", -1, SQLITE_PREPARE_NO_VTAB, &appCheck.stmt, nullptr) != SQLITE_OK
+            || sqlite3_step(appCheck.stmt) != SQLITE_ROW) {
+            out.reset();
+            return false;
+        }
+        const auto appRow = sqlite3_column_int64(appCheck.stmt, 0);
+        if (appRow < 0 || static_cast<std::uint64_t>(appRow) != expectedAppId) {
+            out.reset();
+            return false;
+        }
+    }
+    {
+        SqliteStatement integrity;
+        if (sqlite3_prepare_v3(out.db, "PRAGMA quick_check", -1, SQLITE_PREPARE_NO_VTAB, &integrity.stmt, nullptr) != SQLITE_OK
+            || sqlite3_step(integrity.stmt) != SQLITE_ROW) {
+            out.reset();
+            return false;
+        }
+        const auto *okText = reinterpret_cast<const char *>(sqlite3_column_text(integrity.stmt, 0));
+        const int okLen = sqlite3_column_bytes(integrity.stmt, 0);
+        if (sqlite3_column_type(integrity.stmt, 0) != SQLITE_TEXT || !okText || okLen != 2
+            || std::string_view(okText, 2) != "ok" || sqlite3_step(integrity.stmt) != SQLITE_DONE) {
+            out.reset();
+            return false;
+        }
+    }
+    if (sqlite3_exec(out.db, "PRAGMA query_only=ON;", nullptr, nullptr, nullptr) != SQLITE_OK) {
+        out.reset();
+        return false;
+    }
+    return true;
+}
 
 bool checkSqliteApplicationId(const fs::path &file, std::uint32_t expectedAppId)
 {
@@ -226,32 +423,46 @@ bool checkSqliteApplicationId(const fs::path &file, std::uint32_t expectedAppId)
 
 bool openReadOnlySqlite(const fs::path &file, std::uint32_t expectedAppId, SqliteConnection &out)
 {
+    out.reset();
+    std::optional<struct stat> mainInfo;
+    std::optional<struct stat> journalInfo;
+    std::optional<struct stat> walInfo;
     try {
-        if (StorePaths::privateFile(file.native() + "-journal").has_value())
-            return false;
+        mainInfo = StorePaths::privateFile(file);
+        journalInfo = StorePaths::privateFile(file.native() + "-journal");
+        walInfo = StorePaths::privateFile(file.native() + "-wal");
+        (void)StorePaths::privateFile(file.native() + "-shm");
     } catch (const StorePaths::Refusal &) {
         return false;
     }
-    if (!checkSqliteApplicationId(file, expectedAppId))
+    if (!mainInfo)
         return false;
-    const auto encoded = QUrl::toPercentEncoding(displayPath(file), "/");
-    const std::string uri = "file:" + encoded.toStdString() + "?readonly_shm=1";
-    int flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_URI;
+    if (journalInfo.has_value())
+        return openRecoveredScratchSqlite(file, *mainInfo, journalInfo, walInfo, expectedAppId, out);
+
+    if (checkSqliteApplicationId(file, expectedAppId)) {
+        const auto encoded = QUrl::toPercentEncoding(displayPath(file), "/");
+        const std::string uri = "file:" + encoded.toStdString() + "?readonly_shm=1";
+        int flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_URI;
 #ifdef SQLITE_OPEN_NOFOLLOW
-    flags |= SQLITE_OPEN_NOFOLLOW;
+        flags |= SQLITE_OPEN_NOFOLLOW;
 #endif
-    if (sqlite3_open_v2(uri.c_str(), &out.db, flags, nullptr) != SQLITE_OK || !out.db)
-        return false;
-    if (sqlite3_busy_timeout(out.db, 1500) != SQLITE_OK)
-        return false;
-    if (sqlite3_exec(out.db, "PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;", nullptr, nullptr, nullptr) != SQLITE_OK)
-        return false;
-    SqliteStatement appCheck;
-    if (sqlite3_prepare_v2(out.db, "PRAGMA application_id", -1, &appCheck.stmt, nullptr) != SQLITE_OK
-        || sqlite3_step(appCheck.stmt) != SQLITE_ROW)
-        return false;
-    const auto appRow = sqlite3_column_int64(appCheck.stmt, 0);
-    return appRow >= 0 && static_cast<std::uint64_t>(appRow) == expectedAppId;
+        if (sqlite3_open_v2(uri.c_str(), &out.db, flags, nullptr) == SQLITE_OK && out.db
+            && sqlite3_busy_timeout(out.db, 1500) == SQLITE_OK
+            && sqlite3_exec(out.db, "PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;", nullptr, nullptr, nullptr) == SQLITE_OK) {
+            SqliteStatement appCheck;
+            if (sqlite3_prepare_v2(out.db, "PRAGMA application_id", -1, &appCheck.stmt, nullptr) == SQLITE_OK
+                && sqlite3_step(appCheck.stmt) == SQLITE_ROW) {
+                const auto appRow = sqlite3_column_int64(appCheck.stmt, 0);
+                if (appRow >= 0 && static_cast<std::uint64_t>(appRow) == expectedAppId)
+                    return true;
+            }
+        }
+        out.reset();
+    }
+    if (walInfo && walInfo->st_size > 0)
+        return openRecoveredScratchSqlite(file, *mainInfo, std::nullopt, walInfo, expectedAppId, out);
+    return false;
 }
 
 bool columnTextEquals(sqlite3_stmt *stmt, int col, std::string_view expected)
@@ -423,7 +634,30 @@ CoreResult<CorePath> CorePath::checkedStaging(const AppPaths::Profile &profile, 
         checkPrivateDirectories(root, directory);
         const auto file = directory / "core.sqlite";
         StorePaths::checkDatabase(displayPath(file), data, true);
-        return CorePath(profile, generation, file, true);
+        return CorePath(profile, generation, file, StageKind::UsedGeneration);
+    } catch (const StorePaths::Refusal &error) {
+        return std::unexpected(CoreError{CoreErrorCode::UnsafePath, error.what()});
+    }
+}
+
+CoreResult<CorePath> CorePath::checkedFreshStaging(const AppPaths::Profile &profile, const GenerationId &generation)
+{
+    const auto valid = GenerationId::parse(generation.text());
+    if (!valid)
+        return std::unexpected(valid.error());
+    if (profile.root.isEmpty())
+        return std::unexpected(CoreError{CoreErrorCode::UnsafePath, "Fresh restore staging requires an isolated profile"});
+    try {
+        const auto [root, data] = checkedProfileData(profile);
+        const std::string expectedRoot = ".muzaiten-restore-" + valid->text();
+        if (root.filename().string() != expectedRoot)
+            return std::unexpected(CoreError{CoreErrorCode::UnsafePath, "Invalid fresh restore staging directory name"});
+        const auto directory = data / "generations" / valid->text();
+        checkedDirectory(displayPath(directory), data);
+        checkPrivateDirectories(root, directory);
+        const auto file = directory / "core.sqlite";
+        StorePaths::checkDatabase(displayPath(file), data, true);
+        return CorePath(profile, generation, file, StageKind::FreshProfile);
     } catch (const StorePaths::Refusal &error) {
         return std::unexpected(CoreError{CoreErrorCode::UnsafePath, error.what()});
     }
@@ -431,8 +665,15 @@ CoreResult<CorePath> CorePath::checkedStaging(const AppPaths::Profile &profile, 
 
 CoreResult<void> CorePath::recheck() const
 {
-    if (staging) {
+    if (stageKind == StageKind::UsedGeneration) {
         const auto verified = checkedStaging(profile, generation, file.parent_path().filename().string());
+        if (!verified) return std::unexpected(verified.error());
+        if (verified->file != file)
+            return std::unexpected(CoreError{CoreErrorCode::UnsafePath, "Staging Core path changed"});
+        return {};
+    }
+    if (stageKind == StageKind::FreshProfile) {
+        const auto verified = checkedFreshStaging(profile, generation);
         if (!verified) return std::unexpected(verified.error());
         if (verified->file != file)
             return std::unexpected(CoreError{CoreErrorCode::UnsafePath, "Staging Core path changed"});
@@ -965,11 +1206,190 @@ CoreResult<void> HistoryPath::validateNonLegacySelection(
     return {};
 }
 
+namespace {
+bool validFreshOwnerLeaf(std::string_view name)
+{
+    return !name.empty() && name != "." && name != ".." && !name.contains('/');
+}
+
+CoreResult<void> checkNotUnpublishedFreshRestoreStage(const AppPaths::Profile &profile)
+{
+    if (profile.root.isEmpty())
+        return {};
+    fs::path root;
+    try {
+        root = checkedProfileData(profile).first;
+    } catch (const StorePaths::Refusal &error) {
+        return std::unexpected(CoreError{CoreErrorCode::UnsafePath, error.what()});
+    }
+    const auto parent = root.parent_path();
+    const auto leaf = root.filename().string();
+    if (parent.empty() || parent == root || leaf.empty())
+        return {};
+    const bool stageNamed = leaf.starts_with(".muzaiten-restore-");
+
+    struct stat rootInfo{};
+    const bool rootExists = ::lstat(root.c_str(), &rootInfo) == 0;
+    if (!rootExists && errno != ENOENT)
+        return std::unexpected(CoreError{CoreErrorCode::UnsafePath, "Cannot inspect profile root directory"});
+
+    const auto ownerPath = parent / ".muzaiten-restore.owner";
+    const int fd = ::open(ownerPath.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
+        if (errno == ENOENT) return {};
+        if (stageNamed) {
+            return std::unexpected(CoreError{errno == ELOOP ? CoreErrorCode::UnsafePath : CoreErrorCode::Storage,
+                "Cannot open fresh restore staging ownership file"});
+        }
+        return {};
+    }
+    struct Guard {
+        int descriptor;
+        ~Guard() { ::close(descriptor); }
+    } guard{fd};
+
+    struct stat info{};
+    if (::fstat(fd, &info) != 0 || info.st_uid != geteuid()) {
+        if (stageNamed)
+            return std::unexpected(CoreError{CoreErrorCode::UnsafePath, "Invalid fresh restore staging ownership file"});
+        return {};
+    }
+    if (!S_ISREG(info.st_mode) || info.st_nlink != 1 || (info.st_mode & 077)
+        || info.st_size <= 0 || info.st_size > 4096) {
+        if (stageNamed)
+            return std::unexpected(CoreError{CoreErrorCode::UnsafePath, "Invalid fresh restore staging ownership file"});
+        return {};
+    }
+
+    musicdata::Bytes raw(static_cast<std::size_t>(info.st_size));
+    for (std::size_t offset = 0; offset < raw.size();) {
+        const auto count = ::read(fd, raw.data() + offset, raw.size() - offset);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) {
+            if (stageNamed)
+                return std::unexpected(CoreError{CoreErrorCode::Storage, "Cannot read fresh restore staging ownership file"});
+            return {};
+        }
+        offset += static_cast<std::size_t>(count);
+    }
+
+    try {
+        using namespace musicdata;
+        const auto saved = decodeRecord(raw, 32768);
+        const auto *entries = std::get_if<Value::Map>(&saved.data);
+        if (!entries) {
+            if (stageNamed)
+                return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired, "Invalid fresh restore staging ownership file"});
+            return {};
+        }
+        const auto findMember = [&](std::string_view key) -> const Value * {
+            for (const auto &[k, v] : *entries) {
+                if (const auto *entryName = std::get_if<std::string>(&k.data); entryName && *entryName == key)
+                    return &v;
+            }
+            return nullptr;
+        };
+        const auto requiredText = [&](std::string_view key) -> const std::string * {
+            const auto *val = findMember(key);
+            return val ? std::get_if<std::string>(&val->data) : nullptr;
+        };
+        const auto requiredUnsigned = [&](std::string_view key) -> const std::uint64_t * {
+            const auto *val = findMember(key);
+            return val ? std::get_if<std::uint64_t>(&val->data) : nullptr;
+        };
+
+        const auto *version = requiredUnsigned("version");
+        const auto *kind = requiredText("kind");
+        const auto *stage = requiredText("stage");
+        const auto *target = requiredText("target");
+        const auto *generation = requiredText("generation");
+        const auto *operation = requiredText("operation");
+        const auto *dev = requiredUnsigned("dev");
+        const auto *ino = requiredUnsigned("ino");
+        if (!version || *version != 1 || !kind || *kind != "fresh-profile"
+            || !stage || !target || !generation || !operation || !dev || !ino
+            || !validFreshOwnerLeaf(*stage) || !stage->starts_with(".muzaiten-restore-")
+            || !validFreshOwnerLeaf(*target) || !GenerationId::parse(*generation)
+            || operation->empty() || operation->size() > 128
+            || operation->find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_") != std::string::npos
+            || (*dev == 0) != (*ino == 0)) {
+            if (stageNamed)
+                return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired, "Invalid fresh restore staging ownership file"});
+            return {};
+        }
+
+        const bool hasCut = findMember("core_frontier") || findMember("history_frontier")
+            || findMember("core_stamp_serial") || findMember("core_stamp_token")
+            || findMember("history_stamp_serial") || findMember("history_stamp_token");
+        const std::uint64_t *coreFrontier = nullptr;
+        const std::uint64_t *historyFrontier = nullptr;
+        const std::uint64_t *coreStampSerial = nullptr;
+        const std::string *coreStampToken = nullptr;
+        const std::uint64_t *historyStampSerial = nullptr;
+        const std::string *historyStampToken = nullptr;
+        if (hasCut) {
+            coreFrontier = requiredUnsigned("core_frontier");
+            historyFrontier = requiredUnsigned("history_frontier");
+            coreStampSerial = requiredUnsigned("core_stamp_serial");
+            coreStampToken = requiredText("core_stamp_token");
+            historyStampSerial = requiredUnsigned("history_stamp_serial");
+            historyStampToken = requiredText("history_stamp_token");
+            if (!coreFrontier || !historyFrontier || !coreStampSerial || !coreStampToken
+                || !historyStampSerial || !historyStampToken || *dev == 0 || *ino == 0
+                || (*coreStampSerial == 0) != coreStampToken->empty()
+                || (*historyStampSerial == 0) != historyStampToken->empty()) {
+                if (stageNamed)
+                    return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired, "Invalid fresh restore staging ownership file"});
+                return {};
+            }
+        }
+
+        Value::Map expected;
+        expected.emplace_back(Value{std::string("version")}, Value{std::uint64_t(1)});
+        expected.emplace_back(Value{std::string("kind")}, Value{std::string("fresh-profile")});
+        expected.emplace_back(Value{std::string("stage")}, Value{*stage});
+        expected.emplace_back(Value{std::string("dev")}, Value{*dev});
+        expected.emplace_back(Value{std::string("ino")}, Value{*ino});
+        expected.emplace_back(Value{std::string("target")}, Value{*target});
+        expected.emplace_back(Value{std::string("generation")}, Value{*generation});
+        expected.emplace_back(Value{std::string("operation")}, Value{*operation});
+        if (hasCut) {
+            expected.emplace_back(Value{std::string("core_frontier")}, Value{*coreFrontier});
+            expected.emplace_back(Value{std::string("history_frontier")}, Value{*historyFrontier});
+            expected.emplace_back(Value{std::string("core_stamp_serial")}, Value{*coreStampSerial});
+            expected.emplace_back(Value{std::string("core_stamp_token")}, Value{*coreStampToken});
+            expected.emplace_back(Value{std::string("history_stamp_serial")}, Value{*historyStampSerial});
+            expected.emplace_back(Value{std::string("history_stamp_token")}, Value{*historyStampToken});
+        }
+        if (!std::ranges::equal(encodeRecord(Value{std::move(expected)}), raw)) {
+            if (stageNamed)
+                return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired, "Invalid fresh restore staging ownership file"});
+            return {};
+        }
+
+        if (*stage == leaf)
+            return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+                "Profile is an unpublished fresh restore stage"});
+        if (rootExists && *dev != 0 && static_cast<std::uint64_t>(rootInfo.st_dev) == *dev
+            && static_cast<std::uint64_t>(rootInfo.st_ino) == *ino && leaf != *target)
+            return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+                "Profile is an unpublished fresh restore stage"});
+        return {};
+    } catch (const musicdata::CodecError &) {
+        if (stageNamed)
+            return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired, "Invalid fresh restore staging ownership file"});
+        return {};
+    }
+}
+}
+
 CoreResult<void> HistoryPath::checkNotUnpublishedRestoreStage(
     const AppPaths::Profile &profile, const GenerationId &generation)
 {
     const auto validGen = GenerationId::parse(generation.text());
     if (!validGen) return std::unexpected(validGen.error());
+    if (const auto freshCheck = checkNotUnpublishedFreshRestoreStage(profile); !freshCheck)
+        return freshCheck;
     const auto ownerPath = generationPointerFile(profile, ".muzaiten-restore.owner",
         QStringLiteral("Restore staging ownership file uses an alias"));
     if (!ownerPath) return std::unexpected(ownerPath.error());
@@ -1151,11 +1571,36 @@ CoreResult<HistoryPath> HistoryPath::forStagingDirectory(const AppPaths::Profile
     }
 }
 
+CoreResult<HistoryPath> HistoryPath::forFreshStaging(const AppPaths::Profile &profile,
+    const GenerationId &generation)
+{
+    auto core = CorePath::checkedFreshStaging(profile, generation);
+    if (!core) return std::unexpected(core.error());
+    const auto file = core->file.parent_path() / "history.sqlite";
+    try {
+        StorePaths::checkDatabase(displayPath(file), StorePaths::absolute(profile.data), true);
+        for (const auto &database : {core->file, file}) {
+            for (const auto *suffix : {"", "-wal", "-shm", "-journal", ".lock"})
+                StorePaths::privateFile(database.native() + suffix);
+        }
+        return HistoryPath(std::move(*core), file);
+    } catch (const StorePaths::Refusal &error) {
+        return std::unexpected(CoreError{CoreErrorCode::UnsafePath, error.what()});
+    }
+}
+
 CoreResult<void> HistoryPath::recheck() const
 {
-    if (core.isStaging()) {
+    if (core.stageKind == CorePath::StageKind::UsedGeneration) {
         const auto verified = forStagingDirectory(core.profile, core.generation,
             core.file.parent_path().filename().string());
+        if (!verified) return std::unexpected(verified.error());
+        if (verified->file != file)
+            return std::unexpected(CoreError{CoreErrorCode::UnsafePath, "Staging History path changed"});
+        return {};
+    }
+    if (core.stageKind == CorePath::StageKind::FreshProfile) {
+        const auto verified = forFreshStaging(core.profile, core.generation);
         if (!verified) return std::unexpected(verified.error());
         if (verified->file != file)
             return std::unexpected(CoreError{CoreErrorCode::UnsafePath, "Staging History path changed"});

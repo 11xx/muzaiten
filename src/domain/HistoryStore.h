@@ -45,6 +45,10 @@ public:
     // directory (.muzaiten-stage-<generation>) outside the GenerationId namespace.
     static CoreResult<HistoryPath> forStagingDirectory(const AppPaths::Profile &profile,
         const GenerationId &generation, std::string_view stageDirectory);
+    // Internal helper for fresh-profile restore staging inside a dot-prefixed
+    // profile directory (.muzaiten-restore-<generation>) before publication.
+    static CoreResult<HistoryPath> forFreshStaging(const AppPaths::Profile &profile,
+        const GenerationId &generation);
     static CoreResult<std::filesystem::path> selectedFile(const AppPaths::Profile &profile);
     static CoreResult<SelectedGenerationRecord> readSelectedGeneration(const AppPaths::Profile &profile);
     static CoreResult<SelectedGenerationRecord> readLegacyRollback(const AppPaths::Profile &profile);

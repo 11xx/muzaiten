@@ -96,16 +96,19 @@ private:
     friend class detail::LocalSnapshot;
     friend class HistoryPath;
     friend class HistoryStore;
-    CorePath(AppPaths::Profile selected, GenerationId identifier, std::filesystem::path path, bool staged = false)
-        : profile(std::move(selected)), generation(std::move(identifier)), file(std::move(path)), staging(staged) {}
+    enum class StageKind { None, UsedGeneration, FreshProfile };
+    CorePath(AppPaths::Profile selected, GenerationId identifier, std::filesystem::path path,
+        StageKind stage = StageKind::None)
+        : profile(std::move(selected)), generation(std::move(identifier)), file(std::move(path)), stageKind(stage) {}
     static CoreResult<CorePath> checkedStaging(const AppPaths::Profile &profile, const GenerationId &generation,
         std::string_view stageDirectory);
+    static CoreResult<CorePath> checkedFreshStaging(const AppPaths::Profile &profile, const GenerationId &generation);
     CoreResult<void> recheck() const;
-    bool isStaging() const { return staging; }
+    bool isStaging() const { return stageKind != StageKind::None; }
     AppPaths::Profile profile;
     GenerationId generation;
     std::filesystem::path file;
-    bool staging = false;
+    StageKind stageKind = StageKind::None;
 };
 
 struct CatalogueRecord {

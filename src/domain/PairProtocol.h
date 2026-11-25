@@ -49,7 +49,7 @@ struct PairProtocol {
     static PortableImportOutcome importPortable(CoreStore &core, const HistoryCall &history,
         const PortableStage &stage, const PortableStop &stop, const OwnCheckpoint *restore = nullptr);
     static void restoreFresh(const HistoryPath &path, const PortableStage &stage, const OwnCheckpoint &choice,
-        const PortableStop &stop);
+        const PortableStop &stop, std::shared_ptr<GenerationLease> *heldLease = nullptr);
     static void verifyWritable(const HistoryPath &path, const PortableStop &stop);
     static std::size_t enrichLegacyPlaylistMatches(const HistoryPath &path,
         const std::shared_ptr<GenerationLease> &owner,

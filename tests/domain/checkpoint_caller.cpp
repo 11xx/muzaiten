@@ -588,6 +588,51 @@ int activatePhase(int argc, char **argv)
     return 0;
 }
 
+int freshRestorePhase(int argc, char **argv)
+{
+    require(argc == 12 || argc == 13,
+        "Expected mode, phase, source, lineage, point, destination, operation and optional listener");
+    const std::string_view mode(argv[2]);
+    require(mode == "pause" || mode == "interrupt", "Unknown fresh restore phase mode");
+    const std::string_view phaseName(argv[3]);
+    FreshRestorePhase targetPhase{};
+    if (phaseName == "before-publish") targetPhase = FreshRestorePhase::BeforePublish;
+    else throw std::runtime_error("Unknown fresh restore phase");
+
+    const auto digest = QByteArray::fromHex(argv[9]);
+    RestoreCheckpoint request;
+    request.source = argv[4];
+    request.lineage = {argv[5], argv[6], argv[7]};
+    request.point.generation = argv[8];
+    require(digest.size() == std::ssize(request.point.digest), "Expected a checkpoint digest");
+    std::ranges::copy(digest, request.point.digest.begin());
+    request.destination = argv[10];
+    request.operation = argv[11];
+    if (argc == 13) request.listener = argv[12];
+
+    const auto result = restoreCheckpoint(request, {}, {}, [&](FreshRestorePhase at) {
+        if (at != targetPhase) return;
+        if (mode == "interrupt") ::kill(::getpid(), SIGKILL);
+        std::cout << "paused" << std::endl;
+        require(std::cin.get() == '\n', "Fresh restore pause was interrupted");
+    });
+    if (!result) {
+        std::cerr << result.error().detail << '\n';
+        return result.error().code == CoreErrorCode::Busy ? 4 : 1;
+    }
+    const QJsonObject out{
+        {"operation", QString::fromStdString(result->operation)},
+        {"installed", QJsonObject{
+            {"installation", QString::fromStdString(result->installed.installation)},
+            {"core_origin", QString::fromStdString(result->installed.coreOrigin)},
+            {"history_origin", QString::fromStdString(result->installed.historyOrigin)},
+        }},
+        {"replayed", result->replayed},
+    };
+    std::cout << QJsonDocument(out).toJson(QJsonDocument::Compact).constData() << '\n';
+    return 0;
+}
+
 int run(int argc, char **argv)
 {
     if (argc == 4 && std::string_view(argv[1]) == "strip-listener") {
@@ -596,6 +641,9 @@ int run(int argc, char **argv)
     }
     if (argc >= 14 && std::string_view(argv[1]) == "activate-phase") {
         return activatePhase(argc, argv);
+    }
+    if (argc >= 12 && std::string_view(argv[1]) == "fresh-restore-phase") {
+        return freshRestorePhase(argc, argv);
     }
     require(argc >= 4, "Expected isolated root, generation and command");
     if (std::string_view(argv[3]) == "restore-control") {

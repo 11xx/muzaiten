@@ -2761,19 +2761,28 @@ def non_legacy_selection_and_portable_listener(root):
     assert outside_target.read_bytes() == b"outside-data"
     pa_owner_tmp.unlink()
 
-    # (c) Valid 0o600 .muzaiten-restore.owner.tmp alongside non-private (0o644) .selected.cbor.tmp.
+    # (c) Valid 0o600 .muzaiten-restore.owner.tmp alongside non-private (0o644) or
+    # mode-0700/0400 .selected.cbor.tmp and .muzaiten-restore.owner.tmp must refuse.
     pa_owner_tmp.write_bytes(saved_g3_owner)
     pa_owner_tmp.chmod(0o600)
-    pa_temp_sel.chmod(0o644)
-    before_bad_sel_tmp = snapshot_tree(pa_gens)
-    run(*pa_g3_cmd, env=pa_env, status=1, contains="Unexpected file in interrupted restore staging directory")
-    assert snapshot_tree(pa_gens) == before_bad_sel_tmp
-    assert pa_owner.read_bytes() == saved_g3_owner
-    assert pa_owner_tmp.read_bytes() == saved_g3_owner
-    assert (pa_temp_sel.stat().st_mode & 0o777) == 0o644
+    for bad_mode in (0o644, 0o700, 0o400):
+        pa_temp_sel.chmod(bad_mode)
+        before_bad_sel_tmp = snapshot_tree(pa_gens)
+        run(*pa_g3_cmd, env=pa_env, status=1, contains="Unexpected file in interrupted restore staging directory")
+        assert snapshot_tree(pa_gens) == before_bad_sel_tmp
+        assert pa_owner.read_bytes() == saved_g3_owner
+        assert pa_owner_tmp.read_bytes() == saved_g3_owner
+        assert (pa_temp_sel.stat().st_mode & 0o777) == bad_mode
+    pa_temp_sel.chmod(0o600)
+    for bad_mode in (0o700, 0o400):
+        pa_owner_tmp.chmod(bad_mode)
+        before_bad_owner_mode = snapshot_tree(pa_gens)
+        run(*pa_g3_cmd, env=pa_env, status=1, contains="Unexpected file in interrupted restore staging directory")
+        assert snapshot_tree(pa_gens) == before_bad_owner_mode
+        assert (pa_owner_tmp.stat().st_mode & 0o777) == bad_mode
+    pa_owner_tmp.chmod(0o600)
 
     # (d) Restoring strict 0o600 permissions on recovery temp files allows replay to clean them cleanly.
-    pa_temp_sel.chmod(0o600)
     pa_g3_replayed = json.loads(run(*pa_g3_cmd, env=pa_env))
     assert pa_g3_replayed["replayed"] is True
     assert pa_g3_replayed["operation"] == "op-pa-g3"
@@ -2783,8 +2792,9 @@ def non_legacy_selection_and_portable_listener(root):
     check_storage(pa_prof, "selected", status=0)
 
     # 27. Fresh-profile restore stage reclaim must reject unexpected temp selectors
-    # (including .selected.cbor.tmp), unexpected activation files, and any non-private
-    # (0600-violating) staged file BEFORE unlinking any staged entry or clearing ownership.
+    # (including .selected.cbor.tmp), unexpected activation files, wildcard-named backup
+    # files (e.g. core.sqlite.accepted.operator-backup, -mj*), and any non-0600
+    # (including 0644, 0700, 0400) staged file BEFORE unlinking any staged entry or clearing ownership.
     fs_parent = root / "nl-fresh-stage-reclaim"
     fs_parent.mkdir(mode=0o700)
     fs_target = fs_parent / "target"
@@ -2796,7 +2806,8 @@ def non_legacy_selection_and_portable_listener(root):
     fs_target.rename(fs_stage)
     fs_stage_stat = os.lstat(fs_stage)
     fs_owner = fs_parent / ".muzaiten-restore.owner"
-    fs_owner_bytes = encode_cbor_value({
+    fs_cf, fs_hf, fs_cs, fs_ct, fs_hs, fs_ht = read_staged_cut(fs_stage / "data/generations" / fs_gen)
+    fs_owner_without_cut = encode_cbor_value({
         "version": 1,
         "kind": "fresh-profile",
         "stage": fs_stage.name,
@@ -2806,6 +2817,32 @@ def non_legacy_selection_and_portable_listener(root):
         "generation": fs_gen,
         "operation": "op-fresh-stage-reclaim",
     })
+    fs_owner_bytes = encode_cbor_value({
+        "version": 1,
+        "kind": "fresh-profile",
+        "stage": fs_stage.name,
+        "dev": fs_stage_stat.st_dev,
+        "ino": fs_stage_stat.st_ino,
+        "target": fs_target.name,
+        "generation": fs_gen,
+        "operation": "op-fresh-stage-reclaim",
+        "core_frontier": fs_cf,
+        "history_frontier": fs_hf,
+        "core_stamp_serial": fs_cs,
+        "core_stamp_token": fs_ct,
+        "history_stamp_serial": fs_hs,
+        "history_stamp_token": fs_ht,
+    })
+
+    # (a0) An interrupted fresh stage holding checkpoint-restore.cbor/selected.cbor without
+    # a durable stagedCut in .muzaiten-restore.owner must refuse reclaim.
+    fs_owner.write_bytes(fs_owner_without_cut)
+    fs_owner.chmod(0o600)
+    before_no_cut = snapshot_tree(fs_parent)
+    run(*fs_cmd, env=no_store_env, status=1, contains="durable staged cut")
+    assert not fs_target.exists()
+    assert snapshot_tree(fs_parent) == before_no_cut
+
     fs_owner.write_bytes(fs_owner_bytes)
     fs_owner.chmod(0o600)
 
@@ -2831,27 +2868,45 @@ def non_legacy_selection_and_portable_listener(root):
     assert snapshot_tree(fs_parent) == before_fs_0600
     fs_tmp_sel.unlink()
 
-    # (c) Non-private (0644) legitimate files nested anywhere inside the stage must refuse
-    # before any recursive unlinking occurs.
+    # (c) Any non-0600 mode (0644, 0700, 0400) on legitimate files nested anywhere inside
+    # the stage (or on .muzaiten-restore.owner.tmp) must refuse before any unlinking occurs.
     for nested_file in (
         fs_gens / "selected.cbor",
         fs_stage / "checkpoint-restore.cbor",
         fs_gens / fs_gen / "core.sqlite",
     ):
         orig_mode = nested_file.stat().st_mode & 0o777
-        nested_file.chmod(0o644)
+        for bad_mode in (0o644, 0o700, 0o400):
+            nested_file.chmod(bad_mode)
+            try:
+                before_nested = snapshot_tree(fs_parent)
+                run(*fs_cmd, env=no_store_env, status=1, contains="Unexpected file in interrupted restore staging directory")
+                assert not fs_target.exists()
+                assert snapshot_tree(fs_parent) == before_nested
+                assert (nested_file.stat().st_mode & 0o777) == bad_mode
+            finally:
+                nested_file.chmod(orig_mode)
+
+    fs_owner_tmp = fs_parent / ".muzaiten-restore.owner.tmp"
+    for bad_mode in (0o644, 0o700, 0o400):
+        fs_owner_tmp.write_bytes(b"stray-owner-temp")
+        fs_owner_tmp.chmod(bad_mode)
         try:
-            before_nested = snapshot_tree(fs_parent)
+            before_owner_tmp = snapshot_tree(fs_parent)
             run(*fs_cmd, env=no_store_env, status=1, contains="Unexpected file in interrupted restore staging directory")
             assert not fs_target.exists()
-            assert snapshot_tree(fs_parent) == before_nested
+            assert snapshot_tree(fs_parent) == before_owner_tmp
         finally:
-            nested_file.chmod(orig_mode)
+            fs_owner_tmp.unlink()
 
-    # (d) Unexpected activation receipt or stray profile file inside the fresh stage must refuse
-    # before any unlinking occurs.
+    # (d) Unexpected activation receipt, stray profile file, and wildcard-named backup or
+    # master-journal files (e.g. core.sqlite.accepted.operator-backup, history.sqlite-mj123456,
+    # core.sqlite.lock) inside the fresh stage must refuse before any unlinking occurs.
     for stray_file in (
         fs_gens / fs_gen / "activation-receipt.cbor",
+        fs_gens / fs_gen / "core.sqlite.accepted.operator-backup",
+        fs_gens / fs_gen / "history.sqlite-mj123456",
+        fs_gens / fs_gen / "core.sqlite.lock",
         fs_stage / "state/stray-file",
     ):
         stray_file.write_bytes(b"unexpected-fresh-stage-entry")
@@ -2861,6 +2916,7 @@ def non_legacy_selection_and_portable_listener(root):
             run(*fs_cmd, env=no_store_env, status=1)
             assert not fs_target.exists()
             assert snapshot_tree(fs_parent) == before_stray
+            assert stray_file.read_bytes() == b"unexpected-fresh-stage-entry"
         finally:
             stray_file.unlink()
 
@@ -2871,6 +2927,38 @@ def non_legacy_selection_and_portable_listener(root):
     assert fs_recovered["installed"]["installation"] != fs_gen
     assert fs_target.is_dir() and not fs_stage.exists() and not fs_owner.exists()
     check_storage(fs_target, "selected", status=0)
+
+    # 27b. Used-stage reclaim must ALSO refuse and preserve the interrupted stage when
+    # unrecognized wildcard-named files (core.sqlite.accepted.operator-backup, -mj*) exist inside it.
+    us_prof = root / "nl-used-stage-wildcard-guard"
+    g0_us = restore_pair(app_b, sum_b, us_prof, "op-us-root")["installed"]["installation"]
+    us_env = selected_env(us_prof, "selected")
+    us_gens = us_prof / "data/generations"
+    run(caller, "activate-phase", "interrupt", "before-staged-cut-record",
+        folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        us_prof, g0_us, "op-us-interrupted", "link",
+        env=us_env, status=-signal.SIGKILL)
+    us_owner_map = decode_cbor_map((us_gens / ".muzaiten-restore.owner").read_bytes())
+    us_stage_dir = us_gens / f".muzaiten-stage-{us_owner_map['stage']}"
+    assert us_stage_dir.is_dir()
+    for stray_name in ("core.sqlite.accepted.operator-backup", "history.sqlite-mj987654"):
+        stray = us_stage_dir / stray_name
+        stray.write_bytes(b"operator-backup-keep")
+        stray.chmod(0o600)
+        try:
+            before_us = snapshot_tree(us_gens)
+            run(ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+                us_prof, g0_us, "op-us-retry", "--own-library", "--link-listeners", env=us_env, status=1)
+            assert snapshot_tree(us_gens) == before_us
+            assert stray.read_bytes() == b"operator-backup-keep"
+        finally:
+            stray.unlink()
+    us_recovered = json.loads(run(
+        ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        us_prof, g0_us, "op-us-retry", "--own-library", "--link-listeners", env=us_env,
+    ))
+    assert not us_recovered["replayed"] and not us_stage_dir.exists()
+    check_storage(us_prof, "selected", status=0)
 
     # 28. Receipt decoders must validate canonical source installation (localgen_...),
     # source/installed origins (origin_...), and recovery-point generation (generation_...)
@@ -3002,6 +3090,161 @@ def non_legacy_selection_and_portable_listener(root):
     ci_act1_receipt_path.chmod(0o600)
     check_storage(ci_prof, "selected", status=0)
     assert json.loads(run(*ci_act2_cmd, env=ci_env)) == dict(ci_act2, replayed=True)
+
+    # 29. Interrupted native fresh checkpoint restore killed at final publication must fence
+    # writers from opening the unpublished stage AND refuse to reclaim any stage containing
+    # acknowledged post-restore writes, while still reclaiming untouched interrupted stages.
+    fw_parent = root / "nl-fresh-write-fence"
+    fw_parent.mkdir(mode=0o700)
+    fw_target = fw_parent / "target"
+    run(caller, "fresh-restore-phase", "interrupt", "before-publish",
+        folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        fw_target, "op-fw-restore",
+        env=no_store_env, status=-signal.SIGKILL)
+    assert not fw_target.exists()
+    fw_owner = fw_parent / ".muzaiten-restore.owner"
+    assert fw_owner.is_file()
+    fw_owner_map = decode_cbor_map(fw_owner.read_bytes())
+    assert fw_owner_map["kind"] == "fresh-profile" and "core_frontier" in fw_owner_map
+    fw_stage = fw_parent / fw_owner_map["stage"]
+    fw_gen = fw_owner_map["generation"]
+    assert fw_stage.is_dir()
+
+    # Layer 1(a): writers and storage checks pointing directly at the unpublished fresh stage
+    # must be refused via both MUZAITEN_STORE_GENERATION=selected and explicit localgen ID,
+    # as well as direct DomainCoordinator and checkpoint preview/activate calls.
+    before_fw_fence = snapshot_tree(fw_parent)
+    for selector in ("selected", fw_gen):
+        fw_stage_env = selected_env(fw_stage, selector)
+        check_storage(fw_stage, selector, status=2)
+        run(ctl, "genre-alias", "set", "recovered", "value",
+            env=fw_stage_env, status=1, contains="unpublished fresh restore stage")
+    run(caller, fw_stage, fw_gen, "append", env=selected_env(fw_stage, fw_gen),
+        status=1, contains="unpublished fresh restore stage")
+    run(ctl, "checkpoint", "preview", folder_b, *lineage(sum_b), tip_b["generation"], tip_b["sha256"],
+        fw_stage, env=selected_env(fw_stage, "selected"), status=1, contains="unpublished fresh restore stage")
+    run(ctl, "checkpoint", "activate", folder_b, *lineage(sum_b), tip_b["generation"], tip_b["sha256"],
+        fw_stage, fw_gen, "op-fw-act-blocked", "--own-library", "--link-listeners",
+        env=selected_env(fw_stage, "selected"), status=1, contains="unpublished fresh restore stage")
+    assert snapshot_tree(fw_parent) == before_fw_fence
+
+    # Layer 1(b): even if an external or older writer committed a post-restore write inside
+    # the interrupted stage, retrying the original restore MUST refuse to reclaim it and
+    # preserve both the stage and the committed write untouched.
+    saved_fw_owner = fw_owner.read_bytes()
+    fw_owner.unlink()
+    try:
+        run(ctl, "genre-alias", "set", "recovered", "value", env=selected_env(fw_stage, "selected"))
+        assert {"alias": "recovered", "canonical": "value"} in alias_list(fw_stage, "selected")
+    finally:
+        fw_owner.write_bytes(saved_fw_owner)
+        fw_owner.chmod(0o600)
+    before_fw_retry = snapshot_tree(fw_parent)
+    run(ctl, "checkpoint", "restore", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        fw_target, "op-fw-restore", "--own-library", env=no_store_env, status=1, contains="post-restore writes")
+    assert not fw_target.exists()
+    assert snapshot_tree(fw_parent) == before_fw_retry
+
+    # Positive control: an untouched fresh stage killed right before final publication
+    # reclaims cleanly on retry and publishes a healthy replacement profile.
+    fw_clean_parent = root / "nl-fresh-clean-retry"
+    fw_clean_parent.mkdir(mode=0o700)
+    fw_clean_target = fw_clean_parent / "target"
+    run(caller, "fresh-restore-phase", "interrupt", "before-publish",
+        folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        fw_clean_target, "op-fw-clean",
+        env=no_store_env, status=-signal.SIGKILL)
+    assert not fw_clean_target.exists() and (fw_clean_parent / ".muzaiten-restore.owner").is_file()
+    fw_clean_res = json.loads(run(
+        ctl, "checkpoint", "restore", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        fw_clean_target, "op-fw-clean", "--own-library", env=no_store_env,
+    ))
+    assert not fw_clean_res["replayed"]
+    assert fw_clean_target.is_dir() and not (fw_clean_parent / ".muzaiten-restore.owner").exists()
+    check_storage(fw_clean_target, "selected", status=0)
+
+    # 30. A recoverable hot SQLite rollback journal on Core or History must NOT cause
+    # MUZAITEN_STORE_GENERATION=selected to claim receipt mismatch; selected writers must
+    # validate the recovered identity on a private scratch copy and recover the hot journal,
+    # while genuine receipt mismatches with a hot journal remain refused untouched.
+    hj_prof = root / "nl-hot-journal-selected"
+    hj_res = restore_pair(app_b, sum_b, hj_prof, "op-hj-root")
+    hj_gen = hj_res["installed"]["installation"]
+    hj_env = selected_env(hj_prof, "selected")
+    run(ctl, "genre-alias", "set", "before-hot", "clean-before", env=hj_env)
+    hj_core = hj_prof / "data/generations" / hj_gen / "core.sqlite"
+    hj_history = hj_prof / "data/generations" / hj_gen / "history.sqlite"
+
+    spill_hot_journal = """
+import os, sqlite3, sys
+db_path, table_name = sys.argv[1], sys.argv[2]
+conn = sqlite3.connect(db_path)
+conn.execute("PRAGMA journal_mode=DELETE")
+conn.execute("PRAGMA cache_size=1")
+conn.execute("PRAGMA synchronous=FULL")
+conn.execute("BEGIN IMMEDIATE")
+if table_name == "core_meta":
+    conn.execute("UPDATE core_meta SET writer_origin='origin_tampered_uncommitted' WHERE singleton=1")
+else:
+    conn.execute("UPDATE history_meta SET writer_origin='origin_tampered_uncommitted' WHERE singleton=1")
+conn.execute("CREATE TEMP TABLE _t(x BLOB)")
+# Also create and fill a real table page spill inside main so dirty pages flush to disk.
+conn.execute("CREATE TABLE _hot_spill(id INTEGER PRIMARY KEY, pad BLOB)")
+blob = b"Z" * 3500
+for i in range(64):
+    conn.execute("INSERT INTO _hot_spill VALUES(?, ?)", (i, blob))
+os._exit(0)
+"""
+    # (a) Hot rollback journal on Core with spilled uncommitted core_meta mutation:
+    # selected writer must recover cleanly instead of failing with receipt mismatch.
+    run(sys.executable, "-c", spill_hot_journal, hj_core, "core_meta")
+    hj_core_journal = hj_core.with_name("core.sqlite-journal")
+    assert hj_core_journal.is_file() and hj_core_journal.stat().st_size > 0
+    # Negative control first: tampering the receipt while the hot journal is present must
+    # still refuse WITHOUT touching core.sqlite or core.sqlite-journal.
+    hj_receipt_path = hj_prof / "checkpoint-restore.cbor"
+    orig_hj_receipt = hj_receipt_path.read_bytes()
+    hj_receipt_map = decode_cbor_map(orig_hj_receipt)
+    hj_receipt_path.write_bytes(encode_cbor_value(dict(
+        hj_receipt_map,
+        installed=[hj_receipt_map["installed"][0], make_uuidv7_typeid("origin", 99123), hj_receipt_map["installed"][2]],
+    )))
+    hj_receipt_path.chmod(0o600)
+    core_before_tampered = hj_core.read_bytes()
+    journal_before_tampered = hj_core_journal.read_bytes()
+    run(ctl, "genre-alias", "set", "blocked-hot-mismatch", "should-fail", env=hj_env, status=1)
+    assert hj_core.read_bytes() == core_before_tampered
+    assert hj_core_journal.read_bytes() == journal_before_tampered
+
+    # Restoring the authentic receipt lets selected writer recover the hot Core journal cleanly.
+    hj_receipt_path.write_bytes(orig_hj_receipt)
+    hj_receipt_path.chmod(0o600)
+    run(ctl, "genre-alias", "set", "after-hot-core", "recovered-core", env=hj_env)
+    hj_aliases = alias_list(hj_prof, "selected")
+    assert {"alias": "before-hot", "canonical": "clean-before"} in hj_aliases
+    assert {"alias": "after-hot-core", "canonical": "recovered-core"} in hj_aliases
+    check_storage(hj_prof, "selected", status=0)
+
+    # (b) Hot rollback journal on History with spilled uncommitted history_meta mutation:
+    run(sys.executable, "-c", spill_hot_journal, hj_history, "history_meta")
+    hj_hist_journal = hj_history.with_name("history.sqlite-journal")
+    assert hj_hist_journal.is_file() and hj_hist_journal.stat().st_size > 0
+    run(ctl, "genre-alias", "set", "after-hot-hist", "recovered-hist", env=hj_env)
+    assert {"alias": "after-hot-hist", "canonical": "recovered-hist"} in alias_list(hj_prof, "selected")
+    check_storage(hj_prof, "selected", status=0)
+
+    # (c) Hot rollback journal on an activation successor (g0 -> g1):
+    hj_act = json.loads(run(
+        ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        hj_prof, hj_gen, "op-hj-act1", "--own-library", "--link-listeners", env=hj_env,
+    ))
+    hj_g1 = hj_act["installed"]["installation"]
+    hj_g1_core = hj_prof / "data/generations" / hj_g1 / "core.sqlite"
+    run(sys.executable, "-c", spill_hot_journal, hj_g1_core, "core_meta")
+    assert hj_g1_core.with_name("core.sqlite-journal").is_file()
+    run(ctl, "genre-alias", "set", "after-hot-act", "recovered-act", env=hj_env)
+    assert {"alias": "after-hot-act", "canonical": "recovered-act"} in alias_list(hj_prof, "selected")
+    check_storage(hj_prof, "selected", status=0)
 
 
 with TemporaryDirectory(prefix="checkpoint-") as temporary:

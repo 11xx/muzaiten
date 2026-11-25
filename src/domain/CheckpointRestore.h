@@ -142,8 +142,14 @@ enum class ActivationPhase {
 };
 using ActivationProgress = std::function<void(ActivationPhase)>;
 
+enum class FreshRestorePhase {
+    BeforePublish,
+};
+using FreshRestoreProgress = std::function<void(FreshRestorePhase)>;
+
 CoreResult<CheckpointRestoreOutcome> restoreCheckpoint(const RestoreCheckpoint &command,
-    CheckpointLimits limits = {}, const std::function<bool()> &cancelled = {});
+    CheckpointLimits limits = {}, const std::function<bool()> &cancelled = {},
+    FreshRestoreProgress progress = {});
 
 CoreResult<CheckpointRestorePreview> previewCheckpointRestore(const PreviewCheckpointRestore &command,
     CheckpointLimits limits = {}, const std::function<bool()> &cancelled = {});
