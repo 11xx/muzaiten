@@ -33,9 +33,17 @@ enum class PendingAckWriteResult {
     Failed,
 };
 
+struct ScrobbleQueueEpoch {
+    qint64 deliveryEpoch = 0;
+    qint64 legacyEpoch = 0;
+
+    bool operator==(const ScrobbleQueueEpoch &) const = default;
+    bool isValid() const { return deliveryEpoch >= 0 && legacyEpoch >= 0; }
+};
+
 struct ScrobblePendingAck {
     QString routeDigest;
-    qint64 queueEpoch = 0;
+    ScrobbleQueueEpoch queueEpoch;
     QStringList acceptedIds;
     QStringList skippedIds;
     int settledAcceptedCount = 0;
@@ -239,7 +247,13 @@ public:
     // Oldest-first undelivered listens for one destination (uploads must be in
     // order). Delivery is per destination throughout: one destination's backlog,
     // failures, or removal never touch another's.
+    struct UnsentBatch {
+        QList<Listen> rows;
+        qint64 legacyEpoch = 0;
+    };
+
     QList<Listen> unsent(const QString &destinationId, int limit) const;
+    std::expected<UnsentBatch, QString> readUnsentBatch(const QString &destinationId, int limit) const;
     void setBridgedDeliveriesPath(const QString &file);
     bool bindBridgedDeliveries(const QString &file, const QString &destinationId = {},
                                QSet<QString> *isolatedDestinations = nullptr);
@@ -248,7 +262,7 @@ public:
     int totalCount() const;
     DeliverySettlement settleDelivered(const QString &destinationId, const QList<qint64> &ids,
                                        int *settledCount = nullptr,
-                                       std::optional<qint64> expectedQueueEpoch = std::nullopt);
+                                       std::optional<ScrobbleQueueEpoch> expectedQueueEpoch = std::nullopt);
     bool markSent(const QString &destinationId, const QList<qint64> &ids);
     std::expected<qint64, QString> queueEpoch(const QString &destinationId) const;
     std::expected<std::optional<ScrobblePendingAck>, QString> loadPendingAck(const QString &destinationId) const;
@@ -327,7 +341,7 @@ private:
                                  QSet<QString> *isolatedDestinations = nullptr);
     DeliverySettlement settleDeliveredImpl(const QString &destinationId, const QList<qint64> &ids,
                                            bool requireAllPresent, int *settledCount,
-                                           std::optional<qint64> expectedQueueEpoch = std::nullopt);
+                                           std::optional<ScrobbleQueueEpoch> expectedQueueEpoch = std::nullopt);
     bool clearPendingBridgedOps(const QStringList &opIds, bool recordError);
     bool deleteLegacyDeliveriesByIds(const QString &destinationId, const QList<qint64> &ids, int *deletedCount);
     QString bridgedPendingOpFilter(const QString &deliveryAlias, bool clearOnlyNonBridged = false,

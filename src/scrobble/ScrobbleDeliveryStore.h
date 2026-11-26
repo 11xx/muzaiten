@@ -53,10 +53,16 @@ public:
     bool stageSessionListen(const SessionListen &row);
     std::expected<std::optional<SessionListen>, QString> nextSessionListen() const;
     bool retireSessionListen(const QString &listen);
+    struct UnsentBatch {
+        QList<Listen> rows;
+        qint64 deliveryEpoch = 0;
+    };
+
     QList<Listen> unsent(const QString &destination, int limit) const;
+    std::expected<UnsentBatch, QString> readUnsentBatch(const QString &destination, int limit) const;
     DeliverySettlement settleDelivered(const QString &destination, const QStringList &ids,
                                        int *settledCount = nullptr,
-                                       std::optional<qint64> expectedQueueEpoch = std::nullopt);
+                                       std::optional<qint64> expectedDeliveryEpoch = std::nullopt);
     bool markSent(const QString &destination, const QStringList &ids);
     std::expected<qint64, QString> queueEpoch(const QString &destination) const;
     std::expected<std::optional<ScrobblePendingAck>, QString> loadPendingAck(const QString &destination) const;
@@ -99,11 +105,17 @@ public:
     bool ensureOpen();
     bool isOpen() const;
     bool isDestinationIsolated(const QString &destination) const;
+    struct UnsentBatch {
+        QList<ScrobbleDeliveryStore::Listen> rows;
+        ScrobbleQueueEpoch epoch;
+    };
+
     QList<ScrobbleDeliveryStore::Listen> unsent(const QString &destination, int limit) const;
-    std::expected<qint64, QString> queueEpoch(const QString &destination) const;
+    std::expected<UnsentBatch, QString> readUnsentBatch(const QString &destination, int limit) const;
+    std::expected<ScrobbleQueueEpoch, QString> queueEpoch(const QString &destination) const;
     DeliverySettlement settleDelivered(const QString &destination, const QStringList &ids,
                                        int *settledCount = nullptr, QStringList *remainingIds = nullptr,
-                                       std::optional<qint64> expectedQueueEpoch = std::nullopt);
+                                       std::optional<ScrobbleQueueEpoch> expectedQueueEpoch = std::nullopt);
     bool markSent(const QString &destination, const QStringList &ids);
     int pendingCount(const QString &destination) const;
     std::expected<std::optional<ScrobblePendingAck>, QString> loadPendingAck(const QString &destination) const;

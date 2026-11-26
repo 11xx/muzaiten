@@ -111,7 +111,7 @@ private:
         QPointer<QNetworkReply> reply;
         ScrobblePermit permit;
         RouteKey route;
-        qint64 queueEpoch = 0;
+        ScrobbleQueueEpoch queueEpoch;
         QStringList submittedIds;
         std::optional<CompletedScrobbleOutcome> completed;
         bool ackPersisted = false;
@@ -131,7 +131,7 @@ private:
                             const ScrobbleDeliveryPath &delivery, bool updatePermit, bool preserveSameRouteInFlight,
                             bool credentialPending);
     void settleCompletedScrobble();
-    PendingAckWriteResult persistPendingAck(const RouteKey &route, qint64 queueEpoch,
+    PendingAckWriteResult persistPendingAck(const RouteKey &route, const ScrobbleQueueEpoch &queueEpoch,
                                             const CompletedScrobbleOutcome &outcome);
     void retainUnpersistedAck(const std::shared_ptr<InFlightScrobble> &inFlight);
     void retryPendingAckPersistence();
@@ -141,7 +141,7 @@ private:
     void submitNowPlaying(const Track &track);
     void submitNowPlayingForTrackStart(const Track &track);
     bool postParams(LastFmApi::Params params, RequestKind kind, const QStringList &submittedIds = {},
-                    qint64 submittedEpoch = 0);
+                    ScrobbleQueueEpoch submittedEpoch = {});
     void handleRequestFinished(QNetworkReply *reply, RequestKind kind, const QStringList &submittedIds);
     void handleAuthTokenResponse(const LastFmApi::Response &response);
     void handleAuthSessionResponse(const LastFmApi::Response &response);

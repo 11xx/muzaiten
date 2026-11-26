@@ -135,7 +135,8 @@ void ListenBrainzScrobbler::retireInFlight()
     (void)clearDurablePendingAck();
 }
 
-PendingAckWriteResult ListenBrainzScrobbler::persistPendingAck(const RouteKey &route, qint64 queueEpoch,
+PendingAckWriteResult ListenBrainzScrobbler::persistPendingAck(const RouteKey &route,
+                                                               const ScrobbleQueueEpoch &queueEpoch,
                                                                const CompletedListenOutcome &outcome)
 {
     const bool ok = outcome.networkError == QNetworkReply::NoError
@@ -482,20 +483,18 @@ void ListenBrainzScrobbler::uploadBacklog()
 
     QJsonArray listens;
     QStringList submittedIds;
-    qint64 submittedEpoch = 0;
+    ScrobbleQueueEpoch submittedEpoch;
+    int staleRetries = 0;
     while (listens.isEmpty()) {
         if (!canUpload()) {
             return;
         }
-        const auto epoch = m_history.queueEpoch(m_destinationId);
-        if (!epoch) {
+        const auto batchRead = m_history.readUnsentBatch(m_destinationId, maxListensPerImport);
+        if (!batchRead || batchRead->rows.isEmpty() || !canUpload()) {
             return;
         }
-        submittedEpoch = *epoch;
-        const QList<ScrobbleDeliveryStore::Listen> rows = m_history.unsent(m_destinationId, maxListensPerImport);
-        if (rows.isEmpty() || !canUpload()) {
-            return;
-        }
+        submittedEpoch = batchRead->epoch;
+        const QList<ScrobbleDeliveryStore::Listen> &rows = batchRead->rows;
         // Rows the service can never accept (no artist/title) are marked sent
         // up front; left unsent at the head of the queue they would block
         // every valid listen behind them forever.
@@ -518,6 +517,7 @@ void ListenBrainzScrobbler::uploadBacklog()
             if (skippedOutcome == DeliverySettlement::StaleEpoch) {
                 listens = {};
                 submittedIds.clear();
+                if (++staleRetries >= 6) return;
                 continue;
             }
             if (skippedOutcome == DeliverySettlement::Failed) {
@@ -526,6 +526,18 @@ void ListenBrainzScrobbler::uploadBacklog()
         }
         if (!canUpload()) {
             return;
+        }
+        if (!listens.isEmpty()) {
+            const auto latestEpoch = m_history.queueEpoch(m_destinationId);
+            if (!latestEpoch) {
+                return;
+            }
+            if (*latestEpoch != submittedEpoch) {
+                listens = {};
+                submittedIds.clear();
+                if (++staleRetries >= 6) return;
+                continue;
+            }
         }
         if (skippedIds.isEmpty() && listens.isEmpty()) {
             return;
@@ -643,7 +655,7 @@ void ListenBrainzScrobbler::submitPendingTrackStartPlayingNow()
 }
 
 bool ListenBrainzScrobbler::submitPayload(const QJsonObject &payload, SubmissionKind kind, const QStringList &submittedIds,
-                                          qint64 submittedEpoch)
+                                          ScrobbleQueueEpoch submittedEpoch)
 {
     QNetworkRequest request{QUrl(ListenBrainzUrl::submitListensUrl(m_apiRoot))};
     request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));

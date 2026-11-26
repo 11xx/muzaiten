@@ -972,15 +972,39 @@ QString ListenHistoryStore::bridgedPendingOpFilter(const QString &deliveryAlias,
         .arg(deliveryAlias, clearGuard);
 }
 
-QList<ListenHistoryStore::Listen> ListenHistoryStore::unsent(const QString &destinationId, int limit) const
+std::expected<ListenHistoryStore::UnsentBatch, QString> ListenHistoryStore::readUnsentBatch(
+    const QString &destinationId, int limit) const
 {
-    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::unsent");
-    QList<Listen> listens;
-    if (!m_db.isOpen() || destinationId.isEmpty() || limit <= 0) {
-        return listens;
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::readUnsentBatch");
+    if (!m_db.isOpen() || destinationId.isEmpty()) {
+        return std::unexpected(QStringLiteral("Listen history store is not open"));
+    }
+    UnsentBatch result;
+    QSqlDatabase &db = const_cast<QSqlDatabase &>(m_db);
+    bool startedTx = false;
+    if (!m_inBatch) {
+        SqlUtil::Query begin(db);
+        if (!begin.exec(QStringLiteral("BEGIN DEFERRED"))) {
+            return std::unexpected(begin.lastError().text());
+        }
+        startedTx = true;
+    }
+    auto endTx = qScopeGuard([&db, startedTx] {
+        if (startedTx) {
+            QSqlQuery(db).exec(QStringLiteral("ROLLBACK"));
+        }
+    });
+
+    const auto epoch = readMainQueueEpochInTx(db, destinationId);
+    if (!epoch) {
+        return std::unexpected(epoch.error());
+    }
+    result.legacyEpoch = *epoch;
+    if (limit <= 0) {
+        return result;
     }
 
-    SqlUtil::Query query(m_db);
+    SqlUtil::Query query(db);
     const auto bridge = m_bridgedDeliveries ? QStringLiteral(
         " AND NOT EXISTS(SELECT 1 FROM adopted.scrobble_delivery a WHERE a.generation_id='legacy-installation'"
         " AND a.listen_id='legacy:'||d.listen_id AND a.destination_id=d.destination_id)") : QString();
@@ -1007,23 +1031,38 @@ QList<ListenHistoryStore::Listen> ListenHistoryStore::unsent(const QString &dest
     } else {
         sql += QStringLiteral(" ORDER BY l.listened_at,l.id LIMIT ?");
     }
-    query.prepare(sql);
+    if (!query.prepare(sql)) {
+        return std::unexpected(query.lastError().text());
+    }
     query.addBindValue(destinationId);
     if (includePendingMarkOwed) {
         query.addBindValue(destinationId);
     }
     query.addBindValue(limit);
     if (!query.exec()) {
-        return listens;
+        return std::unexpected(query.lastError().text());
     }
     while (query.next()) {
         Listen listen;
         listen.id = query.value(0).toLongLong();
         listen.listenedAtSecs = query.value(1).toLongLong();
         listen.track = trackFromJson(QJsonDocument::fromJson(query.value(2).toString().toUtf8()).object());
-        listens.push_back(listen);
+        result.rows.push_back(listen);
     }
-    return listens;
+    if (query.lastError().isValid()) {
+        return std::unexpected(query.lastError().text());
+    }
+    return result;
+}
+
+QList<ListenHistoryStore::Listen> ListenHistoryStore::unsent(const QString &destinationId, int limit) const
+{
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::unsent");
+    if (!m_db.isOpen() || destinationId.isEmpty() || limit <= 0) {
+        return {};
+    }
+    const auto batch = readUnsentBatch(destinationId, limit);
+    return batch ? batch->rows : QList<Listen>{};
 }
 
 bool ListenHistoryStore::ensureBridgedPendingOpSchema(QSqlDatabase &database, QString *error)
@@ -2161,7 +2200,7 @@ int ListenHistoryStore::totalCount() const
 
 DeliverySettlement ListenHistoryStore::settleDeliveredImpl(const QString &destinationId, const QList<qint64> &ids,
                                                            bool requireAllPresent, int *settledCount,
-                                                           std::optional<qint64> expectedQueueEpoch)
+                                                           std::optional<ScrobbleQueueEpoch> expectedQueueEpoch)
 {
     MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::settleDelivered");
     if (settledCount) *settledCount = 0;
@@ -2218,8 +2257,19 @@ DeliverySettlement ListenHistoryStore::settleDeliveredImpl(const QString &destin
             SqlUtil::ErrorCapture::record(m_lastError);
             return DeliverySettlement::Failed;
         }
-        if (*currentEpoch != *expectedQueueEpoch) {
+        if (*currentEpoch != expectedQueueEpoch->legacyEpoch) {
             return DeliverySettlement::StaleEpoch;
+        }
+        if (holdingAdoptedLock) {
+            const auto currentAdoptedEpoch = readAdoptedQueueEpochInTx(m_adoptedDb, destinationId);
+            if (!currentAdoptedEpoch) {
+                m_lastError = currentAdoptedEpoch.error();
+                SqlUtil::ErrorCapture::record(m_lastError);
+                return DeliverySettlement::Failed;
+            }
+            if (*currentAdoptedEpoch != expectedQueueEpoch->deliveryEpoch) {
+                return DeliverySettlement::StaleEpoch;
+            }
         }
     }
     int updated = 0;
@@ -2289,7 +2339,7 @@ DeliverySettlement ListenHistoryStore::settleDeliveredImpl(const QString &destin
 
 DeliverySettlement ListenHistoryStore::settleDelivered(const QString &destinationId, const QList<qint64> &ids,
                                                        int *settledCount,
-                                                       std::optional<qint64> expectedQueueEpoch)
+                                                       std::optional<ScrobbleQueueEpoch> expectedQueueEpoch)
 {
     return settleDeliveredImpl(destinationId, ids, /*requireAllPresent=*/false, settledCount, expectedQueueEpoch);
 }
@@ -2325,7 +2375,7 @@ PendingAckWriteResult ListenHistoryStore::savePendingAck(const QString &destinat
 {
     MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::savePendingAck");
     if (!m_db.isOpen() || m_readOnly || destinationId.isEmpty() || ack.routeDigest.isEmpty()
-        || ack.queueEpoch < 0 || ack.isEmpty()) {
+        || !ack.queueEpoch.isValid() || ack.isEmpty()) {
         m_lastError = QStringLiteral("Invalid scrobble pending acknowledgement");
         return PendingAckWriteResult::Failed;
     }
@@ -2347,7 +2397,7 @@ PendingAckWriteResult ListenHistoryStore::savePendingAck(const QString &destinat
         SqlUtil::ErrorCapture::record(m_lastError);
         return PendingAckWriteResult::Failed;
     }
-    if (*currentEpoch != ack.queueEpoch) {
+    if (*currentEpoch != ack.queueEpoch.legacyEpoch) {
         return PendingAckWriteResult::StaleEpoch;
     }
     const QString key = mainPendingAckKey(destinationId);

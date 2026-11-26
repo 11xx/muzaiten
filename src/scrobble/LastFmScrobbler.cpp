@@ -208,7 +208,8 @@ void LastFmScrobbler::retireInFlight()
     (void)clearDurablePendingAck();
 }
 
-PendingAckWriteResult LastFmScrobbler::persistPendingAck(const RouteKey &route, qint64 queueEpoch,
+PendingAckWriteResult LastFmScrobbler::persistPendingAck(const RouteKey &route,
+                                                         const ScrobbleQueueEpoch &queueEpoch,
                                                          const CompletedScrobbleOutcome &outcome)
 {
     if (!outcome.response.parsed || !outcome.response.ok || !route.isValid()) {
@@ -624,20 +625,18 @@ void LastFmScrobbler::uploadBacklog()
 
     QList<LastFmApi::Scrobble> batch;
     QStringList submittedIds;
-    qint64 submittedEpoch = 0;
+    ScrobbleQueueEpoch submittedEpoch;
+    int staleRetries = 0;
     while (batch.isEmpty()) {
         if (!canUpload()) {
             return;
         }
-        const auto epoch = m_history.queueEpoch(ListenHistoryStore::LastFm);
-        if (!epoch) {
+        const auto batchRead = m_history.readUnsentBatch(ListenHistoryStore::LastFm, maxScrobblesPerBatch);
+        if (!batchRead || batchRead->rows.isEmpty() || !canUpload()) {
             return;
         }
-        submittedEpoch = *epoch;
-        const QList<ScrobbleDeliveryStore::Listen> rows = m_history.unsent(ListenHistoryStore::LastFm, maxScrobblesPerBatch);
-        if (rows.isEmpty() || !canUpload()) {
-            return;
-        }
+        submittedEpoch = batchRead->epoch;
+        const QList<ScrobbleDeliveryStore::Listen> &rows = batchRead->rows;
         // Rows the service can never accept (no artist/title, or tracks under
         // the 30s scrobble minimum) are marked sent up front; left unsent at
         // the head of the queue they would block every valid listen forever.
@@ -660,6 +659,7 @@ void LastFmScrobbler::uploadBacklog()
             if (skippedOutcome == DeliverySettlement::StaleEpoch) {
                 batch.clear();
                 submittedIds.clear();
+                if (++staleRetries >= 6) return;
                 continue;
             }
             if (skippedOutcome == DeliverySettlement::Failed) {
@@ -668,6 +668,18 @@ void LastFmScrobbler::uploadBacklog()
         }
         if (!canUpload()) {
             return;
+        }
+        if (!batch.isEmpty()) {
+            const auto latestEpoch = m_history.queueEpoch(ListenHistoryStore::LastFm);
+            if (!latestEpoch) {
+                return;
+            }
+            if (*latestEpoch != submittedEpoch) {
+                batch.clear();
+                submittedIds.clear();
+                if (++staleRetries >= 6) return;
+                continue;
+            }
         }
         if (skippedIds.isEmpty() && batch.isEmpty()) {
             return;
@@ -743,7 +755,7 @@ void LastFmScrobbler::submitPendingTrackStartNowPlaying()
 }
 
 bool LastFmScrobbler::postParams(LastFmApi::Params params, RequestKind kind, const QStringList &submittedIds,
-                                 qint64 submittedEpoch)
+                                 ScrobbleQueueEpoch submittedEpoch)
 {
     const bool auth = kind == RequestKind::AuthToken || kind == RequestKind::AuthSession;
     const QString secret = auth ? m_pendingAuthSecret : m_sharedSecret;

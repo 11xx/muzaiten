@@ -134,6 +134,8 @@ private slots:
     void clearPendingWhileOfflineFencesHeldReplyAndRequeueAcrossBothScrobblers();
     void transientReceiptWriteFailureRetriesThroughLifecycleWithoutDuplicatePost();
     void linearizedPermitRevocationAtDispatchBoundaryCoversBacklogNowPlayingAndValidateToken();
+    void bridgedEpochDriftDoesNotRepostFreshNativeListensAcrossBothScrobblers();
+    void coherentBacklogReadNeverSendsFreshObligationUnderStaleEpoch();
 };
 
 void ListenBrainzMultiDestinationTest::aRejectedTokenDisablesOnlyItsOwnDestination()
@@ -2534,6 +2536,205 @@ void ListenBrainzMultiDestinationTest::linearizedPermitRevocationAtDispatchBound
         const auto result = validated.first().at(2).value<ScrobbleTestResult>();
         QCOMPARE(result.outcome, ScrobbleTestResult::Outcome::Accepted);
         QCOMPARE(result.userName, QStringLiteral("alice"));
+    }
+}
+
+void ListenBrainzMultiDestinationTest::bridgedEpochDriftDoesNotRepostFreshNativeListensAcrossBothScrobblers()
+{
+    const QByteArray okXml = QByteArrayLiteral(
+        R"(<lfm status="ok"><scrobbles accepted="1" ignored="0"><scrobble><ignoredMessage code="0"/></scrobble></scrobbles></lfm>)");
+    const QByteArray okJson = QByteArrayLiteral(R"({"status":"ok"})");
+
+    enum class DriftKind { InterruptedBridgeOnlyClear, SelectedClearThenLegacyReopen };
+
+    for (const bool lastfm : {false, true}) {
+        for (const DriftKind drift : {DriftKind::InterruptedBridgeOnlyClear, DriftKind::SelectedClearThenLegacyReopen}) {
+            QTemporaryDir dir;
+            QVERIFY(dir.isValid());
+            const StoreFile historyFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite")));
+            const StoreFile ledgerFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("delivery.sqlite")));
+            const QString dst = lastfm ? ListenHistoryStore::LastFm : ListenHistoryStore::ListenBrainz;
+
+            {
+                ListenHistoryStore seed(historyFile.path());
+                QVERIFY(seed.isOpen());
+                const Track bridgedTrack = makeTrack(QStringLiteral("DriftBridgedOld"));
+                const qint64 bridgedId = seed.recordListen(bridgedTrack, 1700001601, {dst});
+                QVERIFY(bridgedId > 0);
+                {
+                    ScrobbleDeliveryStore ledger({ledgerFile, ScrobbleDeliveryStore::legacyGeneration});
+                    QVERIFY(ledger.isOpen());
+                    QVERIFY(ledger.seedLegacy(bridgedId, 1700001601, bridgedTrack, dst, false));
+                }
+
+                if (drift == DriftKind::InterruptedBridgeOnlyClear) {
+                    // Only the bridged row is pending (cutoffListenId == 0), so
+                    // clearPending commits adopted deliveryEpoch=1 without writing a
+                    // pending op, while rolling back main leaves legacyEpoch=0.
+                    QVERIFY(seed.bindBridgedDeliveries(ledgerFile.path(), dst));
+                    QVERIFY(seed.beginBatch());
+                    QCOMPARE(seed.clearPending(dst), 1);
+                    seed.rollbackBatch();
+                } else {
+                    // A selected-history clear bumps deliveryEpoch=1 in delivery.sqlite
+                    // independently of history.sqlite's legacyEpoch=0.
+                    ScrobbleDeliveryStore selected({ledgerFile, QStringLiteral("gen-selected-1"), true});
+                    QVERIFY(selected.isOpen());
+                    QCOMPARE(selected.clearPending(dst), 1);
+                }
+
+                // Verify the exact asymmetric epoch state: deliveryEpoch=1, legacyEpoch=0.
+                ScrobbleDeliveryStore checkLedger({ledgerFile, ScrobbleDeliveryStore::legacyGeneration});
+                QVERIFY(checkLedger.isOpen());
+                const auto delEpoch = checkLedger.queueEpoch(dst);
+                QVERIFY(delEpoch.has_value());
+                QCOMPARE(*delEpoch, qint64(1));
+                const auto legEpoch = seed.queueEpoch(dst);
+                QVERIFY(legEpoch.has_value());
+                QCOMPARE(*legEpoch, qint64(0));
+
+                // Record a fresh native listen after the clear.
+                const qint64 freshId = seed.recordListen(makeTrack(QStringLiteral("DriftFreshNative")), 1700001602, {dst});
+                QVERIFY(freshId > 0);
+            }
+
+            HoldingHttpServer server;
+            QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+            const QString baseUrl = QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort());
+            const QString apiRoot = ListenBrainzUrl::normalizeBase(baseUrl).apiRoot;
+
+            LastFmScrobbler fm;
+            ListenBrainzScrobbler lb;
+            QSignalSpy fmAck(&fm, &LastFmScrobbler::backlogProcessed);
+            QSignalSpy lbAck(&lb, &ListenBrainzScrobbler::backlogProcessed);
+
+            auto permit = makeScrobblePermit();
+            if (lastfm) {
+                fm.setApiEndpoint(QUrl(baseUrl + QStringLiteral("/2.0/")));
+                fm.configureWithPermit(permit, true, true, QStringLiteral("key"), QStringLiteral("sec"),
+                                       QStringLiteral("sk"), historyFile, {ledgerFile, {}, true});
+            } else {
+                lb.configureWithPermit(permit, dst, QStringLiteral("LB"), apiRoot, true, true,
+                                       QStringLiteral("tok"), historyFile, {ledgerFile, {}, true});
+            }
+
+            QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
+            QCOMPARE(server.paths.size(), 1);
+            QVERIFY(server.bodies.first().contains("DriftFreshNative"));
+
+            if (lastfm) server.releaseOne(200, "application/xml", okXml);
+            else server.releaseOne(200, "application/json", okJson);
+
+            QTRY_COMPARE_WITH_TIMEOUT(lastfm ? fmAck.count() : lbAck.count(), 1, 10000);
+            QTest::qWait(150);
+            // Must settle in exactly one POST with zero stale-epoch repost loop.
+            QCOMPARE(server.paths.size(), 1);
+
+            ListenHistoryStore verify(historyFile.path());
+            QVERIFY(verify.isOpen());
+            QVERIFY(verify.bindBridgedDeliveries(ledgerFile.path(), dst));
+            QCOMPARE(verify.pendingCount(dst), 0);
+            QCOMPARE(verify.sentCount(dst), 1);
+        }
+    }
+}
+
+void ListenBrainzMultiDestinationTest::coherentBacklogReadNeverSendsFreshObligationUnderStaleEpoch()
+{
+    const QByteArray okXml = QByteArrayLiteral(
+        R"(<lfm status="ok"><scrobbles accepted="1" ignored="0"><scrobble><ignoredMessage code="0"/></scrobble></scrobbles></lfm>)");
+    const QByteArray okJson = QByteArrayLiteral(R"({"status":"ok"})");
+
+    for (const bool lastfm : {false, true}) {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const StoreFile historyFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite")));
+        const StoreFile ledgerFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("delivery.sqlite")));
+        const QString dst = lastfm ? ListenHistoryStore::LastFm : ListenHistoryStore::ListenBrainz;
+
+        Track skippedTrack = makeTrack(QStringLiteral("CoherentSkipHead"));
+        if (lastfm) {
+            skippedTrack.durationMs = 10000;
+        } else {
+            skippedTrack.artistName.clear();
+            skippedTrack.albumArtistName.clear();
+        }
+        const Track oldValidTrack = makeTrack(QStringLiteral("CoherentOldValid"));
+        const Track freshPostClearTrack = makeTrack(QStringLiteral("CoherentFreshAfterClear"));
+
+        qint64 skipId = 0;
+        qint64 oldValidId = 0;
+        {
+            ListenHistoryStore seed(historyFile.path());
+            QVERIFY(seed.isOpen());
+            skipId = seed.recordListen(skippedTrack, 1700001701, {dst});
+            oldValidId = seed.recordListen(oldValidTrack, 1700001702, {dst});
+            QVERIFY(skipId > 0 && oldValidId > 0);
+            ScrobbleDeliveryStore ledger({ledgerFile, ScrobbleDeliveryStore::legacyGeneration});
+            QVERIFY(ledger.isOpen());
+            QVERIFY(ledger.seedLegacy(skipId, 1700001701, skippedTrack, dst, false));
+        }
+
+        HoldingHttpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+        const QString baseUrl = QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort());
+        const QString apiRoot = ListenBrainzUrl::normalizeBase(baseUrl).apiRoot;
+
+        LastFmScrobbler fm;
+        ListenBrainzScrobbler lb;
+        QSignalSpy fmAck(&fm, &LastFmScrobbler::backlogProcessed);
+        QSignalSpy lbAck(&lb, &ListenBrainzScrobbler::backlogProcessed);
+
+        // Interleave Clear Pending + fresh listen right after skip settlement
+        // and before HTTP POST dispatch: the worker must discard the pre-clear
+        // snapshot and send a single coherent POST under the new epoch.
+        bool interleaved = false;
+        auto runInterleave = [&] {
+            if (interleaved) return;
+            interleaved = true;
+            ListenHistoryStore writer(historyFile.path());
+            QVERIFY(writer.isOpen());
+            QVERIFY(writer.bindBridgedDeliveries(ledgerFile.path(), dst));
+            QCOMPARE(writer.clearPending(dst), 1);
+            QVERIFY(writer.recordListen(freshPostClearTrack, 1700001703, {dst}) > 0);
+        };
+
+        auto permit = makeScrobblePermit();
+        if (lastfm) {
+            fm.setApiEndpoint(QUrl(baseUrl + QStringLiteral("/2.0/")));
+            connect(&fm, &LastFmScrobbler::backlogProcessed, this, [&](int, int skipped, int) {
+                if (skipped > 0) runInterleave();
+            }, Qt::DirectConnection);
+            fm.configureWithPermit(permit, true, true, QStringLiteral("key"), QStringLiteral("sec"),
+                                   QStringLiteral("sk"), historyFile, {ledgerFile, {}, true});
+        } else {
+            connect(&lb, &ListenBrainzScrobbler::backlogProcessed, this,
+                    [&](const QString &, int, int skipped, int) {
+                if (skipped > 0) runInterleave();
+            }, Qt::DirectConnection);
+            lb.configureWithPermit(permit, dst, QStringLiteral("LB"), apiRoot, true, true,
+                                   QStringLiteral("tok"), historyFile, {ledgerFile, {}, true});
+        }
+
+        QVERIFY(interleaved);
+        QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
+        QCOMPARE(server.paths.size(), 1);
+        QVERIFY(server.bodies.first().contains("CoherentFreshAfterClear"));
+        QVERIFY(!server.bodies.first().contains("CoherentOldValid"));
+
+        if (lastfm) server.releaseOne(200, "application/xml", okXml);
+        else server.releaseOne(200, "application/json", okJson);
+
+        QTRY_COMPARE_WITH_TIMEOUT(lastfm ? fmAck.count() : lbAck.count(), 2, 10000);
+        QTest::qWait(150);
+        // Settled on the first POST without stale-epoch discard or duplicate upload.
+        QCOMPARE(server.paths.size(), 1);
+
+        ListenHistoryStore verify(historyFile.path());
+        QVERIFY(verify.isOpen());
+        QVERIFY(verify.bindBridgedDeliveries(ledgerFile.path(), dst));
+        QCOMPARE(verify.pendingCount(dst), 0);
+        QCOMPARE(verify.sentCount(dst), 2);
     }
 }
 
