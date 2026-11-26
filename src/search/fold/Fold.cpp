@@ -542,13 +542,68 @@ QVector<QVector<std::uint8_t>> orderedChoices(const QVector<int> &radices, int l
 void prepareChoices(PinyinPlan &plan)
 {
     constexpr std::uint64_t limit = 64;
-    for (int radix : plan.radices) {
-        if (plan.product > UINT64_MAX / std::uint64_t(radix)) plan.product = UINT64_MAX;
-        else plan.product *= std::uint64_t(radix);
+    std::uint64_t primaryProduct = 1;
+    for (qsizetype i = 0; i < plan.radices.size(); ++i) {
+        const std::uint64_t radix = std::uint64_t(plan.radices[i]);
+        const std::uint64_t primary = std::uint64_t(plan.primaryRadices[i]);
+        if (plan.product > UINT64_MAX / radix) plan.product = UINT64_MAX;
+        else plan.product *= radix;
+        if (primaryProduct > UINT64_MAX / primary) primaryProduct = UINT64_MAX;
+        else primaryProduct *= primary;
     }
     plan.capped = plan.product > limit;
     if (!plan.capped) {
         plan.choices = orderedChoices(plan.radices, int(plan.product), false);
+        return;
+    }
+    if (primaryProduct <= limit && plan.primaryRadices != plan.radices) {
+        // Reserve every established full-title choice when the primary product
+        // fits within the global cap, then spend any remaining budget on
+        // deduplicated alternate-path combinations.
+        plan.choices = orderedChoices(plan.primaryRadices, int(primaryProduct), false);
+        if (plan.choices.size() >= int(limit)) return;
+        const auto appendIfNew = [&](const QVector<std::uint8_t> &candidate) -> bool {
+            if (plan.choices.size() >= int(limit)) return false;
+            if (!plan.choices.contains(candidate)) plan.choices.append(candidate);
+            return plan.choices.size() < int(limit);
+        };
+        const int maxRadix = std::ranges::max(plan.radices);
+        for (int k = 1; k < maxRadix && plan.choices.size() < int(limit); ++k) {
+            QVector<std::uint8_t> uniform(plan.radices.size(), 0);
+            for (qsizetype at = 0; at < plan.radices.size(); ++at) {
+                uniform[at] = std::uint8_t(k < plan.radices[at] ? k : 0);
+            }
+            if (!appendIfNew(uniform)) return;
+        }
+        // Also prioritize flipping every tied span to its first alternate reading.
+        {
+            QVector<std::uint8_t> allFirstAlt(plan.radices.size(), 0);
+            for (qsizetype at = 0; at < plan.radices.size(); ++at) {
+                allFirstAlt[at] = std::uint8_t(plan.primaryRadices[at] < plan.radices[at]
+                                                   ? plan.primaryRadices[at] : 0);
+            }
+            if (!appendIfNew(allFirstAlt)) return;
+        }
+        QVector<std::uint8_t> choice(plan.radices.size(), 0);
+        const auto visit = [&](const auto &self, int at, int remaining) -> void {
+            if (plan.choices.size() >= int(limit)) return;
+            if (at == plan.radices.size()) {
+                if (remaining == 0) appendIfNew(choice);
+                return;
+            }
+            if (remaining > 0) {
+                for (int reading = 1; reading < plan.radices[at] && plan.choices.size() < int(limit); ++reading) {
+                    choice[at] = std::uint8_t(reading);
+                    self(self, at + 1, remaining - 1);
+                }
+            }
+            choice[at] = 0;
+            self(self, at + 1, remaining);
+        };
+        for (int weight = 1; weight <= plan.radices.size() && plan.choices.size() < int(limit); ++weight) {
+            std::fill(choice.begin(), choice.end(), std::uint8_t(0));
+            visit(visit, 0, weight);
+        }
         return;
     }
     int runCount = 0;

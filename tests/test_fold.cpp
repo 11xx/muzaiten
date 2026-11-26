@@ -761,6 +761,8 @@ private slots:
 
     void tiedHanSegmentationPreservesUniformReadingsUpToGlobalBudget()
     {
+        // Single tied span that fills all 64 established backward slots preserves
+        // every established form including uniform readings (yong x11, yu x11).
         const QString repeated = QString::fromUtf8("喁").repeated(11);
         const QVector<Fold::FoldResult> all = Fold::foldAll(repeated);
         QCOMPARE(all.size(), 65);
@@ -770,7 +772,32 @@ private slots:
         QVERIFY(forms.contains(QStringLiteral("yong").repeated(11)));
         QVERIFY(forms.contains(QStringLiteral("yu").repeated(11)));
         QVERIFY(forms.contains(QStringLiteral("yong") + QStringLiteral("yu").repeated(10)));
-        QVERIFY(forms.contains(QStringLiteral("yu").repeated(10) + QStringLiteral("yong")));
+
+        // Multiple tied spans with an intervening polyphone preserve all 33
+        // established full-title readings while spending remaining budget on
+        // deduplicated alternate-path readings.
+        const QString mixed = QString::fromUtf8("音樂觀都") + QString::fromUtf8("喁").repeated(7);
+        const QVector<Fold::FoldResult> mixedAll = Fold::foldAll(mixed);
+        QCOMPARE(mixedAll.size(), 65);
+        QSet<QString> mixedForms;
+        for (const Fold::FoldResult &f : mixedAll) mixedForms.insert(f.text);
+        QCOMPARE(mixedForms.size(), 65);
+        // Check all 32 established backward readings (2 choices for 都 x 16 for 喁x7).
+        for (const QString &du : {QStringLiteral("dou"), QStringLiteral("du")}) {
+            for (int mask = 0; mask < 16; ++mask) {
+                QString expected = QStringLiteral("yinleguan") + du
+                    + ((mask & 1) ? QStringLiteral("yu") : QStringLiteral("yong"));
+                for (int pair = 0; pair < 3; ++pair) {
+                    expected += ((mask >> (pair + 1)) & 1)
+                        ? QStringLiteral("yongyong") : QStringLiteral("yuyu");
+                }
+                QVERIFY2(mixedForms.contains(expected), qPrintable(expected));
+            }
+        }
+        // Check tied-forward recall alongside the preserved base forms.
+        QVERIFY(mixedForms.contains(QStringLiteral("yinyueguandouyong") + QStringLiteral("yuyu").repeated(3)));
+        QVERIFY(mixedForms.contains(QStringLiteral("yinyueguanduyong") + QStringLiteral("yuyu").repeated(3)));
+        QVERIFY(mixedForms.contains(QStringLiteral("yinleguandou") + QStringLiteral("yuyu").repeated(3) + QStringLiteral("yong")));
 
         const QVector<Fold::FoldResult> musicView = Fold::foldAll(QString::fromUtf8("音樂觀"));
         QSet<QString> musicForms;

@@ -9,6 +9,8 @@
 #include <QFile>
 #include <QSemaphore>
 #include <QSignalSpy>
+#include <QSqlDatabase>
+#include <QSqlQuery>
 #include <QTemporaryDir>
 #include <QThread>
 #include <QtTest>
@@ -607,6 +609,54 @@ private slots:
         QVERIFY(saved.ok);
         QCOMPARE(saved.signature, signature());
         QCOMPARE(saved.records.size(), 1);
+    }
+
+    void mpdRevisionRepairFixesInvalidStateAndRefreshesTokenOnTriggerRebuild()
+    {
+        // Corrupt search_mpd_state with a negative revision and a 32-character nonhex token.
+        m_db.reset();
+        {
+            const QString rawConn = QStringLiteral("mpd-repair-corrupt");
+            {
+                QSqlDatabase raw = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), rawConn);
+                raw.setDatabaseName(dbPath());
+                QVERIFY(raw.open());
+                QSqlQuery q(raw);
+                QVERIFY(q.exec(QStringLiteral(
+                    "UPDATE search_mpd_state SET revision=-5, revision_token='zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz' WHERE singleton=1")));
+                raw.close();
+            }
+            QSqlDatabase::removeDatabase(rawConn);
+        }
+        m_db = std::make_unique<Database>(QStringLiteral("mpd-repair-reopen-1"));
+        QVERIFY2(m_db->open(dbPath()), qPrintable(m_db->lastError()));
+        const auto repaired = m_db->searchContentState(/*mpdOnly=*/true);
+        QCOMPARE(repaired.revision, qint64(0));
+        QCOMPARE(repaired.revisionToken.size(), 32);
+        QVERIFY(repaired.revisionToken != QStringLiteral("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"));
+
+        // Dropping an MPD trigger must refresh the token on reopen so stale caches
+        // cannot survive untracked edits.
+        const QString beforeDropToken = repaired.revisionToken;
+        m_db.reset();
+        {
+            const QString rawConn = QStringLiteral("mpd-repair-drop-trigger");
+            {
+                QSqlDatabase raw = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), rawConn);
+                raw.setDatabaseName(dbPath());
+                QVERIFY(raw.open());
+                QSqlQuery q(raw);
+                QVERIFY(q.exec(QStringLiteral("DROP TRIGGER search_revision_mpd_content_update")));
+                raw.close();
+            }
+            QSqlDatabase::removeDatabase(rawConn);
+        }
+        m_db = std::make_unique<Database>(QStringLiteral("mpd-repair-reopen-2"));
+        QVERIFY2(m_db->open(dbPath()), qPrintable(m_db->lastError()));
+        const auto refreshed = m_db->searchContentState(/*mpdOnly=*/true);
+        QCOMPARE(refreshed.revision, qint64(1));
+        QCOMPARE(refreshed.revisionToken.size(), 32);
+        QVERIFY(refreshed.revisionToken != beforeDropToken);
     }
 };
 

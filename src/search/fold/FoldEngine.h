@@ -320,6 +320,7 @@ struct Context {
 
 struct PinyinPlan {
     QVector<int> radices;
+    QVector<int> primaryRadices;
     QVector<int> runs;
     QVector<int> sourceRuns;
     QVector<QVector<std::uint8_t>> choices;
@@ -328,10 +329,11 @@ struct PinyinPlan {
     bool counting = false;
     bool capped = false;
 
-    void position(int radix, int source)
+    void position(int radix, int source, int primaryRadix = 0)
     {
         if (counting) {
             radices.append(radix);
+            primaryRadices.append(primaryRadix > 0 ? std::min(primaryRadix, radix) : radix);
             runs.append(sourceRuns[source]);
         } else {
             ++cursor;

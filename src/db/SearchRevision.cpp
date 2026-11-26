@@ -90,11 +90,13 @@ bool Database::ensureSearchRevision()
     }
     query.finish();
     bool mpdStateValid = false;
+    qint64 existingMpdRevision = 0;
     if (query.exec(QStringLiteral("SELECT revision, revision_token FROM search_mpd_state WHERE singleton=1"))
         && query.next()) {
         bool ok = false;
         const qint64 revision = query.value(0).toLongLong(&ok);
         mpdStateValid = ok && revision >= 0 && validRevisionToken(query.value(1).toString());
+        if (mpdStateValid) existingMpdRevision = revision;
     }
     query.finish();
     QHash<QString, QString> installed;
@@ -161,8 +163,14 @@ bool Database::ensureSearchRevision()
         if (!tableHasColumn(m_db, QStringLiteral("search_mpd_state"), QStringLiteral("revision_token"))) {
             if (!exec(QStringLiteral("ALTER TABLE search_mpd_state ADD COLUMN revision_token TEXT NOT NULL DEFAULT ''"))) return false;
         }
-        if (!exec(QStringLiteral("INSERT OR IGNORE INTO search_mpd_state (singleton, revision, revision_token) VALUES(1, 0, lower(hex(randomblob(16))))"))
-            || !exec(QStringLiteral("UPDATE search_mpd_state SET revision_token=lower(hex(randomblob(16))) WHERE singleton=1 AND length(revision_token)!=32"))) return false;
+        const qint64 repairedMpdRevision = mpdStateValid ? (existingMpdRevision + 1) : 0;
+        if (!exec(QStringLiteral("DELETE FROM search_mpd_state"))) return false;
+        query.prepare(QStringLiteral("INSERT INTO search_mpd_state (singleton, revision, revision_token) VALUES(1, ?, lower(hex(randomblob(16))))"));
+        query.addBindValue(repairedMpdRevision);
+        if (!query.exec()) {
+            m_lastError = query.lastError().text();
+            return false;
+        }
         for (const auto &operation : operations) {
             const QString trackCondition = operation == QStringLiteral("UPDATE")
                 ? QStringLiteral(" WHEN OLD.source_id IS NOT NEW.source_id OR ") + [&] {

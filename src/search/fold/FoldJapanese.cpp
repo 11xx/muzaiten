@@ -578,9 +578,12 @@ void foldHan(const Unit *u, qsizetype n, int style, int variant, const Context &
                 return options.size() < kMaxDistinctSpanOptions;
             };
             emitUniformSpanChoices(bMeta, [&](const auto &c) { return addOption(false, c); });
-            emitUniformSpanChoices(fMeta, [&](const auto &c) { return addOption(true, c); });
             emitWeightedSpanChoices(bMeta.radices, kMaxWeightedAttemptsPerSide,
                                     [&](const auto &c) { return addOption(false, c); });
+            const int primaryCount = int(options.size());
+            if (options.size() < kMaxDistinctSpanOptions) {
+                emitUniformSpanChoices(fMeta, [&](const auto &c) { return addOption(true, c); });
+            }
             if (options.size() < kMaxDistinctSpanOptions) {
                 emitWeightedSpanChoices(fMeta.radices, kMaxWeightedAttemptsPerSide,
                                         [&](const auto &c) { return addOption(true, c); });
@@ -590,7 +593,7 @@ void foldHan(const Unit *u, qsizetype n, int style, int variant, const Context &
             } else {
                 int pick = 0;
                 if (ctx.pinyin) {
-                    ctx.pinyin->position(int(options.size()), u[backward[bi].first].src);
+                    ctx.pinyin->position(int(options.size()), u[backward[bi].first].src, primaryCount);
                     if (!ctx.pinyin->counting) pick = ctx.pinyin->choice(variant);
                 }
                 if (!ctx.pinyin || !ctx.pinyin->counting) {
