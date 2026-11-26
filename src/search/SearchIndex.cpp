@@ -108,6 +108,27 @@ void SearchIndex::clear()
     m_generation = nextGeneration.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
+bool SearchIndex::updateTrackRating(const QString &path, int rating0To100, const QString &recordingSubject)
+{
+    if (path.isEmpty() && recordingSubject.isEmpty()) return false;
+    bool changed = false;
+    for (SearchRecord &rec : m_records) {
+        const bool pathMatch = !path.isEmpty() && rec.path == path;
+        const bool subjectMatch = !recordingSubject.isEmpty() && rec.localCatalogue
+            && (rec.localCatalogue->recording == recordingSubject
+                || rec.localCatalogue->canonicalRecording == recordingSubject
+                || rec.localCatalogue->observedRecording == recordingSubject);
+        if (!pathMatch && !subjectMatch) continue;
+        if (rec.rating0To100 == rating0To100) continue;
+        rec.rating0To100 = rating0To100;
+        changed = true;
+    }
+    if (changed) {
+        m_generation = nextGeneration.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+    return changed;
+}
+
 void SearchIndex::indexPath(const QString &normPath)
 {
     const QStringView path(normPath);

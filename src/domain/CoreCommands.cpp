@@ -1161,14 +1161,21 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         commit = changeUserTrust(db, trust->origin, trust->decision, cancelled);
         outcome = {commit.frontier, commit.changed, false, {}};
     }
+    const bool ratingContextOnly = batch && !batch->records.empty()
+        && std::ranges::all_of(batch->records, [](const CatalogueItem &item) {
+            if (item.kind != RecordKind::Evidence) return false;
+            const auto decoded = decodeRecord(item.body);
+            return textMember(decoded, "kind") == "rating-context/1";
+        });
     if (!bindings) {
-        if (batch || observation || trust || capture || split || proposeLink) queueBindingChanges(db, commit.invalidation);
+        if ((batch && !ratingContextOnly) || observation || trust || capture || split || proposeLink)
+            queueBindingChanges(db, commit.invalidation);
         if (placements)
             for (const auto &file : commit.changedLocalFiles) queueBindingFile(db, file);
     }
     outcome.catalogueChanged = capture || defer || commit.changedFileRoot
         || ((placements || bindings) && outcome.changed)
-        || ((radio || edit || split || batch || trust || observation || proposeLink) && commit.changed);
+        || ((radio || split || (batch && !ratingContextOnly) || trust || observation || proposeLink) && commit.changed);
     if (outcome.catalogueChanged)
         db.exec("UPDATE ops_catalogue_revision SET revision=revision+1 WHERE singleton=1");
     const auto result = encodeOutcome(outcome);

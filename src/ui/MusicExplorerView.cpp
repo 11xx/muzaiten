@@ -1303,6 +1303,37 @@ void MusicExplorerView::refreshExpandedTracks()
     });
 }
 
+void MusicExplorerView::updateTrackRating(const QString &path, int effectiveRating, bool hasUserRating,
+                                          const QString &recordingSubject)
+{
+    if (m_inlineTrackTable != nullptr) {
+        m_inlineTrackTable->updateTrackRating(path, effectiveRating, hasUserRating, recordingSubject);
+    }
+}
+
+void MusicExplorerView::updateReleaseRating(const QString &releaseKey, int rating0To100, bool hasUserRating)
+{
+    if (releaseKey.isEmpty()) {
+        return;
+    }
+    for (Album &album : m_sourceAlbums) {
+        if (album.browseId == releaseKey || album.selectionKey() == releaseKey) {
+            album.effectiveRating0To100 = rating0To100;
+            album.hasUserRating = hasUserRating;
+        }
+    }
+    for (int row = 0; row < m_albums.size(); ++row) {
+        Album &album = m_albums[row];
+        if (album.browseId == releaseKey || album.selectionKey() == releaseKey) {
+            album.effectiveRating0To100 = rating0To100;
+            album.hasUserRating = hasUserRating;
+            if (row < m_cards.size() && m_cards.at(row) != nullptr) {
+                m_cards.at(row)->setAlbum(album);
+            }
+        }
+    }
+}
+
 void MusicExplorerView::updateCardSelection()
 {
     for (int row = 0; row < m_cards.size(); ++row) {

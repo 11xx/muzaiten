@@ -260,6 +260,53 @@ void AlbumGrid::applySort()
     setAlbums(m_sourceAlbums, false);
 }
 
+void AlbumGrid::updateReleaseRating(const QString &releaseKey, int rating0To100, bool hasUserRating)
+{
+    if (releaseKey.isEmpty()) {
+        return;
+    }
+    const auto patch = [&](QVector<Album> &list) {
+        for (Album &album : list) {
+            if (album.browseId == releaseKey || album.selectionKey() == releaseKey) {
+                album.effectiveRating0To100 = rating0To100;
+                album.hasUserRating = hasUserRating;
+            }
+        }
+    };
+    patch(m_sourceAlbums);
+    patch(m_pendingAlbums);
+
+    auto *itemModel = qobject_cast<QStandardItemModel *>(model());
+    if (itemModel == nullptr) {
+        return;
+    }
+    for (int row = 0; row < itemModel->rowCount(); ++row) {
+        QStandardItem *item = itemModel->item(row);
+        if (item == nullptr) {
+            continue;
+        }
+        const QString release = item->data(CoreReleaseRole).toString();
+        const QString key = item->data(AlbumKeyRole).toString();
+        if (release != releaseKey && key != releaseKey) {
+            continue;
+        }
+        item->setData(rating0To100, RatingRole);
+        item->setData(hasUserRating, HasUserRatingRole);
+        for (const Album &album : m_sourceAlbums) {
+            if (album.browseId == releaseKey || album.selectionKey() == releaseKey) {
+                const auto count = QStringLiteral("%1 tracks").arg(album.trackCount);
+                QStringList details{count};
+                if (album.effectiveRating0To100 >= 0 && album.browseId.startsWith(QLatin1String("release_")))
+                    details << StarRating::exactText(album.effectiveRating0To100);
+                if (!album.browseDetail.isEmpty()) details << album.browseDetail;
+                item->setToolTip(details.join(u'\n'));
+                break;
+            }
+        }
+    }
+    viewport()->update();
+}
+
 void AlbumGrid::populateItemFromAlbum(QStandardItem *item, const Album &album)
 {
     // Show original year if available, otherwise fall back to release date.

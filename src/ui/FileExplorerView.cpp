@@ -905,6 +905,31 @@ void FileExplorerView::applyTrackToItem(QTreeWidgetItem *item, const Track &trac
     item->setData(0, TrackRole, QVariant::fromValue(track));
 }
 
+void FileExplorerView::updateTrackRating(const QString &path, int effectiveRating, bool hasUserRating, bool useFileFallback)
+{
+    if (path.isEmpty() || m_tree == nullptr) {
+        return;
+    }
+    const QString cleaned = cleanPath(path);
+    if (const auto it = m_libraryTracks.find(cleaned); it != m_libraryTracks.end()) {
+        it->hasUserRating = hasUserRating;
+        it->effectiveRating0To100 = (hasUserRating || !useFileFallback) ? effectiveRating : it->rating0To100;
+    }
+    for (int row = 0; row < m_tree->topLevelItemCount(); ++row) {
+        QTreeWidgetItem *item = m_tree->topLevelItem(row);
+        if (item == nullptr || item->data(0, TypeRole).toInt() != TrackItem) {
+            continue;
+        }
+        if (cleanPath(item->data(0, PathRole).toString()) != cleaned) {
+            continue;
+        }
+        Track track = item->data(0, TrackRole).value<Track>();
+        track.hasUserRating = hasUserRating;
+        track.effectiveRating0To100 = (hasUserRating || !useFileFallback) ? effectiveRating : track.rating0To100;
+        applyTrackToItem(item, track);
+    }
+}
+
 QTreeWidgetItem *FileExplorerView::trackItem(const Track &track, const QIcon &icon)
 {
     auto *item = new QTreeWidgetItem;

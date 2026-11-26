@@ -35,6 +35,9 @@ public:
     void setTrackFlagResolver(std::function<bool(const Track &, const QString &)> resolver);
     void setQueueIsPlaylistSourced(bool sourced);
     void refreshExpandedTracks();
+    void updateTrackRating(const QString &path, int effectiveRating, bool hasUserRating,
+                           const QString &recordingSubject = {});
+    void updateReleaseRating(const QString &releaseKey, int rating0To100, bool hasUserRating);
     void applyAlbumGridViewSettingsJson(const QString &json);
     QString albumGridViewSettingsJson() const;
     void applyTrackTableViewSettingsJson(const QString &json);

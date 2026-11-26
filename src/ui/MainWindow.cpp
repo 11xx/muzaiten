@@ -703,10 +703,6 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
             if (browsingLocalCatalogue()) refreshArtists();
             if (m_searchView) m_searchView->invalidateIndex(databasePath());
         });
-        connect(m_core, &CoreClient::ratingChanged, this, [this] {
-            m_catalogueRefresh->start();
-            if (m_libraryFileExplorer) refreshLibraryFileExplorer();
-        });
         connect(m_core, &CoreClient::localCatalogueChanged, this, [this] {
             m_ratingSyncController->presentTrack(m_player->currentTrack());
             m_catalogueRefresh->start();
@@ -1528,6 +1524,17 @@ void MainWindow::changeEvent(QEvent *event)
 
 void MainWindow::persistViewState()
 {
+    if (m_ratingSyncController) m_ratingSyncController->flushPendingEdits(true);
+    for (auto it = m_pendingFlagEdits.begin(); it != m_pendingFlagEdits.end(); ++it) {
+        if (it->inFlight && it->desired != it->inFlightValue) {
+            const QString path = it.key().first;
+            const QString flag = it.key().second;
+            const bool value = it->desired;
+            m_core->post([path, flag, value](AppCore &core) {
+                core.setTrackFlagForSongAsync(path, flag, value, [](bool, QStringList) {});
+            });
+        }
+    }
     cancelLibraryFilePlayback();
     cancelSemanticStatusRequest();
     saveAllViewSettings();
@@ -1834,6 +1841,7 @@ void MainWindow::refreshAlbumGrid(bool freshLoad)
     const bool guessed = guessedPlaceholdersEnabled();
     const auto loaded = [this, source, artist, freshLoad](QVector<Album> albums) {
         if (source != m_librarySource || artist != m_currentArtist) return;
+        m_ratingSyncController->applyOptimisticReleaseRatings(albums);
         const bool sameSummaries = browsingLocalCatalogue() && m_visibleAlbums == albums;
         m_visibleAlbums = albums;
         m_albumGrid->setSelectedAlbumTitle(m_selectedAlbumTitle);
@@ -1884,6 +1892,7 @@ void MainWindow::refreshTrackTable()
     }
     const auto loaded = [this, source, artist, albums](QVector<Track> tracks) {
         if (source != m_librarySource || artist != m_currentArtist || albums != m_selectedAlbumTitles) return;
+        m_ratingSyncController->applyOptimisticRatings(tracks);
         if (!browsingLocalCatalogue()) loadTrackAnnotations(tracks, m_trackRequests);
         m_trackTable->setTracks(tracks);
         const bool revealHere = !m_pendingRevealMusicExplorer
@@ -1909,9 +1918,7 @@ void MainWindow::refreshTrackTable()
 
 void MainWindow::applyTrackRating(const Track &track, int rating, const QString &source)
 {
-    validateCatalogueTracks({track}, [this, rating, source](const QVector<Track> &current) {
-        m_ratingSyncController->applyTrackRating(current.front(), rating, source);
-    });
+    m_ratingSyncController->applyTrackRating(track, rating, source);
 }
 
 void MainWindow::startRatingTagSync(const QVector<Track> &t, int s) { m_ratingSyncController->startRatingTagSync(t, s); }
@@ -2369,6 +2376,7 @@ MusicExplorerView *MainWindow::ensureMusicExplorerView()
         const auto key = album.selectionKey();
         const auto artistKey = album.browseId.isEmpty() ? artist : m_currentArtist;
         auto loaded = [this, key, artistKey, context, done = std::move(done)](QVector<Track> tracks) mutable {
+            m_ratingSyncController->applyOptimisticRatings(tracks);
             if (!browsingLocalCatalogue()) loadTrackAnnotations(tracks, context);
             done(std::move(tracks));
             const bool revealHere = m_pendingRevealMusicExplorer
@@ -2594,7 +2602,6 @@ PlaylistView *MainWindow::ensurePlaylistView()
     m_playlistView->setCoreClient(m_core);
     m_playlistView->setLibraryServices(m_libraryReader, m_libraryWriter);
     if (m_libraryReader->readsLocalCatalogue()) {
-        connect(m_core, &CoreClient::ratingChanged, m_playlistView, &PlaylistView::reloadPlaylists);
         connect(m_core, &CoreClient::localCatalogueChanged, m_playlistView, &PlaylistView::reloadPlaylists);
     }
     connect(m_playlistView, &PlaylistView::playlistNotice, this, [this](const QString &text) {
@@ -3202,9 +3209,11 @@ void MainWindow::refreshLibraryFileExplorer(std::function<void()> loaded, bool p
                 m_libraryFileExplorer->setLibraryEntries(rows.rootDirectories, {});
                 return;
             }
+            auto tracks = rows.tracks;
+            m_ratingSyncController->applyOptimisticRatings(tracks);
             m_libraryFileExplorer->setRootPath(directory);
-            m_libraryFileExplorer->setLibraryEntries(rows.directories, rows.tracks);
-            if (!m_libraryReader->readsLocalCatalogue()) loadTrackAnnotations(rows.tracks, m_directoryRequests);
+            m_libraryFileExplorer->setLibraryEntries(rows.directories, tracks);
+            if (!m_libraryReader->readsLocalCatalogue()) loadTrackAnnotations(tracks, m_directoryRequests);
             if (prioritizePending && rows.hasPendingFiles) ensureDirectoryScanned(directory);
             if (loaded) loaded();
         });
@@ -5320,17 +5329,19 @@ void MainWindow::showLastFmSettings()
 
 void MainWindow::presentNowPlaying(const Track &track)
 {
-    const QString title = track.title.isEmpty() ? track.filename : track.title;
-    QString subtitle = QStringLiteral("%1 - %2").arg(track.artistName, track.albumTitle);
-    const QString year = track.date.left(4);
+    Track displayed = track;
+    m_ratingSyncController->applyOptimisticRating(displayed);
+    const QString title = displayed.title.isEmpty() ? displayed.filename : displayed.title;
+    QString subtitle = QStringLiteral("%1 - %2").arg(displayed.artistName, displayed.albumTitle);
+    const QString year = displayed.date.left(4);
     bool isNumericYear = false;
     const int yearValue = year.toInt(&isNumericYear);
     if (isNumericYear && yearValue > 0) {
         subtitle += QStringLiteral(" (%1)").arg(year);
     }
-    m_playerBar->setTrackInfo(title, subtitle, track.effectiveRating0To100);
+    m_playerBar->setTrackInfo(title, subtitle, displayed.effectiveRating0To100);
     m_ratingSyncController->presentTrack(track);
-    m_rightSidebar->setTrackInfo(track);
+    m_rightSidebar->setTrackInfo(displayed);
     // MPRIS is NOT mirrored here: AppCore's currentTrackChanged wiring owns
     // that (MprisService::setTrack re-queries the DB per call). Rating updates
     // outside a track change must push it explicitly at the call site.
@@ -5596,23 +5607,68 @@ void MainWindow::startArtistRadio(const QString &artist)
 void MainWindow::applyTrackFlag(const Track &track, const QString &flag, bool on)
 {
     if (track.path.isEmpty()) return;
+    const auto key = qMakePair(track.path, flag);
     const auto edit = ++m_flagWriteEpoch;
-    m_core->queryValue(this, [path = track.path, flag, on](AppCore &core) {
-        QStringList changedPaths;
-        if (!core.setTrackFlagForSong(path, flag, on, &changedPaths)) return QStringList{};
-        return changedPaths;
-    }, [this, edit, flag, on](Async::Result<QStringList> result) {
-        if (!result.ok() || result.value->isEmpty()) {
-            statusBar()->showMessage(QStringLiteral("Could not update taste control"), 4000);
-            return;
-        }
-        const auto committed = ++m_flagWriteEpoch;
-        for (const auto &path : *result.value) {
-            auto &write = m_trackFlagWrites[path][flag];
-            if (edit < write.edit) continue;
-            write = {edit, committed};
-            m_trackFlags[path][flag] = on;
-        }
+    auto it = m_pendingFlagEdits.find(key);
+    if (it == m_pendingFlagEdits.end()) {
+        PendingFlagEdit entry;
+        entry.confirmed = cachedTrackFlag(track.path, flag);
+        entry.desired = on;
+        entry.editEpoch = edit;
+        it = m_pendingFlagEdits.insert(key, entry);
+    } else {
+        it->desired = on;
+        it->editEpoch = edit;
+    }
+    m_trackFlags[track.path][flag] = on;
+    m_trackFlagWrites[track.path][flag] = {edit, edit};
+    if (!it->inFlight) dispatchTrackFlagEdit(key);
+}
+
+void MainWindow::dispatchTrackFlagEdit(const QPair<QString, QString> &key)
+{
+    auto it = m_pendingFlagEdits.find(key);
+    if (it == m_pendingFlagEdits.end() || it->inFlight) return;
+    it->inFlight = true;
+    it->inFlightValue = it->desired;
+    const auto edit = it->editEpoch;
+    const QString path = key.first;
+    const QString flag = key.second;
+    const bool value = it->inFlightValue;
+    m_core->post([receiver = QPointer(this), key, path, flag, value, edit](AppCore &core) {
+        core.setTrackFlagForSongAsync(path, flag, value,
+            [receiver, key, flag, value, edit](bool ok, QStringList changedPaths) {
+                if (!receiver) return;
+                QMetaObject::invokeMethod(receiver,
+                    [receiver, key, flag, value, edit, ok, changedPaths = std::move(changedPaths)]() {
+                        if (!receiver) return;
+                        auto active = receiver->m_pendingFlagEdits.find(key);
+                        if (active == receiver->m_pendingFlagEdits.end()) return;
+                        active->inFlight = false;
+                        if (!ok || changedPaths.isEmpty()) {
+                            const bool rollback = active->confirmed;
+                            receiver->m_pendingFlagEdits.erase(active);
+                            receiver->m_trackFlags[key.first][flag] = rollback;
+                            receiver->statusBar()->showMessage(QStringLiteral("Could not update taste control"), 4000);
+                            return;
+                        }
+                        active->confirmed = value;
+                        const auto committed = ++receiver->m_flagWriteEpoch;
+                        const bool hasFollowUp = active->desired != active->confirmed;
+                        for (const auto &changed : changedPaths) {
+                            auto &write = receiver->m_trackFlagWrites[changed][flag];
+                            if (edit < write.edit) continue;
+                            write = {edit, committed};
+                            if (changed == key.first && hasFollowUp) continue;
+                            receiver->m_trackFlags[changed][flag] = value;
+                        }
+                        if (hasFollowUp) {
+                            receiver->dispatchTrackFlagEdit(key);
+                        } else {
+                            receiver->m_pendingFlagEdits.erase(active);
+                        }
+                    }, Qt::QueuedConnection);
+            });
     });
 }
 
@@ -5634,7 +5690,9 @@ void MainWindow::patchQueueRows(const QVector<int> &rows)
         if (row < 0 || row >= m_player->queue().size()) {
             continue;
         }
-        m_queueStore->updateTrack(row, m_player->queue().at(row));
+        Track track = m_player->queue().at(row);
+        m_ratingSyncController->applyOptimisticRating(track);
+        m_queueStore->updateTrack(row, track);
     }
     if (!rows.isEmpty()) {
         if (m_panelSearch != nullptr) {
@@ -5681,7 +5739,9 @@ void MainWindow::refreshPlaylistNowPlaying()
 
 void MainWindow::syncQueueState()
 {
-    m_queueStore->setSnapshot(m_core->snapshot().queue);
+    QueueSnapshot snapshot = m_core->snapshot().queue;
+    m_ratingSyncController->applyOptimisticRatings(snapshot.tracks);
+    m_queueStore->setSnapshot(snapshot);
     loadTrackAnnotations(m_core->snapshot().queue.tracks, m_queueAnnotationRequests);
     if (m_panelSearch) m_panelSearch->refreshPanel(MainPanelId::Queue);
     refreshQueueSourceDependentUi();
@@ -6523,6 +6583,7 @@ void MainWindow::loadTrackAnnotations(const QVector<Track> &tracks, QObject *con
         for (auto it = result.value->cbegin(); it != result.value->cend(); ++it) {
             const auto writes = m_trackFlagWrites.value(it.key());
             const auto merge = [&](const QString &flag, bool on) {
+                if (m_pendingFlagEdits.contains(qMakePair(it.key(), flag))) return;
                 if (writes.value(flag).committed <= writeEpoch) m_trackFlags[it.key()][flag] = on;
             };
             merge(QStringLiteral("never_radio"), it->neverRadio);

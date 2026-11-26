@@ -66,6 +66,10 @@ public:
     // Release all indexed records, freeing memory.
     void clear();
 
+    // Update rating0To100 in place for records matching path or Core recording.
+    // Bumps generation when any record changes so narrowing caches stay exact.
+    bool updateTrackRating(const QString &path, int rating0To100, const QString &recordingSubject = {});
+
     // Run a query and return the top-scoring results (capped at kMaxResults).
     // Empty query → empty result. When totalMatches is non-null it receives the
     // full (uncapped) number of visible matching records. hiddenMatches receives

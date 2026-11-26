@@ -41,6 +41,7 @@ public:
     void setRootPath(const QString &path);
     QString currentDirectory() const;
     void setLibraryEntries(const QStringList &directories, const QVector<Track> &tracks);
+    void updateTrackRating(const QString &path, int effectiveRating, bool hasUserRating, bool useFileFallback = true);
 
     void setKeyBindingProfileName(const QString &name);
     void setKeyBindingOverrides(const KeyBindingOverrides &overrides);

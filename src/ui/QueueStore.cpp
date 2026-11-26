@@ -25,17 +25,23 @@ void QueueStore::updateTrack(int row, const Track &track)
     emit trackChanged(row);
 }
 
-void QueueStore::updateTrackRating(const QString &path, int rating0To100, bool hasUserRating)
+void QueueStore::updateTrackRating(const QString &path, int rating0To100, bool hasUserRating,
+                                   bool useFileFallback, const QString &recordingSubject)
 {
     // Per-row patch so a rating edit doesn't reset the whole queue model
     // (which drops scroll position and selection in the queue views).
     for (int row = 0; row < m_tracks.size(); ++row) {
         Track &track = m_tracks[row];
-        if (track.path != path) {
+        const bool pathMatch = !path.isEmpty() && track.path == path;
+        const bool subjectMatch = !recordingSubject.isEmpty() && track.localCatalogue
+            && (track.localCatalogue->recording == recordingSubject
+                || track.localCatalogue->canonicalRecording == recordingSubject
+                || track.localCatalogue->observedRecording == recordingSubject);
+        if (!pathMatch && !subjectMatch) {
             continue;
         }
         track.hasUserRating = hasUserRating;
-        track.effectiveRating0To100 = hasUserRating ? rating0To100 : track.rating0To100;
+        track.effectiveRating0To100 = (hasUserRating || !useFileFallback) ? rating0To100 : track.rating0To100;
         emit trackChanged(row);
     }
 }

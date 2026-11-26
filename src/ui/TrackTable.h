@@ -39,9 +39,10 @@ public:
     void setHeaderHeight(int height);
     int sortColumn() const;
     Qt::SortOrder sortOrder() const;
-    // In-place rating patch for the row(s) matching this path; avoids a full
-    // setTracks() rebuild when a rating is edited or synced. No-op if absent.
-    void updateTrackRating(const QString &path, int effectiveRating, bool hasUserRating);
+    // In-place rating patch for the row(s) matching this path or Core recording;
+    // avoids a full setTracks() rebuild when a rating is edited or synced. No-op if absent.
+    void updateTrackRating(const QString &path, int effectiveRating, bool hasUserRating,
+                           const QString &recordingSubject = {});
     // Selects and scrolls to the row whose track has this path. Returns false
     // when the path is not in the current rows.
     bool selectTrackByPath(const QString &path);

@@ -22,6 +22,27 @@ void SearchResultsModel::clear()
     endResetModel();
 }
 
+bool SearchResultsModel::updateTrackRating(const QString &path, int rating0To100, const QString &recordingSubject)
+{
+    if (path.isEmpty() && recordingSubject.isEmpty()) return false;
+    bool changed = false;
+    for (int row = 0; row < m_results.size(); ++row) {
+        Search::SearchRecord &rec = m_results[row].rec;
+        const bool pathMatch = !path.isEmpty() && rec.path == path;
+        const bool subjectMatch = !recordingSubject.isEmpty() && rec.localCatalogue
+            && (rec.localCatalogue->recording == recordingSubject
+                || rec.localCatalogue->canonicalRecording == recordingSubject
+                || rec.localCatalogue->observedRecording == recordingSubject);
+        if (!pathMatch && !subjectMatch) continue;
+        if (rec.rating0To100 == rating0To100) continue;
+        rec.rating0To100 = rating0To100;
+        const QModelIndex idx = index(row);
+        emit dataChanged(idx, idx, {SearchRecordRole, Qt::DisplayRole});
+        changed = true;
+    }
+    return changed;
+}
+
 int SearchResultsModel::rowCount(const QModelIndex &parent) const
 {
     if (parent.isValid()) return 0;

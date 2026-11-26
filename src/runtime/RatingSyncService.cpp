@@ -13,9 +13,16 @@
 #include <utility>
 
 RatingSyncService::RatingSyncService(StoreFile databasePath, Database &database, PlayerCore &player, QObject *parent, bool isolated)
-    : QObject(parent), m_isolated(isolated), m_databasePath(std::move(databasePath)), m_database(database), m_player(player) {}
-RatingSyncService::~RatingSyncService() { Q_ASSERT(!running()); }
-bool RatingSyncService::running() const { return m_thread || (m_publication && m_publication->running()); }
+    : QObject(parent), m_isolated(isolated), m_databasePath(std::move(databasePath)), m_database(database), m_player(player)
+{
+    m_coreReadPool.setMaxThreadCount(1);
+}
+RatingSyncService::~RatingSyncService()
+{
+    m_coreReadPool.waitForDone();
+    Q_ASSERT(!running());
+}
+bool RatingSyncService::running() const { return m_thread || m_activeCoreReads > 0 || (m_publication && m_publication->running()); }
 void RatingSyncService::setLocalSource(bool local) { m_local = local; }
 void RatingSyncService::bindCoreOwner(muzaiten::domain::DomainCoordinator &owner)
 {
@@ -24,7 +31,9 @@ void RatingSyncService::bindCoreOwner(muzaiten::domain::DomainCoordinator &owner
     m_publication = new CoreRatingWorker(owner, this);
     connect(m_publication, &CoreRatingWorker::notice, this, &RatingSyncService::notice);
     connect(m_publication, &CoreRatingWorker::changed, this, &RatingSyncService::queueChanged);
-    connect(m_publication, &CoreRatingWorker::stopped, this, &RatingSyncService::stopped);
+    connect(m_publication, &CoreRatingWorker::stopped, this, [this] {
+        if (!running()) emit stopped();
+    });
 }
 
 void RatingSyncService::startCoreRatingWorker()
@@ -72,11 +81,11 @@ void RatingSyncService::selectTrackForRating(QString path, std::function<void(Tr
 }
 
 void RatingSyncService::applyIsolatedRating(const Track &track, int rating, std::function<void(RatingEditAck)> reply,
-    QString surface, std::function<bool()> stillCurrent, std::optional<std::vector<std::string>> expectedHeads,
-    QString expectedSubject)
+    QString surface, std::function<bool()>, std::optional<std::vector<std::string>> expectedHeads,
+    QString expectedSubject, bool immediateRead)
 {
     using namespace muzaiten::domain;
-    const auto reject = [reply](QString error) { reply({std::move(error), {}, {}, {}, -1}); };
+    const auto reject = [reply](QString error) { reply({std::move(error), {}, {}, {}, -1, {}}); };
     if (m_stopping || !m_coreOwner || rating < -1 || rating > 100) {
         reject(QStringLiteral("Core recording rating is unavailable"));
         return;
@@ -87,83 +96,142 @@ void RatingSyncService::applyIsolatedRating(const Track &track, int rating, std:
         return;
     }
     const auto path = nativePath.toStdString();
-    auto selected = std::make_shared<std::optional<RatingSelection>>();
-    auto previous = std::make_shared<std::optional<unsigned>>();
-    const auto id = muzaiten::musicdata::TypeId::mint("edit").format();
-    const auto at = QDateTime::currentMSecsSinceEpoch();
+    const auto corePath = m_coreOwner->ratingCorePath();
+    const auto held = *track.localFile;
     const auto recording = !expectedSubject.isEmpty()
         ? expectedSubject.toStdString()
         : (track.localCatalogue ? track.localCatalogue->recording.toStdString() : std::string{});
-    auto read = m_coreOwner->readPair(this, [path, selected, previous, held = *track.localFile, recording]
-        (const PairedRead &snapshot, const auto &) -> CoreResult<void> {
-        auto selection = snapshot.core.ratingSelection(path);
+
+    struct PreparedRating {
+        std::optional<RatingSelection> selected;
+        std::optional<unsigned> previous;
+    };
+    const auto readCore = [corePath, path, held, recording]() -> CoreResult<PreparedRating> {
+        const auto core = CoreStore::open(corePath);
+        if (!core) return std::unexpected(core.error());
+        auto selection = core->ratingSelection(path);
         if (!selection) return std::unexpected(selection.error());
+        PreparedRating prepared;
         if (*selection) {
             auto &current = **selection;
-            if (current.file != held.id.toStdString() || current.version != held.placementVersion
-                || scanPathWitness(path) != held.observed)
+            const auto liveWitness = scanPathWitness(path);
+            const bool witnessCurrent = [&] {
+                if (!liveWitness) return false;
+                if (current.version == held.placementVersion)
+                    return *liveWitness == held.observed && (!current.selectedSource || *liveWitness == *current.selectedSource);
+                if (current.version < held.placementVersion) return false;
+                if (!current.selectedSource || *liveWitness != *current.selectedSource) return false;
+                const auto published = core->isRatingPublicationSuccessor(current.file, held.observed, *liveWitness);
+                return published && *published;
+            }();
+            if (current.file != held.id.toStdString() || !witnessCurrent)
                 return std::unexpected(CoreError{CoreErrorCode::StaleRevision, "The selected file changed before the rating edit"});
             if (!recording.empty()) {
-                const auto group = snapshot.core.canonical(AliasRelation::SameAs, recording);
+                const auto group = core->canonical(AliasRelation::SameAs, recording);
                 if (!group) return std::unexpected(group.error());
                 if (!std::ranges::binary_search(group->members, current.recording))
                     return std::unexpected(CoreError{CoreErrorCode::StaleRevision, "The selected recording binding changed"});
             }
-            current.selectedSource = held.observed;
+            current.selectedSource = *liveWitness;
             const std::array subjects{current.recording};
-            if (const auto views = snapshot.core.personalViews(current.listener, subjects); views && !views->empty())
-                *previous = views->front().active.score;
+            if (const auto views = core->personalViews(current.listener, subjects); views && !views->empty())
+                prepared.previous = views->front().active.score;
+            prepared.selected = std::move(current);
         }
-        *selected = std::move(*selection);
-        return {};
-    }, [this, selected, previous, reply, reject, id, at, rating, track, recording, surface = std::move(surface),
-        stillCurrent = std::move(stillCurrent), expectedHeads = std::move(expectedHeads)](CoreResult<PairedCut> result) {
-        if (!result) {
-            reject(QString::fromStdString(result.error().detail));
+        return prepared;
+    };
+
+    auto submitPrepared = std::make_shared<std::function<void(CoreResult<PreparedRating>, bool)>>();
+    *submitPrepared = [this, submitPrepared, readCore, reply, reject, rating, track, recording,
+        surface = std::move(surface), expectedHeads = std::move(expectedHeads)](CoreResult<PreparedRating> prepared, bool retried) mutable {
+        if (!prepared) {
+            reject(QString::fromStdString(prepared.error().detail));
             return;
         }
-        if (!*selected || !m_coreOwner || m_stopping) {
+        if (!prepared->selected || !m_coreOwner || m_stopping) {
             reject(QStringLiteral("The selected file has no current accepted Core recording"));
             return;
         }
-        if (stillCurrent && !stillCurrent()) {
-            reject(QStringLiteral("Queue changed before the rating could be committed"));
-            return;
-        }
+        const auto selected = std::make_shared<RatingSelection>(std::move(*prepared->selected));
+        const auto previous = prepared->previous;
+        const auto id = muzaiten::musicdata::TypeId::mint("edit").format();
+        const auto at = QDateTime::currentMSecsSinceEpoch();
         const RatingEdit value{rating < 0 ? std::nullopt : std::optional(static_cast<unsigned>(rating))};
         const auto subject = recording.empty() ? std::nullopt : std::optional<std::string>(recording);
-        auto sent = m_coreOwner->submit(this, {id, EditLocalRating{**selected, at, value, expectedHeads, subject}, {}},
-            [this, reply, reject, selected, previous, id, track, surface, rating](CoreResult<CoreCommandOutcome> saved) {
+        auto sent = m_coreOwner->submit(this, {id, EditLocalRating{*selected, at, value, expectedHeads, subject}, {}},
+            [this, submitPrepared, readCore, reply, reject, selected, previous, id, track, surface, rating, retried]
+                (CoreResult<CoreCommandOutcome> saved) {
                 if (!saved) {
+                    // Retry once if a concurrent rating tag publication advanced the
+                    // placement version between the Core-only pre-read and commit.
+                    if (!retried && !m_stopping && m_coreOwner
+                        && saved.error().code == CoreErrorCode::StaleRevision
+                        && saved.error().detail != "Personal annotations changed before the edit"
+                        && saved.error().detail != "The selected recording binding changed") {
+                        auto refreshed = readCore();
+                        if (refreshed && refreshed->selected && refreshed->selected->version > selected->version) {
+                            (*submitPrepared)(std::move(refreshed), true);
+                            return;
+                        }
+                    }
                     reject(QString::fromStdString(saved.error().detail));
                     return;
                 }
                 if (!saved->replayed && !saved->revisions.empty()) {
-                    const int explicitScore = *previous ? static_cast<int>(**previous) : Rating::unset;
-                    const int effectiveScore = *previous ? explicitScore : track.effectiveRating0To100;
-                    emit ratingEvent({track, previous->has_value(), explicitScore, effectiveScore,
+                    const int explicitScore = previous ? static_cast<int>(*previous) : Rating::unset;
+                    const int effectiveScore = previous ? explicitScore : track.effectiveRating0To100;
+                    emit ratingEvent({track, previous.has_value(), explicitScore, effectiveScore,
                         rating, surface, QString::fromStdString(saved->revisions.front())});
                 }
                 const auto &displayPath = track.path;
-                if (scanPathWitness(QFile::encodeName(displayPath).toStdString()) == (*selected)->selectedSource) {
+                if (scanPathWitness(QFile::encodeName(displayPath).toStdString()) == selected->selectedSource) {
                     m_player.updateTrackRating(displayPath, rating, rating >= 0, /*useFileFallback=*/false);
                     emit ratingChanged(displayPath, rating, rating >= 0);
                 }
                 emit queueChanged();
                 startCoreRatingWorker();
-                reply({{}, QString::fromStdString(id), QString::fromStdString((*selected)->file),
-                    QString::fromStdString((*selected)->recording), rating});
+                reply({{}, QString::fromStdString(id), QString::fromStdString(selected->file),
+                    QString::fromStdString(selected->recording), rating, std::move(saved->revisions)});
             });
         if (!sent) reject(QString::fromStdString(sent.error().detail));
+    };
+
+    if (immediateRead) {
+        (*submitPrepared)(readCore(), false);
+        return;
+    }
+    ++m_activeCoreReads;
+    m_coreReadPool.start([this, guard = QPointer(this), readCore, submitPrepared, reject]() mutable {
+        auto prepared = readCore();
+        if (!guard) return;
+        QMetaObject::invokeMethod(guard, [this, guard, prepared = std::move(prepared), submitPrepared, reject]() mutable {
+            if (!guard) return;
+            --m_activeCoreReads;
+            if (m_stopping) {
+                reject(QStringLiteral("Core recording rating is unavailable"));
+                if (!running()) emit stopped();
+                return;
+            }
+            (*submitPrepared)(std::move(prepared), false);
+        }, Qt::QueuedConnection);
     });
-    if (!read) reject(QString::fromStdString(read.error().detail));
 }
 
 void RatingSyncService::editPersonalAnnotation(QString subject, const QString &preference, int rating,
     std::optional<std::vector<std::string>> expectedHeads, std::function<void(QString, QString)> reply)
 {
+    editPersonalAnnotation(std::move(subject), preference, rating, std::move(expectedHeads),
+        [reply = std::move(reply)](QString id, std::vector<std::string>, QString error) {
+            reply(std::move(id), std::move(error));
+        });
+}
+
+void RatingSyncService::editPersonalAnnotation(QString subject, const QString &preference, int rating,
+    std::optional<std::vector<std::string>> expectedHeads,
+    std::function<void(QString, std::vector<std::string>, QString)> reply)
+{
     using namespace muzaiten::domain;
-    const auto reject = [reply](const QString &why) { reply({}, why); };
+    const auto reject = [reply](const QString &why) { reply({}, {}, why); };
     if (!m_coreOwner || m_stopping) return reject(QStringLiteral("Core annotations are unavailable"));
     if (subject.isEmpty()) return reject(QStringLiteral("Select an accepted Core subject"));
     const auto core = CoreStore::open(m_coreOwner->ratingCorePath());
@@ -191,7 +259,7 @@ void RatingSyncService::editPersonalAnnotation(QString subject, const QString &p
     const auto result = m_coreOwner->submit(this, CoreCommand{id, std::move(edit), {}},
         [reply, reject, id](CoreResult<CoreCommandOutcome> saved) {
             if (!saved) return reject(QString::fromStdString(saved.error().detail));
-            reply(QString::fromStdString(id), {});
+            reply(QString::fromStdString(id), std::move(saved->revisions), {});
         });
     if (!result) reject(QString::fromStdString(result.error().detail));
 }
@@ -437,5 +505,5 @@ void RatingSyncService::shutdown()
         return;
     }
     if (m_worker) m_worker->cancel();
-    if (!m_thread) emit stopped();
+    if (!running()) emit stopped();
 }

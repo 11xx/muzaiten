@@ -342,7 +342,7 @@ public:
         const std::optional<std::vector<std::string>> &enabledRoots,
         const LocalDirectoryVisitor &visit, const std::function<bool()> &cancelled = {}) const;
     CoreResult<void> visitLocalFile(std::string_view path, const FilePlacementHandle &file,
-        const std::function<void(const LocalDirectoryFile &)> &visit) const;
+        const std::function<void(const LocalDirectoryFile &)> &visit, bool allowNewerVersion = false) const;
     CoreResult<void> visitCapturedLocalFile(std::string_view path, const std::optional<ScanReadWitness> &expected,
         const std::function<void(const LocalDirectoryFile &)> &visit) const;
 
@@ -436,6 +436,8 @@ public:
         const std::optional<std::vector<std::string>> &enabledRoots,
         const std::function<void(const LocalDirectoryFile &)> &visit, const std::function<bool()> &cancelled) const;
     CoreResult<bool> fileBindingWorkReady(const ApplyFileBindings &policy) const;
+    CoreResult<bool> isRatingPublicationSuccessor(std::string_view fileId,
+        const ScanReadWitness &heldWitness, const ScanReadWitness &liveWitness) const;
     CoreResult<AssertionHeads> annotationHeads(const AnnotationKey &key, AssertionTrust trust = {}) const;
     CoreResult<AliasGroup> canonical(AliasRelation relation, std::string_view member,
         AssertionTrust trust = {}) const;

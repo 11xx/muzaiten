@@ -400,6 +400,21 @@ void SearchView::forceRefresh()
     invalidateIndex(m_dbPath, true);
 }
 
+void SearchView::updateTrackRating(const QString &path, int rating0To100, const QString &recordingSubject,
+                                   bool persistCache)
+{
+    if (m_model) {
+        m_model->updateTrackRating(path, rating0To100, recordingSubject);
+    }
+    if (m_worker) {
+        QMetaObject::invokeMethod(m_worker, "updateTrackRating", Qt::QueuedConnection,
+                                  Q_ARG(QString, path),
+                                  Q_ARG(int, rating0To100),
+                                  Q_ARG(QString, recordingSubject),
+                                  Q_ARG(bool, persistCache));
+    }
+}
+
 void SearchView::setRankConfig(const Search::RankConfig &config)
 {
     m_rankConfig = config;
@@ -445,6 +460,11 @@ void SearchView::setupWorker(const StoreFile &dbPath)
     });
     connect(m_worker, &Search::SearchWorker::resultsReady,
             this, &SearchView::onResultsReady, Qt::QueuedConnection);
+    connect(m_worker, &Search::SearchWorker::ratingsUpdated, this, [this] {
+        if (m_indexLoaded && !m_searchBox->text().trimmed().isEmpty()) {
+            submitQuery();
+        }
+    }, Qt::QueuedConnection);
 
     connect(m_workerThread, &QThread::finished, m_worker, &QObject::deleteLater);
     connect(m_workerThread, &QThread::finished, m_workerThread, &QObject::deleteLater);

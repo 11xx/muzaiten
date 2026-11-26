@@ -41,6 +41,7 @@
 #include "ui/PlaylistImportDialog.h"
 #include "ui/PlaylistView.h"
 #include "ui/PlayerBar.h"
+#include "ui/RatingSyncController.h"
 #include "ui/StarRating.h"
 #include "ui/QueueScreen.h"
 #include "ui/QueueTable.h"
@@ -184,6 +185,32 @@ bool retagAudio(const QString &path, const char *performer, const char *release 
     auto tags = file.file()->properties();
     tags.replace("ARTIST", TagLib::StringList{TagLib::String(performer)});
     if (release) tags.replace("ALBUM", TagLib::StringList{TagLib::String(release)});
+    return file.file()->setProperties(tags).isEmpty() && file.file()->save();
+}
+
+bool taggedFlac(const QString &path, const char *release, const char *title = "Published title",
+    const char *position = "1/2", const char *medium = "1/1")
+{
+    if (!QDir().mkpath(QFileInfo(path).absolutePath())) return false;
+    QProcess ffmpeg;
+    ffmpeg.start(u"ffmpeg"_s, {u"-y"_s, u"-v"_s, u"error"_s, u"-f"_s, u"lavfi"_s,
+        u"-i"_s, u"sine=frequency=440:sample_rate=48000"_s,
+        u"-t"_s, u"0.15"_s, u"-threads"_s, u"1"_s, u"-c:a"_s, u"flac"_s, path});
+    if (!ffmpeg.waitForFinished(10000) || ffmpeg.exitCode() != 0) return false;
+    const auto native = QFile::encodeName(path);
+    TagLib::FileRef file(native.constData(), false);
+    if (file.isNull()) return false;
+    TagLib::PropertyMap tags;
+    tags.insert("TITLE", TagLib::String(title));
+    tags.insert("ARTIST", TagLib::StringList{TagLib::String("Exact performer")});
+    tags.insert("ALBUMARTIST", TagLib::String("Exact album artist"));
+    tags.insert("ALBUM", TagLib::String("Colliding edition"));
+    tags.insert("TRACKNUMBER", TagLib::String(position));
+    if (medium) tags.insert("DISCNUMBER", TagLib::String(medium));
+    if (release && *release) {
+        tags.insert("MUSICBRAINZ_ALBUMID", TagLib::String(release));
+        tags.insert("MUSICBRAINZ_TRACKID", TagLib::String("3c10733f-d445-476a-8958-6e98212c4c10"));
+    }
     return file.file()->setProperties(tags).isEmpty() && file.file()->save();
 }
 
@@ -455,6 +482,8 @@ std::atomic<int> legacyRadioStatements = 0;
 std::atomic<int> legacyRadioShapeColumns = 0;
 std::atomic_bool pauseQueueAnnotationRead = false;
 QSemaphore queueAnnotationEntered, queueAnnotationRelease;
+std::atomic_bool pauseRatingWrite = false;
+QSemaphore ratingWriteEntered, ratingWriteRelease;
 
 int traceDirectory(unsigned event, void *context, void *statement, void *)
 {
@@ -468,6 +497,12 @@ int traceDirectory(unsigned event, void *context, void *statement, void *)
         && QByteArrayView(sqlite3_db_filename(db, "main")) == QByteArrayView(legacyHistoryFile))
         ++legacyHistoryStatements;
     const QByteArrayView query(sqlite3_sql(sql));
+    if (event == SQLITE_TRACE_STMT && pauseRatingWrite
+        && query.startsWith("INSERT INTO ops_rating_intent")
+        && pauseRatingWrite.exchange(false)) {
+        ratingWriteEntered.release();
+        (void)ratingWriteRelease.tryAcquire(1, 10000);
+    }
     if (event == SQLITE_TRACE_STMT && pauseQueueAnnotationRead) {
         const bool bulkOnRuntime = query == "SELECT canonical,body FROM ops_source_group"
             && QThread::currentThread()->objectName() == u"muzaiten-runtime"_s;
@@ -598,6 +633,8 @@ private slots:
     void legacyPlaylistIngress();
     void personalRatingControls();
     void playerBarPersonalEditsSurviveFrontierAdvances();
+    void optimisticCoalescedRatingUx();
+    void ratingsAfterTagPublishAvoidRebuildsAndStaleErrors();
     void remoteMetadataRedaction();
     void coreHistoryDesktop();
     void sharingPrivacyOccurrenceExtensions();
@@ -6270,6 +6307,659 @@ void LocalFileExplorerTest::coreQueueDesktop()
     for (const auto &key : {u"queue.state"_s, u"queue.cursor"_s, u"queue.snapshots"_s})
         QCOMPARE(legacy.setting(key, u"absent"_s), u"absent"_s);
     QCOMPARE(playlistStatements.load(), 0);
+}
+
+void LocalFileExplorerTest::optimisticCoalescedRatingUx()
+{
+    using domain::PersonalState;
+    using domain::Preference;
+
+    QTemporaryDir state, media;
+    QVERIFY(state.isValid() && media.isValid());
+    const auto priorRoot = qgetenv("MUZAITEN_STATE_ROOT");
+    const QScopeGuard restore([priorRoot] {
+        qputenv("MUZAITEN_STATE_ROOT", priorRoot);
+        pauseRatingWrite = false;
+        ratingWriteRelease.release(4);
+        sqlite3_cancel_auto_extension(instrument);
+    });
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+    while (ratingWriteEntered.tryAcquire()) {}
+    while (ratingWriteRelease.tryAcquire()) {}
+    sqlite3_auto_extension(instrument);
+
+    const auto stores = StoreGeneration::select();
+    const auto generation = domain::GenerationId::mint();
+    QVERIFY(initializePair(stores.profile(), generation));
+    const auto pair = domain::HistoryPath::checked(stores.profile(), generation);
+    QVERIFY(pair);
+
+    EditionFixture edition;
+    const auto a = media.filePath(u"01-alpha.wav"_s);
+    const auto b = media.filePath(u"02-beta.wav"_s);
+    edition.firstCopies = {a};
+    edition.second = b;
+    constexpr auto mbid = "9b2a115e-82b1-4b88-90b5-1f9f0e61c710";
+    QVERIFY(taggedAudio(a, mbid, "Same opening", "1/1", "1/2"));
+    QVERIFY(taggedAudio(b, mbid, "Second medium", "1/1", "2/2"));
+    QVERIFY(seedEditions(stores.profile(), generation, media.path(), {edition}));
+
+    const auto factory = [] { return new RuntimeTest::InertPlayback; };
+    {
+        NavigationFixture setup(factory, RuntimeHost::Mode::Threaded);
+        QVERIFY2(setup.start({}, 10000, &generation), qPrintable(setup.startupError()));
+        setup.client()->post([&](AppCore &core) {
+            QVERIFY(core.database()->saveScanRoot(scanRoot(media.path())));
+        });
+        QVERIFY(setup.drain());
+        QVERIFY(awaitScan(setup, media.path()));
+        QVERIFY(setup.shutdown());
+    }
+
+    const auto first = edition.recording1.toStdString();
+    const auto second = edition.recording2.toStdString();
+    const auto held = [&](const std::string &subject) {
+        const auto core = domain::CoreStore::open(pair->corePath());
+        const auto install = core->installation();
+        const std::array subjects{subject};
+        auto view = core->personalViews(install->listener, subjects);
+        return std::move(view->front());
+    };
+    const auto coreFile = QDir(stores.profile().data).filePath(
+        u"generations/%1/core.sqlite"_s.arg(QString::fromStdString(generation.text())));
+    const auto countAnnotations = [&](const std::string &subject, const char *kind) -> int {
+        sqlite3 *db = nullptr;
+        if (sqlite3_open_v2(QFile::encodeName(coreFile).constData(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+            if (db) sqlite3_close(db);
+            return -1;
+        }
+        const QScopeGuard closeDb([db] { sqlite3_close(db); });
+        sqlite3_stmt *stmt = nullptr;
+        const char *sql =
+            "SELECT COUNT(*) FROM annotation a "
+            "JOIN annotation_key k ON k.k = a.k "
+            "JOIN identity s ON s.rid = k.subject_rid "
+            "WHERE s.public_id = ?1 AND k.kind = ?2";
+        if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) return -1;
+        const QScopeGuard closeStmt([stmt] { sqlite3_finalize(stmt); });
+        sqlite3_bind_text(stmt, 1, subject.c_str(), static_cast<int>(subject.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 2, kind, -1, SQLITE_STATIC);
+        return sqlite3_step(stmt) == SQLITE_ROW ? sqlite3_column_int(stmt, 0) : -1;
+    };
+    const auto countRatingIntents = [&]() -> int {
+        sqlite3 *db = nullptr;
+        if (sqlite3_open_v2(QFile::encodeName(coreFile).constData(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+            if (db) sqlite3_close(db);
+            return -1;
+        }
+        const QScopeGuard closeDb([db] { sqlite3_close(db); });
+        sqlite3_stmt *stmt = nullptr;
+        if (sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM ops_rating_intent", -1, &stmt, nullptr) != SQLITE_OK) return -1;
+        const QScopeGuard closeStmt([stmt] { sqlite3_finalize(stmt); });
+        return sqlite3_step(stmt) == SQLITE_ROW ? sqlite3_column_int(stmt, 0) : -1;
+    };
+    const auto starPoint = [](int score) {
+        return QPoint(10 + (score / 10 - 1) * 9, 11);
+    };
+
+    {
+        NavigationFixture desktop(factory, RuntimeHost::Mode::Threaded);
+        QVERIFY2(desktop.start({}, 10000, &generation), qPrintable(desktop.startupError()));
+        desktop.showWindow();
+        desktop.window()->resize(1160, 760);
+        desktop.window()->activateWindow();
+
+        auto *sync = desktop.window()->findChild<RatingSyncController *>();
+        auto *table = desktop.window()->findChild<TrackTable *>();
+        auto *grid = desktop.window()->findChild<AlbumGrid *>();
+        auto *queue = desktop.window()->findChild<QueueTable *>();
+        auto *strip = desktop.window()->findChild<QWidget *>(u"playerRating"_s);
+        auto *heart = desktop.window()->findChild<QToolButton *>(u"playerPreference"_s);
+        auto *clearDislike = desktop.window()->findChild<QToolButton *>(u"playerClearDislike"_s);
+        QVERIFY(sync && table && grid && queue && strip && heart && clearDislike);
+        auto *queueRows = queue->findChild<QTableView *>();
+        QVERIFY(queueRows);
+
+        QTRY_COMPARE(grid->rowCount(), 1);
+        grid->setCurrentRow(0);
+        grid->activateCurrentAlbum();
+        QTRY_COMPARE(table->rowCount(), 2);
+        const Track trackA = panelTrack(table, 0);
+        const Track trackB = panelTrack(table, 1);
+        QVERIFY(trackA.localFile && trackB.localFile);
+
+        // Create and populate a Core playlist containing track A so PlaylistView updates are observed too.
+        QString playlistId;
+        {
+            QObject context;
+            PlaylistItem item;
+            item.recordingId = edition.recording1;
+            item.boundSourceId = trackA.localFile->id;
+            item.titleSnapshot = trackA.title;
+            QString error;
+            desktop.client()->submitPlaylist(&context, {domain::CreatePlaylist{.name = "Optimistic Check",
+                .description = {}, .occurrences = {LocalCatalogue::playlistInput(item)}}},
+                [&](QString id, QStringList, QString failure) { playlistId = id; error = failure; });
+            QTRY_VERIFY(!playlistId.isEmpty() || !error.isEmpty());
+            QVERIFY2(error.isEmpty(), qPrintable(error));
+        }
+        QVERIFY(triggerShortcut(desktop.window(), u"5"_s));
+        auto *playlistView = desktop.window()->findChild<PlaylistView *>();
+        QVERIFY(playlistView);
+        playlistView->selectCoreOccurrence(playlistId, {});
+        QTRY_COMPARE(playlistView->corePlaylistId(playlistView->currentPlaylistId()), playlistId);
+        auto *playlistTable = playlistView->findChild<QTableView *>(u"PlaylistItemTable"_s);
+        QVERIFY(playlistTable);
+        QTRY_COMPARE(playlistTable->model()->rowCount(), 1);
+        QVERIFY(triggerShortcut(desktop.window(), u"2"_s));
+
+        // Queue and play track A.
+        desktop.client()->post([tracks = QVector{trackA, trackB}](AppCore &core) {
+            core.player()->resetQueue(tracks);
+            core.player()->playAt(0, false, true);
+        });
+        QTRY_COMPARE(desktop.client()->player()->currentTrack().path, a);
+        QTRY_VERIFY(heart->isVisible());
+        QTRY_COMPARE(queueRows->model()->rowCount(), 2);
+
+        sync->setEditDebounceMs(220);
+
+        // 1. Immediate optimistic UI across PlayerBar, TrackTable, QueueTable, and PlaylistView before commit.
+        QCOMPARE(countAnnotations(first, "rating/1"), 0);
+        QCOMPARE(countRatingIntents(), 0);
+        QTest::mouseClick(strip, Qt::LeftButton, Qt::NoModifier, starPoint(100));
+        QVERIFY2(strip->toolTip().contains(u"100/100"_s), qPrintable(strip->toolTip()));
+        QCOMPARE(table->model()->index(0, 0).data(Qt::ToolTipRole).toString(), u"100/100"_s);
+        QCOMPARE(queueRows->model()->index(0, 3).data(Qt::ToolTipRole).toString(), u"100/100"_s);
+        QCOMPARE(playlistTable->model()->index(0, 5).data().toInt(), 100);
+        QVERIFY(sync->hasPendingEdits());
+        QCOMPARE(countAnnotations(first, "rating/1"), 0);
+
+        QTRY_VERIFY_WITH_TIMEOUT(!sync->hasPendingEdits(), 5000);
+        QTRY_COMPARE(held(first).active.score, std::optional<unsigned>(100));
+        QCOMPARE(countAnnotations(first, "rating/1"), 1);
+        QCOMPARE(countRatingIntents(), 1);
+
+        // 2. 5 -> 4 -> 5 before debounce expires is a true no-op (0 Core writes, 0 rating intents).
+        QTest::mouseClick(strip, Qt::LeftButton, Qt::NoModifier, starPoint(80));
+        QVERIFY2(strip->toolTip().contains(u"80/100"_s), qPrintable(strip->toolTip()));
+        QCOMPARE(table->model()->index(0, 0).data(Qt::ToolTipRole).toString(), u"80/100"_s);
+        QCOMPARE(queueRows->model()->index(0, 3).data(Qt::ToolTipRole).toString(), u"80/100"_s);
+        QCOMPARE(playlistTable->model()->index(0, 5).data().toInt(), 80);
+        QTest::mouseClick(strip, Qt::LeftButton, Qt::NoModifier, starPoint(100));
+        QVERIFY2(strip->toolTip().contains(u"100/100"_s), qPrintable(strip->toolTip()));
+        QCOMPARE(table->model()->index(0, 0).data(Qt::ToolTipRole).toString(), u"100/100"_s);
+        QCOMPARE(playlistTable->model()->index(0, 5).data().toInt(), 100);
+        QVERIFY(!sync->hasPendingEdits());
+        QTest::qWait(320);
+        QVERIFY(desktop.drain());
+        QCOMPARE(countAnnotations(first, "rating/1"), 1);
+        QCOMPARE(countRatingIntents(), 1);
+
+        // 3. 5 -> 3 -> 4 before debounce expires coalesces to exactly 1 Core write and 1 intent.
+        QTest::mouseClick(strip, Qt::LeftButton, Qt::NoModifier, starPoint(60));
+        QVERIFY2(strip->toolTip().contains(u"60/100"_s), qPrintable(strip->toolTip()));
+        QTest::mouseClick(strip, Qt::LeftButton, Qt::NoModifier, starPoint(80));
+        QVERIFY2(strip->toolTip().contains(u"80/100"_s), qPrintable(strip->toolTip()));
+        QTRY_VERIFY_WITH_TIMEOUT(!sync->hasPendingEdits(), 5000);
+        QTRY_COMPARE(held(first).active.score, std::optional<unsigned>(80));
+        QCOMPARE(countAnnotations(first, "rating/1"), 2);
+        QCOMPARE(countRatingIntents(), 2);
+
+        // 4. Preference optimistic UI: Like -> Clear before debounce is a no-op; Like -> Dislike coalesces to 1 write.
+        QCOMPARE(countAnnotations(first, "preference/1"), 0);
+        QTest::mouseClick(heart, Qt::LeftButton);
+        QCOMPARE(heart->accessibleName(), u"Clear like"_s);
+        QVERIFY(sync->hasPendingEdits());
+        QCOMPARE(countAnnotations(first, "preference/1"), 0);
+        QTest::mouseClick(heart, Qt::LeftButton);
+        QCOMPARE(heart->accessibleName(), u"Like"_s);
+        QVERIFY(!sync->hasPendingEdits());
+        QTest::qWait(320);
+        QVERIFY(desktop.drain());
+        QCOMPARE(countAnnotations(first, "preference/1"), 0);
+
+        QTest::mouseClick(heart, Qt::LeftButton);
+        QCOMPARE(heart->accessibleName(), u"Clear like"_s);
+        {
+            bool picked = false;
+            QTimer pick;
+            pick.setInterval(10);
+            QObject::connect(&pick, &QTimer::timeout, heart, [&] {
+                auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+                if (!menu) return;
+                for (auto *action : menu->actions()) {
+                    if (action->text() != u"Dislike"_s) continue;
+                    pick.stop();
+                    action->trigger();
+                    picked = true;
+                    menu->close();
+                    return;
+                }
+            });
+            QTimer::singleShot(3000, heart, [] {
+                if (auto *menu = QApplication::activePopupWidget()) menu->close();
+            });
+            pick.start();
+            heart->showMenu();
+            QVERIFY(picked);
+        }
+        QVERIFY(clearDislike->isVisible());
+        QTRY_VERIFY_WITH_TIMEOUT(!sync->hasPendingEdits(), 5000);
+        QTRY_VERIFY(held(first).preference.value == Preference::Dislike);
+        QCOMPARE(countAnnotations(first, "preference/1"), 1);
+
+        // 5. Release rating optimistic update on AlbumGrid.
+        sync->applyReleaseRating(edition.release, 70);
+        QVERIFY2(grid->model()->index(0, 0).data(Qt::ToolTipRole).toString().contains(u"70/100"_s),
+            qPrintable(grid->model()->index(0, 0).data(Qt::ToolTipRole).toString()));
+        QTRY_VERIFY_WITH_TIMEOUT(!sync->hasPendingEdits(), 5000);
+        QTRY_COMPARE(held(edition.release.toStdString()).active.score, std::optional<unsigned>(70));
+
+        // 6. In-flight chaining:
+        //    6a) 80 -> 40 in flight; while in flight click 60 then 40 -> 0 follow-up commits.
+        sync->setEditDebounceMs(0);
+        const int beforeInFlightA = countAnnotations(first, "rating/1");
+        pauseRatingWrite = true;
+        QTest::mouseClick(strip, Qt::LeftButton, Qt::NoModifier, starPoint(40));
+        QVERIFY(ratingWriteEntered.tryAcquire(1, 5000));
+        QTest::mouseClick(strip, Qt::LeftButton, Qt::NoModifier, starPoint(60));
+        QVERIFY2(strip->toolTip().contains(u"60/100"_s), qPrintable(strip->toolTip()));
+        QCOMPARE(table->model()->index(0, 0).data(Qt::ToolTipRole).toString(), u"60/100"_s);
+        QTest::mouseClick(strip, Qt::LeftButton, Qt::NoModifier, starPoint(40));
+        QVERIFY2(strip->toolTip().contains(u"40/100"_s), qPrintable(strip->toolTip()));
+        QCOMPARE(table->model()->index(0, 0).data(Qt::ToolTipRole).toString(), u"40/100"_s);
+        ratingWriteRelease.release();
+        QTRY_VERIFY_WITH_TIMEOUT(!sync->hasPendingEdits(), 5000);
+        QTRY_COMPARE(held(first).active.score, std::optional<unsigned>(40));
+        QVERIFY(desktop.drain());
+        QCOMPARE(countAnnotations(first, "rating/1"), beforeInFlightA + 1);
+
+        //    6b) 40 -> 80 in flight; while in flight click 60 -> chains 1 follow-up 80 -> 60 without flashing 80.
+        struct FlashGuard final : QObject {
+            QWidget *target = nullptr;
+            bool sawStale = false;
+            bool eventFilter(QObject *obj, QEvent *event) override
+            {
+                if (obj == target && event->type() == QEvent::ToolTipChange
+                    && target->toolTip().contains(u"80/100"_s)) {
+                    sawStale = true;
+                }
+                return false;
+            }
+        } flashGuard;
+        flashGuard.target = strip;
+        const int beforeInFlightB = countAnnotations(first, "rating/1");
+        desktop.window()->statusBar()->clearMessage();
+        pauseRatingWrite = true;
+        QTest::mouseClick(strip, Qt::LeftButton, Qt::NoModifier, starPoint(80));
+        QVERIFY(ratingWriteEntered.tryAcquire(1, 5000));
+        QTest::mouseClick(strip, Qt::LeftButton, Qt::NoModifier, starPoint(60));
+        QVERIFY2(strip->toolTip().contains(u"60/100"_s), qPrintable(strip->toolTip()));
+        strip->installEventFilter(&flashGuard);
+        ratingWriteRelease.release();
+        QTRY_VERIFY_WITH_TIMEOUT(!sync->hasPendingEdits(), 5000);
+        strip->removeEventFilter(&flashGuard);
+        QTRY_COMPARE(held(first).active.score, std::optional<unsigned>(60));
+        QVERIFY(!flashGuard.sawStale);
+        QVERIFY2(strip->toolTip().contains(u"60/100"_s), qPrintable(strip->toolTip()));
+        QCOMPARE(table->model()->index(0, 0).data(Qt::ToolTipRole).toString(), u"60/100"_s);
+        QCOMPARE(queueRows->model()->index(0, 3).data(Qt::ToolTipRole).toString(), u"60/100"_s);
+        QCOMPARE(playlistTable->model()->index(0, 5).data().toInt(), 60);
+        QCOMPARE(countAnnotations(first, "rating/1"), beforeInFlightB + 2);
+        QVERIFY2(desktop.window()->statusBar()->currentMessage().isEmpty(),
+            qPrintable(desktop.window()->statusBar()->currentMessage()));
+
+        // 7. Survive track switch (with optimistic overlay) and queue clearing during debounce & in-flight.
+        sync->setEditDebounceMs(600);
+        QTest::mouseClick(strip, Qt::LeftButton, Qt::NoModifier, starPoint(100));
+        QTest::mouseClick(heart, Qt::LeftButton);
+        QVERIFY(strip->toolTip().contains(u"100/100"_s));
+        QCOMPARE(heart->accessibleName(), u"Clear like"_s);
+        desktop.client()->player()->playAt(1, false, true);
+        QTRY_COMPARE(desktop.client()->player()->currentTrack().path, b);
+        desktop.client()->player()->playAt(0, false, true);
+        QTRY_COMPARE(desktop.client()->player()->currentTrack().path, a);
+        QTRY_VERIFY(strip->toolTip().contains(u"100/100"_s));
+        QCOMPARE(heart->accessibleName(), u"Clear like"_s);
+        desktop.client()->player()->resetQueue({});
+        QTRY_VERIFY(desktop.client()->snapshot().queue.tracks.isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(!sync->hasPendingEdits(), 5000);
+        QTRY_COMPARE(held(first).active.score, std::optional<unsigned>(100));
+        QTRY_VERIFY(held(first).preference.value == Preference::Like);
+        QVERIFY2(desktop.window()->statusBar()->currentMessage().isEmpty(),
+            qPrintable(desktop.window()->statusBar()->currentMessage()));
+
+        // Also clear queue while an edit is already in flight.
+        desktop.client()->post([tracks = QVector{trackA, trackB}](AppCore &core) {
+            core.player()->resetQueue(tracks);
+            core.player()->playAt(0, false, true);
+        });
+        QTRY_COMPARE(desktop.client()->player()->currentTrack().path, a);
+        QTRY_VERIFY(strip->toolTip().contains(u"100/100"_s));
+        sync->setEditDebounceMs(0);
+        pauseRatingWrite = true;
+        QTest::mouseClick(strip, Qt::LeftButton, Qt::NoModifier, starPoint(20));
+        QVERIFY(ratingWriteEntered.tryAcquire(1, 5000));
+        desktop.client()->player()->resetQueue({});
+        QTRY_VERIFY(desktop.client()->snapshot().queue.tracks.isEmpty());
+        ratingWriteRelease.release();
+        QTRY_VERIFY_WITH_TIMEOUT(!sync->hasPendingEdits(), 5000);
+        QTRY_COMPARE(held(first).active.score, std::optional<unsigned>(20));
+        QVERIFY2(desktop.window()->statusBar()->currentMessage().isEmpty(),
+            qPrintable(desktop.window()->statusBar()->currentMessage()));
+
+        // 8. Shutdown flush: rate track B with a 5s debounce and immediately shut down -> durably committed.
+        desktop.client()->post([tracks = QVector{trackA, trackB}](AppCore &core) {
+            core.player()->resetQueue(tracks);
+            core.player()->playAt(1, false, true);
+        });
+        QTRY_COMPARE(desktop.client()->player()->currentTrack().path, b);
+        QTRY_VERIFY(heart->isVisible());
+        sync->setEditDebounceMs(5000);
+        QTest::mouseClick(strip, Qt::LeftButton, Qt::NoModifier, starPoint(90));
+        QVERIFY(strip->toolTip().contains(u"90/100"_s));
+        QCOMPARE(held(second).active.state, PersonalState::Unobserved);
+        QVERIFY(desktop.shutdown());
+    }
+    QCOMPARE(held(second).active.score, std::optional<unsigned>(90));
+
+    // 9. Graceful rollback on genuine error (externally modified file) across all visible views.
+    {
+        NavigationFixture desktop(factory, RuntimeHost::Mode::Threaded);
+        QVERIFY2(desktop.start({}, 10000, &generation), qPrintable(desktop.startupError()));
+        desktop.showWindow();
+        desktop.window()->resize(1160, 760);
+        desktop.window()->activateWindow();
+
+        auto *sync = desktop.window()->findChild<RatingSyncController *>();
+        auto *table = desktop.window()->findChild<TrackTable *>();
+        auto *grid = desktop.window()->findChild<AlbumGrid *>();
+        auto *queue = desktop.window()->findChild<QueueTable *>();
+        auto *strip = desktop.window()->findChild<QWidget *>(u"playerRating"_s);
+        QVERIFY(sync && table && grid && queue && strip);
+        auto *queueRows = queue->findChild<QTableView *>();
+        QVERIFY(queueRows);
+
+        QTRY_COMPARE(grid->rowCount(), 1);
+        grid->setCurrentRow(0);
+        grid->activateCurrentAlbum();
+        QTRY_COMPARE(table->rowCount(), 2);
+        const int rowB = panelTrack(table, 0).path == b ? 0 : 1;
+        QCOMPARE(panelTrack(table, rowB).path, b);
+        const QVector tracks{panelTrack(table, 1 - rowB), panelTrack(table, rowB)};
+        desktop.client()->post([tracks](AppCore &core) {
+            core.player()->resetQueue(tracks);
+            core.player()->playAt(1, false, true);
+        });
+        QTRY_COMPARE(desktop.client()->player()->currentTrack().path, b);
+        QTRY_VERIFY(strip->toolTip().contains(u"90/100"_s));
+        QTRY_COMPARE(table->model()->index(rowB, 0).data(Qt::ToolTipRole).toString(), u"90/100"_s);
+        QTRY_COMPARE(queueRows->model()->index(1, 3).data(Qt::ToolTipRole).toString(), u"90/100"_s);
+
+        sync->setEditDebounceMs(40);
+        QVERIFY(retagAudio(b, "Modified after selection"));
+        desktop.window()->statusBar()->clearMessage();
+        QTest::mouseClick(strip, Qt::LeftButton, Qt::NoModifier, starPoint(30));
+        QVERIFY(strip->toolTip().contains(u"30/100"_s));
+        QCOMPARE(table->model()->index(rowB, 0).data(Qt::ToolTipRole).toString(), u"30/100"_s);
+        QCOMPARE(queueRows->model()->index(1, 3).data(Qt::ToolTipRole).toString(), u"30/100"_s);
+
+        QTRY_VERIFY_WITH_TIMEOUT(
+            desktop.window()->statusBar()->currentMessage().contains(u"selected file changed"_s, Qt::CaseInsensitive),
+            5000);
+        const QString errorMsg = desktop.window()->statusBar()->currentMessage();
+        QVERIFY2(!errorMsg.contains(u"Generation command queue is full"_s, Qt::CaseInsensitive), qPrintable(errorMsg));
+        QVERIFY2(!errorMsg.contains(QChar(0x2014)), qPrintable(errorMsg));
+        QTRY_VERIFY(strip->toolTip().contains(u"90/100"_s));
+        QCOMPARE(table->model()->index(rowB, 0).data(Qt::ToolTipRole).toString(), u"90/100"_s);
+        QCOMPARE(queueRows->model()->index(1, 3).data(Qt::ToolTipRole).toString(), u"90/100"_s);
+        QCOMPARE(held(second).active.score, std::optional<unsigned>(90));
+        QVERIFY(desktop.shutdown());
+    }
+}
+
+void LocalFileExplorerTest::ratingsAfterTagPublishAvoidRebuildsAndStaleErrors()
+{
+    using domain::PersonalState;
+    using domain::RatingIntentState;
+
+    QTemporaryDir state, media;
+    QVERIFY(state.isValid() && media.isValid());
+    const auto priorRoot = qgetenv("MUZAITEN_STATE_ROOT");
+    const QScopeGuard restore([priorRoot] {
+        qputenv("MUZAITEN_STATE_ROOT", priorRoot);
+        catalogueTrace.measure = false;
+        sqlite3_cancel_auto_extension(instrument);
+    });
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+    sqlite3_auto_extension(instrument);
+
+    const auto stores = StoreGeneration::select();
+    const auto generation = domain::GenerationId::mint();
+    QVERIFY(initializePair(stores.profile(), generation));
+    const auto pair = domain::HistoryPath::checked(stores.profile(), generation);
+    QVERIFY(pair);
+
+    EditionFixture edition;
+    const auto a = media.filePath(u"01-published.flac"_s);
+    const auto b = media.filePath(u"02-control.flac"_s);
+    edition.firstCopies = {a};
+    edition.second = b;
+    constexpr auto mbid = "42fa6c10-5b8d-44be-a6a8-8b2f0b6c9411";
+    QVERIFY(taggedFlac(a, mbid, "Same opening", "1/1", "1/2"));
+    QVERIFY(taggedFlac(b, mbid, "Second medium", "1/1", "2/2"));
+    QVERIFY(seedEditions(stores.profile(), generation, media.path(), {edition}));
+
+    const auto factory = [] { return new RuntimeTest::InertPlayback; };
+    {
+        NavigationFixture setup(factory, RuntimeHost::Mode::Threaded);
+        QVERIFY2(setup.start({}, 10000, &generation), qPrintable(setup.startupError()));
+        setup.client()->post([&](AppCore &core) {
+            QVERIFY(core.database()->saveScanRoot(scanRoot(media.path())));
+        });
+        QVERIFY(setup.drain());
+        QVERIFY(awaitScan(setup, media.path()));
+        QVERIFY(setup.shutdown());
+    }
+
+    const auto first = edition.recording1.toStdString();
+    const auto second = edition.recording2.toStdString();
+    const auto held = [&](const std::string &subject) {
+        const auto core = domain::CoreStore::open(pair->corePath());
+        const auto install = core->installation();
+        const std::array subjects{subject};
+        auto view = core->personalViews(install->listener, subjects);
+        return std::move(view->front());
+    };
+    const auto placementVersion = [&](const QString &path) -> std::int64_t {
+        const auto core = domain::CoreStore::open(pair->corePath());
+        const auto sel = core ? core->ratingSelection(QFile::encodeName(path).toStdString())
+                              : domain::CoreResult<std::optional<domain::RatingSelection>>(std::unexpected(core.error()));
+        return (sel && *sel) ? (*sel)->version : -1;
+    };
+    const auto catalogueRevision = [&]() -> std::int64_t {
+        const auto core = domain::CoreStore::open(pair->corePath());
+        const auto rev = core ? core->localCatalogueRevision()
+                              : domain::CoreResult<domain::LocalCatalogueRevision>(std::unexpected(core.error()));
+        return rev ? rev->revision : -1;
+    };
+    const auto latestIntentState = [&](const std::string &subject) -> std::optional<RatingIntentState> {
+        const auto view = held(subject);
+        if (view.ratings.heads.empty() || !view.ratings.heads.front().edit) return std::nullopt;
+        const auto core = domain::CoreStore::open(pair->corePath());
+        const auto rows = core->ratingIntents(*view.ratings.heads.front().edit);
+        if (!rows || rows->empty()) return std::nullopt;
+        return rows->front().target.state;
+    };
+
+    NavigationFixture desktop(factory, RuntimeHost::Mode::Threaded);
+    QVERIFY2(desktop.start({}, 10000, &generation), qPrintable(desktop.startupError()));
+    desktop.showWindow();
+    desktop.window()->resize(1160, 760);
+    desktop.window()->activateWindow();
+
+    auto *sync = desktop.window()->findChild<RatingSyncController *>();
+    auto *table = desktop.window()->findChild<TrackTable *>();
+    auto *grid = desktop.window()->findChild<AlbumGrid *>();
+    QVERIFY(sync && table && grid);
+    QTRY_COMPARE(grid->rowCount(), 1);
+    grid->setCurrentRow(0);
+    grid->activateCurrentAlbum();
+    QTRY_COMPARE(table->rowCount(), 2);
+
+    // Snapshot tracks BEFORE any rating tag publication advances placementVersion.
+    const Track prePublishA = panelTrack(table, 0);
+    const Track prePublishB = panelTrack(table, 1);
+    QCOMPARE(prePublishA.path, a);
+    QCOMPARE(prePublishB.path, b);
+    const std::int64_t initialVersionA = placementVersion(a);
+    QVERIFY(initialVersionA >= 0);
+
+    int catalogueSignals = 0;
+    QObject::connect(desktop.client(), &CoreClient::localCatalogueChanged, desktop.window(), [&] {
+        ++catalogueSignals;
+    });
+    const std::int64_t beforeRev = catalogueRevision();
+    QVERIFY(beforeRev >= 0);
+    catalogueTrace.enumerations = 0;
+    catalogueTrace.measure = true;
+
+    sync->setEditDebounceMs(0);
+    desktop.window()->statusBar()->clearMessage();
+
+    // 1. Rate track A -> wait for CoreRatingWorker to publish FLAC rating tag (advancing placementVersion).
+    sync->applyTrackRating(prePublishA, 80, u"track_table"_s);
+    QTRY_COMPARE_WITH_TIMEOUT(held(first).active.score, std::optional<unsigned>(80), 5000);
+    QTRY_COMPARE_WITH_TIMEOUT(latestIntentState(first), std::optional<RatingIntentState>(RatingIntentState::Published), 10000);
+    const std::int64_t afterFirstPublish = placementVersion(a);
+    QVERIFY2(afterFirstPublish > initialVersionA, "Tag publication should advance placement version");
+
+    // 2. Rate track A again using the STILL pre-publish Track snapshot -> succeeds and publishes cleanly.
+    sync->applyTrackRating(prePublishA, 60, u"track_table"_s);
+    QTRY_COMPARE_WITH_TIMEOUT(held(first).active.score, std::optional<unsigned>(60), 5000);
+    QTRY_COMPARE_WITH_TIMEOUT(latestIntentState(first), std::optional<RatingIntentState>(RatingIntentState::Published), 10000);
+    const std::int64_t afterSecondPublish = placementVersion(a);
+    QVERIFY(afterSecondPublish > afterFirstPublish);
+
+    // 3. Play & Queue using the STILL pre-publish Track snapshot -> zero stale-file refusal, zero browse rebuilds.
+    emit table->trackActivated(prePublishA);
+    QTRY_COMPARE_WITH_TIMEOUT(desktop.client()->player()->currentTrack().path, a, 5000);
+    emit table->addToQueueRequested({prePublishA});
+    QTRY_VERIFY_WITH_TIMEOUT(desktop.client()->snapshot().queue.tracks.size() >= 2, 5000);
+    QVERIFY2(!desktop.window()->statusBar()->currentMessage().contains(u"files have changed"_s, Qt::CaseInsensitive),
+        qPrintable(desktop.window()->statusBar()->currentMessage()));
+    QCOMPARE(catalogueSignals, 0);
+    QCOMPARE(catalogueRevision(), beforeRev);
+    QCOMPARE(catalogueTrace.enumerations.load(), 0);
+
+    // 4. Re-browsing the album still shows the published track with updated rating and zero browse rebuilds.
+    grid->activateCurrentAlbum();
+    QTRY_COMPARE(table->rowCount(), 2);
+    QTRY_COMPARE(table->model()->index(0, 0).data(Qt::ToolTipRole).toString(), u"60/100"_s);
+    QCOMPARE(catalogueTrace.enumerations.load(), 0);
+
+    // 5. Negative control: externally modifying track B without scanning MUST still refuse Play and Rating.
+    QVERIFY(retagAudio(b, "Externally modified FLAC"));
+    desktop.window()->statusBar()->clearMessage();
+    emit table->trackActivated(prePublishB);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        desktop.window()->statusBar()->currentMessage().contains(u"files have changed"_s, Qt::CaseInsensitive),
+        5000);
+    QCOMPARE(desktop.client()->player()->currentTrack().path, a);
+
+    desktop.window()->statusBar()->clearMessage();
+    sync->applyTrackRating(prePublishB, 40, u"track_table"_s);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        desktop.window()->statusBar()->currentMessage().contains(u"selected file changed"_s, Qt::CaseInsensitive),
+        5000);
+    QCOMPARE(held(second).active.state, PersonalState::Unobserved);
+
+    // 6. Concurrent readPair queuing + Core-only rating commit while readPair is blocked.
+    {
+        auto entered = std::make_shared<QSemaphore>(0);
+        auto release = std::make_shared<QSemaphore>(0);
+        const QScopeGuard unblockPair([release] { release->release(4); });
+        auto blockedDone = std::make_shared<std::atomic_bool>(false);
+        auto queuedOk = std::make_shared<std::atomic_int>(0);
+        auto queuedFailed = std::make_shared<std::atomic_int>(0);
+
+        desktop.client()->post([entered, release, blockedDone, queuedOk, queuedFailed](AppCore &core) {
+            auto hold = core.m_catalogueOwner->readPair(&core,
+                [entered, release](const domain::PairedRead &, const std::function<bool()> &) -> domain::CoreResult<void> {
+                    entered->release();
+                    (void)release->tryAcquire(1, 10000);
+                    return {};
+                },
+                [blockedDone](domain::CoreResult<domain::PairedCut> result) {
+                    if (result) blockedDone->store(true);
+                });
+            QVERIFY2(hold.has_value(), hold ? "" : hold.error().detail.c_str());
+
+            for (int i = 0; i < 5; ++i) {
+                auto queued = core.m_catalogueOwner->readPair(&core,
+                    [](const domain::PairedRead &, const std::function<bool()> &) -> domain::CoreResult<void> {
+                        return {};
+                    },
+                    [queuedOk, queuedFailed](domain::CoreResult<domain::PairedCut> result) {
+                        if (result) ++(*queuedOk);
+                        else ++(*queuedFailed);
+                    });
+                if (!queued) ++(*queuedFailed);
+            }
+        });
+        QVERIFY(entered->tryAcquire(1, 5000));
+
+        // Fire rapid ratings while readPair is STILL held: commits via Core-only read without touching readPair.
+        sync->setEditDebounceMs(40);
+        desktop.window()->statusBar()->clearMessage();
+        sync->applyTrackRating(prePublishA, 100, u"track_table"_s);
+        sync->applyTrackRating(prePublishA, 70, u"track_table"_s);
+        QTRY_COMPARE_WITH_TIMEOUT(held(first).active.score, std::optional<unsigned>(70), 5000);
+        QVERIFY2(desktop.window()->statusBar()->currentMessage().isEmpty(),
+            qPrintable(desktop.window()->statusBar()->currentMessage()));
+
+        release->release();
+        QTRY_VERIFY_WITH_TIMEOUT(blockedDone->load() && queuedOk->load() == 5, 5000);
+        QCOMPARE(queuedFailed->load(), 0);
+    }
+
+    // 7. Rapid track flag toggles (false -> true -> false -> true): immediate optimistic UI + clean Core convergence.
+    auto *queue = desktop.window()->findChild<QueueTable *>();
+    QVERIFY(queue);
+    auto *queueRows = queue->findChild<QTableView *>();
+    QVERIFY(queueRows);
+    QTRY_VERIFY(queueRows->model()->rowCount() >= 1);
+    const auto triggerAndInspectFlag = [](QAbstractItemView *view, int row, const QString &label, bool click) {
+        QRect rect;
+        for (int col = 0; col < view->model()->columnCount() && !rect.isValid(); ++col)
+            rect = view->visualRect(view->model()->index(row, col));
+        const auto checked = std::make_shared<bool>(false);
+        QTimer::singleShot(0, view, [checked, label, click] {
+            auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+            if (!menu) return;
+            for (auto *action : menu->actions()) {
+                if (action->text() != label) continue;
+                if (click) action->trigger();
+                *checked = action->isChecked();
+                break;
+            }
+            menu->close();
+        });
+        view->customContextMenuRequested(rect.center());
+        return *checked;
+    };
+    QVERIFY(triggerAndInspectFlag(queueRows, 0, u"Never play on radio"_s, true));
+    QVERIFY(triggerAndInspectFlag(queueRows, 0, u"Never play on radio"_s, false));
+    QVERIFY(!triggerAndInspectFlag(queueRows, 0, u"Never play on radio"_s, true));
+    QVERIFY(!triggerAndInspectFlag(queueRows, 0, u"Never play on radio"_s, false));
+    QVERIFY(triggerAndInspectFlag(queueRows, 0, u"Never play on radio"_s, true));
+    QVERIFY(triggerAndInspectFlag(queueRows, 0, u"Never play on radio"_s, false));
+    QTRY_VERIFY_WITH_TIMEOUT(
+        radioQuery(desktop, [a](AppCore &core) { return core.trackFlag(a, u"never_radio"_s); }),
+        5000);
+
+    QVERIFY(desktop.shutdown());
 }
 
 QTEST_MAIN(LocalFileExplorerTest)

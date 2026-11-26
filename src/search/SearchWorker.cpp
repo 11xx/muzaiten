@@ -191,6 +191,7 @@ void SearchWorker::buildSelected(bool forceRefresh)
         }
         m_index.build(std::move(records));
         m_installedSignature = current;
+        m_cacheDirty = false;
         emit indexLoaded(m_index.size());
         if (!hit) {
             m_pendingSignature = current;
@@ -318,12 +319,30 @@ void SearchWorker::clearIndex()
     m_staging.clear();
     m_index.clear();
     m_installedSignature = {};
+    m_cacheDirty = false;
 }
 
 void SearchWorker::setExclusions(QVector<Search::ExcludeRule> rules)
 {
     m_excludes = compileExcludes(rules);
     ++m_exclusionVersion;
+}
+
+void SearchWorker::updateTrackRating(const QString &path, int rating0To100, const QString &recordingSubject,
+                                     bool persistCache)
+{
+    const bool changed = m_index.updateTrackRating(path, rating0To100, recordingSubject);
+    if (changed) {
+        m_cacheDirty = true;
+        emit ratingsUpdated();
+    }
+    if (persistCache && m_cacheDirty && m_installedSignature.valid()) {
+        m_cacheDirty = false;
+        m_pendingSignature = m_installedSignature;
+        cancelCacheWrite();
+        m_cacheWritePending = true;
+        startCacheWrite();
+    }
 }
 
 void SearchWorker::submitQuery(quint64 queryId, const QString &queryString, bool fuzzyMode)

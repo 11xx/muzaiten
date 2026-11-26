@@ -924,7 +924,7 @@ CoreResult<void> CoreStore::visitLocalDirectory(std::string_view directory,
 }
 
 CoreResult<void> CoreStore::visitLocalFile(std::string_view path, const FilePlacementHandle &file,
-    const std::function<void(const LocalDirectoryFile &)> &visit) const
+    const std::function<void(const LocalDirectoryFile &)> &visit, bool allowNewerVersion) const
 {
     return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
@@ -932,10 +932,11 @@ CoreResult<void> CoreStore::visitLocalFile(std::string_view path, const FilePlac
             fail(CoreErrorCode::MigrationRequired, "Local file browsing requires a Core schema upgrade");
         checkScanPath(path, true);
         const auto fileSql = directoryFileSql(db->version);
+        const auto versionPredicate = allowNewerVersion ? " AND p.version>=?2 AND " : " AND p.version=?2 AND ";
         Query row(db->sql, fileSql.columns + R"(,r.absolute_path
             FROM identity i JOIN ops_file_placement p ON p.file_rid=i.rid
             JOIN ops_file_root r ON r.root=p.root LEFT JOIN ops_file_capture c ON )" + fileSql.captureJoin
-            + " WHERE i.public_id=?1 AND p.version=?2 AND " + std::string(eligiblePlacement)
+            + " WHERE i.public_id=?1" + std::string(versionPredicate) + std::string(eligiblePlacement)
             + " AND " + std::string(availableRoot), file.file, file.version);
         if (row.next() && nativeFilePath(row.text(15), row.text(0)) == path)
             visitDirectoryFile(row, path, visit);
@@ -1670,6 +1671,35 @@ CoreResult<std::optional<RatingSelection>> CoreStore::ratingSelection(std::strin
         std::optional<Transaction> read;
         if (db->writable) read.emplace(db->sql, false);
         return selectFileRating(db->sql, path);
+    });
+}
+
+CoreResult<bool> CoreStore::isRatingPublicationSuccessor(std::string_view fileId,
+    const ScanReadWitness &heldWitness, const ScanReadWitness &liveWitness) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (heldWitness == liveWitness) return true;
+        if (db->version < ratingIntentSchemaVersion) return false;
+        checkIdentity(fileId, "file");
+        std::optional<Transaction> read;
+        if (db->writable) read.emplace(db->sql, false);
+        const auto fileRid = identityRow(db->sql, fileId);
+        if (!fileRid) return false;
+        const auto heldBytes = encodeRatingWitness(heldWitness);
+        auto current = encodeRatingWitness(liveWitness);
+        Query rows(db->sql, R"(SELECT native,delivered_native FROM ops_rating_intent
+            WHERE file_rid=?1 AND disposition=?2 AND native IS NOT NULL AND delivered_native IS NOT NULL
+            ORDER BY intent DESC)",
+            *fileRid, static_cast<RowId>(RatingIntentState::Published));
+        while (rows.next()) {
+            const auto delivered = rows.bytes(1);
+            if (!std::ranges::equal(delivered, current)) continue;
+            const auto before = rows.bytes(0);
+            current.assign(before.begin(), before.end());
+            if (std::ranges::equal(current, heldBytes)) return true;
+        }
+        return false;
     });
 }
 
@@ -2552,6 +2582,7 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
         std::optional<CompleteFileCapture> capture;
         std::optional<std::pair<std::string, std::string>> verifiedRootLocation;
         bool reconciled = false;
+        bool structureChanged = false;
         if (state == RatingIntentState::Matching && !terminalPrior) {
             const auto fileRid = held.integer(4);
             const std::string intentEvidence = held.null(6) ? std::string{} : std::string(held.text(6));
@@ -2760,6 +2791,7 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
                             const auto admitted = admitFileCapture(db->sql, *capture, {}, captureChange,
                                 priorCapture ? CaptureRecordingPolicy::Reconcile : CaptureRecordingPolicy::Preserve,
                                 priorCapture ? &*priorCapture : nullptr);
+                            structureChanged = !hasCap || !capMatchesPrior || admitted.recording != capRecording;
                             if (published->content) {
                                 if (hasMatchingSource) {
                                     write(db->sql, R"(UPDATE ops_binding_source SET capture_evidence=?4,digest=?5
@@ -2855,7 +2887,8 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
             if (capture) verifyFileRead(db->sql, *capture, true);
         };
         if (capture || reconciled) {
-            db->sql.exec("UPDATE ops_catalogue_revision SET revision=revision+1 WHERE singleton=1");
+            if (structureChanged)
+                db->sql.exec("UPDATE ops_catalogue_revision SET revision=revision+1 WHERE singleton=1");
             queueBindingChanges(db->sql, captureChange.invalidation);
             const bool obligation = recordInvalidation(db->sql, captureChange);
             db->sources.commit(tx, captureChange, {}, beforeCommit);

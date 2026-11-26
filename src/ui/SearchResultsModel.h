@@ -21,6 +21,7 @@ public:
     void setResults(QVector<Search::ScoredResult> results);
 
     void clear();
+    bool updateTrackRating(const QString &path, int rating0To100, const QString &recordingSubject = {});
 
     int rowCount(const QModelIndex &parent = {}) const override;
     QVariant data(const QModelIndex &index, int role = Qt::DisplayRole) const override;
