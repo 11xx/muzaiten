@@ -43,6 +43,8 @@ public:
     std::function<void(qint64)> acknowledged;
     std::function<void(QString, QJsonObject)> notified;
     std::function<void(QString, QJsonObject, std::shared_ptr<Incoming>, IncomingReply)> requested;
+    std::function<void(const QString &leaseId, const QString &occurrence,
+                       const std::optional<ExtensionConnectionRef> &scope)> releaseAbandonedLease;
 private:
     struct Pending {
         Async::RequestId caller = 0;

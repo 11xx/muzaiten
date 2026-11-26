@@ -625,18 +625,21 @@ void ExtensionLeasesReportingTest::rejectedTimelyMediaResponseReleasesAllocatedL
     const QString missingOccId = u"example.missingocc"_s;
     const QString mismatchedOccId = u"example.mismatchedocc"_s;
     const QString missingConnId = u"example.missingconn"_s;
+    const QString collideId = u"example.collide"_s;
 
     HostFixture fx;
     QVERIFY(fx.dir.isValid());
     QVERIFY(fx.addE1b(missingOccId, u"missing-occurrence"_s));
     QVERIFY(fx.addE1b(mismatchedOccId, u"mismatched-occurrence"_s));
     QVERIFY(fx.addE1b(missingConnId, u"missing-connection"_s));
+    QVERIFY(fx.addE1b(collideId));
     QVERIFY(fx.start());
 
     const QStringList grants{u"connections"_s, u"lease"_s};
     QVERIFY(fx.enableAndConnect(missingOccId, grants));
     QVERIFY(fx.enableAndConnect(mismatchedOccId, grants));
     QVERIFY(fx.enableAndConnect(missingConnId, grants));
+    QVERIFY(fx.enableAndConnect(collideId, grants));
 
     auto *backend = new FakeBackend();
     PlayerCore player(backend);
@@ -687,6 +690,59 @@ void ExtensionLeasesReportingTest::rejectedTimelyMediaResponseReleasesAllocatedL
     verifyRejectedAndReleased(missingOccId, u"invalid_media_handle"_s);
     verifyRejectedAndReleased(mismatchedOccId, u"invalid_media_handle"_s);
     verifyRejectedAndReleased(missingConnId, u"stale_connection"_s);
+
+    // 3. Live-token collision guard: a malformed reply for occurrence B that
+    //    repeats a lease token held by live occurrence A (including missing
+    //    connection scope, missing occurrence, or mismatched occurrence) must
+    //    never release A's allocation in the helper or host lease table, and a
+    //    wrong-connection-generation releaseLease call must also leave A live.
+    Track trackA = makeExtTrack(collideId, u"item-live-a"_s);
+    trackA.queueOccurrenceId = QString::fromStdString(TypeId::mint("occurrence").format());
+    auto resA = std::make_shared<std::optional<Async::Result<PlayableSource>>>();
+    fx.host->resolver().resolve(trackA, ResolvePurpose::Play, QualityPolicy{},
+        [resA](Async::Result<PlayableSource> r) { *resA = std::move(r); });
+    QVERIFY(QTest::qWaitFor([resA] { return resA->has_value(); }, 5000));
+    QVERIFY((*resA)->ok());
+    const PlayableSource sourceA = *(*resA)->value;
+    QCOMPARE(sourceA.lease.leaseId, u"lease-1"_s);
+    QVERIFY(fx.host->resolver().sourceIsCurrent(sourceA));
+
+    const auto expectRejectedCollision = [&](const QString &item, const QString &expectedCode) {
+        Track trackB = makeExtTrack(collideId, item);
+        trackB.queueOccurrenceId = QString::fromStdString(TypeId::mint("occurrence").format());
+        auto resB = std::make_shared<std::optional<Async::Result<PlayableSource>>>();
+        fx.host->resolver().resolve(trackB, ResolvePurpose::Play, QualityPolicy{},
+            [resB](Async::Result<PlayableSource> r) { *resB = std::move(r); });
+        QVERIFY(QTest::qWaitFor([resB] { return resB->has_value(); }, 5000));
+        QVERIFY(!(*resB)->ok());
+        QCOMPARE((*resB)->error.code, expectedCode);
+    };
+    expectRejectedCollision(u"collide-missing-connection"_s, u"stale_connection"_s);
+    expectRejectedCollision(u"collide-missing-occurrence"_s, u"invalid_media_handle"_s);
+    expectRejectedCollision(u"collide-mismatched-occurrence"_s, u"invalid_media_handle"_s);
+
+    // Wrong connection generation on releaseLease must NOT erase A's live lease.
+    MediaLease wrongGenLease = sourceA.lease;
+    wrongGenLease.connectionGeneration += 1;
+    fx.host->resolver().releaseLease(wrongGenLease);
+    QTest::qWait(100);
+
+    const QString collideReleasesPath = QDir(fx.stateDir(collideId)).filePath(u"lease_releases.jsonl"_s);
+    QVERIFY(readJsonl(collideReleasesPath).isEmpty());
+    QVERIFY(fx.host->resolver().sourceIsCurrent(sourceA));
+
+    // Verify helper still treats occurrence A's lease-1 as live via lease.check.
+    auto checkRes = std::make_shared<std::optional<Async::Result<LeaseCheckResult>>>();
+    fx.host->resolver().checkLease(sourceA.lease,
+        [checkRes](Async::Result<LeaseCheckResult> r) { *checkRes = std::move(r); });
+    QVERIFY(QTest::qWaitFor([checkRes] { return checkRes->has_value(); }, 5000));
+    QVERIFY((*checkRes)->ok());
+
+    // Finally release occurrence A's genuine lease and verify clean release.
+    fx.host->resolver().releaseLease(sourceA.lease);
+    QVERIFY(QTest::qWaitFor([&] { return readJsonl(collideReleasesPath).size() >= 1; }, 5000));
+    QCOMPARE(readJsonl(collideReleasesPath).first().value(u"lease"_s).toString(), u"lease-1"_s);
+    QCOMPARE(readJsonl(collideReleasesPath).first().value(u"occurrence"_s).toString(), trackA.queueOccurrenceId);
 }
 
 void ExtensionLeasesReportingTest::leaseLifecycleReleaseInvalidateRevalidateAndLiveness()

@@ -634,7 +634,9 @@ public:
         const auto existing = entry->leases.constFind(lease.leaseId);
         if (existing != entry->leases.cend()) {
             if (existing->processGeneration == lease.processGeneration
-                && existing->occurrenceId != lease.occurrenceId)
+                && (existing->occurrenceId != lease.occurrenceId
+                    || existing->connectionId != lease.connectionId
+                    || existing->connectionGeneration != lease.connectionGeneration))
                 return false;
         } else if (entry->leases.size() >= 8) {
             return false;
@@ -667,14 +669,17 @@ public:
         if (lease.extensionId.isEmpty() || lease.leaseId.isEmpty()) return;
         auto *entry = find(lease.extensionId);
         if (!entry) return;
+        const bool scopedConnections = entry->manifest.status.granted.contains(QStringLiteral("connections"));
         const auto it = entry->leases.find(lease.leaseId);
         if (it != entry->leases.end() && it->processGeneration == lease.processGeneration) {
-            if (!lease.occurrenceId.isEmpty() && it->occurrenceId != lease.occurrenceId)
+            if (it->occurrenceId != lease.occurrenceId) return;
+            if (scopedConnections
+                && (it->connectionId != lease.connectionId || it->connectionGeneration != lease.connectionGeneration))
                 return;
             entry->leases.erase(it);
         }
         if (!entry->enabled && !shuttingDown) return;
-        if (entry->manifest.status.granted.contains(QStringLiteral("connections"))) {
+        if (scopedConnections) {
             if (!entry->binding || entry->binding->id != lease.connectionId
                 || entry->binding->generation != lease.connectionGeneration)
                 return;
@@ -1413,6 +1418,19 @@ public:
             QDir(paths.dataRoot).filePath(id), QDir(paths.stateRoot).filePath(id), QDir(paths.cacheRoot).filePath(id), q);
         entry.process = process;
         entry.manifest.status.state = ExtensionStatus::State::Starting;
+        process->releaseAbandonedLease = [this, id, generation](const QString &leaseId, const QString &occurrence,
+                                                                const std::optional<ExtensionConnectionRef> &scope) {
+            MediaLease lease;
+            lease.extensionId = id;
+            lease.leaseId = leaseId;
+            lease.occurrenceId = occurrence;
+            lease.processGeneration = generation;
+            if (scope) {
+                lease.connectionId = scope->id;
+                lease.connectionGeneration = scope->generation;
+            }
+            releaseLease(lease);
+        };
         process->becameReady = [this, id, generation] {
             auto *current = find(id);
             if (!current || current->generation != generation) return;

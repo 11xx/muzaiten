@@ -21,14 +21,18 @@ class WalCheckpointWorker;
 // Watched connections install a SQLite WAL commit hook: once a commit brings
 // the WAL to kForcedCheckpointFrames, the checkpointer wakes immediately rather
 // than waiting for the poll timer. If a burst reaches kMaxWalFrames before that
-// pass finishes, non-GUI writers wait for the checkpointer thread to finish its
-// checkpoint pass so live uncheckpointed WAL frames stay bounded by SQLite's
-// durability ceiling without running WAL syncs on the GUI thread. Between
-// forced checkpoints, each poll interval checkpoints (PASSIVE) a WAL of
-// kIdleCheckpointFrames frames or more once commits by other connections pause.
-// A checkpoint that copied every frame is followed by a one-frame write that
-// restarts the WAL and truncates it, so the next write on the runtime thread
-// appends without syncing.
+// pass finishes, non-GUI writers wait for the checkpointer thread to confirm
+// progress through the commit. If a concurrent reader snapshot prevents PASSIVE
+// checkpoint completion, the checkpointer distinguishes the attempt from
+// durability progress, retries briefly within a bounded wait budget so
+// reader-dependent callers never deadlock, keeps a short retry timer armed to
+// drain the WAL promptly once readers finish, and reports CommitOutcome::BlockedByReader
+// via notifyWalCommit() and slotStatus(). GUI-thread writes never wait and
+// return CommitOutcome::DeferredGui. Between forced checkpoints, each poll
+// interval checkpoints (PASSIVE) a WAL of kIdleCheckpointFrames frames or more
+// once commits by other connections pause. A checkpoint that copied every frame
+// is followed by a one-frame write that restarts the WAL and truncates it, so
+// the next write on the runtime thread appends without syncing.
 //
 // Another connection may write the same database with its automatic
 // checkpoints on (the library's scan writer): a checkpoint that finds one of
@@ -36,6 +40,22 @@ class WalCheckpointWorker;
 // holding the write lock.
 class WalCheckpointer final {
 public:
+    enum class CommitOutcome {
+        BelowThreshold,
+        Checkpointed,
+        BlockedByReader,
+        DeferredGui,
+        Unavailable,
+    };
+    struct SlotStatus {
+        bool watched = false;
+        int lastLogFrames = 0;
+        int lastCheckpointedFrames = 0;
+        CommitOutcome lastOutcome = CommitOutcome::BelowThreshold;
+        quint64 attemptEpoch = 0;
+        quint64 checkpointedEpoch = 0;
+    };
+
     static constexpr int kIdleCheckpointFrames = 500;
     static constexpr int kForcedCheckpointFrames = 900;
     static constexpr int kMaxWalFrames = 1000;
@@ -53,7 +73,9 @@ public:
     // Called from a watched connection's SQLite WAL commit hook. Wakes the
     // checkpointer thread immediately once the WAL reaches the forced threshold
     // and enforces the kMaxWalFrames durability boundary for non-GUI writers.
-    static void notifyWalCommit(const QString &databasePath, int walFrames);
+    static CommitOutcome notifyWalCommit(const QString &databasePath, int walFrames);
+    // Returns the latest checkpoint attempt/progress status for a watched store.
+    static SlotStatus slotStatus(const StoreFile &file);
     // Returns without joining. Completion follows worker cleanup and thread exit.
     void shutdown(QObject *context, std::function<void()> done = {});
     bool isStopped() const;

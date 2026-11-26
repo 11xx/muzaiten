@@ -239,6 +239,10 @@ void ExtensionProcess::releaseAbandonedMedia(const QJsonObject &params, const QJ
     if (scope ? (echoedScope.has_value() && echoedScope != scope) : echoedScope.has_value()) return;
     const auto token = extensionLeaseToken(value);
     if (token.isEmpty()) return;
+    if (releaseAbandonedLease) {
+        releaseAbandonedLease(token, occurrence, scope);
+        return;
+    }
     auto release = scope ? scope->toJson() : QJsonObject{};
     release.insert(QStringLiteral("lease"), token);
     release.insert(QStringLiteral("occurrence"), occurrence);

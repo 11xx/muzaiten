@@ -24,7 +24,13 @@ struct WatchSlot {
     std::mutex mutex;
     std::condition_variable cv;
     quint64 requestedEpoch = 0;
-    quint64 completedEpoch = 0;
+    quint64 attemptEpoch = 0;
+    quint64 checkpointedEpoch = 0;
+    int lastLogFrames = 0;
+    int lastCheckpointedFrames = 0;
+    WalCheckpointer::CommitOutcome lastOutcome = WalCheckpointer::CommitOutcome::BelowThreshold;
+    std::chrono::steady_clock::time_point lastBlockedWaitEnd{};
+    bool retryPending = false;
     bool wakePosted = false;
     bool stopped = false;
     WalCheckpointWorker *worker = nullptr;
@@ -147,36 +153,44 @@ public:
                 std::lock_guard lock(slot->mutex);
                 if (slot->stopped) {
                     slot->wakePosted = false;
+                    slot->retryPending = false;
                     slot->cv.notify_all();
                     return;
                 }
-                if (slot->completedEpoch >= slot->requestedEpoch) {
+                if (slot->attemptEpoch >= slot->requestedEpoch && !slot->retryPending) {
                     slot->wakePosted = false;
                     return;
                 }
                 epochToServe = slot->requestedEpoch;
             }
-            QSqlDatabase db = QSqlDatabase::database(slot->connectionName, false);
-            if (db.isOpen()) {
-                checkpoint(db);
-                for (Watched &watched : m_watched) {
-                    if (watched.slot == slot) {
-                        if (const std::optional<qint64> version = dataVersion(db)) {
-                            watched.dataVersion = *version;
-                        }
-                        break;
-                    }
-                }
-            }
+            const CheckpointResult res = runCheckpointForSlot(slot);
+            const WalCheckpointer::CommitOutcome outcome = classifyOutcome(res);
+            bool armRetry = false;
             {
                 std::lock_guard lock(slot->mutex);
-                slot->completedEpoch = std::max(slot->completedEpoch, epochToServe);
+                slot->attemptEpoch = std::max(slot->attemptEpoch, epochToServe);
+                slot->lastLogFrames = res.logFrames;
+                slot->lastCheckpointedFrames = res.checkpointedFrames;
+                slot->lastOutcome = outcome;
+                if (outcome == WalCheckpointer::CommitOutcome::Checkpointed) {
+                    slot->checkpointedEpoch = std::max(slot->checkpointedEpoch, epochToServe);
+                    slot->lastBlockedWaitEnd = {};
+                    slot->retryPending = false;
+                } else if (outcome == WalCheckpointer::CommitOutcome::BlockedByReader && !slot->stopped) {
+                    slot->retryPending = true;
+                    armRetry = true;
+                } else {
+                    slot->retryPending = false;
+                }
                 slot->cv.notify_all();
-                if (slot->completedEpoch >= slot->requestedEpoch || slot->stopped) {
+                const bool done = slot->stopped || slot->attemptEpoch >= slot->requestedEpoch;
+                if (done) {
                     slot->wakePosted = false;
+                    if (armRetry) ensureRetryTimerRunning();
                     return;
                 }
             }
+            if (armRetry) ensureRetryTimerRunning();
         }
     }
 
@@ -184,11 +198,14 @@ public:
     {
         delete m_timer;
         m_timer = nullptr;
+        delete m_retryTimer;
+        m_retryTimer = nullptr;
         for (const Watched &watched : m_watched) {
             unregisterWatchSlot(watched.canonicalPath, watched.slot);
             if (watched.slot) {
                 std::lock_guard lock(watched.slot->mutex);
                 watched.slot->stopped = true;
+                watched.slot->retryPending = false;
                 watched.slot->worker = nullptr;
                 watched.slot->cv.notify_all();
             }
@@ -202,6 +219,14 @@ public:
     }
 
 private:
+    struct CheckpointResult {
+        bool executed = false;
+        bool busy = false;
+        int logFrames = 0;
+        int checkpointedFrames = 0;
+        bool restarted = false;
+    };
+
     struct Watched {
         QString connectionName;
         QString canonicalPath;
@@ -210,6 +235,76 @@ private:
         qint64 dataVersion = 0;
         std::shared_ptr<WatchSlot> slot;
     };
+
+    static WalCheckpointer::CommitOutcome classifyOutcome(const CheckpointResult &res)
+    {
+        if (!res.executed || res.logFrames < 0) return WalCheckpointer::CommitOutcome::Unavailable;
+        if (!res.busy && res.checkpointedFrames >= res.logFrames) return WalCheckpointer::CommitOutcome::Checkpointed;
+        return WalCheckpointer::CommitOutcome::BlockedByReader;
+    }
+
+    CheckpointResult runCheckpointForSlot(const std::shared_ptr<WatchSlot> &slot)
+    {
+        QSqlDatabase db = QSqlDatabase::database(slot->connectionName, false);
+        if (!db.isOpen()) return {};
+        const CheckpointResult res = checkpoint(db);
+        for (Watched &watched : m_watched) {
+            if (watched.slot == slot) {
+                if (const std::optional<qint64> version = dataVersion(db)) {
+                    watched.dataVersion = *version;
+                }
+                break;
+            }
+        }
+        return res;
+    }
+
+    void ensureRetryTimerRunning()
+    {
+        if (m_retryTimer == nullptr) {
+            m_retryTimer = new QTimer(this);
+            m_retryTimer->setTimerType(Qt::PreciseTimer);
+            m_retryTimer->setInterval(std::chrono::milliseconds(15));
+            connect(m_retryTimer, &QTimer::timeout, this, [this] { retryBlockedSlots(); });
+        }
+        if (!m_retryTimer->isActive()) m_retryTimer->start();
+    }
+
+    void retryBlockedSlots()
+    {
+        bool anyPending = false;
+        for (Watched &watched : m_watched) {
+            const auto &slot = watched.slot;
+            if (!slot) continue;
+            quint64 epochToServe = 0;
+            {
+                std::lock_guard lock(slot->mutex);
+                if (slot->stopped || !slot->retryPending) continue;
+                epochToServe = slot->requestedEpoch;
+            }
+            const CheckpointResult res = runCheckpointForSlot(slot);
+            const WalCheckpointer::CommitOutcome outcome = classifyOutcome(res);
+            std::lock_guard lock(slot->mutex);
+            slot->attemptEpoch = std::max(slot->attemptEpoch, epochToServe);
+            slot->lastLogFrames = res.logFrames;
+            slot->lastCheckpointedFrames = res.checkpointedFrames;
+            slot->lastOutcome = outcome;
+            if (outcome == WalCheckpointer::CommitOutcome::Checkpointed) {
+                slot->checkpointedEpoch = std::max(slot->checkpointedEpoch, epochToServe);
+                slot->lastBlockedWaitEnd = {};
+                slot->retryPending = false;
+            } else if (outcome == WalCheckpointer::CommitOutcome::BlockedByReader && !slot->stopped) {
+                slot->retryPending = true;
+                anyPending = true;
+            } else {
+                slot->retryPending = false;
+            }
+            slot->cv.notify_all();
+        }
+        if (!anyPending && m_retryTimer != nullptr) {
+            m_retryTimer->stop();
+        }
+    }
 
     static std::optional<qint64> dataVersion(const QSqlDatabase &db)
     {
@@ -233,48 +328,112 @@ private:
             if (!version) continue;
             const bool paused = *version == watched.dataVersion;
             watched.dataVersion = *version;
-            if (paused || frames >= WalCheckpointer::kForcedCheckpointFrames) checkpoint(db);
+            if (paused || frames >= WalCheckpointer::kForcedCheckpointFrames) {
+                const CheckpointResult res = checkpoint(db);
+                if (watched.slot) {
+                    const WalCheckpointer::CommitOutcome outcome = classifyOutcome(res);
+                    std::lock_guard lock(watched.slot->mutex);
+                    watched.slot->lastLogFrames = res.logFrames;
+                    watched.slot->lastCheckpointedFrames = res.checkpointedFrames;
+                    watched.slot->lastOutcome = outcome;
+                    if (outcome == WalCheckpointer::CommitOutcome::Checkpointed) {
+                        watched.slot->checkpointedEpoch = std::max(
+                            watched.slot->checkpointedEpoch, watched.slot->requestedEpoch);
+                        watched.slot->retryPending = false;
+                    }
+                    watched.slot->cv.notify_all();
+                }
+            }
         }
     }
 
-    static void checkpoint(QSqlDatabase db)
+    static CheckpointResult checkpoint(QSqlDatabase db)
     {
+        CheckpointResult res;
         QSqlQuery query(db);
-        if (!query.exec(QStringLiteral("PRAGMA wal_checkpoint(PASSIVE)")) || !query.next()) return;
-        const int logFrames = query.value(1).toInt();
-        const bool complete = query.value(0).toInt() == 0 && logFrames > 1 && logFrames == query.value(2).toInt();
+        if (!query.exec(QStringLiteral("PRAGMA wal_checkpoint(PASSIVE)")) || !query.next()) return res;
+        res.executed = true;
+        res.busy = query.value(0).toInt() != 0;
+        res.logFrames = query.value(1).toInt();
+        res.checkpointedFrames = query.value(2).toInt();
+        const bool complete = !res.busy && res.logFrames >= 0 && res.checkpointedFrames >= res.logFrames;
         query.finish();
         // A writer that holds the lock restarts the WAL itself.
-        if (!complete || !query.exec(QStringLiteral("BEGIN IMMEDIATE"))) return;
-        if (!SqlUtil::writeWalFrame(db, nullptr) || !db.commit()) db.rollback();
+        if (!complete || res.logFrames <= 1 || !query.exec(QStringLiteral("BEGIN IMMEDIATE"))) return res;
+        if (SqlUtil::writeWalFrame(db, nullptr) && db.commit()) {
+            res.restarted = true;
+        } else {
+            db.rollback();
+        }
+        return res;
     }
 
     std::chrono::milliseconds m_pollInterval;
     std::vector<Watched> m_watched;
     QTimer *m_timer = nullptr;
+    QTimer *m_retryTimer = nullptr;
 };
 
 struct WalCheckpointer::State {
     std::atomic<bool> stopped{false};
 };
 
-void WalCheckpointer::notifyWalCommit(const QString &databasePath, int walFrames)
+WalCheckpointer::CommitOutcome WalCheckpointer::notifyWalCommit(const QString &databasePath, int walFrames)
 {
-    if (walFrames < kForcedCheckpointFrames || databasePath.isEmpty()) return;
+    if (walFrames < kForcedCheckpointFrames || databasePath.isEmpty()) return CommitOutcome::BelowThreshold;
     const std::shared_ptr<WatchSlot> slot = findWatchSlot(canonicalDbPath(databasePath));
-    if (!slot || QThread::currentThread() == slot->workerThread) return;
-    const bool waitForCheckpoint = walFrames >= kMaxWalFrames && !ThreadGuard::onGuiThread();
+    if (!slot || QThread::currentThread() == slot->workerThread) return CommitOutcome::Unavailable;
+    const bool onGui = ThreadGuard::onGuiThread();
+    const bool waitForCheckpoint = walFrames >= kMaxWalFrames && !onGui;
     std::unique_lock lock(slot->mutex);
-    if (slot->stopped || slot->worker == nullptr) return;
+    if (slot->stopped || slot->worker == nullptr) return CommitOutcome::Unavailable;
     const quint64 targetEpoch = ++slot->requestedEpoch;
     if (!slot->wakePosted) {
         slot->wakePosted = true;
         WalCheckpointWorker *worker = slot->worker;
         QMetaObject::invokeMethod(worker, [worker, slot] { worker->checkpointSlot(slot); }, Qt::QueuedConnection);
     }
-    if (waitForCheckpoint) {
-        slot->cv.wait(lock, [&] { return slot->stopped || slot->completedEpoch >= targetEpoch; });
+    if (onGui) return CommitOutcome::DeferredGui;
+    if (!waitForCheckpoint) return CommitOutcome::BelowThreshold;
+
+    slot->cv.wait(lock, [&] { return slot->stopped || slot->attemptEpoch >= targetEpoch; });
+    if (slot->stopped) return CommitOutcome::Unavailable;
+    if (slot->checkpointedEpoch >= targetEpoch) return CommitOutcome::Checkpointed;
+    if (slot->lastOutcome != CommitOutcome::BlockedByReader) return slot->lastOutcome;
+
+    // A concurrent reader prevented PASSIVE from copying through this commit.
+    // Wait briefly (rate-limited across bursts so a reader-dependent caller
+    // cannot deadlock or stall per row) while the worker retries.
+    const auto now = std::chrono::steady_clock::now();
+    constexpr auto kBlockedRetryBudget = std::chrono::milliseconds(120);
+    constexpr auto kBlockedWaitCooldown = std::chrono::milliseconds(250);
+    if (slot->lastBlockedWaitEnd == std::chrono::steady_clock::time_point{}
+        || now >= slot->lastBlockedWaitEnd + kBlockedWaitCooldown) {
+        const auto deadline = now + kBlockedRetryBudget;
+        slot->cv.wait_until(lock, deadline, [&] {
+            return slot->stopped || slot->checkpointedEpoch >= targetEpoch;
+        });
+        slot->lastBlockedWaitEnd = std::chrono::steady_clock::now();
     }
+    if (slot->stopped) return CommitOutcome::Unavailable;
+    if (slot->checkpointedEpoch >= targetEpoch) return CommitOutcome::Checkpointed;
+    return slot->lastOutcome;
+}
+
+WalCheckpointer::SlotStatus WalCheckpointer::slotStatus(const StoreFile &file)
+{
+    SlotStatus status;
+    if (file.path().isEmpty()) return status;
+    const std::shared_ptr<WatchSlot> slot = findWatchSlot(canonicalDbPath(file.path()));
+    if (!slot) return status;
+    std::lock_guard lock(slot->mutex);
+    status.watched = !slot->stopped;
+    status.lastLogFrames = slot->lastLogFrames;
+    status.lastCheckpointedFrames = slot->lastCheckpointedFrames;
+    status.lastOutcome = slot->lastOutcome;
+    status.attemptEpoch = slot->attemptEpoch;
+    status.checkpointedEpoch = slot->checkpointedEpoch;
+    return status;
 }
 
 WalCheckpointer::WalCheckpointer(std::chrono::milliseconds pollInterval)

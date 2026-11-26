@@ -172,8 +172,9 @@ class E1bFixture:
         if item in {"track-gateway", "native-http", "native-redirect", "native-delayed"}:
             handle["delivery_kind"] = "loopback-gateway"
 
+        omit_scope = self.fault == "missing-connection" or item == "collide-missing-connection"
         result = {
-            **({} if self.fault == "missing-connection" else self.scope_fields()),
+            **({} if omit_scope else self.scope_fields()),
             "handle": handle,
             "rendition": {"requested": requested, "actual": actual},
             "artwork": {
@@ -187,17 +188,20 @@ class E1bFixture:
         }
         if params.get("listing"):
             result["listing"] = params["listing"]
-        if self.fault == "mismatched-occurrence":
+        if self.fault == "mismatched-occurrence" or item == "collide-mismatched-occurrence":
             result["occurrence"] = "occurrence_mismatched"
-        elif occurrence and self.fault != "missing-occurrence":
+        elif occurrence and self.fault != "missing-occurrence" and item != "collide-missing-occurrence":
             result["occurrence"] = occurrence
         if "lease" in self.granted:
-            token = f"lease-{self.next_lease}"
-            self.next_lease += 1
-            self.leases[token] = (self.connection, occurrence, expires_at)
-            result["lease"] = token
-            if self.fault in {"hold-first-resolve", "duplicate-late-success"} and self.next_lease == 2:
-                self.wait_for_marker("complete-resolve")
+            if item in {"collide-missing-connection", "collide-missing-occurrence", "collide-mismatched-occurrence"}:
+                result["lease"] = "lease-1"
+            else:
+                token = f"lease-{self.next_lease}"
+                self.next_lease += 1
+                self.leases[token] = (self.connection, occurrence, expires_at)
+                result["lease"] = token
+                if self.fault in {"hold-first-resolve", "duplicate-late-success"} and self.next_lease == 2:
+                    self.wait_for_marker("complete-resolve")
 
         self.reply_ok(req_id, result)
         if self.fault == "duplicate-late-success" and self.next_lease == 2:
