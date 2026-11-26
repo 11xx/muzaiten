@@ -130,6 +130,8 @@ void verifyCoreSchemaObjects(const Database &db, RowId version)
     if (version >= genreSettingsSchemaVersion) definitions.insert(genreSettingsSchema);
     if (version >= privateDerivedIndexSchemaVersion) definitions.insert(queueHintSchema);
     if (version >= pairEventIndexSchemaVersion) definitions.insert(pairEventStateIndexSchema);
+    if (version >= fileLocatorIndexSchemaVersion)
+        definitions.insert(std::begin(fileLocatorIndexSchema), std::end(fileLocatorIndexSchema));
     Query objects(db, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
         AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
     while (objects.next()) {
@@ -285,7 +287,8 @@ enum class FileState {
     CatalogueRevision = catalogueRevisionSchemaVersion, Playlist = playlistSchemaVersion, Queue = queueSchemaVersion,
     Mpd = mpdSchemaVersion, Portable = portableSchemaVersion, PortableProvenance = portableProvenanceSchemaVersion,
     RestoreProposal = restoreProposalSchemaVersion, GenreSettings = genreSettingsSchemaVersion,
-    PrivateDerivedIndex = privateDerivedIndexSchemaVersion, PairEventIndex = pairEventIndexSchemaVersion
+    PrivateDerivedIndex = privateDerivedIndexSchemaVersion, PairEventIndex = pairEventIndexSchemaVersion,
+    FileLocatorIndex = fileLocatorIndexSchemaVersion
 };
 
 FileState diskFile(const fs::path &file)
@@ -319,6 +322,7 @@ FileState diskFile(const fs::path &file)
     case genreSettingsSchemaVersion: return FileState::GenreSettings;
     case privateDerivedIndexSchemaVersion: return FileState::PrivateDerivedIndex;
     case pairEventIndexSchemaVersion: return FileState::PairEventIndex;
+    case fileLocatorIndexSchemaVersion: return FileState::FileLocatorIndex;
     default: fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
     }
 }
@@ -445,6 +449,14 @@ void upgrade(const Database &db, const GenerationId &generation, const std::func
         }
     }
     if (version < pairEventIndexSchemaVersion) db.exec(pairEventStateIndexSchema);
+    if (version < fileLocatorIndexSchemaVersion) {
+        for (const auto *definition : fileLocatorIndexSchema) db.exec(definition);
+        Query files(db, R"(SELECT e.rid,r.body FROM entity e JOIN record r USING(rid) WHERE e.kind='file')");
+        while (files.next()) {
+            if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Core schema upgrade cancelled");
+            indexFileLocator(db, files.integer(0), musicdata::decodeRecord(files.bytes(1)));
+        }
+    }
     db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     tx.commit();
 }
@@ -519,6 +531,7 @@ void initializeCoreSchema(const Database &db, std::string_view generation, std::
     db.exec(genreSettingsSchema);
     db.exec(queueHintSchema);
     db.exec(pairEventStateIndexSchema);
+    for (const auto *definition : fileLocatorIndexSchema) db.exec(definition);
     db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     write(db, "INSERT INTO core_meta VALUES(1,?1,?2,?3,0)", generation, listener, origin);
     write(db, "INSERT INTO identity(public_id,required_kind) VALUES(?1,'listener'),(?2,'origin')", listener, origin);
@@ -1411,6 +1424,27 @@ CoreResult<void> CoreStore::visitBridgedLocalFileByPath(std::string_view nativeP
     return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
         if (db->version < assertionSchemaVersion) return;
+        const auto visitMatchedFile = [&](std::string_view fileId) {
+            for (const auto &[key, heads] : checkedResult(fileBindingHeads(fileId))) {
+                const auto &target = std::get<EntityTarget>(key.to).id;
+                if (heads.state != LinkState::Accepted || musicdata::prefix(target) != "recording") continue;
+                visitBridgedTrackRows(db->sql, target, [&](const musicdata::Value &columns) {
+                    visit(fileId, target, columns);
+                });
+            }
+        };
+        if (db->version >= fileLocatorIndexSchemaVersion) {
+            Query files(db->sql, R"(SELECT i.public_id
+                FROM ops_file_locator l
+                JOIN identity i ON i.rid=l.file_rid
+                WHERE l.native_path=?1
+                  AND NOT EXISTS (SELECT 1 FROM ops_file_placement p WHERE p.file_rid=l.file_rid))",
+                nativePath);
+            while (files.next()) {
+                visitMatchedFile(files.text(0));
+            }
+            return;
+        }
         const char *sql = db->version >= placementSchemaVersion
             ? R"(SELECT i.public_id, r.body
                  FROM entity e
@@ -1434,14 +1468,7 @@ CoreResult<void> CoreStore::visitBridgedLocalFileByPath(std::string_view nativeP
                 || QFile::encodeName(url.toLocalFile()).toStdString() != nativePath) {
                 continue;
             }
-            const std::string fileId(files.text(0));
-            for (const auto &[key, heads] : checkedResult(fileBindingHeads(fileId))) {
-                const auto &target = std::get<EntityTarget>(key.to).id;
-                if (heads.state != LinkState::Accepted || musicdata::prefix(target) != "recording") continue;
-                visitBridgedTrackRows(db->sql, target, [&](const musicdata::Value &columns) {
-                    visit(fileId, target, columns);
-                });
-            }
+            visitMatchedFile(files.text(0));
         }
     });
 }
@@ -4020,6 +4047,50 @@ CoreResult<std::optional<std::string>> CoreStore::fileLocator(std::string_view f
         const auto locator = musicdata::textMember(body, "locator");
         if (locator.empty()) return std::optional<std::string>{};
         return std::optional<std::string>(std::string(locator));
+    });
+}
+
+CoreResult<std::vector<std::string>> CoreStore::localPathsForContentProof(
+    std::string_view wholeSha256,
+    std::optional<std::tuple<std::string_view, std::int64_t, std::int64_t>> pcmKey) const
+{
+    return storeResult([&] {
+        std::vector<std::string> paths;
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < bindingSchemaVersion) return paths;
+        const auto collect = [&](Query &rows) {
+            while (rows.next()) {
+                std::string full = nativeFilePath(rows.text(0), rows.text(1));
+                if (std::ranges::find(paths, full) == paths.end()) {
+                    paths.push_back(std::move(full));
+                }
+            }
+        };
+        if (!wholeSha256.empty()) {
+            Query rows(db->sql, R"(SELECT r.absolute_path,p.relative_path
+                FROM ops_binding_content w
+                JOIN ops_file_capture c ON c.file_rid=w.file_rid AND c.version=w.version
+                JOIN ops_file_placement p ON p.file_rid=w.file_rid AND p.version=w.version
+                JOIN ops_file_root r ON r.root=p.root
+                WHERE w.whole=?1 AND p.present=1 AND p.pending=0
+                  AND NOT EXISTS (SELECT 1 FROM ops_file_root_unavailable u WHERE u.root=p.root)
+                ORDER BY r.absolute_path,p.relative_path)", wholeSha256);
+            collect(rows);
+        }
+        if (pcmKey) {
+            const auto &[pcm, rate, frames] = *pcmKey;
+            Query rows(db->sql, R"(SELECT r.absolute_path,p.relative_path
+                FROM ops_binding_content w
+                JOIN ops_file_capture c ON c.file_rid=w.file_rid AND c.version=w.version
+                JOIN ops_file_placement p ON p.file_rid=w.file_rid AND p.version=w.version
+                JOIN ops_file_root r ON r.root=p.root
+                WHERE w.pcm=?1 AND w.rate=?2 AND w.frames=?3 AND p.present=1 AND p.pending=0
+                  AND NOT EXISTS (SELECT 1 FROM ops_file_root_unavailable u WHERE u.root=p.root)
+                ORDER BY r.absolute_path,p.relative_path)",
+                pcm, static_cast<RowId>(rate), static_cast<RowId>(frames));
+            collect(rows);
+        }
+        return paths;
     });
 }
 

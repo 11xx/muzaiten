@@ -455,6 +455,119 @@ private slots:
         QVERIFY(m_core->m_radioPickPaths.isEmpty());
     }
 
+    // Caller-visible claim: in a permanent single-anchor JIT session, an
+    // unresolvable candidate neither consumes repeat/song-key/artist/album
+    // constraints nor persists a mutated clone when all candidates fail.
+    void unresolvedPinnedJitCandidateLeavesConstraintsUntouched()
+    {
+        m_seed = libraryTrack(QStringLiteral("pinned-seed"), QStringLiteral("Seed artist"));
+        TrackScorer::Candidate seedCandidate;
+        seedCandidate.path = m_seed.path;
+        seedCandidate.songKey = QStringLiteral("song:pinned-seed");
+        seedCandidate.artistFolded = FoldKey::fold(m_seed.artistName);
+        seedCandidate.albumKey = QStringLiteral("album:pinned-seed");
+        seedCandidate.genresFolded = {QStringLiteral("rock")};
+
+        LibraryTrack missing;
+        missing.track = libraryTrack(QStringLiteral("pinned-missing"), QStringLiteral("Shared Pinned Artist"));
+        missing.candidate.path = missing.track.path;
+        missing.candidate.songKey = QStringLiteral("song:pinned-missing");
+        missing.candidate.artistFolded = FoldKey::fold(missing.track.artistName);
+        missing.candidate.albumKey = QStringLiteral("album:shared-pinned");
+        missing.candidate.genresFolded = {QStringLiteral("rock")};
+        missing.candidate.effectiveRating0To100 = 100;
+        missing.candidate.hasUserRating = true;
+
+        LibraryTrack playable;
+        playable.track = libraryTrack(QStringLiteral("pinned-playable"), QStringLiteral("Shared Pinned Artist"));
+        playable.candidate.path = playable.track.path;
+        playable.candidate.songKey = QStringLiteral("song:pinned-playable");
+        playable.candidate.artistFolded = FoldKey::fold(playable.track.artistName);
+        playable.candidate.albumKey = QStringLiteral("album:shared-pinned");
+        playable.candidate.genresFolded = {QStringLiteral("rock")};
+        playable.candidate.effectiveRating0To100 = 40;
+        playable.candidate.hasUserRating = true;
+
+        // First mark the highest-rated candidate unresolvable by removing it from the DB.
+        QCOMPARE(m_core->database()->markTracksMissing({missing.track.path}), 1);
+        QCOMPARE(m_core->database()->removeMissingTracks(), 1);
+
+        QVector<TrackScorer::Candidate> candidates{missing.candidate, playable.candidate};
+        m_core->m_radioPickPaths.clear();
+        m_core->player()->resetQueue({m_seed}, 0);
+        m_rng.seed(kSessionSeed);
+        auto pinnedSession = std::make_unique<RadioSession>(
+            candidates, QHash<QString, TrackScorer::Affinity>{}, QHash<QString, double>{},
+            seedCandidate, /*exploration0To100=*/0, kNowSecs, &m_rng);
+        // Pre-populate album count to 1 so consuming an album slot on the missing
+        // candidate would hit kAlbumCap (2) and block the same-album fallback.
+        QJsonObject preState = pinnedSession->constraintState();
+        preState.insert(QStringLiteral("albumGroupCounts"),
+                        QJsonObject{{QStringLiteral("album:shared-pinned"), 1}});
+        pinnedSession->restoreConstraintState(preState);
+        m_core->m_radioSession = std::move(pinnedSession);
+        m_core->m_radioSessionKind = QStringLiteral("seeded");
+        m_core->m_radioSessionSeedPath = m_seed.path;
+        m_core->m_radioSessionSeedPaths = {m_seed.path};
+        m_core->m_radioSessionAnchorMode = QStringLiteral("pinned");
+        m_core->setRadioBatchSize(1);
+        m_core->player()->setRadioActive(true);
+        m_core->installRadioProvider(/*markPicksAsRadio=*/true);
+        m_core->player()->playAt(0);
+
+        // Next falls through to the same-artist, same-album playable candidate.
+        emit m_playback->finished();
+        QCOMPARE(pathsOf(m_core->player()->queue(), 1), QStringList{playable.track.path});
+        QCOMPARE(m_core->player()->currentTrack().path, playable.track.path);
+
+        const QJsonObject stateAfter = m_core->m_radioSession->constraintState();
+        QVERIFY(!usedPaths(*m_core).contains(missing.track.path));
+        QVERIFY(usedPaths(*m_core).contains(playable.track.path));
+        QStringList usedKeys;
+        for (const QJsonValue &v : stateAfter.value(QStringLiteral("usedSongKeys")).toArray()) {
+            usedKeys.push_back(v.toString());
+        }
+        QVERIFY(!usedKeys.contains(missing.candidate.songKey));
+        QVERIFY(usedKeys.contains(playable.candidate.songKey));
+        QCOMPARE(stateAfter.value(QStringLiteral("albumGroupCounts")).toObject()
+                     .value(QStringLiteral("album:shared-pinned")).toInt(), 2);
+        QVERIFY(m_core->m_radioSession->reasonFor(missing.track.path).isEmpty());
+
+        // When every candidate fails to resolve, proposeRadioPicks must not
+        // mutate or persist constraint state, so once a track returns it can still play.
+        LibraryTrack sole;
+        sole.track = libraryTrack(QStringLiteral("pinned-sole"), QStringLiteral("Sole Pinned Artist"));
+        sole.candidate.path = sole.track.path;
+        sole.candidate.songKey = QStringLiteral("song:pinned-sole");
+        sole.candidate.artistFolded = FoldKey::fold(sole.track.artistName);
+        sole.candidate.albumKey = QStringLiteral("album:pinned-sole");
+        sole.candidate.genresFolded = {QStringLiteral("rock")};
+        QCOMPARE(m_core->database()->markTracksMissing({sole.track.path}), 1);
+        QCOMPARE(m_core->database()->removeMissingTracks(), 1);
+
+        m_core->m_radioPickPaths.clear();
+        m_core->player()->resetQueue({m_seed}, 0);
+        m_rng.seed(kSessionSeed);
+        m_core->m_radioSession = std::make_unique<RadioSession>(
+            QVector<TrackScorer::Candidate>{sole.candidate},
+            QHash<QString, TrackScorer::Affinity>{}, QHash<QString, double>{},
+            seedCandidate, /*exploration0To100=*/0, kNowSecs, &m_rng);
+        m_core->installRadioProvider(/*markPicksAsRadio=*/true);
+        m_core->player()->playAt(0);
+
+        const QJsonObject beforeEmpty = m_core->m_radioSession->constraintState();
+        emit m_playback->finished();
+        QCOMPARE(pathsOf(m_core->player()->queue()), QStringList{m_seed.path});
+        QCOMPARE(m_core->m_radioSession->constraintState(), beforeEmpty);
+        QVERIFY(m_core->m_radioSession->reasonFor(sole.track.path).isEmpty());
+
+        // Restore sole track to DB: because constraints were untouched, it now plays.
+        QVERIFY(m_core->database()->upsertTrack(sole.track));
+        m_core->player()->playAt(0);
+        emit m_playback->finished();
+        QCOMPARE(pathsOf(m_core->player()->queue(), 1), QStringList{sole.track.path});
+    }
+
 private:
     // Counts the provider's proposals from here on.
     void countProposals(int *proposals)

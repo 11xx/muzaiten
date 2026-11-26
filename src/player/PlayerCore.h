@@ -299,8 +299,29 @@ private:
     AutoNext validatedRadioAutoNext(AutoNext next);
     int pickShuffleIndex();
     enum class InjectedAdmission { Started, Deferred, Skipped, Declined };
+    struct PendingInjectedServiceStart {
+        Track occurrence;
+        bool radioPick = false;
+        bool userInitiated = false;
+        bool recordHistory = true;
+        quint64 providerRevision = 0;
+        quint64 startGeneration = 0;
+        quint64 queueRevision = 0;
+        QSet<QString> excludePaths;
+    };
     InjectedAdmission applyInjectedAutoNext(AutoNext next, bool userInitiated, bool recordHistory,
                                             bool endSessionAsSkipped, bool enterSkipCascade);
+    bool isPendingInjectedServiceCurrent(quint64 generation, const QString &occurrenceId) const;
+    void cancelPendingInjectedServiceStart();
+    InjectedAdmission startInjectedExtensionTrack(const Track &track, bool radioPick, bool userInitiated,
+                                                  bool recordHistory, bool endSessionAsSkipped);
+    void resolvePendingInjectedServiceStart(PendingInjectedServiceStart pending,
+                                            const std::shared_ptr<InjectedAdmission> &syncOutcome = {});
+    void admitPendingInjectedServiceStart(PendingInjectedServiceStart pending, PlayableSource source,
+                                          const std::shared_ptr<InjectedAdmission> &syncOutcome = {});
+    InjectedAdmission commitInjectedServiceTrack(const PendingInjectedServiceStart &pending,
+                                                 const PlayableSource &source,
+                                                 const PlaybackSessionEvent *durableStart);
     void commitInjectedLocalTrack(const Track &track, const QString &playbackPath,
                                   bool notifyScrobbler, bool startPaused, bool userInitiated,
                                   bool recordHistory, const PlaybackStartPlan &plan);
@@ -464,12 +485,7 @@ private:
         quint64 providerRevision = 0;
     };
     PendingDsdTakeover m_pendingDsdTakeover;
-    struct PendingRadioCommit {
-        QString occurrenceId;
-        Track track;
-        quint64 providerRevision = 0;
-    };
-    std::optional<PendingRadioCommit> m_pendingRadioCommit;
+    std::optional<PendingInjectedServiceStart> m_pendingInjectedServiceStart;
     // Unqueued tracks rejected during the current skip cascade, excluded from
     // subsequent provider proposals until admission succeeds or the cascade ends.
     QSet<QString> m_transientExcludePaths;

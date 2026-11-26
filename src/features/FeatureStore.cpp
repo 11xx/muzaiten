@@ -293,8 +293,24 @@ std::unique_ptr<FeatureStore> FeatureStore::forSelectedFiles(const QList<Selecte
     return view;
 }
 
+QHash<qint64, QStringList> FeatureStore::selectedGroupPeers() const
+{
+    MUZAITEN_ASSERT_NOT_GUI("FeatureStore::selectedGroupPeers");
+    QHash<qint64, QStringList> groups;
+    if (!m_selected) {
+        return groups;
+    }
+    for (auto it = m_selected->byGroup.cbegin(); it != m_selected->byGroup.cend(); ++it) {
+        if (it.value().size() >= 2) {
+            groups.insert(it.key(), it.value());
+        }
+    }
+    return groups;
+}
+
 QStringList FeatureStore::selectedGroupPathsForFile(const SelectedFile &file,
-    const std::function<std::optional<ScanReadWitness>(const QString &)> &witnessForPath) const
+    const std::function<std::optional<ScanReadWitness>(const QString &)> &witnessForPath,
+    const std::function<QStringList(qint64 groupId, const QStringList &contentKeys)> &extraPeersForGroup) const
 {
     MUZAITEN_ASSERT_NOT_GUI("FeatureStore::selectedGroupPathsForFile");
     if (!isOpen() || m_schemaVersion != maximumSchemaVersion
@@ -351,11 +367,43 @@ QStringList FeatureStore::selectedGroupPathsForFile(const SelectedFile &file,
         return {};
     }
 
+    QStringList candidates;
+    QStringList contentKeys;
+    QSet<QString> seenCandidates{file.path};
+    QSet<QString> seenKeys;
+    SqlUtil::Query groupMembers(m_db);
+    groupMembers.prepare(QStringLiteral(
+        "SELECT f.path, s.content_key FROM files f "
+        "LEFT JOIN analysis_file_sources s ON s.path = f.path "
+        "WHERE f.content_group_id = ? AND f.status = 'ok' "
+        "ORDER BY f.path"));
+    groupMembers.addBindValue(group);
+    if (groupMembers.exec()) {
+        while (groupMembers.next()) {
+            const QString memberPath = groupMembers.value(0).toString();
+            if (!memberPath.isEmpty() && !seenCandidates.contains(memberPath)) {
+                seenCandidates.insert(memberPath);
+                candidates.push_back(memberPath);
+            }
+            const QString key = groupMembers.value(1).toString();
+            if (!key.isEmpty() && !seenKeys.contains(key)) {
+                seenKeys.insert(key);
+                contentKeys.push_back(key);
+            }
+        }
+    }
+    if (extraPeersForGroup) {
+        for (const QString &extra : extraPeersForGroup(group, contentKeys)) {
+            if (!extra.isEmpty() && !seenCandidates.contains(extra)) {
+                seenCandidates.insert(extra);
+                candidates.push_back(extra);
+            }
+        }
+    }
+
     QStringList peers;
     peers.push_back(file.path);
-    const QStringList candidates = pathsInGroup(group);
     for (const QString &peer : candidates) {
-        if (peer == file.path) continue;
         const auto witness = witnessForPath ? witnessForPath(peer) : std::nullopt;
         if (!witness) continue;
         if (qualify(peer, *witness) == group) {

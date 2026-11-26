@@ -245,6 +245,7 @@ private slots:
 
     // RadioSession
     void mutationGenerationMovesEvenWhenNoPickResolves();
+    void unresolvedPinnedCandidateLeavesConstraintsUntouched();
     void artistThrottleNeverPicksSameArtistConsecutively();
     void albumCapLimitsTracksPerAlbum();
     void songKeyDedupUsesRecordingMbid();
@@ -1457,10 +1458,8 @@ void RadioTest::unratedAndUnknownYearYieldNoComponent()
 
 void RadioTest::mutationGenerationMovesEvenWhenNoPickResolves()
 {
-    // A batch whose candidates all fail to resolve still consumes anchors,
-    // advances the owned RNG and records what it selected. Whoever decides
-    // whether an in-flight batch's snapshot went stale has to see that; an
-    // empty return is not evidence that nothing happened.
+    // A moving-context batch whose candidates all fail to resolve still
+    // advances the owned RNG even though no pick enters the queue.
     QVector<TrackScorer::Candidate> pool{
         makeCandidate(QStringLiteral("/a.flac"), QStringLiteral("artist-a"), {QStringLiteral("rock")}, 2000),
         makeCandidate(QStringLiteral("/b.flac"), QStringLiteral("artist-b"), {QStringLiteral("rock")}, 2000),
@@ -1469,16 +1468,70 @@ void RadioTest::mutationGenerationMovesEvenWhenNoPickResolves()
     TrackScorer::Candidate seed = makeCandidate(QStringLiteral("/seed"), QStringLiteral("seed"),
                                                 {QStringLiteral("rock")}, 2000);
     QRandomGenerator rng(7u);
-    RadioSession session(pool, {}, {}, seed, 30, 1'000'000'000, &rng);
+    RadioSession session(pool, {}, {}, QVector<TrackScorer::Candidate>{seed},
+                         RadioSession::ContextMode::MovingContext, 30, 1'000'000'000, &rng);
 
     const quint64 before = session.mutationGeneration();
-    // Every candidate fails to resolve: the file vanished, or every copy is
-    // blocked.
     const QVector<Track> picks = session.nextTracks(3, {}, [](const QString &) { return Track{}; });
 
     QVERIFY(picks.isEmpty());
     QVERIFY2(session.mutationGeneration() != before,
-             "a queue-silent batch still moved the session's constraint state");
+             "a queue-silent moving-context batch still advanced the owned RNG");
+    QVERIFY(session.reasonFor(QStringLiteral("/a.flac")).isEmpty());
+    QVERIFY(session.reasonFor(QStringLiteral("/b.flac")).isEmpty());
+    QVERIFY(session.reasonFor(QStringLiteral("/c.flac")).isEmpty());
+}
+
+void RadioTest::unresolvedPinnedCandidateLeavesConstraintsUntouched()
+{
+    // In permanent single-anchor mode, a candidate whose resolver returns an
+    // empty Track must not consume repeat, song-key, artist, album-cap, or
+    // reason state before falling through to playable candidates.
+    TrackScorer::Candidate unresolvable = makeCandidate(
+        QStringLiteral("/missing.flac"), QStringLiteral("same-artist"), {QStringLiteral("rock")},
+        2000, 100, true, QStringLiteral("shared-album"), QStringLiteral("shared-song"));
+    TrackScorer::Candidate sameSongAndArtist = makeCandidate(
+        QStringLiteral("/playable-same.flac"), QStringLiteral("same-artist"), {QStringLiteral("rock")},
+        2000, 90, true, QStringLiteral("shared-album"), QStringLiteral("shared-song"));
+    TrackScorer::Candidate secondFromSameAlbum = makeCandidate(
+        QStringLiteral("/playable-album-2.flac"), QStringLiteral("other-artist"), {QStringLiteral("rock")},
+        2000, 80, true, QStringLiteral("shared-album"), QStringLiteral("other-song"));
+    TrackScorer::Candidate seed = makeCandidate(
+        QStringLiteral("/seed.flac"), QStringLiteral("seed-artist"), {QStringLiteral("rock")}, 2000);
+
+    // 1. All-unresolvable draw leaves mutationGeneration and constraints intact
+    // so the candidate remains eligible once resolvable again.
+    {
+        QRandomGenerator rng(7u);
+        RadioSession session({unresolvable}, {}, {}, seed, 0, 1'000'000'000, &rng);
+        const quint64 before = session.mutationGeneration();
+        const QVector<Track> empty = session.nextTracks(1, {}, [](const QString &) { return Track{}; });
+        QVERIFY(empty.isEmpty());
+        QCOMPARE(session.mutationGeneration(), before);
+        QVERIFY(session.reasonFor(unresolvable.path).isEmpty());
+
+        const QVector<Track> recovered = session.nextTracks(1, {}, resolvePathToTrack);
+        QCOMPARE(recovered.size(), 1);
+        QCOMPARE(recovered.first().path, unresolvable.path);
+    }
+
+    // 2. Unresolvable draw falls through without blocking same songKey, same
+    // artist, or album cap for the remaining playable candidates.
+    {
+        QRandomGenerator rng(11u);
+        RadioSession session({unresolvable, sameSongAndArtist, secondFromSameAlbum},
+                             {}, {}, seed, 0, 1'000'000'000, &rng);
+        const QVector<Track> picks = session.nextTracks(2, {}, [&](const QString &path) {
+            return path == unresolvable.path ? Track{} : resolvePathToTrack(path);
+        });
+        QCOMPARE(picks.size(), 2);
+        const QSet<QString> pickedPaths{picks.at(0).path, picks.at(1).path};
+        QVERIFY(pickedPaths.contains(sameSongAndArtist.path));
+        QVERIFY(pickedPaths.contains(secondFromSameAlbum.path));
+        QVERIFY(session.reasonFor(unresolvable.path).isEmpty());
+        QVERIFY(!session.reasonFor(sameSongAndArtist.path).isEmpty());
+        QVERIFY(!session.reasonFor(secondFromSameAlbum.path).isEmpty());
+    }
 }
 
 void RadioTest::artistThrottleNeverPicksSameArtistConsecutively()

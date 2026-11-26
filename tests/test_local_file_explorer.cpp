@@ -689,6 +689,7 @@ int traceDirectory(unsigned event, void *context, void *statement, void *)
                 ++radioRuntimeTrace.runtimeCoreStatements;
                 if (query.startsWith("SELECT r.absolute_path,p.relative_path,i.public_id")
                     || query == "SELECT canonical,body FROM ops_source_group"
+                    || (query.contains("FROM entity e") && query.contains("e.kind='file'"))
                     || (query.contains("FROM ops_file_root r") && query.contains("CROSS JOIN ops_file_placement p")
                         && !query.contains("WHERE r.absolute_path=?1"))) {
                     ++radioRuntimeTrace.runtimeCatalogueScans;
@@ -697,7 +698,8 @@ int traceDirectory(unsigned event, void *context, void *statement, void *)
                 if (!query.isEmpty() && !query.startsWith("PRAGMA ")
                     && !query.startsWith("SELECT sql FROM sqlite_master")) {
                     ++radioRuntimeTrace.runtimeDataRows;
-                    if (query.contains("ops_file_placement") || query.contains("ops_file_capture")) {
+                    if (query.contains("ops_file_placement") || query.contains("ops_file_capture")
+                        || query.contains("ops_file_locator")) {
                         ++radioRuntimeTrace.runtimeFileRows;
                     }
                     if (query.contains("ops_source_group")) {
@@ -6606,7 +6608,472 @@ void LocalFileExplorerTest::coreRadioRuntimePointLookups()
                             .arg(radioRuntimeTrace.runtimeDataRows.load()).arg(radioRuntimeTrace.summary())));
     QVERIFY2(radioRuntimeTrace.workerCoreRows.load() >= kTotalTracks,
              qPrintable(QStringLiteral("jit workerCoreRows=%1").arg(radioRuntimeTrace.workerCoreRows.load())));
+
+    // 5. Worker store failure in selected mode must fail closed without falling
+    // back to a runtime-thread full catalogue scan.
+    {
+        // Prime the library settings mirror so it holds an open descriptor to
+        // the real library.sqlite inode before we temporarily hide the path.
+        auto mirrorPrimed = std::make_shared<std::atomic<bool>>(false);
+        QVERIFY(radioQuery(desktop, [mirrorPrimed](AppCore &core) {
+            core.database()->setSetting(u"test.radio.worker_fail_prime"_s, u"1"_s);
+            core.database()->settingsMirror()->flush(&core, [mirrorPrimed](bool) {
+                mirrorPrimed->store(true);
+            });
+            return true;
+        }));
+        QVERIFY(QTest::qWaitFor([&] { return mirrorPrimed->load(); }, 10000));
+
+        const QString libraryPath = stores.library(false).path();
+        const QString hiddenLibraryPath = libraryPath + u".hidden"_s;
+        QVERIFY(QFile::rename(libraryPath, hiddenLibraryPath));
+        const QScopeGuard restoreLibrary([&] {
+            if (QFileInfo::exists(hiddenLibraryPath)) {
+                if (QFileInfo::exists(libraryPath)) {
+                    QFile::remove(libraryPath);
+                }
+                QFile::rename(hiddenLibraryPath, libraryPath);
+            }
+        });
+
+        // 5a. Artist radio start fails cleanly with zero runtime catalogue scans.
+        radioRuntimeTrace.reset();
+        radioRuntimeTrace.measure = true;
+        auto failedArtistOutcome = std::make_shared<std::atomic<int>>(-1);
+        QVERIFY(radioQuery(desktop, [failedArtistOutcome](AppCore &core) {
+            core.stopRadio();
+            AppCore::RadioStartHooks hooks;
+            hooks.finished = [failedArtistOutcome](AppCore::RadioStartOutcome outcome) {
+                failedArtistOutcome->store(static_cast<int>(outcome));
+            };
+            return core.startArtistRadio(u"Runtime Artist 3"_s, std::move(hooks));
+        }));
+        QVERIFY(QTest::qWaitFor([&] {
+            return failedArtistOutcome->load() >= 0 && radioQuery(desktop, [](AppCore &core) {
+                return !core.radioLoading();
+            });
+        }, 10000));
+        radioRuntimeTrace.measure = false;
+        QCOMPARE(failedArtistOutcome->load(), static_cast<int>(AppCore::RadioStartOutcome::Unavailable));
+        QCOMPARE(radioRuntimeTrace.runtimeCatalogueScans.load(), 0);
+        QCOMPARE(radioRuntimeTrace.runtimeFileRows.load(), 0);
+
+        // 5b. Seeded radio start stops radio cleanly when worker stores fail.
+        radioRuntimeTrace.reset();
+        radioRuntimeTrace.measure = true;
+        QVERIFY(radioQuery(desktop, [seedPath](AppCore &core) { return core.startRadio(seedPath); }));
+        QVERIFY(QTest::qWaitFor([&] {
+            return radioQuery(desktop, [](AppCore &core) {
+                return !core.radioLoading() && !core.player()->radioActive();
+            });
+        }, 10000));
+        radioRuntimeTrace.measure = false;
+        QCOMPARE(radioRuntimeTrace.runtimeCatalogueScans.load(), 0);
+
+        // 5c. Radio shuffle preparation fails closed with zero runtime scans.
+        radioRuntimeTrace.reset();
+        radioRuntimeTrace.measure = true;
+        QVERIFY(radioQuery(desktop, [](AppCore &core) {
+            core.player()->setShuffleMode(ShuffleMode::Radio);
+            return true;
+        }));
+        QVERIFY(QTest::qWaitFor([&] {
+            return radioQuery(desktop, [](AppCore &core) { return !core.radioLoading(); });
+        }, 10000));
+        radioRuntimeTrace.measure = false;
+        QCOMPARE(radioRuntimeTrace.runtimeCatalogueScans.load(), 0);
+        QVERIFY(radioQuery(desktop, [](AppCore &core) {
+            core.player()->setShuffleMode(ShuffleMode::Off);
+            return true;
+        }));
+    }
+
     QVERIFY(desktop.shutdown());
+
+    // 6. Bridge path lookup uses ops_file_locator_path (O(log N)) instead of
+    // scanning all unplaced file entities on the runtime thread.
+    const QString bridgedHitPath = media.filePath(u"bridged/track-300.flac"_s);
+    const QString bridgedMissPath = media.filePath(u"bridged/track-missing.flac"_s);
+    {
+        constexpr int kBridgedFiles = 600;
+        const auto encode = [](const QJsonObject &body) {
+            return md::buildTwinRecord((QJsonDocument(body).toJson(QJsonDocument::Compact) + '\n').toStdString());
+        };
+        QVERIFY(seedRadioFixture(*pair, [&](auto &owner) {
+            const auto core = domain::CoreStore::open(pair->corePath());
+            if (!core) return false;
+            const auto installation = core->installation();
+            if (!installation) return false;
+            domain::AdmitCatalogue batch;
+            batch.origin = installation->writerOrigin;
+            for (int i = 0; i < kBridgedFiles; ++i) {
+                const QString path = media.filePath(QStringLiteral("bridged/track-%1.flac").arg(i));
+                const QString fileId = mintId("file");
+                const QString locator = QString::fromUtf8(QUrl::fromLocalFile(path).toEncoded());
+                batch.records.push_back({md::RecordKind::File, encode({{"id", fileId}, {"locator", locator}})});
+                if (i == 300) {
+                    const QString recId = mintId("recording");
+                    batch.records.push_back({md::RecordKind::Recording, encode({{"id", recId}, {"title", "Bridged Hit"}})});
+                    batch.records.push_back({md::RecordKind::Link, encode({
+                        {"id", mintId("link")}, {"from", fileId}, {"to", recId},
+                        {"relation", "file-of"}, {"state", "accepted"}, {"supersedes", QJsonArray{}},
+                        {"origin", QString::fromStdString(installation->writerOrigin)}, {"at", 1704067200000LL}})});
+                    batch.records.push_back({md::RecordKind::Evidence, encode({
+                        {"id", mintId("evidence")}, {"subject", recId},
+                        {"kind", "org.muzaiten.library-row/1"}, {"class", "private"},
+                        {"at", 1704067200000LL}, {"method", "bridge"}, {"attribution", QJsonObject{}},
+                        {"value", QJsonObject{
+                            {"table", "library.tracks"},
+                            {"columns", QJsonObject{
+                                {"path", path},
+                                {"title", "Bridged Hit"},
+                                {"artist_name", "Bridged Artist"},
+                                {"album_artist_name", "Bridged Artist"},
+                                {"album_title", "Bridged Album"},
+                                {"duration_ms", 180000},
+                                {"missing", 0},
+                                {"metadata_scanned", 1},
+                                {"scan_error", ""},
+                            }}}}})});
+                }
+            }
+            return submitRadioFixture<domain::CoreCommandOutcome>(owner, radioFixtureCommand(std::move(batch)));
+        }));
+
+        // Verify EXPLAIN QUERY PLAN seeks via ops_file_locator_path.
+        const QString coreFile = QDir(stores.profile().data).filePath(
+            u"generations/%1/core.sqlite"_s.arg(QString::fromStdString(generation.text())));
+        sqlite3 *planDb = nullptr;
+        QCOMPARE(sqlite3_open_v2(QFile::encodeName(coreFile).constData(), &planDb, SQLITE_OPEN_READONLY, nullptr),
+                 SQLITE_OK);
+        const QScopeGuard closePlanDb([&] { sqlite3_close(planDb); });
+        sqlite3_stmt *planStmt = nullptr;
+        const char *explainSql =
+            "EXPLAIN QUERY PLAN "
+            "SELECT i.public_id FROM ops_file_locator l "
+            "JOIN identity i ON i.rid=l.file_rid "
+            "WHERE l.native_path=?1 "
+            "AND NOT EXISTS (SELECT 1 FROM ops_file_placement p WHERE p.file_rid=l.file_rid)";
+        QCOMPARE(sqlite3_prepare_v2(planDb, explainSql, -1, &planStmt, nullptr), SQLITE_OK);
+        const QScopeGuard finalizePlan([&] { sqlite3_finalize(planStmt); });
+        QStringList planLines;
+        while (sqlite3_step(planStmt) == SQLITE_ROW) {
+            const auto *detail = reinterpret_cast<const char *>(sqlite3_column_text(planStmt, 3));
+            if (detail != nullptr) planLines.push_back(QString::fromUtf8(detail));
+        }
+        const QString planText = planLines.join(u"\n"_s);
+        QVERIFY2(planText.contains(u"ops_file_locator_path"_s), qPrintable(planText));
+        QVERIFY2(!planText.contains(u"SCAN "_s), qPrintable(planText));
+
+        NavigationFixture bridgedFixture(factory, RuntimeHost::Mode::Threaded);
+        QVERIFY2(bridgedFixture.start({}, 10000, &generation), qPrintable(bridgedFixture.startupError()));
+        radioRuntimeTrace.reset();
+        radioRuntimeTrace.measure = true;
+        const QString hitTitle = radioQuery(bridgedFixture, [bridgedHitPath, pair](AppCore &core) {
+            const auto store = domain::CoreStore::open(pair->corePath());
+            if (!store) return QString{};
+            const auto found = SelectedRadioLibrary::readFile(*store, *core.database(), bridgedHitPath);
+            return (found && found->has_value()) ? (*found)->track.title : QString{};
+        });
+        radioRuntimeTrace.measure = false;
+        QCOMPARE(hitTitle, u"Bridged Hit"_s);
+        QCOMPARE(radioRuntimeTrace.runtimeCatalogueScans.load(), 0);
+        QVERIFY2(radioRuntimeTrace.runtimeDataRows.load() <= 32,
+                 qPrintable(QStringLiteral("bridged hit rows=%1 queries=%2")
+                                .arg(radioRuntimeTrace.runtimeDataRows.load()).arg(radioRuntimeTrace.summary())));
+
+        radioRuntimeTrace.reset();
+        radioRuntimeTrace.measure = true;
+        const bool missEmpty = radioQuery(bridgedFixture, [bridgedMissPath, pair](AppCore &core) {
+            const auto store = domain::CoreStore::open(pair->corePath());
+            if (!store) return false;
+            const auto found = SelectedRadioLibrary::readFile(*store, *core.database(), bridgedMissPath);
+            return found && !found->has_value();
+        });
+        radioRuntimeTrace.measure = false;
+        QVERIFY(missEmpty);
+        QCOMPARE(radioRuntimeTrace.runtimeCatalogueScans.load(), 0);
+        QVERIFY2(radioRuntimeTrace.runtimeDataRows.load() <= 16,
+                 qPrintable(QStringLiteral("bridged miss rows=%1 queries=%2")
+                                .arg(radioRuntimeTrace.runtimeDataRows.load()).arg(radioRuntimeTrace.summary())));
+        QVERIFY(bridgedFixture.shutdown());
+    }
+
+    // 7. Point group lookup preserves qualified copies at renamed paths before
+    // analysis refreshes (both with worker groupPeers and via content proof).
+    {
+        const QString origA = media.filePath(u"dup-orig-a.wav"_s);
+        const QString origB = media.filePath(u"dup-orig-b.wav"_s);
+        QVERIFY(taggedAudio(origA, nullptr, "Dup Track"));
+        {
+            TagLib::FileRef tagged(QFile::encodeName(origA).constData(), false);
+            QVERIFY(!tagged.isNull());
+            auto properties = tagged.file()->properties();
+            properties.replace("ARTIST", TagLib::String("Dup Artist"));
+            properties.replace("ALBUMARTIST", TagLib::String("Dup Artist"));
+            properties.replace("ALBUM", TagLib::String("Dup Album"));
+            properties.replace("GENRE", TagLib::String("Rock"));
+            QVERIFY(tagged.file()->setProperties(properties).isEmpty() && tagged.file()->save());
+        }
+        QVERIFY(QFile::copy(origA, origB));
+
+        const auto origWitnessA = AnalysisSource::observe(origA);
+        const auto origWitnessB = AnalysisSource::observe(origB);
+        QVERIFY(origWitnessA && origWitnessB);
+        qint64 budget = AnalysisSource::maxFileBytes;
+        const QString keyA = AnalysisSource::contentKey(origA, *origWitnessA, budget);
+        const QString keyB = AnalysisSource::contentKey(origB, *origWitnessB, budget);
+        QVERIFY(!keyA.isEmpty());
+        QCOMPARE(keyA, keyB);
+
+        const QString featuresFile = stores.features();
+        sqlite3 *analysis = nullptr;
+        QCOMPARE(sqlite3_open(QFile::encodeName(featuresFile).constData(), &analysis), SQLITE_OK);
+        {
+            const QScopeGuard closeAnalysis([&] { sqlite3_close(analysis); });
+            const char *sql =
+                "CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT);"
+                "INSERT INTO meta VALUES('schema_version','5');"
+                "CREATE TABLE files(path TEXT PRIMARY KEY, content_group_id INTEGER, status TEXT NOT NULL DEFAULT 'ok');"
+                "CREATE TABLE content_groups(id INTEGER PRIMARY KEY);"
+                "INSERT INTO content_groups VALUES(77);"
+                "CREATE TABLE features(content_group_id INTEGER PRIMARY KEY,tempo_bpm REAL,loudness_lufs REAL,"
+                "energy REAL,spectral_centroid_mean_hz REAL,version TEXT);"
+                "CREATE TABLE file_features(path TEXT PRIMARY KEY,tempo_bpm REAL,loudness_lufs REAL,"
+                "energy REAL,spectral_centroid_mean_hz REAL,version TEXT,extractor TEXT);"
+                "CREATE TABLE analysis_file_sources(path TEXT PRIMARY KEY,file_version TEXT NOT NULL,"
+                "content_key TEXT,scalar_version TEXT);";
+            QCOMPARE(sqlite3_exec(analysis, sql, nullptr, nullptr, nullptr), SQLITE_OK);
+            sqlite3_stmt *insFile = nullptr;
+            QCOMPARE(sqlite3_prepare_v2(analysis, "INSERT INTO files(path,content_group_id) VALUES(?1,77)",
+                                        -1, &insFile, nullptr), SQLITE_OK);
+            const QScopeGuard finFile([&] { sqlite3_finalize(insFile); });
+            sqlite3_stmt *insSrc = nullptr;
+            QCOMPARE(sqlite3_prepare_v2(analysis, "INSERT INTO analysis_file_sources VALUES(?1,?2,?3,NULL)",
+                                        -1, &insSrc, nullptr), SQLITE_OK);
+            const QScopeGuard finSrc([&] { sqlite3_finalize(insSrc); });
+            for (const auto &[path, witness, key] : {
+                     std::tuple{origA, *origWitnessA, keyA},
+                     std::tuple{origB, *origWitnessB, keyB}}) {
+                const QByteArray encoded = QFile::encodeName(path);
+                const QByteArray version = AnalysisSource::version(witness).toUtf8();
+                const QByteArray keyUtf8 = key.toUtf8();
+                sqlite3_bind_text(insFile, 1, encoded.constData(), -1, SQLITE_TRANSIENT);
+                QCOMPARE(sqlite3_step(insFile), SQLITE_DONE);
+                sqlite3_reset(insFile);
+                sqlite3_bind_text(insSrc, 1, encoded.constData(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(insSrc, 2, version.constData(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(insSrc, 3, keyUtf8.constData(), -1, SQLITE_TRANSIENT);
+                QCOMPARE(sqlite3_step(insSrc), SQLITE_DONE);
+                sqlite3_reset(insSrc);
+            }
+        }
+
+        // Rename both copies on disk and rescan without refreshing features.sqlite.
+        const QString movedA = media.filePath(u"dup-moved-a.wav"_s);
+        const QString movedB = media.filePath(u"dup-moved-b.wav"_s);
+        QVERIFY(QFile::rename(origA, movedA));
+        QVERIFY(QFile::rename(origB, movedB));
+        {
+            NavigationFixture scanFixture(factory, RuntimeHost::Mode::Threaded);
+            QVERIFY2(scanFixture.start({}, 10000, &generation), qPrintable(scanFixture.startupError()));
+            QVERIFY(awaitScan(scanFixture, media.path()));
+            QVERIFY(scanFixture.shutdown());
+        }
+
+        // Pin movedB in Core so the best-copy choice must discover movedB when asked for movedA.
+        std::string movedBFileId;
+        {
+            const auto core = domain::CoreStore::open(pair->corePath());
+            QVERIFY(core);
+            Database config(u"dup-pin-lookup"_s);
+            QVERIFY(config.open(stores.library(false).path()));
+            const auto entryB = SelectedRadioLibrary::readFile(*core, config, movedB);
+            QVERIFY(entryB && entryB->has_value() && (*entryB)->track.localFile);
+            movedBFileId = (*entryB)->track.localFile->id.toStdString();
+        }
+        QVERIFY(!movedBFileId.empty());
+        QVERIFY(seedRadioFixture(*pair, [&](auto &owner) {
+            return submitRadioFixture<domain::CoreCommandOutcome>(
+                owner, radioFixtureCommand(domain::EditRadioAnnotations{
+                    domain::RadioAnnotation::ContentPin, 1, {{movedBFileId, true}}}));
+        }));
+
+        const RadioStorePaths workerPaths{stores.library(false), featuresFile, {}, true,
+            std::make_shared<const domain::HistoryPath>(*pair)};
+        const RadioWorkerStores worker(workerPaths);
+        QVERIFY2(worker.isOpen(), qPrintable(worker.error()));
+        const auto workerPeers = std::make_shared<const QHash<qint64, QStringList>>(
+            worker.sources().selectedGroupPeers());
+        QCOMPARE(workerPeers->value(77), QStringList({movedA, movedB}));
+
+        // Runtime point-lookup RadioSources (without loading full files map)
+        // resolves movedA to pinned movedB using worker groupPeers.
+        {
+            Database config(u"dup-point-resolve"_s);
+            QVERIFY(config.open(stores.library(false).path()));
+            FeatureStore features(featuresFile);
+            QVERIFY(features.isOpen());
+            const RadioSources pointWithPeers(
+                &config, &features, std::make_shared<const domain::HistoryPath>(*pair), workerPeers);
+            QCOMPARE(pointWithPeers.resolvePick(movedA, {}).path, movedB);
+        }
+    }
+
+    // 8. Selected artist restore checks continued presence of the artist rather
+    // than discarding a live artist when one representative path disappears, and
+    // clears the session when the artist is gone even if the old path stays.
+    {
+        QString savedArtist5;
+        QString artist5RepPath;
+        {
+            NavigationFixture artistFixture(factory, RuntimeHost::Mode::Threaded);
+            QVERIFY2(artistFixture.start({}, 10000, &generation), qPrintable(artistFixture.startupError()));
+            auto outcome = std::make_shared<std::atomic<int>>(-1);
+            QVERIFY(radioQuery(artistFixture, [outcome](AppCore &core) {
+                AppCore::RadioStartHooks hooks;
+                hooks.finished = [outcome](AppCore::RadioStartOutcome value) {
+                    outcome->store(static_cast<int>(value));
+                };
+                return core.startArtistRadio(u"Runtime Artist 5"_s, std::move(hooks));
+            }));
+            QVERIFY(QTest::qWaitFor([&] {
+                return outcome->load() >= 0 && radioQuery(artistFixture, [](AppCore &core) {
+                    return !core.radioLoading() && core.player()->radioActive() && !core.player()->queue().isEmpty();
+                });
+            }, 10000));
+            QCOMPARE(outcome->load(), static_cast<int>(AppCore::RadioStartOutcome::Started));
+            artist5RepPath = radioQuery(artistFixture, [](AppCore &core) {
+                core.saveWindowState();
+                return core.player()->queue().first().path;
+            });
+            savedArtist5 = radioQuery(artistFixture, [](AppCore &core) {
+                return core.settings()->setting(u"radio.session.state"_s);
+            });
+            QVERIFY(artistFixture.shutdown());
+        }
+        QVERIFY(!artist5RepPath.isEmpty());
+        QVERIFY(!savedArtist5.isEmpty());
+
+        // 8a. Delete the representative track while 9 tracks of Runtime Artist 5 remain.
+        QVERIFY(QFile::remove(artist5RepPath));
+        {
+            NavigationFixture rescanFixture(factory, RuntimeHost::Mode::Threaded);
+            QVERIFY2(rescanFixture.start({}, 10000, &generation), qPrintable(rescanFixture.startupError()));
+            QVERIFY(radioQuery(rescanFixture, [](AppCore &core) {
+                core.stopRadio();
+                return true;
+            }));
+            QVERIFY(awaitScan(rescanFixture, media.path()));
+            QVERIFY(radioQuery(rescanFixture, [savedArtist5](AppCore &core) {
+                core.settings()->setSetting(u"radio.session.state"_s, savedArtist5);
+                return true;
+            }));
+            QVERIFY(rescanFixture.shutdown());
+        }
+
+        // Verify worker restore collects multiple artist witness paths.
+        {
+            const RadioStorePaths workerPaths{stores.library(false), stores.features(), {}, false,
+                std::make_shared<const domain::HistoryPath>(*pair)};
+            const RadioWorkerStores worker(workerPaths);
+            QVERIFY2(worker.isOpen(), qPrintable(worker.error()));
+            RestoredRadioRequest req;
+            req.state = QJsonDocument::fromJson(savedArtist5.toUtf8()).object();
+            req.kind = u"artist"_s;
+            req.anchorMode = u"pinned"_s;
+            req.exploration = 50;
+            req.nowSecs = QDateTime::currentSecsSinceEpoch();
+            const RestoredRadio restored = prepareRestoredRadio(worker.sources(), req);
+            QVERIFY(restored.session != nullptr);
+            QVERIFY(restored.artistWitnessPaths.size() >= 2);
+            QVERIFY(!restored.artistWitnessPaths.contains(artist5RepPath));
+        }
+
+        radioRuntimeTrace.reset();
+        radioRuntimeTrace.measure = true;
+        {
+            NavigationFixture restoredFixture(factory, RuntimeHost::Mode::Threaded);
+            QVERIFY2(restoredFixture.start({}, 10000, &generation), qPrintable(restoredFixture.startupError()));
+            QVERIFY(QTest::qWaitFor([&] {
+                return radioQuery(restoredFixture, [](AppCore &core) {
+                    return !core.radioLoading() && core.player()->radioActive();
+                });
+            }, 10000));
+            radioRuntimeTrace.measure = false;
+            QCOMPARE(radioRuntimeTrace.runtimeCatalogueScans.load(), 0);
+            QVERIFY(restoredFixture.shutdown());
+        }
+
+        // 8b. Retag every track of Runtime Artist 6 so the paths still exist
+        // in Core, yet the artist itself is no longer present: restore clears.
+        QString savedArtist6;
+        {
+            NavigationFixture artist6Fixture(factory, RuntimeHost::Mode::Threaded);
+            QVERIFY2(artist6Fixture.start({}, 10000, &generation), qPrintable(artist6Fixture.startupError()));
+            auto outcome = std::make_shared<std::atomic<int>>(-1);
+            QVERIFY(radioQuery(artist6Fixture, [outcome](AppCore &core) {
+                core.stopRadio();
+                AppCore::RadioStartHooks hooks;
+                hooks.finished = [outcome](AppCore::RadioStartOutcome value) {
+                    outcome->store(static_cast<int>(value));
+                };
+                return core.startArtistRadio(u"Runtime Artist 6"_s, std::move(hooks));
+            }));
+            QVERIFY(QTest::qWaitFor([&] {
+                return outcome->load() >= 0 && radioQuery(artist6Fixture, [](AppCore &core) {
+                    return !core.radioLoading() && core.player()->radioActive();
+                });
+            }, 10000));
+            QCOMPARE(outcome->load(), static_cast<int>(AppCore::RadioStartOutcome::Started));
+            savedArtist6 = radioQuery(artist6Fixture, [](AppCore &core) {
+                core.saveWindowState();
+                return core.settings()->setting(u"radio.session.state"_s);
+            });
+            QVERIFY(artist6Fixture.shutdown());
+        }
+        QVERIFY(!savedArtist6.isEmpty());
+
+        for (int number = 0; number < kTracksPerArtist; ++number) {
+            const QString path = media.filePath(QStringLiteral("a6-t%1.wav").arg(number));
+            TagLib::FileRef tagged(QFile::encodeName(path).constData(), false);
+            QVERIFY(!tagged.isNull());
+            auto properties = tagged.file()->properties();
+            properties.replace("ARTIST", TagLib::String("Retagged Artist 6"));
+            properties.replace("ALBUMARTIST", TagLib::String("Retagged Artist 6"));
+            QVERIFY(tagged.file()->setProperties(properties).isEmpty() && tagged.file()->save());
+        }
+        {
+            NavigationFixture rescan6Fixture(factory, RuntimeHost::Mode::Threaded);
+            QVERIFY2(rescan6Fixture.start({}, 10000, &generation), qPrintable(rescan6Fixture.startupError()));
+            QVERIFY(radioQuery(rescan6Fixture, [](AppCore &core) {
+                core.stopRadio();
+                return true;
+            }));
+            QVERIFY(awaitScan(rescan6Fixture, media.path()));
+            QVERIFY(radioQuery(rescan6Fixture, [savedArtist6](AppCore &core) {
+                core.settings()->setSetting(u"radio.session.state"_s, savedArtist6);
+                return true;
+            }));
+            QVERIFY(rescan6Fixture.shutdown());
+        }
+
+        radioRuntimeTrace.reset();
+        radioRuntimeTrace.measure = true;
+        {
+            NavigationFixture clearedFixture(factory, RuntimeHost::Mode::Threaded);
+            QVERIFY2(clearedFixture.start({}, 10000, &generation), qPrintable(clearedFixture.startupError()));
+            QVERIFY(QTest::qWaitFor([&] {
+                return radioQuery(clearedFixture, [](AppCore &core) {
+                    return !core.radioLoading() && core.settings()->setting(u"radio.session.state"_s).isEmpty();
+                });
+            }, 10000));
+            radioRuntimeTrace.measure = false;
+            QCOMPARE(radioRuntimeTrace.runtimeCatalogueScans.load(), 0);
+            QVERIFY(!radioQuery(clearedFixture, [](AppCore &core) { return core.player()->radioActive(); }));
+            QVERIFY(clearedFixture.shutdown());
+        }
+    }
 }
 
 void LocalFileExplorerTest::coreHistoryParity()

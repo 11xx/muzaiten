@@ -507,6 +507,9 @@ public:
     CoreResult<std::vector<std::string>> listingResolvedSubjects(std::string_view extension,
         std::string_view connection, std::string_view listing, const CoreViewOptions &options = {}) const;
     CoreResult<std::optional<std::string>> fileLocator(std::string_view fileId) const;
+    CoreResult<std::vector<std::string>> localPathsForContentProof(
+        std::string_view wholeSha256,
+        std::optional<std::tuple<std::string_view, std::int64_t, std::int64_t>> pcmKey = std::nullopt) const;
     CoreResult<std::vector<std::string>> similarCovers(std::string_view artwork, const CoreViewOptions &options = {}) const;
     CoreResult<std::vector<CatalogueView>> catalogueViews(std::span<const std::string> subjects,
         std::span<const MetadataSource> priorities = {}, const CoreViewOptions &options = {}) const;

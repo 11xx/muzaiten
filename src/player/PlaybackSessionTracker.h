@@ -30,6 +30,7 @@ public:
     void finishOutputSwitch(qint64 positionMs);
     bool inOutputSwitch() const { return m_outputSwitch; }
     bool hasSession() const { return m_staged && !m_admitting; }
+    bool isAdmitting() const { return m_admitting; }
     QString currentSessionId() const { return m_started && !m_admitting ? m_event.sessionId : QString(); }
     std::optional<PlaybackReportScope> admittedReportScope(const Track &track) const;
     bool attachListenId(const QString &sessionId, const QString &listenId);

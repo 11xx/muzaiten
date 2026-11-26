@@ -278,6 +278,8 @@ private slots:
     void declinedDsdUnderRepeatAllStopsInsteadOfLooping();
     void inactiveShufflePercentPreservesGaplessHandoff();
     void radioJitCommitsOnlyAfterPlaybackAdmission();
+    void radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted();
+    void dsdTakeoverAcceptanceRevalidatesPathBeforeCommit();
 
 private:
     // A natural end as the backend reports it: the preloaded row takes over
@@ -2953,6 +2955,421 @@ void PlayerCoreTest::radioJitCommitsOnlyAfterPlaybackAdmission()
     m_core->resolveDsdTakeover(true);
     QCOMPARE(committed, (QStringList{"/ok.flac", "/dsd-decline.dsf"}));
     QCOMPARE(m_core->queue().size(), 3);
+}
+
+void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
+{
+    class AdmissionMediaResolver final : public MediaResolver {
+    public:
+        struct ResolveReq {
+            Async::RequestId id = 0;
+            Track track;
+            ResolvePurpose purpose;
+            Done done;
+        };
+        struct AdmitReq {
+            PlaybackSessionEvent event;
+            std::function<void(bool, QString)> done;
+        };
+        QVector<ResolveReq> resolveRequests;
+        QVector<AdmitReq> admitRequests;
+        QSet<Async::RequestId> cancelledRequests;
+        QStringList releasedLeaseIds;
+        bool requireAdmission = true;
+
+        Async::RequestId resolve(const Track &track, ResolvePurpose purpose, Done done) override
+        {
+            const Async::RequestId id = ++m_nextId;
+            resolveRequests.push_back({id, track, purpose, std::move(done)});
+            return id;
+        }
+        void cancel(Async::RequestId id) override { cancelledRequests.insert(id); }
+        bool requiresPlaybackAdmission(const Track &) const override { return requireAdmission; }
+        void admitPlayback(const PlaybackSessionEvent &event, std::function<void(bool, QString)> done) override
+        {
+            admitRequests.push_back({event, std::move(done)});
+        }
+        void releaseLease(const MediaLease &lease) override
+        {
+            if (lease.valid()) {
+                releasedLeaseIds.push_back(lease.leaseId);
+            }
+        }
+
+        void completeResolveOk(int idx, const QString &leaseId, const QString &url = QStringLiteral("https://example.invalid/ext"))
+        {
+            auto req = std::move(resolveRequests[idx]);
+            Async::Result<PlayableSource> res;
+            res.status = Async::Status::Ok;
+            PlayableSource src;
+            src.url = QUrl(url);
+            src.local = false;
+            src.extensionId = QStringLiteral("ext.demo");
+            src.mediaPath = req.track.path;
+            src.queueOccurrenceId = req.track.queueOccurrenceId;
+            src.lease.extensionId = QStringLiteral("ext.demo");
+            src.lease.leaseId = leaseId;
+            src.lease.occurrenceId = req.track.queueOccurrenceId;
+            res.value = std::move(src);
+            req.done(std::move(res));
+        }
+
+        void completeResolveFail(int idx, const QString &code = QStringLiteral("resolve_failed"),
+                                 const QString &message = QStringLiteral("upstream unavailable"))
+        {
+            auto req = std::move(resolveRequests[idx]);
+            Async::Result<PlayableSource> res;
+            res.status = Async::Status::Failed;
+            res.error.code = code;
+            res.error.message = message;
+            req.done(std::move(res));
+        }
+
+        void completeAdmit(int idx, bool ok, const QString &problem = {})
+        {
+            auto req = std::move(admitRequests[idx]);
+            req.done(ok, problem);
+        }
+
+    private:
+        Async::RequestId m_nextId = 0;
+    };
+
+    AdmissionMediaResolver resolver;
+    m_core->setMediaResolver(&resolver);
+    const QScopeGuard clearResolver([this] { m_core->setMediaResolver(nullptr); });
+
+    const auto extTrack = [](const QString &id) {
+        Track t = makeTrack(MediaRef{QStringLiteral("ext.demo"), id}.toUri());
+        return t;
+    };
+
+    // (a) Resolver failure with no fallback: track never enters queue, 0 commits.
+    {
+        QStringList committed;
+        const QVector<Track> candidates = {extTrack(QStringLiteral("fail-only"))};
+        m_core->resetQueue(makeTracks({"/seed"}));
+        m_core->setRadioProvider(
+            [&candidates](int, const QSet<QString> &exclude) {
+                for (const Track &c : candidates) {
+                    if (!exclude.contains(c.path)) return QVector<Track>{c};
+                }
+                return QVector<Track>{};
+            },
+            [&committed](const Track &pick) {
+                committed.push_back(pick.path);
+                return true;
+            });
+        m_core->setRadioActive(true);
+        m_core->playAt(0);
+        m_backend->playedUrls.clear();
+
+        emit m_backend->finished();
+        QCOMPARE(resolver.resolveRequests.size(), 1);
+        QCOMPARE(m_core->queue().size(), 1);
+        QVERIFY(committed.isEmpty());
+
+        resolver.completeResolveFail(0);
+        QCOMPARE(m_core->queue().size(), 1);
+        QVERIFY(committed.isEmpty());
+        QVERIFY(m_backend->playedUrls.isEmpty());
+        QCOMPARE(m_backend->state(), PlaybackBackend::State::Stopped);
+    }
+
+    // (a2) Resolver failure with local fallback: rejected extension track stays
+    // out of the queue and fallback plays and commits cleanly.
+    {
+        resolver.resolveRequests.clear();
+        resolver.admitRequests.clear();
+        QStringList committed;
+        const QVector<Track> candidates = {
+            extTrack(QStringLiteral("fail-fallback")),
+            makeTrack(QStringLiteral("/local-fallback.flac")),
+        };
+        m_core->resetQueue(makeTracks({"/seed"}));
+        m_core->setRadioProvider(
+            [&candidates](int, const QSet<QString> &exclude) {
+                for (const Track &c : candidates) {
+                    if (!exclude.contains(c.path)) return QVector<Track>{c};
+                }
+                return QVector<Track>{};
+            },
+            [&committed](const Track &pick) {
+                committed.push_back(pick.path);
+                return true;
+            });
+        m_core->setRadioActive(true);
+        m_core->playAt(0);
+        m_backend->playedUrls.clear();
+
+        emit m_backend->finished();
+        QCOMPARE(resolver.resolveRequests.size(), 1);
+        QCOMPARE(m_core->queue().size(), 1);
+        QVERIFY(committed.isEmpty());
+
+        resolver.completeResolveFail(0);
+        QCOMPARE(m_core->queue().size(), 2);
+        QCOMPARE(m_core->queue().at(1).path, QStringLiteral("/local-fallback.flac"));
+        QCOMPARE(committed, QStringList{"/local-fallback.flac"});
+        QCOMPARE(m_backend->playedUrls, QVector<QUrl>{QUrl::fromLocalFile(QStringLiteral("/local-fallback.flac"))});
+    }
+
+    // (b) Durable admission failure: row stays out of queue, 0 commits, lease released.
+    {
+        resolver.resolveRequests.clear();
+        resolver.admitRequests.clear();
+        resolver.releasedLeaseIds.clear();
+        QStringList committed;
+        const QVector<Track> candidates = {extTrack(QStringLiteral("admit-fail"))};
+        m_core->resetQueue(makeTracks({"/seed"}));
+        m_core->setRadioProvider(
+            [&candidates](int, const QSet<QString> &exclude) {
+                for (const Track &c : candidates) {
+                    if (!exclude.contains(c.path)) return QVector<Track>{c};
+                }
+                return QVector<Track>{};
+            },
+            [&committed](const Track &pick) {
+                committed.push_back(pick.path);
+                return true;
+            });
+        m_core->setRadioActive(true);
+        m_core->playAt(0);
+        m_backend->playedUrls.clear();
+
+        emit m_backend->finished();
+        QCOMPARE(resolver.resolveRequests.size(), 1);
+        QCOMPARE(m_core->queue().size(), 1);
+        resolver.completeResolveOk(0, QStringLiteral("lease-admit-fail"));
+        QCOMPARE(resolver.admitRequests.size(), 1);
+        QCOMPARE(m_core->queue().size(), 1);
+        QVERIFY(committed.isEmpty());
+        QVERIFY(resolver.releasedLeaseIds.isEmpty());
+
+        resolver.completeAdmit(0, false, QStringLiteral("report storage unavailable"));
+        QCOMPARE(m_core->queue().size(), 1);
+        QVERIFY(committed.isEmpty());
+        QCOMPARE(resolver.releasedLeaseIds, QStringList{"lease-admit-fail"});
+        QVERIFY(m_backend->playedUrls.isEmpty());
+        QCOMPARE(m_backend->state(), PlaybackBackend::State::Stopped);
+    }
+
+    // (c1) Radio stopped while async resolve is in-flight: request cancelled,
+    // late resolve success releases lease and never inserts or plays.
+    {
+        resolver.resolveRequests.clear();
+        resolver.admitRequests.clear();
+        resolver.cancelledRequests.clear();
+        resolver.releasedLeaseIds.clear();
+        QStringList committed;
+        const QVector<Track> candidates = {extTrack(QStringLiteral("stop-mid-resolve"))};
+        m_core->resetQueue(makeTracks({"/seed"}));
+        m_core->setRadioProvider(
+            [&candidates](int, const QSet<QString> &exclude) {
+                for (const Track &c : candidates) {
+                    if (!exclude.contains(c.path)) return QVector<Track>{c};
+                }
+                return QVector<Track>{};
+            },
+            [&committed](const Track &pick) {
+                committed.push_back(pick.path);
+                return true;
+            });
+        m_core->setRadioActive(true);
+        m_core->playAt(0);
+        m_backend->playedUrls.clear();
+
+        emit m_backend->finished();
+        QCOMPARE(resolver.resolveRequests.size(), 1);
+        const Async::RequestId reqId = resolver.resolveRequests.first().id;
+        QCOMPARE(m_core->queue().size(), 1);
+
+        m_core->setRadioActive(false);
+        QVERIFY(resolver.cancelledRequests.contains(reqId));
+
+        // Simulate late callback delivery after radio stopped.
+        resolver.completeResolveOk(0, QStringLiteral("lease-late-stop"));
+        QCOMPARE(m_core->queue().size(), 1);
+        QVERIFY(committed.isEmpty());
+        QCOMPARE(resolver.releasedLeaseIds, QStringList{"lease-late-stop"});
+        QVERIFY(m_backend->playedUrls.isEmpty());
+    }
+
+    // (c2) Radio provider replaced while async durable admission is in-flight:
+    // late admission success releases lease and never plays as an ordinary queue row.
+    {
+        resolver.resolveRequests.clear();
+        resolver.admitRequests.clear();
+        resolver.releasedLeaseIds.clear();
+        QStringList committed;
+        const QVector<Track> candidates = {extTrack(QStringLiteral("replace-mid-admit"))};
+        m_core->resetQueue(makeTracks({"/seed"}));
+        m_core->setRadioProvider(
+            [&candidates](int, const QSet<QString> &exclude) {
+                for (const Track &c : candidates) {
+                    if (!exclude.contains(c.path)) return QVector<Track>{c};
+                }
+                return QVector<Track>{};
+            },
+            [&committed](const Track &pick) {
+                committed.push_back(pick.path);
+                return true;
+            });
+        m_core->setRadioActive(true);
+        m_core->playAt(0);
+        m_backend->playedUrls.clear();
+
+        emit m_backend->finished();
+        QCOMPARE(resolver.resolveRequests.size(), 1);
+        resolver.completeResolveOk(0, QStringLiteral("lease-late-replace"));
+        QCOMPARE(resolver.admitRequests.size(), 1);
+        QCOMPARE(m_core->queue().size(), 1);
+
+        m_core->setRadioProvider({});
+        resolver.completeAdmit(0, true);
+        QCOMPARE(m_core->queue().size(), 1);
+        QVERIFY(committed.isEmpty());
+        QCOMPARE(resolver.releasedLeaseIds, QStringList{"lease-late-replace"});
+        QVERIFY(m_backend->playedUrls.isEmpty());
+    }
+
+    // (d) Control: async resolve + async admission succeed -> row enters queue,
+    // commits once, plays, and keeps its active lease.
+    {
+        resolver.resolveRequests.clear();
+        resolver.admitRequests.clear();
+        resolver.releasedLeaseIds.clear();
+        QStringList committed;
+        const QVector<Track> candidates = {extTrack(QStringLiteral("admit-ok"))};
+        m_core->resetQueue(makeTracks({"/seed"}));
+        m_core->setRadioProvider(
+            [&candidates](int, const QSet<QString> &exclude) {
+                for (const Track &c : candidates) {
+                    if (!exclude.contains(c.path)) return QVector<Track>{c};
+                }
+                return QVector<Track>{};
+            },
+            [&committed](const Track &pick) {
+                committed.push_back(pick.path);
+                return true;
+            });
+        m_core->setRadioActive(true);
+        m_core->playAt(0);
+        m_backend->playedUrls.clear();
+
+        emit m_backend->finished();
+        QCOMPARE(resolver.resolveRequests.size(), 1);
+        QCOMPARE(m_core->queue().size(), 1);
+        resolver.completeResolveOk(0, QStringLiteral("lease-admit-ok"),
+                                   QStringLiteral("https://example.invalid/admit-ok"));
+        QCOMPARE(resolver.admitRequests.size(), 1);
+        QCOMPARE(m_core->queue().size(), 1);
+        QVERIFY(committed.isEmpty());
+
+        resolver.completeAdmit(0, true);
+        QCOMPARE(m_core->queue().size(), 2);
+        QCOMPARE(m_core->queue().at(1).path, candidates.first().path);
+        QCOMPARE(committed, QStringList{candidates.first().path});
+        QVERIFY(resolver.releasedLeaseIds.isEmpty());
+        QCOMPARE(m_backend->playedUrls, QVector<QUrl>{QUrl(QStringLiteral("https://example.invalid/admit-ok"))});
+    }
+}
+
+void PlayerCoreTest::dsdTakeoverAcceptanceRevalidatesPathBeforeCommit()
+{
+    bool dsdResolvable = true;
+    m_core->setPathResolver([&dsdResolvable](const Track &track) {
+        if (track.path.endsWith(QLatin1String(".dsf")) && !dsdResolvable) {
+            return QString();
+        }
+        return track.path;
+    });
+    m_core->setPlaybackStartPlanner([](const Track &track) {
+        PlayerCore::PlaybackStartPlan plan;
+        if (track.path.endsWith(QLatin1String(".dsf"))) {
+            plan.action = PlayerCore::PlaybackStartPlan::Action::DeferForDsdTakeover;
+            plan.device = QStringLiteral("hw:0,0");
+        }
+        return plan;
+    });
+
+    // (a) Withdrawn path with no fallback: accepting DSD takeover does not
+    // grow the queue, does not commit, and never sends the stale URL to the backend.
+    {
+        dsdResolvable = true;
+        QStringList committed;
+        const QVector<Track> candidates = {makeTrack(QStringLiteral("/withdrawn-only.dsf"))};
+        m_core->resetQueue(makeTracks({"/seed"}));
+        m_core->setRadioProvider(
+            [&candidates](int, const QSet<QString> &exclude) {
+                for (const Track &c : candidates) {
+                    if (!exclude.contains(c.path)) return QVector<Track>{c};
+                }
+                return QVector<Track>{};
+            },
+            [&committed](const Track &pick) {
+                committed.push_back(pick.path);
+                return true;
+            });
+        m_core->setRadioActive(true);
+        m_core->playAt(0);
+        m_backend->playedUrls.clear();
+
+        emit m_backend->finished();
+        QVERIFY(m_core->pendingDsdTakeoverRequest().has_value());
+        QCOMPARE(m_core->pendingDsdTakeoverRequest()->track.path, QStringLiteral("/withdrawn-only.dsf"));
+        QCOMPARE(m_core->queue().size(), 1);
+        QVERIFY(committed.isEmpty());
+
+        QSignalSpy unresolvableSpy(m_core.get(), &PlayerCore::trackUnresolvable);
+        dsdResolvable = false;
+        m_core->resolveDsdTakeover(true);
+
+        QCOMPARE(unresolvableSpy.count(), 1);
+        QCOMPARE(unresolvableSpy.first().first().value<Track>().path, QStringLiteral("/withdrawn-only.dsf"));
+        QCOMPARE(m_core->queue().size(), 1);
+        QVERIFY(committed.isEmpty());
+        QVERIFY(m_backend->playedUrls.isEmpty());
+        QCOMPARE(m_backend->state(), PlaybackBackend::State::Stopped);
+    }
+
+    // (b) Withdrawn path with playable fallback: skips the stale DSD pick
+    // without committing or sending its URL, and plays/commits the fallback.
+    {
+        dsdResolvable = true;
+        QStringList committed;
+        const QVector<Track> candidates = {
+            makeTrack(QStringLiteral("/withdrawn-dsd.dsf")),
+            makeTrack(QStringLiteral("/live-fallback.flac")),
+        };
+        m_core->resetQueue(makeTracks({"/seed"}));
+        m_core->setRadioProvider(
+            [&candidates](int, const QSet<QString> &exclude) {
+                for (const Track &c : candidates) {
+                    if (!exclude.contains(c.path)) return QVector<Track>{c};
+                }
+                return QVector<Track>{};
+            },
+            [&committed](const Track &pick) {
+                committed.push_back(pick.path);
+                return true;
+            });
+        m_core->setRadioActive(true);
+        m_core->playAt(0);
+        m_backend->playedUrls.clear();
+
+        emit m_backend->finished();
+        QVERIFY(m_core->pendingDsdTakeoverRequest().has_value());
+        QCOMPARE(m_core->queue().size(), 1);
+
+        dsdResolvable = false;
+        m_core->resolveDsdTakeover(true);
+
+        QCOMPARE(m_core->queue().size(), 2);
+        QCOMPARE(m_core->queue().at(1).path, QStringLiteral("/live-fallback.flac"));
+        QCOMPARE(committed, QStringList{"/live-fallback.flac"});
+        QCOMPARE(m_backend->playedUrls, QVector<QUrl>{QUrl::fromLocalFile(QStringLiteral("/live-fallback.flac"))});
+    }
 }
 
 QTEST_GUILESS_MAIN(PlayerCoreTest)

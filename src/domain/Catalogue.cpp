@@ -5,6 +5,9 @@
 #include "musicdata/RecordReferences.h"
 #include "musicdata/TypeId.h"
 
+#include <QFile>
+#include <QUrl>
+
 #include <algorithm>
 #include <format>
 #include <set>
@@ -27,6 +30,31 @@ void indexPortableListingKey(const Database &db, RowId listing, const musicdata:
     write(db, R"(INSERT INTO ops_portable_listing_key VALUES(?1,?2,?3,?4)
         ON CONFLICT(rid) DO UPDATE SET service=excluded.service,instance=excluded.instance,opaque_key=excluded.opaque_key)",
         listing, service, instance, key);
+}
+
+void indexFileLocator(const Database &db, RowId fileRid, const musicdata::Value &body)
+{
+    using namespace musicdata;
+    const auto locator = textMember(body, "locator");
+    if (locator.empty()) {
+        write(db, "DELETE FROM ops_file_locator WHERE file_rid=?1", fileRid);
+        return;
+    }
+    const auto url = QUrl::fromEncoded(QByteArrayView(locator.data(), locator.size()).toByteArray(),
+                                       QUrl::StrictMode);
+    if (!url.isLocalFile() || !url.host().isEmpty()) {
+        write(db, "DELETE FROM ops_file_locator WHERE file_rid=?1", fileRid);
+        return;
+    }
+    const auto local = url.toLocalFile();
+    if (local.isEmpty()) {
+        write(db, "DELETE FROM ops_file_locator WHERE file_rid=?1", fileRid);
+        return;
+    }
+    const std::string native = QFile::encodeName(local).toStdString();
+    write(db, R"(INSERT INTO ops_file_locator VALUES(?1,?2)
+        ON CONFLICT(file_rid) DO UPDATE SET native_path=excluded.native_path)",
+        fileRid, native);
 }
 
 namespace {
@@ -228,6 +256,7 @@ void Admission::entity(RecordKind kind, Value &body, std::string_view id, ByteVi
         save(rid, name, raw);
         write(db, "INSERT INTO entity VALUES(?1,?2)", rid, name);
         if (kind == Listing) indexPortableListingKey(db, rid, body);
+        if (kind == File) indexFileLocator(db, rid, body);
         if (kind == Release) {
             trackOwners(rid, body);
             indexTracks(rid, body);
@@ -249,6 +278,7 @@ void Admission::entity(RecordKind kind, Value &body, std::string_view id, ByteVi
         if (kind == Member) checkMember(held);
         save(rid, name, encodeRecord(held));
         if (kind == Listing) indexPortableListingKey(db, rid, held);
+        if (kind == File) indexFileLocator(db, rid, held);
         if (kind == Release) indexTracks(rid, held);
     }
 }

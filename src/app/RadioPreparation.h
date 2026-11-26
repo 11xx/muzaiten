@@ -32,10 +32,12 @@ class RadioSources final {
 public:
     RadioSources(const Database *library, const FeatureStore *features, const ListenHistoryStore *history);
     RadioSources(const Database *library, const FeatureStore *features,
-        std::shared_ptr<const muzaiten::domain::HistoryPath> selected);
+        std::shared_ptr<const muzaiten::domain::HistoryPath> selected,
+        std::shared_ptr<const QHash<qint64, QStringList>> groupPeers = {});
 
     const Database *library() const { return m_library; }
     const FeatureStore *features() const;
+    QHash<qint64, QStringList> selectedGroupPeers() const;
 
     bool isOpen() const;
     QString error() const;
@@ -147,6 +149,7 @@ struct SeededRadioInputs {
     QHash<QString, double> genreIdf;
     QHash<QString, TrackScorer::Affinity> affinities;
     QHash<qint64, QVector<float>> embeddings;
+    QHash<qint64, QStringList> groupPeers;
 };
 
 SeededRadioInputs prepareSeededRadio(const RadioSources &sources, const QStringList &requestedSeedPaths);
@@ -170,6 +173,7 @@ struct PoolRadioRequest {
 struct PoolRadioStart {
     std::shared_ptr<RadioSession> session;
     QVector<Track> picks;
+    QHash<qint64, QStringList> groupPeers;
 };
 
 PoolRadioStart preparePoolRadio(const RadioSources &sources, const PoolRadioRequest &request);
@@ -183,6 +187,7 @@ struct ArtistRadioInputs {
     QHash<QString, double> genreIdf;
     QHash<QString, TrackScorer::Affinity> affinities;
     QHash<qint64, QVector<float>> embeddings;
+    QHash<qint64, QStringList> groupPeers;
 };
 
 ArtistRadioInputs prepareArtistRadio(const RadioSources &sources, const QString &artistName);
@@ -195,6 +200,7 @@ struct ShuffleRadioInputs {
     QHash<QString, double> genreIdf;
     QHash<QString, TrackScorer::Affinity> affinities;
     QHash<qint64, QVector<float>> embeddings;
+    QHash<qint64, QStringList> groupPeers;
 };
 
 ShuffleRadioInputs prepareShuffleRadio(const RadioSources &sources, const QString &currentPath);
@@ -221,6 +227,8 @@ struct RestoredRadio {
     QString seedPath;
     QString artistName;
     QString representativePath;
+    QStringList artistWitnessPaths;
+    QHash<qint64, QStringList> groupPeers;
     QString discardReason;
 };
 

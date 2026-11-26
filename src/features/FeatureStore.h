@@ -67,10 +67,14 @@ public:
     // Owns a read snapshot of the analysis store and the qualified paths in
     // one selected catalogue cut. Open a new view for the next request.
     std::unique_ptr<FeatureStore> forSelectedFiles(const QList<SelectedFile> &files) const;
+    // Returns the live qualified paths for every duplicate content group
+    // witnessed by this selected view.
+    QHash<qint64, QStringList> selectedGroupPeers() const;
     // Resolves the qualified content-group peers for a single selected file
     // without scanning the entire library.
     QStringList selectedGroupPathsForFile(const SelectedFile &file,
-        const std::function<std::optional<ScanReadWitness>(const QString &)> &witnessForPath) const;
+        const std::function<std::optional<ScanReadWitness>(const QString &)> &witnessForPath,
+        const std::function<QStringList(qint64 groupId, const QStringList &contentKeys)> &extraPeersForGroup = {}) const;
     ~FeatureStore();
 
     FeatureStore(const FeatureStore &) = delete;

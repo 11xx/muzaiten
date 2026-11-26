@@ -27,7 +27,16 @@ inline constexpr int restoreProposalSchemaVersion = 19;
 inline constexpr int genreSettingsSchemaVersion = 20;
 inline constexpr int privateDerivedIndexSchemaVersion = 21;
 inline constexpr int pairEventIndexSchemaVersion = 22;
-inline constexpr int schemaVersion = pairEventIndexSchemaVersion;
+inline constexpr int fileLocatorIndexSchemaVersion = 23;
+inline constexpr int schemaVersion = fileLocatorIndexSchemaVersion;
+
+inline constexpr const char *fileLocatorIndexSchema[] = {
+    R"(CREATE TABLE ops_file_locator(
+        file_rid INTEGER PRIMARY KEY REFERENCES entity(rid),
+        native_path TEXT NOT NULL COLLATE BINARY
+    ))",
+    "CREATE INDEX ops_file_locator_path ON ops_file_locator(native_path,file_rid)",
+};
 
 inline constexpr auto pairEventStateIndexSchema =
     "CREATE INDEX ops_pair_event_state ON ops_pair_event(state,seq)";

@@ -1,7 +1,9 @@
+#include "features/AnalysisSource.h"
 #include "features/FeatureStore.h"
 
 #include "indexer/DspVersion.h"
 
+#include <QFile>
 #include <QSqlDatabase>
 #include <QSqlError>
 #include <QSqlQuery>
@@ -31,6 +33,7 @@ private slots:
     void staleVersionRowsAreHiddenFromScalarReads();
     void untouchedOldStoreServesNoScalars();
     void openInspectedAndClosedHandleValidAndInvalidStores();
+    void selectedGroupPathsRecoversBothRenamedCopies();
 };
 
 namespace {
@@ -791,6 +794,126 @@ void FeatureStoreTest::openInspectedAndClosedHandleValidAndInvalidStores()
     QVERIFY(futureStore != nullptr);
     QVERIFY(!futureStore->isOpen());
     QVERIFY2(inspectError.contains(QStringLiteral("Unsupported schema version")), qPrintable(inspectError));
+}
+
+void FeatureStoreTest::selectedGroupPathsRecoversBothRenamedCopies()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+
+    const QString origA = temp.filePath(QStringLiteral("orig-a.bin"));
+    const QString origB = temp.filePath(QStringLiteral("orig-b.bin"));
+    const QString unrelated = temp.filePath(QStringLiteral("unrelated.bin"));
+    const QByteArray sharedBytes("identical-audio-copy-payload-0123456789");
+    for (const QString &path : {origA, origB}) {
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QCOMPARE(file.write(sharedBytes), sharedBytes.size());
+    }
+    {
+        QFile file(unrelated);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        const QByteArray other("different-audio-payload");
+        QCOMPARE(file.write(other), other.size());
+    }
+
+    const auto witnessOrigA = AnalysisSource::observe(origA);
+    const auto witnessOrigB = AnalysisSource::observe(origB);
+    QVERIFY(witnessOrigA && witnessOrigB);
+    qint64 budget = AnalysisSource::maxFileBytes;
+    const QString contentKeyA = AnalysisSource::contentKey(origA, *witnessOrigA, budget);
+    const QString contentKeyB = AnalysisSource::contentKey(origB, *witnessOrigB, budget);
+    QVERIFY(!contentKeyA.isEmpty());
+    QCOMPARE(contentKeyA, contentKeyB);
+
+    const QString dbPath = temp.filePath(QStringLiteral("renamed-group.sqlite"));
+    {
+        const QString connectionName =
+            QStringLiteral("feature-store-renamed-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+        {
+            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
+            db.setDatabaseName(dbPath);
+            QVERIFY(db.open());
+            QSqlQuery query(db);
+            QString error;
+            QVERIFY2(execSql(query, QStringLiteral("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)"), &error),
+                     qPrintable(error));
+            QVERIFY2(execSql(query, QStringLiteral("INSERT INTO meta VALUES('schema_version', '5')"), &error),
+                     qPrintable(error));
+            QVERIFY2(execSql(query, QStringLiteral(
+                "CREATE TABLE files(path TEXT PRIMARY KEY, content_group_id INTEGER, status TEXT NOT NULL DEFAULT 'ok')"),
+                &error), qPrintable(error));
+            QVERIFY2(execSql(query, QStringLiteral("CREATE TABLE content_groups(id INTEGER PRIMARY KEY)"), &error),
+                     qPrintable(error));
+            QVERIFY2(execSql(query, QStringLiteral("INSERT INTO content_groups VALUES(42)"), &error),
+                     qPrintable(error));
+            QVERIFY2(execSql(query, QStringLiteral(
+                "CREATE TABLE analysis_file_sources("
+                " path TEXT PRIMARY KEY, file_version TEXT NOT NULL, content_key TEXT, scalar_version TEXT)"),
+                &error), qPrintable(error));
+            QSqlQuery insertFile(db);
+            QVERIFY(insertFile.prepare(QStringLiteral("INSERT INTO files(path, content_group_id) VALUES(?, 42)")));
+            QSqlQuery insertSource(db);
+            QVERIFY(insertSource.prepare(QStringLiteral(
+                "INSERT INTO analysis_file_sources(path, file_version, content_key, scalar_version) "
+                "VALUES(?, ?, ?, NULL)")));
+            for (const auto &[path, witness, key] : {
+                     std::tuple{origA, *witnessOrigA, contentKeyA},
+                     std::tuple{origB, *witnessOrigB, contentKeyB}}) {
+                insertFile.bindValue(0, path);
+                QVERIFY(insertFile.exec());
+                insertSource.bindValue(0, path);
+                insertSource.bindValue(1, AnalysisSource::version(witness));
+                insertSource.bindValue(2, key);
+                QVERIFY(insertSource.exec());
+            }
+            db.close();
+        }
+        QSqlDatabase::removeDatabase(connectionName);
+    }
+
+    // Rename both analyzed copies before analysis refreshes.
+    const QString renamedA = temp.filePath(QStringLiteral("renamed-a.bin"));
+    const QString renamedB = temp.filePath(QStringLiteral("renamed-b.bin"));
+    QVERIFY(QFile::rename(origA, renamedA));
+    QVERIFY(QFile::rename(origB, renamedB));
+    const auto witnessRenamedA = AnalysisSource::observe(renamedA);
+    const auto witnessRenamedB = AnalysisSource::observe(renamedB);
+    const auto witnessUnrelated = AnalysisSource::observe(unrelated);
+    QVERIFY(witnessRenamedA && witnessRenamedB && witnessUnrelated);
+
+    FeatureStore store(dbPath);
+    QVERIFY(store.isOpen());
+
+    const auto selectedView = store.forSelectedFiles({
+        {renamedA, *witnessRenamedA},
+        {renamedB, *witnessRenamedB},
+        {unrelated, *witnessUnrelated},
+    });
+    QVERIFY(selectedView && selectedView->isOpen());
+    const auto workerPeers = selectedView->selectedGroupPeers();
+    QCOMPARE(workerPeers.value(42), QStringList({renamedA, renamedB}));
+
+    QHash<QString, ScanReadWitness> witnesses{
+        {renamedA, *witnessRenamedA},
+        {renamedB, *witnessRenamedB},
+        {unrelated, *witnessUnrelated},
+    };
+    QStringList observedKeys;
+    const QStringList resolved = store.selectedGroupPathsForFile(
+        {renamedA, *witnessRenamedA},
+        [&](const QString &path) -> std::optional<ScanReadWitness> {
+            const auto it = witnesses.constFind(path);
+            return it == witnesses.constEnd() ? std::nullopt : std::optional<ScanReadWitness>(*it);
+        },
+        [&](qint64 groupId, const QStringList &contentKeys) {
+            observedKeys = contentKeys;
+            QStringList extra = workerPeers.value(groupId);
+            extra.push_back(unrelated);
+            return extra;
+        });
+    QCOMPARE(observedKeys, QStringList({contentKeyA}));
+    QCOMPARE(resolved, QStringList({renamedA, renamedB}));
 }
 
 QTEST_MAIN(FeatureStoreTest)

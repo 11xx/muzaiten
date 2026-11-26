@@ -422,6 +422,7 @@ private:
     // what it queues at once (seeds, artist representative, opening picks)
     // against the live library, and the pool's picks are resolved live later.
     static constexpr int kRadioPreparationRetries = 1;
+    static constexpr int kRadioArtistRestoreRevalidations = 2;
     bool radioPreparationOutdated(qint64 snapshotRevision, int attempt) const;
     TrackScorer::Weights radioScoringWeights() const;
     TrackScorer::RadioSessionDecay radioSessionDecay() const;
@@ -445,7 +446,8 @@ private:
     // Resumes the saved session once its rebuild, prepared on a worker,
     // finishes; a start or Stop in the meantime wins and the rebuild is dropped.
     void maybeRestoreRadioSession();
-    void prepareRestoredRadioSession(const RestoredRadioRequest &request, quint64 requestId, int attempt);
+    void prepareRestoredRadioSession(const RestoredRadioRequest &request, quint64 requestId,
+                                     int attempt, int artistRevalidations = 0);
     void finishRestoredRadioSession(const RestoredRadioRequest &request, RestoredRadio restored);
     void reconcileRadioPendingState();
     // Maintains the ambient, anchorless radio provider used only by
@@ -554,6 +556,7 @@ private:
     std::unique_ptr<WalCheckpointer>   m_walCheckpointer;
     RadioProfileStore                  m_radioProfileStore;
     std::unique_ptr<RadioSession>      m_radioSession;
+    std::shared_ptr<const QHash<qint64, QStringList>> m_radioGroupPeers;
     // The latest uncommitted provider proposal: the session as it stands after
     // the proposed picks, valid while m_radioSessionRevision is unchanged.
     struct RadioProposal {

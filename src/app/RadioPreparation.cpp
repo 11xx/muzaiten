@@ -17,6 +17,7 @@
 #include "reco/WeightLearnerData.h"
 #include "musicdata/RecordShape.h"
 #include "reco/RadioSession.h"
+#include "runtime/LocalCatalogue.h"
 #include "scrobble/ListenHistoryStore.h"
 
 #include <QFile>
@@ -142,11 +143,15 @@ RadioSources::RadioSources(const Database *library, const FeatureStore *features
 }
 
 struct RadioSources::Selected {
-    explicit Selected(std::shared_ptr<const muzaiten::domain::HistoryPath> selected)
-        : path(std::move(selected)), core(muzaiten::domain::CoreStore::open(path->corePath())) {}
+    explicit Selected(std::shared_ptr<const muzaiten::domain::HistoryPath> selected,
+                      std::shared_ptr<const QHash<qint64, QStringList>> peers = {})
+        : path(std::move(selected))
+        , core(muzaiten::domain::CoreStore::open(path->corePath()))
+        , groupPeers(std::move(peers)) {}
 
     std::shared_ptr<const muzaiten::domain::HistoryPath> path;
     muzaiten::domain::CoreResult<muzaiten::domain::CoreStore> core;
+    std::shared_ptr<const QHash<qint64, QStringList>> groupPeers;
     std::optional<SelectedRadioLibrary::Files> files;
     QHash<QString, std::optional<SelectedRadioLibrary::File>> pointFiles;
     std::unique_ptr<FeatureStore> analysis;
@@ -154,10 +159,11 @@ struct RadioSources::Selected {
 };
 
 RadioSources::RadioSources(const Database *library, const FeatureStore *features,
-    std::shared_ptr<const muzaiten::domain::HistoryPath> selected)
+    std::shared_ptr<const muzaiten::domain::HistoryPath> selected,
+    std::shared_ptr<const QHash<qint64, QStringList>> groupPeers)
     : RadioSources(library, features, static_cast<const ListenHistoryStore *>(nullptr))
 {
-    m_selected = std::make_shared<Selected>(std::move(selected));
+    m_selected = std::make_shared<Selected>(std::move(selected), std::move(groupPeers));
 }
 
 bool RadioSources::isOpen() const
@@ -228,6 +234,13 @@ const FeatureStore *RadioSources::features() const
     if (!m_selected || !m_features) return m_features;
     if (!m_selected->analysis) m_selected->analysis = SelectedRadioLibrary::analysis(*m_features, localFiles());
     return m_selected->analysis.get();
+}
+
+QHash<qint64, QStringList> RadioSources::selectedGroupPeers() const
+{
+    if (!m_selected || !m_features) return {};
+    const auto *store = features();
+    return store ? store->selectedGroupPeers() : QHash<qint64, QStringList>{};
 }
 
 Track RadioSources::trackForPath(const QString &path) const
@@ -861,6 +874,43 @@ Track RadioSources::bestCopyForPick(const Track &track, const QSet<QString> &blo
                             return std::nullopt;
                         }
                         return peerEntry->track.localFile->observed;
+                    },
+                    [&](qint64 groupId, const QStringList &contentKeys) {
+                        QStringList extra;
+                        if (m_selected->groupPeers) {
+                            extra = m_selected->groupPeers->value(groupId);
+                        }
+                        for (const QString &key : contentKeys) {
+                            std::string wholeSha256;
+                            std::string pcmSha256;
+                            std::optional<std::tuple<std::string_view, std::int64_t, std::int64_t>> pcmKey;
+                            if (key.startsWith(QLatin1String("file-sha256/1:"))) {
+                                wholeSha256 = key.mid(14).toStdString();
+                            } else if (key.startsWith(QLatin1String("wave-stereo-pcm16/1:"))) {
+                                const QStringList parts = key.mid(20).split(QLatin1Char(':'));
+                                if (parts.size() == 3) {
+                                    bool okRate = false;
+                                    bool okFrames = false;
+                                    const qint64 rate = parts.at(0).toLongLong(&okRate);
+                                    const qint64 frames = parts.at(1).toLongLong(&okFrames);
+                                    if (okRate && okFrames && !parts.at(2).isEmpty()) {
+                                        pcmSha256 = parts.at(2).toStdString();
+                                        pcmKey = std::tuple<std::string_view, std::int64_t, std::int64_t>{
+                                            pcmSha256, rate, frames};
+                                    }
+                                }
+                            }
+                            if (wholeSha256.empty() && !pcmKey) continue;
+                            const auto found = m_selected->core->localPathsForContentProof(wholeSha256, pcmKey);
+                            if (!found) continue;
+                            for (const std::string &native : *found) {
+                                const QString peerPath = LocalCatalogue::representablePath(native);
+                                if (!peerPath.isEmpty() && !extra.contains(peerPath)) {
+                                    extra.push_back(peerPath);
+                                }
+                            }
+                        }
+                        return extra;
                     });
                 if (paths.size() >= 2) {
                     auto copy = best(paths, true);
@@ -1050,6 +1100,7 @@ SeededRadioInputs prepareSeededRadio(const RadioSources &sources, const QStringL
     inputs.genreIdf = sources.genreIdf(genreAliases, ignoredRadioGenres);
     inputs.affinities = sources.affinities(resolvedSongKeys);
     inputs.embeddings = sources.embeddingsForSession(inputs.pool, inputs.anchors);
+    inputs.groupPeers = sources.selectedGroupPeers();
     return inputs;
 }
 
@@ -1098,6 +1149,7 @@ PoolRadioStart preparePoolRadio(const RadioSources &sources, const PoolRadioRequ
     }
     start.session = std::move(session);
     start.picks = std::move(picks);
+    start.groupPeers = sources.selectedGroupPeers();
     return start;
 }
 
@@ -1134,6 +1186,7 @@ ArtistRadioInputs prepareArtistRadio(const RadioSources &sources, const QString 
         inputs.seedCandidate.contentGroupId = sources.features()->contentGroupForPath(inputs.representative.path);
     }
     inputs.embeddings = sources.embeddingsForSession(inputs.pool, {inputs.seedCandidate});
+    inputs.groupPeers = sources.selectedGroupPeers();
     return inputs;
 }
 
@@ -1173,6 +1226,7 @@ ShuffleRadioInputs prepareShuffleRadio(const RadioSources &sources, const QStrin
     inputs.embeddings = sources.embeddingsForSession(inputs.pool);
     inputs.affinities = sources.affinities(resolvedSongKeys);
     inputs.genreIdf = sources.genreIdf(genreAliases, ignoredRadioGenres);
+    inputs.groupPeers = sources.selectedGroupPeers();
     return inputs;
 }
 
@@ -1286,6 +1340,15 @@ RestoredRadio prepareRestoredRadio(const RadioSources &sources, const RestoredRa
         QHash<QString, TrackScorer::Affinity> affinities = sources.affinities(resolvedSongKeys);
         const Track representative = ArtistRadio::representativeTrack(artistTracks, affinities);
         restored.representativePath = representative.path;
+        if (!representative.path.isEmpty()) {
+            restored.artistWitnessPaths.push_back(representative.path);
+        }
+        for (const Track &track : artistTracks) {
+            if (restored.artistWitnessPaths.size() >= 8) break;
+            if (!track.path.isEmpty() && !restored.artistWitnessPaths.contains(track.path)) {
+                restored.artistWitnessPaths.push_back(track.path);
+            }
+        }
         QVector<TrackScorer::Candidate> pool = sources.candidatePool(
             GenreTags::informative(seedGenresFolded), genreAliases, ignoredRadioGenres, resolvedSongKeys,
             representative.path.isEmpty() ? QStringList{} : QStringList{representative.path});
@@ -1361,5 +1424,6 @@ RestoredRadio prepareRestoredRadio(const RadioSources &sources, const RestoredRa
 
     session->restoreConstraintState(root);
     restored.session = std::move(session);
+    restored.groupPeers = sources.selectedGroupPeers();
     return restored;
 }

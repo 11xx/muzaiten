@@ -749,6 +749,128 @@ private slots:
             QVERIFY(runtime.flushHistory());
             QVERIFY(core.listenHistory()->radioPickEvents().isEmpty());
         }
+
+        // 4. Completion dispatched after the monotonic deadline elapsed before
+        // the overdue QTimer fires: final boundary rejects queue mutation and
+        // replies with the timeout error.
+        {
+            core.m_radioPreparationWorkerHook = {};
+            const auto clearFinishedHook = qScopeGuard([&] { core.m_radioPreparationFinishedHook = {}; });
+            core.m_radioPreparationFinishedHook = []() {
+                QThread::msleep(220);
+            };
+            QLocalSocket socket;
+            socket.connectToServer(serverPath);
+            QVERIFY(QTest::qWaitFor([&] { return socket.state() == QLocalSocket::ConnectedState; }, 2000));
+            const QJsonObject req{
+                {QStringLiteral("command"), QStringLiteral("start-artist-radio")},
+                {QStringLiteral("args"), QJsonObject{
+                    {QStringLiteral("artist"), artistName(3)},
+                    {QStringLiteral("timeout_ms"), 120},
+                }},
+            };
+            socket.write(QJsonDocument(req).toJson(QJsonDocument::Compact) + '\n');
+            socket.flush();
+
+            QByteArray rawReply;
+            QVERIFY(QTest::qWaitFor([&] {
+                rawReply += socket.readAll();
+                return rawReply.contains('\n');
+            }, 5000));
+            const QJsonObject reply = QJsonDocument::fromJson(rawReply.left(rawReply.indexOf('\n'))).object();
+            QVERIFY(!reply.value(QStringLiteral("ok")).toBool());
+            QCOMPARE(reply.value(QStringLiteral("error")).toString(), QStringLiteral("radio start timed out"));
+            QVERIFY(RuntimeFixture::waitForThreads(core.m_radioWorkers.values()));
+            QTest::qWait(50);
+
+            QVERIFY(!core.radioLoading());
+            QVERIFY(!core.player()->radioActive());
+            QVERIFY(core.m_radioSession == nullptr);
+            QCOMPARE(core.player()->queue().size(), 1);
+            QCOMPARE(core.player()->queue().first().path, sentinel.path);
+            QVERIFY(runtime.flushHistory());
+            QVERIFY(core.listenHistory()->radioPickEvents().isEmpty());
+        }
+
+        // 5. Invalid timeout_ms overrides (non-numeric, non-positive, oversized)
+        // are rejected explicitly without starting preparation or touching the queue.
+        {
+            core.m_radioPreparationWorkerHook = {};
+            const QList<QJsonValue> badTimeouts{
+                QJsonValue(0),
+                QJsonValue(-50),
+                QJsonValue(QStringLiteral("500")),
+                QJsonValue(QJsonValue::Null),
+                QJsonValue(true),
+                QJsonValue(9999999),
+            };
+            for (const QJsonValue &bad : badTimeouts) {
+                QLocalSocket socket;
+                socket.connectToServer(serverPath);
+                QVERIFY(QTest::qWaitFor([&] { return socket.state() == QLocalSocket::ConnectedState; }, 2000));
+                const QJsonObject req{
+                    {QStringLiteral("command"), QStringLiteral("start-artist-radio")},
+                    {QStringLiteral("args"), QJsonObject{
+                        {QStringLiteral("artist"), artistName(4)},
+                        {QStringLiteral("timeout_ms"), bad},
+                    }},
+                };
+                socket.write(QJsonDocument(req).toJson(QJsonDocument::Compact) + '\n');
+                socket.flush();
+
+                QByteArray rawReply;
+                QVERIFY(QTest::qWaitFor([&] {
+                    rawReply += socket.readAll();
+                    return rawReply.contains('\n');
+                }, 3000));
+                const QJsonObject reply = QJsonDocument::fromJson(rawReply.left(rawReply.indexOf('\n'))).object();
+                QVERIFY(!reply.value(QStringLiteral("ok")).toBool());
+                QVERIFY(!reply.value(QStringLiteral("error")).toString().isEmpty());
+                QVERIFY(!core.radioLoading());
+                QVERIFY(!core.player()->radioActive());
+                QCOMPARE(core.player()->queue().size(), 1);
+                QCOMPARE(core.player()->queue().first().path, sentinel.path);
+            }
+        }
+
+        // 6. Omitted timeout_ms still enforces a bounded server-side deadline timer.
+        {
+            gate.reset();
+            core.m_radioPreparationWorkerHook = [&gate]() { gate.enter(); };
+            QLocalSocket socket;
+            socket.connectToServer(serverPath);
+            QVERIFY(QTest::qWaitFor([&] { return socket.state() == QLocalSocket::ConnectedState; }, 2000));
+            const QJsonObject req{
+                {QStringLiteral("command"), QStringLiteral("start-artist-radio")},
+                {QStringLiteral("args"), QJsonObject{
+                    {QStringLiteral("artist"), artistName(4)},
+                }},
+            };
+            socket.write(QJsonDocument(req).toJson(QJsonDocument::Compact) + '\n');
+            socket.flush();
+            QVERIFY(gate.waitArrived());
+
+            bool foundBoundedTimer = false;
+            for (const QTimer *timer : core.findChildren<QTimer *>(Qt::FindDirectChildrenOnly)) {
+                if (timer->isActive() && timer->isSingleShot()
+                    && timer->interval() > 0 && timer->interval() <= 30000) {
+                    foundBoundedTimer = true;
+                    break;
+                }
+            }
+            QVERIFY2(foundBoundedTimer, "Expected bounded default deadline timer when timeout_ms is omitted");
+
+            gate.release();
+            QByteArray rawReply;
+            QVERIFY(QTest::qWaitFor([&] {
+                rawReply += socket.readAll();
+                return rawReply.contains('\n');
+            }, 5000));
+            const QJsonObject reply = QJsonDocument::fromJson(rawReply.left(rawReply.indexOf('\n'))).object();
+            QVERIFY(reply.value(QStringLiteral("ok")).toBool());
+            QCOMPARE(reply.value(QStringLiteral("radio")).toString(), QStringLiteral("started"));
+            core.stopRadio();
+        }
     }
 
 private:

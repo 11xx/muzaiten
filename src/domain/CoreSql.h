@@ -178,6 +178,7 @@ private:
 void initializeCoreSchema(const Database &db, std::string_view generation, std::string_view listener,
     std::string_view origin, bool temporary = false);
 void indexPortableListingKey(const Database &db, RowId listing, const musicdata::Value &body);
+void indexFileLocator(const Database &db, RowId fileRid, const musicdata::Value &body);
 CoreInstallation readInstallation(const Database &db);
 CatalogueCommit acceptBatch(const Database &db, const AdmitCatalogue &batch,
     const std::function<bool()> &cancelled);

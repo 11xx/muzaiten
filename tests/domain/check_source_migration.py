@@ -52,7 +52,7 @@ def state(directory, versions):
         with closing(sqlite3.connect(f"{(directory / store).as_uri()}?mode=ro", uri=True)) as db:
             assert db.execute("PRAGMA user_version").fetchone() == (version,)
             assert db.execute("PRAGMA foreign_key_check").fetchall() == []
-            if version == 22:
+            if version == 23:
                 for table in ("ops_rating_act", "ops_rating_intent", "ops_rating_publication",
                               "ops_genre_settings", "ops_queue_occurrence_hint"):
                     assert db.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)
@@ -80,9 +80,9 @@ def migrate(root, label):
         with closing(sqlite3.connect(core)) as db:
             assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='ops_source_group'").fetchone()
     inspect(root, info, "--migrate")
-    assert state(directory, (22, 9)) == before
+    assert state(directory, (23, 9)) == before
     inspect(root, info, "--reopen")
-    assert state(directory, (22, 9)) == before
+    assert state(directory, (23, 9)) == before
     with closing(sqlite3.connect(core)) as db:
         assert db.execute("SELECT canonical FROM ops_source_group").fetchall() == (
             [(paired.R,)] if label == "sources" else [])
