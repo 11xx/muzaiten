@@ -98,7 +98,10 @@ private:
     };
     struct CompletedScrobbleOutcome {
         QStringList submittedIds;
-        int settledCount = 0;
+        QStringList remainingAcceptedIds;
+        QStringList remainingSkippedIds;
+        int settledAcceptedCount = 0;
+        int settledSkippedCount = 0;
         LastFmApi::Response response;
         bool networkError = false;
         QString transportMessage;

@@ -112,7 +112,12 @@ void ListenBrainzScrobbler::applyConfiguration(ScrobblePermit permit, const QStr
     const ScrobblePermit effectivePermit = updatePermit ? permit : m_sessionPermit;
     const bool activeConfig = enabled && uploadAllowed && !credentialPending
         && scrobbleCurrent(effectivePermit) && newRoute.isValid();
-    const bool holdInFlight = enabled && (!uploadAllowed || credentialPending) && scrobbleCurrent(effectivePermit);
+    // Keep an already-dispatched listen submission (or its retained outcome)
+    // across temporary pauses: per-destination disable, offline mode, or a
+    // pending credential lookup on the same route. Confirmed disconnects and
+    // route replacements pass preserveSameRouteInFlight=false or mismatch the
+    // route and retire unconditionally.
+    const bool holdInFlight = (!enabled || !uploadAllowed || credentialPending) && scrobbleCurrent(effectivePermit);
 
     if (m_inFlightListen) {
         if (!m_inFlightListen->reply && !m_inFlightListen->completed.has_value()) {

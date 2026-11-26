@@ -115,6 +115,106 @@ QString placeholders(qsizetype count)
     return marks.join(QStringLiteral(", "));
 }
 
+bool insertAndVerifyPendingOp(QSqlDatabase &adoptedDb, const QString &opId, const QString &kind,
+                              const QString &destinationId, qint64 cutoffListenId, QString *error)
+{
+    QSqlQuery ins(adoptedDb);
+    if (!ins.prepare(QStringLiteral(
+            "INSERT INTO scrobble_bridge_pending_op(op_id, kind, destination_id, cutoff_listen_id) "
+            "VALUES(?, ?, ?, ?)"))) {
+        if (error) *error = ins.lastError().text();
+        return false;
+    }
+    ins.addBindValue(opId);
+    ins.addBindValue(kind);
+    ins.addBindValue(destinationId);
+    ins.addBindValue(cutoffListenId);
+    if (!ins.exec()) {
+        if (error) *error = ins.lastError().text();
+        return false;
+    }
+    QSqlQuery verify(adoptedDb);
+    if (!verify.prepare(QStringLiteral(
+            "SELECT COUNT(*) FROM scrobble_bridge_pending_op "
+            "WHERE op_id = ? AND kind = ? AND destination_id = ? AND cutoff_listen_id = ?"))) {
+        if (error) *error = verify.lastError().text();
+        return false;
+    }
+    verify.addBindValue(opId);
+    verify.addBindValue(kind);
+    verify.addBindValue(destinationId);
+    verify.addBindValue(cutoffListenId);
+    if (!verify.exec() || !verify.next()) {
+        if (error) *error = verify.lastError().text();
+        return false;
+    }
+    if (verify.value(0).toInt() != 1) {
+        if (error) *error = QStringLiteral("Could not record pending bridged delivery operation");
+        return false;
+    }
+    return true;
+}
+
+bool insertAndVerifyPendingListens(QSqlDatabase &adoptedDb, const QString &opId,
+                                   const QString &destinationId, const QList<qint64> &listenIds,
+                                   QString *error)
+{
+    QSqlQuery ins(adoptedDb);
+    if (!ins.prepare(QStringLiteral(
+            "INSERT INTO scrobble_bridge_pending_listen(op_id, destination_id, listen_id) "
+            "VALUES(?, ?, ?)"))) {
+        if (error) *error = ins.lastError().text();
+        return false;
+    }
+    QSqlQuery verifyOne(adoptedDb);
+    if (!verifyOne.prepare(QStringLiteral(
+            "SELECT COUNT(*) FROM scrobble_bridge_pending_listen "
+            "WHERE op_id = ? AND destination_id = ? AND listen_id = ?"))) {
+        if (error) *error = verifyOne.lastError().text();
+        return false;
+    }
+    for (qint64 id : listenIds) {
+        ins.bindValue(0, opId);
+        ins.bindValue(1, destinationId);
+        ins.bindValue(2, id);
+        if (!ins.exec()) {
+            if (error) *error = ins.lastError().text();
+            return false;
+        }
+        verifyOne.bindValue(0, opId);
+        verifyOne.bindValue(1, destinationId);
+        verifyOne.bindValue(2, id);
+        if (!verifyOne.exec() || !verifyOne.next()) {
+            if (error) *error = verifyOne.lastError().text();
+            return false;
+        }
+        const int present = verifyOne.value(0).toInt();
+        verifyOne.finish();
+        if (present != 1) {
+            if (error) *error = QStringLiteral("Could not record pending bridged listen member");
+            return false;
+        }
+    }
+    QSqlQuery verifyTotal(adoptedDb);
+    if (!verifyTotal.prepare(QStringLiteral(
+            "SELECT COUNT(*) FROM scrobble_bridge_pending_listen "
+            "WHERE op_id = ? AND destination_id = ?"))) {
+        if (error) *error = verifyTotal.lastError().text();
+        return false;
+    }
+    verifyTotal.addBindValue(opId);
+    verifyTotal.addBindValue(destinationId);
+    if (!verifyTotal.exec() || !verifyTotal.next()) {
+        if (error) *error = verifyTotal.lastError().text();
+        return false;
+    }
+    if (verifyTotal.value(0).toLongLong() != listenIds.size()) {
+        if (error) *error = QStringLiteral("Could not verify pending bridged listen members");
+        return false;
+    }
+    return true;
+}
+
 bool deletePendingOpsInTx(QSqlDatabase &adoptedDb, const QStringList &opIds, QString *error)
 {
     if (opIds.isEmpty()) return true;
@@ -123,9 +223,19 @@ bool deletePendingOpsInTx(QSqlDatabase &adoptedDb, const QStringList &opIds, QSt
         if (error) *error = delListens.lastError().text();
         return false;
     }
+    QSqlQuery verifyListens(adoptedDb);
+    if (!verifyListens.prepare(QStringLiteral("SELECT COUNT(*) FROM scrobble_bridge_pending_listen WHERE op_id = ?"))) {
+        if (error) *error = verifyListens.lastError().text();
+        return false;
+    }
     QSqlQuery delOp(adoptedDb);
     if (!delOp.prepare(QStringLiteral("DELETE FROM scrobble_bridge_pending_op WHERE op_id = ?"))) {
         if (error) *error = delOp.lastError().text();
+        return false;
+    }
+    QSqlQuery verifyOp(adoptedDb);
+    if (!verifyOp.prepare(QStringLiteral("SELECT COUNT(*) FROM scrobble_bridge_pending_op WHERE op_id = ?"))) {
+        if (error) *error = verifyOp.lastError().text();
         return false;
     }
     for (const QString &opId : opIds) {
@@ -134,9 +244,31 @@ bool deletePendingOpsInTx(QSqlDatabase &adoptedDb, const QStringList &opIds, QSt
             if (error) *error = delListens.lastError().text();
             return false;
         }
+        verifyListens.bindValue(0, opId);
+        if (!verifyListens.exec() || !verifyListens.next()) {
+            if (error) *error = verifyListens.lastError().text();
+            return false;
+        }
+        const int remainingListens = verifyListens.value(0).toInt();
+        verifyListens.finish();
+        if (remainingListens != 0) {
+            if (error) *error = QStringLiteral("Could not retire pending bridged listen members");
+            return false;
+        }
         delOp.bindValue(0, opId);
         if (!delOp.exec()) {
             if (error) *error = delOp.lastError().text();
+            return false;
+        }
+        verifyOp.bindValue(0, opId);
+        if (!verifyOp.exec() || !verifyOp.next()) {
+            if (error) *error = verifyOp.lastError().text();
+            return false;
+        }
+        const int remainingOps = verifyOp.value(0).toInt();
+        verifyOp.finish();
+        if (remainingOps != 0) {
+            if (error) *error = QStringLiteral("Could not retire pending bridged operation");
             return false;
         }
     }
@@ -991,22 +1123,9 @@ bool ListenHistoryStore::clearPendingBridgedOps(const QStringList &opIds, bool r
         return fail(query.lastError().text());
     }
     auto rollback = qScopeGuard([&] { QSqlQuery(m_adoptedDb).exec(QStringLiteral("ROLLBACK")); });
-    QSqlQuery delListens(m_adoptedDb);
-    if (!delListens.prepare(QStringLiteral("DELETE FROM scrobble_bridge_pending_listen WHERE op_id = ?"))) {
-        return fail(delListens.lastError().text());
-    }
-    if (!query.prepare(QStringLiteral("DELETE FROM scrobble_bridge_pending_op WHERE op_id = ?"))) {
-        return fail(query.lastError().text());
-    }
-    for (const QString &opId : opIds) {
-        delListens.bindValue(0, opId);
-        if (!delListens.exec()) {
-            return fail(delListens.lastError().text());
-        }
-        query.bindValue(0, opId);
-        if (!query.exec()) {
-            return fail(query.lastError().text());
-        }
+    QString retireError;
+    if (!deletePendingOpsInTx(m_adoptedDb, opIds, &retireError)) {
+        return fail(retireError);
     }
     if (!query.exec(QStringLiteral("COMMIT"))) {
         return fail(query.lastError().text());
@@ -1110,88 +1229,161 @@ bool ListenHistoryStore::reconcileAndLockBridged(std::unique_ptr<SqlUtil::Savepo
                 return false;
             }
             for (const PendingOp &op : ops) {
-                if (op.kind == QLatin1String("forget_destination") && op.cutoffListenId > 0) {
-                    SqlUtil::Query del(m_db);
-                    if (!del.prepare(QStringLiteral(
-                            "DELETE FROM listen_deliveries WHERE destination_id = ? AND listen_id <= ?"))) {
-                        m_lastError = del.lastError().text();
-                        return false;
-                    }
-                    del.addBindValue(op.destinationId);
-                    del.addBindValue(op.cutoffListenId);
-                    if (!del.exec()) {
-                        m_lastError = del.lastError().text();
-                        return false;
-                    }
-                    if (del.numRowsAffected() > 0) mainCommittedWrite = true;
-                    SqlUtil::Query verify(m_db);
-                    if (!verify.prepare(QStringLiteral(
-                            "SELECT COUNT(*) FROM listen_deliveries WHERE destination_id = ? AND listen_id <= ?"))) {
-                        m_lastError = verify.lastError().text();
-                        return false;
-                    }
-                    verify.addBindValue(op.destinationId);
-                    verify.addBindValue(op.cutoffListenId);
-                    if (!verify.exec() || !verify.next()) {
-                        m_lastError = verify.lastError().text();
-                        return false;
-                    }
-                    if (verify.value(0).toInt() != 0) {
-                        m_lastError = QStringLiteral("Could not forget listen deliveries during recovery");
+                if (op.kind == QLatin1String("forget_destination")) {
+                    // Establish and verify the adopted ledger deletion inside
+                    // the active adopted transaction before retiring the intent.
+                    QSqlQuery delAdopted(m_adoptedDb);
+                    if (!delAdopted.prepare(QStringLiteral("DELETE FROM scrobble_delivery WHERE destination_id = ?"))) {
+                        m_lastError = delAdopted.lastError().text();
                         SqlUtil::ErrorCapture::record(m_lastError);
                         return false;
                     }
-                } else if (op.kind == QLatin1String("clear_pending") && op.cutoffListenId > 0) {
-                    QSet<qint64> bridgedIds;
-                    QSqlQuery bridged(m_adoptedDb);
-                    if (!bridged.prepare(QStringLiteral(
-                            "SELECT listen_id FROM scrobble_delivery "
-                            "WHERE generation_id='legacy-installation' AND destination_id = ?"))) {
-                        m_lastError = bridged.lastError().text();
+                    delAdopted.addBindValue(op.destinationId);
+                    if (!delAdopted.exec()) {
+                        m_lastError = delAdopted.lastError().text();
                         SqlUtil::ErrorCapture::record(m_lastError);
                         return false;
                     }
-                    bridged.addBindValue(op.destinationId);
-                    if (!bridged.exec()) {
-                        m_lastError = bridged.lastError().text();
+                    QSqlQuery verifyAdopted(m_adoptedDb);
+                    if (!verifyAdopted.prepare(QStringLiteral("SELECT COUNT(*) FROM scrobble_delivery WHERE destination_id = ?"))) {
+                        m_lastError = verifyAdopted.lastError().text();
                         SqlUtil::ErrorCapture::record(m_lastError);
                         return false;
                     }
-                    while (bridged.next()) {
-                        const QString raw = bridged.value(0).toString();
-                        if (raw.startsWith(QLatin1String("legacy:"))) {
-                            bool ok = false;
-                            const qint64 id = raw.mid(7).toLongLong(&ok);
-                            if (ok && id > 0) bridgedIds.insert(id);
-                        }
-                    }
-                    QList<qint64> nativeToDelete;
-                    SqlUtil::Query legacy(m_db);
-                    if (!legacy.prepare(QStringLiteral(
-                            "SELECT listen_id FROM listen_deliveries "
-                            "WHERE destination_id = ? AND sent = 0 AND listen_id <= ?"))) {
-                        m_lastError = legacy.lastError().text();
+                    verifyAdopted.addBindValue(op.destinationId);
+                    if (!verifyAdopted.exec() || !verifyAdopted.next()) {
+                        m_lastError = verifyAdopted.lastError().text();
+                        SqlUtil::ErrorCapture::record(m_lastError);
                         return false;
                     }
-                    legacy.addBindValue(op.destinationId);
-                    legacy.addBindValue(op.cutoffListenId);
-                    if (!legacy.exec()) {
-                        m_lastError = legacy.lastError().text();
+                    if (verifyAdopted.value(0).toInt() != 0) {
+                        m_lastError = QStringLiteral("Could not forget bridged listen deliveries during recovery");
+                        SqlUtil::ErrorCapture::record(m_lastError);
                         return false;
                     }
-                    while (legacy.next()) {
-                        const qint64 id = legacy.value(0).toLongLong();
-                        if (!bridgedIds.contains(id)) nativeToDelete.push_back(id);
-                    }
-                    if (!nativeToDelete.isEmpty()) {
-                        int deleted = 0;
-                        if (!deleteLegacyDeliveriesByIds(op.destinationId, nativeToDelete, &deleted)) {
+                    if (op.cutoffListenId > 0) {
+                        SqlUtil::Query del(m_db);
+                        if (!del.prepare(QStringLiteral(
+                                "DELETE FROM listen_deliveries WHERE destination_id = ? AND listen_id <= ?"))) {
+                            m_lastError = del.lastError().text();
                             return false;
                         }
-                        if (deleted > 0) mainCommittedWrite = true;
+                        del.addBindValue(op.destinationId);
+                        del.addBindValue(op.cutoffListenId);
+                        if (!del.exec()) {
+                            m_lastError = del.lastError().text();
+                            return false;
+                        }
+                        if (del.numRowsAffected() > 0) mainCommittedWrite = true;
+                        SqlUtil::Query verify(m_db);
+                        if (!verify.prepare(QStringLiteral(
+                                "SELECT COUNT(*) FROM listen_deliveries WHERE destination_id = ? AND listen_id <= ?"))) {
+                            m_lastError = verify.lastError().text();
+                            return false;
+                        }
+                        verify.addBindValue(op.destinationId);
+                        verify.addBindValue(op.cutoffListenId);
+                        if (!verify.exec() || !verify.next()) {
+                            m_lastError = verify.lastError().text();
+                            return false;
+                        }
+                        if (verify.value(0).toInt() != 0) {
+                            m_lastError = QStringLiteral("Could not forget listen deliveries during recovery");
+                            SqlUtil::ErrorCapture::record(m_lastError);
+                            return false;
+                        }
+                    }
+                } else if (op.kind == QLatin1String("clear_pending")) {
+                    // Clear remaining unsent bridged obligations while keeping
+                    // rows that were legitimately settled (sent = 1) intact.
+                    QSqlQuery clearAdopted(m_adoptedDb);
+                    if (!clearAdopted.prepare(QStringLiteral(
+                            "UPDATE scrobble_delivery SET ready = 0 "
+                            "WHERE generation_id='legacy-installation' AND destination_id = ? "
+                            "AND sent = 0 AND ready = 1"))) {
+                        m_lastError = clearAdopted.lastError().text();
+                        SqlUtil::ErrorCapture::record(m_lastError);
+                        return false;
+                    }
+                    clearAdopted.addBindValue(op.destinationId);
+                    if (!clearAdopted.exec()) {
+                        m_lastError = clearAdopted.lastError().text();
+                        SqlUtil::ErrorCapture::record(m_lastError);
+                        return false;
+                    }
+                    QSqlQuery verifyAdopted(m_adoptedDb);
+                    if (!verifyAdopted.prepare(QStringLiteral(
+                            "SELECT COUNT(*) FROM scrobble_delivery "
+                            "WHERE generation_id='legacy-installation' AND destination_id = ? "
+                            "AND sent = 0 AND ready = 1"))) {
+                        m_lastError = verifyAdopted.lastError().text();
+                        SqlUtil::ErrorCapture::record(m_lastError);
+                        return false;
+                    }
+                    verifyAdopted.addBindValue(op.destinationId);
+                    if (!verifyAdopted.exec() || !verifyAdopted.next()) {
+                        m_lastError = verifyAdopted.lastError().text();
+                        SqlUtil::ErrorCapture::record(m_lastError);
+                        return false;
+                    }
+                    if (verifyAdopted.value(0).toInt() != 0) {
+                        m_lastError = QStringLiteral("Could not clear bridged pending listen deliveries during recovery");
+                        SqlUtil::ErrorCapture::record(m_lastError);
+                        return false;
+                    }
+                    if (op.cutoffListenId > 0) {
+                        QSet<qint64> bridgedIds;
+                        QSqlQuery bridged(m_adoptedDb);
+                        if (!bridged.prepare(QStringLiteral(
+                                "SELECT listen_id FROM scrobble_delivery "
+                                "WHERE generation_id='legacy-installation' AND destination_id = ?"))) {
+                            m_lastError = bridged.lastError().text();
+                            SqlUtil::ErrorCapture::record(m_lastError);
+                            return false;
+                        }
+                        bridged.addBindValue(op.destinationId);
+                        if (!bridged.exec()) {
+                            m_lastError = bridged.lastError().text();
+                            SqlUtil::ErrorCapture::record(m_lastError);
+                            return false;
+                        }
+                        while (bridged.next()) {
+                            const QString raw = bridged.value(0).toString();
+                            if (raw.startsWith(QLatin1String("legacy:"))) {
+                                bool ok = false;
+                                const qint64 id = raw.mid(7).toLongLong(&ok);
+                                if (ok && id > 0) bridgedIds.insert(id);
+                            }
+                        }
+                        QList<qint64> nativeToDelete;
+                        SqlUtil::Query legacy(m_db);
+                        if (!legacy.prepare(QStringLiteral(
+                                "SELECT listen_id FROM listen_deliveries "
+                                "WHERE destination_id = ? AND sent = 0 AND listen_id <= ?"))) {
+                            m_lastError = legacy.lastError().text();
+                            return false;
+                        }
+                        legacy.addBindValue(op.destinationId);
+                        legacy.addBindValue(op.cutoffListenId);
+                        if (!legacy.exec()) {
+                            m_lastError = legacy.lastError().text();
+                            return false;
+                        }
+                        while (legacy.next()) {
+                            const qint64 id = legacy.value(0).toLongLong();
+                            if (!bridgedIds.contains(id)) nativeToDelete.push_back(id);
+                        }
+                        if (!nativeToDelete.isEmpty()) {
+                            int deleted = 0;
+                            if (!deleteLegacyDeliveriesByIds(op.destinationId, nativeToDelete, &deleted)) {
+                                return false;
+                            }
+                            if (deleted > 0) mainCommittedWrite = true;
+                        }
                     }
                 } else if (op.kind == QLatin1String("mark_owed")) {
                     QList<QPair<QString, qint64>> pairs;
+                    bool hasCutoffMember = op.cutoffListenId <= 0;
                     QSqlQuery listensQuery(m_adoptedDb);
                     if (!listensQuery.prepare(QStringLiteral(
                             "SELECT destination_id, listen_id FROM scrobble_bridge_pending_listen "
@@ -1207,65 +1399,134 @@ bool ListenHistoryStore::reconcileAndLockBridged(std::unique_ptr<SqlUtil::Savepo
                         return false;
                     }
                     while (listensQuery.next()) {
-                        pairs.push_back({listensQuery.value(0).toString(), listensQuery.value(1).toLongLong()});
+                        const QString destId = listensQuery.value(0).toString();
+                        const qint64 listenId = listensQuery.value(1).toLongLong();
+                        pairs.push_back({destId, listenId});
+                        if (destId == op.destinationId && listenId == op.cutoffListenId) {
+                            hasCutoffMember = true;
+                        }
                     }
-                    if (!pairs.isEmpty()) {
-                        SqlUtil::Query existing(m_db);
-                        if (!existing.prepare(QStringLiteral(
-                                "SELECT 1 FROM listen_deliveries WHERE listen_id = ? AND destination_id = ?"))) {
+                    if (pairs.isEmpty() || !hasCutoffMember) {
+                        m_lastError = QStringLiteral("Incomplete pending mark_owed recovery record");
+                        SqlUtil::ErrorCapture::record(m_lastError);
+                        return false;
+                    }
+                    QSqlQuery checkAdopted(m_adoptedDb);
+                    if (!checkAdopted.prepare(QStringLiteral(
+                            "SELECT ready, sent FROM scrobble_delivery "
+                            "WHERE generation_id='legacy-installation' AND listen_id = ? AND destination_id = ?"))) {
+                        m_lastError = checkAdopted.lastError().text();
+                        SqlUtil::ErrorCapture::record(m_lastError);
+                        return false;
+                    }
+                    QSqlQuery restoreAdopted(m_adoptedDb);
+                    if (!restoreAdopted.prepare(QStringLiteral(
+                            "UPDATE scrobble_delivery SET ready = 1 "
+                            "WHERE generation_id='legacy-installation' AND listen_id = ? "
+                            "AND destination_id = ? AND sent = 0 AND ready = 0"))) {
+                        m_lastError = restoreAdopted.lastError().text();
+                        SqlUtil::ErrorCapture::record(m_lastError);
+                        return false;
+                    }
+                    SqlUtil::Query existing(m_db);
+                    if (!existing.prepare(QStringLiteral(
+                            "SELECT 1 FROM listen_deliveries WHERE listen_id = ? AND destination_id = ?"))) {
+                        m_lastError = existing.lastError().text();
+                        return false;
+                    }
+                    SqlUtil::Query ins(m_db);
+                    if (!ins.prepare(QStringLiteral(
+                            "INSERT OR IGNORE INTO listen_deliveries(listen_id, destination_id, sent) "
+                            "SELECT id, ?, 0 FROM listens WHERE id = ?"))) {
+                        m_lastError = ins.lastError().text();
+                        return false;
+                    }
+                    SqlUtil::Query verify(m_db);
+                    if (!verify.prepare(QStringLiteral(
+                            "SELECT COUNT(*) FROM listens l "
+                            "WHERE l.id = ? AND NOT EXISTS("
+                            "  SELECT 1 FROM listen_deliveries d "
+                            "  WHERE d.listen_id = l.id AND d.destination_id = ? AND d.sent = 0)"))) {
+                        m_lastError = verify.lastError().text();
+                        return false;
+                    }
+                    for (const auto &[destId, listenId] : pairs) {
+                        const QString legacyId = QStringLiteral("legacy:") + QString::number(listenId);
+                        checkAdopted.bindValue(0, legacyId);
+                        checkAdopted.bindValue(1, destId);
+                        if (!checkAdopted.exec()) {
+                            m_lastError = checkAdopted.lastError().text();
+                            SqlUtil::ErrorCapture::record(m_lastError);
+                            return false;
+                        }
+                        if (checkAdopted.next()) {
+                            const int ready = checkAdopted.value(0).toInt();
+                            const int sent = checkAdopted.value(1).toInt();
+                            checkAdopted.finish();
+                            if (sent == 0 && ready == 0) {
+                                restoreAdopted.bindValue(0, legacyId);
+                                restoreAdopted.bindValue(1, destId);
+                                if (!restoreAdopted.exec()) {
+                                    m_lastError = restoreAdopted.lastError().text();
+                                    SqlUtil::ErrorCapture::record(m_lastError);
+                                    return false;
+                                }
+                                checkAdopted.bindValue(0, legacyId);
+                                checkAdopted.bindValue(1, destId);
+                                if (!checkAdopted.exec() || !checkAdopted.next()) {
+                                    m_lastError = checkAdopted.lastError().text();
+                                    SqlUtil::ErrorCapture::record(m_lastError);
+                                    return false;
+                                }
+                                const int verifiedReady = checkAdopted.value(0).toInt();
+                                const int verifiedSent = checkAdopted.value(1).toInt();
+                                checkAdopted.finish();
+                                if (verifiedSent == 0 && verifiedReady != 1) {
+                                    m_lastError = QStringLiteral("Could not restore bridged listen delivery during recovery");
+                                    SqlUtil::ErrorCapture::record(m_lastError);
+                                    return false;
+                                }
+                            }
+                        } else {
+                            checkAdopted.finish();
+                        }
+
+                        existing.bindValue(0, listenId);
+                        existing.bindValue(1, destId);
+                        if (!existing.exec()) {
                             m_lastError = existing.lastError().text();
                             return false;
                         }
-                        SqlUtil::Query ins(m_db);
-                        if (!ins.prepare(QStringLiteral(
-                                "INSERT OR IGNORE INTO listen_deliveries(listen_id, destination_id, sent) "
-                                "SELECT id, ?, 0 FROM listens WHERE id = ?"))) {
+                        const bool alreadyPresent = existing.next();
+                        existing.finish();
+                        if (alreadyPresent) continue;
+
+                        ins.bindValue(0, destId);
+                        ins.bindValue(1, listenId);
+                        if (!ins.exec()) {
                             m_lastError = ins.lastError().text();
                             return false;
                         }
-                        SqlUtil::Query verify(m_db);
-                        if (!verify.prepare(QStringLiteral(
-                                "SELECT COUNT(*) FROM listens l "
-                                "WHERE l.id = ? AND NOT EXISTS("
-                                "  SELECT 1 FROM listen_deliveries d "
-                                "  WHERE d.listen_id = l.id AND d.destination_id = ? AND d.sent = 0)"))) {
+                        if (ins.numRowsAffected() > 0) mainCommittedWrite = true;
+
+                        verify.bindValue(0, listenId);
+                        verify.bindValue(1, destId);
+                        if (!verify.exec() || !verify.next()) {
                             m_lastError = verify.lastError().text();
                             return false;
                         }
-                        for (const auto &[destId, listenId] : pairs) {
-                            existing.bindValue(0, listenId);
-                            existing.bindValue(1, destId);
-                            if (!existing.exec()) {
-                                m_lastError = existing.lastError().text();
-                                return false;
-                            }
-                            const bool alreadyPresent = existing.next();
-                            existing.finish();
-                            if (alreadyPresent) continue;
-
-                            ins.bindValue(0, destId);
-                            ins.bindValue(1, listenId);
-                            if (!ins.exec()) {
-                                m_lastError = ins.lastError().text();
-                                return false;
-                            }
-                            if (ins.numRowsAffected() > 0) mainCommittedWrite = true;
-
-                            verify.bindValue(0, listenId);
-                            verify.bindValue(1, destId);
-                            if (!verify.exec() || !verify.next()) {
-                                m_lastError = verify.lastError().text();
-                                return false;
-                            }
-                            const int missing = verify.value(0).toInt();
-                            verify.finish();
-                            if (missing != 0) {
-                                m_lastError = QStringLiteral("Could not materialize pending owed listen delivery");
-                                SqlUtil::ErrorCapture::record(m_lastError);
-                                return false;
-                            }
+                        const int missing = verify.value(0).toInt();
+                        verify.finish();
+                        if (missing != 0) {
+                            m_lastError = QStringLiteral("Could not materialize pending owed listen delivery");
+                            SqlUtil::ErrorCapture::record(m_lastError);
+                            return false;
                         }
                     }
+                } else {
+                    m_lastError = QStringLiteral("Unsupported pending bridged delivery operation");
+                    SqlUtil::ErrorCapture::record(m_lastError);
+                    return false;
                 }
                 completed.push_back(op.opId);
             }
@@ -1774,18 +2035,8 @@ int ListenHistoryStore::clearPending(const QStringList &destinationIds)
     QSqlQuery adopted(m_adoptedDb);
     for (const DestPlan &plan : plans) {
         if (plan.cutoffListenId > 0) {
-            if (!adopted.prepare(QStringLiteral(
-                    "INSERT INTO scrobble_bridge_pending_op(op_id, kind, destination_id, cutoff_listen_id) "
-                    "VALUES(?, 'clear_pending', ?, ?)"))) {
-                m_lastError = adopted.lastError().text();
-                SqlUtil::ErrorCapture::record(m_lastError);
-                return -1;
-            }
-            adopted.addBindValue(plan.opId);
-            adopted.addBindValue(plan.destinationId);
-            adopted.addBindValue(plan.cutoffListenId);
-            if (!adopted.exec()) {
-                m_lastError = adopted.lastError().text();
+            if (!insertAndVerifyPendingOp(m_adoptedDb, plan.opId, QStringLiteral("clear_pending"),
+                                          plan.destinationId, plan.cutoffListenId, &m_lastError)) {
                 SqlUtil::ErrorCapture::record(m_lastError);
                 return -1;
             }
@@ -2252,37 +2503,12 @@ int ListenHistoryStore::markOwed(const QHash<QString, QList<qint64>> &idsByDesti
             }
         }
         if (!plan.allMainIds.isEmpty()) {
-            if (!adopted.prepare(QStringLiteral(
-                    "INSERT INTO scrobble_bridge_pending_op(op_id, kind, destination_id, cutoff_listen_id) "
-                    "VALUES(?, 'mark_owed', ?, ?)"))) {
-                m_lastError = adopted.lastError().text();
+            if (!insertAndVerifyPendingOp(m_adoptedDb, plan.opId, QStringLiteral("mark_owed"),
+                                          plan.destinationId, plan.maxMainListenId, &m_lastError)
+                || !insertAndVerifyPendingListens(m_adoptedDb, plan.opId, plan.destinationId,
+                                                  plan.allMainIds, &m_lastError)) {
                 SqlUtil::ErrorCapture::record(m_lastError);
                 return -1;
-            }
-            adopted.addBindValue(plan.opId);
-            adopted.addBindValue(plan.destinationId);
-            adopted.addBindValue(plan.maxMainListenId);
-            if (!adopted.exec()) {
-                m_lastError = adopted.lastError().text();
-                SqlUtil::ErrorCapture::record(m_lastError);
-                return -1;
-            }
-            if (!adopted.prepare(QStringLiteral(
-                    "INSERT INTO scrobble_bridge_pending_listen(op_id, destination_id, listen_id) "
-                    "VALUES(?, ?, ?)"))) {
-                m_lastError = adopted.lastError().text();
-                SqlUtil::ErrorCapture::record(m_lastError);
-                return -1;
-            }
-            for (qint64 id : plan.allMainIds) {
-                adopted.bindValue(0, plan.opId);
-                adopted.bindValue(1, plan.destinationId);
-                adopted.bindValue(2, id);
-                if (!adopted.exec()) {
-                    m_lastError = adopted.lastError().text();
-                    SqlUtil::ErrorCapture::record(m_lastError);
-                    return -1;
-                }
             }
             createdOps.push_back(plan.opId);
         }
@@ -2443,18 +2669,8 @@ int ListenHistoryStore::forgetDestination(const QString &destinationId)
 
     QSqlQuery adopted(m_adoptedDb);
     if (cutoffListenId > 0) {
-        if (!adopted.prepare(QStringLiteral(
-                "INSERT INTO scrobble_bridge_pending_op(op_id, kind, destination_id, cutoff_listen_id) "
-                "VALUES(?, 'forget_destination', ?, ?)"))) {
-            m_lastError = adopted.lastError().text();
-            SqlUtil::ErrorCapture::record(m_lastError);
-            return -1;
-        }
-        adopted.addBindValue(opId);
-        adopted.addBindValue(destinationId);
-        adopted.addBindValue(cutoffListenId);
-        if (!adopted.exec()) {
-            m_lastError = adopted.lastError().text();
+        if (!insertAndVerifyPendingOp(m_adoptedDb, opId, QStringLiteral("forget_destination"),
+                                      destinationId, cutoffListenId, &m_lastError)) {
             SqlUtil::ErrorCapture::record(m_lastError);
             return -1;
         }

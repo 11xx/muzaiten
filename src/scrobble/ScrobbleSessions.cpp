@@ -173,6 +173,10 @@ bool ScrobbleSessions::clearPendingDisconnect(const QString &id)
     if (!query.prepare(QStringLiteral("DELETE FROM scrobbler_session_disconnects WHERE id = ?"))) return false;
     query.addBindValue(id);
     if (!query.exec()) return false;
+    QSqlQuery verify(m_database);
+    if (!verify.prepare(QStringLiteral("SELECT COUNT(*) FROM scrobbler_session_disconnects WHERE id = ?"))) return false;
+    verify.addBindValue(id);
+    if (!verify.exec() || !verify.next() || verify.value(0).toInt() != 0) return false;
     m_pendingDisconnects.remove(id);
     return true;
 }
@@ -400,10 +404,24 @@ void ScrobbleSessions::completeLegacyDisconnectCleanup(const QString &id, bool c
         done(clearPendingDisconnect(id) ? Result::Ok : Result::Unavailable);
         return;
     }
-    if (m_settings.removeSetting(legacyKey(id))) {
+    const QString key = legacyKey(id);
+    if (m_settings.removeSetting(key)) {
         if (auto mirror = m_settings.settingsMirror()) {
-            mirror->flush(this, [this, id, done = std::move(done)](bool ok) {
+            mirror->flush(this, [this, id, key, done = std::move(done)](bool ok) {
                 if (!ok) {
+                    done(Result::Unavailable);
+                    return;
+                }
+                // Verify directly against SQLite that the plaintext legacy
+                // credential row is durably absent before retiring the pending
+                // disconnect intent or publishing a replacement route.
+                QSqlQuery verify(m_database);
+                if (!verify.prepare(QStringLiteral("SELECT COUNT(*) FROM app_settings WHERE key = ?"))) {
+                    done(Result::Unavailable);
+                    return;
+                }
+                verify.addBindValue(key);
+                if (!verify.exec() || !verify.next() || verify.value(0).toInt() != 0) {
                     done(Result::Unavailable);
                     return;
                 }

@@ -67,6 +67,8 @@ private slots:
     void bridgedBatchedMutationsDoNotDeadlockWithConcurrentReconciler();
     void scrobbleQueueAndStoresEnforceDeliverySettlementContract();
     void bridgedRaiseIgnoreTriggersRejectDirectBatchedAndReplayedMutations();
+    void bridgedReplayEstablishesAdoptedStateAndPreservesLegitimatelySentRows();
+    void bridgedPhaseOneRejectsSkippedPendingOpAndPendingListenInserts();
 
 private:
     // A history database as an earlier build left it: fixed owed_*/sent_*
@@ -2608,6 +2610,365 @@ void TestListenHistory::bridgedRaiseIgnoreTriggersRejectDirectBatchedAndReplayed
                     "SELECT COUNT(*) FROM listen_deliveries WHERE destination_id='%1' AND listen_id=%2")
                     .arg(dst).arg(native)), 0);
             }
+        }
+    }
+}
+
+void TestListenHistory::bridgedReplayEstablishesAdoptedStateAndPreservesLegitimatelySentRows()
+{
+    auto execSql = [](const QString &dbPath, const QString &sql) {
+        const QString conn = QStringLiteral("replay-adopted-sql-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+        bool ok = false;
+        {
+            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
+            db.setDatabaseName(dbPath);
+            if (db.open()) {
+                QSqlQuery q(db);
+                ok = q.exec(sql);
+                db.close();
+            }
+        }
+        QSqlDatabase::removeDatabase(conn);
+        return ok;
+    };
+    auto countSql = [](const QString &dbPath, const QString &sql) {
+        const QString conn = QStringLiteral("replay-adopted-cnt-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+        int count = -1;
+        {
+            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
+            db.setDatabaseName(dbPath);
+            if (db.open()) {
+                QSqlQuery q(db);
+                if (q.exec(sql) && q.next()) count = q.value(0).toInt();
+                db.close();
+            }
+        }
+        QSqlDatabase::removeDatabase(conn);
+        return count;
+    };
+
+    const QString dst = ListenHistoryStore::LastFm;
+    const QString other = ListenHistoryStore::ListenBrainz;
+
+    // 1. Interrupted clear_pending whose adopted.scrobble_delivery update was
+    // skipped must clear adopted ready=1/sent=0 rows, delete native unsent
+    // rows, and preserve legitimately sent=1 rows in both databases.
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString historyPath = dir.filePath(QStringLiteral("history.sqlite"));
+        const QString deliveryPath = dir.filePath(QStringLiteral("scrobble-delivery.sqlite"));
+
+        ListenHistoryStore seed(historyPath);
+        QVERIFY(seed.isOpen());
+        const qint64 bridgedPending = seed.recordListen(makeTrack(QStringLiteral("ClrBrPend")), 1001, {dst});
+        const qint64 bridgedSent = seed.recordListen(makeTrack(QStringLiteral("ClrBrSent")), 1002, {dst});
+        const qint64 nativePending = seed.recordListen(makeTrack(QStringLiteral("ClrNatPend")), 1003, {dst});
+        const qint64 nativeSent = seed.recordListen(makeTrack(QStringLiteral("ClrNatSent")), 1004, {dst});
+        QVERIFY(bridgedPending > 0 && bridgedSent > 0 && nativePending > 0 && nativeSent > 0);
+        QVERIFY(seed.markSent(dst, {nativeSent}));
+        {
+            ScrobbleDeliveryStore ledger({StoreFixtureFile::at(deliveryPath), ScrobbleDeliveryStore::legacyGeneration});
+            QVERIFY(ledger.isOpen());
+            QVERIFY(ledger.seedLegacy(bridgedPending, 1001, makeTrack(QStringLiteral("ClrBrPend")), dst, false));
+            QVERIFY(ledger.seedLegacy(bridgedSent, 1002, makeTrack(QStringLiteral("ClrBrSent")), dst, true));
+        }
+
+        // Seed an older interrupted clear_pending intent where adopted still has ready=1, sent=0.
+        QVERIFY(execSql(deliveryPath, QStringLiteral(
+            "INSERT INTO scrobble_bridge_pending_op(op_id, kind, destination_id, cutoff_listen_id) "
+            "VALUES('op-clr-old', 'clear_pending', '%1', %2)").arg(dst).arg(nativePending)));
+
+        // While adopted UPDATE is suppressed by RAISE(IGNORE), replay must refuse and keep the intent.
+        QVERIFY(execSql(deliveryPath, QStringLiteral(
+            "CREATE TRIGGER skip_replay_clr BEFORE UPDATE OF ready ON scrobble_delivery "
+            "BEGIN SELECT RAISE(IGNORE); END")));
+        {
+            ListenHistoryStore blocked(historyPath);
+            QVERIFY(blocked.isOpen());
+            QVERIFY(!blocked.bindBridgedDeliveries(deliveryPath));
+        }
+        QCOMPARE(countSql(deliveryPath, QStringLiteral("SELECT COUNT(*) FROM scrobble_bridge_pending_op")), 1);
+        QVERIFY(execSql(deliveryPath, QStringLiteral("DROP TRIGGER skip_replay_clr")));
+
+        // Lifting the trigger repairs both databases and retires the intent.
+        {
+            ListenHistoryStore recovered(historyPath);
+            QVERIFY(recovered.isOpen());
+            QVERIFY(recovered.bindBridgedDeliveries(deliveryPath));
+            QCOMPARE(countSql(deliveryPath, QStringLiteral("SELECT COUNT(*) FROM scrobble_bridge_pending_op")), 0);
+            QCOMPARE(recovered.pendingCount(dst), 0);
+            QCOMPARE(recovered.sentCount(dst), 2);
+            QCOMPARE(countSql(deliveryPath, QStringLiteral(
+                "SELECT COUNT(*) FROM scrobble_delivery WHERE generation_id='legacy-installation' "
+                "AND destination_id='%1' AND listen_id='legacy:%2' AND ready=0 AND sent=0")
+                .arg(dst).arg(bridgedPending)), 1);
+            QCOMPARE(countSql(deliveryPath, QStringLiteral(
+                "SELECT COUNT(*) FROM scrobble_delivery WHERE generation_id='legacy-installation' "
+                "AND destination_id='%1' AND listen_id='legacy:%2' AND ready=1 AND sent=1")
+                .arg(dst).arg(bridgedSent)), 1);
+        }
+    }
+
+    // 2. Interrupted forget_destination whose adopted DELETE was skipped must
+    // delete all target rows from both adopted and main while preserving other destinations.
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString historyPath = dir.filePath(QStringLiteral("history.sqlite"));
+        const QString deliveryPath = dir.filePath(QStringLiteral("scrobble-delivery.sqlite"));
+
+        ListenHistoryStore seed(historyPath);
+        QVERIFY(seed.isOpen());
+        const qint64 bridgedPending = seed.recordListen(makeTrack(QStringLiteral("FgtBrPend")), 2001, {dst, other});
+        const qint64 bridgedSent = seed.recordListen(makeTrack(QStringLiteral("FgtBrSent")), 2002, {dst});
+        const qint64 nativePending = seed.recordListen(makeTrack(QStringLiteral("FgtNatPend")), 2003, {dst, other});
+        QVERIFY(bridgedPending > 0 && bridgedSent > 0 && nativePending > 0);
+        {
+            ScrobbleDeliveryStore ledger({StoreFixtureFile::at(deliveryPath), ScrobbleDeliveryStore::legacyGeneration});
+            QVERIFY(ledger.isOpen());
+            QVERIFY(ledger.seedLegacy(bridgedPending, 2001, makeTrack(QStringLiteral("FgtBrPend")), dst, false));
+            QVERIFY(ledger.seedLegacy(bridgedPending, 2001, makeTrack(QStringLiteral("FgtBrPend")), other, false));
+            QVERIFY(ledger.seedLegacy(bridgedSent, 2002, makeTrack(QStringLiteral("FgtBrSent")), dst, true));
+        }
+
+        QVERIFY(execSql(deliveryPath, QStringLiteral(
+            "INSERT INTO scrobble_bridge_pending_op(op_id, kind, destination_id, cutoff_listen_id) "
+            "VALUES('op-fgt-old', 'forget_destination', '%1', %2)").arg(dst).arg(nativePending)));
+
+        QVERIFY(execSql(deliveryPath, QStringLiteral(
+            "CREATE TRIGGER skip_replay_fgt BEFORE DELETE ON scrobble_delivery "
+            "BEGIN SELECT RAISE(IGNORE); END")));
+        {
+            ListenHistoryStore blocked(historyPath);
+            QVERIFY(blocked.isOpen());
+            QVERIFY(!blocked.bindBridgedDeliveries(deliveryPath));
+        }
+        QCOMPARE(countSql(deliveryPath, QStringLiteral("SELECT COUNT(*) FROM scrobble_bridge_pending_op")), 1);
+        QVERIFY(execSql(deliveryPath, QStringLiteral("DROP TRIGGER skip_replay_fgt")));
+
+        {
+            ListenHistoryStore recovered(historyPath);
+            QVERIFY(recovered.isOpen());
+            QVERIFY(recovered.bindBridgedDeliveries(deliveryPath));
+            QCOMPARE(countSql(deliveryPath, QStringLiteral("SELECT COUNT(*) FROM scrobble_bridge_pending_op")), 0);
+            QCOMPARE(recovered.pendingCount(dst), 0);
+            QCOMPARE(recovered.sentCount(dst), 0);
+            QCOMPARE(countSql(deliveryPath, QStringLiteral(
+                "SELECT COUNT(*) FROM scrobble_delivery WHERE destination_id='%1'").arg(dst)), 0);
+            QCOMPARE(recovered.pendingCount(other), 2);
+        }
+    }
+
+    // 3. Interrupted mixed mark_owed whose adopted ready=1 update was skipped
+    // must restore adopted ready=1, materialize native in main, and preserve
+    // legitimately sent=1 rows in both databases; incomplete member sets refuse retirement.
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString historyPath = dir.filePath(QStringLiteral("history.sqlite"));
+        const QString deliveryPath = dir.filePath(QStringLiteral("scrobble-delivery.sqlite"));
+
+        ListenHistoryStore seed(historyPath);
+        QVERIFY(seed.isOpen());
+        const qint64 bridgedPending = seed.recordListen(makeTrack(QStringLiteral("OwedBrPend")), 3001, {dst});
+        const qint64 bridgedSent = seed.recordListen(makeTrack(QStringLiteral("OwedBrSent")), 3002, {dst});
+        const qint64 nativePending = seed.recordListen(makeTrack(QStringLiteral("OwedNatPend")), 3003, {dst});
+        const qint64 nativeSent = seed.recordListen(makeTrack(QStringLiteral("OwedNatSent")), 3004, {dst});
+        QVERIFY(bridgedPending > 0 && bridgedSent > 0 && nativePending > 0 && nativeSent > 0);
+        QVERIFY(seed.markSent(dst, {nativeSent}));
+        {
+            ScrobbleDeliveryStore ledger({StoreFixtureFile::at(deliveryPath), ScrobbleDeliveryStore::legacyGeneration});
+            QVERIFY(ledger.isOpen());
+            QVERIFY(ledger.seedLegacy(bridgedPending, 3001, makeTrack(QStringLiteral("OwedBrPend")), dst, false));
+            QVERIFY(ledger.seedLegacy(bridgedSent, 3002, makeTrack(QStringLiteral("OwedBrSent")), dst, true));
+        }
+        QVERIFY(seed.bindBridgedDeliveries(deliveryPath));
+        QCOMPARE(seed.clearPending(dst), 2);
+        QCOMPARE(seed.pendingCount(dst), 0);
+        QCOMPARE(seed.sentCount(dst), 2);
+
+        // Seed an incomplete mark_owed intent with no members; replay must refuse to retire it.
+        QVERIFY(execSql(deliveryPath, QStringLiteral(
+            "INSERT INTO scrobble_bridge_pending_op(op_id, kind, destination_id, cutoff_listen_id) "
+            "VALUES('op-owed-empty', 'mark_owed', '%1', %2)").arg(dst).arg(nativePending)));
+        {
+            ListenHistoryStore incomplete(historyPath);
+            QVERIFY(incomplete.isOpen());
+            QVERIFY(!incomplete.bindBridgedDeliveries(deliveryPath));
+        }
+        QCOMPARE(countSql(deliveryPath, QStringLiteral("SELECT COUNT(*) FROM scrobble_bridge_pending_op")), 1);
+        QVERIFY(execSql(deliveryPath, QStringLiteral("DELETE FROM scrobble_bridge_pending_op WHERE op_id='op-owed-empty'")));
+
+        // Seed a full mark_owed intent while adopted bridgedPending is still ready=0
+        // and bridgedSent/nativeSent are already legitimately sent=1.
+        QVERIFY(execSql(deliveryPath, QStringLiteral(
+            "INSERT INTO scrobble_bridge_pending_op(op_id, kind, destination_id, cutoff_listen_id) "
+            "VALUES('op-owed-old', 'mark_owed', '%1', %2)").arg(dst).arg(nativeSent)));
+        for (qint64 id : {bridgedPending, bridgedSent, nativePending, nativeSent}) {
+            QVERIFY(execSql(deliveryPath, QStringLiteral(
+                "INSERT INTO scrobble_bridge_pending_listen(op_id, destination_id, listen_id) "
+                "VALUES('op-owed-old', '%1', %2)").arg(dst).arg(id)));
+        }
+
+        QVERIFY(execSql(deliveryPath, QStringLiteral(
+            "CREATE TRIGGER skip_replay_owed BEFORE UPDATE OF ready ON scrobble_delivery "
+            "BEGIN SELECT RAISE(IGNORE); END")));
+        {
+            ListenHistoryStore blocked(historyPath);
+            QVERIFY(blocked.isOpen());
+            QVERIFY(!blocked.bindBridgedDeliveries(deliveryPath));
+        }
+        QCOMPARE(countSql(deliveryPath, QStringLiteral("SELECT COUNT(*) FROM scrobble_bridge_pending_op")), 1);
+        QVERIFY(execSql(deliveryPath, QStringLiteral("DROP TRIGGER skip_replay_owed")));
+
+        {
+            ListenHistoryStore recovered(historyPath);
+            QVERIFY(recovered.isOpen());
+            QVERIFY(recovered.bindBridgedDeliveries(deliveryPath));
+            QCOMPARE(countSql(deliveryPath, QStringLiteral("SELECT COUNT(*) FROM scrobble_bridge_pending_op")), 0);
+            QCOMPARE(countSql(deliveryPath, QStringLiteral("SELECT COUNT(*) FROM scrobble_bridge_pending_listen")), 0);
+            QCOMPARE(recovered.pendingCount(dst), 2);
+            QCOMPARE(recovered.sentCount(dst), 2);
+            QCOMPARE(countSql(deliveryPath, QStringLiteral(
+                "SELECT COUNT(*) FROM scrobble_delivery WHERE generation_id='legacy-installation' "
+                "AND destination_id='%1' AND listen_id='legacy:%2' AND ready=1 AND sent=0")
+                .arg(dst).arg(bridgedPending)), 1);
+            QCOMPARE(countSql(deliveryPath, QStringLiteral(
+                "SELECT COUNT(*) FROM scrobble_delivery WHERE generation_id='legacy-installation' "
+                "AND destination_id='%1' AND listen_id='legacy:%2' AND ready=1 AND sent=1")
+                .arg(dst).arg(bridgedSent)), 1);
+        }
+    }
+}
+
+void TestListenHistory::bridgedPhaseOneRejectsSkippedPendingOpAndPendingListenInserts()
+{
+    auto execSql = [](const QString &dbPath, const QString &sql) {
+        const QString conn = QStringLiteral("p1-skip-sql-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+        bool ok = false;
+        {
+            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
+            db.setDatabaseName(dbPath);
+            if (db.open()) {
+                QSqlQuery q(db);
+                ok = q.exec(sql);
+                db.close();
+            }
+        }
+        QSqlDatabase::removeDatabase(conn);
+        return ok;
+    };
+    auto countSql = [](const QString &dbPath, const QString &sql) {
+        const QString conn = QStringLiteral("p1-skip-cnt-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+        int count = -1;
+        {
+            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
+            db.setDatabaseName(dbPath);
+            if (db.open()) {
+                QSqlQuery q(db);
+                if (q.exec(sql) && q.next()) count = q.value(0).toInt();
+                db.close();
+            }
+        }
+        QSqlDatabase::removeDatabase(conn);
+        return count;
+    };
+
+    for (const bool batched : {false, true}) {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString historyPath = dir.filePath(QStringLiteral("history.sqlite"));
+        const QString deliveryPath = dir.filePath(QStringLiteral("scrobble-delivery.sqlite"));
+        const QString dst = ListenHistoryStore::LastFm;
+
+        ListenHistoryStore store(historyPath);
+        QVERIFY(store.isOpen());
+        const qint64 bridged = store.recordListen(makeTrack(QStringLiteral("P1Bridged")), 4001, {dst});
+        const qint64 native = store.recordListen(makeTrack(QStringLiteral("P1Native")), 4002, {dst});
+        QVERIFY(bridged > 0 && native > 0);
+        {
+            ScrobbleDeliveryStore ledger({StoreFixtureFile::at(deliveryPath), ScrobbleDeliveryStore::legacyGeneration});
+            QVERIFY(ledger.isOpen());
+            QVERIFY(ledger.seedLegacy(bridged, 4001, makeTrack(QStringLiteral("P1Bridged")), dst, false));
+        }
+        QVERIFY(store.bindBridgedDeliveries(deliveryPath));
+
+        // 1. clearPending rejects skipped pending_op header INSERT without publishing adopted ready=0.
+        QVERIFY(execSql(deliveryPath, QStringLiteral(
+            "CREATE TRIGGER skip_p1_op_ins BEFORE INSERT ON scrobble_bridge_pending_op "
+            "BEGIN SELECT RAISE(IGNORE); END")));
+        if (batched) QVERIFY(store.beginBatch());
+        QCOMPARE(store.clearPending(dst), -1);
+        if (batched) store.rollbackBatch();
+
+        QCOMPARE(countSql(deliveryPath, QStringLiteral("SELECT COUNT(*) FROM scrobble_bridge_pending_op")), 0);
+        QCOMPARE(store.pendingCount(dst), 2);
+        QCOMPARE(countSql(deliveryPath, QStringLiteral(
+            "SELECT COUNT(*) FROM scrobble_delivery WHERE generation_id='legacy-installation' "
+            "AND destination_id='%1' AND ready=1 AND sent=0").arg(dst)), 1);
+
+        // 2. forgetDestination rejects skipped pending_op header INSERT without deleting adopted rows.
+        if (batched) QVERIFY(store.beginBatch());
+        QCOMPARE(store.forgetDestination(dst), -1);
+        if (batched) store.rollbackBatch();
+
+        QCOMPARE(countSql(deliveryPath, QStringLiteral("SELECT COUNT(*) FROM scrobble_bridge_pending_op")), 0);
+        QCOMPARE(store.pendingCount(dst), 2);
+        QCOMPARE(countSql(deliveryPath, QStringLiteral(
+            "SELECT COUNT(*) FROM scrobble_delivery WHERE destination_id='%1'").arg(dst)), 1);
+
+        QVERIFY(execSql(deliveryPath, QStringLiteral("DROP TRIGGER skip_p1_op_ins")));
+
+        // Clear cleanly so mixed markOwed can exercise both header and member INSERT suppression.
+        QCOMPARE(store.clearPending(dst), 2);
+        QCOMPARE(store.pendingCount(dst), 0);
+
+        // 3a. Mixed markOwed rejects skipped pending_op header INSERT.
+        QVERIFY(execSql(deliveryPath, QStringLiteral(
+            "CREATE TRIGGER skip_p1_owed_op BEFORE INSERT ON scrobble_bridge_pending_op "
+            "BEGIN SELECT RAISE(IGNORE); END")));
+        if (batched) QVERIFY(store.beginBatch());
+        QCOMPARE(store.markOwed(dst, {bridged, native}), -1);
+        if (batched) store.rollbackBatch();
+        QVERIFY(execSql(deliveryPath, QStringLiteral("DROP TRIGGER skip_p1_owed_op")));
+
+        QCOMPARE(countSql(deliveryPath, QStringLiteral("SELECT COUNT(*) FROM scrobble_bridge_pending_op")), 0);
+        QCOMPARE(countSql(deliveryPath, QStringLiteral("SELECT COUNT(*) FROM scrobble_bridge_pending_listen")), 0);
+        QCOMPARE(store.pendingCount(dst), 0);
+        QCOMPARE(countSql(deliveryPath, QStringLiteral(
+            "SELECT COUNT(*) FROM scrobble_delivery WHERE generation_id='legacy-installation' "
+            "AND destination_id='%1' AND ready=1 AND sent=0").arg(dst)), 0);
+
+        // 3b. Mixed markOwed rejects skipped native member INSERT into scrobble_bridge_pending_listen.
+        QVERIFY(execSql(deliveryPath, QStringLiteral(
+            "CREATE TRIGGER skip_p1_owed_member BEFORE INSERT ON scrobble_bridge_pending_listen "
+            "WHEN NEW.listen_id = %1 BEGIN SELECT RAISE(IGNORE); END").arg(native)));
+        if (batched) QVERIFY(store.beginBatch());
+        QCOMPARE(store.markOwed(dst, {bridged, native}), -1);
+        if (batched) store.rollbackBatch();
+        QVERIFY(execSql(deliveryPath, QStringLiteral("DROP TRIGGER skip_p1_owed_member")));
+
+        QCOMPARE(countSql(deliveryPath, QStringLiteral("SELECT COUNT(*) FROM scrobble_bridge_pending_op")), 0);
+        QCOMPARE(countSql(deliveryPath, QStringLiteral("SELECT COUNT(*) FROM scrobble_bridge_pending_listen")), 0);
+        QCOMPARE(store.pendingCount(dst), 0);
+        QCOMPARE(countSql(deliveryPath, QStringLiteral(
+            "SELECT COUNT(*) FROM scrobble_delivery WHERE generation_id='legacy-installation' "
+            "AND destination_id='%1' AND ready=1 AND sent=0").arg(dst)), 0);
+
+        // Control: once triggers are absent, batched mixed markOwed publishes both members and recovers cleanly.
+        if (batched) {
+            QVERIFY(store.beginBatch());
+            QCOMPARE(store.markOwed(dst, {bridged, native}), 2);
+            store.rollbackBatch();
+            QCOMPARE(countSql(deliveryPath, QStringLiteral("SELECT COUNT(*) FROM scrobble_bridge_pending_op")), 1);
+            QCOMPARE(countSql(deliveryPath, QStringLiteral("SELECT COUNT(*) FROM scrobble_bridge_pending_listen")), 2);
+
+            ListenHistoryStore reopened(historyPath);
+            QVERIFY(reopened.isOpen());
+            QVERIFY(reopened.bindBridgedDeliveries(deliveryPath));
+            QCOMPARE(countSql(deliveryPath, QStringLiteral("SELECT COUNT(*) FROM scrobble_bridge_pending_op")), 0);
+            QCOMPARE(reopened.pendingCount(dst), 2);
         }
     }
 }

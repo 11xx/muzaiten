@@ -123,6 +123,8 @@ private slots:
     void confirmedOfflineDisconnectRetiresInFlightFailureAcrossBothScrobblers();
     void pendingMarkOwedReplayRaiseIgnorePreservesNativeObligationThroughSettlement();
     void mixedBatchRetainsExactDeliveredCountAcrossPartialLocalRetry();
+    void singleDestinationDisableAndReenableDoesNotDuplicatePost();
+    void lastFmTracksAcceptedAndIgnoredDispositionsDirectlyAndAcrossLocalRetry();
 };
 
 void ListenBrainzMultiDestinationTest::aRejectedTokenDisablesOnlyItsOwnDestination()
@@ -1556,6 +1558,198 @@ void ListenBrainzMultiDestinationTest::mixedBatchRetainsExactDeliveredCountAcros
         QCOMPARE(reportedSent, 2);
         QCOMPARE(reportedSkipped, 0);
         QCOMPARE(reportedRemaining, 0);
+
+        ListenHistoryStore verify(historyFile.path());
+        QVERIFY(verify.isOpen());
+        QVERIFY(verify.bindBridgedDeliveries(ledgerFile.path()));
+        QCOMPARE(verify.pendingCount(dst), 0);
+        QCOMPARE(verify.sentCount(dst), 2);
+    }
+}
+
+void ListenBrainzMultiDestinationTest::singleDestinationDisableAndReenableDoesNotDuplicatePost()
+{
+    const QByteArray okXml = QByteArrayLiteral(
+        R"(<lfm status="ok"><scrobbles accepted="1" ignored="0"><scrobble><ignoredMessage code="0"/></scrobble></scrobbles></lfm>)");
+    const QByteArray okJson = QByteArrayLiteral(R"({"status":"ok"})");
+
+    for (const bool lastfm : {false, true}) {
+        for (const bool respondWhileDisabled : {false, true}) {
+            for (const bool emptyTokenOnDisable : {false, true}) {
+                QTemporaryDir dir;
+                QVERIFY(dir.isValid());
+                const StoreFile historyFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite")));
+                const QString dst = lastfm ? ListenHistoryStore::LastFm : ListenHistoryStore::ListenBrainz;
+
+                ListenHistoryStore store(historyFile.path());
+                QVERIFY(store.isOpen());
+                QVERIFY(store.recordListen(makeTrack(QStringLiteral("ToggleSingle")), 1700000901, {dst}) > 0);
+
+                HoldingHttpServer server;
+                QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+                const QString baseUrl = QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort());
+                const QString apiRoot = ListenBrainzUrl::normalizeBase(baseUrl).apiRoot;
+
+                LastFmScrobbler fm;
+                ListenBrainzScrobbler lb;
+                QSignalSpy fmAck(&fm, &LastFmScrobbler::backlogProcessed);
+                QSignalSpy lbAck(&lb, &ListenBrainzScrobbler::backlogProcessed);
+
+                if (lastfm) {
+                    fm.setApiEndpoint(QUrl(baseUrl + QStringLiteral("/2.0/")));
+                    fm.configure(true, true, QStringLiteral("key"), QStringLiteral("sec"), QStringLiteral("sk"), historyFile);
+                } else {
+                    lb.configure(dst, QStringLiteral("LB"), apiRoot, true, true, QStringLiteral("tok"), historyFile);
+                }
+
+                QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
+                QCOMPARE(server.paths.size(), 1);
+
+                // Toggle this single destination off while uploadAllowed remains true.
+                if (lastfm) {
+                    fm.configure(false, true, QStringLiteral("key"), QStringLiteral("sec"),
+                                 emptyTokenOnDisable ? QString() : QStringLiteral("sk"), historyFile);
+                } else {
+                    lb.configure(dst, QStringLiteral("LB"), apiRoot, false, true,
+                                 emptyTokenOnDisable ? QString() : QStringLiteral("tok"), historyFile);
+                }
+
+                if (respondWhileDisabled) {
+                    if (lastfm) server.releaseOne(200, "application/xml", okXml);
+                    else server.releaseOne(200, "application/json", okJson);
+                    QTest::qWait(120);
+                    // Outcome stays retained without settling while disabled.
+                    QCOMPARE(store.pendingCount(dst), 1);
+                    QCOMPARE(lastfm ? fmAck.count() : lbAck.count(), 0);
+                }
+
+                // Re-enable the same destination on the matching route.
+                if (lastfm) {
+                    fm.configure(true, true, QStringLiteral("key"), QStringLiteral("sec"), QStringLiteral("sk"), historyFile);
+                } else {
+                    lb.configure(dst, QStringLiteral("LB"), apiRoot, true, true, QStringLiteral("tok"), historyFile);
+                }
+
+                if (!respondWhileDisabled) {
+                    QTest::qWait(150);
+                    QCOMPARE(server.paths.size(), 1);
+                    if (lastfm) server.releaseOne(200, "application/xml", okXml);
+                    else server.releaseOne(200, "application/json", okJson);
+                }
+
+                QTRY_COMPARE_WITH_TIMEOUT(store.pendingCount(dst), 0, 10000);
+                QTest::qWait(120);
+                QCOMPARE(server.paths.size(), 1);
+                QCOMPARE(store.sentCount(dst), 1);
+                QCOMPARE(lastfm ? fmAck.count() : lbAck.count(), 1);
+            }
+        }
+    }
+}
+
+void ListenBrainzMultiDestinationTest::lastFmTracksAcceptedAndIgnoredDispositionsDirectlyAndAcrossLocalRetry()
+{
+    const QByteArray acceptedThenIgnoredXml = QByteArrayLiteral(
+        R"(<lfm status="ok"><scrobbles accepted="1" ignored="1">)"
+        R"(<scrobble><ignoredMessage code="0"/></scrobble>)"
+        R"(<scrobble><ignoredMessage code="3">Timestamp was too old</ignoredMessage></scrobble>)"
+        R"(</scrobbles></lfm>)");
+    const QByteArray ignoredThenAcceptedXml = QByteArrayLiteral(
+        R"(<lfm status="ok"><scrobbles accepted="1" ignored="1">)"
+        R"(<scrobble><ignoredMessage code="3">Timestamp was too old</ignoredMessage></scrobble>)"
+        R"(<scrobble><ignoredMessage code="0"/></scrobble>)"
+        R"(</scrobbles></lfm>)");
+    const QByteArray allAcceptedXml = QByteArrayLiteral(
+        R"(<lfm status="ok"><scrobbles accepted="2" ignored="0">)"
+        R"(<scrobble><ignoredMessage code="0"/></scrobble>)"
+        R"(<scrobble><ignoredMessage code="0"/></scrobble>)"
+        R"(</scrobbles></lfm>)");
+
+    auto execSql = [](const QString &dbPath, const QString &sql) {
+        const QString conn = QStringLiteral("lfm-disp-sql-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+        bool ok = false;
+        {
+            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
+            db.setDatabaseName(dbPath);
+            if (db.open()) {
+                QSqlQuery q(db);
+                ok = q.exec(sql);
+                db.close();
+            }
+        }
+        QSqlDatabase::removeDatabase(conn);
+        return ok;
+    };
+
+    struct Case {
+        QByteArray xml;
+        bool blockNativeFirst;
+        int expectSent;
+        int expectSkipped;
+    };
+    const QList<Case> cases = {
+        {acceptedThenIgnoredXml, false, 1, 1},
+        {acceptedThenIgnoredXml, true, 1, 1},
+        {ignoredThenAcceptedXml, true, 1, 1},
+        {allAcceptedXml, true, 2, 0},
+    };
+
+    for (const Case &c : cases) {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const StoreFile historyFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite")));
+        const StoreFile ledgerFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("delivery.sqlite")));
+        const QString dst = ListenHistoryStore::LastFm;
+        const Track bridgedTrack = makeTrack(QStringLiteral("DispBridged"));
+        const Track nativeTrack = makeTrack(QStringLiteral("DispNative"));
+
+        ListenHistoryStore store(historyFile.path());
+        QVERIFY(store.isOpen());
+        const qint64 bridged = store.recordListen(bridgedTrack, 1700001001, {dst});
+        const qint64 native = store.recordListen(nativeTrack, 1700001002, {dst});
+        QVERIFY(bridged > 0 && native > 0);
+        {
+            ScrobbleDeliveryStore ledger({ledgerFile, ScrobbleDeliveryStore::legacyGeneration});
+            QVERIFY(ledger.isOpen());
+            QVERIFY(ledger.seedLegacy(bridged, 1700001001, bridgedTrack, dst, false));
+        }
+
+        if (c.blockNativeFirst) {
+            QVERIFY(execSql(historyFile.path(), QStringLiteral(
+                "CREATE TRIGGER skip_disp_native_sent BEFORE UPDATE OF sent ON listen_deliveries "
+                "BEGIN SELECT RAISE(IGNORE); END")));
+        }
+
+        HoldingHttpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+        LastFmScrobbler fm;
+        QSignalSpy fmFail(&fm, &LastFmScrobbler::submissionFailed);
+        QSignalSpy fmAck(&fm, &LastFmScrobbler::backlogProcessed);
+        fm.setApiEndpoint(QUrl(QStringLiteral("http://127.0.0.1:%1/2.0/").arg(server.serverPort())));
+        fm.configure(true, true, QStringLiteral("key"), QStringLiteral("secret"), QStringLiteral("session"),
+                     historyFile, {ledgerFile, {}, true});
+
+        QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
+        QCOMPARE(server.paths.size(), 1);
+        server.releaseOne(200, "application/xml", c.xml);
+
+        if (c.blockNativeFirst) {
+            QTRY_COMPARE_WITH_TIMEOUT(fmFail.count(), 1, 10000);
+            QTest::qWait(120);
+            QCOMPARE(fmAck.count(), 0);
+            QCOMPARE(server.paths.size(), 1);
+
+            QVERIFY(execSql(historyFile.path(), QStringLiteral("DROP TRIGGER skip_disp_native_sent")));
+            fm.uploadBacklog();
+        }
+
+        QTRY_COMPARE_WITH_TIMEOUT(fmAck.count(), 1, 10000);
+        QTest::qWait(120);
+        QCOMPARE(server.paths.size(), 1);
+        QCOMPARE(fmAck.count(), 1);
+        QCOMPARE(fmAck.first().at(0).toInt(), c.expectSent);
+        QCOMPARE(fmAck.first().at(1).toInt(), c.expectSkipped);
+        QCOMPARE(fmAck.first().at(2).toInt(), 0);
 
         ListenHistoryStore verify(historyFile.path());
         QVERIFY(verify.isOpen());

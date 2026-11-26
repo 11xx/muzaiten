@@ -15,6 +15,7 @@ private slots:
     void parsesAuthTokenSuccess();
     void parsesAuthSessionSuccess();
     void parsesScrobbleSuccess();
+    void parsesMixedAcceptedAndIgnoredScrobbles();
     void parsesFailedResponse();
     void mapsRetryPolicy();
     void validatesMetadataWithoutFilenameFallback();
@@ -114,6 +115,24 @@ void LastFmApiTest::parsesScrobbleSuccess()
     QCOMPARE(response.accepted, 1);
     QCOMPARE(response.ignored, 0);
     QCOMPARE(response.ignoredCodes, QVector<int>{0});
+}
+
+void LastFmApiTest::parsesMixedAcceptedAndIgnoredScrobbles()
+{
+    const QByteArray xml = R"(<lfm status="ok"><scrobbles accepted="1" ignored="1"><scrobble><track corrected="0">First</track><ignoredMessage code="0"></ignoredMessage></scrobble><scrobble><track corrected="0">Second</track><ignoredMessage code="3">Timestamp was too old</ignoredMessage></scrobble></scrobbles></lfm>)";
+    const LastFmApi::Response response = LastFmApi::parseXml(xml);
+    QVERIFY(response.parsed);
+    QVERIFY(response.ok);
+    QCOMPARE(response.accepted, 1);
+    QCOMPARE(response.ignored, 1);
+    QCOMPARE(response.ignoredCodes, (QVector<int>{0, 3}));
+
+    // A scrobble entry that omits ignoredMessage still preserves per-item ordering as code 0.
+    const QByteArray implicitZero = R"(<lfm status="ok"><scrobbles accepted="1" ignored="1"><scrobble><track corrected="0">First</track></scrobble><scrobble><track corrected="0">Second</track><ignoredMessage code="3">Too old</ignoredMessage></scrobble></scrobbles></lfm>)";
+    const LastFmApi::Response implicitResponse = LastFmApi::parseXml(implicitZero);
+    QVERIFY(implicitResponse.parsed);
+    QVERIFY(implicitResponse.ok);
+    QCOMPARE(implicitResponse.ignoredCodes, (QVector<int>{0, 3}));
 }
 
 void LastFmApiTest::parsesFailedResponse()
