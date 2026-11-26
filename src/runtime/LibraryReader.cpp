@@ -890,10 +890,20 @@ void LibraryReader::personalAnnotations(QObject *context, Async::Revision revisi
                 if (representablePath(native) != file.path) throw AsyncStoreRejection("The file has no Core recording");
                 const auto held = requireRead(core.ratingSelection(native));
                 const auto liveWitness = scanPathWitness(native);
-                if (!held || held->file != file.localFile->id.toStdString()
-                    || held->version < file.localFile->placementVersion
-                    || !liveWitness
-                    || (held->selectedSource ? *liveWitness != *held->selectedSource : *liveWitness != file.localFile->observed))
+                const bool witnessMatch = [&] {
+                    if (!held || held->file != file.localFile->id.toStdString()
+                        || held->version < file.localFile->placementVersion
+                        || !liveWitness)
+                        return false;
+                    if (held->version == file.localFile->placementVersion)
+                        return *liveWitness == file.localFile->observed
+                            && (!held->selectedSource || *liveWitness == *held->selectedSource);
+                    if (!held->selectedSource || *liveWitness != *held->selectedSource)
+                        return false;
+                    return requireRead(core.isRatingPublicationSuccessor(
+                        held->file, file.localFile->observed, *liveWitness));
+                }();
+                if (!witnessMatch)
                     throw AsyncStoreRejection("The selected Core file or binding has changed");
                 original = held->recording;
             }

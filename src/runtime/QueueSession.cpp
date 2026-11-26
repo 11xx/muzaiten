@@ -941,9 +941,14 @@ QString QueueSession::corePlaybackPath(const Track &track) const
         const auto checked = core->visitLocalFile(path,
             {track.localFile->id.toStdString(), track.localFile->placementVersion},
             [&](const LocalDirectoryFile &file) {
-                const bool matching = file.placementVersion == track.localFile->placementVersion
-                    ? file.observed == track.localFile->observed
-                    : !file.pending;
+                const bool matching = [&] {
+                    if (file.placementVersion == track.localFile->placementVersion)
+                        return file.observed == track.localFile->observed;
+                    if (file.pending) return false;
+                    const auto published = core->isRatingPublicationSuccessor(
+                        file.id, track.localFile->observed, file.observed);
+                    return published && *published;
+                }();
                 if (matching && file.archiveSize) selected = track.path;
             }, /*allowNewerVersion=*/true);
         return checked ? selected : QString{};
