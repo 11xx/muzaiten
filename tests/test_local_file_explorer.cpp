@@ -5767,15 +5767,20 @@ void LocalFileExplorerTest::coreHistoryDesktop()
         auto adopted = std::make_shared<std::atomic<bool>>(false);
         desktop.client()->post([protectedId, adopted](AppCore &core) {
             auto *host = core.extensionHost();
-            QObject::connect(host, &ExtensionHost::secretVaultChanged, host, [&core, host, protectedId, adopted] {
-                if (!host->secretVaultState().unlocked || adopted->load()) return;
-                core.database()->setSetting(ScrobbleSessions::legacyKey(protectedId), u"fixture-protected"_s);
-                core.adoptScrobbleCredential(protectedId, ExtensionSecretBackend::Passphrase, [&core, protectedId, adopted](auto result) {
-                    if (result != ScrobbleSessions::Result::Ok) return;
-                    core.database()->setSetting(ScrobbleSessions::legacyKey(protectedId), u"fixture-stale"_s);
-                    *adopted = true;
+            auto adoptStarted = std::make_shared<bool>(false);
+            auto conn = std::make_shared<QMetaObject::Connection>();
+            *conn = QObject::connect(host, &ExtensionHost::secretVaultChanged, host,
+                [&core, host, protectedId, adopted, adoptStarted, conn] {
+                    if (!host->secretVaultState().unlocked || *adoptStarted || adopted->load()) return;
+                    *adoptStarted = true;
+                    QObject::disconnect(*conn);
+                    core.database()->setSetting(ScrobbleSessions::legacyKey(protectedId), u"fixture-protected"_s);
+                    core.adoptScrobbleCredential(protectedId, ExtensionSecretBackend::Passphrase, [&core, protectedId, adopted](auto result) {
+                        if (result != ScrobbleSessions::Result::Ok) return;
+                        core.database()->setSetting(ScrobbleSessions::legacyKey(protectedId), u"fixture-stale"_s);
+                        *adopted = true;
+                    });
                 });
-            }, Qt::SingleShotConnection);
             host->openSecretVault(true, ExtensionSecrets::passphrase(u"fixture vault passphrase"_s));
         });
         QTRY_VERIFY(adopted->load());
