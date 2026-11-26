@@ -1532,6 +1532,84 @@ void RadioTest::unresolvedPinnedCandidateLeavesConstraintsUntouched()
         QVERIFY(!session.reasonFor(sameSongAndArtist.path).isEmpty());
         QVERIFY(!session.reasonFor(secondFromSameAlbum.path).isEmpty());
     }
+
+    // 3. Large all-unresolvable pools bound runtime resolver work without
+    // quadratic rescoring, while keeping constraints untouched.
+    {
+        QVector<TrackScorer::Candidate> largePool;
+        largePool.reserve(4000);
+        for (int i = 0; i < 4000; ++i) {
+            largePool.push_back(makeCandidate(
+                QStringLiteral("/bulk-%1.flac").arg(i),
+                QStringLiteral("artist-%1").arg(i),
+                {QStringLiteral("rock")}, 2000, 50 + (i % 50), true,
+                QStringLiteral("album-%1").arg(i),
+                QStringLiteral("song-%1").arg(i)));
+        }
+
+        // Single-anchor permanent mode.
+        {
+            QRandomGenerator rng(17u);
+            RadioSession session(largePool, {}, {}, seed, 0, 1'000'000'000, &rng);
+            const quint64 before = session.mutationGeneration();
+            int resolveCalls = 0;
+            const QVector<Track> empty = session.nextTracks(1, {}, [&resolveCalls](const QString &) {
+                ++resolveCalls;
+                return Track{};
+            });
+            QVERIFY(empty.isEmpty());
+            QVERIFY2(resolveCalls > 0 && resolveCalls <= 64,
+                     qPrintable(QStringLiteral("expected bounded resolver calls, got %1").arg(resolveCalls)));
+            QCOMPARE(session.mutationGeneration(), before);
+        }
+
+        // Moving-context mode.
+        {
+            QRandomGenerator rng(19u);
+            RadioSession session(largePool, {}, {}, QVector<TrackScorer::Candidate>{seed},
+                                 RadioSession::ContextMode::MovingContext, 0, 1'000'000'000, &rng);
+            int resolveCalls = 0;
+            const QVector<Track> empty = session.nextTracks(1, {}, [&resolveCalls](const QString &) {
+                ++resolveCalls;
+                return Track{};
+            });
+            QVERIFY(empty.isEmpty());
+            QVERIFY2(resolveCalls > 0 && resolveCalls <= 64,
+                     qPrintable(QStringLiteral("expected bounded moving-context resolver calls, got %1").arg(resolveCalls)));
+        }
+    }
+
+    // 4. When the top candidates fail to resolve, ranking reuse falls through
+    // to the next playable candidate without leaving failed candidates consumed.
+    {
+        QVector<TrackScorer::Candidate> pool;
+        QSet<QString> missingPaths;
+        pool.reserve(500);
+        for (int i = 0; i < 500; ++i) {
+            const QString path = QStringLiteral("/ranked-%1.flac").arg(i, 4, 10, QLatin1Char('0'));
+            const int rating = i < 10 ? 100 : (90 - (i % 40));
+            if (i < 10) {
+                missingPaths.insert(path);
+            }
+            pool.push_back(makeCandidate(
+                path, QStringLiteral("artist-%1").arg(i), {QStringLiteral("rock")}, 2000, rating, true,
+                QStringLiteral("album-%1").arg(i), QStringLiteral("song-%1").arg(i)));
+        }
+        QRandomGenerator rng(23u);
+        RadioSession session(pool, {}, {}, seed, 0, 1'000'000'000, &rng);
+        int resolveCalls = 0;
+        const QVector<Track> picks = session.nextTracks(1, {}, [&](const QString &path) {
+            ++resolveCalls;
+            return missingPaths.contains(path) ? Track{} : resolvePathToTrack(path);
+        });
+        QCOMPARE(picks.size(), 1);
+        QVERIFY(!missingPaths.contains(picks.first().path));
+        QVERIFY2(resolveCalls <= 15,
+                 qPrintable(QStringLiteral("expected reuse without excessive retries, got %1").arg(resolveCalls)));
+        for (const QString &missing : std::as_const(missingPaths)) {
+            QVERIFY(session.reasonFor(missing).isEmpty());
+        }
+    }
 }
 
 void RadioTest::artistThrottleNeverPicksSameArtistConsecutively()

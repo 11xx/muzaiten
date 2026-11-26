@@ -139,11 +139,15 @@ void PlayerCore::setQualityPolicy(QualityPolicy policy)
     m_qualityPolicy = std::move(policy);
     if (m_pendingInjectedServiceStart) {
         PendingInjectedServiceStart pending = *m_pendingInjectedServiceStart;
+        const bool stillCurrent = isPendingInjectedServiceCurrent(pending.startGeneration,
+                                                                  pending.occurrence.queueOccurrenceId);
         cancelPendingInjectedServiceStart();
-        pending.startGeneration = m_startGeneration;
-        m_pendingInjectedServiceStart = pending;
-        resolvePendingInjectedServiceStart(std::move(pending));
-        return;
+        if (stillCurrent) {
+            pending.startGeneration = m_startGeneration;
+            m_pendingInjectedServiceStart = pending;
+            resolvePendingInjectedServiceStart(std::move(pending));
+            return;
+        }
     }
     if (const auto pending = m_pendingServiceStart) {
         cancelMediaResolution();
@@ -756,17 +760,24 @@ void PlayerCore::admitResolvedTrack(const Track &track, PlayableSource source, b
     auto *resolver = m_mediaResolver;
     resolver->admitPlayback(event, [guard, resolver, event, generation, track, source = std::move(source),
                                     notifyScrobbler, startPaused, stagedStart](bool ok, QString problem) {
-        if (!guard || guard->m_mediaResolver != resolver) return;
-        const bool current = generation == guard->m_startGeneration
+        if (!guard) return;
+        const bool sameResolver = guard->m_mediaResolver == resolver;
+        const bool current = sameResolver
+            && generation == guard->m_startGeneration
             && guard->currentOccurrenceId() == track.queueOccurrenceId;
         if (!current || !ok || !problem.isEmpty() || !guard->sourceUsable(source)
             || !sourceMatchesOccurrence(source, guard->m_queue.at(guard->m_queueIndex))
             || !resolver->sourceIsCurrent(source)) {
-            if (source.lease.valid()) resolver->releaseLease(source.lease);
-            if (!current) return;
+            if (sameResolver && source.lease.valid()) resolver->releaseLease(source.lease);
+            if (!current) {
+                if (ok) guard->m_sessionTracker->settleAdmittedStart(event, PlaybackSessionEvent::EndReason::Replaced);
+                else guard->m_sessionTracker->discardDurableStart(event.sessionId);
+                return;
+            }
             guard->m_pendingServiceStart.reset();
-            if (!ok) guard->m_sessionTracker->discardDurableStart();
-            else guard->m_sessionTracker->end(PlaybackSessionEvent::EndReason::Error, QStringLiteral("lease_unavailable"));
+            if (!ok) guard->m_sessionTracker->discardDurableStart(event.sessionId);
+            else guard->m_sessionTracker->settleAdmittedStart(event, PlaybackSessionEvent::EndReason::Error,
+                                                              QStringLiteral("lease_unavailable"));
             emit guard->trackStartSkipped(track, !problem.isEmpty() ? problem
                 : !ok ? QStringLiteral("Extension report storage is unavailable")
                       : QStringLiteral("Extension stream source is unavailable"));
@@ -1242,6 +1253,7 @@ void PlayerCore::appendAndPlay(const Track &track)
         return;
     }
 
+    cancelPendingInjectedServiceStart();
     emit aboutToAddTracks(QVector<Track>{track});
     m_queue.push_back(queueOccurrence(track, m_queue));
     ++m_queueRevision;
@@ -1254,6 +1266,7 @@ void PlayerCore::playTracksNext(const QVector<Track> &tracks)
     if (tracks.isEmpty()) {
         return;
     }
+    cancelPendingInjectedServiceStart();
     m_backend->stabilizeGaplessHandoff();
     emit aboutToAddTracks(tracks);
 
@@ -1300,6 +1313,7 @@ void PlayerCore::playTracksNext(const QVector<Track> &tracks)
 
 void PlayerCore::appendTracks(const QVector<Track> &tracks)
 {
+    cancelPendingInjectedServiceStart();
     m_backend->stabilizeGaplessHandoff();
     emit aboutToAddTracks(tracks);
     for (const Track &track : tracks) {
@@ -1315,6 +1329,7 @@ void PlayerCore::appendTracks(const QVector<Track> &tracks)
 
 void PlayerCore::restoreEnqueuedTracks(const QVector<std::pair<qsizetype, Track>> &placements)
 {
+    cancelPendingInjectedServiceStart();
     m_backend->stabilizeGaplessHandoff();
     for (const auto &[place, track] : placements) {
         const auto index = std::clamp(place, qsizetype{0}, m_queue.size());
@@ -1343,6 +1358,7 @@ void PlayerCore::injectTracks(const QVector<Track> &tracks)
     if (!appended) {
         return;
     }
+    cancelPendingInjectedServiceStart();
     collapsePlayNextIfStale();
     ++m_queueRevision;
     prepareNext();
@@ -1415,6 +1431,7 @@ void PlayerCore::moveRows(const QVector<int> &rows, int destinationRow)
     // Manually reordering the upcoming tracks collapses the play-next priority
     // block (its ordinals no longer reflect a single "play next" batch).
     m_playNextInsertIndex = std::clamp(m_queueIndex + 1, 0, static_cast<int>(m_queue.size()));
+    cancelPendingInjectedServiceStart();
     resetShuffleState();
     ++m_queueRevision;
     prepareNext();
@@ -1491,6 +1508,7 @@ void PlayerCore::removeRows(const QVector<int> &rows)
     // range; if it lands at/below m_queueIndex+1 the region empties on its own.
     m_playNextInsertIndex = std::clamp(oldPlayNextInsertIndex - removedBeforePlayNextEnd,
                                        m_queueIndex + 1, static_cast<int>(m_queue.size()));
+    cancelPendingInjectedServiceStart();
     resetShuffleState();
     ++m_queueRevision;
     prepareNext();
@@ -1546,6 +1564,7 @@ void PlayerCore::clearKeepingCurrent()
     m_queue.push_back(current);
     m_queueIndex = 0;
     m_playNextInsertIndex = 1;
+    cancelPendingInjectedServiceStart();
     resetShuffleState();
     ++m_queueRevision;
     prepareNext();
@@ -2256,6 +2275,15 @@ bool PlayerCore::isPendingInjectedServiceCurrent(quint64 generation, const QStri
     return true;
 }
 
+void PlayerCore::clearMatchingPendingInjectedServiceStart(quint64 generation, const QString &occurrenceId)
+{
+    if (m_pendingInjectedServiceStart
+        && m_pendingInjectedServiceStart->startGeneration == generation
+        && m_pendingInjectedServiceStart->occurrence.queueOccurrenceId == occurrenceId) {
+        m_pendingInjectedServiceStart.reset();
+    }
+}
+
 void PlayerCore::cancelPendingInjectedServiceStart()
 {
     if (!m_pendingInjectedServiceStart) {
@@ -2329,6 +2357,9 @@ void PlayerCore::resolvePendingInjectedServiceStart(
             const std::shared_ptr<InjectedAdmission> liveOutcome = *inResolveCall ? syncOutcome : nullptr;
             if (!guard || guard->m_mediaResolver != resolver
                 || !guard->isPendingInjectedServiceCurrent(generation, occurrence.queueOccurrenceId)) {
+                if (guard) {
+                    guard->clearMatchingPendingInjectedServiceStart(generation, occurrence.queueOccurrenceId);
+                }
                 if (result.ok() && result.value->lease.valid() && guard && guard->m_mediaResolver == resolver) {
                     resolver->releaseLease(result.value->lease);
                 }
@@ -2415,13 +2446,21 @@ void PlayerCore::admitPendingInjectedServiceStart(
     resolver->admitPlayback(event, [guard, resolver, inAdmitCall, syncOutcome, event, generation, occurrence,
                                     source = std::move(source)](bool ok, QString problem) {
         const std::shared_ptr<InjectedAdmission> liveOutcome = *inAdmitCall ? syncOutcome : nullptr;
-        if (!guard || guard->m_mediaResolver != resolver) {
+        if (!guard) {
             return;
         }
-        const bool current = guard->isPendingInjectedServiceCurrent(generation, occurrence.queueOccurrenceId);
+        const bool sameResolver = guard->m_mediaResolver == resolver;
+        const bool current = sameResolver
+            && guard->isPendingInjectedServiceCurrent(generation, occurrence.queueOccurrenceId);
         if (!current) {
-            if (source.lease.valid()) {
+            if (sameResolver && source.lease.valid()) {
                 resolver->releaseLease(source.lease);
+            }
+            guard->clearMatchingPendingInjectedServiceStart(generation, occurrence.queueOccurrenceId);
+            if (ok) {
+                guard->m_sessionTracker->settleAdmittedStart(event, PlaybackSessionEvent::EndReason::Replaced);
+            } else {
+                guard->m_sessionTracker->discardDurableStart(event.sessionId);
             }
             return;
         }
@@ -2432,9 +2471,13 @@ void PlayerCore::admitPendingInjectedServiceStart(
             if (source.lease.valid()) {
                 resolver->releaseLease(source.lease);
             }
-            guard->m_pendingInjectedServiceStart.reset();
-            if (!ok) guard->m_sessionTracker->discardDurableStart();
-            else guard->m_sessionTracker->end(PlaybackSessionEvent::EndReason::Error, QStringLiteral("lease_unavailable"));
+            guard->clearMatchingPendingInjectedServiceStart(generation, occurrence.queueOccurrenceId);
+            if (!ok) {
+                guard->m_sessionTracker->discardDurableStart(event.sessionId);
+            } else {
+                guard->m_sessionTracker->settleAdmittedStart(event, PlaybackSessionEvent::EndReason::Error,
+                                                             QStringLiteral("lease_unavailable"));
+            }
             emit guard->trackStartSkipped(occurrence, !problem.isEmpty() ? problem
                 : !ok ? QStringLiteral("Extension report storage is unavailable")
                       : QStringLiteral("Extension stream source is unavailable"));
@@ -2459,7 +2502,7 @@ PlayerCore::InjectedAdmission PlayerCore::commitInjectedServiceTrack(
                 m_mediaResolver->releaseLease(source.lease);
             }
             if (durableStart) {
-                m_sessionTracker->discardDurableStart();
+                m_sessionTracker->settleAdmittedStart(*durableStart, PlaybackSessionEvent::EndReason::Replaced);
             }
             return InjectedAdmission::Declined;
         }
@@ -2468,7 +2511,7 @@ PlayerCore::InjectedAdmission PlayerCore::commitInjectedServiceTrack(
                 m_mediaResolver->releaseLease(source.lease);
             }
             if (durableStart) {
-                m_sessionTracker->discardDurableStart();
+                m_sessionTracker->settleAdmittedStart(*durableStart, PlaybackSessionEvent::EndReason::Skipped);
             }
             m_transientExcludePaths.unite(pending.excludePaths);
             if (!m_skipInProgress) {
@@ -2507,7 +2550,7 @@ PlayerCore::InjectedAdmission PlayerCore::commitInjectedServiceTrack(
             m_mediaResolver->releaseLease(source.lease);
         }
         if (durableStart) {
-            m_sessionTracker->discardDurableStart();
+            m_sessionTracker->settleAdmittedStart(*durableStart, PlaybackSessionEvent::EndReason::Replaced);
         }
         return InjectedAdmission::Declined;
     }

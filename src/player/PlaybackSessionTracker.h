@@ -25,7 +25,9 @@ public:
     void beginOutputSwitch(qint64 positionMs);
     PlaybackSessionEvent prepareDurableStart();
     void publishDurableStart(const PlaybackSessionEvent &event);
-    void discardDurableStart();
+    void discardDurableStart(const QString &sessionId = {});
+    void settleAdmittedStart(const PlaybackSessionEvent &started, PlaybackSessionEvent::EndReason reason,
+                             const QString &error = {});
     void updateSource(const PlayableSource &source);
     void finishOutputSwitch(qint64 positionMs);
     bool inOutputSwitch() const { return m_outputSwitch; }

@@ -189,12 +189,16 @@ public:
     // Optional callbacks for such a start, run on the runtime thread.
     // stillAccepted, when set, is polled before retrying and before mutating
     // the queue; returning false cancels the start without touching the queue.
-    // beforeQueueReplaced runs once the start succeeded, right before the queue
+    // commitAcceptance, when set, runs at the final commit boundary right
+    // before backlog capture is persisted and the queue is replaced; once it
+    // returns true, the start is committed and finished(Started) must agree.
+    // beforeQueueReplaced runs once the start committed, right before the queue
     // is replaced; finished runs exactly once with the outcome.
     struct RadioStartHooks {
         std::function<void()> beforeQueueReplaced;
         std::function<void(RadioStartOutcome)> finished;
         std::function<bool()> stillAccepted;
+        std::function<bool()> commitAcceptance;
     };
     // The starts below return whether the request was accepted; the queue
     // changes, and hooks.finished reports the outcome, once the preparation
@@ -656,9 +660,12 @@ private:
     // Generator for sessions built by radio starts; null means the global one.
     QRandomGenerator *m_radioRng = nullptr;
     // Test seams: workerHook runs on the worker thread during preparation;
-    // finishedHook runs on the runtime thread before completion is handled.
+    // finishedHook runs on the runtime thread before completion is handled;
+    // beforeCommitHook runs on the runtime thread after live usability checks
+    // and right before the installation commit boundary.
     std::function<void()> m_radioPreparationWorkerHook;
     std::function<void()> m_radioPreparationFinishedHook;
+    std::function<void()> m_radioPreparationBeforeCommitHook;
     QSet<QThread *> m_radioWorkers;
     quint64           m_radioSessionRevision = 0;
     quint64           m_radioQueueRevision = 0;

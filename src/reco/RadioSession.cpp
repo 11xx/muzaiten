@@ -22,6 +22,9 @@ constexpr int kTopK = 5;
 // Hard sequencing throttles (enforced before scoring, not as score terms).
 constexpr int kThrottleArtists = 3;   // no artist within the last 3 picks/plays
 constexpr int kAlbumCap = 2;          // at most 2 tracks per album per session
+// Caps failed resolver lookups per nextTracks() call so an unresolvable pool
+// cannot stall the runtime thread with unbounded work.
+constexpr int kMaxFailedResolutionsPerCall = 64;
 // Mirrors ListenTracker::maxRequiredListenMs / the CASE in
 // ListenHistoryStore::trackAffinities: the scrobble threshold is half a
 // track's duration, capped at 4 minutes for very long tracks.
@@ -882,139 +885,67 @@ QVector<Track> RadioSession::nextTracks(int count, const QSet<QString> &excludeP
         return result;
     }
 
+    using ScoredEntry = std::pair<TrackScorer::Scored, const TrackScorer::Candidate *>;
+    const auto worseCandidate = [](const ScoredEntry &left, const ScoredEntry &right) {
+        return left.first.score != right.first.score ? left.first.score < right.first.score
+                                                     : left.second->path > right.second->path;
+    };
+    const auto chooseFromWindow = [](const QList<ScoredEntry> &window, double unitRoll) {
+        double minScore = window.front().first.score;
+        for (const ScoredEntry &entry : window) {
+            minScore = std::min(minScore, entry.first.score);
+        }
+        double total = 0.0;
+        for (const ScoredEntry &entry : window) {
+            total += (entry.first.score - minScore) + 0.001;
+        }
+        double roll = unitRoll * total;
+        int chosenIndex = static_cast<int>(window.size()) - 1;
+        for (int i = 0; i < window.size(); ++i) {
+            roll -= (window.at(i).first.score - minScore) + 0.001;
+            if (roll <= 0.0) {
+                chosenIndex = i;
+                break;
+            }
+        }
+        return chosenIndex;
+    };
+
+    QSet<QString> excludedSongKeys;
+    for (const QString &path : excludePaths) {
+        const auto it = m_byPath.constFind(path);
+        if (it != m_byPath.constEnd() && !it->songKey.isEmpty()) {
+            excludedSongKeys.insert(it->songKey);
+        }
+    }
+
+    QSet<QString> failedPaths;
+    int failedResolutions = 0;
+
     if (m_contextMode == ContextMode::PermanentAnchor && m_anchors.size() <= 1) {
         // A batch-local recent-artist list so a multi-pick call throttles within
         // itself the same way successive single picks (fed back via notePlayed) do.
         QStringList batchArtists = m_recentArtists;
-        QSet<QString> failedPaths;
 
-        for (int picked = 0; picked < count; ++picked) {
-            bool producedPick = false;
-
-            while (true) {
-                TrackScorer::SeedContext context;
-                context.genresFolded = rollingGenres();
-                context.genreIdf = m_genreIdf;
-                context.recentArtistsFolded = QSet<QString>(batchArtists.cbegin(), batchArtists.cend());
-                context.year = m_seed.year;
-                context.contextTempoBpm = rollingTempoBpm();
-                context.contextEnergy = rollingEnergy();
-                context.audioCentroid = rollingAudioCentroid();
-                context.embeddingsByGroup = &m_embeddingsByGroup;
-                context.nowSecs = m_nowSecs;
-                context.exploration0To100 = m_exploration;
-                context.sessionTrackNumber = m_generatedPickCount + 1;
-                context.sessionDecay = m_sessionDecay;
-                context.tasteProfile = m_tasteProfileName.isEmpty() ? nullptr : &m_tasteProfile;
-                context.tasteProfileName = m_tasteProfileName;
-
-                const QSet<QString> throttled = context.recentArtistsFolded;
-                QSet<QString> excludedSongKeys;
-                for (const QString &path : excludePaths) {
-                    const auto it = m_byPath.constFind(path);
-                    if (it != m_byPath.constEnd() && !it->songKey.isEmpty()) {
-                        excludedSongKeys.insert(it->songKey);
-                    }
-                }
-
-                QList<std::pair<TrackScorer::Scored, const TrackScorer::Candidate *>> scored;
-                scored.reserve(m_pool.size());
-                for (const TrackScorer::Candidate &candidate : std::as_const(m_pool)) {
-                    if (candidate.path.isEmpty() || m_usedPaths.contains(candidate.path)
-                        || excludePaths.contains(candidate.path) || anchorExcluded(candidate)
-                        || failedPaths.contains(candidate.path)) {
-                        continue;
-                    }
-                    if (!candidate.songKey.isEmpty()
-                        && (m_usedSongKeys.contains(candidate.songKey) || excludedSongKeys.contains(candidate.songKey))) {
-                        continue;
-                    }
-                    if (!candidate.artistFolded.isEmpty() && throttled.contains(candidate.artistFolded)) {
-                        continue;
-                    }
-                    if (m_albumCounts.value(candidate.albumKey) >= kAlbumCap) {
-                        continue;
-                    }
-                    scored.push_back({TrackScorer::score(candidate, m_affinities.value(candidate.path), context, m_weights),
-                                      &candidate});
-                }
-                if (scored.isEmpty()) {
-                    break;
-                }
-
-                const int topN = std::min<int>(kTopK, static_cast<int>(scored.size()));
-                std::partial_sort(scored.begin(), scored.begin() + topN, scored.end(), [](const auto &left, const auto &right) {
-                    return left.first.score != right.first.score ? left.first.score > right.first.score
-                        : left.second->path < right.second->path;
-                });
-
-                // Weighted-random draw among the top N. Scores can be negative, so shift
-                // by the batch minimum plus a floor to keep every weight positive while
-                // preserving the ordering's relative pull.
-                double minScore = scored.front().first.score;
-                for (int i = 0; i < topN; ++i) {
-                    minScore = std::min(minScore, scored.at(i).first.score);
-                }
-                double total = 0.0;
-                for (int i = 0; i < topN; ++i) {
-                    total += (scored.at(i).first.score - minScore) + 0.001;
-                }
-                double roll = m_rng->generateDouble() * total;
-                int chosenIndex = topN - 1;
-                for (int i = 0; i < topN; ++i) {
-                    roll -= (scored.at(i).first.score - minScore) + 0.001;
-                    if (roll <= 0.0) {
-                        chosenIndex = i;
-                        break;
-                    }
-                }
-
-                const TrackScorer::Candidate &chosen = *scored.at(chosenIndex).second;
-                const Track resolved = resolveTrack(chosen.path);
-                if (resolved.path.isEmpty()) {
-                    failedPaths.insert(chosen.path);
-                    continue;
-                }
-
-                recordPick(chosen, scored.at(chosenIndex).first, resolved.path);
-                pushRecentArtist(batchArtists, chosen.artistFolded, kThrottleArtists);
-                result.push_back(resolved);
-                producedPick = true;
-                break;
-            }
-
-            if (!producedPick) {
-                break;
-            }
-        }
-        return result;
-    }
-
-    QStringList batchArtists = m_contextMode == ContextMode::MovingContext ? pendingArtists() : m_recentArtists;
-    for (int picked = 0; picked < count; ++picked) {
-        const TrackScorer::Candidate *assignedAnchor = nextAnchor();
-        QSet<QString> failedPaths;
-        QSet<QString> failedSongKeys;
-        bool producedPick = false;
-
-        while (true) {
-            const QSet<QString> throttled(batchArtists.cbegin(), batchArtists.cend());
-            QSet<QString> excludedSongKeys;
-            for (const QString &path : excludePaths) {
-                const auto it = m_byPath.constFind(path);
-                if (it != m_byPath.constEnd() && !it->songKey.isEmpty()) {
-                    excludedSongKeys.insert(it->songKey);
-                }
-            }
-
-            TrackScorer::SeedContext context = m_contextMode == ContextMode::MovingContext
-                ? movingContext(assignedAnchor)
-                : permanentMultiContext(assignedAnchor, batchArtists);
-            context.recentArtistsFolded = throttled;
+        for (int picked = 0; picked < count && failedResolutions < kMaxFailedResolutionsPerCall; ++picked) {
+            TrackScorer::SeedContext context;
+            context.genresFolded = rollingGenres();
+            context.genreIdf = m_genreIdf;
+            context.recentArtistsFolded = QSet<QString>(batchArtists.cbegin(), batchArtists.cend());
+            context.year = m_seed.year;
+            context.contextTempoBpm = rollingTempoBpm();
+            context.contextEnergy = rollingEnergy();
+            context.audioCentroid = rollingAudioCentroid();
+            context.embeddingsByGroup = &m_embeddingsByGroup;
+            context.nowSecs = m_nowSecs;
+            context.exploration0To100 = m_exploration;
+            context.sessionTrackNumber = m_generatedPickCount + 1;
+            context.sessionDecay = m_sessionDecay;
             context.tasteProfile = m_tasteProfileName.isEmpty() ? nullptr : &m_tasteProfile;
             context.tasteProfileName = m_tasteProfileName;
 
-            QList<std::pair<TrackScorer::Scored, const TrackScorer::Candidate *>> scored;
+            const QSet<QString> throttled = context.recentArtistsFolded;
+            QList<ScoredEntry> scored;
             scored.reserve(m_pool.size());
             for (const TrackScorer::Candidate &candidate : std::as_const(m_pool)) {
                 if (candidate.path.isEmpty() || m_usedPaths.contains(candidate.path)
@@ -1023,9 +954,7 @@ QVector<Track> RadioSession::nextTracks(int count, const QSet<QString> &excludeP
                     continue;
                 }
                 if (!candidate.songKey.isEmpty()
-                    && (m_usedSongKeys.contains(candidate.songKey)
-                        || excludedSongKeys.contains(candidate.songKey)
-                        || failedSongKeys.contains(candidate.songKey))) {
+                    && (m_usedSongKeys.contains(candidate.songKey) || excludedSongKeys.contains(candidate.songKey))) {
                     continue;
                 }
                 if (!candidate.artistFolded.isEmpty() && throttled.contains(candidate.artistFolded)) {
@@ -1041,40 +970,126 @@ QVector<Track> RadioSession::nextTracks(int count, const QSet<QString> &excludeP
                 break;
             }
 
-            const int topN = std::min<int>(kTopK, static_cast<int>(scored.size()));
-            std::partial_sort(scored.begin(), scored.begin() + topN, scored.end(), [](const auto &left, const auto &right) {
-                return left.first.score != right.first.score ? left.first.score > right.first.score
-                    : left.second->path < right.second->path;
-            });
-            double minScore = scored.front().first.score;
-            for (int i = 0; i < topN; ++i) {
-                minScore = std::min(minScore, scored.at(i).first.score);
-            }
-            double total = 0.0;
-            for (int i = 0; i < topN; ++i) {
-                total += (scored.at(i).first.score - minScore) + 0.001;
-            }
-            double roll = drawRandomDouble() * total;
-            int chosenIndex = topN - 1;
-            for (int i = 0; i < topN; ++i) {
-                roll -= (scored.at(i).first.score - minScore) + 0.001;
-                if (roll <= 0.0) {
-                    chosenIndex = i;
-                    break;
+            std::make_heap(scored.begin(), scored.end(), worseCandidate);
+            QList<ScoredEntry> topWindow;
+            topWindow.reserve(kTopK);
+            const auto refillWindow = [&]() {
+                while (topWindow.size() < kTopK && !scored.isEmpty()) {
+                    std::pop_heap(scored.begin(), scored.end(), worseCandidate);
+                    topWindow.push_back(scored.takeLast());
                 }
+            };
+            refillWindow();
+
+            bool producedPick = false;
+            while (!topWindow.isEmpty() && failedResolutions < kMaxFailedResolutionsPerCall) {
+                // Weighted-random draw among the top N. Scores can be negative, so shift
+                // by the batch minimum plus a floor to keep every weight positive while
+                // preserving the ordering's relative pull.
+                const int chosenIndex = chooseFromWindow(topWindow, m_rng->generateDouble());
+                const ScoredEntry chosenEntry = topWindow.takeAt(chosenIndex);
+                const TrackScorer::Candidate &chosen = *chosenEntry.second;
+                const Track resolved = resolveTrack(chosen.path);
+                if (resolved.path.isEmpty()) {
+                    failedPaths.insert(chosen.path);
+                    ++failedResolutions;
+                    if (failedResolutions < kMaxFailedResolutionsPerCall) {
+                        refillWindow();
+                    }
+                    continue;
+                }
+
+                recordPick(chosen, chosenEntry.first, resolved.path);
+                pushRecentArtist(batchArtists, chosen.artistFolded, kThrottleArtists);
+                result.push_back(resolved);
+                producedPick = true;
+                break;
             }
 
-            const TrackScorer::Candidate &chosen = *scored.at(chosenIndex).second;
+            if (!producedPick) {
+                break;
+            }
+        }
+        return result;
+    }
+
+    QStringList batchArtists = m_contextMode == ContextMode::MovingContext ? pendingArtists() : m_recentArtists;
+    QSet<QString> failedSongKeys;
+    for (int picked = 0; picked < count && failedResolutions < kMaxFailedResolutionsPerCall; ++picked) {
+        const TrackScorer::Candidate *assignedAnchor = nextAnchor();
+        const QSet<QString> throttled(batchArtists.cbegin(), batchArtists.cend());
+        TrackScorer::SeedContext context = m_contextMode == ContextMode::MovingContext
+            ? movingContext(assignedAnchor)
+            : permanentMultiContext(assignedAnchor, batchArtists);
+        context.recentArtistsFolded = throttled;
+        context.tasteProfile = m_tasteProfileName.isEmpty() ? nullptr : &m_tasteProfile;
+        context.tasteProfileName = m_tasteProfileName;
+
+        QList<ScoredEntry> scored;
+        scored.reserve(m_pool.size());
+        for (const TrackScorer::Candidate &candidate : std::as_const(m_pool)) {
+            if (candidate.path.isEmpty() || m_usedPaths.contains(candidate.path)
+                || excludePaths.contains(candidate.path) || anchorExcluded(candidate)
+                || failedPaths.contains(candidate.path)) {
+                continue;
+            }
+            if (!candidate.songKey.isEmpty()
+                && (m_usedSongKeys.contains(candidate.songKey)
+                    || excludedSongKeys.contains(candidate.songKey)
+                    || failedSongKeys.contains(candidate.songKey))) {
+                continue;
+            }
+            if (!candidate.artistFolded.isEmpty() && throttled.contains(candidate.artistFolded)) {
+                continue;
+            }
+            if (m_albumCounts.value(candidate.albumKey) >= kAlbumCap) {
+                continue;
+            }
+            scored.push_back({TrackScorer::score(candidate, m_affinities.value(candidate.path), context, m_weights),
+                              &candidate});
+        }
+        if (scored.isEmpty()) {
+            break;
+        }
+
+        std::make_heap(scored.begin(), scored.end(), worseCandidate);
+        QList<ScoredEntry> topWindow;
+        topWindow.reserve(kTopK);
+        const auto refillWindow = [&]() {
+            while (topWindow.size() < kTopK && !scored.isEmpty()) {
+                std::pop_heap(scored.begin(), scored.end(), worseCandidate);
+                ScoredEntry next = scored.takeLast();
+                if (!next.second->songKey.isEmpty() && failedSongKeys.contains(next.second->songKey)) {
+                    continue;
+                }
+                topWindow.push_back(next);
+            }
+        };
+        refillWindow();
+
+        bool producedPick = false;
+        while (!topWindow.isEmpty() && failedResolutions < kMaxFailedResolutionsPerCall) {
+            const int chosenIndex = chooseFromWindow(topWindow, drawRandomDouble());
+            const ScoredEntry chosenEntry = topWindow.takeAt(chosenIndex);
+            const TrackScorer::Candidate &chosen = *chosenEntry.second;
             const Track resolved = resolveTrack(chosen.path);
             if (resolved.path.isEmpty()) {
                 failedPaths.insert(chosen.path);
+                ++failedResolutions;
                 if (!chosen.songKey.isEmpty()) {
                     failedSongKeys.insert(chosen.songKey);
+                    topWindow.erase(std::remove_if(topWindow.begin(), topWindow.end(), [&](const ScoredEntry &entry) {
+                                        return entry.second->songKey == chosen.songKey;
+                                    }),
+                                    topWindow.end());
+                }
+                if (failedResolutions < kMaxFailedResolutionsPerCall) {
+                    refillWindow();
                 }
                 continue;
             }
 
-            recordPick(chosen, scored.at(chosenIndex).first, resolved.path);
+            recordPick(chosen, chosenEntry.first, resolved.path);
             pushRecentArtist(batchArtists, chosen.artistFolded, kThrottleArtists);
             result.push_back(resolved);
             consumeAnchor();

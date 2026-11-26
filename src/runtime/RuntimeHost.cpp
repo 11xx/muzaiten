@@ -137,13 +137,13 @@ CommandReply executeCommand(AppCore &core, SnapshotPublisher &publisher,
         if (!core.startArtistRadio(command.text, {.beforeQueueReplaced = {}, .finished = [owner = QPointer<AppCore>(&core)](AppCore::RadioStartOutcome outcome) {
                 if (owner && outcome == AppCore::RadioStartOutcome::Unavailable)
                     emit owner->notice(QStringLiteral("Start Artist Radio: artist or candidate pool is unavailable"), 5000);
-            }, .stillAccepted = {}})) result.status = Async::Status::Failed;
+            }, .stillAccepted = {}, .commitAcceptance = {}})) result.status = Async::Status::Failed;
         break;
     case Kind::StartTasteRadio: {
         const auto started = core.startTasteRadio(command.text, {.beforeQueueReplaced = {}, .finished = [owner = QPointer<AppCore>(&core)](AppCore::RadioStartOutcome outcome) {
             if (owner && outcome == AppCore::RadioStartOutcome::Unavailable)
                 emit owner->notice(QStringLiteral("Taste radio: seed or candidate pool is unavailable"), 5000);
-        }, .stillAccepted = {}});
+        }, .stillAccepted = {}, .commitAcceptance = {}});
         if (started != AppCore::TasteRadioStart::Started) {
             result.status = Async::Status::Failed;
             result.error = {QStringLiteral("taste_radio_unavailable"), started == AppCore::TasteRadioStart::TooLarge
@@ -156,7 +156,7 @@ CommandReply executeCommand(AppCore &core, SnapshotPublisher &publisher,
         if (!core.startMix(command.text, {.beforeQueueReplaced = {}, .finished = [owner = QPointer<AppCore>(&core)](AppCore::RadioStartOutcome outcome) {
                 if (owner && outcome == AppCore::RadioStartOutcome::Unavailable)
                     emit owner->notice(QStringLiteral("Not enough listening data for this mix yet"), 5000);
-            }, .stillAccepted = {}})) result.status = Async::Status::Failed;
+            }, .stillAccepted = {}, .commitAcceptance = {}})) result.status = Async::Status::Failed;
         break;
     case Kind::StopRadio: core.stopRadio(); break;
     case Kind::RefreshRadioPicks:

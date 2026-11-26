@@ -312,6 +312,7 @@ private:
     InjectedAdmission applyInjectedAutoNext(AutoNext next, bool userInitiated, bool recordHistory,
                                             bool endSessionAsSkipped, bool enterSkipCascade);
     bool isPendingInjectedServiceCurrent(quint64 generation, const QString &occurrenceId) const;
+    void clearMatchingPendingInjectedServiceStart(quint64 generation, const QString &occurrenceId);
     void cancelPendingInjectedServiceStart();
     InjectedAdmission startInjectedExtensionTrack(const Track &track, bool radioPick, bool userInitiated,
                                                   bool recordHistory, bool endSessionAsSkipped);

@@ -871,6 +871,95 @@ private slots:
             QCOMPARE(reply.value(QStringLiteral("radio")).toString(), QStringLiteral("started"));
             core.stopRadio();
         }
+
+        // 7. Deadline crossed after the outer acceptance check and before the
+        // installation commit boundary: rejects queue replacement and replies
+        // with the timeout error.
+        {
+            core.m_radioPreparationWorkerHook = {};
+            const Track freshSentinel = sentinelQueue(core);
+            const auto clearCommitHook = qScopeGuard([&] { core.m_radioPreparationBeforeCommitHook = {}; });
+            core.m_radioPreparationBeforeCommitHook = []() {
+                QThread::msleep(220);
+            };
+            QLocalSocket socket;
+            socket.connectToServer(serverPath);
+            QVERIFY(QTest::qWaitFor([&] { return socket.state() == QLocalSocket::ConnectedState; }, 2000));
+            const QJsonObject req{
+                {QStringLiteral("command"), QStringLiteral("start-artist-radio")},
+                {QStringLiteral("args"), QJsonObject{
+                    {QStringLiteral("artist"), artistName(1)},
+                    {QStringLiteral("timeout_ms"), 120},
+                }},
+            };
+            socket.write(QJsonDocument(req).toJson(QJsonDocument::Compact) + '\n');
+            socket.flush();
+
+            QByteArray rawReply;
+            QVERIFY(QTest::qWaitFor([&] {
+                rawReply += socket.readAll();
+                return rawReply.contains('\n');
+            }, 5000));
+            const QJsonObject reply = QJsonDocument::fromJson(rawReply.left(rawReply.indexOf('\n'))).object();
+            QVERIFY(!reply.value(QStringLiteral("ok")).toBool());
+            QCOMPARE(reply.value(QStringLiteral("error")).toString(), QStringLiteral("radio start timed out"));
+            QVERIFY(RuntimeFixture::waitForThreads(core.m_radioWorkers.values()));
+            QTest::qWait(50);
+
+            QVERIFY(!core.radioLoading());
+            QVERIFY(!core.player()->radioActive());
+            QVERIFY(core.m_radioSession == nullptr);
+            QCOMPARE(core.player()->queue().size(), 1);
+            QCOMPARE(core.player()->queue().first().path, freshSentinel.path);
+        }
+
+        // 8. Deadline crossed inside a synchronous observer after the commit
+        // boundary (radioActiveChanged(true) before clearAll): once committed,
+        // the queue replacement and IPC reply stay consistent ("started",
+        // never "radio start timed out").
+        {
+            core.m_radioPreparationWorkerHook = {};
+            core.m_radioPreparationBeforeCommitHook = {};
+            const Track freshSentinel = sentinelQueue(core);
+            bool stalledOnActivate = false;
+            const QMetaObject::Connection stallConn = QObject::connect(
+                core.player(), &PlayerCore::radioActiveChanged, &core,
+                [&stalledOnActivate](bool active) {
+                    if (active && !stalledOnActivate) {
+                        stalledOnActivate = true;
+                        QThread::msleep(220);
+                    }
+                },
+                Qt::DirectConnection);
+            const auto cleanupConn = qScopeGuard([&] { QObject::disconnect(stallConn); });
+
+            QLocalSocket socket;
+            socket.connectToServer(serverPath);
+            QVERIFY(QTest::qWaitFor([&] { return socket.state() == QLocalSocket::ConnectedState; }, 2000));
+            const QJsonObject req{
+                {QStringLiteral("command"), QStringLiteral("start-artist-radio")},
+                {QStringLiteral("args"), QJsonObject{
+                    {QStringLiteral("artist"), artistName(2)},
+                    {QStringLiteral("timeout_ms"), 120},
+                }},
+            };
+            socket.write(QJsonDocument(req).toJson(QJsonDocument::Compact) + '\n');
+            socket.flush();
+
+            QByteArray rawReply;
+            QVERIFY(QTest::qWaitFor([&] {
+                rawReply += socket.readAll();
+                return rawReply.contains('\n');
+            }, 5000));
+            const QJsonObject reply = QJsonDocument::fromJson(rawReply.left(rawReply.indexOf('\n'))).object();
+            QVERIFY(stalledOnActivate);
+            QVERIFY(reply.value(QStringLiteral("ok")).toBool());
+            QCOMPARE(reply.value(QStringLiteral("radio")).toString(), QStringLiteral("started"));
+            QVERIFY(core.player()->radioActive());
+            QVERIFY(!core.player()->queue().isEmpty());
+            QVERIFY(core.player()->queue().first().path != freshSentinel.path);
+            core.stopRadio();
+        }
     }
 
 private:

@@ -160,10 +160,41 @@ std::optional<PlaybackReportScope> PlaybackSessionTracker::admittedReportScope(c
     return PlaybackReportScope{m_event.sessionId, *m_admittedConnection};
 }
 
-void PlaybackSessionTracker::discardDurableStart()
+void PlaybackSessionTracker::discardDurableStart(const QString &sessionId)
 {
+    if (!sessionId.isEmpty() && (!m_admitting || m_event.sessionId != sessionId)) {
+        return;
+    }
     m_started = false;
     end(PlaybackSessionEvent::EndReason::Error);
+}
+
+void PlaybackSessionTracker::settleAdmittedStart(const PlaybackSessionEvent &started,
+                                                 PlaybackSessionEvent::EndReason reason,
+                                                 const QString &error)
+{
+    if (m_admitting && m_event.sessionId == started.sessionId) {
+        m_event.endReason = reason;
+        m_event.error = error;
+        emitEvent(PlaybackSessionEvent::Kind::Ended);
+        m_started = false;
+        m_admittedConnection.reset();
+        m_admitting = false;
+        m_staged = false;
+        m_awaitingGaplessBaseline = false;
+        m_outputSwitch = false;
+        return;
+    }
+    PlaybackSessionEvent terminal = started;
+    terminal.kind = PlaybackSessionEvent::Kind::Ended;
+    terminal.endReason = reason;
+    terminal.error = error;
+    terminal.alreadyDurable = false;
+    terminal.positionMs = 0;
+    terminal.audibleMs = 0;
+    terminal.atMs = QDateTime::currentMSecsSinceEpoch();
+    terminal.eventSeq = started.eventSeq + 1;
+    emit eventReady(terminal);
 }
 
 void PlaybackSessionTracker::gapless(const Track &track, const QJsonObject &context, quint64 sessionGeneration)
@@ -325,7 +356,7 @@ void PlaybackSessionTracker::seek(qint64 fromMs, qint64 toMs)
 
 void PlaybackSessionTracker::end(PlaybackSessionEvent::EndReason reason, const QString &error)
 {
-    if (m_started) {
+    if (m_started && !m_admitting) {
         m_event.endReason = reason;
         m_event.error = error;
         emitEvent(PlaybackSessionEvent::Kind::Ended);

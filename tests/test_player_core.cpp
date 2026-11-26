@@ -3196,12 +3196,19 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
     }
 
     // (c2) Radio provider replaced while async durable admission is in-flight:
-    // late admission success releases lease and never plays as an ordinary queue row.
+    // late admission success releases lease, commits zero picks, and emits one
+    // matching Ended report for the durably-started session.
     {
         resolver.resolveRequests.clear();
         resolver.admitRequests.clear();
         resolver.releasedLeaseIds.clear();
         QStringList committed;
+        QVector<PlaybackSessionEvent> sessionEvents;
+        const QMetaObject::Connection eventConn = QObject::connect(
+            m_core.get(), &PlayerCore::playbackSessionEvent,
+            [&sessionEvents](const PlaybackSessionEvent &ev) { sessionEvents.push_back(ev); });
+        const auto disconnectEvents = qScopeGuard([&] { QObject::disconnect(eventConn); });
+
         const QVector<Track> candidates = {extTrack(QStringLiteral("replace-mid-admit"))};
         m_core->resetQueue(makeTracks({"/seed"}));
         m_core->setRadioProvider(
@@ -3223,14 +3230,186 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
         QCOMPARE(resolver.resolveRequests.size(), 1);
         resolver.completeResolveOk(0, QStringLiteral("lease-late-replace"));
         QCOMPARE(resolver.admitRequests.size(), 1);
+        const QString startedSessionId = resolver.admitRequests.first().event.sessionId;
+        QVERIFY(!startedSessionId.isEmpty());
         QCOMPARE(m_core->queue().size(), 1);
 
+        sessionEvents.clear();
         m_core->setRadioProvider({});
         resolver.completeAdmit(0, true);
         QCOMPARE(m_core->queue().size(), 1);
         QVERIFY(committed.isEmpty());
         QCOMPARE(resolver.releasedLeaseIds, QStringList{"lease-late-replace"});
         QVERIFY(m_backend->playedUrls.isEmpty());
+
+        QVector<PlaybackSessionEvent> matchingEnded;
+        for (const PlaybackSessionEvent &ev : std::as_const(sessionEvents)) {
+            if (ev.sessionId == startedSessionId && ev.kind == PlaybackSessionEvent::Kind::Ended) {
+                matchingEnded.push_back(ev);
+            }
+        }
+        QCOMPARE(matchingEnded.size(), 1);
+        QCOMPARE(matchingEnded.first().endReason, PlaybackSessionEvent::EndReason::Replaced);
+        QCOMPARE(matchingEnded.first().eventSeq, 2u);
+    }
+
+    // (c3) Manual queue row appended while async durable admission is in-flight:
+    // clears pending admission/tracker immediately and settles late admission
+    // success with one matching Ended report without touching the manual row.
+    {
+        resolver.resolveRequests.clear();
+        resolver.admitRequests.clear();
+        resolver.releasedLeaseIds.clear();
+        QStringList committed;
+        QVector<PlaybackSessionEvent> sessionEvents;
+        const QMetaObject::Connection eventConn = QObject::connect(
+            m_core.get(), &PlayerCore::playbackSessionEvent,
+            [&sessionEvents](const PlaybackSessionEvent &ev) { sessionEvents.push_back(ev); });
+        const auto disconnectEvents = qScopeGuard([&] { QObject::disconnect(eventConn); });
+
+        const QVector<Track> candidates = {extTrack(QStringLiteral("queue-edit-mid-admit"))};
+        m_core->resetQueue(makeTracks({"/seed"}));
+        m_core->setRadioProvider(
+            [&candidates](int, const QSet<QString> &exclude) {
+                for (const Track &c : candidates) {
+                    if (!exclude.contains(c.path)) return QVector<Track>{c};
+                }
+                return QVector<Track>{};
+            },
+            [&committed](const Track &pick) {
+                committed.push_back(pick.path);
+                return true;
+            });
+        m_core->setRadioActive(true);
+        m_core->playAt(0);
+        m_backend->playedUrls.clear();
+
+        emit m_backend->finished();
+        QCOMPARE(resolver.resolveRequests.size(), 1);
+        resolver.completeResolveOk(0, QStringLiteral("lease-queue-edit"));
+        QCOMPARE(resolver.admitRequests.size(), 1);
+        const QString startedSessionId = resolver.admitRequests.first().event.sessionId;
+        QVERIFY(!startedSessionId.isEmpty());
+
+        sessionEvents.clear();
+        m_core->appendTracks(makeTracks({"/manual-added"}));
+        QCOMPARE(m_core->queue().size(), 2);
+        QCOMPARE(m_core->queue().at(1).path, QStringLiteral("/manual-added"));
+
+        resolver.completeAdmit(0, true);
+        QCOMPARE(m_core->queue().size(), 2);
+        QCOMPARE(m_core->queue().at(1).path, QStringLiteral("/manual-added"));
+        QVERIFY(committed.isEmpty());
+        QCOMPARE(resolver.releasedLeaseIds, QStringList{"lease-queue-edit"});
+        QVERIFY(m_backend->playedUrls.isEmpty());
+
+        QVector<PlaybackSessionEvent> matchingEnded;
+        for (const PlaybackSessionEvent &ev : std::as_const(sessionEvents)) {
+            if (ev.sessionId == startedSessionId && ev.kind == PlaybackSessionEvent::Kind::Ended) {
+                matchingEnded.push_back(ev);
+            }
+        }
+        QCOMPARE(matchingEnded.size(), 1);
+        QCOMPARE(matchingEnded.first().endReason, PlaybackSessionEvent::EndReason::Replaced);
+        QCOMPARE(matchingEnded.first().eventSeq, 2u);
+    }
+
+    // (c4) Radio pick commit callback refuses after durable admission succeeds:
+    // releases lease, keeps row out of queue, and emits one matching Ended report.
+    {
+        resolver.resolveRequests.clear();
+        resolver.admitRequests.clear();
+        resolver.releasedLeaseIds.clear();
+        QVector<PlaybackSessionEvent> sessionEvents;
+        const QMetaObject::Connection eventConn = QObject::connect(
+            m_core.get(), &PlayerCore::playbackSessionEvent,
+            [&sessionEvents](const PlaybackSessionEvent &ev) { sessionEvents.push_back(ev); });
+        const auto disconnectEvents = qScopeGuard([&] { QObject::disconnect(eventConn); });
+
+        const QVector<Track> candidates = {extTrack(QStringLiteral("commit-refused"))};
+        m_core->resetQueue(makeTracks({"/seed"}));
+        m_core->setRadioProvider(
+            [&candidates](int, const QSet<QString> &exclude) {
+                for (const Track &c : candidates) {
+                    if (!exclude.contains(c.path)) return QVector<Track>{c};
+                }
+                return QVector<Track>{};
+            },
+            [](const Track &) { return false; });
+        m_core->setRadioActive(true);
+        m_core->playAt(0);
+        m_backend->playedUrls.clear();
+
+        emit m_backend->finished();
+        QCOMPARE(resolver.resolveRequests.size(), 1);
+        resolver.completeResolveOk(0, QStringLiteral("lease-commit-refused"));
+        QCOMPARE(resolver.admitRequests.size(), 1);
+        const QString startedSessionId = resolver.admitRequests.first().event.sessionId;
+        QVERIFY(!startedSessionId.isEmpty());
+
+        sessionEvents.clear();
+        resolver.completeAdmit(0, true);
+        QCOMPARE(m_core->queue().size(), 1);
+        QCOMPARE(resolver.releasedLeaseIds, QStringList{"lease-commit-refused"});
+        QVERIFY(m_backend->playedUrls.isEmpty());
+
+        QVector<PlaybackSessionEvent> matchingEnded;
+        for (const PlaybackSessionEvent &ev : std::as_const(sessionEvents)) {
+            if (ev.sessionId == startedSessionId && ev.kind == PlaybackSessionEvent::Kind::Ended) {
+                matchingEnded.push_back(ev);
+            }
+        }
+        QCOMPARE(matchingEnded.size(), 1);
+        QCOMPARE(matchingEnded.first().endReason, PlaybackSessionEvent::EndReason::Skipped);
+        QCOMPARE(matchingEnded.first().eventSeq, 2u);
+    }
+
+    // (c5) Superseded admission that fails (ok=false) emits no Ended report
+    // and never disturbs a newer playing session.
+    {
+        resolver.resolveRequests.clear();
+        resolver.admitRequests.clear();
+        resolver.releasedLeaseIds.clear();
+        QVector<PlaybackSessionEvent> sessionEvents;
+        const QMetaObject::Connection eventConn = QObject::connect(
+            m_core.get(), &PlayerCore::playbackSessionEvent,
+            [&sessionEvents](const PlaybackSessionEvent &ev) { sessionEvents.push_back(ev); });
+        const auto disconnectEvents = qScopeGuard([&] { QObject::disconnect(eventConn); });
+
+        const QVector<Track> candidates = {extTrack(QStringLiteral("superseded-admit-fail"))};
+        m_core->resetQueue(makeTracks({"/seed"}));
+        m_core->setRadioProvider(
+            [&candidates](int, const QSet<QString> &exclude) {
+                for (const Track &c : candidates) {
+                    if (!exclude.contains(c.path)) return QVector<Track>{c};
+                }
+                return QVector<Track>{};
+            },
+            [](const Track &) { return true; });
+        m_core->setRadioActive(true);
+        m_core->playAt(0);
+        m_backend->playedUrls.clear();
+
+        emit m_backend->finished();
+        QCOMPARE(resolver.resolveRequests.size(), 1);
+        resolver.completeResolveOk(0, QStringLiteral("lease-superseded-fail"));
+        QCOMPARE(resolver.admitRequests.size(), 1);
+        const QString supersededSessionId = resolver.admitRequests.first().event.sessionId;
+
+        m_core->appendTracks(makeTracks({"/new-active"}));
+        m_core->playAt(1);
+        sessionEvents.clear();
+
+        resolver.completeAdmit(0, false, QStringLiteral("storage unavailable"));
+        QCOMPARE(resolver.releasedLeaseIds, QStringList{"lease-superseded-fail"});
+        QCOMPARE(m_core->currentTrack().path, QStringLiteral("/new-active"));
+        QCOMPARE(m_backend->state(), PlaybackBackend::State::Playing);
+        for (const PlaybackSessionEvent &ev : std::as_const(sessionEvents)) {
+            QVERIFY2(ev.sessionId != supersededSessionId,
+                     "Failed durable admission must not emit Ended");
+            QVERIFY2(ev.kind != PlaybackSessionEvent::Kind::Ended,
+                     "Stale failed admission must not disturb newer session");
+        }
     }
 
     // (d) Control: async resolve + async admission succeed -> row enters queue,

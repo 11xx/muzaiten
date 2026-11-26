@@ -213,7 +213,7 @@ public:
         state->reply = ipc->deferReply([state]() {
             state->disconnected = true;
             state->stopTimer();
-            if (state->cancelPreparation && state->preparationId != 0) {
+            if (!state->committed && state->cancelPreparation && state->preparationId != 0) {
                 state->cancelPreparation(state->preparationId);
             }
         });
@@ -235,8 +235,11 @@ public:
             return state->ipc != nullptr
                 && state->ipc->isRequesterConnected(state->requester);
         };
+        hooks.commitAcceptance = [state = m_state]() {
+            return state->commit();
+        };
         hooks.finished = [state = m_state](AppCore::RadioStartOutcome outcome) {
-            if (state->expireIfOverdue()) {
+            if (!state->committed && state->expireIfOverdue()) {
                 return;
             }
             state->stopTimer();
@@ -265,7 +268,7 @@ public:
                 timer->setTimerType(Qt::PreciseTimer);
                 m_state->timer = timer;
                 QObject::connect(timer, &QTimer::timeout, m_state->owner, [state = m_state]() {
-                    if (state->replied || state->disconnected || state->timedOut) {
+                    if (state->replied || state->disconnected || state->timedOut || state->committed) {
                         state->stopTimer();
                         return;
                     }
@@ -304,12 +307,34 @@ private:
         QString key;
         QString unavailable;
         quint64 preparationId = 0;
+        bool committed = false;
         bool disconnected = false;
         bool timedOut = false;
         bool replied = false;
 
+        bool commit()
+        {
+            if (committed) {
+                return true;
+            }
+            if (disconnected || replied || expireIfOverdue()) {
+                return false;
+            }
+            if (ipc == nullptr || !ipc->isRequesterConnected(requester)) {
+                disconnected = true;
+                stopTimer();
+                return false;
+            }
+            committed = true;
+            stopTimer();
+            return true;
+        }
+
         bool expireIfOverdue()
         {
+            if (committed) {
+                return false;
+            }
             if (timedOut) {
                 return true;
             }
@@ -3089,13 +3114,19 @@ void AppCore::prepareRadioStartAttempt(Prepare prepare, Usable usable, Install i
                 report(RadioStartOutcome::Unavailable);
                 return;
             }
-            if (hooks.stillAccepted && !hooks.stillAccepted()) {
+            const QJsonObject backlogSnapshot = m_queueSession->captureCurrentQueueSnapshot(QStringLiteral("radio"));
+            if (m_radioPreparationBeforeCommitHook) {
+                m_radioPreparationBeforeCommitHook();
+            }
+            const bool accepted = hooks.commitAcceptance
+                ? hooks.commitAcceptance()
+                : (!hooks.stillAccepted || hooks.stillAccepted());
+            if (!accepted) {
                 cancelRadioStartPreparation(preparationId);
                 report(RadioStartOutcome::Canceled);
                 return;
             }
-            m_queueSession->pushQueueSnapshotToBacklog(
-                m_queueSession->captureCurrentQueueSnapshot(QStringLiteral("radio")));
+            m_queueSession->pushQueueSnapshotToBacklog(backlogSnapshot);
             if (hooks.beforeQueueReplaced) {
                 hooks.beforeQueueReplaced();
             }
