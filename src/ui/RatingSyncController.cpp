@@ -638,9 +638,14 @@ RatingSyncController::RatingSyncController(MainWindow &window)
             m_window.m_freeRoamFileExplorer->updateTrackRating(path, rating, hasUserRating, /*useFileFallback=*/!coreMode);
         if (m_window.m_searchView)
             m_window.m_searchView->updateTrackRating(path, rating, {}, /*persistCache=*/true);
-        if (!m_window.browsingLocalCatalogue()) m_window.refreshAlbumGrid();
+        if (!m_window.browsingLocalCatalogue()) m_window.refreshAlbumGrid(false);
     });
     connect(m_window.m_core, &CoreClient::albumRatingChanged, this, [this] { m_window.refreshAlbumGrid(); });
+    connect(m_window.m_core, &CoreClient::coreRatingsChanged, this, [this] {
+        if (!m_window.browsingLocalCatalogue()) return;
+        m_window.refreshAlbumGrid(false);
+        if (m_window.m_musicExplorerView) m_window.m_musicExplorerView->refreshExpandedTracks();
+    });
     connect(m_window.m_core, &CoreClient::ratingProgress, this, [this](int checked, int total) {
         m_window.statusBar()->showMessage(QStringLiteral("Rating tag sync: %1 / %2 checked").arg(checked).arg(total));
     });
@@ -691,9 +696,9 @@ void RatingSyncController::applyOptimisticReleaseRatings(QVector<Album> &albums)
         if (releaseKey.isEmpty()) continue;
         const auto it = m_pending->edits.find({releaseKey, EditKind::Rating});
         if (it == m_pending->edits.end() || !it->second.isRelease) continue;
-        const auto [displayed, hasUser] = PendingState::displayRatingFor(it->second.desired, Rating::unset);
+        const auto [displayed, _] = PendingState::displayRatingFor(it->second.desired, album.averageRating0To100);
         album.effectiveRating0To100 = displayed;
-        album.hasUserRating = hasUser;
+        album.hasUserRating = it->second.desired.state == PersonalState::Set;
     }
 }
 
@@ -1007,15 +1012,24 @@ void RatingSyncController::applyViews(const Track &target, const EditKey &key, c
     if (key.kind == EditKind::Rating) {
         const auto [displayed, hasUser] = PendingState::displayRatingFor(value, target.rating0To100);
         if (releaseFlag) {
-            for (Album &album : m_window.m_visibleAlbums) {
+            int fallback = Rating::unset;
+            for (const Album &album : m_window.m_visibleAlbums) {
                 if (album.browseId == key.subject || album.selectionKey() == key.subject) {
-                    album.effectiveRating0To100 = displayed;
-                    album.hasUserRating = hasUser;
+                    fallback = album.averageRating0To100;
+                    break;
                 }
             }
-            m_window.m_albumGrid->updateReleaseRating(key.subject, displayed, hasUser);
+            const auto [albumDisplayed, _] = PendingState::displayRatingFor(value, fallback);
+            const bool albumHasUser = value.state == PersonalState::Set;
+            for (Album &album : m_window.m_visibleAlbums) {
+                if (album.browseId == key.subject || album.selectionKey() == key.subject) {
+                    album.effectiveRating0To100 = albumDisplayed;
+                    album.hasUserRating = albumHasUser;
+                }
+            }
+            m_window.m_albumGrid->updateReleaseRating(key.subject, albumDisplayed, albumHasUser);
             if (m_window.m_musicExplorerView)
-                m_window.m_musicExplorerView->updateReleaseRating(key.subject, displayed, hasUser);
+                m_window.m_musicExplorerView->updateReleaseRating(key.subject, albumDisplayed, albumHasUser);
         } else {
             const bool coreMode = bool(m_window.m_core->environment().selectedHistory);
             const QString &path = target.path;
@@ -1071,6 +1085,8 @@ void RatingSyncController::enqueueReady(const EditKey &key)
         const bool releaseFlag = entry.isRelease;
         cleanupAndErase(keyCopy);
         applyViews(target, keyCopy, restored, releaseFlag);
+        if (keyCopy.kind == EditKind::Rating && releaseFlag && m_window.browsingLocalCatalogue())
+            m_window.refreshAlbumGrid(false);
         return;
     }
     entry.queued = true;
@@ -1094,6 +1110,8 @@ void RatingSyncController::pumpReadyQueue()
             const bool releaseFlag = entry.isRelease;
             cleanupAndErase(key);
             applyViews(target, key, restored, releaseFlag);
+            if (key.kind == EditKind::Rating && releaseFlag && m_window.browsingLocalCatalogue())
+                m_window.refreshAlbumGrid(false);
             continue;
         }
         dispatchEdit(key, /*immediateRead=*/false);
@@ -1143,6 +1161,8 @@ void RatingSyncController::dispatchEdit(const EditKey &key, bool immediateRead)
                 const bool releaseFlag = active.isRelease;
                 cleanupAndErase(key);
                 applyViews(target, key, confirmed, releaseFlag);
+                if (key.kind == EditKind::Rating && releaseFlag && m_window.browsingLocalCatalogue())
+                    m_window.refreshAlbumGrid(false);
                 m_window.statusBar()->showMessage(
                     QStringLiteral("Personal edit could not be saved. %1").arg(userFacingError(error)), 10000);
                 m_window.m_core->post([editToken](AppCore &core) {
@@ -1287,6 +1307,8 @@ void RatingSyncController::enqueueEdit(Track track, const QString &rawSubject, b
         const bool releaseFlag = entry.isRelease;
         cleanupAndErase(key);
         applyViews(target, key, restored, releaseFlag);
+        if (key.kind == EditKind::Rating && releaseFlag && m_window.browsingLocalCatalogue())
+            m_window.refreshAlbumGrid(false);
         return;
     }
 
@@ -1307,6 +1329,8 @@ void RatingSyncController::enqueueEdit(Track track, const QString &rawSubject, b
                     const bool releaseFlag = initIt->second.isRelease;
                     cleanupAndErase(key);
                     applyViews(target, key, confirmed, releaseFlag);
+                    if (key.kind == EditKind::Rating && releaseFlag && m_window.browsingLocalCatalogue())
+                        m_window.refreshAlbumGrid(false);
                     m_window.statusBar()->showMessage(
                         QStringLiteral("Core rating unavailable. %1").arg(userFacingError(result.error.message)), 10000);
                     return;
@@ -1357,6 +1381,8 @@ void RatingSyncController::enqueueEdit(Track track, const QString &rawSubject, b
                     const bool releaseFlag = active.isRelease;
                     cleanupAndErase(activeKey);
                     applyViews(target, activeKey, confirmed, releaseFlag);
+                    if (activeKey.kind == EditKind::Rating && releaseFlag && m_window.browsingLocalCatalogue())
+                        m_window.refreshAlbumGrid(false);
                     inspect(target, loaded);
                     return;
                 }
@@ -1368,6 +1394,8 @@ void RatingSyncController::enqueueEdit(Track track, const QString &rawSubject, b
                     const bool releaseFlag = active.isRelease;
                     cleanupAndErase(activeKey);
                     applyViews(target, activeKey, confirmed, releaseFlag);
+                    if (activeKey.kind == EditKind::Rating && releaseFlag && m_window.browsingLocalCatalogue())
+                        m_window.refreshAlbumGrid(false);
                     return;
                 }
 

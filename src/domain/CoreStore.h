@@ -373,6 +373,9 @@ public:
         const LocalDirectoryVisitor &visit, const std::function<bool()> &cancelled = {}) const;
     CoreResult<void> visitLocalFile(std::string_view path, const FilePlacementHandle &file,
         const std::function<void(const LocalDirectoryFile &)> &visit, bool allowNewerVersion = false) const;
+    CoreResult<void> visitLocalFileRatingArchives(std::span<const FilePlacementHandle> files,
+        const std::function<void(std::size_t index, musicdata::ByteView archive, std::int64_t archiveSize)> &visit,
+        const std::function<bool()> &cancelled = {}) const;
     CoreResult<void> visitCapturedLocalFile(std::string_view path, const std::optional<ScanReadWitness> &expected,
         const std::function<void(const LocalDirectoryFile &)> &visit,
         const std::optional<ScanReadWitness> &observedLive = {}) const;

@@ -626,6 +626,19 @@ void DomainCoordinator::notifyCatalogueChange()
     if (catalogueReceiver && catalogueObserver) catalogueObserver();
 }
 
+void DomainCoordinator::observeRatingChanges(QObject *receiver, std::function<void()> observe)
+{
+    assertFrontend();
+    Q_ASSERT(receiver && receiver->thread() == thread());
+    ratingReceiver = receiver;
+    ratingObserver = std::move(observe);
+}
+
+void DomainCoordinator::notifyRatingChange()
+{
+    if (ratingReceiver && ratingObserver) ratingObserver();
+}
+
 CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CoreCommand command, CoreReply reply,
     QueueProjection projectEnqueue)
 {
@@ -654,6 +667,7 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CoreComm
             if (affectsBindings && result->changed) notifyBindingEvidence();
             if (life && result->catalogueChanged) notifyCatalogueChange();
             const bool refreshedSnapshots = result->queueChanged && result->queueSnapshotsChanged;
+            if (life && affectsRatings && result->changed) notifyRatingChange();
             if (life && result->queueChanged && queueReceiver && queueObserver)
                 queueObserver(result->queueSnapshotsChanged);
             if (life && result->playlistChanged && playlistReceiver && playlistObserver) playlistObserver();

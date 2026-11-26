@@ -219,6 +219,7 @@ signals:
     void ratingProgress(int checked, int total);
     void ratingFinished(RatingTagSyncSummary summary, QString error);
     void albumRatingChanged();
+    void coreRatingsChanged();
     void analysisStatusChanged(AnalysisStatus status);
     void analysisFinished(QJsonObject result, QString error, bool canceled);
     void semanticStatusFinished(quint64 generation, QJsonObject semantic, QString error);

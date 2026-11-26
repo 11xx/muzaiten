@@ -186,7 +186,7 @@ public:
         m_album = album;
         const auto count = QStringLiteral("%1 tracks").arg(album.trackCount);
         QStringList details{count};
-        if (album.effectiveRating0To100 >= 0 && album.browseId.startsWith(QLatin1String("release_")))
+        if (album.effectiveRating0To100 >= 0)
             details << StarRating::exactText(album.effectiveRating0To100);
         if (!album.browseDetail.isEmpty()) details << album.browseDetail;
         setToolTip(details.join(u'\n'));
@@ -198,6 +198,8 @@ public:
         m_art = image;
         update();
     }
+
+    QImage artwork() const { return m_art; }
 
     void setCurrent(bool current)
     {
@@ -556,26 +558,72 @@ bool MusicExplorerView::hasTrackLoadError() const
 void MusicExplorerView::setAlbums(const QVector<Album> &albums)
 {
     clearAlbumLoadError();
-    // Redundant refreshes (re-selecting the same artist, a rating change
-    // elsewhere, returning to the view) pass the same album set. Rebuilding for
-    // those would clear all artwork and recreate every card, flashing the grid,
-    // so skip when nothing actually changed.
-    if (albums == m_sourceAlbums) {
-        return;
-    }
     const QString currentTitle = m_currentAlbumRow >= 0 && m_currentAlbumRow < m_albums.size()
         ? m_albums.at(m_currentAlbumRow).selectionKey()
         : QString();
+    QVector<Album> sorted = albums;
+    const auto direction = m_sortDescending
+        ? MusicSort::SortDirection::Descending
+        : MusicSort::SortDirection::Ascending;
+    std::stable_sort(sorted.begin(), sorted.end(),
+                     MusicSort::makeComparator<Album>(m_sortField, direction, m_sortReverseGroups));
+    // Redundant refreshes (re-selecting the same artist, a rating change
+    // elsewhere, returning to the view) pass the same album set in the same
+    // sorted order. Rebuilding for those would clear artwork and recreate every
+    // card, flashing the grid, so skip only when both source and sorted order match.
+    if (albums == m_sourceAlbums && sorted == m_albums) {
+        return;
+    }
+
+    const bool sameOrderAndDirs = m_cards.size() == sorted.size()
+        && m_albums.size() == sorted.size()
+        && !m_gridRows.isEmpty()
+        && std::ranges::equal(m_albums, sorted, [](const Album &a, const Album &b) {
+               return a.selectionKey() == b.selectionKey()
+                   && a.representativeDir == b.representativeDir;
+           });
+    if (sameOrderAndDirs) {
+        m_sourceAlbums = albums;
+        bool refreshExpanded = false;
+        for (int row = 0; row < sorted.size(); ++row) {
+            const Album &previous = m_albums.at(row);
+            const Album &updated = sorted.at(row);
+            if (previous == updated) {
+                continue;
+            }
+            if (row == m_expandedAlbumRow) {
+                refreshExpanded = true;
+            }
+            m_albums[row] = updated;
+            if (m_cards.at(row) != nullptr) {
+                m_cards.at(row)->setAlbum(updated);
+            }
+        }
+        if (refreshExpanded) {
+            refreshExpandedTracks();
+        }
+        return;
+    }
+
+    QHash<QString, QString> previousDirs;
+    previousDirs.reserve(m_albums.size());
+    for (const Album &album : m_albums) {
+        previousDirs.insert(album.selectionKey(), album.representativeDir);
+    }
     m_sourceAlbums = albums;
-    applySortedAlbums(m_sourceAlbums);
-    // Keep cached art for albums that survive the change so their cards don't
-    // blank on refresh; only drop entries for albums that went away. The
-    // generation bump still invalidates in-flight requests indexed against the
-    // old row order.
+    m_albums = std::move(sorted);
+    // Keep cached art only for albums that survive with an unchanged
+    // representative directory so cards don't blank on re-sort, while dropping
+    // stale covers when an album moves directories or goes away. The generation
+    // bump invalidates in-flight requests indexed against the old rows/dirs.
     QSet<QString> retainedTitles;
     retainedTitles.reserve(m_albums.size());
     for (const Album &album : m_albums) {
-        retainedTitles.insert(album.selectionKey());
+        const QString key = album.selectionKey();
+        const auto prior = previousDirs.constFind(key);
+        if (prior != previousDirs.cend() && prior.value() == album.representativeDir) {
+            retainedTitles.insert(key);
+        }
     }
     for (auto it = m_artByTitle.begin(); it != m_artByTitle.end();) {
         it = retainedTitles.contains(it.key()) ? std::next(it) : m_artByTitle.erase(it);
@@ -1012,6 +1060,7 @@ void MusicExplorerView::rebuildLayout()
     m_rebuildingLayout = true;
     const bool blockUpdates = isVisible();
     const QString expandedTitle = m_expandedAlbumKey;
+    const QString priorTracksKey = m_inlineTracksKey;
     // Preserve keyboard focus across the teardown: clearContent() reparents and
     // hides the inline track table, which otherwise drops focus (and repaints)
     // when it was the focused widget.
@@ -1064,6 +1113,9 @@ void MusicExplorerView::rebuildLayout()
                 m_rows->addWidget(m_expandedPanel);
                 m_expandedAlbumRow = expanded;
                 m_expandedAlbumKey = expandedTitle;
+                if (expandedTitle == priorTracksKey) {
+                    m_inlineTracksKey = priorTracksKey;
+                }
                 refreshExpandedTracks();
                 refreshExpandedPanelBackdrop();
                 if (isVisible()) {
@@ -1605,6 +1657,13 @@ QRect MusicExplorerView::cardGeometryForTests(int row) const
 QWidget *MusicExplorerView::cardWidgetForTests(int row) const
 {
     return row >= 0 && row < m_cards.size() ? m_cards.at(row) : nullptr;
+}
+
+QImage MusicExplorerView::cardArtworkForTests(int row) const
+{
+    return row >= 0 && row < m_cards.size() && m_cards.at(row) != nullptr
+        ? m_cards.at(row)->artwork()
+        : QImage();
 }
 
 int MusicExplorerView::scrollValueForTests() const

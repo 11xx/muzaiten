@@ -83,6 +83,8 @@ public:
     int scrollValueForTests() const;
     QRect cardGeometryForTests(int row) const;
     QWidget *cardWidgetForTests(int row) const;
+    QImage cardArtworkForTests(int row) const;
+    int artworkGenerationForTests() const { return m_artworkGeneration; }
     QVector<Search::MatchDocument> albumSearchDocuments() const;
     QVector<Search::MatchDocument> trackSearchDocuments() const;
     TrackTable *inlineTrackTableForTests() const { return m_inlineTrackTable; }

@@ -186,6 +186,7 @@ CoreClient::CoreClient(RuntimeHost &host, QObject *parent)
     connect(&host, &RuntimeHost::ratingProgress, this, &CoreClient::ratingProgress);
     connect(&host, &RuntimeHost::ratingFinished, this, &CoreClient::ratingFinished);
     connect(&host, &RuntimeHost::albumRatingChanged, this, &CoreClient::albumRatingChanged);
+    connect(&host, &RuntimeHost::coreRatingsChanged, this, &CoreClient::coreRatingsChanged);
     connect(&host, &RuntimeHost::analysisStatusChanged, this, &CoreClient::analysisStatusChanged);
     connect(&host, &RuntimeHost::analysisFinished, this, &CoreClient::analysisFinished);
     connect(&host, &RuntimeHost::semanticStatusFinished, this, &CoreClient::semanticStatusFinished);

@@ -12,6 +12,7 @@
 #include "db/SqlUtil.h"
 #include "musicdata/ReaderRules.h"
 #include "runtime/CoreErrorClassify.h"
+#include "scanner/TagRating.h"
 #include "scanner/TagReader.h"
 
 #include <QCache>
@@ -170,6 +171,38 @@ std::pair<Track, MetadataBlob::FullMetadata> projectLocalFile(const LocalDirecto
         }
     }
     return std::make_pair(std::move(track), std::move(tags));
+}
+
+int capturedFileRating(muzaiten::musicdata::ByteView rawArchive, qint64 archiveSize)
+{
+    if (rawArchive.empty() || archiveSize <= 0) return Rating::unset;
+    const auto archive = QByteArray::fromRawData(reinterpret_cast<const char *>(rawArchive.data()),
+        static_cast<qsizetype>(rawArchive.size()));
+    constexpr qint64 maxCaptureBytes = 256 * 1024;
+    auto captured = MetadataBlob::decodeChecked(archive, archiveSize, maxCaptureBytes);
+    if (!captured) {
+        Async::Error err;
+        err.kind = Async::ErrorKind::MalformedData;
+        err.code = Async::errorKindCode(err.kind);
+        err.operation = QStringLiteral("project_local_file");
+        err.resourceKind = QStringLiteral("metadata_capture");
+        err.message = QStringLiteral("Invalid local file capture");
+        throw AsyncStoreRejection(std::move(err));
+    }
+    if (const auto exact = muzaiten::observeFileRating(*captured).value)
+        return *exact;
+    TagLib::PropertyMap properties;
+    for (auto it = captured->tags.cbegin(); it != captured->tags.cend(); ++it) {
+        if (it.key().compare(QLatin1String("RATING"), Qt::CaseInsensitive) != 0
+            && it.key().compare(QLatin1String("FMPS_RATING"), Qt::CaseInsensitive) != 0) {
+            continue;
+        }
+        TagLib::StringList values;
+        for (const auto &value : it.value())
+            values.append(TagLib::String(value.toStdString(), TagLib::String::UTF8));
+        properties.insert(TagLib::String(it.key().toStdString(), TagLib::String::UTF8), values);
+    }
+    return readRating(properties).rating0To100;
 }
 
 namespace {
@@ -448,6 +481,26 @@ LocalCatalogueIdentity BrowseAlbum::identity(const BrowseFile &source) const
     result.sourceLinks = readIds(in);
     result.playLinks = readIds(in);
     return result;
+}
+
+std::string BrowseAlbum::recordingId(const BrowseFile &source) const
+{
+    QDataStream in(source.evidence);
+    quint8 shared = 0;
+    QByteArray observed;
+    in >> shared >> observed;
+    if (shared & ObservedRecording) return observed.toStdString();
+    if (!(shared & AlbumRelease)) {
+        QByteArray skipped;
+        in >> skipped;
+    }
+    if (!(shared & CommonAlbumArtists)) {
+        QList<QByteArray> skipped;
+        in >> skipped;
+    }
+    QByteArray recording;
+    in >> recording;
+    return recording.toStdString();
 }
 
 BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,

@@ -98,6 +98,16 @@ int yearFromAlbum(const Album &album)
     return 0;
 }
 
+QString albumToolTip(const Album &album)
+{
+    const auto count = QStringLiteral("%1 tracks").arg(album.trackCount);
+    QStringList details{count};
+    if (album.effectiveRating0To100 >= 0)
+        details << StarRating::exactText(album.effectiveRating0To100);
+    if (!album.browseDetail.isEmpty()) details << album.browseDetail;
+    return details.join(u'\n');
+}
+
 } // namespace
 
 AlbumGrid::AlbumGrid(QWidget *parent)
@@ -294,12 +304,7 @@ void AlbumGrid::updateReleaseRating(const QString &releaseKey, int rating0To100,
         item->setData(hasUserRating, HasUserRatingRole);
         for (const Album &album : m_sourceAlbums) {
             if (album.browseId == releaseKey || album.selectionKey() == releaseKey) {
-                const auto count = QStringLiteral("%1 tracks").arg(album.trackCount);
-                QStringList details{count};
-                if (album.effectiveRating0To100 >= 0 && album.browseId.startsWith(QLatin1String("release_")))
-                    details << StarRating::exactText(album.effectiveRating0To100);
-                if (!album.browseDetail.isEmpty()) details << album.browseDetail;
-                item->setToolTip(details.join(u'\n'));
+                item->setToolTip(albumToolTip(album));
                 break;
             }
         }
@@ -339,12 +344,7 @@ void AlbumGrid::populateItemFromAlbum(QStandardItem *item, const Album &album)
     item->setData(false, RememberedOutlineRole);
     item->setData(m_effectiveArtSize, ArtSizeRole);
     item->setData(QSize(m_effectiveCellWidth, m_effectiveCellHeight), Qt::SizeHintRole);
-    const auto count = QStringLiteral("%1 tracks").arg(album.trackCount);
-    QStringList details{count};
-    if (album.effectiveRating0To100 >= 0 && album.browseId.startsWith(QLatin1String("release_")))
-        details << StarRating::exactText(album.effectiveRating0To100);
-    if (!album.browseDetail.isEmpty()) details << album.browseDetail;
-    item->setToolTip(details.join(u'\n'));
+    item->setToolTip(albumToolTip(album));
 }
 
 void AlbumGrid::appendNextAlbumBatch()

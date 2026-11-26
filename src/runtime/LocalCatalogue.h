@@ -28,6 +28,7 @@ struct BrowseAlbum {
     QVector<BrowseFile> sources;
 
     LocalCatalogueIdentity identity(const BrowseFile &source) const;
+    std::string recordingId(const BrowseFile &source) const;
 };
 
 struct BrowseArtist {
@@ -46,6 +47,7 @@ muzaiten::domain::PlaylistOccurrenceInput playlistInput(const PlaylistItem &item
 QString representablePath(std::string_view native);
 std::optional<std::vector<std::string>> configuredLocalRoots(const Database &library, const QString &directory);
 std::pair<Track, MetadataBlob::FullMetadata> projectLocalFile(const muzaiten::domain::LocalDirectoryFile &file, const QString &path);
+int capturedFileRating(muzaiten::musicdata::ByteView rawArchive, qint64 archiveSize);
 BrowseIndex makeBrowseIndex(muzaiten::domain::CoreStore &core, muzaiten::domain::LocalCatalogueRevision revision,
     std::optional<std::vector<std::string>> roots, bool showPlaceholders, const std::function<bool()> &cancelled,
     qsizetype browseBudgetBytes = 128 * 1024 * 1024);

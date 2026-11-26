@@ -145,12 +145,14 @@ public:
     void observeSavedQueueInvalidation(QObject *receiver, std::function<void(bool)> observe);
     void observePlaylistChanges(QObject *receiver, std::function<void()> observe);
     void observeCatalogueChanges(QObject *receiver, std::function<void()> observe);
+    void observeRatingChanges(QObject *receiver, std::function<void()> observe);
     void observeDurableFrontiers(QObject *receiver, std::function<void(const PairedCut &)> observe);
 
 private:
     void notifyBindingEvidence();
     void notifyCatalogueChange();
     void notifySavedQueueInvalidation(bool immediate);
+    void notifyRatingChange();
     void updateCoreProgress(std::uint64_t frontier, std::uint64_t admitted, std::uint64_t settled,
         std::uint64_t quarantined, std::optional<std::string> firstQuarantine);
     void updateHistoryProgress(std::uint64_t frontier, std::uint64_t applied);
@@ -200,6 +202,8 @@ private:
     std::function<void()> playlistObserver;
     QPointer<QObject> catalogueReceiver;
     std::function<void()> catalogueObserver;
+    QPointer<QObject> ratingReceiver;
+    std::function<void()> ratingObserver;
     QPointer<QObject> frontierReceiver;
     std::function<void(const PairedCut &)> frontierObserver;
     Phase phase = Phase::Starting;

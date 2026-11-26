@@ -1,7 +1,9 @@
 #include "ui/MusicExplorerView.h"
+#include "scanner/ArtworkCache.h"
 
 #include <QApplication>
 #include <QHeaderView>
+#include <QImage>
 #include <QMenu>
 #include <QScrollArea>
 #include <QTimer>
@@ -45,6 +47,7 @@ private slots:
     void albumActionsForwardSignals();
     void backgroundMenuExposesViewSettings();
     void inlineTrackEmptyMenuOffersFullTableActions();
+    void displayAlbumRatingsSortToolTipsAndPreserveExpansion();
 
 private:
     static QVector<Album> makeAlbums();
@@ -529,6 +532,127 @@ void MusicExplorerViewTest::inlineTrackEmptyMenuOffersFullTableActions()
                           QStringLiteral("Responsive options…"),
                           QStringLiteral("Reset table layout to defaults"),
                       }));
+}
+
+void MusicExplorerViewTest::displayAlbumRatingsSortToolTipsAndPreserveExpansion()
+{
+    QVector<Album> albums = {
+        {.title = QStringLiteral("Obs Alpha"), .albumArtistName = QStringLiteral("Artist"), .date = QStringLiteral("2001"),
+         .trackCount = 2, .knownRatingCount = 2, .averageRating0To100 = 50, .effectiveRating0To100 = 50,
+         .browseId = QStringLiteral("core-obs-album/alpha")},
+        {.title = QStringLiteral("Obs Beta"), .albumArtistName = QStringLiteral("Artist"), .date = QStringLiteral("2002"),
+         .trackCount = 3, .knownRatingCount = 2, .averageRating0To100 = 80, .effectiveRating0To100 = 80,
+         .browseId = QStringLiteral("core-obs-album/beta")},
+        {.title = QStringLiteral("Held Gamma"), .albumArtistName = QStringLiteral("Artist"), .date = QStringLiteral("2003"),
+         .trackCount = 2, .knownRatingCount = 1, .averageRating0To100 = 60, .effectiveRating0To100 = 60,
+         .browseId = QStringLiteral("release_01j00000000000000000000002")},
+    };
+
+    int alphaTrackRating = 50;
+    MusicExplorerView view;
+    view.resize(720, 640);
+    view.setTrackProvider(queuedTrackProvider([&alphaTrackRating](const Album &album) {
+        auto tracks = makeTracks(album.title, album.trackCount);
+        if (album.browseId == QStringLiteral("core-obs-album/alpha")) {
+            for (Track &track : tracks) {
+                track.effectiveRating0To100 = alphaTrackRating;
+                track.hasUserRating = true;
+            }
+        }
+        return tracks;
+    }));
+    view.setAlbums(albums);
+    view.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&view));
+    QTRY_VERIFY(view.columnCountForTests() >= 3);
+
+    // Default sort is Year descending: Held Gamma (2003), Obs Beta (2002), Obs Alpha (2001).
+    QVERIFY(view.cardWidgetForTests(0)->toolTip().contains(QStringLiteral("60/100")));
+    QVERIFY(view.cardWidgetForTests(1)->toolTip().contains(QStringLiteral("80/100")));
+    QVERIFY(view.cardWidgetForTests(2)->toolTip().contains(QStringLiteral("50/100")));
+
+    // Expand Obs Alpha and move to track row 1.
+    view.selectAlbumTitle(QStringLiteral("core-obs-album/alpha"), true);
+    QTRY_COMPARE(view.expandedPanelCountForTests(), 1);
+    QTRY_COMPARE(view.inlineTrackTableForTests()->rowCount(), 2);
+    view.inlineTrackTableForTests()->setCurrentRow(1);
+    QCOMPARE(view.inlineTrackTableForTests()->currentRow(), 1);
+    QCOMPARE(view.inlineTrackTableForTests()->model()->index(1, 0).data(Qt::UserRole + 1).value<Track>().effectiveRating0To100, 50);
+
+    QVector<QWidget *> cardsBefore;
+    for (int row = 0; row < 3; ++row) {
+        cardsBefore.push_back(view.cardWidgetForTests(row));
+    }
+
+    // Updating rating fields without changing order reuses cards, updates tooltip,
+    // refreshes expanded inline tracks, and keeps expansion/cursor/focus intact.
+    alphaTrackRating = 70;
+    albums[0].averageRating0To100 = 70;
+    albums[0].effectiveRating0To100 = 70;
+    view.setAlbums(albums);
+    for (int row = 0; row < 3; ++row) {
+        QCOMPARE(view.cardWidgetForTests(row), cardsBefore.at(row));
+    }
+    QVERIFY(view.cardWidgetForTests(2)->toolTip().contains(QStringLiteral("70/100")));
+    QCOMPARE(view.expandedPanelCountForTests(), 1);
+    QCOMPARE(view.expandedAlbumKey(), QStringLiteral("core-obs-album/alpha"));
+    QTRY_COMPARE(view.inlineTrackTableForTests()->model()->index(1, 0).data(Qt::UserRole + 1).value<Track>().effectiveRating0To100, 70);
+    QCOMPARE(view.inlineTrackTableForTests()->currentRow(), 1);
+    QVERIFY(view.inlineTrackTableForTests()->hasFocus());
+
+    // Sort by Rating descending: Obs Beta (80), Obs Alpha (70), Held Gamma (60).
+    view.applyAlbumGridViewSettingsJson(QStringLiteral(R"({"sortField":"rating","sortDescending":true})"));
+    QCOMPARE(view.expandedPanelCountForTests(), 1);
+    QCOMPARE(view.expandedAlbumKey(), QStringLiteral("core-obs-album/alpha"));
+    QVERIFY(view.cardWidgetForTests(0)->toolTip().contains(QStringLiteral("80/100")));
+    QVERIFY(view.cardWidgetForTests(1)->toolTip().contains(QStringLiteral("70/100")));
+    QVERIFY(view.cardWidgetForTests(2)->toolTip().contains(QStringLiteral("60/100")));
+    QTRY_COMPARE(view.inlineTrackTableForTests()->rowCount(), 2);
+    QCOMPARE(view.inlineTrackTableForTests()->currentRow(), 1);
+
+    // Optimistic concrete release edit that crosses other albums in rating order
+    // must re-sort on the matching committed refresh while keeping expansion intact.
+    view.updateReleaseRating(QStringLiteral("release_01j00000000000000000000002"), 95, true);
+    albums[2].effectiveRating0To100 = 95;
+    albums[2].hasUserRating = true;
+    view.setAlbums(albums);
+    QCOMPARE(view.expandedPanelCountForTests(), 1);
+    QCOMPARE(view.expandedAlbumKey(), QStringLiteral("core-obs-album/alpha"));
+    QVERIFY(view.cardWidgetForTests(0)->toolTip().contains(QStringLiteral("95/100")));
+    QVERIFY(view.cardWidgetForTests(1)->toolTip().contains(QStringLiteral("80/100")));
+    QVERIFY(view.cardWidgetForTests(2)->toolTip().contains(QStringLiteral("70/100")));
+    QTRY_COMPARE(view.inlineTrackTableForTests()->rowCount(), 2);
+    QCOMPARE(view.inlineTrackTableForTests()->currentRow(), 1);
+
+    // Raising Obs Alpha's rating to 100 reorders it to row 0 while preserving expansion and track cursor.
+    albums[0].averageRating0To100 = 100;
+    albums[0].effectiveRating0To100 = 100;
+    view.setAlbums(albums);
+    QCOMPARE(view.expandedPanelCountForTests(), 1);
+    QCOMPARE(view.expandedAlbumKey(), QStringLiteral("core-obs-album/alpha"));
+    QVERIFY(view.cardWidgetForTests(0)->toolTip().contains(QStringLiteral("100/100")));
+    QTRY_COMPARE(view.inlineTrackTableForTests()->rowCount(), 2);
+    QCOMPARE(view.inlineTrackTableForTests()->currentRow(), 1);
+
+    // Changing an album's representativeDir without changing sort order must clear old cover art
+    // and bump the artwork generation so late replies from the old directory are ignored.
+    ArtworkCache cache(QString{});
+    view.setArtworkCache(&cache);
+    albums[0].representativeDir = QStringLiteral("/music/with-art");
+    view.setAlbums(albums);
+    const quint64 oldGeneration = static_cast<quint64>(view.artworkGenerationForTests());
+    QImage cover(32, 32, QImage::Format_RGB32);
+    cover.fill(QColor(220, 40, 40));
+    emit cache.artworkReady(QStringLiteral("musicExplorer:10000"), cover, oldGeneration);
+    QVERIFY(!view.cardArtworkForTests(0).isNull());
+
+    albums[0].representativeDir = QStringLiteral("/music/without-art");
+    view.setAlbums(albums);
+    QVERIFY(view.cardArtworkForTests(0).isNull());
+    QVERIFY(static_cast<quint64>(view.artworkGenerationForTests()) > oldGeneration);
+    emit cache.artworkReady(QStringLiteral("musicExplorer:10000"), cover, oldGeneration);
+    QVERIFY(view.cardArtworkForTests(0).isNull());
+    view.setArtworkCache(nullptr);
 }
 
 QTEST_MAIN(MusicExplorerViewTest)

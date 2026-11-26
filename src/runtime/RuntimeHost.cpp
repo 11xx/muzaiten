@@ -383,6 +383,11 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                         if (receiver) emit receiver->localCatalogueChanged();
                     }, Qt::QueuedConnection);
                 });
+                owner->observeRatingChanges(&core, [receiver] {
+                    if (receiver) QMetaObject::invokeMethod(receiver, [receiver] {
+                        if (receiver) emit receiver->coreRatingsChanged();
+                    }, Qt::QueuedConnection);
+                });
                 owner->observePlaylistChanges(&core, [receiver] {
                     if (receiver) QMetaObject::invokeMethod(receiver, [receiver] {
                         if (receiver) emit receiver->playlistsChanged();

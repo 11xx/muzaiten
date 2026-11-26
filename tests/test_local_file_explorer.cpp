@@ -825,6 +825,7 @@ private slots:
     void coreHistoryDesktop();
     void sharingPrivacyOccurrenceExtensions();
     void bootAndBrowsePerformanceRegressions();
+    void coreAlbumRatingsAndSorting();
 };
 
 void LocalFileExplorerTest::selectedDesktopJourney()
@@ -10421,6 +10422,375 @@ void LocalFileExplorerTest::bulkRatingAndFlagPacingAndShutdownFlush()
         QTRY_VERIFY_WITH_TIMEOUT(shellStopped, 15000);
         QVERIFY(shellClean);
     }
+}
+
+void LocalFileExplorerTest::coreAlbumRatingsAndSorting()
+{
+    using Page = LibraryReader::CatalogueQuery::Page;
+    using Reply = Async::Result<LibraryReader::CatalogueRows>;
+    using domain::PersonalState;
+
+    QTemporaryDir state, media;
+    QVERIFY(state.isValid() && media.isValid());
+    const auto priorRoot = qgetenv("MUZAITEN_STATE_ROOT");
+    const QScopeGuard restore([priorRoot] { qputenv("MUZAITEN_STATE_ROOT", priorRoot); });
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+
+    const auto stores = StoreGeneration::select();
+    const auto generation = domain::GenerationId::mint();
+    QVERIFY(initializePair(stores.profile(), generation));
+    const auto pair = domain::HistoryPath::checked(stores.profile(), generation);
+    QVERIFY(pair);
+
+    const auto writeTaggedWav = [](const QString &path, const char *artist, const char *album,
+        const char *title, const char *trackPos, const char *date, const char *ratingTag, const char *fmpsTag) -> bool {
+        if (!QDir().mkpath(QFileInfo(path).absolutePath())) return false;
+        {
+            QFile file(path);
+            if (!file.open(QIODevice::WriteOnly)) return false;
+            QDataStream stream(&file);
+            stream.setByteOrder(QDataStream::LittleEndian);
+            constexpr quint32 rate = 8000;
+            constexpr quint32 bytes = rate * 2;
+            stream.writeRawData("RIFF", 4);
+            stream << quint32{36 + bytes};
+            stream.writeRawData("WAVEfmt ", 8);
+            stream << quint32{16} << quint16{1} << quint16{1} << rate << quint32{rate * 2} << quint16{2} << quint16{16};
+            stream.writeRawData("data", 4);
+            stream << bytes;
+            stream.writeRawData(QByteArray(bytes, '\0').constData(), bytes);
+            if (stream.status() != QDataStream::Ok) return false;
+        }
+        const auto native = QFile::encodeName(path);
+        TagLib::FileRef file(native.constData(), false);
+        if (file.isNull()) return false;
+        TagLib::PropertyMap tags;
+        tags.insert("TITLE", TagLib::String(title));
+        tags.insert("ARTIST", TagLib::String(artist));
+        tags.insert("ALBUMARTIST", TagLib::String(artist));
+        tags.insert("ALBUM", TagLib::String(album));
+        tags.insert("TRACKNUMBER", TagLib::String(trackPos));
+        tags.insert("DISCNUMBER", TagLib::String("1/1"));
+        tags.insert("DATE", TagLib::String(date));
+        if (ratingTag && *ratingTag) tags.insert("RATING", TagLib::String(ratingTag));
+        if (fmpsTag && *fmpsTag) tags.insert("FMPS_RATING", TagLib::String(fmpsTag));
+        return file.file()->setProperties(tags).isEmpty() && file.file()->save();
+    };
+
+    const auto root = media.filePath(u"Library"_s);
+    // Display albums (core-obs-album/*) under one artist:
+    const auto obs1Track1 = root + u"/ObsOne/01.wav"_s;
+    const auto obs1Track2 = root + u"/ObsOne/02.wav"_s;
+    const auto obs1Track3 = root + u"/ObsOne/03.wav"_s;
+    const auto obs2Track1 = root + u"/ObsTwo/01.wav"_s;
+    const auto obs2Track2 = root + u"/ObsTwo/02.wav"_s;
+    QVERIFY(writeTaggedWav(obs1Track1, "Obs Artist", "First Obs", "Obs 1 Track 1", "1/3", "2020", "80", nullptr));
+    QVERIFY(writeTaggedWav(obs1Track2, "Obs Artist", "First Obs", "Obs 1 Track 2", "2/3", "2020", "90", nullptr));
+    QVERIFY(writeTaggedWav(obs1Track3, "Obs Artist", "First Obs", "Obs 1 Track 3", "3/3", "2020", "100", nullptr));
+    QVERIFY(writeTaggedWav(obs2Track1, "Obs Artist", "Second Obs", "Obs 2 Track 1", "1/2", "2019", nullptr, "0.80"));
+    QVERIFY(writeTaggedWav(obs2Track2, "Obs Artist", "Second Obs", "Obs 2 Track 2", "2/2", "2019", nullptr, nullptr));
+
+    // Concrete held release_* edition with duplicate file copies on slot 1:
+    EditionFixture heldEdition;
+    heldEdition.firstCopies = {root + u"/Held/01-copy-a.wav"_s, root + u"/Held/01-copy-b.wav"_s};
+    heldEdition.second = root + u"/Held/02.wav"_s;
+    for (const auto &copyPath : heldEdition.firstCopies)
+        QVERIFY(taggedAudio(copyPath, "", "Held Opening", "1/2", "1/1"));
+    QVERIFY(taggedAudio(heldEdition.second, "", "Held Second", "2/2", "1/1"));
+    QVERIFY(seedEditions(stores.profile(), generation, root, {heldEdition}));
+
+    const auto factory = [] { return new RuntimeTest::InertPlayback; };
+    NavigationFixture desktop(factory, RuntimeHost::Mode::Threaded);
+    QVERIFY2(desktop.start({}, 10000, &generation), qPrintable(desktop.startupError()));
+    desktop.client()->post([root](AppCore &core) { QVERIFY(core.database()->saveScanRoot(scanRoot(root))); });
+    QVERIFY(desktop.drain());
+    desktop.showWindow();
+    desktop.window()->resize(1160, 760);
+    QVERIFY(awaitScan(desktop, root));
+
+    const auto submitCore = [&](domain::CoreCommand command) -> bool {
+        auto done = std::make_shared<std::atomic_bool>(false);
+        auto ok = std::make_shared<std::atomic_bool>(false);
+        desktop.client()->post([command = std::move(command), done, ok](AppCore &core) mutable {
+            const auto sent = core.m_catalogueOwner->submit(&core, std::move(command),
+                [done, ok](domain::CoreResult<domain::CoreCommandOutcome> result) {
+                    ok->store(result.has_value());
+                    done->store(true);
+                });
+            if (!sent) done->store(true);
+        });
+        return QTest::qWaitFor([&] { return done->load(); }, 5000) && ok->load();
+    };
+    const auto readCatalogue = [&](LibraryReader::CatalogueQuery query) -> Reply {
+        QObject req;
+        auto reply = std::make_shared<std::optional<Reply>>();
+        desktop.reader()->localCatalogue(&req, 1, std::move(query), [reply](auto r) { *reply = std::move(r); });
+        if (!QTest::qWaitFor([&] { return reply->has_value(); }, 10000))
+            return Reply{.error = {u"timeout"_s, u"Catalogue read timed out"_s}};
+        return std::move(**reply);
+    };
+
+    const auto artistsReply = readCatalogue({Page::Artists});
+    QVERIFY2(artistsReply.ok(), qPrintable(artistsReply.error.message));
+    QString obsArtistKey;
+    QString heldArtistKey;
+    for (const auto &artist : artistsReply.value->artists) {
+        if (artist.name == u"Obs Artist"_s) obsArtistKey = artist.browseId;
+        if (artist.browseId == u"core-artist/"_s + heldEdition.artist) heldArtistKey = artist.browseId;
+    }
+    QVERIFY(!obsArtistKey.isEmpty());
+    QVERIFY(!heldArtistKey.isEmpty());
+
+    const auto installation = *domain::CoreStore::open(pair->corePath())->installation();
+    const auto obsTracksReply = readCatalogue({Page::Tracks, obsArtistKey});
+    QVERIFY2(obsTracksReply.ok(), qPrintable(obsTracksReply.error.message));
+    QString obs1Track2Rec;
+    QString obs1Track3Rec;
+    for (const auto &track : obsTracksReply.value->tracks) {
+        if (track.path == obs1Track2) obs1Track2Rec = track.localCatalogue->recording;
+        if (track.path == obs1Track3) obs1Track3Rec = track.localCatalogue->recording;
+    }
+    QVERIFY(!obs1Track2Rec.isEmpty());
+    QVERIFY(!obs1Track3Rec.isEmpty());
+
+    // Set Core rating=40 on obs1Track2 (overrides file tag 90) and explicitly Clear obs1Track3 (must not resurrect tag 100).
+    QVERIFY(submitCore({md::TypeId::mint("edit").format(),
+        domain::EditAnnotation{installation.listener, obs1Track2Rec.toStdString(), 100, domain::RatingEdit{40}}, {}}));
+    QVERIFY(submitCore({md::TypeId::mint("edit").format(),
+        domain::EditAnnotation{installation.listener, obs1Track3Rec.toStdString(), 101, domain::RatingEdit{std::nullopt}}, {}}));
+
+    // 1. Verify Page::Albums track-average calculation on core-obs-album/* display albums.
+    {
+        const auto albumsReply = readCatalogue({Page::Albums, obsArtistKey});
+        QVERIFY2(albumsReply.ok(), qPrintable(albumsReply.error.message));
+        QCOMPARE(albumsReply.value->albums.size(), 2);
+        const Album *firstObs = nullptr;
+        const Album *secondObs = nullptr;
+        for (const auto &album : albumsReply.value->albums) {
+            QVERIFY2(album.browseId.startsWith(u"core-obs-album/"_s), qPrintable(album.browseId));
+            if (album.title == u"First Obs"_s) firstObs = &album;
+            if (album.title == u"Second Obs"_s) secondObs = &album;
+        }
+        QVERIFY(firstObs && secondObs);
+        QCOMPARE(firstObs->knownRatingCount, 2);
+        QCOMPARE(firstObs->averageRating0To100, 60);
+        QCOMPARE(firstObs->effectiveRating0To100, 60);
+        QVERIFY(!firstObs->hasUserRating);
+
+        QCOMPARE(secondObs->knownRatingCount, 1);
+        QCOMPARE(secondObs->averageRating0To100, 80);
+        QCOMPARE(secondObs->effectiveRating0To100, 80);
+        QVERIFY(!secondObs->hasUserRating);
+    }
+
+    // 2. Verify concrete release_* precedence (Unobserved -> track average, Set -> explicit, Cleared -> unset)
+    //    and multi-copy slot deduplication.
+    QVERIFY(submitCore({md::TypeId::mint("edit").format(),
+        domain::EditAnnotation{installation.listener, heldEdition.recording1.toStdString(), 110, domain::RatingEdit{100}}, {}}));
+    QVERIFY(submitCore({md::TypeId::mint("edit").format(),
+        domain::EditAnnotation{installation.listener, heldEdition.recording2.toStdString(), 111, domain::RatingEdit{40}}, {}}));
+    {
+        const auto heldAlbums = readCatalogue({Page::Albums, heldArtistKey});
+        QVERIFY2(heldAlbums.ok(), qPrintable(heldAlbums.error.message));
+        QCOMPARE(heldAlbums.value->albums.size(), 1);
+        const auto &album = heldAlbums.value->albums.first();
+        QCOMPARE(album.browseId, heldEdition.release);
+        QCOMPARE(album.trackCount, 2);
+        QCOMPARE(album.knownRatingCount, 2);
+        QCOMPARE(album.averageRating0To100, 70);
+        QCOMPARE(album.effectiveRating0To100, 70);
+        QVERIFY(!album.hasUserRating);
+    }
+    QVERIFY(submitCore({md::TypeId::mint("edit").format(),
+        domain::EditAnnotation{installation.listener, heldEdition.release.toStdString(), 120, domain::RatingEdit{90}}, {}}));
+    {
+        const auto heldAlbums = readCatalogue({Page::Albums, heldArtistKey});
+        QVERIFY2(heldAlbums.ok(), qPrintable(heldAlbums.error.message));
+        const auto &album = heldAlbums.value->albums.first();
+        QCOMPARE(album.averageRating0To100, 70);
+        QCOMPARE(album.effectiveRating0To100, 90);
+        QVERIFY(album.hasUserRating);
+    }
+    QVERIFY(submitCore({md::TypeId::mint("edit").format(),
+        domain::EditAnnotation{installation.listener, heldEdition.release.toStdString(), 121, domain::RatingEdit{std::nullopt}}, {}}));
+    {
+        const auto heldAlbums = readCatalogue({Page::Albums, heldArtistKey});
+        QVERIFY2(heldAlbums.ok(), qPrintable(heldAlbums.error.message));
+        const auto &album = heldAlbums.value->albums.first();
+        QCOMPARE(album.averageRating0To100, 70);
+        QCOMPARE(album.effectiveRating0To100, Rating::unset);
+        QVERIFY(!album.hasUserRating);
+    }
+
+    // 3. Verify AlbumGrid sorting by Rating and live refresh in AlbumGrid + MusicExplorerView without collapsing.
+    auto *sidebar = desktop.window()->findChild<ArtistSidebar *>();
+    auto *grid = desktop.window()->findChild<AlbumGrid *>();
+    auto *sync = desktop.window()->findChild<RatingSyncController *>();
+    QVERIFY(sidebar && grid && sync);
+    sync->setEditDebounceMs(0);
+
+    grid->applyViewSettingsJson(uR"({"sortField":"rating","sortDescending":true})"_s);
+    QTRY_VERIFY(sidebar->selectArtist(obsArtistKey));
+    sidebar->activateCurrentArtist();
+    QTRY_COMPARE(grid->rowCount(), 2);
+
+    QTRY_COMPARE(grid->model()->index(0, 0).data(Qt::UserRole).toString(), u"Second Obs"_s);
+    QCOMPARE(grid->model()->index(1, 0).data(Qt::UserRole).toString(), u"First Obs"_s);
+    QCOMPARE(grid->model()->index(0, 0).data(Qt::UserRole + 2).toInt(), 80);
+    QCOMPARE(grid->model()->index(1, 0).data(Qt::UserRole + 2).toInt(), 60);
+    QVERIFY(grid->model()->index(0, 0).data(Qt::ToolTipRole).toString().contains(u"80/100"_s));
+    QVERIFY(grid->model()->index(1, 0).data(Qt::ToolTipRole).toString().contains(u"60/100"_s));
+
+    QVERIFY(triggerShortcut(desktop.window(), u"2"_s));
+    QTRY_VERIFY(desktop.window()->findChild<MusicExplorerView *>());
+    auto *explorer = desktop.window()->findChild<MusicExplorerView *>();
+    QTRY_COMPARE(explorer->rowCount(), 2);
+
+    QString firstObsKey;
+    for (int row = 0; row < grid->rowCount(); ++row) {
+        if (grid->model()->index(row, 0).data(Qt::UserRole).toString() == u"First Obs"_s) {
+            firstObsKey = grid->model()->index(row, 0).data(Qt::UserRole + 15).toString();
+            break;
+        }
+    }
+    QVERIFY(!firstObsKey.isEmpty());
+    explorer->selectAlbumTitle(firstObsKey, true);
+    QTRY_COMPARE(explorer->expandedPanelCountForTests(), 1);
+    QTRY_COMPARE(explorer->expandedAlbumKey(), firstObsKey);
+    QTRY_COMPARE(explorer->trackRowCount(), 3);
+
+    Track targetTrack;
+    int targetRow = -1;
+    for (int row = 0; row < explorer->trackRowCount(); ++row) {
+        const Track candidate = panelTrack(explorer->inlineTrackTableForTests(), row);
+        if (candidate.path == obs1Track2) {
+            targetTrack = candidate;
+            targetRow = row;
+            break;
+        }
+    }
+    QVERIFY(targetRow >= 0);
+    explorer->inlineTrackTableForTests()->setCurrentRow(targetRow);
+    QCOMPARE(explorer->inlineTrackTableForTests()->currentRow(), targetRow);
+
+    // Rate track 2 from 40 to 100; First Obs average becomes (80 + 100) / 2 = 90.
+    emit explorer->inlineTrackTableForTests()->trackRatingChanged(targetTrack, 100);
+    QTRY_VERIFY_WITH_TIMEOUT(!sync->hasPendingEdits(), 5000);
+
+    // Verify AlbumGrid re-sorts First Obs (90) above Second Obs (80) and MusicExplorerView updates live without collapsing.
+    QTRY_COMPARE_WITH_TIMEOUT(grid->model()->index(0, 0).data(Qt::UserRole + 15).toString(), firstObsKey, 5000);
+    QCOMPARE(grid->model()->index(0, 0).data(Qt::UserRole + 2).toInt(), 90);
+    QVERIFY(grid->model()->index(0, 0).data(Qt::ToolTipRole).toString().contains(u"90/100"_s));
+    QTRY_VERIFY_WITH_TIMEOUT([&] {
+        for (int row = 0; row < explorer->rowCount(); ++row) {
+            auto *card = explorer->cardWidgetForTests(row);
+            if (card && card->toolTip().contains(u"3 tracks"_s) && card->toolTip().contains(u"90/100"_s))
+                return true;
+        }
+        return false;
+    }(), 5000);
+    QCOMPARE(explorer->expandedPanelCountForTests(), 1);
+    QCOMPARE(explorer->expandedAlbumKey(), firstObsKey);
+    const int afterRow = explorer->inlineTrackTableForTests()->currentRow();
+    QVERIFY(afterRow >= 0);
+    const Track currentAfter = panelTrack(explorer->inlineTrackTableForTests(), afterRow);
+    QCOMPARE(currentAfter.path, obs1Track2);
+    QCOMPARE(currentAfter.effectiveRating0To100, 100);
+
+    // 4. Direct committed EditAnnotation and EditLocalRating commands live-refresh
+    //    the already-open AlbumGrid and MusicExplorerView (including expanded inline
+    //    track rows even when album sort order stays unchanged).
+    explorer->applyAlbumGridViewSettingsJson(uR"({"sortField":"title","sortDescending":false})"_s);
+    QCOMPARE(explorer->expandedPanelCountForTests(), 1);
+    QCOMPARE(explorer->expandedAlbumKey(), firstObsKey);
+    QTRY_COMPARE_WITH_TIMEOUT(panelTrack(explorer->inlineTrackTableForTests(),
+        explorer->inlineTrackTableForTests()->currentRow()).path, obs1Track2, 5000);
+    QCOMPARE(panelTrack(explorer->inlineTrackTableForTests(),
+        explorer->inlineTrackTableForTests()->currentRow()).effectiveRating0To100, 100);
+
+    QVERIFY(submitCore({md::TypeId::mint("edit").format(),
+        domain::EditAnnotation{installation.listener, obs1Track2Rec.toStdString(), 150, domain::RatingEdit{20}}, {}}));
+    QTRY_COMPARE_WITH_TIMEOUT(grid->model()->index(0, 0).data(Qt::UserRole).toString(), u"Second Obs"_s, 5000);
+    QCOMPARE(grid->model()->index(1, 0).data(Qt::UserRole + 15).toString(), firstObsKey);
+    QCOMPARE(grid->model()->index(1, 0).data(Qt::UserRole + 2).toInt(), 50);
+    QTRY_VERIFY_WITH_TIMEOUT([&] {
+        for (int row = 0; row < explorer->rowCount(); ++row) {
+            auto *card = explorer->cardWidgetForTests(row);
+            if (card && card->toolTip().contains(u"3 tracks"_s) && card->toolTip().contains(u"50/100"_s))
+                return true;
+        }
+        return false;
+    }(), 5000);
+    QCOMPARE(explorer->expandedPanelCountForTests(), 1);
+    QCOMPARE(explorer->expandedAlbumKey(), firstObsKey);
+    QTRY_COMPARE_WITH_TIMEOUT([&] {
+        const int row = explorer->inlineTrackTableForTests()->currentRow();
+        return row >= 0 ? panelTrack(explorer->inlineTrackTableForTests(), row).effectiveRating0To100 : -2;
+    }(), 20, 5000);
+    QCOMPARE(panelTrack(explorer->inlineTrackTableForTests(),
+        explorer->inlineTrackTableForTests()->currentRow()).path, obs1Track2);
+
+    explorer->applyAlbumGridViewSettingsJson(uR"({"sortField":"rating","sortDescending":true})"_s);
+    {
+        const auto core = domain::CoreStore::open(pair->corePath());
+        QVERIFY(core);
+        const auto nativePath = QFile::encodeName(obs1Track2).toStdString();
+        auto selection = core->ratingSelection(nativePath);
+        QVERIFY(selection && *selection);
+        const auto witness = scanPathWitness(nativePath);
+        QVERIFY(witness);
+        (*selection)->selectedSource = *witness;
+        QVERIFY(submitCore({md::TypeId::mint("edit").format(),
+            domain::EditLocalRating{**selection, 160, domain::RatingEdit{100}}, {}}));
+    }
+    QTRY_COMPARE_WITH_TIMEOUT(grid->model()->index(0, 0).data(Qt::UserRole + 15).toString(), firstObsKey, 5000);
+    QCOMPARE(grid->model()->index(0, 0).data(Qt::UserRole + 2).toInt(), 90);
+    QTRY_VERIFY_WITH_TIMEOUT([&] {
+        for (int row = 0; row < explorer->rowCount(); ++row) {
+            auto *card = explorer->cardWidgetForTests(row);
+            if (card && card->toolTip().contains(u"3 tracks"_s) && card->toolTip().contains(u"90/100"_s))
+                return true;
+        }
+        return false;
+    }(), 5000);
+    QCOMPARE(explorer->expandedPanelCountForTests(), 1);
+    QCOMPARE(explorer->expandedAlbumKey(), firstObsKey);
+    QTRY_COMPARE_WITH_TIMEOUT([&] {
+        const int row = explorer->inlineTrackTableForTests()->currentRow();
+        return row >= 0 ? panelTrack(explorer->inlineTrackTableForTests(), row).effectiveRating0To100 : -2;
+    }(), 100, 5000);
+    QCOMPARE(panelTrack(explorer->inlineTrackTableForTests(),
+        explorer->inlineTrackTableForTests()->currentRow()).path, obs1Track2);
+
+    // 5. A rejected pending release edit must reconcile against a concurrent direct
+    //    Core commit rather than reverting open album views to the stale pre-edit state.
+    QTRY_VERIFY(sidebar->selectArtist(heldArtistKey));
+    sidebar->activateCurrentArtist();
+    QTRY_COMPARE(grid->rowCount(), 1);
+    QTRY_COMPARE(grid->model()->index(0, 0).data(Qt::UserRole + 2).toInt(), Rating::unset);
+    QTRY_COMPARE(explorer->rowCount(), 1);
+
+    sync->setEditDebounceMs(5000);
+    sync->applyReleaseRating(heldEdition.release, 70);
+    QTRY_COMPARE(grid->model()->index(0, 0).data(Qt::UserRole + 2).toInt(), 70);
+    QVERIFY(sync->hasPendingEdits());
+    // Fence the reader lane so personalAnnotations initialization captures the Cleared head before the direct write.
+    QVERIFY(readCatalogue({Page::Albums, heldArtistKey}).ok());
+    QTest::qWait(50);
+
+    QVERIFY(submitCore({md::TypeId::mint("edit").format(),
+        domain::EditAnnotation{installation.listener, heldEdition.release.toStdString(), 170, domain::RatingEdit{20}}, {}}));
+    QVERIFY(desktop.drain());
+    QCOMPARE(grid->model()->index(0, 0).data(Qt::UserRole + 2).toInt(), 70);
+
+    desktop.window()->statusBar()->clearMessage();
+    sync->flushPendingEdits(false);
+    QTRY_VERIFY_WITH_TIMEOUT(!sync->hasPendingEdits(), 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(desktop.window()->statusBar()->currentMessage().contains(u"could not be saved"_s), 5000);
+    QTRY_COMPARE_WITH_TIMEOUT(grid->model()->index(0, 0).data(Qt::UserRole + 2).toInt(), 20, 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(explorer->cardWidgetForTests(0)->toolTip().contains(u"20/100"_s), 5000);
+
+    QVERIFY(desktop.shutdown());
 }
 
 QTEST_MAIN(LocalFileExplorerTest)

@@ -1064,6 +1064,88 @@ CoreResult<void> CoreStore::visitLocalFile(std::string_view path, const FilePlac
     });
 }
 
+CoreResult<void> CoreStore::visitLocalFileRatingArchives(std::span<const FilePlacementHandle> files,
+    const std::function<void(std::size_t index, musicdata::ByteView archive, std::int64_t archiveSize)> &visit,
+    const std::function<bool()> &cancelled) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < scannerSourceSchemaVersion)
+            fail(CoreErrorCode::MigrationRequired, "Local file browsing requires a Core schema upgrade");
+        DirectoryReadCancellation cancel(db->sql, cancelled);
+        cancel.check();
+        if (files.empty()) return;
+
+        const std::string captureJoin = db->version == scannerSourceSchemaVersion
+            ? std::string(currentCapture) + " AND c.version=p.version"
+            : std::string(currentCapture) + R"( AND (c.version=p.version OR EXISTS (
+                SELECT 1 FROM ops_binding_content prior WHERE prior.file_rid=c.file_rid
+                AND prior.version=c.version AND prior.file_device IS NOT NULL)))";
+        Query placement(db->sql, "SELECT c.file_rid,c.evidence FROM identity i JOIN ops_file_placement p ON p.file_rid=i.rid "
+            "JOIN ops_file_root r ON r.root=p.root JOIN ops_file_capture c ON " + captureJoin
+            + " WHERE i.public_id=?1 AND p.version>=?2 AND " + std::string(eligiblePlacement)
+            + " AND " + std::string(availableRoot));
+        Query evidenceBody(db->sql, "SELECT r.body FROM identity i JOIN record r ON r.rid=i.rid WHERE i.public_id=?1");
+        Query archiveRow(db->sql, "SELECT c.archive,c.archive_size FROM ops_file_capture c WHERE c.file_rid=?1");
+
+        const auto containsBytes = [](musicdata::ByteView haystack, std::string_view needle) {
+            if (needle.empty() || haystack.size() < needle.size()) return false;
+            const auto found = std::search(haystack.begin(), haystack.end(), needle.begin(), needle.end(),
+                [](std::uint8_t a, char b) { return a == static_cast<std::uint8_t>(b); });
+            return found != haystack.end();
+        };
+        const auto containsAsciiCaseInsensitive = [](musicdata::ByteView haystack, std::string_view needle) {
+            if (needle.empty() || haystack.size() < needle.size()) return false;
+            const auto lower = [](std::uint8_t ch) -> std::uint8_t {
+                return (ch >= 'A' && ch <= 'Z') ? static_cast<std::uint8_t>(ch + ('a' - 'A')) : ch;
+            };
+            const auto found = std::search(haystack.begin(), haystack.end(), needle.begin(), needle.end(),
+                [&](std::uint8_t a, char b) { return lower(a) == lower(static_cast<std::uint8_t>(b)); });
+            return found != haystack.end();
+        };
+
+        std::map<std::string, bool, std::less<>> evidenceMayHaveRating;
+        for (std::size_t index = 0; index < files.size(); ++index) {
+            cancel.check();
+            const auto &handle = files[index];
+            placement.bindText(1, handle.file);
+            placement.bindInteger(2, handle.version);
+            if (!placement.next()) {
+                placement.reset();
+                continue;
+            }
+            const RowId fileRid = placement.integer(0);
+            const std::string evidenceId(placement.text(1));
+            placement.reset();
+
+            bool mayHaveRating = true;
+            if (!evidenceId.empty()) {
+                if (const auto cached = evidenceMayHaveRating.find(evidenceId); cached != evidenceMayHaveRating.end()) {
+                    mayHaveRating = cached->second;
+                } else {
+                    evidenceBody.bindText(1, evidenceId);
+                    if (evidenceBody.next()) {
+                        const auto body = evidenceBody.bytes(0);
+                        if (containsBytes(body, "org.muzaiten.file-tags"))
+                            mayHaveRating = containsAsciiCaseInsensitive(body, "rating");
+                    }
+                    evidenceBody.reset();
+                    evidenceMayHaveRating.emplace(evidenceId, mayHaveRating);
+                }
+            }
+            if (!mayHaveRating) continue;
+
+            archiveRow.bindInteger(1, fileRid);
+            if (archiveRow.next()) {
+                const auto raw = archiveRow.bytes(0);
+                const auto rawSize = archiveRow.integer(1);
+                if (!raw.empty() && rawSize > 0) visit(index, raw, rawSize);
+            }
+            archiveRow.reset();
+        }
+    });
+}
+
 CoreResult<std::string> CoreStore::currentObservedRecordingForPath(std::string_view path) const
 {
     return storeResult([&]() -> std::string {
