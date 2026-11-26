@@ -276,6 +276,7 @@ private slots:
     void stopAfterJitRadioLeavesQueueStopped();
     void stopAfterExhaustionDisarms();
     void declinedDsdUnderRepeatAllStopsInsteadOfLooping();
+    void inactiveShufflePercentPreservesGaplessHandoff();
 
 private:
     // A natural end as the backend reports it: the preloaded row takes over
@@ -2453,6 +2454,51 @@ void PlayerCoreTest::providerInstalledAfterPreparingIsConsulted()
     });
     m_core->next();
     QCOMPARE(m_core->currentTrack().path, QStringLiteral("/lib"));
+}
+
+void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
+{
+    // Changing a shuffle percentage that does not govern the active mode must
+    // preserve the already-valid gapless preload and let preparedTrackStarted
+    // commit without stopping or restarting the successor.
+    const auto verifyPreserved = [&](ShuffleMode mode, bool radioActive, auto mutateInactive) {
+        m_backend->playedUrls.clear();
+        m_backend->preparedUrls.clear();
+        m_backend->stopCalls = 0;
+        m_core->setRadioActive(false);
+        m_core->setShuffleMode(mode);
+        m_core->setLibraryShufflePercent(0);
+        m_core->setRadioShufflePercent(0);
+        m_core->resetQueue(makeTracks({"/a", "/b"}));
+        if (radioActive) m_core->setRadioActive(true);
+        m_core->playAt(0);
+        QCOMPARE(m_backend->playedUrls.size(), 1);
+        QCOMPARE(m_backend->preparedUrls.last(), QUrl::fromLocalFile("/b"));
+        QCOMPARE(m_backend->stopCalls, 0);
+
+        mutateInactive();
+        emit m_backend->preparedTrackStarted();
+
+        QCOMPARE(m_core->currentTrack().path, QStringLiteral("/b"));
+        QCOMPARE(m_core->queueIndex(), 1);
+        QCOMPARE(m_backend->stopCalls, 0);
+        QCOMPARE(m_backend->playedUrls.size(), 1);
+    };
+
+    verifyPreserved(ShuffleMode::Off, false, [&] {
+        m_core->setLibraryShufflePercent(100);
+        m_core->setRadioShufflePercent(100);
+    });
+    verifyPreserved(ShuffleMode::Library, false, [&] {
+        m_core->setRadioShufflePercent(100);
+    });
+    verifyPreserved(ShuffleMode::Radio, false, [&] {
+        m_core->setLibraryShufflePercent(100);
+    });
+    verifyPreserved(ShuffleMode::Library, true, [&] {
+        m_core->setLibraryShufflePercent(100);
+        m_core->setRadioShufflePercent(100);
+    });
 }
 
 QTEST_GUILESS_MAIN(PlayerCoreTest)

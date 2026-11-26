@@ -1885,8 +1885,12 @@ void PlayerCore::setRadioActive(bool active)
 
 PlayerCore::DecisionContext PlayerCore::decisionContext() const
 {
-    return {m_queueIndex, m_queueRevision, m_shuffleMode, m_libraryShufflePercent,
-            m_radioShufflePercent, m_radioActive, !m_shuffleForward.isEmpty()};
+    const int effectiveLibraryPercent = (!m_radioActive && m_shuffleMode == ShuffleMode::Library)
+        ? m_libraryShufflePercent : 0;
+    const int effectiveRadioPercent = (!m_radioActive && m_shuffleMode == ShuffleMode::Radio)
+        ? m_radioShufflePercent : 0;
+    return {m_queueIndex, m_queueRevision, m_shuffleMode, effectiveLibraryPercent,
+            effectiveRadioPercent, m_radioActive, !m_shuffleForward.isEmpty()};
 }
 
 PlayerCore::AutoNext PlayerCore::decideAutoNext(ShufflePull pull)
