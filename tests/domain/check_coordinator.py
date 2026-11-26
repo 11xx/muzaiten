@@ -155,7 +155,7 @@ def migration(client):
     assert state(client.file, "PRAGMA user_version", "SELECT * FROM ops_command", "PRAGMA foreign_key_check") == [
         [(20,)], [], []]
     assert state(client.history, "PRAGMA user_version", "SELECT * FROM history_runtime", "PRAGMA foreign_key_check") == [
-        [(8,)], [], []]
+        [(9,)], [], []]
     print("Core 3 and History 1 upgraded under lease with original Core rows, trust, frontier and pair identities")
 
 
@@ -381,6 +381,10 @@ def main(coordinator, caller, codec, native, reference=None):
         overlap.admit("seed", row("recording"))
         print(overlap.owner("lifecycle", RECORDING))
         assert state(overlap.file, "SELECT client_id FROM ops_command ORDER BY client_id")[0][0] == ("close-drain",)
+        observers = client("observers")
+        observers.owner("init")
+        observers.admit("seed", row("recording"))
+        print(observers.owner("transient-observers", RECORDING))
         edit_oracle(client("edit"), Fixture(codec), native, reference, root)
         measure(client("cost"))
 

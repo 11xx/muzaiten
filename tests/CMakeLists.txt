@@ -56,7 +56,7 @@ add_test(NAME test_extension_destination COMMAND test_extension_destination jour
     artworkCache artworkJourney artworkOwnership artworkVisibleWindow)
 set_tests_properties(test_extension_destination PROPERTIES
     TIMEOUT 50 ENVIRONMENT "MUZAITEN_DESTINATION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_destination_fixture.py")
-add_test(NAME test_now_playing_artwork COMMAND test_extension_destination nowPlayingArtwork)
+add_test(NAME test_now_playing_artwork COMMAND test_extension_destination nowPlayingArtwork shutdownRetiresPlaybackArtwork)
 set_tests_properties(test_now_playing_artwork PROPERTIES TIMEOUT 50 ENVIRONMENT
     "MUZAITEN_DESTINATION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_destination_fixture.py;MUZAITEN_DEMO_SILENT_AUDIO=1")
 
@@ -585,6 +585,14 @@ target_link_libraries(test_scrobble_destinations PRIVATE muzaiten_scrobble muzai
 target_compile_features(test_scrobble_destinations PRIVATE cxx_std_26)
 add_test(NAME test_scrobble_destinations COMMAND test_scrobble_destinations)
 
+add_executable(test_scrobble_sessions
+    test_scrobble_sessions.cpp
+)
+target_include_directories(test_scrobble_sessions PRIVATE ../src)
+target_link_libraries(test_scrobble_sessions PRIVATE muzaiten_runtime Qt6::Core Qt6::Sql Qt6::Test)
+target_compile_features(test_scrobble_sessions PRIVATE cxx_std_26)
+add_test(NAME test_scrobble_sessions COMMAND test_scrobble_sessions)
+
 add_executable(test_scrobblers_panel
     test_scrobblers_panel.cpp
 )
@@ -929,6 +937,14 @@ target_compile_features(test_ipc_server PRIVATE cxx_std_26)
 add_test(NAME test_ipc_server COMMAND test_ipc_server)
 set_tests_properties(test_ipc_server PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
+add_executable(test_shutdown_signal_guard
+    test_shutdown_signal_guard.cpp
+)
+target_include_directories(test_shutdown_signal_guard PRIVATE ../src)
+target_link_libraries(test_shutdown_signal_guard PRIVATE muzaiten_core Qt6::Core Qt6::Test)
+target_compile_features(test_shutdown_signal_guard PRIVATE cxx_std_26)
+add_test(NAME test_shutdown_signal_guard COMMAND test_shutdown_signal_guard)
+
 add_executable(test_idle_release_controller
     test_idle_release_controller.cpp
 )
@@ -994,7 +1010,7 @@ target_link_libraries(test_local_file_explorer PRIVATE muzaiten_app muzaiten_ui_
     PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET})
 target_compile_features(test_local_file_explorer PRIVATE cxx_std_26)
 add_test(NAME test_local_file_explorer COMMAND test_local_file_explorer
-    selectedDesktopJourney pendingExplorerPlaybackRefusalAndSupersession measuredNarrowAndWideReads selectedCataloguePanels freshAlbum selectedSearch personalRatingControls)
+    selectedDesktopJourney pendingExplorerPlaybackRefusalAndSupersession measuredNarrowAndWideReads selectedCataloguePanels freshAlbum selectedSearch personalRatingControls playerBarPersonalEditsSurviveFrontierAdvances)
 add_test(NAME test_large_catalogue_projection COMMAND test_local_file_explorer largeCatalogueProjection)
 set_tests_properties(test_large_catalogue_projection PROPERTIES TIMEOUT 90)
 add_test(NAME test_selected_mpd_import COMMAND test_local_file_explorer selectedMpdImport)

@@ -163,6 +163,12 @@ def vault_run(binary, fixture, root, app):
     child(binary, fixture, "vaultAfterDelete", app)
     child(binary, fixture, "sessionToVault", root / "session-copy")
     competing_writes(binary, fixture, root / "file-probe")
+    perm_root = root / "perm-probe"
+    perm_root.mkdir(mode=0o700)
+    child(binary, fixture, "stateDirPermissionsAndVault", perm_root)
+    notify_root = root / "notify-probe"
+    notify_root.mkdir(mode=0o700)
+    child(binary, fixture, "openVaultNotifications", notify_root)
 
 
 def inside(binary, fixture, kind, preload, root):
@@ -173,6 +179,14 @@ def inside(binary, fixture, kind, preload, root):
     if kind == "fake":
         child(binary, fixture, "keyringFaults", app)
         child(binary, fixture, "retainedAfterFaults", app)
+        child(binary, fixture, "volatileKeyringProbe", root / "volatile")
+        child(binary, fixture, "hostFailedDisconnectAndRemovalRestorePermit", root / "permit-restore")
+        child(binary, fixture, "ordinaryLastFmDrawerPlaceholdersAndFrontendHygiene", root / "lastfm-drawer")
+        child(binary, fixture, "ordinaryEnvironmentOnlyListenBrainzDisconnectDialog", root / "env-only-dialog")
+        child(binary, fixture, "confirmedOfflineDisconnectRetiresStaleHttpFailure", root / "offline-disconnect-retire")
+        child(binary, fixture, "removalHistoryFailureRetiresInFlightStaleHttp401", root / "removal-history-retire")
+        child(binary, fixture, "singleDestinationToggleViaSetScrobbleDestinationsPreservesInFlight", root / "single-dest-toggle")
+        child(binary, fixture, "deniedKeyringReadPreservesInFlightReceiptAcrossBothScrobblers", root / "denied-retry-preserve")
     elif kind == "host-removal":
         keyring_run(binary, fixture, "hostRemovalSurvivesClose", app, LD_PRELOAD=preload,
                     MUZAITEN_TEST_KEYRING_DELETE_GATE=str(root))

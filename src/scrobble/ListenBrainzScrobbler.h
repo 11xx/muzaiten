@@ -9,10 +9,13 @@
 #include <QJsonObject>
 #include <QList>
 #include <QNetworkAccessManager>
+#include <QNetworkReply>
 #include <QObject>
+#include <QPointer>
 #include <QTimer>
 
 #include <memory>
+#include <optional>
 
 class QNetworkReply;
 
@@ -36,6 +39,11 @@ public:
     QString destinationId() const { return m_destinationId; }
 
     void setSessionPermit(ScrobblePermit permit);
+    void retireInFlight();
+    void configureWithPermit(ScrobblePermit permit, const QString &destinationId, const QString &displayName,
+                             const QString &apiRoot, bool enabled, bool uploadAllowed, const QString &token,
+                             const StoreFile &history, const ScrobbleDeliveryPath &delivery = {},
+                             bool preserveSameRouteInFlight = false, bool credentialPending = false);
 
 public slots:
     // Binds this scrobbler to one destination and its credentials.
@@ -82,8 +90,47 @@ private:
         PlayingNow,
         Listen,
     };
+    struct RouteKey {
+        QString destinationId;
+        QString apiRoot;
+        QString token;
+        QString historyPath;
+        ScrobbleDeliveryPath deliveryPath;
+
+        bool operator==(const RouteKey &other) const = default;
+        bool isValid() const
+        {
+            return !destinationId.isEmpty() && !apiRoot.isEmpty() && !token.isEmpty();
+        }
+    };
+    struct CompletedListenOutcome {
+        QStringList submittedIds;
+        int settledCount = 0;
+        int status = 0;
+        QNetworkReply::NetworkError networkError = QNetworkReply::NoError;
+        bool hasRateLimitResetIn = false;
+        qint64 rateLimitResetInSecs = 0;
+    };
+    struct InFlightListen {
+        QPointer<QNetworkReply> reply;
+        ScrobblePermit permit;
+        RouteKey route;
+        QStringList submittedIds;
+        std::optional<CompletedListenOutcome> completed;
+    };
 
     ScrobblePermit m_sessionPermit;
+    std::shared_ptr<InFlightListen> m_inFlightListen;
+    QString m_historyPath;
+    ScrobbleDeliveryPath m_deliveryPath;
+    RouteKey currentRoute() const;
+    bool matchesPausedRoute(const QString &destinationId, const QString &apiRoot, const QString &trimmedToken,
+                            const StoreFile &history, const ScrobbleDeliveryPath &delivery) const;
+    void applyConfiguration(ScrobblePermit permit, const QString &destinationId, const QString &displayName,
+                            const QString &apiRoot, bool enabled, bool uploadAllowed, const QString &token,
+                            const StoreFile &history, const ScrobbleDeliveryPath &delivery,
+                            bool updatePermit, bool preserveSameRouteInFlight, bool credentialPending);
+    void settleCompletedListen();
     bool canUpload() const;
     void submitPlayingNow(const Track &track);
     void submitPlayingNowForTrackStart(const Track &track);

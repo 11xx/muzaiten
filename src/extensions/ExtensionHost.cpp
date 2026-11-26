@@ -344,7 +344,7 @@ public:
     Async::RequestId nextRequest = 0;
     QString error;
     bool initialized = false, storageHealthy = false, backlogsLoaded = false, shuttingDown = false;
-    bool shutdownDraining = false, refreshPending = false, outboxClosed = false, outboxClosing = false;
+    bool shutdownStarting = false, shutdownDraining = false, refreshPending = false, outboxClosed = false, outboxClosing = false;
     bool correlationsDrained = true, shutdownStorageClean = true;
     QTimer maintenance, shutdownTimer, wakeTimer;
     std::vector<std::function<void(bool)>> shutdownDone;
@@ -1932,6 +1932,7 @@ public:
     }
     std::optional<PlaybackArtwork> checkedPlaybackArtwork()
     {
+        if (shuttingDown) return {};
         const auto *source = player ? player->currentServiceArtworkSource() : nullptr;
         if (!source || source->connectionId.isEmpty()) return {};
         auto *entry = find(source->extensionId);
@@ -2331,7 +2332,7 @@ public:
     }
     void checkShutdown()
     {
-        if (shutdownDone.empty()) return;
+        if (shutdownStarting || shutdownDone.empty()) return;
         if (shutdownDraining) {
             bool drainBusy = false;
             for (const auto &[id, entry] : entries) {
@@ -2913,19 +2914,28 @@ void ExtensionHost::shutdown(std::chrono::milliseconds budget, std::function<voi
 {
     if (d->shuttingDown) {
         if (done) d->shutdownDone.push_back(std::move(done));
-        d->checkShutdown();
+        if (!d->shutdownStarting) d->checkShutdown();
         return;
     }
     d->shuttingDown = true;
+    // Defer checkShutdown() until teardown state (deadline, drains, helper
+    // stops) is initialized so synchronous signals emitted during setup cannot
+    // observe a premature shutdown completion.
+    d->shutdownStarting = true;
+    if (done) d->shutdownDone.push_back(std::move(done));
+    const qint64 budgetMs = std::max<qint64>(0, budget.count());
+    d->shutdownDeadline = now() + budgetMs;
+    d->correlationsDrained = !drainCorrelations;
+
+    d->refreshPlaybackArtwork();
+    d->waitingPlaybackCover = {};
+    if (const auto pending = std::exchange(d->playbackCoverRequest, 0)) d->abandonArtwork(pending, u"canceled"_s);
+    d->abandonNavigationArtwork(this, u"canceled"_s);
     for (auto &[id, entry] : d->entries) d->clearLibraryCursors(entry);
     for (const auto &route : d->catalogueRoutes.keys()) d->failCatalogueRoute(route, 0, u"extension_unavailable"_s);
     d->secrets.stop();
     d->maintenance.stop();
     d->wakeTimer.stop();
-    if (done) d->shutdownDone.push_back(std::move(done));
-    const qint64 budgetMs = std::max<qint64>(0, budget.count());
-    d->shutdownDeadline = now() + budgetMs;
-    d->correlationsDrained = !drainCorrelations;
 
     bool hasPermittedDrain = false;
     for (auto &[id, entry] : d->entries) {
@@ -2968,6 +2978,7 @@ void ExtensionHost::shutdown(std::chrono::milliseconds budget, std::function<voi
             self->d->checkShutdown();
         });
     }
+    d->shutdownStarting = false;
     d->checkShutdown();
 }
 QJsonObject ExtensionHost::handleIpc(const QString &command, const QJsonObject &args)

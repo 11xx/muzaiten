@@ -14,5 +14,6 @@ void describePrivateHistory(Value &header, TransformRecords &records, TransformC
 void prunePrivateBundleExtensions(const Value &header, TransformRecords &records, TransformContext &context);
 void projectSharingRecords(Carrier carrier, Value &header, TransformRecords &records, SharingOptions sharing,
     const ExportNames &knownDerived, TransformContext &context);
+void redactSharingExtract(Value &header, TransformRecords &records, TransformContext &context);
 
 }

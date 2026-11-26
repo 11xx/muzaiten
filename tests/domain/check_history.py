@@ -86,9 +86,12 @@ def opening(caller, root):
     assert installation == [first.generation, core[1], installation[2], core[2], "0"]
     assert installation[2].startswith("origin_") and installation[2] != core[2]
     assert int.from_bytes(first.db.read_bytes()[68:72], "big") == 0x4D5A4849
-    assert int.from_bytes(first.db.read_bytes()[60:64], "big") == 8
+    assert int.from_bytes(first.db.read_bytes()[60:64], "big") == 9
     assert int.from_bytes(first.file.read_bytes()[68:72], "big") == 0x4D5A434F
     assert int.from_bytes(first.file.read_bytes()[60:64], "big") == 20
+    with closing(sqlite3.connect(f"{first.db.as_uri()}?mode=ro", uri=True)) as db:
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='history_count_subject'").fetchone()
+        assert db.execute("SELECT 1 FROM sqlite_master WHERE name='ops_history_binding_target'").fetchone()
     assert not (first.root / "data" / "current-generation").exists()
     assert not (first.root / "data" / "history.sqlite").exists()
     before = first.physical()
@@ -173,9 +176,9 @@ def opening(caller, root):
     # The main file still has the supported header while the WAL carries an unsupported version.
     with closing(sqlite3.connect(first.db)) as rogue:
         rogue.execute("PRAGMA wal_autocheckpoint=0")
-        rogue.execute("PRAGMA user_version=9")
+        rogue.execute("PRAGMA user_version=10")
         before = first.physical()
-        assert int.from_bytes(before["history.sqlite"][60:64], "big") == 8
+        assert int.from_bytes(before["history.sqlite"][60:64], "big") == 9
         first.run("history-meta", error="unknown-schema")
         assert first.physical() == before
     print("opening: reservations, version and pairing checks, aliases, read-only reopens")

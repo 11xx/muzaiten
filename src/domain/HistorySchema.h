@@ -10,7 +10,8 @@ inline constexpr unsigned singletonHistorySchemaVersion = 4;
 inline constexpr unsigned runtimeHistorySchemaVersion = 5;
 inline constexpr unsigned timelineHistorySchemaVersion = 6;
 inline constexpr unsigned selectionHistorySchemaVersion = 7;
-inline constexpr unsigned historySchemaVersion = 8;
+inline constexpr unsigned recoveryOccurrenceHistorySchemaVersion = 8;
+inline constexpr unsigned historySchemaVersion = 9;
 
 inline constexpr auto recoveryOccurrenceSchema = R"(CREATE TABLE history_recovery_occurrence(
     listen TEXT PRIMARY KEY REFERENCES history_identity(public_id),

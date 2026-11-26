@@ -838,8 +838,16 @@ bool redactSharing(RecordKind kind, Value &body, Carrier carrier, ValueProfile p
                 admitted = redactPath(value, path, memberDisposition(kind, carrier, entry.path), entry.category);
             }
         });
-        if (!admitted)
+        if (!admitted) {
+            // Optional non-assertion containers without opt<T> (such as trace.added_at)
+            // may be omitted when a required nested member is not admitted.
+            if (kind != Evidence && kind != Annotation && kind != Link && kind != Ext
+                && memberDisposition(kind, carrier, field) == MemberDisposition::Optional) {
+                it = map.erase(it);
+                continue;
+            }
             return false;
+        }
         ++it;
     }
     return true;

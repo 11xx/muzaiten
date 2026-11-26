@@ -3049,6 +3049,8 @@ void validateLegacyDeliveryLedger(const AppPaths::Profile &checkedRuntime, const
     bool hasDeliveryTable = false;
     bool hasMetaTable = false;
     bool hasPendingIndex = false;
+    bool hasBridgePendingOpTable = false;
+    bool hasBridgePendingListenTable = false;
     {
         DeliveryStatement masterQuery;
         if (prepareStatement(
@@ -3071,18 +3073,25 @@ void validateLegacyDeliveryLedger(const AppPaths::Profile &checkedRuntime, const
                 hasMetaTable = true;
             } else if (type == "index" && name == "scrobble_pending" && tblName == "scrobble_delivery") {
                 hasPendingIndex = true;
+            } else if (type == "table" && name == "scrobble_bridge_pending_op" && tblName == "scrobble_bridge_pending_op") {
+                hasBridgePendingOpTable = true;
+            } else if (type == "table" && name == "scrobble_bridge_pending_listen" && tblName == "scrobble_bridge_pending_listen") {
+                hasBridgePendingListenTable = true;
             } else {
                 fail(CoreErrorCode::RecoveryRequired, "The delivery ledger schema is invalid");
             }
         }
     }
 
+    bool bridgePendingOpHasExtendedColumns = false;
     if (!anySchemaObject) {
         if (requireLedger)
             fail(CoreErrorCode::RecoveryRequired, "The delivery ledger has no verified legacy source");
     } else {
-        const bool completeSchema = hasDeliveryTable && hasPendingIndex && hasMetaTable;
-        const bool validPartialPrefix = !requireLedger && hasDeliveryTable && !hasMetaTable;
+        const bool completeSchema = hasDeliveryTable && hasPendingIndex && hasMetaTable
+            && (!hasBridgePendingListenTable || hasBridgePendingOpTable);
+        const bool validPartialPrefix = !requireLedger && hasDeliveryTable && !hasMetaTable
+            && !hasBridgePendingOpTable && !hasBridgePendingListenTable;
         if (!completeSchema && !validPartialPrefix)
             fail(CoreErrorCode::RecoveryRequired, "The delivery ledger schema is invalid");
 
@@ -3093,7 +3102,7 @@ void validateLegacyDeliveryLedger(const AppPaths::Profile &checkedRuntime, const
             std::optional<std::string_view> defaultValue;
             int pk;
         };
-        const auto checkTableColumns = [&](std::string_view pragmaSql, std::span<const ExpectedColumn> expected) {
+        const auto tableColumnsMatch = [&](std::string_view pragmaSql, std::span<const ExpectedColumn> expected) -> bool {
             DeliveryStatement info;
             if (prepareStatement(pragmaSql, info) != SQLITE_OK)
                 fail(CoreErrorCode::RecoveryRequired, "The delivery ledger schema is invalid");
@@ -3110,17 +3119,20 @@ void validateLegacyDeliveryLedger(const AppPaths::Profile &checkedRuntime, const
                 const int pk = sqlite3_column_int(info.stmt, 5);
                 const int hidden = sqlite3_column_int(info.stmt, 6);
                 if (hidden != 0 || matched >= expected.size())
-                    fail(CoreErrorCode::RecoveryRequired, "The delivery ledger schema is invalid");
+                    return false;
                 const auto &want = expected[matched];
                 const bool defaultMatches = want.defaultValue
                     ? (!defaultIsNull && columnText(info.stmt, 4) == *want.defaultValue)
                     : defaultIsNull;
                 if (colName != want.name || colType != want.type || notNull != want.notNull
                     || !defaultMatches || pk != want.pk)
-                    fail(CoreErrorCode::RecoveryRequired, "The delivery ledger schema is invalid");
+                    return false;
                 ++matched;
             }
-            if (matched != expected.size())
+            return matched == expected.size();
+        };
+        const auto checkTableColumns = [&](std::string_view pragmaSql, std::span<const ExpectedColumn> expected) {
+            if (!tableColumnsMatch(pragmaSql, expected))
                 fail(CoreErrorCode::RecoveryRequired, "The delivery ledger schema is invalid");
         };
         const auto requireWithoutRowid = [&](std::string_view tableName) {
@@ -3144,6 +3156,26 @@ void validateLegacyDeliveryLedger(const AppPaths::Profile &checkedRuntime, const
             {"generation_id", "TEXT", 1, std::nullopt, 1},
             {"key", "TEXT", 1, std::nullopt, 2},
             {"value", "TEXT", 1, std::nullopt, 0},
+        }};
+        constexpr std::array<ExpectedColumn, 7> bridgePendingOpColumns{{
+            {"op_id", "TEXT", 1, std::nullopt, 1},
+            {"kind", "TEXT", 1, std::nullopt, 0},
+            {"destination_id", "TEXT", 1, std::nullopt, 0},
+            {"cutoff_listen_id", "INTEGER", 1, std::nullopt, 0},
+            {"adopted_applied", "INTEGER", 0, std::nullopt, 0},
+            {"member_count", "INTEGER", 0, std::nullopt, 0},
+            {"member_checksum", "TEXT", 0, std::nullopt, 0},
+        }};
+        constexpr std::array<ExpectedColumn, 4> bridgePendingOpLegacyColumns{{
+            {"op_id", "TEXT", 1, std::nullopt, 1},
+            {"kind", "TEXT", 1, std::nullopt, 0},
+            {"destination_id", "TEXT", 1, std::nullopt, 0},
+            {"cutoff_listen_id", "INTEGER", 1, std::nullopt, 0},
+        }};
+        constexpr std::array<ExpectedColumn, 3> bridgePendingListenColumns{{
+            {"op_id", "TEXT", 1, std::nullopt, 1},
+            {"destination_id", "TEXT", 1, std::nullopt, 2},
+            {"listen_id", "INTEGER", 1, std::nullopt, 3},
         }};
         checkTableColumns("PRAGMA main.table_xinfo(scrobble_delivery)", deliveryColumns);
         requireWithoutRowid("scrobble_delivery");
@@ -3195,6 +3227,19 @@ void validateLegacyDeliveryLedger(const AppPaths::Profile &checkedRuntime, const
             }
         }
 
+        if (hasBridgePendingOpTable) {
+            if (tableColumnsMatch("PRAGMA main.table_xinfo(scrobble_bridge_pending_op)", bridgePendingOpColumns)) {
+                bridgePendingOpHasExtendedColumns = true;
+            } else if (!tableColumnsMatch("PRAGMA main.table_xinfo(scrobble_bridge_pending_op)", bridgePendingOpLegacyColumns)) {
+                fail(CoreErrorCode::RecoveryRequired, "The delivery ledger schema is invalid");
+            }
+            requireWithoutRowid("scrobble_bridge_pending_op");
+        }
+        if (hasBridgePendingListenTable) {
+            checkTableColumns("PRAGMA main.table_xinfo(scrobble_bridge_pending_listen)", bridgePendingListenColumns);
+            requireWithoutRowid("scrobble_bridge_pending_listen");
+        }
+
         const auto requireEmptyTable = [&](const char *tableSql, const char *message) {
             DeliveryStatement rowCount;
             if (prepareStatement(tableSql, rowCount) != SQLITE_OK
@@ -3225,11 +3270,17 @@ void validateLegacyDeliveryLedger(const AppPaths::Profile &checkedRuntime, const
                 if (requireLedger)
                     fail(CoreErrorCode::RecoveryRequired, "The delivery ledger has no verified legacy source");
                 // Initial confirmation may claim a newly initialized ledger with no
-                // source marker only when both tables are completely empty.
+                // source marker only when every present ledger table is completely empty.
                 requireEmptyTable("SELECT count(*) FROM scrobble_delivery",
                     "The delivery ledger has no verified legacy source");
                 requireEmptyTable("SELECT count(*) FROM scrobble_meta",
                     "The delivery ledger has no verified legacy source");
+                if (hasBridgePendingOpTable)
+                    requireEmptyTable("SELECT count(*) FROM scrobble_bridge_pending_op",
+                        "The delivery ledger has no verified legacy source");
+                if (hasBridgePendingListenTable)
+                    requireEmptyTable("SELECT count(*) FROM scrobble_bridge_pending_listen",
+                        "The delivery ledger has no verified legacy source");
             } else {
                 fail(CoreErrorCode::RecoveryRequired, "Cannot read the delivery ledger");
             }
@@ -3268,6 +3319,59 @@ void validateLegacyDeliveryLedger(const AppPaths::Profile &checkedRuntime, const
         generation_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
         PRIMARY KEY(generation_id,key)) WITHOUT ROWID)");
     execChecked("COMMIT");
+    {
+        std::optional<std::string> pendingOpDdl;
+        {
+            DeliveryStatement ddlQuery;
+            if (prepareStatement(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='scrobble_bridge_pending_op'",
+                    ddlQuery) != SQLITE_OK)
+                fail(CoreErrorCode::RecoveryRequired, "The delivery ledger schema is invalid");
+            const int step = sqlite3_step(ddlQuery.stmt);
+            if (step == SQLITE_ROW) {
+                pendingOpDdl = std::string(columnText(ddlQuery.stmt, 0));
+            } else if (step != SQLITE_DONE) {
+                fail(CoreErrorCode::RecoveryRequired, "Cannot inspect the delivery ledger schema");
+            }
+        }
+        if (!pendingOpDdl) {
+            execChecked(R"(CREATE TABLE IF NOT EXISTS scrobble_bridge_pending_op(
+                op_id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL CHECK(kind IN('clear_pending','forget_destination','mark_owed')),
+                destination_id TEXT NOT NULL,
+                cutoff_listen_id INTEGER NOT NULL,
+                adopted_applied INTEGER,
+                member_count INTEGER,
+                member_checksum TEXT) WITHOUT ROWID)");
+        } else if (!pendingOpDdl->contains("mark_owed")) {
+            execChecked("BEGIN IMMEDIATE");
+            execChecked("ALTER TABLE scrobble_bridge_pending_op RENAME TO scrobble_bridge_pending_op_old");
+            execChecked(R"(CREATE TABLE scrobble_bridge_pending_op(
+                op_id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL CHECK(kind IN('clear_pending','forget_destination','mark_owed')),
+                destination_id TEXT NOT NULL,
+                cutoff_listen_id INTEGER NOT NULL,
+                adopted_applied INTEGER,
+                member_count INTEGER,
+                member_checksum TEXT) WITHOUT ROWID)");
+            execChecked(
+                "INSERT INTO scrobble_bridge_pending_op(op_id, kind, destination_id, cutoff_listen_id) "
+                "SELECT op_id, kind, destination_id, cutoff_listen_id FROM scrobble_bridge_pending_op_old");
+            execChecked("DROP TABLE scrobble_bridge_pending_op_old");
+            execChecked("COMMIT");
+        } else if (!bridgePendingOpHasExtendedColumns) {
+            execChecked("BEGIN IMMEDIATE");
+            execChecked("ALTER TABLE scrobble_bridge_pending_op ADD COLUMN adopted_applied INTEGER");
+            execChecked("ALTER TABLE scrobble_bridge_pending_op ADD COLUMN member_count INTEGER");
+            execChecked("ALTER TABLE scrobble_bridge_pending_op ADD COLUMN member_checksum TEXT");
+            execChecked("COMMIT");
+        }
+        execChecked(R"(CREATE TABLE IF NOT EXISTS scrobble_bridge_pending_listen(
+            op_id TEXT NOT NULL,
+            destination_id TEXT NOT NULL,
+            listen_id INTEGER NOT NULL,
+            PRIMARY KEY(op_id, destination_id, listen_id)) WITHOUT ROWID)");
+    }
     {
         DeliveryStatement deliveryWriteCheck;
         if (prepareStatement(
@@ -3446,6 +3550,65 @@ void validateLegacyDeliveryLedger(const AppPaths::Profile &checkedRuntime, const
                 || !bindText(deleteMeta.stmt, 1, probeGen)
                 || !bindText(deleteMeta.stmt, 2, probeMetaKey)
                 || sqlite3_step(deleteMeta.stmt) != SQLITE_DONE
+                || sqlite3_changes(connection.db) != 1)
+                fail(CoreErrorCode::RecoveryRequired, "The delivery ledger schema is invalid");
+        }
+        // scrobble_bridge_pending_op and scrobble_bridge_pending_listen transitions
+        constexpr std::string_view probeOpId = "__muzaiten_pending_op_verify__";
+        for (const std::string_view kind : {
+                 std::string_view{"clear_pending"},
+                 std::string_view{"forget_destination"},
+                 std::string_view{"mark_owed"},
+             }) {
+            DeliveryStatement clearOp;
+            if (prepareStatement("DELETE FROM scrobble_bridge_pending_op WHERE op_id=?1", clearOp) != SQLITE_OK
+                || !bindText(clearOp.stmt, 1, probeOpId)
+                || sqlite3_step(clearOp.stmt) != SQLITE_DONE)
+                fail(CoreErrorCode::RecoveryRequired, "The delivery ledger schema is invalid");
+            DeliveryStatement insertOp;
+            if (prepareStatement(
+                    "INSERT INTO scrobble_bridge_pending_op("
+                    "op_id, kind, destination_id, cutoff_listen_id, adopted_applied, member_count, member_checksum) "
+                    "VALUES(?1,?2,?3,1,0,1,'verify')",
+                    insertOp) != SQLITE_OK
+                || !bindText(insertOp.stmt, 1, probeOpId)
+                || !bindText(insertOp.stmt, 2, kind)
+                || !bindText(insertOp.stmt, 3, probeDest)
+                || sqlite3_step(insertOp.stmt) != SQLITE_DONE
+                || sqlite3_changes(connection.db) != 1)
+                fail(CoreErrorCode::RecoveryRequired, "The delivery ledger schema is invalid");
+            DeliveryStatement deleteOp;
+            if (prepareStatement("DELETE FROM scrobble_bridge_pending_op WHERE op_id=?1", deleteOp) != SQLITE_OK
+                || !bindText(deleteOp.stmt, 1, probeOpId)
+                || sqlite3_step(deleteOp.stmt) != SQLITE_DONE
+                || sqlite3_changes(connection.db) != 1)
+                fail(CoreErrorCode::RecoveryRequired, "The delivery ledger schema is invalid");
+        }
+        {
+            DeliveryStatement clearListen;
+            if (prepareStatement(
+                    "DELETE FROM scrobble_bridge_pending_listen WHERE op_id=?1 AND destination_id=?2 AND listen_id=1",
+                    clearListen) != SQLITE_OK
+                || !bindText(clearListen.stmt, 1, probeOpId)
+                || !bindText(clearListen.stmt, 2, probeDest)
+                || sqlite3_step(clearListen.stmt) != SQLITE_DONE)
+                fail(CoreErrorCode::RecoveryRequired, "The delivery ledger schema is invalid");
+            DeliveryStatement insertListen;
+            if (prepareStatement(
+                    "INSERT INTO scrobble_bridge_pending_listen(op_id, destination_id, listen_id) VALUES(?1,?2,1)",
+                    insertListen) != SQLITE_OK
+                || !bindText(insertListen.stmt, 1, probeOpId)
+                || !bindText(insertListen.stmt, 2, probeDest)
+                || sqlite3_step(insertListen.stmt) != SQLITE_DONE
+                || sqlite3_changes(connection.db) != 1)
+                fail(CoreErrorCode::RecoveryRequired, "The delivery ledger schema is invalid");
+            DeliveryStatement deleteListen;
+            if (prepareStatement(
+                    "DELETE FROM scrobble_bridge_pending_listen WHERE op_id=?1 AND destination_id=?2 AND listen_id=1",
+                    deleteListen) != SQLITE_OK
+                || !bindText(deleteListen.stmt, 1, probeOpId)
+                || !bindText(deleteListen.stmt, 2, probeDest)
+                || sqlite3_step(deleteListen.stmt) != SQLITE_DONE
                 || sqlite3_changes(connection.db) != 1)
                 fail(CoreErrorCode::RecoveryRequired, "The delivery ledger schema is invalid");
         }

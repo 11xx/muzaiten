@@ -28,6 +28,35 @@ QString storageLabel(Backend backend)
     Q_UNREACHABLE();
 }
 
+QString disconnectConfirmationText(const ScrobbleSessions::Status &status)
+{
+    if (status.legacyRetained) {
+        if (status.backend) {
+            return status.legacy
+                ? QStringLiteral("Remove the private credential for this destination? "
+                                 "The retained legacy settings copy and pending listens are kept.")
+                : QStringLiteral("Remove the active credential for this destination? "
+                                 "Pending listens are kept.");
+        }
+        return QStringLiteral("Disconnect this destination from the retained legacy settings copy? "
+                              "The original settings copy and pending listens are kept.");
+    }
+    if (status.backend && status.legacy) {
+        return QStringLiteral("Remove the active credential and the legacy settings copy for this destination? "
+                              "Pending listens are kept.");
+    }
+    if (status.backend) {
+        return QStringLiteral("Remove the active credential for this destination? "
+                              "Pending listens are kept.");
+    }
+    if (status.environmentActive) {
+        return QStringLiteral("Disconnect this destination and ignore the environment token? "
+                              "Pending listens are kept.");
+    }
+    return QStringLiteral("Remove the legacy settings credential for this destination? "
+                          "Pending listens are kept.");
+}
+
 class CredentialsDialog final : public QDialog {
 public:
     CredentialsDialog(CoreClient &client, QWidget *parent, const ScrobbleDestination &destination)
@@ -94,9 +123,9 @@ public:
             }, QStringLiteral("Token saved."));
         });
         connect(m_disconnect, &QPushButton::clicked, this, [this] {
+            if (!m_view || (!m_view->backend && !m_view->legacyActive && !m_view->environmentActive)) return;
             if (QMessageBox::question(this, QStringLiteral("Disconnect scrobbler"),
-                    QStringLiteral("Remove the active credential and any legacy settings copy for this destination? "
-                                   "Pending listens are kept."),
+                    disconnectConfirmationText(*m_view),
                     QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) return;
             run([](AppCore &core, const QString &id, ScrobbleSessions::Done done) {
                 core.disconnectScrobbleCredential(id, std::move(done));
@@ -183,7 +212,11 @@ private:
         const auto status = m_view.value_or(ScrobbleSessions::Status{});
         const auto choice = selectedScrobbleStorage(m_choice);
         const bool legacy = status.legacyActive;
-        m_status->setText(m_view ? scrobbleStorageOutcome(status.result) : QStringLiteral("Checking credential storage…"));
+        m_status->setText(!m_view
+            ? QStringLiteral("Checking credential storage…")
+            : status.result == Result::Missing && status.environmentActive
+                ? QStringLiteral("Using environment token (LISTENBRAINZ_TOKEN)")
+                : scrobbleStorageOutcome(status.result));
         m_legacy->setText(status.legacy
             ? (legacy ? QStringLiteral("A legacy settings copy is present. Moving it keeps that copy.")
                       : QStringLiteral("The legacy settings copy is retained and inactive."))
@@ -198,7 +231,7 @@ private:
         m_token->setEnabled(ready && !legacy);
         m_store->setEnabled(ready && !legacy && !m_token->text().trimmed().isEmpty());
         m_adopt->setEnabled(ready && legacy && choice != Backend::SessionMemory);
-        m_disconnect->setEnabled(ready && (status.legacy || status.backend || status.result == Result::Missing));
+        m_disconnect->setEnabled(ready && (status.backend.has_value() || status.legacyActive || status.environmentActive));
         m_create->setEnabled(!m_busy && !m_vault.unlocked && !m_vault.opening);
         m_unlock->setEnabled(m_create->isEnabled());
         m_lock->setEnabled(!m_busy && (m_vault.unlocked || m_vault.opening));

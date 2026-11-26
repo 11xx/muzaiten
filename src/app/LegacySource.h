@@ -48,7 +48,7 @@ private:
 };
 
 std::unique_ptr<Capture> capture(const StoreGeneration &generation, const CaptureOptions &options = {});
-void inspectForStartup(Store store, const QString &path, const QString &scratchParent);
+void inspectForStartup(Store store, const QString &path, const QString &scratchParent, bool legacyStores = true);
 void withPairSeal(const QString &core, const QString &history, const CaptureOptions &options,
     const std::function<void(const QString &)> &use);
 

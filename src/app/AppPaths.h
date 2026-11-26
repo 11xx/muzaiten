@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QString>
+#include <QStringList>
 
 // Resolves the application's on-disk locations following the XDG Base Directory
 // spec, with explicit overrides. Directory accessors create directories when
@@ -28,6 +29,11 @@ struct Profile {
     bool dataUsesConfig = false;
     bool stateUsesConfig = false;
     bool cacheUsesConfig = false;
+    bool dataExplicit = false;
+    bool stateExplicit = false;
+    bool cacheExplicit = false;
+    bool configExplicit = false;
+    QStringList protectedExplicitPaths = {};
 
     QString installationPath() const { return root.isEmpty() ? data : root; }
 };
@@ -40,9 +46,10 @@ Profile xdgProfile();
 void useProcessProfile(const Profile &profile);
 // Observe pending path configuration for cancellation of stale UI requests.
 QString requestedDataDir();
-QString dataDir(const Profile &profile, bool create);
-QString stateDir(const Profile &profile, bool create);
-QString cacheDir(const Profile &profile, bool create);
+QString dataDir(const Profile &profile, bool create, QString *error = nullptr);
+QString stateDir(const Profile &profile, bool create, QString *error = nullptr);
+QString cacheDir(const Profile &profile, bool create, QString *error = nullptr);
+QString configDir(const Profile &profile, bool create, QString *error = nullptr);
 
 QString stateDir();  // XDG_STATE_HOME - state.sqlite, pending-scrobble queues
 QString cacheDir();  // XDG_CACHE_HOME - artwork.sqlite, mpd-artwork/

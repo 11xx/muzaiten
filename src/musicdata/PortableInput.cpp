@@ -96,17 +96,16 @@ DocumentRead readPortableInput(const std::filesystem::path &tip,
     options.reader.structure.profile = ValueProfile::Muzaiten;
     options.reader.structure.decodedBudget = limits.decodedBytes;
     options.reader.retainedBudget = limits.graphBytes;
-    options.reader.cancelled = cancelled;
     options.cancelled = cancelled;
     TransformContext context(options);
     RegularInput file;
     std::optional<CountedInput> counted;
     std::istream stream(nullptr);
     BoundedVisitor bounded(visitor, limits, context, file, counted);
-    return readObserved(ancestors.size(), options.reader, [&](std::size_t index) -> std::istream & {
+    return readObserved(ancestors.size(), context.options.reader, [&](std::size_t index) -> std::istream & {
         context.checkpoint();
         file.open(index == ancestors.size() ? tip : ancestors[index]);
-        counted.emplace(file, context.report.serializedBytes, limits.chainBytes, options.cancelled);
+        counted.emplace(file, context.report.serializedBytes, limits.chainBytes, context.options.cancelled);
         stream.rdbuf(&*counted);
         stream.exceptions(std::ios::badbit);
         return stream;

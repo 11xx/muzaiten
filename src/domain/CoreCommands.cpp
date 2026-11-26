@@ -160,6 +160,16 @@ CoreCommandOutcome mintEdit(const Database &db, std::string_view id, const EditA
     GraphBudget budget(cancelled);
     const auto kind = textMember(act, "kind");
     auto keys = originalHeads(db, group, kind, budget);
+    if (edit.expectedHeads) {
+        std::vector<std::string> current;
+        for (const auto &[_, parents] : keys)
+            current.insert(current.end(), parents.begin(), parents.end());
+        std::ranges::sort(current);
+        auto expected = *edit.expectedHeads;
+        std::ranges::sort(expected);
+        if (current != expected)
+            fail(CoreErrorCode::StaleRevision, "Personal annotations changed before the edit");
+    }
     if (keys.empty()) {
         Query held(db, R"(SELECT 1 FROM identity i JOIN entity e USING(rid) WHERE i.public_id=?1
             UNION ALL SELECT 1 FROM identity i JOIN track t ON t.track_rid=i.rid WHERE i.public_id=?1)", edit.subject);
@@ -821,7 +831,8 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
     const auto *difference = std::get_if<ResolveRatingDifference>(&command.body);
     const auto *split = std::get_if<SplitRatingBinding>(&command.body);
     const auto localEdit = local
-        ? std::optional(EditAnnotation{local->selected.listener, local->selected.recording, local->at, local->value})
+        ? std::optional(EditAnnotation{local->selected.listener, local->selected.recording, local->at, local->value,
+            local->expectedHeads})
         : std::nullopt;
     const auto *edit = localEdit ? &*localEdit : std::get_if<EditAnnotation>(&command.body);
     const auto *batch = std::get_if<AdmitCatalogue>(&command.body);
@@ -859,12 +870,23 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         body = hash.result(queue ? HashedAct::Queue : HashedAct::Playlist);
     } else if (edit) {
         checkIdentity(command.id, "edit");
+        if (edit->expectedHeads) {
+            if (edit->expectedHeads->size() > CatalogueBatch::maxRecords)
+                fail(CoreErrorCode::ResourceRefused, "Expected annotation heads exceed the record limit");
+            std::set<std::string_view> seen;
+            for (const auto &head : *edit->expectedHeads) {
+                checkIdentity(head, "annotation");
+                if (!seen.insert(head).second)
+                    fail(CoreErrorCode::Rejected, "Duplicate expected annotation head");
+            }
+        }
         act = annotationAct(*edit, readInstallation(db).writerOrigin);
         body = encodeRecord(act);
         if (local) {
             checkIdentity(local->selected.file, "file");
             checkIdentity(edit->listener, "listener");
             checkIdentity(edit->subject, "recording");
+            if (local->expectedSubject) checkIdentity(*local->expectedSubject, "recording");
             CommandFingerprint hash;
             hash.add(QByteArrayView(reinterpret_cast<const char *>(body.data()), static_cast<qsizetype>(body.size())));
             for (const auto *id : {&edit->listener, &edit->subject, &local->selected.file})
@@ -873,6 +895,10 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
             if (local->selected.selectedSource) {
                 const auto native = encodeRatingWitness(*local->selected.selectedSource);
                 hash.add(QByteArrayView(reinterpret_cast<const char *>(native.data()), static_cast<qsizetype>(native.size())));
+            }
+            if (local->expectedSubject) {
+                hash.add("expected-subject");
+                hash.add(QByteArrayView(*local->expectedSubject));
             }
             body = hash.result(HashedAct::LocalRating);
         }
@@ -1040,7 +1066,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         }
     }
     if (edit) {
-        group.emplace(editGroup(db, *edit, budget));
+        if (!local) group.emplace(editGroup(db, *edit, budget));
         if (const auto id = identityRow(db, command.id)) {
             if (local) requireReachable(false);
             auto prior = readHeldEdit(db, *id, *group, act, cancelled);
@@ -1066,6 +1092,12 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
             const auto installation = readInstallation(db);
             if (edit->listener != installation.listener || (local->value.score && *local->value.score > 100))
                 fail(CoreErrorCode::Rejected, "Invalid local recording rating");
+            group.emplace(editGroup(db, *edit, budget));
+            if (local->expectedSubject) {
+                checkAnnotationSubject(db, *local->expectedSubject);
+                if (!std::ranges::binary_search(group->subjects.members, *local->expectedSubject))
+                    fail(CoreErrorCode::StaleRevision, "The selected recording binding changed");
+            }
             checkLocalRatingSelection(db, local->selected, group->subjects, cancelled);
             previousRating = !originalHeads(db, *group, "rating/1", budget).empty();
         }

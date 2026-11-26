@@ -61,7 +61,7 @@ public:
     void request(const QString &extension, const QByteArray &fingerprint, const QString &connection,
                  const QString &slot, Operation operation, QByteArray value, QDeadlineTimer deadline,
                  Active active, Reply reply);
-    enum class HostOperation { Get, Copy, Delete };
+    enum class HostOperation { Get, Copy, Delete, Probe };
     void requestScrobbler(ExtensionSecretBackend backend, const QString &destination, const QString &incarnation,
                           HostOperation operation, Value value, Active active, Reply reply);
     void stop();

@@ -231,10 +231,18 @@ std::size_t boundedBytes(const CoreCommand &command)
         }
         return bytes;
     }
+    const auto boundedExpectedHeads = [](const std::optional<std::vector<std::string>> &heads) {
+        if (!heads) return;
+        if (heads->size() > CatalogueBatch::maxRecords)
+            detail::fail(CoreErrorCode::ResourceRefused, "Expected annotation heads exceed the record limit");
+        for (const auto &head : *heads) boundedCoordinate(head);
+    };
     if (const auto *local = std::get_if<EditLocalRating>(&command.body)) {
         boundedCoordinate(local->selected.listener);
         boundedCoordinate(local->selected.recording);
         boundedCoordinate(local->selected.file);
+        boundedExpectedHeads(local->expectedHeads);
+        if (local->expectedSubject) boundedCoordinate(*local->expectedSubject);
         return 0;
     }
     if (const auto *intent = std::get_if<ChangeRatingIntent>(&command.body)) {
@@ -264,6 +272,7 @@ std::size_t boundedBytes(const CoreCommand &command)
     if (const auto *edit = std::get_if<EditAnnotation>(&command.body)) {
         boundedCoordinate(edit->listener);
         boundedCoordinate(edit->subject);
+        boundedExpectedHeads(edit->expectedHeads);
     } else if (const auto *proposal = std::get_if<ProposeListingLink>(&command.body)) {
         boundedCoordinate(proposal->extension);
         boundedCoordinate(proposal->connection);
@@ -604,6 +613,7 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CoreComm
     QueueProjection projectEnqueue)
 {
     assertFrontend();
+    Q_ASSERT(!requester || requester->thread() == thread());
     if (phase != Phase::Ready || pendingCore >= maxPending)
         return std::unexpected(admissionError(phase == Phase::Ready, pendingCore >= maxPending));
     const auto bytes = detail::storeResult([&] { return boundedBytes(command); });
@@ -617,19 +627,21 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CoreComm
     const bool affectsBindings = std::holds_alternative<AdmitCatalogue>(command.body)
         || std::holds_alternative<SetOriginTrust>(command.body) || std::holds_alternative<AdmitObservation>(command.body)
         || std::holds_alternative<SplitRatingBinding>(command.body) || std::holds_alternative<ProposeListingLink>(command.body);
-    reply = [this, reply = std::move(reply), affectsBindings, unpublished, projectEnqueue = std::move(projectEnqueue)]
-        (CoreResult<CoreCommandOutcome> result) {
+    const QPointer interest(requester ? requester : this);
+    reply = [this, life = QPointer(this), interest, reply = std::move(reply), affectsBindings, unpublished,
+             projectEnqueue = std::move(projectEnqueue)](CoreResult<CoreCommandOutcome> result) {
         if (result && !result->replayed) {
             if (affectsBindings && result->changed) notifyBindingEvidence();
-            if (result->catalogueChanged) notifyCatalogueChange();
-            if (result->queueChanged && queueReceiver && queueObserver) queueObserver(result->queueSnapshotsChanged);
-            if (result->playlistChanged && playlistReceiver && playlistObserver) playlistObserver();
+            if (life && result->catalogueChanged) notifyCatalogueChange();
+            if (life && result->queueChanged && queueReceiver && queueObserver)
+                queueObserver(result->queueSnapshotsChanged);
+            if (life && result->playlistChanged && playlistReceiver && playlistObserver) playlistObserver();
         }
-        if (projectEnqueue)
+        if (life && projectEnqueue)
             projectEnqueue(result ? &*result : (unpublished->committedQueueKey.empty() ? nullptr : unpublished.get()));
-        if (reply) reply(std::move(result));
+        if (interest && reply) reply(std::move(result));
     };
-    return dispatch<CoreCommandOutcome>(lanes->core, requester,
+    return dispatch<CoreCommandOutcome>(lanes->core, this,
         [command = std::move(command), invalidated, unpublished](CoreStore &store, const std::function<bool()> &stop) {
             return store.execute(command, stop, *invalidated, unpublished.get());
         }, std::move(reply), pendingCore, *bytes, invalidated);

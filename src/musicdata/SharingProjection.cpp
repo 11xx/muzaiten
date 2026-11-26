@@ -4,6 +4,7 @@
 #include "SharingProjection.h"
 
 #include <algorithm>
+#include <array>
 #include <unordered_map>
 
 namespace muzaiten::musicdata {
@@ -45,6 +46,7 @@ void admitRecords(TransformRecords &records, Value &header, Carrier carrier, Sha
 {
     const auto *selection = member(member(header, "selection"), "histories");
     const auto profile = context.options.reader.structure.profile;
+    bool hasSources = carrier == Carrier::Mzt && get<Value::Array>(member(header, "sources")) != nullptr;
     std::erase_if(records, [&](TransformRecord &record) {
         context.checkpoint();
         auto [kind, body] = decodeNamed(record.bytes, context);
@@ -59,6 +61,8 @@ void admitRecords(TransformRecords &records, Value &header, Carrier carrier, Sha
             requireRule(kind != Section && kind != Occurrence, "PRIV-SHARING-ORDER");
             return omit();
         }
+        if (kind == Section)
+            hasSources = get<Value::Array>(member(body, "sources")) != nullptr;
         if (derived.contains(textMember(body, "recording"))) {
             if (kind == Occurrence || (kind == Listen && (carrier == Carrier::Mlb
                     || containsName(selection, textMember(body, "history")))))
@@ -79,7 +83,7 @@ void admitRecords(TransformRecords &records, Value &header, Carrier carrier, Sha
             return omit();
         }
 
-        if (kind == Occurrence && !get<Value::Array>(member(header, "sources"))) {
+        if (kind == Occurrence && !hasSources) {
             if (auto *source = editMember(body, "source"); get<Value::Map>(source))
                 eraseMember(*source, "source");
         }
@@ -232,7 +236,7 @@ private:
 };
 
 void prune(TransformRecords &records, const Value &header, Carrier carrier, TransformContext &context,
-    bool strict = false)
+    bool strict = false, bool keepHistory = false)
 {
     {
         const ProjectionClosure closure(carrier, header, records, context, strict);
@@ -241,8 +245,9 @@ void prune(TransformRecords &records, const Value &header, Carrier carrier, Tran
             context.checkpoint();
             if (!closure.keeps(index++)) {
                 requireRule((record.kind != Occurrence && record.kind != Section)
-                    || (carrier != Carrier::Mlb && !strict), "PLAYLIST-CLOSURE");
-                requireRule(!strict || carrier != Carrier::Mzt || record.kind != Former, "PLAYLIST-CLOSURE");
+                    || (carrier != Carrier::Mlb && !strict && !keepHistory), "PLAYLIST-CLOSURE");
+                requireRule((!strict && !keepHistory) || carrier != Carrier::Mzt
+                    || (record.kind < Former || record.kind > Binding), "PLAYLIST-CLOSURE");
                 ++context.report.omittedRecords;
                 return true;
             }
@@ -267,11 +272,54 @@ void prune(TransformRecords &records, const Value &header, Carrier carrier, Tran
     std::size_t index = 0;
     std::erase_if(records, [&](const TransformRecord &record) {
         const bool reachable = selected[index++];
-        if (reachable || (strict && carrier == Carrier::Mzt && record.kind >= Occurrence && record.kind <= Binding))
+        if (reachable || ((strict || keepHistory) && carrier == Carrier::Mzt
+                && record.kind >= Occurrence && record.kind <= Binding))
             return false;
         ++context.report.omittedRecords;
         return true;
     });
+}
+
+void sortBindings(TransformRecords &records, TransformContext &context)
+{
+    const auto start = std::ranges::find(records, Binding, &TransformRecord::kind);
+    const auto end = std::find_if(start, records.end(), [](const auto &entry) { return entry.kind != Binding; });
+    if (std::distance(start, end) < 2)
+        return;
+    struct Key {
+        std::size_t index;
+        std::pmr::vector<std::uint8_t> tuple;
+        Digest digest;
+    };
+    std::pmr::vector<Key> keys(&context.memory);
+    keys.reserve(static_cast<std::size_t>(std::distance(start, end)));
+    for (auto it = start; it != end; ++it) {
+        context.checkpoint();
+        const auto [kind, body] = decodeNamed(it->bytes, context);
+        constexpr std::array<std::string_view, 3> fieldNames{"service", "account", "key"};
+        std::array<Bytes, 3> encodedFields;
+        std::size_t tupleSize = 1;
+        for (std::size_t i = 0; i < fieldNames.size(); ++i) {
+            const auto *field = member(body, fieldNames[i]);
+            encodedFields[i] = field ? encodeRecord(*field) : Bytes{0xf6};
+            tupleSize += encodedFields[i].size();
+        }
+        std::pmr::vector<std::uint8_t> tuple(&context.memory);
+        tuple.reserve(tupleSize);
+        tuple.push_back(0x83);
+        for (const auto &bytes : encodedFields)
+            tuple.insert(tuple.end(), bytes.begin(), bytes.end());
+        keys.push_back({static_cast<std::size_t>(it - records.begin()), std::move(tuple), valueDigest(body)});
+    }
+    std::ranges::sort(keys, [](const Key &a, const Key &b) {
+        return std::tie(a.tuple, a.digest, a.index) < std::tie(b.tuple, b.digest, b.index);
+    });
+    TransformRecords sorted(&context.memory);
+    sorted.reserve(keys.size());
+    for (const auto &key : keys)
+        sorted.push_back(std::move(records[key.index]));
+    const auto position = records.erase(start, end);
+    records.insert(position, std::make_move_iterator(sorted.begin()), std::make_move_iterator(sorted.end()));
 }
 
 void historyHeader(Value &header, const TransformRecords &records, std::optional<SharePolicy> policy,
@@ -424,6 +472,54 @@ void projectSharingRecords(Carrier carrier, Value &header, TransformRecords &rec
         });
         historyHeader(header, records, policy, incomplete, context);
     }
+    sortExtensions(records, context);
+}
+
+void redactSharingExtract(Value &header, TransformRecords &records, TransformContext &context)
+{
+    const SharingRules rules(header, Carrier::Mzt);
+    const auto policy = rules.sharePolicy();
+    const auto profile = context.options.reader.structure.profile;
+    if (!policy.personal)
+        playlistHeader(header, policy, context);
+    const auto beforeHeader = valueDigest(header);
+    requireRule(redactSharing(Header, header, Carrier::Mzt, profile, policy), "PRIV-SHARING-HEADER");
+    if (beforeHeader != valueDigest(header))
+        context.report.playlistFieldsWithheld = true;
+    const bool hasSources = get<Value::Array>(member(header, "sources")) != nullptr;
+
+    std::erase_if(records, [&](TransformRecord &record) {
+        context.checkpoint();
+        auto [kind, body] = decodeNamed(record.bytes, context);
+        const auto omit = [&] {
+            ++context.report.omittedRecords;
+            return true;
+        };
+        if (!policy.personal && kind >= Former && kind <= Binding)
+            return omit();
+        if (!redactSharing(kind, body, Carrier::Mzt, profile, policy)) {
+            requireRule(kind != Occurrence && (kind < Former || kind > Binding), "PRIV-SHARING-ORDER");
+            return omit();
+        }
+        if (!hasSources) {
+            if (kind == Occurrence || kind == Former) {
+                if (auto *source = editMember(body, "source"); get<Value::Map>(source))
+                    eraseMember(*source, "source");
+            } else if (kind == Version) {
+                if (!items(member(body, "sources")).empty())
+                    eraseMember(body, "sources");
+            }
+        }
+        auto encoded = encodeNamed(kind, body);
+        if (kind == Occurrence && !std::ranges::equal(encoded, record.bytes))
+            context.report.playlistFieldsWithheld = true;
+        record.replace(encoded);
+        return false;
+    });
+
+    prune(records, header, Carrier::Mzt, context, false, policy.personal);
+    if (policy.personal)
+        sortBindings(records, context);
     sortExtensions(records, context);
 }
 

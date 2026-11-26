@@ -384,7 +384,8 @@ AdapterOptions boundedOptions(const AdapterOptions &options)
 
 void initAdapterStore(const std::filesystem::path &state, const AdapterOptions &options)
 {
-    AdapterDatabase db(state, options.io.cancelled, true);
+    TransformContext context(options.io);
+    AdapterDatabase db(state, context, true);
     AdapterTransaction transaction(db, true);
     AdapterQuery existing(db, "SELECT (SELECT count(*) FROM main.sqlite_master), application_id, user_version "
         "FROM pragma_application_id, pragma_user_version");
@@ -396,7 +397,6 @@ void initAdapterStore(const std::filesystem::path &state, const AdapterOptions &
         createHoldingIndex(db);
     }
     transaction.commit();
-    TransformContext context(options.io);
     ensureHoldingIndex(db, context);
 }
 
@@ -405,7 +405,7 @@ ImportOutcome importAdapterDocument(const std::filesystem::path &state, const st
 {
     const auto settings = boundedOptions(options);
     TransformContext context(settings.io);
-    AdapterDatabase db(state, settings.io.cancelled);
+    AdapterDatabase db(state, context);
     ensureHoldingIndex(db, context);
     db.execute(staging);
     TransformInput source(context);
@@ -474,6 +474,8 @@ ImportOutcome importAdapterDocument(const std::filesystem::path &state, const st
                     }
                 }
                 selectedHeader = encodeNamed(Header, held);
+            } else if (!proposal) {
+                passage = Passage::Keep;
             }
         } else {
             selectedHeader = encodeNamed(Header, header);
@@ -504,7 +506,7 @@ ImportOutcome importAdapterDocument(const std::filesystem::path &state, const st
 
     if (!proposal) {
         const bool mzt = read.carrier == Carrier::Mzt;
-        absorption.absorbRecords(mzt, mzt && (!selected || sameRevision), passage);
+        absorption.absorbRecords(mzt, mzt, passage);
         if (mzt && !selectedHeader.empty()) {
             AdapterQuery save(db, "INSERT INTO playlists VALUES(?1,?2,?3) "
                 "ON CONFLICT(id) DO UPDATE SET document=excluded.document,header=excluded.header");
@@ -521,7 +523,8 @@ ImportOutcome importAdapterDocument(const std::filesystem::path &state, const st
 void visitAdapterState(const std::filesystem::path &state, const AdapterSourceVisitor &source,
     const AdapterHoldingVisitor &holding, const AdapterOptions &options)
 {
-    AdapterDatabase db(state, options.io.cancelled);
+    TransformContext context(options.io);
+    AdapterDatabase db(state, context);
     AdapterTransaction transaction(db);
     (void)db.schemaVersion();
     if (source) {

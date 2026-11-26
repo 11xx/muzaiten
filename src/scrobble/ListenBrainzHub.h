@@ -42,7 +42,9 @@ public:
 
     void configureDestination(const ScrobbleDestination &destination, bool uploadAllowed, const QString &token,
                               const StoreFile &history, ScrobblePermit permit,
-                              const ScrobbleDeliveryPath &delivery = {});
+                              const ScrobbleDeliveryPath &delivery = {}, bool preserveSameRouteInFlight = false,
+                              bool credentialPending = false);
+    void retireInFlight(const QString &id);
     void removeDestination(const QString &id);
 
     void trackStarted(const Track &track);

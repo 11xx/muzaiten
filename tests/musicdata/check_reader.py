@@ -243,6 +243,28 @@ def witnesses(native, fixture, selected=None):
           "PROFILE-SHAPE", "--profile", "muzaiten")
     check("private-attribution-scope-requires-private-evidence", "mzt", [mzt, rec, {"evidence": {
           **native_rating["evidence"], "attribution": {"scope": "private"}}}, one], "PRIV-ATTRIBUTION-KEY")
+    artwork = row("artwork")
+    art_link = link(1, recording, identity("artwork"), "depicted-by")
+    file_rec = row("file", locator="file:///synthetic/cover.jpg")
+    conn_rec = row("connection", service="example.service")
+    priv_img_val = {"source": {"sidecar": {"locator": "cover.jpg"}}, "sha256": {"$bytes": "ab" * 32}}
+    cat_img_val = {"service": "example.service", "key": "cover-1", "sha256": {"$bytes": "ab" * 32}}
+    cat_meta_val = {"service": "example.service", "key": "meta-1", "fields": {"title": "Example"}}
+    check("private-image-file-attribution-ref", "mzt", [mzt, rec, file_rec, artwork,
+          row("evidence", subject=identity("artwork"), kind="private-image/1", value=priv_img_val,
+              attribution={"ref": identity("file")}, method="scan", at=0), art_link, one])
+    check("private-image-connection-attribution-ref", "mzt", [mzt, rec, conn_rec, artwork,
+          row("evidence", subject=identity("artwork"), kind="private-image/1", value=priv_img_val,
+              attribution={"ref": identity("connection")}, method="scan", at=0), art_link, one])
+    check("private-image-bad-typeid-attribution-ref", "mzt", [mzt, rec, artwork,
+          row("evidence", subject=identity("artwork"), kind="private-image/1", value=priv_img_val,
+              attribution={"ref": "not-a-typeid"}, method="scan", at=0), art_link, one], "ID-TYPEID")
+    check("catalogue-image-non-listing-attribution-ref", "mzt", [mzt, rec, file_rec, artwork,
+          row("evidence", subject=identity("artwork"), kind="catalogue-image/1", value=cat_img_val,
+              attribution={"ref": identity("file")}, method="scan", at=0), art_link, one], "ID-KIND")
+    check("catalogue-metadata-non-listing-attribution-ref", "mzt", [mzt, rec, file_rec,
+          row("evidence", subject=recording, kind="catalogue-metadata/1", value=cat_meta_val,
+              attribution={"ref": identity("file")}, method="scan", at=0), one], "ID-KIND")
     check("no-private-declaration-with-marker", "mzt", [share(mzt, "personal", "unclassified"),
           rec, annotation(1, recording, kind="example.unknown/1", value={"$withheld": "private"},
                           **{"class": "private"}), one], "PRIV-SHARING-PRIVATE-MEMBER")
@@ -386,6 +408,67 @@ def witnesses(native, fixture, selected=None):
         chain_check("chain-conflicting-resolved-history", [next_order, ordered_section, two, one, snapshot],
                     dict(rule="MLB-CHAIN", cause="HISTORY-IDENTITY", recovery_point=dict(
                         generation=identity("generation"), sha256=digest(fixture, prior_data))), prior)
+
+        l2 = identity("listener", 2)
+        a1, a2, a3, a4 = (identity("annotation", n) for n in (1, 2, 3, 4))
+        e1 = identity("edit")
+        diag_root_header = archive_header("mlb", listeners=[listener, l2])
+        diag_root_data = fixture.document("mlb", diag_root_header, rec,
+            annotation(1, recording, edit=e1, supersedes=[a2]),
+            annotation(2, recording, edit=e1, listener=l2, value=51),
+            annotation(3, recording, supersedes=[a4]),
+            annotation(4, recording, supersedes=[a3]))
+        diag_root = native.ancestor("diag-root", diag_root_data)
+        diag_tip_header = segment(2, 1, diag_root_data)
+        chain_check("chain-ancestor-diagnostics", [diag_tip_header], "mlb", diag_root, diagnostics=[
+            dict(rule="CLAIM-CROSS-KEY", id=a1, parent=a2),
+            dict(rule="CLAIM-CYCLE", id=a3, parent=a4),
+            dict(rule="CLAIM-CYCLE", id=a4, parent=a3),
+            dict(rule="CLAIM-EDIT-INCOHERENT", id=a1, parent=e1),
+            dict(rule="CLAIM-EDIT-INCOHERENT", id=a2, parent=e1),
+        ])
+        dedup_tip_header = segment(2, 1, diag_root_data, listeners=[listener])
+        chain_check("chain-dedup-cross-key", [dedup_tip_header,
+            annotation(1, recording, edit=e1, supersedes=[a2])], "mlb", diag_root, diagnostics=[
+            dict(rule="CLAIM-CROSS-KEY", id=a1, parent=a2),
+            dict(rule="CLAIM-CYCLE", id=a3, parent=a4),
+            dict(rule="CLAIM-CYCLE", id=a4, parent=a3),
+            dict(rule="CLAIM-EDIT-INCOHERENT", id=a1, parent=e1),
+            dict(rule="CLAIM-EDIT-INCOHERENT", id=a2, parent=e1),
+        ])
+
+        cross_root_header = archive_header("mlb", listeners=[listener])
+        cross_root_header["header"]["coverage"]["causal_history"] = "partial"
+        cross_root_data = fixture.document("mlb", cross_root_header, rec,
+            annotation(1, recording, edit=e1, supersedes=[a2], value=50))
+        cross_root = native.ancestor("cross-root", cross_root_data)
+        cross_tip_header = segment(2, 1, cross_root_data, listeners=[l2])
+        chain_check("chain-cross-segment-cross-key-and-edit", [cross_tip_header,
+            annotation(2, recording, edit=e1, listener=l2, value=51)], "mlb", cross_root, diagnostics=[
+            dict(rule="CLAIM-CROSS-KEY", id=a1, parent=a2),
+            dict(rule="CLAIM-EDIT-INCOHERENT", id=a1, parent=e1),
+            dict(rule="CLAIM-EDIT-INCOHERENT", id=a2, parent=e1),
+        ])
+        cycle_tip_header = segment(2, 1, cross_root_data, listeners=[listener])
+        chain_check("chain-cross-segment-cycle", [cycle_tip_header,
+            annotation(2, recording, supersedes=[a1], value=50)], "mlb", cross_root, diagnostics=[
+            dict(rule="CLAIM-CYCLE", id=a1, parent=a2),
+            dict(rule="CLAIM-CYCLE", id=a2, parent=a1),
+        ])
+
+        ref_root_header = archive_header("mlb", listeners=[listener, l2])
+        ref_root_data = fixture.document("mlb", ref_root_header, rec,
+            annotation(1, recording, edit=e1, value={"$withheld": "personal"}),
+            annotation(2, recording, edit=e1, listener=l2, value=51))
+        ref_root = native.ancestor("ref-root", ref_root_data)
+        ref_tip_header = segment(2, 1, ref_root_data, listeners=[listener])
+        chain_check("chain-edit-refinement-coherent", [ref_tip_header,
+            annotation(1, recording, edit=e1, value=51)], "mlb", ref_root, diagnostics=[])
+        chain_check("chain-edit-refinement-incoherent", [ref_tip_header,
+            annotation(1, recording, edit=e1, value=50)], "mlb", ref_root, diagnostics=[
+            dict(rule="CLAIM-EDIT-INCOHERENT", id=a1, parent=e1),
+            dict(rule="CLAIM-EDIT-INCOHERENT", id=a2, parent=e1),
+        ])
 
     assert count > 0, selected
     print(f"{count} generated reader witnesses")

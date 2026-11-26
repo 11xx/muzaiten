@@ -3,11 +3,27 @@
 from contextlib import closing
 from pathlib import Path
 import os
+import re
 import sqlite3
 import subprocess
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
+
+
+def current_core_schema_version():
+    header = Path(__file__).resolve().parents[2] / "src/domain/CoreSchema.h"
+    constants = {}
+    for line in header.read_text().splitlines():
+        match = re.match(r"\s*inline\s+constexpr\s+int\s+(\w+)\s*=\s*(\w+)\s*;", line)
+        if not match:
+            continue
+        name, value = match.groups()
+        try:
+            constants[name] = int(value, 0)
+        except ValueError:
+            constants[name] = constants[value]
+    return constants["schemaVersion"]
 
 
 def core_state(file, version, root):
@@ -61,13 +77,14 @@ def check(caller, fixture, profile):
     assert refused.returncode == 1 and "not authorized" in refused.stderr, refused
     assert core_state(core, 9, root) == original and core.read_bytes() == original_bytes
     assert [file.read_bytes() for file in sorted(stores.glob("*.accepted"))] == witnesses
+    target_version = current_core_schema_version()
     for phase in ("upgrade", "reopen"):
         completed = subprocess.run(
             [caller, "--scanner-migration", str(profile), generation, root, phase],
             capture_output=True, text=True, timeout=30,
         )
         assert completed.returncode == 0, (phase, completed.stdout, completed.stderr)
-        assert core_state(core, 16, root) == original
+        assert core_state(core, target_version, root) == original
         assert [file.read_bytes() for file in sorted(stores.glob("*.accepted"))] == witnesses
     print("Full schema-9 scanner snapshot, stale eligibility and legacy slot support verified")
 

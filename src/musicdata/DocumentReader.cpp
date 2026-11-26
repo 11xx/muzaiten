@@ -168,7 +168,6 @@ public:
     void startProjection(Carrier format, const Value &header);
     NodeId addProjectionRecord(RecordKind kind, const Value &body);
     std::pmr::vector<Tier> historyTiers();
-    std::vector<ClaimDiagnostic> diagnostics() const;
 
 private:
     void start(Carrier carrier, const Value &header);
@@ -209,10 +208,8 @@ private:
     std::pmr::vector<std::pair<NodeId, NodeId>> aliases;
     std::pmr::vector<Edge> edges;
     std::pmr::vector<CausalConstraint> causal;
-    std::pmr::vector<Assertion> assertions;
-    std::pmr::vector<Edit> edits;
     std::pmr::map<Digest, NodeId> linkKeys;
-    NodeList parents, seeds, contextSeeds, carried;
+    NodeList seeds, contextSeeds, carried;
     std::pmr::set<NodeId> selectedSources;
     std::pmr::vector<Similar> similar;
     std::pmr::vector<ListenWitness> witnesses;
@@ -226,7 +223,8 @@ public:
     explicit StrictRead(const ReaderOptions &options)
         : cancelled(options.cancelled), memory(options.retainedBudget), names(&memory), nodes(&memory), meanings(&memory), immutable(&memory),
           histories(&memory), images(&memory), admits(&memory), memberCollection(&memory),
-          pendingCausal(&memory), generations(&memory) {}
+          pendingCausal(&memory), generations(&memory), assertions(&memory), assertionByNode(&memory),
+          assertionParents(&memory), edits(&memory), editByNode(&memory) {}
 
     void checkpoint() const { requireRule(!cancelled || !cancelled(), "CANCELLED"); }
 
@@ -304,6 +302,7 @@ public:
     const std::function<bool()> &cancelled;
     void remember(RecordKind kind, const Value &body, NodeId node);
     void expectCausal(const CausalConstraint &constraint);
+    std::vector<ClaimDiagnostic> diagnostics();
 
     RetainedBudget memory;
     std::pmr::map<std::pmr::string, NodeId, std::less<>> names;
@@ -316,6 +315,11 @@ public:
     std::pmr::unordered_map<NodeId, NodeId> memberCollection;
     std::pmr::unordered_map<NodeId, std::string_view> pendingCausal;
     std::pmr::set<NodeId> generations;
+    std::pmr::vector<Assertion> assertions;
+    std::pmr::unordered_map<NodeId, std::size_t> assertionByNode;
+    NodeList assertionParents;
+    std::pmr::vector<Edit> edits;
+    std::pmr::unordered_map<NodeId, std::size_t> editByNode;
     std::optional<BundleRecoveryPoint> last;
     std::size_t segment = 1;
     bool profileSharing = false;
@@ -385,8 +389,8 @@ void StrictRead::expectCausal(const CausalConstraint &constraint)
 Segment::Segment(StrictRead &store, const ReaderOptions &settings, bool requireBundle)
     : chain(store), options(settings), bundled(requireBundle), memory(&store.memory),
       expected(memory), observed(memory), selection(memory), lastExtKind(memory), lastExt(memory),
-      refs(memory), aliases(memory), edges(memory), causal(memory), assertions(memory), edits(memory),
-      linkKeys(memory), parents(memory), seeds(memory), contextSeeds(memory), carried(memory),
+      refs(memory), aliases(memory), edges(memory), causal(memory),
+      linkKeys(memory), seeds(memory), contextSeeds(memory), carried(memory),
       selectedSources(memory), similar(memory), witnesses(memory),
       subjects(memory), readings(memory), configs(memory) {}
 
@@ -438,6 +442,7 @@ void Segment::startSection(const Value &header)
 
 void Segment::record(Carrier format, RecordKind kind, const Value &body, ByteView raw)
 {
+    chain.checkpoint();
     if (kind == Header) {
         start(format, body);
         return;
@@ -593,13 +598,16 @@ void Segment::addEvidence(const Value &body, NodeId node)
 void Segment::assertion(RecordKind kind, const Value &body, NodeId node)
 {
     const auto key = assertionKey(kind, body);
-    const auto start = parents.size();
+    const auto [entry, fresh] = chain.assertionByNode.try_emplace(node, chain.assertions.size());
+    const auto start = chain.assertionParents.size();
     for (const auto &parent : items(member(body, "supersedes"))) {
         const auto target = chain.intern(asText(parent));
-        parents.push_back(target);
+        if (fresh)
+            chain.assertionParents.push_back(target);
         causal.push_back({target, recordName(kind)});
     }
-    assertions.push_back({node, key, start, parents.size()});
+    if (fresh)
+        chain.assertions.push_back({node, key, start, chain.assertionParents.size()});
     for (const auto &cite : items(member(body, "cites"))) {
         const auto spelling = asText(cite);
         const auto target = chain.intern(spelling);
@@ -619,8 +627,13 @@ void Segment::assertion(RecordKind kind, const Value &body, NodeId node)
         for (const auto field : {"origin", "at", "kind", "state"})
             provenance.add(valueDigest(*member(body, field)));
         const auto *value = member(body, "value");
-        edits.push_back({chain.intern(*edit), node, key, provenance.finish(),
-            value && !marked(value) ? std::optional(valueDigest(*value)) : std::nullopt});
+        const auto digest = value && !marked(value) ? std::optional(valueDigest(*value)) : std::nullopt;
+        const auto [editEntry, freshEdit] = chain.editByNode.try_emplace(node, chain.edits.size());
+        if (freshEdit) {
+            chain.edits.push_back({chain.intern(*edit), node, key, provenance.finish(), digest});
+        } else if (!chain.edits[editEntry->second].value && digest) {
+            chain.edits[editEntry->second].value = digest;
+        }
     }
 }
 
@@ -859,21 +872,18 @@ void Segment::finish(const Digest &digest)
 
 // Index the same-key edges in both directions. Cross-key edges are reported
 // as written; the cycle test operates on distinct directed pairs.
-std::vector<ClaimDiagnostic> Segment::diagnostics() const
+std::vector<ClaimDiagnostic> StrictRead::diagnostics()
 {
     struct Row { std::string_view rule; NodeId child, parent; };
-    std::pmr::vector<Row> rows(memory);
-    std::pmr::unordered_map<NodeId, std::size_t> byNode(memory);
-    for (std::size_t i = 0; i < assertions.size(); ++i)
-        byNode.emplace(assertions[i].node, i);
-    std::pmr::vector<ClaimArc> forward(memory);
+    std::pmr::vector<Row> rows(&memory);
+    std::pmr::vector<ClaimArc> forward(&memory);
     for (std::size_t i = 0; i < assertions.size(); ++i) {
-        chain.checkpoint();
+        checkpoint();
         const auto &child = assertions[i];
         for (auto at = child.parentsStart; at < child.parentsEnd; ++at) {
-            const auto parent = parents[at];
-            const auto match = byNode.find(parent);
-            if (match == byNode.end())
+            const auto parent = assertionParents[at];
+            const auto match = assertionByNode.find(parent);
+            if (match == assertionByNode.end())
                 continue;
             if (child.key != assertions[match->second].key)
                 rows.push_back({"CLAIM-CROSS-KEY", child.node, parent});
@@ -885,18 +895,18 @@ std::vector<ClaimDiagnostic> Segment::diagnostics() const
     const auto duplicate = std::ranges::unique(forward);
     forward.erase(duplicate.begin(), duplicate.end());
     if (!forward.empty()) {
-        const auto component = claimComponents(assertions.size(), forward, memory, [&] { chain.checkpoint(); });
+        const auto component = claimComponents(assertions.size(), forward, &memory, [&] { checkpoint(); });
         for (const auto [from, to] : forward)
             if (component[from] == component[to])
                 rows.push_back({"CLAIM-CYCLE", assertions[from].node, assertions[to].node});
     }
-    auto sorted = std::pmr::vector<Edit>(edits, memory);
+    auto sorted = std::pmr::vector<Edit>(edits, &memory);
     std::ranges::sort(sorted, [](const Edit &a, const Edit &b) {
         return std::tie(a.edit, a.key) < std::tie(b.edit, b.key);
     });
     auto start = sorted.cbegin();
     while (start != sorted.cend()) {
-        chain.checkpoint();
+        checkpoint();
         const auto end = std::ranges::find_if(start, sorted.cend(), [&](const Edit &edit) { return edit.edit != start->edit; });
         bool coherent = true;
         std::optional<Digest> value;
@@ -917,12 +927,12 @@ std::vector<ClaimDiagnostic> Segment::diagnostics() const
     // Account for publishing the owned result while the working facts still exist.
     std::size_t bytes = 0;
     for (const auto &row : rows)
-        bytes += sizeof(ClaimDiagnostic) + row.rule.size() + chain.identity(row.child).size() + chain.identity(row.parent).size() + 3;
-    chain.memory.admit(bytes);
+        bytes += sizeof(ClaimDiagnostic) + row.rule.size() + identity(row.child).size() + identity(row.parent).size() + 3;
+    memory.admit(bytes);
     std::vector<ClaimDiagnostic> result;
     result.reserve(rows.size());
     for (const auto &row : rows)
-        result.push_back({std::string(row.rule), std::string(chain.identity(row.child)), std::string(chain.identity(row.parent))});
+        result.push_back({std::string(row.rule), std::string(identity(row.child)), std::string(identity(row.parent))});
     std::ranges::sort(result);
     return result;
 }
@@ -936,34 +946,37 @@ try {
     auto &remaining = remainingDecoded ? *remainingDecoded : options.structure.decodedBudget;
     try {
         for (std::size_t index = 0; ; ++index) {
-            Segment segment(state, options, bundle);
-            struct Forward final : RecordVisitor {
-                Segment &strict;
-                RecordVisitor *observer;
-                Forward(Segment &segment, RecordVisitor *capture) : strict(segment), observer(capture) {}
-                void begin(Carrier carrier) override
-                {
-                    if (observer)
-                        observer->begin(carrier);
-                }
-                void record(Carrier carrier, RecordKind kind, const Value &body, ByteView raw) override
-                {
-                    if (kind != Trailer)
-                        strict.record(carrier, kind, body, raw);
-                    if (observer)
-                        observer->record(carrier, kind, body, raw);
-                }
-                void finish(const Digest &digest) override
-                {
-                    strict.finish(digest);
-                    if (observer)
-                        observer->finish(digest);
-                }
-            } forward(segment, observer);
-            options.structure.decodedBudget = remaining;
-            const auto carrier = traverseDocument(streamAt(index), options.structure, &forward, &remaining);
+            Carrier carrier{};
+            {
+                Segment segment(state, options, bundle);
+                struct Forward final : RecordVisitor {
+                    Segment &strict;
+                    RecordVisitor *observer;
+                    Forward(Segment &segment, RecordVisitor *capture) : strict(segment), observer(capture) {}
+                    void begin(Carrier carrier) override
+                    {
+                        if (observer)
+                            observer->begin(carrier);
+                    }
+                    void record(Carrier carrier, RecordKind kind, const Value &body, ByteView raw) override
+                    {
+                        if (kind != Trailer)
+                            strict.record(carrier, kind, body, raw);
+                        if (observer)
+                            observer->record(carrier, kind, body, raw);
+                    }
+                    void finish(const Digest &digest) override
+                    {
+                        strict.finish(digest);
+                        if (observer)
+                            observer->finish(digest);
+                    }
+                } forward(segment, observer);
+                options.structure.decodedBudget = remaining;
+                carrier = traverseDocument(streamAt(index), options.structure, &forward, &remaining);
+            }
             if (index == ancestorCount)
-                return {carrier, segment.diagnostics()};
+                return {carrier, state.diagnostics()};
             ++state.segment;
         }
     } catch (const CodecError &error) {
@@ -1028,7 +1041,7 @@ void selectLinkHeads(const ReaderOptions &options, std::span<const ByteView> rec
             claims.emplace_back(id, state.intern(asText(parent)));
         heads[i] = true;
     }
-    auto diagnostics = segment.diagnostics();
+    auto diagnostics = state.diagnostics();
     std::pmr::set<std::pair<NodeId, NodeId>> voidEdges(&state.memory);
     for (const auto &row : diagnostics)
         voidEdges.emplace(state.intern(row.id), state.intern(row.parent));

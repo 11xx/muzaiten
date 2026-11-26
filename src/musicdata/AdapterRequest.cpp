@@ -50,7 +50,7 @@ Value readAdapterRequest(const char *path, const AdapterOptions &options, std::s
 Value readAdapterRequest(std::istream &input, const AdapterOptions &options, std::string_view twinMember)
 {
     TransformContext context(options.io);
-    CountedInput bounded(*input.rdbuf(), context.report.serializedBytes, requestLimit, options.io.cancelled);
+    CountedInput bounded(*input.rdbuf(), context.report.serializedBytes, requestLimit, context.options.cancelled);
     std::istream stream(&bounded);
     stream.exceptions(std::ios::badbit);
     return jsonRequest(stream, context, twinMember);

@@ -11,12 +11,12 @@
 namespace muzaiten::musicdata {
 
 struct TransformContext {
-    explicit TransformContext(const TransformOptions &settings) : options(settings), memory(settings.limits.retainedBytes) {}
+    explicit TransformContext(const TransformOptions &settings);
 
     void checkpoint() const;
     TransformReport result();
 
-    const TransformOptions &options;
+    TransformOptions options;
     TransformReport report;
     RetainedBudget memory;
 };

@@ -9,13 +9,20 @@
 namespace {
 class HistoryStores final {
 public:
-    explicit HistoryStores(const StoreFile &file) : history(file.path()) {}
+    HistoryStores(const StoreFile &file, const StoreFile &bridgedDeliveries)
+        : history(file.path()), bridged(bridgedDeliveries) {}
     bool open(QString &error)
     {
-        if (history.isOpen())
+        if (ready)
             return true;
-        error = history.lastError();
-        return false;
+        if (!history.isOpen()) {
+            error = history.lastError();
+            return false;
+        }
+        if (!bridged.isEmpty())
+            history.setBridgedDeliveriesPath(bridged.path());
+        ready = true;
+        return true;
     }
     qint64 run(const std::function<qint64(ListenHistoryStore &)> &batch)
     {
@@ -37,19 +44,25 @@ public:
         }
     }
     ListenHistoryStore history;
+    StoreFile bridged;
+    bool ready = false;
 };
 }
 
 class HistoryWriter::Impl final {
 public:
-    Impl(HistoryWriter *owner, StoreFile path)
-        : workers(owner, 1, [path = std::move(path)] { return std::make_unique<HistoryStores>(path); }, AsyncStoreWorker<HistoryStores>::Policy::AcceptedWrite) {}
+    Impl(HistoryWriter *owner, StoreFile path, StoreFile bridgedDeliveries)
+        : workers(owner, 1, [path = std::move(path), bridged = std::move(bridgedDeliveries)] {
+            return std::make_unique<HistoryStores>(path, bridged);
+        }, AsyncStoreWorker<HistoryStores>::Policy::AcceptedWrite) {}
     AsyncStoreWorker<HistoryStores> workers;
     Async::Revision revision = 0;
 };
 
 HistoryWriter::HistoryWriter(StoreFile path, QObject *parent)
-    : QObject(parent), m_impl(std::make_unique<Impl>(this, std::move(path))) {}
+    : HistoryWriter(std::move(path), {}, parent) {}
+HistoryWriter::HistoryWriter(StoreFile path, StoreFile bridgedDeliveries, QObject *parent)
+    : QObject(parent), m_impl(std::make_unique<Impl>(this, std::move(path), std::move(bridgedDeliveries))) {}
 HistoryWriter::~HistoryWriter() = default;
 
 Async::RequestId HistoryWriter::write(std::function<qint64(ListenHistoryStore &)> batch, Completion done)

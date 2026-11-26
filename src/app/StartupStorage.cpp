@@ -1,10 +1,12 @@
 #include "app/StartupStorage.h"
 
+#include "app/AppPaths.h"
 #include "app/StoreGeneration.h"
 #include "app/LegacySource.h"
 #include "db/SqlUtil.h"
 #include "features/FeatureStore.h"
 
+#include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QMap>
@@ -16,9 +18,39 @@
 
 #include <algorithm>
 #include <optional>
+#include <sys/stat.h>
 
 namespace StartupStorage {
 namespace {
+
+struct DirectoryStat {
+    dev_t dev = 0;
+    ino_t ino = 0;
+    mode_t mode = 0;
+
+    bool sameDirectory(const DirectoryStat &other) const
+    {
+        return dev == other.dev && ino == other.ino;
+    }
+
+    bool isOwnerOnly() const
+    {
+        constexpr mode_t unwanted = 0077 | S_ISUID | S_ISGID | S_ISVTX;
+        return (mode & unwanted) == 0;
+    }
+};
+
+std::optional<DirectoryStat> statDirectory(const QString &path)
+{
+    if (path.isEmpty()) {
+        return std::nullopt;
+    }
+    struct stat info{};
+    if (::stat(QFile::encodeName(path).constData(), &info) != 0 || !S_ISDIR(info.st_mode)) {
+        return std::nullopt;
+    }
+    return DirectoryStat{info.st_dev, info.st_ino, info.st_mode};
+}
 
 struct StorageProbe {
     QString name;
@@ -28,10 +60,14 @@ struct StorageProbe {
     int version;
     std::optional<LegacySource::Store> owner;
     bool writable = true;
+    QString directoryError;
 };
 
-QString inspectStore(const StorageProbe &store, const QString &scratchParent)
+QString inspectStore(const StorageProbe &store, const QString &scratchParent, bool legacyStores)
 {
+    if (!store.directoryError.isEmpty()) {
+        return store.directoryError;
+    }
     const QFileInfo file(store.path);
     QFileInfo parent(file.absolutePath());
     while (!parent.exists() && parent.absoluteFilePath() != parent.absolutePath()) {
@@ -55,7 +91,7 @@ QString inspectStore(const StorageProbe &store, const QString &scratchParent)
     }
     if (store.owner) {
         try {
-            LegacySource::inspectForStartup(*store.owner, store.path, scratchParent);
+            LegacySource::inspectForStartup(*store.owner, store.path, scratchParent, legacyStores);
         } catch (const Failure &failure) {
             return failure.report.issues.first().error;
         }
@@ -144,20 +180,56 @@ Failure::Failure(Report value)
 Report inspect(const StoreGeneration &generation, bool legacyStores)
 {
     using LegacySource::Store;
+    QString runtimeDataError;
+    QString profileDataError;
+    QString runtimeStateError;
+    QString profileCacheError;
+    QString profileConfigError;
+    QString runtimeConfigError;
+    const QString profileConfigPath = AppPaths::configDir(generation.profile(), true, &profileConfigError);
+    QString runtimeConfigPath;
+    if (generation.legacyBridge() && generation.runtimeProfile().config != generation.profile().config) {
+        runtimeConfigPath = AppPaths::configDir(generation.runtimeProfile(), true, &runtimeConfigError);
+    }
+    (void)AppPaths::dataDir(generation.runtimeProfile(), true, &runtimeDataError);
+    if (generation.legacyBridge()) {
+        (void)AppPaths::dataDir(generation.profile(), true, &profileDataError);
+    } else {
+        profileDataError = runtimeDataError;
+    }
+    (void)AppPaths::stateDir(generation.runtimeProfile(), true, &runtimeStateError);
+    (void)AppPaths::cacheDir(generation.profile(), true, &profileCacheError);
+
     const QVector<StorageProbe> stores{
-        {QStringLiteral("library"), generation.library().path(), {}, {}, 0, Store::Library},
-        {QStringLiteral("playlists"), generation.playlists().path(), {}, {}, 0, Store::Playlists},
-        {QStringLiteral("state"), generation.settings().path(), {}, {}, 0, Store::State},
-        {QStringLiteral("history"), generation.history().path(), {}, {}, 0, Store::History},
-        {QStringLiteral("artwork"), generation.artwork(), {}, {}, 0, std::nullopt},
-        {QStringLiteral("features"), generation.features(), QStringLiteral("meta"), QStringLiteral("schema_version"),
-            FeatureStore::maximumSchemaVersion, std::nullopt, false},
+        {QStringLiteral("library"), generation.library(false).path(), {}, {}, 0, Store::Library, true, runtimeDataError},
+        {QStringLiteral("playlists"), generation.playlists(false).path(), {}, {}, 0, Store::Playlists, true, profileDataError},
+        {QStringLiteral("state"), generation.settings(false).path(), {}, {}, 0, Store::State, true, runtimeStateError},
+        {QStringLiteral("history"), generation.history(false).path(), {}, {}, 0, Store::History, true, profileDataError},
+        {QStringLiteral("artwork"), generation.artwork(false), {}, {}, 0, std::nullopt, true, profileCacheError},
+        {QStringLiteral("features"), generation.features(false), QStringLiteral("meta"), QStringLiteral("schema_version"),
+            FeatureStore::maximumSchemaVersion, std::nullopt, false, profileDataError},
     };
     Report report;
     for (const auto &store : stores) {
         if (!legacyStores && (store.owner == Store::Playlists || store.owner == Store::History)) continue;
-        const QString error = inspectStore(store, generation.profile().cache);
+        const QString error = inspectStore(store, generation.profile().cache, legacyStores);
         if (!error.isEmpty()) report.issues.append({store.name, store.path, error, store.owner.has_value()});
+    }
+    const auto profileConfigStat = statDirectory(profileConfigPath);
+    const auto runtimeConfigStat = statDirectory(runtimeConfigPath);
+    if (!profileConfigError.isEmpty() && profileConfigStat && profileConfigStat->isOwnerOnly()) {
+        profileConfigError.clear();
+    }
+    if (!runtimeConfigError.isEmpty() && runtimeConfigStat && runtimeConfigStat->isOwnerOnly()) {
+        runtimeConfigError.clear();
+    }
+    const bool samePhysicalConfig = profileConfigStat && runtimeConfigStat
+        && profileConfigStat->sameDirectory(*runtimeConfigStat);
+    if (!profileConfigError.isEmpty()) {
+        report.issues.append({QStringLiteral("config"), profileConfigPath, profileConfigError, false});
+    }
+    if (!runtimeConfigError.isEmpty() && !(samePhysicalConfig && !profileConfigError.isEmpty())) {
+        report.issues.append({QStringLiteral("config"), runtimeConfigPath, runtimeConfigError, false});
     }
     return report;
 }

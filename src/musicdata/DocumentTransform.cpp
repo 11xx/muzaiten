@@ -101,7 +101,7 @@ try {
     }
     writer.finish();
     auto &binary = stage.rewind();
-    (void)readObserved(ancestors.size(), options.reader, [&](std::size_t i) -> std::istream & {
+    (void)readObserved(ancestors.size(), context.options.reader, [&](std::size_t i) -> std::istream & {
         return i == ancestors.size() ? binary : source.open(ancestors[i]);
     }, nullptr);
     stage.publish();

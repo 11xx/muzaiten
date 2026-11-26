@@ -1,6 +1,7 @@
 #include "DocumentTransform.h"
 
 #include "RecordReferences.h"
+#include "SharingProjection.h"
 #include "TransformRecords.h"
 #include "TypeId.h"
 
@@ -114,7 +115,7 @@ void joinHoldings(TransformRecords &records, TransformContext &context)
                 if (field == "id" || marked(&value) || std::holds_alternative<std::monostate>(value.data))
                     continue;
                 const auto *held = member(old, field);
-                if (!held || marked(held))
+                if (!held || marked(held) || std::holds_alternative<std::monostate>(held->data))
                     setMember(old, field, std::move(value));
                 else if (valueDigest(*held) != valueDigest(value))
                     appendClaim(claims, knownClaims, id, field, value, context);
@@ -331,6 +332,8 @@ try {
             setMember(header, field, std::move(*value));
     }
     setMember(header, "format", stringValue("mzt"));
+    if (textMember(header, "profile") == "sharing")
+        redactSharingExtract(header, document.shared, context);
     writeCheckedDocument(Carrier::Mzt, header, document.shared, destination, context, true);
     return context.result();
 } catch (const std::bad_alloc &) {

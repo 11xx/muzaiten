@@ -130,6 +130,80 @@ class StoreGenerationTest(unittest.TestCase):
         (link / "library.sqlite").symlink_to(self.selected / "missing")
         self.refusal(CTL, "search", "isolated", message="Cannot verify an isolated store path")
 
+    def test_missing_dotdot_cannot_bypass_containment_or_overlap(self):
+        self.selected.mkdir()
+        iso_link = self.root / "iso_link"
+        iso_link.symlink_to(self.selected, target_is_directory=True)
+        for kind in ("DATA", "STATE", "CACHE", "CONFIG"):
+            with self.subTest(xdg=f"XDG_{kind}_HOME"):
+                self.refusal(
+                    APP, "--check-storage",
+                    message="Cannot verify an isolated store path",
+                    **{f"XDG_{kind}_HOME": str(self.root / "missing/../iso_link")},
+                )
+
+        outside = self.root / "outside"
+        outside.mkdir()
+        escape = self.selected / "escape"
+        escape.symlink_to(outside, target_is_directory=True)
+        self.refusal(
+            FEATURES, "refresh", "--features", self.selected / "missing/../escape/sub/features.sqlite",
+            message="Cannot verify an isolated store path",
+        )
+        self.assertFalse((outside / "sub").exists())
+
+        dangling = self.selected / "dangling"
+        dangling.symlink_to(self.selected / "missing/../escape", target_is_directory=True)
+        self.refusal(
+            FEATURES, "refresh", "--features", dangling / "sub/features.sqlite",
+            message="Cannot verify an isolated store path",
+        )
+        self.assertFalse((outside / "sub").exists())
+        dangling.unlink()
+
+        # Existing symlink followed by ".." still follows POSIX resolution.
+        sub = self.selected / "sub"
+        sub.mkdir()
+        existing_link = self.selected / "existing_link"
+        existing_link.symlink_to(sub, target_is_directory=True)
+        self.refusal(
+            FEATURES, "refresh", "--features", existing_link / "../data/features.sqlite",
+            message="'domain-test' is unavailable",
+        )
+        self.refusal(
+            FEATURES, "refresh", "--features", existing_link / "../escape/sub/features.sqlite",
+            message="escapes the isolated state root",
+        )
+        out_nested = outside / "nested"
+        out_nested.mkdir()
+        out_link = self.selected / "out_link"
+        out_link.symlink_to(out_nested, target_is_directory=True)
+        self.refusal(
+            FEATURES, "refresh", "--features", out_link / "../sub/features.sqlite",
+            message="escapes the isolated state root",
+        )
+
+        xdg_overlap_sub = self.root / "xdg-overlap/sub"
+        xdg_overlap_sub.mkdir(parents=True)
+        (self.root / "xdg-overlap/muzaiten").symlink_to(self.selected, target_is_directory=True)
+        xdg_overlap_link = self.root / "xdg-overlap-link"
+        xdg_overlap_link.symlink_to(xdg_overlap_sub, target_is_directory=True)
+        self.refusal(
+            APP, "--check-storage",
+            message="overlaps the ordinary profile",
+            XDG_DATA_HOME=str(xdg_overlap_link / ".."),
+        )
+
+        xdg_ok_sub = self.root / "xdg-ok/sub"
+        xdg_ok_sub.mkdir(parents=True)
+        xdg_ok_link = self.root / "xdg-ok-link"
+        xdg_ok_link.symlink_to(xdg_ok_sub, target_is_directory=True)
+        self.refusal(
+            APP, "--check-storage",
+            message="'domain-test' is unavailable",
+            XDG_DATA_HOME=str(xdg_ok_link / ".."),
+        )
+
     def test_contained_symlink_and_escaped_sidecar(self):
         self.launch(self.selected)
         alias = self.selected / "alias"

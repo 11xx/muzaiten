@@ -159,6 +159,8 @@ public:
     void disconnectScrobbleCredential(const QString &id, ScrobbleSessions::Done done);
     void retryScrobbleCredential(const QString &id);
     void testScrobbleCredential(const QString &id, quint64 requestId, const QString &apiRoot);
+    QPair<QString, QString> resolvedLastFmCredentials() const;
+    void startLastFmAuthentication(ExtensionSecretBackend backend);
     void startLastFmAuthentication(const QString &key, const QString &secret, ExtensionSecretBackend backend);
     void cancelLastFmAuthentication();
 
@@ -347,8 +349,11 @@ private:
     void maintainFeatureIndexes();
     void finishFeatureIndexMaintenance(const QString &failure);
     void setupMprisWiring();
-    void configureScrobbleDestination(const ScrobbleDestination &destination);
+    void configureScrobbleDestination(const ScrobbleDestination &destination, bool preserveSameRouteInFlight = false);
+    void retireScrobbleInFlight(const QString &id);
     void invalidateScrobbleDestination(const QString &id);
+    void restoreScrobblePermit(const QString &id);
+    void finishScrobbleCredentialChange(const QString &id, bool preserveSameRouteInFlight);
     QString startListenBrainzBackfill(bool manual);
     void setupScrobbleWiring();
     void publishExternalControls();
@@ -528,6 +533,7 @@ private:
     bool m_scrobbleUploadsAllowed = false;
     bool m_scrobbleVaultUnlocked = false;
     bool m_backfillCredentialPending = false;
+    bool m_backfillResumePending = false;
     quint64 m_backfillRequest = 0;
     quint64 m_lastFmAuthAttempt = 0;
     ScrobblePermit m_lastFmAuthPermit;

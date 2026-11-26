@@ -3,6 +3,7 @@
 #include "core/MediaRef.h"
 #include "db/Database.h"
 #include "db/SettingsMirror.h"
+#include "extensions/ExtensionArtworkWorker.h"
 #include "extensions/ExtensionHost.h"
 #include "scanner/ArtworkCache.h"
 #include "ui/AlbumArtView.h"
@@ -15,6 +16,7 @@
 
 #include <QAction>
 #include <QApplication>
+#include <QDeadlineTimer>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QEventLoop>
@@ -27,6 +29,7 @@
 #include <QListWidget>
 #include <QMenu>
 #include <QPushButton>
+#include <QScopeGuard>
 #include <QScrollBar>
 #include <QSignalSpy>
 #include <QSqlQuery>
@@ -34,7 +37,10 @@
 #include <QTemporaryDir>
 #include <QTimer>
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <sys/resource.h>
+#include <thread>
 
 using namespace Qt::StringLiterals;
 namespace {
@@ -1143,6 +1149,168 @@ private slots:
         QVERIFY(!results(view));
         qInfo("Canceled late artwork and displayed empty results in %lld ms", static_cast<long long>(timer.elapsed()));
         captureTraffic(fixture, u"visible-window"_s);
+    }
+
+    void shutdownRetiresPlaybackArtwork()
+    {
+        const auto track = [](const QString &ref, const QString &accountId) {
+            Track row;
+            row.path = MediaRef{amber, ref}.toUri();
+            row.title = u"Paper Satellites"_s;
+            row.artistName = u"Mara Wren"_s;
+            row.albumTitle = u"Orchard Sessions"_s;
+            row.extensionConnectionId = accountId;
+            row.extensionListingId = u"fixture-"_s + ref;
+            return row;
+        };
+
+        // Direct ExtensionHost::shutdown() while a playback artwork request is
+        // in flight must cancel it immediately and finish cleanly without
+        // waiting for PlayerCore teardown or hitting shutdownDeadline.
+        {
+            Fixture fixture;
+            QVERIFY(fixture.install(false, true));
+            NavigationFixture runtime({}, RuntimeHost::Mode::Inline);
+            QVERIFY(runtime.start());
+            QVERIFY(fixture.storageReady(runtime));
+            QVERIFY(fixture.connectHelper(runtime, amber, true));
+            const auto account = fixture.status(runtime, amber).connections.first().ref;
+            auto &host = *runtime.core().extensionHost();
+
+            runtime.client()->player()->resetQueue({track(u"late-ack"_s, account.id)});
+            QVERIFY(runtime.drain());
+            runtime.core().player()->playAt(0);
+            QTRY_VERIFY(!host.playbackArtwork().handle.isNull());
+            host.requestPlaybackArtwork(host.playbackArtwork().handle, {});
+            QTRY_COMPARE(fixture.traffic(amber).count(u"removed:late-ack"_s), 1);
+
+            QSignalSpy offerChanged(&host, &ExtensionHost::playbackArtworkChanged);
+            QSignalSpy coverReady(&host, &ExtensionHost::playbackArtworkReady);
+            std::optional<bool> shutdownClean;
+            std::optional<bool> nestedShutdownClean;
+            QObject::connect(&host, &ExtensionHost::playbackArtworkChanged, &host, [&] {
+                host.shutdown(std::chrono::milliseconds(1500), [&](bool clean) { nestedShutdownClean = clean; });
+            }, Qt::DirectConnection);
+            QElapsedTimer timer;
+            timer.start();
+            host.shutdown(std::chrono::milliseconds(1500), [&](bool clean) { shutdownClean = clean; });
+            QVERIFY(host.playbackArtwork().handle.isNull());
+            QCOMPARE(offerChanged.size(), 1);
+            QVERIFY(!nestedShutdownClean.has_value() || *nestedShutdownClean);
+            QTRY_VERIFY(shutdownClean.has_value() && nestedShutdownClean.has_value());
+            QCOMPARE(*shutdownClean, true);
+            QCOMPARE(*nestedShutdownClean, true);
+            QVERIFY2(timer.elapsed() < 1200, qPrintable(QString::number(timer.elapsed())));
+            QCOMPARE(coverReady.size(), 0);
+        }
+
+        // Direct ExtensionHost::shutdown() while a 4096x4096 playback artwork
+        // decode/scale job is active on artworkWorker must cancel the permit
+        // immediately and finish cleanly without hitting shutdownDeadline.
+        {
+            Fixture fixture;
+            QVERIFY(fixture.install(false, true));
+            NavigationFixture runtime({}, RuntimeHost::Mode::Inline);
+            QVERIFY(runtime.start());
+            QVERIFY(fixture.storageReady(runtime));
+            QVERIFY(fixture.connectHelper(runtime, amber, true));
+            const auto account = fixture.status(runtime, amber).connections.first().ref;
+            auto &host = *runtime.core().extensionHost();
+
+            runtime.client()->player()->resetQueue({track(u"large"_s, account.id)});
+            QVERIFY(runtime.drain());
+            runtime.core().player()->playAt(0);
+            QTRY_VERIFY(!host.playbackArtwork().handle.isNull());
+
+            // Arm observers before triggering the request and hold the worker
+            // after decode admission until shutdown cancels its permit.
+            QSignalSpy offerChanged(&host, &ExtensionHost::playbackArtworkChanged);
+            QSignalSpy coverReady(&host, &ExtensionHost::playbackArtworkReady);
+            struct DecodeSync {
+                std::atomic_bool admitted{false};
+                std::atomic_bool sawCanceled{false};
+                std::atomic_bool release{false};
+            };
+            auto sync = std::make_shared<DecodeSync>();
+            ExtensionArtwork::setDecodeHookForTesting([sync](const ExtensionArtwork::Permit &permit) {
+                sync->admitted.store(true, std::memory_order_release);
+                const QDeadlineTimer safety(5000);
+                while (!sync->release.load(std::memory_order_acquire) && permit.active() && !safety.hasExpired()) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                sync->sawCanceled.store(!permit.active(), std::memory_order_release);
+            });
+            const auto clearDecodeHook = qScopeGuard([sync] {
+                sync->release.store(true, std::memory_order_release);
+                ExtensionArtwork::setDecodeHookForTesting({});
+            });
+
+            host.requestPlaybackArtwork(host.playbackArtwork().handle, {});
+            QTRY_VERIFY(sync->admitted.load(std::memory_order_acquire));
+            QCOMPARE(coverReady.size(), 0);
+
+            std::optional<bool> shutdownClean;
+            QElapsedTimer timer;
+            timer.start();
+            host.shutdown(std::chrono::milliseconds(1500), [&](bool clean) { shutdownClean = clean; });
+            QVERIFY(host.playbackArtwork().handle.isNull());
+            QCOMPARE(offerChanged.size(), 1);
+            QTRY_VERIFY(shutdownClean.has_value());
+            QCOMPARE(*shutdownClean, true);
+            QVERIFY(sync->sawCanceled.load(std::memory_order_acquire));
+            QVERIFY2(timer.elapsed() < 1200, qPrintable(QString::number(timer.elapsed())));
+            QCOMPARE(coverReady.size(), 0);
+            QCOMPARE(fixture.traffic(amber).count(u"removed:large"_s), 0);
+        }
+
+        // Direct ExtensionHost::shutdown() while a playback artwork request is
+        // queued behind busy catalogue artwork slots must retire the waiter so
+        // releasing those slots during shutdown does not issue a fresh fetch.
+        {
+            Fixture fixture;
+            QVERIFY(fixture.install(false, true));
+            NavigationFixture runtime({}, RuntimeHost::Mode::Inline);
+            QVERIFY(runtime.start());
+            QVERIFY(fixture.storageReady(runtime));
+            QVERIFY(fixture.connectHelper(runtime, amber, true));
+            const auto account = fixture.status(runtime, amber).connections.first().ref;
+            auto &host = *runtime.core().extensionHost();
+
+            const QList<QUuid> routes{QUuid::createUuid(), QUuid::createUuid()};
+            QSignalSpy pages(runtime.client(), &CoreClient::catalogueUpdated);
+            for (const auto &route : routes) {
+                runtime.client()->openCatalogue(route, 1, amber, u"orchard"_s);
+                QTRY_COMPARE(pages.size(), 1);
+                pages.clear();
+                runtime.client()->queryCatalogue(route, 2, ExtensionCatalogue::Search{u"late-ack"_s, {}});
+                QTRY_COMPARE(pages.size(), 1);
+                const auto update = qvariant_cast<ExtensionCatalogue::Update>(pages.takeFirst().first());
+                QVERIFY(update.reply.ok());
+                const auto &item = std::get<ExtensionCatalogue::Page>(update.reply.value->content).items.first();
+                QVERIFY(item.artwork);
+                runtime.client()->requestCatalogueArtwork({route, item.artwork->handle, 2, 1, false,
+                                                           ExtensionArtwork::Size::Row, {}});
+            }
+            QTRY_COMPARE(fixture.traffic(amber).count(u"removed:late-ack"_s), 2);
+
+            runtime.client()->player()->resetQueue({track(u"digestless"_s, account.id)});
+            QVERIFY(runtime.drain());
+            runtime.core().player()->playAt(0);
+            QTRY_VERIFY(!host.playbackArtwork().handle.isNull());
+            host.requestPlaybackArtwork(host.playbackArtwork().handle, {});
+            QVERIFY(runtime.drain());
+            QCOMPARE(fixture.traffic(amber).count(u"fetch:digestless"_s), 0);
+
+            std::optional<bool> shutdownClean;
+            QElapsedTimer timer;
+            timer.start();
+            host.shutdown(std::chrono::milliseconds(1500), [&](bool clean) { shutdownClean = clean; });
+            QVERIFY(host.playbackArtwork().handle.isNull());
+            QTRY_VERIFY(shutdownClean.has_value());
+            QCOMPARE(*shutdownClean, true);
+            QVERIFY2(timer.elapsed() < 1200, qPrintable(QString::number(timer.elapsed())));
+            QCOMPARE(fixture.traffic(amber).count(u"fetch:digestless"_s), 0);
+        }
     }
 
     // Manual qualification uses the production idle timeout.

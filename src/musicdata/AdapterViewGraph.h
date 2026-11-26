@@ -60,7 +60,7 @@ private:
     AdapterDatabase &db;
     TransformContext &context;
     sqlite3_int64 version;
-    AdapterQuery byId, extension, trackOwner;
+    AdapterQuery byId, extension, trackOwner, placeById;
 };
 
 class ViewAliases {

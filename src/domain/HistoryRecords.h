@@ -6,6 +6,7 @@
 namespace muzaiten::domain::detail {
 
 using Stop = std::function<bool()>;
+inline constexpr std::size_t historyRecordDecodeBudget = CatalogueBatch::maxBytes;
 
 void checkCancelled(const Stop &cancelled);
 std::uint64_t historyFrontier(const Database &sql, bool changed = false);

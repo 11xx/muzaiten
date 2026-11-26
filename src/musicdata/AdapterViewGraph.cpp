@@ -85,7 +85,8 @@ AssertionKey concreteAssertionKey(RecordKind kind, const Value &body)
 ViewHoldings::ViewHoldings(AdapterDatabase &database, TransformContext &owner)
     : db(database), context(owner), version(db.schemaVersion()), byId(db, "SELECT raw FROM holdings WHERE key=?1"),
       extension(db, "SELECT 1 FROM identities i JOIN holdings h ON h.key=i.id WHERE i.id=?1 AND i.kind='ext'"),
-      trackOwner(db, "SELECT owner FROM identities WHERE id=?1 AND kind='track'")
+      trackOwner(db, "SELECT owner FROM identities WHERE id=?1 AND kind='track'"),
+      placeById(db, "SELECT p.raw FROM identities i JOIN places p ON p.playlist=i.owner AND p.id=i.id WHERE i.id=?1 LIMIT 1")
 {
 }
 
@@ -103,6 +104,18 @@ std::optional<std::pair<RecordKind, Value>> ViewHoldings::find(std::string_view 
 std::optional<Value> ViewHoldings::findEntity(std::string_view id, bool acceptedTrackObservations)
 {
     const auto type = prefix(id);
+    if (type == "occurrence") {
+        context.checkpoint();
+        placeById.bind(1, id);
+        std::optional<Value> result;
+        if (placeById.next()) {
+            auto held = decodeNamed(placeById.bytes(0), context);
+            if (held.first == Occurrence)
+                result = std::move(held.second);
+        }
+        placeById.reset();
+        return result;
+    }
     if (type != "track") {
         auto held = find(id);
         if (held && recordName(held->first) == type)

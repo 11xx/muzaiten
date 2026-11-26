@@ -3,6 +3,7 @@
 #include "extensions/ExtensionArtwork.h"
 #include <QDeadlineTimer>
 #include <atomic>
+#include <functional>
 #include <memory>
 
 namespace ExtensionArtwork {
@@ -26,4 +27,7 @@ std::shared_ptr<const Root> pinRoot(const QString &path, const Permit &permit);
 std::optional<StagedFile> stagedFile(const QJsonObject &value, QStringView ticket, QString &error);
 CheckedImage verify(const Root &root, const StagedFile &file, const ExtensionCatalogue::Artwork &descriptor,
                     const Permit &permit, std::optional<Size> rendition = {});
+
+using DecodeHook = std::function<void(const Permit &)>;
+DecodeHook setDecodeHookForTesting(DecodeHook hook);
 }

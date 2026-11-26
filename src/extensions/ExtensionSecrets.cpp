@@ -46,6 +46,7 @@ struct Task {
     bool persistentDestination = false;
     std::optional<Backend> hostBackend = {};
     bool verify = false;
+    bool probeDestination = false;
     bool current() const { return !deadline.hasExpired() && active(); }
 };
 
@@ -127,10 +128,11 @@ public:
         if (item && task.operation == Operation::Delete) return remove(item);
         if (item && task.operation == Operation::PutIfMissing) return {Result::Conflict, {}, false};
 
-        // A search with no match must still distinguish a locked or inaccessible default collection.
+        // A search with no match must still distinguish a locked or inaccessible default collection,
+        // and destination probes must check the default collection even when an existing item matches.
         const char *collection = nullptr;
         g_autoptr(GVariant) alias = nullptr;
-        if (!item) {
+        if (!item || task.probeDestination) {
             alias = call(servicePath, serviceInterface, "ReadAlias", g_variant_new("(s)", "default"), "(o)");
             if (!alias) return answer;
             g_variant_get(alias, "(&o)", &collection);
@@ -142,8 +144,6 @@ public:
             g_autoptr(GVariant) value = g_variant_get_variant(boxed);
             if (!g_variant_is_of_type(value, G_VARIANT_TYPE_BOOLEAN)) return answer;
             if (g_variant_get_boolean(value)) return {Result::Locked, {}, {}};
-            if (task.operation != Operation::Put && task.operation != Operation::PutIfMissing)
-                return {Result::Missing, {}, {}};
         }
         if (!task.current()) return {Result::Cancelled, {}, {}};
         if (task.persistentDestination) {
@@ -152,10 +152,17 @@ public:
             if (!sessionAlias) return answer;
             const char *session = nullptr;
             g_variant_get(sessionAlias, "(&o)", &session);
-            if (!g_str_equal(session, "/") && (item ? QByteArray(item).startsWith(QByteArray(session) + '/')
-                                                  : g_str_equal(collection, session)))
-                return {Result::VolatileDestination, {}, false};
+            if (!g_str_equal(session, "/")) {
+                const bool itemVolatile = item && QByteArray(item).startsWith(QByteArray(session) + '/');
+                const bool defaultVolatile = collection && g_str_equal(collection, session);
+                if (itemVolatile || defaultVolatile)
+                    return {Result::VolatileDestination, {}, false};
+            }
         }
+        if (task.probeDestination)
+            return {item ? Result::Ok : Result::Missing, {}, {}};
+        if (!item && task.operation != Operation::Put && task.operation != Operation::PutIfMissing)
+            return {Result::Missing, {}, {}};
 
         // Libsecret negotiates and encodes the encrypted session. Wire calls pin its owner
         // and leave prompt objects unopened.
@@ -636,6 +643,7 @@ void ExtensionSecrets::openVault(bool create, Value passphrase)
     if (!passphrase || !idle()) {
         d->vaultResult(passphrase ? Result::Busy : Result::InvalidPassphrase);
         d->notify();
+        if (vaultChanged) vaultChanged();
         return;
     }
     d->vaultState.opening = true;
@@ -656,6 +664,7 @@ void ExtensionSecrets::openVault(bool create, Value passphrase)
         if (vaultChanged) vaultChanged();
     });
     d->notify();
+    if (vaultChanged) vaultChanged();
 }
 
 void ExtensionSecrets::lockVault()
@@ -739,10 +748,12 @@ void ExtensionSecrets::requestScrobbler(Backend backend, const QString &destinat
     if (operation == HostOperation::Copy) access = Operation::PutIfMissing;
     if (operation == HostOperation::Delete) access = Operation::Delete;
     const bool verify = operation == HostOperation::Copy;
+    const bool probeDestination = operation == HostOperation::Probe;
     d->pending.enqueue({d->scrobblerKey(destination, incarnation), std::move(value), access,
         QDeadlineTimer(8000, Qt::PreciseTimer),
         [epoch = d->vaultEpoch, vault, active = std::move(active)] { return (!vault || *epoch) && active(); },
-        std::move(reply), nullptr, backend == Backend::Keyring && operation != HostOperation::Delete, backend, verify});
+        std::move(reply), nullptr, backend == Backend::Keyring && operation != HostOperation::Delete, backend, verify,
+        probeDestination});
     d->dispatch();
 }
 
