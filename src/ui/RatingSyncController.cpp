@@ -34,6 +34,7 @@
 #include <QVBoxLayout>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <deque>
 #include <map>
 #include <set>
@@ -354,6 +355,7 @@ struct RatingSyncController::PendingState {
         PendingValue confirmed;
         PendingValue desired;
         bool inFlight = false;
+        quint64 inFlightToken = 0;
         PendingValue inFlightValue;
         std::vector<std::string> expectedHeads;
         std::shared_ptr<const muzaiten::domain::PersonalView> lastSnapshotView;
@@ -1103,8 +1105,11 @@ void RatingSyncController::dispatchEdit(const EditKey &key, bool immediateRead)
     auto &entry = it->second;
     if (entry.inFlight || !entry.initialized) return;
     if (entry.debounceTimer) entry.debounceTimer->stop();
+    static std::atomic<quint64> s_nextEditToken{1};
+    const quint64 editToken = s_nextEditToken.fetch_add(1, std::memory_order_relaxed);
     entry.queued = false;
     entry.inFlight = true;
+    entry.inFlightToken = editToken;
     ++m_pending->inFlightCount;
     entry.inFlightValue = entry.desired;
     const quint64 generation = entry.generation;
@@ -1117,16 +1122,17 @@ void RatingSyncController::dispatchEdit(const EditKey &key, bool immediateRead)
     const int commitRating = isPref ? -1
         : (committedValue.state == PersonalState::Set ? committedValue.rating : Rating::unset);
 
-    auto onReply = [this, key, generation, committedValue, expectedHeads,
+    auto onReply = [this, key, generation, editToken, committedValue, expectedHeads,
         receiver = QPointer(this)](std::vector<std::string> revisions, QString error) {
         if (!receiver) return;
-        QMetaObject::invokeMethod(receiver, [this, key, generation, committedValue, expectedHeads,
+        QMetaObject::invokeMethod(receiver, [this, key, generation, editToken, committedValue, expectedHeads,
             revisions = std::move(revisions), error = std::move(error)]() mutable {
             auto replyIt = m_pending->edits.find(key);
             if (replyIt == m_pending->edits.end() || replyIt->second.generation != generation) return;
             auto &active = replyIt->second;
             if (active.inFlight) {
                 active.inFlight = false;
+                active.inFlightToken = 0;
                 if (m_pending->inFlightCount > 0) --m_pending->inFlightCount;
             }
             if (!error.isEmpty()) {
@@ -1137,6 +1143,9 @@ void RatingSyncController::dispatchEdit(const EditKey &key, bool immediateRead)
                 applyViews(target, key, confirmed, releaseFlag);
                 m_window.statusBar()->showMessage(
                     QStringLiteral("Personal edit could not be saved. %1").arg(userFacingError(error)), 10000);
+                m_window.m_core->post([editToken](AppCore &core) {
+                    core.ratingSyncService()->acknowledgeEditFailure(editToken);
+                });
                 presentTrackInternal(m_window.m_player->currentTrack(), true);
                 pumpReadyQueue();
                 return;
@@ -1169,17 +1178,17 @@ void RatingSyncController::dispatchEdit(const EditKey &key, bool immediateRead)
     };
 
     m_window.m_core->post([commitTrack, subject = key.subject, isPref, prefText, commitRating, commitSource,
-        expectedHeads, immediateRead, onReply = std::move(onReply)](AppCore &core) mutable {
+        expectedHeads, immediateRead, editToken, onReply = std::move(onReply)](AppCore &core) mutable {
         if (!isPref && commitTrack.localFile) {
             core.ratingSyncService()->applyIsolatedRating(commitTrack, commitRating,
                 [onReply = std::move(onReply)](RatingEditAck result) mutable {
                     onReply(std::move(result.revisions), std::move(result.error));
-                }, commitSource, {}, expectedHeads, subject, immediateRead);
+                }, commitSource, {}, expectedHeads, subject, immediateRead, editToken);
         } else {
             core.ratingSyncService()->editPersonalAnnotation(subject, prefText, commitRating, expectedHeads,
                 [onReply = std::move(onReply)](QString, std::vector<std::string> revisions, QString error) mutable {
                     onReply(std::move(revisions), std::move(error));
-                });
+                }, editToken);
         }
     });
 }
@@ -1433,6 +1442,8 @@ void RatingSyncController::flushPendingEdits(bool forShutdown)
     const bool anyInFlight = m_pending->inFlightCount > 0;
     std::vector<RatingSyncService::PendingFlushEdit> immediateBatch;
     std::vector<RatingSyncService::PendingFlushEdit> followUpBatch;
+    std::vector<quint64> inFlightTokens;
+    std::vector<quint64> supersededTokens;
     for (const auto &key : ordered) {
         auto it = m_pending->edits.find(key);
         if (it == m_pending->edits.end()) continue;
@@ -1458,7 +1469,10 @@ void RatingSyncController::flushPendingEdits(bool forShutdown)
 
         if (entry.inFlight) {
             if (!PendingState::valuesEquivalent(key.kind, entry.inFlightValue, entry.desired, entry.track.rating0To100)) {
+                if (entry.inFlightToken != 0) supersededTokens.push_back(entry.inFlightToken);
                 followUpBatch.push_back(makeItem(/*initialized=*/false, /*waitForIdle=*/true, /*hasExpectedHeads=*/false));
+            } else if (entry.inFlightToken != 0) {
+                inFlightTokens.push_back(entry.inFlightToken);
             }
         } else if (entry.initialized) {
             if (entry.forceCommit
@@ -1484,9 +1498,11 @@ void RatingSyncController::flushPendingEdits(bool forShutdown)
 
     immediateBatch.reserve(immediateBatch.size() + followUpBatch.size());
     for (auto &item : followUpBatch) immediateBatch.push_back(std::move(item));
-    if (!immediateBatch.empty()) {
-        m_window.m_core->post([batch = std::move(immediateBatch)](AppCore &core) mutable {
-            core.ratingSyncService()->flushEdits(std::move(batch));
+    if (!immediateBatch.empty() || !inFlightTokens.empty() || !supersededTokens.empty()) {
+        m_window.m_core->post([batch = std::move(immediateBatch),
+                               tokens = std::move(inFlightTokens),
+                               superseded = std::move(supersededTokens)](AppCore &core) mutable {
+            core.ratingSyncService()->flushEdits(std::move(batch), std::move(tokens), std::move(superseded));
         });
     }
 }

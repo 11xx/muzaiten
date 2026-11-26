@@ -58,6 +58,9 @@
 #include <QDataStream>
 #include <QDir>
 #include <QDragEnterEvent>
+#include <QMutex>
+#include <QMutexLocker>
+#include <QSemaphore>
 #include <QDropEvent>
 #include <QFile>
 #include <QFileDialog>
@@ -8581,63 +8584,87 @@ void LocalFileExplorerTest::bulkRatingAndFlagPacingAndShutdownFlush()
 
         // 4b. Verify neither local Core rating attempts nor track-flag batches retain
         //     their reply closures after completion or rejection.
+        struct AsyncReplyState {
+            QMutex mutex;
+            bool done = false;
+            bool ok = false;
+            QString error;
+
+            void complete(bool success, QString err = {})
+            {
+                QMutexLocker lock(&mutex);
+                ok = success;
+                error = std::move(err);
+                done = true;
+            }
+            bool isDone()
+            {
+                QMutexLocker lock(&mutex);
+                return done;
+            }
+            bool isOk()
+            {
+                QMutexLocker lock(&mutex);
+                return ok;
+            }
+            QString errorText()
+            {
+                QMutexLocker lock(&mutex);
+                return error;
+            }
+        };
         {
             auto ratingOkToken = std::make_shared<int>(1);
             const std::weak_ptr<int> weakRatingOk = ratingOkToken;
-            bool ratingOkDone = false;
-            QString ratingOkErr;
+            auto ratingOkState = std::make_shared<AsyncReplyState>();
             desktop.client()->post([track = tracks.at(0), ratingOkToken = std::move(ratingOkToken),
-                                    &ratingOkDone, &ratingOkErr](AppCore &core) mutable {
+                                    ratingOkState](AppCore &core) mutable {
                 core.ratingSyncService()->applyIsolatedRating(track, 70,
-                    [ratingOkToken = std::move(ratingOkToken), &ratingOkDone, &ratingOkErr](RatingEditAck ack) {
-                        ratingOkErr = ack.error;
-                        ratingOkDone = true;
+                    [ratingOkToken = std::move(ratingOkToken), ratingOkState](RatingEditAck ack) {
+                        ratingOkState->complete(ack.error.isEmpty(), std::move(ack.error));
                     }, u"leak-check"_s);
             });
-            QTRY_VERIFY_WITH_TIMEOUT(ratingOkDone, 10000);
-            QVERIFY2(ratingOkErr.isEmpty(), qPrintable(ratingOkErr));
+            QTRY_VERIFY_WITH_TIMEOUT(ratingOkState->isDone(), 10000);
+            QVERIFY2(ratingOkState->errorText().isEmpty(), qPrintable(ratingOkState->errorText()));
             QTRY_VERIFY_WITH_TIMEOUT(weakRatingOk.expired(), 5000);
 
             auto ratingFailToken = std::make_shared<int>(2);
             const std::weak_ptr<int> weakRatingFail = ratingFailToken;
-            bool ratingFailDone = false;
-            QString ratingFailErr;
+            auto ratingFailState = std::make_shared<AsyncReplyState>();
             desktop.client()->post([track = tracks.at(0), ratingFailToken = std::move(ratingFailToken),
-                                    &ratingFailDone, &ratingFailErr](AppCore &core) mutable {
+                                    ratingFailState](AppCore &core) mutable {
                 core.ratingSyncService()->applyIsolatedRating(track, 50,
-                    [ratingFailToken = std::move(ratingFailToken), &ratingFailDone, &ratingFailErr](RatingEditAck ack) {
-                        ratingFailErr = ack.error;
-                        ratingFailDone = true;
+                    [ratingFailToken = std::move(ratingFailToken), ratingFailState](RatingEditAck ack) {
+                        ratingFailState->complete(ack.error.isEmpty(), std::move(ack.error));
                     }, u"leak-check"_s, {}, std::vector<std::string>{"annotation_stale_head"});
             });
-            QTRY_VERIFY_WITH_TIMEOUT(ratingFailDone, 10000);
-            QVERIFY(!ratingFailErr.isEmpty());
+            QTRY_VERIFY_WITH_TIMEOUT(ratingFailState->isDone(), 10000);
+            QVERIFY(!ratingFailState->errorText().isEmpty());
             QTRY_VERIFY_WITH_TIMEOUT(weakRatingFail.expired(), 5000);
 
             // Clear track 0 rating back to Cleared so step 5's baseline matches.
-            bool ratingCleared = false;
-            desktop.client()->post([track = tracks.at(0), &ratingCleared](AppCore &core) {
+            auto ratingClearState = std::make_shared<AsyncReplyState>();
+            desktop.client()->post([track = tracks.at(0), ratingClearState](AppCore &core) {
                 core.ratingSyncService()->applyIsolatedRating(track, Rating::unset,
-                    [&ratingCleared](RatingEditAck ack) {
-                        ratingCleared = ack.error.isEmpty();
+                    [ratingClearState](RatingEditAck ack) {
+                        ratingClearState->complete(ack.error.isEmpty(), std::move(ack.error));
                     }, u"leak-check"_s);
             });
-            QTRY_VERIFY_WITH_TIMEOUT(ratingCleared, 10000);
+            QTRY_VERIFY_WITH_TIMEOUT(ratingClearState->isDone(), 10000);
+            QVERIFY2(ratingClearState->isOk(), qPrintable(ratingClearState->errorText()));
 
             auto flagOkToken = std::make_shared<int>(3);
             const std::weak_ptr<int> weakFlagOk = flagOkToken;
-            bool flagOkDone = false;
-            bool flagOkResult = false;
+            auto flagOkState = std::make_shared<AsyncReplyState>();
             desktop.client()->post([path = tracks.at(0).path, flagOkToken = std::move(flagOkToken),
-                                    &flagOkDone, &flagOkResult](AppCore &core) mutable {
+                                    flagOkState](AppCore &core) mutable {
                 core.setTrackFlagsForSongsAsync(u"no_learn"_s, {{path, true}},
-                    [flagOkToken = std::move(flagOkToken), &flagOkDone, &flagOkResult](QVector<AppCore::TrackFlagEditResult> res) {
-                        flagOkResult = res.size() == 1 && res.first().ok;
-                        flagOkDone = true;
+                    [flagOkToken = std::move(flagOkToken), flagOkState](QVector<AppCore::TrackFlagEditResult> res) {
+                        flagOkState->complete(res.size() == 1 && res.first().ok);
                     });
             });
-            QTRY_VERIFY_WITH_TIMEOUT(flagOkDone, 10000);
-            QVERIFY(flagOkResult);
+            QTRY_VERIFY_WITH_TIMEOUT(flagOkState->isDone(), 10000);
+            QVERIFY(flagOkState->isOk());
             QTRY_VERIFY_WITH_TIMEOUT(weakFlagOk.expired(), 5000);
         }
 
@@ -8700,15 +8727,37 @@ void LocalFileExplorerTest::bulkRatingAndFlagPacingAndShutdownFlush()
         QTRY_VERIFY_WITH_TIMEOUT(client.isReady(), 10000);
 
         // Advance both rating and preference heads so the previously captured heads become stale.
-        bool ratingAdvanced = false;
-        bool prefAdvanced = false;
-        client.post([rec = QString::fromStdString(recordings.at(0)), &ratingAdvanced, &prefAdvanced](AppCore &core) {
+        struct SyncFlag {
+            QMutex mutex;
+            bool done = false;
+            bool ok = false;
+            void complete(bool success)
+            {
+                QMutexLocker lock(&mutex);
+                ok = success;
+                done = true;
+            }
+            bool isDone()
+            {
+                QMutexLocker lock(&mutex);
+                return done;
+            }
+            bool isOk()
+            {
+                QMutexLocker lock(&mutex);
+                return ok;
+            }
+        };
+        auto ratingAdvanceState = std::make_shared<SyncFlag>();
+        auto prefAdvanceState = std::make_shared<SyncFlag>();
+        client.post([rec = QString::fromStdString(recordings.at(0)), ratingAdvanceState, prefAdvanceState](AppCore &core) {
             core.ratingSyncService()->editPersonalAnnotation(rec, {}, 10, std::nullopt,
-                [&ratingAdvanced](QString, QString err) { ratingAdvanced = err.isEmpty(); });
+                [ratingAdvanceState](QString, QString err) { ratingAdvanceState->complete(err.isEmpty()); });
             core.ratingSyncService()->editPersonalAnnotation(rec, u"like"_s, -1, std::nullopt,
-                [&prefAdvanced](QString, QString err) { prefAdvanced = err.isEmpty(); });
+                [prefAdvanceState](QString, QString err) { prefAdvanceState->complete(err.isEmpty()); });
         });
-        QTRY_VERIFY_WITH_TIMEOUT(ratingAdvanced && prefAdvanced, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(ratingAdvanceState->isDone() && prefAdvanceState->isDone(), 10000);
+        QVERIFY(ratingAdvanceState->isOk() && prefAdvanceState->isOk());
         QCOMPARE(held(recordings.at(0)).active.score, std::optional<unsigned>(10));
         QCOMPARE(held(recordings.at(0)).preference.value, std::optional<domain::Preference>(domain::Preference::Like));
 
@@ -8741,14 +8790,21 @@ void LocalFileExplorerTest::bulkRatingAndFlagPacingAndShutdownFlush()
             failingBatch.push_back(std::move(badSubject));
         }
 
-        std::atomic<bool> serviceStoppedClean{true};
-        std::atomic<std::size_t> failedFlushCount{0};
-        client.post([batch = std::move(failingBatch), &serviceStoppedClean, &failedFlushCount](AppCore &core) mutable {
+        struct ServiceStopState {
+            QMutex mutex;
+            bool stopped = false;
+            bool clean = true;
+            std::size_t failedCount = 0;
+        };
+        auto serviceStopState = std::make_shared<ServiceStopState>();
+        client.post([batch = std::move(failingBatch), serviceStopState](AppCore &core) mutable {
             auto *svc = core.ratingSyncService();
             QObject::connect(svc, &RatingSyncService::stopped, svc,
-                [svc, &serviceStoppedClean, &failedFlushCount](bool clean) {
-                    serviceStoppedClean.store(clean);
-                    failedFlushCount.store(svc->failedFlushEdits().size());
+                [svc, serviceStopState](bool clean) {
+                    QMutexLocker lock(&serviceStopState->mutex);
+                    serviceStopState->stopped = true;
+                    serviceStopState->clean = clean;
+                    serviceStopState->failedCount = svc->failedFlushEdits().size();
                 });
             svc->flushEdits(std::move(batch));
         });
@@ -8759,13 +8815,164 @@ void LocalFileExplorerTest::bulkRatingAndFlagPacingAndShutdownFlush()
         host.shutdown(std::chrono::milliseconds(10000));
         QTRY_VERIFY_WITH_TIMEOUT(hostStopped, 15000);
 
-        QVERIFY(!serviceStoppedClean.load());
-        QCOMPARE(failedFlushCount.load(), std::size_t{3});
+        {
+            QMutexLocker lock(&serviceStopState->mutex);
+            QVERIFY(serviceStopState->stopped);
+            QVERIFY(!serviceStopState->clean);
+            QCOMPARE(serviceStopState->failedCount, std::size_t{3});
+        }
         QVERIFY(!hostClean);
 
         // Stale expected heads must NOT have overwritten the newer Core values.
         QCOMPARE(held(recordings.at(0)).active.score, std::optional<unsigned>(10));
         QCOMPARE(held(recordings.at(0)).preference.value, std::optional<domain::Preference>(domain::Preference::Like));
+    }
+
+    // 7. A rejected in-flight edit whose runtime reply completes before beginShutdown
+    //    while its GUI acknowledgement is still queued at window release must carry
+    //    its failure across the shutdown handoff (both local-file and Core annotation paths).
+    for (const bool testReleaseAnnotation : {false, true}) {
+        DesktopShell shell(RuntimeHost::Mode::Threaded, factory);
+        shell.m_showWhenReady = false;
+        bool shellReady = false;
+        bool shellStopped = false;
+        bool shellClean = true;
+        QString startupError;
+        QObject::connect(&shell, &DesktopShell::ready, &shell, [&] { shellReady = true; });
+        QObject::connect(&shell, &DesktopShell::startupFailed, &shell,
+            [&](const StartupStorage::Report &report) { startupError = report.summary(); });
+        QObject::connect(&shell, &DesktopShell::stopped, &shell, [&](bool clean) {
+            shellStopped = true;
+            shellClean = clean;
+        });
+        const auto drainShell = [&]() {
+            auto done = std::make_shared<bool>(false);
+            shell.client()->barrier(shell.client(), [done] { *done = true; });
+            return QTest::qWaitFor([done] { return *done; }, 10000);
+        };
+        shell.start(StoreGeneration::select(), generation);
+        QVERIFY2(QTest::qWaitFor([&] { return shellReady || !startupError.isEmpty(); }, 10000) && shellReady,
+            qPrintable(startupError));
+        QVERIFY(drainShell());
+        shell.showWindow();
+        QVERIFY(drainShell());
+
+        auto *sync = shell.window()->findChild<RatingSyncController *>();
+        auto *table = shell.window()->findChild<TrackTable *>();
+        auto *grid = shell.window()->findChild<AlbumGrid *>();
+        QVERIFY(sync && table && grid);
+
+        QTRY_COMPARE(grid->rowCount(), 1);
+        grid->setCurrentRow(0);
+        grid->activateCurrentAlbum();
+        QTRY_COMPARE(table->rowCount(), kTrackCount);
+
+        const Track targetTrack = panelTrack(table, 0);
+        QVERIFY(targetTrack.localFile.has_value());
+        QVERIFY(targetTrack.localCatalogue.has_value());
+        const QString subject = testReleaseAnnotation
+            ? targetTrack.localCatalogue->release
+            : targetTrack.localCatalogue->recording;
+        QVERIFY(!subject.isEmpty());
+
+        struct StopWatch {
+            QMutex mutex;
+            bool stopped = false;
+            bool clean = true;
+            std::size_t failedCount = 0;
+        };
+        auto stopWatch = std::make_shared<StopWatch>();
+        shell.client()->post([stopWatch](AppCore &core) {
+            auto *svc = core.ratingSyncService();
+            QObject::connect(svc, &RatingSyncService::stopped, svc, [svc, stopWatch](bool clean) {
+                QMutexLocker lock(&stopWatch->mutex);
+                stopWatch->stopped = true;
+                stopWatch->clean = clean;
+                stopWatch->failedCount = svc->failedFlushEdits().size();
+            });
+        });
+        QVERIFY(drainShell());
+
+        // Start a debounced edit so the controller initializes and caches the current
+        // expected heads without dispatching yet.
+        sync->setEditDebounceMs(5000);
+        const int baselineChildren = sync->children().size();
+        const int desiredScore = testReleaseAnnotation ? 70 : 60;
+        const int concurrentScore = testReleaseAnnotation ? 20 : 30;
+        if (testReleaseAnnotation) {
+            sync->applyReleaseRating(subject, desiredScore);
+        } else {
+            emit table->trackRatingChanged(targetTrack, desiredScore);
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(
+            sync->hasPendingEdits() && sync->children().size() == baselineChildren + 1, 10000);
+
+        // Advance the subject's rating head directly on the runtime thread so the
+        // controller's cached expectedHeads become stale.
+        struct AdvanceState {
+            QMutex mutex;
+            bool done = false;
+            bool ok = false;
+        };
+        auto advanced = std::make_shared<AdvanceState>();
+        shell.client()->post([subject, concurrentScore, advanced](AppCore &core) {
+            core.ratingSyncService()->editPersonalAnnotation(subject, {}, concurrentScore, std::nullopt,
+                [advanced](QString, QString err) {
+                    QMutexLocker lock(&advanced->mutex);
+                    advanced->ok = err.isEmpty();
+                    advanced->done = true;
+                });
+        });
+        QTRY_VERIFY_WITH_TIMEOUT([&] {
+            QMutexLocker lock(&advanced->mutex);
+            return advanced->done;
+        }(), 10000);
+        {
+            QMutexLocker lock(&advanced->mutex);
+            QVERIFY(advanced->ok);
+        }
+        QCOMPARE(held(subject.toStdString()).active.score, std::optional<unsigned>(concurrentScore));
+
+        // Dispatch the stale edit now, leaving entry.inFlight == true and
+        // inFlightValue == desired on the GUI thread. Wait on a semaphore released
+        // by the runtime thread once the rejected reply has finished (without
+        // spinning the GUI event loop so the queued UI callback stays undelivered).
+        sync->flushPendingEdits(false);
+        auto runtimeSettled = std::make_shared<QSemaphore>(0);
+        shell.client()->post([runtimeSettled](AppCore &core) {
+            auto *svc = core.ratingSyncService();
+            auto *poll = new QTimer(svc);
+            poll->setInterval(5);
+            QObject::connect(poll, &QTimer::timeout, svc, [svc, poll, runtimeSettled] {
+                if (!svc->running()) {
+                    poll->stop();
+                    poll->deleteLater();
+                    runtimeSettled->release();
+                }
+            });
+            poll->start();
+        });
+        QVERIFY(runtimeSettled->tryAcquire(1, 15000));
+        const bool pendingBeforeQuit = sync->hasPendingEdits();
+
+        // Trigger desktop shutdown before the queued GUI reply runs.
+        shell.quit();
+        QTRY_VERIFY_WITH_TIMEOUT(shellStopped, 15000);
+        {
+            QMutexLocker lock(&stopWatch->mutex);
+            QVERIFY2(!shellClean, qPrintable(QStringLiteral(
+                "release=%1 pendingBeforeQuit=%2 stopWatch.stopped=%3 stopWatch.clean=%4 failedCount=%5 score=%6")
+                .arg(int(testReleaseAnnotation))
+                .arg(int(pendingBeforeQuit))
+                .arg(int(stopWatch->stopped))
+                .arg(int(stopWatch->clean))
+                .arg(stopWatch->failedCount)
+                .arg(held(subject.toStdString()).active.score.value_or(999))));
+            QVERIFY(stopWatch->stopped);
+            QVERIFY(!stopWatch->clean);
+            QCOMPARE(stopWatch->failedCount, std::size_t{1});
+        }
+        QCOMPARE(held(subject.toStdString()).active.score, std::optional<unsigned>(concurrentScore));
     }
 }
 

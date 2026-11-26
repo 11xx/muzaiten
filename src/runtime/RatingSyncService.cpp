@@ -77,6 +77,49 @@ void RatingSyncService::recordFlushFailure(const QString &subject, bool isPrefer
     m_failedFlushEdits.push_back({subject, isPreference,
         error.isEmpty() ? QStringLiteral("Pending rating or preference edit could not be saved") : error});
 }
+
+void RatingSyncService::recordTrackedEditOutcome(quint64 editToken, const QString &subject, bool isPreference,
+    const QString &error, bool allowDuringShutdown)
+{
+    if (error.isEmpty()) {
+        if (editToken != 0) {
+            m_shutdownWatchedTokens.erase(editToken);
+            m_supersededTokens.erase(editToken);
+        }
+        return;
+    }
+    if (allowDuringShutdown) return;
+    if (editToken != 0 && m_supersededTokens.erase(editToken) > 0) {
+        m_shutdownWatchedTokens.erase(editToken);
+        m_unackedEditFailures.erase(editToken);
+        return;
+    }
+    const bool watched = editToken != 0 && m_shutdownWatchedTokens.erase(editToken) > 0;
+    if (watched || m_stopping) {
+        if (editToken != 0) m_unackedEditFailures.erase(editToken);
+        recordFlushFailure(subject, isPreference, error);
+        return;
+    }
+    if (editToken != 0) {
+        m_unackedEditFailures[editToken] = {
+            subject,
+            isPreference,
+            error.isEmpty() ? QStringLiteral("Pending rating or preference edit could not be saved") : error,
+        };
+        m_unackedFailureOrder.push_back(editToken);
+        constexpr std::size_t kMaxUnackedFailures = 4096;
+        while (m_unackedEditFailures.size() > kMaxUnackedFailures && !m_unackedFailureOrder.empty()) {
+            const quint64 oldest = m_unackedFailureOrder.front();
+            m_unackedFailureOrder.pop_front();
+            m_unackedEditFailures.erase(oldest);
+        }
+    }
+}
+
+void RatingSyncService::acknowledgeEditFailure(quint64 editToken)
+{
+    if (editToken != 0) m_unackedEditFailures.erase(editToken);
+}
 void RatingSyncService::setLocalSource(bool local) { m_local = local; }
 void RatingSyncService::bindCoreOwner(muzaiten::domain::DomainCoordinator &owner)
 {
@@ -136,10 +179,10 @@ void RatingSyncService::selectTrackForRating(QString path, std::function<void(Tr
 
 void RatingSyncService::applyIsolatedRating(const Track &track, int rating, std::function<void(RatingEditAck)> reply,
     QString surface, std::function<bool()>, std::optional<std::vector<std::string>> expectedHeads,
-    QString expectedSubject, bool immediateRead)
+    QString expectedSubject, bool immediateRead, quint64 editToken)
 {
     applyIsolatedRatingInternal(track, rating, std::move(reply), std::move(surface), std::move(expectedHeads),
-        std::move(expectedSubject), immediateRead, /*allowDuringShutdown=*/false);
+        std::move(expectedSubject), immediateRead, /*allowDuringShutdown=*/false, nullptr, editToken);
 }
 
 struct RatingSyncService::PreparedRating {
@@ -160,6 +203,7 @@ struct RatingSyncService::LocalRatingAttempt {
     QString surface;
     std::optional<std::vector<std::string>> expectedHeads;
     std::function<void(RatingEditAck)> reply;
+    quint64 editToken = 0;
 };
 
 std::shared_ptr<RatingSyncService::PreparedRating> RatingSyncService::prepareLocalRating(
@@ -210,12 +254,10 @@ void RatingSyncService::submitPreparedRating(std::shared_ptr<LocalRatingAttempt>
 {
     using namespace muzaiten::domain;
     const auto reject = [this, &attempt, allowDuringShutdown](QString error) {
-        if (!allowDuringShutdown && m_stopping) {
-            const QString subject = !attempt->recording.empty()
-                ? QString::fromStdString(attempt->recording)
-                : attempt->track.path;
-            recordFlushFailure(subject, false, error);
-        }
+        const QString subject = !attempt->recording.empty()
+            ? QString::fromStdString(attempt->recording)
+            : attempt->track.path;
+        recordTrackedEditOutcome(attempt->editToken, subject, false, error, allowDuringShutdown);
         if (attempt->reply) attempt->reply({std::move(error), {}, {}, {}, -1, {}});
     };
     if (!prepared || !prepared->result) {
@@ -256,17 +298,16 @@ void RatingSyncService::submitPreparedRating(std::shared_ptr<LocalRatingAttempt>
                     }
                 }
                 const QString detail = QString::fromStdString(saved.error().detail);
-                if (!allowDuringShutdown && m_stopping) {
-                    const QString failedSubject = !attempt->recording.empty()
-                        ? QString::fromStdString(attempt->recording)
-                        : attempt->track.path;
-                    recordFlushFailure(failedSubject, false, detail);
-                }
+                const QString failedSubject = !attempt->recording.empty()
+                    ? QString::fromStdString(attempt->recording)
+                    : attempt->track.path;
+                recordTrackedEditOutcome(attempt->editToken, failedSubject, false, detail, allowDuringShutdown);
                 if (attempt->reply) attempt->reply({detail, {}, {}, {}, -1, {}});
                 pumpFlushQueue();
                 maybeEmitStopped();
                 return;
             }
+            recordTrackedEditOutcome(attempt->editToken, {}, false, {}, allowDuringShutdown);
             if (!saved->replayed && !saved->revisions.empty()) {
                 const int explicitScore = previous ? static_cast<int>(*previous) : Rating::unset;
                 const int effectiveScore = previous ? explicitScore : attempt->track.effectiveRating0To100;
@@ -300,11 +341,15 @@ void RatingSyncService::submitPreparedRating(std::shared_ptr<LocalRatingAttempt>
 
 void RatingSyncService::applyIsolatedRatingInternal(const Track &track, int rating, std::function<void(RatingEditAck)> reply,
     QString surface, std::optional<std::vector<std::string>> expectedHeads,
-    QString expectedSubject, bool immediateRead, bool allowDuringShutdown, bool *busyOut)
+    QString expectedSubject, bool immediateRead, bool allowDuringShutdown, bool *busyOut, quint64 editToken)
 {
     using namespace muzaiten::domain;
     if (busyOut) *busyOut = false;
-    const auto reject = [reply](QString error) { if (reply) reply({std::move(error), {}, {}, {}, -1, {}}); };
+    const QString fallbackSubject = !expectedSubject.isEmpty() ? expectedSubject : track.path;
+    const auto reject = [this, reply, editToken, fallbackSubject, allowDuringShutdown](QString error) {
+        recordTrackedEditOutcome(editToken, fallbackSubject, false, error, allowDuringShutdown);
+        if (reply) reply({std::move(error), {}, {}, {}, -1, {}});
+    };
     if ((!allowDuringShutdown && m_stopping) || !m_coreOwner || rating < -1 || rating > 100) {
         reject(QStringLiteral("Core recording rating is unavailable"));
         return;
@@ -327,6 +372,7 @@ void RatingSyncService::applyIsolatedRatingInternal(const Track &track, int rati
         std::move(surface),
         std::move(expectedHeads),
         std::move(reply),
+        editToken,
     });
 
     if (immediateRead) {
@@ -362,20 +408,25 @@ void RatingSyncService::editPersonalAnnotation(QString subject, const QString &p
 
 void RatingSyncService::editPersonalAnnotation(QString subject, const QString &preference, int rating,
     std::optional<std::vector<std::string>> expectedHeads,
-    std::function<void(QString, std::vector<std::string>, QString)> reply)
+    std::function<void(QString, std::vector<std::string>, QString)> reply, quint64 editToken)
 {
     editPersonalAnnotationInternal(std::move(subject), preference, rating, std::move(expectedHeads),
-        std::move(reply), /*allowDuringShutdown=*/false);
+        std::move(reply), /*allowDuringShutdown=*/false, nullptr, editToken);
 }
 
 void RatingSyncService::editPersonalAnnotationInternal(QString subject, const QString &preference, int rating,
     std::optional<std::vector<std::string>> expectedHeads,
     std::function<void(QString, std::vector<std::string>, QString)> reply,
-    bool allowDuringShutdown, bool *busyOut)
+    bool allowDuringShutdown, bool *busyOut, quint64 editToken)
 {
     using namespace muzaiten::domain;
     if (busyOut) *busyOut = false;
-    const auto reject = [reply](const QString &why) { reply({}, {}, why); };
+    const bool isRating = preference.isEmpty();
+    const bool isPreference = !isRating;
+    const auto reject = [this, reply, editToken, subject, isPreference, allowDuringShutdown](const QString &why) {
+        recordTrackedEditOutcome(editToken, subject, isPreference, why, allowDuringShutdown);
+        reply({}, {}, why);
+    };
     if (!m_coreOwner || (!allowDuringShutdown && m_stopping))
         return reject(QStringLiteral("Core annotations are unavailable"));
     if (subject.isEmpty()) return reject(QStringLiteral("Select an accepted Core subject"));
@@ -383,7 +434,6 @@ void RatingSyncService::editPersonalAnnotationInternal(QString subject, const QS
     if (!core) return reject(QStringLiteral("Core recordings are unavailable"));
     const auto installation = core->installation();
     const auto held = core->find(subject.toStdString());
-    const bool isRating = preference.isEmpty();
     if (!installation || !held || !*held
         || ((*held)->kind != "recording" && !(isRating && (*held)->kind == "release")))
         return reject(QStringLiteral("Unknown Core annotation subject"));
@@ -403,16 +453,14 @@ void RatingSyncService::editPersonalAnnotationInternal(QString subject, const QS
     }
     ++m_activeCoreCommits;
     const auto result = m_coreOwner->submit(this, CoreCommand{id, std::move(edit), {}},
-        [this, reply, reject, id, subject, isPreference = !isRating, allowDuringShutdown](CoreResult<CoreCommandOutcome> saved) {
+        [this, reply, reject, id, editToken, isPreference, allowDuringShutdown](CoreResult<CoreCommandOutcome> saved) {
             Q_ASSERT(m_activeCoreCommits > 0);
             --m_activeCoreCommits;
             if (!saved) {
                 const QString detail = QString::fromStdString(saved.error().detail);
-                if (!allowDuringShutdown && m_stopping) {
-                    recordFlushFailure(subject, isPreference, detail);
-                }
                 reject(detail);
             } else {
+                recordTrackedEditOutcome(editToken, {}, isPreference, {}, allowDuringShutdown);
                 reply(QString::fromStdString(id), std::move(saved->revisions), {});
             }
             pumpFlushQueue();
@@ -430,9 +478,29 @@ void RatingSyncService::editPersonalAnnotationInternal(QString subject, const QS
     }
 }
 
-void RatingSyncService::flushEdits(std::vector<PendingFlushEdit> edits)
+void RatingSyncService::flushEdits(std::vector<PendingFlushEdit> edits,
+    std::vector<quint64> inFlightTokens, std::vector<quint64> supersededTokens)
 {
-    if (edits.empty()) return;
+    for (const quint64 token : supersededTokens) {
+        if (token == 0) continue;
+        m_unackedEditFailures.erase(token);
+        m_shutdownWatchedTokens.erase(token);
+        m_supersededTokens.insert(token);
+    }
+    for (const quint64 token : inFlightTokens) {
+        if (token == 0) continue;
+        const auto failedIt = m_unackedEditFailures.find(token);
+        if (failedIt != m_unackedEditFailures.end()) {
+            m_failedFlushEdits.push_back(std::move(failedIt->second));
+            m_unackedEditFailures.erase(failedIt);
+        } else {
+            m_shutdownWatchedTokens.insert(token);
+        }
+    }
+    if (edits.empty()) {
+        maybeEmitStopped();
+        return;
+    }
     if (m_stopping) {
         for (const auto &edit : edits) {
             const QString subject = !edit.rawSubject.isEmpty() ? edit.rawSubject : edit.track.path;

@@ -9,9 +9,11 @@
 #include <cstddef>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <QPointer>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -51,12 +53,14 @@ public:
     void applyIsolatedRating(const Track &track, int rating, std::function<void(RatingEditAck)> reply,
                              QString surface = {}, std::function<bool()> stillCurrent = {},
                              std::optional<std::vector<std::string>> expectedHeads = {},
-                             QString expectedSubject = {}, bool immediateRead = false);
+                             QString expectedSubject = {}, bool immediateRead = false,
+                             quint64 editToken = 0);
     void editPersonalAnnotation(QString subject, const QString &preference, int rating,
         std::optional<std::vector<std::string>> expectedHeads, std::function<void(QString, QString)> reply);
     void editPersonalAnnotation(QString subject, const QString &preference, int rating,
         std::optional<std::vector<std::string>> expectedHeads,
-        std::function<void(QString, std::vector<std::string>, QString)> reply);
+        std::function<void(QString, std::vector<std::string>, QString)> reply,
+        quint64 editToken = 0);
     struct PendingFlushEdit {
         Track track;
         QString rawSubject;
@@ -77,7 +81,10 @@ public:
         bool isPreference = false;
         QString error;
     };
-    void flushEdits(std::vector<PendingFlushEdit> edits);
+    void flushEdits(std::vector<PendingFlushEdit> edits,
+                    std::vector<quint64> inFlightTokens = {},
+                    std::vector<quint64> supersededTokens = {});
+    void acknowledgeEditFailure(quint64 editToken);
     bool shutdownClean() const { return m_failedFlushEdits.empty(); }
     const std::vector<FailedFlushEdit> &failedFlushEdits() const { return m_failedFlushEdits; }
     bool isolated() const { return m_isolated; }
@@ -115,15 +122,18 @@ private:
                               std::shared_ptr<PreparedRating> prepared,
                               bool retried, bool *syncBusy, bool allowDuringShutdown);
     void recordFlushFailure(const QString &subject, bool isPreference, const QString &error);
+    void recordTrackedEditOutcome(quint64 editToken, const QString &subject, bool isPreference,
+                                  const QString &error, bool allowDuringShutdown);
     bool legacySyncAvailable();
     void applyIsolatedRatingInternal(const Track &track, int rating, std::function<void(RatingEditAck)> reply,
                                      QString surface, std::optional<std::vector<std::string>> expectedHeads,
                                      QString expectedSubject, bool immediateRead, bool allowDuringShutdown,
-                                     bool *busyOut = nullptr);
+                                     bool *busyOut = nullptr, quint64 editToken = 0);
     void editPersonalAnnotationInternal(QString subject, const QString &preference, int rating,
                                         std::optional<std::vector<std::string>> expectedHeads,
                                         std::function<void(QString, std::vector<std::string>, QString)> reply,
-                                        bool allowDuringShutdown, bool *busyOut = nullptr);
+                                        bool allowDuringShutdown, bool *busyOut = nullptr,
+                                        quint64 editToken = 0);
     void pumpFlushQueue();
     void maybeEmitStopped();
     const bool m_isolated;
@@ -137,6 +147,10 @@ private:
     std::size_t m_activeCoreCommits = 0;
     std::deque<PendingFlushEdit> m_flushQueue;
     std::vector<FailedFlushEdit> m_failedFlushEdits;
+    std::map<quint64, FailedFlushEdit> m_unackedEditFailures;
+    std::deque<quint64> m_unackedFailureOrder;
+    std::set<quint64> m_shutdownWatchedTokens;
+    std::set<quint64> m_supersededTokens;
     bool m_flushRetryScheduled = false;
     bool m_stoppedEmitted = false;
     QThread *m_thread = nullptr;
