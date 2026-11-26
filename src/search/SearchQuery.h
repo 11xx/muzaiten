@@ -2,7 +2,8 @@
 
 // Search query grammar.
 //
-// A query string is split on whitespace into terms.  Terms AND together,
+// A query string is split on whitespace into terms (fzf's `\ ` keeps a literal
+// space inside one term, e.g. `'rock\ roll'`).  Terms AND together,
 // order-independent, except that a lone `|` between two terms ORs them, as in
 // fzf: `^core go$ | rb$ | py$` is "^core" AND ("go$" OR "rb$" OR "py$").  A
 // bar with no term before it, or right after another bar, is literal text,

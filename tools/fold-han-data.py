@@ -6,7 +6,9 @@
 excluded from both generated files. The pinned Unihan archive is checked
 before its fields are used. Its reference version is independent of Python's
 `unicodedata.unidata_version`. Generated keys and mapping targets must lie in `IDEOGRAPH_BLOCKS`
-and have category `Lo` in the running Python's Unicode database. Reproducing
+and have category `Lo` in the running Python's Unicode database; `generate`
+reports entries inside `IDEOGRAPH_BLOCKS` that fail the runtime category check
+and fails non-zero unless `--allow-runtime-drops` is passed. Reproducing
 output requires the same reference, authored tables, and runtime categories.
 
 `check` validates authored rows against Unihan 18.0.0, CNS 11643, and OpenCC.
@@ -32,7 +34,7 @@ Unihan character readings and CC-CEDICT. It caches CC-CEDICT under
 line with word findings.
 
 Usage: tools/fold-han-data.py [generate] [--unihan Unihan.zip]
-                              [--authored DIR] [output-dir]
+                              [--authored DIR] [--allow-runtime-drops] [output-dir]
        tools/fold-han-data.py check [--authored DIR] [--reviewed FILE]
                                     [--words FILE] [FILE ...]
 """
@@ -508,13 +510,58 @@ def authored_ideographs(directory: pathlib.Path) -> set[str]:
     return chars
 
 
-def generate(unihan_path: pathlib.Path | None, authored_dir: pathlib.Path, out_dir: pathlib.Path) -> None:
+def runtime_dropped_entries(
+    fields: dict[str, dict[str, str]],
+    excluded: set[str],
+) -> tuple[int, int]:
+    """Count Unihan entries inside IDEOGRAPH_BLOCKS skipped by runtime category."""
+    dropped_keys = sum(
+        1
+        for ch in set(fields["kMandarin"]) | set(fields["kHanyuPinyin"]) | set(fields["kSimplifiedVariant"])
+        if ch not in excluded
+        and in_ideograph_blocks(ch)
+        and unicodedata.category(ch) != "Lo"
+        and (default_reading(ch, fields) or simplified_form(ch, fields))
+    )
+    dropped_targets = sum(
+        1
+        for ch in fields["kSimplifiedVariant"]
+        if ch not in excluded
+        and is_unihan_ideograph(ch)
+        and (simple := simplified_form(ch, fields))
+        and in_ideograph_blocks(simple)
+        and unicodedata.category(simple) != "Lo"
+    )
+    return dropped_keys, dropped_targets
+
+
+def generate(
+    unihan_path: pathlib.Path | None,
+    authored_dir: pathlib.Path,
+    out_dir: pathlib.Path,
+    *,
+    allow_dropped: bool = False,
+) -> None:
     """Generate pinned mappings for ideographs assigned by Python's Unicode data."""
     archive = unihan_archive(unihan_path)
     fields = unihan_fields(
         archive, "kMandarin", "kHanyuPinyin", "kSimplifiedVariant",
     )
     excluded = authored_ideographs(authored_dir)
+    dropped_keys, dropped_targets = runtime_dropped_entries(fields, excluded)
+    if dropped_keys or dropped_targets:
+        parts = []
+        if dropped_keys:
+            parts.append(f"{dropped_keys} ideograph key(s)")
+        if dropped_targets:
+            parts.append(f"{dropped_targets} simplified target(s)")
+        detail = (
+            f"Unihan {UNIHAN_VERSION} has {' and '.join(parts)} in IDEOGRAPH_BLOCKS "
+            f"skipped by Python Unicode {unicodedata.unidata_version} (category != Lo)"
+        )
+        if not allow_dropped:
+            sys.exit(f"{detail}; rerun with --allow-runtime-drops to write filtered tables anyway")
+        print(f"warning: {detail}", file=sys.stderr)
     chars = [
         chr(cp)
         for lo, hi in IDEOGRAPH_BLOCKS
@@ -1209,6 +1256,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     generate_parser.add_argument("--unihan", type=pathlib.Path, help="Unihan.zip to read instead of the cached archive")
     generate_parser.add_argument("--authored", type=pathlib.Path, default=DEFAULT_AUTHORED_DIR,
                                  help="directory whose TSV ideographs are excluded")
+    generate_parser.add_argument(
+        "--allow-runtime-drops",
+        action="store_true",
+        help="write filtered tables even when the running Python Unicode database omits pinned Unihan entries",
+    )
     generate_parser.add_argument("out_dir", nargs="?", type=pathlib.Path, default=DEFAULT_UNIHAN_DIR,
                                  help="output directory (default: src/search/fold/unihan)")
 
@@ -1233,7 +1285,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(list(sys.argv[1:] if argv is None else argv))
     if args.command == "generate":
-        generate(args.unihan, args.authored, args.out_dir)
+        generate(args.unihan, args.authored, args.out_dir, allow_dropped=args.allow_runtime_drops)
         return 0
 
     files = args.files

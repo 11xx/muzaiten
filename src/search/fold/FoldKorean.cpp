@@ -136,14 +136,18 @@ Boundary spokenBoundary(int final, int initial, int vowel)
         if (vowel == kVowelI && onset == T) onset = CH;
         return {l.kept ? codaOfFinal(l.kept) : CodaNone, onset};
     }
-    const bool hFinal = final == kFinalNH || final == kFinalLH || final == kFinalH;
-    if (hFinal) {
+    Coda c = codaOfFinal(final);
+    if (final == kFinalNH || final == kFinalLH || final == kFinalH) {
         const Coda remaining = final == kFinalNH ? CodaN : final == kFinalLH ? CodaL : CodaNone;
         if (initial == G || initial == D || initial == J) return {remaining, aspirated(initial)};
-        if (final == kFinalH && initial == N) return {CodaN, N};
-        return {remaining, initial};
+        if (final == kFinalH) {
+            if (initial == N) return {CodaN, N};
+            return {CodaNone, initial};
+        }
+        // After ㅎ drops from ㄶ or ㅀ, the remaining coda still undergoes
+        // ordinary boundary assimilation (e.g. 뚫는 [뚤른] ttulleun).
+        c = remaining;
     }
-    const Coda c = codaOfFinal(final);
     if (initial == H && isObstruent(c)) {
         const Liaison l = kLiaison[final];
         int onset = aspirated(l.carried < 0 ? H : l.carried);

@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -363,16 +364,21 @@ QVector<ScoredResult> SearchIndex::match(const SearchQuery &query, bool fuzzyMod
 
     std::vector<Slice> slices(static_cast<std::size_t>(workers));
     {
-        std::vector<std::thread> threads;
+        std::vector<std::jthread> threads;
         threads.reserve(static_cast<std::size_t>(workers - 1));
         const int chunk = (n + workers - 1) / workers;
+        int callerLo = std::min(n, (workers - 1) * chunk);
         for (int w = 0; w + 1 < workers; ++w) {
             const int lo = std::min(n, w * chunk);
             const int hi = std::min(n, lo + chunk);
-            threads.emplace_back(scanSlice, lo, hi, std::ref(slices[static_cast<std::size_t>(w)]));
+            try {
+                threads.emplace_back(scanSlice, lo, hi, std::ref(slices[static_cast<std::size_t>(w)]));
+            } catch (const std::system_error &) {
+                callerLo = lo;
+                break;
+            }
         }
-        scanSlice(std::min(n, (workers - 1) * chunk), n, slices.back());
-        for (std::thread &t : threads) t.join();
+        scanSlice(callerLo, n, slices.back());
     }
 
     if (cancelled && cancelled()) return {};

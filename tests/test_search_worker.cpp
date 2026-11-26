@@ -49,6 +49,7 @@ public:
         connect(worker, &SearchWorker::cacheDecision, this, &WorkerObserver::cacheDecision, Qt::QueuedConnection);
         connect(worker, &SearchWorker::indexLoaded, this, &WorkerObserver::indexLoaded, Qt::QueuedConnection);
         connect(worker, &SearchWorker::indexGrew, this, &WorkerObserver::indexGrew, Qt::QueuedConnection);
+        connect(worker, &SearchWorker::indexRefreshing, this, &WorkerObserver::indexRefreshing, Qt::QueuedConnection);
         connect(worker, &SearchWorker::indexRefreshed, this, &WorkerObserver::indexRefreshed, Qt::QueuedConnection);
         connect(worker, &SearchWorker::resultsReady, this, &WorkerObserver::resultsReady, Qt::QueuedConnection);
         connect(worker, &SearchWorker::cacheWriteFinished, this, &WorkerObserver::cacheWriteFinished, Qt::QueuedConnection);
@@ -58,6 +59,7 @@ signals:
     void cacheDecision(QString reason, qint64 revision);
     void indexLoaded(int count);
     void indexGrew(int count);
+    void indexRefreshing();
     void indexRefreshed(int count);
     void resultsReady(quint64 queryId, QVector<Search::ScoredResult> results, int total, int hidden);
     void cacheWriteFinished(bool published);
@@ -431,6 +433,152 @@ private slots:
         QVERIFY(canceled.load());
         QVERIFY(!IndexCache::read(cachePath()).ok);
         QCOMPARE(QDir(AppPaths::cacheDir()).entryList(QDir::Files).size(), 0);
+    }
+
+    void supersededBuildKeepsLiveIndexInsteadOfReloadingStaleCache()
+    {
+        // Disk cache holds "Prebuild" (rev 1); DB moves to "Midstream" (rev 2).
+        // While rev 2 streams, another commit advances DB to "Final" (rev 3).
+        // After rev 2 finishes, the follow-up refresh must keep "Midstream" live
+        // instead of reloading "Prebuild" from disk.
+        QVERIFY(retag(QStringLiteral("Prebuild")));
+        QVERIFY(seedCache());
+        QVERIFY(retag(QStringLiteral("Midstream")));
+
+        WorkerThread running(dbPath());
+        QSignalSpy loaded(&running.observer, &WorkerObserver::indexLoaded);
+        QSignalSpy refreshed(&running.observer, &WorkerObserver::indexRefreshed);
+        QSignalSpy finished(&running.observer, &WorkerObserver::cacheWriteFinished);
+        QSignalSpy results(&running.observer, &WorkerObserver::resultsReady);
+
+        int refreshStarts = 0;
+        int prebuildDuringFollowup = -1;
+        int midstreamDuringFollowup = -1;
+        connect(running.worker, &SearchWorker::resultsReady, running.worker,
+                [&](quint64 queryId, const QVector<Search::ScoredResult> &, int total, int) {
+            if (queryId == 101) prebuildDuringFollowup = total;
+            if (queryId == 102) midstreamDuringFollowup = total;
+        }, Qt::DirectConnection);
+        connect(running.worker, &SearchWorker::indexRefreshing, running.worker, [&] {
+            ++refreshStarts;
+            if (refreshStarts == 1) {
+                // Worker snapshot is already pinned at rev 2; commit rev 3 now.
+                Database concurrent(QStringLiteral("worker-midstream-writer"));
+                QVERIFY2(concurrent.open(dbPath()), qPrintable(concurrent.lastError()));
+                Track updated = m_track;
+                updated.title = QStringLiteral("Final");
+                QVERIFY2(concurrent.upsertTrack(updated), qPrintable(concurrent.lastError()));
+            } else if (refreshStarts == 2) {
+                // Immediately after the follow-up refresh begins, query m_index
+                // directly on the worker thread before build 2 finishes.
+                running.worker->submitQuery(101, QStringLiteral("prebuild"), false);
+                running.worker->runQuery(101, QStringLiteral("prebuild"), false);
+                running.worker->submitQuery(102, QStringLiteral("midstream"), false);
+                running.worker->runQuery(102, QStringLiteral("midstream"), false);
+            }
+        }, Qt::DirectConnection);
+
+        running.build();
+        QTRY_COMPARE(refreshed.count(), 2);
+        QTRY_COMPARE(finished.count(), 1);
+        QVERIFY(finished.first().first().toBool());
+        QCOMPARE(refreshStarts, 2);
+        QCOMPARE(loaded.count(), 1); // only the initial stale-cache load
+        QCOMPARE(prebuildDuringFollowup, 0);
+        QCOMPARE(midstreamDuringFollowup, 1);
+
+        running.worker->submitQuery(200, QStringLiteral("final"), false);
+        QTRY_VERIFY(std::any_of(results.cbegin(), results.cend(), [](const QList<QVariant> &args) {
+            return args.at(0).toULongLong() == 200 && args.at(2).toInt() == 1;
+        }));
+        const auto saved = IndexCache::read(cachePath());
+        QVERIFY(saved.ok);
+        QCOMPARE(saved.records.size(), 1);
+        QCOMPARE(saved.records.first().title, QStringLiteral("Final"));
+    }
+
+    void restoredDatabaseBackupInvalidatesCacheAfterMatchingWrites()
+    {
+        for (const bool overwriteInPlace : {false, true}) {
+            QFile::remove(cachePath());
+            QVERIFY(retag(QStringLiteral("Baseline")));
+            // Close the DB cleanly so the snapshot file is self-contained.
+            m_db.reset();
+            QFile::remove(dbPath() + QStringLiteral("-wal"));
+            QFile::remove(dbPath() + QStringLiteral("-shm"));
+            const QByteArray backupBytes = bytes(dbPath());
+            QVERIFY(!backupBytes.isEmpty());
+
+            // Advance branch A by one write and persist a warm cache.
+            m_db = std::make_unique<Database>(QStringLiteral("worker-restore-a-%1").arg(int(overwriteInPlace)));
+            QVERIFY2(m_db->open(dbPath()), qPrintable(m_db->lastError()));
+            QVERIFY(retag(QStringLiteral("BranchA")));
+            {
+                WorkerThread warm(dbPath());
+                QSignalSpy loaded(&warm.observer, &WorkerObserver::indexLoaded);
+                QSignalSpy finished(&warm.observer, &WorkerObserver::cacheWriteFinished);
+                warm.build();
+                QTRY_COMPARE(loaded.count(), 1);
+                QTRY_COMPARE(finished.count(), 1);
+                QVERIFY(finished.first().first().toBool());
+            }
+            const auto cachedBefore = IndexCache::read(cachePath());
+            QVERIFY(cachedBefore.ok);
+            QCOMPARE(cachedBefore.records.first().title, QStringLiteral("BranchA"));
+
+            // Restore the older backup either by replacing the file (new inode)
+            // or overwriting it in place (same inode), then perform the exact
+            // same single write on branch B.
+            m_db.reset();
+            QFile::remove(dbPath() + QStringLiteral("-wal"));
+            QFile::remove(dbPath() + QStringLiteral("-shm"));
+            if (overwriteInPlace) {
+                QFile dbFile(dbPath());
+                QVERIFY(dbFile.open(QIODevice::WriteOnly | QIODevice::Truncate));
+                QCOMPARE(dbFile.write(backupBytes), qint64(backupBytes.size()));
+                dbFile.close();
+            } else {
+                const QString restoredTmp = m_temp->filePath(QStringLiteral("restored.sqlite"));
+                QFile::remove(restoredTmp);
+                QFile tmpFile(restoredTmp);
+                QVERIFY(tmpFile.open(QIODevice::WriteOnly | QIODevice::Truncate));
+                QCOMPARE(tmpFile.write(backupBytes), qint64(backupBytes.size()));
+                tmpFile.close();
+                QVERIFY(QFile::remove(dbPath()));
+                QVERIFY(QFile::rename(restoredTmp, dbPath()));
+            }
+
+            m_db = std::make_unique<Database>(QStringLiteral("worker-restore-b-%1").arg(int(overwriteInPlace)));
+            QVERIFY2(m_db->open(dbPath()), qPrintable(m_db->lastError()));
+            QVERIFY(retag(QStringLiteral("BranchB")));
+            const CacheSignature afterRestore = signature();
+            QVERIFY(afterRestore != cachedBefore.signature);
+            if (!overwriteInPlace) {
+                QVERIFY(afterRestore.databaseId != cachedBefore.signature.databaseId);
+            } else {
+                QVERIFY(afterRestore.contentRevision != cachedBefore.signature.contentRevision);
+            }
+
+            WorkerThread reopened(dbPath());
+            QSignalSpy decision(&reopened.observer, &WorkerObserver::cacheDecision);
+            QSignalSpy loaded(&reopened.observer, &WorkerObserver::indexLoaded);
+            QSignalSpy refreshed(&reopened.observer, &WorkerObserver::indexRefreshed);
+            QSignalSpy finished(&reopened.observer, &WorkerObserver::cacheWriteFinished);
+            QSignalSpy results(&reopened.observer, &WorkerObserver::resultsReady);
+            reopened.build();
+            QTRY_COMPARE(finished.count(), 1);
+            QVERIFY(finished.first().first().toBool());
+            QVERIFY(!decision.isEmpty());
+            QVERIFY(decision.first().first().toString() != QStringLiteral("hit"));
+            QVERIFY(loaded.count() + refreshed.count() >= 1);
+
+            reopened.worker->submitQuery(1, QStringLiteral("branchb"), false);
+            QTRY_COMPARE(results.count(), 1);
+            QCOMPARE(results.first().at(2).toInt(), 1);
+            reopened.worker->submitQuery(2, QStringLiteral("brancha"), false);
+            QTRY_COMPARE(results.count(), 2);
+            QCOMPARE(results.last().at(2).toInt(), 0);
+        }
     }
 };
 

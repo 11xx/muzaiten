@@ -64,8 +64,10 @@ qint64 parseDurationMs(const QString &s)
 }
 
 // Split a query into tokens, honoring "double-quoted" spans so a field value can
-// carry spaces (artist:"the beatles"). A quote span runs to the next UNescaped '"'
-// (or end of string); \" and \\ are literal. Whitespace outside quotes splits.
+// carry spaces (artist:"the beatles") and fzf's backslash-escaped spaces
+// ('rock\ roll'). A quote span runs to the next UNescaped '"' (or end of
+// string); \" and \\ are literal. Outside double quotes, `\ ` keeps a literal
+// space inside the current token, while unescaped whitespace splits.
 QStringList tokenizeQuery(const QString &s)
 {
     QStringList tokens;
@@ -78,6 +80,12 @@ QStringList tokenizeQuery(const QString &s)
         if (c.isSpace()) {
             if (have) { tokens << cur; cur.clear(); have = false; }
             ++i;
+            continue;
+        }
+        if (c == QLatin1Char('\\') && i + 1 < n && s.at(i + 1) == QLatin1Char(' ')) {
+            cur += QLatin1Char(' ');
+            i += 2;
+            have = true;
             continue;
         }
         if (c == QLatin1Char('"')) {

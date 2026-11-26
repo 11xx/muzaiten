@@ -252,7 +252,58 @@ private slots:
         QCOMPARE(q.terms[2].kind, TermKind::Extension);
         QCOMPARE(q.terms[3].kind, TermKind::Rating);
     }
-};
+
+    void fzfEscapedSpaces()
+    {
+        SearchQuery q = SearchQuery::parse(QStringLiteral("'rock\\ roll'"));
+        QCOMPARE(q.terms.size(), 1);
+        QCOMPARE(q.terms[0].kind, TermKind::FreeText);
+        QVERIFY(q.terms[0].wordBoundary);
+        QVERIFY(!q.terms[0].forceExact);
+        QCOMPARE(q.terms[0].text, QStringLiteral("rock roll"));
+
+        q = SearchQuery::parse(QStringLiteral("^'rock\\ roll'$"));
+        QCOMPARE(q.terms.size(), 1);
+        QVERIFY(q.terms[0].wordBoundary && q.terms[0].prefixAnchor && q.terms[0].suffixAnchor);
+        QCOMPARE(q.terms[0].text, QStringLiteral("rock roll"));
+
+        q = SearchQuery::parse(QStringLiteral("!'rock\\ roll'"));
+        QCOMPARE(q.terms.size(), 1);
+        QVERIFY(q.terms[0].negate && q.terms[0].wordBoundary);
+        QCOMPARE(q.terms[0].text, QStringLiteral("rock roll"));
+
+        q = SearchQuery::parse(QStringLiteral("rock\\ roll"));
+        QCOMPARE(q.terms.size(), 1);
+        QVERIFY(!q.terms[0].wordBoundary && !q.terms[0].forceExact);
+        QCOMPARE(q.terms[0].text, QStringLiteral("rock roll"));
+
+        q = SearchQuery::parse(QStringLiteral("'rock\\ roll"));
+        QCOMPARE(q.terms.size(), 1);
+        QVERIFY(q.terms[0].forceExact && !q.terms[0].wordBoundary);
+        QCOMPARE(q.terms[0].text, QStringLiteral("rock roll"));
+
+        q = SearchQuery::parse(QStringLiteral("artist:miles\\ davis 'artist:miles\\ davis'"));
+        QCOMPARE(q.terms.size(), 2);
+        QCOMPARE(q.terms[0].kind, TermKind::ArtistText);
+        QVERIFY(!q.terms[0].wordBoundary);
+        QCOMPARE(q.terms[0].text, QStringLiteral("miles davis"));
+        QCOMPARE(q.terms[1].kind, TermKind::ArtistText);
+        QVERIFY(q.terms[1].wordBoundary);
+        QCOMPARE(q.terms[1].text, QStringLiteral("miles davis"));
+
+        // Matches fzf: only `\ ` escapes a space; a preceding backslash stays literal.
+        q = SearchQuery::parse(QStringLiteral("rock\\\\ roll a\\ \\ b"));
+        QCOMPARE(q.terms.size(), 2);
+        QCOMPARE(q.terms[0].text, QStringLiteral("rock\\ roll"));
+        QCOMPARE(q.terms[1].text, QStringLiteral("a  b"));
+
+        q = SearchQuery::parse(QStringLiteral("'rock\\ roll' | jazz"));
+        QCOMPARE(q.terms.size(), 2);
+        QVERIFY(q.terms[0].wordBoundary);
+        QCOMPARE(q.terms[0].text, QStringLiteral("rock roll"));
+        QVERIFY(q.terms[1].orWithPrevious);
+        QCOMPARE(q.terms[1].text, QStringLiteral("jazz"));
+    }
 
     void quotedFieldValuePhrase()
     {
@@ -301,6 +352,7 @@ private slots:
         QCOMPARE(q.terms[0].kind, TermKind::ArtistText);
         QCOMPARE(q.terms[0].text, QStringLiteral("suni clay"));
     }
+};
 
 QTEST_MAIN(TestSearchQuery)
 #include "test_search_query.moc"

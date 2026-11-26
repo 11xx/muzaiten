@@ -2,13 +2,33 @@
 #include "db/SqlUtil.h"
 #include "core/ThreadGuard.h"
 
+#include <QFile>
 #include <QFileInfo>
-#include <QSet>
+#include <QHash>
 #include <QSqlError>
 #include <QSqlQuery>
 #include <QUuid>
 
+#include <sys/stat.h>
+
 namespace {
+
+// Positive random step so restoring a backup in place and repeating writes does
+// not reproduce a previously cached revision.
+QString revisionStepSql()
+{
+    return QStringLiteral("revision=revision+1+(random()&1073741823)");
+}
+
+QString fileIdentitySuffix(const QString &path)
+{
+    if (path.isEmpty()) return {};
+    struct stat st{};
+    if (::stat(QFile::encodeName(path).constData(), &st) != 0) return {};
+    return QStringLiteral(":%1:%2")
+        .arg(static_cast<quint64>(st.st_dev))
+        .arg(static_cast<quint64>(st.st_ino));
+}
 
 struct TrackedTable {
     QString name;
@@ -46,19 +66,31 @@ bool Database::ensureSearchRevision()
         identityValid = !QUuid(query.value(0).toString()).isNull() && ok && revision >= 0;
     }
     query.finish();
-    QSet<QString> installed;
-    if (!query.exec(QStringLiteral("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'search_revision_%'"))) {
+    QHash<QString, QString> installed;
+    if (!query.exec(QStringLiteral("SELECT name, sql FROM sqlite_master WHERE type='trigger' AND name LIKE 'search_revision_%'"))) {
         m_lastError = query.lastError().text();
         return false;
     }
-    while (query.next()) installed.insert(query.value(0).toString());
+    while (query.next()) installed.insert(query.value(0).toString(), query.value(1).toString());
     query.finish();
+    const QString stepSql = revisionStepSql();
+    const auto hasCurrentTrigger = [&](const QString &name) {
+        const auto it = installed.constFind(name);
+        return it != installed.cend() && it.value().contains(stepSql);
+    };
     const QStringList operations{QStringLiteral("INSERT"), QStringLiteral("UPDATE"), QStringLiteral("DELETE")};
     bool complete = identityValid;
     for (const auto &table : trackedTables()) {
-        for (const auto &operation : operations) complete = complete && installed.contains(triggerName(table.name, operation));
+        for (const auto &operation : operations) {
+            complete = complete && hasCurrentTrigger(triggerName(table.name, operation));
+        }
     }
-    const bool haveMpdRevision = installed.contains(QStringLiteral("search_revision_mpd_scope_update"));
+    bool haveMpdRevision = true;
+    for (const auto &operation : operations) {
+        haveMpdRevision = haveMpdRevision
+            && hasCurrentTrigger(triggerName(QStringLiteral("mpd_content"), operation))
+            && hasCurrentTrigger(triggerName(QStringLiteral("mpd_scope"), operation));
+    }
     if (complete && haveMpdRevision) return true;
 
     SqlUtil::Savepoint migration(m_db, &m_lastError);
@@ -85,8 +117,8 @@ bool Database::ensureSearchRevision()
                 if (!exec(QStringLiteral("DROP TRIGGER IF EXISTS %1").arg(name))) return false;
                 const QString when = operation == QStringLiteral("UPDATE")
                     ? QStringLiteral(" WHEN ") + changed.join(QStringLiteral(" OR ")) : QString();
-                if (!exec(QStringLiteral("CREATE TRIGGER %1 AFTER %2 ON %3%4 BEGIN UPDATE search_content_state SET revision=revision+1 WHERE singleton=1; END")
-                              .arg(name, operation, table.name, when))) return false;
+                if (!exec(QStringLiteral("CREATE TRIGGER %1 AFTER %2 ON %3%4 BEGIN UPDATE search_content_state SET %5 WHERE singleton=1; END")
+                              .arg(name, operation, table.name, when, stepSql))) return false;
             }
         }
     }
@@ -107,9 +139,11 @@ bool Database::ensureSearchRevision()
                 : operation == QStringLiteral("INSERT") ? QStringLiteral(" WHEN NEW.kind='mpd'")
                                                        : QStringLiteral(" WHEN OLD.kind='mpd'");
             const auto create = [&](const QString &name, const QString &table, const QString &condition) {
-                return exec(QStringLiteral("CREATE TRIGGER %1 AFTER %2 ON %3%4 BEGIN UPDATE search_mpd_state "
-                                           "SET revision=revision+1 WHERE singleton=1; END")
-                                .arg(triggerName(name, operation), operation, table, condition));
+                const QString fullName = triggerName(name, operation);
+                return exec(QStringLiteral("DROP TRIGGER IF EXISTS %1").arg(fullName))
+                    && exec(QStringLiteral("CREATE TRIGGER %1 AFTER %2 ON %3%4 BEGIN UPDATE search_mpd_state "
+                                           "SET %5 WHERE singleton=1; END")
+                                .arg(fullName, operation, table, condition, stepSql));
             };
             if (!create(QStringLiteral("mpd_content"), QStringLiteral("mpd_tracks"), trackCondition)
                 || !create(QStringLiteral("mpd_scope"), QStringLiteral("media_sources"), sourceCondition)) return false;
@@ -131,9 +165,9 @@ Database::SearchContentState Database::searchContentState(bool mpdOnly) const
     bool ok = false;
     state.revision = query.value(1).toLongLong(&ok);
     if (!ok || state.revision < 0) return {};
-    state.databaseId = query.value(0).toString();
     const QFileInfo file(m_db.databaseName());
     state.databasePath = file.canonicalFilePath();
     if (state.databasePath.isEmpty()) state.databasePath = file.absoluteFilePath();
+    state.databaseId = query.value(0).toString() + fileIdentitySuffix(state.databasePath);
     return state;
 }

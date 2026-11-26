@@ -160,6 +160,65 @@ private slots:
         }
     }
 
+    void tiedChineseSegmentationsKeepDistinctAlternates()
+    {
+        for (const QString &title : {QString::fromUtf8("音樂觀"), QString::fromUtf8("音乐观")}) {
+            QCOMPARE(Fold::foldText(title), QString::fromUtf8("音乐观"));
+            QCOMPARE(segments(title), (QStringList{
+                QString::fromUtf8("音乐观"), QStringLiteral("yinleguan"), QStringLiteral("yinyueguan")}));
+
+            const QVector<Fold::FoldResult> all = Fold::foldAll(title);
+            const auto alt = std::find_if(all.cbegin(), all.cend(), [](const Fold::FoldResult &f) {
+                return f.text == QStringLiteral("yinyueguan");
+            });
+            QVERIFY(alt != all.cend());
+            QCOMPARE(alt->srcIndex, (QVector<int>{0, 0, 0, 1, 1, 1, 2, 2, 2, 2}));
+        }
+
+        // Tied paths that emit the same reading set do not duplicate entries.
+        QCOMPARE(segments(QString::fromUtf8("没入选")),
+                 (QStringList{QString::fromUtf8("没入选"), QStringLiteral("meiruxuan"), QStringLiteral("moruxuan")}));
+
+        // Repeated tied spans stay bounded by the 64-variant pinyin cap.
+        const QString repeated = QString::fromUtf8("音樂觀").repeated(8);
+        const auto repeatedCensus = Fold::census(repeated);
+        QCOMPARE(repeatedCensus.variants, 64);
+        QVERIFY(repeatedCensus.capped);
+        const QStringList repeatedFolds = segments(repeated);
+        QVERIFY(repeatedFolds.size() <= 65);
+        QVERIFY(repeatedFolds.contains(QStringLiteral("yinleguan").repeated(8)));
+        QVERIFY(repeatedFolds.contains(QStringLiteral("yinyueguan").repeated(8)));
+
+        // A tied span beside many polyphones keeps both readings under the cap.
+        const QString withPolyphones = QString::fromUtf8("音樂觀都都都都都都都都");
+        const QStringList polyFolds = segments(withPolyphones);
+        QVERIFY(polyFolds.size() <= 65);
+        QVERIFY(polyFolds.contains(QStringLiteral("yinleguandoudoudoudoudoudoudoudou")));
+        QVERIFY(polyFolds.contains(QStringLiteral("yinyueguandoudoudoudoudoudoudoudou")));
+    }
+
+    void koreanRieulHieutLateralization()
+    {
+        QCOMPARE(Fold::foldText(QString::fromUtf8("뚫는")), QStringLiteral("ttulneun"));
+        QCOMPARE(segments(QString::fromUtf8("뚫는")),
+                 (QStringList{QStringLiteral("ttulneun"), QStringLiteral("ttulleun"), QStringLiteral("ttullun")}));
+        QCOMPARE(Fold::foldText(QString::fromUtf8("뚫네")), QStringLiteral("ttulne"));
+        QCOMPARE(segments(QString::fromUtf8("뚫네")),
+                 (QStringList{QStringLiteral("ttulne"), QStringLiteral("ttulle")}));
+
+        const QVector<Fold::FoldResult> all = Fold::foldAll(QString::fromUtf8("뚫는"));
+        const auto spoken = std::find_if(all.cbegin(), all.cend(), [](const Fold::FoldResult &f) {
+            return f.text == QStringLiteral("ttulleun");
+        });
+        QVERIFY(spoken != all.cend());
+        QCOMPARE(spoken->srcIndex, (QVector<int>{0, 0, 0, 0, 1, 1, 1, 1}));
+
+        // Aspiration, liaison, and plain ㅎ + ㄴ nasalization stay intact.
+        QVERIFY(segments(QString::fromUtf8("뚫고")).contains(QStringLiteral("ttulko")));
+        QVERIFY(segments(QString::fromUtf8("뚫어")).contains(QStringLiteral("ttureo")));
+        QVERIFY(segments(QString::fromUtf8("놓는")).contains(QStringLiteral("nonneun")));
+    }
+
     void asciiPassthroughAndLowercase()
     {
         QCOMPARE(Fold::foldText(QStringLiteral("Hello World")), QStringLiteral("hello world"));

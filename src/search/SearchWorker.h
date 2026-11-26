@@ -100,7 +100,7 @@ private:
     enum class BuildMode { Foreground, Background };
 
     void finishBuild(quint64 generation);
-    void startBuild(bool forceRefresh);
+    void startBuild(bool forceRefresh, bool preserveLiveIndex = false);
     void closeSnapshot();
     void buildSelected(bool forceRefresh);
     void scheduleRefresh(quint64 generation);

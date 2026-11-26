@@ -69,15 +69,15 @@ void SearchWorker::closeSnapshot()
 
 void SearchWorker::buildIndex()
 {
-    startBuild(false);
+    startBuild(false, false);
 }
 
 void SearchWorker::rebuildIndex()
 {
-    startBuild(true);
+    startBuild(true, false);
 }
 
-void SearchWorker::startBuild(bool forceRefresh)
+void SearchWorker::startBuild(bool forceRefresh, bool preserveLiveIndex)
 {
     // Open (or reuse) a DB connection on this worker thread.
     if (!m_db) {
@@ -114,40 +114,82 @@ void SearchWorker::startBuild(bool forceRefresh)
             QStringLiteral("Search content revision is unavailable"), QStringLiteral("search_index")));
         return;
     }
-    IndexCache::Loaded cached = IndexCache::read(IndexCache::defaultPath());
-    const QString reason = forceRefresh ? QStringLiteral("forced-refresh") : cached.ok
-        ? IndexCache::mismatchReason(cached.signature, current)
-        : QFileInfo::exists(IndexCache::defaultPath()) ? QStringLiteral("invalid-cache") : QStringLiteral("missing-cache");
+    const auto sameDatabaseScope = [](const CacheSignature &a, const CacheSignature &b) {
+        return a.valid() && b.valid() && a.databaseId == b.databaseId
+            && a.databasePath == b.databasePath && a.foldVersion == b.foldVersion
+            && a.schemaVersion == b.schemaVersion;
+    };
+    const bool keepLiveIndex = sameDatabaseScope(m_installedSignature, current)
+        || (preserveLiveIndex && m_installedSignature.valid());
+
+    if (!forceRefresh && m_installedSignature == current) {
+        closeSnapshot();
+        emit cacheDecision(QStringLiteral("hit"), current.contentRevision);
+        emit indexLoaded(m_index.size());
+        if (IndexCache::currentSignature(*m_db) != current) {
+            scheduleRefresh(m_buildGeneration);
+        }
+        return;
+    }
+
+    const QString cachePath = IndexCache::defaultPath();
+    IndexCache::Loaded cached;
+    CacheSignature diskSignature;
+    bool haveDiskSignature = false;
+    if (keepLiveIndex) {
+        if (!forceRefresh) {
+            QVector<SearchRecord> records;
+            const bool exactHit = IndexCache::forEachRecord(
+                cachePath, &diskSignature,
+                [&records](SearchRecord rec) { records.push_back(std::move(rec)); },
+                &current);
+            haveDiskSignature = diskSignature.valid();
+            if (exactHit) {
+                cached.ok = true;
+                cached.signature = diskSignature;
+                cached.records = std::move(records);
+            }
+        }
+    } else {
+        cached = IndexCache::read(cachePath);
+        haveDiskSignature = cached.ok;
+        diskSignature = cached.signature;
+    }
+    const QString reason = forceRefresh ? QStringLiteral("forced-refresh")
+        : haveDiskSignature ? IndexCache::mismatchReason(diskSignature, current)
+        : QFileInfo::exists(cachePath) ? QStringLiteral("invalid-cache") : QStringLiteral("missing-cache");
     emit cacheDecision(reason, current.contentRevision);
 
     if (!forceRefresh && cached.ok && cached.signature == current) {
         // Warm + fresh: load the cache and we're done — no DB read, no fold.
         closeSnapshot();
         m_index.build(std::move(cached.records));
+        m_installedSignature = current;
         emit indexLoaded(m_index.size());
         if (IndexCache::currentSignature(*m_db) != current) {
-            const auto generation = m_buildGeneration;
-            QMetaObject::invokeMethod(this, [this, generation] {
-                if (m_buildGeneration == generation) buildIndex();
-            }, Qt::QueuedConnection);
+            scheduleRefresh(m_buildGeneration);
         }
         return;
     }
 
-    // Either show the (stale but usable) cache immediately and refresh quietly
-    // in the background, or — with no usable cache — stream a cold build into
-    // the live index so results appear as the data loads.
-    const bool haveStaleCache = cached.ok && cached.signature.databaseId == current.databaseId
-        && cached.signature.databasePath == current.databasePath && cached.signature.foldVersion == current.foldVersion
-        && cached.signature.schemaVersion == current.schemaVersion;
-    if (haveStaleCache) {
+    // Keep an already-loaded live index intact while refreshing quietly in the
+    // background so superseded builds never regress to an older on-disk cache.
+    // Otherwise show a stale compatible cache immediately, or stream a cold
+    // build into the live index so results appear as the data loads.
+    if (keepLiveIndex) {
+        m_buildMode = BuildMode::Background;
+        m_staging.clear();
+        emit indexRefreshing();
+    } else if (cached.ok && sameDatabaseScope(cached.signature, current)) {
         m_index.build(std::move(cached.records));
+        m_installedSignature = cached.signature;
         emit indexLoaded(m_index.size());
         m_buildMode = BuildMode::Background;
         m_staging.clear();
         emit indexRefreshing();
     } else {
         m_index.clear();
+        m_installedSignature = {};
         m_buildMode = BuildMode::Foreground;
     }
 
@@ -160,7 +202,7 @@ void SearchWorker::startBuild(bool forceRefresh)
 void SearchWorker::scheduleRefresh(quint64 generation)
 {
     QMetaObject::invokeMethod(this, [this, generation] {
-        if (m_buildGeneration == generation) buildIndex();
+        if (m_buildGeneration == generation) startBuild(false, true);
     }, Qt::QueuedConnection);
 }
 
@@ -287,8 +329,10 @@ void SearchWorker::finishBuild(quint64 generation)
     if (m_buildMode == BuildMode::Background) {
         m_index = std::move(m_staging); // atomic swap (worker is single-threaded)
         m_staging.clear();
+        m_installedSignature = m_pendingSignature;
         emit indexRefreshed(m_index.size());
     } else {
+        m_installedSignature = m_pendingSignature;
         emit indexLoaded(m_index.size());
     }
     if (generation == m_buildGeneration) {
@@ -300,9 +344,7 @@ void SearchWorker::finishBuild(quint64 generation)
             m_cacheWritePending = true;
             startCacheWrite();
         } else {
-            QMetaObject::invokeMethod(this, [this, generation] {
-                if (m_buildGeneration == generation) buildIndex();
-            }, Qt::QueuedConnection);
+            scheduleRefresh(generation);
         }
     }
 }
@@ -347,9 +389,7 @@ void SearchWorker::startCacheWrite()
             } else if (live == signature) {
                 if (*prepared) published = (*prepared)->publish();
             } else {
-                QMetaObject::invokeMethod(this, [this, generation] {
-                    if (generation == m_buildGeneration) buildIndex();
-                }, Qt::QueuedConnection);
+                scheduleRefresh(generation);
             }
         }
         prepared->reset();

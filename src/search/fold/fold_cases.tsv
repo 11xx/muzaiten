@@ -87,10 +87,12 @@ Motörhead	motorhead	motoerhead
 湮没之音	湮没之音	yanmozhiyin
 音樂	音乐	yinyue
 宿舍	宿舍	sushe
-女宿舍	女宿舍	nusushe
+女宿舍	女宿舍	nusushe	nuxiushe
 没入选	没入选	meiruxuan	moruxuan
 太行了	太行了	taixingle
-总行程	总行程	zongxingcheng
+总行程	总行程	zongxingcheng	zonghangcheng
+音樂觀	音乐观	yinleguan	yinyueguan
+音乐观	音乐观	yinleguan	yinyueguan
 # An unknown kanji keeps its surface.
 阿	阿
 # Hangul: syllable by syllable, as pronounced, McCune-Reischauer, name spellings.
@@ -101,6 +103,8 @@ Motörhead	motorhead	motoerhead
 신라	sinra	silla	shinra
 설날	seolnal	seollal	sollal
 별내	byeolnae	byeollae	pyollae
+뚫는	ttulneun	ttulleun	ttullun
+뚫네	ttulne	ttulle
 독립	dokrip	dongnip	tongnip
 같이	gati	gachi	kachi
 보천보	bocheonbo	pochonbo

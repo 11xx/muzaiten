@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -90,11 +91,18 @@ void foldRecordBatch(QVector<SearchRecord> &records, QHash<QString, QString> *po
         }
     };
     {
-        std::vector<std::thread> threads;
+        // jthread joins started workers on scope exit; if spawning fails,
+        // keep started workers running and drain the remaining claims here.
+        std::vector<std::jthread> threads;
         threads.reserve(static_cast<std::size_t>(workers - 1));
-        for (qsizetype w = 1; w < workers; ++w) threads.emplace_back(foldClaims);
+        for (qsizetype w = 1; w < workers; ++w) {
+            try {
+                threads.emplace_back(foldClaims);
+            } catch (const std::system_error &) {
+                break;
+            }
+        }
         foldClaims();
-        for (std::thread &t : threads) t.join();
     }
 
     if (pool) {

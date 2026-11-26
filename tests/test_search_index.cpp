@@ -1,14 +1,49 @@
-#include <QTest>
+#include <QScopeGuard>
 #include <QSet>
 #include <QString>
+#include <QTest>
+#include <QThread>
 #include <QVector>
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
+
+#ifdef __linux__
+#include <dlfcn.h>
+#include <pthread.h>
+#endif
 
 #include "search/SearchIndex.h"
 #include "search/SearchQuery.h"
 #include "search/SearchRecord.h"
 
 using namespace Search;
+
+#ifdef __linux__
+namespace {
+
+std::atomic<bool> g_injectPthreadCreate{false};
+pthread_t g_injectThread{};
+std::atomic<int> g_pthreadAttempts{0};
+std::atomic<int> g_pthreadFailFrom{0};
+
+using PthreadCreateFn = int (*)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+
+} // namespace
+
+extern "C" int pthread_create(pthread_t *thread, const pthread_attr_t *attr,
+                              void *(*startRoutine)(void *), void *arg)
+{
+    static const auto realCreate = reinterpret_cast<PthreadCreateFn>(dlsym(RTLD_NEXT, "pthread_create"));
+    if (g_injectPthreadCreate.load(std::memory_order_acquire)
+        && pthread_equal(pthread_self(), g_injectThread)) {
+        const int attempt = g_pthreadAttempts.fetch_add(1, std::memory_order_relaxed) + 1;
+        const int failFrom = g_pthreadFailFrom.load(std::memory_order_relaxed);
+        if (failFrom > 0 && attempt >= failFrom) return EAGAIN;
+    }
+    return realCreate(thread, attr, startRoutine, arg);
+}
+#endif
 
 static SearchRecord makeRecord(const QString &title,
                                 const QString &artist,
@@ -858,6 +893,157 @@ private slots:
         QCOMPARE(batch[0].normArtist.constData(), batch[5 * 7].normArtist.constData());
         QCOMPARE(batch[0].normArtist.constData(), batch[0].normAlbumArtist.constData());
         QCOMPARE(batchPool.size(), serialPool.size());
+    }
+
+    void batchFoldDegradesWhenThreadCreationFails()
+    {
+#ifndef __linux__
+        QSKIP("pthread_create fault injection requires Linux ELF interposition");
+#else
+        const QStringList titles = {QString::fromUtf8("音樂觀"), QString::fromUtf8("뚫는"),
+                                    QString::fromUtf8("東京の夜"), QStringLiteral("Rock Roll")};
+        constexpr int count = 1600;
+        QVector<SearchRecord> raw;
+        raw.reserve(count);
+        for (int i = 0; i < count; ++i) {
+            SearchRecord r;
+            r.title = titles[i % titles.size()] + QLatin1Char(' ') + QString::number(i);
+            r.artistName = r.albumArtistName = titles[(i / 5) % titles.size()];
+            r.albumTitle = titles[(i / 3) % titles.size()];
+            r.filename = QString::number(i) + QStringLiteral(".flac");
+            r.path = QStringLiteral("/music/") + r.artistName + QLatin1Char('/') + r.filename;
+            raw.push_back(r);
+        }
+
+        QVector<SearchRecord> serial = raw;
+        QHash<QString, QString> serialPool;
+        for (SearchRecord &r : serial) foldRecordNorms(r, &serialPool);
+
+        for (const int failFrom : {1, 2}) {
+            QVector<SearchRecord> batch = raw;
+            QHash<QString, QString> batchPool;
+            g_pthreadAttempts.store(0, std::memory_order_relaxed);
+            g_pthreadFailFrom.store(failFrom, std::memory_order_relaxed);
+            g_injectThread = pthread_self();
+            g_injectPthreadCreate.store(true, std::memory_order_release);
+            const auto restore = qScopeGuard([] {
+                g_injectPthreadCreate.store(false, std::memory_order_release);
+                g_pthreadFailFrom.store(0, std::memory_order_relaxed);
+            });
+
+            foldRecordBatch(batch, &batchPool);
+
+            const int attempts = g_pthreadAttempts.load(std::memory_order_relaxed);
+            if (QThread::idealThreadCount() >= 4) QVERIFY2(attempts >= failFrom, qPrintable(QString::number(attempts)));
+            QCOMPARE(batch.size(), serial.size());
+            for (int i = 0; i < count; ++i) {
+                QCOMPARE(batch[i].normTitle, serial[i].normTitle);
+                QCOMPARE(batch[i].normArtist, serial[i].normArtist);
+                QCOMPARE(batch[i].normAlbum, serial[i].normAlbum);
+                QCOMPARE(batch[i].normPath, serial[i].normPath);
+            }
+            QCOMPARE(batchPool.size(), serialPool.size());
+        }
+
+        // Parallel SearchIndex::match also degrades cleanly under thread creation failure.
+        QVector<SearchRecord> many;
+        many.reserve(10000);
+        for (int i = 0; i < 10000; ++i) {
+            many.push_back(makeRecord(i % 100 == 0 ? QStringLiteral("Needle Track") : QStringLiteral("Filler"),
+                                      QStringLiteral("Artist"), QStringLiteral("Album"),
+                                      QStringLiteral("/music/%1.flac").arg(i)));
+        }
+        SearchIndex index;
+        index.build(many);
+        g_pthreadAttempts.store(0, std::memory_order_relaxed);
+        g_pthreadFailFrom.store(2, std::memory_order_relaxed);
+        g_injectThread = pthread_self();
+        g_injectPthreadCreate.store(true, std::memory_order_release);
+        const auto restoreMatch = qScopeGuard([] {
+            g_injectPthreadCreate.store(false, std::memory_order_release);
+            g_pthreadFailFrom.store(0, std::memory_order_relaxed);
+        });
+        int total = -1;
+        const auto matched = index.match(SearchQuery::parse(QStringLiteral("needle")), false, {}, &total);
+        QCOMPARE(total, 100);
+        QCOMPARE(matched.size(), 100);
+#endif
+    }
+
+    void koreanRieulHieutLateralizationRecall()
+    {
+        SearchRecord ttulleun = makeRecord(QString::fromUtf8("뚫는"), QStringLiteral("Artist"), QStringLiteral("Album"));
+        SearchRecord ttulle = makeRecord(QString::fromUtf8("뚫네"), QStringLiteral("Artist"), QStringLiteral("Album"));
+        foldRecordNorms(ttulleun);
+        foldRecordNorms(ttulle);
+
+        SearchIndex idx;
+        idx.build({ttulleun, ttulle});
+        for (const bool fuzzy : {false, true}) {
+            for (const QString &query : {QStringLiteral("ttulleun"), QStringLiteral("ttulneun"),
+                                         QString::fromUtf8("뚫는")}) {
+                const auto results = idx.match(SearchQuery::parse(query), fuzzy);
+                QCOMPARE(results.size(), 1);
+                QCOMPARE(results.first().rec.title, QString::fromUtf8("뚫는"));
+            }
+            for (const QString &query : {QStringLiteral("ttulle"), QStringLiteral("ttulne"),
+                                         QString::fromUtf8("뚫네")}) {
+                const auto results = idx.match(SearchQuery::parse(query), fuzzy);
+                QVERIFY2(std::any_of(results.cbegin(), results.cend(), [](const ScoredResult &r) {
+                    return r.rec.title == QString::fromUtf8("뚫네");
+                }), qPrintable(query));
+            }
+        }
+    }
+
+    void tiedChineseSegmentationRecall()
+    {
+        for (const QString &title : {QString::fromUtf8("音樂觀"), QString::fromUtf8("音乐观")}) {
+            SearchRecord record = makeRecord(title, QStringLiteral("Artist"), QStringLiteral("Album"));
+            foldRecordNorms(record);
+            SearchIndex idx;
+            idx.build({record});
+            for (const bool fuzzy : {false, true}) {
+                for (const QString &query : {QStringLiteral("yinyueguan"), QStringLiteral("yinleguan"),
+                                             QString::fromUtf8("音樂觀"), QString::fromUtf8("音乐观")}) {
+                    const auto results = idx.match(SearchQuery::parse(query), fuzzy);
+                    QCOMPARE(results.size(), 1);
+                    QCOMPARE(results.first().rec.title, title);
+                }
+            }
+            QCOMPARE(highlightPositions(title, SearchQuery::parse(QStringLiteral("yinyueguan")),
+                                        HighlightField::Title, false),
+                     (QVector<int>{0, 1, 2}));
+        }
+    }
+
+    void escapedSpaceWholeWordPhraseMatching()
+    {
+        const QVector<SearchRecord> records = {
+            makeRecord(QStringLiteral("Rock Roll"), QStringLiteral("A"), QStringLiteral("X")),
+            makeRecord(QStringLiteral("Hard Rock Roll"), QStringLiteral("B"), QStringLiteral("Y")),
+            makeRecord(QStringLiteral("Rock Roller"), QStringLiteral("C"), QStringLiteral("Z")),
+            makeRecord(QStringLiteral("rock\\ roll"), QStringLiteral("D"), QStringLiteral("W")),
+        };
+        SearchIndex idx;
+        idx.build(records);
+        const SearchQuery query = SearchQuery::parse(QStringLiteral("'rock\\ roll'"));
+        for (const bool fuzzy : {false, true}) {
+            int total = -1;
+            const auto results = idx.match(query, fuzzy, {}, &total);
+            QCOMPARE(total, 2);
+            QCOMPARE(results.size(), 2);
+            QSet<int> indices;
+            for (const ScoredResult &r : results) {
+                indices.insert(r.index);
+                QCOMPARE(r.score, matchSearchRecord(records[r.index], query, fuzzy));
+            }
+            QCOMPARE(indices, (QSet<int>{0, 1}));
+            QCOMPARE(matchSearchRecord(records[2], query, fuzzy), INT_MIN);
+            QCOMPARE(matchSearchRecord(records[3], query, fuzzy), INT_MIN);
+        }
+        QCOMPARE(highlightPositions(QStringLiteral("Hard Rock Roll"), query, HighlightField::Title, false),
+                 (QVector<int>{5, 6, 7, 8, 9, 10, 11, 12, 13}));
     }
 
     void totalMatchesReported()

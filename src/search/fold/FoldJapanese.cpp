@@ -317,6 +317,109 @@ qsizetype functionWordCount(const WordSegments &segments, QStringView keys,
     return count;
 }
 
+struct SpanOption {
+    bool useForward = false;
+    QVarLengthArray<std::uint8_t, 8> choices;
+};
+
+qsizetype segmentEnd(const WordSegment &segment)
+{
+    return segment.first + segment.length;
+}
+
+bool sameSegment(const WordSegment &a, const WordSegment &b)
+{
+    return a.first == b.first && a.length == b.length;
+}
+
+QVarLengthArray<int, 8> spanRadices(const WordSegment *segments, qsizetype count, const char32_t *cps)
+{
+    QVarLengthArray<int, 8> radices;
+    for (qsizetype i = 0; i < count; ++i) {
+        const WordSegment &segment = segments[i];
+        if (segment.word) {
+            if (segment.word->alternate.len) radices.append(2);
+        } else if (const HanReadingList *readings = readingsOf(cps[segment.first])) {
+            radices.append(int(readings->count));
+        }
+    }
+    return radices;
+}
+
+QVector<QVarLengthArray<std::uint8_t, 8>> orderedSpanChoices(const QVarLengthArray<int, 8> &radices, int limit)
+{
+    QVector<QVarLengthArray<std::uint8_t, 8>> result;
+    result.append(QVarLengthArray<std::uint8_t, 8>(radices.size(), 0));
+    if (radices.isEmpty() || limit <= 1) return result;
+
+    QVarLengthArray<std::uint8_t, 8> allSecond(radices.size(), 0);
+    for (qsizetype at = 0; at < radices.size(); ++at) allSecond[at] = std::uint8_t(radices[at] > 1 ? 1 : 0);
+    if (allSecond != result.first()) result.append(allSecond);
+
+    QVarLengthArray<std::uint8_t, 8> choice(radices.size(), 0);
+    const auto visit = [&](const auto &self, qsizetype at, int remaining) -> void {
+        if (result.size() >= limit) return;
+        if (at == radices.size()) {
+            if (remaining == 0 && choice != allSecond) result.append(choice);
+            return;
+        }
+        if (remaining > 0) {
+            for (int reading = 1; reading < radices[at]; ++reading) {
+                choice[at] = std::uint8_t(reading);
+                self(self, at + 1, remaining - 1);
+            }
+        }
+        choice[at] = 0;
+        self(self, at + 1, remaining);
+    };
+    for (int weight = 1; weight <= radices.size() && result.size() < limit; ++weight) {
+        std::fill(choice.begin(), choice.end(), std::uint8_t(0));
+        visit(visit, 0, weight);
+    }
+    return result;
+}
+
+void emitChineseSegment(const WordSegment &segment, const Unit *u, const char32_t *cps, int choice, Out &out)
+{
+    if (segment.word) {
+        qsizetype m = 0;
+        const Str reading = choice ? segment.word->alternate : segment.word->value;
+        for (const QStringView syllable : view(reading).tokenize(u' ')) {
+            out.put(syllable, u[segment.first + std::min(m, segment.length - 1)].src);
+            ++m;
+        }
+        return;
+    }
+    const qsizetype j = segment.first;
+    const HanReadingList *readings = readingsOf(cps[j]);
+    const std::uint16_t fallback = readings ? kHanReadingIds[readings->offset + choice] : pinyinOf(cps[j]);
+    if (fallback) out.put(kPinyin[fallback], u[j].src);
+    else emitSurface(cps[j], u[j].src, out);
+}
+
+void emitChineseSpan(const WordSegment *segments, qsizetype count, const Unit *u, const char32_t *cps,
+                     const QVarLengthArray<std::uint8_t, 8> &choices, Out &out)
+{
+    qsizetype pos = 0;
+    for (qsizetype i = 0; i < count; ++i) {
+        const WordSegment &segment = segments[i];
+        int choice = 0;
+        if ((segment.word && segment.word->alternate.len)
+            || (!segment.word && readingsOf(cps[segment.first]))) {
+            choice = choices[pos++];
+        }
+        emitChineseSegment(segment, u, cps, choice, out);
+    }
+}
+
+QString renderChineseSpan(const WordSegment *segments, qsizetype count, const Unit *u, const char32_t *cps,
+                          const QVarLengthArray<std::uint8_t, 8> &choices)
+{
+    Out probe(false, count * 8);
+    emitChineseSpan(segments, count, u, cps, choices, probe);
+    return probe.take().first;
+}
+
 } // namespace
 
 void foldHan(const Unit *u, qsizetype n, int style, int variant, const Context &ctx, Out &out)
@@ -364,38 +467,93 @@ void foldHan(const Unit *u, qsizetype n, int style, int variant, const Context &
                                                            kChineseLongest, chineseKeyView, chineseOffsets);
         const WordSegments backward = segmentChineseBackward(kChineseWords, kChineseWordCount,
                                                              kChineseLongest, chineseKeyView, chineseOffsets);
+        const qsizetype forwardSingles = singleCharacterCount(forward);
+        const qsizetype backwardSingles = singleCharacterCount(backward);
+        const qsizetype forwardFunctions = functionWordCount(forward, chineseKeyView, chineseOffsets);
+        const qsizetype backwardFunctions = functionWordCount(backward, chineseKeyView, chineseOffsets);
+        const bool tied = forward.size() == backward.size()
+            && forwardSingles == backwardSingles
+            && forwardFunctions == backwardFunctions;
         const bool chooseForward = forward.size() < backward.size()
             || (forward.size() == backward.size()
-                && (singleCharacterCount(forward) < singleCharacterCount(backward)
-                    || (singleCharacterCount(forward) == singleCharacterCount(backward)
-                        && functionWordCount(forward, chineseKeyView, chineseOffsets)
-                            > functionWordCount(backward, chineseKeyView, chineseOffsets))));
-        const WordSegments &segments = chooseForward ? forward : backward;
-        for (const WordSegment &segment : segments) {
+                && (forwardSingles < backwardSingles
+                    || (forwardSingles == backwardSingles && forwardFunctions > backwardFunctions)));
+
+        const auto emitSegmentWithPlan = [&](const WordSegment &segment) {
+            int choice = 0;
             if (segment.word) {
-                qsizetype m = 0;
-                int choice = 0;
                 if (segment.word->alternate.len && ctx.pinyin) {
                     ctx.pinyin->position(2, u[segment.first].src);
                     if (!ctx.pinyin->counting) choice = ctx.pinyin->choice(variant);
                 }
-                const Str reading = choice ? segment.word->alternate : segment.word->value;
-                for (const QStringView syllable : view(reading).tokenize(u' ')) {
-                    out.put(syllable, u[segment.first + std::min(m, segment.length - 1)].src);
-                    ++m;
-                }
-                continue;
-            }
-            const qsizetype j = segment.first;
-            const HanReadingList *readings = readingsOf(cps[j]);
-            int choice = 0;
-            if (readings && ctx.pinyin) {
-                ctx.pinyin->position(readings->count, u[j].src);
+            } else if (const HanReadingList *readings = readingsOf(cps[segment.first]); readings && ctx.pinyin) {
+                ctx.pinyin->position(readings->count, u[segment.first].src);
                 if (!ctx.pinyin->counting) choice = ctx.pinyin->choice(variant);
             }
-            const std::uint16_t fallback = readings ? kHanReadingIds[readings->offset + choice] : pinyinOf(cps[j]);
-            if (fallback) out.put(kPinyin[fallback], u[j].src);
-            else emitSurface(cps[j], u[j].src, out);
+            if (!ctx.pinyin || !ctx.pinyin->counting) {
+                emitChineseSegment(segment, u, cps.data(), choice, out);
+            }
+        };
+
+        if (!tied) {
+            const WordSegments &segments = chooseForward ? forward : backward;
+            for (const WordSegment &segment : segments) emitSegmentWithPlan(segment);
+            return;
+        }
+
+        // Tied bidirectional paths keep backward matching primary while preserving
+        // bounded distinct readings from competing forward spans.
+        constexpr int kMaxPrimarySpanOptions = 32;
+        constexpr int kMaxAlternateSpanOptions = 16;
+        for (qsizetype fi = 0, bi = 0; fi < forward.size() && bi < backward.size();) {
+            if (sameSegment(forward[fi], backward[bi])) {
+                emitSegmentWithPlan(backward[bi]);
+                ++fi;
+                ++bi;
+                continue;
+            }
+            qsizetype fEnd = fi + 1;
+            qsizetype bEnd = bi + 1;
+            while (segmentEnd(forward[fEnd - 1]) != segmentEnd(backward[bEnd - 1])) {
+                if (segmentEnd(forward[fEnd - 1]) < segmentEnd(backward[bEnd - 1])) ++fEnd;
+                else ++bEnd;
+            }
+            const auto bChoices = orderedSpanChoices(
+                spanRadices(backward.data() + bi, bEnd - bi, cps.data()), kMaxPrimarySpanOptions);
+            const auto fChoices = orderedSpanChoices(
+                spanRadices(forward.data() + fi, fEnd - fi, cps.data()), kMaxAlternateSpanOptions);
+            QVarLengthArray<SpanOption, 8> options;
+            QVector<QString> seen;
+            for (const auto &c : bChoices) {
+                QString rendered = renderChineseSpan(backward.data() + bi, bEnd - bi, u, cps.data(), c);
+                if (seen.contains(rendered)) continue;
+                seen.append(std::move(rendered));
+                options.append({false, c});
+            }
+            const qsizetype backwardOptionCount = options.size();
+            for (const auto &c : fChoices) {
+                QString rendered = renderChineseSpan(forward.data() + fi, fEnd - fi, u, cps.data(), c);
+                if (seen.contains(rendered)) continue;
+                seen.append(std::move(rendered));
+                options.append({true, c});
+            }
+            if (options.size() == backwardOptionCount) {
+                for (qsizetype k = bi; k < bEnd; ++k) emitSegmentWithPlan(backward[k]);
+            } else {
+                int pick = 0;
+                if (ctx.pinyin) {
+                    ctx.pinyin->position(int(options.size()), u[backward[bi].first].src);
+                    if (!ctx.pinyin->counting) pick = ctx.pinyin->choice(variant);
+                }
+                if (!ctx.pinyin || !ctx.pinyin->counting) {
+                    const SpanOption &selected = options[pick];
+                    const WordSegment *segs = selected.useForward ? forward.data() + fi : backward.data() + bi;
+                    const qsizetype segCount = selected.useForward ? (fEnd - fi) : (bEnd - bi);
+                    emitChineseSpan(segs, segCount, u, cps.data(), selected.choices, out);
+                }
+            }
+            fi = fEnd;
+            bi = bEnd;
         }
         return;
     }
