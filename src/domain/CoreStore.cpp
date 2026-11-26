@@ -2369,7 +2369,7 @@ std::optional<musicdata::Bytes> refreshReconciledIntentBinding(const Database &d
 
 CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::int64_t intent, std::string_view attempt,
     RatingIntentState state, bool journal, const RatingPublicationRead *published, bool &invalidated, bool &captured,
-    bool fileModified)
+    bool fileModified, const std::optional<RatingConflictWitness> &conflictWitness)
 {
     return storeResult([&]() -> RatingPublicationSettlement {
         if (!db || !db->writable || !localRatingInstallation(db->sql))
@@ -2459,14 +2459,38 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
             return true;
         };
 
+        const auto incomingState = state;
         if (state == RatingIntentState::Matching && !matchingLive())
             state = RatingIntentState::ExternalConflict;
         if (state == RatingIntentState::Published && !publishedFileMatches())
             state = RatingIntentState::ExternalConflict;
-        if (journal && !terminalNoOp && state == RatingIntentState::ExternalConflict && proof
-            && !journalRootPath.empty()
-            && !proof->scanRootReachable(journalRootPath, journalRootDevice, journalRootInode, confirmedRoots))
-            fail(CoreErrorCode::StaleRevision, "Rating scan root is currently unavailable");
+        std::optional<RatingConflictWitness> expectedConflict =
+            incomingState == RatingIntentState::ExternalConflict ? conflictWitness : std::nullopt;
+        const auto validateExternalConflict = [&](bool initialCheck) {
+            if (!journal || terminalNoOp || state != RatingIntentState::ExternalConflict || !proof)
+                return;
+            if (!journalRootPath.empty()
+                && !proof->scanRootReachable(journalRootPath, journalRootDevice, journalRootInode, confirmedRoots))
+                fail(CoreErrorCode::StaleRevision, "Rating scan root is currently unavailable");
+            const auto live = proof->observeConflictWitness(journalRootPath);
+            if (!live)
+                fail(CoreErrorCode::StaleRevision, "Rating conflict state could not be verified");
+            if (expectedConflict) {
+                if (*live != *expectedConflict)
+                    fail(CoreErrorCode::StaleRevision, "Rating file state changed before conflict acknowledgement");
+                if (proof->sideName.empty() && matchingLive())
+                    fail(CoreErrorCode::StaleRevision, "Matching rating returned before conflict acknowledgement");
+            } else {
+                if (proof->sideName.empty() && matchingLive())
+                    fail(CoreErrorCode::StaleRevision, "Matching rating returned before conflict acknowledgement");
+                if (!proof->sideName.empty() && incomingState == RatingIntentState::ExternalConflict
+                    && proof->matchesIntactLayout(*live))
+                    fail(CoreErrorCode::StaleRevision, "Published rating layout returned before conflict acknowledgement");
+                if (initialCheck)
+                    expectedConflict = *live;
+            }
+        };
+        validateExternalConflict(true);
 
         CatalogueCommit captureChange;
         std::optional<CompleteFileCapture> capture;
@@ -2769,6 +2793,8 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
                     fail(CoreErrorCode::StaleRevision, "Published rating scan root or locator changed before acknowledgement");
             } else if (durableDisposition == RatingIntentState::Matching && !matchingLive()) {
                 fail(CoreErrorCode::StaleRevision, "Matching rating changed before acknowledgement");
+            } else if (state == RatingIntentState::ExternalConflict) {
+                validateExternalConflict(false);
             }
             if (capture) verifyFileRead(db->sql, *capture, true);
         };

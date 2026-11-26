@@ -2,6 +2,7 @@
 
 #include "core/FileRatingObservation.h"
 #include "core/ScanFile.h"
+#include "domain/RatingIntents.h"
 
 #include <expected>
 #include <optional>
@@ -51,13 +52,15 @@ struct RatingPublicationProof {
         std::string_view rootPath, std::string_view sourcePath,
         std::uint64_t expectedParentDevice = 0, std::uint64_t expectedParentInode = 0);
     static AudioFrameProbeResult probeDecodableAudioFrame(int fd, const char *filenameHint = nullptr,
-        std::uint64_t maxBytesRead = 128ull * 1024 * 1024);
+        std::uint64_t maxBytesRead = 128ull * 1024 * 1024, int maxAudioPackets = 1024);
     static bool hasDecodableAudioFrame(int fd, const char *filenameHint = nullptr);
     QByteArray manifest() const;
     static std::expected<RatingPublicationProof, QString> restore(const QByteArray &manifest);
     std::string originalBackupPath() const;
     std::string preservedOriginalPath() const;
     bool verifyAnchoredWitness(const ScanReadWitness &expected) const;
+    std::optional<RatingConflictWitness> observeConflictWitness(std::string_view rootPath = {}) const;
+    bool matchesIntactLayout(const RatingConflictWitness &live) const;
     bool scanRootReachable(std::string_view rootPath,
         std::string_view expectedRootDevice = {}, std::string_view expectedRootInode = {},
         std::span<const std::pair<std::string, std::string>> confirmedRoots = {},

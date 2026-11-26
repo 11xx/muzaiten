@@ -83,6 +83,32 @@ struct RatingPublicationSettlement {
     bool cleanupNeeded = false;
 };
 
+struct RatingLiveEntryWitness {
+    enum class Kind { Absent, RegularFile, NonRegular };
+    Kind kind = Kind::Absent;
+    std::optional<ScanReadWitness> file = {};
+    std::uint64_t device = 0;
+    std::uint64_t inode = 0;
+    bool operator==(const RatingLiveEntryWitness &) const = default;
+};
+
+struct RatingConflictWitness {
+    bool parentPresent = false;
+    std::uint64_t parentDevice = 0;
+    std::uint64_t parentInode = 0;
+    RatingLiveEntryWitness target = {};
+    bool sideObserved = false;
+    bool sidePresent = false;
+    std::uint64_t sideDevice = 0;
+    std::uint64_t sideInode = 0;
+    std::uint32_t sideMode = 0;
+    std::uint32_t sideUid = 0;
+    RatingLiveEntryWitness sideEntry = {};
+    RatingLiveEntryWitness original = {};
+    RatingLiveEntryWitness stagedOutput = {};
+    bool operator==(const RatingConflictWitness &) const = default;
+};
+
 struct RatingMirrorClaim {
     std::int64_t intent;
     std::string attempt, generation, file, path, evidence;

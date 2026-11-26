@@ -62,6 +62,8 @@ struct Settled {
     std::shared_ptr<const RatingPublicationRead> read = {};
     bool rootUnreachable = false;
     std::string deferReason = {};
+    std::optional<RatingConflictWitness> conflictWitness = {};
+    bool retryVerification = false;
 };
 
 Settled verifyFile(const CorePath &corePath, std::int64_t intent, const RatingFilePublication &publication,
@@ -95,13 +97,22 @@ Settled verifyFile(const CorePath &corePath, std::int64_t intent, const RatingFi
     };
     if (!rootReachable())
         return {RatingFilePublication::State::Retry, false, {}, {}, true};
+    const auto preConflict = allowOfflineRoot ? std::nullopt : publication.observeConflictWitness(rootPath);
     std::optional<ScanReadWitness> verified;
     bool untouched = false;
     std::string preservedOriginal;
     const auto state = publication.settle(&verified, &untouched, &preservedOriginal);
     if (state != RatingFilePublication::State::Published) {
-        if (state == RatingFilePublication::State::Conflict && !rootReachable())
-            return {RatingFilePublication::State::Retry, false, {}, {}, true};
+        if (state == RatingFilePublication::State::Conflict && !allowOfflineRoot) {
+            if (!rootReachable())
+                return {RatingFilePublication::State::Retry, false, {}, {}, true};
+            const auto postConflict = publication.observeConflictWitness(rootPath);
+            if (!preConflict || !postConflict || *preConflict != *postConflict) {
+                return {RatingFilePublication::State::Retry, false, {}, {}, false,
+                    "Rating file state changed during verification", {}, true};
+            }
+            return {state, untouched, std::move(preservedOriginal), {}, false, {}, *postConflict};
+        }
         return {state, untouched, std::move(preservedOriginal), {}, false};
     }
     Track track;
@@ -117,7 +128,16 @@ Settled verifyFile(const CorePath &corePath, std::int64_t intent, const RatingFi
     if (!actual || actual != verified || muzaiten::observeFileRating(metadata).fields != publication.expectedFields()) {
         if (!rootReachable())
             return {RatingFilePublication::State::Retry, false, {}, {}, true};
-        return {RatingFilePublication::State::Conflict, false, publication.preservedOriginalPath(), {}, false};
+        const auto postConflict = publication.observeConflictWitness(rootPath);
+        const bool witnessDisagreed = !actual || actual != verified;
+        if (!postConflict || (witnessDisagreed
+                && postConflict->target.kind == RatingLiveEntryWitness::Kind::RegularFile
+                && postConflict->target.file == verified)) {
+            return {RatingFilePublication::State::Retry, false, {}, {}, false,
+                "Rating file state changed during verification", {}, true};
+        }
+        return {RatingFilePublication::State::Conflict, false, publication.preservedOriginalPath(), {}, false, {},
+            *postConflict};
     }
     const auto encoded = MetadataBlob::encode(metadata);
     track.fullMetadataBlob = encoded.data;
@@ -138,7 +158,14 @@ Settled verifyFile(const CorePath &corePath, std::int64_t intent, const RatingFi
             if (!content && scanPathWitness(publication.path()) != *actual) {
                 if (!rootReachable())
                     return {RatingFilePublication::State::Retry, false, {}, {}, true};
-                return {RatingFilePublication::State::Conflict, false, publication.preservedOriginalPath(), {}, false};
+                const auto postConflict = publication.observeConflictWitness(rootPath);
+                if (!postConflict || (postConflict->target.kind == RatingLiveEntryWitness::Kind::RegularFile
+                        && postConflict->target.file == *actual)) {
+                    return {RatingFilePublication::State::Retry, false, {}, {}, false,
+                        "Rating file state changed during verification", {}, true};
+                }
+                return {RatingFilePublication::State::Conflict, false, publication.preservedOriginalPath(), {}, false, {},
+                    *postConflict};
             }
         }
     }
@@ -324,7 +351,12 @@ void CoreRatingWorker::verify(std::int64_t intent, std::string attempt, std::sha
             std::move(confirmedRoots), allowOfflineRoot);
     },
         [this, intent, attempt, proof, operation](Settled result) {
-            if (result.rootUnreachable || !result.deferReason.empty()) {
+            if (result.retryVerification && retriedIntent != intent) {
+                retriedIntent = intent;
+                return verify(intent, attempt, proof, operation);
+            }
+            if (result.rootUnreachable || !result.deferReason.empty()
+                || result.state == Publication::State::Retry) {
                 return deferJournal(intent, {CoreErrorCode::StaleRevision,
                     result.deferReason.empty()
                         ? std::string("Rating scan root is currently unavailable")
@@ -342,12 +374,13 @@ void CoreRatingWorker::verify(std::int64_t intent, std::string attempt, std::sha
                 else state = State::Stale;
             }
             complete(intent, attempt, state, proof, result.untouched, std::move(result.preservedOriginal),
-                std::move(result.read));
+                std::move(result.read), std::move(result.conflictWitness));
         });
 }
 
 void CoreRatingWorker::complete(std::int64_t intent, std::string attempt, State state, std::shared_ptr<Publication> proof,
-    bool untouched, std::string preservedOriginal, std::shared_ptr<const RatingPublicationRead> published)
+    bool untouched, std::string preservedOriginal, std::shared_ptr<const RatingPublicationRead> published,
+    std::optional<RatingConflictWitness> conflictWitness)
 {
     const auto sent = owner.settleRatingPublication(this, intent, attempt, state, bool(proof), std::move(published),
         [this, intent, attempt, proof, state, preserved = std::move(preservedOriginal)]
@@ -355,12 +388,14 @@ void CoreRatingWorker::complete(std::int64_t intent, std::string attempt, State 
             if (!saved) {
                 if (saved.error().code == CoreErrorCode::StaleRevision && !proof) return next();
                 if (saved.error().code == CoreErrorCode::StaleRevision && proof
-                    && (state == State::Published || state == State::Matching) && retriedIntent != intent) {
-                    // Reacquire fresh root and content proofs once when the enclosing
-                    // directory or locator changed between verification and commit.
+                    && (state == State::Published || state == State::Matching || state == State::ExternalConflict)
+                    && retriedIntent != intent) {
+                    // Reacquire fresh root, file, and content proofs once when the
+                    // target or enclosing directory changed between verification and commit.
                     retriedIntent = intent;
-                    return verify(intent, attempt, proof,
-                        state == State::Published ? Publication::State::Published : Publication::State::Matching);
+                    const auto retryOp = state == State::Published ? Publication::State::Published
+                        : (state == State::Matching ? Publication::State::Matching : Publication::State::Conflict);
+                    return verify(intent, attempt, proof, retryOp);
                 }
                 if (!preserved.empty()) {
                     emit notice(QStringLiteral("File changed during rating publication; preserved copy kept at %1")
@@ -381,7 +416,7 @@ void CoreRatingWorker::complete(std::int64_t intent, std::string attempt, State 
             if (proof && saved->cleanupNeeded)
                 return cleanup(intent, attempt, proof);
             next();
-        }, !untouched);
+        }, !untouched, std::move(conflictWitness));
     if (!sent) failed(sent.error());
 }
 

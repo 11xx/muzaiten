@@ -65,6 +65,7 @@
 #include <csignal>
 #include <cstdio>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <fstream>
 #include <fcntl.h>
 #include <sys/inotify.h>
@@ -87,6 +88,26 @@ namespace rt = muzaiten::runtime;
 using namespace std::chrono_literals;
 using namespace Qt::StringLiterals;
 using Clock = std::chrono::steady_clock;
+
+std::atomic_bool g_stripStatxMountIds{false};
+
+extern "C" int statx(int dirfd, const char *__restrict path, int flags,
+    unsigned int mask, struct statx *__restrict buf) noexcept
+{
+    using StatxFn = int (*)(int, const char *, int, unsigned int, struct statx *);
+    static const auto realStatx = reinterpret_cast<StatxFn>(dlsym(RTLD_NEXT, "statx"));
+    const int rc = realStatx(dirfd, path, flags, mask, buf);
+    if (rc == 0 && g_stripStatxMountIds.load(std::memory_order_relaxed)) {
+#ifdef STATX_MNT_ID
+        buf->stx_mask &= ~STATX_MNT_ID;
+#endif
+#ifdef STATX_MNT_ID_UNIQUE
+        buf->stx_mask &= ~STATX_MNT_ID_UNIQUE;
+#endif
+        buf->stx_mnt_id = 0;
+    }
+    return rc;
+}
 
 namespace {
 
@@ -209,8 +230,12 @@ std::atomic_bool crashRatingBeforeCommit{false}, dropRatingAck{false}, measureRa
 std::mutex placementHookMutex;
 std::function<void()> onPlacementRootSelect;
 std::function<void()> onPlacementRowWrite;
+std::function<void()> onRatingSettlementSelect;
+std::function<void()> onRatingSettlementUpdate;
 int placementRootSelectSkip = 0;
 int placementRowWriteSkip = 0;
+int ratingSettlementSelectSkip = 0;
+int ratingSettlementUpdateSkip = 0;
 
 std::atomic_uint64_t bindingRuns = 0;
 thread_local bool measuringRuntime = false, projectedForFault = false, captureInTransaction = false, bindingInTransaction = false;
@@ -288,7 +313,32 @@ int instrument(sqlite3 *db, char **, const sqlite3_api_routines *)
         }
         if (sql.starts_with("INSERT INTO ops_stamp")) stampInTransaction = true;
         if (sql.starts_with("INSERT INTO ops_rating_publication")) journalInTransaction = true;
-        if (sql.starts_with("UPDATE ops_rating_publication SET settled=1")) settlingInTransaction = true;
+        if (sql.starts_with("UPDATE ops_rating_publication SET settled=1")) {
+            settlingInTransaction = true;
+            if (sqlite3_db_readonly(sqlite3_db_handle(static_cast<sqlite3_stmt *>(statement)), "main") == 0) {
+                std::function<void()> hook;
+                {
+                    std::lock_guard lock(placementHookMutex);
+                    if (onRatingSettlementUpdate) {
+                        if (ratingSettlementUpdateSkip > 0) --ratingSettlementUpdateSkip;
+                        else hook = std::exchange(onRatingSettlementUpdate, {});
+                    }
+                }
+                if (hook) hook();
+            }
+        }
+        if (sql.starts_with("SELECT i.disposition,i.attempt,p.attempt,p.settled,i.file_rid")
+            && sqlite3_db_readonly(sqlite3_db_handle(static_cast<sqlite3_stmt *>(statement)), "main") == 0) {
+            std::function<void()> hook;
+            {
+                std::lock_guard lock(placementHookMutex);
+                if (onRatingSettlementSelect) {
+                    if (ratingSettlementSelectSkip > 0) --ratingSettlementSelectSkip;
+                    else hook = std::exchange(onRatingSettlementSelect, {});
+                }
+            }
+            if (hook) hook();
+        }
         if (sql.starts_with("UPDATE ops_rating_publication SET manifest=")) {
             retirementInTransaction = true;
             if (publicationFault == PublicationFault::Retiring) {
@@ -8730,6 +8780,404 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                         runtime.stop();
                     }
                 }
+
+                // Playable 48 kHz mono Opus with 2.5 ms packets and OpusHead pre_skip = 5760
+                // must probe Decodable under default limits, report Inconclusive (not
+                // NoDecodableAudio) when capped by maxAudioPackets before EOF, capture cleanly
+                // during scans, and recover an interrupted 87 publication to Published (12, 1)
+                // while zero-frame FLAC streams remain NoDecodableAudio.
+                {
+                    const auto opusRoot = area + u"/opus-preskip-root"_s;
+                    const auto opusAlbum = opusRoot + u"/album"_s;
+                    const auto cleanOpus = qScopeGuard([&] { QDir(opusRoot).removeRecursively(); });
+                    require(QDir().mkpath(opusAlbum), "Could not create Opus pre-skip regression root");
+
+                    const auto opusPath = opusAlbum + u"/preskip.opus"_s;
+                    QProcess ffmpeg;
+                    ffmpeg.start(u"ffmpeg"_s, {
+                        u"-nostdin"_s, u"-v"_s, u"error"_s, u"-y"_s,
+                        u"-f"_s, u"lavfi"_s, u"-i"_s, u"sine=frequency=440:sample_rate=48000:duration=2"_s,
+                        u"-ac"_s, u"1"_s, u"-ar"_s, u"48000"_s,
+                        u"-c:a"_s, u"libopus"_s, u"-frame_duration"_s, u"2.5"_s,
+                        u"-metadata"_s, u"TITLE=PreSkip Opus Track"_s,
+                        u"-metadata"_s, u"ARTIST=PreSkip Artist"_s,
+                        u"-metadata"_s, u"ALBUM=PreSkip Album"_s,
+                        u"-metadata"_s, u"TRACKNUMBER=1"_s,
+                        u"-metadata"_s, u"RATING=85"_s,
+                        u"-metadata"_s, u"FMPS_RATING=0.85"_s,
+                        opusPath,
+                    });
+                    require(ffmpeg.waitForFinished(15000)
+                        && ffmpeg.exitStatus() == QProcess::NormalExit && ffmpeg.exitCode() == 0,
+                        "Could not generate 2.5 ms-packet Opus fixture: "
+                            + ffmpeg.readAllStandardError().toStdString());
+
+                    // Patch OpusHead pre_skip to 5760 samples and recompute the first Ogg page CRC.
+                    {
+                        QFile file(opusPath);
+                        require(file.open(QIODevice::ReadWrite), "Could not open Opus fixture to patch pre_skip");
+                        QByteArray bytes = file.readAll();
+                        require(bytes.size() > 64 && bytes.startsWith("OggS"),
+                            "Generated Opus fixture did not start with an Ogg page");
+                        const auto segCount = static_cast<std::uint8_t>(bytes[26]);
+                        const qsizetype payloadOff = 27 + segCount;
+                        qsizetype payloadLen = 0;
+                        require(bytes.size() > payloadOff + 19, "Ogg OpusHead page too short");
+                        for (int i = 0; i < segCount; ++i)
+                            payloadLen += static_cast<std::uint8_t>(bytes[27 + i]);
+                        const qsizetype pageLen = payloadOff + payloadLen;
+                        require(bytes.size() >= pageLen
+                            && bytes.mid(payloadOff, 8) == QByteArrayLiteral("OpusHead"),
+                            "First Ogg page did not contain OpusHead");
+                        constexpr std::uint16_t highPreSkip = 5760u;
+                        bytes[payloadOff + 10] = static_cast<char>(highPreSkip & 0xffu);
+                        bytes[payloadOff + 11] = static_cast<char>((highPreSkip >> 8) & 0xffu);
+                        bytes[22] = 0;
+                        bytes[23] = 0;
+                        bytes[24] = 0;
+                        bytes[25] = 0;
+                        std::uint32_t crc = 0;
+                        for (qsizetype i = 0; i < pageLen; ++i) {
+                            crc ^= static_cast<std::uint32_t>(static_cast<std::uint8_t>(bytes[i])) << 24;
+                            for (int bit = 0; bit < 8; ++bit)
+                                crc = (crc & 0x80000000u) ? ((crc << 1) ^ 0x04c11db7u) : (crc << 1);
+                        }
+                        bytes[22] = static_cast<char>(crc & 0xffu);
+                        bytes[23] = static_cast<char>((crc >> 8) & 0xffu);
+                        bytes[24] = static_cast<char>((crc >> 16) & 0xffu);
+                        bytes[25] = static_cast<char>((crc >> 24) & 0xffu);
+                        require(file.seek(0) && file.write(bytes) == bytes.size() && file.flush(),
+                            "Could not rewrite patched OpusHead pre_skip page");
+                    }
+
+                    {
+                        const int fd = ::open(QFile::encodeName(opusPath).constData(), O_RDONLY | O_CLOEXEC);
+                        require(fd >= 0, "Could not open high pre-skip Opus for frame probe");
+                        const auto closeFd = qScopeGuard([&] { close(fd); });
+                        require(d::RatingPublicationProof::hasDecodableAudioFrame(fd, "preskip.opus"),
+                            "hasDecodableAudioFrame rejected playable Opus with 2.5 ms packets and pre_skip=5760");
+                        require(d::RatingPublicationProof::probeDecodableAudioFrame(fd, "preskip.opus")
+                            == d::RatingPublicationProof::AudioFrameProbeResult::Decodable,
+                            "probeDecodableAudioFrame did not return Decodable for high pre-skip Opus");
+                        require(d::RatingPublicationProof::probeDecodableAudioFrame(
+                                fd, "preskip.opus", 128ull * 1024 * 1024, 32)
+                            == d::RatingPublicationProof::AudioFrameProbeResult::Inconclusive,
+                            "Packet-limited audio probe returned NoDecodableAudio instead of Inconclusive");
+                    }
+                    // Retain true-EOF zero-frame FLAC rejection check.
+                    {
+                        const auto zfPath = area + u"/preskip-zero-frame-control.flac"_s;
+                        const auto cleanZf = qScopeGuard([&] { QFile::remove(zfPath); });
+                        QFile zf(zfPath);
+                        require(zf.open(QIODevice::WriteOnly | QIODevice::Truncate)
+                            && zf.write(zeroFrameFlacBytes) == zeroFrameFlacBytes.size(),
+                            "Could not write 42-byte zero-frame FLAC control");
+                        zf.close();
+                        const int zfd = ::open(QFile::encodeName(zfPath).constData(), O_RDONLY | O_CLOEXEC);
+                        require(zfd >= 0, "Could not open 42-byte zero-frame FLAC control");
+                        const auto closeZfd = qScopeGuard([&] { close(zfd); });
+                        require(d::RatingPublicationProof::probeDecodableAudioFrame(zfd, "zero-frame.flac")
+                            == d::RatingPublicationProof::AudioFrameProbeResult::NoDecodableAudio,
+                            "True-EOF 42-byte zero-frame FLAC was not rejected as NoDecodableAudio");
+                    }
+
+                    {
+                        ScanRuntime runtime(profile, generation);
+                        const auto scanRes = runtime.scan(opusRoot);
+                        require(scanRes.error.isEmpty() && scanRes.enumerated == 1,
+                            "Native scan failed on playable high pre-skip Opus");
+                        runtime.stop();
+                    }
+                    {
+                        const auto capState = coreSql(profile, generation,
+                            "SELECT p.present, p.pending, "
+                            "EXISTS(SELECT 1 FROM ops_file_capture c WHERE c.file_rid=p.file_rid), "
+                            "EXISTS(SELECT 1 FROM ops_file_failure f WHERE f.file_rid=p.file_rid) "
+                            "FROM ops_file_placement p JOIN ops_file_root r ON r.root=p.root "
+                            "WHERE r.absolute_path=?1 AND p.relative_path='album/preskip.opus'",
+                            {opusRoot.toStdString()});
+                        require(capState.size() == 1
+                            && capState[0][0] == std::string("1")
+                            && capState[0][1] == std::string("0")
+                            && capState[0][2] == std::string("1")
+                            && capState[0][3] == std::string("0"),
+                            "High pre-skip Opus scan did not produce clean capture with zero ops_file_failure");
+                    }
+
+                    std::int64_t opusPubIntent = 0;
+                    QByteArray opusPubDigest;
+                    {
+                        auto writer = open(path, d::DomainOpen::ExistingPair);
+                        const auto pOut = take(submit<d::CoreCommandOutcome>(*writer,
+                            ratingCommand(corePath, opusPath, id("edit"), 87)));
+                        opusPubIntent = pOut.ratingTargets.front().id;
+                        const auto pAttempt = id("edit");
+                        take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{pAttempt,
+                            d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, opusPubIntent, {}}, {}}));
+                        auto pStage = scanner::prepareCoreRatingMirror(corePath, opusPubIntent, pAttempt, stageRoot);
+                        require(pStage.has_value(), "Could not prepare 87 mirror for high pre-skip Opus");
+                        auto pPub = scanner::RatingFilePublication::prepare(*pStage);
+                        require(pPub.has_value() && pPub->hasStage(),
+                            "Could not prepare staged publication for high pre-skip Opus");
+                        take(await<d::CoreResult<void>>([&](auto reply) {
+                            take(writer->recordRatingJournal(&*writer, pStage->claim(), pPub->manifest(), std::move(reply)));
+                        }));
+                        require(pPub->publish() == scanner::RatingFilePublication::State::Published,
+                            "Could not publish 87 rating to high pre-skip Opus");
+                        opusPubDigest = digest(opusPath);
+                        require(!QDir(opusAlbum).entryList({u".muzaiten-rating-edit_*"_s}, QDir::Dirs | QDir::Hidden).isEmpty(),
+                            "Expected pending side/original before restarted recovery on high pre-skip Opus");
+                    }
+                    {
+                        ScanRuntime runtime(profile, generation);
+                        runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+                        require(QTest::qWaitFor([&] {
+                            const auto row = queryIntent(opusPubIntent);
+                            return row.size() == 1 && row[0][0] == std::string("12") && row[0][1] == std::string("1");
+                        }, 10000), "Interrupted 87 publication on high pre-skip Opus did not recover to Published (12, 1)");
+                        waitRatingIdle(runtime);
+                        require(QDir(opusAlbum).entryList({u".muzaiten-rating-edit_*"_s}, QDir::Dirs | QDir::Hidden).isEmpty(),
+                            "Recovered high pre-skip Opus did not retire side/original");
+                        require(digest(opusPath) == opusPubDigest,
+                            "Recovered high pre-skip Opus altered published digest");
+                        TagLib::FileRef ref(QFile::encodeName(opusPath).constData(), false);
+                        require(!ref.isNull() && ref.file()->properties().value("RATING") == TagLib::StringList("87"),
+                            "Recovered high pre-skip Opus did not preserve RATING 87");
+                        runtime.stop();
+                    }
+                }
+
+                // Restoring a temporarily moved album or replaced file after worker
+                // observation and right before Core settlement SELECT or beforeCommit
+                // must reject the stale ExternalConflict with StaleRevision and settle
+                // Matching (11, 1) / Published (12, 1) cleanly on retry, while genuine
+                // deletions and replacements still settle ExternalConflict (15, 1).
+                {
+                    const auto raceRoot = area + u"/stale-conflict-race-root"_s;
+                    const auto cleanRace = qScopeGuard([&] {
+                        {
+                            std::lock_guard lock(placementHookMutex);
+                            onRatingSettlementSelect = {};
+                            onRatingSettlementUpdate = {};
+                            ratingSettlementSelectSkip = 0;
+                            ratingSettlementUpdateSkip = 0;
+                        }
+                        QDir(raceRoot).removeRecursively();
+                    });
+                    const auto makeAlbumTrack = [&](const QString &albumName, const QString &fileName, const char *title) {
+                        const auto dir = raceRoot + u"/"_s + albumName;
+                        require(QDir().mkpath(dir), "Could not create stale-conflict race album");
+                        return makeRated(dir, fileName, title, "1");
+                    };
+
+                    const auto selMatch = makeAlbumTrack(u"sel-match"_s, u"rated.flac"_s, "Select Race Match");
+                    const auto selPub = makeAlbumTrack(u"sel-pub"_s, u"rated.flac"_s, "Select Race Pub");
+                    const auto commitMatch = makeAlbumTrack(u"commit-match"_s, u"rated.flac"_s, "Commit Race Match");
+                    const auto commitPub = makeAlbumTrack(u"commit-pub"_s, u"rated.flac"_s, "Commit Race Pub");
+                    const auto replRaceMatch = makeAlbumTrack(u"repl-race-match"_s, u"rated.flac"_s, "Present Race Match");
+                    const auto replRacePub = makeAlbumTrack(u"repl-race-pub"_s, u"rated.flac"_s, "Present Race Pub");
+                    const auto genDelMatch = makeAlbumTrack(u"gen-del"_s, u"rated.flac"_s, "Genuine Delete Match");
+                    const auto genReplPub = makeAlbumTrack(u"gen-repl"_s, u"rated.flac"_s, "Genuine Replace Pub");
+                    makeRated(raceRoot, u"sibling.flac"_s, "Race Sibling", "9");
+                    {
+                        ScanRuntime runtime(profile, generation);
+                        runtime.scan(raceRoot);
+                        runtime.stop();
+                    }
+
+                    const auto stageRaceMatch = [&](d::DomainCoordinator &writer, const QString &filePath) {
+                        const auto out = take(submit<d::CoreCommandOutcome>(writer,
+                            ratingCommand(corePath, filePath, id("edit"), 85)));
+                        const auto intentId = out.ratingTargets.front().id;
+                        const auto attemptId = id("edit");
+                        take(submit<d::CoreCommandOutcome>(writer, d::CoreCommand{attemptId,
+                            d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
+                        auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot);
+                        require(stage.has_value(), "Could not prepare race 85 mirror");
+                        auto pub = scanner::RatingFilePublication::prepare(*stage);
+                        require(pub.has_value() && !pub->hasStage(), "Expected no-op manifest for race 85");
+                        take(await<d::CoreResult<void>>([&](auto reply) {
+                            take(writer.recordRatingJournal(&writer, stage->claim(), pub->manifest(), std::move(reply)));
+                        }));
+                        return intentId;
+                    };
+                    const auto stageRacePub = [&](d::DomainCoordinator &writer, const QString &filePath,
+                        QString *backupOut = nullptr) {
+                        const auto out = take(submit<d::CoreCommandOutcome>(writer,
+                            ratingCommand(corePath, filePath, id("edit"), 87)));
+                        const auto intentId = out.ratingTargets.front().id;
+                        const auto attemptId = id("edit");
+                        take(submit<d::CoreCommandOutcome>(writer, d::CoreCommand{attemptId,
+                            d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
+                        auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot);
+                        require(stage.has_value(), "Could not prepare race 87 mirror");
+                        auto pub = scanner::RatingFilePublication::prepare(*stage);
+                        require(pub.has_value() && pub->hasStage(), "Expected staged manifest for race 87");
+                        if (backupOut)
+                            *backupOut = QFile::decodeName(pub->originalBackupPath().c_str());
+                        take(await<d::CoreResult<void>>([&](auto reply) {
+                            take(writer.recordRatingJournal(&writer, stage->claim(), pub->manifest(), std::move(reply)));
+                        }));
+                        require(pub->publish() == scanner::RatingFilePublication::State::Published,
+                            "Could not publish race 87 fixture");
+                        return intentId;
+                    };
+
+                    // Cases 2a & 2b: album renamed aside, restored at settlement SELECT or beforeCommit.
+                    struct AlbumRaceCase {
+                        QString filePath;
+                        bool published;
+                        bool atUpdate;
+                        const char *label;
+                    };
+                    for (const auto &rc : {
+                            AlbumRaceCase{selMatch, false, false, "select-85"},
+                            AlbumRaceCase{selPub, true, false, "select-87"},
+                            AlbumRaceCase{commitMatch, false, true, "beforeCommit-85"},
+                            AlbumRaceCase{commitPub, true, true, "beforeCommit-87"},
+                        }) {
+                        std::int64_t raceIntent = 0;
+                        {
+                            auto writer = open(path, d::DomainOpen::ExistingPair);
+                            raceIntent = rc.published ? stageRacePub(*writer, rc.filePath)
+                                                      : stageRaceMatch(*writer, rc.filePath);
+                        }
+                        const auto expectedDigest = digest(rc.filePath);
+                        struct stat origStat {};
+                        require(lstat(QFile::encodeName(rc.filePath).constData(), &origStat) == 0,
+                            "Could not stat stale-conflict race fixture");
+                        const auto albumDir = QFileInfo(rc.filePath).absolutePath();
+                        const auto asideDir = albumDir + u"-aside"_s;
+                        require(QDir().rename(albumDir, asideDir),
+                            "Could not rename album aside for stale-conflict race");
+                        std::atomic_int hookFired{0};
+                        {
+                            std::lock_guard lock(placementHookMutex);
+                            auto restoreHook = [asideDir, albumDir, &hookFired] {
+                                require(QDir().rename(asideDir, albumDir),
+                                    "Could not restore album inside settlement hook");
+                                hookFired.fetch_add(1);
+                            };
+                            if (rc.atUpdate) {
+                                ratingSettlementUpdateSkip = 0;
+                                onRatingSettlementUpdate = std::move(restoreHook);
+                            } else {
+                                ratingSettlementSelectSkip = 0;
+                                onRatingSettlementSelect = std::move(restoreHook);
+                            }
+                        }
+                        {
+                            ScanRuntime runtime(profile, generation);
+                            runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+                            const std::string expectedDisp = rc.published ? "12" : "11";
+                            require(QTest::qWaitFor([&] {
+                                const auto row = queryIntent(raceIntent);
+                                return row.size() == 1 && row[0][0] == expectedDisp && row[0][1] == std::string("1");
+                            }, 10000), std::string("Stale ExternalConflict race did not recover cleanly for ") + rc.label);
+                            waitRatingIdle(runtime);
+                            runtime.stop();
+                        }
+                        require(hookFired.load() == 1,
+                            std::string("Settlement race hook did not fire exactly once for ") + rc.label);
+                        struct stat restoredStat {};
+                        require(lstat(QFile::encodeName(rc.filePath).constData(), &restoredStat) == 0
+                            && restoredStat.st_ino == origStat.st_ino
+                            && digest(rc.filePath) == expectedDigest,
+                            std::string("Recovered file identity or digest changed for ") + rc.label);
+                        require(QDir(albumDir).entryList({u".muzaiten-rating-edit_*"_s}, QDir::Dirs | QDir::Hidden).isEmpty(),
+                            std::string("Recovered publication retained side/original for ") + rc.label);
+                        TagLib::FileRef ref(QFile::encodeName(rc.filePath).constData(), false);
+                        const char *expectedRating = rc.published ? "87" : "85";
+                        require(!ref.isNull() && ref.file()->properties().value("RATING") == TagLib::StringList(expectedRating),
+                            std::string("Recovered file did not preserve expected RATING for ") + rc.label);
+                    }
+
+                    // Case 2c: present-file conflict (temporary replacement album with a
+                    // different regular file at the target locator) restored at settlement
+                    // SELECT must fail with StaleRevision and settle cleanly on retry.
+                    for (const bool isPub : {false, true}) {
+                        const auto &targetFile = isPub ? replRacePub : replRaceMatch;
+                        std::int64_t raceIntent = 0;
+                        {
+                            auto writer = open(path, d::DomainOpen::ExistingPair);
+                            raceIntent = isPub ? stageRacePub(*writer, targetFile)
+                                               : stageRaceMatch(*writer, targetFile);
+                        }
+                        const auto expectedDigest = digest(targetFile);
+                        struct stat origStat {};
+                        require(lstat(QFile::encodeName(targetFile).constData(), &origStat) == 0,
+                            "Could not stat present-file conflict race fixture");
+                        const auto albumDir = QFileInfo(targetFile).absolutePath();
+                        const auto asideDir = albumDir + u"-aside"_s;
+                        const auto trashDir = albumDir + u"-temp-repl"_s;
+                        require(QDir().rename(albumDir, asideDir) && QDir().mkpath(albumDir),
+                            "Could not substitute temporary replacement album for present-file conflict race");
+                        makeRated(albumDir, u"rated.flac"_s, "Temporary Replacement", "7");
+                        std::atomic_int hookFired{0};
+                        {
+                            std::lock_guard lock(placementHookMutex);
+                            ratingSettlementSelectSkip = 0;
+                            onRatingSettlementSelect = [albumDir, asideDir, trashDir, &hookFired] {
+                                require(QDir().rename(albumDir, trashDir)
+                                    && QDir().rename(asideDir, albumDir),
+                                    "Could not restore original album over present-file replacement inside SELECT hook");
+                                hookFired.fetch_add(1);
+                            };
+                        }
+                        {
+                            ScanRuntime runtime(profile, generation);
+                            runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+                            const std::string expectedDisp = isPub ? "12" : "11";
+                            require(QTest::qWaitFor([&] {
+                                const auto row = queryIntent(raceIntent);
+                                return row.size() == 1 && row[0][0] == expectedDisp && row[0][1] == std::string("1");
+                            }, 10000), "Present-file conflict race did not recover cleanly after file restoration");
+                            waitRatingIdle(runtime);
+                            runtime.stop();
+                        }
+                        QDir(trashDir).removeRecursively();
+                        struct stat restoredStat {};
+                        require(hookFired.load() == 1
+                            && lstat(QFile::encodeName(targetFile).constData(), &restoredStat) == 0
+                            && restoredStat.st_ino == origStat.st_ino
+                            && digest(targetFile) == expectedDigest
+                            && QDir(albumDir).entryList({u".muzaiten-rating-edit_*"_s}, QDir::Dirs | QDir::Hidden).isEmpty(),
+                            "Present-file conflict race did not preserve original file and retire side directory");
+                    }
+
+                    // Case 2d: genuine deletion and genuine replacement controls still settle ExternalConflict (15, 1).
+                    {
+                        std::int64_t delIntent = 0, replIntent = 0;
+                        QString genBackupPath;
+                        const auto genOrigDigest = digest(genReplPub);
+                        {
+                            auto writer = open(path, d::DomainOpen::ExistingPair);
+                            delIntent = stageRaceMatch(*writer, genDelMatch);
+                            replIntent = stageRacePub(*writer, genReplPub, &genBackupPath);
+                        }
+                        const auto permanentRepl = makeRated(raceRoot, u"perm-repl.flac"_s, "Permanent Replacement", "8");
+                        const auto permanentReplDigest = digest(permanentRepl);
+                        require(QFile::remove(genDelMatch)
+                            && std::rename(QFile::encodeName(permanentRepl).constData(),
+                                QFile::encodeName(genReplPub).constData()) == 0,
+                            "Could not set up genuine deletion and replacement controls");
+                        {
+                            ScanRuntime runtime(profile, generation);
+                            runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+                            require(QTest::qWaitFor([&] {
+                                const auto dRow = queryIntent(delIntent);
+                                const auto rRow = queryIntent(replIntent);
+                                return dRow.size() == 1 && dRow[0][0] == std::string("15") && dRow[0][1] == std::string("1")
+                                    && rRow.size() == 1 && rRow[0][0] == std::string("15") && rRow[0][1] == std::string("1");
+                            }, 10000), "Genuine deletion and replacement controls did not settle ExternalConflict (15, 1)");
+                            waitRatingIdle(runtime);
+                            runtime.stop();
+                        }
+                        require(digest(genReplPub) == permanentReplDigest
+                            && QFileInfo::exists(genBackupPath) && digest(genBackupPath) == genOrigDigest,
+                            "Genuine replacement control disturbed replacement file or preserved side/original");
+                    }
+                }
             }
         }
 
@@ -11440,6 +11888,536 @@ int nestedMountRegression(const char *scratchPath)
             waitRatingIdle(runtime);
             require(digest(directCovered) == directCoveredDigest,
                 "Direct-child covering mount recovery altered file digest");
+            runtime.stop();
+        }
+    }
+
+    // Exercise Control 8: surviving album inode moved under a reorganized library
+    // directory must still detect a newly introduced file bind mount over
+    // album/rated.flac, defer (0, 0) for both 85 and 87, and settle cleanly once
+    // unmounted.
+    {
+        const QString reorgRoot = rootArea + u"/reorg-leaf-mount-root"_s;
+        const QString reorgOld = rootArea + u"/reorg-leaf-mount-old"_s;
+        const QString reorgAlbum = reorgRoot + u"/album"_s;
+        const QString emptyCoverSrc = rootArea + u"/reorg-empty-cover.flac"_s;
+        require(QDir().mkpath(reorgAlbum), "Could not create reorganized-root file-mount directory");
+        {
+            QFile empty(emptyCoverSrc);
+            require(empty.open(QIODevice::WriteOnly | QIODevice::Truncate),
+                "Could not create empty regular file for reorganized-root cover mount");
+        }
+        const auto reorgMatch = makeNestedRated(reorgAlbum, u"match.flac"_s, "Reorg Leaf Match", "1");
+        const auto reorgPub = makeNestedRated(reorgAlbum, u"pub.flac"_s, "Reorg Leaf Pub", "2");
+        const auto reorgMatchDigest = digest(reorgMatch);
+        struct stat origRootStat {}, origAlbumStat {};
+        require(lstat(QFile::encodeName(reorgRoot).constData(), &origRootStat) == 0
+            && lstat(QFile::encodeName(reorgAlbum).constData(), &origAlbumStat) == 0,
+            "Could not stat initial reorganized-root fixtures");
+        {
+            ScanRuntime runtime(profile, generation);
+            runtime.scan(reorgRoot);
+            runtime.stop();
+        }
+        std::int64_t reorgMatchIntent = 0, reorgPubIntent = 0;
+        std::string reorgMatchAttempt, reorgPubAttempt;
+        QByteArray reorgPubDigest, reorgPubBackupDigest, reorgMatchManifest, reorgPubManifest;
+        QString reorgPubBackupPath;
+        {
+            auto writer = open(path, d::DomainOpen::ExistingPair);
+            reorgMatchIntent = stageNoOp(*writer, reorgMatch, reorgMatchAttempt);
+
+            const auto pOut = take(submit<d::CoreCommandOutcome>(*writer,
+                ratingCommand(corePath, reorgPub, id("edit"), 87)));
+            reorgPubIntent = pOut.ratingTargets.front().id;
+            reorgPubAttempt = id("edit");
+            take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{reorgPubAttempt,
+                d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, reorgPubIntent, {}}, {}}));
+            auto pStage = muzaiten::scanner::prepareCoreRatingMirror(corePath, reorgPubIntent, reorgPubAttempt, stageRoot);
+            require(pStage.has_value(), "Could not prepare reorganized-root 87 mirror");
+            auto pPub = muzaiten::scanner::RatingFilePublication::prepare(*pStage);
+            require(pPub.has_value() && pPub->hasStage(), "Expected staged manifest for reorganized-root 87");
+            reorgPubManifest = pPub->manifest();
+            reorgPubBackupPath = QFile::decodeName(pPub->originalBackupPath().c_str());
+            take(await<d::CoreResult<void>>([&](auto reply) {
+                take(writer->recordRatingJournal(&*writer, pStage->claim(), reorgPubManifest, std::move(reply)));
+            }));
+            require(pPub->publish() == muzaiten::scanner::RatingFilePublication::State::Published,
+                "Could not publish reorganized-root 87 fixture");
+            reorgPubDigest = digest(reorgPub);
+            reorgPubBackupDigest = digest(reorgPubBackupPath);
+        }
+        {
+            const auto dbPath = QDir(profile.profile().data).filePath(
+                u"generations/"_s + QString::fromStdString(generation.text()) + u"/core.sqlite"_s);
+            sqlite3 *raw = nullptr;
+            require(sqlite3_open_v2(QFile::encodeName(dbPath).constData(), &raw, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK,
+                "Cannot open Core SQLite for reorganized-root manifest check");
+            const auto closeRaw = qScopeGuard([&] { sqlite3_close(raw); });
+            sqlite3_stmt *stmt = nullptr;
+            require(sqlite3_prepare_v2(raw, "SELECT manifest FROM ops_rating_publication WHERE intent=?1", -1, &stmt, nullptr) == SQLITE_OK,
+                sqlite3_errmsg(raw));
+            const auto fin = qScopeGuard([&] { sqlite3_finalize(stmt); });
+            require(sqlite3_bind_int64(stmt, 1, reorgMatchIntent) == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW,
+                "Missing stored manifest for reorganized-root 85");
+            reorgMatchManifest = QByteArray(static_cast<const char *>(sqlite3_column_blob(stmt, 0)),
+                sqlite3_column_bytes(stmt, 0));
+            const QByteArray expectedTail("MNT1\0\0\0\0", 8);
+            require(reorgMatchManifest.endsWith(expectedTail) && reorgPubManifest.endsWith(expectedTail),
+                "Expected MNT1 count=0 manifests before root reorganization");
+        }
+
+        // Replace reorgRoot with a brand-new directory and move original album into it.
+        require(QDir().rename(reorgRoot, reorgOld)
+            && QDir().mkdir(reorgRoot)
+            && QDir().rename(reorgOld + u"/album"_s, reorgAlbum),
+            "Could not reorganize root while preserving album inode");
+        struct stat newRootStat {}, movedAlbumStat {};
+        require(lstat(QFile::encodeName(reorgRoot).constData(), &newRootStat) == 0
+            && lstat(QFile::encodeName(reorgAlbum).constData(), &movedAlbumStat) == 0
+            && newRootStat.st_ino != origRootStat.st_ino
+            && movedAlbumStat.st_dev == origAlbumStat.st_dev
+            && movedAlbumStat.st_ino == origAlbumStat.st_ino,
+            "Root reorganization did not replace root inode while preserving album inode");
+
+        bool reorgMatchMounted = false, reorgPubMounted = false;
+        const auto unmountReorg = qScopeGuard([&] {
+            if (reorgMatchMounted) umount2(QFile::encodeName(reorgMatch).constData(), 0);
+            if (reorgPubMounted) umount2(QFile::encodeName(reorgPub).constData(), 0);
+        });
+        require(mount(QFile::encodeName(emptyCoverSrc).constData(), QFile::encodeName(reorgMatch).constData(),
+            nullptr, MS_BIND, nullptr) == 0
+            && mount(QFile::encodeName(emptyCoverSrc).constData(), QFile::encodeName(reorgPub).constData(),
+                nullptr, MS_BIND, nullptr) == 0,
+            "Could not bind-mount empty file over album tracks under reorganized root");
+        reorgMatchMounted = true;
+        reorgPubMounted = true;
+
+        {
+            const auto proofM = d::RatingPublicationProof::restore(reorgMatchManifest);
+            const auto proofP = d::RatingPublicationProof::restore(reorgPubManifest);
+            require(proofM.has_value() && proofP.has_value()
+                && !proofM->scanRootReachable(reorgRoot.toStdString(),
+                    std::to_string(origRootStat.st_dev), std::to_string(origRootStat.st_ino))
+                && !proofP->scanRootReachable(reorgRoot.toStdString(),
+                    std::to_string(origRootStat.st_dev), std::to_string(origRootStat.st_ino)),
+                "Surviving album inode under reorganized root bypassed file bind-mount detection");
+        }
+        {
+            auto writer = open(path, d::DomainOpen::ExistingPair);
+            const auto directM = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
+                take(writer->settleRatingPublication(&*writer, reorgMatchIntent, reorgMatchAttempt,
+                    d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), false));
+            });
+            const auto directP = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
+                take(writer->settleRatingPublication(&*writer, reorgPubIntent, reorgPubAttempt,
+                    d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), true));
+            });
+            require(!directM && directM.error().code == d::CoreErrorCode::StaleRevision
+                && !directP && directP.error().code == d::CoreErrorCode::StaleRevision,
+                "Direct settlement bypassed file bind mount under reorganized root");
+        }
+        {
+            ScanRuntime runtime(profile, generation);
+            runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+            waitRatingIdle(runtime);
+            const auto mRow = queryIntent(reorgMatchIntent);
+            const auto pRow = queryIntent(reorgPubIntent);
+            require(mRow.size() == 1 && mRow[0][0] == std::string("0") && mRow[0][1] == std::string("0")
+                && pRow.size() == 1 && pRow[0][0] == std::string("0") && pRow[0][1] == std::string("0"),
+                "Worker finalized ExternalConflict under file bind mount on reorganized root");
+            runtime.stop();
+        }
+        require(umount2(QFile::encodeName(reorgMatch).constData(), 0) == 0
+            && umount2(QFile::encodeName(reorgPub).constData(), 0) == 0,
+            "Could not unmount file bind mounts under reorganized root");
+        reorgMatchMounted = false;
+        reorgPubMounted = false;
+        require(QFileInfo::exists(reorgPubBackupPath) && digest(reorgPubBackupPath) == reorgPubBackupDigest,
+            "Deferred reorganized-root recovery disturbed side/original");
+        {
+            ScanRuntime runtime(profile, generation);
+            runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+            runtime.scan(reorgRoot);
+            require(QTest::qWaitFor([&] {
+                const auto mRow = queryIntent(reorgMatchIntent);
+                const auto pRow = queryIntent(reorgPubIntent);
+                return mRow.size() == 1 && mRow[0][0] == std::string("11") && mRow[0][1] == std::string("1")
+                    && pRow.size() == 1 && pRow[0][0] == std::string("12") && pRow[0][1] == std::string("1");
+            }, 10000), "Unmounting reorganized-root file bind mounts did not settle Matching (11, 1) and Published (12, 1)");
+            waitRatingIdle(runtime);
+            require(QDir(reorgAlbum).entryList({u".muzaiten-rating-edit_*"_s}, QDir::Dirs | QDir::Hidden).isEmpty(),
+                "Recovered reorganized-root Published journal did not retire side/original");
+            require(digest(reorgMatch) == reorgMatchDigest && digest(reorgPub) == reorgPubDigest,
+                "Recovered reorganized-root files altered digests");
+            TagLib::FileRef refM(QFile::encodeName(reorgMatch).constData(), false);
+            TagLib::FileRef refP(QFile::encodeName(reorgPub).constData(), false);
+            require(!refM.isNull() && refM.file()->properties().value("RATING") == TagLib::StringList("85")
+                && !refP.isNull() && refP.file()->properties().value("RATING") == TagLib::StringList("87"),
+                "Recovered reorganized-root files did not preserve RATING 85 and 87");
+            runtime.stop();
+        }
+    }
+
+    // Exercise Control 9: unmounting a file bind mount over ANOTHER playable FLAC
+    // at a direct-child locator must defer (0, 0) for journals without mount
+    // observations (both stripped pre-MNT1 legacy manifests AND zero-mount-ID
+    // preparation), settle Matching (11, 1) cleanly on rebind, and preserve
+    // ordinary deletion on unobserved paths and replacement on MNT1 count=0 paths.
+    {
+        const QString backingDir = rootArea + u"/playable-over-playable-backing"_s;
+        require(QDir().mkpath(backingDir), "Could not create playable-over-playable backing dir");
+        const QString flacA1 = makeNestedRated(backingDir, u"a-legacy.flac"_s, "Bind Source Legacy", "1");
+        const QString flacA2 = makeNestedRated(backingDir, u"a-nostatx.flac"_s, "Bind Source NoStatx", "2");
+        const QString targetLegacy = makeNestedRated(library, u"unobs-legacy-playable.flac"_s, "Underlying B1", "3");
+        const QString targetNoStatx = makeNestedRated(library, u"unobs-nostatx-playable.flac"_s, "Underlying B2", "4");
+        const QString unobsDelTarget = makeNestedRated(library, u"unobs-direct-del.flac"_s, "Unobs Direct Del", "5");
+        const QString obsReplTarget = makeNestedRated(library, u"obs-direct-repl.flac"_s, "Obs Direct Repl", "6");
+        const QString obsReplSource = makeNestedRated(backingDir, u"obs-repl-new.flac"_s, "Obs Repl New", "7");
+
+        struct stat b1Stat {}, b2Stat {};
+        require(lstat(QFile::encodeName(targetLegacy).constData(), &b1Stat) == 0
+            && lstat(QFile::encodeName(targetNoStatx).constData(), &b2Stat) == 0,
+            "Could not stat underlying playable FLAC mount targets");
+        bool legMounted = false, nsMounted = false;
+        const auto unmountPlayable = qScopeGuard([&] {
+            if (legMounted) umount2(QFile::encodeName(targetLegacy).constData(), 0);
+            if (nsMounted) umount2(QFile::encodeName(targetNoStatx).constData(), 0);
+        });
+        require(mount(QFile::encodeName(flacA1).constData(), QFile::encodeName(targetLegacy).constData(),
+            nullptr, MS_BIND, nullptr) == 0
+            && mount(QFile::encodeName(flacA2).constData(), QFile::encodeName(targetNoStatx).constData(),
+                nullptr, MS_BIND, nullptr) == 0,
+            "Could not bind-mount playable FLAC A over playable FLAC B");
+        legMounted = true;
+        nsMounted = true;
+        const auto a1Digest = digest(targetLegacy);
+        const auto a2Digest = digest(targetNoStatx);
+        {
+            ScanRuntime runtime(profile, generation);
+            runtime.scan(library);
+            runtime.stop();
+        }
+        auto zeroMountIdProbe = [](int fd) -> std::optional<d::RatingPublicationProof::DirectoryMountInfo> {
+            struct stat st {};
+            if (fstat(fd, &st) != 0) return {};
+            return d::RatingPublicationProof::DirectoryMountInfo{
+                static_cast<std::uint64_t>(st.st_dev), static_cast<std::uint64_t>(st.st_ino), 0, 0};
+        };
+        std::int64_t legIntent = 0, nsIntent = 0, unobsDelIntent = 0, obsReplIntent = 0;
+        std::string legAttempt, nsAttempt, unobsDelAttempt, obsReplAttempt;
+        {
+            auto writer = open(path, d::DomainOpen::ExistingPair);
+
+            // Stripped pre-MNT1 legacy manifest on bind-mounted playable FLAC.
+            {
+                const auto out = take(submit<d::CoreCommandOutcome>(*writer,
+                    ratingCommand(corePath, targetLegacy, id("edit"), 85)));
+                legIntent = out.ratingTargets.front().id;
+                legAttempt = id("edit");
+                take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{legAttempt,
+                    d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, legIntent, {}}, {}}));
+                auto stage = muzaiten::scanner::prepareCoreRatingMirror(corePath, legIntent, legAttempt, stageRoot);
+                require(stage.has_value(), "Could not prepare legacy playable-over-playable mirror");
+                auto pub = muzaiten::scanner::RatingFilePublication::prepare(*stage);
+                require(pub.has_value() && !pub->hasStage(), "Expected no-op manifest for legacy playable-over-playable");
+                auto restored = d::RatingPublicationProof::restore(pub->manifest());
+                require(restored.has_value() && restored->nestedMountsObserved,
+                    "Expected MNT1 before stripping legacy playable-over-playable manifest");
+                restored->nestedMountsObserved = false;
+                restored->nestedMounts.clear();
+                const QByteArray stripped = restored->manifest();
+                require(!stripped.contains(QByteArrayLiteral("MNT1")),
+                    "Stripped legacy manifest still contained MNT1");
+                take(await<d::CoreResult<void>>([&](auto reply) {
+                    take(writer->recordRatingJournal(&*writer, stage->claim(), stripped, std::move(reply)));
+                }));
+            }
+
+            // Zero-mount-ID preparation on bind-mounted playable FLAC.
+            {
+                const auto out = take(submit<d::CoreCommandOutcome>(*writer,
+                    ratingCommand(corePath, targetNoStatx, id("edit"), 85)));
+                nsIntent = out.ratingTargets.front().id;
+                nsAttempt = id("edit");
+                take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{nsAttempt,
+                    d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, nsIntent, {}}, {}}));
+                auto stage = muzaiten::scanner::prepareCoreRatingMirror(corePath, nsIntent, nsAttempt, stageRoot);
+                require(stage.has_value(), "Could not prepare no-statx playable-over-playable mirror");
+                auto pub = muzaiten::scanner::RatingFilePublication::prepare(*stage, zeroMountIdProbe);
+                require(pub.has_value() && !pub->hasStage(), "Expected no-op manifest for no-statx playable-over-playable");
+                const QByteArray nsBytes = pub->manifest();
+                const auto nsRestored = d::RatingPublicationProof::restore(nsBytes);
+                require(nsRestored.has_value() && !nsRestored->nestedMountsObserved && !nsBytes.contains(QByteArrayLiteral("MNT1")),
+                    "Zero-mount-ID preparation emitted MNT1 on playable-over-playable bind mount");
+                take(await<d::CoreResult<void>>([&](auto reply) {
+                    take(writer->recordRatingJournal(&*writer, stage->claim(), nsBytes, std::move(reply)));
+                }));
+            }
+
+            // Ordinary deletion control on unobserved direct child.
+            {
+                const auto out = take(submit<d::CoreCommandOutcome>(*writer,
+                    ratingCommand(corePath, unobsDelTarget, id("edit"), 85)));
+                unobsDelIntent = out.ratingTargets.front().id;
+                unobsDelAttempt = id("edit");
+                take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{unobsDelAttempt,
+                    d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, unobsDelIntent, {}}, {}}));
+                auto stage = muzaiten::scanner::prepareCoreRatingMirror(corePath, unobsDelIntent, unobsDelAttempt, stageRoot);
+                require(stage.has_value(), "Could not prepare unobserved deletion control");
+                auto pub = muzaiten::scanner::RatingFilePublication::prepare(*stage, zeroMountIdProbe);
+                require(pub.has_value() && !pub->hasStage(), "Expected no-op manifest for unobserved deletion control");
+                take(await<d::CoreResult<void>>([&](auto reply) {
+                    take(writer->recordRatingJournal(&*writer, stage->claim(), pub->manifest(), std::move(reply)));
+                }));
+            }
+
+            // Ordinary replacement control on fully observed MNT1 count=0 direct child.
+            obsReplIntent = stageNoOp(*writer, obsReplTarget, obsReplAttempt);
+
+            // Unmount both playable file bind mounts, exposing the distinct playable FLAC B underneath.
+            require(umount2(QFile::encodeName(targetLegacy).constData(), 0) == 0
+                && umount2(QFile::encodeName(targetNoStatx).constData(), 0) == 0,
+                "Could not unmount playable-over-playable file bind mounts");
+            legMounted = false;
+            nsMounted = false;
+            struct stat exp1 {}, exp2 {};
+            require(lstat(QFile::encodeName(targetLegacy).constData(), &exp1) == 0 && exp1.st_ino == b1Stat.st_ino
+                && lstat(QFile::encodeName(targetNoStatx).constData(), &exp2) == 0 && exp2.st_ino == b2Stat.st_ino,
+                "Unmounting playable file bind mounts did not expose underlying playable FLACs");
+            {
+                const int fd1 = ::open(QFile::encodeName(targetLegacy).constData(), O_RDONLY | O_CLOEXEC);
+                const int fd2 = ::open(QFile::encodeName(targetNoStatx).constData(), O_RDONLY | O_CLOEXEC);
+                const auto closeBoth = qScopeGuard([&] { if (fd1 >= 0) close(fd1); if (fd2 >= 0) close(fd2); });
+                require(fd1 >= 0 && fd2 >= 0
+                    && d::RatingPublicationProof::hasDecodableAudioFrame(fd1, "b1.flac")
+                    && d::RatingPublicationProof::hasDecodableAudioFrame(fd2, "b2.flac"),
+                    "Exposed underlying FLACs were not decodable");
+            }
+            require(QFile::remove(unobsDelTarget)
+                && std::rename(QFile::encodeName(obsReplSource).constData(),
+                    QFile::encodeName(obsReplTarget).constData()) == 0,
+                "Could not execute unobserved deletion and observed replacement controls");
+
+            const auto directLeg = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
+                take(writer->settleRatingPublication(&*writer, legIntent, legAttempt,
+                    d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), false));
+            });
+            const auto directNs = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
+                take(writer->settleRatingPublication(&*writer, nsIntent, nsAttempt,
+                    d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), false));
+            });
+            require(!directLeg && directLeg.error().code == d::CoreErrorCode::StaleRevision
+                && !directNs && directNs.error().code == d::CoreErrorCode::StaleRevision,
+                "Direct settlement committed ExternalConflict on unobserved exposed playable FLAC");
+        }
+        {
+            ScanRuntime runtime(profile, generation);
+            runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+            require(QTest::qWaitFor([&] {
+                const auto delRow = queryIntent(unobsDelIntent);
+                const auto replRow = queryIntent(obsReplIntent);
+                return delRow.size() == 1 && delRow[0][0] == std::string("15") && delRow[0][1] == std::string("1")
+                    && replRow.size() == 1 && replRow[0][0] == std::string("15") && replRow[0][1] == std::string("1");
+            }, 10000), "Unobserved deletion or fully-observed replacement control did not settle ExternalConflict (15, 1)");
+            waitRatingIdle(runtime);
+            const auto legRow = queryIntent(legIntent);
+            const auto nsRow = queryIntent(nsIntent);
+            require(legRow.size() == 1 && legRow[0][0] == std::string("0") && legRow[0][1] == std::string("0")
+                && nsRow.size() == 1 && nsRow[0][0] == std::string("0") && nsRow[0][1] == std::string("0"),
+                "Worker finalized ExternalConflict on unmounted playable-over-playable file bind mount");
+            runtime.stop();
+        }
+        require(mount(QFile::encodeName(flacA1).constData(), QFile::encodeName(targetLegacy).constData(),
+            nullptr, MS_BIND, nullptr) == 0
+            && mount(QFile::encodeName(flacA2).constData(), QFile::encodeName(targetNoStatx).constData(),
+                nullptr, MS_BIND, nullptr) == 0,
+            "Could not rebind playable FLAC A over FLAC B");
+        legMounted = true;
+        nsMounted = true;
+        {
+            ScanRuntime runtime(profile, generation);
+            runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+            runtime.scan(library);
+            require(QTest::qWaitFor([&] {
+                const auto legRow = queryIntent(legIntent);
+                const auto nsRow = queryIntent(nsIntent);
+                return legRow.size() == 1 && legRow[0][0] == std::string("11") && legRow[0][1] == std::string("1")
+                    && nsRow.size() == 1 && nsRow[0][0] == std::string("11") && nsRow[0][1] == std::string("1");
+            }, 10000), "Rebinding playable-over-playable mounts did not settle Matching (11, 1)");
+            waitRatingIdle(runtime);
+            require(digest(targetLegacy) == a1Digest && digest(targetNoStatx) == a2Digest,
+                "Rebound playable-over-playable recovery altered file digests");
+            runtime.stop();
+        }
+        require(umount2(QFile::encodeName(targetLegacy).constData(), 0) == 0
+            && umount2(QFile::encodeName(targetNoStatx).constData(), 0) == 0,
+            "Could not clean up playable-over-playable file bind mounts");
+        legMounted = false;
+        nsMounted = false;
+    }
+
+    // Exercise Control 10: confirmed-sibling fallback with cleared target root
+    // identity and removed ops_binding_root must fail closed when recovery lacks
+    // statx mount IDs and a same-FS covering bind mount hides the album (or leaf
+    // file), then settle cleanly once unmounted.
+    {
+        const QString sibAlbum = library + u"/sibling-fallback-album"_s;
+        const QString sibCoverDir = rootArea + u"/sibling-fallback-cover"_s;
+        const QString sibLeafCoverFile = rootArea + u"/sibling-leaf-cover.flac"_s;
+        require(QDir().mkpath(sibAlbum) && QDir().mkpath(sibCoverDir),
+            "Could not create sibling-fallback regression directories");
+        {
+            QFile readme(sibCoverDir + u"/README.txt"_s);
+            require(readme.open(QIODevice::WriteOnly) && readme.write("same-fs cover readme") > 0,
+                "Could not write sibling-fallback cover README.txt");
+            QFile leafCover(sibLeafCoverFile);
+            require(leafCover.open(QIODevice::WriteOnly | QIODevice::Truncate),
+                "Could not create sibling-fallback leaf cover file");
+        }
+        const QString sibTrack = makeNestedRated(sibAlbum, u"rated.flac"_s, "Sibling Fallback Track", "1");
+        const auto sibTrackDigest = digest(sibTrack);
+        {
+            ScanRuntime runtime(profile, generation);
+            runtime.scan(library);
+            runtime.stop();
+        }
+        std::int64_t sibIntent = 0;
+        std::string sibAttempt;
+        QByteArray sibManifest;
+        {
+            auto writer = open(path, d::DomainOpen::ExistingPair);
+            sibIntent = stageNoOp(*writer, sibTrack, sibAttempt);
+        }
+        {
+            const auto dbPath = QDir(profile.profile().data).filePath(
+                u"generations/"_s + QString::fromStdString(generation.text()) + u"/core.sqlite"_s);
+            sqlite3 *raw = nullptr;
+            require(sqlite3_open_v2(QFile::encodeName(dbPath).constData(), &raw, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK,
+                "Cannot open Core SQLite to construct partial historical sibling-fallback state");
+            const auto closeRaw = qScopeGuard([&] { sqlite3_close(raw); });
+            sqlite3_stmt *stmt = nullptr;
+            require(sqlite3_prepare_v2(raw, "SELECT manifest FROM ops_rating_publication WHERE intent=?1", -1, &stmt, nullptr) == SQLITE_OK,
+                sqlite3_errmsg(raw));
+            const auto fin = qScopeGuard([&] { sqlite3_finalize(stmt); });
+            require(sqlite3_bind_int64(stmt, 1, sibIntent) == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW,
+                "Missing stored manifest for sibling-fallback fixture");
+            sibManifest = QByteArray(static_cast<const char *>(sqlite3_column_blob(stmt, 0)),
+                sqlite3_column_bytes(stmt, 0));
+            const QByteArray expectedTail("MNT1\0\0\0\0", 8);
+            require(sibManifest.endsWith(expectedTail),
+                "Sibling-fallback fixture manifest did not serialize MNT1 count=0");
+
+            // Clear target root_device/root_inode/whole and remove ops_binding_root while keeping
+            // the successful scan and host-sibling.flac's root identity.
+            char *err = nullptr;
+            const auto execSql = [&](const std::string &sql) {
+                require(sqlite3_exec(raw, sql.c_str(), nullptr, nullptr, &err) == SQLITE_OK,
+                    err ? err : "SQL error preparing sibling-fallback state");
+            };
+            execSql("UPDATE ops_binding_content SET root_device=NULL, root_inode=NULL, whole=NULL "
+                    "WHERE file_rid=(SELECT file_rid FROM ops_rating_intent WHERE intent="
+                    + std::to_string(sibIntent) + ")");
+            execSql("DELETE FROM ops_binding_root WHERE root=(SELECT root FROM ops_file_root WHERE absolute_path='"
+                    + library.toStdString() + "')");
+        }
+
+        // First verify leaf-level missing-mount-ID check when album itself is uncovered but file is bind-mounted.
+        {
+            bool leafMounted = false;
+            const auto unmountLeaf = qScopeGuard([&] {
+                if (leafMounted) umount2(QFile::encodeName(sibTrack).constData(), 0);
+            });
+            require(mount(QFile::encodeName(sibLeafCoverFile).constData(), QFile::encodeName(sibTrack).constData(),
+                nullptr, MS_BIND, nullptr) == 0,
+                "Could not bind-mount leaf cover over sibling-fallback track");
+            leafMounted = true;
+            auto zeroProbe = [](int fd) -> std::optional<d::RatingPublicationProof::DirectoryMountInfo> {
+                struct stat st {};
+                if (fstat(fd, &st) != 0) return {};
+                return d::RatingPublicationProof::DirectoryMountInfo{
+                    static_cast<std::uint64_t>(st.st_dev), static_cast<std::uint64_t>(st.st_ino), 0, 0};
+            };
+            const std::vector<std::pair<std::string, std::string>> confirmed{
+                {std::to_string(libStat.st_dev), std::to_string(libStat.st_ino)}};
+            const auto restored = d::RatingPublicationProof::restore(sibManifest);
+            require(restored.has_value()
+                && !restored->scanRootReachable(library.toStdString(), "", "", confirmed, zeroProbe),
+                "Sibling confirmation accepted a leaf file bind mount when recovery lacked statx mount IDs");
+            require(umount2(QFile::encodeName(sibTrack).constData(), 0) == 0,
+                "Could not unmount sibling-fallback leaf cover");
+            leafMounted = false;
+        }
+
+        // Cover sibling-fallback-album with a same-filesystem README-only bind mount.
+        bool sibCoverMounted = false;
+        const auto unmountSibCover = qScopeGuard([&] {
+            if (sibCoverMounted) umount2(QFile::encodeName(sibAlbum).constData(), 0);
+        });
+        require(mount(QFile::encodeName(sibCoverDir).constData(), QFile::encodeName(sibAlbum).constData(),
+            nullptr, MS_BIND, nullptr) == 0,
+            "Could not cover sibling-fallback-album with same-filesystem README-only bind mount");
+        sibCoverMounted = true;
+
+        {
+            auto zeroProbe = [](int fd) -> std::optional<d::RatingPublicationProof::DirectoryMountInfo> {
+                struct stat st {};
+                if (fstat(fd, &st) != 0) return {};
+                return d::RatingPublicationProof::DirectoryMountInfo{
+                    static_cast<std::uint64_t>(st.st_dev), static_cast<std::uint64_t>(st.st_ino), 0, 0};
+            };
+            const std::vector<std::pair<std::string, std::string>> confirmed{
+                {std::to_string(libStat.st_dev), std::to_string(libStat.st_ino)}};
+            const auto restored = d::RatingPublicationProof::restore(sibManifest);
+            require(restored.has_value()
+                && !restored->scanRootReachable(library.toStdString(), "", "", confirmed)
+                && !restored->scanRootReachable(library.toStdString(), "", "", confirmed, zeroProbe),
+                "Sibling confirmation accepted covering album bind mount when statx mount IDs were cleared");
+        }
+
+        // Run full end-to-end Core + worker recovery with statx mount-ID bits cleared.
+        {
+            g_stripStatxMountIds.store(true, std::memory_order_relaxed);
+            const auto restoreStatx = qScopeGuard([] {
+                g_stripStatxMountIds.store(false, std::memory_order_relaxed);
+            });
+            {
+                auto writer = open(path, d::DomainOpen::ExistingPair);
+                const auto direct = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
+                    take(writer->settleRatingPublication(&*writer, sibIntent, sibAttempt,
+                        d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), false));
+                });
+                require(!direct && direct.error().code == d::CoreErrorCode::StaleRevision,
+                    "Direct settlement bypassed covering bind mount on sibling confirmation with cleared statx mount IDs");
+            }
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+                waitRatingIdle(runtime);
+                const auto row = queryIntent(sibIntent);
+                require(row.size() == 1 && row[0][0] == std::string("0") && row[0][1] == std::string("0"),
+                    "Worker finalized ExternalConflict on sibling confirmation with cleared statx mount IDs");
+                runtime.stop();
+            }
+        }
+
+        require(umount2(QFile::encodeName(sibAlbum).constData(), 0) == 0,
+            "Could not unmount sibling-fallback covering bind mount");
+        sibCoverMounted = false;
+        {
+            ScanRuntime runtime(profile, generation);
+            runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+            runtime.scan(library);
+            require(QTest::qWaitFor([&] {
+                const auto row = queryIntent(sibIntent);
+                return row.size() == 1 && row[0][0] == std::string("11") && row[0][1] == std::string("1");
+            }, 10000), "Unmounting sibling-fallback cover did not settle Matching (11, 1)");
+            waitRatingIdle(runtime);
+            require(digest(sibTrack) == sibTrackDigest,
+                "Recovered sibling-fallback track altered digest");
+            TagLib::FileRef ref(QFile::encodeName(sibTrack).constData(), false);
+            require(!ref.isNull() && ref.file()->properties().value("RATING") == TagLib::StringList("85"),
+                "Recovered sibling-fallback track did not preserve RATING 85");
             runtime.stop();
         }
     }

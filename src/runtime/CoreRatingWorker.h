@@ -38,7 +38,8 @@ private:
         bool allowOfflineRoot = false);
     void complete(std::int64_t intent, std::string attempt, State state, std::shared_ptr<Publication> proof = {},
         bool untouched = false, std::string preservedOriginal = {},
-        std::shared_ptr<const muzaiten::domain::RatingPublicationRead> published = {});
+        std::shared_ptr<const muzaiten::domain::RatingPublicationRead> published = {},
+        std::optional<muzaiten::domain::RatingConflictWitness> conflictWitness = {});
     void retire(std::int64_t intent, std::string attempt, std::shared_ptr<Publication> proof);
     void cleanup(std::int64_t intent, std::string attempt, std::shared_ptr<Publication> proof);
     void recoverConflict(std::int64_t intent, std::string attempt, std::shared_ptr<Publication> proof);

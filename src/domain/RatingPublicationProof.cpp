@@ -27,6 +27,7 @@ extern "C" {
 #include <deque>
 #include <dirent.h>
 #include <fcntl.h>
+#include <limits>
 #include <linux/openat2.h>
 #include <mutex>
 #include <sys/stat.h>
@@ -288,40 +289,46 @@ std::string relativePathUnderRoot(std::string_view rootPath, std::string_view fi
     return {};
 }
 
-bool hasAnchoredTargetOrParent(int rootFd, std::string_view rootPath, std::string_view sourcePath,
-    std::uint64_t expectedParentDevice, std::uint64_t expectedParentInode,
-    const ScanReadWitness &before, const ScanReadWitness &output)
+bool matchesExpectedFileWitness(const struct stat &st, const ScanReadWitness &before, const ScanReadWitness &output)
 {
-    const std::string relPath = relativePathUnderRoot(rootPath, sourcePath);
-    if (relPath.empty()) return false;
+    if (!S_ISREG(st.st_mode))
+        return false;
+    const auto dev = static_cast<std::uint64_t>(st.st_dev);
+    const auto ino = static_cast<std::uint64_t>(st.st_ino);
+    const bool matchesBefore = before.device != 0 && before.inode != 0
+        && dev == before.device && ino == before.inode;
+    const bool matchesOutput = output.device != 0 && output.inode != 0
+        && dev == output.device && ino == output.inode;
+    return matchesBefore || matchesOutput;
+}
+
+enum class AnchoredMatch { None, Target, Parent };
+
+AnchoredMatch findAnchoredTargetOrParent(int rootFd, std::string_view relPath, std::string_view relParent,
+    std::uint64_t expectedParentDevice, std::uint64_t expectedParentInode,
+    const ScanReadWitness &before, const ScanReadWitness &output, ScopedFd &matchedParentFd)
+{
+    if (relPath.empty()) return AnchoredMatch::None;
 
     {
-        const ScopedFd targetFd(openRelative(rootFd, relPath, O_PATH | O_CLOEXEC));
+        const ScopedFd targetFd(openRelative(rootFd, std::string(relPath), O_PATH | O_CLOEXEC));
         struct stat targetStat {};
-        if (targetFd && fstat(targetFd, &targetStat) == 0 && S_ISREG(targetStat.st_mode)) {
-            const auto dev = static_cast<std::uint64_t>(targetStat.st_dev);
-            const auto ino = static_cast<std::uint64_t>(targetStat.st_ino);
-            const bool matchesBefore = before.device != 0 && before.inode != 0
-                && dev == before.device && ino == before.inode;
-            const bool matchesOutput = output.device != 0 && output.inode != 0
-                && dev == output.device && ino == output.inode;
-            if (matchesBefore || matchesOutput)
-                return true;
-        }
+        if (targetFd && fstat(targetFd, &targetStat) == 0
+            && matchesExpectedFileWitness(targetStat, before, output))
+            return AnchoredMatch::Target;
     }
 
-    const auto slash = relPath.rfind('/');
-    if (slash != std::string::npos && slash > 0
-        && expectedParentDevice != 0 && expectedParentInode != 0) {
-        const std::string relParent = relPath.substr(0, slash);
-        const ScopedFd parentFd(openRelative(rootFd, relParent, O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (!relParent.empty() && expectedParentDevice != 0 && expectedParentInode != 0) {
+        ScopedFd parentFd(openRelative(rootFd, std::string(relParent), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
         struct stat parentStat {};
         if (parentFd && fstat(parentFd, &parentStat) == 0 && S_ISDIR(parentStat.st_mode)
             && static_cast<std::uint64_t>(parentStat.st_dev) == expectedParentDevice
-            && static_cast<std::uint64_t>(parentStat.st_ino) == expectedParentInode)
-            return true;
+            && static_cast<std::uint64_t>(parentStat.st_ino) == expectedParentInode) {
+            matchedParentFd = std::move(parentFd);
+            return AnchoredMatch::Parent;
+        }
     }
-    return false;
+    return AnchoredMatch::None;
 }
 
 std::optional<RatingPublicationProof::DirectoryMountInfo> statPathMount(int fd)
@@ -581,19 +588,6 @@ bool rootContainsAudioFile(int rootFd)
     return false;
 }
 
-bool matchesExpectedFileWitness(const struct stat &st, const ScanReadWitness &before, const ScanReadWitness &output)
-{
-    if (!S_ISREG(st.st_mode))
-        return false;
-    const auto dev = static_cast<std::uint64_t>(st.st_dev);
-    const auto ino = static_cast<std::uint64_t>(st.st_ino);
-    const bool matchesBefore = before.device != 0 && before.inode != 0
-        && dev == before.device && ino == before.inode;
-    const bool matchesOutput = output.device != 0 && output.inode != 0
-        && dev == output.device && ino == output.inode;
-    return matchesBefore || matchesOutput;
-}
-
 bool unobservedTargetSafe(int parentFd, const RatingPublicationProof::DirectoryMountInfo &parentMount,
     std::string_view fileName, const ScanReadWitness &before, const ScanReadWitness &output,
     RatingPublicationProof::DirectoryMountStatFn probe)
@@ -609,6 +603,11 @@ bool unobservedTargetSafe(int parentFd, const RatingPublicationProof::DirectoryM
         return false;
     if (matchesExpectedFileWitness(targetStat, before, output))
         return true;
+    // Without complete mount observation, any non-matching regular file at the
+    // target locator could be an exposed underlying file-mount target, even if
+    // it decodes as audio.
+    if (S_ISREG(targetStat.st_mode))
+        return false;
     const auto targetMount = probe(targetFd);
     if (!targetMount)
         return false;
@@ -617,17 +616,69 @@ bool unobservedTargetSafe(int parentFd, const RatingPublicationProof::DirectoryM
         && targetMount->mountIdMask != 0
         && parentMount.mountIdMask == targetMount->mountIdMask;
     const bool mountIdChanged = haveMountIds && targetMount->mountId != parentMount.mountId;
-    if (deviceChanged || mountIdChanged)
+    if (deviceChanged || mountIdChanged || !haveMountIds)
         return false;
-    // Without complete mount observation, a non-matching empty or unreadable
-    // regular file at the target locator could be an exposed file-mount target.
-    if (S_ISREG(targetStat.st_mode)
-        && (targetStat.st_size <= 0 || !isReadableAudioFile(parentFd, name.c_str())))
+    return true;
+}
+
+bool leafReachableFromAnchoredParent(int parentFd, std::string_view relPath, std::string_view fileName,
+    const ScanReadWitness &before, const ScanReadWitness &output,
+    bool nestedMountsObserved,
+    std::span<const RatingPublicationProof::NestedMount> nestedMounts,
+    RatingPublicationProof::DirectoryMountStatFn statNode)
+{
+    if (fileName.empty() || fileName == "." || fileName == ".." || fileName.find('/') != std::string_view::npos)
+        return false;
+    const auto probe = statNode ? statNode : &statPathMount;
+    const auto parentMount = probe(parentFd);
+    if (!parentMount)
+        return false;
+    if (!nestedMountsObserved)
+        return unobservedTargetSafe(parentFd, *parentMount, fileName, before, output, probe);
+
+    const RatingPublicationProof::NestedMount *recordedLeaf =
+        (!nestedMounts.empty() && nestedMounts.back().relativePath == relPath)
+            ? &nestedMounts.back()
+            : nullptr;
+
+    const ScopedFd targetFd(openat(parentFd, std::string(fileName).c_str(),
+        O_PATH | O_CLOEXEC | O_NOFOLLOW));
+    if (!targetFd) {
+        if (errno != ENOENT)
+            return false;
+        return recordedLeaf == nullptr;
+    }
+    struct stat targetStat {};
+    if (fstat(targetFd, &targetStat) != 0)
+        return false;
+    const auto target = probe(targetFd);
+    if (!target)
+        return false;
+
+    const bool deviceChanged = target->device != parentMount->device;
+    const bool haveMountIds = parentMount->mountIdMask != 0 && target->mountIdMask != 0
+        && parentMount->mountIdMask == target->mountIdMask;
+    const bool mountIdChanged = haveMountIds && target->mountId != parentMount->mountId;
+    const bool transitioned = deviceChanged || mountIdChanged;
+
+    if (recordedLeaf) {
+        if (!S_ISREG(targetStat.st_mode)
+            || target->device != recordedLeaf->device || target->inode != recordedLeaf->inode)
+            return false;
+        if (haveMountIds && !transitioned)
+            return false;
+        return true;
+    }
+    if (transitioned)
+        return false;
+    if (!haveMountIds && !matchesExpectedFileWitness(targetStat, before, output))
         return false;
     return true;
 }
 
 bool hasUnexpectedLiveMount(int rootFd, std::string_view relPath, std::string_view relParent,
+    std::uint64_t expectedParentDevice, std::uint64_t expectedParentInode,
+    const ScanReadWitness &before, const ScanReadWitness &output,
     std::span<const RatingPublicationProof::NestedMount> nestedMounts,
     RatingPublicationProof::DirectoryMountStatFn statNode)
 {
@@ -645,6 +696,7 @@ bool hasUnexpectedLiveMount(int rootFd, std::string_view relPath, std::string_vi
     int currentDirFd = rootFd;
     std::string relPrefix;
     bool reachedParent = relParent.empty();
+    bool unverifiedSurvivingDir = false;
 
     if (!relParent.empty()) {
         std::string_view remaining = relParent;
@@ -656,8 +708,11 @@ bool hasUnexpectedLiveMount(int rootFd, std::string_view relPath, std::string_vi
             const std::string component(part);
             ScopedFd childFd(openat(currentDirFd, component.c_str(),
                 O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
-            if (!childFd)
-                return errno != ENOENT && errno != ENOTDIR;
+            if (!childFd) {
+                if (errno != ENOENT && errno != ENOTDIR)
+                    return true;
+                break;
+            }
             const auto child = probe(childFd);
             if (!child)
                 return true;
@@ -672,19 +727,35 @@ bool hasUnexpectedLiveMount(int rootFd, std::string_view relPath, std::string_vi
             const bool mountIdChanged = haveMountIds && child->mountId != prev.mountId;
             if (isRecorded) {
                 ++nextBoundary;
-            } else if (deviceChanged || mountIdChanged) {
-                return true;
+            } else {
+                if (deviceChanged || mountIdChanged)
+                    return true;
+                if (!haveMountIds) {
+                    const bool exactParent = relPrefix == relParent
+                        && expectedParentDevice != 0 && expectedParentInode != 0
+                        && child->device == expectedParentDevice
+                        && child->inode == expectedParentInode;
+                    if (!exactParent)
+                        unverifiedSurvivingDir = true;
+                }
             }
             prev = *child;
             ownedDir = std::move(childFd);
             currentDirFd = ownedDir;
             if (nextSlash == std::string_view::npos) {
                 reachedParent = true;
+                if (expectedParentDevice != 0 && expectedParentInode != 0
+                    && child->device == expectedParentDevice
+                    && child->inode == expectedParentInode) {
+                    unverifiedSurvivingDir = false;
+                }
                 break;
             }
             remaining.remove_prefix(nextSlash + 1);
         }
     }
+    if (unverifiedSurvivingDir)
+        return true;
     if (!reachedParent)
         return false;
     if (fileName.empty() || fileName == "." || fileName == ".." || fileName.find('/') != std::string_view::npos)
@@ -693,6 +764,9 @@ bool hasUnexpectedLiveMount(int rootFd, std::string_view relPath, std::string_vi
         O_PATH | O_CLOEXEC | O_NOFOLLOW));
     if (!targetFd)
         return errno != ENOENT;
+    struct stat targetStat {};
+    if (fstat(targetFd, &targetStat) != 0)
+        return true;
     const auto target = probe(targetFd);
     if (!target)
         return true;
@@ -704,7 +778,11 @@ bool hasUnexpectedLiveMount(int rootFd, std::string_view relPath, std::string_vi
     const bool haveMountIds = prev.mountIdMask != 0 && target->mountIdMask != 0
         && prev.mountIdMask == target->mountIdMask;
     const bool mountIdChanged = haveMountIds && target->mountId != prev.mountId;
-    return deviceChanged || mountIdChanged;
+    if (deviceChanged || mountIdChanged)
+        return true;
+    if (!haveMountIds && !matchesExpectedFileWitness(targetStat, before, output))
+        return true;
+    return false;
 }
 
 bool pathVolumesReachable(int rootFd, std::uint64_t rootDevice,
@@ -905,8 +983,10 @@ bool pathVolumesReachable(int rootFd, std::uint64_t rootDevice,
 }
 
 RatingPublicationProof::AudioFrameProbeResult RatingPublicationProof::probeDecodableAudioFrame(
-    int fd, const char *filenameHint, std::uint64_t maxBytesRead)
+    int fd, const char *filenameHint, std::uint64_t maxBytesRead, int maxAudioPackets)
 {
+    if (maxAudioPackets <= 0)
+        return AudioFrameProbeResult::Inconclusive;
     if (fd < 0)
         return AudioFrameProbeResult::NoDecodableAudio;
     struct stat st {};
@@ -1135,7 +1215,7 @@ RatingPublicationProof::AudioFrameProbeResult RatingPublicationProof::probeDecod
     if (!packet || !frame)
         return AudioFrameProbeResult::Inconclusive;
 
-    const auto drainAudioFrame = [&]() -> bool {
+    const auto drainAudioFrame = [&](bool &oom) -> bool {
         for (;;) {
             const int recv = avcodec_receive_frame(codecCtx, frame);
             if (recv == 0) {
@@ -1147,20 +1227,28 @@ RatingPublicationProof::AudioFrameProbeResult RatingPublicationProof::probeDecod
                     return true;
                 continue;
             }
+            if (recv == AVERROR(ENOMEM))
+                oom = true;
             break;
         }
         return false;
     };
 
-    constexpr int maxReadPackets = 256;
-    constexpr int maxAudioPackets = 32;
+    const int maxReadPackets = maxAudioPackets > (std::numeric_limits<int>::max() / 4)
+        ? std::numeric_limits<int>::max()
+        : std::max(4096, maxAudioPackets * 4);
     int readPackets = 0;
     int audioPackets = 0;
     int lastReadRc = 0;
+    bool reachedEof = false;
+    bool drainOom = false;
     while (readPackets < maxReadPackets && audioPackets < maxAudioPackets) {
         lastReadRc = av_read_frame(fmtCtx, packet);
-        if (lastReadRc < 0)
+        if (lastReadRc < 0) {
+            if (lastReadRc == AVERROR_EOF)
+                reachedEof = true;
             break;
+        }
         ++readPackets;
         if (packet->stream_index != streamIndex) {
             av_packet_unref(packet);
@@ -1171,14 +1259,23 @@ RatingPublicationProof::AudioFrameProbeResult RatingPublicationProof::probeDecod
         av_packet_unref(packet);
         if (sendRc == AVERROR(ENOMEM))
             return AudioFrameProbeResult::Inconclusive;
-        if (sendRc == 0 && drainAudioFrame())
+        if (sendRc == 0 && drainAudioFrame(drainOom))
             return AudioFrameProbeResult::Decodable;
+        if (drainOom)
+            return AudioFrameProbeResult::Inconclusive;
     }
-    if (audioPackets > 0 && avcodec_send_packet(codecCtx, nullptr) == 0 && drainAudioFrame())
-        return AudioFrameProbeResult::Decodable;
+    if (audioPackets > 0) {
+        const int flushRc = avcodec_send_packet(codecCtx, nullptr);
+        if (flushRc == AVERROR(ENOMEM))
+            return AudioFrameProbeResult::Inconclusive;
+        if (flushRc == 0 && drainAudioFrame(drainOom))
+            return AudioFrameProbeResult::Decodable;
+        if (drainOom)
+            return AudioFrameProbeResult::Inconclusive;
+    }
     if (ioState.ioError != 0 || ioState.budgetExhausted || lastReadRc == AVERROR(ENOMEM))
         return AudioFrameProbeResult::Inconclusive;
-    if (audioPackets == 0 && readPackets >= maxReadPackets && lastReadRc == 0)
+    if (!reachedEof && lastReadRc == 0)
         return AudioFrameProbeResult::Inconclusive;
     return AudioFrameProbeResult::NoDecodableAudio;
 }
@@ -1322,6 +1419,184 @@ std::optional<std::vector<RatingPublicationProof::NestedMount>> RatingPublicatio
     return boundaries;
 }
 
+namespace {
+
+std::optional<RatingLiveEntryWitness> observeLiveEntry(int dirFd, const char *name)
+{
+    struct stat st {};
+    if (fstatat(dirFd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (errno == ENOENT || errno == ENOTDIR)
+            return RatingLiveEntryWitness{};
+        return {};
+    }
+    if (S_ISREG(st.st_mode)) {
+        return RatingLiveEntryWitness{
+            RatingLiveEntryWitness::Kind::RegularFile,
+            scanReadWitness(st),
+            static_cast<std::uint64_t>(st.st_dev),
+            static_cast<std::uint64_t>(st.st_ino),
+        };
+    }
+    return RatingLiveEntryWitness{
+        RatingLiveEntryWitness::Kind::NonRegular,
+        std::nullopt,
+        static_cast<std::uint64_t>(st.st_dev),
+        static_cast<std::uint64_t>(st.st_ino),
+    };
+}
+
+bool sameObjectWitness(const std::optional<ScanReadWitness> &actual, const ScanReadWitness &expected)
+{
+    return actual && actual->signature == expected.signature
+        && actual->device == expected.device && actual->inode == expected.inode;
+}
+
+}
+
+std::optional<RatingConflictWitness> RatingPublicationProof::observeConflictWitness(std::string_view rootPath) const
+{
+    const auto [folder, fileName] = splitLocator(sourcePath);
+    if (folder.empty() || fileName.empty())
+        return {};
+
+    RatingConflictWitness snapshot;
+    snapshot.sideObserved = !sideName.empty();
+
+    const std::string relPath = (!rootPath.empty() && rootPath.front() == '/')
+        ? relativePathUnderRoot(rootPath, sourcePath)
+        : std::string{};
+    const bool useRoot = !relPath.empty();
+    const auto slash = relPath.rfind('/');
+    const std::string relParent = (slash != std::string::npos && slash > 0)
+        ? relPath.substr(0, slash)
+        : std::string{};
+
+    ScopedFd rootFd;
+    struct stat rootStat {};
+    ScopedFd ownedParent;
+    int parentFd = -1;
+
+    if (useRoot) {
+        rootFd = ScopedFd(openAnchoredFolder(std::string(rootPath)));
+        if (!rootFd || fstat(rootFd, &rootStat) != 0 || !S_ISDIR(rootStat.st_mode))
+            return {};
+        if (relParent.empty()) {
+            parentFd = rootFd;
+        } else {
+            ownedParent = ScopedFd(openRelative(rootFd, relParent, O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+            if (!ownedParent) {
+                if (errno != ENOENT && errno != ENOTDIR)
+                    return {};
+                const ScopedFd confirmRoot(openAnchoredFolder(std::string(rootPath)));
+                struct stat confirmStat {};
+                if (!confirmRoot || fstat(confirmRoot, &confirmStat) != 0
+                    || confirmStat.st_dev != rootStat.st_dev || confirmStat.st_ino != rootStat.st_ino)
+                    return {};
+                return snapshot;
+            }
+            parentFd = ownedParent;
+        }
+    } else {
+        ownedParent = ScopedFd(openAnchoredFolder(folder));
+        if (!ownedParent) {
+            if (errno != ENOENT && errno != ENOTDIR)
+                return {};
+            return snapshot;
+        }
+        parentFd = ownedParent;
+    }
+
+    struct stat parentStat {};
+    if (fstat(parentFd, &parentStat) != 0 || !S_ISDIR(parentStat.st_mode))
+        return {};
+    snapshot.parentPresent = true;
+    snapshot.parentDevice = static_cast<std::uint64_t>(parentStat.st_dev);
+    snapshot.parentInode = static_cast<std::uint64_t>(parentStat.st_ino);
+
+    const auto target = observeLiveEntry(parentFd, fileName.c_str());
+    if (!target)
+        return {};
+    snapshot.target = *target;
+
+    if (!sideName.empty()) {
+        const auto sideEntry = observeLiveEntry(parentFd, sideName.c_str());
+        if (!sideEntry)
+            return {};
+        snapshot.sideEntry = *sideEntry;
+        if (sideEntry->kind != RatingLiveEntryWitness::Kind::Absent) {
+            const ScopedFd sideFd(openat(parentFd, sideName.c_str(),
+                O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+            if (!sideFd) {
+                if (errno != ENOTDIR && errno != ELOOP)
+                    return {};
+            } else {
+                struct stat sideStat {};
+                if (fstat(sideFd, &sideStat) != 0 || !S_ISDIR(sideStat.st_mode)
+                    || static_cast<std::uint64_t>(sideStat.st_dev) != sideEntry->device
+                    || static_cast<std::uint64_t>(sideStat.st_ino) != sideEntry->inode)
+                    return {};
+                snapshot.sidePresent = true;
+                snapshot.sideDevice = static_cast<std::uint64_t>(sideStat.st_dev);
+                snapshot.sideInode = static_cast<std::uint64_t>(sideStat.st_ino);
+                snapshot.sideMode = static_cast<std::uint32_t>(sideStat.st_mode & 0777u);
+                snapshot.sideUid = static_cast<std::uint32_t>(sideStat.st_uid);
+                const auto original = observeLiveEntry(sideFd, "original");
+                const auto staged = observeLiveEntry(sideFd, "output");
+                if (!original || !staged)
+                    return {};
+                snapshot.original = *original;
+                snapshot.stagedOutput = *staged;
+            }
+        }
+    }
+
+    if (useRoot) {
+        const ScopedFd confirmRoot(openAnchoredFolder(std::string(rootPath)));
+        struct stat confirmStat {};
+        if (!confirmRoot || fstat(confirmRoot, &confirmStat) != 0
+            || confirmStat.st_dev != rootStat.st_dev || confirmStat.st_ino != rootStat.st_ino)
+            return {};
+        if (!relParent.empty()) {
+            const ScopedFd confirmParent(openRelative(confirmRoot, relParent, O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+            struct stat confirmParentStat {};
+            if (!confirmParent || fstat(confirmParent, &confirmParentStat) != 0
+                || confirmParentStat.st_dev != parentStat.st_dev || confirmParentStat.st_ino != parentStat.st_ino)
+                return {};
+        }
+    } else {
+        const ScopedFd confirmParent(openAnchoredFolder(folder));
+        struct stat confirmStat {};
+        if (!confirmParent || fstat(confirmParent, &confirmStat) != 0
+            || confirmStat.st_dev != parentStat.st_dev || confirmStat.st_ino != parentStat.st_ino)
+            return {};
+    }
+    return snapshot;
+}
+
+bool RatingPublicationProof::matchesIntactLayout(const RatingConflictWitness &live) const
+{
+    if (!live.parentPresent || live.parentDevice != parentDevice || live.parentInode != parentInode)
+        return false;
+    if (sideName.empty()) {
+        return live.target.kind == RatingLiveEntryWitness::Kind::RegularFile
+            && live.target.file == before;
+    }
+    if (!live.sidePresent || live.sideDevice != parentDevice || live.sideInode != sideInode
+        || live.sideUid != static_cast<std::uint32_t>(geteuid()) || live.sideMode != 0700u)
+        return false;
+    const bool intactPublished = live.target.kind == RatingLiveEntryWitness::Kind::RegularFile
+        && sameObjectWitness(live.target.file, output)
+        && live.stagedOutput.kind == RatingLiveEntryWitness::Kind::Absent
+        && live.original.kind == RatingLiveEntryWitness::Kind::RegularFile
+        && sameObjectWitness(live.original.file, before);
+    const bool intactUnchanged = live.target.kind == RatingLiveEntryWitness::Kind::RegularFile
+        && sameObjectWitness(live.target.file, before)
+        && live.original.kind == RatingLiveEntryWitness::Kind::Absent
+        && live.stagedOutput.kind == RatingLiveEntryWitness::Kind::RegularFile
+        && live.stagedOutput.file == output;
+    return intactPublished || intactUnchanged;
+}
+
 bool RatingPublicationProof::scanRootReachable(std::string_view rootPath,
     std::string_view expectedRootDevice, std::string_view expectedRootInode,
     std::span<const std::pair<std::string, std::string>> confirmedRoots,
@@ -1364,22 +1639,31 @@ bool RatingPublicationProof::scanRootReachable(std::string_view rootPath,
 
     for (const auto &[dev, ino] : confirmedRoots) {
         if (!dev.empty() && !ino.empty() && dev == currentDevice && ino == currentInode) {
-            if (!hasExpectedRoot && !relPath.empty()) {
-                if (hasNestedBoundary)
+            if (!relPath.empty()) {
+                if (!hasExpectedRoot && hasNestedBoundary)
                     return pathVolumesReachable(rootFd, rootStat.st_dev, relPath, relParent,
                         parentDevice, parentInode, before, output, nestedMountsObserved, nestedMounts, statNode);
-                if (hasUnexpectedLiveMount(rootFd, relPath, relParent, nestedMounts, statNode))
+                if (hasUnexpectedLiveMount(rootFd, relPath, relParent, parentDevice, parentInode,
+                        before, output, nestedMounts, statNode))
                     return false;
             }
             return true;
         }
     }
-    if (hasAnchoredTargetOrParent(rootFd, rootPath, sourcePath, parentDevice, parentInode, before, output)) {
+    ScopedFd anchoredParentFd;
+    const auto anchored = findAnchoredTargetOrParent(rootFd, relPath, relParent,
+        parentDevice, parentInode, before, output, anchoredParentFd);
+    if (anchored == AnchoredMatch::Target) {
         if (relPath.empty() || !nestedMountsObserved || nestedMounts.empty()
             || nestedMounts.back().relativePath != relPath)
             return true;
         return pathVolumesReachable(rootFd, rootStat.st_dev, relPath, relParent,
             parentDevice, parentInode, before, output, nestedMountsObserved, nestedMounts, statNode);
+    }
+    if (anchored == AnchoredMatch::Parent) {
+        const std::string_view fileName = relPath.substr(relParent.size() + 1);
+        return leafReachableFromAnchoredParent(anchoredParentFd, relPath, fileName,
+            before, output, nestedMountsObserved, nestedMounts, statNode);
     }
     if (!hasExpectedRoot && hasNestedBoundary)
         return pathVolumesReachable(rootFd, rootStat.st_dev, relPath, relParent,

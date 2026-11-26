@@ -16,6 +16,7 @@ public:
     static std::expected<RatingFilePublication, QString> restore(const QByteArray &manifest);
 
     using RatingPublicationProof::manifest;
+    using RatingPublicationProof::observeConflictWitness;
     using RatingPublicationProof::originalBackupPath;
     using RatingPublicationProof::preservedOriginalPath;
     using RatingPublicationProof::scanRootReachable;
