@@ -1650,6 +1650,7 @@ void PlayerCore::resetQueue(const QVector<Track> &tracks, int index, int playNex
         m_pendingStagedStartPath.clear();
     }
     ++m_queueRevision;
+    ++m_queueResetGeneration;
     emit queueReset();
 }
 
@@ -2274,12 +2275,22 @@ void PlayerCore::onPreparedTrackStarted()
     // finished() when a gaplessly-preloaded track takes over, so signal it here
     // before any state mutation swaps m_currentTrack out.
     const quint64 playbackGenBefore = m_playbackCommandGeneration;
+    const quint64 queueResetGenBefore = m_queueResetGeneration;
     const QString expectedOccurrenceId = m_preparedOccurrenceId;
     const quint64 providerRevBefore = m_providerRevision;
     if (!m_currentTrack.path.isEmpty()) {
         emit trackFinished(m_currentTrack);
     }
     if (m_playbackCommandGeneration != playbackGenBefore) {
+        return;
+    }
+    if (m_queueResetGeneration != queueResetGenBefore) {
+        releasePreparedLease();
+        releaseActiveLease();
+        m_sessionTracker->end(PlaybackSessionEvent::EndReason::Natural);
+        disarmStopAfter(/*restoreGaplessPreparation=*/false);
+        m_pendingStagedStartPath.clear();
+        m_backend->stop();
         return;
     }
     const int committedTarget = m_preparedNext.index;
@@ -2358,13 +2369,14 @@ void PlayerCore::finishCurrentTrack(std::optional<PreResolvedAutoNext> preResolv
     }
     // The backend reported the current track played out to its natural end.
     const quint64 playbackGenBefore = m_playbackCommandGeneration;
+    const quint64 queueResetGenBefore = m_queueResetGeneration;
     if (emitFinishedSignal && !m_currentTrack.path.isEmpty()) {
         emit trackFinished(m_currentTrack);
     }
     if (m_playbackCommandGeneration != playbackGenBefore) {
         return;
     }
-    if (m_queue.isEmpty() || m_queueIndex < 0) {
+    if (m_queueResetGeneration != queueResetGenBefore || m_queue.isEmpty() || m_queueIndex < 0) {
         disarmStopAfter(/*restoreGaplessPreparation=*/false);
         m_pendingStagedStartPath.clear();
         m_backend->stop();

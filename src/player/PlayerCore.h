@@ -418,6 +418,8 @@ private:
     quint64 m_prepareNextGeneration = 0;
     // Counts structural queue changes (queueChanged / queueReset).
     quint64 m_queueRevision = 1;
+    // Counts full queue replacements (resetQueue).
+    quint64 m_queueResetGeneration = 0;
     // Counts provider installations or replacements (setRandomTrackProvider / setRadioProvider).
     quint64 m_providerRevision = 1;
     QRandomGenerator m_random{QRandomGenerator::global()->generate()};

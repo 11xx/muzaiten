@@ -2677,6 +2677,46 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
         QCOMPARE(m_backend->playedUrls.last(), QUrl::fromLocalFile("/x"));
     }
 
+    // Synchronous trackFinished handler calling resetQueue([/x, /y], 0) without
+    // issuing a playback command must preserve cursor index 0 and stop the
+    // outgoing completion without advancing to /y, on both gapless and finished paths.
+    for (const bool gaplessPath : {true, false}) {
+        m_backend->playedUrls.clear();
+        m_backend->preparedUrls.clear();
+        m_backend->stopCalls = 0;
+        m_core->setRadioActive(false);
+        m_core->setRepeatMode(RepeatMode::Off);
+        m_core->setShuffleMode(ShuffleMode::Off);
+        m_core->resetQueue(makeTracks({"/a", "/b"}));
+        m_core->playAt(0);
+        QCOMPARE(m_backend->playedUrls, QVector<QUrl>{QUrl::fromLocalFile("/a")});
+        QCOMPARE(m_backend->preparedUrls.last(), QUrl::fromLocalFile("/b"));
+
+        int finishedSignals = 0;
+        const auto conn = connect(m_core.get(), &PlayerCore::trackFinished, this,
+            [this, &finishedSignals](const Track &) {
+                ++finishedSignals;
+                m_core->resetQueue(makeTracks({"/x", "/y"}), 0);
+            });
+        if (gaplessPath) {
+            m_backend->onGaplessTrackAdvanced();
+            QCOMPARE(m_backend->currentSource(), QUrl::fromLocalFile("/b"));
+            emit m_backend->preparedTrackStarted();
+        } else {
+            emit m_backend->finished();
+        }
+        disconnect(conn);
+
+        QCOMPARE(finishedSignals, 1);
+        QCOMPARE(m_core->queue().size(), 2);
+        QCOMPARE(m_core->queue().at(0).path, QStringLiteral("/x"));
+        QCOMPARE(m_core->queue().at(1).path, QStringLiteral("/y"));
+        QCOMPARE(m_core->queueIndex(), 0);
+        QCOMPARE(m_backend->playedUrls, QVector<QUrl>{QUrl::fromLocalFile("/a")});
+        QCOMPARE(m_backend->stopCalls, 1);
+        QVERIFY(!m_backend->hasSource());
+    }
+
     // Synchronous trackFinished handler appending the pre-resolved library pick
     // must invalidate the fallback proposal so the next play selects a fresh track
     // instead of duplicating /lib in the queue.
