@@ -78,11 +78,22 @@ void RatingSyncService::recordFlushFailure(const QString &subject, bool isPrefer
         error.isEmpty() ? QStringLiteral("Pending rating or preference edit could not be saved") : error});
 }
 
+void RatingSyncService::eraseUnackedFailure(quint64 editToken)
+{
+    if (editToken == 0) return;
+    const auto it = m_unackedEditFailures.find(editToken);
+    if (it == m_unackedEditFailures.end()) return;
+    m_unackedFailureOrder.erase(it->second.orderIt);
+    m_unackedEditFailures.erase(it);
+}
+
 void RatingSyncService::recordTrackedEditOutcome(quint64 editToken, const QString &subject, bool isPreference,
     const QString &error, bool allowDuringShutdown)
 {
+    if (editToken != 0) m_activeTrackedTokens.erase(editToken);
     if (error.isEmpty()) {
         if (editToken != 0) {
+            eraseUnackedFailure(editToken);
             m_shutdownWatchedTokens.erase(editToken);
             m_supersededTokens.erase(editToken);
         }
@@ -91,34 +102,48 @@ void RatingSyncService::recordTrackedEditOutcome(quint64 editToken, const QStrin
     if (allowDuringShutdown) return;
     if (editToken != 0 && m_supersededTokens.erase(editToken) > 0) {
         m_shutdownWatchedTokens.erase(editToken);
-        m_unackedEditFailures.erase(editToken);
+        eraseUnackedFailure(editToken);
         return;
     }
     const bool watched = editToken != 0 && m_shutdownWatchedTokens.erase(editToken) > 0;
     if (watched || m_stopping) {
-        if (editToken != 0) m_unackedEditFailures.erase(editToken);
+        eraseUnackedFailure(editToken);
         recordFlushFailure(subject, isPreference, error);
         return;
     }
     if (editToken != 0) {
-        m_unackedEditFailures[editToken] = {
-            subject,
-            isPreference,
-            error.isEmpty() ? QStringLiteral("Pending rating or preference edit could not be saved") : error,
-        };
+        eraseUnackedFailure(editToken);
         m_unackedFailureOrder.push_back(editToken);
+        const auto orderIt = std::prev(m_unackedFailureOrder.end());
+        m_unackedEditFailures.emplace(editToken, UnackedEditFailure{
+            {
+                subject,
+                isPreference,
+                error.isEmpty() ? QStringLiteral("Pending rating or preference edit could not be saved") : error,
+            },
+            orderIt,
+        });
         constexpr std::size_t kMaxUnackedFailures = 4096;
         while (m_unackedEditFailures.size() > kMaxUnackedFailures && !m_unackedFailureOrder.empty()) {
-            const quint64 oldest = m_unackedFailureOrder.front();
-            m_unackedFailureOrder.pop_front();
-            m_unackedEditFailures.erase(oldest);
+            eraseUnackedFailure(m_unackedFailureOrder.front());
         }
     }
 }
 
 void RatingSyncService::acknowledgeEditFailure(quint64 editToken)
 {
-    if (editToken != 0) m_unackedEditFailures.erase(editToken);
+    eraseUnackedFailure(editToken);
+}
+
+RatingSyncService::TrackedTokenCounts RatingSyncService::trackedTokenCounts() const
+{
+    return {
+        m_activeTrackedTokens.size(),
+        m_unackedEditFailures.size(),
+        m_unackedFailureOrder.size(),
+        m_shutdownWatchedTokens.size(),
+        m_supersededTokens.size(),
+    };
 }
 void RatingSyncService::setLocalSource(bool local) { m_local = local; }
 void RatingSyncService::bindCoreOwner(muzaiten::domain::DomainCoordinator &owner)
@@ -332,6 +357,7 @@ void RatingSyncService::submitPreparedRating(std::shared_ptr<LocalRatingAttempt>
         Q_ASSERT(m_activeCoreCommits > 0);
         --m_activeCoreCommits;
         if (syncBusy && sent.error().code == CoreErrorCode::Busy) {
+            if (attempt->editToken != 0) m_activeTrackedTokens.erase(attempt->editToken);
             *syncBusy = true;
             return;
         }
@@ -345,6 +371,7 @@ void RatingSyncService::applyIsolatedRatingInternal(const Track &track, int rati
 {
     using namespace muzaiten::domain;
     if (busyOut) *busyOut = false;
+    if (!allowDuringShutdown && editToken != 0) m_activeTrackedTokens.insert(editToken);
     const QString fallbackSubject = !expectedSubject.isEmpty() ? expectedSubject : track.path;
     const auto reject = [this, reply, editToken, fallbackSubject, allowDuringShutdown](QString error) {
         recordTrackedEditOutcome(editToken, fallbackSubject, false, error, allowDuringShutdown);
@@ -421,6 +448,7 @@ void RatingSyncService::editPersonalAnnotationInternal(QString subject, const QS
 {
     using namespace muzaiten::domain;
     if (busyOut) *busyOut = false;
+    if (!allowDuringShutdown && editToken != 0) m_activeTrackedTokens.insert(editToken);
     const bool isRating = preference.isEmpty();
     const bool isPreference = !isRating;
     const auto reject = [this, reply, editToken, subject, isPreference, allowDuringShutdown](const QString &why) {
@@ -470,6 +498,7 @@ void RatingSyncService::editPersonalAnnotationInternal(QString subject, const QS
         Q_ASSERT(m_activeCoreCommits > 0);
         --m_activeCoreCommits;
         if (busyOut && result.error().code == CoreErrorCode::Busy) {
+            if (editToken != 0) m_activeTrackedTokens.erase(editToken);
             *busyOut = true;
             return;
         }
@@ -483,17 +512,20 @@ void RatingSyncService::flushEdits(std::vector<PendingFlushEdit> edits,
 {
     for (const quint64 token : supersededTokens) {
         if (token == 0) continue;
-        m_unackedEditFailures.erase(token);
+        eraseUnackedFailure(token);
         m_shutdownWatchedTokens.erase(token);
-        m_supersededTokens.insert(token);
+        if (m_activeTrackedTokens.contains(token)) {
+            m_supersededTokens.insert(token);
+        }
     }
     for (const quint64 token : inFlightTokens) {
         if (token == 0) continue;
         const auto failedIt = m_unackedEditFailures.find(token);
         if (failedIt != m_unackedEditFailures.end()) {
-            m_failedFlushEdits.push_back(std::move(failedIt->second));
+            m_failedFlushEdits.push_back(std::move(failedIt->second.edit));
+            m_unackedFailureOrder.erase(failedIt->second.orderIt);
             m_unackedEditFailures.erase(failedIt);
-        } else {
+        } else if (m_activeTrackedTokens.contains(token)) {
             m_shutdownWatchedTokens.insert(token);
         }
     }

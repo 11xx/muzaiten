@@ -493,9 +493,17 @@ std::atomic_bool pauseQueueAnnotationRead = false;
 QSemaphore queueAnnotationEntered, queueAnnotationRelease;
 std::atomic_bool pauseRatingWrite = false;
 QSemaphore ratingWriteEntered, ratingWriteRelease;
-std::atomic_bool pausePlaylistEditorRead = false;
+std::mutex playlistEditorPauseMutex;
+bool pausePlaylistEditorRead = false;
 QByteArray pausedPlaylistPublicId;
 QSemaphore playlistEditorReadEntered, playlistEditorReadRelease;
+
+void setPlaylistEditorPause(bool enabled, QByteArray publicId = {})
+{
+    std::scoped_lock lock(playlistEditorPauseMutex);
+    pausePlaylistEditorRead = enabled;
+    pausedPlaylistPublicId = enabled ? std::move(publicId) : QByteArray{};
+}
 
 struct PerfTrace {
     std::atomic<bool> measure = false;
@@ -583,12 +591,26 @@ int traceDirectory(unsigned event, void *context, void *statement, void *)
     if (event == SQLITE_TRACE_STMT && query.startsWith("SELECT o.occurrence_rid,o.place,o.body,")
         && QByteArrayView(sqlite3_db_filename(db, "main")).endsWith("/core.sqlite")) {
         ++playlistEditorRowQueries;
-        if (pausePlaylistEditorRead) {
+        bool shouldPause = false;
+        QByteArray targetPublicId;
+        {
+            std::scoped_lock lock(playlistEditorPauseMutex);
+            if (pausePlaylistEditorRead) {
+                shouldPause = true;
+                targetPublicId = pausedPlaylistPublicId;
+            }
+        }
+        if (shouldPause) {
             char *expanded = sqlite3_expanded_sql(sql);
-            const bool match = pausedPlaylistPublicId.isEmpty()
-                || (expanded && QByteArrayView(expanded).contains(pausedPlaylistPublicId));
+            const bool match = targetPublicId.isEmpty()
+                || (expanded && QByteArrayView(expanded).contains(targetPublicId));
             sqlite3_free(expanded);
-            if (match && pausePlaylistEditorRead) {
+            bool stillPaused = false;
+            if (match) {
+                std::scoped_lock lock(playlistEditorPauseMutex);
+                stillPaused = pausePlaylistEditorRead && pausedPlaylistPublicId == targetPublicId;
+            }
+            if (stillPaused) {
                 playlistEditorReadEntered.release();
                 (void)playlistEditorReadRelease.tryAcquire(1, 10000);
             }
@@ -3176,8 +3198,7 @@ void LocalFileExplorerTest::corePlaylistLazyLoading()
     // An older deferred uncached Play (single or multi-select) must never replace
     // a newer cached Play queue, while append/play-next remain independent.
     const QScopeGuard releasePlaylistPause([] {
-        pausePlaylistEditorRead = false;
-        pausedPlaylistPublicId.clear();
+        setPlaylistEditorPause(false);
         playlistEditorReadRelease.release(16);
     });
     const auto resetPlaylistPauseSemaphores = [] {
@@ -3197,8 +3218,7 @@ void LocalFileExplorerTest::corePlaylistLazyLoading()
     // 1. Single uncached Play on Alpha paused in flight, then warm cached Play on Beta.
     corePlaySpy.clear();
     resetPlaylistPauseSemaphores();
-    pausedPlaylistPublicId = alphaId.toUtf8();
-    pausePlaylistEditorRead = true;
+    setPlaylistEditorPause(true, alphaId.toUtf8());
     playlistList->setCurrentRow(curAlphaRow);
     playlistView->playCurrentPlaylist();
     QVERIFY(playlistEditorReadEntered.tryAcquire(2, 5000));
@@ -3212,7 +3232,7 @@ void LocalFileExplorerTest::corePlaylistLazyLoading()
     QCOMPARE(desktop.client()->snapshot().queue.tracks.front().title, u"Beta Two"_s);
 
     // Release paused Alpha reads; late callback must be dropped.
-    pausePlaylistEditorRead = false;
+    setPlaylistEditorPause(false);
     playlistEditorReadRelease.release(8);
     QTest::qWait(100);
     QVERIFY(desktop.drain());
@@ -3229,8 +3249,7 @@ void LocalFileExplorerTest::corePlaylistLazyLoading()
     playlistList->clearSelection();
     playlistList->item(curAlphaRow)->setSelected(true);
     playlistList->item(curBetaRow)->setSelected(true);
-    pausedPlaylistPublicId = alphaId.toUtf8();
-    pausePlaylistEditorRead = true;
+    setPlaylistEditorPause(true, alphaId.toUtf8());
     QVERIFY(triggerMultiMenuAction(u"Play"_s));
     QVERIFY(playlistEditorReadEntered.tryAcquire(1, 5000));
 
@@ -3241,7 +3260,7 @@ void LocalFileExplorerTest::corePlaylistLazyLoading()
     QTRY_COMPARE(desktop.client()->snapshot().queue.sourcePlaylistCoreId, betaId);
     QCOMPARE(desktop.client()->snapshot().queue.tracks.size(), 2);
 
-    pausePlaylistEditorRead = false;
+    setPlaylistEditorPause(false);
     playlistEditorReadRelease.release(8);
     QTest::qWait(100);
     QVERIFY(desktop.drain());
@@ -3258,8 +3277,7 @@ void LocalFileExplorerTest::corePlaylistLazyLoading()
     playlistList->clearSelection();
     playlistList->item(curAlphaRow)->setSelected(true);
     playlistList->item(curBetaRow)->setSelected(true);
-    pausedPlaylistPublicId = alphaId.toUtf8();
-    pausePlaylistEditorRead = true;
+    setPlaylistEditorPause(true, alphaId.toUtf8());
     QVERIFY(triggerMultiMenuAction(u"Add to queue"_s));
     QVERIFY(playlistEditorReadEntered.tryAcquire(1, 5000));
 
@@ -3268,7 +3286,7 @@ void LocalFileExplorerTest::corePlaylistLazyLoading()
     playlistView->playCurrentPlaylist();
     QTRY_COMPARE(corePlaySpy.count(), 1);
 
-    pausePlaylistEditorRead = false;
+    setPlaylistEditorPause(false);
     playlistEditorReadRelease.release(8);
     QTRY_COMPARE(coreQueueSpy.count(), 1);
     QCOMPARE(qvariant_cast<QVector<Track>>(coreQueueSpy.first().at(0)).size(), 4);
@@ -8621,11 +8639,12 @@ void LocalFileExplorerTest::bulkRatingAndFlagPacingAndShutdownFlush()
                                     ratingOkState](AppCore &core) mutable {
                 core.ratingSyncService()->applyIsolatedRating(track, 70,
                     [ratingOkToken = std::move(ratingOkToken), ratingOkState](RatingEditAck ack) {
-                        ratingOkState->complete(ack.error.isEmpty(), std::move(ack.error));
+                        const bool ok = ack.error.isEmpty();
+                        ratingOkState->complete(ok, std::move(ack.error));
                     }, u"leak-check"_s);
             });
             QTRY_VERIFY_WITH_TIMEOUT(ratingOkState->isDone(), 10000);
-            QVERIFY2(ratingOkState->errorText().isEmpty(), qPrintable(ratingOkState->errorText()));
+            QVERIFY2(ratingOkState->isOk() && ratingOkState->errorText().isEmpty(), qPrintable(ratingOkState->errorText()));
             QTRY_VERIFY_WITH_TIMEOUT(weakRatingOk.expired(), 5000);
 
             auto ratingFailToken = std::make_shared<int>(2);
@@ -8635,11 +8654,12 @@ void LocalFileExplorerTest::bulkRatingAndFlagPacingAndShutdownFlush()
                                     ratingFailState](AppCore &core) mutable {
                 core.ratingSyncService()->applyIsolatedRating(track, 50,
                     [ratingFailToken = std::move(ratingFailToken), ratingFailState](RatingEditAck ack) {
-                        ratingFailState->complete(ack.error.isEmpty(), std::move(ack.error));
+                        const bool ok = ack.error.isEmpty();
+                        ratingFailState->complete(ok, std::move(ack.error));
                     }, u"leak-check"_s, {}, std::vector<std::string>{"annotation_stale_head"});
             });
             QTRY_VERIFY_WITH_TIMEOUT(ratingFailState->isDone(), 10000);
-            QVERIFY(!ratingFailState->errorText().isEmpty());
+            QVERIFY(!ratingFailState->isOk() && !ratingFailState->errorText().isEmpty());
             QTRY_VERIFY_WITH_TIMEOUT(weakRatingFail.expired(), 5000);
 
             // Clear track 0 rating back to Cleared so step 5's baseline matches.
@@ -8647,11 +8667,12 @@ void LocalFileExplorerTest::bulkRatingAndFlagPacingAndShutdownFlush()
             desktop.client()->post([track = tracks.at(0), ratingClearState](AppCore &core) {
                 core.ratingSyncService()->applyIsolatedRating(track, Rating::unset,
                     [ratingClearState](RatingEditAck ack) {
-                        ratingClearState->complete(ack.error.isEmpty(), std::move(ack.error));
+                        const bool ok = ack.error.isEmpty();
+                        ratingClearState->complete(ok, std::move(ack.error));
                     }, u"leak-check"_s);
             });
             QTRY_VERIFY_WITH_TIMEOUT(ratingClearState->isDone(), 10000);
-            QVERIFY2(ratingClearState->isOk(), qPrintable(ratingClearState->errorText()));
+            QVERIFY2(ratingClearState->isOk() && ratingClearState->errorText().isEmpty(), qPrintable(ratingClearState->errorText()));
 
             auto flagOkToken = std::make_shared<int>(3);
             const std::weak_ptr<int> weakFlagOk = flagOkToken;
@@ -8973,6 +8994,147 @@ void LocalFileExplorerTest::bulkRatingAndFlagPacingAndShutdownFlush()
             QCOMPARE(stopWatch->failedCount, std::size_t{1});
         }
         QCOMPARE(held(subject.toStdString()).active.score, std::optional<unsigned>(concurrentScore));
+    }
+
+    // 8. Token bookkeeping must stay bounded and return to zero across repeated
+    //    ordinary acknowledgements and close/reopen handoffs for already-finished
+    //    successful and superseded edits.
+    {
+        DesktopShell shell(RuntimeHost::Mode::Threaded, factory);
+        shell.m_showWhenReady = false;
+        bool shellReady = false;
+        bool shellStopped = false;
+        bool shellClean = false;
+        QString startupError;
+        QObject::connect(&shell, &DesktopShell::ready, &shell, [&] { shellReady = true; });
+        QObject::connect(&shell, &DesktopShell::startupFailed, &shell,
+            [&](const StartupStorage::Report &report) { startupError = report.summary(); });
+        QObject::connect(&shell, &DesktopShell::stopped, &shell, [&](bool clean) {
+            shellStopped = true;
+            shellClean = clean;
+        });
+        const auto drainShell = [&]() {
+            auto done = std::make_shared<bool>(false);
+            shell.client()->barrier(shell.client(), [done] { *done = true; });
+            return QTest::qWaitFor([done] { return *done; }, 10000);
+        };
+        const auto readCounts = [&]() {
+            struct CountsResult {
+                QMutex mutex;
+                bool done = false;
+                RatingSyncService::TrackedTokenCounts counts;
+                std::size_t failedCount = 0;
+            };
+            auto res = std::make_shared<CountsResult>();
+            shell.client()->post([res](AppCore &core) {
+                auto *svc = core.ratingSyncService();
+                QMutexLocker lock(&res->mutex);
+                res->counts = svc->trackedTokenCounts();
+                res->failedCount = svc->failedFlushEdits().size();
+                res->done = true;
+            });
+            QTest::qWaitFor([res] {
+                QMutexLocker lock(&res->mutex);
+                return res->done;
+            }, 10000);
+            QMutexLocker lock(&res->mutex);
+            return std::pair{res->counts, res->failedCount};
+        };
+
+        shell.start(StoreGeneration::select(), generation);
+        QVERIFY2(QTest::qWaitFor([&] { return shellReady || !startupError.isEmpty(); }, 10000) && shellReady,
+            qPrintable(startupError));
+        QVERIFY(drainShell());
+
+        const QString recSubject = QString::fromStdString(recordings.at(0));
+
+        // 8a. Repeated rejected tracked edits followed by GUI acknowledgements must
+        //     retire both the map and order-list entries every time.
+        struct BatchDone {
+            QMutex mutex;
+            int remaining = 0;
+            int failures = 0;
+        };
+        auto batch = std::make_shared<BatchDone>();
+        batch->remaining = 12;
+        shell.client()->post([recSubject, batch](AppCore &core) {
+            auto *svc = core.ratingSyncService();
+            for (quint64 tok = 1001; tok <= 1012; ++tok) {
+                svc->editPersonalAnnotation(recSubject, {}, 40,
+                    std::vector<std::string>{"annotation_stale_head"},
+                    [svc, tok, batch](QString, std::vector<std::string>, QString err) {
+                        svc->acknowledgeEditFailure(tok);
+                        QMutexLocker lock(&batch->mutex);
+                        if (!err.isEmpty()) ++batch->failures;
+                        --batch->remaining;
+                    }, tok);
+            }
+        });
+        QTRY_VERIFY_WITH_TIMEOUT([&] {
+            QMutexLocker lock(&batch->mutex);
+            return batch->remaining == 0;
+        }(), 10000);
+        {
+            QMutexLocker lock(&batch->mutex);
+            QCOMPARE(batch->failures, 12);
+        }
+        auto [countsA, failedA] = readCounts();
+        QCOMPARE(countsA.active, std::size_t{0});
+        QCOMPARE(countsA.unackedFailures, std::size_t{0});
+        QCOMPARE(countsA.unackedOrder, std::size_t{0});
+        QCOMPARE(countsA.watched, std::size_t{0});
+        QCOMPARE(countsA.superseded, std::size_t{0});
+        QCOMPARE(failedA, std::size_t{0});
+
+        // 8b. Window close/reopen handoffs for already-succeeded, superseded-succeeded,
+        //     and superseded-rejected edits must leave zero retained tokens and a clean service.
+        for (int cycle = 0; cycle < 3; ++cycle) {
+            shell.showWindow();
+            QVERIFY(drainShell());
+            const quint64 okTok = 2000 + static_cast<quint64>(cycle * 3 + 1);
+            const quint64 supOkTok = 2000 + static_cast<quint64>(cycle * 3 + 2);
+            const quint64 supFailTok = 2000 + static_cast<quint64>(cycle * 3 + 3);
+            auto handoff = std::make_shared<BatchDone>();
+            handoff->remaining = 3;
+            shell.client()->post([recSubject, okTok, supOkTok, supFailTok, handoff](AppCore &core) {
+                auto *svc = core.ratingSyncService();
+                const auto finishOne = [svc, okTok, supOkTok, supFailTok, handoff]() {
+                    bool last = false;
+                    {
+                        QMutexLocker lock(&handoff->mutex);
+                        last = (--handoff->remaining == 0);
+                    }
+                    if (last) {
+                        svc->flushEdits({}, {okTok}, {supOkTok, supFailTok});
+                    }
+                };
+                svc->editPersonalAnnotation(recSubject, {}, 50, std::nullopt,
+                    [finishOne](QString, std::vector<std::string>, QString) { finishOne(); }, okTok);
+                svc->editPersonalAnnotation(recSubject, {}, 60, std::nullopt,
+                    [finishOne](QString, std::vector<std::string>, QString) { finishOne(); }, supOkTok);
+                svc->editPersonalAnnotation(recSubject, {}, 70,
+                    std::vector<std::string>{"annotation_stale_head"},
+                    [finishOne](QString, std::vector<std::string>, QString) { finishOne(); }, supFailTok);
+            });
+            QTRY_VERIFY_WITH_TIMEOUT([&] {
+                QMutexLocker lock(&handoff->mutex);
+                return handoff->remaining == 0;
+            }(), 10000);
+            QVERIFY(drainShell());
+            shell.releaseWindow();
+            QVERIFY(drainShell());
+        }
+        auto [countsB, failedB] = readCounts();
+        QCOMPARE(countsB.active, std::size_t{0});
+        QCOMPARE(countsB.unackedFailures, std::size_t{0});
+        QCOMPARE(countsB.unackedOrder, std::size_t{0});
+        QCOMPARE(countsB.watched, std::size_t{0});
+        QCOMPARE(countsB.superseded, std::size_t{0});
+        QCOMPARE(failedB, std::size_t{0});
+
+        shell.quit();
+        QTRY_VERIFY_WITH_TIMEOUT(shellStopped, 15000);
+        QVERIFY(shellClean);
     }
 }
 
