@@ -1591,20 +1591,40 @@ void retainPlaybackWitnesses(const Capture &source, const LegacyPreparation &req
     const auto staged = state / playbackWitnessStageName;
     StorePaths::checkDatabase(QFile::decodeName(staged.c_str()), state, true);
 
-    const auto removeStageFile = [&](const char *name) {
+    const std::string stageBase(playbackWitnessStageName);
+    const std::array<std::string, 4> stageFiles{
+        stageBase,
+        stageBase + "-journal",
+        stageBase + "-wal",
+        stageBase + "-shm",
+    };
+    std::vector<std::pair<std::string, struct stat>> presentStageFiles;
+    presentStageFiles.reserve(stageFiles.size());
+    for (const auto &name : stageFiles) {
         struct stat info{};
-        if (::fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW) != 0) {
-            if (errno == ENOENT) return;
+        if (::fstatat(parent, name.c_str(), &info, AT_SYMLINK_NOFOLLOW) != 0) {
+            if (errno == ENOENT) continue;
             fail(CoreErrorCode::UnsafePath, "Cannot inspect staged legacy playback witnesses");
         }
-        if (!S_ISREG(info.st_mode) || info.st_uid != ::geteuid() || info.st_nlink != 1 || (info.st_mode & 077))
-            fail(CoreErrorCode::UnsafePath, "Staged legacy playback witnesses must be private");
-        if (::unlinkat(parent, name, 0) != 0 && errno != ENOENT)
+        if (!S_ISREG(info.st_mode) || info.st_uid != ::geteuid() || info.st_nlink != 1
+            || (info.st_mode & 07777) != 0600)
+            fail(CoreErrorCode::UnsafePath, "Staged legacy playback witnesses must be private owner read-write (0600)");
+        presentStageFiles.emplace_back(name, info);
+    }
+    for (const auto &[name, expected] : presentStageFiles) {
+        struct stat current{};
+        if (::fstatat(parent, name.c_str(), &current, AT_SYMLINK_NOFOLLOW) != 0) {
+            if (errno == ENOENT) continue;
+            fail(CoreErrorCode::UnsafePath, "Cannot inspect staged legacy playback witnesses");
+        }
+        if (current.st_dev != expected.st_dev || current.st_ino != expected.st_ino
+            || !S_ISREG(current.st_mode) || current.st_uid != ::geteuid()
+            || current.st_nlink != 1 || (current.st_mode & 07777) != 0600)
+            fail(CoreErrorCode::UnsafePath, "Staged legacy playback witnesses changed during cleanup");
+        if (::unlinkat(parent, name.c_str(), 0) != 0 && errno != ENOENT)
             fail(CoreErrorCode::Storage, "Cannot remove interrupted legacy playback witnesses");
-    };
-    const std::string stageJournal = std::string(playbackWitnessStageName) + "-journal";
-    removeStageFile(playbackWitnessStageName);
-    removeStageFile(stageJournal.c_str());
+    }
+    const std::string stageJournal = stageBase + "-journal";
 
     const auto original = StorePaths::absolute(source.path(Store::Library));
     const Database library(original, false);

@@ -597,6 +597,8 @@ int freshRestorePhase(int argc, char **argv)
     const std::string_view phaseName(argv[3]);
     FreshRestorePhase targetPhase{};
     if (phaseName == "before-publish") targetPhase = FreshRestorePhase::BeforePublish;
+    else if (phaseName == "after-reclaim-owner-marked") targetPhase = FreshRestorePhase::AfterReclaimOwnerMarked;
+    else if (phaseName == "after-reclaim-first-unlink") targetPhase = FreshRestorePhase::AfterReclaimFirstUnlink;
     else throw std::runtime_error("Unknown fresh restore phase");
 
     const auto digest = QByteArray::fromHex(argv[9]);

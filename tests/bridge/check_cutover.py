@@ -1916,6 +1916,276 @@ os._exit(0)
         self.assertTrue(self.cutover("resume")["replayed"])
         self.assertTrue(json.loads(self.run_cli(prep.APP, "--check-storage", env=self.selected()).stdout)["ok"])
 
+    def test_delivery_ledger_partial_schema_defaults_and_lock(self):
+        receipt = self.prepare("delivery-hardening")
+        generation = receipt["generation"]
+        self.assertEqual(self.cutover("confirm")["selected"], generation)
+
+        generations = self.data / "generations"
+        pointer = generations / "selected.cbor"
+        rollback_file = generations / ".legacy-rollback.cbor"
+        state = generations / generation / "bridge-runtime/state"
+        witness = state / ".legacy-playback.sqlite"
+        ledger = state / "scrobble-delivery.sqlite"
+        lock_file = state / ".legacy-delivery.lock"
+        valid_witness = witness.read_bytes()
+        valid_ledger = ledger.read_bytes()
+        with prep.connect(ledger) as db:
+            (orig_source,) = db.execute(
+                "SELECT value FROM scrobble_meta WHERE generation_id='legacy-installation' AND key='source'"
+            ).fetchone()
+
+        def write_sql_ledger(statements):
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                path = state / f"scrobble-delivery.sqlite{suffix}"
+                if path.exists():
+                    path.unlink()
+            with closing(sqlite3.connect(ledger)) as db, db:
+                db.execute("PRAGMA journal_mode=DELETE")
+                for stmt in statements:
+                    db.execute(stmt)
+            ledger.chmod(0o600)
+            return ledger.read_bytes()
+
+        delivery_ddl = (
+            "CREATE TABLE scrobble_delivery("
+            "generation_id TEXT NOT NULL, listen_id TEXT NOT NULL, destination_id TEXT NOT NULL, "
+            "listened_at INTEGER NOT NULL, track BLOB NOT NULL, "
+            "ready INTEGER NOT NULL CHECK(ready IN(0,1)), sent INTEGER NOT NULL DEFAULT 0 CHECK(sent IN(0,1)), "
+            "PRIMARY KEY(generation_id,listen_id,destination_id)) WITHOUT ROWID"
+        )
+        pending_ddl = (
+            "CREATE INDEX scrobble_pending "
+            "ON scrobble_delivery(generation_id,destination_id,ready,sent,listened_at,listen_id)"
+        )
+        meta_ddl = (
+            "CREATE TABLE scrobble_meta("
+            "generation_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, "
+            "PRIMARY KEY(generation_id,key)) WITHOUT ROWID"
+        )
+
+        # 1. Genuine empty partial DDL prefixes (scrobble_delivery alone, and
+        # scrobble_delivery + scrobble_pending without scrobble_meta) recover cleanly
+        # on ordinary interrupted initial confirm, while non-empty partial prefixes
+        # and partial prefixes under rolled-back resume or active replay are refused.
+        for label, stmts in (
+            ("table-only", (delivery_ddl,)),
+            ("table-and-index", (delivery_ddl, pending_ddl)),
+        ):
+            with self.subTest(partial_prefix=label):
+                pointer.unlink()
+                write_sql_ledger(stmts)
+                recovered = self.cutover("confirm")
+                self.assertEqual(recovered["selected"], generation)
+                self.assertFalse(recovered["replayed"])
+                self.assertTrue(pointer.is_file())
+                with prep.connect(ledger) as db:
+                    objects = set(db.execute(
+                        "SELECT type, name FROM sqlite_master WHERE name IN "
+                        "('scrobble_delivery','scrobble_pending','scrobble_meta')"
+                    ).fetchall())
+                    self.assertEqual(objects, {
+                        ("table", "scrobble_delivery"),
+                        ("index", "scrobble_pending"),
+                        ("table", "scrobble_meta"),
+                    })
+                    self.assertEqual(
+                        db.execute("SELECT value FROM scrobble_meta WHERE generation_id='legacy-installation' AND key='source'").fetchone(),
+                        (orig_source,),
+                    )
+                self.assertTrue(json.loads(self.run_cli(prep.APP, "--check-storage", env=self.selected()).stdout)["ok"])
+
+        # A partial DDL prefix carrying a row in scrobble_delivery while scrobble_meta is absent
+        # must be refused on interrupted confirm without publishing selected.cbor.
+        pointer.unlink()
+        non_empty_partial = write_sql_ledger((
+            delivery_ddl,
+            pending_ddl,
+            "INSERT INTO scrobble_delivery VALUES('legacy-installation','legacy:1','lastfm',1,X'7b7d',1,0)",
+        ))
+        non_empty_refusal = self.cutover("confirm", 2)
+        self.assertIn("schema is invalid", non_empty_refusal["issues"][0]["error"])
+        self.assertFalse(pointer.exists())
+        self.assertEqual(ledger.read_bytes(), non_empty_partial)
+
+        # Recover cleanly so we can roll back and test resume / active replay invariants.
+        ledger.write_bytes(valid_ledger)
+        ledger.chmod(0o600)
+        self.assertEqual(self.cutover("confirm")["selected"], generation)
+        self.assertEqual(self.cutover("rollback")["selected"], "legacy")
+        valid_rollback = rollback_file.read_bytes()
+
+        # Partial prefix without scrobble_meta MUST be refused by rolled-back resume.
+        partial_for_resume = write_sql_ledger((delivery_ddl, pending_ddl))
+        partial_resume_refusal = self.cutover("resume", 2)
+        self.assertIn("schema is invalid", partial_resume_refusal["issues"][0]["error"])
+        self.assertFalse(pointer.exists())
+        self.assertEqual(rollback_file.read_bytes(), valid_rollback)
+        self.assertEqual(ledger.read_bytes(), partial_for_resume)
+
+        # 2. Altering scrobble_delivery.sent from DEFAULT 0 to DEFAULT 1 (or omitting DEFAULT 0)
+        # must refuse rolled-back resume and active replays cleanly without publishing or mutating files.
+        for default_label, sent_col in (
+            ("default-1", "sent INTEGER NOT NULL DEFAULT 1 CHECK(sent IN(0,1))"),
+            ("no-default", "sent INTEGER NOT NULL CHECK(sent IN(0,1))"),
+        ):
+            bad_default_ddl = delivery_ddl.replace("sent INTEGER NOT NULL DEFAULT 0 CHECK(sent IN(0,1))", sent_col)
+            bad_default_bytes = write_sql_ledger((
+                bad_default_ddl,
+                pending_ddl,
+                meta_ddl,
+                f"INSERT INTO scrobble_meta VALUES('legacy-installation','source','{orig_source}')",
+            ))
+            with self.subTest(bad_sent_default_resume=default_label):
+                refusal = self.cutover("resume", 2)
+                self.assertIn("schema is invalid", refusal["issues"][0]["error"])
+                self.assertFalse(pointer.exists())
+                self.assertEqual(rollback_file.read_bytes(), valid_rollback)
+                self.assertEqual(witness.read_bytes(), valid_witness)
+                self.assertEqual(ledger.read_bytes(), bad_default_bytes)
+
+        # 3. A stale/empty private .legacy-delivery.lock in bridge-runtime/state must refuse
+        # rolled-back resume BEFORE publishing selected.cbor, preserving the lock, rollback, and witness.
+        ledger.write_bytes(valid_ledger)
+        ledger.chmod(0o600)
+        lock_file.write_bytes(b"")
+        lock_file.chmod(0o600)
+        try:
+            lock_refusal = self.cutover("resume", 2)
+            self.assertIn("Another runtime owns", lock_refusal["issues"][0]["error"])
+            self.assertFalse(pointer.exists())
+            self.assertTrue(lock_file.is_file())
+            self.assertEqual(lock_file.read_bytes(), b"")
+            self.assertEqual(rollback_file.read_bytes(), valid_rollback)
+            self.assertEqual(witness.read_bytes(), valid_witness)
+        finally:
+            lock_file.unlink()
+
+        # Once the stale lock is removed, resume succeeds cleanly and leaves no stale lock behind.
+        resumed = self.cutover("resume")
+        self.assertEqual(resumed["selected"], generation)
+        self.assertFalse(resumed["replayed"])
+        self.assertTrue(pointer.is_file())
+        self.assertFalse(rollback_file.exists())
+        self.assertFalse(lock_file.exists())
+        active_pointer = pointer.read_bytes()
+
+        # While active, both DEFAULT 1 and a stale 0-byte .legacy-delivery.lock must refuse
+        # active confirm replay and active resume replay without mutating selection or files.
+        bad_default1_ddl = delivery_ddl.replace(
+            "sent INTEGER NOT NULL DEFAULT 0 CHECK(sent IN(0,1))",
+            "sent INTEGER NOT NULL DEFAULT 1 CHECK(sent IN(0,1))",
+        )
+        bad_default1_bytes = write_sql_ledger((
+            bad_default1_ddl,
+            pending_ddl,
+            meta_ddl,
+            f"INSERT INTO scrobble_meta VALUES('legacy-installation','source','{orig_source}')",
+        ))
+        self.assertIn("schema is invalid", self.cutover("confirm", 2)["issues"][0]["error"])
+        self.assertIn("schema is invalid", self.cutover("resume", 2)["issues"][0]["error"])
+        self.assertEqual(pointer.read_bytes(), active_pointer)
+        self.assertEqual(ledger.read_bytes(), bad_default1_bytes)
+
+        ledger.write_bytes(valid_ledger)
+        ledger.chmod(0o600)
+        lock_file.write_bytes(b"")
+        lock_file.chmod(0o600)
+        try:
+            self.assertIn("Another runtime owns", self.cutover("confirm", 2)["issues"][0]["error"])
+            self.assertIn("Another runtime owns", self.cutover("resume", 2)["issues"][0]["error"])
+            self.assertTrue(lock_file.is_file())
+            self.assertEqual(lock_file.read_bytes(), b"")
+            self.assertEqual(pointer.read_bytes(), active_pointer)
+            self.assertEqual(witness.read_bytes(), valid_witness)
+        finally:
+            lock_file.unlink()
+
+        self.assertTrue(self.cutover("confirm")["replayed"])
+        self.assertTrue(self.cutover("resume")["replayed"])
+        self.assertFalse(lock_file.exists())
+        self.assertTrue(json.loads(self.run_cli(prep.APP, "--check-storage", env=self.selected()).stdout)["ok"])
+
+    def test_playback_witness_stage_preflight_preserves_files_on_refusal(self):
+        receipt = self.prepare("witness-stage-preflight")
+        generation = receipt["generation"]
+        self.assertEqual(self.cutover("confirm")["selected"], generation)
+
+        pointer = self.data / "generations/selected.cbor"
+        state = self.data / "generations" / generation / "bridge-runtime/state"
+        witness = state / ".legacy-playback.sqlite"
+        pointer.unlink()
+        witness.unlink()
+
+        stage_main = state / ".legacy-playback.sqlite.stage"
+        stage_journal = state / ".legacy-playback.sqlite.stage-journal"
+        stage_wal = state / ".legacy-playback.sqlite.stage-wal"
+        stage_shm = state / ".legacy-playback.sqlite.stage-shm"
+
+        # Exact repro: mode-0400 .stage alongside mode-0644 .stage-journal must refuse
+        # WITHOUT deleting either file.
+        stage_main.write_bytes(b"keep-readonly-stage")
+        stage_main.chmod(0o400)
+        stage_journal.write_bytes(b"keep-group-readable-journal")
+        stage_journal.chmod(0o644)
+        refusal = self.cutover("confirm", 2)
+        self.assertIn("0600", refusal["issues"][0]["error"])
+        self.assertFalse(pointer.exists())
+        self.assertFalse(witness.exists())
+        self.assertEqual(stage_main.read_bytes(), b"keep-readonly-stage")
+        self.assertEqual(stage_main.stat().st_mode & 0o777, 0o400)
+        self.assertEqual(stage_journal.read_bytes(), b"keep-group-readable-journal")
+        self.assertEqual(stage_journal.stat().st_mode & 0o777, 0o644)
+
+        # Valid 0600 .stage alongside any non-0600 companion (-journal, -wal, -shm) must
+        # refuse before unlinking .stage or any companion.
+        stage_main.chmod(0o600)
+        for companion, bad_mode in (
+            (stage_journal, 0o644),
+            (stage_wal, 0o700),
+            (stage_shm, 0o400),
+        ):
+            for other in (stage_journal, stage_wal, stage_shm):
+                if other.exists():
+                    other.unlink()
+            companion.write_bytes(b"keep-companion")
+            companion.chmod(bad_mode)
+            with self.subTest(companion=companion.name, mode=oct(bad_mode)):
+                comp_refusal = self.cutover("confirm", 2)
+                self.assertIn("0600", comp_refusal["issues"][0]["error"])
+                self.assertFalse(pointer.exists())
+                self.assertEqual(stage_main.read_bytes(), b"keep-readonly-stage")
+                self.assertEqual(companion.read_bytes(), b"keep-companion")
+                self.assertEqual(companion.stat().st_mode & 0o777, bad_mode)
+
+        # Mode-0400 .stage alone must also refuse and preserve .stage.
+        for other in (stage_journal, stage_wal, stage_shm):
+            if other.exists():
+                other.unlink()
+        stage_main.chmod(0o400)
+        solo_refusal = self.cutover("confirm", 2)
+        self.assertIn("0600", solo_refusal["issues"][0]["error"])
+        self.assertFalse(pointer.exists())
+        self.assertEqual(stage_main.read_bytes(), b"keep-readonly-stage")
+        self.assertEqual(stage_main.stat().st_mode & 0o777, 0o400)
+
+        # Positive control: strict 0600 stage + companions recover cleanly and publish witness.
+        stage_main.chmod(0o600)
+        stage_journal.write_bytes(b"clean-journal")
+        stage_journal.chmod(0o600)
+        stage_wal.write_bytes(b"clean-wal")
+        stage_wal.chmod(0o600)
+        stage_shm.write_bytes(b"clean-shm")
+        stage_shm.chmod(0o600)
+        recovered = self.cutover("confirm")
+        self.assertEqual(recovered["selected"], generation)
+        self.assertFalse(recovered["replayed"])
+        self.assertTrue(pointer.is_file())
+        self.assertTrue(witness.is_file())
+        self.assertEqual(witness.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(list(state.glob(".legacy-playback.sqlite.stage*")))
+        self.assertTrue(json.loads(self.run_cli(prep.APP, "--check-storage", env=self.selected()).stdout)["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -69,10 +69,19 @@ public:
     // activation or fresh-restore receipt.
     static CoreResult<void> validateNonLegacySelection(
         const AppPaths::Profile &profile, const SelectedGenerationRecord &selected);
+    // Refuses opening a profile whose root or category directory points into an
+    // unpublished fresh-profile restore stage pinned by .muzaiten-restore.owner.
+    static CoreResult<void> checkNotUnpublishedFreshRestoreStage(
+        const AppPaths::Profile &profile);
     // Refuses opening a generation that is currently pinned as an unpublished
     // restore staging target in .muzaiten-restore.owner.
     static CoreResult<void> checkNotUnpublishedRestoreStage(
         const AppPaths::Profile &profile, const GenerationId &generation);
+    // Verifies that staged stores without a durable cut record are affirmatively
+    // disposable by inspecting recovered private copies without mutating the stage.
+    static CoreResult<void> verifyNoCutFreshStageStores(
+        const std::filesystem::path &coreFile, const std::filesystem::path &historyFile,
+        std::string_view expectedGeneration, bool requireHistory);
     bool storesExist() const;
     const CorePath &corePath() const { return core; }
 

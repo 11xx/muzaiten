@@ -260,6 +260,93 @@ class StoreGenerationTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue((self.selected / "cache/search-index.cache").is_file())
 
+    def test_unpublished_fresh_restore_stage_refuses_legacy_and_unset_selection(self):
+        def encode_cbor_head(major, value):
+            prefix = major << 5
+            if value < 24:
+                return bytes([prefix | value])
+            if value < 256:
+                return bytes([prefix | 24, value])
+            if value < 65536:
+                return bytes([prefix | 25]) + value.to_bytes(2, "big")
+            if value < (1 << 32):
+                return bytes([prefix | 26]) + value.to_bytes(4, "big")
+            return bytes([prefix | 27]) + value.to_bytes(8, "big")
+
+        def encode_cbor_value(value):
+            if isinstance(value, bool):
+                return b"\xf5" if value else b"\xf4"
+            if isinstance(value, int):
+                return encode_cbor_head(0, value)
+            if isinstance(value, str):
+                raw = value.encode("utf-8")
+                return encode_cbor_head(3, len(raw)) + raw
+            if isinstance(value, dict):
+                entries = [(encode_cbor_value(k), encode_cbor_value(v)) for k, v in value.items()]
+                entries.sort(key=lambda item: item[0])
+                return encode_cbor_head(5, len(entries)) + b"".join(k + v for k, v in entries)
+            raise TypeError(type(value))
+
+        # Construct a canonical UUIDv7 localgen ID and matching fresh-profile stage owner.
+        alphabet = "0123456789abcdefghjkmnpqrstvwxyz"
+        raw = bytearray(16)
+        raw[0:6] = (1_700_000_000_001).to_bytes(6, "big")
+        raw[6] = 0x70
+        raw[7] = 0x01
+        raw[8] = 0x80
+        raw[15] = 0x01
+        pending, bits, chars = 0, 2, []
+        for byte in raw:
+            pending = (pending << 8) | byte
+            bits += 8
+            while bits >= 5:
+                bits -= 5
+                chars.append(alphabet[(pending >> bits) & 31])
+        gen_id = f"localgen_{''.join(chars)}"
+
+        stage_parent = self.root / "fresh-stage-parent"
+        stage_parent.mkdir(mode=0o700)
+        stage_dir = stage_parent / f".muzaiten-restore-{gen_id}"
+        stage_dir.mkdir(mode=0o700)
+        (stage_dir / "data/generations" / gen_id).mkdir(parents=True, mode=0o700)
+        stage_stat = os.lstat(stage_dir)
+        owner = stage_parent / ".muzaiten-restore.owner"
+        owner.write_bytes(encode_cbor_value({
+            "version": 1,
+            "kind": "fresh-profile",
+            "stage": stage_dir.name,
+            "dev": stage_stat.st_dev,
+            "ino": stage_stat.st_ino,
+            "target": "published-profile",
+            "generation": gen_id,
+            "operation": "op-stage-fence",
+        }))
+        owner.chmod(0o600)
+
+        before = tree(stage_parent)
+        for label, sel_env in (
+            ("unset", {"MUZAITEN_STATE_ROOT": str(stage_dir)}),
+            ("legacy", {"MUZAITEN_STATE_ROOT": str(stage_dir), "MUZAITEN_STORE_GENERATION": "legacy"}),
+            ("selected", {"MUZAITEN_STATE_ROOT": str(stage_dir), "MUZAITEN_STORE_GENERATION": "selected"}),
+            ("explicit", {"MUZAITEN_STATE_ROOT": str(stage_dir), "MUZAITEN_STORE_GENERATION": gen_id}),
+        ):
+            with self.subTest(selector=label):
+                check = self.invoke(APP, "--check-storage", **sel_env)
+                self.assertEqual(check.returncode, 2, check)
+                self.assertIn("unpublished fresh restore stage", check.stdout + check.stderr)
+                demo = self.invoke(APP, "--demo-screens", self.root / "blocked-images", **sel_env)
+                self.assertEqual(demo.returncode, 2, demo)
+                self.assertIn("unpublished fresh restore stage", demo.stdout + demo.stderr)
+                ctl_res = self.invoke(CTL, "search", "--cache-info", **sel_env)
+                self.assertNotEqual(ctl_res.returncode, 0, ctl_res)
+                self.assertIn("unpublished fresh restore stage", ctl_res.stdout + ctl_res.stderr)
+                feat_res = self.invoke(FEATURES, "status", "--semantic-only", **sel_env)
+                self.assertNotEqual(feat_res.returncode, 0, feat_res)
+                self.assertIn("unpublished fresh restore stage", feat_res.stdout + feat_res.stderr)
+        self.assertEqual(tree(stage_parent), before)
+        for forbidden in ("data/library.sqlite", "data/history.sqlite", "data/playlists.sqlite", "state/state.sqlite"):
+            self.assertFalse((stage_dir / forbidden).exists())
+
 
 if __name__ == "__main__":
     unittest.main()

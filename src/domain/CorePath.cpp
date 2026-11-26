@@ -437,21 +437,23 @@ bool openReadOnlySqlite(const fs::path &file, std::uint32_t expectedAppId, Sqlit
     }
     if (!mainInfo)
         return false;
-    if (journalInfo.has_value())
+    if (journalInfo.has_value() || walInfo.has_value())
         return openRecoveredScratchSqlite(file, *mainInfo, journalInfo, walInfo, expectedAppId, out);
 
     if (checkSqliteApplicationId(file, expectedAppId)) {
         const auto encoded = QUrl::toPercentEncoding(displayPath(file), "/");
-        const std::string uri = "file:" + encoded.toStdString() + "?readonly_shm=1";
+        const std::string uri = "file:" + encoded.toStdString() + "?mode=ro&immutable=1";
         int flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_URI;
 #ifdef SQLITE_OPEN_NOFOLLOW
         flags |= SQLITE_OPEN_NOFOLLOW;
 #endif
         if (sqlite3_open_v2(uri.c_str(), &out.db, flags, nullptr) == SQLITE_OK && out.db
             && sqlite3_busy_timeout(out.db, 1500) == SQLITE_OK
-            && sqlite3_exec(out.db, "PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;", nullptr, nullptr, nullptr) == SQLITE_OK) {
+            && sqlite3_db_config(out.db, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, nullptr) == SQLITE_OK
+            && sqlite3_db_config(out.db, SQLITE_DBCONFIG_DQS_DML, 0, nullptr) == SQLITE_OK
+            && sqlite3_exec(out.db, "PRAGMA query_only=ON;", nullptr, nullptr, nullptr) == SQLITE_OK) {
             SqliteStatement appCheck;
-            if (sqlite3_prepare_v2(out.db, "PRAGMA application_id", -1, &appCheck.stmt, nullptr) == SQLITE_OK
+            if (sqlite3_prepare_v3(out.db, "PRAGMA application_id", -1, SQLITE_PREPARE_NO_VTAB, &appCheck.stmt, nullptr) == SQLITE_OK
                 && sqlite3_step(appCheck.stmt) == SQLITE_ROW) {
                 const auto appRow = sqlite3_column_int64(appCheck.stmt, 0);
                 if (appRow >= 0 && static_cast<std::uint64_t>(appRow) == expectedAppId)
@@ -460,8 +462,6 @@ bool openReadOnlySqlite(const fs::path &file, std::uint32_t expectedAppId, Sqlit
         }
         out.reset();
     }
-    if (walInfo && walInfo->st_size > 0)
-        return openRecoveredScratchSqlite(file, *mainInfo, std::nullopt, walInfo, expectedAppId, out);
     return false;
 }
 
@@ -1212,16 +1212,8 @@ bool validFreshOwnerLeaf(std::string_view name)
     return !name.empty() && name != "." && name != ".." && !name.contains('/');
 }
 
-CoreResult<void> checkNotUnpublishedFreshRestoreStage(const AppPaths::Profile &profile)
+CoreResult<void> checkDirectoryNotUnpublishedFreshStage(const fs::path &root)
 {
-    if (profile.root.isEmpty())
-        return {};
-    fs::path root;
-    try {
-        root = checkedProfileData(profile).first;
-    } catch (const StorePaths::Refusal &error) {
-        return std::unexpected(CoreError{CoreErrorCode::UnsafePath, error.what()});
-    }
     const auto parent = root.parent_path();
     const auto leaf = root.filename().string();
     if (parent.empty() || parent == root || leaf.empty())
@@ -1344,6 +1336,17 @@ CoreResult<void> checkNotUnpublishedFreshRestoreStage(const AppPaths::Profile &p
             }
         }
 
+        bool reclaiming = false;
+        if (const auto *reclaimingVal = findMember("reclaiming")) {
+            const auto *flag = std::get_if<bool>(&reclaimingVal->data);
+            if (!flag || !*flag || *dev == 0 || *ino == 0) {
+                if (stageNamed)
+                    return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired, "Invalid fresh restore staging ownership file"});
+                return {};
+            }
+            reclaiming = true;
+        }
+
         Value::Map expected;
         expected.emplace_back(Value{std::string("version")}, Value{std::uint64_t(1)});
         expected.emplace_back(Value{std::string("kind")}, Value{std::string("fresh-profile")});
@@ -1361,6 +1364,8 @@ CoreResult<void> checkNotUnpublishedFreshRestoreStage(const AppPaths::Profile &p
             expected.emplace_back(Value{std::string("history_stamp_serial")}, Value{*historyStampSerial});
             expected.emplace_back(Value{std::string("history_stamp_token")}, Value{*historyStampToken});
         }
+        if (reclaiming)
+            expected.emplace_back(Value{std::string("reclaiming")}, Value{true});
         if (!std::ranges::equal(encodeRecord(Value{std::move(expected)}), raw)) {
             if (stageNamed)
                 return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired, "Invalid fresh restore staging ownership file"});
@@ -1371,7 +1376,7 @@ CoreResult<void> checkNotUnpublishedFreshRestoreStage(const AppPaths::Profile &p
             return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
                 "Profile is an unpublished fresh restore stage"});
         if (rootExists && *dev != 0 && static_cast<std::uint64_t>(rootInfo.st_dev) == *dev
-            && static_cast<std::uint64_t>(rootInfo.st_ino) == *ino && leaf != *target)
+            && static_cast<std::uint64_t>(rootInfo.st_ino) == *ino && (reclaiming || leaf != *target))
             return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
                 "Profile is an unpublished fresh restore stage"});
         return {};
@@ -1381,6 +1386,159 @@ CoreResult<void> checkNotUnpublishedFreshRestoreStage(const AppPaths::Profile &p
         return {};
     }
 }
+}
+
+CoreResult<void> HistoryPath::checkNotUnpublishedFreshRestoreStage(const AppPaths::Profile &profile)
+{
+    std::vector<fs::path> candidates;
+    const auto addCandidate = [&](const fs::path &path) {
+        if (path.empty()) return;
+        if (std::ranges::find(candidates, path) == candidates.end())
+            candidates.push_back(path);
+    };
+    if (!profile.root.isEmpty()) {
+        try {
+            const auto resolved = StorePaths::resolvedPath(profile.root);
+            addCandidate(resolved);
+            if (resolved.has_parent_path() && resolved.parent_path() != resolved)
+                addCandidate(resolved.parent_path());
+        } catch (const StorePaths::Refusal &) {
+        }
+    }
+    for (const auto &category : {profile.data, profile.state, profile.cache, profile.config}) {
+        if (category.isEmpty()) continue;
+        try {
+            const auto resolved = StorePaths::resolvedPath(category);
+            if (resolved.has_parent_path() && resolved.parent_path() != resolved)
+                addCandidate(resolved.parent_path());
+        } catch (const StorePaths::Refusal &) {
+        }
+    }
+    for (const auto &candidate : candidates) {
+        if (const auto ok = checkDirectoryNotUnpublishedFreshStage(candidate); !ok)
+            return ok;
+    }
+    return {};
+}
+
+CoreResult<void> HistoryPath::verifyNoCutFreshStageStores(
+    const fs::path &coreFile, const fs::path &historyFile,
+    std::string_view expectedGeneration, bool requireHistory)
+{
+    constexpr std::uint32_t coreApplicationId = 0x4d5a434f;
+    constexpr std::uint32_t historyApplicationId = 0x4d5a4849;
+
+    const auto readSingleInteger = [](sqlite3 *db, std::string_view sql) -> std::optional<std::int64_t> {
+        SqliteStatement stmt;
+        if (sqlite3_prepare_v3(db, sql.data(), static_cast<int>(sql.size()),
+                SQLITE_PREPARE_NO_VTAB, &stmt.stmt, nullptr) != SQLITE_OK)
+            return std::nullopt;
+        if (sqlite3_step(stmt.stmt) != SQLITE_ROW)
+            return std::nullopt;
+        if (sqlite3_column_type(stmt.stmt, 0) != SQLITE_INTEGER)
+            return std::nullopt;
+        const auto value = sqlite3_column_int64(stmt.stmt, 0);
+        if (sqlite3_step(stmt.stmt) != SQLITE_DONE)
+            return std::nullopt;
+        return value;
+    };
+
+    const auto openForCheck = [](const fs::path &file, std::uint32_t expectedAppId, SqliteConnection &out) -> bool {
+        std::optional<struct stat> mainInfo;
+        std::optional<struct stat> journalInfo;
+        std::optional<struct stat> walInfo;
+        try {
+            mainInfo = StorePaths::privateFile(file);
+            journalInfo = StorePaths::privateFile(file.native() + "-journal");
+            walInfo = StorePaths::privateFile(file.native() + "-wal");
+            (void)StorePaths::privateFile(file.native() + "-shm");
+        } catch (const StorePaths::Refusal &) {
+            return false;
+        }
+        if (!mainInfo)
+            return false;
+        return openRecoveredScratchSqlite(file, *mainInfo, journalInfo, walInfo, expectedAppId, out);
+    };
+
+    SqliteConnection coreDb;
+    if (!openForCheck(coreFile, coreApplicationId, coreDb)) {
+        if (!requireHistory) {
+            SqliteConnection emptyCoreDb;
+            if (openForCheck(coreFile, 0, emptyCoreDb)) {
+                const auto objectCount = readSingleInteger(emptyCoreDb.db, "SELECT count(*) FROM sqlite_master");
+                if (objectCount && *objectCount == 0)
+                    return {};
+            }
+        }
+        return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+            "Interrupted restore stage stores cannot be verified disposable"});
+    }
+    {
+        SqliteStatement meta;
+        if (sqlite3_prepare_v3(coreDb.db, "SELECT local_generation FROM core_meta WHERE singleton=1",
+                -1, SQLITE_PREPARE_NO_VTAB, &meta.stmt, nullptr) != SQLITE_OK
+            || sqlite3_step(meta.stmt) != SQLITE_ROW
+            || !columnTextEquals(meta.stmt, 0, expectedGeneration)
+            || sqlite3_step(meta.stmt) != SQLITE_DONE)
+            return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+                "Interrupted restore stage stores cannot be verified disposable"});
+    }
+    const auto coreCommands = readSingleInteger(coreDb.db, "SELECT count(*) FROM ops_command");
+    const auto coreStamps = readSingleInteger(coreDb.db, "SELECT COALESCE(max(serial),0) FROM ops_stamp");
+    const auto coreEvents = readSingleInteger(coreDb.db, "SELECT count(*) FROM ops_pair_event");
+    const auto coreCommandEvents = readSingleInteger(coreDb.db,
+        "SELECT count(*) FROM ops_pair_event WHERE command_id IS NOT NULL");
+    const auto coreSettledEvents = readSingleInteger(coreDb.db,
+        "SELECT count(*) FROM ops_pair_event WHERE command_id IS NULL AND state!=0");
+    const auto coreProgressSettled = readSingleInteger(coreDb.db,
+        "SELECT COALESCE((SELECT settled FROM ops_pair_progress WHERE singleton=1), 0)");
+    if (!coreCommands || !coreStamps || !coreEvents || !coreCommandEvents
+        || !coreSettledEvents || !coreProgressSettled
+        || *coreCommands < 0 || *coreStamps < 0 || *coreEvents < 0 || *coreCommandEvents < 0
+        || *coreSettledEvents < 0 || *coreProgressSettled < 0
+        || *coreSettledEvents != *coreProgressSettled || *coreSettledEvents > *coreEvents)
+        return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+            "Interrupted restore stage stores cannot be verified disposable"});
+    const std::int64_t maxCoreStamps = requireHistory ? (2 + *coreSettledEvents) : 1;
+    if (*coreCommands > 0 || *coreCommandEvents > 0 || *coreStamps > maxCoreStamps
+        || (!requireHistory && *coreEvents > 0))
+        return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+            "Interrupted restore stage contains post-restore writes"});
+
+    if (!requireHistory)
+        return {};
+
+    SqliteConnection historyDb;
+    if (!openForCheck(historyFile, historyApplicationId, historyDb))
+        return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+            "Interrupted restore stage stores cannot be verified disposable"});
+    std::int64_t historyFrontier = 0;
+    {
+        SqliteStatement meta;
+        if (sqlite3_prepare_v3(historyDb.db, "SELECT local_generation, frontier FROM history_meta WHERE singleton=1",
+                -1, SQLITE_PREPARE_NO_VTAB, &meta.stmt, nullptr) != SQLITE_OK
+            || sqlite3_step(meta.stmt) != SQLITE_ROW
+            || !columnTextEquals(meta.stmt, 0, expectedGeneration)
+            || sqlite3_column_type(meta.stmt, 1) != SQLITE_INTEGER)
+            return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+                "Interrupted restore stage stores cannot be verified disposable"});
+        historyFrontier = sqlite3_column_int64(meta.stmt, 1);
+        if (historyFrontier < 0 || sqlite3_step(meta.stmt) != SQLITE_DONE)
+            return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+                "Interrupted restore stage stores cannot be verified disposable"});
+    }
+    const auto historyCommands = readSingleInteger(historyDb.db, "SELECT count(*) FROM ops_command");
+    const auto historyStamps = readSingleInteger(historyDb.db, "SELECT COALESCE(max(serial),0) FROM ops_stamp");
+    const auto historyReceipts = readSingleInteger(historyDb.db, "SELECT count(*) FROM ops_pair_receipt");
+    if (!historyCommands || !historyStamps || !historyReceipts
+        || *historyCommands < 0 || *historyStamps < 0 || *historyReceipts < 0)
+        return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+            "Interrupted restore stage stores cannot be verified disposable"});
+    const std::int64_t maxHistoryStamps = (historyFrontier > 0 ? 2 : 1) + *historyReceipts;
+    if (*historyCommands > 0 || *historyReceipts > *coreEvents || *historyStamps > maxHistoryStamps)
+        return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+            "Interrupted restore stage contains post-restore writes"});
+    return {};
 }
 
 CoreResult<void> HistoryPath::checkNotUnpublishedRestoreStage(

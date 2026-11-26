@@ -3110,15 +3110,30 @@ def non_legacy_selection_and_portable_listener(root):
     fw_gen = fw_owner_map["generation"]
     assert fw_stage.is_dir()
 
-    # Layer 1(a): writers and storage checks pointing directly at the unpublished fresh stage
-    # must be refused via both MUZAITEN_STORE_GENERATION=selected and explicit localgen ID,
-    # as well as direct DomainCoordinator and checkpoint preview/activate calls.
+    # Layer 1(a): writers, storage checks, and desktop startup pointing directly at the unpublished
+    # fresh stage must be refused across ALL external selection modes (unset, legacy, selected,
+    # and explicit localgen ID) as well as direct DomainCoordinator and checkpoint preview/activate.
     before_fw_fence = snapshot_tree(fw_parent)
-    for selector in ("selected", fw_gen):
-        fw_stage_env = selected_env(fw_stage, selector)
-        check_storage(fw_stage, selector, status=2)
-        run(ctl, "genre-alias", "set", "recovered", "value",
+    fw_unset_env = {k: v for k, v in os.environ.items() if k != "MUZAITEN_STORE_GENERATION"}
+    fw_unset_env.update(QT_QPA_PLATFORM="offscreen", MUZAITEN_STATE_ROOT=str(fw_stage),
+                        MUZAITEN_DEMO_SILENT_AUDIO="1")
+    for sel_label, fw_stage_env in (
+        ("unset", fw_unset_env),
+        ("legacy", dict(fw_unset_env, MUZAITEN_STORE_GENERATION="legacy")),
+        ("selected", dict(fw_unset_env, MUZAITEN_STORE_GENERATION="selected")),
+        ("explicit", dict(fw_unset_env, MUZAITEN_STORE_GENERATION=fw_gen)),
+    ):
+        chk = subprocess.run([str(app_bin), "--check-storage"], env=fw_stage_env, capture_output=True, timeout=35)
+        assert chk.returncode == 2, (sel_label, chk)
+        assert b"unpublished fresh restore stage" in (chk.stdout + chk.stderr), (sel_label, chk)
+        demo = subprocess.run([str(app_bin), "--demo-screens", str(root / f"blocked-fw-demo-{sel_label}")],
+                              env=fw_stage_env, capture_output=True, timeout=35)
+        assert demo.returncode == 2, (sel_label, demo)
+        assert b"unpublished fresh restore stage" in (demo.stdout + demo.stderr), (sel_label, demo)
+        run(ctl, "genre-alias", "set", "recovered", f"value-{sel_label}",
             env=fw_stage_env, status=1, contains="unpublished fresh restore stage")
+    for forbidden in ("data/library.sqlite", "data/history.sqlite", "data/playlists.sqlite", "state/state.sqlite"):
+        assert not (fw_stage / forbidden).exists(), forbidden
     run(caller, fw_stage, fw_gen, "append", env=selected_env(fw_stage, fw_gen),
         status=1, contains="unpublished fresh restore stage")
     run(ctl, "checkpoint", "preview", folder_b, *lineage(sum_b), tip_b["generation"], tip_b["sha256"],
@@ -3245,6 +3260,291 @@ os._exit(0)
     run(ctl, "genre-alias", "set", "after-hot-act", "recovered-act", env=hj_env)
     assert {"alias": "after-hot-act", "canonical": "recovered-act"} in alias_list(hj_prof, "selected")
     check_storage(hj_prof, "selected", status=0)
+
+    # 31. No-cut fresh stage reclaim must NEVER skip write-history checks when -journal or -wal
+    # exists, and must NEVER fall through to deletion if either store fails to open: require
+    # affirmative positive proof from BOTH stores on private scratch copies before reclaiming.
+    nc_parent = root / "nl-nocut-journal-preserve"
+    nc_parent.mkdir(mode=0o700)
+    nc_target = nc_parent / "target"
+    run(caller, "fresh-restore-phase", "interrupt", "before-publish",
+        folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        nc_target, "op-nc-journal", env=no_store_env, status=-signal.SIGKILL)
+    nc_owner = nc_parent / ".muzaiten-restore.owner"
+    nc_owner_map = decode_cbor_map(nc_owner.read_bytes())
+    nc_stage = nc_parent / nc_owner_map["stage"]
+    nc_gen = nc_owner_map["generation"]
+    nc_gen_dir = nc_stage / "data/generations" / nc_gen
+    nc_stage_stat = os.lstat(nc_stage)
+    nc_owner_nocut = encode_cbor_value({
+        "version": 1,
+        "kind": "fresh-profile",
+        "stage": nc_stage.name,
+        "dev": nc_stage_stat.st_dev,
+        "ino": nc_stage_stat.st_ino,
+        "target": nc_target.name,
+        "generation": nc_gen,
+        "operation": "op-nc-journal",
+    })
+    # Model an older fresh restore interrupted before writing checkpoint-restore.cbor / selected.cbor
+    # (authentic owner without stagedCut).
+    (nc_stage / "checkpoint-restore.cbor").unlink()
+    (nc_stage / "data/generations/selected.cbor").unlink()
+
+    # (a) Older writer commits genre-alias set prior=value and leaves a 0-byte TRUNCATE
+    # core.sqlite-journal beside core.sqlite: retry MUST refuse and keep prior=value intact.
+    nc_owner.unlink()
+    try:
+        run(ctl, "genre-alias", "set", "prior", "value", env=selected_env(nc_stage, nc_gen))
+        assert {"alias": "prior", "canonical": "value"} in alias_list(nc_stage, nc_gen)
+    finally:
+        nc_owner.write_bytes(nc_owner_nocut)
+        nc_owner.chmod(0o600)
+    nc_core = nc_gen_dir / "core.sqlite"
+    db = sqlite3.connect(nc_core)
+    try:
+        assert db.execute("PRAGMA journal_mode=TRUNCATE").fetchone() == ("truncate",)
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("UPDATE core_meta SET frontier=frontier WHERE singleton=1")
+        db.commit()
+    finally:
+        db.close()
+    nc_core_journal = nc_gen_dir / "core.sqlite-journal"
+    assert nc_core_journal.is_file() and nc_core_journal.stat().st_size == 0
+    nc_core_journal.chmod(0o600)
+    nc_core.chmod(0o600)
+    nc_cmd = [ctl, "checkpoint", "restore", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+              nc_target, "op-nc-journal", "--own-library"]
+    before_nc_trunc = snapshot_tree(nc_parent)
+    run(*nc_cmd, env=no_store_env, status=1, contains="post-restore writes")
+    assert not nc_target.exists()
+    assert snapshot_tree(nc_parent) == before_nc_trunc
+
+    # (a2) Uncheckpointed WAL carrying a post-restore write on a no-cut stage must also refuse
+    # retry and keep the stage untouched.
+    nc_wal_parent = root / "nl-nocut-wal-preserve"
+    nc_wal_parent.mkdir(mode=0o700)
+    nc_wal_target = nc_wal_parent / "target"
+    run(caller, "fresh-restore-phase", "interrupt", "before-publish",
+        folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        nc_wal_target, "op-nc-wal", env=no_store_env, status=-signal.SIGKILL)
+    nc_wal_owner = nc_wal_parent / ".muzaiten-restore.owner"
+    nc_wal_map = decode_cbor_map(nc_wal_owner.read_bytes())
+    nc_wal_stage = nc_wal_parent / nc_wal_map["stage"]
+    nc_wal_gen = nc_wal_map["generation"]
+    nc_wal_stat = os.lstat(nc_wal_stage)
+    (nc_wal_stage / "checkpoint-restore.cbor").unlink()
+    (nc_wal_stage / "data/generations/selected.cbor").unlink()
+    nc_wal_core = nc_wal_stage / "data/generations" / nc_wal_gen / "core.sqlite"
+    run(sys.executable, "-c", """
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("PRAGMA journal_mode=WAL")
+db.execute("PRAGMA wal_autocheckpoint=0")
+db.execute("INSERT INTO ops_stamp(token) VALUES('uncheckpointed-wal-write')")
+db.commit()
+os._exit(0)
+""", nc_wal_core)
+    nc_wal_file = nc_wal_core.with_name("core.sqlite-wal")
+    assert nc_wal_file.is_file() and nc_wal_file.stat().st_size > 0
+    for f in (nc_wal_core, nc_wal_file, nc_wal_core.with_name("core.sqlite-shm")):
+        if f.exists():
+            f.chmod(0o600)
+    nc_wal_owner.write_bytes(encode_cbor_value({
+        "version": 1,
+        "kind": "fresh-profile",
+        "stage": nc_wal_stage.name,
+        "dev": nc_wal_stat.st_dev,
+        "ino": nc_wal_stat.st_ino,
+        "target": nc_wal_target.name,
+        "generation": nc_wal_gen,
+        "operation": "op-nc-wal",
+    }))
+    nc_wal_owner.chmod(0o600)
+    before_nc_wal = snapshot_tree(nc_wal_parent)
+    run(ctl, "checkpoint", "restore", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        nc_wal_target, "op-nc-wal", "--own-library", env=no_store_env, status=1, contains="post-restore writes")
+    assert not nc_wal_target.exists()
+    assert snapshot_tree(nc_wal_parent) == before_nc_wal
+
+    # Confirm the committed write prior=value actually survived in the retained stage.
+    nc_owner.unlink()
+    try:
+        nc_core_journal.unlink()
+        assert {"alias": "prior", "canonical": "value"} in alias_list(nc_stage, nc_gen)
+    finally:
+        nc_owner.write_bytes(nc_owner_nocut)
+        nc_owner.chmod(0o600)
+
+    # (b) Corrupt/unopenable core.sqlite or history.sqlite on an otherwise untouched no-cut
+    # stage must refuse (never falling through to deletion), while a genuinely untouched no-cut
+    # fresh stage (even with a 0-byte TRUNCATE core.sqlite-journal) reclaims cleanly.
+    nc_clean_parent = root / "nl-nocut-clean-journal"
+    nc_clean_parent.mkdir(mode=0o700)
+    nc_clean_target = nc_clean_parent / "target"
+    run(caller, "fresh-restore-phase", "interrupt", "before-publish",
+        folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        nc_clean_target, "op-nc-clean", env=no_store_env, status=-signal.SIGKILL)
+    nc_clean_owner = nc_clean_parent / ".muzaiten-restore.owner"
+    nc_clean_map = decode_cbor_map(nc_clean_owner.read_bytes())
+    nc_clean_stage = nc_clean_parent / nc_clean_map["stage"]
+    nc_clean_gen = nc_clean_map["generation"]
+    nc_clean_stat = os.lstat(nc_clean_stage)
+    (nc_clean_stage / "checkpoint-restore.cbor").unlink()
+    (nc_clean_stage / "data/generations/selected.cbor").unlink()
+    nc_clean_core = nc_clean_stage / "data/generations" / nc_clean_gen / "core.sqlite"
+    nc_clean_history = nc_clean_stage / "data/generations" / nc_clean_gen / "history.sqlite"
+    db = sqlite3.connect(nc_clean_core)
+    try:
+        assert db.execute("PRAGMA journal_mode=TRUNCATE").fetchone() == ("truncate",)
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("UPDATE core_meta SET frontier=frontier WHERE singleton=1")
+        db.commit()
+    finally:
+        db.close()
+    nc_clean_core.chmod(0o600)
+    nc_clean_core.with_name("core.sqlite-journal").chmod(0o600)
+    nc_clean_owner.write_bytes(encode_cbor_value({
+        "version": 1,
+        "kind": "fresh-profile",
+        "stage": nc_clean_stage.name,
+        "dev": nc_clean_stat.st_dev,
+        "ino": nc_clean_stat.st_ino,
+        "target": nc_clean_target.name,
+        "generation": nc_clean_gen,
+        "operation": "op-nc-clean",
+    }))
+    nc_clean_owner.chmod(0o600)
+    nc_clean_cmd = [ctl, "checkpoint", "restore", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+                    nc_clean_target, "op-nc-clean", "--own-library"]
+    for corrupt_target in (nc_clean_core, nc_clean_history):
+        orig_bytes = corrupt_target.read_bytes()
+        try:
+            corrupt_target.write_bytes(b"corrupt-no-cut-store")
+            corrupt_target.chmod(0o600)
+            before_nc_corrupt = snapshot_tree(nc_clean_parent)
+            run(*nc_clean_cmd, env=no_store_env, status=1, contains="cannot be verified disposable")
+            assert not nc_clean_target.exists()
+            assert snapshot_tree(nc_clean_parent) == before_nc_corrupt
+        finally:
+            corrupt_target.write_bytes(orig_bytes)
+            corrupt_target.chmod(0o600)
+    nc_clean_res = json.loads(run(*nc_clean_cmd, env=no_store_env))
+    assert not nc_clean_res["replayed"]
+    assert nc_clean_target.is_dir() and not nc_clean_stage.exists() and not nc_clean_owner.exists()
+    check_storage(nc_clean_target, "selected", status=0)
+
+    # 32. Interruption during fresh-stage reclaim AFTER the first unlink must NOT strand
+    # subsequent retries: reclaim authorization (reclaiming=true) is durably persisted in
+    # .muzaiten-restore.owner before unlinking any staged file, and retries re-run strict
+    # validateOwnedFreshStage while finishing removal even after core.sqlite is gone.
+    # (a) Mark reclaiming=true, unlink core.sqlite leaving core.sqlite-wal and history.sqlite,
+    # confirm reclaiming stage still fences external access and rejects unexpected/non-0600 files,
+    # then confirm ordinary fault-free retry finishes reclaim and publishes a healthy profile.
+    fr_rec_parent = root / "nl-fresh-reclaim-mid-unlink"
+    fr_rec_parent.mkdir(mode=0o700)
+    fr_rec_target = fr_rec_parent / "target"
+    run(caller, "fresh-restore-phase", "interrupt", "before-publish",
+        folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        fr_rec_target, "op-fr-reclaim-mid", env=no_store_env, status=-signal.SIGKILL)
+    run(caller, "fresh-restore-phase", "interrupt", "after-reclaim-owner-marked",
+        folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        fr_rec_target, "op-fr-reclaim-mid", env=no_store_env, status=-signal.SIGKILL)
+    fr_rec_owner = fr_rec_parent / ".muzaiten-restore.owner"
+    fr_rec_map = decode_cbor_map(fr_rec_owner.read_bytes())
+    assert fr_rec_map.get("reclaiming") is True
+    fr_rec_stage = fr_rec_parent / fr_rec_map["stage"]
+    fr_rec_gen = fr_rec_map["generation"]
+    fr_rec_gen_dir = fr_rec_stage / "data/generations" / fr_rec_gen
+    (fr_rec_gen_dir / "core.sqlite").unlink()
+    fr_rec_wal = fr_rec_gen_dir / "core.sqlite-wal"
+    fr_rec_wal.write_bytes(b"leftover-wal-after-eio")
+    fr_rec_wal.chmod(0o600)
+
+    # External access to the reclaiming stage remains fenced across all selection modes.
+    for sel in ("legacy", "selected", fr_rec_gen):
+        check_storage(fr_rec_stage, sel, status=2)
+    # Strict preflight still rejects non-0600 or unexpected files inside the reclaiming stage.
+    fr_rec_wal.chmod(0o644)
+    before_bad_reclaim = snapshot_tree(fr_rec_parent)
+    fr_rec_cmd = [ctl, "checkpoint", "restore", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+                  fr_rec_target, "op-fr-reclaim-mid", "--own-library"]
+    run(*fr_rec_cmd, env=no_store_env, status=1, contains="Unexpected file in interrupted restore staging directory")
+    assert not fr_rec_target.exists()
+    assert snapshot_tree(fr_rec_parent) == before_bad_reclaim
+    fr_rec_wal.chmod(0o600)
+
+    # Ordinary fault-free retry finishes reclaiming the partially unlinked stage cleanly.
+    fr_rec_done = json.loads(run(*fr_rec_cmd, env=no_store_env))
+    assert not fr_rec_done["replayed"]
+    assert fr_rec_done["installed"]["installation"] != fr_rec_gen
+    assert fr_rec_target.is_dir() and not fr_rec_stage.exists() and not fr_rec_owner.exists()
+    check_storage(fr_rec_target, "selected", status=0)
+
+    # (b) Real SIGKILL right after the very first file unlink during fresh-stage reclaim:
+    # subsequent ordinary retry completes cleanly and publishes a healthy replacement profile.
+    fr_kill_parent = root / "nl-fresh-reclaim-first-unlink"
+    fr_kill_parent.mkdir(mode=0o700)
+    fr_kill_target = fr_kill_parent / "target"
+    run(caller, "fresh-restore-phase", "interrupt", "before-publish",
+        folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        fr_kill_target, "op-fr-first-unlink", env=no_store_env, status=-signal.SIGKILL)
+    fr_kill_owner = fr_kill_parent / ".muzaiten-restore.owner"
+    fr_kill_stage = fr_kill_parent / decode_cbor_map(fr_kill_owner.read_bytes())["stage"]
+    files_before_kill = [p for p in fr_kill_stage.rglob("*") if p.is_file()]
+    run(caller, "fresh-restore-phase", "interrupt", "after-reclaim-first-unlink",
+        folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        fr_kill_target, "op-fr-first-unlink", env=no_store_env, status=-signal.SIGKILL)
+    assert fr_kill_stage.is_dir() and fr_kill_owner.is_file()
+    assert decode_cbor_map(fr_kill_owner.read_bytes()).get("reclaiming") is True
+    files_after_kill = [p for p in fr_kill_stage.rglob("*") if p.is_file()]
+    assert len(files_after_kill) < len(files_before_kill)
+    fr_kill_done = json.loads(run(
+        ctl, "checkpoint", "restore", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        fr_kill_target, "op-fr-first-unlink", "--own-library", env=no_store_env,
+    ))
+    assert not fr_kill_done["replayed"]
+    assert fr_kill_target.is_dir() and not fr_kill_stage.exists() and not fr_kill_owner.exists()
+    check_storage(fr_kill_target, "selected", status=0)
+
+    # 33. A refused read-only identity check on a cleanly closed WAL-mode DB (no -wal, no -shm)
+    # must create ZERO -wal or -shm sidecars in the real generation directory.
+    cw_prof = root / "nl-clean-wal-no-sidecar"
+    cw_res = restore_pair(app_b, sum_b, cw_prof, "op-cw-root")
+    cw_gen = cw_res["installed"]["installation"]
+    cw_gen_dir = cw_prof / "data/generations" / cw_gen
+    for db_name in ("core.sqlite", "history.sqlite"):
+        db_file = cw_gen_dir / db_name
+        db = sqlite3.connect(db_file)
+        try:
+            assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+        finally:
+            db.close()
+        for suffix in ("-wal", "-shm", "-journal"):
+            side = cw_gen_dir / (db_name + suffix)
+            if side.exists():
+                side.unlink()
+        header = db_file.read_bytes()[:100]
+        assert header[18] == 2 and header[19] == 2, (db_name, header[18:20])
+    cw_receipt = cw_prof / "checkpoint-restore.cbor"
+    orig_cw_receipt = cw_receipt.read_bytes()
+    cw_map = decode_cbor_map(orig_cw_receipt)
+    cw_receipt.write_bytes(encode_cbor_value(dict(
+        cw_map,
+        installed=[cw_map["installed"][0], make_uuidv7_typeid("origin", 99456), cw_map["installed"][2]],
+    )))
+    cw_receipt.chmod(0o600)
+    before_cw = snapshot_tree(cw_gen_dir)
+    assert not list(cw_gen_dir.glob("*-wal")) and not list(cw_gen_dir.glob("*-shm"))
+    check_storage(cw_prof, "selected", status=2)
+    run(ctl, "genre-alias", "set", "blocked-clean-wal", "should-fail",
+        env=selected_env(cw_prof, "selected"), status=1)
+    assert not list(cw_gen_dir.glob("*-wal")) and not list(cw_gen_dir.glob("*-shm"))
+    assert snapshot_tree(cw_gen_dir) == before_cw
+    cw_receipt.write_bytes(orig_cw_receipt)
+    cw_receipt.chmod(0o600)
+    check_storage(cw_prof, "selected", status=0)
 
 
 with TemporaryDirectory(prefix="checkpoint-") as temporary:

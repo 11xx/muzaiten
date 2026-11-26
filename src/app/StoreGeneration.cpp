@@ -425,6 +425,9 @@ StoreGeneration StoreGeneration::select(const QStringList &explicitStorePaths, D
 {
     auto profile = AppPaths::resolveProfile();
     using namespace muzaiten::domain;
+    if (const auto stageCheck = HistoryPath::checkNotUnpublishedFreshRestoreStage(profile); !stageCheck)
+        throw Refusal(profile.root.isEmpty() ? profile.data : profile.root,
+            QString::fromStdString(stageCheck.error().detail));
     auto request = qEnvironmentVariable("MUZAITEN_STORE_GENERATION").trimmed();
     const bool ordinary = profile.root.isEmpty();
     const auto parent = QDir(profile.data).filePath(QStringLiteral("generations"));
