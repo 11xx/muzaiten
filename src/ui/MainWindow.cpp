@@ -3429,9 +3429,12 @@ QVector<SavedQueuePlaylistEntry> MainWindow::savedQueuePlaylistEntries() const
         if (id.isEmpty()) {
             return;
         }
-        const QVector<Track> tracks = tracksFromSnapshotObject(snapshot);
+        QVector<Track> tracks = tracksFromSnapshotObject(snapshot);
         if (tracks.isEmpty()) {
             return;
+        }
+        if (m_ratingSyncController != nullptr) {
+            m_ratingSyncController->applyOptimisticRatings(tracks);
         }
         SavedQueuePlaylistEntry entry;
         entry.id = id;
@@ -6202,8 +6205,17 @@ static PlaylistItem playlistItemFromTrack(const Track &track, const QString &que
     item.albumSnapshot = track.albumTitle;
     item.durationMs = track.durationMs;
     item.query = query;
-    item.status = PlaylistItemStatus::Matched;
+    item.status = track.missing ? PlaylistItemStatus::Missing : PlaylistItemStatus::Matched;
+    item.fileRating0To100 = track.rating0To100;
     item.effectiveRating0To100 = track.effectiveRating0To100;
+    if (track.localCatalogue) {
+        item.recordingId = track.localCatalogue->recording;
+        item.localCatalogue = track.localCatalogue;
+    }
+    if (track.localFile) {
+        item.boundSourceId = track.localFile->id;
+        item.localFile = track.localFile;
+    }
     return item;
 }
 

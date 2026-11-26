@@ -805,6 +805,7 @@ private slots:
     void playlistOriginalCandidates();
     void coreQueueParity();
     void coreQueueDesktop();
+    void coreQueueRatingsAndLegacyPaths();
     void checkpointQueueListens();
     void coreHistoryParity();
     void coreFlagsParity();
@@ -7792,6 +7793,554 @@ void LocalFileExplorerTest::coreQueueDesktop()
     for (const auto &key : {u"queue.state"_s, u"queue.cursor"_s, u"queue.snapshots"_s})
         QCOMPARE(legacy.setting(key, u"absent"_s), u"absent"_s);
     QCOMPARE(playlistStatements.load(), 0);
+}
+
+void LocalFileExplorerTest::coreQueueRatingsAndLegacyPaths()
+{
+    using domain::PersonalState;
+
+    const auto previousRoot = qgetenv("MUZAITEN_STATE_ROOT");
+    const auto previousGen = qgetenv("MUZAITEN_STORE_GENERATION");
+    const QScopeGuard restoreEnv([previousRoot, previousGen] {
+        qputenv("MUZAITEN_STATE_ROOT", previousRoot);
+        if (previousGen.isNull()) qunsetenv("MUZAITEN_STORE_GENERATION");
+        else qputenv("MUZAITEN_STORE_GENERATION", previousGen);
+    });
+
+    QTemporaryDir state, media;
+    QVERIFY(state.isValid() && media.isValid());
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+    const auto stores = StoreGeneration::select();
+    const auto generation = domain::GenerationId::mint();
+    QVERIFY(initializePair(stores.profile(), generation));
+    const auto corePath = domain::CorePath::checked(stores.profile(), generation);
+    const auto pairPath = domain::HistoryPath::checked(stores.profile(), generation);
+    QVERIFY(corePath && pairPath);
+
+    const auto writeRatedFlac = [](const QString &filePath, const char *mbid, const char *title,
+        const char *position, const char *medium, const char *ratingTag) {
+        if (!taggedFlac(filePath, mbid, title, position, medium)) return false;
+        const auto native = QFile::encodeName(filePath);
+        TagLib::FileRef file(native.constData(), false);
+        if (file.isNull()) return false;
+        auto tags = file.file()->properties();
+        tags.replace("RATING", TagLib::StringList{TagLib::String(ratingTag)});
+        return file.file()->setProperties(tags).isEmpty() && file.file()->save();
+    };
+
+    const auto root = media.filePath(u"Library"_s);
+    const auto tagOnlyPath = root + u"/01-tag-only.flac"_s;
+    const auto tagOnlyCopyB = root + u"/01b-tag-only-copy.flac"_s;
+    const auto coreSetPath = root + u"/02-core-set.flac"_s;
+    const auto coreClearedPath = root + u"/03-core-cleared.flac"_s;
+    const auto missingPath = root + u"/04-missing.flac"_s;
+    const auto unmanagedPath = media.filePath(u"Outside/legacy-unmanaged.flac"_s);
+
+    constexpr auto mbidA = "1c9e76b2-4e7a-4b11-9b93-4e2bb6e91011";
+    constexpr auto mbidB = "5a8b21f4-8d31-41e0-a611-2a3fc9128022";
+    QVERIFY(writeRatedFlac(tagOnlyPath, mbidA, "Tag Only", "1/2", "1/2", "80"));
+    QVERIFY(writeRatedFlac(tagOnlyCopyB, mbidA, "Tag Only", "1/2", "1/2", "40"));
+    QVERIFY(writeRatedFlac(coreSetPath, mbidA, "Core Set", "1/2", "2/2", "40"));
+    QVERIFY(writeRatedFlac(coreClearedPath, mbidB, "Core Cleared", "1/2", "1/2", "70"));
+    QVERIFY(writeRatedFlac(missingPath, mbidB, "Missing File", "1/2", "2/2", "50"));
+    QVERIFY(taggedFlac(unmanagedPath, nullptr, "Legacy Unmanaged", "1/1", "1/1"));
+
+    EditionFixture editionA, editionB;
+    editionA.firstCopies = {tagOnlyPath, tagOnlyCopyB};
+    editionA.second = coreSetPath;
+    editionB.firstCopies = {coreClearedPath};
+    editionB.second = missingPath;
+    QVERIFY(seedEditions(stores.profile(), generation, root, {editionA, editionB}));
+
+    const auto factory = [] { return new RuntimeTest::InertPlayback; };
+    QString fileTagOnly, fileTagOnlyB, fileCoreSet, fileCoreCleared, fileMissing;
+    {
+        NavigationFixture setup(factory, RuntimeHost::Mode::Threaded);
+        QVERIFY2(setup.start({}, 10000, &generation), qPrintable(setup.startupError()));
+        setup.client()->post([root](AppCore &core) { core.database()->saveScanRoot(scanRoot(root)); });
+        QVERIFY(setup.drain());
+        QVERIFY(awaitScan(setup, root));
+        const auto core = domain::CoreStore::open(*corePath);
+        QVERIFY(core);
+        const auto rootName = QFile::encodeName(root);
+        const auto rootToken = core->fileRoot(rootName.toStdString());
+        QVERIFY(rootToken && *rootToken);
+        const auto resolveFileId = [&](const QString &filePath) {
+            const auto native = QFile::encodeName(filePath);
+            const auto rel = native.sliced(rootName.size() + 1).toStdString();
+            const auto placement = core->filePlacement((*rootToken)->root, rel);
+            if (!placement || !*placement || !(*placement)->present) return QString{};
+            return QString::fromStdString((*placement)->handle.file);
+        };
+        fileTagOnly = resolveFileId(tagOnlyPath);
+        fileTagOnlyB = resolveFileId(tagOnlyCopyB);
+        fileCoreSet = resolveFileId(coreSetPath);
+        fileCoreCleared = resolveFileId(coreClearedPath);
+        fileMissing = resolveFileId(missingPath);
+        QVERIFY(!fileTagOnly.isEmpty() && !fileTagOnlyB.isEmpty() && !fileCoreSet.isEmpty()
+                && !fileCoreCleared.isEmpty() && !fileMissing.isEmpty());
+        QVERIFY(fileTagOnly != fileTagOnlyB);
+        QVERIFY(setup.shutdown());
+    }
+
+    const auto recTagOnly = editionA.recording1.toStdString();
+    const auto recCoreSet = editionA.recording2.toStdString();
+    const auto recCoreCleared = editionB.recording1.toStdString();
+    const auto recMissing = editionB.recording2.toStdString();
+
+    {
+        std::optional<domain::CoreResult<void>> ready;
+        domain::DomainCoordinator owner(*pairPath, domain::DomainOpen::ExistingPair,
+            [&](auto result) { ready = std::move(result); });
+        QTRY_VERIFY(ready.has_value());
+        QVERIFY(ready->has_value());
+        const QScopeGuard closeOwner([&] {
+            bool closed = false;
+            owner.close([&] { closed = true; });
+            QVERIFY(QTest::qWaitFor([&] { return closed; }, 10000));
+        });
+        const auto submit = [&](auto body) {
+            std::optional<domain::CoreResult<domain::CoreCommandOutcome>> reply;
+            QObject req;
+            const auto accepted = owner.submit(&req,
+                domain::CoreCommand{md::TypeId::mint("edit").format(), std::move(body), {}},
+                [&](auto result) { reply = std::move(result); });
+            if (!accepted) return false;
+            return QTest::qWaitFor([&] { return reply.has_value(); }, 10000) && reply->has_value();
+        };
+        const auto install = [&] {
+            const auto reader = domain::CoreStore::open(*corePath);
+            return reader ? reader->installation() : domain::CoreResult<domain::CoreInstallation>(std::unexpected(reader.error()));
+        }();
+        QVERIFY(install);
+
+        QVERIFY(submit(domain::EditAnnotation{install->listener, recCoreSet, 100, domain::RatingEdit{90}}));
+        QVERIFY(submit(domain::EditAnnotation{install->listener, recCoreCleared, 100, domain::RatingEdit{70}}));
+        QVERIFY(submit(domain::EditAnnotation{install->listener, recCoreCleared, 200, domain::RatingEdit{std::nullopt}}));
+        QVERIFY(submit(domain::EditAnnotation{install->listener, recMissing, 100, domain::RatingEdit{60}}));
+
+        const auto checkPersonal = [&](const std::string &subject, PersonalState expectedState,
+            std::optional<unsigned> expectedScore) {
+            const auto reader = domain::CoreStore::open(*corePath);
+            if (!reader) return false;
+            const std::array subjects{subject};
+            const auto views = reader->personalViews(install->listener, subjects);
+            return views && views->size() == 1 && views->front().active.state == expectedState
+                && views->front().active.score == expectedScore;
+        };
+        QVERIFY(checkPersonal(recTagOnly, PersonalState::Unobserved, std::nullopt));
+        QVERIFY(checkPersonal(recCoreSet, PersonalState::Set, 90u));
+        QVERIFY(checkPersonal(recCoreCleared, PersonalState::Cleared, std::nullopt));
+        QVERIFY(checkPersonal(recMissing, PersonalState::Set, 60u));
+
+        const auto makeResolved = [](const std::string &recording, const QString &fileId, const char *title,
+            const char *legacyPath = nullptr) {
+            auto body = md::object();
+            auto display = md::object();
+            md::setMember(display, "title", md::stringValue(title));
+            md::setMember(display, "artist", md::stringValue("Exact performer"));
+            md::setMember(display, "album", md::stringValue("Colliding edition"));
+            md::setMember(display, "duration_ms", md::Value{std::uint64_t{150}});
+            md::setMember(body, "display", std::move(display));
+            md::setMember(body, "recording", md::stringValue(recording));
+            md::setMember(body, "status", md::stringValue("resolved"));
+            md::setMember(body, "bound_to", md::stringValue(fileId.toStdString()));
+            if (legacyPath != nullptr) {
+                auto legacySrc = md::object();
+                md::setMember(legacySrc, "ordinal", md::Value{std::uint64_t{5}});
+                md::setMember(legacySrc, "path", md::stringValue(legacyPath));
+                auto exts = md::object();
+                md::setMember(exts, "org.muzaiten.legacy-source.v1", std::move(legacySrc));
+                md::setMember(body, "extensions", std::move(exts));
+            }
+            return domain::QueueOccurrenceInput{{}, md::encodeRecord(body), {}};
+        };
+
+        const auto makeLegacyUnresolved = [](std::string_view rawPath, std::uint64_t ordinal) {
+            auto legacyBody = md::object();
+            auto legacyDisplay = md::object();
+            md::setMember(legacyDisplay, "title", md::stringValue(""));
+            md::setMember(legacyDisplay, "artist", md::stringValue("Legacy Artist"));
+            md::setMember(legacyDisplay, "album", md::stringValue("Legacy Album"));
+            md::setMember(legacyDisplay, "duration_ms", md::Value{std::uint64_t{123000}});
+            md::setMember(legacyBody, "display", std::move(legacyDisplay));
+            md::setMember(legacyBody, "recording", md::Value{});
+            md::setMember(legacyBody, "status", md::stringValue("unresolved"));
+            auto legacySrc = md::object();
+            md::setMember(legacySrc, "ordinal", md::Value{ordinal});
+            md::setMember(legacySrc, "path", md::stringValue(std::string(rawPath)));
+            auto legacyExts = md::object();
+            md::setMember(legacyExts, "org.muzaiten.legacy-source.v1", std::move(legacySrc));
+            md::setMember(legacyBody, "extensions", std::move(legacyExts));
+            return domain::QueueOccurrenceInput{{}, md::encodeRecord(legacyBody), {}};
+        };
+
+        const std::string embeddedNulPath("/tmp/bad\0name.flac", 18);
+        const auto buildInputs = [&](const QString &firstFileId) {
+            return std::vector<domain::QueueOccurrenceInput>{
+                makeResolved(recTagOnly, firstFileId, "Tag Only"),
+                makeResolved(recCoreSet, fileCoreSet, "Core Set"),
+                makeResolved(recCoreCleared, fileCoreCleared, "Core Cleared"),
+                makeResolved(recMissing, fileMissing, "Missing File"),
+                makeLegacyUnresolved(unmanagedPath.toStdString(), 4),
+                makeResolved(recMissing, fileMissing, "Resolved With Legacy Path",
+                    "/stale/resolved/should-not-recover.flac"),
+                makeLegacyUnresolved("relative/unmanaged.flac", 6),
+                makeLegacyUnresolved(embeddedNulPath, 7),
+                makeLegacyUnresolved("file:///tmp/unmanaged.flac", 8),
+                makeLegacyUnresolved("https:example.invalid/track.flac", 9),
+                makeLegacyUnresolved("//host/share/track.flac", 10),
+                makeLegacyUnresolved("muzaiten-ext:ext/track-1", 11),
+            };
+        };
+
+        const auto currentInputs = buildInputs(fileTagOnly);
+        const auto savedInputs = buildInputs(fileTagOnlyB);
+
+        domain::QueueMetadata currentMeta;
+        currentMeta.key = "queue:ratings-current";
+        currentMeta.currentIndex = 0;
+        currentMeta.playNextIndex = 1;
+        currentMeta.sourceKind = "queue";
+        currentMeta.savedAt = 1781460895;
+        QVERIFY(submit(domain::QueueCommand{domain::ReplaceCurrentQueue{currentMeta, currentInputs}}));
+
+        domain::QueueMetadata savedMeta;
+        savedMeta.name = "Ratings Saved Queue";
+        savedMeta.currentIndex = 0;
+        savedMeta.playNextIndex = 1;
+        savedMeta.sourceKind = "queue";
+        savedMeta.savedAt = 1781460896;
+        QVERIFY(submit(domain::QueueCommand{domain::SaveNamedQueue{savedMeta, savedInputs}}));
+    }
+
+    QVERIFY(QFile::remove(missingPath));
+
+    NavigationFixture reopened(factory, RuntimeHost::Mode::Threaded);
+    QVERIFY2(reopened.start({}, 10000, &generation), qPrintable(reopened.startupError()));
+    QTRY_COMPARE(reopened.client()->snapshot().queue.tracks.size(), 12);
+
+    const auto &liveTracks = reopened.client()->snapshot().queue.tracks;
+    QCOMPARE(liveTracks.at(0).path, tagOnlyPath);
+    QVERIFY(!liveTracks.at(0).missing);
+    QCOMPARE(liveTracks.at(0).rating0To100, 80);
+    QCOMPARE(liveTracks.at(0).effectiveRating0To100, 80);
+    QVERIFY(!liveTracks.at(0).hasUserRating);
+
+    QCOMPARE(liveTracks.at(1).path, coreSetPath);
+    QVERIFY(!liveTracks.at(1).missing);
+    QCOMPARE(liveTracks.at(1).rating0To100, 40);
+    QCOMPARE(liveTracks.at(1).effectiveRating0To100, 90);
+    QVERIFY(liveTracks.at(1).hasUserRating);
+
+    QCOMPARE(liveTracks.at(2).path, coreClearedPath);
+    QVERIFY(!liveTracks.at(2).missing);
+    QCOMPARE(liveTracks.at(2).rating0To100, 70);
+    QCOMPARE(liveTracks.at(2).effectiveRating0To100, Rating::unset);
+    QVERIFY(liveTracks.at(2).hasUserRating);
+
+    QVERIFY(liveTracks.at(3).missing);
+    QCOMPARE(liveTracks.at(3).effectiveRating0To100, 60);
+    QVERIFY(liveTracks.at(3).hasUserRating);
+
+    QCOMPARE(liveTracks.at(4).path, unmanagedPath);
+    QCOMPARE(liveTracks.at(4).filename, u"legacy-unmanaged.flac"_s);
+    QCOMPARE(liveTracks.at(4).parentDir, QFileInfo(unmanagedPath).absolutePath());
+    QVERIFY(liveTracks.at(4).missing);
+
+    QVERIFY(liveTracks.at(5).missing);
+    QVERIFY(liveTracks.at(5).path.startsWith(u"queue-occurrence:"_s));
+
+    for (int i = 6; i < 12; ++i) {
+        QVERIFY(liveTracks.at(i).missing);
+        QVERIFY2(liveTracks.at(i).path.startsWith(u"queue-occurrence:"_s),
+                 qPrintable(liveTracks.at(i).path));
+    }
+
+    // Recovering the legacy display path must not bypass Core playback resolution.
+    {
+        QObject req;
+        std::optional<Async::Result<QString>> resolvedPlayback;
+        reopened.client()->queryValue(&req, [row = liveTracks.at(4)](AppCore &core) {
+            return core.queueSession()->corePlaybackPath(row);
+        }, [&](Async::Result<QString> result) { resolvedPlayback = std::move(result); });
+        QTRY_VERIFY(resolvedPlayback.has_value());
+        QVERIFY(resolvedPlayback->ok());
+        QVERIFY(resolvedPlayback->value->isEmpty());
+    }
+
+    const auto cachedSavedTracks = [&]() -> QVector<Track> {
+        const auto saved = reopened.client()->queueSnapshots().value(u"saved"_s).toArray();
+        for (const auto &entry : saved) {
+            const auto obj = entry.toObject();
+            if (obj.value(u"name"_s).toString() != u"Ratings Saved Queue"_s) continue;
+            QVector<Track> rows;
+            for (const auto &trackVal : obj.value(u"tracks"_s).toArray())
+                rows.push_back(QueueSession::snapshotTrackFromJson(trackVal.toObject()));
+            return rows;
+        }
+        return {};
+    };
+
+    QTRY_COMPARE(cachedSavedTracks().size(), 12);
+    const QVector<Track> savedTracks = cachedSavedTracks();
+
+    QCOMPARE(savedTracks.at(0).path, tagOnlyCopyB);
+    QVERIFY(!savedTracks.at(0).missing);
+    QCOMPARE(savedTracks.at(0).rating0To100, 40);
+    QCOMPARE(savedTracks.at(0).effectiveRating0To100, 40);
+    QVERIFY(!savedTracks.at(0).hasUserRating);
+    QVERIFY(!savedTracks.at(0).queueOccurrenceId.isEmpty());
+    QVERIFY(!savedTracks.at(0).queueOccurrenceBody.isEmpty());
+    QVERIFY(savedTracks.at(0).localCatalogue.has_value());
+    QCOMPARE(savedTracks.at(0).localCatalogue->recording, editionA.recording1);
+    QVERIFY(savedTracks.at(0).localFile.has_value());
+    QCOMPARE(savedTracks.at(0).localFile->id, fileTagOnlyB);
+
+    QCOMPARE(savedTracks.at(1).path, coreSetPath);
+    QVERIFY(!savedTracks.at(1).missing);
+    QCOMPARE(savedTracks.at(1).rating0To100, 40);
+    QCOMPARE(savedTracks.at(1).effectiveRating0To100, 90);
+    QVERIFY(savedTracks.at(1).hasUserRating);
+
+    QCOMPARE(savedTracks.at(2).path, coreClearedPath);
+    QVERIFY(!savedTracks.at(2).missing);
+    QCOMPARE(savedTracks.at(2).rating0To100, 70);
+    QCOMPARE(savedTracks.at(2).effectiveRating0To100, Rating::unset);
+    QVERIFY(savedTracks.at(2).hasUserRating);
+
+    QVERIFY(savedTracks.at(3).missing);
+    QCOMPARE(savedTracks.at(3).effectiveRating0To100, 60);
+    QVERIFY(savedTracks.at(3).hasUserRating);
+    QVERIFY(savedTracks.at(3).localCatalogue.has_value());
+    QCOMPARE(savedTracks.at(3).localCatalogue->recording, editionB.recording2);
+
+    QCOMPARE(savedTracks.at(4).path, unmanagedPath);
+    QCOMPARE(savedTracks.at(4).filename, u"legacy-unmanaged.flac"_s);
+    QCOMPARE(savedTracks.at(4).parentDir, QFileInfo(unmanagedPath).absolutePath());
+    QVERIFY(savedTracks.at(4).missing);
+
+    QVERIFY(savedTracks.at(5).missing);
+    QVERIFY(savedTracks.at(5).path.startsWith(u"queue-occurrence:"_s));
+
+    for (int i = 6; i < 12; ++i) {
+        QVERIFY(savedTracks.at(i).missing);
+        QVERIFY2(savedTracks.at(i).path.startsWith(u"queue-occurrence:"_s),
+                 qPrintable(savedTracks.at(i).path));
+    }
+
+    reopened.showWindow();
+    QVERIFY(triggerShortcut(reopened.window(), u"5"_s));
+    auto *view = reopened.window()->findChild<PlaylistView *>();
+    QVERIFY(view);
+    view->applyViewSettingsJson(QStringLiteral(R"({"unfoldedQueueGroups":["manual"]})"));
+    auto *list = view->findChild<QListWidget *>(u"PlaylistList"_s);
+    auto *table = view->findChild<QTableView *>(u"PlaylistItemTable"_s);
+    QVERIFY(list && table);
+
+    int savedRow = -1;
+    QTRY_VERIFY([&] {
+        for (int row = 0; row < list->count(); ++row) {
+            if (list->item(row)->text() == u"Ratings Saved Queue"_s) {
+                savedRow = row;
+                return true;
+            }
+        }
+        return false;
+    }());
+    list->setCurrentRow(savedRow);
+    QTRY_COMPARE(table->model()->rowCount(), 12);
+
+    QCOMPARE(table->model()->index(0, 0).data().toString(), u"1"_s);
+    QCOMPARE(table->model()->index(0, 1).data().toString(), u"Tag Only"_s);
+    QCOMPARE(table->model()->index(0, 5).data().toInt(), 40);
+
+    QCOMPARE(table->model()->index(1, 0).data().toString(), u"2"_s);
+    QCOMPARE(table->model()->index(1, 1).data().toString(), u"Core Set"_s);
+    QCOMPARE(table->model()->index(1, 5).data().toInt(), 90);
+
+    QCOMPARE(table->model()->index(2, 0).data().toString(), u"3"_s);
+    QCOMPARE(table->model()->index(2, 1).data().toString(), u"Core Cleared"_s);
+    QCOMPARE(table->model()->index(2, 5).data().toInt(), Rating::unset);
+
+    QCOMPARE(table->model()->index(3, 0).data().toString(), u"×"_s);
+    QVERIFY(table->model()->index(3, 1).data().toString().contains(u"[missing]"_s));
+    QCOMPARE(table->model()->index(3, 5).data().toInt(), 60);
+
+    QCOMPARE(table->model()->index(4, 0).data().toString(), u"×"_s);
+    QVERIFY(table->model()->index(4, 1).data().toString().contains(u"legacy-unmanaged.flac"_s));
+    QVERIFY(table->model()->index(4, 1).data().toString().contains(u"[missing]"_s));
+    QCOMPARE(table->model()->index(4, 5).data().toInt(), Rating::unset);
+
+    QCOMPARE(table->model()->index(5, 0).data().toString(), u"×"_s);
+    QVERIFY(table->model()->index(5, 1).data().toString().contains(u"[missing]"_s));
+    QCOMPARE(table->model()->index(5, 5).data().toInt(), 60);
+
+    // Toggling Core source directories refreshes saved queue availability.
+    reopened.client()->post([root](AppCore &runtime) {
+        runtime.queueSession()->setCoreSourceDirectories({scanRoot(root, false)});
+    });
+    QTRY_COMPARE(table->model()->index(0, 0).data().toString(), u"×"_s);
+    QCOMPARE(table->model()->index(1, 0).data().toString(), u"×"_s);
+    QCOMPARE(table->model()->index(2, 0).data().toString(), u"×"_s);
+    QCOMPARE(table->model()->index(0, 5).data().toInt(), Rating::unset);
+    QCOMPARE(table->model()->index(1, 5).data().toInt(), 90);
+
+    reopened.client()->post([root](AppCore &runtime) {
+        runtime.queueSession()->setCoreSourceDirectories({scanRoot(root, true)});
+    });
+    QTRY_COMPARE(table->model()->index(0, 0).data().toString(), u"1"_s);
+    QCOMPARE(table->model()->index(1, 0).data().toString(), u"2"_s);
+    QCOMPARE(table->model()->index(2, 0).data().toString(), u"3"_s);
+    QCOMPARE(table->model()->index(0, 5).data().toInt(), 40);
+    QCOMPARE(table->model()->index(1, 5).data().toInt(), 90);
+    QCOMPARE(table->model()->index(2, 5).data().toInt(), Rating::unset);
+
+    // A rejected rating edit on copy A (tag 80) rolling back to Unobserved must
+    // restore copy B's own tag rating (40), not overwrite it with copy A's tag.
+    auto *sync = reopened.window()->findChild<RatingSyncController *>();
+    QVERIFY(sync);
+    {
+        Track staleCopyA = reopened.client()->snapshot().queue.tracks.at(0);
+        QVERIFY(staleCopyA.localFile.has_value());
+        staleCopyA.localFile->observed.inode ^= 1;
+        sync->setEditDebounceMs(5000);
+        sync->applyTrackRating(staleCopyA, 100, u"queue"_s);
+        QTRY_COMPARE(table->model()->index(0, 5).data().toInt(), 100);
+        reopened.window()->statusBar()->clearMessage();
+        sync->flushPendingEdits(false);
+        QTRY_VERIFY(!sync->hasPendingEdits());
+        QTRY_VERIFY(reopened.window()->statusBar()->currentMessage().contains(u"could not be saved"_s));
+        QCOMPARE(table->model()->index(0, 5).data().toInt(), 40);
+        const auto rowsAfterRollback = cachedSavedTracks();
+        QCOMPARE(rowsAfterRollback.size(), 12);
+        QCOMPARE(rowsAfterRollback.at(0).rating0To100, 40);
+        QCOMPARE(rowsAfterRollback.at(0).effectiveRating0To100, 40);
+        QVERIFY(!rowsAfterRollback.at(0).hasUserRating);
+    }
+
+    // Optimistic rating on copy A updates saved queue row referencing copy B,
+    // and survives a full saved-queue snapshot rebuild while still debouncing.
+    sync->setEditDebounceMs(5000);
+    sync->applyTrackRating(reopened.client()->snapshot().queue.tracks.at(0), 100, u"queue"_s);
+    QTRY_COMPARE(table->model()->index(0, 5).data().toInt(), 100);
+    QVERIFY(sync->hasPendingEdits());
+
+    reopened.client()->post([](AppCore &runtime) {
+        runtime.queueSession()->saveCurrentQueueAs(u"Rebuild Trigger"_s);
+    });
+    QTRY_COMPARE(reopened.client()->queueSnapshots().value(u"saved"_s).toArray().size(), 2);
+    QCOMPARE(table->model()->index(0, 5).data().toInt(), 100);
+
+    // Switch away to the newly created saved queue and back to verify cached saved-queue rollback persisted cleanly.
+    int triggerRow = -1;
+    for (int row = 0; row < list->count(); ++row) {
+        if (list->item(row)->text() == u"Rebuild Trigger"_s) {
+            triggerRow = row;
+            break;
+        }
+    }
+    QVERIFY(triggerRow >= 0);
+    list->setCurrentRow(triggerRow);
+    QTRY_COMPARE(table->model()->index(0, 5).data().toInt(), 100);
+    for (int row = 0; row < list->count(); ++row) {
+        if (list->item(row)->text() == u"Ratings Saved Queue"_s) {
+            savedRow = row;
+            break;
+        }
+    }
+    list->setCurrentRow(savedRow);
+    QTRY_COMPARE(table->model()->index(0, 5).data().toInt(), 100);
+
+    // Flush commit and verify authoritative cached snapshot reflects copy A's rating on copy B's row.
+    reopened.window()->statusBar()->clearMessage();
+    sync->flushPendingEdits(false);
+    QTRY_VERIFY(!sync->hasPendingEdits());
+    QVERIFY2(!reopened.window()->statusBar()->currentMessage().contains(u"could not be saved"_s),
+             qPrintable(reopened.window()->statusBar()->currentMessage()));
+    QTRY_VERIFY([&] {
+        const auto rows = cachedSavedTracks();
+        return rows.size() == 12 && rows.at(0).effectiveRating0To100 == 100 && rows.at(0).hasUserRating;
+    }());
+    QCOMPARE(table->model()->index(0, 5).data().toInt(), 100);
+
+    // Wait for CoreRatingWorker to settle tag publication on copy A and copy B before issuing the
+    // follow-up Clear edit with the pre-publish queue track handle (matching ratingsAfterTagPublishAvoidRebuildsAndStaleErrors).
+    QTRY_VERIFY_WITH_TIMEOUT([&] {
+        const auto core = domain::CoreStore::open(*corePath);
+        if (!core) return false;
+        const auto install = core->installation();
+        if (!install) return false;
+        const std::array subjects{recTagOnly};
+        const auto views = core->personalViews(install->listener, subjects);
+        if (!views || views->empty() || views->front().ratings.heads.empty() || !views->front().ratings.heads.front().edit)
+            return false;
+        const auto intents = core->ratingIntents(*views->front().ratings.heads.front().edit);
+        return intents && !intents->empty() && std::ranges::all_of(*intents, [](const auto &row) {
+            return row.target.state == domain::RatingIntentState::Published;
+        });
+    }(), 10000);
+
+    // Clearing via local rating service retains hasUserRating == true in the committed cached snapshot
+    // and must not resurrect the freshly published file tag.
+    reopened.window()->statusBar()->clearMessage();
+    sync->setEditDebounceMs(0);
+    sync->applyTrackRating(reopened.client()->snapshot().queue.tracks.at(0), Rating::unset, u"queue"_s);
+    QTRY_VERIFY(!sync->hasPendingEdits());
+    QVERIFY2(!reopened.window()->statusBar()->currentMessage().contains(u"could not be saved"_s),
+             qPrintable(reopened.window()->statusBar()->currentMessage()));
+    QVERIFY(reopened.drain());
+    QTRY_VERIFY([&] {
+        const auto rows = cachedSavedTracks();
+        return rows.size() == 12 && rows.at(0).effectiveRating0To100 == Rating::unset && rows.at(0).hasUserRating;
+    }());
+    QCOMPARE(table->model()->index(0, 5).data().toInt(), Rating::unset);
+
+    // Direct EditAnnotation on an unavailable occurrence invalidates and refreshes cached snapshots and UI.
+    {
+        QObject req;
+        std::optional<QString> directAnnotationError;
+        reopened.client()->post([subject = editionB.recording2, receiver = QPointer(&req),
+                                 &directAnnotationError](AppCore &runtime) {
+            runtime.ratingSyncService()->editPersonalAnnotation(subject, {}, 80, {},
+                [receiver, &directAnnotationError](QString, std::vector<std::string>, QString error) {
+                    if (!receiver) return;
+                    QMetaObject::invokeMethod(receiver, [&directAnnotationError, error = std::move(error)]() mutable {
+                        directAnnotationError = std::move(error);
+                    }, Qt::QueuedConnection);
+                });
+        });
+        QTRY_VERIFY(directAnnotationError.has_value());
+        QVERIFY2(directAnnotationError->isEmpty(), qPrintable(*directAnnotationError));
+    }
+    QTRY_VERIFY([&] {
+        const auto rows = cachedSavedTracks();
+        return rows.size() == 12
+            && rows.at(3).effectiveRating0To100 == 80 && rows.at(3).hasUserRating
+            && rows.at(5).effectiveRating0To100 == 80 && rows.at(5).hasUserRating;
+    }());
+    QTRY_COMPARE(table->model()->index(3, 5).data().toInt(), 80);
+    QTRY_COMPARE(table->model()->index(5, 5).data().toInt(), 80);
+
+    // Scanning within an unchanged source root refreshes saved queue availability automatically.
+    QVERIFY(writeRatedFlac(missingPath, mbidB, "Missing File", "1/2", "2/2", "50"));
+    QVERIFY(awaitScan(reopened, root));
+    QTRY_VERIFY([&] {
+        const auto rows = cachedSavedTracks();
+        return rows.size() == 12 && !rows.at(3).missing && rows.at(3).path == missingPath;
+    }());
+    QTRY_COMPARE(table->model()->index(3, 0).data().toString(), u"4"_s);
+    QCOMPARE(table->model()->index(3, 5).data().toInt(), 80);
+
+    QVERIFY(QFile::remove(missingPath));
+    QVERIFY(awaitScan(reopened, root));
+    QTRY_VERIFY([&] {
+        const auto rows = cachedSavedTracks();
+        return rows.size() == 12 && rows.at(3).missing;
+    }());
+    QTRY_COMPARE(table->model()->index(3, 0).data().toString(), u"×"_s);
+
+    QVERIFY(reopened.shutdown());
 }
 
 void LocalFileExplorerTest::optimisticCoalescedRatingUx()

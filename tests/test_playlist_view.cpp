@@ -1263,6 +1263,133 @@ private slots:
         QTRY_VERIFY(header->isHidden());
         QTRY_COMPARE(itemTable(view)->model()->rowCount(), 1);
     }
+
+    void updateTrackRatingUpdatesSavedQueueEntriesAndModel()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        PlaylistDatabase db(QStringLiteral("playlist-view-saved-rating-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+        QVERIFY(db.open(dir.filePath(QStringLiteral("playlists.sqlite"))));
+        const qint64 playlistId = db.createPlaylist(QStringLiteral("Daily"));
+        QVERIFY(playlistId > 0);
+        PlaylistItem playlistRow;
+        playlistRow.trackPath = QStringLiteral("/music/other.flac");
+        playlistRow.titleSnapshot = QStringLiteral("Other Track");
+        playlistRow.status = PlaylistItemStatus::Matched;
+        QVERIFY(db.addItem(playlistId, playlistRow) > 0);
+
+        SavedQueuePlaylistEntry queue;
+        queue.id = QStringLiteral("queue:rated");
+        queue.snapshotKey = QStringLiteral("queue:rated|1781460895|Rated Queue");
+        queue.name = QStringLiteral("Rated Queue");
+        queue.savedAt = 1781460895;
+        queue.kind = SavedQueuePlaylistEntry::Kind::Manual;
+
+        PlaylistItem matchedItem;
+        matchedItem.ordinal = 0;
+        matchedItem.trackPath = QStringLiteral("/music/rated-copy-b.flac");
+        matchedItem.titleSnapshot = QStringLiteral("Rated Track");
+        matchedItem.status = PlaylistItemStatus::Matched;
+        matchedItem.fileRating0To100 = 40;
+        matchedItem.effectiveRating0To100 = 60;
+        matchedItem.recordingId = QStringLiteral("recording_01testrecsubject0000000001");
+        LocalCatalogueIdentity matchedCat;
+        matchedCat.recording = matchedItem.recordingId;
+        matchedCat.canonicalRecording = QStringLiteral("recording_01testreccanon000000000001");
+        matchedItem.localCatalogue = matchedCat;
+
+        PlaylistItem missingItem;
+        missingItem.ordinal = 1;
+        missingItem.trackPath = QStringLiteral("queue-occurrence:occ-missing-1");
+        missingItem.titleSnapshot = QStringLiteral("Missing Track");
+        missingItem.status = PlaylistItemStatus::Missing;
+        missingItem.fileRating0To100 = Rating::unset;
+        missingItem.effectiveRating0To100 = Rating::unset;
+        missingItem.recordingId = QStringLiteral("recording_01testrecmissing0000000002");
+        LocalCatalogueIdentity missingCat;
+        missingCat.recording = missingItem.recordingId;
+        missingCat.canonicalRecording = missingItem.recordingId;
+        missingItem.localCatalogue = missingCat;
+
+        queue.items = {matchedItem, missingItem};
+
+        PlaylistServices services(dir.path(), db);
+        QVERIFY(services.isOpen());
+        PlaylistView view;
+        const QJsonObject settings{{QStringLiteral("unfoldedQueueGroups"),
+                                    QJsonArray{QStringLiteral("manual")}}};
+        view.applyViewSettingsJson(QString::fromUtf8(QJsonDocument(settings).toJson(QJsonDocument::Compact)));
+        QVERIFY(services.attach(view));
+        view.setSavedQueueEntries({queue});
+        QVERIFY(services.waitForSelector(view));
+
+        auto *list = view.findChild<QListWidget *>(QStringLiteral("PlaylistList"));
+        auto *table = itemTable(view);
+        QVERIFY(list != nullptr && table != nullptr);
+
+        int queueRow = -1;
+        for (int row = 0; row < list->count(); ++row) {
+            if (list->item(row)->text() == QStringLiteral("Rated Queue")) {
+                queueRow = row;
+                break;
+            }
+        }
+        QVERIFY(queueRow >= 0);
+        list->setCurrentRow(queueRow);
+        QTRY_COMPARE(table->model()->rowCount(), 2);
+        QCOMPARE(table->model()->index(0, 0).data().toString(), QStringLiteral("1"));
+        QCOMPARE(table->model()->index(0, 5).data().toInt(), 60);
+        QCOMPARE(table->model()->index(1, 0).data().toString(), QStringLiteral("×"));
+        QVERIFY(table->model()->index(1, 1).data().toString().contains(QStringLiteral("[missing]")));
+        QCOMPARE(table->model()->index(1, 5).data().toInt(), Rating::unset);
+
+        // Live rating update via path while the saved queue is currently shown.
+        view.updateTrackRating(QStringLiteral("/music/rated-copy-b.flac"), 100);
+        QCOMPARE(table->model()->index(0, 5).data().toInt(), 100);
+
+        // Subject-based rating update via a distinct copy path and for an unavailable occurrence.
+        view.updateTrackRating(QStringLiteral("/music/rated-copy-a.flac"), 80,
+                               QStringLiteral("recording_01testreccanon000000000001"));
+        QCOMPARE(table->model()->index(0, 5).data().toInt(), 80);
+        view.updateTrackRating(QString(), 90, QStringLiteral("recording_01testrecmissing0000000002"));
+        QCOMPARE(table->model()->index(1, 5).data().toInt(), 90);
+
+        // Switch away to the playlist, update ratings via subject, then switch back to verify cached entry updates.
+        view.selectPlaylist(playlistId);
+        QTRY_COMPARE(view.currentPlaylistId(), playlistId);
+        view.updateTrackRating(QStringLiteral("/music/rated-copy-a.flac"), 40,
+                               QStringLiteral("recording_01testreccanon000000000001"));
+        view.updateTrackRating(QString(), 50, QStringLiteral("recording_01testrecmissing0000000002"));
+
+        list->setCurrentRow(queueRow);
+        QTRY_COMPARE(table->model()->rowCount(), 2);
+        QCOMPARE(table->model()->index(0, 5).data().toInt(), 40);
+        QCOMPARE(table->model()->index(1, 5).data().toInt(), 50);
+
+        // Rolling back to Unobserved restores each row's own file tag rating rather than copying the edited file's tag.
+        view.updateTrackRating(QStringLiteral("/music/rated-copy-a.flac"), 80,
+                               QStringLiteral("recording_01testreccanon000000000001"), /*revertToFileTag=*/true);
+        QCOMPARE(table->model()->index(0, 5).data().toInt(), 40);
+        view.updateTrackRating(QStringLiteral("/music/other-copy.flac"), 80,
+                               QStringLiteral("recording_01testrecmissing0000000002"), /*revertToFileTag=*/true);
+        QCOMPARE(table->model()->index(1, 5).data().toInt(), Rating::unset);
+        view.selectPlaylist(playlistId);
+        QTRY_COMPARE(view.currentPlaylistId(), playlistId);
+        list->setCurrentRow(queueRow);
+        QTRY_COMPARE(table->model()->rowCount(), 2);
+        QCOMPARE(table->model()->index(0, 5).data().toInt(), 40);
+        QCOMPARE(table->model()->index(1, 5).data().toInt(), Rating::unset);
+
+        // Clearing the rating updates both the active model and cached saved queue entry.
+        view.updateTrackRating(QStringLiteral("/music/rated-copy-a.flac"), Rating::unset,
+                               QStringLiteral("recording_01testreccanon000000000001"));
+        QCOMPARE(table->model()->index(0, 5).data().toInt(), Rating::unset);
+        view.selectPlaylist(playlistId);
+        QTRY_COMPARE(view.currentPlaylistId(), playlistId);
+        list->setCurrentRow(queueRow);
+        QTRY_COMPARE(table->model()->rowCount(), 2);
+        QCOMPARE(table->model()->index(0, 5).data().toInt(), Rating::unset);
+    }
 };
 
 QTEST_MAIN(PlaylistViewTest)

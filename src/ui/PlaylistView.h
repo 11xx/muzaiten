@@ -108,7 +108,8 @@ public:
     void resetViewSettings();
     void setHeaderHeight(int height);
     void configureMetadataDisplay(QWidget *parent = nullptr);
-    void updateTrackRating(const QString &path, int effectiveRating0To100);
+    void updateTrackRating(const QString &path, int effectiveRating0To100, const QString &recordingSubject = {},
+                           bool revertToFileTag = false);
     // Display-only ordering. The canonical ordinal is always preserved in the
     // DB and shown in the "#" column; sorting only reshuffles how rows are shown.
     enum class SortKey { Ordinal, AddedAt, Title, Artist, Album, Duration, Rating };

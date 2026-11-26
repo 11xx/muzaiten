@@ -67,6 +67,7 @@ private:
     void finishExtensionEnqueue(const muzaiten::domain::CoreCommandOutcome *outcome,
                                bool playNext, const QString &admittedKey, quint64 admittedRevision);
     void syncQueueIdentity();
+    void scheduleCoreSnapshotRefresh();
     void refreshCoreSnapshots();
     bool submitCore(muzaiten::domain::CoreCommand command, bool current = false);
     void saveCoreQueueState();
@@ -93,6 +94,7 @@ private:
     QSet<QString> m_knownCoreOccurrences;
     int m_pendingExtensionEnqueues = 0;
     bool m_deferredQueueSave = false;
+    bool m_coreSnapshotRefreshPending = false;
     bool m_restored = false;
     bool m_suppressPlaylistMirror = false;
     // Empty until the first successful load or admitted structural save.

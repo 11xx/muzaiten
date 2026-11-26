@@ -915,6 +915,7 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                         const auto canonicalId = QString::fromStdString(canonical);
                         track.queueOccurrenceBody = item.coreBody;
                         applyLocalRating(core, track, canonicalId, cancelled);
+                        item.fileRating0To100 = track.rating0To100;
                         item.effectiveRating0To100 = track.effectiveRating0To100;
                         if (track.localFile) {
                             item.status = PlaylistItemStatus::Matched;
@@ -923,6 +924,11 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                             item.localCatalogue = track.localCatalogue;
                             item.trackPath = track.path;
                             snapshot->tracks.insert(item.occurrenceId, std::move(track));
+                        } else {
+                            LocalCatalogueIdentity identity;
+                            identity.recording = item.recordingId;
+                            identity.canonicalRecording = canonicalId;
+                            item.localCatalogue = std::move(identity);
                         }
                     }
                     items.push_back(std::move(item));
@@ -1052,8 +1058,10 @@ Async::RequestId LibraryReader::playlistItems(QObject *context, Async::Revision 
         const auto tracks = stores.library.tracksForPaths(paths);
         if (tracks.size() != items.size())
             throw std::runtime_error("Playlist track lookup returned an incomplete result");
-        for (qsizetype i = 0; i < items.size(); ++i)
+        for (qsizetype i = 0; i < items.size(); ++i) {
+            items[i].fileRating0To100 = tracks.at(i).rating0To100;
             items[i].effectiveRating0To100 = tracks.at(i).effectiveRating0To100;
+        }
         return items;
     }, std::move(done));
 }

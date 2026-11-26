@@ -1022,7 +1022,9 @@ void RatingSyncController::applyViews(const Track &target, const EditKey &key, c
             const QString recSubject = key.subject.startsWith(QLatin1String("file:")) ? QString() : key.subject;
             m_window.m_trackTable->updateTrackRating(path, displayed, hasUser, recSubject);
             m_window.m_queueStore->updateTrackRating(path, displayed, hasUser, /*useFileFallback=*/!coreMode, recSubject);
-            if (m_window.m_playlistView) m_window.m_playlistView->updateTrackRating(path, displayed);
+            const bool revertToFileTag = value.state == PersonalState::Unobserved;
+            if (m_window.m_playlistView)
+                m_window.m_playlistView->updateTrackRating(path, displayed, recSubject, revertToFileTag);
             if (m_window.m_musicExplorerView)
                 m_window.m_musicExplorerView->updateTrackRating(path, displayed, hasUser, recSubject);
             if (m_window.m_libraryFileExplorer)

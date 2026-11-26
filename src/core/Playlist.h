@@ -36,6 +36,7 @@ struct PlaylistItem {
     PlaylistItemStatus status = PlaylistItemStatus::Matched;
     QStringList candidatePaths; // MultiMatch: the import's close candidates,
                                 // shown by the edit modal for a quick pick
+    int fileRating0To100 = Rating::unset;      // underlying file tag rating for Unobserved rollback
     int effectiveRating0To100 = Rating::unset; // transient live/library rating for UI display
     QString occurrenceId, recordingId, boundSourceId;
     std::optional<LocalFileIdentity> localFile;

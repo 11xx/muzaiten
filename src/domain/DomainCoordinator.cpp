@@ -592,6 +592,19 @@ void DomainCoordinator::observeQueueChanges(QObject *receiver, std::function<voi
     queueObserver = std::move(observe);
 }
 
+void DomainCoordinator::observeSavedQueueInvalidation(QObject *receiver, std::function<void(bool)> observe)
+{
+    assertFrontend();
+    Q_ASSERT(receiver && receiver->thread() == thread());
+    savedQueueReceiver = receiver;
+    savedQueueObserver = std::move(observe);
+}
+
+void DomainCoordinator::notifySavedQueueInvalidation(bool immediate)
+{
+    if (savedQueueReceiver && savedQueueObserver) savedQueueObserver(immediate);
+}
+
 void DomainCoordinator::observePlaylistChanges(QObject *receiver, std::function<void()> observe)
 {
     assertFrontend();
@@ -631,15 +644,21 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CoreComm
     const bool affectsBindings = std::holds_alternative<AdmitCatalogue>(command.body)
         || std::holds_alternative<SetOriginTrust>(command.body) || std::holds_alternative<AdmitObservation>(command.body)
         || std::holds_alternative<SplitRatingBinding>(command.body) || std::holds_alternative<ProposeListingLink>(command.body);
+    const bool affectsRatings = std::holds_alternative<EditLocalRating>(command.body)
+        || (std::holds_alternative<EditAnnotation>(command.body)
+            && std::holds_alternative<RatingEdit>(std::get<EditAnnotation>(command.body).value));
     const QPointer interest(requester ? requester : this);
-    reply = [this, life = QPointer(this), interest, reply = std::move(reply), affectsBindings, unpublished,
-             projectEnqueue = std::move(projectEnqueue)](CoreResult<CoreCommandOutcome> result) {
+    reply = [this, life = QPointer(this), interest, reply = std::move(reply), affectsBindings, affectsRatings,
+             unpublished, projectEnqueue = std::move(projectEnqueue)](CoreResult<CoreCommandOutcome> result) {
         if (result && !result->replayed) {
             if (affectsBindings && result->changed) notifyBindingEvidence();
             if (life && result->catalogueChanged) notifyCatalogueChange();
+            const bool refreshedSnapshots = result->queueChanged && result->queueSnapshotsChanged;
             if (life && result->queueChanged && queueReceiver && queueObserver)
                 queueObserver(result->queueSnapshotsChanged);
             if (life && result->playlistChanged && playlistReceiver && playlistObserver) playlistObserver();
+            if (life && !refreshedSnapshots && (result->catalogueChanged || (affectsRatings && result->changed)))
+                notifySavedQueueInvalidation(affectsRatings && !result->catalogueChanged);
         }
         if (life && projectEnqueue)
             projectEnqueue(result ? &*result : (unpublished->committedQueueKey.empty() ? nullptr : unpublished.get()));
@@ -754,8 +773,11 @@ CoreResult<DomainRequest> DomainCoordinator::settleRatingPublication(QObject *re
             (CoreStore &store, const auto &) {
             return store.settleRatingPublication(intent, attempt, state, journal, published.get(), *invalidated, *captured,
                 fileModified, conflictWitness);
-        }, [this, interest, captured, reply = std::move(reply)](CoreResult<RatingPublicationSettlement> result) {
-            if (*captured) notifyBindingEvidence();
+        }, [this, life = QPointer(this), interest, captured, reply = std::move(reply)](CoreResult<RatingPublicationSettlement> result) {
+            if (*captured) {
+                notifyBindingEvidence();
+                if (life) notifySavedQueueInvalidation(false);
+            }
             if (interest && reply) reply(std::move(result));
         }, pendingCore, 0, invalidated);
 }
@@ -906,7 +928,8 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CrossSto
         if (!life) return;
         if (status == Async::Status::Ok && *result && (*result)->coreChanged && !(*result)->replayed) {
             notifyBindingEvidence();
-            notifyCatalogueChange();
+            if (life) notifyCatalogueChange();
+            if (life) notifySavedQueueInvalidation(false);
         }
         if (interest && reply) {
             if (status == Async::Status::Ok) reply(std::move(*result));
@@ -948,10 +971,12 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, ImportPo
         importing.reset();
         if (result && !result->replayed) {
             notifyBindingEvidence();
-            notifyCatalogueChange();
-            if (result->playlists || result->proposals) {
+            if (life) notifyCatalogueChange();
+            if (life && (result->playlists || result->proposals)) {
                 if (playlistReceiver && playlistObserver) playlistObserver();
-                if (queueReceiver && queueObserver) queueObserver(true);
+                if (life && queueReceiver && queueObserver) queueObserver(true);
+            } else if (life) {
+                notifySavedQueueInvalidation(true);
             }
         }
         if (interest && reply) reply(std::move(result));

@@ -1066,6 +1066,8 @@ add_test(NAME test_core_history_desktop COMMAND test_local_file_explorer coreHis
 set_tests_properties(test_core_history_desktop PROPERTIES TIMEOUT 50)
 add_test(NAME test_core_queue_desktop COMMAND test_local_file_explorer coreQueueDesktop)
 set_tests_properties(test_core_queue_desktop PROPERTIES TIMEOUT 50)
+add_test(NAME test_core_queue_ratings COMMAND test_local_file_explorer coreQueueRatingsAndLegacyPaths)
+set_tests_properties(test_core_queue_ratings PROPERTIES TIMEOUT 60)
 add_test(NAME test_checkpoint_queue_listens COMMAND test_local_file_explorer checkpointQueueListens)
 set_tests_properties(test_checkpoint_queue_listens PROPERTIES TIMEOUT 45)
 set_tests_properties(test_local_file_explorer PROPERTIES TIMEOUT 150)

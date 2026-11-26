@@ -377,6 +377,19 @@ constexpr int kPlaylistListMinimumWidth = 180;
 constexpr int kPlaylistItemTableMinimumWidth = 360;
 constexpr int kPlaylistSplitterMinimumTotal = 600;
 
+bool playlistItemMatchesRating(const PlaylistItem &item, const QString &path, const QString &recordingSubject)
+{
+    if (!recordingSubject.isEmpty()) {
+        if (item.recordingId == recordingSubject) return true;
+        if (item.localCatalogue
+            && (item.localCatalogue->recording == recordingSubject
+                || item.localCatalogue->canonicalRecording == recordingSubject
+                || item.localCatalogue->observedRecording == recordingSubject))
+            return true;
+    }
+    return !path.isEmpty() && item.trackPath == path;
+}
+
 } // namespace
 
 class PlaylistListDelegate final : public QStyledItemDelegate {
@@ -692,16 +705,19 @@ public:
         endResetModel();
     }
 
-    void updateRatingForPath(const QString &path, int effectiveRating0To100)
+    void updateRatingForTrack(const QString &path, int effectiveRating0To100, const QString &recordingSubject = {},
+                              bool revertToFileTag = false)
     {
-        if (path.isEmpty()) {
+        if (path.isEmpty() && recordingSubject.isEmpty()) {
             return;
         }
         for (int row = 0; row < m_rows.size(); ++row) {
-            if (m_rows.at(row).trackPath != path) {
+            if (!playlistItemMatchesRating(m_rows.at(row), path, recordingSubject)) {
                 continue;
             }
-            m_rows[row].effectiveRating0To100 = effectiveRating0To100;
+            m_rows[row].effectiveRating0To100 = revertToFileTag
+                ? m_rows.at(row).fileRating0To100
+                : effectiveRating0To100;
             const QModelIndex rating = index(row, RatingColumn);
             emit dataChanged(rating, rating, {Qt::DisplayRole, ItemIdRole, Qt::EditRole});
         }
@@ -1730,44 +1746,55 @@ void PlaylistView::refreshItemRatings()
     }
 }
 
-void PlaylistView::updateTrackRating(const QString &path, int effectiveRating0To100)
+void PlaylistView::updateTrackRating(const QString &path, int effectiveRating0To100, const QString &recordingSubject,
+                                     bool revertToFileTag)
 {
-    if (path.isEmpty()) {
+    if (path.isEmpty() && recordingSubject.isEmpty()) {
         return;
     }
+    const auto resolvedRating = [&](const PlaylistItem &item) {
+        return revertToFileTag ? item.fileRating0To100 : effectiveRating0To100;
+    };
     for (PlaylistItem &item : m_items) {
-        if (item.trackPath == path) {
-            item.effectiveRating0To100 = effectiveRating0To100;
+        if (playlistItemMatchesRating(item, path, recordingSubject)) {
+            item.effectiveRating0To100 = resolvedRating(item);
             if (usesCorePlaylists()) {
                 if (const auto it = m_trackCache.find(item.occurrenceId); it != m_trackCache.end()) {
-                    it->effectiveRating0To100 = effectiveRating0To100;
-                    it->hasUserRating = effectiveRating0To100 >= 0;
+                    it->effectiveRating0To100 = revertToFileTag ? it->rating0To100 : effectiveRating0To100;
+                    it->hasUserRating = !revertToFileTag && effectiveRating0To100 >= 0;
                 }
             }
         }
     }
     for (QVector<PlaylistItem> &items : m_playlistItems) {
         for (PlaylistItem &item : items) {
-            if (item.trackPath == path) {
-                item.effectiveRating0To100 = effectiveRating0To100;
+            if (playlistItemMatchesRating(item, path, recordingSubject)) {
+                item.effectiveRating0To100 = resolvedRating(item);
                 if (usesCorePlaylists()) {
                     if (const auto it = m_trackCache.find(item.occurrenceId); it != m_trackCache.end()) {
-                        it->effectiveRating0To100 = effectiveRating0To100;
-                        it->hasUserRating = effectiveRating0To100 >= 0;
+                        it->effectiveRating0To100 = revertToFileTag ? it->rating0To100 : effectiveRating0To100;
+                        it->hasUserRating = !revertToFileTag && effectiveRating0To100 >= 0;
                     }
                 }
             }
         }
     }
-    if (!usesCorePlaylists()) {
+    for (SavedQueuePlaylistEntry &queue : m_savedQueueEntries) {
+        for (PlaylistItem &item : queue.items) {
+            if (playlistItemMatchesRating(item, path, recordingSubject)) {
+                item.effectiveRating0To100 = resolvedRating(item);
+            }
+        }
+    }
+    if (!usesCorePlaylists() && !path.isEmpty()) {
         // A streaming import refreshes every item's rating from this cache, so it
         // must hold the edit too or the next refresh reverts the shown stars.
         if (const auto it = m_trackCache.find(path); it != m_trackCache.end()) {
-            it->effectiveRating0To100 = effectiveRating0To100;
+            it->effectiveRating0To100 = revertToFileTag ? it->rating0To100 : effectiveRating0To100;
         }
     }
     if (m_itemModel != nullptr) {
-        m_itemModel->updateRatingForPath(path, effectiveRating0To100);
+        m_itemModel->updateRatingForTrack(path, effectiveRating0To100, recordingSubject, revertToFileTag);
     }
 }
 
