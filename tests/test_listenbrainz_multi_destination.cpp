@@ -121,6 +121,8 @@ private slots:
     void clearPendingWhilePostInFlightDoesNotStallSubsequentListens();
     void bridgedRaiseIgnoreTriggerRetainsHttp200WithoutReposting();
     void confirmedOfflineDisconnectRetiresInFlightFailureAcrossBothScrobblers();
+    void pendingMarkOwedReplayRaiseIgnorePreservesNativeObligationThroughSettlement();
+    void mixedBatchRetainsExactDeliveredCountAcrossPartialLocalRetry();
 };
 
 void ListenBrainzMultiDestinationTest::aRejectedTokenDisablesOnlyItsOwnDestination()
@@ -1323,6 +1325,243 @@ void ListenBrainzMultiDestinationTest::confirmedOfflineDisconnectRetiresInFlight
             QCOMPARE(store.sentCount(dst), 1);
             QCOMPARE(disabled.count(), 0);
         }
+    }
+}
+
+void ListenBrainzMultiDestinationTest::pendingMarkOwedReplayRaiseIgnorePreservesNativeObligationThroughSettlement()
+{
+    const QByteArray okXml = QByteArrayLiteral(
+        R"(<lfm status="ok"><scrobbles accepted="2" ignored="0"><scrobble><ignoredMessage code="0"/></scrobble></scrobbles></lfm>)");
+    const QByteArray okJson = QByteArrayLiteral(R"({"status":"ok"})");
+
+    auto execSql = [](const QString &dbPath, const QString &sql) {
+        const QString conn = QStringLiteral("mark-owed-ri-sql-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+        bool ok = false;
+        {
+            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
+            db.setDatabaseName(dbPath);
+            if (db.open()) {
+                QSqlQuery q(db);
+                ok = q.exec(sql);
+                db.close();
+            }
+        }
+        QSqlDatabase::removeDatabase(conn);
+        return ok;
+    };
+    auto pendingOps = [](const QString &dbPath) {
+        const QString conn = QStringLiteral("mark-owed-ri-ops-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+        int count = -1;
+        {
+            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
+            db.setDatabaseName(dbPath);
+            if (db.open()) {
+                QSqlQuery q(db);
+                if (q.exec(QStringLiteral("SELECT COUNT(*) FROM scrobble_bridge_pending_op")) && q.next()) {
+                    count = q.value(0).toInt();
+                }
+                db.close();
+            }
+        }
+        QSqlDatabase::removeDatabase(conn);
+        return count;
+    };
+
+    for (const bool lastfm : {true, false}) {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const StoreFile historyFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite")));
+        const StoreFile ledgerFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("delivery.sqlite")));
+        const QString dst = lastfm ? ListenHistoryStore::LastFm : ListenHistoryStore::ListenBrainz;
+        const Track bridgedTrack = makeTrack(QStringLiteral("MarkOwedBridged"));
+        const Track nativeTrack = makeTrack(QStringLiteral("MarkOwedNative"));
+
+        ListenHistoryStore writer(historyFile.path());
+        QVERIFY(writer.isOpen());
+        const qint64 bridged = writer.recordListen(bridgedTrack, 1700000701, {dst});
+        const qint64 native = writer.recordListen(nativeTrack, 1700000702, {dst});
+        QVERIFY(bridged > 0 && native > 0);
+        {
+            ScrobbleDeliveryStore ledger({ledgerFile, ScrobbleDeliveryStore::legacyGeneration});
+            QVERIFY(ledger.isOpen());
+            QVERIFY(ledger.seedLegacy(bridged, 1700000701, bridgedTrack, dst, false));
+        }
+        writer.setBridgedDeliveriesPath(ledgerFile.path());
+        QCOMPARE(writer.clearPending(dst), 2);
+
+        HoldingHttpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+        const QString baseUrl = QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort());
+
+        LastFmScrobbler fm;
+        ListenBrainzScrobbler lb;
+        QSignalSpy fmFail(&fm, &LastFmScrobbler::submissionFailed);
+        QSignalSpy fmAck(&fm, &LastFmScrobbler::backlogProcessed);
+        QSignalSpy lbFail(&lb, &ListenBrainzScrobbler::submissionFailed);
+        QSignalSpy lbAck(&lb, &ListenBrainzScrobbler::backlogProcessed);
+
+        // Open the worker before the pending mark_owed intent is created.
+        if (lastfm) {
+            fm.setApiEndpoint(QUrl(baseUrl + QStringLiteral("/2.0/")));
+            fm.configure(true, true, QStringLiteral("key"), QStringLiteral("secret"), QStringLiteral("session"),
+                         historyFile, {ledgerFile, {}, true});
+        } else {
+            lb.configure(dst, QStringLiteral("LB"), ListenBrainzUrl::normalizeBase(baseUrl).apiRoot,
+                         true, true, QStringLiteral("tok"), historyFile, {ledgerFile, {}, true});
+        }
+        QTest::qWait(100);
+        QCOMPARE(server.paths.size(), 0);
+
+        // Leave a durable mark_owed intent with native unmaterialized in main.
+        QVERIFY(writer.beginBatch());
+        QCOMPARE(writer.markOwed(dst, {bridged, native}), 2);
+        writer.rollbackBatch();
+        QCOMPARE(pendingOps(ledgerFile.path()), 1);
+
+        if (lastfm) fm.uploadBacklog();
+        else lb.uploadBacklog();
+
+        QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
+        QCOMPARE(server.paths.size(), 1);
+        QVERIFY(server.bodies.first().contains("MarkOwedBridged"));
+        QVERIFY(server.bodies.first().contains("MarkOwedNative"));
+
+        // Suppress only the native INSERT during replay, then release HTTP 200.
+        QVERIFY(execSql(historyFile.path(), QStringLiteral(
+            "CREATE TRIGGER block_native_replay BEFORE INSERT ON listen_deliveries "
+            "WHEN NEW.listen_id = %1 BEGIN SELECT RAISE(IGNORE); END").arg(native)));
+
+        if (lastfm) server.releaseOne(200, "application/xml", okXml);
+        else server.releaseOne(200, "application/json", okJson);
+
+        QTRY_COMPARE_WITH_TIMEOUT(lastfm ? fmFail.count() : lbFail.count(), 1, 10000);
+        QTest::qWait(150);
+        QCOMPARE(lastfm ? fmAck.count() : lbAck.count(), 0);
+        QCOMPARE(pendingOps(ledgerFile.path()), 1);
+        QCOMPARE(server.paths.size(), 1);
+
+        // Lift the trigger and retry settlement locally without re-posting.
+        QVERIFY(execSql(historyFile.path(), QStringLiteral("DROP TRIGGER block_native_replay")));
+        if (lastfm) fm.uploadBacklog();
+        else lb.uploadBacklog();
+
+        QTRY_COMPARE_WITH_TIMEOUT(lastfm ? fmAck.count() : lbAck.count(), 1, 10000);
+        QTest::qWait(150);
+        QCOMPARE(server.paths.size(), 1);
+        QCOMPARE(pendingOps(ledgerFile.path()), 0);
+        const int reportedSent = lastfm ? fmAck.first().at(0).toInt() : lbAck.first().at(1).toInt();
+        QCOMPARE(reportedSent, 2);
+
+        ListenHistoryStore verify(historyFile.path());
+        QVERIFY(verify.isOpen());
+        QVERIFY(verify.bindBridgedDeliveries(ledgerFile.path()));
+        QCOMPARE(verify.pendingCount(dst), 0);
+        QCOMPARE(verify.sentCount(dst), 2);
+    }
+}
+
+void ListenBrainzMultiDestinationTest::mixedBatchRetainsExactDeliveredCountAcrossPartialLocalRetry()
+{
+    const QByteArray okXml = QByteArrayLiteral(
+        R"(<lfm status="ok"><scrobbles accepted="2" ignored="0"><scrobble><ignoredMessage code="0"/></scrobble></scrobbles></lfm>)");
+    const QByteArray okJson = QByteArrayLiteral(R"({"status":"ok"})");
+
+    auto execSql = [](const QString &dbPath, const QString &sql) {
+        const QString conn = QStringLiteral("mixed-count-sql-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+        bool ok = false;
+        {
+            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
+            db.setDatabaseName(dbPath);
+            if (db.open()) {
+                QSqlQuery q(db);
+                ok = q.exec(sql);
+                db.close();
+            }
+        }
+        QSqlDatabase::removeDatabase(conn);
+        return ok;
+    };
+
+    for (const bool lastfm : {false, true}) {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const StoreFile historyFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite")));
+        const StoreFile ledgerFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("delivery.sqlite")));
+        const QString dst = lastfm ? ListenHistoryStore::LastFm : ListenHistoryStore::ListenBrainz;
+        const Track bridgedTrack = makeTrack(QStringLiteral("MixedBridged"));
+        const Track nativeTrack = makeTrack(QStringLiteral("MixedNative"));
+
+        ListenHistoryStore store(historyFile.path());
+        QVERIFY(store.isOpen());
+        const qint64 bridged = store.recordListen(bridgedTrack, 1700000801, {dst});
+        const qint64 native = store.recordListen(nativeTrack, 1700000802, {dst});
+        QVERIFY(bridged > 0 && native > 0);
+        {
+            ScrobbleDeliveryStore ledger({ledgerFile, ScrobbleDeliveryStore::legacyGeneration});
+            QVERIFY(ledger.isOpen());
+            QVERIFY(ledger.seedLegacy(bridged, 1700000801, bridgedTrack, dst, false));
+        }
+
+        // Suppress only the native sent UPDATE while letting the bridged
+        // delivery acknowledgement commit cleanly.
+        QVERIFY(execSql(historyFile.path(), QStringLiteral(
+            "CREATE TRIGGER skip_native_sent BEFORE UPDATE OF sent ON listen_deliveries "
+            "BEGIN SELECT RAISE(IGNORE); END")));
+
+        HoldingHttpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+        const QString baseUrl = QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort());
+
+        LastFmScrobbler fm;
+        ListenBrainzScrobbler lb;
+        QSignalSpy fmFail(&fm, &LastFmScrobbler::submissionFailed);
+        QSignalSpy fmAck(&fm, &LastFmScrobbler::backlogProcessed);
+        QSignalSpy lbFail(&lb, &ListenBrainzScrobbler::submissionFailed);
+        QSignalSpy lbAck(&lb, &ListenBrainzScrobbler::backlogProcessed);
+
+        if (lastfm) {
+            fm.setApiEndpoint(QUrl(baseUrl + QStringLiteral("/2.0/")));
+            fm.configure(true, true, QStringLiteral("key"), QStringLiteral("secret"), QStringLiteral("session"),
+                         historyFile, {ledgerFile, {}, true});
+        } else {
+            lb.configure(dst, QStringLiteral("LB"), ListenBrainzUrl::normalizeBase(baseUrl).apiRoot,
+                         true, true, QStringLiteral("tok"), historyFile, {ledgerFile, {}, true});
+        }
+
+        QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
+        QCOMPARE(server.paths.size(), 1);
+        QVERIFY(server.bodies.first().contains("MixedBridged"));
+        QVERIFY(server.bodies.first().contains("MixedNative"));
+
+        if (lastfm) server.releaseOne(200, "application/xml", okXml);
+        else server.releaseOne(200, "application/json", okJson);
+
+        QTRY_COMPARE_WITH_TIMEOUT(lastfm ? fmFail.count() : lbFail.count(), 1, 10000);
+        QTest::qWait(150);
+        QCOMPARE(lastfm ? fmAck.count() : lbAck.count(), 0);
+        QCOMPARE(server.paths.size(), 1);
+
+        // Lift the native write refusal and retry local settlement.
+        QVERIFY(execSql(historyFile.path(), QStringLiteral("DROP TRIGGER skip_native_sent")));
+        if (lastfm) fm.uploadBacklog();
+        else lb.uploadBacklog();
+
+        QTRY_COMPARE_WITH_TIMEOUT(lastfm ? fmAck.count() : lbAck.count(), 1, 10000);
+        QTest::qWait(150);
+        QCOMPARE(server.paths.size(), 1);
+        QCOMPARE(lastfm ? fmAck.count() : lbAck.count(), 1);
+        const int reportedSent = lastfm ? fmAck.first().at(0).toInt() : lbAck.first().at(1).toInt();
+        const int reportedSkipped = lastfm ? fmAck.first().at(1).toInt() : lbAck.first().at(2).toInt();
+        const int reportedRemaining = lastfm ? fmAck.first().at(2).toInt() : lbAck.first().at(3).toInt();
+        QCOMPARE(reportedSent, 2);
+        QCOMPARE(reportedSkipped, 0);
+        QCOMPARE(reportedRemaining, 0);
+
+        ListenHistoryStore verify(historyFile.path());
+        QVERIFY(verify.isOpen());
+        QVERIFY(verify.bindBridgedDeliveries(ledgerFile.path()));
+        QCOMPARE(verify.pendingCount(dst), 0);
+        QCOMPARE(verify.sentCount(dst), 2);
     }
 }
 

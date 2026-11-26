@@ -270,12 +270,12 @@ void ListenBrainzScrobbler::uploadBacklog()
         }
         if (!skippedIds.isEmpty()) {
             int skippedSettled = 0;
-            if (m_history.settleDelivered(m_destinationId, skippedIds, &skippedSettled)
-                == DeliverySettlement::Failed) {
-                return;
-            }
+            const auto skippedOutcome = m_history.settleDelivered(m_destinationId, skippedIds, &skippedSettled);
             if (skippedSettled > 0) {
                 emit backlogProcessed(m_destinationId, 0, skippedSettled, m_history.pendingCount(m_destinationId));
+            }
+            if (skippedOutcome == DeliverySettlement::Failed) {
+                return;
             }
         }
         if (skippedIds.isEmpty() && listens.isEmpty()) {
@@ -501,11 +501,13 @@ void ListenBrainzScrobbler::settleCompletedListen()
     if (!inFlight || !inFlight->completed.has_value()) {
         return;
     }
-    const CompletedListenOutcome outcome = *inFlight->completed;
+    auto &outcome = *inFlight->completed;
     const int status = outcome.status;
     const QString errorString = QString::number(static_cast<int>(outcome.networkError));
     const bool ok = outcome.networkError == QNetworkReply::NoError && status >= 200 && status < 300;
     if (!ok) {
+        const bool hasRateLimitResetIn = outcome.hasRateLimitResetIn;
+        const qint64 rateLimitResetInSecs = outcome.rateLimitResetInSecs;
         if (m_inFlightListen == inFlight) {
             m_inFlightListen.reset();
         }
@@ -517,8 +519,8 @@ void ListenBrainzScrobbler::settleCompletedListen()
             return;
         }
         if (status == 429) {
-            m_retryTimer->start(outcome.hasRateLimitResetIn
-                ? static_cast<int>((std::min<qint64>(outcome.rateLimitResetInSecs, 86400) + 1) * 1000) : 60000);
+            m_retryTimer->start(hasRateLimitResetIn
+                ? static_cast<int>((std::min<qint64>(rateLimitResetInSecs, 86400) + 1) * 1000) : 60000);
             return;
         }
         emit submissionFailed(m_destinationId, message);
@@ -537,19 +539,27 @@ void ListenBrainzScrobbler::settleCompletedListen()
     if (m_enabled && m_retryTimer->interval() != 60000) {
         m_retryTimer->start(60000);
     }
-    if (!outcome.submittedIds.isEmpty()) {
-        int settledCount = 0;
-        if (!m_history.ensureOpen()
-            || m_history.settleDelivered(m_destinationId, outcome.submittedIds, &settledCount)
-                == DeliverySettlement::Failed) {
-            emit submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
-            return;
+    if (!outcome.submittedIds.isEmpty() || outcome.settledCount > 0) {
+        if (!outcome.submittedIds.isEmpty()) {
+            int settledNow = 0;
+            QStringList remainingIds = outcome.submittedIds;
+            if (!m_history.ensureOpen()
+                || m_history.settleDelivered(m_destinationId, outcome.submittedIds, &settledNow, &remainingIds)
+                    == DeliverySettlement::Failed) {
+                outcome.settledCount += settledNow;
+                outcome.submittedIds = std::move(remainingIds);
+                emit submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
+                return;
+            }
+            outcome.settledCount += settledNow;
+            outcome.submittedIds.clear();
         }
+        const int totalSettled = outcome.settledCount;
         if (m_inFlightListen == inFlight) {
             m_inFlightListen.reset();
         }
-        if (settledCount > 0) {
-            emit backlogProcessed(m_destinationId, settledCount, 0,
+        if (totalSettled > 0) {
+            emit backlogProcessed(m_destinationId, totalSettled, 0,
                                   m_history.pendingCount(m_destinationId));
         }
         // Keep draining until the backlog is empty.

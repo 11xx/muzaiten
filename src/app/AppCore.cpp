@@ -1066,8 +1066,13 @@ void AppCore::removeScrobbleDestination(const QString &id)
 
     m_removingScrobblers.insert(id);
     emit scrobbleRemovalChanged(id, {Stage::Removing});
-    const auto finish = [this, id](ScrobbleRemovalStatus status) {
+    const auto finish = [this, id](ScrobbleRemovalStatus status, bool syncDisconnected = false) {
         m_removingScrobblers.remove(id);
+        if (syncDisconnected) {
+            if (const auto *destination = m_configuredScrobblers.find(id)) {
+                configureScrobbleDestination(*destination, /*preserveSameRouteInFlight=*/false);
+            }
+        }
         emit scrobbleRemovalChanged(id, status);
     };
     disconnectScrobbleCredential(id, [this, id, finish](Result result) {
@@ -1078,7 +1083,7 @@ void AppCore::removeScrobbleDestination(const QString &id)
         }
         const auto remove = [this, id, finish](bool cleaned) {
             if (!cleaned) {
-                finish({Stage::HistoryFailed});
+                finish({Stage::HistoryFailed}, /*syncDisconnected=*/true);
                 return;
             }
             auto destinations = scrobbleDestinations();
@@ -1091,7 +1096,7 @@ void AppCore::removeScrobbleDestination(const QString &id)
             destinations.items.removeAll(removed);
             const auto key = ScrobbleDestinationConfig::documentSettingKey();
             if (!scrobbleSettings().setSetting(key, ScrobbleDestinationConfig::toJson(destinations))) {
-                finish({Stage::ConfigurationFailed});
+                finish({Stage::ConfigurationFailed}, /*syncDisconnected=*/true);
                 return;
             }
             reconfigureScrobblers();
@@ -1103,7 +1108,7 @@ void AppCore::removeScrobbleDestination(const QString &id)
                     scrobbleSettings().setSetting(key, ScrobbleDestinationConfig::toJson(latest));
                     reconfigureScrobblers();
                 }
-                finish({saved ? Stage::Removed : Stage::ConfigurationFailed});
+                finish({saved ? Stage::Removed : Stage::ConfigurationFailed}, /*syncDisconnected=*/!saved);
             });
         };
         if (m_delivery) {
@@ -1114,6 +1119,20 @@ void AppCore::removeScrobbleDestination(const QString &id)
                 [remove](Async::Result<qint64> cleaned) { remove(cleaned.ok()); });
         }
     });
+}
+
+void AppCore::retireScrobbleInFlight(const QString &id)
+{
+    if (m_shutdownStarted) return;
+    if (id == ScrobbleDestinationConfig::lastFmId()) {
+        if (m_lastFmScrobbler) {
+            QMetaObject::invokeMethod(m_lastFmScrobbler, &LastFmScrobbler::retireInFlight, Qt::QueuedConnection);
+        }
+        return;
+    }
+    if (m_listenBrainzHub) {
+        m_listenBrainzHub->retireInFlight(id);
+    }
 }
 
 void AppCore::invalidateScrobbleDestination(const QString &id)
@@ -1156,14 +1175,11 @@ void AppCore::reconfigureScrobblers()
 
 void AppCore::configureScrobbleDestination(const ScrobbleDestination &destination, bool preserveSameRouteInFlight)
 {
-    if (m_shutdownStarted || m_removingScrobblers.contains(destination.id)) return;
+    if (m_shutdownStarted) return;
     if (!preserveSameRouteInFlight) {
-        if (destination.type == ScrobbleDestination::Type::LastFm) {
-            QMetaObject::invokeMethod(m_lastFmScrobbler, &LastFmScrobbler::retireInFlight, Qt::QueuedConnection);
-        } else {
-            m_listenBrainzHub->retireInFlight(destination.id);
-        }
+        retireScrobbleInFlight(destination.id);
     }
+    if (m_removingScrobblers.contains(destination.id)) return;
     const auto permit = m_scrobbleSessions->epoch(destination.id);
     const auto configured = [this, destination, permit, preserveSameRouteInFlight](ScrobbleSessions::Result result, QByteArrayView value) {
         const auto *active = m_configuredScrobblers.find(destination.id);
@@ -1208,6 +1224,8 @@ void AppCore::scrobbleCredentialStatus(const QString &id, ScrobbleCredentialRepl
         auto status = m_scrobbleSessions->status(id);
         if ((hadBackend || status.backend) && result != Result::Ok && result != Result::Busy && result != Result::Cancelled)
             invalidateScrobbleDestination(id);
+        if (hadBackend && !status.backend && result == Result::Missing)
+            retireScrobbleInFlight(id);
         status.result = result;
         reply(status);
     });
@@ -1249,6 +1267,9 @@ void AppCore::disconnectScrobbleCredential(const QString &id, ScrobbleSessions::
     invalidateScrobbleDestination(id);
     m_scrobbleSessions->disconnect(id, [this, id, done = std::move(done)](Result result) {
         if (result == Result::Ok) {
+            // Retire any in-flight submission as soon as credential deletion is
+            // confirmed, independently of History cleanup or destination removal.
+            retireScrobbleInFlight(id);
             if (id == ScrobbleDestinationConfig::lastFmId()) {
                 scrobbleSettings().removeSetting(QStringLiteral("lastfm.username"));
                 auto destinations = scrobbleDestinations();
@@ -1258,6 +1279,9 @@ void AppCore::disconnectScrobbleCredential(const QString &id, ScrobbleSessions::
             }
             finishScrobbleCredentialChange(id, /*preserveSameRouteInFlight=*/false);
         } else {
+            if (m_scrobbleSessions->hasConfirmedPendingDisconnect(id)) {
+                retireScrobbleInFlight(id);
+            }
             restoreScrobblePermit(id);
         }
         done(result);

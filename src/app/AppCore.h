@@ -350,6 +350,7 @@ private:
     void finishFeatureIndexMaintenance(const QString &failure);
     void setupMprisWiring();
     void configureScrobbleDestination(const ScrobbleDestination &destination, bool preserveSameRouteInFlight = false);
+    void retireScrobbleInFlight(const QString &id);
     void invalidateScrobbleDestination(const QString &id);
     void restoreScrobblePermit(const QString &id);
     void finishScrobbleCredentialChange(const QString &id, bool preserveSameRouteInFlight);

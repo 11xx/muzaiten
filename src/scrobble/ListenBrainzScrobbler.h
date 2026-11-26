@@ -105,6 +105,7 @@ private:
     };
     struct CompletedListenOutcome {
         QStringList submittedIds;
+        int settledCount = 0;
         int status = 0;
         QNetworkReply::NetworkError networkError = QNetworkReply::NoError;
         bool hasRateLimitResetIn = false;

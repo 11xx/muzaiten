@@ -282,9 +282,18 @@ void ScrobbleSessions::finishMutation(const QString &id, const Done &done, Resul
     done(result);
 }
 
+bool ScrobbleSessions::hasConfirmedPendingDisconnect(const QString &id) const
+{
+    const auto it = m_pendingDisconnects.constFind(id);
+    return it != m_pendingDisconnects.cend() && it->deleted;
+}
+
 void ScrobbleSessions::adopt(const QString &id, Backend backend, Done done)
 {
-    if (backend == Backend::SessionMemory || m_routes.contains(id)) { done(Result::Conflict); return; }
+    if (backend == Backend::SessionMemory || m_routes.contains(id) || m_pendingDisconnects.contains(id)) {
+        done(Result::Conflict);
+        return;
+    }
     const auto value = secret(legacy(id));
     if (!value) { done(Result::Missing); return; }
     copy(id, backend, value, true, std::move(done), {}, status(id).account);
@@ -292,23 +301,57 @@ void ScrobbleSessions::adopt(const QString &id, Backend backend, Done done)
 
 void ScrobbleSessions::store(const QString &id, Backend backend, Value value, Done done, Epoch auth, QString account)
 {
-    if (const auto pendingIt = m_pendingDisconnects.constFind(id);
-        pendingIt != m_pendingDisconnects.cend() && pendingIt->deleted) {
+    if (!m_ready || legacyKey(id).isEmpty()) { done(Result::Unavailable); return; }
+    if (!value) { done(Result::Missing); return; }
+    if (const auto pendingIt = m_pendingDisconnects.constFind(id); pendingIt != m_pendingDisconnects.cend()) {
         if (!startMutation(id, done)) return;
-        const bool clearLegacy = pendingIt->clearLegacy;
-        const bool routeAlreadyDisconnected = !pendingIt->backend && !route(id).backend && m_routes.contains(id);
-        auto resume = [this, id, backend, value = std::move(value), done = std::move(done),
-                       auth = std::move(auth), account = std::move(account)](Result r) mutable {
-            m_mutating.remove(id);
-            if (r != Result::Ok) { done(Result::Unavailable); return; }
-            store(id, backend, std::move(value), std::move(done), std::move(auth), std::move(account));
-        };
-        if (routeAlreadyDisconnected) completeLegacyDisconnectCleanup(id, clearLegacy, std::move(resume));
-        else finalizePendingDisconnect(id, clearLegacy, std::move(resume));
+        const auto pending = *pendingIt;
+        const auto selected = route(id);
+        if (pending.deleted || !pending.backend || !selected.backend
+            || *selected.backend != *pending.backend || selected.slot != pending.slot) {
+            auto resume = [this, id, backend, value = std::move(value), done = std::move(done),
+                           auth = std::move(auth), account = std::move(account)](Result r) mutable {
+                m_mutating.remove(id);
+                if (r != Result::Ok) { done(Result::Unavailable); return; }
+                store(id, backend, std::move(value), std::move(done), std::move(auth), std::move(account));
+            };
+            if (!pending.backend && !selected.backend && m_routes.contains(id)) {
+                completeLegacyDisconnectCleanup(id, pending.clearLegacy, std::move(resume));
+            } else {
+                finalizePendingDisconnect(id, pending.clearLegacy, std::move(resume));
+            }
+            return;
+        }
+        // Reconcile an indeterminate backend delete before replacing the route
+        // so confirmed deletions finish recorded legacy cleanup and pre-delete
+        // interruptions preserve the existing credential.
+        request(id, selected, Operation::Get, {},
+                [this, id, backend, value = std::move(value), done = std::move(done),
+                 auth, account = std::move(account), clearLegacy = pending.clearLegacy](Result result, QByteArrayView) mutable {
+            if (result == Result::Missing) {
+                finalizePendingDisconnect(id, clearLegacy,
+                    [this, id, backend, value = std::move(value), done = std::move(done),
+                     auth = std::move(auth), account = std::move(account)](Result r) mutable {
+                        m_mutating.remove(id);
+                        if (r != Result::Ok) { done(Result::Unavailable); return; }
+                        store(id, backend, std::move(value), std::move(done), std::move(auth), std::move(account));
+                    });
+                return;
+            }
+            if (result == Result::Ok) {
+                if (!clearPendingDisconnect(id)) {
+                    finishMutation(id, done, Result::Unavailable);
+                    return;
+                }
+                m_mutating.remove(id);
+                store(id, backend, std::move(value), std::move(done), std::move(auth), std::move(account));
+                return;
+            }
+            finishMutation(id, done, result);
+        }, auth);
         return;
     }
     const auto selected = route(id);
-    if (!value) { done(Result::Missing); return; }
     if ((selected.backend && backend != selected.backend)
         || (!m_routes.contains(id) && !legacy(id).isEmpty())) { done(Result::Conflict); return; }
     copy(id, backend, std::move(value), false, std::move(done), std::move(auth), std::move(account));

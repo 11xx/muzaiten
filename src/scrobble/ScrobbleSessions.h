@@ -46,6 +46,7 @@ public:
     void invalidateAll();
     Epoch epoch(const QString &id);
     bool busy(const QString &id) const { return m_mutating.contains(id); }
+    bool hasConfirmedPendingDisconnect(const QString &id) const;
 
 private:
     struct Route {

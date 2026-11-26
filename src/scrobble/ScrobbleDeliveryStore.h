@@ -87,7 +87,7 @@ public:
     bool isOpen() const;
     QList<ScrobbleDeliveryStore::Listen> unsent(const QString &destination, int limit) const;
     DeliverySettlement settleDelivered(const QString &destination, const QStringList &ids,
-                                       int *settledCount = nullptr);
+                                       int *settledCount = nullptr, QStringList *remainingIds = nullptr);
     bool markSent(const QString &destination, const QStringList &ids);
     int pendingCount(const QString &destination) const;
 
