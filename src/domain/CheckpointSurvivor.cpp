@@ -1803,6 +1803,8 @@ void projectCutForStore(ScratchCompare &scratch, SurvivorStoreKind store, std::s
     };
     std::map<std::pair<std::string, RowId>, CutInertRowKey> cutInertRows;
     std::set<std::string> cutReferencedTargets;
+    std::map<std::string, Bytes> cutListens;
+    std::vector<std::pair<std::string, std::string>> cutListenWitnesses;
     while (rows.next()) {
         checkStop(cancelled);
         const auto seg = rows.integer(0);
@@ -2019,16 +2021,9 @@ void projectCutForStore(ScratchCompare &scratch, SurvivorStoreKind store, std::s
                 continue;
             }
             if (extName == occurrenceKind) {
-                const auto &about = items(member(body, "about"));
-                const auto occ = textMember(body, "value");
-                if (about.size() == 1 && !occ.empty()) {
-                    cutReferencedTargets.emplace(occ);
-                    if (store == SurvivorStoreKind::History) {
-                        write(scratch.db, R"(INSERT INTO listen_fallback VALUES(0,?1,?2)
-                            ON CONFLICT(side,listen_id) DO UPDATE SET occurrence=excluded.occurrence)",
-                            asText(about[0]), occ);
-                    }
-                }
+                auto [listenId, occId] = validateListenOccurrenceWitness(body, CoreErrorCode::RecoveryRequired);
+                cutReferencedTargets.insert(occId);
+                cutListenWitnesses.emplace_back(std::move(listenId), std::move(occId));
                 continue;
             }
             if (extName.starts_with(eventPrefix)) {
@@ -2074,7 +2069,17 @@ void projectCutForStore(ScratchCompare &scratch, SurvivorStoreKind store, std::s
         }
 
         if (kind == Listen) {
-            const auto listenBody = decodeRecord(raw);
+            const auto listenId = std::string(id);
+            Bytes listenBytes(raw.begin(), raw.end());
+            if (const auto it = cutListens.find(listenId); it != cutListens.end() && it->second != listenBytes) {
+                auto earlier = decodeRecord(it->second);
+                auto incoming = decodeRecord(listenBytes);
+                joinImmutableRecord(Listen, earlier, incoming);
+                it->second = encodeRecord(earlier);
+            } else {
+                cutListens.emplace(listenId, std::move(listenBytes));
+            }
+            const auto listenBody = decodeRecord(cutListens.at(listenId));
             if (const auto occ = textMember(listenBody, "occurrence"); !occ.empty())
                 cutReferencedTargets.emplace(occ);
         }
@@ -2425,19 +2430,53 @@ void projectCutForStore(ScratchCompare &scratch, SurvivorStoreKind store, std::s
         }
 
         std::set<std::string> cutCovered = cutProposalCovered;
+        std::set<std::string> cutHeldOccurrences;
         {
             Query secRows(scratch.db, "SELECT kind,body FROM section_row WHERE side=0 AND kind<>?1",
                 static_cast<RowId>(Section));
             while (secRows.next()) {
                 stopFn();
-                collectSectionRecordIds(static_cast<RecordKind>(secRows.integer(0)),
-                    decodeRecord(secRows.bytes(1)), cutCovered);
+                const auto rk = static_cast<RecordKind>(secRows.integer(0));
+                const auto decoded = decodeRecord(secRows.bytes(1));
+                collectSectionRecordIds(rk, decoded, cutCovered);
+                if (rk == Occurrence || rk == Former) {
+                    if (const auto occId = textMember(decoded, "id"); !occId.empty())
+                        cutHeldOccurrences.emplace(occId);
+                }
             }
             Query retRows(scratch.db, "SELECT kind,body FROM retired_row WHERE side=0");
             while (retRows.next()) {
                 stopFn();
-                collectSectionRecordIds(static_cast<RecordKind>(retRows.integer(0)),
-                    decodeRecord(retRows.bytes(1)), cutCovered);
+                const auto rk = static_cast<RecordKind>(retRows.integer(0));
+                const auto decoded = decodeRecord(retRows.bytes(1));
+                collectSectionRecordIds(rk, decoded, cutCovered);
+                if (rk == Occurrence || rk == Former) {
+                    if (const auto occId = textMember(decoded, "id"); !occId.empty())
+                        cutHeldOccurrences.emplace(occId);
+                }
+            }
+        }
+
+        {
+            std::map<std::string, std::string> checkedListenWitnesses;
+            for (const auto &[listenId, occId] : cutListenWitnesses) {
+                stopFn();
+                const auto listenIt = cutListens.find(listenId);
+                if (listenIt == cutListens.end())
+                    fail(CoreErrorCode::RecoveryRequired, "Recovery occurrence has no held listen");
+                const auto listenBody = decodeRecord(listenIt->second);
+                const auto *standard = member(listenBody, "occurrence");
+                if (standard && !marked(standard) && asText(*standard) != occId)
+                    fail(CoreErrorCode::RecoveryRequired, "Recovery occurrence disagrees with the standard listen");
+                if (!cutHeldOccurrences.contains(occId))
+                    fail(CoreErrorCode::RecoveryRequired, "Recovery occurrence has no held place");
+                const auto [seenIt, seenInserted] = checkedListenWitnesses.try_emplace(listenId, occId);
+                if (!seenInserted && seenIt->second != occId)
+                    fail(CoreErrorCode::RecoveryRequired, "Recovery listen has contradictory occurrence witnesses");
+                if (store == SurvivorStoreKind::History) {
+                    write(scratch.db, "INSERT OR IGNORE INTO listen_fallback VALUES(0,?1,?2)",
+                        listenId, occId);
+                }
             }
         }
 

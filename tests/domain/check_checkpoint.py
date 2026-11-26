@@ -5132,6 +5132,299 @@ def retired_section_lineage_and_archive_integrity(root):
         inspect_lone_core(f61_app, f61_mut, f"f61-{case_name}-core", status=1, contains=expected_err)
         inspect_lone_history(f61_app, f61_mut, f"f61-{case_name}-hist", status=1, contains=expected_err)
 
+    # 62. Equal-revision/order activation compares full canonical control bodies:
+    # strictly enriching prior trace metadata (such as trace.added_at) reconciles
+    # into live playlist history, while conflicting trace metadata is preserved
+    # as a validated competing order proposal across backup, survivor inspection,
+    # compaction, and own restore.
+    def activate_into(source_app, target_app, label, op_id):
+        src_sum = source_app.write()
+        src_tip = point(src_sum)
+        make_private_tree(target_app.profile)
+        act = json.loads(run(
+            ctl, "checkpoint", "activate", source_app.folder, *lineage(src_sum),
+            src_tip["generation"], src_tip["sha256"],
+            target_app.profile, target_app.generation, op_id,
+            "--own-library", "--keep-separate",
+            env=dict(os.environ, MUZAITEN_STATE_ROOT=str(target_app.profile)),
+        ))
+        gen = act["installed"]["installation"]
+        out_ckpt = base_dir / f"{label}-post-ckpt"
+        out_ckpt.mkdir(mode=0o700)
+        inst = Installation.__new__(Installation)
+        inst.profile = target_app.profile
+        inst.generation = gen
+        inst.folder = out_ckpt
+        inst.env = dict(os.environ, MUZAITEN_STATE_ROOT=str(target_app.profile), MUZAITEN_STORE_GENERATION=gen)
+        return inst
+
+    def fresh_source(label):
+        ckpt = base_dir / f"{label}-ckpt"
+        ckpt.mkdir(mode=0o700)
+        return Installation(base_dir / f"{label}-profile", ckpt)
+
+    f62_prior_controls = deepcopy(full_controls)
+    f62_prior_controls[6]["trace"]["added_at"] = [
+        {"episode": 0, "version": 0, "position": 1, "text": "prior-only timestamp"}
+    ]
+    f62_prior_doc = make_mlb("f62-prior", 620, active_section, f62_prior_controls, shared=shared_rec)
+    f62_thin_doc = make_mlb("f62-thin", 621, active_section, full_controls, shared=shared_rec)
+
+    f62_used_a = new_app("f62-used-a")
+    f62_src_a = fresh_source("f62-src-a")
+    assert imp(f62_used_a, f62_prior_doc)["playlists"] == 1
+    assert imp(f62_src_a, f62_thin_doc)["playlists"] == 1
+    assert f62_used_a.write()["published"]
+    f62_inst_a = activate_into(f62_src_a, f62_used_a, "f62-a", "op-f62-a")
+    with closing(sqlite3.connect(core_path(f62_inst_a))) as db:
+        assert db.execute("SELECT count(*) FROM ops_portable_proposal_record").fetchone()[0] == 0
+        assert db.execute(
+            "SELECT count(*) FROM playlist_history WHERE instr(body, cast('prior-only timestamp' as blob)) > 0"
+        ).fetchone()[0] == 1
+    f62_sum_a = f62_inst_a.write()
+    assert f62_sum_a["published"]
+    assert any("prior-only timestamp" in str(r) for r in f62_inst_a.dump(f62_sum_a))
+    for surv_fn, side in ((inspect_lone_core, "core"), (inspect_lone_history, "hist")):
+        rep = surv_fn(f62_inst_a, f62_sum_a, f"f62-a-{side}")
+        assert rep["relation"] == "at_cut" and rep["changes"] == [], (side, rep)
+    f62_comp_a = f62_inst_a.write("compact")
+    assert f62_comp_a["published"]
+    f62_r_a = base_dir / "f62-a-restored"
+    f62_rr_a = restore_pair(f62_inst_a, f62_comp_a, f62_r_a, "op-f62-a-restore")
+    with closing(sqlite3.connect(
+        f62_r_a / "data" / "generations" / f62_rr_a["installed"]["installation"] / "core.sqlite"
+    )) as db:
+        assert db.execute(
+            "SELECT count(*) FROM playlist_history WHERE instr(body, cast('prior-only timestamp' as blob)) > 0"
+        ).fetchone()[0] == 1
+
+    f62_src_conflict_controls = deepcopy(full_controls)
+    f62_src_conflict_controls[6]["trace"]["added_at"] = [
+        {"episode": 0, "version": 0, "position": 1, "text": "source-only timestamp"}
+    ]
+    f62_src_conflict_doc = make_mlb("f62-src-conflict", 622, active_section, f62_src_conflict_controls, shared=shared_rec)
+    f62_used_b = new_app("f62-used-b")
+    f62_src_b = fresh_source("f62-src-b")
+    assert imp(f62_used_b, f62_prior_doc)["playlists"] == 1
+    assert imp(f62_src_b, f62_src_conflict_doc)["playlists"] == 1
+    assert f62_used_b.write()["published"]
+    f62_inst_b = activate_into(f62_src_b, f62_used_b, "f62-b", "op-f62-b")
+    with closing(sqlite3.connect(core_path(f62_inst_b))) as db:
+        assert db.execute(
+            "SELECT count(*) FROM playlist_history WHERE instr(body, cast('source-only timestamp' as blob)) > 0"
+        ).fetchone()[0] == 1
+        assert db.execute(
+            "SELECT count(*) FROM ops_portable_proposal_record WHERE instr(body, cast('prior-only timestamp' as blob)) > 0"
+        ).fetchone()[0] == 1
+    f62_sum_b = f62_inst_b.write()
+    assert f62_sum_b["published"]
+    for surv_fn, side in ((inspect_lone_core, "core"), (inspect_lone_history, "hist")):
+        rep = surv_fn(f62_inst_b, f62_sum_b, f"f62-b-{side}")
+        assert rep["relation"] == "at_cut" and rep["changes"] == [], (side, rep)
+    f62_comp_b = f62_inst_b.write("compact")
+    assert f62_comp_b["published"]
+    f62_r_b = base_dir / "f62-b-restored"
+    f62_rr_b = restore_pair(f62_inst_b, f62_comp_b, f62_r_b, "op-f62-b-restore")
+    with closing(sqlite3.connect(
+        f62_r_b / "data" / "generations" / f62_rr_b["installed"]["installation"] / "core.sqlite"
+    )) as db:
+        assert db.execute(
+            "SELECT count(*) FROM playlist_history WHERE instr(body, cast('source-only timestamp' as blob)) > 0"
+        ).fetchone()[0] == 1
+        assert db.execute(
+            "SELECT count(*) FROM ops_portable_proposal_record WHERE instr(body, cast('prior-only timestamp' as blob)) > 0"
+        ).fetchone()[0] == 1
+
+    # 63. Activating an active historyless checkpoint over a retired prior
+    # playlist with archived full-history controls preserves all prior controls
+    # (for both equal-revision and distinct-revision retirements) across
+    # activation, backup, lone Core/History inspection, compaction, and restore.
+    f63_other_sec = {k: v for k, v in active_section.items() if k != "history"}
+    f63_other_sec["revision"] = rev_77
+    f63_other_place = deepcopy(full_controls[0])
+    f63_other_place["occurrence"]["id"] = occ_other
+    f63_src_doc = make_mlb("f63-src", 630, f63_other_sec, [f63_other_place], shared=shared_rec)
+    for case_name, ret_rev, doc_num in (("equal-rev", rev_2, 631), ("distinct-rev", rev_99, 633)):
+        f63_used = new_app(f"f63-used-{case_name}")
+        f63_src = fresh_source(f"f63-src-{case_name}")
+        f63_prior = make_mlb(f"f63-prior-{case_name}", doc_num, active_section, full_controls, shared=shared_rec)
+        f63_ret = make_mlb(f"f63-ret-{case_name}", doc_num + 1, retired_sec(rev=ret_rev), parents=[f63_prior])
+        assert imp(f63_used, f63_prior, f63_ret)["playlists"] == 1
+        assert f63_used.write()["published"]
+        assert imp(f63_src, f63_src_doc)["playlists"] == 1
+
+        f63_inst = activate_into(f63_src, f63_used, f"f63-{case_name}", f"op-f63-{case_name}")
+        f63_post = f63_inst.write()
+        assert f63_post["published"]
+        for surv_fn, side in ((inspect_lone_core, "core"), (inspect_lone_history, "hist")):
+            rep = surv_fn(f63_inst, f63_post, f"f63-{case_name}-{side}")
+            assert rep["relation"] == "at_cut" and rep["changes"] == [], (case_name, side, rep)
+        f63_comp = f63_inst.write("compact")
+        assert f63_comp["published"]
+        f63_dest = base_dir / f"f63-{case_name}-restored"
+        f63_rr = restore_pair(f63_inst, f63_comp, f63_dest, f"op-f63-{case_name}-restore")
+        for stage_label, db_path in (
+            ("activated", core_path(f63_inst)),
+            ("restored", f63_dest / "data" / "generations" / f63_rr["installed"]["installation"] / "core.sqlite"),
+        ):
+            with closing(sqlite3.connect(db_path)) as db:
+                pl_rid = db.execute("SELECT rid FROM identity WHERE public_id=?", (playlist_id,)).fetchone()[0]
+                prop_headers = sorted(
+                    (ret_flag, decode_cbor(hdr)["revision"])
+                    for ret_flag, hdr in db.execute(
+                        "SELECT retired, header FROM ops_portable_proposal WHERE playlist_rid=?", (pl_rid,)
+                    )
+                )
+                assert prop_headers == [(0, rev_2), (1, ret_rev)], (case_name, stage_label, prop_headers)
+                prop_kinds = db.execute(
+                    "SELECT kind, count(*) FROM ops_portable_proposal_record WHERE playlist_rid=? "
+                    "GROUP BY kind ORDER BY kind",
+                    (pl_rid,),
+                ).fetchall()
+                assert prop_kinds == [
+                    ("baseline", 1), ("former", 1), ("occurrence", 1), ("proposal", 1),
+                    ("revision", 2), ("trace", 2), ("version", 2),
+                ], (case_name, stage_label, prop_kinds)
+                assert db.execute(
+                    "SELECT count(*) FROM ops_portable_proposal_record WHERE instr(body, cast(? as blob)) > 0",
+                    (ep_1,),
+                ).fetchone()[0] == 1, (case_name, stage_label)
+
+    # 64. Contradictory or malformed org.muzaiten.recovery-listen-occurrence/1
+    # witnesses are refused identically across own restore, compaction,
+    # lone-Core inspection, and lone-History inspection.
+    f64_doc = make_mlb("f64-base", 640, active_section, full_controls, shared=shared_rec)
+    for case_name, make_envelopes, expected_err in (
+        (
+            "disagrees-standard",
+            lambda lid, plain: [{
+                "ext": {"class": "private", "kind": "org.muzaiten.recovery-listen-occurrence/1",
+                        "about": [lid], "value": occ_other}
+            }],
+            "Recovery occurrence disagrees",
+        ),
+        (
+            "absent-place",
+            lambda lid, plain: [{
+                "ext": {"class": "personal", "kind": "org.muzaiten.recovery-listen-occurrence/1",
+                        "about": [plain], "value": occ_other}
+            }],
+            "Recovery occurrence has no held place",
+        ),
+        (
+            "duplicate-contradictory",
+            lambda lid, plain: [
+                {"ext": {"class": "personal", "kind": "org.muzaiten.recovery-listen-occurrence/1",
+                         "about": [plain], "value": occ_active}},
+                {"ext": {"class": "personal", "kind": "org.muzaiten.recovery-listen-occurrence/1",
+                         "about": [plain], "value": occ_former}},
+            ],
+            "contradictory occurrence witnesses",
+        ),
+        (
+            "missing-class",
+            lambda lid, plain: [{
+                "ext": {"kind": "org.muzaiten.recovery-listen-occurrence/1",
+                        "about": [plain], "value": occ_active}
+            }],
+            "Invalid recovery occurrence witness class",
+        ),
+        (
+            "multi-subject",
+            lambda lid, plain: [{
+                "ext": {"class": "personal", "kind": "org.muzaiten.recovery-listen-occurrence/1",
+                        "about": [plain, lid], "value": occ_active}
+            }],
+            "Recovery extension needs one subject",
+        ),
+        (
+            "bad-subject-kind",
+            lambda lid, plain: [{
+                "ext": {"class": "personal", "kind": "org.muzaiten.recovery-listen-occurrence/1",
+                        "about": [playlist_id], "value": occ_active}
+            }],
+            "ID-KIND",
+        ),
+        (
+            "bad-value-kind",
+            lambda lid, plain: [{
+                "ext": {"class": "personal", "kind": "org.muzaiten.recovery-listen-occurrence/1",
+                        "about": [plain], "value": playlist_id}
+            }],
+            "ID-KIND",
+        ),
+    ):
+        f64_app = new_app(f"f64-{case_name}")
+        assert imp(f64_app, f64_doc)["playlists"] == 1
+        f64_lid = f64_app.call("listen-place", occ_active).strip()
+        with closing(sqlite3.connect(core_path(f64_app).with_name("history.sqlite"))) as hdb:
+            f64_plain = hdb.execute(
+                "SELECT i.public_id FROM history_record r JOIN history_identity i USING(rid) "
+                "WHERE r.kind='listen' AND i.public_id<>? LIMIT 1",
+                (f64_lid,),
+            ).fetchone()[0]
+        f64_ck = f64_app.write()
+        assert f64_ck["published"]
+
+        def inject_witness(rows, envs=make_envelopes(f64_lid, f64_plain)):
+            idx = next(i for i, r in enumerate(rows) if "section" in r)
+            out = list(rows[:idx]) + list(envs) + list(rows[idx:])
+            return sort_ext_rows(out)
+
+        f64_bad = rewrite_tip(f64_app, f64_ck, inject_witness)
+        f64_dest = base_dir / f"f64-{case_name}-refused"
+        restore_pair(f64_app, f64_bad, f64_dest, f"op-f64-{case_name}", status=1, contains=expected_err)
+        assert not (f64_dest / "data" / "generations").exists()
+        f64_app.write("compact", status=1, contains=expected_err)
+        inspect_lone_core(f64_app, f64_bad, f"f64-{case_name}-core", status=1, contains=expected_err)
+        inspect_lone_history(f64_app, f64_bad, f"f64-{case_name}-hist", status=1, contains=expected_err)
+
+    # 65. Merging source tables preserves duplicate source slot indices instead
+    # of collapsing slot 1 onto slot 0 across activation, backup, survivor
+    # inspection, compaction, and own restore.
+    f65_used_sec = {k: v for k, v in active_section.items() if k != "history"}
+    f65_used_sec["sources"] = [src_a, src_a]
+    f65_prior_places = deepcopy(full_controls[:1])
+    f65_prior_places[0]["occurrence"]["source"]["source"] = 1
+    f65_used_doc = make_mlb("f65-used", 650, f65_used_sec, f65_prior_places, shared=shared_rec)
+    f65_new_places = deepcopy(full_controls[:1])
+    f65_new_places[0]["occurrence"]["id"] = occ_other
+
+    for case_name, target_sources, doc_num in (
+        ("same-dup-table", [src_a, src_a], 651),
+        ("shorter-table", [src_a], 652),
+    ):
+        f65_used = new_app(f"f65-used-{case_name}")
+        f65_src = fresh_source(f"f65-src-{case_name}")
+        assert imp(f65_used, f65_used_doc)["playlists"] == 1
+        assert f65_used.call("listen-place", occ_active).strip().startswith("listen_")
+        assert f65_used.write()["published"]
+        f65_src_sec = dict(f65_used_sec, revision=rev_77, sources=target_sources)
+        f65_src_doc = make_mlb(f"f65-src-{case_name}", doc_num, f65_src_sec, f65_new_places, shared=shared_rec)
+        assert imp(f65_src, f65_src_doc)["playlists"] == 1
+
+        f65_inst = activate_into(f65_src, f65_used, f"f65-{case_name}", f"op-f65-{case_name}")
+        f65_post = f65_inst.write()
+        assert f65_post["published"]
+        for surv_fn, side in ((inspect_lone_core, "core"), (inspect_lone_history, "hist")):
+            rep = surv_fn(f65_inst, f65_post, f"f65-{case_name}-{side}")
+            assert rep["relation"] == "at_cut" and rep["changes"] == [], (case_name, side, rep)
+        f65_comp = f65_inst.write("compact")
+        assert f65_comp["published"]
+        f65_dest = base_dir / f"f65-{case_name}-restored"
+        f65_rr = restore_pair(f65_inst, f65_comp, f65_dest, f"op-f65-{case_name}-restore")
+        for stage_label, db_path in (
+            ("activated", core_path(f65_inst)),
+            ("restored", f65_dest / "data" / "generations" / f65_rr["installed"]["installation"] / "core.sqlite"),
+        ):
+            st = read_state(db_path)
+            assert st[1]["sources"] == [src_a, src_a], (case_name, stage_label, st[1]["sources"])
+            occ_slots = [(oid, cur, body["source"]) for oid, cur, _, body in st[2]]
+            assert occ_slots == [
+                (occ_other, 1, {"row": "r-1", "source": 0}),
+                (occ_active, 0, {"row": "r-1", "source": 1}),
+            ], (case_name, stage_label, occ_slots)
+
     print("Verified archive manifests, historical contexts, listen witnesses, source provenance, batched import retention, history refinement, empty retirements, and full-history native reorder")
 
 

@@ -845,11 +845,23 @@ void remapSingleOccurrenceSource(Value &body, const Value *originSources, Value:
     if (!originArr || oldIdx >= originArr->size())
         fail(CoreErrorCode::Rejected, "Occurrence source index out of range");
     const auto encoded = encodeRecord((*originArr)[oldIdx]);
+    std::size_t duplicateRank = 0;
+    for (std::size_t i = 0; i < oldIdx; ++i) {
+        if (encodeRecord((*originArr)[i]) == encoded) ++duplicateRank;
+    }
+    std::size_t seen = 0;
     for (std::size_t i = 0; i < mergedSources.size(); ++i) {
         if (encodeRecord(mergedSources[i]) == encoded) {
-            *index = number(i);
-            return;
+            if (seen == duplicateRank) {
+                *index = number(i);
+                return;
+            }
+            ++seen;
         }
+    }
+    while (seen < duplicateRank) {
+        mergedSources.push_back(decodeRecord(encoded));
+        ++seen;
     }
     const auto appended = mergedSources.size();
     mergedSources.push_back(decodeRecord(encoded));

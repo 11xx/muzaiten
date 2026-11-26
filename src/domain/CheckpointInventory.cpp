@@ -434,6 +434,24 @@ void validateArchiveRowFields(const Value &ext, std::string &playlist,
     rowBody = *raw;
 }
 
+std::pair<std::string, std::string> validateListenOccurrenceWitness(const Value &ext, CoreErrorCode errorCode)
+{
+    const auto &about = items(member(ext, "about"));
+    if (about.size() != 1 || !std::holds_alternative<std::string>(about[0].data))
+        fail(errorCode, "Recovery extension needs one subject");
+    const auto listen = std::string(asText(about[0]));
+    checkCheckpointIdentity(listen, "listen", errorCode);
+    const auto *cls = get<std::string>(member(ext, "class"));
+    if (!cls || !oneOf(*cls, "personal|private"))
+        fail(errorCode, "Invalid recovery occurrence witness class");
+    const auto *placeVal = get<std::string>(member(ext, "value"));
+    if (!placeVal)
+        fail(errorCode, "Invalid checkpoint recovery text");
+    const auto place = *placeVal;
+    checkCheckpointIdentity(place, "occurrence", errorCode);
+    return {listen, place};
+}
+
 void sortArchiveSnapshotRows(std::vector<ArchiveSnapshotRow> &rows)
 {
     std::ranges::sort(rows, [](const ArchiveSnapshotRow &a, const ArchiveSnapshotRow &b) {
@@ -1344,6 +1362,8 @@ void CheckpointInventory::capture(const PairedRead &read, CheckpointManifest &ma
                 check();
                 const auto listenId = witnesses.text(0);
                 const auto occId = witnesses.text(1);
+                checkCheckpointIdentity(listenId, "listen", CoreErrorCode::RecoveryRequired);
+                checkCheckpointIdentity(occId, "occurrence", CoreErrorCode::RecoveryRequired);
                 Query existing(db, "SELECT place FROM listen_place WHERE id=?1", listenId);
                 if (existing.next() && existing.text(0) != occId)
                     fail(CoreErrorCode::RecoveryRequired, "A listen has contradictory occurrence witnesses");
@@ -2318,6 +2338,7 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
             };
             std::map<std::pair<std::string, std::string>, PrevHistUnit> prevHistorical;
             std::vector<std::pair<Carrier, Value>> prevPassages;
+            std::vector<std::pair<std::string, std::string>> prevListenWitnesses;
 
             {
                 Query listens(db, "SELECT raw FROM fact WHERE side=1 AND kind=?1", rank(Listen));
@@ -2337,8 +2358,9 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
                     const auto *body = member(wrapped, "ext");
                     if (!body) continue;
                     if (extKind == "org.muzaiten.recovery-listen-occurrence/1") {
-                        if (const auto occ = textMember(*body, "value"); !occ.empty())
-                            prevReferencedTargets.emplace(occ);
+                        auto [listenId, occId] = validateListenOccurrenceWitness(*body, CoreErrorCode::RecoveryRequired);
+                        prevReferencedTargets.insert(occId);
+                        prevListenWitnesses.emplace_back(std::move(listenId), std::move(occId));
                         continue;
                     }
                     if (extKind == "org.muzaiten.recovery-portable-passage/1") {
@@ -2710,6 +2732,10 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
             }
 
             std::map<std::string, bool> prevRetiredHasRows;
+            std::set<std::string> prevHeldOccurrences;
+            for (const auto &[_, occSet] : prevStandardActiveOccs) {
+                for (const auto &occId : occSet) prevHeldOccurrences.insert(occId);
+            }
             for (auto &[playlist, headerBody] : prevSectionHeaders) {
                 checkCancel();
                 const bool isRetired = prevSectionRetired.at(playlist);
@@ -2740,7 +2766,12 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
                     unitRows.reserve(snapRows.size());
                     for (const auto &entry : snapRows) {
                         unitRows.push_back({entry.kind, entry.seq, entry.body});
-                        collectRecIds(entry.kind, decodeRecord(entry.body), prevCoveredTargets);
+                        const auto decoded = decodeRecord(entry.body);
+                        collectRecIds(entry.kind, decoded, prevCoveredTargets);
+                        if (entry.kind == Occurrence || entry.kind == Former) {
+                            if (const auto occId = textMember(decoded, "id"); !occId.empty())
+                                prevHeldOccurrences.emplace(occId);
+                        }
                     }
                     validateArchivedSectionRows(headerBody, isRetired, unitRows, checkCancel,
                         CoreErrorCode::RecoveryRequired, prevHoldsTarget);
@@ -2790,7 +2821,12 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
                     archiveRows.reserve(unitRows.size());
                     for (const auto &entry : unitRows) {
                         archiveRows.push_back({entry.kind, entry.seq, entry.body});
-                        collectRecIds(entry.kind, decodeRecord(entry.body), prevCoveredTargets);
+                        const auto decoded = decodeRecord(entry.body);
+                        collectRecIds(entry.kind, decoded, prevCoveredTargets);
+                        if (entry.kind == Occurrence || entry.kind == Former) {
+                            if (const auto occId = textMember(decoded, "id"); !occId.empty())
+                                prevHeldOccurrences.emplace(occId);
+                        }
                     }
                     sortArchiveSnapshotRows(archiveRows);
                     prevRetiredHasRows[playlist] = !archiveRows.empty();
@@ -2824,7 +2860,12 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
                         unitRows.reserve(kept.size());
                         for (const auto &entry : kept) {
                             unitRows.push_back({entry.kind, entry.seq, entry.body});
-                            collectRecIds(entry.kind, decodeRecord(entry.body), prevCoveredTargets);
+                            const auto decoded = decodeRecord(entry.body);
+                            collectRecIds(entry.kind, decoded, prevCoveredTargets);
+                            if (entry.kind == Occurrence || entry.kind == Former) {
+                                if (const auto occId = textMember(decoded, "id"); !occId.empty())
+                                    prevHeldOccurrences.emplace(occId);
+                            }
                         }
                         validateArchivedSectionRows(headerBody, false, unitRows, checkCancel,
                             CoreErrorCode::RecoveryRequired, prevHoldsTarget);
@@ -2838,6 +2879,29 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
                                 checkpointArchiveRowKind, ByteView(rowRaw));
                         }
                     }
+                }
+            }
+
+            {
+                std::map<std::string, std::string> checkedListenWitnesses;
+                for (const auto &[listenId, occId] : prevListenWitnesses) {
+                    checkCancel();
+                    Query listenRow(db, "SELECT raw FROM fact WHERE side=1 AND kind=?1 AND key=?2",
+                        rank(Listen), listenId);
+                    if (!listenRow.next())
+                        fail(CoreErrorCode::RecoveryRequired, "Recovery occurrence has no held listen");
+                    const auto wrapped = decodeRecord(listenRow.bytes(0));
+                    const auto *listenBody = member(wrapped, "listen");
+                    if (!listenBody)
+                        fail(CoreErrorCode::RecoveryRequired, "Recovery occurrence has no held listen");
+                    const auto *standard = member(*listenBody, "occurrence");
+                    if (standard && !marked(standard) && asText(*standard) != occId)
+                        fail(CoreErrorCode::RecoveryRequired, "Recovery occurrence disagrees with the standard listen");
+                    if (!prevHeldOccurrences.contains(occId))
+                        fail(CoreErrorCode::RecoveryRequired, "Recovery occurrence has no held place");
+                    const auto [seenIt, seenInserted] = checkedListenWitnesses.try_emplace(listenId, occId);
+                    if (!seenInserted && seenIt->second != occId)
+                        fail(CoreErrorCode::RecoveryRequired, "Recovery listen has contradictory occurrence witnesses");
                 }
             }
 

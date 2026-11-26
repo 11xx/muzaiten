@@ -51,6 +51,8 @@ ParsedArchiveManifest validateArchiveManifest(const musicdata::Value &ext,
 void validateArchiveRowFields(const musicdata::Value &ext, std::string &playlist,
     std::optional<std::string> &snapshot, musicdata::RecordKind &recKind, RowId &seq,
     musicdata::Bytes &rowBody, CoreErrorCode errorCode = CoreErrorCode::RecoveryRequired);
+std::pair<std::string, std::string> validateListenOccurrenceWitness(const musicdata::Value &ext,
+    CoreErrorCode errorCode = CoreErrorCode::RecoveryRequired);
 
 std::map<std::string, std::vector<InertExtensionRecord>> loadInertExtensionsById(const Database &core,
     const std::function<void()> &check);
