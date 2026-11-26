@@ -1202,6 +1202,266 @@ private slots:
             }
         }
     }
+
+    void routeAndDisconnectWriteVerificationRejectsRaiseIgnoreTriggers()
+    {
+        const QByteArray savedEnv = qgetenv("LISTENBRAINZ_TOKEN");
+        const auto restoreEnv = qScopeGuard([&] {
+            if (savedEnv.isNull()) qunsetenv("LISTENBRAINZ_TOKEN");
+            else qputenv("LISTENBRAINZ_TOKEN", savedEnv);
+        });
+        qputenv("LISTENBRAINZ_TOKEN", "synthetic-env-raise-ignore-token");
+
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString dbPath = dir.filePath(u"library.sqlite"_s);
+        const QString stateDir = dir.filePath(u"state"_s);
+        QVERIFY(QDir().mkpath(stateDir));
+        QCOMPARE(::chmod(QFile::encodeName(stateDir).constData(), 0700), 0);
+
+        Database db(u"sessions-raise-ignore-"_s + QUuid::createUuid().toString(QUuid::WithoutBraces));
+        QVERIFY2(db.open(dbPath), qPrintable(db.lastError()));
+        ExtensionSecrets secrets({dir.path()}, stateDir, Backend::Passphrase);
+        secrets.openVault(true, ExtensionSecrets::passphrase(u"raise-ignore-passphrase"_s));
+        QTRY_VERIFY(secrets.vaultState().unlocked);
+
+        const auto id = ScrobbleDestinationConfig::listenBrainzId();
+        const auto execSql = [&](const QString &sql) {
+            const QString conn = u"sessions-ri-exec-"_s + QUuid::createUuid().toString(QUuid::WithoutBraces);
+            bool ok = false;
+            {
+                QSqlDatabase tdb = QSqlDatabase::addDatabase(u"QSQLITE"_s, conn);
+                tdb.setDatabaseName(dbPath);
+                if (tdb.open()) {
+                    QSqlQuery q(tdb);
+                    ok = q.exec(sql);
+                    tdb.close();
+                }
+            }
+            QSqlDatabase::removeDatabase(conn);
+            return ok;
+        };
+        const auto tableCount = [&](const QString &table) {
+            const QString conn = u"sessions-ri-cnt-"_s + QUuid::createUuid().toString(QUuid::WithoutBraces);
+            int count = -1;
+            {
+                QSqlDatabase inspect = QSqlDatabase::addDatabase(u"QSQLITE"_s, conn);
+                inspect.setDatabaseName(dbPath);
+                if (inspect.open()) {
+                    QSqlQuery q(inspect);
+                    if (q.exec(u"SELECT COUNT(*) FROM "_s + table) && q.next()) {
+                        count = q.value(0).toInt();
+                    }
+                    inspect.close();
+                }
+            }
+            QSqlDatabase::removeDatabase(conn);
+            return count;
+        };
+
+        // 1. Ordinary profile using only LISTENBRAINZ_TOKEN: BEFORE INSERT RAISE(IGNORE)
+        // on scrobbler_session_routes or scrobbler_session_disconnects must make
+        // disconnect() fail atomically instead of claiming success and losing suppression.
+        {
+            ScrobbleSessions sessions(db, secrets, dbPath);
+            QVERIFY(sessions.status(id).environmentActive);
+
+            QVERIFY(execSql(u"CREATE TRIGGER skip_route_ins BEFORE INSERT ON scrobbler_session_routes "
+                            "BEGIN SELECT RAISE(IGNORE); END"_s));
+            const auto discRouteSkip = std::make_shared<std::optional<Result>>();
+            sessions.disconnect(id, [discRouteSkip](Result r) { *discRouteSkip = r; });
+            QTRY_VERIFY(discRouteSkip->has_value());
+            QCOMPARE(**discRouteSkip, Result::Unavailable);
+            QVERIFY(sessions.status(id).environmentActive);
+            QCOMPARE(tableCount(u"scrobbler_session_routes"_s), 0);
+            QCOMPARE(tableCount(u"scrobbler_session_disconnects"_s), 0);
+            QVERIFY(execSql(u"DROP TRIGGER skip_route_ins"_s));
+
+            // Reopening still reflects the environment token because disconnect did not commit.
+            {
+                ScrobbleSessions reopened(db, secrets, dbPath);
+                const auto readEnv = std::make_shared<std::optional<std::pair<Result, QByteArray>>>();
+                reopened.read(id, [readEnv](Result r, QByteArrayView bytes) {
+                    *readEnv = {r, QByteArray(bytes.data(), bytes.size())};
+                }, /*upload=*/true);
+                QTRY_VERIFY(readEnv->has_value());
+                QCOMPARE((*readEnv)->first, Result::Ok);
+                QCOMPARE((*readEnv)->second, QByteArrayLiteral("synthetic-env-raise-ignore-token"));
+            }
+
+            // Suppressing scrobbler_session_disconnects INSERT inside publish() must roll back
+            // the entire publication transaction so no route row leaks without its pending marker.
+            QVERIFY(execSql(u"CREATE TRIGGER skip_disc_ins BEFORE INSERT ON scrobbler_session_disconnects "
+                            "BEGIN SELECT RAISE(IGNORE); END"_s));
+            const auto discMarkerSkip = std::make_shared<std::optional<Result>>();
+            sessions.disconnect(id, [discMarkerSkip](Result r) { *discMarkerSkip = r; });
+            QTRY_VERIFY(discMarkerSkip->has_value());
+            QCOMPARE(**discMarkerSkip, Result::Unavailable);
+            QVERIFY(sessions.status(id).environmentActive);
+            QCOMPARE(tableCount(u"scrobbler_session_routes"_s), 0);
+            QCOMPARE(tableCount(u"scrobbler_session_disconnects"_s), 0);
+            QVERIFY(execSql(u"DROP TRIGGER skip_disc_ins"_s));
+
+            // Control: with no triggers, disconnect persists disconnected and suppresses env on restart.
+            const auto discOk = std::make_shared<std::optional<Result>>();
+            sessions.disconnect(id, [discOk](Result r) { *discOk = r; });
+            QTRY_VERIFY(discOk->has_value());
+            QCOMPARE(**discOk, Result::Ok);
+            QVERIFY(!sessions.status(id).environmentActive);
+            QCOMPARE(persistedBackend(dbPath, id), u"disconnected"_s);
+            QCOMPARE(tableCount(u"scrobbler_session_disconnects"_s), 0);
+
+            ScrobbleSessions reopened(db, secrets, dbPath);
+            const auto readAfter = std::make_shared<std::optional<Result>>();
+            reopened.read(id, [readAfter](Result r, QByteArrayView) { *readAfter = r; }, /*upload=*/true);
+            QTRY_VERIFY(readAfter->has_value());
+            QCOMPARE(**readAfter, Result::Missing);
+        }
+
+        // 2. store() must reject BEFORE INSERT and BEFORE UPDATE RAISE(IGNORE) on
+        // scrobbler_session_routes and preserve the prior active route on rotation failure.
+        QVERIFY(execSql(u"DELETE FROM scrobbler_session_routes"_s));
+        {
+            ScrobbleSessions sessions(db, secrets, dbPath);
+            QVERIFY(execSql(u"CREATE TRIGGER skip_store_route_ins BEFORE INSERT ON scrobbler_session_routes "
+                            "BEGIN SELECT RAISE(IGNORE); END"_s));
+            const auto storeInsFail = std::make_shared<std::optional<Result>>();
+            sessions.store(id, Backend::Passphrase, ScrobbleSessions::secret(u"token-v1"_s),
+                           [storeInsFail](Result r) { *storeInsFail = r; });
+            QTRY_VERIFY(storeInsFail->has_value());
+            QCOMPARE(**storeInsFail, Result::Unavailable);
+            QCOMPARE(tableCount(u"scrobbler_session_routes"_s), 0);
+            QVERIFY(execSql(u"DROP TRIGGER skip_store_route_ins"_s));
+
+            const auto storeV1 = std::make_shared<std::optional<Result>>();
+            sessions.store(id, Backend::Passphrase, ScrobbleSessions::secret(u"token-v1"_s),
+                           [storeV1](Result r) { *storeV1 = r; });
+            QTRY_VERIFY(storeV1->has_value());
+            QCOMPARE(**storeV1, Result::Ok);
+            QCOMPARE(persistedBackend(dbPath, id), u"passphrase"_s);
+
+            QVERIFY(execSql(u"CREATE TRIGGER skip_store_route_upd BEFORE UPDATE ON scrobbler_session_routes "
+                            "BEGIN SELECT RAISE(IGNORE); END"_s));
+            const auto rotateFail = std::make_shared<std::optional<Result>>();
+            sessions.store(id, Backend::Passphrase, ScrobbleSessions::secret(u"token-v2"_s),
+                           [rotateFail](Result r) { *rotateFail = r; });
+            QTRY_VERIFY(rotateFail->has_value());
+            QCOMPARE(**rotateFail, Result::Unavailable);
+            QVERIFY(execSql(u"DROP TRIGGER skip_store_route_upd"_s));
+
+            // Original slot and token must stay intact after skipped rotation update.
+            const auto readV1 = std::make_shared<std::optional<std::pair<Result, QByteArray>>>();
+            sessions.read(id, [readV1](Result r, QByteArrayView bytes) {
+                *readV1 = {r, QByteArray(bytes.data(), bytes.size())};
+            });
+            QTRY_VERIFY(readV1->has_value());
+            QCOMPARE((*readV1)->first, Result::Ok);
+            QCOMPARE((*readV1)->second, QByteArrayLiteral("token-v1"));
+
+            // 3. disconnect() on an active backend must refuse BEFORE INSERT RAISE(IGNORE)
+            // on scrobbler_session_disconnects before deleting the secret.
+            QVERIFY(execSql(u"CREATE TRIGGER skip_mark_disc_ins BEFORE INSERT ON scrobbler_session_disconnects "
+                            "BEGIN SELECT RAISE(IGNORE); END"_s));
+            const auto discMarkSkip = std::make_shared<std::optional<Result>>();
+            sessions.disconnect(id, [discMarkSkip](Result r) { *discMarkSkip = r; });
+            QTRY_VERIFY(discMarkSkip->has_value());
+            QCOMPARE(**discMarkSkip, Result::Unavailable);
+            QCOMPARE(tableCount(u"scrobbler_session_disconnects"_s), 0);
+            QVERIFY(execSql(u"DROP TRIGGER skip_mark_disc_ins"_s));
+
+            const auto readStillV1 = std::make_shared<std::optional<std::pair<Result, QByteArray>>>();
+            sessions.read(id, [readStillV1](Result r, QByteArrayView bytes) {
+                *readStillV1 = {r, QByteArray(bytes.data(), bytes.size())};
+            });
+            QTRY_VERIFY(readStillV1->has_value());
+            QCOMPARE((*readStillV1)->first, Result::Ok);
+            QCOMPARE((*readStillV1)->second, QByteArrayLiteral("token-v1"));
+
+            // 4. disconnect() after backend delete must refuse BEFORE UPDATE RAISE(IGNORE)
+            // on scrobbler_session_routes and keep the pending disconnect durable across
+            // both read() and store() recovery until the trigger is lifted.
+            QVERIFY(execSql(u"CREATE TRIGGER skip_disc_route_upd BEFORE UPDATE ON scrobbler_session_routes "
+                            "BEGIN SELECT RAISE(IGNORE); END"_s));
+            const auto discRouteUpdSkip = std::make_shared<std::optional<Result>>();
+            sessions.disconnect(id, [discRouteUpdSkip](Result r) { *discRouteUpdSkip = r; });
+            QTRY_VERIFY(discRouteUpdSkip->has_value());
+            QCOMPARE(**discRouteUpdSkip, Result::Unavailable);
+            QCOMPARE(tableCount(u"scrobbler_session_disconnects"_s), 1);
+            QCOMPARE(persistedBackend(dbPath, id), u"passphrase"_s);
+        }
+
+        // Reopen with skip_disc_route_upd still installed: both read() and store() must fail.
+        {
+            ScrobbleSessions reopened(db, secrets, dbPath);
+            const auto readBlocked = std::make_shared<std::optional<Result>>();
+            reopened.read(id, [readBlocked](Result r, QByteArrayView) { *readBlocked = r; });
+            QTRY_VERIFY(readBlocked->has_value());
+            QCOMPARE(**readBlocked, Result::Unavailable);
+            QCOMPARE(tableCount(u"scrobbler_session_disconnects"_s), 1);
+
+            const auto storeBlocked = std::make_shared<std::optional<Result>>();
+            reopened.store(id, Backend::Passphrase, ScrobbleSessions::secret(u"token-v3"_s),
+                           [storeBlocked](Result r) { *storeBlocked = r; });
+            QTRY_VERIFY(storeBlocked->has_value());
+            QCOMPARE(**storeBlocked, Result::Unavailable);
+            QCOMPARE(tableCount(u"scrobbler_session_disconnects"_s), 1);
+        }
+        QVERIFY(execSql(u"DROP TRIGGER skip_disc_route_upd"_s));
+
+        // 5. BEFORE DELETE RAISE(IGNORE) on scrobbler_session_disconnects must prevent
+        // retiring pending disconnect markers during both read() recovery and pre-delete recovery.
+        QVERIFY(execSql(u"CREATE TRIGGER skip_disc_del BEFORE DELETE ON scrobbler_session_disconnects "
+                        "BEGIN SELECT RAISE(IGNORE); END"_s));
+        {
+            ScrobbleSessions reopened(db, secrets, dbPath);
+            const auto readDelSkip = std::make_shared<std::optional<Result>>();
+            reopened.read(id, [readDelSkip](Result r, QByteArrayView) { *readDelSkip = r; });
+            QTRY_VERIFY(readDelSkip->has_value());
+            QCOMPARE(**readDelSkip, Result::Unavailable);
+            QCOMPARE(tableCount(u"scrobbler_session_disconnects"_s), 1);
+            QCOMPARE(persistedBackend(dbPath, id), u"disconnected"_s);
+        }
+        QVERIFY(execSql(u"DROP TRIGGER skip_disc_del"_s));
+
+        {
+            ScrobbleSessions reopened(db, secrets, dbPath);
+            const auto readRecovered = std::make_shared<std::optional<Result>>();
+            reopened.read(id, [readRecovered](Result r, QByteArrayView) { *readRecovered = r; });
+            QTRY_VERIFY(readRecovered->has_value());
+            QCOMPARE(**readRecovered, Result::Missing);
+            QCOMPARE(tableCount(u"scrobbler_session_disconnects"_s), 0);
+
+            // Pre-delete crash recovery via read() must also fail when pending disconnect deletion is skipped.
+            const auto storeV3 = std::make_shared<std::optional<Result>>();
+            reopened.store(id, Backend::Passphrase, ScrobbleSessions::secret(u"token-v3"_s),
+                           [storeV3](Result r) { *storeV3 = r; });
+            QTRY_VERIFY(storeV3->has_value());
+            QCOMPARE(**storeV3, Result::Ok);
+        }
+        QVERIFY(execSql(QStringLiteral(
+            "INSERT INTO scrobbler_session_disconnects(id, backend, slot, clear_legacy) "
+            "SELECT id, backend, slot, 1 FROM scrobbler_session_routes WHERE id = '%1'").arg(id)));
+        QVERIFY(execSql(u"CREATE TRIGGER skip_predelete_del BEFORE DELETE ON scrobbler_session_disconnects "
+                        "BEGIN SELECT RAISE(IGNORE); END"_s));
+        {
+            ScrobbleSessions reopened(db, secrets, dbPath);
+            const auto readPreDelFail = std::make_shared<std::optional<Result>>();
+            reopened.read(id, [readPreDelFail](Result r, QByteArrayView) { *readPreDelFail = r; });
+            QTRY_VERIFY(readPreDelFail->has_value());
+            QCOMPARE(**readPreDelFail, Result::Unavailable);
+            QCOMPARE(tableCount(u"scrobbler_session_disconnects"_s), 1);
+
+            QVERIFY(execSql(u"DROP TRIGGER skip_predelete_del"_s));
+            const auto readPreDelOk = std::make_shared<std::optional<std::pair<Result, QByteArray>>>();
+            reopened.read(id, [readPreDelOk](Result r, QByteArrayView bytes) {
+                *readPreDelOk = {r, QByteArray(bytes.data(), bytes.size())};
+            });
+            QTRY_VERIFY(readPreDelOk->has_value());
+            QCOMPARE((*readPreDelOk)->first, Result::Ok);
+            QCOMPARE((*readPreDelOk)->second, QByteArrayLiteral("token-v3"));
+            QCOMPARE(tableCount(u"scrobbler_session_disconnects"_s), 0);
+        }
+    }
 };
 
 QTEST_GUILESS_MAIN(ScrobbleSessionsTest)

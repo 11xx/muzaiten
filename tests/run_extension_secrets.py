@@ -186,6 +186,7 @@ def inside(binary, fixture, kind, preload, root):
         child(binary, fixture, "confirmedOfflineDisconnectRetiresStaleHttpFailure", root / "offline-disconnect-retire")
         child(binary, fixture, "removalHistoryFailureRetiresInFlightStaleHttp401", root / "removal-history-retire")
         child(binary, fixture, "singleDestinationToggleViaSetScrobbleDestinationsPreservesInFlight", root / "single-dest-toggle")
+        child(binary, fixture, "deniedKeyringReadPreservesInFlightReceiptAcrossBothScrobblers", root / "denied-retry-preserve")
     elif kind == "host-removal":
         keyring_run(binary, fixture, "hostRemovalSurvivesClose", app, LD_PRELOAD=preload,
                     MUZAITEN_TEST_KEYRING_DELETE_GATE=str(root))

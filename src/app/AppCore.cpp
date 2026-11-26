@@ -1184,8 +1184,12 @@ void AppCore::configureScrobbleDestination(const ScrobbleDestination &destinatio
     const auto configured = [this, destination, permit, preserveSameRouteInFlight](ScrobbleSessions::Result result, QByteArrayView value) {
         const auto *active = m_configuredScrobblers.find(destination.id);
         if (!scrobbleCurrent(permit) || m_shutdownStarted || !active || *active != destination) return;
-        const bool credentialPending = result == ScrobbleSessions::Result::Busy
-            || result == ScrobbleSessions::Result::Locked;
+        // Any inconclusive credential read pauses uploads while retaining an
+        // in-flight submission or receipt until the route resolves or is
+        // confirmed missing or disconnected.
+        const bool credentialPending = result != ScrobbleSessions::Result::Ok
+            && result != ScrobbleSessions::Result::Missing
+            && !m_scrobbleSessions->hasConfirmedPendingDisconnect(destination.id);
         const auto token = result == ScrobbleSessions::Result::Ok ? QString::fromUtf8(value) : QString();
         const auto current = m_player->currentTrack();
         const bool playing = m_playback->state() == PlaybackBackend::State::Playing;

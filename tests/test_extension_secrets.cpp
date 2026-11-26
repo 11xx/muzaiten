@@ -3732,6 +3732,253 @@ private slots:
         QVERIFY(runtime.shutdown());
     }
 
+    void deniedKeyringReadPreservesInFlightReceiptAcrossBothScrobblers()
+    {
+        class HoldingPostServer final : public QTcpServer {
+        public:
+            QStringList paths;
+            QStringList authorizations;
+            QList<QPointer<QTcpSocket>> held;
+
+            void releaseOne(int status, const QByteArray &contentType, const QByteArray &body)
+            {
+                if (held.isEmpty()) return;
+                QPointer<QTcpSocket> socket = held.takeFirst();
+                if (!socket) return;
+                const QByteArray statusLine = status == 200
+                    ? QByteArrayLiteral("HTTP/1.1 200 OK")
+                    : QByteArray("HTTP/1.1 ") + QByteArray::number(status) + " Error";
+                socket->write(statusLine + "\r\nContent-Type: " + contentType + "\r\nContent-Length: "
+                              + QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+                socket->flush();
+                socket->disconnectFromHost();
+                socket->deleteLater();
+            }
+
+        protected:
+            void incomingConnection(qintptr handle) override
+            {
+                auto *socket = new QTcpSocket(this);
+                socket->setSocketDescriptor(handle);
+                connect(socket, &QTcpSocket::readyRead, this, [this, socket]() {
+                    m_buffers[socket] += socket->readAll();
+                    const QByteArray &buffer = m_buffers[socket];
+                    const int headerEnd = buffer.indexOf("\r\n\r\n");
+                    if (headerEnd < 0) return;
+                    const QByteArray head = buffer.left(headerEnd);
+                    int contentLength = 0;
+                    const auto lines = head.split('\n');
+                    QString auth;
+                    for (const QByteArray &rawLine : lines) {
+                        const QByteArray line = rawLine.trimmed();
+                        if (line.toLower().startsWith("content-length:")) {
+                            contentLength = line.mid(15).trimmed().toInt();
+                        } else if (line.toLower().startsWith("authorization:")) {
+                            auth = QString::fromUtf8(line.mid(14).trimmed());
+                        }
+                    }
+                    if (buffer.size() < headerEnd + 4 + contentLength) return;
+                    const auto firstLine = lines.value(0).trimmed().split(' ');
+                    if (firstLine.value(0) == "POST") {
+                        paths.append(QString::fromUtf8(firstLine.value(1)));
+                        authorizations.append(auth);
+                    }
+                    m_buffers.remove(socket);
+                    held.append(socket);
+                });
+            }
+
+        private:
+            QHash<QTcpSocket *, QByteArray> m_buffers;
+        };
+
+        const QByteArray okJson = QByteArrayLiteral(R"({"status":"ok"})");
+        const QByteArray okXml = QByteArrayLiteral(
+            R"(<lfm status="ok"><scrobbles accepted="1" ignored="0"><scrobble><ignoredMessage code="0"/></scrobble></scrobbles></lfm>)");
+
+        HoldingPostServer lbServer;
+        QVERIFY(lbServer.listen(QHostAddress::LocalHost, 0));
+        const QString lbApiRoot = ListenBrainzUrl::normalizeBase(
+            QStringLiteral("http://127.0.0.1:%1/lb").arg(lbServer.serverPort())).apiRoot;
+
+        HoldingPostServer lfmServer;
+        QVERIFY(lfmServer.listen(QHostAddress::LocalHost, 0));
+        const QUrl lfmEndpoint(QStringLiteral("http://127.0.0.1:%1/2.0/").arg(lfmServer.serverPort()));
+
+        FaultService fixture(u"synthetic-denied-retry"_s);
+        QVERIFY(fixture.start());
+        fixture.persistentSecret = QByteArrayLiteral("synthetic-denied-retry-secret");
+        fixture.mode = FaultService::PersistentItemPersistentDefault;
+
+        QString customLbId;
+        const QString lastFmId = ScrobbleDestinationConfig::lastFmId();
+        {
+            Fixture seed;
+            QVERIFY(seed.start());
+            auto &core = seed.runtime.core();
+            setOffline(core, true);
+            QVERIFY(core.database()->setSetting(u"lastfm.apiKey"_s, u"denied-retry-api-key"_s));
+            QVERIFY(core.database()->setSetting(u"lastfm.sharedSecret"_s, u"denied-retry-shared-secret"_s));
+            auto destinations = core.scrobbleDestinations();
+            customLbId = destinations.addCustom(u"DeniedRetryLB"_s, lbApiRoot, true);
+            QVERIFY(destinations.setEnabled(lastFmId, true));
+            core.setScrobbleDestinations(destinations);
+            QVERIFY(seed.runtime.shutdown());
+        }
+
+        {
+            const QString libraryPath = QDir(qEnvironmentVariable("MUZAITEN_STATE_ROOT")).filePath(u"data/library.sqlite"_s);
+            const QString connName = u"denied-retry-seed"_s;
+            {
+                QSqlDatabase db = QSqlDatabase::addDatabase(u"QSQLITE"_s, connName);
+                db.setDatabaseName(libraryPath);
+                QVERIFY(db.open());
+                QSqlQuery query(db);
+                QVERIFY(query.prepare(u"INSERT OR REPLACE INTO scrobbler_session_routes(id, backend, slot, account) "
+                                      "VALUES(?, 'keyring', 'initial', '')"_s));
+                for (const auto &id : {customLbId, lastFmId}) {
+                    query.bindValue(0, id);
+                    QVERIFY(query.exec());
+                }
+                db.close();
+            }
+            QSqlDatabase::removeDatabase(connName);
+        }
+
+        Fixture live;
+        QVERIFY(live.start());
+        auto &core = live.runtime.core();
+        auto *history = core.listenHistory();
+        QVERIFY(history);
+        QVERIFY(QMetaObject::invokeMethod(
+            core.lastFmScrobbler(), "setApiEndpoint", Qt::BlockingQueuedConnection, Q_ARG(QUrl, lfmEndpoint)));
+
+        // (a) ListenBrainz: AccessDenied during retryScrobbleCredential must retain
+        // the held HTTP 200 receipt, keep uploads paused while denied, and settle
+        // once without issuing a duplicate POST when identical access returns.
+        {
+            QVERIFY(history->recordListen(owedTrack(), 1700001101, {customLbId}) > 0);
+            setOffline(core, false);
+            QTRY_COMPARE_WITH_TIMEOUT(lbServer.held.size(), 1, 10000);
+            QCOMPARE(lbServer.paths.size(), 1);
+
+            fixture.mode = FaultService::Denied;
+            const int searchesBefore = fixture.searches;
+            core.retryScrobbleCredential(customLbId);
+            QTRY_VERIFY_WITH_TIMEOUT(fixture.searches >= searchesBefore + 1, 10000);
+            QTest::qWait(150);
+
+            lbServer.releaseOne(200, "application/json", okJson);
+            QTest::qWait(200);
+            QCOMPARE(history->pendingCount(customLbId), 1);
+            QCOMPARE(lbServer.paths.size(), 1);
+
+            fixture.mode = FaultService::PersistentItemPersistentDefault;
+            core.retryScrobbleCredential(customLbId);
+            QTRY_COMPARE_WITH_TIMEOUT(history->pendingCount(customLbId), 0, 10000);
+            QTest::qWait(250);
+            QCOMPARE(lbServer.paths.size(), 1);
+            QCOMPARE(history->sentCount(customLbId), 1);
+        }
+
+        // (b) Last.fm: AccessDenied during retryScrobbleCredential must retain the
+        // held HTTP 200 receipt, keep uploads paused while denied, and settle once
+        // without issuing a duplicate POST when identical access returns.
+        {
+            QVERIFY(history->recordListen(owedTrack(), 1700001102, {lastFmId}) > 0);
+            QVERIFY(QMetaObject::invokeMethod(core.lastFmScrobbler(), "uploadBacklog", Qt::QueuedConnection));
+            QTRY_COMPARE_WITH_TIMEOUT(lfmServer.held.size(), 1, 10000);
+            QCOMPARE(lfmServer.paths.size(), 1);
+
+            fixture.mode = FaultService::Denied;
+            const int searchesBefore = fixture.searches;
+            core.retryScrobbleCredential(lastFmId);
+            QTRY_VERIFY_WITH_TIMEOUT(fixture.searches >= searchesBefore + 1, 10000);
+            QTest::qWait(150);
+
+            lfmServer.releaseOne(200, "application/xml", okXml);
+            QTest::qWait(200);
+            QCOMPARE(history->pendingCount(lastFmId), 1);
+            QCOMPARE(lfmServer.paths.size(), 1);
+
+            fixture.mode = FaultService::PersistentItemPersistentDefault;
+            core.retryScrobbleCredential(lastFmId);
+            QTRY_COMPARE_WITH_TIMEOUT(history->pendingCount(lastFmId), 0, 10000);
+            QTest::qWait(250);
+            QCOMPARE(lfmServer.paths.size(), 1);
+            QCOMPARE(history->sentCount(lastFmId), 1);
+        }
+
+        // (c) ListenBrainz: when access returns with a rotated credential, the old
+        // route's retained receipt is retired instead of settling under the new route.
+        {
+            QVERIFY(history->recordListen(owedTrack(), 1700001103, {customLbId}) > 0);
+            core.listenBrainzHub()->uploadBacklog(customLbId);
+            QTRY_COMPARE_WITH_TIMEOUT(lbServer.held.size(), 1, 10000);
+            QCOMPARE(lbServer.paths.size(), 2);
+
+            fixture.mode = FaultService::Denied;
+            const int searchesBefore = fixture.searches;
+            core.retryScrobbleCredential(customLbId);
+            QTRY_VERIFY_WITH_TIMEOUT(fixture.searches >= searchesBefore + 1, 10000);
+            QTest::qWait(150);
+
+            lbServer.releaseOne(200, "application/json", okJson);
+            QTest::qWait(200);
+            QCOMPARE(history->pendingCount(customLbId), 1);
+
+            fixture.persistentSecret = QByteArrayLiteral("synthetic-denied-retry-rotated");
+            fixture.mode = FaultService::PersistentItemPersistentDefault;
+            core.retryScrobbleCredential(customLbId);
+            QTRY_COMPARE_WITH_TIMEOUT(lbServer.held.size(), 1, 10000);
+            QCOMPARE(lbServer.paths.size(), 3);
+            QCOMPARE(lbServer.authorizations.last(), u"Token synthetic-denied-retry-rotated"_s);
+
+            lbServer.releaseOne(200, "application/json", okJson);
+            QTRY_COMPARE_WITH_TIMEOUT(history->pendingCount(customLbId), 0, 10000);
+            QCOMPARE(history->sentCount(customLbId), 2);
+        }
+
+        // (d) ListenBrainz: a confirmed Missing lookup retires the retained receipt
+        // so restoring the old token later does not settle the retired submission.
+        {
+            QVERIFY(history->recordListen(owedTrack(), 1700001104, {customLbId}) > 0);
+            core.listenBrainzHub()->uploadBacklog(customLbId);
+            QTRY_COMPARE_WITH_TIMEOUT(lbServer.held.size(), 1, 10000);
+            QCOMPARE(lbServer.paths.size(), 4);
+
+            fixture.mode = FaultService::Denied;
+            const int searchesBefore = fixture.searches;
+            core.retryScrobbleCredential(customLbId);
+            QTRY_VERIFY_WITH_TIMEOUT(fixture.searches >= searchesBefore + 1, 10000);
+            QTest::qWait(150);
+
+            lbServer.releaseOne(200, "application/json", okJson);
+            QTest::qWait(200);
+            QCOMPARE(history->pendingCount(customLbId), 1);
+
+            // Confirmed Missing must retire the retained receipt.
+            fixture.persistentSlot = u"nonexistent-slot"_s;
+            fixture.mode = FaultService::PersistentItemPersistentDefault;
+            const int missingSearches = fixture.searches;
+            core.retryScrobbleCredential(customLbId);
+            QTRY_VERIFY_WITH_TIMEOUT(fixture.searches >= missingSearches + 1, 10000);
+            QTest::qWait(200);
+            QCOMPARE(history->pendingCount(customLbId), 1);
+
+            // Restoring the slot later starts a fresh POST because Missing retired the old receipt.
+            fixture.persistentSlot.clear();
+            core.retryScrobbleCredential(customLbId);
+            QTRY_COMPARE_WITH_TIMEOUT(lbServer.held.size(), 1, 10000);
+            QCOMPARE(lbServer.paths.size(), 5);
+            lbServer.releaseOne(200, "application/json", okJson);
+            QTRY_COMPARE_WITH_TIMEOUT(history->pendingCount(customLbId), 0, 10000);
+            QCOMPARE(history->sentCount(customLbId), 3);
+        }
+
+        QVERIFY(live.runtime.shutdown());
+    }
+
     // The prior process shut down after the storage and upstream failures.
     // Retired-account work and unacknowledged playback reports remain durable.
     void retainedAfterFaults()

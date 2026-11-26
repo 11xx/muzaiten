@@ -119,14 +119,26 @@ bool ScrobbleSessions::publish(const QString &id, const Route &selected, bool ke
     QSqlQuery query(m_database);
     if (!query.exec(QStringLiteral("BEGIN IMMEDIATE"))) return false;
     auto rollback = qScopeGuard([this] { QSqlQuery(m_database).exec(QStringLiteral("ROLLBACK")); });
+    const QString expectedBackend = selected.backend ? extensionSecretBackendName(*selected.backend)
+                                                     : QStringLiteral("disconnected");
+    const QString expectedAccount = selected.account.isNull() ? QStringLiteral("") : selected.account;
     if (!query.prepare(QStringLiteral("INSERT INTO scrobbler_session_routes VALUES(?,?,?,?) ON CONFLICT(id) "
                                       "DO UPDATE SET backend=excluded.backend, slot=excluded.slot, account=excluded.account"))) return false;
     query.addBindValue(id);
-    query.addBindValue(selected.backend ? extensionSecretBackendName(*selected.backend)
-                                        : QStringLiteral("disconnected"));
+    query.addBindValue(expectedBackend);
     query.addBindValue(selected.slot);
-    query.addBindValue(selected.account.isNull() ? QStringLiteral("") : selected.account);
+    query.addBindValue(expectedAccount);
     if (!query.exec()) return false;
+    {
+        QSqlQuery verify(m_database);
+        if (!verify.prepare(QStringLiteral(
+                "SELECT backend, slot, account FROM scrobbler_session_routes WHERE id = ?"))) return false;
+        verify.addBindValue(id);
+        if (!verify.exec() || !verify.next()) return false;
+        if (verify.value(0).isNull() || verify.value(0).toString() != expectedBackend
+            || verify.value(1).isNull() || verify.value(1).toString() != selected.slot
+            || verify.value(2).isNull() || verify.value(2).toString() != expectedAccount) return false;
+    }
     if (keepPendingLegacyCleanup) {
         if (!query.prepare(QStringLiteral(
                 "INSERT INTO scrobbler_session_disconnects(id, backend, slot, clear_legacy) "
@@ -135,10 +147,23 @@ bool ScrobbleSessions::publish(const QString &id, const Route &selected, bool ke
         query.addBindValue(id);
         query.addBindValue(selected.slot);
         if (!query.exec()) return false;
+        QSqlQuery verify(m_database);
+        if (!verify.prepare(QStringLiteral(
+                "SELECT backend, slot, clear_legacy FROM scrobbler_session_disconnects WHERE id = ?"))) return false;
+        verify.addBindValue(id);
+        if (!verify.exec() || !verify.next()) return false;
+        if (verify.value(0).isNull() || verify.value(0).toString() != QLatin1String("disconnected")
+            || verify.value(1).isNull() || verify.value(1).toString() != selected.slot
+            || verify.value(2).isNull() || verify.value(2).toInt() != 1) return false;
     } else {
         if (!query.prepare(QStringLiteral("DELETE FROM scrobbler_session_disconnects WHERE id = ?"))) return false;
         query.addBindValue(id);
         if (!query.exec()) return false;
+        QSqlQuery verify(m_database);
+        if (!verify.prepare(QStringLiteral(
+                "SELECT COUNT(*) FROM scrobbler_session_disconnects WHERE id = ?"))) return false;
+        verify.addBindValue(id);
+        if (!verify.exec() || !verify.next() || verify.value(0).toInt() != 0) return false;
     }
     if (!query.exec(QStringLiteral("COMMIT"))) return false;
     rollback.dismiss();
@@ -154,15 +179,31 @@ bool ScrobbleSessions::publish(const QString &id, const Route &selected, bool ke
 bool ScrobbleSessions::markPendingDisconnect(const QString &id, Backend backend, const QString &slot, bool clearLegacy)
 {
     QSqlQuery query(m_database);
+    if (!query.exec(QStringLiteral("BEGIN IMMEDIATE"))) return false;
+    auto rollback = qScopeGuard([this] { QSqlQuery(m_database).exec(QStringLiteral("ROLLBACK")); });
+    const QString expectedBackend = extensionSecretBackendName(backend);
+    const int expectedClearLegacy = clearLegacy ? 1 : 0;
     if (!query.prepare(QStringLiteral(
             "INSERT INTO scrobbler_session_disconnects(id, backend, slot, clear_legacy) VALUES(?,?,?,?) "
             "ON CONFLICT(id) DO UPDATE SET backend=excluded.backend, slot=excluded.slot, "
             "clear_legacy=excluded.clear_legacy"))) return false;
     query.addBindValue(id);
-    query.addBindValue(extensionSecretBackendName(backend));
+    query.addBindValue(expectedBackend);
     query.addBindValue(slot);
-    query.addBindValue(clearLegacy ? 1 : 0);
+    query.addBindValue(expectedClearLegacy);
     if (!query.exec()) return false;
+    {
+        QSqlQuery verify(m_database);
+        if (!verify.prepare(QStringLiteral(
+                "SELECT backend, slot, clear_legacy FROM scrobbler_session_disconnects WHERE id = ?"))) return false;
+        verify.addBindValue(id);
+        if (!verify.exec() || !verify.next()) return false;
+        if (verify.value(0).isNull() || verify.value(0).toString() != expectedBackend
+            || verify.value(1).isNull() || verify.value(1).toString() != slot
+            || verify.value(2).isNull() || verify.value(2).toInt() != expectedClearLegacy) return false;
+    }
+    if (!query.exec(QStringLiteral("COMMIT"))) return false;
+    rollback.dismiss();
     m_pendingDisconnects.insert(id, {backend, slot, clearLegacy, false});
     return true;
 }
@@ -170,13 +211,19 @@ bool ScrobbleSessions::markPendingDisconnect(const QString &id, Backend backend,
 bool ScrobbleSessions::clearPendingDisconnect(const QString &id)
 {
     QSqlQuery query(m_database);
+    if (!query.exec(QStringLiteral("BEGIN IMMEDIATE"))) return false;
+    auto rollback = qScopeGuard([this] { QSqlQuery(m_database).exec(QStringLiteral("ROLLBACK")); });
     if (!query.prepare(QStringLiteral("DELETE FROM scrobbler_session_disconnects WHERE id = ?"))) return false;
     query.addBindValue(id);
     if (!query.exec()) return false;
-    QSqlQuery verify(m_database);
-    if (!verify.prepare(QStringLiteral("SELECT COUNT(*) FROM scrobbler_session_disconnects WHERE id = ?"))) return false;
-    verify.addBindValue(id);
-    if (!verify.exec() || !verify.next() || verify.value(0).toInt() != 0) return false;
+    {
+        QSqlQuery verify(m_database);
+        if (!verify.prepare(QStringLiteral("SELECT COUNT(*) FROM scrobbler_session_disconnects WHERE id = ?"))) return false;
+        verify.addBindValue(id);
+        if (!verify.exec() || !verify.next() || verify.value(0).toInt() != 0) return false;
+    }
+    if (!query.exec(QStringLiteral("COMMIT"))) return false;
+    rollback.dismiss();
     m_pendingDisconnects.remove(id);
     return true;
 }
@@ -259,7 +306,11 @@ void ScrobbleSessions::read(const QString &id, ExtensionSecrets::Reply reply, bo
                 return;
             }
             if (result == Result::Ok) {
-                clearPendingDisconnect(id);
+                if (busy(id)) { reply(Result::Busy, {}); return; }
+                if (!clearPendingDisconnect(id)) {
+                    reply(Result::Unavailable, {});
+                    return;
+                }
             }
             reply(result, value);
         });
