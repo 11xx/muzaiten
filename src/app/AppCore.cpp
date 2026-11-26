@@ -902,7 +902,10 @@ void AppCore::beginShutdown(std::function<void(bool)> done, std::chrono::millise
     connect(m_importService, &ImportService::stopped, this, arrived, Qt::SingleShotConnection);
     m_importService->shutdown();
     ++drain->pending;
-    connect(m_ratingSyncService, &RatingSyncService::stopped, this, arrived, Qt::SingleShotConnection);
+    connect(m_ratingSyncService, &RatingSyncService::stopped, this, [drain, arrived](bool clean) {
+        drain->clean = drain->clean && clean;
+        arrived();
+    }, Qt::SingleShotConnection);
     m_ratingSyncService->shutdown();
     if (m_activeFlagSubmits > 0 || !m_queuedFlagBatches.empty()) {
         ++drain->pending;
@@ -3413,6 +3416,18 @@ void AppCore::setTrackFlagsForSongsAsync(const QString &flag, const QVector<Trac
     pumpFlagBatches();
 }
 
+struct AppCore::FlagBatchRun {
+    QString flag;
+    muzaiten::domain::RadioAnnotation key;
+    std::vector<std::pair<std::string, bool>> values;
+    std::size_t offset = 0;
+    int busyRetries = 0;
+    QVector<TrackFlagEditResult> results;
+    QVector<qsizetype> validIndices;
+    QVector<QStringList> validChangedPaths;
+    std::function<void(QVector<TrackFlagEditResult>)> reply;
+};
+
 void AppCore::pumpFlagBatches()
 {
     using namespace muzaiten::domain;
@@ -3478,18 +3493,7 @@ void AppCore::pumpFlagBatches()
             continue;
         }
 
-        struct BatchRun {
-            QString flag;
-            RadioAnnotation key;
-            std::vector<std::pair<std::string, bool>> values;
-            std::size_t offset = 0;
-            int busyRetries = 0;
-            QVector<TrackFlagEditResult> results;
-            QVector<qsizetype> validIndices;
-            QVector<QStringList> validChangedPaths;
-            std::function<void(QVector<TrackFlagEditResult>)> reply;
-        };
-        auto run = std::make_shared<BatchRun>();
+        auto run = std::make_shared<FlagBatchRun>();
         run->flag = batch.flag;
         run->key = key;
         run->values = std::move(values);
@@ -3500,60 +3504,67 @@ void AppCore::pumpFlagBatches()
 
         m_inFlightFlagKinds.insert(run->flag);
         ++m_activeFlagSubmits;
-
-        auto submitChunk = std::make_shared<std::function<void()>>();
-        *submitChunk = [this, run, submitChunk]() {
-            const auto finishRun = [this, run](bool ok) {
-                if (ok) {
-                    for (qsizetype idx = 0; idx < run->validIndices.size(); ++idx) {
-                        auto &res = run->results[run->validIndices.at(idx)];
-                        res.ok = true;
-                        res.changedPaths = run->validChangedPaths.at(idx);
-                    }
-                }
-                if (run->reply) run->reply(std::move(run->results));
-                m_inFlightFlagKinds.remove(run->flag);
-                Q_ASSERT(m_activeFlagSubmits > 0);
-                --m_activeFlagSubmits;
-                pumpFlagBatches();
-            };
-            if (!m_catalogueOwner) {
-                finishRun(false);
-                return;
-            }
-            const std::size_t chunkEnd = std::min(run->values.size(), run->offset + CatalogueBatch::maxRecords);
-            EditRadioAnnotations edit{run->key, QDateTime::currentMSecsSinceEpoch(), {}};
-            edit.values.assign(run->values.begin() + static_cast<std::ptrdiff_t>(run->offset),
-                               run->values.begin() + static_cast<std::ptrdiff_t>(chunkEnd));
-            const auto command = CoreCommand{QUuid::createUuid().toString().toStdString(), std::move(edit), {}};
-            const auto sent = m_catalogueOwner->submit(this, command,
-                [run, submitChunk, finishRun, chunkEnd](CoreResult<CoreCommandOutcome> outcome) {
-                    if (!outcome.has_value()) {
-                        finishRun(false);
-                        return;
-                    }
-                    run->offset = chunkEnd;
-                    if (run->offset < run->values.size()) {
-                        (*submitChunk)();
-                    } else {
-                        finishRun(true);
-                    }
-                });
-            if (!sent) {
-                if (sent.error().code == CoreErrorCode::Busy && run->busyRetries < 40) {
-                    ++run->busyRetries;
-                    QTimer::singleShot(10, this, [submitChunk] { (*submitChunk)(); });
-                    return;
-                }
-                finishRun(false);
-            }
-        };
-        (*submitChunk)();
+        submitFlagBatchChunk(std::move(run));
     }
 
     if (m_activeFlagSubmits == 0 && m_queuedFlagBatches.empty() && m_flagWritesDrained) {
         auto done = std::exchange(m_flagWritesDrained, {});
         done();
+    }
+}
+
+void AppCore::finishFlagBatchRun(const std::shared_ptr<FlagBatchRun> &run, bool ok)
+{
+    if (ok) {
+        for (qsizetype idx = 0; idx < run->validIndices.size(); ++idx) {
+            auto &res = run->results[run->validIndices.at(idx)];
+            res.ok = true;
+            res.changedPaths = run->validChangedPaths.at(idx);
+        }
+    }
+    auto reply = std::move(run->reply);
+    auto results = std::move(run->results);
+    if (reply) reply(std::move(results));
+    m_inFlightFlagKinds.remove(run->flag);
+    Q_ASSERT(m_activeFlagSubmits > 0);
+    --m_activeFlagSubmits;
+    pumpFlagBatches();
+}
+
+void AppCore::submitFlagBatchChunk(std::shared_ptr<FlagBatchRun> run)
+{
+    using namespace muzaiten::domain;
+    if (!m_catalogueOwner) {
+        finishFlagBatchRun(run, false);
+        return;
+    }
+    const std::size_t chunkEnd = std::min(run->values.size(), run->offset + CatalogueBatch::maxRecords);
+    EditRadioAnnotations edit{run->key, QDateTime::currentMSecsSinceEpoch(), {}};
+    edit.values.assign(run->values.begin() + static_cast<std::ptrdiff_t>(run->offset),
+                       run->values.begin() + static_cast<std::ptrdiff_t>(chunkEnd));
+    const auto command = CoreCommand{QUuid::createUuid().toString().toStdString(), std::move(edit), {}};
+    const auto sent = m_catalogueOwner->submit(this, command,
+        [this, run, chunkEnd](CoreResult<CoreCommandOutcome> outcome) {
+            if (!outcome.has_value()) {
+                finishFlagBatchRun(run, false);
+                return;
+            }
+            run->offset = chunkEnd;
+            if (run->offset < run->values.size()) {
+                submitFlagBatchChunk(std::move(run));
+            } else {
+                finishFlagBatchRun(run, true);
+            }
+        });
+    if (!sent) {
+        if (sent.error().code == CoreErrorCode::Busy && run->busyRetries < 40) {
+            ++run->busyRetries;
+            QTimer::singleShot(10, this, [this, run = std::move(run)]() mutable {
+                submitFlagBatchChunk(std::move(run));
+            });
+            return;
+        }
+        finishFlagBatchRun(run, false);
     }
 }
 

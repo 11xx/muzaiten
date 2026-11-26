@@ -109,9 +109,6 @@ void SearchView::setupUi(int idleReleaseMs)
     m_hiddenLabel = new QLabel(topBar);
     m_hiddenLabel->setObjectName(QStringLiteral("search.hiddenMatches"));
     setSecondaryTextColor(m_hiddenLabel, palette());
-    QSizePolicy hiddenPolicy = m_hiddenLabel->sizePolicy();
-    hiddenPolicy.setRetainSizeWhenHidden(true);
-    m_hiddenLabel->setSizePolicy(hiddenPolicy);
     m_hiddenLabel->hide();
     topLayout->addWidget(m_hiddenLabel);
 
@@ -131,6 +128,12 @@ void SearchView::setupUi(int idleReleaseMs)
         else ensureIndexLoaded(m_dbPath);
     });
     layout->addWidget(m_failureBanner);
+
+    m_annotationFailureBanner = new ReadFailureBanner(this);
+    m_annotationFailureBanner->setObjectName(QStringLiteral("SearchAnnotationFailureBanner"));
+    connect(m_annotationFailureBanner, &ReadFailureBanner::retryRequested,
+            this, &SearchView::annotationRetryRequested);
+    layout->addWidget(m_annotationFailureBanner);
 
     // Results list
     m_resultList = new QListView(this);
@@ -455,6 +458,41 @@ void SearchView::setSearchReadBudgets(qsizetype browseMemoryBytes, qsizetype max
     }
 }
 
+void SearchView::setAnnotationLoadError(const Async::Error &error, bool refreshFailed)
+{
+    if (m_annotationFailureBanner != nullptr) {
+        m_annotationFailureBanner->showError(error, refreshFailed);
+    }
+}
+
+void SearchView::clearAnnotationLoadError()
+{
+    if (m_annotationFailureBanner != nullptr) {
+        m_annotationFailureBanner->clearError();
+    }
+}
+
+bool SearchView::hasAnnotationLoadError() const
+{
+    return m_annotationFailureBanner != nullptr && m_annotationFailureBanner->hasError();
+}
+
+QStringList SearchView::resultPaths() const
+{
+    QStringList paths;
+    if (m_model == nullptr) {
+        return paths;
+    }
+    paths.reserve(m_model->rowCount());
+    for (int row = 0; row < m_model->rowCount(); ++row) {
+        const Track track = trackAt(m_model->index(row, 0));
+        if (!track.path.isEmpty()) {
+            paths.push_back(track.path);
+        }
+    }
+    return paths;
+}
+
 bool SearchView::hasLoadError() const
 {
     return m_failureBanner != nullptr && m_failureBanner->hasError();
@@ -531,17 +569,30 @@ void SearchView::releaseIdleResources()
     m_cacheMsgTimer->stop();
     m_totalIndexed = 0;
     m_hiddenMatchCount = 0;
+    QSizePolicy hiddenPolicy = m_hiddenLabel->sizePolicy();
+    hiddenPolicy.setRetainSizeWhenHidden(false);
+    m_hiddenLabel->setSizePolicy(hiddenPolicy);
+    m_hiddenLabel->clear();
+    m_hiddenLabel->hide();
     m_model->clear();
     if (m_failureBanner != nullptr) {
         m_failureBanner->clearError();
     }
+    clearAnnotationLoadError();
 }
 
 void SearchView::onTextChanged()
 {
     ++m_queryId;
     if (m_core) m_model->clear();
+    clearAnnotationLoadError();
     m_hiddenMatchCount = 0;
+    if (m_searchBox->text().trimmed().isEmpty()) {
+        QSizePolicy hiddenPolicy = m_hiddenLabel->sizePolicy();
+        hiddenPolicy.setRetainSizeWhenHidden(false);
+        m_hiddenLabel->setSizePolicy(hiddenPolicy);
+        m_hiddenLabel->clear();
+    }
     m_hiddenLabel->hide();
     m_debounce->start(); // restart the debounce
 }
@@ -666,6 +717,10 @@ void SearchView::onIndexFailed(const Async::Error &error)
     }
     if (!m_indexLoaded) {
         m_hiddenMatchCount = 0;
+        QSizePolicy hiddenPolicy = m_hiddenLabel->sizePolicy();
+        hiddenPolicy.setRetainSizeWhenHidden(false);
+        m_hiddenLabel->setSizePolicy(hiddenPolicy);
+        m_hiddenLabel->clear();
         m_hiddenLabel->hide();
         m_statusLabel->setText(QStringLiteral("Index error: %1").arg(Async::formatErrorSummary(error)));
     } else {
@@ -691,13 +746,11 @@ void SearchView::onResultsReady(quint64 queryId, QVector<Search::ScoredResult> r
         m_hiddenMatchCount = hiddenMatches;
         m_model->setResults(std::move(ranked));
 
-        QStringList paths;
-        paths.reserve(m_model->rowCount());
-        for (int row = 0; row < m_model->rowCount(); ++row) {
-            const Track track = trackAt(m_model->index(row, 0));
-            if (!track.path.isEmpty()) paths.push_back(track.path);
+        if (m_model->rowCount() != 0) {
+            emit resultPathsLoaded(resultPaths());
+        } else {
+            clearAnnotationLoadError();
         }
-        if (m_model->rowCount() != 0) emit resultPathsLoaded(paths);
 
         // Keyboard navigation starts at the first result without a mark.
         if (m_model->rowCount() > 0) {
@@ -714,10 +767,17 @@ void SearchView::updateStatusLabel()
 {
     const bool showHidden = m_indexLoaded && m_hiddenMatchCount > 0
         && !m_searchBox->text().trimmed().isEmpty();
-    m_hiddenLabel->setVisible(showHidden);
+    QSizePolicy hiddenPolicy = m_hiddenLabel->sizePolicy();
     if (showHidden) {
+        hiddenPolicy.setRetainSizeWhenHidden(true);
+        m_hiddenLabel->setSizePolicy(hiddenPolicy);
         m_hiddenLabel->setText(QStringLiteral("· %1 hidden by exclusions").arg(m_hiddenMatchCount));
+    } else {
+        hiddenPolicy.setRetainSizeWhenHidden(false);
+        m_hiddenLabel->setSizePolicy(hiddenPolicy);
+        m_hiddenLabel->clear();
     }
+    m_hiddenLabel->setVisible(showHidden);
     // Animated spinner glyph, shown while the index streams in (cold start) or a
     // background cache-refresh runs — never per keystroke (queries are instant).
     static const QString kSpinnerFrames = QString::fromUtf8("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏");

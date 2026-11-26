@@ -490,6 +490,9 @@ std::atomic_bool pauseQueueAnnotationRead = false;
 QSemaphore queueAnnotationEntered, queueAnnotationRelease;
 std::atomic_bool pauseRatingWrite = false;
 QSemaphore ratingWriteEntered, ratingWriteRelease;
+std::atomic_bool pausePlaylistEditorRead = false;
+QByteArray pausedPlaylistPublicId;
+QSemaphore playlistEditorReadEntered, playlistEditorReadRelease;
 
 struct PerfTrace {
     std::atomic<bool> measure = false;
@@ -577,6 +580,16 @@ int traceDirectory(unsigned event, void *context, void *statement, void *)
     if (event == SQLITE_TRACE_STMT && query.startsWith("SELECT o.occurrence_rid,o.place,o.body,")
         && QByteArrayView(sqlite3_db_filename(db, "main")).endsWith("/core.sqlite")) {
         ++playlistEditorRowQueries;
+        if (pausePlaylistEditorRead) {
+            char *expanded = sqlite3_expanded_sql(sql);
+            const bool match = pausedPlaylistPublicId.isEmpty()
+                || (expanded && QByteArrayView(expanded).contains(pausedPlaylistPublicId));
+            sqlite3_free(expanded);
+            if (match && pausePlaylistEditorRead) {
+                playlistEditorReadEntered.release();
+                (void)playlistEditorReadRelease.tryAcquire(1, 10000);
+            }
+        }
     }
     if (event == SQLITE_TRACE_STMT && pauseQueueAnnotationRead) {
         const bool bulkOnRuntime = query == "SELECT canonical,body FROM ops_source_group"
@@ -3157,6 +3170,106 @@ void LocalFileExplorerTest::corePlaylistLazyLoading()
     playlistList->setCurrentRow(rowForPlaylist(u"Gamma"_s));
     QTRY_COMPARE(itemTable->model()->rowCount(), 1);
 
+    // An older deferred uncached Play (single or multi-select) must never replace
+    // a newer cached Play queue, while append/play-next remain independent.
+    const QScopeGuard releasePlaylistPause([] {
+        pausePlaylistEditorRead = false;
+        pausedPlaylistPublicId.clear();
+        playlistEditorReadRelease.release(16);
+    });
+    const auto resetPlaylistPauseSemaphores = [] {
+        while (playlistEditorReadEntered.tryAcquire()) {}
+        while (playlistEditorReadRelease.tryAcquire()) {}
+    };
+
+    const int curAlphaRow = rowForPlaylist(u"Alpha"_s);
+    const int curBetaRow = rowForPlaylist(u"Beta"_s);
+    QVERIFY(curAlphaRow >= 0 && curBetaRow >= 0);
+
+    // Warm Beta in PlaylistView's cache while Alpha remains uncached.
+    playlistList->setCurrentRow(curBetaRow);
+    QTRY_COMPARE(itemTable->model()->rowCount(), 2);
+    QTRY_COMPARE(itemTable->model()->index(0, 1).data().toString(), u"Beta Two"_s);
+
+    // 1. Single uncached Play on Alpha paused in flight, then warm cached Play on Beta.
+    corePlaySpy.clear();
+    resetPlaylistPauseSemaphores();
+    pausedPlaylistPublicId = alphaId.toUtf8();
+    pausePlaylistEditorRead = true;
+    playlistList->setCurrentRow(curAlphaRow);
+    playlistView->playCurrentPlaylist();
+    QVERIFY(playlistEditorReadEntered.tryAcquire(2, 5000));
+
+    // Switch back to still-cached Beta and play immediately.
+    playlistList->setCurrentRow(curBetaRow);
+    playlistView->playCurrentPlaylist();
+    QTRY_COMPARE(corePlaySpy.count(), 1);
+    QTRY_COMPARE(desktop.client()->snapshot().queue.sourcePlaylistCoreId, betaId);
+    QCOMPARE(desktop.client()->snapshot().queue.tracks.size(), 2);
+    QCOMPARE(desktop.client()->snapshot().queue.tracks.front().title, u"Beta Two"_s);
+
+    // Release paused Alpha reads; late callback must be dropped.
+    pausePlaylistEditorRead = false;
+    playlistEditorReadRelease.release(8);
+    QTest::qWait(100);
+    QVERIFY(desktop.drain());
+    QCOMPARE(corePlaySpy.count(), 1);
+    QCOMPARE(desktop.client()->snapshot().queue.sourcePlaylistCoreId, betaId);
+    QCOMPARE(desktop.client()->snapshot().queue.tracks.size(), 2);
+    QCOMPARE(desktop.client()->snapshot().queue.tracks.front().title, u"Beta Two"_s);
+
+    // 2. Deferred multi-selection Play (Alpha + Beta) superseded by cached Play on Beta.
+    corePlaySpy.clear();
+    resetPlaylistPauseSemaphores();
+    playlistList->setCurrentRow(curBetaRow);
+    QTRY_COMPARE(itemTable->model()->index(0, 1).data().toString(), u"Beta Two"_s);
+    playlistList->clearSelection();
+    playlistList->item(curAlphaRow)->setSelected(true);
+    playlistList->item(curBetaRow)->setSelected(true);
+    pausedPlaylistPublicId = alphaId.toUtf8();
+    pausePlaylistEditorRead = true;
+    QVERIFY(triggerMultiMenuAction(u"Play"_s));
+    QVERIFY(playlistEditorReadEntered.tryAcquire(1, 5000));
+
+    playlistList->clearSelection();
+    playlistList->setCurrentRow(curBetaRow);
+    playlistView->playCurrentPlaylist();
+    QTRY_COMPARE(corePlaySpy.count(), 1);
+    QTRY_COMPARE(desktop.client()->snapshot().queue.sourcePlaylistCoreId, betaId);
+    QCOMPARE(desktop.client()->snapshot().queue.tracks.size(), 2);
+
+    pausePlaylistEditorRead = false;
+    playlistEditorReadRelease.release(8);
+    QTest::qWait(100);
+    QVERIFY(desktop.drain());
+    QCOMPARE(corePlaySpy.count(), 1);
+    QCOMPARE(desktop.client()->snapshot().queue.sourcePlaylistCoreId, betaId);
+    QCOMPARE(desktop.client()->snapshot().queue.tracks.size(), 2);
+
+    // 3. Append (Add to queue) stays independent of a concurrent Play intent.
+    corePlaySpy.clear();
+    coreQueueSpy.clear();
+    resetPlaylistPauseSemaphores();
+    playlistList->setCurrentRow(curBetaRow);
+    QTRY_COMPARE(itemTable->model()->index(0, 1).data().toString(), u"Beta Two"_s);
+    playlistList->clearSelection();
+    playlistList->item(curAlphaRow)->setSelected(true);
+    playlistList->item(curBetaRow)->setSelected(true);
+    pausedPlaylistPublicId = alphaId.toUtf8();
+    pausePlaylistEditorRead = true;
+    QVERIFY(triggerMultiMenuAction(u"Add to queue"_s));
+    QVERIFY(playlistEditorReadEntered.tryAcquire(1, 5000));
+
+    playlistList->clearSelection();
+    playlistList->setCurrentRow(curBetaRow);
+    playlistView->playCurrentPlaylist();
+    QTRY_COMPARE(corePlaySpy.count(), 1);
+
+    pausePlaylistEditorRead = false;
+    playlistEditorReadRelease.release(8);
+    QTRY_COMPARE(coreQueueSpy.count(), 1);
+    QCOMPARE(qvariant_cast<QVector<Track>>(coreQueueSpy.first().at(0)).size(), 4);
+
     QVERIFY(desktop.shutdown());
 }
 
@@ -3652,6 +3765,21 @@ void LocalFileExplorerTest::sharingPrivacyOccurrenceExtensions()
             QVERIFY(md::member(*legacy, "row") != nullptr);
             QCOMPARE(md::member(*legacy, "path"), nullptr);
             QCOMPARE(md::member(*legacy, "comment"), nullptr);
+
+            // Comment edit must preserve sidecar-only query, external_id, and added_at.
+            bool sidecarPreserved = false;
+            QVERIFY(core->visitPlaylistEditorRows(playlistId.toStdString(), [&](const domain::PlaylistEditorRow &r) {
+                QVERIFY(r.comment && *r.comment == "Updated personal note");
+                QVERIFY(!r.editorMetadata.empty());
+                const auto ev = md::decodeRecord(r.editorMetadata);
+                const auto *val = md::member(ev, "value");
+                QVERIFY(val != nullptr);
+                QCOMPARE(md::textMember(*val, "query"), std::string_view("private search query"));
+                QCOMPARE(md::textMember(*val, "external_id"), std::string_view("ext-42"));
+                QVERIFY(md::member(*val, "added_at") != nullptr);
+                sidecarPreserved = true;
+            }, {}).has_value());
+            QVERIFY(sidecarPreserved);
         }
 
         // Match replacement (replaceMatch=true) must strip ALL stale match-bound extension residue and source.
@@ -3680,10 +3808,214 @@ void LocalFileExplorerTest::sharingPrivacyOccurrenceExtensions()
                 QCOMPARE(md::textMember(body, "recording"), recB.toStdString());
                 QVERIFY(r.comment && *r.comment == "Updated personal note");
                 const auto ev = md::decodeRecord(r.editorMetadata);
-                QCOMPARE(md::textMember(*md::member(ev, "value"), "query"), std::string_view("replaced private query"));
+                const auto *val = md::member(ev, "value");
+                QVERIFY(val != nullptr);
+                QCOMPARE(md::textMember(*val, "query"), std::string_view("replaced private query"));
+                QCOMPARE(md::textMember(*val, "external_id"), std::string_view("ext-42"));
+                QVERIFY(md::member(*val, "added_at") != nullptr);
+                const auto *cleared = md::get<bool>(md::member(*val, "candidates_cleared"));
+                QVERIFY(cleared && *cleared);
                 ok = true;
             }, {}).has_value());
             QVERIFY(ok);
+        }
+
+        // Regression: rematch -> comment edit -> reload on a legacy-matched occurrence
+        // must keep the rematched query, explicit query clear, and cleared candidates.
+        {
+            PlaylistItem unresolved;
+            unresolved.titleSnapshot = u"Legacy Unresolved"_s;
+            unresolved.artistSnapshot = u"Legacy Artist"_s;
+            unresolved.albumSnapshot = u"Legacy Album"_s;
+            unresolved.status = PlaylistItemStatus::Pending;
+            auto initialInput = LocalCatalogue::playlistInput(unresolved);
+            initialInput.privateMetadata.reset();
+
+            QString legacyListId, legacyOccId;
+            desktop.client()->submitPlaylist(&ctx, {domain::CreatePlaylist{
+                .name = "Rematch Comment Sequence", .description = {},
+                .occurrences = {std::move(initialInput)}}},
+                [&](QString pid, QStringList ids, QString failure) {
+                    legacyListId = std::move(pid);
+                    legacyOccId = ids.value(0);
+                    err = std::move(failure);
+                });
+            QTRY_VERIFY(!legacyListId.isEmpty() || !err.isEmpty());
+            QVERIFY2(err.isEmpty(), qPrintable(err));
+            QVERIFY(!legacyOccId.isEmpty());
+
+            // Attach a legacy private match evidence row carrying old query, external_id, added_at, and candidates.
+            const auto install = domain::CoreStore::open(*corePath).and_then([](const auto &s) { return s.installation(); });
+            QVERIFY(install);
+            const QString evId = mintId("evidence");
+            auto matchJson = QJsonDocument(QJsonObject{
+                {"id", evId},
+                {"subject", legacyOccId},
+                {"kind", u"org.muzaiten.legacy-playlist-match/1"_s},
+                {"class", "private"},
+                {"origin", QString::fromStdString(install->writerOrigin)},
+                {"at", 500},
+                {"method", "legacy-playlist-import"},
+                {"attribution", QJsonObject{}},
+                {"value", QJsonObject{
+                    {"source_text", "Legacy Artist - Legacy Unresolved"},
+                    {"query", "legacy old query"},
+                    {"external_id", "legacy-ext-9"},
+                    {"added_at", 777},
+                    {"modified_at", 777},
+                    {"candidates", QJsonArray{first, second}},
+                }},
+            }).toJson(QJsonDocument::Compact);
+            matchJson.append('\n');
+            const auto matchBytes = md::buildTwinRecord(matchJson.toStdString());
+            const QString coreFile = QDir(profile.data).filePath(
+                u"generations/%1/core.sqlite"_s.arg(QString::fromStdString(generation.text())));
+            {
+                sqlite3 *db = nullptr;
+                QCOMPARE(sqlite3_open_v2(QFile::encodeName(coreFile).constData(), &db,
+                    SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+                const QScopeGuard closeDb([&] { sqlite3_close(db); });
+                sqlite3_busy_timeout(db, 5000);
+                QCOMPARE(sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr), SQLITE_OK);
+                const auto lookupRid = [&](const std::string &pub) -> qint64 {
+                    sqlite3_stmt *stmt = nullptr;
+                    if (sqlite3_prepare_v2(db, "SELECT rid FROM identity WHERE public_id=?1", -1, &stmt, nullptr) != SQLITE_OK) return -1;
+                    const QScopeGuard fin([&] { sqlite3_finalize(stmt); });
+                    sqlite3_bind_text(stmt, 1, pub.c_str(), static_cast<int>(pub.size()), SQLITE_TRANSIENT);
+                    return sqlite3_step(stmt) == SQLITE_ROW ? sqlite3_column_int64(stmt, 0) : -1;
+                };
+                const qint64 occRid = lookupRid(legacyOccId.toStdString());
+                const qint64 originRid = lookupRid(install->writerOrigin);
+                QVERIFY(occRid > 0 && originRid > 0);
+
+                sqlite3_stmt *insId = nullptr;
+                QCOMPARE(sqlite3_prepare_v2(db, "INSERT INTO identity(public_id,required_kind) VALUES(?1,'evidence')",
+                    -1, &insId, nullptr), SQLITE_OK);
+                const QScopeGuard finId([&] { sqlite3_finalize(insId); });
+                const QByteArray evUtf8 = evId.toUtf8();
+                sqlite3_bind_text(insId, 1, evUtf8.constData(), static_cast<int>(evUtf8.size()), SQLITE_TRANSIENT);
+                QCOMPARE(sqlite3_step(insId), SQLITE_DONE);
+                const qint64 evRid = sqlite3_last_insert_rowid(db);
+
+                sqlite3_stmt *insRec = nullptr;
+                QCOMPARE(sqlite3_prepare_v2(db, "INSERT INTO record(rid,kind,body) VALUES(?1,'evidence',?2)",
+                    -1, &insRec, nullptr), SQLITE_OK);
+                const QScopeGuard finRec([&] { sqlite3_finalize(insRec); });
+                sqlite3_bind_int64(insRec, 1, evRid);
+                sqlite3_bind_blob(insRec, 2, matchBytes.data(), static_cast<int>(matchBytes.size()), SQLITE_TRANSIENT);
+                QCOMPARE(sqlite3_step(insRec), SQLITE_DONE);
+
+                sqlite3_stmt *insEv = nullptr;
+                QCOMPARE(sqlite3_prepare_v2(db,
+                    "INSERT INTO evidence(rid,subject_rid,kind,origin_rid) VALUES(?1,?2,'org.muzaiten.legacy-playlist-match/1',?3)",
+                    -1, &insEv, nullptr), SQLITE_OK);
+                const QScopeGuard finEv([&] { sqlite3_finalize(insEv); });
+                sqlite3_bind_int64(insEv, 1, evRid);
+                sqlite3_bind_int64(insEv, 2, occRid);
+                sqlite3_bind_int64(insEv, 3, originRid);
+                QCOMPARE(sqlite3_step(insEv), SQLITE_DONE);
+
+                QCOMPARE(sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr), SQLITE_OK);
+            }
+
+            const auto loadSequenceItem = [&]() -> std::optional<PlaylistItem> {
+                std::optional<Async::Result<LibraryReader::PlaylistSnapshot>> snap;
+                desktop.reader()->corePlaylists(&ctx, 1, legacyListId, /*includeItems=*/true,
+                    [&](auto res) { snap = std::move(res); });
+                if (!QTest::qWaitFor([&] { return snap.has_value(); }, 10000) || !snap->ok()) return std::nullopt;
+                if (snap->value->playlists.isEmpty()) return std::nullopt;
+                const auto items = snap->value->items.value(snap->value->playlists.front().id);
+                if (items.size() != 1) return std::nullopt;
+                return items.front();
+            };
+
+            const auto beforeRematch = loadSequenceItem();
+            QVERIFY(beforeRematch.has_value());
+            QCOMPARE(beforeRematch->query, u"legacy old query"_s);
+            QCOMPARE(beforeRematch->externalId, u"legacy-ext-9"_s);
+            QCOMPARE(beforeRematch->addedAt, qint64{777});
+            QCOMPARE(beforeRematch->candidatePaths, (QStringList{first, second}));
+            QCOMPARE(beforeRematch->status, PlaylistItemStatus::MultiMatch);
+
+            // Step 1: Rematch with a new query (clears legacy candidates).
+            PlaylistItem rematched = *beforeRematch;
+            rematched.recordingId = recB;
+            rematched.boundSourceId = fileB;
+            rematched.titleSnapshot = u"Beta Song"_s;
+            rematched.artistSnapshot = u"Beta Artist"_s;
+            rematched.albumSnapshot = u"Beta Album"_s;
+            rematched.status = PlaylistItemStatus::Matched;
+            rematched.query = u"rematched private query"_s;
+            updated = false;
+            desktop.client()->submitPlaylist(&ctx, {domain::UpdatePlaylistOccurrence{
+                legacyListId.toStdString(), legacyOccId.toStdString(),
+                LocalCatalogue::playlistInput(rematched, /*replaceMatch=*/true, /*queryChanged=*/true)}},
+                [&](QString, QStringList, QString failure) { err = std::move(failure); updated = true; });
+            QTRY_VERIFY(updated);
+            QVERIFY2(err.isEmpty(), qPrintable(err));
+
+            const auto afterRematch = loadSequenceItem();
+            QVERIFY(afterRematch.has_value());
+            QCOMPARE(afterRematch->query, u"rematched private query"_s);
+            QVERIFY(afterRematch->candidatePaths.isEmpty());
+            QCOMPARE(afterRematch->status, PlaylistItemStatus::Matched);
+
+            // Step 2: Desktop comment edit using default LocalCatalogue::playlistInput(item).
+            PlaylistItem commented = *afterRematch;
+            commented.comment = u"Post-rematch note"_s;
+            updated = false;
+            desktop.client()->submitPlaylist(&ctx, {domain::UpdatePlaylistOccurrence{
+                legacyListId.toStdString(), legacyOccId.toStdString(),
+                LocalCatalogue::playlistInput(commented)}},
+                [&](QString, QStringList, QString failure) { err = std::move(failure); updated = true; });
+            QTRY_VERIFY(updated);
+            QVERIFY2(err.isEmpty(), qPrintable(err));
+
+            // Step 3: Reload through LibraryReader — rematched query & cleared candidates must survive.
+            const auto afterComment = loadSequenceItem();
+            QVERIFY(afterComment.has_value());
+            QCOMPARE(afterComment->comment, u"Post-rematch note"_s);
+            QCOMPARE(afterComment->query, u"rematched private query"_s);
+            QVERIFY(afterComment->candidatePaths.isEmpty());
+            QCOMPARE(afterComment->externalId, u"legacy-ext-9"_s);
+            QCOMPARE(afterComment->addedAt, qint64{777});
+            QCOMPARE(afterComment->status, PlaylistItemStatus::Matched);
+
+            // Step 4: Explicit query clear on rematch followed by another comment edit + reload.
+            PlaylistItem clearedQuery = *afterComment;
+            clearedQuery.recordingId = recA;
+            clearedQuery.boundSourceId = fileA;
+            clearedQuery.query.clear();
+            updated = false;
+            desktop.client()->submitPlaylist(&ctx, {domain::UpdatePlaylistOccurrence{
+                legacyListId.toStdString(), legacyOccId.toStdString(),
+                LocalCatalogue::playlistInput(clearedQuery, /*replaceMatch=*/true, /*queryChanged=*/true)}},
+                [&](QString, QStringList, QString failure) { err = std::move(failure); updated = true; });
+            QTRY_VERIFY(updated);
+            QVERIFY2(err.isEmpty(), qPrintable(err));
+
+            const auto afterClear = loadSequenceItem();
+            QVERIFY(afterClear.has_value());
+            QVERIFY(afterClear->query.isEmpty());
+            QVERIFY(afterClear->candidatePaths.isEmpty());
+
+            PlaylistItem commentAfterClear = *afterClear;
+            commentAfterClear.comment = u"Post-clear note"_s;
+            updated = false;
+            desktop.client()->submitPlaylist(&ctx, {domain::UpdatePlaylistOccurrence{
+                legacyListId.toStdString(), legacyOccId.toStdString(),
+                LocalCatalogue::playlistInput(commentAfterClear)}},
+                [&](QString, QStringList, QString failure) { err = std::move(failure); updated = true; });
+            QTRY_VERIFY(updated);
+            QVERIFY2(err.isEmpty(), qPrintable(err));
+
+            const auto reloadedAfterClear = loadSequenceItem();
+            QVERIFY(reloadedAfterClear.has_value());
+            QCOMPARE(reloadedAfterClear->comment, u"Post-clear note"_s);
+            QVERIFY(reloadedAfterClear->query.isEmpty());
+            QVERIFY(reloadedAfterClear->candidatePaths.isEmpty());
+            QCOMPARE(reloadedAfterClear->externalId, u"legacy-ext-9"_s);
+            QCOMPARE(reloadedAfterClear->addedAt, qint64{777});
         }
 
         // 3. Playlist-backed queue mirror append + standalone queue save must keep private hints out of extensions.
@@ -8247,6 +8579,68 @@ void LocalFileExplorerTest::bulkRatingAndFlagPacingAndShutdownFlush()
         }), 15000);
         QVERIFY2(queueOrSaveError().isEmpty(), qPrintable(queueOrSaveError()));
 
+        // 4b. Verify neither local Core rating attempts nor track-flag batches retain
+        //     their reply closures after completion or rejection.
+        {
+            auto ratingOkToken = std::make_shared<int>(1);
+            const std::weak_ptr<int> weakRatingOk = ratingOkToken;
+            bool ratingOkDone = false;
+            QString ratingOkErr;
+            desktop.client()->post([track = tracks.at(0), ratingOkToken = std::move(ratingOkToken),
+                                    &ratingOkDone, &ratingOkErr](AppCore &core) mutable {
+                core.ratingSyncService()->applyIsolatedRating(track, 70,
+                    [ratingOkToken = std::move(ratingOkToken), &ratingOkDone, &ratingOkErr](RatingEditAck ack) {
+                        ratingOkErr = ack.error;
+                        ratingOkDone = true;
+                    }, u"leak-check"_s);
+            });
+            QTRY_VERIFY_WITH_TIMEOUT(ratingOkDone, 10000);
+            QVERIFY2(ratingOkErr.isEmpty(), qPrintable(ratingOkErr));
+            QTRY_VERIFY_WITH_TIMEOUT(weakRatingOk.expired(), 5000);
+
+            auto ratingFailToken = std::make_shared<int>(2);
+            const std::weak_ptr<int> weakRatingFail = ratingFailToken;
+            bool ratingFailDone = false;
+            QString ratingFailErr;
+            desktop.client()->post([track = tracks.at(0), ratingFailToken = std::move(ratingFailToken),
+                                    &ratingFailDone, &ratingFailErr](AppCore &core) mutable {
+                core.ratingSyncService()->applyIsolatedRating(track, 50,
+                    [ratingFailToken = std::move(ratingFailToken), &ratingFailDone, &ratingFailErr](RatingEditAck ack) {
+                        ratingFailErr = ack.error;
+                        ratingFailDone = true;
+                    }, u"leak-check"_s, {}, std::vector<std::string>{"annotation_stale_head"});
+            });
+            QTRY_VERIFY_WITH_TIMEOUT(ratingFailDone, 10000);
+            QVERIFY(!ratingFailErr.isEmpty());
+            QTRY_VERIFY_WITH_TIMEOUT(weakRatingFail.expired(), 5000);
+
+            // Clear track 0 rating back to Cleared so step 5's baseline matches.
+            bool ratingCleared = false;
+            desktop.client()->post([track = tracks.at(0), &ratingCleared](AppCore &core) {
+                core.ratingSyncService()->applyIsolatedRating(track, Rating::unset,
+                    [&ratingCleared](RatingEditAck ack) {
+                        ratingCleared = ack.error.isEmpty();
+                    }, u"leak-check"_s);
+            });
+            QTRY_VERIFY_WITH_TIMEOUT(ratingCleared, 10000);
+
+            auto flagOkToken = std::make_shared<int>(3);
+            const std::weak_ptr<int> weakFlagOk = flagOkToken;
+            bool flagOkDone = false;
+            bool flagOkResult = false;
+            desktop.client()->post([path = tracks.at(0).path, flagOkToken = std::move(flagOkToken),
+                                    &flagOkDone, &flagOkResult](AppCore &core) mutable {
+                core.setTrackFlagsForSongsAsync(u"no_learn"_s, {{path, true}},
+                    [flagOkToken = std::move(flagOkToken), &flagOkDone, &flagOkResult](QVector<AppCore::TrackFlagEditResult> res) {
+                        flagOkResult = res.size() == 1 && res.first().ok;
+                        flagOkDone = true;
+                    });
+            });
+            QTRY_VERIFY_WITH_TIMEOUT(flagOkDone, 10000);
+            QVERIFY(flagOkResult);
+            QTRY_VERIFY_WITH_TIMEOUT(weakFlagOk.expired(), 5000);
+        }
+
         // 5. Shutdown flush: queue 24 debouncing rating edits AND 22 pending flag toggles
         //    under a 5-second debounce, then shut down immediately.
         statusMessages.clear();
@@ -8277,6 +8671,101 @@ void LocalFileExplorerTest::bulkRatingAndFlagPacingAndShutdownFlush()
     }
     for (int i = 0; i < kTrackCount; ++i) {
         QCOMPARE(coreFlag(recordings.at(i), RadioAnnotation::NeverRadio), shutdownExpectedNeverRadio.at(i));
+    }
+
+    // 6. Failed shutdown rating/preference flush edits (stale expected heads and
+    //    unresolvable target) must not silently report a clean shutdown drain,
+    //    and expected-head conflict checks must remain intact.
+    {
+        const auto headIds = [](const domain::AnnotationView &group) {
+            std::vector<std::string> ids;
+            ids.reserve(group.heads.size());
+            for (const auto &h : group.heads) ids.push_back(h.id);
+            std::ranges::sort(ids);
+            return ids;
+        };
+        const auto beforeAdvance = held(recordings.at(0));
+        const auto staleRatingHeads = headIds(beforeAdvance.ratings);
+        const auto stalePrefHeads = headIds(beforeAdvance.preference.group);
+
+        RuntimeHost host(RuntimeHost::Mode::Threaded, factory);
+        CoreClient client(host);
+        bool hostStopped = false;
+        bool hostClean = true;
+        QObject::connect(&host, &RuntimeHost::stopped, &host, [&](bool clean) {
+            hostStopped = true;
+            hostClean = clean;
+        });
+        host.start(stores, generation);
+        QTRY_VERIFY_WITH_TIMEOUT(client.isReady(), 10000);
+
+        // Advance both rating and preference heads so the previously captured heads become stale.
+        bool ratingAdvanced = false;
+        bool prefAdvanced = false;
+        client.post([rec = QString::fromStdString(recordings.at(0)), &ratingAdvanced, &prefAdvanced](AppCore &core) {
+            core.ratingSyncService()->editPersonalAnnotation(rec, {}, 10, std::nullopt,
+                [&ratingAdvanced](QString, QString err) { ratingAdvanced = err.isEmpty(); });
+            core.ratingSyncService()->editPersonalAnnotation(rec, u"like"_s, -1, std::nullopt,
+                [&prefAdvanced](QString, QString err) { prefAdvanced = err.isEmpty(); });
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(ratingAdvanced && prefAdvanced, 10000);
+        QCOMPARE(held(recordings.at(0)).active.score, std::optional<unsigned>(10));
+        QCOMPARE(held(recordings.at(0)).preference.value, std::optional<domain::Preference>(domain::Preference::Like));
+
+        // Queue three shutdown flush edits that must fail: stale rating, stale preference, and unknown subject.
+        std::vector<RatingSyncService::PendingFlushEdit> failingBatch;
+        {
+            RatingSyncService::PendingFlushEdit staleRating;
+            staleRating.rawSubject = QString::fromStdString(recordings.at(0));
+            staleRating.isPreference = false;
+            staleRating.initialized = true;
+            staleRating.hasExpectedHeads = true;
+            staleRating.expectedHeads = staleRatingHeads;
+            staleRating.rating = 90;
+            failingBatch.push_back(std::move(staleRating));
+
+            RatingSyncService::PendingFlushEdit stalePref;
+            stalePref.rawSubject = QString::fromStdString(recordings.at(0));
+            stalePref.isPreference = true;
+            stalePref.initialized = true;
+            stalePref.hasExpectedHeads = true;
+            stalePref.expectedHeads = stalePrefHeads;
+            stalePref.preference = u"dislike"_s;
+            failingBatch.push_back(std::move(stalePref));
+
+            RatingSyncService::PendingFlushEdit badSubject;
+            badSubject.rawSubject = u"file:/missing/unresolvable.wav"_s;
+            badSubject.isPreference = false;
+            badSubject.initialized = false;
+            badSubject.rating = 80;
+            failingBatch.push_back(std::move(badSubject));
+        }
+
+        std::atomic<bool> serviceStoppedClean{true};
+        std::atomic<std::size_t> failedFlushCount{0};
+        client.post([batch = std::move(failingBatch), &serviceStoppedClean, &failedFlushCount](AppCore &core) mutable {
+            auto *svc = core.ratingSyncService();
+            QObject::connect(svc, &RatingSyncService::stopped, svc,
+                [svc, &serviceStoppedClean, &failedFlushCount](bool clean) {
+                    serviceStoppedClean.store(clean);
+                    failedFlushCount.store(svc->failedFlushEdits().size());
+                });
+            svc->flushEdits(std::move(batch));
+        });
+        auto barrierDone = std::make_shared<bool>(false);
+        client.barrier(&client, [barrierDone] { *barrierDone = true; });
+        QTRY_VERIFY_WITH_TIMEOUT(*barrierDone, 10000);
+
+        host.shutdown(std::chrono::milliseconds(10000));
+        QTRY_VERIFY_WITH_TIMEOUT(hostStopped, 15000);
+
+        QVERIFY(!serviceStoppedClean.load());
+        QCOMPARE(failedFlushCount.load(), std::size_t{3});
+        QVERIFY(!hostClean);
+
+        // Stale expected heads must NOT have overwritten the newer Core values.
+        QCOMPARE(held(recordings.at(0)).active.score, std::optional<unsigned>(10));
+        QCOMPARE(held(recordings.at(0)).preference.value, std::optional<domain::Preference>(domain::Preference::Like));
     }
 }
 

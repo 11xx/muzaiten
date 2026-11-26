@@ -185,6 +185,9 @@ public:
     std::optional<QStringList> setTracksMissing(const QStringList &paths, bool missing);
     QStringList missingTrackPaths() const;
     int removeMissingTracks();
+    // Deletes only the given paths that are still marked missing inside a
+    // transaction, returning the exact removed paths or nullopt on error.
+    std::optional<QStringList> removeMissingTracks(const QStringList &paths);
     int missingTrackCount() const;
     MetadataBlob::FullMetadata fullMetadata(const QString &path) const;
     TrackRatingSnapshot trackRatingSnapshot(const QString &trackPath) const;

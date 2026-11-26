@@ -9,6 +9,7 @@
 #include "ui/TableViewState.h"
 
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -67,6 +68,8 @@ public:
 
     void setLibraryServices(LibraryReader *reader, LibraryWriter *writer);
     void setCoreClient(CoreClient *client) { m_coreClient = client; }
+    void setPlayIntentRevision(std::shared_ptr<quint64> revision);
+    void supersedePendingPlay();
     QString corePlaylistId(qint64 row) const;
     QString playlistName(qint64 row) const;
     void selectCoreOccurrence(const QString &playlist, const QString &occurrence);
@@ -291,8 +294,10 @@ private:
     void showCachedItems();
     bool usesCorePlaylists() const;
     bool hasFreshCoreItems(qint64 playlistId) const;
+    quint64 beginPlayIntent();
     void loadCorePlaylistTracks(const QVector<qint64> &playlistIds,
-                                std::function<void(QVector<Track>)> done);
+                                std::function<void(QVector<Track>)> done,
+                                std::optional<quint64> playIntentRevision = std::nullopt);
     enum class FailedScope { None, Playlists, Items };
     void setLoadError(const Async::Error &error, bool refreshFailed, FailedScope scope);
     void clearLoadError();
@@ -310,6 +315,8 @@ private:
     LibraryReader *m_reader = nullptr;
     LibraryWriter *m_writer = nullptr;
     QObject *m_selectorContext = nullptr;
+    QObject *m_playLoadContext = nullptr;
+    std::shared_ptr<quint64> m_playIntentRevision = std::make_shared<quint64>(0);
     quint64 m_selectorRevision = 0;
     quint64 m_itemsRevision = 0;
     bool m_selectorLoading = false;

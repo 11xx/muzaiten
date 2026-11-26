@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <QPointer>
 #include <string>
@@ -71,7 +72,14 @@ public:
         QString source;
         int busyRetries = 0;
     };
+    struct FailedFlushEdit {
+        QString subject;
+        bool isPreference = false;
+        QString error;
+    };
     void flushEdits(std::vector<PendingFlushEdit> edits);
+    bool shutdownClean() const { return m_failedFlushEdits.empty(); }
+    const std::vector<FailedFlushEdit> &failedFlushEdits() const { return m_failedFlushEdits; }
     bool isolated() const { return m_isolated; }
     using ReviewReply = std::function<void(std::vector<muzaiten::domain::RatingReviewRow>, QString)>;
     void review(std::optional<std::int64_t> before, ReviewReply reply);
@@ -98,8 +106,15 @@ signals:
     void finished(RatingTagSyncSummary summary, QString error);
     void queueChanged();
     void notice(QString message, int timeoutMs);
-    void stopped();
+    void stopped(bool clean);
 private:
+    struct PreparedRating;
+    struct LocalRatingAttempt;
+    static std::shared_ptr<PreparedRating> prepareLocalRating(const LocalRatingAttempt &attempt);
+    void submitPreparedRating(std::shared_ptr<LocalRatingAttempt> attempt,
+                              std::shared_ptr<PreparedRating> prepared,
+                              bool retried, bool *syncBusy, bool allowDuringShutdown);
+    void recordFlushFailure(const QString &subject, bool isPreference, const QString &error);
     bool legacySyncAvailable();
     void applyIsolatedRatingInternal(const Track &track, int rating, std::function<void(RatingEditAck)> reply,
                                      QString surface, std::optional<std::vector<std::string>> expectedHeads,
@@ -121,6 +136,7 @@ private:
     int m_activeCoreReads = 0;
     std::size_t m_activeCoreCommits = 0;
     std::deque<PendingFlushEdit> m_flushQueue;
+    std::vector<FailedFlushEdit> m_failedFlushEdits;
     bool m_flushRetryScheduled = false;
     bool m_stoppedEmitted = false;
     QThread *m_thread = nullptr;

@@ -1041,10 +1041,33 @@ void PlaylistView::selectCoreOccurrence(const QString &playlist, const QString &
     reloadPlaylists();
 }
 
+void PlaylistView::setPlayIntentRevision(std::shared_ptr<quint64> revision)
+{
+    m_playIntentRevision = revision ? std::move(revision) : std::make_shared<quint64>(0);
+}
+
+void PlaylistView::supersedePendingPlay()
+{
+    if (m_reader != nullptr && m_playLoadContext != nullptr) {
+        m_reader->supersede(m_playLoadContext, *m_playIntentRevision);
+    }
+}
+
+quint64 PlaylistView::beginPlayIntent()
+{
+    const quint64 revision = ++(*m_playIntentRevision);
+    supersedePendingPlay();
+    return revision;
+}
+
 void PlaylistView::loadCorePlaylistTracks(const QVector<qint64> &playlistIds,
-                                          std::function<void(QVector<Track>)> done)
+                                          std::function<void(QVector<Track>)> done,
+                                          std::optional<quint64> playIntentRevision)
 {
     if (!usesCorePlaylists() || !m_reader || playlistIds.isEmpty() || !done) {
+        return;
+    }
+    if (playIntentRevision && *playIntentRevision != *m_playIntentRevision) {
         return;
     }
     struct Target {
@@ -1063,7 +1086,9 @@ void PlaylistView::loadCorePlaylistTracks(const QVector<qint64> &playlistIds,
         return;
     }
     if (targets.size() == 1 && hasFreshCoreItems(targets.front().id)) {
-        done(coreTracks(m_playlistItems.value(targets.front().id)));
+        if (!playIntentRevision || *playIntentRevision == *m_playIntentRevision) {
+            done(coreTracks(m_playlistItems.value(targets.front().id)));
+        }
         return;
     }
 
@@ -1073,13 +1098,36 @@ void PlaylistView::loadCorePlaylistTracks(const QVector<qint64> &playlistIds,
         std::function<void(QVector<Track>)> done;
         qsizetype index = 0;
         QObject *context = nullptr;
+        bool ownsContext = false;
+        std::optional<quint64> playIntentRevision;
     };
     auto batch = std::make_shared<Batch>();
     batch->targets = std::move(targets);
     batch->done = std::move(done);
-    batch->context = new QObject(this);
+    batch->playIntentRevision = playIntentRevision;
+    if (playIntentRevision.has_value()) {
+        if (m_playLoadContext == nullptr) {
+            m_playLoadContext = new QObject(this);
+        }
+        batch->context = m_playLoadContext;
+        batch->ownsContext = false;
+    } else {
+        batch->context = new QObject(this);
+        batch->ownsContext = true;
+    }
 
-    auto advance = [this](const auto &self, const std::shared_ptr<Batch> &state) -> void {
+    const auto cleanup = [](const std::shared_ptr<Batch> &state) {
+        if (state->ownsContext && state->context != nullptr) {
+            state->context->deleteLater();
+            state->context = nullptr;
+        }
+    };
+
+    auto advance = [this, cleanup](const auto &self, const std::shared_ptr<Batch> &state) -> void {
+        if (state->playIntentRevision && *state->playIntentRevision != *m_playIntentRevision) {
+            cleanup(state);
+            return;
+        }
         while (state->index < state->targets.size()) {
             const Target target = state->targets.at(state->index);
             if (hasFreshCoreItems(target.id)) {
@@ -1087,9 +1135,15 @@ void PlaylistView::loadCorePlaylistTracks(const QVector<qint64> &playlistIds,
                 ++state->index;
                 continue;
             }
-            const quint64 revision = static_cast<quint64>(state->index + 1);
+            const quint64 revision = state->playIntentRevision
+                ? *state->playIntentRevision
+                : static_cast<quint64>(state->index + 1);
             m_reader->corePlaylists(state->context, revision, target.coreId, /*includeItems=*/true,
-                [this, self, state, target](Async::Result<LibraryReader::PlaylistSnapshot> result) {
+                [this, self, cleanup, state, target](Async::Result<LibraryReader::PlaylistSnapshot> result) {
+                    if (state->playIntentRevision && *state->playIntentRevision != *m_playIntentRevision) {
+                        cleanup(state);
+                        return;
+                    }
                     if (!result.ok()) {
                         if (result.status == Async::Status::Failed) {
                             const QString message = result.error.message.isEmpty()
@@ -1097,7 +1151,7 @@ void PlaylistView::loadCorePlaylistTracks(const QVector<qint64> &playlistIds,
                                 : result.error.message;
                             emit playlistNotice(message);
                         }
-                        state->context->deleteLater();
+                        cleanup(state);
                         return;
                     }
                     const qint64 resolvedId = !result.value->playlists.isEmpty()
@@ -1114,8 +1168,12 @@ void PlaylistView::loadCorePlaylistTracks(const QVector<qint64> &playlistIds,
                 });
             return;
         }
+        if (state->playIntentRevision && *state->playIntentRevision != *m_playIntentRevision) {
+            cleanup(state);
+            return;
+        }
         auto finish = std::move(state->done);
-        state->context->deleteLater();
+        cleanup(state);
         if (finish) {
             finish(std::move(state->tracks));
         }
@@ -1988,6 +2046,7 @@ QStringList PlaylistView::selectedOnlyItemPaths() const
 void PlaylistView::playCurrentPlaylist()
 {
     if (currentSelectionIsSavedQueue()) {
+        beginPlayIntent();
         emit playSavedQueueRequested(m_currentQueueSnapshotId, 0);
         return;
     }
@@ -1996,9 +2055,11 @@ void PlaylistView::playCurrentPlaylist()
     }
     if (usesCorePlaylists()) {
         const qint64 playlistId = m_currentPlaylistId;
-        loadCorePlaylistTracks({playlistId}, [this, playlistId](QVector<Track> tracks) {
+        const quint64 playRevision = beginPlayIntent();
+        loadCorePlaylistTracks({playlistId}, [this, playlistId, playRevision](QVector<Track> tracks) {
+            if (playRevision != *m_playIntentRevision) return;
             if (!tracks.isEmpty()) emit corePlayRequested(std::move(tracks), 0, playlistId);
-        });
+        }, playRevision);
         return;
     }
     QStringList paths;
@@ -2008,6 +2069,7 @@ void PlaylistView::playCurrentPlaylist()
         }
     }
     if (!paths.isEmpty()) {
+        beginPlayIntent();
         emit playPathsRequested(paths, 0);
     }
 }
@@ -2100,6 +2162,7 @@ void PlaylistView::playCurrentItem()
         int startIndex = 0;
         const QStringList paths = selectedItemPaths(&startIndex);
         if (!paths.isEmpty()) {
+            beginPlayIntent();
             emit playSavedQueueRequested(m_currentQueueSnapshotId, startIndex);
         }
         return;
@@ -2107,11 +2170,15 @@ void PlaylistView::playCurrentItem()
     int startIndex = 0;
     if (usesCorePlaylists()) {
         const auto tracks = selectedCoreTracks(true, &startIndex);
-        if (!tracks.isEmpty()) emit corePlayRequested(tracks, startIndex, m_currentPlaylistId);
+        if (!tracks.isEmpty()) {
+            beginPlayIntent();
+            emit corePlayRequested(tracks, startIndex, m_currentPlaylistId);
+        }
         return;
     }
     const QStringList paths = selectedItemPaths(&startIndex);
     if (!paths.isEmpty()) {
+        beginPlayIntent();
         emit playPathsRequested(paths, startIndex);
     }
 }
@@ -2210,9 +2277,11 @@ void PlaylistView::showPlaylistMenu(const QPoint &pos)
             QAction *play = menu.addAction(QStringLiteral("Play"));
             play->setEnabled(hasItems);
             connect(play, &QAction::triggered, this, [this, playlistIds]() {
-                loadCorePlaylistTracks(playlistIds, [this](QVector<Track> tracks) {
+                const quint64 playRevision = beginPlayIntent();
+                loadCorePlaylistTracks(playlistIds, [this, playRevision](QVector<Track> tracks) {
+                    if (playRevision != *m_playIntentRevision) return;
                     if (!tracks.isEmpty()) emit corePlayRequested(std::move(tracks), 0, 0);
-                });
+                }, playRevision);
             });
             QAction *addToQueue = menu.addAction(QStringLiteral("Add to queue"));
             addToQueue->setEnabled(hasItems);
@@ -2236,7 +2305,10 @@ void PlaylistView::showPlaylistMenu(const QPoint &pos)
         const QStringList paths = pathsForSelectorItems(selection);
         QAction *play = menu.addAction(QStringLiteral("Play"));
         play->setEnabled(!paths.isEmpty());
-        connect(play, &QAction::triggered, this, [this, paths]() { emit playPathsRequested(paths, 0); });
+        connect(play, &QAction::triggered, this, [this, paths]() {
+            beginPlayIntent();
+            emit playPathsRequested(paths, 0);
+        });
         QAction *addToQueue = menu.addAction(QStringLiteral("Add to queue"));
         addToQueue->setEnabled(!paths.isEmpty());
         connect(addToQueue, &QAction::triggered, this, [this, paths]() { emit addPathsToQueueRequested(paths); });
@@ -2294,20 +2366,23 @@ void PlaylistView::showPlaylistMenu(const QPoint &pos)
     if (!radioSeedPath.isEmpty()) {
         QAction *startRadio = menu.addAction(QStringLiteral("Start Radio"));
         connect(startRadio, &QAction::triggered, this, [this, radioSeedPath]() {
+            beginPlayIntent();
             emit startRadioRequested(QStringList{radioSeedPath});
         });
     } else if (deferredCoreRadioSeed) {
         const qint64 playlistId = m_currentPlaylistId;
         QAction *startRadio = menu.addAction(QStringLiteral("Start Radio"));
         connect(startRadio, &QAction::triggered, this, [this, playlistId]() {
-            loadCorePlaylistTracks({playlistId}, [this](QVector<Track> tracks) {
+            const quint64 playRevision = beginPlayIntent();
+            loadCorePlaylistTracks({playlistId}, [this, playRevision](QVector<Track> tracks) {
+                if (playRevision != *m_playIntentRevision) return;
                 for (const Track &track : tracks) {
                     if (!track.path.isEmpty()) {
                         emit startRadioRequested(QStringList{track.path});
                         return;
                     }
                 }
-            });
+            }, playRevision);
         });
     }
 

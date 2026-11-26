@@ -1617,23 +1617,36 @@ void MainWindow::removeMissingTracks()
         if (paths.isEmpty()) { statusBar()->showMessage(QStringLiteral("No missing tracks to remove"), 5000); return; }
         if (QMessageBox::question(this, QStringLiteral("Remove missing tracks"),
             QStringLiteral("Permanently remove %1 track(s) whose files are gone from the library?").arg(paths.size())) != QMessageBox::Yes) return;
-        auto removed = std::make_shared<int>(0);
+        auto removedPaths = std::make_shared<QStringList>();
         writeLibrary(LibraryWriter::Store::Library | LibraryWriter::Store::Playlists,
-                     [paths, removed](LibraryWriter::Stores &stores, QString &error) {
-            if (stores.playlists.markItemsMissing(paths) < 0) { error = stores.playlists.lastError(); return false; }
-            *removed = stores.library.removeMissingTracks();
-            if (*removed < 0) { error = stores.library.lastError(); return false; }
+                     [paths, removedPaths](LibraryWriter::Stores &stores, QString &error) {
+            const auto deleted = stores.library.removeMissingTracks(paths);
+            if (!deleted) {
+                error = stores.library.lastError();
+                return false;
+            }
+            *removedPaths = *deleted;
+            if (!removedPaths->isEmpty() && stores.playlists.markItemsMissing(*removedPaths) < 0) {
+                error = stores.playlists.lastError();
+                return false;
+            }
             return true;
-        }, [this, paths, removed] {
-            m_core->post([paths](AppCore &core) {
-                QVector<int> rows;
-                const auto &queue = core.player()->queue();
-                for (int row = 0; row < queue.size(); ++row) if (paths.contains(queue[row].path)) rows.append(row);
-                core.player()->removeRows(rows);
-            });
-            if (m_playlistView) { m_playlistView->reloadItems(); m_playlistView->reloadPlaylists(); }
-            refreshArtists(); refreshLibraryFileExplorer();
-            statusBar()->showMessage(QStringLiteral("Removed %1 missing track(s)").arg(*removed), 5000);
+        }, [this, removedPaths] {
+            if (!removedPaths->isEmpty()) {
+                const QSet<QString> removedSet(removedPaths->cbegin(), removedPaths->cend());
+                m_core->post([removedSet](AppCore &core) {
+                    QVector<int> rows;
+                    const auto &queue = core.player()->queue();
+                    for (int row = 0; row < queue.size(); ++row) {
+                        if (removedSet.contains(queue[row].path)) rows.append(row);
+                    }
+                    if (!rows.isEmpty()) core.player()->removeRows(rows);
+                });
+                if (m_playlistView) { m_playlistView->reloadItems(); m_playlistView->reloadPlaylists(); }
+                refreshArtists();
+                refreshLibraryFileExplorer();
+            }
+            statusBar()->showMessage(QStringLiteral("Removed %1 missing track(s)").arg(removedPaths->size()), 5000);
         });
     });
 }
@@ -2207,6 +2220,11 @@ SearchView *MainWindow::ensureSearchView()
     connect(m_searchView, &SearchView::resultPathsLoaded, this, [this](const QStringList &paths) {
         loadTrackAnnotationsForPaths(paths, m_searchView);
     });
+    connect(m_searchView, &SearchView::annotationRetryRequested, this, [this]() {
+        if (m_searchView != nullptr) {
+            loadTrackAnnotationsForPaths(m_searchView->resultPaths(), m_searchView);
+        }
+    });
 
     connect(m_searchView, &SearchView::addToQueueRequested, this, [this](const QVector<Track> &tracks) {
         enqueueTracksFromMenu(tracks, QueueAddMode::Append, false);
@@ -2716,6 +2734,7 @@ PlaylistView *MainWindow::ensurePlaylistView()
     }
 
     m_playlistView = new PlaylistView(m_mainStack, idleReleaseMs());
+    m_playlistView->setPlayIntentRevision(m_queueReplaceRevision);
     m_playlistView->setCoreClient(m_core);
     m_playlistView->setLibraryServices(m_libraryReader, m_libraryWriter);
     if (m_libraryReader->readsLocalCatalogue()) {
@@ -2774,15 +2793,20 @@ PlaylistView *MainWindow::ensurePlaylistView()
     // Playlist view (key 5). Resolves stored paths against the live library;
     // playing a playlist replaces the queue (snapshotting the previous one).
     connect(m_playlistView, &PlaylistView::playPathsRequested, this, [this](const QStringList &paths, int startIndex) {
+        const quint64 intent = beginQueueReplaceIntent();
         if (m_libraryReader->readsLocalCatalogue()) {
             readLibrary([paths](LibraryReader::Stores &stores) { return stores.library.tracksForPaths(paths); },
-                [this, startIndex](QVector<Track> tracks) { replaceQueueWithTracks(tracks, startIndex, QStringLiteral("queue")); });
+                [this, startIndex, intent](QVector<Track> tracks) {
+                    if (intent != *m_queueReplaceRevision) return;
+                    replaceQueueWithTracks(tracks, startIndex, QStringLiteral("queue"));
+                });
             return;
         }
         const qint64 id = m_playlistView->currentPlaylistId();
         readLibrary([paths, id](LibraryReader::Stores &stores) {
             return std::make_pair(stores.library.tracksForPaths(paths), stores.playlists.playlist(id));
-        }, [this, id, startIndex](auto values) {
+        }, [this, id, startIndex, intent](auto values) {
+            if (intent != *m_queueReplaceRevision) return;
             replaceQueueWithTracks(values.first, startIndex, QStringLiteral("playlist"), id, values.second.name);
         });
     });
@@ -3453,6 +3477,7 @@ void MainWindow::playQueueSnapshotById(const QString &id, int startIndex)
         statusBar()->showMessage(QStringLiteral("Saved queue is empty"), 3000);
         return;
     }
+    beginQueueReplaceIntent();
     m_queueSnapshotStore->restoreSnapshot(snapshot, queueSnapshotKey(snapshot),
                                           std::clamp(startIndex, 0, static_cast<int>(tracks.size()) - 1));
 }
@@ -3666,9 +3691,19 @@ void MainWindow::enqueueValidatedTracks(const QVector<Track> &tracks, QueueAddMo
     m_queueSnapshotStore->setPlaylistMirrorSuppressed(false);
 }
 
+quint64 MainWindow::beginQueueReplaceIntent()
+{
+    const quint64 revision = ++(*m_queueReplaceRevision);
+    if (m_playlistView != nullptr) {
+        m_playlistView->supersedePendingPlay();
+    }
+    return revision;
+}
+
 void MainWindow::replaceQueueWithTracks(const QVector<Track> &tracks, int playIndex, const QString &sourceKind,
                                        qint64 playlistId, const QString &sourceName, const QString &coreId)
 {
+    beginQueueReplaceIntent();
     QVector<Track> playable = playableTracks(tracks, &playIndex);
     if (playable.isEmpty()) return;
     snapshotCurrentQueueAsPrevious();
@@ -3703,6 +3738,7 @@ void MainWindow::restorePreviousQueue()
     // restore can toggle without manufacturing duplicate queue identities.
     const int restoreIndex = std::clamp(snapshot.value(QStringLiteral("index")).toInt(0),
                                         0, static_cast<int>(tracks.size()) - 1);
+    beginQueueReplaceIntent();
     m_queueSnapshotStore->restoreSnapshot(snapshot, choice.key, restoreIndex);
     statusBar()->showMessage(QStringLiteral("Restored \"%1\" (%2 tracks)").arg(choice.name).arg(tracks.size()), 4000);
 }
@@ -5708,6 +5744,7 @@ void MainWindow::startRadioFromTracks(const QVector<Track> &tracks)
 void MainWindow::startRadioFromSeeds(const QStringList &paths)
 {
     if (paths.isEmpty()) return;
+    beginQueueReplaceIntent();
     const QString missingMessage = paths.size() == 1
         ? QStringLiteral("Start Radio: that track is not in the library")
         : QStringLiteral("Start Radio: none of these tracks are in the library");
@@ -5738,7 +5775,9 @@ void MainWindow::startRadioFromSeed(const QString &path)
 void MainWindow::startArtistRadio(const QString &artist)
 {
     if (browsingLocalCatalogue() && artist.startsWith(QLatin1String("core-"))) {
-        readArtistTracks(artist, {}, [this](const QVector<Track> &tracks) {
+        const quint64 intent = beginQueueReplaceIntent();
+        readArtistTracks(artist, {}, [this, intent](const QVector<Track> &tracks) {
+            if (intent != *m_queueReplaceRevision) return;
             if (!tracks.isEmpty()) {
                 CoreCommand command;
                 command.kind = CoreCommand::Kind::StartArtistRadio;
@@ -5749,6 +5788,7 @@ void MainWindow::startArtistRadio(const QString &artist)
         return;
     }
     if (artist.trimmed().isEmpty()) return;
+    beginQueueReplaceIntent();
     CoreCommand command; command.kind = CoreCommand::Kind::StartArtistRadio; command.text = artist.trimmed(); m_core->post(command);
 }
 
@@ -5865,6 +5905,7 @@ void MainWindow::dispatchTrackFlagBatch(const QString &flag)
 
 void MainWindow::startMix(const QString &mode)
 {
+    beginQueueReplaceIntent();
     CoreCommand command; command.kind = CoreCommand::Kind::StartMix; command.text = mode; m_core->post(command);
 }
 
@@ -5977,8 +6018,10 @@ void MainWindow::playAlbumsNow(const QStringList &albums)
 
 void MainWindow::playAlbumsReplacingQueue(const QStringList &albums)
 {
+    const quint64 intent = beginQueueReplaceIntent();
     const auto artist = m_currentArtist;
-    readArtistTracks(artist, albums, [this, artist, albums](QVector<Track> tracks) {
+    readArtistTracks(artist, albums, [this, artist, albums, intent](QVector<Track> tracks) {
+        if (intent != *m_queueReplaceRevision) return;
         const bool exact = !tracks.isEmpty() && tracks.first().localCatalogue;
         const QString displayArtist = exact ? tracks.first().albumArtistName : artist;
         const QString name = albums.size() == 1 ? QStringLiteral("%1 - %2").arg(displayArtist, exact ? tracks.first().albumTitle : albums.first())
@@ -5990,7 +6033,9 @@ void MainWindow::playAlbumsReplacingQueue(const QStringList &albums)
 
 void MainWindow::playArtistReplacingQueue(const QString &artist)
 {
-    readArtistTracks(artist, {}, [this, artist](QVector<Track> tracks) {
+    const quint64 intent = beginQueueReplaceIntent();
+    readArtistTracks(artist, {}, [this, artist, intent](QVector<Track> tracks) {
+        if (intent != *m_queueReplaceRevision) return;
         const auto name = !tracks.isEmpty() && tracks.first().localCatalogue ? tracks.first().albumArtistName : artist;
         replaceQueueWithTracks(tracks, 0, QStringLiteral("artist"), 0, name);
     });
@@ -6005,7 +6050,11 @@ void MainWindow::addArtistToQueue(const QString &artist)
 
 void MainWindow::startRadioFromAlbum(const QString &title)
 {
-    readArtistTracks(m_currentArtist, {title}, [this](QVector<Track> tracks) { if (!tracks.isEmpty()) startRadioFromSeed(tracks.first().path); });
+    const quint64 intent = beginQueueReplaceIntent();
+    readArtistTracks(m_currentArtist, {title}, [this, intent](QVector<Track> tracks) {
+        if (intent != *m_queueReplaceRevision) return;
+        if (!tracks.isEmpty()) startRadioFromSeed(tracks.first().path);
+    });
 }
 
 void MainWindow::playNextAlbum(const QString &title)
@@ -6820,6 +6869,8 @@ void MainWindow::loadTrackAnnotations(const QVector<Track> &tracks, QObject *con
             if (m_queueScreen != nullptr) {
                 m_queueScreen->clearAnnotationLoadError();
             }
+        } else if (context == m_searchView && m_searchView != nullptr) {
+            m_searchView->clearAnnotationLoadError();
         }
         return;
     }
@@ -6852,6 +6903,8 @@ void MainWindow::loadTrackAnnotations(const QVector<Track> &tracks, QObject *con
                     if (m_queueScreen != nullptr) {
                         m_queueScreen->setAnnotationLoadError(err, hadConfirmed);
                     }
+                } else if (context == m_searchView && m_searchView != nullptr) {
+                    m_searchView->setAnnotationLoadError(err, hadConfirmed);
                 } else if (context == m_trackRequests && m_trackFailureBanner != nullptr) {
                     m_trackFailureBanner->showError(err, m_trackTable->rowCount() > 0);
                 } else if (context == m_directoryRequests && m_libraryFileExplorer != nullptr) {
@@ -6867,6 +6920,8 @@ void MainWindow::loadTrackAnnotations(const QVector<Track> &tracks, QObject *con
                 if (m_queueScreen != nullptr) {
                     m_queueScreen->clearAnnotationLoadError();
                 }
+            } else if (context == m_searchView && m_searchView != nullptr) {
+                m_searchView->clearAnnotationLoadError();
             }
             for (auto it = result.value->cbegin(); it != result.value->cend(); ++it) {
                 const auto writes = m_trackFlagWrites.value(it.key());

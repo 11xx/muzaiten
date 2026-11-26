@@ -270,6 +270,7 @@ private slots:
     void supersededRequestDoesNotOverwriteOrFlashError();
     void unrelatedIoAndMalformedFaultsRetainDistinctClassification();
     void failedTrackFlagLoadKeepsPlayWorkingAndShowsUnknownNotFalse();
+    void searchTrackFlagRefusalShowsInlineBannerAndRetriesWithoutRebuildingIndex();
     void wiredMusicExplorerTrackRefusalAndDuplicatePinBusyBurst();
 };
 
@@ -1117,6 +1118,143 @@ void TestUiRefusalsAndDuplicates::failedTrackFlagLoadKeepsPlayWorkingAndShowsUnk
     QCOMPARE(recoveredSnap.noLearnText, u"Don't learn from this"_s);
     QVERIFY(recoveredSnap.noLearnCheckable);
     QCOMPARE(recoveredSnap.noLearnState, u"false"_s);
+
+    QVERIFY(desktop.shutdown());
+}
+
+void TestUiRefusalsAndDuplicates::searchTrackFlagRefusalShowsInlineBannerAndRetriesWithoutRebuildingIndex()
+{
+    QTemporaryDir state, media;
+    QVERIFY(state.isValid() && media.isValid());
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+    qunsetenv("MUZAITEN_STORE_GENERATION");
+
+    const auto stores = StoreGeneration::select();
+    const auto generation = domain::GenerationId::mint();
+    QVERIFY(initializePair(stores.profile(), generation));
+
+    const QString trackPath = media.filePath(u"search-flagged.wav"_s);
+    QVERIFY(writeTaggedWav(trackPath, "Search Flagged Song", "Search Artist", "Search Album", 44100, 2, 16));
+
+    NavigationFixture desktop([] { return new RuntimeTest::InertPlayback; }, RuntimeHost::Mode::Threaded);
+    QVERIFY2(desktop.start({}, 10000, &generation), qPrintable(desktop.startupError()));
+    QVERIFY(awaitScan(desktop, media.path()));
+
+    bool setFlagOk = false;
+    desktop.client()->queryValue(desktop.client(), [trackPath](AppCore &core) {
+        return core.setTrackFlagForSong(trackPath, u"never_radio"_s, true);
+    }, [&](Async::Result<bool> r) {
+        if (r.ok()) setFlagOk = *r.value;
+    });
+    QTRY_VERIFY(setFlagOk);
+
+    desktop.showWindow();
+    bool switchedToSearch = false;
+    for (auto *shortcut : desktop.window()->findChildren<QShortcut *>()) {
+        if (shortcut->key() == QKeySequence(u"4"_s) && shortcut->isEnabled()) {
+            shortcut->activated();
+            switchedToSearch = true;
+            break;
+        }
+    }
+    QVERIFY(switchedToSearch);
+
+    auto *searchView = desktop.window()->findChild<SearchView *>();
+    QVERIFY(searchView != nullptr);
+    auto *box = searchView->findChild<QLineEdit *>();
+    auto *list = searchView->findChild<QListView *>();
+    auto *indexBanner = searchView->findChild<ReadFailureBanner *>(u"SearchReadFailureBanner"_s);
+    auto *annotationBanner = searchView->findChild<ReadFailureBanner *>(u"SearchAnnotationFailureBanner"_s);
+    QVERIFY(box && list && indexBanner && annotationBanner);
+
+    // Wait for the search index to load cleanly, then inject a track_flags refusal.
+    QTRY_VERIFY(!indexBanner->hasError());
+    auto small = desktop.reader()->readBudgets();
+    small.trackFlagEntries = 0;
+    desktop.reader()->setReadBudgets(small);
+
+    box->setText(u"Search Flagged"_s);
+    QTRY_COMPARE(list->model()->rowCount(), 1);
+    QTRY_VERIFY(annotationBanner->hasError());
+    QVERIFY(annotationBanner->isVisible());
+    QVERIFY(!indexBanner->hasError());
+    QVERIFY(searchView->hasAnnotationLoadError());
+    QCOMPARE(annotationBanner->error().kind, Async::ErrorKind::BudgetRefused);
+    QCOMPARE(annotationBanner->error().operation, u"track_flags"_s);
+    QCOMPARE(list->model()->rowCount(), 1);
+
+    struct MenuSnapshot {
+        QString neverRadioText;
+        bool neverRadioCheckable = false;
+        bool neverRadioChecked = false;
+        QString neverRadioState;
+        QString noLearnText;
+        bool noLearnCheckable = false;
+        QString noLearnState;
+    };
+    const auto inspectRow0Menu = [&]() -> MenuSnapshot {
+        MenuSnapshot snap;
+        const QRect rect = list->visualRect(list->model()->index(0, 0));
+        if (!rect.isValid()) return snap;
+        QTimer::singleShot(0, list, [&snap] {
+            auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+            if (!menu) return;
+            for (QAction *action : menu->actions()) {
+                if (action->text().startsWith(u"Never play on radio"_s)) {
+                    snap.neverRadioText = action->text();
+                    snap.neverRadioCheckable = action->isCheckable();
+                    snap.neverRadioChecked = action->isChecked();
+                    snap.neverRadioState = action->property("flagState").toString();
+                } else if (action->text().startsWith(u"Don't learn from this"_s)) {
+                    snap.noLearnText = action->text();
+                    snap.noLearnCheckable = action->isCheckable();
+                    snap.noLearnState = action->property("flagState").toString();
+                }
+            }
+            menu->close();
+        });
+        list->customContextMenuRequested(rect.center());
+        return snap;
+    };
+
+    const MenuSnapshot refusedSnap = inspectRow0Menu();
+    QCOMPARE(refusedSnap.neverRadioText, u"Never play on radio (unknown)"_s);
+    QVERIFY(!refusedSnap.neverRadioCheckable);
+    QCOMPARE(refusedSnap.neverRadioState, u"unknown"_s);
+    QCOMPARE(refusedSnap.noLearnText, u"Don't learn from this (unknown)"_s);
+    QVERIFY(!refusedSnap.noLearnCheckable);
+    QCOMPARE(refusedSnap.noLearnState, u"unknown"_s);
+
+    // Retry must reload only the track_flags annotations while preserving the
+    // confirmed results and never rebuilding or resetting the search index.
+    QSignalSpy modelResetSpy(list->model(), &QAbstractItemModel::modelReset);
+    desktop.reader()->setReadBudgets(LibraryReader::ReadBudgets{});
+    annotationBanner->retryButton()->click();
+
+    QTRY_VERIFY(!annotationBanner->hasError());
+    QVERIFY(!annotationBanner->isVisible());
+    QVERIFY(!searchView->hasAnnotationLoadError());
+    QCOMPARE(list->model()->rowCount(), 1);
+    QCOMPARE(modelResetSpy.count(), 0);
+
+    const MenuSnapshot recoveredSnap = inspectRow0Menu();
+    QCOMPARE(recoveredSnap.neverRadioText, u"Never play on radio"_s);
+    QVERIFY(recoveredSnap.neverRadioCheckable);
+    QVERIFY(recoveredSnap.neverRadioChecked);
+    QCOMPARE(recoveredSnap.neverRadioState, u"true"_s);
+    QCOMPARE(recoveredSnap.noLearnText, u"Don't learn from this"_s);
+    QVERIFY(recoveredSnap.noLearnCheckable);
+    QCOMPARE(recoveredSnap.noLearnState, u"false"_s);
+
+    // Clearing the query clears any active annotation banner too.
+    desktop.reader()->setReadBudgets(small);
+    box->setText(u"Flagged"_s);
+    QTRY_COMPARE(list->model()->rowCount(), 1);
+    QTRY_VERIFY(annotationBanner->hasError());
+    box->clear();
+    QTRY_COMPARE(list->model()->rowCount(), 0);
+    QTRY_VERIFY(!annotationBanner->hasError());
+    QVERIFY(!annotationBanner->isVisible());
 
     QVERIFY(desktop.shutdown());
 }

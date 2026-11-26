@@ -350,6 +350,7 @@ private:
                                 const QString &sourceKind = {},
                                 qint64 sourcePlaylistId = 0,
                                 const QString &sourceName = {}, const QString &coreId = {});
+    quint64 beginQueueReplaceIntent();
     void snapshotCurrentQueueAsPrevious(const QString &source = {});
     void restorePreviousQueue();
     void saveCurrentQueueAs();
@@ -465,6 +466,7 @@ private:
     std::optional<LibraryFilePlay> m_libraryFilePlay;
     QObject *m_libraryFilePlayRequests = nullptr;
     Async::Revision m_playbackIntent = 0;
+    std::shared_ptr<quint64> m_queueReplaceRevision = std::make_shared<quint64>(0);
     bool m_librarySourcesChanging = false;
     QObject *m_queueAnnotationRequests = nullptr;
     QObject *m_bulkAnnotationRequests = nullptr;

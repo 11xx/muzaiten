@@ -507,11 +507,14 @@ private:
         QVector<TrackFlagEdit> edits;
         std::function<void(QVector<TrackFlagEditResult>)> reply;
     };
+    struct FlagBatchRun;
     std::deque<QueuedFlagBatch> m_queuedFlagBatches;
     QSet<QString> m_inFlightFlagKinds;
     std::size_t m_activeFlagSubmits = 0;
     std::function<void()> m_flagWritesDrained;
     void pumpFlagBatches();
+    void submitFlagBatchChunk(std::shared_ptr<FlagBatchRun> run);
+    void finishFlagBatchRun(const std::shared_ptr<FlagBatchRun> &run, bool ok);
 
     std::deque<muzaiten::domain::CatalogueItem> m_pendingRatingContextRecords;
     bool m_ratingContextInFlight = false;

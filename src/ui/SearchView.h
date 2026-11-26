@@ -68,6 +68,10 @@ public:
     void setQueueIsPlaylistSourced(bool sourced) { m_queueIsPlaylistSourced = sourced; }
     void setTrackFlagResolver(std::function<std::optional<bool>(const Track &, const QString &)> resolver);
     void setSearchReadBudgets(qsizetype browseMemoryBytes, qsizetype maxRecords);
+    void setAnnotationLoadError(const Async::Error &error, bool refreshFailed);
+    void clearAnnotationLoadError();
+    bool hasAnnotationLoadError() const;
+    QStringList resultPaths() const;
     bool hasLoadError() const;
 
 signals:
@@ -90,6 +94,7 @@ signals:
     // The paths of the rows now shown, so the owner can resolve their taste
     // flags before the context menu needs them.
     void resultPathsLoaded(const QStringList &paths);
+    void annotationRetryRequested();
     void trackRatingChanged(const Track &track, int rating);
     void trackFlagChanged(const Track &track, const QString &flag, bool on);
 
@@ -141,6 +146,7 @@ private:
     QLabel               *m_statusLabel  = nullptr;
     QLabel               *m_hiddenLabel  = nullptr;
     ReadFailureBanner    *m_failureBanner = nullptr;
+    ReadFailureBanner    *m_annotationFailureBanner = nullptr;
     QListView            *m_resultList   = nullptr;
     SearchResultsModel   *m_model        = nullptr;
     SearchResultDelegate *m_delegate     = nullptr;

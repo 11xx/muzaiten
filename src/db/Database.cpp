@@ -1592,9 +1592,46 @@ int Database::removeMissingTracks()
     SqlUtil::Query query(m_db);
     if (!query.exec(QStringLiteral("DELETE FROM tracks WHERE missing = 1"))) {
         m_lastError = query.lastError().text();
-        return 0;
+        return -1;
     }
     return query.numRowsAffected();
+}
+
+std::optional<QStringList> Database::removeMissingTracks(const QStringList &paths)
+{
+    MUZAITEN_ASSERT_NOT_GUI("Database::removeMissingTracks");
+    QStringList removed;
+    if (paths.isEmpty()) return removed;
+
+    QStringList uniquePaths = paths;
+    uniquePaths.removeDuplicates();
+
+    SqlUtil::Savepoint transaction(m_db, &m_lastError);
+    if (!transaction.active()) return std::nullopt;
+    constexpr qsizetype chunkSize = 500;
+    for (qsizetype start = 0; start < uniquePaths.size(); start += chunkSize) {
+        const auto count = std::min(chunkSize, uniquePaths.size() - start);
+        SqlUtil::Query query(m_db);
+        if (!query.prepare(QStringLiteral("DELETE FROM tracks WHERE missing = 1 AND path IN (%1) RETURNING path")
+                               .arg(SqlUtil::sqlPlaceholders(count)))) {
+            m_lastError = query.lastError().text();
+            return std::nullopt;
+        }
+        for (qsizetype i = 0; i < count; ++i) {
+            query.addBindValue(uniquePaths.at(start + i));
+        }
+        if (query.exec()) {
+            while (query.next()) {
+                removed.append(query.value(0).toString());
+            }
+        }
+        if (query.lastError().isValid()) {
+            m_lastError = query.lastError().text();
+            return std::nullopt;
+        }
+    }
+    if (!transaction.commit()) return std::nullopt;
+    return removed;
 }
 
 int Database::missingTrackCount() const

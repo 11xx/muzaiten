@@ -3956,27 +3956,43 @@ void savePlaylistOccurrenceSidecars(const Database &db, std::string_view occurre
 
     if (input.privateMetadata) {
         const auto &meta = *input.privateMetadata;
-        auto payload = object();
-        if (meta.query) setMember(payload, "query", stringValue(*meta.query));
-        if (meta.externalId) setMember(payload, "external_id", stringValue(*meta.externalId));
-        if (meta.addedAt)
-            setMember(payload, "added_at", Value{static_cast<std::uint64_t>(std::max<std::int64_t>(0, *meta.addedAt))});
-        if (meta.modifiedAt)
-            setMember(payload, "modified_at", Value{static_cast<std::uint64_t>(std::max<std::int64_t>(0, *meta.modifiedAt))});
-        if (meta.clearCandidates)
-            setMember(payload, "candidates_cleared", Value{true});
-        if (!get<Value::Map>(&payload)->empty()) {
-            auto ev = object();
-            setMember(ev, "id", stringValue(TypeId::mint("evidence").format()));
-            setMember(ev, "subject", stringValue(occurrenceId));
-            setMember(ev, "kind", stringValue(playlistItemMetadataKind));
-            setMember(ev, "class", stringValue("private"));
-            setMember(ev, "origin", stringValue(installation.writerOrigin));
-            setMember(ev, "at", Value{nowMs});
-            setMember(ev, "method", stringValue("playlist-editor"));
-            setMember(ev, "attribution", object());
-            setMember(ev, "value", std::move(payload));
-            ownedRecords.emplace_back(RecordKind::Evidence, encodeRecord(ev));
+        const bool hasPatch = meta.query.has_value() || meta.externalId.has_value()
+            || meta.addedAt.has_value() || meta.modifiedAt.has_value() || meta.clearCandidates;
+        if (hasPatch) {
+            auto payload = object();
+            // Editor metadata projection reads only the newest private sidecar row,
+            // so merge each patch into the previous held metadata before emitting.
+            Query previous(db, R"(SELECT r.body FROM evidence e JOIN record r ON r.rid=e.rid
+                WHERE e.subject_rid=?1 AND e.kind=?2
+                ORDER BY e.rid DESC LIMIT 1)", occurrenceRid, playlistItemMetadataKind);
+            if (previous.next()) {
+                const auto prevEv = decodeRecord(previous.bytes(0));
+                const auto *prevValue = member(prevEv, "value");
+                if (textMember(prevEv, "class") == "private" && prevValue && get<Value::Map>(prevValue)) {
+                    payload = decodeRecord(encodeRecord(*prevValue));
+                }
+            }
+            if (meta.query) setMember(payload, "query", stringValue(*meta.query));
+            if (meta.externalId) setMember(payload, "external_id", stringValue(*meta.externalId));
+            if (meta.addedAt)
+                setMember(payload, "added_at", Value{static_cast<std::uint64_t>(std::max<std::int64_t>(0, *meta.addedAt))});
+            if (meta.modifiedAt)
+                setMember(payload, "modified_at", Value{static_cast<std::uint64_t>(std::max<std::int64_t>(0, *meta.modifiedAt))});
+            if (meta.clearCandidates)
+                setMember(payload, "candidates_cleared", Value{true});
+            if (!get<Value::Map>(&payload)->empty()) {
+                auto ev = object();
+                setMember(ev, "id", stringValue(TypeId::mint("evidence").format()));
+                setMember(ev, "subject", stringValue(occurrenceId));
+                setMember(ev, "kind", stringValue(playlistItemMetadataKind));
+                setMember(ev, "class", stringValue("private"));
+                setMember(ev, "origin", stringValue(installation.writerOrigin));
+                setMember(ev, "at", Value{nowMs});
+                setMember(ev, "method", stringValue("playlist-editor"));
+                setMember(ev, "attribution", object());
+                setMember(ev, "value", std::move(payload));
+                ownedRecords.emplace_back(RecordKind::Evidence, encodeRecord(ev));
+            }
         }
     }
 

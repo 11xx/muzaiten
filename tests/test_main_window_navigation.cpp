@@ -264,6 +264,7 @@ private slots:
         QCoreApplication::processEvents();
         QVERIFY(QMetaObject::invokeMethod(&view, "onIndexLoaded", Qt::DirectConnection,
                                           Q_ARG(int, 5)));
+        QCoreApplication::processEvents();
         auto *query = view.findChild<QLineEdit *>();
         auto *hidden = view.findChild<QLabel *>(QStringLiteral("search.hiddenMatches"));
         QVERIFY(query != nullptr);
@@ -286,6 +287,84 @@ private slots:
                                           Q_ARG(QVector<Search::ScoredResult>, results),
                                           Q_ARG(int, 0), Q_ARG(int, 2)));
         QVERIFY(hidden->isHidden());
+    }
+
+    void clearedSearchReleasesHiddenLabelWidth()
+    {
+        SearchView view;
+        view.resize(900, 400);
+        view.show();
+        QCoreApplication::processEvents();
+        QVERIFY(QMetaObject::invokeMethod(&view, "onIndexLoaded", Qt::DirectConnection,
+                                          Q_ARG(int, 5)));
+        QCoreApplication::processEvents();
+        auto *query = view.findChild<QLineEdit *>();
+        auto *hidden = view.findChild<QLabel *>(QStringLiteral("search.hiddenMatches"));
+        QVERIFY(query != nullptr);
+        QVERIFY(hidden != nullptr);
+        const int emptyHiddenWidth = hidden->sizeHint().width();
+        const int initialSearchWidth = query->width();
+        QVERIFY(hidden->text().isEmpty());
+        QVERIFY(!hidden->sizePolicy().retainSizeWhenHidden());
+
+        // Showing hidden matches reserves label width and narrows the search box.
+        query->setText(QStringLiteral("blue"));
+        QVector<Search::ScoredResult> results;
+        QVERIFY(QMetaObject::invokeMethod(&view, "onResultsReady", Qt::DirectConnection,
+                                          Q_ARG(quint64, quint64{1}),
+                                          Q_ARG(QVector<Search::ScoredResult>, results),
+                                          Q_ARG(int, 0), Q_ARG(int, 2)));
+        QTRY_VERIFY(!hidden->isHidden());
+        QCoreApplication::processEvents();
+        const int hiddenWidth = hidden->sizeHint().width();
+        const int searchWidthWithHidden = query->width();
+        QVERIFY(hiddenWidth > emptyHiddenWidth);
+        QVERIFY(hidden->sizePolicy().retainSizeWhenHidden());
+
+        // While a non-empty replacement query is pending, the label stays hidden
+        // with retained width so the search box does not jitter.
+        query->setText(QStringLiteral("green"));
+        QVERIFY(hidden->isHidden());
+        QCoreApplication::processEvents();
+        QCOMPARE(hidden->sizeHint().width(), hiddenWidth);
+        QCOMPARE(query->width(), searchWidthWithHidden);
+
+        // Settling on zero hidden matches clears the label text and releases its width.
+        QVERIFY(QMetaObject::invokeMethod(&view, "onResultsReady", Qt::DirectConnection,
+                                          Q_ARG(quint64, quint64{2}),
+                                          Q_ARG(QVector<Search::ScoredResult>, results),
+                                          Q_ARG(int, 0), Q_ARG(int, 0)));
+        QTRY_VERIFY(hidden->text().isEmpty());
+        QVERIFY(hidden->isHidden());
+        QVERIFY(!hidden->sizePolicy().retainSizeWhenHidden());
+        QCoreApplication::processEvents();
+        QCOMPARE(hidden->sizeHint().width(), emptyHiddenWidth);
+        const int searchWidthWithoutHidden = query->width();
+        QVERIFY(searchWidthWithoutHidden > searchWidthWithHidden);
+
+        // Clearing the query also clears hidden-match text and releases reserved width.
+        query->setText(QStringLiteral("blue"));
+        QVERIFY(QMetaObject::invokeMethod(&view, "onResultsReady", Qt::DirectConnection,
+                                          Q_ARG(quint64, quint64{3}),
+                                          Q_ARG(QVector<Search::ScoredResult>, results),
+                                          Q_ARG(int, 0), Q_ARG(int, 2)));
+        QTRY_VERIFY(!hidden->isHidden());
+        QCoreApplication::processEvents();
+        QVERIFY(hidden->sizeHint().width() > emptyHiddenWidth);
+        QCOMPARE(query->width(), searchWidthWithHidden);
+
+        query->clear();
+        QVERIFY(hidden->isHidden());
+        QVERIFY(hidden->text().isEmpty());
+        QVERIFY(!hidden->sizePolicy().retainSizeWhenHidden());
+        QCoreApplication::processEvents();
+        QCOMPARE(hidden->sizeHint().width(), emptyHiddenWidth);
+        QCOMPARE(query->width(), searchWidthWithoutHidden);
+        QVERIFY(query->width() > searchWidthWithHidden);
+        QVERIFY(QMetaObject::invokeMethod(&view, "onIndexLoaded", Qt::DirectConnection,
+                                          Q_ARG(int, 5)));
+        QCoreApplication::processEvents();
+        QCOMPARE(query->width(), initialSearchWidth);
     }
 
     void hiddenCountColorTracksPalette()
@@ -854,6 +933,10 @@ private slots:
             bool committed = false;
             seed.settingsMirror()->flush(&flushContext, [&committed](bool ok) { committed = ok; });
             QVERIFY(QTest::qWaitFor([&committed] { return committed; }, 10000));
+            QSignalSpy stoppedSpy(seed.settingsMirror().get(), &SettingsMirror::stopped);
+            seed.settingsMirror()->stop();
+            QVERIFY(stoppedSpy.count() > 0 || stoppedSpy.wait(10000));
+            QCoreApplication::processEvents();
         }
 
         NavigationFixture coreRuntime;
@@ -886,6 +969,10 @@ private slots:
             bool committed = false;
             seed.settingsMirror()->flush(&flushContext, [&committed](bool ok) { committed = ok; });
             QVERIFY(QTest::qWaitFor([&committed] { return committed; }, 10000));
+            QSignalSpy stoppedSpy(seed.settingsMirror().get(), &SettingsMirror::stopped);
+            seed.settingsMirror()->stop();
+            QVERIFY(stoppedSpy.count() > 0 || stoppedSpy.wait(10000));
+            QCoreApplication::processEvents();
         }
 
         NavigationFixture coreRuntime;
@@ -3591,6 +3678,146 @@ private slots:
         window.m_albumGrid->viewport()->setProperty("mainPanelActive", false);
 
         QVERIFY(SelectionColors::isActiveMainPanel(window.m_albumGrid->viewport()));
+    }
+
+    void legacyRemoveMissingTracksBoundsToConfirmedAndActuallyDeleted()
+    {
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        AppCore &core = coreRuntime.core();
+
+        const auto makeTrack = [](const QString &path, const QString &title) {
+            Track t;
+            t.path = path;
+            t.parentDir = QFileInfo(path).absolutePath();
+            t.filename = QFileInfo(path).fileName();
+            t.title = title;
+            t.artistName = QStringLiteral("Missing Artist");
+            t.albumArtistName = t.artistName;
+            t.albumTitle = QStringLiteral("Missing Album");
+            t.codec = QStringLiteral("flac");
+            t.durationMs = 120000;
+            return t;
+        };
+        const QString pathA = QStringLiteral("/missing-race/a.flac");
+        const QString pathB = QStringLiteral("/missing-race/b.flac");
+        const QString pathC = QStringLiteral("/missing-race/c.flac");
+        const Track trackA = makeTrack(pathA, QStringLiteral("Track A"));
+        const Track trackB = makeTrack(pathB, QStringLiteral("Track B"));
+        const Track trackC = makeTrack(pathC, QStringLiteral("Track C"));
+
+        QVERIFY(core.database()->upsertTrack(trackA));
+        QVERIFY(core.database()->upsertTrack(trackB));
+        QVERIFY(core.database()->upsertTrack(trackC));
+        QCOMPARE(core.database()->markTracksMissing({pathA, pathC}), 2);
+
+        const qint64 playlistId = core.playlistDatabase()->createPlaylist(QStringLiteral("Race List"));
+        QVERIFY(playlistId > 0);
+        auto makeItem = [](const Track &t) {
+            PlaylistItem item;
+            item.trackPath = t.path;
+            item.titleSnapshot = t.title;
+            item.artistSnapshot = t.artistName;
+            item.albumSnapshot = t.albumTitle;
+            item.durationMs = t.durationMs;
+            item.status = PlaylistItemStatus::Matched;
+            return item;
+        };
+        QCOMPARE(core.playlistDatabase()->appendItems(playlistId, {makeItem(trackA), makeItem(trackB), makeItem(trackC)}).size(), 3);
+        core.player()->resetQueue({trackA, trackB, trackC}, 0);
+
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
+        window.resize(900, 640);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+        // 1. Capture {A, C} before confirmation; while the prompt is open, make
+        //    A present again and mark unconfirmed B missing. Only C may be
+        //    deleted from the library, marked missing in playlists, and removed
+        //    from the queue.
+        bool confirmedOnce = false;
+        QTimer acceptPrompt;
+        acceptPrompt.setInterval(10);
+        QObject::connect(&acceptPrompt, &QTimer::timeout, &window, [&] {
+            auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            if (!box || confirmedOnce) return;
+            acceptPrompt.stop();
+            QVERIFY(core.database()->setTracksMissing({pathA}, false).has_value());
+            QVERIFY(core.database()->setTracksMissing({pathB}, true).has_value());
+            confirmedOnce = true;
+            if (auto *yes = box->button(QMessageBox::Yes)) {
+                yes->click();
+            } else {
+                box->done(QMessageBox::Yes);
+            }
+        });
+        acceptPrompt.start();
+
+        window.removeMissingTracks();
+        QTRY_VERIFY_WITH_TIMEOUT(confirmedOnce, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            window.statusBar()->currentMessage().contains(QStringLiteral("Removed 1 missing track(s)")), 5000);
+        QVERIFY(coreRuntime.flushWrites());
+        QVERIFY(coreRuntime.drain());
+
+        const Track afterA = core.database()->trackForPath(pathA);
+        const Track afterB = core.database()->trackForPath(pathB);
+        const Track afterC = core.database()->trackForPath(pathC);
+        QCOMPARE(afterA.path, pathA);
+        QVERIFY(!afterA.missing);
+        QCOMPARE(afterB.path, pathB);
+        QVERIFY(afterB.missing);
+        QVERIFY(afterC.path.isEmpty());
+
+        const QVector<PlaylistItem> itemsAfter1 = core.playlistDatabase()->items(playlistId);
+        QCOMPARE(itemsAfter1.size(), 3);
+        QCOMPARE(itemsAfter1.at(0).trackPath, pathA);
+        QCOMPARE(itemsAfter1.at(0).status, PlaylistItemStatus::Matched);
+        QCOMPARE(itemsAfter1.at(1).trackPath, pathB);
+        QCOMPARE(itemsAfter1.at(1).status, PlaylistItemStatus::Matched);
+        QCOMPARE(itemsAfter1.at(2).trackPath, pathC);
+        QCOMPARE(itemsAfter1.at(2).status, PlaylistItemStatus::Missing);
+        QCOMPARE(trackPaths(core.player()->queue()), (QStringList{pathA, pathB}));
+
+        // 2. Capture {B} before confirmation; while the prompt is open, make B
+        //    present and mark unconfirmed A missing. Zero rows are deleted, and
+        //    neither playlists nor the queue may change.
+        bool confirmedTwice = false;
+        QTimer acceptSecond;
+        acceptSecond.setInterval(10);
+        QObject::connect(&acceptSecond, &QTimer::timeout, &window, [&] {
+            auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            if (!box || confirmedTwice) return;
+            acceptSecond.stop();
+            QVERIFY(core.database()->setTracksMissing({pathB}, false).has_value());
+            QVERIFY(core.database()->setTracksMissing({pathA}, true).has_value());
+            confirmedTwice = true;
+            if (auto *yes = box->button(QMessageBox::Yes)) {
+                yes->click();
+            } else {
+                box->done(QMessageBox::Yes);
+            }
+        });
+        acceptSecond.start();
+
+        window.removeMissingTracks();
+        QTRY_VERIFY_WITH_TIMEOUT(confirmedTwice, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            window.statusBar()->currentMessage().contains(QStringLiteral("Removed 0 missing track(s)")), 5000);
+        QVERIFY(coreRuntime.flushWrites());
+        QVERIFY(coreRuntime.drain());
+
+        QCOMPARE(core.database()->trackForPath(pathA).path, pathA);
+        QVERIFY(core.database()->trackForPath(pathA).missing);
+        QCOMPARE(core.database()->trackForPath(pathB).path, pathB);
+        QVERIFY(!core.database()->trackForPath(pathB).missing);
+
+        const QVector<PlaylistItem> itemsAfter2 = core.playlistDatabase()->items(playlistId);
+        QCOMPARE(itemsAfter2.at(0).status, PlaylistItemStatus::Matched);
+        QCOMPARE(itemsAfter2.at(1).status, PlaylistItemStatus::Matched);
+        QCOMPARE(itemsAfter2.at(2).status, PlaylistItemStatus::Missing);
+        QCOMPARE(trackPaths(core.player()->queue()), (QStringList{pathA, pathB}));
     }
 
 private:
