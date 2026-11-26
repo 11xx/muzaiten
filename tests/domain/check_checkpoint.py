@@ -9425,6 +9425,186 @@ def retired_section_lineage_and_archive_integrity(root):
     print("Verified archive manifests, historical contexts, listen witnesses, source provenance, batched import retention, history refinement, empty retirements, and full-history native reorder")
 
 
+def bounded_memory_used_preview_and_activation(root):
+    # Small multi-segment checkpoint (with a disclosed listen repeated across
+    # segments plus shared and source-only listens) evaluated against both a
+    # small and a large prior History verifies exact listen/listener counts
+    # without unbounded memory growth proportional to prior History size.
+    src_folder = root / "bounded-preview-src-ckpt"
+    src_folder.mkdir(mode=0o700)
+    src = Installation(root / "bounded-preview-src", src_folder)
+    seed_rows = src.dump(src.write())
+    sample_listen = next(row for row in records(seed_rows, "listen") if "occurrence" in row)
+    ext_history_id = sample_listen["history"]
+    ext_listener_id = next(row["listener"] for row in records(seed_rows, "history") if row["id"] == ext_history_id)
+    local_listener_id = run(core, src.profile, src.generation, "meta").split()[1]
+    assert local_listener_id != ext_listener_id
+
+    disclosed_id = "listen_00000000000000000000000088"
+    withheld_body = dict(sample_listen, id=disclosed_id, occurrence={"$withheld": "private"})
+    disclosed_body = dict(sample_listen, id=disclosed_id)
+    src.call("observe-listen", "bounded-withhold", json.dumps(withheld_body))
+
+    # Copy the profile before adding source-only changes so both prior stores
+    # share the 3 baseline listens (1 native on local_listener + 2 on ext_listener).
+    small_prior = root / "bounded-prior-small"
+    large_prior = root / "bounded-prior-large"
+    shutil.copytree(src.profile, small_prior)
+    shutil.copytree(src.profile, large_prior)
+
+    # Publish a 2-segment source checkpoint where disclosed_id appears in both
+    # segments and one extra native listen exists only in the source checkpoint.
+    ckpt_dir = root / "bounded-src-chain"
+    ckpt_dir.mkdir(mode=0o700)
+    src.folder = ckpt_dir
+    cut1 = src.write()
+    src.call("observe-listen", "bounded-disclose", json.dumps(disclosed_body))
+    src.call("append")
+    cut2 = src.write()
+    assert len(cut2["segments"]) == 2
+    tip = point(cut2)
+
+    # Seed 100 listens into small_prior and 40,000 listens into large_prior.
+    run(caller, small_prior, src.generation, "scale", "100")
+    run(caller, large_prior, src.generation, "scale", "40000")
+
+    def preview_with_rusage(target_profile):
+        env = dict(os.environ, MUZAITEN_STATE_ROOT=str(target_profile))
+        cmd = [
+            str(ctl), "checkpoint", "preview", str(ckpt_dir), *lineage(cut2),
+            tip["generation"], tip["sha256"], str(target_profile),
+            "--prior-generation", src.generation,
+        ]
+        # Spawn through a fresh tiny Python process so the long-lived test
+        # runner's own RSS never masks the child's Linux wait4 rusage.
+        helper = (
+            "import json, os, subprocess, sys\n"
+            "p = subprocess.Popen(sys.argv[1:], stdout=subprocess.PIPE, stderr=subprocess.PIPE)\n"
+            "out = p.stdout.read()\n"
+            "err = p.stderr.read()\n"
+            "p.stdout.close(); p.stderr.close()\n"
+            "_, st, ru = os.wait4(p.pid, 0)\n"
+            "if not (os.WIFEXITED(st) and os.WEXITSTATUS(st) == 0) or err:\n"
+            "    sys.stderr.buffer.write(err)\n"
+            "    sys.exit(os.WEXITSTATUS(st) if os.WIFEXITED(st) else 1)\n"
+            "print(json.dumps({'maxrss_kib': ru.ru_maxrss, 'minflt': ru.ru_minflt, 'preview': json.loads(out.decode())}))\n"
+        )
+        measured = subprocess.run(
+            [sys.executable, "-c", helper, *cmd],
+            env=env, capture_output=True, timeout=60,
+        )
+        assert measured.returncode == 0 and not measured.stderr, (cmd, measured)
+        payload = json.loads(measured.stdout.decode())
+        return payload["preview"], payload["maxrss_kib"], payload["minflt"]
+
+    small_preview, small_rss_kib, small_minflt = preview_with_rusage(small_prior)
+    large_preview, large_rss_kib, large_minflt = preview_with_rusage(large_prior)
+
+    for label, preview, extra_prior in (
+        ("small", small_preview, 100),
+        ("large", large_preview, 40000),
+    ):
+        assert preview["listens"]["prior"] == 3 + extra_prior, (label, preview)
+        assert preview["listens"]["source"] == 4, (label, preview)
+        assert preview["listens"]["merged"] == 3 + extra_prior + 1, (label, preview)
+        local_by_id = {entry["listener"]: entry["listens"] for entry in preview["local_listeners"]}
+        src_by_id = {entry["listener"]: entry["listens"] for entry in preview["source_listeners"]}
+        assert local_by_id[local_listener_id] == 1 + extra_prior, (label, local_by_id)
+        assert local_by_id[ext_listener_id] == 2, (label, local_by_id)
+        assert src_by_id[local_listener_id] == 2, (label, src_by_id)
+        assert src_by_id[ext_listener_id] == 2, (label, src_by_id)
+
+    rss_delta_kib = large_rss_kib - small_rss_kib
+    minflt_delta = large_minflt - small_minflt
+    print(
+        f"bounded_preview_usage small_rss_kib={small_rss_kib} large_rss_kib={large_rss_kib} "
+        f"rss_delta_kib={rss_delta_kib} small_minflt={small_minflt} large_minflt={large_minflt} "
+        f"minflt_delta={minflt_delta}",
+        flush=True,
+    )
+    assert small_rss_kib < 128 * 1024, f"Unexpectedly large baseline preview RSS: {small_rss_kib} KiB"
+    assert rss_delta_kib < 24 * 1024, f"Preview RSS grew unboundedly with prior History: {rss_delta_kib} KiB"
+    assert minflt_delta < 1200, f"Preview anonymous heap faults grew with prior History: {minflt_delta}"
+
+    # Activation on the large prior History also evaluates the same preview path
+    # and produces the exact merged listen count.
+    large_env = dict(os.environ, MUZAITEN_STATE_ROOT=str(large_prior))
+    act_result = subprocess.run(
+        [
+            str(ctl), "checkpoint", "activate", str(ckpt_dir), *lineage(cut2),
+            tip["generation"], tip["sha256"], str(large_prior), src.generation,
+            "op-bounded-large", "--own-library",
+        ],
+        env=large_env, capture_output=True, timeout=120,
+    )
+    assert act_result.returncode == 0 and not act_result.stderr, act_result
+    activated = json.loads(act_result.stdout.decode())
+    new_gen = activated["installed"]["installation"]
+    with closing(sqlite3.connect(large_prior / "data" / "generations" / new_gen / "history.sqlite")) as hdb:
+        assert hdb.execute("SELECT count(*) FROM history_listen").fetchone()[0] == 40004
+
+
+def publication_segment_mutation_refused(root):
+    # Mutating or replacing the newly linked segment during SegmentDurable,
+    # BeforeManifest, or ManifestVisible must refuse publication and leave the
+    # preceding verified point discoverable.
+    for phase_name, phase_num, mutation in (
+        ("segment-durable-inplace", "2", "inplace"),
+        ("before-manifest-replace", "3", "replace"),
+        ("manifest-visible-inplace", "4", "inplace"),
+    ):
+        folder = root / f"pub-mut-{phase_name}"
+        folder.mkdir(mode=0o700)
+        app = Installation(root / f"pub-mut-prof-{phase_name}", folder)
+        first = app.write()
+        ns = app.directory(first)
+        first_seg = point(first)["generation"] + ".mlb"
+        app.call("append")
+
+        with subprocess.Popen(
+            [str(caller), str(app.profile), app.generation, "pause", str(folder), phase_num],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as proc:
+            try:
+                assert select.select([proc.stdout], [], [], 15)[0] and proc.stdout.readline() == b"paused\n"
+                new_segments = [p for p in ns.glob("generation_*.mlb") if p.name != first_seg]
+                assert len(new_segments) == 1, (phase_name, new_segments)
+                target = new_segments[0]
+                if mutation == "inplace":
+                    st = target.stat()
+                    raw = bytearray(target.read_bytes())
+                    raw[len(raw) // 2] ^= 0xFF
+                    target.write_bytes(bytes(raw))
+                    os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns))
+                else:
+                    raw = bytearray(target.read_bytes())
+                    raw[len(raw) // 2] ^= 0xFF
+                    replacement = target.with_suffix(".replaced")
+                    replacement.write_bytes(bytes(raw))
+                    replacement.chmod(0o600)
+                    os.replace(replacement, target)
+                proc.stdin.write(b"\n")
+                proc.stdin.flush()
+                _, err = proc.communicate(timeout=30)
+                assert proc.returncode != 0, (phase_name, err)
+                assert b"changed during publication" in err, (phase_name, err)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.communicate(timeout=15)
+
+        absent = root / f"pub-mut-absent-{phase_name}"
+        disc_env = dict(os.environ, MUZAITEN_STATE_ROOT=str(absent), MUZAITEN_STORE_GENERATION="unavailable")
+        report = json.loads(run(ctl, "checkpoint", "discover", folder, env=disc_env))
+        found, = report["lineages"]
+        recovered, = found["points"]
+        assert recovered["tip"] == point(first), (phase_name, found)
+        if phase_num in ("2", "3"):
+            assert found["current"] == "verified" and recovered["kind"] == "current", (phase_name, found)
+        else:
+            assert found["current"] == "damaged" and recovered["kind"] == "retained", (phase_name, found)
+
+
 with TemporaryDirectory(prefix="checkpoint-") as temporary:
     root = Path(temporary)
     fixture(root)
@@ -9438,3 +9618,5 @@ with TemporaryDirectory(prefix="checkpoint-") as temporary:
         concurrent_publishers(root)
         used_activation_and_reconciliation(root)
         non_legacy_selection_and_portable_listener(root)
+        bounded_memory_used_preview_and_activation(root)
+        publication_segment_mutation_refused(root)

@@ -49,6 +49,7 @@ namespace fs = std::filesystem;
 
 constexpr std::size_t maxWitnessBytes = 512;
 constexpr std::size_t maxChangedFieldNames = 8;
+constexpr std::size_t maxMalformedPendingExamples = 8;
 constexpr auto trustKind = "org.muzaiten.recovery-trust/1";
 constexpr auto archiveKind = checkpointArchiveRowKind;
 constexpr auto archiveManifestKind = checkpointArchiveManifestKind;
@@ -196,31 +197,59 @@ struct SourceFootprint {
     bool operator==(const SourceFootprint &) const = default;
 };
 
-Descriptor acquireExistingLease(const fs::path &lockPath)
+std::vector<Descriptor> acquireExistingLeases(const std::vector<fs::path> &leaseCandidates)
 {
-    Descriptor fd(::open(lockPath.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
-    if (fd.fd < 0) {
-        if (errno == ENOENT) return {};
-        if (errno == ELOOP) fail(CoreErrorCode::UnsafePath, "Survivor lease file is a symbolic link");
-        ioFailure("Cannot open survivor lease file");
+    struct CandidateLease {
+        Descriptor fd;
+        struct stat info {};
+        std::vector<fs::path> paths;
+    };
+    std::vector<CandidateLease> uniqueLeases;
+    std::map<std::pair<dev_t, ino_t>, std::size_t> byInode;
+
+    // Open and validate every existing candidate first, deduplicating by opened
+    // device/inode so aliased paths to the same private lock file are flocked once.
+    for (const auto &lockPath : leaseCandidates) {
+        Descriptor fd(::open(lockPath.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
+        if (fd.fd < 0) {
+            if (errno == ENOENT) continue;
+            if (errno == ELOOP) fail(CoreErrorCode::UnsafePath, "Survivor lease file is a symbolic link");
+            ioFailure("Cannot open survivor lease file");
+        }
+        struct stat info {};
+        if (::fstat(fd.fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_uid != geteuid()
+            || (info.st_mode & 0077) != 0 || info.st_nlink != 1)
+            fail(CoreErrorCode::UnsafePath, "Unsafe survivor lease file");
+        const std::pair<dev_t, ino_t> key{info.st_dev, info.st_ino};
+        if (const auto it = byInode.find(key); it != byInode.end()) {
+            uniqueLeases[it->second].paths.push_back(lockPath);
+            continue;
+        }
+        byInode.emplace(key, uniqueLeases.size());
+        uniqueLeases.push_back({std::move(fd), info, {lockPath}});
     }
-    struct stat info {};
-    if (::fstat(fd.fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_uid != geteuid()
-        || (info.st_mode & 0077) != 0 || info.st_nlink != 1)
-        fail(CoreErrorCode::UnsafePath, "Unsafe survivor lease file");
-    int status = 0;
-    do {
-        status = ::flock(fd.fd, LOCK_EX | LOCK_NB);
-    } while (status != 0 && errno == EINTR);
-    if (status != 0) {
-        if (errno == EWOULDBLOCK || errno == EAGAIN)
-            fail(CoreErrorCode::Busy, "Surviving store has an active writer; close it before inspecting");
-        ioFailure("Cannot check survivor writer lease");
+
+    std::vector<Descriptor> held;
+    held.reserve(uniqueLeases.size());
+    for (auto &candidate : uniqueLeases) {
+        int status = 0;
+        do {
+            status = ::flock(candidate.fd.fd, LOCK_EX | LOCK_NB);
+        } while (status != 0 && errno == EINTR);
+        if (status != 0) {
+            if (errno == EWOULDBLOCK || errno == EAGAIN)
+                fail(CoreErrorCode::Busy, "Surviving store has an active writer; close it before inspecting");
+            ioFailure("Cannot check survivor writer lease");
+        }
+        for (const auto &lockPath : candidate.paths) {
+            struct stat named {};
+            if (::lstat(lockPath.c_str(), &named) != 0
+                || named.st_dev != candidate.info.st_dev || named.st_ino != candidate.info.st_ino)
+                fail(CoreErrorCode::UnsafePath, "Survivor lease file was replaced during inspection");
+        }
+        held.push_back(std::move(candidate.fd));
     }
-    struct stat named {};
-    if (::lstat(lockPath.c_str(), &named) != 0 || named.st_dev != info.st_dev || named.st_ino != info.st_ino)
-        fail(CoreErrorCode::UnsafePath, "Survivor lease file was replaced during inspection");
-    return fd;
+    return held;
 }
 
 std::uint32_t readBe32(const std::uint8_t *data)
@@ -1153,21 +1182,27 @@ void inspectCorePairAndInFlight(const Database &db, int version, std::size_t max
         inFlight.pendingPairEventCount = pendingCount > 0 ? static_cast<std::uint64_t>(pendingCount) : 0;
         inFlight.pendingPairEventsTruncated = inFlight.pendingPairEventCount > maxPendingEvents;
 
-        if (maxPendingEvents > 0 && inFlight.pendingPairEventCount > 0) {
+        if (inFlight.pendingPairEventCount > 0) {
+            std::uint64_t malformedPendingCount = 0;
             Query pending(db, R"(SELECT seq,core_frontier,command_id,request FROM ops_pair_event
-                WHERE state=0 ORDER BY seq LIMIT ?1)", static_cast<RowId>(maxPendingEvents));
+                WHERE state=0 ORDER BY seq)");
             while (pending.next()) {
                 checkStop(cancelled);
-                SurvivorPendingPairEvent item;
-                item.sequence = static_cast<std::uint64_t>(pending.integer(0));
-                item.coreFrontier = static_cast<std::uint64_t>(std::max<RowId>(0, pending.integer(1)));
-                if (!pending.null(2)) item.commandId = std::string(pending.text(2));
+                const auto sequence = static_cast<std::uint64_t>(pending.integer(0));
+                const bool keepSample = inFlight.pendingPairEvents.size() < maxPendingEvents;
+                std::optional<SurvivorPendingPairEvent> item;
+                if (keepSample) {
+                    item.emplace();
+                    item->sequence = sequence;
+                    item->coreFrontier = static_cast<std::uint64_t>(std::max<RowId>(0, pending.integer(1)));
+                    if (!pending.null(2)) item->commandId = std::string(pending.text(2));
+                }
                 if (!pending.null(3)) {
-                    item.hasMixedObservation = true;
+                    if (item) item->hasMixedObservation = true;
                     try {
                         const auto request = decodeRecord(pending.bytes(3), 4 * CatalogueBatch::maxBytes);
                         const auto &historyItems = items(member(request, "history"));
-                        item.pendingHistoryRecords = historyItems.size();
+                        if (item) item->pendingHistoryRecords = historyItems.size();
                         for (const auto &entry : historyItems) {
                             checkStop(cancelled);
                             const auto *parts = get<Value::Array>(&entry);
@@ -1177,20 +1212,28 @@ void inspectCorePairAndInFlight(const Database &db, int version, std::size_t max
                             if (!raw) continue;
                             const auto listenBody = decodeRecord(*raw, CatalogueBatch::maxRecordBytes);
                             const auto listenId = textMember(listenBody, "id");
-                            if (!listenId.empty()) {
-                                ++item.pendingListenCount;
-                                if (item.pendingListenIds.size() < maxPendingListens)
-                                    item.pendingListenIds.emplace_back(listenId);
+                            if (item && !listenId.empty()) {
+                                ++item->pendingListenCount;
+                                if (item->pendingListenIds.size() < maxPendingListens)
+                                    item->pendingListenIds.emplace_back(listenId);
                                 else
-                                    item.pendingListenIdsTruncated = true;
+                                    item->pendingListenIdsTruncated = true;
                             }
                         }
                     } catch (const CodecError &) {
-                        divergenceReasons.push_back("Pending Core pair event " + std::to_string(item.sequence)
-                            + " carries a malformed mixed-observation payload");
+                        ++malformedPendingCount;
+                        if (malformedPendingCount <= maxMalformedPendingExamples) {
+                            divergenceReasons.push_back("Pending Core pair event " + std::to_string(sequence)
+                                + " carries a malformed mixed-observation payload");
+                        }
                     }
                 }
-                inFlight.pendingPairEvents.push_back(std::move(item));
+                if (item) inFlight.pendingPairEvents.push_back(std::move(*item));
+            }
+            if (malformedPendingCount > maxMalformedPendingExamples) {
+                divergenceReasons.push_back("Additional "
+                    + std::to_string(malformedPendingCount - maxMalformedPendingExamples)
+                    + " pending Core pair event(s) carry malformed mixed-observation payloads");
             }
         }
     }
@@ -3812,9 +3855,9 @@ SurvivorInspectionReport runInspection(const InspectSurvivor &request, Checkpoin
 
     // Fast non-holding probe so active Muzaiten writers fail immediately without
     // reading checkpoint chains or holding leases across chain verification.
-    for (const auto &candidate : leaseCandidates) {
-        auto lock = acquireExistingLease(candidate);
-        (void)lock;
+    {
+        auto probedLeases = acquireExistingLeases(leaseCandidates);
+        (void)probedLeases;
     }
 
     // Verify the checkpoint cut with no writer lease held.
@@ -3829,11 +3872,7 @@ SurvivorInspectionReport runInspection(const InspectSurvivor &request, Checkpoin
 
     CaptureResult captured;
     {
-        std::vector<Descriptor> heldLeases;
-        for (const auto &candidate : leaseCandidates) {
-            auto lock = acquireExistingLease(candidate);
-            if (lock.fd >= 0) heldLeases.push_back(std::move(lock));
-        }
+        auto heldLeases = acquireExistingLeases(leaseCandidates);
         captured = captureClosedWorkingCopy(survivorPath, workDir, request.expectedStore,
             limits.scratchBytes, cancelled);
         heldLeases.clear();

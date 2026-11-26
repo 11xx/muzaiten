@@ -437,7 +437,8 @@ void RestoreDialog::installUsed(const UsedTarget &target, const CheckpointRestor
     const auto mode = chosen == link ? ListenerReconciliation::Link
         : chosen == separate ? ListenerReconciliation::KeepSeparate : ListenerReconciliation::None;
     const ActivateCheckpointRestore command{source, target.destination, preview.source, preview.point,
-        preview.priorGeneration, operation().toStdString(), mode == ListenerReconciliation::Link ? listener : std::string{},
+        preview.priorGeneration, operation().toStdString(),
+        mode == ListenerReconciliation::KeepSeparate ? std::string{} : listener,
         mode, acceptPrefix->isChecked(), preview.legacyAdoption, target.profile};
     const auto activity = target.ordinary
         ? u"Restoring and reopening the ordinary installation pair…"_s

@@ -1,5 +1,6 @@
 """Exercise single-store survivor inspection via domain API and muzaitenctl CLI."""
 
+import fcntl
 import hashlib
 import json
 import os
@@ -963,6 +964,89 @@ def test_survivor_suite(root: Path):
     run("inspect", inflight_dir / "core.sqlite", ckpt_dir, *lineage_args(cut2),
         "--cancel-after", "3", status=2, contains="cancelled:")
 
+    # 7b. Malformed pending mixed-observation payloads must produce Divergent
+    # regardless of --max-pending (caps 0, 1, and 2), keep divergence examples
+    # bounded when many pending rows are malformed, and respect cancellation at cap 0.
+    for case_name, rows_spec in (
+        ("malformed-first", [(b"\xff\xfe\xfd", True), (encode_minimal_mixed_observation([pending_listens[0]]), False)]),
+        ("malformed-second", [(encode_minimal_mixed_observation([pending_listens[0]]), False), (b"\xff\xfe\xfd", True)]),
+    ):
+        bad_pending_prof = root / f"core-bad-pending-{case_name}"
+        shutil.copytree(profile, bad_pending_prof)
+        bad_pending_dir = gen_dir(bad_pending_prof, gen)
+        remove_peer(bad_pending_dir, "history")
+        con = sqlite3.connect(str(bad_pending_dir / "core.sqlite"))
+        try:
+            con.execute("PRAGMA foreign_keys=ON")
+            base_seq = con.execute("SELECT COALESCE(max(seq),0) FROM ops_pair_event").fetchone()[0]
+            cur_frontier = con.execute("SELECT frontier FROM core_meta WHERE singleton=1").fetchone()[0]
+            bad_seq = None
+            for idx, (payload, is_bad) in enumerate(rows_spec, start=1):
+                seq = base_seq + idx
+                if is_bad:
+                    bad_seq = seq
+                con.execute(
+                    "INSERT INTO ops_pair_event(seq,token,command_id,request,effect,core_frontier,core_changed,state) "
+                    "VALUES(?,?,?,?,?,?,0,0)",
+                    (seq, f"bad-pending-tok-{idx}", f"bad-pending-cmd-{idx}", payload, b"\xa0", cur_frontier),
+                )
+            con.commit()
+        finally:
+            con.close()
+        assert bad_seq is not None
+        expected_reason = f"Pending Core pair event {bad_seq} carries a malformed mixed-observation payload"
+        before_bad_pending = snapshot_tree(bad_pending_dir)
+        for cap in (0, 1, 2):
+            rep_bad = run_json(
+                "inspect", bad_pending_dir / "core.sqlite", ckpt_dir, *lineage_args(cut2),
+                "--max-pending", str(cap),
+            )
+            assert rep_bad["relation"] == "divergent", (case_name, cap, rep_bad)
+            assert expected_reason in rep_bad["divergence_reasons"], (case_name, cap, rep_bad["divergence_reasons"])
+            assert rep_bad["in_flight"]["pending_pair_event_count"] == 2
+            assert len(rep_bad["in_flight"]["pending_pair_events"]) == cap
+            assert rep_bad["in_flight"]["pending_pair_events_truncated"] is (cap < 2)
+            if ctl is not None and cap in (0, 1):
+                cli_bad = run_ctl_json(
+                    "checkpoint", "survivor", ckpt_dir, *lineage_args(cut2),
+                    bad_pending_dir / "core.sqlite", "--max-pending", str(cap),
+                    env=no_profile_env(),
+                )
+                assert cli_bad == rep_bad, (case_name, cap, cli_bad, rep_bad)
+        run("inspect", bad_pending_dir / "core.sqlite", ckpt_dir, *lineage_args(cut2),
+            "--max-pending", "0", "--cancel-after", "3", status=2, contains="cancelled:")
+        assert snapshot_tree(bad_pending_dir) == before_bad_pending
+
+    many_bad_prof = root / "core-many-bad-pending"
+    shutil.copytree(profile, many_bad_prof)
+    many_bad_dir = gen_dir(many_bad_prof, gen)
+    remove_peer(many_bad_dir, "history")
+    con = sqlite3.connect(str(many_bad_dir / "core.sqlite"))
+    try:
+        con.execute("PRAGMA foreign_keys=ON")
+        base_seq = con.execute("SELECT COALESCE(max(seq),0) FROM ops_pair_event").fetchone()[0]
+        cur_frontier = con.execute("SELECT frontier FROM core_meta WHERE singleton=1").fetchone()[0]
+        for idx in range(1, 13):
+            con.execute(
+                "INSERT INTO ops_pair_event(seq,token,command_id,request,effect,core_frontier,core_changed,state) "
+                "VALUES(?,?,?,?,?,?,0,0)",
+                (base_seq + idx, f"many-bad-tok-{idx}", f"many-bad-cmd-{idx}", b"\xff\xfe\xfd", b"\xa0", cur_frontier),
+            )
+        con.commit()
+    finally:
+        con.close()
+    for cap in (0, 1):
+        rep_many = run_json(
+            "inspect", many_bad_dir / "core.sqlite", ckpt_dir, *lineage_args(cut2),
+            "--max-pending", str(cap),
+        )
+        assert rep_many["relation"] == "divergent", (cap, rep_many)
+        malformed_reasons = [r for r in rep_many["divergence_reasons"] if "malformed mixed-observation" in r]
+        assert len(malformed_reasons) == 9, (cap, malformed_reasons)
+        assert any("Additional 4 pending Core pair event(s)" in r for r in malformed_reasons), malformed_reasons
+        assert rep_many["in_flight"]["pending_pair_event_count"] == 12
+        assert len(rep_many["in_flight"]["pending_pair_events"]) == cap
+
     # 8. Conflicting lineage & never-splice with freshly restored installation.
     restored_root = root / "restored-fresh"
     restored = run_json("restore", ckpt_dir, *lineage_args(cut2), restored_root, "restore-op-1")
@@ -1074,6 +1158,55 @@ def test_survivor_suite(root: Path):
                 except BrokenPipeError:
                     pass
                 holder.communicate(timeout=15)
+
+    # 9b. Explicit --lease pointing at the standard <store>.lock sidecar must
+    # deduplicate by opened device/inode so a closed store succeeds while a
+    # genuinely held sidecar still refuses with Busy and symlinks stay unsafe.
+    sidecar_dir = root / "sidecar-lease-check"
+    sidecar_dir.mkdir(mode=0o700)
+    shutil.copy2(core_at_cut_dir / "core.sqlite", sidecar_dir / "core.sqlite")
+    shutil.copy2(core_at_cut_dir / "core.sqlite.accepted", sidecar_dir / "core.sqlite.accepted")
+    sidecar_lock = sidecar_dir / "core.sqlite.lock"
+    sidecar_lock.write_bytes(b"")
+    sidecar_lock.chmod(0o600)
+    before_sidecar = snapshot_tree(sidecar_dir)
+
+    for lease_arg in (str(sidecar_lock), str(sidecar_dir) + "/./core.sqlite.lock"):
+        rep_sidecar = run_json(
+            "inspect", sidecar_dir / "core.sqlite", cut1_ckpt, *lineage_args(cut1),
+            "--expect", "core", "--lease", lease_arg, "--scratch", scratch_check,
+        )
+        assert rep_sidecar["relation"] == "at_cut" and rep_sidecar["changes"] == [], rep_sidecar
+        if ctl is not None:
+            cli_sidecar = run_ctl_json(
+                "checkpoint", "survivor", cut1_ckpt, *lineage_args(cut1),
+                sidecar_dir / "core.sqlite", "--expect", "core", "--lease", lease_arg,
+                "--scratch", scratch_check, env=no_profile_env(),
+            )
+            assert cli_sidecar == rep_sidecar
+    assert list(scratch_check.iterdir()) == []
+    assert snapshot_tree(sidecar_dir) == before_sidecar
+
+    with open(sidecar_lock, "rb") as held_sidecar:
+        fcntl.flock(held_sidecar.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            for extra in (("--lease", str(sidecar_lock)), ()):
+                run("inspect", sidecar_dir / "core.sqlite", cut1_ckpt, *lineage_args(cut1),
+                    *extra, "--scratch", scratch_check, status=2, contains="busy:")
+                if ctl is not None:
+                    run_ctl("checkpoint", "survivor", cut1_ckpt, *lineage_args(cut1),
+                            sidecar_dir / "core.sqlite", *extra, "--scratch", scratch_check,
+                            status=4, contains="active writer", env=no_profile_env())
+            assert list(scratch_check.iterdir()) == []
+        finally:
+            fcntl.flock(held_sidecar.fileno(), fcntl.LOCK_UN)
+
+    sym_lease = sidecar_dir / "alias.lock"
+    sym_lease.symlink_to(sidecar_lock)
+    run("inspect", sidecar_dir / "core.sqlite", cut1_ckpt, *lineage_args(cut1),
+        "--lease", sym_lease, status=2, contains="unsafe_path:")
+    sym_lease.unlink()
+    assert snapshot_tree(sidecar_dir) == before_sidecar
 
     # 10. Refusal paths, CLI exit codes (1, 3, 4, 130), and source preservation on every exit.
     before_refusal = snapshot_tree(core_at_cut_dir)

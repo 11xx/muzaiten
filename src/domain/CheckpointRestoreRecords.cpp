@@ -3790,24 +3790,49 @@ CheckpointRestorePreview evaluateRestorePreview(const Database &priorCore, const
     preview.linkEligible = preview.selectedSourceListener.has_value() && !preview.alreadyLinked;
     preview.requiresReconciliationChoice = !preview.alreadyLinked;
 
-    // Collect listen counts and observed listeners from priorHistory and staged checkpoint.
-    std::set<std::string> priorListenIds, srcListenIds, mergedListenIds;
+    // Count unique prior, source, and merged listens via indexed SQLite queries so
+    // memory stays bounded by listener/history counts rather than total listen volume.
+    struct SqlProgressGuard {
+        const Database &db;
+        const PortableStop &stop;
+        SqlProgressGuard(const Database &database, const PortableStop &cancelled) : db(database), stop(cancelled)
+        {
+            if (!stop) return;
+            sqlite3_progress_handler(db.get(), 4096, [](void *raw) {
+                const auto *fn = static_cast<const PortableStop *>(raw);
+                return (*fn)() ? 1 : 0;
+            }, const_cast<PortableStop *>(&stop));
+        }
+        ~SqlProgressGuard()
+        {
+            if (stop) sqlite3_progress_handler(db.get(), 0, nullptr, nullptr);
+        }
+        SqlProgressGuard(const SqlProgressGuard &) = delete;
+        SqlProgressGuard &operator=(const SqlProgressGuard &) = delete;
+    };
+
     std::map<std::string, std::uint64_t> priorListensByListener, srcListensByListener;
+    preview.priorListens = 0;
     {
-        Query rows(priorHistory, R"(SELECT l.public_id,h.listener_id FROM history_listen l
-            LEFT JOIN history_lineage h ON h.rid=l.history_rid)");
-        while (rows.next()) {
+        SqlProgressGuard priorGuard(priorHistory, stop);
+        Query counts(priorHistory, R"(SELECT g.cnt,h.listener_id
+            FROM (SELECT history_rid,count(*) AS cnt FROM history_listen GROUP BY history_rid) g
+            LEFT JOIN history_lineage h ON h.rid=g.history_rid)");
+        while (counts.next()) {
             checkCancelled(stop);
-            const auto id = std::string(rows.text(0));
-            if (priorListenIds.insert(id).second) {
-                mergedListenIds.insert(id);
-                if (!rows.null(1) && !rows.text(1).empty())
-                    ++priorListensByListener[std::string(rows.text(1))];
-            }
+            const auto count = static_cast<std::uint64_t>(std::max<RowId>(0, counts.integer(0)));
+            preview.priorListens += count;
+            if (!counts.null(1) && !counts.text(1).empty())
+                priorListensByListener[std::string(counts.text(1))] += count;
         }
     }
+
     std::map<std::string, std::string> stageHistoryListener;
+    preview.sourceListens = 0;
+    std::uint64_t sourceOnlyListens = 0;
     {
+        SqlProgressGuard stageGuard(stage.rows(), stop);
+        SqlProgressGuard priorGuard(priorHistory, stop);
         Query histories(stage.rows(), "SELECT id,body FROM incoming WHERE kind=?1 ORDER BY position", RowId(History));
         while (histories.next()) {
             checkCancelled(stop);
@@ -3815,22 +3840,27 @@ CheckpointRestorePreview evaluateRestorePreview(const Database &priorCore, const
             const auto listener = textMember(body, "listener");
             if (!listener.empty()) stageHistoryListener[std::string(histories.text(0))] = std::string(listener);
         }
-        Query listens(stage.rows(), "SELECT id,body FROM incoming WHERE kind=?1 ORDER BY position", RowId(Listen));
+        Query priorHasListen(priorHistory, R"(SELECT 1 FROM history_identity i
+            JOIN history_listen l ON l.rid=i.rid WHERE i.public_id=?1 LIMIT 1)");
+        Query listens(stage.rows(), R"(SELECT i.id,i.body FROM incoming i WHERE i.kind=?1
+            AND NOT EXISTS (SELECT 1 FROM incoming prev INDEXED BY incoming_identity
+                WHERE prev.id=i.id AND prev.kind=?1 AND prev.position<i.position)
+            ORDER BY i.position)", RowId(Listen));
         while (listens.next()) {
             checkCancelled(stop);
-            const auto id = std::string(listens.text(0));
-            if (srcListenIds.insert(id).second) {
-                mergedListenIds.insert(id);
-                const auto body = decodeRecord(listens.bytes(1));
-                const auto historyId = std::string(textMember(body, "history"));
-                if (const auto found = stageHistoryListener.find(historyId); found != stageHistoryListener.end())
-                    ++srcListensByListener[found->second];
-            }
+            ++preview.sourceListens;
+            const auto id = listens.text(0);
+            const auto body = decodeRecord(listens.bytes(1));
+            const auto historyId = std::string(textMember(body, "history"));
+            if (const auto found = stageHistoryListener.find(historyId); found != stageHistoryListener.end())
+                ++srcListensByListener[found->second];
+            priorHasListen.reset();
+            priorHasListen.bindText(1, id);
+            if (!priorHasListen.next()) ++sourceOnlyListens;
+            priorHasListen.reset();
         }
     }
-    preview.priorListens = priorListenIds.size();
-    preview.sourceListens = srcListenIds.size();
-    preview.mergedListens = mergedListenIds.size();
+    preview.mergedListens = preview.priorListens + sourceOnlyListens;
 
     const auto summarizeListeners = [&](const Database &db, const std::map<std::string, std::uint64_t> &listenCounts,
         const std::set<std::string> &extraIds, const std::function<std::string(const std::string &)> &roleOf) {

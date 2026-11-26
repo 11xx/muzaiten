@@ -458,6 +458,7 @@ void RecoveryFolder::finish(CoreResult<CheckpointOutcome> result)
         if (current()) m_firstDirty.reset();
         else if (!m_firstDirty) markDirty();
     } else {
+        if (result.error().code == CoreErrorCode::RecoveryRequired) m_verified.reset();
         m_cancelled = result.error().code == CoreErrorCode::Cancelled && !m_unavailable;
         if (!m_cancelled && !m_unavailable) m_error = QString::fromStdString(result.error().detail);
         m_retryAfter = m_clock.elapsed() + retryDelayMs;

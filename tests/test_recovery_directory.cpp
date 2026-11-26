@@ -1,7 +1,11 @@
 #include "app/RecoveryFolder.h"
+#include "domain/Checkpoint.h"
 #include "domain/ProcessCoordinator.h"
+#include "musicdata/TransformRecords.h"
+#include "musicdata/TypeId.h"
 
 #include <QDir>
+#include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
@@ -9,6 +13,9 @@
 #include <QTest>
 #include <QUuid>
 
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -43,6 +50,7 @@ private slots:
     void acceptsExistingParent();
     void refusesUnsafeChoices();
     void detectsReplacementAtSavedPath();
+    void refusesMutatedNewSegmentDuringPublication();
 
 private:
     QTemporaryDir m_fixture;
@@ -227,6 +235,119 @@ void RecoveryDirectoryTest::detectsReplacementAtSavedPath()
     QVERIFY(status.value(u"unavailable"_s).toBool());
     QVERIFY(status.value(u"error"_s).toString().contains(u"was replaced"_s));
     QVERIFY(!status.value(u"busy"_s).toBool());
+}
+
+// Mutating or replacing the newly linked segment during publication must refuse
+// before returning verified status and leave the preceding verified point discoverable.
+void RecoveryDirectoryTest::refusesMutatedNewSegmentDuringPublication()
+{
+    namespace fs = std::filesystem;
+    using namespace muzaiten::musicdata;
+
+    const auto advanceStore = [&](std::string_view suffix) {
+        auto body = object();
+        setMember(body, "id", stringValue(TypeId::mint("recording").format()));
+        setMember(body, "title", stringValue(std::string("Title ") + std::string(suffix)));
+        AdmitCatalogue batch;
+        batch.records.push_back({RecordKind::Recording, encodeRecord(body)});
+        std::optional<CoreResult<CoreCommandOutcome>> done;
+        auto req = m_owner->submit(m_owner.get(), CoreCommand{
+            "pub-mut-" + std::string(suffix), std::move(batch), {}
+        }, [&](CoreResult<CoreCommandOutcome> reply) { done = std::move(reply); });
+        QVERIFY2(req.has_value(), req ? "" : req.error().detail.c_str());
+        QVERIFY(QTest::qWaitFor([&] { return done.has_value(); }, 10000));
+        QVERIFY2(done->has_value(), *done ? "" : done->error().detail.c_str());
+    };
+
+    const auto runCheckpoint = [&](const fs::path &folder, CheckpointProgress progress,
+                                   std::optional<CoreResult<CheckpointOutcome>> &done) {
+        done.reset();
+        auto req = checkpoint(*m_owner, m_owner.get(), folder, CheckpointMode::Advance,
+            [&](CoreResult<CheckpointOutcome> reply) { done = std::move(reply); }, {}, std::move(progress));
+        QVERIFY2(req.has_value(), req ? "" : req.error().detail.c_str());
+        QVERIFY(QTest::qWaitFor([&] { return done.has_value(); }, 15000));
+    };
+
+    struct Case {
+        const char *name;
+        CheckpointPhase phase;
+        bool replaceInode;
+    };
+    const Case cases[] = {
+        {"segment-durable-inplace", CheckpointPhase::SegmentDurable, false},
+        {"before-manifest-replace", CheckpointPhase::BeforeManifest, true},
+        {"manifest-visible-inplace", CheckpointPhase::ManifestVisible, false},
+    };
+
+    for (const auto &item : cases) {
+        const QDir area(QDir(m_root).filePath(u"pub-mut-"_s + QString::fromLatin1(item.name)));
+        QVERIFY(QDir().mkpath(area.path()));
+        const fs::path folder = fs::path(QFile::encodeName(area.filePath(u"recovery"_s)).constData());
+        QCOMPARE(::mkdir(folder.c_str(), 0700), 0);
+
+        std::optional<CoreResult<CheckpointOutcome>> first;
+        runCheckpoint(folder, {}, first);
+        QVERIFY(first.has_value());
+        QVERIFY2(first->has_value(), *first ? "" : first->error().detail.c_str());
+        const auto &firstTip = (*first)->manifest.segments.back();
+        const fs::path ns = folder / ((*first)->manifest.lineage.installation + "_"
+            + (*first)->manifest.lineage.coreOrigin + "_" + (*first)->manifest.lineage.historyOrigin);
+        const std::string firstName = firstTip.generation + ".mlb";
+
+        advanceStore(item.name);
+
+        bool mutated = false;
+        std::optional<CoreResult<CheckpointOutcome>> second;
+        runCheckpoint(folder, [&](CheckpointPhase at) {
+            if (at != item.phase) return;
+            for (const auto &entry : fs::directory_iterator(ns)) {
+                const auto name = entry.path().filename().string();
+                if (!name.ends_with(".mlb") || name == firstName) continue;
+                struct stat st{};
+                if (::lstat(entry.path().c_str(), &st) != 0) return;
+                std::ifstream in(entry.path(), std::ios::binary);
+                std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                in.close();
+                if (bytes.empty()) return;
+                bytes[bytes.size() / 2] ^= '\xFF';
+                if (item.replaceInode) {
+                    const auto tmp = entry.path().native() + ".replaced";
+                    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+                    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+                    out.close();
+                    ::chmod(tmp.c_str(), 0600);
+                    ::rename(tmp.c_str(), entry.path().c_str());
+                } else {
+                    std::ofstream out(entry.path(), std::ios::binary | std::ios::trunc);
+                    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+                    out.close();
+                    const struct timespec times[2]{st.st_atim, st.st_mtim};
+                    ::utimensat(AT_FDCWD, entry.path().c_str(), times, AT_SYMLINK_NOFOLLOW);
+                }
+                mutated = true;
+                return;
+            }
+        }, second);
+        QVERIFY2(mutated, item.name);
+        QVERIFY(second.has_value());
+        QVERIFY2(!second->has_value(), item.name);
+        QCOMPARE(second->error().code, CoreErrorCode::RecoveryRequired);
+
+        const auto scan = discoverCheckpoints(folder);
+        QVERIFY2(scan.has_value(), scan ? "" : scan.error().detail.c_str());
+        QCOMPARE(scan->lineages.size(), std::size_t(1));
+        const auto &lineage = scan->lineages.front();
+        QCOMPARE(lineage.points.size(), std::size_t(1));
+        QCOMPARE(lineage.points.front().manifest.segments.back().generation, firstTip.generation);
+        QCOMPARE(lineage.points.front().manifest.segments.back().digest, firstTip.digest);
+        if (item.phase == CheckpointPhase::ManifestVisible) {
+            QCOMPARE(lineage.current, CheckpointRecoveryLineage::Current::Damaged);
+            QCOMPARE(lineage.points.front().kind, CheckpointPointKind::Retained);
+        } else {
+            QCOMPARE(lineage.current, CheckpointRecoveryLineage::Current::Verified);
+            QCOMPARE(lineage.points.front().kind, CheckpointPointKind::Current);
+        }
+    }
 }
 
 QTEST_GUILESS_MAIN(RecoveryDirectoryTest)

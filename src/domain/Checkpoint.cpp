@@ -11,6 +11,7 @@
 #include <cerrno>
 #include <charconv>
 #include <fcntl.h>
+#include <set>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <tuple>
@@ -139,12 +140,116 @@ void makeNamespace(const fs::path &root, const fs::path &path)
     if (!syncDirectory(root)) ioFailure("Cannot sync checkpoint directory");
 }
 
-void checkPrivateFile(const fs::path &path)
+struct stat statPrivateRegular(const fs::path &path, std::string_view detail)
 {
     struct stat info{};
     if (::lstat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode) || info.st_uid != geteuid()
         || (info.st_mode & 077))
-        fail(CoreErrorCode::RecoveryRequired, "Checkpoint segment is missing or unsafe");
+        fail(CoreErrorCode::RecoveryRequired, std::string(detail));
+    return info;
+}
+
+std::pair<Digest, std::uint64_t> hashStream(std::istream &stream, const std::function<bool()> &stop)
+{
+    Sha256 sha;
+    std::array<char, 16384> buffer;
+    std::uint64_t total = 0;
+    while (true) {
+        cancel(stop);
+        stream.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+        const auto count = stream.gcount();
+        if (count > 0) {
+            sha.add({reinterpret_cast<const std::uint8_t *>(buffer.data()), static_cast<std::size_t>(count)});
+            total += static_cast<std::uint64_t>(count);
+        }
+        if (stream.eof()) break;
+        if (!stream) ioFailure("Cannot hash staged checkpoint segment");
+    }
+    return {sha.finish(), total};
+}
+
+ScanReadWitness verifyPublishedSegment(const fs::path &path, dev_t expectedDev, ino_t expectedIno,
+    std::uint64_t expectedBytes, const Digest &expectedSha256, const std::function<bool()> &stop)
+{
+    const Descriptor input(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+    if (input.fd < 0) {
+        if (errno == ENOENT || errno == ELOOP)
+            fail(CoreErrorCode::RecoveryRequired, "Published checkpoint segment is missing or unsafe");
+        ioFailure("Cannot open published checkpoint segment");
+    }
+    struct stat info{};
+    if (::fstat(input.fd, &info) != 0) ioFailure("Cannot inspect published checkpoint segment");
+    if (!S_ISREG(info.st_mode) || info.st_uid != geteuid() || (info.st_mode & 077)
+        || info.st_dev != expectedDev || info.st_ino != expectedIno
+        || info.st_size < 0 || static_cast<std::uint64_t>(info.st_size) != expectedBytes)
+        fail(CoreErrorCode::RecoveryRequired, "Published checkpoint segment changed during publication");
+    Sha256 sha;
+    std::array<std::uint8_t, 16384> buffer;
+    std::uint64_t total = 0;
+    while (true) {
+        cancel(stop);
+        const auto count = ::read(input.fd, buffer.data(), buffer.size());
+        if (count < 0 && errno == EINTR) continue;
+        if (count < 0) ioFailure("Cannot read published checkpoint segment");
+        if (count == 0) break;
+        sha.add({buffer.data(), static_cast<std::size_t>(count)});
+        total += static_cast<std::uint64_t>(count);
+        if (total > expectedBytes)
+            fail(CoreErrorCode::RecoveryRequired, "Published checkpoint segment changed during publication");
+    }
+    if (total != expectedBytes || sha.finish() != expectedSha256)
+        fail(CoreErrorCode::RecoveryRequired, "Published checkpoint segment changed during publication");
+    struct stat afterFd{};
+    if (::fstat(input.fd, &afterFd) != 0) ioFailure("Cannot recheck published checkpoint segment");
+    const auto openedWitness = scanReadWitness(info);
+    const auto afterWitness = scanReadWitness(afterFd);
+    const auto pathWitness = scanPathWitness(path.native());
+    if (!openedWitness || !afterWitness || !pathWitness
+        || *openedWitness != *afterWitness || *pathWitness != *openedWitness)
+        fail(CoreErrorCode::RecoveryRequired, "Published checkpoint segment changed during publication");
+    return *openedWitness;
+}
+
+ScanReadWitness verifyManifestFile(const fs::path &path, dev_t expectedDev, ino_t expectedIno, ByteView expectedRaw)
+{
+    const Descriptor input(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+    if (input.fd < 0) {
+        if (errno == ENOENT || errno == ELOOP)
+            fail(CoreErrorCode::RecoveryRequired, "Checkpoint manifest is missing or unsafe");
+        ioFailure("Cannot open checkpoint manifest");
+    }
+    struct stat info{};
+    if (::fstat(input.fd, &info) != 0) ioFailure("Cannot inspect checkpoint manifest");
+    if (!S_ISREG(info.st_mode) || info.st_uid != geteuid() || (info.st_mode & 077)
+        || info.st_dev != expectedDev || info.st_ino != expectedIno
+        || info.st_size < 0 || static_cast<std::size_t>(info.st_size) != expectedRaw.size())
+        fail(CoreErrorCode::RecoveryRequired, "Checkpoint manifest changed during publication");
+    Bytes actual(expectedRaw.size());
+    std::size_t offset = 0;
+    while (offset != actual.size()) {
+        const auto count = ::read(input.fd, actual.data() + offset, actual.size() - offset);
+        if (count < 0 && errno == EINTR) continue;
+        if (count < 0) ioFailure("Cannot read checkpoint manifest");
+        if (count == 0)
+            fail(CoreErrorCode::RecoveryRequired, "Checkpoint manifest changed during publication");
+        offset += static_cast<std::size_t>(count);
+    }
+    std::uint8_t extra = 0;
+    ssize_t trailing = 0;
+    do {
+        trailing = ::read(input.fd, &extra, 1);
+    } while (trailing < 0 && errno == EINTR);
+    if (trailing != 0 || !std::ranges::equal(actual, expectedRaw))
+        fail(CoreErrorCode::RecoveryRequired, "Checkpoint manifest changed during publication");
+    struct stat afterFd{};
+    if (::fstat(input.fd, &afterFd) != 0) ioFailure("Cannot recheck checkpoint manifest");
+    const auto openedWitness = scanReadWitness(info);
+    const auto afterWitness = scanReadWitness(afterFd);
+    const auto pathWitness = scanPathWitness(path.native());
+    if (!openedWitness || !afterWitness || !pathWitness
+        || *openedWitness != *afterWitness || *pathWitness != *openedWitness)
+        fail(CoreErrorCode::RecoveryRequired, "Checkpoint manifest changed during publication");
+    return *openedWitness;
 }
 
 std::uint64_t now()
@@ -304,11 +409,12 @@ public:
         if (!syncDirectory(directory)) ioFailure("Cannot sync immutable checkpoint segment");
     }
 
-    void reclaim(const std::optional<CheckpointManifest> &current) const
+    std::set<std::pair<std::uint64_t, std::uint64_t>> reclaim(const std::optional<CheckpointManifest> &current) const
     {
         fs::path candidate;
         std::optional<std::string> base;
         std::vector<fs::path> owned;
+        std::set<std::pair<std::uint64_t, std::uint64_t>> unlinkedRegularInodes;
         for (const auto &entry : fs::directory_iterator(path)) {
             const auto file = entry.path();
             const auto name = file.filename().string();
@@ -324,7 +430,8 @@ public:
                 owned.push_back(file);
                 continue;
             }
-            checkPrivateFile(file);
+            const auto info = statPrivateRegular(file, "Checkpoint segment is missing or unsafe");
+            unlinkedRegularInodes.emplace(info.st_dev, info.st_ino);
             if (file.extension() == ".mlb" && candidate.empty()) {
                 checkIdentity(file.stem().string(), "generation");
                 candidate = file;
@@ -350,14 +457,22 @@ public:
         }
         for (const auto &file : owned) removeStage(file);
         if (!owned.empty() && !syncDirectory(path)) ioFailure("Cannot sync reclaimed checkpoint staging");
+        return unlinkedRegularInodes;
     }
 
 private:
     fs::path directory, path;
 };
 
-void writeManifest(const fs::path &directory, const fs::path &pending, const CheckpointManifest &manifest,
-    const std::function<bool()> &cancelled, const CheckpointProgress &progress)
+struct InstalledManifest {
+    dev_t device = 0;
+    ino_t inode = 0;
+    Bytes raw;
+};
+
+InstalledManifest writeManifest(const fs::path &directory, const fs::path &pending, const CheckpointManifest &manifest,
+    const std::function<bool()> &cancelled, const CheckpointProgress &progress,
+    const std::function<void()> &beforeSwitch = {})
 {
     const auto path = directory / manifestName;
     const auto staged = pending / "manifest";
@@ -372,8 +487,14 @@ void writeManifest(const fs::path &directory, const fs::path &pending, const Che
         n += count;
     }
     if (::fsync(file.fd) != 0) ioFailure("Cannot sync staged checkpoint manifest");
+    struct stat stagedInfo{};
+    if (::fstat(file.fd, &stagedInfo) != 0 || !S_ISREG(stagedInfo.st_mode) || stagedInfo.st_uid != geteuid()
+        || (stagedInfo.st_mode & 077))
+        fail(CoreErrorCode::RecoveryRequired, "Staged checkpoint manifest is unsafe");
     if (progress) progress(CheckpointPhase::BeforeManifest);
     cancel(cancelled);
+    if (beforeSwitch) beforeSwitch();
+    (void)verifyManifestFile(staged, stagedInfo.st_dev, stagedInfo.st_ino, raw);
     if (::rename(staged.c_str(), path.c_str()) != 0) ioFailure("Cannot replace checkpoint manifest");
     if (progress) progress(CheckpointPhase::ManifestVisible);
     if (!syncDirectory(directory)) {
@@ -384,6 +505,7 @@ void writeManifest(const fs::path &directory, const fs::path &pending, const Che
             ? "Checkpoint manifest is visible but its directory sync failed"
             : "Checkpoint manifest directory sync failed and the new manifest is not visible");
     }
+    return {stagedInfo.st_dev, stagedInfo.st_ino, raw};
 }
 
 void retainManifest(const fs::path &directory, const fs::path &pending, const CheckpointManifest &manifest,
@@ -1007,7 +1129,21 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
             fail(CoreErrorCode::RecoveryRequired, "The published checkpoint belongs to a different listener");
     }
     PendingPublication pending(directory);
-    pending.reclaim(prior);
+    const auto reclaimedInodes = pending.reclaim(prior);
+    if (prior && !reclaimedInodes.empty()) {
+        // Reclaiming leftover staging hard links after an interrupted publish
+        // updates st_ctime on the already-verified segment inode without altering its content.
+        for (auto &[path, version] : work.outcome.verifiedFiles) {
+            const auto updated = scanPathWitness(path.native());
+            if (!updated) fail(CoreErrorCode::RecoveryRequired, "A checkpoint file is unavailable");
+            if (*updated == version) continue;
+            if (!reclaimedInodes.contains({version.device, version.inode})
+                || updated->device != version.device || updated->inode != version.inode
+                || updated->signature != version.signature)
+                fail(CoreErrorCode::RecoveryRequired, "Checkpoint files changed during verification");
+            version = *updated;
+        }
+    }
     const auto priorVerify = Clock::now() - verifyStart;
     const bool compact = work.mode == CheckpointMode::Compact;
     const bool rollover = work.mode == CheckpointMode::Rollover && prior && prior->segments.size() == maxSegments;
@@ -1097,6 +1233,9 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
     metrics.verify = std::chrono::duration_cast<std::chrono::milliseconds>(priorVerify + (Clock::now() - candidateVerify));
     metrics.serializedBytes = stageContext->report.stagedBytes;
     const auto &tip = next.segments.back();
+    const auto [stagedRawSha256, stagedRawBytes] = hashStream(stage->rewind(), stop);
+    if (stagedRawBytes != metrics.serializedBytes)
+        fail(CoreErrorCode::RecoveryRequired, "Staged checkpoint segment size disagrees with verification");
     metrics.scratchBytes = std::max(metrics.scratchBytes, inventory.bytes());
     requireDirectory(work.root, work.rootIdentity);
     if (prior) retainManifest(directory, pending.folder(), *prior, stop);
@@ -1104,24 +1243,56 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
     cancel(stop);
     requireDirectory(work.root, work.rootIdentity);
     stage->publish();
+    const auto candidatePath = segmentPath(pending.folder(), tip);
+    const auto publishedPath = segmentPath(directory, tip);
+    const auto stagedInfo = statPrivateRegular(candidatePath, "Staged checkpoint segment is missing or unsafe");
+    if (stagedInfo.st_size < 0 || static_cast<std::uint64_t>(stagedInfo.st_size) != stagedRawBytes)
+        fail(CoreErrorCode::RecoveryRequired, "Staged checkpoint segment changed before publication");
     if (work.progress) work.progress(CheckpointPhase::SegmentStaged);
     requireDirectory(work.root, work.rootIdentity);
+    {
+        const auto currentCandidate = statPrivateRegular(candidatePath, "Staged checkpoint segment is missing or unsafe");
+        if (currentCandidate.st_dev != stagedInfo.st_dev || currentCandidate.st_ino != stagedInfo.st_ino)
+            fail(CoreErrorCode::RecoveryRequired, "Staged checkpoint segment was replaced before publication");
+    }
     pending.linkSegment(tip, prior);
     if (work.progress) work.progress(CheckpointPhase::SegmentDurable);
     next.completedAtMs = now();
-    writeManifest(directory, pending.folder(), next, stop, [&](CheckpointPhase phase) {
+    const auto verifyRetainedSegments = [&](std::map<fs::path, ScanReadWitness> *out) {
+        for (std::size_t i = 0; i + 1 < next.segments.size(); ++i) {
+            const auto path = segmentPath(directory, next.segments[i]);
+            const auto priorVersion = work.outcome.verifiedFiles.find(path);
+            const auto currentVersion = scanPathWitness(path.native());
+            if (priorVersion == work.outcome.verifiedFiles.end() || !currentVersion
+                || priorVersion->second != *currentVersion)
+                fail(CoreErrorCode::RecoveryRequired, "A retained checkpoint segment changed during publication");
+            if (out) out->emplace(path, *currentVersion);
+        }
+    };
+    const auto installedManifest = writeManifest(directory, pending.folder(), next, stop, [&](CheckpointPhase phase) {
         if (work.progress) work.progress(phase);
         requireDirectory(work.root, work.rootIdentity);
+    }, [&] {
+        // Bind the published segment name to the staged inode and verified bytes
+        // before switching current.cbor so a mutation cannot become Current.
+        requireDirectory(work.root, work.rootIdentity);
+        const auto currentCandidate = statPrivateRegular(candidatePath, "Staged checkpoint segment is missing or unsafe");
+        if (currentCandidate.st_dev != stagedInfo.st_dev || currentCandidate.st_ino != stagedInfo.st_ino)
+            fail(CoreErrorCode::RecoveryRequired, "Staged checkpoint segment was replaced before publication");
+        verifyRetainedSegments(nullptr);
+        (void)verifyPublishedSegment(publishedPath, stagedInfo.st_dev, stagedInfo.st_ino,
+            stagedRawBytes, stagedRawSha256, stop);
     });
     work.outcome.published = true;
+    stage.reset();
     pending.reclaim(next);
-    auto published = checkpointFileVersions(directory, next);
-    for (const auto &segment : next.segments) {
-        const auto path = segmentPath(directory, segment);
-        const auto priorVersion = work.outcome.verifiedFiles.find(path);
-        if (priorVersion != work.outcome.verifiedFiles.end() && priorVersion->second != published.at(path))
-            fail(CoreErrorCode::RecoveryRequired, "A retained checkpoint segment changed during publication");
-    }
+    requireDirectory(work.root, work.rootIdentity);
+    std::map<fs::path, ScanReadWitness> published;
+    published.emplace(directory / manifestName, verifyManifestFile(
+        directory / manifestName, installedManifest.device, installedManifest.inode, installedManifest.raw));
+    verifyRetainedSegments(&published);
+    published.emplace(publishedPath, verifyPublishedSegment(
+        publishedPath, stagedInfo.st_dev, stagedInfo.st_ino, stagedRawBytes, stagedRawSha256, stop));
     work.outcome.verifiedFiles = std::move(published);
 }
 
