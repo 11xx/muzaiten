@@ -142,6 +142,25 @@ private slots:
         QVERIFY(PrivateAudioGraph::waitFor([&] { return m_graph->streams().isEmpty(); }));
     }
 
+    // Observing no playback stream must be distinguishable from observing an
+    // untargeted playback stream.
+    void requestedTargetDistinguishesAbsentStreamFromUntargetedStream()
+    {
+        QVERIFY(m_graph->streams().isEmpty());
+        QVERIFY(!m_graph->requestedTarget(150).has_value());
+
+        GStreamerPlaybackBackend backend;
+        backend.setProfile(pulseProfile());
+        backend.play(url("long-a"));
+        QCOMPARE(awaitRoute(m_main), m_main);
+        QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
+
+        const auto target = m_graph->requestedTarget();
+        QVERIFY2(target.has_value(), "expected an active playback stream");
+        QCOMPARE(*target, QString());
+        backend.stop();
+    }
+
     // A stream the session manager moved to a fallback while its sink was
     // missing must not carry that fallback into the next stream the app opens:
     // once the sink returns, playback goes back to it.
@@ -163,7 +182,9 @@ private slots:
             const int index = m_graph->streamIndex();
             return index >= 0 && index != fallbackStream;
         }, 8000));
-        QCOMPARE(m_graph->requestedTarget(), QString());
+        const auto target = m_graph->requestedTarget();
+        QVERIFY2(target.has_value(), "expected an active playback stream");
+        QCOMPARE(*target, QString());
 
         m_modules.insert(m_main, m_graph->addSink(m_main));
         QCOMPARE(awaitRoute(m_main), m_main);
@@ -194,7 +215,9 @@ private slots:
             const int index = m_graph->streamIndex();
             return index >= 0 && index != fallbackStream;
         }, 8000));
-        QCOMPARE(m_graph->requestedTarget(), QString());
+        const auto target = m_graph->requestedTarget();
+        QVERIFY2(target.has_value(), "expected an active playback stream");
+        QCOMPARE(*target, QString());
 
         m_modules.insert(m_main, m_graph->addSink(m_main));
         QCOMPARE(awaitRoute(m_main), m_main);
@@ -237,7 +260,9 @@ private slots:
         backend.resume();
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
         QCOMPARE(awaitRoute(m_other), m_other);
-        QCOMPARE(m_graph->requestedTarget(), QString());
+        const auto target = m_graph->requestedTarget();
+        QVERIFY2(target.has_value(), "expected an active playback stream");
+        QCOMPARE(*target, QString());
         QVERIFY(m_graph->carriesAudio(m_other));
         QCOMPARE(errors.count(), 0);
         backend.stop();
@@ -260,7 +285,9 @@ private slots:
         backend.prepareNext(url("long-16k"));
         QCOMPARE(awaitRoute(virtualSink), virtualSink);
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
-        QCOMPARE(m_graph->requestedTarget(), virtualSink);
+        const auto initialTarget = m_graph->requestedTarget();
+        QVERIFY2(initialTarget.has_value(), "expected an active playback stream");
+        QCOMPARE(*initialTarget, virtualSink);
         QCOMPARE(backend.outputStatus().route, OutputStatus::Route::Preferred);
         QCOMPARE(backend.outputStatus().preferredLabel, QStringLiteral("Virtual mix"));
         QVERIFY(m_graph->carriesAudio(virtualSink));
@@ -282,7 +309,9 @@ private slots:
             return index >= 0 && index != firstStream;
         }, 8000));
         QCOMPARE(awaitRoute(virtualSink), virtualSink);
-        QCOMPARE(m_graph->requestedTarget(), virtualSink);
+        const auto reopenedTarget = m_graph->requestedTarget();
+        QVERIFY2(reopenedTarget.has_value(), "expected an active playback stream");
+        QCOMPARE(*reopenedTarget, virtualSink);
         QCOMPARE(adopted.count(), 0);
         QCOMPARE(errors.count(), 0);
         backend.stop();
@@ -467,7 +496,9 @@ private slots:
         QVERIFY(QTest::qWaitFor([&] { return m_graph->streams().isEmpty(); }, 8000));
         backend.resume();
         QCOMPARE(awaitRoute(m_other), m_other);
-        QCOMPARE(m_graph->requestedTarget(), m_other);
+        const auto target = m_graph->requestedTarget();
+        QVERIFY2(target.has_value(), "expected an active playback stream");
+        QCOMPARE(*target, m_other);
         backend.stop();
     }
 
@@ -508,7 +539,9 @@ private slots:
             const int index = m_graph->streamIndex();
             return index >= 0 && index != movedStream;
         }));
-        QCOMPARE(m_graph->requestedTarget(), m_other);
+        const auto target = m_graph->requestedTarget();
+        QVERIFY2(target.has_value(), "expected an active playback stream");
+        QCOMPARE(*target, m_other);
         QVERIFY(PrivateAudioGraph::waitFor([&] { return m_graph->route() == m_other; }));
 
         QTRY_COMPARE_WITH_TIMEOUT(adopted.count(), 1, 5000);
@@ -544,7 +577,9 @@ private slots:
             const int index = m_graph->streamIndex();
             return index >= 0 && index != movedStream;
         }, 6000));
-        QCOMPARE(m_graph->requestedTarget(), m_other);
+        const auto target = m_graph->requestedTarget();
+        QVERIFY2(target.has_value(), "expected an active playback stream");
+        QCOMPARE(*target, m_other);
         QVERIFY(PrivateAudioGraph::waitFor([&] { return m_graph->route() == m_other; }));
 
         QTRY_COMPARE_WITH_TIMEOUT(adopted.count(), 1, 5000);
@@ -739,7 +774,9 @@ private slots:
         QCOMPARE(backend.outputStatus().preferredEndpoint, chosen);
         backend.play(url("long-b"));
         QCOMPARE(awaitRoute(chosen), chosen);
-        QCOMPARE(m_graph->requestedTarget(), chosen);
+        const auto target = m_graph->requestedTarget();
+        QVERIFY2(target.has_value(), "expected an active playback stream");
+        QCOMPARE(*target, chosen);
         QTest::qWait(1500);
         QCOMPARE(adopted.count(), 0);
         QCOMPARE(m_graph->route(), chosen);

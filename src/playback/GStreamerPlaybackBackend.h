@@ -109,12 +109,13 @@ private:
     void queuePositionRestore(qint64 positionMs);
     void clearNativePositionRestore();
     // Terminal failure of a held-position restore (the transition deadline
-    // passed, the source refused the seek, or the pipeline errored). The stream
-    // is released like a soft pause at the latest requested position and any
-    // output wait is dropped. A direct resume() retries the restore there; the
-    // player's Play and Toggle in Error restart the current track from its
-    // beginning instead (PlayerCore::playAt). Publishes Error and returns; the
-    // caller must not publish the state it was handling.
+    // passed, the restore seek timed out or was refused, or the pipeline
+    // errored). The stream is released like a soft pause at the latest
+    // requested position and any output wait is dropped. A direct resume()
+    // retries the restore there; the player's Play and Toggle in Error restart
+    // the current track from its beginning instead (PlayerCore::playAt).
+    // Publishes Error and returns; the caller must not publish the state it was
+    // handling.
     void failPositionRestore(const QString &message);
     // The state a terminal restore failure leaves: soft-paused in Error. Loads,
     // resumes, stops and profile rebuilds leave it.

@@ -126,13 +126,14 @@ public:
     void pause() override { setState(State::Paused); }
     void resume() override { setState(State::Playing); }
     void stop() override { noteTransportRequest(); m_source.clear(); setState(State::Stopped); }
-    void seek(qint64 position) override { noteTransportRequest(); m_position = position; emit positionChanged(position); }
+    void seek(qint64 position) override { noteTransportRequest(); m_position = position; seeks.push_back(position); emit positionChanged(position); }
     void setVolume(double) override {}
     State state() const override { return m_state; }
     bool hasSource() const override { return !m_source.isEmpty(); }
     qint64 position() const override { return m_position; }
     qint64 duration() const override { return 180000; }
     DsdSupport dsdSupport() const override { return {true, true}; }
+    QVector<qint64> seeks;
 private:
     void setState(State state) { m_state = state; emit stateChanged(state); }
     PlaybackProfile m_profile;
@@ -274,6 +275,113 @@ private slots:
         QCOMPARE(restored.client()->snapshot().pendingDsdTakeover->device, QStringLiteral("hw:999"));
         QTRY_VERIFY(restored.window()->statusBar()->currentMessage().contains(QStringLiteral("DSD needs")));
         QCOMPARE(core.player()->queueIndex(), 0);
+    }
+
+    void startupDsdTakeoverAcceptanceSettlesResumeAndScrobblers_data()
+    {
+        QTest::addColumn<bool>("savedPlaying");
+        QTest::newRow("playing") << true;
+        QTest::newRow("paused") << false;
+    }
+
+    // Accepting a startup DSD takeover with a saved position must settle
+    // PlaybackStateKeeper once (seeking, resuming scrobblers, signaling
+    // settlement, and saving state) without a competing PlayerCore seek timer.
+    void startupDsdTakeoverAcceptanceSettlesResumeAndScrobblers()
+    {
+        QFETCH(bool, savedPlaying);
+        FakeAudioGraph graph;
+        graph.cards = {{42, 999, QStringLiteral("test-startup-dsd-accept"), QStringLiteral("Test DSD card")}};
+        Track dsd;
+        dsd.path = m_stateRoot.filePath(QStringLiteral("startup-accept.wav"));
+        dsd.filename = QStringLiteral("startup-accept.wav");
+        dsd.codec = QStringLiteral("dsf");
+        dsd.durationMs = 180000;
+        QVERIFY(writeSilentWav(dsd.path));
+        Track next;
+        next.path = m_stateRoot.filePath(QStringLiteral("next-accept.wav"));
+        next.filename = QStringLiteral("next-accept.wav");
+        next.codec = QStringLiteral("wav");
+        QVERIFY(writeSilentWav(next.path));
+        {
+            NavigationFixture saved([] { return new DsdPlayback; });
+            QVERIFY(saved.start());
+            auto &core = saved.core();
+            PlaybackProfile profile;
+            profile.allowResample = false;
+            profile.deviceId = graph.cards.first().stableId;
+            profile.device = QStringLiteral("hw:999");
+            core.outputController()->initializeProfile(profile);
+            QVERIFY(core.saveActivePlaybackProfile(profile));
+            core.player()->resetQueue({dsd, next}, 0);
+            core.queueSession()->saveQueueState();
+            core.playbackStateKeeper()->shutdown();
+            const QJsonObject playback{{QStringLiteral("queueIndex"), 0},
+                                       {QStringLiteral("trackPath"), dsd.path},
+                                       {QStringLiteral("positionMs"), QStringLiteral("42000")},
+                                       {QStringLiteral("state"), savedPlaying ? QStringLiteral("playing") : QStringLiteral("paused")}};
+            QVERIFY(core.settings()->setSetting(QStringLiteral("playback.state"),
+                QString::fromUtf8(QJsonDocument(playback).toJson(QJsonDocument::Compact))));
+            QVERIFY(flushMirror(core.settings()->mirror()));
+            QVERIFY(flushMirror(core.database()->settingsMirror()));
+        }
+
+        DsdPlayback *dsdBackend = nullptr;
+        NavigationFixture restored([&dsdBackend] {
+            dsdBackend = new DsdPlayback;
+            return dsdBackend;
+        });
+        QVERIFY(restored.start());
+        auto &core = restored.core();
+        QVERIFY(dsdBackend != nullptr);
+        QTRY_VERIFY(core.player()->pendingDsdTakeoverRequest().has_value());
+        QCOMPARE(core.player()->pendingDsdTakeoverRequest()->resumePositionMs, qint64{42000});
+
+        // Waiting past the 250 ms settle delay before the window opens must not
+        // prematurely settle or overwrite the saved playback state.
+        QTest::qWait(350);
+        QVERIFY(dsdBackend->seeks.isEmpty());
+        const auto savedWhileWaiting = QJsonDocument::fromJson(
+            core.settings()->setting(QStringLiteral("playback.state")).toUtf8()).object();
+        QCOMPARE(savedWhileWaiting.value(QStringLiteral("positionMs")).toString(), QStringLiteral("42000"));
+        QCOMPARE(savedWhileWaiting.value(QStringLiteral("state")).toString(),
+                 savedPlaying ? QStringLiteral("playing") : QStringLiteral("paused"));
+
+        QSignalSpy scrobblers(core.playbackStateKeeper(), &PlaybackStateKeeper::resumeScrobblers);
+        QSignalSpy positionRestored(core.playbackStateKeeper(), &PlaybackStateKeeper::positionRestored);
+        QSignalSpy settled(core.playbackStateKeeper(), &PlaybackStateKeeper::resumeSettled);
+
+        restored.shell().showWindow();
+        QVERIFY(restored.window() != nullptr);
+        QVERIFY(restored.drain());
+        QTRY_VERIFY(restored.window()->m_dsdTakeoverPromptActive);
+
+        restored.window()->resolveDsdTakeoverPrompt(/*accepted=*/true);
+        QVERIFY(restored.drain());
+
+        QTRY_COMPARE_WITH_TIMEOUT(settled.count(), 1, 5000);
+        QCOMPARE(positionRestored.count(), 1);
+        QCOMPARE(positionRestored.first().at(0).toLongLong(), qint64{42000});
+        QCOMPARE(scrobblers.count(), 1);
+        QCOMPARE(scrobblers.first().at(0).value<Track>().path, dsd.path);
+        QCOMPARE(scrobblers.first().at(1).toLongLong(), qint64{42000});
+        QCOMPARE(scrobblers.first().at(2).toBool(), savedPlaying);
+        QCOMPARE(settled.first().at(0).toBool(), true);
+        QCOMPARE(settled.first().at(1).toString(), dsd.path);
+        QCOMPARE(core.backend()->state(),
+                 savedPlaying ? PlaybackBackend::State::Playing : PlaybackBackend::State::Paused);
+        QCOMPARE(core.backend()->position(), qint64{42000});
+        QCOMPARE(dsdBackend->seeks, QVector<qint64>({42000}));
+
+        // Confirm no late second seek fires after settlement.
+        QTest::qWait(350);
+        QCOMPARE(dsdBackend->seeks, QVector<qint64>({42000}));
+        QCOMPARE(scrobblers.count(), 1);
+        const auto savedAfterAccept = QJsonDocument::fromJson(
+            core.settings()->setting(QStringLiteral("playback.state")).toUtf8()).object();
+        QCOMPARE(savedAfterAccept.value(QStringLiteral("positionMs")).toString(), QStringLiteral("42000"));
+        QCOMPARE(savedAfterAccept.value(QStringLiteral("state")).toString(),
+                 savedPlaying ? QStringLiteral("playing") : QStringLiteral("paused"));
     }
 
     // A degraded optional store is reported in the window on open when no DSD

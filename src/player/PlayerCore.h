@@ -161,7 +161,10 @@ public:
     // callbacks are harmless: they become no-ops after a different track starts.
     void resolveDsdTakeover(bool accepted);
     std::optional<DsdTakeoverRequest> pendingDsdTakeoverRequest() const;
-    bool setPendingDsdResumePosition(qint64 positionMs);
+    // Records the saved position for a deferred DSD takeover. When seekOnResolve
+    // is false, an external resume coordinator (PlaybackStateKeeper) owns the
+    // post-start seek and settlement rather than resolveDsdTakeover().
+    bool setPendingDsdResumePosition(qint64 positionMs, bool seekOnResolve = true);
 
     // -- queue mutation ------------------------------------------------------
     void appendAndPlay(const Track &track);
@@ -422,6 +425,7 @@ private:
         bool notifyScrobbler = true;
         bool startPaused = false;
         qint64 resumePositionMs = 0;
+        bool seekOnResolve = true;
     };
     PendingDsdTakeover m_pendingDsdTakeover;
     // Set after a declined/timed-out prompt. Native DSD tracks are then skipped

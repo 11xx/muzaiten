@@ -231,11 +231,13 @@ private slots:
     void queueShuffleNextRepicksPreparedRow();
     void preparedPullYieldsToReplacedQueue();
     void preparedPullYieldsToLoweredPercent();
+    void raisedShufflePercentReplacesGaplessPreload();
     void preparedPullYieldsToShuffleModeChange();
     void preparedPullYieldsToMissingTrack();
     void providerInstalledAfterPreparingIsConsulted();
     void dsdTakeoverDefersThenStartsNatively();
     void deferredDsdTakeoverRestoresSavedPosition();
+    void deferredDsdTakeoverWithoutAutoSeekLeavesTransportToCaller();
     void declinedDsdSkipsContiguousBlockUntilPlaybackStarts();
     void stopAfterStartsUnarmed();
     void stopAfterDeadlineExpiresAfterShortDuration();
@@ -1052,6 +1054,32 @@ void PlayerCoreTest::deferredDsdTakeoverRestoresSavedPosition()
     QCOMPARE(m_backend->lastSeekMs, qint64{-1});
     QTRY_COMPARE_WITH_TIMEOUT(m_backend->lastSeekMs, qint64{42000}, 1000);
     QVERIFY(!m_core->pendingDsdTakeoverRequest().has_value());
+}
+
+void PlayerCoreTest::deferredDsdTakeoverWithoutAutoSeekLeavesTransportToCaller()
+{
+    Track dsd = makeTrack(QStringLiteral("/music/restore-external.dsf"));
+    dsd.codec = QStringLiteral("dsf");
+    m_core->resetQueue({dsd});
+    m_core->setPlaybackStartPlanner([](const Track &) {
+        PlayerCore::PlaybackStartPlan plan;
+        plan.action = PlayerCore::PlaybackStartPlan::Action::DeferForDsdTakeover;
+        plan.device = QStringLiteral("hw:999");
+        return plan;
+    });
+
+    m_core->playAt(0, false, true, false);
+    QVERIFY(m_core->setPendingDsdResumePosition(42000, /*seekOnResolve=*/false));
+    const auto pending = m_core->pendingDsdTakeoverRequest();
+    QVERIFY(pending.has_value());
+    QCOMPARE(pending->resumePositionMs, qint64{42000});
+
+    m_core->resolveDsdTakeover(true);
+    QCOMPARE(m_backend->loadedPausedUrls.size(), 1);
+    const quint64 requestsAfterStart = m_backend->transportRequests();
+    QTest::qWait(350);
+    QCOMPARE(m_backend->lastSeekMs, qint64{-1});
+    QCOMPARE(m_backend->transportRequests(), requestsAfterStart);
 }
 
 void PlayerCoreTest::declinedDsdSkipsContiguousBlockUntilPlaybackStarts()
@@ -2270,6 +2298,82 @@ void PlayerCoreTest::preparedPullYieldsToLoweredPercent()
 
     QCOMPARE(m_core->currentTrack().path, QStringLiteral("/b"));
     QCOMPARE(m_core->queue().size(), 2);
+}
+
+void PlayerCoreTest::raisedShufflePercentReplacesGaplessPreload()
+{
+    // Library shuffle: raising 0% -> 100% must clear the preloaded queue track
+    // so both natural gapless boundaries and manual Next apply the new chance
+    // with a single provider draw.
+    m_core->resetQueue(makeTracks({"/a", "/b"}));
+    QStringList proposed;
+    installCountingLibraryProvider(proposed);
+    m_core->setShuffleMode(ShuffleMode::Library);
+    m_core->setLibraryShufflePercent(0);
+    m_core->playAt(0);
+    QCOMPARE(m_backend->preparedUrls.last(), QUrl::fromLocalFile("/b"));
+    QVERIFY(proposed.isEmpty());
+
+    m_core->setLibraryShufflePercent(100);
+    QVERIFY(m_backend->preparedUrls.last().isEmpty());
+    QCOMPARE(proposed, QStringList{"/lib-1"});
+
+    endTrackNaturally();
+    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/lib-1"));
+    QCOMPARE(m_core->queue().size(), 3);
+    QCOMPARE(proposed, (QStringList{"/lib-1", "/lib-2"}));
+
+    // Lowering 100% -> 0% re-preloads an in-queue row for a natural transition
+    // without drawing again.
+    m_core->setLibraryShufflePercent(0);
+    QCOMPARE(m_backend->preparedUrls.last(), QUrl::fromLocalFile("/b"));
+    endTrackNaturally();
+    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/b"));
+    QCOMPARE(m_core->queue().size(), 3);
+    QCOMPARE(proposed, (QStringList{"/lib-1", "/lib-2"}));
+
+    // Manual Next parity on 0% -> 100%.
+    proposed.clear();
+    m_core->resetQueue(makeTracks({"/a", "/b"}));
+    m_core->setShuffleMode(ShuffleMode::Library);
+    m_core->setLibraryShufflePercent(0);
+    m_core->playAt(0);
+    QCOMPARE(m_backend->preparedUrls.last(), QUrl::fromLocalFile("/b"));
+    m_core->setLibraryShufflePercent(100);
+    m_core->next();
+    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/lib-1"));
+    QCOMPARE(proposed, (QStringList{"/lib-1", "/lib-2"}));
+
+    // Radio shuffle: raising 0% -> 100% must clear the preloaded queue track
+    // and commit the radio pick at the natural boundary.
+    QStringList radioProposed;
+    QStringList radioCommitted;
+    m_core->resetQueue(makeTracks({"/a", "/b"}));
+    m_core->setRadioProvider(
+        [&radioProposed](int, const QSet<QString> &) {
+            radioProposed.push_back(QStringLiteral("/radio-%1").arg(radioProposed.size() + 1));
+            return QVector<Track>{makeTrack(radioProposed.last())};
+        },
+        [&radioCommitted](const Track &pick) {
+            radioCommitted.push_back(pick.path);
+            return true;
+        });
+    m_core->setShuffleMode(ShuffleMode::Radio);
+    m_core->setRadioShufflePercent(0);
+    m_core->playAt(0);
+    QCOMPARE(m_backend->preparedUrls.last(), QUrl::fromLocalFile("/b"));
+    QVERIFY(radioProposed.isEmpty());
+
+    m_core->setRadioShufflePercent(100);
+    QVERIFY(m_backend->preparedUrls.last().isEmpty());
+    QCOMPARE(radioProposed, QStringList{"/radio-1"});
+    QVERIFY(radioCommitted.isEmpty());
+
+    endTrackNaturally();
+    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/radio-1"));
+    QCOMPARE(m_core->queue().size(), 3);
+    QCOMPARE(radioProposed, (QStringList{"/radio-1", "/radio-2"}));
+    QCOMPARE(radioCommitted, QStringList{"/radio-1"});
 }
 
 void PlayerCoreTest::preparedPullYieldsToShuffleModeChange()

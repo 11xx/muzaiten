@@ -19,6 +19,7 @@
 
 #include <csignal>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include <signal.h>
@@ -192,12 +193,12 @@ public:
 
     // The target the playback stream requested when it was created (its
     // node's target.object property), as distinct from where it is linked.
-    // Waits up to |ms| for a stream to exist: the sink element closes and
-    // reopens its stream at a format probe or change, and none is open in
-    // between.
-    QString requestedTarget(int ms = 3000) const
+    // Returns std::nullopt when no playback stream is observed within |ms| (the
+    // sink element closes and reopens its stream at a format probe or change),
+    // and an empty string when an observed stream carries no explicit target.
+    std::optional<QString> requestedTarget(int ms = 3000) const
     {
-        QString target;
+        std::optional<QString> target;
         waitFor([&] {
             const QJsonArray objects = QJsonDocument::fromJson(run({QStringLiteral("pw-dump")}).toUtf8()).array();
             for (const QJsonValue &value : objects) {

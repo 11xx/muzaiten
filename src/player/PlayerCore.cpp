@@ -773,12 +773,12 @@ void PlayerCore::resolveDsdTakeover(bool accepted)
     plan.action = PlaybackStartPlan::Action::NativeDsd;
     plan.device = pending.device;
     startTrack(pending.track, pending.playbackPath, pending.notifyScrobbler, pending.startPaused, plan);
-    if (pending.resumePositionMs > 0) {
+    if (pending.seekOnResolve && pending.resumePositionMs > 0) {
         const quint64 transportRequests = m_backend->transportRequests();
         QTimer::singleShot(250, this, [this, pending, transportRequests]() {
             if (m_currentTrack.path == pending.track.path
                 && m_backend->transportRequests() == transportRequests) {
-                m_backend->seek(pending.resumePositionMs);
+                seekTo(pending.resumePositionMs);
             }
         });
     }
@@ -791,10 +791,11 @@ std::optional<PlayerCore::DsdTakeoverRequest> PlayerCore::pendingDsdTakeoverRequ
                               m_pendingDsdTakeover.resumePositionMs};
 }
 
-bool PlayerCore::setPendingDsdResumePosition(qint64 positionMs)
+bool PlayerCore::setPendingDsdResumePosition(qint64 positionMs, bool seekOnResolve)
 {
     if (!m_pendingDsdTakeover.active) return false;
     m_pendingDsdTakeover.resumePositionMs = std::max<qint64>(0, positionMs);
+    m_pendingDsdTakeover.seekOnResolve = seekOnResolve;
     return true;
 }
 
@@ -1837,8 +1838,18 @@ void PlayerCore::setLibraryShufflePercent(int percent)
     if (m_libraryShufflePercent == percent) {
         return;
     }
+    const auto affectsActive = [this] {
+        return m_shuffleMode == ShuffleMode::Library && !m_radioActive
+            && m_queueIndex >= 0 && m_backend->hasSource();
+    };
+    if (affectsActive()) {
+        m_backend->stabilizeGaplessHandoff();
+    }
     m_libraryShufflePercent = percent;
     emit libraryShufflePercentChanged(m_libraryShufflePercent);
+    if (affectsActive()) {
+        prepareNext();
+    }
 }
 
 void PlayerCore::setRadioShufflePercent(int percent)
@@ -1847,8 +1858,18 @@ void PlayerCore::setRadioShufflePercent(int percent)
     if (m_radioShufflePercent == percent) {
         return;
     }
+    const auto affectsActive = [this] {
+        return m_shuffleMode == ShuffleMode::Radio && !m_radioActive
+            && m_queueIndex >= 0 && m_backend->hasSource();
+    };
+    if (affectsActive()) {
+        m_backend->stabilizeGaplessHandoff();
+    }
     m_radioShufflePercent = percent;
     emit radioShufflePercentChanged(m_radioShufflePercent);
+    if (affectsActive()) {
+        prepareNext();
+    }
 }
 
 void PlayerCore::setRadioActive(bool active)
@@ -2158,11 +2179,12 @@ void PlayerCore::onPreparedTrackStarted()
     const int target = m_preparedNext.index;
     const bool targetMatches = target >= 0 && target < m_queue.size()
         && m_queue.at(target).queueOccurrenceId == m_preparedOccurrenceId;
-    if (!targetMatches || m_preparedSourceGeneration != m_prepareNextGeneration
+    const bool contextMatches = m_preparedContext && *m_preparedContext == decisionContext();
+    if (!targetMatches || !contextMatches || m_preparedSourceGeneration != m_prepareNextGeneration
         || m_preparedLeaseInvalidated || !sourceUsable(m_preparedSource)) {
         releasePreparedLease();
         m_backend->stop();
-        if (!targetMatches || m_preparedSourceGeneration != m_prepareNextGeneration) {
+        if (!targetMatches || !contextMatches || m_preparedSourceGeneration != m_prepareNextGeneration) {
             m_preparedNext = {};
             m_preparedContext.reset();
         }

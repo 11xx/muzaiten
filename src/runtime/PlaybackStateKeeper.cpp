@@ -42,14 +42,24 @@ PlaybackStateKeeper::PlaybackStateKeeper(PlayerCore &player, PlaybackBackend &ba
     connect(&m_player, &PlayerCore::currentIndexChanged, this, [this] {
         if (!m_issuingResume) invalidateResume();
     });
-    connect(&m_player, &PlayerCore::currentTrackChanged, this, [this] { schedule(); });
+    connect(&m_player, &PlayerCore::trackStartSkipped, this, [this](const Track &track) {
+        if (m_resume && m_resume->path == track.path) invalidateResume();
+    });
     connect(&m_player, &PlayerCore::currentTrackChanged, this, [this](const Track &track) {
+        schedule();
         if (!m_resume || m_resume->generation != m_resumeGeneration || m_resume->path != track.path
-            || m_resume->index != m_player.queueIndex() || m_player.currentTrack().path != track.path) return;
+            || m_resume->index != m_player.queueIndex() || m_player.currentTrack().path != track.path
+            || m_player.pendingDsdTakeoverRequest()) return;
         const auto intent = *m_resume;
         m_resume.reset();
-        settleResume(intent);
-    }, Qt::QueuedConnection);
+        // Queue settlement past the synchronous backend play/loadPaused call so
+        // settleResume captures the started source's transport request count.
+        QMetaObject::invokeMethod(this, [this, intent] {
+            if (intent.generation != m_resumeGeneration || intent.path != m_player.currentTrack().path
+                || intent.index != m_player.queueIndex()) return;
+            settleResume(intent);
+        }, Qt::QueuedConnection);
+    });
     connect(&m_backend, &PlaybackBackend::stateChanged, this, [this] { schedule(); });
     connect(&m_backend, &PlaybackBackend::positionChanged, this, [this] { schedule(); });
 }
@@ -116,7 +126,8 @@ void PlaybackStateKeeper::resumeAt(int queueIndex, qint64 positionMs, bool playi
     m_resume = ResumeIntent{queueIndex,m_player.queue().at(queueIndex).path,positionMs,playing,settleDelayMs,generation};
     m_issuingResume = true;
     m_player.playAt(queueIndex, false, !playing);
-    if (m_player.pendingDsdTakeoverRequest()) m_player.setPendingDsdResumePosition(positionMs);
+    if (m_player.pendingDsdTakeoverRequest())
+        m_player.setPendingDsdResumePosition(positionMs, /*seekOnResolve=*/false);
     m_issuingResume = false;
 }
 

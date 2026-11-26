@@ -558,6 +558,187 @@ private slots:
         backend.stop();
     }
 
+    // A stalled flushing seek during a native PipeWire restore must fail closed
+    // instead of reloading on every watchdog tick (which would extend the
+    // transition deadline indefinitely and flip play/pause intent).
+    void nativeRestoreSeekWatchdogFailsClosed_data()
+    {
+        QTest::addColumn<bool>("pauseDuringRestore");
+        QTest::addColumn<bool>("releaseOnPause");
+        QTest::newRow("resume-from-soft-pause") << false << true;
+        QTest::newRow("pause-during-restore-release") << true << true;
+        QTest::newRow("pause-during-restore-keep-open") << true << false;
+    }
+
+    void nativeRestoreSeekWatchdogFailsClosed()
+    {
+        QFETCH(bool, pauseDuringRestore);
+        QFETCH(bool, releaseOnPause);
+        QTemporaryDir dir;
+        const QString tone = dir.filePath(QStringLiteral("watchdog.wav"));
+        QVERIFY(writeToneWav(tone, 440.0, 30'000));
+        GStreamerPlaybackBackend backend;
+        PlaybackProfile profile;
+        profile.releaseSinkOnPause = releaseOnPause;
+        backend.setProfile(profile);
+        backend.play(QUrl::fromLocalFile(tone));
+        QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(backend.position() >= 1500, 3000);
+        QSignalSpy errors(&backend, &PlaybackBackend::errorOccurred);
+
+        qint64 expectedOwed = 0;
+        if (pauseDuringRestore) {
+            backend.m_sinkFactory = QStringLiteral("pipewiresink");
+            backend.reloadCurrentAtPosition(5000, PlaybackBackend::State::Playing);
+            expectedOwed = 5000;
+        } else {
+            backend.pause();
+            backend.m_sinkFactory = QStringLiteral("pipewiresink");
+            backend.seek(5000);
+            backend.resume();
+            expectedOwed = 6500;
+        }
+        QVERIFY(backend.m_nativePositionRestore);
+
+        // Drive preroll to PLAYING so GST_MESSAGE_STATE_CHANGED arms issueSeek()
+        // and the seek watchdog while m_nativePositionRestore is active.
+        GstState current = GST_STATE_NULL;
+        gst_element_get_state(backend.m_playbin, &current, nullptr, 3 * GST_SECOND);
+        QCOMPARE(current, GST_STATE_PAUSED);
+        GstMessage *prerolled = gst_message_new_async_done(GST_OBJECT(backend.m_playbin),
+                                                           GST_CLOCK_TIME_NONE);
+        backend.handleMessage(prerolled);
+        gst_message_unref(prerolled);
+        gst_element_get_state(backend.m_playbin, &current, nullptr, 3 * GST_SECOND);
+        QCOMPARE(current, GST_STATE_PLAYING);
+        GstMessage *started = gst_message_new_state_changed(GST_OBJECT(backend.m_playbin),
+                                                            GST_STATE_PAUSED,
+                                                            GST_STATE_PLAYING,
+                                                            GST_STATE_VOID_PENDING);
+        backend.handleMessage(started);
+        gst_message_unref(started);
+        QVERIFY(backend.m_seekInFlight);
+        QVERIFY(backend.m_nativePositionRestore);
+        QVERIFY(backend.m_seekWatchdog.isActive());
+
+        if (pauseDuringRestore) {
+            backend.pause();
+            QCOMPARE(backend.m_targetState, PlaybackBackend::State::Paused);
+            QCOMPARE(backend.m_nativeRestoreRelease, releaseOnPause);
+        } else {
+            backend.seek(expectedOwed);
+            QCOMPARE(backend.m_queuedSeekMs, expectedOwed);
+        }
+
+        backend.handleSeekWatchdogTimeout();
+
+        QCOMPARE(errors.count(), 1);
+        QCOMPARE(backend.state(), PlaybackBackend::State::Error);
+        QVERIFY(!backend.m_nativePositionRestore);
+        QVERIFY(!backend.m_nativeRestoreRelease);
+        QVERIFY(!backend.m_seekInFlight);
+        QCOMPARE(backend.m_pendingSeekMs, qint64{-1});
+        QCOMPARE(backend.m_queuedSeekMs, qint64{-1});
+        QVERIFY(!backend.m_waitingForTargetState);
+        QVERIFY(!backend.m_transitionTimer.isActive());
+        QVERIFY(!backend.m_seekWatchdog.isActive());
+        QVERIFY(backend.m_softPaused);
+        QCOMPARE(backend.m_resumePositionMs, expectedOwed);
+        gboolean muted = TRUE;
+        g_object_get(G_OBJECT(backend.m_playbin), "mute", &muted, nullptr);
+        QVERIFY(!muted);
+        GstState settled = GST_STATE_NULL;
+        gst_element_get_state(backend.m_playbin, &settled, nullptr, 2 * GST_SECOND);
+        QVERIFY(settled == GST_STATE_READY || settled == GST_STATE_NULL);
+
+        // Stale bus events must not revive audible playback or loop reloads.
+        QTest::qWait(200);
+        backend.pollBus();
+        QCOMPARE(backend.state(), PlaybackBackend::State::Error);
+        QCOMPARE(errors.count(), 1);
+        QVERIFY(!backend.m_nativePositionRestore);
+
+        // An explicit resume retries from the newest owed position.
+        backend.resume();
+        QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(backend.position() > expectedOwed + 300, 3000);
+        g_object_get(G_OBJECT(backend.m_playbin), "mute", &muted, nullptr);
+        QVERIFY(!muted);
+        backend.stop();
+    }
+
+    // Reaching EOS while a native PipeWire position restore is armed clears
+    // pending-seek bookkeeping, restore flags, and playbin mute before
+    // publishing Stopped/finished.
+    void nativeRestoreEosClearsRestoreAndMute()
+    {
+        QTemporaryDir dir;
+        const QString tone = dir.filePath(QStringLiteral("eos-restore.wav"));
+        QVERIFY(writeToneWav(tone, 440.0, 1500));
+        GStreamerPlaybackBackend backend;
+        PlaybackProfile profile;
+        profile.releaseSinkOnPause = true;
+        backend.setProfile(profile);
+        backend.play(QUrl::fromLocalFile(tone));
+        QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
+        backend.pause();
+        backend.m_sinkFactory = QStringLiteral("pipewiresink");
+
+        // Pre-seek EOS: mute and restore state must be cleared before finished() fires.
+        backend.seek(900);
+        backend.resume();
+        backend.pause();
+        QVERIFY(backend.m_nativePositionRestore);
+        QVERIFY(backend.m_nativeRestoreRelease);
+        QVERIFY(backend.m_pendingSeekMs >= 0);
+
+        bool mutedAtFinished = true;
+        bool restoreArmedAtFinished = true;
+        qint64 pendingSeekAtFinished = 0;
+        QSignalSpy finished(&backend, &PlaybackBackend::finished);
+        const auto conn = connect(&backend, &PlaybackBackend::finished, this, [&]() {
+            gboolean muted = TRUE;
+            g_object_get(G_OBJECT(backend.m_playbin), "mute", &muted, nullptr);
+            mutedAtFinished = muted;
+            restoreArmedAtFinished = backend.m_nativePositionRestore || backend.m_nativeRestoreRelease;
+            pendingSeekAtFinished = backend.m_pendingSeekMs;
+        });
+
+        GstMessage *eos = gst_message_new_eos(GST_OBJECT(backend.m_playbin));
+        backend.handleMessage(eos);
+        gst_message_unref(eos);
+
+        QCOMPARE(finished.count(), 1);
+        QCOMPARE(backend.state(), PlaybackBackend::State::Stopped);
+        QVERIFY(!mutedAtFinished);
+        QVERIFY(!restoreArmedAtFinished);
+        QCOMPARE(pendingSeekAtFinished, qint64{-1});
+        QVERIFY(!backend.m_seekInFlight);
+
+        // Real pipeline EOS: a restore seek targeting past the end of a short
+        // track finishes cleanly with mute lifted and restore flags cleared.
+        disconnect(conn);
+        finished.clear();
+        backend.play(QUrl::fromLocalFile(tone));
+        QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
+        backend.pause();
+        backend.m_sinkFactory = QStringLiteral("pipewiresink");
+        backend.seek(5000);
+        backend.resume();
+        QVERIFY(backend.m_nativePositionRestore);
+
+        QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, 5000);
+        QCOMPARE(backend.state(), PlaybackBackend::State::Stopped);
+        QVERIFY(!backend.m_nativePositionRestore);
+        QVERIFY(!backend.m_nativeRestoreRelease);
+        QCOMPARE(backend.m_pendingSeekMs, qint64{-1});
+        QVERIFY(!backend.m_seekInFlight);
+        gboolean muted = TRUE;
+        g_object_get(G_OBJECT(backend.m_playbin), "mute", &muted, nullptr);
+        QVERIFY(!muted);
+        backend.stop();
+    }
+
     // A restore on a sink without a native seek path owes its position until the
     // PAUSED preroll accepts the positive seek. A refused seek fails the restore,
     // and PLAYING is never requested without the held position.

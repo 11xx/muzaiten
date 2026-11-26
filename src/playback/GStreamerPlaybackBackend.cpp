@@ -1118,6 +1118,14 @@ void GStreamerPlaybackBackend::handleSeekWatchdogTimeout()
     if (!m_seekInFlight || m_playbin == nullptr) {
         return;
     }
+    // A native PipeWire restore owns its transition deadline and mute state;
+    // reloading every watchdog tick would reset the deadline and discard pause
+    // or play intent. Fail closed so the stream releases muted-free at the
+    // newest owed position.
+    if (m_nativePositionRestore) {
+        failPositionRestore(QStringLiteral("Could not restore playback position"));
+        return;
+    }
     // ASYNC_DONE never arrived: the flushing seek wedged the pipeline (seen
     // around gapless source switches). The DSD graph never hits that race, so
     // just drop the bookkeeping there; for playbin, rebuild deterministically.
@@ -1125,7 +1133,9 @@ void GStreamerPlaybackBackend::handleSeekWatchdogTimeout()
         clearSeekInFlight();
         return;
     }
-    reloadCurrentAtPosition(resumePosition(), m_state == State::Paused ? State::Paused : State::Playing);
+    const State effectiveState = m_waitingForTargetState ? m_targetState : m_state;
+    reloadCurrentAtPosition(resumePosition(),
+                            effectiveState == State::Paused ? State::Paused : State::Playing);
 }
 
 bool GStreamerPlaybackBackend::reloadCurrentAtPosition(qint64 positionMs, State targetState,
@@ -1282,6 +1292,7 @@ void GStreamerPlaybackBackend::rebuildPipeline()
         m_playbin = nullptr;
     }
     m_nativePositionRestore = false;
+    m_nativeRestoreRelease = false;
     releaseAudioSink();
     // Whatever we just tore down, we are about to build a playbin, so the active
     // pipeline is no longer the native-DSD graph.
@@ -1630,6 +1641,8 @@ void GStreamerPlaybackBackend::deferDsdStart(const QUrl &url, State targetState,
     }
     releaseAudioSink();
     m_dsdActive = false;
+    m_nativePositionRestore = false;
+    m_nativeRestoreRelease = false;
     m_softPaused = false;
     m_pendingSeekMs = -1;
     resetTimeline();
@@ -2278,9 +2291,11 @@ void GStreamerPlaybackBackend::handleMessage(GstMessage *message)
         // on the runtime thread. Advance before publishing finished(), so
         // PlayerCore finishes the row that was actually audible.
         commitSinkStartedGaplessAdvanceIfNeeded();
+        m_pendingSeekMs = -1;
         m_targetState = State::Stopped;
         finishTargetTransition();
         clearSeekInFlight();
+        clearNativePositionRestore();
         {
             // A handoff that never produced a stream (e.g. the queued uri failed)
             // must not leave the advance flag armed for the next load.
