@@ -585,20 +585,37 @@ void TestWalCheckpointer::readerPinnedCheckpointReportsBlockedAndDrainsWhenRelea
         QVERIFY(seedHdr->frames < WalCheckpointer::kForcedCheckpointFrames);
 
         // (a) Force a periodic poll PASSIVE to pause right before publication.
-        QSemaphore pollPaused;
-        QSemaphore pollResume;
-        std::atomic<bool> interceptPoll{true};
-        WalCheckpointer::setAfterCheckpointHookForTest([&](const QString &dbPath, bool fromPoll) {
-            if (fromPoll && dbPath == canonicalPollPath && interceptPoll.exchange(false)) {
-                pollPaused.release();
-                (void)pollResume.tryAcquire(1, 5000);
+        struct PollHookState {
+            QString canonicalPath;
+            QSemaphore pollPaused;
+            QSemaphore pollResume;
+            std::atomic<bool> interceptPoll{true};
+            std::atomic<bool> timedOut{false};
+        };
+        auto hookState = std::make_shared<PollHookState>();
+        hookState->canonicalPath = canonicalPollPath;
+        WalCheckpointer::setAfterCheckpointHookForTest([hookState](const QString &dbPath, bool fromPoll) {
+            if (fromPoll && dbPath == hookState->canonicalPath && hookState->interceptPoll.exchange(false)) {
+                hookState->pollPaused.release();
+                if (!hookState->pollResume.tryAcquire(1, 5000)) {
+                    hookState->timedOut.store(true);
+                }
             }
         });
 
         WalCheckpointer fastPollCheckpointer(15ms);
+        const auto shutdownFastPoll = qScopeGuard([this, &fastPollCheckpointer, hookState] {
+            WalCheckpointer::setAfterCheckpointHookForTest({});
+            hookState->pollResume.release(4);
+            if (!fastPollCheckpointer.isStopped()) {
+                bool stopped = false;
+                fastPollCheckpointer.shutdown(this, [&stopped] { stopped = true; });
+                QTest::qWaitFor([&stopped] { return stopped; }, 5000);
+            }
+        });
         const StoreFile pollStoreFile = StoreFixtureFile::at(pollPath);
         QVERIFY(fastPollCheckpointer.watch(pollStoreFile));
-        QVERIFY2(pollPaused.tryAcquire(1, 5000), "periodic poll did not hit after-checkpoint pause");
+        QVERIFY2(hookState->pollPaused.tryAcquire(1, 5000), "periodic poll did not hit after-checkpoint pause");
 
         // While periodic poll is paused after PASSIVE succeeded on the seeded
         // WAL and before publishing, pin a reader snapshot, commit > 1,000 frames
@@ -606,15 +623,24 @@ void TestWalCheckpointer::readerPinnedCheckpointReportsBlockedAndDrainsWhenRelea
         // requestedEpoch advances BEFORE releasing poll().
         WalCheckpointer::CommitOutcome pinnedPollOutcome = WalCheckpointer::CommitOutcome::BelowThreshold;
         {
+            const auto removeReader = qScopeGuard([&pollReaderName] { QSqlDatabase::removeDatabase(pollReaderName); });
             QSqlDatabase reader = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), pollReaderName);
             reader.setDatabaseName(pollPath);
             QVERIFY(reader.open());
             QSqlQuery pin(reader);
+            const auto closeReader = qScopeGuard([&pin, &reader] {
+                pin.finish();
+                if (reader.isOpen()) {
+                    QSqlQuery(reader).exec(QStringLiteral("COMMIT"));
+                    reader.close();
+                }
+            });
             QVERIFY(pin.exec(QStringLiteral("BEGIN")));
             QVERIFY(pin.exec(QStringLiteral("SELECT COUNT(*) FROM user_track_ratings")) && pin.next());
 
             const QString rawPollWriterName = QStringLiteral("wal-poll-raw-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
             {
+                const auto removeRaw = qScopeGuard([&rawPollWriterName] { QSqlDatabase::removeDatabase(rawPollWriterName); });
                 QSqlDatabase raw = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), rawPollWriterName);
                 raw.setDatabaseName(pollPath);
                 QVERIFY(raw.open());
@@ -632,31 +658,32 @@ void TestWalCheckpointer::readerPinnedCheckpointReportsBlockedAndDrainsWhenRelea
                 q.finish();
                 raw.close();
             }
-            QSqlDatabase::removeDatabase(rawPollWriterName);
             const auto pinnedHdr = walHeader(pollPath);
             QVERIFY(pinnedHdr.has_value() && pinnedHdr->frames >= WalCheckpointer::kMaxWalFrames);
 
             const quint64 epochBeforeNotify = WalCheckpointer::slotStatus(pollStoreFile).requestedEpoch;
-            std::thread notifyThread([&] {
-                pinnedPollOutcome = WalCheckpointer::notifyWalCommit(pollPath, static_cast<int>(pinnedHdr->frames));
+            const int pinnedFrames = static_cast<int>(pinnedHdr->frames);
+            std::thread notifyThread;
+            const auto joinNotify = qScopeGuard([&notifyThread, hookState] {
+                hookState->pollResume.release(4);
+                if (notifyThread.joinable()) notifyThread.join();
+            });
+            notifyThread = std::thread([&] {
+                pinnedPollOutcome = WalCheckpointer::notifyWalCommit(pollPath, pinnedFrames);
             });
             QTRY_VERIFY_WITH_TIMEOUT(
                 WalCheckpointer::slotStatus(pollStoreFile).requestedEpoch > epochBeforeNotify, 5000);
-            pollResume.release();
+            hookState->pollResume.release();
             notifyThread.join();
 
+            QVERIFY2(!hookState->timedOut.load(), "periodic poll pause timed out before test release");
             QCOMPARE(pinnedPollOutcome, WalCheckpointer::CommitOutcome::BlockedByReader);
             const WalCheckpointer::SlotStatus st = WalCheckpointer::slotStatus(pollStoreFile);
             QCOMPARE(st.lastOutcome, WalCheckpointer::CommitOutcome::BlockedByReader);
             QVERIFY(st.attemptEpoch > st.checkpointedEpoch);
             QVERIFY(st.lastLogFrames >= WalCheckpointer::kMaxWalFrames);
             QVERIFY(st.lastCheckpointedFrames < st.lastLogFrames);
-
-            pin.finish();
-            QVERIFY(pin.exec(QStringLiteral("COMMIT")));
-            reader.close();
         }
-        QSqlDatabase::removeDatabase(pollReaderName);
 
         QTRY_VERIFY_WITH_TIMEOUT([&] {
             const auto st = WalCheckpointer::slotStatus(pollStoreFile);
@@ -675,9 +702,10 @@ void TestWalCheckpointer::readerPinnedCheckpointReportsBlockedAndDrainsWhenRelea
 
     // (b) Superseded blocked epoch: start from a verified Checkpointed state
     //     on a slow-poll checkpointer (10s), pin a reader, pause Writer A's
-    //     blocked PASSIVE right before publish, queue Writer B (epoch N+1) and
-    //     wait until requestedEpoch advances before releasing; both writers
-    //     must observe BlockedByReader.
+    //     blocked PASSIVE right before publish, queue Writer B (epoch N+1),
+    //     then hold Writer B's PASSIVE before publish until Writer A has
+    //     returned so Writer B cannot mask a stale Checkpointed status; both
+    //     writers must observe BlockedByReader.
     {
         const QString supPath = dir.filePath(QStringLiteral("superseded-race.sqlite"));
         const QString supWriterName = QStringLiteral("wal-sup-writer-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
@@ -687,7 +715,29 @@ void TestWalCheckpointer::readerPinnedCheckpointReportsBlockedAndDrainsWhenRelea
         const QString canonicalSupPath = QFileInfo(supPath).canonicalFilePath();
         QVERIFY(!canonicalSupPath.isEmpty());
 
+        struct SupersededHookState {
+            QString canonicalPath;
+            QSemaphore firstPaused;
+            QSemaphore firstResume;
+            QSemaphore secondPaused;
+            QSemaphore secondResume;
+            std::atomic<int> callCount{0};
+            std::atomic<bool> timedOut{false};
+        };
+        auto hookState = std::make_shared<SupersededHookState>();
+        hookState->canonicalPath = canonicalSupPath;
+
         WalCheckpointer slowCheckpointer(10s);
+        const auto shutdownSlow = qScopeGuard([this, &slowCheckpointer, hookState] {
+            WalCheckpointer::setAfterCheckpointHookForTest({});
+            hookState->firstResume.release(4);
+            hookState->secondResume.release(4);
+            if (!slowCheckpointer.isStopped()) {
+                bool stopped = false;
+                slowCheckpointer.shutdown(this, [&stopped] { stopped = true; });
+                QTest::qWaitFor([&stopped] { return stopped; }, 5000);
+            }
+        });
         const StoreFile supStoreFile = StoreFixtureFile::at(supPath);
         QVERIFY(slowCheckpointer.watch(supStoreFile));
         QVERIFY(supDb.disableAutoCheckpoint());
@@ -706,15 +756,24 @@ void TestWalCheckpointer::readerPinnedCheckpointReportsBlockedAndDrainsWhenRelea
 
         const QString readerBName = QStringLiteral("wal-superseded-reader-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
         {
+            const auto removeReader = qScopeGuard([&readerBName] { QSqlDatabase::removeDatabase(readerBName); });
             QSqlDatabase reader = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), readerBName);
             reader.setDatabaseName(supPath);
             QVERIFY(reader.open());
             QSqlQuery pin(reader);
+            const auto closeReader = qScopeGuard([&pin, &reader] {
+                pin.finish();
+                if (reader.isOpen()) {
+                    QSqlQuery(reader).exec(QStringLiteral("COMMIT"));
+                    reader.close();
+                }
+            });
             QVERIFY(pin.exec(QStringLiteral("BEGIN")));
             QVERIFY(pin.exec(QStringLiteral("SELECT COUNT(*) FROM user_track_ratings")) && pin.next());
 
             const QString rawWriterName = QStringLiteral("wal-superseded-raw-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
             {
+                const auto removeRaw = qScopeGuard([&rawWriterName] { QSqlDatabase::removeDatabase(rawWriterName); });
                 QSqlDatabase raw = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), rawWriterName);
                 raw.setDatabaseName(supPath);
                 QVERIFY(raw.open());
@@ -732,53 +791,69 @@ void TestWalCheckpointer::readerPinnedCheckpointReportsBlockedAndDrainsWhenRelea
                 q.finish();
                 raw.close();
             }
-            QSqlDatabase::removeDatabase(rawWriterName);
             const auto supHdr = walHeader(supPath);
             QVERIFY(supHdr.has_value() && supHdr->frames >= WalCheckpointer::kMaxWalFrames);
             // Confirm lastOutcome is still Checkpointed before Writer A begins.
             QCOMPARE(WalCheckpointer::slotStatus(supStoreFile).lastOutcome, WalCheckpointer::CommitOutcome::Checkpointed);
 
-            QSemaphore blockedPaused;
-            QSemaphore blockedResume;
-            std::atomic<bool> interceptBlocked{true};
-            WalCheckpointer::setAfterCheckpointHookForTest([&](const QString &dbPath, bool fromPoll) {
-                if (!fromPoll && dbPath == canonicalSupPath && interceptBlocked.exchange(false)) {
-                    blockedPaused.release();
-                    (void)blockedResume.tryAcquire(1, 5000);
+            WalCheckpointer::setAfterCheckpointHookForTest([hookState](const QString &dbPath, bool fromPoll) {
+                if (fromPoll || dbPath != hookState->canonicalPath) return;
+                const int call = hookState->callCount.fetch_add(1);
+                if (call == 0) {
+                    hookState->firstPaused.release();
+                    if (!hookState->firstResume.tryAcquire(1, 5000)) {
+                        hookState->timedOut.store(true);
+                    }
+                } else if (call == 1) {
+                    hookState->secondPaused.release();
+                    if (!hookState->secondResume.tryAcquire(1, 5000)) {
+                        hookState->timedOut.store(true);
+                    }
                 }
             });
 
             WalCheckpointer::CommitOutcome outcomeA = WalCheckpointer::CommitOutcome::BelowThreshold;
             WalCheckpointer::CommitOutcome outcomeB = WalCheckpointer::CommitOutcome::BelowThreshold;
             const int supFrames = static_cast<int>(supHdr->frames);
-            std::thread writerA([&] {
+            std::thread writerA;
+            std::thread writerB;
+            const auto joinWriters = qScopeGuard([&writerA, &writerB, hookState] {
+                hookState->firstResume.release(4);
+                hookState->secondResume.release(4);
+                if (writerA.joinable()) writerA.join();
+                if (writerB.joinable()) writerB.join();
+            });
+            writerA = std::thread([&] {
                 outcomeA = WalCheckpointer::notifyWalCommit(supPath, supFrames);
             });
-            QVERIFY2(blockedPaused.tryAcquire(1, 5000), "Writer A did not hit blocked PASSIVE pause");
+            QVERIFY2(hookState->firstPaused.tryAcquire(1, 5000), "Writer A did not hit blocked PASSIVE pause");
 
             const quint64 epochAfterA = WalCheckpointer::slotStatus(supStoreFile).requestedEpoch;
-            std::thread writerB([&] {
+            writerB = std::thread([&] {
                 outcomeB = WalCheckpointer::notifyWalCommit(supPath, supFrames);
             });
             QTRY_VERIFY_WITH_TIMEOUT(
                 WalCheckpointer::slotStatus(supStoreFile).requestedEpoch > epochAfterA, 5000);
-            blockedResume.release();
 
+            // Release epoch N and hold epoch N+1 before publication until Writer A
+            // finishes and captures its outcome.
+            hookState->firstResume.release();
+            QVERIFY2(hookState->secondPaused.tryAcquire(1, 5000), "Writer B did not hit second blocked PASSIVE pause");
             writerA.join();
+            QCOMPARE(outcomeA, WalCheckpointer::CommitOutcome::BlockedByReader);
+            QCOMPARE(WalCheckpointer::slotStatus(supStoreFile).lastOutcome, WalCheckpointer::CommitOutcome::BlockedByReader);
+
+            // Now release epoch N+1 while the reader is still pinned and capture Writer B.
+            hookState->secondResume.release();
             writerB.join();
             WalCheckpointer::setAfterCheckpointHookForTest({});
 
-            QCOMPARE(outcomeA, WalCheckpointer::CommitOutcome::BlockedByReader);
+            QVERIFY2(!hookState->timedOut.load(), "superseded PASSIVE pause timed out before test release");
             QCOMPARE(outcomeB, WalCheckpointer::CommitOutcome::BlockedByReader);
             const WalCheckpointer::SlotStatus afterSup = WalCheckpointer::slotStatus(supStoreFile);
             QCOMPARE(afterSup.lastOutcome, WalCheckpointer::CommitOutcome::BlockedByReader);
             QVERIFY(afterSup.attemptEpoch > afterSup.checkpointedEpoch);
-
-            pin.finish();
-            QVERIFY(pin.exec(QStringLiteral("COMMIT")));
-            reader.close();
         }
-        QSqlDatabase::removeDatabase(readerBName);
 
         QTRY_VERIFY_WITH_TIMEOUT([&] {
             const auto st = WalCheckpointer::slotStatus(supStoreFile);
