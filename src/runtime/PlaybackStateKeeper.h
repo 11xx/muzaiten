@@ -37,6 +37,7 @@ private:
     SettingsStore &m_state;
     QueueSession &m_queue;
     QTimer m_saveTimer;
+    enum class ResumePhase { PendingStart, Settling };
     struct ResumeIntent {
         int index = -1;
         QString path;
@@ -45,9 +46,9 @@ private:
         bool playing = false;
         int settleDelayMs = 250;
         quint64 generation = 0;
-        bool awaitingDsdTakeover = false;
+        ResumePhase phase = ResumePhase::PendingStart;
     };
-    bool resumeOccurrenceStillPending() const;
+    bool resumeOccurrenceStillActive() const;
     void settleResume(const ResumeIntent &intent);
     std::optional<ResumeIntent> m_resume;
     bool m_issuingResume = false;

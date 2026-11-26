@@ -2505,6 +2505,9 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
         m_core->setLibraryShufflePercent(100);
         m_core->setRadioShufflePercent(100);
     });
+    verifyPreserved(ShuffleMode::Off, true, [&] {
+        m_core->setRadioActive(false);
+    });
 
     // When active Radio yields no pick at queue end and falls through to
     // Library shuffle, raising Library percentage from 0% to 100% must

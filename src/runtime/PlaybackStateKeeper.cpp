@@ -36,7 +36,7 @@ PlaybackStateKeeper::PlaybackStateKeeper(PlayerCore &player, PlaybackBackend &ba
     connect(&m_player, &PlayerCore::stopAfterTriggered, this, &PlaybackStateKeeper::invalidateResume);
     connect(&m_player, &PlayerCore::queueChanged, this, [this] {
         if (!m_issuingResume) {
-            if (resumeOccurrenceStillPending()) m_resume->index = m_player.queueIndex();
+            if (resumeOccurrenceStillActive()) m_resume->index = m_player.queueIndex();
             else invalidateResume();
         }
         schedule();
@@ -44,7 +44,7 @@ PlaybackStateKeeper::PlaybackStateKeeper(PlayerCore &player, PlaybackBackend &ba
     connect(&m_player, &PlayerCore::queueReset, this, [this] { invalidateResume(); schedule(); });
     connect(&m_player, &PlayerCore::currentIndexChanged, this, [this] {
         if (!m_issuingResume) {
-            if (resumeOccurrenceStillPending()) m_resume->index = m_player.queueIndex();
+            if (resumeOccurrenceStillActive()) m_resume->index = m_player.queueIndex();
             else invalidateResume();
         }
     });
@@ -53,17 +53,26 @@ PlaybackStateKeeper::PlaybackStateKeeper(PlayerCore &player, PlaybackBackend &ba
     });
     connect(&m_player, &PlayerCore::currentTrackChanged, this, [this](const Track &track) {
         schedule();
-        if (!m_resume || m_resume->generation != m_resumeGeneration || m_resume->path != track.path
+        if (!m_resume) return;
+        if (m_resume->phase != ResumePhase::PendingStart) {
+            if (!resumeOccurrenceStillActive()) invalidateResume();
+            return;
+        }
+        if (m_resume->generation != m_resumeGeneration || m_resume->path != track.path
             || m_resume->index != m_player.queueIndex() || m_player.currentTrack().path != track.path
+            || m_player.currentTrack().queueOccurrenceId != m_resume->occurrenceId
             || m_player.pendingDsdTakeoverRequest()) return;
-        const auto intent = *m_resume;
-        m_resume.reset();
+        m_resume->phase = ResumePhase::Settling;
+        const quint64 generation = m_resume->generation;
         // Queue settlement past the synchronous backend play/loadPaused call so
         // settleResume captures the started source's transport request count.
-        QMetaObject::invokeMethod(this, [this, intent] {
-            if (intent.generation != m_resumeGeneration || intent.path != m_player.currentTrack().path
-                || intent.index != m_player.queueIndex()) return;
-            settleResume(intent);
+        QMetaObject::invokeMethod(this, [this, generation] {
+            if (!m_resume || m_resume->generation != generation) return;
+            if (!resumeOccurrenceStillActive()) {
+                m_resume.reset();
+                return;
+            }
+            settleResume(*m_resume);
         }, Qt::QueuedConnection);
     });
     connect(&m_backend, &PlaybackBackend::stateChanged, this, [this] { schedule(); });
@@ -125,14 +134,18 @@ void PlaybackStateKeeper::restore()
 
 void PlaybackStateKeeper::invalidateResume() { ++m_resumeGeneration; m_resume.reset(); }
 
-bool PlaybackStateKeeper::resumeOccurrenceStillPending() const
+bool PlaybackStateKeeper::resumeOccurrenceStillActive() const
 {
-    if (!m_resume || !m_resume->awaitingDsdTakeover || !m_player.pendingDsdTakeoverRequest())
-        return false;
+    if (!m_resume) return false;
     const int current = m_player.queueIndex();
     if (current < 0 || current >= m_player.queue().size()) return false;
     const Track &row = m_player.queue().at(current);
-    return row.path == m_resume->path && row.queueOccurrenceId == m_resume->occurrenceId;
+    if (row.path != m_resume->path || row.queueOccurrenceId != m_resume->occurrenceId)
+        return false;
+    if (m_resume->phase == ResumePhase::PendingStart)
+        return m_player.pendingDsdTakeoverRequest().has_value();
+    return m_player.currentTrack().path == m_resume->path
+        && m_player.currentTrack().queueOccurrenceId == m_resume->occurrenceId;
 }
 
 void PlaybackStateKeeper::resumeAt(int queueIndex, qint64 positionMs, bool playing, int settleDelayMs)
@@ -140,11 +153,11 @@ void PlaybackStateKeeper::resumeAt(int queueIndex, qint64 positionMs, bool playi
     if (m_stopping || queueIndex < 0 || queueIndex >= m_player.queue().size()) return;
     const quint64 generation = ++m_resumeGeneration;
     const Track &row = m_player.queue().at(queueIndex);
-    m_resume = ResumeIntent{queueIndex, row.path, row.queueOccurrenceId, positionMs, playing, settleDelayMs, generation, false};
+    m_resume = ResumeIntent{queueIndex, row.path, row.queueOccurrenceId, positionMs, playing, settleDelayMs,
+                            generation, ResumePhase::PendingStart};
     m_issuingResume = true;
     m_player.playAt(queueIndex, false, !playing);
     if (m_player.pendingDsdTakeoverRequest()) {
-        if (m_resume && m_resume->generation == generation) m_resume->awaitingDsdTakeover = true;
         m_player.setPendingDsdResumePosition(positionMs, /*seekOnResolve=*/false);
     }
     m_issuingResume = false;
@@ -153,17 +166,23 @@ void PlaybackStateKeeper::resumeAt(int queueIndex, qint64 positionMs, bool playi
 void PlaybackStateKeeper::settleResume(const ResumeIntent &intent)
 {
     const quint64 requests = m_backend.transportRequests();
-    QTimer::singleShot(std::max(0, intent.settleDelayMs), this, [this, intent, requests] {
-        if (intent.generation != m_resumeGeneration || requests != m_backend.transportRequests()
-            || intent.path != m_player.currentTrack().path || intent.index != m_player.queueIndex()) return;
-        if (intent.positionMs > 0) {
-            m_player.seekTo(intent.positionMs);
-            emit positionRestored(intent.positionMs);
+    const quint64 generation = intent.generation;
+    QTimer::singleShot(std::max(0, intent.settleDelayMs), this, [this, generation, requests] {
+        if (!m_resume || m_resume->generation != generation || generation != m_resumeGeneration) return;
+        if (requests != m_backend.transportRequests() || !resumeOccurrenceStillActive()) {
+            m_resume.reset();
+            return;
         }
-        const bool actuallyPlaying = intent.playing && m_backend.state() == PlaybackBackend::State::Playing;
-        emit resumeScrobblers(m_player.currentTrack(), std::max<qint64>(0, intent.positionMs), actuallyPlaying);
-        const bool restored = actuallyPlaying || (!intent.playing && m_backend.state() == PlaybackBackend::State::Paused);
-        emit resumeSettled(restored, intent.path);
+        const auto settled = *m_resume;
+        m_resume.reset();
+        if (settled.positionMs > 0) {
+            m_player.seekTo(settled.positionMs);
+            emit positionRestored(settled.positionMs);
+        }
+        const bool actuallyPlaying = settled.playing && m_backend.state() == PlaybackBackend::State::Playing;
+        emit resumeScrobblers(m_player.currentTrack(), std::max<qint64>(0, settled.positionMs), actuallyPlaying);
+        const bool restored = actuallyPlaying || (!settled.playing && m_backend.state() == PlaybackBackend::State::Paused);
+        emit resumeSettled(restored, settled.path);
         save(true);
     });
 }

@@ -371,6 +371,18 @@ private slots:
         restored.window()->resolveDsdTakeoverPrompt(/*accepted=*/true);
         QVERIFY(restored.drain());
 
+        // Appending after DSD playback starts, while still inside the 250 ms
+        // settlement window, must also preserve the pending saved-position seek.
+        Track appendedDuringSettle = next;
+        appendedDuringSettle.path = m_stateRoot.filePath(QStringLiteral("startup-dsd-appended-settling.wav"));
+        appendedDuringSettle.filename = QStringLiteral("startup-dsd-appended-settling.wav");
+        appendedDuringSettle.title = QStringLiteral("Startup DSD Appended Settling");
+        QVERIFY(writeSilentWav(appendedDuringSettle.path));
+        QCOMPARE(settled.count(), 0);
+        core.player()->appendTracks({appendedDuringSettle});
+        QVERIFY(restored.drain());
+        QCOMPARE(core.player()->queue().size(), 4);
+
         QTRY_COMPARE_WITH_TIMEOUT(settled.count(), 1, 5000);
         QCOMPARE(positionRestored.count(), 1);
         QCOMPARE(positionRestored.first().at(0).toLongLong(), qint64{42000});
