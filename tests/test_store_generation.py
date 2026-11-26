@@ -347,6 +347,70 @@ class StoreGenerationTest(unittest.TestCase):
         for forbidden in ("data/library.sqlite", "data/history.sqlite", "data/playlists.sqlite", "state/state.sqlite"):
             self.assertFalse((stage_dir / forbidden).exists())
 
+        # Category and runtime directory overrides pointing directly to the stage root or any
+        # nested directory inside it must also refuse before creating or opening any file.
+        nested_dir = stage_dir / "data/generations" / gen_id
+        for label, extra_args, override_env in (
+            ("data-dir-stage-legacy", (), {
+                "MUZAITEN_STATE_ROOT": "",
+                "MUZAITEN_STORE_GENERATION": "legacy",
+                "MUZAITEN_DATA_DIR": str(stage_dir),
+            }),
+            ("data-dir-stage-unset", (), {
+                "MUZAITEN_STATE_ROOT": "",
+                "MUZAITEN_DATA_DIR": str(stage_dir),
+            }),
+            ("data-dir-nested-legacy", (), {
+                "MUZAITEN_STATE_ROOT": "",
+                "MUZAITEN_STORE_GENERATION": "legacy",
+                "MUZAITEN_DATA_DIR": str(nested_dir),
+            }),
+            ("state-dir-stage", (), {
+                "MUZAITEN_STATE_ROOT": "",
+                "MUZAITEN_STORE_GENERATION": "legacy",
+                "MUZAITEN_STATE_DIR": str(stage_dir),
+            }),
+            ("cache-dir-stage", (), {
+                "MUZAITEN_STATE_ROOT": "",
+                "MUZAITEN_STORE_GENERATION": "legacy",
+                "MUZAITEN_CACHE_DIR": str(stage_dir),
+            }),
+            ("config-dir-stage", (), {
+                "MUZAITEN_STATE_ROOT": "",
+                "MUZAITEN_STORE_GENERATION": "legacy",
+                "MUZAITEN_CONFIG_DIR": str(stage_dir),
+            }),
+            ("runtime-dir-stage", (), {
+                "MUZAITEN_STATE_ROOT": "",
+                "MUZAITEN_STORE_GENERATION": "legacy",
+                "XDG_RUNTIME_DIR": str(stage_dir),
+            }),
+            ("cli-data-dir-stage", ("--data-dir", stage_dir), {
+                "MUZAITEN_STATE_ROOT": "",
+                "MUZAITEN_STORE_GENERATION": "legacy",
+            }),
+        ):
+            with self.subTest(override=label):
+                check = self.invoke(APP, "--check-storage", *extra_args, **override_env)
+                self.assertEqual(check.returncode, 2, check)
+                self.assertIn("unpublished fresh restore stage", check.stdout + check.stderr)
+                demo = self.invoke(APP, "--demo-screens", self.root / f"blocked-{label}", *extra_args, **override_env)
+                self.assertEqual(demo.returncode, 2, demo)
+                self.assertIn("unpublished fresh restore stage", demo.stdout + demo.stderr)
+                if not extra_args:
+                    ctl_res = self.invoke(CTL, "search", "--cache-info", **override_env)
+                    self.assertNotEqual(ctl_res.returncode, 0, ctl_res)
+                    self.assertIn("unpublished fresh restore stage", ctl_res.stdout + ctl_res.stderr)
+                    feat_res = self.invoke(FEATURES, "status", "--semantic-only", **override_env)
+                    self.assertNotEqual(feat_res.returncode, 0, feat_res)
+                    self.assertIn("unpublished fresh restore stage", feat_res.stdout + feat_res.stderr)
+        explicit_feat = self.invoke(FEATURES, "refresh", "--library", stage_dir / "library.sqlite",
+                                    MUZAITEN_STATE_ROOT="", MUZAITEN_STORE_GENERATION="legacy")
+        self.assertNotEqual(explicit_feat.returncode, 0, explicit_feat)
+        self.assertIn("unpublished fresh restore stage", explicit_feat.stdout + explicit_feat.stderr)
+        self.assertEqual(tree(stage_parent), before)
+        self.assertFalse((stage_dir / "library.sqlite").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

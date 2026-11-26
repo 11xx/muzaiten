@@ -597,6 +597,7 @@ int freshRestorePhase(int argc, char **argv)
     const std::string_view phaseName(argv[3]);
     FreshRestorePhase targetPhase{};
     if (phaseName == "before-publish") targetPhase = FreshRestorePhase::BeforePublish;
+    else if (phaseName == "after-reclaim-quarantine") targetPhase = FreshRestorePhase::AfterReclaimQuarantine;
     else if (phaseName == "after-reclaim-owner-marked") targetPhase = FreshRestorePhase::AfterReclaimOwnerMarked;
     else if (phaseName == "after-reclaim-first-unlink") targetPhase = FreshRestorePhase::AfterReclaimFirstUnlink;
     else throw std::runtime_error("Unknown fresh restore phase");
@@ -658,9 +659,11 @@ int run(int argc, char **argv)
     muzaiten::test::ProcessCoordinator owner;
     take(await<void>([&](auto ready) {
         owner = muzaiten::test::makeProcessCoordinator(path,
-            command == "seed" ? DomainOpen::InitializePair : DomainOpen::ExistingPair, std::move(ready));
+            (command == "seed" || command == "init-only") ? DomainOpen::InitializePair : DomainOpen::ExistingPair, std::move(ready));
     }));
-    if (command == "seed") {
+    if (command == "init-only") {
+        return 0;
+    } else if (command == "seed") {
         seed(*owner);
     } else if (command == "mutate") {
         require(argc == 5, "Expected retired playlist");

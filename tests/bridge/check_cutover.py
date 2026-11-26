@@ -2008,7 +2008,52 @@ os._exit(0)
         self.assertFalse(pointer.exists())
         self.assertEqual(ledger.read_bytes(), non_empty_partial)
 
+        # 1b. A full delivery ledger schema with no verified scrobble_meta source row MUST be
+        # refused on initial confirm when scrobble_delivery or scrobble_meta has any rows (or
+        # when the source row value is empty), while a completely empty full-schema ledger still
+        # recovers cleanly on initial confirm.
+        for label, stmts in (
+            ("populated-delivery-no-source", (
+                delivery_ddl,
+                pending_ddl,
+                meta_ddl,
+                "INSERT INTO scrobble_delivery VALUES('legacy-installation','legacy:7','lastfm',1,X'7b7d',1,1)",
+                "INSERT INTO scrobble_delivery VALUES('legacy-installation','legacy:999','lastfm',2,X'7b7d',1,0)",
+            )),
+            ("populated-meta-no-source", (
+                delivery_ddl,
+                pending_ddl,
+                meta_ddl,
+                "INSERT INTO scrobble_meta VALUES('legacy-installation','listen/listen_00000000000000000000000001','legacy:7')",
+            )),
+            ("empty-source-value", (
+                delivery_ddl,
+                pending_ddl,
+                meta_ddl,
+                "INSERT INTO scrobble_meta VALUES('legacy-installation','source','')",
+            )),
+        ):
+            with self.subTest(unowned_full_schema=label):
+                unowned_bytes = write_sql_ledger(stmts)
+                refusal = self.cutover("confirm", 2)
+                self.assertIn("no verified legacy source", refusal["issues"][0]["error"])
+                self.assertFalse(pointer.exists())
+                self.assertEqual(ledger.read_bytes(), unowned_bytes)
+
+        # Positive control: completely empty full schema (0 rows in both tables) recovers on initial confirm.
+        write_sql_ledger((delivery_ddl, pending_ddl, meta_ddl))
+        empty_full_recovered = self.cutover("confirm")
+        self.assertEqual(empty_full_recovered["selected"], generation)
+        self.assertFalse(empty_full_recovered["replayed"])
+        self.assertTrue(pointer.is_file())
+        with prep.connect(ledger) as db:
+            self.assertEqual(
+                db.execute("SELECT value FROM scrobble_meta WHERE generation_id='legacy-installation' AND key='source'").fetchone(),
+                (orig_source,),
+            )
+
         # Recover cleanly so we can roll back and test resume / active replay invariants.
+        pointer.unlink()
         ledger.write_bytes(valid_ledger)
         ledger.chmod(0o600)
         self.assertEqual(self.cutover("confirm")["selected"], generation)
@@ -2023,20 +2068,24 @@ os._exit(0)
         self.assertEqual(rollback_file.read_bytes(), valid_rollback)
         self.assertEqual(ledger.read_bytes(), partial_for_resume)
 
-        # 2. Altering scrobble_delivery.sent from DEFAULT 0 to DEFAULT 1 (or omitting DEFAULT 0)
+        # 2. Altering scrobble_delivery.sent from DEFAULT 0 to DEFAULT 1, omitting DEFAULT 0,
+        # or narrowing CHECK(sent IN(0,1)) to CHECK(sent=0) or CHECK(ready IN(0,1)) to CHECK(ready=1)
         # must refuse rolled-back resume and active replays cleanly without publishing or mutating files.
-        for default_label, sent_col in (
-            ("default-1", "sent INTEGER NOT NULL DEFAULT 1 CHECK(sent IN(0,1))"),
-            ("no-default", "sent INTEGER NOT NULL CHECK(sent IN(0,1))"),
+        for default_label, col_from, col_to in (
+            ("default-1", "sent INTEGER NOT NULL DEFAULT 0 CHECK(sent IN(0,1))", "sent INTEGER NOT NULL DEFAULT 1 CHECK(sent IN(0,1))"),
+            ("no-default", "sent INTEGER NOT NULL DEFAULT 0 CHECK(sent IN(0,1))", "sent INTEGER NOT NULL CHECK(sent IN(0,1))"),
+            ("check-sent-eq-0", "sent INTEGER NOT NULL DEFAULT 0 CHECK(sent IN(0,1))", "sent INTEGER NOT NULL DEFAULT 0 CHECK(sent=0)"),
+            ("check-ready-eq-1", "ready INTEGER NOT NULL CHECK(ready IN(0,1))", "ready INTEGER NOT NULL CHECK(ready=1)"),
         ):
-            bad_default_ddl = delivery_ddl.replace("sent INTEGER NOT NULL DEFAULT 0 CHECK(sent IN(0,1))", sent_col)
+            bad_default_ddl = delivery_ddl.replace(col_from, col_to)
             bad_default_bytes = write_sql_ledger((
                 bad_default_ddl,
                 pending_ddl,
                 meta_ddl,
                 f"INSERT INTO scrobble_meta VALUES('legacy-installation','source','{orig_source}')",
+                "INSERT INTO scrobble_delivery VALUES('legacy-installation','legacy:7','lastfm',1,X'7b7d',1,0)",
             ))
-            with self.subTest(bad_sent_default_resume=default_label):
+            with self.subTest(bad_sent_constraint_resume=default_label):
                 refusal = self.cutover("resume", 2)
                 self.assertIn("schema is invalid", refusal["issues"][0]["error"])
                 self.assertFalse(pointer.exists())
@@ -2070,22 +2119,28 @@ os._exit(0)
         self.assertFalse(lock_file.exists())
         active_pointer = pointer.read_bytes()
 
-        # While active, both DEFAULT 1 and a stale 0-byte .legacy-delivery.lock must refuse
-        # active confirm replay and active resume replay without mutating selection or files.
-        bad_default1_ddl = delivery_ddl.replace(
-            "sent INTEGER NOT NULL DEFAULT 0 CHECK(sent IN(0,1))",
-            "sent INTEGER NOT NULL DEFAULT 1 CHECK(sent IN(0,1))",
-        )
-        bad_default1_bytes = write_sql_ledger((
-            bad_default1_ddl,
-            pending_ddl,
-            meta_ddl,
-            f"INSERT INTO scrobble_meta VALUES('legacy-installation','source','{orig_source}')",
-        ))
-        self.assertIn("schema is invalid", self.cutover("confirm", 2)["issues"][0]["error"])
-        self.assertIn("schema is invalid", self.cutover("resume", 2)["issues"][0]["error"])
-        self.assertEqual(pointer.read_bytes(), active_pointer)
-        self.assertEqual(ledger.read_bytes(), bad_default1_bytes)
+        # While active, DEFAULT 1, CHECK(sent=0), and a stale 0-byte .legacy-delivery.lock must
+        # refuse active confirm replay and active resume replay without mutating selection or files.
+        for active_label, sent_col in (
+            ("default-1", "sent INTEGER NOT NULL DEFAULT 1 CHECK(sent IN(0,1))"),
+            ("check-sent-eq-0", "sent INTEGER NOT NULL DEFAULT 0 CHECK(sent=0)"),
+        ):
+            bad_active_ddl = delivery_ddl.replace(
+                "sent INTEGER NOT NULL DEFAULT 0 CHECK(sent IN(0,1))",
+                sent_col,
+            )
+            bad_active_bytes = write_sql_ledger((
+                bad_active_ddl,
+                pending_ddl,
+                meta_ddl,
+                f"INSERT INTO scrobble_meta VALUES('legacy-installation','source','{orig_source}')",
+                "INSERT INTO scrobble_delivery VALUES('legacy-installation','legacy:7','lastfm',1,X'7b7d',1,0)",
+            ))
+            with self.subTest(bad_active_replay=active_label):
+                self.assertIn("schema is invalid", self.cutover("confirm", 2)["issues"][0]["error"])
+                self.assertIn("schema is invalid", self.cutover("resume", 2)["issues"][0]["error"])
+                self.assertEqual(pointer.read_bytes(), active_pointer)
+                self.assertEqual(ledger.read_bytes(), bad_active_bytes)
 
         ledger.write_bytes(valid_ledger)
         ledger.chmod(0o600)

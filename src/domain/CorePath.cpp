@@ -8,6 +8,7 @@
 
 #include <QFile>
 #include <QUrl>
+#include <QtGlobal>
 
 #include <sqlite3.h>
 
@@ -23,6 +24,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
+#ifdef __linux__
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+#endif
 
 namespace muzaiten::domain {
 namespace {
@@ -236,9 +241,20 @@ bool copyStoreFileToScratch(const fs::path &source, const struct stat &expectedS
     if (dst < 0) return false;
     FdGuard dstGuard{dst};
 
+    const auto expectedBytes = static_cast<std::uint64_t>(expectedStat.st_size);
+#ifdef FICLONE
+    if (expectedBytes > 0 && ::ioctl(dst, FICLONE, src) == 0) {
+        struct stat afterSrc{};
+        struct stat afterDst{};
+        if (::fstat(src, &afterSrc) == 0 && statUnchanged(expectedStat, afterSrc)
+            && ::fstat(dst, &afterDst) == 0 && static_cast<std::uint64_t>(afterDst.st_size) == expectedBytes)
+            return true;
+        if (::ftruncate(dst, 0) != 0) return false;
+    }
+#endif
+
     std::array<char, 65536> buffer{};
     std::uint64_t copied = 0;
-    const auto expectedBytes = static_cast<std::uint64_t>(expectedStat.st_size);
     while (copied < expectedBytes) {
         const auto chunk = static_cast<std::size_t>(std::min<std::uint64_t>(buffer.size(), expectedBytes - copied));
         const auto count = ::pread(src, buffer.data(), chunk, static_cast<off_t>(copied));
@@ -254,6 +270,86 @@ bool copyStoreFileToScratch(const fs::path &source, const struct stat &expectedS
     }
     char extra = 0;
     return ::pread(src, &extra, 1, static_cast<off_t>(copied)) == 0;
+}
+
+bool isolateScratchRollbackMasterJournal(const fs::path &scratchJournal)
+{
+    const int fd = ::open(scratchJournal.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return false;
+    struct FdGuard {
+        int fd;
+        ~FdGuard() { if (fd >= 0) ::close(fd); }
+    } guard{fd};
+
+    struct stat info{};
+    if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode))
+        return false;
+    if (info.st_size < 16)
+        return true;
+
+    std::array<unsigned char, 16> trailer{};
+    const off_t trailerOffset = info.st_size - 16;
+    for (std::size_t offset = 0; offset < trailer.size();) {
+        const auto count = ::pread(fd, trailer.data() + offset, trailer.size() - offset,
+            trailerOffset + static_cast<off_t>(offset));
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return false;
+        offset += static_cast<std::size_t>(count);
+    }
+    constexpr std::array<unsigned char, 8> journalMagic{0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7};
+    if (!std::ranges::equal(journalMagic, std::span(trailer).subspan(8, 8)))
+        return true;
+
+    const auto readBe32 = [&](std::size_t offset) -> std::uint32_t {
+        return (static_cast<std::uint32_t>(trailer[offset]) << 24)
+            | (static_cast<std::uint32_t>(trailer[offset + 1]) << 16)
+            | (static_cast<std::uint32_t>(trailer[offset + 2]) << 8)
+            | static_cast<std::uint32_t>(trailer[offset + 3]);
+    };
+    const std::uint32_t nameLen = readBe32(0);
+    const std::uint32_t expectedSum = readBe32(4);
+    if (nameLen == 0 || nameLen > 8192 || static_cast<off_t>(nameLen) > trailerOffset)
+        return true;
+
+    std::string masterPath(nameLen, '\0');
+    const off_t nameOffset = trailerOffset - static_cast<off_t>(nameLen);
+    for (std::size_t offset = 0; offset < masterPath.size();) {
+        const auto count = ::pread(fd, masterPath.data() + offset, masterPath.size() - offset,
+            nameOffset + static_cast<off_t>(offset));
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return false;
+        offset += static_cast<std::size_t>(count);
+    }
+    std::uint32_t actualSum = 0;
+    for (const unsigned char byte : masterPath) {
+        if (byte == 0) return true;
+        actualSum += byte;
+    }
+    if (actualSum != expectedSum)
+        return true;
+
+    // Resolve the referenced super-journal existence in read-only mode, then
+    // neutralize the external reference on the scratch journal so SQLite
+    // recovery can never touch or unlink files outside the scratch directory.
+    struct stat masterStat{};
+    if (::lstat(masterPath.c_str(), &masterStat) == 0) {
+        constexpr std::array<unsigned char, 8> cleared{};
+        const off_t magicOffset = info.st_size - 8;
+        for (std::size_t offset = 0; offset < cleared.size();) {
+            const auto out = ::pwrite(fd, cleared.data() + offset, cleared.size() - offset,
+                magicOffset + static_cast<off_t>(offset));
+            if (out < 0 && errno == EINTR) continue;
+            if (out <= 0) return false;
+            offset += static_cast<std::size_t>(out);
+        }
+        return true;
+    }
+    if (errno == ENOENT) {
+        ::close(guard.fd);
+        guard.fd = -1;
+        return ::unlink(scratchJournal.c_str()) == 0 || errno == ENOENT;
+    }
+    return false;
 }
 
 bool hasSqliteMagicHeader(const fs::path &file, const struct stat &expectedStat)
@@ -285,11 +381,7 @@ bool openRecoveredScratchSqlite(const fs::path &file, const struct stat &mainInf
     std::uint32_t expectedAppId, SqliteConnection &out)
 {
     out.reset();
-    constexpr std::uint64_t maxCopyBytes = 1ULL << 30;
-    const std::uint64_t totalBytes = static_cast<std::uint64_t>(mainInfo.st_size)
-        + (journalInfo ? static_cast<std::uint64_t>(journalInfo->st_size) : 0)
-        + (walInfo ? static_cast<std::uint64_t>(walInfo->st_size) : 0);
-    if (totalBytes > maxCopyBytes || !hasSqliteMagicHeader(file, mainInfo))
+    if (!hasSqliteMagicHeader(file, mainInfo))
         return false;
 
     fs::path tempBase;
@@ -312,7 +404,8 @@ bool openRecoveredScratchSqlite(const fs::path &file, const struct stat &mainInf
         out.reset();
         return false;
     }
-    if (journalInfo && !copyStoreFileToScratch(journalFile, *journalInfo, fs::path(scratchDb.native() + "-journal"))) {
+    const auto scratchJournal = fs::path(scratchDb.native() + "-journal");
+    if (journalInfo && !copyStoreFileToScratch(journalFile, *journalInfo, scratchJournal)) {
         out.reset();
         return false;
     }
@@ -334,6 +427,11 @@ bool openRecoveredScratchSqlite(const fs::path &file, const struct stat &mainInf
             return false;
         }
     } catch (const StorePaths::Refusal &) {
+        out.reset();
+        return false;
+    }
+
+    if (journalInfo && !isolateScratchRollbackMasterJournal(scratchJournal)) {
         out.reset();
         return false;
     }
@@ -421,48 +519,94 @@ bool checkSqliteApplicationId(const fs::path &file, std::uint32_t expectedAppId)
     return appId == expectedAppId;
 }
 
+bool openDirectImmutableSqlite(const fs::path &file, std::uint32_t expectedAppId, SqliteConnection &out)
+{
+    out.reset();
+    if (!checkSqliteApplicationId(file, expectedAppId))
+        return false;
+    const auto encoded = QUrl::toPercentEncoding(displayPath(file), "/");
+    const std::string uri = "file:" + encoded.toStdString() + "?mode=ro&immutable=1";
+    int flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_URI;
+#ifdef SQLITE_OPEN_NOFOLLOW
+    flags |= SQLITE_OPEN_NOFOLLOW;
+#endif
+    if (sqlite3_open_v2(uri.c_str(), &out.db, flags, nullptr) == SQLITE_OK && out.db
+        && sqlite3_busy_timeout(out.db, 1500) == SQLITE_OK
+        && sqlite3_db_config(out.db, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, nullptr) == SQLITE_OK
+        && sqlite3_db_config(out.db, SQLITE_DBCONFIG_DQS_DML, 0, nullptr) == SQLITE_OK
+        && sqlite3_exec(out.db, "PRAGMA query_only=ON;", nullptr, nullptr, nullptr) == SQLITE_OK) {
+        SqliteStatement appCheck;
+        if (sqlite3_prepare_v3(out.db, "PRAGMA application_id", -1, SQLITE_PREPARE_NO_VTAB, &appCheck.stmt, nullptr) == SQLITE_OK
+            && sqlite3_step(appCheck.stmt) == SQLITE_ROW) {
+            const auto appRow = sqlite3_column_int64(appCheck.stmt, 0);
+            if (appRow >= 0 && static_cast<std::uint64_t>(appRow) == expectedAppId)
+                return true;
+        }
+    }
+    out.reset();
+    return false;
+}
+
+bool openDirectLiveWalSqlite(const fs::path &file, const struct stat &mainInfo,
+    std::uint32_t expectedAppId, SqliteConnection &out)
+{
+    out.reset();
+    if (!hasSqliteMagicHeader(file, mainInfo))
+        return false;
+    int flags = SQLITE_OPEN_READONLY;
+#ifdef SQLITE_OPEN_NOFOLLOW
+    flags |= SQLITE_OPEN_NOFOLLOW;
+#endif
+    if (sqlite3_open_v2(file.c_str(), &out.db, flags, nullptr) == SQLITE_OK && out.db
+        && sqlite3_busy_timeout(out.db, 1500) == SQLITE_OK
+        && sqlite3_db_config(out.db, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, nullptr) == SQLITE_OK
+        && sqlite3_db_config(out.db, SQLITE_DBCONFIG_DQS_DML, 0, nullptr) == SQLITE_OK
+        && sqlite3_exec(out.db, "PRAGMA query_only=ON;", nullptr, nullptr, nullptr) == SQLITE_OK) {
+        SqliteStatement appCheck;
+        if (sqlite3_prepare_v3(out.db, "PRAGMA application_id", -1, SQLITE_PREPARE_NO_VTAB, &appCheck.stmt, nullptr) == SQLITE_OK
+            && sqlite3_step(appCheck.stmt) == SQLITE_ROW) {
+            const auto appRow = sqlite3_column_int64(appCheck.stmt, 0);
+            if (appRow >= 0 && static_cast<std::uint64_t>(appRow) == expectedAppId)
+                return true;
+        }
+    }
+    out.reset();
+    return false;
+}
+
 bool openReadOnlySqlite(const fs::path &file, std::uint32_t expectedAppId, SqliteConnection &out)
 {
     out.reset();
     std::optional<struct stat> mainInfo;
     std::optional<struct stat> journalInfo;
     std::optional<struct stat> walInfo;
+    std::optional<struct stat> shmInfo;
     try {
         mainInfo = StorePaths::privateFile(file);
         journalInfo = StorePaths::privateFile(file.native() + "-journal");
         walInfo = StorePaths::privateFile(file.native() + "-wal");
-        (void)StorePaths::privateFile(file.native() + "-shm");
+        shmInfo = StorePaths::privateFile(file.native() + "-shm");
     } catch (const StorePaths::Refusal &) {
         return false;
     }
     if (!mainInfo)
         return false;
-    if (journalInfo.has_value() || walInfo.has_value())
-        return openRecoveredScratchSqlite(file, *mainInfo, journalInfo, walInfo, expectedAppId, out);
 
-    if (checkSqliteApplicationId(file, expectedAppId)) {
-        const auto encoded = QUrl::toPercentEncoding(displayPath(file), "/");
-        const std::string uri = "file:" + encoded.toStdString() + "?mode=ro&immutable=1";
-        int flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_URI;
-#ifdef SQLITE_OPEN_NOFOLLOW
-        flags |= SQLITE_OPEN_NOFOLLOW;
-#endif
-        if (sqlite3_open_v2(uri.c_str(), &out.db, flags, nullptr) == SQLITE_OK && out.db
-            && sqlite3_busy_timeout(out.db, 1500) == SQLITE_OK
-            && sqlite3_db_config(out.db, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, nullptr) == SQLITE_OK
-            && sqlite3_db_config(out.db, SQLITE_DBCONFIG_DQS_DML, 0, nullptr) == SQLITE_OK
-            && sqlite3_exec(out.db, "PRAGMA query_only=ON;", nullptr, nullptr, nullptr) == SQLITE_OK) {
-            SqliteStatement appCheck;
-            if (sqlite3_prepare_v3(out.db, "PRAGMA application_id", -1, SQLITE_PREPARE_NO_VTAB, &appCheck.stmt, nullptr) == SQLITE_OK
-                && sqlite3_step(appCheck.stmt) == SQLITE_ROW) {
-                const auto appRow = sqlite3_column_int64(appCheck.stmt, 0);
-                if (appRow >= 0 && static_cast<std::uint64_t>(appRow) == expectedAppId)
-                    return true;
-            }
-        }
-        out.reset();
+    // When no rollback journal exists and the WAL is absent or empty, read the
+    // main database directly as immutable without copying or creating sidecars.
+    if (!journalInfo && (!walInfo || walInfo->st_size == 0))
+        return openDirectImmutableSqlite(file, expectedAppId, out);
+
+    // When a live WAL and its SHM index already exist without a rollback
+    // journal, read the consistent live WAL snapshot directly in O(1) space
+    // without creating new sidecars; fall back to scratch recovery if the
+    // existing SHM is stale and requires recovery.
+    if (!journalInfo && walInfo && walInfo->st_size > 0 && shmInfo) {
+        if (openDirectLiveWalSqlite(file, *mainInfo, expectedAppId, out))
+            return true;
     }
-    return false;
+
+    return openRecoveredScratchSqlite(file, *mainInfo, journalInfo, walInfo, expectedAppId, out);
 }
 
 bool columnTextEquals(sqlite3_stmt *stmt, int col, std::string_view expected)
@@ -1336,6 +1480,16 @@ CoreResult<void> checkDirectoryNotUnpublishedFreshStage(const fs::path &root)
             }
         }
 
+        const std::string *phase = nullptr;
+        if (const auto *phaseVal = findMember("phase")) {
+            phase = std::get_if<std::string>(&phaseVal->data);
+            if (!phase || *phase != "initializing" || hasCut || *dev == 0 || *ino == 0) {
+                if (stageNamed)
+                    return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired, "Invalid fresh restore staging ownership file"});
+                return {};
+            }
+        }
+
         bool reclaiming = false;
         if (const auto *reclaimingVal = findMember("reclaiming")) {
             const auto *flag = std::get_if<bool>(&reclaimingVal->data);
@@ -1356,6 +1510,8 @@ CoreResult<void> checkDirectoryNotUnpublishedFreshStage(const fs::path &root)
         expected.emplace_back(Value{std::string("target")}, Value{*target});
         expected.emplace_back(Value{std::string("generation")}, Value{*generation});
         expected.emplace_back(Value{std::string("operation")}, Value{*operation});
+        if (phase)
+            expected.emplace_back(Value{std::string("phase")}, Value{*phase});
         if (hasCut) {
             expected.emplace_back(Value{std::string("core_frontier")}, Value{*coreFrontier});
             expected.emplace_back(Value{std::string("history_frontier")}, Value{*historyFrontier});
@@ -1391,29 +1547,33 @@ CoreResult<void> checkDirectoryNotUnpublishedFreshStage(const fs::path &root)
 CoreResult<void> HistoryPath::checkNotUnpublishedFreshRestoreStage(const AppPaths::Profile &profile)
 {
     std::vector<fs::path> candidates;
-    const auto addCandidate = [&](const fs::path &path) {
-        if (path.empty()) return;
-        if (std::ranges::find(candidates, path) == candidates.end())
-            candidates.push_back(path);
+    const auto addAncestors = [&](fs::path current) {
+        while (!current.empty()) {
+            if (std::ranges::find(candidates, current) == candidates.end())
+                candidates.push_back(current);
+            const auto parent = current.parent_path();
+            if (parent.empty() || parent == current)
+                break;
+            current = parent;
+        }
     };
-    if (!profile.root.isEmpty()) {
+    const auto addPathAndAncestors = [&](const QString &value) {
+        if (value.isEmpty()) return;
         try {
-            const auto resolved = StorePaths::resolvedPath(profile.root);
-            addCandidate(resolved);
-            if (resolved.has_parent_path() && resolved.parent_path() != resolved)
-                addCandidate(resolved.parent_path());
+            addAncestors(StorePaths::resolvedPath(value));
         } catch (const StorePaths::Refusal &) {
         }
-    }
-    for (const auto &category : {profile.data, profile.state, profile.cache, profile.config}) {
-        if (category.isEmpty()) continue;
-        try {
-            const auto resolved = StorePaths::resolvedPath(category);
-            if (resolved.has_parent_path() && resolved.parent_path() != resolved)
-                addCandidate(resolved.parent_path());
-        } catch (const StorePaths::Refusal &) {
-        }
-    }
+        const auto raw = StorePaths::absolute(value).lexically_normal();
+        addAncestors(!raw.has_filename() && raw.has_relative_path() ? raw.parent_path() : raw);
+    };
+
+    addPathAndAncestors(profile.root);
+    for (const auto &category : {profile.data, profile.state, profile.cache, profile.config})
+        addPathAndAncestors(category);
+    const QString runtimeDir = qEnvironmentVariable("XDG_RUNTIME_DIR").trimmed();
+    if (!runtimeDir.isEmpty())
+        addPathAndAncestors(runtimeDir);
+
     for (const auto &candidate : candidates) {
         if (const auto ok = checkDirectoryNotUnpublishedFreshStage(candidate); !ok)
             return ok;
@@ -1441,6 +1601,36 @@ CoreResult<void> HistoryPath::verifyNoCutFreshStageStores(
         if (sqlite3_step(stmt.stmt) != SQLITE_DONE)
             return std::nullopt;
         return value;
+    };
+
+    const auto allOtherTablesEmpty = [&](sqlite3 *db, const std::set<std::string_view> &allowedNonEmpty) -> bool {
+        std::vector<std::string> tables;
+        {
+            SqliteStatement stmt;
+            if (sqlite3_prepare_v3(db,
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*'",
+                    -1, SQLITE_PREPARE_NO_VTAB, &stmt.stmt, nullptr) != SQLITE_OK)
+                return false;
+            for (;;) {
+                const int step = sqlite3_step(stmt.stmt);
+                if (step == SQLITE_DONE) break;
+                if (step != SQLITE_ROW || sqlite3_column_type(stmt.stmt, 0) != SQLITE_TEXT)
+                    return false;
+                const auto *raw = reinterpret_cast<const char *>(sqlite3_column_text(stmt.stmt, 0));
+                const int len = sqlite3_column_bytes(stmt.stmt, 0);
+                if (!raw || len <= 0) return false;
+                std::string tableName(raw, static_cast<std::size_t>(len));
+                if (tableName.contains('"')) return false;
+                tables.push_back(std::move(tableName));
+            }
+        }
+        for (const auto &table : tables) {
+            if (allowedNonEmpty.contains(table)) continue;
+            const auto count = readSingleInteger(db, "SELECT count(*) FROM \"" + table + "\"");
+            if (!count || *count != 0)
+                return false;
+        }
+        return true;
     };
 
     const auto openForCheck = [](const fs::path &file, std::uint32_t expectedAppId, SqliteConnection &out) -> bool {
@@ -1473,69 +1663,187 @@ CoreResult<void> HistoryPath::verifyNoCutFreshStageStores(
         return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
             "Interrupted restore stage stores cannot be verified disposable"});
     }
+
+    std::string coreListener;
+    std::string coreOrigin;
+    std::int64_t coreFrontier = 0;
     {
         SqliteStatement meta;
-        if (sqlite3_prepare_v3(coreDb.db, "SELECT local_generation FROM core_meta WHERE singleton=1",
+        if (sqlite3_prepare_v3(coreDb.db,
+                "SELECT local_generation, listener_id, writer_origin, frontier FROM core_meta WHERE singleton=1",
                 -1, SQLITE_PREPARE_NO_VTAB, &meta.stmt, nullptr) != SQLITE_OK
             || sqlite3_step(meta.stmt) != SQLITE_ROW
             || !columnTextEquals(meta.stmt, 0, expectedGeneration)
-            || sqlite3_step(meta.stmt) != SQLITE_DONE)
+            || sqlite3_column_type(meta.stmt, 1) != SQLITE_TEXT
+            || sqlite3_column_type(meta.stmt, 2) != SQLITE_TEXT
+            || sqlite3_column_type(meta.stmt, 3) != SQLITE_INTEGER)
+            return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+                "Interrupted restore stage stores cannot be verified disposable"});
+        coreListener.assign(reinterpret_cast<const char *>(sqlite3_column_text(meta.stmt, 1)),
+            static_cast<std::size_t>(sqlite3_column_bytes(meta.stmt, 1)));
+        coreOrigin.assign(reinterpret_cast<const char *>(sqlite3_column_text(meta.stmt, 2)),
+            static_cast<std::size_t>(sqlite3_column_bytes(meta.stmt, 2)));
+        coreFrontier = sqlite3_column_int64(meta.stmt, 3);
+        if (coreFrontier < 0 || sqlite3_step(meta.stmt) != SQLITE_DONE)
             return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
                 "Interrupted restore stage stores cannot be verified disposable"});
     }
+
     const auto coreCommands = readSingleInteger(coreDb.db, "SELECT count(*) FROM ops_command");
     const auto coreStamps = readSingleInteger(coreDb.db, "SELECT COALESCE(max(serial),0) FROM ops_stamp");
+    const auto coreStampCount = readSingleInteger(coreDb.db, "SELECT count(*) FROM ops_stamp");
     const auto coreEvents = readSingleInteger(coreDb.db, "SELECT count(*) FROM ops_pair_event");
     const auto coreCommandEvents = readSingleInteger(coreDb.db,
         "SELECT count(*) FROM ops_pair_event WHERE command_id IS NOT NULL");
     const auto coreSettledEvents = readSingleInteger(coreDb.db,
         "SELECT count(*) FROM ops_pair_event WHERE command_id IS NULL AND state!=0");
+    const auto coreProgressRows = readSingleInteger(coreDb.db, "SELECT count(*) FROM ops_pair_progress");
     const auto coreProgressSettled = readSingleInteger(coreDb.db,
         "SELECT COALESCE((SELECT settled FROM ops_pair_progress WHERE singleton=1), 0)");
-    if (!coreCommands || !coreStamps || !coreEvents || !coreCommandEvents
-        || !coreSettledEvents || !coreProgressSettled
-        || *coreCommands < 0 || *coreStamps < 0 || *coreEvents < 0 || *coreCommandEvents < 0
-        || *coreSettledEvents < 0 || *coreProgressSettled < 0
+    const auto predecessorTrust = readSingleInteger(coreDb.db,
+        "SELECT count(*) FROM principal_trust WHERE basis='predecessor'");
+    const auto nonOwnTrust = readSingleInteger(coreDb.db,
+        "SELECT count(*) FROM principal_trust WHERE basis!='own-origin'");
+    const auto totalTrust = readSingleInteger(coreDb.db, "SELECT count(*) FROM principal_trust");
+    const auto identityRows = readSingleInteger(coreDb.db, "SELECT count(*) FROM identity");
+    const auto catalogueRevision = readSingleInteger(coreDb.db,
+        "SELECT COALESCE((SELECT revision FROM ops_catalogue_revision WHERE singleton=1), -1)");
+    const auto portableImports = readSingleInteger(coreDb.db, "SELECT count(*) FROM ops_portable_import");
+    const auto fileRoots = readSingleInteger(coreDb.db, "SELECT count(*) FROM ops_file_root");
+    const auto ratingActs = readSingleInteger(coreDb.db, "SELECT count(*) FROM ops_rating_act");
+    const auto bindingPolicies = readSingleInteger(coreDb.db, "SELECT count(*) FROM ops_binding_policy");
+
+    if (!coreCommands || !coreStamps || !coreStampCount || !coreEvents || !coreCommandEvents
+        || !coreSettledEvents || !coreProgressRows || !coreProgressSettled
+        || !predecessorTrust || !nonOwnTrust || !totalTrust || !identityRows || !catalogueRevision
+        || !portableImports || !fileRoots || !ratingActs || !bindingPolicies
+        || *coreCommands < 0 || *coreStamps < 0 || *coreStampCount < 0 || *coreEvents < 0
+        || *coreCommandEvents < 0 || *coreSettledEvents < 0 || *coreProgressRows < 0
+        || *coreProgressSettled < 0 || *predecessorTrust < 0 || *nonOwnTrust < 0
+        || *totalTrust < 0 || *identityRows < 0 || *catalogueRevision < 0
+        || *portableImports < 0 || *fileRoots < 0 || *ratingActs < 0 || *bindingPolicies < 0
+        || *coreStampCount != *coreStamps
         || *coreSettledEvents != *coreProgressSettled || *coreSettledEvents > *coreEvents)
         return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
             "Interrupted restore stage stores cannot be verified disposable"});
-    const std::int64_t maxCoreStamps = requireHistory ? (2 + *coreSettledEvents) : 1;
-    if (*coreCommands > 0 || *coreCommandEvents > 0 || *coreStamps > maxCoreStamps
-        || (!requireHistory && *coreEvents > 0))
-        return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
-            "Interrupted restore stage contains post-restore writes"});
 
-    if (!requireHistory)
+    const auto checkPreImportCoreBaseline = [&](bool allowBaselineStamp) -> bool {
+        static const std::set<std::string_view> coreInitTables{
+            "core_meta",
+            "identity",
+            "principal_trust",
+            "ops_catalogue_revision",
+            "ops_binding_installation",
+            "ops_pair_progress",
+            "ops_stamp",
+        };
+        const std::int64_t maxStamp = allowBaselineStamp ? 1 : 0;
+        const std::int64_t maxProgress = allowBaselineStamp ? 1 : 0;
+        return coreFrontier == 0 && *coreCommands == 0 && *coreEvents == 0
+            && *coreStamps <= maxStamp && *coreProgressRows <= maxProgress
+            && *predecessorTrust == 0 && *nonOwnTrust == 0 && *totalTrust == 1
+            && *identityRows == 2 && *catalogueRevision == 0
+            && allOtherTablesEmpty(coreDb.db, coreInitTables);
+    };
+
+    if (!requireHistory) {
+        if (!checkPreImportCoreBaseline(/*allowBaselineStamp=*/false))
+            return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+                "Interrupted restore stage contains post-restore writes"});
         return {};
+    }
 
     SqliteConnection historyDb;
-    if (!openForCheck(historyFile, historyApplicationId, historyDb))
+    if (!openForCheck(historyFile, historyApplicationId, historyDb)) {
+        // If History initialization spilled pages before committing, rolling
+        // back its journal on the scratch copy yields an empty schema; accept
+        // it only when Core is still at its exact pre-pairing baseline.
+        SqliteConnection emptyHistoryDb;
+        if (checkPreImportCoreBaseline(/*allowBaselineStamp=*/false)
+            && openForCheck(historyFile, 0, emptyHistoryDb)) {
+            const auto objectCount = readSingleInteger(emptyHistoryDb.db, "SELECT count(*) FROM sqlite_master");
+            if (objectCount && *objectCount == 0)
+                return {};
+        }
         return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
             "Interrupted restore stage stores cannot be verified disposable"});
+    }
+
+    std::string historyOrigin;
     std::int64_t historyFrontier = 0;
+    bool nativeHistoryNull = false;
     {
         SqliteStatement meta;
-        if (sqlite3_prepare_v3(historyDb.db, "SELECT local_generation, frontier FROM history_meta WHERE singleton=1",
+        if (sqlite3_prepare_v3(historyDb.db,
+                "SELECT local_generation, listener_id, writer_origin, core_writer_origin, frontier, native_history "
+                "FROM history_meta WHERE singleton=1",
                 -1, SQLITE_PREPARE_NO_VTAB, &meta.stmt, nullptr) != SQLITE_OK
             || sqlite3_step(meta.stmt) != SQLITE_ROW
             || !columnTextEquals(meta.stmt, 0, expectedGeneration)
-            || sqlite3_column_type(meta.stmt, 1) != SQLITE_INTEGER)
+            || !columnTextEquals(meta.stmt, 1, coreListener)
+            || sqlite3_column_type(meta.stmt, 2) != SQLITE_TEXT
+            || !columnTextEquals(meta.stmt, 3, coreOrigin)
+            || sqlite3_column_type(meta.stmt, 4) != SQLITE_INTEGER)
             return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
                 "Interrupted restore stage stores cannot be verified disposable"});
-        historyFrontier = sqlite3_column_int64(meta.stmt, 1);
+        historyOrigin.assign(reinterpret_cast<const char *>(sqlite3_column_text(meta.stmt, 2)),
+            static_cast<std::size_t>(sqlite3_column_bytes(meta.stmt, 2)));
+        historyFrontier = sqlite3_column_int64(meta.stmt, 4);
+        nativeHistoryNull = sqlite3_column_type(meta.stmt, 5) == SQLITE_NULL;
         if (historyFrontier < 0 || sqlite3_step(meta.stmt) != SQLITE_DONE)
             return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
                 "Interrupted restore stage stores cannot be verified disposable"});
     }
+
+    if (*coreProgressRows == 1) {
+        SqliteStatement progressOrigin;
+        if (sqlite3_prepare_v3(coreDb.db, "SELECT history_origin FROM ops_pair_progress WHERE singleton=1",
+                -1, SQLITE_PREPARE_NO_VTAB, &progressOrigin.stmt, nullptr) != SQLITE_OK
+            || sqlite3_step(progressOrigin.stmt) != SQLITE_ROW
+            || !columnTextEquals(progressOrigin.stmt, 0, historyOrigin)
+            || sqlite3_step(progressOrigin.stmt) != SQLITE_DONE)
+            return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+                "Interrupted restore stage stores cannot be verified disposable"});
+    }
+
     const auto historyCommands = readSingleInteger(historyDb.db, "SELECT count(*) FROM ops_command");
     const auto historyStamps = readSingleInteger(historyDb.db, "SELECT COALESCE(max(serial),0) FROM ops_stamp");
+    const auto historyStampCount = readSingleInteger(historyDb.db, "SELECT count(*) FROM ops_stamp");
     const auto historyReceipts = readSingleInteger(historyDb.db, "SELECT count(*) FROM ops_pair_receipt");
-    if (!historyCommands || !historyStamps || !historyReceipts
-        || *historyCommands < 0 || *historyStamps < 0 || *historyReceipts < 0)
+    if (!historyCommands || !historyStamps || !historyStampCount || !historyReceipts
+        || *historyCommands < 0 || *historyStamps < 0 || *historyStampCount < 0 || *historyReceipts < 0
+        || *historyStampCount != *historyStamps)
         return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
             "Interrupted restore stage stores cannot be verified disposable"});
-    const std::int64_t maxHistoryStamps = (historyFrontier > 0 ? 2 : 1) + *historyReceipts;
-    if (*historyCommands > 0 || *historyReceipts > *coreEvents || *historyStamps > maxHistoryStamps)
+
+    if (*predecessorTrust == 0) {
+        // No checkpoint import has committed yet; do not grant an import stamp
+        // allowance. Require both stores to match the exact pre-import baseline.
+        static const std::set<std::string_view> historyInitTables{
+            "history_meta",
+            "history_count_cut",
+            "ops_stamp",
+        };
+        const bool historyBaseline = historyFrontier == 0 && nativeHistoryNull
+            && *historyCommands == 0 && *historyReceipts == 0 && *historyStamps <= 1
+            && *coreStamps <= *historyStamps
+            && allOtherTablesEmpty(historyDb.db, historyInitTables);
+        if (!checkPreImportCoreBaseline(/*allowBaselineStamp=*/true) || !historyBaseline)
+            return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+                "Interrupted restore stage contains post-restore writes"});
+        return {};
+    }
+
+    // A paired checkpoint restore import commits predecessor trust, bumps both
+    // frontiers to at least 1, and records exactly stamp 2 on each store before
+    // settling any restore invalidation events (each adding 1 stamp per store).
+    if (coreFrontier < 1 || historyFrontier < 1 || *coreProgressRows != 1
+        || *coreCommands > 0 || *coreCommandEvents > 0 || *historyCommands > 0
+        || *portableImports > 0 || *fileRoots > 0 || *ratingActs > 0 || *bindingPolicies > 0
+        || *historyReceipts < *coreSettledEvents || *historyReceipts > *coreEvents
+        || (*historyReceipts - *coreSettledEvents) > 1
+        || *coreStamps != (2 + *coreSettledEvents)
+        || *historyStamps != (2 + *historyReceipts))
         return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
             "Interrupted restore stage contains post-restore writes"});
     return {};

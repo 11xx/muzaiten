@@ -428,6 +428,13 @@ StoreGeneration StoreGeneration::select(const QStringList &explicitStorePaths, D
     if (const auto stageCheck = HistoryPath::checkNotUnpublishedFreshRestoreStage(profile); !stageCheck)
         throw Refusal(profile.root.isEmpty() ? profile.data : profile.root,
             QString::fromStdString(stageCheck.error().detail));
+    for (const auto &explicitPath : explicitStorePaths) {
+        if (explicitPath.isEmpty()) continue;
+        AppPaths::Profile explicitProfile;
+        explicitProfile.data = explicitPath;
+        if (const auto stageCheck = HistoryPath::checkNotUnpublishedFreshRestoreStage(explicitProfile); !stageCheck)
+            throw Refusal(explicitPath, QString::fromStdString(stageCheck.error().detail));
+    }
     auto request = qEnvironmentVariable("MUZAITEN_STORE_GENERATION").trimmed();
     const bool ordinary = profile.root.isEmpty();
     const auto parent = QDir(profile.data).filePath(QStringLiteral("generations"));

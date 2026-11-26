@@ -144,6 +144,7 @@ using ActivationProgress = std::function<void(ActivationPhase)>;
 
 enum class FreshRestorePhase {
     BeforePublish,
+    AfterReclaimQuarantine,
     AfterReclaimOwnerMarked,
     AfterReclaimFirstUnlink,
 };
