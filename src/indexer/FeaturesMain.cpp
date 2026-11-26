@@ -19,6 +19,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QScopeGuard>
 #include <QJsonDocument>
 #include <QJsonArray>
 #include <QJsonObject>
@@ -3079,6 +3080,17 @@ qint64 resolveByteOption(const std::optional<qint64> &flag, const StoreFile &sta
 
 void checkpointFeaturesWal(QSqlDatabase &database, bool nonBlocking = false)
 {
+    // Never stall behind a pinned reader during exit or cancellation: try a
+    // nonblocking TRUNCATE first so an idle store shrinks its WAL to zero, and
+    // immediately fall back to PASSIVE when another connection holds a snapshot.
+    {
+        QSqlQuery timeout(database);
+        (void)timeout.exec(QStringLiteral("PRAGMA busy_timeout = 0"));
+    }
+    const auto restoreTimeout = qScopeGuard([&database] {
+        QSqlQuery restore(database);
+        (void)restore.exec(QStringLiteral("PRAGMA busy_timeout = 5000"));
+    });
     if (!nonBlocking) {
         QSqlQuery checkpoint(database);
         if (checkpoint.exec(QStringLiteral("PRAGMA wal_checkpoint(TRUNCATE)")) && checkpoint.next()) {
@@ -3100,9 +3112,7 @@ void checkpointFeaturesWalFile(const QString &featuresPath, bool nonBlocking = f
     QSqlDatabase &database = connection.database();
     database.setDatabaseName(QUrl::fromLocalFile(canonicalPath).toString(QUrl::FullyEncoded)
                              + QStringLiteral("?mode=rw"));
-    database.setConnectOptions(nonBlocking
-        ? QStringLiteral("QSQLITE_OPEN_URI;QSQLITE_BUSY_TIMEOUT=0")
-        : QStringLiteral("QSQLITE_OPEN_URI;QSQLITE_BUSY_TIMEOUT=5000"));
+    database.setConnectOptions(QStringLiteral("QSQLITE_OPEN_URI;QSQLITE_BUSY_TIMEOUT=0"));
     if (database.open()) checkpointFeaturesWal(database, nonBlocking);
 }
 
@@ -3518,6 +3528,11 @@ int runRefresh(const RefreshOptions &options)
     }
     result.insert(QStringLiteral("semantic"), semantic);
     checkpointFeaturesWalFile(options.featuresPath);
+    if (stopRequested()) {
+        result.insert(QStringLiteral("canceled"), true);
+        emitTerminalResult(result, options.json, options.progress);
+        return 130;
+    }
     emitTerminalResult(result, options.json, options.progress);
     return 0;
 }

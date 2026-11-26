@@ -2636,6 +2636,61 @@ sys.exit(2)
     QVERIFY2(result.value(QStringLiteral("canceled")).toBool(), stdoutBytes.constData());
     QCOMPARE(result.value(QStringLiteral("semantic")).toObject().value(QStringLiteral("state")).toString(),
              QStringLiteral("canceled"));
+
+    // Also verify the normal post-provider completion checkpoint does not stall
+    // behind a pinned WAL reader (so final exit and late cancellation both stay
+    // well under the desktop cancel deadline).
+    const QString fastProvider = dir.filePath(QStringLiteral("wal-fast-complete-provider"));
+    QFile fastScript(fastProvider);
+    QVERIFY(fastScript.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    fastScript.write(R"PY(#!/usr/bin/env python3
+import json, sqlite3, sys
+
+request = json.load(sys.stdin)
+op = request["operation"]
+rid = request["request_id"]
+if op == "capabilities":
+    print(json.dumps({"protocol_version": 1, "request_id": rid, "event": "result",
+                      "result": {"capability": "clap", "protocol_versions": [1],
+                                 "operations": ["capabilities", "scan", "neighbors"]}}), flush=True)
+    sys.exit(0)
+if op == "scan":
+    conn = sqlite3.connect(request["parameters"]["features"])
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('test.wal.marker', 'pinned-complete')")
+    conn.commit()
+    conn.close()
+    print(json.dumps({"protocol_version": 1, "request_id": rid, "event": "result",
+                      "result": {"embedded": 0}}), flush=True)
+    sys.exit(0)
+sys.exit(2)
+)PY");
+    fastScript.close();
+    QVERIFY(fastScript.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+
+    QProcess completeProcess;
+    QElapsedTimer completeTimer;
+    completeTimer.start();
+    completeProcess.start(muzaitenIndexPath(), {
+        QStringLiteral("refresh"), QStringLiteral("--library"), library,
+        QStringLiteral("--features"), features, QStringLiteral("--state"), state,
+        QStringLiteral("--semantic"), QStringLiteral("--provider"), fastProvider,
+        QStringLiteral("--jobs"), QStringLiteral("1"), QStringLiteral("--progress=jsonl"),
+    });
+    QVERIFY2(completeProcess.waitForStarted(5000), qPrintable(completeProcess.errorString()));
+    QVERIFY2(completeProcess.waitForFinished(2500),
+             qPrintable(QStringLiteral("Post-semantic completion checkpoint stalled behind pinned WAL reader (%1 ms)")
+                            .arg(completeTimer.elapsed())));
+    QCOMPARE(completeProcess.exitStatus(), QProcess::NormalExit);
+    QCOMPARE(completeProcess.exitCode(), 0);
+    const QList<QByteArray> completeLines = completeProcess.readAllStandardOutput().trimmed().split('\n');
+    QVERIFY(!completeLines.isEmpty());
+    const QJsonObject completeTerminal = parseJsonObject(completeLines.last());
+    QCOMPARE(completeTerminal.value(QStringLiteral("event")).toString(), QStringLiteral("result"));
+    QCOMPARE(completeTerminal.value(QStringLiteral("result")).toObject()
+                 .value(QStringLiteral("semantic")).toObject()
+                 .value(QStringLiteral("state")).toString(),
+             QStringLiteral("ready"));
 }
 
 // Claim: the decoded-memory budget bounds what admitted tracks reserve
