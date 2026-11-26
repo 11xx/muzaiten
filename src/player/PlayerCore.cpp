@@ -98,8 +98,6 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, QObject *parent)
             m_pausedAtMs = 0;
         }
     });
-    connect(this, &PlayerCore::queueChanged, this, [this]() { ++m_queueRevision; });
-    connect(this, &PlayerCore::queueReset, this, [this]() { ++m_queueRevision; });
     m_stopAfterTimer.setSingleShot(true);
     m_stopAfterTimer.setTimerType(Qt::PreciseTimer);
     connect(&m_stopAfterTimer,
@@ -509,14 +507,22 @@ QString PlayerCore::resolvePath(const Track &track) const
 void PlayerCore::setRandomTrackProvider(RandomTrackProvider provider)
 {
     m_randomTracks = std::move(provider);
-    m_preparedContext.reset();
+    if (m_shuffleMode == ShuffleMode::Library && m_libraryShufflePercent > 0
+        && !(m_radioActive && m_preparedNext.radioDecided)) {
+        m_preparedContext.reset();
+    }
 }
 
 void PlayerCore::setRadioProvider(RandomTrackProvider provider, RadioPickCommit commit)
 {
     m_radioTracks = std::move(provider);
     m_commitRadioPick = std::move(commit);
-    m_preparedContext.reset();
+    const bool radioGoverns = m_radioActive
+        && (m_shuffleMode != ShuffleMode::Off || m_queueIndex < 0 || m_queueIndex + 1 >= m_queue.size());
+    const bool ambientRadioGoverns = m_shuffleMode == ShuffleMode::Radio && m_radioShufflePercent > 0;
+    if (radioGoverns || ambientRadioGoverns) {
+        m_preparedContext.reset();
+    }
 }
 
 void PlayerCore::playAt(int index, bool notifyScrobbler, bool startPaused,
@@ -824,6 +830,7 @@ void PlayerCore::skipCurrentTrack()
         if (!target.injected.path.isEmpty()) {
             emit aboutToInjectLibraryTrack(target.injected);
             m_queue.push_back(queueOccurrence(target.injected, m_queue));
+            ++m_queueRevision;
             emit queueChanged();
             playAt(static_cast<int>(m_queue.size()) - 1, true, false, false,
                    /*userInitiated=*/false);
@@ -1115,6 +1122,7 @@ void PlayerCore::appendAndPlay(const Track &track)
 
     emit aboutToAddTracks(QVector<Track>{track});
     m_queue.push_back(queueOccurrence(track, m_queue));
+    ++m_queueRevision;
     emit queueChanged();
     playAt(static_cast<int>(m_queue.size() - 1), true, false, /*explicitJump=*/true);
 }
@@ -1134,6 +1142,7 @@ void PlayerCore::playTracksNext(const QVector<Track> &tracks)
                 m_queue.push_back(queueOccurrence(track, m_queue));
             }
         }
+        ++m_queueRevision;
         if (m_queueIndex < 0 && start < m_queue.size()) {
             // Show the new rows, then start playback (playAt prepares next).
             emit queueChanged();
@@ -1162,6 +1171,7 @@ void PlayerCore::playTracksNext(const QVector<Track> &tracks)
     m_playNextInsertIndex = insertAt + inserted;
     // Inserting mid-queue shifts later rows, invalidating the shuffle bag/history.
     resetShuffleState();
+    ++m_queueRevision;
     prepareNext();
     emit queueChanged();
 }
@@ -1176,6 +1186,7 @@ void PlayerCore::appendTracks(const QVector<Track> &tracks)
         }
     }
     collapsePlayNextIfStale();
+    ++m_queueRevision;
     prepareNext();
     emit queueChanged();
 }
@@ -1190,6 +1201,7 @@ void PlayerCore::restoreEnqueuedTracks(const QVector<std::pair<qsizetype, Track>
         if (index < m_playNextInsertIndex) ++m_playNextInsertIndex;
     }
     resetShuffleState();
+    ++m_queueRevision;
     prepareNext();
     emit queueChanged();
 }
@@ -1210,6 +1222,7 @@ void PlayerCore::injectTracks(const QVector<Track> &tracks)
         return;
     }
     collapsePlayNextIfStale();
+    ++m_queueRevision;
     prepareNext();
     emit queueChanged();
 }
@@ -1281,6 +1294,7 @@ void PlayerCore::moveRows(const QVector<int> &rows, int destinationRow)
     // block (its ordinals no longer reflect a single "play next" batch).
     m_playNextInsertIndex = std::clamp(m_queueIndex + 1, 0, static_cast<int>(m_queue.size()));
     resetShuffleState();
+    ++m_queueRevision;
     prepareNext();
     emit queueChanged();
 }
@@ -1355,6 +1369,7 @@ void PlayerCore::removeRows(const QVector<int> &rows)
     m_playNextInsertIndex = std::clamp(oldPlayNextInsertIndex - removedBeforePlayNextEnd,
                                        m_queueIndex + 1, static_cast<int>(m_queue.size()));
     resetShuffleState();
+    ++m_queueRevision;
     prepareNext();
     emit queueChanged();
     if (m_queueIndex >= 0 && m_queueIndex < m_queue.size()) {
@@ -1408,6 +1423,7 @@ void PlayerCore::clearKeepingCurrent()
     m_queueIndex = 0;
     m_playNextInsertIndex = 1;
     resetShuffleState();
+    ++m_queueRevision;
     prepareNext();
     emit queueChanged();
     if (m_currentTrack.path != current.path) {
@@ -1429,6 +1445,7 @@ void PlayerCore::clearAll()
     m_playNextInsertIndex = -1;
     m_currentTrack = {};
     resetShuffleState();
+    ++m_queueRevision;
     prepareNext();
     emit queueChanged();
     m_backend->stop();
@@ -1613,6 +1630,7 @@ void PlayerCore::resetQueue(const QVector<Track> &tracks, int index, int playNex
         || m_pendingStagedStartPath != m_currentTrack.path) {
         m_pendingStagedStartPath.clear();
     }
+    ++m_queueRevision;
     emit queueReset();
 }
 
@@ -2049,6 +2067,7 @@ void PlayerCore::applyAutoNext(const AutoNext &next, bool userInitiated, Resolve
         m_queue.push_back(queueOccurrence(next.injected, m_queue));
         pushHistory(m_queueIndex);
         m_shuffleForward.clear();
+        ++m_queueRevision;
         emit queueChanged();
         playAt(static_cast<int>(m_queue.size()) - 1, true, false, false, userInitiated);
         return;

@@ -2507,6 +2507,10 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
     });
     verifyPreserved(ShuffleMode::Off, true, [&] {
         m_core->setRadioActive(false);
+        m_core->setRadioProvider({});
+    });
+    verifyPreserved(ShuffleMode::Off, false, [&] {
+        m_core->appendTracks(makeTracks({"/c"}));
     });
 
     // When active Radio yields no pick at queue end and falls through to
