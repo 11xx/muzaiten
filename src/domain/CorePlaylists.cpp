@@ -315,6 +315,24 @@ struct Visit : Visitors... { using Visitors::operator()...; };
 Bytes playlistFingerprint(const PlaylistCommand &command, std::optional<std::uint64_t> frontier)
 {
     auto value = object();
+    const auto encodeInput = [](const PlaylistOccurrenceInput &input) -> Value {
+        if (!input.comment && !input.privateMetadata) return Value{input.body};
+        auto entry = object();
+        setMember(entry, "body", Value{input.body});
+        if (input.comment) setMember(entry, "comment", stringValue(*input.comment));
+        if (input.privateMetadata) {
+            auto meta = object();
+            if (input.privateMetadata->query) setMember(meta, "query", stringValue(*input.privateMetadata->query));
+            if (input.privateMetadata->externalId) setMember(meta, "external_id", stringValue(*input.privateMetadata->externalId));
+            if (input.privateMetadata->addedAt)
+                setMember(meta, "added_at", number(static_cast<std::size_t>(std::max<std::int64_t>(0, *input.privateMetadata->addedAt))));
+            if (input.privateMetadata->modifiedAt)
+                setMember(meta, "modified_at", number(static_cast<std::size_t>(std::max<std::int64_t>(0, *input.privateMetadata->modifiedAt))));
+            if (input.privateMetadata->clearCandidates) setMember(meta, "clear_candidates", Value{true});
+            setMember(entry, "private_metadata", std::move(meta));
+        }
+        return entry;
+    };
     setMember(value, "operation", number(command.body.index()));
     if (frontier) setMember(value, "frontier", number(*frontier));
     std::visit([&](const auto &edit) {
@@ -337,11 +355,11 @@ Bytes playlistFingerprint(const PlaylistCommand &command, std::optional<std::uin
             Value::Array inputs;
             if (edit.occurrences.size() > CatalogueBatch::maxRecords)
                 fail(CoreErrorCode::ResourceRefused, "Too many playlist occurrences");
-            for (const auto &input : edit.occurrences) inputs.push_back(Value{input.body});
+            for (const auto &input : edit.occurrences) inputs.push_back(encodeInput(input));
             setMember(value, "occurrences", Value{std::move(inputs)});
         } else if constexpr (std::is_same_v<T, UpdatePlaylistOccurrence>) {
             setMember(value, "occurrence", stringValue(edit.occurrence));
-            setMember(value, "value", Value{edit.value.body});
+            setMember(value, "value", encodeInput(edit.value));
         } else if constexpr (std::is_same_v<T, RemovePlaylistOccurrences>) {
             setMember(value, "occurrences", orderArray(edit.occurrences));
         }
@@ -3879,6 +3897,98 @@ void preserveRetiredInertContext(const Database &db, RowId row, std::string_view
     if (mergedAny) validatePlaylistCoordinates(db, row, header, checkStop);
 }
 
+void savePlaylistOccurrenceSidecars(const Database &db, std::string_view occurrenceId, RowId occurrenceRid,
+    const PlaylistOccurrenceInput &input, const std::function<bool()> &cancelled)
+{
+    if (!input.comment && !input.privateMetadata) return;
+    const auto installation = readInstallation(db);
+    const auto nowMs = static_cast<std::uint64_t>(std::max<qint64>(1, QDateTime::currentMSecsSinceEpoch()));
+    std::vector<std::pair<RecordKind, Bytes>> ownedRecords;
+
+    if (input.comment) {
+        std::vector<std::string> headIds;
+        bool alreadyMatches = false;
+        Query heads(db, R"(SELECT i.public_id,a.state,r.body
+            FROM identity l
+            JOIN annotation_key k ON k.listener_rid=l.rid
+            JOIN annotation_head h ON h.k=k.k
+            JOIN annotation a ON a.rid=h.rid
+            JOIN identity i ON i.rid=a.rid
+            JOIN record r ON r.rid=a.rid
+            WHERE l.public_id=?1 AND k.subject_rid=?2 AND k.kind='comment/1'
+            ORDER BY i.public_id)", installation.listener, occurrenceRid);
+        std::string singleState, singleValue;
+        while (heads.next()) {
+            headIds.emplace_back(heads.text(0));
+            if (headIds.size() == 1) {
+                singleState = std::string(heads.text(1));
+                if (singleState == "set") {
+                    const auto body = decodeRecord(heads.bytes(2));
+                    singleValue = std::string(textMember(body, "value"));
+                }
+            }
+        }
+        if (headIds.empty()) {
+            alreadyMatches = input.comment->empty();
+        } else if (headIds.size() == 1) {
+            alreadyMatches = input.comment->empty()
+                ? singleState == "cleared"
+                : (singleState == "set" && singleValue == *input.comment);
+        }
+        if (!alreadyMatches) {
+            auto ann = object();
+            setMember(ann, "id", stringValue(TypeId::mint("annotation").format()));
+            setMember(ann, "listener", stringValue(installation.listener));
+            setMember(ann, "subject", stringValue(occurrenceId));
+            setMember(ann, "kind", stringValue("comment/1"));
+            setMember(ann, "origin", stringValue(installation.writerOrigin));
+            setMember(ann, "at", Value{nowMs});
+            setMember(ann, "state", stringValue(input.comment->empty() ? "cleared" : "set"));
+            if (!input.comment->empty())
+                setMember(ann, "value", stringValue(*input.comment));
+            Value::Array supersedes;
+            supersedes.reserve(headIds.size());
+            for (const auto &head : headIds) supersedes.push_back(stringValue(head));
+            setMember(ann, "supersedes", Value{std::move(supersedes)});
+            ownedRecords.emplace_back(RecordKind::Annotation, encodeRecord(ann));
+        }
+    }
+
+    if (input.privateMetadata) {
+        const auto &meta = *input.privateMetadata;
+        auto payload = object();
+        if (meta.query) setMember(payload, "query", stringValue(*meta.query));
+        if (meta.externalId) setMember(payload, "external_id", stringValue(*meta.externalId));
+        if (meta.addedAt)
+            setMember(payload, "added_at", Value{static_cast<std::uint64_t>(std::max<std::int64_t>(0, *meta.addedAt))});
+        if (meta.modifiedAt)
+            setMember(payload, "modified_at", Value{static_cast<std::uint64_t>(std::max<std::int64_t>(0, *meta.modifiedAt))});
+        if (meta.clearCandidates)
+            setMember(payload, "candidates_cleared", Value{true});
+        if (!get<Value::Map>(&payload)->empty()) {
+            auto ev = object();
+            setMember(ev, "id", stringValue(TypeId::mint("evidence").format()));
+            setMember(ev, "subject", stringValue(occurrenceId));
+            setMember(ev, "kind", stringValue(playlistItemMetadataKind));
+            setMember(ev, "class", stringValue("private"));
+            setMember(ev, "origin", stringValue(installation.writerOrigin));
+            setMember(ev, "at", Value{nowMs});
+            setMember(ev, "method", stringValue("playlist-editor"));
+            setMember(ev, "attribution", object());
+            setMember(ev, "value", std::move(payload));
+            ownedRecords.emplace_back(RecordKind::Evidence, encodeRecord(ev));
+        }
+    }
+
+    if (!ownedRecords.empty()) {
+        std::vector<CatalogueRecord> records;
+        records.reserve(ownedRecords.size());
+        for (const auto &[kind, bytes] : ownedRecords) records.push_back({kind, bytes});
+        (void)acceptCatalogue(db, {{Carrier::Mzt, installation.writerOrigin, {}, {}, ValueProfile::Muzaiten, true},
+            std::move(records)}, cancelled);
+    }
+}
+
 } // namespace
 
 CoreCommandOutcome writePlaylist(const Database &db, const PlaylistCommand &command, const std::function<bool()> &cancelled)
@@ -3889,7 +3999,9 @@ CoreCommandOutcome writePlaylist(const Database &db, const PlaylistCommand &comm
             if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Playlist command cancelled");
             auto occurrence = TypeId::mint("occurrence").format();
             auto value = checkedOccurrence(input, occurrence);
-            saveOccurrence(db, row, holdIdentity(db, occurrence), value);
+            const auto occRid = holdIdentity(db, occurrence);
+            saveOccurrence(db, row, occRid, value);
+            savePlaylistOccurrenceSidecars(db, occurrence, occRid, input, cancelled);
             outcome.occurrenceIds.push_back(std::move(occurrence));
         }
     };
@@ -3956,7 +4068,9 @@ CoreCommandOutcome writePlaylist(const Database &db, const PlaylistCommand &comm
             [&](const UpdatePlaylistOccurrence &edit) {
                 if (std::ranges::find(order, edit.occurrence) == order.end())
                     fail(CoreErrorCode::Rejected, "Playlist occurrence is unavailable");
-                saveOccurrence(db, row, *identityRow(db, edit.occurrence), checkedOccurrence(edit.value, edit.occurrence));
+                const auto occRid = *identityRow(db, edit.occurrence);
+                saveOccurrence(db, row, occRid, checkedOccurrence(edit.value, edit.occurrence));
+                savePlaylistOccurrenceSidecars(db, edit.occurrence, occRid, edit.value, cancelled);
             },
             [&](const RemovePlaylistOccurrences &edit) {
                 const std::set<std::string> removed(edit.occurrences.begin(), edit.occurrences.end());
@@ -4023,6 +4137,24 @@ void checkQueueMedia(const Value &value)
     } else if (const auto *array = get<Value::Array>(&value)) {
         for (const auto &entry : *array) checkQueueMedia(entry);
     }
+}
+
+Bytes saveQueueHints(const Database &db, RowId occurrenceRid, ByteView hints)
+{
+    if (hints.empty()) {
+        write(db, "DELETE FROM ops_queue_occurrence_hint WHERE occurrence_rid=?1", occurrenceRid);
+        return {};
+    }
+    const auto decoded = decodeRecord(hints);
+    if (!get<Value::Map>(&decoded))
+        fail(CoreErrorCode::Rejected, "Invalid queue occurrence hints");
+    checkQueueMedia(decoded);
+    auto encoded = encodeRecord(decoded);
+    if (encoded.size() > 64 * 1024)
+        fail(CoreErrorCode::ResourceRefused, "Queue occurrence hints exceed the record limit");
+    write(db, R"(INSERT INTO ops_queue_occurrence_hint VALUES(?1,?2)
+        ON CONFLICT(occurrence_rid) DO UPDATE SET body=excluded.body)", occurrenceRid, ByteView(encoded));
+    return encoded;
 }
 
 void retireQueue(const Database &db, RowId row)
@@ -4101,7 +4233,9 @@ void storeQueue(const Database &db, std::string_view role, const QueueMetadata &
         }
         const auto value = checkedOccurrence(input.value, occurrence);
         checkQueueMedia(value);
-        saveOccurrence(db, row, holdIdentity(db, occurrence), value);
+        const auto occRid = holdIdentity(db, occurrence);
+        saveOccurrence(db, row, occRid, value);
+        (void)saveQueueHints(db, occRid, input.privateHints);
         seen.insert(occurrence);
         all.insert(occurrence);
         order.push_back(std::move(occurrence));
@@ -4223,13 +4357,21 @@ void appendCurrentQueue(const Database &db, const AppendQueueOccurrences &edit, 
         if (!occurrence.empty()) checkIdentity(occurrence, "occurrence");
         if (occurrence.empty() || seen.contains(occurrence) || all.contains(occurrence) || identityRow(db, occurrence))
             occurrence = TypeId::mint("occurrence").format();
-        const auto value = checkedOccurrence(input.value, occurrence);
+        auto value = checkedOccurrence(input.value, occurrence);
         checkQueueMedia(value);
         if (const auto bound = textMember(value, "bound_to"); !bound.empty() && prefix(bound) == "listing") {
             if (!listingOwnedBy(db, edit.extension, edit.connection, bound))
                 fail(CoreErrorCode::Rejected, "scope_denied");
         }
-        outcome.committedQueueAppend.push_back({saveOccurrence(db, row, holdIdentity(db, occurrence), value)});
+        if (const auto conn = textMember(value, "connection"); !conn.empty()) {
+            Query heldConn(db, "SELECT 1 FROM identity i JOIN record r ON r.rid=i.rid "
+                "WHERE i.public_id=?1 AND r.kind='connection' LIMIT 1", conn);
+            if (!heldConn.next()) eraseMember(value, "connection");
+        }
+        const auto occRid = holdIdentity(db, occurrence);
+        auto savedBody = saveOccurrence(db, row, occRid, value);
+        auto savedHints = saveQueueHints(db, occRid, input.privateHints);
+        outcome.committedQueueAppend.push_back({std::move(savedBody), -1, std::move(savedHints)});
         seen.insert(occurrence);
         all.insert(occurrence);
         minted.push_back(std::move(occurrence));
@@ -4278,16 +4420,19 @@ void projectReplayedQueueAppend(const Database &db, CoreCommandOutcome &outcome)
         WHERE d.role='current' AND d.retired=0 AND i.public_id=?1)", *outcome.playlistId);
     if (!current.next()) return;
     outcome.committedQueueKey = current.text(1);
-    std::map<RowId, Bytes> byPlace;
+    std::map<RowId, std::pair<Bytes, Bytes>> byPlace;
     for (const auto &id : outcome.occurrenceIds) {
-        Query row(db, R"(SELECT o.place,o.body FROM occurrence o JOIN identity i ON i.rid=o.occurrence_rid
+        Query row(db, R"(SELECT o.place,o.body,h.body FROM occurrence o JOIN identity i ON i.rid=o.occurrence_rid
+            LEFT JOIN ops_queue_occurrence_hint h ON h.occurrence_rid=o.occurrence_rid
             WHERE i.public_id=?1 AND o.playlist_rid=?2 AND o.current=1)", id, current.integer(0));
         if (row.next()) {
             const auto body = row.bytes(1);
-            byPlace.emplace(row.integer(0), Bytes(body.begin(), body.end()));
+            const auto hints = row.bytes(2);
+            byPlace.emplace(row.integer(0), std::pair{Bytes(body.begin(), body.end()), Bytes(hints.begin(), hints.end())});
         }
     }
-    for (auto &[place, body] : byPlace) outcome.committedQueueAppend.push_back({std::move(body), place});
+    for (auto &[place, entry] : byPlace)
+        outcome.committedQueueAppend.push_back({std::move(entry.first), place, std::move(entry.second)});
 }
 
 Bytes queueFingerprint(const QueueCommand &command, std::optional<std::uint64_t> frontier)
@@ -4310,6 +4455,7 @@ Bytes queueFingerprint(const QueueCommand &command, std::optional<std::uint64_t>
                 Value::Array encoded;
                 encoded.push_back(stringValue(input.id));
                 encoded.push_back(Value{input.value.body});
+                if (!input.privateHints.empty()) encoded.push_back(Value{input.privateHints});
                 values.push_back(Value{std::move(encoded)});
             }
             setMember(body, "occurrences", Value{std::move(values)});
@@ -4339,6 +4485,7 @@ Bytes queueFingerprint(const QueueCommand &command, std::optional<std::uint64_t>
                 Value::Array encoded;
                 encoded.push_back(stringValue(input.id));
                 encoded.push_back(Value{input.value.body});
+                if (!input.privateHints.empty()) encoded.push_back(Value{input.privateHints});
                 values.push_back(Value{std::move(encoded)});
             }
             setMember(body, "occurrences", Value{std::move(values)});
@@ -4394,7 +4541,8 @@ CoreCommandOutcome writeQueue(const Database &db, const QueueCommand &command,
     return outcome;
 }
 
-std::vector<CoreQueueDocument> readQueues(const Database &db, std::string_view role, std::string_view key)
+std::vector<CoreQueueDocument> readQueues(const Database &db, std::string_view role, std::string_view key,
+    bool hasQueueHints)
 {
     Query documents(db, R"(SELECT q.playlist_rid,i.public_id,q.role,q.queue_key,q.name,q.current_index,q.play_next_index,
         q.source_kind,coalesce(q.source_playlist,''),q.source_name,q.saved_at,q.radio_session,q.ring_seq
@@ -4408,9 +4556,17 @@ std::vector<CoreQueueDocument> readQueues(const Database &db, std::string_view r
         QueueMetadata metadata{text(3), text(4), documents.integer(5), documents.integer(6),
             text(7), text(8), text(9), documents.integer(10), text(11)};
         CoreQueueDocument document{text(1), text(2), std::move(metadata), documents.integer(12), {}};
-        Query rows(db, "SELECT occurrence_rid,place,body FROM occurrence WHERE playlist_rid=?1 AND current=1 ORDER BY place",
+        Query rows(db, hasQueueHints
+                ? R"(SELECT o.occurrence_rid,o.place,o.body,h.body FROM occurrence o
+                    LEFT JOIN ops_queue_occurrence_hint h ON h.occurrence_rid=o.occurrence_rid
+                    WHERE o.playlist_rid=?1 AND o.current=1 ORDER BY o.place)"
+                : "SELECT occurrence_rid,place,body,NULL FROM occurrence WHERE playlist_rid=?1 AND current=1 ORDER BY place",
             documents.integer(0));
-        while (rows.next()) document.occurrences.push_back({rows.integer(0), rows.integer(1), decodeRecord(rows.bytes(2))});
+        while (rows.next()) {
+            const auto hints = rows.bytes(3);
+            document.occurrences.push_back({rows.integer(0), rows.integer(1), decodeRecord(rows.bytes(2)),
+                hints.empty() ? Value{} : decodeRecord(hints)});
+        }
         result.push_back(std::move(document));
     }
     return result;

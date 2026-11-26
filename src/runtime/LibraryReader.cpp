@@ -619,12 +619,18 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                     number(header, "created_at"), number(header, "updated_at"), static_cast<int>(count), id, text(header, "ordering")});
                 if (!includeItems) continue;
                 auto &items = snapshot->items[row];
-                requireRead(core.visitPlaylistEditorRows(id.toStdString(), [&](auto rowId, auto place,
-                        ByteView bytes, ByteView privateMatch) {
-                    budget.accept(sizeof(PlaylistItem) + bytes.size() + privateMatch.size());
+                requireRead(core.visitPlaylistEditorRows(id.toStdString(), [&](const PlaylistEditorRow &editorRow) {
+                    const auto rowId = editorRow.row;
+                    const auto place = editorRow.place;
+                    const auto bytes = editorRow.body;
+                    const auto privateMatch = editorRow.legacyMatch;
+                    const auto editorMetadata = editorRow.editorMetadata;
+                    budget.accept(sizeof(PlaylistItem) + bytes.size() + privateMatch.size() + editorMetadata.size());
                     const auto body = decodeRecord(bytes);
                     const auto *display = member(body, "display");
-                    const auto *details = member(member(body, "extensions"), "org.muzaiten");
+                    const auto *extensions = member(body, "extensions");
+                    const auto *details = member(extensions, "org.muzaiten");
+                    const auto *legacySource = member(extensions, "org.muzaiten.legacy-source.v1");
                     PlaylistItem item;
                     item.id = rowId;
                     item.playlistId = row;
@@ -640,6 +646,8 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                         item.addedAt = number(*details, "added_at");
                         item.modifiedAt = number(*details, "modified_at");
                     }
+                    if (legacySource && item.comment.isEmpty())
+                        item.comment = text(*legacySource, "comment");
                     if (!privateMatch.empty()) {
                         const auto evidence = decodeRecord(privateMatch);
                         const auto *value = member(evidence, "value");
@@ -656,6 +664,23 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                                 }
                             }
                         }
+                    }
+                    if (!editorMetadata.empty()) {
+                        const auto evidence = decodeRecord(editorMetadata);
+                        const auto *value = member(evidence, "value");
+                        if (textMember(evidence, "class") == "private" && get<Value::Map>(value)) {
+                            if (member(*value, "query")) item.query = text(*value, "query");
+                            if (member(*value, "external_id")) item.externalId = text(*value, "external_id");
+                            if (member(*value, "added_at")) item.addedAt = number(*value, "added_at");
+                            if (member(*value, "modified_at")) item.modifiedAt = number(*value, "modified_at");
+                            if (const auto *cleared = get<bool>(member(*value, "candidates_cleared")); cleared && *cleared)
+                                item.candidatePaths.clear();
+                        }
+                    }
+                    if (editorRow.comment) {
+                        budget.accept(editorRow.comment->size() * sizeof(QChar));
+                        item.comment = QString::fromUtf8(editorRow.comment->data(),
+                            static_cast<qsizetype>(editorRow.comment->size()));
                     }
                     if (display) {
                         item.titleSnapshot = text(*display, "title");

@@ -721,6 +721,8 @@ CheckpointInventory::CheckpointInventory(std::uint64_t budget)
         CREATE TABLE passage_missing_target(detail TEXT PRIMARY KEY) WITHOUT ROWID;
         CREATE TABLE extension_target(key TEXT,target TEXT,kind INTEGER,PRIMARY KEY(key,target)) WITHOUT ROWID;
         CREATE INDEX extension_target_reverse ON extension_target(target,key);
+        CREATE TABLE fact_section_subject(kind INTEGER NOT NULL, key TEXT NOT NULL, subject TEXT NOT NULL,
+            PRIMARY KEY(kind,key)) WITHOUT ROWID;
         CREATE TABLE listen_place(id TEXT PRIMARY KEY, place TEXT NOT NULL) WITHOUT ROWID;
         CREATE TABLE prev_segment_digest(segment INTEGER PRIMARY KEY, digest TEXT NOT NULL) WITHOUT ROWID;
         CREATE TABLE prev_section_state(playlist TEXT NOT NULL, pos INTEGER NOT NULL, segment INTEGER NOT NULL,
@@ -1120,6 +1122,12 @@ void CheckpointInventory::holding(RecordKind kind, std::string_view id, ByteView
             raw.insert(raw.begin(), 0xa1);
             raw.insert(raw.end(), body.begin(), body.end());
         }
+        if (kind == Annotation) {
+            const auto ann = decodeRecord(body);
+            if (const auto subject = textMember(ann, "subject");
+                oneOf(prefix(subject), "occurrence|version|revision|proposal|episode"))
+                write(db, "INSERT OR IGNORE INTO fact_section_subject VALUES(?1,?2,?3)", rank(Annotation), id, subject);
+        }
         Query same(db, "SELECT raw FROM fact WHERE side=?1 AND kind=?2 AND key=?3", Held, rank(kind), id);
         if (same.next() && !std::ranges::equal(same.bytes(0), raw))
             fail(CoreErrorCode::Rejected, "Core and History disagree about the same holding");
@@ -1127,7 +1135,12 @@ void CheckpointInventory::holding(RecordKind kind, std::string_view id, ByteView
         return;
     }
     auto value = decodeRecord(body);
-    if (kind == Evidence && delivery(value)) return;
+    if (kind == Evidence) {
+        if (delivery(value)) return;
+        if (const auto subject = textMember(value, "subject");
+            oneOf(prefix(subject), "occurrence|version|revision|proposal|episode"))
+            write(db, "INSERT OR IGNORE INTO fact_section_subject VALUES(?1,?2,?3)", rank(Evidence), id, subject);
+    }
     if (kind == Ext) {
         if (textMember(value, "kind") == checkpointGenreSettingsKind) return;
         const auto key = id.empty() ? "#" + hex(valueDigest(value)) : std::string(id);
@@ -1154,6 +1167,8 @@ void CheckpointInventory::collectSections(const Database &core, const Check &che
             WHERE NOT EXISTS(SELECT 1 FROM playlist p WHERE p.playlist_rid=o.playlist_rid)
                OR NOT EXISTS(SELECT 1 FROM identity i WHERE i.rid=o.occurrence_rid) LIMIT 1)").next())
         fail(CoreErrorCode::RecoveryRequired, "Playlist occurrence references a missing playlist or identity");
+    const bool hasQueueHints = Query(core,
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ops_queue_occurrence_hint'").next();
     Query sections(core, R"(SELECT p.playlist_rid,i.public_id,p.retired,p.header,
         q.role,q.queue_key,q.name,q.current_index,q.play_next_index,q.source_kind,q.source_playlist,
         q.source_name,q.saved_at,q.ring_seq,q.radio_session,p.kind
@@ -1173,6 +1188,20 @@ void CheckpointInventory::collectSections(const Database &core, const Check &che
             fail(CoreErrorCode::RecoveryRequired, "Playlist document identity disagrees with its header");
         addQueueMetadata(header, sections);
         section(Held, id, Section, 0, {}, encodeNamed(Section, header));
+        if (hasQueueHints && !sections.null(4)) {
+            auto hints = object();
+            Query hintRows(core, R"(SELECT i.public_id,h.body FROM occurrence o
+                JOIN ops_queue_occurrence_hint h ON h.occurrence_rid=o.occurrence_rid
+                JOIN identity i ON i.rid=o.occurrence_rid
+                WHERE o.playlist_rid=?1 ORDER BY i.public_id)", row);
+            while (hintRows.next()) {
+                check();
+                const auto raw = hintRows.bytes(1);
+                setMember(hints, hintRows.text(0), Value{Bytes(raw.begin(), raw.end())});
+            }
+            if (!get<Value::Map>(&hints)->empty())
+                archivePortable("org.muzaiten.recovery-queue-hints/1", id, std::move(hints));
+        }
 
         std::vector<ArchiveSnapshotRow> archiveRows;
         if (retired) {
@@ -1667,6 +1696,13 @@ void CheckpointInventory::pruneExtensions(const std::function<bool()> &cancelled
     ScanProgress progress(db, check);
     try {
         Transaction tx(db);
+        db.exec(R"(DELETE FROM fact WHERE side=0 AND EXISTS(
+            SELECT 1 FROM fact_section_subject s WHERE s.kind=fact.kind AND s.key=fact.key
+                AND NOT EXISTS(SELECT 1 FROM held_place p WHERE p.id=s.subject)
+                AND NOT EXISTS(SELECT 1 FROM prev_place p WHERE p.id=s.subject)
+                AND NOT EXISTS(SELECT 1 FROM held_section_target t WHERE t.id=s.subject)
+                AND NOT EXISTS(SELECT 1 FROM prev_section_target t WHERE t.id=s.subject)
+        ))");
         db.exec(R"(WITH RECURSIVE missing(key) AS (
             SELECT e.key FROM extension_target e WHERE
                 e.target NOT GLOB 'listener_*' AND e.target NOT GLOB 'origin_*'
@@ -2171,7 +2207,8 @@ bool CheckpointInventory::compareAdvance(const std::function<bool()> &cancelled)
     if (Query(db, R"(SELECT 1 FROM fact old WHERE old.side=1
         AND old.ext<>'org.muzaiten.recovery-retired-section-row/1'
         AND old.ext<>'org.muzaiten.recovery-section-archive/1'
-        AND old.ext<>'org.muzaiten.recovery-historical-section/1' AND NOT EXISTS
+        AND old.ext<>'org.muzaiten.recovery-historical-section/1'
+        AND old.ext<>'org.muzaiten.recovery-queue-hints/1' AND NOT EXISTS
         (SELECT 1 FROM fact cur WHERE cur.side=0 AND cur.kind=old.kind AND cur.key=old.key) LIMIT 1)").next() ||
         Query(db, R"(SELECT 1 FROM section old WHERE old.side=1 AND old.kind=18 AND NOT EXISTS
         (SELECT 1 FROM section cur WHERE cur.side=0 AND cur.id=old.id AND cur.kind=18) LIMIT 1)").next())
@@ -2700,6 +2737,7 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
                 }
             }
             std::map<std::string, std::set<std::string>> prevStandardActiveOccs;
+            std::set<std::string> prevWireSectionIds;
             std::set<std::string> prevCoveredTargets = prevProposalCoveredTargets;
             {
                 Query secRows(db, "SELECT id,kind,raw FROM section WHERE side=1 AND kind<>18");
@@ -2711,11 +2749,30 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
                     const auto *recBody = member(wrapped, recordName(recKind));
                     if (!recBody) continue;
                     collectRecIds(recKind, *recBody, prevCoveredTargets);
+                    collectRecIds(recKind, *recBody, prevWireSectionIds);
                     if ((recKind == Occurrence || recKind == Former) && !prevSectionRetired.at(playlist)) {
                         if (const auto occId = textMember(*recBody, "id"); !occId.empty())
                             prevStandardActiveOccs[playlist].emplace(occId);
                     }
                 }
+            }
+            {
+                std::vector<std::pair<RowId, std::string>> staleAssertions;
+                Query assertions(db, "SELECT kind,key,raw FROM fact WHERE side=1 AND kind IN (?1,?2)",
+                    rank(Evidence), rank(Annotation));
+                while (assertions.next()) {
+                    checkCancel();
+                    const auto recKind = static_cast<RecordKind>(assertions.integer(0));
+                    const auto wrapped = decodeRecord(assertions.bytes(2));
+                    const auto *recBody = member(wrapped, recordName(recKind));
+                    if (!recBody) continue;
+                    const auto subject = textMember(*recBody, "subject");
+                    if (oneOf(prefix(subject), "occurrence|version|revision|proposal|episode")
+                        && !prevWireSectionIds.contains(std::string(subject)))
+                        staleAssertions.emplace_back(assertions.integer(0), std::string(assertions.text(1)));
+                }
+                for (const auto &[k, id] : staleAssertions)
+                    write(db, "DELETE FROM fact WHERE side=1 AND kind=?1 AND key=?2", k, id);
             }
 
             struct LegacyOccSeen {

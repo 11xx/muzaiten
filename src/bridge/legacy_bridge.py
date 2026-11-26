@@ -155,12 +155,22 @@ class Bundle:
         self.sections[identifier] = [{"section": section}, *({'occurrence': item} for item in items)]
         return identifier
 
-    def occurrence(self, key, path, display, status="resolved", **legacy):
-        body = {"id": self.identity("occurrence", key), "display": display, "status": status, "recording": None}
+    def occurrence(self, key, path, display, status="resolved", *, legacy_table=None, legacy_row=None,
+                   comment=None, comment_at=0):
+        occ_id = self.identity("occurrence", key)
+        body = {"id": occ_id, "display": display, "status": status, "recording": None}
         if path and status == "resolved":
             body.update(recording=self.subject(path), bound_to=self.file(path))
-        if path or legacy:
-            body["extensions"] = {"org.muzaiten.legacy-occurrence": {"path": path, **legacy}}
+        if path or legacy_row is not None:
+            columns = dict(legacy_row) if legacy_row is not None else {}
+            if path and "path" not in columns:
+                columns["path"] = path
+            self.evidence(occ_id, "org.muzaiten.library-row/1",
+                          {"table": legacy_table or "legacy.occurrence", "columns": columns})
+        if comment:
+            self.add("annotation", ["comment", key], listener=self.listener, subject=occ_id,
+                     kind="comment/1", state="set", value=comment, origin=self.origin,
+                     supersedes=[], at=comment_at)
         return body
 
     def document(self):
@@ -278,8 +288,11 @@ def map_playlists(builder, playlists):
             status = {"matched": "resolved", "approximate": "resolved", "missing": "missing",
                       "pending": "unresolved", "multi": "unresolved"}.get(row["status"])
             require(status is not None and (status != "resolved" or row["track_path"]), "unsupported playlist item")
+            comment_at = row["modified_at"] or row["added_at"] or 0
             items.append(builder.occurrence(["playlist", row["id"]], row["track_path"], display, status,
-                                            row=dict(row)))
+                                            legacy_table="playlists.playlist_items", legacy_row=dict(row),
+                                            comment=row["comment"],
+                                            comment_at=int(comment_at) * 1000 if comment_at else 0))
         result[key] = builder.section(["playlist", key], "playlist", items, name=record["name"],
                                       description=record["comment"])
     return result
@@ -307,7 +320,8 @@ def map_state(builder, state, playlists):
     for category, queue, cursor, identity, source in sources:
         key = [category, queue[identity], queue.get("savedAt"), queue.get("name")]
         items = [builder.occurrence(["queue", key, i, local_path(track["path"])], track["path"],
-                                    {"title": track["title"]} if "title" in track else {}, row=track)
+                                    {"title": track["title"]} if "title" in track else {},
+                                    legacy_table="state.queue", legacy_row=track)
                  for i, track in enumerate(queue["tracks"])]
         index, next_index = cursor.get("index", -1), cursor.get("playNextInsertIndex", cursor.get("index", -1) + 1)
         require(-1 <= index < len(items) and 0 <= next_index <= len(items), "queue cursor outside carried order")

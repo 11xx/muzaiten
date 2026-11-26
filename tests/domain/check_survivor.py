@@ -580,12 +580,13 @@ def test_survivor_suite(root: Path):
         assert int(rep_fork_genre["survivor"]["frontier"]) < int(cut2["core_frontier"])
         assert rep_fork_genre["relation"] == "divergent", rep_fork_genre
 
-        # 6) Earlier Core schema (schema 19, predating ops_genre_settings): accepted cleanly!
+        # 6) Earlier Core schema (schema 19, predating ops_genre_settings and ops_queue_occurrence_hint): accepted cleanly!
         schema19_dir = root / "core-schema19"
         shutil.copytree(g0_core_dir, schema19_dir)
         con = sqlite3.connect(schema19_dir / "core.sqlite")
         try:
             con.execute("DROP TABLE ops_genre_settings")
+            con.execute("DROP TABLE ops_queue_occurrence_hint")
             con.execute("PRAGMA user_version = 19")
             con.commit()
         finally:

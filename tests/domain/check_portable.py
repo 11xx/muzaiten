@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -279,11 +280,234 @@ def test_pinned(directory):
     print("pinned stale-base, historyless proposals, alias continuity, either-endpoint export and wrong-kind refusal")
 
 
+def test_private_derived_privacy(directory):
+    """Non-same-as private-derived links across all states enforce sharing refusal,
+    preserve private provenance, omit derived catalogue identities, survive checkpoint
+    restore, and backfill across Core schema 20 -> 21."""
+    reference = os.getenv("MZT_REFERENCE_READER")
+
+    def project_and_check_refused(source_path, target_path, *extra_args):
+        refused = subprocess.run([native, "project", source_path, target_path, *extra_args],
+                                 capture_output=True, text=True, timeout=40)
+        assert refused.returncode == 1 and "PRIV-SHARING-PRIVATE-DERIVED" in refused.stderr, (
+            source_path, extra_args, refused.returncode, refused.stdout, refused.stderr)
+        assert not target_path.exists()
+        if reference:
+            included = [extra_args[i + 1] for i in range(len(extra_args) - 1) if extra_args[i] == "--include"]
+            policy_path = target_path.with_suffix(".policy.json")
+            policy_path.write_text(json.dumps({"included": included}))
+            ref_refused = subprocess.run([reference, "project", "--policy", policy_path, source_path, target_path],
+                                         capture_output=True, text=True, timeout=40)
+            assert ref_refused.returncode != 0 and "PRIV-SHARING-PRIVATE-DERIVED" in (
+                ref_refused.stdout + ref_refused.stderr), (source_path, ref_refused)
+            assert not target_path.exists()
+
+    def make_link(num, src, dst, rel, state, derived):
+        item = link(num, src, dst, rel, state=state)
+        item["link"]["sensitivity"] = "private-derived"
+        item["link"]["private_derived"] = derived
+        return item
+
+    # 1. Cover file-of (all 5 states), listing-of, plays-recording, and identified-by.
+    cases = [
+        ("file-of-candidate", "file-of", "candidate"),
+        ("file-of-disputed", "file-of", "disputed"),
+        ("file-of-rejected", "file-of", "rejected"),
+        ("file-of-retracted", "file-of", "retracted"),
+        ("file-of-accepted", "file-of", "accepted"),
+        ("listing-of-retracted", "listing-of", "retracted"),
+        ("plays-recording-rejected", "plays-recording", "rejected"),
+        ("identified-by-disputed", "identified-by", "disputed"),
+    ]
+    for idx, (label, rel, state) in enumerate(cases, start=10):
+        folder = directory / f"pd-{label}"
+        folder.mkdir()
+        root = folder / "profile"
+        generation, env = selected(root)
+        rec = identity("recording", idx)
+        pl = identity("playlist", idx)
+        lst = identity("listener", idx)
+        hist = identity("history", idx)
+        lis = identity("listen", idx)
+        before_rec = []
+        after_rec = []
+        if rel == "file-of":
+            src = identity("file", idx)
+            after_rec.append(row("file", idx, locator=f"file:///private/{label}.flac"))
+            lnk = make_link(idx, src, rec, rel, state, rec)
+        elif rel == "listing-of":
+            src = identity("listing", idx)
+            after_rec.append(row("listing", idx, service="fixture", instance="inst", key=label, scope="account"))
+            lnk = make_link(idx, src, rec, rel, state, rec)
+        elif rel == "plays-recording":
+            trk = identity("track", idx)
+            rel_rec = row("release", idx, title=f"Album {idx}",
+                          media=[{"position": 1, "tracks": [{"id": trk, "position": 1, "title": f"T{idx}"}]}])
+            before_rec.append(rel_rec)
+            lnk = make_link(idx, trk, rec, rel, state, rec)
+        else:
+            lnk = make_link(idx, rec, term, rel, state, rec)
+
+        hdr = archive_header("mlb", idx, listeners=[lst], histories=[hist], playlists=[pl])
+        sec = {"section": {"playlist": pl, "revision": identity("revision", idx), "kind": "playlist", "name": label}}
+        play = row("listen", idx, history=hist, origin=origin, recording=rec, witness="manual",
+                   at={"precision": "second", "utc": (1000 + idx) * 1000, "anchor": "unknown"})
+        bundle = document(folder / "in.mlb", "mlb", hdr, *before_rec, row("recording", idx), *after_rec,
+                          row("history", idx, listener=lst, kind="native"), play, lnk, sec, *places(rec, idx))
+        command(env, "import", bundle)
+
+        core_db = root / "data/generations" / generation / "core.sqlite"
+        with sqlite3.connect(f"{core_db.as_uri()}?mode=ro", uri=True) as db:
+            rows_pd = db.execute(
+                "SELECT l.private_derived, i.public_id FROM link l LEFT JOIN identity i ON i.rid=l.private_rid"
+            ).fetchall()
+            assert rows_pd == [(1, rec)], (label, rows_pd)
+
+        # Sharing MZT must refuse with PRIV-SHARING-PRIVATE-DERIVED.
+        shared_mzt = folder / "shared.mzt"
+        err_mzt = command(env, "export", "playlist", pl, shared_mzt, "--sharing", code=1)
+        assert err_mzt["error"] == "PRIV-SHARING-PRIVATE-DERIVED", (label, err_mzt)
+        assert not shared_mzt.exists()
+
+        # Sharing MHM (both default and --include personal) must refuse with PRIV-SHARING-PRIVATE-DERIVED.
+        shared_mhm = folder / "shared.mhm"
+        err_mhm = command(env, "export", "history", lst, shared_mhm, "--sharing", code=1)
+        assert err_mhm["error"] == "PRIV-SHARING-PRIVATE-DERIVED", (label, err_mhm)
+        assert not shared_mhm.exists()
+        err_mhm_p = command(env, "export", "history", lst, shared_mhm, "--sharing", "--include", "personal", code=1)
+        assert err_mhm_p["error"] == "PRIV-SHARING-PRIVATE-DERIVED", (label, err_mhm_p)
+        assert not shared_mhm.exists()
+
+        # Private MZT must carry the provenance link and fail downstream projection.
+        priv_mzt = folder / "priv.mzt"
+        command(env, "export", "playlist", pl, priv_mzt)
+        verify(priv_mzt)
+        dumped_mzt = raw_records(priv_mzt)
+        assert any("link" in r and r["link"]["relation"] == rel and r["link"]["state"] == state
+                   and r["link"].get("private_derived") == rec for r in dumped_mzt), (label, dumped_mzt)
+        project_and_check_refused(priv_mzt, folder / "downstream.mzt")
+        project_and_check_refused(priv_mzt, folder / "downstream-u.mzt", "--include", "unclassified")
+
+        # Private MHM carries MHM-tier-legal provenance links (identified-by) and fails downstream projection.
+        priv_mhm = folder / "priv.mhm"
+        command(env, "export", "history", lst, priv_mhm)
+        verify(priv_mhm)
+        if rel == "identified-by":
+            dumped_mhm = raw_records(priv_mhm)
+            assert any("link" in r and r["link"]["relation"] == "identified-by"
+                       and r["link"].get("private_derived") == rec for r in dumped_mhm), (label, dumped_mhm)
+            project_and_check_refused(priv_mhm, folder / "downstream.mhm", "--include", "personal")
+
+        # Verify Core schema 20 -> 21 backfill and checkpoint restore on one representative non-same-as case.
+        if label == "file-of-retracted":
+            # Checkpoint capture + restore preserves private_rid and sharing refusal.
+            ckpt_dir = folder / "ckpt"
+            ckpt_dir.mkdir(mode=0o700)
+            pt = command(env, "checkpoint", "advance", ckpt_dir)
+            tip = pt["segments"][-1]
+            lineage = [pt[k] for k in ("installation", "core_origin", "history_origin")]
+            restored_parent = folder / "restore-parent"
+            restored_parent.mkdir(mode=0o700)
+            restored_root = restored_parent / "restored"
+            command(env, "checkpoint", "restore", ckpt_dir, *lineage, tip["generation"], tip["sha256"],
+                    restored_root, "restore-pd", "--own-library")
+            restored_env = env | {"MUZAITEN_STATE_ROOT": str(restored_root), "MUZAITEN_STORE_GENERATION": "selected"}
+            err_restored = command(restored_env, "export", "playlist", pl, folder / "restored-shared.mzt",
+                                   "--sharing", code=1)
+            assert err_restored["error"] == "PRIV-SHARING-PRIVATE-DERIVED", err_restored
+
+            # Simulate a pre-migration schema-20 DB with private_derived=1 AND private_rid IS NULL.
+            with sqlite3.connect(core_db) as db:
+                with db:
+                    db.execute("UPDATE link SET private_rid=NULL")
+                    db.execute("DROP TABLE ops_queue_occurrence_hint")
+                    db.execute("PRAGMA user_version=20")
+                    assert db.execute("SELECT private_derived, private_rid FROM link").fetchall() == [(1, None)]
+                db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            # Reopening via a writer command upgrades schema 20 -> 21 and backfills link.private_rid.
+            command(env, "genre-alias", "set", "backfill-probe", "backfill-canonical")
+            with sqlite3.connect(f"{core_db.as_uri()}?mode=ro", uri=True) as db:
+                assert db.execute("PRAGMA user_version").fetchone() == (21,)
+                assert db.execute(
+                    "SELECT l.private_derived, i.public_id FROM link l LEFT JOIN identity i ON i.rid=l.private_rid"
+                ).fetchall() == [(1, rec)]
+            err_after = command(env, "export", "playlist", pl, folder / "after-backfill.mzt", "--sharing", code=1)
+            assert err_after["error"] == "PRIV-SHARING-PRIVATE-DERIVED", err_after
+
+    # 2. History-store listen-of private-derived link must refuse MZT --sharing and MHM --sharing
+    #    and carry provenance in private MHM.
+    hist_dir = directory / "pd-listen-of"
+    hist_dir.mkdir()
+    hroot = hist_dir / "profile"
+    _, henv = selected(hroot)
+    rec = identity("recording", 40)
+    pl = identity("playlist", 40)
+    lst = identity("listener", 40)
+    hist = identity("history", 40)
+    lis = identity("listen", 40)
+    hdr = archive_header("mlb", 40, listeners=[lst], histories=[hist], playlists=[pl])
+    sec = {"section": {"playlist": pl, "revision": identity("revision", 40), "kind": "playlist", "name": "ListenOf"}}
+    play = row("listen", 40, history=hist, origin=origin, recording=rec, witness="manual",
+               at={"precision": "second", "utc": 1040 * 1000, "anchor": "unknown"})
+    lnk = make_link(40, lis, rec, "listen-of", "candidate", rec)
+    command(henv, "import", document(hist_dir / "in.mlb", "mlb", hdr, row("recording", 40),
+                                     row("history", 40, listener=lst, kind="native"), play, lnk, sec, *places(rec, 40)))
+    assert command(henv, "export", "playlist", pl, hist_dir / "sh.mzt", "--sharing", code=1)[
+        "error"] == "PRIV-SHARING-PRIVATE-DERIVED"
+    assert command(henv, "export", "history", lst, hist_dir / "sh.mhm", "--sharing", code=1)[
+        "error"] == "PRIV-SHARING-PRIVATE-DERIVED"
+    priv_mhm = hist_dir / "priv.mhm"
+    command(henv, "export", "history", lst, priv_mhm)
+    verify(priv_mhm)
+    project_and_check_refused(priv_mhm, hist_dir / "down.mhm", "--include", "personal")
+
+    # 3. Non-occurrence reached catalogue identity (artist via trusted plays-recording -> release credit)
+    #    marked private-derived must carry its provenance in private MZT and be omitted from sharing MZT.
+    art_dir = directory / "pd-reached-artist"
+    art_dir.mkdir()
+    aroot = art_dir / "profile"
+    agen, aenv = selected(aroot)
+    run(core, aroot, agen, "trust-user", "grant", origin)
+    rec = identity("recording", 50)
+    art = identity("artist", 50)
+    rel_id = identity("release", 50)
+    trk = identity("track", 50)
+    pl = identity("playlist", 50)
+    hdr = header("mzt")
+    hdr["header"].update(playlist=pl, revision=identity("revision", 50), name="ReachedArtist")
+    rel_rec = row("release", 50, title="Private Artist Release",
+                  media=[{"position": 1, "tracks": [{"id": trk, "position": 1, "title": "T50",
+                                                     "credits": [{"artist": art, "name": "Secret Artist"}]}]}])
+    art_rec = row("artist", 50, name="Secret Artist")
+    plays_lnk = link(50, trk, rec, "plays-recording", state="accepted")
+    art_pd = make_link(51, art, "musicbrainz-artist:7e848978-ddb3-43f9-914a-a45359b0a56d",
+                       "identified-by", "retracted", art)
+    command(aenv, "import", document(art_dir / "in.mzt", "mzt", hdr, art_rec, rel_rec, row("recording", 50),
+                                     plays_lnk, art_pd, *places(rec, 50)))
+    priv_art_mzt = art_dir / "priv.mzt"
+    command(aenv, "export", "playlist", pl, priv_art_mzt)
+    verify(priv_art_mzt)
+    assert any("link" in r and r["link"].get("private_derived") == art for r in raw_records(priv_art_mzt))
+    shared_art_mzt = art_dir / "shared.mzt"
+    command(aenv, "export", "playlist", pl, shared_art_mzt, "--sharing")
+    verify(shared_art_mzt)
+    shared_dump = json.dumps(raw_records(shared_art_mzt))
+    assert art not in shared_dump and rel_id not in shared_dump and "Secret Artist" not in shared_dump, shared_dump
+    downstream_art = art_dir / "downstream-art.mzt"
+    run(native, "project", priv_art_mzt, downstream_art)
+    verify(downstream_art)
+    downstream_dump = json.dumps(raw_records(downstream_art))
+    assert art not in downstream_dump and rel_id not in downstream_dump and "Secret Artist" not in downstream_dump, downstream_dump
+
+    print("non-same-as private-derived indexing, backfill, sharing refusal, provenance, and reached entity omission passed")
+
+
 if __name__ == "__main__":
     with TemporaryDirectory(prefix="mzt-portable-") as scratch:
         directory = Path(scratch)
         test_selected(directory)
         test_pinned(directory)
+        test_private_derived_privacy(directory)
         live_root = directory / "live"
         _, live_env = selected(live_root)
         if len(sys.argv) == 9:

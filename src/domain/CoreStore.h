@@ -250,9 +250,21 @@ struct CorePlaylist {
     std::int64_t itemCount;
 };
 
+inline constexpr std::string_view playlistItemMetadataKind = "org.muzaiten.playlist-item/1";
+
 struct CorePlaylistOccurrence {
     std::int64_t row, place;
     musicdata::Value body;
+    musicdata::Value privateHints = {};
+};
+
+struct PlaylistEditorRow {
+    std::int64_t row = 0;
+    std::int64_t place = 0;
+    musicdata::ByteView body;
+    musicdata::ByteView legacyMatch;
+    musicdata::ByteView editorMetadata;
+    std::optional<std::string_view> comment;
 };
 
 struct QueueMetadata {
@@ -415,10 +427,10 @@ public:
     CoreResult<std::vector<CorePlaylist>> playlists() const;
     CoreResult<std::optional<CorePlaylist>> playlist(std::string_view id) const;
     CoreResult<std::vector<CorePlaylistOccurrence>> playlistOccurrences(std::string_view id) const;
-    // Both bodies are borrowed from the same snapshot for the duration of the callback.
+    // All views are borrowed from the same snapshot for the duration of the callback.
     CoreResult<void> visitPlaylistEditorRows(std::string_view id,
-        const std::function<void(std::int64_t row, std::int64_t place, musicdata::ByteView body,
-            musicdata::ByteView privateMatch)> &visit, const std::function<bool()> &cancelled) const;
+        const std::function<void(const PlaylistEditorRow &)> &visit,
+        const std::function<bool()> &cancelled) const;
     CoreResult<std::vector<std::pair<musicdata::RecordKind, musicdata::Value>>> playlistHistory(std::string_view id) const;
     CoreResult<std::string> resolvePlaylistRecording(std::string_view recording, std::string_view boundSource,
         const std::optional<std::vector<std::string>> &enabledRoots,

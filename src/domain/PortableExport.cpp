@@ -81,6 +81,7 @@ public:
         : core(coreStore), history(historyStore), carrier(format), context(transform),
           records(&transform.memory), nodes(&transform.memory), pending(&transform.memory),
           seen(&transform.memory), order(&transform.memory), knownDerived(&transform.memory),
+          checkedOrigins(&transform.memory), historyOnlyOrigins(&transform.memory),
           playlistParts(&transform.memory) {}
 
     void playlist(const Value &header, TransformRecords &places, TransformRecords &out, bool sharing);
@@ -98,6 +99,7 @@ private:
     void dependents(std::string_view id, Tier tier);
     void audio(std::string_view id);
     void origins(std::string_view id, bool include);
+    void scanOrigins(const TransformRecord &record, bool include);
     void finish(TransformRecords &out, TransformRecords *places = nullptr);
 
     const Database &core;
@@ -110,6 +112,8 @@ private:
     std::pmr::set<std::pair<bool, RowId>> seen;
     std::pmr::vector<std::pair<std::pmr::string, std::size_t>> order;
     ExportNames knownDerived;
+    ExportNames checkedOrigins;
+    ExportNames historyOnlyOrigins;
     ExportNames playlistParts;
 };
 
@@ -161,16 +165,47 @@ void SelectedPassage::collect(Query rows, bool inHistory, Tier tier)
 
 void SelectedPassage::origins(std::string_view id, bool include)
 {
+    if (id.empty() || !checkedOrigins.emplace(id).second) return;
+    bool foundInCore = false;
     Query flag(core, R"(SELECT 1 FROM identity i CROSS JOIN link l ON l.private_rid=i.rid
         WHERE i.public_id=?1 AND l.private_derived=1 AND l.private_rid IS NOT NULL LIMIT 1)", id);
-    if (!flag.next()) return;
-    knownDerived.emplace(id);
-    if (include) {
-        collect(Query(core, R"(SELECT r.rid,j.public_id,r.kind,r.body FROM identity i
-            CROSS JOIN link l ON l.private_rid=i.rid CROSS JOIN record r ON r.rid=l.rid
-            CROSS JOIN identity j ON j.rid=r.rid
-            WHERE i.public_id=?1 AND l.private_derived=1 AND l.private_rid IS NOT NULL)", id), false, Tier::Selected);
+    if (flag.next()) {
+        foundInCore = true;
+        knownDerived.emplace(id);
+        if (include) {
+            collect(Query(core, R"(SELECT r.rid,j.public_id,r.kind,r.body FROM identity i
+                CROSS JOIN link l ON l.private_rid=i.rid CROSS JOIN record r ON r.rid=l.rid
+                CROSS JOIN identity j ON j.rid=r.rid
+                WHERE i.public_id=?1 AND l.private_derived=1 AND l.private_rid IS NOT NULL)", id), false, Tier::Selected);
+        }
     }
+    Query historyFlag(history, R"(SELECT r.body FROM history_assertion_key k
+        CROSS JOIN history_revision v USING(k) CROSS JOIN history_record r ON r.rid=v.rid
+        WHERE k.kind='link' AND k.first=?1
+        UNION ALL
+        SELECT r.body FROM history_assertion_key k
+        CROSS JOIN history_revision v USING(k) CROSS JOIN history_record r ON r.rid=v.rid
+        WHERE k.kind='link' AND k.second IN ('listen-of','same-listen') AND k.third=?1)", id);
+    while (historyFlag.next()) {
+        context.checkpoint();
+        const auto body = decodeRecord(historyFlag.bytes(0));
+        if (privateDerived(body) && textMember(body, "private_derived") == id) {
+            knownDerived.emplace(id);
+            if (!foundInCore) historyOnlyOrigins.emplace(id);
+            break;
+        }
+    }
+}
+
+void SelectedPassage::scanOrigins(const TransformRecord &record, bool include)
+{
+    const auto [kind, body] = decodeNamed(record.bytes, context);
+    origins(textMember(body, "id"), include);
+    if (kind == Release)
+        releaseTracks(body, [&](const Value &track) { origins(textMember(track, "id"), include); });
+    recordReferences(carrier, kind, body, [&](std::string_view target, ReferenceSlot) {
+        origins(target, include);
+    });
 }
 
 void SelectedPassage::audio(std::string_view id)
@@ -333,7 +368,16 @@ void SelectedPassage::playlist(const Value &header, TransformRecords &places, Tr
         if (const auto id = textMember(body, "recording"); !id.empty() && (kind == Occurrence || kind == Former))
             placeRecordings.emplace(id);
     }
+    expand();
     for (const auto &id : placeRecordings) origins(id, !sharing);
+    for (std::size_t scan = 0; scan < records.size() || !pending.empty();) {
+        while (scan < records.size()) scanOrigins(records[scan++], !sharing);
+        if (!pending.empty()) expand();
+    }
+    if (!sharing) {
+        for (const auto &id : placeRecordings)
+            requireRule(!historyOnlyOrigins.contains(id), "ADAPTER-PLAYLIST-CLOSURE");
+    }
     finish(out, &places);
 }
 
@@ -364,11 +408,7 @@ void SelectedPassage::histories(const ExportNames &listeners, const ExportNames 
             CROSS JOIN history_identity j ON j.rid=r.rid WHERE i.public_id=?1)", lineage), true, Tier::Selected);
     }
     finish(out);
-    for (const auto &record : out) {
-        if (record.kind != Listen) continue;
-        const auto [kind, body] = decodeNamed(record.bytes, context);
-        if (const auto id = textMember(body, "recording"); !id.empty()) origins(id, false);
-    }
+    for (const auto &record : out) scanOrigins(record, false);
 }
 
 void addOrder(const Database &core, RowId playlist, const Value &header, TransformRecords &records, TransformContext &context)
@@ -465,6 +505,35 @@ void addSections(const Database &core, TransformRecords &records, TransformConte
     }
 }
 
+void pruneUnemittedSectionAssertions(TransformRecords &records, TransformContext &context)
+{
+    ExportNames sectionIds(&context.memory);
+    for (const auto &record : records) {
+        context.checkpoint();
+        if (record.kind == Section) {
+            const auto [kind, body] = decodeNamed(record.bytes, context);
+            if (const auto id = textMember(body, "playlist"); !id.empty()) sectionIds.emplace(id);
+        } else if (record.kind == Occurrence || record.kind == Former || record.kind == Version
+                   || record.kind == Revision || record.kind == Proposal) {
+            const auto [kind, body] = decodeNamed(record.bytes, context);
+            if (const auto id = textMember(body, "id"); !id.empty()) sectionIds.emplace(id);
+        } else if (record.kind == Trace) {
+            const auto [kind, body] = decodeNamed(record.bytes, context);
+            for (const auto &episode : items(member(body, "episodes"))) {
+                if (const auto id = textMember(episode, "id"); !id.empty()) sectionIds.emplace(id);
+            }
+        }
+    }
+    std::erase_if(records, [&](const TransformRecord &record) {
+        context.checkpoint();
+        if (record.kind != Evidence && record.kind != Annotation) return false;
+        const auto [kind, body] = decodeNamed(record.bytes, context);
+        const auto subject = textMember(body, "subject");
+        if (!oneOf(prefix(subject), "playlist|occurrence|version|revision|proposal|episode")) return false;
+        return !sectionIds.contains(subject);
+    });
+}
+
 }
 
 void exportPortable(const PairedRead &read, const ExportPortable &command, const std::function<bool()> &stop)
@@ -479,6 +548,7 @@ try {
     TransformContext context(options);
     TransformRecords records(&context.memory);
     ExportNames knownDerived(&context.memory);
+    ExportNames selectedHistories(&context.memory);
     Value header;
     if (command.carrier == Carrier::Mzt) {
         RowId row = 0;
@@ -507,6 +577,7 @@ try {
             if (!owned.next()) fail(CoreErrorCode::Unheld, "History does not belong to the selected listener");
             histories.emplace(id);
         }
+        selectedHistories = histories;
         header = privateHeader(Carrier::Mhm, installation.writerOrigin);
         setMember(header, "selection", historyScope(listeners, histories));
         SelectedPassage selected(core, history, command.carrier, context);
@@ -518,12 +589,26 @@ try {
         addPassage(core, history, command.carrier, records, context);
         sortExtensions(records, context);
         addSections(core, records, context);
+        pruneUnemittedSectionAssertions(records, context);
         prunePrivateBundleExtensions(header, records, context);
         bundleInventory(header, records, command.sharing, context);
     }
 
     if (command.sharing) {
-        projectSharingRecords(command.carrier, header, records, {}, knownDerived, context);
+        if (command.carrier == Carrier::Mhm) {
+            for (const auto &record : records) {
+                context.checkpoint();
+                if (record.kind != Listen) continue;
+                const auto [kind, body] = decodeNamed(record.bytes, context);
+                if (selectedHistories.contains(textMember(body, "history"))
+                    && knownDerived.contains(textMember(body, "recording")))
+                    throw CodecError("PRIV-SHARING-PRIVATE-DERIVED");
+            }
+        }
+        SharingOptions sharingOptions{};
+        sharingOptions.includePersonal = command.includePersonal;
+        sharingOptions.includeUnclassified = command.includeUnclassified;
+        projectSharingRecords(command.carrier, header, records, sharingOptions, knownDerived, context);
         if (command.carrier == Carrier::Mlb) {
             rehashBundleSections(records, context);
             bundleInventory(header, records, true, context);

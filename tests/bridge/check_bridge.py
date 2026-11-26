@@ -703,15 +703,55 @@ def missing_provenance(bridge):
     with closing(sqlite3.connect(source / "playlists.sqlite")) as db, db:
         db.execute("ALTER TABLE playlist_items ADD COLUMN scan_missing INTEGER NOT NULL DEFAULT 0")
         db.execute("INSERT INTO schema_migrations VALUES (5,?)", (UPDATED,))
-        db.execute("UPDATE playlist_items SET status='missing', scan_missing=1 WHERE id=11")
+        db.execute("UPDATE playlist_items SET status='missing', scan_missing=1, comment='Bridge private note',"
+                   " query='secret search query', source_text='raw source text',"
+                   " candidates='[\"/synthetic-media/cand.flac\"]' WHERE id=11")
     bundle, _, _ = bridge.convert(source, "scan-provenance-v5")
+    records = bridge.dump(bundle)
+    missing_occs = set()
+    playlist_id = None
+    for sec in bodies(records, "section"):
+        if sec["kind"] == "playlist":
+            playlist_id = sec["playlist"]
+    assert playlist_id
+    for item in bodies(records, "occurrence"):
+        assert "extensions" not in item, item
+        if item["status"] == "missing":
+            missing_occs.add(item["id"])
     missing = {}
-    for item in bodies(bridge.dump(bundle), "occurrence"):
-        residue = item.get("extensions", {}).get("org.muzaiten.legacy-occurrence", {})
-        if "row" in residue and item["status"] == "missing":
-            row = residue["row"]
-            missing[row["id"]] = row["scan_missing"]
+    for ev in bodies(records, "evidence"):
+        if (ev["kind"] == "org.muzaiten.library-row/1"
+                and ev["class"] == "private"
+                and ev["subject"] in missing_occs
+                and ev["value"].get("table") == "playlists.playlist_items"):
+            cols = ev["value"]["columns"]
+            missing[cols["id"]] = cols["scan_missing"]
     assert missing == {11: 1, 14: 0}, missing
+    comments = [a for a in bodies(records, "annotation") if a["kind"] == "comment/1"]
+    assert len(comments) == 1 and comments[0]["value"] == "Bridge private note", comments
+
+    # Extract playlist MZT and project under unclassified-only and personal+unclassified.
+    priv_mzt = bridge.root / "bridge-privacy.mzt"
+    run(bridge.reader, "extract", bundle, playlist_id, priv_mzt)
+    for label, flags, expect_comment in (
+        ("unclassified", ("--include", "unclassified"), False),
+        ("personal-unclassified", ("--include", "personal", "--include", "unclassified"), True),
+    ):
+        projected = bridge.root / f"bridge-proj-{label}.mzt"
+        run(bridge.reader, "project", priv_mzt, projected, *flags)
+        run(bridge.reader, projected)
+        dumped = bridge.dump(projected)
+        text_dump = json.dumps(dumped)
+        for forbidden in ("/synthetic-media/", "secret search query", "raw source text",
+                          "cand.flac", "org.muzaiten.legacy-occurrence"):
+            assert forbidden not in text_dump, (label, forbidden, text_dump)
+        for occ in bodies(dumped, "occurrence"):
+            assert "extensions" not in occ, (label, occ)
+        if expect_comment:
+            proj_comments = [a for a in bodies(dumped, "annotation") if a["kind"] == "comment/1"]
+            assert len(proj_comments) == 1 and proj_comments[0]["value"] == "Bridge private note", proj_comments
+        else:
+            assert "Bridge private note" not in text_dump, (label, text_dump)
 
 
 def restored_file_binding(bridge, bundle, records, report, receipt, placement, copy):

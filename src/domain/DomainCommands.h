@@ -149,8 +149,20 @@ struct FileCaptureAdmission {
     std::string recording, evidence;
 };
 
+struct PlaylistOccurrencePrivateMetadata {
+    std::optional<std::string> query = {};
+    std::optional<std::string> externalId = {};
+    std::optional<std::int64_t> addedAt = {};
+    std::optional<std::int64_t> modifiedAt = {};
+    bool clearCandidates = false;
+};
+
 // Draft-4 occurrence members. Core supplies and owns the id.
-struct PlaylistOccurrenceInput { musicdata::Bytes body; };
+struct PlaylistOccurrenceInput {
+    musicdata::Bytes body;
+    std::optional<std::string> comment = {};
+    std::optional<PlaylistOccurrencePrivateMetadata> privateMetadata = {};
+};
 
 struct CreatePlaylist {
     std::string name, description;
@@ -194,6 +206,7 @@ struct PlaylistCommand {
 struct QueueOccurrenceInput {
     std::string id;
     PlaylistOccurrenceInput value;
+    musicdata::Bytes privateHints = {};
 };
 
 struct ReplaceCurrentQueue {
@@ -268,6 +281,7 @@ struct CoreCommandOutcome {
     struct QueueOccurrence {
         musicdata::Bytes body;
         std::int64_t place = -1;
+        musicdata::Bytes privateHints = {};
     };
     // Absent when replaying a forwarded edit with no local acceptance receipt.
     std::optional<std::uint64_t> acceptedFrontier;

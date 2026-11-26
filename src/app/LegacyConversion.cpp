@@ -113,7 +113,9 @@ std::string coordinate(std::string_view kind, RowId row)
     return std::string(kind) + ':' + std::to_string(row);
 }
 
-constexpr auto playlistMatchColumns = "source_text,query,candidates,external_id,added_at,modified_at";
+constexpr auto playlistMatchColumns = "source_text,query,candidates,external_id,added_at,modified_at,track_path";
+
+std::string localPath(std::string_view value);
 
 Value playlistMatch(std::string_view occurrence, std::string_view origin, const Query &row, int first)
 {
@@ -122,6 +124,10 @@ Value playlistMatch(std::string_view occurrence, std::string_view origin, const 
         if (!row.null(first + offset)) setMember(value, name, text(row.text(first + offset)));
     for (const auto &[offset, name] : {std::pair{4, "added_at"}, {5, "modified_at"}})
         if (!row.null(first + offset)) setMember(value, name, number(row.integer(first + offset)));
+    if (!row.null(first + 6)) {
+        const auto normalized = localPath(row.text(first + 6));
+        if (!normalized.empty()) setMember(value, "path", text(normalized));
+    }
 
     Value::Array candidates;
     if (const auto raw = row.text(first + 2); !raw.empty()) {
@@ -890,8 +896,8 @@ Value Converter::occurrence(std::string_view key, std::string_view original, Val
         {"recording", status == "resolved" ? text(held.recording) : Value{}},
         {"status", text(status)}});
     if (status == "resolved") setMember(row, "bound_to", text(held.file));
-    if (!path.empty()) setMember(details, "path", text(path));
-    setMember(row, "extensions", fields({{legacyKey, std::move(details)}}));
+    if (const auto *entries = get<Value::Map>(&details); entries && !entries->empty())
+        setMember(row, "extensions", fields({{legacyKey, std::move(details)}}));
     return row;
 }
 
@@ -924,13 +930,19 @@ void Converter::playlistRows()
             if (items.integer(6) > 0) setMember(display, "duration_ms", number(items.integer(6)));
             auto details = fields({{"row", number(items.integer(0))}, {"ordinal", number(items.integer(1))},
                 {"status", text(status)}});
-            if (!items.null(8)) setMember(details, "comment", text(items.text(8)));
             if (!items.null(9)) setMember(details, "scan_missing", yes(items.integer(9) == 1));
             const auto row = occurrence(coordinate("playlist-item", items.integer(0)), items.text(2),
                 std::move(display), status == "missing" ? "missing" :
                 resolved ? "resolved" : "unresolved", std::move(details));
             emitRecord(Occurrence, row);
-            emitRecord(Evidence, playlistMatch(textMember(row, "id"), origin, items, 10));
+            const auto occId = textMember(row, "id");
+            emitRecord(Evidence, playlistMatch(occId, origin, items, 10));
+            if (!items.null(8) && !items.text(8).empty()) {
+                const auto commentAt = !items.null(15) ? milliseconds(items.integer(15))
+                    : !items.null(14) ? milliseconds(items.integer(14)) : RowId(0);
+                annotation(occId, "comment/1", coordinate("playlist-item-comment", items.integer(0)),
+                    commentAt, text(items.text(8)));
+            }
         }
     }
 }
@@ -983,7 +995,8 @@ void Converter::queue(const QJsonObject &body, const QJsonObject &cursor, std::s
         const auto duration = track["durationMs"].toVariant().toLongLong();
         if (duration > 0) setMember(display, "duration_ms", number(duration));
         emitRecord(Occurrence, occurrence(key + ':' + std::to_string(i) + ':' + localPath(path), path,
-            std::move(display), track["missing"].toBool() ? "missing" : "resolved", object()));
+            std::move(display), track["missing"].toBool() ? "missing" : "resolved",
+            fields({{"ordinal", number(i)}})));
     }
 }
 

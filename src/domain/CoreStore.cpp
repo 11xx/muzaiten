@@ -124,6 +124,7 @@ void verifyCoreSchemaObjects(const Database &db, RowId version)
         definitions.insert(std::begin(portableProvenanceSchema), std::end(portableProvenanceSchema));
     if (version >= restoreProposalSchemaVersion) definitions.insert(restoreProposalSchema);
     if (version >= genreSettingsSchemaVersion) definitions.insert(genreSettingsSchema);
+    if (version >= privateDerivedIndexSchemaVersion) definitions.insert(queueHintSchema);
     Query objects(db, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
         AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
     while (objects.next()) {
@@ -278,7 +279,8 @@ enum class FileState {
     ScannerSource = scannerSourceSchemaVersion, FileBinding = bindingSchemaVersion, RatingIntent = ratingIntentSchemaVersion,
     CatalogueRevision = catalogueRevisionSchemaVersion, Playlist = playlistSchemaVersion, Queue = queueSchemaVersion,
     Mpd = mpdSchemaVersion, Portable = portableSchemaVersion, PortableProvenance = portableProvenanceSchemaVersion,
-    RestoreProposal = restoreProposalSchemaVersion, GenreSettings = genreSettingsSchemaVersion
+    RestoreProposal = restoreProposalSchemaVersion, GenreSettings = genreSettingsSchemaVersion,
+    PrivateDerivedIndex = privateDerivedIndexSchemaVersion
 };
 
 FileState diskFile(const fs::path &file)
@@ -310,6 +312,7 @@ FileState diskFile(const fs::path &file)
     case portableProvenanceSchemaVersion: return FileState::PortableProvenance;
     case restoreProposalSchemaVersion: return FileState::RestoreProposal;
     case genreSettingsSchemaVersion: return FileState::GenreSettings;
+    case privateDerivedIndexSchemaVersion: return FileState::PrivateDerivedIndex;
     default: fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
     }
 }
@@ -419,6 +422,22 @@ void upgrade(const Database &db, const GenerationId &generation, const std::func
             JOIN ops_portable_import i USING(digest))");
     }
     if (version < genreSettingsSchemaVersion) db.exec(genreSettingsSchema);
+    if (version < privateDerivedIndexSchemaVersion) {
+        db.exec(queueHintSchema);
+        Query unindexed(db, R"(SELECT l.rid,r.body FROM link l JOIN record r USING(rid)
+            WHERE l.private_derived=1 AND l.private_rid IS NULL)");
+        while (unindexed.next()) {
+            if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Core schema upgrade cancelled");
+            const auto body = musicdata::decodeRecord(unindexed.bytes(1));
+            const auto privateId = musicdata::textMember(body, "private_derived");
+            if (privateId.empty()) continue;
+            write(db, "INSERT OR IGNORE INTO identity(public_id,required_kind) VALUES(?1,?2)",
+                privateId, musicdata::prefix(privateId));
+            const auto privateRid = identityRow(db, privateId);
+            if (!privateRid) fail(CoreErrorCode::Storage, "Missing retained private-derived identity");
+            write(db, "UPDATE link SET private_rid=?1 WHERE rid=?2", *privateRid, unindexed.integer(0));
+        }
+    }
     db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     tx.commit();
 }
@@ -491,6 +510,7 @@ void initializeCoreSchema(const Database &db, std::string_view generation, std::
     for (const auto *definition : portableProvenanceSchema) db.exec(definition);
     db.exec(restoreProposalSchema);
     db.exec(genreSettingsSchema);
+    db.exec(queueHintSchema);
     db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     write(db, "INSERT INTO core_meta VALUES(1,?1,?2,?3,0)", generation, listener, origin);
     write(db, "INSERT INTO identity(public_id,required_kind) VALUES(?1,'listener'),(?2,'origin')", listener, origin);
@@ -975,7 +995,7 @@ CoreResult<std::optional<CoreQueueDocument>> CoreStore::currentQueue() const
     return storeResult([&]() -> std::optional<CoreQueueDocument> {
         if (!db || db->version < queueSchemaVersion)
             fail(CoreErrorCode::MigrationRequired, "Queue store is unavailable");
-        auto documents = readQueues(db->sql, "current", {});
+        auto documents = readQueues(db->sql, "current", {}, db->version >= privateDerivedIndexSchemaVersion);
         if (documents.empty()) return std::nullopt;
         return std::move(documents.front());
     });
@@ -991,16 +1011,23 @@ CoreResult<std::optional<std::vector<CorePlaylistOccurrence>>> CoreStore::curren
             fail(CoreErrorCode::Rejected, "Invalid queue read window");
         Query queue(db->sql, "SELECT playlist_rid FROM ops_queue_doc WHERE role='current' AND retired=0");
         if (!queue.next()) return std::nullopt;
-        Query rows(db->sql, R"(SELECT occurrence_rid,place,body FROM occurrence
-            WHERE playlist_rid=?1 AND current=1 AND place>=?2 ORDER BY place LIMIT ?3)",
+        const bool hasHints = db->version >= privateDerivedIndexSchemaVersion;
+        Query rows(db->sql, hasHints
+                ? R"(SELECT o.occurrence_rid,o.place,o.body,h.body FROM occurrence o
+                    LEFT JOIN ops_queue_occurrence_hint h ON h.occurrence_rid=o.occurrence_rid
+                    WHERE o.playlist_rid=?1 AND o.current=1 AND o.place>=?2 ORDER BY o.place LIMIT ?3)"
+                : R"(SELECT occurrence_rid,place,body,NULL FROM occurrence
+                    WHERE playlist_rid=?1 AND current=1 AND place>=?2 ORDER BY place LIMIT ?3)",
             queue.integer(0), firstPlace, static_cast<RowId>(limit));
         std::vector<CorePlaylistOccurrence> page;
         while (rows.next()) {
             if (db->readCancelled && db->readCancelled()) fail(CoreErrorCode::Cancelled, "Core read was cancelled");
             const auto body = rows.bytes(2);
-            if (body.size() > 64 * 1024)
+            const auto hints = rows.bytes(3);
+            if (body.size() > 64 * 1024 || hints.size() > 64 * 1024)
                 fail(CoreErrorCode::ResourceRefused, "Queue occurrence exceeds the projection limit");
-            page.push_back({rows.integer(0), rows.integer(1), musicdata::decodeRecord(body, 256 * 1024)});
+            page.push_back({rows.integer(0), rows.integer(1), musicdata::decodeRecord(body, 256 * 1024),
+                hints.empty() ? musicdata::Value{} : musicdata::decodeRecord(hints, 256 * 1024)});
         }
         return page;
     });
@@ -1011,7 +1038,7 @@ CoreResult<std::vector<CoreQueueDocument>> CoreStore::savedQueues() const
     return storeResult([&] {
         if (!db || db->version < queueSchemaVersion)
             fail(CoreErrorCode::MigrationRequired, "Queue store is unavailable");
-        return readQueues(db->sql, {}, {});
+        return readQueues(db->sql, {}, {}, db->version >= privateDerivedIndexSchemaVersion);
     });
 }
 
@@ -1021,7 +1048,7 @@ CoreResult<std::optional<CoreQueueDocument>> CoreStore::queueDocument(std::strin
         if (!db || db->version < queueSchemaVersion)
             fail(CoreErrorCode::MigrationRequired, "Queue store is unavailable");
         if (keyOrId.empty()) return std::nullopt;
-        auto documents = readQueues(db->sql, {}, keyOrId);
+        auto documents = readQueues(db->sql, {}, keyOrId, db->version >= privateDerivedIndexSchemaVersion);
         if (documents.empty()) return std::nullopt;
         return std::move(documents.front());
     });
@@ -1072,7 +1099,7 @@ CoreResult<std::vector<CorePlaylistOccurrence>> CoreStore::playlistOccurrences(s
 }
 
 CoreResult<void> CoreStore::visitPlaylistEditorRows(std::string_view id,
-    const std::function<void(std::int64_t, std::int64_t, musicdata::ByteView, musicdata::ByteView)> &visit,
+    const std::function<void(const PlaylistEditorRow &)> &visit,
     const std::function<bool()> &cancelled) const
 {
     return storeResult([&] {
@@ -1080,17 +1107,43 @@ CoreResult<void> CoreStore::visitPlaylistEditorRows(std::string_view id,
             fail(CoreErrorCode::MigrationRequired, "Playlist store is unavailable");
         checkIdentity(id, "playlist");
         DirectoryReadCancellation cancel(db->sql, cancelled);
-        // Conflicting observations remain available for export. Neither is an editor default.
+        const auto installation = readInstallation(db->sql);
+        const auto listenerRid = identityRow(db->sql, installation.listener);
+        // Conflicting legacy observations remain available for export. Neither is an editor default.
         Query rows(db->sql, R"(SELECT o.occurrence_rid,o.place,o.body,(
                 SELECT r.body FROM evidence e JOIN record r ON r.rid=e.rid
                 WHERE e.subject_rid=o.occurrence_rid AND e.kind=?2
-                GROUP BY e.subject_rid HAVING count(*)=1)
+                GROUP BY e.subject_rid HAVING count(*)=1),(
+                SELECT r.body FROM evidence e JOIN record r ON r.rid=e.rid
+                WHERE e.subject_rid=o.occurrence_rid AND e.kind=?3
+                ORDER BY e.rid DESC LIMIT 1),(
+                SELECT r.body FROM annotation_key k
+                JOIN annotation_head h ON h.k=k.k
+                JOIN annotation a ON a.rid=h.rid
+                JOIN record r ON r.rid=a.rid
+                WHERE k.listener_rid=?4 AND k.subject_rid=o.occurrence_rid AND k.kind='comment/1'
+                ORDER BY CASE WHEN a.state='set' THEN 0 ELSE 1 END, a.rid DESC LIMIT 1)
             FROM identity i JOIN playlist p ON p.playlist_rid=i.rid JOIN occurrence o ON o.playlist_rid=p.playlist_rid
             WHERE i.public_id=?1 AND p.kind='playlist' AND p.retired=0 AND o.current=1 ORDER BY o.place)",
-            id, legacyPlaylistMatchKind);
+            id, legacyPlaylistMatchKind, playlistItemMetadataKind, listenerRid ? *listenerRid : RowId(-1));
         while (rows.next()) {
             cancel.check();
-            visit(rows.integer(0), rows.integer(1), rows.bytes(2), rows.bytes(3));
+            std::optional<std::string> commentStorage;
+            if (!rows.null(5)) {
+                const auto ann = musicdata::decodeRecord(rows.bytes(5));
+                if (musicdata::textMember(ann, "state") == "set")
+                    commentStorage.emplace(musicdata::textMember(ann, "value"));
+                else
+                    commentStorage.emplace();
+            }
+            visit(PlaylistEditorRow{
+                rows.integer(0),
+                rows.integer(1),
+                rows.bytes(2),
+                rows.bytes(3),
+                rows.bytes(4),
+                commentStorage ? std::optional<std::string_view>(*commentStorage) : std::nullopt,
+            });
         }
     });
 }
