@@ -1,5 +1,6 @@
 #pragma once
 
+#include "domain/CoreStore.h"
 #include "features/FeatureStore.h"
 
 #include <QVector>
@@ -69,6 +70,7 @@ struct DuplicateCopy {
     bool pinned = false;
     bool best = false;
     QString qualitySummary;
+    QString fileId = {};
 };
 
 struct DuplicateGroup {
@@ -88,6 +90,9 @@ QString finalSummary(int scanned, int skipped, int failed, int groups, double el
                      int featuresWritten = -1);
 QVector<DuplicateGroup> loadDuplicateGroups(Database &db, const FeatureStore &features,
                                             int minSize = 2, int limit = 200);
+muzaiten::domain::CoreResult<QVector<DuplicateGroup>> loadDuplicateGroups(
+    const muzaiten::domain::CoreStore &core, const Database &config, const FeatureStore &features,
+    int minSize = 2, int limit = 200);
 QString copyDisplayTitle(const DuplicateCopy &copy);
 
 } // namespace AudioAnalysisData

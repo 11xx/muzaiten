@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/AsyncResult.h"
 #include "search/SearchMatcher.h"
 
 #include <QWidget>
@@ -12,6 +13,7 @@ class QLabel;
 class QListView;
 class QStandardItemModel;
 class QTabBar;
+class ReadFailureBanner;
 
 class ArtistSidebar final : public QWidget {
     Q_OBJECT
@@ -21,6 +23,9 @@ public:
 
     void setEmptyMessage(const QString &message);
     void setArtists(const QVector<Artist> &artists);
+    void setLoadError(const Async::Error &error, bool refreshFailed);
+    void clearLoadError();
+    bool hasLoadError() const;
     // reveal=false selects without scrolling the item into view, so a background
     // refresh can re-establish selection without disturbing the user's scroll.
     bool selectArtist(const QString &artistName, bool reveal = true);
@@ -48,6 +53,7 @@ signals:
     void startArtistRadioRequested(const QString &artistName);
     void viewSettingsChanged();
     void librarySourceChanged(int index);
+    void retryRequested();
 
 private:
     void showContextMenu(const QPoint &pos);
@@ -61,6 +67,7 @@ protected:
 private:
     void restyleChrome();
     QTabBar *m_tabBar = nullptr;
+    ReadFailureBanner *m_failureBanner = nullptr;
     QLabel *m_emptyMessage = nullptr;
     QListView *m_view = nullptr;
     QStandardItemModel *m_model = nullptr;

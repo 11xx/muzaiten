@@ -574,7 +574,7 @@ void TrackTable::setAutoHeightToRows(bool autoHeight)
     updateGeometry();
 }
 
-void TrackTable::setTrackFlagResolver(std::function<bool(const Track &, const QString &)> resolver)
+void TrackTable::setTrackFlagResolver(std::function<std::optional<bool>(const Track &, const QString &)> resolver)
 {
     m_trackFlagResolver = std::move(resolver);
 }
@@ -1058,12 +1058,22 @@ void TrackTable::showCellMenu(const QPoint &pos)
     }
 
     QMenu menu(this);
-    const auto allFlagged = [this, &tracks](const QString &flag) {
-        return !tracks.isEmpty()
-            && static_cast<bool>(m_trackFlagResolver)
-            && std::all_of(tracks.cbegin(), tracks.cend(), [this, &flag](const Track &candidate) {
-                   return !candidate.path.isEmpty() && m_trackFlagResolver(candidate, flag);
-               });
+    const auto allFlagged = [this, &tracks](const QString &flag) -> std::optional<bool> {
+        if (tracks.isEmpty() || !m_trackFlagResolver) {
+            return std::nullopt;
+        }
+        bool allTrue = true;
+        for (const Track &candidate : tracks) {
+            if (candidate.path.isEmpty()) {
+                return std::nullopt;
+            }
+            const std::optional<bool> value = m_trackFlagResolver(candidate, flag);
+            if (!value.has_value()) {
+                return std::nullopt;
+            }
+            allTrue = allTrue && *value;
+        }
+        return allTrue;
     };
     const auto setFlagForTracks = [this, tracks](const QString &flag, bool on) {
         for (const Track &candidate : tracks) {

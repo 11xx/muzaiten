@@ -1,4 +1,5 @@
 #include "runtime/LibraryReader.h"
+#include "runtime/CoreErrorClassify.h"
 #include "runtime/LocalCatalogue.h"
 
 #include "app/LegacyConversion.h"
@@ -20,10 +21,13 @@
 #include <QHash>
 #include <QJsonDocument>
 #include <QMap>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QScopeGuard>
 #include <QSet>
 #include <QUuid>
 #include <algorithm>
+#include <atomic>
 #include <limits>
 #include <stdexcept>
 #include <tuple>
@@ -104,16 +108,46 @@ private:
 };
 }
 
+namespace {
+struct BudgetState {
+    mutable QMutex mutex;
+    LibraryReader::ReadBudgets value;
+    std::atomic_bool reindexPending{false};
+
+    LibraryReader::ReadBudgets snapshot() const
+    {
+        QMutexLocker lock(&mutex);
+        return value;
+    }
+
+    void set(LibraryReader::ReadBudgets next)
+    {
+        {
+            QMutexLocker lock(&mutex);
+            value = next;
+        }
+        reindexPending.store(true);
+    }
+
+    bool consumeReindex()
+    {
+        return reindexPending.exchange(false);
+    }
+};
+}
+
 class LibraryReader::Impl final {
 public:
     Impl(LibraryReader *owner, Paths paths, bool selected)
         : workers(owner, 2, [paths] { return std::make_unique<ReadStores>(paths); })
+        , budgets(std::make_shared<BudgetState>())
     {
         if (selected) catalogue = std::make_unique<AsyncStoreWorker<ReadStores>>(owner, 1,
             [paths = std::move(paths)] { return std::make_unique<ReadStores>(paths); });
     }
     AsyncStoreWorker<ReadStores> workers;
     std::unique_ptr<AsyncStoreWorker<ReadStores>> catalogue;
+    std::shared_ptr<BudgetState> budgets;
 };
 
 LibraryReader::LibraryReader(Paths paths, QObject *parent)
@@ -126,14 +160,24 @@ LibraryReader::LibraryReader(Paths paths, std::shared_ptr<const muzaiten::domain
 {
 }
 
+void LibraryReader::setReadBudgets(ReadBudgets budgets)
+{
+    m_impl->budgets->set(budgets);
+}
+
+LibraryReader::ReadBudgets LibraryReader::readBudgets() const
+{
+    return m_impl->budgets->snapshot();
+}
+
 QList<ListenHistoryStore::HistoryRow> LibraryReader::Stores::historyRows(int limit) const
 {
     if (!selectedHistory) return history.historyRows(limit);
     using namespace muzaiten;
     const auto snapshot = domain::HistoryStore::open(*selectedHistory);
-    if (!snapshot) throw std::runtime_error(snapshot.error().detail);
+    if (!snapshot) throw AsyncStoreRejection(Async::errorFromCore(snapshot.error(), QStringLiteral("listen_history")));
     const auto entries = snapshot->recentListens(limit);
-    if (!entries) throw std::runtime_error(entries.error().detail);
+    if (!entries) throw AsyncStoreRejection(Async::errorFromCore(entries.error(), QStringLiteral("listen_history")));
     QList<ListenHistoryStore::HistoryRow> rows;
     const auto core = domain::CoreStore::open(selectedHistory->corePath());
     for (const auto &displayed : *entries) {
@@ -182,9 +226,9 @@ int LibraryReader::Stores::totalListens() const
 {
     if (!selectedHistory) return history.totalCount();
     const auto snapshot = muzaiten::domain::HistoryStore::open(*selectedHistory);
-    if (!snapshot) throw std::runtime_error(snapshot.error().detail);
+    if (!snapshot) throw AsyncStoreRejection(Async::errorFromCore(snapshot.error(), QStringLiteral("listen_history")));
     const auto count = snapshot->listenCount();
-    if (!count) throw std::runtime_error(count.error().detail);
+    if (!count) throw AsyncStoreRejection(Async::errorFromCore(count.error(), QStringLiteral("listen_history")));
     return static_cast<int>(*count);
 }
 
@@ -207,7 +251,7 @@ Async::RequestId LibraryReader::enqueue(QObject *context, Async::Revision revisi
                 owned.paths.selectedHistory.get(), owned.delivery.get(), catalogue.get()};
             work(stores);
             if (!failures.error().isEmpty())
-                throw std::runtime_error(failures.error().toStdString());
+                throw AsyncStoreFault(Async::classifyStorageMessage(failures.error(), QStringLiteral("library_read")));
         }, [this, done = std::move(done)](Async::RequestId id, Async::Revision rev,
                                           Async::Status status, Async::Error error) mutable {
             if (status == Async::Status::Failed) emit readFailed(id, error.message);
@@ -220,30 +264,46 @@ namespace {
 using namespace muzaiten::domain;
 
 template<class T>
-T requireRead(CoreResult<T> result)
+T requireRead(CoreResult<T> result, const QString &operation = QStringLiteral("library_read"))
 {
-    if (!result) throw AsyncStoreRejection(result.error().detail);
+    if (!result) throw AsyncStoreRejection(Async::errorFromCore(result.error(), operation));
     if constexpr (!std::is_void_v<T>) return std::move(*result);
 }
 
 struct DirectoryBudget {
+    qsizetype limit = 64 * 1024 * 1024;
+    QString operation = QStringLiteral("local_directory");
+    QString message = QStringLiteral("The local directory exceeds the explorer's memory limit");
+    qsizetype observed = 0;
+
     void accept(qsizetype bytes)
     {
-        remaining -= bytes;
-        if (remaining < 0) throw AsyncStoreRejection("The local directory exceeds the explorer's memory limit");
+        observed += bytes;
+        if (observed > limit) {
+            Async::Error err;
+            err.kind = Async::ErrorKind::BudgetRefused;
+            err.code = Async::errorKindCode(err.kind);
+            err.operation = operation;
+            err.resourceKind = QStringLiteral("memory");
+            err.unit = QStringLiteral("bytes");
+            err.budget = static_cast<qint64>(limit);
+            err.observed = static_cast<qint64>(observed);
+            err.message = message;
+            throw AsyncStoreRejection(std::move(err));
+        }
     }
-    qsizetype remaining = 64 * 1024 * 1024;
 };
 
 LibraryReader::DirectoryRows selectedDirectory(const CorePath &path, ReadStores &owned,
-    const QString &directory, const std::function<bool()> &cancelled)
+    const QString &directory, const LibraryReader::ReadBudgets &budgets, const std::function<bool()> &cancelled)
 {
     const auto scope = configuredLocalRoots(owned.library, directory);
     if (cancelled()) return {};
-    auto core = requireRead(CoreStore::open(path));
+    auto core = requireRead(CoreStore::open(path), QStringLiteral("local_directory"));
     LibraryReader::DirectoryRows rows;
     QSet<QString> directories, files;
-    DirectoryBudget budget;
+    DirectoryBudget budget{budgets.directoryMemoryBytes, QStringLiteral("local_directory"),
+        QStringLiteral("The local directory exceeds the explorer's memory limit")};
     const auto addDirectory = [&](std::string_view native) {
         const auto display = representablePath(native);
         if (display.isEmpty()) {
@@ -298,20 +358,24 @@ LibraryReader::DirectoryRows selectedDirectory(const CorePath &path, ReadStores 
 }
 
 LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores &owned,
-    const LibraryReader::CatalogueQuery &query, const std::function<bool()> &cancelled)
+    const LibraryReader::CatalogueQuery &query, BudgetState &budgetState, const std::function<bool()> &cancelled)
 {
     using Page = LibraryReader::CatalogueQuery::Page;
+    const auto budgets = budgetState.snapshot();
     auto roots = configuredLocalRoots(owned.library, {});
     if (roots) std::ranges::sort(*roots);
-    auto core = requireRead(CoreStore::open(path));
-    auto revision = requireRead(core.localCatalogueRevision());
-    const bool browseCurrent = owned.browse.revision == revision
+    auto core = requireRead(CoreStore::open(path), QStringLiteral("local_catalogue"));
+    auto revision = requireRead(core.localCatalogueRevision(), QStringLiteral("local_catalogue"));
+    const bool reindexRequested = budgetState.consumeReindex();
+    const bool browseCurrent = !reindexRequested
+        && owned.browse.revision == revision
         && owned.browse.roots == roots
         && owned.browse.showPlaceholders == query.showPlaceholders;
     const bool needsBrowse = query.selectedFiles.isEmpty();
     if (needsBrowse && !browseCurrent) {
         owned.browse = {};
-        auto refreshed = makeBrowseIndex(core, std::move(revision), roots, query.showPlaceholders, cancelled);
+        auto refreshed = makeBrowseIndex(core, std::move(revision), roots, query.showPlaceholders, cancelled,
+            budgets.browseMemoryBytes);
         if (cancelled()) return {};
         owned.browse = std::move(refreshed);
     }
@@ -325,7 +389,8 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
         });
         return result;
     }
-    DirectoryBudget budget;
+    DirectoryBudget budget{budgets.directoryMemoryBytes, QStringLiteral("local_catalogue_tracks"),
+        QStringLiteral("The selected track list exceeds the memory limit")};
     QSet<QString> acceptedKeys;
     const auto matchesSelectedFile = [&](const LocalDirectoryFile &file, const Track &expected) {
         if (file.placementVersion == expected.localFile->placementVersion)
@@ -553,8 +618,8 @@ void LibraryReader::localDirectory(QObject *context, Async::Revision revision, Q
     }
     auto value = std::make_shared<DirectoryRows>();
     m_impl->workers.submitCancellable(context, revision,
-        [path = m_catalogue, value, directory = std::move(directory)](ReadStores &owned, const auto &cancelled) {
-            *value = selectedDirectory(*path, owned, directory, cancelled);
+        [path = m_catalogue, budgets = m_impl->budgets, value, directory = std::move(directory)](ReadStores &owned, const auto &cancelled) {
+            *value = selectedDirectory(*path, owned, directory, budgets->snapshot(), cancelled);
         }, [value, done = std::move(done)](auto id, auto completedRevision, auto status, auto error) {
             done(localResult(id, completedRevision, status, std::move(error), std::move(*value)));
         });
@@ -620,8 +685,8 @@ void LibraryReader::localCatalogue(QObject *context, Async::Revision revision, C
     Q_ASSERT(m_catalogue);
     auto value = std::make_shared<CatalogueRows>();
     m_impl->catalogue->submitCancellable(context, revision,
-        [path = m_catalogue, value, query = std::move(query)](ReadStores &owned, const auto &cancelled) {
-            *value = selectedCatalogue(*path, owned, query, cancelled);
+        [path = m_catalogue, budgets = m_impl->budgets, value, query = std::move(query)](ReadStores &owned, const auto &cancelled) {
+            *value = selectedCatalogue(*path, owned, query, *budgets, cancelled);
         }, [value, done = std::move(done)](auto id, auto completedRevision, auto status, auto error) {
             done(localResult(id, completedRevision, status, std::move(error), std::move(*value)));
         });
@@ -633,8 +698,9 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
     Q_ASSERT(m_catalogue);
     auto snapshot = std::make_shared<PlaylistSnapshot>();
     m_impl->workers.submitCancellable(context, revision,
-        [path = m_catalogue, snapshot, playlist = std::move(playlist), includeItems](ReadStores &owned, const auto &cancelled) {
+        [path = m_catalogue, budgets = m_impl->budgets, snapshot, playlist = std::move(playlist), includeItems](ReadStores &owned, const auto &cancelled) {
             using namespace muzaiten::musicdata;
+            const auto limits = budgets->snapshot();
             const auto text = [](const Value &body, std::string_view key) {
                 const auto value = textMember(body, key);
                 return QString::fromUtf8(value.data(), value.size());
@@ -643,17 +709,18 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                 const auto *field = get<std::uint64_t>(member(body, key));
                 return field && std::in_range<qint64>(*field) ? static_cast<qint64>(*field) : 0;
             };
-            auto core = requireRead(CoreStore::open(*path));
+            auto core = requireRead(CoreStore::open(*path), QStringLiteral("core_playlists"));
             std::vector<CorePlaylist> playlists;
             if (playlist) {
-                auto row = requireRead(core.playlist(playlist->toStdString()));
+                auto row = requireRead(core.playlist(playlist->toStdString()), QStringLiteral("core_playlists"));
                 if (row) playlists.push_back(std::move(*row));
             } else {
-                playlists = requireRead(core.playlists());
+                playlists = requireRead(core.playlists(), QStringLiteral("core_playlists"));
             }
             const auto roots = includeItems ? configuredLocalRoots(owned.library, {}) : std::nullopt;
             LegacySource::PlaybackWitnesses bridge(*path);
-            DirectoryBudget budget;
+            DirectoryBudget budget{limits.playlistMemoryBytes, QStringLiteral("core_playlists"),
+                QStringLiteral("The playlist view exceeds the memory limit")};
             for (const auto &[row, header, count] : playlists) {
                 if (cancelled()) return;
                 const auto id = text(header, "playlist");
@@ -788,10 +855,12 @@ void LibraryReader::localPlaylistCandidates(QObject *context, Async::Revision re
     Q_ASSERT(m_catalogue);
     auto result = std::make_shared<QVector<Track>>();
     m_impl->workers.submitCancellable(context, revision,
-        [selected = m_catalogue, result, paths = std::move(paths)](ReadStores &owned, const auto &cancelled) {
+        [selected = m_catalogue, budgets = m_impl->budgets, result, paths = std::move(paths)](ReadStores &owned, const auto &cancelled) {
+            const auto limits = budgets->snapshot();
             const auto roots = configuredLocalRoots(owned.library, {});
-            auto core = requireRead(CoreStore::open(*selected));
-            DirectoryBudget budget;
+            auto core = requireRead(CoreStore::open(*selected), QStringLiteral("playlist_candidates"));
+            DirectoryBudget budget{limits.playlistMemoryBytes, QStringLiteral("playlist_candidates"),
+                QStringLiteral("The playlist candidates exceed the memory limit")};
             QSet<QString> seen;
             for (const auto &path : paths) {
                 if (cancelled()) return;
@@ -822,34 +891,57 @@ void LibraryReader::trackFlags(QObject *context, Async::Revision revision, QVect
 {
     auto value = std::make_shared<TrackFlagBatch>();
     m_impl->workers.submitCancellable(context, revision,
-        [path = m_catalogue, value, tracks = std::move(tracks)](ReadStores &owned, const auto &cancelled) {
+        [path = m_catalogue, budgets = m_impl->budgets, value, tracks = std::move(tracks)](ReadStores &owned, const auto &cancelled) {
+            const auto limits = budgets->snapshot();
+            const auto checkFlagBudget = [&](qsizetype observed) {
+                if (observed > limits.trackFlagEntries) {
+                    Async::Error err;
+                    err.kind = Async::ErrorKind::BudgetRefused;
+                    err.code = Async::errorKindCode(err.kind);
+                    err.operation = QStringLiteral("track_flags");
+                    err.resourceKind = QStringLiteral("entries");
+                    err.unit = QStringLiteral("tracks");
+                    err.budget = static_cast<qint64>(limits.trackFlagEntries);
+                    err.observed = static_cast<qint64>(observed);
+                    err.message = QStringLiteral("Track flag lookup exceeded the entry limit");
+                    throw AsyncStoreRejection(std::move(err));
+                }
+            };
             if (!path) {
                 if (!owned.library.beginTransaction())
-                    throw AsyncStoreRejection(owned.library.lastError().toStdString());
+                    throw AsyncStoreRejection(Async::classifyStorageMessage(owned.library.lastError(), QStringLiteral("track_flags")));
                 const auto rollback = qScopeGuard([&] { owned.library.rollbackTransaction(); });
                 SqlUtil::ErrorCapture errors;
                 for (const auto &track : tracks) {
                     if (cancelled()) return;
                     if (track.path.isEmpty() || value->contains(track.path)) continue;
+                    checkFlagBudget(value->size() + 1);
                     value->insert(track.path, {owned.library.trackFlag(track.path, Database::TrackFlag::NeverRadio),
                         owned.library.trackFlag(track.path, Database::TrackFlag::NoLearn)});
                 }
-                if (!errors.error().isEmpty()) throw AsyncStoreRejection(errors.error().toStdString());
+                if (!errors.error().isEmpty())
+                    throw AsyncStoreRejection(Async::classifyStorageMessage(errors.error(), QStringLiteral("track_flags")));
                 return;
             }
 
-            const auto core = requireRead(CoreStore::open(*path));
-            const auto installation = requireRead(core.installation());
+            const auto core = requireRead(CoreStore::open(*path), QStringLiteral("track_flags"));
+            const auto installation = requireRead(core.installation(), QStringLiteral("track_flags"));
             const auto roots = configuredLocalRoots(owned.library, {});
             QSet<QString> resolved;
             for (const auto &track : tracks) {
                 if (cancelled()) return;
                 if (track.path.isEmpty() || resolved.contains(track.path)) continue;
-                const auto subject = requireRead(SelectedRadioLibrary::observedRecording(core, track, roots));
+                checkFlagBudget(value->size() + 1);
+                const auto subject = requireRead(SelectedRadioLibrary::observedRecording(core, track, roots),
+                    QStringLiteral("track_flags"));
                 auto &flags = (*value)[track.path];
                 if (subject.empty()) continue;
-                flags.neverRadio = SelectedRadioLibrary::flag(core, installation, subject, RadioAnnotation::NeverRadio);
-                flags.noLearn = SelectedRadioLibrary::flag(core, installation, subject, RadioAnnotation::NoLearn);
+                flags.neverRadio = requireRead(
+                    SelectedRadioLibrary::readFlag(core, installation, subject, RadioAnnotation::NeverRadio),
+                    QStringLiteral("track_flags"));
+                flags.noLearn = requireRead(
+                    SelectedRadioLibrary::readFlag(core, installation, subject, RadioAnnotation::NoLearn),
+                    QStringLiteral("track_flags"));
                 resolved.insert(track.path);
             }
         }, [value, done = std::move(done)](auto id, auto completedRevision, auto status, auto error) {

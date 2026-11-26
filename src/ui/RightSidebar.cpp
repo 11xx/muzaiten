@@ -71,6 +71,7 @@ RightSidebar::RightSidebar(QWidget *parent)
     connect(m_queueTable, &QueueTable::trackFlagChanged, this, &RightSidebar::trackFlagChanged);
     connect(m_queueTable, &QueueTable::trackLibraryRequested, this, &RightSidebar::trackLibraryRequested);
     connect(m_queueTable, &QueueTable::viewSettingsChanged, this, &RightSidebar::viewSettingsChanged);
+    connect(m_queueTable, &QueueTable::annotationRetryRequested, this, &RightSidebar::annotationRetryRequested);
 
     m_trackInfoPanel = new TrackInfoPanel(m_splitter);
     connect(m_trackInfoPanel, &TrackInfoPanel::artistRequested, this, &RightSidebar::artistRequested);
@@ -118,9 +119,24 @@ void RightSidebar::setPickReasonResolver(std::function<QString(const QString &)>
     m_queueTable->setPickReasonResolver(std::move(resolver));
 }
 
-void RightSidebar::setTrackFlagResolver(std::function<bool(const Track &, const QString &)> resolver)
+void RightSidebar::setTrackFlagResolver(std::function<std::optional<bool>(const Track &, const QString &)> resolver)
 {
     m_queueTable->setTrackFlagResolver(std::move(resolver));
+}
+
+void RightSidebar::setAnnotationLoadError(const Async::Error &error, bool refreshFailed)
+{
+    m_queueTable->setAnnotationLoadError(error, refreshFailed);
+}
+
+void RightSidebar::clearAnnotationLoadError()
+{
+    m_queueTable->clearAnnotationLoadError();
+}
+
+bool RightSidebar::hasAnnotationLoadError() const
+{
+    return m_queueTable->hasAnnotationLoadError();
 }
 
 void RightSidebar::setQueueIsPlaylistSourced(bool sourced)

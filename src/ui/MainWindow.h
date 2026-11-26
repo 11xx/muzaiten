@@ -49,6 +49,7 @@ class QStackedWidget;
 class QSplitter;
 class QueueScreen;
 class QueueStore;
+class ReadFailureBanner;
 class RightSidebar;
 class TrackTable;
 class MusicExplorerView;
@@ -103,11 +104,13 @@ private:
     template <typename Work, typename Done>
     void readLibrary(QObject *context, Work work, Done done)
     {
-        m_libraryReader->read(context, ++m_readRevisions[context], std::move(work),
-            [this, context, done = std::move(done)](auto result) mutable {
+        const auto revision = ++m_readRevisions[context];
+        m_libraryReader->read(context, revision, std::move(work),
+            [this, context, revision, done = std::move(done)](auto result) mutable {
+                if (revision != m_readRevisions.value(context)) return;
                 if (result.ok()) done(std::move(*result.value));
                 else if (result.status == Async::Status::Failed)
-                    showLibraryReadError(context, result.error.message);
+                    showLibraryReadError(context, result.error);
             });
     }
     template <typename Work, typename Done>
@@ -119,7 +122,7 @@ private:
                 context->deleteLater();
                 if (result.ok()) done(std::move(*result.value));
                 else if (result.status == Async::Status::Failed)
-                    showStorageError(result.error.message);
+                    showStorageError(result.error);
             });
     }
     bool browsingLocalCatalogue() const;
@@ -129,11 +132,12 @@ private:
         bool resolveSelectedRecordings = false);
     void writeLibrary(LibraryWriter::StoreMask stores,
                       std::function<bool(LibraryWriter::Stores &, QString &)> work, std::function<void()> done = {});
-    void showLibraryReadError(QObject *request, const QString &message);
+    void showLibraryReadError(QObject *request, const Async::Error &error);
+    void showStorageError(const Async::Error &error);
     void showStorageError(const QString &message);
     void loadTrackAnnotations(const QVector<Track> &tracks, QObject *context);
     void loadTrackAnnotationsForPaths(const QStringList &paths, QObject *context);
-    bool cachedTrackFlag(const QString &path, const QString &flag) const;
+    std::optional<bool> cachedTrackFlag(const QString &path, const QString &flag) const;
     void readArtistTracks(const QString &artist, const QStringList &albums,
                           std::function<void(QVector<Track>)> done);
 
@@ -420,7 +424,9 @@ private:
     QStackedWidget *m_libraryCenterStack = nullptr;
     QSplitter *m_centerSplitter = nullptr;
     PlayerBar *m_playerBar = nullptr;
+    ReadFailureBanner *m_albumFailureBanner = nullptr;
     AlbumGrid *m_albumGrid = nullptr;
+    ReadFailureBanner *m_trackFailureBanner = nullptr;
     TrackTable *m_trackTable = nullptr;
     MusicExplorerView *m_musicExplorerView = nullptr;
     RightSidebar *m_rightSidebar = nullptr;
@@ -477,7 +483,7 @@ private:
         quint64 committed = 0;
     };
     struct PendingFlagEdit {
-        bool confirmed = false;
+        std::optional<bool> confirmed;
         bool desired = false;
         bool inFlight = false;
         bool inFlightValue = false;
@@ -488,6 +494,17 @@ private:
     QHash<QPair<QString, QString>, PendingFlagEdit> m_pendingFlagEdits;
     QSet<QString> m_inFlightFlagKinds;
     QHash<QString, QHash<QString, bool>> m_trackFlags;
+    std::optional<Async::Error> m_queueAnnotationError;
+    bool m_queueAnnotationErrorRefresh = false;
+    bool m_hasConfirmedArtists = false;
+    LibrarySource m_confirmedArtistsSource = LibrarySource::Local;
+    QString m_confirmedAlbumsArtist;
+    LibrarySource m_confirmedAlbumsSource = LibrarySource::Local;
+    QString m_confirmedTracksArtist;
+    QString m_confirmedTracksAlbumFilter;
+    LibrarySource m_confirmedTracksSource = LibrarySource::Local;
+    QString m_confirmedExplorerDirectory;
+    bool m_hasConfirmedExplorerDirectory = false;
     QHash<QString, QString> m_pickReasons;
     QVector<Album> m_visibleAlbums;
     qint64 m_mpdSourceId = 0;

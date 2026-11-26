@@ -11,6 +11,7 @@
 #include "db/Database.h"
 #include "db/SqlUtil.h"
 #include "musicdata/ReaderRules.h"
+#include "runtime/CoreErrorClassify.h"
 #include "scanner/TagReader.h"
 
 #include <QCache>
@@ -29,9 +30,9 @@ using namespace muzaiten::domain;
 
 namespace {
 template<class T>
-T requireRead(CoreResult<T> result)
+T requireRead(CoreResult<T> result, const QString &operation = QStringLiteral("local_catalogue"))
 {
-    if (!result) throw AsyncStoreRejection(result.error().detail);
+    if (!result) throw AsyncStoreRejection(Async::errorFromCore(result.error(), operation));
     if constexpr (!std::is_void_v<T>) return std::move(*result);
 }
 
@@ -118,7 +119,7 @@ std::optional<std::vector<std::string>> configuredLocalRoots(const Database &lib
     SqlUtil::ErrorCapture failures;
     const auto configured = library.localExplorerScope(directory);
     if (!failures.error().isEmpty())
-        throw AsyncStoreRejection(failures.error().toStdString());
+        throw AsyncStoreRejection(Async::classifyStorageMessage(failures.error(), QStringLiteral("local_roots")));
     if (!configured) return std::nullopt;
 
     std::vector<std::string> enabled;
@@ -152,7 +153,15 @@ std::pair<Track, MetadataBlob::FullMetadata> projectLocalFile(const LocalDirecto
         const auto archive = QByteArray::fromRawData(reinterpret_cast<const char *>(file.archive.data()), file.archive.size());
         constexpr qint64 maxCaptureBytes = 256 * 1024;
         auto captured = MetadataBlob::decodeChecked(archive, file.archiveSize, maxCaptureBytes);
-        if (!captured) throw AsyncStoreRejection("Invalid local file capture");
+        if (!captured) {
+            Async::Error err;
+            err.kind = Async::ErrorKind::MalformedData;
+            err.code = Async::errorKindCode(err.kind);
+            err.operation = QStringLiteral("project_local_file");
+            err.resourceKind = QStringLiteral("metadata_capture");
+            err.message = QStringLiteral("Invalid local file capture");
+            throw AsyncStoreRejection(std::move(err));
+        }
         tags = std::move(*captured);
         TagReader::applyCapturedTags(track, tags);
         if (const auto exact = muzaiten::observeFileRating(tags).value) {
@@ -263,11 +272,29 @@ QString browseText(const Value *field)
     return text ? displayText(*text) : QString{};
 }
 
-void spendBrowseBytes(qsizetype &remaining, qsizetype bytes)
-{
-    remaining -= bytes;
-    if (remaining < 0) throw AsyncStoreRejection("The local catalogue exceeds the browse memory limit");
-}
+struct BrowseBudget {
+    qsizetype totalLimit = 128 * 1024 * 1024;
+    qsizetype cacheOverhead = 0;
+    qsizetype indexLimit = 0;
+    qsizetype spent = 0;
+
+    void spend(qsizetype bytes)
+    {
+        spent += bytes;
+        if (spent > indexLimit) {
+            Async::Error err;
+            err.kind = Async::ErrorKind::BudgetRefused;
+            err.code = Async::errorKindCode(err.kind);
+            err.operation = QStringLiteral("browse_catalogue");
+            err.resourceKind = QStringLiteral("memory");
+            err.unit = QStringLiteral("bytes");
+            err.budget = static_cast<qint64>(totalLimit);
+            err.observed = static_cast<qint64>(spent + cacheOverhead);
+            err.message = QStringLiteral("The local catalogue exceeds the browse memory limit");
+            throw AsyncStoreRejection(std::move(err));
+        }
+    }
+};
 
 EditionSummary summarizeEdition(CoreStore &core, std::string_view release, QCache<QString, QString> &aliases,
     const std::function<bool()> &cancelled)
@@ -384,14 +411,24 @@ LocalCatalogueIdentity BrowseAlbum::identity(const BrowseFile &source) const
 }
 
 BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
-    std::optional<std::vector<std::string>> roots, bool showPlaceholders, const std::function<bool()> &cancelled)
+    std::optional<std::vector<std::string>> roots, bool showPlaceholders, const std::function<bool()> &cancelled,
+    qsizetype browseBudgetBytes)
 {
     BrowseIndex result{std::move(revision), std::move(roots), showPlaceholders, {}};
-    constexpr qsizetype creditCacheBytes = 2 * 1024 * 1024;
-    constexpr qsizetype editionCacheBytes = 8 * 1024 * 1024;
-    QCache<QString, QString> aliases(creditCacheBytes);
-    QCache<QString, EditionSummary> editions(editionCacheBytes);
-    qsizetype budget = 128 * 1024 * 1024 - creditCacheBytes - editionCacheBytes;
+    constexpr qsizetype defaultCreditCacheBytes = 2 * 1024 * 1024;
+    constexpr qsizetype defaultEditionCacheBytes = 8 * 1024 * 1024;
+    const qsizetype totalBudget = std::max<qsizetype>(0, browseBudgetBytes);
+    qsizetype creditCacheBytes = defaultCreditCacheBytes;
+    qsizetype editionCacheBytes = defaultEditionCacheBytes;
+    qsizetype indexLimit = totalBudget - creditCacheBytes - editionCacheBytes;
+    if (indexLimit < 0) {
+        creditCacheBytes = std::min<qsizetype>(defaultCreditCacheBytes, totalBudget / 8);
+        editionCacheBytes = std::min<qsizetype>(defaultEditionCacheBytes, totalBudget / 4);
+        indexLimit = std::max<qsizetype>(0, totalBudget - creditCacheBytes - editionCacheBytes);
+    }
+    QCache<QString, QString> aliases(std::max<qsizetype>(1, creditCacheBytes));
+    QCache<QString, EditionSummary> editions(std::max<qsizetype>(1, editionCacheBytes));
+    BrowseBudget budget{totalBudget, creditCacheBytes + editionCacheBytes, indexLimit, 0};
     requireRead(core.visitLocalCatalogue(result.roots, [&](LocalCatalogueFile file) {
         if (!showPlaceholders && file.observedRecording.empty()) return;
         const auto path = representablePath(file.path);
@@ -400,7 +437,7 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
         const auto observedRecording = displayText(file.observedRecording);
         const auto observedRelease = displayText(file.observedRelease);
         const auto dir = QFileInfo(path).absolutePath();
-        spendBrowseBytes(budget, textBytes(path) + textBytes(fileId));
+        budget.spend(textBytes(path) + textBytes(fileId));
         bool hasEdition = false;
         const auto add = [&](const LocalCatalogueFile::Membership *membership) {
             LocalCatalogueIdentity identity;
@@ -484,7 +521,7 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
                 artist.display.name = credits.label.isEmpty() ? QStringLiteral("Unknown artist") : credits.label;
                 artist.display.browseDetail = dir;
                 if (!credits.ids.isEmpty()) artist.display.browseDetail += u'\n' + credits.ids.join(QStringLiteral(", "));
-                spendBrowseBytes(budget, mapNodeOverhead + sizeof(BrowseArtist)
+                budget.spend(mapNodeOverhead + sizeof(BrowseArtist)
                     + textBytes(artist.display.browseId) + textBytes(artist.display.name) + textBytes(artist.display.browseDetail));
             }
             auto &album = artist.albums[identity.albumKey];
@@ -501,19 +538,19 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
                 album.display.browseDetail = edition ? dir + u'\n' + identity.release
                                                      : QStringLiteral("File observation: %1").arg(path);
                 album.commonAlbumArtists = identity.albumArtists;
-                spendBrowseBytes(budget, mapNodeOverhead + sizeof(BrowseAlbum) + textBytes(album.display.browseId)
+                budget.spend(mapNodeOverhead + sizeof(BrowseAlbum) + textBytes(album.display.browseId)
                     + textBytes(album.display.title) + textBytes(album.display.date) + textBytes(album.display.originalDate)
                     + textBytes(album.display.representativeDir) + textBytes(album.display.browseDetail)
                     + textBytes(album.commonAlbumArtists));
             }
             auto slotId = identity.slot.toUtf8();
             auto evidence = packBrowseEvidence(identity, album, membership ? &membership->source : nullptr);
-            spendBrowseBytes(budget, textBytes(slotId) + textBytes(slot.title) + textBytes(evidence));
+            budget.spend(textBytes(slotId) + textBytes(slot.title) + textBytes(evidence));
             album.display.addedMtime = std::max(album.display.addedMtime, static_cast<qint64>(file.modified));
             const auto capacity = album.sources.capacity();
             album.sources.push_back({path, fileId, std::move(slotId), file.placementVersion, slot.medium, slot.position,
                 std::move(slot.title), std::move(evidence)});
-            spendBrowseBytes(budget, (album.sources.capacity() - capacity) * sizeof(BrowseFile)
+            budget.spend((album.sources.capacity() - capacity) * sizeof(BrowseFile)
                 + (capacity == 0 ? allocationOverhead : 0));
         };
         QVarLengthArray<const LocalCatalogueFile::Membership *, 4> slotsById;

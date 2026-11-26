@@ -33,17 +33,27 @@ void addAction(QMenu &menu, const QString &label, const std::function<void()> &c
     });
 }
 
-void addCheckableAction(QMenu &menu,
-                        const QString &label,
-                        bool checked,
-                        const std::function<void(bool)> &callback)
+void addFlagAction(QMenu &menu,
+                   const QString &label,
+                   std::optional<bool> checked,
+                   const std::function<void(bool)> &callback)
 {
     if (!callback) {
         return;
     }
+    if (!checked.has_value()) {
+        QAction *action = menu.addAction(QStringLiteral("%1 (unknown)").arg(label));
+        action->setCheckable(false);
+        action->setProperty("flagState", QStringLiteral("unknown"));
+        QObject::connect(action, &QAction::triggered, &menu, [callback]() {
+            callback(true);
+        });
+        return;
+    }
     QAction *action = menu.addAction(label);
     action->setCheckable(true);
-    action->setChecked(checked);
+    action->setChecked(*checked);
+    action->setProperty("flagState", *checked ? QStringLiteral("true") : QStringLiteral("false"));
     QObject::connect(action, &QAction::toggled, &menu, [callback](bool on) {
         callback(on);
     });
@@ -84,10 +94,10 @@ void appendTrackSections(QMenu &menu, const Callbacks &callbacks, const State &s
         addAction(menu, QStringLiteral("Start Radio%1").arg(suffix), callbacks.startRadio);
         addAction(menu, QStringLiteral("Refresh picks below"), callbacks.refreshRadioPicksBelow,
                   state.refreshRadioPicksBelowEnabled);
-        addCheckableAction(menu, QStringLiteral("Never play on radio"), state.neverRadioChecked,
-                           callbacks.setNeverRadio);
-        addCheckableAction(menu, QStringLiteral("Don't learn from this"), state.noLearnChecked,
-                           callbacks.setNoLearn);
+        addFlagAction(menu, QStringLiteral("Never play on radio"), state.neverRadioChecked,
+                      callbacks.setNeverRadio);
+        addFlagAction(menu, QStringLiteral("Don't learn from this"), state.noLearnChecked,
+                      callbacks.setNoLearn);
     }
 
     const bool hasInspectGroup = callbacks.findInLibrary || callbacks.openContainingDirectory

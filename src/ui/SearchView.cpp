@@ -9,6 +9,7 @@
 #include "search/SearchWorker.h"
 #include "ui/IdleReleaseController.h"
 #include "ui/OverlayScrollBar.h"
+#include "ui/ReadFailureBanner.h"
 #include "ui/SearchResultDelegate.h"
 #include "ui/SearchResultsModel.h"
 #include "ui/AsyncUiWork.h"
@@ -121,6 +122,15 @@ void SearchView::setupUi(int idleReleaseMs)
     sep->setFrameShape(QFrame::HLine);
     sep->setFrameShadow(QFrame::Sunken);
     layout->addWidget(sep);
+
+    m_failureBanner = new ReadFailureBanner(this);
+    m_failureBanner->setObjectName(QStringLiteral("SearchReadFailureBanner"));
+    connect(m_failureBanner, &ReadFailureBanner::retryRequested, this, [this]() {
+        if (m_dbPath.isEmpty()) return;
+        if (m_indexLoaded) forceRefresh();
+        else ensureIndexLoaded(m_dbPath);
+    });
+    layout->addWidget(m_failureBanner);
 
     // Results list
     m_resultList = new QListView(this);
@@ -378,16 +388,22 @@ void SearchView::invalidateIndex(const StoreFile &dbPath, bool forceRefresh)
 {
     m_dbPath = dbPath;
     if (!m_worker) return;
-    if (m_core) {
-        ++m_queryId;
-        m_model->clear();
-        if (forceRefresh) m_worker->supersedeBuild();
+    if (m_core && forceRefresh) {
+        m_worker->supersedeBuild();
     }
-    // A fresh stream replaces the index; gate queries until its first batch.
-    m_indexLoaded = false;
-    m_indexStreaming = true;
-    m_totalIndexed = 0;
-    m_hiddenMatchCount = 0;
+    if (m_indexLoaded) {
+        // Preserve confirmed results while refreshing so a failed refresh
+        // keeps the last confirmed view intact.
+        m_indexRefreshing = true;
+    } else {
+        if (m_core) {
+            ++m_queryId;
+            m_model->clear();
+        }
+        m_indexStreaming = true;
+        m_totalIndexed = 0;
+        m_hiddenMatchCount = 0;
+    }
     m_spinnerTimer->start();
     updateStatusLabel();
     QMetaObject::invokeMethod(m_worker, forceRefresh ? "rebuildIndex" : "buildIndex", Qt::QueuedConnection);
@@ -426,9 +442,22 @@ void SearchView::setRankConfig(const Search::RankConfig &config)
     submitQuery(); // re-run with the new ranking + exclusions
 }
 
-void SearchView::setTrackFlagResolver(std::function<bool(const Track &, const QString &)> resolver)
+void SearchView::setTrackFlagResolver(std::function<std::optional<bool>(const Track &, const QString &)> resolver)
 {
     m_trackFlagResolver = std::move(resolver);
+}
+
+void SearchView::setSearchReadBudgets(qsizetype browseMemoryBytes, qsizetype maxRecords)
+{
+    m_readBudgets = std::make_pair(browseMemoryBytes, maxRecords);
+    if (m_worker) {
+        m_worker->setReadBudgets({browseMemoryBytes, maxRecords});
+    }
+}
+
+bool SearchView::hasLoadError() const
+{
+    return m_failureBanner != nullptr && m_failureBanner->hasError();
 }
 
 void SearchView::setupWorker(const StoreFile &dbPath)
@@ -436,8 +465,12 @@ void SearchView::setupWorker(const StoreFile &dbPath)
     if (m_worker) return;
     m_dbPath = dbPath;
     qRegisterMetaType<QVector<Search::ExcludeRule>>();
+    qRegisterMetaType<Async::Error>();
     m_workerThread = new QThread;
     m_worker = new Search::SearchWorker(dbPath, nullptr, {}, m_core);
+    if (m_readBudgets.has_value()) {
+        m_worker->setReadBudgets({m_readBudgets->first, m_readBudgets->second});
+    }
     m_worker->moveToThread(m_workerThread);
     // Push any exclusions already configured before the worker existed.
     if (!m_rankConfig.excludes.isEmpty()) {
@@ -453,8 +486,8 @@ void SearchView::setupWorker(const StoreFile &dbPath)
             this, &SearchView::onIndexRefreshing, Qt::QueuedConnection);
     connect(m_worker, &Search::SearchWorker::indexRefreshed,
             this, &SearchView::onIndexRefreshed, Qt::QueuedConnection);
-    connect(m_worker, &Search::SearchWorker::indexError,
-            this, &SearchView::onIndexError, Qt::QueuedConnection);
+    connect(m_worker, &Search::SearchWorker::indexFailed,
+            this, &SearchView::onIndexFailed, Qt::QueuedConnection);
     connect(m_worker, &Search::SearchWorker::cacheDecision, this, [this](const QString &reason, qint64 revision) {
         m_statusLabel->setToolTip(QStringLiteral("Search cache: %1. Source revision: %2").arg(reason).arg(revision));
     });
@@ -499,6 +532,9 @@ void SearchView::releaseIdleResources()
     m_totalIndexed = 0;
     m_hiddenMatchCount = 0;
     m_model->clear();
+    if (m_failureBanner != nullptr) {
+        m_failureBanner->clearError();
+    }
 }
 
 void SearchView::onTextChanged()
@@ -543,6 +579,9 @@ void SearchView::onIndexGrew(int count)
     m_indexLoaded = true;
     m_totalIndexed = count;
     m_hiddenMatchCount = 0;
+    if (m_failureBanner != nullptr) {
+        m_failureBanner->clearError();
+    }
     updateStatusLabel();
     if (firstBatch) {
         submitQuery(); // first results immediately; later batches are coalesced
@@ -557,11 +596,13 @@ void SearchView::onIndexLoaded(int count)
     // instantly. If a background refresh is still running, leave its spinner up.
     m_indexLoaded = true;
     m_indexStreaming = false;
+    m_indexRefreshing = false;
     m_totalIndexed = count;
     m_hiddenMatchCount = 0;
     m_streamRerunTimer->stop();
-    if (!m_indexRefreshing) {
-        m_spinnerTimer->stop();
+    m_spinnerTimer->stop();
+    if (m_failureBanner != nullptr) {
+        m_failureBanner->clearError();
     }
     updateStatusLabel();
     submitQuery();
@@ -584,11 +625,14 @@ void SearchView::onIndexRefreshed(int count)
 {
     // Fresh index swapped in. Stop the secondary spinner, flash "cache updated"
     // for a few seconds, and re-run the query so just-added tracks show up.
+    m_indexLoaded = true;
+    m_indexStreaming = false;
     m_indexRefreshing = false;
     m_totalIndexed = count;
     m_hiddenMatchCount = 0;
-    if (!m_indexStreaming) {
-        m_spinnerTimer->stop();
+    m_spinnerTimer->stop();
+    if (m_failureBanner != nullptr) {
+        m_failureBanner->clearError();
     }
     m_cacheUpdatedRecently = true;
     m_cacheMsgTimer->start();
@@ -604,13 +648,29 @@ void SearchView::onSpinnerTick()
 
 void SearchView::onIndexError(const QString &error)
 {
+    onIndexFailed(Async::classifyStorageMessage(error, QStringLiteral("search_index")));
+}
+
+void SearchView::onIndexFailed(const Async::Error &error)
+{
+    if (error.kind == Async::ErrorKind::Cancelled) {
+        return;
+    }
+    Async::recordDiagnostic(QStringLiteral("search"), error);
     m_indexStreaming = false;
     m_indexRefreshing = false;
     m_spinnerTimer->stop();
     m_streamRerunTimer->stop();
-    m_hiddenMatchCount = 0;
-    m_hiddenLabel->hide();
-    m_statusLabel->setText(QStringLiteral("Index error: %1").arg(error));
+    if (m_failureBanner != nullptr) {
+        m_failureBanner->showError(error, m_indexLoaded);
+    }
+    if (!m_indexLoaded) {
+        m_hiddenMatchCount = 0;
+        m_hiddenLabel->hide();
+        m_statusLabel->setText(QStringLiteral("Index error: %1").arg(Async::formatErrorSummary(error)));
+    } else {
+        updateStatusLabel();
+    }
 }
 
 void SearchView::onResultsReady(quint64 queryId, QVector<Search::ScoredResult> results,
@@ -803,12 +863,22 @@ void SearchView::showContextMenu(const QPoint &pos)
     if (targets.isEmpty()) return;
 
     QMenu menu(this);
-    const auto allFlagged = [this, &targets](const QString &flag) {
-        return !targets.isEmpty()
-            && static_cast<bool>(m_trackFlagResolver)
-            && std::all_of(targets.cbegin(), targets.cend(), [this, &flag](const Track &candidate) {
-                   return !candidate.path.isEmpty() && m_trackFlagResolver(candidate, flag);
-               });
+    const auto allFlagged = [this, &targets](const QString &flag) -> std::optional<bool> {
+        if (targets.isEmpty() || !m_trackFlagResolver) {
+            return std::nullopt;
+        }
+        bool allTrue = true;
+        for (const Track &candidate : targets) {
+            if (candidate.path.isEmpty()) {
+                return std::nullopt;
+            }
+            const std::optional<bool> value = m_trackFlagResolver(candidate, flag);
+            if (!value.has_value()) {
+                return std::nullopt;
+            }
+            allTrue = allTrue && *value;
+        }
+        return allTrue;
     };
     const auto setFlagForTargets = [this, targets](const QString &flag, bool on) {
         for (const Track &track : targets) {

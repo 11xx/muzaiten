@@ -9,6 +9,7 @@
 #include "ui/IdleReleaseController.h"
 #include "ui/OverlayScrollBar.h"
 #include "ui/PanelSearchBar.h"
+#include "ui/ReadFailureBanner.h"
 #include "ui/TrackMenuSections.h"
 
 #include <QAction>
@@ -196,6 +197,16 @@ FileExplorerView::FileExplorerView(QWidget *parent, int idleReleaseMs)
     barLayout->addWidget(m_pathLabel, 1);
     layout->addWidget(bar);
 
+    m_failureBanner = new ReadFailureBanner(this);
+    m_failureBanner->setObjectName(QStringLiteral("FileExplorerReadFailureBanner"));
+    connect(m_failureBanner, &ReadFailureBanner::retryRequested, this, [this]() {
+        if (m_mode == FileExplorerMode::FreeRoam) {
+            refreshFreeRoam();
+        }
+        emit retryRequested();
+    });
+    layout->addWidget(m_failureBanner);
+
     m_tree = new QTreeWidget(this);
     m_tree->setColumnCount(6);
     m_tree->setHeaderLabels({
@@ -354,6 +365,7 @@ void FileExplorerView::setMode(FileExplorerMode mode)
         return;
     }
     m_mode = mode;
+    clearLoadError();
     m_metadataTimer->stop();
     m_pendingMetadata.clear();
     ++m_modelRevision;
@@ -458,8 +470,33 @@ void FileExplorerView::restoreSelectionForCurrentDirectory()
     m_restoringSelection = false;
 }
 
+void FileExplorerView::setLoadError(const Async::Error &error, bool refreshFailed)
+{
+    if (m_failureBanner != nullptr) {
+        m_failureBanner->showError(error, refreshFailed);
+    }
+}
+
+void FileExplorerView::clearLoadError()
+{
+    if (m_failureBanner != nullptr) {
+        m_failureBanner->clearError();
+    }
+}
+
+bool FileExplorerView::hasLoadError() const
+{
+    return m_failureBanner != nullptr && m_failureBanner->hasError();
+}
+
+int FileExplorerView::entryCount() const
+{
+    return m_tree != nullptr ? m_tree->topLevelItemCount() : 0;
+}
+
 void FileExplorerView::setLibraryEntries(const QStringList &directories, const QVector<Track> &tracks)
 {
+    clearLoadError();
     m_metadataTimer->stop();
     m_pendingMetadata.clear();
     ++m_modelRevision;
@@ -513,13 +550,21 @@ void FileExplorerView::refreshFreeRoam()
         QStringList paths;
         for (const QFileInfo &entry : entries) if (entry.isFile()) paths.push_back(cleanPath(entry.absoluteFilePath()));
         m_reader->tracksForPaths(this, revision, paths,
-            [apply = std::move(apply)](Async::Result<QVector<Track>> result) mutable {
+            [this, revision, apply = std::move(apply)](Async::Result<QVector<Track>> result) mutable {
+                if (revision != m_listingRevision || m_mode != FileExplorerMode::FreeRoam) return;
+                if (result.status == Async::Status::Canceled || result.status == Async::Status::Superseded) return;
                 // A failed library read must still install the listing the disk
                 // gave; otherwise the tree keeps the previous directory's rows
                 // under the new path label. Superseded and cancelled reads keep
                 // their result unanswered.
-                if (result.status == Async::Status::Failed) apply({});
-                else if (result.ok()) apply(std::move(*result.value));
+                if (result.status == Async::Status::Failed) {
+                    Async::recordDiagnostic(QStringLiteral("file_explorer"), result.error);
+                    setLoadError(result.error, m_tree->topLevelItemCount() > 0);
+                    apply({});
+                } else if (result.ok()) {
+                    clearLoadError();
+                    apply(std::move(*result.value));
+                }
             });
     };
     AsyncUiWork::run(this, [directory] {

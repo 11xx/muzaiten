@@ -223,6 +223,8 @@ public:
     bool trackFlag(const QString &trackPath, const QString &flag) const;
     void editGenreSettings(muzaiten::domain::GenreSettingsEdit edit, QObject *requester,
         std::function<void(muzaiten::domain::CoreResult<QString>)> reply);
+    void editContentGroupPin(qint64 groupId, const QString &path, QObject *requester,
+        std::function<void(muzaiten::domain::CoreResult<void>)> reply);
     struct TrackFlagEdit {
         QString path;
         bool on = false;

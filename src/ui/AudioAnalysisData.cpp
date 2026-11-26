@@ -4,6 +4,7 @@
 #include "core/Track.h"
 #include "db/Database.h"
 #include "features/QualityRank.h"
+#include "reco/SelectedRadioLibrary.h"
 
 #include <QDateTime>
 #include <QFileInfo>
@@ -313,6 +314,102 @@ QVector<DuplicateGroup> loadDuplicateGroups(Database &db, const FeatureStore &fe
                 path == group.pinnedPath,
                 false,
                 qualitySummary(track, mediaTags, score),
+                {},
+            });
+        }
+        if (group.copies.size() < static_cast<qsizetype>(minSize)) {
+            continue;
+        }
+
+        group.bestPath = QualityRank::bestPath(qualityCopies, group.pinnedPath);
+        for (DuplicateCopy &copy : group.copies) {
+            copy.best = copy.path == group.bestPath;
+        }
+        std::sort(group.copies.begin(), group.copies.end(), [](const DuplicateCopy &left, const DuplicateCopy &right) {
+            if (left.best != right.best) {
+                return left.best;
+            }
+            if (left.qualityScore != right.qualityScore) {
+                return left.qualityScore > right.qualityScore;
+            }
+            return left.path < right.path;
+        });
+
+        groups.push_back(std::move(group));
+        if (groups.size() >= static_cast<qsizetype>(limit)) {
+            break;
+        }
+    }
+    return groups;
+}
+
+muzaiten::domain::CoreResult<QVector<DuplicateGroup>> loadDuplicateGroups(
+    const muzaiten::domain::CoreStore &core, const Database &config, const FeatureStore &features,
+    int minSize, int limit)
+{
+    using namespace muzaiten::domain;
+    QVector<DuplicateGroup> groups;
+    if (!features.isOpen() || minSize < 1 || limit <= 0) {
+        return groups;
+    }
+
+    const auto files = SelectedRadioLibrary::read(core, config);
+    if (!files) {
+        return std::unexpected(files.error());
+    }
+    const auto installation = core.installation();
+    if (!installation) {
+        return std::unexpected(installation.error());
+    }
+    const auto analysis = SelectedRadioLibrary::analysis(features, *files);
+    if (!analysis || !analysis->isOpen()) {
+        return std::unexpected(CoreError{CoreErrorCode::Storage, "Selected analysis view is unavailable"});
+    }
+
+    const QVector<qint64> groupIds = analysis->contentGroupIds(minSize);
+    groups.reserve(std::min(groupIds.size(), static_cast<qsizetype>(limit)));
+    for (qint64 groupId : groupIds) {
+        DuplicateGroup group;
+        group.groupId = groupId;
+
+        QVector<QualityRank::Copy> qualityCopies;
+        const QStringList paths = analysis->pathsInGroup(groupId);
+        group.copies.reserve(paths.size());
+        qualityCopies.reserve(paths.size());
+        for (const QString &path : paths) {
+            const auto it = files->constFind(path);
+            if (it == files->cend() || !it->track.localFile) {
+                continue;
+            }
+            const Track &track = it->track;
+            const QStringList &mediaTags = it->media;
+            const auto pinned = SelectedRadioLibrary::readFlag(
+                core, *installation, track.localFile->id.toStdString(), RadioAnnotation::ContentPin);
+            if (!pinned) {
+                return std::unexpected(pinned.error());
+            }
+            const QualityRank::Copy copy = qualityCopyForTrack(track, mediaTags);
+            const int score = QualityRank::score(copy);
+            qualityCopies.push_back(copy);
+            if (*pinned && group.pinnedPath.isEmpty()) {
+                group.pinnedPath = track.path;
+            }
+            group.copies.push_back({
+                groupId,
+                track.path,
+                track.title,
+                track.artistName,
+                track.albumTitle,
+                track.codec,
+                track.bitDepth,
+                track.sampleRateHz,
+                track.bitrateKbps,
+                mediaTags,
+                score,
+                *pinned,
+                false,
+                qualitySummary(track, mediaTags, score),
+                track.localFile->id,
             });
         }
         if (group.copies.size() < static_cast<qsizetype>(minSize)) {

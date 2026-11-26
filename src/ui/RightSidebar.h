@@ -7,6 +7,7 @@
 #include <QString>
 
 #include <functional>
+#include <optional>
 
 #include "core/Track.h"
 #include "runtime/CoreCommands.h"
@@ -30,7 +31,10 @@ public:
     void setLibraryReader(LibraryReader *reader) { m_reader = reader; }
     void setQueueStore(QueueStore *store);
     void setPickReasonResolver(std::function<QString(const QString &)> resolver);
-    void setTrackFlagResolver(std::function<bool(const Track &, const QString &)> resolver);
+    void setTrackFlagResolver(std::function<std::optional<bool>(const Track &, const QString &)> resolver);
+    void setAnnotationLoadError(const Async::Error &error, bool refreshFailed);
+    void clearAnnotationLoadError();
+    bool hasAnnotationLoadError() const;
     void setQueue(const QVector<Track> &tracks);
     void setPlayNextRange(int begin, int end);
     void setCurrentIndex(int index, bool reveal = false);
@@ -78,6 +82,7 @@ signals:
     void trackFlagChanged(const Track &track, const QString &flag, bool on);
     void trackLibraryRequested(const Track &track);
     void viewSettingsChanged();
+    void annotationRetryRequested();
 
 protected:
     void changeEvent(QEvent *event) override;

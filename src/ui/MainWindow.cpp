@@ -58,6 +58,7 @@
 #include "ui/PlayerBar.h"
 #include "ui/PanelBorderStyle.h"
 #include "ui/PanelOrderDialog.h"
+#include "ui/ReadFailureBanner.h"
 #include "ui/PanelSearchController.h"
 #include "ui/PlaybackProfileDialog.h"
 #include "ui/PlaybackResumeDialog.h"
@@ -513,13 +514,38 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
     m_centerSplitter->setObjectName(QStringLiteral("MainCenterFrame"));
     m_centerSplitter->setChildrenCollapsible(false);
     m_centerSplitter->setMinimumWidth(kCenterPaneMinimumWidth);
-    m_albumGrid = new AlbumGrid(m_centerSplitter);
+
+    auto *albumPane = new QWidget(m_centerSplitter);
+    albumPane->setMinimumHeight(kPanelMinimumHeight);
+    auto *albumPaneLayout = new QVBoxLayout(albumPane);
+    albumPaneLayout->setContentsMargins(0, 0, 0, 0);
+    albumPaneLayout->setSpacing(0);
+    m_albumFailureBanner = new ReadFailureBanner(albumPane);
+    m_albumFailureBanner->setObjectName(QStringLiteral("AlbumReadFailureBanner"));
+    connect(m_albumFailureBanner, &ReadFailureBanner::retryRequested, this, [this]() {
+        refreshAlbumGrid(false);
+    });
+    albumPaneLayout->addWidget(m_albumFailureBanner);
+    m_albumGrid = new AlbumGrid(albumPane);
     m_albumGrid->setObjectName(QStringLiteral("MainAlbumGrid"));
-    m_albumGrid->setMinimumHeight(kPanelMinimumHeight);
-    m_trackTable = new TrackTable(m_centerSplitter);
-    m_trackTable->setMinimumHeight(kPanelMinimumHeight);
-    m_trackTable->setTrackFlagResolver([this](const Track &track, const QString &flag) {
-        return !track.localFile && !track.localCatalogue && cachedTrackFlag(track.path, flag);
+    albumPaneLayout->addWidget(m_albumGrid, 1);
+
+    auto *trackPane = new QWidget(m_centerSplitter);
+    trackPane->setMinimumHeight(kPanelMinimumHeight);
+    auto *trackPaneLayout = new QVBoxLayout(trackPane);
+    trackPaneLayout->setContentsMargins(0, 0, 0, 0);
+    trackPaneLayout->setSpacing(0);
+    m_trackFailureBanner = new ReadFailureBanner(trackPane);
+    m_trackFailureBanner->setObjectName(QStringLiteral("TrackReadFailureBanner"));
+    connect(m_trackFailureBanner, &ReadFailureBanner::retryRequested, this, &MainWindow::refreshTrackTable);
+    trackPaneLayout->addWidget(m_trackFailureBanner);
+    m_trackTable = new TrackTable(trackPane);
+    trackPaneLayout->addWidget(m_trackTable, 1);
+    m_trackTable->setTrackFlagResolver([this](const Track &track, const QString &flag) -> std::optional<bool> {
+        if (track.localFile || track.localCatalogue) {
+            return std::nullopt;
+        }
+        return cachedTrackFlag(track.path, flag);
     });
     m_centerSplitter->setStretchFactor(0, 55);
     m_centerSplitter->setStretchFactor(1, 45);
@@ -893,6 +919,7 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
     connect(m_artistSidebar, &ArtistSidebar::artistAddToQueueRequested, this, &MainWindow::addArtistToQueue);
     connect(m_artistSidebar, &ArtistSidebar::startArtistRadioRequested,
             this, &MainWindow::startArtistRadio);
+    connect(m_artistSidebar, &ArtistSidebar::retryRequested, this, &MainWindow::refreshArtists);
     connect(m_stopScanButton, &QPushButton::clicked, this, &MainWindow::cancelScan);
     connect(m_artistSidebar, &ArtistSidebar::librarySourceChanged, this, &MainWindow::onLibrarySourceChanged);
     connect(m_trackTable, &TrackTable::trackActivated, this, &MainWindow::appendAndPlayTrack);
@@ -930,6 +957,9 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
     connect(m_albumGrid, &AlbumGrid::viewSettingsChanged, this, &MainWindow::saveAlbumGridViewSettings);
     connect(m_artistSidebar, &ArtistSidebar::viewSettingsChanged, this, &MainWindow::saveArtistSidebarViewSettings);
     connect(m_rightSidebar, &RightSidebar::viewSettingsChanged, this, &MainWindow::saveRightSidebarViewSettings);
+    connect(m_rightSidebar, &RightSidebar::annotationRetryRequested, this, [this]() {
+        loadTrackAnnotations(m_core->snapshot().queue.tracks, m_queueAnnotationRequests);
+    });
     m_panelSearch->registerTarget({
         MainPanelId::Queue,
         QStringLiteral("Queue"),
@@ -1650,11 +1680,13 @@ void MainWindow::readLocalCatalogue(QObject *context, LibraryReader::CatalogueQu
     const auto epoch = m_catalogueEpoch;
     auto *request = context ? context : new QObject(this);
     m_libraryReader->localCatalogue(request, revision, std::move(query),
-        [this, request, ephemeral = !context, epoch, done = std::move(done)](auto result) mutable {
+        [this, request, ephemeral = !context, revision, epoch, done = std::move(done)](auto result) mutable {
             if (ephemeral) request->deleteLater();
             if (epoch != m_catalogueEpoch || !browsingLocalCatalogue()) return;
+            if (!ephemeral && revision != m_readRevisions.value(request)) return;
             if (result.ok()) done(std::move(*result.value));
-            else if (result.status == Async::Status::Failed) showLibraryReadError(request, result.error.message);
+            else if (result.status == Async::Status::Failed)
+                showLibraryReadError(ephemeral ? nullptr : request, result.error);
         });
 }
 
@@ -1669,6 +1701,8 @@ void MainWindow::refreshArtists()
     const bool guessed = guessedPlaceholdersEnabled();
     const auto loaded = [this, source](QVector<Artist> artists) {
         if (source != m_librarySource) return;
+        m_hasConfirmedArtists = true;
+        m_confirmedArtistsSource = source;
         const QString sidebarArtistBefore = m_artistSidebar->currentArtistKey();
         m_artistSidebar->setArtists(artists);
         if (browsingLocalCatalogue() && m_currentArtist.isEmpty() && !m_coreArtist.isEmpty()
@@ -1698,6 +1732,11 @@ void MainWindow::refreshArtists()
             m_artistSidebar->selectArtist(key);
             showArtist(key, true, true);
         } else {
+            m_confirmedAlbumsArtist.clear();
+            m_confirmedTracksArtist.clear();
+            m_confirmedTracksAlbumFilter.clear();
+            m_albumFailureBanner->clearError();
+            m_trackFailureBanner->clearError();
             m_visibleAlbums.clear();
             m_albumGrid->setAlbums({});
             m_trackTable->setTracks({});
@@ -1751,6 +1790,11 @@ void MainWindow::showArtist(const QString &artistName, bool forceReload, bool cl
         return;
     }
 
+    if (artistChanged) {
+        m_albumFailureBanner->clearError();
+        m_trackFailureBanner->clearError();
+        if (m_musicExplorerView) m_musicExplorerView->clearAlbumLoadError();
+    }
     if (artistChanged && browsingLocalCatalogue()) {
         m_visibleAlbums.clear();
         m_albumGrid->setAlbums({});
@@ -1852,6 +1896,9 @@ void MainWindow::refreshAlbumGrid(bool freshLoad)
     const bool guessed = guessedPlaceholdersEnabled();
     const auto loaded = [this, source, artist, freshLoad](QVector<Album> albums) {
         if (source != m_librarySource || artist != m_currentArtist) return;
+        m_albumFailureBanner->clearError();
+        m_confirmedAlbumsArtist = artist;
+        m_confirmedAlbumsSource = source;
         m_ratingSyncController->applyOptimisticReleaseRatings(albums);
         const bool sameSummaries = browsingLocalCatalogue() && m_visibleAlbums == albums;
         m_visibleAlbums = albums;
@@ -1903,6 +1950,10 @@ void MainWindow::refreshTrackTable()
     }
     const auto loaded = [this, source, artist, albums](QVector<Track> tracks) {
         if (source != m_librarySource || artist != m_currentArtist || albums != m_selectedAlbumTitles) return;
+        m_trackFailureBanner->clearError();
+        m_confirmedTracksArtist = artist;
+        m_confirmedTracksAlbumFilter = albumFilterKey(albums);
+        m_confirmedTracksSource = source;
         m_ratingSyncController->applyOptimisticRatings(tracks);
         if (!browsingLocalCatalogue()) loadTrackAnnotations(tracks, m_trackRequests);
         m_trackTable->setTracks(tracks);
@@ -2130,6 +2181,12 @@ QueueScreen *MainWindow::ensureQueueScreen()
     connect(m_queueScreen, &QueueScreen::unlinkQueueFromPlaylistRequested, this, &MainWindow::unlinkQueueFromPlaylist);
     connect(m_queueScreen, &QueueScreen::trackLibraryRequested, this, &MainWindow::revealTrackInLibrary);
     connect(m_queueScreen, &QueueScreen::viewSettingsChanged, this, &MainWindow::saveQueueScreenViewSettings);
+    connect(m_queueScreen, &QueueScreen::annotationRetryRequested, this, [this]() {
+        loadTrackAnnotations(m_core->snapshot().queue.tracks, m_queueAnnotationRequests);
+    });
+    if (m_queueAnnotationError.has_value()) {
+        m_queueScreen->setAnnotationLoadError(*m_queueAnnotationError, m_queueAnnotationErrorRefresh);
+    }
 
     m_mainStack->addWidget(m_queueScreen);
     return m_queueScreen;
@@ -2260,6 +2317,9 @@ void MainWindow::ensureFileExplorers()
     m_freeRoamFileExplorer->setSort(explorerSortField, explorerSortDesc, explorerSortReverseGroups);
 
     connect(m_libraryFileExplorer, &FileExplorerView::directoryRequested, this, &MainWindow::setLibraryExplorerDirectory);
+    connect(m_libraryFileExplorer, &FileExplorerView::retryRequested, this, [this]() {
+        refreshLibraryFileExplorer();
+    });
     connect(m_libraryFileExplorer, &FileExplorerView::trackActivated, this, &MainWindow::appendAndPlayTrack);
     connect(m_libraryFileExplorer, &FileExplorerView::playNextRequested, this, [this](const QVector<Track> &tracks) {
         enqueueTracksFromMenu(tracks, QueueAddMode::PlayNext, false);
@@ -2374,40 +2434,81 @@ MusicExplorerView *MainWindow::ensureMusicExplorerView()
     m_musicExplorerView = new MusicExplorerView(m_libraryCenterStack);
     m_musicExplorerView->setArtworkCache(m_artworkCache);
     m_musicExplorerView->setQueueIsPlaylistSourced(queueIsPlaylistSourced());
-    m_musicExplorerView->setTrackFlagResolver([this](const Track &track, const QString &flag) {
-        return !track.localCatalogue && cachedTrackFlag(track.path, flag);
+    m_musicExplorerView->setTrackFlagResolver([this](const Track &track, const QString &flag) -> std::optional<bool> {
+        if (track.localCatalogue) {
+            return std::nullopt;
+        }
+        return cachedTrackFlag(track.path, flag);
     });
     m_musicExplorerView->applyAlbumGridViewSettingsJson(m_albumGrid->viewSettingsJson());
     m_musicExplorerView->applyTrackTableViewSettingsJson(m_state->setting(QStringLiteral("trackTable.view")));
-    m_musicExplorerView->setTrackProvider([this](const Album &album, QObject *context, std::function<void(QVector<Track>)> done) {
-        const QString artist = album.albumArtistName.isEmpty() ? m_currentArtist : album.albumArtistName;
-        const QString title = album.title;
-        const bool mpd = m_librarySource == LibrarySource::Mpd;
-        const QString musicDir = mpdMusicDirectory();
-        const auto key = album.selectionKey();
-        const auto artistKey = album.browseId.isEmpty() ? artist : m_currentArtist;
-        auto loaded = [this, key, artistKey, context, done = std::move(done)](QVector<Track> tracks) mutable {
-            m_ratingSyncController->applyOptimisticRatings(tracks);
-            if (!browsingLocalCatalogue()) loadTrackAnnotations(tracks, context);
-            done(std::move(tracks));
-            const bool revealHere = m_pendingRevealMusicExplorer
-                && !m_pendingRevealPath.isEmpty()
-                && m_musicExplorerView != nullptr
-                && m_musicExplorerView->expandedAlbumKey() == key
-                && m_pendingRevealArtist == artistKey
-                && (m_pendingRevealAlbum.isEmpty() || m_pendingRevealAlbum == key);
-            if (revealHere && m_musicExplorerView->selectTrackByKey(m_pendingRevealTrackKey.isEmpty() ? m_pendingRevealPath : m_pendingRevealTrackKey)) {
-                m_pendingRevealPath.clear();
+    m_musicExplorerView->setTrackResultProvider(
+        [this](const Album &album, QObject *context, std::function<void(Async::Result<QVector<Track>>)> done) {
+            const QString artist = album.albumArtistName.isEmpty() ? m_currentArtist : album.albumArtistName;
+            const QString title = album.title;
+            const bool mpd = m_librarySource == LibrarySource::Mpd;
+            const QString musicDir = mpdMusicDirectory();
+            const auto key = album.selectionKey();
+            const auto artistKey = album.browseId.isEmpty() ? artist : m_currentArtist;
+            const auto finishOk = [this, key, artistKey, context, done = std::move(done)](
+                                      Async::RequestId request, Async::Revision revision, QVector<Track> tracks) mutable {
+                m_ratingSyncController->applyOptimisticRatings(tracks);
+                if (!browsingLocalCatalogue()) loadTrackAnnotations(tracks, context);
+                Async::Result<QVector<Track>> reply;
+                reply.request = request;
+                reply.revision = revision;
+                reply.status = Async::Status::Ok;
+                reply.value = std::move(tracks);
+                done(std::move(reply));
+                const bool revealHere = m_pendingRevealMusicExplorer
+                    && !m_pendingRevealPath.isEmpty()
+                    && m_musicExplorerView != nullptr
+                    && m_musicExplorerView->expandedAlbumKey() == key
+                    && m_pendingRevealArtist == artistKey
+                    && (m_pendingRevealAlbum.isEmpty() || m_pendingRevealAlbum == key);
+                if (revealHere && m_musicExplorerView->selectTrackByKey(m_pendingRevealTrackKey.isEmpty() ? m_pendingRevealPath : m_pendingRevealTrackKey)) {
+                    m_pendingRevealPath.clear();
+                }
+            };
+            if (browsingLocalCatalogue()) {
+                if (m_librarySourcesChanging) return;
+                LibraryReader::CatalogueQuery query{LibraryReader::CatalogueQuery::Page::Tracks, artistKey, {key}};
+                query.showPlaceholders = guessedPlaceholdersEnabled();
+                const auto revision = ++m_readRevisions[context];
+                const auto epoch = m_catalogueEpoch;
+                m_libraryReader->localCatalogue(context, revision, std::move(query),
+                    [this, context, revision, epoch, finishOk = std::move(finishOk), done](Async::Result<LibraryReader::CatalogueRows> result) mutable {
+                        if (epoch != m_catalogueEpoch || !browsingLocalCatalogue()
+                            || revision != m_readRevisions.value(context)) {
+                            return;
+                        }
+                        if (result.ok()) {
+                            finishOk(result.request, result.revision, std::move(result.value->tracks));
+                            return;
+                        }
+                        Async::Result<QVector<Track>> forwarded;
+                        forwarded.request = result.request;
+                        forwarded.revision = result.revision;
+                        forwarded.status = result.status;
+                        forwarded.error = std::move(result.error);
+                        done(std::move(forwarded));
+                    });
+            } else {
+                const auto revision = ++m_readRevisions[context];
+                m_libraryReader->read(context, revision, [artist, title, mpd, musicDir](LibraryReader::Stores &stores) {
+                    return mpd ? stores.mpdTracksForArtist(artist, musicDir, {title}) : stores.library.tracksForArtist(artist, title);
+                }, [this, context, revision, finishOk = std::move(finishOk), done](Async::Result<QVector<Track>> result) mutable {
+                    if (revision != m_readRevisions.value(context)) return;
+                    if (result.ok()) {
+                        finishOk(result.request, result.revision, std::move(*result.value));
+                        return;
+                    }
+                    done(std::move(result));
+                });
             }
-        };
-        if (browsingLocalCatalogue()) {
-            readLocalCatalogue(context, {LibraryReader::CatalogueQuery::Page::Tracks, artistKey, {key}},
-                [loaded](auto rows) mutable { loaded(std::move(rows.tracks)); });
-        } else {
-            readLibrary(context, [artist, title, mpd, musicDir](LibraryReader::Stores &stores) {
-                return mpd ? stores.mpdTracksForArtist(artist, musicDir, {title}) : stores.library.tracksForArtist(artist, title);
-            }, loaded);
-        }
+        });
+    connect(m_musicExplorerView, &MusicExplorerView::albumRetryRequested, this, [this]() {
+        refreshAlbumGrid(false);
     });
 
     connect(m_musicExplorerView, &MusicExplorerView::albumPlayNextRequested, this, &MainWindow::playNextAlbum);
@@ -2452,6 +2553,9 @@ MusicExplorerView *MainWindow::ensureMusicExplorerView()
 
     m_libraryCenterStack->addWidget(m_musicExplorerView);
     m_musicExplorerView->setAlbums(m_visibleAlbums);
+    if (m_albumFailureBanner != nullptr && m_albumFailureBanner->hasError()) {
+        m_musicExplorerView->setAlbumLoadError(m_albumFailureBanner->error(), m_albumFailureBanner->isRefreshFailure());
+    }
     return m_musicExplorerView;
 }
 
@@ -3202,12 +3306,27 @@ void MainWindow::refreshLibraryFileExplorer(std::function<void()> loaded, bool p
 {
     if (!m_libraryFileExplorer || m_librarySourcesChanging) return;
     const QString directory = m_libraryExplorerDirectory;
-    m_libraryReader->localDirectory(m_directoryRequests, ++m_readRevisions[m_directoryRequests], directory,
-        [this, directory, prioritizePending, loaded = std::move(loaded)](Async::Result<LibraryReader::DirectoryRows> result) {
-            if (directory != m_libraryExplorerDirectory || !m_libraryFileExplorer) return;
+    const auto revision = ++m_readRevisions[m_directoryRequests];
+    m_libraryReader->localDirectory(m_directoryRequests, revision, directory,
+        [this, directory, revision, prioritizePending, loaded = std::move(loaded)](Async::Result<LibraryReader::DirectoryRows> result) {
+            if (revision != m_readRevisions.value(m_directoryRequests)
+                || directory != m_libraryExplorerDirectory
+                || !m_libraryFileExplorer) {
+                return;
+            }
+            if (result.status == Async::Status::Canceled || result.status == Async::Status::Superseded) {
+                return;
+            }
             if (result.status == Async::Status::Failed) {
-                if (m_libraryReader->readsLocalCatalogue()) m_libraryFileExplorer->setLibraryEntries({}, {});
-                showStorageError(result.error.message);
+                Async::recordDiagnostic(QStringLiteral("library_file_explorer"), result.error);
+                const bool sameScopeConfirmed = m_hasConfirmedExplorerDirectory
+                    && m_confirmedExplorerDirectory == directory
+                    && m_libraryFileExplorer->entryCount() > 0;
+                if (!sameScopeConfirmed && m_libraryReader->readsLocalCatalogue()) {
+                    m_libraryFileExplorer->setLibraryEntries({}, {});
+                }
+                m_libraryFileExplorer->setLoadError(result.error, sameScopeConfirmed);
+                showStorageError(result.error);
                 return;
             }
             if (!result.ok()) return;
@@ -3216,12 +3335,16 @@ void MainWindow::refreshLibraryFileExplorer(std::function<void()> loaded, bool p
                 statusBar()->showMessage(QStringLiteral("Some library paths cannot be displayed in this locale"), 5000);
             if (!directory.isEmpty() && rows.directories.isEmpty() && rows.tracks.isEmpty()) {
                 m_libraryExplorerDirectory.clear();
+                m_hasConfirmedExplorerDirectory = true;
+                m_confirmedExplorerDirectory.clear();
                 m_libraryFileExplorer->setRootPath(QString());
                 m_libraryFileExplorer->setLibraryEntries(rows.rootDirectories, {});
                 return;
             }
             auto tracks = rows.tracks;
             m_ratingSyncController->applyOptimisticRatings(tracks);
+            m_hasConfirmedExplorerDirectory = true;
+            m_confirmedExplorerDirectory = directory;
             m_libraryFileExplorer->setRootPath(directory);
             m_libraryFileExplorer->setLibraryEntries(rows.directories, tracks);
             if (!m_libraryReader->readsLocalCatalogue()) loadTrackAnnotations(tracks, m_directoryRequests);
@@ -4586,7 +4709,11 @@ void MainWindow::startSemanticModelDownload(const QString &binary, const QString
 }
 
 
-void MainWindow::showDuplicateCopies() { DuplicateCopiesDialog dialog(m_libraryReader, m_libraryWriter, m_core->environment().featuresPath, this); dialog.exec(); }
+void MainWindow::showDuplicateCopies()
+{
+    DuplicateCopiesDialog dialog(m_libraryReader, m_libraryWriter, m_core, m_core->environment().featuresPath, this);
+    dialog.exec();
+}
 
 
 void MainWindow::startAudioAnalysis()
@@ -4777,6 +4904,14 @@ void MainWindow::onLibrarySourceChanged(int index)
 {
     cancelLibraryFilePlayback();
     rememberCurrentSourceSelection();
+    m_hasConfirmedArtists = false;
+    m_confirmedAlbumsArtist.clear();
+    m_confirmedTracksArtist.clear();
+    m_confirmedTracksAlbumFilter.clear();
+    m_artistSidebar->clearLoadError();
+    m_albumFailureBanner->clearError();
+    m_trackFailureBanner->clearError();
+    if (m_musicExplorerView) m_musicExplorerView->clearAlbumLoadError();
     if (m_libraryReader->readsLocalCatalogue()) {
         ++m_catalogueEpoch;
         clearPendingReveal();
@@ -5685,9 +5820,19 @@ void MainWindow::dispatchTrackFlagBatch(const QString &flag)
                             const bool ok = i < results.size() && results.at(i).ok && !results.at(i).changedPaths.isEmpty();
                             if (!ok) {
                                 if (active->editEpoch == entry.editEpoch) {
-                                    const bool rollback = active->confirmed;
+                                    const std::optional<bool> rollback = active->confirmed;
                                     receiver->m_pendingFlagEdits.erase(active);
-                                    receiver->m_trackFlags[entry.path][flag] = rollback;
+                                    if (rollback.has_value()) {
+                                        receiver->m_trackFlags[entry.path][flag] = *rollback;
+                                    } else {
+                                        auto byPath = receiver->m_trackFlags.find(entry.path);
+                                        if (byPath != receiver->m_trackFlags.end()) {
+                                            byPath->remove(flag);
+                                            if (byPath->isEmpty()) {
+                                                receiver->m_trackFlags.erase(byPath);
+                                            }
+                                        }
+                                    }
                                     anyFailed = true;
                                 }
                                 continue;
@@ -6585,21 +6730,69 @@ void MainWindow::openAddToPlaylistDialog(const QVector<Track> &tracks)
     });
 }
 
-void MainWindow::showLibraryReadError(QObject *request, const QString &message)
+void MainWindow::showLibraryReadError(QObject *request, const Async::Error &error)
 {
-    if (request == m_artistRequests)
-        m_artistSidebar->setEmptyMessage(QStringLiteral("Could not load artists. %1").arg(message));
-    showStorageError(message);
+    if (error.kind == Async::ErrorKind::Cancelled) {
+        return;
+    }
+    if (request == m_artistRequests) {
+        Async::recordDiagnostic(QStringLiteral("artists"), error);
+        const bool sameScopeConfirmed = m_hasConfirmedArtists
+            && m_confirmedArtistsSource == m_librarySource
+            && m_artistSidebar->rowCount() > 0;
+        m_artistSidebar->setLoadError(error, sameScopeConfirmed);
+    } else if (request == m_albumRequests) {
+        Async::recordDiagnostic(QStringLiteral("albums"), error);
+        const bool sameScopeConfirmed = !m_currentArtist.isEmpty()
+            && m_confirmedAlbumsArtist == m_currentArtist
+            && m_confirmedAlbumsSource == m_librarySource
+            && m_albumGrid->rowCount() > 0;
+        m_albumFailureBanner->showError(error, sameScopeConfirmed);
+        if (m_musicExplorerView != nullptr) {
+            m_musicExplorerView->setAlbumLoadError(error, sameScopeConfirmed);
+        }
+    } else if (request == m_trackRequests) {
+        Async::recordDiagnostic(QStringLiteral("tracks"), error);
+        const bool sameScopeConfirmed = !m_currentArtist.isEmpty()
+            && m_confirmedTracksArtist == m_currentArtist
+            && m_confirmedTracksAlbumFilter == albumFilterKey(m_selectedAlbumTitles)
+            && m_confirmedTracksSource == m_librarySource
+            && m_trackTable->rowCount() > 0;
+        m_trackFailureBanner->showError(error, sameScopeConfirmed);
+    } else {
+        Async::recordDiagnostic(QStringLiteral("library_read"), error);
+    }
+    showStorageError(error);
+}
+
+void MainWindow::showStorageError(const Async::Error &error)
+{
+    if (error.kind == Async::ErrorKind::Cancelled) {
+        return;
+    }
+    statusBar()->showMessage(QStringLiteral("Storage: %1").arg(Async::formatErrorSummary(error)), 10000);
 }
 
 void MainWindow::showStorageError(const QString &message)
 {
-    statusBar()->showMessage(QStringLiteral("Storage: %1").arg(message), 10000);
+    const Async::Error classified = Async::classifyStorageMessage(message, QStringLiteral("storage"));
+    Async::recordDiagnostic(QStringLiteral("storage"), classified);
+    showStorageError(classified);
 }
-bool MainWindow::cachedTrackFlag(const QString &path, const QString &flag) const
+
+std::optional<bool> MainWindow::cachedTrackFlag(const QString &path, const QString &flag) const
 {
-    return m_trackFlags.value(path).value(flag);
+    const auto byPath = m_trackFlags.constFind(path);
+    if (byPath == m_trackFlags.cend()) {
+        return std::nullopt;
+    }
+    const auto byFlag = byPath->constFind(flag);
+    if (byFlag == byPath->cend()) {
+        return std::nullopt;
+    }
+    return *byFlag;
 }
+
 void MainWindow::loadTrackAnnotations(const QVector<Track> &tracks, QObject *context)
 {
     if (!context) return;
@@ -6617,22 +6810,72 @@ void MainWindow::loadTrackAnnotations(const QVector<Track> &tracks, QObject *con
     const auto revision = ++load->revision;
     if (tracks.isEmpty()) {
         m_libraryReader->supersede(receiver, revision);
-        if (context == m_queueAnnotationRequests) m_pickReasons.clear();
+        if (context == m_queueAnnotationRequests) {
+            m_pickReasons.clear();
+            m_queueAnnotationError.reset();
+            m_queueAnnotationErrorRefresh = false;
+            m_rightSidebar->clearAnnotationLoadError();
+            if (m_queueScreen != nullptr) {
+                m_queueScreen->clearAnnotationLoadError();
+            }
+        }
         return;
     }
     const auto writeEpoch = m_flagWriteEpoch;
-    m_libraryReader->trackFlags(receiver, revision, tracks, [this, writeEpoch](auto result) {
-        if (!result.ok()) return;
-        for (auto it = result.value->cbegin(); it != result.value->cend(); ++it) {
-            const auto writes = m_trackFlagWrites.value(it.key());
-            const auto merge = [&](const QString &flag, bool on) {
-                if (m_pendingFlagEdits.contains(qMakePair(it.key(), flag))) return;
-                if (writes.value(flag).committed <= writeEpoch) m_trackFlags[it.key()][flag] = on;
-            };
-            merge(QStringLiteral("never_radio"), it->neverRadio);
-            merge(QStringLiteral("no_learn"), it->noLearn);
-        }
-    });
+    QStringList requestedPaths;
+    requestedPaths.reserve(tracks.size());
+    for (const auto &track : tracks) {
+        if (!track.path.isEmpty()) requestedPaths.push_back(track.path);
+    }
+    m_libraryReader->trackFlags(receiver, revision, tracks,
+        [this, context, revision, writeEpoch, requestedPaths = std::move(requestedPaths)](auto result) {
+            const auto current = m_annotationLoads.constFind(context);
+            if (current == m_annotationLoads.cend() || current->revision != revision) {
+                return;
+            }
+            if (result.status == Async::Status::Canceled || result.status == Async::Status::Superseded) {
+                return;
+            }
+            if (!result.ok()) {
+                Async::Error err = result.error;
+                if (err.operation.isEmpty()) err.operation = QStringLiteral("track_flags");
+                Async::recordDiagnostic(QStringLiteral("track_flags"), err);
+                const bool hadConfirmed = std::ranges::any_of(requestedPaths, [this](const QString &path) {
+                    return m_trackFlags.contains(path);
+                });
+                if (context == m_queueAnnotationRequests) {
+                    m_queueAnnotationError = err;
+                    m_queueAnnotationErrorRefresh = hadConfirmed;
+                    m_rightSidebar->setAnnotationLoadError(err, hadConfirmed);
+                    if (m_queueScreen != nullptr) {
+                        m_queueScreen->setAnnotationLoadError(err, hadConfirmed);
+                    }
+                } else if (context == m_trackRequests && m_trackFailureBanner != nullptr) {
+                    m_trackFailureBanner->showError(err, m_trackTable->rowCount() > 0);
+                } else if (context == m_directoryRequests && m_libraryFileExplorer != nullptr) {
+                    m_libraryFileExplorer->setLoadError(err, m_libraryFileExplorer->entryCount() > 0);
+                }
+                showStorageError(err);
+                return;
+            }
+            if (context == m_queueAnnotationRequests) {
+                m_queueAnnotationError.reset();
+                m_queueAnnotationErrorRefresh = false;
+                m_rightSidebar->clearAnnotationLoadError();
+                if (m_queueScreen != nullptr) {
+                    m_queueScreen->clearAnnotationLoadError();
+                }
+            }
+            for (auto it = result.value->cbegin(); it != result.value->cend(); ++it) {
+                const auto writes = m_trackFlagWrites.value(it.key());
+                const auto merge = [&](const QString &flag, bool on) {
+                    if (m_pendingFlagEdits.contains(qMakePair(it.key(), flag))) return;
+                    if (writes.value(flag).committed <= writeEpoch) m_trackFlags[it.key()][flag] = on;
+                };
+                merge(QStringLiteral("never_radio"), it->neverRadio);
+                merge(QStringLiteral("no_learn"), it->noLearn);
+            }
+        });
 
     if (context != m_queueAnnotationRequests) return;
     QSet<QString> paths;
@@ -6696,7 +6939,7 @@ void MainWindow::writeLibrary(LibraryWriter::StoreMask stores,
     auto *context = new QObject(this);
     m_libraryWriter->write(context, 1, stores, std::move(work), [this, context, done = std::move(done)](Async::Result<bool> result) {
         context->deleteLater();
-        if (!result.ok() || !*result.value) { if (result.status == Async::Status::Failed) showStorageError(result.error.message); return; }
+        if (!result.ok() || !*result.value) { if (result.status == Async::Status::Failed) showStorageError(result.error); return; }
         if (done) done();
     });
 }
