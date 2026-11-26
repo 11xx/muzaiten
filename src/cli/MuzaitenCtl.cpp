@@ -40,6 +40,7 @@
 #include <QCoreApplication>
 #include <QDate>
 #include <QDateTime>
+#include <QDeadlineTimer>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -71,6 +72,8 @@ using namespace muzaiten::domain;
 
 constexpr int connectTimeoutMs = 2000;
 constexpr int replyTimeoutMs = 5000;
+constexpr int radioStartServerTimeoutMs = 30000;
+constexpr int radioStartClientTimeoutMs = 35000;
 constexpr int semanticQueryTimeoutMs = 10 * 60 * 1000;
 constexpr int defaultSemanticSearchLimit = 20;
 
@@ -3295,12 +3298,27 @@ int main(int argc, char **argv) try
         return fail(QStringLiteral("cannot connect to %1 (is muzaiten running?)").arg(serverPath));
     }
 
+    const bool deferredRadioStart = command == QLatin1String("start-artist-radio")
+        || command == QLatin1String("start-mix")
+        || command == QLatin1String("start-taste-radio");
+    if (deferredRadioStart && !args.contains(QStringLiteral("timeout_ms"))) {
+        args.insert(QStringLiteral("timeout_ms"), radioStartServerTimeoutMs);
+    }
+
     const QJsonObject request{{QStringLiteral("command"), command}, {QStringLiteral("args"), args}};
     socket.write(QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n');
+    socket.flush();
 
+    const int waitTimeoutMs = deferredRadioStart ? radioStartClientTimeoutMs : replyTimeoutMs;
+    QDeadlineTimer deadline(waitTimeoutMs);
     QByteArray reply;
     while (!reply.contains('\n')) {
-        if (!socket.waitForReadyRead(replyTimeoutMs)) {
+        if (socket.bytesAvailable() > 0) {
+            reply += socket.readAll();
+            continue;
+        }
+        const qint64 remaining = deadline.remainingTime();
+        if (remaining <= 0 || !socket.waitForReadyRead(static_cast<int>(remaining))) {
             return fail(QStringLiteral("no reply from muzaiten"));
         }
         reply += socket.readAll();

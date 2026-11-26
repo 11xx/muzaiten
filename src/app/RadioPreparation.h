@@ -77,6 +77,7 @@ public:
 private:
     struct Selected;
     const SelectedRadioLibrary::Files &localFiles() const;
+    const SelectedRadioLibrary::File *localFile(const QString &path) const;
     QVector<RadioCandidateRow> localCandidateRows(int limit, const QStringList &paths = {},
         const QStringList &genres = {}, const QHash<QString, QString> &aliases = {},
         const QSet<QString> &ignored = {}) const;
@@ -219,6 +220,7 @@ struct RestoredRadio {
     QStringList seedPaths;
     QString seedPath;
     QString artistName;
+    QString representativePath;
     QString discardReason;
 };
 

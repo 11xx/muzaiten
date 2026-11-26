@@ -1405,6 +1405,47 @@ CoreResult<void> CoreStore::visitBridgedLocalFile(std::string_view file, std::st
     });
 }
 
+CoreResult<void> CoreStore::visitBridgedLocalFileByPath(std::string_view nativePath,
+    const std::function<void(std::string_view, std::string_view, const musicdata::Value &)> &visit) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < assertionSchemaVersion) return;
+        const char *sql = db->version >= placementSchemaVersion
+            ? R"(SELECT i.public_id, r.body
+                 FROM entity e
+                 JOIN identity i ON i.rid=e.rid
+                 JOIN record r ON r.rid=e.rid
+                 WHERE e.kind='file'
+                   AND NOT EXISTS (SELECT 1 FROM ops_file_placement p WHERE p.file_rid=e.rid))"
+            : R"(SELECT i.public_id, r.body
+                 FROM entity e
+                 JOIN identity i ON i.rid=e.rid
+                 JOIN record r ON r.rid=e.rid
+                 WHERE e.kind='file')";
+        Query files(db->sql, sql);
+        while (files.next()) {
+            const auto body = musicdata::decodeRecord(files.bytes(1));
+            const auto locator = musicdata::textMember(body, "locator");
+            if (locator.empty()) continue;
+            const auto url = QUrl::fromEncoded(QByteArrayView(locator.data(), locator.size()).toByteArray(),
+                                               QUrl::StrictMode);
+            if (!url.isLocalFile() || !url.host().isEmpty()
+                || QFile::encodeName(url.toLocalFile()).toStdString() != nativePath) {
+                continue;
+            }
+            const std::string fileId(files.text(0));
+            for (const auto &[key, heads] : checkedResult(fileBindingHeads(fileId))) {
+                const auto &target = std::get<EntityTarget>(key.to).id;
+                if (heads.state != LinkState::Accepted || musicdata::prefix(target) != "recording") continue;
+                visitBridgedTrackRows(db->sql, target, [&](const musicdata::Value &columns) {
+                    visit(fileId, target, columns);
+                });
+            }
+        }
+    });
+}
+
 namespace {
 // The persisted projection is ordered by recording. Keep a compact inverse
 // lookup until the placement scan can consume each file's witnesses.
@@ -1652,6 +1693,120 @@ CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<
             }
             visit(std::move(file));
         }
+    });
+}
+
+CoreResult<LocalCatalogueFileLookup> CoreStore::visitLocalCatalogueFile(std::string_view path,
+    const std::optional<std::vector<std::string>> &enabledRoots,
+    const std::function<void(const LocalDirectoryFile &,
+                             const std::vector<LocalCatalogueFile::Membership> &)> &visit) const
+{
+    return storeResult([&]() -> LocalCatalogueFileLookup {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < scannerSourceSchemaVersion)
+            fail(CoreErrorCode::MigrationRequired, "Local catalogue browsing requires a Core schema upgrade");
+        checkScanPath(path, true);
+        if (enabledRoots && enabledRoots->empty()) return LocalCatalogueFileLookup::NotManaged;
+        std::vector<std::string> prefixes;
+        if (enabledRoots) {
+            prefixes.reserve(enabledRoots->size());
+            for (const auto &root : *enabledRoots) prefixes.push_back(directoryPrefix(root));
+        }
+        const auto inScope = [&](std::string_view candidate) {
+            return !enabledRoots || std::ranges::any_of(prefixes, [&](const auto &prefix) {
+                return candidate.starts_with(prefix);
+            });
+        };
+        if (!inScope(path)) return LocalCatalogueFileLookup::NotManaged;
+
+        const auto &sql = db->sql;
+        const auto fileSql = directoryFileSql(db->version);
+        const auto select = fileSql.columns
+            + ",i.rid,(c.subject_evidence IS NOT NULL),(" + std::string(eligiblePlacement)
+            + " AND " + std::string(availableRoot) + ") "
+            + "FROM ops_file_root r "
+            + "CROSS JOIN ops_file_placement p ON p.root=r.root "
+            + "JOIN identity i ON i.rid=p.file_rid "
+            + "LEFT JOIN ops_file_capture c ON " + fileSql.captureJoin
+            + " WHERE r.absolute_path=?1 AND p.relative_path=?2";
+        Query row(sql, select);
+        for (auto slash = path.rfind('/'); slash != path.npos; slash = slash ? path.rfind('/', slash - 1) : path.npos) {
+            row.bindText(1, path.substr(0, slash ? slash : 1));
+            row.bindText(2, path.substr(slash + 1));
+            if (!row.next()) {
+                row.reset();
+                continue;
+            }
+            if (row.integer(17) == 0) {
+                return LocalCatalogueFileLookup::ManagedUnavailable;
+            }
+            const RowId fileRid = row.integer(15);
+            const std::string filePublicId(row.text(1));
+            const bool hasSubjectEvidence = row.integer(16) != 0;
+            bool matched = false;
+            visitDirectoryFile(row, path, [&](const LocalDirectoryFile &capture) {
+                std::vector<LocalCatalogueFile::Membership> memberships;
+                if (hasSubjectEvidence) {
+                    Query canonicals(sql, R"(
+                        WITH bound_target(to_rid) AS (
+                            SELECT DISTINCT k.to_rid
+                            FROM link_key k
+                            WHERE k.from_rid=?1 AND k.relation='file-of' AND k.state=3 AND k.to_rid IS NOT NULL
+                        ),
+                        bound_recording(rec_rid) AS (
+                            SELECT b.to_rid
+                            FROM bound_target b
+                            JOIN identity i ON i.rid=b.to_rid
+                            WHERE i.public_id>='recording_' AND i.public_id<'recording`'
+                            UNION
+                            SELECT pr.to_rid
+                            FROM bound_target b
+                            LEFT JOIN alias ta ON ta.relation='same-as' AND ta.member_rid=b.to_rid
+                            LEFT JOIN alias tm ON tm.relation='same-as' AND tm.canon_rid=ta.canon_rid
+                            JOIN track t ON t.track_rid=COALESCE(tm.member_rid, b.to_rid)
+                            JOIN link_key pr ON pr.from_rid=t.track_rid AND pr.relation='plays-recording'
+                                AND pr.state=3 AND pr.to_rid IS NOT NULL
+                        )
+                        SELECT DISTINCT i.public_id
+                        FROM bound_recording r
+                        LEFT JOIN alias ra ON ra.relation='same-as' AND ra.member_rid=r.rec_rid
+                        JOIN identity i ON i.rid=COALESCE(ra.canon_rid, r.rec_rid)
+                        ORDER BY i.public_id)", fileRid);
+                    Query play(sql, R"(SELECT k.to_term FROM identity i JOIN link l ON l.rid=i.rid
+                        JOIN link_key k ON k.k=l.k WHERE i.public_id=?1)");
+                    while (canonicals.next()) {
+                        const auto group = readSourceGroup(sql, canonicals.text(0));
+                        if (!group) continue;
+                        for (const auto &source : group->sources) {
+                            if (source.accepted.id != filePublicId) continue;
+                            const auto *address = std::get_if<LocalSourceAddress>(&source.address);
+                            if (!address || address->managedPresent != true || !inScope(address->locator)) continue;
+                            for (const auto &binding : source.accepted.bindings) {
+                                if (binding.release) {
+                                    if (binding.playsRecording.empty())
+                                        fail(CoreErrorCode::Storage, "Accepted slot lacks its recording witness");
+                                    if (group->members.size() == 1) {
+                                        memberships.push_back({group->canonical, group->canonical, binding});
+                                    } else {
+                                        play.bindText(1, binding.playsRecording.front());
+                                        if (!play.next())
+                                            fail(CoreErrorCode::Storage, "Accepted recording witness is missing");
+                                        memberships.push_back({group->canonical, std::string(play.text(0)), binding});
+                                        play.reset();
+                                    }
+                                } else {
+                                    memberships.push_back({group->canonical, binding.target, binding});
+                                }
+                            }
+                        }
+                    }
+                }
+                matched = true;
+                visit(capture, memberships);
+            });
+            return matched ? LocalCatalogueFileLookup::Matched : LocalCatalogueFileLookup::ManagedUnavailable;
+        }
+        return LocalCatalogueFileLookup::NotManaged;
     });
 }
 

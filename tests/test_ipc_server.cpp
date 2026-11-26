@@ -66,6 +66,7 @@ private slots:
     void recoversAgedIncompleteLockFile();
     void rejectsOversizedCompleteRequest();
     void deferredReplyKeepsRequestOrder();
+    void deferredReplyNotifiesOnClientDisconnect();
 
 private:
     QJsonObject roundTrip(const QByteArray &line);
@@ -304,6 +305,61 @@ void IpcServerTest::deferredReplyKeepsRequestOrder()
     QCOMPARE(lines.size(), 3);
     QCOMPARE(QJsonDocument::fromJson(lines[0]).object().value("answered").toString(), QStringLiteral("later"));
     QCOMPARE(QJsonDocument::fromJson(lines[1]).object().value("echoed").toObject().value("n").toInt(), 2);
+}
+
+void IpcServerTest::deferredReplyNotifiesOnClientDisconnect()
+{
+    int disconnects = 0;
+    QObject *requester = nullptr;
+    IpcServer::Reply deferred;
+    m_server->setHandler([&](const QString &command, const QJsonObject &) -> QJsonObject {
+        if (command == QLatin1String("later")) {
+            requester = m_server->requester();
+            deferred = m_server->deferReply([&disconnects]() { ++disconnects; });
+            return {};
+        }
+        return {};
+    });
+
+    // Disconnect before answering fires onDisconnect and immediately marks the
+    // requester disconnected before the event loop processes disconnected().
+    {
+        QLocalSocket socket;
+        socket.connectToServer(m_path);
+        QVERIFY(QTest::qWaitFor([&] { return socket.state() == QLocalSocket::ConnectedState; }, 2000));
+        socket.write(R"({"command":"later"})" "\n");
+        QVERIFY(QTest::qWaitFor([&] { return static_cast<bool>(deferred); }, 2000));
+        QVERIFY(m_server->isRequesterConnected(requester));
+
+        socket.abort();
+        QVERIFY(!m_server->isRequesterConnected(requester));
+        QVERIFY(QTest::qWaitFor([&] { return disconnects == 1; }, 2000));
+    }
+
+    // Answering before disconnect disarms onDisconnect.
+    disconnects = 0;
+    deferred = {};
+    requester = nullptr;
+    {
+        QLocalSocket socket;
+        socket.connectToServer(m_path);
+        QVERIFY(QTest::qWaitFor([&] { return socket.state() == QLocalSocket::ConnectedState; }, 2000));
+        socket.write(R"({"command":"later"})" "\n");
+        QVERIFY(QTest::qWaitFor([&] { return static_cast<bool>(deferred); }, 2000));
+        QVERIFY(m_server->isRequesterConnected(requester));
+
+        deferred(QJsonObject{{QStringLiteral("answered"), QStringLiteral("now")}});
+        QByteArray reply;
+        QVERIFY(QTest::qWaitFor([&] {
+            reply += socket.readAll();
+            return reply.contains('\n');
+        }, 2000));
+        QVERIFY(QJsonDocument::fromJson(reply.trimmed()).object().value("ok").toBool());
+
+        socket.disconnectFromServer();
+        QTest::qWait(50);
+        QCOMPARE(disconnects, 0);
+    }
 }
 
 QTEST_GUILESS_MAIN(IpcServerTest)

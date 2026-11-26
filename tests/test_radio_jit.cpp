@@ -27,17 +27,43 @@ namespace {
 class FakePlayback final : public PlaybackBackend {
 public:
     void setProfile(const PlaybackProfile &) override {}
-    void play(const QUrl &url) override { m_source = url; m_state = State::Playing; }
+    void setOutputMode(OutputMode mode, const QString &device = {}) override
+    {
+        outputMode = mode;
+        outputDevice = device;
+    }
+    void play(const QUrl &url) override
+    {
+        m_source = url;
+        m_state = State::Playing;
+        emit stateChanged(m_state);
+    }
     void prepareNext(const QUrl &) override {}
-    void pause() override { m_state = State::Paused; }
-    void resume() override { m_state = State::Playing; }
-    void stop() override { m_source.clear(); m_state = State::Stopped; }
+    void pause() override
+    {
+        m_state = State::Paused;
+        emit stateChanged(m_state);
+    }
+    void resume() override
+    {
+        m_state = State::Playing;
+        emit stateChanged(m_state);
+    }
+    void stop() override
+    {
+        m_source.clear();
+        m_state = State::Stopped;
+        emit stateChanged(m_state);
+    }
     void seek(qint64) override {}
     void setVolume(double) override {}
     State state() const override { return m_state; }
     bool hasSource() const override { return !m_source.isEmpty(); }
     qint64 position() const override { return 0; }
     qint64 duration() const override { return 180000; }
+
+    OutputMode outputMode = OutputMode::Normal;
+    QString outputDevice;
 
 private:
     QUrl m_source;
@@ -240,6 +266,195 @@ private slots:
         QVERIFY(historyPaths(*m_runtime).isEmpty());
     }
 
+    // Caller-visible claim: a JIT pick rejected by PlaybackStartPlan::Skip
+    // leaves no radio pick history and does not consume repeat or artist
+    // constraints. A later playable pick by the same artist — or the skipped
+    // pick once playable — still plays and commits once.
+    void skippedPickLeavesHistoryAndConstraintsUntouched()
+    {
+        // Single candidate skipped: stops cleanly with zero history/constraints,
+        // and remains eligible once the planner admits it.
+        const QVector<LibraryTrack> single = pool(1);
+        startSession(single);
+        bool skipCandidate = true;
+        m_core->player()->setPlaybackStartPlanner([&](const Track &track) {
+            PlayerCore::PlaybackStartPlan plan;
+            if (skipCandidate && track.path == single.first().track.path) {
+                plan.action = PlayerCore::PlaybackStartPlan::Action::Skip;
+                plan.reason = QStringLiteral("output policy skipped track");
+            }
+            return plan;
+        });
+
+        QSignalSpy skippedSpy(m_core->player(), &PlayerCore::trackStartSkipped);
+        emit m_playback->finished();
+
+        QCOMPARE(skippedSpy.count(), 1);
+        QCOMPARE(skippedSpy.first().first().value<Track>().path, single.first().track.path);
+        QCOMPARE(pathsOf(m_core->player()->queue()), QStringList{m_seed.path});
+        QCOMPARE(m_playback->state(), PlaybackBackend::State::Stopped);
+        QVERIFY(historyPaths(*m_runtime).isEmpty());
+        QCOMPARE(usedPaths(*m_core), QStringList{m_seed.path});
+        QVERIFY(m_core->m_radioPickPaths.isEmpty());
+
+        skipCandidate = false;
+        m_core->player()->playAt(0);
+        emit m_playback->finished();
+
+        QCOMPARE(pathsOf(m_core->player()->queue(), 1), QStringList{single.first().track.path});
+        QCOMPARE(historyPaths(*m_runtime), QStringList{single.first().track.path});
+        QStringList expectedSingle{m_seed.path, single.first().track.path};
+        expectedSingle.sort();
+        QCOMPARE(usedPaths(*m_core), expectedSingle);
+        QCOMPARE(m_core->m_radioPickPaths, QSet<QString>{single.first().track.path});
+
+        // Two same-artist candidates: skipping the prepared pick leaves the
+        // artist unthrottled so the fallback plays and commits once.
+        const QVector<LibraryTrack> pair = pool(2, /*sharedArtist=*/true, QStringLiteral("pair"));
+        const QStringList historyBeforePair = historyPaths(*m_runtime);
+        m_core->player()->setPlaybackStartPlanner({});
+        startSession(pair);
+        const QString firstPrepared = m_core->player()->m_preparedNext.injected.path;
+        QVERIFY(!firstPrepared.isEmpty());
+        const QString fallbackPath = pair.at(0).track.path == firstPrepared
+            ? pair.at(1).track.path : pair.at(0).track.path;
+        m_core->player()->setPlaybackStartPlanner([firstPrepared](const Track &track) {
+            PlayerCore::PlaybackStartPlan plan;
+            if (track.path == firstPrepared) {
+                plan.action = PlayerCore::PlaybackStartPlan::Action::Skip;
+                plan.reason = QStringLiteral("skipped for fallback test");
+            }
+            return plan;
+        });
+
+        emit m_playback->finished();
+
+        QCOMPARE(pathsOf(m_core->player()->queue(), 1), QStringList{fallbackPath});
+        QCOMPARE(m_core->player()->currentTrack().path, fallbackPath);
+        QCOMPARE(historyPaths(*m_runtime), historyBeforePair + QStringList{fallbackPath});
+        QStringList expectedFallback{m_seed.path, fallbackPath};
+        expectedFallback.sort();
+        QCOMPARE(usedPaths(*m_core), expectedFallback);
+        QCOMPARE(m_core->m_radioPickPaths, QSet<QString>{fallbackPath});
+    }
+
+    // Caller-visible claim: a JIT pick deferred for DSD takeover is not
+    // committed while waiting, on decline, or on supersession; accepting it
+    // commits cleanly once and switches to native DSD.
+    void deferredDsdTakeoverCommitsOnlyWhenAccepted()
+    {
+        auto makeDsdPair = [this](const QString &prefix) {
+            QVector<LibraryTrack> pair;
+            LibraryTrack dsd;
+            dsd.track = libraryTrack(prefix + QStringLiteral("-dsd"), QStringLiteral("DSD Artist"),
+                                     QStringLiteral("dsf"), QStringLiteral("dsf"));
+            dsd.candidate.path = dsd.track.path;
+            dsd.candidate.songKey = QStringLiteral("song:%1-dsd").arg(prefix);
+            dsd.candidate.artistFolded = FoldKey::fold(dsd.track.artistName);
+            dsd.candidate.albumKey = QStringLiteral("album:%1-dsd").arg(prefix);
+            dsd.candidate.genresFolded = {QStringLiteral("rock")};
+            dsd.candidate.effectiveRating0To100 = 100;
+            dsd.candidate.hasUserRating = true;
+            pair.push_back(dsd);
+
+            LibraryTrack pcm;
+            pcm.track = libraryTrack(prefix + QStringLiteral("-pcm"), QStringLiteral("DSD Artist"));
+            pcm.candidate.path = pcm.track.path;
+            pcm.candidate.songKey = QStringLiteral("song:%1-pcm").arg(prefix);
+            pcm.candidate.artistFolded = FoldKey::fold(pcm.track.artistName);
+            pcm.candidate.albumKey = QStringLiteral("album:%1-pcm").arg(prefix);
+            pcm.candidate.genresFolded = {QStringLiteral("rock")};
+            pcm.candidate.effectiveRating0To100 = 0;
+            pcm.candidate.hasUserRating = true;
+            pair.push_back(pcm);
+            return pair;
+        };
+
+        auto installDsdPlanner = [this](const QString &dsdPath) {
+            m_core->player()->setPlaybackStartPlanner([dsdPath](const Track &track) {
+                PlayerCore::PlaybackStartPlan plan;
+                if (track.path == dsdPath) {
+                    plan.action = PlayerCore::PlaybackStartPlan::Action::DeferForDsdTakeover;
+                    plan.device = QStringLiteral("hw:0,0");
+                }
+                return plan;
+            });
+        };
+
+        // 1. Declined takeover: nothing committed for the DSD pick; same-artist
+        // PCM fallback plays and commits once.
+        const QVector<LibraryTrack> declinePair = makeDsdPair(QStringLiteral("decline"));
+        startSession(declinePair, /*exploration=*/0);
+        QCOMPARE(m_core->player()->m_preparedNext.injected.path, declinePair.at(0).track.path);
+        installDsdPlanner(declinePair.at(0).track.path);
+
+        emit m_playback->finished();
+        QVERIFY(m_core->player()->pendingDsdTakeoverRequest().has_value());
+        QCOMPARE(m_core->player()->pendingDsdTakeoverRequest()->track.path, declinePair.at(0).track.path);
+        QCOMPARE(pathsOf(m_core->player()->queue()), QStringList{m_seed.path});
+        QVERIFY(historyPaths(*m_runtime).isEmpty());
+        QCOMPARE(usedPaths(*m_core), QStringList{m_seed.path});
+        QVERIFY(m_core->m_radioPickPaths.isEmpty());
+
+        m_core->player()->resolveDsdTakeover(false);
+
+        QCOMPARE(m_core->player()->currentTrack().path, declinePair.at(1).track.path);
+        QCOMPARE(pathsOf(m_core->player()->queue(), 1), QStringList{declinePair.at(1).track.path});
+        QCOMPARE(historyPaths(*m_runtime), QStringList{declinePair.at(1).track.path});
+        QStringList expectedDecline{m_seed.path, declinePair.at(1).track.path};
+        expectedDecline.sort();
+        QCOMPARE(usedPaths(*m_core), expectedDecline);
+        QCOMPARE(m_core->m_radioPickPaths, QSet<QString>{declinePair.at(1).track.path});
+
+        // 2. Accepted takeover control: commits once and plays in NativeDsd mode.
+        m_core->player()->setPlaybackStartPlanner({});
+        const QVector<LibraryTrack> acceptPair = makeDsdPair(QStringLiteral("accept"));
+        startSession(acceptPair, /*exploration=*/0);
+        QCOMPARE(m_core->player()->m_preparedNext.injected.path, acceptPair.at(0).track.path);
+        installDsdPlanner(acceptPair.at(0).track.path);
+        const int historyBeforeAccept = historyPaths(*m_runtime).size();
+
+        emit m_playback->finished();
+        QVERIFY(m_core->player()->pendingDsdTakeoverRequest().has_value());
+        QCOMPARE(historyPaths(*m_runtime).size(), historyBeforeAccept);
+        QCOMPARE(usedPaths(*m_core), QStringList{m_seed.path});
+        QVERIFY(m_core->m_radioPickPaths.isEmpty());
+
+        m_core->player()->resolveDsdTakeover(true);
+
+        QCOMPARE(m_core->player()->currentTrack().path, acceptPair.at(0).track.path);
+        QCOMPARE(m_playback->outputMode, PlaybackBackend::OutputMode::NativeDsd);
+        QCOMPARE(m_playback->outputDevice, QStringLiteral("hw:0,0"));
+        QCOMPARE(pathsOf(m_core->player()->queue(), 1), QStringList{acceptPair.at(0).track.path});
+        const QStringList historyAfterAccept = historyPaths(*m_runtime);
+        QCOMPARE(historyAfterAccept.size(), historyBeforeAccept + 1);
+        QCOMPARE(historyAfterAccept.last(), acceptPair.at(0).track.path);
+        QStringList expectedAccept{m_seed.path, acceptPair.at(0).track.path};
+        expectedAccept.sort();
+        QCOMPARE(usedPaths(*m_core), expectedAccept);
+        QCOMPARE(m_core->m_radioPickPaths, QSet<QString>{acceptPair.at(0).track.path});
+
+        // 3. Superseded while deferred: stop() cancels pending takeover and late
+        // resolveDsdTakeover(true) is a no-op with zero commit.
+        m_core->player()->setPlaybackStartPlanner({});
+        const QVector<LibraryTrack> supersedePair = makeDsdPair(QStringLiteral("supersede"));
+        startSession(supersedePair, /*exploration=*/0);
+        QCOMPARE(m_core->player()->m_preparedNext.injected.path, supersedePair.at(0).track.path);
+        installDsdPlanner(supersedePair.at(0).track.path);
+        const int historyBeforeSupersede = historyPaths(*m_runtime).size();
+
+        emit m_playback->finished();
+        QVERIFY(m_core->player()->pendingDsdTakeoverRequest().has_value());
+        m_core->player()->stop();
+        QVERIFY(!m_core->player()->pendingDsdTakeoverRequest().has_value());
+        m_core->player()->resolveDsdTakeover(true);
+
+        QCOMPARE(pathsOf(m_core->player()->queue()), QStringList{m_seed.path});
+        QCOMPARE(historyPaths(*m_runtime).size(), historyBeforeSupersede);
+        QCOMPARE(usedPaths(*m_core), QStringList{m_seed.path});
+        QVERIFY(m_core->m_radioPickPaths.isEmpty());
+    }
+
 private:
     // Counts the provider's proposals from here on.
     void countProposals(int *proposals)
@@ -251,17 +466,19 @@ private:
         };
     }
 
-    Track libraryTrack(const QString &name, const QString &artist)
+    Track libraryTrack(const QString &name, const QString &artist,
+                       const QString &extension = QStringLiteral("flac"),
+                       const QString &codec = QStringLiteral("flac"))
     {
         Track track;
-        track.path = m_root->filePath(QStringLiteral("music/%1.flac").arg(name));
+        track.path = m_root->filePath(QStringLiteral("music/%1.%2").arg(name, extension));
         track.parentDir = m_root->filePath(QStringLiteral("music"));
         track.filename = QFileInfo(track.path).fileName();
         track.title = name;
         track.artistName = track.albumArtistName = artist;
         track.albumTitle = QStringLiteral("Album %1").arg(name);
         track.durationMs = 180000;
-        track.codec = QStringLiteral("flac");
+        track.codec = codec;
         QFile file(track.path);
         if (!file.open(QIODevice::WriteOnly) || file.write("fake playback fixture\n") <= 0) {
             qFatal("cannot write fixture %s", qPrintable(track.path));
@@ -272,11 +489,11 @@ private:
         return m_core->database()->trackForPath(track.path);
     }
 
-    QVector<LibraryTrack> pool(int count, bool sharedArtist = false)
+    QVector<LibraryTrack> pool(int count, bool sharedArtist = false, const QString &prefix = QStringLiteral("pick"))
     {
         QVector<LibraryTrack> library;
         for (int index = 0; index < count; ++index) {
-            const QString name = QStringLiteral("pick-%1").arg(index, 2, 10, QLatin1Char('0'));
+            const QString name = QStringLiteral("%1-%2").arg(prefix).arg(index, 2, 10, QLatin1Char('0'));
             const QString artist = sharedArtist ? QStringLiteral("Shared artist") : QStringLiteral("Artist %1").arg(name);
             LibraryTrack entry;
             entry.track = libraryTrack(name, artist);
@@ -290,23 +507,25 @@ private:
         return library;
     }
 
-    static RadioSession session(const QVector<LibraryTrack> &library, QRandomGenerator *rng)
+    static RadioSession session(const QVector<LibraryTrack> &library, QRandomGenerator *rng,
+                                int exploration = 30)
     {
         QVector<TrackScorer::Candidate> candidates;
         for (const LibraryTrack &entry : library) {
             candidates.push_back(entry.candidate);
         }
         return RadioSession(candidates, {}, {}, QVector<TrackScorer::Candidate>{},
-                            RadioSession::ContextMode::MovingContext, 30, kNowSecs, rng);
+                            RadioSession::ContextMode::MovingContext, exploration, kNowSecs, rng);
     }
 
     // A drifting just-in-time session whose seed is current at the queue end.
-    void startSession(const QVector<LibraryTrack> &library)
+    void startSession(const QVector<LibraryTrack> &library, int exploration = 30)
     {
         m_seed = libraryTrack(QStringLiteral("seed"), QStringLiteral("Seed artist"));
+        m_core->m_radioPickPaths.clear();
         m_core->player()->resetQueue({m_seed}, 0);
         m_rng.seed(kSessionSeed);
-        m_core->m_radioSession = std::make_unique<RadioSession>(session(library, &m_rng));
+        m_core->m_radioSession = std::make_unique<RadioSession>(session(library, &m_rng, exploration));
         m_core->m_radioSessionKind = QStringLiteral("seeded");
         m_core->m_radioSessionSeedPath = m_seed.path;
         m_core->m_radioSessionSeedPaths = {m_seed.path};

@@ -193,7 +193,7 @@ void RadioProfileTest::profileManagementKeepsIndependentHistory()
 void RadioProfileTest::exchangeRoundTrip()
 {
     RadioProfile profile = RadioProfileStore::defaultProfile();
-    profile.name = QString::fromUtf8("Evening 🌙");
+    profile.name = QString::fromUcs4(U"Evening \U0001F319 \U0001D400");
     profile.weights.audioWeight = 4.25;
     profile.sessionDecay = {17, 1.0, 0.35, 0.6};
     QByteArray first;
@@ -238,6 +238,16 @@ void RadioProfileTest::exchangeRejects_data()
         << root(QStringLiteral("name"), QStringLiteral("Default") + QChar(0x200B));
     QTest::newRow("bidi-name")
         << root(QStringLiteral("name"), QStringLiteral("Default") + QChar(0x202E));
+    QTest::newRow("supplementary-tag-language")
+        << root(QStringLiteral("name"), QString::fromUcs4(U"Default\U000E0001"));
+    QTest::newRow("supplementary-tag-letter")
+        << root(QStringLiteral("name"), QString::fromUcs4(U"Default\U000E0041"));
+    QTest::newRow("supplementary-shorthand-format")
+        << root(QStringLiteral("name"), QString::fromUcs4(U"Default\U0001BCA0"));
+    QTest::newRow("unpaired-high-surrogate")
+        << QByteArray(valid).replace("\"Default\"", "\"Default\\uD800\"");
+    QTest::newRow("unpaired-low-surrogate")
+        << QByteArray(valid).replace("\"Default\"", "\"Default\\uDC00\"");
     QTest::newRow("unknown-origin") << root(QStringLiteral("origin"), QStringLiteral("unknown"));
     QTest::newRow("null-weights") << root(QStringLiteral("weights"), QJsonValue(QJsonValue::Null));
     for (const QString &section : {QStringLiteral("weights"), QStringLiteral("sessionDecay")}) {

@@ -18,6 +18,8 @@ struct File {
 using Files = QMap<QString, File>;
 
 muzaiten::domain::CoreResult<Files> read(const CoreStore &core, const Database &config);
+muzaiten::domain::CoreResult<std::optional<File>> readFile(const CoreStore &core, const Database &config,
+    const QString &path);
 std::unique_ptr<FeatureStore> analysis(const FeatureStore &store, const Files &files);
 muzaiten::domain::CoreResult<std::string> observedRecording(const CoreStore &core, const Track &track,
     const std::optional<std::vector<std::string>> &roots);

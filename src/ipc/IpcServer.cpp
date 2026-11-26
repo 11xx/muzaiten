@@ -10,6 +10,10 @@
 
 #include <utility>
 
+#ifdef Q_OS_UNIX
+#include <poll.h>
+#endif
+
 namespace {
 
 // A line is one request; cap the buffer so a misbehaving client cannot grow
@@ -48,12 +52,19 @@ void IpcServer::setHandler(Handler handler)
     m_handler = std::move(handler);
 }
 
-IpcServer::Reply IpcServer::deferReply()
+IpcServer::Reply IpcServer::deferReply(DisconnectHandler onDisconnect)
 {
     if (m_handlerCall == nullptr) {
         return {};
     }
+    const auto order = m_replyOrder.find(m_handlerCall->socket);
+    if (order == m_replyOrder.end()) {
+        return {};
+    }
     m_handlerCall->deferred = true;
+    if (onDisconnect) {
+        order->disconnectHandlers.insert(m_handlerCall->request, std::move(onDisconnect));
+    }
     return [server = QPointer<IpcServer>(this), socket = QPointer<QLocalSocket>(m_handlerCall->socket),
             request = m_handlerCall->request](const QJsonObject &payload) {
         if (server.isNull() || socket.isNull()) {
@@ -68,16 +79,44 @@ QObject *IpcServer::requester() const
     return m_handlerCall ? m_handlerCall->socket : nullptr;
 }
 
+bool IpcServer::isRequesterConnected(const QObject *requester) const
+{
+    const auto *socket = qobject_cast<const QLocalSocket *>(requester);
+    if (socket == nullptr || !m_replyOrder.contains(const_cast<QLocalSocket *>(socket))
+        || socket->state() != QLocalSocket::ConnectedState) {
+        return false;
+    }
+#ifdef Q_OS_UNIX
+    const qintptr descriptor = socket->socketDescriptor();
+    if (descriptor < 0) {
+        return false;
+    }
+    pollfd pfd{};
+    pfd.fd = static_cast<int>(descriptor);
+    pfd.events = 0;
+    if (::poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
+        return false;
+    }
+#endif
+    return true;
+}
+
 void IpcServer::answer(QLocalSocket *socket, quint64 request, const QByteArray &reply)
 {
     const auto order = m_replyOrder.find(socket);
     if (order == m_replyOrder.end() || request < order->nextReply || order->ready.contains(request)) {
         return;
     }
+    order->disconnectHandlers.remove(request);
     order->ready.insert(request, reply);
+    bool wrote = false;
     while (order->ready.contains(order->nextReply)) {
         socket->write(order->ready.take(order->nextReply));
         ++order->nextReply;
+        wrote = true;
+    }
+    if (wrote) {
+        socket->flush();
     }
 }
 
@@ -127,8 +166,13 @@ void IpcServer::onNewConnection()
         connect(socket, &QLocalSocket::readyRead, this, [this, socket]() { onReadyRead(socket); });
         connect(socket, &QLocalSocket::disconnected, this, [this, socket]() {
             m_buffers.remove(socket);
-            m_replyOrder.remove(socket);
+            const ReplyOrder dropped = m_replyOrder.take(socket);
             socket->deleteLater();
+            for (const DisconnectHandler &onDisconnect : dropped.disconnectHandlers) {
+                if (onDisconnect) {
+                    onDisconnect();
+                }
+            }
         });
     }
 }

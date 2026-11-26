@@ -19,10 +19,12 @@
 #include "reco/RadioSession.h"
 #include "scrobble/ListenHistoryStore.h"
 
+#include <QFile>
 #include <QFileInfo>
 #include <QRandomGenerator>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QUrl>
 #include <QUuid>
 
 #include <algorithm>
@@ -146,6 +148,7 @@ struct RadioSources::Selected {
     std::shared_ptr<const muzaiten::domain::HistoryPath> path;
     muzaiten::domain::CoreResult<muzaiten::domain::CoreStore> core;
     std::optional<SelectedRadioLibrary::Files> files;
+    QHash<QString, std::optional<SelectedRadioLibrary::File>> pointFiles;
     std::unique_ptr<FeatureStore> analysis;
     QString readError;
 };
@@ -199,6 +202,27 @@ const SelectedRadioLibrary::Files &RadioSources::localFiles() const
     return *m_selected->files;
 }
 
+const SelectedRadioLibrary::File *RadioSources::localFile(const QString &path) const
+{
+    if (!m_selected || path.isEmpty()) return nullptr;
+    if (m_selected->files) {
+        const auto it = m_selected->files->constFind(path);
+        return it == m_selected->files->cend() ? nullptr : &it.value();
+    }
+    const auto cached = m_selected->pointFiles.constFind(path);
+    if (cached != m_selected->pointFiles.cend()) {
+        return cached.value() ? &(*cached.value()) : nullptr;
+    }
+    std::optional<SelectedRadioLibrary::File> loaded;
+    if (m_selected->core && m_library) {
+        auto result = SelectedRadioLibrary::readFile(*m_selected->core, *m_library, path);
+        if (result) loaded = std::move(*result);
+        else m_selected->readError = QString::fromStdString(result.error().detail);
+    }
+    const auto inserted = m_selected->pointFiles.insert(path, std::move(loaded));
+    return inserted.value() ? &(*inserted.value()) : nullptr;
+}
+
 const FeatureStore *RadioSources::features() const
 {
     if (!m_selected || !m_features) return m_features;
@@ -210,9 +234,8 @@ Track RadioSources::trackForPath(const QString &path) const
 {
     if (path.isEmpty()) return {};
     if (!m_selected) return m_library ? m_library->trackForPath(path) : Track{};
-    const auto &files = localFiles();
-    const auto it = files.constFind(path);
-    return it == files.cend() ? Track{} : it->track;
+    const auto *file = localFile(path);
+    return file ? file->track : Track{};
 }
 
 QVector<Track> RadioSources::randomTracks(int count, const QSet<QString> &excludePaths) const
@@ -311,9 +334,8 @@ QStringList RadioSources::foldedGenresForTrack(const QString &path, const QHash<
                                                const QSet<QString> &ignoredRadioGenres) const
 {
     if (m_selected) {
-        const auto &files = localFiles();
-        const auto file = files.constFind(path);
-        return file == files.cend() ? QStringList{} : canonicalRadioGenres(file->foldedGenres, genreAliases, ignoredRadioGenres);
+        const auto *file = localFile(path);
+        return file == nullptr ? QStringList{} : canonicalRadioGenres(file->foldedGenres, genreAliases, ignoredRadioGenres);
     }
     QStringList genresFolded;
     if (m_library == nullptr) {
@@ -793,36 +815,62 @@ Track RadioSources::bestCopyForPick(const Track &track, const QSet<QString> &blo
 {
     if (m_selected) {
         if (!m_selected->core || track.path.isEmpty() || isExtensionMedia(track.path)) return {};
-        const auto &files = localFiles();
         const auto available = [&](const QString &path) {
-            return files.contains(path) && !blockedPaths.contains(path)
-                && !trackFlag(path, Database::TrackFlag::NeverRadio) && QFileInfo(path).isFile();
+            const auto *entry = localFile(path);
+            return entry != nullptr && !blockedPaths.contains(path)
+                && !SelectedRadioLibrary::flag(*m_selected->core, entry->track,
+                                               SelectedRadioLibrary::RadioAnnotation::NeverRadio)
+                && QFileInfo(path).isFile();
         };
         const auto best = [&](const QStringList &paths, bool usePin) -> Track {
             QVector<QualityRank::Copy> copies;
             QString pinned;
             for (const auto &path : paths) {
                 if (!available(path)) continue;
-                const auto &entry = files[path];
+                const auto *entry = localFile(path);
                 if (usePin && (pinned.isEmpty() || path < pinned) && SelectedRadioLibrary::flag(
-                    *m_selected->core, entry.track, SelectedRadioLibrary::RadioAnnotation::ContentPin))
+                    *m_selected->core, entry->track, SelectedRadioLibrary::RadioAnnotation::ContentPin))
                     pinned = path;
-                copies.push_back(qualityCopyForTrack(entry.track, entry.media));
+                copies.push_back(qualityCopyForTrack(entry->track, entry->media));
             }
             const auto path = QualityRank::bestPath(copies, pinned);
-            return path.isEmpty() ? Track{} : files[path].track;
+            if (path.isEmpty()) return {};
+            const auto *winner = localFile(path);
+            return winner ? winner->track : Track{};
         };
-        if (const auto *store = features()) {
-            const auto group = store->contentGroupForPath(track.path);
-            if (group >= 0) {
-                const auto paths = store->pathsInGroup(group);
+        if (m_selected->files) {
+            if (const auto *store = features()) {
+                const auto group = store->contentGroupForPath(track.path);
+                if (group >= 0) {
+                    const auto paths = store->pathsInGroup(group);
+                    if (paths.size() >= 2) {
+                        auto copy = best(paths, true);
+                        if (!copy.path.isEmpty()) return copy;
+                    }
+                }
+            }
+        } else if (m_features) {
+            if (const auto *entry = localFile(track.path);
+                entry && entry->track.localFile && entry->track.localFile->placementVersion > 0) {
+                const auto paths = m_features->selectedGroupPathsForFile(
+                    {entry->track.path, entry->track.localFile->observed},
+                    [&](const QString &peer) -> std::optional<ScanReadWitness> {
+                        const auto *peerEntry = localFile(peer);
+                        if (!peerEntry || !peerEntry->track.localFile
+                            || peerEntry->track.localFile->placementVersion <= 0) {
+                            return std::nullopt;
+                        }
+                        return peerEntry->track.localFile->observed;
+                    });
                 if (paths.size() >= 2) {
                     auto copy = best(paths, true);
                     if (!copy.path.isEmpty()) return copy;
                 }
             }
         }
-        if (available(track.path)) return files[track.path].track;
+        if (available(track.path)) {
+            if (const auto *entry = localFile(track.path)) return entry->track;
+        }
         const auto recording = track.localCatalogue
             ? track.localCatalogue->recording.toStdString()
             : m_selected->core->observedRecordingForPath(QFile::encodeName(track.path).toStdString()).value_or("");
@@ -832,13 +880,29 @@ Track RadioSources::bestCopyForPick(const Track &track, const QSet<QString> &blo
         // source edge. The catalogue can also contain service listings.
         const auto sources = m_selected->core->recordingSources(recording);
         if (!sources) return {};
-        QSet<QString> ids;
-        for (const auto &source : *sources)
-            if (source.kind == muzaiten::domain::RecordingSourceKind::File)
-                ids.insert(QString::fromStdString(source.id));
         QStringList paths;
-        for (const auto &entry : files)
-            if (ids.contains(entry.track.localFile->id)) paths.push_back(entry.track.path);
+        if (m_selected->files) {
+            QSet<QString> ids;
+            for (const auto &source : *sources)
+                if (source.kind == muzaiten::domain::RecordingSourceKind::File)
+                    ids.insert(QString::fromStdString(source.id));
+            for (const auto &entry : *m_selected->files)
+                if (ids.contains(entry.track.localFile->id)) paths.push_back(entry.track.path);
+        } else {
+            for (const auto &source : *sources) {
+                if (source.kind != muzaiten::domain::RecordingSourceKind::File) continue;
+                const auto locator = m_selected->core->fileLocator(source.id);
+                if (!locator || !*locator || (*locator)->empty()) continue;
+                QString peerPath;
+                if ((*locator)->starts_with("file:")) {
+                    const auto url = QUrl::fromEncoded(QByteArray::fromStdString(**locator), QUrl::StrictMode);
+                    if (url.isLocalFile() && url.host().isEmpty()) peerPath = url.toLocalFile();
+                } else {
+                    peerPath = QFile::decodeName(QByteArray::fromStdString(**locator));
+                }
+                if (!peerPath.isEmpty() && !paths.contains(peerPath)) paths.push_back(peerPath);
+            }
+        }
         return best(paths, false);
     }
 
@@ -1221,6 +1285,7 @@ RestoredRadio prepareRestoredRadio(const RadioSources &sources, const RestoredRa
             sources.genreCountsForArtist(artistName), genreAliases, ignoredRadioGenres);
         QHash<QString, TrackScorer::Affinity> affinities = sources.affinities(resolvedSongKeys);
         const Track representative = ArtistRadio::representativeTrack(artistTracks, affinities);
+        restored.representativePath = representative.path;
         QVector<TrackScorer::Candidate> pool = sources.candidatePool(
             GenreTags::informative(seedGenresFolded), genreAliases, ignoredRadioGenres, resolvedSongKeys,
             representative.path.isEmpty() ? QStringList{} : QStringList{representative.path});

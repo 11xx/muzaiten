@@ -159,51 +159,132 @@ std::optional<Database::TrackFlag> trackFlagFromName(const QString &flag)
 
 // The IPC answer to an artist, mix or taste-seed radio start. Inside an IPC
 // request the answer waits for the start's outcome ("started", the given
-// unavailable word, or "canceled" when a later start or Stop superseded it);
-// a direct call is answered "started" as soon as the start is accepted.
+// unavailable word, or "canceled" when a later start, Stop, client disconnect,
+// or server deadline ended it); a direct call is answered "started" as soon as
+// the start is accepted.
 class DeferredRadioReply {
 public:
-    DeferredRadioReply(IpcServer *ipc, QString key, QString unavailable)
-        : m_reply(ipc != nullptr ? ipc->deferReply() : IpcServer::Reply{})
-        , m_key(std::move(key))
-        , m_unavailable(std::move(unavailable))
+    DeferredRadioReply(QObject *owner, IpcServer *ipc, QString key, QString unavailable,
+                       std::function<void(quint64)> cancelPreparation, int deadlineMs = 0)
+        : m_key(std::move(key))
+        , m_deadlineMs(deadlineMs)
     {
+        if (ipc == nullptr) {
+            return;
+        }
+        auto state = std::make_shared<State>();
+        state->owner = owner;
+        state->ipc = ipc;
+        state->requester = ipc->requester();
+        state->key = m_key;
+        state->unavailable = std::move(unavailable);
+        state->cancelPreparation = std::move(cancelPreparation);
+        state->reply = ipc->deferReply([state]() {
+            state->disconnected = true;
+            state->stopTimer();
+            if (state->cancelPreparation && state->preparationId != 0) {
+                state->cancelPreparation(state->preparationId);
+            }
+        });
+        if (state->reply) {
+            m_state = std::move(state);
+        }
     }
 
     AppCore::RadioStartHooks hooks() const
     {
-        if (!m_reply) {
+        if (!m_state) {
             return {};
         }
         AppCore::RadioStartHooks hooks;
-        hooks.finished = [reply = m_reply, key = m_key, unavailable = m_unavailable](
-                             AppCore::RadioStartOutcome outcome) {
+        hooks.stillAccepted = [state = m_state]() {
+            return !state->disconnected && !state->timedOut && !state->replied
+                && state->ipc != nullptr
+                && state->ipc->isRequesterConnected(state->requester);
+        };
+        hooks.finished = [state = m_state](AppCore::RadioStartOutcome outcome) {
+            state->stopTimer();
+            if (state->replied || state->disconnected || state->timedOut) {
+                return;
+            }
+            state->replied = true;
             QString word = QStringLiteral("started");
             if (outcome == AppCore::RadioStartOutcome::Unavailable) {
-                word = unavailable;
+                word = state->unavailable;
             } else if (outcome == AppCore::RadioStartOutcome::Canceled) {
                 word = QStringLiteral("canceled");
             }
-            reply(QJsonObject{{key, word}});
+            state->reply(QJsonObject{{state->key, word}});
         };
         return hooks;
     }
 
-    QJsonObject accepted() const { return QJsonObject{{m_key, QStringLiteral("started")}}; }
+    QJsonObject accepted(quint64 preparationId) const
+    {
+        if (m_state) {
+            m_state->preparationId = preparationId;
+            if (m_deadlineMs > 0 && m_state->owner != nullptr) {
+                auto *timer = new QTimer(m_state->owner);
+                timer->setSingleShot(true);
+                m_state->timer = timer;
+                QObject::connect(timer, &QTimer::timeout, m_state->owner, [state = m_state]() {
+                    state->stopTimer();
+                    if (state->replied || state->disconnected || state->timedOut) {
+                        return;
+                    }
+                    state->timedOut = true;
+                    state->replied = true;
+                    if (state->cancelPreparation && state->preparationId != 0) {
+                        state->cancelPreparation(state->preparationId);
+                    }
+                    state->reply(QJsonObject{{QStringLiteral("error"),
+                                              QStringLiteral("radio start timed out")}});
+                });
+                timer->start(m_deadlineMs);
+            }
+        }
+        return QJsonObject{{m_key, QStringLiteral("started")}};
+    }
 
     QJsonObject refused(const QString &word) const
     {
         const QJsonObject payload{{m_key, word}};
-        if (m_reply) {
-            m_reply(payload);
+        if (m_state && !m_state->replied) {
+            m_state->stopTimer();
+            m_state->replied = true;
+            m_state->reply(payload);
         }
         return payload;
     }
 
 private:
-    IpcServer::Reply m_reply;
+    struct State {
+        QPointer<QObject> owner;
+        QPointer<IpcServer> ipc;
+        QPointer<QObject> requester;
+        IpcServer::Reply reply;
+        QPointer<QTimer> timer;
+        std::function<void(quint64)> cancelPreparation;
+        QString key;
+        QString unavailable;
+        quint64 preparationId = 0;
+        bool disconnected = false;
+        bool timedOut = false;
+        bool replied = false;
+
+        void stopTimer()
+        {
+            if (timer != nullptr) {
+                timer->stop();
+                timer->deleteLater();
+                timer = nullptr;
+            }
+        }
+    };
+
+    std::shared_ptr<State> m_state;
     QString m_key;
-    QString m_unavailable;
+    int m_deadlineMs = 0;
 };
 
 // Radio settings defaults/limits (plans/music-recommendation-plan.md, "Batch
@@ -2534,7 +2615,10 @@ void AppCore::finishRestoredRadioSession(const RestoredRadioRequest &request, Re
             }
         }
     } else if (restored.session && request.kind == QLatin1String("artist")
-               && sources.tracksForArtist(restored.artistName).isEmpty()) {
+               && (m_selectedHistory
+                   ? (restored.representativePath.isEmpty()
+                      || sources.trackForPath(restored.representativePath).path.isEmpty())
+                   : sources.tracksForArtist(restored.artistName).isEmpty())) {
         restored.session.reset();
         restored.discardReason = QStringLiteral("stale artist session; artist is no longer in the library");
     }
@@ -2593,7 +2677,8 @@ void AppCore::installRadioProvider(bool markPicksAsRadio)
         [this, markPicksAsRadio](int count, const QSet<QString> &excludePaths) {
             return proposeRadioPicks(count, excludePaths, markPicksAsRadio);
         },
-        [this](const Track &pick) { return commitRadioPicks(pick); });
+        [this](const Track &pick) { return commitRadioPicks(pick); },
+        [this](const Track &pick) { return canCommitRadioPick(pick); });
 }
 
 QVector<Track> AppCore::proposeRadioPicks(int count, const QSet<QString> &excludePaths, bool markPicksAsRadio)
@@ -2603,7 +2688,9 @@ QVector<Track> AppCore::proposeRadioPicks(int count, const QSet<QString> &exclud
         return {};
     }
     const auto sources = radioSources();
-    QSet<QString> blockedPaths = sources.flaggedPaths(Database::TrackFlag::NeverRadio);
+    QSet<QString> blockedPaths = m_selectedHistory
+        ? QSet<QString>{}
+        : sources.flaggedPaths(Database::TrackFlag::NeverRadio);
     blockedPaths.unite(excludePaths);
     auto proposed = std::make_unique<RadioSession>(*m_radioSession);
     const quint64 generationBefore = proposed->mutationGeneration();
@@ -2626,16 +2713,21 @@ QVector<Track> AppCore::proposeRadioPicks(int count, const QSet<QString> &exclud
     return {};
 }
 
+bool AppCore::canCommitRadioPick(const Track &pick) const
+{
+    return m_radioProposal.has_value() && m_radioSession
+        && m_radioProposal->sessionRevision == m_radioSessionRevision
+        && std::ranges::any_of(m_radioProposal->picks, [&pick](const Track &track) { return track.path == pick.path; })
+        && (m_database == nullptr || !radioSources().trackFlag(pick.path, Database::TrackFlag::NeverRadio));
+}
+
 bool AppCore::commitRadioPicks(const Track &pick)
 {
     // A proposal is stale once the session changed, or once its pick was
     // excluded from radio after it was drawn.
+    const bool current = canCommitRadioPick(pick);
     std::optional<RadioProposal> proposal = std::exchange(m_radioProposal, std::nullopt);
-    const bool current = proposal.has_value() && m_radioSession
-        && proposal->sessionRevision == m_radioSessionRevision
-        && std::ranges::any_of(proposal->picks, [&pick](const Track &track) { return track.path == pick.path; })
-        && (m_database == nullptr || !radioSources().trackFlag(pick.path, Database::TrackFlag::NeverRadio));
-    if (!current) {
+    if (!current || !proposal.has_value()) {
         return false;
     }
     *m_radioSession = std::move(*proposal->session);
@@ -2837,7 +2929,7 @@ template <typename Result, typename Prepare, typename Finish>
 void AppCore::prepareRadioOnWorker(Prepare prepare, Finish finish)
 {
     auto prepared = std::make_shared<RadioPrepared<Result>>();
-    startRadioWork([paths = radioStorePaths(), prepared, prepare] {
+    startRadioWork([paths = radioStorePaths(), prepared, prepare, workerHook = m_radioPreparationWorkerHook] {
         const RadioWorkerStores stores(paths);
         if (!stores.isOpen()) {
             prepared->error = stores.error();
@@ -2848,6 +2940,7 @@ void AppCore::prepareRadioOnWorker(Prepare prepare, Finish finish)
         prepared->result = prepare(sources);
         prepared->storesOpen = sources.isOpen();
         prepared->error = sources.error();
+        if (workerHook) workerHook();
     }, [this, prepared, finish] {
         if (m_radioPreparationFinishedHook) m_radioPreparationFinishedHook();
         finish(std::move(*prepared));
@@ -2879,6 +2972,11 @@ void AppCore::prepareRadioStartAttempt(Prepare prepare, Usable usable, Install i
                 report(RadioStartOutcome::Canceled);
                 return;
             }
+            if (hooks.stillAccepted && !hooks.stillAccepted()) {
+                cancelRadioStartPreparation(preparationId);
+                report(RadioStartOutcome::Canceled);
+                return;
+            }
             if (!prepared.storesOpen) {
                 qWarning("radio: preparing on the runtime thread; worker stores unavailable: %s",
                          qPrintable(prepared.error));
@@ -2891,6 +2989,11 @@ void AppCore::prepareRadioStartAttempt(Prepare prepare, Usable usable, Install i
             setRadioStartPreparing(false);
             if (!usable(prepared.result)) {
                 report(RadioStartOutcome::Unavailable);
+                return;
+            }
+            if (hooks.stillAccepted && !hooks.stillAccepted()) {
+                cancelRadioStartPreparation(preparationId);
+                report(RadioStartOutcome::Canceled);
                 return;
             }
             m_queueSession->pushQueueSnapshotToBacklog(
@@ -2997,7 +3100,7 @@ bool AppCore::startArtistRadio(const QString &artistName, RadioStartHooks hooks)
         return false;
     }
     const QString trimmedArtist = artistName.trimmed();
-    if (trimmedArtist.isEmpty() || radioSources().tracksForArtist(trimmedArtist).isEmpty()) {
+    if (trimmedArtist.isEmpty() || (!m_selectedHistory && radioSources().tracksForArtist(trimmedArtist).isEmpty())) {
         return false;
     }
     prepareRadioStart<ArtistRadioInputs>(
@@ -3134,7 +3237,9 @@ bool AppCore::startPoolRadio(const QString &mode, const TasteProfile *taste, con
                 return false;
             }
             const auto sources = radioSources();
-            QSet<QString> blocked = sources.flaggedPaths(Database::TrackFlag::NeverRadio);
+            QSet<QString> blocked = m_selectedHistory
+                ? QSet<QString>{}
+                : sources.flaggedPaths(Database::TrackFlag::NeverRadio);
             QVector<Track> livePicks;
             for (const Track &pick : std::as_const(start.picks)) {
                 Track live = m_selectedHistory ? sources.bestCopyForPick(pick, blocked) : resolveRadioPick(pick.path, blocked);
@@ -3190,6 +3295,14 @@ void AppCore::cancelRadioStartPreparation()
 {
     ++m_radioStartPreparationId;
     setRadioStartPreparing(false);
+}
+
+void AppCore::cancelRadioStartPreparation(quint64 preparationId)
+{
+    if (preparationId == 0 || preparationId != m_radioStartPreparationId) {
+        return;
+    }
+    cancelRadioStartPreparation();
 }
 
 void AppCore::stopRadio()
@@ -3781,7 +3894,9 @@ void AppCore::appendRadioBatch(int count)
         }
 
         const auto sources = radioSources();
-        auto blockedPaths = sources.flaggedPaths(Database::TrackFlag::NeverRadio);
+        auto blockedPaths = m_selectedHistory
+            ? QSet<QString>{}
+            : sources.flaggedPaths(Database::TrackFlag::NeverRadio);
         blockedPaths.unite(exclude);
         QStringList orderedPendingPaths;
         const QVector<Track> &liveQueue = m_player->queue();
@@ -4539,16 +4654,31 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
         }
         return QJsonObject{{QStringLiteral("backfill"), result}, {QStringLiteral("service"), service}};
     }
+    const auto deferredRadioTimeoutMs = [&args]() -> int {
+        const QJsonValue value = args.value(QStringLiteral("timeout_ms"));
+        if (!value.isDouble()) {
+            return 0;
+        }
+        const double ms = value.toDouble();
+        if (!std::isfinite(ms) || ms <= 0.0) {
+            return 0;
+        }
+        return static_cast<int>(std::clamp(ms, 100.0, 300000.0));
+    };
+    const auto cancelDeferredRadio = [this](quint64 preparationId) {
+        cancelRadioStartPreparation(preparationId);
+    };
     if (command == QLatin1String("start-taste-radio")) {
         const QString name = args.value(QStringLiteral("name")).toString();
         if (!TasteProfiles::validName(name)) {
             return error(QStringLiteral("start-taste-radio needs a local seed name."));
         }
         const QString unavailable = QStringLiteral("unavailable-taste-seed");
-        DeferredRadioReply reply(m_ipc, QStringLiteral("radio"), unavailable);
+        DeferredRadioReply reply(this, m_ipc, QStringLiteral("radio"), unavailable,
+                                 cancelDeferredRadio, deferredRadioTimeoutMs());
         switch (startTasteRadio(name, reply.hooks())) {
         case TasteRadioStart::Started:
-            return reply.accepted();
+            return reply.accepted(m_radioStartPreparationId);
         case TasteRadioStart::TooLarge:
             return reply.refused(QStringLiteral("taste-seed-too-large"));
         case TasteRadioStart::Unavailable:
@@ -4578,17 +4708,22 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
         if (artist.isEmpty()) {
             return error(QStringLiteral("start-artist-radio needs an \"artist\""));
         }
-        DeferredRadioReply reply(m_ipc, QStringLiteral("radio"), QStringLiteral("unknown-artist"));
-        return startArtistRadio(artist, reply.hooks()) ? reply.accepted()
-                                                       : reply.refused(QStringLiteral("unknown-artist"));
+        DeferredRadioReply reply(this, m_ipc, QStringLiteral("radio"), QStringLiteral("unknown-artist"),
+                                 cancelDeferredRadio, deferredRadioTimeoutMs());
+        return startArtistRadio(artist, reply.hooks())
+            ? reply.accepted(m_radioStartPreparationId)
+            : reply.refused(QStringLiteral("unknown-artist"));
     }
     if (command == QLatin1String("start-mix")) {
         const QString mode = args.value(QStringLiteral("mode")).toString().trimmed().toLower();
         if (!RadioMix::modeFromString(mode)) {
             return QJsonObject{{QStringLiteral("mix"), QStringLiteral("unknown-mode")}};
         }
-        DeferredRadioReply reply(m_ipc, QStringLiteral("mix"), QStringLiteral("empty-pool"));
-        return startMix(mode, reply.hooks()) ? reply.accepted() : reply.refused(QStringLiteral("empty-pool"));
+        DeferredRadioReply reply(this, m_ipc, QStringLiteral("mix"), QStringLiteral("empty-pool"),
+                                 cancelDeferredRadio, deferredRadioTimeoutMs());
+        return startMix(mode, reply.hooks())
+            ? reply.accepted(m_radioStartPreparationId)
+            : reply.refused(QStringLiteral("empty-pool"));
     }
     if (command == QLatin1String("radio-reasons")) {
         QJsonArray picks;

@@ -2625,9 +2625,7 @@ private slots:
         const Track current = makeTrack(QStringLiteral("current.wav"), QStringLiteral("Current"));
         const Track candidateTrack = makeTrack(QStringLiteral("candidate.wav"), QStringLiteral("Candidate"));
         QVERIFY(writeSilentWav(current.path));
-        // The pick's file is deliberately absent, so playback of it never
-        // starts and no track-start save follows to paper over the order the
-        // provider itself writes in.
+        QVERIFY(writeSilentWav(candidateTrack.path));
 
         NavigationFixture coreRuntime;
         QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
@@ -2651,12 +2649,21 @@ private slots:
         core.player()->setRadioActive(true);
         core.installRadioProvider(/*markPicksAsRadio=*/true);
 
+        // Capture the persisted state right after the provider commits the pick
+        // and before currentTrackChanged runs any follow-up save.
+        QString savedAtCommit;
+        const auto inspectAtInject = connect(core.player(), &PlayerCore::aboutToInjectLibraryTrack, this,
+            [&core, &savedAtCommit](const Track &) {
+                savedAtCommit = core.settings()->setting(QStringLiteral("radio.session.state"));
+            });
+
         core.player()->next();
+        disconnect(inspectAtInject);
         QTRY_VERIFY_WITH_TIMEOUT(core.player()->queue().size() == 2, 10000);
         QCOMPARE(core.player()->queue().last().path, candidateTrack.path);
+        QVERIFY(!savedAtCommit.isEmpty());
 
-        const QJsonObject saved = QJsonDocument::fromJson(
-            core.settings()->setting(QStringLiteral("radio.session.state")).toUtf8()).object();
+        const QJsonObject saved = QJsonDocument::fromJson(savedAtCommit.toUtf8()).object();
         QStringList persistedPicks;
         for (const QJsonValue &value : saved.value(QStringLiteral("radioPickPaths")).toArray()) {
             persistedPicks.push_back(value.toString());

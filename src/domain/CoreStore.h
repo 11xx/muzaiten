@@ -313,6 +313,8 @@ struct LocalCatalogueFile {
     musicdata::Value observedReleaseLayout = {};
 };
 
+enum class LocalCatalogueFileLookup { Matched, ManagedUnavailable, NotManaged };
+
 struct LocalEdition {
     musicdata::Value layout;
     MetadataView metadata;
@@ -377,8 +379,15 @@ public:
 
     CoreResult<void> visitLocalCatalogue(const std::optional<std::vector<std::string>> &enabledRoots,
         const std::function<void(LocalCatalogueFile)> &visit, const std::function<bool()> &cancelled) const;
+    CoreResult<LocalCatalogueFileLookup> visitLocalCatalogueFile(std::string_view path,
+        const std::optional<std::vector<std::string>> &enabledRoots,
+        const std::function<void(const LocalDirectoryFile &,
+                                 const std::vector<LocalCatalogueFile::Membership> &)> &visit) const;
     CoreResult<void> visitBridgedLocalFiles(
         const std::function<void(std::string_view file, std::string_view locator, std::string_view recording,
+            const musicdata::Value &columns)> &visit) const;
+    CoreResult<void> visitBridgedLocalFileByPath(std::string_view nativePath,
+        const std::function<void(std::string_view file, std::string_view recording,
             const musicdata::Value &columns)> &visit) const;
     CoreResult<void> visitBridgedLocalFile(std::string_view file, std::string_view nativePath,
         const std::function<void(std::string_view recording, const musicdata::Value &columns)> &visit) const;

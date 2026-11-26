@@ -160,10 +160,17 @@ bool parse(const QByteArray &bytes, RadioProfile *profile, QString *error)
     }
     for (qsizetype i = 0; i < parsed.name.size(); ++i) {
         const QChar ch = parsed.name.at(i);
-        if (ch.isHighSurrogate() && i + 1 < parsed.name.size() && parsed.name.at(i + 1).isLowSurrogate()) {
-            ++i;
-        } else if (ch.category() == QChar::Other_Control
-                   || ch.category() == QChar::Other_Format || ch.isSurrogate()) {
+        char32_t codePoint = ch.unicode();
+        if (ch.isHighSurrogate()) {
+            if (i + 1 >= parsed.name.size() || !parsed.name.at(i + 1).isLowSurrogate()) {
+                return reject(error, QStringLiteral("Profile name contains an invalid character."));
+            }
+            codePoint = QChar::surrogateToUcs4(ch, parsed.name.at(++i));
+        } else if (ch.isLowSurrogate()) {
+            return reject(error, QStringLiteral("Profile name contains an invalid character."));
+        }
+        const QChar::Category category = QChar::category(codePoint);
+        if (category == QChar::Other_Control || category == QChar::Other_Format) {
             return reject(error, QStringLiteral("Profile name contains an invalid character."));
         }
     }

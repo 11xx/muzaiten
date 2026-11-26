@@ -27,6 +27,7 @@ class IpcServer final : public QObject {
 public:
     using Handler = std::function<QJsonObject(const QString &command, const QJsonObject &args)>;
     using Reply = std::function<void(const QJsonObject &payload)>;
+    using DisconnectHandler = std::function<void()>;
 
     explicit IpcServer(QObject *parent = nullptr);
     ~IpcServer() override;
@@ -35,10 +36,14 @@ public:
     // Called by the handler while it runs: the request is answered by the
     // first call of the returned Reply, from any later point on the owning
     // thread, and the handler's return value is discarded. Replies to later
-    // requests on the same connection wait for it. Outside a handler call it
-    // returns an empty Reply.
-    Reply deferReply();
+    // requests on the same connection wait for it. When `onDisconnect` is
+    // given, it runs if the client disconnects before this request is answered.
+    // Outside a handler call it returns an empty Reply.
+    Reply deferReply(DisconnectHandler onDisconnect = {});
     QObject *requester() const;
+    // Returns whether `requester` (from requester()) is still an open, live
+    // client connection able to receive a reply.
+    bool isRequesterConnected(const QObject *requester) const;
 
     // Listens at the given path, taking an
     // atomic per-state lock before removing any stale socket file. False +
@@ -59,6 +64,7 @@ private:
         quint64 nextRequest = 0;
         quint64 nextReply = 0;
         QHash<quint64, QByteArray> ready;
+        QHash<quint64, DisconnectHandler> disconnectHandlers;
     };
     // The request a handler is answering right now; deferReply() reads it.
     struct HandlerCall {

@@ -9,6 +9,7 @@
 #include <QHash>
 #include <QPointer>
 #include <QRandomGenerator>
+#include <QScopeGuard>
 #include <QUrl>
 
 #include <algorithm>
@@ -481,6 +482,7 @@ void PlayerCore::cancelMediaResolution()
     m_pendingServiceStart.reset();
     m_pendingServiceResume.reset();
     m_withdrawnServicePosition.reset();
+    m_pendingRadioCommit.reset();
     const auto start = std::exchange(m_resolveRequest, 0);
     const auto prepared = std::exchange(m_prepareResolveRequest, 0);
     const auto check = std::exchange(m_leaseCheckRequest, 0);
@@ -514,13 +516,19 @@ void PlayerCore::setRandomTrackProvider(RandomTrackProvider provider)
     }
 }
 
-void PlayerCore::setRadioProvider(RandomTrackProvider provider, RadioPickCommit commit)
+void PlayerCore::setRadioProvider(RandomTrackProvider provider, RadioPickCommit commit,
+                                  RadioPickCheck canCommit)
 {
     const bool hadProvider = static_cast<bool>(m_radioTracks);
     const bool hasProvider = static_cast<bool>(provider);
     m_radioTracks = std::move(provider);
     m_commitRadioPick = std::move(commit);
+    m_canCommitRadioPick = std::move(canCommit);
     ++m_providerRevision;
+    if (m_pendingDsdTakeover.active && m_pendingDsdTakeover.radioPick) {
+        m_pendingDsdTakeover.active = false;
+    }
+    m_pendingRadioCommit.reset();
     // Mid-queue active Radio advances linearly without consulting the provider,
     // so replacing one installed provider with another preserves the prepared row.
     const bool activeRadioMidQueueHandled = m_radioActive
@@ -747,6 +755,23 @@ void PlayerCore::startResolvedTrack(const Track &track, const PlayableSource &so
                                    bool startPaused, const PlaybackStartPlan &plan, bool stagedStart,
                                    const PlaybackSessionEvent *durableStart)
 {
+    if (m_pendingRadioCommit) {
+        const PendingRadioCommit pending = *std::exchange(m_pendingRadioCommit, std::nullopt);
+        if (pending.occurrenceId == track.queueOccurrenceId) {
+            if (pending.providerRevision != m_providerRevision
+                || (m_commitRadioPick && !m_commitRadioPick(pending.track))) {
+                if (source.lease.valid() && m_mediaResolver) {
+                    m_mediaResolver->releaseLease(source.lease);
+                }
+                if (durableStart) {
+                    m_sessionTracker->discardDurableStart();
+                }
+                skipCurrentTrack(pending.track.path);
+                return;
+            }
+        }
+    }
+
     m_backend->setOutputMode(plan.action == PlaybackStartPlan::Action::NativeDsd
                                  ? PlaybackBackend::OutputMode::NativeDsd
                                  : PlaybackBackend::OutputMode::Normal,
@@ -787,14 +812,28 @@ void PlayerCore::resolveDsdTakeover(bool accepted)
     if (!accepted) {
         m_skipDsdTakeoverBlock = true;
         emit trackStartSkipped(pending.track, QStringLiteral("DSD device takeover was declined"));
-        skipCurrentTrack();
+        skipCurrentTrack(pending.injectTrack ? pending.track.path : QString());
         return;
     }
 
     PlaybackStartPlan plan;
     plan.action = PlaybackStartPlan::Action::NativeDsd;
     plan.device = pending.device;
-    startTrack(pending.track, pending.playbackPath, pending.notifyScrobbler, pending.startPaused, plan);
+    if (pending.injectTrack) {
+        if (pending.radioPick) {
+            if (pending.providerRevision != m_providerRevision) {
+                return;
+            }
+            if (m_commitRadioPick && !m_commitRadioPick(pending.track)) {
+                skipCurrentTrack(pending.track.path);
+                return;
+            }
+        }
+        commitInjectedLocalTrack(pending.track, pending.playbackPath, pending.notifyScrobbler,
+                                 pending.startPaused, pending.userInitiated, pending.recordHistory, plan);
+    } else {
+        startTrack(pending.track, pending.playbackPath, pending.notifyScrobbler, pending.startPaused, plan);
+    }
     if (pending.seekOnResolve && pending.resumePositionMs > 0) {
         const quint64 transportRequests = m_backend->transportRequests();
         QTimer::singleShot(250, this, [this, pending, transportRequests]() {
@@ -821,53 +860,70 @@ bool PlayerCore::setPendingDsdResumePosition(qint64 positionMs, bool seekOnResol
     return true;
 }
 
-void PlayerCore::skipCurrentTrack()
+void PlayerCore::skipCurrentTrack(const QString &excludePath)
 {
     // This is deliberately not onFinished(): a declined DSD must not be replayed
     // by Repeat One, and an unplayable row should not become shuffle history.
     //
-    // The advance below routes through playAt()→playCurrent(), which may decide
-    // the new row is *also* skippable (a contiguous DSD block past a declined
-    // takeover, a run of unresolvable files) and call back in here. Recursing one
-    // stack frame per skipped track would overflow on a long block — and never
-    // terminate under Repeat All, which always offers another row. Flatten the
-    // cascade into a single loop: a re-entrant call just flags "go again", and a
-    // queue-length guard stops an all-skippable queue instead of spinning.
+    // The advance below routes through playAt()->playCurrent() or
+    // applyInjectedAutoNext(), which may decide the new track is *also*
+    // skippable (a contiguous DSD block past a declined takeover, a run of
+    // unresolvable files) and call back in here. Flatten the cascade into a
+    // single loop: a re-entrant call flags "go again", and separate guards stop
+    // an all-skippable queue or provider instead of spinning.
+    if (!excludePath.isEmpty()) {
+        m_transientExcludePaths.insert(excludePath);
+    }
     if (m_skipInProgress) {
         m_skipPending = true;
         return;
     }
     m_skipInProgress = true;
-    int guard = static_cast<int>(m_queue.size()) + 1;
+    const auto cleanup = qScopeGuard([this] {
+        m_skipInProgress = false;
+        m_skipPending = false;
+        m_transientExcludePaths.clear();
+    });
+    int queueGuard = static_cast<int>(m_queue.size()) + 1;
+    int injectedGuard = 64;
     do {
         m_skipPending = false;
         m_backend->prepareNext({});
-        const AutoNext target = committedAutoNext(decideAutoNext());
+        const AutoNext target = validatedRadioAutoNext(decideAutoNext());
         if (!target.injected.path.isEmpty()) {
-            emit aboutToInjectLibraryTrack(target.injected);
-            m_queue.push_back(queueOccurrence(target.injected, m_queue));
-            ++m_queueRevision;
-            emit queueChanged();
-            playAt(static_cast<int>(m_queue.size()) - 1, true, false, false,
-                   /*userInitiated=*/false);
+            const InjectedAdmission admission = applyInjectedAutoNext(
+                target, /*userInitiated=*/false, /*recordHistory=*/false,
+                /*endSessionAsSkipped=*/false, /*enterSkipCascade=*/false);
+            if (admission == InjectedAdmission::Skipped) {
+                m_skipPending = true;
+            } else if (admission == InjectedAdmission::Declined) {
+                disarmStopAfter(/*restoreGaplessPreparation=*/false);
+                m_pendingStagedStartPath.clear();
+                m_backend->stop();
+                break;
+            }
+            if (m_skipPending && --injectedGuard <= 0) {
+                break;
+            }
         } else if (target.index >= 0 && target.index < m_queue.size()) {
             playAt(target.index, true, false, false, /*userInitiated=*/false);
+            if (m_skipPending && --queueGuard <= 0) {
+                break;
+            }
         } else {
             disarmStopAfter(/*restoreGaplessPreparation=*/false);
             m_pendingStagedStartPath.clear();
             m_backend->stop();
             break;
         }
-    } while (m_skipPending && --guard > 0);
+    } while (m_skipPending);
     // Everything reachable was skippable (e.g. an all-DSD queue under Repeat All
     // with the takeover declined). Stop rather than loop forever.
-    if (m_skipPending && guard <= 0) {
+    if (m_skipPending && (queueGuard <= 0 || injectedGuard <= 0)) {
         disarmStopAfter(/*restoreGaplessPreparation=*/false);
         m_pendingStagedStartPath.clear();
         m_backend->stop();
     }
-    m_skipInProgress = false;
-    m_skipPending = false;
 }
 
 void PlayerCore::next()
@@ -883,8 +939,8 @@ void PlayerCore::next()
     if (m_shuffleMode != ShuffleMode::Off || m_repeatMode == RepeatMode::All || m_radioActive) {
         const AutoNext target = boundaryAutoNext();
         if (target.index >= 0 || !target.injected.path.isEmpty()) {
-            m_sessionTracker->end(PlaybackSessionEvent::EndReason::Skipped);
-            applyAutoNext(target, /*userInitiated=*/true);
+            applyAutoNext(target, /*userInitiated=*/true, ResolvePurpose::Play,
+                          /*endSessionAsSkipped=*/true);
             return;
         }
         // Shuffle cycle exhausted with no repeat: nothing left to advance to.
@@ -1019,6 +1075,7 @@ void PlayerCore::play()
 void PlayerCore::stop()
 {
     ++m_playbackCommandGeneration;
+    m_pendingDsdTakeover.active = false;
     cancelMediaResolution();
     releasePreparedLease();
     releaseActiveLease();
@@ -1376,6 +1433,7 @@ void PlayerCore::removeRows(const QVector<int> &rows)
     }
 
     if (removedCurrent) {
+        m_pendingDsdTakeover.active = false;
         cancelMediaResolution();
         releaseActiveLease();
     }
@@ -1452,6 +1510,7 @@ void PlayerCore::clearKeepingCurrent()
 void PlayerCore::clearAll()
 {
     ++m_playbackCommandGeneration;
+    m_pendingDsdTakeover.active = false;
     cancelMediaResolution();
     releasePreparedLease();
     releaseActiveLease();
@@ -1627,6 +1686,7 @@ bool PlayerCore::applyRatingSync(const QString &path, int effectiveRating0To100)
 void PlayerCore::resetQueue(const QVector<Track> &tracks, int index, int playNextInsertIndex)
 {
     m_backend->stabilizeGaplessHandoff();
+    m_pendingDsdTakeover.active = false;
     cancelMediaResolution();
     releasePreparedLease();
     m_backend->prepareNext({});
@@ -1920,6 +1980,12 @@ void PlayerCore::setRadioActive(bool active)
         return;
     }
     m_radioActive = active;
+    if (!active) {
+        if (m_pendingDsdTakeover.active && m_pendingDsdTakeover.radioPick) {
+            m_pendingDsdTakeover.active = false;
+        }
+        m_pendingRadioCommit.reset();
+    }
     // Deactivating clears only the flag: the queue, shuffle/repeat state and the
     // installed radio provider are left as-is for the owner to tear down.
     emit radioActiveChanged(m_radioActive);
@@ -1959,8 +2025,8 @@ PlayerCore::AutoNext PlayerCore::decideAutoNext(ShufflePull pull)
         if (m_queueIndex + 1 < m_queue.size()) {
             return {m_queueIndex + 1, {}, /*radioPick=*/false, /*radioDecided=*/true};
         }
-        QSet<QString> exclude;
-        exclude.reserve(m_queue.size());
+        QSet<QString> exclude = m_transientExcludePaths;
+        exclude.reserve(m_queue.size() + m_transientExcludePaths.size());
         for (const Track &track : m_queue) {
             exclude.insert(track.path);
         }
@@ -1974,8 +2040,8 @@ PlayerCore::AutoNext PlayerCore::decideAutoNext(ShufflePull pull)
     if (pull == ShufflePull::Roll && m_shuffleMode == ShuffleMode::Library && m_randomTracks
         && m_libraryShufflePercent > 0) {
         if (m_random.bounded(100) < m_libraryShufflePercent) {
-            QSet<QString> exclude;
-            exclude.reserve(m_queue.size());
+            QSet<QString> exclude = m_transientExcludePaths;
+            exclude.reserve(m_queue.size() + m_transientExcludePaths.size());
             for (const Track &track : m_queue) {
                 exclude.insert(track.path);
             }
@@ -1991,8 +2057,8 @@ PlayerCore::AutoNext PlayerCore::decideAutoNext(ShufflePull pull)
     if (pull == ShufflePull::Roll && m_shuffleMode == ShuffleMode::Radio && m_radioTracks
         && m_radioShufflePercent > 0) {
         if (m_random.bounded(100) < m_radioShufflePercent) {
-            QSet<QString> exclude;
-            exclude.reserve(m_queue.size());
+            QSet<QString> exclude = m_transientExcludePaths;
+            exclude.reserve(m_queue.size() + m_transientExcludePaths.size());
             for (const Track &track : m_queue) {
                 exclude.insert(track.path);
             }
@@ -2022,26 +2088,26 @@ PlayerCore::AutoNext PlayerCore::boundaryAutoNext()
     const bool preparedApplies = m_preparedContext && *m_preparedContext == decisionContext();
     m_preparedContext.reset();
     if (!preparedApplies) {
-        return committedAutoNext(decideAutoNext());
+        return validatedRadioAutoNext(decideAutoNext());
     }
     const AutoNext prepared = m_preparedNext;
     if (prepared.injected.path.isEmpty()) {
-        return committedAutoNext(decideAutoNext(ShufflePull::Skip));
+        return validatedRadioAutoNext(decideAutoNext(ShufflePull::Skip));
     }
     const bool pullPlayable = !resolvePath(prepared.injected).isEmpty()
         && std::ranges::none_of(m_queue, [&prepared](const Track &track) {
                return track.path == prepared.injected.path;
            });
-    return committedAutoNext(pullPlayable ? prepared : decideAutoNext());
+    return validatedRadioAutoNext(pullPlayable ? prepared : decideAutoNext());
 }
 
-PlayerCore::AutoNext PlayerCore::committedAutoNext(AutoNext next)
+PlayerCore::AutoNext PlayerCore::validatedRadioAutoNext(AutoNext next)
 {
-    if (!next.radioPick || !m_commitRadioPick || m_commitRadioPick(next.injected)) {
+    if (!next.radioPick || !m_canCommitRadioPick || m_canCommitRadioPick(next.injected)) {
         return next;
     }
     next = decideAutoNext();
-    if (next.radioPick && !m_commitRadioPick(next.injected)) {
+    if (next.radioPick && !m_canCommitRadioPick(next.injected)) {
         return {};
     }
     return next;
@@ -2079,22 +2145,189 @@ int PlayerCore::pickShuffleIndex()
     return candidates.at(m_random.bounded(static_cast<int>(candidates.size())));
 }
 
-void PlayerCore::applyAutoNext(const AutoNext &next, bool userInitiated, ResolvePurpose purpose)
+void PlayerCore::commitInjectedLocalTrack(const Track &track, const QString &playbackPath,
+                                          bool notifyScrobbler, bool startPaused, bool userInitiated,
+                                          bool recordHistory, const PlaybackStartPlan &plan)
 {
-    if (!next.injected.path.isEmpty()) {
-        // Library-wide injection: append the fresh track, then play it. playAt
-        // re-presents, re-prepares and marks it visited. A fresh injection
-        // diverges from any remembered forward trail.
-        emit aboutToInjectLibraryTrack(next.injected);
-        m_queue.push_back(queueOccurrence(next.injected, m_queue));
+    m_transientExcludePaths.clear();
+    const Track occurrence = queueOccurrence(track, m_queue);
+    emit aboutToInjectLibraryTrack(track);
+    m_queue.push_back(occurrence);
+    if (recordHistory) {
         pushHistory(m_queueIndex);
         m_shuffleForward.clear();
-        ++m_queueRevision;
-        emit queueChanged();
-        playAt(static_cast<int>(m_queue.size()) - 1, true, false, false, userInitiated);
+    }
+    ++m_queueRevision;
+    emit queueChanged();
+
+    m_pendingStagedStartPath.clear();
+    ++m_playbackCommandGeneration;
+    cancelMediaResolution();
+    m_startUserInitiated = userInitiated;
+    if (userInitiated) m_resolutionFailures = 0;
+    m_pendingDsdTakeover.active = false;
+    m_queueIndex = static_cast<int>(m_queue.size()) - 1;
+    collapsePlayNextIfStale();
+    const quint64 commandGen = m_playbackCommandGeneration;
+    emit currentIndexChanged(m_queueIndex, userInitiated);
+    emit playNextRangeChanged();
+    if (m_playbackCommandGeneration != commandGen
+        || m_queueIndex < 0 || m_queueIndex >= m_queue.size()
+        || m_queue.at(m_queueIndex).queueOccurrenceId != occurrence.queueOccurrenceId) {
         return;
     }
+    ++m_playbackCommandGeneration;
+    releaseActiveLease();
+    releasePreparedLease();
+    startTrack(m_queue.at(m_queueIndex), playbackPath, notifyScrobbler, startPaused, plan);
+}
+
+PlayerCore::InjectedAdmission PlayerCore::applyInjectedAutoNext(
+    AutoNext next, bool userInitiated, bool recordHistory, bool endSessionAsSkipped,
+    bool enterSkipCascade)
+{
+    const auto failSkipped = [&](const Track &track) {
+        if (endSessionAsSkipped) {
+            m_sessionTracker->end(PlaybackSessionEvent::EndReason::Skipped);
+        }
+        m_transientExcludePaths.insert(track.path);
+        if (enterSkipCascade) {
+            skipCurrentTrack(track.path);
+        }
+        return InjectedAdmission::Skipped;
+    };
+
+    for (int commitAttempt = 0; commitAttempt < 2; ++commitAttempt) {
+        const Track track = next.injected;
+        if (track.path.isEmpty()) {
+            return InjectedAdmission::Declined;
+        }
+
+        if (isExtensionMedia(track.path)) {
+            if (!m_mediaResolver || !MediaRef::fromUri(track.path)) {
+                emit trackUnresolvable(track);
+                return failSkipped(track);
+            }
+            if (endSessionAsSkipped) {
+                m_sessionTracker->end(PlaybackSessionEvent::EndReason::Skipped);
+            }
+            m_transientExcludePaths.clear();
+            const Track occurrence = queueOccurrence(track, m_queue);
+            emit aboutToInjectLibraryTrack(track);
+            m_queue.push_back(occurrence);
+            if (recordHistory) {
+                pushHistory(m_queueIndex);
+                m_shuffleForward.clear();
+            }
+            ++m_queueRevision;
+            emit queueChanged();
+
+            m_pendingStagedStartPath.clear();
+            ++m_playbackCommandGeneration;
+            cancelMediaResolution();
+            m_startUserInitiated = userInitiated;
+            if (userInitiated) m_resolutionFailures = 0;
+            m_pendingDsdTakeover.active = false;
+            if (next.radioPick && m_commitRadioPick) {
+                m_pendingRadioCommit = PendingRadioCommit{occurrence.queueOccurrenceId, track, m_providerRevision};
+            }
+            m_queueIndex = static_cast<int>(m_queue.size()) - 1;
+            collapsePlayNextIfStale();
+            emit currentIndexChanged(m_queueIndex, userInitiated);
+            emit playNextRangeChanged();
+            playCurrent(/*notifyScrobbler=*/true, /*startPaused=*/false, false, ResolvePurpose::Play);
+            return InjectedAdmission::Started;
+        }
+
+        const QString playbackPath = resolvePath(track);
+        if (playbackPath.isEmpty()) {
+            emit trackUnresolvable(track);
+            return failSkipped(track);
+        }
+
+        if (isDsdTrack(track) && m_skipDsdTakeoverBlock) {
+            emit trackStartSkipped(track, QStringLiteral("DSD device takeover was declined for this queue block"));
+            return failSkipped(track);
+        }
+
+        const PlaybackStartPlan plan = m_playbackStartPlanner
+            ? m_playbackStartPlanner(track) : PlaybackStartPlan{};
+        if (plan.action == PlaybackStartPlan::Action::Skip) {
+            emit trackStartSkipped(track, plan.reason);
+            return failSkipped(track);
+        }
+        if (plan.action == PlaybackStartPlan::Action::DeferForDsdTakeover) {
+            if (endSessionAsSkipped) {
+                m_sessionTracker->end(PlaybackSessionEvent::EndReason::Skipped);
+            }
+            ++m_playbackCommandGeneration;
+            cancelMediaResolution();
+            releaseActiveLease();
+            releasePreparedLease();
+            m_startUserInitiated = userInitiated;
+            if (userInitiated) m_resolutionFailures = 0;
+            m_backend->prepareNext({});
+            m_pendingStagedStartPath.clear();
+            m_backend->stop();
+            m_pendingDsdTakeover = {
+                true, track, playbackPath, plan.device,
+                /*notifyScrobbler=*/true, /*startPaused=*/false,
+                /*resumePositionMs=*/0, /*seekOnResolve=*/true,
+                /*injectTrack=*/true, next.radioPick, userInitiated, recordHistory,
+                m_providerRevision
+            };
+            emit dsdTakeoverRequested(track, plan.device);
+            return InjectedAdmission::Deferred;
+        }
+
+        if (next.radioPick && m_commitRadioPick && !m_commitRadioPick(track)) {
+            if (commitAttempt > 0) {
+                return InjectedAdmission::Declined;
+            }
+            AutoNext replacement = decideAutoNext();
+            if (replacement.injected.path.isEmpty()) {
+                if (replacement.index >= 0 && replacement.index < m_queue.size()) {
+                    if (endSessionAsSkipped) {
+                        m_sessionTracker->end(PlaybackSessionEvent::EndReason::Skipped);
+                    }
+                    if (enterSkipCascade) {
+                        applyAutoNext(replacement, userInitiated, ResolvePurpose::Play,
+                                      /*endSessionAsSkipped=*/false);
+                    } else {
+                        playAt(replacement.index, true, false, false, /*userInitiated=*/false);
+                    }
+                    return InjectedAdmission::Started;
+                }
+                return InjectedAdmission::Declined;
+            }
+            next = std::move(replacement);
+            continue;
+        }
+
+        if (endSessionAsSkipped) {
+            m_sessionTracker->end(PlaybackSessionEvent::EndReason::Skipped);
+        }
+        commitInjectedLocalTrack(track, playbackPath, /*notifyScrobbler=*/true,
+                                 /*startPaused=*/false, userInitiated, recordHistory, plan);
+        return InjectedAdmission::Started;
+    }
+    return InjectedAdmission::Declined;
+}
+
+bool PlayerCore::applyAutoNext(const AutoNext &next, bool userInitiated, ResolvePurpose purpose,
+                               bool endSessionAsSkipped)
+{
+    if (!next.injected.path.isEmpty()) {
+        // Library-wide or radio injection: run admission checks before
+        // committing radio state or appending the track to the queue.
+        return applyInjectedAutoNext(next, userInitiated, /*recordHistory=*/true,
+                                     endSessionAsSkipped, /*enterSkipCascade=*/true)
+            != InjectedAdmission::Declined;
+    }
     if (next.index >= 0 && next.index < m_queue.size()) {
+        if (endSessionAsSkipped) {
+            m_sessionTracker->end(PlaybackSessionEvent::EndReason::Skipped);
+        }
         // A plain non-shuffle step to the very next row consumes the play-next
         // region in order; every other move (shuffle pick, remembered retrace,
         // repeat-all wrap) is a jump that must collapse the region so the rows it
@@ -2105,7 +2338,9 @@ void PlayerCore::applyAutoNext(const AutoNext &next, bool userInitiated, Resolve
             m_playNextInsertIndex = -1;
         }
         playAt(next.index, true, false, false, userInitiated, purpose);
+        return true;
     }
+    return false;
 }
 
 void PlayerCore::markVisited(int index)
@@ -2422,13 +2657,15 @@ void PlayerCore::finishCurrentTrack(std::optional<PreResolvedAutoNext> preResolv
                        return track.path == preResolved->target.injected.path;
                    })));
     const AutoNext target = preResolvedCurrent
-        ? committedAutoNext(std::move(preResolved->target))
+        ? validatedRadioAutoNext(std::move(preResolved->target))
         : boundaryAutoNext();
     if (target.index >= 0 || !target.injected.path.isEmpty()) {
         const bool service = target.injected.path.isEmpty() && target.index >= 0 && target.index < m_queue.size()
             && isExtensionMedia(m_queue.at(target.index).path);
-        applyAutoNext(target, /*userInitiated=*/false, service ? ResolvePurpose::Revalidate : ResolvePurpose::Play);
-        return;
+        if (applyAutoNext(target, /*userInitiated=*/false,
+                          service ? ResolvePurpose::Revalidate : ResolvePurpose::Play)) {
+            return;
+        }
     }
     // End of queue: tear the pipeline down so hasSource() is false and
     // the output device is freed. A later Play will restart cleanly.

@@ -50,11 +50,15 @@ public:
     // Supplies up to `count` library tracks for library-wide shuffle, excluding
     // anything already in the queue. Keeps PlayerCore free of any DB dependency.
     using RandomTrackProvider = std::function<QVector<Track>(int count, const QSet<QString> &excludePaths)>;
-    // Accepts or declines a radio pick right before it enters the queue. A
-    // radio provider's picks are proposals until then, so a pick that never
-    // plays leaves nothing behind; the owner declines one proposed against
-    // session state that has since changed.
+    // Accepts or declines a radio pick once playback admission succeeds and
+    // right before it enters the queue. A radio provider's picks are proposals
+    // until then, so a pick that is skipped, declined, superseded, or
+    // unresolvable leaves nothing behind; the owner declines one proposed
+    // against session state that has since changed.
     using RadioPickCommit = std::function<bool(const Track &pick)>;
+    // Non-mutating check of whether a proposed radio pick still matches the
+    // owner's session state before playback admission inspects it.
+    using RadioPickCheck = std::function<bool(const Track &pick)>;
 
     // The app decides whether a track can start normally, needs native DSD
     // output, or must wait for a user-confirmed device takeover. The decision
@@ -106,10 +110,13 @@ public:
     void setRandomTrackProvider(RandomTrackProvider provider);
     // Radio's recommendation-driven provider. Explicit Start Radio consults it
     // while radioActive(); ambient Radio shuffle consults it for taste-aware
-    // library pulls while radioActive() remains false. Each pick is committed
-    // through `commit` before it is queued; without one, every pick is
-    // accepted. The next boundary decides afresh with the installed provider.
-    void setRadioProvider(RandomTrackProvider provider, RadioPickCommit commit = {});
+    // library pulls while radioActive() remains false. When `canCommit` is set,
+    // stale proposals are replaced before playback admission runs; each admitted
+    // pick is committed through `commit` right before playback begins (without
+    // one, every pick is accepted). The next boundary decides afresh with the
+    // installed provider.
+    void setRadioProvider(RandomTrackProvider provider, RadioPickCommit commit = {},
+                          RadioPickCheck canCommit = {});
     void setPlaybackStartPlanner(PlaybackStartPlanner planner) { m_playbackStartPlanner = std::move(planner); }
 
     const QVector<Track> &queue() const { return m_queue; }
@@ -287,11 +294,19 @@ private:
     // keeps to the queue (re-picking a shuffled row), so each step rolls the
     // pull chance and asks a provider once. Otherwise it decides afresh.
     AutoNext boundaryAutoNext();
-    // Commits a radio pick before it is queued. A declined pick is replaced by
-    // a fresh decision; a second decline ends the advance.
-    AutoNext committedAutoNext(AutoNext next);
+    // Replaces a stale radio proposal before playback admission runs when
+    // m_canCommitRadioPick is installed; a second stale pick ends the advance.
+    AutoNext validatedRadioAutoNext(AutoNext next);
     int pickShuffleIndex();
-    void applyAutoNext(const AutoNext &next, bool userInitiated, ResolvePurpose purpose = ResolvePurpose::Play);
+    enum class InjectedAdmission { Started, Deferred, Skipped, Declined };
+    InjectedAdmission applyInjectedAutoNext(AutoNext next, bool userInitiated, bool recordHistory,
+                                            bool endSessionAsSkipped, bool enterSkipCascade);
+    void commitInjectedLocalTrack(const Track &track, const QString &playbackPath,
+                                  bool notifyScrobbler, bool startPaused, bool userInitiated,
+                                  bool recordHistory, const PlaybackStartPlan &plan);
+    bool applyAutoNext(const AutoNext &next, bool userInitiated,
+                       ResolvePurpose purpose = ResolvePurpose::Play,
+                       bool endSessionAsSkipped = false);
     void markVisited(int index);
     void pushHistory(int index);
     // Records a forward auto-advance from `fromIndex` to `toIndex`: pushes the
@@ -331,7 +346,7 @@ private:
     void onLeaseInvalidated(const QString &extensionId, const QString &leaseId, const QString &reason);
     qint64 nowMs() const;
     bool sourceUsable(const PlayableSource &source) const;
-    void skipCurrentTrack();
+    void skipCurrentTrack(const QString &excludePath = {});
     void collapsePlayNextIfStale();
     void scheduleStopAfterDeadlineWakeup();
     void handleStopAfterDeadlineWakeup();
@@ -395,6 +410,7 @@ private:
     RandomTrackProvider m_randomTracks;
     RandomTrackProvider m_radioTracks;
     RadioPickCommit m_commitRadioPick;
+    RadioPickCheck m_canCommitRadioPick;
     PlaybackStartPlanner m_playbackStartPlanner;
     QVector<Track> m_queue;
     int m_queueIndex = -1;
@@ -441,8 +457,22 @@ private:
         bool startPaused = false;
         qint64 resumePositionMs = 0;
         bool seekOnResolve = true;
+        bool injectTrack = false;
+        bool radioPick = false;
+        bool userInitiated = false;
+        bool recordHistory = true;
+        quint64 providerRevision = 0;
     };
     PendingDsdTakeover m_pendingDsdTakeover;
+    struct PendingRadioCommit {
+        QString occurrenceId;
+        Track track;
+        quint64 providerRevision = 0;
+    };
+    std::optional<PendingRadioCommit> m_pendingRadioCommit;
+    // Unqueued tracks rejected during the current skip cascade, excluded from
+    // subsequent provider proposals until admission succeeds or the cascade ends.
+    QSet<QString> m_transientExcludePaths;
     // Set after a declined/timed-out prompt. Native DSD tracks are then skipped
     // without further prompts until any track has successfully started.
     bool m_skipDsdTakeoverBlock = false;

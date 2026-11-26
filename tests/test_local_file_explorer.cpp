@@ -489,6 +489,39 @@ std::atomic<int> legacyHistoryStatements = 0;
 std::atomic_bool traceLegacyRadio = false;
 std::atomic<int> legacyRadioStatements = 0;
 std::atomic<int> legacyRadioShapeColumns = 0;
+struct RadioRuntimeTrace {
+    std::atomic<bool> measure = false;
+    std::atomic<int> runtimeCoreStatements = 0;
+    std::atomic<int> runtimeDataRows = 0;
+    std::atomic<int> runtimeFileRows = 0;
+    std::atomic<int> runtimeSourceGroupRows = 0;
+    std::atomic<int> runtimeCatalogueScans = 0;
+    std::atomic<int> workerCoreRows = 0;
+    std::mutex mutex;
+    QHash<QByteArray, int> runtimeRowsBySql;
+
+    void reset()
+    {
+        runtimeCoreStatements = 0;
+        runtimeDataRows = 0;
+        runtimeFileRows = 0;
+        runtimeSourceGroupRows = 0;
+        runtimeCatalogueScans = 0;
+        workerCoreRows = 0;
+        std::scoped_lock lock(mutex);
+        runtimeRowsBySql.clear();
+    }
+
+    QString summary()
+    {
+        std::scoped_lock lock(mutex);
+        QStringList parts;
+        for (auto it = runtimeRowsBySql.cbegin(); it != runtimeRowsBySql.cend(); ++it) {
+            parts.push_back(QStringLiteral("%1x %2").arg(it.value()).arg(QString::fromUtf8(it.key().left(120))));
+        }
+        return parts.join(QStringLiteral(" | "));
+    }
+} radioRuntimeTrace;
 std::atomic_bool pauseQueueAnnotationRead = false;
 QSemaphore queueAnnotationEntered, queueAnnotationRelease;
 std::atomic_bool pauseRatingWrite = false;
@@ -647,6 +680,40 @@ int traceDirectory(unsigned event, void *context, void *statement, void *)
             (void)catalogueTrace.release.tryAcquire(1, 10000);
         }
     }
+    if (radioRuntimeTrace.measure && QByteArrayView(sqlite3_db_filename(db, "main")).endsWith("/core.sqlite")) {
+        const QString threadName = QThread::currentThread()->objectName();
+        const bool isRuntime = threadName == u"muzaiten-runtime"_s;
+        const bool isRadioWorker = threadName == u"muzaiten-radio"_s;
+        if (isRuntime) {
+            if (event == SQLITE_TRACE_PROFILE) {
+                ++radioRuntimeTrace.runtimeCoreStatements;
+                if (query.startsWith("SELECT r.absolute_path,p.relative_path,i.public_id")
+                    || query == "SELECT canonical,body FROM ops_source_group"
+                    || (query.contains("FROM ops_file_root r") && query.contains("CROSS JOIN ops_file_placement p")
+                        && !query.contains("WHERE r.absolute_path=?1"))) {
+                    ++radioRuntimeTrace.runtimeCatalogueScans;
+                }
+            } else if (event == SQLITE_TRACE_ROW) {
+                if (!query.isEmpty() && !query.startsWith("PRAGMA ")
+                    && !query.startsWith("SELECT sql FROM sqlite_master")) {
+                    ++radioRuntimeTrace.runtimeDataRows;
+                    if (query.contains("ops_file_placement") || query.contains("ops_file_capture")) {
+                        ++radioRuntimeTrace.runtimeFileRows;
+                    }
+                    if (query.contains("ops_source_group")) {
+                        ++radioRuntimeTrace.runtimeSourceGroupRows;
+                    }
+                    std::scoped_lock lock(radioRuntimeTrace.mutex);
+                    radioRuntimeTrace.runtimeRowsBySql[QByteArray(query.data(), query.size())] += 1;
+                }
+            }
+        } else if (isRadioWorker && event == SQLITE_TRACE_ROW) {
+            if (!query.isEmpty() && !query.startsWith("PRAGMA ")
+                && !query.startsWith("SELECT sql FROM sqlite_master")) {
+                ++radioRuntimeTrace.workerCoreRows;
+            }
+        }
+    }
     if (catalogueTrace.measure && QByteArrayView(sqlite3_db_filename(db, "main")).endsWith("/core.sqlite")) {
         if (event == SQLITE_TRACE_PROFILE) {
             ++catalogueTrace.sql;
@@ -741,6 +808,7 @@ private slots:
     void coreFlagsParity();
     void portableTrackAnnotationsRequireAcceptedFile();
     void coreRadioParity();
+    void coreRadioRuntimePointLookups();
     void portableControls();
     void portableImportDesktop_data();
     void portableImportDesktop();
@@ -6340,6 +6408,205 @@ void LocalFileExplorerTest::coreRadioParity()
     QVERIFY(!QFileInfo::exists(stores.history(false).path()));
     QCOMPARE(legacyHistoryStatements.load(), 0);
     QCOMPARE(legacyRadioStatements.load(), legacyRadioShapeColumns.load());
+}
+
+void LocalFileExplorerTest::coreRadioRuntimePointLookups()
+{
+    QTemporaryDir state, media;
+    QVERIFY(state.isValid() && media.isValid());
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+    const auto stores = StoreGeneration::select();
+    const auto generation = domain::GenerationId::mint();
+    const auto pair = domain::HistoryPath::checked(stores.profile(), generation);
+    QVERIFY(pair && initializePair(stores.profile(), generation));
+
+    constexpr int kArtists = 12;
+    constexpr int kTracksPerArtist = 10;
+    constexpr int kTotalTracks = kArtists * kTracksPerArtist;
+    QStringList allPaths;
+    allPaths.reserve(kTotalTracks);
+    QString seedPath;
+    for (int artist = 0; artist < kArtists; ++artist) {
+        const auto artistStr = QStringLiteral("Runtime Artist %1").arg(artist).toStdString();
+        const auto genreStr = (artist % 2 == 0) ? "Rock" : "Jazz";
+        for (int number = 0; number < kTracksPerArtist; ++number) {
+            const auto path = media.filePath(QStringLiteral("a%1-t%2.wav").arg(artist).arg(number));
+            const auto title = QStringLiteral("Track %1-%2").arg(artist).arg(number).toStdString();
+            QVERIFY(taggedAudio(path, nullptr, title.c_str()));
+            TagLib::FileRef tagged(QFile::encodeName(path).constData(), false);
+            QVERIFY(!tagged.isNull());
+            auto properties = tagged.file()->properties();
+            properties.replace("ARTIST", TagLib::String(artistStr));
+            properties.replace("ALBUMARTIST", TagLib::String(artistStr));
+            properties.replace("ALBUM", TagLib::String(QStringLiteral("Album %1").arg(artist).toStdString()));
+            properties.replace("GENRE", TagLib::String(genreStr));
+            QVERIFY(tagged.file()->setProperties(properties).isEmpty() && tagged.file()->save());
+            if (artist == 0 && number == 0) seedPath = path;
+            allPaths.push_back(path);
+        }
+    }
+    QVERIFY(!seedPath.isEmpty());
+
+    const auto factory = [] { return new RuntimeTest::InertPlayback; };
+    {
+        NavigationFixture desktop(factory, RuntimeHost::Mode::Threaded);
+        QVERIFY2(desktop.start({}, 10000, &generation), qPrintable(desktop.startupError()));
+        QVERIFY(awaitScan(desktop, media.path()));
+        QVERIFY(desktop.shutdown());
+    }
+
+    // Point lookup parity with SelectedRadioLibrary::read.
+    {
+        Database config(u"point-lookup-parity"_s);
+        QVERIFY(config.open(stores.library(false).path()));
+        const auto core = domain::CoreStore::open(pair->corePath());
+        QVERIFY(core);
+        const auto full = SelectedRadioLibrary::read(*core, config);
+        QVERIFY(full);
+        QCOMPARE(full->size(), kTotalTracks);
+        const auto point = SelectedRadioLibrary::readFile(*core, config, seedPath);
+        QVERIFY(point && point->has_value());
+        const auto expected = full->value(seedPath);
+        QCOMPARE((*point)->track.path, expected.track.path);
+        QCOMPARE((*point)->track.albumArtistName, expected.track.albumArtistName);
+        QCOMPARE((*point)->track.localFile->id, expected.track.localFile->id);
+        QCOMPARE((*point)->track.localCatalogue->observedRecording, expected.track.localCatalogue->observedRecording);
+        QCOMPARE((*point)->track.localCatalogue->recording, expected.track.localCatalogue->recording);
+        QCOMPARE((*point)->foldedGenres, expected.foldedGenres);
+        const auto missing = SelectedRadioLibrary::readFile(*core, config, media.filePath(u"missing.wav"_s));
+        QVERIFY(missing && !missing->has_value());
+    }
+
+    sqlite3_auto_extension(instrument);
+    const QScopeGuard tracing([] {
+        radioRuntimeTrace.measure = false;
+        sqlite3_cancel_auto_extension(instrument);
+    });
+
+    NavigationFixture desktop(factory, RuntimeHost::Mode::Threaded);
+    QVERIFY2(desktop.start({}, 10000, &generation), qPrintable(desktop.startupError()));
+    QVERIFY(radioQuery(desktop, [](AppCore &core) {
+        core.setRadioBatchSize(5);
+        return true;
+    }));
+
+    // 1. Seeded start + completion + opening batch append: zero catalogue scans
+    // on the runtime thread while the worker performs the full library read.
+    radioRuntimeTrace.reset();
+    radioRuntimeTrace.measure = true;
+    QVERIFY(radioQuery(desktop, [seedPath](AppCore &core) { return core.startRadio(seedPath); }));
+    QVERIFY(QTest::qWaitFor([&] {
+        return radioQuery(desktop, [](AppCore &core) {
+            return core.player()->radioActive() && !core.radioLoading() && core.player()->queue().size() == 5;
+        });
+    }, 10000));
+    radioRuntimeTrace.measure = false;
+    QCOMPARE(radioRuntimeTrace.runtimeCatalogueScans.load(), 0);
+    QVERIFY2(radioRuntimeTrace.runtimeFileRows.load() <= 16,
+             qPrintable(QStringLiteral("seeded runtimeFileRows=%1 queries=%2")
+                            .arg(radioRuntimeTrace.runtimeFileRows.load()).arg(radioRuntimeTrace.summary())));
+    QVERIFY2(radioRuntimeTrace.runtimeSourceGroupRows.load() <= 16,
+             qPrintable(QStringLiteral("seeded runtimeSourceGroupRows=%1 queries=%2")
+                            .arg(radioRuntimeTrace.runtimeSourceGroupRows.load()).arg(radioRuntimeTrace.summary())));
+    QVERIFY2(radioRuntimeTrace.runtimeDataRows.load() < kTotalTracks,
+             qPrintable(QStringLiteral("runtimeDataRows=%1 totalTracks=%2 queries=%3")
+                            .arg(radioRuntimeTrace.runtimeDataRows.load())
+                            .arg(kTotalTracks)
+                            .arg(radioRuntimeTrace.summary())));
+    QVERIFY2(radioRuntimeTrace.workerCoreRows.load() >= kTotalTracks,
+             qPrintable(QStringLiteral("workerCoreRows=%1").arg(radioRuntimeTrace.workerCoreRows.load())));
+
+    // 2. Artist radio start (found): zero catalogue scans on the runtime thread.
+    radioRuntimeTrace.reset();
+    radioRuntimeTrace.measure = true;
+    auto artistOutcome = std::make_shared<std::atomic<int>>(-1);
+    QVERIFY(radioQuery(desktop, [artistOutcome](AppCore &core) {
+        AppCore::RadioStartHooks hooks;
+        hooks.finished = [artistOutcome](AppCore::RadioStartOutcome outcome) {
+            artistOutcome->store(static_cast<int>(outcome));
+        };
+        return core.startArtistRadio(u"Runtime Artist 3"_s, std::move(hooks));
+    }));
+    QVERIFY(QTest::qWaitFor([&] {
+        return artistOutcome->load() >= 0 && radioQuery(desktop, [](AppCore &core) {
+            return !core.radioLoading() && core.player()->queue().size() >= 1;
+        });
+    }, 10000));
+    radioRuntimeTrace.measure = false;
+    QCOMPARE(artistOutcome->load(), static_cast<int>(AppCore::RadioStartOutcome::Started));
+    QCOMPARE(radioRuntimeTrace.runtimeCatalogueScans.load(), 0);
+    QVERIFY2(radioRuntimeTrace.runtimeFileRows.load() <= 16,
+             qPrintable(QStringLiteral("artist runtimeFileRows=%1 queries=%2")
+                            .arg(radioRuntimeTrace.runtimeFileRows.load()).arg(radioRuntimeTrace.summary())));
+    QVERIFY2(radioRuntimeTrace.runtimeSourceGroupRows.load() <= 16,
+             qPrintable(QStringLiteral("artist runtimeSourceGroupRows=%1 queries=%2")
+                            .arg(radioRuntimeTrace.runtimeSourceGroupRows.load()).arg(radioRuntimeTrace.summary())));
+    QVERIFY2(radioRuntimeTrace.runtimeDataRows.load() < kTotalTracks,
+             qPrintable(QStringLiteral("artist runtimeDataRows=%1 queries=%2")
+                            .arg(radioRuntimeTrace.runtimeDataRows.load()).arg(radioRuntimeTrace.summary())));
+    QVERIFY2(radioRuntimeTrace.workerCoreRows.load() >= kTotalTracks,
+             qPrintable(QStringLiteral("artist workerCoreRows=%1").arg(radioRuntimeTrace.workerCoreRows.load())));
+    QCOMPARE(radioQuery(desktop, [](AppCore &core) {
+        return core.player()->queue().first().albumArtistName;
+    }), u"Runtime Artist 3"_s);
+
+    // 3. Artist radio start (unknown artist): deferred to worker without a
+    // runtime-thread catalogue scan and finishes Unavailable cleanly.
+    radioRuntimeTrace.reset();
+    radioRuntimeTrace.measure = true;
+    auto missingOutcome = std::make_shared<std::atomic<int>>(-1);
+    QVERIFY(radioQuery(desktop, [missingOutcome](AppCore &core) {
+        AppCore::RadioStartHooks hooks;
+        hooks.finished = [missingOutcome](AppCore::RadioStartOutcome outcome) {
+            missingOutcome->store(static_cast<int>(outcome));
+        };
+        return core.startArtistRadio(u"Unknown Runtime Artist"_s, std::move(hooks));
+    }));
+    QVERIFY(QTest::qWaitFor([&] { return missingOutcome->load() >= 0; }, 10000));
+    radioRuntimeTrace.measure = false;
+    QCOMPARE(missingOutcome->load(), static_cast<int>(AppCore::RadioStartOutcome::Unavailable));
+    QCOMPARE(radioRuntimeTrace.runtimeCatalogueScans.load(), 0);
+    QCOMPARE(radioRuntimeTrace.runtimeFileRows.load(), 0);
+    QCOMPARE(radioRuntimeTrace.runtimeSourceGroupRows.load(), 0);
+    QVERIFY2(radioRuntimeTrace.runtimeDataRows.load() < 20,
+             qPrintable(QStringLiteral("missing artist runtimeDataRows=%1 queries=%2")
+                            .arg(radioRuntimeTrace.runtimeDataRows.load()).arg(radioRuntimeTrace.summary())));
+    QVERIFY2(radioRuntimeTrace.workerCoreRows.load() >= kTotalTracks,
+             qPrintable(QStringLiteral("missing artist workerCoreRows=%1").arg(radioRuntimeTrace.workerCoreRows.load())));
+
+    // 4. JIT pick proposal + commit (batchSize == 1): stays point-lookup on the
+    // runtime thread without materializing the catalogue.
+    QVERIFY(radioQuery(desktop, [](AppCore &core) {
+        core.stopRadio();
+        core.setRadioBatchSize(1);
+        return true;
+    }));
+    radioRuntimeTrace.reset();
+    radioRuntimeTrace.measure = true;
+    QVERIFY(radioQuery(desktop, [seedPath](AppCore &core) { return core.startRadio(seedPath); }));
+    QVERIFY(QTest::qWaitFor([&] {
+        return radioQuery(desktop, [](AppCore &core) {
+            return core.player()->radioActive() && !core.radioLoading();
+        });
+    }, 10000));
+    QVERIFY(radioQuery(desktop, [](AppCore &core) {
+        core.player()->next();
+        return core.player()->queue().size() == 2;
+    }));
+    radioRuntimeTrace.measure = false;
+    QCOMPARE(radioRuntimeTrace.runtimeCatalogueScans.load(), 0);
+    QVERIFY2(radioRuntimeTrace.runtimeFileRows.load() <= 16,
+             qPrintable(QStringLiteral("jit runtimeFileRows=%1 queries=%2")
+                            .arg(radioRuntimeTrace.runtimeFileRows.load()).arg(radioRuntimeTrace.summary())));
+    QVERIFY2(radioRuntimeTrace.runtimeSourceGroupRows.load() <= 16,
+             qPrintable(QStringLiteral("jit runtimeSourceGroupRows=%1 queries=%2")
+                            .arg(radioRuntimeTrace.runtimeSourceGroupRows.load()).arg(radioRuntimeTrace.summary())));
+    QVERIFY2(radioRuntimeTrace.runtimeDataRows.load() < kTotalTracks,
+             qPrintable(QStringLiteral("jit runtimeDataRows=%1 queries=%2")
+                            .arg(radioRuntimeTrace.runtimeDataRows.load()).arg(radioRuntimeTrace.summary())));
+    QVERIFY2(radioRuntimeTrace.workerCoreRows.load() >= kTotalTracks,
+             qPrintable(QStringLiteral("jit workerCoreRows=%1").arg(radioRuntimeTrace.workerCoreRows.load())));
+    QVERIFY(desktop.shutdown());
 }
 
 void LocalFileExplorerTest::coreHistoryParity()

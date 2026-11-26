@@ -10,7 +10,9 @@
 #include <QStringList>
 #include <QVector>
 
+#include <functional>
 #include <memory>
+#include <optional>
 
 class FeatureStore final {
 public:
@@ -65,6 +67,10 @@ public:
     // Owns a read snapshot of the analysis store and the qualified paths in
     // one selected catalogue cut. Open a new view for the next request.
     std::unique_ptr<FeatureStore> forSelectedFiles(const QList<SelectedFile> &files) const;
+    // Resolves the qualified content-group peers for a single selected file
+    // without scanning the entire library.
+    QStringList selectedGroupPathsForFile(const SelectedFile &file,
+        const std::function<std::optional<ScanReadWitness>(const QString &)> &witnessForPath) const;
     ~FeatureStore();
 
     FeatureStore(const FeatureStore &) = delete;

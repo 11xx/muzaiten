@@ -293,6 +293,79 @@ std::unique_ptr<FeatureStore> FeatureStore::forSelectedFiles(const QList<Selecte
     return view;
 }
 
+QStringList FeatureStore::selectedGroupPathsForFile(const SelectedFile &file,
+    const std::function<std::optional<ScanReadWitness>(const QString &)> &witnessForPath) const
+{
+    MUZAITEN_ASSERT_NOT_GUI("FeatureStore::selectedGroupPathsForFile");
+    if (!isOpen() || m_schemaVersion != maximumSchemaVersion
+        || !hasTable(m_db, QStringLiteral("analysis_file_sources"))) {
+        return {};
+    }
+    const auto live = AnalysisSource::observe(file.path);
+    if (!live || *live != file.captured) {
+        return {};
+    }
+    const auto qualifiedGroup = [&](SqlUtil::Query &query, const QString &key, const QString &version) {
+        query.bindValue(0, key);
+        if (!query.exec()) return qint64{-1};
+        qint64 group = -1;
+        while (query.next()) {
+            const auto candidate = query.value(0).toLongLong();
+            const auto contentKey = query.value(2).toString();
+            const bool sameVersion = query.value(1).toString() == query.value(3).toString();
+            const bool sameContent = !contentKey.isEmpty() && contentKey == query.value(4).toString();
+            if ((!version.isEmpty() && query.value(1).toString() != version) || (!sameVersion && !sameContent)) continue;
+            if (group >= 0 && candidate != group) return qint64{-1};
+            group = candidate;
+        }
+        return group;
+    };
+    const auto statement = QStringLiteral(
+        "SELECT f.content_group_id, member.file_version, member.content_key, source.file_version, source.content_key"
+        " FROM analysis_file_sources member JOIN files f ON f.path = member.path")
+        + representativeJoin(QStringLiteral("f.content_group_id"))
+        + QStringLiteral(" WHERE f.status = 'ok' AND member.%1 = ?");
+    SqlUtil::Query byPath(m_db), byContent(m_db);
+    if (!byPath.prepare(statement.arg(QStringLiteral("path")))
+        || !byContent.prepare(statement.arg(QStringLiteral("content_key")))) {
+        return {};
+    }
+    qint64 budget = 4 * AnalysisSource::maxFileBytes;
+    SqlUtil::Query indexedContent(m_db);
+    const bool matchMoves = indexedContent.exec(QStringLiteral(
+        "SELECT 1 FROM analysis_file_sources WHERE content_key IS NOT NULL LIMIT 1")) && indexedContent.next();
+
+    const auto qualify = [&](const QString &path, const ScanReadWitness &captured) -> qint64 {
+        const auto observed = path == file.path ? live : AnalysisSource::observe(path);
+        if (!observed || *observed != captured) return -1;
+        auto group = qualifiedGroup(byPath, path, AnalysisSource::version(*observed));
+        if (group < 0 && matchMoves) {
+            const auto content = AnalysisSource::contentKey(path, *observed, budget);
+            if (!content.isEmpty()) group = qualifiedGroup(byContent, content, {});
+        }
+        return group;
+    };
+
+    const qint64 group = qualify(file.path, file.captured);
+    if (group < 0) {
+        return {};
+    }
+
+    QStringList peers;
+    peers.push_back(file.path);
+    const QStringList candidates = pathsInGroup(group);
+    for (const QString &peer : candidates) {
+        if (peer == file.path) continue;
+        const auto witness = witnessForPath ? witnessForPath(peer) : std::nullopt;
+        if (!witness) continue;
+        if (qualify(peer, *witness) == group) {
+            peers.push_back(peer);
+        }
+    }
+    std::sort(peers.begin(), peers.end());
+    return peers;
+}
+
 bool FeatureStore::selectedPathCurrent(const QString &path) const
 {
     const auto witness = m_selected->witnessed.constFind(path);

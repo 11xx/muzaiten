@@ -277,6 +277,7 @@ private slots:
     void stopAfterExhaustionDisarms();
     void declinedDsdUnderRepeatAllStopsInsteadOfLooping();
     void inactiveShufflePercentPreservesGaplessHandoff();
+    void radioJitCommitsOnlyAfterPlaybackAdmission();
 
 private:
     // A natural end as the backend reports it: the preloaded row takes over
@@ -2874,6 +2875,84 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
     endTrackNaturally();
     QCOMPARE(m_core->currentTrack().path, QStringLiteral("/lib-1"));
     QCOMPARE(m_core->queue().size(), 2);
+}
+
+void PlayerCoreTest::radioJitCommitsOnlyAfterPlaybackAdmission()
+{
+    m_core->resetQueue(makeTracks({"/seed"}));
+    QStringList committed;
+    const QVector<Track> candidates = {
+        makeTrack(QStringLiteral("/skip.flac")),
+        makeTrack(QStringLiteral("/dsd-decline.dsf")),
+        makeTrack(QStringLiteral("/ok.flac")),
+        makeTrack(QStringLiteral("/dsd-accept.dsf")),
+    };
+    m_core->setRadioProvider(
+        [&candidates](int, const QSet<QString> &exclude) {
+            for (const Track &candidate : candidates) {
+                if (!exclude.contains(candidate.path)) {
+                    return QVector<Track>{candidate};
+                }
+            }
+            return QVector<Track>{};
+        },
+        [&committed](const Track &pick) {
+            committed.push_back(pick.path);
+            return true;
+        });
+    m_core->setPlaybackStartPlanner([](const Track &track) {
+        PlayerCore::PlaybackStartPlan plan;
+        if (track.path == QLatin1String("/skip.flac")) {
+            plan.action = PlayerCore::PlaybackStartPlan::Action::Skip;
+            plan.reason = QStringLiteral("policy skip");
+        } else if (track.path.endsWith(QLatin1String(".dsf"))) {
+            plan.action = PlayerCore::PlaybackStartPlan::Action::DeferForDsdTakeover;
+            plan.device = QStringLiteral("hw:0,0");
+        }
+        return plan;
+    });
+    m_core->setRadioActive(true);
+    m_core->playAt(0);
+
+    // /skip.flac skips without committing; cascade moves to /dsd-decline.dsf
+    // and defers without committing either.
+    emit m_backend->finished();
+    QVERIFY(m_core->pendingDsdTakeoverRequest().has_value());
+    QCOMPARE(m_core->pendingDsdTakeoverRequest()->track.path, QStringLiteral("/dsd-decline.dsf"));
+    QVERIFY(committed.isEmpty());
+    QCOMPARE(m_core->queue().size(), 1);
+
+    // Declining /dsd-decline.dsf skips it without committing and commits /ok.flac once.
+    m_core->resolveDsdTakeover(false);
+    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/ok.flac"));
+    QCOMPARE(committed, QStringList{"/ok.flac"});
+    QCOMPARE(m_core->queue().size(), 2);
+    emit m_backend->stateChanged(PlaybackBackend::State::Playing);
+
+    // Next boundary: because rejected picks were not committed or queued,
+    // /skip.flac skips again and /dsd-decline.dsf is still eligible; accepting
+    // it now commits cleanly once and switches to native DSD.
+    m_core->next();
+    QVERIFY(m_core->pendingDsdTakeoverRequest().has_value());
+    QCOMPARE(m_core->pendingDsdTakeoverRequest()->track.path, QStringLiteral("/dsd-decline.dsf"));
+    QCOMPARE(committed, QStringList{"/ok.flac"});
+    m_core->resolveDsdTakeover(true);
+    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/dsd-decline.dsf"));
+    QCOMPARE(m_backend->outputModes.last(), PlaybackBackend::OutputMode::NativeDsd);
+    QCOMPARE(m_backend->outputDevices.last(), QStringLiteral("hw:0,0"));
+    QCOMPARE(committed, (QStringList{"/ok.flac", "/dsd-decline.dsf"}));
+    QCOMPARE(m_core->queue().size(), 3);
+    emit m_backend->stateChanged(PlaybackBackend::State::Playing);
+
+    // Superseding a deferred DSD takeover via stop() leaves it uncommitted.
+    m_core->next();
+    QVERIFY(m_core->pendingDsdTakeoverRequest().has_value());
+    QCOMPARE(m_core->pendingDsdTakeoverRequest()->track.path, QStringLiteral("/dsd-accept.dsf"));
+    m_core->stop();
+    QVERIFY(!m_core->pendingDsdTakeoverRequest().has_value());
+    m_core->resolveDsdTakeover(true);
+    QCOMPARE(committed, (QStringList{"/ok.flac", "/dsd-decline.dsf"}));
+    QCOMPARE(m_core->queue().size(), 3);
 }
 
 QTEST_GUILESS_MAIN(PlayerCoreTest)

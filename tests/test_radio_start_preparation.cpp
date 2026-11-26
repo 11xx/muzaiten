@@ -8,22 +8,30 @@
 #include "core/GenreTags.h"
 #include "db/Database.h"
 #include "db/SettingsStore.h"
+#include "ipc/IpcServer.h"
 #include "playback/PlaybackBackend.h"
 #include "player/PlayerCore.h"
 #include "reco/RadioSession.h"
 #include "reco/TasteProfile.h"
 #include "scrobble/ListenHistoryStore.h"
 
+#include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QLocalSocket>
+#include <QProcess>
 #include <QProcessEnvironment>
 #include <QRandomGenerator>
+#include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QtTest>
 
+#include <chrono>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <optional>
 
 namespace {
@@ -526,6 +534,221 @@ private slots:
         QCOMPARE(core.m_radioSessionSeedPaths, QStringList{tracks.at(2).path});
         core.m_radioPreparationFinishedHook = {};
         core.stopRadio();
+    }
+
+    // Claim: a delayed radio start taking longer than the generic 5s CLI reply
+    // timeout still completes cleanly through muzaitenctl with a matching
+    // queue replacement.
+    void delayedIpcStartSucceedsBeyondDefaultCliTimeout()
+    {
+        RuntimeFixture runtime([] { return new FakePlayback; });
+        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+        AppCore &core = runtime.core();
+        if (core.ipc() == nullptr || core.ipc()->serverPath().isEmpty()) {
+            QSKIP("IPC server socket is unavailable in this environment");
+        }
+        populateLibrary(core);
+        const Track sentinel = sentinelQueue(core);
+
+        std::mutex gateMutex;
+        std::condition_variable gateCv;
+        bool abortDelay = false;
+        const auto releaseDelay = qScopeGuard([&] {
+            {
+                std::lock_guard lock(gateMutex);
+                abortDelay = true;
+            }
+            gateCv.notify_all();
+            core.m_radioPreparationWorkerHook = {};
+        });
+        core.m_radioPreparationWorkerHook = [&]() {
+            std::unique_lock lock(gateMutex);
+            gateCv.wait_for(lock, std::chrono::milliseconds(5300), [&] { return abortDelay; });
+        };
+
+        const QString cliBinary = QCoreApplication::applicationDirPath() + QStringLiteral("/../muzaitenctl");
+        QVERIFY2(QFileInfo::exists(cliBinary), qPrintable(cliBinary));
+
+        QProcess cli;
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert(QStringLiteral("MUZAITEN_STATE_ROOT"), m_root->path());
+        cli.setProcessEnvironment(env);
+        cli.start(cliBinary, {QStringLiteral("--json"), QStringLiteral("start-artist-radio"), artistName(0)});
+        QVERIFY(cli.waitForStarted(5000));
+        QTRY_VERIFY_WITH_TIMEOUT(cli.state() == QProcess::NotRunning, 20000);
+
+        const QByteArray stdoutBytes = cli.readAllStandardOutput().trimmed();
+        const QByteArray stderrBytes = cli.readAllStandardError().trimmed();
+        QVERIFY2(cli.exitStatus() == QProcess::NormalExit && cli.exitCode() == 0,
+                 qPrintable(QStringLiteral("exit=%1 stdout=%2 stderr=%3")
+                                .arg(cli.exitCode())
+                                .arg(QString::fromUtf8(stdoutBytes), QString::fromUtf8(stderrBytes))));
+        const QJsonObject reply = QJsonDocument::fromJson(stdoutBytes).object();
+        QVERIFY(reply.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(reply.value(QStringLiteral("radio")).toString(), QStringLiteral("started"));
+        QVERIFY(core.player()->radioActive());
+        QVERIFY(!core.player()->queue().isEmpty());
+        QVERIFY(core.player()->queue().first().path != sentinel.path);
+        QCOMPARE(core.player()->queue().first().artistName, artistName(0));
+        core.stopRadio();
+    }
+
+    // Claim: when an IPC client disconnects or its server deadline expires
+    // before deferred radio preparation finishes, the late preparation is
+    // canceled and never mutates the queue or history.
+    void disconnectedOrTimedOutIpcStartNeverReplacesQueue()
+    {
+        RuntimeFixture runtime([] { return new FakePlayback; });
+        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+        AppCore &core = runtime.core();
+        if (core.ipc() == nullptr || core.ipc()->serverPath().isEmpty()) {
+            QSKIP("IPC server socket is unavailable in this environment");
+        }
+        populateLibrary(core);
+        const Track sentinel = sentinelQueue(core);
+        const QString serverPath = core.ipc()->serverPath();
+        const QString cliBinary = QCoreApplication::applicationDirPath() + QStringLiteral("/../muzaitenctl");
+        QVERIFY2(QFileInfo::exists(cliBinary), qPrintable(cliBinary));
+
+        struct Gate {
+            std::mutex mutex;
+            std::condition_variable cv;
+            bool arrived = false;
+            bool released = false;
+
+            void reset()
+            {
+                std::lock_guard lock(mutex);
+                arrived = false;
+                released = false;
+            }
+            void enter()
+            {
+                std::unique_lock lock(mutex);
+                arrived = true;
+                cv.notify_all();
+                cv.wait(lock, [this] { return released; });
+            }
+            bool waitArrived()
+            {
+                return QTest::qWaitFor([this] {
+                    std::lock_guard lock(mutex);
+                    return arrived;
+                }, 5000);
+            }
+            void release()
+            {
+                {
+                    std::lock_guard lock(mutex);
+                    released = true;
+                }
+                cv.notify_all();
+            }
+        } gate;
+
+        const auto cleanupHook = qScopeGuard([&] {
+            gate.release();
+            core.m_radioPreparationWorkerHook = {};
+        });
+        core.m_radioPreparationWorkerHook = [&gate]() { gate.enter(); };
+
+        // 1. Real muzaitenctl terminated mid-preparation: disconnect cancels
+        // preparation and late worker completion never touches the queue.
+        {
+            gate.reset();
+            QProcess cli;
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.insert(QStringLiteral("MUZAITEN_STATE_ROOT"), m_root->path());
+            cli.setProcessEnvironment(env);
+            cli.start(cliBinary, {QStringLiteral("--json"), QStringLiteral("start-artist-radio"), artistName(1)});
+            QVERIFY(cli.waitForStarted(5000));
+            QVERIFY(gate.waitArrived());
+            QVERIFY(core.radioLoading());
+
+            cli.kill();
+            QVERIFY(cli.waitForFinished(5000));
+            QTRY_VERIFY_WITH_TIMEOUT(!core.radioLoading(), 5000);
+
+            gate.release();
+            QVERIFY(RuntimeFixture::waitForThreads(core.m_radioWorkers.values()));
+            QTest::qWait(50);
+
+            QVERIFY(!core.player()->radioActive());
+            QVERIFY(core.m_radioSession == nullptr);
+            QCOMPARE(core.player()->queue().size(), 1);
+            QCOMPARE(core.player()->queue().first().path, sentinel.path);
+            QVERIFY(runtime.flushHistory());
+            QVERIFY(core.listenHistory()->radioPickEvents().isEmpty());
+        }
+
+        // 2. Disconnect race before the event loop delivers disconnected():
+        // synchronous socket liveness check blocks late queue replacement.
+        {
+            gate.reset();
+            QLocalSocket socket;
+            socket.connectToServer(serverPath);
+            QVERIFY(QTest::qWaitFor([&] { return socket.state() == QLocalSocket::ConnectedState; }, 2000));
+            const QJsonObject req{
+                {QStringLiteral("command"), QStringLiteral("start-mix")},
+                {QStringLiteral("args"), QJsonObject{{QStringLiteral("mode"), QStringLiteral("rediscovery")}}},
+            };
+            socket.write(QJsonDocument(req).toJson(QJsonDocument::Compact) + '\n');
+            socket.flush();
+            QVERIFY(gate.waitArrived());
+
+            socket.abort();
+            gate.release();
+            QVERIFY(RuntimeFixture::waitForThreads(core.m_radioWorkers.values()));
+            QTest::qWait(50);
+
+            QVERIFY(!core.player()->radioActive());
+            QVERIFY(core.m_radioSession == nullptr);
+            QVERIFY(!core.radioLoading());
+            QCOMPARE(core.player()->queue().size(), 1);
+            QCOMPARE(core.player()->queue().first().path, sentinel.path);
+            QVERIFY(runtime.flushHistory());
+            QVERIFY(core.listenHistory()->radioPickEvents().isEmpty());
+        }
+
+        // 3. Server-side deadline expires before worker finishes: client gets a
+        // definitive timeout error and late completion leaves the queue intact.
+        {
+            gate.reset();
+            QLocalSocket socket;
+            socket.connectToServer(serverPath);
+            QVERIFY(QTest::qWaitFor([&] { return socket.state() == QLocalSocket::ConnectedState; }, 2000));
+            const QJsonObject req{
+                {QStringLiteral("command"), QStringLiteral("start-artist-radio")},
+                {QStringLiteral("args"), QJsonObject{
+                    {QStringLiteral("artist"), artistName(2)},
+                    {QStringLiteral("timeout_ms"), 150},
+                }},
+            };
+            socket.write(QJsonDocument(req).toJson(QJsonDocument::Compact) + '\n');
+            socket.flush();
+            QVERIFY(gate.waitArrived());
+
+            QByteArray rawReply;
+            QVERIFY(QTest::qWaitFor([&] {
+                rawReply += socket.readAll();
+                return rawReply.contains('\n');
+            }, 3000));
+            const QJsonObject reply = QJsonDocument::fromJson(rawReply.left(rawReply.indexOf('\n'))).object();
+            QVERIFY(!reply.value(QStringLiteral("ok")).toBool());
+            QCOMPARE(reply.value(QStringLiteral("error")).toString(), QStringLiteral("radio start timed out"));
+            QVERIFY(!core.radioLoading());
+
+            gate.release();
+            QVERIFY(RuntimeFixture::waitForThreads(core.m_radioWorkers.values()));
+            QTest::qWait(50);
+
+            QVERIFY(!core.player()->radioActive());
+            QVERIFY(core.m_radioSession == nullptr);
+            QCOMPARE(core.player()->queue().size(), 1);
+            QCOMPARE(core.player()->queue().first().path, sentinel.path);
+            QVERIFY(runtime.flushHistory());
+            QVERIFY(core.listenHistory()->radioPickEvents().isEmpty());
+        }
     }
 
 private:

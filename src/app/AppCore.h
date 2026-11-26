@@ -187,11 +187,14 @@ public:
     // start or stopRadio() superseded it before it could replace the queue.
     enum class RadioStartOutcome { Started, Unavailable, Canceled };
     // Optional callbacks for such a start, run on the runtime thread.
+    // stillAccepted, when set, is polled before retrying and before mutating
+    // the queue; returning false cancels the start without touching the queue.
     // beforeQueueReplaced runs once the start succeeded, right before the queue
     // is replaced; finished runs exactly once with the outcome.
     struct RadioStartHooks {
         std::function<void()> beforeQueueReplaced;
         std::function<void(RadioStartOutcome)> finished;
+        std::function<bool()> stillAccepted;
     };
     // The starts below return whether the request was accepted; the queue
     // changes, and hooks.finished reports the outcome, once the preparation
@@ -432,6 +435,7 @@ private:
     // the session that replaces it only when PlayerCore commits them, so a
     // pick that never plays leaves no history event and no constraint state.
     QVector<Track> proposeRadioPicks(int count, const QSet<QString> &excludePaths, bool markPicksAsRadio);
+    bool canCommitRadioPick(const Track &pick) const;
     bool commitRadioPicks(const Track &pick);
     void recordRadioPicks(const QVector<Track> &picks);
     bool startPoolRadio(const QString &kind, const TasteProfile *taste = nullptr, const QString &name = {},
@@ -480,8 +484,10 @@ private:
                                   quint64 requestId, quint64 preparationId, int attempt);
     void finishArtistRadioStart(const QString &artistName, ArtistRadioInputs inputs);
     void finishPoolRadioStart(const PoolRadioRequest &request, PoolRadioStart start);
-    // Invalidates an artist or pool start still preparing.
+    // Invalidates an artist or pool start still preparing. The overload with
+    // `preparationId` cancels only if that exact preparation is still active.
     void cancelRadioStartPreparation();
+    void cancelRadioStartPreparation(quint64 preparationId);
     void setRadioLoading(bool loading);
     void setRadioStartPreparing(bool preparing);
     // Hooked off PlayerCore::currentIndexChanged: while radio is active and
@@ -646,8 +652,9 @@ private:
     quint64           m_radioStartPreparationId = 0;
     // Generator for sessions built by radio starts; null means the global one.
     QRandomGenerator *m_radioRng = nullptr;
-    // Test seam: runs on the runtime thread as each worker preparation completes,
-    // before the completion is handled.
+    // Test seams: workerHook runs on the worker thread during preparation;
+    // finishedHook runs on the runtime thread before completion is handled.
+    std::function<void()> m_radioPreparationWorkerHook;
     std::function<void()> m_radioPreparationFinishedHook;
     QSet<QThread *> m_radioWorkers;
     quint64           m_radioSessionRevision = 0;

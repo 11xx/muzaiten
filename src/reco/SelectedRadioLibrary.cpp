@@ -103,6 +103,37 @@ bool inLibraryRoots(std::string_view native, const std::optional<std::vector<std
         return native.starts_with(root == "/" ? root : root + '/');
     });
 }
+CoreError rejectionError(const AsyncStoreRejection &failure)
+{
+    CoreErrorCode code = CoreErrorCode::Storage;
+    switch (failure.error().kind) {
+    case Async::ErrorKind::Busy:
+        code = CoreErrorCode::Busy;
+        break;
+    case Async::ErrorKind::Cancelled:
+        code = CoreErrorCode::Cancelled;
+        break;
+    case Async::ErrorKind::DiskSpace:
+    case Async::ErrorKind::BudgetRefused:
+        code = CoreErrorCode::ResourceRefused;
+        break;
+    case Async::ErrorKind::None:
+    case Async::ErrorKind::MalformedData:
+    case Async::ErrorKind::IoFault:
+        code = CoreErrorCode::Storage;
+        break;
+    }
+    return CoreError{code, failure.what()};
+}
+
+void applySelectedRating(const CoreStore &core, File &file)
+{
+    const auto &identity = *file.track.localCatalogue;
+    LocalCatalogue::applyLocalRating(core, file.track, identity.recording, {});
+    if (!file.track.hasUserRating && identity.observedRecording != identity.recording)
+        LocalCatalogue::applyLocalRating(core, file.track, identity.observedRecording, {});
+    if (!file.track.hasUserRating) file.track.effectiveRating0To100 = file.track.rating0To100;
+}
 }
 
 CoreResult<Files> read(const CoreStore &core, const Database &config)
@@ -154,33 +185,68 @@ try {
     if (!bridged) return std::unexpected(bridged.error());
 
     for (auto &file : files) {
-        const auto &identity = *file.track.localCatalogue;
-        LocalCatalogue::applyLocalRating(core, file.track, identity.recording, {});
-        if (!file.track.hasUserRating && identity.observedRecording != identity.recording)
-            LocalCatalogue::applyLocalRating(core, file.track, identity.observedRecording, {});
-        if (!file.track.hasUserRating) file.track.effectiveRating0To100 = file.track.rating0To100;
+        applySelectedRating(core, file);
     }
     return files;
 } catch (const AsyncStoreRejection &failure) {
-    CoreErrorCode code = CoreErrorCode::Storage;
-    switch (failure.error().kind) {
-    case Async::ErrorKind::Busy:
-        code = CoreErrorCode::Busy;
-        break;
-    case Async::ErrorKind::Cancelled:
-        code = CoreErrorCode::Cancelled;
-        break;
-    case Async::ErrorKind::DiskSpace:
-    case Async::ErrorKind::BudgetRefused:
-        code = CoreErrorCode::ResourceRefused;
-        break;
-    case Async::ErrorKind::None:
-    case Async::ErrorKind::MalformedData:
-    case Async::ErrorKind::IoFault:
-        code = CoreErrorCode::Storage;
-        break;
+    return std::unexpected(rejectionError(failure));
+}
+
+CoreResult<std::optional<File>> readFile(const CoreStore &core, const Database &config, const QString &path)
+try {
+    if (!path.startsWith(u'/') || path.contains(u'\0') || QDir::cleanPath(path) != path
+        || !LibraryScanner::isSupportedAudioFile(path)) {
+        return std::optional<File>{};
     }
-    return std::unexpected(CoreError{code, failure.what()});
+    const auto native = QFile::encodeName(path).toStdString();
+    if (LocalCatalogue::representablePath(native) != path) {
+        return std::optional<File>{};
+    }
+    const auto roots = LocalCatalogue::configuredLocalRoots(config, {});
+    if (!inLibraryRoots(native, roots)) {
+        return std::optional<File>{};
+    }
+
+    std::optional<File> result;
+    const auto lookup = core.visitLocalCatalogueFile(native, roots,
+        [&](const LocalDirectoryFile &capture, const std::vector<LocalCatalogueFile::Membership> &memberships) {
+            if (capture.pending || capture.archive.empty() || capture.recording.empty()) return;
+            auto [track, metadata] = LocalCatalogue::projectLocalFile(capture, path);
+            if (!track.scanError.isEmpty()) return;
+            const auto *binding = memberships.size() == 1 ? &memberships.front() : nullptr;
+            setIdentity(track, capture.recording, binding);
+            QStringList genres = GenreTags::fromMetadata(metadata);
+            for (auto &genre : genres) genre = GenreTags::folded(genre);
+            QStringList media;
+            for (auto it = metadata.tags.cbegin(); it != metadata.tags.cend(); ++it)
+                if (it.key().compare(QStringLiteral("MEDIA"), Qt::CaseInsensitive) == 0) media.append(it.value());
+            result = File{std::move(track), std::move(genres), std::move(media)};
+        });
+    if (!lookup) return std::unexpected(lookup.error());
+
+    if (!result && *lookup == LocalCatalogueFileLookup::NotManaged) {
+        const auto bridged = core.visitBridgedLocalFileByPath(native,
+            [&](std::string_view file, std::string_view recording, const Value &columns) {
+                if (result || !bridgeRowForPath(columns, path)) return;
+                auto track = bridgeTrack(columns, path, file);
+                setIdentity(track, recording, nullptr);
+                if (const auto canonical = core.canonical(AliasRelation::SameAs, recording))
+                    track.localCatalogue->canonicalRecording = display(canonical->canonical);
+                MetadataBlob::FullMetadata metadata;
+                metadata.tags.insert(QStringLiteral("GENRE"), stringList(member(columns, "genre_tags")));
+                auto genres = GenreTags::fromMetadata(metadata);
+                for (auto &genre : genres) genre = GenreTags::folded(genre);
+                result = File{std::move(track), std::move(genres), stringList(member(columns, "media_tags"))};
+            });
+        if (!bridged) return std::unexpected(bridged.error());
+    }
+
+    if (result) {
+        applySelectedRating(core, *result);
+    }
+    return result;
+} catch (const AsyncStoreRejection &failure) {
+    return std::unexpected(rejectionError(failure));
 }
 
 std::unique_ptr<FeatureStore> analysis(const FeatureStore &store, const Files &files)
