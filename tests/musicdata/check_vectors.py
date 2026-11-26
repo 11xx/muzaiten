@@ -29,9 +29,12 @@ def check(executable, root):
 
     entries = (root / "SHA256SUMS").read_text().splitlines()
     manifest = {path: digest for digest, path in (entry.split("  ", 1) for entry in entries)}
+    # The roundtrip specimen lives in its own subdirectory with an independent SHA256SUMS.
     actual = {
-        path.relative_to(root).as_posix(): sha256(path.read_bytes()).hexdigest()
-        for path in root.rglob("*") if path.is_file() and path.name != "SHA256SUMS"
+        rel.as_posix(): sha256(path.read_bytes()).hexdigest()
+        for path in root.rglob("*")
+        if path.is_file() and path.name != "SHA256SUMS"
+        and (rel := path.relative_to(root)).parts[0] != "mahaf-roundtrip-v1"
     }
     assert len(entries) == len(manifest) and manifest == actual, "pinned fixture manifest differs"
 
