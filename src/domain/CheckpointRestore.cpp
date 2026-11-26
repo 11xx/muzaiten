@@ -95,6 +95,15 @@ struct stat privateDirectory(int fd)
     return info;
 }
 
+struct stat ownedDirectory(int fd)
+{
+    struct stat info{};
+    if (::fstat(fd, &info) != 0 || !S_ISDIR(info.st_mode) || info.st_uid != geteuid()
+        || (info.st_mode & (S_IWGRP | S_IWOTH)))
+        fail(CoreErrorCode::UnsafePath, "Restore requires a directory owned by the caller");
+    return info;
+}
+
 QString directoryIdentity(const struct stat &info)
 {
     return QStringLiteral("%1:%2").arg(qulonglong(info.st_dev)).arg(qulonglong(info.st_ino));
@@ -297,11 +306,46 @@ FreshStageOwner decodeFreshStageOwner(ByteView raw)
     return owner;
 }
 
-void writeFreshStageOwner(int parentFd, const FreshStageOwner &owner)
+struct FreshStageOwnerSlot {
+    std::string ownerName;
+    std::string tempName;
+};
+
+FreshStageOwnerSlot primaryFreshStageOwnerSlot()
+{
+    return {std::string(stageOwnerName), std::string(stageOwnerTempName)};
+}
+
+FreshStageOwnerSlot scopedFreshStageOwnerSlot(std::string_view target)
+{
+    const auto digest = QCryptographicHash::hash(
+        QByteArrayView(target.data(), static_cast<qsizetype>(target.size())),
+        QCryptographicHash::Sha256).toHex().left(32).toStdString();
+    auto owner = std::string(stageOwnerName) + "." + digest;
+    auto temp = owner + ".tmp";
+    return {std::move(owner), std::move(temp)};
+}
+
+FreshStageOwnerSlot selectFreshStageOwnerSlot(int parentFd, std::string_view target)
+{
+    const auto primary = primaryFreshStageOwnerSlot();
+    struct stat info{};
+    const bool primaryOwnerPresent = ::fstatat(parentFd, primary.ownerName.c_str(), &info, AT_SYMLINK_NOFOLLOW) == 0;
+    if (!primaryOwnerPresent && errno != ENOENT)
+        ioFailure("Cannot inspect restore staging ownership");
+    const bool primaryTempPresent = ::fstatat(parentFd, primary.tempName.c_str(), &info, AT_SYMLINK_NOFOLLOW) == 0;
+    if (!primaryTempPresent && errno != ENOENT)
+        ioFailure("Cannot inspect temporary restore staging ownership");
+    if (!primaryOwnerPresent && !primaryTempPresent)
+        return primary;
+    return scopedFreshStageOwnerSlot(target);
+}
+
+void writeFreshStageOwner(int parentFd, const FreshStageOwnerSlot &slot, const FreshStageOwner &owner)
 {
     const auto raw = encodeRecord(freshStageOwnerValue(owner));
-    writePrivateFileAt(parentFd, stageOwnerTempName, raw, "Cannot record restore staging ownership");
-    if (::renameat(parentFd, stageOwnerTempName, parentFd, stageOwnerName) != 0)
+    writePrivateFileAt(parentFd, slot.tempName.c_str(), raw, "Cannot record restore staging ownership");
+    if (::renameat(parentFd, slot.tempName.c_str(), parentFd, slot.ownerName.c_str()) != 0)
         ioFailure("Cannot publish restore staging ownership");
     sync(parentFd);
 }
@@ -329,15 +373,20 @@ bool hasOwnedTempFile(int parentFd, const char *name, const char *inspectError)
     return true;
 }
 
-void clearFreshStageOwner(int parentFd, bool syncParent)
+void clearFreshStageOwner(int parentFd, const FreshStageOwnerSlot &slot, bool syncParent)
 {
-    if (hasOwnedTempFile(parentFd, stageOwnerTempName, "Cannot inspect temporary restore staging ownership")) {
-        if (::unlinkat(parentFd, stageOwnerTempName, 0) != 0 && errno != ENOENT)
+    if (hasOwnedTempFile(parentFd, slot.tempName.c_str(), "Cannot inspect temporary restore staging ownership")) {
+        if (::unlinkat(parentFd, slot.tempName.c_str(), 0) != 0 && errno != ENOENT)
             ioFailure("Cannot remove temporary restore staging ownership");
     }
-    if (::unlinkat(parentFd, stageOwnerName, 0) != 0 && errno != ENOENT)
+    if (::unlinkat(parentFd, slot.ownerName.c_str(), 0) != 0 && errno != ENOENT)
         ioFailure("Cannot remove restore staging ownership");
     if (syncParent) sync(parentFd);
+}
+
+void clearFreshStageOwner(int parentFd, bool syncParent)
+{
+    clearFreshStageOwner(parentFd, primaryFreshStageOwnerSlot(), syncParent);
 }
 
 bool allowedGenerationFile(std::string_view name, bool allowActivationFiles = true, bool allowTempWitness = true)
@@ -726,16 +775,21 @@ bool freshStageEntryExists(int dirFd, const char *name)
     return false;
 }
 
-void removeTempOwnerIfPresent(int parentFd)
+void removeTempOwnerIfPresent(int parentFd, const FreshStageOwnerSlot &slot)
 {
-    if (!hasOwnedTempFile(parentFd, stageOwnerTempName, "Cannot inspect temporary restore staging ownership"))
+    if (!hasOwnedTempFile(parentFd, slot.tempName.c_str(), "Cannot inspect temporary restore staging ownership"))
         return;
-    if (::unlinkat(parentFd, stageOwnerTempName, 0) != 0 && errno != ENOENT)
+    if (::unlinkat(parentFd, slot.tempName.c_str(), 0) != 0 && errno != ENOENT)
         ioFailure("Cannot remove temporary restore staging ownership");
 }
 
-void removeOwnedFreshStage(int parentFd, const fs::path &parentPath, FreshStageOwner &owner,
-    bool inProcessCleanup = false, const FreshRestoreProgress &progress = {})
+void removeTempOwnerIfPresent(int parentFd)
+{
+    removeTempOwnerIfPresent(parentFd, primaryFreshStageOwnerSlot());
+}
+
+void removeOwnedFreshStage(int parentFd, const fs::path &parentPath, const FreshStageOwnerSlot &slot,
+    FreshStageOwner &owner, bool inProcessCleanup = false, const FreshRestoreProgress &progress = {})
 {
     const Descriptor stageFd(::openat(parentFd, owner.stage.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
     if (stageFd.fd < 0) {
@@ -950,12 +1004,12 @@ void removeOwnedFreshStage(int parentFd, const fs::path &parentPath, FreshStageO
         quarantinePublicGenDir();
     }
 
-    // Durably record reclaim authorization in .muzaiten-restore.owner after
-    // atomic quarantine and before unlinking the first file inside the stage.
+    // Durably record reclaim authorization in the target's staging owner file
+    // after atomic quarantine and before unlinking the first file inside the stage.
     if (!owner.reclaiming) {
-        removeTempOwnerIfPresent(parentFd);
+        removeTempOwnerIfPresent(parentFd, slot);
         owner.reclaiming = true;
-        writeFreshStageOwner(parentFd, owner);
+        writeFreshStageOwner(parentFd, slot, owner);
         if (progress) progress(FreshRestorePhase::AfterReclaimOwnerMarked);
     }
 
@@ -1000,23 +1054,58 @@ void removeOwnedFreshStage(int parentFd, const fs::path &parentPath, FreshStageO
         ioFailure("Cannot remove interrupted restore staging directory");
 }
 
-bool reclaimFreshStage(int parentFd, const fs::path &parentPath, const FreshRestoreProgress &progress = {})
+bool reclaimFreshStage(int parentFd, const fs::path &parentPath, std::string_view target,
+    const FreshRestoreProgress &progress = {})
 {
-    const bool hasTemp = hasOwnedTempFile(parentFd, stageOwnerTempName,
-        "Cannot inspect temporary restore staging ownership");
-    const auto raw = readPrivateFileAt(parentFd, stageOwnerName, 4096, CoreErrorCode::UnsafePath,
+    const auto primary = primaryFreshStageOwnerSlot();
+    const auto scoped = scopedFreshStageOwnerSlot(target);
+
+    const auto primaryRaw = readPrivateFileAt(parentFd, primary.ownerName.c_str(), 4096, CoreErrorCode::UnsafePath,
         "Invalid restore staging ownership file");
-    if (!raw) {
-        if (hasTemp) {
-            removeTempOwnerIfPresent(parentFd);
-            return true;
-        }
-        return false;
+    std::optional<FreshStageOwner> primaryOwner;
+    if (primaryRaw) primaryOwner = decodeFreshStageOwner(*primaryRaw);
+
+    const auto scopedRaw = readPrivateFileAt(parentFd, scoped.ownerName.c_str(), 4096, CoreErrorCode::UnsafePath,
+        "Invalid restore staging ownership file");
+    std::optional<FreshStageOwner> scopedOwner;
+    if (scopedRaw) {
+        scopedOwner = decodeFreshStageOwner(*scopedRaw);
+        if (scopedOwner->target != target)
+            fail(CoreErrorCode::UnsafePath, "Restore staging ownership record targets another destination");
     }
-    auto owner = decodeFreshStageOwner(*raw);
-    removeOwnedFreshStage(parentFd, parentPath, owner, /*inProcessCleanup=*/false, progress);
-    clearFreshStageOwner(parentFd, false);
-    return true;
+
+    const bool primaryMatches = primaryOwner && primaryOwner->target == target;
+    if (primaryMatches && scopedOwner)
+        fail(CoreErrorCode::UnsafePath, "Conflicting restore staging ownership records for destination");
+
+    if (primaryMatches) {
+        (void)hasOwnedTempFile(parentFd, primary.tempName.c_str(),
+            "Cannot inspect temporary restore staging ownership");
+        removeOwnedFreshStage(parentFd, parentPath, primary, *primaryOwner, /*inProcessCleanup=*/false, progress);
+        clearFreshStageOwner(parentFd, primary, false);
+        removeTempOwnerIfPresent(parentFd, scoped);
+        return true;
+    }
+    if (scopedOwner) {
+        (void)hasOwnedTempFile(parentFd, scoped.tempName.c_str(),
+            "Cannot inspect temporary restore staging ownership");
+        removeOwnedFreshStage(parentFd, parentPath, scoped, *scopedOwner, /*inProcessCleanup=*/false, progress);
+        clearFreshStageOwner(parentFd, scoped, false);
+        return true;
+    }
+
+    bool cleaned = false;
+    if (!primaryOwner && hasOwnedTempFile(parentFd, primary.tempName.c_str(),
+            "Cannot inspect temporary restore staging ownership")) {
+        removeTempOwnerIfPresent(parentFd, primary);
+        cleaned = true;
+    }
+    if (hasOwnedTempFile(parentFd, scoped.tempName.c_str(),
+            "Cannot inspect temporary restore staging ownership")) {
+        removeTempOwnerIfPresent(parentFd, scoped);
+        cleaned = true;
+    }
+    return cleaned;
 }
 
 class OwnedFreshStage {
@@ -1024,10 +1113,11 @@ public:
     OwnedFreshStage(int parent, const fs::path &parentPath, const std::string &target,
         const GenerationId &generation, const std::string &operation)
         : parentFd(parent),
+          slot(selectFreshStageOwnerSlot(parent, target)),
           rootPath(parentPath / (std::string(stagePrefix) + generation.text())),
           owner{rootPath.filename().string(), target, generation.text(), operation, 0, 0, {}, std::nullopt, false}
     {
-        writeFreshStageOwner(parentFd, owner);
+        writeFreshStageOwner(parentFd, slot, owner);
         bool created = false;
         try {
             if (::mkdirat(parentFd, owner.stage.c_str(), 0700) != 0)
@@ -1039,11 +1129,11 @@ public:
             owner.dev = static_cast<std::uint64_t>(info.st_dev);
             owner.ino = static_cast<std::uint64_t>(info.st_ino);
             owner.phase = "initializing";
-            writeFreshStageOwner(parentFd, owner);
+            writeFreshStageOwner(parentFd, slot, owner);
         } catch (...) {
             if (created) (void)::unlinkat(parentFd, owner.stage.c_str(), AT_REMOVEDIR);
             try {
-                clearFreshStageOwner(parentFd, true);
+                clearFreshStageOwner(parentFd, slot, true);
             } catch (...) {
             }
             throw;
@@ -1054,9 +1144,9 @@ public:
     {
         if (published) return;
         try {
-            removeOwnedFreshStage(parentFd, rootPath.parent_path(), owner, /*inProcessCleanup=*/true);
+            removeOwnedFreshStage(parentFd, rootPath.parent_path(), slot, owner, /*inProcessCleanup=*/true);
             stageLease.reset();
-            clearFreshStageOwner(parentFd, true);
+            clearFreshStageOwner(parentFd, slot, true);
         } catch (...) {
         }
     }
@@ -1070,14 +1160,16 @@ public:
     {
         owner.phase.clear();
         owner.stagedCut = cut;
-        writeFreshStageOwner(parentFd, owner);
+        writeFreshStageOwner(parentFd, slot, owner);
     }
 
     const fs::path &path() const { return rootPath; }
     void markPublished() { published = true; }
+    void clearOwner(bool syncParent) { clearFreshStageOwner(parentFd, slot, syncParent); }
 
 private:
     int parentFd;
+    FreshStageOwnerSlot slot;
     fs::path rootPath;
     FreshStageOwner owner;
     std::shared_ptr<GenerationLease> stageLease;
@@ -1126,6 +1218,38 @@ void checkCheckpointSourceNotOverlapping(const fs::path &sourcePath, const fs::p
     const auto source = StorePaths::resolvedPath(QFile::decodeName(sourcePath.c_str()));
     if (overlaps(target, source))
         fail(CoreErrorCode::UnsafePath, "Restore destination overlaps the checkpoint source");
+}
+
+void checkCheckpointSourceNotOverlapping(const fs::path &sourcePath, const AppPaths::Profile &profile)
+{
+    const auto source = StorePaths::resolvedPath(QFile::decodeName(sourcePath.c_str()));
+    for (const auto &path : {profile.root, profile.data, profile.state, profile.cache, profile.config}) {
+        if (!path.isEmpty() && overlaps(StorePaths::resolvedPath(path), source))
+            fail(CoreErrorCode::UnsafePath, "Restore destination overlaps the checkpoint source");
+    }
+}
+
+AppPaths::Profile resolveUsedDestination(const fs::path &destination,
+    const std::optional<AppPaths::Profile> &targetProfile)
+{
+    if (targetProfile && targetProfile->root.isEmpty()) {
+        if (!destination.empty())
+            fail(CoreErrorCode::UnsafePath, "Ordinary installation target cannot be combined with a destination path");
+        try {
+            (void)StorePaths::ordinaryDataRoot(*targetProfile);
+        } catch (const StorePaths::Refusal &error) {
+            fail(CoreErrorCode::UnsafePath, error.what());
+        }
+        checkedResult(HistoryPath::checkNotUnpublishedFreshRestoreStage(*targetProfile));
+        return *targetProfile;
+    }
+    const fs::path root = targetProfile ? StorePaths::absolute(targetProfile->root) : destination;
+    if (targetProfile && !destination.empty() && root != destination)
+        fail(CoreErrorCode::UnsafePath, "Destination profile disagrees with destination path");
+    checkIsolatedDestinationOnly(root, true);
+    const auto profile = profileAt(root);
+    checkedResult(HistoryPath::checkNotUnpublishedFreshRestoreStage(profile));
+    return profile;
 }
 
 void checkIsolatedDestination(const fs::path &target, const fs::path &sourcePath, bool allowMatchingIsolatedRoot)
@@ -1288,8 +1412,8 @@ CheckpointRestoreOutcome restore(const RestoreCheckpoint &command, CheckpointLim
     privateDirectory(directory.fd);
     if (::flock(directory.fd, LOCK_EX | LOCK_NB) != 0)
         fail(CoreErrorCode::Busy, "Restore destination parent is busy");
-    const bool reclaimed = reclaimFreshStage(directory.fd, parent, progress);
     const auto leaf = command.destination.filename();
+    const bool reclaimed = reclaimFreshStage(directory.fd, parent, leaf.string(), progress);
     struct stat existing{};
     if (::fstatat(directory.fd, leaf.c_str(), &existing, AT_SYMLINK_NOFOLLOW) == 0) {
         auto outcome = replay(command);
@@ -1348,7 +1472,8 @@ CheckpointRestoreOutcome restore(const RestoreCheckpoint &command, CheckpointLim
         ioFailure("Cannot publish restored profile");
     staging.markPublished();
     sync(directory.fd);
-    clearFreshStageOwner(directory.fd, true);
+    if (progress) progress(FreshRestorePhase::AfterPublishBeforeOwnerClear);
+    staging.clearOwner(true);
     return outcome;
 }
 
@@ -2107,14 +2232,16 @@ std::optional<SelectedGenerationRecord> readOptionalSelected(const AppPaths::Pro
 void checkNoReceiptsWithoutSelected(const AppPaths::Profile &profile, const fs::path &generationsDir,
     int destFd, int generationsFd, std::string_view protectedPrior)
 {
-    struct stat restoreStat{};
-    if (::fstatat(destFd, receiptName, &restoreStat, AT_SYMLINK_NOFOLLOW) == 0) {
-        fail(CoreErrorCode::RecoveryRequired,
-            "Selected store generation pointer is missing for a profile with existing restore or activation receipts");
-    }
-    if (errno != ENOENT) {
-        fail(CoreErrorCode::RecoveryRequired,
-            "Cannot inspect restore receipt while selected store generation pointer is missing");
+    if (destFd >= 0) {
+        struct stat restoreStat{};
+        if (::fstatat(destFd, receiptName, &restoreStat, AT_SYMLINK_NOFOLLOW) == 0) {
+            fail(CoreErrorCode::RecoveryRequired,
+                "Selected store generation pointer is missing for a profile with existing restore or activation receipts");
+        }
+        if (errno != ENOENT) {
+            fail(CoreErrorCode::RecoveryRequired,
+                "Cannot inspect restore receipt while selected store generation pointer is missing");
+        }
     }
 
     std::optional<UsedStageOwner> inFlightStage;
@@ -2393,28 +2520,28 @@ void verifyReconciliationEffect(const CoreStore &core, std::string_view localLis
     }
 }
 
-void checkNotUnpublishedFreshStageRoot(const fs::path &target)
-{
-    checkedResult(HistoryPath::checkNotUnpublishedFreshRestoreStage(profileAt(target)));
-}
-
 CheckpointRestorePreview preview(const PreviewCheckpointRestore &command, CheckpointLimits limits,
     const PortableStop &stop)
 {
-    checkIsolatedDestinationOnly(command.destination, true);
-    checkNotUnpublishedFreshStageRoot(command.destination);
-    const auto profile = profileAt(command.destination);
+    const auto profile = resolveUsedDestination(command.destination, command.targetProfile);
+    const bool ordinary = profile.root.isEmpty();
     const auto selected = readOptionalSelected(profile);
-    const auto generationsDir = command.destination / "data" / "generations";
+    const auto dataDir = StorePaths::absolute(profile.data);
+    const auto generationsDir = dataDir / "generations";
 
     std::string priorText = command.priorGeneration;
     if (priorText.empty()) {
         if (!selected) {
-            const Descriptor destFd(::open(command.destination.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
-            const Descriptor generationsFd(destFd.fd < 0 ? -1 :
+            const Descriptor destFd(ordinary ? -1 :
+                ::open(StorePaths::absolute(profile.root).c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+            const Descriptor dataFd(ordinary ?
+                ::open(dataDir.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW) : -1);
+            const bool baseReady = ordinary ? (dataFd.fd >= 0) : (destFd.fd >= 0);
+            const Descriptor generationsFd(!baseReady ? -1 :
                 ::open(generationsDir.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
-            if (destFd.fd >= 0 && generationsFd.fd >= 0) {
-                privateDirectory(destFd.fd);
+            if (baseReady && generationsFd.fd >= 0) {
+                if (ordinary) (void)ownedDirectory(dataFd.fd);
+                else (void)privateDirectory(destFd.fd);
                 privateDirectory(generationsFd.fd);
                 struct stat adoptionInfo{};
                 if (::fstatat(generationsFd.fd, legacyAdoptionName, &adoptionInfo, AT_SYMLINK_NOFOLLOW) != 0
@@ -2437,9 +2564,17 @@ CheckpointRestorePreview preview(const PreviewCheckpointRestore &command, Checkp
             if (auto valid = HistoryPath::validateNonLegacySelection(profile, *selected); !valid)
                 throw Failure{std::move(valid.error())};
         } else {
-            const Descriptor destFd(::open(command.destination.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
-            if (destFd.fd < 0) fail(CoreErrorCode::Unopened, "Restore destination profile does not exist");
-            privateDirectory(destFd.fd);
+            const Descriptor destFd(ordinary ? -1 :
+                ::open(StorePaths::absolute(profile.root).c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+            const Descriptor dataFd(ordinary ?
+                ::open(dataDir.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW) : -1);
+            if (ordinary) {
+                if (dataFd.fd < 0) fail(CoreErrorCode::Unopened, "Restore destination profile does not exist");
+                ownedDirectory(dataFd.fd);
+            } else {
+                if (destFd.fd < 0) fail(CoreErrorCode::Unopened, "Restore destination profile does not exist");
+                privateDirectory(destFd.fd);
+            }
             const Descriptor generationsFd(::open(generationsDir.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
             if (generationsFd.fd < 0) fail(CoreErrorCode::Unopened, "Restore destination has no generations directory");
             privateDirectory(generationsFd.fd);
@@ -2468,7 +2603,7 @@ CheckpointRestorePreview preview(const PreviewCheckpointRestore &command, Checkp
         fail(CoreErrorCode::RecoveryRequired, "Prior generation stores do not form a settled pair");
     const auto priorMeta = checkedResult(priorCore.installation());
 
-    checkCheckpointSourceNotOverlapping(command.source, command.destination);
+    checkCheckpointSourceNotOverlapping(command.source, profile);
     const auto selection = checkedResult(inspectCheckpoint(command.source, command.lineage, command.point, limits, stop));
     if ((selection.kind == CheckpointPointKind::Prefix || !selection.unrecoveredSuffix.empty()) && !command.acceptPrefix)
         fail(CoreErrorCode::Rejected, "Restore choice omits a checkpoint suffix. Acknowledge the prefix explicitly");
@@ -2485,57 +2620,75 @@ CheckpointRestorePreview preview(const PreviewCheckpointRestore &command, Checkp
 CheckpointActivationOutcome activate(const ActivateCheckpointRestore &command, CheckpointLimits limits,
     const PortableStop &stop, const ActivationProgress &progress)
 {
-    checkIsolatedDestinationOnly(command.destination, true);
+    const auto profile = resolveUsedDestination(command.destination, command.targetProfile);
+    const bool ordinary = profile.root.isEmpty();
     checkOperationId(command.operation);
     const auto priorGen = checkedResult(GenerationId::parse(command.priorGeneration));
     if (command.reconciliation == ListenerReconciliation::KeepSeparate && !command.listener.empty())
         fail(CoreErrorCode::Rejected, "Explicit listener cannot be combined with --keep-separate");
 
-    const auto profile = profileAt(command.destination);
-    checkNotUnpublishedFreshStageRoot(command.destination);
-    const Descriptor destFd(::open(command.destination.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
-    if (destFd.fd < 0) fail(CoreErrorCode::Unopened, "Restore destination profile does not exist");
-    privateDirectory(destFd.fd);
+    const auto dataDir = StorePaths::absolute(profile.data);
+    const Descriptor destFd(ordinary ? -1 :
+        ::open(StorePaths::absolute(profile.root).c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+    const Descriptor dataFd(ordinary ?
+        ::open(dataDir.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW) : -1);
+    if (ordinary) {
+        if (dataFd.fd < 0) fail(CoreErrorCode::Unopened, "Restore destination profile does not exist");
+        ownedDirectory(dataFd.fd);
+    } else {
+        if (destFd.fd < 0) fail(CoreErrorCode::Unopened, "Restore destination profile does not exist");
+        privateDirectory(destFd.fd);
+    }
 
-    const auto generationsDir = command.destination / "data" / "generations";
+    const auto generationsDir = dataDir / "generations";
     const Descriptor generationsFd(::open(generationsDir.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
     if (generationsFd.fd < 0) fail(CoreErrorCode::Unopened, "Restore destination has no generations directory");
     privateDirectory(generationsFd.fd);
 
     // Exclude an active runtime instance before acquiring the generations lock,
     // without creating directories before validation succeeds.
-    const auto stateDir = command.destination / "state";
+    const auto stateDir = StorePaths::absolute(profile.state);
     const auto lockPath = stateDir / "muzaiten.lock";
     std::unique_ptr<QLockFile> runtimeLock;
-    const auto acquireRuntimeLock = [&] {
-        if (runtimeLock) return;
+    Descriptor stateLease(-1);
+    const auto acquireStateLocks = [&] {
+        const bool needStateLease = ordinary || !command.legacyAdoption.empty();
+        if (runtimeLock && (!needStateLease || stateLease.fd >= 0)) return;
         const Descriptor stateFd(::open(stateDir.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
         if (stateFd.fd < 0) fail(CoreErrorCode::UnsafePath, "Destination state directory is unsafe");
-        privateDirectory(stateFd.fd);
-        struct stat lockStat{};
-        if (::lstat(lockPath.c_str(), &lockStat) == 0 && !S_ISREG(lockStat.st_mode))
-            fail(CoreErrorCode::UnsafePath, "Destination runtime lock is not a regular file");
-        auto lock = std::make_unique<QLockFile>(QFile::decodeName(lockPath.c_str()));
-        lock->setStaleLockTime(0);
-        if (!lock->tryLock(0))
-            fail(CoreErrorCode::Busy, "An active muzaiten instance holds the destination profile");
-        runtimeLock = std::move(lock);
+        if (ordinary) (void)ownedDirectory(stateFd.fd);
+        else (void)privateDirectory(stateFd.fd);
+        if (!runtimeLock) {
+            struct stat lockStat{};
+            if (::lstat(lockPath.c_str(), &lockStat) == 0 && !S_ISREG(lockStat.st_mode))
+                fail(CoreErrorCode::UnsafePath, "Destination runtime lock is not a regular file");
+            auto lock = std::make_unique<QLockFile>(QFile::decodeName(lockPath.c_str()));
+            lock->setStaleLockTime(0);
+            if (!lock->tryLock(0))
+                fail(CoreErrorCode::Busy, "An active muzaiten instance holds the destination profile");
+            runtimeLock = std::move(lock);
+        }
+        if (needStateLease && stateLease.fd < 0) {
+            const int dupFd = ::dup(stateFd.fd);
+            if (dupFd < 0) ioFailure("Cannot hold destination state directory lease");
+            Descriptor lease(dupFd);
+            if (::flock(lease.fd, LOCK_EX | LOCK_NB) != 0)
+                fail(CoreErrorCode::Busy, command.legacyAdoption.empty()
+                    ? "The destination installation is in use"
+                    : "The adopted profile is in use");
+            stateLease.fd = lease.fd;
+            lease.fd = -1;
+        }
     };
-    {
+    if (!command.legacyAdoption.empty()) {
+        acquireStateLocks();
+    } else {
         struct stat stateInfo{};
         if (::lstat(stateDir.c_str(), &stateInfo) == 0) {
-            acquireRuntimeLock();
+            acquireStateLocks();
         } else if (errno != ENOENT) {
             fail(CoreErrorCode::UnsafePath, "Cannot inspect destination state directory");
         }
-    }
-
-    const Descriptor bridgeProfile(command.legacyAdoption.empty() ? -1 :
-        ::open(stateDir.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
-    if (!command.legacyAdoption.empty()) {
-        privateDirectory(bridgeProfile.fd);
-        if (::flock(bridgeProfile.fd, LOCK_EX | LOCK_NB) != 0)
-            fail(CoreErrorCode::Busy, "The adopted profile is in use");
     }
     if (::flock(generationsFd.fd, LOCK_EX | LOCK_NB) != 0)
         fail(CoreErrorCode::Busy, "Destination generations directory is busy");
@@ -2584,7 +2737,7 @@ CheckpointActivationOutcome activate(const ActivateCheckpointRestore &command, C
             || selected->priorGeneration == selected->generation.text())
             fail(CoreErrorCode::WrongOwner, "Activation operation ID belongs to another selection or reconciliation choice");
         if (command.reconciliation == ListenerReconciliation::Link && command.listener.empty()) {
-            checkCheckpointSourceNotOverlapping(command.source, command.destination);
+            checkCheckpointSourceNotOverlapping(command.source, profile);
             const auto selection = checkedResult(
                 inspectCheckpoint(command.source, command.lineage, command.point, limits, stop));
             if (selection.manifest.localListener.empty())
@@ -2595,7 +2748,7 @@ CheckpointActivationOutcome activate(const ActivateCheckpointRestore &command, C
                 fail(CoreErrorCode::WrongOwner,
                     "Activation receipt reconciled listener does not match the pinned checkpoint");
         }
-        const auto [core, history] = reopen(command.destination, selected->generation, false);
+        const auto [core, history] = reopen(checkedResult(HistoryPath::checked(profile, selected->generation)), false);
         if (core.writerOrigin != saved->outcome.installed.coreOrigin
             || history.writerOrigin != saved->outcome.installed.historyOrigin
             || core.listener != saved->outcome.localListener
@@ -2624,7 +2777,7 @@ CheckpointActivationOutcome activate(const ActivateCheckpointRestore &command, C
     if (!priorPath.storesExist())
         fail(CoreErrorCode::Unopened, "Prior generation stores do not exist");
 
-    checkCheckpointSourceNotOverlapping(command.source, command.destination);
+    checkCheckpointSourceNotOverlapping(command.source, profile);
 
     const bool reclaimed = reclaimUsedStage(
         profile, generationsDir, generationsFd.fd, selected, command.priorGeneration, progress);
@@ -2673,15 +2826,35 @@ CheckpointActivationOutcome activate(const ActivateCheckpointRestore &command, C
     }
 
     checkCancelled(stop);
-    for (const auto *sub : {"state", "cache", "config"}) {
-        const auto sibling = command.destination / sub;
-        struct stat siblingInfo{};
-        if (::lstat(sibling.c_str(), &siblingInfo) != 0) {
-            if (errno != ENOENT) fail(CoreErrorCode::UnsafePath, "Cannot inspect destination profile directory");
-            createPrivateDirectories(sibling);
+    if (ordinary) {
+        const auto ensureOrdinaryCategory = [&](const QString &path, auto createDir) {
+            const auto native = StorePaths::absolute(path);
+            struct stat info{};
+            if (::lstat(native.c_str(), &info) != 0) {
+                if (errno != ENOENT) fail(CoreErrorCode::UnsafePath, "Cannot inspect destination profile directory");
+                (void)createDir();
+            }
+        };
+        ensureOrdinaryCategory(profile.state, [&] { return AppPaths::stateDir(profile, true); });
+        ensureOrdinaryCategory(profile.cache, [&] { return AppPaths::cacheDir(profile, true); });
+        ensureOrdinaryCategory(profile.config, [&] { return AppPaths::configDir(profile, true); });
+        try {
+            (void)StorePaths::ordinaryDataRoot(profile);
+        } catch (const StorePaths::Refusal &error) {
+            fail(CoreErrorCode::UnsafePath, error.what());
+        }
+    } else {
+        const auto rootDir = StorePaths::absolute(profile.root);
+        for (const auto *sub : {"state", "cache", "config"}) {
+            const auto sibling = rootDir / sub;
+            struct stat siblingInfo{};
+            if (::lstat(sibling.c_str(), &siblingInfo) != 0) {
+                if (errno != ENOENT) fail(CoreErrorCode::UnsafePath, "Cannot inspect destination profile directory");
+                createPrivateDirectories(sibling);
+            }
         }
     }
-    acquireRuntimeLock();
+    acquireStateLocks();
     const auto newGen = GenerationId::mint();
     if (newGen.text() == command.priorGeneration)
         fail(CoreErrorCode::Storage, "Minted generation collided with the prior generation");
@@ -2748,7 +2921,7 @@ CheckpointActivationOutcome activate(const ActivateCheckpointRestore &command, C
     if (managed) {
         const Descriptor directory(::open(stageDir.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
         const QJsonObject successor{{"schema", QStringLiteral("muzaiten-legacy-successor/1")},
-            {"anchor", QString::fromStdString(command.legacyAdoption)}, {"home", profile.root},
+            {"anchor", QString::fromStdString(command.legacyAdoption)}, {"home", profile.installationPath()},
             {"generation", QString::fromStdString(newGen.text())},
             {"generation_identity", directoryIdentity(privateDirectory(directory.fd))}};
         const auto raw = QJsonDocument(successor).toJson(QJsonDocument::Compact);
@@ -3824,7 +3997,7 @@ CoreResult<QJsonObject> prepareLegacyPair(const LegacyPreparation &command,
             result.insert("ok", true);
             return result;
         };
-        const bool reclaimed = reclaimFreshStage(parent.fd, command.workspace);
+        const bool reclaimed = reclaimFreshStage(parent.fd, command.workspace, leaf);
         if (reclaimed) sync(parent.fd);
         const Descriptor existing(::openat(parent.fd, leaf.c_str(),
             O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
@@ -3901,7 +4074,7 @@ CoreResult<QJsonObject> prepareLegacyPair(const LegacyPreparation &command,
             ioFailure("Cannot publish prepared legacy profile");
         staging.markPublished();
         sync(parent.fd);
-        clearFreshStageOwner(parent.fd, true);
+        staging.clearOwner(true);
         return result;
     });
 }

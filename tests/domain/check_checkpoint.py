@@ -3980,6 +3980,265 @@ conn.close()
     finally:
         shutil.rmtree(big_prof, ignore_errors=True)
 
+    # 39. Abandoned private restore staging reclaim: verify all five isolation and
+    # durability scenarios under real SIGKILL interruptions and live contention:
+    # (1) ordinary retry after abandoned staging, (2) multiple destinations sharing
+    # a parent directory with per-destination ownership and fencing, (3) live
+    # concurrent attempt refusal, (4) unrelated neighboring directories and symlink
+    # safety, and (5) post-rename retry preserving the original receipt.
+    # Scenario 1: ordinary retry after simulated SIGKILL before final rename.
+    s1_parent = root / "fresh-reclaim-s1"
+    s1_parent.mkdir(mode=0o700)
+    s1_target = s1_parent / "ordinary-dest"
+    run(caller, "fresh-restore-phase", "interrupt", "before-publish",
+        folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        s1_target, "op-s1-ordinary", env=no_store_env, status=-signal.SIGKILL)
+    assert not s1_target.exists()
+    s1_owner = s1_parent / ".muzaiten-restore.owner"
+    assert s1_owner.is_file()
+    s1_stage = s1_parent / decode_cbor_map(s1_owner.read_bytes())["stage"]
+    assert s1_stage.is_dir()
+    s1_cmd = [ctl, "checkpoint", "restore", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+              s1_target, "op-s1-ordinary", "--own-library"]
+    s1_recovered = json.loads(run(*s1_cmd, env=no_store_env))
+    assert not s1_recovered["replayed"]
+    assert s1_target.is_dir() and not s1_stage.exists() and not s1_owner.exists()
+    check_storage(s1_target, "selected", status=0)
+
+    # Scenario 2: multiple destinations sharing one parent directory reclaim ONLY
+    # their own abandoned staging and never disturb sibling destinations' stages
+    # or published profiles, while fencing per-target stages from external writers.
+    s2_parent = root / "fresh-reclaim-s2-shared"
+    s2_parent.mkdir(mode=0o700)
+    s2_dest_a = s2_parent / "dest-a"
+    s2_dest_b = s2_parent / "dest-b"
+    run(caller, "fresh-restore-phase", "interrupt", "before-publish",
+        folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        s2_dest_a, "op-s2-a", env=no_store_env, status=-signal.SIGKILL)
+    assert not s2_dest_a.exists()
+    s2_owner_a = s2_parent / ".muzaiten-restore.owner"
+    assert s2_owner_a.is_file()
+    s2_map_a = decode_cbor_map(s2_owner_a.read_bytes())
+    assert s2_map_a["target"] == "dest-a"
+    s2_stage_a = s2_parent / s2_map_a["stage"]
+    assert s2_stage_a.is_dir()
+    s2_owner_a_bytes = s2_owner_a.read_bytes()
+    s2_stage_a_tree = snapshot_tree(s2_stage_a)
+
+    # Interrupt dest-b in the same parent: must use a per-target owner slot and leave dest-a untouched.
+    run(caller, "fresh-restore-phase", "interrupt", "before-publish",
+        folder_b, *lineage(sum_b), tip_b["generation"], tip_b["sha256"],
+        s2_dest_b, "op-s2-b", env=no_store_env, status=-signal.SIGKILL)
+    assert not s2_dest_b.exists()
+    assert s2_owner_a.read_bytes() == s2_owner_a_bytes
+    assert snapshot_tree(s2_stage_a) == s2_stage_a_tree
+    s2_owner_b = s2_parent / f".muzaiten-restore.owner.{hashlib.sha256(b'dest-b').hexdigest()[:32]}"
+    assert s2_owner_b.is_file()
+    s2_map_b = decode_cbor_map(s2_owner_b.read_bytes())
+    assert s2_map_b["target"] == "dest-b"
+    s2_stage_b = s2_parent / s2_map_b["stage"]
+    s2_gen_b = s2_map_b["generation"]
+    assert s2_stage_b.is_dir() and s2_stage_b != s2_stage_a
+
+    # Per-target staged directory must also be fenced from external writers and storage checks.
+    s2_stage_b_env = selected_env(s2_stage_b, "selected")
+    s2_chk = subprocess.run([str(app_bin), "--check-storage"], env=s2_stage_b_env, capture_output=True, timeout=35)
+    assert s2_chk.returncode == 2 and b"unpublished fresh restore stage" in (s2_chk.stdout + s2_chk.stderr)
+    run(caller, s2_stage_b, s2_gen_b, "append", env=selected_env(s2_stage_b, s2_gen_b),
+        status=1, contains="unpublished fresh restore stage")
+
+    # Retry dest-b: reclaims ONLY dest-b's stage/owner and leaves dest-a's stage/owner untouched.
+    s2_cmd_b = [ctl, "checkpoint", "restore", folder_b, *lineage(sum_b), tip_b["generation"], tip_b["sha256"],
+                s2_dest_b, "op-s2-b", "--own-library"]
+    s2_pub_b = json.loads(run(*s2_cmd_b, env=no_store_env))
+    assert not s2_pub_b["replayed"]
+    assert s2_dest_b.is_dir() and not s2_stage_b.exists() and not s2_owner_b.exists()
+    assert s2_owner_a.read_bytes() == s2_owner_a_bytes
+    assert snapshot_tree(s2_stage_a) == s2_stage_a_tree
+    check_storage(s2_dest_b, "selected", status=0)
+
+    # Replay dest-b while dest-a still has an abandoned stage: preserves both dest-b receipt and dest-a stage.
+    s2_b_receipt = (s2_dest_b / "checkpoint-restore.cbor").read_bytes()
+    s2_b_tree = snapshot_tree(s2_dest_b)
+    assert json.loads(run(*s2_cmd_b, env=no_store_env)) == dict(s2_pub_b, replayed=True)
+    assert (s2_dest_b / "checkpoint-restore.cbor").read_bytes() == s2_b_receipt
+    assert s2_owner_a.read_bytes() == s2_owner_a_bytes
+    assert snapshot_tree(s2_stage_a) == s2_stage_a_tree
+
+    # Now retry dest-a: reclaims ONLY dest-a's stage/owner and leaves published dest-b untouched.
+    s2_cmd_a = [ctl, "checkpoint", "restore", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+                s2_dest_a, "op-s2-a", "--own-library"]
+    s2_pub_a = json.loads(run(*s2_cmd_a, env=no_store_env))
+    assert not s2_pub_a["replayed"]
+    assert s2_dest_a.is_dir() and not s2_stage_a.exists() and not s2_owner_a.exists()
+    assert snapshot_tree(s2_dest_b) == s2_b_tree
+    check_storage(s2_dest_a, "selected", status=0)
+
+    # Scenario 3: live concurrent restore attempt must NOT be reclaimed; concurrent callers
+    # for the same destination or a sibling destination fail with exit 4 (Busy).
+    s3_parent = root / "fresh-reclaim-s3-live"
+    s3_parent.mkdir(mode=0o700)
+    s3_dest = s3_parent / "live-dest"
+    s3_sibling = s3_parent / "sibling-dest"
+    with subprocess.Popen(
+        [caller, "fresh-restore-phase", "pause", "before-publish",
+         folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+         s3_dest, "op-s3-live"],
+        env=no_store_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ) as live_restore:
+        try:
+            assert select.select([live_restore.stdout], [], [], 20)[0]
+            assert live_restore.stdout.readline() == b"paused\n"
+            s3_owner = s3_parent / ".muzaiten-restore.owner"
+            assert s3_owner.is_file()
+            s3_stage = s3_parent / decode_cbor_map(s3_owner.read_bytes())["stage"]
+            assert s3_stage.is_dir()
+            before_s3 = snapshot_tree(s3_parent)
+
+            run(ctl, "checkpoint", "restore", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+                s3_dest, "op-s3-live", "--own-library", env=no_store_env, status=4, contains="busy")
+            run(ctl, "checkpoint", "restore", folder_b, *lineage(sum_b), tip_b["generation"], tip_b["sha256"],
+                s3_sibling, "op-s3-sibling", "--own-library", env=no_store_env, status=4, contains="busy")
+            assert snapshot_tree(s3_parent) == before_s3
+            assert s3_stage.is_dir() and s3_owner.is_file()
+
+            live_restore.stdin.write(b"\n")
+            live_restore.stdin.flush()
+            out, err = live_restore.communicate(timeout=35)
+            assert live_restore.returncode == 0, (out, err)
+            s3_outcome = json.loads(out.decode())
+            assert not s3_outcome["replayed"]
+        finally:
+            if live_restore.poll() is None:
+                live_restore.kill()
+                live_restore.communicate(timeout=15)
+    assert s3_dest.is_dir() and not s3_sibling.exists() and not (s3_parent / ".muzaiten-restore.owner").exists()
+    check_storage(s3_dest, "selected", status=0)
+
+    # Scenario 4: unrelated neighboring directories (ordinary, dot-prefixed, and symlinked)
+    # stay untouched across abandoned staging reclaim, and symlinked stages are refused
+    # without following or modifying their targets.
+    s4_parent = root / "fresh-reclaim-s4-neighbors"
+    s4_parent.mkdir(mode=0o700)
+    s4_outside = root / "fresh-reclaim-s4-outside"
+    s4_outside.mkdir(mode=0o700)
+    (s4_outside / "secret.txt").write_bytes(b"outside-secret-untouched")
+    s4_plain_neighbor = s4_parent / "unrelated-neighbor"
+    s4_plain_neighbor.mkdir(mode=0o755)
+    (s4_plain_neighbor / "note.txt").write_bytes(b"keep-plain-neighbor")
+    s4_dot_neighbor = s4_parent / ".muzaiten-restore-unrelated"
+    s4_dot_neighbor.mkdir(mode=0o700)
+    (s4_dot_neighbor / "keep.dat").write_bytes(b"keep-dot-neighbor")
+    s4_link_neighbor = s4_parent / ".muzaiten-restore-link"
+    s4_link_neighbor.symlink_to(s4_outside)
+
+    s4_plain_snap = snapshot_tree(s4_plain_neighbor)
+    s4_dot_snap = snapshot_tree(s4_dot_neighbor)
+    s4_outside_snap = snapshot_tree(s4_outside)
+
+    s4_target = s4_parent / "dest-clean"
+    run(caller, "fresh-restore-phase", "interrupt", "before-publish",
+        folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        s4_target, "op-s4-clean", env=no_store_env, status=-signal.SIGKILL)
+    s4_clean = json.loads(run(
+        ctl, "checkpoint", "restore", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        s4_target, "op-s4-clean", "--own-library", env=no_store_env,
+    ))
+    assert not s4_clean["replayed"] and s4_target.is_dir()
+    assert snapshot_tree(s4_plain_neighbor) == s4_plain_snap
+    assert snapshot_tree(s4_dot_neighbor) == s4_dot_snap
+    assert s4_link_neighbor.is_symlink() and os.readlink(s4_link_neighbor) == str(s4_outside)
+    assert snapshot_tree(s4_outside) == s4_outside_snap
+
+    # Symlink replacing an abandoned staging directory or nested directory must refuse without following.
+    s4_sym_target = s4_parent / "dest-symlink-guard"
+    run(caller, "fresh-restore-phase", "interrupt", "before-publish",
+        folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        s4_sym_target, "op-s4-sym", env=no_store_env, status=-signal.SIGKILL)
+    s4_sym_owner = s4_parent / ".muzaiten-restore.owner"
+    s4_sym_stage = s4_parent / decode_cbor_map(s4_sym_owner.read_bytes())["stage"]
+    s4_sym_backup = root / "fresh-reclaim-s4-stage-backup"
+    s4_sym_stage.rename(s4_sym_backup)
+    s4_sym_stage.symlink_to(s4_outside)
+    run(ctl, "checkpoint", "restore", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        s4_sym_target, "op-s4-sym", "--own-library", env=no_store_env, status=1)
+    assert not s4_sym_target.exists()
+    assert s4_sym_stage.is_symlink() and snapshot_tree(s4_outside) == s4_outside_snap
+    s4_sym_stage.unlink()
+    s4_sym_backup.rename(s4_sym_stage)
+    s4_state_dir = s4_sym_stage / "state"
+    s4_state_dir.rmdir()
+    s4_state_dir.symlink_to(s4_outside)
+    run(ctl, "checkpoint", "restore", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        s4_sym_target, "op-s4-sym", "--own-library", env=no_store_env, status=1)
+    assert not s4_sym_target.exists()
+    assert s4_state_dir.is_symlink() and snapshot_tree(s4_outside) == s4_outside_snap
+    s4_state_dir.unlink()
+    s4_state_dir.mkdir(mode=0o700)
+    s4_sym_done = json.loads(run(
+        ctl, "checkpoint", "restore", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        s4_sym_target, "op-s4-sym", "--own-library", env=no_store_env,
+    ))
+    assert not s4_sym_done["replayed"] and s4_sym_target.is_dir()
+    assert snapshot_tree(s4_outside) == s4_outside_snap
+
+    # Scenario 5: post-rename retry preserves the original receipt (both after normal
+    # completion and after SIGKILL right after renameat2 before owner cleanup, in both
+    # primary and per-target owner slots).
+    s5_parent = root / "fresh-reclaim-s5-post-rename"
+    s5_parent.mkdir(mode=0o700)
+    s5_primary = s5_parent / "post-primary"
+    run(caller, "fresh-restore-phase", "interrupt", "after-publish-before-owner-clear",
+        folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        s5_primary, "op-s5-primary", env=no_store_env, status=-signal.SIGKILL)
+    assert s5_primary.is_dir()
+    s5_primary_owner = s5_parent / ".muzaiten-restore.owner"
+    assert s5_primary_owner.is_file()
+    s5_primary_receipt_bytes = (s5_primary / "checkpoint-restore.cbor").read_bytes()
+    s5_primary_receipt_map = decode_cbor_map(s5_primary_receipt_bytes)
+
+    s5_primary_cmd = [ctl, "checkpoint", "restore", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+                      s5_primary, "op-s5-primary", "--own-library"]
+    s5_primary_replayed = json.loads(run(*s5_primary_cmd, env=no_store_env))
+    assert s5_primary_replayed["replayed"] is True
+    assert s5_primary_replayed["installed"]["installation"] == s5_primary_receipt_map["installed"][0]
+    assert (s5_primary / "checkpoint-restore.cbor").read_bytes() == s5_primary_receipt_bytes
+    assert not s5_primary_owner.exists()
+    check_storage(s5_primary, "selected", status=0)
+
+    # Also verify post-rename crash in a scoped per-target owner slot while another
+    # destination holds the primary owner slot.
+    s5_other = s5_parent / "other-abandoned"
+    run(caller, "fresh-restore-phase", "interrupt", "before-publish",
+        folder_b, *lineage(sum_b), tip_b["generation"], tip_b["sha256"],
+        s5_other, "op-s5-other", env=no_store_env, status=-signal.SIGKILL)
+    s5_other_owner = s5_parent / ".muzaiten-restore.owner"
+    s5_other_owner_bytes = s5_other_owner.read_bytes()
+    s5_other_stage = s5_parent / decode_cbor_map(s5_other_owner_bytes)["stage"]
+    s5_other_stage_tree = snapshot_tree(s5_other_stage)
+
+    s5_scoped = s5_parent / "post-scoped"
+    run(caller, "fresh-restore-phase", "interrupt", "after-publish-before-owner-clear",
+        folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        s5_scoped, "op-s5-scoped", env=no_store_env, status=-signal.SIGKILL)
+    assert s5_scoped.is_dir()
+    s5_scoped_owner = s5_parent / f".muzaiten-restore.owner.{hashlib.sha256(b'post-scoped').hexdigest()[:32]}"
+    assert s5_scoped_owner.is_file()
+    s5_scoped_receipt_bytes = (s5_scoped / "checkpoint-restore.cbor").read_bytes()
+    s5_scoped_receipt_map = decode_cbor_map(s5_scoped_receipt_bytes)
+
+    s5_scoped_replayed = json.loads(run(
+        ctl, "checkpoint", "restore", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        s5_scoped, "op-s5-scoped", "--own-library", env=no_store_env,
+    ))
+    assert s5_scoped_replayed["replayed"] is True
+    assert s5_scoped_replayed["installed"]["installation"] == s5_scoped_receipt_map["installed"][0]
+    assert (s5_scoped / "checkpoint-restore.cbor").read_bytes() == s5_scoped_receipt_bytes
+    assert not s5_scoped_owner.exists()
+    assert s5_other_owner.read_bytes() == s5_other_owner_bytes
+    assert snapshot_tree(s5_other_stage) == s5_other_stage_tree
+    check_storage(s5_scoped, "selected", status=0)
+
 
 def retired_section_extensions(root):
     folder = root / "retired-section-ext"

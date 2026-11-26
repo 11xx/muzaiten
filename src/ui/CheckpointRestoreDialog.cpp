@@ -9,6 +9,7 @@
 
 #include <QCheckBox>
 #include <QComboBox>
+#include <QCoreApplication>
 #include <QDateTime>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -20,11 +21,13 @@
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QPlainTextEdit>
+#include <QProcess>
 #include <QPushButton>
 #include <QVBoxLayout>
 
 #include <algorithm>
 #include <atomic>
+#include <optional>
 
 using namespace Qt::StringLiterals;
 using namespace muzaiten::domain;
@@ -112,9 +115,40 @@ QString describeSurvivor(const SurvivorInspectionReport &report)
     return lines.join(u'\n');
 }
 
+struct UsedTarget {
+    QString display;
+    fs::path destination;
+    std::optional<AppPaths::Profile> profile;
+    bool ordinary = false;
+};
+
+UsedTarget targetForProfile(const AppPaths::Profile &profile)
+{
+    if (profile.root.isEmpty())
+        return {profile.installationPath(), {}, profile, true};
+    return {profile.root, StorePaths::absolute(profile.root), profile, false};
+}
+
+bool overlapsProfile(const fs::path &candidate, const AppPaths::Profile &profile)
+{
+    try {
+        const auto resolved = StorePaths::resolvedPath(QFile::decodeName(candidate.c_str()));
+        for (const auto &path : {profile.root, profile.data, profile.state, profile.cache, profile.config}) {
+            if (path.isEmpty()) continue;
+            const auto storage = StorePaths::resolvedPath(path);
+            if (StorePaths::within(resolved, storage) || StorePaths::within(storage, resolved))
+                return true;
+        }
+    } catch (const StorePaths::Refusal &) {
+        return true;
+    }
+    return false;
+}
+
 class RestoreDialog final : public QDialog {
 public:
-    explicit RestoreDialog(QWidget *parent, const QString &initial);
+    explicit RestoreDialog(QWidget *parent, const QString &initial,
+        std::optional<AppPaths::Profile> offlineTarget = std::nullopt);
     ~RestoreDialog() override { if (stopping) stopping->store(true); }
 
 private:
@@ -140,13 +174,17 @@ private:
     void updateControls();
     void pickFresh();
     void pickUsed();
-    void previewUsed(const QString &destination, std::string listener = {});
-    void installUsed(const QString &destination, const CheckpointRestorePreview &preview, std::string listener);
+    void previewUsed(const UsedTarget &target, std::string listener = {});
+    void installUsed(const UsedTarget &target, const CheckpointRestorePreview &preview, std::string listener);
     void inspect();
+    void reopenTarget();
     fs::path source;
+    std::optional<AppPaths::Profile> offlineProfile;
     std::vector<CheckpointRecoveryPoint> points;
     std::shared_ptr<std::atomic_bool> stopping;
+    bool activatedOfflineTarget = false;
     QLabel *folder;
+    QLabel *targetLabel = nullptr;
     QLabel *exact;
     QComboBox *choices;
     QCheckBox *acceptPrefix;
@@ -154,47 +192,94 @@ private:
     QPushButton *browse;
     QPushButton *fresh;
     QPushButton *used;
+    QPushButton *targetPreview = nullptr;
+    QPushButton *ordinaryUsed = nullptr;
     QPushButton *survivor;
+    QPushButton *reopenButton = nullptr;
     QPushButton *cancel;
 };
 
-RestoreDialog::RestoreDialog(QWidget *parent, const QString &initial) : QDialog(parent)
+RestoreDialog::RestoreDialog(QWidget *parent, const QString &initial,
+    std::optional<AppPaths::Profile> offlineTarget)
+    : QDialog(parent), offlineProfile(std::move(offlineTarget))
 {
     setObjectName(u"checkpointRestoreDialog"_s);
     setWindowTitle(u"Restore from recovery directory"_s);
-    setAttribute(Qt::WA_DeleteOnClose);
     auto *layout = new QVBoxLayout(this);
     auto *form = new QFormLayout;
     layout->addLayout(form);
     folder = new QLabel(this);
+    folder->setObjectName(u"checkpointFolder"_s);
     folder->setTextFormat(Qt::PlainText);
     folder->setWordWrap(true);
     choices = new QComboBox(this);
+    choices->setObjectName(u"checkpointPoints"_s);
     exact = new QLabel(this);
+    exact->setObjectName(u"checkpointExact"_s);
     exact->setTextFormat(Qt::PlainText);
     exact->setWordWrap(true);
     exact->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    if (offlineProfile) {
+        targetLabel = new QLabel(this);
+        targetLabel->setObjectName(u"checkpointTarget"_s);
+        targetLabel->setTextFormat(Qt::PlainText);
+        targetLabel->setWordWrap(true);
+        targetLabel->setText(offlineProfile->root.isEmpty()
+            ? u"Ordinary installation (%1)"_s.arg(offlineProfile->installationPath())
+            : offlineProfile->root);
+        form->addRow(u"Target installation"_s, targetLabel);
+    }
     form->addRow(u"Recovery directory"_s, folder);
     form->addRow(u"Verified point"_s, choices);
     form->addRow(exact);
     acceptPrefix = new QCheckBox(u"Use this earlier point and omit the later changes"_s, this);
+    acceptPrefix->setObjectName(u"checkpointAcceptPrefix"_s);
     layout->addWidget(acceptPrefix);
     details = new QPlainTextEdit(this);
+    details->setObjectName(u"checkpointDetails"_s);
     details->setReadOnly(true);
     layout->addWidget(details);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, this);
     layout->addWidget(buttons);
     browse = buttons->addButton(u"Choose recovery directory…"_s, QDialogButtonBox::ActionRole);
+    browse->setObjectName(u"checkpointBrowse"_s);
     fresh = buttons->addButton(u"Restore to new installation…"_s, QDialogButtonBox::ActionRole);
+    fresh->setObjectName(u"checkpointFresh"_s);
+    if (offlineProfile) {
+        targetPreview = buttons->addButton(u"Preview this installation"_s, QDialogButtonBox::ActionRole);
+        targetPreview->setObjectName(u"checkpointPreviewTarget"_s);
+        reopenButton = buttons->addButton(u"Reopen library"_s, QDialogButtonBox::ActionRole);
+        reopenButton->setObjectName(u"checkpointReopen"_s);
+        reopenButton->setVisible(false);
+    } else if (!AppPaths::resolveProfile().root.isEmpty()) {
+        ordinaryUsed = buttons->addButton(u"Preview ordinary installation"_s, QDialogButtonBox::ActionRole);
+        ordinaryUsed->setObjectName(u"checkpointPreviewOrdinary"_s);
+    }
     used = buttons->addButton(u"Preview existing installation…"_s, QDialogButtonBox::ActionRole);
+    used->setObjectName(u"checkpointUsed"_s);
     survivor = buttons->addButton(u"Inspect surviving store…"_s, QDialogButtonBox::ActionRole);
+    survivor->setObjectName(u"checkpointSurvivor"_s);
     cancel = buttons->addButton(u"Cancel operation"_s, QDialogButtonBox::ActionRole);
+    cancel->setObjectName(u"checkpointCancel"_s);
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
     connect(browse, &QPushButton::clicked, this, [this] {
         const auto path = QFileDialog::getExistingDirectory(this, u"Choose a recovery directory"_s, folder->text());
         if (!path.isEmpty()) discover(path);
     });
     connect(fresh, &QPushButton::clicked, this, [this] { pickFresh(); });
+    if (targetPreview) {
+        connect(targetPreview, &QPushButton::clicked, this, [this] {
+            previewUsed(targetForProfile(*offlineProfile));
+        });
+    }
+    if (ordinaryUsed) {
+        connect(ordinaryUsed, &QPushButton::clicked, this, [this] {
+            previewUsed(targetForProfile(AppPaths::ordinaryProfile()));
+        });
+    }
+    if (reopenButton) {
+        connect(reopenButton, &QPushButton::clicked, this, [this] { reopenTarget(); });
+    }
     connect(used, &QPushButton::clicked, this, [this] { pickUsed(); });
     connect(survivor, &QPushButton::clicked, this, [this] { inspect(); });
     connect(cancel, &QPushButton::clicked, this, [this] { if (stopping) stopping->store(true); });
@@ -226,7 +311,9 @@ void RestoreDialog::discover(const QString &path)
             }
         }
         if (points.empty()) issues << u"No recovery point verified in this directory."_s;
-        else issues << u"Select a verified point to inspect or restore into an isolated installation."_s;
+        else issues << (offlineProfile
+            ? u"Select a verified point to inspect or restore into this closed installation."_s
+            : u"Select a verified point to inspect or restore into a closed installation."_s);
         details->setPlainText(issues.join(u'\n'));
     });
 }
@@ -242,8 +329,14 @@ void RestoreDialog::updateControls()
     acceptPrefix->setVisible(prefix);
     acceptPrefix->setEnabled(!stopping);
     fresh->setEnabled(actionable);
+    if (targetPreview) targetPreview->setEnabled(actionable);
+    if (ordinaryUsed) ordinaryUsed->setEnabled(actionable);
     used->setEnabled(actionable);
     survivor->setEnabled(actionable);
+    if (reopenButton) {
+        reopenButton->setVisible(activatedOfflineTarget);
+        reopenButton->setEnabled(!stopping && activatedOfflineTarget);
+    }
     cancel->setVisible(bool(stopping));
     if (point) {
         const auto &tip = point->manifest.segments.back();
@@ -285,32 +378,37 @@ void RestoreDialog::pickUsed()
 {
     const auto destination = QFileDialog::getExistingDirectory(this, u"Choose a closed isolated installation"_s);
     if (destination.isEmpty()) return;
-    const auto active = AppPaths::resolveProfile().root;
-    if (!active.isEmpty() && StorePaths::absolute(destination) == StorePaths::resolvedPath(active)) {
+    if (!offlineProfile && overlapsProfile(StorePaths::absolute(destination), AppPaths::resolveProfile())) {
         details->setPlainText(u"Choose a closed installation outside the running profile."_s);
         return;
     }
-    previewUsed(destination);
+    previewUsed({destination, StorePaths::absolute(destination), std::nullopt, false});
 }
 
-void RestoreDialog::previewUsed(const QString &destination, std::string listener)
+void RestoreDialog::previewUsed(const UsedTarget &target, std::string listener)
 {
     const auto &point = points[static_cast<std::size_t>(choices->currentIndex())];
-    const PreviewCheckpointRestore command{source, StorePaths::absolute(destination), point.manifest.lineage,
-        point.manifest.segments.back(), {}, listener, acceptPrefix->isChecked()};
-    run(u"Comparing the recovery point with the isolated installation…"_s, [command](auto stop) {
+    const PreviewCheckpointRestore command{source, target.destination, point.manifest.lineage,
+        point.manifest.segments.back(), {}, listener, acceptPrefix->isChecked(), target.profile};
+    const auto activity = target.ordinary
+        ? u"Comparing the recovery point with the ordinary installation…"_s
+        : u"Comparing the recovery point with the isolated installation…"_s;
+    run(activity, [command](auto stop) {
         return previewCheckpointRestore(command, {}, stop);
-    }, [this, destination, listener = std::move(listener)](const CheckpointRestorePreview &preview) {
+    }, [this, target, listener = std::move(listener)](const CheckpointRestorePreview &preview) {
         details->setPlainText(describePreview(preview));
-        installUsed(destination, preview, listener);
+        installUsed(target, preview, listener);
     });
 }
 
-void RestoreDialog::installUsed(const QString &destination, const CheckpointRestorePreview &preview, std::string listener)
+void RestoreDialog::installUsed(const UsedTarget &target, const CheckpointRestorePreview &preview, std::string listener)
 {
+    const auto prompt = target.ordinary
+        ? u"Create a verified generation at %1 and select it for this ordinary installation? The prior generation stays in place."_s.arg(target.display)
+        : u"Create a verified generation at %1 and select it for that isolated installation? The prior generation stays in place."_s.arg(target.display);
     QMessageBox confirmation(QMessageBox::Question, u"Restore to the closed installation?"_s,
-        u"Create a verified generation at %1 and select it for that isolated installation? The prior generation stays in place."_s
-            .arg(destination), QMessageBox::Cancel, this);
+        prompt, QMessageBox::Cancel, this);
+    confirmation.setObjectName(u"checkpointActivateConfirmation"_s);
     confirmation.setTextFormat(Qt::PlainText);
     confirmation.setDetailedText(describePreview(preview));
     QPushButton *link = nullptr;
@@ -332,21 +430,48 @@ void RestoreDialog::installUsed(const QString &destination, const CheckpointRest
         bool accepted = false;
         const auto id = QInputDialog::getText(this, u"Checkpoint listener"_s, u"Recovery listener ID"_s,
             QLineEdit::Normal, {}, &accepted).trimmed();
-        if (accepted && !id.isEmpty()) previewUsed(destination, id.toStdString());
+        if (accepted && !id.isEmpty()) previewUsed(target, id.toStdString());
         return;
     }
     if (!chosen || (chosen != link && chosen != separate && chosen != install)) return;
     const auto mode = chosen == link ? ListenerReconciliation::Link
         : chosen == separate ? ListenerReconciliation::KeepSeparate : ListenerReconciliation::None;
-    const ActivateCheckpointRestore command{source, StorePaths::absolute(destination), preview.source, preview.point,
+    const ActivateCheckpointRestore command{source, target.destination, preview.source, preview.point,
         preview.priorGeneration, operation().toStdString(), mode == ListenerReconciliation::Link ? listener : std::string{},
-        mode, acceptPrefix->isChecked(), preview.legacyAdoption};
-    run(u"Restoring and reopening the isolated pair…"_s, [command](auto stop) {
+        mode, acceptPrefix->isChecked(), preview.legacyAdoption, target.profile};
+    const auto activity = target.ordinary
+        ? u"Restoring and reopening the ordinary installation pair…"_s
+        : u"Restoring and reopening the isolated pair…"_s;
+    run(activity, [command](auto stop) {
         return activateCheckpointRestore(command, {}, stop);
-    }, [this, destination](const CheckpointActivationOutcome &restored) {
+    }, [this, target](const CheckpointActivationOutcome &restored) {
+        if (offlineProfile && target.profile && target.profile->installationPath() == offlineProfile->installationPath())
+            activatedOfflineTarget = true;
         details->setPlainText(u"Reopened and selected a writable pair at %1.\nGeneration %2"_s
-            .arg(destination, text(restored.installed.installation)));
+            .arg(target.display, text(restored.installed.installation)));
     });
+}
+
+void RestoreDialog::reopenTarget()
+{
+    if (!offlineProfile) return;
+    QProcess launch;
+    launch.setProgram(QCoreApplication::applicationFilePath());
+    auto environment = QProcessEnvironment::systemEnvironment();
+    environment.remove(u"MUZAITEN_STORE_GENERATION"_s);
+    if (offlineProfile->root.isEmpty()) {
+        environment.remove(u"MUZAITEN_STATE_ROOT"_s);
+        environment.remove(u"MUZAITEN_DEV_STATE"_s);
+    } else {
+        launch.setArguments({u"--state-root"_s, offlineProfile->root});
+        environment.insert(u"MUZAITEN_STORE_GENERATION"_s, u"selected"_s);
+    }
+    launch.setProcessEnvironment(environment);
+    if (!launch.startDetached()) {
+        details->setPlainText(u"Cannot start Muzaiten for this installation."_s);
+        return;
+    }
+    accept();
 }
 
 void RestoreDialog::inspect()
@@ -366,5 +491,17 @@ void RestoreDialog::inspect()
 void CheckpointRestoreDialog::open(QWidget *parent, const QString &recoveryFolder)
 {
     auto *dialog = new RestoreDialog(parent, recoveryFolder);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
     dialog->open();
+}
+
+std::unique_ptr<QDialog> CheckpointRestoreDialog::create(const AppPaths::Profile &targetProfile,
+    const QString &recoveryFolder)
+{
+    return std::make_unique<RestoreDialog>(nullptr, recoveryFolder, targetProfile);
+}
+
+int CheckpointRestoreDialog::run(const AppPaths::Profile &targetProfile, const QString &recoveryFolder)
+{
+    return create(targetProfile, recoveryFolder)->exec() == QDialog::Accepted ? 0 : 0;
 }
