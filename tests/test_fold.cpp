@@ -758,6 +758,26 @@ private slots:
         QCOMPARE(Fold::cacheSignature(), Fold::cacheSignature());
         QVERIFY(Fold::cacheSignature() != Fold::kVersion);
     }
+
+    void tiedHanSegmentationPreservesUniformReadingsUpToGlobalBudget()
+    {
+        const QString repeated = QString::fromUtf8("喁").repeated(11);
+        const QVector<Fold::FoldResult> all = Fold::foldAll(repeated);
+        QCOMPARE(all.size(), 65);
+        QSet<QString> forms;
+        for (const Fold::FoldResult &f : all) forms.insert(f.text);
+        QCOMPARE(forms.size(), 65);
+        QVERIFY(forms.contains(QStringLiteral("yong").repeated(11)));
+        QVERIFY(forms.contains(QStringLiteral("yu").repeated(11)));
+        QVERIFY(forms.contains(QStringLiteral("yong") + QStringLiteral("yu").repeated(10)));
+        QVERIFY(forms.contains(QStringLiteral("yu").repeated(10) + QStringLiteral("yong")));
+
+        const QVector<Fold::FoldResult> musicView = Fold::foldAll(QString::fromUtf8("音樂觀"));
+        QSet<QString> musicForms;
+        for (const Fold::FoldResult &f : musicView) musicForms.insert(f.text);
+        QVERIFY(musicForms.contains(QStringLiteral("yinyueguan")));
+        QVERIFY(musicForms.contains(QStringLiteral("yinleguan")));
+    }
 };
 
 QTEST_APPLESS_MAIN(TestFold)

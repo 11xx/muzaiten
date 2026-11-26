@@ -87,7 +87,7 @@ QByteArray zstdDecompress(const QByteArray &blob, quint64 rawSize)
 void writeSignature(QDataStream &s, const CacheSignature &sig)
 {
     s << sig.formatVersion << sig.foldVersion << sig.schemaVersion
-      << sig.databaseId << sig.databasePath << sig.contentRevision
+      << sig.databaseId << sig.databasePath << sig.contentRevision << sig.contentToken
       << sig.coreGeneration << sig.coreWriterOrigin << sig.coreScopeDigest << sig.catalogueRevision;
 }
 
@@ -98,7 +98,8 @@ bool readSignature(QDataStream &s, CacheSignature &sig)
     s >> sig.foldVersion >> sig.schemaVersion;
     if (!readBoundedString(s, sig.databaseId) || !readBoundedString(s, sig.databasePath)) return false;
     s >> sig.contentRevision;
-    if (!readBoundedString(s, sig.coreGeneration) || !readBoundedString(s, sig.coreWriterOrigin)
+    if (!readBoundedString(s, sig.contentToken)
+        || !readBoundedString(s, sig.coreGeneration) || !readBoundedString(s, sig.coreWriterOrigin)
         || !readBoundedString(s, sig.coreScopeDigest)) return false;
     s >> sig.catalogueRevision;
     return s.status() == QDataStream::Ok && sig.valid();
@@ -215,10 +216,12 @@ QString defaultPath()
 CacheSignature currentSignature(const Database &db, bool mpdOnly)
 {
     auto state = db.searchContentState(mpdOnly);
-    return sourceSignature(std::move(state.databaseId), std::move(state.databasePath), state.revision);
+    return sourceSignature(std::move(state.databaseId), std::move(state.databasePath),
+                           state.revision, std::move(state.revisionToken));
 }
 
-CacheSignature sourceSignature(QString databaseId, QString databasePath, qint64 revision)
+CacheSignature sourceSignature(QString databaseId, QString databasePath, qint64 revision,
+                               QString contentToken)
 {
     CacheSignature sig;
     sig.formatVersion  = kFormatVersion;
@@ -227,6 +230,7 @@ CacheSignature sourceSignature(QString databaseId, QString databasePath, qint64 
     sig.databaseId = std::move(databaseId);
     sig.databasePath = std::move(databasePath);
     sig.contentRevision = revision;
+    sig.contentToken = std::move(contentToken);
     return sig;
 }
 
@@ -242,7 +246,8 @@ QString mismatchReason(const CacheSignature &cached, const CacheSignature &curre
     if (cached.coreGeneration != current.coreGeneration || cached.coreWriterOrigin != current.coreWriterOrigin
         || cached.coreScopeDigest != current.coreScopeDigest) return QStringLiteral("core-scope");
     if (cached.catalogueRevision != current.catalogueRevision) return QStringLiteral("catalogue-revision");
-    if (cached.contentRevision != current.contentRevision) return QStringLiteral("content-revision");
+    if (cached.contentRevision != current.contentRevision
+        || cached.contentToken != current.contentToken) return QStringLiteral("content-revision");
     return QStringLiteral("hit");
 }
 
@@ -255,7 +260,8 @@ static bool writeCache(const QString &path, const CacheSignature &signature,
         || limits.maxBytes == 0 || limits.maxBytes > kMaxChunkBytes
         || limits.targetBytes > limits.maxBytes
         || static_cast<quint64>(signature.databaseId.size()) * 2 > kMaxHeaderStringBytes
-        || static_cast<quint64>(signature.databasePath.size()) * 2 > kMaxHeaderStringBytes) {
+        || static_cast<quint64>(signature.databasePath.size()) * 2 > kMaxHeaderStringBytes
+        || static_cast<quint64>(signature.contentToken.size()) * 2 > kMaxHeaderStringBytes) {
         return false;
     }
 

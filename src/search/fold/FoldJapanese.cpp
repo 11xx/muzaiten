@@ -19,6 +19,8 @@
 
 #include "search/fold/FoldEngine.h"
 
+#include <QSet>
+
 #include <algorithm>
 
 namespace Search::Fold::Engine {
@@ -332,39 +334,79 @@ bool sameSegment(const WordSegment &a, const WordSegment &b)
     return a.first == b.first && a.length == b.length;
 }
 
-QVarLengthArray<int, 8> spanRadices(const WordSegment *segments, qsizetype count, const char32_t *cps)
-{
+struct SpanRadixMeta {
     QVarLengthArray<int, 8> radices;
+    QVarLengthArray<bool, 8> isWord;
+};
+
+SpanRadixMeta spanRadices(const WordSegment *segments, qsizetype count, const char32_t *cps)
+{
+    SpanRadixMeta meta;
     for (qsizetype i = 0; i < count; ++i) {
         const WordSegment &segment = segments[i];
         if (segment.word) {
-            if (segment.word->alternate.len) radices.append(2);
+            if (segment.word->alternate.len) {
+                meta.radices.append(2);
+                meta.isWord.append(true);
+            }
         } else if (const HanReadingList *readings = readingsOf(cps[segment.first])) {
-            radices.append(int(readings->count));
+            meta.radices.append(int(readings->count));
+            meta.isWord.append(false);
         }
     }
-    return radices;
+    return meta;
 }
 
-QVector<QVarLengthArray<std::uint8_t, 8>> orderedSpanChoices(const QVarLengthArray<int, 8> &radices, int limit)
+template<typename Sink>
+void emitUniformSpanChoices(const SpanRadixMeta &meta, Sink &&sink)
 {
-    QVector<QVarLengthArray<std::uint8_t, 8>> result;
-    result.append(QVarLengthArray<std::uint8_t, 8>(radices.size(), 0));
-    if (radices.isEmpty() || limit <= 1) return result;
+    const auto &radices = meta.radices;
+    QVarLengthArray<std::uint8_t, 8> choice(radices.size(), 0);
+    if (!sink(choice)) return;
+    if (radices.isEmpty()) return;
 
-    QVarLengthArray<std::uint8_t, 8> allSecond(radices.size(), 0);
-    for (qsizetype at = 0; at < radices.size(); ++at) allSecond[at] = std::uint8_t(radices[at] > 1 ? 1 : 0);
-    if (allSecond != result.first()) result.append(allSecond);
+    int maxRadix = 1;
+    bool hasWord = false;
+    bool hasSingle = false;
+    for (qsizetype at = 0; at < radices.size(); ++at) {
+        maxRadix = std::max(maxRadix, radices[at]);
+        if (meta.isWord[at]) hasWord = true;
+        else hasSingle = true;
+    }
+    for (int k = 1; k < maxRadix; ++k) {
+        for (qsizetype at = 0; at < radices.size(); ++at) {
+            choice[at] = std::uint8_t(k < radices[at] ? k : 0);
+        }
+        if (!sink(choice)) return;
+    }
+    if (hasWord && hasSingle) {
+        for (const bool altWords : {true, false}) {
+            for (qsizetype at = 0; at < radices.size(); ++at) {
+                choice[at] = std::uint8_t(meta.isWord[at] == altWords && radices[at] > 1 ? 1 : 0);
+            }
+            if (!sink(choice)) return;
+        }
+    }
+}
 
+template<typename Sink>
+void emitWeightedSpanChoices(const QVarLengthArray<int, 8> &radices, int maxAttempts, Sink &&sink)
+{
+    if (radices.isEmpty() || maxAttempts <= 0) return;
+    int attempts = 0;
+    bool keepGoing = true;
     QVarLengthArray<std::uint8_t, 8> choice(radices.size(), 0);
     const auto visit = [&](const auto &self, qsizetype at, int remaining) -> void {
-        if (result.size() >= limit) return;
+        if (!keepGoing || attempts >= maxAttempts) return;
         if (at == radices.size()) {
-            if (remaining == 0 && choice != allSecond) result.append(choice);
+            if (remaining == 0) {
+                ++attempts;
+                keepGoing = sink(choice);
+            }
             return;
         }
         if (remaining > 0) {
-            for (int reading = 1; reading < radices[at]; ++reading) {
+            for (int reading = 1; reading < radices[at] && keepGoing && attempts < maxAttempts; ++reading) {
                 choice[at] = std::uint8_t(reading);
                 self(self, at + 1, remaining - 1);
             }
@@ -372,11 +414,10 @@ QVector<QVarLengthArray<std::uint8_t, 8>> orderedSpanChoices(const QVarLengthArr
         choice[at] = 0;
         self(self, at + 1, remaining);
     };
-    for (int weight = 1; weight <= radices.size() && result.size() < limit; ++weight) {
+    for (int weight = 1; weight <= radices.size() && keepGoing && attempts < maxAttempts; ++weight) {
         std::fill(choice.begin(), choice.end(), std::uint8_t(0));
         visit(visit, 0, weight);
     }
-    return result;
 }
 
 void emitChineseSegment(const WordSegment &segment, const Unit *u, const char32_t *cps, int choice, Out &out)
@@ -501,10 +542,11 @@ void foldHan(const Unit *u, qsizetype n, int style, int variant, const Context &
             return;
         }
 
-        // Tied bidirectional paths keep backward matching primary while preserving
-        // bounded distinct readings from competing forward spans.
-        constexpr int kMaxPrimarySpanOptions = 32;
-        constexpr int kMaxAlternateSpanOptions = 16;
+        // Tied bidirectional paths keep backward matching primary while spending
+        // the full global pinyin cap (64) on distinct readings, preserving uniform
+        // forms from both segmentations before filling remaining combinations.
+        constexpr qsizetype kMaxDistinctSpanOptions = 64;
+        constexpr int kMaxWeightedAttemptsPerSide = 256;
         for (qsizetype fi = 0, bi = 0; fi < forward.size() && bi < backward.size();) {
             if (sameSegment(forward[fi], backward[bi])) {
                 emitSegmentWithPlan(backward[bi]);
@@ -518,26 +560,32 @@ void foldHan(const Unit *u, qsizetype n, int style, int variant, const Context &
                 if (segmentEnd(forward[fEnd - 1]) < segmentEnd(backward[bEnd - 1])) ++fEnd;
                 else ++bEnd;
             }
-            const auto bChoices = orderedSpanChoices(
-                spanRadices(backward.data() + bi, bEnd - bi, cps.data()), kMaxPrimarySpanOptions);
-            const auto fChoices = orderedSpanChoices(
-                spanRadices(forward.data() + fi, fEnd - fi, cps.data()), kMaxAlternateSpanOptions);
+            const SpanRadixMeta bMeta = spanRadices(backward.data() + bi, bEnd - bi, cps.data());
+            const SpanRadixMeta fMeta = spanRadices(forward.data() + fi, fEnd - fi, cps.data());
             QVarLengthArray<SpanOption, 8> options;
-            QVector<QString> seen;
-            for (const auto &c : bChoices) {
-                QString rendered = renderChineseSpan(backward.data() + bi, bEnd - bi, u, cps.data(), c);
-                if (seen.contains(rendered)) continue;
-                seen.append(std::move(rendered));
-                options.append({false, c});
+            QSet<QString> seen;
+            bool forwardAdded = false;
+            const auto addOption = [&](bool useForward, const QVarLengthArray<std::uint8_t, 8> &choice) -> bool {
+                if (options.size() >= kMaxDistinctSpanOptions) return false;
+                const WordSegment *segs = useForward ? forward.data() + fi : backward.data() + bi;
+                const qsizetype segCount = useForward ? (fEnd - fi) : (bEnd - bi);
+                QString rendered = renderChineseSpan(segs, segCount, u, cps.data(), choice);
+                if (!seen.contains(rendered)) {
+                    seen.insert(std::move(rendered));
+                    options.append({useForward, choice});
+                    if (useForward) forwardAdded = true;
+                }
+                return options.size() < kMaxDistinctSpanOptions;
+            };
+            emitUniformSpanChoices(bMeta, [&](const auto &c) { return addOption(false, c); });
+            emitUniformSpanChoices(fMeta, [&](const auto &c) { return addOption(true, c); });
+            emitWeightedSpanChoices(bMeta.radices, kMaxWeightedAttemptsPerSide,
+                                    [&](const auto &c) { return addOption(false, c); });
+            if (options.size() < kMaxDistinctSpanOptions) {
+                emitWeightedSpanChoices(fMeta.radices, kMaxWeightedAttemptsPerSide,
+                                        [&](const auto &c) { return addOption(true, c); });
             }
-            const qsizetype backwardOptionCount = options.size();
-            for (const auto &c : fChoices) {
-                QString rendered = renderChineseSpan(forward.data() + fi, fEnd - fi, u, cps.data(), c);
-                if (seen.contains(rendered)) continue;
-                seen.append(std::move(rendered));
-                options.append({true, c});
-            }
-            if (options.size() == backwardOptionCount) {
+            if (!forwardAdded && options.size() < kMaxDistinctSpanOptions) {
                 for (qsizetype k = bi; k < bEnd; ++k) emitSegmentWithPlan(backward[k]);
             } else {
                 int pick = 0;

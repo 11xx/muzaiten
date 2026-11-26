@@ -98,11 +98,16 @@ void SearchWorker::startBuild(bool forceRefresh, bool preserveLiveIndex)
         return;
     }
 
-    ++m_buildGeneration;
-    cancelCacheWrite();
-    closeSnapshot();
-    m_staging.clear();
+    const bool hadInFlightStream = (m_cursor != nullptr) || m_snapshotOpen;
+    if (hadInFlightStream) {
+        closeSnapshot();
+        m_staging.clear();
+    }
     if (!m_db->beginTransaction()) {
+        if (hadInFlightStream) {
+            ++m_buildGeneration;
+            cancelCacheWrite();
+        }
         emitBuildError(Async::classifyStorageMessage(m_db->lastError(), QStringLiteral("search_index")));
         return;
     }
@@ -110,6 +115,10 @@ void SearchWorker::startBuild(bool forceRefresh, bool preserveLiveIndex)
     const CacheSignature current = IndexCache::currentSignature(*m_db);
     if (!current.valid()) {
         closeSnapshot();
+        if (hadInFlightStream) {
+            ++m_buildGeneration;
+            cancelCacheWrite();
+        }
         emitBuildError(Async::classifyStorageMessage(
             QStringLiteral("Search content revision is unavailable"), QStringLiteral("search_index")));
         return;
@@ -124,6 +133,15 @@ void SearchWorker::startBuild(bool forceRefresh, bool preserveLiveIndex)
 
     if (!forceRefresh && m_installedSignature == current) {
         closeSnapshot();
+        if (hadInFlightStream) {
+            ++m_buildGeneration;
+            if (m_cacheThread || m_cacheWritePending) {
+                cancelCacheWrite();
+                m_pendingSignature = current;
+                m_cacheWritePending = true;
+                startCacheWrite();
+            }
+        }
         emit cacheDecision(QStringLiteral("hit"), current.contentRevision);
         emit indexLoaded(m_index.size());
         if (IndexCache::currentSignature(*m_db) != current) {
@@ -131,6 +149,9 @@ void SearchWorker::startBuild(bool forceRefresh, bool preserveLiveIndex)
         }
         return;
     }
+
+    ++m_buildGeneration;
+    cancelCacheWrite();
 
     const QString cachePath = IndexCache::defaultPath();
     IndexCache::Loaded cached;

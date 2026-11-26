@@ -3072,8 +3072,8 @@ bool Database::applyMpdImport(const MpdCatalogue::Step &step, const std::atomic_
         if (upsertMediaSource(QStringLiteral("mpd"), publish->source, publish->musicDirectory, publish->configPath) <= 0
             || !exec(MpdSql::beginBatch, publish->batch)
             || !exec(MpdSql::publish, publish->batch, publish->source, publish->musicDirectory, publish->configPath)
-            || !execSql(query, QStringLiteral("UPDATE search_content_state SET revision=revision+1 WHERE singleton=1"), &m_lastError)
-            || !execSql(query, QStringLiteral("UPDATE search_mpd_state SET revision=revision+1 WHERE singleton=1"), &m_lastError))
+            || !execSql(query, QStringLiteral("UPDATE search_content_state SET revision=revision+1, revision_token=lower(hex(randomblob(16))) WHERE singleton=1"), &m_lastError)
+            || !execSql(query, QStringLiteral("UPDATE search_mpd_state SET revision=revision+1, revision_token=lower(hex(randomblob(16))) WHERE singleton=1"), &m_lastError))
             return false;
     } else {
         if (!exec(MpdSql::retiredBatch)) return false;

@@ -316,6 +316,7 @@ public:
         QString databaseId;
         QString databasePath;
         qint64 revision = -1;
+        QString revisionToken;
     };
     SearchContentState searchContentState(bool mpdOnly = false) const;
     void setRejectContentGroupPinWrites(bool reject) { m_rejectContentGroupPinWrites = reject; }

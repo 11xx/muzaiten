@@ -71,10 +71,10 @@ private:
     {
         quint32 magic, version, fold;
         qint32 schema;
-        QString id, dbPath, generation, origin, scope;
+        QString id, dbPath, contentToken, generation, origin, scope;
         qint64 revision, catalogueRevision;
         stream >> magic >> version >> fold >> schema >> id >> dbPath >> revision
-               >> generation >> origin >> scope >> catalogueRevision;
+               >> contentToken >> generation >> origin >> scope >> catalogueRevision;
     }
 
     // The raw size of every chunk in a cache file, in order.

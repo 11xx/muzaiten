@@ -553,10 +553,12 @@ private slots:
             QVERIFY(retag(QStringLiteral("BranchB")));
             const CacheSignature afterRestore = signature();
             QVERIFY(afterRestore != cachedBefore.signature);
+            QCOMPARE(afterRestore.contentToken.size(), 32);
+            QVERIFY(afterRestore.contentToken != cachedBefore.signature.contentToken);
             if (!overwriteInPlace) {
                 QVERIFY(afterRestore.databaseId != cachedBefore.signature.databaseId);
             } else {
-                QVERIFY(afterRestore.contentRevision != cachedBefore.signature.contentRevision);
+                QCOMPARE(afterRestore.contentRevision, cachedBefore.signature.contentRevision);
             }
 
             WorkerThread reopened(dbPath());
@@ -579,6 +581,32 @@ private slots:
             QTRY_COMPARE(results.count(), 2);
             QCOMPARE(results.last().at(2).toInt(), 0);
         }
+    }
+
+    void sameRevisionRebuildKeepsPendingCacheWriteAlive()
+    {
+        QFile::remove(cachePath());
+        auto gate = std::make_shared<WriterGate>();
+        WorkerThread running(dbPath(), gate);
+        QSignalSpy loaded(&running.observer, &WorkerObserver::indexLoaded);
+        QSignalSpy finished(&running.observer, &WorkerObserver::cacheWriteFinished);
+
+        running.build();
+        QTRY_COMPARE(loaded.count(), 1);
+        QVERIFY(gate->entered.tryAcquire(1, 5000));
+
+        // Queue a second non-forced build while the database is unchanged and
+        // the initial disk-cache write is still in progress.
+        running.build();
+        QTRY_COMPARE(loaded.count(), 2);
+
+        gate->release.release();
+        QTRY_COMPARE(finished.count(), 1);
+        QVERIFY(finished.first().first().toBool());
+        const auto saved = IndexCache::read(cachePath());
+        QVERIFY(saved.ok);
+        QCOMPARE(saved.signature, signature());
+        QCOMPARE(saved.records.size(), 1);
     }
 };
 

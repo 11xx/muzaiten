@@ -33,6 +33,7 @@ struct CacheSignature {
     QString databaseId;
     QString databasePath;
     qint64 contentRevision = -1;
+    QString contentToken;
     QString coreGeneration;
     QString coreWriterOrigin;
     QString coreScopeDigest;
@@ -51,14 +52,15 @@ struct CacheSignature {
 namespace IndexCache {
 
 // Layout version of the serialized record stream; bump on any field change.
-inline constexpr quint32 kFormatVersion = 4;
+inline constexpr quint32 kFormatVersion = 5;
 
 // Default cache file under AppPaths::cacheDir().
 QString defaultPath();
 
 // The signature describing the DB's search row set as it stands now.
 CacheSignature currentSignature(const Database &db, bool mpdOnly = false);
-CacheSignature sourceSignature(QString databaseId, QString databasePath, qint64 revision);
+CacheSignature sourceSignature(QString databaseId, QString databasePath, qint64 revision,
+                               QString contentToken = {});
 QString mismatchReason(const CacheSignature &cached, const CacheSignature &current);
 
 // How the writer cuts records into chunks: a chunk closes at `records`
