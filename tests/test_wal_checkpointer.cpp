@@ -470,58 +470,139 @@ void TestWalCheckpointer::readerPinnedCheckpointReportsBlockedAndDrainsWhenRelea
             && hdr->frames == 1;
     }(), 5000);
 
-    // 2. A transient reader on another thread that releases within ~20ms lets a
-    //    non-GUI writer crossing kMaxWalFrames wait briefly and return Checkpointed.
-    const std::optional<WalHeader> beforeTransient = walHeader(path);
-    QVERIFY(beforeTransient.has_value());
-    QSemaphore readerPinned;
-    QSemaphore releaseTransient;
-    std::thread transientReader([&] {
-        const QString name = QStringLiteral("wal-transient-reader-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-        {
-            QSqlDatabase reader = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), name);
-            reader.setDatabaseName(path);
-            if (reader.open()) {
-                QSqlQuery pin(reader);
-                pin.exec(QStringLiteral("BEGIN"));
-                pin.exec(QStringLiteral("SELECT COUNT(*) FROM user_track_ratings"));
-                pin.next();
-                readerPinned.release();
-                (void)releaseTransient.tryAcquire(1, 5000);
-                QThread::msleep(20);
-                pin.finish();
-                pin.exec(QStringLiteral("COMMIT"));
-                reader.close();
+    // 2. Two consecutive short transient reader blocks (separated by a successful
+    //    checkpoint and well inside the 250 ms cooldown) must BOTH wait within
+    //    the retry budget and observe CommitOutcome::Checkpointed.
+    for (int round = 0; round < 2; ++round) {
+        const std::optional<WalHeader> beforeTransient = walHeader(path);
+        QVERIFY(beforeTransient.has_value());
+        QSemaphore readerPinned;
+        QSemaphore releaseTransient;
+        std::thread transientReader([&] {
+            const QString name = QStringLiteral("wal-transient-reader-%1-%2")
+                                     .arg(round)
+                                     .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+            {
+                QSqlDatabase reader = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), name);
+                reader.setDatabaseName(path);
+                if (reader.open()) {
+                    QSqlQuery pin(reader);
+                    pin.exec(QStringLiteral("BEGIN"));
+                    pin.exec(QStringLiteral("SELECT COUNT(*) FROM user_track_ratings"));
+                    pin.next();
+                    readerPinned.release();
+                    (void)releaseTransient.tryAcquire(1, 5000);
+                    QThread::msleep(20);
+                    pin.finish();
+                    pin.exec(QStringLiteral("COMMIT"));
+                    reader.close();
+                }
             }
+            QSqlDatabase::removeDatabase(name);
+        });
+        QVERIFY(readerPinned.tryAcquire(1, 5000));
+
+        QVERIFY2(db.beginImmediateTransaction(), qPrintable(db.lastError()));
+        const QString widePrefix = QStringLiteral("/music/transient-%1/").arg(round)
+            + QString(3800, QLatin1Char('b')) + QLatin1Char('/');
+        for (int i = 0; i < 1050; ++i) {
+            QVERIFY2(db.setUserTrackRating(widePrefix + QStringLiteral("%1.flac").arg(i, 6, 10, QLatin1Char('0')),
+                                           40),
+                     qPrintable(db.lastError()));
         }
-        QSqlDatabase::removeDatabase(name);
-    });
-    QVERIFY(readerPinned.tryAcquire(1, 5000));
+        releaseTransient.release();
+        QVERIFY2(db.commitTransaction(), qPrintable(db.lastError()));
+        transientReader.join();
 
-    // Push a single large transaction crossing kMaxWalFrames while transientReader
-    // holds its snapshot, releasing it just as the commit fires.
-    QVERIFY2(db.beginImmediateTransaction(), qPrintable(db.lastError()));
-    const QString widePrefix = QStringLiteral("/music/transient/") + QString(3800, QLatin1Char('b')) + QLatin1Char('/');
-    for (int i = 0; i < 1050; ++i) {
-        QVERIFY2(db.setUserTrackRating(widePrefix + QStringLiteral("%1.flac").arg(i, 6, 10, QLatin1Char('0')),
-                                       40),
-                 qPrintable(db.lastError()));
+        const WalCheckpointer::SlotStatus afterTransient = WalCheckpointer::slotStatus(storeFile);
+        QCOMPARE(afterTransient.lastOutcome, WalCheckpointer::CommitOutcome::Checkpointed);
+        QVERIFY(afterTransient.checkpointedEpoch >= afterTransient.attemptEpoch);
+        const std::optional<WalHeader> afterTransientHeader = walHeader(path);
+        QVERIFY(afterTransientHeader.has_value());
+        QVERIFY(afterTransientHeader->checkpointSequence != beforeTransient->checkpointSequence);
+        QCOMPARE(afterTransientHeader->frames, qint64(1));
     }
-    releaseTransient.release();
-    QVERIFY2(db.commitTransaction(), qPrintable(db.lastError()));
-    transientReader.join();
-
-    const WalCheckpointer::SlotStatus afterTransient = WalCheckpointer::slotStatus(storeFile);
-    QCOMPARE(afterTransient.lastOutcome, WalCheckpointer::CommitOutcome::Checkpointed);
-    QVERIFY(afterTransient.checkpointedEpoch >= afterTransient.attemptEpoch);
-    const std::optional<WalHeader> afterTransientHeader = walHeader(path);
-    QVERIFY(afterTransientHeader.has_value());
-    QVERIFY(afterTransientHeader->checkpointSequence != beforeTransient->checkpointSequence);
-    QCOMPARE(afterTransientHeader->frames, qint64(1));
 
     bool stopped = false;
     checkpointer.shutdown(this, [&stopped] { stopped = true; });
     QVERIFY(QTest::qWaitFor([&stopped] { return stopped; }, 5000));
+
+    // 3. With periodic polling active (10 ms), a commit crossing kMaxWalFrames
+    //    while a reader pins an older snapshot must NEVER inherit a prior poll's
+    //    successful PASSIVE result as Checkpointed; it must report BlockedByReader
+    //    and drain only after the reader releases.
+    {
+        const QString pollPath = dir.filePath(QStringLiteral("poll-race.sqlite"));
+        const QString pollWriterName = QStringLiteral("wal-poll-writer-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+        const QString pollReaderName = QStringLiteral("wal-poll-reader-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+        Database pollDb(pollWriterName);
+        QVERIFY2(pollDb.open(pollPath), qPrintable(pollDb.lastError()));
+        QVERIFY(pollDb.writeWalFrame());
+
+        WalCheckpointer fastPollCheckpointer(10ms);
+        const StoreFile pollStoreFile = StoreFixtureFile::at(pollPath);
+        QVERIFY(fastPollCheckpointer.watch(pollStoreFile));
+        QVERIFY(pollDb.disableAutoCheckpoint());
+
+        // Trigger a periodic poll checkpoint first (> 500 frames), then while
+        // periodic polling continues firing every 10 ms, pin a reader snapshot
+        // and commit > 1,000 frames.
+        QVERIFY2(pollDb.beginImmediateTransaction(), qPrintable(pollDb.lastError()));
+        const QString seedPrefix = QStringLiteral("/music/poll-seed/") + QString(3800, QLatin1Char('c')) + QLatin1Char('/');
+        for (int i = 0; i < 600; ++i) {
+            QVERIFY2(pollDb.setUserTrackRating(seedPrefix + QStringLiteral("%1.flac").arg(i, 6, 10, QLatin1Char('0')), 60),
+                     qPrintable(pollDb.lastError()));
+        }
+        QVERIFY2(pollDb.commitTransaction(), qPrintable(pollDb.lastError()));
+        QTRY_VERIFY_WITH_TIMEOUT(walHeader(pollPath) && walHeader(pollPath)->frames == 1, 5000);
+
+        const std::optional<WalHeader> beforePinnedPoll = walHeader(pollPath);
+        QVERIFY(beforePinnedPoll.has_value());
+        {
+            QSqlDatabase reader = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), pollReaderName);
+            reader.setDatabaseName(pollPath);
+            QVERIFY(reader.open());
+            QSqlQuery pin(reader);
+            QVERIFY(pin.exec(QStringLiteral("BEGIN")));
+            QVERIFY(pin.exec(QStringLiteral("SELECT COUNT(*) FROM user_track_ratings")) && pin.next());
+
+            // Commit > 1,000 frames while fast periodic poll ticks concurrently.
+            QVERIFY2(pollDb.beginImmediateTransaction(), qPrintable(pollDb.lastError()));
+            const QString pinnedPrefix = QStringLiteral("/music/poll-pinned/") + QString(3800, QLatin1Char('d')) + QLatin1Char('/');
+            for (int i = 0; i < 1050; ++i) {
+                QVERIFY2(pollDb.setUserTrackRating(pinnedPrefix + QStringLiteral("%1.flac").arg(i, 6, 10, QLatin1Char('0')), 80),
+                         qPrintable(pollDb.lastError()));
+            }
+            QVERIFY2(pollDb.commitTransaction(), qPrintable(pollDb.lastError()));
+
+            const WalCheckpointer::SlotStatus st = WalCheckpointer::slotStatus(pollStoreFile);
+            QCOMPARE(st.lastOutcome, WalCheckpointer::CommitOutcome::BlockedByReader);
+            QVERIFY(st.attemptEpoch > st.checkpointedEpoch);
+            QVERIFY(st.lastLogFrames >= WalCheckpointer::kMaxWalFrames);
+            QVERIFY(st.lastCheckpointedFrames < st.lastLogFrames);
+            QCOMPARE(WalCheckpointer::notifyWalCommit(pollPath, st.lastLogFrames),
+                     WalCheckpointer::CommitOutcome::BlockedByReader);
+
+            pin.finish();
+            QVERIFY(pin.exec(QStringLiteral("COMMIT")));
+            reader.close();
+        }
+        QSqlDatabase::removeDatabase(pollReaderName);
+
+        QTRY_VERIFY_WITH_TIMEOUT([&] {
+            const auto st = WalCheckpointer::slotStatus(pollStoreFile);
+            const auto hdr = walHeader(pollPath);
+            return st.lastOutcome == WalCheckpointer::CommitOutcome::Checkpointed
+                && st.checkpointedEpoch >= st.attemptEpoch
+                && hdr.has_value()
+                && hdr->checkpointSequence != beforePinnedPoll->checkpointSequence
+                && hdr->frames == 1;
+        }(), 5000);
+
+        bool pollStopped = false;
+        fastPollCheckpointer.shutdown(this, [&pollStopped] { pollStopped = true; });
+        QVERIFY(QTest::qWaitFor([&pollStopped] { return pollStopped; }, 5000));
+    }
 }
 
 // Claim: the WAL commit hook never synchronously blocks the GUI thread, even
