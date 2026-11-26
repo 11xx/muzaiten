@@ -1525,15 +1525,26 @@ void MainWindow::changeEvent(QEvent *event)
 void MainWindow::persistViewState()
 {
     if (m_ratingSyncController) m_ratingSyncController->flushPendingEdits(true);
-    for (auto it = m_pendingFlagEdits.begin(); it != m_pendingFlagEdits.end(); ++it) {
-        if (it->inFlight && it->desired != it->inFlightValue) {
-            const QString path = it.key().first;
-            const QString flag = it.key().second;
-            const bool value = it->desired;
-            m_core->post([path, flag, value](AppCore &core) {
-                core.setTrackFlagForSongAsync(path, flag, value, [](bool, QStringList) {});
-            });
+    QHash<QString, QVector<QPair<quint64, AppCore::TrackFlagEdit>>> pendingFlagsByKind;
+    for (auto it = m_pendingFlagEdits.cbegin(); it != m_pendingFlagEdits.cend(); ++it) {
+        if (!it->inFlight || it->desired != it->inFlightValue) {
+            pendingFlagsByKind[it.key().second].push_back({it->editEpoch, {it.key().first, it->desired}});
         }
+    }
+    m_pendingFlagEdits.clear();
+    m_inFlightFlagKinds.clear();
+    for (auto it = pendingFlagsByKind.begin(); it != pendingFlagsByKind.end(); ++it) {
+        auto &entries = it.value();
+        std::sort(entries.begin(), entries.end(), [](const auto &a, const auto &b) {
+            return a.first != b.first ? a.first < b.first : a.second.path < b.second.path;
+        });
+        QVector<AppCore::TrackFlagEdit> batch;
+        batch.reserve(entries.size());
+        for (const auto &entry : entries) batch.push_back(entry.second);
+        const QString flag = it.key();
+        m_core->post([flag, batch = std::move(batch)](AppCore &core) {
+            core.setTrackFlagsForSongsAsync(flag, batch, {});
+        });
     }
     cancelLibraryFilePlayback();
     cancelSemanticStatusRequest();
@@ -5622,51 +5633,83 @@ void MainWindow::applyTrackFlag(const Track &track, const QString &flag, bool on
     }
     m_trackFlags[track.path][flag] = on;
     m_trackFlagWrites[track.path][flag] = {edit, edit};
-    if (!it->inFlight) dispatchTrackFlagEdit(key);
+    if (!m_inFlightFlagKinds.contains(flag)) dispatchTrackFlagBatch(flag);
 }
 
-void MainWindow::dispatchTrackFlagEdit(const QPair<QString, QString> &key)
+void MainWindow::dispatchTrackFlagBatch(const QString &flag)
 {
-    auto it = m_pendingFlagEdits.find(key);
-    if (it == m_pendingFlagEdits.end() || it->inFlight) return;
-    it->inFlight = true;
-    it->inFlightValue = it->desired;
-    const auto edit = it->editEpoch;
-    const QString path = key.first;
-    const QString flag = key.second;
-    const bool value = it->inFlightValue;
-    m_core->post([receiver = QPointer(this), key, path, flag, value, edit](AppCore &core) {
-        core.setTrackFlagForSongAsync(path, flag, value,
-            [receiver, key, flag, value, edit](bool ok, QStringList changedPaths) {
+    if (m_inFlightFlagKinds.contains(flag)) return;
+    struct DispatchedEdit {
+        QString path;
+        bool value = false;
+        quint64 editEpoch = 0;
+    };
+    QVector<DispatchedEdit> dispatched;
+    for (auto it = m_pendingFlagEdits.begin(); it != m_pendingFlagEdits.end(); ++it) {
+        if (it.key().second != flag || it->inFlight) continue;
+        dispatched.push_back({it.key().first, it->desired, it->editEpoch});
+    }
+    if (dispatched.isEmpty()) return;
+    std::sort(dispatched.begin(), dispatched.end(), [](const DispatchedEdit &a, const DispatchedEdit &b) {
+        return a.editEpoch != b.editEpoch ? a.editEpoch < b.editEpoch : a.path < b.path;
+    });
+
+    QVector<AppCore::TrackFlagEdit> edits;
+    edits.reserve(dispatched.size());
+    for (const auto &entry : dispatched) {
+        auto it = m_pendingFlagEdits.find(qMakePair(entry.path, flag));
+        if (it == m_pendingFlagEdits.end()) continue;
+        it->inFlight = true;
+        it->inFlightValue = entry.value;
+        it->inFlightEpoch = entry.editEpoch;
+        edits.push_back({entry.path, entry.value});
+    }
+    if (edits.isEmpty()) return;
+
+    m_inFlightFlagKinds.insert(flag);
+    m_core->post([receiver = QPointer(this), flag, edits = std::move(edits), dispatched = std::move(dispatched)](AppCore &core) {
+        core.setTrackFlagsForSongsAsync(flag, edits,
+            [receiver, flag, dispatched](QVector<AppCore::TrackFlagEditResult> results) mutable {
                 if (!receiver) return;
                 QMetaObject::invokeMethod(receiver,
-                    [receiver, key, flag, value, edit, ok, changedPaths = std::move(changedPaths)]() {
+                    [receiver, flag, dispatched, results = std::move(results)]() mutable {
                         if (!receiver) return;
-                        auto active = receiver->m_pendingFlagEdits.find(key);
-                        if (active == receiver->m_pendingFlagEdits.end()) return;
-                        active->inFlight = false;
-                        if (!ok || changedPaths.isEmpty()) {
-                            const bool rollback = active->confirmed;
-                            receiver->m_pendingFlagEdits.erase(active);
-                            receiver->m_trackFlags[key.first][flag] = rollback;
+                        receiver->m_inFlightFlagKinds.remove(flag);
+                        bool anyFailed = false;
+                        for (qsizetype i = 0; i < dispatched.size(); ++i) {
+                            const auto &entry = dispatched.at(i);
+                            const auto key = qMakePair(entry.path, flag);
+                            auto active = receiver->m_pendingFlagEdits.find(key);
+                            if (active == receiver->m_pendingFlagEdits.end()) continue;
+                            active->inFlight = false;
+                            const bool ok = i < results.size() && results.at(i).ok && !results.at(i).changedPaths.isEmpty();
+                            if (!ok) {
+                                if (active->editEpoch == entry.editEpoch) {
+                                    const bool rollback = active->confirmed;
+                                    receiver->m_pendingFlagEdits.erase(active);
+                                    receiver->m_trackFlags[entry.path][flag] = rollback;
+                                    anyFailed = true;
+                                }
+                                continue;
+                            }
+                            active->confirmed = entry.value;
+                            const auto committed = ++receiver->m_flagWriteEpoch;
+                            const bool hasFollowUp = active->desired != active->confirmed;
+                            for (const auto &changed : results.at(i).changedPaths) {
+                                auto &write = receiver->m_trackFlagWrites[changed][flag];
+                                if (entry.editEpoch < write.edit) continue;
+                                write = {entry.editEpoch, committed};
+                                if (changed == entry.path && hasFollowUp) continue;
+                                receiver->m_trackFlags[changed][flag] = entry.value;
+                            }
+                            if (!hasFollowUp) {
+                                receiver->m_pendingFlagEdits.erase(active);
+                            }
+                        }
+                        if (anyFailed) {
                             receiver->statusBar()->showMessage(QStringLiteral("Could not update taste control"), 4000);
-                            return;
                         }
-                        active->confirmed = value;
-                        const auto committed = ++receiver->m_flagWriteEpoch;
-                        const bool hasFollowUp = active->desired != active->confirmed;
-                        for (const auto &changed : changedPaths) {
-                            auto &write = receiver->m_trackFlagWrites[changed][flag];
-                            if (edit < write.edit) continue;
-                            write = {edit, committed};
-                            if (changed == key.first && hasFollowUp) continue;
-                            receiver->m_trackFlags[changed][flag] = value;
-                        }
-                        if (hasFollowUp) {
-                            receiver->dispatchTrackFlagEdit(key);
-                        } else {
-                            receiver->m_pendingFlagEdits.erase(active);
-                        }
+                        receiver->dispatchTrackFlagBatch(flag);
                     }, Qt::QueuedConnection);
             });
     });

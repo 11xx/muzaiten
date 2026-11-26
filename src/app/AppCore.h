@@ -24,6 +24,8 @@
 #include <QVector>
 #include <functional>
 #include <chrono>
+#include <cstddef>
+#include <deque>
 #include <memory>
 #include <optional>
 
@@ -221,9 +223,20 @@ public:
     bool trackFlag(const QString &trackPath, const QString &flag) const;
     void editGenreSettings(muzaiten::domain::GenreSettingsEdit edit, QObject *requester,
         std::function<void(muzaiten::domain::CoreResult<QString>)> reply);
+    struct TrackFlagEdit {
+        QString path;
+        bool on = false;
+    };
+    struct TrackFlagEditResult {
+        QString path;
+        bool ok = false;
+        QStringList changedPaths;
+    };
     bool setTrackFlagForSong(const QString &trackPath, const QString &flag, bool on, QStringList *changedPaths = nullptr);
     void setTrackFlagForSongAsync(const QString &trackPath, const QString &flag, bool on,
                                   std::function<void(bool, QStringList)> reply);
+    void setTrackFlagsForSongsAsync(const QString &flag, const QVector<TrackFlagEdit> &edits,
+                                    std::function<void(QVector<TrackFlagEditResult>)> reply);
     std::optional<muzaiten::domain::CorePath> selectedCorePath() const;
     int forgetTrackBehaviorForSong(const QString &trackPath, bool includeImportedListens);
     bool recordRatingEvent(const Track &track,
@@ -486,6 +499,22 @@ private:
     unsigned m_pendingSelectedListens = 0;
     std::optional<std::uint64_t> m_startupListenFrontier;
     std::function<void()> m_selectedListensDrained;
+
+    struct QueuedFlagBatch {
+        QString flag;
+        QVector<TrackFlagEdit> edits;
+        std::function<void(QVector<TrackFlagEditResult>)> reply;
+    };
+    std::deque<QueuedFlagBatch> m_queuedFlagBatches;
+    QSet<QString> m_inFlightFlagKinds;
+    std::size_t m_activeFlagSubmits = 0;
+    std::function<void()> m_flagWritesDrained;
+    void pumpFlagBatches();
+
+    std::deque<muzaiten::domain::CatalogueItem> m_pendingRatingContextRecords;
+    bool m_ratingContextInFlight = false;
+    std::function<void()> m_ratingContextDrained;
+    void pumpRatingContextRecords();
 
     StoreFile legacyHistoryFile() const;
     void initializeScrobbleDelivery();
