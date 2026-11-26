@@ -6,12 +6,15 @@
 #include <QHash>
 #include <QJsonObject>
 #include <QList>
+#include <QSet>
 #include <QSqlDatabase>
 #include <QString>
 #include <QStringList>
 #include <QVector>
 
+#include <expected>
 #include <memory>
+#include <optional>
 
 namespace SqlUtil {
 class Savepoint;
@@ -216,7 +219,8 @@ public:
     // failures, or removal never touch another's.
     QList<Listen> unsent(const QString &destinationId, int limit) const;
     void setBridgedDeliveriesPath(const QString &file);
-    bool bindBridgedDeliveries(const QString &file);
+    bool bindBridgedDeliveries(const QString &file, const QString &destinationId = {},
+                               QSet<QString> *isolatedDestinations = nullptr);
     int pendingCount(const QString &destinationId) const;
     int sentCount(const QString &destinationId) const;
     int totalCount() const;
@@ -273,10 +277,12 @@ public:
     // counts. Equal listen tuples contribute one signal per path.
     QHash<QString, TrackAffinityRow> trackAffinities() const;
 
-    // Backfill cursor persistence, stored in the existing `meta` table (see the
-    // constructor). Empty string when the key is absent.
+    // Backfill cursor and durable delivery-metadata persistence, stored in the
+    // existing `meta` table (see the constructor). Empty string when the key is absent.
     QString metaValue(const QString &key) const;
+    std::expected<std::optional<QString>, QString> tryMetaValue(const QString &key) const;
     bool setMetaValue(const QString &key, const QString &value);
+    bool removeMetaValue(const QString &key);
 
 private:
     // Converts the legacy fixed owed_*/sent_* columns into delivery rows for the
@@ -287,8 +293,11 @@ private:
     bool flushMainWalSync();
     bool acquireMainWriteLock();
     bool ensureAdoptedWriteDb();
-    bool reconcilePendingBridgedOps();
-    bool reconcileAndLockBridged(std::unique_ptr<SqlUtil::Savepoint> &mainTx, bool keepCleanLocks);
+    bool reconcilePendingBridgedOps(const QStringList &targetDestinations = {},
+                                    QSet<QString> *isolatedDestinations = nullptr);
+    bool reconcileAndLockBridged(std::unique_ptr<SqlUtil::Savepoint> &mainTx, bool keepCleanLocks,
+                                 const QStringList &targetDestinations = {},
+                                 QSet<QString> *isolatedDestinations = nullptr);
     DeliverySettlement settleDeliveredImpl(const QString &destinationId, const QList<qint64> &ids,
                                            bool requireAllPresent, int *settledCount);
     bool clearPendingBridgedOps(const QStringList &opIds, bool recordError);
@@ -311,5 +320,6 @@ private:
     bool m_bridgedDeliveries = false;
     bool m_hasBridgedPendingOpsTable = false;
     bool m_hasBridgedPendingListensTable = false;
+    bool m_hasBridgedPendingOpVerifiedCols = false;
     mutable QString m_lastError;
 };

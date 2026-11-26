@@ -6,7 +6,22 @@
 #include <memory>
 #include <expected>
 #include <optional>
+#include <QSet>
 #include <QVariant>
+
+struct ScrobblePendingAck {
+    QString routeDigest;
+    QStringList acceptedIds;
+    QStringList skippedIds;
+    int settledAcceptedCount = 0;
+    int settledSkippedCount = 0;
+
+    bool isEmpty() const
+    {
+        return acceptedIds.isEmpty() && skippedIds.isEmpty()
+            && settledAcceptedCount == 0 && settledSkippedCount == 0;
+    }
+};
 
 struct ScrobbleDeliveryPath {
     StoreFile file;
@@ -63,7 +78,9 @@ public:
     QList<ListenHistoryStore::Delivery> deliveries(const QString &id) const;
 
     QString metaValue(const QString &key) const;
+    std::expected<std::optional<QString>, QString> tryMetaValue(const QString &key) const;
     bool setMetaValue(const QString &key, const QString &value);
+    bool removeMetaValue(const QString &key);
 
 private:
     DeliverySettlement settleDeliveredImpl(const QString &destination, const QStringList &ids,
@@ -82,18 +99,24 @@ private:
 // adapter translates integer row IDs from its own database.
 class ScrobbleQueue final {
 public:
-    void select(const StoreFile &legacy, const ScrobbleDeliveryPath &delivery);
+    void select(const StoreFile &legacy, const ScrobbleDeliveryPath &delivery, const QString &destination = {});
     bool ensureOpen();
     bool isOpen() const;
+    bool isDestinationIsolated(const QString &destination) const;
     QList<ScrobbleDeliveryStore::Listen> unsent(const QString &destination, int limit) const;
     DeliverySettlement settleDelivered(const QString &destination, const QStringList &ids,
                                        int *settledCount = nullptr, QStringList *remainingIds = nullptr);
     bool markSent(const QString &destination, const QStringList &ids);
     int pendingCount(const QString &destination) const;
+    std::expected<std::optional<ScrobblePendingAck>, QString> loadPendingAck(const QString &destination) const;
+    bool savePendingAck(const QString &destination, const ScrobblePendingAck &ack);
+    bool clearPendingAck(const QString &destination);
 
 private:
     StoreFile m_legacyFile;
     ScrobbleDeliveryPath m_deliveryPath;
+    QString m_destination;
+    QSet<QString> m_isolatedDestinations;
     std::unique_ptr<ListenHistoryStore> m_legacy;
     std::unique_ptr<ScrobbleDeliveryStore> m_delivery;
     std::unique_ptr<ScrobbleDeliveryStore> m_bridge;

@@ -125,6 +125,9 @@ private slots:
     void mixedBatchRetainsExactDeliveredCountAcrossPartialLocalRetry();
     void singleDestinationDisableAndReenableDoesNotDuplicatePost();
     void lastFmTracksAcceptedAndIgnoredDispositionsDirectlyAndAcrossLocalRetry();
+    void permitRevokedAfterSkipSettlementPreventsPostAcrossBothScrobblers();
+    void restartingWhileOfflineSettlesPersistedHttp200WithoutDuplicatePostAcrossBothScrobblers();
+    void oldFormatSparseMarkOwedDoesNotBlockUnrelatedBridgedWorker();
 };
 
 void ListenBrainzMultiDestinationTest::aRejectedTokenDisablesOnlyItsOwnDestination()
@@ -1757,6 +1760,404 @@ void ListenBrainzMultiDestinationTest::lastFmTracksAcceptedAndIgnoredDisposition
         QCOMPARE(verify.pendingCount(dst), 0);
         QCOMPARE(verify.sentCount(dst), 2);
     }
+}
+
+void ListenBrainzMultiDestinationTest::permitRevokedAfterSkipSettlementPreventsPostAcrossBothScrobblers()
+{
+    const QByteArray okXml = QByteArrayLiteral(
+        R"(<lfm status="ok"><scrobbles accepted="1" ignored="0"><scrobble><ignoredMessage code="0"/></scrobble></scrobbles></lfm>)");
+    const QByteArray okJson = QByteArrayLiteral(R"({"status":"ok"})");
+
+    for (const bool lastfm : {false, true}) {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const StoreFile historyFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite")));
+        const StoreFile ledgerFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("delivery.sqlite")));
+        const QString dst = lastfm ? ListenHistoryStore::LastFm : ListenHistoryStore::ListenBrainz;
+
+        Track skippedTrack = makeTrack(QStringLiteral("SkippedHead"));
+        if (lastfm) {
+            skippedTrack.durationMs = 10000;
+        } else {
+            skippedTrack.artistName.clear();
+            skippedTrack.albumArtistName.clear();
+        }
+        const Track validTrack = makeTrack(QStringLiteral("ValidAfterSkip"));
+
+        ListenHistoryStore store(historyFile.path());
+        QVERIFY(store.isOpen());
+        const qint64 skipId = store.recordListen(skippedTrack, 1700001101, {dst});
+        const qint64 validId = store.recordListen(validTrack, 1700001102, {dst});
+        QVERIFY(skipId > 0 && validId > 0);
+        {
+            ScrobbleDeliveryStore ledger({ledgerFile, ScrobbleDeliveryStore::legacyGeneration});
+            QVERIFY(ledger.isOpen());
+            QVERIFY(ledger.seedLegacy(skipId, 1700001101, skippedTrack, dst, false));
+        }
+
+        HoldingHttpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+        const QString baseUrl = QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort());
+        const QString apiRoot = ListenBrainzUrl::normalizeBase(baseUrl).apiRoot;
+
+        LastFmScrobbler fm;
+        ListenBrainzScrobbler lb;
+        QSignalSpy fmAck(&fm, &LastFmScrobbler::backlogProcessed);
+        QSignalSpy lbAck(&lb, &ListenBrainzScrobbler::backlogProcessed);
+
+        auto permit1 = std::make_shared<std::atomic_bool>(true);
+        QMetaObject::Connection revokeOnSkip;
+        if (lastfm) {
+            fm.setApiEndpoint(QUrl(baseUrl + QStringLiteral("/2.0/")));
+            revokeOnSkip = connect(&fm, &LastFmScrobbler::backlogProcessed, this, [permit1](int, int skipped, int) {
+                if (skipped > 0) *permit1 = false;
+            }, Qt::DirectConnection);
+            fm.configureWithPermit(permit1, true, true, QStringLiteral("key"), QStringLiteral("sec"),
+                                   QStringLiteral("sk"), historyFile, {ledgerFile, {}, true});
+        } else {
+            revokeOnSkip = connect(&lb, &ListenBrainzScrobbler::backlogProcessed, this,
+                                   [permit1](const QString &, int, int skipped, int) {
+                if (skipped > 0) *permit1 = false;
+            }, Qt::DirectConnection);
+            lb.configureWithPermit(permit1, dst, QStringLiteral("LB"), apiRoot, true, true,
+                                   QStringLiteral("tok"), historyFile, {ledgerFile, {}, true});
+        }
+
+        // Permit revoked right after skip settlement must stop dispatch before any POST starts.
+        QCOMPARE(lastfm ? fmAck.count() : lbAck.count(), 1);
+        QTest::qWait(150);
+        QCOMPARE(server.paths.size(), 0);
+        QCOMPARE(server.held.size(), 0);
+
+        // Now-playing dispatch must also respect the revoked permit at the network boundary.
+        if (lastfm) fm.trackStarted(validTrack);
+        else lb.trackStarted(validTrack);
+        QTest::qWait(100);
+        QCOMPARE(server.paths.size(), 0);
+
+        {
+            ListenHistoryStore mid(historyFile.path());
+            QVERIFY(mid.isOpen());
+            QVERIFY(mid.bindBridgedDeliveries(ledgerFile.path()));
+            QCOMPARE(mid.sentCount(dst), 1);
+            QCOMPARE(mid.pendingCount(dst), 1);
+        }
+
+        // Live-permit control: replacing with a live permit dispatches the valid listen cleanly.
+        disconnect(revokeOnSkip);
+        auto permit2 = std::make_shared<std::atomic_bool>(true);
+        if (lastfm) {
+            fm.configureWithPermit(permit2, true, true, QStringLiteral("key"), QStringLiteral("sec"),
+                                   QStringLiteral("sk"), historyFile, {ledgerFile, {}, true});
+        } else {
+            lb.configureWithPermit(permit2, dst, QStringLiteral("LB"), apiRoot, true, true,
+                                   QStringLiteral("tok"), historyFile, {ledgerFile, {}, true});
+        }
+
+        QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
+        QCOMPARE(server.paths.size(), 1);
+        QVERIFY(server.bodies.first().contains("ValidAfterSkip"));
+
+        if (lastfm) server.releaseOne(200, "application/xml", okXml);
+        else server.releaseOne(200, "application/json", okJson);
+
+        QTRY_COMPARE_WITH_TIMEOUT(lastfm ? fmAck.count() : lbAck.count(), 2, 10000);
+        QCOMPARE(server.paths.size(), 1);
+
+        ListenHistoryStore verify(historyFile.path());
+        QVERIFY(verify.isOpen());
+        QVERIFY(verify.bindBridgedDeliveries(ledgerFile.path()));
+        QCOMPARE(verify.pendingCount(dst), 0);
+        QCOMPARE(verify.sentCount(dst), 2);
+    }
+}
+
+void ListenBrainzMultiDestinationTest::restartingWhileOfflineSettlesPersistedHttp200WithoutDuplicatePostAcrossBothScrobblers()
+{
+    const QByteArray okXml = QByteArrayLiteral(
+        R"(<lfm status="ok"><scrobbles accepted="2" ignored="0">)"
+        R"(<scrobble><ignoredMessage code="0"/></scrobble>)"
+        R"(<scrobble><ignoredMessage code="0"/></scrobble>)"
+        R"(</scrobbles></lfm>)");
+    const QByteArray okJson = QByteArrayLiteral(R"({"status":"ok"})");
+
+    auto metaValueSql = [](const QString &dbPath, const QString &key) {
+        const QString conn = QStringLiteral("ack-meta-check-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+        QString value;
+        {
+            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
+            db.setDatabaseName(dbPath);
+            if (db.open()) {
+                QSqlQuery q(db);
+                if (q.prepare(QStringLiteral(
+                        "SELECT value FROM scrobble_meta WHERE generation_id='legacy-installation' AND key=?"))) {
+                    q.addBindValue(key);
+                    if (q.exec() && q.next()) value = q.value(0).toString();
+                }
+                db.close();
+            }
+        }
+        QSqlDatabase::removeDatabase(conn);
+        return value;
+    };
+
+    enum class Mode { RestartSameRoute, SameWorkerControl, RestartDifferentRoute };
+
+    for (const bool lastfm : {false, true}) {
+        for (const Mode mode : {Mode::RestartSameRoute, Mode::SameWorkerControl, Mode::RestartDifferentRoute}) {
+            QTemporaryDir dir;
+            QVERIFY(dir.isValid());
+            const StoreFile historyFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite")));
+            const StoreFile ledgerFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("delivery.sqlite")));
+            const QString dst = lastfm ? ListenHistoryStore::LastFm : ListenHistoryStore::ListenBrainz;
+            const Track bridgedTrack = makeTrack(QStringLiteral("OfflineRestartBridged"));
+            const Track nativeTrack = makeTrack(QStringLiteral("OfflineRestartNative"));
+
+            {
+                ListenHistoryStore store(historyFile.path());
+                QVERIFY(store.isOpen());
+                const qint64 bridgedId = store.recordListen(bridgedTrack, 1700001201, {dst});
+                const qint64 nativeId = store.recordListen(nativeTrack, 1700001202, {dst});
+                QVERIFY(bridgedId > 0 && nativeId > 0);
+                ScrobbleDeliveryStore ledger({ledgerFile, ScrobbleDeliveryStore::legacyGeneration});
+                QVERIFY(ledger.isOpen());
+                QVERIFY(ledger.seedLegacy(bridgedId, 1700001201, bridgedTrack, dst, false));
+            }
+
+            HoldingHttpServer server;
+            QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+            const QString baseUrl = QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort());
+            const QString apiRoot = ListenBrainzUrl::normalizeBase(baseUrl).apiRoot;
+            const QString ackKey = QStringLiteral("pending-ack/") + dst;
+
+            auto firstFm = std::make_unique<LastFmScrobbler>();
+            auto firstLb = std::make_unique<ListenBrainzScrobbler>();
+            QSignalSpy firstFmAck(firstFm.get(), &LastFmScrobbler::backlogProcessed);
+            QSignalSpy firstLbAck(firstLb.get(), &ListenBrainzScrobbler::backlogProcessed);
+
+            auto p1 = std::make_shared<std::atomic_bool>(true);
+            if (lastfm) {
+                firstFm->setApiEndpoint(QUrl(baseUrl + QStringLiteral("/2.0/")));
+                firstFm->configureWithPermit(p1, true, true, QStringLiteral("key"), QStringLiteral("secret-1"),
+                                             QStringLiteral("session-1"), historyFile, {ledgerFile, {}, true});
+            } else {
+                firstLb->configureWithPermit(p1, dst, QStringLiteral("LB"), apiRoot, true, true,
+                                             QStringLiteral("token-1"), historyFile, {ledgerFile, {}, true});
+            }
+
+            QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
+            QCOMPARE(server.paths.size(), 1);
+            QVERIFY(server.bodies.first().contains("OfflineRestartBridged"));
+            QVERIFY(server.bodies.first().contains("OfflineRestartNative"));
+
+            // Transition offline before the provider's HTTP 200 arrives.
+            *p1 = false;
+            auto pOffline = std::make_shared<std::atomic_bool>(true);
+            if (lastfm) {
+                firstFm->configureWithPermit(pOffline, true, false, QStringLiteral("key"), QStringLiteral("secret-1"),
+                                             QString(), historyFile, {ledgerFile, {}, true},
+                                             /*preserveSameRouteInFlight=*/true);
+            } else {
+                firstLb->configureWithPermit(pOffline, dst, QStringLiteral("LB"), apiRoot, true, false,
+                                             QString(), historyFile, {ledgerFile, {}, true},
+                                             /*preserveSameRouteInFlight=*/true);
+            }
+
+            if (lastfm) server.releaseOne(200, "application/xml", okXml);
+            else server.releaseOne(200, "application/json", okJson);
+            QTest::qWait(150);
+
+            // Acceptance must be durably recorded without settling delivery rows while offline
+            // and without storing raw credentials in SQLite.
+            const QString storedAck = metaValueSql(ledgerFile.path(), ackKey);
+            QVERIFY(!storedAck.isEmpty());
+            QVERIFY(!storedAck.contains(QStringLiteral("session-1")));
+            QVERIFY(!storedAck.contains(QStringLiteral("secret-1")));
+            QVERIFY(!storedAck.contains(QStringLiteral("token-1")));
+            QCOMPARE(lastfm ? firstFmAck.count() : firstLbAck.count(), 0);
+            {
+                ListenHistoryStore check(historyFile.path());
+                QVERIFY(check.isOpen());
+                QVERIFY(check.bindBridgedDeliveries(ledgerFile.path()));
+                QCOMPARE(check.pendingCount(dst), 2);
+                QCOMPARE(check.sentCount(dst), 0);
+            }
+
+            if (mode == Mode::SameWorkerControl) {
+                *pOffline = false;
+                auto pOnline = std::make_shared<std::atomic_bool>(true);
+                if (lastfm) {
+                    firstFm->configureWithPermit(pOnline, true, true, QStringLiteral("key"), QStringLiteral("secret-1"),
+                                                 QStringLiteral("session-1"), historyFile, {ledgerFile, {}, true},
+                                                 /*preserveSameRouteInFlight=*/true);
+                } else {
+                    firstLb->configureWithPermit(pOnline, dst, QStringLiteral("LB"), apiRoot, true, true,
+                                                 QStringLiteral("token-1"), historyFile, {ledgerFile, {}, true},
+                                                 /*preserveSameRouteInFlight=*/true);
+                }
+                QTRY_COMPARE_WITH_TIMEOUT(lastfm ? firstFmAck.count() : firstLbAck.count(), 1, 10000);
+                QTest::qWait(150);
+                QCOMPARE(server.paths.size(), 1);
+                QCOMPARE(lastfm ? firstFmAck.first().at(0).toInt() : firstLbAck.first().at(1).toInt(), 2);
+                QVERIFY(metaValueSql(ledgerFile.path(), ackKey).isEmpty());
+            } else {
+                // Tear down the worker while still offline (simulating process restart).
+                *pOffline = false;
+                firstFm.reset();
+                firstLb.reset();
+
+                LastFmScrobbler restartedFm;
+                ListenBrainzScrobbler restartedLb;
+                QSignalSpy restartedFmAck(&restartedFm, &LastFmScrobbler::backlogProcessed);
+                QSignalSpy restartedLbAck(&restartedLb, &ListenBrainzScrobbler::backlogProcessed);
+
+                // Boot offline first, then come back online.
+                auto pBootOffline = std::make_shared<std::atomic_bool>(true);
+                if (lastfm) {
+                    restartedFm.setApiEndpoint(QUrl(baseUrl + QStringLiteral("/2.0/")));
+                    restartedFm.configureWithPermit(pBootOffline, true, false, QStringLiteral("key"),
+                                                    QStringLiteral("secret-1"), QString(),
+                                                    historyFile, {ledgerFile, {}, true});
+                } else {
+                    restartedLb.configureWithPermit(pBootOffline, dst, QStringLiteral("LB"), apiRoot, true, false,
+                                                    QString(), historyFile, {ledgerFile, {}, true});
+                }
+                QTest::qWait(100);
+                QCOMPARE(server.paths.size(), 1);
+                QVERIFY(!metaValueSql(ledgerFile.path(), ackKey).isEmpty());
+
+                *pBootOffline = false;
+                auto pBootOnline = std::make_shared<std::atomic_bool>(true);
+                const QString nextCred = (mode == Mode::RestartSameRoute)
+                    ? (lastfm ? QStringLiteral("session-1") : QStringLiteral("token-1"))
+                    : (lastfm ? QStringLiteral("session-2") : QStringLiteral("token-2"));
+                if (lastfm) {
+                    restartedFm.configureWithPermit(pBootOnline, true, true, QStringLiteral("key"),
+                                                    QStringLiteral("secret-1"), nextCred,
+                                                    historyFile, {ledgerFile, {}, true});
+                } else {
+                    restartedLb.configureWithPermit(pBootOnline, dst, QStringLiteral("LB"), apiRoot, true, true,
+                                                    nextCred, historyFile, {ledgerFile, {}, true});
+                }
+
+                if (mode == Mode::RestartSameRoute) {
+                    QTRY_COMPARE_WITH_TIMEOUT(lastfm ? restartedFmAck.count() : restartedLbAck.count(), 1, 10000);
+                    QTest::qWait(150);
+                    QCOMPARE(server.paths.size(), 1);
+                    QCOMPARE(lastfm ? restartedFmAck.first().at(0).toInt() : restartedLbAck.first().at(1).toInt(), 2);
+                    QVERIFY(metaValueSql(ledgerFile.path(), ackKey).isEmpty());
+                } else {
+                    QTRY_COMPARE_WITH_TIMEOUT(server.paths.size(), 2, 10000);
+                    QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
+                    if (lastfm) server.releaseOne(200, "application/xml", okXml);
+                    else server.releaseOne(200, "application/json", okJson);
+                    QTRY_COMPARE_WITH_TIMEOUT(lastfm ? restartedFmAck.count() : restartedLbAck.count(), 1, 10000);
+                    QVERIFY(metaValueSql(ledgerFile.path(), ackKey).isEmpty());
+                }
+            }
+
+            ListenHistoryStore verify(historyFile.path());
+            QVERIFY(verify.isOpen());
+            QVERIFY(verify.bindBridgedDeliveries(ledgerFile.path()));
+            QCOMPARE(verify.pendingCount(dst), 0);
+            QCOMPARE(verify.sentCount(dst), 2);
+        }
+    }
+}
+
+void ListenBrainzMultiDestinationTest::oldFormatSparseMarkOwedDoesNotBlockUnrelatedBridgedWorker()
+{
+    auto execSql = [](const QString &dbPath, const QString &sql) {
+        const QString conn = QStringLiteral("sparse-worker-sql-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+        bool ok = false;
+        {
+            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
+            db.setDatabaseName(dbPath);
+            if (db.open()) {
+                QSqlQuery q(db);
+                ok = q.exec(sql);
+                db.close();
+            }
+        }
+        QSqlDatabase::removeDatabase(conn);
+        return ok;
+    };
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const StoreFile historyFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite")));
+    const StoreFile ledgerFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("delivery.sqlite")));
+    const QString blockedDst = ListenHistoryStore::LastFm;
+    const QString healthyDst = ListenHistoryStore::ListenBrainz;
+
+    qint64 idOlderOther = 0;
+    qint64 idBridged = 0;
+    qint64 idNative = 0;
+    {
+        ListenHistoryStore seed(historyFile.path());
+        QVERIFY(seed.isOpen());
+        idOlderOther = seed.recordListen(makeTrack(QStringLiteral("OlderOtherOnly")), 1700001301, {healthyDst});
+        idBridged = seed.recordListen(makeTrack(QStringLiteral("SparseBridged")), 1700001302, {blockedDst, healthyDst});
+        idNative = seed.recordListen(makeTrack(QStringLiteral("SparseNative")), 1700001303, {blockedDst, healthyDst});
+        QVERIFY(idOlderOther > 0 && idBridged > 0 && idNative > 0);
+        ScrobbleDeliveryStore ledger({ledgerFile, ScrobbleDeliveryStore::legacyGeneration});
+        QVERIFY(ledger.isOpen());
+        QVERIFY(ledger.seedLegacy(idBridged, 1700001302, makeTrack(QStringLiteral("SparseBridged")), blockedDst, false));
+        QVERIFY(ledger.seedLegacy(idBridged, 1700001302, makeTrack(QStringLiteral("SparseBridged")), healthyDst, false));
+        QVERIFY(seed.bindBridgedDeliveries(ledgerFile.path()));
+        QCOMPARE(seed.clearPending(blockedDst), 2);
+    }
+
+    // Seed a valid old-format 4-column sparse mark_owed selecting {idBridged, idNative}
+    // for Last.fm while older unrelated idOlderOther has no obligation for Last.fm.
+    QVERIFY(execSql(ledgerFile.path(), QStringLiteral("DROP TABLE scrobble_bridge_pending_op")));
+    QVERIFY(execSql(ledgerFile.path(), QStringLiteral(R"(CREATE TABLE scrobble_bridge_pending_op(
+        op_id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL CHECK(kind IN('clear_pending','forget_destination','mark_owed')),
+        destination_id TEXT NOT NULL,
+        cutoff_listen_id INTEGER NOT NULL) WITHOUT ROWID)")));
+    QVERIFY(execSql(ledgerFile.path(), QStringLiteral(
+        "UPDATE scrobble_delivery SET ready = 1 WHERE generation_id='legacy-installation' "
+        "AND listen_id='legacy:%1' AND destination_id='%2'").arg(idBridged).arg(blockedDst)));
+    QVERIFY(execSql(ledgerFile.path(), QStringLiteral(
+        "INSERT INTO scrobble_bridge_pending_op(op_id, kind, destination_id, cutoff_listen_id) "
+        "VALUES('op-old-sparse', 'mark_owed', '%1', %2)").arg(blockedDst).arg(idNative)));
+    for (qint64 memberId : {idBridged, idNative}) {
+        QVERIFY(execSql(ledgerFile.path(), QStringLiteral(
+            "INSERT INTO scrobble_bridge_pending_listen(op_id, destination_id, listen_id) "
+            "VALUES('op-old-sparse', '%1', %2)").arg(blockedDst).arg(memberId)));
+    }
+
+    HoldingHttpServer lbServer;
+    HoldingHttpServer fmServer;
+    lbServer.hold = false;
+    QVERIFY(lbServer.listen(QHostAddress::LocalHost, 0));
+    QVERIFY(fmServer.listen(QHostAddress::LocalHost, 0));
+
+    LastFmScrobbler fm;
+    fm.setApiEndpoint(QUrl(QStringLiteral("http://127.0.0.1:%1/2.0/").arg(fmServer.serverPort())));
+    fm.configure(true, true, QStringLiteral("key"), QStringLiteral("sec"), QStringLiteral("sk"),
+                 historyFile, {ledgerFile, {}, true});
+
+    ListenBrainzScrobbler lb;
+    QSignalSpy lbAck(&lb, &ListenBrainzScrobbler::backlogProcessed);
+    lb.configure(healthyDst, QStringLiteral("LB"),
+                 ListenBrainzUrl::normalizeBase(QStringLiteral("http://127.0.0.1:%1").arg(lbServer.serverPort())).apiRoot,
+                 true, true, QStringLiteral("tok"), historyFile, {ledgerFile, {}, true});
+
+    // Unrelated ListenBrainz worker opens and drains all 3 listens cleanly, while
+    // Last.fm keeps its ambiguous old-format sparse intent safely withheld.
+    QTRY_COMPARE_WITH_TIMEOUT(lbAck.count(), 1, 10000);
+    QCOMPARE(lbAck.first().at(1).toInt(), 3);
+    QTest::qWait(150);
+    QCOMPARE(fmServer.paths.size(), 0);
+
+    ListenHistoryStore verify(historyFile.path());
+    QVERIFY(verify.isOpen());
+    QVERIFY(verify.bindBridgedDeliveries(ledgerFile.path(), healthyDst));
+    QCOMPARE(verify.pendingCount(healthyDst), 0);
+    QCOMPARE(verify.sentCount(healthyDst), 3);
+    QVERIFY(!verify.bindBridgedDeliveries(ledgerFile.path(), blockedDst));
 }
 
 QTEST_MAIN(ListenBrainzMultiDestinationTest)

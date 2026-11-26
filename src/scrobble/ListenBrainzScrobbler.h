@@ -102,6 +102,7 @@ private:
         {
             return !destinationId.isEmpty() && !apiRoot.isEmpty() && !token.isEmpty();
         }
+        QString digest() const;
     };
     struct CompletedListenOutcome {
         QStringList submittedIds;
@@ -131,10 +132,13 @@ private:
                             const StoreFile &history, const ScrobbleDeliveryPath &delivery,
                             bool updatePermit, bool preserveSameRouteInFlight, bool credentialPending);
     void settleCompletedListen();
+    void persistPendingAck(const RouteKey &route, const CompletedListenOutcome &outcome);
+    void clearDurablePendingAck();
+    bool settlePersistedAck();
     bool canUpload() const;
     void submitPlayingNow(const Track &track);
     void submitPlayingNowForTrackStart(const Track &track);
-    void submitPayload(const QJsonObject &payload, SubmissionKind kind, const QStringList &submittedIds = {});
+    bool submitPayload(const QJsonObject &payload, SubmissionKind kind, const QStringList &submittedIds = {});
     QJsonObject listenObject(const Track &track, qint64 listenedAt) const;
     QJsonObject metadataObject(const Track &track) const;
     QJsonObject additionalInfoObject(const Track &track) const;
@@ -154,6 +158,7 @@ private:
     QString m_apiRoot;
     bool m_enabled = false;
     bool m_uploadAllowed = true;
+    bool m_hasHadActiveRoute = false;
     QString m_token;
     Track m_currentTrack;
     bool m_hasCurrentTrack = false;

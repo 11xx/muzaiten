@@ -147,6 +147,9 @@ public:
 
     // The configured scrobbling destinations, read from the library settings.
     ScrobbleDestinationSet scrobbleDestinations() const;
+    // Removes custom token rows whose destination id is absent from a parseable
+    // destinations document.
+    void sweepOrphanScrobbleTokens();
     void setScrobbleDestinations(const ScrobbleDestinationSet &destinations);
     void saveScrobbleDestination(const ScrobbleDestination &destination, bool newDestination);
     void removeScrobbleDestination(const QString &id);
@@ -369,6 +372,9 @@ private:
     void setupMprisWiring();
     void configureScrobbleDestination(const ScrobbleDestination &destination, bool preserveSameRouteInFlight = false);
     void retireScrobbleInFlight(const QString &id);
+    ScrobblePermit scrobbleUploadPermit(const QString &id);
+    void invalidateScrobbleUploadPermit(const QString &id);
+    void invalidateAllScrobbleUploadPermits();
     void invalidateScrobbleDestination(const QString &id);
     void restoreScrobblePermit(const QString &id);
     void finishScrobbleCredentialChange(const QString &id, bool preserveSameRouteInFlight);
@@ -564,6 +570,7 @@ private:
     ExtensionHost *m_extensions = nullptr;
     std::unique_ptr<ExtensionSecrets> m_bridgeSecrets;
     std::unique_ptr<ScrobbleSessions> m_scrobbleSessions;
+    QHash<QString, ScrobblePermit> m_scrobbleUploadPermits;
     QSet<QString> m_removingScrobblers;
     ScrobbleDestinationSet m_configuredScrobblers;
     QPair<QString, QString> m_lastFmAppCredentials;

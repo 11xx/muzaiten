@@ -74,6 +74,7 @@ private slots:
     void bridgedLegacyMarkOwedRefusesIncompleteMembersAndRecoversCompleteSet();
     void bridgedVerifiedMarkOwedRecoversExplicitSubsetAndRejectsTampering();
     void bridgedLegacyIntentsRefuseUnappliedAdoptedStateWithoutOverwriting();
+    void bridgedOldFormatSparseMarkOwedIsolatesDestinationAndUnblocksUnrelatedQueues();
 
 private:
     // A history database as an earlier build left it: fixed owed_*/sent_*
@@ -3260,6 +3261,182 @@ void TestListenHistory::bridgedLegacyIntentsRefuseUnappliedAdoptedStateWithoutOv
         QCOMPARE(countSql(deliveryPath, QStringLiteral(
             "SELECT COUNT(*) FROM scrobble_delivery WHERE generation_id='legacy-installation' "
             "AND destination_id='%1' AND ready=0 AND sent=0").arg(dst)), 1);
+    }
+}
+
+void TestListenHistory::bridgedOldFormatSparseMarkOwedIsolatesDestinationAndUnblocksUnrelatedQueues()
+{
+    auto execSql = [](const QString &dbPath, const QString &sql) {
+        const QString conn = QStringLiteral("sparse-iso-sql-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+        bool ok = false;
+        {
+            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
+            db.setDatabaseName(dbPath);
+            if (db.open()) {
+                QSqlQuery q(db);
+                ok = q.exec(sql);
+                db.close();
+            }
+        }
+        QSqlDatabase::removeDatabase(conn);
+        return ok;
+    };
+    auto countSql = [](const QString &dbPath, const QString &sql) {
+        const QString conn = QStringLiteral("sparse-iso-cnt-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+        int count = -1;
+        {
+            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
+            db.setDatabaseName(dbPath);
+            if (db.open()) {
+                QSqlQuery q(db);
+                if (q.exec(sql) && q.next()) count = q.value(0).toInt();
+                db.close();
+            }
+        }
+        QSqlDatabase::removeDatabase(conn);
+        return count;
+    };
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString historyPath = dir.filePath(QStringLiteral("history.sqlite"));
+    const QString deliveryPath = dir.filePath(QStringLiteral("scrobble-delivery.sqlite"));
+    const QString dstBlocked = ListenHistoryStore::LastFm;
+    const QString dstHealthy = ListenHistoryStore::ListenBrainz;
+
+    qint64 id1OtherOnly = 0;
+    qint64 id2Bridged = 0;
+    qint64 id3Native = 0;
+    {
+        ListenHistoryStore seed(historyPath);
+        QVERIFY(seed.isOpen());
+        id1OtherOnly = seed.recordListen(makeTrack(QStringLiteral("EarlierUnrelated")), 1001, {dstHealthy});
+        id2Bridged = seed.recordListen(makeTrack(QStringLiteral("LaterBridged")), 1002, {dstBlocked, dstHealthy});
+        id3Native = seed.recordListen(makeTrack(QStringLiteral("LaterNative")), 1003, {dstBlocked, dstHealthy});
+        QVERIFY(id1OtherOnly > 0 && id2Bridged > 0 && id3Native > 0);
+        ScrobbleDeliveryStore ledger({StoreFixtureFile::at(deliveryPath), ScrobbleDeliveryStore::legacyGeneration});
+        QVERIFY(ledger.isOpen());
+        QVERIFY(ledger.seedLegacy(id2Bridged, 1002, makeTrack(QStringLiteral("LaterBridged")), dstBlocked, false));
+        QVERIFY(ledger.seedLegacy(id2Bridged, 1002, makeTrack(QStringLiteral("LaterBridged")), dstHealthy, false));
+        QVERIFY(seed.bindBridgedDeliveries(deliveryPath));
+        QCOMPARE(seed.clearPending(dstBlocked), 2);
+    }
+
+    // Create a valid old-format sparse mark_owed selecting {id2Bridged, id3Native}
+    // for dstBlocked while older listen id1OtherOnly had no obligation for dstBlocked.
+    QVERIFY(execSql(deliveryPath, QStringLiteral("DROP TABLE scrobble_bridge_pending_op")));
+    QVERIFY(execSql(deliveryPath, QStringLiteral(R"(CREATE TABLE scrobble_bridge_pending_op(
+        op_id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL CHECK(kind IN('clear_pending','forget_destination','mark_owed')),
+        destination_id TEXT NOT NULL,
+        cutoff_listen_id INTEGER NOT NULL) WITHOUT ROWID)")));
+    QVERIFY(execSql(deliveryPath, QStringLiteral(
+        "UPDATE scrobble_delivery SET ready = 1 WHERE generation_id='legacy-installation' "
+        "AND listen_id='legacy:%1' AND destination_id='%2'").arg(id2Bridged).arg(dstBlocked)));
+    QVERIFY(execSql(deliveryPath, QStringLiteral(
+        "INSERT INTO scrobble_bridge_pending_op(op_id, kind, destination_id, cutoff_listen_id) "
+        "VALUES('op-sparse-old', 'mark_owed', '%1', %2)").arg(dstBlocked).arg(id3Native)));
+    for (qint64 memberId : {id2Bridged, id3Native}) {
+        QVERIFY(execSql(deliveryPath, QStringLiteral(
+            "INSERT INTO scrobble_bridge_pending_listen(op_id, destination_id, listen_id) "
+            "VALUES('op-sparse-old', '%1', %2)").arg(dstBlocked).arg(memberId)));
+    }
+
+    // Global unscoped bind and blocked-destination bind still refuse and preserve evidence.
+    {
+        ListenHistoryStore globalCheck(historyPath);
+        QVERIFY(globalCheck.isOpen());
+        QVERIFY(!globalCheck.bindBridgedDeliveries(deliveryPath));
+        QVERIFY(!globalCheck.bindBridgedDeliveries(deliveryPath, dstBlocked));
+        QVERIFY(globalCheck.bindBridgedDeliveries(deliveryPath, dstHealthy));
+    }
+
+    // ReadOnly readers must not project unverified old-format mark_owed members.
+    {
+        ListenHistoryStore ro(historyPath, ListenHistoryStore::Access::ReadOnly);
+        QVERIFY(ro.isOpen());
+        QVERIFY(ro.bindBridgedDeliveries(deliveryPath));
+        QVERIFY(ro.unsent(dstBlocked, 10).isEmpty());
+        QCOMPARE(ro.unsent(dstHealthy, 10).size(), 2);
+    }
+
+    // Destination-scoped ScrobbleQueue opens cleanly for dstHealthy while refusing dstBlocked.
+    {
+        ScrobbleQueue healthyQueue;
+        healthyQueue.select(StoreFixtureFile::at(historyPath),
+                            {StoreFixtureFile::at(deliveryPath), {}, true}, dstHealthy);
+        QVERIFY(healthyQueue.isOpen());
+        QCOMPARE(healthyQueue.pendingCount(dstHealthy), 3);
+        QCOMPARE(healthyQueue.unsent(dstHealthy, 10).size(), 3);
+
+        ScrobbleQueue blockedQueue;
+        blockedQueue.select(StoreFixtureFile::at(historyPath),
+                            {StoreFixtureFile::at(deliveryPath), {}, true}, dstBlocked);
+        QVERIFY(!blockedQueue.isOpen());
+    }
+
+    // Unscoped ScrobbleQueue isolates dstBlocked so dstHealthy opens, drains, and settles cleanly
+    // while dstBlocked's ambiguous members stay safely withheld and evidence remains intact.
+    {
+        ScrobbleQueue queue;
+        queue.select(StoreFixtureFile::at(historyPath), {StoreFixtureFile::at(deliveryPath), {}, true});
+        QVERIFY(queue.isOpen());
+        QVERIFY(queue.isDestinationIsolated(dstBlocked));
+        QVERIFY(!queue.isDestinationIsolated(dstHealthy));
+
+        QVERIFY(queue.unsent(dstBlocked, 10).isEmpty());
+        QCOMPARE(queue.settleDelivered(dstBlocked, {QStringLiteral("legacy:%1").arg(id2Bridged)}),
+                 DeliverySettlement::Failed);
+
+        const auto healthyUnsent = queue.unsent(dstHealthy, 10);
+        QCOMPARE(healthyUnsent.size(), 3);
+        QStringList healthyIds;
+        for (const auto &row : healthyUnsent) healthyIds.append(row.id);
+        int settled = 0;
+        QCOMPARE(queue.settleDelivered(dstHealthy, healthyIds, &settled), DeliverySettlement::Settled);
+        QCOMPARE(settled, 3);
+        QCOMPARE(queue.pendingCount(dstHealthy), 0);
+    }
+
+    // Direct ScrobbleDeliveryStore also withholds bridged members for dstBlocked.
+    {
+        ScrobbleDeliveryStore ledger({StoreFixtureFile::at(deliveryPath), ScrobbleDeliveryStore::legacyGeneration});
+        QVERIFY(ledger.isOpen());
+        QVERIFY(ledger.unsent(dstBlocked, 10).isEmpty());
+    }
+
+    // Evidence for dstBlocked remains preserved and unmaterialized until destination repair.
+    QCOMPARE(countSql(deliveryPath, QStringLiteral("SELECT COUNT(*) FROM scrobble_bridge_pending_op")), 1);
+    QCOMPARE(countSql(deliveryPath, QStringLiteral("SELECT COUNT(*) FROM scrobble_bridge_pending_listen")), 2);
+    QCOMPARE(countSql(historyPath, QStringLiteral(
+        "SELECT COUNT(*) FROM listen_deliveries WHERE destination_id='%1' AND listen_id=%2")
+        .arg(dstBlocked).arg(id3Native)), 0);
+
+    // Destination-scoped repair: upgrading the sparse intent with verified digest recovers {id2Bridged, id3Native}
+    // without disturbing id1OtherOnly or already-settled dstHealthy.
+    const QString checksum = QString::fromLatin1(
+        QCryptographicHash::hash(QStringLiteral("%1,%2").arg(id2Bridged).arg(id3Native).toUtf8(),
+                                 QCryptographicHash::Sha256).toHex());
+    QVERIFY(execSql(deliveryPath, QStringLiteral(
+        "UPDATE scrobble_bridge_pending_op SET adopted_applied = 1, member_count = 2, member_checksum = '%1' "
+        "WHERE op_id = 'op-sparse-old'").arg(checksum)));
+    {
+        ScrobbleQueue repaired;
+        repaired.select(StoreFixtureFile::at(historyPath),
+                        {StoreFixtureFile::at(deliveryPath), {}, true}, dstBlocked);
+        QVERIFY(repaired.isOpen());
+        QCOMPARE(repaired.pendingCount(dstBlocked), 2);
+        QCOMPARE(repaired.unsent(dstBlocked, 10).size(), 2);
+
+        ListenHistoryStore verify(historyPath);
+        QVERIFY(verify.isOpen());
+        QVERIFY(verify.bindBridgedDeliveries(deliveryPath));
+        QCOMPARE(verify.pendingCount(dstBlocked), 2);
+        QCOMPARE(verify.pendingCount(dstHealthy), 0);
+        QCOMPARE(verify.sentCount(dstHealthy), 3);
+        QCOMPARE(countSql(historyPath, QStringLiteral(
+            "SELECT COUNT(*) FROM listen_deliveries WHERE destination_id='%1' AND listen_id=%2")
+            .arg(dstBlocked).arg(id1OtherOnly)), 0);
     }
 }
 

@@ -95,6 +95,7 @@ private:
             return apiEndpoint.isValid() && !apiEndpoint.isEmpty()
                 && !apiKey.isEmpty() && !sharedSecret.isEmpty() && !sessionKey.isEmpty();
         }
+        QString digest() const;
     };
     struct CompletedScrobbleOutcome {
         QStringList submittedIds;
@@ -128,10 +129,13 @@ private:
                             const ScrobbleDeliveryPath &delivery, bool updatePermit, bool preserveSameRouteInFlight,
                             bool credentialPending);
     void settleCompletedScrobble();
+    void persistPendingAck(const RouteKey &route, const CompletedScrobbleOutcome &outcome);
+    void clearDurablePendingAck();
+    bool settlePersistedAck();
     bool canUpload() const;
     void submitNowPlaying(const Track &track);
     void submitNowPlayingForTrackStart(const Track &track);
-    void postParams(LastFmApi::Params params, RequestKind kind, const QStringList &submittedIds = {});
+    bool postParams(LastFmApi::Params params, RequestKind kind, const QStringList &submittedIds = {});
     void handleRequestFinished(QNetworkReply *reply, RequestKind kind, const QStringList &submittedIds);
     void handleAuthTokenResponse(const LastFmApi::Response &response);
     void handleAuthSessionResponse(const LastFmApi::Response &response);
@@ -149,6 +153,7 @@ private:
     ScrobbleQueue m_history;
     bool m_enabled = false;
     bool m_uploadAllowed = true;
+    bool m_hasHadActiveRoute = false;
     QString m_apiKey;
     QString m_sharedSecret;
     QString m_sessionKey;

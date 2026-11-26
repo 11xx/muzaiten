@@ -296,6 +296,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     // last connection closes: without a frame here, the session's first rating
     // would pay the fresh WAL's syncs. Failing it only leaves them to that write.
     m_database->writeWalFrame();
+    sweepOrphanScrobbleTokens();
     m_radioBatchSize = std::clamp(
         m_database->setting(QStringLiteral("radio.batchSize"), QString::number(kDefaultRadioBatchSize)).toInt(),
         1, 100);
@@ -801,6 +802,7 @@ void AppCore::restoreQueueSession()
 
 AppCore::~AppCore()
 {
+    invalidateAllScrobbleUploadPermits();
     // Normal destruction follows beginShutdown. A caller that releases a core
     // directly still cannot destroy a live QThread or join its event loop.
     for (QThread *thread : {m_lastFmThread, m_scrobbleBackfillThread}) {
@@ -824,6 +826,7 @@ void AppCore::beginShutdown(std::function<void(bool)> done, std::chrono::millise
     m_shutdownStarted = true;
     m_backfillResumePending = false;
     if (m_recoveryFolder) m_recoveryFolder->stop();
+    invalidateAllScrobbleUploadPermits();
     m_scrobbleSessions->invalidateAll();
     if (m_bridgeSecrets) m_bridgeSecrets->stop();
     m_quitting = true;
@@ -1061,6 +1064,29 @@ ScrobbleDestinationSet AppCore::scrobbleDestinations() const
         [this](const QString &key) { return scrobbleSettings().setting(key); });
 }
 
+void AppCore::sweepOrphanScrobbleTokens()
+{
+    Database &settings = scrobbleSettings();
+    const QString document = settings.setting(ScrobbleDestinationConfig::documentSettingKey());
+    QJsonParseError parseError;
+    const QJsonDocument parsed = QJsonDocument::fromJson(document.toUtf8(), &parseError);
+    // Only a parseable destinations document is authoritative about which
+    // custom token rows lack an owner; missing or malformed JSON preserves
+    // existing token rows so manual recovery stays possible.
+    const bool authoritative = parseError.error == QJsonParseError::NoError && parsed.isObject()
+        && parsed.object().value(QStringLiteral("destinations")).isArray();
+    if (!authoritative) {
+        return;
+    }
+    const ScrobbleDestinationSet loaded = ScrobbleDestinationConfig::fromJson(document);
+    const QStringList tokenKeys = settings.settingKeys(ScrobbleDestinationConfig::customTokenSettingPrefix());
+    for (const QString &key : ScrobbleDestinationConfig::orphanTokenKeys(tokenKeys, loaded)) {
+        if (!settings.removeSetting(key)) {
+            qWarning("AppCore: failed to remove orphan scrobble token setting: %s", qPrintable(key));
+        }
+    }
+}
+
 void AppCore::setScrobbleDestinations(const ScrobbleDestinationSet &destinations)
 {
     ScrobbleDestinationConfig::save(
@@ -1164,8 +1190,35 @@ void AppCore::retireScrobbleInFlight(const QString &id)
     }
 }
 
+ScrobblePermit AppCore::scrobbleUploadPermit(const QString &id)
+{
+    auto &permit = m_scrobbleUploadPermits[id];
+    if (!permit) {
+        permit = std::make_shared<std::atomic_bool>(true);
+    }
+    return permit;
+}
+
+void AppCore::invalidateScrobbleUploadPermit(const QString &id)
+{
+    if (auto permit = m_scrobbleUploadPermits.take(id)) {
+        *permit = false;
+    }
+}
+
+void AppCore::invalidateAllScrobbleUploadPermits()
+{
+    for (const auto &permit : std::as_const(m_scrobbleUploadPermits)) {
+        if (permit) {
+            *permit = false;
+        }
+    }
+    m_scrobbleUploadPermits.clear();
+}
+
 void AppCore::invalidateScrobbleDestination(const QString &id)
 {
+    invalidateScrobbleUploadPermit(id);
     m_scrobbleSessions->invalidate(id);
     if (id == ScrobbleDestinationConfig::listenBrainzId()
         && m_backfillStatus.service == ListenHistoryStore::ListenBrainz && m_backfillRunning) {
@@ -1177,9 +1230,10 @@ void AppCore::reconfigureScrobblers()
 {
     if (m_shutdownStarted || !m_listenBrainzHub || !m_lastFmScrobbler) return;
     const auto previous = m_configuredScrobblers;
+    const bool previousUploadAllowed = m_scrobbleUploadsAllowed;
     m_configuredScrobblers = scrobbleDestinations();
     const bool uploadAllowed = !scrobbleOffline();
-    const bool offlineChanged = m_scrobbleUploadsAllowed != uploadAllowed;
+    const bool offlineChanged = previousUploadAllowed != uploadAllowed;
     m_scrobbleUploadsAllowed = uploadAllowed;
     const auto resolvedLastFm = resolvedLastFmCredentials();
     const bool appCredentialsChanged = m_lastFmAppCredentials != resolvedLastFm;
@@ -1192,10 +1246,12 @@ void AppCore::reconfigureScrobblers()
     }
     for (const auto &destination : m_configuredScrobblers.items) {
         const auto *old = previous.find(destination.id);
-        const bool applicationChanged = destination.type == ScrobbleDestination::Type::LastFm && appCredentialsChanged;
+        const bool applicationChanged = old && destination.type == ScrobbleDestination::Type::LastFm && appCredentialsChanged;
         const bool addressChanged = old && old->apiRoot != destination.apiRoot;
+        const bool paused = old && old->enabled && previousUploadAllowed && (!destination.enabled || !uploadAllowed);
         if (applicationChanged && m_lastFmAuthPermit) cancelLastFmAuthentication();
         if (addressChanged || applicationChanged) invalidateScrobbleDestination(destination.id);
+        else if (paused) invalidateScrobbleUploadPermit(destination.id);
         if (!old || offlineChanged || applicationChanged || *old != destination) {
             configureScrobbleDestination(destination, /*preserveSameRouteInFlight=*/!addressChanged && !applicationChanged);
         }
@@ -1209,10 +1265,12 @@ void AppCore::configureScrobbleDestination(const ScrobbleDestination &destinatio
         retireScrobbleInFlight(destination.id);
     }
     if (m_removingScrobblers.contains(destination.id)) return;
-    const auto permit = m_scrobbleSessions->epoch(destination.id);
-    const auto configured = [this, destination, permit, preserveSameRouteInFlight](ScrobbleSessions::Result result, QByteArrayView value) {
+    const auto sessionPermit = m_scrobbleSessions->epoch(destination.id);
+    const auto uploadPermit = scrobbleUploadPermit(destination.id);
+    const auto configured = [this, destination, sessionPermit, uploadPermit, preserveSameRouteInFlight](ScrobbleSessions::Result result, QByteArrayView value) {
         const auto *active = m_configuredScrobblers.find(destination.id);
-        if (!scrobbleCurrent(permit) || m_shutdownStarted || !active || *active != destination) return;
+        if (!scrobbleCurrent(sessionPermit) || !scrobbleCurrent(uploadPermit)
+            || m_shutdownStarted || !active || *active != destination) return;
         // Any inconclusive credential read pauses uploads while retaining an
         // in-flight submission or receipt until the route resolves or is
         // confirmed missing or disconnected.
@@ -1227,7 +1285,7 @@ void AppCore::configureScrobbleDestination(const ScrobbleDestination &destinatio
         if (destination.type == ScrobbleDestination::Type::LastFm) {
             auto *worker = m_lastFmScrobbler;
             QMetaObject::invokeMethod(worker,
-                [worker, permit, enabled = destination.enabled, online = m_scrobbleUploadsAllowed,
+                [worker, permit = uploadPermit, enabled = destination.enabled, online = m_scrobbleUploadsAllowed,
                  credentials = m_lastFmAppCredentials, token, history, delivery, current, playing,
                  preserveSameRouteInFlight, credentialPending] {
                 if (!scrobbleCurrent(permit)) {
@@ -1239,7 +1297,7 @@ void AppCore::configureScrobbleDestination(const ScrobbleDestination &destinatio
                 if (!current.path.isEmpty()) worker->adoptCurrentTrack(current, playing);
             }, Qt::QueuedConnection);
         } else {
-            m_listenBrainzHub->configureDestination(destination, m_scrobbleUploadsAllowed, token, history, permit,
+            m_listenBrainzHub->configureDestination(destination, m_scrobbleUploadsAllowed, token, history, uploadPermit,
                                                     delivery, preserveSameRouteInFlight, credentialPending);
             if (!current.path.isEmpty()) m_listenBrainzHub->adoptCurrentTrack(current, playing);
         }

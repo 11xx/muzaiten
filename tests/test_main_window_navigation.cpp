@@ -894,12 +894,14 @@ private slots:
         QCOMPARE(tree->currentItem()->foreground(1).color(), QColor(120, 130, 140));
     }
 
-    void appCoreRetainsLegacyRowsEvenWhenConfigurationDropsADestination()
+    void appCoreSweepsOrphanScrobbleTokenRows()
     {
         const QString validId = QStringLiteral("77777777-7777-4777-8777-777777777777");
         const QString discardedId = QStringLiteral("88888888-8888-4888-8888-888888888888");
         const QString validKey = ScrobbleDestinationConfig::tokenSettingKey(validId);
         const QString discardedKey = ScrobbleDestinationConfig::tokenSettingKey(discardedId);
+        const QString unrelatedKey = ScrobbleDestinationConfig::customTokenSettingPrefix()
+            + discardedId + QStringLiteral(".note");
         const QJsonObject document{
             {QStringLiteral("version"), 1},
             {QStringLiteral("destinations"), QJsonArray{
@@ -927,6 +929,7 @@ private slots:
                      qPrintable(seed.lastError()));
             QVERIFY2(seed.setSetting(validKey, QStringLiteral("valid-token")), qPrintable(seed.lastError()));
             QVERIFY2(seed.setSetting(discardedKey, QStringLiteral("discarded-token")), qPrintable(seed.lastError()));
+            QVERIFY2(seed.setSetting(unrelatedKey, QStringLiteral("keep-note")), qPrintable(seed.lastError()));
             QVERIFY2(seed.setSetting(QStringLiteral("listenbrainz.token"), QStringLiteral("official-token")),
                      qPrintable(seed.lastError()));
             QObject flushContext;
@@ -946,8 +949,21 @@ private slots:
         QVERIFY(loaded.find(validId) != nullptr);
         QVERIFY(loaded.find(discardedId) == nullptr);
         QCOMPARE(core.database()->setting(validKey), QStringLiteral("valid-token"));
-        QVERIFY(core.database()->setting(discardedKey) == QStringLiteral("discarded-token"));
+        QCOMPARE(core.database()->setting(discardedKey), QString());
+        QCOMPARE(core.database()->setting(unrelatedKey), QStringLiteral("keep-note"));
         QCOMPARE(core.database()->setting(QStringLiteral("listenbrainz.token")), QStringLiteral("official-token"));
+
+        QObject flushContext;
+        bool flushed = false;
+        core.database()->settingsMirror()->flush(&flushContext, [&flushed](bool ok) { flushed = ok; });
+        QVERIFY(QTest::qWaitFor([&flushed] { return flushed; }, 10000));
+
+        Database inspect(QStringLiteral("appcore-scrobble-inspect-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+        QVERIFY2(inspect.openReadOnly(databasePath), qPrintable(inspect.lastError()));
+        QCOMPARE(inspect.setting(validKey), QStringLiteral("valid-token"));
+        QCOMPARE(inspect.setting(discardedKey), QString());
+        QCOMPARE(inspect.setting(unrelatedKey), QStringLiteral("keep-note"));
+        QCOMPARE(inspect.setting(QStringLiteral("listenbrainz.token")), QStringLiteral("official-token"));
     }
 
     void appCorePreservesScrobbleTokensForUnparseableDocument()
