@@ -758,18 +758,28 @@ The command publishes the complete profile via a no-replace directory rename
 and writes `data/generations/selected.cbor` pointing to the installed
 generation. Cancellation before the rename leaves the destination absent.
 Before allocating the staged pair, the restore records its exact staging
-directory, device, inode and minted generation under the destination parent
-lock. A subsequent retry reclaims only that verified interrupted stage while
-preserving already published destinations and unrelated sibling directories,
-then builds a fresh pair or returns the published outcome.
+directory, destination name, device, inode and minted generation under the
+destination parent lock, using a per-destination ownership record when another
+destination already holds an ownership slot in the same parent. A subsequent
+retry reclaims only that destination's verified interrupted stage while
+preserving already published destinations, sibling destinations' stages and
+unrelated neighboring directories, then builds a fresh pair or returns the
+published outcome.
 
-To preview restoring a verified checkpoint into an existing isolated profile
-without modifying either the source or destination:
+To preview restoring a verified checkpoint into an existing isolated profile or
+the ordinary XDG installation without modifying either the source or
+destination:
 
 ```sh
 muzaitenctl checkpoint preview /private/recovery INSTALLATION CORE_ORIGIN HISTORY_ORIGIN \
-  GENERATION SHA256 /private/rehearsal/profile [--prior-generation LOCALGEN] [--accept-prefix] [--listener LISTENER_ID]
+  GENERATION SHA256 </private/rehearsal/profile | --ordinary> [--prior-generation LOCALGEN] [--accept-prefix] [--listener LISTENER_ID]
 ```
+
+Pass `--ordinary` instead of a combined root path to target the configured
+split-XDG installation (`XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME` and
+`XDG_CONFIG_HOME`, plus `[paths]` overrides in `muzaiten.conf`). `--ordinary`
+refuses to run when isolated or per-directory CLI/environment overrides diverge
+from the ordinary installation.
 
 Preview is strictly read-only. When `--prior-generation` is omitted, it reads
 `data/generations/selected.cbor`. The JSON output reports the current local
@@ -785,13 +795,15 @@ an explicit clear. `replace_prior` means this set differs from the existing
 library’s set. A checkpoint that omitted the setting preserves the existing
 set (`keep_prior`), or reports `uncaptured` if neither library has one.
 
-To activate a verified checkpoint into an existing isolated profile as a fresh
-generation while preserving the prior generation untouched:
+To activate a verified checkpoint into an existing isolated profile or the
+ordinary XDG installation as a fresh generation while preserving the prior
+generation untouched:
 
 ```sh
 muzaitenctl checkpoint activate /private/recovery INSTALLATION CORE_ORIGIN HISTORY_ORIGIN \
-  GENERATION SHA256 /private/rehearsal/profile PRIOR_GENERATION OPERATION_ID --own-library \
-  [--link-listeners | --keep-separate] [--accept-prefix] [--listener LISTENER_ID]
+  GENERATION SHA256 </private/rehearsal/profile | --ordinary> PRIOR_GENERATION OPERATION_ID --own-library \
+  [--link-listeners | --keep-separate] [--accept-prefix] [--listener LISTENER_ID] \
+  [--bridge-successor ADOPTION_GENERATION]
 ```
 
 Activation pins the exact source digest, prior generation and operation ID.
@@ -800,9 +812,10 @@ the caller must explicitly confirm `--link-listeners` (adding `--listener ID`
 when the source header omits its local listener) or `--keep-separate`. Only an
 explicit `--link-listeners` confirmation mints an accepted `same-listener`
 link, and foreign listeners remain strictly separate. Activation refuses with
-exit status 4 while a running `muzaiten` instance holds `state/muzaiten.lock`
-or a coordinator holds the prior generation lease, and refuses stale
-confirmations whose `PRIOR_GENERATION` no longer matches `selected.cbor`.
+exit status 4 while a running `muzaiten` instance holds `state/muzaiten.lock`,
+a process holds the state directory lease or a coordinator holds the prior
+generation lease, and refuses stale confirmations whose `PRIOR_GENERATION` no
+longer matches `selected.cbor`.
 For a legacy adoption, add `--bridge-successor` with the `legacy_adoption`
 generation returned by the used-installation preview. The new generation
 keeps the local delivery ledger and the prior generation keeps its edits.
@@ -812,6 +825,11 @@ An exact retry with the same pinned arguments and `OPERATION_ID` replays the
 published activation receipt. Open the activated generation in an isolated
 process by setting `MUZAITEN_STATE_ROOT` to the profile and
 `MUZAITEN_STORE_GENERATION=selected` (or the returned `installed.installation`).
+An ordinary split-XDG installation opens its selected generation automatically
+on launch without setting `MUZAITEN_STATE_ROOT` or `MUZAITEN_STORE_GENERATION`.
+To preview and activate a closed ordinary or isolated installation from the
+desktop dialog without starting the player, run `muzaiten --checkpoint-restore`
+(optionally with `--recovery-folder /path/to/recovery`).
 
 To inspect a single surviving `core.sqlite` or `history.sqlite` file against a
 verified checkpoint cut without activating a profile or modifying the surviving

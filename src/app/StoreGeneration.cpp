@@ -468,7 +468,9 @@ StoreGeneration StoreGeneration::select(const QStringList &explicitStorePaths, D
         }
     }
     if (!request.isEmpty() && request != QLatin1String("legacy")) {
-        if (ordinary && entryPresent(child(parent, legacyAdoptionName))) {
+        const bool hasAdoption = entryPresent(child(parent, legacyAdoptionName));
+        const bool hasSelected = entryPresent(child(parent, selectedGenerationName));
+        if (ordinary && (hasAdoption || hasSelected)) {
             StorePaths::ordinaryDataRoot(profile);
         } else {
             validateDarkProfile(profile, explicitStorePaths);
@@ -483,19 +485,37 @@ StoreGeneration StoreGeneration::select(const QStringList &explicitStorePaths, D
             if (!selectorLease) selectorLease = std::make_shared<LegacySource::ProfileLease>(StoreGeneration(profile), false);
             if (pointer) {
                 auto selected = HistoryPath::readSelectedGeneration(profile);
-                if (!selected) throw Refusal(profile.root, QString::fromStdString(selected.error().detail));
-                if (!entryPresent(child(parent, legacyAdoptionName))) {
+                if (!selected) throw Refusal(profile.installationPath(), QString::fromStdString(selected.error().detail));
+                if (!hasAdoption) {
                     if (const auto valid = HistoryPath::validateNonLegacySelection(profile, *selected); !valid)
                         throw Refusal(child(parent, selectedGenerationName),
                             QString::fromStdString(valid.error().detail));
                 }
                 id = std::move(selected->generation);
             } else if (auto parsed = GenerationId::parse(request.toStdString())) {
+                if (ordinary && !hasAdoption) {
+                    auto selected = HistoryPath::readSelectedGeneration(profile);
+                    if (!selected) throw Refusal(profile.installationPath(), QString::fromStdString(selected.error().detail));
+                    if (const auto valid = HistoryPath::validateNonLegacySelection(profile, *selected); !valid)
+                        throw Refusal(child(parent, selectedGenerationName),
+                            QString::fromStdString(valid.error().detail));
+                    bool inLineage = parsed->text() == selected->generation.text();
+                    GenerationId cursor = selected->generation;
+                    for (int hop = 0; !inLineage && hop <= kMaxActivationLineageDepth; ++hop) {
+                        const auto activation = HistoryPath::readActivationSelectionReceipt(profile, cursor);
+                        if (!activation) break;
+                        cursor = activation->priorGeneration;
+                        if (parsed->text() == cursor.text()) inLineage = true;
+                    }
+                    if (!inLineage)
+                        throw Refusal(profile.installationPath(),
+                            QStringLiteral("Store generation '%1' is not in the selected lineage").arg(request));
+                }
                 id = std::move(*parsed);
             }
             if (id) {
                 auto path = HistoryPath::checked(profile, *id);
-                if (!path) throw Refusal(profile.root, QString::fromStdString(path.error().detail));
+                if (!path) throw Refusal(profile.installationPath(), QString::fromStdString(path.error().detail));
                 if (const auto stageCheck = HistoryPath::checkNotUnpublishedRestoreStage(profile, *id); !stageCheck)
                     throw Refusal(child(parent, ".muzaiten-restore.owner"),
                         QString::fromStdString(stageCheck.error().detail));
@@ -505,14 +525,15 @@ StoreGeneration StoreGeneration::select(const QStringList &explicitStorePaths, D
                                           ordinary ? StorePaths::resolvedPath(profile.cache) : StorePaths::isolatedRoot(profile));
                     StoreGeneration selection(std::move(profile));
                     const auto anchor = legacyAdoptionAnchor(selection.m_profile, genName);
-                    if (ordinary && anchor.isEmpty()) throw Refusal(selection.m_profile.data, QStringLiteral("Missing installation adoption receipt"));
                     if (!anchor.isEmpty()) selection.m_bridgeRuntime = bridgeProfile(selection.m_profile, anchor);
                     if (ordinary) {
                         for (const auto &file : explicitStorePaths) {
                             if (file.isEmpty()) continue;
                             if (file != selection.features(false) && file != selection.library(false).path() &&
                                 file != selection.settings(false).path())
-                                throw Refusal(file, QStringLiteral("Explicit database path differs from the adopted installation"));
+                                throw Refusal(file, anchor.isEmpty()
+                                    ? QStringLiteral("Explicit database path differs from the selected installation")
+                                    : QStringLiteral("Explicit database path differs from the adopted installation"));
                             StorePaths::checkDatabase(file, StorePaths::absolute(QFileInfo(file).absolutePath()), true);
                         }
                     }
@@ -521,11 +542,11 @@ StoreGeneration StoreGeneration::select(const QStringList &explicitStorePaths, D
                     return selection;
                 }
                 if (pointer)
-                    throw Refusal(profile.root, QStringLiteral("Selected store generation '%1' does not exist")
+                    throw Refusal(profile.installationPath(), QStringLiteral("Selected store generation '%1' does not exist")
                                                     .arg(QString::fromStdString(id->text())));
             }
         }
-        throw Refusal(profile.root, QStringLiteral("Store generation '%1' is unavailable in this build").arg(request));
+        throw Refusal(profile.installationPath(), QStringLiteral("Store generation '%1' is unavailable in this build").arg(request));
     }
     StoreGeneration legacy(std::move(profile));
     legacy.m_selectorLease = std::move(selectorLease);
@@ -603,8 +624,19 @@ StoreFile StoreGeneration::settings(bool create) const
 
 StoreFile StoreGeneration::scrobbleDelivery() const
 {
-    const auto root = m_bridgeRuntime ? StorePaths::absolute(m_bridgeRuntime->root) : StorePaths::isolatedRoot(runtimeProfile());
-    const auto state = AppPaths::stateDir(runtimeProfile(), false);
+    const auto &active = runtimeProfile();
+    const auto state = AppPaths::stateDir(active, false);
+    std::filesystem::path root;
+    if (m_bridgeRuntime) {
+        root = StorePaths::absolute(m_bridgeRuntime->root);
+    } else if (active.root.isEmpty()) {
+        (void)StorePaths::ordinaryDataRoot(active);
+        root = StorePaths::resolvedPath(state);
+        if (StorePaths::absolute(state) != root)
+            throw Refusal(state, QStringLiteral("Store path uses an alias"));
+    } else {
+        root = StorePaths::isolatedRoot(active);
+    }
     StorePaths::contained(state, root);
     const auto path = child(state, "scrobble-delivery.sqlite");
     StorePaths::checkDatabase(path, root, true);

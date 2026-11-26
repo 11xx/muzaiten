@@ -6,6 +6,7 @@
 #include "musicdata/CodecError.h"
 #include "musicdata/TypeId.h"
 
+#include <QCryptographicHash>
 #include <QFile>
 #include <QUrl>
 #include <QtGlobal>
@@ -1356,21 +1357,32 @@ bool validFreshOwnerLeaf(std::string_view name)
     return !name.empty() && name != "." && name != ".." && !name.contains('/');
 }
 
-CoreResult<void> checkDirectoryNotUnpublishedFreshStage(const fs::path &root)
+constexpr std::string_view kFreshOwnerBase = ".muzaiten-restore.owner";
+constexpr std::string_view kFreshOwnerScopedPrefix = ".muzaiten-restore.owner.";
+constexpr std::size_t kFreshOwnerHashHexLength = 32;
+
+bool isScopedFreshOwnerName(std::string_view name)
 {
-    const auto parent = root.parent_path();
-    const auto leaf = root.filename().string();
-    if (parent.empty() || parent == root || leaf.empty())
-        return {};
-    const bool stageNamed = leaf.starts_with(".muzaiten-restore-");
+    if (!name.starts_with(kFreshOwnerScopedPrefix)) return false;
+    const auto suffix = name.substr(kFreshOwnerScopedPrefix.size());
+    if (suffix.size() != kFreshOwnerHashHexLength) return false;
+    return std::ranges::all_of(suffix, [](char ch) {
+        return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+    });
+}
 
-    struct stat rootInfo{};
-    const bool rootExists = ::lstat(root.c_str(), &rootInfo) == 0;
-    if (!rootExists && errno != ENOENT)
-        return std::unexpected(CoreError{CoreErrorCode::UnsafePath, "Cannot inspect profile root directory"});
+std::string freshOwnerTargetHash(std::string_view target)
+{
+    return QCryptographicHash::hash(
+        QByteArrayView(target.data(), static_cast<qsizetype>(target.size())),
+        QCryptographicHash::Sha256).toHex().left(static_cast<qsizetype>(kFreshOwnerHashHexLength)).toStdString();
+}
 
-    const auto ownerPath = parent / ".muzaiten-restore.owner";
-    const int fd = ::open(ownerPath.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+CoreResult<void> checkFreshOwnerFile(int parentFd, const std::string &ownerName,
+    const std::string &leaf, bool stageNamed, bool rootExists, const struct stat &rootInfo)
+{
+    const bool scoped = isScopedFreshOwnerName(ownerName);
+    const int fd = ::openat(parentFd, ownerName.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) {
         if (errno == ENOENT) return {};
         if (stageNamed) {
@@ -1448,7 +1460,8 @@ CoreResult<void> checkDirectoryNotUnpublishedFreshStage(const fs::path &root)
             || !validFreshOwnerLeaf(*target) || !GenerationId::parse(*generation)
             || operation->empty() || operation->size() > 128
             || operation->find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_") != std::string::npos
-            || (*dev == 0) != (*ino == 0)) {
+            || (*dev == 0) != (*ino == 0)
+            || (scoped && std::string_view(ownerName).substr(kFreshOwnerScopedPrefix.size()) != freshOwnerTargetHash(*target))) {
             if (stageNamed)
                 return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired, "Invalid fresh restore staging ownership file"});
             return {};
@@ -1541,6 +1554,72 @@ CoreResult<void> checkDirectoryNotUnpublishedFreshStage(const fs::path &root)
             return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired, "Invalid fresh restore staging ownership file"});
         return {};
     }
+}
+
+CoreResult<void> checkDirectoryNotUnpublishedFreshStage(const fs::path &root)
+{
+    const auto parent = root.parent_path();
+    const auto leaf = root.filename().string();
+    if (parent.empty() || parent == root || leaf.empty())
+        return {};
+    const bool stageNamed = leaf.starts_with(".muzaiten-restore-");
+
+    struct stat rootInfo{};
+    const bool rootExists = ::lstat(root.c_str(), &rootInfo) == 0;
+    if (!rootExists && errno != ENOENT)
+        return std::unexpected(CoreError{CoreErrorCode::UnsafePath, "Cannot inspect profile root directory"});
+
+    const int parentFd = ::open(parent.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+    if (parentFd < 0) {
+        if (errno == ENOENT || errno == ENOTDIR || errno == EACCES) {
+            if (stageNamed && errno != ENOENT)
+                return std::unexpected(CoreError{CoreErrorCode::Storage, "Cannot inspect fresh restore staging parent directory"});
+            return {};
+        }
+        if (stageNamed)
+            return std::unexpected(CoreError{CoreErrorCode::Storage, "Cannot inspect fresh restore staging parent directory"});
+        return {};
+    }
+    struct FdGuard {
+        int descriptor;
+        ~FdGuard() { if (descriptor >= 0) ::close(descriptor); }
+    } parentGuard{parentFd};
+
+    const int scanFd = ::openat(parentFd, ".", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+    if (scanFd < 0) {
+        if (stageNamed)
+            return std::unexpected(CoreError{CoreErrorCode::Storage, "Cannot scan fresh restore staging parent directory"});
+        return {};
+    }
+    DIR *stream = ::fdopendir(scanFd);
+    if (!stream) {
+        ::close(scanFd);
+        if (stageNamed)
+            return std::unexpected(CoreError{CoreErrorCode::Storage, "Cannot scan fresh restore staging parent directory"});
+        return {};
+    }
+    struct DirGuard {
+        DIR *dir;
+        ~DirGuard() { ::closedir(dir); }
+    } dirGuard{stream};
+
+    std::vector<std::string> ownerFiles;
+    errno = 0;
+    while (const auto *entry = ::readdir(stream)) {
+        const std::string_view name(entry->d_name);
+        if (name == kFreshOwnerBase || isScopedFreshOwnerName(name))
+            ownerFiles.emplace_back(name);
+        errno = 0;
+    }
+    if (errno != 0 && stageNamed)
+        return std::unexpected(CoreError{CoreErrorCode::Storage, "Cannot scan fresh restore staging parent directory"});
+
+    std::ranges::sort(ownerFiles);
+    for (const auto &ownerName : ownerFiles) {
+        if (const auto ok = checkFreshOwnerFile(parentFd, ownerName, leaf, stageNamed, rootExists, rootInfo); !ok)
+            return ok;
+    }
+    return {};
 }
 }
 

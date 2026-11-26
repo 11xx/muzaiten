@@ -11,6 +11,7 @@
 #include "core/Track.h"
 #include "ipc/IpcSocket.h"
 #include "scanner/TagReader.h"
+#include "ui/CheckpointRestoreDialog.h"
 #include "ui/MenuHighlightStyle.h"
 #include "ui/LegacyAdoptionDialog.h"
 
@@ -148,6 +149,15 @@ int MuzaitenApplication::run() try
         const auto profile = StoreGeneration::process({}, StoreGeneration::DomainSelection::LegacyBridge);
         profile.checkAdoptionProfile();
         return LegacyAdoptionDialog::run(profile.profile());
+    }
+    if (property("muzaiten.checkpointRestore").toBool()) {
+        const auto profile = AppPaths::resolveProfile();
+        if (profile.root.isEmpty()) {
+            (void)StorePaths::ordinaryDataRoot(profile);
+        } else {
+            (void)StorePaths::isolatedRoot(profile);
+        }
+        return CheckpointRestoreDialog::run(profile, property("muzaiten.recoveryFolder").toString());
     }
     const auto generation = StoreGeneration::process();
     const auto core = generation.selectedCore();
@@ -287,8 +297,14 @@ void MuzaitenApplication::configureCommandLine()
     QCommandLineOption checkStorage(QStringLiteral("check-storage"), QStringLiteral("Inspect storage paths and formats as JSON, without starting services."));
     parser.addOption(checkStorage);
     const QCommandLineOption legacyAdoption(QStringLiteral("legacy-adoption"),
-        QStringLiteral("Open legacy adoption for an explicitly isolated profile without starting the player."));
+        QStringLiteral("Open legacy adoption for the resolved installation without starting the player."));
     parser.addOption(legacyAdoption);
+    const QCommandLineOption checkpointRestore(QStringLiteral("checkpoint-restore"),
+        QStringLiteral("Open offline checkpoint restore for the resolved installation without starting the player."));
+    parser.addOption(checkpointRestore);
+    const QCommandLineOption recoveryFolderOption(QStringLiteral("recovery-folder"),
+        QStringLiteral("Initial recovery directory for --checkpoint-restore."), QStringLiteral("path"));
+    parser.addOption(recoveryFolderOption);
     parser.addVersionOption();
 
     QStringList verboseNames;
@@ -390,6 +406,11 @@ void MuzaitenApplication::configureCommandLine()
 
     setProperty("muzaiten.checkStorage", parser.isSet(checkStorage));
     setProperty("muzaiten.legacyAdoption", parser.isSet(legacyAdoption));
+    setProperty("muzaiten.checkpointRestore", parser.isSet(checkpointRestore));
+    const QString recoveryFolder = parser.value(recoveryFolderOption).trimmed();
+    if (!recoveryFolder.isEmpty()) {
+        setProperty("muzaiten.recoveryFolder", QDir(recoveryFolder).absolutePath());
+    }
     const QString demoScreensDir = parser.value(demoScreensOption).trimmed();
     if (!demoScreensDir.isEmpty()) {
         setProperty("muzaiten.demoScreensDir", QDir(demoScreensDir).absolutePath());

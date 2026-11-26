@@ -130,9 +130,9 @@ void printUsage()
         "      <survivor-db-file> [--expect core|history] [--accept-prefix] [--max-changes N] [--max-pending N]\n"
         "      [--scratch <private-dir>] [--lease <lock-file>]\n"
         "  checkpoint preview <private-directory> <installation> <core-origin> <history-origin> <generation> <sha256>\n"
-        "      <existing-private-root> [--prior-generation <localgen>] [--accept-prefix] [--listener <id>]\n"
+        "      <existing-private-root | --ordinary> [--prior-generation <localgen>] [--accept-prefix] [--listener <id>]\n"
         "  checkpoint activate <private-directory> <installation> <core-origin> <history-origin> <generation> <sha256>\n"
-        "      <existing-private-root> <prior-generation> <operation-id> --own-library\n"
+        "      <existing-private-root | --ordinary> <prior-generation> <operation-id> --own-library\n"
         "      [--link-listeners | --keep-separate] [--accept-prefix] [--listener <id>]\n"
         "      [--bridge-successor <adoption-generation>]\n"
         "  radio-genre ignore <genre> | unignore <genre> | list\n"
@@ -2364,12 +2364,38 @@ QJsonArray restoreListenersJson(const std::vector<RestoreListenerSummary> &items
     return out;
 }
 
+bool parseUsedCheckpointDestination(const QString &argument, std::filesystem::path &destination,
+    std::optional<AppPaths::Profile> &targetProfile, QString &error)
+{
+    if (argument != QLatin1String("--ordinary")) {
+        destination = QFile::encodeName(argument).toStdString();
+        targetProfile.reset();
+        return true;
+    }
+    const auto resolved = AppPaths::resolveProfile();
+    const auto ordinary = AppPaths::ordinaryProfile();
+    if (!resolved.root.isEmpty() || resolved.data != ordinary.data || resolved.state != ordinary.state
+        || resolved.cache != ordinary.cache || resolved.config != ordinary.config) {
+        error = QStringLiteral("Cannot use --ordinary with isolated or overridden storage paths");
+        return false;
+    }
+    destination.clear();
+    targetProfile = resolved;
+    return true;
+}
+
 int runCheckpointPreview(const QStringList &args, const std::filesystem::path &source)
 {
     if (args.size() < 8)
-        return fail(QStringLiteral("Use checkpoint preview with an exact choice and existing private root"));
+        return fail(QStringLiteral("Use checkpoint preview with an exact choice and existing private root or --ordinary"));
     const auto point = checkpointChoice(args);
     if (!point) return fail(QStringLiteral("Checkpoint SHA-256 must be 64 lowercase hexadecimal digits"));
+
+    std::filesystem::path destination;
+    std::optional<AppPaths::Profile> targetProfile;
+    QString destinationError;
+    if (!parseUsedCheckpointDestination(args[7], destination, targetProfile, destinationError))
+        return fail(destinationError);
 
     QStringList options = args.mid(8);
     bool acceptPrefix = false;
@@ -2394,9 +2420,9 @@ int runCheckpointPreview(const QStringList &args, const std::filesystem::path &s
     }
 
     if (!installRecoveryCancellation()) return fail(QStringLiteral("Cannot install checkpoint cancellation handler"));
-    const PreviewCheckpointRestore command{source, QFile::encodeName(args[7]).toStdString(),
+    const PreviewCheckpointRestore command{source, std::move(destination),
         {args[2].toStdString(), args[3].toStdString(), args[4].toStdString()}, *point,
-        std::move(priorGeneration), std::move(listener), acceptPrefix};
+        std::move(priorGeneration), std::move(listener), acceptPrefix, std::move(targetProfile)};
     const auto result = previewCheckpointRestore(command, {}, [] { return recoveryInterrupted != 0; });
     if (!result) return recoveryInspectionError(result.error());
 
@@ -2528,9 +2554,15 @@ int runCheckpointActivate(const QStringList &args, const std::filesystem::path &
     const auto reconciliation = sawLink ? ListenerReconciliation::Link
         : sawKeepSeparate ? ListenerReconciliation::KeepSeparate : ListenerReconciliation::None;
     if (!installRecoveryCancellation()) return fail(QStringLiteral("Cannot install checkpoint cancellation handler"));
-    const ActivateCheckpointRestore command{source, QFile::encodeName(args[7]).toStdString(),
+    std::filesystem::path destination;
+    std::optional<AppPaths::Profile> targetProfile;
+    QString destinationError;
+    if (!parseUsedCheckpointDestination(args[7], destination, targetProfile, destinationError))
+        return fail(destinationError);
+    const ActivateCheckpointRestore command{source, std::move(destination),
         {args[2].toStdString(), args[3].toStdString(), args[4].toStdString()}, *point,
-        args[8].toStdString(), args[9].toStdString(), std::move(listener), reconciliation, acceptPrefix, std::move(legacyAdoption)};
+        args[8].toStdString(), args[9].toStdString(), std::move(listener), reconciliation, acceptPrefix,
+        std::move(legacyAdoption), std::move(targetProfile)};
     const auto result = activateCheckpointRestore(command, {}, [] { return recoveryInterrupted != 0; });
     if (!result) return recoveryInspectionError(result.error());
 

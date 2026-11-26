@@ -919,6 +919,20 @@ target_compile_features(test_legacy_adoption_dialog PRIVATE cxx_std_26)
 add_test(NAME test_legacy_adoption_dialog COMMAND test_legacy_adoption_dialog)
 set_tests_properties(test_legacy_adoption_dialog PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
+add_executable(test_checkpoint_restore_dialog test_checkpoint_restore_dialog.cpp)
+target_include_directories(test_checkpoint_restore_dialog PRIVATE ../src domain)
+target_link_libraries(test_checkpoint_restore_dialog PRIVATE muzaiten_ui_app muzaiten_domain muzaiten_runtime Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Test)
+target_compile_features(test_checkpoint_restore_dialog PRIVATE cxx_std_26)
+add_test(NAME test_checkpoint_restore_dialog COMMAND test_checkpoint_restore_dialog)
+set_tests_properties(test_checkpoint_restore_dialog PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 60)
+
+add_test(NAME test_ordinary_checkpoint_successor
+    COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/test_ordinary_checkpoint_successor.py"
+        "$<TARGET_FILE:muzaitenctl>" "$<TARGET_FILE:muzaiten>" "${MUZAITEN_MUSICDATA_CONTRACT}"
+        "$<TARGET_FILE:test_domain_checkpoint_caller>")
+set_tests_properties(test_ordinary_checkpoint_successor PROPERTIES TIMEOUT 120 LABELS publication
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QPA_PLATFORMTHEME=")
+
 add_executable(test_shared_output_routing
     test_shared_output_routing.cpp
     PrivateAudioGraph.h

@@ -597,6 +597,7 @@ int freshRestorePhase(int argc, char **argv)
     const std::string_view phaseName(argv[3]);
     FreshRestorePhase targetPhase{};
     if (phaseName == "before-publish") targetPhase = FreshRestorePhase::BeforePublish;
+    else if (phaseName == "after-publish-before-owner-clear") targetPhase = FreshRestorePhase::AfterPublishBeforeOwnerClear;
     else if (phaseName == "after-reclaim-quarantine") targetPhase = FreshRestorePhase::AfterReclaimQuarantine;
     else if (phaseName == "after-reclaim-owner-marked") targetPhase = FreshRestorePhase::AfterReclaimOwnerMarked;
     else if (phaseName == "after-reclaim-first-unlink") targetPhase = FreshRestorePhase::AfterReclaimFirstUnlink;

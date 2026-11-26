@@ -1,5 +1,6 @@
 #pragma once
 
+#include "app/AppPaths.h"
 #include "domain/Checkpoint.h"
 #include "domain/CoreViews.h"
 
@@ -33,6 +34,7 @@ struct PreviewCheckpointRestore {
     std::string priorGeneration;
     std::string listener;
     bool acceptPrefix = false;
+    std::optional<AppPaths::Profile> targetProfile = std::nullopt;
 };
 
 struct RestoreListenerSummary {
@@ -116,6 +118,7 @@ struct ActivateCheckpointRestore {
     ListenerReconciliation reconciliation = ListenerReconciliation::None;
     bool acceptPrefix = false;
     std::string legacyAdoption = {};
+    std::optional<AppPaths::Profile> targetProfile = std::nullopt;
 };
 
 struct CheckpointActivationOutcome {
@@ -144,6 +147,7 @@ using ActivationProgress = std::function<void(ActivationPhase)>;
 
 enum class FreshRestorePhase {
     BeforePublish,
+    AfterPublishBeforeOwnerClear,
     AfterReclaimQuarantine,
     AfterReclaimOwnerMarked,
     AfterReclaimFirstUnlink,
