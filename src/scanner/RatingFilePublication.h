@@ -33,7 +33,7 @@ public:
     using SyncFn = int (*)(int fd);
     State settle(std::optional<ScanReadWitness> *published = nullptr,
         bool *untouched = nullptr, std::string *preservedOriginal = nullptr,
-        SyncFn syncDir = nullptr) const;
+        SyncFn syncDir = nullptr, std::string *deferReason = nullptr) const;
     bool cleanup(State state) const;
     bool retireOriginal() const;
 

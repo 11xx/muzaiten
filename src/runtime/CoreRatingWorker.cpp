@@ -101,7 +101,8 @@ Settled verifyFile(const CorePath &corePath, std::int64_t intent, const RatingFi
     std::optional<ScanReadWitness> verified;
     bool untouched = false;
     std::string preservedOriginal;
-    const auto state = publication.settle(&verified, &untouched, &preservedOriginal);
+    std::string deferReason;
+    const auto state = publication.settle(&verified, &untouched, &preservedOriginal, nullptr, &deferReason);
     if (state != RatingFilePublication::State::Published) {
         if (state == RatingFilePublication::State::Conflict && !allowOfflineRoot) {
             if (!rootReachable())
@@ -113,7 +114,7 @@ Settled verifyFile(const CorePath &corePath, std::int64_t intent, const RatingFi
             }
             return {state, untouched, std::move(preservedOriginal), {}, false, {}, *postConflict};
         }
-        return {state, untouched, std::move(preservedOriginal), {}, false};
+        return {state, untouched, std::move(preservedOriginal), {}, false, std::move(deferReason)};
     }
     Track track;
     MetadataBlob::FullMetadata metadata;

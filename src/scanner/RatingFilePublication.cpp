@@ -356,11 +356,16 @@ State RatingFilePublication::publish() const
 }
 
 State RatingFilePublication::settle(std::optional<ScanReadWitness> *published,
-    bool *untouched, std::string *preservedOriginal, SyncFn syncDir) const
+    bool *untouched, std::string *preservedOriginal, SyncFn syncDir, std::string *deferReason) const
 {
     const auto sync = syncDir ? syncDir : &syncDescriptor;
     if (untouched) *untouched = false;
     if (preservedOriginal) preservedOriginal->clear();
+    if (deferReason) deferReason->clear();
+    const auto syncFailure = [&] {
+        if (deferReason) *deferReason = "Could not sync rating directory; deferring rating settlement";
+        return State::Retry;
+    };
     if (sideName.empty()) {
         if (untouched) *untouched = true;
         return verifyAnchoredWitness(before) ? State::Matching : State::Conflict;
@@ -376,7 +381,7 @@ State RatingFilePublication::settle(std::optional<ScanReadWitness> *published,
     if (absent(side, "original")) {
         if (named(target.parent, name) == before) {
             if (sync(side) != 0 || sync(target.parent) != 0)
-                return State::Retry;
+                return syncFailure();
             if (untouched) *untouched = stagedOutput;
             return State::Unchanged;
         }
@@ -384,7 +389,7 @@ State RatingFilePublication::settle(std::optional<ScanReadWitness> *published,
             const auto current = visible.witness();
             if (verified(visible, before, beforeHash, attributes) && named(target.parent, name) == current) {
                 if (sync(side) != 0 || sync(target.parent) != 0)
-                    return State::Retry;
+                    return syncFailure();
                 if (untouched) *untouched = true;
                 return State::Unchanged;
             }
@@ -398,7 +403,7 @@ State RatingFilePublication::settle(std::optional<ScanReadWitness> *published,
         const auto after = visible.witness();
         if (verified(visible, output, outputHash, attributes) && named(target.parent, name) == after) {
             if (sync(side) != 0 || sync(target.parent) != 0)
-                return State::Retry;
+                return syncFailure();
             if (published) *published = after;
             return State::Published;
         }
@@ -406,7 +411,7 @@ State RatingFilePublication::settle(std::optional<ScanReadWitness> *published,
     if (stagedOutput && absent(target.parent, name) && target.anchored(parentDevice, parentInode)
         && transfer(side, "original", target.parent, name)) {
         if (sync(side) != 0 || sync(target.parent) != 0)
-            return State::Retry;
+            return syncFailure();
         if (untouched) *untouched = true;
         return expectedOriginal ? State::Unchanged : State::Conflict;
     }

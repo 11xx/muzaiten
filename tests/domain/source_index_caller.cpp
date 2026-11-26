@@ -2367,9 +2367,11 @@ void qualifyPublicationRecoveryAndRollback(const QDir &scratch)
             std::optional<ScanReadWitness> published;
             bool untouched = false;
             std::string preserved;
-            require(item.publication.settle(&published, &untouched, &preserved, failSync) == PubState::Retry
-                && !published && !untouched && preserved.empty(),
-                "Exact untouched layout misclassified fsync failure instead of Retry");
+            std::string deferReason;
+            require(item.publication.settle(&published, &untouched, &preserved, failSync, &deferReason) == PubState::Retry
+                && !published && !untouched && preserved.empty()
+                && deferReason == "Could not sync rating directory; deferring rating settlement",
+                "Exact untouched layout misclassified fsync failure or omitted durability defer reason");
             require(!item.publication.cleanup(PubState::Retry),
                 "Cleanup must refuse to delete staging for Retry");
 
@@ -2380,6 +2382,9 @@ void qualifyPublicationRecoveryAndRollback(const QDir &scratch)
                 ScanRuntime runtime(profile, generation);
                 runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
                 waitRatingIdle(runtime);
+                require(runtime.notices.contains(u"Could not sync rating directory; deferring rating settlement"_s)
+                    && !runtime.notices.contains(u"Rating scan root is currently unavailable"_s),
+                    "Directory fsync failure reported unavailable scan root instead of durability error");
                 runtime.stop();
                 clearFsyncFault();
                 require(intentRow(intentId) == std::pair{State::Pending, std::optional<int>{0}}

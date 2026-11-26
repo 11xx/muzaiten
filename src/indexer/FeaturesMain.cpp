@@ -3077,17 +3077,19 @@ qint64 resolveByteOption(const std::optional<qint64> &flag, const StoreFile &sta
     return parseByteSize(readStateSetting(statePath, key)).value_or(fallback);
 }
 
-void checkpointFeaturesWal(QSqlDatabase &database)
+void checkpointFeaturesWal(QSqlDatabase &database, bool nonBlocking = false)
 {
-    QSqlQuery checkpoint(database);
-    if (checkpoint.exec(QStringLiteral("PRAGMA wal_checkpoint(TRUNCATE)")) && checkpoint.next()) {
-        if (checkpoint.value(0).toInt() == 0) return;
+    if (!nonBlocking) {
+        QSqlQuery checkpoint(database);
+        if (checkpoint.exec(QStringLiteral("PRAGMA wal_checkpoint(TRUNCATE)")) && checkpoint.next()) {
+            if (checkpoint.value(0).toInt() == 0) return;
+        }
     }
     QSqlQuery fallback(database);
     (void)fallback.exec(QStringLiteral("PRAGMA wal_checkpoint(PASSIVE)"));
 }
 
-void checkpointFeaturesWalFile(const QString &featuresPath)
+void checkpointFeaturesWalFile(const QString &featuresPath, bool nonBlocking = false)
 {
     const QFileInfo info(featuresPath);
     if (!info.exists() || !info.isFile()) return;
@@ -3098,8 +3100,10 @@ void checkpointFeaturesWalFile(const QString &featuresPath)
     QSqlDatabase &database = connection.database();
     database.setDatabaseName(QUrl::fromLocalFile(canonicalPath).toString(QUrl::FullyEncoded)
                              + QStringLiteral("?mode=rw"));
-    database.setConnectOptions(QStringLiteral("QSQLITE_OPEN_URI;QSQLITE_BUSY_TIMEOUT=5000"));
-    if (database.open()) checkpointFeaturesWal(database);
+    database.setConnectOptions(nonBlocking
+        ? QStringLiteral("QSQLITE_OPEN_URI;QSQLITE_BUSY_TIMEOUT=0")
+        : QStringLiteral("QSQLITE_OPEN_URI;QSQLITE_BUSY_TIMEOUT=5000"));
+    if (database.open()) checkpointFeaturesWal(database, nonBlocking);
 }
 
 QJsonObject runNativeRefresh(const RefreshOptions &options)
@@ -3161,7 +3165,7 @@ QJsonObject runNativeRefresh(const RefreshOptions &options)
                                              effective.jobs,
                                              &fill);
         payload.insert(QStringLiteral("decode_budget"), decodeBudgetJson(limits, {}, 0, &fill));
-        checkpointFeaturesWal(database);
+        checkpointFeaturesWal(database, fill.canceled || stopRequested());
         return payload;
     }
 
@@ -3204,7 +3208,7 @@ QJsonObject runNativeRefresh(const RefreshOptions &options)
                      effective.jobs,
                      fillPtr);
         payload.insert(QStringLiteral("decode_budget"), decodeBudgetJson(limits, {}, 0, fillPtr));
-        checkpointFeaturesWal(database);
+        checkpointFeaturesWal(database, fill.canceled || stopRequested());
         return payload;
     }
 
@@ -3323,7 +3327,7 @@ QJsonObject runNativeRefresh(const RefreshOptions &options)
         payload.insert(QStringLiteral("staging"), stagingJson());
         payload.insert(QStringLiteral("decode_budget"),
                        decodeBudgetJson(limits, gate.admissionStats(), oversized, nullptr));
-        checkpointFeaturesWal(database);
+        checkpointFeaturesWal(database, /*nonBlocking=*/true);
         return payload;
     }
 
@@ -3361,7 +3365,7 @@ QJsonObject runNativeRefresh(const RefreshOptions &options)
     payload.insert(QStringLiteral("staging"), stagingJson());
     payload.insert(QStringLiteral("decode_budget"),
                    decodeBudgetJson(limits, gate.admissionStats(), oversized, fillPtr));
-    checkpointFeaturesWal(database);
+    checkpointFeaturesWal(database, fill.canceled || stopRequested());
     return payload;
 }
 
@@ -3467,7 +3471,7 @@ int runRefresh(const RefreshOptions &options)
             semantic.insert(QStringLiteral("scan"), scan.result);
         }
         result.insert(QStringLiteral("semantic"), semantic);
-        checkpointFeaturesWalFile(options.featuresPath);
+        checkpointFeaturesWalFile(options.featuresPath, /*nonBlocking=*/true);
         emitTerminalResult(result, options.json, options.progress);
         return 130;
     }
@@ -3499,7 +3503,7 @@ int runRefresh(const RefreshOptions &options)
                 semantic.insert(QStringLiteral("neighbors"), neighbor.result);
             }
             result.insert(QStringLiteral("semantic"), semantic);
-            checkpointFeaturesWalFile(options.featuresPath);
+            checkpointFeaturesWalFile(options.featuresPath, /*nonBlocking=*/true);
             emitTerminalResult(result, options.json, options.progress);
             return 130;
         }

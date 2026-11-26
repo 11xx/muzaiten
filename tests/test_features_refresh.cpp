@@ -60,6 +60,7 @@ private slots:
     void replacingAnalyzedFileWithOversizedClearsFileFeatures();
     void semanticProviderCancelEmitsTerminalResult_data();
     void semanticProviderCancelEmitsTerminalResult();
+    void semanticProviderCancelWithPinnedWalReaderFinishesUnderDeadline();
     void decodeBudgetBoundsReservationsWithoutChangingResults();
     void refreshCheckpointsWalToZero();
 };
@@ -2502,6 +2503,139 @@ sys.exit(2)
     if (stage == QLatin1String("neighbors")) {
         QCOMPARE(semantic.value(QStringLiteral("scan")).toObject().value(QStringLiteral("embedded")).toInt(), 1);
     }
+}
+
+void IndexerScanTest::semanticProviderCancelWithPinnedWalReaderFinishesUnderDeadline()
+{
+    QVERIFY(QFileInfo::exists(muzaitenIndexPath()));
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString library = dir.filePath(QStringLiteral("library.sqlite"));
+    const QString features = dir.filePath(QStringLiteral("features.sqlite"));
+    const QString state = dir.filePath(QStringLiteral("state.sqlite"));
+    const QString pinnedMarker = dir.filePath(QStringLiteral("reader-pinned"));
+    const QString committedMarker = dir.filePath(QStringLiteral("provider-committed"));
+    createLibrary(library, {});
+
+    // Seed the features DB once so a reader can open a WAL snapshot before the
+    // semantic provider writes to it.
+    runIndexer({
+        QStringLiteral("refresh"), QStringLiteral("--library"), library,
+        QStringLiteral("--features"), features, QStringLiteral("--state"), state,
+        QStringLiteral("--jobs"), QStringLiteral("1"), QStringLiteral("--json"),
+    });
+
+    const QString provider = dir.filePath(QStringLiteral("wal-writer-provider"));
+    QFile script(provider);
+    QVERIFY(script.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    script.write(R"PY(#!/usr/bin/env python3
+import json, os, pathlib, signal, sqlite3, sys, time
+
+stop = False
+def on_term(_sig, _frame):
+    global stop
+    stop = True
+signal.signal(signal.SIGTERM, on_term)
+signal.signal(signal.SIGINT, on_term)
+
+request = json.load(sys.stdin)
+op = request["operation"]
+rid = request["request_id"]
+
+if op == "capabilities":
+    print(json.dumps({"protocol_version": 1, "request_id": rid, "event": "result",
+                      "result": {"capability": "clap", "protocol_versions": [1],
+                                 "operations": ["capabilities", "scan", "neighbors"]}}), flush=True)
+    sys.exit(0)
+
+if op == "scan":
+    print(json.dumps({"protocol_version": 1, "request_id": rid, "event": "phase",
+                      "phase": "semantic-scan"}), flush=True)
+    pinned = pathlib.Path(os.environ["MUZAITEN_TEST_PINNED_MARKER"])
+    committed = pathlib.Path(os.environ["MUZAITEN_TEST_COMMITTED_MARKER"])
+    deadline = time.monotonic() + 15
+    while not pinned.exists() and not stop and time.monotonic() < deadline:
+        time.sleep(0.02)
+    conn = sqlite3.connect(request["parameters"]["features"])
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('test.wal.marker', 'pinned-write')")
+    conn.commit()
+    conn.close()
+    committed.write_text("committed")
+    deadline = time.monotonic() + 30
+    while not stop and time.monotonic() < deadline:
+        time.sleep(0.02)
+    sys.exit(130)
+
+sys.exit(2)
+)PY");
+    script.close();
+    QVERIFY(script.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+
+    // Hold an open read transaction on features.sqlite so any blocking TRUNCATE
+    // checkpoint would stall for the full SQLite busy timeout (5000 ms).
+    QString readerConnName;
+    QSqlDatabase readerDb = openReadOnly(features, &readerConnName);
+    QVERIFY(readerDb.open());
+    const auto closeReader = qScopeGuard([&] {
+        if (readerDb.isOpen()) {
+            QSqlQuery endTx(readerDb);
+            endTx.exec(QStringLiteral("ROLLBACK"));
+            readerDb.close();
+        }
+        readerDb = QSqlDatabase();
+        QSqlDatabase::removeDatabase(readerConnName);
+    });
+    {
+        QSqlQuery pin(readerDb);
+        QVERIFY2(pin.exec(QStringLiteral("BEGIN")), qPrintable(pin.lastError().text()));
+        QVERIFY2(pin.exec(QStringLiteral("SELECT COUNT(*) FROM meta")), qPrintable(pin.lastError().text()));
+        QVERIFY(pin.next());
+    }
+
+    QProcess process;
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert(QStringLiteral("MUZAITEN_TEST_PINNED_MARKER"), pinnedMarker);
+    env.insert(QStringLiteral("MUZAITEN_TEST_COMMITTED_MARKER"), committedMarker);
+    process.setProcessEnvironment(env);
+    process.start(muzaitenIndexPath(), {
+        QStringLiteral("refresh"), QStringLiteral("--library"), library,
+        QStringLiteral("--features"), features, QStringLiteral("--state"), state,
+        QStringLiteral("--semantic"), QStringLiteral("--provider"), provider,
+        QStringLiteral("--jobs"), QStringLiteral("1"), QStringLiteral("--progress=jsonl"),
+    });
+    QVERIFY2(process.waitForStarted(5000), qPrintable(process.errorString()));
+
+    {
+        QFile marker(pinnedMarker);
+        QVERIFY(marker.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        marker.write("pinned");
+    }
+    QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(committedMarker), 15000);
+    const QFileInfo walInfo(features + QStringLiteral("-wal"));
+    QVERIFY2(walInfo.exists() && walInfo.size() > 0, "Expected non-empty WAL behind pinned reader");
+
+    // AnalysisService::cancel enforces a 3000 ms kill deadline for semantic phases.
+    QElapsedTimer cancelTimer;
+    cancelTimer.start();
+    process.terminate();
+    QVERIFY2(process.waitForFinished(2500),
+             qPrintable(QStringLiteral("Canceled indexer stalled behind pinned WAL reader (%1 ms)")
+                            .arg(cancelTimer.elapsed())));
+    QCOMPARE(process.exitStatus(), QProcess::NormalExit);
+    QCOMPARE(process.exitCode(), 130);
+
+    const QByteArray stdoutBytes = process.readAllStandardOutput();
+    const QList<QByteArray> lines = stdoutBytes.trimmed().split('\n');
+    QVERIFY(!lines.isEmpty());
+    const QJsonObject terminal = parseJsonObject(lines.last());
+    QCOMPARE(terminal.value(QStringLiteral("protocol_version")).toInt(), 1);
+    QCOMPARE(terminal.value(QStringLiteral("event")).toString(), QStringLiteral("result"));
+    const QJsonObject result = terminal.value(QStringLiteral("result")).toObject();
+    QVERIFY2(result.value(QStringLiteral("canceled")).toBool(), stdoutBytes.constData());
+    QCOMPARE(result.value(QStringLiteral("semantic")).toObject().value(QStringLiteral("state")).toString(),
+             QStringLiteral("canceled"));
 }
 
 // Claim: the decoded-memory budget bounds what admitted tracks reserve
