@@ -1194,7 +1194,7 @@ ScrobblePermit AppCore::scrobbleUploadPermit(const QString &id)
 {
     auto &permit = m_scrobbleUploadPermits[id];
     if (!permit) {
-        permit = std::make_shared<std::atomic_bool>(true);
+        permit = makeScrobblePermit();
     }
     return permit;
 }
@@ -1202,16 +1202,14 @@ ScrobblePermit AppCore::scrobbleUploadPermit(const QString &id)
 void AppCore::invalidateScrobbleUploadPermit(const QString &id)
 {
     if (auto permit = m_scrobbleUploadPermits.take(id)) {
-        *permit = false;
+        revokeScrobblePermit(permit);
     }
 }
 
 void AppCore::invalidateAllScrobbleUploadPermits()
 {
     for (const auto &permit : std::as_const(m_scrobbleUploadPermits)) {
-        if (permit) {
-            *permit = false;
-        }
+        revokeScrobblePermit(permit);
     }
     m_scrobbleUploadPermits.clear();
 }
@@ -1457,7 +1455,7 @@ void AppCore::startLastFmAuthentication(const QString &key, const QString &secre
     }
     cancelLastFmAuthentication();
     m_lastFmAuthBackend = status.backend.value_or(backend);
-    m_lastFmAuthPermit = std::make_shared<std::atomic_bool>(true);
+    m_lastFmAuthPermit = makeScrobblePermit();
     const auto attempt = m_lastFmAuthAttempt;
     m_scrobbleSessions->probe(id, m_lastFmAuthBackend, [this, attempt, key, secret](auto result) {
         if (attempt != m_lastFmAuthAttempt || !m_lastFmAuthPermit || !scrobbleCurrent(m_lastFmAuthPermit)) return;
@@ -1474,7 +1472,7 @@ void AppCore::startLastFmAuthentication(const QString &key, const QString &secre
 void AppCore::cancelLastFmAuthentication()
 {
     ++m_lastFmAuthAttempt;
-    if (m_lastFmAuthPermit) *m_lastFmAuthPermit = false;
+    revokeScrobblePermit(m_lastFmAuthPermit);
     m_lastFmAuthPermit.reset();
     QMetaObject::invokeMethod(m_lastFmScrobbler, "cancelAuthentication", Qt::QueuedConnection);
 }

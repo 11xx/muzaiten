@@ -23,7 +23,29 @@ class Savepoint;
 enum class DeliverySettlement {
     Settled,
     ClearedOrAlreadySent,
+    StaleEpoch,
     Failed,
+};
+
+enum class PendingAckWriteResult {
+    Saved,
+    StaleEpoch,
+    Failed,
+};
+
+struct ScrobblePendingAck {
+    QString routeDigest;
+    qint64 queueEpoch = 0;
+    QStringList acceptedIds;
+    QStringList skippedIds;
+    int settledAcceptedCount = 0;
+    int settledSkippedCount = 0;
+
+    bool isEmpty() const
+    {
+        return acceptedIds.isEmpty() && skippedIds.isEmpty()
+            && settledAcceptedCount == 0 && settledSkippedCount == 0;
+    }
 };
 
 // Always-on local listening history, independent of any scrobbling service.
@@ -225,8 +247,13 @@ public:
     int sentCount(const QString &destinationId) const;
     int totalCount() const;
     DeliverySettlement settleDelivered(const QString &destinationId, const QList<qint64> &ids,
-                                       int *settledCount = nullptr);
+                                       int *settledCount = nullptr,
+                                       std::optional<qint64> expectedQueueEpoch = std::nullopt);
     bool markSent(const QString &destinationId, const QList<qint64> &ids);
+    std::expected<qint64, QString> queueEpoch(const QString &destinationId) const;
+    std::expected<std::optional<ScrobblePendingAck>, QString> loadPendingAck(const QString &destinationId) const;
+    PendingAckWriteResult savePendingAck(const QString &destinationId, const ScrobblePendingAck &ack);
+    bool clearPendingAck(const QString &destinationId);
     // Drops the destination's undelivered obligations, leaving local history and
     // anything already delivered intact. Returns rows dropped.
     int clearPending(const QString &destinationId);
@@ -299,7 +326,8 @@ private:
                                  const QStringList &targetDestinations = {},
                                  QSet<QString> *isolatedDestinations = nullptr);
     DeliverySettlement settleDeliveredImpl(const QString &destinationId, const QList<qint64> &ids,
-                                           bool requireAllPresent, int *settledCount);
+                                           bool requireAllPresent, int *settledCount,
+                                           std::optional<qint64> expectedQueueEpoch = std::nullopt);
     bool clearPendingBridgedOps(const QStringList &opIds, bool recordError);
     bool deleteLegacyDeliveriesByIds(const QString &destinationId, const QList<qint64> &ids, int *deletedCount);
     QString bridgedPendingOpFilter(const QString &deliveryAlias, bool clearOnlyNonBridged = false,

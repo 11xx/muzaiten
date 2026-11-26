@@ -116,8 +116,10 @@ private:
         QPointer<QNetworkReply> reply;
         ScrobblePermit permit;
         RouteKey route;
+        qint64 queueEpoch = 0;
         QStringList submittedIds;
         std::optional<CompletedListenOutcome> completed;
+        bool ackPersisted = false;
     };
 
     ScrobblePermit m_sessionPermit;
@@ -132,13 +134,17 @@ private:
                             const StoreFile &history, const ScrobbleDeliveryPath &delivery,
                             bool updatePermit, bool preserveSameRouteInFlight, bool credentialPending);
     void settleCompletedListen();
-    void persistPendingAck(const RouteKey &route, const CompletedListenOutcome &outcome);
-    void clearDurablePendingAck();
+    PendingAckWriteResult persistPendingAck(const RouteKey &route, qint64 queueEpoch,
+                                            const CompletedListenOutcome &outcome);
+    void retainUnpersistedAck(const std::shared_ptr<InFlightListen> &inFlight);
+    void retryPendingAckPersistence();
+    bool clearDurablePendingAck();
     bool settlePersistedAck();
     bool canUpload() const;
     void submitPlayingNow(const Track &track);
     void submitPlayingNowForTrackStart(const Track &track);
-    bool submitPayload(const QJsonObject &payload, SubmissionKind kind, const QStringList &submittedIds = {});
+    bool submitPayload(const QJsonObject &payload, SubmissionKind kind, const QStringList &submittedIds = {},
+                       qint64 submittedEpoch = 0);
     QJsonObject listenObject(const Track &track, qint64 listenedAt) const;
     QJsonObject metadataObject(const Track &track) const;
     QJsonObject additionalInfoObject(const Track &track) const;
@@ -151,6 +157,7 @@ private:
 
     QNetworkAccessManager *m_network = nullptr;
     QTimer *m_retryTimer = nullptr;
+    QTimer *m_pendingAckRetryTimer = nullptr;
     QTimer *m_trackStartPlayingNowTimer = nullptr;
     ScrobbleQueue m_history;
     QString m_destinationId;

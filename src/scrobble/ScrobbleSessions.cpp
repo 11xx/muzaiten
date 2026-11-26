@@ -231,18 +231,18 @@ bool ScrobbleSessions::clearPendingDisconnect(const QString &id)
 ScrobbleSessions::Epoch ScrobbleSessions::epoch(const QString &id)
 {
     auto &current = m_epochs[id];
-    if (!current) current = std::make_shared<std::atomic_bool>(true);
+    if (!current) current = makeScrobblePermit();
     return current;
 }
 
 void ScrobbleSessions::invalidate(const QString &id)
 {
-    if (auto current = m_epochs.take(id)) *current = false;
+    if (auto current = m_epochs.take(id)) revokeScrobblePermit(current);
 }
 
 void ScrobbleSessions::invalidateAll()
 {
-    for (const auto &current : std::as_const(m_epochs)) *current = false;
+    for (const auto &current : std::as_const(m_epochs)) revokeScrobblePermit(current);
     m_epochs.clear();
 }
 
@@ -268,7 +268,7 @@ void ScrobbleSessions::request(const QString &id, const Route &selected, Operati
 {
     const auto current = epoch(id);
     m_secrets.requestScrobbler(*selected.backend, id, selected.slot, operation, std::move(value),
-        [current, auth] { return current->load() && scrobbleCurrent(auth); }, std::move(reply));
+        [current, auth] { return scrobbleCurrent(current) && scrobbleCurrent(auth); }, std::move(reply));
 }
 
 void ScrobbleSessions::read(const QString &id, ExtensionSecrets::Reply reply, bool upload)

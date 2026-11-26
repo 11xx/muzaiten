@@ -1,11 +1,11 @@
 #pragma once
 
 #include "extensions/ExtensionSecrets.h"
+#include "scrobble/ScrobbleDestination.h"
 
 #include <QHash>
 #include <QSqlDatabase>
 #include <QSet>
-#include <atomic>
 
 class Database;
 
@@ -17,7 +17,7 @@ public:
     using Result = ExtensionSecrets::Result;
     using Value = ExtensionSecrets::Value;
     using Done = std::function<void(Result)>;
-    using Epoch = std::shared_ptr<std::atomic_bool>;
+    using Epoch = ScrobblePermit;
     using RetainedSettings = std::function<QString(const QString &)>;
 
     struct Status {

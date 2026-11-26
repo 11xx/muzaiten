@@ -9,20 +9,6 @@
 #include <QSet>
 #include <QVariant>
 
-struct ScrobblePendingAck {
-    QString routeDigest;
-    QStringList acceptedIds;
-    QStringList skippedIds;
-    int settledAcceptedCount = 0;
-    int settledSkippedCount = 0;
-
-    bool isEmpty() const
-    {
-        return acceptedIds.isEmpty() && skippedIds.isEmpty()
-            && settledAcceptedCount == 0 && settledSkippedCount == 0;
-    }
-};
-
 struct ScrobbleDeliveryPath {
     StoreFile file;
     QString generation;
@@ -69,8 +55,15 @@ public:
     bool retireSessionListen(const QString &listen);
     QList<Listen> unsent(const QString &destination, int limit) const;
     DeliverySettlement settleDelivered(const QString &destination, const QStringList &ids,
-                                       int *settledCount = nullptr);
+                                       int *settledCount = nullptr,
+                                       std::optional<qint64> expectedQueueEpoch = std::nullopt);
     bool markSent(const QString &destination, const QStringList &ids);
+    std::expected<qint64, QString> queueEpoch(const QString &destination) const;
+    std::expected<std::optional<ScrobblePendingAck>, QString> loadPendingAck(const QString &destination) const;
+    PendingAckWriteResult savePendingAck(const QString &destination, const ScrobblePendingAck &ack);
+    bool clearPendingAck(const QString &destination);
+    static QString serializePendingAck(const ScrobblePendingAck &ack);
+    static std::expected<ScrobblePendingAck, QString> parsePendingAck(const QString &raw);
     int count(const QString &destination, bool sent) const;
     int countWithLegacy(const QString &destination, bool sent) const;
     int clearPending(const QString &destination);
@@ -83,8 +76,11 @@ public:
     bool removeMetaValue(const QString &key);
 
 private:
+    QString epochGeneration() const { return m_legacyBridge ? legacyGeneration : m_generation; }
+    std::expected<qint64, QString> readQueueEpochInTx(const QString &generation, const QString &destination) const;
     DeliverySettlement settleDeliveredImpl(const QString &destination, const QStringList &ids,
-                                           bool requireAllPresent, int *settledCount);
+                                           bool requireAllPresent, int *settledCount,
+                                           std::optional<qint64> expectedQueueEpoch = std::nullopt);
     bool execute(QSqlQuery &query, const QString &sql, const QVariantList &values = {}) const;
     int erase(const QString &condition, const QString &id);
 
@@ -104,12 +100,14 @@ public:
     bool isOpen() const;
     bool isDestinationIsolated(const QString &destination) const;
     QList<ScrobbleDeliveryStore::Listen> unsent(const QString &destination, int limit) const;
+    std::expected<qint64, QString> queueEpoch(const QString &destination) const;
     DeliverySettlement settleDelivered(const QString &destination, const QStringList &ids,
-                                       int *settledCount = nullptr, QStringList *remainingIds = nullptr);
+                                       int *settledCount = nullptr, QStringList *remainingIds = nullptr,
+                                       std::optional<qint64> expectedQueueEpoch = std::nullopt);
     bool markSent(const QString &destination, const QStringList &ids);
     int pendingCount(const QString &destination) const;
     std::expected<std::optional<ScrobblePendingAck>, QString> loadPendingAck(const QString &destination) const;
-    bool savePendingAck(const QString &destination, const ScrobblePendingAck &ack);
+    PendingAckWriteResult savePendingAck(const QString &destination, const ScrobblePendingAck &ack);
     bool clearPendingAck(const QString &destination);
 
 private:

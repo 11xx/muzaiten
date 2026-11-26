@@ -57,14 +57,24 @@ ListenBrainzScrobbler::ListenBrainzScrobbler(QObject *parent)
 {
     m_network = new QNetworkAccessManager(this);
     m_retryTimer = new QTimer(this);
+    m_pendingAckRetryTimer = new QTimer(this);
     m_trackStartPlayingNowTimer = new QTimer(this);
     m_retryTimer->setInterval(60000);
+    m_pendingAckRetryTimer->setInterval(50);
     m_trackStartPlayingNowTimer->setSingleShot(true);
     connect(m_retryTimer, &QTimer::timeout, this, &ListenBrainzScrobbler::uploadBacklog);
+    connect(m_pendingAckRetryTimer, &QTimer::timeout, this, &ListenBrainzScrobbler::retryPendingAckPersistence);
     connect(m_trackStartPlayingNowTimer, &QTimer::timeout, this, &ListenBrainzScrobbler::submitPendingTrackStartPlayingNow);
 }
 
-ListenBrainzScrobbler::~ListenBrainzScrobbler() = default;
+ListenBrainzScrobbler::~ListenBrainzScrobbler()
+{
+    if (m_inFlightListen && m_inFlightListen->completed.has_value()
+        && !m_inFlightListen->ackPersisted) {
+        (void)persistPendingAck(m_inFlightListen->route, m_inFlightListen->queueEpoch,
+                                *m_inFlightListen->completed);
+    }
+}
 
 QString ListenBrainzScrobbler::RouteKey::digest() const
 {
@@ -111,6 +121,7 @@ void ListenBrainzScrobbler::setSessionPermit(ScrobblePermit permit)
 {
     if (m_sessionPermit == permit) return;
     m_sessionPermit = std::move(permit);
+    m_pendingAckRetryTimer->stop();
     m_inFlightListen.reset();
     m_listenSubmissionInFlight = false;
     m_announcedPlayingNowPath.clear();
@@ -118,33 +129,88 @@ void ListenBrainzScrobbler::setSessionPermit(ScrobblePermit permit)
 
 void ListenBrainzScrobbler::retireInFlight()
 {
+    m_pendingAckRetryTimer->stop();
     m_inFlightListen.reset();
     m_listenSubmissionInFlight = false;
-    clearDurablePendingAck();
+    (void)clearDurablePendingAck();
 }
 
-void ListenBrainzScrobbler::persistPendingAck(const RouteKey &route, const CompletedListenOutcome &outcome)
+PendingAckWriteResult ListenBrainzScrobbler::persistPendingAck(const RouteKey &route, qint64 queueEpoch,
+                                                               const CompletedListenOutcome &outcome)
 {
     const bool ok = outcome.networkError == QNetworkReply::NoError
         && outcome.status >= 200 && outcome.status < 300;
     if (!ok || !route.isValid()) {
-        return;
+        return PendingAckWriteResult::Saved;
     }
     ScrobblePendingAck ack;
     ack.routeDigest = route.digest();
+    ack.queueEpoch = queueEpoch;
     ack.acceptedIds = outcome.submittedIds;
     ack.settledAcceptedCount = outcome.settledCount;
     if (ack.isEmpty()) {
-        return;
+        return PendingAckWriteResult::Saved;
     }
-    m_history.savePendingAck(route.destinationId, ack);
+    return m_history.savePendingAck(route.destinationId, ack);
 }
 
-void ListenBrainzScrobbler::clearDurablePendingAck()
+void ListenBrainzScrobbler::retainUnpersistedAck(const std::shared_ptr<InFlightListen> &inFlight)
+{
+    if (!inFlight || !inFlight->completed.has_value()) {
+        return;
+    }
+    const PendingAckWriteResult saved =
+        persistPendingAck(inFlight->route, inFlight->queueEpoch, *inFlight->completed);
+    if (saved == PendingAckWriteResult::Saved) {
+        inFlight->ackPersisted = true;
+        m_pendingAckRetryTimer->stop();
+        return;
+    }
+    if (saved == PendingAckWriteResult::StaleEpoch) {
+        m_pendingAckRetryTimer->stop();
+        if (m_inFlightListen == inFlight) {
+            m_inFlightListen.reset();
+        }
+        return;
+    }
+    inFlight->ackPersisted = false;
+    if (!m_pendingAckRetryTimer->isActive()) {
+        m_pendingAckRetryTimer->start();
+    }
+    emit submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
+}
+
+void ListenBrainzScrobbler::retryPendingAckPersistence()
+{
+    if (!m_inFlightListen || !m_inFlightListen->completed.has_value()
+        || m_inFlightListen->ackPersisted) {
+        m_pendingAckRetryTimer->stop();
+        return;
+    }
+    if (canUpload() && scrobbleCurrent(m_inFlightListen->permit)
+        && currentRoute() == m_inFlightListen->route) {
+        m_pendingAckRetryTimer->stop();
+        settleCompletedListen();
+        return;
+    }
+    const PendingAckWriteResult saved =
+        persistPendingAck(m_inFlightListen->route, m_inFlightListen->queueEpoch,
+                          *m_inFlightListen->completed);
+    if (saved == PendingAckWriteResult::Saved) {
+        m_inFlightListen->ackPersisted = true;
+        m_pendingAckRetryTimer->stop();
+    } else if (saved == PendingAckWriteResult::StaleEpoch) {
+        m_pendingAckRetryTimer->stop();
+        m_inFlightListen.reset();
+    }
+}
+
+bool ListenBrainzScrobbler::clearDurablePendingAck()
 {
     if (!m_destinationId.isEmpty()) {
-        m_history.clearPendingAck(m_destinationId);
+        return m_history.clearPendingAck(m_destinationId);
     }
+    return true;
 }
 
 bool ListenBrainzScrobbler::settlePersistedAck()
@@ -160,8 +226,13 @@ bool ListenBrainzScrobbler::settlePersistedAck()
     if (!*loaded) {
         return true;
     }
+    const auto currentEpoch = m_history.queueEpoch(m_destinationId);
+    if (!currentEpoch) {
+        emit submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
+        return false;
+    }
     ScrobblePendingAck ack = **loaded;
-    if (ack.isEmpty() || ack.routeDigest != currentRoute().digest()) {
+    if (ack.isEmpty() || ack.routeDigest != currentRoute().digest() || ack.queueEpoch != *currentEpoch) {
         if (!m_history.clearPendingAck(m_destinationId)) {
             emit submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
             return false;
@@ -174,12 +245,47 @@ bool ListenBrainzScrobbler::settlePersistedAck()
     if (!ack.acceptedIds.isEmpty()) {
         int settledNow = 0;
         QStringList remainingIds = ack.acceptedIds;
-        if (!m_history.ensureOpen()
-            || m_history.settleDelivered(m_destinationId, ack.acceptedIds, &settledNow, &remainingIds)
-                == DeliverySettlement::Failed) {
+        if (!m_history.ensureOpen()) {
+            emit submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
+            return false;
+        }
+        const DeliverySettlement settled = m_history.settleDelivered(
+            m_destinationId, ack.acceptedIds, &settledNow, &remainingIds, ack.queueEpoch);
+        if (settled == DeliverySettlement::StaleEpoch) {
+            if (!m_history.clearPendingAck(m_destinationId)) {
+                emit submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
+                return false;
+            }
+            return canUpload();
+        }
+        if (settled == DeliverySettlement::Failed) {
             ack.settledAcceptedCount += settledNow;
             ack.acceptedIds = std::move(remainingIds);
-            m_history.savePendingAck(m_destinationId, ack);
+            const PendingAckWriteResult saved = m_history.savePendingAck(m_destinationId, ack);
+            if (saved == PendingAckWriteResult::StaleEpoch) {
+                if (!m_history.clearPendingAck(m_destinationId)) {
+                    emit submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
+                    return false;
+                }
+                return canUpload();
+            }
+            if (saved == PendingAckWriteResult::Failed && !m_inFlightListen) {
+                auto retained = std::make_shared<InFlightListen>();
+                retained->permit = m_sessionPermit;
+                retained->route = currentRoute();
+                retained->queueEpoch = ack.queueEpoch;
+                CompletedListenOutcome partial;
+                partial.status = 200;
+                partial.networkError = QNetworkReply::NoError;
+                partial.submittedIds = ack.acceptedIds;
+                partial.settledCount = ack.settledAcceptedCount;
+                retained->completed = std::move(partial);
+                retained->ackPersisted = false;
+                m_inFlightListen = std::move(retained);
+                if (!m_pendingAckRetryTimer->isActive()) {
+                    m_pendingAckRetryTimer->start();
+                }
+            }
             emit submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
             return false;
         }
@@ -187,7 +293,10 @@ bool ListenBrainzScrobbler::settlePersistedAck()
         ack.acceptedIds.clear();
     }
     const int totalSettled = ack.settledAcceptedCount;
-    m_history.clearPendingAck(m_destinationId);
+    if (!m_history.clearPendingAck(m_destinationId)) {
+        emit submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
+        return false;
+    }
     if (totalSettled > 0) {
         emit backlogProcessed(m_destinationId, totalSettled, 0,
                               m_history.pendingCount(m_destinationId));
@@ -219,6 +328,7 @@ void ListenBrainzScrobbler::applyConfiguration(ScrobblePermit permit, const QStr
 
     if (m_inFlightListen) {
         if (!m_inFlightListen->reply && !m_inFlightListen->completed.has_value()) {
+            m_pendingAckRetryTimer->stop();
             m_inFlightListen.reset();
         } else if (preserveSameRouteInFlight && activeConfig && m_inFlightListen->route == newRoute) {
             m_inFlightListen->permit = effectivePermit;
@@ -226,6 +336,7 @@ void ListenBrainzScrobbler::applyConfiguration(ScrobblePermit permit, const QStr
                    && matchesPausedRoute(destinationId, apiRoot, trimmedToken, history, delivery)) {
             m_inFlightListen->permit = effectivePermit;
         } else {
+            m_pendingAckRetryTimer->stop();
             m_inFlightListen.reset();
         }
     }
@@ -238,7 +349,7 @@ void ListenBrainzScrobbler::applyConfiguration(ScrobblePermit permit, const QStr
     }
 
     if (retireExistingRoute) {
-        clearDurablePendingAck();
+        (void)clearDurablePendingAck();
     }
 
     m_destinationId = destinationId;
@@ -252,7 +363,7 @@ void ListenBrainzScrobbler::applyConfiguration(ScrobblePermit permit, const QStr
     m_consecutiveFailures = 0;
     m_history.select(history, delivery, destinationId);
     if (retireExistingRoute) {
-        clearDurablePendingAck();
+        (void)clearDurablePendingAck();
     }
     if (activeConfig) {
         m_hasHadActiveRoute = true;
@@ -265,6 +376,10 @@ void ListenBrainzScrobbler::applyConfiguration(ScrobblePermit permit, const QStr
         // announced before is no longer standing on the server: forget it and
         // let a later re-enable announce the current track again.
         m_announcedPlayingNowPath.clear();
+        if (m_inFlightListen && m_inFlightListen->completed.has_value()
+            && !m_inFlightListen->ackPersisted) {
+            retryPendingAckPersistence();
+        }
         return;
     }
 
@@ -367,10 +482,16 @@ void ListenBrainzScrobbler::uploadBacklog()
 
     QJsonArray listens;
     QStringList submittedIds;
+    qint64 submittedEpoch = 0;
     while (listens.isEmpty()) {
         if (!canUpload()) {
             return;
         }
+        const auto epoch = m_history.queueEpoch(m_destinationId);
+        if (!epoch) {
+            return;
+        }
+        submittedEpoch = *epoch;
         const QList<ScrobbleDeliveryStore::Listen> rows = m_history.unsent(m_destinationId, maxListensPerImport);
         if (rows.isEmpty() || !canUpload()) {
             return;
@@ -389,9 +510,15 @@ void ListenBrainzScrobbler::uploadBacklog()
         }
         if (!skippedIds.isEmpty()) {
             int skippedSettled = 0;
-            const auto skippedOutcome = m_history.settleDelivered(m_destinationId, skippedIds, &skippedSettled);
+            const auto skippedOutcome = m_history.settleDelivered(
+                m_destinationId, skippedIds, &skippedSettled, nullptr, submittedEpoch);
             if (skippedSettled > 0) {
                 emit backlogProcessed(m_destinationId, 0, skippedSettled, m_history.pendingCount(m_destinationId));
+            }
+            if (skippedOutcome == DeliverySettlement::StaleEpoch) {
+                listens = {};
+                submittedIds.clear();
+                continue;
             }
             if (skippedOutcome == DeliverySettlement::Failed) {
                 return;
@@ -411,7 +538,7 @@ void ListenBrainzScrobbler::uploadBacklog()
     QJsonObject body;
     body.insert(QStringLiteral("listen_type"), QStringLiteral("import"));
     body.insert(QStringLiteral("payload"), listens);
-    submitPayload(body, SubmissionKind::Listen, submittedIds);
+    submitPayload(body, SubmissionKind::Listen, submittedIds, submittedEpoch);
 }
 
 void ListenBrainzScrobbler::validateToken(const QString &destinationId, quint64 requestId, const QString &apiRoot,
@@ -424,8 +551,11 @@ void ListenBrainzScrobbler::validateToken(const QString &destinationId, quint64 
     request.setRawHeader("Accept", "application/json");
     request.setRawHeader("Authorization", QStringLiteral("Token %1").arg(token.trimmed()).toUtf8());
 
-    if (!scrobbleCurrent(permit)) return;
-    QNetworkReply *reply = m_network->get(request);
+    QNetworkReply *reply = nullptr;
+    scrobbleDispatchIfCurrent(permit, [&] {
+        reply = m_network->get(request);
+    });
+    if (reply == nullptr) return;
     connect(reply, &QNetworkReply::finished, this, [this, reply, destinationId, requestId, permit, token]() {
         if (!scrobbleCurrent(permit)) { reply->deleteLater(); return; }
         const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
@@ -512,7 +642,8 @@ void ListenBrainzScrobbler::submitPendingTrackStartPlayingNow()
     submitPlayingNow(track);
 }
 
-bool ListenBrainzScrobbler::submitPayload(const QJsonObject &payload, SubmissionKind kind, const QStringList &submittedIds)
+bool ListenBrainzScrobbler::submitPayload(const QJsonObject &payload, SubmissionKind kind, const QStringList &submittedIds,
+                                          qint64 submittedEpoch)
 {
     QNetworkRequest request{QUrl(ListenBrainzUrl::submitListensUrl(m_apiRoot))};
     request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
@@ -522,27 +653,33 @@ bool ListenBrainzScrobbler::submitPayload(const QJsonObject &payload, Submission
     request.setRawHeader("Authorization", QStringLiteral("Token %1").arg(m_token).toUtf8());
     const QByteArray body = QJsonDocument(payload).toJson(QJsonDocument::Compact);
 
-    // Re-check the upload permit strictly at the HTTP dispatch boundary so a
-    // revocation during local backlog scanning or skip settlement never starts
-    // a new network POST.
+    // Linearize permit revocation against HTTP dispatch so no POST can begin
+    // after the issuing thread revokes the upload permit.
     const ScrobblePermit permit = m_sessionPermit;
-    if (!scrobbleCurrent(permit) || !canUpload()) {
-        return false;
-    }
-
     std::shared_ptr<InFlightListen> inFlight;
-    if (kind == SubmissionKind::Listen) {
-        m_listenSubmissionInFlight = true;
-        inFlight = std::make_shared<InFlightListen>();
-        inFlight->permit = permit;
-        inFlight->route = currentRoute();
-        inFlight->submittedIds = submittedIds;
-        m_inFlightListen = inFlight;
-    }
-
-    QNetworkReply *reply = m_network->post(request, body);
-    if (inFlight) {
-        inFlight->reply = reply;
+    QNetworkReply *reply = nullptr;
+    bool dispatched = false;
+    scrobbleDispatchIfCurrent(permit, [&] {
+        if (!canUpload()) {
+            return;
+        }
+        if (kind == SubmissionKind::Listen) {
+            m_listenSubmissionInFlight = true;
+            inFlight = std::make_shared<InFlightListen>();
+            inFlight->permit = permit;
+            inFlight->route = currentRoute();
+            inFlight->queueEpoch = submittedEpoch;
+            inFlight->submittedIds = submittedIds;
+            m_inFlightListen = inFlight;
+        }
+        reply = m_network->post(request, body);
+        if (inFlight) {
+            inFlight->reply = reply;
+        }
+        dispatched = true;
+    });
+    if (!dispatched || reply == nullptr) {
+        return false;
     }
     connect(reply, &QNetworkReply::finished, this, [this, reply, kind, submittedIds, permit, inFlight]() {
         if (kind == SubmissionKind::Listen) {
@@ -567,7 +704,7 @@ bool ListenBrainzScrobbler::submitPayload(const QJsonObject &payload, Submission
             if (canUpload() && scrobbleCurrent(inFlight->permit) && currentRoute() == inFlight->route) {
                 settleCompletedListen();
             } else {
-                persistPendingAck(inFlight->route, *inFlight->completed);
+                retainUnpersistedAck(inFlight);
             }
             return;
         }
@@ -682,12 +819,35 @@ void ListenBrainzScrobbler::settleCompletedListen()
         if (!outcome.submittedIds.isEmpty()) {
             int settledNow = 0;
             QStringList remainingIds = outcome.submittedIds;
-            if (!m_history.ensureOpen()
-                || m_history.settleDelivered(m_destinationId, outcome.submittedIds, &settledNow, &remainingIds)
-                    == DeliverySettlement::Failed) {
+            const DeliverySettlement settled = m_history.ensureOpen()
+                ? m_history.settleDelivered(m_destinationId, outcome.submittedIds, &settledNow,
+                                            &remainingIds, inFlight->queueEpoch)
+                : DeliverySettlement::Failed;
+            if (settled == DeliverySettlement::StaleEpoch) {
+                m_pendingAckRetryTimer->stop();
+                if (m_inFlightListen == inFlight) {
+                    m_inFlightListen.reset();
+                }
+                uploadBacklog();
+                return;
+            }
+            if (settled == DeliverySettlement::Failed) {
                 outcome.settledCount += settledNow;
                 outcome.submittedIds = std::move(remainingIds);
-                persistPendingAck(inFlight->route, outcome);
+                const PendingAckWriteResult saved =
+                    persistPendingAck(inFlight->route, inFlight->queueEpoch, outcome);
+                if (saved == PendingAckWriteResult::StaleEpoch) {
+                    m_pendingAckRetryTimer->stop();
+                    if (m_inFlightListen == inFlight) {
+                        m_inFlightListen.reset();
+                    }
+                    uploadBacklog();
+                    return;
+                }
+                inFlight->ackPersisted = (saved == PendingAckWriteResult::Saved);
+                if (!inFlight->ackPersisted && !m_pendingAckRetryTimer->isActive()) {
+                    m_pendingAckRetryTimer->start();
+                }
                 emit submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
                 return;
             }
@@ -695,7 +855,11 @@ void ListenBrainzScrobbler::settleCompletedListen()
             outcome.submittedIds.clear();
         }
         const int totalSettled = outcome.settledCount;
-        clearDurablePendingAck();
+        m_pendingAckRetryTimer->stop();
+        if (!clearDurablePendingAck()) {
+            emit submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
+            return;
+        }
         if (m_inFlightListen == inFlight) {
             m_inFlightListen.reset();
         }
@@ -707,7 +871,11 @@ void ListenBrainzScrobbler::settleCompletedListen()
         uploadBacklog();
         return;
     }
-    clearDurablePendingAck();
+    m_pendingAckRetryTimer->stop();
+    if (!clearDurablePendingAck()) {
+        emit submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
+        return;
+    }
     if (m_inFlightListen == inFlight) {
         m_inFlightListen.reset();
     }

@@ -111,8 +111,10 @@ private:
         QPointer<QNetworkReply> reply;
         ScrobblePermit permit;
         RouteKey route;
+        qint64 queueEpoch = 0;
         QStringList submittedIds;
         std::optional<CompletedScrobbleOutcome> completed;
+        bool ackPersisted = false;
     };
 
     ScrobblePermit m_sessionPermit;
@@ -129,13 +131,17 @@ private:
                             const ScrobbleDeliveryPath &delivery, bool updatePermit, bool preserveSameRouteInFlight,
                             bool credentialPending);
     void settleCompletedScrobble();
-    void persistPendingAck(const RouteKey &route, const CompletedScrobbleOutcome &outcome);
-    void clearDurablePendingAck();
+    PendingAckWriteResult persistPendingAck(const RouteKey &route, qint64 queueEpoch,
+                                            const CompletedScrobbleOutcome &outcome);
+    void retainUnpersistedAck(const std::shared_ptr<InFlightScrobble> &inFlight);
+    void retryPendingAckPersistence();
+    bool clearDurablePendingAck();
     bool settlePersistedAck();
     bool canUpload() const;
     void submitNowPlaying(const Track &track);
     void submitNowPlayingForTrackStart(const Track &track);
-    bool postParams(LastFmApi::Params params, RequestKind kind, const QStringList &submittedIds = {});
+    bool postParams(LastFmApi::Params params, RequestKind kind, const QStringList &submittedIds = {},
+                    qint64 submittedEpoch = 0);
     void handleRequestFinished(QNetworkReply *reply, RequestKind kind, const QStringList &submittedIds);
     void handleAuthTokenResponse(const LastFmApi::Response &response);
     void handleAuthSessionResponse(const LastFmApi::Response &response);
@@ -147,6 +153,7 @@ private:
 
     QNetworkAccessManager *m_network = nullptr;
     QTimer *m_retryTimer = nullptr;
+    QTimer *m_pendingAckRetryTimer = nullptr;
     QTimer *m_authPollTimer = nullptr;
     QTimer *m_trackStartNowPlayingTimer = nullptr;
     QUrl m_apiEndpoint{QStringLiteral("https://ws.audioscrobbler.com/2.0/")};

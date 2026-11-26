@@ -205,6 +205,9 @@ QStringList orphanTokenKeys(const QStringList &tokenKeys, const ScrobbleDestinat
             continue;
         }
         const QString id = key.sliced(prefix.size(), idLength);
+        if (!isCustomId(id) || tokenSettingKey(id) != key) {
+            continue;
+        }
         if (!loadedIds.contains(id)) {
             orphans.push_back(key);
         }

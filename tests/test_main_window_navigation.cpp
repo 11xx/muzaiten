@@ -902,6 +902,8 @@ private slots:
         const QString discardedKey = ScrobbleDestinationConfig::tokenSettingKey(discardedId);
         const QString unrelatedKey = ScrobbleDestinationConfig::customTokenSettingPrefix()
             + discardedId + QStringLiteral(".note");
+        const QString tokenShapedUnrelatedKey = ScrobbleDestinationConfig::customTokenSettingPrefix()
+            + validId + QStringLiteral(".backup.token");
         const QJsonObject document{
             {QStringLiteral("version"), 1},
             {QStringLiteral("destinations"), QJsonArray{
@@ -930,6 +932,8 @@ private slots:
             QVERIFY2(seed.setSetting(validKey, QStringLiteral("valid-token")), qPrintable(seed.lastError()));
             QVERIFY2(seed.setSetting(discardedKey, QStringLiteral("discarded-token")), qPrintable(seed.lastError()));
             QVERIFY2(seed.setSetting(unrelatedKey, QStringLiteral("keep-note")), qPrintable(seed.lastError()));
+            QVERIFY2(seed.setSetting(tokenShapedUnrelatedKey, QStringLiteral("keep-backup-token")),
+                     qPrintable(seed.lastError()));
             QVERIFY2(seed.setSetting(QStringLiteral("listenbrainz.token"), QStringLiteral("official-token")),
                      qPrintable(seed.lastError()));
             QObject flushContext;
@@ -951,6 +955,7 @@ private slots:
         QCOMPARE(core.database()->setting(validKey), QStringLiteral("valid-token"));
         QCOMPARE(core.database()->setting(discardedKey), QString());
         QCOMPARE(core.database()->setting(unrelatedKey), QStringLiteral("keep-note"));
+        QCOMPARE(core.database()->setting(tokenShapedUnrelatedKey), QStringLiteral("keep-backup-token"));
         QCOMPARE(core.database()->setting(QStringLiteral("listenbrainz.token")), QStringLiteral("official-token"));
 
         QObject flushContext;
@@ -963,6 +968,7 @@ private slots:
         QCOMPARE(inspect.setting(validKey), QStringLiteral("valid-token"));
         QCOMPARE(inspect.setting(discardedKey), QString());
         QCOMPARE(inspect.setting(unrelatedKey), QStringLiteral("keep-note"));
+        QCOMPARE(inspect.setting(tokenShapedUnrelatedKey), QStringLiteral("keep-backup-token"));
         QCOMPARE(inspect.setting(QStringLiteral("listenbrainz.token")), QStringLiteral("official-token"));
     }
 

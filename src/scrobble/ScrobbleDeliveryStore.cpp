@@ -22,21 +22,28 @@ namespace {
 
 const QString sessionListenPrefix = QStringLiteral("session-listen/");
 const QString pendingAckPrefix = QStringLiteral("pending-ack/");
+const QString queueEpochPrefix = QStringLiteral("queue-epoch/");
 
 QString pendingAckKey(const QString &destination)
 {
     return pendingAckPrefix + destination;
 }
 
-QString serializePendingAck(const ScrobblePendingAck &ack)
+QString queueEpochKey(const QString &destination)
+{
+    return queueEpochPrefix + destination;
+}
+
+QString serializePendingAckImpl(const ScrobblePendingAck &ack)
 {
     QJsonArray accepted;
     for (const QString &id : ack.acceptedIds) accepted.append(id);
     QJsonArray skipped;
     for (const QString &id : ack.skippedIds) skipped.append(id);
     QJsonObject object;
-    object.insert(QStringLiteral("v"), 1);
+    object.insert(QStringLiteral("v"), 2);
     object.insert(QStringLiteral("route"), ack.routeDigest);
+    object.insert(QStringLiteral("epoch"), ack.queueEpoch);
     object.insert(QStringLiteral("accepted"), accepted);
     object.insert(QStringLiteral("skipped"), skipped);
     object.insert(QStringLiteral("settledAccepted"), ack.settledAcceptedCount);
@@ -44,7 +51,7 @@ QString serializePendingAck(const ScrobblePendingAck &ack)
     return QString::fromUtf8(QJsonDocument(object).toJson(QJsonDocument::Compact));
 }
 
-std::expected<ScrobblePendingAck, QString> parsePendingAck(const QString &raw)
+std::expected<ScrobblePendingAck, QString> parsePendingAckImpl(const QString &raw)
 {
     QJsonParseError parseError;
     const QJsonDocument doc = QJsonDocument::fromJson(raw.toUtf8(), &parseError);
@@ -52,21 +59,24 @@ std::expected<ScrobblePendingAck, QString> parsePendingAck(const QString &raw)
         return std::unexpected(QStringLiteral("Invalid persisted scrobble acknowledgement"));
     }
     const QJsonObject obj = doc.object();
-    if (obj.value(QStringLiteral("v")).toInt() != 1) {
+    const int version = obj.value(QStringLiteral("v")).toInt();
+    if (version != 2) {
         return std::unexpected(QStringLiteral("Unsupported persisted scrobble acknowledgement version"));
     }
     const QString route = obj.value(QStringLiteral("route")).toString();
+    const QJsonValue epochVal = obj.value(QStringLiteral("epoch"));
     const QJsonValue acceptedVal = obj.value(QStringLiteral("accepted"));
     const QJsonValue skippedVal = obj.value(QStringLiteral("skipped"));
     const QJsonValue settledAcceptedVal = obj.value(QStringLiteral("settledAccepted"));
     const QJsonValue settledSkippedVal = obj.value(QStringLiteral("settledSkipped"));
-    if (route.isEmpty() || !acceptedVal.isArray() || !skippedVal.isArray()
+    if (route.isEmpty() || !epochVal.isDouble() || !acceptedVal.isArray() || !skippedVal.isArray()
         || !settledAcceptedVal.isDouble() || !settledSkippedVal.isDouble()) {
         return std::unexpected(QStringLiteral("Malformed persisted scrobble acknowledgement"));
     }
+    const qint64 epoch = epochVal.toInteger(-1);
     const int settledAccepted = settledAcceptedVal.toInt(-1);
     const int settledSkipped = settledSkippedVal.toInt(-1);
-    if (settledAccepted < 0 || settledSkipped < 0) {
+    if (epoch < 0 || settledAccepted < 0 || settledSkipped < 0) {
         return std::unexpected(QStringLiteral("Malformed persisted scrobble acknowledgement counts"));
     }
     auto parseIds = [](const QJsonArray &array, QStringList &out) -> bool {
@@ -81,6 +91,7 @@ std::expected<ScrobblePendingAck, QString> parsePendingAck(const QString &raw)
     };
     ScrobblePendingAck ack;
     ack.routeDigest = route;
+    ack.queueEpoch = epoch;
     ack.settledAcceptedCount = settledAccepted;
     ack.settledSkippedCount = settledSkipped;
     if (!parseIds(acceptedVal.toArray(), ack.acceptedIds)
@@ -303,8 +314,140 @@ QList<ScrobbleDeliveryStore::Listen> ScrobbleDeliveryStore::unsent(const QString
     return found;
 }
 
+QString ScrobbleDeliveryStore::serializePendingAck(const ScrobblePendingAck &ack)
+{
+    return serializePendingAckImpl(ack);
+}
+
+std::expected<ScrobblePendingAck, QString> ScrobbleDeliveryStore::parsePendingAck(const QString &raw)
+{
+    return parsePendingAckImpl(raw);
+}
+
+std::expected<qint64, QString> ScrobbleDeliveryStore::readQueueEpochInTx(const QString &generation,
+                                                                         const QString &destination) const
+{
+    if (!m_ready || generation.isEmpty() || destination.isEmpty()) {
+        return std::unexpected(QStringLiteral("Scrobble delivery store is not open"));
+    }
+    QSqlQuery query(m_db);
+    if (!execute(query, QStringLiteral("SELECT value FROM scrobble_meta WHERE generation_id=? AND key=?"),
+            {generation, queueEpochKey(destination)})) {
+        return std::unexpected(m_error);
+    }
+    if (!query.next()) {
+        if (query.lastError().isValid()) return std::unexpected(query.lastError().text());
+        return qint64(0);
+    }
+    bool ok = false;
+    const qint64 epoch = query.value(0).toString().toLongLong(&ok);
+    if (!ok || epoch < 0) {
+        return std::unexpected(QStringLiteral("Invalid scrobble queue epoch"));
+    }
+    return epoch;
+}
+
+std::expected<qint64, QString> ScrobbleDeliveryStore::queueEpoch(const QString &destination) const
+{
+    return readQueueEpochInTx(epochGeneration(), destination);
+}
+
+std::expected<std::optional<ScrobblePendingAck>, QString> ScrobbleDeliveryStore::loadPendingAck(
+    const QString &destination) const
+{
+    if (!m_ready || destination.isEmpty()) {
+        return std::unexpected(QStringLiteral("Scrobble delivery store is not open"));
+    }
+    QSqlQuery query(m_db);
+    if (!execute(query, QStringLiteral("SELECT value FROM scrobble_meta WHERE generation_id=? AND key=?"),
+            {epochGeneration(), pendingAckKey(destination)})) {
+        return std::unexpected(m_error);
+    }
+    if (!query.next()) {
+        if (query.lastError().isValid()) return std::unexpected(query.lastError().text());
+        return std::nullopt;
+    }
+    const QString raw = query.value(0).toString();
+    if (raw.isEmpty()) return std::nullopt;
+    const auto parsed = parsePendingAck(raw);
+    if (!parsed) return std::unexpected(parsed.error());
+    return *parsed;
+}
+
+PendingAckWriteResult ScrobbleDeliveryStore::savePendingAck(const QString &destination, const ScrobblePendingAck &ack)
+{
+    if (!m_ready || destination.isEmpty() || ack.routeDigest.isEmpty() || ack.queueEpoch < 0 || ack.isEmpty()) {
+        m_error = QStringLiteral("Invalid scrobble pending acknowledgement");
+        return PendingAckWriteResult::Failed;
+    }
+    QSqlQuery query(m_db);
+    if (!execute(query, QStringLiteral("BEGIN IMMEDIATE"))) return PendingAckWriteResult::Failed;
+    auto rollback = qScopeGuard([&] { QSqlQuery(m_db).exec(QStringLiteral("ROLLBACK")); });
+
+    const QString gen = epochGeneration();
+    const auto currentEpoch = readQueueEpochInTx(gen, destination);
+    if (!currentEpoch) {
+        m_error = currentEpoch.error();
+        SqlUtil::ErrorCapture::record(m_error);
+        return PendingAckWriteResult::Failed;
+    }
+    if (*currentEpoch != ack.queueEpoch) {
+        return PendingAckWriteResult::StaleEpoch;
+    }
+    const QString key = pendingAckKey(destination);
+    const QString serialized = serializePendingAck(ack);
+    if (!execute(query, QStringLiteral(R"(INSERT INTO scrobble_meta VALUES(?,?,?)
+            ON CONFLICT(generation_id,key) DO UPDATE SET value=excluded.value)"),
+            {gen, key, serialized})) {
+        return PendingAckWriteResult::Failed;
+    }
+    QSqlQuery verify(m_db);
+    if (!execute(verify, QStringLiteral("SELECT value FROM scrobble_meta WHERE generation_id=? AND key=?"),
+            {gen, key})
+        || !verify.next()
+        || verify.value(0).toString() != serialized) {
+        if (m_error.isEmpty()) m_error = QStringLiteral("Could not persist scrobble acknowledgement receipt");
+        SqlUtil::ErrorCapture::record(m_error);
+        return PendingAckWriteResult::Failed;
+    }
+    verify.finish();
+    if (!execute(query, QStringLiteral("COMMIT"))) return PendingAckWriteResult::Failed;
+    rollback.dismiss();
+    return PendingAckWriteResult::Saved;
+}
+
+bool ScrobbleDeliveryStore::clearPendingAck(const QString &destination)
+{
+    if (!m_ready) return false;
+    if (destination.isEmpty()) return true;
+    QSqlQuery query(m_db);
+    if (!execute(query, QStringLiteral("BEGIN IMMEDIATE"))) return false;
+    auto rollback = qScopeGuard([&] { QSqlQuery(m_db).exec(QStringLiteral("ROLLBACK")); });
+    const QString key = pendingAckKey(destination);
+    const QStringList gens = (m_legacyBridge && m_generation != legacyGeneration)
+        ? QStringList{m_generation, legacyGeneration}
+        : QStringList{epochGeneration()};
+    for (const QString &gen : gens) {
+        if (!execute(query, QStringLiteral("DELETE FROM scrobble_meta WHERE generation_id=? AND key=?"),
+                {gen, key})) {
+            return false;
+        }
+        QSqlQuery verify(m_db);
+        if (!execute(verify, QStringLiteral("SELECT COUNT(*) FROM scrobble_meta WHERE generation_id=? AND key=?"),
+                {gen, key})
+            || !verify.next()
+            || verify.value(0).toInt() != 0) {
+            return false;
+        }
+    }
+    if (!execute(query, QStringLiteral("COMMIT"))) return false;
+    rollback.dismiss();
+    return true;
+}
+
 DeliverySettlement ScrobbleDeliveryStore::settleDeliveredImpl(const QString &destination, const QStringList &ids,
-                                                              bool requireAllPresent, int *settledCount)
+                                                              bool requireAllPresent, int *settledCount,
+                                                              std::optional<qint64> expectedQueueEpoch)
 {
     if (settledCount) *settledCount = 0;
     if (!m_ready || destination.isEmpty()) {
@@ -332,6 +475,18 @@ DeliverySettlement ScrobbleDeliveryStore::settleDeliveredImpl(const QString &des
     QSqlQuery query(m_db);
     if (!execute(query, QStringLiteral("BEGIN IMMEDIATE"))) return DeliverySettlement::Failed;
     auto rollback = qScopeGuard([&] { QSqlQuery(m_db).exec(QStringLiteral("ROLLBACK")); });
+
+    if (expectedQueueEpoch.has_value()) {
+        const auto currentEpoch = readQueueEpochInTx(epochGeneration(), destination);
+        if (!currentEpoch) {
+            m_error = currentEpoch.error();
+            SqlUtil::ErrorCapture::record(m_error);
+            return DeliverySettlement::Failed;
+        }
+        if (*currentEpoch != *expectedQueueEpoch) {
+            return DeliverySettlement::StaleEpoch;
+        }
+    }
 
     int updated = 0;
     int presentReady = 0;
@@ -381,9 +536,10 @@ DeliverySettlement ScrobbleDeliveryStore::settleDeliveredImpl(const QString &des
 }
 
 DeliverySettlement ScrobbleDeliveryStore::settleDelivered(const QString &destination, const QStringList &ids,
-                                                          int *settledCount)
+                                                          int *settledCount,
+                                                          std::optional<qint64> expectedQueueEpoch)
 {
-    return settleDeliveredImpl(destination, ids, /*requireAllPresent=*/false, settledCount);
+    return settleDeliveredImpl(destination, ids, /*requireAllPresent=*/false, settledCount, expectedQueueEpoch);
 }
 
 bool ScrobbleDeliveryStore::markSent(const QString &destination, const QStringList &ids)
@@ -430,6 +586,12 @@ int ScrobbleDeliveryStore::clearPending(const QString &destination)
             {m_generation, pendingAckKey(destination)})) {
         return -1;
     }
+    qint64 maxEpoch = 0;
+    {
+        const auto cur = readQueueEpochInTx(m_generation, destination);
+        if (!cur) { m_error = cur.error(); return -1; }
+        maxEpoch = std::max(maxEpoch, *cur);
+    }
     int bridgedCleared = 0;
     if (m_legacyBridge) {
         if (!execute(query, QStringLiteral("UPDATE scrobble_delivery SET ready=0 WHERE generation_id=?"
@@ -449,6 +611,21 @@ int ScrobbleDeliveryStore::clearPending(const QString &destination)
         }
         if (!execute(query, QStringLiteral("DELETE FROM scrobble_meta WHERE generation_id=? AND key=?"),
                 {legacyGeneration, pendingAckKey(destination)})) {
+            return -1;
+        }
+        const auto bridgedCur = readQueueEpochInTx(legacyGeneration, destination);
+        if (!bridgedCur) { m_error = bridgedCur.error(); return -1; }
+        maxEpoch = std::max(maxEpoch, *bridgedCur);
+    }
+    const QString nextEpoch = QString::number(maxEpoch + 1);
+    const QString epochKey = queueEpochKey(destination);
+    const QStringList epochGens = (m_legacyBridge && m_generation != legacyGeneration)
+        ? QStringList{m_generation, legacyGeneration}
+        : QStringList{m_generation};
+    for (const QString &gen : epochGens) {
+        if (!execute(query, QStringLiteral(R"(INSERT INTO scrobble_meta VALUES(?,?,?)
+                ON CONFLICT(generation_id,key) DO UPDATE SET value=excluded.value)"),
+                {gen, epochKey, nextEpoch})) {
             return -1;
         }
     }
@@ -476,6 +653,24 @@ int ScrobbleDeliveryStore::forgetDestination(const QString &destination)
     if (!execute(query, QStringLiteral("DELETE FROM scrobble_meta WHERE key=?"),
             {pendingAckKey(destination)})) {
         return -1;
+    }
+    const QStringList epochGens = (m_generation != legacyGeneration)
+        ? QStringList{m_generation, legacyGeneration}
+        : QStringList{m_generation};
+    qint64 maxEpoch = 0;
+    for (const QString &gen : epochGens) {
+        const auto cur = readQueueEpochInTx(gen, destination);
+        if (!cur) { m_error = cur.error(); return -1; }
+        maxEpoch = std::max(maxEpoch, *cur);
+    }
+    const QString nextEpoch = QString::number(maxEpoch + 1);
+    const QString epochKey = queueEpochKey(destination);
+    for (const QString &gen : epochGens) {
+        if (!execute(query, QStringLiteral(R"(INSERT INTO scrobble_meta VALUES(?,?,?)
+                ON CONFLICT(generation_id,key) DO UPDATE SET value=excluded.value)"),
+                {gen, epochKey, nextEpoch})) {
+            return -1;
+        }
     }
     return tx.commit() ? removed : -1;
 }
@@ -526,7 +721,10 @@ std::expected<std::optional<QString>, QString> ScrobbleDeliveryStore::tryMetaVal
             {m_generation, key})) {
         return std::unexpected(m_error);
     }
-    if (!query.next()) return std::nullopt;
+    if (!query.next()) {
+        if (query.lastError().isValid()) return std::unexpected(query.lastError().text());
+        return std::nullopt;
+    }
     return query.value(0).toString();
 }
 
@@ -608,8 +806,18 @@ QList<ScrobbleDeliveryStore::Listen> ScrobbleQueue::unsent(const QString &destin
     return found;
 }
 
+std::expected<qint64, QString> ScrobbleQueue::queueEpoch(const QString &destination) const
+{
+    if (destination.isEmpty()) return qint64(0);
+    if (m_bridge && m_bridge->isOpen()) return m_bridge->queueEpoch(destination);
+    if (m_delivery && m_delivery->isOpen()) return m_delivery->queueEpoch(destination);
+    if (m_legacy && m_legacy->isOpen()) return m_legacy->queueEpoch(destination);
+    return std::unexpected(QStringLiteral("Scrobble store is not open"));
+}
+
 DeliverySettlement ScrobbleQueue::settleDelivered(const QString &destination, const QStringList &ids,
-                                                  int *settledCount, QStringList *remainingIds)
+                                                  int *settledCount, QStringList *remainingIds,
+                                                  std::optional<qint64> expectedQueueEpoch)
 {
     if (settledCount) *settledCount = 0;
     if (remainingIds) *remainingIds = ids;
@@ -640,7 +848,12 @@ DeliverySettlement ScrobbleQueue::settleDelivered(const QString &destination, co
     DeliverySettlement outcome = DeliverySettlement::Settled;
     if (!bridged.isEmpty()) {
         int count = 0;
-        const auto part = m_bridge->settleDelivered(destination, bridged, &count);
+        const auto part = m_bridge->settleDelivered(destination, bridged, &count, expectedQueueEpoch);
+        if (part == DeliverySettlement::StaleEpoch) {
+            if (settledCount) *settledCount = totalSettled;
+            if (remainingIds) remainingIds->clear();
+            return DeliverySettlement::StaleEpoch;
+        }
         if (part == DeliverySettlement::Failed) {
             if (settledCount) *settledCount = totalSettled;
             if (remainingIds) {
@@ -656,8 +869,13 @@ DeliverySettlement ScrobbleQueue::settleDelivered(const QString &destination, co
     if (!local.isEmpty()) {
         int count = 0;
         const auto part = m_delivery
-            ? m_delivery->settleDelivered(destination, local, &count)
-            : m_legacy->settleDelivered(destination, legacyIds, &count);
+            ? m_delivery->settleDelivered(destination, local, &count, expectedQueueEpoch)
+            : m_legacy->settleDelivered(destination, legacyIds, &count, expectedQueueEpoch);
+        if (part == DeliverySettlement::StaleEpoch) {
+            if (settledCount) *settledCount = totalSettled;
+            if (remainingIds) remainingIds->clear();
+            return DeliverySettlement::StaleEpoch;
+        }
         if (part == DeliverySettlement::Failed) {
             if (settledCount) *settledCount = totalSettled;
             if (remainingIds) *remainingIds = local;
@@ -707,48 +925,41 @@ int ScrobbleQueue::pendingCount(const QString &destination) const
 std::expected<std::optional<ScrobblePendingAck>, QString> ScrobbleQueue::loadPendingAck(const QString &destination) const
 {
     if (destination.isEmpty()) return std::nullopt;
-    const QString key = pendingAckKey(destination);
-    std::expected<std::optional<QString>, QString> raw = std::unexpected(QStringLiteral("Scrobble store is not open"));
-    if (m_delivery && m_delivery->isOpen()) {
-        raw = m_delivery->tryMetaValue(key);
-    } else if (m_bridge && m_bridge->isOpen()) {
-        raw = m_bridge->tryMetaValue(key);
-    } else if (m_legacy && m_legacy->isOpen()) {
-        raw = m_legacy->tryMetaValue(key);
-    }
-    if (!raw) return std::unexpected(raw.error());
-    if (!*raw || (*raw)->isEmpty()) return std::nullopt;
-    const auto parsed = parsePendingAck(**raw);
-    if (!parsed) return std::unexpected(parsed.error());
-    return *parsed;
+    if (m_bridge && m_bridge->isOpen()) return m_bridge->loadPendingAck(destination);
+    if (m_delivery && m_delivery->isOpen()) return m_delivery->loadPendingAck(destination);
+    if (m_legacy && m_legacy->isOpen()) return m_legacy->loadPendingAck(destination);
+    return std::unexpected(QStringLiteral("Scrobble store is not open"));
 }
 
-bool ScrobbleQueue::savePendingAck(const QString &destination, const ScrobblePendingAck &ack)
+PendingAckWriteResult ScrobbleQueue::savePendingAck(const QString &destination, const ScrobblePendingAck &ack)
 {
-    if (destination.isEmpty() || ack.routeDigest.isEmpty() || ack.isEmpty()) return false;
-    if (!(m_delivery && m_delivery->isOpen()) && !(m_bridge && m_bridge->isOpen())
+    if (destination.isEmpty() || ack.routeDigest.isEmpty() || ack.queueEpoch < 0 || ack.isEmpty()) {
+        return PendingAckWriteResult::Failed;
+    }
+    if (!(m_bridge && m_bridge->isOpen()) && !(m_delivery && m_delivery->isOpen())
         && !(m_legacy && m_legacy->isOpen())) {
         ensureOpen();
     }
-    const QString key = pendingAckKey(destination);
-    const QString serialized = serializePendingAck(ack);
-    if (m_delivery && m_delivery->isOpen()) return m_delivery->setMetaValue(key, serialized);
-    if (m_bridge && m_bridge->isOpen()) return m_bridge->setMetaValue(key, serialized);
-    if (m_legacy && m_legacy->isOpen()) return m_legacy->setMetaValue(key, serialized);
-    return false;
+    if (m_bridge && m_bridge->isOpen()) return m_bridge->savePendingAck(destination, ack);
+    if (m_delivery && m_delivery->isOpen()) return m_delivery->savePendingAck(destination, ack);
+    if (m_legacy && m_legacy->isOpen()) return m_legacy->savePendingAck(destination, ack);
+    return PendingAckWriteResult::Failed;
 }
 
 bool ScrobbleQueue::clearPendingAck(const QString &destination)
 {
     if (destination.isEmpty()) return true;
-    if (!(m_delivery && m_delivery->isOpen()) && !(m_bridge && m_bridge->isOpen())
+    if (!(m_bridge && m_bridge->isOpen()) && !(m_delivery && m_delivery->isOpen())
         && !(m_legacy && m_legacy->isOpen())) {
         if (m_legacyFile.isEmpty() && m_deliveryPath.isEmpty()) return true;
         ensureOpen();
     }
-    const QString key = pendingAckKey(destination);
-    if (m_delivery && m_delivery->isOpen()) return m_delivery->removeMetaValue(key);
-    if (m_bridge && m_bridge->isOpen()) return m_bridge->removeMetaValue(key);
-    if (m_legacy && m_legacy->isOpen()) return m_legacy->removeMetaValue(key);
+    if (m_bridge && m_bridge->isOpen()) {
+        const bool clearedBridge = m_bridge->clearPendingAck(destination);
+        const bool clearedDelivery = !(m_delivery && m_delivery->isOpen()) || m_delivery->clearPendingAck(destination);
+        return clearedBridge && clearedDelivery;
+    }
+    if (m_delivery && m_delivery->isOpen()) return m_delivery->clearPendingAck(destination);
+    if (m_legacy && m_legacy->isOpen()) return m_legacy->clearPendingAck(destination);
     return false;
 }

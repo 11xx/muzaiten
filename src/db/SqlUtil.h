@@ -52,6 +52,7 @@ public:
     Savepoint &operator=(const Savepoint &) = delete;
     bool active() const { return m_active; }
     bool commit();
+    bool rollback();
 private:
     QSqlDatabase m_database;
     QString m_name;

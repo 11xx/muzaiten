@@ -105,6 +105,29 @@ bool Savepoint::commit()
     return true;
 }
 
+bool Savepoint::rollback()
+{
+    if (!m_active) return true;
+    SqlUtil::Query query(m_database);
+    if (!query.exec(QStringLiteral("ROLLBACK TO ") + m_name)) {
+        if (m_error != nullptr) *m_error = query.lastError().text();
+        return false;
+    }
+    if (!query.exec(QStringLiteral("RELEASE ") + m_name)) {
+        if (m_error != nullptr) *m_error = query.lastError().text();
+        return false;
+    }
+    m_active = false;
+    if (m_outerTransaction) {
+        if (!query.exec(QStringLiteral("ROLLBACK"))) {
+            if (m_error != nullptr) *m_error = query.lastError().text();
+            return false;
+        }
+        m_outerTransaction = false;
+    }
+    return true;
+}
+
 bool validateSchemaVersion(QSqlDatabase database, const QString &table,
                            const QString &key, int supported, QString *error)
 {

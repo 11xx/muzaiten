@@ -5,9 +5,11 @@
 #include <QString>
 #include <QStringList>
 
-#include <functional>
 #include <atomic>
+#include <functional>
 #include <memory>
+#include <mutex>
+#include <utility>
 
 // What testing a destination's address and credentials found.
 //
@@ -30,8 +32,46 @@ struct ScrobbleTestResult {
 
 Q_DECLARE_METATYPE(ScrobbleTestResult)
 
-using ScrobblePermit = std::shared_ptr<std::atomic_bool>;
-inline bool scrobbleCurrent(const ScrobblePermit &permit) { return !permit || permit->load(); }
+// Shared authorization gate for cross-thread scrobble and token-validation
+// dispatch. Revocation and request dispatch serialize on `mutex`, so no
+// request authorized by a permit can start after revoke() returns.
+struct ScrobblePermitState final {
+    std::mutex mutex;
+    std::atomic_bool active{true};
+
+    bool current() const noexcept { return active.load(std::memory_order_acquire); }
+
+    void revoke() noexcept
+    {
+        std::lock_guard lock(mutex);
+        active.store(false, std::memory_order_release);
+    }
+
+    template <typename Fn>
+    bool dispatchIfCurrent(Fn &&fn)
+    {
+        std::lock_guard lock(mutex);
+        if (!active.load(std::memory_order_acquire)) {
+            return false;
+        }
+        std::forward<Fn>(fn)();
+        return true;
+    }
+};
+
+using ScrobblePermit = std::shared_ptr<ScrobblePermitState>;
+inline ScrobblePermit makeScrobblePermit() { return std::make_shared<ScrobblePermitState>(); }
+inline bool scrobbleCurrent(const ScrobblePermit &permit) { return !permit || permit->current(); }
+inline void revokeScrobblePermit(const ScrobblePermit &permit) { if (permit) permit->revoke(); }
+template <typename Fn>
+inline bool scrobbleDispatchIfCurrent(const ScrobblePermit &permit, Fn &&fn)
+{
+    if (!permit) {
+        std::forward<Fn>(fn)();
+        return true;
+    }
+    return permit->dispatchIfCurrent(std::forward<Fn>(fn));
+}
 
 // One place a listen can be delivered to. Two destinations are reserved and
 // always present: Last.fm and the official ListenBrainz service. Beyond those,

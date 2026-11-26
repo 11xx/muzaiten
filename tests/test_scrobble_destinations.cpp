@@ -266,7 +266,10 @@ void ScrobbleDestinationsTest::orphanTokenKeysExcludeLoadedDestinations()
 
     const QString validKey = tokenSettingKey(validId);
     const QString discardedKey = tokenSettingKey(discardedId);
-    QCOMPARE(orphanTokenKeys({validKey, discardedKey, QStringLiteral("listenbrainz.token")}, loaded),
+    const QString tokenShapedUnrelated = customTokenSettingPrefix() + validId + QStringLiteral(".backup.token");
+    const QString reservedShaped = customTokenSettingPrefix() + lastFmId() + QStringLiteral(".token");
+    QCOMPARE(orphanTokenKeys({validKey, discardedKey, tokenShapedUnrelated, reservedShaped,
+                              QStringLiteral("listenbrainz.token")}, loaded),
              QStringList{discardedKey});
 }
 
