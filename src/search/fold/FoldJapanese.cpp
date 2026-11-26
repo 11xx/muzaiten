@@ -530,9 +530,22 @@ void foldHan(const Unit *u, qsizetype n, int style, int variant, const Context &
             return;
         }
 
-        // Tied bidirectional paths keep backward matching primary while spending
-        // the full global pinyin cap (64) on distinct readings, preserving uniform
-        // forms from both segmentations before filling remaining combinations.
+        if (!ctx.pinyin || !ctx.pinyin->expandTied) {
+            if (ctx.pinyin && ctx.pinyin->counting && !ctx.pinyin->hasTiedSpan) {
+                for (qsizetype i = 0; i < backward.size(); ++i) {
+                    if (!sameSegment(forward[i], backward[i])) {
+                        ctx.pinyin->hasTiedSpan = true;
+                        break;
+                    }
+                }
+            }
+            for (const WordSegment &segment : backward) emitSegmentWithPlan(segment);
+            return;
+        }
+
+        // Expanded pass for tied bidirectional segmentations: collect distinct
+        // backward readings first (primaryCount), then forward-path readings up
+        // to the 64-form pinyin cap so Pass 2 can spend leftover budget on them.
         constexpr qsizetype kMaxDistinctSpanOptions = 64;
         constexpr int kMaxWeightedAttemptsPerSide = 256;
         for (qsizetype fi = 0, bi = 0; fi < forward.size() && bi < backward.size();) {
@@ -576,19 +589,13 @@ void foldHan(const Unit *u, qsizetype n, int style, int variant, const Context &
                 emitWeightedSpanChoices(fMeta.radices, kMaxWeightedAttemptsPerSide,
                                         [&](const auto &c) { return addOption(true, c); });
             }
-            const bool collapseMultiPos = bMeta.radices.size() > 1;
-            const bool useExpandedSpan = forwardAdded
-                && (!collapseMultiPos || !ctx.pinyin || ctx.pinyin->allowMultiPosTiedCollapse);
-            if (!useExpandedSpan) {
+            if (!forwardAdded) {
                 for (qsizetype k = bi; k < bEnd; ++k) emitSegmentWithPlan(backward[k]);
             } else {
                 int pick = 0;
-                if (ctx.pinyin) {
-                    if (ctx.pinyin->counting && collapseMultiPos) ctx.pinyin->hasMultiPosTiedSpan = true;
-                    ctx.pinyin->position(int(options.size()), u[backward[bi].first].src, primaryCount);
-                    if (!ctx.pinyin->counting) pick = ctx.pinyin->choice(variant);
-                }
-                if (!ctx.pinyin || !ctx.pinyin->counting) {
+                ctx.pinyin->position(int(options.size()), u[backward[bi].first].src, primaryCount);
+                if (!ctx.pinyin->counting) pick = ctx.pinyin->choice(variant);
+                if (!ctx.pinyin->counting) {
                     const SpanOption &selected = options[pick];
                     const WordSegment *segs = selected.useForward ? forward.data() + fi : backward.data() + bi;
                     const qsizetype segCount = selected.useForward ? (fEnd - fi) : (bEnd - bi);

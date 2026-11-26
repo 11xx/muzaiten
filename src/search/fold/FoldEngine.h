@@ -325,25 +325,11 @@ struct PinyinPlan {
     QVector<int> sourceRuns;
     QVector<QVector<std::uint8_t>> choices;
     std::uint64_t product = 1;
-    int primaryChoicesCount = 0;
     int cursor = 0;
     bool counting = false;
     bool capped = false;
-    bool allowMultiPosTiedCollapse = true;
-    bool hasMultiPosTiedSpan = false;
-
-    void resetForRecount()
-    {
-        radices.clear();
-        primaryRadices.clear();
-        runs.clear();
-        choices.clear();
-        product = 1;
-        primaryChoicesCount = 0;
-        cursor = 0;
-        capped = false;
-        hasMultiPosTiedSpan = false;
-    }
+    bool expandTied = false;
+    bool hasTiedSpan = false;
 
     void position(int radix, int source, int primaryRadix = 0)
     {

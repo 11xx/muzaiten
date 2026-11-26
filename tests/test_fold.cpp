@@ -866,6 +866,20 @@ private slots:
         // Tied-forward reading must still appear in the remaining slots.
         QVERIFY(hanHangulForms.contains(QStringLiteral("yinyueguandoudoudoudoudouhangeul")));
         QVERIFY(hanHangulForms.contains(QStringLiteral("yinyueguandoudoudoudoudouhangul")));
+
+        // Mixed Han + Hangul with a multi-position tied Han span below the
+        // 64-pinyin cap must keep Pass 1's exact uncollapsed choice order so
+        // every established mixed-script reading survives under the 128 cap.
+        const QString tiedMultiScript = QString::fromUtf8("音樂觀都都喁喁喁行신라");
+        const QVector<Fold::FoldResult> tiedMultiAll = Fold::foldAll(tiedMultiScript);
+        QCOMPARE(tiedMultiAll.size(), 128);
+        QSet<QString> tiedMultiForms;
+        for (const Fold::FoldResult &f : tiedMultiAll) tiedMultiForms.insert(f.text);
+        QCOMPARE(tiedMultiForms.size(), 128);
+        // Weight-2 primary choices across 都/喁/行 paired with Hangul styles must survive.
+        QVERIFY(tiedMultiForms.contains(QStringLiteral("yinleguanduduyongyuyuxingsinra")));
+        QVERIFY(tiedMultiForms.contains(QStringLiteral("yinleguanduduyongyuyuxingsilla")));
+        QVERIFY(tiedMultiForms.contains(QStringLiteral("yinleguanduduyongyuyuxingshinra")));
     }
 };
 

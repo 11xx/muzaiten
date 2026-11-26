@@ -542,85 +542,21 @@ QVector<QVector<std::uint8_t>> orderedChoices(const QVector<int> &radices, int l
 void prepareChoices(PinyinPlan &plan)
 {
     constexpr std::uint64_t limit = 64;
-    std::uint64_t primaryProduct = 1;
-    for (qsizetype i = 0; i < plan.radices.size(); ++i) {
-        const std::uint64_t radix = std::uint64_t(plan.radices[i]);
-        const std::uint64_t primary = std::uint64_t(plan.primaryRadices[i]);
-        if (plan.product > UINT64_MAX / radix) plan.product = UINT64_MAX;
-        else plan.product *= radix;
-        if (primaryProduct > UINT64_MAX / primary) primaryProduct = UINT64_MAX;
-        else primaryProduct *= primary;
+    for (int radix : plan.radices) {
+        if (plan.product > UINT64_MAX / std::uint64_t(radix)) plan.product = UINT64_MAX;
+        else plan.product *= std::uint64_t(radix);
     }
     plan.capped = plan.product > limit;
-    if (plan.primaryRadices == plan.radices && !plan.capped) {
+    if (!plan.capped) {
         plan.choices = orderedChoices(plan.radices, int(plan.product), false);
-        plan.primaryChoicesCount = int(plan.choices.size());
         return;
     }
-    const auto appendAlternateChoices = [&] {
-        if (plan.choices.size() >= int(limit) || plan.primaryRadices == plan.radices) return;
-        const auto appendIfNew = [&](const QVector<std::uint8_t> &candidate) -> bool {
-            if (plan.choices.size() >= int(limit)) return false;
-            if (!plan.choices.contains(candidate)) plan.choices.append(candidate);
-            return plan.choices.size() < int(limit);
-        };
-        const int maxRadix = std::ranges::max(plan.radices);
-        for (int k = 1; k < maxRadix && plan.choices.size() < int(limit); ++k) {
-            QVector<std::uint8_t> uniform(plan.radices.size(), 0);
-            for (qsizetype at = 0; at < plan.radices.size(); ++at) {
-                uniform[at] = std::uint8_t(k < plan.radices[at] ? k : 0);
-            }
-            if (!appendIfNew(uniform)) return;
-        }
-        // Also prioritize flipping every tied span to its first alternate reading.
-        {
-            QVector<std::uint8_t> allFirstAlt(plan.radices.size(), 0);
-            for (qsizetype at = 0; at < plan.radices.size(); ++at) {
-                allFirstAlt[at] = std::uint8_t(plan.primaryRadices[at] < plan.radices[at]
-                                                   ? plan.primaryRadices[at] : 0);
-            }
-            if (!appendIfNew(allFirstAlt)) return;
-        }
-        QVector<std::uint8_t> choice(plan.radices.size(), 0);
-        const auto visit = [&](const auto &self, int at, int remaining) -> void {
-            if (plan.choices.size() >= int(limit)) return;
-            if (at == plan.radices.size()) {
-                if (remaining == 0) appendIfNew(choice);
-                return;
-            }
-            if (remaining > 0) {
-                for (int reading = 1; reading < plan.radices[at] && plan.choices.size() < int(limit); ++reading) {
-                    choice[at] = std::uint8_t(reading);
-                    self(self, at + 1, remaining - 1);
-                }
-            }
-            choice[at] = 0;
-            self(self, at + 1, remaining);
-        };
-        for (int weight = 1; weight <= plan.radices.size() && plan.choices.size() < int(limit); ++weight) {
-            std::fill(choice.begin(), choice.end(), std::uint8_t(0));
-            visit(visit, 0, weight);
-        }
-    };
-    if (primaryProduct <= limit) {
-        // Reserve every established full-title choice first (even when total
-        // product fits under the 64-form cap) so mixed-script combinations
-        // never evict base readings under the 128-form budget, then append
-        // deduplicated alternate-path combinations.
-        plan.choices = orderedChoices(plan.primaryRadices, int(primaryProduct), false);
-        plan.primaryChoicesCount = int(plan.choices.size());
-        appendAlternateChoices();
-        return;
-    }
-    // Above the cap, compute per-run pairings strictly from primaryRadices so
-    // tied alternate readings never shift cross-run pairing or evict established
-    // forms, then spend any leftover slots on deduplicated alternates.
     int runCount = 0;
     for (int run : plan.runs) runCount = std::max(runCount, run + 1);
     QVector<QVector<int>> runRadices(runCount);
     QVector<QVector<int>> runPositions(runCount);
-    for (int i = 0; i < plan.primaryRadices.size(); ++i) {
-        runRadices[plan.runs[i]].append(plan.primaryRadices[i]);
+    for (int i = 0; i < plan.radices.size(); ++i) {
+        runRadices[plan.runs[i]].append(plan.radices[i]);
         runPositions[plan.runs[i]].append(i);
     }
     QVector<QVector<QVector<std::uint8_t>>> runChoices;
@@ -638,8 +574,70 @@ void prepareChoices(PinyinPlan &plan)
         }
         plan.choices.append(choice);
     }
-    plan.primaryChoicesCount = int(plan.choices.size());
-    appendAlternateChoices();
+}
+
+void prepareTiedAltChoices(PinyinPlan &plan, int budget)
+{
+    constexpr std::uint64_t limit = 64;
+    for (int radix : plan.radices) {
+        if (plan.product > UINT64_MAX / std::uint64_t(radix)) plan.product = UINT64_MAX;
+        else plan.product *= std::uint64_t(radix);
+    }
+    plan.capped = plan.product > limit;
+    if (budget <= 0 || plan.primaryRadices == plan.radices) return;
+
+    const int maxCandidates = std::min(128, budget * 2 + 16);
+    const auto usesAlternate = [&](const QVector<std::uint8_t> &candidate) {
+        for (qsizetype at = 0; at < candidate.size(); ++at) {
+            if (candidate[at] >= plan.primaryRadices[at]) return true;
+        }
+        return false;
+    };
+    const auto appendIfNew = [&](const QVector<std::uint8_t> &candidate) -> bool {
+        if (plan.choices.size() >= maxCandidates) return false;
+        if (usesAlternate(candidate) && !plan.choices.contains(candidate)) {
+            plan.choices.append(candidate);
+        }
+        return plan.choices.size() < maxCandidates;
+    };
+
+    // Prioritize flipping every tied span to its first forward-path reading,
+    // then the uniform all-second choice, then increasing Hamming weights.
+    {
+        QVector<std::uint8_t> allFirstAlt(plan.radices.size(), 0);
+        for (qsizetype at = 0; at < plan.radices.size(); ++at) {
+            allFirstAlt[at] = std::uint8_t(plan.primaryRadices[at] < plan.radices[at]
+                                               ? plan.primaryRadices[at] : 0);
+        }
+        if (!appendIfNew(allFirstAlt)) return;
+    }
+    {
+        QVector<std::uint8_t> allSecond(plan.radices.size(), 0);
+        for (qsizetype at = 0; at < plan.radices.size(); ++at) {
+            allSecond[at] = std::uint8_t(plan.radices[at] > 1 ? 1 : 0);
+        }
+        if (!appendIfNew(allSecond)) return;
+    }
+    QVector<std::uint8_t> choice(plan.radices.size(), 0);
+    const auto visit = [&](const auto &self, int at, int remaining) -> void {
+        if (plan.choices.size() >= maxCandidates) return;
+        if (at == plan.radices.size()) {
+            if (remaining == 0) appendIfNew(choice);
+            return;
+        }
+        if (remaining > 0) {
+            for (int reading = 1; reading < plan.radices[at] && plan.choices.size() < maxCandidates; ++reading) {
+                choice[at] = std::uint8_t(reading);
+                self(self, at + 1, remaining - 1);
+            }
+        }
+        choice[at] = 0;
+        self(self, at + 1, remaining);
+    };
+    for (int weight = 1; weight <= plan.radices.size() && plan.choices.size() < maxCandidates; ++weight) {
+        std::fill(choice.begin(), choice.end(), std::uint8_t(0));
+        visit(visit, 0, weight);
+    }
 }
 
 // Every distinct fold of `src`, primary first.
@@ -669,29 +667,16 @@ QVector<FoldResult> allFolds(const QString &src, bool withIndex, PinyinPlan *cen
         plan.counting = true;
         foldPass(src, chinese, false, seen, mask, &plan);
         plan.counting = false;
-        if (plan.hasMultiPosTiedSpan) {
-            std::uint64_t primaryProduct = 1;
-            for (int radix : plan.primaryRadices) {
-                if (primaryProduct > UINT64_MAX / std::uint64_t(radix)) primaryProduct = UINT64_MAX;
-                else primaryProduct *= std::uint64_t(radix);
-            }
-            if (primaryProduct > 64) {
-                plan.resetForRecount();
-                plan.allowMultiPosTiedCollapse = false;
-                seen = 0;
-                plan.counting = true;
-                foldPass(src, chinese, false, seen, mask, &plan);
-                plan.counting = false;
-            }
-        }
         prepareChoices(plan);
     }
-    const int primaryHanCount = 3 + std::max(1, plan.primaryChoicesCount);
-    const int totalHanCount = 3 + std::max(1, int(plan.choices.size()));
-    if (census) *census = plan;
-    const auto fold = [&](const Styles &styles, int variant = 0) {
+    const int basePinyinCount = std::max(1, int(plan.choices.size()));
+    const int hanCount = 3 + basePinyinCount;
+    const auto foldWith = [&](PinyinPlan *activePlan, const Styles &styles, int variant = 0) {
         std::uint32_t seen = 0;
-        return foldPass(src, styles, withIndex, seen, mask, &plan, variant);
+        return foldPass(src, styles, withIndex, seen, mask, activePlan, variant);
+    };
+    const auto fold = [&](const Styles &styles, int variant = 0) {
+        return foldWith(&plan, styles, variant);
     };
     const auto add = [&](Folded &&alt) {
         if (folds.size() >= 128) return;
@@ -700,11 +685,10 @@ QVector<FoldResult> allFolds(const QString &src, bool withIndex, PinyinPlan *cen
         if (!duplicate) folds.append({std::move(alt.text), std::move(alt.index)});
     };
 
-    // Pass 1: emit all established readings and their mixed-script combinations
-    // using only the primary Han choices so tied-forward alternates can never
-    // crowd out established forms under the 128-form cap.
-    const QVarLengthArray<Group, 8> groups = readingGroups(mask, primaryHanCount);
-    // The styles of each group that read this string differently from its others.
+    // Pass 1: emit all established single- and mixed-script readings using
+    // unexpanded primary Han segmentation so tied alternates never alter
+    // choice order or drop any established reading under the 64/128 caps.
+    const QVarLengthArray<Group, 8> groups = readingGroups(mask, hanCount);
     QVarLengthArray<QVarLengthArray<int, 4>, 8> distinct;
     QStringList hanSoloReadings;
     for (const Group &g : groups) {
@@ -738,7 +722,8 @@ QVector<FoldResult> allFolds(const QString &src, bool withIndex, PinyinPlan *cen
     }
 
     constexpr int combinationLimit = 16;
-    const auto enumerate = [&](const std::array<int, 32> &fixedStyles) {
+    const auto enumerate = [&](const std::array<int, 32> &fixedStyles, PinyinPlan *hanPlan = nullptr,
+                               int fixedHanVariant = -1) {
         int combinations = 1;
         for (qsizetype g = 0; g < groups.size(); ++g) {
             const int fixed = fixedStyles[unsigned(groups[g].group)];
@@ -746,6 +731,14 @@ QVector<FoldResult> allFolds(const QString &src, bool withIndex, PinyinPlan *cen
             if (combinations > combinationLimit / count) combinations = combinationLimit + 1;
             else if (combinations <= combinationLimit) combinations *= count;
         }
+
+        const auto runCombo = [&](Styles &styles, int variant) {
+            if (hanPlan) {
+                add(foldWith(hanPlan, styles, fixedHanVariant));
+            } else {
+                add(fold(styles, variant));
+            }
+        };
 
         if (combinations <= combinationLimit) {
             for (int index = 0; index < combinations; ++index) {
@@ -761,7 +754,7 @@ QVector<FoldResult> allFolds(const QString &src, bool withIndex, PinyinPlan *cen
                     assign(styles, groups[g].group, style, variant);
                     varied += style != 0;
                 }
-                if (varied >= 2) add(fold(styles, variant));
+                if (varied >= 2) runCombo(styles, variant);
             }
             return;
         }
@@ -782,7 +775,7 @@ QVector<FoldResult> allFolds(const QString &src, bool withIndex, PinyinPlan *cen
                 assign(styles, group.group, style, variant);
                 varied += style != 0;
             }
-            if (varied >= 2) add(fold(styles, variant));
+            if (varied >= 2) runCombo(styles, variant);
         }
     };
 
@@ -810,21 +803,35 @@ QVector<FoldResult> allFolds(const QString &src, bool withIndex, PinyinPlan *cen
         }
     }
 
-    // Pass 2: spend remaining budget (up to 128) on tied-forward Han readings
-    // and their mixed-script combinations.
-    if ((mask & maskOf(Script::Han)) && totalHanCount > primaryHanCount && folds.size() < 128) {
-        QVarLengthArray<int, 16> extraHanStyles;
-        for (int k = primaryHanCount; k < totalHanCount && folds.size() < 128; ++k) {
+    // Pass 2: if any Han run had a tied bidirectional segmentation, spend
+    // remaining pinyin (<= 64) and total (<= 128) budget on newly distinct
+    // tied-forward readings and their mixed-script combinations.
+    const int remainingPinyin = std::max(0, 64 - basePinyinCount);
+    if ((mask & maskOf(Script::Han)) && plan.hasTiedSpan && remainingPinyin > 0
+        && (folds.size() < 128 || census != nullptr)) {
+        PinyinPlan altPlan;
+        altPlan.sourceRuns = plan.sourceRuns;
+        altPlan.expandTied = true;
+        Styles chinese{};
+        chinese[unsigned(Script::Han)] = 3;
+        std::uint32_t seen = 0;
+        altPlan.counting = true;
+        foldPass(src, chinese, false, seen, mask, &altPlan);
+        altPlan.counting = false;
+        prepareTiedAltChoices(altPlan, remainingPinyin);
+
+        QVarLengthArray<int, 16> addedVariants;
+        for (int v = 0; v < altPlan.choices.size() && addedVariants.size() < remainingPinyin && folds.size() < 128; ++v) {
             Styles alone{};
-            int variant = 0;
-            assign(alone, Script::Han, k, variant);
-            Folded alt = fold(alone, variant);
+            int unused = 0;
+            assign(alone, Script::Han, 3, unused);
+            Folded alt = foldWith(&altPlan, alone, v);
             if (hanSoloReadings.contains(alt.text)) continue;
             hanSoloReadings.append(alt.text);
-            extraHanStyles.append(k);
+            addedVariants.append(v);
             add(std::move(alt));
         }
-        if (groups.size() >= 2 && !extraHanStyles.isEmpty() && folds.size() < 128) {
+        if (groups.size() >= 2 && !addedVariants.isEmpty() && folds.size() < 128) {
             QVarLengthArray<qsizetype, 8> otherAdditionalGroups;
             for (const qsizetype g : additionalGroups) {
                 if (groups[g].group != Script::Han) otherAdditionalGroups.append(g);
@@ -832,27 +839,39 @@ QVector<FoldResult> allFolds(const QString &src, bool withIndex, PinyinPlan *cen
             std::array<int, 32> fixedStyles;
             fixedStyles.fill(-1);
             const auto enumerateOtherAdditional = [&](const auto &self, qsizetype at,
-                                                      std::array<int, 32> &fixed) -> void {
+                                                      std::array<int, 32> &fixed, int altVariant) -> void {
                 if (folds.size() >= 128) return;
                 if (at == otherAdditionalGroups.size()) {
-                    enumerate(fixed);
+                    enumerate(fixed, &altPlan, altVariant);
                     return;
                 }
                 const qsizetype g = otherAdditionalGroups[at];
-                self(self, at + 1, fixed);
+                self(self, at + 1, fixed, altVariant);
                 for (qsizetype option = establishedSizes[g]; option < distinct[g].size() && folds.size() < 128; ++option) {
                     fixed[unsigned(groups[g].group)] = distinct[g][option];
-                    self(self, at + 1, fixed);
+                    self(self, at + 1, fixed, altVariant);
                 }
                 fixed[unsigned(groups[g].group)] = -1;
             };
-            for (const int style : extraHanStyles) {
+            for (const int altVariant : addedVariants) {
                 if (folds.size() >= 128) break;
-                fixedStyles[unsigned(Script::Han)] = style;
-                enumerateOtherAdditional(enumerateOtherAdditional, 0, fixedStyles);
+                fixedStyles[unsigned(Script::Han)] = 3;
+                enumerateOtherAdditional(enumerateOtherAdditional, 0, fixedStyles, altVariant);
             }
         }
+        if (census) {
+            *census = plan;
+            if (!addedVariants.isEmpty()) {
+                census->radices = altPlan.radices;
+                census->product = std::max(plan.product, altPlan.product);
+                census->capped = plan.capped || altPlan.capped;
+                census->choices.resize(basePinyinCount + int(addedVariants.size()));
+            }
+            return folds;
+        }
     }
+
+    if (census) *census = plan;
     return folds;
 }
 
