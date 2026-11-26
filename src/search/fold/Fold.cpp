@@ -552,8 +552,9 @@ void prepareChoices(PinyinPlan &plan)
         else primaryProduct *= primary;
     }
     plan.capped = plan.product > limit;
-    if (!plan.capped) {
+    if (plan.primaryRadices == plan.radices && !plan.capped) {
         plan.choices = orderedChoices(plan.radices, int(plan.product), false);
+        plan.primaryChoicesCount = int(plan.choices.size());
         return;
     }
     const auto appendAlternateChoices = [&] {
@@ -602,10 +603,12 @@ void prepareChoices(PinyinPlan &plan)
         }
     };
     if (primaryProduct <= limit) {
-        // Reserve every established full-title choice when the primary product
-        // fits within the global cap, then spend any remaining budget on
+        // Reserve every established full-title choice first (even when total
+        // product fits under the 64-form cap) so mixed-script combinations
+        // never evict base readings under the 128-form budget, then append
         // deduplicated alternate-path combinations.
         plan.choices = orderedChoices(plan.primaryRadices, int(primaryProduct), false);
+        plan.primaryChoicesCount = int(plan.choices.size());
         appendAlternateChoices();
         return;
     }
@@ -635,6 +638,7 @@ void prepareChoices(PinyinPlan &plan)
         }
         plan.choices.append(choice);
     }
+    plan.primaryChoicesCount = int(plan.choices.size());
     appendAlternateChoices();
 }
 
@@ -682,7 +686,8 @@ QVector<FoldResult> allFolds(const QString &src, bool withIndex, PinyinPlan *cen
         }
         prepareChoices(plan);
     }
-    const int hanCount = 3 + std::max(1, int(plan.choices.size()));
+    const int primaryHanCount = 3 + std::max(1, plan.primaryChoicesCount);
+    const int totalHanCount = 3 + std::max(1, int(plan.choices.size()));
     if (census) *census = plan;
     const auto fold = [&](const Styles &styles, int variant = 0) {
         std::uint32_t seen = 0;
@@ -695,9 +700,13 @@ QVector<FoldResult> allFolds(const QString &src, bool withIndex, PinyinPlan *cen
         if (!duplicate) folds.append({std::move(alt.text), std::move(alt.index)});
     };
 
-    const QVarLengthArray<Group, 8> groups = readingGroups(mask, hanCount);
+    // Pass 1: emit all established readings and their mixed-script combinations
+    // using only the primary Han choices so tied-forward alternates can never
+    // crowd out established forms under the 128-form cap.
+    const QVarLengthArray<Group, 8> groups = readingGroups(mask, primaryHanCount);
     // The styles of each group that read this string differently from its others.
     QVarLengthArray<QVarLengthArray<int, 4>, 8> distinct;
+    QStringList hanSoloReadings;
     for (const Group &g : groups) {
         QVarLengthArray<int, 4> styles{0};
         QStringList readings{folds.first().text};
@@ -711,19 +720,21 @@ QVector<FoldResult> allFolds(const QString &src, bool withIndex, PinyinPlan *cen
             styles.append(k);
             add(std::move(alt));
         }
+        if (g.group == Script::Han) hanSoloReadings = std::move(readings);
         distinct.append(styles);
     }
-    if (groups.size() < 2) return folds;
 
     QVarLengthArray<qsizetype, 8> establishedSizes;
     QVarLengthArray<qsizetype, 8> additionalGroups;
-    for (qsizetype g = 0; g < groups.size(); ++g) {
-        qsizetype establishedSize = 0;
-        for (const int style : distinct[g]) {
-            establishedSize += style < groups[g].establishedCount;
+    if (groups.size() >= 2) {
+        for (qsizetype g = 0; g < groups.size(); ++g) {
+            qsizetype establishedSize = 0;
+            for (const int style : distinct[g]) {
+                establishedSize += style < groups[g].establishedCount;
+            }
+            establishedSizes.append(establishedSize);
+            if (establishedSize < distinct[g].size()) additionalGroups.append(g);
         }
-        establishedSizes.append(establishedSize);
-        if (establishedSize < distinct[g].size()) additionalGroups.append(g);
     }
 
     constexpr int combinationLimit = 16;
@@ -775,27 +786,73 @@ QVector<FoldResult> allFolds(const QString &src, bool withIndex, PinyinPlan *cen
         }
     };
 
-    std::array<int, 32> fixedStyles;
-    fixedStyles.fill(-1);
-    enumerate(fixedStyles);
-    if (additionalGroups.isEmpty()) return folds;
+    if (groups.size() >= 2) {
+        std::array<int, 32> fixedStyles;
+        fixedStyles.fill(-1);
+        enumerate(fixedStyles);
+        if (!additionalGroups.isEmpty()) {
+            const auto enumerateAdditional = [&](const auto &self, qsizetype at, bool any,
+                                                 std::array<int, 32> &fixed) -> void {
+                if (at == additionalGroups.size()) {
+                    if (any) enumerate(fixed);
+                    return;
+                }
+                const qsizetype g = additionalGroups[at];
+                self(self, at + 1, any, fixed);
+                for (qsizetype option = establishedSizes[g]; option < distinct[g].size(); ++option) {
+                    const int style = distinct[g][option];
+                    fixed[unsigned(groups[g].group)] = style;
+                    self(self, at + 1, true, fixed);
+                }
+                fixed[unsigned(groups[g].group)] = -1;
+            };
+            enumerateAdditional(enumerateAdditional, 0, false, fixedStyles);
+        }
+    }
 
-    const auto enumerateAdditional = [&](const auto &self, qsizetype at, bool any,
-                                         std::array<int, 32> &fixed) -> void {
-        if (at == additionalGroups.size()) {
-            if (any) enumerate(fixed);
-            return;
+    // Pass 2: spend remaining budget (up to 128) on tied-forward Han readings
+    // and their mixed-script combinations.
+    if ((mask & maskOf(Script::Han)) && totalHanCount > primaryHanCount && folds.size() < 128) {
+        QVarLengthArray<int, 16> extraHanStyles;
+        for (int k = primaryHanCount; k < totalHanCount && folds.size() < 128; ++k) {
+            Styles alone{};
+            int variant = 0;
+            assign(alone, Script::Han, k, variant);
+            Folded alt = fold(alone, variant);
+            if (hanSoloReadings.contains(alt.text)) continue;
+            hanSoloReadings.append(alt.text);
+            extraHanStyles.append(k);
+            add(std::move(alt));
         }
-        const qsizetype g = additionalGroups[at];
-        self(self, at + 1, any, fixed);
-        for (qsizetype option = establishedSizes[g]; option < distinct[g].size(); ++option) {
-            const int style = distinct[g][option];
-            fixed[unsigned(groups[g].group)] = style;
-            self(self, at + 1, true, fixed);
+        if (groups.size() >= 2 && !extraHanStyles.isEmpty() && folds.size() < 128) {
+            QVarLengthArray<qsizetype, 8> otherAdditionalGroups;
+            for (const qsizetype g : additionalGroups) {
+                if (groups[g].group != Script::Han) otherAdditionalGroups.append(g);
+            }
+            std::array<int, 32> fixedStyles;
+            fixedStyles.fill(-1);
+            const auto enumerateOtherAdditional = [&](const auto &self, qsizetype at,
+                                                      std::array<int, 32> &fixed) -> void {
+                if (folds.size() >= 128) return;
+                if (at == otherAdditionalGroups.size()) {
+                    enumerate(fixed);
+                    return;
+                }
+                const qsizetype g = otherAdditionalGroups[at];
+                self(self, at + 1, fixed);
+                for (qsizetype option = establishedSizes[g]; option < distinct[g].size() && folds.size() < 128; ++option) {
+                    fixed[unsigned(groups[g].group)] = distinct[g][option];
+                    self(self, at + 1, fixed);
+                }
+                fixed[unsigned(groups[g].group)] = -1;
+            };
+            for (const int style : extraHanStyles) {
+                if (folds.size() >= 128) break;
+                fixedStyles[unsigned(Script::Han)] = style;
+                enumerateOtherAdditional(enumerateOtherAdditional, 0, fixedStyles);
+            }
         }
-        fixed[unsigned(groups[g].group)] = -1;
-    };
-    enumerateAdditional(enumerateAdditional, 0, false, fixedStyles);
+    }
     return folds;
 }
 

@@ -325,6 +325,7 @@ struct PinyinPlan {
     QVector<int> sourceRuns;
     QVector<QVector<std::uint8_t>> choices;
     std::uint64_t product = 1;
+    int primaryChoicesCount = 0;
     int cursor = 0;
     bool counting = false;
     bool capped = false;
@@ -338,6 +339,7 @@ struct PinyinPlan {
         runs.clear();
         choices.clear();
         product = 1;
+        primaryChoicesCount = 0;
         cursor = 0;
         capped = false;
         hasMultiPosTiedSpan = false;

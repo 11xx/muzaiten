@@ -842,6 +842,30 @@ private slots:
         for (const Fold::FoldResult &f : unspacedSevenAll) unspacedSevenForms.insert(f.text);
         QCOMPARE(unspacedSevenForms.size(), 65);
         QVERIFY(unspacedSevenForms.contains(QStringLiteral("dudoudouyu") + QStringLiteral("yuyu").repeated(3)));
+
+        // Mixed Han + Hangul titles under the 128-form cap must preserve every
+        // established base Han x Hangul combination before spending leftover
+        // slots on tied-forward Han readings and their combinations.
+        const QString mixedHanHangul = QString::fromUtf8("音樂觀都都都都都한글");
+        const QVector<Fold::FoldResult> hanHangulAll = Fold::foldAll(mixedHanHangul);
+        QCOMPARE(hanHangulAll.size(), 128);
+        QSet<QString> hanHangulForms;
+        for (const Fold::FoldResult &f : hanHangulAll) hanHangulForms.insert(f.text);
+        QCOMPARE(hanHangulForms.size(), 128);
+        // Every established 32x2 base combination (hangeul & hangul) must survive.
+        for (const QString &hg : {QStringLiteral("hangeul"), QStringLiteral("hangul")}) {
+            for (int mask = 0; mask < 32; ++mask) {
+                QString expected = QStringLiteral("yinleguan");
+                for (int bit = 0; bit < 5; ++bit) {
+                    expected += ((mask >> bit) & 1) ? QStringLiteral("du") : QStringLiteral("dou");
+                }
+                expected += hg;
+                QVERIFY2(hanHangulForms.contains(expected), qPrintable(expected));
+            }
+        }
+        // Tied-forward reading must still appear in the remaining slots.
+        QVERIFY(hanHangulForms.contains(QStringLiteral("yinyueguandoudoudoudoudouhangeul")));
+        QVERIFY(hanHangulForms.contains(QStringLiteral("yinyueguandoudoudoudoudouhangul")));
     }
 };
 
