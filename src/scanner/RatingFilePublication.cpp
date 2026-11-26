@@ -228,7 +228,8 @@ private:
 
 }
 
-std::expected<RatingFilePublication, QString> RatingFilePublication::prepare(const CoreRatingStage &stage)
+std::expected<RatingFilePublication, QString> RatingFilePublication::prepare(const CoreRatingStage &stage,
+    domain::RatingPublicationProof::DirectoryMountStatFn statNode)
 {
     RatingFilePublication pending;
     pending.sourcePath = stage.claim().path;
@@ -246,7 +247,7 @@ std::expected<RatingFilePublication, QString> RatingFilePublication::prepare(con
     pending.parentInode = parent->st_ino;
     if (!stage.rootPath().empty()) {
         if (auto mounts = observeNestedMounts(stage.rootPath(), pending.sourcePath,
-                pending.parentDevice, pending.parentInode)) {
+                pending.parentDevice, pending.parentInode, statNode)) {
             pending.nestedMountsObserved = true;
             pending.nestedMounts = std::move(*mounts);
         } else if (!verifyAnchoredParent(stage.rootPath(), pending.sourcePath,

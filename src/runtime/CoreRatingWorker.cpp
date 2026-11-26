@@ -61,6 +61,7 @@ struct Settled {
     std::string preservedOriginal = {};
     std::shared_ptr<const RatingPublicationRead> read = {};
     bool rootUnreachable = false;
+    std::string deferReason = {};
 };
 
 Settled verifyFile(const CorePath &corePath, std::int64_t intent, const RatingFilePublication &publication,
@@ -106,7 +107,13 @@ Settled verifyFile(const CorePath &corePath, std::int64_t intent, const RatingFi
     Track track;
     MetadataBlob::FullMetadata metadata;
     const auto &expected = publication.preparedFile();
-    const auto actual = TagReader().readObserved(publication.path(), expected.signature, track, metadata);
+    bool readInconclusive = false;
+    const auto actual = TagReader().readObserved(publication.path(), expected.signature, track, metadata,
+        false, &readInconclusive);
+    if (!actual && readInconclusive) {
+        return {RatingFilePublication::State::Retry, false, {}, {}, false,
+            "Could not verify published audio file; deferring rating settlement"};
+    }
     if (!actual || actual != verified || muzaiten::observeFileRating(metadata).fields != publication.expectedFields()) {
         if (!rootReachable())
             return {RatingFilePublication::State::Retry, false, {}, {}, true};
@@ -317,9 +324,11 @@ void CoreRatingWorker::verify(std::int64_t intent, std::string attempt, std::sha
             std::move(confirmedRoots), allowOfflineRoot);
     },
         [this, intent, attempt, proof, operation](Settled result) {
-            if (result.rootUnreachable) {
-                return deferJournal(intent,
-                    {CoreErrorCode::StaleRevision, "Rating scan root is currently unavailable"});
+            if (result.rootUnreachable || !result.deferReason.empty()) {
+                return deferJournal(intent, {CoreErrorCode::StaleRevision,
+                    result.deferReason.empty()
+                        ? std::string("Rating scan root is currently unavailable")
+                        : std::move(result.deferReason)});
             }
             const auto verdict = result.state;
             using Result = Publication::State;

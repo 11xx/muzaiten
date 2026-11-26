@@ -11,7 +11,8 @@ class RatingFilePublication : private domain::RatingPublicationProof {
 public:
     enum class State { Matching, Published, Unchanged, Retry, Conflict, Blocked };
 
-    static std::expected<RatingFilePublication, QString> prepare(const CoreRatingStage &stage);
+    static std::expected<RatingFilePublication, QString> prepare(const CoreRatingStage &stage,
+        domain::RatingPublicationProof::DirectoryMountStatFn statNode = nullptr);
     static std::expected<RatingFilePublication, QString> restore(const QByteArray &manifest);
 
     using RatingPublicationProof::manifest;

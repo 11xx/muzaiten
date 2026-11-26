@@ -35,10 +35,13 @@
 #include "domain/binding/LocalBindingRestore.h"
 
 #include <QApplication>
+#include <QBuffer>
 #include <QEventLoop>
 #include <QElapsedTimer>
 #include <QCryptographicHash>
 #include <QDir>
+#include <QImage>
+#include <QImageWriter>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -50,6 +53,8 @@
 #include <QTimer>
 #include <sqlite3.h>
 #include <taglib/fileref.h>
+#include <taglib/flacfile.h>
+#include <taglib/flacpicture.h>
 #include <taglib/tpropertymap.h>
 
 #include <algorithm>
@@ -8542,6 +8547,189 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     waitRatingIdle(runtime);
                     runtime.stop();
                 }
+
+                // Playable FLAC with large embedded artwork (> 9.5 MiB PNG PICTURE block)
+                // must decode cleanly during scans and recover interrupted published ratings
+                // to Published (12, 1) with side/original retired, while zero-frame FLACs
+                // (both 42-byte STREAMINFO-only and large-artwork zero-frame) stay rejected
+                // and budget-exhausted probes report Inconclusive rather than NoDecodableAudio.
+                {
+                    const auto artRoot = area + u"/large-artwork-root"_s;
+                    const auto artAlbum = artRoot + u"/album"_s;
+                    const auto cleanArt = qScopeGuard([&] { QDir(artRoot).removeRecursively(); });
+                    require(QDir().mkpath(artAlbum), "Could not create large-artwork regression root");
+
+                    QImage cover(1850, 1850, QImage::Format_RGB888);
+                    cover.fill(QColor(0x2a, 0x5c, 0x8f));
+                    QByteArray pngBytes;
+                    {
+                        QBuffer pngBuffer(&pngBytes);
+                        require(pngBuffer.open(QIODevice::WriteOnly), "Could not open PNG buffer for large artwork");
+                        QImageWriter writer(&pngBuffer, "png");
+                        writer.setCompression(0);
+                        require(writer.write(cover), "Could not encode uncompressed PNG for large artwork");
+                    }
+                    require(pngBytes.size() > 9 * 1024 * 1024 + 512 * 1024,
+                        "Synthetic embedded PNG artwork must exceed 9.5 MiB");
+
+                    const auto largeCoverFlac = makeRated(artAlbum, u"large-cover.flac"_s, "Large Cover Track", "1");
+                    {
+                        TagLib::FLAC::File flacFile(QFile::encodeName(largeCoverFlac).constData());
+                        require(flacFile.isValid(), "Could not open FLAC fixture to embed large PNG cover");
+                        auto *pic = new TagLib::FLAC::Picture();
+                        pic->setType(TagLib::FLAC::Picture::FrontCover);
+                        pic->setMimeType("image/png");
+                        pic->setWidth(cover.width());
+                        pic->setHeight(cover.height());
+                        pic->setColorDepth(24);
+                        pic->setData(TagLib::ByteVector(pngBytes.constData(),
+                            static_cast<unsigned int>(pngBytes.size())));
+                        flacFile.addPicture(pic);
+                        require(flacFile.save(), "Could not save FLAC fixture with > 9.5 MiB PICTURE block");
+                    }
+                    require(QFileInfo(largeCoverFlac).size() > 9 * 1024 * 1024 + 512 * 1024,
+                        "Large-cover FLAC file size did not exceed 9.5 MiB");
+                    {
+                        const int fd = ::open(QFile::encodeName(largeCoverFlac).constData(), O_RDONLY | O_CLOEXEC);
+                        require(fd >= 0, "Could not open large-cover FLAC for frame probe");
+                        const auto closeFd = qScopeGuard([&] { close(fd); });
+                        require(d::RatingPublicationProof::hasDecodableAudioFrame(fd, "large-cover.flac"),
+                            "hasDecodableAudioFrame rejected playable FLAC with > 9.5 MiB embedded artwork");
+                        require(d::RatingPublicationProof::probeDecodableAudioFrame(fd, "large-cover.flac")
+                            == d::RatingPublicationProof::AudioFrameProbeResult::Decodable,
+                            "probeDecodableAudioFrame did not return Decodable for large-cover FLAC");
+                        require(d::RatingPublicationProof::probeDecodableAudioFrame(fd, "large-cover.flac", 16)
+                            == d::RatingPublicationProof::AudioFrameProbeResult::Inconclusive,
+                            "probeDecodableAudioFrame did not return Inconclusive when read budget was exhausted");
+                    }
+
+                    // Multi-picture FLAC exceeding 32 MiB of embedded artwork must also probe cleanly.
+                    const auto hugeCoverFlac = area + u"/huge-cover-32mb.flac"_s;
+                    const auto cleanHuge = qScopeGuard([&] { QFile::remove(hugeCoverFlac); });
+                    require(QFile::copy(largeCoverFlac, hugeCoverFlac), "Could not clone large-cover FLAC");
+                    {
+                        TagLib::FLAC::File flacFile(QFile::encodeName(hugeCoverFlac).constData());
+                        require(flacFile.isValid(), "Could not open 32 MiB artwork test FLAC");
+                        for (int extra = 0; extra < 3; ++extra) {
+                            auto *pic = new TagLib::FLAC::Picture();
+                            pic->setType(TagLib::FLAC::Picture::BackCover);
+                            pic->setMimeType("image/png");
+                            pic->setWidth(cover.width());
+                            pic->setHeight(cover.height());
+                            pic->setColorDepth(24);
+                            pic->setData(TagLib::ByteVector(pngBytes.constData(),
+                                static_cast<unsigned int>(pngBytes.size())));
+                            flacFile.addPicture(pic);
+                        }
+                        require(flacFile.save(), "Could not save > 32 MiB multi-PICTURE FLAC");
+                    }
+                    require(QFileInfo(hugeCoverFlac).size() > 32 * 1024 * 1024,
+                        "Multi-PICTURE FLAC did not exceed 32 MiB");
+                    {
+                        const int fd = ::open(QFile::encodeName(hugeCoverFlac).constData(), O_RDONLY | O_CLOEXEC);
+                        require(fd >= 0, "Could not open > 32 MiB artwork FLAC for probe");
+                        const auto closeFd = qScopeGuard([&] { close(fd); });
+                        require(d::RatingPublicationProof::hasDecodableAudioFrame(fd, "huge-cover-32mb.flac"),
+                            "hasDecodableAudioFrame rejected playable FLAC with > 32 MiB embedded artwork");
+                    }
+
+                    // Negative control: > 9.5 MiB PICTURE block with zero audio frames must still be rejected.
+                    const auto artZeroFrameFlac = area + u"/large-cover-zero-frames.flac"_s;
+                    const auto cleanArtZero = qScopeGuard([&] { QFile::remove(artZeroFrameFlac); });
+                    {
+                        QByteArray noAudio = zeroFrameFlacBytes;
+                        noAudio[4] = 0x00; // STREAMINFO is not the last metadata block.
+                        const quint32 picLen = static_cast<quint32>(pngBytes.size());
+                        const char picHdr[4] = {
+                            char(0x86),
+                            char((picLen >> 16) & 0xffu),
+                            char((picLen >> 8) & 0xffu),
+                            char(picLen & 0xffu),
+                        };
+                        QFile out(artZeroFrameFlac);
+                        require(out.open(QIODevice::WriteOnly | QIODevice::Truncate)
+                            && out.write(noAudio) == noAudio.size()
+                            && out.write(picHdr, 4) == 4
+                            && out.write(pngBytes) == pngBytes.size(),
+                            "Could not write large-artwork zero-frame FLAC fixture");
+                    }
+                    {
+                        const int fd = ::open(QFile::encodeName(artZeroFrameFlac).constData(), O_RDONLY | O_CLOEXEC);
+                        require(fd >= 0, "Could not open large-artwork zero-frame FLAC for probe");
+                        const auto closeFd = qScopeGuard([&] { close(fd); });
+                        require(d::RatingPublicationProof::probeDecodableAudioFrame(fd, "large-cover-zero-frames.flac")
+                            == d::RatingPublicationProof::AudioFrameProbeResult::NoDecodableAudio,
+                            "probeDecodableAudioFrame did not reject large-artwork zero-frame FLAC");
+                    }
+
+                    // Normal native scan must capture the > 9.5 MiB artwork FLAC with zero ops_file_failure.
+                    {
+                        ScanRuntime runtime(profile, generation);
+                        const auto scanRes = runtime.scan(artRoot);
+                        require(scanRes.error.isEmpty() && scanRes.enumerated == 1,
+                            "Normal native scan failed to enumerate playable FLAC with > 9.5 MiB embedded artwork");
+                        runtime.stop();
+                    }
+                    {
+                        const auto capState = coreSql(profile, generation,
+                            "SELECT p.present, p.pending, "
+                            "EXISTS(SELECT 1 FROM ops_file_capture c WHERE c.file_rid=p.file_rid), "
+                            "EXISTS(SELECT 1 FROM ops_file_failure f WHERE f.file_rid=p.file_rid) "
+                            "FROM ops_file_placement p JOIN ops_file_root r ON r.root=p.root "
+                            "WHERE r.absolute_path=?1 AND p.relative_path='album/large-cover.flac'",
+                            {artRoot.toStdString()});
+                        require(capState.size() == 1
+                            && capState[0][0] == std::string("1")
+                            && capState[0][1] == std::string("0")
+                            && capState[0][2] == std::string("1")
+                            && capState[0][3] == std::string("0"),
+                            "Large-artwork FLAC scan did not produce clean capture with zero ops_file_failure");
+                    }
+
+                    // Interrupt an 85 -> 87 rating publication after disk replacement and before
+                    // Core acknowledgement; restart must settle Published (12, 1) and retire side/original.
+                    std::int64_t artPubIntent = 0;
+                    QByteArray artPubDigest;
+                    {
+                        auto writer = open(path, d::DomainOpen::ExistingPair);
+                        const auto pOut = take(submit<d::CoreCommandOutcome>(*writer,
+                            ratingCommand(corePath, largeCoverFlac, id("edit"), 87)));
+                        artPubIntent = pOut.ratingTargets.front().id;
+                        const auto pAttempt = id("edit");
+                        take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{pAttempt,
+                            d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, artPubIntent, {}}, {}}));
+                        auto pStage = scanner::prepareCoreRatingMirror(corePath, artPubIntent, pAttempt, stageRoot);
+                        require(pStage.has_value(), "Could not prepare 87 rating mirror for > 9.5 MiB artwork FLAC");
+                        auto pPub = scanner::RatingFilePublication::prepare(*pStage);
+                        require(pPub.has_value() && pPub->hasStage(),
+                            "Could not prepare staged publication for > 9.5 MiB artwork FLAC");
+                        take(await<d::CoreResult<void>>([&](auto reply) {
+                            take(writer->recordRatingJournal(&*writer, pStage->claim(), pPub->manifest(), std::move(reply)));
+                        }));
+                        require(pPub->publish() == scanner::RatingFilePublication::State::Published,
+                            "Could not publish 87 rating to > 9.5 MiB artwork FLAC");
+                        artPubDigest = digest(largeCoverFlac);
+                        require(!QDir(artAlbum).entryList({u".muzaiten-rating-edit_*"_s}, QDir::Dirs | QDir::Hidden).isEmpty(),
+                            "Expected pending side/original before restarted recovery on > 9.5 MiB artwork FLAC");
+                    }
+                    {
+                        ScanRuntime runtime(profile, generation);
+                        runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+                        require(QTest::qWaitFor([&] {
+                            const auto row = queryIntent(artPubIntent);
+                            return row.size() == 1 && row[0][0] == std::string("12") && row[0][1] == std::string("1");
+                        }, 10000), "Interrupted 87 publication on > 9.5 MiB artwork FLAC did not recover to Published (12, 1)");
+                        waitRatingIdle(runtime);
+                        require(QDir(artAlbum).entryList({u".muzaiten-rating-edit_*"_s}, QDir::Dirs | QDir::Hidden).isEmpty(),
+                            "Recovered > 9.5 MiB artwork FLAC did not retire side/original");
+                        require(digest(largeCoverFlac) == artPubDigest,
+                            "Recovered > 9.5 MiB artwork FLAC altered published digest");
+                        TagLib::FileRef ref(QFile::encodeName(largeCoverFlac).constData(), false);
+                        require(!ref.isNull() && ref.file()->properties().value("RATING") == TagLib::StringList("87"),
+                            "Recovered > 9.5 MiB artwork FLAC did not preserve RATING 87");
+                        runtime.stop();
+                    }
+                }
             }
         }
 
@@ -10472,9 +10660,9 @@ int nestedMountRegression(const char *scratchPath)
     // unavailable-statx observations (mountIdMask == 0) on an unmounted same-filesystem bind mount
     // must defer intact journals and settle cleanly on rebind.
     {
-        auto zeroMountIdProbe = [](int dirFd) -> std::optional<d::RatingPublicationProof::DirectoryMountInfo> {
+        auto zeroMountIdProbe = [](int fd) -> std::optional<d::RatingPublicationProof::DirectoryMountInfo> {
             struct stat st {};
-            if (fstat(dirFd, &st) != 0 || !S_ISDIR(st.st_mode))
+            if (fstat(fd, &st) != 0 || (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode)))
                 return {};
             return d::RatingPublicationProof::DirectoryMountInfo{
                 static_cast<std::uint64_t>(st.st_dev), static_cast<std::uint64_t>(st.st_ino), 0, 0};
@@ -10830,6 +11018,430 @@ int nestedMountRegression(const char *scratchPath)
         }, 10000), "Ordinary file or subdirectory deletion on still-mounted or plain volume did not settle ExternalConflict");
         waitRatingIdle(runtime);
         runtime.stop();
+    }
+
+    // Exercise Control 5: a new same-filesystem bind mount placed over an ordinary
+    // album directory AFTER preparation (MNT1 count = 0) must defer intact 85 & 87
+    // ratings as (0, 0) rather than mistaking the covering mount for deletion, and
+    // settle cleanly once the covering bind mount is unmounted.
+    {
+        const QString coveredAlbum = library + u"/plain-covered"_s;
+        const QString coverSource = rootArea + u"/unrelated-samefs-cover"_s;
+        require(QDir().mkpath(coveredAlbum) && QDir().mkpath(coverSource),
+            "Could not create directories for post-preparation covering bind-mount regression");
+        {
+            QFile readme(coverSource + u"/README.txt"_s);
+            require(readme.open(QIODevice::WriteOnly) && readme.write("unrelated same-fs cover") > 0,
+                "Could not write cover README.txt");
+        }
+        const auto covMatch = makeNestedRated(coveredAlbum, u"cov-match.flac"_s, "Covered Match", "1");
+        const auto covPub = makeNestedRated(coveredAlbum, u"cov-pub.flac"_s, "Covered Pub", "2");
+        const auto covMatchDigest = digest(covMatch);
+        {
+            ScanRuntime runtime(profile, generation);
+            runtime.scan(library);
+            runtime.stop();
+        }
+        std::int64_t covMatchIntent = 0, covPubIntent = 0;
+        std::string covMatchAttempt, covPubAttempt;
+        QByteArray covPubDigest, covPubBackupDigest;
+        QByteArray covMatchManifest, covPubManifest;
+        QString covPubBackupPath;
+        {
+            auto writer = open(path, d::DomainOpen::ExistingPair);
+            covMatchIntent = stageNoOp(*writer, covMatch, covMatchAttempt);
+
+            const auto pOut = take(submit<d::CoreCommandOutcome>(*writer,
+                ratingCommand(corePath, covPub, id("edit"), 87)));
+            covPubIntent = pOut.ratingTargets.front().id;
+            covPubAttempt = id("edit");
+            take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{covPubAttempt,
+                d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, covPubIntent, {}}, {}}));
+            auto pStage = muzaiten::scanner::prepareCoreRatingMirror(corePath, covPubIntent, covPubAttempt, stageRoot);
+            require(pStage.has_value(), "Could not prepare post-prep-cover 87 mirror");
+            auto pPub = muzaiten::scanner::RatingFilePublication::prepare(*pStage);
+            require(pPub.has_value() && pPub->hasStage(), "Expected staged manifest for post-prep-cover 87");
+            covPubManifest = pPub->manifest();
+            const auto restoredCovPub = d::RatingPublicationProof::restore(covPubManifest);
+            require(restoredCovPub.has_value() && restoredCovPub->nestedMountsObserved
+                && restoredCovPub->nestedMounts.empty(),
+                "Expected MNT1 count=0 manifest on ordinary album before covering bind mount");
+            covPubBackupPath = QFile::decodeName(pPub->originalBackupPath().c_str());
+            take(await<d::CoreResult<void>>([&](auto reply) {
+                take(writer->recordRatingJournal(&*writer, pStage->claim(), covPubManifest, std::move(reply)));
+            }));
+            require(pPub->publish() == muzaiten::scanner::RatingFilePublication::State::Published,
+                "Could not publish post-prep-cover 87 fixture");
+            covPubDigest = digest(covPub);
+            covPubBackupDigest = digest(covPubBackupPath);
+        }
+        {
+            const auto dbPath = QDir(profile.profile().data).filePath(
+                u"generations/"_s + QString::fromStdString(generation.text()) + u"/core.sqlite"_s);
+            sqlite3 *raw = nullptr;
+            require(sqlite3_open_v2(QFile::encodeName(dbPath).constData(), &raw, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK,
+                "Cannot open Core SQLite to inspect covering-mount manifest");
+            const auto closeRaw = qScopeGuard([&] { sqlite3_close(raw); });
+            sqlite3_stmt *stmt = nullptr;
+            require(sqlite3_prepare_v2(raw, "SELECT manifest FROM ops_rating_publication WHERE intent=?1", -1, &stmt, nullptr) == SQLITE_OK,
+                sqlite3_errmsg(raw));
+            const auto fin = qScopeGuard([&] { sqlite3_finalize(stmt); });
+            require(sqlite3_bind_int64(stmt, 1, covMatchIntent) == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW,
+                "Missing stored manifest for post-prep-cover 85");
+            covMatchManifest = QByteArray(static_cast<const char *>(sqlite3_column_blob(stmt, 0)),
+                sqlite3_column_bytes(stmt, 0));
+            const QByteArray expectedTail("MNT1\0\0\0\0", 8);
+            require(covMatchManifest.endsWith(expectedTail) && covPubManifest.endsWith(expectedTail),
+                "Ordinary album manifests did not carry MNT1 count=0 before covering bind mount");
+        }
+
+        bool coverMounted = false;
+        const auto unmountCover = qScopeGuard([&] {
+            if (coverMounted) umount2(QFile::encodeName(coveredAlbum).constData(), 0);
+        });
+        require(mount(QFile::encodeName(coverSource).constData(), QFile::encodeName(coveredAlbum).constData(),
+            nullptr, MS_BIND, nullptr) == 0,
+            "Could not place same-filesystem bind mount over ordinary album after preparation");
+        coverMounted = true;
+        {
+            struct stat libNow {}, covNow {};
+            require(lstat(QFile::encodeName(library).constData(), &libNow) == 0
+                && libNow.st_dev == libStat.st_dev && libNow.st_ino == libStat.st_ino
+                && lstat(QFile::encodeName(coveredAlbum).constData(), &covNow) == 0
+                && covNow.st_dev == libStat.st_dev,
+                "Covering bind mount did not stay on same filesystem with unchanged root");
+            auto zeroProbe = [](int fd) -> std::optional<d::RatingPublicationProof::DirectoryMountInfo> {
+                struct stat st {};
+                if (fstat(fd, &st) != 0) return {};
+                return d::RatingPublicationProof::DirectoryMountInfo{
+                    static_cast<std::uint64_t>(st.st_dev), static_cast<std::uint64_t>(st.st_ino), 0, 0};
+            };
+            const auto restoredCovMatch = d::RatingPublicationProof::restore(covMatchManifest);
+            require(restoredCovMatch.has_value()
+                && !restoredCovMatch->scanRootReachable(library.toStdString(),
+                    std::to_string(libStat.st_dev), std::to_string(libStat.st_ino))
+                && !restoredCovMatch->scanRootReachable(library.toStdString(),
+                    std::to_string(libStat.st_dev), std::to_string(libStat.st_ino), {}, zeroProbe),
+                "scanRootReachable failed to defer a new same-filesystem bind mount over an album");
+        }
+        {
+            auto writer = open(path, d::DomainOpen::ExistingPair);
+            const auto directM = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
+                take(writer->settleRatingPublication(&*writer, covMatchIntent, covMatchAttempt,
+                    d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), false));
+            });
+            const auto directP = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
+                take(writer->settleRatingPublication(&*writer, covPubIntent, covPubAttempt,
+                    d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), true));
+            });
+            require(!directM && directM.error().code == d::CoreErrorCode::StaleRevision
+                && !directP && directP.error().code == d::CoreErrorCode::StaleRevision,
+                "Direct settlement bypassed covering same-filesystem bind mount over album");
+        }
+        {
+            ScanRuntime runtime(profile, generation);
+            runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+            waitRatingIdle(runtime);
+            const auto mRow = queryIntent(covMatchIntent);
+            const auto pRow = queryIntent(covPubIntent);
+            require(mRow.size() == 1 && mRow[0][0] == std::string("0") && mRow[0][1] == std::string("0")
+                && pRow.size() == 1 && pRow[0][0] == std::string("0") && pRow[0][1] == std::string("0"),
+                "Worker recovery finalized ExternalConflict under a newly placed same-fs bind mount");
+            runtime.stop();
+        }
+        require(umount2(QFile::encodeName(coveredAlbum).constData(), 0) == 0,
+            "Could not unmount covering same-filesystem bind mount");
+        coverMounted = false;
+        require(QFileInfo::exists(covPubBackupPath) && digest(covPubBackupPath) == covPubBackupDigest,
+            "Deferred covering-mount recovery disturbed underlying side/original");
+        {
+            ScanRuntime runtime(profile, generation);
+            runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+            runtime.scan(library);
+            require(QTest::qWaitFor([&] {
+                const auto mRow = queryIntent(covMatchIntent);
+                const auto pRow = queryIntent(covPubIntent);
+                return mRow.size() == 1 && mRow[0][0] == std::string("11") && mRow[0][1] == std::string("1")
+                    && pRow.size() == 1 && pRow[0][0] == std::string("12") && pRow[0][1] == std::string("1");
+            }, 10000), "Unmounting covering bind mount did not settle Matching (11, 1) and Published (12, 1)");
+            waitRatingIdle(runtime);
+            require(QDir(coveredAlbum).entryList({u".muzaiten-rating-edit_*"_s}, QDir::Dirs | QDir::Hidden).isEmpty(),
+                "Recovered album after unmounting covering bind mount did not retire side/original");
+            require(digest(covMatch) == covMatchDigest && digest(covPub) == covPubDigest,
+                "Recovered album after unmounting covering bind mount altered file digests");
+            TagLib::FileRef refM(QFile::encodeName(covMatch).constData(), false);
+            TagLib::FileRef refP(QFile::encodeName(covPub).constData(), false);
+            require(!refM.isNull() && refM.file()->properties().value("RATING") == TagLib::StringList("85")
+                && !refP.isNull() && refP.file()->properties().value("RATING") == TagLib::StringList("87"),
+                "Recovered album after unmounting covering bind mount did not preserve RATING 85 and 87");
+            runtime.stop();
+        }
+    }
+
+    // Exercise Control 6: file bind mount at a direct-child locator (library/rated-file-mount.flac)
+    // must record the file boundary in MNT1, defer (0, 0) while unmounted (exposing the empty
+    // underlying file), and settle Matching (11, 1) cleanly on rebind.
+    {
+        const QString fileBackingDir = rootArea + u"/file-mount-backing"_s;
+        require(QDir().mkpath(fileBackingDir), "Could not create file-mount backing dir");
+        const QString backingFlac = makeNestedRated(fileBackingDir, u"source.flac"_s, "File Bind Mount", "1");
+        const QString fileMountTarget = library + u"/rated-file-mount.flac"_s;
+        {
+            QFile emptyTarget(fileMountTarget);
+            require(emptyTarget.open(QIODevice::WriteOnly | QIODevice::Truncate),
+                "Could not create empty underlying file mount target");
+        }
+        struct stat underlyingFileStat {}, backingFileStat {};
+        require(lstat(QFile::encodeName(fileMountTarget).constData(), &underlyingFileStat) == 0
+            && lstat(QFile::encodeName(backingFlac).constData(), &backingFileStat) == 0
+            && backingFileStat.st_dev == libStat.st_dev
+            && backingFileStat.st_ino != underlyingFileStat.st_ino,
+            "File bind-mount fixture did not sit on same filesystem with distinct inode");
+
+        bool fileMounted = false;
+        const auto unmountFile = qScopeGuard([&] {
+            if (fileMounted) umount2(QFile::encodeName(fileMountTarget).constData(), 0);
+        });
+        require(mount(QFile::encodeName(backingFlac).constData(), QFile::encodeName(fileMountTarget).constData(),
+            nullptr, MS_BIND, nullptr) == 0,
+            "Could not bind-mount genuine FLAC over empty regular file at library/rated-file-mount.flac");
+        fileMounted = true;
+        const auto fileMountDigest = digest(fileMountTarget);
+        {
+            ScanRuntime runtime(profile, generation);
+            runtime.scan(library);
+            runtime.stop();
+        }
+        std::int64_t fileMountIntent = 0;
+        std::string fileMountAttempt;
+        QByteArray fileMountManifest;
+        {
+            auto writer = open(path, d::DomainOpen::ExistingPair);
+            const auto mOut = take(submit<d::CoreCommandOutcome>(*writer,
+                ratingCommand(corePath, fileMountTarget, id("edit"), 85)));
+            fileMountIntent = mOut.ratingTargets.front().id;
+            fileMountAttempt = id("edit");
+            take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{fileMountAttempt,
+                d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, fileMountIntent, {}}, {}}));
+            auto mStage = muzaiten::scanner::prepareCoreRatingMirror(corePath, fileMountIntent, fileMountAttempt, stageRoot);
+            require(mStage.has_value(), "Could not prepare 85 mirror for file bind mount");
+            auto mPub = muzaiten::scanner::RatingFilePublication::prepare(*mStage);
+            require(mPub.has_value() && !mPub->hasStage(), "Expected no-op manifest for file bind mount 85");
+            fileMountManifest = mPub->manifest();
+            const auto restored = d::RatingPublicationProof::restore(fileMountManifest);
+            require(restored.has_value()
+                && restored->nestedMountsObserved
+                && restored->nestedMounts.size() == 1
+                && restored->nestedMounts.front().relativePath == "rated-file-mount.flac"
+                && restored->nestedMounts.front().device == static_cast<std::uint64_t>(backingFileStat.st_dev)
+                && restored->nestedMounts.front().inode == static_cast<std::uint64_t>(backingFileStat.st_ino),
+                "File bind-mount manifest did not record the final file mount boundary in MNT1");
+            take(await<d::CoreResult<void>>([&](auto reply) {
+                take(writer->recordRatingJournal(&*writer, mStage->claim(), fileMountManifest, std::move(reply)));
+            }));
+
+            // Unmount only the file bind mount, exposing the empty regular file underneath.
+            require(umount2(QFile::encodeName(fileMountTarget).constData(), 0) == 0,
+                "Could not unmount file bind mount");
+            fileMounted = false;
+            struct stat exposedFileStat {};
+            require(lstat(QFile::encodeName(fileMountTarget).constData(), &exposedFileStat) == 0
+                && exposedFileStat.st_size == 0
+                && exposedFileStat.st_ino == underlyingFileStat.st_ino,
+                "Unmounting file bind mount did not expose underlying empty regular file");
+
+            const auto direct = await<d::CoreResult<d::RatingPublicationSettlement>>([&](auto reply) {
+                take(writer->settleRatingPublication(&*writer, fileMountIntent, fileMountAttempt,
+                    d::RatingIntentState::ExternalConflict, true, {}, std::move(reply), false));
+            });
+            require(!direct && direct.error().code == d::CoreErrorCode::StaleRevision,
+                "Direct settlement bypassed unmounted file bind mount");
+
+            // Also verify unobserved (legacy/no-statx) direct-child proof defers on exposed empty file.
+            auto legacyProof = d::RatingPublicationProof::restore(fileMountManifest);
+            require(legacyProof.has_value(), "Could not restore file bind-mount manifest");
+            legacyProof->nestedMountsObserved = false;
+            legacyProof->nestedMounts.clear();
+            require(!legacyProof->scanRootReachable(library.toStdString(),
+                    std::to_string(libStat.st_dev), std::to_string(libStat.st_ino)),
+                "Unobserved direct-child proof failed to defer on exposed empty file-mount target");
+        }
+        {
+            ScanRuntime runtime(profile, generation);
+            runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+            waitRatingIdle(runtime);
+            const auto row = queryIntent(fileMountIntent);
+            require(row.size() == 1 && row[0][0] == std::string("0") && row[0][1] == std::string("0"),
+                "Worker recovery finalized ExternalConflict after unmounting file bind mount");
+            runtime.stop();
+        }
+        require(mount(QFile::encodeName(backingFlac).constData(), QFile::encodeName(fileMountTarget).constData(),
+            nullptr, MS_BIND, nullptr) == 0,
+            "Could not rebind file bind mount");
+        fileMounted = true;
+        {
+            ScanRuntime runtime(profile, generation);
+            runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+            runtime.scan(library);
+            require(QTest::qWaitFor([&] {
+                const auto row = queryIntent(fileMountIntent);
+                return row.size() == 1 && row[0][0] == std::string("11") && row[0][1] == std::string("1");
+            }, 10000), "Rebound file bind mount did not settle Matching (11, 1)");
+            waitRatingIdle(runtime);
+            require(digest(fileMountTarget) == fileMountDigest,
+                "Rebound file bind mount altered file digest");
+            TagLib::FileRef ref(QFile::encodeName(fileMountTarget).constData(), false);
+            require(!ref.isNull() && ref.file()->properties().value("RATING") == TagLib::StringList("85"),
+                "Rebound file bind mount did not preserve RATING 85");
+            runtime.stop();
+        }
+        require(umount2(QFile::encodeName(fileMountTarget).constData(), 0) == 0,
+            "Could not clean up file bind mount after settlement");
+        fileMounted = false;
+    }
+
+    // Exercise Control 7: direct-child statx completeness and deletion/cover controls.
+    // When statx supplies no mount IDs, MNT1 must be omitted for direct children;
+    // with working statx, MNT1 count=0 is recorded, ordinary deletion settles
+    // ExternalConflict (15, 1), and a new post-preparation file bind mount defers (0, 0).
+    {
+        const QString directPlain = makeNestedRated(library, u"direct-plain.flac"_s, "Direct Plain", "1");
+        const QString directNoStatx = makeNestedRated(library, u"direct-nostatx.flac"_s, "Direct NoStatx", "2");
+        const QString directCovered = makeNestedRated(library, u"direct-covered.flac"_s, "Direct Covered", "3");
+        const QString coverFileSrc = rootArea + u"/direct-cover-src.flac"_s;
+        {
+            QFile emptyCover(coverFileSrc);
+            require(emptyCover.open(QIODevice::WriteOnly | QIODevice::Truncate),
+                "Could not create covering file mount source");
+        }
+        const auto directCoveredDigest = digest(directCovered);
+        {
+            ScanRuntime runtime(profile, generation);
+            runtime.scan(library);
+            runtime.stop();
+        }
+
+        auto zeroMountIdProbe = [](int fd) -> std::optional<d::RatingPublicationProof::DirectoryMountInfo> {
+            struct stat st {};
+            if (fstat(fd, &st) != 0) return {};
+            return d::RatingPublicationProof::DirectoryMountInfo{
+                static_cast<std::uint64_t>(st.st_dev), static_cast<std::uint64_t>(st.st_ino), 0, 0};
+        };
+        auto fileZeroProbe = [](int fd) -> std::optional<d::RatingPublicationProof::DirectoryMountInfo> {
+            struct stat st {};
+            if (fstat(fd, &st) != 0) return {};
+            if (S_ISREG(st.st_mode)) {
+                return d::RatingPublicationProof::DirectoryMountInfo{
+                    static_cast<std::uint64_t>(st.st_dev), static_cast<std::uint64_t>(st.st_ino), 0, 0};
+            }
+            struct statx stx {};
+            if (statx(fd, "", AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW, STATX_BASIC_STATS | STATX_MNT_ID, &stx) != 0)
+                return {};
+            return d::RatingPublicationProof::DirectoryMountInfo{
+                static_cast<std::uint64_t>(st.st_dev), static_cast<std::uint64_t>(st.st_ino),
+                static_cast<std::uint64_t>(stx.stx_mnt_id), STATX_MNT_ID};
+        };
+        require(!d::RatingPublicationProof::observeNestedMounts(library.toStdString(), directPlain.toStdString(),
+                static_cast<std::uint64_t>(libStat.st_dev), static_cast<std::uint64_t>(libStat.st_ino),
+                zeroMountIdProbe).has_value(),
+            "observeNestedMounts claimed mount-free on direct child when statx returned zero mount IDs");
+        require(!d::RatingPublicationProof::observeNestedMounts(library.toStdString(), directPlain.toStdString(),
+                static_cast<std::uint64_t>(libStat.st_dev), static_cast<std::uint64_t>(libStat.st_ino),
+                fileZeroProbe).has_value(),
+            "observeNestedMounts claimed mount-free on direct child when file statx returned zero mount IDs");
+
+        std::int64_t directPlainIntent = 0, directCoveredIntent = 0;
+        std::string directPlainAttempt, directCoveredAttempt;
+        {
+            auto writer = open(path, d::DomainOpen::ExistingPair);
+
+            // Direct child prepared with zero-mount-ID statx must omit MNT1 (nestedMountsObserved == false).
+            const auto nsOut = take(submit<d::CoreCommandOutcome>(*writer,
+                ratingCommand(corePath, directNoStatx, id("edit"), 85)));
+            const auto nsIntent = nsOut.ratingTargets.front().id;
+            const auto nsAttempt = id("edit");
+            take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{nsAttempt,
+                d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, nsIntent, {}}, {}}));
+            auto nsStage = muzaiten::scanner::prepareCoreRatingMirror(corePath, nsIntent, nsAttempt, stageRoot);
+            require(nsStage.has_value(), "Could not prepare direct-child no-statx 85 mirror");
+            auto nsPub = muzaiten::scanner::RatingFilePublication::prepare(*nsStage, zeroMountIdProbe);
+            require(nsPub.has_value() && !nsPub->hasStage(), "Expected no-op manifest for direct-child no-statx");
+            const QByteArray nsBytes = nsPub->manifest();
+            const auto nsRestored = d::RatingPublicationProof::restore(nsBytes);
+            require(nsRestored.has_value() && !nsRestored->nestedMountsObserved && nsRestored->nestedMounts.empty()
+                && !nsBytes.contains(QByteArrayLiteral("MNT1")),
+                "Direct-child manifest emitted MNT1 when statx returned zero mount IDs");
+            take(await<d::CoreResult<void>>([&](auto reply) {
+                take(writer->recordRatingJournal(&*writer, nsStage->claim(), nsBytes, std::move(reply)));
+            }));
+
+            // Direct children prepared with working statx record MNT1 count=0.
+            directPlainIntent = stageNoOp(*writer, directPlain, directPlainAttempt);
+            directCoveredIntent = stageNoOp(*writer, directCovered, directCoveredAttempt);
+            const auto checkDirectMntZero = [&](std::int64_t intentId) {
+                const auto dbPath = QDir(profile.profile().data).filePath(
+                    u"generations/"_s + QString::fromStdString(generation.text()) + u"/core.sqlite"_s);
+                sqlite3 *raw = nullptr;
+                require(sqlite3_open_v2(QFile::encodeName(dbPath).constData(), &raw, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK,
+                    "Cannot open Core SQLite to verify direct-child MNT1 count=0");
+                const auto closeRaw = qScopeGuard([&] { sqlite3_close(raw); });
+                sqlite3_stmt *stmt = nullptr;
+                require(sqlite3_prepare_v2(raw, "SELECT manifest FROM ops_rating_publication WHERE intent=?1", -1, &stmt, nullptr) == SQLITE_OK,
+                    sqlite3_errmsg(raw));
+                const auto fin = qScopeGuard([&] { sqlite3_finalize(stmt); });
+                require(sqlite3_bind_int64(stmt, 1, intentId) == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW,
+                    "Missing stored manifest for direct-child control");
+                const QByteArray bytes(static_cast<const char *>(sqlite3_column_blob(stmt, 0)),
+                    sqlite3_column_bytes(stmt, 0));
+                const QByteArray expectedTail("MNT1\0\0\0\0", 8);
+                const auto restored = d::RatingPublicationProof::restore(bytes);
+                require(bytes.endsWith(expectedTail) && restored.has_value()
+                    && restored->nestedMountsObserved && restored->nestedMounts.empty(),
+                    "Working-statx direct child did not serialize MNT1 count=0");
+            };
+            checkDirectMntZero(directPlainIntent);
+            checkDirectMntZero(directCoveredIntent);
+
+            require(QFile::remove(directPlain), "Could not delete direct-plain.flac control");
+        }
+
+        bool directCoverMounted = false;
+        const auto unmountDirectCover = qScopeGuard([&] {
+            if (directCoverMounted) umount2(QFile::encodeName(directCovered).constData(), 0);
+        });
+        require(mount(QFile::encodeName(coverFileSrc).constData(), QFile::encodeName(directCovered).constData(),
+            nullptr, MS_BIND, nullptr) == 0,
+            "Could not place new file bind mount over direct-covered.flac after preparation");
+        directCoverMounted = true;
+        {
+            ScanRuntime runtime(profile, generation);
+            runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+            require(QTest::qWaitFor([&] {
+                const auto row = queryIntent(directPlainIntent);
+                return row.size() == 1 && row[0][0] == std::string("15") && row[0][1] == std::string("1");
+            }, 10000), "Ordinary direct-child deletion with MNT1 count=0 did not settle ExternalConflict (15, 1)");
+            waitRatingIdle(runtime);
+            const auto covRow = queryIntent(directCoveredIntent);
+            require(covRow.size() == 1 && covRow[0][0] == std::string("0") && covRow[0][1] == std::string("0"),
+                "Worker recovery finalized ExternalConflict under a newly placed direct-child file bind mount");
+            runtime.stop();
+        }
+        require(umount2(QFile::encodeName(directCovered).constData(), 0) == 0,
+            "Could not unmount direct-child covering file bind mount");
+        directCoverMounted = false;
+        {
+            ScanRuntime runtime(profile, generation);
+            runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+            runtime.scan(library);
+            require(QTest::qWaitFor([&] {
+                const auto covRow = queryIntent(directCoveredIntent);
+                return covRow.size() == 1 && covRow[0][0] == std::string("11") && covRow[0][1] == std::string("1");
+            }, 10000), "Unmounting direct-child covering file bind mount did not settle Matching (11, 1)");
+            waitRatingIdle(runtime);
+            require(digest(directCovered) == directCoveredDigest,
+                "Direct-child covering mount recovery altered file digest");
+            runtime.stop();
+        }
     }
     return 0;
 }

@@ -36,6 +36,12 @@ struct RatingPublicationProof {
     bool nestedMountsObserved = false;
     std::vector<NestedMount> nestedMounts = {};
 
+    enum class AudioFrameProbeResult {
+        Decodable,
+        NoDecodableAudio,
+        Inconclusive,
+    };
+
     static bool validName(std::string_view name);
     static std::optional<std::vector<NestedMount>> observeNestedMounts(
         std::string_view rootPath, std::string_view sourcePath,
@@ -44,6 +50,8 @@ struct RatingPublicationProof {
     static bool verifyAnchoredParent(
         std::string_view rootPath, std::string_view sourcePath,
         std::uint64_t expectedParentDevice = 0, std::uint64_t expectedParentInode = 0);
+    static AudioFrameProbeResult probeDecodableAudioFrame(int fd, const char *filenameHint = nullptr,
+        std::uint64_t maxBytesRead = 128ull * 1024 * 1024);
     static bool hasDecodableAudioFrame(int fd, const char *filenameHint = nullptr);
     QByteArray manifest() const;
     static std::expected<RatingPublicationProof, QString> restore(const QByteArray &manifest);
@@ -52,7 +60,8 @@ struct RatingPublicationProof {
     bool verifyAnchoredWitness(const ScanReadWitness &expected) const;
     bool scanRootReachable(std::string_view rootPath,
         std::string_view expectedRootDevice = {}, std::string_view expectedRootInode = {},
-        std::span<const std::pair<std::string, std::string>> confirmedRoots = {}) const;
+        std::span<const std::pair<std::string, std::string>> confirmedRoots = {},
+        DirectoryMountStatFn statNode = nullptr) const;
 };
 
 }
