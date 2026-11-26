@@ -1,5 +1,6 @@
 #include <QTest>
 #include <QDirIterator>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QSet>
 #include <QString>
@@ -880,6 +881,38 @@ private slots:
         QVERIFY(tiedMultiForms.contains(QStringLiteral("yinleguanduduyongyuyuxingsinra")));
         QVERIFY(tiedMultiForms.contains(QStringLiteral("yinleguanduduyongyuyuxingsilla")));
         QVERIFY(tiedMultiForms.contains(QStringLiteral("yinleguanduduyongyuyuxingshinra")));
+
+        // Census must preserve raw tied-expanded product and cap state even when
+        // output caps (128 total or 64 pinyin) suppress tied alternates.
+        const Fold::Census tiedMultiCensus = Fold::census(tiedMultiScript);
+        QCOMPARE(tiedMultiCensus.product, std::uint64_t{144});
+        QVERIFY(tiedMultiCensus.capped);
+
+        const QString tiedAtSixtyFour = QString::fromUtf8("音樂觀") + QString::fromUtf8("都").repeated(6);
+        const Fold::Census sixtyFourCensus = Fold::census(tiedAtSixtyFour);
+        QCOMPARE(sixtyFourCensus.product, std::uint64_t{128});
+        QCOMPARE(sixtyFourCensus.variants, 64);
+        QVERIFY(sixtyFourCensus.capped);
+
+        const Fold::Census uncappedTiedCensus = Fold::census(QString::fromUtf8("音樂觀"));
+        QCOMPARE(uncappedTiedCensus.product, std::uint64_t{2});
+        QCOMPARE(uncappedTiedCensus.variants, 2);
+        QVERIFY(!uncappedTiedCensus.capped);
+
+        // Long multi-run title with a late tied span must fold quickly without
+        // exploring non-alternate branches, preserving the established prefix.
+        const QString longMultiRun = QString::fromUtf8("都 ").repeated(5120) + QString::fromUtf8("音樂觀");
+        QElapsedTimer multiRunTimer;
+        multiRunTimer.start();
+        const QString longSegments = Fold::foldSegments(longMultiRun);
+        const qint64 elapsedMs = multiRunTimer.elapsed();
+        const QStringList longParts = longSegments.split(QChar(0x1F));
+        QCOMPARE(longParts.size(), 65);
+        QCOMPARE(longParts.at(0), QString::fromUtf8("都 ").repeated(5120) + QString::fromUtf8("音乐观"));
+        QVERIFY(longParts.contains(QStringLiteral("dou ").repeated(5120) + QStringLiteral("yinleguan")));
+        QVERIFY(longParts.contains(QStringLiteral("du ").repeated(5120) + QStringLiteral("yinleguan")));
+        QVERIFY(longParts.contains(QStringLiteral("dou ").repeated(5120) + QStringLiteral("yinyueguan")));
+        QVERIFY2(elapsedMs < 1500, qPrintable(QStringLiteral("long multi-run fold took %1 ms").arg(elapsedMs)));
     }
 };
 

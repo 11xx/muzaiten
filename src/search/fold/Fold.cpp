@@ -586,18 +586,34 @@ void prepareTiedAltChoices(PinyinPlan &plan, int budget)
     plan.capped = plan.product > limit;
     if (budget <= 0 || plan.primaryRadices == plan.radices) return;
 
+    QVector<int> altPositions;
+    for (int at = 0; at < plan.radices.size(); ++at) {
+        if (plan.primaryRadices[at] < plan.radices[at]) altPositions.append(at);
+    }
+    if (altPositions.isEmpty()) return;
+
     const int maxCandidates = std::min(128, budget * 2 + 16);
     const auto usesAlternate = [&](const QVector<std::uint8_t> &candidate) {
-        for (qsizetype at = 0; at < candidate.size(); ++at) {
+        for (const int at : altPositions) {
             if (candidate[at] >= plan.primaryRadices[at]) return true;
         }
         return false;
     };
-    const auto appendIfNew = [&](const QVector<std::uint8_t> &candidate) -> bool {
+    int seedCount = 0;
+    const auto appendSeed = [&](const QVector<std::uint8_t> &candidate) -> bool {
         if (plan.choices.size() >= maxCandidates) return false;
         if (usesAlternate(candidate) && !plan.choices.contains(candidate)) {
             plan.choices.append(candidate);
+            seedCount = int(plan.choices.size());
         }
+        return plan.choices.size() < maxCandidates;
+    };
+    const auto appendUnique = [&](const QVector<std::uint8_t> &candidate) -> bool {
+        if (plan.choices.size() >= maxCandidates) return false;
+        for (int s = 0; s < seedCount; ++s) {
+            if (plan.choices[s] == candidate) return true;
+        }
+        plan.choices.append(candidate);
         return plan.choices.size() < maxCandidates;
     };
 
@@ -605,38 +621,52 @@ void prepareTiedAltChoices(PinyinPlan &plan, int budget)
     // then the uniform all-second choice, then increasing Hamming weights.
     {
         QVector<std::uint8_t> allFirstAlt(plan.radices.size(), 0);
-        for (qsizetype at = 0; at < plan.radices.size(); ++at) {
-            allFirstAlt[at] = std::uint8_t(plan.primaryRadices[at] < plan.radices[at]
-                                               ? plan.primaryRadices[at] : 0);
+        for (const int at : altPositions) {
+            allFirstAlt[at] = std::uint8_t(plan.primaryRadices[at]);
         }
-        if (!appendIfNew(allFirstAlt)) return;
+        if (!appendSeed(allFirstAlt)) return;
     }
     {
         QVector<std::uint8_t> allSecond(plan.radices.size(), 0);
         for (qsizetype at = 0; at < plan.radices.size(); ++at) {
             allSecond[at] = std::uint8_t(plan.radices[at] > 1 ? 1 : 0);
         }
-        if (!appendIfNew(allSecond)) return;
+        if (!appendSeed(allSecond)) return;
     }
     QVector<std::uint8_t> choice(plan.radices.size(), 0);
-    const auto visit = [&](const auto &self, int at, int remaining) -> void {
+    const int n = int(plan.radices.size());
+    const int altCount = int(altPositions.size());
+    const auto visit = [&](const auto &self, int at, int remaining, bool hasAlt, int altIdx) -> void {
         if (plan.choices.size() >= maxCandidates) return;
-        if (at == plan.radices.size()) {
-            if (remaining == 0) appendIfNew(choice);
+        if (remaining == 0) {
+            if (hasAlt) appendUnique(choice);
             return;
         }
-        if (remaining > 0) {
-            for (int reading = 1; reading < plan.radices[at] && plan.choices.size() < maxCandidates; ++reading) {
-                choice[at] = std::uint8_t(reading);
-                self(self, at + 1, remaining - 1);
+        if (!hasAlt && altIdx >= altCount) return;
+        if (n - at < remaining) return;
+        if (!hasAlt && remaining == 1) {
+            for (int i = altIdx; i < altCount && plan.choices.size() < maxCandidates; ++i) {
+                const int pos = altPositions[i];
+                for (int reading = plan.primaryRadices[pos];
+                     reading < plan.radices[pos] && plan.choices.size() < maxCandidates; ++reading) {
+                    choice[pos] = std::uint8_t(reading);
+                    appendUnique(choice);
+                }
+                choice[pos] = 0;
             }
+            return;
+        }
+        const int nextAltIdx = (altIdx < altCount && altPositions[altIdx] == at) ? altIdx + 1 : altIdx;
+        for (int reading = 1; reading < plan.radices[at] && plan.choices.size() < maxCandidates; ++reading) {
+            choice[at] = std::uint8_t(reading);
+            self(self, at + 1, remaining - 1, hasAlt || reading >= plan.primaryRadices[at], nextAltIdx);
         }
         choice[at] = 0;
-        self(self, at + 1, remaining);
+        self(self, at + 1, remaining, hasAlt, nextAltIdx);
     };
-    for (int weight = 1; weight <= plan.radices.size() && plan.choices.size() < maxCandidates; ++weight) {
+    for (int weight = 1; weight <= n && plan.choices.size() < maxCandidates; ++weight) {
         std::fill(choice.begin(), choice.end(), std::uint8_t(0));
-        visit(visit, 0, weight);
+        visit(visit, 0, weight, false, 0);
     }
 }
 
@@ -807,8 +837,8 @@ QVector<FoldResult> allFolds(const QString &src, bool withIndex, PinyinPlan *cen
     // remaining pinyin (<= 64) and total (<= 128) budget on newly distinct
     // tied-forward readings and their mixed-script combinations.
     const int remainingPinyin = std::max(0, 64 - basePinyinCount);
-    if ((mask & maskOf(Script::Han)) && plan.hasTiedSpan && remainingPinyin > 0
-        && (folds.size() < 128 || census != nullptr)) {
+    if ((mask & maskOf(Script::Han)) && plan.hasTiedSpan
+        && ((remainingPinyin > 0 && folds.size() < 128) || census != nullptr)) {
         PinyinPlan altPlan;
         altPlan.sourceRuns = plan.sourceRuns;
         altPlan.expandTied = true;
@@ -818,18 +848,25 @@ QVector<FoldResult> allFolds(const QString &src, bool withIndex, PinyinPlan *cen
         altPlan.counting = true;
         foldPass(src, chinese, false, seen, mask, &altPlan);
         altPlan.counting = false;
-        prepareTiedAltChoices(altPlan, remainingPinyin);
+        const int emitBudget = folds.size() < 128 ? remainingPinyin : 0;
+        prepareTiedAltChoices(altPlan, emitBudget);
 
+        const bool hasTiedAlternates = altPlan.radices != altPlan.primaryRadices;
+        bool outputCapped = hasTiedAlternates && emitBudget <= 0;
         QVarLengthArray<int, 16> addedVariants;
-        for (int v = 0; v < altPlan.choices.size() && addedVariants.size() < remainingPinyin && folds.size() < 128; ++v) {
-            Styles alone{};
-            int unused = 0;
-            assign(alone, Script::Han, 3, unused);
-            Folded alt = foldWith(&altPlan, alone, v);
-            if (hanSoloReadings.contains(alt.text)) continue;
-            hanSoloReadings.append(alt.text);
-            addedVariants.append(v);
-            add(std::move(alt));
+        if (emitBudget > 0) {
+            int v = 0;
+            for (; v < altPlan.choices.size() && addedVariants.size() < remainingPinyin && folds.size() < 128; ++v) {
+                Styles alone{};
+                int unused = 0;
+                assign(alone, Script::Han, 3, unused);
+                Folded alt = foldWith(&altPlan, alone, v);
+                if (hanSoloReadings.contains(alt.text)) continue;
+                hanSoloReadings.append(alt.text);
+                addedVariants.append(v);
+                add(std::move(alt));
+            }
+            if (v < altPlan.choices.size()) outputCapped = true;
         }
         if (groups.size() >= 2 && !addedVariants.isEmpty() && folds.size() < 128) {
             QVarLengthArray<qsizetype, 8> otherAdditionalGroups;
@@ -861,12 +898,10 @@ QVector<FoldResult> allFolds(const QString &src, bool withIndex, PinyinPlan *cen
         }
         if (census) {
             *census = plan;
-            if (!addedVariants.isEmpty()) {
-                census->radices = altPlan.radices;
-                census->product = std::max(plan.product, altPlan.product);
-                census->capped = plan.capped || altPlan.capped;
-                census->choices.resize(basePinyinCount + int(addedVariants.size()));
-            }
+            census->radices = altPlan.radices;
+            census->product = std::max(plan.product, altPlan.product);
+            census->capped = plan.capped || altPlan.capped || outputCapped;
+            census->choices.resize(basePinyinCount + int(addedVariants.size()));
             return folds;
         }
     }
