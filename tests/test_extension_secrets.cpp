@@ -1,8 +1,10 @@
 #include "RuntimeFixture.h"
 #include "NavigationFixture.h"
 #include "db/Database.h"
+#include "db/SettingsMirror.h"
 #include "scrobble/LastFmScrobbler.h"
 #include "scrobble/ListenBrainzHub.h"
+#include "scrobble/ListenBrainzUrl.h"
 #include "scrobble/ListenHistoryStore.h"
 #include "app/AppPaths.h"
 #include "core/MediaRef.h"
@@ -10,12 +12,15 @@
 #include "extensions/ExtensionSecretVault.h"
 #include "player/PlaybackSessionEvent.h"
 #include "ui/ExtensionsDialog.h"
+#include "ui/ScrobbleCredentialsDialog.h"
 
 #include <QComboBox>
 #include <QDesktopServices>
 #include <QMessageBox>
 #include <QNetworkProxy>
 #include <QSslConfiguration>
+#include <QTcpServer>
+#include <QTcpSocket>
 #include <QDBusArgument>
 #include <QDBusConnection>
 #include <QDBusMessage>
@@ -26,6 +31,8 @@
 #include <QMessageAuthenticationCode>
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <thread>
 #include <QDir>
 #include <QFile>
 #include <QJsonArray>
@@ -34,6 +41,7 @@
 #include <QInputDialog>
 #include <QLineEdit>
 #include <QPushButton>
+#include <QToolButton>
 #include <QSemaphore>
 #include <QThreadPool>
 #include <QtConcurrentRun>
@@ -2598,6 +2606,1377 @@ private slots:
 
             QVERIFY(rotated.runtime.shutdown());
         }
+    }
+
+    // Failed disconnect and failed destination removal must restore the worker
+    // permit for surviving enabled destinations without re-enabling disabled or
+    // removed destinations.
+    void hostFailedDisconnectAndRemovalRestorePermit()
+    {
+        class LoopbackScrobbleServer final : public QTcpServer {
+        public:
+            explicit LoopbackScrobbleServer(QObject *parent = nullptr) : QTcpServer(parent) {}
+            QStringList paths;
+            QStringList tokens;
+            QString holdPrefix;
+            QList<QPointer<QTcpSocket>> heldSockets;
+            int countFor(const QString &prefix) const
+            {
+                int hits = 0;
+                for (const auto &path : paths)
+                    if (path.startsWith(prefix)) ++hits;
+                return hits;
+            }
+            void releaseHeld(int httpStatus = 200, const QByteArray &body = R"({"status":"ok"})")
+            {
+                const auto sockets = std::exchange(heldSockets, {});
+                const QByteArray statusLine = httpStatus == 200 ? QByteArrayLiteral("HTTP/1.1 200 OK")
+                                                                : QByteArray("HTTP/1.1 ") + QByteArray::number(httpStatus) + " Error";
+                for (const auto &socket : sockets) {
+                    if (!socket) continue;
+                    socket->write(statusLine + "\r\n"
+                                  "Content-Type: application/json\r\n"
+                                  "Content-Length: " + QByteArray::number(body.size()) + "\r\n"
+                                  "Connection: close\r\n\r\n" + body);
+                    socket->flush();
+                    socket->disconnectFromHost();
+                    socket->deleteLater();
+                }
+            }
+        protected:
+            void incomingConnection(qintptr handle) override
+            {
+                auto *socket = new QTcpSocket(this);
+                socket->setSocketDescriptor(handle);
+                connect(socket, &QTcpSocket::readyRead, this, [this, socket] {
+                    m_buffers[socket] += socket->readAll();
+                    const QByteArray &buffer = m_buffers[socket];
+                    const int headerEnd = buffer.indexOf("\r\n\r\n");
+                    if (headerEnd < 0) return;
+                    const QByteArray head = buffer.left(headerEnd);
+                    int contentLength = 0;
+                    const auto lines = head.split('\n');
+                    for (const auto &rawLine : lines) {
+                        const auto line = rawLine.trimmed();
+                        if (line.toLower().startsWith("content-length:"))
+                            contentLength = line.mid(15).trimmed().toInt();
+                    }
+                    if (buffer.size() < headerEnd + 4 + contentLength) return;
+                    const auto firstLine = lines.value(0).trimmed().split(' ');
+                    QString path;
+                    if (firstLine.value(0) == "POST") {
+                        path = QString::fromUtf8(firstLine.value(1));
+                        paths.append(path);
+                        QString auth;
+                        for (const auto &rawLine : lines) {
+                            const auto line = rawLine.trimmed();
+                            if (line.toLower().startsWith("authorization:"))
+                                auth = QString::fromUtf8(line.mid(14).trimmed());
+                        }
+                        tokens.append(auth);
+                    }
+                    m_buffers.remove(socket);
+                    if (!holdPrefix.isEmpty() && path.startsWith(holdPrefix)) {
+                        heldSockets.append(socket);
+                        return;
+                    }
+                    const QByteArray body(R"({"status":"ok"})");
+                    socket->write("HTTP/1.1 200 OK\r\n"
+                                  "Content-Type: application/json\r\n"
+                                  "Content-Length: " + QByteArray::number(body.size()) + "\r\n"
+                                  "Connection: close\r\n\r\n" + body);
+                    socket->flush();
+                    socket->disconnectFromHost();
+                    socket->deleteLater();
+                });
+            }
+        private:
+            QHash<QTcpSocket *, QByteArray> m_buffers;
+        };
+
+        LoopbackScrobbleServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+        const auto endpoint = [&server](const QString &prefix) {
+            return u"http://127.0.0.1:%1%2/1"_s.arg(server.serverPort()).arg(prefix);
+        };
+
+        FaultService fixture(u"synthetic-permit-restore"_s);
+        QVERIFY(fixture.start());
+        fixture.persistentSecret = QByteArrayLiteral("synthetic-permit-restore-token");
+        fixture.mode = FaultService::PersistentItemPersistentDefault;
+
+        QString activeId, disabledId, removedInFlightId, disabledInFlightId;
+        {
+            Fixture seed;
+            QVERIFY(seed.start());
+            auto &core = seed.runtime.core();
+            setOffline(core, true);
+            auto destinations = core.scrobbleDestinations();
+            activeId = destinations.addCustom(u"Active"_s, endpoint(u"/active"_s), true);
+            disabledId = destinations.addCustom(u"Disabled"_s, endpoint(u"/disabled"_s), false);
+            removedInFlightId = destinations.addCustom(u"RemovedInFlight"_s, endpoint(u"/removed"_s), true);
+            disabledInFlightId = destinations.addCustom(u"DisabledInFlight"_s, endpoint(u"/disabled-in-flight"_s), true);
+            core.setScrobbleDestinations(destinations);
+            QVERIFY(seed.runtime.shutdown());
+        }
+
+        // Route all four destinations to Keyring so FaultService answers Get with
+        // Ok and Delete with Denied (prompt dismissed).
+        {
+            const QString libraryPath = QDir(qEnvironmentVariable("MUZAITEN_STATE_ROOT")).filePath(u"data/library.sqlite"_s);
+            const QString connName = u"permit-restore-seed"_s;
+            {
+                QSqlDatabase db = QSqlDatabase::addDatabase(u"QSQLITE"_s, connName);
+                db.setDatabaseName(libraryPath);
+                QVERIFY(db.open());
+                QSqlQuery query(db);
+                QVERIFY(query.prepare(u"INSERT OR REPLACE INTO scrobbler_session_routes(id, backend, slot, account) "
+                                      "VALUES(?, 'keyring', 'initial', '')"_s));
+                for (const auto &id : {activeId, disabledId, removedInFlightId, disabledInFlightId}) {
+                    query.bindValue(0, id);
+                    QVERIFY(query.exec());
+                }
+                db.close();
+            }
+            QSqlDatabase::removeDatabase(connName);
+        }
+
+        Fixture live;
+        QVERIFY(live.start());
+        auto &core = live.runtime.core();
+        auto *history = core.listenHistory();
+        QVERIFY(history);
+        setOffline(core, false);
+
+        // Baseline upload proves activeId is online and working.
+        QVERIFY(history->recordListen(owedTrack(), 1700000100, {activeId}) > 0);
+        core.listenBrainzHub()->uploadBacklog(activeId);
+        QTRY_COMPARE_WITH_TIMEOUT(history->pendingCount(activeId), 0, 10000);
+        QCOMPARE(server.countFor(u"/active/"_s), 1);
+
+        // 1. Direct disconnectScrobbleCredential fails with Denied; worker permit
+        // must be restored automatically so subsequent uploads succeed.
+        {
+            const auto disconnected = std::make_shared<std::optional<SecretResult>>();
+            core.disconnectScrobbleCredential(activeId, [disconnected](SecretResult r) { *disconnected = r; });
+            QTRY_VERIFY(disconnected->has_value());
+            QCOMPARE(**disconnected, SecretResult::Denied);
+
+            QVERIFY(history->recordListen(owedTrack(), 1700000110, {activeId}) > 0);
+            core.listenBrainzHub()->uploadBacklog(activeId);
+            QTRY_COMPARE_WITH_TIMEOUT(history->pendingCount(activeId), 0, 10000);
+            QCOMPARE(server.countFor(u"/active/"_s), 2);
+        }
+
+        // 2. removeScrobbleDestination hits Stage::CredentialFailed; after
+        // clearing m_removingScrobblers, the surviving destination's permit must
+        // be restored so pending listens drain without manual retry.
+        {
+            fixture.mode = FaultService::HoldDelete;
+            const int deletesBefore = fixture.deletes;
+            QSignalSpy removal(&core, &AppCore::scrobbleRemovalChanged);
+            core.removeScrobbleDestination(activeId);
+            QTRY_VERIFY(fixture.deletes == deletesBefore + 1 && !fixture.held.member().isEmpty());
+
+            // Queue a listen while removal is held; it should drain once removal
+            // fails at Stage::CredentialFailed and restores the permit.
+            QVERIFY(history->recordListen(owedTrack(), 1700000120, {activeId}) > 0);
+            QCOMPARE(history->pendingCount(activeId), 1);
+
+            fixture.mode = FaultService::PersistentItemPersistentDefault;
+            QVERIFY(fixture.release({QVariant::fromValue(QDBusObjectPath(u"/org/freedesktop/secrets/prompt/fixture"_s))}));
+            QTRY_VERIFY(removal.size() >= 2);
+            const auto finalStatus = removal.last().at(1).value<ScrobbleRemovalStatus>();
+            QCOMPARE(finalStatus.stage, ScrobbleRemovalStatus::Stage::CredentialFailed);
+            QCOMPARE(finalStatus.credential, SecretResult::Denied);
+            QVERIFY(core.scrobbleDestinations().find(activeId) != nullptr);
+
+            QTRY_COMPARE_WITH_TIMEOUT(history->pendingCount(activeId), 0, 10000);
+            QCOMPARE(server.countFor(u"/active/"_s), 3);
+        }
+
+        // 3. A disabled destination must stay disabled after a failed disconnect.
+        {
+            QVERIFY(history->recordListen(owedTrack(), 1700000130, {disabledId}) > 0);
+            const auto disconnected = std::make_shared<std::optional<SecretResult>>();
+            core.disconnectScrobbleCredential(disabledId, [disconnected](SecretResult r) { *disconnected = r; });
+            QTRY_VERIFY(disconnected->has_value());
+            QCOMPARE(**disconnected, SecretResult::Denied);
+            core.listenBrainzHub()->uploadBacklog(disabledId);
+            QTest::qWait(250);
+            QVERIFY(!core.scrobbleDestinations().find(disabledId)->enabled);
+            QCOMPARE(history->pendingCount(disabledId), 1);
+            QCOMPARE(server.countFor(u"/disabled/"_s), 0);
+        }
+
+        // 4. A destination removed while disconnect is in flight must not be
+        // reconfigured or upload after the disconnect fails.
+        {
+            fixture.mode = FaultService::HoldDelete;
+            const int deletesBefore = fixture.deletes;
+            const auto disconnected = std::make_shared<std::optional<SecretResult>>();
+            core.disconnectScrobbleCredential(removedInFlightId, [disconnected](SecretResult r) { *disconnected = r; });
+            QTRY_VERIFY(fixture.deletes == deletesBefore + 1 && !fixture.held.member().isEmpty());
+
+            auto edited = core.scrobbleDestinations();
+            edited.items.removeIf([&](const ScrobbleDestination &item) { return item.id == removedInFlightId; });
+            core.setScrobbleDestinations(edited);
+            QVERIFY(history->recordListen(owedTrack(), 1700000140, {removedInFlightId}) > 0);
+
+            fixture.mode = FaultService::PersistentItemPersistentDefault;
+            QVERIFY(fixture.release({QVariant::fromValue(QDBusObjectPath(u"/org/freedesktop/secrets/prompt/fixture"_s))}));
+            QTRY_VERIFY(disconnected->has_value());
+            QVERIFY(**disconnected != SecretResult::Ok);
+            core.listenBrainzHub()->uploadBacklog(removedInFlightId);
+            QTest::qWait(250);
+            QVERIFY(core.scrobbleDestinations().find(removedInFlightId) == nullptr);
+            QCOMPARE(history->pendingCount(removedInFlightId), 1);
+            QCOMPARE(server.countFor(u"/removed/"_s), 0);
+        }
+
+        // 5. A destination disabled while disconnect is in flight must remain
+        // disabled and must not upload after the disconnect fails.
+        {
+            fixture.mode = FaultService::HoldDelete;
+            const int deletesBefore = fixture.deletes;
+            const auto disconnected = std::make_shared<std::optional<SecretResult>>();
+            core.disconnectScrobbleCredential(disabledInFlightId, [disconnected](SecretResult r) { *disconnected = r; });
+            QTRY_VERIFY(fixture.deletes == deletesBefore + 1 && !fixture.held.member().isEmpty());
+
+            auto edited = core.scrobbleDestinations();
+            QVERIFY(edited.setEnabled(disabledInFlightId, false));
+            core.setScrobbleDestinations(edited);
+            QVERIFY(history->recordListen(owedTrack(), 1700000150, {disabledInFlightId}) > 0);
+
+            fixture.mode = FaultService::PersistentItemPersistentDefault;
+            QVERIFY(fixture.release({QVariant::fromValue(QDBusObjectPath(u"/org/freedesktop/secrets/prompt/fixture"_s))}));
+            QTRY_VERIFY(disconnected->has_value());
+            QVERIFY(**disconnected != SecretResult::Ok);
+            core.listenBrainzHub()->uploadBacklog(disabledInFlightId);
+            QTest::qWait(250);
+            QVERIFY(!core.scrobbleDestinations().find(disabledInFlightId)->enabled);
+            QCOMPARE(history->pendingCount(disabledInFlightId), 1);
+            QCOMPARE(server.countFor(u"/disabled-in-flight/"_s), 0);
+        }
+
+        // 6. A failed disconnect while an HTTP POST is awaiting its reply must
+        // preserve the in-flight submission without issuing a duplicate POST,
+        // and settle the listen once when the original reply arrives.
+        {
+            const int before = server.countFor(u"/active/"_s);
+            server.holdPrefix = u"/active/"_s;
+            QVERIFY(history->recordListen(owedTrack(), 1700000160, {activeId}) > 0);
+            core.listenBrainzHub()->uploadBacklog(activeId);
+            QTRY_COMPARE_WITH_TIMEOUT(server.heldSockets.size(), 1, 10000);
+            QCOMPARE(server.countFor(u"/active/"_s), before + 1);
+
+            const auto disconnected = std::make_shared<std::optional<SecretResult>>();
+            core.disconnectScrobbleCredential(activeId, [disconnected](SecretResult r) { *disconnected = r; });
+            QTRY_VERIFY(disconnected->has_value());
+            QCOMPARE(**disconnected, SecretResult::Denied);
+
+            // Restoring the same route must not launch a second POST while the
+            // first reply is still held.
+            QTest::qWait(300);
+            QCOMPARE(server.countFor(u"/active/"_s), before + 1);
+            QCOMPARE(history->pendingCount(activeId), 1);
+
+            server.holdPrefix.clear();
+            server.releaseHeld(200);
+            QTRY_COMPARE_WITH_TIMEOUT(history->pendingCount(activeId), 0, 10000);
+            QCOMPARE(server.countFor(u"/active/"_s), before + 1);
+        }
+
+        // 6b. HTTP 200 arriving WHILE keyring Delete is held open, followed by
+        // Delete denial, must settle the retained 200 once without a second POST.
+        {
+            const int before = server.countFor(u"/active/"_s);
+            server.holdPrefix = u"/active/"_s;
+            QVERIFY(history->recordListen(owedTrack(), 1700000165, {activeId}) > 0);
+            core.listenBrainzHub()->uploadBacklog(activeId);
+            QTRY_COMPARE_WITH_TIMEOUT(server.heldSockets.size(), 1, 10000);
+            QCOMPARE(server.countFor(u"/active/"_s), before + 1);
+
+            fixture.mode = FaultService::HoldDelete;
+            const int deletesBefore = fixture.deletes;
+            const auto disconnected = std::make_shared<std::optional<SecretResult>>();
+            core.disconnectScrobbleCredential(activeId, [disconnected](SecretResult r) { *disconnected = r; });
+            QTRY_VERIFY(fixture.deletes == deletesBefore + 1 && !fixture.held.member().isEmpty());
+
+            // Release HTTP 200 while Delete is still held open.
+            server.holdPrefix.clear();
+            server.releaseHeld(200);
+            QTest::qWait(200);
+            QCOMPARE(history->pendingCount(activeId), 1);
+
+            // Now deny Delete: restoring the surviving route must settle the
+            // retained HTTP 200 once with zero second POST.
+            fixture.mode = FaultService::PersistentItemPersistentDefault;
+            QVERIFY(fixture.release({QVariant::fromValue(QDBusObjectPath(u"/org/freedesktop/secrets/prompt/fixture"_s))}));
+            QTRY_VERIFY(disconnected->has_value());
+            QCOMPARE(**disconnected, SecretResult::Denied);
+
+            QTRY_COMPARE_WITH_TIMEOUT(history->pendingCount(activeId), 0, 10000);
+            QTest::qWait(250);
+            QCOMPARE(server.countFor(u"/active/"_s), before + 1);
+        }
+
+        // 6c. Switching uploads offline and back online while HTTP 200 is held
+        // must keep tracking the live request and send zero duplicate POST.
+        {
+            const int before = server.countFor(u"/active/"_s);
+            server.holdPrefix = u"/active/"_s;
+            QVERIFY(history->recordListen(owedTrack(), 1700000168, {activeId}) > 0);
+            core.listenBrainzHub()->uploadBacklog(activeId);
+            QTRY_COMPARE_WITH_TIMEOUT(server.heldSockets.size(), 1, 10000);
+            QCOMPARE(server.countFor(u"/active/"_s), before + 1);
+
+            setOffline(core, true);
+            setOffline(core, false);
+            QTest::qWait(300);
+            QCOMPARE(server.countFor(u"/active/"_s), before + 1);
+            QCOMPARE(history->pendingCount(activeId), 1);
+
+            server.holdPrefix.clear();
+            server.releaseHeld(200);
+            QTRY_COMPARE_WITH_TIMEOUT(history->pendingCount(activeId), 0, 10000);
+            QCOMPARE(server.countFor(u"/active/"_s), before + 1);
+        }
+
+        // 6d. Toggling uploads offline and back online while keyring Delete is
+        // held (Busy credential read) must preserve the in-flight submission
+        // and settle the retained HTTP 200 once after Delete is denied.
+        {
+            const int before = server.countFor(u"/active/"_s);
+            server.holdPrefix = u"/active/"_s;
+            QVERIFY(history->recordListen(owedTrack(), 1700000169, {activeId}) > 0);
+            core.listenBrainzHub()->uploadBacklog(activeId);
+            QTRY_COMPARE_WITH_TIMEOUT(server.heldSockets.size(), 1, 10000);
+            QCOMPARE(server.countFor(u"/active/"_s), before + 1);
+
+            fixture.mode = FaultService::HoldDelete;
+            const int deletesBefore = fixture.deletes;
+            const auto disconnected = std::make_shared<std::optional<SecretResult>>();
+            core.disconnectScrobbleCredential(activeId, [disconnected](SecretResult r) { *disconnected = r; });
+            QTRY_VERIFY(fixture.deletes == deletesBefore + 1 && !fixture.held.member().isEmpty());
+
+            setOffline(core, true);
+            setOffline(core, false);
+            QTest::qWait(150);
+
+            server.holdPrefix.clear();
+            server.releaseHeld(200);
+            QTest::qWait(200);
+            QCOMPARE(history->pendingCount(activeId), 1);
+
+            fixture.mode = FaultService::PersistentItemPersistentDefault;
+            QVERIFY(fixture.release({QVariant::fromValue(QDBusObjectPath(u"/org/freedesktop/secrets/prompt/fixture"_s))}));
+            QTRY_VERIFY(disconnected->has_value());
+            QCOMPARE(**disconnected, SecretResult::Denied);
+
+            QTRY_COMPARE_WITH_TIMEOUT(history->pendingCount(activeId), 0, 10000);
+            QTest::qWait(250);
+            QCOMPARE(server.countFor(u"/active/"_s), before + 1);
+        }
+
+        // 6e. Explicit credential retry ("Resume scrobbling") while a POST is
+        // in flight on the same route must preserve the outstanding request
+        // without issuing a duplicate POST.
+        {
+            const int before = server.countFor(u"/active/"_s);
+            server.holdPrefix = u"/active/"_s;
+            QVERIFY(history->recordListen(owedTrack(), 1700000171, {activeId}) > 0);
+            core.listenBrainzHub()->uploadBacklog(activeId);
+            QTRY_COMPARE_WITH_TIMEOUT(server.heldSockets.size(), 1, 10000);
+            QCOMPARE(server.countFor(u"/active/"_s), before + 1);
+
+            core.retryScrobbleCredential(activeId);
+            QTest::qWait(300);
+            QCOMPARE(server.countFor(u"/active/"_s), before + 1);
+            QCOMPARE(history->pendingCount(activeId), 1);
+
+            server.holdPrefix.clear();
+            server.releaseHeld(200);
+            QTRY_COMPARE_WITH_TIMEOUT(history->pendingCount(activeId), 0, 10000);
+            QCOMPARE(server.countFor(u"/active/"_s), before + 1);
+        }
+
+        // 7. An actual endpoint change invalidates the old in-flight submission
+        // so its stale failure cannot disable the new route.
+        {
+            const int before = server.countFor(u"/active/"_s);
+            server.holdPrefix = u"/active/"_s;
+            QVERIFY(history->recordListen(owedTrack(), 1700000170, {activeId}) > 0);
+            core.listenBrainzHub()->uploadBacklog(activeId);
+            QTRY_COMPARE_WITH_TIMEOUT(server.heldSockets.size(), 1, 10000);
+            QCOMPARE(server.countFor(u"/active/"_s), before + 1);
+
+            server.holdPrefix.clear();
+            auto moved = core.scrobbleDestinations();
+            for (auto &item : moved.items) {
+                if (item.id == activeId) item.apiRoot = endpoint(u"/active-moved"_s);
+            }
+            core.setScrobbleDestinations(moved);
+            QTRY_COMPARE_WITH_TIMEOUT(history->pendingCount(activeId), 0, 10000);
+            QCOMPARE(server.countFor(u"/active-moved/"_s), 1);
+
+            // Releasing a 401 on the superseded route must not disable activeId.
+            server.releaseHeld(401, R"({"code":401,"error":"stale"})");
+            QTest::qWait(250);
+            QVERIFY(core.scrobbleDestinations().find(activeId)->enabled);
+        }
+
+        QVERIFY(live.runtime.shutdown());
+    }
+
+    // Ordinary profiles must not expose user session credentials through
+    // CoreClient::scrobbleApplicationSetting and must advertise accurate
+    // per-field fallback copy in the Last.fm drawer.
+    void ordinaryLastFmDrawerPlaceholdersAndFrontendHygiene()
+    {
+        const QByteArray savedKey = qgetenv("LASTFM_API_KEY");
+        const QByteArray savedSecret = qgetenv("LASTFM_SHARED_SECRET");
+        const auto restoreEnv = qScopeGuard([&] {
+            if (savedKey.isNull()) qunsetenv("LASTFM_API_KEY");
+            else qputenv("LASTFM_API_KEY", savedKey);
+            if (savedSecret.isNull()) qunsetenv("LASTFM_SHARED_SECRET");
+            else qputenv("LASTFM_SHARED_SECRET", savedSecret);
+        });
+
+        qputenv("LASTFM_API_KEY", "ordinary-env-lastfm-key");
+        qputenv("LASTFM_SHARED_SECRET", "ordinary-env-lastfm-secret");
+
+        NavigationFixture runtime([] { return new RuntimeTest::InertPlayback; });
+        QVERIFY(runtime.start());
+        auto &core = runtime.core();
+        auto *client = runtime.client();
+
+        // Persist explicit editable Last.fm app credentials and user session secrets.
+        QVERIFY(core.database()->setSetting(u"lastfm.apiKey"_s, u"ordinary-explicit-key"_s));
+        QVERIFY(core.database()->setSetting(u"lastfm.sharedSecret"_s, u"ordinary-explicit-secret"_s));
+        QVERIFY(core.database()->setSetting(u"lastfm.sessionKey"_s, u"ordinary-user-session-secret"_s));
+        QVERIFY(core.database()->setSetting(u"listenbrainz.token"_s, u"ordinary-lb-user-token"_s));
+        {
+            const auto flushed = std::make_shared<std::optional<bool>>();
+            core.database()->settingsMirror()->flush(this, [flushed](bool ok) { *flushed = ok; });
+            QTRY_VERIFY(flushed->has_value() && **flushed);
+        }
+
+        // Frontend application-setting accessor must never expose user session credentials.
+        QCOMPARE(client->scrobbleApplicationSetting(u"lastfm.apiKey"_s), u"ordinary-explicit-key"_s);
+        QCOMPARE(client->scrobbleApplicationSetting(u"lastfm.sharedSecret"_s), u"ordinary-explicit-secret"_s);
+        QVERIFY(client->scrobbleApplicationSetting(u"lastfm.sessionKey"_s).isEmpty());
+        QVERIFY(client->scrobbleApplicationSetting(u"listenbrainz.token"_s).isEmpty());
+        QCOMPARE(client->lastFmApplicationFallback(u"lastfm.apiKey"_s),
+                 CoreClient::LastFmApplicationFallback::Environment);
+        QCOMPARE(client->lastFmApplicationFallback(u"lastfm.sharedSecret"_s),
+                 CoreClient::LastFmApplicationFallback::Environment);
+
+        auto window = runtime.makeWindow();
+        QVERIFY(window);
+        auto *lastFmAction = menuAction(*window, u"Last.fm API settings…"_s);
+        QVERIFY(lastFmAction);
+
+        // 1. With explicit editable values AND env defaults on an ordinary profile,
+        // placeholders must advertise environment fallback (not retained profile),
+        // and clearing both fields must resolve to the environment pair.
+        QString keyPlaceholderEnv;
+        QString secretPlaceholderEnv;
+        driveDialog(*window, [lastFmAction] { lastFmAction->trigger(); }, [&](QDialog &dialog) {
+            auto *apiKey = dialog.findChild<QLineEdit *>(u"lastfm.apiKey"_s);
+            auto *sharedSecret = dialog.findChild<QLineEdit *>(u"lastfm.sharedSecret"_s);
+            QVERIFY(apiKey && sharedSecret);
+            QCOMPARE(apiKey->text(), u"ordinary-explicit-key"_s);
+            QCOMPARE(sharedSecret->text(), u"ordinary-explicit-secret"_s);
+            keyPlaceholderEnv = apiKey->placeholderText();
+            secretPlaceholderEnv = sharedSecret->placeholderText();
+            apiKey->clear();
+            sharedSecret->clear();
+        });
+        QCOMPARE(keyPlaceholderEnv, u"Using environment setting (leave blank)"_s);
+        QCOMPARE(secretPlaceholderEnv, u"Using environment setting (leave blank)"_s);
+        QVERIFY(!keyPlaceholderEnv.contains(QChar(0x2014)));
+        QVERIFY(!secretPlaceholderEnv.contains(QChar(0x2014)));
+        QCOMPARE(client->lastFmApplicationCredentials(),
+                 (QPair<QString, QString>{u"ordinary-env-lastfm-key"_s, u"ordinary-env-lastfm-secret"_s}));
+
+        // 2. With env defaults cleared (and empty build defaults), the drawer
+        // must open expanded with required placeholders per field.
+        qunsetenv("LASTFM_API_KEY");
+        qunsetenv("LASTFM_SHARED_SECRET");
+        QString keyPlaceholderNone;
+        QString secretPlaceholderNone;
+        bool drawerExpanded = false;
+        driveDialog(*window, [lastFmAction] { lastFmAction->trigger(); }, [&](QDialog &dialog) {
+            auto *apiKey = dialog.findChild<QLineEdit *>(u"lastfm.apiKey"_s);
+            auto *sharedSecret = dialog.findChild<QLineEdit *>(u"lastfm.sharedSecret"_s);
+            auto *toggle = dialog.findChild<QToolButton *>(u"lastfm.credentialsDrawerToggle"_s);
+            QVERIFY(apiKey && sharedSecret && toggle);
+            keyPlaceholderNone = apiKey->placeholderText();
+            secretPlaceholderNone = sharedSecret->placeholderText();
+            drawerExpanded = toggle->isChecked();
+        });
+        QCOMPARE(keyPlaceholderNone, u"Required: your Last.fm API key"_s);
+        QCOMPARE(secretPlaceholderNone, u"Required: your Last.fm shared secret"_s);
+        QVERIFY(drawerExpanded);
+        QVERIFY(!keyPlaceholderNone.contains(QChar(0x2014)));
+        QVERIFY(!secretPlaceholderNone.contains(QChar(0x2014)));
+
+        window.reset();
+        QVERIFY(runtime.shutdown());
+    }
+
+    // An ordinary profile with only LISTENBRAINZ_TOKEN active must display a
+    // non-secret status in the credentials dialog and allow disconnecting to
+    // suppress the environment fallback.
+    void ordinaryEnvironmentOnlyListenBrainzDisconnectDialog()
+    {
+        const QByteArray savedToken = qgetenv("LISTENBRAINZ_TOKEN");
+        const auto restoreEnv = qScopeGuard([&] {
+            if (savedToken.isNull()) qunsetenv("LISTENBRAINZ_TOKEN");
+            else qputenv("LISTENBRAINZ_TOKEN", savedToken);
+        });
+        qputenv("LISTENBRAINZ_TOKEN", "synthetic-env-dialog-session");
+
+        NavigationFixture runtime([] { return new RuntimeTest::InertPlayback; });
+        QVERIFY(runtime.start());
+        auto &core = runtime.core();
+        core.setScrobbleOffline(true);
+
+        const auto dst = ScrobbleDestinationConfig::listenBrainzId();
+        const auto destinations = core.scrobbleDestinations();
+        const auto *lb = destinations.find(dst);
+        QVERIFY(lb != nullptr);
+
+        const auto uploadReadAvailable = [&]() {
+            ScrobbleSessions reader(*core.database(), core.scrobbleSecrets(), core.databasePath());
+            bool ok = false;
+            reader.read(dst, [&](SecretResult r, QByteArrayView v) {
+                ok = r == SecretResult::Ok && v == "synthetic-env-dialog-session";
+            }, /*upload=*/true);
+            return ok;
+        };
+        QVERIFY(uploadReadAvailable());
+
+        auto window = runtime.makeWindow();
+        QVERIFY(window);
+
+        QString beforeStatus;
+        QString promptText;
+        QString afterStatus;
+        bool beforeDisconnectEnabled = false;
+        bool afterDisconnectDisabled = false;
+
+        QTimer timer;
+        timer.setSingleShot(true);
+        QObject::connect(&timer, &QTimer::timeout, window.get(), [&] {
+            QPointer<QDialog> dialog(qobject_cast<QDialog *>(QApplication::activeModalWidget()));
+            if (!dialog) return;
+            const auto close = qScopeGuard([dialog] { if (dialog && dialog->isVisible()) dialog->reject(); });
+            auto *statusLabel = dialog->findChild<QLabel *>(u"scrobbleCredentialStatus"_s);
+            auto *disconnectBtn = dialog->findChild<QPushButton *>(u"scrobbleDisconnect"_s);
+            auto *resultLabel = dialog->findChild<QLabel *>(u"scrobbleCredentialResult"_s);
+            if (!statusLabel || !disconnectBtn || !resultLabel) return;
+            if (!QTest::qWaitFor([statusLabel, disconnectBtn] {
+                return statusLabel->text().contains(u"LISTENBRAINZ_TOKEN"_s) && disconnectBtn->isEnabled();
+            }, 6000)) return;
+            beforeStatus = statusLabel->text();
+            beforeDisconnectEnabled = disconnectBtn->isEnabled();
+
+            QTimer confirmTimer;
+            confirmTimer.setSingleShot(true);
+            QObject::connect(&confirmTimer, &QTimer::timeout, dialog.data(), [&] {
+                auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+                if (!box) return;
+                promptText = box->text();
+                if (auto *yes = box->button(QMessageBox::Yes)) yes->click();
+            });
+            confirmTimer.start(0);
+            disconnectBtn->click();
+
+            afterDisconnectDisabled = QTest::qWaitFor([statusLabel, disconnectBtn, resultLabel] {
+                return resultLabel->text() == u"Disconnected."_s
+                    && statusLabel->text() == u"No credential in this storage"_s
+                    && !disconnectBtn->isEnabled();
+            }, 6000);
+            afterStatus = statusLabel->text();
+        });
+        timer.start(0);
+        showScrobbleCredentials(*runtime.client(), window.get(), *lb);
+
+        QVERIFY(beforeDisconnectEnabled);
+        QVERIFY(afterDisconnectDisabled);
+        QVERIFY(!beforeStatus.contains(u"synthetic-env-dialog-session"_s));
+        QVERIFY(!beforeStatus.contains(QChar(0x2014)));
+        QVERIFY(promptText.contains(u"ignore the environment token"_s));
+        QVERIFY(!promptText.contains(QChar(0x2014)));
+        QCOMPARE(afterStatus, u"No credential in this storage"_s);
+        QVERIFY(!uploadReadAvailable());
+
+        window.reset();
+        QVERIFY(runtime.shutdown());
+    }
+
+    void confirmedOfflineDisconnectRetiresStaleHttpFailure()
+    {
+        class HoldingListenServer final : public QTcpServer {
+        public:
+            QStringList paths;
+            QList<QPointer<QTcpSocket>> held;
+
+            void releaseOne(int status, const QByteArray &body)
+            {
+                if (held.isEmpty()) return;
+                QPointer<QTcpSocket> socket = held.takeFirst();
+                if (!socket) return;
+                const QByteArray statusLine = status == 200
+                    ? QByteArrayLiteral("HTTP/1.1 200 OK")
+                    : QByteArray("HTTP/1.1 ") + QByteArray::number(status) + " Error";
+                socket->write(statusLine + "\r\nContent-Type: application/json\r\nContent-Length: "
+                              + QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+                socket->flush();
+                socket->disconnectFromHost();
+                socket->deleteLater();
+            }
+
+        protected:
+            void incomingConnection(qintptr handle) override
+            {
+                auto *socket = new QTcpSocket(this);
+                socket->setSocketDescriptor(handle);
+                connect(socket, &QTcpSocket::readyRead, this, [this, socket]() {
+                    m_buffers[socket] += socket->readAll();
+                    const QByteArray &buffer = m_buffers[socket];
+                    const int headerEnd = buffer.indexOf("\r\n\r\n");
+                    if (headerEnd < 0) return;
+                    const QByteArray head = buffer.left(headerEnd);
+                    int contentLength = 0;
+                    const auto lines = head.split('\n');
+                    for (const QByteArray &rawLine : lines) {
+                        const QByteArray line = rawLine.trimmed();
+                        if (line.toLower().startsWith("content-length:")) {
+                            contentLength = line.mid(15).trimmed().toInt();
+                        }
+                    }
+                    if (buffer.size() < headerEnd + 4 + contentLength) return;
+                    const auto firstLine = lines.value(0).trimmed().split(' ');
+                    if (firstLine.value(0) == "POST") {
+                        paths.append(QString::fromUtf8(firstLine.value(1)));
+                    }
+                    m_buffers.remove(socket);
+                    held.append(socket);
+                });
+            }
+
+        private:
+            QHash<QTcpSocket *, QByteArray> m_buffers;
+        };
+
+        NavigationFixture runtime([] { return new RuntimeTest::InertPlayback; });
+        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+        auto &core = runtime.core();
+        core.setScrobbleOffline(true);
+
+        HoldingListenServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        const QString apiRoot = ListenBrainzUrl::normalizeBase(
+            QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort())).apiRoot;
+
+        auto configs = core.scrobbleDestinations();
+        const QString id = configs.addCustom(u"Offline disconnect fixture"_s, apiRoot, true);
+        core.setScrobbleDestinations(configs);
+
+        const auto connectSameToken = [&]() {
+            const auto stored = std::make_shared<std::optional<SecretResult>>();
+            core.storeScrobbleCredential(id, ExtensionSecretBackend::SessionMemory,
+                                         ScrobbleSessions::secret(u"same-session-token"_s),
+                                         [stored](SecretResult r) { *stored = r; });
+            QTRY_VERIFY(stored->has_value());
+            QCOMPARE(**stored, SecretResult::Ok);
+        };
+        connectSameToken();
+
+        auto *history = core.listenHistory();
+        QVERIFY(history);
+        QVERIFY(history->recordListen(owedTrack(), 1700000501, {id}) > 0);
+        core.setScrobbleOffline(false);
+        QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
+        QCOMPARE(server.paths.size(), 1);
+
+        // Go offline, confirm disconnect while offline, release a 401 from the
+        // original request, reconnect with the same token, and return online.
+        core.setScrobbleOffline(true);
+        QTest::qWait(100);
+        const auto disconnected = std::make_shared<std::optional<SecretResult>>();
+        core.disconnectScrobbleCredential(id, [disconnected](SecretResult r) { *disconnected = r; });
+        QTRY_VERIFY(disconnected->has_value());
+        QCOMPARE(**disconnected, SecretResult::Ok);
+
+        server.releaseOne(401, R"({"code":401,"error":"old credential"})");
+        QTest::qWait(100);
+
+        connectSameToken();
+        QVERIFY(core.scrobbleDestinations().find(id) != nullptr);
+        QVERIFY(core.scrobbleDestinations().find(id)->enabled);
+        core.setScrobbleOffline(false);
+
+        QTRY_COMPARE_WITH_TIMEOUT(server.paths.size(), 2, 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
+        QVERIFY(core.scrobbleDestinations().find(id)->enabled);
+
+        server.releaseOne(200, R"({"status":"ok"})");
+        QTRY_COMPARE_WITH_TIMEOUT(history->pendingCount(id), 0, 10000);
+        QCOMPARE(history->sentCount(id), 1);
+        QVERIFY(core.scrobbleDestinations().find(id)->enabled);
+
+        QVERIFY(runtime.shutdown());
+    }
+
+    void removalHistoryFailureRetiresInFlightStaleHttp401()
+    {
+        class HoldingListenServer final : public QTcpServer {
+        public:
+            QStringList paths;
+            QList<QPointer<QTcpSocket>> held;
+
+            void releaseOne(int status, const QByteArray &body)
+            {
+                if (held.isEmpty()) return;
+                QPointer<QTcpSocket> socket = held.takeFirst();
+                if (!socket) return;
+                const QByteArray statusLine = status == 200
+                    ? QByteArrayLiteral("HTTP/1.1 200 OK")
+                    : QByteArray("HTTP/1.1 ") + QByteArray::number(status) + " Error";
+                socket->write(statusLine + "\r\nContent-Type: application/json\r\nContent-Length: "
+                              + QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+                socket->flush();
+                socket->disconnectFromHost();
+                socket->deleteLater();
+            }
+
+        protected:
+            void incomingConnection(qintptr handle) override
+            {
+                auto *socket = new QTcpSocket(this);
+                socket->setSocketDescriptor(handle);
+                connect(socket, &QTcpSocket::readyRead, this, [this, socket]() {
+                    m_buffers[socket] += socket->readAll();
+                    const QByteArray &buffer = m_buffers[socket];
+                    const int headerEnd = buffer.indexOf("\r\n\r\n");
+                    if (headerEnd < 0) return;
+                    const QByteArray head = buffer.left(headerEnd);
+                    int contentLength = 0;
+                    const auto lines = head.split('\n');
+                    for (const QByteArray &rawLine : lines) {
+                        const QByteArray line = rawLine.trimmed();
+                        if (line.toLower().startsWith("content-length:")) {
+                            contentLength = line.mid(15).trimmed().toInt();
+                        }
+                    }
+                    if (buffer.size() < headerEnd + 4 + contentLength) return;
+                    const auto firstLine = lines.value(0).trimmed().split(' ');
+                    if (firstLine.value(0) == "POST") {
+                        paths.append(QString::fromUtf8(firstLine.value(1)));
+                    }
+                    m_buffers.remove(socket);
+                    held.append(socket);
+                });
+            }
+
+        private:
+            QHash<QTcpSocket *, QByteArray> m_buffers;
+        };
+
+        for (const bool useAbortTrigger : {true, false}) {
+            RuntimeHost host(RuntimeHost::Mode::Inline, [] { return new RuntimeTest::InertPlayback; });
+            CoreClient client(host);
+            QString startupError;
+            bool stopped = false;
+            bool clean = true;
+            connect(&host, &RuntimeHost::startupFailed, &host,
+                [&](const StartupStorage::Report &report) { startupError = report.summary(); });
+            connect(&host, &RuntimeHost::stopped, &host, [&](bool c) {
+                stopped = true;
+                clean = c;
+            });
+            auto ensureStopped = qScopeGuard([&] {
+                if (!stopped && !host.isStopping()) host.shutdown(std::chrono::milliseconds(10000));
+                if (!stopped) Q_UNUSED(QTest::qWaitFor([&] { return stopped; }, 11000));
+            });
+            host.start(StoreGeneration::select());
+            QVERIFY2(QTest::qWaitFor([&] { return client.isReady() || !startupError.isEmpty(); }, 10000)
+                     && client.isReady(), qPrintable(startupError));
+            {
+                auto drained = std::make_shared<bool>(false);
+                client.barrier(&client, [drained] { *drained = true; });
+                QVERIFY(QTest::qWaitFor([drained] { return *drained; }, 10000));
+            }
+            auto &core = *host.inlineRuntime();
+            core.setScrobbleOffline(true);
+
+            HoldingListenServer server;
+            QVERIFY(server.listen(QHostAddress::LocalHost));
+            const QString apiRoot = ListenBrainzUrl::normalizeBase(
+                QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort())).apiRoot;
+
+            auto configs = core.scrobbleDestinations();
+            const QString id = configs.addCustom(u"Removal history failure fixture"_s, apiRoot, true);
+            core.setScrobbleDestinations(configs);
+
+            const auto connectSameToken = [&]() {
+                const auto stored = std::make_shared<std::optional<SecretResult>>();
+                core.storeScrobbleCredential(id, ExtensionSecretBackend::SessionMemory,
+                                             ScrobbleSessions::secret(u"same-removal-token"_s),
+                                             [stored](SecretResult r) { *stored = r; });
+                QTRY_VERIFY(stored->has_value());
+                QCOMPARE(**stored, SecretResult::Ok);
+            };
+            connectSameToken();
+
+            auto *history = core.listenHistory();
+            QVERIFY(history);
+            QVERIFY(history->recordListen(owedTrack(), useAbortTrigger ? 1700000601 : 1700000602, {id}) > 0);
+            core.setScrobbleOffline(false);
+            QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
+            QCOMPARE(server.paths.size(), 1);
+
+            QSignalSpy disabled(&core, &AppCore::scrobbleDestinationDisabled);
+            QList<ScrobbleRemovalStatus> removalStages;
+            connect(&core, &AppCore::scrobbleRemovalChanged, this, [&](const QString &changedId, ScrobbleRemovalStatus st) {
+                if (changedId == id) removalStages.append(st);
+            });
+
+            core.setScrobbleOffline(true);
+            QTest::qWait(100);
+
+            const QString historyPath = core.listenHistoryPath();
+            auto execHistorySql = [&](const QString &sql) {
+                const QString conn = u"rem-hist-sql-"_s + QUuid::createUuid().toString(QUuid::WithoutBraces);
+                bool ok = false;
+                {
+                    QSqlDatabase db = QSqlDatabase::addDatabase(u"QSQLITE"_s, conn);
+                    db.setDatabaseName(historyPath);
+                    if (db.open()) {
+                        QSqlQuery q(db);
+                        ok = q.exec(sql);
+                        db.close();
+                    }
+                }
+                QSqlDatabase::removeDatabase(conn);
+                return ok;
+            };
+
+            std::atomic<bool> lockAcquired{false};
+            std::atomic<bool> releaseLock{false};
+            std::thread lockThread;
+            auto joinLock = qScopeGuard([&] {
+                releaseLock.store(true);
+                if (lockThread.joinable()) lockThread.join();
+            });
+
+            if (useAbortTrigger) {
+                QVERIFY(execHistorySql(u"CREATE TRIGGER reject_removal_delete BEFORE DELETE ON listen_deliveries "
+                                       "BEGIN SELECT RAISE(ABORT, 'history delete blocked'); END"_s));
+            } else {
+                lockThread = std::thread([&] {
+                    const QString conn = u"rem-hist-lock-"_s + QUuid::createUuid().toString(QUuid::WithoutBraces);
+                    {
+                        QSqlDatabase db = QSqlDatabase::addDatabase(u"QSQLITE"_s, conn);
+                        db.setDatabaseName(historyPath);
+                        if (db.open()) {
+                            QSqlQuery q(db);
+                            if (q.exec(u"BEGIN IMMEDIATE"_s)) {
+                                lockAcquired.store(true);
+                                while (!releaseLock.load()) {
+                                    QThread::msleep(20);
+                                }
+                                q.exec(u"ROLLBACK"_s);
+                            }
+                            db.close();
+                        }
+                    }
+                    QSqlDatabase::removeDatabase(conn);
+                });
+                QTRY_VERIFY_WITH_TIMEOUT(lockAcquired.load(), 5000);
+            }
+
+            core.removeScrobbleDestination(id);
+            QTRY_VERIFY_WITH_TIMEOUT(!removalStages.isEmpty()
+                && removalStages.last().stage == ScrobbleRemovalStatus::Stage::HistoryFailed, 15000);
+
+            const auto status = std::make_shared<std::optional<ScrobbleSessions::Status>>();
+            core.scrobbleCredentialStatus(id, [status](ScrobbleSessions::Status s) { *status = s; });
+            QTRY_VERIFY(status->has_value());
+            QCOMPARE((*status)->result, SecretResult::Missing);
+
+            if (useAbortTrigger) {
+                QVERIFY(execHistorySql(u"DROP TRIGGER reject_removal_delete"_s));
+            } else {
+                releaseLock.store(true);
+                lockThread.join();
+            }
+
+            // Release the stale 401 from the pre-removal request, reconnect the
+            // same token, and return online; the replacement must stay enabled
+            // and deliver cleanly.
+            server.releaseOne(401, R"({"code":401,"error":"stale credential"})");
+            QTest::qWait(100);
+
+            connectSameToken();
+            QVERIFY(core.scrobbleDestinations().find(id) != nullptr);
+            QVERIFY(core.scrobbleDestinations().find(id)->enabled);
+            core.setScrobbleOffline(false);
+
+            QTRY_COMPARE_WITH_TIMEOUT(server.paths.size(), 2, 10000);
+            QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
+            QCOMPARE(disabled.count(), 0);
+            QVERIFY(core.scrobbleDestinations().find(id)->enabled);
+
+            server.releaseOne(200, R"({"status":"ok"})");
+            QTRY_COMPARE_WITH_TIMEOUT(history->pendingCount(id), 0, 10000);
+            QCOMPARE(history->sentCount(id), 1);
+            QCOMPARE(disabled.count(), 0);
+            QVERIFY(core.scrobbleDestinations().find(id)->enabled);
+
+            host.shutdown(std::chrono::milliseconds(10000));
+            QVERIFY(QTest::qWaitFor([&] { return stopped; }, 11000));
+            QVERIFY(!clean);
+            ensureStopped.dismiss();
+        }
+    }
+
+    void singleDestinationToggleViaSetScrobbleDestinationsPreservesInFlight()
+    {
+        class HoldingPostServer final : public QTcpServer {
+        public:
+            QStringList paths;
+            QList<QPointer<QTcpSocket>> held;
+
+            void releaseOne(int status, const QByteArray &contentType, const QByteArray &body)
+            {
+                if (held.isEmpty()) return;
+                QPointer<QTcpSocket> socket = held.takeFirst();
+                if (!socket) return;
+                const QByteArray statusLine = status == 200
+                    ? QByteArrayLiteral("HTTP/1.1 200 OK")
+                    : QByteArray("HTTP/1.1 ") + QByteArray::number(status) + " Error";
+                socket->write(statusLine + "\r\nContent-Type: " + contentType + "\r\nContent-Length: "
+                              + QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+                socket->flush();
+                socket->disconnectFromHost();
+                socket->deleteLater();
+            }
+
+        protected:
+            void incomingConnection(qintptr handle) override
+            {
+                auto *socket = new QTcpSocket(this);
+                socket->setSocketDescriptor(handle);
+                connect(socket, &QTcpSocket::readyRead, this, [this, socket]() {
+                    m_buffers[socket] += socket->readAll();
+                    const QByteArray &buffer = m_buffers[socket];
+                    const int headerEnd = buffer.indexOf("\r\n\r\n");
+                    if (headerEnd < 0) return;
+                    const QByteArray head = buffer.left(headerEnd);
+                    int contentLength = 0;
+                    const auto lines = head.split('\n');
+                    for (const QByteArray &rawLine : lines) {
+                        const QByteArray line = rawLine.trimmed();
+                        if (line.toLower().startsWith("content-length:")) {
+                            contentLength = line.mid(15).trimmed().toInt();
+                        }
+                    }
+                    if (buffer.size() < headerEnd + 4 + contentLength) return;
+                    const auto firstLine = lines.value(0).trimmed().split(' ');
+                    if (firstLine.value(0) == "POST") {
+                        paths.append(QString::fromUtf8(firstLine.value(1)));
+                    }
+                    m_buffers.remove(socket);
+                    held.append(socket);
+                });
+            }
+
+        private:
+            QHash<QTcpSocket *, QByteArray> m_buffers;
+        };
+
+        const QByteArray okJson = QByteArrayLiteral(R"({"status":"ok"})");
+        const QByteArray okXml = QByteArrayLiteral(
+            R"(<lfm status="ok"><scrobbles accepted="1" ignored="0"><scrobble><ignoredMessage code="0"/></scrobble></scrobbles></lfm>)");
+
+        NavigationFixture runtime([] { return new RuntimeTest::InertPlayback; });
+        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+        auto &core = runtime.core();
+        core.setScrobbleOffline(true);
+
+        // (a) ListenBrainz-compatible destination toggled off and on via setScrobbleDestinations.
+        {
+            HoldingPostServer server;
+            QVERIFY(server.listen(QHostAddress::LocalHost));
+            const QString apiRoot = ListenBrainzUrl::normalizeBase(
+                QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort())).apiRoot;
+
+            auto configs = core.scrobbleDestinations();
+            const QString id = configs.addCustom(u"Toggle LB fixture"_s, apiRoot, true);
+            core.setScrobbleDestinations(configs);
+
+            const auto stored = std::make_shared<std::optional<SecretResult>>();
+            core.storeScrobbleCredential(id, ExtensionSecretBackend::SessionMemory,
+                                         ScrobbleSessions::secret(u"toggle-lb-token"_s),
+                                         [stored](SecretResult r) { *stored = r; });
+            QTRY_VERIFY(stored->has_value());
+            QCOMPARE(**stored, SecretResult::Ok);
+
+            auto *history = core.listenHistory();
+            QVERIFY(history);
+            QVERIFY(history->recordListen(owedTrack(), 1700000951, {id}) > 0);
+            core.setScrobbleOffline(false);
+            QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
+            QCOMPARE(server.paths.size(), 1);
+
+            auto disabled = core.scrobbleDestinations();
+            QVERIFY(disabled.setEnabled(id, false));
+            core.setScrobbleDestinations(disabled);
+            QTest::qWait(80);
+
+            auto reenabled = core.scrobbleDestinations();
+            QVERIFY(reenabled.setEnabled(id, true));
+            core.setScrobbleDestinations(reenabled);
+            QTest::qWait(150);
+            QCOMPARE(server.paths.size(), 1);
+
+            server.releaseOne(200, "application/json", okJson);
+            QTRY_COMPARE_WITH_TIMEOUT(history->pendingCount(id), 0, 10000);
+            QTest::qWait(100);
+            QCOMPARE(server.paths.size(), 1);
+            QCOMPARE(history->sentCount(id), 1);
+
+            // Second listen: respond HTTP 200 while disabled, settle cleanly on re-enable.
+            QVERIFY(history->recordListen(owedTrack(), 1700000952, {id}) > 0);
+            core.listenBrainzHub()->uploadBacklog(id);
+            QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
+            QCOMPARE(server.paths.size(), 2);
+
+            core.setScrobbleDestinations(disabled);
+            QTest::qWait(80);
+            server.releaseOne(200, "application/json", okJson);
+            QTest::qWait(120);
+            QCOMPARE(history->pendingCount(id), 1);
+
+            core.setScrobbleDestinations(reenabled);
+            QTRY_COMPARE_WITH_TIMEOUT(history->pendingCount(id), 0, 10000);
+            QTest::qWait(100);
+            QCOMPARE(server.paths.size(), 2);
+            QCOMPARE(history->sentCount(id), 2);
+        }
+
+        // (b) Last.fm destination toggled off and on via setScrobbleDestinations.
+        {
+            core.setScrobbleOffline(true);
+            HoldingPostServer server;
+            QVERIFY(server.listen(QHostAddress::LocalHost));
+            QVERIFY(QMetaObject::invokeMethod(
+                core.lastFmScrobbler(), "setApiEndpoint", Qt::BlockingQueuedConnection,
+                Q_ARG(QUrl, QUrl(QStringLiteral("http://127.0.0.1:%1/2.0/").arg(server.serverPort())))));
+
+            const QString lastFmId = ScrobbleDestinationConfig::lastFmId();
+            QVERIFY(core.database()->setSetting(u"lastfm.apiKey"_s, u"toggle-api-key"_s));
+            QVERIFY(core.database()->setSetting(u"lastfm.sharedSecret"_s, u"toggle-shared-secret"_s));
+            QVERIFY(core.database()->setSetting(ScrobbleSessions::legacyKey(lastFmId), u"toggle-session-key"_s));
+
+            auto enabled = core.scrobbleDestinations();
+            QVERIFY(enabled.setEnabled(lastFmId, true));
+            core.setScrobbleDestinations(enabled);
+
+            auto *history = core.listenHistory();
+            QVERIFY(history);
+            QVERIFY(history->recordListen(owedTrack(), 1700000961, {lastFmId}) > 0);
+            core.setScrobbleOffline(false);
+            QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
+            QCOMPARE(server.paths.size(), 1);
+
+            auto disabled = core.scrobbleDestinations();
+            QVERIFY(disabled.setEnabled(lastFmId, false));
+            core.setScrobbleDestinations(disabled);
+            QTest::qWait(80);
+
+            core.setScrobbleDestinations(enabled);
+            QTest::qWait(150);
+            QCOMPARE(server.paths.size(), 1);
+
+            server.releaseOne(200, "application/xml", okXml);
+            QTRY_COMPARE_WITH_TIMEOUT(history->pendingCount(lastFmId), 0, 10000);
+            QTest::qWait(100);
+            QCOMPARE(server.paths.size(), 1);
+            QCOMPARE(history->sentCount(lastFmId), 1);
+
+            // Second listen: respond HTTP 200 while disabled, settle cleanly on re-enable.
+            QVERIFY(history->recordListen(owedTrack(), 1700000962, {lastFmId}) > 0);
+            QVERIFY(QMetaObject::invokeMethod(core.lastFmScrobbler(), "uploadBacklog", Qt::QueuedConnection));
+            QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
+            QCOMPARE(server.paths.size(), 2);
+
+            core.setScrobbleDestinations(disabled);
+            QTest::qWait(80);
+            server.releaseOne(200, "application/xml", okXml);
+            QTest::qWait(120);
+            QCOMPARE(history->pendingCount(lastFmId), 1);
+
+            core.setScrobbleDestinations(enabled);
+            QTRY_COMPARE_WITH_TIMEOUT(history->pendingCount(lastFmId), 0, 10000);
+            QTest::qWait(100);
+            QCOMPARE(server.paths.size(), 2);
+            QCOMPARE(history->sentCount(lastFmId), 2);
+        }
+
+        QVERIFY(runtime.shutdown());
+    }
+
+    void deniedKeyringReadPreservesInFlightReceiptAcrossBothScrobblers()
+    {
+        class HoldingPostServer final : public QTcpServer {
+        public:
+            QStringList paths;
+            QStringList authorizations;
+            QList<QPointer<QTcpSocket>> held;
+
+            void releaseOne(int status, const QByteArray &contentType, const QByteArray &body)
+            {
+                if (held.isEmpty()) return;
+                QPointer<QTcpSocket> socket = held.takeFirst();
+                if (!socket) return;
+                const QByteArray statusLine = status == 200
+                    ? QByteArrayLiteral("HTTP/1.1 200 OK")
+                    : QByteArray("HTTP/1.1 ") + QByteArray::number(status) + " Error";
+                socket->write(statusLine + "\r\nContent-Type: " + contentType + "\r\nContent-Length: "
+                              + QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+                socket->flush();
+                socket->disconnectFromHost();
+                socket->deleteLater();
+            }
+
+        protected:
+            void incomingConnection(qintptr handle) override
+            {
+                auto *socket = new QTcpSocket(this);
+                socket->setSocketDescriptor(handle);
+                connect(socket, &QTcpSocket::readyRead, this, [this, socket]() {
+                    m_buffers[socket] += socket->readAll();
+                    const QByteArray &buffer = m_buffers[socket];
+                    const int headerEnd = buffer.indexOf("\r\n\r\n");
+                    if (headerEnd < 0) return;
+                    const QByteArray head = buffer.left(headerEnd);
+                    int contentLength = 0;
+                    const auto lines = head.split('\n');
+                    QString auth;
+                    for (const QByteArray &rawLine : lines) {
+                        const QByteArray line = rawLine.trimmed();
+                        if (line.toLower().startsWith("content-length:")) {
+                            contentLength = line.mid(15).trimmed().toInt();
+                        } else if (line.toLower().startsWith("authorization:")) {
+                            auth = QString::fromUtf8(line.mid(14).trimmed());
+                        }
+                    }
+                    if (buffer.size() < headerEnd + 4 + contentLength) return;
+                    const auto firstLine = lines.value(0).trimmed().split(' ');
+                    if (firstLine.value(0) == "POST") {
+                        paths.append(QString::fromUtf8(firstLine.value(1)));
+                        authorizations.append(auth);
+                    }
+                    m_buffers.remove(socket);
+                    held.append(socket);
+                });
+            }
+
+        private:
+            QHash<QTcpSocket *, QByteArray> m_buffers;
+        };
+
+        const QByteArray okJson = QByteArrayLiteral(R"({"status":"ok"})");
+        const QByteArray okXml = QByteArrayLiteral(
+            R"(<lfm status="ok"><scrobbles accepted="1" ignored="0"><scrobble><ignoredMessage code="0"/></scrobble></scrobbles></lfm>)");
+
+        HoldingPostServer lbServer;
+        QVERIFY(lbServer.listen(QHostAddress::LocalHost, 0));
+        const QString lbApiRoot = ListenBrainzUrl::normalizeBase(
+            QStringLiteral("http://127.0.0.1:%1/lb").arg(lbServer.serverPort())).apiRoot;
+
+        HoldingPostServer lfmServer;
+        QVERIFY(lfmServer.listen(QHostAddress::LocalHost, 0));
+        const QUrl lfmEndpoint(QStringLiteral("http://127.0.0.1:%1/2.0/").arg(lfmServer.serverPort()));
+
+        FaultService fixture(u"synthetic-denied-retry"_s);
+        QVERIFY(fixture.start());
+        fixture.persistentSecret = QByteArrayLiteral("synthetic-denied-retry-secret");
+        fixture.mode = FaultService::PersistentItemPersistentDefault;
+
+        QString customLbId;
+        const QString lastFmId = ScrobbleDestinationConfig::lastFmId();
+        {
+            Fixture seed;
+            QVERIFY(seed.start());
+            auto &core = seed.runtime.core();
+            setOffline(core, true);
+            QVERIFY(core.database()->setSetting(u"lastfm.apiKey"_s, u"denied-retry-api-key"_s));
+            QVERIFY(core.database()->setSetting(u"lastfm.sharedSecret"_s, u"denied-retry-shared-secret"_s));
+            auto destinations = core.scrobbleDestinations();
+            customLbId = destinations.addCustom(u"DeniedRetryLB"_s, lbApiRoot, true);
+            QVERIFY(destinations.setEnabled(lastFmId, true));
+            core.setScrobbleDestinations(destinations);
+            QVERIFY(seed.runtime.shutdown());
+        }
+
+        {
+            const QString libraryPath = QDir(qEnvironmentVariable("MUZAITEN_STATE_ROOT")).filePath(u"data/library.sqlite"_s);
+            const QString connName = u"denied-retry-seed"_s;
+            {
+                QSqlDatabase db = QSqlDatabase::addDatabase(u"QSQLITE"_s, connName);
+                db.setDatabaseName(libraryPath);
+                QVERIFY(db.open());
+                QSqlQuery query(db);
+                QVERIFY(query.prepare(u"INSERT OR REPLACE INTO scrobbler_session_routes(id, backend, slot, account) "
+                                      "VALUES(?, 'keyring', 'initial', '')"_s));
+                for (const auto &id : {customLbId, lastFmId}) {
+                    query.bindValue(0, id);
+                    QVERIFY(query.exec());
+                }
+                db.close();
+            }
+            QSqlDatabase::removeDatabase(connName);
+        }
+
+        Fixture live;
+        QVERIFY(live.start());
+        auto &core = live.runtime.core();
+        auto *history = core.listenHistory();
+        QVERIFY(history);
+        QVERIFY(QMetaObject::invokeMethod(
+            core.lastFmScrobbler(), "setApiEndpoint", Qt::BlockingQueuedConnection, Q_ARG(QUrl, lfmEndpoint)));
+
+        // (a) ListenBrainz: AccessDenied during retryScrobbleCredential must retain
+        // the held HTTP 200 receipt, keep uploads paused while denied, and settle
+        // once without issuing a duplicate POST when identical access returns.
+        {
+            QVERIFY(history->recordListen(owedTrack(), 1700001101, {customLbId}) > 0);
+            setOffline(core, false);
+            QTRY_COMPARE_WITH_TIMEOUT(lbServer.held.size(), 1, 10000);
+            QCOMPARE(lbServer.paths.size(), 1);
+
+            fixture.mode = FaultService::Denied;
+            const int searchesBefore = fixture.searches;
+            core.retryScrobbleCredential(customLbId);
+            QTRY_VERIFY_WITH_TIMEOUT(fixture.searches >= searchesBefore + 1, 10000);
+            QTest::qWait(150);
+
+            lbServer.releaseOne(200, "application/json", okJson);
+            QTest::qWait(200);
+            QCOMPARE(history->pendingCount(customLbId), 1);
+            QCOMPARE(lbServer.paths.size(), 1);
+
+            fixture.mode = FaultService::PersistentItemPersistentDefault;
+            core.retryScrobbleCredential(customLbId);
+            QTRY_COMPARE_WITH_TIMEOUT(history->pendingCount(customLbId), 0, 10000);
+            QTest::qWait(250);
+            QCOMPARE(lbServer.paths.size(), 1);
+            QCOMPARE(history->sentCount(customLbId), 1);
+        }
+
+        // (b) Last.fm: AccessDenied during retryScrobbleCredential must retain the
+        // held HTTP 200 receipt, keep uploads paused while denied, and settle once
+        // without issuing a duplicate POST when identical access returns.
+        {
+            QVERIFY(history->recordListen(owedTrack(), 1700001102, {lastFmId}) > 0);
+            QVERIFY(QMetaObject::invokeMethod(core.lastFmScrobbler(), "uploadBacklog", Qt::QueuedConnection));
+            QTRY_COMPARE_WITH_TIMEOUT(lfmServer.held.size(), 1, 10000);
+            QCOMPARE(lfmServer.paths.size(), 1);
+
+            fixture.mode = FaultService::Denied;
+            const int searchesBefore = fixture.searches;
+            core.retryScrobbleCredential(lastFmId);
+            QTRY_VERIFY_WITH_TIMEOUT(fixture.searches >= searchesBefore + 1, 10000);
+            QTest::qWait(150);
+
+            lfmServer.releaseOne(200, "application/xml", okXml);
+            QTest::qWait(200);
+            QCOMPARE(history->pendingCount(lastFmId), 1);
+            QCOMPARE(lfmServer.paths.size(), 1);
+
+            fixture.mode = FaultService::PersistentItemPersistentDefault;
+            core.retryScrobbleCredential(lastFmId);
+            QTRY_COMPARE_WITH_TIMEOUT(history->pendingCount(lastFmId), 0, 10000);
+            QTest::qWait(250);
+            QCOMPARE(lfmServer.paths.size(), 1);
+            QCOMPARE(history->sentCount(lastFmId), 1);
+        }
+
+        // (c) ListenBrainz: when access returns with a rotated credential, the old
+        // route's retained receipt is retired instead of settling under the new route.
+        {
+            QVERIFY(history->recordListen(owedTrack(), 1700001103, {customLbId}) > 0);
+            core.listenBrainzHub()->uploadBacklog(customLbId);
+            QTRY_COMPARE_WITH_TIMEOUT(lbServer.held.size(), 1, 10000);
+            QCOMPARE(lbServer.paths.size(), 2);
+
+            fixture.mode = FaultService::Denied;
+            const int searchesBefore = fixture.searches;
+            core.retryScrobbleCredential(customLbId);
+            QTRY_VERIFY_WITH_TIMEOUT(fixture.searches >= searchesBefore + 1, 10000);
+            QTest::qWait(150);
+
+            lbServer.releaseOne(200, "application/json", okJson);
+            QTest::qWait(200);
+            QCOMPARE(history->pendingCount(customLbId), 1);
+
+            fixture.persistentSecret = QByteArrayLiteral("synthetic-denied-retry-rotated");
+            fixture.mode = FaultService::PersistentItemPersistentDefault;
+            core.retryScrobbleCredential(customLbId);
+            QTRY_COMPARE_WITH_TIMEOUT(lbServer.held.size(), 1, 10000);
+            QCOMPARE(lbServer.paths.size(), 3);
+            QCOMPARE(lbServer.authorizations.last(), u"Token synthetic-denied-retry-rotated"_s);
+
+            lbServer.releaseOne(200, "application/json", okJson);
+            QTRY_COMPARE_WITH_TIMEOUT(history->pendingCount(customLbId), 0, 10000);
+            QCOMPARE(history->sentCount(customLbId), 2);
+        }
+
+        // (d) ListenBrainz: a confirmed Missing lookup retires the retained receipt
+        // so restoring the old token later does not settle the retired submission.
+        {
+            QVERIFY(history->recordListen(owedTrack(), 1700001104, {customLbId}) > 0);
+            core.listenBrainzHub()->uploadBacklog(customLbId);
+            QTRY_COMPARE_WITH_TIMEOUT(lbServer.held.size(), 1, 10000);
+            QCOMPARE(lbServer.paths.size(), 4);
+
+            fixture.mode = FaultService::Denied;
+            const int searchesBefore = fixture.searches;
+            core.retryScrobbleCredential(customLbId);
+            QTRY_VERIFY_WITH_TIMEOUT(fixture.searches >= searchesBefore + 1, 10000);
+            QTest::qWait(150);
+
+            lbServer.releaseOne(200, "application/json", okJson);
+            QTest::qWait(200);
+            QCOMPARE(history->pendingCount(customLbId), 1);
+
+            // Confirmed Missing must retire the retained receipt.
+            fixture.persistentSlot = u"nonexistent-slot"_s;
+            fixture.mode = FaultService::PersistentItemPersistentDefault;
+            const int missingSearches = fixture.searches;
+            core.retryScrobbleCredential(customLbId);
+            QTRY_VERIFY_WITH_TIMEOUT(fixture.searches >= missingSearches + 1, 10000);
+            QTest::qWait(200);
+            QCOMPARE(history->pendingCount(customLbId), 1);
+
+            // Restoring the slot later starts a fresh POST because Missing retired the old receipt.
+            fixture.persistentSlot.clear();
+            core.retryScrobbleCredential(customLbId);
+            QTRY_COMPARE_WITH_TIMEOUT(lbServer.held.size(), 1, 10000);
+            QCOMPARE(lbServer.paths.size(), 5);
+            lbServer.releaseOne(200, "application/json", okJson);
+            QTRY_COMPARE_WITH_TIMEOUT(history->pendingCount(customLbId), 0, 10000);
+            QCOMPARE(history->sentCount(customLbId), 3);
+        }
+
+        QVERIFY(live.runtime.shutdown());
     }
 
     // The prior process shut down after the storage and upstream failures.

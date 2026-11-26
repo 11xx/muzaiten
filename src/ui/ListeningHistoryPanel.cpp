@@ -528,22 +528,31 @@ void ListeningHistoryPanel::queueSelected()
     auto counts = std::make_shared<QHash<QString, int>>();
     const auto store = m_writer->usesSelectedHistory() ? LibraryWriter::Store::ScrobbleDelivery : LibraryWriter::Store::History;
     m_writer->write(this, 0, store, [queueable, counts](LibraryWriter::Stores &stores, QString &error) {
-        for (auto it = queueable.cbegin(); it != queueable.cend(); ++it) {
-            int changed = 0;
-            if (stores.delivery) {
+        if (stores.delivery) {
+            for (auto it = queueable.cbegin(); it != queueable.cend(); ++it) {
+                int changed = 0;
                 for (const auto &row : it.value()) {
                     const int added = stores.delivery->owe({row.listenId, row.listenedAtSecs, row.track}, {it.key()});
                     if (added < 0) { error = stores.delivery->lastError(); return false; }
                     changed += added;
                 }
-            } else {
-                QList<qint64> legacyIds;
-                for (const auto &row : it.value()) legacyIds.append(row.id);
-                changed = stores.history.markOwed(it.key(), legacyIds);
-                if (changed < 0) { error = stores.history.lastError(); return false; }
+                counts->insert(it.key(), changed);
             }
-            counts->insert(it.key(), changed);
+            return true;
         }
+        QHash<QString, QList<qint64>> idsByDestination;
+        for (auto it = queueable.cbegin(); it != queueable.cend(); ++it) {
+            QList<qint64> legacyIds;
+            legacyIds.reserve(it.value().size());
+            for (const auto &row : it.value()) legacyIds.append(row.id);
+            idsByDestination.insert(it.key(), std::move(legacyIds));
+        }
+        QHash<QString, int> perDestination;
+        if (stores.history.markOwed(idsByDestination, &perDestination) < 0) {
+            error = stores.history.lastError();
+            return false;
+        }
+        *counts = std::move(perDestination);
         return true;
     }, [this, counts, ids](Async::Result<bool> result) {
         if (!result.ok()) { m_summary->setText(result.error.message); return; }
@@ -587,14 +596,23 @@ void ListeningHistoryPanel::clearBacklogs()
     auto total = std::make_shared<int>(0);
     const auto store = m_writer->usesSelectedHistory() ? LibraryWriter::Store::ScrobbleDelivery : LibraryWriter::Store::History;
     m_writer->write(this, 0, store, [ids, total](LibraryWriter::Stores &stores, QString &error) {
-        for (const QString &id : ids) {
-            const int changed = stores.delivery ? stores.delivery->clearPending(id) : stores.history.clearPending(id);
-            if (changed < 0) {
-                error = stores.delivery ? stores.delivery->lastError() : stores.history.lastError();
-                return false;
+        if (stores.delivery) {
+            for (const QString &id : ids) {
+                const int changed = stores.delivery->clearPending(id);
+                if (changed < 0) {
+                    error = stores.delivery->lastError();
+                    return false;
+                }
+                *total += changed;
             }
-            *total += changed;
+            return true;
         }
+        const int changed = stores.history.clearPending(ids);
+        if (changed < 0) {
+            error = stores.history.lastError();
+            return false;
+        }
+        *total = changed;
         return true;
     }, [this, ids, total](Async::Result<bool> result) {
         if (!result.ok()) { m_summary->setText(result.error.message); return; }

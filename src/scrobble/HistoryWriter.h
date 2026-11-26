@@ -17,6 +17,7 @@ class HistoryWriter final : public QObject {
 public:
     using Completion = std::function<void(Async::Result<qint64>)>;
     explicit HistoryWriter(StoreFile path, QObject *parent = nullptr);
+    HistoryWriter(StoreFile path, StoreFile bridgedDeliveries, QObject *parent = nullptr);
     ~HistoryWriter() override;
     // A duplicate completed listen succeeds with value 0 and adds no obligation.
     Async::RequestId recordListen(Track track, qint64 listenedAtSecs, QStringList destinations,

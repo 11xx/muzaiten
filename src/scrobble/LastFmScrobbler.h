@@ -10,10 +10,12 @@
 #include <QList>
 #include <QNetworkAccessManager>
 #include <QObject>
+#include <QPointer>
 #include <QTimer>
 #include <QUrl>
 
 #include <memory>
+#include <optional>
 
 class QNetworkReply;
 
@@ -30,6 +32,11 @@ public:
     ~LastFmScrobbler() override;
 
     void setSessionPermit(ScrobblePermit permit);
+    void retireInFlight();
+    void configureWithPermit(ScrobblePermit permit, bool enabled, bool uploadAllowed, const QString &apiKey,
+                             const QString &sharedSecret, const QString &sessionKey, const StoreFile &history,
+                             const ScrobbleDeliveryPath &delivery = {}, bool preserveSameRouteInFlight = false,
+                             bool credentialPending = false);
 
 public slots:
     // uploadAllowed=false is the offline buffer: credentials stay configured
@@ -74,10 +81,53 @@ private:
         NowPlaying,
         Scrobble,
     };
+    struct RouteKey {
+        QUrl apiEndpoint;
+        QString apiKey;
+        QString sharedSecret;
+        QString sessionKey;
+        QString historyPath;
+        ScrobbleDeliveryPath deliveryPath;
+
+        bool operator==(const RouteKey &other) const = default;
+        bool isValid() const
+        {
+            return apiEndpoint.isValid() && !apiEndpoint.isEmpty()
+                && !apiKey.isEmpty() && !sharedSecret.isEmpty() && !sessionKey.isEmpty();
+        }
+    };
+    struct CompletedScrobbleOutcome {
+        QStringList submittedIds;
+        QStringList remainingAcceptedIds;
+        QStringList remainingSkippedIds;
+        int settledAcceptedCount = 0;
+        int settledSkippedCount = 0;
+        LastFmApi::Response response;
+        bool networkError = false;
+        QString transportMessage;
+    };
+    struct InFlightScrobble {
+        QPointer<QNetworkReply> reply;
+        ScrobblePermit permit;
+        RouteKey route;
+        QStringList submittedIds;
+        std::optional<CompletedScrobbleOutcome> completed;
+    };
 
     ScrobblePermit m_sessionPermit;
+    std::shared_ptr<InFlightScrobble> m_inFlightScrobble;
+    QString m_historyPath;
+    ScrobbleDeliveryPath m_deliveryPath;
     quint64 m_authAttempt = 0;
     quint64 m_authGeneration = 0;
+    RouteKey currentRoute() const;
+    bool matchesPausedRoute(const QString &trimmedKey, const QString &trimmedSecret, const QString &trimmedSession,
+                            const StoreFile &history, const ScrobbleDeliveryPath &delivery) const;
+    void applyConfiguration(ScrobblePermit permit, bool enabled, bool uploadAllowed, const QString &apiKey,
+                            const QString &sharedSecret, const QString &sessionKey, const StoreFile &history,
+                            const ScrobbleDeliveryPath &delivery, bool updatePermit, bool preserveSameRouteInFlight,
+                            bool credentialPending);
+    void settleCompletedScrobble();
     bool canUpload() const;
     void submitNowPlaying(const Track &track);
     void submitNowPlayingForTrackStart(const Track &track);

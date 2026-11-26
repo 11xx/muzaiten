@@ -7,6 +7,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QScopeGuard>
+#include <QSet>
 #include <QSqlError>
 #include <QSqlQuery>
 #include <QUuid>
@@ -69,7 +70,8 @@ ScrobbleDeliveryStore::ScrobbleDeliveryStore(const ScrobbleDeliveryPath &path)
             ON scrobble_delivery(generation_id,destination_id,ready,sent,listened_at,listen_id))"))
         && execute(query, QStringLiteral(R"(CREATE TABLE IF NOT EXISTS scrobble_meta(
             generation_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
-            PRIMARY KEY(generation_id,key)) WITHOUT ROWID)"));
+            PRIMARY KEY(generation_id,key)) WITHOUT ROWID)"))
+        && ListenHistoryStore::ensureBridgedPendingOpSchema(m_db, &m_error);
     if (!m_ready && m_error.isEmpty()) m_error = QStringLiteral("Cannot enable scrobble delivery WAL mode");
 }
 
@@ -215,19 +217,92 @@ QList<ScrobbleDeliveryStore::Listen> ScrobbleDeliveryStore::unsent(const QString
     return found;
 }
 
+DeliverySettlement ScrobbleDeliveryStore::settleDeliveredImpl(const QString &destination, const QStringList &ids,
+                                                              bool requireAllPresent, int *settledCount)
+{
+    if (settledCount) *settledCount = 0;
+    if (!m_ready || destination.isEmpty()) {
+        m_error = QStringLiteral("Scrobble delivery store is unavailable");
+        SqlUtil::ErrorCapture::record(m_error);
+        return DeliverySettlement::Failed;
+    }
+    if (ids.isEmpty()) return DeliverySettlement::Settled;
+
+    QStringList uniqueIds;
+    QSet<QString> seen;
+    uniqueIds.reserve(ids.size());
+    for (const auto &id : ids) {
+        if (id.isEmpty()) {
+            m_error = QStringLiteral("Invalid listen id for delivery acknowledgement");
+            SqlUtil::ErrorCapture::record(m_error);
+            return DeliverySettlement::Failed;
+        }
+        if (!seen.contains(id)) {
+            seen.insert(id);
+            uniqueIds.append(id);
+        }
+    }
+
+    QSqlQuery query(m_db);
+    if (!execute(query, QStringLiteral("BEGIN IMMEDIATE"))) return DeliverySettlement::Failed;
+    auto rollback = qScopeGuard([&] { QSqlQuery(m_db).exec(QStringLiteral("ROLLBACK")); });
+
+    int updated = 0;
+    int presentReady = 0;
+    int remainingUnsent = 0;
+    constexpr qsizetype kChunkSize = 400;
+    for (qsizetype offset = 0; offset < uniqueIds.size(); offset += kChunkSize) {
+        const qsizetype count = std::min(kChunkSize, uniqueIds.size() - offset);
+        const QString marks = SqlUtil::sqlPlaceholders(count);
+
+        QVariantList updateValues;
+        updateValues.reserve(2 + count);
+        updateValues << m_generation << destination;
+        for (qsizetype i = 0; i < count; ++i) updateValues << uniqueIds.at(offset + i);
+        if (!execute(query, QStringLiteral(
+                "UPDATE scrobble_delivery SET sent=1 "
+                "WHERE generation_id=? AND destination_id=? AND ready=1 AND sent=0 AND listen_id IN (%1)").arg(marks),
+            updateValues)) {
+            return DeliverySettlement::Failed;
+        }
+        updated += query.numRowsAffected();
+
+        QSqlQuery verify(m_db);
+        if (!execute(verify, QStringLiteral(
+                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN sent=0 THEN 1 ELSE 0 END), 0) "
+                "FROM scrobble_delivery "
+                "WHERE generation_id=? AND destination_id=? AND ready=1 AND listen_id IN (%1)").arg(marks),
+            updateValues)
+            || !verify.next()) {
+            return DeliverySettlement::Failed;
+        }
+        presentReady += verify.value(0).toInt();
+        remainingUnsent += verify.value(1).toInt();
+    }
+
+    if (remainingUnsent > 0 || (requireAllPresent && presentReady != uniqueIds.size())) {
+        m_error = QStringLiteral("Could not persist scrobble delivery acknowledgement");
+        SqlUtil::ErrorCapture::record(m_error);
+        return DeliverySettlement::Failed;
+    }
+
+    if (!execute(query, QStringLiteral("COMMIT"))) return DeliverySettlement::Failed;
+    rollback.dismiss();
+    if (settledCount) *settledCount = updated;
+    return (presentReady == uniqueIds.size() && updated == uniqueIds.size())
+        ? DeliverySettlement::Settled
+        : DeliverySettlement::ClearedOrAlreadySent;
+}
+
+DeliverySettlement ScrobbleDeliveryStore::settleDelivered(const QString &destination, const QStringList &ids,
+                                                          int *settledCount)
+{
+    return settleDeliveredImpl(destination, ids, /*requireAllPresent=*/false, settledCount);
+}
+
 bool ScrobbleDeliveryStore::markSent(const QString &destination, const QStringList &ids)
 {
-    if (ids.isEmpty()) return true;
-    QSqlQuery query(m_db);
-    if (!execute(query, QStringLiteral("BEGIN IMMEDIATE"))) return false;
-    auto rollback = qScopeGuard([&] { QSqlQuery(m_db).exec(QStringLiteral("ROLLBACK")); });
-    for (const auto &id : ids)
-        if (!execute(query, QStringLiteral(R"(UPDATE scrobble_delivery SET sent=1
-            WHERE generation_id=? AND destination_id=? AND listen_id=? AND ready=1)"), {m_generation, destination, id}))
-            return false;
-    if (!execute(query, QStringLiteral("COMMIT"))) return false;
-    rollback.dismiss();
-    return true;
+    return settleDeliveredImpl(destination, ids, /*requireAllPresent=*/true, nullptr) != DeliverySettlement::Failed;
 }
 
 int ScrobbleDeliveryStore::count(const QString &destination, bool sent) const
@@ -249,21 +324,62 @@ int ScrobbleDeliveryStore::erase(const QString &condition, const QString &id)
 
 int ScrobbleDeliveryStore::clearPending(const QString &destination)
 {
+    SqlUtil::Savepoint tx(m_db, &m_error, SqlUtil::Savepoint::Lock::Deferred);
+    if (!tx.active()) return -1;
     const int cleared = erase(QStringLiteral("destination_id=? AND sent=0"), destination);
-    if (!m_legacyBridge || cleared < 0) return cleared;
+    if (cleared < 0) return -1;
     QSqlQuery query(m_db);
-    if (!execute(query, QStringLiteral("UPDATE scrobble_delivery SET ready=0 WHERE generation_id=?"
-            " AND destination_id=? AND ready=1 AND sent=0"), {legacyGeneration, destination}))
+    if (!execute(query, QStringLiteral(
+            "SELECT COUNT(*) FROM scrobble_delivery WHERE generation_id=? AND destination_id=? AND sent=0"),
+            {m_generation, destination})
+        || !query.next()) {
         return -1;
-    return cleared + query.numRowsAffected();
+    }
+    if (query.value(0).toInt() != 0) {
+        m_error = QStringLiteral("Could not clear pending scrobble deliveries");
+        SqlUtil::ErrorCapture::record(m_error);
+        return -1;
+    }
+    int bridgedCleared = 0;
+    if (m_legacyBridge) {
+        if (!execute(query, QStringLiteral("UPDATE scrobble_delivery SET ready=0 WHERE generation_id=?"
+                " AND destination_id=? AND ready=1 AND sent=0"), {legacyGeneration, destination}))
+            return -1;
+        bridgedCleared = query.numRowsAffected();
+        if (!execute(query, QStringLiteral(
+                "SELECT COUNT(*) FROM scrobble_delivery WHERE generation_id=? AND destination_id=? AND ready=1 AND sent=0"),
+                {legacyGeneration, destination})
+            || !query.next()) {
+            return -1;
+        }
+        if (query.value(0).toInt() != 0) {
+            m_error = QStringLiteral("Could not clear bridged pending scrobble deliveries");
+            SqlUtil::ErrorCapture::record(m_error);
+            return -1;
+        }
+    }
+    return tx.commit() ? (cleared + bridgedCleared) : -1;
 }
 
 int ScrobbleDeliveryStore::forgetDestination(const QString &destination)
 {
+    SqlUtil::Savepoint tx(m_db, &m_error, SqlUtil::Savepoint::Lock::Deferred);
+    if (!tx.active()) return -1;
     QSqlQuery query(m_db);
     if (!execute(query, QStringLiteral("DELETE FROM scrobble_delivery WHERE destination_id=?"), {destination}))
         return -1;
-    return query.numRowsAffected();
+    const int removed = query.numRowsAffected();
+    if (!execute(query, QStringLiteral("SELECT COUNT(*) FROM scrobble_delivery WHERE destination_id=?"),
+            {destination})
+        || !query.next()) {
+        return -1;
+    }
+    if (query.value(0).toInt() != 0) {
+        m_error = QStringLiteral("Could not forget scrobble deliveries");
+        SqlUtil::ErrorCapture::record(m_error);
+        return -1;
+    }
+    return tx.commit() ? removed : -1;
 }
 
 QList<ListenHistoryStore::Delivery> ScrobbleDeliveryStore::deliveries(const QString &id) const
@@ -315,7 +431,10 @@ bool ScrobbleDeliveryStore::setMetaValue(const QString &key, const QString &valu
 
 void ScrobbleQueue::select(const StoreFile &legacy, const ScrobbleDeliveryPath &delivery)
 {
-    if (m_legacyFile.path() == legacy.path() && m_deliveryPath == delivery) return;
+    if (isOpen() && m_legacyFile.path() == legacy.path() && m_deliveryPath == delivery) return;
+    m_bridge.reset();
+    m_delivery.reset();
+    m_legacy.reset();
     m_legacyFile = legacy;
     m_deliveryPath = delivery;
     m_legacy = legacy.isEmpty() ? nullptr : std::make_unique<ListenHistoryStore>(legacy.path());
@@ -326,6 +445,14 @@ void ScrobbleQueue::select(const StoreFile &legacy, const ScrobbleDeliveryPath &
         : nullptr;
     m_bridgeReady = !m_bridge || (m_bridge->isOpen() && (!m_legacy ||
         m_legacy->bindBridgedDeliveries(delivery.file.path())));
+}
+
+bool ScrobbleQueue::ensureOpen()
+{
+    if (isOpen()) return true;
+    if (m_legacyFile.isEmpty() && m_deliveryPath.isEmpty()) return false;
+    select(m_legacyFile, m_deliveryPath);
+    return isOpen();
 }
 
 bool ScrobbleQueue::isOpen() const
@@ -347,19 +474,92 @@ QList<ScrobbleDeliveryStore::Listen> ScrobbleQueue::unsent(const QString &destin
     return found;
 }
 
-bool ScrobbleQueue::markSent(const QString &destination, const QStringList &ids)
+DeliverySettlement ScrobbleQueue::settleDelivered(const QString &destination, const QStringList &ids,
+                                                  int *settledCount, QStringList *remainingIds)
 {
+    if (settledCount) *settledCount = 0;
+    if (remainingIds) *remainingIds = ids;
+    if (ids.isEmpty()) {
+        if (remainingIds) remainingIds->clear();
+        return DeliverySettlement::Settled;
+    }
     QStringList local, bridged;
     for (const auto &id : ids) {
         if (id.startsWith(QLatin1String("legacy:"))) bridged.append(id);
         else local.append(id);
     }
-    if (!bridged.isEmpty() && (!m_bridge || !m_bridge->markSent(destination, bridged))) return false;
-    if (m_delivery) return m_delivery->markSent(destination, local);
+    if (!bridged.isEmpty() && !m_bridge) return DeliverySettlement::Failed;
     QList<qint64> legacyIds;
-    for (const auto &id : local) legacyIds.append(id.toLongLong());
-    m_legacy->markSent(destination, legacyIds);
-    return true;
+    if (!local.isEmpty() && !m_delivery) {
+        if (!m_legacy) return DeliverySettlement::Failed;
+        legacyIds.reserve(local.size());
+        for (const auto &id : local) {
+            bool ok = false;
+            const qint64 parsed = id.toLongLong(&ok);
+            if (!ok || parsed <= 0) return DeliverySettlement::Failed;
+            legacyIds.append(parsed);
+        }
+    }
+
+    int totalSettled = 0;
+    DeliverySettlement outcome = DeliverySettlement::Settled;
+    if (!bridged.isEmpty()) {
+        int count = 0;
+        const auto part = m_bridge->settleDelivered(destination, bridged, &count);
+        if (part == DeliverySettlement::Failed) {
+            if (settledCount) *settledCount = totalSettled;
+            if (remainingIds) {
+                QStringList unsettled = bridged;
+                unsettled.append(local);
+                *remainingIds = std::move(unsettled);
+            }
+            return DeliverySettlement::Failed;
+        }
+        totalSettled += count;
+        if (part != DeliverySettlement::Settled) outcome = DeliverySettlement::ClearedOrAlreadySent;
+    }
+    if (!local.isEmpty()) {
+        int count = 0;
+        const auto part = m_delivery
+            ? m_delivery->settleDelivered(destination, local, &count)
+            : m_legacy->settleDelivered(destination, legacyIds, &count);
+        if (part == DeliverySettlement::Failed) {
+            if (settledCount) *settledCount = totalSettled;
+            if (remainingIds) *remainingIds = local;
+            return DeliverySettlement::Failed;
+        }
+        totalSettled += count;
+        if (part != DeliverySettlement::Settled) outcome = DeliverySettlement::ClearedOrAlreadySent;
+    }
+    if (settledCount) *settledCount = totalSettled;
+    if (remainingIds) remainingIds->clear();
+    return outcome;
+}
+
+bool ScrobbleQueue::markSent(const QString &destination, const QStringList &ids)
+{
+    if (ids.isEmpty()) return true;
+    QStringList local, bridged;
+    for (const auto &id : ids) {
+        if (id.startsWith(QLatin1String("legacy:"))) bridged.append(id);
+        else local.append(id);
+    }
+    if (!bridged.isEmpty() && !m_bridge) return false;
+    QList<qint64> legacyIds;
+    if (!local.isEmpty() && !m_delivery) {
+        if (!m_legacy) return false;
+        legacyIds.reserve(local.size());
+        for (const auto &id : local) {
+            bool ok = false;
+            const qint64 parsed = id.toLongLong(&ok);
+            if (!ok || parsed <= 0) return false;
+            legacyIds.append(parsed);
+        }
+    }
+    if (!bridged.isEmpty() && !m_bridge->markSent(destination, bridged)) return false;
+    if (local.isEmpty()) return true;
+    if (m_delivery) return m_delivery->markSent(destination, local);
+    return m_legacy->markSent(destination, legacyIds);
 }
 
 int ScrobbleQueue::pendingCount(const QString &destination) const

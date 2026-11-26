@@ -91,8 +91,18 @@ Response parseXml(const QByteArray &body)
 {
     Response response;
     QXmlStreamReader reader(body);
+    bool inScrobble = false;
+    int scrobbleIgnoredCode = 0;
     while (!reader.atEnd()) {
         reader.readNext();
+        if (reader.isEndElement()) {
+            if (inScrobble && lowerName(reader) == QStringLiteral("scrobble")) {
+                response.ignoredCodes.push_back(scrobbleIgnoredCode);
+                inScrobble = false;
+                scrobbleIgnoredCode = 0;
+            }
+            continue;
+        }
         if (!reader.isStartElement()) {
             continue;
         }
@@ -113,8 +123,16 @@ Response parseXml(const QByteArray &body)
         } else if (name == QStringLiteral("scrobbles")) {
             response.accepted = intAttribute(reader.attributes(), QStringLiteral("accepted"));
             response.ignored = intAttribute(reader.attributes(), QStringLiteral("ignored"));
+        } else if (name == QStringLiteral("scrobble")) {
+            inScrobble = true;
+            scrobbleIgnoredCode = 0;
         } else if (name == QStringLiteral("ignoredmessage")) {
-            response.ignoredCodes.push_back(intAttribute(reader.attributes(), QStringLiteral("code"), 0));
+            const int code = intAttribute(reader.attributes(), QStringLiteral("code"), 0);
+            if (inScrobble) {
+                scrobbleIgnoredCode = code;
+            } else {
+                response.ignoredCodes.push_back(code);
+            }
         }
     }
 

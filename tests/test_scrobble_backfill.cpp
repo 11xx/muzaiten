@@ -53,6 +53,7 @@ private slots:
     void importedCoordinatesAreScopedAndAtomic();
     void nativeBackfill_data();
     void nativeBackfill();
+    void failedDisconnectResumesInterruptedListenBrainzBackfill();
     void playcountBaselineUpsert();
     void metaCursorRoundTrip();
     void metaCanceledFlagRoundTrip();
@@ -751,6 +752,136 @@ void TestScrobbleBackfill::nativeBackfill()
         profile.setAutoRemove(false);
         qInfo().noquote() << profile.path();
     }
+}
+
+void TestScrobbleBackfill::failedDisconnectResumesInterruptedListenBrainzBackfill()
+{
+    QTemporaryDir profile;
+    QVERIFY(profile.isValid());
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(profile.path()));
+
+    ListenPages pages;
+    bool holdSecondPage = false;
+    QList<QPointer<QTcpSocket>> held;
+    QList<QByteArray> heldBodies;
+    auto releaseHeld = [&] {
+        holdSecondPage = false;
+        const auto sockets = std::exchange(held, {});
+        const auto bodies = std::exchange(heldBodies, {});
+        for (qsizetype i = 0; i < sockets.size(); ++i) {
+            if (!sockets[i]) continue;
+            sockets[i]->write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: "
+                + QByteArray::number(bodies[i].size()) + "\r\n\r\n" + bodies[i]);
+            sockets[i]->flush();
+            sockets[i]->disconnectFromHost();
+        }
+    };
+
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost));
+    connect(&server, &QTcpServer::newConnection, &server, [&] {
+        auto *socket = server.nextPendingConnection();
+        auto input = std::make_shared<QByteArray>();
+        connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+        connect(socket, &QTcpSocket::readyRead, socket, [&, socket, input] {
+            input->append(socket->readAll());
+            if (!input->contains("\r\n\r\n")) return;
+            const QByteArray firstLine = input->left(input->indexOf("\r\n"));
+            const QByteArray body = pages.answer(firstLine);
+            if (holdSecondPage && firstLine.contains("max_ts=")) {
+                held.append(socket);
+                heldBodies.append(body);
+                return;
+            }
+            socket->write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: "
+                + QByteArray::number(body.size()) + "\r\n\r\n" + body);
+            socket->disconnectFromHost();
+        });
+    });
+
+    const auto endpoint = u"http://127.0.0.1:%1"_s.arg(server.serverPort());
+    RuntimeFixture runtime;
+    QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+    auto &core = runtime.core();
+    auto *worker = core.m_scrobbleBackfill;
+    QMetaObject::invokeMethod(worker, [worker, endpoint] {
+        worker->setEndpoints(endpoint, endpoint + u"/lastfm"_s);
+    }, Qt::BlockingQueuedConnection);
+    const auto lbId = ScrobbleDestinationConfig::listenBrainzId();
+    core.database()->setSetting(ScrobbleSessions::legacyKey(lbId), u"fixture-backfill-token"_s);
+    ScrobbleDestinationSet disabled = ScrobbleDestinationConfig::defaults();
+    for (auto &destination : disabled.items) destination.enabled = false;
+    core.setScrobbleDestinations(disabled);
+    QVERIFY(runtime.drain());
+
+    const QString dbPath = core.databasePath();
+    auto execTriggerSql = [&](const QString &sql) {
+        const QString conn = u"backfill-route-trigger-"_s + QUuid::createUuid().toString(QUuid::WithoutBraces);
+        bool ok = false;
+        {
+            QSqlDatabase db = QSqlDatabase::addDatabase(u"QSQLITE"_s, conn);
+            db.setDatabaseName(dbPath);
+            if (db.open()) {
+                QSqlQuery q(db);
+                ok = q.exec(sql);
+                db.close();
+            }
+        }
+        QSqlDatabase::removeDatabase(conn);
+        return ok;
+    };
+
+    // 1. Start multi-page import, hold page 2 so the worker is actively running
+    // when a failed disconnect aborts it, and verify automatic recovery completes
+    // the remaining pages without any manual resume.
+    holdSecondPage = true;
+    QCOMPARE(core.startBackfill(u"listenbrainz"_s), u"started"_s);
+    QTRY_VERIFY_WITH_TIMEOUT(core.backfillStatus().reachedTs == collisionTime + 1 && !held.isEmpty(), 10000);
+    QVERIFY(core.backfillStatus().running);
+    QVERIFY(core.canResumeListenBrainzBackfill());
+    QCOMPARE(core.listenHistory()->importedListenCount(ListenHistoryStore::ListenBrainz), 100);
+
+    QVERIFY(execTriggerSql(u"CREATE TRIGGER reject_lb_route_insert BEFORE INSERT ON scrobbler_session_routes "
+                           "BEGIN SELECT RAISE(ABORT, 'route rejected'); END"_s));
+    const auto disconnectResult = std::make_shared<std::optional<ScrobbleSessions::Result>>();
+    core.disconnectScrobbleCredential(lbId, [disconnectResult](ScrobbleSessions::Result r) { *disconnectResult = r; });
+    QTRY_VERIFY(disconnectResult->has_value());
+    QCOMPARE(**disconnectResult, ScrobbleSessions::Result::Unavailable);
+    QVERIFY(execTriggerSql(u"DROP TRIGGER reject_lb_route_insert"_s));
+
+    releaseHeld();
+    QTRY_VERIFY_WITH_TIMEOUT(!core.backfillStatus().running
+                             && core.listenHistory()->importedListenCount(ListenHistoryStore::ListenBrainz) == 102,
+                             15000);
+    QVERIFY(!core.canResumeListenBrainzBackfill());
+
+    // 2. Explicit user cancellation during failed-disconnect recovery must NOT
+    // auto-resume the import.
+    pages.cursors.clear();
+    QCOMPARE(core.resetBackfill(u"listenbrainz"_s), u"reset"_s);
+    core.listenHistory()->setMetaValue(ScrobbleBackfill::OldestTsMetaKey, {});
+    holdSecondPage = true;
+    QCOMPARE(core.startBackfill(u"listenbrainz"_s), u"started"_s);
+    QTRY_VERIFY_WITH_TIMEOUT(core.backfillStatus().reachedTs == collisionTime + 1 && !held.isEmpty(), 10000);
+
+    QVERIFY(execTriggerSql(u"CREATE TRIGGER reject_lb_route_insert BEFORE INSERT ON scrobbler_session_routes "
+                           "BEGIN SELECT RAISE(ABORT, 'route rejected'); END"_s));
+    const auto secondDisconnect = std::make_shared<std::optional<ScrobbleSessions::Result>>();
+    core.disconnectScrobbleCredential(lbId, [secondDisconnect](ScrobbleSessions::Result r) { *secondDisconnect = r; });
+    core.cancelBackfill();
+    QTRY_VERIFY(secondDisconnect->has_value());
+    QCOMPARE(**secondDisconnect, ScrobbleSessions::Result::Unavailable);
+    QVERIFY(execTriggerSql(u"DROP TRIGGER reject_lb_route_insert"_s));
+
+    const int cursorsAtCancel = pages.cursors.size();
+    releaseHeld();
+    QTRY_VERIFY_WITH_TIMEOUT(!core.backfillStatus().running, 10000);
+    QVERIFY(!core.canResumeListenBrainzBackfill());
+    QTest::qWait(1500);
+    QCOMPARE(pages.cursors.size(), cursorsAtCancel);
+    QVERIFY(!core.backfillStatus().running);
+
+    QVERIFY(runtime.shutdown());
 }
 
 QTEST_GUILESS_MAIN(TestScrobbleBackfill)

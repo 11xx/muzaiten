@@ -53,6 +53,8 @@ public:
     std::expected<std::optional<SessionListen>, QString> nextSessionListen() const;
     bool retireSessionListen(const QString &listen);
     QList<Listen> unsent(const QString &destination, int limit) const;
+    DeliverySettlement settleDelivered(const QString &destination, const QStringList &ids,
+                                       int *settledCount = nullptr);
     bool markSent(const QString &destination, const QStringList &ids);
     int count(const QString &destination, bool sent) const;
     int countWithLegacy(const QString &destination, bool sent) const;
@@ -64,6 +66,8 @@ public:
     bool setMetaValue(const QString &key, const QString &value);
 
 private:
+    DeliverySettlement settleDeliveredImpl(const QString &destination, const QStringList &ids,
+                                           bool requireAllPresent, int *settledCount);
     bool execute(QSqlQuery &query, const QString &sql, const QVariantList &values = {}) const;
     int erase(const QString &condition, const QString &id);
 
@@ -79,8 +83,11 @@ private:
 class ScrobbleQueue final {
 public:
     void select(const StoreFile &legacy, const ScrobbleDeliveryPath &delivery);
+    bool ensureOpen();
     bool isOpen() const;
     QList<ScrobbleDeliveryStore::Listen> unsent(const QString &destination, int limit) const;
+    DeliverySettlement settleDelivered(const QString &destination, const QStringList &ids,
+                                       int *settledCount = nullptr, QStringList *remainingIds = nullptr);
     bool markSent(const QString &destination, const QStringList &ids);
     int pendingCount(const QString &destination) const;
 

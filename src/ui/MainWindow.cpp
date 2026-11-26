@@ -4856,7 +4856,9 @@ void MainWindow::showScrobblingDialog(ScrobblingDialog::Tab tab)
                     const bool legacy = status.legacyActive;
                     const QString text = status.result == ScrobbleSessions::Result::Ok
                         ? legacy ? QStringLiteral("Legacy copy") : QStringLiteral("Credential available")
-                        : scrobbleStorageOutcome(status.result);
+                        : status.result == ScrobbleSessions::Result::Missing && status.environmentActive
+                            ? QStringLiteral("Environment variable")
+                            : scrobbleStorageOutcome(status.result);
                     done(text);
                 }, Qt::QueuedConnection);
             });
@@ -5062,26 +5064,12 @@ void MainWindow::setScrobbleOffline(bool offline)
 
 QString MainWindow::lastFmApiKey() const
 {
-    QString apiKey = m_librarySettings->setting(QStringLiteral("lastfm.apiKey")).trimmed();
-    if (apiKey.isEmpty()) {
-        apiKey = QString::fromLocal8Bit(qgetenv("LASTFM_API_KEY")).trimmed();
-    }
-    if (apiKey.isEmpty()) {
-        apiKey = QString::fromStdString(LastFmCredentials::defaultApiKey()).trimmed();
-    }
-    return apiKey;
+    return m_core ? m_core->lastFmApplicationCredentials().first : QString();
 }
 
 QString MainWindow::lastFmSharedSecret() const
 {
-    QString secret = m_librarySettings->setting(QStringLiteral("lastfm.sharedSecret")).trimmed();
-    if (secret.isEmpty()) {
-        secret = QString::fromLocal8Bit(qgetenv("LASTFM_SHARED_SECRET")).trimmed();
-    }
-    if (secret.isEmpty()) {
-        secret = QString::fromStdString(LastFmCredentials::defaultSharedSecret()).trimmed();
-    }
-    return secret;
+    return m_core ? m_core->lastFmApplicationCredentials().second : QString();
 }
 
 bool MainWindow::hasDefaultLastFmCredentials() const
@@ -5131,36 +5119,60 @@ void MainWindow::showLastFmSettings()
     state->confirmTimer->setSingleShot(true);
     state->confirmTimer->setInterval(3000);
 
+    SettingsMirror *scrobbleSettings = (m_core && m_core->environment().scrobbleSettings)
+        ? m_core->environment().scrobbleSettings.get()
+        : m_librarySettings;
+
     // --- Credentials drawer ---
-    // Collapsed by default when build/env defaults supply both key and secret;
+    // Collapsed by default when fallback sources supply both key and secret;
     // expanded otherwise so users who must supply their own see the fields.
-    const bool hasDefaults = hasDefaultLastFmCredentials();
-    const QString keyPlaceholder = hasDefaults
-        ? QStringLiteral("Using built-in default (leave blank)")
-        : QStringLiteral("Required: your Last.fm API key");
-    const QString secretPlaceholder = hasDefaults
-        ? QStringLiteral("Using built-in default (leave blank)")
-        : QStringLiteral("Required: your Last.fm shared secret");
+    using Fallback = CoreClient::LastFmApplicationFallback;
+    const Fallback keyFallback = m_core
+        ? m_core->lastFmApplicationFallback(QStringLiteral("lastfm.apiKey"))
+        : Fallback::None;
+    const Fallback secretFallback = m_core
+        ? m_core->lastFmApplicationFallback(QStringLiteral("lastfm.sharedSecret"))
+        : Fallback::None;
+    const bool hasFallbackCredentials =
+        keyFallback != Fallback::None && secretFallback != Fallback::None;
+    const auto placeholderFor = [](Fallback fallback, const QString &requiredCopy) {
+        switch (fallback) {
+        case Fallback::RetainedProfile:
+            return QStringLiteral("Using retained profile setting (leave blank)");
+        case Fallback::Environment:
+            return QStringLiteral("Using environment setting (leave blank)");
+        case Fallback::BuiltInDefault:
+            return QStringLiteral("Using built-in default (leave blank)");
+        case Fallback::None:
+            return requiredCopy;
+        }
+        Q_UNREACHABLE();
+    };
+    const QString keyPlaceholder = placeholderFor(keyFallback, QStringLiteral("Required: your Last.fm API key"));
+    const QString secretPlaceholder = placeholderFor(secretFallback, QStringLiteral("Required: your Last.fm shared secret"));
 
     auto *drawerToggle = new QToolButton(&dialog);
+    drawerToggle->setObjectName(QStringLiteral("lastfm.credentialsDrawerToggle"));
     drawerToggle->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     drawerToggle->setText(QStringLiteral("API credentials"));
     drawerToggle->setCheckable(true);
-    drawerToggle->setChecked(!hasDefaults);
+    drawerToggle->setChecked(!hasFallbackCredentials);
     drawerToggle->setArrowType(drawerToggle->isChecked() ? Qt::DownArrow : Qt::RightArrow);
     layout->addWidget(drawerToggle);
 
     auto *credWidget = new QWidget(&dialog);
     auto *form = new QFormLayout(credWidget);
     form->setContentsMargins(16, 0, 0, 0);
-    auto *apiKey = new QLineEdit(m_librarySettings->setting(QStringLiteral("lastfm.apiKey")), credWidget);
-    auto *sharedSecret = new QLineEdit(m_librarySettings->setting(QStringLiteral("lastfm.sharedSecret")), credWidget);
+    auto *apiKey = new QLineEdit(scrobbleSettings->setting(QStringLiteral("lastfm.apiKey")), credWidget);
+    auto *sharedSecret = new QLineEdit(scrobbleSettings->setting(QStringLiteral("lastfm.sharedSecret")), credWidget);
+    apiKey->setObjectName(QStringLiteral("lastfm.apiKey"));
+    sharedSecret->setObjectName(QStringLiteral("lastfm.sharedSecret"));
     apiKey->setPlaceholderText(keyPlaceholder);
     sharedSecret->setPlaceholderText(secretPlaceholder);
     sharedSecret->setEchoMode(QLineEdit::Password);
     form->addRow(QStringLiteral("API key"), apiKey);
     form->addRow(QStringLiteral("Shared secret"), sharedSecret);
-    credWidget->setVisible(!hasDefaults);
+    credWidget->setVisible(!hasFallbackCredentials);
     layout->addWidget(credWidget);
 
     connect(drawerToggle, &QToolButton::toggled, credWidget, [drawerToggle, credWidget](bool open) {
@@ -5204,7 +5216,7 @@ void MainWindow::showLastFmSettings()
                 *current = view;
                 state->confirming = false;
                 state->confirmTimer->stop();
-                const bool owned = view.backend.has_value() || view.legacy;
+                const bool owned = view.backend.has_value() || view.legacyActive;
                 const bool connected = view.result == ScrobbleSessions::Result::Ok;
                 status->setText(connected && !view.account.isEmpty() ? QStringLiteral("Connected as %1").arg(view.account)
                                                                  : scrobbleStorageOutcome(view.result));
@@ -5223,15 +5235,14 @@ void MainWindow::showLastFmSettings()
     rotate->setEnabled(false);
     refreshStatus();
 
-    const auto persistCredentials = [this, apiKey, sharedSecret]() {
-        m_librarySettings->setSetting(QStringLiteral("lastfm.apiKey"), apiKey->text().trimmed());
-        m_librarySettings->setSetting(QStringLiteral("lastfm.sharedSecret"), sharedSecret->text().trimmed());
+    const auto persistCredentials = [this, scrobbleSettings, apiKey, sharedSecret]() {
+        scrobbleSettings->setSetting(QStringLiteral("lastfm.apiKey"), apiKey->text().trimmed());
+        scrobbleSettings->setSetting(QStringLiteral("lastfm.sharedSecret"), sharedSecret->text().trimmed());
         configureLastFm();
     };
     const auto login = [this, persistCredentials, actionButton, rotate, status, storage, refreshing] {
         persistCredentials();
-        const QString key = lastFmApiKey();
-        const QString secret = lastFmSharedSecret();
+        const auto [key, secret] = m_core->lastFmApplicationCredentials();
         if (key.isEmpty() || secret.isEmpty()) {
             status->setText(QStringLiteral("Enter a Last.fm API key and shared secret first."));
             return;
@@ -5241,8 +5252,8 @@ void MainWindow::showLastFmSettings()
         rotate->setEnabled(false);
         storage->setEnabled(false);
         status->setText(QStringLiteral("Waiting for browser authorization…"));
-        m_core->post([key, secret, backend = selectedScrobbleStorage(storage)](AppCore &core) {
-            core.startLastFmAuthentication(key, secret, backend);
+        m_core->post([backend = selectedScrobbleStorage(storage)](AppCore &core) {
+            core.startLastFmAuthentication(backend);
         });
     };
 

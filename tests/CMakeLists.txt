@@ -585,6 +585,14 @@ target_link_libraries(test_scrobble_destinations PRIVATE muzaiten_scrobble muzai
 target_compile_features(test_scrobble_destinations PRIVATE cxx_std_26)
 add_test(NAME test_scrobble_destinations COMMAND test_scrobble_destinations)
 
+add_executable(test_scrobble_sessions
+    test_scrobble_sessions.cpp
+)
+target_include_directories(test_scrobble_sessions PRIVATE ../src)
+target_link_libraries(test_scrobble_sessions PRIVATE muzaiten_runtime Qt6::Core Qt6::Sql Qt6::Test)
+target_compile_features(test_scrobble_sessions PRIVATE cxx_std_26)
+add_test(NAME test_scrobble_sessions COMMAND test_scrobble_sessions)
+
 add_executable(test_scrobblers_panel
     test_scrobblers_panel.cpp
 )

@@ -11,6 +11,18 @@
 #include <QStringList>
 #include <QVector>
 
+#include <memory>
+
+namespace SqlUtil {
+class Savepoint;
+}
+
+enum class DeliverySettlement {
+    Settled,
+    ClearedOrAlreadySent,
+    Failed,
+};
+
 // Always-on local listening history, independent of any scrobbling service.
 // Every completed listen is recorded here (full track snapshot, timestamped to
 // the second the track started playing). Per-service `owed_*` flags capture
@@ -203,18 +215,26 @@ public:
     // order). Delivery is per destination throughout: one destination's backlog,
     // failures, or removal never touch another's.
     QList<Listen> unsent(const QString &destinationId, int limit) const;
+    void setBridgedDeliveriesPath(const QString &file);
     bool bindBridgedDeliveries(const QString &file);
     int pendingCount(const QString &destinationId) const;
     int sentCount(const QString &destinationId) const;
     int totalCount() const;
-    void markSent(const QString &destinationId, const QList<qint64> &ids);
+    DeliverySettlement settleDelivered(const QString &destinationId, const QList<qint64> &ids,
+                                       int *settledCount = nullptr);
+    bool markSent(const QString &destinationId, const QList<qint64> &ids);
     // Drops the destination's undelivered obligations, leaving local history and
     // anything already delivered intact. Returns rows dropped.
     int clearPending(const QString &destinationId);
+    int clearPending(const QStringList &destinationIds);
     // Enqueues listens for a destination that does not already owe them.
     int markOwed(const QString &destinationId, const QList<qint64> &ids);
+    int markOwed(const QHash<QString, QList<qint64>> &idsByDestination,
+                 QHash<QString, int> *perDestinationCounts = nullptr);
     // Forgets a destination entirely: every delivery row it owns, sent or not.
     int forgetDestination(const QString &destinationId);
+
+    static bool ensureBridgedPendingOpSchema(QSqlDatabase &database, QString *error = nullptr);
 
     QList<HistoryRow> historyRows(int limit, int offset = 0) const;
 
@@ -263,10 +283,33 @@ private:
     // two reserved destinations, once, under its own idempotence marker.
     bool migrateLegacyDeliveries();
     int deliveryCount(const QString &destinationId, bool sent) const;
+    bool ensureMainFullSync();
+    bool flushMainWalSync();
+    bool acquireMainWriteLock();
+    bool ensureAdoptedWriteDb();
+    bool reconcilePendingBridgedOps();
+    bool reconcileAndLockBridged(std::unique_ptr<SqlUtil::Savepoint> &mainTx, bool keepCleanLocks);
+    DeliverySettlement settleDeliveredImpl(const QString &destinationId, const QList<qint64> &ids,
+                                           bool requireAllPresent, int *settledCount);
+    bool clearPendingBridgedOps(const QStringList &opIds, bool recordError);
+    bool deleteLegacyDeliveriesByIds(const QString &destinationId, const QList<qint64> &ids, int *deletedCount);
+    QString bridgedPendingOpFilter(const QString &deliveryAlias, bool clearOnlyNonBridged = false,
+                                   const QString &adoptedAlias = {}) const;
 
     QString m_connectionName;
+    QString m_adoptedConnectionName;
     QSqlDatabase m_db;
+    QSqlDatabase m_adoptedDb;
+    QString m_bridgedDeliveriesPath;
+    QStringList m_pendingBatchCleanupOps;
+    bool m_readOnly = false;
+    bool m_inBatch = false;
+    bool m_batchHasWrites = false;
+    bool m_batchDirtiedMain = false;
+    bool m_mainSyncFull = false;
     bool m_ready = false;
     bool m_bridgedDeliveries = false;
+    bool m_hasBridgedPendingOpsTable = false;
+    bool m_hasBridgedPendingListensTable = false;
     mutable QString m_lastError;
 };

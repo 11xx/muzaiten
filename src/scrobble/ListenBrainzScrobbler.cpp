@@ -65,26 +65,92 @@ ListenBrainzScrobbler::ListenBrainzScrobbler(QObject *parent)
 
 ListenBrainzScrobbler::~ListenBrainzScrobbler() = default;
 
+ListenBrainzScrobbler::RouteKey ListenBrainzScrobbler::currentRoute() const
+{
+    return {m_destinationId, m_apiRoot, m_token, m_historyPath, m_deliveryPath};
+}
+
+bool ListenBrainzScrobbler::matchesPausedRoute(const QString &destinationId, const QString &apiRoot,
+                                               const QString &trimmedToken, const StoreFile &history,
+                                               const ScrobbleDeliveryPath &delivery) const
+{
+    if (!m_inFlightListen) {
+        return false;
+    }
+    const RouteKey &route = m_inFlightListen->route;
+    return route.destinationId == destinationId
+        && route.apiRoot == apiRoot
+        && route.historyPath == history.path()
+        && route.deliveryPath == delivery
+        && (trimmedToken.isEmpty() || route.token == trimmedToken);
+}
+
 void ListenBrainzScrobbler::setSessionPermit(ScrobblePermit permit)
 {
     if (m_sessionPermit == permit) return;
     m_sessionPermit = std::move(permit);
+    m_inFlightListen.reset();
     m_listenSubmissionInFlight = false;
     m_announcedPlayingNowPath.clear();
 }
 
-void ListenBrainzScrobbler::configure(const QString &destinationId, const QString &displayName,
-                                      const QString &apiRoot, bool enabled, bool uploadAllowed,
-                                      const QString &token, const StoreFile &history, const ScrobbleDeliveryPath &delivery)
+void ListenBrainzScrobbler::retireInFlight()
 {
+    m_inFlightListen.reset();
+    m_listenSubmissionInFlight = false;
+}
+
+void ListenBrainzScrobbler::applyConfiguration(ScrobblePermit permit, const QString &destinationId,
+                                               const QString &displayName, const QString &apiRoot,
+                                               bool enabled, bool uploadAllowed, const QString &token,
+                                               const StoreFile &history, const ScrobbleDeliveryPath &delivery,
+                                               bool updatePermit, bool preserveSameRouteInFlight,
+                                               bool credentialPending)
+{
+    const QString trimmedToken = token.trimmed();
+    const RouteKey newRoute{destinationId, apiRoot, trimmedToken, history.path(), delivery};
+    const ScrobblePermit effectivePermit = updatePermit ? permit : m_sessionPermit;
+    const bool activeConfig = enabled && uploadAllowed && !credentialPending
+        && scrobbleCurrent(effectivePermit) && newRoute.isValid();
+    // Keep an already-dispatched listen submission (or its retained outcome)
+    // across temporary pauses: per-destination disable, offline mode, or a
+    // pending credential lookup on the same route. Confirmed disconnects and
+    // route replacements pass preserveSameRouteInFlight=false or mismatch the
+    // route and retire unconditionally.
+    const bool holdInFlight = (!enabled || !uploadAllowed || credentialPending) && scrobbleCurrent(effectivePermit);
+
+    if (m_inFlightListen) {
+        if (!m_inFlightListen->reply && !m_inFlightListen->completed.has_value()) {
+            m_inFlightListen.reset();
+        } else if (preserveSameRouteInFlight && activeConfig && m_inFlightListen->route == newRoute) {
+            m_inFlightListen->permit = effectivePermit;
+        } else if (preserveSameRouteInFlight && holdInFlight
+                   && matchesPausedRoute(destinationId, apiRoot, trimmedToken, history, delivery)) {
+            m_inFlightListen->permit = effectivePermit;
+        } else {
+            m_inFlightListen.reset();
+        }
+    }
+
+    if (updatePermit && m_sessionPermit != permit) {
+        m_sessionPermit = std::move(permit);
+        if (!m_inFlightListen) {
+            m_announcedPlayingNowPath.clear();
+        }
+    }
+
     m_destinationId = destinationId;
     m_displayName = displayName;
     m_apiRoot = apiRoot;
     m_enabled = enabled;
     m_uploadAllowed = uploadAllowed;
-    m_token = token.trimmed();
+    m_token = trimmedToken;
+    m_historyPath = history.path();
+    m_deliveryPath = delivery;
     m_consecutiveFailures = 0;
     m_history.select(history, delivery);
+    m_listenSubmissionInFlight = (m_inFlightListen && m_inFlightListen->reply != nullptr);
+
     if (!canUpload()) {
         m_retryTimer->stop();
         // A destination that cannot upload announces nothing, so whatever it
@@ -95,7 +161,30 @@ void ListenBrainzScrobbler::configure(const QString &destinationId, const QStrin
     }
 
     m_retryTimer->start();
+    if (m_inFlightListen && m_inFlightListen->completed.has_value()) {
+        settleCompletedListen();
+        return;
+    }
     uploadBacklog();
+}
+
+void ListenBrainzScrobbler::configureWithPermit(ScrobblePermit permit, const QString &destinationId,
+                                                const QString &displayName, const QString &apiRoot,
+                                                bool enabled, bool uploadAllowed, const QString &token,
+                                                const StoreFile &history, const ScrobbleDeliveryPath &delivery,
+                                                bool preserveSameRouteInFlight, bool credentialPending)
+{
+    applyConfiguration(std::move(permit), destinationId, displayName, apiRoot, enabled, uploadAllowed, token,
+                       history, delivery, /*updatePermit=*/true, preserveSameRouteInFlight, credentialPending);
+}
+
+void ListenBrainzScrobbler::configure(const QString &destinationId, const QString &displayName,
+                                      const QString &apiRoot, bool enabled, bool uploadAllowed,
+                                      const QString &token, const StoreFile &history, const ScrobbleDeliveryPath &delivery)
+{
+    applyConfiguration(m_sessionPermit, destinationId, displayName, apiRoot, enabled, uploadAllowed, token,
+                       history, delivery, /*updatePermit=*/false, /*preserveSameRouteInFlight=*/true,
+                       /*credentialPending=*/false);
 }
 
 void ListenBrainzScrobbler::trackStarted(const Track &track)
@@ -151,7 +240,17 @@ void ListenBrainzScrobbler::resendNowPlaying()
 
 void ListenBrainzScrobbler::uploadBacklog()
 {
-    if (!canUpload() || m_listenSubmissionInFlight || !m_history.isOpen()) {
+    if (!canUpload() || m_listenSubmissionInFlight
+        || (m_inFlightListen && m_inFlightListen->reply)) {
+        return;
+    }
+    if (m_inFlightListen && m_inFlightListen->completed.has_value()) {
+        if (currentRoute() == m_inFlightListen->route && scrobbleCurrent(m_inFlightListen->permit)) {
+            settleCompletedListen();
+        }
+        return;
+    }
+    if (!m_history.ensureOpen()) {
         return;
     }
 
@@ -174,9 +273,15 @@ void ListenBrainzScrobbler::uploadBacklog()
             listens.append(listenObject(row.track, row.listenedAtSecs));
             submittedIds.push_back(row.id);
         }
-        if (!m_history.markSent(m_destinationId, skippedIds)) return;
         if (!skippedIds.isEmpty()) {
-            emit backlogProcessed(m_destinationId, 0, static_cast<int>(skippedIds.size()), m_history.pendingCount(m_destinationId));
+            int skippedSettled = 0;
+            const auto skippedOutcome = m_history.settleDelivered(m_destinationId, skippedIds, &skippedSettled);
+            if (skippedSettled > 0) {
+                emit backlogProcessed(m_destinationId, 0, skippedSettled, m_history.pendingCount(m_destinationId));
+            }
+            if (skippedOutcome == DeliverySettlement::Failed) {
+                return;
+            }
         }
         if (skippedIds.isEmpty() && listens.isEmpty()) {
             return;
@@ -294,13 +399,46 @@ void ListenBrainzScrobbler::submitPayload(const QJsonObject &payload, Submission
     request.setRawHeader("Accept", "application/json");
     request.setRawHeader("Authorization", QStringLiteral("Token %1").arg(m_token).toUtf8());
 
+    std::shared_ptr<InFlightListen> inFlight;
     if (kind == SubmissionKind::Listen) {
         m_listenSubmissionInFlight = true;
+        inFlight = std::make_shared<InFlightListen>();
+        inFlight->permit = m_sessionPermit;
+        inFlight->route = currentRoute();
+        inFlight->submittedIds = submittedIds;
+        m_inFlightListen = inFlight;
     }
 
     QNetworkReply *reply = m_network->post(request, QJsonDocument(payload).toJson(QJsonDocument::Compact));
-    connect(reply, &QNetworkReply::finished, this, [this, reply, kind, submittedIds, permit = m_sessionPermit]() {
-        if (!scrobbleCurrent(permit)) { reply->deleteLater(); return; }
+    if (inFlight) {
+        inFlight->reply = reply;
+    }
+    connect(reply, &QNetworkReply::finished, this, [this, reply, kind, submittedIds, permit = m_sessionPermit, inFlight]() {
+        if (kind == SubmissionKind::Listen) {
+            if (!inFlight || m_inFlightListen != inFlight || inFlight->reply != reply) {
+                reply->deleteLater();
+                return;
+            }
+            inFlight->reply = nullptr;
+            CompletedListenOutcome outcome;
+            outcome.submittedIds = inFlight->submittedIds;
+            outcome.status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            outcome.networkError = reply->error();
+            bool parsedResetIn = false;
+            const qint64 resetInSecs = reply->rawHeader("X-RateLimit-Reset-In").toLongLong(&parsedResetIn);
+            if (parsedResetIn && resetInSecs > 0) {
+                outcome.hasRateLimitResetIn = true;
+                outcome.rateLimitResetInSecs = resetInSecs;
+            }
+            reply->deleteLater();
+            m_listenSubmissionInFlight = false;
+            inFlight->completed = std::move(outcome);
+            if (canUpload() && scrobbleCurrent(inFlight->permit) && currentRoute() == inFlight->route) {
+                settleCompletedListen();
+            }
+            return;
+        }
+        if (!scrobbleCurrent(permit) || !canUpload()) { reply->deleteLater(); return; }
         handleSubmissionFinished(reply, kind, submittedIds);
     });
 }
@@ -362,6 +500,82 @@ bool ListenBrainzScrobbler::canUpload() const
     return scrobbleCurrent(m_sessionPermit) && m_enabled && m_uploadAllowed && !m_token.isEmpty() && !m_apiRoot.isEmpty();
 }
 
+void ListenBrainzScrobbler::settleCompletedListen()
+{
+    auto inFlight = m_inFlightListen;
+    if (!inFlight || !inFlight->completed.has_value()) {
+        return;
+    }
+    auto &outcome = *inFlight->completed;
+    const int status = outcome.status;
+    const QString errorString = QString::number(static_cast<int>(outcome.networkError));
+    const bool ok = outcome.networkError == QNetworkReply::NoError && status >= 200 && status < 300;
+    if (!ok) {
+        const bool hasRateLimitResetIn = outcome.hasRateLimitResetIn;
+        const qint64 rateLimitResetInSecs = outcome.rateLimitResetInSecs;
+        if (m_inFlightListen == inFlight) {
+            m_inFlightListen.reset();
+        }
+        const QString statusText = status > 0 ? QString::number(status) : QStringLiteral("network");
+        const QString message = QStringLiteral("%1 submission failed (%2): %3").arg(m_displayName, statusText, errorString);
+        qCWarning(listenBrainzLog) << message;
+        if (status == 401 || status == 403) {
+            disableScrobbling(QStringLiteral("%1 rejected its token. Scrobbling to it has been disabled.").arg(m_displayName));
+            return;
+        }
+        if (status == 429) {
+            m_retryTimer->start(hasRateLimitResetIn
+                ? static_cast<int>((std::min<qint64>(rateLimitResetInSecs, 86400) + 1) * 1000) : 60000);
+            return;
+        }
+        emit submissionFailed(m_destinationId, message);
+        if (status >= 400 && status < 500) {
+            ++m_consecutiveFailures;
+            if (m_consecutiveFailures >= maxConsecutiveSubmissionFailures) {
+                disableScrobbling(QStringLiteral("%1 submissions failed %2 times. Scrobbling to it has been disabled.")
+                                      .arg(m_displayName)
+                                      .arg(maxConsecutiveSubmissionFailures));
+            }
+        }
+        return;
+    }
+
+    m_consecutiveFailures = 0;
+    if (m_enabled && m_retryTimer->interval() != 60000) {
+        m_retryTimer->start(60000);
+    }
+    if (!outcome.submittedIds.isEmpty() || outcome.settledCount > 0) {
+        if (!outcome.submittedIds.isEmpty()) {
+            int settledNow = 0;
+            QStringList remainingIds = outcome.submittedIds;
+            if (!m_history.ensureOpen()
+                || m_history.settleDelivered(m_destinationId, outcome.submittedIds, &settledNow, &remainingIds)
+                    == DeliverySettlement::Failed) {
+                outcome.settledCount += settledNow;
+                outcome.submittedIds = std::move(remainingIds);
+                emit submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
+                return;
+            }
+            outcome.settledCount += settledNow;
+            outcome.submittedIds.clear();
+        }
+        const int totalSettled = outcome.settledCount;
+        if (m_inFlightListen == inFlight) {
+            m_inFlightListen.reset();
+        }
+        if (totalSettled > 0) {
+            emit backlogProcessed(m_destinationId, totalSettled, 0,
+                                  m_history.pendingCount(m_destinationId));
+        }
+        // Keep draining until the backlog is empty.
+        uploadBacklog();
+        return;
+    }
+    if (m_inFlightListen == inFlight) {
+        m_inFlightListen.reset();
+    }
+}
+
 void ListenBrainzScrobbler::handleSubmissionFinished(QNetworkReply *reply, SubmissionKind kind, QStringList submittedIds)
 {
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
@@ -414,12 +628,15 @@ void ListenBrainzScrobbler::handleSubmissionFinished(QNetworkReply *reply, Submi
         m_retryTimer->start(60000);
     }
     if (kind == SubmissionKind::Listen && !submittedIds.isEmpty() && m_history.isOpen()) {
-        if (!m_history.markSent(m_destinationId, submittedIds)) {
+        int settledCount = 0;
+        if (m_history.settleDelivered(m_destinationId, submittedIds, &settledCount) == DeliverySettlement::Failed) {
             emit submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
             reply->deleteLater();
             return;
         }
-        emit backlogProcessed(m_destinationId, static_cast<int>(submittedIds.size()), 0, m_history.pendingCount(m_destinationId));
+        if (settledCount > 0) {
+            emit backlogProcessed(m_destinationId, settledCount, 0, m_history.pendingCount(m_destinationId));
+        }
         // Keep draining until the backlog is empty.
         uploadBacklog();
     }
