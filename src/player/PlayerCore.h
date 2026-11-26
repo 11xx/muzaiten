@@ -340,6 +340,7 @@ private:
     void stageExistingAutoNext(const AutoNext &next);
     void onPreparedTrackStarted();
     void onFinished();
+    void finishCurrentTrack(std::optional<AutoNext> preResolved);
     QString resolvePath(const Track &track) const;
 
     PlaybackBackend *m_backend = nullptr;

@@ -515,12 +515,24 @@ void PlayerCore::setRandomTrackProvider(RandomTrackProvider provider)
 
 void PlayerCore::setRadioProvider(RandomTrackProvider provider, RadioPickCommit commit)
 {
+    const bool hadProvider = static_cast<bool>(m_radioTracks);
+    const bool hasProvider = static_cast<bool>(provider);
     m_radioTracks = std::move(provider);
     m_commitRadioPick = std::move(commit);
+    // Mid-queue active Radio advances linearly without consulting the provider,
+    // so replacing one installed provider with another preserves the prepared row.
+    const bool activeRadioMidQueueHandled = m_radioActive
+        && hadProvider && hasProvider
+        && m_queueIndex >= 0 && m_queueIndex + 1 < m_queue.size()
+        && !m_preparedNext.radioPick
+        && m_preparedNext.radioDecided;
+    if (activeRadioMidQueueHandled) {
+        return;
+    }
     const bool radioGoverns = m_radioActive
         && (m_shuffleMode != ShuffleMode::Off || m_queueIndex < 0 || m_queueIndex + 1 >= m_queue.size());
     const bool ambientRadioGoverns = m_shuffleMode == ShuffleMode::Radio && m_radioShufflePercent > 0;
-    if (radioGoverns || ambientRadioGoverns) {
+    if (m_preparedNext.radioPick || radioGoverns || ambientRadioGoverns) {
         m_preparedContext.reset();
     }
 }
@@ -2205,18 +2217,40 @@ void PlayerCore::onPreparedTrackStarted()
     // The backend started the track we gaplessly preloaded; commit the same row
     // it prepared (which, under shuffle/repeat-all, is not simply index + 1).
     const int target = m_preparedNext.index;
-    const bool targetMatches = target >= 0 && target < m_queue.size()
-        && m_queue.at(target).queueOccurrenceId == m_preparedOccurrenceId;
+    const bool occurrenceUsable = target >= 0 && target < m_queue.size()
+        && !m_preparedOccurrenceId.isEmpty()
+        && m_queue.at(target).queueOccurrenceId == m_preparedOccurrenceId
+        && m_preparedSourceGeneration == m_prepareNextGeneration
+        && !m_preparedLeaseInvalidated
+        && sourceUsable(m_preparedSource);
     const bool contextMatches = m_preparedContext && *m_preparedContext == decisionContext();
-    if (!targetMatches || !contextMatches || m_preparedSourceGeneration != m_prepareNextGeneration
-        || m_preparedLeaseInvalidated || !sourceUsable(m_preparedSource)) {
+    const bool stopAfterThisTrack = m_stopAfterMode == StopAfterMode::NaturalCompletions
+        && m_stopAfterRemainingCompletions == 1;
+    std::optional<AutoNext> resolvedMismatch;
+    bool keepPrepared = occurrenceUsable && contextMatches;
+    if (!keepPrepared && occurrenceUsable && !contextMatches
+        && m_repeatMode != RepeatMode::One && !stopAfterThisTrack) {
+        // When mode or provider state changed after preloading, reconcile the
+        // effective successor once: keep the armed gapless handoff if the exact
+        // same usable occurrence still governs, otherwise fall back without
+        // rolling or consulting providers a second time.
+        m_preparedContext.reset();
+        const AutoNext resolved = decideAutoNext();
+        if (resolved.injected.path.isEmpty() && resolved.index == target) {
+            m_preparedNext = resolved;
+            keepPrepared = true;
+        } else {
+            resolvedMismatch = resolved;
+        }
+    }
+    if (!keepPrepared) {
         releasePreparedLease();
         m_backend->stop();
-        if (!targetMatches || !contextMatches || m_preparedSourceGeneration != m_prepareNextGeneration) {
+        if (!occurrenceUsable || !contextMatches) {
             m_preparedNext = {};
             m_preparedContext.reset();
         }
-        onFinished();
+        finishCurrentTrack(std::move(resolvedMismatch));
         return;
     }
 
@@ -2267,6 +2301,11 @@ void PlayerCore::onPreparedTrackStarted()
 
 void PlayerCore::onFinished()
 {
+    finishCurrentTrack(std::nullopt);
+}
+
+void PlayerCore::finishCurrentTrack(std::optional<AutoNext> preResolved)
+{
     releaseActiveLease();
     m_sessionTracker->end(PlaybackSessionEvent::EndReason::Natural);
     if (m_queue.isEmpty() || m_queueIndex < 0) {
@@ -2302,7 +2341,7 @@ void PlayerCore::onFinished()
     }
     // This path runs only when nothing was preloaded: a pull, an advance the
     // backend could not preload, or the end of the queue.
-    const AutoNext target = boundaryAutoNext();
+    const AutoNext target = preResolved ? committedAutoNext(std::move(*preResolved)) : boundaryAutoNext();
     if (target.index >= 0 || !target.injected.path.isEmpty()) {
         const bool service = target.injected.path.isEmpty() && target.index >= 0 && target.index < m_queue.size()
             && isExtensionMedia(m_queue.at(target.index).path);

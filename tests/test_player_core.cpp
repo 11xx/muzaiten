@@ -2509,9 +2509,73 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
         m_core->setRadioActive(false);
         m_core->setRadioProvider({});
     });
+    verifyPreserved(ShuffleMode::Queue, true, [&] {
+        m_core->setRadioActive(false);
+        m_core->setRadioProvider({});
+    });
+    int replacementProviderCalls = 0;
+    verifyPreserved(ShuffleMode::Library, true, [&] {
+        m_core->setLibraryShufflePercent(100);
+        m_core->setRadioProvider([&replacementProviderCalls](int, const QSet<QString> &) {
+            ++replacementProviderCalls;
+            return QVector<Track>{makeTrack(QStringLiteral("/radio-replacement"))};
+        });
+        QCOMPARE(replacementProviderCalls, 0);
+    });
+    // After /b starts at queue end, prepareNext() consults the new provider once.
+    QCOMPARE(replacementProviderCalls, 1);
     verifyPreserved(ShuffleMode::Off, false, [&] {
         m_core->appendTracks(makeTracks({"/c"}));
     });
+
+    // Control: stopping Radio when Library shuffle at 100% takes over must pull
+    // once from the library rather than silently committing the preloaded queue row.
+    {
+        QStringList stopProposed;
+        m_backend->playedUrls.clear();
+        m_backend->preparedUrls.clear();
+        m_backend->stopCalls = 0;
+        m_core->setRadioActive(false);
+        m_core->setRepeatMode(RepeatMode::Off);
+        m_core->setShuffleMode(ShuffleMode::Library);
+        m_core->setLibraryShufflePercent(100);
+        installCountingLibraryProvider(stopProposed);
+        m_core->resetQueue(makeTracks({"/a", "/b"}));
+        m_core->setRadioProvider([](int, const QSet<QString> &) {
+            return QVector<Track>{makeTrack(QStringLiteral("/radio-unused"))};
+        });
+        m_core->setRadioActive(true);
+        m_core->playAt(0);
+        QCOMPARE(m_backend->preparedUrls.last(), QUrl::fromLocalFile("/b"));
+        QVERIFY(stopProposed.isEmpty());
+
+        m_core->setRadioActive(false);
+        m_core->setRadioProvider({});
+        emit m_backend->preparedTrackStarted();
+        QCOMPARE(m_core->currentTrack().path, QStringLiteral("/lib-1"));
+        QCOMPARE(stopProposed, (QStringList{"/lib-1", "/lib-2"}));
+        m_core->setRandomTrackProvider({});
+        m_core->setLibraryShufflePercent(0);
+    }
+
+    // Control: replacing the Radio provider at queue end discards a stale prepared
+    // radio pick and consults the newly installed provider at the boundary.
+    {
+        m_core->setRadioActive(false);
+        m_core->setRepeatMode(RepeatMode::Off);
+        m_core->setShuffleMode(ShuffleMode::Off);
+        m_core->resetQueue(makeTracks({"/a"}));
+        m_core->setRadioProvider([](int, const QSet<QString> &) {
+            return QVector<Track>{makeTrack(QStringLiteral("/radio-stale"))};
+        });
+        m_core->setRadioActive(true);
+        m_core->playAt(0);
+        m_core->setRadioProvider([](int, const QSet<QString> &) {
+            return QVector<Track>{makeTrack(QStringLiteral("/radio-fresh"))};
+        });
+        endTrackNaturally();
+        QCOMPARE(m_core->currentTrack().path, QStringLiteral("/radio-fresh"));
+    }
 
     // When active Radio yields no pick at queue end and falls through to
     // Library shuffle, raising Library percentage from 0% to 100% must
