@@ -356,6 +356,18 @@ private slots:
         QVERIFY(restored.drain());
         QTRY_VERIFY(restored.window()->m_dsdTakeoverPromptActive);
 
+        // Appending a non-playing track while the startup DSD prompt is open
+        // must keep the pending resume intent attached to the same occurrence.
+        Track appended = next;
+        appended.path = m_stateRoot.filePath(QStringLiteral("startup-dsd-appended.wav"));
+        appended.filename = QStringLiteral("startup-dsd-appended.wav");
+        appended.title = QStringLiteral("Startup DSD Appended");
+        QVERIFY(writeSilentWav(appended.path));
+        core.player()->appendTracks({appended});
+        QVERIFY(restored.drain());
+        QVERIFY(core.player()->pendingDsdTakeoverRequest().has_value());
+        QCOMPARE(core.player()->queue().size(), 3);
+
         restored.window()->resolveDsdTakeoverPrompt(/*accepted=*/true);
         QVERIFY(restored.drain());
 

@@ -263,6 +263,7 @@ private:
         int index = -1;
         Track injected;
         bool radioPick = false;
+        bool radioDecided = false;
     };
     // What an advance was decided under. A prepared advance is the boundary's
     // only while the player still matches the context it was decided in.

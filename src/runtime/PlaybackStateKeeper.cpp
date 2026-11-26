@@ -35,12 +35,18 @@ PlaybackStateKeeper::PlaybackStateKeeper(PlayerCore &player, PlaybackBackend &ba
     connect(&m_saveTimer, &QTimer::timeout, this, [this] { save(); });
     connect(&m_player, &PlayerCore::stopAfterTriggered, this, &PlaybackStateKeeper::invalidateResume);
     connect(&m_player, &PlayerCore::queueChanged, this, [this] {
-        if (!m_issuingResume) invalidateResume();
+        if (!m_issuingResume) {
+            if (resumeOccurrenceStillPending()) m_resume->index = m_player.queueIndex();
+            else invalidateResume();
+        }
         schedule();
     });
     connect(&m_player, &PlayerCore::queueReset, this, [this] { invalidateResume(); schedule(); });
     connect(&m_player, &PlayerCore::currentIndexChanged, this, [this] {
-        if (!m_issuingResume) invalidateResume();
+        if (!m_issuingResume) {
+            if (resumeOccurrenceStillPending()) m_resume->index = m_player.queueIndex();
+            else invalidateResume();
+        }
     });
     connect(&m_player, &PlayerCore::trackStartSkipped, this, [this](const Track &track) {
         if (m_resume && m_resume->path == track.path) invalidateResume();
@@ -119,15 +125,28 @@ void PlaybackStateKeeper::restore()
 
 void PlaybackStateKeeper::invalidateResume() { ++m_resumeGeneration; m_resume.reset(); }
 
+bool PlaybackStateKeeper::resumeOccurrenceStillPending() const
+{
+    if (!m_resume || !m_resume->awaitingDsdTakeover || !m_player.pendingDsdTakeoverRequest())
+        return false;
+    const int current = m_player.queueIndex();
+    if (current < 0 || current >= m_player.queue().size()) return false;
+    const Track &row = m_player.queue().at(current);
+    return row.path == m_resume->path && row.queueOccurrenceId == m_resume->occurrenceId;
+}
+
 void PlaybackStateKeeper::resumeAt(int queueIndex, qint64 positionMs, bool playing, int settleDelayMs)
 {
     if (m_stopping || queueIndex < 0 || queueIndex >= m_player.queue().size()) return;
     const quint64 generation = ++m_resumeGeneration;
-    m_resume = ResumeIntent{queueIndex,m_player.queue().at(queueIndex).path,positionMs,playing,settleDelayMs,generation};
+    const Track &row = m_player.queue().at(queueIndex);
+    m_resume = ResumeIntent{queueIndex, row.path, row.queueOccurrenceId, positionMs, playing, settleDelayMs, generation, false};
     m_issuingResume = true;
     m_player.playAt(queueIndex, false, !playing);
-    if (m_player.pendingDsdTakeoverRequest())
+    if (m_player.pendingDsdTakeoverRequest()) {
+        if (m_resume && m_resume->generation == generation) m_resume->awaitingDsdTakeover = true;
         m_player.setPendingDsdResumePosition(positionMs, /*seekOnResolve=*/false);
+    }
     m_issuingResume = false;
 }
 

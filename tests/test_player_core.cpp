@@ -2466,11 +2466,17 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
         m_backend->preparedUrls.clear();
         m_backend->stopCalls = 0;
         m_core->setRadioActive(false);
+        m_core->setRadioProvider({});
         m_core->setShuffleMode(mode);
         m_core->setLibraryShufflePercent(0);
         m_core->setRadioShufflePercent(0);
         m_core->resetQueue(makeTracks({"/a", "/b"}));
-        if (radioActive) m_core->setRadioActive(true);
+        if (radioActive) {
+            m_core->setRadioProvider([](int, const QSet<QString> &) {
+                return QVector<Track>{makeTrack(QStringLiteral("/radio-unused"))};
+            });
+            m_core->setRadioActive(true);
+        }
         m_core->playAt(0);
         QCOMPARE(m_backend->playedUrls.size(), 1);
         QCOMPARE(m_backend->preparedUrls.last(), QUrl::fromLocalFile("/b"));
@@ -2499,6 +2505,27 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
         m_core->setLibraryShufflePercent(100);
         m_core->setRadioShufflePercent(100);
     });
+
+    // When active Radio yields no pick at queue end and falls through to
+    // Library shuffle, raising Library percentage from 0% to 100% must
+    // re-evaluate and pull from the library instead of stopping.
+    QStringList proposed;
+    m_core->setRadioActive(false);
+    m_core->setRepeatMode(RepeatMode::Off);
+    m_core->setShuffleMode(ShuffleMode::Library);
+    m_core->setLibraryShufflePercent(0);
+    m_core->resetQueue(makeTracks({"/a"}));
+    installCountingLibraryProvider(proposed);
+    m_core->setRadioProvider([](int, const QSet<QString> &) { return QVector<Track>{}; });
+    m_core->setRadioActive(true);
+    m_core->playAt(0);
+    QVERIFY(proposed.isEmpty());
+
+    m_core->setLibraryShufflePercent(100);
+    QCOMPARE(proposed, QStringList{"/lib-1"});
+    endTrackNaturally();
+    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/lib-1"));
+    QCOMPARE(m_core->queue().size(), 2);
 }
 
 QTEST_GUILESS_MAIN(PlayerCoreTest)

@@ -40,11 +40,14 @@ private:
     struct ResumeIntent {
         int index = -1;
         QString path;
+        QString occurrenceId;
         qint64 positionMs = 0;
         bool playing = false;
         int settleDelayMs = 250;
         quint64 generation = 0;
+        bool awaitingDsdTakeover = false;
     };
+    bool resumeOccurrenceStillPending() const;
     void settleResume(const ResumeIntent &intent);
     std::optional<ResumeIntent> m_resume;
     bool m_issuingResume = false;

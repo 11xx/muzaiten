@@ -1839,7 +1839,8 @@ void PlayerCore::setLibraryShufflePercent(int percent)
         return;
     }
     const auto affectsActive = [this] {
-        return m_shuffleMode == ShuffleMode::Library && !m_radioActive
+        return m_shuffleMode == ShuffleMode::Library
+            && !(m_radioActive && m_preparedNext.radioDecided)
             && m_queueIndex >= 0 && m_backend->hasSource();
     };
     if (affectsActive()) {
@@ -1859,7 +1860,8 @@ void PlayerCore::setRadioShufflePercent(int percent)
         return;
     }
     const auto affectsActive = [this] {
-        return m_shuffleMode == ShuffleMode::Radio && !m_radioActive
+        return m_shuffleMode == ShuffleMode::Radio
+            && !(m_radioActive && m_preparedNext.radioDecided)
             && m_queueIndex >= 0 && m_backend->hasSource();
     };
     if (affectsActive()) {
@@ -1885,9 +1887,10 @@ void PlayerCore::setRadioActive(bool active)
 
 PlayerCore::DecisionContext PlayerCore::decisionContext() const
 {
-    const int effectiveLibraryPercent = (!m_radioActive && m_shuffleMode == ShuffleMode::Library)
+    const bool radioHandled = m_radioActive && m_preparedNext.radioDecided;
+    const int effectiveLibraryPercent = (!radioHandled && m_shuffleMode == ShuffleMode::Library)
         ? m_libraryShufflePercent : 0;
-    const int effectiveRadioPercent = (!m_radioActive && m_shuffleMode == ShuffleMode::Radio)
+    const int effectiveRadioPercent = (!radioHandled && m_shuffleMode == ShuffleMode::Radio)
         ? m_radioShufflePercent : 0;
     return {m_queueIndex, m_queueRevision, m_shuffleMode, effectiveLibraryPercent,
             effectiveRadioPercent, m_radioActive, !m_shuffleForward.isEmpty()};
@@ -1912,7 +1915,7 @@ PlayerCore::AutoNext PlayerCore::decideAutoNext(ShufflePull pull)
     // nothing, fall through to the normal shuffle/end-of-queue/repeat handling.
     if (m_radioActive && m_radioTracks) {
         if (m_queueIndex + 1 < m_queue.size()) {
-            return {m_queueIndex + 1, {}};
+            return {m_queueIndex + 1, {}, /*radioPick=*/false, /*radioDecided=*/true};
         }
         QSet<QString> exclude;
         exclude.reserve(m_queue.size());
@@ -1921,7 +1924,7 @@ PlayerCore::AutoNext PlayerCore::decideAutoNext(ShufflePull pull)
         }
         const QVector<Track> picks = m_radioTracks(1, exclude);
         if (!picks.isEmpty() && !picks.first().path.isEmpty()) {
-            return {-1, picks.first(), /*radioPick=*/true};
+            return {-1, picks.first(), /*radioPick=*/true, /*radioDecided=*/true};
         }
     }
     // Library-wide shuffle: with the configured probability, pull a fresh track
