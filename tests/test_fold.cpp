@@ -820,6 +820,28 @@ private slots:
         QVERIFY(cappedForms.contains(QStringLiteral("yinleguandu yu") + QStringLiteral("yongyong").repeated(5)));
         QVERIFY(cappedForms.contains(QStringLiteral("yinleguandou ") + QStringLiteral("yu").repeated(11)));
         QVERIFY(cappedForms.contains(QStringLiteral("yinleguandu ") + QStringLiteral("yong").repeated(11)));
+
+        // Unspaced capped single-run combinations with a tied span must preserve
+        // all independent backward positions when above the 64-form cap.
+        const QString unspacedEleven = QString::fromUtf8("音樂觀都") + QString::fromUtf8("喁").repeated(11);
+        const QVector<Fold::FoldResult> unspacedAll = Fold::foldAll(unspacedEleven);
+        QCOMPARE(unspacedAll.size(), 65);
+        QSet<QString> unspacedForms;
+        for (const Fold::FoldResult &f : unspacedAll) unspacedForms.insert(f.text);
+        QCOMPARE(unspacedForms.size(), 65);
+        // Weight-1 flip of 都 alone and weight-2 flip of (都, 喁) must survive.
+        QVERIFY(unspacedForms.contains(QStringLiteral("yinleguandu") + QStringLiteral("yong") + QStringLiteral("yuyu").repeated(5)));
+        QVERIFY(unspacedForms.contains(QStringLiteral("yinleguandu") + QStringLiteral("yu").repeated(11)));
+        QVERIFY(unspacedForms.contains(QStringLiteral("yinleguandou") + QStringLiteral("yu").repeated(11)));
+        // Unspaced 3x都 + 7x喁 (primaryProduct=128 > 64, forwardAdded=true on 7x喁):
+        // multi-position tied span must uncollapse so weight-2 (都[0], 喁[0]) survives.
+        const QString unspacedSeven = QString::fromUtf8("都都都") + QString::fromUtf8("喁").repeated(7);
+        const QVector<Fold::FoldResult> unspacedSevenAll = Fold::foldAll(unspacedSeven);
+        QCOMPARE(unspacedSevenAll.size(), 65);
+        QSet<QString> unspacedSevenForms;
+        for (const Fold::FoldResult &f : unspacedSevenAll) unspacedSevenForms.insert(f.text);
+        QCOMPARE(unspacedSevenForms.size(), 65);
+        QVERIFY(unspacedSevenForms.contains(QStringLiteral("dudoudouyu") + QStringLiteral("yuyu").repeated(3)));
     }
 };
 

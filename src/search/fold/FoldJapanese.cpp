@@ -576,11 +576,15 @@ void foldHan(const Unit *u, qsizetype n, int style, int variant, const Context &
                 emitWeightedSpanChoices(fMeta.radices, kMaxWeightedAttemptsPerSide,
                                         [&](const auto &c) { return addOption(true, c); });
             }
-            if (!forwardAdded && options.size() < kMaxDistinctSpanOptions) {
+            const bool collapseMultiPos = bMeta.radices.size() > 1;
+            const bool useExpandedSpan = forwardAdded
+                && (!collapseMultiPos || !ctx.pinyin || ctx.pinyin->allowMultiPosTiedCollapse);
+            if (!useExpandedSpan) {
                 for (qsizetype k = bi; k < bEnd; ++k) emitSegmentWithPlan(backward[k]);
             } else {
                 int pick = 0;
                 if (ctx.pinyin) {
+                    if (ctx.pinyin->counting && collapseMultiPos) ctx.pinyin->hasMultiPosTiedSpan = true;
                     ctx.pinyin->position(int(options.size()), u[backward[bi].first].src, primaryCount);
                     if (!ctx.pinyin->counting) pick = ctx.pinyin->choice(variant);
                 }

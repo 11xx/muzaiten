@@ -328,6 +328,20 @@ struct PinyinPlan {
     int cursor = 0;
     bool counting = false;
     bool capped = false;
+    bool allowMultiPosTiedCollapse = true;
+    bool hasMultiPosTiedSpan = false;
+
+    void resetForRecount()
+    {
+        radices.clear();
+        primaryRadices.clear();
+        runs.clear();
+        choices.clear();
+        product = 1;
+        cursor = 0;
+        capped = false;
+        hasMultiPosTiedSpan = false;
+    }
 
     void position(int radix, int source, int primaryRadix = 0)
     {

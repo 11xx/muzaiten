@@ -665,6 +665,21 @@ QVector<FoldResult> allFolds(const QString &src, bool withIndex, PinyinPlan *cen
         plan.counting = true;
         foldPass(src, chinese, false, seen, mask, &plan);
         plan.counting = false;
+        if (plan.hasMultiPosTiedSpan) {
+            std::uint64_t primaryProduct = 1;
+            for (int radix : plan.primaryRadices) {
+                if (primaryProduct > UINT64_MAX / std::uint64_t(radix)) primaryProduct = UINT64_MAX;
+                else primaryProduct *= std::uint64_t(radix);
+            }
+            if (primaryProduct > 64) {
+                plan.resetForRecount();
+                plan.allowMultiPosTiedCollapse = false;
+                seen = 0;
+                plan.counting = true;
+                foldPass(src, chinese, false, seen, mask, &plan);
+                plan.counting = false;
+            }
+        }
         prepareChoices(plan);
     }
     const int hanCount = 3 + std::max(1, int(plan.choices.size()));
