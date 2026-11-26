@@ -11,6 +11,12 @@ void indexBindingCapture(const Database &db, RowId file);
 void wakeBindingRoot(const Database &db, RowId root);
 void queueBindingFile(const Database &db, std::string_view file);
 void saveBindingContent(const Database &db, RowId file, RowId version, const CompleteFileCapture &command);
+bool verifyAnchoredLocation(std::string_view rootPath, std::string_view relativePath,
+    std::string_view rootDevice, std::string_view rootInode, const ScanReadWitness &witness);
+bool provisionalScannerRecording(const Database &db, RowId former, std::string_view recordingId,
+    std::optional<std::string_view> captureTrack = {});
+bool provisionalScannerTrack(const Database &db, RowId former, std::string_view trackId,
+    std::string_view recordingId);
 void recordBindingWalk(const Database &db, const FinishFileScan &command);
 bool retiredScannerBinding(const Database &db, std::string_view file);
 void recordBindingPlacement(const Database &db, const FileScanToken &scan, const FilePlacement &former,

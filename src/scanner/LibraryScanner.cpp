@@ -1,4 +1,5 @@
 #include "scanner/LibraryScanner.h"
+#include "core/AudioExtensions.h"
 #include "core/MediaRef.h"
 
 #include "scanner/TagReader.h"
@@ -39,31 +40,14 @@ QVector<Track> LibraryScanner::scan(const QString &rootPath) const
 // so admitting it would file movies as library tracks.
 const QSet<QString> &LibraryScanner::supportedAudioExtensions()
 {
-    static const QSet<QString> extensions = {
-        QStringLiteral("aac"),
-        QStringLiteral("aif"),
-        QStringLiteral("aifc"),
-        QStringLiteral("aiff"),
-        QStringLiteral("ape"),
-        QStringLiteral("dff"),
-        QStringLiteral("dsdiff"),
-        QStringLiteral("dsf"),
-        QStringLiteral("flac"),
-        QStringLiteral("m4a"),
-        QStringLiteral("m4b"),
-        QStringLiteral("mka"),
-        QStringLiteral("mp2"),
-        QStringLiteral("mp3"),
-        QStringLiteral("mpc"),
-        QStringLiteral("oga"),
-        QStringLiteral("ogg"),
-        QStringLiteral("ogx"),
-        QStringLiteral("opus"),
-        QStringLiteral("tta"),
-        QStringLiteral("wav"),
-        QStringLiteral("wma"),
-        QStringLiteral("wv"),
-    };
+    static const QSet<QString> extensions = [] {
+        QSet<QString> result;
+        result.reserve(static_cast<qsizetype>(muzaiten::kSupportedAudioExtensions.size()));
+        for (const auto ext : muzaiten::kSupportedAudioExtensions) {
+            result.insert(QString::fromLatin1(ext.data(), static_cast<qsizetype>(ext.size())));
+        }
+        return result;
+    }();
     return extensions;
 }
 

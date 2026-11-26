@@ -185,6 +185,15 @@ def check_publication_replay(root):
     assert row(profile, generation, edit)[::2] == (12, 1)
     assert tags(file)["RATING"] == "87" and audio(file) == original_audio
     assert not side_directories(media)
+    db = profile / "data" / "generations" / generation / "core.sqlite"
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as core:
+        proof = core.execute(
+            "SELECT w.whole, w.root_device, w.root_inode FROM ops_binding_content w "
+            "JOIN ops_file_capture c ON c.file_rid=w.file_rid AND c.version=w.version "
+            "JOIN ops_file_placement p ON p.file_rid=w.file_rid WHERE p.relative_path='rated.flac'"
+        ).fetchone()
+    root_stat = media.stat()
+    assert proof == (digest(file), str(root_stat.st_dev), str(root_stat.st_ino)), proof
 
 
 REVIEW_CASES = ("replacement", "move-replacement", "move-replacement-identical-tags",

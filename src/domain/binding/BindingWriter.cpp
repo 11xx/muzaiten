@@ -16,9 +16,13 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdlib>
+#include <fcntl.h>
 #include <map>
 #include <ranges>
 #include <set>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <utility>
 
 namespace muzaiten::domain::detail {
 namespace {
@@ -606,6 +610,54 @@ constexpr std::string_view liveProofs = R"(SELECT w.file_rid,w.first_serial,w.wh
     WHERE p.present=1 AND p.pending=0 AND c.byte_size=p.byte_size AND c.mtime_seconds=p.mtime_seconds
         AND c.mtime_nanoseconds IS p.mtime_nanoseconds AND )";
 
+bool hasTable(const Database &db, std::string_view name)
+{
+    return Query(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1", name).next();
+}
+
+bool provisionalScannerEvidence(const Database &db, RowId subjectRid, RowId writerOriginRid, std::string_view formerId)
+{
+    Query rows(db, R"(SELECT e.kind,e.origin_rid,r.body FROM evidence e
+        JOIN record r ON r.rid=e.rid WHERE e.subject_rid=?1)", subjectRid);
+    while (rows.next()) {
+        if (rows.text(0) != "private-metadata/1" || rows.null(1) || rows.integer(1) != writerOriginRid)
+            return false;
+        const auto body = decodeRecord(rows.bytes(2));
+        if (text(member(member(member(body, "value"), "source"), "file")) != formerId)
+            return false;
+    }
+    return true;
+}
+
+bool scannerPlaysRecordingHead(const Database &db, RowId writerOriginRid, std::string_view formerId,
+    RowId trackRid, RowId keyId, RowId headRid)
+{
+    if (Query(db, "SELECT 1 FROM link_head WHERE k=?1 AND rid<>?2 LIMIT 1", keyId, headRid).next())
+        return false;
+    Query linkRow(db, R"(SELECT l.state,l.origin_rid,l.private_derived,r.body,
+            EXISTS(SELECT 1 FROM link_parent p WHERE p.child=l.rid),
+            EXISTS(SELECT 1 FROM cites c WHERE c.revision_rid=l.rid)
+        FROM link l JOIN record r ON r.rid=l.rid WHERE l.rid=?1)", headRid);
+    if (!linkRow.next() || linkRow.text(0) != "accepted" || linkRow.integer(1) != writerOriginRid
+        || linkRow.integer(2) != 0 || linkRow.integer(4) != 0 || linkRow.integer(5) != 0)
+        return false;
+    const auto body = decodeRecord(linkRow.bytes(3));
+    if (member(body, "rule")) return false;
+    const auto *linkAt = get<std::uint64_t>(member(body, "at"));
+    if (!linkAt) return false;
+    Query trackEvidence(db, R"(SELECT r.body FROM evidence e JOIN record r ON r.rid=e.rid
+        WHERE e.subject_rid=?1 AND e.kind='private-metadata/1' AND e.origin_rid=?2)",
+        trackRid, writerOriginRid);
+    while (trackEvidence.next()) {
+        const auto ev = decodeRecord(trackEvidence.bytes(0));
+        const auto *evAt = get<std::uint64_t>(member(ev, "at"));
+        if (evAt && *evAt == *linkAt
+            && text(member(member(member(ev, "value"), "source"), "file")) == formerId)
+            return true;
+    }
+    return false;
+}
+
 bool retireScannerMembership(const Database &db, RowId file, const LinkKey &key, GraphBudget &budget,
     std::vector<Action> &actions)
 {
@@ -633,7 +685,8 @@ std::string_view planMove(const Database &db, RowId former, const ApplyFileBindi
         FROM ops_binding_loss l JOIN ops_file_placement p ON p.file_rid=l.file_rid AND p.version=l.version
         JOIN ops_file_root r ON r.root=p.root AND r.epoch>=l.epoch
         JOIN ops_binding_root walked ON walked.root=r.root AND walked.epoch=r.epoch AND walked.overflow=0
-        JOIN ops_binding_content w ON w.file_rid=p.file_rid AND walked.device=w.root_device AND walked.inode=w.root_inode
+        JOIN ops_binding_content w ON w.file_rid=p.file_rid AND w.whole IS NOT NULL
+            AND walked.device=w.root_device AND walked.inode=w.root_inode
         JOIN ops_file_capture c ON c.file_rid=p.file_rid AND c.version=w.version
         JOIN identity i ON i.rid=p.file_rid
         WHERE l.file_rid=?1 AND p.present=0 AND r.root=l.root)", former);
@@ -687,16 +740,59 @@ std::string_view planMove(const Database &db, RowId former, const ApplyFileBindi
     if (plausible > 1 || seen.size() >= static_cast<std::size_t>(cap)) return "ambiguous";
     if (!winner) return plausible ? "conflicting-evidence" : "no-verified-candidate";
 
-    std::vector<std::string> targets{std::string(old.text(10))};
-    if (!old.null(11)) targets.emplace_back(old.text(11));
+    std::vector<std::string> targets;
+    std::set<std::string> inheritedSet, transfer;
     Query inherited(db, R"(SELECT target,rule FROM ops_binding_source
         WHERE file_rid=?1 AND digest=?2 ORDER BY target LIMIT ?3)", former, old.text(3), RowId(maxLocalBindingChanges + 1));
-    std::set<std::string> transfer;
     while (inherited.next()) {
         if (targets.size() >= maxLocalBindingChanges) return "input-limit";
         std::string target(inherited.text(0));
         if (inherited.text(1) == localMoveRule) transfer.insert(target);
+        inheritedSet.insert(target);
         targets.push_back(std::move(target));
+    }
+    const auto hasLiveTarget = [&](const std::string &target) {
+        const LinkKey oldLink{std::string(old.text(9)), "file-of", EntityTarget{target}};
+        if (summarize(heads(db, oldLink, budget)).state == LinkState::Accepted) return true;
+        const bool already = Query(db, R"(SELECT 1 FROM ops_binding_source
+            WHERE file_rid=?1 AND target=?2 AND former_rid=?3 AND rule=?4
+                AND capture_evidence=?5 AND digest=?6)", winner->file, target, former, localMoveRule,
+            winner->evidence, winner->digest).next();
+        if (!already) return false;
+        const LinkKey newLink{candidateId, "file-of", EntityTarget{target}};
+        return summarize(heads(db, newLink, budget)).state == LinkState::Accepted;
+    };
+    const bool hasInheritedLineage = std::ranges::any_of(inheritedSet, [&](const std::string &target) {
+        if (prefix(target) == "recording") return hasLiveTarget(target);
+        if (prefix(target) != "track" || !hasLiveTarget(target)) return false;
+        const auto row = identityRow(db, target);
+        return row && Query(db, R"(SELECT 1 FROM link_key
+            WHERE from_rid=?1 AND relation='plays-recording' AND state=3 LIMIT 1)", *row).next();
+    });
+    const std::string captureRecording(old.text(10));
+    const std::optional<std::string_view> captureTrack = old.null(11)
+        ? std::nullopt : std::optional<std::string_view>(old.text(11));
+    std::vector<LinkKey> provisionalRetire;
+    // Skip forwarding a purely provisional intermediate scanner recording/track
+    // once an authoritative inherited lineage already anchors the moved file.
+    const bool skipCaptureRecording = hasInheritedLineage && !inheritedSet.contains(captureRecording)
+        && provisionalScannerRecording(db, former, captureRecording, captureTrack);
+    if (skipCaptureRecording) {
+        provisionalRetire.push_back({std::string(old.text(9)), "file-of", EntityTarget{captureRecording}});
+    } else {
+        if (targets.size() >= maxLocalBindingChanges) return "input-limit";
+        targets.push_back(captureRecording);
+    }
+    if (captureTrack) {
+        const std::string trackId(*captureTrack);
+        const bool skipCaptureTrack = skipCaptureRecording && !inheritedSet.contains(trackId)
+            && provisionalScannerTrack(db, former, trackId, captureRecording);
+        if (skipCaptureTrack) {
+            provisionalRetire.push_back({std::string(old.text(9)), "file-of", EntityTarget{trackId}});
+        } else {
+            if (targets.size() >= maxLocalBindingChanges) return "input-limit";
+            targets.push_back(trackId);
+        }
     }
     std::ranges::sort(targets);
     const auto tail = std::ranges::unique(targets);
@@ -741,8 +837,12 @@ std::string_view planMove(const Database &db, RowId former, const ApplyFileBindi
             });
         }
     }
-    return std::ranges::any_of(sources, [&](const auto &source) { return source.former == former; })
-        ? deferred ? "independent-support" : "qualified" : "source-unverified";
+    const bool movedAny = std::ranges::any_of(sources, [&](const auto &source) { return source.former == former; });
+    if (movedAny) {
+        for (const auto &oldLink : provisionalRetire)
+            deferred |= retireScannerMembership(db, former, oldLink, budget, actions);
+    }
+    return movedAny ? (deferred ? "independent-support" : "qualified") : "source-unverified";
 }
 
 void planMoves(const Database &db, const ApplyFileBindings &command, RootCoverage &coverage, GraphBudget &budget,
@@ -904,29 +1004,190 @@ CoreCommandOutcome stageBindingRestore(const Database &db, const StageFileBindin
     return {current.frontier, !proof->sources().empty(), false, {}};
 }
 
+bool provisionalScannerRecording(const Database &db, RowId former, std::string_view recordingId,
+    std::optional<std::string_view> captureTrack)
+{
+    const auto recordingRid = identityRow(db, recordingId);
+    if (!recordingRid) return false;
+    const auto writerOriginRid = identityRow(db, readInstallation(db).writerOrigin);
+    if (!writerOriginRid) return false;
+    const auto formerId = publicId(db, former);
+    const auto captureTrackRid = captureTrack ? identityRow(db, *captureTrack) : std::optional<RowId>{};
+
+    Query links(db, R"(SELECT k.k,k.from_rid,k.relation,k.to_rid,h.rid
+        FROM link_key k JOIN link_head h ON h.k=k.k JOIN link l ON l.rid=h.rid
+        WHERE k.from_rid=?1 AND l.state<>'retracted'
+        UNION ALL
+        SELECT k.k,k.from_rid,k.relation,k.to_rid,h.rid
+        FROM link_key k JOIN link_head h ON h.k=k.k JOIN link l ON l.rid=h.rid
+        WHERE k.to_rid=?1 AND k.from_rid<>?1 AND l.state<>'retracted')", *recordingRid);
+    while (links.next()) {
+        const auto keyId = links.integer(0);
+        const auto fromRid = links.integer(1);
+        const auto relation = links.text(2);
+        const auto toRid = links.null(3) ? std::optional<RowId>{} : std::optional<RowId>(links.integer(3));
+        const auto headRid = links.integer(4);
+        if (relation == "file-of" && fromRid == former && toRid == *recordingRid) {
+            if (!Query(db, "SELECT 1 FROM ops_binding_scan_recording WHERE file_rid=?1 AND revision_rid=?2",
+                    former, headRid).next())
+                return false;
+        } else if (relation == "same-as") {
+            if (!Query(db, "SELECT 1 FROM ops_binding_revision WHERE revision=?1 AND rule=?2",
+                    headRid, recordingMbidRule).next())
+                return false;
+        } else if (relation == "identified-by" && fromRid == *recordingRid) {
+            if (!Query(db, "SELECT 1 FROM ops_binding_revision WHERE revision=?1 AND rule=?2",
+                    headRid, fileTagRule).next())
+                return false;
+        } else if (relation == "plays-recording" && toRid == *recordingRid && captureTrackRid
+                && fromRid == *captureTrackRid) {
+            if (!scannerPlaysRecordingHead(db, *writerOriginRid, formerId, *captureTrackRid, keyId, headRid))
+                return false;
+        } else {
+            return false;
+        }
+    }
+    if (Query(db, "SELECT 1 FROM annotation_key WHERE subject_rid=?1 LIMIT 1", *recordingRid).next())
+        return false;
+    if (Query(db, "SELECT 1 FROM ext_about WHERE target_rid=?1 LIMIT 1", *recordingRid).next())
+        return false;
+    if (Query(db, "SELECT 1 FROM cites WHERE cited_rid=?1 LIMIT 1", *recordingRid).next())
+        return false;
+    if (!provisionalScannerEvidence(db, *recordingRid, *writerOriginRid, formerId))
+        return false;
+    if (Query(db, "SELECT 1 FROM ops_file_capture WHERE recording=?1 AND file_rid<>?2 LIMIT 1",
+            recordingId, former).next())
+        return false;
+    if (Query(db, "SELECT 1 FROM ops_binding_source WHERE target=?1 LIMIT 1", recordingId).next())
+        return false;
+    if (Query(db, "SELECT 1 FROM ops_binding_restore WHERE recording=?1 OR target=?1 LIMIT 1", recordingId).next())
+        return false;
+    if (Query(db, "SELECT 1 FROM ops_observation_identity WHERE public_id=?1 LIMIT 1", recordingId).next())
+        return false;
+    if (hasTable(db, "occurrence")
+        && Query(db, "SELECT 1 FROM occurrence WHERE recording_rid=?1 OR bound_to_rid=?1 LIMIT 1", *recordingRid).next())
+        return false;
+    if (hasTable(db, "ops_rating_act")
+        && Query(db, "SELECT 1 FROM ops_rating_act WHERE recording=?1 LIMIT 1", recordingId).next())
+        return false;
+    return true;
+}
+
+bool provisionalScannerTrack(const Database &db, RowId former, std::string_view trackId,
+    std::string_view recordingId)
+{
+    const auto trackRid = identityRow(db, trackId);
+    const auto recordingRid = identityRow(db, recordingId);
+    const auto writerOriginRid = identityRow(db, readInstallation(db).writerOrigin);
+    if (!trackRid || !recordingRid || !writerOriginRid) return false;
+    Query owner(db, "SELECT release_rid FROM track WHERE track_rid=?1", *trackRid);
+    if (!owner.next()) return false;
+    const auto releaseRid = owner.integer(0);
+    if (Query(db, "SELECT 1 FROM track WHERE release_rid=?1 AND track_rid<>?2 LIMIT 1", releaseRid, *trackRid).next())
+        return false;
+    if (Query(db, "SELECT 1 FROM track_owner WHERE release_rid=?1 AND track_rid<>?2 LIMIT 1", releaseRid, *trackRid).next())
+        return false;
+    const auto formerId = publicId(db, former);
+    const auto releaseId = publicId(db, releaseRid);
+
+    for (const auto subjectRid : {*trackRid, releaseRid}) {
+        Query links(db, R"(SELECT k.k,k.from_rid,k.relation,k.to_rid,h.rid
+            FROM link_key k JOIN link_head h ON h.k=k.k JOIN link l ON l.rid=h.rid
+            WHERE k.from_rid=?1 AND l.state<>'retracted'
+            UNION ALL
+            SELECT k.k,k.from_rid,k.relation,k.to_rid,h.rid
+            FROM link_key k JOIN link_head h ON h.k=k.k JOIN link l ON l.rid=h.rid
+            WHERE k.to_rid=?1 AND k.from_rid<>?1 AND l.state<>'retracted')", subjectRid);
+        while (links.next()) {
+            const auto keyId = links.integer(0);
+            const auto fromRid = links.integer(1);
+            const auto relation = links.text(2);
+            const auto toRid = links.null(3) ? std::optional<RowId>{} : std::optional<RowId>(links.integer(3));
+            const auto headRid = links.integer(4);
+            if (relation == "file-of" && fromRid == former && toRid == *trackRid) {
+                if (!Query(db, "SELECT 1 FROM ops_file_slot_assertion WHERE file_rid=?1 AND track_rid=?2 AND revision_rid=?3",
+                        former, *trackRid, headRid).next())
+                    return false;
+            } else if (relation == "identified-by" && (fromRid == *trackRid || fromRid == releaseRid)) {
+                if (!Query(db, "SELECT 1 FROM ops_binding_revision WHERE revision=?1 AND rule=?2",
+                        headRid, fileTagRule).next())
+                    return false;
+            } else if (relation == "plays-recording" && fromRid == *trackRid && toRid == *recordingRid) {
+                if (!scannerPlaysRecordingHead(db, *writerOriginRid, formerId, *trackRid, keyId, headRid))
+                    return false;
+            } else {
+                return false;
+            }
+        }
+    }
+    if (Query(db, "SELECT 1 FROM annotation_key WHERE subject_rid IN (?1,?2) LIMIT 1", *trackRid, releaseRid).next())
+        return false;
+    if (Query(db, "SELECT 1 FROM ext_about WHERE target_rid IN (?1,?2) LIMIT 1", *trackRid, releaseRid).next())
+        return false;
+    if (Query(db, "SELECT 1 FROM cites WHERE cited_rid IN (?1,?2) LIMIT 1", *trackRid, releaseRid).next())
+        return false;
+    if (!provisionalScannerEvidence(db, *trackRid, *writerOriginRid, formerId)
+        || !provisionalScannerEvidence(db, releaseRid, *writerOriginRid, formerId))
+        return false;
+    if (Query(db, "SELECT 1 FROM ops_file_capture WHERE track=?1 AND file_rid<>?2 LIMIT 1",
+            trackId, former).next())
+        return false;
+    if (Query(db, "SELECT 1 FROM ops_binding_source WHERE target=?1 LIMIT 1", trackId).next())
+        return false;
+    if (Query(db, "SELECT 1 FROM ops_binding_restore WHERE target=?1 LIMIT 1", trackId).next())
+        return false;
+    if (Query(db, "SELECT 1 FROM ops_observation_identity WHERE public_id IN (?1,?2) LIMIT 1",
+            trackId, releaseId).next())
+        return false;
+    if (hasTable(db, "occurrence")
+        && Query(db, "SELECT 1 FROM occurrence WHERE bound_to_rid IN (?1,?2) LIMIT 1", *trackRid, releaseRid).next())
+        return false;
+    return true;
+}
+
 void saveBindingContent(const Database &db, RowId file, RowId version, const CompleteFileCapture &command)
 {
     const auto &proof = command.content;
+    const auto observedRoot = proof ? std::optional(proof->root()) : command.rootIdentity;
     const auto fileDevice = std::to_string(command.witness.device);
     const auto fileInode = std::to_string(command.witness.inode);
     Query current(db, R"(SELECT file_device,file_inode,ctime_seconds,ctime_nanoseconds,whole,root_device,root_inode
         FROM ops_binding_content WHERE file_rid=?1)", file);
     if (current.next() && current.text(0) == fileDevice && current.text(1) == fileInode
         && current.integer(2) == command.witness.ctimeSeconds
-        && current.integer(3) == command.witness.ctimeNanoseconds
-        && (!proof || (!current.null(4) && current.text(5) == std::to_string(proof->root().device)
-            && current.text(6) == std::to_string(proof->root().inode)))) {
-        write(db, "UPDATE ops_binding_content SET version=?2 WHERE file_rid=?1", file, version);
-        return;
+        && current.integer(3) == command.witness.ctimeNanoseconds) {
+        bool keepExisting = false;
+        if (proof) {
+            keepExisting = !current.null(4) && !current.null(5) && !current.null(6)
+                && current.text(5) == std::to_string(proof->root().device)
+                && current.text(6) == std::to_string(proof->root().inode);
+        } else if (observedRoot) {
+            keepExisting = !current.null(5) && !current.null(6)
+                && current.text(5) == std::to_string(observedRoot->device)
+                && current.text(6) == std::to_string(observedRoot->inode);
+        } else if (current.null(4) && current.null(5) && current.null(6)) {
+            keepExisting = true;
+        } else if (!current.null(4) && !current.null(5) && !current.null(6)) {
+            Query root(db, "SELECT absolute_path FROM ops_file_root WHERE root=?1", command.target.scan.root);
+            keepExisting = root.next() && verifyAnchoredLocation(root.text(0), command.target.relativePath,
+                current.text(5), current.text(6), command.witness);
+        }
+        if (keepExisting) {
+            write(db, "UPDATE ops_binding_content SET version=?2 WHERE file_rid=?1", file, version);
+            return;
+        }
     }
+    const auto rootDevice = observedRoot ? std::optional(std::to_string(observedRoot->device)) : std::nullopt;
+    const auto rootInode = observedRoot ? std::optional(std::to_string(observedRoot->inode)) : std::nullopt;
     write(db, R"(INSERT INTO ops_binding_content(file_rid,first_serial,version,duration,
-            file_device,file_inode,ctime_seconds,ctime_nanoseconds)
-        VALUES(?1,(SELECT COALESCE(max(serial),0)+1 FROM ops_stamp),?2,?3,?4,?5,?6,?7)
-        ON CONFLICT(file_rid) DO UPDATE SET version=excluded.version,root_device=NULL,root_inode=NULL,
+            root_device,root_inode,file_device,file_inode,ctime_seconds,ctime_nanoseconds)
+        VALUES(?1,(SELECT COALESCE(max(serial),0)+1 FROM ops_stamp),?2,?3,?4,?5,?6,?7,?8,?9)
+        ON CONFLICT(file_rid) DO UPDATE SET version=excluded.version,
+        root_device=excluded.root_device,root_inode=excluded.root_inode,
         file_device=excluded.file_device,file_inode=excluded.file_inode,ctime_seconds=excluded.ctime_seconds,
         ctime_nanoseconds=excluded.ctime_nanoseconds,whole=NULL,pcm=NULL,
         rate=NULL,frames=NULL,duration=excluded.duration,description=NULL)", file, version, command.tags.duration,
-        fileDevice, fileInode, command.witness.ctimeSeconds, RowId(command.witness.ctimeNanoseconds));
+        rootDevice, rootInode, fileDevice, fileInode, command.witness.ctimeSeconds, RowId(command.witness.ctimeNanoseconds));
     if (!proof) return;
     if (proof->witness() != command.witness || proof->duration() != command.tags.duration)
         fail(CoreErrorCode::Rejected, "Content proof is for another file read");
@@ -960,6 +1221,8 @@ void recordBindingWalk(const Database &db, const FinishFileScan &command)
     const auto &walk = *command.walk;
     if (walk.scan() != command.scan || findFileRoot(db, walk.root()) != command.scan)
         fail(CoreErrorCode::StaleRevision, "Completed walk belongs to another scan");
+    if (!currentRoot(walk.root(), std::to_string(walk.identity().device), std::to_string(walk.identity().inode)))
+        fail(CoreErrorCode::StaleRevision, "Completed walk scan root changed before acknowledgement");
     for (const auto &change : walk.changes()) {
         const auto placement = readFilePlacement(db, command.scan.root, change.relativePath);
         if (!placement || placement->handle.version <= change.expectedVersion.value_or(0)
@@ -1220,6 +1483,139 @@ CoreCommandOutcome applyFileBindings(const Database &db, std::string_view id, co
     result.bindings = BindingRunOutcome{command.scanRun, count, actions.size() - count, newSources,
         pending, more, tags.limited || recordings.limited};
     return result;
+}
+
+}
+
+namespace muzaiten::domain {
+namespace {
+
+class ProofFd {
+public:
+    explicit ProofFd(int descriptor = -1) : value(descriptor) {}
+    ~ProofFd() { if (value >= 0) close(value); }
+    ProofFd(ProofFd &&other) noexcept : value(std::exchange(other.value, -1)) {}
+    ProofFd &operator=(ProofFd &&other) noexcept
+    {
+        std::swap(value, other.value);
+        return *this;
+    }
+    int get() const { return value; }
+    explicit operator bool() const { return value >= 0; }
+
+private:
+    int value;
+};
+
+constexpr int proofRootFlags = O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+
+ProofFd openProofWithin(ProofFd parent, std::string_view path, int leafFlags)
+{
+    for (;;) {
+        const auto slash = path.find('/');
+        const auto part = path.substr(0, slash);
+        if (part.empty() || part == "." || part == "..") return ProofFd();
+        const auto name = std::string(part);
+        const auto flags = slash == path.npos ? leafFlags : proofRootFlags;
+        ProofFd child(openat(parent.get(), name.c_str(), flags));
+        if (!child || slash == path.npos) return child;
+        parent = std::move(child);
+        path.remove_prefix(slash + 1);
+    }
+}
+
+ProofFd openProofRoot(std::string_view path)
+{
+    ProofFd root(open("/", proofRootFlags));
+    if (root && path != "/") root = openProofWithin(std::move(root), path.substr(1), proofRootFlags);
+    return root;
+}
+
+bool verifyProofLocation(std::string_view rootPath, std::string_view relativePath,
+    binding::RootIdentity expectedRoot, const ScanReadWitness &expectedWitness)
+{
+    if (rootPath.empty() || rootPath.front() != '/' || relativePath.empty() || relativePath.front() == '/')
+        return false;
+    auto root = openProofRoot(rootPath);
+    struct stat rootStat {}, info {}, afterRoot {};
+    if (!root || fstat(root.get(), &rootStat) != 0
+        || binding::RootIdentity{rootStat.st_dev, rootStat.st_ino} != expectedRoot)
+        return false;
+    auto current = openProofWithin(std::move(root), relativePath, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    if (!current || fstat(current.get(), &info) != 0 || scanReadWitness(info) != expectedWitness)
+        return false;
+    auto again = openProofRoot(rootPath);
+    return again && fstat(again.get(), &afterRoot) == 0
+        && binding::RootIdentity{afterRoot.st_dev, afterRoot.st_ino} == expectedRoot;
+}
+
+}
+
+bool binding::FileContentProof::verifyLocation(std::string_view rootPath, std::string_view relativePath) const
+{
+    return verifyProofLocation(rootPath, relativePath, m_root, m_witness);
+}
+
+std::optional<binding::RootIdentity> binding::FileContentProof::observeRoot(std::string_view rootPath)
+{
+    if (rootPath.empty() || rootPath.front() != '/')
+        return {};
+    auto root = openProofRoot(rootPath);
+    struct stat rootStat {};
+    if (!root || fstat(root.get(), &rootStat) != 0 || !S_ISDIR(rootStat.st_mode))
+        return {};
+    return binding::RootIdentity{rootStat.st_dev, rootStat.st_ino};
+}
+
+std::optional<binding::RootIdentity> binding::FileContentProof::observeRoot(std::string_view rootPath,
+    std::string_view relativePath, const ScanReadWitness &witness)
+{
+    if (rootPath.empty() || rootPath.front() != '/' || relativePath.empty() || relativePath.front() == '/')
+        return {};
+    auto root = openProofRoot(rootPath);
+    struct stat rootStat {}, confirmStat {}, info {};
+    if (!root || fstat(root.get(), &rootStat) != 0 || !S_ISDIR(rootStat.st_mode))
+        return {};
+    auto locator = openProofWithin(std::move(root), relativePath, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    if (!locator || fstat(locator.get(), &info) != 0 || scanReadWitness(info) != witness)
+        return {};
+    auto confirmRoot = openProofRoot(rootPath);
+    if (!confirmRoot || fstat(confirmRoot.get(), &confirmStat) != 0
+        || confirmStat.st_dev != rootStat.st_dev || confirmStat.st_ino != rootStat.st_ino)
+        return {};
+    return binding::RootIdentity{rootStat.st_dev, rootStat.st_ino};
+}
+
+std::optional<binding::RootIdentity> binding::FileContentProof::observeRoot(const PendingFileRead &file,
+    const ScanReadWitness &witness)
+{
+    const auto &path = file.absolutePath;
+    const auto &relative = file.target.relativePath;
+    if (!path.ends_with(relative) || path.size() <= relative.size())
+        return {};
+    const auto prefix = std::string_view(path).substr(0, path.size() - relative.size());
+    if (!prefix.ends_with('/'))
+        return {};
+    const auto rootPath = prefix.size() == 1 ? prefix : prefix.substr(0, prefix.size() - 1);
+    return observeRoot(rootPath, relative, witness);
+}
+
+bool detail::verifyAnchoredLocation(std::string_view rootPath, std::string_view relativePath,
+    std::string_view rootDevice, std::string_view rootInode, const ScanReadWitness &witness)
+{
+    if (rootPath.empty() || rootPath.front() != '/' || relativePath.empty() || relativePath.front() == '/')
+        return false;
+    auto root = openProofRoot(rootPath);
+    struct stat rootStat {}, info {}, afterRoot {};
+    if (!root || fstat(root.get(), &rootStat) != 0
+        || std::to_string(rootStat.st_dev) != rootDevice || std::to_string(rootStat.st_ino) != rootInode)
+        return false;
+    auto current = openProofWithin(std::move(root), relativePath, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    if (!current || fstat(current.get(), &info) != 0 || scanReadWitness(info) != witness)
+        return false;
+    auto again = openProofRoot(rootPath);
+    return again && fstat(again.get(), &afterRoot) == 0
+        && std::to_string(afterRoot.st_dev) == rootDevice && std::to_string(afterRoot.st_ino) == rootInode;
 }
 
 }

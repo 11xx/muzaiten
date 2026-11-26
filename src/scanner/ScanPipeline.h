@@ -68,6 +68,7 @@ public:
         struct ObservePlacements {
             muzaiten::domain::FileScanToken token;
             std::function<void(muzaiten::domain::binding::PlacementWalk)> completed;
+            std::function<void(muzaiten::domain::binding::RootIdentity)> enumerated = {};
         };
         // The receiver commits each batch for this token before releasing it.
         // The callback runs on the producer thread after complete delivery.
@@ -113,7 +114,8 @@ signals:
     void fileScanStarted();
     void filePlacementsReady(ScanFileChanges changes);
     void fileReadReady(muzaiten::domain::PendingFileRead file, std::optional<ScanReadWitness> witness,
-        std::shared_ptr<const Track> track, std::shared_ptr<const muzaiten::domain::binding::FileContentProof> content);
+        std::shared_ptr<const Track> track, std::shared_ptr<const muzaiten::domain::binding::FileContentProof> content,
+        std::optional<muzaiten::domain::binding::RootIdentity> rootIdentity);
     void progress(qint64 enumerated, qint64 toProcess, qint64 processed, QString phase);
     void missingReady(QStringList paths);
     void presentReady(QStringList paths);

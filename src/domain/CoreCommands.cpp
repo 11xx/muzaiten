@@ -297,7 +297,8 @@ CoreCommandOutcome readHeldEdit(const Database &db, RowId editId, const EditGrou
 // The receipt table groups hashed command bodies under the catalogue kind.
 enum class HashedAct : std::uint8_t { Observation = 1, FileScan = 2, FilePlacements = 3, RereadPlacements = 4,
     FileCapture = 5, DeferCapture = 6, FinishScan = 7, FileBindings = 8, FileContent = 9, CompleteBindingWalk = 10, BindingRestore = 11,
-    LocalRating = 12, RatingIntent = 13, RatingDifference = 14, RatingSplit = 15, Playlist = 16, Queue = 17, RadioAnnotation = 18, ProposeListingLink = 19 };
+    LocalRating = 12, RatingIntent = 13, RatingDifference = 14, RatingSplit = 15, Playlist = 16, Queue = 17, RadioAnnotation = 18, ProposeListingLink = 19,
+    FileRootCapture = 20, RootFilePlacements = 21, RootRereadPlacements = 22 };
 
 class CommandFingerprint {
 public:
@@ -488,6 +489,11 @@ Bytes fingerprint(const CompleteFileCapture &command)
         for (const auto &field : proof->description()) body.add(QByteArrayView(field));
         return body.result(HashedAct::FileContent);
     }
+    if (const auto &root = command.rootIdentity) {
+        body.add(root->device);
+        body.add(root->inode);
+        return body.result(HashedAct::FileRootCapture);
+    }
     return body.result(HashedAct::FileCapture);
 }
 
@@ -495,6 +501,10 @@ Bytes fingerprint(const UpdateFilePlacements &command)
 {
     CommandFingerprint body;
     addScan(body, command.scan);
+    if (const auto &root = command.enumeratedRoot) {
+        body.add(root->device);
+        body.add(root->inode);
+    }
     const bool rereads = std::ranges::any_of(command.files, &ScanFileChange::reread);
     body.add(command.files.size());
     for (const auto &file : command.files) {
@@ -505,6 +515,8 @@ Bytes fingerprint(const UpdateFilePlacements &command)
         if (file.signature) addSignature(body, *file.signature);
         if (rereads) body.add(file.reread);
     }
+    if (command.enumeratedRoot)
+        return body.result(rereads ? HashedAct::RootRereadPlacements : HashedAct::RootFilePlacements);
     return body.result(rereads ? HashedAct::RereadPlacements : HashedAct::FilePlacements);
 }
 

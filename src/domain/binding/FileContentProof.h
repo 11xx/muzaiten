@@ -31,6 +31,16 @@ public:
     static std::shared_ptr<const FileContentProof> read(const PendingFileRead &file,
         const ScanReadWitness &witness, const Track &track, std::atomic_uint64_t &bytesRead,
         const std::function<bool()> &cancelled);
+    static std::shared_ptr<const FileContentProof> readVerified(std::string_view rootPath,
+        std::string_view relativePath, const ScanReadWitness &witness, const Track &track,
+        std::string_view expectedWhole);
+    static std::optional<RootIdentity> observeRoot(std::string_view rootPath);
+    static std::optional<RootIdentity> observeRoot(const PendingFileRead &file,
+        const ScanReadWitness &witness);
+    static std::optional<RootIdentity> observeRoot(std::string_view rootPath,
+        std::string_view relativePath, const ScanReadWitness &witness);
+
+    bool verifyLocation(std::string_view rootPath, std::string_view relativePath) const;
 
     const ContentMatch &whole() const { return m_whole; }
     const std::optional<ContentMatch> &pcm() const { return m_pcm; }

@@ -2,9 +2,20 @@
 
 #include "core/ScanFile.h"
 
+#include <cstdint>
+#include <optional>
 #include <string>
 
 namespace muzaiten::domain {
+
+namespace binding {
+
+struct RootIdentity {
+    std::uint64_t device, inode;
+    bool operator==(const RootIdentity &) const = default;
+};
+
+}
 
 struct FileScanToken {
     std::int64_t root, epoch;
@@ -19,6 +30,7 @@ struct BeginFileScan {
 struct UpdateFilePlacements {
     FileScanToken scan;
     ScanFileChanges files;
+    std::optional<binding::RootIdentity> enumeratedRoot = {};
 };
 
 struct FilePlacementHandle {

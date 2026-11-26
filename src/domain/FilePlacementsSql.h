@@ -21,6 +21,7 @@ struct PlacementUpdate {
     std::vector<FilePlacementHandle> handles;
     std::vector<std::string> changedLocalFiles;
 };
+void verifyPlacementRoot(const Database &db, const UpdateFilePlacements &command);
 PlacementUpdate updateFilePlacements(const Database &db, const UpdateFilePlacements &command,
     const std::function<bool()> &cancelled);
 

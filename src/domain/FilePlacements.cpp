@@ -1,5 +1,6 @@
 #include "domain/FilePlacementsSql.h"
 #include "domain/binding/BindingWriter.h"
+#include "domain/binding/FileContentProof.h"
 
 #include "domain/CoreGraph.h"
 #include "musicdata/TypeId.h"
@@ -256,14 +257,32 @@ std::optional<PendingFileRead> pendingFileRead(const Database &db, std::string_v
     return {};
 }
 
-PlacementUpdate updateFilePlacements(const Database &db, const UpdateFilePlacements &command,
-    const std::function<bool()> &cancelled)
+void verifyPlacementRoot(const Database &db, const UpdateFilePlacements &command)
 {
-    Query root(db, R"(SELECT 1 FROM ops_file_root r JOIN core_meta m ON m.singleton=1
+    if (!command.enumeratedRoot) return;
+    Query root(db, R"(SELECT r.absolute_path FROM ops_file_root r JOIN core_meta m ON m.singleton=1
         WHERE r.root=?1 AND r.epoch=?2 AND m.local_generation=?3)",
         command.scan.root, command.scan.epoch, command.scan.generation);
     if (!root.next())
         fail(CoreErrorCode::StaleRevision, "File scan is obsolete");
+    const auto live = binding::FileContentProof::observeRoot(root.text(0));
+    if (!live || *live != *command.enumeratedRoot)
+        fail(CoreErrorCode::StaleRevision, "Source directory changed during enumeration");
+}
+
+PlacementUpdate updateFilePlacements(const Database &db, const UpdateFilePlacements &command,
+    const std::function<bool()> &cancelled)
+{
+    Query root(db, R"(SELECT r.absolute_path FROM ops_file_root r JOIN core_meta m ON m.singleton=1
+        WHERE r.root=?1 AND r.epoch=?2 AND m.local_generation=?3)",
+        command.scan.root, command.scan.epoch, command.scan.generation);
+    if (!root.next())
+        fail(CoreErrorCode::StaleRevision, "File scan is obsolete");
+    if (command.enumeratedRoot) {
+        const auto live = binding::FileContentProof::observeRoot(root.text(0));
+        if (!live || *live != *command.enumeratedRoot)
+            fail(CoreErrorCode::StaleRevision, "Source directory changed during enumeration");
+    }
 
     PlacementUpdate result;
     result.handles.reserve(command.files.size());

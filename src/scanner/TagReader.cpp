@@ -6,6 +6,7 @@
 #include "core/ScanReadWitness.h"
 
 #include "core/Rating.h"
+#include "domain/RatingPublicationProof.h"
 #include "scanner/TagRating.h"
 #include "scanner/FileRatingContainer.h"
 
@@ -14,6 +15,7 @@
 #include <QStringList>
 
 #include <algorithm>
+#include <cerrno>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -250,8 +252,9 @@ Track TagReader::read(const QString &path, MetadataBlob::FullMetadata *fullMetad
 
 std::optional<ScanReadWitness> TagReader::readObserved(const std::string &nativePath,
     const ScanFileSignature &expected, Track &track, MetadataBlob::FullMetadata &metadata,
-    bool rejectSymlinkAncestors) const
+    bool rejectSymlinkAncestors, bool *inconclusive) const
 {
+    if (inconclusive) *inconclusive = false;
     const QByteArray native(nativePath.data(), static_cast<qsizetype>(nativePath.size()));
     const auto path = QString::fromUtf8(native);
     if (path.toUtf8() != native || isExtensionMedia(path)) return {};
@@ -262,7 +265,12 @@ std::optional<ScanReadWitness> TagReader::readObserved(const std::string &native
     const int fd = rejectSymlinkAncestors
         ? static_cast<int>(syscall(SYS_openat2, AT_FDCWD, native.constData(), &how, sizeof how))
         : open(native.constData(), flags);
-    if (fd < 0) return {};
+    if (fd < 0) {
+        if (inconclusive && (errno == EIO || errno == ESTALE || errno == ENOMEM
+                || errno == EMFILE || errno == ENFILE || errno == EAGAIN))
+            *inconclusive = true;
+        return {};
+    }
     struct Close {
         int fd;
         ~Close() { close(fd); }
@@ -272,6 +280,11 @@ std::optional<ScanReadWitness> TagReader::readObserved(const std::string &native
         return fstat(fd, &info) == 0 ? scanReadWitness(info) : std::nullopt;
     };
     const auto before = statOpened();
+    if (!before) {
+        if (inconclusive && (errno == EIO || errno == ESTALE || errno == ENOMEM))
+            *inconclusive = true;
+        return {};
+    }
     if (before != selected) return {};
 
     // TagLib selects a parser from the original name, while the stream opens
@@ -291,6 +304,18 @@ std::optional<ScanReadWitness> TagReader::readObserved(const std::string &native
         track = readStream(path, stream, &metadata, &before->signature);
     }
     if (!track.scanError.isEmpty()) return {};
+    using ProbeResult = muzaiten::domain::RatingPublicationProof::AudioFrameProbeResult;
+    const auto probe = muzaiten::domain::RatingPublicationProof::probeDecodableAudioFrame(
+        fd, QFileInfo(path).fileName().toUtf8().constData());
+    if (probe != ProbeResult::Decodable) {
+        if (probe == ProbeResult::Inconclusive) {
+            if (inconclusive) *inconclusive = true;
+            track.scanError = QStringLiteral("Audio frame probe inconclusive");
+        } else {
+            track.scanError = QStringLiteral("No decodable audio frames");
+        }
+        return {};
+    }
 
     using muzaiten::scanner::detail::readRatingContainer;
     QFile media;

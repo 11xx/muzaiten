@@ -106,12 +106,15 @@ public:
     CoreResult<DomainRequest> submitMpdImport(QObject *requester, MpdCatalogue::Step step,
         std::shared_ptr<const std::atomic_bool> cancelled, std::function<void(CoreResult<bool>)> reply);
 
+    using SettlementReply = std::function<void(CoreResult<RatingPublicationSettlement>)>;
     CoreResult<DomainRequest> finishRatingRetirement(QObject *requester, std::int64_t intent, std::string attempt, Ready reply);
+    CoreResult<DomainRequest> finishRatingCleanup(QObject *requester, std::int64_t intent, std::string attempt, Ready reply);
     CoreResult<DomainRequest> recordRatingJournal(QObject *requester, RatingMirrorClaim claim, QByteArray manifest, Ready reply);
     CoreResult<DomainRequest> fenceRatingPublication(QObject *requester, RatingMirrorClaim claim,
         std::function<void()> publish, Ready reply);
     CoreResult<DomainRequest> settleRatingPublication(QObject *requester, std::int64_t intent, std::string attempt,
-        RatingIntentState state, bool journal, std::shared_ptr<const RatingPublicationRead> published, Ready reply);
+        RatingIntentState state, bool journal, std::shared_ptr<const RatingPublicationRead> published, SettlementReply reply,
+        bool fileModified = true, std::optional<RatingConflictWitness> conflictWitness = {});
     const CorePath &ratingCorePath() const { return selected.corePath(); }
     std::filesystem::path ratingStageDirectory() const { return selected.corePath().file.parent_path() / "rating-staging"; }
 

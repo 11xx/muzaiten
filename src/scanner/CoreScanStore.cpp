@@ -1,5 +1,6 @@
 #include "scanner/CoreScanStore.h"
 
+#include "core/ScanReadWitness.h"
 #include "db/Database.h"
 #include "scanner/ScanDelivery.h"
 #include "scanner/ScanPipeline.h"
@@ -9,10 +10,120 @@
 #include <QUuid>
 
 #include <algorithm>
+#include <cerrno>
+#include <fcntl.h>
+#include <mutex>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <utility>
 
 using namespace muzaiten::domain;
 
+struct CoreScanStore::EnumeratedRoot {
+    std::mutex mutex;
+    std::optional<binding::RootIdentity> identity;
+
+    void set(binding::RootIdentity value)
+    {
+        std::lock_guard lock(mutex);
+        identity = value;
+    }
+
+    std::optional<binding::RootIdentity> get()
+    {
+        std::lock_guard lock(mutex);
+        return identity;
+    }
+};
+
 namespace {
+
+class ScopedFd {
+public:
+    explicit ScopedFd(int descriptor = -1) : value(descriptor) {}
+    ~ScopedFd() { if (value >= 0) close(value); }
+    ScopedFd(ScopedFd &&other) noexcept : value(std::exchange(other.value, -1)) {}
+    ScopedFd &operator=(ScopedFd &&other) noexcept
+    {
+        std::swap(value, other.value);
+        return *this;
+    }
+    ScopedFd(const ScopedFd &) = delete;
+    ScopedFd &operator=(const ScopedFd &) = delete;
+    int get() const { return value; }
+    explicit operator bool() const { return value >= 0; }
+
+private:
+    int value;
+};
+
+constexpr int anchoredDirFlags = O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+
+ScopedFd openWithinBorrowed(int baseFd, std::string_view path, int leafFlags, int *error = nullptr)
+{
+    ScopedFd current;
+    int parentFd = baseFd;
+    for (;;) {
+        const auto slash = path.find('/');
+        const auto part = path.substr(0, slash);
+        if (part.empty() || part == "." || part == "..") {
+            if (error) *error = EINVAL;
+            return ScopedFd();
+        }
+        const auto name = std::string(part);
+        const auto flags = slash == path.npos ? leafFlags : anchoredDirFlags;
+        ScopedFd child(openat(parentFd, name.c_str(), flags));
+        if (!child) {
+            if (error) *error = errno;
+            return ScopedFd();
+        }
+        if (slash == path.npos) return child;
+        current = std::move(child);
+        parentFd = current.get();
+        path.remove_prefix(slash + 1);
+    }
+}
+
+ScopedFd openAnchoredRoot(std::string_view path, int *error = nullptr)
+{
+    if (path.empty() || path.front() != '/') {
+        if (error) *error = EINVAL;
+        return ScopedFd();
+    }
+    ScopedFd root(open("/", anchoredDirFlags));
+    if (!root) {
+        if (error) *error = errno;
+        return root;
+    }
+    if (path != "/")
+        root = openWithinBorrowed(root.get(), path.substr(1), anchoredDirFlags, error);
+    return root;
+}
+
+enum class RootCheckStatus { Matched, Changed, Unavailable };
+
+struct VerifiedRoot {
+    RootCheckStatus status = RootCheckStatus::Unavailable;
+    ScopedFd fd;
+};
+
+VerifiedRoot verifyEnumeratedRoot(std::string_view rootPath, binding::RootIdentity expected)
+{
+    int err = 0;
+    auto fd = openAnchoredRoot(rootPath, &err);
+    if (!fd) {
+        const bool unavailable = err == ENOENT || err == ENOTDIR || err == ELOOP;
+        return {unavailable ? RootCheckStatus::Unavailable : RootCheckStatus::Changed, ScopedFd{}};
+    }
+    struct stat st {};
+    if (fstat(fd.get(), &st) != 0)
+        return {RootCheckStatus::Changed, ScopedFd{}};
+    if (!S_ISDIR(st.st_mode))
+        return {RootCheckStatus::Unavailable, ScopedFd{}};
+    if (binding::RootIdentity{st.st_dev, st.st_ino} != expected)
+        return {RootCheckStatus::Changed, ScopedFd{}};
+    return {RootCheckStatus::Matched, std::move(fd)};
+}
 
 std::string commandId()
 {
@@ -71,10 +182,11 @@ void CoreScanStore::configurePipeline(ScanPipeline *pipeline, const Run &run,
     connect(pipeline, &ScanPipeline::fileReadReady, this,
         [this, id = run.id, delivery](PendingFileRead file, std::optional<ScanReadWitness> witness,
                                      std::shared_ptr<const Track> track,
-                                     std::shared_ptr<const binding::FileContentProof> content) {
+                                     std::shared_ptr<const binding::FileContentProof> content,
+                                     std::optional<binding::RootIdentity> rootIdentity) {
             QMetaObject::invokeMethod(this, [this, id, delivery, file = std::move(file), witness,
-                track = std::move(track), content = std::move(content)]() mutable {
-                admit(id, delivery, std::move(file), witness, std::move(track), std::move(content));
+                track = std::move(track), content = std::move(content), rootIdentity]() mutable {
+                admit(id, delivery, std::move(file), witness, std::move(track), std::move(content), rootIdentity);
             }, Qt::QueuedConnection);
         }, Qt::DirectConnection);
 
@@ -107,14 +219,23 @@ void CoreScanStore::configurePipeline(ScanPipeline *pipeline, const Run &run,
 
     const auto root = run.rootPath.toUtf8().toStdString();
     const auto token = m_activeRoot = std::make_shared<std::optional<Token>>();
+    const auto walkedRoot = m_enumeratedRoot = std::make_shared<EnumeratedRoot>();
     m_walk.reset();
-    pipeline->selectPlacementObserver([this, token]() -> std::optional<ScanPipeline::Options::ObservePlacements> {
+    m_revalidatedChanges.clear();
+    m_rootChanged = false;
+    m_rootChangeUnavailable = false;
+    pipeline->selectPlacementObserver([this, token, walkedRoot]() -> std::optional<ScanPipeline::Options::ObservePlacements> {
         if (!*token) return {};
-        return ScanPipeline::Options::ObservePlacements{**token, [this](binding::PlacementWalk walk) {
-            QMetaObject::invokeMethod(this, [this, walk = std::move(walk)]() mutable {
-                m_walk = std::move(walk);
-            }, Qt::QueuedConnection);
-        }};
+        return ScanPipeline::Options::ObservePlacements{
+            **token,
+            [this](binding::PlacementWalk walk) {
+                QMetaObject::invokeMethod(this, [this, walk = std::move(walk)]() mutable {
+                    m_walk = std::move(walk);
+                }, Qt::QueuedConnection);
+            },
+            [walkedRoot](binding::RootIdentity identity) {
+                walkedRoot->set(identity);
+            }};
     });
     connect(pipeline, &ScanPipeline::fileScanStarted, this, [this, id = run.id, root, token, delivery] {
         QMetaObject::invokeMethod(this, [this, id, root, token, delivery] {
@@ -126,29 +247,12 @@ void CoreScanStore::configurePipeline(ScanPipeline *pipeline, const Run &run,
             });
         }, Qt::QueuedConnection);
     }, Qt::DirectConnection);
-    connect(pipeline, &ScanPipeline::filePlacementsReady, this, [this, id = run.id, token, root, delivery](ScanFileChanges changes) {
-        QMetaObject::invokeMethod(this, [this, id, token, root, delivery, changes = std::move(changes)]() mutable {
-            if (delivery->state().closed) { delivery->release(); return; }
-            QStringList missing, present;
-            qsizetype seen = 0;
-            for (const auto &change : changes) {
-                if (change.signature) ++seen;
-                if (change.signature && !change.expectedVersion) continue;
-                const auto path = absolute(root, change.relativePath);
-                const auto display = QString::fromStdString(path);
-                if (display.toStdString() == path)
-                    (change.signature ? present : missing).push_back(display);
-            }
-            send(id, {commandId(), UpdateFilePlacements{**token, std::move(changes)}, {}},
-                [this, id, delivery, seen, missing = std::move(missing), present = std::move(present)](auto outcome) {
-                    if (!outcome) { refuse(id, delivery, errorText(outcome.error())); return; }
-                    if (seen) emit placeholdersCommitted(id, seen);
-                    if (!missing.isEmpty()) emit missingCommitted(missing);
-                    if (!present.isEmpty()) emit presentCommitted(present);
-                    delivery->release();
-                });
-        }, Qt::QueuedConnection);
-    }, Qt::DirectConnection);
+    connect(pipeline, &ScanPipeline::filePlacementsReady, this,
+        [this, id = run.id, token, walkedRoot, root, delivery](ScanFileChanges changes) {
+            QMetaObject::invokeMethod(this, [this, id, token, walkedRoot, root, delivery, changes = std::move(changes)]() mutable {
+                commitPlacements(id, token, walkedRoot, std::move(root), delivery, std::move(changes), 3);
+            }, Qt::QueuedConnection);
+        }, Qt::DirectConnection);
     pipeline->selectFilePlacements([path = m_path, token]() -> std::expected<ScanPipeline::PlacementMap, QString> {
         auto reader = CoreStore::open(path);
         if (!reader) return std::unexpected(errorText(reader.error()));
@@ -195,13 +299,155 @@ void CoreScanStore::send(quint64 run, CoreCommand command, Reply reply)
     else delivered(std::unexpected(submitted.error()));
 }
 
+void CoreScanStore::commitPlacements(quint64 run, const std::shared_ptr<std::optional<Token>> &token,
+    const std::shared_ptr<EnumeratedRoot> &walkedRoot,
+    std::string root, const std::shared_ptr<ScanDelivery> &delivery,
+    ScanFileChanges changes, int remainingRetries)
+{
+    if (m_stopped || delivery->state().closed) { delivery->release(); return; }
+    if (changes.empty()) { delivery->release(); return; }
+    if (!token || !*token) {
+        refuse(run, delivery, QStringLiteral("File scan token is unavailable"));
+        return;
+    }
+    const auto expectedRoot = walkedRoot ? walkedRoot->get() : std::nullopt;
+    if (!expectedRoot) {
+        refuse(run, delivery, QStringLiteral("Enumerated root identity is unavailable"));
+        return;
+    }
+    const auto check = verifyEnumeratedRoot(root, *expectedRoot);
+    if (check.status != RootCheckStatus::Matched) {
+        m_rootChanged = true;
+        m_rootChangeUnavailable = check.status == RootCheckStatus::Unavailable;
+        refuse(run, delivery, QStringLiteral("Source directory changed during enumeration"));
+        return;
+    }
+    QStringList missing, present;
+    qsizetype seen = 0;
+    for (const auto &change : changes) {
+        if (change.signature) ++seen;
+        if (change.signature && !change.expectedVersion) continue;
+        const auto path = absolute(root, change.relativePath);
+        const auto display = QString::fromStdString(path);
+        if (display.toStdString() == path)
+            (change.signature ? present : missing).push_back(display);
+    }
+    ScanFileChanges sentChanges = remainingRetries > 0 ? changes : ScanFileChanges{};
+    send(run, {commandId(), UpdateFilePlacements{**token, std::move(changes), expectedRoot}, {}},
+        [this, run, token, walkedRoot, expectedRoot, root = std::move(root), delivery, seen,
+         missing = std::move(missing), present = std::move(present),
+         sentChanges = std::move(sentChanges), remainingRetries](auto outcome) mutable {
+            if (outcome) {
+                if (seen) emit placeholdersCommitted(run, seen);
+                if (!missing.isEmpty()) emit missingCommitted(missing);
+                if (!present.isEmpty()) emit presentCommitted(present);
+                delivery->release();
+                return;
+            }
+            if (m_stopped || delivery->state().closed) {
+                delivery->release();
+                return;
+            }
+            if (outcome.error().code == CoreErrorCode::StaleRevision
+                && outcome.error().detail == "Source directory changed during enumeration") {
+                m_rootChanged = true;
+                const auto rootCheck = verifyEnumeratedRoot(root, *expectedRoot);
+                m_rootChangeUnavailable = rootCheck.status == RootCheckStatus::Unavailable;
+                refuse(run, delivery, QStringLiteral("Source directory changed during enumeration"));
+                return;
+            }
+            if (outcome.error().code == CoreErrorCode::StaleRevision && remainingRetries > 0 && expectedRoot) {
+                if (auto reader = CoreStore::open(m_path)) {
+                    const auto liveRoot = reader->fileRoot(root);
+                    if (liveRoot && *liveRoot && **liveRoot == **token) {
+                        const auto beforeCheck = verifyEnumeratedRoot(root, *expectedRoot);
+                        if (beforeCheck.status != RootCheckStatus::Matched) {
+                            m_rootChanged = true;
+                            m_rootChangeUnavailable = beforeCheck.status == RootCheckStatus::Unavailable;
+                            refuse(run, delivery, QStringLiteral("Source directory changed during enumeration"));
+                            return;
+                        }
+                        ScanFileChanges revalidated;
+                        revalidated.reserve(sentChanges.size());
+                        std::vector<std::pair<std::string, std::optional<ScanFileChange>>> pendingRevalidated;
+                        pendingRevalidated.reserve(sentChanges.size());
+                        bool anyChanged = false;
+                        bool ok = true;
+                        for (auto &change : sentChanges) {
+                            auto current = reader->filePlacement((**token).root, change.relativePath);
+                            if (!current) {
+                                ok = false;
+                                break;
+                            }
+                            const bool versionChanged = current->has_value() != change.expectedVersion.has_value()
+                                || (*current && (**current).handle.version != *change.expectedVersion);
+                            if (!versionChanged) {
+                                revalidated.push_back(std::move(change));
+                                continue;
+                            }
+                            anyChanged = true;
+                            change.expectedVersion = *current
+                                ? std::optional((**current).handle.version) : std::nullopt;
+                            int statErr = 0;
+                            const auto entryFd = openWithinBorrowed(
+                                beforeCheck.fd.get(), change.relativePath, O_PATH | O_NOFOLLOW | O_CLOEXEC, &statErr);
+                            struct stat info {};
+                            bool drop = false;
+                            if (entryFd && fstat(entryFd.get(), &info) == 0) {
+                                if (const auto witness = scanReadWitness(info)) {
+                                    change.signature = witness->signature;
+                                } else if (*current && (**current).present) {
+                                    change.signature = std::nullopt;
+                                    change.reread = false;
+                                } else {
+                                    drop = true;
+                                }
+                            } else if (!entryFd && (statErr == ENOENT || statErr == ENOTDIR || statErr == ELOOP)) {
+                                if (*current && (**current).present) {
+                                    change.signature = std::nullopt;
+                                    change.reread = false;
+                                } else {
+                                    drop = true;
+                                }
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                            pendingRevalidated.emplace_back(
+                                change.relativePath, drop ? std::nullopt : std::optional(change));
+                            if (!drop)
+                                revalidated.push_back(std::move(change));
+                        }
+                        const auto afterCheck = verifyEnumeratedRoot(root, *expectedRoot);
+                        if (afterCheck.status != RootCheckStatus::Matched) {
+                            m_rootChanged = true;
+                            m_rootChangeUnavailable = afterCheck.status == RootCheckStatus::Unavailable;
+                            refuse(run, delivery, QStringLiteral("Source directory changed during enumeration"));
+                            return;
+                        }
+                        if (ok && anyChanged) {
+                            for (auto &[rel, updated] : pendingRevalidated)
+                                m_revalidatedChanges[std::move(rel)] = std::move(updated);
+                            commitPlacements(run, token, walkedRoot, std::move(root), delivery,
+                                std::move(revalidated), remainingRetries - 1);
+                            return;
+                        }
+                    }
+                }
+            }
+            refuse(run, delivery, errorText(outcome.error()));
+        });
+}
+
 void CoreScanStore::admit(quint64 run, const std::shared_ptr<ScanDelivery> &delivery, PendingFileRead file,
     std::optional<ScanReadWitness> witness, std::shared_ptr<const Track> track,
-    std::shared_ptr<const binding::FileContentProof> content)
+    std::shared_ptr<const binding::FileContentProof> content,
+    std::optional<binding::RootIdentity> rootIdentity)
 {
     if (delivery->state().closed) { delivery->release(); return; }
     if (!witness) { defer(run, delivery, std::move(file.target)); return; }
-    CoreCommand command{commandId(), CompleteFileCapture{file.target, *witness, FileTagCapture(*track), std::move(content)}, {}};
+    CoreCommand command{commandId(), CompleteFileCapture{file.target, *witness, FileTagCapture(*track),
+        std::move(content), rootIdentity}, {}};
     send(run, std::move(command),
         [this, run, delivery, file = std::move(file), track = std::move(track)](auto outcome) {
             if (outcome) {
@@ -245,11 +491,53 @@ void CoreScanStore::refuse(quint64 run, const std::shared_ptr<ScanDelivery> &del
 void CoreScanStore::stampRoot(const Run &run, QString error, ScanRootAvailability availability)
 {
     if (!m_activeRoot || !*m_activeRoot) return;
+    if (m_rootChanged) {
+        if (error.isEmpty())
+            error = QStringLiteral("Source directory changed during enumeration");
+        availability = m_rootChangeUnavailable ? ScanRootAvailability::Unavailable : ScanRootAvailability::Unobserved;
+    } else if (error.isEmpty() && availability == ScanRootAvailability::Available) {
+        const auto expected = m_enumeratedRoot ? m_enumeratedRoot->get() : std::nullopt;
+        const auto expectedRoot = expected ? expected
+            : (m_walk && m_walk->scan() == **m_activeRoot ? std::optional(m_walk->identity()) : std::nullopt);
+        if (expectedRoot) {
+            const auto check = verifyEnumeratedRoot(run.rootPath.toUtf8().toStdString(), *expectedRoot);
+            if (check.status != RootCheckStatus::Matched) {
+                error = QStringLiteral("Source directory changed during enumeration");
+                availability = check.status == RootCheckStatus::Unavailable
+                    ? ScanRootAvailability::Unavailable : ScanRootAvailability::Unobserved;
+                emit failed(run.id, error);
+            }
+        }
+    }
     const auto complete = error.isEmpty() && m_walk && m_walk->scan() == **m_activeRoot;
+    if (complete && !m_revalidatedChanges.empty()) {
+        auto &observed = m_walk->observed;
+        for (auto it = observed.begin(); it != observed.end(); ) {
+            const auto updated = m_revalidatedChanges.find(it->relativePath);
+            if (updated == m_revalidatedChanges.end()) {
+                ++it;
+                continue;
+            }
+            if (!updated->second) {
+                it = observed.erase(it);
+                continue;
+            }
+            it->expectedVersion = updated->second->expectedVersion;
+            it->signature = updated->second->signature;
+            it->reread = updated->second->reread;
+            ++it;
+        }
+    }
+    m_revalidatedChanges.clear();
+    m_rootChanged = false;
+    m_rootChangeUnavailable = false;
+    m_enumeratedRoot.reset();
     FinishFileScan finished{**m_activeRoot, error.isEmpty(), availability,
         complete ? std::make_shared<const binding::PlacementWalk>(*m_walk) : nullptr};
-    send(run.id, {commandId(), std::move(finished), {}}, [this, id = run.id](auto outcome) {
+    send(run.id, {commandId(), std::move(finished), {}}, [this, id = run.id, availability](auto outcome) {
         if (!outcome) emit failed(id, errorText(outcome.error()));
+        else if (availability == ScanRootAvailability::Available && m_onRootAvailable)
+            m_onRootAvailable();
     });
 }
 

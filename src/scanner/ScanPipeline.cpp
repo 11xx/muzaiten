@@ -230,9 +230,11 @@ void ScanPipeline::runScan()
         if (m_options.loadFilePlacements) {
             using namespace muzaiten::domain::binding;
             const auto observer = m_placementObserver ? m_placementObserver() : m_options.observePlacements;
+            const RootIdentity enumeratedRoot{rootBefore.st_dev, rootBefore.st_ino};
+            if (observer && observer->enumerated)
+                observer->enumerated(enumeratedRoot);
             auto observed = observer && observer->completed && !incomplete
-                ? std::optional(PlacementWalk(observer->token, walkRoot,
-                    {rootBefore.st_dev, rootBefore.st_ino})) : std::nullopt;
+                ? std::optional(PlacementWalk(observer->token, walkRoot, enumeratedRoot)) : std::nullopt;
             std::vector<std::string> foreground;
             skipped = deliverFilePlacements(walkRoot, found, placements, incomplete, foreground,
                 observed ? &*observed : nullptr);
@@ -472,8 +474,11 @@ qint64 ScanPipeline::processFileReads(FileReadList &files)
             ? muzaiten::domain::binding::FileContentProof::read(file, *witness, *track, *m_contentBudget,
                 [this] { return m_cancel.load(); })
             : nullptr;
+        const std::optional<muzaiten::domain::binding::RootIdentity> rootIdentity = content
+            ? std::optional(content->root())
+            : (witness ? muzaiten::domain::binding::FileContentProof::observeRoot(file, *witness) : std::nullopt);
         if (!acquireDelivery()) break;
-        emit fileReadReady(std::move(file), witness, witness ? std::move(track) : nullptr, content);
+        emit fileReadReady(std::move(file), witness, witness ? std::move(track) : nullptr, content, rootIdentity);
         read += witness.has_value();
         ++processed;
         if (m_mode == Mode::Fill && (processed % 16 == 0 || processed == total))

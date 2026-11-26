@@ -228,7 +228,8 @@ private:
 
 }
 
-std::expected<RatingFilePublication, QString> RatingFilePublication::prepare(const CoreRatingStage &stage)
+std::expected<RatingFilePublication, QString> RatingFilePublication::prepare(const CoreRatingStage &stage,
+    domain::RatingPublicationProof::DirectoryMountStatFn statNode)
 {
     RatingFilePublication pending;
     pending.sourcePath = stage.claim().path;
@@ -244,6 +245,16 @@ std::expected<RatingFilePublication, QString> RatingFilePublication::prepare(con
         return std::unexpected(QStringLiteral("The file parent is unavailable, linked or on another device"));
     pending.parentDevice = parent->st_dev;
     pending.parentInode = parent->st_ino;
+    if (!stage.rootPath().empty()) {
+        if (auto mounts = observeNestedMounts(stage.rootPath(), pending.sourcePath,
+                pending.parentDevice, pending.parentInode, statNode)) {
+            pending.nestedMountsObserved = true;
+            pending.nestedMounts = std::move(*mounts);
+        } else if (!verifyAnchoredParent(stage.rootPath(), pending.sourcePath,
+                pending.parentDevice, pending.parentInode)) {
+            return std::unexpected(QStringLiteral("The file scan root or parent changed during preparation"));
+        }
+    }
     const bool matching = stage.prepared().status == PreparedRatingMirror::Status::AlreadyMatching;
     const Descriptor source(openat(target.parent, target.name.c_str(),
         (matching ? O_RDONLY : O_RDWR) | sourceFlags));
@@ -336,44 +347,81 @@ State RatingFilePublication::publish() const
     return State::Published;
 }
 
-State RatingFilePublication::settle(std::optional<ScanReadWitness> *published) const
+State RatingFilePublication::settle(std::optional<ScanReadWitness> *published,
+    bool *untouched, std::string *preservedOriginal) const
 {
+    if (untouched) *untouched = false;
+    if (preservedOriginal) preservedOriginal->clear();
+    if (sideName.empty()) {
+        if (untouched) *untouched = true;
+        return verifyAnchoredWitness(before) ? State::Matching : State::Conflict;
+    }
     const Target target(sourcePath);
     const char *name = target.name.c_str();
     if (!target.anchored(parentDevice, parentInode)) return State::Conflict;
-    if (sideName.empty()) return named(target.parent, name) == before ? State::Matching : State::Conflict;
     const Descriptor side(openat(target.parent, sideName.c_str(), O_DIRECTORY | O_RDONLY | sourceFlags));
     if (!safeSide(side, parentDevice, sideInode)) return State::Conflict;
     const Descriptor original(openat(side, "original", O_RDONLY | sourceFlags));
     const Descriptor visible(openat(target.parent, name, O_RDONLY | sourceFlags));
-    if (named(target.parent, name) == before && absent(side, "original")) return State::Unchanged;
-    if (verified(original, before, beforeHash, attributes)) {
+    const bool stagedOutput = named(side, "output") == output;
+    if (absent(side, "original")) {
+        if (named(target.parent, name) == before) {
+            if (untouched) *untouched = stagedOutput;
+            return State::Unchanged;
+        }
+        if (stagedOutput) {
+            if (untouched) *untouched = true;
+            const auto current = visible.witness();
+            if (verified(visible, before, beforeHash, attributes) && named(target.parent, name) == current
+                && fsync(side) == 0 && fsync(target.parent) == 0)
+                return State::Unchanged;
+        }
+        return State::Conflict;
+    }
+
+    const bool expectedOriginal = verified(original, before, beforeHash, attributes);
+    if (expectedOriginal && !stagedOutput) {
         const auto after = visible.witness();
         if (verified(visible, output, outputHash, attributes) && named(target.parent, name) == after
             && fsync(side) == 0 && fsync(target.parent) == 0) {
             if (published) *published = after;
             return State::Published;
         }
-        if (absent(target.parent, name) && named(side, "output") == output
-            && target.anchored(parentDevice, parentInode) && transfer(side, "original", target.parent, name)
-            && fsync(side) == 0 && fsync(target.parent) == 0)
-            return State::Unchanged;
     }
+    if (stagedOutput && absent(target.parent, name) && target.anchored(parentDevice, parentInode)
+        && transfer(side, "original", target.parent, name)
+        && fsync(side) == 0 && fsync(target.parent) == 0) {
+        if (untouched) *untouched = true;
+        return expectedOriginal ? State::Unchanged : State::Conflict;
+    }
+    if (preservedOriginal) *preservedOriginal = preservedOriginalPath();
     return State::Conflict;
 }
 
-void RatingFilePublication::cleanup(State state) const
+bool RatingFilePublication::cleanup(State state) const
 {
-    if (sideName.empty() || (state != State::Unchanged && state != State::Published)) return;
+    if (sideName.empty()) return true;
+    if (state != State::Unchanged && state != State::Published && state != State::Conflict) return false;
     const Target target(sourcePath);
-    if (!target.anchored(parentDevice, parentInode)) return;
+    if (!target.anchored(parentDevice, parentInode)) return false;
     const Descriptor side(openat(target.parent, sideName.c_str(), O_DIRECTORY | O_RDONLY | sourceFlags));
-    if (!safeSide(side, parentDevice, sideInode)) return;
-    // An unused output is disposable only while it is still the prepared inode.
-    if (state == State::Unchanged && named(side, "output") == output && absent(side, "original")) {
-        unlinkat(side, "output", 0);
-        unlinkat(target.parent, sideName.c_str(), AT_REMOVEDIR);
+    if (!side) return absent(target.parent, sideName.c_str()) && fsync(target.parent) == 0;
+    if (!safeSide(side, parentDevice, sideInode)) return false;
+    // An unused output is disposable only while it is still the prepared inode
+    // and no preserved original occupies the staging directory.
+    if ((state == State::Unchanged || state == State::Conflict) && absent(side, "original")) {
+        if (!absent(side, "output")) {
+            if (named(side, "output") != output || unlinkat(side, "output", 0) != 0)
+                return false;
+        }
+        if (fsync(side) != 0 || !target.anchored(parentDevice, parentInode)) return false;
+        const Descriptor current(openat(target.parent, sideName.c_str(), O_DIRECTORY | O_RDONLY | sourceFlags));
+        if (!safeSide(current, parentDevice, sideInode)
+            || unlinkat(target.parent, sideName.c_str(), AT_REMOVEDIR) != 0)
+            return false;
+        return fsync(target.parent) == 0;
     }
+    return false;
 }
 
 bool RatingFilePublication::retireOriginal() const

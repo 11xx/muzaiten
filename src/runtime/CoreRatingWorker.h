@@ -5,6 +5,10 @@
 
 #include <QThreadPool>
 
+#include <set>
+#include <utility>
+#include <vector>
+
 class CoreRatingWorker final : public QObject {
     Q_OBJECT
 public:
@@ -29,16 +33,23 @@ private:
     void prepare(std::int64_t intent, std::string attempt);
     void publish(Claim claim, std::shared_ptr<Publication> proof);
     void verify(std::int64_t intent, std::string attempt, std::shared_ptr<Publication> proof,
-        Publication::State operation);
+        Publication::State operation, std::string rootPath = {}, std::string rootDevice = {},
+        std::string rootInode = {}, std::vector<std::pair<std::string, std::string>> confirmedRoots = {},
+        bool allowOfflineRoot = false);
     void complete(std::int64_t intent, std::string attempt, State state, std::shared_ptr<Publication> proof = {},
-        Publication::State verified = Publication::State::Conflict,
-        std::shared_ptr<const muzaiten::domain::RatingPublicationRead> published = {});
+        bool untouched = false, std::string preservedOriginal = {},
+        std::shared_ptr<const muzaiten::domain::RatingPublicationRead> published = {},
+        std::optional<muzaiten::domain::RatingConflictWitness> conflictWitness = {});
     void retire(std::int64_t intent, std::string attempt, std::shared_ptr<Publication> proof);
+    void cleanup(std::int64_t intent, std::string attempt, std::shared_ptr<Publication> proof);
+    void recoverConflict(std::int64_t intent, std::string attempt, std::shared_ptr<Publication> proof);
+    void deferJournal(std::int64_t intent, const muzaiten::domain::CoreError &error);
     void failed(const muzaiten::domain::CoreError &error);
     void idle();
 
     muzaiten::domain::DomainCoordinator &owner;
     QThreadPool files;
-    std::int64_t cursor = 0;
+    std::int64_t cursor = 0, retriedIntent = 0;
+    std::set<std::int64_t> deferredJournals;
     bool active = false, requested = false, closing = false, recovering = true, recoveryNeeded = true;
 };

@@ -16,9 +16,12 @@ public:
     Track read(const QString &path, MetadataBlob::FullMetadata *fullMetadata = nullptr) const;
 
     // An isolated capture is attributed to the native file descriptor read.
+    // When `inconclusive` is provided, it is set to true if the read failed
+    // due to an inconclusive or transient I/O/probe error rather than a
+    // confirmed content mismatch or absence of decodable audio.
     std::optional<ScanReadWitness> readObserved(const std::string &nativePath,
         const ScanFileSignature &expected, Track &track, MetadataBlob::FullMetadata &fullMetadata,
-        bool rejectSymlinkAncestors = false) const;
+        bool rejectSymlinkAncestors = false, bool *inconclusive = nullptr) const;
 
     // Project fields from the property map recorded by an isolated capture.
     static void applyCapturedTags(Track &track, const MetadataBlob::FullMetadata &capture);

@@ -11,20 +11,28 @@ class RatingFilePublication : private domain::RatingPublicationProof {
 public:
     enum class State { Matching, Published, Unchanged, Retry, Conflict, Blocked };
 
-    static std::expected<RatingFilePublication, QString> prepare(const CoreRatingStage &stage);
+    static std::expected<RatingFilePublication, QString> prepare(const CoreRatingStage &stage,
+        domain::RatingPublicationProof::DirectoryMountStatFn statNode = nullptr);
     static std::expected<RatingFilePublication, QString> restore(const QByteArray &manifest);
 
     using RatingPublicationProof::manifest;
+    using RatingPublicationProof::observeConflictWitness;
+    using RatingPublicationProof::originalBackupPath;
+    using RatingPublicationProof::preservedOriginalPath;
+    using RatingPublicationProof::scanRootReachable;
     const std::string &path() const { return sourcePath; }
+    bool hasStage() const { return !sideName.empty(); }
     const ScanReadWitness &preparedFile() const { return output; }
+    const QByteArray &outputDigest() const { return outputHash; }
     const FileRatingFields &expectedFields() const { return intendedFields; }
 
     // Only the fenced writer may substitute a stage. This does no streaming.
     State publish() const;
 
     // Worker operations. Recovery never publishes a previously staged output.
-    State settle(std::optional<ScanReadWitness> *published = nullptr) const;
-    void cleanup(State state) const;
+    State settle(std::optional<ScanReadWitness> *published = nullptr,
+        bool *untouched = nullptr, std::string *preservedOriginal = nullptr) const;
+    bool cleanup(State state) const;
     bool retireOriginal() const;
 
 };

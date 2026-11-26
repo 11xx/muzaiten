@@ -26,6 +26,7 @@ bool sourceStillSelected(const RatingMirrorClaim &claim)
 struct Work {
     RatingMirrorClaim claim;
     MetadataBlob::FullMetadata archive;
+    std::string rootPath;
 };
 
 CoreResult<Work> readWork(const CorePath &path, std::int64_t intent, std::string_view attempt)
@@ -39,12 +40,15 @@ CoreResult<Work> readWork(const CorePath &path, std::int64_t intent, std::string
     if (!*capture || (*capture)->version != claim->version || (*capture)->evidence != claim->evidence
         || (*capture)->witness != claim->witness)
         return std::unexpected(CoreError{CoreErrorCode::StaleRevision, "Rating claim lost its capture"});
+    auto placement = reader->ratingIntentPlacement(intent);
+    if (!placement) return std::unexpected(placement.error());
+    std::string rootPath = *placement ? std::move((*placement)->first) : std::string{};
     const auto &bytes = (*capture)->archive;
     auto archive = MetadataBlob::decodeChecked(QByteArray::fromRawData(reinterpret_cast<const char *>(bytes.data()),
         static_cast<qsizetype>(bytes.size())), (*capture)->archiveSize, 256 * 1024);
     if (!archive)
         return std::unexpected(CoreError{CoreErrorCode::Storage, "Invalid rating claim archive"});
-    return Work{std::move(*claim), std::move(*archive)};
+    return Work{std::move(*claim), std::move(*archive), std::move(rootPath)};
 }
 
 }
@@ -78,7 +82,8 @@ std::expected<CoreRatingStage, CoreRatingStageError> prepareCoreRatingMirror(
     auto prepared = prepareRatingMirror(*source, edit, output);
     if (!prepared) return std::unexpected(CoreRatingStageError(std::move(prepared.error())));
 
-    auto stage = CoreRatingStage(std::move(work->claim), source->file(), std::move(*prepared), std::move(directory));
+    auto stage = CoreRatingStage(std::move(work->claim), source->file(), std::move(*prepared),
+        std::move(directory), std::move(work->rootPath));
     auto current = checkCoreRatingStage(path, stage);
     if (!current) return std::unexpected(CoreRatingStageError(std::move(current.error())));
     return stage;
