@@ -524,9 +524,9 @@ void TestWalCheckpointer::readerPinnedCheckpointReportsBlockedAndDrainsWhenRelea
         QCOMPARE(afterTransientHeader->frames, qint64(1));
     }
 
-    bool stopped = false;
-    checkpointer.shutdown(this, [&stopped] { stopped = true; });
-    QVERIFY(QTest::qWaitFor([&stopped] { return stopped; }, 5000));
+    auto stopped = std::make_shared<bool>(false);
+    checkpointer.shutdown(this, [stopped] { *stopped = true; });
+    QVERIFY(QTest::qWaitFor([stopped] { return *stopped; }, 5000));
 
     // 3. Deterministic stale-PASSIVE and superseded-blocked-epoch interleavings:
     //    (a) Pause the periodic poll worker immediately after PASSIVE returns
@@ -608,9 +608,9 @@ void TestWalCheckpointer::readerPinnedCheckpointReportsBlockedAndDrainsWhenRelea
             WalCheckpointer::setAfterCheckpointHookForTest({});
             hookState->pollResume.release(4);
             if (!fastPollCheckpointer.isStopped()) {
-                bool stopped = false;
-                fastPollCheckpointer.shutdown(this, [&stopped] { stopped = true; });
-                QTest::qWaitFor([&stopped] { return stopped; }, 5000);
+                auto stopped = std::make_shared<bool>(false);
+                fastPollCheckpointer.shutdown(this, [stopped] { *stopped = true; });
+                (void)QTest::qWaitFor([stopped] { return *stopped; }, 5000);
             }
         });
         const StoreFile pollStoreFile = StoreFixtureFile::at(pollPath);
@@ -695,9 +695,9 @@ void TestWalCheckpointer::readerPinnedCheckpointReportsBlockedAndDrainsWhenRelea
         }(), 5000);
 
         WalCheckpointer::setAfterCheckpointHookForTest({});
-        bool pollStopped = false;
-        fastPollCheckpointer.shutdown(this, [&pollStopped] { pollStopped = true; });
-        QVERIFY(QTest::qWaitFor([&pollStopped] { return pollStopped; }, 5000));
+        auto pollStopped = std::make_shared<bool>(false);
+        fastPollCheckpointer.shutdown(this, [pollStopped] { *pollStopped = true; });
+        QVERIFY(QTest::qWaitFor([pollStopped] { return *pollStopped; }, 5000));
     }
 
     // (b) Superseded blocked epoch: start from a verified Checkpointed state
@@ -733,9 +733,9 @@ void TestWalCheckpointer::readerPinnedCheckpointReportsBlockedAndDrainsWhenRelea
             hookState->firstResume.release(4);
             hookState->secondResume.release(4);
             if (!slowCheckpointer.isStopped()) {
-                bool stopped = false;
-                slowCheckpointer.shutdown(this, [&stopped] { stopped = true; });
-                QTest::qWaitFor([&stopped] { return stopped; }, 5000);
+                auto stopped = std::make_shared<bool>(false);
+                slowCheckpointer.shutdown(this, [stopped] { *stopped = true; });
+                (void)QTest::qWaitFor([stopped] { return *stopped; }, 5000);
             }
         });
         const StoreFile supStoreFile = StoreFixtureFile::at(supPath);
@@ -864,9 +864,9 @@ void TestWalCheckpointer::readerPinnedCheckpointReportsBlockedAndDrainsWhenRelea
                 && hdr->frames == 1;
         }(), 5000);
 
-        bool slowStopped = false;
-        slowCheckpointer.shutdown(this, [&slowStopped] { slowStopped = true; });
-        QVERIFY(QTest::qWaitFor([&slowStopped] { return slowStopped; }, 5000));
+        auto slowStopped = std::make_shared<bool>(false);
+        slowCheckpointer.shutdown(this, [slowStopped] { *slowStopped = true; });
+        QVERIFY(QTest::qWaitFor([slowStopped] { return *slowStopped; }, 5000));
     }
 }
 
@@ -952,9 +952,9 @@ void TestWalCheckpointer::guiThreadNeverBlocksOnWalCommitHook()
     QTRY_VERIFY_WITH_TIMEOUT(walHeader(path)->checkpointSequence != before->checkpointSequence
                                  && walHeader(path)->frames == 1, 5000);
 
-    bool stopped = false;
-    checkpointer.shutdown(this, [&stopped] { stopped = true; });
-    QVERIFY(QTest::qWaitFor([&stopped] { return stopped; }, 5000));
+    auto stopped = std::make_shared<bool>(false);
+    checkpointer.shutdown(this, [stopped] { *stopped = true; });
+    QVERIFY(QTest::qWaitFor([stopped] { return *stopped; }, 5000));
 }
 
 QTEST_MAIN(TestWalCheckpointer)
