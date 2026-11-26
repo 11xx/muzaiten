@@ -338,9 +338,16 @@ private:
     bool consumeNaturalCompletion();
     void disarmStopAfter(bool restoreGaplessPreparation);
     void stageExistingAutoNext(const AutoNext &next);
+    struct PreResolvedAutoNext {
+        AutoNext target;
+        DecisionContext context;
+        RepeatMode repeatMode = RepeatMode::Off;
+        bool radioActive = false;
+        quint64 providerRevision = 0;
+    };
     void onPreparedTrackStarted();
     void onFinished();
-    void finishCurrentTrack(std::optional<AutoNext> preResolved);
+    void finishCurrentTrack(std::optional<PreResolvedAutoNext> preResolved, bool emitFinishedSignal = true);
     QString resolvePath(const Track &track) const;
 
     PlaybackBackend *m_backend = nullptr;
@@ -409,6 +416,8 @@ private:
     quint64 m_prepareNextGeneration = 0;
     // Counts structural queue changes (queueChanged / queueReset).
     quint64 m_queueRevision = 1;
+    // Counts provider installations or replacements (setRandomTrackProvider / setRadioProvider).
+    quint64 m_providerRevision = 1;
     QRandomGenerator m_random{QRandomGenerator::global()->generate()};
     // Queue rows already played in the current shuffle cycle (includes current).
     QSet<int> m_shuffleVisited;

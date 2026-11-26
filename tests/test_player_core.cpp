@@ -2577,6 +2577,83 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
         QCOMPARE(m_core->currentTrack().path, QStringLiteral("/radio-fresh"));
     }
 
+    // Synchronous trackFinished handler removing the prepared successor must
+    // abort the armed gapless handoff rather than indexing past queue end.
+    {
+        m_backend->playedUrls.clear();
+        m_backend->preparedUrls.clear();
+        m_backend->stopCalls = 0;
+        m_core->setRadioActive(false);
+        m_core->setRepeatMode(RepeatMode::Off);
+        m_core->setShuffleMode(ShuffleMode::Queue);
+        m_core->resetQueue(makeTracks({"/a", "/b"}));
+        m_core->setRadioProvider([](int, const QSet<QString> &) {
+            return QVector<Track>{makeTrack(QStringLiteral("/radio-unused"))};
+        });
+        m_core->setRadioActive(true);
+        m_core->playAt(0);
+        QCOMPARE(m_backend->preparedUrls.last(), QUrl::fromLocalFile("/b"));
+
+        m_core->setRadioActive(false);
+        m_core->setRadioProvider({});
+        int finishedSignals = 0;
+        const auto conn = connect(m_core.get(), &PlayerCore::trackFinished, this,
+            [this, &finishedSignals](const Track &) {
+                ++finishedSignals;
+                m_core->removeRows({1});
+            });
+        emit m_backend->preparedTrackStarted();
+        disconnect(conn);
+
+        QCOMPARE(finishedSignals, 1);
+        QCOMPARE(m_core->queue().size(), 1);
+        QCOMPARE(m_core->queueIndex(), 0);
+        QCOMPARE(m_core->currentTrack().path, QStringLiteral("/a"));
+        QVERIFY(!m_backend->hasSource());
+    }
+
+    // Synchronous trackFinished handler appending the pre-resolved library pick
+    // must invalidate the fallback proposal so the next play selects a fresh track
+    // instead of duplicating /lib in the queue.
+    {
+        m_backend->playedUrls.clear();
+        m_backend->preparedUrls.clear();
+        m_backend->stopCalls = 0;
+        m_core->setRadioActive(false);
+        m_core->setRepeatMode(RepeatMode::Off);
+        m_core->setShuffleMode(ShuffleMode::Library);
+        m_core->setLibraryShufflePercent(100);
+        m_core->setRandomTrackProvider([](int, const QSet<QString> &exclude) {
+            if (!exclude.contains(QStringLiteral("/lib"))) {
+                return QVector<Track>{makeTrack(QStringLiteral("/lib"))};
+            }
+            return QVector<Track>{makeTrack(QStringLiteral("/fresh"))};
+        });
+        m_core->resetQueue(makeTracks({"/a", "/b"}));
+        m_core->setRadioProvider([](int, const QSet<QString> &) {
+            return QVector<Track>{makeTrack(QStringLiteral("/radio-unused"))};
+        });
+        m_core->setRadioActive(true);
+        m_core->playAt(0);
+        QCOMPARE(m_backend->preparedUrls.last(), QUrl::fromLocalFile("/b"));
+
+        m_core->setRadioActive(false);
+        m_core->setRadioProvider({});
+        const auto conn = connect(m_core.get(), &PlayerCore::trackFinished, this,
+            [this](const Track &) {
+                m_core->appendTracks(makeTracks({"/lib"}));
+            });
+        emit m_backend->preparedTrackStarted();
+        disconnect(conn);
+
+        QStringList queuePaths;
+        for (const Track &t : m_core->queue()) queuePaths.push_back(t.path);
+        QCOMPARE(queuePaths, (QStringList{"/a", "/b", "/lib", "/fresh"}));
+        QCOMPARE(m_core->currentTrack().path, QStringLiteral("/fresh"));
+        m_core->setRandomTrackProvider({});
+        m_core->setLibraryShufflePercent(0);
+    }
+
     // When active Radio yields no pick at queue end and falls through to
     // Library shuffle, raising Library percentage from 0% to 100% must
     // re-evaluate and pull from the library instead of stopping.

@@ -507,6 +507,7 @@ QString PlayerCore::resolvePath(const Track &track) const
 void PlayerCore::setRandomTrackProvider(RandomTrackProvider provider)
 {
     m_randomTracks = std::move(provider);
+    ++m_providerRevision;
     if (m_shuffleMode == ShuffleMode::Library && m_libraryShufflePercent > 0
         && !(m_radioActive && m_preparedNext.radioDecided)) {
         m_preparedContext.reset();
@@ -519,6 +520,7 @@ void PlayerCore::setRadioProvider(RandomTrackProvider provider, RadioPickCommit 
     const bool hasProvider = static_cast<bool>(provider);
     m_radioTracks = std::move(provider);
     m_commitRadioPick = std::move(commit);
+    ++m_providerRevision;
     // Mid-queue active Radio advances linearly without consulting the provider,
     // so replacing one installed provider with another preserves the prepared row.
     const bool activeRadioMidQueueHandled = m_radioActive
@@ -2226,21 +2228,30 @@ void PlayerCore::onPreparedTrackStarted()
     const bool contextMatches = m_preparedContext && *m_preparedContext == decisionContext();
     const bool stopAfterThisTrack = m_stopAfterMode == StopAfterMode::NaturalCompletions
         && m_stopAfterRemainingCompletions == 1;
-    std::optional<AutoNext> resolvedMismatch;
+    std::optional<PreResolvedAutoNext> resolvedMismatch;
     bool keepPrepared = occurrenceUsable && contextMatches;
     if (!keepPrepared && occurrenceUsable && !contextMatches
         && m_repeatMode != RepeatMode::One && !stopAfterThisTrack) {
         // When mode or provider state changed after preloading, reconcile the
         // effective successor once: keep the armed gapless handoff if the exact
-        // same usable occurrence still governs, otherwise fall back without
-        // rolling or consulting providers a second time.
+        // same usable occurrence still governs, otherwise bind the fallback to
+        // the current queue/mode/provider state so synchronous completion
+        // callbacks cannot make it apply stale picks.
         m_preparedContext.reset();
         const AutoNext resolved = decideAutoNext();
         if (resolved.injected.path.isEmpty() && resolved.index == target) {
             m_preparedNext = resolved;
+            m_preparedContext = decisionContext();
             keepPrepared = true;
         } else {
-            resolvedMismatch = resolved;
+            m_preparedNext = {};
+            resolvedMismatch = PreResolvedAutoNext{
+                resolved,
+                decisionContext(),
+                m_repeatMode,
+                m_radioActive,
+                m_providerRevision,
+            };
         }
     }
     if (!keepPrepared) {
@@ -2257,8 +2268,34 @@ void PlayerCore::onPreparedTrackStarted()
     // The outgoing track reached its natural end: the backend never emits
     // finished() when a gaplessly-preloaded track takes over, so signal it here
     // before any state mutation swaps m_currentTrack out.
+    const quint64 startGenBefore = m_startGeneration;
+    const QString expectedOccurrenceId = m_preparedOccurrenceId;
+    const quint64 providerRevBefore = m_providerRevision;
     if (!m_currentTrack.path.isEmpty()) {
         emit trackFinished(m_currentTrack);
+    }
+    if (m_startGeneration != startGenBefore) {
+        return;
+    }
+    const int committedTarget = m_preparedNext.index;
+    const bool stillArmed = committedTarget >= 0 && committedTarget < m_queue.size()
+        && !expectedOccurrenceId.isEmpty()
+        && m_preparedOccurrenceId == expectedOccurrenceId
+        && m_queue.at(committedTarget).queueOccurrenceId == expectedOccurrenceId
+        && m_preparedSourceGeneration == m_prepareNextGeneration
+        && !m_preparedLeaseInvalidated
+        && sourceUsable(m_preparedSource)
+        && m_preparedContext && *m_preparedContext == decisionContext()
+        && m_providerRevision == providerRevBefore;
+    if (!stillArmed) {
+        releasePreparedLease();
+        m_backend->stop();
+        if (m_preparedOccurrenceId == expectedOccurrenceId) {
+            m_preparedNext = {};
+            m_preparedContext.reset();
+        }
+        finishCurrentTrack(std::nullopt, /*emitFinishedSignal=*/false);
+        return;
     }
     const bool triggered = consumeNaturalCompletion();
 
@@ -2266,9 +2303,9 @@ void PlayerCore::onPreparedTrackStarted()
     // Mirror applyAutoNext: only a plain non-shuffle step to the next row consumes
     // the play-next region; a shuffle pick, remembered retrace or repeat-all wrap
     // is a jump that collapses it (so skipped rows aren't badged "play next").
-    const bool linearConsume = m_shuffleMode == ShuffleMode::Off && target == m_queueIndex + 1;
-    recordForwardStep(m_queueIndex, target);
-    m_queueIndex = target;
+    const bool linearConsume = m_shuffleMode == ShuffleMode::Off && committedTarget == m_queueIndex + 1;
+    recordForwardStep(m_queueIndex, committedTarget);
+    m_queueIndex = committedTarget;
     if (linearConsume) {
         collapsePlayNextIfStale();
     } else {
@@ -2301,10 +2338,10 @@ void PlayerCore::onPreparedTrackStarted()
 
 void PlayerCore::onFinished()
 {
-    finishCurrentTrack(std::nullopt);
+    finishCurrentTrack(std::nullopt, /*emitFinishedSignal=*/true);
 }
 
-void PlayerCore::finishCurrentTrack(std::optional<AutoNext> preResolved)
+void PlayerCore::finishCurrentTrack(std::optional<PreResolvedAutoNext> preResolved, bool emitFinishedSignal)
 {
     releaseActiveLease();
     m_sessionTracker->end(PlaybackSessionEvent::EndReason::Natural);
@@ -2315,8 +2352,18 @@ void PlayerCore::finishCurrentTrack(std::optional<AutoNext> preResolved)
         return;
     }
     // The backend reported the current track played out to its natural end.
-    if (!m_currentTrack.path.isEmpty()) {
+    const quint64 startGenBefore = m_startGeneration;
+    if (emitFinishedSignal && !m_currentTrack.path.isEmpty()) {
         emit trackFinished(m_currentTrack);
+    }
+    if (m_startGeneration != startGenBefore) {
+        return;
+    }
+    if (m_queue.isEmpty() || m_queueIndex < 0) {
+        disarmStopAfter(/*restoreGaplessPreparation=*/false);
+        m_pendingStagedStartPath.clear();
+        m_backend->stop();
+        return;
     }
     const bool triggered = consumeNaturalCompletion();
     if (triggered) {
@@ -2341,7 +2388,21 @@ void PlayerCore::finishCurrentTrack(std::optional<AutoNext> preResolved)
     }
     // This path runs only when nothing was preloaded: a pull, an advance the
     // backend could not preload, or the end of the queue.
-    const AutoNext target = preResolved ? committedAutoNext(std::move(*preResolved)) : boundaryAutoNext();
+    const bool preResolvedCurrent = preResolved
+        && !m_preparedContext
+        && preResolved->context == decisionContext()
+        && preResolved->repeatMode == m_repeatMode
+        && preResolved->radioActive == m_radioActive
+        && preResolved->providerRevision == m_providerRevision
+        && (preResolved->target.injected.path.isEmpty()
+            ? (preResolved->target.index < 0 || preResolved->target.index < m_queue.size())
+            : (!resolvePath(preResolved->target.injected).isEmpty()
+                && std::ranges::none_of(m_queue, [&preResolved](const Track &track) {
+                       return track.path == preResolved->target.injected.path;
+                   })));
+    const AutoNext target = preResolvedCurrent
+        ? committedAutoNext(std::move(preResolved->target))
+        : boundaryAutoNext();
     if (target.index >= 0 || !target.injected.path.isEmpty()) {
         const bool service = target.injected.path.isEmpty() && target.index >= 0 && target.index < m_queue.size()
             && isExtensionMedia(m_queue.at(target.index).path);
