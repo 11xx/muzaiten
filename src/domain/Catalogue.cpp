@@ -296,7 +296,9 @@ void Admission::indexExtension(RowId rid, const Value &body, std::optional<Diges
     for (const auto &target : about) {
         const auto id = asText(target);
         const auto kind = prefix(id);
-        const auto owner = source.verifiedDocument && !coreCatalogueOwnerKind(kind) ? intern(id, kind) : anchor(id);
+        const bool externalVerifiedTarget = source.verifiedDocument
+            && (!coreCatalogueOwnerKind(kind) || (source.carrier == Carrier::Mhm && !historyRecordKind(kind)));
+        const auto owner = externalVerifiedTarget ? intern(id, kind) : anchor(id);
         write(db, "INSERT INTO ext_about VALUES(?1,?2) ON CONFLICT DO NOTHING", rid, owner);
     }
 }

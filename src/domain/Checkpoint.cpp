@@ -501,6 +501,14 @@ public:
             if ((!headers.empty() && !precedes(headers.back().cut, pending.cut))
                 || (headers.size() + 1 == manifest.segments.size() && !matchesHeader(manifest, pending)))
                 fail(CoreErrorCode::RecoveryRequired, "Checkpoint segment has the wrong source frontier");
+        } else if (kind == Section) {
+            const auto playlist = std::string(textMember(body, "playlist"));
+            const auto secKind = std::string(textMember(body, "kind"));
+            if (playlist.empty() || secKind.empty())
+                fail(CoreErrorCode::RecoveryRequired, "Checkpoint section is missing its playlist identity or kind");
+            const auto [it, inserted] = sectionKinds.try_emplace(playlist, secKind);
+            if (!inserted && it->second != secKind)
+                fail(CoreErrorCode::RecoveryRequired, "Checkpoint chain changes playlist document kind");
         }
         if (capture) capture->record(carrier, kind, body, raw);
     }
@@ -526,6 +534,7 @@ private:
     RecordVisitor *capture;
     const std::function<bool()> &stop;
     VerifiedHeader pending;
+    std::map<std::string, std::string> sectionKinds;
 };
 
 class SegmentInput final : public std::streambuf {
@@ -1011,12 +1020,14 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
         next.capturedAtMs = prior->capturedAtMs;
     } else {
         next.cut = cut;
+        inventory.pruneExtensions(stop);
         inventory.placeListenWitnesses(stop);
         if (prior) {
             const bool changed = advanced(cut, prior->cut);
             const bool different = inventory.compareAdvance(stop);
             if (!changed && different)
                 fail(CoreErrorCode::RecoveryRequired, "Store data changed without an advancing source frontier");
+            inventory.validatePassages(stop);
             if (!changed && !prior->localListener.empty()) {
                 work.outcome.manifest = *prior;
                 return;
@@ -1025,6 +1036,8 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
                 fail(CoreErrorCode::ResourceRefused, "Checkpoint chain reached 16 segments. Verified chain retained at "
                     + pointLabel(prior->segments.back()) + ". Advancing requires a lossless standalone root");
             next.segments = prior->segments;
+        } else {
+            inventory.validatePassages(stop);
         }
     }
 
@@ -1052,12 +1065,14 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
     std::unique_ptr<OutputStage> stage;
     if (rollover) {
         // Reserve room for the next dirty cut. Every candidate is verified
-        // against the exact retained ancestor prefix it names.
+        // against the exact retained ancestor prefix it names, including
+        // private passage closure.
+        inventory.snapshotPriorAncestors();
         for (std::size_t prefix = 0; prefix < maxSegments - 1; ++prefix) {
             cancel(stop);
             next.segments.assign(prior->segments.begin(), prior->segments.begin() + prefix);
+            inventory.resetPrevious();
             if (prefix) {
-                inventory.resetPrevious();
                 TransformContext previous(settings);
                 inventory.replay([&](auto &observer) {
                     CheckChain check(*prior, &observer, stop);
@@ -1065,6 +1080,8 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
                 });
                 (void)inventory.compareAdvance(stop);
             }
+            if (!inventory.prepareRolloverCandidate(stop))
+                continue;
             try {
                 stage = stageAndVerify(true);
                 break;
@@ -1198,6 +1215,8 @@ CoreResult<DomainRequest> exportCheckpointFile(DomainCoordinator &owner, QObject
                 // fallback when its definition needs a recovery ancestor.
                 if (inventory.requiresOccurrenceAncestor())
                     fail(CoreErrorCode::RecoveryRequired, "Cannot export one file losslessly. A listen needs an earlier occurrence definition");
+                inventory.pruneExtensions(stop);
+                inventory.validatePassages(stop);
                 inventory.placeListenWitnesses(stop);
                 out.manifest.segments.back().digest = inventory.writeDocument(
                     stage.output(), CheckpointInventory::Held, out.manifest, nullptr, out.metrics, stop);

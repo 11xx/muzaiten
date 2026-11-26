@@ -44,7 +44,7 @@ def strip_mpd(db, *, portable=True):
         db.execute(f"DROP TABLE {name}")
 
 
-def snapshot(directory, core_version, *, history_version=8, ignore_catalogue=False, include_playlists=False):
+def snapshot(directory, core_version, *, history_version=9, ignore_catalogue=False, include_playlists=False):
     snapshot = {}
     for name, version in (("core.sqlite", core_version), ("history.sqlite", history_version)):
         path = directory / name
@@ -75,6 +75,7 @@ def snapshot(directory, core_version, *, history_version=8, ignore_catalogue=Fal
                 if version >= 20:
                     assert db.execute("SELECT * FROM ops_genre_settings").fetchall() == []
             tables = installed - {"ops_queue_doc", "history_timeline", "history_recovery_occurrence",
+                                  "history_count_edit_origin",
                                   "ops_portable_proposal_carrier", "ops_genre_settings"} - MPD_TABLES - set(PORTABLE_TABLES + PROVENANCE_TABLES)
             if not include_playlists:
                 tables -= playlists
@@ -170,11 +171,13 @@ with TemporaryDirectory(prefix="mzt-catalogue-migration-") as scratch:
         strip_portable(db)
         db.execute("PRAGMA user_version=16")
     with closing(sqlite3.connect(directory / "history.sqlite")) as db, db:
+        db.execute("DROP TABLE history_count_edit_origin")
         db.execute("DROP INDEX history_lineage_listener")
         db.execute("DROP INDEX history_link_target")
         db.execute("DROP TRIGGER history_timeline_native")
         db.execute("DROP TABLE history_timeline")
         db.execute("DROP TABLE history_recovery_occurrence")
+        db.execute("CREATE INDEX history_count_subject ON history_assertion_key(kind,second,third,first)")
         db.execute("PRAGMA user_version=5")
     before = snapshot(directory, 16, history_version=5, include_playlists=True)
     held_bytes = core.read_bytes()

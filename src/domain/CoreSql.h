@@ -103,6 +103,7 @@ public:
         return false;
     }
     RowId integer(int col) const { return sqlite3_column_int64(statement.get(), col); }
+    int type(int col) const { return sqlite3_column_type(statement.get(), col); }
     bool null(int col) const { return sqlite3_column_type(statement.get(), col) == SQLITE_NULL; }
     std::string_view text(int col) const
     {

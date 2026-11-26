@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <csignal>
+#include <fstream>
 #include <iostream>
 #include <sys/resource.h>
 #include <unistd.h>
@@ -413,9 +414,35 @@ void restoreControl(int argc, char **argv)
     std::cout << result.error().detail << '\n';
 }
 
+void encodeDocument(const std::filesystem::path &outputPath, Carrier carrier)
+{
+    std::ofstream output(outputPath, std::ios::binary | std::ios::trunc);
+    require(bool(output), "Cannot open document output file");
+    DocumentWriter writer(output, carrier);
+    for (std::string line; std::getline(std::cin, line);) {
+        if (line.empty()) continue;
+        const auto raw = buildTwinRecord(line + '\n');
+        const auto record = decodeRecord(raw);
+        const auto *named = get<Value::Map>(&record);
+        require(named && named->size() == 1, "Expected one named document record");
+        writer.add(recordKind(asText(named->front().first)), raw);
+    }
+    const auto digest = writer.finish();
+    output.flush();
+    require(bool(output), "Failed writing document output file");
+    std::cout << QByteArray(reinterpret_cast<const char *>(digest.data()), static_cast<qsizetype>(digest.size())).toHex().constData() << '\n';
+}
+
 int run(int argc, char **argv)
 {
     require(argc >= 4, "Expected isolated root, generation and command");
+    if (std::string_view(argv[3]) == "encode-mzt" || std::string_view(argv[3]) == "encode-mlb"
+        || std::string_view(argv[3]) == "encode-mhm") {
+        const auto format = std::string_view(argv[3]) == "encode-mlb" ? Carrier::Mlb
+            : std::string_view(argv[3]) == "encode-mhm" ? Carrier::Mhm : Carrier::Mzt;
+        encodeDocument(argv[1], format);
+        return 0;
+    }
     if (std::string_view(argv[3]) == "restore-control") {
         restoreControl(argc, argv);
         return 0;
@@ -433,6 +460,17 @@ int run(int argc, char **argv)
     } else if (command == "mutate") {
         require(argc == 5, "Expected retired playlist");
         mutate(*owner, argv[4]);
+    } else if (command == "retire-playlist") {
+        require(argc == 5, "Expected playlist identity");
+        edit(*owner, "retire-playlist-" + std::string(argv[4]), PlaylistCommand{UpdatePlaylist{argv[4], {}, {}, true}});
+    } else if (command == "reorder-playlist") {
+        require(argc >= 6, "Expected command id, playlist identity, and ordered occurrences");
+        std::vector<std::string> order;
+        for (int i = 6; i < argc; ++i) order.emplace_back(argv[i]);
+        edit(*owner, argv[4], PlaylistCommand{ReorderPlaylistOccurrences{argv[5], std::move(order)}});
+    } else if (command == "retire-queue") {
+        require(argc == 5, "Expected queue key");
+        edit(*owner, "retire-queue-" + std::string(argv[4]), QueueCommand{RemoveQueueSnapshots{{argv[4]}}});
     } else if (command == "observe-listen") {
         require(argc == 6, "Expected an observation ID and listen body");
         AdmitCatalogue context;

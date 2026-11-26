@@ -403,6 +403,12 @@ void markDirty(const Database &db, const Event &event, const MixedObservation *b
     if (scope.trust) {
         Query provenance(db, "SELECT subject FROM ops_history_provenance WHERE origin=?1", scope.trust->origin);
         while (provenance.next()) dirtySubject(db, event.ref.seq, provenance.text(0));
+        write(db, R"(INSERT OR IGNORE INTO history_count_dirty
+            SELECT k.second FROM history_count_edit_origin o
+            JOIN history_count_edit e ON e.edit=o.edit
+            JOIN history_revision v ON v.rid=e.rid
+            JOIN history_assertion_key k USING(k)
+            WHERE o.origin=?1 AND k.kind='annotation' AND k.third='excluded/1')", scope.trust->origin);
     }
     if (body) {
         for (const auto &item : body->history)
@@ -777,7 +783,17 @@ PortableImportOutcome PairProtocol::importPortable(CoreStore &core, const Histor
     const auto &db = sql(core);
     if (const auto receipt = choice ? std::nullopt : portableReceipt(db, stage)) {
         recover(core, history, stop);
-        return *receipt;
+        if (!portableReceiptNeedsRepair(db, stage, stop))
+            return *receipt;
+        Transaction tx(db);
+        CatalogueCommit catalogue{};
+        catalogue.frontier = readInstallation(db).frontier;
+        const auto repaired = repairPortableReceipt(db, stage, *receipt, catalogue, stop);
+        recordStamp(db);
+        checkCancelled(stop);
+        core.commitSources(tx, catalogue, stop);
+        recover(core, history, stop);
+        return repaired;
     }
 
     checkCancelled(stop);

@@ -28,7 +28,7 @@ def run(args, *, expected=None, env=None):
     return result.stdout.strip()
 
 
-def state(directory, core_version, history_version=8):
+def state(directory, core_version, history_version=9):
     result = {}
     for store, version in (("core.sqlite", core_version), ("history.sqlite", history_version)):
         file = directory / store
@@ -51,6 +51,8 @@ def state(directory, core_version, history_version=8):
                 assert ("history_runtime" in names) == (version >= 5)
                 if version >= 5:
                     assert db.execute("SELECT count(*) FROM history_runtime").fetchone() == (0,)
+                assert bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='ops_history_binding_target'").fetchone())
+                assert bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='history_count_subject'").fetchone()) == (3 <= version < 9)
             binding = {name for name in names if name.startswith("ops_binding_")}
             if store == "core.sqlite" and version == 20:
                 assert db.execute("SELECT count(*) FROM ops_binding_installation").fetchone() == (1,)
@@ -58,6 +60,7 @@ def state(directory, core_version, history_version=8):
                            for name in binding - {"ops_binding_installation"})
             result[store] = {name: sorted(db.execute(f'SELECT * FROM "{name}"').fetchall(), key=repr)
                              for name in names - added - binding - {"ops_catalogue_revision", "history_runtime", "history_timeline", "history_recovery_occurrence",
+                                 "history_count_edit_origin",
                                  "ops_portable_scope", "ops_portable_extension_source", "ops_portable_listing_key",
                                  "ops_portable_proposal_segment", "ops_portable_proposal_carrier"}}
         result[store]["witness"] = file.with_name(f"{store}.accepted").read_bytes()

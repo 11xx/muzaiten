@@ -3,6 +3,7 @@
 #include "app/StorePathChecks.h"
 #include "domain/CheckpointGenreSettings.h"
 #include "domain/CheckpointInventory.h"
+#include "domain/CoreGraph.h"
 #include "domain/CorePlaylists.h"
 #include "domain/CoreSchema.h"
 #include "domain/CoreSql.h"
@@ -49,7 +50,10 @@ namespace fs = std::filesystem;
 constexpr std::size_t maxWitnessBytes = 512;
 constexpr std::size_t maxChangedFieldNames = 8;
 constexpr auto trustKind = "org.muzaiten.recovery-trust/1";
-constexpr auto archiveKind = "org.muzaiten.recovery-retired-section-row/1";
+constexpr auto archiveKind = checkpointArchiveRowKind;
+constexpr auto archiveManifestKind = checkpointArchiveManifestKind;
+constexpr auto historicalSectionKind = checkpointHistoricalSectionKind;
+constexpr auto inertExtKind = checkpointInertExtensionKind;
 constexpr auto occurrenceKind = "org.muzaiten.recovery-listen-occurrence/1";
 constexpr auto passageKind = "org.muzaiten.recovery-portable-passage/1";
 constexpr auto proposalKind = "org.muzaiten.recovery-portable-order-proposal/1";
@@ -962,6 +966,9 @@ void verifyHistorySchemaAndMeta(const Database &db, unsigned headerVersion, Surv
         definitions.insert(std::begin(historyPairSchema), std::end(historyPairSchema));
     if (version >= static_cast<RowId>(componentHistorySchemaVersion))
         definitions.insert(std::begin(historyCountSchema), std::end(historyCountSchema));
+    if (version >= static_cast<RowId>(componentHistorySchemaVersion)
+        && version < static_cast<RowId>(historySchemaVersion))
+        definitions.insert(historyCountSubjectV3);
     if (version == static_cast<RowId>(componentHistorySchemaVersion)) {
         definitions.insert(historyCountComponentV3);
         definitions.insert(historyCountScopeV3);
@@ -974,7 +981,10 @@ void verifyHistorySchemaAndMeta(const Database &db, unsigned headerVersion, Surv
         definitions.insert(std::begin(historyTimelineSchema), std::end(historyTimelineSchema));
     if (version >= static_cast<RowId>(selectionHistorySchemaVersion))
         definitions.insert(std::begin(historySelectionIndexes), std::end(historySelectionIndexes));
-    if (version >= static_cast<RowId>(historySchemaVersion)) definitions.insert(recoveryOccurrenceSchema);
+    if (version >= static_cast<RowId>(recoveryOccurrenceHistorySchemaVersion))
+        definitions.insert(recoveryOccurrenceSchema);
+    if (version >= static_cast<RowId>(historySchemaVersion))
+        definitions.insert(historyCountEditOriginSchema);
 
     Query objects(db, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
         AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
@@ -1218,7 +1228,8 @@ void inspectHistoryPairAndInFlight(const Database &db, int version, std::uint64_
         if (cut.next()) {
             const auto appliedSeq = static_cast<RowId>(pair.applied.value_or(0));
             if (cut.integer(2) != 0 || cut.integer(0) != appliedSeq
-                || static_cast<std::uint64_t>(std::max<RowId>(0, cut.integer(1))) != frontier)
+                || static_cast<std::uint64_t>(std::max<RowId>(0, cut.integer(1))) != frontier
+                || pragma(db, "SELECT EXISTS(SELECT 1 FROM history_count_dirty)") != 0)
                 pair.countsDirty = true;
         }
     }
@@ -1329,6 +1340,92 @@ RowId integerField(const Value &map, std::string_view key)
     fail(CoreErrorCode::RecoveryRequired, "Invalid recovery integer in verified checkpoint");
 }
 
+std::string_view recoveryText(const Value &map, std::string_view key)
+{
+    if (const auto *value = get<std::string>(member(map, key))) return *value;
+    fail(CoreErrorCode::RecoveryRequired, "Invalid recovery text in verified checkpoint");
+}
+
+const Value &recoveryMap(const Value &body, std::string_view key)
+{
+    const auto *value = member(body, key);
+    if (!get<Value::Map>(value))
+        fail(CoreErrorCode::RecoveryRequired, "Invalid recovery payload map in verified checkpoint");
+    return *value;
+}
+
+std::string recoveryDigest(const Value &map, std::string_view key)
+{
+    const auto text = recoveryText(map, key);
+    const auto encoded = QByteArray::fromStdString(std::string(text));
+    const auto raw = QByteArray::fromHex(encoded);
+    if (raw.size() != 32 || raw.toHex() != encoded)
+        fail(CoreErrorCode::RecoveryRequired, "Invalid recovery digest in verified checkpoint");
+    return std::string(text);
+}
+
+void recoveryIdentity(std::string_view id, std::string_view kind)
+{
+    try {
+        checkIdentity(id, kind);
+    } catch (const CodecError &) {
+        fail(CoreErrorCode::RecoveryRequired, "Invalid recovery identity in verified checkpoint");
+    } catch (const Failure &failure) {
+        if (failure.error.code == CoreErrorCode::Cancelled) throw;
+        fail(CoreErrorCode::RecoveryRequired, failure.error.detail);
+    }
+}
+
+std::string_view recoveryOwner(const Value &ext, std::string_view kind)
+{
+    const auto &about = items(member(ext, "about"));
+    if (about.size() != 1)
+        fail(CoreErrorCode::RecoveryRequired, "Recovery extension needs one subject");
+    const auto id = asText(about[0]);
+    recoveryIdentity(id, kind);
+    return id;
+}
+
+Carrier recoveryCarrier(std::string_view name)
+{
+    if (name == "mzt") return Carrier::Mzt;
+    if (name == "mlb") return Carrier::Mlb;
+    fail(CoreErrorCode::RecoveryRequired, "Invalid recovery section carrier in verified checkpoint");
+}
+
+Carrier recoveryPassageCarrier(std::string_view name)
+{
+    if (name == "mzt") return Carrier::Mzt;
+    if (name == "mhm") return Carrier::Mhm;
+    if (name == "mlb") return Carrier::Mlb;
+    fail(CoreErrorCode::RecoveryRequired, "Invalid recovery passage carrier in verified checkpoint");
+}
+
+RecordKind recoveryRecordKind(std::string_view name)
+{
+    try {
+        return recordKind(name);
+    } catch (const CodecError &) {
+        fail(CoreErrorCode::RecoveryRequired, "Unknown recovery record kind in verified checkpoint");
+    } catch (const Failure &failure) {
+        if (failure.error.code == CoreErrorCode::Cancelled) throw;
+        fail(CoreErrorCode::RecoveryRequired, failure.error.detail);
+    }
+}
+
+void collectSectionRecordIds(RecordKind kind, const Value &body, std::set<std::string> &out)
+{
+    if (kind == Occurrence || kind == Former || kind == Version || kind == Revision || kind == Proposal) {
+        if (const auto recId = textMember(body, "id"); !recId.empty())
+            out.emplace(recId);
+    } else if (kind == Trace) {
+        for (const auto &episode : items(member(body, "episodes"))) {
+            if (const auto epId = textMember(episode, "id"); !epId.empty())
+                out.emplace(epId);
+        }
+    }
+}
+
 std::string extKey(const Value &body)
 {
     const auto id = textMember(body, "id");
@@ -1394,12 +1491,36 @@ public:
                 PRIMARY KEY(side,playlist,kind,seq,body)
             ) WITHOUT ROWID;
 
-            CREATE TABLE cut_last_active(
+            CREATE TABLE cut_ancestor_section(
+                section_id INTEGER PRIMARY KEY,
                 playlist TEXT NOT NULL,
-                kind INTEGER NOT NULL,
+                segment INTEGER NOT NULL,
+                retired INTEGER NOT NULL,
+                header BLOB NOT NULL
+            );
+            CREATE INDEX cut_ancestor_section_playlist ON cut_ancestor_section(playlist,section_id DESC);
+
+            CREATE TABLE cut_ancestor_row(
+                section_id INTEGER NOT NULL,
                 seq INTEGER NOT NULL,
+                kind INTEGER NOT NULL,
+                row_id TEXT NOT NULL,
                 body BLOB NOT NULL,
-                PRIMARY KEY(playlist,kind,seq)
+                PRIMARY KEY(section_id,seq)
+            ) WITHOUT ROWID;
+
+            CREATE TABLE cut_section_state(
+                playlist TEXT NOT NULL,
+                pos INTEGER NOT NULL,
+                segment INTEGER NOT NULL,
+                retired INTEGER NOT NULL,
+                PRIMARY KEY(playlist,pos)
+            ) WITHOUT ROWID;
+
+            CREATE TABLE cut_passage_ext(
+                key TEXT NOT NULL,
+                body BLOB NOT NULL,
+                PRIMARY KEY(key,body)
             ) WITHOUT ROWID;
 
             CREATE TABLE trust_entry(
@@ -1427,6 +1548,24 @@ public:
                 PRIMARY KEY(side,playlist,digest,seq)
             ) WITHOUT ROWID;
 
+            CREATE TABLE historical_section(
+                side INTEGER NOT NULL,
+                playlist TEXT NOT NULL,
+                digest TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                record_kind TEXT NOT NULL,
+                body BLOB NOT NULL,
+                PRIMARY KEY(side,digest,seq)
+            ) WITHOUT ROWID;
+
+            CREATE TABLE inert_ext(
+                side INTEGER NOT NULL,
+                digest TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                body BLOB NOT NULL,
+                PRIMARY KEY(side,digest,seq)
+            ) WITHOUT ROWID;
+
             CREATE TABLE listen_fallback(
                 side INTEGER NOT NULL,
                 listen_id TEXT NOT NULL,
@@ -1446,6 +1585,21 @@ public:
             CREATE TABLE cut_target(
                 id TEXT PRIMARY KEY
             ) WITHOUT ROWID;
+
+            CREATE TABLE cut_track(
+                id TEXT PRIMARY KEY
+            ) WITHOUT ROWID;
+
+            CREATE TABLE surv_wire_target(
+                id TEXT PRIMARY KEY
+            ) WITHOUT ROWID;
+
+            CREATE TABLE surv_ext_target(
+                key TEXT NOT NULL,
+                target TEXT NOT NULL,
+                PRIMARY KEY(key,target)
+            ) WITHOUT ROWID;
+            CREATE INDEX surv_ext_target_reverse ON surv_ext_target(target,key);
         )");
     }
 
@@ -1464,8 +1618,8 @@ public:
         ++segment;
         currentSection.clear();
         sectionSeq = 0;
-        activePlace = 0;
-        activeControl = 0;
+        currentSectionId = 0;
+        ancestorRowSeq = 0;
         currentSectionRetired = false;
     }
 
@@ -1476,14 +1630,22 @@ public:
         auto encoded = encodeRecord(body);
         if (kind == Section) {
             currentSection = std::string(textMember(body, "playlist"));
+            const auto secKind = std::string(textMember(body, "kind"));
+            if (currentSection.empty() || secKind.empty())
+                fail(CoreErrorCode::RecoveryRequired, "Checkpoint section is missing its playlist identity or kind");
+            const auto [kindIt, kindInserted] = sectionKinds.try_emplace(currentSection, secKind);
+            if (!kindInserted && kindIt->second != secKind)
+                fail(CoreErrorCode::RecoveryRequired, "Checkpoint chain changes playlist document kind");
             sectionSeq = 0;
-            activePlace = 0;
-            activeControl = 0;
+            ancestorRowSeq = 0;
             const auto *retired = get<bool>(member(body, "retired"));
             currentSectionRetired = (retired && *retired);
             write(scratch.db, "DELETE FROM section_row WHERE side=0 AND playlist=?1", currentSection);
-            if (!currentSectionRetired)
-                write(scratch.db, "DELETE FROM cut_last_active WHERE playlist=?1", currentSection);
+            write(scratch.db, "INSERT INTO cut_section_state VALUES(?1,?2,?3,?4)",
+                currentSection, ++sectionStatePos, segment, RowId(currentSectionRetired ? 1 : 0));
+            currentSectionId = ++nextSectionId;
+            write(scratch.db, "INSERT INTO cut_ancestor_section VALUES(?1,?2,?3,?4,?5)",
+                currentSectionId, currentSection, segment, RowId(currentSectionRetired ? 1 : 0), ByteView(encoded));
             write(scratch.db, "INSERT OR IGNORE INTO cut_target VALUES(?1)", currentSection);
             write(scratch.db, "INSERT INTO section_row VALUES(0,?1,?2,0,'',?3)",
                 currentSection, static_cast<RowId>(Section), ByteView(encoded));
@@ -1501,12 +1663,10 @@ public:
             }
             write(scratch.db, "INSERT INTO section_row VALUES(0,?1,?2,?3,'',?4)",
                 currentSection, static_cast<RowId>(kind), sectionSeq++, ByteView(encoded));
-            if (!currentSectionRetired) {
-                const RowId archivedSeq = kind == Occurrence ? activePlace++
-                    : kind == Former ? -1 : activeControl++;
-                write(scratch.db, "INSERT OR REPLACE INTO cut_last_active VALUES(?1,?2,?3,?4)",
-                    currentSection, static_cast<RowId>(kind), archivedSeq, ByteView(encoded));
-            }
+            const auto rowId = (kind == Occurrence || kind == Former || kind == Version
+                || kind == Revision || kind == Proposal) ? textMember(body, "id") : std::string_view{};
+            write(scratch.db, "INSERT INTO cut_ancestor_row VALUES(?1,?2,?3,?4,?5)",
+                currentSectionId, ancestorRowSeq++, static_cast<RowId>(kind), rowId, ByteView(encoded));
             return;
         }
 
@@ -1516,7 +1676,10 @@ public:
             for (const auto &medium : items(member(body, "media"))) {
                 for (const auto &track : items(member(medium, "tracks"))) {
                     const auto tid = textMember(track, "id");
-                    if (!tid.empty()) write(scratch.db, "INSERT OR IGNORE INTO cut_target VALUES(?1)", tid);
+                    if (!tid.empty()) {
+                        write(scratch.db, "INSERT OR IGNORE INTO cut_target VALUES(?1)", tid);
+                        write(scratch.db, "INSERT OR IGNORE INTO cut_track VALUES(?1)", tid);
+                    }
                 }
             }
         }
@@ -1534,10 +1697,13 @@ private:
     const std::function<bool()> &cancelled;
     RowId segment = 0;
     RowId pos = 0;
+    RowId sectionStatePos = 0;
+    RowId nextSectionId = 0;
+    RowId currentSectionId = 0;
     std::string currentSection;
+    std::map<std::string, std::string> sectionKinds;
     RowId sectionSeq = 0;
-    RowId activePlace = 0;
-    RowId activeControl = 0;
+    RowId ancestorRowSeq = 0;
     bool currentSectionRetired = false;
 };
 
@@ -1573,13 +1739,72 @@ void upsertFact(const Database &scratchDb, ScratchCompare::Side side, RecordKind
         static_cast<RowId>(side), static_cast<RowId>(kind), key, body);
 }
 
-void projectCutForStore(ScratchCompare &scratch, SurvivorStoreKind store,
+void projectCutForStore(ScratchCompare &scratch, SurvivorStoreKind store, std::string_view cutCoreOrigin,
     std::optional<GenreSettings> &cutGenreSettings, const std::function<bool()> &cancelled)
 {
     Transaction tx(scratch.db);
     Query rows(scratch.db, "SELECT segment,kind,id,owner,body FROM cut_incoming ORDER BY pos");
     RowId latestTrustSegment = -1;
     std::optional<RowId> latestGenreSegment;
+    struct CutArchiveManifest {
+        bool retired = false;
+        std::uint64_t count = 0;
+        std::string snapshot;
+        RowId segment = 0;
+    };
+    struct TaggedArchiveRow {
+        RecordKind kind;
+        RowId seq;
+        Bytes body;
+        auto operator<=>(const TaggedArchiveRow &) const = default;
+    };
+    struct LegacyArchiveRow {
+        std::string playlist;
+        RecordKind kind;
+        RowId seq;
+        Bytes body;
+        RowId segment;
+    };
+    struct CutHistoricalRow {
+        RecordKind kind;
+        RowId seq = 0;
+        Bytes rawBody;
+        Bytes payloadBytes;
+    };
+    struct CutHistoricalSection {
+        Carrier carrier = Carrier::Mlb;
+        RowId maxSegment = 0;
+        std::map<RowId, CutHistoricalRow> rowsBySeq;
+        std::set<std::string> definedIds;
+    };
+    std::map<std::string, CutArchiveManifest> latestArchiveManifest;
+    std::map<std::pair<std::string, std::string>, std::set<TaggedArchiveRow>> archiveSnapshotRows;
+    std::vector<LegacyArchiveRow> legacyArchiveRows;
+    std::map<std::pair<std::string, std::string>, CutHistoricalSection> cutHistoricalSections;
+    std::map<std::string, Bytes> cutWireExtById;
+    std::map<std::string, Bytes> cutPassageExtById;
+    std::map<std::string, std::vector<Bytes>> cutInertExtById;
+    std::map<std::string, std::pair<Carrier, Bytes>> cutPassageScopes;
+    std::map<std::pair<std::string, RowId>, Bytes> cutPassageRecords;
+    struct CutProposalHeaderKey {
+        Carrier carrier = Carrier::Mlb;
+        bool retired = false;
+        Bytes headerBytes;
+        std::optional<std::string> segment;
+    };
+    std::map<std::pair<std::string, std::string>, CutProposalHeaderKey> cutProposalHeaders;
+    std::map<std::tuple<std::string, std::string, RowId>, std::pair<std::string, Bytes>> cutProposalRows;
+    struct CutInertRowKey {
+        std::string playlist;
+        Carrier carrier = Carrier::Mlb;
+        RecordKind kind = Ext;
+        Bytes body;
+        bool operator==(const CutInertRowKey &) const = default;
+    };
+    std::map<std::pair<std::string, RowId>, CutInertRowKey> cutInertRows;
+    std::set<std::string> cutReferencedTargets;
+    std::map<std::string, Bytes> cutListens;
+    std::vector<std::pair<std::string, std::string>> cutListenWitnesses;
     while (rows.next()) {
         checkStop(cancelled);
         const auto seg = rows.integer(0);
@@ -1592,12 +1817,11 @@ void projectCutForStore(ScratchCompare &scratch, SurvivorStoreKind store,
             const auto body = decodeRecord(raw);
             const auto extName = textMember(body, "kind");
             if (extName == checkpointGenreSettingsKind) {
-                if (store == SurvivorStoreKind::Core) {
-                    if (latestGenreSegment && *latestGenreSegment == seg)
-                        fail(CoreErrorCode::Rejected, "Invalid checkpoint genre settings extension");
-                    cutGenreSettings = decodeCheckpointGenreSettings(body);
-                    latestGenreSegment = seg;
-                }
+                if (latestGenreSegment && *latestGenreSegment == seg)
+                    fail(CoreErrorCode::Rejected, "Invalid checkpoint genre settings extension");
+                const auto parsedGenre = decodeCheckpointGenreSettings(body);
+                if (store == SurvivorStoreKind::Core) cutGenreSettings = parsedGenre;
+                latestGenreSegment = seg;
                 continue;
             }
             if (extName == trustKind) {
@@ -1613,63 +1837,193 @@ void projectCutForStore(ScratchCompare &scratch, SurvivorStoreKind store,
                 }
                 continue;
             }
+            if (extName == archiveManifestKind) {
+                const auto parsed = validateArchiveManifest(body, CoreErrorCode::RecoveryRequired);
+                if (const auto it = latestArchiveManifest.find(parsed.playlist);
+                    it != latestArchiveManifest.end() && it->second.segment == seg)
+                    fail(CoreErrorCode::RecoveryRequired, "Duplicate archived section manifest in segment");
+                latestArchiveManifest[parsed.playlist] = {parsed.retired, parsed.count, parsed.snapshot, seg};
+                continue;
+            }
             if (extName == archiveKind) {
-                if (store == SurvivorStoreKind::Core) {
-                    const auto &about = items(member(body, "about"));
-                    const auto *payload = member(body, "value");
-                    if (about.size() == 1 && payload) {
-                        const auto *rowBytes = get<Bytes>(member(*payload, "body"));
-                        if (rowBytes) {
-                            const auto rowKind = recordKind(textMember(*payload, "record"));
-                            const auto seq = integerField(*payload, "sequence");
-                            write(scratch.db, "INSERT OR IGNORE INTO retired_row VALUES(0,?1,?2,?3,?4)",
-                                asText(about[0]), static_cast<RowId>(rowKind), seq, ByteView(*rowBytes));
-                        }
-                    }
+                std::string playlist;
+                std::optional<std::string> snap;
+                RecordKind recKind = Ext;
+                RowId seq = 0;
+                Bytes rowBytes;
+                validateArchiveRowFields(body, playlist, snap, recKind, seq, rowBytes,
+                    CoreErrorCode::RecoveryRequired);
+                if (snap) {
+                    archiveSnapshotRows[{playlist, *snap}].insert({recKind, seq, std::move(rowBytes)});
+                } else {
+                    legacyArchiveRows.push_back({playlist, recKind, seq, std::move(rowBytes), seg});
                 }
+                continue;
+            }
+            if (extName == historicalSectionKind) {
+                const auto playlist = std::string(recoveryOwner(body, "playlist"));
+                if (textMember(body, "class") != "private")
+                    fail(CoreErrorCode::RecoveryRequired, "Invalid recovery historical section class");
+                const auto &payload = recoveryMap(body, "value");
+                const auto dig = recoveryDigest(payload, "digest");
+                const auto format = recoveryCarrier(recoveryText(payload, "carrier"));
+                const auto recKind = recoveryRecordKind(recoveryText(payload, "record"));
+                const auto seq = integerField(payload, "sequence");
+                if (seq < 0)
+                    fail(CoreErrorCode::RecoveryRequired, "Invalid recovery historical section sequence");
+                const bool isHeader = (recKind == Header && format == Carrier::Mzt)
+                    || (recKind == Section && format == Carrier::Mlb);
+                if (!isHeader && (recKind < Occurrence || recKind > Binding))
+                    fail(CoreErrorCode::RecoveryRequired, "Invalid recovery historical section record kind");
+                const auto &rowBody = recoveryMap(payload, "body");
+                const auto rowRaw = encodeRecord(rowBody);
+                const auto payloadBytes = encodeRecord(payload);
+
+                const CutInertRowKey inertKey{playlist, format, recKind, rowRaw};
+                const auto [inertIt, inertInserted] = cutInertRows.try_emplace({dig, seq}, inertKey);
+                if (!inertInserted && !(inertIt->second == inertKey))
+                    fail(CoreErrorCode::RecoveryRequired, "Contradictory recovery historical section row");
+
+                const auto key = std::pair{dig, playlist};
+                auto [it, inserted] = cutHistoricalSections.try_emplace(key, CutHistoricalSection{format, seg, {}, {}});
+                auto &sec = it->second;
+                if (!inserted && sec.carrier != format)
+                    fail(CoreErrorCode::RecoveryRequired, "Recovery historical section mixes carrier formats");
+                sec.maxSegment = std::max(sec.maxSegment, seg);
+                const auto [rowIt, rowInserted] = sec.rowsBySeq.try_emplace(seq,
+                    CutHistoricalRow{recKind, seq, rowRaw, payloadBytes});
+                if (!rowInserted && (rowIt->second.kind != recKind || rowIt->second.rawBody != rowRaw))
+                    fail(CoreErrorCode::RecoveryRequired, "Contradictory recovery historical section row");
+                if (!isHeader) collectSectionRecordIds(recKind, rowBody, sec.definedIds);
+                continue;
+            }
+            if (extName == inertExtKind) {
+                if (recoveryOwner(body, "origin") != cutCoreOrigin)
+                    fail(CoreErrorCode::RecoveryRequired, "Recovery inert extension has another checkpoint origin");
+                if (textMember(body, "class") != "private")
+                    fail(CoreErrorCode::RecoveryRequired, "Invalid recovery inert extension class");
+                const auto &payload = recoveryMap(body, "value");
+                const auto dig = recoveryDigest(payload, "digest");
+                const auto format = recoveryPassageCarrier(recoveryText(payload, "carrier"));
+                const auto seq = integerField(payload, "sequence");
+                if (seq < 0)
+                    fail(CoreErrorCode::RecoveryRequired, "Invalid recovery inert extension sequence");
+                const auto &extBody = recoveryMap(payload, "body");
+                try {
+                    checkRecordShape(Ext, extBody, format, ValueProfile::Muzaiten);
+                    checkSemanticRecord(Ext, extBody);
+                } catch (const CodecError &error) {
+                    fail(CoreErrorCode::RecoveryRequired, std::string("Invalid recovery inert extension: ") + error.what());
+                }
+                const auto extId = std::string(textMember(extBody, "id"));
+                if (extId.empty())
+                    fail(CoreErrorCode::RecoveryRequired, "Invalid recovery inert extension identity");
+                recoveryIdentity(extId, "ext");
+                if (!isPortableConfigurationExt(extBody))
+                    fail(CoreErrorCode::RecoveryRequired, "Recovery inert extension must be a portable configuration");
+                const auto extRaw = encodeRecord(extBody);
+                const auto payloadBytes = encodeRecord(payload);
+                const CutInertRowKey inertKey{{}, format, Ext, extRaw};
+                const auto [it, inserted] = cutInertRows.try_emplace({dig, seq}, inertKey);
+                if (!inserted && !(it->second == inertKey))
+                    fail(CoreErrorCode::RecoveryRequired, "Contradictory recovery inert extension");
+                if (inserted) cutInertExtById[extId].push_back(extRaw);
+                write(scratch.db, R"(INSERT INTO inert_ext VALUES(0,?1,?2,?3)
+                    ON CONFLICT(side,digest,seq) DO UPDATE SET body=excluded.body)",
+                    dig, seq, ByteView(payloadBytes));
                 continue;
             }
             if (extName == passageKind) {
-                if (store == SurvivorStoreKind::Core) {
-                    const auto *payload = member(body, "value");
-                    if (payload) {
-                        const auto dig = textMember(*payload, "digest");
-                        const auto seq = integerField(*payload, "sequence");
-                        const auto encoded = encodeRecord(*payload);
-                        write(scratch.db, R"(INSERT INTO passage VALUES(0,?1,?2,?3)
-                            ON CONFLICT(side,digest,seq) DO UPDATE SET body=excluded.body)",
-                            dig, seq, ByteView(encoded));
+                if (recoveryOwner(body, "origin") != cutCoreOrigin)
+                    fail(CoreErrorCode::RecoveryRequired, "Recovery passage has another checkpoint origin");
+                const auto &payload = recoveryMap(body, "value");
+                const auto dig = recoveryDigest(payload, "digest");
+                const auto seq = integerField(payload, "sequence");
+                const auto format = recoveryPassageCarrier(recoveryText(payload, "carrier"));
+                const auto &scopeVal = recoveryMap(payload, "scope");
+                const auto &extBody = recoveryMap(payload, "body");
+                validateRecoveryPassageFields(format, seq, scopeVal, extBody, CoreErrorCode::RecoveryRequired);
+                const auto scopeBytes = encodeRecord(scopeVal);
+                const auto [scopeIt, scopeInserted] = cutPassageScopes.try_emplace(dig, std::pair{format, scopeBytes});
+                if (!scopeInserted && (scopeIt->second.first != format || scopeIt->second.second != scopeBytes))
+                    fail(CoreErrorCode::RecoveryRequired, "Recovery passage disagrees about its source scope");
+                const auto extRaw = encodeRecord(extBody);
+                const auto [recIt, recInserted] = cutPassageRecords.try_emplace({dig, seq}, extRaw);
+                if (!recInserted && recIt->second != extRaw)
+                    fail(CoreErrorCode::RecoveryRequired, "Recovery passage disagrees about its source record");
+                if (const auto extId = textMember(extBody, "id"); !extId.empty()) {
+                    const auto key = std::string(extId);
+                    auto [passIt, passInserted] = cutPassageExtById.try_emplace(key, extRaw);
+                    if (!passInserted && passIt->second != extRaw) {
+                        try {
+                            auto earlier = decodeRecord(passIt->second);
+                            auto incoming = decodeRecord(extRaw);
+                            joinImmutableRecord(Ext, earlier, incoming);
+                            passIt->second = encodeRecord(earlier);
+                        } catch (const CodecError &error) {
+                            fail(CoreErrorCode::RecoveryRequired,
+                                std::string("Contradictory recovery passage extension: ") + error.what());
+                        }
                     }
                 }
+                for (const auto &target : items(member(extBody, "about"))) {
+                    const auto targetId = asText(target);
+                    if (oneOf(prefix(targetId), "occurrence|version|revision|proposal|episode"))
+                        cutReferencedTargets.emplace(targetId);
+                }
+                const auto encoded = encodeRecord(payload);
+                write(scratch.db, "INSERT OR IGNORE INTO passage VALUES(0,?1,?2,?3)",
+                    dig, seq, ByteView(encoded));
+                write(scratch.db, "INSERT OR IGNORE INTO cut_passage_ext VALUES(?1,?2)",
+                    extKey(extBody), ByteView(extRaw));
                 continue;
             }
             if (extName == proposalKind) {
-                if (store == SurvivorStoreKind::Core) {
-                    const auto &about = items(member(body, "about"));
-                    const auto *payload = member(body, "value");
-                    if (about.size() == 1 && payload) {
-                        const auto dig = textMember(*payload, "digest");
-                        const auto seq = integerField(*payload, "sequence");
-                        const auto recKind = textMember(*payload, "record");
-                        const auto encoded = encodeRecord(*payload);
-                        write(scratch.db, R"(INSERT INTO proposal VALUES(0,?1,?2,?3,?4,?5)
-                            ON CONFLICT(side,playlist,digest,seq) DO UPDATE SET record_kind=excluded.record_kind,
-                            body=excluded.body)",
-                            asText(about[0]), dig, seq, recKind, ByteView(encoded));
+                const auto playlist = std::string(recoveryOwner(body, "playlist"));
+                const auto &payload = recoveryMap(body, "value");
+                const auto dig = recoveryDigest(payload, "digest");
+                const auto seq = integerField(payload, "sequence");
+                const auto recKind = std::string(recoveryText(payload, "record"));
+                const auto &recBody = recoveryMap(payload, "body");
+                const auto recBodyRaw = encodeRecord(recBody);
+                if (seq == -1) {
+                    if (recKind != "header")
+                        fail(CoreErrorCode::RecoveryRequired, "Invalid recovery proposal header");
+                    const auto propCarrier = recoveryCarrier(recoveryText(payload, "carrier"));
+                    const auto *retFlag = get<bool>(member(payload, "retired"));
+                    if (!retFlag)
+                        fail(CoreErrorCode::RecoveryRequired, "Invalid recovery proposal retired state");
+                    std::optional<std::string> segOpt;
+                    if (member(payload, "segment")) segOpt = recoveryDigest(payload, "segment");
+                    const CutProposalHeaderKey hdrKey{propCarrier, *retFlag, recBodyRaw, segOpt};
+                    const auto [hdrIt, hdrInserted] = cutProposalHeaders.try_emplace({playlist, dig}, hdrKey);
+                    if (!hdrInserted) {
+                        if (hdrIt->second.carrier != hdrKey.carrier || hdrIt->second.retired != hdrKey.retired
+                            || hdrIt->second.headerBytes != hdrKey.headerBytes)
+                            fail(CoreErrorCode::RecoveryRequired, "Contradictory recovery proposal header");
+                        if (hdrIt->second.segment != hdrKey.segment)
+                            fail(CoreErrorCode::RecoveryRequired, "Contradictory recovery proposal segment");
                     }
+                } else if (seq >= 0) {
+                    const auto rk = recoveryRecordKind(recKind);
+                    if (rk <= Section || rk >= Trailer)
+                        fail(CoreErrorCode::RecoveryRequired, "Invalid recovery proposal row");
+                    const auto [rowIt, rowInserted] = cutProposalRows.try_emplace(
+                        std::tuple{playlist, dig, seq}, std::pair{recKind, recBodyRaw});
+                    if (!rowInserted && (rowIt->second.first != recKind || rowIt->second.second != recBodyRaw))
+                        fail(CoreErrorCode::RecoveryRequired, "Contradictory recovery proposal row");
+                } else {
+                    fail(CoreErrorCode::RecoveryRequired, "Invalid recovery proposal row");
                 }
+                const auto encoded = encodeRecord(payload);
+                write(scratch.db, "INSERT OR IGNORE INTO proposal VALUES(0,?1,?2,?3,?4,?5)",
+                    playlist, dig, seq, recKind, ByteView(encoded));
                 continue;
             }
             if (extName == occurrenceKind) {
-                if (store == SurvivorStoreKind::History) {
-                    const auto &about = items(member(body, "about"));
-                    const auto occ = textMember(body, "value");
-                    if (about.size() == 1 && !occ.empty()) {
-                        write(scratch.db, R"(INSERT INTO listen_fallback VALUES(0,?1,?2)
-                            ON CONFLICT(side,listen_id) DO UPDATE SET occurrence=excluded.occurrence)",
-                            asText(about[0]), occ);
-                    }
-                }
+                auto [listenId, occId] = validateListenOccurrenceWitness(body, CoreErrorCode::RecoveryRequired);
+                cutReferencedTargets.insert(occId);
+                cutListenWitnesses.emplace_back(std::move(listenId), std::move(occId));
                 continue;
             }
             if (extName.starts_with(eventPrefix)) {
@@ -1691,33 +2045,633 @@ void projectCutForStore(ScratchCompare &scratch, SurvivorStoreKind store,
                 continue;
             }
             if (isRecoveryOrDeliveryExt(body)) continue;
+            for (const auto &target : items(member(body, "about"))) {
+                const auto targetId = asText(target);
+                if (oneOf(prefix(targetId), "occurrence|version|revision|proposal|episode"))
+                    cutReferencedTargets.emplace(targetId);
+            }
+            if (const auto extId = textMember(body, "id"); !extId.empty()) {
+                const auto extKeyStr = std::string(extId);
+                Bytes extBytes(raw.begin(), raw.end());
+                if (const auto it = cutWireExtById.find(extKeyStr);
+                    it != cutWireExtById.end() && it->second != extBytes) {
+                    auto earlier = decodeRecord(it->second);
+                    auto incoming = decodeRecord(extBytes);
+                    joinImmutableRecord(Ext, earlier, incoming);
+                    it->second = encodeRecord(earlier);
+                } else {
+                    cutWireExtById.emplace(extKeyStr, std::move(extBytes));
+                }
+            }
             if (store == SurvivorStoreKind::Core)
                 upsertFact(scratch.db, ScratchCompare::Cut, Ext, extKey(body), raw);
             continue;
         }
 
+        if (kind == Listen) {
+            const auto listenId = std::string(id);
+            Bytes listenBytes(raw.begin(), raw.end());
+            if (const auto it = cutListens.find(listenId); it != cutListens.end() && it->second != listenBytes) {
+                auto earlier = decodeRecord(it->second);
+                auto incoming = decodeRecord(listenBytes);
+                joinImmutableRecord(Listen, earlier, incoming);
+                it->second = encodeRecord(earlier);
+            } else {
+                cutListens.emplace(listenId, std::move(listenBytes));
+            }
+            const auto listenBody = decodeRecord(cutListens.at(listenId));
+            if (const auto occ = textMember(listenBody, "occurrence"); !occ.empty())
+                cutReferencedTargets.emplace(occ);
+        }
+        bool isRatingContextEvidence = false;
+        if (kind == Evidence) {
+            const auto evBody = decodeRecord(raw);
+            isRatingContextEvidence = textMember(evBody, "kind") == "rating-context/1";
+        }
         const bool historyOwned = kind == History || kind == Listen
-            || ((kind == Link || kind == Annotation
-                    || (kind == Evidence && textMember(decodeRecord(raw), "kind") != "rating-context/1"))
+            || ((kind == Link || kind == Annotation || (kind == Evidence && !isRatingContextEvidence))
                 && isCutHistoryOwner(scratch.db, std::string(owner)));
         if ((store == SurvivorStoreKind::History) != historyOwned) continue;
         upsertFact(scratch.db, ScratchCompare::Cut, kind, id, raw);
     }
 
-    if (store == SurvivorStoreKind::Core) {
-        // Fill retired_row from cut_last_active for older checkpoints that retired
-        // a section without emitting recovery-retired-section-row/1 records.
-        Query retiredSections(scratch.db, "SELECT playlist,body FROM section_row WHERE side=0 AND kind=?1",
-            static_cast<RowId>(Section));
-        while (retiredSections.next()) {
-            const auto playlist = retiredSections.text(0);
-            const auto header = decodeRecord(retiredSections.bytes(1));
-            const auto *retired = get<bool>(member(header, "retired"));
-            if (!retired || !*retired) continue;
-            Query already(scratch.db, "SELECT 1 FROM retired_row WHERE side=0 AND playlist=?1 LIMIT 1", playlist);
-            if (already.next()) continue;
-            write(scratch.db, R"(INSERT OR IGNORE INTO retired_row
-                SELECT 0,playlist,kind,seq,body FROM cut_last_active WHERE playlist=?1)", playlist);
+    // Validate the checkpoint cut unconditionally regardless of whether Core or
+    // History supplies the surviving database for comparison.
+    {
+        const auto stopFn = [&] { checkStop(cancelled); };
+        std::map<std::string, bool> cutSectionRetired;
+        std::map<std::string, Value> cutSectionHeaders;
+        {
+            Query sections(scratch.db, "SELECT playlist,body FROM section_row WHERE side=0 AND kind=?1",
+                static_cast<RowId>(Section));
+            while (sections.next()) {
+                stopFn();
+                const auto playlist = std::string(sections.text(0));
+                auto header = decodeRecord(sections.bytes(1));
+                const auto *retired = get<bool>(member(header, "retired"));
+                cutSectionRetired.emplace(playlist, retired && *retired);
+                cutSectionHeaders.emplace(playlist, std::move(header));
+            }
+        }
+
+        const auto isCutTargetHeld = [&](std::string_view target) -> bool {
+            const auto targetKind = prefix(target);
+            if (targetKind == "track")
+                return Query(scratch.db, "SELECT 1 FROM cut_track WHERE id=?1 LIMIT 1", target).next();
+            if (targetKind == "playlist")
+                return cutSectionRetired.contains(std::string(target));
+            if (targetKind == "ext") {
+                const auto targetStr = std::string(target);
+                return cutWireExtById.contains(targetStr) || cutInertExtById.contains(targetStr)
+                    || Query(scratch.db, "SELECT 1 FROM cut_passage_ext WHERE key=?1 LIMIT 1", target).next();
+            }
+            std::optional<RecordKind> recKind;
+            try {
+                recKind = recordKind(targetKind);
+            } catch (const CodecError &) {
+                return false;
+            }
+            return Query(scratch.db, "SELECT 1 FROM cut_incoming WHERE id=?1 AND kind=?2 LIMIT 1",
+                target, static_cast<RowId>(*recKind)).next();
+        };
+
+        // Validate every portable order proposal unit first so proposal coverage
+        // is verified before archive reconstruction and passage closure.
+        std::set<std::string> cutProposalCovered;
+        {
+            std::vector<std::pair<std::string, std::string>> cutProposals;
+            {
+                Query propKeys(scratch.db,
+                    "SELECT DISTINCT playlist,digest FROM proposal WHERE side=0 ORDER BY playlist,digest");
+                while (propKeys.next()) {
+                    stopFn();
+                    cutProposals.emplace_back(std::string(propKeys.text(0)), std::string(propKeys.text(1)));
+                }
+            }
+            for (const auto &[playlist, dig] : cutProposals) {
+                stopFn();
+                if (!cutSectionHeaders.contains(playlist))
+                    fail(CoreErrorCode::RecoveryRequired, "Recovery proposal needs a held playlist");
+                Query propRows(scratch.db, R"(SELECT seq,record_kind,body FROM proposal
+                    WHERE side=0 AND playlist=?1 AND digest=?2 ORDER BY seq)", playlist, dig);
+                if (!propRows.next() || propRows.integer(0) != -1 || propRows.text(1) != "header")
+                    fail(CoreErrorCode::RecoveryRequired, "Recovery proposal is missing its header");
+                const auto hdrPayload = decodeRecord(propRows.bytes(2));
+                const auto propCarrier = recoveryCarrier(recoveryText(hdrPayload, "carrier"));
+                const auto *retFlag = get<bool>(member(hdrPayload, "retired"));
+                if (!retFlag)
+                    fail(CoreErrorCode::RecoveryRequired, "Invalid recovery proposal retired state");
+                const auto &hdrBody = recoveryMap(hdrPayload, "body");
+
+                std::vector<HistoricalSectionRow> orderedProposal;
+                std::set<std::string> proposalIds;
+                while (propRows.next()) {
+                    stopFn();
+                    const auto seq = propRows.integer(0);
+                    const auto recKind = recoveryRecordKind(propRows.text(1));
+                    const auto rowPayload = decodeRecord(propRows.bytes(2));
+                    const auto &recBody = recoveryMap(rowPayload, "body");
+                    collectSectionRecordIds(recKind, recBody, proposalIds);
+                    orderedProposal.push_back({recKind, seq, encodeRecord(recBody)});
+                }
+                validatePortableProposal(propCarrier, playlist, textMember(cutSectionHeaders.at(playlist), "kind"),
+                    hdrBody, *retFlag, orderedProposal, stopFn, CoreErrorCode::RecoveryRequired, isCutTargetHeld);
+                cutProposalCovered.merge(proposalIds);
+            }
+        }
+
+        // Validate every authoritative section-archive manifest against the cut's
+        // section header, matched row count, canonical content digest, contiguous
+        // current positions, row shapes, and control coordinates before projecting
+        // any rows or reporting a relation.
+        std::map<std::string, bool> cutRetiredHasRows;
+        for (const auto &[playlist, manifest] : latestArchiveManifest) {
+            stopFn();
+            const auto secIt = cutSectionRetired.find(playlist);
+            if (secIt == cutSectionRetired.end())
+                fail(CoreErrorCode::RecoveryRequired, "Archived section has no held playlist");
+            const bool isRetired = secIt->second;
+            if (isRetired != manifest.retired)
+                fail(CoreErrorCode::RecoveryRequired, "Archived section manifest disagrees with playlist state");
+
+            std::vector<ArchiveSnapshotRow> orderedRows;
+            if (const auto rowIt = archiveSnapshotRows.find({playlist, manifest.snapshot});
+                rowIt != archiveSnapshotRows.end()) {
+                orderedRows.reserve(rowIt->second.size());
+                for (const auto &entry : rowIt->second)
+                    orderedRows.push_back({entry.kind, entry.seq, entry.body});
+            }
+            if (orderedRows.size() != manifest.count)
+                fail(CoreErrorCode::RecoveryRequired, "Archived section snapshot is incomplete or inconsistent");
+            sortArchiveSnapshotRows(orderedRows);
+            if (archiveSnapshotDigest(orderedRows) != manifest.snapshot)
+                fail(CoreErrorCode::RecoveryRequired, "Archived section snapshot digest mismatch");
+
+            std::vector<HistoricalSectionRow> unitRows;
+            unitRows.reserve(orderedRows.size());
+            for (const auto &entry : orderedRows)
+                unitRows.push_back({entry.kind, entry.seq, entry.body});
+            validateArchivedSectionRows(cutSectionHeaders.at(playlist), isRetired, unitRows,
+                stopFn, CoreErrorCode::RecoveryRequired, isCutTargetHeld);
+            if (isRetired) cutRetiredHasRows[playlist] = !orderedRows.empty();
+
+            for (const auto &entry : orderedRows) {
+                stopFn();
+                write(scratch.db, "INSERT OR IGNORE INTO retired_row VALUES(0,?1,?2,?3,?4)",
+                    playlist, static_cast<RowId>(entry.kind), entry.seq, ByteView(entry.body));
+            }
+        }
+
+        // Apply the same newest-segment-first legacy untagged row precedence and
+        // section retirement/reactivation transitions as own-library restore.
+        struct SectionStateEntry {
+            RowId segment = 0;
+            bool retired = false;
+        };
+        std::map<std::string, std::vector<SectionStateEntry>> cutSectionStates;
+        {
+            Query states(scratch.db, "SELECT playlist,segment,retired FROM cut_section_state ORDER BY playlist,pos");
+            while (states.next()) {
+                stopFn();
+                cutSectionStates[std::string(states.text(0))].push_back({states.integer(1), states.integer(2) != 0});
+            }
+        }
+        std::map<std::string, std::set<std::string>> standardActiveOccs;
+        {
+            Query activeRows(scratch.db, R"(SELECT playlist,body FROM section_row
+                WHERE side=0 AND kind IN (?1,?2))",
+                static_cast<RowId>(Occurrence), static_cast<RowId>(Former));
+            while (activeRows.next()) {
+                stopFn();
+                const auto playlist = std::string(activeRows.text(0));
+                if (const auto secIt = cutSectionRetired.find(playlist);
+                    secIt == cutSectionRetired.end() || secIt->second)
+                    continue;
+                const auto activeBody = decodeRecord(activeRows.bytes(1));
+                const auto occId = textMember(activeBody, "id");
+                if (!occId.empty()) standardActiveOccs[playlist].emplace(occId);
+            }
+        }
+
+        struct LegacyOccSeen {
+            RowId segment = 0;
+            std::string playlist;
+            RecordKind kind = Occurrence;
+            RowId seq = 0;
+            Bytes body;
+        };
+        struct LegacyCtrlSeen {
+            RowId segment = 0;
+            RecordKind kind = Version;
+            Bytes body;
+        };
+        std::map<std::string, LegacyOccSeen> legacyOccSeen;
+        std::map<std::pair<std::string, RowId>, LegacyCtrlSeen> legacyCtrlSeen;
+        std::map<std::string, std::vector<HistoricalSectionRow>> selectedLegacyRetired;
+        std::map<std::string, std::vector<ArchiveSnapshotRow>> selectedLegacyActiveFormers;
+
+        for (auto it = legacyArchiveRows.rbegin(); it != legacyArchiveRows.rend(); ++it) {
+            stopFn();
+            const auto &row = *it;
+            if (latestArchiveManifest.contains(row.playlist)) continue;
+            const auto secIt = cutSectionRetired.find(row.playlist);
+            if (secIt == cutSectionRetired.end())
+                fail(CoreErrorCode::RecoveryRequired, "Archived row has no held playlist");
+            const bool isRetired = secIt->second;
+            const auto stateIt = cutSectionStates.find(row.playlist);
+
+            if (!isRetired) {
+                if (row.kind != Former || row.seq != -1) continue;
+                if (stateIt != cutSectionStates.end()) {
+                    std::optional<bool> priorRetired;
+                    for (const auto &entry : stateIt->second) {
+                        if (entry.segment <= row.segment) priorRetired = entry.retired;
+                    }
+                    if (priorRetired && *priorRetired) continue;
+                }
+            } else {
+                if (stateIt != cutSectionStates.end()) {
+                    bool superseded = false;
+                    for (const auto &entry : stateIt->second) {
+                        if (entry.segment > row.segment && !entry.retired) {
+                            superseded = true;
+                            break;
+                        }
+                    }
+                    if (superseded) continue;
+                }
+                if ((row.kind == Former && row.seq != -1) || (row.kind != Former && row.seq < 0))
+                    fail(CoreErrorCode::RecoveryRequired, "Invalid archived section row position");
+            }
+
+            Value rowVal;
+            try {
+                rowVal = decodeRecord(row.body);
+                checkRecordShape(row.kind, rowVal, Carrier::Mzt, ValueProfile::Muzaiten);
+                checkSemanticRecord(row.kind, rowVal);
+            } catch (const CodecError &) {
+                fail(CoreErrorCode::RecoveryRequired, "Invalid archived section row body");
+            } catch (const Failure &failure) {
+                if (failure.error.code == CoreErrorCode::Cancelled) throw;
+                fail(CoreErrorCode::RecoveryRequired, failure.error.detail);
+            }
+
+            if (row.kind == Occurrence || row.kind == Former) {
+                const auto occId = std::string(textMember(rowVal, "id"));
+                if (occId.empty())
+                    fail(CoreErrorCode::RecoveryRequired, "Invalid archived occurrence identifier");
+                if (!isRetired) {
+                    if (const auto stdIt = standardActiveOccs.find(row.playlist);
+                        stdIt != standardActiveOccs.end() && stdIt->second.contains(occId))
+                        continue;
+                }
+                if (const auto seen = legacyOccSeen.find(occId); seen != legacyOccSeen.end()) {
+                    if (seen->second.segment > row.segment) continue;
+                    if (seen->second.playlist != row.playlist || seen->second.kind != row.kind
+                        || seen->second.seq != row.seq || seen->second.body != row.body)
+                        fail(CoreErrorCode::RecoveryRequired, "Contradictory archived occurrence");
+                    continue;
+                }
+                legacyOccSeen.emplace(occId, LegacyOccSeen{row.segment, row.playlist, row.kind, row.seq, row.body});
+            } else {
+                const auto ctrlKey = std::pair{row.playlist, row.seq};
+                if (const auto seen = legacyCtrlSeen.find(ctrlKey); seen != legacyCtrlSeen.end()) {
+                    if (seen->second.segment > row.segment) continue;
+                    if (seen->second.kind != row.kind || seen->second.body != row.body)
+                        fail(CoreErrorCode::RecoveryRequired, "Contradictory archived order history");
+                    continue;
+                }
+                legacyCtrlSeen.emplace(ctrlKey, LegacyCtrlSeen{row.segment, row.kind, row.body});
+            }
+
+            if (isRetired) {
+                selectedLegacyRetired[row.playlist].push_back({row.kind, row.seq, row.body});
+            } else {
+                selectedLegacyActiveFormers[row.playlist].push_back({row.kind, row.seq, row.body});
+            }
+        }
+
+        for (auto &[playlist, legacyFormers] : selectedLegacyActiveFormers) {
+            stopFn();
+            const auto &headerBody = cutSectionHeaders.at(playlist);
+            const auto *sources = member(headerBody, "sources");
+            const auto *srcArr = (sources && !marked(sources) && !std::holds_alternative<std::monostate>(sources->data))
+                ? get<Value::Array>(sources) : nullptr;
+            std::vector<ArchiveSnapshotRow> kept;
+            for (auto &entry : legacyFormers) {
+                const auto body = decodeRecord(entry.body);
+                if (const auto *src = member(member(body, "source"), "source");
+                    src && !marked(src) && !std::holds_alternative<std::monostate>(src->data)) {
+                    const auto *n = get<std::uint64_t>(src);
+                    if (!n || !srcArr || *n >= srcArr->size()) continue;
+                }
+                kept.push_back(std::move(entry));
+            }
+            if (kept.empty()) continue;
+            sortArchiveSnapshotRows(kept);
+            std::vector<HistoricalSectionRow> unitRows;
+            unitRows.reserve(kept.size());
+            for (const auto &entry : kept) unitRows.push_back({entry.kind, entry.seq, entry.body});
+            validateArchivedSectionRows(headerBody, false, unitRows, stopFn,
+                CoreErrorCode::RecoveryRequired, isCutTargetHeld);
+            for (const auto &entry : kept) {
+                stopFn();
+                write(scratch.db, "INSERT OR IGNORE INTO retired_row VALUES(0,?1,?2,?3,?4)",
+                    playlist, static_cast<RowId>(entry.kind), entry.seq, ByteView(entry.body));
+            }
+        }
+
+        // Reconcile both rowless and partial pre-manifest retired playlists
+        // against verified active ancestor sections using the same identity and
+        // source-coordinate rules as own-library restore.
+        for (const auto &[playlist, isRetired] : cutSectionRetired) {
+            stopFn();
+            if (latestArchiveManifest.contains(playlist) || !isRetired) continue;
+            std::vector<LegacyActiveAncestor> activeAncestors;
+            {
+                Query ancSecs(scratch.db, R"(SELECT section_id,header FROM cut_ancestor_section
+                    WHERE playlist=?1 AND retired=0 ORDER BY section_id DESC)", playlist);
+                while (ancSecs.next()) {
+                    stopFn();
+                    LegacyActiveAncestor anc;
+                    anc.header = decodeRecord(ancSecs.bytes(1));
+                    Query ancRows(scratch.db, R"(SELECT kind,row_id,body FROM cut_ancestor_row
+                        WHERE section_id=?1 ORDER BY seq)", ancSecs.integer(0));
+                    while (ancRows.next()) {
+                        stopFn();
+                        const auto rk = static_cast<RecordKind>(ancRows.integer(0));
+                        const auto raw = ancRows.bytes(2);
+                        RetiredSourceRow entry{rk, std::string(ancRows.text(1)), {raw.begin(), raw.end()}};
+                        if (rk == Occurrence) anc.occurrences.push_back(std::move(entry));
+                        else if (rk == Former) anc.formers.push_back(std::move(entry));
+                        else anc.controls.push_back(std::move(entry));
+                    }
+                    activeAncestors.push_back(std::move(anc));
+                }
+            }
+            std::vector<HistoricalSectionRow> unitRows;
+            if (const auto it = selectedLegacyRetired.find(playlist); it != selectedLegacyRetired.end())
+                unitRows = std::move(it->second);
+            auto &cutHeader = cutSectionHeaders.at(playlist);
+            const bool headerChanged = reconstructLegacyRetiredArchive(playlist, cutHeader, unitRows,
+                activeAncestors, cutReferencedTargets, cutProposalCovered, stopFn,
+                CoreErrorCode::RecoveryRequired, isCutTargetHeld);
+            if (headerChanged) {
+                const auto updatedHeader = encodeRecord(cutHeader);
+                write(scratch.db, "UPDATE section_row SET body=?2 WHERE side=0 AND playlist=?1 AND kind=?3",
+                    playlist, ByteView(updatedHeader), static_cast<RowId>(Section));
+            }
+            cutRetiredHasRows[playlist] = !unitRows.empty();
+            for (const auto &entry : unitRows) {
+                stopFn();
+                write(scratch.db, "INSERT OR IGNORE INTO retired_row VALUES(0,?1,?2,?3,?4)",
+                    playlist, static_cast<RowId>(entry.kind), entry.seq, ByteView(entry.body));
+            }
+        }
+
+        std::set<std::string> cutCovered = cutProposalCovered;
+        std::set<std::string> cutHeldOccurrences;
+        {
+            Query secRows(scratch.db, "SELECT kind,body FROM section_row WHERE side=0 AND kind<>?1",
+                static_cast<RowId>(Section));
+            while (secRows.next()) {
+                stopFn();
+                const auto rk = static_cast<RecordKind>(secRows.integer(0));
+                const auto decoded = decodeRecord(secRows.bytes(1));
+                collectSectionRecordIds(rk, decoded, cutCovered);
+                if (rk == Occurrence || rk == Former) {
+                    if (const auto occId = textMember(decoded, "id"); !occId.empty())
+                        cutHeldOccurrences.emplace(occId);
+                }
+            }
+            Query retRows(scratch.db, "SELECT kind,body FROM retired_row WHERE side=0");
+            while (retRows.next()) {
+                stopFn();
+                const auto rk = static_cast<RecordKind>(retRows.integer(0));
+                const auto decoded = decodeRecord(retRows.bytes(1));
+                collectSectionRecordIds(rk, decoded, cutCovered);
+                if (rk == Occurrence || rk == Former) {
+                    if (const auto occId = textMember(decoded, "id"); !occId.empty())
+                        cutHeldOccurrences.emplace(occId);
+                }
+            }
+        }
+
+        {
+            std::map<std::string, std::string> checkedListenWitnesses;
+            for (const auto &[listenId, occId] : cutListenWitnesses) {
+                stopFn();
+                const auto listenIt = cutListens.find(listenId);
+                if (listenIt == cutListens.end())
+                    fail(CoreErrorCode::RecoveryRequired, "Recovery occurrence has no held listen");
+                const auto listenBody = decodeRecord(listenIt->second);
+                const auto *standard = member(listenBody, "occurrence");
+                if (standard && !marked(standard) && asText(*standard) != occId)
+                    fail(CoreErrorCode::RecoveryRequired, "Recovery occurrence disagrees with the standard listen");
+                if (!cutHeldOccurrences.contains(occId))
+                    fail(CoreErrorCode::RecoveryRequired, "Recovery occurrence has no held place");
+                const auto [seenIt, seenInserted] = checkedListenWitnesses.try_emplace(listenId, occId);
+                if (!seenInserted && seenIt->second != occId)
+                    fail(CoreErrorCode::RecoveryRequired, "Recovery listen has contradictory occurrence witnesses");
+                if (store == SurvivorStoreKind::History) {
+                    write(scratch.db, "INSERT OR IGNORE INTO listen_fallback VALUES(0,?1,?2)",
+                        listenId, occId);
+                }
+            }
+        }
+
+        for (const auto &[key, sec] : cutHistoricalSections) {
+            stopFn();
+            if (!cutSectionHeaders.contains(key.second))
+                fail(CoreErrorCode::RecoveryRequired, "Recovery historical section needs a held playlist");
+            std::vector<HistoricalSectionRow> ordered;
+            ordered.reserve(sec.rowsBySeq.size());
+            for (const auto &[seq, row] : sec.rowsBySeq)
+                ordered.push_back({row.kind, seq, row.rawBody});
+            if (ordered.empty()
+                || textMember(decodeRecord(ordered.front().body), "kind") != textMember(cutSectionHeaders.at(key.second), "kind"))
+                fail(CoreErrorCode::RecoveryRequired, "Recovery historical section header disagrees with playlist kind");
+            validateHistoricalSection(sec.carrier, key.second, ordered, stopFn,
+                CoreErrorCode::RecoveryRequired, isCutTargetHeld);
+        }
+
+        std::set<std::string> cutNeededSectionTargets;
+        std::set<std::pair<Carrier, std::string>> visitedCutWireExt;
+        std::set<std::pair<Carrier, std::string>> visitedCutInertExt;
+        std::set<std::pair<Carrier, std::string>> visitedCutPassageExt;
+        for (const auto &[extId, passRaw] : cutPassageExtById) {
+            if (const auto wireIt = cutWireExtById.find(extId);
+                wireIt != cutWireExtById.end() && wireIt->second != passRaw) {
+                try {
+                    auto earlier = decodeRecord(wireIt->second);
+                    auto incoming = decodeRecord(passRaw);
+                    joinImmutableRecord(Ext, earlier, incoming);
+                } catch (const CodecError &error) {
+                    fail(CoreErrorCode::RecoveryRequired,
+                        std::string("Contradictory recovery passage extension: ") + error.what());
+                }
+            }
+        }
+        std::function<void(Carrier, const Value &)> checkCutExt = [&](Carrier passageCarrier, const Value &extBody) {
+            for (const auto &targetVal : items(member(extBody, "about"))) {
+                stopFn();
+                const auto target = std::string(asText(targetVal));
+                const auto kind = prefix(target);
+                if (!carrierRequiresTarget(passageCarrier, kind)) continue;
+                if (oneOf(kind, "occurrence|version|revision|proposal|episode")) {
+                    cutNeededSectionTargets.insert(target);
+                    continue;
+                }
+                if (kind == "ext") {
+                    bool found = false;
+                    if (const auto wireIt = cutWireExtById.find(target); wireIt != cutWireExtById.end()) {
+                        found = true;
+                        if (visitedCutWireExt.emplace(passageCarrier, target).second)
+                            checkCutExt(passageCarrier, decodeRecord(wireIt->second));
+                    }
+                    if (const auto inertIt = cutInertExtById.find(target);
+                        inertIt != cutInertExtById.end() && !inertIt->second.empty()) {
+                        found = true;
+                        if (visitedCutInertExt.emplace(passageCarrier, target).second) {
+                            for (const auto &rawBody : inertIt->second)
+                                checkCutExt(passageCarrier, decodeRecord(rawBody));
+                        }
+                    }
+                    Query passExt(scratch.db, "SELECT body FROM cut_passage_ext WHERE key=?1 LIMIT 1", target);
+                    if (passExt.next()) {
+                        found = true;
+                        const auto raw = passExt.bytes(0);
+                        const Bytes copy(raw.begin(), raw.end());
+                        if (visitedCutPassageExt.emplace(passageCarrier, target).second)
+                            checkCutExt(passageCarrier, decodeRecord(copy));
+                    }
+                    if (!found) {
+                        fail(CoreErrorCode::RecoveryRequired,
+                            "Checkpoint cut extension targets an extension absent from the checkpoint");
+                    }
+                    continue;
+                }
+                if (kind == "playlist") {
+                    if (!cutSectionRetired.contains(target))
+                        fail(CoreErrorCode::RecoveryRequired,
+                            "Checkpoint cut extension targets a playlist absent from the checkpoint");
+                    continue;
+                }
+                if (kind == "track") {
+                    if (!Query(scratch.db, "SELECT 1 FROM cut_track WHERE id=?1 LIMIT 1", target).next())
+                        fail(CoreErrorCode::RecoveryRequired,
+                            "Checkpoint cut extension targets a track absent from the checkpoint");
+                    continue;
+                }
+                std::optional<RecordKind> recKind;
+                try {
+                    recKind = recordKind(kind);
+                } catch (const CodecError &) {
+                    recKind.reset();
+                }
+                if (!recKind || !Query(scratch.db, "SELECT 1 FROM cut_incoming WHERE id=?1 AND kind=?2 LIMIT 1",
+                        target, static_cast<RowId>(*recKind)).next()) {
+                    fail(CoreErrorCode::RecoveryRequired,
+                        "Checkpoint cut extension targets a record absent from the checkpoint");
+                }
+            }
+        };
+        {
+            Query passageRows(scratch.db, "SELECT body FROM passage WHERE side=0 ORDER BY digest,seq");
+            while (passageRows.next()) {
+                stopFn();
+                const auto payload = decodeRecord(passageRows.bytes(0));
+                const auto passageCarrier = recoveryPassageCarrier(recoveryText(payload, "carrier"));
+                const auto &extBody = recoveryMap(payload, "body");
+                if (const auto extId = textMember(extBody, "id"); !extId.empty())
+                    visitedCutPassageExt.emplace(passageCarrier, std::string(extId));
+                checkCutExt(passageCarrier, extBody);
+            }
+        }
+
+        std::set<std::string> cutUncovered;
+        for (const auto &target : cutNeededSectionTargets) {
+            if (!cutCovered.contains(target)) cutUncovered.insert(target);
+        }
+        if (!cutUncovered.empty() && !cutHistoricalSections.empty()) {
+            using HistKey = std::pair<std::string, std::string>;
+            std::vector<HistKey> orderedKeys;
+            orderedKeys.reserve(cutHistoricalSections.size());
+            for (const auto &[key, _] : cutHistoricalSections) orderedKeys.push_back(key);
+            std::ranges::sort(orderedKeys, [&](const HistKey &a, const HistKey &b) {
+                const auto &sa = cutHistoricalSections.at(a);
+                const auto &sb = cutHistoricalSections.at(b);
+                if (sa.maxSegment != sb.maxSegment) return sa.maxSegment > sb.maxSegment;
+                return a < b;
+            });
+            for (const auto &key : orderedKeys) {
+                stopFn();
+                if (cutUncovered.empty()) break;
+                const auto &sec = cutHistoricalSections.at(key);
+                bool coversNeeded = false;
+                for (const auto &recId : sec.definedIds) {
+                    if (cutUncovered.contains(recId)) {
+                        coversNeeded = true;
+                        break;
+                    }
+                }
+                if (!coversNeeded) continue;
+                for (const auto &[seq, row] : sec.rowsBySeq) {
+                    write(scratch.db, R"(INSERT INTO historical_section VALUES(0,?1,?2,?3,?4,?5)
+                        ON CONFLICT(side,digest,seq) DO UPDATE SET playlist=excluded.playlist,
+                        record_kind=excluded.record_kind,body=excluded.body)",
+                        key.second, key.first, seq, recordName(row.kind), ByteView(row.payloadBytes));
+                }
+                for (const auto &recId : sec.definedIds) cutUncovered.erase(recId);
+            }
+        }
+        if (!cutUncovered.empty()) {
+            // Verified standard active ancestor sections from earlier segments
+            // satisfy passage closure with the same eligibility as own-library restore.
+            Query ancSecs(scratch.db, R"(SELECT section_id,playlist,header FROM cut_ancestor_section
+                WHERE retired=0 ORDER BY section_id DESC)");
+            while (ancSecs.next() && !cutUncovered.empty()) {
+                stopFn();
+                const auto ancPlaylist = std::string(ancSecs.text(1));
+                const auto hdrIt = cutSectionHeaders.find(ancPlaylist);
+                if (hdrIt == cutSectionHeaders.end()) continue;
+                const auto ancHeaderView = ancSecs.bytes(2);
+                const Bytes ancHeaderRaw(ancHeaderView.begin(), ancHeaderView.end());
+                const auto ancHeader = decodeRecord(ancHeaderRaw);
+                if (textMember(ancHeader, "kind") != textMember(hdrIt->second, "kind")) continue;
+                if (cutSectionRetired.at(ancPlaylist) && !cutRetiredHasRows[ancPlaylist]
+                    && textMember(hdrIt->second, "revision") == textMember(ancHeader, "revision"))
+                    continue;
+
+                std::vector<HistoricalSectionRow> ancRows;
+                ancRows.push_back({Section, 0, ancHeaderRaw});
+                std::set<std::string> ancIds;
+                Query ancRowQuery(scratch.db, R"(SELECT seq,kind,body FROM cut_ancestor_row
+                    WHERE section_id=?1 ORDER BY seq)", ancSecs.integer(0));
+                while (ancRowQuery.next()) {
+                    stopFn();
+                    const auto rk = static_cast<RecordKind>(ancRowQuery.integer(1));
+                    const auto raw = ancRowQuery.bytes(2);
+                    const Bytes bodyBytes(raw.begin(), raw.end());
+                    collectSectionRecordIds(rk, decodeRecord(bodyBytes), ancIds);
+                    ancRows.push_back({rk, ancRowQuery.integer(0) + 1, bodyBytes});
+                }
+                bool coversNeeded = false;
+                for (const auto &recId : ancIds) {
+                    if (cutUncovered.contains(recId)) {
+                        coversNeeded = true;
+                        break;
+                    }
+                }
+                if (!coversNeeded) continue;
+                validateHistoricalSection(Carrier::Mlb, ancPlaylist, ancRows, stopFn,
+                    CoreErrorCode::RecoveryRequired, isCutTargetHeld);
+                for (const auto &recId : ancIds) cutUncovered.erase(recId);
+            }
+        }
+        if (!cutUncovered.empty()) {
+            fail(CoreErrorCode::RecoveryRequired,
+                "Checkpoint cut extension targets a section record absent from the checkpoint");
         }
     }
     tx.commit();
@@ -1729,11 +2683,117 @@ void collectCoreSurvivor(const Database &core, int version, ScratchCompare &scra
 {
     if (version >= genreSettingsSchemaVersion)
         survGenreSettings = readGenreSettings(core);
+    const auto stopFn = [&] { checkStop(cancelled); };
     Transaction tx(scratch.db);
+
+    // Collect sections first so top-level extension retention uses only standard
+    // wire places and controls (excluding archived private formers and retired rows),
+    // matching CheckpointInventory's effective projection.
+    std::set<std::string> survCoveredTargets;
+    if (version >= playlistSchemaVersion) {
+        const auto sectionSql = version >= queueSchemaVersion
+            ? R"(SELECT p.playlist_rid,i.public_id,p.retired,p.header,
+                q.role,q.queue_key,q.name,q.current_index,q.play_next_index,q.source_kind,q.source_playlist,
+                q.source_name,q.saved_at,q.ring_seq,q.radio_session,p.kind
+                FROM playlist p JOIN identity i ON i.rid=p.playlist_rid LEFT JOIN ops_queue_doc q USING(playlist_rid))"
+            : R"(SELECT p.playlist_rid,i.public_id,p.retired,p.header,
+                NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,p.kind
+                FROM playlist p JOIN identity i ON i.rid=p.playlist_rid)";
+        Query sections(core, sectionSql);
+        while (sections.next()) {
+            stopFn();
+            const auto row = sections.integer(0);
+            const auto playlist = std::string(sections.text(1));
+            const bool retired = sections.integer(2) != 0;
+            auto header = portableBundleSection(decodeRecord(sections.bytes(3)), retired);
+            if (textMember(header, "kind") != sections.text(15))
+                fail(CoreErrorCode::RecoveryRequired, "Playlist document kind disagrees with its header");
+            addQueueMetadata(header, sections);
+            const auto headerBytes = encodeRecord(header);
+            write(scratch.db, "INSERT INTO section_row VALUES(1,?1,?2,0,'',?3)",
+                playlist, static_cast<RowId>(Section), ByteView(headerBytes));
+            write(scratch.db, "INSERT OR IGNORE INTO surv_wire_target VALUES(?1)", playlist);
+
+            if (retired) {
+                Query places(core, R"(SELECT o.current,o.place,i.public_id,o.body
+                    FROM occurrence o JOIN identity i ON i.rid=o.occurrence_rid WHERE o.playlist_rid=?1)", row);
+                while (places.next()) {
+                    stopFn();
+                    const auto kind = places.integer(0) ? Occurrence : Former;
+                    const auto occId = places.text(2);
+                    const auto rawBody = places.bytes(3);
+                    Value occBody;
+                    try {
+                        occBody = decodeRecord(rawBody);
+                    } catch (const CodecError &error) {
+                        fail(CoreErrorCode::RecoveryRequired,
+                            std::string("Invalid playlist occurrence body: ") + error.what());
+                    }
+                    if (occId.empty() || textMember(occBody, "id") != occId)
+                        fail(CoreErrorCode::RecoveryRequired, "Playlist occurrence body disagrees with its identity");
+                    survCoveredTargets.emplace(occId);
+                    write(scratch.db, "INSERT OR IGNORE INTO retired_row VALUES(1,?1,?2,?3,?4)",
+                        playlist, static_cast<RowId>(kind), places.null(1) ? RowId(-1) : places.integer(1), rawBody);
+                }
+                Query revisions(core, "SELECT seq,kind,body,record_id FROM playlist_history WHERE playlist_rid=?1", row);
+                while (revisions.next()) {
+                    stopFn();
+                    const auto kind = recordKind(revisions.text(1));
+                    const auto rawBody = revisions.bytes(2);
+                    if (!revisions.null(3)) survCoveredTargets.emplace(revisions.text(3));
+                    if (kind == Trace) collectSectionRecordIds(Trace, decodeRecord(rawBody), survCoveredTargets);
+                    write(scratch.db, "INSERT OR IGNORE INTO retired_row VALUES(1,?1,?2,?3,?4)",
+                        playlist, static_cast<RowId>(kind), revisions.integer(0), rawBody);
+                }
+            } else {
+                const auto part = partitionActiveSectionRows(core, row, header, stopFn);
+                for (const auto &placeRow : part.wirePlaces) {
+                    write(scratch.db, "INSERT OR IGNORE INTO surv_wire_target VALUES(?1)", placeRow.id);
+                    survCoveredTargets.insert(placeRow.id);
+                    write(scratch.db, "INSERT INTO section_row VALUES(1,?1,?2,?3,?4,?5)",
+                        playlist, static_cast<RowId>(placeRow.kind), placeRow.seq,
+                        placeRow.kind == Former ? std::string_view(placeRow.id) : std::string_view{},
+                        ByteView(placeRow.body));
+                }
+                for (const auto &formerRow : part.archivedFormers) {
+                    survCoveredTargets.insert(formerRow.id);
+                    write(scratch.db, "INSERT OR IGNORE INTO retired_row VALUES(1,?1,?2,-1,?3)",
+                        playlist, static_cast<RowId>(Former), ByteView(formerRow.body));
+                }
+                for (const auto &ctrlRow : part.wireControls) {
+                    if (!ctrlRow.id.empty()) {
+                        write(scratch.db, "INSERT OR IGNORE INTO surv_wire_target VALUES(?1)", ctrlRow.id);
+                        survCoveredTargets.insert(ctrlRow.id);
+                    }
+                    if (ctrlRow.kind == Trace) {
+                        const auto body = decodeRecord(ctrlRow.body);
+                        for (const auto &episode : items(member(body, "episodes"))) {
+                            if (const auto epId = textMember(episode, "id"); !epId.empty()) {
+                                write(scratch.db, "INSERT OR IGNORE INTO surv_wire_target VALUES(?1)", epId);
+                                survCoveredTargets.emplace(epId);
+                            }
+                        }
+                    }
+                    write(scratch.db, "INSERT INTO section_row VALUES(1,?1,?2,?3,'',?4)",
+                        playlist, static_cast<RowId>(ctrlRow.kind), ctrlRow.seq, ByteView(ctrlRow.body));
+                }
+            }
+        }
+    }
+
+    {
+        Query tracks(core, R"(SELECT DISTINCT i.public_id FROM ext_about a JOIN track t ON t.track_rid=a.target_rid
+            JOIN identity i ON i.rid=t.track_rid)");
+        while (tracks.next()) {
+            stopFn();
+            write(scratch.db, "INSERT OR IGNORE INTO surv_wire_target VALUES(?1)", tracks.text(0));
+        }
+    }
+
     Query records(core, R"(SELECT r.kind,i.public_id,r.body FROM record r
         CROSS JOIN identity i ON i.rid=r.rid ORDER BY r.rid)");
     while (records.next()) {
-        checkStop(cancelled);
+        stopFn();
         const auto kind = recordKind(records.text(0));
         if (kind <= Header || kind >= Section) continue;
         const auto id = records.text(1);
@@ -1745,129 +2805,196 @@ void collectCoreSurvivor(const Database &core, int version, ScratchCompare &scra
         if (kind == Ext) {
             const auto body = decodeRecord(raw);
             if (isRecoveryOrDeliveryExt(body)) continue;
-            // Match CheckpointInventory's target pruning when Core has not advanced
-            // beyond the cut so pre-cut unheld-target extensions do not look divergent.
             const auto key = extKey(body);
-            bool hasUnheldCrossTarget = false;
-            for (const auto &target : items(member(body, "about"))) {
-                const auto t = asText(target);
-                if (t.starts_with("listener_") || t.starts_with("origin_")
-                    || t.starts_with("edit_") || t.starts_with("run_")) continue;
-                const bool inCut = Query(scratch.db, "SELECT 1 FROM cut_target WHERE id=?1", t).next();
-                const bool inCore = Query(core, R"(SELECT 1 FROM identity i
-                    WHERE i.public_id=?1 AND (
-                        EXISTS(SELECT 1 FROM record r WHERE r.rid=i.rid)
-                        OR EXISTS(SELECT 1 FROM playlist p WHERE p.playlist_rid=i.rid)
-                        OR EXISTS(SELECT 1 FROM occurrence o WHERE o.occurrence_rid=i.rid)
-                        OR EXISTS(SELECT 1 FROM track tk WHERE tk.track_rid=i.rid)
-                    ))", t).next();
-                if (!inCut && !inCore) hasUnheldCrossTarget = true;
-            }
-            if (hasUnheldCrossTarget && survivorFrontier <= cutCoreFrontier) {
-                const bool inCutFact = Query(scratch.db, "SELECT 1 FROM fact WHERE side=0 AND kind=?1 AND key=?2",
-                    static_cast<RowId>(Ext), key).next();
-                if (!inCutFact) continue;
-            }
             upsertFact(scratch.db, ScratchCompare::Survivor, Ext, key, raw);
+            for (const auto &target : items(member(body, "about")))
+                write(scratch.db, "INSERT OR IGNORE INTO surv_ext_target VALUES(?1,?2)", key, asText(target));
             continue;
         }
         upsertFact(scratch.db, ScratchCompare::Survivor, kind, id, raw);
     }
 
+    // Match CheckpointInventory's recursive extension pruning when Core has not
+    // advanced beyond the cut, and suppress pre-cut extension bodies already
+    // protected identically as portable passages even after unrelated Core edits.
+    if (survivorFrontier <= cutCoreFrontier) {
+        scratch.db.exec(R"(WITH RECURSIVE missing(key) AS (
+            SELECT e.key FROM surv_ext_target e WHERE
+                e.target NOT GLOB 'listener_*' AND e.target NOT GLOB 'origin_*'
+                AND e.target NOT GLOB 'edit_*' AND e.target NOT GLOB 'run_*'
+                AND NOT EXISTS(SELECT 1 FROM fact f WHERE f.side=1 AND f.key=e.target)
+                AND NOT EXISTS(SELECT 1 FROM surv_wire_target w WHERE w.id=e.target)
+                AND NOT EXISTS(SELECT 1 FROM cut_target c WHERE c.id=e.target)
+            UNION SELECT e.key FROM surv_ext_target e JOIN missing m ON e.target=m.key
+        ) DELETE FROM fact WHERE side=1 AND kind=17 AND key IN (SELECT key FROM missing)
+            AND NOT EXISTS(SELECT 1 FROM fact c WHERE c.side=0 AND c.kind=17 AND c.key=fact.key))");
+    }
+    scratch.db.exec(R"(DELETE FROM fact WHERE side=1 AND kind=17
+        AND NOT EXISTS(SELECT 1 FROM fact c WHERE c.side=0 AND c.kind=17 AND c.key=fact.key)
+        AND EXISTS(SELECT 1 FROM cut_passage_ext p WHERE p.key=fact.key AND p.body=fact.body))");
+
     Query trust(core, R"(SELECT i.public_id,t.basis FROM principal_trust t
         JOIN identity i ON t.origin_rid=i.rid ORDER BY i.public_id,t.basis)");
     while (trust.next()) {
-        checkStop(cancelled);
+        stopFn();
         write(scratch.db, "INSERT OR IGNORE INTO trust_entry VALUES(1,?1,?2)", trust.text(0), trust.text(1));
-    }
-
-    if (version >= playlistSchemaVersion) {
-        const auto sectionSql = version >= queueSchemaVersion
-            ? R"(SELECT p.playlist_rid,i.public_id,p.retired,p.header,
-                q.role,q.queue_key,q.name,q.current_index,q.play_next_index,q.source_kind,q.source_playlist,
-                q.source_name,q.saved_at,q.ring_seq,q.radio_session
-                FROM playlist p JOIN identity i ON i.rid=p.playlist_rid LEFT JOIN ops_queue_doc q USING(playlist_rid))"
-            : R"(SELECT p.playlist_rid,i.public_id,p.retired,p.header,
-                NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL
-                FROM playlist p JOIN identity i ON i.rid=p.playlist_rid)";
-        Query sections(core, sectionSql);
-        while (sections.next()) {
-            checkStop(cancelled);
-            const auto row = sections.integer(0);
-            const auto playlist = sections.text(1);
-            const bool retired = sections.integer(2) != 0;
-            auto header = portableBundleSection(decodeRecord(sections.bytes(3)), retired);
-            addQueueMetadata(header, sections);
-            const auto headerBytes = encodeRecord(header);
-            write(scratch.db, "INSERT INTO section_row VALUES(1,?1,?2,0,'',?3)",
-                playlist, static_cast<RowId>(Section), ByteView(headerBytes));
-
-            Query places(core, R"(SELECT o.current,o.place,i.public_id,o.body
-                FROM occurrence o JOIN identity i ON i.rid=o.occurrence_rid WHERE o.playlist_rid=?1)", row);
-            while (places.next()) {
-                checkStop(cancelled);
-                const auto kind = places.integer(0) ? Occurrence : Former;
-                const auto bodyBytes = places.bytes(3);
-                if (retired) {
-                    write(scratch.db, "INSERT OR IGNORE INTO retired_row VALUES(1,?1,?2,?3,?4)",
-                        playlist, static_cast<RowId>(kind), places.null(1) ? RowId(-1) : places.integer(1), bodyBytes);
-                } else {
-                    const auto seq = places.null(1) ? RowId(0) : places.integer(1);
-                    const auto order = kind == Former ? places.text(2) : std::string_view{};
-                    write(scratch.db, "INSERT INTO section_row VALUES(1,?1,?2,?3,?4,?5)",
-                        playlist, static_cast<RowId>(kind), seq, order, bodyBytes);
-                }
-            }
-            Query revisions(core, "SELECT seq,kind,body FROM playlist_history WHERE playlist_rid=?1", row);
-            while (revisions.next()) {
-                checkStop(cancelled);
-                const auto kind = recordKind(revisions.text(1));
-                const auto bodyBytes = revisions.bytes(2);
-                if (retired) {
-                    write(scratch.db, "INSERT OR IGNORE INTO retired_row VALUES(1,?1,?2,?3,?4)",
-                        playlist, static_cast<RowId>(kind), revisions.integer(0), bodyBytes);
-                } else {
-                    write(scratch.db, "INSERT INTO section_row VALUES(1,?1,?2,?3,'',?4)",
-                        playlist, static_cast<RowId>(kind), revisions.integer(0), bodyBytes);
-                }
-            }
-        }
     }
 
     if (version >= portableProvenanceSchemaVersion) {
         (void)coreOrigin;
-        Query passages(core, R"(SELECT lower(hex(s.digest)),s.carrier,s.scope,p.seq,p.body
-            FROM ops_portable_scope s JOIN ops_portable_extension_source p USING(digest))");
+        const auto survInertExtById = loadInertExtensionsById(core, stopFn);
+        std::set<std::string> survUsedInertExtIds;
+        std::set<std::string> survPassageSectionTargets;
+        std::set<std::pair<Carrier, std::string>> survVisitedExt;
+        std::set<std::pair<Carrier, std::string>> survVisitedInertExt;
+        std::function<void(Carrier, const Value &)> collectSurvPassageTargets = [&](Carrier passageCarrier, const Value &extBody) {
+            for (const auto &target : items(member(extBody, "about"))) {
+                stopFn();
+                const auto targetId = std::string(asText(target));
+                const auto kind = prefix(targetId);
+                if (!carrierRequiresTarget(passageCarrier, kind)) continue;
+                if (oneOf(kind, "occurrence|version|revision|proposal|episode")) {
+                    survPassageSectionTargets.insert(targetId);
+                } else if (kind == "ext") {
+                    Query extRow(core, R"(SELECT r.body FROM identity i JOIN record r USING(rid)
+                        WHERE i.public_id=?1 AND r.kind='ext')", targetId);
+                    if (extRow.next()) {
+                        if (survVisitedExt.emplace(passageCarrier, targetId).second)
+                            collectSurvPassageTargets(passageCarrier, decodeRecord(extRow.bytes(0)));
+                    }
+                    const auto inertIt = survInertExtById.find(targetId);
+                    if (inertIt != survInertExtById.end() && !inertIt->second.empty()) {
+                        survUsedInertExtIds.insert(targetId);
+                        if (survVisitedInertExt.emplace(passageCarrier, targetId).second) {
+                            for (const auto &inertEntry : inertIt->second) {
+                                stopFn();
+                                Value inertBody;
+                                (void)validateInertExtensionRecord(inertEntry, targetId, inertBody,
+                                    CoreErrorCode::RecoveryRequired);
+                                collectSurvPassageTargets(passageCarrier, inertBody);
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        std::map<std::string, Bytes> survPassageExtById;
+        Query passages(core, R"(SELECT p.digest,lower(hex(p.digest)),s.carrier,s.scope,p.seq,p.body,s.digest
+            FROM ops_portable_extension_source p
+            LEFT JOIN ops_portable_scope s USING(digest)
+            ORDER BY p.digest,p.seq)");
         while (passages.next()) {
-            checkStop(cancelled);
+            stopFn();
+            const auto digHex = std::string(passages.text(1));
+            if (passages.type(0) != SQLITE_BLOB || passages.bytes(0).size() != 32 || !validLowerHexDigest(digHex))
+                fail(CoreErrorCode::RecoveryRequired, "Surviving store has an invalid scoped passage digest");
+            if (passages.null(6) || passages.type(2) != SQLITE_TEXT || passages.type(3) != SQLITE_BLOB)
+                fail(CoreErrorCode::RecoveryRequired, "Surviving store has a scoped passage missing its source scope");
+            const auto carrierName = passages.text(2);
+            const auto passageCarrier = recoveryPassageCarrier(carrierName);
+            if (passages.type(4) != SQLITE_INTEGER)
+                fail(CoreErrorCode::RecoveryRequired, "Surviving store has an invalid scoped passage sequence");
+            if (passages.type(5) != SQLITE_BLOB)
+                fail(CoreErrorCode::RecoveryRequired, "Surviving store has an invalid scoped passage body");
+            const auto seq = passages.integer(4);
+            Value scopeVal, passageBody;
+            try {
+                scopeVal = decodeRecord(passages.bytes(3));
+                passageBody = decodeRecord(passages.bytes(5));
+            } catch (const CodecError &error) {
+                fail(CoreErrorCode::RecoveryRequired,
+                    std::string("Surviving store has an invalid scoped passage: ") + error.what());
+            }
+            validateRecoveryPassageFields(passageCarrier, seq, scopeVal, passageBody, CoreErrorCode::RecoveryRequired);
+            if (const auto extId = textMember(passageBody, "id"); !extId.empty()) {
+                const auto key = std::string(extId);
+                const auto passRaw = encodeRecord(passageBody);
+                auto [passIt, passInserted] = survPassageExtById.try_emplace(key, passRaw);
+                if (!passInserted && passIt->second != passRaw) {
+                    try {
+                        auto earlier = decodeRecord(passIt->second);
+                        auto incoming = decodeRecord(passRaw);
+                        joinImmutableRecord(Ext, earlier, incoming);
+                        passIt->second = encodeRecord(earlier);
+                    } catch (const CodecError &error) {
+                        fail(CoreErrorCode::RecoveryRequired,
+                            std::string("Contradictory recovery passage extension: ") + error.what());
+                    }
+                }
+                Query wireExt(core, R"(SELECT r.body FROM identity i JOIN record r USING(rid)
+                    WHERE i.public_id=?1 AND r.kind='ext')", key);
+                if (wireExt.next() && !std::ranges::equal(wireExt.bytes(0), ByteView(passIt->second))) {
+                    try {
+                        auto held = decodeRecord(wireExt.bytes(0));
+                        auto incoming = decodeRecord(passIt->second);
+                        joinImmutableRecord(Ext, held, incoming);
+                    } catch (const CodecError &error) {
+                        fail(CoreErrorCode::RecoveryRequired,
+                            std::string("Contradictory recovery passage extension: ") + error.what());
+                    }
+                }
+                survVisitedExt.emplace(passageCarrier, key);
+            }
             auto value = object();
-            setMember(value, "digest", stringValue(passages.text(0)));
-            setMember(value, "carrier", stringValue(passages.text(1)));
-            setMember(value, "scope", decodeRecord(passages.bytes(2)));
-            setMember(value, "sequence", signedValue(passages.integer(3)));
-            setMember(value, "body", decodeRecord(passages.bytes(4)));
+            setMember(value, "digest", stringValue(digHex));
+            setMember(value, "carrier", stringValue(carrierName));
+            setMember(value, "scope", std::move(scopeVal));
+            setMember(value, "sequence", signedValue(seq));
+            collectSurvPassageTargets(passageCarrier, passageBody);
+            setMember(value, "body", std::move(passageBody));
             const auto encoded = encodeRecord(value);
             write(scratch.db, R"(INSERT INTO passage VALUES(1,?1,?2,?3)
                 ON CONFLICT(side,digest,seq) DO UPDATE SET body=excluded.body)",
-                passages.text(0), passages.integer(3), ByteView(encoded));
+                digHex, seq, ByteView(encoded));
         }
 
+        for (const auto &extId : survUsedInertExtIds) {
+            stopFn();
+            for (const auto &inert : survInertExtById.at(extId)) {
+                stopFn();
+                Value inertBody;
+                const auto format = validateInertExtensionRecord(inert, extId, inertBody,
+                    CoreErrorCode::RecoveryRequired);
+                auto value = object();
+                setMember(value, "digest", stringValue(inert.digestHex));
+                setMember(value, "carrier", stringValue(strictCarrierName(format, true)));
+                setMember(value, "sequence", signedValue(inert.seq));
+                setMember(value, "body", std::move(inertBody));
+                const auto encoded = encodeRecord(value);
+                write(scratch.db, R"(INSERT INTO inert_ext VALUES(1,?1,?2,?3)
+                    ON CONFLICT(side,digest,seq) DO UPDATE SET body=excluded.body)",
+                    inert.digestHex, inert.seq, ByteView(encoded));
+            }
+        }
+
+        if (Query(core, R"(SELECT 1 FROM ops_portable_proposal_record r
+                WHERE NOT EXISTS(SELECT 1 FROM ops_portable_proposal p
+                    WHERE p.playlist_rid=r.playlist_rid AND p.digest=r.digest) LIMIT 1)").next())
+            fail(CoreErrorCode::RecoveryRequired, "Surviving store has an order proposal record without a header");
         const auto proposalSql = version >= restoreProposalSchemaVersion
             ? R"(SELECT i.public_id,lower(hex(p.digest)),p.header,p.retired,c.carrier,p.playlist_rid,
-                    p.digest,CASE WHEN g.segment IS NOT NULL THEN lower(hex(g.segment)) END
-                FROM ops_portable_proposal p JOIN identity i ON i.rid=p.playlist_rid
+                    p.digest,CASE WHEN g.segment IS NOT NULL THEN lower(hex(g.segment)) END,g.segment
+                FROM ops_portable_proposal p LEFT JOIN identity i ON i.rid=p.playlist_rid
                 LEFT JOIN ops_portable_proposal_carrier c USING(playlist_rid,digest)
                 LEFT JOIN ops_portable_proposal_segment g USING(playlist_rid,digest))"
             : R"(SELECT i.public_id,lower(hex(p.digest)),p.header,p.retired,imp.carrier,p.playlist_rid,
-                    p.digest,CASE WHEN g.segment IS NOT NULL THEN lower(hex(g.segment)) END
-                FROM ops_portable_proposal p JOIN identity i ON i.rid=p.playlist_rid
+                    p.digest,CASE WHEN g.segment IS NOT NULL THEN lower(hex(g.segment)) END,g.segment
+                FROM ops_portable_proposal p LEFT JOIN identity i ON i.rid=p.playlist_rid
                 LEFT JOIN ops_portable_import imp ON imp.digest=p.digest
                 LEFT JOIN ops_portable_proposal_segment g USING(playlist_rid,digest))";
         Query proposals(core, proposalSql);
         while (proposals.next()) {
-            checkStop(cancelled);
+            stopFn();
+            if (proposals.null(0))
+                fail(CoreErrorCode::RecoveryRequired, "Surviving store has an order proposal without a playlist identity");
             const auto playlist = proposals.text(0);
             const auto dig = proposals.text(1);
+            if (proposals.type(6) != SQLITE_BLOB || proposals.bytes(6).size() != 32 || !validLowerHexDigest(dig))
+                fail(CoreErrorCode::RecoveryRequired, "Surviving store has an invalid order proposal digest");
+            if (!proposals.null(7)
+                && (proposals.type(8) != SQLITE_BLOB || proposals.bytes(8).size() != 32
+                    || !validLowerHexDigest(proposals.text(7))))
+                fail(CoreErrorCode::RecoveryRequired, "Surviving store has an invalid order proposal segment digest");
             const auto makePayload = [&](std::string_view recKind, RowId seq, ByteView body) {
                 auto value = object();
                 setMember(value, "digest", stringValue(dig));
@@ -1879,8 +3006,10 @@ void collectCoreSurvivor(const Database &core, int version, ScratchCompare &scra
             auto header = makePayload("header", -1, proposals.bytes(2));
             setMember(header, "retired", Value{proposals.integer(3) != 0});
             if (!proposals.null(4)) {
-                const auto carrier = static_cast<Carrier>(proposals.integer(4));
-                setMember(header, "carrier", stringValue(carrier == Carrier::Mzt ? "mzt" : "mlb"));
+                if (proposals.type(4) != SQLITE_INTEGER)
+                    fail(CoreErrorCode::RecoveryRequired, "Surviving store has an invalid order proposal carrier");
+                const auto carrier = strictCarrierValue(proposals.integer(4), false, CoreErrorCode::RecoveryRequired);
+                setMember(header, "carrier", stringValue(strictCarrierName(carrier, false)));
             }
             if (!proposals.null(7)) setMember(header, "segment", stringValue(proposals.text(7)));
             const auto headerBytes = encodeRecord(header);
@@ -1892,13 +3021,38 @@ void collectCoreSurvivor(const Database &core, int version, ScratchCompare &scra
                 WHERE playlist_rid=?1 AND digest=?2 ORDER BY seq)",
                 proposals.integer(5), proposals.bytes(6));
             while (rows.next()) {
-                checkStop(cancelled);
-                auto rowVal = makePayload(rows.text(0), rows.integer(1), rows.bytes(2));
+                stopFn();
+                const auto recKind = recordKind(rows.text(0));
+                const auto rawBody = rows.bytes(2);
+                collectSectionRecordIds(recKind, decodeRecord(rawBody), survCoveredTargets);
+                auto rowVal = makePayload(rows.text(0), rows.integer(1), rawBody);
                 const auto encoded = encodeRecord(rowVal);
                 write(scratch.db, R"(INSERT INTO proposal VALUES(1,?1,?2,?3,?4,?5)
                     ON CONFLICT(side,playlist,digest,seq) DO UPDATE SET record_kind=excluded.record_kind,
                     body=excluded.body)",
                     playlist, dig, rows.integer(1), rows.text(0), ByteView(encoded));
+            }
+        }
+
+        std::set<std::string> survUncovered;
+        for (const auto &target : survPassageSectionTargets) {
+            if (!survCoveredTargets.contains(target)) survUncovered.insert(target);
+        }
+        for (const auto &sec : collectProtectedHistoricalSections(core, std::move(survUncovered), stopFn)) {
+            stopFn();
+            for (const auto &row : sec.rows) {
+                stopFn();
+                auto value = object();
+                setMember(value, "digest", stringValue(sec.digestHex));
+                setMember(value, "carrier", stringValue(strictCarrierName(sec.carrier, false)));
+                setMember(value, "record", stringValue(recordName(row.kind)));
+                setMember(value, "sequence", signedValue(row.seq));
+                setMember(value, "body", decodeRecord(row.body));
+                const auto encoded = encodeRecord(value);
+                write(scratch.db, R"(INSERT INTO historical_section VALUES(1,?1,?2,?3,?4,?5)
+                    ON CONFLICT(side,digest,seq) DO UPDATE SET playlist=excluded.playlist,
+                    record_kind=excluded.record_kind,body=excluded.body)",
+                    sec.playlistId, sec.digestHex, row.seq, recordName(row.kind), ByteView(encoded));
             }
         }
     }
@@ -1917,7 +3071,7 @@ void collectHistorySurvivor(const Database &history, int version, ScratchCompare
         if (kind <= Header || kind >= Section) continue;
         upsertFact(scratch.db, ScratchCompare::Survivor, kind, records.text(1), records.bytes(2));
     }
-    if (version >= static_cast<int>(historySchemaVersion)) {
+    if (version >= static_cast<int>(recoveryOccurrenceHistorySchemaVersion)) {
         Query witnesses(history, "SELECT listen,occurrence FROM history_recovery_occurrence ORDER BY listen");
         while (witnesses.next()) {
             checkStop(cancelled);
@@ -1963,11 +3117,15 @@ void recordChange(SurvivorInspectionReport &report, std::size_t maxChanges, Surv
         || change.kind == SurvivorChangeKind::Disclosed
         || (change.kind == SurvivorChangeKind::Added
             && !(change.category == SurvivorItemCategory::Trust && change.detail == "basis=user")
-            && change.category != SurvivorItemCategory::GenreSetting)
+            && change.category != SurvivorItemCategory::GenreSetting
+            && change.recordType != "historical-section"
+            && change.recordType != "inert-extension")
         || (change.kind == SurvivorChangeKind::Changed
             && change.category != SurvivorItemCategory::Section
             && change.category != SurvivorItemCategory::OrderProposal
-            && change.category != SurvivorItemCategory::GenreSetting)) {
+            && change.category != SurvivorItemCategory::GenreSetting
+            && change.recordType != "historical-section"
+            && change.recordType != "inert-extension")) {
         report.summary.hasForwardOnlyEvidence = true;
     }
     if (report.changes.size() < maxChanges) report.changes.push_back(std::move(change));
@@ -2193,7 +3351,9 @@ void diffCoreSections(const ScratchCompare &scratch, SurvivorInspectionReport &r
         const auto cutHeaderVal = decodeRecord(cutHeaderRaw);
         const auto *survRetired = get<bool>(member(survHeaderVal, "retired"));
         const auto *cutRetired = get<bool>(member(cutHeaderVal, "retired"));
-        if (survRetired && *survRetired && cutRetired && *cutRetired) {
+        const bool survIsRetired = survRetired && *survRetired;
+        const bool cutIsRetired = cutRetired && *cutRetired;
+        if (survIsRetired == cutIsRetired) {
             constexpr auto rSql = "SELECT kind,seq,body FROM retired_row WHERE side=?1 AND playlist=?2 ORDER BY kind,seq,body";
             Query c(scratch.db, rSql, RowId(0), playlist);
             Query s(scratch.db, rSql, RowId(1), playlist);
@@ -2343,6 +3503,67 @@ void diffCorePortable(const ScratchCompare &scratch, SurvivorInspectionReport &r
             "protected scoped portable passage absent from survivor"});
     }
 
+    Query addedHistorical(scratch.db, R"(SELECT s.digest,s.seq FROM historical_section s
+        WHERE s.side=1 AND NOT EXISTS(
+            SELECT 1 FROM historical_section c WHERE c.side=0 AND c.digest=s.digest AND c.seq=s.seq)
+        ORDER BY s.digest,s.seq)");
+    while (addedHistorical.next()) {
+        checkStop(cancelled);
+        recordChange(report, maxChanges, {SurvivorItemCategory::PortablePassage, SurvivorChangeKind::Added,
+            "historical-section", std::string(addedHistorical.text(0)) + "#" + std::to_string(addedHistorical.integer(1)),
+            "new protected historical section row"});
+    }
+    Query changedHistorical(scratch.db, R"(SELECT s.digest,s.seq FROM historical_section s
+        JOIN historical_section c ON c.side=0 AND c.digest=s.digest AND c.seq=s.seq
+        WHERE s.side=1 AND (s.playlist<>c.playlist OR s.record_kind<>c.record_kind OR s.body<>c.body)
+        ORDER BY s.digest,s.seq)");
+    while (changedHistorical.next()) {
+        checkStop(cancelled);
+        recordChange(report, maxChanges, {SurvivorItemCategory::PortablePassage, SurvivorChangeKind::Changed,
+            "historical-section", std::string(changedHistorical.text(0)) + "#" + std::to_string(changedHistorical.integer(1)),
+            "protected historical section row changed"});
+    }
+    Query missingHistorical(scratch.db, R"(SELECT c.digest,c.seq FROM historical_section c
+        WHERE c.side=0 AND NOT EXISTS(
+            SELECT 1 FROM historical_section s WHERE s.side=1 AND s.digest=c.digest AND s.seq=c.seq)
+        ORDER BY c.digest,c.seq)");
+    while (missingHistorical.next()) {
+        checkStop(cancelled);
+        recordChange(report, maxChanges, {SurvivorItemCategory::PortablePassage, SurvivorChangeKind::MissingFromSurvivor,
+            "historical-section", std::string(missingHistorical.text(0)) + "#" + std::to_string(missingHistorical.integer(1)),
+            "protected historical section row absent from survivor"});
+    }
+
+    Query addedInert(scratch.db, R"(SELECT s.digest,s.seq FROM inert_ext s
+        WHERE s.side=1 AND NOT EXISTS(
+            SELECT 1 FROM inert_ext c WHERE c.side=0 AND c.digest=s.digest AND c.seq=s.seq)
+        ORDER BY s.digest,s.seq)");
+    while (addedInert.next()) {
+        checkStop(cancelled);
+        recordChange(report, maxChanges, {SurvivorItemCategory::PortablePassage, SurvivorChangeKind::Added,
+            "inert-extension", std::string(addedInert.text(0)) + "#" + std::to_string(addedInert.integer(1)),
+            "new protected inert portable extension"});
+    }
+    Query changedInert(scratch.db, R"(SELECT s.digest,s.seq FROM inert_ext s
+        JOIN inert_ext c ON c.side=0 AND c.digest=s.digest AND c.seq=s.seq
+        WHERE s.side=1 AND s.body<>c.body ORDER BY s.digest,s.seq)");
+    while (changedInert.next()) {
+        checkStop(cancelled);
+        recordChange(report, maxChanges, {SurvivorItemCategory::PortablePassage, SurvivorChangeKind::Changed,
+            "inert-extension", std::string(changedInert.text(0)) + "#" + std::to_string(changedInert.integer(1)),
+            "protected inert portable extension changed"});
+    }
+    Query missingInert(scratch.db, R"(SELECT c.digest,c.seq FROM inert_ext c
+        WHERE c.side=0 AND NOT EXISTS(
+            SELECT 1 FROM inert_ext s WHERE s.side=1 AND s.digest=c.digest AND s.seq=c.seq)
+        ORDER BY c.digest,c.seq)");
+    while (missingInert.next()) {
+        checkStop(cancelled);
+        recordChange(report, maxChanges, {SurvivorItemCategory::PortablePassage, SurvivorChangeKind::MissingFromSurvivor,
+            "inert-extension", std::string(missingInert.text(0)) + "#" + std::to_string(missingInert.integer(1)),
+            "protected inert portable extension absent from survivor"});
+    }
+
     Query proposals(scratch.db, R"(SELECT DISTINCT playlist,digest FROM proposal ORDER BY playlist,digest)");
     while (proposals.next()) {
         checkStop(cancelled);
@@ -2400,8 +3621,10 @@ void diffHistoryExtras(const ScratchCompare &scratch, SurvivorInspectionReport &
         }
         Query cutListen(scratch.db, "SELECT body FROM fact WHERE side=0 AND kind=?1 AND key=?2",
             static_cast<RowId>(Listen), listenId);
-        if (cutListen.next() && textMember(decodeRecord(cutListen.bytes(0)), "occurrence") == occ)
-            continue;
+        if (cutListen.next()) {
+            const auto cutListenBody = decodeRecord(cutListen.bytes(0));
+            if (textMember(cutListenBody, "occurrence") == occ) continue;
+        }
         recordChange(report, maxChanges, {SurvivorItemCategory::ListenOccurrenceWitness,
             SurvivorChangeKind::Added, "recovery-listen-occurrence", std::string(listenId),
             "occurrence=" + std::string(occ)});
@@ -2416,8 +3639,10 @@ void diffHistoryExtras(const ScratchCompare &scratch, SurvivorInspectionReport &
         Query survListen(scratch.db, "SELECT body FROM fact WHERE side=1 AND kind=?1 AND key=?2",
             static_cast<RowId>(Listen), listenId);
         const bool hasListen = survListen.next();
-        if (hasListen && textMember(decodeRecord(survListen.bytes(0)), "occurrence") == occ)
-            continue;
+        if (hasListen) {
+            const auto survListenBody = decodeRecord(survListen.bytes(0));
+            if (textMember(survListenBody, "occurrence") == occ) continue;
+        }
         // Missing listen itself is already reported by diffSharedFacts; report witness loss only if listen exists.
         if (hasListen) {
             recordChange(report, maxChanges, {SurvivorItemCategory::ListenOccurrenceWitness,
@@ -2731,7 +3956,7 @@ SurvivorInspectionReport runInspection(const InspectSurvivor &request, Checkpoin
         tx.commit();
     }
     std::optional<GenreSettings> cutGenreSettings;
-    projectCutForStore(scratch, report.survivor.store, cutGenreSettings, cancelled);
+    projectCutForStore(scratch, report.survivor.store, cutLineage.coreOrigin, cutGenreSettings, cancelled);
 
     if (checkedHeader.store == SurvivorStoreKind::Core) {
         std::optional<GenreSettings> survGenreSettings;

@@ -371,15 +371,13 @@ void SelectedPassage::histories(const ExportNames &listeners, const ExportNames 
     }
 }
 
-void addOrder(const Database &core, RowId playlist, bool hasHistory, TransformRecords &records, TransformContext &context)
+void addOrder(const Database &core, RowId playlist, const Value &header, TransformRecords &records, TransformContext &context)
 {
-    Query places(core, R"(SELECT current,body FROM occurrence o JOIN identity i ON i.rid=o.occurrence_rid
-        WHERE playlist_rid=?1 AND (current=1 OR ?2) ORDER BY current DESC,place,i.public_id)", playlist, RowId(hasHistory));
-    while (places.next())
-        add(records, places.integer(0) ? Occurrence : Former, decodeRecord(places.bytes(1)), context);
-    Query revisions(core, "SELECT kind,body FROM playlist_history WHERE playlist_rid=?1 ORDER BY seq", playlist);
-    while (revisions.next())
-        add(records, recordKind(revisions.text(0)), decodeRecord(revisions.bytes(1)), context);
+    const auto part = partitionActiveSectionRows(core, playlist, header, [&] { context.checkpoint(); });
+    for (const auto &placeRow : part.wirePlaces)
+        add(records, placeRow.kind, decodeRecord(placeRow.body), context);
+    for (const auto &ctrlRow : part.wireControls)
+        add(records, ctrlRow.kind, decodeRecord(ctrlRow.body), context);
 }
 
 Value playlistHeader(const Database &core, std::string_view id, RowId &row)
@@ -453,9 +451,17 @@ void addSections(const Database &core, TransformRecords &records, TransformConte
     while (playlists.next()) {
         context.checkpoint();
         auto header = portableBundleSection(decodeRecord(playlists.bytes(2)), playlists.integer(1) != 0);
-        const bool hasHistory = get<std::string>(member(header, "history")) != nullptr;
-        add(records, Section, std::move(header), context);
-        if (!playlists.integer(1)) addOrder(core, playlists.integer(0), hasHistory, records, context);
+        const bool retired = playlists.integer(1) != 0;
+        if (retired) {
+            add(records, Section, std::move(header), context);
+        } else {
+            const auto part = partitionActiveSectionRows(core, playlists.integer(0), header, [&] { context.checkpoint(); });
+            add(records, Section, std::move(header), context);
+            for (const auto &placeRow : part.wirePlaces)
+                add(records, placeRow.kind, decodeRecord(placeRow.body), context);
+            for (const auto &ctrlRow : part.wireControls)
+                add(records, ctrlRow.kind, decodeRecord(ctrlRow.body), context);
+        }
     }
 }
 
@@ -478,7 +484,7 @@ try {
         RowId row = 0;
         header = playlistHeader(core, command.selection, row);
         TransformRecords places(&context.memory);
-        addOrder(core, row, get<std::string>(member(header, "history")) != nullptr, places, context);
+        addOrder(core, row, header, places, context);
         SelectedPassage selected(core, history, command.carrier, context);
         selected.playlist(header, places, records, command.sharing);
         knownDerived = selected.takePrivateOrigins();

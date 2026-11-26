@@ -262,10 +262,10 @@ void admitSections(const Database &db, const PortableStage &stage, const Portabl
         }
         const bool restoreQueue = ownRestore && member(member(header, "extensions"), "org.muzaiten.recovery-queue.v1");
         const auto outcome = admitPortableOrder(db, stage.rows(), carrier, header, sections.integer(0),
-            sections.bytes(3), stage.digest(), stop, restoreQueue);
-        if (outcome == PortableOrderOutcome::Current) ++result.playlists;
-        if (outcome == PortableOrderOutcome::Proposal) ++result.proposals;
-        changed |= outcome != PortableOrderOutcome::Unchanged;
+            sections.bytes(3), stage.digest(), stop, restoreQueue, ownRestore);
+        if (outcome.current) ++result.playlists;
+        if (outcome.proposal) ++result.proposals;
+        changed |= outcome.changed();
     }
     if (changed) {
         catalogue.changed = true;
@@ -319,6 +319,54 @@ std::optional<PortableImportOutcome> portableReceipt(const Database &core, const
     return PortableImportOutcome{static_cast<Carrier>(row.integer(0)), static_cast<std::size_t>(row.integer(1)),
         static_cast<std::size_t>(row.integer(2)), static_cast<std::size_t>(row.integer(3)),
         static_cast<std::uint64_t>(row.integer(4)), static_cast<std::uint64_t>(row.integer(5)), true};
+}
+
+bool portableReceiptNeedsRepair(const Database &core, const PortableStage &stage, const PortableStop &stop)
+{
+    if (stage.carrier() != Carrier::Mlb) return false;
+    Query sections(stage.rows(), R"(SELECT i.position,i.owner,i.body,s.digest FROM incoming i
+        JOIN segments s USING(segment)
+        WHERE i.kind=?1 AND i.owner<>'' AND NOT EXISTS(
+            SELECT 1 FROM incoming n WHERE n.kind=i.kind AND n.owner=i.owner AND n.position>i.position)
+        ORDER BY i.position)", RowId(Section));
+    while (sections.next()) {
+        checkCancelled(stop);
+        const auto header = decodeRecord(sections.bytes(2));
+        const auto *retired = get<bool>(member(header, "retired"));
+        if (!retired || !*retired) continue;
+        if (rowlessRetiredOrderNeedsRepair(core, stage.rows(), sections.text(1),
+                sections.integer(0), sections.bytes(3), stop))
+            return true;
+    }
+    return false;
+}
+
+PortableImportOutcome repairPortableReceipt(const Database &core, const PortableStage &stage,
+    const PortableImportOutcome &receipt, CatalogueCommit &catalogue, const PortableStop &stop)
+{
+    std::size_t repaired = 0;
+    Query sections(stage.rows(), R"(SELECT i.position,i.segment,i.body,s.digest,h.body FROM incoming i
+        JOIN segments s USING(segment) JOIN incoming h ON h.segment=i.segment AND h.kind=?1
+        WHERE i.kind=?2 AND i.owner<>'' AND NOT EXISTS(
+            SELECT 1 FROM incoming n WHERE n.kind=i.kind AND n.owner=i.owner AND n.position>i.position)
+        ORDER BY i.position)", RowId(Header), RowId(Section));
+    while (sections.next()) {
+        checkCancelled(stop);
+        auto header = decodeRecord(sections.bytes(2));
+        const auto bundle = decodeRecord(sections.bytes(4));
+        for (const auto field : {"version", "draft", "profile", "origin", "projection", "requires"})
+            if (const auto *value = member(bundle, field))
+                setMember(header, field, decodeRecord(encodeRecord(*value)));
+        setMember(header, "format", stringValue("mzt"));
+        if (repairRowlessRetiredOrder(core, stage.rows(), header, sections.integer(0), sections.bytes(3), stop))
+            ++repaired;
+    }
+    if (!repaired) return receipt;
+    catalogue.changed = true;
+    catalogue.frontier = commitFrontier(core, true);
+    write(core, "UPDATE ops_portable_import SET core_frontier=?2 WHERE digest=?1",
+        ByteView(stage.digest()), RowId(catalogue.frontier));
+    return PortableImportOutcome{receipt.carrier, repaired, 0, 0, catalogue.frontier, receipt.historyFrontier, false};
 }
 
 bool portableHasHistory(const PortableStage &stage)
