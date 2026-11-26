@@ -1,5 +1,7 @@
 #include "MpdLoopbackFixture.h"
 #include "NavigationFixture.h"
+#include "app/LegacySource.h"
+#include "app/StartupStorage.h"
 #include "core/ScanReadWitness.h"
 #include "features/AnalysisSource.h"
 #include "db/Database.h"
@@ -93,9 +95,12 @@
 #include <array>
 #include <atomic>
 #include <fcntl.h>
+#include <mutex>
 #include <ranges>
+#include <set>
 #include <sqlite3.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <tuple>
 #include <utility>
 #include <taglib/fileref.h>
@@ -486,10 +491,75 @@ QSemaphore queueAnnotationEntered, queueAnnotationRelease;
 std::atomic_bool pauseRatingWrite = false;
 QSemaphore ratingWriteEntered, ratingWriteRelease;
 
+struct PerfTrace {
+    std::atomic<bool> measure = false;
+    std::atomic<int> coreAll = 0;
+    std::atomic<int> schemaVerifications = 0;
+    std::atomic<int> aliasPointLookups = 0;
+    std::atomic<int> aliasBulkPreloads = 0;
+    std::atomic<int> catalogueMetadataEvidence = 0;
+    std::atomic<int> sourceGroupFullScans = 0;
+    std::atomic<int> coreMetaReads = 0;
+    std::atomic<int> runtimeCoreMetaReads = 0;
+    std::mutex featuresMutex;
+    std::set<const void *> runtimeFeatureDbs;
+
+    void reset()
+    {
+        coreAll = 0;
+        schemaVerifications = 0;
+        aliasPointLookups = 0;
+        aliasBulkPreloads = 0;
+        catalogueMetadataEvidence = 0;
+        sourceGroupFullScans = 0;
+        coreMetaReads = 0;
+        runtimeCoreMetaReads = 0;
+        std::scoped_lock lock(featuresMutex);
+        runtimeFeatureDbs.clear();
+    }
+
+    int runtimeFeatureConnections()
+    {
+        std::scoped_lock lock(featuresMutex);
+        return static_cast<int>(runtimeFeatureDbs.size());
+    }
+};
+PerfTrace perfTrace;
+
 int traceDirectory(unsigned event, void *context, void *statement, void *)
 {
     auto *sql = static_cast<sqlite3_stmt *>(statement);
     auto *db = static_cast<sqlite3 *>(context);
+    if (perfTrace.measure && event == SQLITE_TRACE_STMT) {
+        const QByteArrayView dbFile(sqlite3_db_filename(db, "main"));
+        const QByteArrayView stmt(sqlite3_sql(sql));
+        if (dbFile.endsWith("/core.sqlite")) {
+            ++perfTrace.coreAll;
+            if (stmt.startsWith("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL"))
+                ++perfTrace.schemaVerifications;
+            else if (stmt.startsWith("SELECT c.public_id FROM identity i JOIN alias a"))
+                ++perfTrace.aliasPointLookups;
+            else if (stmt.startsWith("SELECT m.public_id,c.public_id FROM alias a"))
+                ++perfTrace.aliasBulkPreloads;
+            else if (stmt == "SELECT canonical,body FROM ops_source_group")
+                ++perfTrace.sourceGroupFullScans;
+            else if (stmt.startsWith("SELECT local_generation,listener_id,writer_origin,frontier FROM core_meta")) {
+                ++perfTrace.coreMetaReads;
+                if (QThread::currentThread()->objectName() == u"muzaiten-runtime"_s)
+                    ++perfTrace.runtimeCoreMetaReads;
+            }
+            else if (stmt.contains("CROSS JOIN evidence e") && stmt.contains("e.kind=?2")) {
+                char *expanded = sqlite3_expanded_sql(sql);
+                if (expanded && QByteArrayView(expanded).contains("catalogue-metadata/1"))
+                    ++perfTrace.catalogueMetadataEvidence;
+                sqlite3_free(expanded);
+            }
+        } else if (dbFile.endsWith("/features.sqlite")
+            && QThread::currentThread()->objectName() == u"muzaiten-runtime"_s) {
+            std::scoped_lock lock(perfTrace.featuresMutex);
+            perfTrace.runtimeFeatureDbs.insert(db);
+        }
+    }
     if (trace.measure && event == SQLITE_TRACE_PROFILE
         && QByteArrayView(sqlite3_db_filename(db, "main")).endsWith("/core.sqlite")) ++trace.allStatements;
     if (event == SQLITE_TRACE_STMT && QByteArrayView(sqlite3_db_filename(db, "main")).endsWith("/playlists.sqlite"))
@@ -645,6 +715,7 @@ private slots:
     void remoteMetadataRedaction();
     void coreHistoryDesktop();
     void sharingPrivacyOccurrenceExtensions();
+    void bootAndBrowsePerformanceRegressions();
 };
 
 void LocalFileExplorerTest::selectedDesktopJourney()
@@ -7319,6 +7390,549 @@ void LocalFileExplorerTest::ratingsAfterTagPublishAvoidRebuildsAndStaleErrors()
     }
 
     QVERIFY(desktop.shutdown());
+}
+
+void LocalFileExplorerTest::bootAndBrowsePerformanceRegressions()
+{
+    const auto previous = qgetenv("MUZAITEN_STATE_ROOT");
+    const QScopeGuard restore([previous] { qputenv("MUZAITEN_STATE_ROOT", previous); });
+    QTemporaryDir state, media, legacyDir;
+    QVERIFY(state.isValid() && media.isValid() && legacyDir.isValid());
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+
+    // 1. Legacy scrobble-settings cache: witness-validated hit skips scratch copy,
+    //    and both -wal and main-DB mutations or unsafe cache permissions invalidate it.
+    {
+        const QString legacyLib = legacyDir.filePath(u"library.sqlite"_s);
+        const QString validScratch = legacyDir.filePath(u"scratch"_s);
+        const QString blockedScratch = legacyDir.filePath(u"blocked-scratch"_s);
+        const QString cacheDir = legacyDir.filePath(u"state"_s);
+        const QString cachePath = QDir(cacheDir).filePath(u".legacy-scrobble-settings.cache"_s);
+        QVERIFY(::mkdir(QFile::encodeName(cacheDir).constData(), 0700) == 0);
+        {
+            QFile blocker(blockedScratch);
+            QVERIFY(blocker.open(QIODevice::WriteOnly));
+            blocker.write("not a directory");
+        }
+        {
+            sqlite3 *raw = nullptr;
+            QCOMPARE(sqlite3_open_v2(QFile::encodeName(legacyLib).constData(), &raw,
+                SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr), SQLITE_OK);
+            const QScopeGuard closeRaw([&] { sqlite3_close(raw); });
+            QCOMPARE(sqlite3_exec(raw,
+                "CREATE TABLE app_settings(key TEXT PRIMARY KEY, value TEXT, updated_at TEXT);"
+                "INSERT INTO app_settings VALUES('lastfm.sessionKey','base-token','2026-01-01');"
+                "INSERT INTO app_settings VALUES('scrobble.destination.alpha.token','dest-v1','2026-01-01');",
+                nullptr, nullptr, nullptr), SQLITE_OK);
+        }
+        const auto writeUncheckpointedWal = [&](const QString &key, const QString &val) {
+            QProcess py;
+            py.start(u"python3"_s, {u"-c"_s,
+                u"import os, sqlite3, sys\n"
+                "db = sqlite3.connect(sys.argv[1])\n"
+                "db.execute('PRAGMA journal_mode=WAL')\n"
+                "db.execute('PRAGMA wal_autocheckpoint=0')\n"
+                "db.execute('UPDATE app_settings SET value=? WHERE key=?', (sys.argv[3], sys.argv[2]))\n"
+                "db.commit()\n"
+                "os._exit(0)\n"_s,
+                legacyLib, key, val});
+            return py.waitForFinished(10000) && py.exitCode() == 0;
+        };
+        QVERIFY(writeUncheckpointedWal(u"lastfm.sessionKey"_s, u"wal-token-1"_s));
+        QVERIFY(QFileInfo(legacyLib + u"-wal"_s).size() > 0);
+
+        const auto first = LegacySource::readOriginalScrobbleSettings(legacyLib, validScratch, cachePath);
+        QCOMPARE(first.value(u"lastfm.sessionKey"_s), u"wal-token-1"_s);
+        QCOMPARE(first.value(u"scrobble.destination.alpha.token"_s), u"dest-v1"_s);
+        struct stat cacheInfo {};
+        QCOMPARE(::lstat(QFile::encodeName(cachePath).constData(), &cacheInfo), 0);
+        QCOMPARE(static_cast<int>(cacheInfo.st_mode & 07777), 0600);
+
+        // Cache hit must bypass scratch creation completely (blockedScratch would fail if touched).
+        const auto hit = LegacySource::readOriginalScrobbleSettings(legacyLib, blockedScratch, cachePath);
+        QCOMPARE(hit, first);
+
+        // Modifying only -wal must invalidate the cache.
+        QVERIFY(writeUncheckpointedWal(u"lastfm.sessionKey"_s, u"wal-token-2"_s));
+        bool refusedOnMiss = false;
+        try {
+            (void)LegacySource::readOriginalScrobbleSettings(legacyLib, blockedScratch, cachePath);
+        } catch (const StartupStorage::Failure &) {
+            refusedOnMiss = true;
+        }
+        QVERIFY2(refusedOnMiss, "Cache should miss after -wal modification and attempt scratch copy");
+
+        const auto refreshed = LegacySource::readOriginalScrobbleSettings(legacyLib, validScratch, cachePath);
+        QCOMPARE(refreshed.value(u"lastfm.sessionKey"_s), u"wal-token-2"_s);
+        QCOMPARE(LegacySource::readOriginalScrobbleSettings(legacyLib, blockedScratch, cachePath), refreshed);
+
+        // Overly permissive cache mode must be ignored and repaired to 0600.
+        QCOMPARE(::chmod(QFile::encodeName(cachePath).constData(), 0644), 0);
+        bool refusedUnsafeCache = false;
+        try {
+            (void)LegacySource::readOriginalScrobbleSettings(legacyLib, blockedScratch, cachePath);
+        } catch (const StartupStorage::Failure &) {
+            refusedUnsafeCache = true;
+        }
+        QVERIFY(refusedUnsafeCache);
+        QCOMPARE(LegacySource::readOriginalScrobbleSettings(legacyLib, validScratch, cachePath), refreshed);
+        QCOMPARE(::lstat(QFile::encodeName(cachePath).constData(), &cacheInfo), 0);
+        QCOMPARE(static_cast<int>(cacheInfo.st_mode & 07777), 0600);
+
+        // Main database mutation (checkpoint + switch out of WAL) must also invalidate the cache.
+        {
+            sqlite3 *raw = nullptr;
+            QCOMPARE(sqlite3_open_v2(QFile::encodeName(legacyLib).constData(), &raw,
+                SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+            const QScopeGuard closeRaw([&] { sqlite3_close(raw); });
+            QCOMPARE(sqlite3_exec(raw,
+                "UPDATE app_settings SET value='main-token-3' WHERE key='lastfm.sessionKey';"
+                "PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;",
+                nullptr, nullptr, nullptr), SQLITE_OK);
+        }
+        QVERIFY(!QFileInfo::exists(legacyLib + u"-wal"_s));
+        const auto mainRead = LegacySource::readOriginalScrobbleSettings(legacyLib, validScratch, cachePath);
+        QCOMPARE(mainRead.value(u"lastfm.sessionKey"_s), u"main-token-3"_s);
+    }
+
+    // 2. Seed a realistic paired Core generation: 20 single-track provisional scanner releases,
+    //    2 shared editions with an artist same-as alias, 1 catalogue-metadata/1 override on a
+    //    single-track scanner release, and 200 non-present bridged ops_source_group rows.
+    const auto stores = StoreGeneration::select();
+    const auto generation = domain::GenerationId::mint();
+    QVERIFY(initializePair(stores.profile(), generation));
+    const auto historyPath = domain::HistoryPath::checked(stores.profile(), generation);
+    QVERIFY(historyPath);
+    const auto corePath = historyPath->corePath();
+    const auto root = media.filePath(u"PerfLib"_s);
+
+    QStringList singlePaths;
+    constexpr int singleCount = 20;
+    for (int i = 0; i < singleCount; ++i) {
+        const auto path = root + u"/Singles/Album_%1/01.wav"_s.arg(i, 2, 10, QLatin1Char('0'));
+        QVERIFY(taggedAudio(path, "", qPrintable(u"Solo Track %1"_s.arg(i, 2, 10, QLatin1Char('0'))), "1/1", "1/1"));
+        const auto native = QFile::encodeName(path);
+        TagLib::FileRef ref(native.constData(), false);
+        QVERIFY(!ref.isNull());
+        auto props = ref.file()->properties();
+        const auto artist = u"Solo Artist %1"_s.arg(i, 2, 10, QLatin1Char('0')).toStdString();
+        const auto album = u"Solo Album %1"_s.arg(i, 2, 10, QLatin1Char('0')).toStdString();
+        props.replace("ARTIST", TagLib::StringList{TagLib::String(artist)});
+        props.replace("ALBUMARTIST", TagLib::StringList{TagLib::String(artist)});
+        props.replace("ALBUM", TagLib::StringList{TagLib::String(album)});
+        QVERIFY(ref.file()->setProperties(props).isEmpty() && ref.file()->save());
+        singlePaths.push_back(path);
+    }
+    EditionFixture ed1, ed2;
+    ed1.firstCopies = {root + u"/Editions/E1/01.wav"_s};
+    ed1.second = root + u"/Editions/E1/02.wav"_s;
+    ed2.firstCopies = {root + u"/Editions/E2/01.wav"_s};
+    QVERIFY(taggedAudio(ed1.firstCopies.first(), "", "Shared Opening", "1/1", "1/2"));
+    QVERIFY(taggedAudio(ed1.second, "", "Shared Closing", "1/1", "2/2"));
+    QVERIFY(taggedAudio(ed2.firstCopies.first(), "", "Aliased Opening", "1/1", "1/1"));
+    QVERIFY(seedEditions(stores.profile(), generation, root, {ed1, ed2}));
+    const auto aliasFrom = std::min(ed1.artist, ed2.artist);
+    const auto aliasTo = std::max(ed1.artist, ed2.artist);
+    QVERIFY(seedEditions(stores.profile(), generation, root, {},
+        FixtureArtistAlias{mintId("link"), aliasFrom, aliasTo, {}}));
+    {
+        NavigationFixture desktop({}, RuntimeHost::Mode::Threaded);
+        QVERIFY2(desktop.start({}, 10000, &generation), qPrintable(desktop.startupError()));
+        desktop.client()->post([root](AppCore &core) { QVERIFY(core.database()->saveScanRoot(scanRoot(root))); });
+        QVERIFY(desktop.drain());
+        QVERIFY(awaitScan(desktop, root));
+        QVERIFY(desktop.shutdown());
+    }
+
+    // Attach catalogue-metadata/1 override onto singlePaths[0]'s provisional scanner release,
+    // and admit 200 non-present bridged recordings into ops_source_group.
+    QString overriddenRelease;
+    QStringList singleRecordings;
+    {
+        auto core = domain::CoreStore::open(corePath);
+        QVERIFY(core);
+        for (const auto &p : singlePaths) {
+            const auto rec = core->currentObservedRecordingForPath(QFile::encodeName(p).toStdString());
+            QVERIFY(rec && !rec->empty());
+            singleRecordings.push_back(QString::fromStdString(*rec));
+        }
+        const auto firstNative = QFile::encodeName(singlePaths.first()).toStdString();
+        QVERIFY(core->visitLocalCatalogue(std::nullopt, [&](domain::LocalCatalogueFile file) {
+            if (file.path == firstNative) overriddenRelease = QString::fromStdString(file.observedRelease);
+        }, {}));
+        QVERIFY2(!overriddenRelease.isEmpty(), "Expected observed release on scanned single");
+    }
+    {
+        std::optional<domain::CoreResult<void>> ready;
+        domain::DomainCoordinator owner(*historyPath, domain::DomainOpen::ExistingPair,
+            [&](auto result) { ready = std::move(result); });
+        QTRY_VERIFY_WITH_TIMEOUT(ready.has_value(), 10000);
+        QVERIFY(*ready);
+        const QScopeGuard closeOwner([&] {
+            bool closed = false;
+            owner.close([&] { closed = true; });
+            QVERIFY(QTest::qWaitFor([&] { return closed; }, 10000));
+        });
+        auto core = domain::CoreStore::open(corePath);
+        QVERIFY(core);
+        const auto install = core->installation();
+        QVERIFY(install);
+        const auto origin = QString::fromStdString(install->writerOrigin);
+
+        domain::AdmitCatalogue batch;
+        batch.origin = install->writerOrigin;
+        const auto append = [&](md::RecordKind kind, const QJsonObject &body) {
+            auto json = QJsonDocument(body).toJson(QJsonDocument::Compact);
+            json.append('\n');
+            batch.records.push_back({kind, md::buildTwinRecord(json.toStdString())});
+        };
+        append(md::RecordKind::Evidence, {
+            {"id", mintId("evidence")}, {"subject", overriddenRelease},
+            {"kind", "catalogue-metadata/1"}, {"origin", origin}, {"at", 10},
+            {"method", "observed"}, {"attribution", QJsonObject{}},
+            {"value", QJsonObject{
+                {"service", "fixture"}, {"item", "album"}, {"key", overriddenRelease},
+                {"fields", QJsonObject{{"title", "Catalogue Override Title"}}},
+            }},
+        });
+        for (int i = 0; i < 200; ++i) {
+            const auto recId = mintId("recording");
+            const auto fileId = mintId("file");
+            append(md::RecordKind::Recording, {{"id", recId}, {"title", u"Bridged %1"_s.arg(i)}});
+            append(md::RecordKind::File, {{"id", fileId},
+                {"locator", u"file:///bridged-missing/track_%1.flac"_s.arg(i)}, {"size", 1024}, {"mtime", 1000}});
+            append(md::RecordKind::Link, {{"id", mintId("link")}, {"from", fileId}, {"relation", "file-of"},
+                {"to", recId}, {"state", "accepted"}, {"origin", origin}, {"at", 0}, {"supersedes", QJsonArray{}}});
+        }
+        std::optional<domain::CoreResult<domain::CoreCommandOutcome>> reply;
+        QObject req;
+        QVERIFY(owner.submit(&req,
+            domain::CoreCommand{QUuid::createUuid().toString().toStdString(), std::move(batch), {}},
+            [&](auto res) { reply = std::move(res); }));
+        QTRY_VERIFY_WITH_TIMEOUT(reply.has_value(), 10000);
+        QVERIFY2(reply->has_value(), reply->has_value() ? "" : reply->error().detail.c_str());
+    }
+
+    // 3. Verify ops_pair_event_state index is used by PairProtocol::start() query plan.
+    {
+        const auto coreFile = QDir(stores.profile().data).filePath(
+            u"generations/%1/core.sqlite"_s.arg(QString::fromStdString(generation.text())));
+        sqlite3 *raw = nullptr;
+        QCOMPARE(sqlite3_open_v2(QFile::encodeName(coreFile).constData(), &raw, SQLITE_OPEN_READONLY, nullptr), SQLITE_OK);
+        const QScopeGuard closeRaw([&] { sqlite3_close(raw); });
+        sqlite3_stmt *stmt = nullptr;
+        QCOMPARE(sqlite3_prepare_v2(raw,
+            "EXPLAIN QUERY PLAN SELECT seq,effect FROM ops_pair_event WHERE state=0 ORDER BY seq",
+            -1, &stmt, nullptr), SQLITE_OK);
+        const QScopeGuard fin([&] { sqlite3_finalize(stmt); });
+        QString plan;
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            plan += QString::fromUtf8(reinterpret_cast<const char *>(sqlite3_column_text(stmt, 3))) + u'\n';
+        }
+        QVERIFY2(plan.contains(u"ops_pair_event_state"_s), qPrintable(plan));
+        QVERIFY2(!plan.contains(u"SCAN ops_pair_event"_s), qPrintable(plan));
+        QVERIFY2(!plan.contains(u"TEMP B-TREE"_s), qPrintable(plan));
+    }
+
+    // 4. Verify makeBrowseIndex parity and absence of N+1 artist-alias / localEdition / bridged scans.
+    QCOMPARE(sqlite3_auto_extension(instrument), SQLITE_OK);
+    const QScopeGuard untrace([] {
+        perfTrace.measure = false;
+        sqlite3_cancel_auto_extension(instrument);
+    });
+    {
+        auto core = domain::CoreStore::open(corePath);
+        QVERIFY(core);
+        const auto rev = core->localCatalogueRevision();
+        QVERIFY(rev);
+        perfTrace.reset();
+        perfTrace.measure = true;
+        const auto index = LocalCatalogue::makeBrowseIndex(*core, *rev, std::nullopt, true, [] { return false; });
+        perfTrace.measure = false;
+
+        qInfo() << "Browse perf (20 singles + 2 editions + 200 bridged): totalCoreSql="
+                << perfTrace.coreAll.load()
+                << "aliasPoint=" << perfTrace.aliasPointLookups.load()
+                << "aliasBulk=" << perfTrace.aliasBulkPreloads.load()
+                << "catMetaEvidence=" << perfTrace.catalogueMetadataEvidence.load()
+                << "sourceGroupFullScan=" << perfTrace.sourceGroupFullScans.load();
+
+        QCOMPARE(perfTrace.aliasPointLookups.load(), 0);
+        QCOMPARE(perfTrace.aliasBulkPreloads.load(), 1);
+        QCOMPARE(perfTrace.sourceGroupFullScans.load(), 0);
+        // Only the 2 concrete editions + 1 single-track release with catalogue-metadata/1 evidence
+        // invoke localEdition/observations (not the other 19 single-track scanner releases).
+        QCOMPARE(perfTrace.catalogueMetadataEvidence.load(), 3);
+
+        // Verify parity: 20 single-track artists + 1 merged aliased artist = 21 artists, 22 albums, 23 sources.
+        QCOMPARE(index.artists.size(), singleCount + 1);
+        bool sawOverride = false;
+        int mergedAlbums = 0;
+        int totalSources = 0;
+        for (const auto &artist : index.artists) {
+            if (artist.albums.contains(ed1.release) && artist.albums.contains(ed2.release))
+                mergedAlbums = static_cast<int>(artist.albums.size());
+            for (const auto &album : artist.albums) {
+                if (album.display.title == u"Catalogue Override Title"_s) sawOverride = true;
+                for (const auto &src : album.sources) {
+                    QVERIFY(!src.path.startsWith(u"/bridged-missing"_s));
+                    ++totalSources;
+                }
+            }
+        }
+        QVERIFY2(sawOverride, "Expected catalogue-metadata/1 title override on scanner release");
+        QCOMPARE(mergedAlbums, 2);
+        QCOMPARE(totalSources, singleCount + 3);
+    }
+
+    // 5. Verify LibraryReader persistent handle reuse, live visibility across commits,
+    //    and clean handle/snapshot teardown allowing immediate same-process owner reopen.
+    {
+        std::optional<domain::CoreResult<void>> ready;
+        auto owner = std::make_unique<domain::DomainCoordinator>(*historyPath, domain::DomainOpen::ExistingPair,
+            [&](auto result) { ready = std::move(result); });
+        auto closeOwner = [&] {
+            if (!owner) return;
+            bool closed = false;
+            owner->close([&] { closed = true; });
+            QElapsedTimer timer;
+            timer.start();
+            while (!closed && timer.elapsed() < 10000) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            owner.reset();
+        };
+        const QScopeGuard cleanupOwner([&] { closeOwner(); });
+        QTRY_VERIFY_WITH_TIMEOUT(ready.has_value(), 10000);
+        QVERIFY2(ready->has_value(), ready->has_value() ? "" : ready->error().detail.c_str());
+
+        LibraryReader reader({stores.library(), stores.playlists(), stores.history(), stores.features()},
+            std::make_shared<const domain::CorePath>(corePath), nullptr);
+        bool readerClosed = false;
+        auto closeReader = [&] {
+            if (readerClosed) return;
+            readerClosed = true;
+            QSignalSpy stopped(&reader, &LibraryReader::stopped);
+            reader.stop();
+            QElapsedTimer timer;
+            timer.start();
+            while (stopped.isEmpty() && timer.elapsed() < 10000) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        };
+        const QScopeGuard cleanupReader([&] { closeReader(); });
+        QObject req;
+        Async::Revision rev = 0;
+        perfTrace.reset();
+        perfTrace.measure = true;
+
+        using Page = LibraryReader::CatalogueQuery::Page;
+        for (int round = 0; round < 3; ++round) {
+            std::optional<Async::Result<LibraryReader::CatalogueRows>> artists;
+            reader.localCatalogue(&req, ++rev, {Page::Artists}, [&](auto r) { artists = std::move(r); });
+            QTRY_VERIFY_WITH_TIMEOUT(artists.has_value(), 10000);
+            QVERIFY2(artists->ok(), qPrintable(artists->error.message));
+            QCOMPARE(artists->value->artists.size(), singleCount + 1);
+
+            const auto firstKey = artists->value->artists.first().browseId;
+            std::optional<Async::Result<LibraryReader::CatalogueRows>> albums;
+            reader.localCatalogue(&req, ++rev, {Page::Albums, firstKey}, [&](auto r) { albums = std::move(r); });
+            QTRY_VERIFY_WITH_TIMEOUT(albums.has_value(), 10000);
+            QVERIFY2(albums->ok(), qPrintable(albums->error.message));
+        }
+        for (int round = 0; round < 4; ++round) {
+            std::optional<Async::Result<LibraryReader::PlaylistSnapshot>> pl;
+            reader.corePlaylists(&req, ++rev, std::nullopt, false, [&](auto r) { pl = std::move(r); });
+            QTRY_VERIFY_WITH_TIMEOUT(pl.has_value(), 10000);
+            QVERIFY2(pl->ok(), qPrintable(pl->error.message));
+        }
+        perfTrace.measure = false;
+        qInfo() << "LibraryReader reuse across 10 reads: schemaVerifications=" << perfTrace.schemaVerifications.load();
+        // 1 catalogue lane + 2 worker lanes -> at most 3 cold opens across 10 reads.
+        QVERIFY2(perfTrace.schemaVerifications.load() <= 3,
+            qPrintable(u"Expected <= 3 schema verifications, got %1"_s.arg(perfTrace.schemaVerifications.load())));
+
+        // Commit a rating through the live owner while LibraryReader keeps its cached handles,
+        // and verify LibraryReader observes it on the very next read without blocking the owner.
+        const auto install = domain::CoreStore::open(corePath).and_then([](const auto &s) { return s.installation(); });
+        QVERIFY(install);
+        std::optional<domain::CoreResult<domain::CoreCommandOutcome>> rated;
+        QVERIFY(owner->submit(&req, domain::CoreCommand{mintId("edit").toStdString(),
+            domain::EditAnnotation{install->listener, singleRecordings[0].toStdString(), 1000, domain::RatingEdit{80}}, {}},
+            [&](auto res) { rated = std::move(res); }));
+        QTRY_VERIFY_WITH_TIMEOUT(rated.has_value(), 10000);
+        QVERIFY2(rated->has_value(), rated->has_value() ? "" : rated->error().detail.c_str());
+
+        std::optional<Async::Result<LibraryReader::PersonalAnnotations>> ann;
+        reader.personalAnnotations(&req, ++rev, singleRecordings[0], Track{}, [&](auto r) { ann = std::move(r); });
+        QTRY_VERIFY_WITH_TIMEOUT(ann.has_value(), 10000);
+        QVERIFY2(ann->ok(), qPrintable(ann->error.message));
+        QCOMPARE(ann->value->view->active.score, std::optional<unsigned>(80));
+
+        QSignalSpy readerStopped(&reader, &LibraryReader::stopped);
+        readerClosed = true;
+        reader.stop();
+        QTRY_COMPARE_WITH_TIMEOUT(readerStopped.size(), 1, 10000);
+
+        bool ownerClosed = false;
+        owner->close([&] { ownerClosed = true; });
+        QTRY_VERIFY_WITH_TIMEOUT(ownerClosed, 10000);
+        owner.reset();
+
+        // Reopening DomainCoordinator on the same generation in the same process must succeed cleanly.
+        ready.reset();
+        owner = std::make_unique<domain::DomainCoordinator>(*historyPath, domain::DomainOpen::ExistingPair,
+            [&](auto result) { ready = std::move(result); });
+        QTRY_VERIFY_WITH_TIMEOUT(ready.has_value(), 10000);
+        QVERIFY2(ready->has_value(), ready->has_value() ? "" : ready->error().detail.c_str());
+        ownerClosed = false;
+        owner->close([&] { ownerClosed = true; });
+        QTRY_VERIFY_WITH_TIMEOUT(ownerClosed, 10000);
+        owner.reset();
+    }
+
+    // 6. Seed a valid schema-5 features.sqlite, populate a 20-track rated Core queue + saved snapshot,
+    //    then restart and verify features.sqlite opens once and queue hydration batches personalViews.
+    {
+        const QString featPath = stores.features(false);
+        QVERIFY(QDir().mkpath(QFileInfo(featPath).absolutePath()));
+        sqlite3 *raw = nullptr;
+        QCOMPARE(sqlite3_open_v2(QFile::encodeName(featPath).constData(), &raw,
+            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr), SQLITE_OK);
+        const QScopeGuard closeRaw([&] { sqlite3_close(raw); });
+        QCOMPARE(sqlite3_exec(raw,
+            "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);"
+            "INSERT INTO meta VALUES('schema_version','5');"
+            "CREATE TABLE files(path TEXT PRIMARY KEY, mtime INTEGER NOT NULL, size INTEGER NOT NULL,"
+            " duration_ms INTEGER, decode_hash TEXT, chromaprint_fp BLOB, content_group_id INTEGER,"
+            " analyzed_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'ok');"
+            "CREATE TABLE content_groups(id INTEGER PRIMARY KEY AUTOINCREMENT);"
+            "CREATE TABLE features(content_group_id INTEGER PRIMARY KEY, tempo_bpm REAL, loudness_lufs REAL,"
+            " loudness_std_db REAL, spectral_centroid_mean_hz REAL, spectral_centroid_std_hz REAL,"
+            " spectral_flatness_mean REAL, zero_crossing_rate REAL, onset_rate_hz REAL, energy REAL,"
+            " extractor TEXT NOT NULL, version TEXT NOT NULL);"
+            "CREATE TABLE semantic_generations(id INTEGER PRIMARY KEY, capability TEXT, model TEXT,"
+            " checkpoint_sha256 TEXT, feature_revision TEXT, vector_dim INTEGER, active INTEGER);"
+            "CREATE TABLE embeddings(content_group_id INTEGER, generation_id INTEGER, dim INTEGER,"
+            " vector BLOB, PRIMARY KEY(content_group_id, generation_id));"
+            "CREATE TABLE track_neighbors(content_group_id INTEGER, neighbor_group_id INTEGER, rank INTEGER,"
+            " cosine REAL, generation_id INTEGER, algorithm_revision TEXT, top_k INTEGER,"
+            " PRIMARY KEY(content_group_id, generation_id, rank));",
+            nullptr, nullptr, nullptr), SQLITE_OK);
+    }
+
+    QVector<int> expectedRatings;
+    {
+        const auto install = domain::CoreStore::open(corePath).and_then([](const auto &s) { return s.installation(); });
+        QVERIFY(install);
+        const auto listener = install->listener;
+        NavigationFixture desktop({}, RuntimeHost::Mode::Threaded);
+        QVERIFY2(desktop.start({}, 10000, &generation), qPrintable(desktop.startupError()));
+        QVector<Track> queueTracks;
+        for (int i = 0; i < 16; ++i) {
+            const int score = 10 + (i % 10) * 10;
+            expectedRatings.push_back(score);
+            std::optional<domain::CoreResult<domain::CoreCommandOutcome>> rated;
+            desktop.client()->post([listener, rec = singleRecordings[i].toStdString(), score, i, &rated](AppCore &core) {
+                QVERIFY(core.m_catalogueOwner->submit(&core,
+                    domain::CoreCommand{mintId("edit").toStdString(),
+                        domain::EditAnnotation{listener, rec, 2000 + i, domain::RatingEdit{static_cast<unsigned>(score)}}, {}},
+                    [&rated](auto res) { rated = std::move(res); }));
+            });
+            QTRY_VERIFY_WITH_TIMEOUT(rated.has_value(), 10000);
+            QVERIFY2(rated->has_value(), rated->has_value() ? "" : rated->error().detail.c_str());
+
+            Track t;
+            t.path = singlePaths[i];
+            t.title = u"Solo Track %1"_s.arg(i, 2, 10, QLatin1Char('0'));
+            t.artistName = u"Solo Artist %1"_s.arg(i, 2, 10, QLatin1Char('0'));
+            t.albumTitle = u"Solo Album %1"_s.arg(i, 2, 10, QLatin1Char('0'));
+            t.localCatalogue.emplace();
+            t.localCatalogue->recording = singleRecordings[i];
+            t.localCatalogue->observedRecording = singleRecordings[i];
+            queueTracks.push_back(t);
+        }
+        // Duplicate all 16 recordings (32 total tracks) to exercise subject deduplication and batching.
+        for (int i = 0; i < 16; ++i) {
+            expectedRatings.push_back(expectedRatings[i]);
+            queueTracks.push_back(queueTracks[i]);
+        }
+        desktop.client()->post([queueTracks](AppCore &core) {
+            core.player()->resetQueue(queueTracks, 0, 1);
+            core.queueSession()->saveQueueState();
+            core.queueSession()->saveCurrentQueueAs(u"Batched Perf Queue"_s);
+        });
+        QVERIFY(desktop.drain());
+        bool flushed = false;
+        desktop.client()->post([&flushed](AppCore &core) {
+            core.queueSession()->flushCoreQueue([&flushed](bool ok) { flushed = ok; });
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(flushed, 10000);
+        QVERIFY(desktop.shutdown());
+    }
+
+    {
+        perfTrace.reset();
+        perfTrace.measure = true;
+        NavigationFixture desktop({}, RuntimeHost::Mode::Threaded);
+        QVERIFY2(desktop.start({}, 10000, &generation), qPrintable(desktop.startupError()));
+        QTRY_COMPARE_WITH_TIMEOUT(desktop.client()->snapshot().queue.tracks.size(), 32, 10000);
+        perfTrace.measure = false;
+
+        qInfo() << "Startup + 32-track queue load: coreMetaReads=" << perfTrace.coreMetaReads.load()
+                << "runtimeCoreMetaReads=" << perfTrace.runtimeCoreMetaReads.load()
+                << "runtimeFeatureConnections=" << perfTrace.runtimeFeatureConnections();
+        QCOMPARE(perfTrace.runtimeFeatureConnections(), 1);
+        // Unbatched hydration ran 1 core.installation() per track (>= 32 on runtime thread alone).
+        QVERIFY2(perfTrace.runtimeCoreMetaReads.load() <= 12,
+            qPrintable(u"Expected bounded runtime core_meta reads during startup+queue load, got %1"_s
+                .arg(perfTrace.runtimeCoreMetaReads.load())));
+        QVERIFY2(perfTrace.coreMetaReads.load() < 32,
+            qPrintable(u"Expected startup+32-track queue load to avoid per-track core_meta reads, got %1"_s
+                .arg(perfTrace.coreMetaReads.load())));
+
+        const auto loaded = desktop.client()->snapshot().queue.tracks;
+        QCOMPARE(loaded.size(), 32);
+        for (int i = 0; i < 32; ++i) {
+            QVERIFY(loaded[i].localFile.has_value());
+            QVERIFY(loaded[i].localCatalogue.has_value());
+            QVERIFY(loaded[i].hasUserRating);
+            QCOMPARE(loaded[i].effectiveRating0To100, expectedRatings[i]);
+        }
+
+        // Verify restoreSnapshot() also batches hydration and preserves ratings & witnesses.
+        QJsonObject savedSnap;
+        QString savedKey;
+        desktop.client()->post([&](AppCore &core) {
+            const auto rootSnap = core.queueSession()->loadQueueSnapshotsRoot();
+            const auto saved = rootSnap.value(u"saved"_s).toArray();
+            if (!saved.isEmpty()) {
+                savedSnap = saved.first().toObject();
+                savedKey = savedSnap.value(u"id"_s).toString();
+            }
+        });
+        QVERIFY(desktop.drain());
+        QVERIFY(!savedSnap.isEmpty());
+
+        perfTrace.reset();
+        perfTrace.measure = true;
+        desktop.client()->post([savedSnap, savedKey](AppCore &core) {
+            core.player()->resetQueue({}, -1, -1);
+            core.queueSession()->restoreSnapshot(savedSnap, savedKey, 0);
+        });
+        QVERIFY(desktop.drain());
+        perfTrace.measure = false;
+        qInfo() << "restoreSnapshot (32 tracks): coreMetaReads=" << perfTrace.coreMetaReads.load()
+                << "runtimeCoreMetaReads=" << perfTrace.runtimeCoreMetaReads.load();
+        QVERIFY2(perfTrace.runtimeCoreMetaReads.load() <= 5,
+            qPrintable(u"Expected <= 5 runtime core_meta reads during 32-track restoreSnapshot, got %1"_s
+                .arg(perfTrace.runtimeCoreMetaReads.load())));
+
+        const auto restored = desktop.client()->snapshot().queue.tracks;
+        QCOMPARE(restored.size(), 32);
+        for (int i = 0; i < 32; ++i) {
+            QVERIFY(restored[i].localFile.has_value());
+            QVERIFY(restored[i].hasUserRating);
+            QCOMPARE(restored[i].effectiveRating0To100, expectedRatings[i]);
+        }
+        QVERIFY(desktop.shutdown());
+    }
 }
 
 void LocalFileExplorerTest::bulkRatingAndFlagPacingAndShutdownFlush()

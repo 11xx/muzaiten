@@ -58,6 +58,7 @@ private slots:
     void orphanedFileFeatureRowsAreSwept();
     void decodeCeilingReportsOversizedWithoutPartialWrite();
     void decodeBudgetBoundsReservationsWithoutChangingResults();
+    void refreshCheckpointsWalToZero();
 };
 
 namespace {
@@ -2344,6 +2345,35 @@ void IndexerScanTest::decodeBudgetBoundsReservationsWithoutChangingResults()
     QCOMPARE(storeSnapshot(dir.filePath(QStringLiteral("serial.sqlite"))), expected);
     QCOMPARE(storeSnapshot(dir.filePath(QStringLiteral("bounded.sqlite"))), expected);
     QCOMPARE(storeSnapshot(dir.filePath(QStringLiteral("exclusive.sqlite"))), expected);
+}
+
+void IndexerScanTest::refreshCheckpointsWalToZero()
+{
+    requireTool(QStringLiteral("ffmpeg"));
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QDir audioDir(dir.filePath(QStringLiteral("audio")));
+    QVERIFY(QDir().mkpath(audioDir.absolutePath()));
+    const QString clip = audioDir.filePath(QStringLiteral("wal-check.wav"));
+    ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
+            QStringLiteral("anoisesrc=color=pink:duration=3:amplitude=0.2:sample_rate=44100:seed=9"), clip});
+    const QString library = dir.filePath(QStringLiteral("library.sqlite"));
+    const QString features = dir.filePath(QStringLiteral("features.sqlite"));
+    createLibrary(library, {clip});
+
+    const QJsonObject result = runIndexer({
+        QStringLiteral("refresh"), QStringLiteral("--library"), library,
+        QStringLiteral("--features"), features, QStringLiteral("--jobs"), QStringLiteral("1"),
+        QStringLiteral("--json"),
+    });
+    QCOMPARE(result.value(QStringLiteral("scanned")).toInt(), 1);
+    QCOMPARE(result.value(QStringLiteral("failed")).toInt(), 0);
+    QVERIFY(QFileInfo::exists(features));
+
+    const QFileInfo walInfo(features + QStringLiteral("-wal"));
+    QVERIFY2(!walInfo.exists() || walInfo.size() == 0,
+             qPrintable(QStringLiteral("Expected checkpointed WAL, got %1 bytes").arg(walInfo.size())));
 }
 
 QTEST_MAIN(IndexerScanTest)

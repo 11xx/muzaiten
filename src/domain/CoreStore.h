@@ -14,6 +14,7 @@
 #include <expected>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -229,7 +230,7 @@ struct Holding {
     std::optional<std::string> release; // owning release for a held track
 };
 
-enum class CoreOpen { ReadSnapshot, WriteExisting, Initialize, PeerSnapshot };
+enum class CoreOpen { ReadSnapshot, ReusableRead, WriteExisting, Initialize, PeerSnapshot };
 
 struct LocalDirectoryFile {
     std::string_view path, id;
@@ -309,6 +310,7 @@ struct LocalCatalogueFile {
     };
     std::vector<Membership> memberships;
     bool scannerEdition = false;
+    musicdata::Value observedReleaseLayout = {};
 };
 
 struct LocalEdition {
@@ -316,13 +318,39 @@ struct LocalEdition {
     MetadataView metadata;
 };
 
+struct LocalArtistAliases {
+    std::map<std::string, std::string, std::less<>> canonical;
+    bool complete = true;
+};
+
 // Thread-confined connection. A ReadSnapshot pins one committed SQLite read
-// transaction for its lifetime. Cancellation callbacks must not re-enter it.
+// transaction for its lifetime. A ReusableRead handle stays outside any SQLite
+// transaction between ReadSnapshotScope lifetimes. Cancellation callbacks must
+// not re-enter it.
 class CoreStore {
+    struct Connection;
 public:
+    class ReadSnapshotScope {
+    public:
+        ReadSnapshotScope() = default;
+        ~ReadSnapshotScope();
+        ReadSnapshotScope(ReadSnapshotScope &&) noexcept;
+        ReadSnapshotScope &operator=(ReadSnapshotScope &&) noexcept;
+        ReadSnapshotScope(const ReadSnapshotScope &) = delete;
+        ReadSnapshotScope &operator=(const ReadSnapshotScope &) = delete;
+
+    private:
+        friend class CoreStore;
+        explicit ReadSnapshotScope(Connection *owner) : connection(owner) {}
+        Connection *connection = nullptr;
+    };
+
     static CoreResult<CoreStore> open(const CorePath &path);
+    static CoreResult<CoreStore> openReusableReader(const CorePath &path);
     static CoreResult<CoreStore> openBoundedSnapshot(const CorePath &path,
         const std::function<bool()> &cancelled, unsigned maxVmSteps);
+    CoreResult<ReadSnapshotScope> beginSnapshot(const CorePath &path);
+    bool matchesPath(const CorePath &path) const;
     ~CoreStore();
     CoreStore(CoreStore &&) noexcept;
     CoreStore &operator=(CoreStore &&) noexcept;
@@ -344,7 +372,8 @@ public:
     CoreResult<void> visitLocalFile(std::string_view path, const FilePlacementHandle &file,
         const std::function<void(const LocalDirectoryFile &)> &visit, bool allowNewerVersion = false) const;
     CoreResult<void> visitCapturedLocalFile(std::string_view path, const std::optional<ScanReadWitness> &expected,
-        const std::function<void(const LocalDirectoryFile &)> &visit) const;
+        const std::function<void(const LocalDirectoryFile &)> &visit,
+        const std::optional<ScanReadWitness> &observedLive = {}) const;
 
     CoreResult<void> visitLocalCatalogue(const std::optional<std::vector<std::string>> &enabledRoots,
         const std::function<void(LocalCatalogueFile)> &visit, const std::function<bool()> &cancelled) const;
@@ -358,6 +387,8 @@ public:
     CoreResult<std::string> currentObservedRecordingForPath(std::string_view path) const;
     CoreResult<LocalEdition> localEdition(std::string_view release, const CoreViewOptions &options) const;
     CoreResult<std::string> localArtistCanonical(std::string_view artist) const;
+    CoreResult<LocalArtistAliases> localArtistAliases(std::size_t maxBytes,
+        const std::function<bool()> &cancelled = {}) const;
 
     struct CurrentFileCapture {
         std::int64_t version;
@@ -504,7 +535,6 @@ private:
     void commitSources(detail::Transaction &tx, const CatalogueCommit &change,
         const std::function<bool()> &cancelled);
     template<class Call> auto queryView(const CoreViewOptions &options, Call call) const;
-    struct Connection;
     explicit CoreStore(std::unique_ptr<Connection> connection);
     std::unique_ptr<Connection> db;
 };

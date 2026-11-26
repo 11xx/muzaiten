@@ -35,6 +35,54 @@
 namespace {
 using namespace LocalCatalogue;
 
+template<class T>
+T requireCoreRead(muzaiten::domain::CoreResult<T> result, const QString &operation = QStringLiteral("library_read"))
+{
+    if (!result) throw AsyncStoreRejection(Async::errorFromCore(result.error(), operation));
+    if constexpr (!std::is_void_v<T>) return std::move(*result);
+}
+
+} // namespace
+
+struct LibraryReader::CoreCache final {
+    struct Handle {
+        muzaiten::domain::CoreStore &core;
+        muzaiten::domain::CoreStore::ReadSnapshotScope snapshot;
+    };
+
+    muzaiten::domain::CoreResult<Handle> tryAcquire(const muzaiten::domain::CorePath &path)
+    {
+        using namespace muzaiten::domain;
+        if (store && store->matchesPath(path)) {
+            if (auto snap = store->beginSnapshot(path))
+                return Handle{*store, std::move(*snap)};
+            else if (snap.error().code == CoreErrorCode::Cancelled)
+                return std::unexpected(std::move(snap.error()));
+            store.reset();
+        } else {
+            store.reset();
+        }
+        auto opened = CoreStore::openReusableReader(path);
+        if (!opened) return std::unexpected(std::move(opened.error()));
+        store.emplace(std::move(*opened));
+        auto snap = store->beginSnapshot(path);
+        if (!snap) {
+            store.reset();
+            return std::unexpected(std::move(snap.error()));
+        }
+        return Handle{*store, std::move(*snap)};
+    }
+
+    Handle acquire(const muzaiten::domain::CorePath &path, const QString &operation = QStringLiteral("library_read"))
+    {
+        return requireCoreRead(tryAcquire(path), operation);
+    }
+
+    std::optional<muzaiten::domain::CoreStore> store;
+};
+
+namespace {
+
 class ReadStores final {
 public:
     explicit ReadStores(LibraryReader::Paths storePaths)
@@ -89,6 +137,7 @@ public:
     bool ready = false;
     bool libraryReady = false;
     BrowseIndex browse;
+    LibraryReader::CoreCache core;
 private:
     static qint64 featureStamp(const QString &path)
     {
@@ -179,7 +228,27 @@ QList<ListenHistoryStore::HistoryRow> LibraryReader::Stores::historyRows(int lim
     const auto entries = snapshot->recentListens(limit);
     if (!entries) throw AsyncStoreRejection(Async::errorFromCore(entries.error(), QStringLiteral("listen_history")));
     QList<ListenHistoryStore::HistoryRow> rows;
-    const auto core = domain::CoreStore::open(selectedHistory->corePath());
+    std::optional<LibraryReader::CoreCache::Handle> cachedCore;
+    std::optional<domain::CoreStore> fallbackCore;
+    bool coreAttempted = false;
+    const auto resolveCore = [&]() -> domain::CoreStore * {
+        if (cachedCore) return &cachedCore->core;
+        if (fallbackCore) return &*fallbackCore;
+        if (coreAttempted) return nullptr;
+        coreAttempted = true;
+        if (coreCache) {
+            if (auto acquired = coreCache->tryAcquire(selectedHistory->corePath())) {
+                cachedCore.emplace(std::move(*acquired));
+                return &cachedCore->core;
+            }
+            return nullptr;
+        }
+        if (auto opened = domain::CoreStore::open(selectedHistory->corePath())) {
+            fallbackCore.emplace(std::move(*opened));
+            return &*fallbackCore;
+        }
+        return nullptr;
+    };
     for (const auto &displayed : *entries) {
         const auto &entry = displayed.entry;
         const auto body = musicdata::decodeRecord(entry.listen.body);
@@ -207,13 +276,15 @@ QList<ListenHistoryStore::HistoryRow> LibraryReader::Stores::historyRows(int lim
                     duration && *duration <= INT64_MAX)
                 row.track.durationMs = static_cast<qint64>(*duration);
         }
-        if (row.track.title.isEmpty() && core) {
+        if (row.track.title.isEmpty()) {
             const auto id = musicdata::textMember(body, "recording");
             if (!id.empty()) {
-                const auto recording = core->find(id);
-                if (recording && *recording)
-                    row.track.title = QString::fromStdString(std::string(musicdata::textMember(
-                        musicdata::decodeRecord((*recording)->body), "title")));
+                if (auto *core = resolveCore()) {
+                    const auto recording = core->find(id);
+                    if (recording && *recording)
+                        row.track.title = QString::fromStdString(std::string(musicdata::textMember(
+                            musicdata::decodeRecord((*recording)->body), "title")));
+                }
             }
         }
         if (delivery) row.deliveries = delivery->deliveries(row.listenId);
@@ -248,7 +319,7 @@ Async::RequestId LibraryReader::enqueue(QObject *context, Async::Revision revisi
             owned.openLegacy();
             SqlUtil::ErrorCapture failures;
             Stores stores{owned.library, owned.playlists, *owned.history, owned.featureStore(),
-                owned.paths.selectedHistory.get(), owned.delivery.get(), catalogue.get()};
+                owned.paths.selectedHistory.get(), owned.delivery.get(), catalogue.get(), &owned.core};
             work(stores);
             if (!failures.error().isEmpty())
                 throw AsyncStoreFault(Async::classifyStorageMessage(failures.error(), QStringLiteral("library_read")));
@@ -299,7 +370,7 @@ LibraryReader::DirectoryRows selectedDirectory(const CorePath &path, ReadStores 
 {
     const auto scope = configuredLocalRoots(owned.library, directory);
     if (cancelled()) return {};
-    auto core = requireRead(CoreStore::open(path), QStringLiteral("local_directory"));
+    auto [core, snapshot] = owned.core.acquire(path, QStringLiteral("local_directory"));
     LibraryReader::DirectoryRows rows;
     QSet<QString> directories, files;
     DirectoryBudget budget{budgets.directoryMemoryBytes, QStringLiteral("local_directory"),
@@ -364,7 +435,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
     const auto budgets = budgetState.snapshot();
     auto roots = configuredLocalRoots(owned.library, {});
     if (roots) std::ranges::sort(*roots);
-    auto core = requireRead(CoreStore::open(path), QStringLiteral("local_catalogue"));
+    auto [core, snapshot] = owned.core.acquire(path, QStringLiteral("local_catalogue"));
     auto revision = requireRead(core.localCatalogueRevision(), QStringLiteral("local_catalogue"));
     const bool reindexRequested = budgetState.consumeReindex();
     const bool browseCurrent = !reindexRequested
@@ -560,7 +631,7 @@ void readSelectedFile(const CorePath &path, ReadStores &owned, const Track &trac
     })) return;
     if (cancelled()) return;
 
-    auto core = requireRead(CoreStore::open(path));
+    auto [core, snapshot] = owned.core.acquire(path);
     const auto &selected = *track.localFile;
     FilePlacementHandle handle{selected.id.toStdString(), selected.placementVersion};
     bool found = false;
@@ -654,29 +725,50 @@ void LibraryReader::localFileForPlayback(QObject *context, Async::Revision revis
         });
 }
 
+namespace {
+template<class Call>
+auto readCoreStore(LibraryReader::CoreCache *cache, const CorePath &path, Call call)
+{
+    if (cache) {
+        auto [core, snapshot] = cache->acquire(path);
+        return call(core);
+    }
+    auto core = requireRead(CoreStore::open(path));
+    return call(core);
+}
+}
+
 qint64 LibraryReader::Stores::mpdSourceId() const
 {
     if (!selectedCatalogue) return library.mpdSourceId();
-    return requireRead(requireRead(CoreStore::open(*selectedCatalogue)).mpdSourceId());
+    return readCoreStore(coreCache, *selectedCatalogue, [](const CoreStore &core) {
+        return requireRead(core.mpdSourceId());
+    });
 }
 
 QVector<Artist> LibraryReader::Stores::mpdAlbumArtists() const
 {
     if (!selectedCatalogue) return library.mpdAlbumArtists();
-    return requireRead(requireRead(CoreStore::open(*selectedCatalogue)).mpdAlbumArtists());
+    return readCoreStore(coreCache, *selectedCatalogue, [](const CoreStore &core) {
+        return requireRead(core.mpdAlbumArtists());
+    });
 }
 
 QVector<Album> LibraryReader::Stores::mpdAlbumsForArtist(const QString &artist, const QString &musicDirectory) const
 {
     if (!selectedCatalogue) return library.mpdAlbumsForArtist(artist, musicDirectory);
-    return requireRead(requireRead(CoreStore::open(*selectedCatalogue)).mpdAlbumsForArtist(artist));
+    return readCoreStore(coreCache, *selectedCatalogue, [&](const CoreStore &core) {
+        return requireRead(core.mpdAlbumsForArtist(artist));
+    });
 }
 
 QVector<Track> LibraryReader::Stores::mpdTracksForArtist(const QString &artist, const QString &musicDirectory,
     const QStringList &albums) const
 {
     if (!selectedCatalogue) return library.mpdTracksForArtist(artist, musicDirectory, albums);
-    return requireRead(requireRead(CoreStore::open(*selectedCatalogue)).mpdTracksForArtist(artist, albums));
+    return readCoreStore(coreCache, *selectedCatalogue, [&](const CoreStore &core) {
+        return requireRead(core.mpdTracksForArtist(artist, albums));
+    });
 }
 
 void LibraryReader::localCatalogue(QObject *context, Async::Revision revision, CatalogueQuery query,
@@ -709,7 +801,7 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                 const auto *field = get<std::uint64_t>(member(body, key));
                 return field && std::in_range<qint64>(*field) ? static_cast<qint64>(*field) : 0;
             };
-            auto core = requireRead(CoreStore::open(*path), QStringLiteral("core_playlists"));
+            auto [core, coreSnapshot] = owned.core.acquire(*path, QStringLiteral("core_playlists"));
             std::vector<CorePlaylist> playlists;
             if (playlist) {
                 auto row = requireRead(core.playlist(playlist->toStdString()), QStringLiteral("core_playlists"));
@@ -858,7 +950,7 @@ void LibraryReader::localPlaylistCandidates(QObject *context, Async::Revision re
         [selected = m_catalogue, budgets = m_impl->budgets, result, paths = std::move(paths)](ReadStores &owned, const auto &cancelled) {
             const auto limits = budgets->snapshot();
             const auto roots = configuredLocalRoots(owned.library, {});
-            auto core = requireRead(CoreStore::open(*selected), QStringLiteral("playlist_candidates"));
+            auto [core, snapshot] = owned.core.acquire(*selected, QStringLiteral("playlist_candidates"));
             DirectoryBudget budget{limits.playlistMemoryBytes, QStringLiteral("playlist_candidates"),
                 QStringLiteral("The playlist candidates exceed the memory limit")};
             QSet<QString> seen;
@@ -924,7 +1016,7 @@ void LibraryReader::trackFlags(QObject *context, Async::Revision revision, QVect
                 return;
             }
 
-            const auto core = requireRead(CoreStore::open(*path), QStringLiteral("track_flags"));
+            auto [core, snapshot] = owned.core.acquire(*path, QStringLiteral("track_flags"));
             const auto installation = requireRead(core.installation(), QStringLiteral("track_flags"));
             const auto roots = configuredLocalRoots(owned.library, {});
             QSet<QString> resolved;
@@ -973,8 +1065,8 @@ void LibraryReader::personalAnnotations(QObject *context, Async::Revision revisi
     auto result = std::make_shared<PersonalAnnotations>();
     m_impl->workers.submitCancellable(context, revision,
         [path = m_catalogue, result, subject = std::move(subject), file = std::move(file)]
-        (ReadStores &, const auto &cancelled) {
-            const auto core = requireRead(CoreStore::open(*path));
+        (ReadStores &owned, const auto &cancelled) {
+            auto [core, snapshot] = owned.core.acquire(*path);
             const auto install = requireRead(core.installation());
             auto original = subject.toStdString();
             if (original.empty() && file.localFile) {

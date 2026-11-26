@@ -26,7 +26,11 @@ inline constexpr int portableProvenanceSchemaVersion = 18;
 inline constexpr int restoreProposalSchemaVersion = 19;
 inline constexpr int genreSettingsSchemaVersion = 20;
 inline constexpr int privateDerivedIndexSchemaVersion = 21;
-inline constexpr int schemaVersion = privateDerivedIndexSchemaVersion;
+inline constexpr int pairEventIndexSchemaVersion = 22;
+inline constexpr int schemaVersion = pairEventIndexSchemaVersion;
+
+inline constexpr auto pairEventStateIndexSchema =
+    "CREATE INDEX ops_pair_event_state ON ops_pair_event(state,seq)";
 
 inline constexpr auto queueHintSchema = R"(CREATE TABLE ops_queue_occurrence_hint(
     occurrence_rid INTEGER PRIMARY KEY REFERENCES occurrence,

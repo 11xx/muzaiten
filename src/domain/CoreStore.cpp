@@ -46,6 +46,7 @@
 #include <map>
 #include <set>
 #include <tuple>
+#include <utility>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -71,7 +72,10 @@ Database::Database(const std::filesystem::path &file, bool writable, bool readOn
     handle.reset(connection);
     check(status);
     check(sqlite3_busy_timeout(get(), 1500));
-    exec("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON");
+    exec("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA cache_size=-65536");
+    if constexpr (sizeof(void *) >= 8) {
+        if (!file.empty()) exec("PRAGMA mmap_size=268435456");
+    }
 }
 
 void Database::check(int status) const
@@ -125,6 +129,7 @@ void verifyCoreSchemaObjects(const Database &db, RowId version)
     if (version >= restoreProposalSchemaVersion) definitions.insert(restoreProposalSchema);
     if (version >= genreSettingsSchemaVersion) definitions.insert(genreSettingsSchema);
     if (version >= privateDerivedIndexSchemaVersion) definitions.insert(queueHintSchema);
+    if (version >= pairEventIndexSchemaVersion) definitions.insert(pairEventStateIndexSchema);
     Query objects(db, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
         AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
     while (objects.next()) {
@@ -280,7 +285,7 @@ enum class FileState {
     CatalogueRevision = catalogueRevisionSchemaVersion, Playlist = playlistSchemaVersion, Queue = queueSchemaVersion,
     Mpd = mpdSchemaVersion, Portable = portableSchemaVersion, PortableProvenance = portableProvenanceSchemaVersion,
     RestoreProposal = restoreProposalSchemaVersion, GenreSettings = genreSettingsSchemaVersion,
-    PrivateDerivedIndex = privateDerivedIndexSchemaVersion
+    PrivateDerivedIndex = privateDerivedIndexSchemaVersion, PairEventIndex = pairEventIndexSchemaVersion
 };
 
 FileState diskFile(const fs::path &file)
@@ -313,6 +318,7 @@ FileState diskFile(const fs::path &file)
     case restoreProposalSchemaVersion: return FileState::RestoreProposal;
     case genreSettingsSchemaVersion: return FileState::GenreSettings;
     case privateDerivedIndexSchemaVersion: return FileState::PrivateDerivedIndex;
+    case pairEventIndexSchemaVersion: return FileState::PairEventIndex;
     default: fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
     }
 }
@@ -438,6 +444,7 @@ void upgrade(const Database &db, const GenerationId &generation, const std::func
             write(db, "UPDATE link SET private_rid=?1 WHERE rid=?2", *privateRid, unindexed.integer(0));
         }
     }
+    if (version < pairEventIndexSchemaVersion) db.exec(pairEventStateIndexSchema);
     db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     tx.commit();
 }
@@ -511,6 +518,7 @@ void initializeCoreSchema(const Database &db, std::string_view generation, std::
     db.exec(restoreProposalSchema);
     db.exec(genreSettingsSchema);
     db.exec(queueHintSchema);
+    db.exec(pairEventStateIndexSchema);
     db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     write(db, "INSERT INTO core_meta VALUES(1,?1,?2,?3,0)", generation, listener, origin);
     write(db, "INSERT INTO identity(public_id,required_kind) VALUES(?1,'listener'),(?2,'origin')", listener, origin);
@@ -520,9 +528,9 @@ void initializeCoreSchema(const Database &db, std::string_view generation, std::
 }
 
 struct CoreStore::Connection {
-    Connection(const CorePath &path, std::shared_ptr<GenerationLease> owner, bool write, bool readOnlyWal)
+    Connection(const CorePath &path, std::shared_ptr<GenerationLease> owner, bool write, bool roWal)
         : lease(std::move(owner)), snapshot(lease ? nullptr : std::make_unique<LocalSnapshot>(path)),
-          sql(path.file, write, readOnlyWal), sources(sql), writable(write) {}
+          sql(path.file, write, roWal), sources(sql), writable(write), readOnlyWal(roWal) {}
     void requireAssertions() const
     {
         if (version == catalogueSchemaVersion)
@@ -537,7 +545,45 @@ struct CoreStore::Connection {
     int version = schemaVersion;
     std::function<bool()> readCancelled;
     unsigned readStepsLeft = 0;
+    std::filesystem::path file;
+    std::string generation;
+    dev_t device = 0;
+    ino_t inode = 0;
+    bool readOnlyWal = false;
+    bool reusable = false;
+    bool inSnapshot = false;
+    bool poisoned = false;
 };
+
+CoreStore::ReadSnapshotScope::~ReadSnapshotScope()
+{
+    if (!connection) return;
+    if (sqlite3_exec(connection->sql.get(), "ROLLBACK", nullptr, nullptr, nullptr) != SQLITE_OK
+        || !sqlite3_get_autocommit(connection->sql.get())) {
+        connection->poisoned = true;
+    }
+    connection->inSnapshot = false;
+}
+
+CoreStore::ReadSnapshotScope::ReadSnapshotScope(ReadSnapshotScope &&other) noexcept
+    : connection(std::exchange(other.connection, nullptr))
+{
+}
+
+CoreStore::ReadSnapshotScope &CoreStore::ReadSnapshotScope::operator=(ReadSnapshotScope &&other) noexcept
+{
+    if (this != &other) {
+        if (connection) {
+            if (sqlite3_exec(connection->sql.get(), "ROLLBACK", nullptr, nullptr, nullptr) != SQLITE_OK
+                || !sqlite3_get_autocommit(connection->sql.get())) {
+                connection->poisoned = true;
+            }
+            connection->inSnapshot = false;
+        }
+        connection = std::exchange(other.connection, nullptr);
+    }
+    return *this;
+}
 
 CoreStore::CoreStore(std::unique_ptr<Connection> connection) : db(std::move(connection)) {}
 CoreStore::~CoreStore() = default;
@@ -549,10 +595,59 @@ CoreResult<CoreStore> CoreStore::open(const CorePath &path)
     return open(path, CoreOpen::ReadSnapshot, {});
 }
 
+CoreResult<CoreStore> CoreStore::openReusableReader(const CorePath &path)
+{
+    return open(path, CoreOpen::ReusableRead, {});
+}
+
 CoreResult<CoreStore> CoreStore::openBoundedSnapshot(const CorePath &path,
     const std::function<bool()> &cancelled, unsigned maxVmSteps)
 {
     return open(path, CoreOpen::ReadSnapshot, {}, false, cancelled, maxVmSteps);
+}
+
+bool CoreStore::matchesPath(const CorePath &path) const
+{
+    if (!db || !db->reusable || db->poisoned || db->inSnapshot) return false;
+    if (db->file != path.file || db->generation != path.generation.text()) return false;
+    try {
+        const auto info = StorePaths::privateFile(path.file);
+        if (!info || info->st_dev != db->device || info->st_ino != db->inode) return false;
+        const bool paired = StorePaths::privateFile(path.file.parent_path() / "history.sqlite").has_value();
+        if (paired != db->readOnlyWal) return false;
+        if (db->readOnlyWal && StorePaths::privateFile(path.file.native() + "-journal").has_value()) return false;
+        return true;
+    } catch (const StorePaths::Refusal &) {
+        return false;
+    }
+}
+
+CoreResult<CoreStore::ReadSnapshotScope> CoreStore::beginSnapshot(const CorePath &path)
+{
+    return storeResult([&] {
+        if (!db || !db->reusable || db->poisoned || db->inSnapshot)
+            fail(CoreErrorCode::Unopened, "Reusable Core reader is unavailable");
+        checkedResult(path.recheck());
+        if (db->file != path.file || db->generation != path.generation.text())
+            fail(CoreErrorCode::StaleRevision, "Reusable Core reader target changed");
+        const auto info = checkedPrivateFile(path.file);
+        if (!info || info->st_dev != db->device || info->st_ino != db->inode)
+            fail(CoreErrorCode::StaleRevision, "Core file was replaced");
+        const bool paired = privateFileExists(path.file.parent_path() / "history.sqlite");
+        if (paired != db->readOnlyWal)
+            fail(CoreErrorCode::StaleRevision, "Core pairing mode changed");
+        if (db->readOnlyWal && privateFileExists(path.file.native() + "-journal"))
+            fail(CoreErrorCode::Busy, "Core requires journal recovery by its owner");
+        db->sql.exec("BEGIN");
+        db->inSnapshot = true;
+        ReadSnapshotScope scope(db.get());
+        const auto version = pragma(db->sql, "PRAGMA user_version");
+        if (version < catalogueSchemaVersion || version > schemaVersion)
+            fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
+        if (version != db->version)
+            db->version = verifyInstallation(db->sql, path.generation);
+        return scope;
+    });
 }
 
 CoreResult<CoreStore> CoreStore::open(const CorePath &path, CoreOpen mode,
@@ -560,6 +655,7 @@ CoreResult<CoreStore> CoreStore::open(const CorePath &path, CoreOpen mode,
 {
     return storeResult([&] {
         const bool writable = mode == CoreOpen::WriteExisting || mode == CoreOpen::Initialize;
+        const bool reusable = mode == CoreOpen::ReusableRead;
         const bool owned = writable || mode == CoreOpen::PeerSnapshot;
         if (owned != bool(lease) || (lease && !lease->covers(path)))
             fail(CoreErrorCode::WrongOwner, "Core owner operation requires the selected generation lease");
@@ -592,6 +688,7 @@ CoreResult<CoreStore> CoreStore::open(const CorePath &path, CoreOpen mode,
         if (state == FileState::Missing || (state == FileState::Empty && mode != CoreOpen::Initialize))
             fail(CoreErrorCode::Unopened, "Core has not been initialized");
 
+        const auto statInfo = reusable ? checkedPrivateFile(path.file) : std::nullopt;
         const bool readOnlyWal = paired && !writable;
         if (readOnlyWal && privateFileExists(path.file.native() + "-journal"))
             fail(CoreErrorCode::Busy, "Core requires journal recovery by its owner");
@@ -621,7 +718,16 @@ CoreResult<CoreStore> CoreStore::open(const CorePath &path, CoreOpen mode,
                 else if (privateFileExists(path.file.native() + ".accepted"))
                     fail(CoreErrorCode::RecoveryRequired, "Core schema predates its acknowledged write witness");
             }
-            if (writable) sql.exec("COMMIT");
+            if (writable || reusable) sql.exec("COMMIT");
+        }
+        if (reusable) {
+            if (!statInfo) fail(CoreErrorCode::Unopened, "Core has not been initialized");
+            connection->file = path.file;
+            connection->generation = path.generation.text();
+            connection->device = statInfo->st_dev;
+            connection->inode = statInfo->st_ino;
+            connection->readOnlyWal = readOnlyWal;
+            connection->reusable = true;
         }
         if (writable) {
             sql.exec("PRAGMA synchronous=FULL");
@@ -778,18 +884,20 @@ bool hasDirectoryFiles(const Database &db, std::string_view directory, const Dir
     });
 }
 
-std::optional<ScanReadWitness> matchingFileWitness(const Query &row, std::string_view path, int signature, int witness)
+std::optional<ScanReadWitness> matchingFileWitness(const Query &row, std::string_view path, int signature, int witness,
+    const std::optional<ScanReadWitness> &observedLive = {})
 {
-    const auto live = scanPathWitness(std::string(path));
+    const auto live = observedLive ? observedLive : scanPathWitness(std::string(path));
     if (!live || live->signature.size != row.integer(signature) || live->signature.mtimeSeconds != row.integer(signature + 1)
         || (!row.null(signature + 2) && live->signature.mtimeNanoseconds != row.integer(signature + 2))) return {};
     if (const auto captured = storedFileWitness(row, witness, live->signature); captured && *captured != *live) return {};
     return live;
 }
 
-void visitDirectoryFile(const Query &row, std::string_view path, const std::function<void(const LocalDirectoryFile &)> &visit)
+void visitDirectoryFile(const Query &row, std::string_view path, const std::function<void(const LocalDirectoryFile &)> &visit,
+    const std::optional<ScanReadWitness> &observedLive = {})
 {
-    const auto live = matchingFileWitness(row, path, 3, 10);
+    const auto live = matchingFileWitness(row, path, 3, 10, observedLive);
     if (!live) return;
 
     const auto comparable = row.bytes(9);
@@ -965,7 +1073,8 @@ CoreResult<std::string> CoreStore::currentObservedRecordingForPath(std::string_v
 }
 
 CoreResult<void> CoreStore::visitCapturedLocalFile(std::string_view path, const std::optional<ScanReadWitness> &expected,
-    const std::function<void(const LocalDirectoryFile &)> &visit) const
+    const std::function<void(const LocalDirectoryFile &)> &visit,
+    const std::optional<ScanReadWitness> &observedLive) const
 {
     return storeResult([&] {
         if (!db || db->version < bindingSchemaVersion) return;
@@ -976,16 +1085,20 @@ CoreResult<void> CoreStore::visitCapturedLocalFile(std::string_view path, const 
             JOIN identity i ON i.rid=p.file_rid JOIN ops_file_capture c ON )" + fileSql.captureJoin
             + " WHERE r.absolute_path=?1 AND p.relative_path=?2 AND c.archive_size>0 AND "
             + std::string(eligiblePlacement) + " AND " + std::string(availableRoot);
+        Query row(db->sql, select);
         for (auto slash = path.rfind('/'); slash != path.npos; slash = slash ? path.rfind('/', slash - 1) : path.npos) {
-            Query row(db->sql, select, path.substr(0, slash ? slash : 1), path.substr(slash + 1));
-            if (!row.next() || row.text(14).empty()) continue;
+            row.bindText(1, path.substr(0, slash ? slash : 1));
+            row.bindText(2, path.substr(slash + 1));
             bool found = false;
-            visitDirectoryFile(row, path, [&](const LocalDirectoryFile &file) {
-                if (expected && file.observed != *expected) return;
-                if (storedFileWitness(row, 10, file.observed.signature) != file.observed) return;
-                found = true;
-                visit(file);
-            });
+            if (row.next() && !row.text(14).empty()) {
+                visitDirectoryFile(row, path, [&](const LocalDirectoryFile &file) {
+                    if (expected && file.observed != *expected) return;
+                    if (storedFileWitness(row, 10, file.observed.signature) != file.observed) return;
+                    found = true;
+                    visit(file);
+                }, observedLive);
+            }
+            row.reset();
             if (found) return;
         }
     });
@@ -1423,7 +1536,7 @@ CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<
         LocalCatalogueMemberships memberships;
         Query play(sql, R"(SELECT k.to_term FROM identity i JOIN link l ON l.rid=i.rid
             JOIN link_key k ON k.k=l.k WHERE i.public_id=?1)");
-        visitSourceGroups(sql, [&](IndexedRecordingSources group) {
+        visitManagedLocalSourceGroups(sql, [&](IndexedRecordingSources group) {
             LocalCatalogueMemberships::Text canonical;
             for (const auto &source : group.sources) {
                 const auto *address = std::get_if<LocalSourceAddress>(&source.address);
@@ -1435,10 +1548,14 @@ CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<
                     if (binding.release) {
                         if (binding.playsRecording.empty())
                             fail(CoreErrorCode::Storage, "Accepted slot lacks its recording witness");
-                        play.bindText(1, binding.playsRecording.front());
-                        if (!play.next()) fail(CoreErrorCode::Storage, "Accepted recording witness is missing");
-                        memberships.add(file, canonical, play.text(0), binding);
-                        play.reset();
+                        if (group.members.size() == 1) {
+                            memberships.add(file, canonical, group.canonical, binding);
+                        } else {
+                            play.bindText(1, binding.playsRecording.front());
+                            if (!play.next()) fail(CoreErrorCode::Storage, "Accepted recording witness is missing");
+                            memberships.add(file, canonical, play.text(0), binding);
+                            play.reset();
+                        }
                     } else {
                         memberships.add(file, canonical, binding.target, binding);
                     }
@@ -1447,7 +1564,11 @@ CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<
         }, cancelled);
         cancel.check();
         memberships.sort();
-        const auto captureJoin = directoryFileSql(db->version).captureJoin;
+        const std::string captureJoin = db->version == scannerSourceSchemaVersion
+            ? std::string(currentCapture) + " AND c.version=p.version"
+            : std::string(currentCapture) + R"( AND (c.version=p.version OR EXISTS (
+                SELECT 1 FROM ops_binding_content prior WHERE prior.file_rid=c.file_rid
+                AND prior.version=c.version AND prior.file_device IS NOT NULL)))";
         Query rows(sql, R"(SELECT r.absolute_path,p.relative_path,i.public_id,p.version,p.mtime_seconds,
             c.recording,c.evidence,c.subject_evidence,i.rid,c.track FROM ops_file_root r
             CROSS JOIN ops_file_placement p ON p.root=r.root
@@ -1462,9 +1583,12 @@ CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<
                 if (auto *result = editMember(*value, "fields")) return std::move(*result);
             return Value{};
         };
-        Query provisional(sql, R"(SELECT e.public_id FROM identity t
+        Query provisional(sql, R"(SELECT e.public_id,r.body,
+            EXISTS(SELECT 1 FROM evidence ev WHERE ev.subject_rid=owner.release_rid AND ev.kind='catalogue-metadata/1')
+            FROM identity t
             JOIN track owner ON owner.track_rid=t.rid
             JOIN identity e ON e.rid=owner.release_rid
+            LEFT JOIN record r ON r.rid=owner.release_rid AND r.kind='release'
             JOIN ops_file_slot_assertion scanned ON scanned.track_rid=t.rid AND scanned.file_rid=?2
             JOIN link_head h ON h.rid=scanned.revision_rid
             JOIN link_key k ON k.k=h.k AND k.state=3
@@ -1484,7 +1608,7 @@ CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<
             auto path = nativeFilePath(rows.text(0), rows.text(1));
             if (!inScope(path)) continue;
             LocalCatalogueFile file{std::move(path), std::string(rows.text(2)), std::string(rows.text(5)),
-                rows.integer(3), rows.integer(4), {}, {}, {}, {}};
+                rows.integer(3), rows.integer(4), {}, {}, {}, {}, false, {}};
             if (!rows.null(7)) {
                 const auto evidence = decodeRecord(rows.bytes(7));
                 const auto *references = get<Value::Map>(&evidence);
@@ -1504,7 +1628,14 @@ CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<
                 if (!rows.null(9)) {
                     provisional.bindText(1, rows.text(9));
                     provisional.bindInteger(2, rows.integer(8));
-                    file.scannerEdition = provisional.next() && provisional.text(0) == file.observedRelease;
+                    if (provisional.next() && provisional.text(0) == file.observedRelease) {
+                        file.scannerEdition = true;
+                        if (!provisional.null(1) && provisional.integer(2) == 0) {
+                            const auto raw = provisional.bytes(1);
+                            if (raw.size() <= CatalogueBatch::maxRecordBytes)
+                                file.observedReleaseLayout = decodeRecord(raw, CatalogueBatch::maxRecordBytes);
+                        }
+                    }
                     provisional.reset();
                 } else if (!file.observedRelease.empty()) {
                     // Without a witnessed position the scanner holds only a
@@ -1531,6 +1662,39 @@ CoreResult<std::string> CoreStore::localArtistCanonical(std::string_view artist)
         Query row(db->sql, R"(SELECT c.public_id FROM identity i JOIN alias a ON a.member_rid=i.rid
             JOIN identity c ON c.rid=a.canon_rid WHERE i.public_id=?1 AND a.relation='same-as')", artist);
         return std::string(row.next() ? row.text(0) : artist);
+    });
+}
+
+CoreResult<LocalArtistAliases> CoreStore::localArtistAliases(std::size_t maxBytes,
+    const std::function<bool()> &cancelled) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        LocalArtistAliases result;
+        if (db->version < assertionSchemaVersion) return result;
+        DirectoryReadCancellation cancel(db->sql, cancelled);
+        cancel.check();
+        Query rows(db->sql, R"(SELECT m.public_id,c.public_id FROM alias a
+            JOIN identity m ON m.rid=a.member_rid
+            JOIN identity c ON c.rid=a.canon_rid
+            WHERE a.relation='same-as' AND a.member_rid<>a.canon_rid
+              AND m.public_id>='artist_' AND m.public_id<'artist`')");
+        std::size_t bytes = 0;
+        while (rows.next()) {
+            cancel.check();
+            std::string member(rows.text(0));
+            std::string canonical(rows.text(1));
+            const auto entryBytes = 4 * sizeof(void *) + sizeof(std::pair<const std::string, std::string>)
+                + member.capacity() + canonical.capacity();
+            if (entryBytes > maxBytes || bytes > maxBytes - entryBytes) {
+                result.canonical.clear();
+                result.complete = false;
+                return result;
+            }
+            bytes += entryBytes;
+            result.canonical.emplace(std::move(member), std::move(canonical));
+        }
+        return result;
     });
 }
 
@@ -3451,7 +3615,8 @@ CoreResult<LocalEdition> CoreStore::localEdition(std::string_view release, const
     return queryView(options, [&](CoreView &view) {
         auto layout = view.entity(release);
         if (!layout) fail(CoreErrorCode::Storage, "Accepted release is missing");
-        return LocalEdition{std::move(*layout), view.exactCatalogueMetadata(release)};
+        auto metadata = view.exactCatalogueMetadata(release, &*layout);
+        return LocalEdition{std::move(*layout), std::move(metadata)};
     });
 }
 

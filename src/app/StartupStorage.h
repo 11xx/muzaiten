@@ -4,8 +4,10 @@
 #include <QMetaType>
 #include <QString>
 #include <QVector>
+#include <memory>
 #include <stdexcept>
 
+class FeatureStore;
 class StoreGeneration;
 
 namespace StartupStorage {
@@ -31,7 +33,8 @@ public:
     const Report report;
 };
 
-Report inspect(const StoreGeneration &generation, bool legacyStores = true);
+Report inspect(const StoreGeneration &generation, bool legacyStores = true,
+    std::unique_ptr<FeatureStore> *openedFeatures = nullptr);
 [[noreturn]] void fail(const QString &store, const QString &path, const QString &error);
 
 } // namespace StartupStorage

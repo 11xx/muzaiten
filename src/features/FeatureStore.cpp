@@ -180,6 +180,64 @@ FeatureStore::FeatureStore(const QString &path)
     m_schemaVersion = version;
 }
 
+std::unique_ptr<FeatureStore> FeatureStore::closed()
+{
+    return std::unique_ptr<FeatureStore>(new FeatureStore());
+}
+
+std::unique_ptr<FeatureStore> FeatureStore::openInspected(const QString &path, QString *error)
+{
+    auto store = std::unique_ptr<FeatureStore>(new FeatureStore());
+    store->m_connectionName = QStringLiteral("muzaiten-features-%1").arg(reinterpret_cast<quintptr>(store.get()));
+    store->m_db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), store->m_connectionName);
+    store->m_connectionAdded = true;
+    store->m_db.setDatabaseName(path);
+    store->m_db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY;QSQLITE_BUSY_TIMEOUT=5000"));
+    if (!store->m_db.open()) {
+        if (error != nullptr) *error = store->m_db.lastError().text();
+        store->close();
+        return store;
+    }
+
+    QString inspectError;
+    {
+        SqlUtil::Query queryOnly(store->m_db);
+        queryOnly.exec(QStringLiteral("PRAGMA query_only=ON"));
+
+        QSqlQuery query(store->m_db);
+        if (!query.exec(QStringLiteral("SELECT name FROM sqlite_master WHERE type = 'table'"))) {
+            inspectError = query.lastError().text();
+        } else {
+            QSet<QString> tables;
+            while (query.next()) tables.insert(query.value(0).toString());
+            query.finish();
+            SqlUtil::validateSchemaVersion(store->m_db, QStringLiteral("meta"),
+                QStringLiteral("schema_version"), maximumSchemaVersion, &inspectError);
+            if (inspectError.isEmpty() && !tables.isEmpty()) {
+                if (!tables.contains(QStringLiteral("files")))
+                    inspectError = QStringLiteral("Unrecognized database schema");
+                else if (!query.exec(QStringLiteral("SELECT path, status FROM files LIMIT 0")))
+                    inspectError = query.lastError().text();
+            }
+            if (inspectError.isEmpty() && !tables.isEmpty()) {
+                SqlUtil::Query versionQuery(store->m_db);
+                if (versionQuery.exec(QStringLiteral("SELECT value FROM meta WHERE key = 'schema_version'"))
+                    && versionQuery.next()) {
+                    bool ok = false;
+                    const int version = versionQuery.value(0).toString().toInt(&ok);
+                    if (ok && isSupportedSchemaVersion(version))
+                        store->m_schemaVersion = version;
+                }
+            }
+        }
+    }
+    if (error != nullptr) *error = inspectError;
+    if (!inspectError.isEmpty() || !isSupportedSchemaVersion(store->m_schemaVersion)) {
+        store->close();
+    }
+    return store;
+}
+
 std::unique_ptr<FeatureStore> FeatureStore::forSelectedFiles(const QList<SelectedFile> &files) const
 {
     auto view = std::make_unique<FeatureStore>(m_db.databaseName());

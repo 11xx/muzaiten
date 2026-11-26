@@ -8,10 +8,14 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonParseError>
 #include <QLockFile>
 #include <QSet>
 #include <QStorageInfo>
 #include <QUrl>
+#include <QUuid>
 #include <QtEndian>
 
 #include <sqlite3.h>
@@ -22,10 +26,14 @@
 #include <fcntl.h>
 #include <optional>
 #include <sys/file.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
 #include <vector>
+#ifdef __linux__
+#include <linux/fs.h>
+#endif
 
 namespace LegacySource {
 namespace {
@@ -161,6 +169,7 @@ public:
     }
 
     qint64 size() const { return m_original.st_size; }
+    const struct stat &statInfo() const { return m_original; }
     QByteArray identity() const
     {
         return QByteArray::number(qulonglong(m_original.st_dev)) + ':' +
@@ -181,8 +190,34 @@ public:
             fail(QStringLiteral("Source changed during inspection"));
     }
 
-    QByteArray copy(const QString &to, const CaptureOptions &options) const
+    QByteArray copy(const QString &to, const CaptureOptions &options, bool computeHash = true) const
     {
+        if (!computeHash && !to.isEmpty()) {
+            const Fd dst(::open(QFile::encodeName(to).constData(),
+                O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
+            if (dst.get() < 0) fail(QStringLiteral("Cannot create the private copy"));
+#ifdef FICLONE
+            if (::ioctl(dst.get(), FICLONE, m_fd.get()) == 0) {
+                struct stat cloned{};
+                if (::fstat(dst.get(), &cloned) == 0 && cloned.st_size == size()) return {};
+                if (::ftruncate(dst.get(), 0) != 0) fail(QStringLiteral("Cannot reset the private copy"));
+            }
+#endif
+            QByteArray buffer(chunkBytes, Qt::Uninitialized);
+            for (qint64 offset = 0; offset < size();) {
+                checkCancel(options);
+                const auto count = std::min<qint64>(buffer.size(), size() - offset);
+                readAt(buffer.data(), count, offset);
+                for (qint64 written = 0; written < count;) {
+                    const auto out = ::write(dst.get(), buffer.constData() + written, static_cast<size_t>(count - written));
+                    if (out < 0 && errno == EINTR) continue;
+                    if (out <= 0) fail(QStringLiteral("Cannot write the private copy"));
+                    written += out;
+                }
+                offset += count;
+            }
+            return {};
+        }
         QFile output(to);
         if (!to.isEmpty() && !output.open(QIODevice::WriteOnly | QIODevice::NewOnly,
                          QFileDevice::ReadOwner | QFileDevice::WriteOwner))
@@ -309,12 +344,15 @@ struct LockedStore {
         return main.size() + (wal ? wal->size() : 0);
     }
 
-    QJsonObject copy(const QString &destination, const CaptureOptions &options) const
+    QJsonObject copy(const QString &destination, const CaptureOptions &options, bool computeHash = true) const
     {
-        QJsonObject result{{QStringLiteral("main_sha256"), QString::fromLatin1(main.copy(destination, options))}};
+        QJsonObject result;
+        const auto mainHash = main.copy(destination, options, computeHash);
+        if (computeHash) result.insert(QStringLiteral("main_sha256"), QString::fromLatin1(mainHash));
         if (wal) {
             const auto walPath = destination + QStringLiteral("-wal");
-            result.insert(QStringLiteral("wal_sha256"), QString::fromLatin1(wal->copy(walPath, options)));
+            const auto walHash = wal->copy(walPath, options, computeHash);
+            if (computeHash) result.insert(QStringLiteral("wal_sha256"), QString::fromLatin1(walHash));
             if (wal->size()) validateWal(SourceFile(store, walPath, false), *wal, pageSize, options);
         }
         return result;
@@ -764,7 +802,7 @@ void inspectForStartup(Store store, const QString &path, const QString &scratchP
     LockedStore source(store, path);
     if (source.walPresent && source.wal->size()) {
         Scratch scratch(scratchParent, QStringLiteral("legacy-startup"), source.bytes());
-        source.copy(scratch.path(store), {});
+        source.copy(scratch.path(store), {}, false);
         ReadStore(store, path, scratch.path(store), false).version(true, legacyStores);
     } else {
         ReadStore(store, path, path, true).version(true, legacyStores);
@@ -890,16 +928,138 @@ void withPairSeal(const QString &core, const QString &history, const CaptureOpti
     use(QString::fromLatin1(hash.result().toHex()));
 }
 
-QHash<QString, QString> readOriginalScrobbleSettings(const QString &library, const QString &scratchParent)
+namespace {
+
+constexpr qsizetype scrobbleCacheMaxBytes = 4 * 1024 * 1024;
+
+QJsonObject statWitnessJson(const struct stat &info)
+{
+    return {
+        {QStringLiteral("dev"), QString::number(static_cast<qulonglong>(info.st_dev))},
+        {QStringLiteral("ino"), QString::number(static_cast<qulonglong>(info.st_ino))},
+        {QStringLiteral("size"), QString::number(static_cast<qlonglong>(info.st_size))},
+        {QStringLiteral("mtime_sec"), QString::number(static_cast<qlonglong>(info.st_mtim.tv_sec))},
+        {QStringLiteral("mtime_nsec"), QString::number(static_cast<qlonglong>(info.st_mtim.tv_nsec))},
+        {QStringLiteral("ctime_sec"), QString::number(static_cast<qlonglong>(info.st_ctim.tv_sec))},
+        {QStringLiteral("ctime_nsec"), QString::number(static_cast<qlonglong>(info.st_ctim.tv_nsec))},
+    };
+}
+
+QJsonObject scrobbleSourceWitness(const QString &library, const LockedStore &source)
+{
+    QJsonObject witness{
+        {QStringLiteral("library"), QFileInfo(library).absoluteFilePath()},
+        {QStringLiteral("main"), statWitnessJson(source.main.statInfo())},
+        {QStringLiteral("wal_present"), source.walPresent},
+    };
+    if (source.wal) witness.insert(QStringLiteral("wal"), statWitnessJson(source.wal->statInfo()));
+    return witness;
+}
+
+std::optional<QHash<QString, QString>> readScrobbleSettingsCache(const QString &cachePath, const QJsonObject &expectedWitness)
+{
+    if (cachePath.isEmpty()) return std::nullopt;
+    const auto encoded = QFile::encodeName(cachePath);
+    const Fd fd(::open(encoded.constData(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+    if (fd.get() < 0) return std::nullopt;
+    struct stat info{};
+    if (::fstat(fd.get(), &info) != 0 || !S_ISREG(info.st_mode) || info.st_uid != ::geteuid()
+        || info.st_nlink != 1 || (info.st_mode & 077) != 0
+        || info.st_size <= 0 || info.st_size > scrobbleCacheMaxBytes)
+        return std::nullopt;
+    QByteArray bytes(static_cast<qsizetype>(info.st_size), Qt::Uninitialized);
+    for (qsizetype done = 0; done < bytes.size();) {
+        const auto got = ::read(fd.get(), bytes.data() + done, static_cast<size_t>(bytes.size() - done));
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return std::nullopt;
+        done += got;
+    }
+    char extra = 0;
+    if (::read(fd.get(), &extra, 1) != 0) return std::nullopt;
+    QJsonParseError parseError;
+    const auto doc = QJsonDocument::fromJson(bytes, &parseError);
+    if (parseError.error != QJsonParseError::NoError || !doc.isObject()) return std::nullopt;
+    const auto root = doc.object();
+    if (root.value(QStringLiteral("version")).toInt() != 1) return std::nullopt;
+    if (root.value(QStringLiteral("witness")).toObject() != expectedWitness) return std::nullopt;
+    const auto settingsVal = root.value(QStringLiteral("settings"));
+    if (!settingsVal.isObject()) return std::nullopt;
+    const auto settings = settingsVal.toObject();
+    QHash<QString, QString> result;
+    qsizetype remaining = scrobbleCacheMaxBytes;
+    for (auto it = settings.constBegin(); it != settings.constEnd(); ++it) {
+        if (!it.value().isString()) return std::nullopt;
+        const auto keyBytes = it.key().toUtf8().size();
+        const auto valueBytes = it.value().toString().toUtf8().size();
+        if (keyBytes > 512 || valueBytes > 16 * 1024 || keyBytes + valueBytes > remaining) return std::nullopt;
+        remaining -= keyBytes + valueBytes;
+        result.insert(it.key(), it.value().toString());
+    }
+    return result;
+}
+
+void writeScrobbleSettingsCache(const QString &cachePath, const QJsonObject &witness, const QHash<QString, QString> &settings)
+{
+    if (cachePath.isEmpty()) return;
+    const QFileInfo target(cachePath);
+    const auto dirPath = QFile::encodeName(target.absolutePath());
+    const Fd dirFd(::open(dirPath.constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    struct stat dirInfo{};
+    if (dirFd.get() < 0 || ::fstat(dirFd.get(), &dirInfo) != 0 || !S_ISDIR(dirInfo.st_mode)
+        || dirInfo.st_uid != ::geteuid() || (dirInfo.st_mode & 077) != 0)
+        return;
+
+    QJsonObject settingsObj;
+    for (auto it = settings.constBegin(); it != settings.constEnd(); ++it)
+        settingsObj.insert(it.key(), it.value());
+    const QJsonObject payload{
+        {QStringLiteral("version"), 1},
+        {QStringLiteral("witness"), witness},
+        {QStringLiteral("settings"), settingsObj},
+    };
+    const QByteArray bytes = QJsonDocument(payload).toJson(QJsonDocument::Compact);
+    if (bytes.size() > scrobbleCacheMaxBytes) return;
+
+    const QByteArray baseName = QFile::encodeName(target.fileName());
+    const QByteArray tempName = baseName + ".tmp." + QUuid::createUuid().toString(QUuid::Id128).toLatin1();
+    Fd tempFd(::openat(dirFd.get(), tempName.constData(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
+    if (tempFd.get() < 0) return;
+    bool ok = ::fchmod(tempFd.get(), 0600) == 0;
+    for (qsizetype written = 0; ok && written < bytes.size();) {
+        const auto out = ::write(tempFd.get(), bytes.constData() + written, static_cast<size_t>(bytes.size() - written));
+        if (out < 0 && errno == EINTR) continue;
+        if (out <= 0) ok = false;
+        else written += out;
+    }
+    if (ok) ok = ::fsync(tempFd.get()) == 0;
+    tempFd = Fd();
+    if (!ok || ::renameat(dirFd.get(), tempName.constData(), dirFd.get(), baseName.constData()) != 0) {
+        ::unlinkat(dirFd.get(), tempName.constData(), 0);
+        return;
+    }
+    (void)::fsync(dirFd.get());
+}
+
+} // namespace
+
+QHash<QString, QString> readOriginalScrobbleSettings(const QString &library, const QString &scratchParent,
+    const QString &cachePath)
 {
     const LockedStore source(Store::Library, library);
+    const auto witness = cachePath.isEmpty() ? QJsonObject{} : scrobbleSourceWitness(library, source);
+    if (!cachePath.isEmpty()) {
+        if (auto cached = readScrobbleSettingsCache(cachePath, witness)) {
+            source.checkUnchanged();
+            return std::move(*cached);
+        }
+    }
     const bool hasWal = source.wal && source.wal->size();
     std::unique_ptr<Scratch> scratch;
     auto path = library;
     if (hasWal) {
         scratch = std::make_unique<Scratch>(scratchParent, QStringLiteral("legacy-scrobble-settings"), source.bytes());
         path = scratch->path(Store::Library);
-        source.copy(path, {});
+        source.copy(path, {}, false);
     }
     ReadStore db(Store::Library, library, path, !hasWal);
     db.table("app_settings", "key,value");
@@ -907,7 +1067,7 @@ QHash<QString, QString> readOriginalScrobbleSettings(const QString &library, con
         "'lastfm.sessionKey','lastfm.username','lastfm.apiKey','lastfm.sharedSecret','listenbrainz.token')"
         " OR key GLOB 'scrobble.destination.*.token'");
     QHash<QString, QString> result;
-    qsizetype remaining = 4 * 1024 * 1024;
+    qsizetype remaining = scrobbleCacheMaxBytes;
     while (db.next(rows)) {
         const auto keyBytes = sqlite3_column_bytes(rows.get(), 0);
         const auto valueBytes = sqlite3_column_bytes(rows.get(), 1);
@@ -920,6 +1080,7 @@ QHash<QString, QString> readOriginalScrobbleSettings(const QString &library, con
         result.insert(text(0, keyBytes), text(1, valueBytes));
     }
     source.checkUnchanged();
+    if (!cachePath.isEmpty()) writeScrobbleSettingsCache(cachePath, witness, result);
     return result;
 }
 

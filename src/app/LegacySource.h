@@ -11,7 +11,8 @@ class StoreGeneration;
 namespace LegacySource {
 
 enum class Store { Library, Playlists, History, State };
-QHash<QString, QString> readOriginalScrobbleSettings(const QString &library, const QString &scratchParent);
+QHash<QString, QString> readOriginalScrobbleSettings(const QString &library, const QString &scratchParent,
+    const QString &cachePath = {});
 
 // Native owners take a shared lease before opening stores. A source cut
 // excludes those owners and takes SQLite's file locks as well.

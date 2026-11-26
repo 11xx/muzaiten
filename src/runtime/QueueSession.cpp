@@ -477,20 +477,27 @@ Track queueOccurrenceTrack(const Value &body, const Value &privateHints = {})
     return track;
 }
 
-std::optional<SourceOccurrence> sourceOccurrence(const Track &track)
+std::optional<SourceOccurrence> sourceOccurrenceFromBody(const Value &body, const QString &occurrenceId,
+    const QString &extensionConnectionId = {})
 {
-    const auto body = queueOccurrenceBody(track);
     const auto recording = textMember(body, "recording");
     if (recording.empty()) return std::nullopt;
-    SourceOccurrence result{track.queueOccurrenceId.toStdString(), std::string(recording), {}, {}};
+    SourceOccurrence result{occurrenceId.toStdString(), std::string(recording), {}, {}};
     if (const auto original = textMember(body, "bound_to"); !original.empty()) {
-        const auto connection = textMember(body, "connection");
+        std::string connection(textMember(body, "connection"));
+        if (connection.empty() && validConnectionTypeId(extensionConnectionId))
+            connection = extensionConnectionId.toStdString();
         result.original = OccurrenceSource{std::string(original),
-            connection.empty() ? std::nullopt : std::optional(std::string(connection)), {}};
+            connection.empty() ? std::nullopt : std::optional(std::move(connection)), {}};
     }
     if (const auto pin = text(member(queueFields(body), "pinned_release")); !pin.empty())
         result.pinnedRelease = std::string(pin);
     return result;
+}
+
+std::optional<SourceOccurrence> sourceOccurrence(const Track &track)
+{
+    return sourceOccurrenceFromBody(queueOccurrenceBody(track), track.queueOccurrenceId);
 }
 
 QString selectCoreFile(CoreStore &core, LegacySource::PlaybackWitnesses &bridge,
@@ -538,32 +545,66 @@ QString selectCoreFile(CoreStore &core, LegacySource::PlaybackWitnesses &bridge,
     return {};
 }
 
-Track hydrateQueueTrack(CoreStore &core, LegacySource::PlaybackWitnesses &bridge,
+QVector<Track> hydrateQueueTracks(CoreStore &core, LegacySource::PlaybackWitnesses &bridge,
     const std::shared_ptr<const SourceIndex> &index,
-    const std::optional<std::vector<std::string>> &roots, const Value &body, const Value &privateHints,
-    const SourcePreferences &preferences)
+    const std::optional<std::vector<std::string>> &roots,
+    const std::vector<CorePlaylistOccurrence> &occurrences,
+    const SourcePreferences &preferences, bool clearOccurrenceId = false)
 {
-    auto track = queueOccurrenceTrack(body, privateHints);
-    const bool extensionMedia = isExtensionMedia(track.path);
-    if (!extensionMedia) track.missing = true;
-    if (const auto occurrence = sourceOccurrence(track)) {
-        selectCoreFile(core, bridge, index, roots, *occurrence, preferences, &track);
-        auto &identity = track.localCatalogue.emplace();
-        identity.recording = QString::fromStdString(occurrence->recording);
-        if (const auto group = index ? index->find(occurrence->recording) : nullptr)
-            identity.canonicalRecording = QString::fromStdString(group->canonical);
-        const auto installation = core.installation();
-        const std::array subjects{identity.canonicalRecording.isEmpty() ? occurrence->recording : identity.canonicalRecording.toStdString()};
-        if (installation) {
-            const auto ratings = core.personalViews(installation->listener, subjects, {});
-            if (ratings && !ratings->empty()) {
-                const auto &rating = ratings->front().active;
-                track.hasUserRating = rating.state == PersonalState::Set || rating.state == PersonalState::Cleared;
-                track.effectiveRating0To100 = rating.score ? static_cast<int>(*rating.score) : Rating::unset;
+    QVector<Track> tracks;
+    tracks.reserve(static_cast<qsizetype>(occurrences.size()));
+    std::vector<std::string> subjects;
+    QHash<QString, QVector<qsizetype>> subjectTracks;
+    for (const auto &row : occurrences) {
+        auto track = queueOccurrenceTrack(row.body, row.privateHints);
+        const bool extensionMedia = isExtensionMedia(track.path);
+        if (!extensionMedia) track.missing = true;
+        if (const auto occurrence = sourceOccurrenceFromBody(row.body, track.queueOccurrenceId, track.extensionConnectionId)) {
+            selectCoreFile(core, bridge, index, roots, *occurrence, preferences, &track);
+            auto &identity = track.localCatalogue.emplace();
+            identity.recording = QString::fromStdString(occurrence->recording);
+            if (const auto group = index ? index->find(occurrence->recording) : nullptr)
+                identity.canonicalRecording = QString::fromStdString(group->canonical);
+            const auto subject = identity.canonicalRecording.isEmpty()
+                ? occurrence->recording
+                : identity.canonicalRecording.toStdString();
+            const auto subjectKey = QString::fromStdString(subject);
+            auto &indices = subjectTracks[subjectKey];
+            if (indices.isEmpty()) subjects.push_back(subject);
+            indices.push_back(tracks.size());
+        }
+        if (clearOccurrenceId) track.queueOccurrenceId.clear();
+        tracks.append(std::move(track));
+    }
+    if (!subjects.empty()) {
+        if (const auto installation = core.installation()) {
+            const auto applyView = [&](const std::string &subject, const PersonalView &view) {
+                const auto &rating = view.active;
+                const bool hasUser = rating.state == PersonalState::Set || rating.state == PersonalState::Cleared;
+                const int effective = rating.score ? static_cast<int>(*rating.score) : Rating::unset;
+                const auto indices = subjectTracks.value(QString::fromStdString(subject));
+                for (const qsizetype idx : indices) {
+                    tracks[idx].hasUserRating = hasUser;
+                    tracks[idx].effectiveRating0To100 = effective;
+                }
+            };
+            for (std::size_t offset = 0; offset < subjects.size(); offset += maxCoreViewPage) {
+                const auto count = std::min<std::size_t>(maxCoreViewPage, subjects.size() - offset);
+                const auto chunk = std::span<const std::string>(subjects.data() + offset, count);
+                const auto ratings = core.personalViews(installation->listener, chunk, {});
+                if (ratings && ratings->size() == count) {
+                    for (std::size_t i = 0; i < count; ++i) applyView(chunk[i], (*ratings)[i]);
+                } else {
+                    for (const auto &subject : chunk) {
+                        const std::array single{subject};
+                        const auto rating = core.personalViews(installation->listener, single, {});
+                        if (rating && !rating->empty()) applyView(subject, rating->front());
+                    }
+                }
             }
         }
     }
-    return track;
+    return tracks;
 }
 
 std::vector<QueueOccurrenceInput> queueInputs(const QVector<Track> &tracks, const CorePath &path)
@@ -1022,12 +1063,11 @@ void QueueSession::loadQueueState()
                 const auto source = core->playlist(meta.sourcePlaylist);
                 if (source && *source) m_queueSourcePlaylistId = (*source)->row;
             }
-            QVector<Track> tracks;
             const auto index = m_core->sourceIndex();
             const auto preferences = sourcePreferences(m_state);
             LegacySource::PlaybackWitnesses bridge(m_core->ratingCorePath());
-            for (const auto &row : (*current)->occurrences)
-                tracks.append(hydrateQueueTrack(*core, bridge, index, m_coreSourceRoots, row.body, row.privateHints, preferences));
+            const QVector<Track> tracks = hydrateQueueTracks(*core, bridge, index, m_coreSourceRoots,
+                (*current)->occurrences, preferences);
             m_player.resetQueue(tracks, static_cast<int>(meta.currentIndex), static_cast<int>(meta.playNextIndex));
             for (const auto &track : m_player.queue()) m_knownCoreOccurrences.insert(track.queueOccurrenceId);
             m_saveTimer->stop();
@@ -1305,15 +1345,11 @@ void QueueSession::restoreSnapshot(const QJsonObject &snapshot, const QString &s
         const auto document = core->queueDocument(key);
         if (!document || !*document || (*document)->role == "current") return;
         const auto &metadata = (*document)->metadata;
-        QVector<Track> restored;
         const auto sources = m_core->sourceIndex();
         const auto preferences = sourcePreferences(m_state);
         LegacySource::PlaybackWitnesses bridge(m_core->ratingCorePath());
-        for (const auto &row : (*document)->occurrences) {
-            auto track = hydrateQueueTrack(*core, bridge, sources, m_coreSourceRoots, row.body, row.privateHints, preferences);
-            track.queueOccurrenceId.clear();
-            restored.append(std::move(track));
-        }
+        const QVector<Track> restored = hydrateQueueTracks(*core, bridge, sources, m_coreSourceRoots,
+            (*document)->occurrences, preferences, /*clearOccurrenceId=*/true);
         if (restored.isEmpty()) return;
         pushCurrentQueueToBacklog({});
         if ((*document)->role != "saved") removeSnapshots({snapshotKey});
