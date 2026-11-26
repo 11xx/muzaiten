@@ -6,7 +6,10 @@
 #include "scanner/RatingTagSyncWorker.h"
 #include <QObject>
 #include <QThreadPool>
+#include <cstddef>
+#include <deque>
 #include <functional>
+#include <optional>
 #include <QPointer>
 #include <string>
 #include <vector>
@@ -53,6 +56,22 @@ public:
     void editPersonalAnnotation(QString subject, const QString &preference, int rating,
         std::optional<std::vector<std::string>> expectedHeads,
         std::function<void(QString, std::vector<std::string>, QString)> reply);
+    struct PendingFlushEdit {
+        Track track;
+        QString rawSubject;
+        bool isPreference = false;
+        bool isRelease = false;
+        bool initialized = false;
+        bool forceCommit = false;
+        bool waitForIdle = false;
+        bool hasExpectedHeads = false;
+        std::vector<std::string> expectedHeads;
+        QString preference;
+        int rating = -1;
+        QString source;
+        int busyRetries = 0;
+    };
+    void flushEdits(std::vector<PendingFlushEdit> edits);
     bool isolated() const { return m_isolated; }
     using ReviewReply = std::function<void(std::vector<muzaiten::domain::RatingReviewRow>, QString)>;
     void review(std::optional<std::int64_t> before, ReviewReply reply);
@@ -82,6 +101,16 @@ signals:
     void stopped();
 private:
     bool legacySyncAvailable();
+    void applyIsolatedRatingInternal(const Track &track, int rating, std::function<void(RatingEditAck)> reply,
+                                     QString surface, std::optional<std::vector<std::string>> expectedHeads,
+                                     QString expectedSubject, bool immediateRead, bool allowDuringShutdown,
+                                     bool *busyOut = nullptr);
+    void editPersonalAnnotationInternal(QString subject, const QString &preference, int rating,
+                                        std::optional<std::vector<std::string>> expectedHeads,
+                                        std::function<void(QString, std::vector<std::string>, QString)> reply,
+                                        bool allowDuringShutdown, bool *busyOut = nullptr);
+    void pumpFlushQueue();
+    void maybeEmitStopped();
     const bool m_isolated;
     QPointer<muzaiten::domain::DomainCoordinator> m_coreOwner;
     StoreFile m_databasePath;
@@ -90,6 +119,10 @@ private:
     CoreRatingWorker *m_publication = nullptr;
     QThreadPool m_coreReadPool;
     int m_activeCoreReads = 0;
+    std::size_t m_activeCoreCommits = 0;
+    std::deque<PendingFlushEdit> m_flushQueue;
+    bool m_flushRetryScheduled = false;
+    bool m_stoppedEmitted = false;
     QThread *m_thread = nullptr;
     RatingTagSyncWorker *m_worker = nullptr;
     bool m_pending = false;

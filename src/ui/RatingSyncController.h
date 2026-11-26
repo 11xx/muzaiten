@@ -35,6 +35,9 @@ public:
     void applyAlbumRating(const QString &, const QString &, int);
 private:
     using Snapshot = LibraryReader::PersonalAnnotations;
+    enum class EditKind;
+    struct EditKey;
+    struct PendingValue;
     struct PendingState;
     void presentTrackInternal(const Track &track, bool keepExistingControls);
     void applyPresentedControls();
@@ -46,6 +49,12 @@ private:
     void enqueueEdit(Track track, const QString &subject, bool isPreference, bool isRelease,
         const QString &preference, int rating, const QString &source,
         std::optional<Snapshot> snapshot = {}, bool forceImmediate = false);
+    void applyViews(const Track &target, const EditKey &key, const PendingValue &value,
+        bool releaseFlag, bool persistSearchCache = false);
+    void cleanupAndErase(const EditKey &key);
+    void enqueueReady(const EditKey &key);
+    void pumpReadyQueue();
+    void dispatchEdit(const EditKey &key, bool immediateRead);
     MainWindow &m_window;
     Track m_presentedTrack;
     std::optional<Snapshot> m_presentedSnapshot;

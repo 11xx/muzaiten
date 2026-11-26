@@ -34,7 +34,9 @@
 #include <QVBoxLayout>
 #include <algorithm>
 #include <array>
+#include <deque>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -322,48 +324,53 @@ private:
 }
 
 
-enum class EditKind { Rating, Preference };
+enum class RatingSyncController::EditKind { Rating, Preference };
 
-struct EditKey {
+struct RatingSyncController::EditKey {
     QString subject;
     EditKind kind = EditKind::Rating;
     auto operator<=>(const EditKey &) const = default;
 };
 
-struct PendingValue {
+struct RatingSyncController::PendingValue {
     muzaiten::domain::PersonalState state = muzaiten::domain::PersonalState::Unobserved;
     int rating = Rating::unset;
     std::optional<muzaiten::domain::Preference> preference;
     bool conflict = false;
 };
 
-struct PendingEdit {
-    EditKey key;
-    Track track;
-    QString source;
-    bool isRelease = false;
-    bool initialized = false;
-    bool timerElapsed = false;
-    bool forceCommit = false;
-    PendingValue confirmed;
-    PendingValue desired;
-    bool inFlight = false;
-    PendingValue inFlightValue;
-    std::vector<std::string> expectedHeads;
-    std::shared_ptr<const muzaiten::domain::PersonalView> lastSnapshotView;
-    QPointer<QTimer> debounceTimer;
-    QPointer<QObject> initRequest;
-    quint64 generation = 0;
-};
-
-struct CommittedOverlay {
-    PendingValue value;
-    std::vector<std::vector<std::string>> supersededHeads;
-    std::vector<std::string> heads;
-};
-
 struct RatingSyncController::PendingState {
+    static constexpr std::size_t kMaxInFlightCommits = 4;
+
+    struct PendingEdit {
+        EditKey key;
+        Track track;
+        QString source;
+        bool isRelease = false;
+        bool initialized = false;
+        bool timerElapsed = false;
+        bool forceCommit = false;
+        bool queued = false;
+        PendingValue confirmed;
+        PendingValue desired;
+        bool inFlight = false;
+        PendingValue inFlightValue;
+        std::vector<std::string> expectedHeads;
+        std::shared_ptr<const muzaiten::domain::PersonalView> lastSnapshotView;
+        QPointer<QTimer> debounceTimer;
+        QPointer<QObject> initRequest;
+        quint64 generation = 0;
+    };
+
+    struct CommittedOverlay {
+        PendingValue value;
+        std::vector<std::vector<std::string>> supersededHeads;
+        std::vector<std::string> heads;
+    };
+
     std::map<EditKey, PendingEdit> edits;
+    std::deque<EditKey> readyQueue;
+    std::size_t inFlightCount = 0;
     std::map<EditKey, CommittedOverlay> recentCommitted;
     QHash<QString, QString> fileSubjects; // localFile.id -> recording subject
     quint64 nextGeneration = 1;
@@ -379,6 +386,126 @@ struct RatingSyncController::PendingState {
                 delete entry.initRequest;
             }
         }
+    }
+
+    static std::vector<std::string> annotationHeadIds(const muzaiten::domain::AnnotationView &view)
+    {
+        std::vector<std::string> ids;
+        ids.reserve(view.heads.size());
+        for (const auto &head : view.heads) ids.push_back(head.id);
+        std::ranges::sort(ids);
+        return ids;
+    }
+
+    static void recordCommittedOverlay(std::map<EditKey, CommittedOverlay> &recent, const EditKey &key,
+        const PendingValue &value, const std::vector<std::string> &previousHeads, const std::vector<std::string> &newHeads)
+    {
+        auto it = recent.find(key);
+        if (it != recent.end() && it->second.heads == previousHeads) {
+            it->second.value = value;
+            it->second.value.conflict = false;
+            if (std::ranges::find(it->second.supersededHeads, previousHeads) == it->second.supersededHeads.end())
+                it->second.supersededHeads.push_back(previousHeads);
+            it->second.heads = newHeads;
+            return;
+        }
+        CommittedOverlay overlay;
+        overlay.value = value;
+        overlay.value.conflict = false;
+        overlay.supersededHeads.push_back(previousHeads);
+        overlay.heads = newHeads;
+        recent[key] = std::move(overlay);
+    }
+
+    static bool applyCommittedOverlay(std::map<EditKey, CommittedOverlay> &recent, const EditKey &key,
+        const muzaiten::domain::AnnotationView &group, PendingValue &effective,
+        std::vector<std::string> *effectiveHeads = nullptr)
+    {
+        const auto it = recent.find(key);
+        if (it == recent.end()) return false;
+        const auto viewHeads = annotationHeadIds(group);
+        if (std::ranges::find(it->second.supersededHeads, viewHeads) != it->second.supersededHeads.end()) {
+            effective = it->second.value;
+            effective.conflict = false;
+            if (effectiveHeads) *effectiveHeads = it->second.heads;
+            return true;
+        }
+        recent.erase(it);
+        return false;
+    }
+
+    static PendingValue valueFromView(const muzaiten::domain::PersonalView &view, EditKind kind)
+    {
+        if (kind == EditKind::Rating) {
+            return {view.active.state,
+                view.active.score ? static_cast<int>(*view.active.score) : Rating::unset,
+                std::nullopt,
+                view.ratings.conflict()};
+        }
+        return {view.preference.state,
+            Rating::unset,
+            view.preference.value,
+            view.preference.group.conflict()};
+    }
+
+    static PendingValue valueFromInput(EditKind kind, const QString &preference, int rating)
+    {
+        using muzaiten::domain::PersonalState;
+        using muzaiten::domain::Preference;
+        if (kind == EditKind::Rating) {
+            if (rating >= 0) return {PersonalState::Set, rating, std::nullopt, false};
+            return {PersonalState::Cleared, Rating::unset, std::nullopt, false};
+        }
+        if (preference == QLatin1String("like")) return {PersonalState::Set, Rating::unset, Preference::Like, false};
+        if (preference == QLatin1String("dislike")) return {PersonalState::Set, Rating::unset, Preference::Dislike, false};
+        return {PersonalState::Cleared, Rating::unset, std::nullopt, false};
+    }
+
+    static QString preferenceString(const PendingValue &value)
+    {
+        using muzaiten::domain::PersonalState;
+        using muzaiten::domain::Preference;
+        if (value.state == PersonalState::Set && value.preference)
+            return *value.preference == Preference::Like ? QStringLiteral("like") : QStringLiteral("dislike");
+        return QStringLiteral("clear");
+    }
+
+    static bool valuesEquivalent(EditKind kind, const PendingValue &confirmed, const PendingValue &desired, int fileRating)
+    {
+        using muzaiten::domain::PersonalState;
+        if (confirmed.conflict) return false;
+        if (kind == EditKind::Rating) {
+            if (desired.state == PersonalState::Set)
+                return confirmed.state == PersonalState::Set && confirmed.rating == desired.rating;
+            if (desired.state == PersonalState::Cleared) {
+                if (confirmed.state == PersonalState::Cleared) return true;
+                if (confirmed.state == PersonalState::Unobserved && fileRating < 0) return true;
+                return false;
+            }
+            return confirmed.state == desired.state;
+        }
+        if (desired.state == PersonalState::Set)
+            return confirmed.state == PersonalState::Set && confirmed.preference == desired.preference;
+        if (desired.state == PersonalState::Cleared)
+            return confirmed.state == PersonalState::Cleared || confirmed.state == PersonalState::Unobserved;
+        return confirmed.state == desired.state;
+    }
+
+    static std::pair<int, bool> displayRatingFor(const PendingValue &value, int fileRating)
+    {
+        using muzaiten::domain::PersonalState;
+        switch (value.state) {
+        case PersonalState::Set:
+            return {value.rating, true};
+        case PersonalState::Cleared:
+            return {Rating::unset, true};
+        case PersonalState::Unobserved:
+            return {fileRating, false};
+        case PersonalState::Erased:
+        case PersonalState::Withheld:
+            return {Rating::unset, false};
+        }
+        return {Rating::unset, false};
     }
 };
 
@@ -458,119 +585,6 @@ QString headValue(const AnnotationHead &head)
     if (const auto *value = get<std::string>(&*head.value))
         return *value == "like" ? QStringLiteral("Like") : QStringLiteral("Dislike");
     return stateText(head.state);
-}
-
-std::vector<std::string> annotationHeadIds(const AnnotationView &view)
-{
-    std::vector<std::string> ids;
-    ids.reserve(view.heads.size());
-    for (const auto &head : view.heads) ids.push_back(head.id);
-    std::ranges::sort(ids);
-    return ids;
-}
-
-void recordCommittedOverlay(std::map<EditKey, CommittedOverlay> &recentCommitted, const EditKey &key,
-    const PendingValue &value, const std::vector<std::string> &previousHeads, const std::vector<std::string> &newHeads)
-{
-    auto it = recentCommitted.find(key);
-    if (it != recentCommitted.end() && it->second.heads == previousHeads) {
-        it->second.value = value;
-        it->second.value.conflict = false;
-        if (std::ranges::find(it->second.supersededHeads, previousHeads) == it->second.supersededHeads.end())
-            it->second.supersededHeads.push_back(previousHeads);
-        it->second.heads = newHeads;
-        return;
-    }
-    CommittedOverlay overlay;
-    overlay.value = value;
-    overlay.value.conflict = false;
-    overlay.supersededHeads.push_back(previousHeads);
-    overlay.heads = newHeads;
-    recentCommitted[key] = std::move(overlay);
-}
-
-bool applyCommittedOverlay(std::map<EditKey, CommittedOverlay> &recentCommitted, const EditKey &key,
-    const AnnotationView &group, PendingValue &effective, std::vector<std::string> *effectiveHeads = nullptr)
-{
-    const auto it = recentCommitted.find(key);
-    if (it == recentCommitted.end()) return false;
-    const auto viewHeads = annotationHeadIds(group);
-    if (std::ranges::find(it->second.supersededHeads, viewHeads) != it->second.supersededHeads.end()) {
-        effective = it->second.value;
-        effective.conflict = false;
-        if (effectiveHeads) *effectiveHeads = it->second.heads;
-        return true;
-    }
-    recentCommitted.erase(it);
-    return false;
-}
-
-PendingValue valueFromView(const PersonalView &view, EditKind kind)
-{
-    if (kind == EditKind::Rating) {
-        return {view.active.state,
-            view.active.score ? static_cast<int>(*view.active.score) : Rating::unset,
-            std::nullopt,
-            view.ratings.conflict()};
-    }
-    return {view.preference.state,
-        Rating::unset,
-        view.preference.value,
-        view.preference.group.conflict()};
-}
-
-PendingValue valueFromInput(EditKind kind, const QString &preference, int rating)
-{
-    if (kind == EditKind::Rating) {
-        if (rating >= 0) return {PersonalState::Set, rating, std::nullopt, false};
-        return {PersonalState::Cleared, Rating::unset, std::nullopt, false};
-    }
-    if (preference == QLatin1String("like")) return {PersonalState::Set, Rating::unset, Preference::Like, false};
-    if (preference == QLatin1String("dislike")) return {PersonalState::Set, Rating::unset, Preference::Dislike, false};
-    return {PersonalState::Cleared, Rating::unset, std::nullopt, false};
-}
-
-QString preferenceString(const PendingValue &value)
-{
-    if (value.state == PersonalState::Set && value.preference)
-        return *value.preference == Preference::Like ? QStringLiteral("like") : QStringLiteral("dislike");
-    return QStringLiteral("clear");
-}
-
-bool valuesEquivalent(EditKind kind, const PendingValue &confirmed, const PendingValue &desired, int fileRating)
-{
-    if (confirmed.conflict) return false;
-    if (kind == EditKind::Rating) {
-        if (desired.state == PersonalState::Set)
-            return confirmed.state == PersonalState::Set && confirmed.rating == desired.rating;
-        if (desired.state == PersonalState::Cleared) {
-            if (confirmed.state == PersonalState::Cleared) return true;
-            if (confirmed.state == PersonalState::Unobserved && fileRating < 0) return true;
-            return false;
-        }
-        return confirmed.state == desired.state;
-    }
-    if (desired.state == PersonalState::Set)
-        return confirmed.state == PersonalState::Set && confirmed.preference == desired.preference;
-    if (desired.state == PersonalState::Cleared)
-        return confirmed.state == PersonalState::Cleared || confirmed.state == PersonalState::Unobserved;
-    return confirmed.state == desired.state;
-}
-
-std::pair<int, bool> displayRatingFor(const PendingValue &value, int fileRating)
-{
-    switch (value.state) {
-    case PersonalState::Set:
-        return {value.rating, true};
-    case PersonalState::Cleared:
-        return {Rating::unset, true};
-    case PersonalState::Unobserved:
-        return {fileRating, false};
-    case PersonalState::Erased:
-    case PersonalState::Withheld:
-        return {Rating::unset, false};
-    }
-    return {Rating::unset, false};
 }
 
 QString userFacingError(const QString &error)
@@ -653,7 +667,7 @@ void RatingSyncController::applyOptimisticRating(Track &track) const
         const bool match = trackMatchesSubject(track, key.subject, m_pending->fileSubjects)
             || (!track.path.isEmpty() && track.path == entry.track.path);
         if (!match) continue;
-        const auto [displayed, hasUser] = displayRatingFor(entry.desired, track.rating0To100);
+        const auto [displayed, hasUser] = PendingState::displayRatingFor(entry.desired, track.rating0To100);
         track.effectiveRating0To100 = displayed;
         track.hasUserRating = hasUser;
         return;
@@ -675,7 +689,7 @@ void RatingSyncController::applyOptimisticReleaseRatings(QVector<Album> &albums)
         if (releaseKey.isEmpty()) continue;
         const auto it = m_pending->edits.find({releaseKey, EditKind::Rating});
         if (it == m_pending->edits.end() || !it->second.isRelease) continue;
-        const auto [displayed, hasUser] = displayRatingFor(it->second.desired, Rating::unset);
+        const auto [displayed, hasUser] = PendingState::displayRatingFor(it->second.desired, Rating::unset);
         album.effectiveRating0To100 = displayed;
         album.hasUserRating = hasUser;
     }
@@ -731,14 +745,14 @@ void RatingSyncController::applyPresentedControls()
     const auto &view = *snapshot.view;
     const auto subject = QString::fromStdString(view.subject);
 
-    PendingValue effectiveRating = valueFromView(view, EditKind::Rating);
-    applyCommittedOverlay(m_pending->recentCommitted, {subject, EditKind::Rating}, view.ratings, effectiveRating);
+    PendingValue effectiveRating = PendingState::valueFromView(view, EditKind::Rating);
+    PendingState::applyCommittedOverlay(m_pending->recentCommitted, {subject, EditKind::Rating}, view.ratings, effectiveRating);
     if (const auto it = m_pending->edits.find({subject, EditKind::Rating}); it != m_pending->edits.end()) {
         effectiveRating = it->second.desired;
         effectiveRating.conflict = false;
     }
-    PendingValue effectivePreference = valueFromView(view, EditKind::Preference);
-    applyCommittedOverlay(m_pending->recentCommitted, {subject, EditKind::Preference}, view.preference.group, effectivePreference);
+    PendingValue effectivePreference = PendingState::valueFromView(view, EditKind::Preference);
+    PendingState::applyCommittedOverlay(m_pending->recentCommitted, {subject, EditKind::Preference}, view.preference.group, effectivePreference);
     if (const auto it = m_pending->edits.find({subject, EditKind::Preference}); it != m_pending->edits.end()) {
         effectivePreference = it->second.desired;
         effectivePreference.conflict = false;
@@ -786,8 +800,8 @@ void RatingSyncController::appendPreferenceActions(QMenu &menu, const Track &tra
 {
     const auto &view = *snapshot.view;
     const auto subject = QString::fromStdString(view.subject);
-    PendingValue effective = valueFromView(view, EditKind::Preference);
-    applyCommittedOverlay(m_pending->recentCommitted, {subject, EditKind::Preference}, view.preference.group, effective);
+    PendingValue effective = PendingState::valueFromView(view, EditKind::Preference);
+    PendingState::applyCommittedOverlay(m_pending->recentCommitted, {subject, EditKind::Preference}, view.preference.group, effective);
     if (const auto it = m_pending->edits.find({subject, EditKind::Preference}); it != m_pending->edits.end()) {
         effective = it->second.desired;
         effective.conflict = false;
@@ -822,14 +836,14 @@ void RatingSyncController::appendTrackPersonalMenu(QMenu &menu, const Track &tra
         const auto &view = *snapshot.view;
         const auto subject = QString::fromStdString(view.subject);
         if (track.localFile) m_pending->fileSubjects.insert(track.localFile->id, subject);
-        PendingValue effectivePref = valueFromView(view, EditKind::Preference);
-        applyCommittedOverlay(m_pending->recentCommitted, {subject, EditKind::Preference}, view.preference.group, effectivePref);
+        PendingValue effectivePref = PendingState::valueFromView(view, EditKind::Preference);
+        PendingState::applyCommittedOverlay(m_pending->recentCommitted, {subject, EditKind::Preference}, view.preference.group, effectivePref);
         if (const auto it = m_pending->edits.find({subject, EditKind::Preference}); it != m_pending->edits.end()) {
             effectivePref = it->second.desired;
             effectivePref.conflict = false;
         }
-        PendingValue effectiveRating = valueFromView(view, EditKind::Rating);
-        applyCommittedOverlay(m_pending->recentCommitted, {subject, EditKind::Rating}, view.ratings, effectiveRating);
+        PendingValue effectiveRating = PendingState::valueFromView(view, EditKind::Rating);
+        PendingState::applyCommittedOverlay(m_pending->recentCommitted, {subject, EditKind::Rating}, view.ratings, effectiveRating);
         if (const auto it = m_pending->edits.find({subject, EditKind::Rating}); it != m_pending->edits.end()) {
             effectiveRating = it->second.desired;
             effectiveRating.conflict = false;
@@ -860,8 +874,8 @@ void RatingSyncController::appendReleaseRatingMenu(QMenu &menu, const QString &r
             return;
         }
         const auto &snapshot = *result.value;
-        PendingValue effective = valueFromView(*snapshot.view, EditKind::Rating);
-        applyCommittedOverlay(m_pending->recentCommitted, {release, EditKind::Rating}, snapshot.view->ratings, effective);
+        PendingValue effective = PendingState::valueFromView(*snapshot.view, EditKind::Rating);
+        PendingState::applyCommittedOverlay(m_pending->recentCommitted, {release, EditKind::Rating}, snapshot.view->ratings, effective);
         if (const auto it = m_pending->edits.find({release, EditKind::Rating}); it != m_pending->edits.end()) {
             effective = it->second.desired;
             effective.conflict = false;
@@ -985,6 +999,191 @@ void RatingSyncController::save(Track track, const Snapshot &snapshot, const QSt
     enqueueEdit(std::move(track), subject, isPreference, isRelease, preference, rating, source, snapshot, conflictResolution);
 }
 
+void RatingSyncController::applyViews(const Track &target, const EditKey &key, const PendingValue &value,
+    bool releaseFlag, bool persistSearchCache)
+{
+    if (key.kind == EditKind::Rating) {
+        const auto [displayed, hasUser] = PendingState::displayRatingFor(value, target.rating0To100);
+        if (releaseFlag) {
+            for (Album &album : m_window.m_visibleAlbums) {
+                if (album.browseId == key.subject || album.selectionKey() == key.subject) {
+                    album.effectiveRating0To100 = displayed;
+                    album.hasUserRating = hasUser;
+                }
+            }
+            m_window.m_albumGrid->updateReleaseRating(key.subject, displayed, hasUser);
+            if (m_window.m_musicExplorerView)
+                m_window.m_musicExplorerView->updateReleaseRating(key.subject, displayed, hasUser);
+        } else {
+            const bool coreMode = bool(m_window.m_core->environment().selectedHistory);
+            const QString &path = target.path;
+            const QString recSubject = key.subject.startsWith(QLatin1String("file:")) ? QString() : key.subject;
+            m_window.m_trackTable->updateTrackRating(path, displayed, hasUser, recSubject);
+            m_window.m_queueStore->updateTrackRating(path, displayed, hasUser, /*useFileFallback=*/!coreMode, recSubject);
+            if (m_window.m_playlistView) m_window.m_playlistView->updateTrackRating(path, displayed);
+            if (m_window.m_musicExplorerView)
+                m_window.m_musicExplorerView->updateTrackRating(path, displayed, hasUser, recSubject);
+            if (m_window.m_libraryFileExplorer)
+                m_window.m_libraryFileExplorer->updateTrackRating(path, displayed, hasUser, /*useFileFallback=*/!coreMode);
+            if (m_window.m_freeRoamFileExplorer)
+                m_window.m_freeRoamFileExplorer->updateTrackRating(path, displayed, hasUser, /*useFileFallback=*/!coreMode);
+            if (m_window.m_searchView)
+                m_window.m_searchView->updateTrackRating(path, displayed, recSubject, persistSearchCache);
+        }
+    }
+    if (m_presentedSnapshot && m_presentedSnapshot->view
+        && QString::fromStdString(m_presentedSnapshot->view->subject) == key.subject) {
+        applyPresentedControls();
+    }
+}
+
+void RatingSyncController::cleanupAndErase(const EditKey &key)
+{
+    auto it = m_pending->edits.find(key);
+    if (it == m_pending->edits.end()) return;
+    if (it->second.inFlight && m_pending->inFlightCount > 0) --m_pending->inFlightCount;
+    it->second.queued = false;
+    if (it->second.debounceTimer) {
+        it->second.debounceTimer->stop();
+        it->second.debounceTimer->deleteLater();
+    }
+    if (it->second.initRequest) {
+        it->second.initRequest->deleteLater();
+    }
+    m_pending->edits.erase(it);
+}
+
+void RatingSyncController::enqueueReady(const EditKey &key)
+{
+    auto it = m_pending->edits.find(key);
+    if (it == m_pending->edits.end()) return;
+    auto &entry = it->second;
+    if (entry.inFlight || !entry.initialized || entry.queued) return;
+    if (entry.debounceTimer) entry.debounceTimer->stop();
+    if (!entry.forceCommit && PendingState::valuesEquivalent(key.kind, entry.confirmed, entry.desired, entry.track.rating0To100)) {
+        const EditKey keyCopy = key;
+        const Track target = entry.track;
+        const PendingValue restored = entry.confirmed;
+        const bool releaseFlag = entry.isRelease;
+        cleanupAndErase(keyCopy);
+        applyViews(target, keyCopy, restored, releaseFlag);
+        return;
+    }
+    entry.queued = true;
+    m_pending->readyQueue.push_back(key);
+}
+
+void RatingSyncController::pumpReadyQueue()
+{
+    while (m_pending->inFlightCount < PendingState::kMaxInFlightCommits && !m_pending->readyQueue.empty()) {
+        const EditKey key = m_pending->readyQueue.front();
+        m_pending->readyQueue.pop_front();
+        auto it = m_pending->edits.find(key);
+        if (it == m_pending->edits.end()) continue;
+        auto &entry = it->second;
+        if (!entry.queued || entry.inFlight || !entry.initialized || !entry.timerElapsed) continue;
+        entry.queued = false;
+        if (!entry.forceCommit
+            && PendingState::valuesEquivalent(key.kind, entry.confirmed, entry.desired, entry.track.rating0To100)) {
+            const Track target = entry.track;
+            const PendingValue restored = entry.confirmed;
+            const bool releaseFlag = entry.isRelease;
+            cleanupAndErase(key);
+            applyViews(target, key, restored, releaseFlag);
+            continue;
+        }
+        dispatchEdit(key, /*immediateRead=*/false);
+    }
+}
+
+void RatingSyncController::dispatchEdit(const EditKey &key, bool immediateRead)
+{
+    auto it = m_pending->edits.find(key);
+    if (it == m_pending->edits.end()) return;
+    auto &entry = it->second;
+    if (entry.inFlight || !entry.initialized) return;
+    if (entry.debounceTimer) entry.debounceTimer->stop();
+    entry.queued = false;
+    entry.inFlight = true;
+    ++m_pending->inFlightCount;
+    entry.inFlightValue = entry.desired;
+    const quint64 generation = entry.generation;
+    const Track commitTrack = entry.track;
+    const QString commitSource = entry.source;
+    const auto expectedHeads = entry.expectedHeads;
+    const PendingValue committedValue = entry.inFlightValue;
+    const bool isPref = key.kind == EditKind::Preference;
+    const QString prefText = isPref ? PendingState::preferenceString(committedValue) : QString();
+    const int commitRating = isPref ? -1
+        : (committedValue.state == PersonalState::Set ? committedValue.rating : Rating::unset);
+
+    auto onReply = [this, key, generation, committedValue, expectedHeads,
+        receiver = QPointer(this)](std::vector<std::string> revisions, QString error) {
+        if (!receiver) return;
+        QMetaObject::invokeMethod(receiver, [this, key, generation, committedValue, expectedHeads,
+            revisions = std::move(revisions), error = std::move(error)]() mutable {
+            auto replyIt = m_pending->edits.find(key);
+            if (replyIt == m_pending->edits.end() || replyIt->second.generation != generation) return;
+            auto &active = replyIt->second;
+            if (active.inFlight) {
+                active.inFlight = false;
+                if (m_pending->inFlightCount > 0) --m_pending->inFlightCount;
+            }
+            if (!error.isEmpty()) {
+                const Track target = active.track;
+                const PendingValue confirmed = active.confirmed;
+                const bool releaseFlag = active.isRelease;
+                cleanupAndErase(key);
+                applyViews(target, key, confirmed, releaseFlag);
+                m_window.statusBar()->showMessage(
+                    QStringLiteral("Personal edit could not be saved. %1").arg(userFacingError(error)), 10000);
+                presentTrackInternal(m_window.m_player->currentTrack(), true);
+                pumpReadyQueue();
+                return;
+            }
+            active.confirmed = committedValue;
+            active.confirmed.conflict = false;
+            active.forceCommit = false;
+            std::ranges::sort(revisions);
+            active.expectedHeads = revisions;
+            PendingState::recordCommittedOverlay(m_pending->recentCommitted, key, active.confirmed, expectedHeads, revisions);
+
+            if (!PendingState::valuesEquivalent(key.kind, active.confirmed, active.desired, active.track.rating0To100)) {
+                active.timerElapsed = true;
+                enqueueReady(key);
+                pumpReadyQueue();
+                return;
+            }
+
+            const Track target = active.track;
+            const PendingValue finalValue = active.confirmed;
+            const bool releaseFlag = active.isRelease;
+            cleanupAndErase(key);
+            applyViews(target, key, finalValue, releaseFlag, /*persistSearchCache=*/true);
+            if (m_presentedSnapshot && m_presentedSnapshot->view
+                && QString::fromStdString(m_presentedSnapshot->view->subject) == key.subject) {
+                presentTrackInternal(m_window.m_player->currentTrack(), true);
+            }
+            pumpReadyQueue();
+        }, Qt::QueuedConnection);
+    };
+
+    m_window.m_core->post([commitTrack, subject = key.subject, isPref, prefText, commitRating, commitSource,
+        expectedHeads, immediateRead, onReply = std::move(onReply)](AppCore &core) mutable {
+        if (!isPref && commitTrack.localFile) {
+            core.ratingSyncService()->applyIsolatedRating(commitTrack, commitRating,
+                [onReply = std::move(onReply)](RatingEditAck result) mutable {
+                    onReply(std::move(result.revisions), std::move(result.error));
+                }, commitSource, {}, expectedHeads, subject, immediateRead);
+        } else {
+            core.ratingSyncService()->editPersonalAnnotation(subject, prefText, commitRating, expectedHeads,
+                [onReply = std::move(onReply)](QString, std::vector<std::string> revisions, QString error) mutable {
+                    onReply(std::move(revisions), std::move(error));
+                });
+        }
+    });
+}
+
 void RatingSyncController::enqueueEdit(Track track, const QString &rawSubject, bool isPreference, bool isRelease,
     const QString &preference, int rating, const QString &source, std::optional<Snapshot> snapshot, bool forceImmediate)
 {
@@ -1004,144 +1203,6 @@ void RatingSyncController::enqueueEdit(Track track, const QString &rawSubject, b
         && QString::fromStdString(m_presentedSnapshot->view->subject) == subject) {
         snapshot = m_presentedSnapshot;
     }
-
-    const auto applyViews = [this](const Track &target, const QString &subjectKey, EditKind editKind,
-        const PendingValue &value, bool releaseFlag, bool persistSearchCache = false) {
-        if (editKind == EditKind::Rating) {
-            const auto [displayed, hasUser] = displayRatingFor(value, target.rating0To100);
-            if (releaseFlag) {
-                for (Album &album : m_window.m_visibleAlbums) {
-                    if (album.browseId == subjectKey || album.selectionKey() == subjectKey) {
-                        album.effectiveRating0To100 = displayed;
-                        album.hasUserRating = hasUser;
-                    }
-                }
-                m_window.m_albumGrid->updateReleaseRating(subjectKey, displayed, hasUser);
-                if (m_window.m_musicExplorerView)
-                    m_window.m_musicExplorerView->updateReleaseRating(subjectKey, displayed, hasUser);
-            } else {
-                const bool coreMode = bool(m_window.m_core->environment().selectedHistory);
-                const QString &path = target.path;
-                const QString recSubject = subjectKey.startsWith(QLatin1String("file:")) ? QString() : subjectKey;
-                m_window.m_trackTable->updateTrackRating(path, displayed, hasUser, recSubject);
-                m_window.m_queueStore->updateTrackRating(path, displayed, hasUser, /*useFileFallback=*/!coreMode, recSubject);
-                if (m_window.m_playlistView) m_window.m_playlistView->updateTrackRating(path, displayed);
-                if (m_window.m_musicExplorerView)
-                    m_window.m_musicExplorerView->updateTrackRating(path, displayed, hasUser, recSubject);
-                if (m_window.m_libraryFileExplorer)
-                    m_window.m_libraryFileExplorer->updateTrackRating(path, displayed, hasUser, /*useFileFallback=*/!coreMode);
-                if (m_window.m_freeRoamFileExplorer)
-                    m_window.m_freeRoamFileExplorer->updateTrackRating(path, displayed, hasUser, /*useFileFallback=*/!coreMode);
-                if (m_window.m_searchView)
-                    m_window.m_searchView->updateTrackRating(path, displayed, recSubject, persistSearchCache);
-            }
-        }
-        if (m_presentedSnapshot && m_presentedSnapshot->view
-            && QString::fromStdString(m_presentedSnapshot->view->subject) == subjectKey) {
-            applyPresentedControls();
-        }
-    };
-
-    const auto cleanupAndErase = [this](const EditKey &key) {
-        auto it = m_pending->edits.find(key);
-        if (it == m_pending->edits.end()) return;
-        if (it->second.debounceTimer) {
-            it->second.debounceTimer->stop();
-            it->second.debounceTimer->deleteLater();
-        }
-        if (it->second.initRequest) {
-            it->second.initRequest->deleteLater();
-        }
-        m_pending->edits.erase(it);
-    };
-
-    auto dispatch = std::make_shared<std::function<void(const EditKey &, bool)>>();
-    *dispatch = [this, dispatch, applyViews, cleanupAndErase](const EditKey &key, bool immediateRead) {
-        auto it = m_pending->edits.find(key);
-        if (it == m_pending->edits.end()) return;
-        auto &entry = it->second;
-        if (entry.inFlight || !entry.initialized) return;
-        if (entry.debounceTimer) entry.debounceTimer->stop();
-        if (!entry.forceCommit && valuesEquivalent(key.kind, entry.confirmed, entry.desired, entry.track.rating0To100)) {
-            const Track target = entry.track;
-            const PendingValue restored = entry.confirmed;
-            const bool releaseFlag = entry.isRelease;
-            cleanupAndErase(key);
-            applyViews(target, key.subject, key.kind, restored, releaseFlag);
-            return;
-        }
-
-        entry.inFlight = true;
-        entry.inFlightValue = entry.desired;
-        const quint64 generation = entry.generation;
-        const Track commitTrack = entry.track;
-        const QString commitSource = entry.source;
-        const auto expectedHeads = entry.expectedHeads;
-        const PendingValue committedValue = entry.inFlightValue;
-        const bool isPref = key.kind == EditKind::Preference;
-        const QString prefText = isPref ? preferenceString(committedValue) : QString();
-        const int commitRating = isPref ? -1
-            : (committedValue.state == PersonalState::Set ? committedValue.rating : Rating::unset);
-
-        auto onReply = [this, dispatch, applyViews, cleanupAndErase, key, generation, committedValue, expectedHeads,
-            receiver = QPointer(this)](std::vector<std::string> revisions, QString error) {
-            if (!receiver) return;
-            QMetaObject::invokeMethod(receiver, [this, dispatch, applyViews, cleanupAndErase, key, generation,
-                committedValue, expectedHeads, revisions = std::move(revisions), error = std::move(error)]() mutable {
-                auto replyIt = m_pending->edits.find(key);
-                if (replyIt == m_pending->edits.end() || replyIt->second.generation != generation) return;
-                auto &active = replyIt->second;
-                active.inFlight = false;
-                if (!error.isEmpty()) {
-                    const Track target = active.track;
-                    const PendingValue confirmed = active.confirmed;
-                    const bool releaseFlag = active.isRelease;
-                    cleanupAndErase(key);
-                    applyViews(target, key.subject, key.kind, confirmed, releaseFlag);
-                    m_window.statusBar()->showMessage(
-                        QStringLiteral("Personal edit could not be saved. %1").arg(userFacingError(error)), 10000);
-                    presentTrackInternal(m_window.m_player->currentTrack(), true);
-                    return;
-                }
-                active.confirmed = committedValue;
-                active.confirmed.conflict = false;
-                active.forceCommit = false;
-                std::ranges::sort(revisions);
-                active.expectedHeads = revisions;
-                recordCommittedOverlay(m_pending->recentCommitted, key, active.confirmed, expectedHeads, revisions);
-
-                if (!valuesEquivalent(key.kind, active.confirmed, active.desired, active.track.rating0To100)) {
-                    (*dispatch)(key, false);
-                    return;
-                }
-
-                const Track target = active.track;
-                const PendingValue finalValue = active.confirmed;
-                const bool releaseFlag = active.isRelease;
-                cleanupAndErase(key);
-                applyViews(target, key.subject, key.kind, finalValue, releaseFlag, /*persistSearchCache=*/true);
-                if (m_presentedSnapshot && m_presentedSnapshot->view
-                    && QString::fromStdString(m_presentedSnapshot->view->subject) == key.subject) {
-                    presentTrackInternal(m_window.m_player->currentTrack(), true);
-                }
-            }, Qt::QueuedConnection);
-        };
-
-        m_window.m_core->post([commitTrack, subject = key.subject, isPref, prefText, commitRating, commitSource,
-            expectedHeads, immediateRead, onReply = std::move(onReply)](AppCore &core) mutable {
-            if (!isPref && commitTrack.localFile) {
-                core.ratingSyncService()->applyIsolatedRating(commitTrack, commitRating,
-                    [onReply = std::move(onReply)](RatingEditAck result) mutable {
-                        onReply(std::move(result.revisions), std::move(result.error));
-                    }, commitSource, {}, expectedHeads, subject, immediateRead);
-            } else {
-                core.ratingSyncService()->editPersonalAnnotation(subject, prefText, commitRating, expectedHeads,
-                    [onReply = std::move(onReply)](QString, std::vector<std::string> revisions, QString error) mutable {
-                        onReply(std::move(revisions), std::move(error));
-                    });
-            }
-        });
-    };
 
     const EditKey key{subject, kind};
     auto it = m_pending->edits.find(key);
@@ -1174,16 +1235,16 @@ void RatingSyncController::enqueueEdit(Track track, const QString &rawSubject, b
     if (track.localFile || !entry.track.localFile) entry.track = std::move(track);
     if (!source.isEmpty()) entry.source = source;
     entry.isRelease = entry.isRelease || isRelease;
-    entry.desired = valueFromInput(kind, preference, rating);
+    entry.desired = PendingState::valueFromInput(kind, preference, rating);
     if (forceImmediate) entry.forceCommit = true;
 
     if (snapshot && snapshot->view && (!entry.initialized || forceImmediate)) {
         const auto &view = *snapshot->view;
         const auto &group = kind == EditKind::Rating ? view.ratings : view.preference.group;
-        entry.confirmed = valueFromView(view, kind);
-        entry.expectedHeads = annotationHeadIds(group);
+        entry.confirmed = PendingState::valueFromView(view, kind);
+        entry.expectedHeads = PendingState::annotationHeadIds(group);
         if (!forceImmediate) {
-            applyCommittedOverlay(m_pending->recentCommitted, key, group, entry.confirmed, &entry.expectedHeads);
+            PendingState::applyCommittedOverlay(m_pending->recentCommitted, key, group, entry.confirmed, &entry.expectedHeads);
         }
         entry.lastSnapshotView = snapshot->view;
         entry.initialized = true;
@@ -1204,17 +1265,17 @@ void RatingSyncController::enqueueEdit(Track track, const QString &rawSubject, b
         return;
     }
 
-    applyViews(entry.track, key.subject, key.kind, entry.desired, entry.isRelease);
+    applyViews(entry.track, key, entry.desired, entry.isRelease);
 
     if (entry.inFlight) return;
 
     if (entry.initialized && !entry.forceCommit
-        && valuesEquivalent(key.kind, entry.confirmed, entry.desired, entry.track.rating0To100)) {
+        && PendingState::valuesEquivalent(key.kind, entry.confirmed, entry.desired, entry.track.rating0To100)) {
         const Track target = entry.track;
         const PendingValue restored = entry.confirmed;
         const bool releaseFlag = entry.isRelease;
         cleanupAndErase(key);
-        applyViews(target, key.subject, key.kind, restored, releaseFlag);
+        applyViews(target, key, restored, releaseFlag);
         return;
     }
 
@@ -1224,7 +1285,7 @@ void RatingSyncController::enqueueEdit(Track track, const QString &rawSubject, b
         const quint64 generation = entry.generation;
         const QString querySubject = key.subject.startsWith(QLatin1String("file:")) ? QString() : key.subject;
         m_window.m_libraryReader->personalAnnotations(req, 1, querySubject, entry.track,
-            [this, req, key, generation, dispatch, applyViews, cleanupAndErase](auto result) {
+            [this, req, key, generation](auto result) {
                 req->deleteLater();
                 auto initIt = m_pending->edits.find(key);
                 if (initIt == m_pending->edits.end() || initIt->second.generation != generation) return;
@@ -1234,7 +1295,7 @@ void RatingSyncController::enqueueEdit(Track track, const QString &rawSubject, b
                     const PendingValue confirmed = initIt->second.confirmed;
                     const bool releaseFlag = initIt->second.isRelease;
                     cleanupAndErase(key);
-                    applyViews(target, key.subject, key.kind, confirmed, releaseFlag);
+                    applyViews(target, key, confirmed, releaseFlag);
                     m_window.statusBar()->showMessage(
                         QStringLiteral("Core rating unavailable. %1").arg(userFacingError(result.error.message)), 10000);
                     return;
@@ -1254,11 +1315,13 @@ void RatingSyncController::enqueueEdit(Track track, const QString &rawSubject, b
                         if (initIt->second.track.localFile) existing->second.track = initIt->second.track;
                         if (!initIt->second.source.isEmpty()) existing->second.source = initIt->second.source;
                         existing->second.timerElapsed = existing->second.timerElapsed || initIt->second.timerElapsed;
+                        existing->second.forceCommit = existing->second.forceCommit || initIt->second.forceCommit;
                         cleanupAndErase(key);
                         initIt = existing;
                     } else {
-                        PendingEdit moved = std::move(initIt->second);
+                        PendingState::PendingEdit moved = std::move(initIt->second);
                         moved.key = canonicalKey;
+                        moved.queued = false;
                         m_pending->edits.erase(initIt);
                         initIt = m_pending->edits.emplace(canonicalKey, std::move(moved)).first;
                     }
@@ -1268,10 +1331,10 @@ void RatingSyncController::enqueueEdit(Track track, const QString &rawSubject, b
                 auto &active = initIt->second;
                 if (!active.initialized) {
                     const auto &group = activeKey.kind == EditKind::Rating ? view.ratings : view.preference.group;
-                    active.confirmed = valueFromView(view, activeKey.kind);
-                    active.expectedHeads = annotationHeadIds(group);
+                    active.confirmed = PendingState::valueFromView(view, activeKey.kind);
+                    active.expectedHeads = PendingState::annotationHeadIds(group);
                     if (!active.forceCommit) {
-                        applyCommittedOverlay(m_pending->recentCommitted, activeKey, group, active.confirmed, &active.expectedHeads);
+                        PendingState::applyCommittedOverlay(m_pending->recentCommitted, activeKey, group, active.confirmed, &active.expectedHeads);
                     }
                     active.lastSnapshotView = loaded.view;
                     active.initialized = true;
@@ -1282,31 +1345,36 @@ void RatingSyncController::enqueueEdit(Track track, const QString &rawSubject, b
                     const PendingValue confirmed = active.confirmed;
                     const bool releaseFlag = active.isRelease;
                     cleanupAndErase(activeKey);
-                    applyViews(target, activeKey.subject, activeKey.kind, confirmed, releaseFlag);
+                    applyViews(target, activeKey, confirmed, releaseFlag);
                     inspect(target, loaded);
                     return;
                 }
 
                 if (!active.inFlight && !active.forceCommit
-                    && valuesEquivalent(activeKey.kind, active.confirmed, active.desired, active.track.rating0To100)) {
+                    && PendingState::valuesEquivalent(activeKey.kind, active.confirmed, active.desired, active.track.rating0To100)) {
                     const Track target = active.track;
                     const PendingValue confirmed = active.confirmed;
                     const bool releaseFlag = active.isRelease;
                     cleanupAndErase(activeKey);
-                    applyViews(target, activeKey.subject, activeKey.kind, confirmed, releaseFlag);
+                    applyViews(target, activeKey, confirmed, releaseFlag);
                     return;
                 }
 
-                applyViews(active.track, activeKey.subject, activeKey.kind, active.desired, active.isRelease);
+                applyViews(active.track, activeKey, active.desired, active.isRelease);
                 if (!active.inFlight && (active.timerElapsed || m_debounceMs == 0 || active.forceCommit)) {
-                    (*dispatch)(activeKey, false);
+                    active.timerElapsed = true;
+                    enqueueReady(activeKey);
+                    pumpReadyQueue();
                 }
             });
     }
 
     if (forceImmediate || m_debounceMs == 0) {
         entry.timerElapsed = true;
-        if (entry.initialized) (*dispatch)(key, false);
+        if (entry.initialized) {
+            enqueueReady(key);
+            pumpReadyQueue();
+        }
         return;
     }
 
@@ -1316,13 +1384,18 @@ void RatingSyncController::enqueueEdit(Track track, const QString &rawSubject, b
         entry.debounceTimer = timer;
     }
     entry.timerElapsed = false;
+    entry.queued = false;
     entry.debounceTimer->disconnect(this);
     const quint64 generation = entry.generation;
-    connect(entry.debounceTimer, &QTimer::timeout, this, [this, generation, dispatch] {
+    connect(entry.debounceTimer, &QTimer::timeout, this, [this, generation] {
         for (auto &[editKey, pending] : m_pending->edits) {
             if (pending.generation != generation) continue;
+            const EditKey matchedKey = editKey;
             pending.timerElapsed = true;
-            if (pending.initialized && !pending.inFlight) (*dispatch)(editKey, false);
+            if (pending.initialized && !pending.inFlight) {
+                enqueueReady(matchedKey);
+                pumpReadyQueue();
+            }
             return;
         }
     });
@@ -1331,185 +1404,90 @@ void RatingSyncController::enqueueEdit(Track track, const QString &rawSubject, b
 
 void RatingSyncController::flushPendingEdits(bool forShutdown)
 {
-    std::vector<EditKey> keys;
-    keys.reserve(m_pending->edits.size());
-    for (const auto &[key, _] : m_pending->edits) keys.push_back(key);
+    if (!forShutdown) {
+        std::vector<EditKey> keys;
+        keys.reserve(m_pending->edits.size());
+        for (const auto &[key, _] : m_pending->edits) keys.push_back(key);
+        for (const auto &key : keys) {
+            auto it = m_pending->edits.find(key);
+            if (it == m_pending->edits.end()) continue;
+            auto &entry = it->second;
+            if (entry.debounceTimer) entry.debounceTimer->stop();
+            entry.timerElapsed = true;
+            if (!entry.inFlight && entry.initialized) enqueueReady(key);
+        }
+        pumpReadyQueue();
+        return;
+    }
 
-    for (const auto &key : keys) {
+    std::vector<EditKey> ordered;
+    ordered.reserve(m_pending->edits.size());
+    std::set<EditKey> seen;
+    for (const auto &key : m_pending->readyQueue) {
+        if (m_pending->edits.contains(key) && seen.insert(key).second) ordered.push_back(key);
+    }
+    for (const auto &[key, _] : m_pending->edits) {
+        if (seen.insert(key).second) ordered.push_back(key);
+    }
+
+    const bool anyInFlight = m_pending->inFlightCount > 0;
+    std::vector<RatingSyncService::PendingFlushEdit> immediateBatch;
+    std::vector<RatingSyncService::PendingFlushEdit> followUpBatch;
+    for (const auto &key : ordered) {
         auto it = m_pending->edits.find(key);
         if (it == m_pending->edits.end()) continue;
         auto &entry = it->second;
-        if (entry.debounceTimer) entry.debounceTimer->stop();
-        entry.timerElapsed = true;
+        const bool isPref = key.kind == EditKind::Preference;
+        const auto makeItem = [&](bool initialized, bool waitForIdle, bool hasExpectedHeads) {
+            RatingSyncService::PendingFlushEdit item;
+            item.track = entry.track;
+            item.rawSubject = key.subject;
+            item.isPreference = isPref;
+            item.isRelease = entry.isRelease;
+            item.initialized = initialized;
+            item.forceCommit = entry.forceCommit;
+            item.waitForIdle = waitForIdle;
+            item.hasExpectedHeads = hasExpectedHeads;
+            if (hasExpectedHeads) item.expectedHeads = entry.expectedHeads;
+            item.preference = isPref ? PendingState::preferenceString(entry.desired) : QString();
+            item.rating = isPref ? -1
+                : (entry.desired.state == PersonalState::Set ? entry.desired.rating : Rating::unset);
+            item.source = entry.source;
+            return item;
+        };
 
         if (entry.inFlight) {
-            if (forShutdown && !valuesEquivalent(key.kind, entry.inFlightValue, entry.desired, entry.track.rating0To100)) {
-                const Track track = entry.track;
-                const QString subject = key.subject;
-                const bool isPref = key.kind == EditKind::Preference;
-                const QString prefText = isPref ? preferenceString(entry.desired) : QString();
-                const int commitRating = isPref ? -1
-                    : (entry.desired.state == PersonalState::Set ? entry.desired.rating : Rating::unset);
-                const QString source = entry.source;
-                m_window.m_core->post([track, subject, isPref, prefText, commitRating, source](AppCore &core) {
-                    if (!isPref && track.localFile) {
-                        core.ratingSyncService()->applyIsolatedRating(track, commitRating, [](RatingEditAck) {},
-                            source, {}, std::nullopt, subject, /*immediateRead=*/true);
-                    } else if (!subject.startsWith(QLatin1String("file:"))) {
-                        core.ratingSyncService()->editPersonalAnnotation(subject, prefText, commitRating, std::nullopt,
-                            [](QString, QString) {});
-                    }
-                });
+            if (!PendingState::valuesEquivalent(key.kind, entry.inFlightValue, entry.desired, entry.track.rating0To100)) {
+                followUpBatch.push_back(makeItem(/*initialized=*/false, /*waitForIdle=*/true, /*hasExpectedHeads=*/false));
             }
-            continue;
+        } else if (entry.initialized) {
+            if (entry.forceCommit
+                || !PendingState::valuesEquivalent(key.kind, entry.confirmed, entry.desired, entry.track.rating0To100)) {
+                immediateBatch.push_back(makeItem(/*initialized=*/true, /*waitForIdle=*/false, /*hasExpectedHeads=*/true));
+            }
+        } else {
+            const bool fileSubjectAlias = anyInFlight && key.subject.startsWith(QLatin1String("file:"));
+            auto item = makeItem(/*initialized=*/false, /*waitForIdle=*/fileSubjectAlias, /*hasExpectedHeads=*/false);
+            if (fileSubjectAlias) followUpBatch.push_back(std::move(item));
+            else immediateBatch.push_back(std::move(item));
         }
 
-        if (entry.initialized) {
-            if (!entry.forceCommit && valuesEquivalent(key.kind, entry.confirmed, entry.desired, entry.track.rating0To100)) {
-                if (entry.debounceTimer) entry.debounceTimer->deleteLater();
-                if (entry.initRequest) entry.initRequest->deleteLater();
-                m_pending->edits.erase(it);
-                continue;
-            }
-            const Track commitTrack = entry.track;
-            const QString commitSource = entry.source;
-            const auto expectedHeads = entry.expectedHeads;
-            const PendingValue committedValue = entry.desired;
-            const bool isPref = key.kind == EditKind::Preference;
-            const QString prefText = isPref ? preferenceString(committedValue) : QString();
-            const int commitRating = isPref ? -1
-                : (committedValue.state == PersonalState::Set ? committedValue.rating : Rating::unset);
-            entry.inFlight = true;
-            entry.inFlightValue = committedValue;
-            const quint64 generation = entry.generation;
-            const bool releaseFlag = entry.isRelease;
-            m_window.m_core->post([receiver = QPointer(this), commitTrack, subject = key.subject, isPref, prefText,
-                commitRating, commitSource, expectedHeads, key, generation, committedValue, releaseFlag](AppCore &core) {
-                auto done = [receiver, key, generation, committedValue, expectedHeads, releaseFlag](std::vector<std::string> revisions, QString error) {
-                    if (!receiver) return;
-                    QMetaObject::invokeMethod(receiver, [receiver, key, generation, committedValue, expectedHeads, releaseFlag,
-                        revisions = std::move(revisions), error = std::move(error)]() mutable {
-                        if (!receiver) return;
-                        auto flushIt = receiver->m_pending->edits.find(key);
-                        if (flushIt == receiver->m_pending->edits.end() || flushIt->second.generation != generation) return;
-                        auto &active = flushIt->second;
-                        active.inFlight = false;
-                        if (error.isEmpty()) {
-                            std::ranges::sort(revisions);
-                            active.confirmed = committedValue;
-                            active.confirmed.conflict = false;
-                            active.expectedHeads = revisions;
-                            recordCommittedOverlay(receiver->m_pending->recentCommitted, key, active.confirmed, expectedHeads, revisions);
-                            if (!valuesEquivalent(key.kind, active.confirmed, active.desired, active.track.rating0To100)) {
-                                receiver->flushPendingEdits(false);
-                                return;
-                            }
-                        } else {
-                            receiver->m_window.statusBar()->showMessage(
-                                QStringLiteral("Personal edit could not be saved. %1").arg(userFacingError(error)), 10000);
-                        }
-                        const Track target = active.track;
-                        const PendingValue finalValue = active.confirmed;
-                        if (active.debounceTimer) active.debounceTimer->deleteLater();
-                        if (active.initRequest) active.initRequest->deleteLater();
-                        receiver->m_pending->edits.erase(flushIt);
-                        if (!error.isEmpty() && key.kind == EditKind::Rating) {
-                            const auto [displayed, hasUser] = displayRatingFor(finalValue, target.rating0To100);
-                            if (releaseFlag) {
-                                for (Album &album : receiver->m_window.m_visibleAlbums) {
-                                    if (album.browseId == key.subject || album.selectionKey() == key.subject) {
-                                        album.effectiveRating0To100 = displayed;
-                                        album.hasUserRating = hasUser;
-                                    }
-                                }
-                                receiver->m_window.m_albumGrid->updateReleaseRating(key.subject, displayed, hasUser);
-                                if (receiver->m_window.m_musicExplorerView)
-                                    receiver->m_window.m_musicExplorerView->updateReleaseRating(key.subject, displayed, hasUser);
-                            } else {
-                                const bool coreMode = bool(receiver->m_window.m_core->environment().selectedHistory);
-                                const QString recSubject = key.subject.startsWith(QLatin1String("file:")) ? QString() : key.subject;
-                                receiver->m_window.m_trackTable->updateTrackRating(target.path, displayed, hasUser, recSubject);
-                                receiver->m_window.m_queueStore->updateTrackRating(target.path, displayed, hasUser, !coreMode, recSubject);
-                                if (receiver->m_window.m_playlistView)
-                                    receiver->m_window.m_playlistView->updateTrackRating(target.path, displayed);
-                                if (receiver->m_window.m_musicExplorerView)
-                                    receiver->m_window.m_musicExplorerView->updateTrackRating(target.path, displayed, hasUser, recSubject);
-                                if (receiver->m_window.m_libraryFileExplorer)
-                                    receiver->m_window.m_libraryFileExplorer->updateTrackRating(target.path, displayed, hasUser, !coreMode);
-                                if (receiver->m_window.m_freeRoamFileExplorer)
-                                    receiver->m_window.m_freeRoamFileExplorer->updateTrackRating(target.path, displayed, hasUser, !coreMode);
-                                if (receiver->m_window.m_searchView)
-                                    receiver->m_window.m_searchView->updateTrackRating(target.path, displayed, recSubject, false);
-                            }
-                        }
-                        if (receiver->m_presentedSnapshot && receiver->m_presentedSnapshot->view
-                            && QString::fromStdString(receiver->m_presentedSnapshot->view->subject) == key.subject) {
-                            receiver->applyPresentedControls();
-                            receiver->presentTrackInternal(receiver->m_window.m_player->currentTrack(), true);
-                        }
-                    }, Qt::QueuedConnection);
-                };
-                if (!isPref && commitTrack.localFile) {
-                    core.ratingSyncService()->applyIsolatedRating(commitTrack, commitRating,
-                        [done = std::move(done)](RatingEditAck ack) mutable {
-                            done(std::move(ack.revisions), std::move(ack.error));
-                        }, commitSource, {}, expectedHeads, subject, /*immediateRead=*/true);
-                } else {
-                    core.ratingSyncService()->editPersonalAnnotation(subject, prefText, commitRating, expectedHeads,
-                        [done = std::move(done)](QString, std::vector<std::string> revisions, QString error) mutable {
-                            done(std::move(revisions), std::move(error));
-                        });
-                }
-            });
-            continue;
+        if (entry.debounceTimer) {
+            entry.debounceTimer->stop();
+            entry.debounceTimer->deleteLater();
         }
+        if (entry.initRequest) entry.initRequest->deleteLater();
+    }
+    m_pending->edits.clear();
+    m_pending->readyQueue.clear();
+    m_pending->inFlightCount = 0;
 
-        if (forShutdown) {
-            const Track commitTrack = entry.track;
-            const QString rawSubject = key.subject;
-            const EditKind editKind = key.kind;
-            const PendingValue desiredValue = entry.desired;
-            const QString commitSource = entry.source;
-            if (entry.debounceTimer) entry.debounceTimer->deleteLater();
-            if (entry.initRequest) entry.initRequest->deleteLater();
-            m_pending->edits.erase(it);
-            m_window.m_core->post([commitTrack, rawSubject, editKind, desiredValue, commitSource](AppCore &core) {
-                auto *ratings = core.ratingSyncService();
-                const auto corePath = core.selectedCorePath();
-                if (!corePath) return;
-                const auto store = CoreStore::open(*corePath);
-                if (!store) return;
-                const auto install = store->installation();
-                if (!install) return;
-                std::string subject = rawSubject.startsWith(QLatin1String("file:")) ? std::string{} : rawSubject.toStdString();
-                if (subject.empty() && commitTrack.localFile) {
-                    const auto native = QFile::encodeName(commitTrack.path).toStdString();
-                    const auto sel = store->ratingSelection(native);
-                    if (!sel || !*sel) return;
-                    subject = (*sel)->recording;
-                }
-                if (subject.empty()) return;
-                const std::array subjects{subject};
-                const auto views = store->personalViews(install->listener, subjects);
-                if (!views || views->empty()) return;
-                const auto &view = views->front();
-                const PendingValue confirmed = valueFromView(view, editKind);
-                if (confirmed.conflict || valuesEquivalent(editKind, confirmed, desiredValue, commitTrack.rating0To100))
-                    return;
-                const auto expected = annotationHeadIds(editKind == EditKind::Rating ? view.ratings : view.preference.group);
-                if (editKind == EditKind::Rating && commitTrack.localFile) {
-                    const int score = desiredValue.state == PersonalState::Set ? desiredValue.rating : Rating::unset;
-                    ratings->applyIsolatedRating(commitTrack, score, [](RatingEditAck) {}, commitSource, {},
-                        expected, QString::fromStdString(subject), /*immediateRead=*/true);
-                } else {
-                    const bool isPref = editKind == EditKind::Preference;
-                    const QString prefText = isPref ? preferenceString(desiredValue) : QString();
-                    const int score = isPref ? -1 : (desiredValue.state == PersonalState::Set ? desiredValue.rating : Rating::unset);
-                    ratings->editPersonalAnnotation(QString::fromStdString(subject), prefText, score, expected,
-                        [](QString, QString) {});
-                }
-            });
-        }
+    immediateBatch.reserve(immediateBatch.size() + followUpBatch.size());
+    for (auto &item : followUpBatch) immediateBatch.push_back(std::move(item));
+    if (!immediateBatch.empty()) {
+        m_window.m_core->post([batch = std::move(immediateBatch)](AppCore &core) mutable {
+            core.ratingSyncService()->flushEdits(std::move(batch));
+        });
     }
 }
 

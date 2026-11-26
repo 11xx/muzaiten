@@ -2,6 +2,7 @@
 #include "runtime/CoreRatingWorker.h"
 #include "db/Database.h"
 #include "core/ScanReadWitness.h"
+#include "domain/CoreStore.h"
 #include "domain/DomainCoordinator.h"
 #include "musicdata/TypeId.h"
 #include <QDateTime>
@@ -10,7 +11,43 @@
 #include <QThread>
 #include <QTimer>
 #include <algorithm>
+#include <array>
 #include <utility>
+
+namespace {
+
+constexpr std::size_t kMaxFlushInFlight = 4;
+constexpr int kMaxFlushBusyRetries = 40;
+
+std::vector<std::string> sortedHeadIds(const muzaiten::domain::AnnotationView &view)
+{
+    std::vector<std::string> ids;
+    ids.reserve(view.heads.size());
+    for (const auto &head : view.heads) ids.push_back(head.id);
+    std::ranges::sort(ids);
+    return ids;
+}
+
+bool flushEditEquivalent(const muzaiten::domain::PersonalView &view, const RatingSyncService::PendingFlushEdit &item)
+{
+    using muzaiten::domain::PersonalState;
+    using muzaiten::domain::Preference;
+    if (item.isPreference) {
+        if (item.preference == QLatin1String("like"))
+            return view.preference.state == PersonalState::Set && view.preference.value == Preference::Like;
+        if (item.preference == QLatin1String("dislike"))
+            return view.preference.state == PersonalState::Set && view.preference.value == Preference::Dislike;
+        return view.preference.state == PersonalState::Cleared || view.preference.state == PersonalState::Unobserved;
+    }
+    if (item.rating >= 0) {
+        return view.active.state == PersonalState::Set && view.active.score
+            && static_cast<int>(*view.active.score) == item.rating;
+    }
+    return view.active.state == PersonalState::Cleared
+        || (view.active.state == PersonalState::Unobserved && item.track.rating0To100 < 0);
+}
+
+} // namespace
 
 RatingSyncService::RatingSyncService(StoreFile databasePath, Database &database, PlayerCore &player, QObject *parent, bool isolated)
     : QObject(parent), m_isolated(isolated), m_databasePath(std::move(databasePath)), m_database(database), m_player(player)
@@ -22,7 +59,18 @@ RatingSyncService::~RatingSyncService()
     m_coreReadPool.waitForDone();
     Q_ASSERT(!running());
 }
-bool RatingSyncService::running() const { return m_thread || m_activeCoreReads > 0 || (m_publication && m_publication->running()); }
+bool RatingSyncService::running() const
+{
+    return m_thread || m_activeCoreReads > 0 || m_activeCoreCommits > 0 || !m_flushQueue.empty()
+        || m_flushRetryScheduled || (m_publication && m_publication->running());
+}
+void RatingSyncService::maybeEmitStopped()
+{
+    if (m_stopping && !m_stoppedEmitted && !running()) {
+        m_stoppedEmitted = true;
+        emit stopped();
+    }
+}
 void RatingSyncService::setLocalSource(bool local) { m_local = local; }
 void RatingSyncService::bindCoreOwner(muzaiten::domain::DomainCoordinator &owner)
 {
@@ -32,7 +80,7 @@ void RatingSyncService::bindCoreOwner(muzaiten::domain::DomainCoordinator &owner
     connect(m_publication, &CoreRatingWorker::notice, this, &RatingSyncService::notice);
     connect(m_publication, &CoreRatingWorker::changed, this, &RatingSyncService::queueChanged);
     connect(m_publication, &CoreRatingWorker::stopped, this, [this] {
-        if (!running()) emit stopped();
+        maybeEmitStopped();
     });
 }
 
@@ -84,9 +132,18 @@ void RatingSyncService::applyIsolatedRating(const Track &track, int rating, std:
     QString surface, std::function<bool()>, std::optional<std::vector<std::string>> expectedHeads,
     QString expectedSubject, bool immediateRead)
 {
+    applyIsolatedRatingInternal(track, rating, std::move(reply), std::move(surface), std::move(expectedHeads),
+        std::move(expectedSubject), immediateRead, /*allowDuringShutdown=*/false);
+}
+
+void RatingSyncService::applyIsolatedRatingInternal(const Track &track, int rating, std::function<void(RatingEditAck)> reply,
+    QString surface, std::optional<std::vector<std::string>> expectedHeads,
+    QString expectedSubject, bool immediateRead, bool allowDuringShutdown, bool *busyOut)
+{
     using namespace muzaiten::domain;
+    if (busyOut) *busyOut = false;
     const auto reject = [reply](QString error) { reply({std::move(error), {}, {}, {}, -1, {}}); };
-    if (m_stopping || !m_coreOwner || rating < -1 || rating > 100) {
+    if ((!allowDuringShutdown && m_stopping) || !m_coreOwner || rating < -1 || rating > 100) {
         reject(QStringLiteral("Core recording rating is unavailable"));
         return;
     }
@@ -141,14 +198,15 @@ void RatingSyncService::applyIsolatedRating(const Track &track, int rating, std:
         return prepared;
     };
 
-    auto submitPrepared = std::make_shared<std::function<void(CoreResult<PreparedRating>, bool)>>();
+    auto submitPrepared = std::make_shared<std::function<void(CoreResult<PreparedRating>, bool, bool *)>>();
     *submitPrepared = [this, submitPrepared, readCore, reply, reject, rating, track, recording,
-        surface = std::move(surface), expectedHeads = std::move(expectedHeads)](CoreResult<PreparedRating> prepared, bool retried) mutable {
+        surface = std::move(surface), expectedHeads = std::move(expectedHeads)](
+            CoreResult<PreparedRating> prepared, bool retried, bool *syncBusy) mutable {
         if (!prepared) {
             reject(QString::fromStdString(prepared.error().detail));
             return;
         }
-        if (!prepared->selected || !m_coreOwner || m_stopping) {
+        if (!prepared->selected || !m_coreOwner) {
             reject(QStringLiteral("The selected file has no current accepted Core recording"));
             return;
         }
@@ -158,23 +216,28 @@ void RatingSyncService::applyIsolatedRating(const Track &track, int rating, std:
         const auto at = QDateTime::currentMSecsSinceEpoch();
         const RatingEdit value{rating < 0 ? std::nullopt : std::optional(static_cast<unsigned>(rating))};
         const auto subject = recording.empty() ? std::nullopt : std::optional<std::string>(recording);
+        ++m_activeCoreCommits;
         auto sent = m_coreOwner->submit(this, {id, EditLocalRating{*selected, at, value, expectedHeads, subject}, {}},
             [this, submitPrepared, readCore, reply, reject, selected, previous, id, track, surface, rating, retried]
                 (CoreResult<CoreCommandOutcome> saved) {
+                Q_ASSERT(m_activeCoreCommits > 0);
+                --m_activeCoreCommits;
                 if (!saved) {
                     // Retry once if a concurrent rating tag publication advanced the
                     // placement version between the Core-only pre-read and commit.
-                    if (!retried && !m_stopping && m_coreOwner
+                    if (!retried && m_coreOwner
                         && saved.error().code == CoreErrorCode::StaleRevision
                         && saved.error().detail != "Personal annotations changed before the edit"
                         && saved.error().detail != "The selected recording binding changed") {
                         auto refreshed = readCore();
                         if (refreshed && refreshed->selected && refreshed->selected->version > selected->version) {
-                            (*submitPrepared)(std::move(refreshed), true);
+                            (*submitPrepared)(std::move(refreshed), true, nullptr);
                             return;
                         }
                     }
                     reject(QString::fromStdString(saved.error().detail));
+                    pumpFlushQueue();
+                    maybeEmitStopped();
                     return;
                 }
                 if (!saved->replayed && !saved->revisions.empty()) {
@@ -192,27 +255,33 @@ void RatingSyncService::applyIsolatedRating(const Track &track, int rating, std:
                 startCoreRatingWorker();
                 reply({{}, QString::fromStdString(id), QString::fromStdString(selected->file),
                     QString::fromStdString(selected->recording), rating, std::move(saved->revisions)});
+                pumpFlushQueue();
+                maybeEmitStopped();
             });
-        if (!sent) reject(QString::fromStdString(sent.error().detail));
+        if (!sent) {
+            Q_ASSERT(m_activeCoreCommits > 0);
+            --m_activeCoreCommits;
+            if (syncBusy && sent.error().code == CoreErrorCode::Busy) *syncBusy = true;
+            reject(QString::fromStdString(sent.error().detail));
+        }
     };
 
     if (immediateRead) {
-        (*submitPrepared)(readCore(), false);
+        (*submitPrepared)(readCore(), false, busyOut);
+        if (!busyOut) maybeEmitStopped();
         return;
     }
     ++m_activeCoreReads;
-    m_coreReadPool.start([this, guard = QPointer(this), readCore, submitPrepared, reject]() mutable {
+    m_coreReadPool.start([this, guard = QPointer(this), readCore, submitPrepared]() mutable {
         auto prepared = readCore();
         if (!guard) return;
-        QMetaObject::invokeMethod(guard, [this, guard, prepared = std::move(prepared), submitPrepared, reject]() mutable {
+        QMetaObject::invokeMethod(guard, [this, guard, prepared = std::move(prepared), submitPrepared]() mutable {
             if (!guard) return;
+            Q_ASSERT(m_activeCoreReads > 0);
             --m_activeCoreReads;
-            if (m_stopping) {
-                reject(QStringLiteral("Core recording rating is unavailable"));
-                if (!running()) emit stopped();
-                return;
-            }
-            (*submitPrepared)(std::move(prepared), false);
+            (*submitPrepared)(std::move(prepared), false, nullptr);
+            pumpFlushQueue();
+            maybeEmitStopped();
         }, Qt::QueuedConnection);
     });
 }
@@ -230,9 +299,20 @@ void RatingSyncService::editPersonalAnnotation(QString subject, const QString &p
     std::optional<std::vector<std::string>> expectedHeads,
     std::function<void(QString, std::vector<std::string>, QString)> reply)
 {
+    editPersonalAnnotationInternal(std::move(subject), preference, rating, std::move(expectedHeads),
+        std::move(reply), /*allowDuringShutdown=*/false);
+}
+
+void RatingSyncService::editPersonalAnnotationInternal(QString subject, const QString &preference, int rating,
+    std::optional<std::vector<std::string>> expectedHeads,
+    std::function<void(QString, std::vector<std::string>, QString)> reply,
+    bool allowDuringShutdown, bool *busyOut)
+{
     using namespace muzaiten::domain;
+    if (busyOut) *busyOut = false;
     const auto reject = [reply](const QString &why) { reply({}, {}, why); };
-    if (!m_coreOwner || m_stopping) return reject(QStringLiteral("Core annotations are unavailable"));
+    if (!m_coreOwner || (!allowDuringShutdown && m_stopping))
+        return reject(QStringLiteral("Core annotations are unavailable"));
     if (subject.isEmpty()) return reject(QStringLiteral("Select an accepted Core subject"));
     const auto core = CoreStore::open(m_coreOwner->ratingCorePath());
     if (!core) return reject(QStringLiteral("Core recordings are unavailable"));
@@ -256,12 +336,104 @@ void RatingSyncService::editPersonalAnnotation(QString subject, const QString &p
         if (preference == QLatin1String("dislike")) value.preference = Preference::Dislike;
         edit.value = value;
     }
+    ++m_activeCoreCommits;
     const auto result = m_coreOwner->submit(this, CoreCommand{id, std::move(edit), {}},
-        [reply, reject, id](CoreResult<CoreCommandOutcome> saved) {
-            if (!saved) return reject(QString::fromStdString(saved.error().detail));
-            reply(QString::fromStdString(id), std::move(saved->revisions), {});
+        [this, reply, reject, id](CoreResult<CoreCommandOutcome> saved) {
+            Q_ASSERT(m_activeCoreCommits > 0);
+            --m_activeCoreCommits;
+            if (!saved) {
+                reject(QString::fromStdString(saved.error().detail));
+            } else {
+                reply(QString::fromStdString(id), std::move(saved->revisions), {});
+            }
+            pumpFlushQueue();
+            maybeEmitStopped();
         });
-    if (!result) reject(QString::fromStdString(result.error().detail));
+    if (!result) {
+        Q_ASSERT(m_activeCoreCommits > 0);
+        --m_activeCoreCommits;
+        if (busyOut && result.error().code == CoreErrorCode::Busy) *busyOut = true;
+        reject(QString::fromStdString(result.error().detail));
+        if (!busyOut) maybeEmitStopped();
+    }
+}
+
+void RatingSyncService::flushEdits(std::vector<PendingFlushEdit> edits)
+{
+    if (m_stopping || edits.empty()) return;
+    for (auto &edit : edits) m_flushQueue.push_back(std::move(edit));
+    pumpFlushQueue();
+}
+
+void RatingSyncService::pumpFlushQueue()
+{
+    using namespace muzaiten::domain;
+    if (m_flushRetryScheduled) return;
+    while (!m_flushQueue.empty()) {
+        if (!m_coreOwner) {
+            m_flushQueue.clear();
+            break;
+        }
+        const std::size_t inFlight = m_activeCoreCommits + static_cast<std::size_t>(std::max(0, m_activeCoreReads));
+        if (inFlight >= kMaxFlushInFlight) break;
+        if (m_flushQueue.front().waitForIdle && inFlight > 0) break;
+
+        PendingFlushEdit item = std::move(m_flushQueue.front());
+        m_flushQueue.pop_front();
+
+        if (!item.initialized) {
+            const auto store = CoreStore::open(m_coreOwner->ratingCorePath());
+            if (!store) continue;
+            const auto install = store->installation();
+            if (!install) continue;
+            std::string subject = item.rawSubject.startsWith(QLatin1String("file:"))
+                ? std::string{} : item.rawSubject.toStdString();
+            if (subject.empty() && item.track.localFile) {
+                const auto native = QFile::encodeName(item.track.path).toStdString();
+                const auto sel = store->ratingSelection(native);
+                if (!sel || !*sel) continue;
+                subject = (*sel)->recording;
+            }
+            if (subject.empty()) continue;
+            const std::array subjects{subject};
+            const auto views = store->personalViews(install->listener, subjects);
+            if (!views || views->empty()) continue;
+            const auto &view = views->front();
+            const auto &group = item.isPreference ? view.preference.group : view.ratings;
+            if (group.conflict() && !item.forceCommit) continue;
+            if (!item.forceCommit && flushEditEquivalent(view, item)) continue;
+            item.rawSubject = QString::fromStdString(subject);
+            item.expectedHeads = sortedHeadIds(group);
+            item.hasExpectedHeads = true;
+            item.initialized = true;
+        }
+
+        const auto expected = item.hasExpectedHeads
+            ? std::optional<std::vector<std::string>>(item.expectedHeads) : std::nullopt;
+        bool busy = false;
+        if (!item.isPreference && item.track.localFile) {
+            applyIsolatedRatingInternal(item.track, item.rating, [](RatingEditAck) {},
+                item.source, expected, item.rawSubject, /*immediateRead=*/true,
+                /*allowDuringShutdown=*/true, &busy);
+        } else if (!item.rawSubject.startsWith(QLatin1String("file:"))) {
+            const QString prefText = item.isPreference ? item.preference : QString();
+            const int score = item.isPreference ? -1 : item.rating;
+            editPersonalAnnotationInternal(item.rawSubject, prefText, score, expected,
+                [](QString, std::vector<std::string>, QString) {},
+                /*allowDuringShutdown=*/true, &busy);
+        }
+        if (busy && item.busyRetries < kMaxFlushBusyRetries) {
+            ++item.busyRetries;
+            m_flushQueue.push_front(std::move(item));
+            m_flushRetryScheduled = true;
+            QTimer::singleShot(10, this, [this] {
+                m_flushRetryScheduled = false;
+                pumpFlushQueue();
+            });
+            return;
+        }
+    }
+    maybeEmitStopped();
 }
 
 void RatingSyncService::review(std::optional<std::int64_t> before, ReviewReply reply)
@@ -450,7 +622,7 @@ void RatingSyncService::start(QVector<Track> tracks, RatingTagSyncRequest::Scope
     connect(thread,&QThread::finished,thread,&QObject::deleteLater);
     connect(thread,&QThread::finished,this,[this] {
         m_thread = nullptr; m_worker = nullptr;
-        if (m_stopping) { emit stopped(); return; }
+        if (m_stopping) { maybeEmitStopped(); return; }
         if (std::exchange(m_pending,false)) QTimer::singleShot(0,this,&RatingSyncService::retryPending);
     });
     thread->start();
@@ -502,8 +674,7 @@ void RatingSyncService::shutdown()
     m_stopping = true; m_pending = false;
     if (m_publication) {
         m_publication->shutdown();
-        return;
     }
     if (m_worker) m_worker->cancel();
-    if (!running()) emit stopped();
+    maybeEmitStopped();
 }
