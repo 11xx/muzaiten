@@ -52,6 +52,7 @@ public:
         int lastLogFrames = 0;
         int lastCheckpointedFrames = 0;
         CommitOutcome lastOutcome = CommitOutcome::BelowThreshold;
+        quint64 requestedEpoch = 0;
         quint64 attemptEpoch = 0;
         quint64 checkpointedEpoch = 0;
     };
@@ -76,6 +77,10 @@ public:
     static CommitOutcome notifyWalCommit(const QString &databasePath, int walFrames);
     // Returns the latest checkpoint attempt/progress status for a watched store.
     static SlotStatus slotStatus(const StoreFile &file);
+    // Optional synchronization hook invoked on the worker thread immediately
+    // after PRAGMA wal_checkpoint(PASSIVE) returns and before publishing the
+    // attempt/progress epochs, used by tests to exercise exact interleavings.
+    static void setAfterCheckpointHookForTest(std::function<void(const QString &databasePath, bool fromPoll)> hook);
     // Returns without joining. Completion follows worker cleanup and thread exit.
     void shutdown(QObject *context, std::function<void()> done = {});
     bool isStopped() const;

@@ -43,12 +43,24 @@ struct WatchSlot {
 struct WatchRegistry {
     std::mutex mutex;
     QHash<QString, std::vector<std::shared_ptr<WatchSlot>>> byPath;
+    std::function<void(const QString &, bool)> afterCheckpointHook;
 };
 
 WatchRegistry &watchRegistry()
 {
     static WatchRegistry registry;
     return registry;
+}
+
+void invokeAfterCheckpointHook(const QString &canonicalPath, bool fromPoll)
+{
+    std::function<void(const QString &, bool)> hook;
+    {
+        auto &registry = watchRegistry();
+        std::lock_guard lock(registry.mutex);
+        hook = registry.afterCheckpointHook;
+    }
+    if (hook) hook(canonicalPath, fromPoll);
 }
 
 QString canonicalDbPath(const QString &path)
@@ -165,7 +177,7 @@ public:
                 }
                 epochToServe = slot->requestedEpoch;
             }
-            const CheckpointResult res = runCheckpointForSlot(slot);
+            const CheckpointResult res = runCheckpointForSlot(slot, /*fromPoll=*/false);
             const bool done = publishCheckpointResult(slot, epochToServe, res, /*armRetryOnBlock=*/true,
                                                       /*clearWakeIfDone=*/true);
             if (done) return;
@@ -221,19 +233,22 @@ private:
         return WalCheckpointer::CommitOutcome::BlockedByReader;
     }
 
-    CheckpointResult runCheckpointForSlot(const std::shared_ptr<WatchSlot> &slot)
+    CheckpointResult runCheckpointForSlot(const std::shared_ptr<WatchSlot> &slot, bool fromPoll)
     {
         QSqlDatabase db = QSqlDatabase::database(slot->connectionName, false);
         if (!db.isOpen()) return {};
         const CheckpointResult res = checkpoint(db);
+        QString canonicalPath;
         for (Watched &watched : m_watched) {
             if (watched.slot == slot) {
+                canonicalPath = watched.canonicalPath;
                 if (const std::optional<qint64> version = dataVersion(db)) {
                     watched.dataVersion = *version;
                 }
                 break;
             }
         }
+        if (!canonicalPath.isEmpty()) invokeAfterCheckpointHook(canonicalPath, fromPoll);
         return res;
     }
 
@@ -257,8 +272,8 @@ private:
         bool done = false;
         {
             std::lock_guard lock(slot->mutex);
-            slot->attemptEpoch = std::max(slot->attemptEpoch, epochToServe);
-            if (slot->requestedEpoch <= epochToServe) {
+            if (epochToServe >= slot->attemptEpoch) {
+                slot->attemptEpoch = epochToServe;
                 slot->lastLogFrames = res.logFrames;
                 slot->lastCheckpointedFrames = res.checkpointedFrames;
                 slot->lastOutcome = outcome;
@@ -299,7 +314,7 @@ private:
                 if (slot->stopped || !slot->retryPending) continue;
                 epochToServe = slot->requestedEpoch;
             }
-            const CheckpointResult res = runCheckpointForSlot(slot);
+            const CheckpointResult res = runCheckpointForSlot(slot, /*fromPoll=*/false);
             publishCheckpointResult(slot, epochToServe, res, /*armRetryOnBlock=*/true);
             std::lock_guard lock(slot->mutex);
             if (!slot->stopped && slot->retryPending) anyPending = true;
@@ -341,6 +356,7 @@ private:
                 if (const std::optional<qint64> updatedVersion = dataVersion(db)) {
                     watched.dataVersion = *updatedVersion;
                 }
+                invokeAfterCheckpointHook(watched.canonicalPath, /*fromPoll=*/true);
                 if (watched.slot) {
                     publishCheckpointResult(watched.slot, epochBefore, res,
                                             /*armRetryOnBlock=*/frames >= WalCheckpointer::kForcedCheckpointFrames);
@@ -401,7 +417,7 @@ WalCheckpointer::CommitOutcome WalCheckpointer::notifyWalCommit(const QString &d
     slot->cv.wait(lock, [&] { return slot->stopped || slot->attemptEpoch >= targetEpoch; });
     if (slot->stopped) return CommitOutcome::Unavailable;
     if (slot->checkpointedEpoch >= targetEpoch) return CommitOutcome::Checkpointed;
-    if (slot->lastOutcome != CommitOutcome::BlockedByReader) return slot->lastOutcome;
+    if (slot->lastOutcome == CommitOutcome::Unavailable) return CommitOutcome::Unavailable;
 
     // A concurrent reader prevented PASSIVE from copying through this commit.
     // Wait briefly (rate-limited across bursts so a reader-dependent caller
@@ -430,7 +446,16 @@ WalCheckpointer::CommitOutcome WalCheckpointer::notifyWalCommit(const QString &d
     }
     if (slot->stopped) return CommitOutcome::Unavailable;
     if (slot->checkpointedEpoch >= targetEpoch) return CommitOutcome::Checkpointed;
-    return slot->lastOutcome;
+    return slot->lastOutcome == CommitOutcome::Unavailable
+        ? CommitOutcome::Unavailable
+        : CommitOutcome::BlockedByReader;
+}
+
+void WalCheckpointer::setAfterCheckpointHookForTest(std::function<void(const QString &databasePath, bool fromPoll)> hook)
+{
+    auto &registry = watchRegistry();
+    std::lock_guard lock(registry.mutex);
+    registry.afterCheckpointHook = std::move(hook);
 }
 
 WalCheckpointer::SlotStatus WalCheckpointer::slotStatus(const StoreFile &file)
@@ -444,6 +469,7 @@ WalCheckpointer::SlotStatus WalCheckpointer::slotStatus(const StoreFile &file)
     status.lastLogFrames = slot->lastLogFrames;
     status.lastCheckpointedFrames = slot->lastCheckpointedFrames;
     status.lastOutcome = slot->lastOutcome;
+    status.requestedEpoch = slot->requestedEpoch;
     status.attemptEpoch = slot->attemptEpoch;
     status.checkpointedEpoch = slot->checkpointedEpoch;
     return status;
