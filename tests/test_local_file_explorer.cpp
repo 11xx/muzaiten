@@ -9033,12 +9033,12 @@ void LocalFileExplorerTest::bulkRatingAndFlagPacingAndShutdownFlush()
                 res->failedCount = svc->failedFlushEdits().size();
                 res->done = true;
             });
-            QTest::qWaitFor([res] {
+            const bool waited = QTest::qWaitFor([res] {
                 QMutexLocker lock(&res->mutex);
                 return res->done;
             }, 10000);
             QMutexLocker lock(&res->mutex);
-            return std::pair{res->counts, res->failedCount};
+            return std::tuple{waited, res->counts, res->failedCount};
         };
 
         shell.start(StoreGeneration::select(), generation);
@@ -9078,7 +9078,8 @@ void LocalFileExplorerTest::bulkRatingAndFlagPacingAndShutdownFlush()
             QMutexLocker lock(&batch->mutex);
             QCOMPARE(batch->failures, 12);
         }
-        auto [countsA, failedA] = readCounts();
+        auto [okA, countsA, failedA] = readCounts();
+        QVERIFY(okA);
         QCOMPARE(countsA.active, std::size_t{0});
         QCOMPARE(countsA.unackedFailures, std::size_t{0});
         QCOMPARE(countsA.unackedOrder, std::size_t{0});
@@ -9124,7 +9125,8 @@ void LocalFileExplorerTest::bulkRatingAndFlagPacingAndShutdownFlush()
             shell.releaseWindow();
             QVERIFY(drainShell());
         }
-        auto [countsB, failedB] = readCounts();
+        auto [okB, countsB, failedB] = readCounts();
+        QVERIFY(okB);
         QCOMPARE(countsB.active, std::size_t{0});
         QCOMPARE(countsB.unackedFailures, std::size_t{0});
         QCOMPARE(countsB.unackedOrder, std::size_t{0});
