@@ -18,12 +18,15 @@ class WalCheckpointWorker;
 // commit after a complete one restarts the WAL and syncs its header; here both
 // happen on this thread instead of inside an interactive write.
 //
-// Every poll interval, each watched database's WAL size is checked. A WAL of
-// kIdleCheckpointFrames frames or more is checkpointed (PASSIVE) once commits
-// by other connections pause for an interval, and at kForcedCheckpointFrames
-// even while they continue, below SQLite's automatic threshold of 1,000, so
-// the WAL is synced at least as often as automatic checkpointing would. A
-// checkpoint that copied every frame is followed by a one-frame write that
+// Watched connections install a SQLite WAL commit hook: once a commit brings
+// the WAL to kForcedCheckpointFrames, the checkpointer wakes immediately rather
+// than waiting for the poll timer. If a burst reaches kMaxWalFrames before that
+// pass finishes, non-GUI writers wait for the checkpointer thread to finish its
+// checkpoint pass so live uncheckpointed WAL frames stay bounded by SQLite's
+// durability ceiling without running WAL syncs on the GUI thread. Between
+// forced checkpoints, each poll interval checkpoints (PASSIVE) a WAL of
+// kIdleCheckpointFrames frames or more once commits by other connections pause.
+// A checkpoint that copied every frame is followed by a one-frame write that
 // restarts the WAL and truncates it, so the next write on the runtime thread
 // appends without syncing.
 //
@@ -35,6 +38,7 @@ class WalCheckpointer final {
 public:
     static constexpr int kIdleCheckpointFrames = 500;
     static constexpr int kForcedCheckpointFrames = 900;
+    static constexpr int kMaxWalFrames = 1000;
 
     explicit WalCheckpointer(std::chrono::milliseconds pollInterval = std::chrono::seconds(1));
     ~WalCheckpointer();
@@ -46,6 +50,10 @@ public:
     // database is checkpointed from here; only then may its writer turn off
     // automatic checkpointing.
     bool watch(const StoreFile &file);
+    // Called from a watched connection's SQLite WAL commit hook. Wakes the
+    // checkpointer thread immediately once the WAL reaches the forced threshold
+    // and enforces the kMaxWalFrames durability boundary for non-GUI writers.
+    static void notifyWalCommit(const QString &databasePath, int walFrames);
     // Returns without joining. Completion follows worker cleanup and thread exit.
     void shutdown(QObject *context, std::function<void()> done = {});
     bool isStopped() const;

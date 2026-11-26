@@ -207,7 +207,8 @@ void ExtensionProcess::finish(qint64 id, Async::Status status, QJsonObject value
     else {
         // Cleanup replaces the retired wire request before the callback can
         // claim its slot for another resolve.
-        if (code == QStringLiteral("timeout") && pending.method == QStringLiteral("media.resolve")
+        if ((code == QStringLiteral("timeout") || code == QStringLiteral("stale_connection"))
+            && pending.method == QStringLiteral("media.resolve")
             && m_manifest.status.granted.contains(QStringLiteral("lease")))
             releaseAbandonedMedia(pending.params, value);
         result.error = {std::move(code), QStringLiteral("Extension request did not complete")};
@@ -232,9 +233,10 @@ void ExtensionProcess::releaseAbandonedMedia(const QJsonObject &params, const QJ
 {
     if (params.isEmpty() || value.isEmpty()) return;
     const auto scope = ExtensionConnectionRef::read(params);
+    const auto echoedScope = ExtensionConnectionRef::read(value);
     const auto occurrence = params.value(QStringLiteral("occurrence")).toString();
-    if (ExtensionConnectionRef::read(value) != scope || occurrence.isEmpty()
-        || value.value(QStringLiteral("occurrence")).toString() != occurrence) return;
+    if (occurrence.isEmpty()) return;
+    if (scope ? (echoedScope.has_value() && echoedScope != scope) : echoedScope.has_value()) return;
     const auto token = extensionLeaseToken(value);
     if (token.isEmpty()) return;
     auto release = scope ? scope->toJson() : QJsonObject{};
@@ -405,7 +407,7 @@ void ExtensionProcess::receive(const QJsonObject &message)
         const bool success = message.contains(QStringLiteral("result"));
         const auto scope = ExtensionConnectionRef::read(pending.params);
         if (success && scope && ExtensionConnectionRef::read(value) != scope) {
-            finish(id, Async::Status::Failed, {}, QStringLiteral("stale_connection"));
+            finish(id, Async::Status::Failed, value, QStringLiteral("stale_connection"));
             return;
         }
         finish(id, success ? Async::Status::Ok : Async::Status::Failed, value,

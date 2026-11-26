@@ -1028,7 +1028,7 @@ target_link_libraries(muzaiten_search PUBLIC muzaiten_core Qt6::Core PRIVATE Qt6
 
 add_library(muzaiten_sql STATIC ${MUZAITEN_SQL_SOURCES})
 muzaiten_configure_library(muzaiten_sql)
-target_link_libraries(muzaiten_sql PUBLIC Qt6::Core Qt6::Sql)
+target_link_libraries(muzaiten_sql PUBLIC Qt6::Core Qt6::Sql PRIVATE ${MUZAITEN_SQLITE_TARGET})
 
 add_library(muzaiten_db STATIC ${MUZAITEN_DB_SOURCES})
 muzaiten_configure_library(muzaiten_db)

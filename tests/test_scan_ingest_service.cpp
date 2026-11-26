@@ -1,5 +1,6 @@
 #include "StoreFixtureFile.h"
 #include "db/Database.h"
+#include "scanner/LegacyScanStore.h"
 #include "scanner/ScanDelivery.h"
 #include "scanner/ScanIngestService.h"
 
@@ -33,6 +34,7 @@ private slots:
     void secondWriterHoldingTheLockDelaysButDoesNotFailABatch();
     void walBrakeHoldsReleaseWhileAReaderPinsTheWal();
     void teardownSkipsQueuedWritesAndClosesTheirGates();
+    void canceledWritesWaitingForLockRollBackWithoutPublishing();
 
 private:
     QString databasePath() const { return m_dir->filePath(QStringLiteral("library.sqlite")); }
@@ -358,6 +360,136 @@ void ScanIngestServiceTest::teardownSkipsQueuedWritesAndClosesTheirGates()
     QVERIFY(second->state().closed);
     QCOMPARE(second->state().released, 1);
     QCOMPARE(count(QStringLiteral("path LIKE '%000010.flac'")), 0);
+}
+
+// Claim: a scan write that passes admission and blocks in BEGIN IMMEDIATE while
+// another SQLite writer holds the lock revalidates its delivery gate after
+// acquiring the lock. If the gate closed during the wait, the transaction rolls
+// back without writing rows or publishing committed signals; an uncanceled
+// control waiting on the same lock commits and publishes cleanly.
+void ScanIngestServiceTest::canceledWritesWaitingForLockRollBackWithoutPublishing()
+{
+    LegacyScanStore store(StoreFixtureFile::at(databasePath()), *m_fixture, StoreFile{});
+    QStringList failures;
+    QList<QStringList> missingEvents;
+    int placeholderEvents = 0;
+    int tagEvents = 0;
+    connect(&store, &ScanStore::failed, this, [&](quint64, const QString &error) { failures.append(error); });
+    connect(&store, &ScanStore::missingCommitted, this, [&](const QStringList &paths) { missingEvents.append(paths); });
+    connect(&store, &ScanStore::placeholdersCommitted, this, [&](quint64, qsizetype) { ++placeholderEvents; });
+    connect(&store, &ScanStore::tracksCommitted, this, [&](quint64, const QVector<Track> &) { ++tagEvents; });
+
+    store.beginSession();
+
+    // Seed initial tracks through the store so the ingest connection is open.
+    const QVector<Track> initial = tagged(0, 3);
+    const ScanStore::Run seedRun{1, ScanStore::Kind::Directory, m_dir->filePath(QStringLiteral("music")), 0, {}};
+    auto seedDelivery = std::make_shared<ScanDelivery>();
+    store.configurePipeline(nullptr, seedRun, seedDelivery);
+    QVERIFY(acquire(*seedDelivery));
+    store.submitTracks(seedRun, initial, seedDelivery);
+    QVERIFY(releasedWithin(*seedDelivery, 1, 5000));
+    QCOMPARE(count(QStringLiteral("metadata_scanned = 1")), 3);
+    QCOMPARE(count(QStringLiteral("missing = 1")), 0);
+    tagEvents = 0;
+
+    const QStringList targetPaths{initial.at(0).path, initial.at(1).path};
+    const auto drainStore = [&] {
+        bool drained = false;
+        store.whenCommitted([&] { drained = true; });
+        QTRY_VERIFY_WITH_TIMEOUT(drained, 5000);
+    };
+
+    // 1. Missing-marking command canceled while waiting for the SQLite write lock.
+    {
+        const ScanStore::Run canceledRun{2, ScanStore::Kind::Directory, m_dir->filePath(QStringLiteral("music")), 0, {}};
+        auto delivery = std::make_shared<ScanDelivery>();
+        store.configurePipeline(nullptr, canceledRun, delivery);
+        QVERIFY(m_fixture->beginImmediateTransaction());
+        QVERIFY(acquire(*delivery));
+        store.submitMissing(canceledRun, targetPaths, delivery);
+        QTest::qWait(200);
+        QCOMPARE(delivery->state().released, 0);
+        QVERIFY(missingEvents.isEmpty());
+
+        store.cancelRun(canceledRun.id);
+        QVERIFY(delivery->state().closed);
+        QVERIFY2(m_fixture->commitTransaction(), qPrintable(m_fixture->lastError()));
+        QVERIFY(releasedWithin(*delivery, 1, 5000));
+        drainStore();
+
+        QVERIFY2(failures.isEmpty(), qPrintable(failures.join(QLatin1Char('\n'))));
+        QVERIFY(missingEvents.isEmpty());
+        QCOMPARE(count(QStringLiteral("missing = 1")), 0);
+    }
+
+    // 2. Placeholder and tag batches canceled while waiting for the SQLite write lock.
+    {
+        const ScanStore::Run canceledPlaceholders{3, ScanStore::Kind::Directory, m_dir->filePath(QStringLiteral("music")), 0, {}};
+        auto delivery = std::make_shared<ScanDelivery>();
+        store.configurePipeline(nullptr, canceledPlaceholders, delivery);
+        QVERIFY(m_fixture->beginImmediateTransaction());
+        QVERIFY(acquire(*delivery));
+        store.submitPlaceholders(canceledPlaceholders, placeholders(10, 3), delivery);
+        QTest::qWait(200);
+        QCOMPARE(delivery->state().released, 0);
+
+        store.cancelRun(canceledPlaceholders.id);
+        QVERIFY2(m_fixture->commitTransaction(), qPrintable(m_fixture->lastError()));
+        QVERIFY(releasedWithin(*delivery, 1, 5000));
+        drainStore();
+
+        QVERIFY2(failures.isEmpty(), qPrintable(failures.join(QLatin1Char('\n'))));
+        QCOMPARE(placeholderEvents, 0);
+        QCOMPARE(count(QStringLiteral("path LIKE '%000010.flac'")), 0);
+    }
+    {
+        const ScanStore::Run canceledTags{4, ScanStore::Kind::Directory, m_dir->filePath(QStringLiteral("music")), 0, {}};
+        auto delivery = std::make_shared<ScanDelivery>();
+        store.configurePipeline(nullptr, canceledTags, delivery);
+        QVERIFY(m_fixture->beginImmediateTransaction());
+        QVERIFY(acquire(*delivery));
+        store.submitTracks(canceledTags, tagged(20, 3), delivery);
+        QTest::qWait(200);
+        QCOMPARE(delivery->state().released, 0);
+
+        store.cancelRun(canceledTags.id);
+        QVERIFY2(m_fixture->commitTransaction(), qPrintable(m_fixture->lastError()));
+        QVERIFY(releasedWithin(*delivery, 1, 5000));
+        drainStore();
+
+        QVERIFY2(failures.isEmpty(), qPrintable(failures.join(QLatin1Char('\n'))));
+        QCOMPARE(tagEvents, 0);
+        QCOMPARE(count(QStringLiteral("path LIKE '%000020.flac'")), 0);
+    }
+
+    // 3. Uncanceled control waiting on the same write lock still marks missing cleanly.
+    {
+        const ScanStore::Run controlRun{5, ScanStore::Kind::Directory, m_dir->filePath(QStringLiteral("music")), 0, {}};
+        auto delivery = std::make_shared<ScanDelivery>();
+        store.configurePipeline(nullptr, controlRun, delivery);
+        QVERIFY(m_fixture->beginImmediateTransaction());
+        QVERIFY(acquire(*delivery));
+        store.submitMissing(controlRun, targetPaths, delivery);
+        QTest::qWait(200);
+        QCOMPARE(delivery->state().released, 0);
+        QVERIFY2(m_fixture->commitTransaction(), qPrintable(m_fixture->lastError()));
+        QVERIFY(releasedWithin(*delivery, 1, 5000));
+        drainStore();
+
+        QVERIFY2(failures.isEmpty(), qPrintable(failures.join(QLatin1Char('\n'))));
+        QCOMPARE(missingEvents.size(), 1);
+        QStringList published = missingEvents.first();
+        published.sort();
+        QStringList expected = targetPaths;
+        expected.sort();
+        QCOMPARE(published, expected);
+        QCOMPARE(count(QStringLiteral("missing = 1")), 2);
+    }
+
+    store.endSession();
+    store.shutdown();
+    QTRY_VERIFY_WITH_TIMEOUT(store.isStopped(), 5000);
 }
 
 QTEST_GUILESS_MAIN(ScanIngestServiceTest)

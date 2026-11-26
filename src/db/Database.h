@@ -163,6 +163,8 @@ public:
     // NOTHING so it never clobbers an already-scanned row or resets its flag.
     // One immediate transaction; a failure rolls it back.
     bool insertEnumeratedPlaceholders(const QVector<Track> &tracks);
+    // Inserts placeholder rows within the caller's active transaction.
+    bool insertEnumeratedPlaceholdersInTransaction(const QVector<Track> &tracks);
     // path -> {file_mtime, file_size, metadata_scanned} for tracks under
     // rootPrefix, for the incremental-rescan diff. Empty rootPrefix returns all
     // tracks. metadata_scanned lets the diff re-queue enumerated-only placeholders.

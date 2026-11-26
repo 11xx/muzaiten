@@ -631,7 +631,14 @@ public:
                 || entry->binding->generation != lease.connectionGeneration)
                 return false;
         }
-        if (!entry->leases.contains(lease.leaseId) && entry->leases.size() >= 8) return false;
+        const auto existing = entry->leases.constFind(lease.leaseId);
+        if (existing != entry->leases.cend()) {
+            if (existing->processGeneration == lease.processGeneration
+                && existing->occurrenceId != lease.occurrenceId)
+                return false;
+        } else if (entry->leases.size() >= 8) {
+            return false;
+        }
         entry->leases.insert(lease.leaseId, lease);
         entry->idleSince = now();
         return true;
@@ -661,9 +668,17 @@ public:
         auto *entry = find(lease.extensionId);
         if (!entry) return;
         const auto it = entry->leases.find(lease.leaseId);
-        if (it != entry->leases.end() && it->processGeneration == lease.processGeneration)
+        if (it != entry->leases.end() && it->processGeneration == lease.processGeneration) {
+            if (!lease.occurrenceId.isEmpty() && it->occurrenceId != lease.occurrenceId)
+                return;
             entry->leases.erase(it);
+        }
         if (!entry->enabled && !shuttingDown) return;
+        if (entry->manifest.status.granted.contains(QStringLiteral("connections"))) {
+            if (!entry->binding || entry->binding->id != lease.connectionId
+                || entry->binding->generation != lease.connectionGeneration)
+                return;
+        }
         if (entry->generation == lease.processGeneration && entry->process && entry->process->ready()) {
             sendLeaseRelease(*entry, lease);
             entry->idleSince = now();

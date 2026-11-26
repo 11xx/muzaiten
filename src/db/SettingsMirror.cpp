@@ -1,4 +1,5 @@
 #include "db/SettingsMirror.h"
+#include "db/SqlUtil.h"
 
 #include <QCoreApplication>
 #include <QFileInfo>
@@ -101,8 +102,7 @@ public:
             policyReady = true;
         }
         if (disableCheckpoint && !checkpointDisabled) {
-            if (!pragma.exec(QStringLiteral("PRAGMA wal_autocheckpoint=0"))) {
-                error = pragma.lastError().text();
+            if (!SqlUtil::disableAutoCheckpoint(db, &error)) {
                 return false;
             }
             checkpointDisabled = true;

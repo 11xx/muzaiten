@@ -475,6 +475,7 @@ class ExtensionLeasesReportingTest final : public QObject {
 private slots:
     void initTestCase();
     void mediaResolveQualityPolicyAndPerTrackEntitlement();
+    void rejectedTimelyMediaResponseReleasesAllocatedLease();
     void leaseLifecycleReleaseInvalidateRevalidateAndLiveness();
     void acknowledgementsAndPlaybackFollowTheRecordedAccount();
     void qualityChangeCancelsWireResolveAndFencesPausedSource();
@@ -617,6 +618,75 @@ void ExtensionLeasesReportingTest::mediaResolveQualityPolicyAndPerTrackEntitleme
     QVERIFY(shortTtlRes.has_value() && !shortTtlRes->ok());
     const auto badCtxRes = resolveDirect(badCtxId, u"any"_s);
     QVERIFY(badCtxRes.has_value() && !badCtxRes->ok());
+}
+
+void ExtensionLeasesReportingTest::rejectedTimelyMediaResponseReleasesAllocatedLease()
+{
+    const QString missingOccId = u"example.missingocc"_s;
+    const QString mismatchedOccId = u"example.mismatchedocc"_s;
+    const QString missingConnId = u"example.missingconn"_s;
+
+    HostFixture fx;
+    QVERIFY(fx.dir.isValid());
+    QVERIFY(fx.addE1b(missingOccId, u"missing-occurrence"_s));
+    QVERIFY(fx.addE1b(mismatchedOccId, u"mismatched-occurrence"_s));
+    QVERIFY(fx.addE1b(missingConnId, u"missing-connection"_s));
+    QVERIFY(fx.start());
+
+    const QStringList grants{u"connections"_s, u"lease"_s};
+    QVERIFY(fx.enableAndConnect(missingOccId, grants));
+    QVERIFY(fx.enableAndConnect(mismatchedOccId, grants));
+    QVERIFY(fx.enableAndConnect(missingConnId, grants));
+
+    auto *backend = new FakeBackend();
+    PlayerCore player(backend);
+    player.setMediaResolver(&fx.host->resolver());
+    QObject::connect(&player, &PlayerCore::playbackSessionEvent, fx.host.get(), &ExtensionHost::recordSessionEvent);
+
+    const auto verifyRejectedAndReleased = [&](const QString &extId, const QString &expectedError) {
+        const auto conn = fx.activeConnection(extId);
+        QVERIFY(conn.has_value());
+
+        // 1. Direct resolver call: rejected AND allocated lease released with
+        //    the original request's occurrence and connection scope.
+        auto directResult = std::make_shared<std::optional<Async::Result<PlayableSource>>>();
+        Track directTrack = makeExtTrack(extId, u"item-direct"_s);
+        directTrack.queueOccurrenceId = QString::fromStdString(TypeId::mint("occurrence").format());
+        fx.host->resolver().resolve(directTrack, ResolvePurpose::Play, QualityPolicy{},
+            [directResult](Async::Result<PlayableSource> r) { *directResult = std::move(r); });
+        QVERIFY(QTest::qWaitFor([directResult] { return directResult->has_value(); }, 5000));
+        QVERIFY(!(*directResult)->ok());
+        QCOMPARE((*directResult)->error.code, expectedError);
+
+        const QString releasesPath = QDir(fx.stateDir(extId)).filePath(u"lease_releases.jsonl"_s);
+        QVERIFY(QTest::qWaitFor([&] { return readJsonl(releasesPath).size() >= 1; }, 5000));
+        const auto directRelease = readJsonl(releasesPath).first();
+        QCOMPARE(directRelease.value(u"lease"_s).toString(), u"lease-1"_s);
+        QCOMPARE(directRelease.value(u"occurrence"_s).toString(), directTrack.queueOccurrenceId);
+        QCOMPARE(ExtensionConnectionRef::read(directRelease), std::optional{conn->ref});
+
+        // 2. End-to-end PlayerCore playback: playback is rejected and the
+        //    allocated lease is still released in the helper.
+        QSignalSpy skipped(&player, &PlayerCore::trackStartSkipped);
+        player.resetQueue({makeExtTrack(extId, u"item-play"_s, u"Rejected Track"_s)});
+        const QString playOccurrence = player.queue().first().queueOccurrenceId;
+        QVERIFY(!playOccurrence.isEmpty());
+        player.playAt(0);
+        QVERIFY(QTest::qWaitFor([&] { return skipped.count() >= 1; }, 5000));
+        QCOMPARE(backend->state(), PlaybackBackend::State::Stopped);
+        QVERIFY(backend->playUrls.isEmpty());
+        QVERIFY(!player.activeSource().lease.valid());
+
+        QVERIFY(QTest::qWaitFor([&] { return readJsonl(releasesPath).size() >= 2; }, 5000));
+        const auto playRelease = readJsonl(releasesPath).at(1);
+        QCOMPARE(playRelease.value(u"lease"_s).toString(), u"lease-2"_s);
+        QCOMPARE(playRelease.value(u"occurrence"_s).toString(), playOccurrence);
+        QCOMPARE(ExtensionConnectionRef::read(playRelease), std::optional{conn->ref});
+    };
+
+    verifyRejectedAndReleased(missingOccId, u"invalid_media_handle"_s);
+    verifyRejectedAndReleased(mismatchedOccId, u"invalid_media_handle"_s);
+    verifyRejectedAndReleased(missingConnId, u"stale_connection"_s);
 }
 
 void ExtensionLeasesReportingTest::leaseLifecycleReleaseInvalidateRevalidateAndLiveness()

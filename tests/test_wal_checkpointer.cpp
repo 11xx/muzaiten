@@ -1,4 +1,6 @@
 #include "StoreFixtureFile.h"
+#include "core/ThreadGuard.h"
+#include "db/Database.h"
 #include "db/SettingsStore.h"
 #include "db/SettingsMirror.h"
 #include "db/WalCheckpointer.h"
@@ -6,13 +8,20 @@
 
 #include <QElapsedTimer>
 #include <QEventLoop>
+#include <QSemaphore>
+#include <QSqlDatabase>
+#include <QSqlQuery>
 #include <QTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QTemporaryDir>
 #include <QThread>
+#include <QUuid>
 #include <QtEndian>
 #include <QtTest>
+
+#include <atomic>
+#include <thread>
 
 using namespace std::chrono_literals;
 
@@ -93,6 +102,8 @@ private slots:
     void checkpointerRestartsTheWalOnceWritesPause();
     void checkpointerLeavesASmallWalAlone();
     void checkpointerCheckpointsWritesThatNeverPause();
+    void burstCheckpointsPromptlyWithoutWaitingForPollTimer();
+    void guiThreadNeverBlocksOnWalCommitHook();
 };
 
 // Claim: once its checkpoints are handed off, the history connection records
@@ -247,6 +258,217 @@ void TestWalCheckpointer::checkpointerCheckpointsWritesThatNeverPause()
              "continuous writes must be checkpointed without a pause");
     QVERIFY2(mostFrames < 1000, "the checkpoint must come before SQLite's automatic threshold");
     QVERIFY(stopSettings(store, &checkpointer));
+}
+
+// Claim: a tight burst of writes on a WalCheckpointer-managed database triggers
+// prompt checkpointing via the SQLite WAL commit hook rather than waiting for
+// the coarse poll timer, keeping live WAL frames below kMaxWalFrames while the
+// checkpointer thread performs all WAL checkpoints and truncating restarts.
+void TestWalCheckpointer::burstCheckpointsPromptlyWithoutWaitingForPollTimer()
+{
+    QTemporaryDir dir;
+    const QString path = dir.filePath(QStringLiteral("library.sqlite"));
+    const QString connectionName = QStringLiteral("wal-burst-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+    Database db(connectionName);
+    QVERIFY2(db.open(path), qPrintable(db.lastError()));
+    QVERIFY(db.writeWalFrame());
+
+    // A 10-second poll timer cannot fire during the burst; checkpointing must
+    // come from the commit hook waking the checkpointer immediately.
+    WalCheckpointer checkpointer(10s);
+    QVERIFY(checkpointer.watch(StoreFixtureFile::at(path)));
+    QVERIFY(db.disableAutoCheckpoint());
+
+    {
+        QSqlQuery pragma(QSqlDatabase::database(connectionName, false));
+        QVERIFY(pragma.exec(QStringLiteral("PRAGMA wal_autocheckpoint")) && pragma.next());
+        QCOMPARE(pragma.value(0).toInt(), 0);
+    }
+
+    const std::optional<WalHeader> initial = walHeader(path);
+    QVERIFY(initial.has_value());
+    quint32 lastSequence = initial->checkpointSequence;
+    int restarts = 0;
+    qint64 mostFrames = initial->frames;
+
+    QElapsedTimer burstTimer;
+    burstTimer.start();
+    constexpr int kBurstRatings = 1200;
+    for (int i = 0; i < kBurstRatings; ++i) {
+        QVERIFY2(db.setUserTrackRating(QStringLiteral("/music/burst/%1.flac").arg(i, 6, 10, QLatin1Char('0')),
+                                       20 + (i % 5) * 20),
+                 qPrintable(db.lastError()));
+        const std::optional<WalHeader> current = walHeader(path);
+        QVERIFY(current.has_value());
+        mostFrames = std::max(mostFrames, current->frames);
+        if (current->checkpointSequence != lastSequence) {
+            ++restarts;
+            lastSequence = current->checkpointSequence;
+        }
+    }
+    const qint64 elapsedMs = burstTimer.elapsed();
+
+    QVERIFY2(restarts >= 2, qPrintable(QStringLiteral("expected prompt restarts during burst, got %1").arg(restarts)));
+    QVERIFY2(elapsedMs < 5000, qPrintable(QStringLiteral("burst took %1ms; must not wait for 10s poll timer").arg(elapsedMs)));
+    QVERIFY2(mostFrames < WalCheckpointer::kMaxWalFrames,
+             qPrintable(QStringLiteral("live WAL reached %1 frames (limit %2)")
+                            .arg(mostFrames)
+                            .arg(WalCheckpointer::kMaxWalFrames)));
+
+    // A single transaction that dirties more than kMaxWalFrames distinct pages
+    // must return with the WAL already checkpointed and truncated to one frame
+    // by the checkpointer thread without waiting for the 10-second poll timer.
+    const std::optional<WalHeader> beforeLarge = walHeader(path);
+    QVERIFY(beforeLarge.has_value());
+    QElapsedTimer largeTimer;
+    largeTimer.start();
+    QVERIFY2(db.beginImmediateTransaction(), qPrintable(db.lastError()));
+    constexpr int kLargeBatchRatings = 1100;
+    const QString widePrefix = QStringLiteral("/music/large/") + QString(3800, QLatin1Char('a')) + QLatin1Char('/');
+    for (int i = 0; i < kLargeBatchRatings; ++i) {
+        QVERIFY2(db.setUserTrackRating(widePrefix + QStringLiteral("%1.flac").arg(i, 6, 10, QLatin1Char('0')),
+                                       20 + (i % 5) * 20),
+                 qPrintable(db.lastError()));
+    }
+    QVERIFY2(db.commitTransaction(), qPrintable(db.lastError()));
+    const std::optional<WalHeader> afterLarge = walHeader(path);
+    QVERIFY(afterLarge.has_value());
+    QVERIFY2(largeTimer.elapsed() < 5000,
+             qPrintable(QStringLiteral("large commit took %1ms; must not wait for 10s poll").arg(largeTimer.elapsed())));
+    QVERIFY2(afterLarge->checkpointSequence != beforeLarge->checkpointSequence,
+             "a single commit crossing kMaxWalFrames must checkpoint before returning");
+    QCOMPARE(afterLarge->frames, qint64(1));
+
+    {
+        QSqlQuery count(QSqlDatabase::database(connectionName, false));
+        QVERIFY(count.exec(QStringLiteral("SELECT COUNT(*) FROM user_track_ratings")) && count.next());
+        QCOMPARE(count.value(0).toInt(), kBurstRatings + kLargeBatchRatings);
+    }
+
+    // Also verify a SettingsStore burst (committing on SettingsMirror's worker
+    // thread) triggers prompt checkpointing without waiting for the 10s poll.
+    {
+        const QString statePath = dir.filePath(QStringLiteral("state.sqlite"));
+        SettingsStore state(statePath);
+        QVERIFY(state.isOpen());
+        QVERIFY(checkpointer.watch(StoreFixtureFile::at(statePath)));
+        QVERIFY(state.disableAutoCheckpoint());
+        QVERIFY(state.setSetting(QStringLiteral("burst"), QStringLiteral("0")));
+        QVERIFY(flushSettings(state));
+        const std::optional<WalHeader> stateBefore = walHeader(statePath);
+        QVERIFY(stateBefore.has_value());
+
+        quint32 stateSeq = stateBefore->checkpointSequence;
+        int stateRestarts = 0;
+        qint64 stateMostFrames = stateBefore->frames;
+        QElapsedTimer stateTimer;
+        stateTimer.start();
+        for (int i = 1; i <= 1100 && stateRestarts == 0; ++i) {
+            QVERIFY(state.setSetting(QStringLiteral("burst"), QString::number(i)));
+            QVERIFY(flushSettings(state));
+            const std::optional<WalHeader> cur = walHeader(statePath);
+            QVERIFY(cur.has_value());
+            stateMostFrames = std::max(stateMostFrames, cur->frames);
+            if (cur->checkpointSequence != stateSeq) {
+                ++stateRestarts;
+                stateSeq = cur->checkpointSequence;
+            }
+        }
+        QVERIFY2(stateRestarts >= 1, "SettingsStore burst must trigger prompt WAL checkpoint");
+        QVERIFY2(stateTimer.elapsed() < 5000,
+                 qPrintable(QStringLiteral("SettingsStore burst took %1ms; must not wait for 10s poll")
+                                .arg(stateTimer.elapsed())));
+        QVERIFY2(stateMostFrames < WalCheckpointer::kMaxWalFrames,
+                 qPrintable(QStringLiteral("SettingsStore live WAL reached %1 frames").arg(stateMostFrames)));
+        QVERIFY(stopSettings(state, &checkpointer));
+    }
+}
+
+// Claim: the WAL commit hook never synchronously blocks the GUI thread, even
+// when a commit crosses kMaxWalFrames while another connection holds the
+// checkpoint lock; the checkpointer thread still completes the checkpoint
+// asynchronously once unblocked.
+void TestWalCheckpointer::guiThreadNeverBlocksOnWalCommitHook()
+{
+    QTemporaryDir dir;
+    const QString path = dir.filePath(QStringLiteral("history.sqlite"));
+    ListenHistoryStore store(path);
+    QVERIFY(store.isOpen());
+    WalCheckpointer checkpointer(10s);
+    QVERIFY(checkpointer.watch(StoreFixtureFile::at(path)));
+    QVERIFY(store.disableAutoCheckpoint());
+
+    // Seed enough frames to verify a real checkpoint occurs once unblocked.
+    for (int i = 0; i < 400; ++i) QVERIFY(store.recordRadioPick(radioPick(i)));
+    const std::optional<WalHeader> before = walHeader(path);
+    QVERIFY(before.has_value() && before->frames > 1);
+
+    // Pin an older snapshot and hold the SQLite checkpoint lock via a FULL
+    // checkpoint on another thread so any synchronous wait in the hook would stall.
+    const QString readerName = QStringLiteral("wal-gui-reader-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+    QSemaphore fullStarted;
+    QSemaphore releaseReader;
+    std::thread fullHolder;
+    {
+        QSqlDatabase reader = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), readerName);
+        reader.setDatabaseName(path);
+        QVERIFY(reader.open());
+        QSqlQuery pin(reader);
+        QVERIFY(pin.exec(QStringLiteral("BEGIN")));
+        QVERIFY(pin.exec(QStringLiteral("SELECT COUNT(*) FROM radio_picks")) && pin.next());
+        for (int i = 400; i < 450; ++i) QVERIFY(store.recordRadioPick(radioPick(i)));
+
+        fullHolder = std::thread([&] {
+            const QString name = QStringLiteral("wal-gui-full-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+            {
+                QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), name);
+                db.setDatabaseName(path);
+                db.setConnectOptions(QStringLiteral("QSQLITE_BUSY_TIMEOUT=5000"));
+                if (db.open()) {
+                    QSqlQuery query(db);
+                    fullStarted.release();
+                    query.exec(QStringLiteral("PRAGMA wal_checkpoint(FULL)"));
+                    query.finish();
+                }
+                db.close();
+            }
+            QSqlDatabase::removeDatabase(name);
+        });
+        QVERIFY(fullStarted.tryAcquire(1, 5000));
+        QTest::qWait(50);
+
+        qint64 guiNotifyMs = -1;
+        bool hookSawGuiThread = false;
+        std::unique_ptr<QThread> fakeGui(QThread::create([&] {
+            ThreadGuard::markGuiThread();
+            hookSawGuiThread = ThreadGuard::onGuiThread();
+            QElapsedTimer timer;
+            timer.start();
+            WalCheckpointer::notifyWalCommit(path, WalCheckpointer::kMaxWalFrames);
+            guiNotifyMs = timer.elapsed();
+        }));
+        fakeGui->start();
+        QVERIFY(fakeGui->wait(5000));
+        QVERIFY(hookSawGuiThread);
+        QVERIFY2(guiNotifyMs >= 0 && guiNotifyMs < 200,
+                 qPrintable(QStringLiteral("GUI-thread WAL hook notification blocked for %1ms").arg(guiNotifyMs)));
+
+        pin.finish();
+        QVERIFY(pin.exec(QStringLiteral("COMMIT")));
+        reader.close();
+    }
+    fullHolder.join();
+    QSqlDatabase::removeDatabase(readerName);
+
+    // Triggering again after the reader releases restarts and truncates the WAL
+    // on the checkpointer thread without waiting for the 10-second poll timer.
+    WalCheckpointer::notifyWalCommit(path, WalCheckpointer::kForcedCheckpointFrames);
+    QTRY_VERIFY_WITH_TIMEOUT(walHeader(path)->checkpointSequence != before->checkpointSequence
+                                 && walHeader(path)->frames == 1, 5000);
+
+    bool stopped = false;
+    checkpointer.shutdown(this, [&stopped] { stopped = true; });
+    QVERIFY(QTest::qWaitFor([&stopped] { return stopped; }, 5000));
 }
 
 QTEST_MAIN(TestWalCheckpointer)

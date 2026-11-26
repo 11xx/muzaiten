@@ -173,7 +173,7 @@ class E1bFixture:
             handle["delivery_kind"] = "loopback-gateway"
 
         result = {
-            **self.scope_fields(),
+            **({} if self.fault == "missing-connection" else self.scope_fields()),
             "handle": handle,
             "rendition": {"requested": requested, "actual": actual},
             "artwork": {
@@ -187,7 +187,9 @@ class E1bFixture:
         }
         if params.get("listing"):
             result["listing"] = params["listing"]
-        if occurrence:
+        if self.fault == "mismatched-occurrence":
+            result["occurrence"] = "occurrence_mismatched"
+        elif occurrence and self.fault != "missing-occurrence":
             result["occurrence"] = occurrence
         if "lease" in self.granted:
             token = f"lease-{self.next_lease}"

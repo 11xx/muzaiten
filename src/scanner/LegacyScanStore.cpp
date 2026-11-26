@@ -1,6 +1,7 @@
 #include "scanner/LegacyScanStore.h"
 
 #include "db/Database.h"
+#include "scanner/ScanDelivery.h"
 #include "scanner/ScanIngestService.h"
 
 #include <QUuid>
@@ -47,7 +48,29 @@ void LegacyScanStore::beginSession()
     m_ingest->beginSession();
 }
 
-void LegacyScanStore::endSession() { m_ingest->endSession(); }
+void LegacyScanStore::cancelRun(quint64 run)
+{
+    if (const auto delivery = m_deliveries.value(run).lock()) {
+        delivery->close();
+    }
+}
+
+void LegacyScanStore::configurePipeline(ScanPipeline *, const Run &run, const std::shared_ptr<ScanDelivery> &delivery)
+{
+    for (auto it = m_deliveries.begin(); it != m_deliveries.end();) {
+        if (it.value().expired()) it = m_deliveries.erase(it);
+        else ++it;
+    }
+    if (delivery) {
+        m_deliveries.insert(run.id, delivery);
+    }
+}
+
+void LegacyScanStore::endSession()
+{
+    m_deliveries.clear();
+    m_ingest->endSession();
+}
 
 void LegacyScanStore::submitPlaceholders(const Run &run, QVector<Track> tracks, std::shared_ptr<ScanDelivery> delivery)
 {

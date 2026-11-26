@@ -264,23 +264,29 @@ Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurp
                 && (account.isEmpty() || (echoedConn && echoedConn->id == account));
             const auto &effectiveConn = echoedConn;
 
-            MediaLease lease;
-            if (leaseGranted && leaseValid) {
-                lease.extensionId = extensionId;
-                lease.leaseId = leaseId;
-                lease.occurrenceId = expectedOccurrence;
-                if (effectiveConn) {
-                    lease.connectionId = effectiveConn->id;
-                    lease.connectionGeneration = effectiveConn->generation;
+            // Bind any allocated helper lease token to the original request's scope so
+            // rejected responses (including missing or mismatched occurrence echoes) still
+            // release the helper allocation without granting playback permission.
+            const bool canBindReleaseScope = !requiresConn
+                || (currentConn.has_value() && (!echoedConn.has_value() || echoedConn == currentConn));
+            const auto releaseConn = requiresConn ? (echoedConn ? echoedConn : currentConn) : std::nullopt;
+            MediaLease allocatedLease;
+            if (leaseGranted && !leaseId.isEmpty() && canBindReleaseScope) {
+                allocatedLease.extensionId = extensionId;
+                allocatedLease.leaseId = leaseId;
+                allocatedLease.occurrenceId = expectedOccurrence;
+                if (releaseConn) {
+                    allocatedLease.connectionId = releaseConn->id;
+                    allocatedLease.connectionGeneration = releaseConn->generation;
                 }
-                lease.processGeneration = currentGen;
-                lease.expiresAtMs = expiry;
+                allocatedLease.processGeneration = currentGen;
+                allocatedLease.expiresAtMs = expiry;
             }
 
             const bool tokenIsPrivate = leaseId.isEmpty() || (safeReportContextValue(context, 0, leaseId)
                 && actualRendition.codec != leaseId);
             if (!scopeValid || !basicValid || !renditionValid || !metaValid || !leaseValid || !tokenIsPrivate) {
-                if (lease.valid() && m_hooks.releaseLease) m_hooks.releaseLease(lease);
+                if (allocatedLease.valid() && m_hooks.releaseLease) m_hooks.releaseLease(allocatedLease);
                 result.status = Async::Status::Failed;
                 result.error = {scopeValid ? QStringLiteral("invalid_media_handle") : QStringLiteral("stale_connection"),
                                 QStringLiteral("Extension returned an invalid or expired media handle")};
@@ -288,12 +294,12 @@ Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurp
                        && (actualRendition.isEmpty() || !actualRendition.satisfiesStrict(policy.requested))) {
                 // Host-side strict policy enforcement: never accept a lower or mismatched
                 // per-track rendition even if the helper ignored the policy.
-                if (lease.valid() && m_hooks.releaseLease) m_hooks.releaseLease(lease);
+                if (allocatedLease.valid() && m_hooks.releaseLease) m_hooks.releaseLease(allocatedLease);
                 result.status = Async::Status::Failed;
                 result.error = {QStringLiteral("rendition_unavailable"),
                                 QStringLiteral("Requested track rendition is unavailable")};
-            } else if (lease.valid() && m_hooks.registerLease && !m_hooks.registerLease(lease)) {
-                if (m_hooks.releaseLease) m_hooks.releaseLease(lease);
+            } else if (allocatedLease.valid() && m_hooks.registerLease && !m_hooks.registerLease(allocatedLease)) {
+                if (m_hooks.releaseLease) m_hooks.releaseLease(allocatedLease);
                 result.status = Async::Status::Failed;
                 result.error = {QStringLiteral("lease_unavailable"),
                                 QStringLiteral("Extension playback lease could not be registered")};
@@ -303,7 +309,7 @@ Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurp
                 source.expiresAtMs = expiry;
                 source.reportContext = context;
                 source.local = false;
-                source.lease = std::move(lease);
+                source.lease = std::move(allocatedLease);
                 source.extensionId = extensionId;
                 source.processGeneration = currentGen;
                 source.requestedRendition = policy.requested;

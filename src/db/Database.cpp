@@ -1334,6 +1334,26 @@ bool Database::insertEnumeratedPlaceholders(const QVector<Track> &tracks)
     if (!beginImmediateTransaction()) {
         return false;
     }
+    if (!insertEnumeratedPlaceholdersInTransaction(tracks)) {
+        m_db.rollback();
+        return false;
+    }
+    if (!m_db.commit()) {
+        m_lastError = m_db.lastError().text();
+        // A failed COMMIT leaves the transaction open; end it so the connection
+        // can begin the next one.
+        m_db.rollback();
+        return false;
+    }
+    return true;
+}
+
+bool Database::insertEnumeratedPlaceholdersInTransaction(const QVector<Track> &tracks)
+{
+    MUZAITEN_ASSERT_NOT_GUI("Database::insertEnumeratedPlaceholdersInTransaction");
+    if (tracks.isEmpty()) {
+        return true;
+    }
     SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral(
         "INSERT INTO tracks(path, parent_dir, filename, title, artist_name, album_artist_name, album_title, "
@@ -1360,24 +1380,15 @@ bool Database::insertEnumeratedPlaceholders(const QVector<Track> &tracks)
         query.addBindValue(track.fileMtime);
         if (!query.exec()) {
             m_lastError = query.lastError().text();
-            m_db.rollback();
             return false;
         }
         if (query.next()) {
             const qint64 trackId = query.value(0).toLongLong();
             if (!updateTrackSongIdentityKey(identityKey, trackId, track.artistName, track.title)) {
-                m_db.rollback();
                 return false;
             }
         }
         query.finish();
-    }
-    if (!m_db.commit()) {
-        m_lastError = m_db.lastError().text();
-        // A failed COMMIT leaves the transaction open; end it so the connection
-        // can begin the next one.
-        m_db.rollback();
-        return false;
     }
     return true;
 }

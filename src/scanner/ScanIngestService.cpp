@@ -59,8 +59,25 @@ public:
         if (!admit(*delivery)) {
             return;
         }
-        if (!open() || !m_database->insertEnumeratedPlaceholders(tracks)) {
-            fail(run, *delivery, false);
+        if (tracks.isEmpty()) {
+            delivery->release();
+            return;
+        }
+        if (!beginAdmittedTransaction(run, *delivery)) {
+            return;
+        }
+        if (!m_database->insertEnumeratedPlaceholdersInTransaction(tracks)) {
+            if (abortIfClosed(*delivery)) {
+                return;
+            }
+            fail(run, *delivery, true);
+            return;
+        }
+        if (abortIfClosed(*delivery)) {
+            return;
+        }
+        if (!m_database->commitTransaction()) {
+            fail(run, *delivery, true);
             return;
         }
         holdForWalBrake(*delivery);
@@ -78,15 +95,23 @@ public:
             delivery->release();
             return;
         }
-        if (!open() || !m_database->beginImmediateTransaction()) {
-            fail(run, *delivery, false);
+        if (!beginAdmittedTransaction(run, *delivery)) {
             return;
         }
         for (const Track &track : tracks) {
+            if (abortIfClosed(*delivery)) {
+                return;
+            }
             if (!m_database->upsertTrack(track)) {
+                if (abortIfClosed(*delivery)) {
+                    return;
+                }
                 fail(run, *delivery, true);
                 return;
             }
+        }
+        if (abortIfClosed(*delivery)) {
+            return;
         }
         if (!m_database->commitTransaction()) {
             fail(run, *delivery, true);
@@ -104,12 +129,21 @@ public:
         if (!admit(*delivery)) {
             return;
         }
-        if (!open() || !m_database->beginImmediateTransaction()) {
-            fail(run, *delivery, false);
+        if (!beginAdmittedTransaction(run, *delivery)) {
             return;
         }
         auto changed = m_database->setTracksMissing(paths, missing);
-        if (!changed || !m_database->commitTransaction()) {
+        if (!changed) {
+            if (abortIfClosed(*delivery)) {
+                return;
+            }
+            fail(run, *delivery, true);
+            return;
+        }
+        if (abortIfClosed(*delivery)) {
+            return;
+        }
+        if (!m_database->commitTransaction()) {
             fail(run, *delivery, true);
             return;
         }
@@ -230,6 +264,34 @@ private:
             delivery.release();
             return false;
         }
+        return true;
+    }
+
+    // Revalidates the delivery gate after acquiring the SQLite write lock so a
+    // run canceled while blocked on another writer never mutates rows.
+    bool beginAdmittedTransaction(quint64 run, ScanDelivery &delivery)
+    {
+        if (!open() || !m_database->beginImmediateTransaction()) {
+            if (delivery.state().closed) {
+                delivery.release();
+                return false;
+            }
+            fail(run, delivery, false);
+            return false;
+        }
+        if (abortIfClosed(delivery)) {
+            return false;
+        }
+        return true;
+    }
+
+    bool abortIfClosed(ScanDelivery &delivery)
+    {
+        if (!delivery.state().closed) {
+            return false;
+        }
+        m_database->rollbackTransaction();
+        delivery.release();
         return true;
     }
 

@@ -1,16 +1,30 @@
 #include "db/SqlUtil.h"
+#include "db/WalCheckpointer.h"
 
+#include <QSqlDriver>
 #include <QSqlError>
 #include <QSqlQuery>
 #include <QStringList>
 #include <QVariant>
 #include <QUuid>
+#include <sqlite3.h>
+#include <cstring>
 #include <utility>
 
 namespace SqlUtil {
 
 namespace {
 thread_local ErrorCapture *activeErrors = nullptr;
+
+int walCommitHook(void *, sqlite3 *db, const char *zDb, int nFrame)
+{
+    if (nFrame < WalCheckpointer::kForcedCheckpointFrames) return SQLITE_OK;
+    const char *file = sqlite3_db_filename(db, zDb);
+    if (file != nullptr && *file != '\0') {
+        WalCheckpointer::notifyWalCommit(QString::fromUtf8(file), nFrame);
+    }
+    return SQLITE_OK;
+}
 }
 
 ErrorCapture::ErrorCapture() : m_previous(std::exchange(activeErrors, this)) {}
@@ -137,10 +151,26 @@ bool writeWalFrame(QSqlDatabase database, QString *error)
     return true;
 }
 
-bool disableAutoCheckpoint(QSqlDatabase database)
+bool disableAutoCheckpoint(QSqlDatabase database, QString *error)
 {
     SqlUtil::Query query(database);
-    return query.exec(QStringLiteral("PRAGMA wal_autocheckpoint=0"));
+    if (!query.exec(QStringLiteral("PRAGMA wal_autocheckpoint=0"))) {
+        if (error != nullptr) *error = query.lastError().text();
+        return false;
+    }
+    QSqlDriver *driver = database.driver();
+    const QVariant handle = driver ? driver->handle() : QVariant();
+    if (!handle.isValid() || std::strcmp(handle.typeName(), "sqlite3*") != 0) {
+        if (error != nullptr) *error = QStringLiteral("SQLite driver handle is unavailable");
+        return false;
+    }
+    sqlite3 *sqlite = *static_cast<sqlite3 *const *>(handle.constData());
+    if (sqlite == nullptr) {
+        if (error != nullptr) *error = QStringLiteral("SQLite connection handle is null");
+        return false;
+    }
+    sqlite3_wal_hook(sqlite, &walCommitHook, nullptr);
+    return true;
 }
 
 QString likeEscaped(QString value)

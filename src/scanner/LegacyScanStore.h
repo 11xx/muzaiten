@@ -16,8 +16,11 @@ public:
     int pendingCount() const override;
     std::expected<QHash<QString, TrackFingerprint>, QString> fingerprints(const QString &root) const override;
 
+    void cancelRun(quint64 run) override;
     void beginSession() override;
     void endSession() override;
+    void configurePipeline(ScanPipeline *pipeline, const Run &run,
+                           const std::shared_ptr<ScanDelivery> &delivery) override;
     void submitPlaceholders(const Run &run, QVector<Track> tracks, std::shared_ptr<ScanDelivery> delivery) override;
     void submitTracks(const Run &run, QVector<Track> tracks, std::shared_ptr<ScanDelivery> delivery) override;
     void submitMissing(const Run &run, QStringList paths, std::shared_ptr<ScanDelivery> delivery) override;
@@ -33,4 +36,5 @@ private:
     Database &m_database;
     StoreFile m_playlists;
     std::unique_ptr<ScanIngestService> m_ingest;
+    QHash<quint64, std::weak_ptr<ScanDelivery>> m_deliveries;
 };
