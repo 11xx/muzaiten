@@ -137,7 +137,7 @@ void SearchWorker::startBuild(bool forceRefresh, bool preserveLiveIndex)
             ++m_buildGeneration;
             if (m_cacheThread || m_cacheWritePending) {
                 cancelCacheWrite();
-                m_pendingSignature = current;
+                m_cacheWriteSignature = current;
                 m_cacheWritePending = true;
                 startCacheWrite();
             }
@@ -197,6 +197,12 @@ void SearchWorker::startBuild(bool forceRefresh, bool preserveLiveIndex)
     // background so superseded builds never regress to an older on-disk cache.
     // Otherwise show a stale compatible cache immediately, or stream a cold
     // build into the live index so results appear as the data loads.
+    // Pin the stream signature and cursor before emitting indexLoaded /
+    // indexRefreshing so synchronous rating updates on those signals observe
+    // the active build and do not start a stale disk-cache write.
+    m_buildSignature = current;
+    m_cursor = m_db->beginTrackSearchStream();
+    const quint64 generation = ++m_buildGeneration;
     if (keepLiveIndex) {
         m_buildMode = BuildMode::Background;
         m_staging.clear();
@@ -214,9 +220,6 @@ void SearchWorker::startBuild(bool forceRefresh, bool preserveLiveIndex)
         m_buildMode = BuildMode::Foreground;
     }
 
-    m_pendingSignature = current;
-    m_cursor = m_db->beginTrackSearchStream();
-    const quint64 generation = ++m_buildGeneration;
     QMetaObject::invokeMethod(this, "readChunk", Qt::QueuedConnection, Q_ARG(quint64, generation));
 }
 
@@ -288,7 +291,7 @@ void SearchWorker::buildSelected(bool forceRefresh)
         if (hadIndex && forceRefresh) emit indexRefreshed(m_index.size());
         else emit indexLoaded(m_index.size());
         if (!hit) {
-            m_pendingSignature = current;
+            m_cacheWriteSignature = current;
             m_cacheWritePending = true;
             startCacheWrite();
         }
@@ -350,10 +353,12 @@ void SearchWorker::finishBuild(quint64 generation)
     if (m_buildMode == BuildMode::Background) {
         m_index = std::move(m_staging); // atomic swap (worker is single-threaded)
         m_staging.clear();
-        m_installedSignature = m_pendingSignature;
+        m_installedSignature = m_buildSignature;
+        m_cacheDirty = false;
         emit indexRefreshed(m_index.size());
     } else {
-        m_installedSignature = m_pendingSignature;
+        m_installedSignature = m_buildSignature;
+        m_cacheDirty = false;
         emit indexLoaded(m_index.size());
     }
     if (generation == m_buildGeneration) {
@@ -361,7 +366,9 @@ void SearchWorker::finishBuild(quint64 generation)
         if (!live.valid()) {
             emitBuildError(Async::classifyStorageMessage(
                 QStringLiteral("Search content revision is unavailable"), QStringLiteral("search_index")));
-        } else if (live == m_pendingSignature) {
+        } else if (live == m_buildSignature) {
+            cancelCacheWrite();
+            m_cacheWriteSignature = m_buildSignature;
             m_cacheWritePending = true;
             startCacheWrite();
         } else {
@@ -381,7 +388,7 @@ void SearchWorker::startCacheWrite()
     if (m_cacheThread || !m_cacheWritePending) return;
     m_cacheWritePending = false;
     const quint64 generation = m_buildGeneration;
-    const CacheSignature signature = m_pendingSignature;
+    const CacheSignature signature = m_cacheWriteSignature;
     const auto epoch = m_scopeEpoch.load();
     const auto cancelled = std::make_shared<std::atomic<bool>>(false);
     m_cacheCancelled = cancelled;
@@ -409,7 +416,7 @@ void SearchWorker::startCacheWrite()
                     QStringLiteral("Search content revision is unavailable"), QStringLiteral("search_index")));
             } else if (live == signature) {
                 if (*prepared) published = (*prepared)->publish();
-            } else {
+            } else if (!m_cursor) {
                 scheduleRefresh(generation);
             }
         }
@@ -428,6 +435,8 @@ void SearchWorker::clearIndex()
     m_staging.clear();
     m_index.clear();
     m_installedSignature = {};
+    m_buildSignature = {};
+    m_cacheWriteSignature = {};
     m_cacheDirty = false;
     m_lastBuildFailed = false;
 }
@@ -446,9 +455,9 @@ void SearchWorker::updateTrackRating(const QString &path, int rating0To100, cons
         m_cacheDirty = true;
         emit ratingsUpdated();
     }
-    if (persistCache && m_cacheDirty && m_installedSignature.valid()) {
+    if (persistCache && m_cacheDirty && m_installedSignature.valid() && !m_cursor) {
         m_cacheDirty = false;
-        m_pendingSignature = m_installedSignature;
+        m_cacheWriteSignature = m_installedSignature;
         cancelCacheWrite();
         m_cacheWritePending = true;
         startCacheWrite();

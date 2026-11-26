@@ -556,12 +556,8 @@ void prepareChoices(PinyinPlan &plan)
         plan.choices = orderedChoices(plan.radices, int(plan.product), false);
         return;
     }
-    if (primaryProduct <= limit && plan.primaryRadices != plan.radices) {
-        // Reserve every established full-title choice when the primary product
-        // fits within the global cap, then spend any remaining budget on
-        // deduplicated alternate-path combinations.
-        plan.choices = orderedChoices(plan.primaryRadices, int(primaryProduct), false);
-        if (plan.choices.size() >= int(limit)) return;
+    const auto appendAlternateChoices = [&] {
+        if (plan.choices.size() >= int(limit) || plan.primaryRadices == plan.radices) return;
         const auto appendIfNew = [&](const QVector<std::uint8_t> &candidate) -> bool {
             if (plan.choices.size() >= int(limit)) return false;
             if (!plan.choices.contains(candidate)) plan.choices.append(candidate);
@@ -604,14 +600,24 @@ void prepareChoices(PinyinPlan &plan)
             std::fill(choice.begin(), choice.end(), std::uint8_t(0));
             visit(visit, 0, weight);
         }
+    };
+    if (primaryProduct <= limit) {
+        // Reserve every established full-title choice when the primary product
+        // fits within the global cap, then spend any remaining budget on
+        // deduplicated alternate-path combinations.
+        plan.choices = orderedChoices(plan.primaryRadices, int(primaryProduct), false);
+        appendAlternateChoices();
         return;
     }
+    // Above the cap, compute per-run pairings strictly from primaryRadices so
+    // tied alternate readings never shift cross-run pairing or evict established
+    // forms, then spend any leftover slots on deduplicated alternates.
     int runCount = 0;
     for (int run : plan.runs) runCount = std::max(runCount, run + 1);
     QVector<QVector<int>> runRadices(runCount);
     QVector<QVector<int>> runPositions(runCount);
-    for (int i = 0; i < plan.radices.size(); ++i) {
-        runRadices[plan.runs[i]].append(plan.radices[i]);
+    for (int i = 0; i < plan.primaryRadices.size(); ++i) {
+        runRadices[plan.runs[i]].append(plan.primaryRadices[i]);
         runPositions[plan.runs[i]].append(i);
     }
     QVector<QVector<QVector<std::uint8_t>>> runChoices;
@@ -629,6 +635,7 @@ void prepareChoices(PinyinPlan &plan)
         }
         plan.choices.append(choice);
     }
+    appendAlternateChoices();
 }
 
 // Every distinct fold of `src`, primary first.

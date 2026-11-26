@@ -189,12 +189,13 @@ private slots:
         QVERIFY(repeatedFolds.contains(QStringLiteral("yinleguan").repeated(8)));
         QVERIFY(repeatedFolds.contains(QStringLiteral("yinyueguan").repeated(8)));
 
-        // A tied span beside many polyphones keeps both readings under the cap.
-        const QString withPolyphones = QString::fromUtf8("音樂觀都都都都都都都都");
+        // A tied span beside capped multi-run polyphones keeps both the
+        // established capped pairings and the tied-forward alternate reading.
+        const QString withPolyphones = QString::fromUtf8("音樂觀都都 都都 都都 都都");
         const QStringList polyFolds = segments(withPolyphones);
         QVERIFY(polyFolds.size() <= 65);
-        QVERIFY(polyFolds.contains(QStringLiteral("yinleguandoudoudoudoudoudoudoudou")));
-        QVERIFY(polyFolds.contains(QStringLiteral("yinyueguandoudoudoudoudoudoudoudou")));
+        QVERIFY(polyFolds.contains(QStringLiteral("yinleguandoudou doudou doudou doudou")));
+        QVERIFY(polyFolds.contains(QStringLiteral("yinyueguandoudou doudou doudou doudou")));
     }
 
     void koreanRieulHieutLateralization()
@@ -804,6 +805,21 @@ private slots:
         for (const Fold::FoldResult &f : musicView) musicForms.insert(f.text);
         QVERIFY(musicForms.contains(QStringLiteral("yinyueguan")));
         QVERIFY(musicForms.contains(QStringLiteral("yinleguan")));
+
+        // Above the 64-form cap across multiple runs, tied alternates in an
+        // earlier run must not shift cross-run pairing or evict established forms.
+        const QString cappedCrossRun = QString::fromUtf8("音樂觀都 ") + QString::fromUtf8("喁").repeated(11);
+        const QVector<Fold::FoldResult> cappedAll = Fold::foldAll(cappedCrossRun);
+        QCOMPARE(cappedAll.size(), 65);
+        QSet<QString> cappedForms;
+        for (const Fold::FoldResult &f : cappedAll) cappedForms.insert(f.text);
+        QCOMPARE(cappedForms.size(), 65);
+        // Check exact base pairings: k=0 (all-primary, even -> dou), k=1 (all-alt, odd -> du),
+        // k=2 (yu x11, even -> dou), and k=63 (yong x11, odd -> du).
+        QVERIFY(cappedForms.contains(QStringLiteral("yinleguandou yong") + QStringLiteral("yuyu").repeated(5)));
+        QVERIFY(cappedForms.contains(QStringLiteral("yinleguandu yu") + QStringLiteral("yongyong").repeated(5)));
+        QVERIFY(cappedForms.contains(QStringLiteral("yinleguandou ") + QStringLiteral("yu").repeated(11)));
+        QVERIFY(cappedForms.contains(QStringLiteral("yinleguandu ") + QStringLiteral("yong").repeated(11)));
     }
 };
 

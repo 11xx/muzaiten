@@ -657,6 +657,80 @@ private slots:
         QCOMPARE(refreshed.revision, qint64(1));
         QCOMPARE(refreshed.revisionToken.size(), 32);
         QVERIFY(refreshed.revisionToken != beforeDropToken);
+
+        // Missing MPD trigger with revision at INT64_MAX must reset cleanly to 0
+        // with a fresh token rather than overflowing to INT64_MIN.
+        const QString beforeOverflowToken = refreshed.revisionToken;
+        m_db.reset();
+        {
+            const QString rawConn = QStringLiteral("mpd-repair-overflow");
+            {
+                QSqlDatabase raw = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), rawConn);
+                raw.setDatabaseName(dbPath());
+                QVERIFY(raw.open());
+                QSqlQuery q(raw);
+                QVERIFY(q.exec(QStringLiteral(
+                    "UPDATE search_mpd_state SET revision=9223372036854775807 WHERE singleton=1")));
+                QVERIFY(q.exec(QStringLiteral("DROP TRIGGER search_revision_mpd_content_update")));
+                raw.close();
+            }
+            QSqlDatabase::removeDatabase(rawConn);
+        }
+        m_db = std::make_unique<Database>(QStringLiteral("mpd-repair-reopen-3"));
+        QVERIFY2(m_db->open(dbPath()), qPrintable(m_db->lastError()));
+        const auto resetAfterMax = m_db->searchContentState(/*mpdOnly=*/true);
+        QCOMPARE(resetAfterMax.revision, qint64(0));
+        QCOMPARE(resetAfterMax.revisionToken.size(), 32);
+        QVERIFY(resetAfterMax.revisionToken != beforeOverflowToken);
+    }
+
+    void ratingPersistenceDuringBackgroundRefreshDoesNotClobberBuildSignature()
+    {
+        QFile::remove(cachePath());
+        QVERIFY(seedLibrary(3200));
+
+        // Seed an on-disk cache for revision 1.
+        {
+            WorkerThread primer(dbPath());
+            QSignalSpy finished(&primer.observer, &WorkerObserver::cacheWriteFinished);
+            primer.build();
+            QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, 15000);
+            QVERIFY(finished.first().first().toBool());
+        }
+
+        // Advance the database revision so the next build loads the stale cache
+        // immediately and launches a multi-chunk background refresh.
+        QVERIFY(retag(QStringLiteral("RefreshedTitle")));
+        const CacheSignature targetSig = signature();
+
+        WorkerThread worker(dbPath());
+        QSignalSpy loaded(&worker.observer, &WorkerObserver::indexLoaded);
+        QSignalSpy refreshing(&worker.observer, &WorkerObserver::indexRefreshing);
+        QSignalSpy refreshed(&worker.observer, &WorkerObserver::indexRefreshed);
+        QSignalSpy finished(&worker.observer, &WorkerObserver::cacheWriteFinished);
+
+        // Queue a persistent rating edit immediately on indexRefreshing, while
+        // the background refresh stream is in flight.
+        QObject::connect(worker.worker, &SearchWorker::indexRefreshing, worker.worker, [&worker, path = m_track.path] {
+            worker.worker->updateTrackRating(path, 80, {}, /*persistCache=*/true);
+        }, Qt::DirectConnection);
+
+        worker.build();
+        QTRY_COMPARE_WITH_TIMEOUT(loaded.count(), 1, 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(refreshing.count(), 1, 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(refreshed.count(), 1, 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, 15000);
+        QVERIFY(finished.first().first().toBool());
+
+        // Give any spurious extra refresh a window to fire, then assert only one
+        // refresh and one cache write occurred and disk matches targetSig.
+        QTest::qWait(150);
+        QCOMPARE(refreshing.count(), 1);
+        QCOMPARE(refreshed.count(), 1);
+        QCOMPARE(finished.count(), 1);
+        const auto saved = IndexCache::read(cachePath());
+        QVERIFY(saved.ok);
+        QCOMPARE(saved.signature, targetSig);
     }
 };
 

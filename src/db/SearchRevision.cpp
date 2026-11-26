@@ -9,6 +9,7 @@
 #include <QSqlQuery>
 #include <QUuid>
 
+#include <limits>
 #include <sys/stat.h>
 
 namespace {
@@ -163,7 +164,10 @@ bool Database::ensureSearchRevision()
         if (!tableHasColumn(m_db, QStringLiteral("search_mpd_state"), QStringLiteral("revision_token"))) {
             if (!exec(QStringLiteral("ALTER TABLE search_mpd_state ADD COLUMN revision_token TEXT NOT NULL DEFAULT ''"))) return false;
         }
-        const qint64 repairedMpdRevision = mpdStateValid ? (existingMpdRevision + 1) : 0;
+        const qint64 repairedMpdRevision =
+            (mpdStateValid && existingMpdRevision < std::numeric_limits<qint64>::max())
+                ? (existingMpdRevision + 1)
+                : 0;
         if (!exec(QStringLiteral("DELETE FROM search_mpd_state"))) return false;
         query.prepare(QStringLiteral("INSERT INTO search_mpd_state (singleton, revision, revision_token) VALUES(1, ?, lower(hex(randomblob(16))))"));
         query.addBindValue(repairedMpdRevision);

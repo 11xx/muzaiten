@@ -128,7 +128,8 @@ private:
     // stale chunk events from a superseded stream abort.
     quint64 m_buildGeneration = 0;
     BuildMode m_buildMode = BuildMode::Foreground;
-    CacheSignature m_pendingSignature;  // signature to stamp the cache the in-flight build will write
+    CacheSignature m_buildSignature;      // signature pinned by the in-flight streaming build
+    CacheSignature m_cacheWriteSignature; // signature to stamp the next queued disk cache write
     std::unique_ptr<TrackSearchCursor> m_cursor;
 
     CacheWriter m_cacheWriter;

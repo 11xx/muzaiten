@@ -366,26 +366,14 @@ void emitUniformSpanChoices(const SpanRadixMeta &meta, Sink &&sink)
     if (radices.isEmpty()) return;
 
     int maxRadix = 1;
-    bool hasWord = false;
-    bool hasSingle = false;
     for (qsizetype at = 0; at < radices.size(); ++at) {
         maxRadix = std::max(maxRadix, radices[at]);
-        if (meta.isWord[at]) hasWord = true;
-        else hasSingle = true;
     }
     for (int k = 1; k < maxRadix; ++k) {
         for (qsizetype at = 0; at < radices.size(); ++at) {
             choice[at] = std::uint8_t(k < radices[at] ? k : 0);
         }
         if (!sink(choice)) return;
-    }
-    if (hasWord && hasSingle) {
-        for (const bool altWords : {true, false}) {
-            for (qsizetype at = 0; at < radices.size(); ++at) {
-                choice[at] = std::uint8_t(meta.isWord[at] == altWords && radices[at] > 1 ? 1 : 0);
-            }
-            if (!sink(choice)) return;
-        }
     }
 }
 
