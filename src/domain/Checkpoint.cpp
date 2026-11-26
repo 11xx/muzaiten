@@ -66,6 +66,8 @@ auto result(Call call) -> CoreResult<decltype(call())>
             const std::string_view rule(error.what());
             if (rule == "RESOURCE-REFUSED") fail(CoreErrorCode::ResourceRefused, "Checkpoint resource limit exceeded");
             if (rule == "CANCELLED") fail(CoreErrorCode::Cancelled, "Checkpoint cancelled");
+            if (rule == "STAGE-REPLACED")
+                fail(CoreErrorCode::RecoveryRequired, "Staged checkpoint segment was replaced before publication");
             if (rule == "TRANSFORM-IO" || rule == "OUTPUT-EXISTS" || rule == "FRAME-IO")
                 fail(CoreErrorCode::Storage, "Checkpoint file I/O failed");
             fail(CoreErrorCode::Rejected, std::string(rule));
@@ -149,24 +151,42 @@ struct stat statPrivateRegular(const fs::path &path, std::string_view detail)
     return info;
 }
 
-std::pair<Digest, std::uint64_t> hashStream(std::istream &stream, const std::function<bool()> &stop)
-{
-    Sha256 sha;
-    std::array<char, 16384> buffer;
-    std::uint64_t total = 0;
-    while (true) {
-        cancel(stop);
-        stream.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-        const auto count = stream.gcount();
-        if (count > 0) {
-            sha.add({reinterpret_cast<const std::uint8_t *>(buffer.data()), static_cast<std::size_t>(count)});
-            total += static_cast<std::uint64_t>(count);
-        }
-        if (stream.eof()) break;
-        if (!stream) ioFailure("Cannot hash staged checkpoint segment");
+struct VerifiedStage {
+    std::uint64_t device = 0;
+    std::uint64_t inode = 0;
+    std::uint64_t bytes = 0;
+    Digest sha256{};
+};
+
+class HashingInput final : public std::streambuf {
+public:
+    explicit HashingInput(std::streambuf &source) : input(source) {}
+
+    std::uint64_t bytes() const { return total; }
+
+    Digest finish()
+    {
+        if (gptr() < egptr() || !traits_type::eq_int_type(input.sgetc(), traits_type::eof()))
+            fail(CoreErrorCode::RecoveryRequired, "Staged checkpoint segment has unexpected trailing bytes");
+        return sha.finish();
     }
-    return {sha.finish(), total};
-}
+
+private:
+    int_type underflow() override
+    {
+        const auto count = input.sgetn(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+        if (count <= 0) return traits_type::eof();
+        sha.add({reinterpret_cast<const std::uint8_t *>(buffer.data()), static_cast<std::size_t>(count)});
+        total += static_cast<std::uint64_t>(count);
+        setg(buffer.data(), buffer.data(), buffer.data() + count);
+        return traits_type::to_int_type(*gptr());
+    }
+
+    std::streambuf &input;
+    Sha256 sha;
+    std::uint64_t total = 0;
+    std::array<char, 16384> buffer;
+};
 
 ScanReadWitness verifyPublishedSegment(const fs::path &path, dev_t expectedDev, ino_t expectedIno,
     std::uint64_t expectedBytes, const Digest &expectedSha256, const std::function<bool()> &stop)
@@ -692,19 +712,29 @@ private:
 
 void readChain(const fs::path &directory, const CheckpointManifest &manifest, std::size_t length,
     TransformContext &context, CheckChain &verify, OutputStage *staged = nullptr,
-    std::optional<std::uint64_t> *remainingDecoded = nullptr)
+    std::optional<std::uint64_t> *remainingDecoded = nullptr, VerifiedStage *verifiedStage = nullptr)
 {
     std::optional<SegmentInput> input;
+    std::optional<HashingInput> hashing;
     std::optional<CountedInput> counted;
+    std::optional<OutputStage::DescriptorIdentity> stageIdentityBefore;
     std::istream stream(nullptr);
     (void)readObserved(length - 1, context.options.reader, [&](std::size_t i) -> std::istream & {
         context.checkpoint();
         stream.exceptions(std::ios::goodbit);
         stream.rdbuf(nullptr);
         counted.reset();
+        hashing.reset();
         std::streambuf *source;
         if (staged && i + 1 == length) {
-            source = staged->rewind().rdbuf();
+            auto &rewound = staged->rewind();
+            stageIdentityBefore = staged->descriptorIdentity();
+            if (verifiedStage) {
+                hashing.emplace(*rewound.rdbuf());
+                source = &*hashing;
+            } else {
+                source = rewound.rdbuf();
+            }
         } else {
             input.emplace(segmentPath(directory, manifest.segments[i]));
             source = &*input;
@@ -714,13 +744,27 @@ void readChain(const fs::path &directory, const CheckpointManifest &manifest, st
         stream.exceptions(std::ios::badbit);
         return stream;
     }, &verify, true, remainingDecoded);
+    if (staged && verifiedStage) {
+        if (!hashing || !stageIdentityBefore
+            || stream.peek() != std::char_traits<char>::eof()
+            || staged->descriptorIdentity() != *stageIdentityBefore
+            || hashing->bytes() != stageIdentityBefore->size)
+            fail(CoreErrorCode::RecoveryRequired, "Staged checkpoint segment changed during verification");
+        *verifiedStage = {
+            stageIdentityBefore->device,
+            stageIdentityBefore->inode,
+            hashing->bytes(),
+            hashing->finish(),
+        };
+    }
 }
 
 struct CandidateClosure {};
 
 std::string verifyChain(const fs::path &directory, const CheckpointManifest &manifest, TransformContext &context,
     OutputStage *staged = nullptr, RecordVisitor *capture = nullptr, const CheckpointManifest *compacting = nullptr,
-    bool tryClosure = false, std::optional<std::uint64_t> *remainingDecoded = nullptr)
+    bool tryClosure = false, std::optional<std::uint64_t> *remainingDecoded = nullptr,
+    VerifiedStage *verifiedStage = nullptr)
 {
     CheckChain verify(manifest, capture, context.options.cancelled);
     const auto lastVerified = [&] {
@@ -728,7 +772,7 @@ std::string verifyChain(const fs::path &directory, const CheckpointManifest &man
         return ". Last verified segment is " + pointLabel(manifest.segments[verify.headers.size() - 1]);
     };
     try {
-        readChain(directory, manifest, manifest.segments.size(), context, verify, staged, remainingDecoded);
+        readChain(directory, manifest, manifest.segments.size(), context, verify, staged, remainingDecoded, verifiedStage);
     } catch (const BundleChainError &error) {
         if (tryClosure && error.cause == "MLB-CLOSURE") throw CandidateClosure{};
         if (compacting && error.cause == "MLB-CLOSURE")
@@ -1181,7 +1225,7 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
     std::optional<TransformContext> stageContext;
     std::optional<std::uint64_t> remainingDecoded(work.limits.decodedBytes);
     std::uint64_t rejectedBytes = 0;
-    const auto stageAndVerify = [&](bool tryClosure) {
+    const auto stageAndVerify = [&](bool tryClosure) -> std::pair<std::unique_ptr<OutputStage>, VerifiedStage> {
         next.segments.push_back({generation, {}});
         const auto &tip = next.segments.back();
         const auto candidate = segmentPath(pending.folder(), tip);
@@ -1192,12 +1236,14 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
             compact ? CheckpointInventory::Previous : CheckpointInventory::Held, next,
             next.segments.size() > 1 ? &next.segments[next.segments.size() - 2] : nullptr, metrics, stop);
         TransformContext verification(settings);
+        VerifiedStage verifiedStage;
         verifyChain(directory, next, verification, stage.get(), nullptr, compact ? &*prior : nullptr,
-            tryClosure, rollover ? &remainingDecoded : nullptr);
-        return stage;
+            tryClosure, rollover ? &remainingDecoded : nullptr, &verifiedStage);
+        return {std::move(stage), verifiedStage};
     };
     const auto candidateVerify = Clock::now();
     std::unique_ptr<OutputStage> stage;
+    VerifiedStage verifiedStage;
     if (rollover) {
         // Reserve room for the next dirty cut. Every candidate is verified
         // against the exact retained ancestor prefix it names, including
@@ -1218,7 +1264,7 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
             if (!inventory.prepareRolloverCandidate(stop))
                 continue;
             try {
-                stage = stageAndVerify(true);
+                std::tie(stage, verifiedStage) = stageAndVerify(true);
                 break;
             } catch (const CandidateClosure &) {
                 rejectedBytes += stageContext->report.stagedBytes;
@@ -1228,14 +1274,15 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
             fail(CoreErrorCode::RecoveryRequired, "Cannot roll over checkpoint losslessly. Verified chain retained at "
                 + pointLabel(prior->segments.back()));
     } else {
-        stage = stageAndVerify(false);
+        std::tie(stage, verifiedStage) = stageAndVerify(false);
     }
     metrics.verify = std::chrono::duration_cast<std::chrono::milliseconds>(priorVerify + (Clock::now() - candidateVerify));
     metrics.serializedBytes = stageContext->report.stagedBytes;
     const auto &tip = next.segments.back();
-    const auto [stagedRawSha256, stagedRawBytes] = hashStream(stage->rewind(), stop);
-    if (stagedRawBytes != metrics.serializedBytes)
+    if (verifiedStage.bytes != metrics.serializedBytes)
         fail(CoreErrorCode::RecoveryRequired, "Staged checkpoint segment size disagrees with verification");
+    const dev_t verifiedDev = static_cast<dev_t>(verifiedStage.device);
+    const ino_t verifiedIno = static_cast<ino_t>(verifiedStage.inode);
     metrics.scratchBytes = std::max(metrics.scratchBytes, inventory.bytes());
     requireDirectory(work.root, work.rootIdentity);
     if (prior) retainManifest(directory, pending.folder(), *prior, stop);
@@ -1246,13 +1293,15 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
     const auto candidatePath = segmentPath(pending.folder(), tip);
     const auto publishedPath = segmentPath(directory, tip);
     const auto stagedInfo = statPrivateRegular(candidatePath, "Staged checkpoint segment is missing or unsafe");
-    if (stagedInfo.st_size < 0 || static_cast<std::uint64_t>(stagedInfo.st_size) != stagedRawBytes)
+    if (stagedInfo.st_dev != verifiedDev || stagedInfo.st_ino != verifiedIno)
+        fail(CoreErrorCode::RecoveryRequired, "Staged checkpoint segment was replaced before publication");
+    if (stagedInfo.st_size < 0 || static_cast<std::uint64_t>(stagedInfo.st_size) != verifiedStage.bytes)
         fail(CoreErrorCode::RecoveryRequired, "Staged checkpoint segment changed before publication");
     if (work.progress) work.progress(CheckpointPhase::SegmentStaged);
     requireDirectory(work.root, work.rootIdentity);
     {
         const auto currentCandidate = statPrivateRegular(candidatePath, "Staged checkpoint segment is missing or unsafe");
-        if (currentCandidate.st_dev != stagedInfo.st_dev || currentCandidate.st_ino != stagedInfo.st_ino)
+        if (currentCandidate.st_dev != verifiedDev || currentCandidate.st_ino != verifiedIno)
             fail(CoreErrorCode::RecoveryRequired, "Staged checkpoint segment was replaced before publication");
     }
     pending.linkSegment(tip, prior);
@@ -1273,15 +1322,15 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
         if (work.progress) work.progress(phase);
         requireDirectory(work.root, work.rootIdentity);
     }, [&] {
-        // Bind the published segment name to the staged inode and verified bytes
-        // before switching current.cbor so a mutation cannot become Current.
+        // Bind the published segment name to the verified descriptor identity and
+        // raw digest before switching current.cbor so a mutation cannot become Current.
         requireDirectory(work.root, work.rootIdentity);
         const auto currentCandidate = statPrivateRegular(candidatePath, "Staged checkpoint segment is missing or unsafe");
-        if (currentCandidate.st_dev != stagedInfo.st_dev || currentCandidate.st_ino != stagedInfo.st_ino)
+        if (currentCandidate.st_dev != verifiedDev || currentCandidate.st_ino != verifiedIno)
             fail(CoreErrorCode::RecoveryRequired, "Staged checkpoint segment was replaced before publication");
         verifyRetainedSegments(nullptr);
-        (void)verifyPublishedSegment(publishedPath, stagedInfo.st_dev, stagedInfo.st_ino,
-            stagedRawBytes, stagedRawSha256, stop);
+        (void)verifyPublishedSegment(publishedPath, verifiedDev, verifiedIno,
+            verifiedStage.bytes, verifiedStage.sha256, stop);
     });
     work.outcome.published = true;
     stage.reset();
@@ -1292,7 +1341,7 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
         directory / manifestName, installedManifest.device, installedManifest.inode, installedManifest.raw));
     verifyRetainedSegments(&published);
     published.emplace(publishedPath, verifyPublishedSegment(
-        publishedPath, stagedInfo.st_dev, stagedInfo.st_ino, stagedRawBytes, stagedRawSha256, stop));
+        publishedPath, verifiedDev, verifiedIno, verifiedStage.bytes, verifiedStage.sha256, stop));
     work.outcome.verifiedFiles = std::move(published);
 }
 

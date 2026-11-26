@@ -9545,13 +9545,15 @@ def bounded_memory_used_preview_and_activation(root):
 
 
 def publication_segment_mutation_refused(root):
-    # Mutating or replacing the newly linked segment during SegmentDurable,
-    # BeforeManifest, or ManifestVisible must refuse publication and leave the
-    # preceding verified point discoverable.
-    for phase_name, phase_num, mutation in (
-        ("segment-durable-inplace", "2", "inplace"),
-        ("before-manifest-replace", "3", "replace"),
-        ("manifest-visible-inplace", "4", "inplace"),
+    # Mutating or replacing the staged or newly linked segment during
+    # BeforeSegment, SegmentDurable, BeforeManifest, or ManifestVisible must
+    # refuse publication and leave the preceding verified point discoverable.
+    for phase_name, phase_num, mutation, expected_err in (
+        ("before-segment-replace-identical", "1", "replace-identical", b"replaced before publication"),
+        ("before-segment-mutate-inplace", "1", "stage-inplace", b"changed during publication"),
+        ("segment-durable-inplace", "2", "inplace", b"changed during publication"),
+        ("before-manifest-replace", "3", "replace", b"changed during publication"),
+        ("manifest-visible-inplace", "4", "inplace", b"changed during publication"),
     ):
         folder = root / f"pub-mut-{phase_name}"
         folder.mkdir(mode=0o700)
@@ -9567,27 +9569,45 @@ def publication_segment_mutation_refused(root):
         ) as proc:
             try:
                 assert select.select([proc.stdout], [], [], 15)[0] and proc.stdout.readline() == b"paused\n"
-                new_segments = [p for p in ns.glob("generation_*.mlb") if p.name != first_seg]
-                assert len(new_segments) == 1, (phase_name, new_segments)
-                target = new_segments[0]
-                if mutation == "inplace":
-                    st = target.stat()
-                    raw = bytearray(target.read_bytes())
-                    raw[len(raw) // 2] ^= 0xFF
-                    target.write_bytes(bytes(raw))
-                    os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns))
+                if phase_num == "1":
+                    pending_dir = ns / ".checkpoint-pending-v1"
+                    staged_files = list(pending_dir.glob(".mdm-stage-*"))
+                    assert len(staged_files) == 1, (phase_name, staged_files)
+                    target = staged_files[0]
+                    if mutation == "replace-identical":
+                        raw = target.read_bytes()
+                        replacement = pending_dir / ".replacement-stage"
+                        replacement.write_bytes(raw)
+                        replacement.chmod(0o600)
+                        os.replace(replacement, target)
+                    else:
+                        st = target.stat()
+                        raw = bytearray(target.read_bytes())
+                        raw[len(raw) // 2] ^= 0xFF
+                        target.write_bytes(bytes(raw))
+                        os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns))
                 else:
-                    raw = bytearray(target.read_bytes())
-                    raw[len(raw) // 2] ^= 0xFF
-                    replacement = target.with_suffix(".replaced")
-                    replacement.write_bytes(bytes(raw))
-                    replacement.chmod(0o600)
-                    os.replace(replacement, target)
+                    new_segments = [p for p in ns.glob("generation_*.mlb") if p.name != first_seg]
+                    assert len(new_segments) == 1, (phase_name, new_segments)
+                    target = new_segments[0]
+                    if mutation == "inplace":
+                        st = target.stat()
+                        raw = bytearray(target.read_bytes())
+                        raw[len(raw) // 2] ^= 0xFF
+                        target.write_bytes(bytes(raw))
+                        os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns))
+                    else:
+                        raw = bytearray(target.read_bytes())
+                        raw[len(raw) // 2] ^= 0xFF
+                        replacement = target.with_suffix(".replaced")
+                        replacement.write_bytes(bytes(raw))
+                        replacement.chmod(0o600)
+                        os.replace(replacement, target)
                 proc.stdin.write(b"\n")
                 proc.stdin.flush()
                 _, err = proc.communicate(timeout=30)
                 assert proc.returncode != 0, (phase_name, err)
-                assert b"changed during publication" in err, (phase_name, err)
+                assert expected_err in err, (phase_name, err)
             finally:
                 if proc.poll() is None:
                     proc.kill()
@@ -9599,7 +9619,7 @@ def publication_segment_mutation_refused(root):
         found, = report["lineages"]
         recovered, = found["points"]
         assert recovered["tip"] == point(first), (phase_name, found)
-        if phase_num in ("2", "3"):
+        if phase_num in ("1", "2", "3"):
             assert found["current"] == "verified" and recovered["kind"] == "current", (phase_name, found)
         else:
             assert found["current"] == "damaged" and recovered["kind"] == "retained", (phase_name, found)

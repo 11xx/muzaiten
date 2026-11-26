@@ -53,10 +53,19 @@ private:
 
 class OutputStage final : private std::streambuf {
 public:
+    struct DescriptorIdentity {
+        std::uint64_t device = 0;
+        std::uint64_t inode = 0;
+        std::uint64_t size = 0;
+
+        bool operator==(const DescriptorIdentity &) const = default;
+    };
+
     OutputStage(const std::filesystem::path &destination, TransformContext &context);
     ~OutputStage() override;
     std::ostream &output() { return stream; }
     std::istream &rewind();
+    DescriptorIdentity descriptorIdentity() const;
     void publish(std::ostream *destinationStream = nullptr);
 
 private:
