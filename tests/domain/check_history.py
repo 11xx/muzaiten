@@ -88,7 +88,7 @@ def opening(caller, root):
     assert int.from_bytes(first.db.read_bytes()[68:72], "big") == 0x4D5A4849
     assert int.from_bytes(first.db.read_bytes()[60:64], "big") == 9
     assert int.from_bytes(first.file.read_bytes()[68:72], "big") == 0x4D5A434F
-    assert int.from_bytes(first.file.read_bytes()[60:64], "big") == 20
+    assert int.from_bytes(first.file.read_bytes()[60:64], "big") == 21
     with closing(sqlite3.connect(f"{first.db.as_uri()}?mode=ro", uri=True)) as db:
         assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='history_count_subject'").fetchone()
         assert db.execute("SELECT 1 FROM sqlite_master WHERE name='ops_history_binding_target'").fetchone()

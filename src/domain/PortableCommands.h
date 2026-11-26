@@ -17,6 +17,8 @@ struct ExportPortable {
     std::vector<std::string> histories = {};
     bool sharing = false;
     std::shared_ptr<const std::atomic_bool> cancelled = {};
+    bool includePersonal = false;
+    bool includeUnclassified = false;
 };
 
 struct PortableOrderProposal {

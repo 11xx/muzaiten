@@ -36,6 +36,7 @@ constexpr auto inertExtKind = checkpointInertExtensionKind;
 constexpr auto occurrenceKind = "org.muzaiten.recovery-listen-occurrence/1";
 constexpr auto passageKind = "org.muzaiten.recovery-portable-passage/1";
 constexpr auto proposalKind = "org.muzaiten.recovery-portable-order-proposal/1";
+constexpr auto queueHintsKind = "org.muzaiten.recovery-queue-hints/1";
 constexpr auto queueKey = "org.muzaiten.recovery-queue.v1";
 constexpr std::string_view eventPrefix = "org.muzaiten.recovery-event-";
 
@@ -137,6 +138,38 @@ void restoreQueues(const Database &db, const PortableStop &stop)
             rows.integer(0), role, rows.integer(2), key, requiredText(*metadata, "name"), index, next,
             sourceKind, source, requiredText(*metadata, "source_name"), integer(*metadata, "saved_at"),
             ring, requiredText(*metadata, "radio_session"));
+    }
+}
+
+void restoreQueueHints(const Database &db, const Value &ext)
+{
+    if (textMember(ext, "class") != "private")
+        fail(CoreErrorCode::Rejected, "Invalid recovery queue hints class");
+    const auto playlistId = owner(ext, "playlist");
+    Query section(db, R"(SELECT p.playlist_rid FROM playlist p JOIN identity i ON i.rid=p.playlist_rid
+        WHERE i.public_id=?1 AND p.kind='queue')", playlistId);
+    if (!section.next())
+        fail(CoreErrorCode::Rejected, "Recovery queue hints have no held queue");
+    const auto playlistRow = section.integer(0);
+    const auto &payload = mapMember(ext, "value");
+    write(db, R"(DELETE FROM ops_queue_occurrence_hint WHERE occurrence_rid IN
+        (SELECT occurrence_rid FROM occurrence WHERE playlist_rid=?1))", playlistRow);
+    for (const auto &[rawKey, rawValue] : *get<Value::Map>(&payload)) {
+        const auto *occId = get<std::string>(&rawKey);
+        const auto *rawHints = get<Bytes>(&rawValue);
+        if (!occId || !rawHints)
+            fail(CoreErrorCode::Rejected, "Invalid recovery queue hint entry");
+        checkIdentity(*occId, "occurrence");
+        const auto decoded = decodeRecord(*rawHints);
+        if (!get<Value::Map>(&decoded))
+            fail(CoreErrorCode::Rejected, "Invalid recovery queue hint payload");
+        Query occ(db, R"(SELECT o.occurrence_rid FROM occurrence o JOIN identity i ON i.rid=o.occurrence_rid
+            WHERE o.playlist_rid=?1 AND i.public_id=?2)", playlistRow, *occId);
+        if (!occ.next()) continue;
+        const auto canonical = encodeRecord(decoded);
+        write(db, R"(INSERT INTO ops_queue_occurrence_hint VALUES(?1,?2)
+            ON CONFLICT(occurrence_rid) DO UPDATE SET body=excluded.body)",
+            occ.integer(0), ByteView(canonical));
     }
 }
 
@@ -2808,6 +2841,7 @@ void mergePriorPlaylistsAndQueues(const Database &db, const Database &priorCore,
     if (!hasTable(priorCore, "playlist")) return;
 
     const bool hasQueues = hasTable(priorCore, "ops_queue_doc");
+    const bool hasQueueHints = hasTable(priorCore, "ops_queue_occurrence_hint");
     const bool hasOrder = hasTable(priorCore, "ops_portable_order");
     Query playlists(priorCore, R"(SELECT p.playlist_rid,i.public_id,p.kind,p.retired,p.current_revision,p.updated_at,p.header
         FROM playlist p JOIN identity i ON i.rid=p.playlist_rid ORDER BY p.playlist_rid)");
@@ -2858,6 +2892,15 @@ void mergePriorPlaylistsAndQueues(const Database &db, const Database &priorCore,
                 write(db, "INSERT INTO occurrence VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
                     occRow, newRow, occurrences.integer(1), place, recRow, boundRow,
                     occurrences.text(5), rawOcc);
+                if (hasQueueHints) {
+                    Query hint(priorCore, R"(SELECT h.body FROM ops_queue_occurrence_hint h
+                        JOIN identity i ON i.rid=h.occurrence_rid WHERE i.public_id=?1)", occId);
+                    if (hint.next()) {
+                        write(db, R"(INSERT INTO ops_queue_occurrence_hint VALUES(?1,?2)
+                            ON CONFLICT(occurrence_rid) DO UPDATE SET body=excluded.body)",
+                            occRow, hint.bytes(0));
+                    }
+                }
             }
             Query history(priorCore, R"(SELECT seq,kind,record_id,body FROM playlist_history
                 WHERE playlist_rid=?1 ORDER BY seq)", priorRow);
@@ -3565,6 +3608,8 @@ void restoreCheckpointRecords(const Database &db, const PortableStage &stage, co
             if (textMember(ext, "class") != "private")
                 fail(CoreErrorCode::Rejected, "Invalid recovery inert extension class");
             restoreInertExtension(db, mapMember(ext, "value"));
+        } else if (kind == queueHintsKind) {
+            restoreQueueHints(db, ext);
         } else if (kind.starts_with(eventPrefix)) {
             restoreEvent(db, ext, mapMember(ext, "value"));
             changedHistory = true;

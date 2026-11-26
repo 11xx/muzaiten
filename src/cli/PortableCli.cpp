@@ -136,11 +136,26 @@ int runPortableImport(QStringList arguments, bool json)
 
 int runPortableExport(QStringList arguments, bool json)
 {
-    const bool sharing = arguments.removeAll(QStringLiteral("--sharing")) != 0;
     const auto usage = [&] {
         return printResult(IpcSocket::portableError({CoreErrorCode::Rejected,
-            "Usage: muzaitenctl export playlist ID FILE [--sharing], export history LISTENER FILE [--history ID ...] [--sharing], or export library FILE [--sharing]"}), json);
+            "Usage: muzaitenctl export playlist ID FILE [--sharing [--include personal|unclassified ...]], export history LISTENER FILE [--history ID ...] [--sharing [--include personal|unclassified ...]], or export library FILE [--sharing [--include personal|unclassified ...]]"}), json);
     };
+    const bool sharing = arguments.removeAll(QStringLiteral("--sharing")) != 0;
+    bool includePersonal = false;
+    bool includeUnclassified = false;
+    QStringList remaining;
+    for (int i = 0; i < arguments.size(); ++i) {
+        if (arguments[i] == QLatin1String("--include")) {
+            if (!sharing || i + 1 >= arguments.size()) return usage();
+            const auto cls = arguments[++i];
+            if (cls == QLatin1String("personal")) includePersonal = true;
+            else if (cls == QLatin1String("unclassified")) includeUnclassified = true;
+            else return usage();
+        } else {
+            remaining.push_back(arguments[i]);
+        }
+    }
+    arguments = std::move(remaining);
     if (arguments.isEmpty()) return usage();
     const auto kind = arguments.takeFirst();
     const bool playlist = kind == QLatin1String("playlist"), history = kind == QLatin1String("history");
@@ -149,7 +164,7 @@ int runPortableExport(QStringList arguments, bool json)
     const auto selection = playlist || history ? arguments.takeFirst() : QString{};
     const auto file = QFileInfo(arguments.takeFirst()).absoluteFilePath();
     ExportPortable output{playlist ? Carrier::Mzt : history ? Carrier::Mhm : Carrier::Mlb,
-        path(file), selection.toStdString(), {}, sharing};
+        path(file), selection.toStdString(), {}, sharing, {}, includePersonal, includeUnclassified};
     QJsonArray histories;
     while (history && !arguments.isEmpty() && arguments.front() == QLatin1String("--history") && arguments.size() >= 2) {
         arguments.removeFirst();
@@ -169,7 +184,9 @@ int runPortableExport(QStringList arguments, bool json)
         const QJsonObject args{{QStringLiteral("store_generation"), QString::fromStdString(selected->corePath().generationId().text())},
             {QStringLiteral("format"), playlist ? QStringLiteral("mzt") : history ? QStringLiteral("mhm") : QStringLiteral("mlb")},
             {QStringLiteral("file"), file}, {QStringLiteral("selection"), selection}, {QStringLiteral("histories"), histories},
-            {QStringLiteral("sharing"), sharing}};
+            {QStringLiteral("sharing"), sharing},
+            {QStringLiteral("include_personal"), includePersonal},
+            {QStringLiteral("include_unclassified"), includeUnclassified}};
         return printResult(request(socket, "portable-export", args), json);
     }
     if (socket.error() != QLocalSocket::ServerNotFoundError && socket.error() != QLocalSocket::ConnectionRefusedError)

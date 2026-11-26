@@ -2241,6 +2241,77 @@ os._exit(0)
         self.assertFalse(list(state.glob(".legacy-playback.sqlite.stage*")))
         self.assertTrue(json.loads(self.run_cli(prep.APP, "--check-storage", env=self.selected()).stdout)["ok"])
 
+    def test_occurrence_extensions_privacy_projection(self):
+        with prep.connect(self.data / "playlists.sqlite") as db, db:
+            db.execute("UPDATE playlist_items SET comment=?,query=?,source_text=?,external_id=? WHERE id=11",
+                       ("Personal adopted item note", "adopted private query", "adopted raw source", "ext-id-11"))
+            db.execute("UPDATE playlist_items SET status='multi',track_path=NULL,candidates=?,query=? WHERE id=12",
+                       (json.dumps(["/synthetic-media/cand-a.flac"]), "multi private query"))
+        receipt = self.prepare("privacy-projection")
+        self.cutover("confirm")
+        folder = self.data / "generations" / receipt["generation"]
+        core = folder / "core.sqlite"
+        with prep.connect(core) as db:
+            playlist_id = db.execute(
+                "SELECT i.public_id FROM playlist p JOIN identity i ON i.rid=p.playlist_rid WHERE p.kind='playlist'"
+            ).fetchone()[0]
+            occ_bodies = [row[0] for row in db.execute("SELECT body FROM occurrence")]
+            for raw in occ_bodies:
+                for forbidden in (b"/synthetic-media/", b"Personal adopted item note",
+                                  b"adopted private query", b"cand-a.flac"):
+                    self.assertNotIn(forbidden, raw)
+            comment_rows = db.execute("""SELECT a.state, r.body FROM annotation_key k
+                JOIN annotation_head h ON h.k=k.k JOIN annotation a ON a.rid=h.rid
+                JOIN record r ON r.rid=a.rid WHERE k.kind='comment/1'""").fetchall()
+            self.assertEqual(len(comment_rows), 1)
+            self.assertEqual(comment_rows[0][0], "set")
+            self.assertIn(b"Personal adopted item note", comment_rows[0][1])
+
+        # Export private MZT and project under unclassified-only and personal+unclassified.
+        priv_mzt = self.workspace / "adopted-private.mzt"
+        self.run_cli(prep.CTL, "--json", "export", "playlist", playlist_id, priv_mzt, env=self.selected())
+        native = Path(prep.CTL).with_name("mdm-conform")
+        if not native.exists():
+            native = Path(prep.CTL).parent / "musicdata" / "mdm-conform"
+        for label, flags, expect_comment in (
+            ("unclassified", ("--include", "unclassified"), False),
+            ("personal-unclassified", ("--include", "personal", "--include", "unclassified"), True),
+        ):
+            shared_mzt = self.workspace / f"adopted-shared-{label}.mzt"
+            self.run_cli(prep.CTL, "--json", "export", "playlist", playlist_id, shared_mzt,
+                         "--sharing", *flags, env=self.selected())
+            self.run_cli(native, shared_mzt)
+            dumped = [json.loads(line) for line in self.run_cli(
+                native, "dump", shared_mzt, "--profile", "muzaiten").stdout.splitlines()]
+            text_dump = json.dumps(dumped)
+            for forbidden in ("/synthetic-media/", "adopted private query", "multi private query",
+                              "adopted raw source", "cand-a.flac", "ext-id-11"):
+                self.assertNotIn(forbidden, text_dump, (label, forbidden))
+            for rec in dumped:
+                if "occurrence" in rec:
+                    legacy_ext = rec["occurrence"].get("extensions", {}).get("org.muzaiten.legacy-source.v1", {})
+                    self.assertNotIn("path", legacy_ext)
+                    self.assertNotIn("comment", legacy_ext)
+            if expect_comment:
+                comments = [r["annotation"] for r in dumped if "annotation" in r and r["annotation"]["kind"] == "comment/1"]
+                self.assertEqual(len(comments), 1)
+                self.assertEqual(comments[0]["value"], "Personal adopted item note")
+            else:
+                self.assertNotIn("Personal adopted item note", text_dump)
+
+            # Downstream projection of the private MZT must agree identically.
+            downstream = self.workspace / f"adopted-downstream-{label}.mzt"
+            self.run_cli(native, "project", priv_mzt, downstream, *flags)
+            self.run_cli(native, downstream)
+            down_dump = self.run_cli(native, "dump", downstream, "--profile", "muzaiten").stdout
+            for forbidden in ("/synthetic-media/", "adopted private query", "multi private query",
+                              "adopted raw source", "cand-a.flac", "ext-id-11"):
+                self.assertNotIn(forbidden, down_dump, (label, forbidden))
+            if expect_comment:
+                self.assertIn("Personal adopted item note", down_dump)
+            else:
+                self.assertNotIn("Personal adopted item note", down_dump)
+
 
 if __name__ == "__main__":
     unittest.main()

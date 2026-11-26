@@ -60,22 +60,50 @@ PlaylistOccurrenceInput playlistInput(const PlaylistItem &item, bool replaceMatc
             item.status == PlaylistItemStatus::Missing ? "missing" : "unresolved"));
         if (item.boundSourceId.isEmpty()) eraseMember(value, "bound_to");
         else setText(value, "bound_to", item.boundSourceId);
-        if (replaceMatch) eraseMember(value, "connection");
+        if (replaceMatch) {
+            eraseMember(value, "connection");
+            eraseMember(value, "source");
+        }
     }
     if (isNew && !item.sourceText.isEmpty()) setText(value, "text", item.sourceText);
 
-    if (!get<Value::Map>(member(value, "extensions"))) setMember(value, "extensions", object());
-    auto &extensions = *editMember(value, "extensions");
-    if (!get<Value::Map>(member(extensions, "org.muzaiten"))) setMember(extensions, "org.muzaiten", object());
-    auto &details = *editMember(extensions, "org.muzaiten");
-    setText(details, "comment", item.comment);
-    if (isNew || (replaceMatch && queryChanged)) setText(details, "query", item.query);
-    if (isNew) {
-        setText(details, "external_id", item.externalId);
-        setMember(details, "added_at", Value{static_cast<std::uint64_t>(std::max<qint64>(0, item.addedAt))});
+    // Keep private and personal data out of unclassified occurrence.extensions.
+    // On match replacement, also strip stale match-bound extension residue.
+    if (auto *extensions = editMember(value, "extensions"); extensions && get<Value::Map>(extensions)) {
+        if (replaceMatch) {
+            eraseMember(value, "extensions");
+        } else {
+            if (auto *details = editMember(*extensions, "org.muzaiten"); details && get<Value::Map>(details)) {
+                for (const auto key : {"comment", "query", "external_id", "added_at", "modified_at", "queue"})
+                    eraseMember(*details, key);
+                if (get<Value::Map>(details)->empty()) eraseMember(*extensions, "org.muzaiten");
+            }
+            if (auto *legacy = editMember(*extensions, "org.muzaiten.legacy-source.v1");
+                legacy && get<Value::Map>(legacy)) {
+                eraseMember(*legacy, "path");
+                eraseMember(*legacy, "comment");
+                if (get<Value::Map>(legacy)->empty()) eraseMember(*extensions, "org.muzaiten.legacy-source.v1");
+            }
+            eraseMember(*extensions, "org.muzaiten.legacy-occurrence");
+            eraseMember(*extensions, "org.muzaiten.queue");
+            if (get<Value::Map>(extensions)->empty()) eraseMember(value, "extensions");
+        }
     }
-    setMember(details, "modified_at", Value{static_cast<std::uint64_t>(QDateTime::currentSecsSinceEpoch())});
-    return {encodeRecord(value)};
+
+    PlaylistOccurrencePrivateMetadata meta;
+    if (isNew || (replaceMatch && queryChanged)) meta.query = item.query.toStdString();
+    if (isNew) {
+        if (!item.externalId.isEmpty()) meta.externalId = item.externalId.toStdString();
+        meta.addedAt = std::max<qint64>(0, item.addedAt);
+    }
+    meta.modifiedAt = QDateTime::currentSecsSinceEpoch();
+    meta.clearCandidates = replaceMatch;
+
+    return {
+        encodeRecord(value),
+        item.comment.toStdString(),
+        std::move(meta),
+    };
 }
 
 QString representablePath(std::string_view native)

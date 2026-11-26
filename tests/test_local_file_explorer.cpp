@@ -600,6 +600,7 @@ private slots:
     void playerBarPersonalEditsSurviveFrontierAdvances();
     void remoteMetadataRedaction();
     void coreHistoryDesktop();
+    void sharingPrivacyOccurrenceExtensions();
 };
 
 void LocalFileExplorerTest::selectedDesktopJourney()
@@ -2374,11 +2375,18 @@ void LocalFileExplorerTest::selectedSearch()
             return core ? core->playlistOccurrences(playlistId) : domain::CoreResult<std::vector<domain::CorePlaylistOccurrence>>{};
         };
         QTRY_VERIFY([&] {
-            auto rows = savedItems();
-            if (!rows || rows->empty()) return false;
-            using muzaiten::musicdata::member;
-            const auto *details = member(member(rows->front().body, "extensions"), "org.muzaiten");
-            return details && muzaiten::musicdata::textMember(*details, "comment") == "Occurrence comment";
+            auto core = domain::CoreStore::open(*selected);
+            if (!core) return false;
+            bool matched = false;
+            bool leaked = false;
+            const auto visited = core->visitPlaylistEditorRows(playlistId, [&](const domain::PlaylistEditorRow &row) {
+                if (row.place != 0) return;
+                const auto body = muzaiten::musicdata::decodeRecord(row.body);
+                const auto *details = muzaiten::musicdata::member(muzaiten::musicdata::member(body, "extensions"), "org.muzaiten");
+                if (details && muzaiten::musicdata::member(*details, "comment")) leaked = true;
+                matched = row.comment && *row.comment == "Occurrence comment";
+            }, {});
+            return visited && matched && !leaked;
         }());
         const auto editedRow = itemTable->currentIndex().row();
         QVERIFY(editedRow >= 0);
@@ -2926,16 +2934,24 @@ void LocalFileExplorerTest::playlistOriginalCandidates()
     QTRY_VERIFY([&] {
         const auto core = domain::CoreStore::open(*desktop.client()->environment().localCatalogue);
         if (!core) return false;
-        const auto rows = core->playlistOccurrences(playlistId.toStdString());
-        if (!rows || rows->size() != 1) return false;
-        const auto &row = rows->front();
-        const auto *details = md::member(md::member(row.body, "extensions"), "org.muzaiten");
-        return row.place == 0 && md::textMember(row.body, "id") == occurrenceId.toStdString()
-            && md::textMember(row.body, "bound_to") == approved.localFile->id.toStdString()
-            && md::textMember(row.body, "recording") == approved.localCatalogue->recording.toStdString()
-            && md::textMember(row.body, "text") == unresolved.sourceText.toStdString()
-            && details && md::textMember(*details, "query") == newQuery.toStdString()
-            && md::textMember(*details, "comment") == unresolved.comment.toStdString();
+        int count = 0;
+        bool ok = false;
+        const auto visited = core->visitPlaylistEditorRows(playlistId.toStdString(), [&](const domain::PlaylistEditorRow &row) {
+            ++count;
+            const auto body = md::decodeRecord(row.body);
+            const auto *ext = md::member(body, "extensions");
+            const auto metaEv = row.editorMetadata.empty() ? md::Value{} : md::decodeRecord(row.editorMetadata);
+            const auto *metaVal = md::member(metaEv, "value");
+            ok = row.place == 0 && md::textMember(body, "id") == occurrenceId.toStdString()
+                && md::textMember(body, "bound_to") == approved.localFile->id.toStdString()
+                && md::textMember(body, "recording") == approved.localCatalogue->recording.toStdString()
+                && md::textMember(body, "text") == unresolved.sourceText.toStdString()
+                && ext == nullptr
+                && md::textMember(metaEv, "class") == "private"
+                && metaVal && md::textMember(*metaVal, "query") == newQuery.toStdString()
+                && row.comment && *row.comment == unresolved.comment.toStdString();
+        }, {});
+        return visited && count == 1 && ok;
     }());
     QCOMPARE(desktop.client()->snapshot().queue.resetSerial, queueBefore.resetSerial);
     QCOMPARE(desktop.client()->snapshot().queue.currentIndex, queueBefore.currentIndex);
@@ -3026,6 +3042,411 @@ void LocalFileExplorerTest::coreQueueParity()
     SettingsStore legacy(stores.settings(false).path());
     for (const auto &key : {u"queue.state"_s, u"queue.cursor"_s, u"queue.snapshots"_s})
         QCOMPARE(legacy.setting(key, u"absent"_s), u"absent"_s);
+}
+
+void LocalFileExplorerTest::sharingPrivacyOccurrenceExtensions()
+{
+    namespace md = muzaiten::musicdata;
+    const auto previous = qgetenv("MUZAITEN_STATE_ROOT");
+    const auto previousGen = qgetenv("MUZAITEN_STORE_GENERATION");
+    const QScopeGuard restoreEnv([previous, previousGen] {
+        qputenv("MUZAITEN_STATE_ROOT", previous);
+        if (previousGen.isNull()) qunsetenv("MUZAITEN_STORE_GENERATION");
+        else qputenv("MUZAITEN_STORE_GENERATION", previousGen);
+    });
+    QTemporaryDir state;
+    QTemporaryDir media;
+    QTemporaryDir exports;
+    QVERIFY(state.isValid() && media.isValid() && exports.isValid());
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+    const auto profile = StoreGeneration::select().profile();
+    const auto generation = domain::GenerationId::mint();
+    QVERIFY(initializePair(profile, generation));
+    qputenv("MUZAITEN_STORE_GENERATION", QByteArray::fromStdString(generation.text()));
+
+    const auto root = media.filePath(u"SecretPrivateLibrary"_s);
+    QVERIFY(QDir().mkpath(root));
+    const auto first = root + u"/alpha-private.wav"_s;
+    const auto second = root + u"/beta-private.wav"_s;
+    QVERIFY(taggedAudio(first, nullptr, "Alpha Song", "1/2", "1/1"));
+    QVERIFY(taggedAudio(second, nullptr, "Beta Song", "2/2", "1/1"));
+
+    const auto corePath = domain::CorePath::checked(profile, generation);
+    QVERIFY(corePath.has_value());
+    const auto factory = [] { return new RuntimeTest::InertPlayback; };
+
+    QString playlistId, occId, recA, fileA, recB, fileB;
+    const auto extConn = QString::fromStdString(md::TypeId::mint("connection").format());
+    const auto extListing = QString::fromStdString(md::TypeId::mint("listing").format());
+    {
+        NavigationFixture desktop(factory, RuntimeHost::Mode::Threaded);
+        QVERIFY(desktop.start({}, 10000, &generation));
+        desktop.client()->post([root](AppCore &core) { core.database()->saveScanRoot(scanRoot(root)); });
+        QVERIFY(desktop.drain());
+        QVERIFY(awaitScan(desktop, root));
+        QTRY_VERIFY([&] {
+            const auto core = domain::CoreStore::open(*corePath);
+            if (!core) return false;
+            auto lookup = [&](const QString &filePath, QString &recOut, QString &fileOut) {
+                const auto ok = core->visitCapturedLocalFile(QFile::encodeName(filePath).toStdString(), std::nullopt,
+                    [&](const domain::LocalDirectoryFile &f) {
+                        if (!f.recording.empty()) {
+                            recOut = QString::fromUtf8(f.recording.data(), static_cast<qsizetype>(f.recording.size()));
+                            fileOut = QString::fromUtf8(f.id.data(), static_cast<qsizetype>(f.id.size()));
+                        }
+                    });
+                return ok && !recOut.isEmpty() && !fileOut.isEmpty();
+            };
+            return lookup(first, recA, fileA) && lookup(second, recB, fileB);
+        }());
+
+        // 1. Create playlist item with comment, query, external_id via LocalCatalogue::playlistInput.
+        PlaylistItem created;
+        created.recordingId = recA;
+        created.boundSourceId = fileA;
+        created.titleSnapshot = u"Alpha Song"_s;
+        created.artistSnapshot = u"Alpha Artist"_s;
+        created.albumSnapshot = u"Alpha Album"_s;
+        created.durationMs = 250;
+        created.status = PlaylistItemStatus::Matched;
+        created.comment = u"Personal editor note"_s;
+        created.query = u"private search query"_s;
+        created.externalId = u"ext-42"_s;
+        created.sourceText = u"Raw import text"_s;
+        QObject ctx;
+        QString err;
+        desktop.client()->submitPlaylist(&ctx, {domain::CreatePlaylist{
+            .name = "Privacy List", .description = "Public description",
+            .occurrences = {LocalCatalogue::playlistInput(created)}}},
+            [&](QString pid, QStringList ids, QString failure) {
+                playlistId = std::move(pid);
+                occId = ids.value(0);
+                err = std::move(failure);
+            });
+        QTRY_VERIFY(!playlistId.isEmpty() || !err.isEmpty());
+        QVERIFY2(err.isEmpty(), qPrintable(err));
+        QVERIFY(!occId.isEmpty());
+
+        // Verify clean occurrence.extensions and proper sidecar storage.
+        {
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core.has_value());
+            bool verified = false;
+            QVERIFY(core->visitPlaylistEditorRows(playlistId.toStdString(), [&](const domain::PlaylistEditorRow &r) {
+                const auto body = md::decodeRecord(r.body);
+                QCOMPARE(md::member(body, "extensions"), nullptr);
+                QVERIFY(r.comment && *r.comment == "Personal editor note");
+                QVERIFY(!r.editorMetadata.empty());
+                const auto ev = md::decodeRecord(r.editorMetadata);
+                QCOMPARE(md::textMember(ev, "class"), std::string_view("private"));
+                const auto *val = md::member(ev, "value");
+                QVERIFY(val != nullptr);
+                QCOMPARE(md::textMember(*val, "query"), std::string_view("private search query"));
+                QCOMPARE(md::textMember(*val, "external_id"), std::string_view("ext-42"));
+                verified = true;
+            }, {}).has_value());
+            QVERIFY(verified);
+        }
+
+        // 2. Simulate a pre-fix legacy occurrence body carrying leaked path, comment, query, queue hints,
+        //    foreign match-bound residue, and stale source.
+        QByteArray pollutedBody;
+        {
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core.has_value());
+            const auto rows = core->playlistOccurrences(playlistId.toStdString());
+            QVERIFY(rows && rows->size() == 1);
+            auto body = md::decodeRecord(md::encodeRecord(rows->front().body));
+            auto legacySrc = md::object();
+            md::setMember(legacySrc, "row", md::Value{std::uint64_t{11}});
+            md::setMember(legacySrc, "ordinal", md::Value{std::uint64_t{0}});
+            md::setMember(legacySrc, "status", md::stringValue("matched"));
+            md::setMember(legacySrc, "path", md::stringValue("/secret/legacy/dir/song.flac"));
+            md::setMember(legacySrc, "comment", md::stringValue("stale legacy comment"));
+            auto legacyOcc = md::object();
+            md::setMember(legacyOcc, "path", md::stringValue("/secret/legacy/dir/song.flac"));
+            auto qExt = md::object();
+            md::setMember(qExt, "parentDir", md::stringValue("/secret/parent"));
+            md::setMember(qExt, "local_hint", md::stringValue("/secret/hint.flac"));
+            md::setMember(qExt, "media_uri", md::stringValue("muzaiten-ext:ext/item"));
+            auto muzExt = md::object();
+            md::setMember(muzExt, "comment", md::stringValue("stale ext comment"));
+            md::setMember(muzExt, "query", md::stringValue("stale ext query"));
+            md::setMember(muzExt, "external_id", md::stringValue("stale-ext"));
+            md::setMember(muzExt, "queue", std::move(qExt));
+            auto foreign = md::object();
+            md::setMember(foreign, "raw", md::stringValue("foreign-match-residue"));
+            auto exts = md::object();
+            md::setMember(exts, "org.muzaiten.legacy-source.v1", std::move(legacySrc));
+            md::setMember(exts, "org.muzaiten.legacy-occurrence", std::move(legacyOcc));
+            md::setMember(exts, "org.muzaiten", std::move(muzExt));
+            md::setMember(exts, "foreign.matcher.v1", std::move(foreign));
+            md::setMember(body, "extensions", std::move(exts));
+            auto src = md::object();
+            md::setMember(src, "remark", md::stringValue("stale source remark"));
+            md::setMember(body, "source", std::move(src));
+            const auto enc = md::encodeRecord(body);
+            pollutedBody = QByteArray(reinterpret_cast<const char *>(enc.data()), static_cast<qsizetype>(enc.size()));
+        }
+
+        // Comment edit (replaceMatch=false) must scrub private/personal extension keys while keeping non-private coords.
+        PlaylistItem commentEdit = created;
+        commentEdit.occurrenceId = occId;
+        commentEdit.coreBody = pollutedBody;
+        commentEdit.comment = u"Updated personal note"_s;
+        bool updated = false;
+        desktop.client()->submitPlaylist(&ctx, {domain::UpdatePlaylistOccurrence{
+            playlistId.toStdString(), occId.toStdString(), LocalCatalogue::playlistInput(commentEdit, false, false)}},
+            [&](QString, QStringList, QString failure) { err = std::move(failure); updated = true; });
+        QTRY_VERIFY(updated);
+        QVERIFY2(err.isEmpty(), qPrintable(err));
+        {
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core.has_value());
+            const auto rows = core->playlistOccurrences(playlistId.toStdString());
+            QVERIFY(rows && rows->size() == 1);
+            const auto raw = md::encodeRecord(rows->front().body);
+            const QByteArray bytes(reinterpret_cast<const char *>(raw.data()), static_cast<qsizetype>(raw.size()));
+            for (const char *forbidden : {"/secret/", "stale legacy comment", "stale ext comment",
+                                          "stale ext query", "parentDir", "local_hint", "media_uri",
+                                          "org.muzaiten.legacy-occurrence"}) {
+                QVERIFY2(!bytes.contains(forbidden), forbidden);
+            }
+            const auto *legacy = md::member(md::member(rows->front().body, "extensions"), "org.muzaiten.legacy-source.v1");
+            QVERIFY(legacy != nullptr);
+            QVERIFY(md::member(*legacy, "row") != nullptr);
+            QCOMPARE(md::member(*legacy, "path"), nullptr);
+            QCOMPARE(md::member(*legacy, "comment"), nullptr);
+        }
+
+        // Match replacement (replaceMatch=true) must strip ALL stale match-bound extension residue and source.
+        PlaylistItem matchEdit = commentEdit;
+        matchEdit.recordingId = recB;
+        matchEdit.boundSourceId = fileB;
+        matchEdit.titleSnapshot = u"Beta Song"_s;
+        matchEdit.artistSnapshot = u"Beta Artist"_s;
+        matchEdit.albumSnapshot = u"Beta Album"_s;
+        matchEdit.query = u"replaced private query"_s;
+        matchEdit.coreBody = pollutedBody;
+        updated = false;
+        desktop.client()->submitPlaylist(&ctx, {domain::UpdatePlaylistOccurrence{
+            playlistId.toStdString(), occId.toStdString(), LocalCatalogue::playlistInput(matchEdit, true, true)}},
+            [&](QString, QStringList, QString failure) { err = std::move(failure); updated = true; });
+        QTRY_VERIFY(updated);
+        QVERIFY2(err.isEmpty(), qPrintable(err));
+        {
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core.has_value());
+            bool ok = false;
+            QVERIFY(core->visitPlaylistEditorRows(playlistId.toStdString(), [&](const domain::PlaylistEditorRow &r) {
+                const auto body = md::decodeRecord(r.body);
+                QCOMPARE(md::member(body, "extensions"), nullptr);
+                QCOMPARE(md::member(body, "source"), nullptr);
+                QCOMPARE(md::textMember(body, "recording"), recB.toStdString());
+                QVERIFY(r.comment && *r.comment == "Updated personal note");
+                const auto ev = md::decodeRecord(r.editorMetadata);
+                QCOMPARE(md::textMember(*md::member(ev, "value"), "query"), std::string_view("replaced private query"));
+                ok = true;
+            }, {}).has_value());
+            QVERIFY(ok);
+        }
+
+        // 3. Playlist-backed queue mirror append + standalone queue save must keep private hints out of extensions.
+        Track localTrack;
+        localTrack.path = first;
+        localTrack.parentDir = root;
+        localTrack.filename = u"alpha-private.wav"_s;
+        localTrack.title = u"Alpha Song"_s;
+        localTrack.artistName = u"Alpha Artist"_s;
+        localTrack.albumTitle = u"Alpha Album"_s;
+        localTrack.durationMs = 250;
+        localTrack.localCatalogue = LocalCatalogueIdentity{recA, recA, {}, {}, {}};
+        localTrack.localFile = LocalFileIdentity{fileA, 1, {}};
+
+        Track extTrack;
+        extTrack.path = u"muzaiten-ext:test.provider/track-99"_s;
+        extTrack.title = u"Remote Song"_s;
+        extTrack.artistName = u"Remote Artist"_s;
+        extTrack.albumTitle = u"Remote Album"_s;
+        extTrack.durationMs = 300;
+        extTrack.extensionConnectionId = extConn;
+        extTrack.extensionListingId = extListing;
+        extTrack.extensionArtworkRef = u"secret-art-ref"_s;
+        extTrack.extensionArtworkSha256 = QString(64, u'a');
+        extTrack.sourceAttribution = u"secret-provider-attribution"_s;
+
+        desktop.client()->post([playlistId, localTrack, extTrack](AppCore &runtime) {
+            runtime.queueSession()->setQueueIdentity(u"mirror-q"_s, u"playlist"_s, 1, u"Privacy List"_s, playlistId);
+            runtime.player()->appendTracks({localTrack, extTrack});
+        });
+        QTRY_VERIFY([&] {
+            const auto core = domain::CoreStore::open(*corePath);
+            if (!core) return false;
+            const auto rows = core->playlistOccurrences(playlistId.toStdString());
+            return rows && rows->size() == 3;
+        }());
+        {
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core.has_value());
+            const auto rows = core->playlistOccurrences(playlistId.toStdString());
+            QVERIFY(rows && rows->size() == 3);
+            for (const auto &row : *rows) {
+                QCOMPARE(md::member(row.body, "extensions"), nullptr);
+                const auto raw = md::encodeRecord(row.body);
+                const QByteArray bytes(reinterpret_cast<const char *>(raw.data()), static_cast<qsizetype>(raw.size()));
+                for (const char *forbidden : {"SecretPrivateLibrary", "parentDir", "local_hint",
+                                              "media_uri", "muzaiten-ext:", "secret-art-ref",
+                                              "secret-provider-attribution", "extension_connection", "extension_listing"}) {
+                    QVERIFY2(!bytes.contains(forbidden), forbidden);
+                }
+            }
+        }
+
+        // Now save current queue & named queue and verify private hints live in ops_queue_occurrence_hint, not extensions.
+        desktop.client()->post([](AppCore &runtime) {
+            runtime.queueSession()->markQueueAsSpontaneous();
+            runtime.queueSession()->saveQueueState();
+            runtime.queueSession()->saveCurrentQueueAs(u"Privacy Saved Queue"_s);
+        });
+        QTRY_VERIFY([&] {
+            const auto core = domain::CoreStore::open(*corePath);
+            if (!core) return false;
+            const auto cur = core->currentQueue();
+            const auto saved = core->savedQueues();
+            return cur && *cur && (*cur)->occurrences.size() == 2 && saved && !saved->empty();
+        }());
+        {
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core.has_value());
+            const auto cur = core->currentQueue();
+            QVERIFY(cur && *cur && (*cur)->occurrences.size() == 2);
+            for (const auto &row : (*cur)->occurrences) {
+                const auto raw = md::encodeRecord(row.body);
+                const QByteArray bytes(reinterpret_cast<const char *>(raw.data()), static_cast<qsizetype>(raw.size()));
+                for (const char *forbidden : {"SecretPrivateLibrary", "parentDir", "local_hint",
+                                              "media_uri", "muzaiten-ext:", "secret-art-ref",
+                                              "secret-provider-attribution", "extension_connection", "extension_listing"}) {
+                    QVERIFY2(!bytes.contains(forbidden), forbidden);
+                }
+            }
+            const auto &extHints = (*cur)->occurrences.at(1).privateHints;
+            QCOMPARE(md::textMember(extHints, "media_uri"), std::string_view("muzaiten-ext:test.provider/track-99"));
+            QCOMPARE(md::textMember(extHints, "extension_connection"), extConn.toStdString());
+            QCOMPARE(md::textMember(extHints, "artwork_ref"), std::string_view("secret-art-ref"));
+            const auto &localHints = (*cur)->occurrences.at(0).privateHints;
+            QCOMPARE(md::textMember(localHints, "local_hint"), QFile::encodeName(first).toStdString());
+        }
+
+        QVERIFY(desktop.shutdown());
+    }
+
+    // 4. Export private MZT and project under unclassified-only and personal+unclassified via muzaitenctl & mdm-conform.
+    const auto binDir = QFileInfo(QCoreApplication::applicationFilePath()).dir().filePath(u".."_s);
+    const auto ctl = QDir::cleanPath(binDir + u"/muzaitenctl"_s);
+    const auto conform = QDir::cleanPath(binDir + u"/mdm-conform"_s);
+    QVERIFY(QFileInfo::exists(ctl) && QFileInfo::exists(conform));
+    const auto runTool = [](const QString &program, const QStringList &args) -> QByteArray {
+        QProcess proc;
+        proc.start(program, args);
+        if (!proc.waitForFinished(30000) || proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) {
+            qWarning() << program << args << "failed:" << proc.exitCode() << proc.readAllStandardOutput() << proc.readAllStandardError();
+            return {};
+        }
+        return proc.readAllStandardOutput();
+    };
+
+    const auto privMzt = exports.filePath(u"privacy-list.mzt"_s);
+    QVERIFY(!runTool(ctl, {u"--json"_s, u"export"_s, u"playlist"_s, playlistId, privMzt}).isEmpty());
+    QVERIFY(!runTool(conform, {privMzt}).isEmpty());
+
+    for (const bool withPersonal : {false, true}) {
+        const QString suffix = withPersonal ? u"personal-unclassified"_s : u"unclassified"_s;
+        const auto outMzt = exports.filePath(u"shared-"_s + suffix + u".mzt"_s);
+        QStringList args{u"--json"_s, u"export"_s, u"playlist"_s, playlistId, outMzt, u"--sharing"_s,
+            u"--include"_s, u"unclassified"_s};
+        if (withPersonal) args << u"--include"_s << u"personal"_s;
+        QVERIFY(!runTool(ctl, args).isEmpty());
+        QVERIFY(!runTool(conform, {outMzt}).isEmpty());
+        const auto dump = runTool(conform, {u"dump"_s, outMzt, u"--profile"_s, u"muzaiten"_s});
+        QVERIFY(!dump.isEmpty());
+        for (const char *forbidden : {"SecretPrivateLibrary", "alpha-private.wav", "beta-private.wav",
+                                      "replaced private query", "private search query", "ext-42",
+                                      "muzaiten-ext:", "secret-art-ref", "secret-provider-attribution",
+                                      "foreign-match-residue", "stale source remark", "parentDir", "local_hint"}) {
+            QVERIFY2(!dump.contains(forbidden), forbidden);
+        }
+        QVERIFY(!dump.contains(extConn.toUtf8()));
+        QVERIFY(!dump.contains(extListing.toUtf8()));
+        if (withPersonal) {
+            QVERIFY(dump.contains("Updated personal note"));
+            QVERIFY(dump.contains("\"comment/1\""));
+        } else {
+            QVERIFY(!dump.contains("Updated personal note"));
+        }
+    }
+
+    // 5. Checkpoint advance + restore preserves queue private hints and comment/1 annotations.
+    const auto ckptDir = exports.filePath(u"ckpt"_s);
+    const auto restoreParent = exports.filePath(u"restore-parent"_s);
+    QVERIFY(QDir().mkpath(ckptDir) && QDir().mkpath(restoreParent));
+    QFile::setPermissions(ckptDir, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    QFile::setPermissions(restoreParent, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    const auto ckptJson = QJsonDocument::fromJson(runTool(ctl, {u"checkpoint"_s, u"advance"_s, ckptDir})).object();
+    QVERIFY(!ckptJson.isEmpty());
+    const auto seg = ckptJson.value(u"segments"_s).toArray().last().toObject();
+    const auto restoredDir = restoreParent + u"/restored"_s;
+    QVERIFY(!runTool(ctl, {u"checkpoint"_s, u"restore"_s, ckptDir,
+        ckptJson.value(u"installation"_s).toString(), ckptJson.value(u"core_origin"_s).toString(),
+        ckptJson.value(u"history_origin"_s).toString(), seg.value(u"generation"_s).toString(),
+        seg.value(u"sha256"_s).toString(), restoredDir, u"restore-hints"_s, u"--own-library"_s}).isEmpty());
+    {
+        qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(restoredDir));
+        qputenv("MUZAITEN_STORE_GENERATION", "selected");
+        const auto restoredSel = StoreGeneration::select().selectedCore();
+        QVERIFY(restoredSel != nullptr);
+        const auto core = domain::CoreStore::open(*restoredSel);
+        QVERIFY(core.has_value());
+        const auto cur = core->currentQueue();
+        QVERIFY(cur && *cur && (*cur)->occurrences.size() == 2);
+        QCOMPARE(md::textMember((*cur)->occurrences.at(1).privateHints, "media_uri"),
+                 std::string_view("muzaiten-ext:test.provider/track-99"));
+        bool commentRestored = false;
+        QVERIFY(core->visitPlaylistEditorRows(playlistId.toStdString(), [&](const domain::PlaylistEditorRow &r) {
+            if (r.place == 0 && r.comment && *r.comment == "Updated personal note") commentRestored = true;
+        }, {}).has_value());
+        QVERIFY(commentRestored);
+    }
+
+    // 6. Retiring a playlist with occurrence-subject comment/1 + playlist-item/1 must keep
+    //    export library (MLB) and checkpoint advance+restore MLB-CLOSURE valid.
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+    qputenv("MUZAITEN_STORE_GENERATION", QByteArray::fromStdString(generation.text()));
+    {
+        NavigationFixture desktop(factory, RuntimeHost::Mode::Threaded);
+        QVERIFY(desktop.start({}, 10000, &generation));
+        QObject ctx;
+        bool retired = false;
+        QString err;
+        desktop.client()->submitPlaylist(&ctx, {domain::UpdatePlaylist{playlistId.toStdString(), {}, {}, true}},
+            [&](QString, QStringList, QString failure) { err = std::move(failure); retired = true; });
+        QTRY_VERIFY(retired);
+        QVERIFY2(err.isEmpty(), qPrintable(err));
+        QVERIFY(desktop.shutdown());
+    }
+    const auto retiredLib = exports.filePath(u"retired-library.mlb"_s);
+    QVERIFY(!runTool(ctl, {u"--json"_s, u"export"_s, u"library"_s, retiredLib}).isEmpty());
+    QVERIFY(!runTool(conform, {retiredLib}).isEmpty());
+    const auto freshCkpt = exports.filePath(u"ckpt-retired"_s);
+    QVERIFY(QDir().mkpath(freshCkpt));
+    QFile::setPermissions(freshCkpt, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    const auto retiredCkpt = QJsonDocument::fromJson(runTool(ctl, {u"checkpoint"_s, u"advance"_s, freshCkpt})).object();
+    QVERIFY(!retiredCkpt.isEmpty());
+    const auto rSeg = retiredCkpt.value(u"segments"_s).toArray().last().toObject();
+    const auto restoredRetired = restoreParent + u"/restored-retired"_s;
+    QVERIFY(!runTool(ctl, {u"checkpoint"_s, u"restore"_s, freshCkpt,
+        retiredCkpt.value(u"installation"_s).toString(), retiredCkpt.value(u"core_origin"_s).toString(),
+        retiredCkpt.value(u"history_origin"_s).toString(), rSeg.value(u"generation"_s).toString(),
+        rSeg.value(u"sha256"_s).toString(), restoredRetired, u"restore-retired"_s, u"--own-library"_s}).isEmpty());
 }
 
 namespace {

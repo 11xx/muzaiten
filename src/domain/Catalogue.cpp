@@ -373,7 +373,15 @@ void Admission::indexRevision(RecordKind kind, RowId rid, const Value &body, boo
             fail(CoreErrorCode::Unheld, "MZT same-as requires a held endpoint");
         principal("run");
         const auto privateId = textMember(body, "private_derived");
-        const auto privateRow = relation == "same-as" && !privateId.empty() ? identityRow(db, privateId) : std::nullopt;
+        std::optional<RowId> privateRow;
+        if (!privateId.empty()) {
+            if (privateId == textMember(body, "from"))
+                privateRow = from;
+            else if (to && privateId == term)
+                privateRow = *to;
+            else
+                privateRow = intern(privateId, prefix(privateId));
+        }
         write(db, R"(INSERT INTO link_key(from_rid,relation,to_term,to_rid) VALUES(?1,?2,?3,?4)
             ON CONFLICT(from_rid,relation,to_term) DO NOTHING)", from, relation, term, to);
         Query row(db, "SELECT k FROM link_key WHERE from_rid=?1 AND relation=?2 AND to_term=?3",
@@ -389,7 +397,12 @@ void Admission::indexRevision(RecordKind kind, RowId rid, const Value &body, boo
                 privateRow, static_cast<RowId>(privateDerived(body)), rid);
         }
     } else {
-        const auto subject = participant(textMember(body, "subject"), false, true);
+        const auto subjectId = textMember(body, "subject");
+        const auto subjectType = prefix(subjectId);
+        const auto subject = !coreCatalogueOwnerKind(subjectType) && source.verifiedDocument
+            && !oneOf(subjectType, "history|listen")
+            ? intern(subjectId, subjectType)
+            : participant(subjectId, false, true);
         const auto listener = principal("listener");
         const auto annotationKind = textMember(body, "kind");
         references(kind, body);

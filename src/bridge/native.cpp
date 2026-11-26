@@ -139,6 +139,9 @@ bool carrierOnly(const Named &record)
     using enum RecordKind;
     if (record.kind == Evidence && textMember(record.body, "subject").starts_with("annotation_"))
         return true;
+    if ((record.kind == Evidence || record.kind == Annotation)
+        && textMember(record.body, "subject").starts_with("occurrence_"))
+        return true;
     switch (record.kind) {
     case Section: case Occurrence: case Former: case Version: case Revision: case Trace:
     case Baseline: case Proposal: case Binding: return true;

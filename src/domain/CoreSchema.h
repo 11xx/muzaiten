@@ -25,7 +25,13 @@ inline constexpr int portableSchemaVersion = 17;
 inline constexpr int portableProvenanceSchemaVersion = 18;
 inline constexpr int restoreProposalSchemaVersion = 19;
 inline constexpr int genreSettingsSchemaVersion = 20;
-inline constexpr int schemaVersion = genreSettingsSchemaVersion;
+inline constexpr int privateDerivedIndexSchemaVersion = 21;
+inline constexpr int schemaVersion = privateDerivedIndexSchemaVersion;
+
+inline constexpr auto queueHintSchema = R"(CREATE TABLE ops_queue_occurrence_hint(
+    occurrence_rid INTEGER PRIMARY KEY REFERENCES occurrence,
+    body BLOB NOT NULL
+))";
 
 inline constexpr auto genreSettingsSchema = R"(CREATE TABLE ops_genre_settings(
     singleton INTEGER PRIMARY KEY CHECK(singleton=1),

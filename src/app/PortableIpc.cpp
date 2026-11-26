@@ -94,9 +94,15 @@ QJsonObject AppCore::handlePortableIpc(const QString &command, const QJsonObject
             || selection.size() > 128 || histories.size() > 128
             || (kind != QLatin1String("mzt") && kind != QLatin1String("mhm") && kind != QLatin1String("mlb")))
             return error(CoreErrorCode::Rejected, "Invalid portable export selection");
+        const bool sharing = args.value(QStringLiteral("sharing")).toBool();
+        const bool includePersonal = args.value(QStringLiteral("include_personal")).toBool();
+        const bool includeUnclassified = args.value(QStringLiteral("include_unclassified")).toBool();
+        if (!sharing && (includePersonal || includeUnclassified))
+            return error(CoreErrorCode::Rejected, "Sharing options require sharing export");
         ExportPortable output{kind == QLatin1String("mzt") ? Carrier::Mzt
             : kind == QLatin1String("mhm") ? Carrier::Mhm : Carrier::Mlb,
-            path(file), selection.toStdString(), {}, args.value(QStringLiteral("sharing")).toBool()};
+            path(file), selection.toStdString(), {}, sharing, {},
+            includePersonal, includeUnclassified};
         for (const auto &value : histories) {
             if (value.toString().isEmpty() || value.toString().size() > 128)
                 return error(CoreErrorCode::Rejected, "Invalid portable history selection");

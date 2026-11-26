@@ -171,15 +171,25 @@ CoreResult<QJsonObject> occurrenceJsonFromCore(const CorePlaylistOccurrence &row
 {
     const Value &body = row.body;
     const Value *qFields = member(member(member(body, "extensions"), "org.muzaiten"), "queue");
+    const Value *qHints = get<Value::Map>(&row.privateHints) ? &row.privateHints : nullptr;
+    const auto hintText = [&](std::string_view key) {
+        if (const auto value = coreText(qHints, key); !value.isEmpty()) return value;
+        return coreText(qFields, key);
+    };
+    const auto hintUint = [&](std::string_view key) -> const std::uint64_t * {
+        if (const auto *n = get<std::uint64_t>(member(qHints, key))) return n;
+        return get<std::uint64_t>(member(qFields, key));
+    };
     const QString id = coreText(&body, "id");
     const QString recording = coreText(&body, "recording");
     const QString boundTo = coreText(&body, "bound_to");
-    const QString extField = coreText(qFields, "extension");
-    const QString connField = coreText(qFields, "extension_connection");
-    const QString mediaUri = coreText(qFields, "media_uri");
-    const QString listingField = coreText(qFields, "extension_listing");
+    const QString extField = hintText("extension");
+    const QString nativeConn = coreText(&body, "connection");
+    const QString connField = !nativeConn.isEmpty() ? nativeConn : hintText("extension_connection");
+    const QString mediaUri = hintText("media_uri");
+    const QString listingField = hintText("extension_listing");
     const QString effectiveListing = boundTo.startsWith(u"listing_"_s) ? boundTo : listingField;
-    if (!coreText(qFields, "local_hint").isEmpty()
+    if (!hintText("local_hint").isEmpty()
         || (!listingField.isEmpty() && listingField != effectiveListing)) return {};
     const auto ref = MediaRef::fromUri(mediaUri);
     if (!mediaUri.isEmpty() && (!ref || ref->extensionId != extensionId)) return {};
@@ -202,16 +212,16 @@ CoreResult<QJsonObject> occurrenceJsonFromCore(const CorePlaylistOccurrence &row
     if (!recording.isEmpty()) entry.insert(u"recording"_s, recording);
     if (!effectiveListing.isEmpty()) entry.insert(u"listing"_s, effectiveListing);
     if (!itemId.isEmpty()) entry.insert(u"item"_s, itemId);
-    const QString attribution = coreText(qFields, "source_attribution");
+    const QString attribution = hintText("source_attribution");
     if (!attribution.isEmpty()) entry.insert(u"source_attribution"_s, attribution);
-    const QString artworkRef = coreText(qFields, "artwork_ref");
+    const QString artworkRef = hintText("artwork_ref");
     if (!artworkRef.isEmpty()) {
         QJsonObject art{{u"ref"_s, artworkRef}};
-        const QString sha = coreText(qFields, "artwork_sha256");
+        const QString sha = hintText("artwork_sha256");
         if (!sha.isEmpty()) art.insert(u"sha256"_s, sha);
-        if (const auto *w = get<std::uint64_t>(member(qFields, "artwork_width")); w && *w > 0)
+        if (const auto *w = hintUint("artwork_width"); w && *w > 0)
             art.insert(u"width"_s, static_cast<qint64>(*w));
-        if (const auto *h = get<std::uint64_t>(member(qFields, "artwork_height")); h && *h > 0)
+        if (const auto *h = hintUint("artwork_height"); h && *h > 0)
             art.insert(u"height"_s, static_cast<qint64>(*h));
         entry.insert(u"artwork"_s, art);
     }
@@ -674,36 +684,41 @@ std::expected<ParsedCommand, QString> parseCommandRequest(const QString &extensi
                 setMember(body, "bound_to", stringValue(listing.toStdString()));
                 cmd.listingIds.push_back(listing.toStdString());
             }
+            if (validTypeId(connectionId, "connection"))
+                setMember(body, "connection", stringValue(connectionId.toStdString()));
 
             auto qFields = object();
-            setMember(qFields, "extension", stringValue(extensionId.toStdString()));
-            if (!connectionId.isEmpty()) setMember(qFields, "extension_connection", stringValue(connectionId.toStdString()));
-            if (!listing.isEmpty()) setMember(qFields, "extension_listing", stringValue(listing.toStdString()));
-            setMember(qFields, "media_uri", stringValue(mediaUri.toStdString()));
-            setMember(qFields, "albumArtistName", stringValue(albumArtist.toStdString()));
-            setMember(qFields, "date", stringValue(date.toStdString()));
-            setMember(qFields, "codec", stringValue(codec.toStdString()));
-            setMember(qFields, "trackNumber", Value{static_cast<std::uint64_t>(trackNumber)});
-            setMember(qFields, "discNumber", Value{static_cast<std::uint64_t>(discNumber)});
-            setMember(qFields, "sampleRateHz", Value{static_cast<std::uint64_t>(sampleRate)});
-            setMember(qFields, "bitDepth", Value{static_cast<std::uint64_t>(bitDepth)});
-            setMember(qFields, "channels", Value{static_cast<std::uint64_t>(channels)});
-            if (!attribution.isEmpty()) setMember(qFields, "source_attribution", stringValue(attribution.toStdString()));
-            if (!artRef.isEmpty()) {
-                setMember(qFields, "artwork_ref", stringValue(artRef.toStdString()));
-                if (!artSha.isEmpty()) setMember(qFields, "artwork_sha256", stringValue(artSha.toStdString()));
-                if (artW > 0) setMember(qFields, "artwork_width", Value{static_cast<std::uint64_t>(artW)});
-                if (artH > 0) setMember(qFields, "artwork_height", Value{static_cast<std::uint64_t>(artH)});
+            if (!albumArtist.isEmpty()) setMember(qFields, "albumArtistName", stringValue(albumArtist.toStdString()));
+            if (!date.isEmpty()) setMember(qFields, "date", stringValue(date.toStdString()));
+            if (!codec.isEmpty()) setMember(qFields, "codec", stringValue(codec.toStdString()));
+            if (trackNumber > 0) setMember(qFields, "trackNumber", Value{static_cast<std::uint64_t>(trackNumber)});
+            if (discNumber > 0) setMember(qFields, "discNumber", Value{static_cast<std::uint64_t>(discNumber)});
+            if (sampleRate > 0) setMember(qFields, "sampleRateHz", Value{static_cast<std::uint64_t>(sampleRate)});
+            if (bitDepth > 0) setMember(qFields, "bitDepth", Value{static_cast<std::uint64_t>(bitDepth)});
+            if (channels > 0) setMember(qFields, "channels", Value{static_cast<std::uint64_t>(channels)});
+            if (!get<Value::Map>(&qFields)->empty()) {
+                auto muzaitenExt = object();
+                setMember(muzaitenExt, "queue", std::move(qFields));
+                auto extensions = object();
+                setMember(extensions, "org.muzaiten", std::move(muzaitenExt));
+                setMember(body, "extensions", std::move(extensions));
             }
 
-            auto muzaitenExt = object();
-            setMember(muzaitenExt, "queue", std::move(qFields));
-            auto extensions = object();
-            setMember(extensions, "org.muzaiten", std::move(muzaitenExt));
-            setMember(body, "extensions", std::move(extensions));
+            auto privateHints = object();
+            setMember(privateHints, "extension", stringValue(extensionId.toStdString()));
+            if (!connectionId.isEmpty()) setMember(privateHints, "extension_connection", stringValue(connectionId.toStdString()));
+            if (!listing.isEmpty()) setMember(privateHints, "extension_listing", stringValue(listing.toStdString()));
+            setMember(privateHints, "media_uri", stringValue(mediaUri.toStdString()));
+            if (!attribution.isEmpty()) setMember(privateHints, "source_attribution", stringValue(attribution.toStdString()));
+            if (!artRef.isEmpty()) {
+                setMember(privateHints, "artwork_ref", stringValue(artRef.toStdString()));
+                if (!artSha.isEmpty()) setMember(privateHints, "artwork_sha256", stringValue(artSha.toStdString()));
+                if (artW > 0) setMember(privateHints, "artwork_width", Value{static_cast<std::uint64_t>(artW)});
+                if (artH > 0) setMember(privateHints, "artwork_height", Value{static_cast<std::uint64_t>(artH)});
+            }
 
             auto encoded = encodeRecord(body);
-            cmd.occurrences.push_back({{}, {std::move(encoded)}});
+            cmd.occurrences.push_back({{}, {std::move(encoded)}, encodeRecord(privateHints)});
 
         }
         parsed.coreCommand.body = QueueCommand{std::move(cmd)};
