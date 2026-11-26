@@ -173,27 +173,32 @@ void PlaybackSessionTracker::settleAdmittedStart(const PlaybackSessionEvent &sta
                                                  PlaybackSessionEvent::EndReason reason,
                                                  const QString &error)
 {
+    PlaybackSessionEvent terminal;
     if (m_admitting && m_event.sessionId == started.sessionId) {
         m_event.endReason = reason;
         m_event.error = error;
-        emitEvent(PlaybackSessionEvent::Kind::Ended);
+        m_event.kind = PlaybackSessionEvent::Kind::Ended;
+        m_event.atMs = QDateTime::currentMSecsSinceEpoch();
+        ++m_event.eventSeq;
+        terminal = m_event;
+        terminal.alreadyDurable = false;
         m_started = false;
         m_admittedConnection.reset();
         m_admitting = false;
         m_staged = false;
         m_awaitingGaplessBaseline = false;
         m_outputSwitch = false;
-        return;
+    } else {
+        terminal = started;
+        terminal.kind = PlaybackSessionEvent::Kind::Ended;
+        terminal.endReason = reason;
+        terminal.error = error;
+        terminal.alreadyDurable = false;
+        terminal.positionMs = 0;
+        terminal.audibleMs = 0;
+        terminal.atMs = QDateTime::currentMSecsSinceEpoch();
+        terminal.eventSeq = started.eventSeq + 1;
     }
-    PlaybackSessionEvent terminal = started;
-    terminal.kind = PlaybackSessionEvent::Kind::Ended;
-    terminal.endReason = reason;
-    terminal.error = error;
-    terminal.alreadyDurable = false;
-    terminal.positionMs = 0;
-    terminal.audibleMs = 0;
-    terminal.atMs = QDateTime::currentMSecsSinceEpoch();
-    terminal.eventSeq = started.eventSeq + 1;
     emit eventReady(terminal);
 }
 
@@ -356,10 +361,14 @@ void PlaybackSessionTracker::seek(qint64 fromMs, qint64 toMs)
 
 void PlaybackSessionTracker::end(PlaybackSessionEvent::EndReason reason, const QString &error)
 {
+    std::optional<PlaybackSessionEvent> terminal;
     if (m_started && !m_admitting) {
         m_event.endReason = reason;
         m_event.error = error;
-        emitEvent(PlaybackSessionEvent::Kind::Ended);
+        m_event.kind = PlaybackSessionEvent::Kind::Ended;
+        m_event.atMs = QDateTime::currentMSecsSinceEpoch();
+        ++m_event.eventSeq;
+        terminal = m_event;
     }
     m_started = false;
     m_admittedConnection.reset();
@@ -367,6 +376,9 @@ void PlaybackSessionTracker::end(PlaybackSessionEvent::EndReason reason, const Q
     m_staged = false;
     m_awaitingGaplessBaseline = false;
     m_outputSwitch = false;
+    if (terminal) {
+        emit eventReady(*terminal);
+    }
 }
 
 void PlaybackSessionTracker::emitEvent(PlaybackSessionEvent::Kind kind)

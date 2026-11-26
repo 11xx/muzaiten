@@ -2496,10 +2496,12 @@ PlayerCore::InjectedAdmission PlayerCore::commitInjectedServiceTrack(
     const PlaybackSessionEvent *durableStart)
 {
     m_pendingInjectedServiceStart.reset();
+    MediaResolver *const resolver = m_mediaResolver;
+    const quint64 expectedStartGeneration = pending.startGeneration;
     if (pending.radioPick) {
         if (pending.providerRevision != m_providerRevision) {
-            if (source.lease.valid() && m_mediaResolver) {
-                m_mediaResolver->releaseLease(source.lease);
+            if (source.lease.valid() && resolver != nullptr && m_mediaResolver == resolver) {
+                resolver->releaseLease(source.lease);
             }
             if (durableStart) {
                 m_sessionTracker->settleAdmittedStart(*durableStart, PlaybackSessionEvent::EndReason::Replaced);
@@ -2507,8 +2509,8 @@ PlayerCore::InjectedAdmission PlayerCore::commitInjectedServiceTrack(
             return InjectedAdmission::Declined;
         }
         if (m_commitRadioPick && !m_commitRadioPick(pending.occurrence)) {
-            if (source.lease.valid() && m_mediaResolver) {
-                m_mediaResolver->releaseLease(source.lease);
+            if (source.lease.valid() && resolver != nullptr && m_mediaResolver == resolver) {
+                resolver->releaseLease(source.lease);
             }
             if (durableStart) {
                 m_sessionTracker->settleAdmittedStart(*durableStart, PlaybackSessionEvent::EndReason::Skipped);
@@ -2543,11 +2545,18 @@ PlayerCore::InjectedAdmission PlayerCore::commitInjectedServiceTrack(
     const quint64 commandGen = m_playbackCommandGeneration;
     emit currentIndexChanged(m_queueIndex, pending.userInitiated);
     emit playNextRangeChanged();
+    const bool resolverValid = resolver != nullptr
+        && m_mediaResolver == resolver
+        && sourceUsable(source)
+        && sourceMatchesOccurrence(source, pending.occurrence)
+        && resolver->sourceIsCurrent(source);
     if (m_playbackCommandGeneration != commandGen
+        || m_startGeneration != expectedStartGeneration
+        || !resolverValid
         || m_queueIndex < 0 || m_queueIndex >= m_queue.size()
         || m_queue.at(m_queueIndex).queueOccurrenceId != pending.occurrence.queueOccurrenceId) {
-        if (source.lease.valid() && m_mediaResolver) {
-            m_mediaResolver->releaseLease(source.lease);
+        if (source.lease.valid() && resolver != nullptr && m_mediaResolver == resolver) {
+            resolver->releaseLease(source.lease);
         }
         if (durableStart) {
             m_sessionTracker->settleAdmittedStart(*durableStart, PlaybackSessionEvent::EndReason::Replaced);

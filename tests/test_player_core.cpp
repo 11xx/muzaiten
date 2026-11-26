@@ -1,6 +1,7 @@
 #include "player/PlayerCore.h"
 
 #include "core/MediaRef.h"
+#include "player/PlaybackSessionTracker.h"
 #include "playback/PlaybackBackend.h"
 
 #include <QDateTime>
@@ -3410,6 +3411,125 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
             QVERIFY2(ev.kind != PlaybackSessionEvent::Kind::Ended,
                      "Stale failed admission must not disturb newer session");
         }
+    }
+
+    // (c6) Direct currentIndexChanged listener removes the media resolver during
+    // final commit: withdrawn source never reaches the backend, and the durably
+    // admitted session emits one matching Ended report.
+    {
+        resolver.resolveRequests.clear();
+        resolver.admitRequests.clear();
+        resolver.releasedLeaseIds.clear();
+        QVector<PlaybackSessionEvent> sessionEvents;
+        const QMetaObject::Connection eventConn = QObject::connect(
+            m_core.get(), &PlayerCore::playbackSessionEvent,
+            [&sessionEvents](const PlaybackSessionEvent &ev) { sessionEvents.push_back(ev); });
+        const auto disconnectEvents = qScopeGuard([&] { QObject::disconnect(eventConn); });
+
+        const QVector<Track> candidates = {extTrack(QStringLiteral("resolver-removed-on-index"))};
+        m_core->resetQueue(makeTracks({"/seed"}));
+        m_core->setRadioProvider(
+            [&candidates](int, const QSet<QString> &exclude) {
+                for (const Track &c : candidates) {
+                    if (!exclude.contains(c.path)) return QVector<Track>{c};
+                }
+                return QVector<Track>{};
+            },
+            [](const Track &) { return true; });
+        m_core->setRadioActive(true);
+        m_core->playAt(0);
+        m_backend->playedUrls.clear();
+
+        emit m_backend->finished();
+        QCOMPARE(resolver.resolveRequests.size(), 1);
+        resolver.completeResolveOk(0, QStringLiteral("lease-resolver-removed"),
+                                   QStringLiteral("https://example.invalid/withdrawn"));
+        QCOMPARE(resolver.admitRequests.size(), 1);
+        const QString startedSessionId = resolver.admitRequests.first().event.sessionId;
+        QVERIFY(!startedSessionId.isEmpty());
+
+        bool detachedInIndexSignal = false;
+        const QMetaObject::Connection indexConn = QObject::connect(
+            m_core.get(), &PlayerCore::currentIndexChanged, m_core.get(),
+            [this, &detachedInIndexSignal](int index, bool) {
+                if (index == 1 && !detachedInIndexSignal) {
+                    detachedInIndexSignal = true;
+                    m_core->setMediaResolver(nullptr);
+                }
+            },
+            Qt::DirectConnection);
+        const auto restoreResolver = qScopeGuard([&] {
+            QObject::disconnect(indexConn);
+            m_core->setMediaResolver(&resolver);
+        });
+
+        sessionEvents.clear();
+        resolver.completeAdmit(0, true);
+        QVERIFY(detachedInIndexSignal);
+        QVERIFY(m_backend->playedUrls.isEmpty());
+
+        QVector<PlaybackSessionEvent> matchingEnded;
+        for (const PlaybackSessionEvent &ev : std::as_const(sessionEvents)) {
+            if (ev.sessionId == startedSessionId && ev.kind == PlaybackSessionEvent::Kind::Ended) {
+                matchingEnded.push_back(ev);
+            }
+        }
+        QCOMPARE(matchingEnded.size(), 1);
+        QCOMPARE(matchingEnded.first().endReason, PlaybackSessionEvent::EndReason::Replaced);
+        QCOMPARE(matchingEnded.first().eventSeq, 2u);
+    }
+
+    // (c7) Direct PlaybackSessionTracker::eventReady listener starts, admits,
+    // and publishes a second session when the first settles: the second session
+    // survives settlement intact and emits Ended when stopped.
+    {
+        PlaybackSessionTracker tracker;
+        const Track firstTrack = extTrack(QStringLiteral("reentrant-first"));
+        const Track secondTrack = extTrack(QStringLiteral("reentrant-second"));
+        PlayableSource firstSource;
+        firstSource.connectionId = QStringLiteral("conn-1");
+        PlayableSource secondSource;
+        secondSource.connectionId = QStringLiteral("conn-2");
+
+        tracker.stage(firstTrack, firstSource, true, 1);
+        const PlaybackSessionEvent firstStart = tracker.prepareDurableStart();
+        QVERIFY(tracker.isAdmitting());
+
+        QString secondSessionId;
+        QVector<PlaybackSessionEvent> events;
+        const QMetaObject::Connection conn = QObject::connect(
+            &tracker, &PlaybackSessionTracker::eventReady, &tracker,
+            [&](const PlaybackSessionEvent &ev) {
+                events.push_back(ev);
+                if (ev.sessionId == firstStart.sessionId
+                    && ev.kind == PlaybackSessionEvent::Kind::Ended
+                    && secondSessionId.isEmpty()) {
+                    tracker.stage(secondTrack, secondSource, true, 2);
+                    const PlaybackSessionEvent secondStart = tracker.prepareDurableStart();
+                    secondSessionId = secondStart.sessionId;
+                    tracker.publishDurableStart(secondStart);
+                }
+            },
+            Qt::DirectConnection);
+        const auto disconnectTracker = qScopeGuard([&] { QObject::disconnect(conn); });
+
+        tracker.settleAdmittedStart(firstStart, PlaybackSessionEvent::EndReason::Replaced);
+        QVERIFY(!secondSessionId.isEmpty());
+        QCOMPARE(tracker.currentSessionId(), secondSessionId);
+        QVERIFY(tracker.hasSession());
+        QVERIFY(!tracker.isAdmitting());
+
+        tracker.end(PlaybackSessionEvent::EndReason::Stopped);
+        QVERIFY(tracker.currentSessionId().isEmpty());
+        int firstEnded = 0;
+        int secondEnded = 0;
+        for (const PlaybackSessionEvent &ev : std::as_const(events)) {
+            if (ev.kind != PlaybackSessionEvent::Kind::Ended) continue;
+            if (ev.sessionId == firstStart.sessionId) ++firstEnded;
+            if (ev.sessionId == secondSessionId) ++secondEnded;
+        }
+        QCOMPARE(firstEnded, 1);
+        QCOMPARE(secondEnded, 1);
     }
 
     // (d) Control: async resolve + async admission succeed -> row enters queue,
