@@ -358,6 +358,8 @@ private:
     Async::RequestId m_leaseCheckRequest = 0;
     Async::RequestId m_preparedCheckRequest = 0;
     quint64 m_startGeneration = 0;
+    // Counts explicit playback transport commands (playAt/playCurrent/stop/clearAll/stage).
+    quint64 m_playbackCommandGeneration = 0;
     quint64 m_playbackSessionGeneration = 0;
     bool m_startUserInitiated = true;
     qsizetype m_resolutionFailures = 0;

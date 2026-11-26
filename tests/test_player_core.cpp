@@ -2612,6 +2612,71 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
         QVERIFY(!m_backend->hasSource());
     }
 
+    // Synchronous trackFinished handler calling resetQueue() without playAt()
+    // must stop the already-started gapless successor rather than leaving it
+    // playing; calling resetQueue() + playAt() must retain playback control.
+    {
+        m_backend->playedUrls.clear();
+        m_backend->preparedUrls.clear();
+        m_backend->stopCalls = 0;
+        m_core->setRadioActive(false);
+        m_core->setRepeatMode(RepeatMode::Off);
+        m_core->setShuffleMode(ShuffleMode::Queue);
+        m_core->resetQueue(makeTracks({"/a", "/b"}));
+        m_core->setRadioProvider([](int, const QSet<QString> &) {
+            return QVector<Track>{makeTrack(QStringLiteral("/radio-unused"))};
+        });
+        m_core->setRadioActive(true);
+        m_core->playAt(0);
+        QCOMPARE(m_backend->preparedUrls.last(), QUrl::fromLocalFile("/b"));
+
+        m_core->setRadioActive(false);
+        m_core->setRadioProvider({});
+        const auto conn = connect(m_core.get(), &PlayerCore::trackFinished, this,
+            [this](const Track &) {
+                m_core->resetQueue(makeTracks({"/x"}));
+            });
+        emit m_backend->preparedTrackStarted();
+        disconnect(conn);
+
+        QCOMPARE(m_core->queue().size(), 1);
+        QCOMPARE(m_core->queue().first().path, QStringLiteral("/x"));
+        QCOMPARE(m_core->queueIndex(), -1);
+        QVERIFY(m_backend->stopCalls >= 1);
+        QVERIFY(!m_backend->hasSource());
+    }
+    {
+        m_backend->playedUrls.clear();
+        m_backend->preparedUrls.clear();
+        m_backend->stopCalls = 0;
+        m_core->setRadioActive(false);
+        m_core->setRepeatMode(RepeatMode::Off);
+        m_core->setShuffleMode(ShuffleMode::Queue);
+        m_core->resetQueue(makeTracks({"/a", "/b"}));
+        m_core->setRadioProvider([](int, const QSet<QString> &) {
+            return QVector<Track>{makeTrack(QStringLiteral("/radio-unused"))};
+        });
+        m_core->setRadioActive(true);
+        m_core->playAt(0);
+        QCOMPARE(m_backend->preparedUrls.last(), QUrl::fromLocalFile("/b"));
+
+        m_core->setRadioActive(false);
+        m_core->setRadioProvider({});
+        const auto conn = connect(m_core.get(), &PlayerCore::trackFinished, this,
+            [this](const Track &) {
+                m_core->resetQueue(makeTracks({"/x"}));
+                m_core->playAt(0);
+            });
+        emit m_backend->preparedTrackStarted();
+        disconnect(conn);
+
+        QCOMPARE(m_core->queue().size(), 1);
+        QCOMPARE(m_core->queueIndex(), 0);
+        QCOMPARE(m_core->currentTrack().path, QStringLiteral("/x"));
+        QCOMPARE(m_backend->stopCalls, 0);
+        QCOMPARE(m_backend->playedUrls.last(), QUrl::fromLocalFile("/x"));
+    }
+
     // Synchronous trackFinished handler appending the pre-resolved library pick
     // must invalidate the fallback proposal so the next play selects a fresh track
     // instead of duplicating /lib in the queue.

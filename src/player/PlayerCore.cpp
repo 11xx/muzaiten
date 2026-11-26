@@ -546,6 +546,7 @@ void PlayerCore::playAt(int index, bool notifyScrobbler, bool startPaused,
     if (index < 0 || index >= m_queue.size()) {
         return;
     }
+    ++m_playbackCommandGeneration;
     cancelMediaResolution();
     m_startUserInitiated = userInitiated;
     if (userInitiated) m_resolutionFailures = 0;
@@ -590,6 +591,7 @@ void PlayerCore::playCurrent(bool notifyScrobbler, bool startPaused, bool staged
     if (track.path.isEmpty()) {
         return;
     }
+    ++m_playbackCommandGeneration;
     PlayableSource checked;
     if (purpose == ResolvePurpose::Revalidate && m_preparedLeaseChecked && !m_preparedLeaseInvalidated
         && m_preparedOccurrenceId == track.queueOccurrenceId && sourceUsable(m_preparedSource)
@@ -1016,6 +1018,7 @@ void PlayerCore::play()
 
 void PlayerCore::stop()
 {
+    ++m_playbackCommandGeneration;
     cancelMediaResolution();
     releasePreparedLease();
     releaseActiveLease();
@@ -1408,6 +1411,7 @@ void PlayerCore::removeRows(const QVector<int> &rows)
             presentTrack(m_queue.at(m_queueIndex));
         }
     } else {
+        ++m_playbackCommandGeneration;
         m_currentTrack = {};
         m_pendingStagedStartPath.clear();
         disarmStopAfter(/*restoreGaplessPreparation=*/false);
@@ -1447,6 +1451,7 @@ void PlayerCore::clearKeepingCurrent()
 
 void PlayerCore::clearAll()
 {
+    ++m_playbackCommandGeneration;
     cancelMediaResolution();
     releasePreparedLease();
     releaseActiveLease();
@@ -2268,13 +2273,13 @@ void PlayerCore::onPreparedTrackStarted()
     // The outgoing track reached its natural end: the backend never emits
     // finished() when a gaplessly-preloaded track takes over, so signal it here
     // before any state mutation swaps m_currentTrack out.
-    const quint64 startGenBefore = m_startGeneration;
+    const quint64 playbackGenBefore = m_playbackCommandGeneration;
     const QString expectedOccurrenceId = m_preparedOccurrenceId;
     const quint64 providerRevBefore = m_providerRevision;
     if (!m_currentTrack.path.isEmpty()) {
         emit trackFinished(m_currentTrack);
     }
-    if (m_startGeneration != startGenBefore) {
+    if (m_playbackCommandGeneration != playbackGenBefore) {
         return;
     }
     const int committedTarget = m_preparedNext.index;
@@ -2352,11 +2357,11 @@ void PlayerCore::finishCurrentTrack(std::optional<PreResolvedAutoNext> preResolv
         return;
     }
     // The backend reported the current track played out to its natural end.
-    const quint64 startGenBefore = m_startGeneration;
+    const quint64 playbackGenBefore = m_playbackCommandGeneration;
     if (emitFinishedSignal && !m_currentTrack.path.isEmpty()) {
         emit trackFinished(m_currentTrack);
     }
-    if (m_startGeneration != startGenBefore) {
+    if (m_playbackCommandGeneration != playbackGenBefore) {
         return;
     }
     if (m_queue.isEmpty() || m_queueIndex < 0) {
