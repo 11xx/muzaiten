@@ -35,12 +35,16 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <fcntl.h>
 #include <linux/openat2.h>
 #include <limits>
 #include <map>
+#include <span>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <utility>
 
 namespace LegacySource {
 using Database = muzaiten::domain::detail::Database;
@@ -58,6 +62,7 @@ constexpr auto queueKey = "org.muzaiten.recovery-queue.v1";
 constexpr auto metadataBytes = 4 << 20;
 constexpr auto ratingReadLimit = 32LL << 20;
 constexpr auto playbackWitnessName = ".legacy-playback.sqlite";
+constexpr auto playbackWitnessStageName = ".legacy-playback.sqlite.stage";
 constexpr auto playbackWitnessAppId = 1297763408; // MZLP
 
 std::optional<ScanReadWitness> directMediaWitness(const std::string &path)
@@ -1229,6 +1234,234 @@ void Converter::deliveryRows()
     }
 }
 
+std::unique_ptr<Database> readPlaybackWitnesses(const std::filesystem::path &path)
+{
+    StorePaths::checkDatabase(QFile::decodeName(path.c_str()), path.parent_path(), true);
+    const auto info = StorePaths::privateFile(path);
+    if (!info) return {};
+    if (info->st_mode & 077) fail(CoreErrorCode::UnsafePath, "Playback witness database must be private");
+    for (const auto *suffix : {"-journal", "-wal", "-shm"}) {
+        const auto sidecar = StorePaths::privateFile(path.native() + suffix);
+        if (sidecar && (sidecar->st_mode & 077))
+            fail(CoreErrorCode::UnsafePath, "Playback witness database must be private");
+    }
+    auto db = std::make_unique<Database>(path, false, true);
+    if (pragma(*db, "PRAGMA application_id") != playbackWitnessAppId)
+        fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+    return db;
+}
+
+bool hasTable(const Database &db, std::string_view name)
+{
+    return Query(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1", name).next();
+}
+
+struct WitnessColumnSpec {
+    std::string_view name;
+    std::string_view type;
+    RowId pk;
+};
+
+constexpr std::array<WitnessColumnSpec, 11> automaticWitnessColumns{{
+    {"file", "TEXT", 1},
+    {"recording", "TEXT", 2},
+    {"path", "TEXT", 0},
+    {"device", "TEXT", 0},
+    {"inode", "TEXT", 0},
+    {"bytes", "INTEGER", 0},
+    {"mtime", "INTEGER", 0},
+    {"mtime_ns", "INTEGER", 0},
+    {"ctime", "INTEGER", 0},
+    {"ctime_ns", "INTEGER", 0},
+    {"duration", "INTEGER", 0},
+}};
+
+constexpr std::array<WitnessColumnSpec, 13> reviewedWitnessColumns{{
+    {"file", "TEXT", 1},
+    {"recording", "TEXT", 2},
+    {"path", "TEXT", 0},
+    {"device", "TEXT", 0},
+    {"inode", "TEXT", 0},
+    {"bytes", "INTEGER", 0},
+    {"mtime", "INTEGER", 0},
+    {"mtime_ns", "INTEGER", 0},
+    {"ctime", "INTEGER", 0},
+    {"ctime_ns", "INTEGER", 0},
+    {"duration", "INTEGER", 0},
+    {"reviewed_at", "INTEGER", 0},
+    {"review_digest", "TEXT", 0},
+}};
+
+constexpr std::string_view automaticWitnessTableBody =
+    "witness(file TEXT NOT NULL,recording TEXT NOT NULL,path TEXT NOT NULL,"
+    "device TEXT NOT NULL,inode TEXT NOT NULL,bytes INTEGER NOT NULL,mtime INTEGER NOT NULL,"
+    "mtime_ns INTEGER NOT NULL,ctime INTEGER NOT NULL,ctime_ns INTEGER NOT NULL,duration INTEGER NOT NULL,"
+    "PRIMARY KEY(file,recording)) WITHOUT ROWID";
+
+constexpr std::string_view reviewedWitnessTableBody =
+    "reviewed_witness(file TEXT NOT NULL,recording TEXT NOT NULL,path TEXT NOT NULL,"
+    "device TEXT NOT NULL,inode TEXT NOT NULL,bytes INTEGER NOT NULL,mtime INTEGER NOT NULL,"
+    "mtime_ns INTEGER NOT NULL,ctime INTEGER NOT NULL,ctime_ns INTEGER NOT NULL,duration INTEGER NOT NULL,"
+    "reviewed_at INTEGER NOT NULL,review_digest TEXT NOT NULL,PRIMARY KEY(file,recording)) WITHOUT ROWID";
+
+bool equalAsciiIgnoreCase(std::string_view a, std::string_view b)
+{
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const auto ca = static_cast<unsigned char>(a[i]);
+        const auto cb = static_cast<unsigned char>(b[i]);
+        const auto lower = [](unsigned char c) { return c >= 'A' && c <= 'Z' ? static_cast<unsigned char>(c - 'A' + 'a') : c; };
+        if (lower(ca) != lower(cb)) return false;
+    }
+    return true;
+}
+
+std::optional<std::string> normalizeWitnessSql(std::string_view sql)
+{
+    std::string out;
+    out.reserve(sql.size());
+    bool pendingSpace = false;
+    for (const char ch : sql) {
+        const auto byte = static_cast<unsigned char>(ch);
+        if (byte == 0) return std::nullopt;
+        if (byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r' || byte == '\f' || byte == '\v') {
+            if (!out.empty() && out.back() != '(' && out.back() != ',') pendingSpace = true;
+            continue;
+        }
+        if (byte == '(' || byte == ',' || byte == ')') {
+            pendingSpace = false;
+        } else if (pendingSpace) {
+            out.push_back(' ');
+            pendingSpace = false;
+        }
+        out.push_back(ch);
+    }
+    return out;
+}
+
+void verifyPrepareWitnessStatement(const Database &db, std::string_view sql)
+{
+    sqlite3_stmt *raw = nullptr;
+    const int status = sqlite3_prepare_v2(db.get(), sql.data(), static_cast<int>(sql.size()), &raw, nullptr);
+    const std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> statement(raw, sqlite3_finalize);
+    if (status == SQLITE_OK) return;
+    if ((status & 0xff) == SQLITE_ERROR)
+        fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+    db.check(status);
+}
+
+void validateWitnessTableSchema(const Database &db, std::string_view table,
+    std::span<const WitnessColumnSpec> expected, std::string_view expectedTableBody)
+{
+    Query ddl(db, "SELECT sql FROM sqlite_master WHERE type='table' AND name=?1", table);
+    if (!ddl.next() || ddl.null(0))
+        fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+    const auto normalized = normalizeWitnessSql(ddl.text(0));
+    const auto expectedDdl = std::string("CREATE TABLE ") + std::string(expectedTableBody);
+    if (!normalized || !equalAsciiIgnoreCase(*normalized, expectedDdl))
+        fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+
+    // A WITHOUT ROWID table has no implicit _rowid_ column.
+    {
+        const auto rowidProbe = "SELECT _rowid_ FROM " + std::string(table) + " LIMIT 0";
+        sqlite3_stmt *raw = nullptr;
+        const int status = sqlite3_prepare_v2(db.get(), rowidProbe.c_str(), static_cast<int>(rowidProbe.size()), &raw, nullptr);
+        const std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> statement(raw, sqlite3_finalize);
+        if (status == SQLITE_OK)
+            fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+        if ((status & 0xff) != SQLITE_ERROR) db.check(status);
+    }
+
+    Query columns(db, "PRAGMA table_xinfo(" + std::string(table) + ")");
+    std::size_t index = 0;
+    while (columns.next()) {
+        if (index >= expected.size())
+            fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+        const auto &spec = expected[index];
+        if (columns.integer(0) != static_cast<RowId>(index) ||
+            columns.text(1) != spec.name ||
+            !equalAsciiIgnoreCase(columns.text(2), spec.type) ||
+            columns.integer(3) != 1 ||
+            !columns.null(4) ||
+            columns.integer(5) != spec.pk ||
+            columns.integer(6) != 0)
+            fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+        ++index;
+    }
+    if (index != expected.size())
+        fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+
+    if (Query(db, "PRAGMA foreign_key_list(" + std::string(table) + ")").next())
+        fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+
+    Query indexes(db, "PRAGMA index_list(" + std::string(table) + ")");
+    if (!indexes.next())
+        fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+    const auto indexName = std::string(indexes.text(1));
+    const bool validPrimaryIndex = indexes.integer(2) == 1 && indexes.text(3) == "pk" && indexes.integer(4) == 0 &&
+        !indexName.empty() &&
+        indexName.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_") == std::string::npos;
+    if (!validPrimaryIndex || indexes.next())
+        fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+
+    Query keyInfo(db, "PRAGMA index_xinfo(\"" + indexName + "\")");
+    int keyColumns = 0;
+    while (keyInfo.next()) {
+        if (keyInfo.integer(5) == 0) continue;
+        if ((keyColumns == 0 && (keyInfo.integer(0) != 0 || keyInfo.integer(1) != 0 ||
+                keyInfo.text(2) != "file" || keyInfo.integer(3) != 0 || keyInfo.text(4) != "BINARY")) ||
+            (keyColumns == 1 && (keyInfo.integer(0) != 1 || keyInfo.integer(1) != 1 ||
+                keyInfo.text(2) != "recording" || keyInfo.integer(3) != 0 || keyInfo.text(4) != "BINARY")) ||
+            keyColumns >= 2)
+            fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+        ++keyColumns;
+    }
+    if (keyColumns != 2)
+        fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+}
+
+void validatePlaybackWitnessSchema(const Database &db)
+{
+    Query unexpected(db, R"(SELECT 1 FROM sqlite_master
+        WHERE NOT (type='table' AND (name IN ('witness','reviewed_witness') OR name GLOB 'sqlite_stat[1-4]')))");
+    if (unexpected.next())
+        fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+
+    const bool hasAutomatic = hasTable(db, "witness");
+    const bool hasReviewed = hasTable(db, "reviewed_witness");
+    if (!hasAutomatic && !hasReviewed)
+        fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+    if (hasAutomatic) {
+        validateWitnessTableSchema(db, "witness", automaticWitnessColumns, automaticWitnessTableBody);
+        verifyPrepareWitnessStatement(db,
+            "EXPLAIN INSERT INTO witness VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)"
+            " ON CONFLICT(file,recording) DO NOTHING");
+        Query rows(db, "SELECT path,device,inode,ctime,ctime_ns,bytes,mtime,mtime_ns,duration "
+                       "FROM witness WHERE file='' AND recording='' LIMIT 1");
+        (void)rows.next();
+    }
+    if (hasReviewed) {
+        validateWitnessTableSchema(db, "reviewed_witness", reviewedWitnessColumns, reviewedWitnessTableBody);
+        verifyPrepareWitnessStatement(db,
+            "EXPLAIN INSERT INTO reviewed_witness VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)"
+            " ON CONFLICT(file,recording) DO UPDATE SET path=excluded.path,device=excluded.device,inode=excluded.inode,"
+            "bytes=excluded.bytes,mtime=excluded.mtime,mtime_ns=excluded.mtime_ns,ctime=excluded.ctime,"
+            "ctime_ns=excluded.ctime_ns,duration=excluded.duration,reviewed_at=excluded.reviewed_at,"
+            "review_digest=excluded.review_digest");
+        Query rows(db, "SELECT path,device,inode,ctime,ctime_ns,bytes,mtime,mtime_ns,duration,"
+                       "reviewed_at,review_digest FROM reviewed_witness WHERE file='' AND recording='' LIMIT 1");
+        (void)rows.next();
+    }
+}
+
+void validatePlaybackWitnesses(const Database &db)
+{
+    validatePlaybackWitnessSchema(db);
+    Query integrity(db, "PRAGMA quick_check");
+    if (!integrity.next() || integrity.text(0) != "ok" || integrity.next())
+        fail(CoreErrorCode::Storage, "Existing playback witness database failed integrity check");
+}
+
 } // namespace
 
 muzaiten::domain::LegacyPreparedRecords convert(const Capture &source,
@@ -1322,7 +1555,27 @@ void retainPlaybackWitnesses(const Capture &source, const LegacyPreparation &req
     const auto state = StorePaths::absolute(runtime.state);
     const auto target = state / playbackWitnessName;
     StorePaths::checkDatabase(QFile::decodeName(target.c_str()), state, true);
-    if (StorePaths::privateFile(target)) return;
+
+    const int parent = ::open(state.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (parent < 0) fail(CoreErrorCode::Storage, "Cannot open legacy playback witness directory");
+    struct DirectoryGuard {
+        int fd;
+        ~DirectoryGuard() { if (fd >= 0) ::close(fd); }
+    } parentGuard{parent};
+    struct stat stateInfo{};
+    if (::fstat(parent, &stateInfo) != 0 || !S_ISDIR(stateInfo.st_mode) ||
+        stateInfo.st_uid != ::geteuid() || (stateInfo.st_mode & 077))
+        fail(CoreErrorCode::UnsafePath, "Legacy playback witness directory must be private");
+
+    if (const auto existing = readPlaybackWitnesses(target)) {
+        validatePlaybackWitnesses(*existing);
+        if (::fsync(parent) != 0) fail(CoreErrorCode::Storage, "Cannot sync legacy playback witnesses");
+        return;
+    }
+    for (const auto *suffix : {"-journal", "-wal", "-shm"}) {
+        if (StorePaths::privateFile(target.native() + suffix))
+            fail(CoreErrorCode::UnsafePath, "Unexpected sidecar beside legacy playback witness database");
+    }
     if (source.preview()["source_digest"].toString().toStdString() != request.sourceDigest)
         fail(CoreErrorCode::StaleRevision, "Playback witnesses require the exact adopted legacy cut");
 
@@ -1335,19 +1588,87 @@ void retainPlaybackWitnesses(const Capture &source, const LegacyPreparation &req
             request.operation, request.sourceDigest).next())
         fail(CoreErrorCode::WrongOwner, "Playback assignments do not belong to the adopted legacy cut");
 
+    const auto staged = state / playbackWitnessStageName;
+    StorePaths::checkDatabase(QFile::decodeName(staged.c_str()), state, true);
+
+    const std::string stageBase(playbackWitnessStageName);
+    const std::array<std::string, 4> stageFiles{
+        stageBase,
+        stageBase + "-journal",
+        stageBase + "-wal",
+        stageBase + "-shm",
+    };
+    std::vector<std::pair<std::string, struct stat>> presentStageFiles;
+    presentStageFiles.reserve(stageFiles.size());
+    for (const auto &name : stageFiles) {
+        struct stat info{};
+        if (::fstatat(parent, name.c_str(), &info, AT_SYMLINK_NOFOLLOW) != 0) {
+            if (errno == ENOENT) continue;
+            fail(CoreErrorCode::UnsafePath, "Cannot inspect staged legacy playback witnesses");
+        }
+        if (!S_ISREG(info.st_mode) || info.st_uid != ::geteuid() || info.st_nlink != 1
+            || (info.st_mode & 07777) != 0600)
+            fail(CoreErrorCode::UnsafePath, "Staged legacy playback witnesses must be private owner read-write (0600)");
+        presentStageFiles.emplace_back(name, info);
+    }
+    for (const auto &[name, expected] : presentStageFiles) {
+        struct stat current{};
+        if (::fstatat(parent, name.c_str(), &current, AT_SYMLINK_NOFOLLOW) != 0) {
+            if (errno == ENOENT) continue;
+            fail(CoreErrorCode::UnsafePath, "Cannot inspect staged legacy playback witnesses");
+        }
+        if (current.st_dev != expected.st_dev || current.st_ino != expected.st_ino
+            || !S_ISREG(current.st_mode) || current.st_uid != ::geteuid()
+            || current.st_nlink != 1 || (current.st_mode & 07777) != 0600)
+            fail(CoreErrorCode::UnsafePath, "Staged legacy playback witnesses changed during cleanup");
+        if (::unlinkat(parent, name.c_str(), 0) != 0 && errno != ENOENT)
+            fail(CoreErrorCode::Storage, "Cannot remove interrupted legacy playback witnesses");
+    }
+    const std::string stageJournal = stageBase + "-journal";
+
     const auto original = StorePaths::absolute(source.path(Store::Library));
     const Database library(original, false);
-    QTemporaryFile temporary(QFile::decodeName((original.parent_path() / "playback.XXXXXX").c_str()));
-    if (!temporary.open()) fail(CoreErrorCode::Storage, "Cannot stage legacy playback witnesses");
-    const auto staged = StorePaths::absolute(temporary.fileName());
-    temporary.close();
+    struct StageGuard {
+        int dir;
+        const char *stage;
+        const char *journal;
+        int fd = -1;
+        bool hasIdentity = false;
+        dev_t dev = 0;
+        ino_t ino = 0;
+        bool published = false;
+        ~StageGuard()
+        {
+            if (fd >= 0) ::close(fd);
+            if (published) return;
+            ::unlinkat(dir, journal, 0);
+            if (hasIdentity) {
+                struct stat current{};
+                if (::fstatat(dir, stage, &current, AT_SYMLINK_NOFOLLOW) == 0 &&
+                    current.st_dev == dev && current.st_ino == ino)
+                    ::unlinkat(dir, stage, 0);
+            } else {
+                ::unlinkat(dir, stage, 0);
+            }
+        }
+    } stageGuard{parent, playbackWitnessStageName, stageJournal.c_str()};
+
+    stageGuard.fd = ::openat(parent, playbackWitnessStageName,
+        O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    struct stat stageInfo{};
+    if (stageGuard.fd < 0 || ::fchmod(stageGuard.fd, 0600) != 0 || ::fstat(stageGuard.fd, &stageInfo) != 0 ||
+        !S_ISREG(stageInfo.st_mode) || stageInfo.st_uid != ::geteuid() || stageInfo.st_nlink != 1 ||
+        (stageInfo.st_mode & 077)) {
+        if (stageGuard.fd < 0) stageGuard.published = true;
+        fail(CoreErrorCode::Storage, "Cannot stage legacy playback witnesses");
+    }
+    stageGuard.hasIdentity = true;
+    stageGuard.dev = stageInfo.st_dev;
+    stageGuard.ino = stageInfo.st_ino;
     {
         const Database output(staged, true);
-        output.exec(R"(PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA application_id=1297763408;
-            CREATE TABLE witness(file TEXT NOT NULL,recording TEXT NOT NULL,path TEXT NOT NULL,
-                device TEXT NOT NULL,inode TEXT NOT NULL,bytes INTEGER NOT NULL,mtime INTEGER NOT NULL,
-                mtime_ns INTEGER NOT NULL,ctime INTEGER NOT NULL,ctime_ns INTEGER NOT NULL,duration INTEGER NOT NULL,
-                PRIMARY KEY(file,recording)) WITHOUT ROWID)");
+        output.exec(("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA application_id=1297763408; "
+                     "CREATE TABLE " + std::string(automaticWitnessTableBody)).c_str());
         Transaction transaction(output);
         QSet<QByteArray> enabledRoots;
         Query roots(library, "SELECT path FROM scan_roots WHERE library_enabled=1");
@@ -1381,12 +1702,24 @@ void retainPlaybackWitnesses(const Capture &source, const LegacyPreparation &req
         transaction.commit();
     }
     checkCancelled(options.stopped);
-    if (::renameat2(AT_FDCWD, staged.c_str(), AT_FDCWD, target.c_str(), RENAME_NOREPLACE) != 0)
+    struct stat afterFd{}, afterPath{};
+    if (::fstat(stageGuard.fd, &afterFd) != 0 ||
+        ::fstatat(parent, playbackWitnessStageName, &afterPath, AT_SYMLINK_NOFOLLOW) != 0 ||
+        !S_ISREG(afterFd.st_mode) || afterFd.st_uid != ::geteuid() || afterFd.st_nlink != 1 ||
+        (afterFd.st_mode & 077) || afterFd.st_size <= 0 ||
+        afterFd.st_dev != stageInfo.st_dev || afterFd.st_ino != stageInfo.st_ino ||
+        afterPath.st_dev != stageInfo.st_dev || afterPath.st_ino != stageInfo.st_ino ||
+        !S_ISREG(afterPath.st_mode) || afterPath.st_uid != ::geteuid() || afterPath.st_nlink != 1 ||
+        (afterPath.st_mode & 077))
+        fail(CoreErrorCode::UnsafePath, "Staged legacy playback witnesses changed before publication");
+    if (::fsync(stageGuard.fd) != 0)
+        fail(CoreErrorCode::Storage, "Cannot sync staged legacy playback witnesses");
+    if (::close(std::exchange(stageGuard.fd, -1)) != 0)
+        fail(CoreErrorCode::Storage, "Cannot finish staged legacy playback witnesses");
+    if (::renameat2(parent, playbackWitnessStageName, parent, playbackWitnessName, RENAME_NOREPLACE) != 0)
         fail(CoreErrorCode::Storage, "Cannot publish legacy playback witnesses");
-    const int parent = ::open(state.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    const bool synced = parent >= 0 && ::fsync(parent) == 0;
-    if (parent >= 0) ::close(parent);
-    if (!synced) fail(CoreErrorCode::Storage, "Cannot sync legacy playback witnesses");
+    stageGuard.published = true;
+    if (::fsync(parent) != 0) fail(CoreErrorCode::Storage, "Cannot sync legacy playback witnesses");
 }
 
 namespace {
@@ -1406,23 +1739,6 @@ bool pathEnabled(std::string_view path, const std::optional<std::vector<std::str
 bool durationsAgree(RowId first, RowId second)
 {
     return first > 0 && second > 0 && std::max(first, second) - std::min(first, second) <= 50;
-}
-
-std::unique_ptr<Database> readPlaybackWitnesses(const std::filesystem::path &path)
-{
-    StorePaths::checkDatabase(QFile::decodeName(path.c_str()), path.parent_path(), true);
-    const auto info = StorePaths::privateFile(path);
-    if (!info) return {};
-    if (info->st_mode & 077) fail(CoreErrorCode::UnsafePath, "Playback witness database must be private");
-    auto db = std::make_unique<Database>(path, false, true);
-    if (pragma(*db, "PRAGMA application_id") != playbackWitnessAppId)
-        fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
-    return db;
-}
-
-bool hasTable(const Database &db, std::string_view name)
-{
-    return Query(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1", name).next();
 }
 
 bool acceptedFileBinding(CoreStore &core, std::string_view file, std::string_view recording)
@@ -1457,6 +1773,7 @@ bool PlaybackWitnesses::visitOriginal(CoreStore &core, std::string_view recordin
                 QStringLiteral("generations/") + anchor + QStringLiteral("/bridge-runtime/state")));
             m_witnesses = readPlaybackWitnesses(state / playbackWitnessName);
             if (m_witnesses) {
+                validatePlaybackWitnessSchema(*m_witnesses);
                 m_hasAutomatic = hasTable(*m_witnesses, "witness");
                 m_hasReviewed = hasTable(*m_witnesses, "reviewed_witness");
             }
@@ -1722,6 +2039,7 @@ void publishRelinks(const std::filesystem::path &state, const RelinkPreview &pre
 {
     const auto target = state / playbackWitnessName;
     const auto existing = readPlaybackWitnesses(target);
+    if (existing) validatePlaybackWitnesses(*existing);
     QTemporaryFile stage(QFile::decodeName((state / "relink-stage.XXXXXX").c_str()));
     if (!stage.open() || !stage.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner))
         fail(CoreErrorCode::Storage, "Cannot stage reviewed playback witnesses");
@@ -1736,11 +2054,8 @@ void publishRelinks(const std::filesystem::path &state, const RelinkPreview &pre
             if (copied != SQLITE_DONE) output.check(copied);
             output.check(finished);
         }
-        output.exec(R"(PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA application_id=1297763408;
-            CREATE TABLE IF NOT EXISTS reviewed_witness(file TEXT NOT NULL,recording TEXT NOT NULL,path TEXT NOT NULL,
-                device TEXT NOT NULL,inode TEXT NOT NULL,bytes INTEGER NOT NULL,mtime INTEGER NOT NULL,
-                mtime_ns INTEGER NOT NULL,ctime INTEGER NOT NULL,ctime_ns INTEGER NOT NULL,duration INTEGER NOT NULL,
-                reviewed_at INTEGER NOT NULL,review_digest TEXT NOT NULL,PRIMARY KEY(file,recording)) WITHOUT ROWID)");
+        output.exec(("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA application_id=1297763408; "
+                     "CREATE TABLE IF NOT EXISTS " + std::string(reviewedWitnessTableBody)).c_str());
         Transaction transaction(output);
         const auto reviewedAt = QDateTime::currentSecsSinceEpoch();
         const auto digest = preview.digest.toStdString();
@@ -1794,10 +2109,14 @@ CoreResult<QJsonObject> confirmLegacyRelink(const StoreGeneration &generation, c
         lock.setStaleLockTime(0);
         if (!lock.tryLock(0)) fail(CoreErrorCode::Busy, "Muzaiten or an offline owner holds the profile lock");
 
+        const auto state = StorePaths::absolute(generation.runtimeProfile().state);
+        if (const auto existing = readPlaybackWitnesses(state / playbackWitnessName))
+            validatePlaybackWitnesses(*existing);
+
         auto preview = inspectRelinks(generation, includeDiffering, stopped);
         if (preview.digest != digest.toLower()) staleRelink();
         if (!preview.candidates.empty())
-            publishRelinks(StorePaths::absolute(generation.runtimeProfile().state), preview, stopped);
+            publishRelinks(state, preview, stopped);
         preview.report.insert("confirmed", static_cast<qint64>(preview.candidates.size()));
         return preview.report;
     });

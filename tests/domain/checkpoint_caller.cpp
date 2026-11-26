@@ -2,6 +2,9 @@
 
 #include "domain/Checkpoint.h"
 #include "domain/CheckpointRestore.h"
+#include "musicdata/DocumentTraversal.h"
+#include "musicdata/Framing.h"
+#include "musicdata/ReaderRules.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
 #include "musicdata/Twin.h"
@@ -18,6 +21,7 @@
 #include <fstream>
 #include <iostream>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 using namespace muzaiten::domain;
@@ -414,6 +418,224 @@ void restoreControl(int argc, char **argv)
     std::cout << result.error().detail << '\n';
 }
 
+void stripListener(const std::filesystem::path &srcNamespace, const std::filesystem::path &dstNamespace)
+{
+    std::ifstream manifestIn(srcNamespace / "current.cbor", std::ios::binary);
+    require(manifestIn.good(), "Cannot open source checkpoint manifest");
+    const Bytes manifestRaw((std::istreambuf_iterator<char>(manifestIn)), std::istreambuf_iterator<char>());
+    auto manifest = decodeRecord(manifestRaw, 1024 * 1024);
+    auto *manifestEntries = std::get_if<Value::Map>(&manifest.data);
+    require(manifestEntries != nullptr, "Manifest must be a CBOR map");
+    Value *segmentsVal = nullptr;
+    for (auto &[k, v] : *manifestEntries) {
+        if (const auto *name = std::get_if<std::string>(&k.data); name && *name == "segments") {
+            segmentsVal = &v;
+            break;
+        }
+    }
+    auto *segments = segmentsVal ? std::get_if<Value::Array>(&segmentsVal->data) : nullptr;
+    require(segments && segments->size() == 1, "Expected a single-segment checkpoint manifest");
+    const std::string gen(textMember(segments->front(), "generation"));
+    require(!gen.empty(), "Missing segment generation");
+
+    std::filesystem::create_directories(dstNamespace);
+    require(::chmod(dstNamespace.c_str(), 0700) == 0, "Cannot set namespace permissions");
+
+    const auto srcSegment = srcNamespace / (gen + ".mlb");
+    const auto dstSegment = dstNamespace / (gen + ".mlb");
+    std::ifstream in(srcSegment, std::ios::binary);
+    require(in.good(), "Cannot open source segment");
+    std::ofstream out(dstSegment, std::ios::binary | std::ios::trunc);
+    require(out.good(), "Cannot create destination segment");
+
+    struct StripVisitor final : RecordVisitor {
+        explicit StripVisitor(std::ostream &stream) : writer(stream, Carrier::Mlb) {}
+        FrameWriter writer;
+        Sha256 sha;
+        Digest digest{};
+
+        void record(Carrier, RecordKind kind, const Value &, ByteView raw) override
+        {
+            if (kind == Header) {
+                auto envelope = decodeRecord(raw);
+                auto &body = std::get<Value::Map>(envelope.data).front().second;
+                auto &fields = std::get<Value::Map>(body.data);
+                for (auto it = fields.begin(); it != fields.end(); ++it) {
+                    if (const auto *name = std::get_if<std::string>(&it->first.data); name && *name == "extensions") {
+                        auto &ext = std::get<Value::Map>(it->second.data);
+                        std::erase_if(ext, [](const auto &entry) {
+                            const auto *key = std::get_if<std::string>(&entry.first.data);
+                            return key && *key == "org.muzaiten.recovery-listener.v1";
+                        });
+                        if (ext.empty()) fields.erase(it);
+                        break;
+                    }
+                }
+                const auto encoded = encodeRecord(envelope);
+                sha.add(encoded);
+                writer.writeRecord(encoded);
+            } else if (kind == Trailer) {
+                digest = sha.finish();
+                auto envelope = decodeRecord(raw);
+                auto &body = std::get<Value::Map>(envelope.data).front().second;
+                setMember(body, "sha256", Value{Bytes(digest.begin(), digest.end())});
+                writer.writeRecord(encodeRecord(envelope));
+            } else {
+                sha.add(raw);
+                writer.writeRecord(raw);
+            }
+        }
+
+        void finish(const Digest &) override { writer.finish(); }
+    };
+
+    StripVisitor visitor(out);
+    StructureOptions options{};
+    options.profile = ValueProfile::Muzaiten;
+    (void)traverseDocument(in, options, &visitor);
+    out.close();
+    require(out.good(), "Failed writing stripped segment");
+    require(::chmod(dstSegment.c_str(), 0600) == 0, "Cannot set segment permissions");
+
+    setMember(segments->front(), "sha256", Value{Bytes(visitor.digest.begin(), visitor.digest.end())});
+    const auto updatedManifest = encodeRecord(manifest);
+    const auto dstManifest = dstNamespace / "current.cbor";
+    std::ofstream manifestOut(dstManifest, std::ios::binary | std::ios::trunc);
+    manifestOut.write(reinterpret_cast<const char *>(updatedManifest.data()),
+        static_cast<std::streamsize>(updatedManifest.size()));
+    manifestOut.close();
+    require(manifestOut.good(), "Failed writing stripped manifest");
+    require(::chmod(dstManifest.c_str(), 0600) == 0, "Cannot set manifest permissions");
+
+    const QByteArray hex = QByteArray(reinterpret_cast<const char *>(visitor.digest.data()),
+        static_cast<qsizetype>(visitor.digest.size())).toHex();
+    std::cout << hex.constData() << '\n';
+}
+
+int activatePhase(int argc, char **argv)
+{
+    require(argc == 14 || argc == 15,
+        "Expected mode, phase, source, lineage, point, destination, prior, operation, reconciliation and optional listener");
+    const std::string_view mode(argv[2]);
+    require(mode == "pause" || mode == "interrupt" || mode == "cancel-pause-cleanup", "Unknown activation phase mode");
+    const std::string_view phaseName(argv[3]);
+    ActivationPhase targetPhase{};
+    if (phaseName == "before-reclaim-delete") targetPhase = ActivationPhase::BeforeReclaimDelete;
+    else if (phaseName == "after-reclaim-quarantine") targetPhase = ActivationPhase::AfterReclaimQuarantine;
+    else if (phaseName == "after-reclaim-owner-marked") targetPhase = ActivationPhase::AfterReclaimOwnerMarked;
+    else if (phaseName == "before-verify-new-stage") targetPhase = ActivationPhase::BeforeVerifyNewStage;
+    else if (phaseName == "before-staged-cut-record") targetPhase = ActivationPhase::BeforeStagedCutRecord;
+    else if (phaseName == "before-receipt-publish") targetPhase = ActivationPhase::BeforeReceiptPublish;
+    else if (phaseName == "after-receipt-publish") targetPhase = ActivationPhase::AfterReceiptPublish;
+    else if (phaseName == "after-stage-promote") targetPhase = ActivationPhase::AfterStagePromote;
+    else if (phaseName == "before-stage-cleanup") targetPhase = ActivationPhase::BeforeStageCleanup;
+    else throw std::runtime_error("Unknown activation phase");
+
+    ListenerReconciliation reconciliation = ListenerReconciliation::None;
+    const std::string_view recName(argv[13]);
+    if (recName == "none") reconciliation = ListenerReconciliation::None;
+    else if (recName == "link") reconciliation = ListenerReconciliation::Link;
+    else if (recName == "keep-separate") reconciliation = ListenerReconciliation::KeepSeparate;
+    else throw std::runtime_error("Unknown reconciliation mode");
+
+    const auto digest = QByteArray::fromHex(argv[9]);
+    ActivateCheckpointRestore request;
+    request.source = argv[4];
+    request.lineage = {argv[5], argv[6], argv[7]};
+    request.point.generation = argv[8];
+    require(digest.size() == std::ssize(request.point.digest), "Expected a checkpoint digest");
+    std::ranges::copy(digest, request.point.digest.begin());
+    request.destination = argv[10];
+    request.priorGeneration = argv[11];
+    request.operation = argv[12];
+    request.reconciliation = reconciliation;
+    if (argc == 15) request.listener = argv[14];
+
+    bool cancelled = false;
+    const auto result = activateCheckpointRestore(request, {}, [&] { return cancelled; }, [&](ActivationPhase at) {
+        if (mode == "cancel-pause-cleanup") {
+            if (at == targetPhase) {
+                cancelled = true;
+                return;
+            }
+            if (at == ActivationPhase::BeforeStageCleanup && cancelled) {
+                std::cout << "paused" << std::endl;
+                require(std::cin.get() == '\n', "Activation cleanup pause was interrupted");
+            }
+            return;
+        }
+        if (at != targetPhase) return;
+        if (mode == "interrupt") ::kill(::getpid(), SIGKILL);
+        std::cout << "paused" << std::endl;
+        require(std::cin.get() == '\n', "Activation pause was interrupted");
+    });
+    if (!result) {
+        std::cerr << result.error().detail << '\n';
+        if (result.error().code == CoreErrorCode::Cancelled) return 130;
+        return result.error().code == CoreErrorCode::Busy ? 4 : 1;
+    }
+    const QJsonObject out{
+        {"operation", QString::fromStdString(result->operation)},
+        {"prior_generation", QString::fromStdString(result->priorGeneration)},
+        {"installed", QJsonObject{
+            {"installation", QString::fromStdString(result->installed.installation)},
+            {"core_origin", QString::fromStdString(result->installed.coreOrigin)},
+            {"history_origin", QString::fromStdString(result->installed.historyOrigin)},
+        }},
+        {"replayed", result->replayed},
+    };
+    std::cout << QJsonDocument(out).toJson(QJsonDocument::Compact).constData() << '\n';
+    return 0;
+}
+
+int freshRestorePhase(int argc, char **argv)
+{
+    require(argc == 12 || argc == 13,
+        "Expected mode, phase, source, lineage, point, destination, operation and optional listener");
+    const std::string_view mode(argv[2]);
+    require(mode == "pause" || mode == "interrupt", "Unknown fresh restore phase mode");
+    const std::string_view phaseName(argv[3]);
+    FreshRestorePhase targetPhase{};
+    if (phaseName == "before-publish") targetPhase = FreshRestorePhase::BeforePublish;
+    else if (phaseName == "after-reclaim-quarantine") targetPhase = FreshRestorePhase::AfterReclaimQuarantine;
+    else if (phaseName == "after-reclaim-owner-marked") targetPhase = FreshRestorePhase::AfterReclaimOwnerMarked;
+    else if (phaseName == "after-reclaim-first-unlink") targetPhase = FreshRestorePhase::AfterReclaimFirstUnlink;
+    else throw std::runtime_error("Unknown fresh restore phase");
+
+    const auto digest = QByteArray::fromHex(argv[9]);
+    RestoreCheckpoint request;
+    request.source = argv[4];
+    request.lineage = {argv[5], argv[6], argv[7]};
+    request.point.generation = argv[8];
+    require(digest.size() == std::ssize(request.point.digest), "Expected a checkpoint digest");
+    std::ranges::copy(digest, request.point.digest.begin());
+    request.destination = argv[10];
+    request.operation = argv[11];
+    if (argc == 13) request.listener = argv[12];
+
+    const auto result = restoreCheckpoint(request, {}, {}, [&](FreshRestorePhase at) {
+        if (at != targetPhase) return;
+        if (mode == "interrupt") ::kill(::getpid(), SIGKILL);
+        std::cout << "paused" << std::endl;
+        require(std::cin.get() == '\n', "Fresh restore pause was interrupted");
+    });
+    if (!result) {
+        std::cerr << result.error().detail << '\n';
+        return result.error().code == CoreErrorCode::Busy ? 4 : 1;
+    }
+    const QJsonObject out{
+        {"operation", QString::fromStdString(result->operation)},
+        {"installed", QJsonObject{
+            {"installation", QString::fromStdString(result->installed.installation)},
+            {"core_origin", QString::fromStdString(result->installed.coreOrigin)},
+            {"history_origin", QString::fromStdString(result->installed.historyOrigin)},
+        }},
+        {"replayed", result->replayed},
+    };
+    std::cout << QJsonDocument(out).toJson(QJsonDocument::Compact).constData() << '\n';
+    return 0;
+}
+
 void encodeDocument(const std::filesystem::path &outputPath, Carrier carrier)
 {
     std::ofstream output(outputPath, std::ios::binary | std::ios::trunc);
@@ -435,6 +657,16 @@ void encodeDocument(const std::filesystem::path &outputPath, Carrier carrier)
 
 int run(int argc, char **argv)
 {
+    if (argc == 4 && std::string_view(argv[1]) == "strip-listener") {
+        stripListener(argv[2], argv[3]);
+        return 0;
+    }
+    if (argc >= 14 && std::string_view(argv[1]) == "activate-phase") {
+        return activatePhase(argc, argv);
+    }
+    if (argc >= 12 && std::string_view(argv[1]) == "fresh-restore-phase") {
+        return freshRestorePhase(argc, argv);
+    }
     require(argc >= 4, "Expected isolated root, generation and command");
     if (std::string_view(argv[3]) == "encode-mzt" || std::string_view(argv[3]) == "encode-mlb"
         || std::string_view(argv[3]) == "encode-mhm") {
@@ -453,9 +685,11 @@ int run(int argc, char **argv)
     muzaiten::test::ProcessCoordinator owner;
     take(await<void>([&](auto ready) {
         owner = muzaiten::test::makeProcessCoordinator(path,
-            command == "seed" ? DomainOpen::InitializePair : DomainOpen::ExistingPair, std::move(ready));
+            (command == "seed" || command == "init-only") ? DomainOpen::InitializePair : DomainOpen::ExistingPair, std::move(ready));
     }));
-    if (command == "seed") {
+    if (command == "init-only") {
+        return 0;
+    } else if (command == "seed") {
         seed(*owner);
     } else if (command == "mutate") {
         require(argc == 5, "Expected retired playlist");

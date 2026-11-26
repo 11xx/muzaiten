@@ -49,14 +49,15 @@ struct PairProtocol {
     static PortableImportOutcome importPortable(CoreStore &core, const HistoryCall &history,
         const PortableStage &stage, const PortableStop &stop, const OwnCheckpoint *restore = nullptr);
     static void restoreFresh(const HistoryPath &path, const PortableStage &stage, const OwnCheckpoint &choice,
-        const PortableStop &stop);
+        const PortableStop &stop, std::shared_ptr<GenerationLease> *heldLease = nullptr);
     static void verifyWritable(const HistoryPath &path, const PortableStop &stop);
     static std::size_t enrichLegacyPlaylistMatches(const HistoryPath &path,
         const std::shared_ptr<GenerationLease> &owner,
         const std::function<void(const CoreInstallation &, const HistoryInstallation &)> &checkOwners,
         const std::function<std::size_t(const Database &)> &enrich, const PortableStop &stop);
     static void restoreUsed(const HistoryPath &path, const PortableStage &stage, const OwnCheckpoint &choice,
-        const PortableStop &stop, const std::function<void()> &onStageCreated = {});
+        const PortableStop &stop, const std::function<void()> &onStageCreated = {},
+        std::shared_ptr<GenerationLease> *heldLease = nullptr);
     static PairedCut cut(const CoreStore &core, const HistoryStore &history);
     static CoreResult<std::vector<std::string>> effects(const HistoryStore &history,
         std::uint64_t sequence, std::string_view after, unsigned limit);

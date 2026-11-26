@@ -1,5 +1,6 @@
 """Reopen the output of the real offline legacy preparation command."""
 
+import ast
 from contextlib import closing
 import json
 import os
@@ -251,7 +252,21 @@ os._exit(0)
         self.assertFalse((self.workspace / "prepared-orphan").exists())
 
     def test_cutover_and_selected_runtime(self):
-        self.run_cli(sys.executable, "-IB", Path(__file__).with_name("check_cutover.py"), CTL, APP, CONTRACT)
+        script = Path(__file__).with_name("check_cutover.py")
+        tree = ast.parse(script.read_text(encoding="utf-8"), filename=str(script))
+        names = []
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef) and node.name == "LegacyCutover":
+                names = [
+                    item.name
+                    for item in node.body
+                    if isinstance(item, ast.FunctionDef) and item.name.startswith("test_")
+                ]
+                break
+        self.assertTrue(names)
+        for name in names:
+            with self.subTest(cutover=name):
+                self.run_cli(sys.executable, "-IB", script, CTL, APP, CONTRACT, f"LegacyCutover.{name}")
 
     def test_schema_nine_imported_history_shape(self):
         # Exercise admission and mapping independently of the producer.

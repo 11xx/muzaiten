@@ -159,17 +159,49 @@ class LegacyDelivery(unittest.TestCase):
                 self.assertEqual(db.execute("SELECT scan_enabled FROM scan_roots WHERE path=?",
                                             (str(music),)).fetchone(), (1,))
             pointer = case.data / "generations/selected.cbor"
-            held = pointer.with_suffix(".held")
-            pointer.rename(held)
-            try:
-                failure = case.run_cli(prep.APP, "--check-storage", env=env, expected=2)
-                self.assertIn("interrupted legacy adoption", failure.stderr + failure.stdout)
-            finally:
-                held.rename(pointer)
+            pointer.unlink()
+            witness = private_state.parent / ".legacy-playback.sqlite"
+            witness.unlink()
+            staged_witness = private_state.parent / ".legacy-playback.sqlite.stage"
+            staged_witness.write_bytes(b"interrupted")
+            staged_witness.chmod(0o600)
+            for label, selector in (("unset", None), ("selected", "selected"),
+                                    ("explicit", generation), ("legacy", "legacy")):
+                probe_env = dict(env)
+                if selector is not None:
+                    probe_env["MUZAITEN_STORE_GENERATION"] = selector
+                with self.subTest(ordinary_selector=label):
+                    failure = case.run_cli(prep.APP, "--check-storage", env=probe_env, expected=2)
+                    self.assertIn("interrupted legacy adoption", failure.stderr + failure.stdout)
+                    ctl_failure = case.run_cli(prep.CTL, "genre-alias", "set", "blocked", label,
+                                               env=probe_env, expected=1)
+                    self.assertIn("interrupted legacy adoption", ctl_failure.stderr + ctl_failure.stdout)
+            recovered = case.cutover("confirm")
+            self.assertEqual(recovered["selected"], generation)
+            self.assertFalse(recovered["replayed"])
+            self.assertTrue(pointer.is_file())
+            self.assertTrue(witness.is_file())
+            self.assertEqual(witness.stat().st_mode & 0o777, 0o600)
+            self.assertFalse(staged_witness.exists())
             with runtime(case, env, generation):
                 refused = case.run_cli(*case.command, "inspect", expected=2)
                 self.assertFalse(json.loads(refused.stdout)["ok"])
             self.assertEqual(case.cutover("rollback")["selected"], "legacy")
+            rollback_file = case.data / "generations/.legacy-rollback.cbor"
+            valid_rollback = rollback_file.read_bytes()
+            rollback_file.write_bytes(b"")
+            rollback_file.chmod(0o600)
+            for label, selector in (("unset", None), ("legacy", "legacy"), ("explicit", generation)):
+                probe_env = dict(env)
+                if selector is not None:
+                    probe_env["MUZAITEN_STORE_GENERATION"] = selector
+                with self.subTest(ordinary_malformed_rollback=label):
+                    case.run_cli(prep.APP, "--check-storage", env=probe_env, expected=2)
+                    case.run_cli(prep.CTL, "genre-alias", "set", "blocked", label, env=probe_env, expected=1)
+            self.assertEqual(rollback_file.read_bytes(), b"")
+            rollback_file.write_bytes(valid_rollback)
+            rollback_file.chmod(0o600)
+            self.assertTrue(json.loads(case.run_cli(prep.APP, "--check-storage", env=env).stdout)["ok"])
             refused = case.run_cli(*case.command, "facts", expected=2)
             self.assertFalse(json.loads(refused.stdout)["ok"])
             self.assertEqual(case.cutover("resume")["selected"], generation)

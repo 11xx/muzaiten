@@ -58,20 +58,27 @@ ScrobbleDeliveryStore::ScrobbleDeliveryStore(const ScrobbleDeliveryPath &path)
         return;
     }
     QSqlQuery query(m_db);
-    m_ready = execute(query, QStringLiteral("PRAGMA journal_mode=WAL")) && query.next()
+    const bool walReady = execute(query, QStringLiteral("PRAGMA journal_mode=WAL")) && query.next()
         && query.value(0).toString() == QStringLiteral("wal")
-        && execute(query, QStringLiteral("PRAGMA synchronous=FULL"))
-        && execute(query, QStringLiteral(R"(CREATE TABLE IF NOT EXISTS scrobble_delivery(
-            generation_id TEXT NOT NULL, listen_id TEXT NOT NULL, destination_id TEXT NOT NULL,
-            listened_at INTEGER NOT NULL, track BLOB NOT NULL,
-            ready INTEGER NOT NULL CHECK(ready IN(0,1)), sent INTEGER NOT NULL DEFAULT 0 CHECK(sent IN(0,1)),
-            PRIMARY KEY(generation_id,listen_id,destination_id)) WITHOUT ROWID)"))
-        && execute(query, QStringLiteral(R"(CREATE INDEX IF NOT EXISTS scrobble_pending
-            ON scrobble_delivery(generation_id,destination_id,ready,sent,listened_at,listen_id))"))
-        && execute(query, QStringLiteral(R"(CREATE TABLE IF NOT EXISTS scrobble_meta(
-            generation_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
-            PRIMARY KEY(generation_id,key)) WITHOUT ROWID)"))
-        && ListenHistoryStore::ensureBridgedPendingOpSchema(m_db, &m_error);
+        && execute(query, QStringLiteral("PRAGMA synchronous=FULL"));
+    if (walReady && execute(query, QStringLiteral("BEGIN IMMEDIATE"))) {
+        auto rollback = qScopeGuard([&] { QSqlQuery(m_db).exec(QStringLiteral("ROLLBACK")); });
+        const bool schemaReady = execute(query, QStringLiteral(R"(CREATE TABLE IF NOT EXISTS scrobble_delivery(
+                generation_id TEXT NOT NULL, listen_id TEXT NOT NULL, destination_id TEXT NOT NULL,
+                listened_at INTEGER NOT NULL, track BLOB NOT NULL,
+                ready INTEGER NOT NULL CHECK(ready IN(0,1)), sent INTEGER NOT NULL DEFAULT 0 CHECK(sent IN(0,1)),
+                PRIMARY KEY(generation_id,listen_id,destination_id)) WITHOUT ROWID)"))
+            && execute(query, QStringLiteral(R"(CREATE INDEX IF NOT EXISTS scrobble_pending
+                ON scrobble_delivery(generation_id,destination_id,ready,sent,listened_at,listen_id))"))
+            && execute(query, QStringLiteral(R"(CREATE TABLE IF NOT EXISTS scrobble_meta(
+                generation_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
+                PRIMARY KEY(generation_id,key)) WITHOUT ROWID)"))
+            && execute(query, QStringLiteral("COMMIT"));
+        if (schemaReady) {
+            rollback.dismiss();
+            m_ready = ListenHistoryStore::ensureBridgedPendingOpSchema(m_db, &m_error);
+        }
+    }
     if (!m_ready && m_error.isEmpty()) m_error = QStringLiteral("Cannot enable scrobble delivery WAL mode");
 }
 

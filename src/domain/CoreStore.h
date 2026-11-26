@@ -64,6 +64,21 @@ private:
     std::string id;
 };
 
+// Canonical portable TypeID check shared across checkpoint and selection readers.
+bool isCanonicalTypeId(std::string_view value, std::string_view expectedPrefix);
+
+// Canonical listener reconciliation invariant shared across activation receipt readers.
+bool isConsistentActivationReconciliation(std::string_view reconciliation,
+    std::string_view reconciledListener, std::string_view explicitListener);
+
+// Canonical checkpoint lineage and recovery-point identifier invariant shared
+// across activation and fresh-restore receipt readers.
+bool isCanonicalReceiptLineage(std::string_view sourceInstallation,
+    std::string_view sourceCoreOrigin, std::string_view sourceHistoryOrigin,
+    std::string_view installedInstallation,
+    std::string_view installedCoreOrigin, std::string_view installedHistoryOrigin,
+    std::string_view pointGeneration);
+
 class CorePath {
 public:
     const GenerationId &generationId() const { return generation; }
@@ -81,11 +96,19 @@ private:
     friend class detail::LocalSnapshot;
     friend class HistoryPath;
     friend class HistoryStore;
-    CorePath(AppPaths::Profile selected, GenerationId identifier, std::filesystem::path path)
-        : profile(std::move(selected)), generation(std::move(identifier)), file(std::move(path)) {}
+    enum class StageKind { None, UsedGeneration, FreshProfile };
+    CorePath(AppPaths::Profile selected, GenerationId identifier, std::filesystem::path path,
+        StageKind stage = StageKind::None)
+        : profile(std::move(selected)), generation(std::move(identifier)), file(std::move(path)), stageKind(stage) {}
+    static CoreResult<CorePath> checkedStaging(const AppPaths::Profile &profile, const GenerationId &generation,
+        std::string_view stageDirectory);
+    static CoreResult<CorePath> checkedFreshStaging(const AppPaths::Profile &profile, const GenerationId &generation);
+    CoreResult<void> recheck() const;
+    bool isStaging() const { return stageKind != StageKind::None; }
     AppPaths::Profile profile;
     GenerationId generation;
     std::filesystem::path file;
+    StageKind stageKind = StageKind::None;
 };
 
 struct CatalogueRecord {

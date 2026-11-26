@@ -8,14 +8,15 @@
 #include "musicdata/TypeId.h"
 
 #include <QFile>
-#include <QSaveFile>
 #include <QUuid>
 
 #include <algorithm>
+#include <cerrno>
 #include <charconv>
 #include <fcntl.h>
 #include <limits>
 #include <set>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace muzaiten::domain::detail {
@@ -553,22 +554,63 @@ bool advanceWitness(const Database &db, const WitnessState &state, const std::op
     if (state.present && state.own.serial == state.last && !advancePeer) return false;
 
     const std::filesystem::path database(sqlite3_db_filename(db.get(), "main"));
-    const auto path = database.native() + ".accepted";
+    const auto finalLeaf = database.filename().native() + ".accepted";
+    const auto tempLeaf = finalLeaf + ".tmp";
     const auto own = latestWitness(db, state);
     auto raw = QByteArray::fromStdString(own.origin) + '\n' + QByteArray::number(own.serial) + '\n'
         + QByteArray::fromStdString(own.token) + '\n';
     if (const auto &pin = advancePeer ? peer : state.peer)
         raw += QByteArray::fromStdString(pin->origin) + ' ' + QByteArray::number(pin->serial) + ' '
             + QByteArray::fromStdString(pin->token) + '\n';
-    QSaveFile file(QFile::decodeName(path.c_str()));
-    if (!file.open(QIODevice::WriteOnly) || !file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner)
-        || file.write(raw) != raw.size() || !file.flush() || ::fsync(file.handle()) != 0 || !file.commit())
-        fail(CoreErrorCode::Storage, "Cannot publish acknowledged write witness");
-    const int directory = ::open(database.parent_path().c_str(), O_RDONLY | O_CLOEXEC | O_DIRECTORY);
+    const int directory = ::open(database.parent_path().c_str(), O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
     if (directory < 0) fail(CoreErrorCode::Storage, "Cannot open write witness directory");
-    const int synced = ::fsync(directory);
-    ::close(directory);
-    if (synced != 0) fail(CoreErrorCode::Storage, "Cannot sync write witness directory");
+    struct DirGuard {
+        int fd;
+        ~DirGuard() { if (fd >= 0) ::close(fd); }
+    } dirGuard{directory};
+
+    struct stat existingTemp{};
+    if (::fstatat(directory, tempLeaf.c_str(), &existingTemp, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (!S_ISREG(existingTemp.st_mode) || existingTemp.st_uid != ::geteuid()
+            || existingTemp.st_nlink != 1 || (existingTemp.st_mode & 07777) != 0600)
+            fail(CoreErrorCode::UnsafePath, "Unsafe acknowledged write witness staging file");
+        if (::unlinkat(directory, tempLeaf.c_str(), 0) != 0 && errno != ENOENT)
+            fail(CoreErrorCode::Storage, "Cannot clear stale acknowledged write witness staging file");
+    } else if (errno != ENOENT) {
+        fail(CoreErrorCode::Storage, "Cannot inspect acknowledged write witness staging file");
+    }
+
+    const int fd = ::openat(directory, tempLeaf.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) fail(CoreErrorCode::Storage, "Cannot create acknowledged write witness staging file");
+    bool published = false;
+    struct FileGuard {
+        int dirFd;
+        int fileFd;
+        const std::string &tempName;
+        const bool &done;
+        ~FileGuard() {
+            if (fileFd >= 0) ::close(fileFd);
+            if (!done) (void)::unlinkat(dirFd, tempName.c_str(), 0);
+        }
+    } fileGuard{directory, fd, tempLeaf, published};
+
+    if (::fchmod(fd, 0600) != 0)
+        fail(CoreErrorCode::Storage, "Cannot set acknowledged write witness permissions");
+    for (qsizetype offset = 0; offset < raw.size();) {
+        const auto written = ::write(fd, raw.constData() + offset, static_cast<std::size_t>(raw.size() - offset));
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) fail(CoreErrorCode::Storage, "Cannot write acknowledged write witness");
+        offset += static_cast<qsizetype>(written);
+    }
+    if (::fsync(fd) != 0)
+        fail(CoreErrorCode::Storage, "Cannot sync acknowledged write witness");
+    ::close(fileGuard.fileFd);
+    fileGuard.fileFd = -1;
+    if (::renameat(directory, tempLeaf.c_str(), directory, finalLeaf.c_str()) != 0)
+        fail(CoreErrorCode::Storage, "Cannot publish acknowledged write witness");
+    published = true;
+    if (::fsync(directory) != 0)
+        fail(CoreErrorCode::Storage, "Cannot sync write witness directory");
     return true;
 }
 
@@ -898,15 +940,17 @@ std::size_t PairProtocol::enrichLegacyPlaylistMatches(const HistoryPath &path,
 }
 
 void PairProtocol::restoreFresh(const HistoryPath &path, const PortableStage &stage, const OwnCheckpoint &choice,
-    const PortableStop &stop)
+    const PortableStop &stop, std::shared_ptr<GenerationLease> *heldLease)
 {
-    restoreUsed(path, stage, choice, stop, {});
+    restoreUsed(path, stage, choice, stop, {}, heldLease);
 }
 
 void PairProtocol::restoreUsed(const HistoryPath &path, const PortableStage &stage, const OwnCheckpoint &choice,
-    const PortableStop &stop, const std::function<void()> &onStageCreated)
+    const PortableStop &stop, const std::function<void()> &onStageCreated,
+    std::shared_ptr<GenerationLease> *heldLease)
 {
     auto owner = GenerationLease::acquire(path.corePath(), true);
+    if (heldLease) *heldLease = owner;
     auto core = checkedResult(CoreStore::open(path.corePath(), CoreOpen::Initialize, owner, true, stop));
     if (onStageCreated) onStageCreated();
     const auto installation = checkedResult(core.installation());

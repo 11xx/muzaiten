@@ -447,6 +447,7 @@ void DomainCoordinator::start(HistoryPath path, DomainOpen mode)
     const auto cancel = [flag = openingCancelled] { return flag->load(); };
     lanes->core.submit(this, {}, [core, pathForCore, historyFile, fresh, cancel](CoreLane &lane) {
         *core = detail::storeResult([&] {
+            detail::checkedResult(HistoryPath::checkNotUnpublishedRestoreStage(pathForCore.profile, pathForCore.generation));
             auto lease = GenerationLease::acquire(pathForCore, fresh);
             if (!fresh && !detail::privateFileExists(historyFile))
                 detail::fail(CoreErrorCode::Unopened, "History is incomplete");

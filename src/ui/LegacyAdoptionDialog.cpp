@@ -1,6 +1,7 @@
 #include "ui/LegacyAdoptionDialog.h"
 
 #include "app/AppPaths.h"
+#include "app/StoreGeneration.h"
 #include "app/StorePathChecks.h"
 #include "domain/HistoryStore.h"
 #include "musicdata/TypeId.h"
@@ -95,6 +96,8 @@ public:
     explicit Dialog(AppPaths::Profile appProfile);
     void reject() override;
 private:
+    enum class AdoptionState { Clear, Interrupted, Invalid };
+
     void browseWorkspace();
     void readReceipt();
     void run(const QString &verb, const QStringList &arguments);
@@ -103,6 +106,7 @@ private:
     void action(const QString &verb);
     void openLibrary();
     QString generation() const;
+    AdoptionState adoptionState() const;
     QProcessEnvironment processEnvironment(const QString &selection) const;
 
     AppPaths::Profile profile;
@@ -142,6 +146,7 @@ Dialog::Dialog(AppPaths::Profile appProfile) : profile(std::move(appProfile))
     fields->addRow(chooseMedia, mediaLabel);
     layout->addLayout(fields);
     status = new QLabel(u"Work with a closed legacy library."_s, this);
+    status->setObjectName(u"legacyAdoptionStatus"_s);
     status->setTextFormat(Qt::PlainText);
     status->setWordWrap(true);
     layout->addWidget(status);
@@ -209,8 +214,11 @@ Dialog::Dialog(AppPaths::Profile appProfile) : profile(std::move(appProfile))
     });
     for (auto *control : findChildren<QPushButton *>()) control->setAutoDefault(false);
     const auto current = generation();
-    status->setText(current.isEmpty() ? u"Cannot read the selected generation."_s :
-        current == u"legacy"_s ? u"Legacy library selected"_s : u"Selected generation %1"_s.arg(current));
+    const auto state = adoptionState();
+    status->setText(state == AdoptionState::Interrupted
+            ? u"Finish the interrupted legacy adoption before opening the library."_s
+            : current.isEmpty() || state == AdoptionState::Invalid ? u"Cannot read the selected generation."_s
+            : current == u"legacy"_s ? u"Legacy library selected"_s : u"Selected generation %1"_s.arg(current));
     updateButtons();
 }
 
@@ -232,6 +240,16 @@ QString Dialog::generation() const
     const auto selected = HistoryPath::readSelectedGeneration(profile);
     if (selected) return QString::fromStdString(selected->generation.text());
     return selected.error().code == CoreErrorCode::Unopened ? u"legacy"_s : QString{};
+}
+
+Dialog::AdoptionState Dialog::adoptionState() const
+{
+    try {
+        return StoreGeneration::interruptedLegacyAdoption(profile)
+            ? AdoptionState::Interrupted : AdoptionState::Clear;
+    } catch (const StoreGeneration::Refusal &) {
+        return AdoptionState::Invalid;
+    }
 }
 
 void Dialog::browseWorkspace()
@@ -326,7 +344,7 @@ void Dialog::finish(const QString &verb, int exit)
             const auto item = issue.toObject();
             const auto error = item.value(u"error"_s).toString();
             const auto owner = label(item.value(u"store"_s).toString());
-            if (!error.isEmpty()) errors << (owner.isEmpty() ? error : u"%1 — %2"_s.arg(owner, error));
+            if (!error.isEmpty()) errors << (owner.isEmpty() ? error : u"%1: %2"_s.arg(owner, error));
         }
         status->setText(exit == 130 ? u"Cancelled."_s : errors.isEmpty() ? u"Could not complete the legacy operation."_s
             : errors.join(u'\n'));
@@ -365,6 +383,7 @@ void Dialog::updateButtons()
 {
     const bool idle = process.state() == QProcess::NotRunning;
     const auto current = generation();
+    const auto state = adoptionState();
     choose->setEnabled(idle);
     chooseMedia->setEnabled(idle);
     load->setEnabled(idle);
@@ -374,11 +393,11 @@ void Dialog::updateButtons()
     const QDir selections(QDir(profile.data).filePath(u"generations"_s));
     const bool adopted = QFileInfo(selections.filePath(u".legacy-adoption.json"_s)).isFile();
     const bool rolledBack = QFileInfo(selections.filePath(u".legacy-rollback.cbor"_s)).isFile();
-    confirm->setEnabled(hasReview && !rolledBack && current == u"legacy"_s);
-    rollback->setEnabled(hasReview && adopted && current == output);
-    resume->setEnabled(hasReview && rolledBack && current == u"legacy"_s);
+    confirm->setEnabled(hasReview && !rolledBack && current == u"legacy"_s && state != AdoptionState::Invalid);
+    rollback->setEnabled(hasReview && adopted && current == output && state == AdoptionState::Clear);
+    resume->setEnabled(hasReview && rolledBack && current == u"legacy"_s && state == AdoptionState::Clear);
     resume->setText(resumedDigest.isEmpty() ? u"Review resume…"_s : u"Resume adoption…"_s);
-    reopen->setEnabled(idle && !current.isEmpty());
+    reopen->setEnabled(idle && !current.isEmpty() && state == AdoptionState::Clear);
     cancel->setText(idle ? u"Close"_s : u"Cancel operation"_s);
 }
 
@@ -405,8 +424,18 @@ void Dialog::action(const QString &verb)
 
 void Dialog::openLibrary()
 {
+    const auto state = adoptionState();
     const auto selected = generation();
-    if (selected.isEmpty()) return;
+    if (state == AdoptionState::Interrupted) {
+        status->setText(u"Finish the interrupted legacy adoption before opening the library."_s);
+        updateButtons();
+        return;
+    }
+    if (state != AdoptionState::Clear || selected.isEmpty()) {
+        status->setText(u"Cannot read the selected generation."_s);
+        updateButtons();
+        return;
+    }
     QProcess application;
     application.setProcessEnvironment(processEnvironment(profile.root.isEmpty() ? QString() : selected));
     application.setProgram(QCoreApplication::applicationFilePath());
@@ -426,9 +455,14 @@ void Dialog::reject()
 
 }
 
+std::unique_ptr<QDialog> LegacyAdoptionDialog::create(const AppPaths::Profile &profile)
+{
+    return std::make_unique<Dialog>(profile);
+}
+
 int LegacyAdoptionDialog::run(const AppPaths::Profile &profile)
 {
-    Dialog dialog(profile);
-    dialog.exec();
+    const auto dialog = create(profile);
+    dialog->exec();
     return 0;
 }

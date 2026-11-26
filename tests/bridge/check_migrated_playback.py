@@ -1,9 +1,11 @@
 """Exercise automatic and reviewed playback through the adopted native runtime."""
 
+from contextlib import closing
 from datetime import datetime, timezone
 import json
 import os
 import socket
+import sqlite3
 from pathlib import Path
 import sys
 import time
@@ -172,6 +174,46 @@ def check_reviewed_relinks(exercise, *, differing):
 
         exercise(case, "play")
         if not differing:
+            # A witness table using non-canonical column collation (e.g. COLLATE RTRIM)
+            # must neither match a trailing-space file ID during playback nor pass relink-confirm.
+            valid_witness = witness.read_bytes()
+            with prep.connect(witness) as db:
+                row = db.execute("SELECT file,recording,path,device,inode,bytes,mtime,mtime_ns,ctime,ctime_ns,duration,"
+                                 "reviewed_at,review_digest FROM reviewed_witness").fetchone()
+                assert row is not None
+            for ddl, params in (
+                ("CREATE TABLE witness(file TEXT NOT NULL COLLATE RTRIM,recording TEXT NOT NULL,path TEXT NOT NULL,"
+                 "device TEXT NOT NULL,inode TEXT NOT NULL,bytes INTEGER NOT NULL,mtime INTEGER NOT NULL,"
+                 "mtime_ns INTEGER NOT NULL,ctime INTEGER NOT NULL,ctime_ns INTEGER NOT NULL,duration INTEGER NOT NULL,"
+                 "PRIMARY KEY(file COLLATE BINARY,recording COLLATE BINARY)) WITHOUT ROWID",
+                 (row[0] + " ", *row[1:11])),
+                ("CREATE TABLE reviewed_witness(file TEXT NOT NULL COLLATE RTRIM,recording TEXT NOT NULL,path TEXT NOT NULL,"
+                 "device TEXT NOT NULL,inode TEXT NOT NULL,bytes INTEGER NOT NULL,mtime INTEGER NOT NULL,"
+                 "mtime_ns INTEGER NOT NULL,ctime INTEGER NOT NULL,ctime_ns INTEGER NOT NULL,duration INTEGER NOT NULL,"
+                 "reviewed_at INTEGER NOT NULL,review_digest TEXT NOT NULL,"
+                 "PRIMARY KEY(file COLLATE BINARY,recording COLLATE BINARY)) WITHOUT ROWID",
+                 (row[0] + " ", *row[1:])),
+            ):
+                witness.unlink()
+                table = "reviewed_witness" if "reviewed_witness" in ddl else "witness"
+                with closing(sqlite3.connect(witness)) as db, db:
+                    db.execute("PRAGMA application_id = 1297763408")
+                    db.execute(ddl)
+                    placeholders = ",".join("?" * len(params))
+                    db.execute(f"INSERT INTO {table} VALUES({placeholders})", params)
+                witness.chmod(0o600)
+                rtrim_bytes = witness.read_bytes()
+                exercise(case, "blocked")
+                rtrim_preview = relink("relink-preview")
+                assert rtrim_preview["summary"]["eligible"] >= 1, rtrim_preview
+                refused_relink = relink("relink-confirm", rtrim_preview["review_digest"], expected=2)
+                assert refused_relink["code"] == "Refused", refused_relink
+                assert "Invalid playback witness database" in refused_relink["error"], refused_relink
+                assert witness.read_bytes() == rtrim_bytes
+            witness.write_bytes(valid_witness)
+            witness.chmod(0o600)
+            exercise(case, "play")
+
             replace_media(path, path.stat())
             exercise(case, "blocked")
             exercise(case, "scan")
@@ -194,6 +236,11 @@ def run_case():
         prepared = case.prepare("migrated-playback")
         selected = case.cutover("confirm")
         assert selected["selected"] == prepared["generation"], selected
+        initial_state = case.data / "generations" / prepared["generation"] / "bridge-runtime/state"
+        initial_witness = initial_state / ".legacy-playback.sqlite"
+        assert initial_witness.is_file() and (initial_witness.stat().st_mode & 0o777) == 0o600
+        assert not list(initial_state.glob(".legacy-playback.sqlite.stage*"))
+        assert not (case.workspace / "legacy-bridge/cut").exists()
 
         exercise(case, "scan")
         exercise(case, "play")
@@ -204,6 +251,32 @@ def run_case():
         witness.rename(case.workspace / "initial-playback-proof.sqlite")
         exercise(case, "blocked")
         assert case.cutover("confirm")["replayed"]
+        exercise(case, "play")
+
+        # Rolling back and making .legacy-playback.sqlite non-private (0o644) must refuse
+        # resume before switching the selector; restoring 0o600 restores resume and playback,
+        # and active resume/confirm replay also refuse while the witness is 0o644.
+        pointer = case.data / "generations/selected.cbor"
+        rollback_file = case.data / "generations/.legacy-rollback.cbor"
+        assert case.cutover("rollback")["selected"] == "legacy"
+        valid_rollback = rollback_file.read_bytes()
+        valid_witness = witness.read_bytes()
+        witness.chmod(0o644)
+        refused_resume = case.cutover("resume", 2)
+        assert "Playback witness database must be private" in refused_resume["issues"][0]["error"], refused_resume
+        assert not pointer.exists()
+        assert rollback_file.read_bytes() == valid_rollback
+        assert witness.read_bytes() == valid_witness
+        witness.chmod(0o600)
+        assert case.cutover("resume")["selected"] == prepared["generation"]
+        exercise(case, "play")
+        witness.chmod(0o644)
+        refused_active_resume = case.cutover("resume", 2)
+        assert "Playback witness database must be private" in refused_active_resume["issues"][0]["error"], refused_active_resume
+        refused_active_confirm = case.cutover("confirm", 2)
+        assert "Playback witness database must be private" in refused_active_confirm["issues"][0]["error"], refused_active_confirm
+        witness.chmod(0o600)
+        assert case.cutover("resume")["replayed"]
         exercise(case, "play")
 
         # Keep the original pathname, byte length, and exact mtime. The fresh scan must

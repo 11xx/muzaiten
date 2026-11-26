@@ -13,12 +13,75 @@ struct SelectedGenerationRecord {
     std::string priorGeneration;
 };
 
+// Maximum number of activation hops allowed from a selected generation back to
+// its root or legacy adoption anchor.
+inline constexpr int kMaxActivationLineageDepth = 1024;
+
+struct ActivationSelectionReceipt {
+    std::uint64_t version = 2;
+    GenerationId installedGeneration;
+    std::string operation;
+    GenerationId priorGeneration;
+    std::string priorOperation;
+    std::string legacyAdoption;
+    std::string localListener;
+    std::string installedCoreOrigin;
+    std::string installedHistoryOrigin;
+};
+
+struct FreshRestoreSelectionReceipt {
+    GenerationId installedGeneration;
+    std::string operation;
+    std::string localListener;
+    std::string coreOrigin;
+    std::string historyOrigin;
+};
+
 class HistoryPath {
 public:
     static CoreResult<HistoryPath> checked(const AppPaths::Profile &profile, const GenerationId &generation,
         const QString &explicitFile = {});
+    // Internal helper for restore activation staging inside a dot-prefixed
+    // directory (.muzaiten-stage-<generation>) outside the GenerationId namespace.
+    static CoreResult<HistoryPath> forStagingDirectory(const AppPaths::Profile &profile,
+        const GenerationId &generation, std::string_view stageDirectory);
+    // Internal helper for fresh-profile restore staging inside a dot-prefixed
+    // profile directory (.muzaiten-restore-<generation>) before publication.
+    static CoreResult<HistoryPath> forFreshStaging(const AppPaths::Profile &profile,
+        const GenerationId &generation);
     static CoreResult<std::filesystem::path> selectedFile(const AppPaths::Profile &profile);
     static CoreResult<SelectedGenerationRecord> readSelectedGeneration(const AppPaths::Profile &profile);
+    static CoreResult<SelectedGenerationRecord> readLegacyRollback(const AppPaths::Profile &profile);
+    static CoreResult<ActivationSelectionReceipt> readActivationSelectionReceipt(
+        const AppPaths::Profile &profile, const GenerationId &generation);
+    static CoreResult<FreshRestoreSelectionReceipt> readFreshRestoreReceipt(
+        const AppPaths::Profile &profile);
+    // Verifies that a generation's Core and History stores match the installed
+    // generation, listener, and writer origins recorded in its activation receipt.
+    static CoreResult<void> verifyActivationSelectionStores(
+        const AppPaths::Profile &profile, const ActivationSelectionReceipt &activation);
+    // Verifies an ancestor generation's optional Core and History stores against
+    // its activation receipt. Allows genuinely receipt-only ancestors while
+    // propagating path-validation failures and refusing partial store pairs.
+    static CoreResult<void> verifyOptionalAncestorStores(
+        const AppPaths::Profile &profile, const ActivationSelectionReceipt &activation);
+    // Validates a non-legacy selection pointer against its generation stores and any
+    // activation or fresh-restore receipt.
+    static CoreResult<void> validateNonLegacySelection(
+        const AppPaths::Profile &profile, const SelectedGenerationRecord &selected);
+    // Refuses opening a profile whose root or category directory points into an
+    // unpublished fresh-profile restore stage pinned by .muzaiten-restore.owner.
+    static CoreResult<void> checkNotUnpublishedFreshRestoreStage(
+        const AppPaths::Profile &profile);
+    // Refuses opening a generation that is currently pinned as an unpublished
+    // restore staging target in .muzaiten-restore.owner.
+    static CoreResult<void> checkNotUnpublishedRestoreStage(
+        const AppPaths::Profile &profile, const GenerationId &generation);
+    // Verifies that staged stores without a durable cut record are affirmatively
+    // disposable by inspecting recovered private copies without mutating the stage.
+    static CoreResult<void> verifyNoCutFreshStageStores(
+        const std::filesystem::path &coreFile, const std::filesystem::path &historyFile,
+        std::string_view expectedGeneration, bool requireHistory);
     bool storesExist() const;
     const CorePath &corePath() const { return core; }
 
@@ -28,6 +91,7 @@ private:
     friend struct DomainStoreFixture;
     HistoryPath(CorePath partner, std::filesystem::path path)
         : core(std::move(partner)), file(std::move(path)) {}
+    CoreResult<void> recheck() const;
     CorePath core;
     std::filesystem::path file;
 };

@@ -129,13 +129,36 @@ struct CheckpointActivationOutcome {
     bool replayed = false;
 };
 
+enum class ActivationPhase {
+    BeforeReclaimDelete,
+    AfterReclaimQuarantine,
+    AfterReclaimOwnerMarked,
+    BeforeVerifyNewStage,
+    BeforeStagedCutRecord,
+    BeforeReceiptPublish,
+    AfterReceiptPublish,
+    AfterStagePromote,
+    BeforeStageCleanup,
+};
+using ActivationProgress = std::function<void(ActivationPhase)>;
+
+enum class FreshRestorePhase {
+    BeforePublish,
+    AfterReclaimQuarantine,
+    AfterReclaimOwnerMarked,
+    AfterReclaimFirstUnlink,
+};
+using FreshRestoreProgress = std::function<void(FreshRestorePhase)>;
+
 CoreResult<CheckpointRestoreOutcome> restoreCheckpoint(const RestoreCheckpoint &command,
-    CheckpointLimits limits = {}, const std::function<bool()> &cancelled = {});
+    CheckpointLimits limits = {}, const std::function<bool()> &cancelled = {},
+    FreshRestoreProgress progress = {});
 
 CoreResult<CheckpointRestorePreview> previewCheckpointRestore(const PreviewCheckpointRestore &command,
     CheckpointLimits limits = {}, const std::function<bool()> &cancelled = {});
 
 CoreResult<CheckpointActivationOutcome> activateCheckpointRestore(const ActivateCheckpointRestore &command,
-    CheckpointLimits limits = {}, const std::function<bool()> &cancelled = {});
+    CheckpointLimits limits = {}, const std::function<bool()> &cancelled = {},
+    ActivationProgress progress = {});
 
 }

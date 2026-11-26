@@ -145,7 +145,7 @@ int MuzaitenApplication::run() try
 {
     if (property("muzaiten.legacyAdoption").toBool()) {
         qputenv("MUZAITEN_STORE_GENERATION", "legacy");
-        const auto profile = StoreGeneration::process();
+        const auto profile = StoreGeneration::process({}, StoreGeneration::DomainSelection::LegacyBridge);
         profile.checkAdoptionProfile();
         return LegacyAdoptionDialog::run(profile.profile());
     }

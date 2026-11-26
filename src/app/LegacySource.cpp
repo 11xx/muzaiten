@@ -385,26 +385,53 @@ private:
     void removeCut() const
     {
         if (!exists(m_path)) return;
-        const auto marker = ownerMarker();
+        const Fd cutFd(::open(QFile::encodeName(m_path).constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+        struct stat dirInfo{};
+        if (cutFd.get() < 0 || ::fstat(cutFd.get(), &dirInfo) != 0 ||
+            !S_ISDIR(dirInfo.st_mode) || dirInfo.st_uid != ::geteuid() || (dirInfo.st_mode & 077))
+            fail(QStringLiteral("The scratch cut directory is unsafe"));
+        const auto marker = QStringLiteral(".muzaiten-legacy-cut-v1-%1-%2")
+            .arg(qulonglong(dirInfo.st_dev)).arg(qulonglong(dirInfo.st_ino));
         auto entries = QDir(m_path).entryList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot);
         if (entries.isEmpty()) return; // Process exit between mkdir and marker creation, or after final unlink.
-        const auto markerPath = pathIn(m_path, marker);
+        const auto markerEncoded = QFile::encodeName(marker);
         struct stat info{};
-        if (!entries.removeOne(marker) || ::lstat(QFile::encodeName(markerPath).constData(), &info) != 0 ||
+        if (!entries.removeOne(marker) || ::fstatat(cutFd.get(), markerEncoded.constData(), &info, AT_SYMLINK_NOFOLLOW) != 0 ||
             !S_ISREG(info.st_mode) || info.st_uid != ::geteuid() || info.st_size != 0 ||
-            info.st_nlink != 1 || (info.st_mode & 077))
+            info.st_nlink != 1 || (info.st_mode & 07777) != 0600)
             fail(QStringLiteral("The existing scratch cut has no valid Muzaiten ownership marker"));
         QStringList known{QStringLiteral("conversion.sqlite"), QStringLiteral("lineage.sqlite"),
-            QStringLiteral("lineage.sqlite-journal"), QString::fromLatin1(muzaiten::domain::legacySelectionStageName)};
+            QStringLiteral("lineage.sqlite-journal"), QString::fromLatin1(muzaiten::domain::legacySelectionStageName),
+            QStringLiteral("scrobble-delivery.sqlite"), QStringLiteral("scrobble-delivery.sqlite-wal"),
+            QStringLiteral("scrobble-delivery.sqlite-shm"), QStringLiteral("scrobble-delivery.sqlite-journal")};
         for (Store store : stores) {
             for (const auto &suffix : {QString(), QStringLiteral("-wal"), QStringLiteral("-shm"), QStringLiteral("-journal")})
                 known.append(mainName(store) + suffix);
         }
+        const auto isLegacyPlaybackStageName = [](const QString &entry) {
+            QStringView stem(entry);
+            if (stem.endsWith(QStringLiteral("-journal"))) stem.chop(8);
+            if (!stem.startsWith(QStringLiteral("playback.")) || stem.size() != 15) return false;
+            for (const QChar ch : stem.sliced(9)) {
+                const auto u = ch.unicode();
+                if (!((u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z') || (u >= '0' && u <= '9') || u == '_' || u == '-'))
+                    return false;
+            }
+            return true;
+        };
+        const auto isOwnedCutFile = [&](const QString &entry) {
+            struct stat entryInfo{};
+            return ::fstatat(cutFd.get(), QFile::encodeName(entry).constData(), &entryInfo, AT_SYMLINK_NOFOLLOW) == 0 &&
+                S_ISREG(entryInfo.st_mode) && entryInfo.st_uid == ::geteuid() && entryInfo.st_nlink == 1 &&
+                (entryInfo.st_mode & 07777) == 0600;
+        };
         for (const auto &entry : entries)
-            if (!known.contains(entry)) fail(QStringLiteral("Unexpected files in the scratch cut directory"));
+            if ((!known.contains(entry) && !isLegacyPlaybackStageName(entry)) || !isOwnedCutFile(entry))
+                fail(QStringLiteral("Unexpected files in the scratch cut directory"));
         for (const auto &entry : entries)
-            if (!QFile::remove(pathIn(m_path, entry))) fail(QStringLiteral("Cannot remove the private SQLite copy"));
-        if (!QFile::remove(markerPath) || !QDir().rmdir(m_path))
+            if (::unlinkat(cutFd.get(), QFile::encodeName(entry).constData(), 0) != 0)
+                fail(QStringLiteral("Cannot remove the private SQLite copy"));
+        if (::unlinkat(cutFd.get(), markerEncoded.constData(), 0) != 0 || !QDir().rmdir(m_path))
             fail(QStringLiteral("Cannot remove the scratch cut directory"));
     }
 

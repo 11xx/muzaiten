@@ -188,6 +188,139 @@ db.close()
         self.assertIn("ownership marker", json.loads(result.stdout)["issues"][0]["error"])
         self.assertEqual(fingerprint(cut), before)
 
+    def test_legacy_playback_stage_cut_reclaimed_and_foreign_file_refused(self):
+        scratch = self.root.parent / "scratch-playback"
+        cut = scratch / "legacy-bridge" / "cut"
+
+        def make_owned_cut():
+            cut.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            cut.mkdir(mode=0o700)
+            info = cut.stat()
+            marker = cut / f".muzaiten-legacy-cut-v1-{info.st_dev}-{info.st_ino}"
+            marker.write_bytes(b"")
+            marker.chmod(0o600)
+            return marker
+
+        make_owned_cut()
+        for name in ("playback.Ab12Cd", "playback.Ab12Cd-journal"):
+            staged = cut / name
+            staged.write_bytes(b"interrupted")
+            staged.chmod(0o600)
+        result = self.run_cmd([*self.command, "--scratch", scratch])
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+        self.assertFalse(cut.exists())
+
+        make_owned_cut()
+        for name in ("playback.Ab12Cd", "playback.Ab12Cd-journal"):
+            staged = cut / name
+            staged.write_bytes(b"interrupted")
+            staged.chmod(0o600)
+        backup = cut / "playback.backup"
+        backup.write_bytes(b"user-backup")
+        backup.chmod(0o644)
+        refused_backup = self.run_cmd([*self.command, "--scratch", scratch])
+        self.assertEqual(refused_backup.returncode, 2, (refused_backup.stdout, refused_backup.stderr))
+        self.assertIn("Unexpected files in the scratch cut directory",
+                      json.loads(refused_backup.stdout)["issues"][0]["error"])
+        self.assertEqual(backup.read_bytes(), b"user-backup")
+        self.assertEqual((cut / "playback.Ab12Cd").read_bytes(), b"interrupted")
+        self.assertEqual((cut / "playback.Ab12Cd-journal").read_bytes(), b"interrupted")
+        shutil.rmtree(cut)
+
+        make_owned_cut()
+        bad_journal = cut / "playback.Ab12Cd-journal"
+        bad_journal.write_bytes(b"non-private-journal")
+        bad_journal.chmod(0o644)
+        refused_journal = self.run_cmd([*self.command, "--scratch", scratch])
+        self.assertEqual(refused_journal.returncode, 2, (refused_journal.stdout, refused_journal.stderr))
+        self.assertIn("Unexpected files in the scratch cut directory",
+                      json.loads(refused_journal.stdout)["issues"][0]["error"])
+        self.assertEqual(bad_journal.read_bytes(), b"non-private-journal")
+        shutil.rmtree(cut)
+
+        make_owned_cut()
+        foreign = cut / "unrelated.txt"
+        foreign.write_bytes(b"keep")
+        foreign.chmod(0o600)
+        refused = self.run_cmd([*self.command, "--scratch", scratch])
+        self.assertEqual(refused.returncode, 2, (refused.stdout, refused.stderr))
+        self.assertIn("Unexpected files in the scratch cut directory", json.loads(refused.stdout)["issues"][0]["error"])
+        self.assertEqual(foreign.read_bytes(), b"keep")
+        shutil.rmtree(cut)
+
+        external = self.root.parent / "external-target"
+        external.write_bytes(b"outside")
+        external.chmod(0o600)
+        make_owned_cut()
+        link = cut / "playback.Ab12Cd"
+        link.symlink_to(external)
+        refused_link = self.run_cmd([*self.command, "--scratch", scratch])
+        self.assertEqual(refused_link.returncode, 2, (refused_link.stdout, refused_link.stderr))
+        self.assertIn("Unexpected files in the scratch cut directory", json.loads(refused_link.stdout)["issues"][0]["error"])
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(external.read_bytes(), b"outside")
+        shutil.rmtree(cut)
+
+        make_owned_cut()
+        hardlink = cut / "playback.Xy90Za"
+        os.link(external, hardlink)
+        refused_hardlink = self.run_cmd([*self.command, "--scratch", scratch])
+        self.assertEqual(refused_hardlink.returncode, 2, (refused_hardlink.stdout, refused_hardlink.stderr))
+        self.assertIn("Unexpected files in the scratch cut directory", json.loads(refused_hardlink.stdout)["issues"][0]["error"])
+        self.assertTrue(hardlink.exists())
+        self.assertEqual(external.read_bytes(), b"outside")
+        shutil.rmtree(cut)
+
+        # Non-private (0644), read-only (0400), executable (0700), symlinked, or hardlinked
+        # scrobble-delivery.sqlite* files inside an owned cut dir must be refused and preserved
+        # untouched, while exact mode-0600 single-link regular copies are reclaimed cleanly.
+        delivery_names = (
+            "scrobble-delivery.sqlite",
+            "scrobble-delivery.sqlite-wal",
+            "scrobble-delivery.sqlite-shm",
+            "scrobble-delivery.sqlite-journal",
+        )
+        for name in delivery_names:
+            for bad_mode in (0o644, 0o400, 0o700):
+                make_owned_cut()
+                staged_delivery = cut / name
+                staged_delivery.write_bytes(b"preserve-delivery-scratch")
+                staged_delivery.chmod(bad_mode)
+                refused_delivery = self.run_cmd([*self.command, "--scratch", scratch])
+                self.assertEqual(refused_delivery.returncode, 2, (name, oct(bad_mode), refused_delivery.stdout, refused_delivery.stderr))
+                self.assertIn("Unexpected files in the scratch cut directory",
+                              json.loads(refused_delivery.stdout)["issues"][0]["error"])
+                self.assertEqual(staged_delivery.read_bytes(), b"preserve-delivery-scratch")
+                self.assertEqual(staged_delivery.stat().st_mode & 0o777, bad_mode)
+                shutil.rmtree(cut)
+
+            make_owned_cut()
+            link_delivery = cut / name
+            link_delivery.symlink_to(external)
+            refused_del_link = self.run_cmd([*self.command, "--scratch", scratch])
+            self.assertEqual(refused_del_link.returncode, 2, (name, refused_del_link.stdout, refused_del_link.stderr))
+            self.assertTrue(link_delivery.is_symlink())
+            self.assertEqual(external.read_bytes(), b"outside")
+            shutil.rmtree(cut)
+
+            make_owned_cut()
+            hardlink_delivery = cut / name
+            os.link(external, hardlink_delivery)
+            refused_del_hl = self.run_cmd([*self.command, "--scratch", scratch])
+            self.assertEqual(refused_del_hl.returncode, 2, (name, refused_del_hl.stdout, refused_del_hl.stderr))
+            self.assertTrue(hardlink_delivery.exists())
+            self.assertEqual(external.read_bytes(), b"outside")
+            shutil.rmtree(cut)
+
+        make_owned_cut()
+        for name in delivery_names:
+            valid_delivery = cut / name
+            valid_delivery.write_bytes(b"owned-private-delivery-copy")
+            valid_delivery.chmod(0o600)
+        reclaimed_delivery = self.run_cmd([*self.command, "--scratch", scratch])
+        self.assertEqual(reclaimed_delivery.returncode, 0, (reclaimed_delivery.stdout, reclaimed_delivery.stderr))
+        self.assertFalse(cut.exists())
+
     def test_live_native_owner(self):
         # Keep the real runtime open and wait for its IPC owner to publish.
         with connect(self.library) as db, db:
