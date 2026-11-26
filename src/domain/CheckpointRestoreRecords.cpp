@@ -1975,62 +1975,56 @@ std::optional<std::vector<CanonicalControl>> canonicalizeControls(
     return out;
 }
 
-bool revisionsRetainedInOrder(const std::vector<RetiredSourceRow> &simplerControls,
-    const ResolvedControls &simplerRes, const std::vector<std::string> &simplerPlaces,
-    const std::vector<RetiredSourceRow> &richerControls,
-    const ResolvedControls &richerRes, const std::vector<std::string> &richerPlaces,
+bool revisionsRetainedInOrder(const ResolvedControls &simplerRes,
+    const std::optional<std::vector<CanonicalControl>> &simplerCanon,
+    const ResolvedControls &richerRes,
+    const std::optional<std::vector<CanonicalControl>> &richerCanon,
     const std::set<std::string> &richerPlaceSet)
 {
-    if (!simplerRes.valid || !richerRes.valid) return false;
+    if (!simplerRes.valid || !richerRes.valid || !simplerCanon || !richerCanon) return false;
     for (const auto &occId : simplerRes.referencedOccurrences) {
         if (!richerPlaceSet.contains(occId)) return false;
     }
-    const auto simplerCanon = canonicalizeControls(simplerControls, simplerPlaces, nullptr);
-    const auto richerCanon = canonicalizeControls(richerControls, richerPlaces, nullptr);
-    if (!simplerCanon || !richerCanon) return false;
 
     std::vector<const CanonicalControl *> simplerRevs, richerRevs;
     for (const auto &entry : *simplerCanon) {
         if (entry.kind != Revision || entry.id.empty()) return false;
         simplerRevs.push_back(&entry);
     }
+    if (simplerRevs.empty()) return false;
     for (const auto &entry : *richerCanon) {
         if (entry.kind == Revision) richerRevs.push_back(&entry);
     }
 
-    const auto revisionRetains = [&](std::size_t sIdx, const Value &sBody, std::size_t rIdx, const Value &rBody) {
-        const auto *sMap = get<Value::Map>(&sBody);
-        const auto *rMap = get<Value::Map>(&rBody);
-        if (!sMap || !rMap) return false;
-        for (const auto &[rawKey, sVal] : *sMap) {
-            const auto key = asText(rawKey);
-            if (key == "restored") {
-                const auto *sRest = get<std::uint64_t>(&sVal);
-                const auto *rRest = get<std::uint64_t>(member(rBody, "restored"));
-                if (!sRest || !rRest || *sRest >= simplerRevs.size() || *rRest >= richerRevs.size())
-                    return false;
-                if (simplerRevs[*sRest]->id != richerRevs[*rRest]->id) return false;
-                continue;
-            }
-            const auto *rVal = member(rBody, key);
-            if (!rVal) return false;
-            if (key == "cause" && sIdx == 0 && rIdx == 0 && asText(sVal) == "snapshot"
-                && asText(*rVal) == "first-source-version")
-                continue;
-            if (encodeRecord(sVal) != encodeRecord(*rVal)) return false;
+    const auto projectRevision = [](const Value &body, const std::vector<const CanonicalControl *> &revs,
+        bool projectOpening) -> std::optional<Bytes> {
+        auto copy = decodeRecord(encodeRecord(body));
+        if (auto *rest = editMember(copy, "restored")) {
+            const auto *idx = get<std::uint64_t>(rest);
+            if (!idx || *idx >= revs.size() || revs[*idx]->id.empty()) return std::nullopt;
+            *rest = stringValue(revs[*idx]->id);
         }
-        return true;
+        if (projectOpening && textMember(copy, "cause") == "first-source-version") {
+            setMember(copy, "cause", stringValue("snapshot"));
+            eraseMember(copy, "version");
+            eraseMember(copy, "proposal");
+        }
+        return encodeRecord(copy);
     };
 
     std::size_t richerIdx = 0;
     for (std::size_t sIdx = 0; sIdx < simplerRevs.size(); ++sIdx) {
         const auto &ctrl = *simplerRevs[sIdx];
+        const auto sProj = projectRevision(ctrl.body, simplerRevs, false);
+        if (!sProj) return false;
         bool matched = false;
         while (richerIdx < richerRevs.size()) {
             const std::size_t rIdx = richerIdx++;
             const auto &cand = *richerRevs[rIdx];
             if (cand.id != ctrl.id) continue;
-            if (revisionRetains(sIdx, ctrl.body, rIdx, cand.body)) {
+            const bool projectOpening = (sIdx == 0 && rIdx == 0 && textMember(ctrl.body, "cause") == "snapshot");
+            const auto rProj = projectRevision(cand.body, richerRevs, projectOpening);
+            if (rProj && *sProj == *rProj) {
                 matched = true;
                 break;
             }
@@ -2159,12 +2153,14 @@ bool tryReconcileEqualPlaylistHistory(const Database &db, RowId existingRow, std
             preserveFormersOnly();
             return true;
         }
-        const bool existingStrictlyRicher = (!retired && existingDepth > priorDepth && priorDepth == 1)
+        const bool existingStrictlyRicher = (!retired
+                && ((existingDepth > priorDepth && priorDepth == 1)
+                    || (existingDepth == 1 && priorDepth == 1 && existingControls.size() > priorControls.size())))
             || (retired && std::ranges::all_of(priorControls, [](const auto &c) { return c.kind == Revision; })
-                && std::ranges::any_of(existingControls, [](const auto &c) { return c.kind != Revision; }));
+                && (std::ranges::any_of(existingControls, [](const auto &c) { return c.kind != Revision; })
+                    || existingControls.size() > priorControls.size()));
         if (existingStrictlyRicher
-            && revisionsRetainedInOrder(priorControls, priorRes, priorPlaceIds,
-                existingControls, existingRes, existingPlaceIds, existingPlaceSet)) {
+            && revisionsRetainedInOrder(priorRes, priorCanon, existingRes, existingCanon, existingPlaceSet)) {
             preserveFormersOnly();
             return true;
         }
@@ -2173,8 +2169,7 @@ bool tryReconcileEqualPlaylistHistory(const Database &db, RowId existingRow, std
     if (retired) {
         const bool canUpgradeRetired = existingControls.empty() || priorEnrichesExisting
             || (std::ranges::all_of(existingControls, [](const auto &c) { return c.kind == Revision; })
-                && revisionsRetainedInOrder(existingControls, existingRes, existingPlaceIds,
-                    priorControls, priorRes, priorPlaceIds, priorPlaceSet));
+                && revisionsRetainedInOrder(existingRes, existingCanon, priorRes, priorCanon, priorPlaceSet));
         if (!canUpgradeRetired) return false;
         db.exec("SAVEPOINT reconcile_prior_history");
         try {
@@ -2223,8 +2218,7 @@ bool tryReconcileEqualPlaylistHistory(const Database &db, RowId existingRow, std
     const bool canUpgradeActive = (existingDepth == 0 && existingControls.empty())
         || priorEnrichesExisting
         || (existingDepth == 1 && (priorDepth == 2 || priorDepth == 1)
-            && revisionsRetainedInOrder(existingControls, existingRes, existingPlaceIds,
-                priorControls, priorRes, priorPlaceIds, priorPlaceSet));
+            && revisionsRetainedInOrder(existingRes, existingCanon, priorRes, priorCanon, priorPlaceSet));
     if (!canUpgradeActive) return false;
 
     const auto *existingOrdering = member(existingHeader, "ordering");
@@ -2268,8 +2262,19 @@ bool tryReconcileEqualPlaylistHistory(const Database &db, RowId existingRow, std
                 }
             } else {
                 checkRecordShape(Former, observation, Carrier::Mzt, ValueProfile::Muzaiten);
-                if (!existingPlaceSet.contains(place.id))
+                if (!existingPlaceSet.contains(place.id)) {
                     upsertMergedOccurrence(db, existingRow, playlistId, place.id, observation);
+                } else {
+                    Query formerRow(db, R"(SELECT o.body FROM identity i JOIN occurrence o ON o.occurrence_rid=i.rid
+                        WHERE i.public_id=?1 AND o.playlist_rid=?2 AND o.current=0)", place.id, existingRow);
+                    if (formerRow.next()) {
+                        auto heldBody = decodeRecord(formerRow.bytes(0));
+                        if (joinEntityFields(heldBody, observation, ignoredConflict, "recording|status|display")) {
+                            checkRecordShape(Former, heldBody, Carrier::Mzt, ValueProfile::Muzaiten);
+                            upsertMergedOccurrence(db, existingRow, playlistId, place.id, heldBody);
+                        }
+                    }
+                }
             }
         }
 

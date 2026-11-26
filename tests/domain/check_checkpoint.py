@@ -5425,6 +5425,195 @@ def retired_section_lineage_and_archive_integrity(root):
                 (occ_active, 0, {"row": "r-1", "source": 1}),
             ], (case_name, stage_label, occ_slots)
 
+    # 66. Equal-revision activation reconciles compatible orders and full
+    # playlist histories in both directions without spurious competing
+    # proposals, while genuinely conflicting orders histories still preserve a
+    # validated competing proposal across backup, survivor inspection,
+    # compaction, and own restore.
+    f66_orders_controls = [
+        deepcopy(full_controls[0]),
+        deepcopy(full_controls[1]),
+        {"revision": {"id": rev_1, "cause": "snapshot", "order": [0, 1]}},
+        deepcopy(full_controls[5]),
+    ]
+    f66_full_doc = make_mlb("f66-full", 660, active_section, full_controls, shared=shared_rec)
+    f66_orders_doc = make_mlb(
+        "f66-orders", 661, dict(active_section, history="orders"), f66_orders_controls, shared=shared_rec
+    )
+    f66_expected_full_kinds = [
+        ("baseline", 1), ("proposal", 1), ("revision", 2), ("trace", 2), ("version", 2),
+    ]
+    for label, selected_doc, used_doc in (
+        ("up", f66_orders_doc, f66_full_doc),
+        ("down", f66_full_doc, f66_orders_doc),
+    ):
+        f66_src = fresh_source(f"f66-src-{label}")
+        f66_used = new_app(f"f66-used-{label}")
+        assert imp(f66_src, selected_doc)["playlists"] == 1
+        assert imp(f66_used, used_doc)["playlists"] == 1
+        assert f66_used.write()["published"]
+        f66_inst = activate_into(f66_src, f66_used, f"f66-{label}", f"op-f66-{label}")
+        f66_post = f66_inst.write()
+        assert f66_post["published"]
+        for surv_fn, side in ((inspect_lone_core, "core"), (inspect_lone_history, "hist")):
+            rep = surv_fn(f66_inst, f66_post, f"f66-{label}-{side}")
+            assert rep["relation"] == "at_cut" and rep["changes"] == [], (label, side, rep)
+        f66_comp = f66_inst.write("compact")
+        assert f66_comp["published"]
+        f66_dest = base_dir / f"f66-{label}-restored"
+        f66_rr = restore_pair(f66_inst, f66_comp, f66_dest, f"op-f66-{label}-restore")
+        for stage_label, db_path in (
+            ("activated", core_path(f66_inst)),
+            ("restored", f66_dest / "data" / "generations" / f66_rr["installed"]["installation"] / "core.sqlite"),
+        ):
+            with closing(sqlite3.connect(db_path)) as db:
+                pl_rid = db.execute("SELECT rid FROM identity WHERE public_id=?", (playlist_id,)).fetchone()[0]
+                hdr = decode_cbor(db.execute("SELECT header FROM playlist WHERE playlist_rid=?", (pl_rid,)).fetchone()[0])
+                assert hdr.get("history") == "full", (label, stage_label, hdr)
+                ctrl_kinds = db.execute(
+                    "SELECT kind, count(*) FROM playlist_history WHERE playlist_rid=? GROUP BY kind ORDER BY kind",
+                    (pl_rid,),
+                ).fetchall()
+                assert ctrl_kinds == f66_expected_full_kinds, (label, stage_label, ctrl_kinds)
+                assert db.execute(
+                    "SELECT count(*) FROM ops_portable_proposal WHERE playlist_rid=?", (pl_rid,)
+                ).fetchone()[0] == 0, (label, stage_label)
+
+    # Negative control: conflicting intermediate revision order/cause in an orders
+    # playlist at the same final revision still preserves a competing proposal.
+    f66_rev_move = make_id("revision", 662)
+    f66_conflict_orders_controls = [
+        deepcopy(full_controls[0]),
+        deepcopy(full_controls[1]),
+        {"revision": {"id": rev_1, "cause": "snapshot", "order": [0, 1]}},
+        {"revision": {"id": f66_rev_move, "cause": "move", "order": [[1, 1], [0, 1]], "occurrence": 1}},
+        {"revision": {"id": rev_2, "cause": "remove", "order": [[1, 1]], "occurrence": 1}},
+    ]
+    f66_conflict_orders_doc = make_mlb(
+        "f66-conflict-orders", 662, dict(active_section, history="orders"),
+        f66_conflict_orders_controls, shared=shared_rec,
+    )
+    for label, selected_doc, used_doc, expected_hist, expected_ctrl_kinds, expected_prop_kinds in (
+        (
+            "conflict-up",
+            f66_conflict_orders_doc,
+            f66_full_doc,
+            "orders",
+            [("revision", 3)],
+            [("baseline", 1), ("former", 1), ("occurrence", 1), ("proposal", 1),
+             ("revision", 2), ("trace", 2), ("version", 2)],
+        ),
+        (
+            "conflict-down",
+            f66_full_doc,
+            f66_conflict_orders_doc,
+            "full",
+            f66_expected_full_kinds,
+            [("former", 1), ("occurrence", 1), ("revision", 3)],
+        ),
+    ):
+        f66_src = fresh_source(f"f66-src-{label}")
+        f66_used = new_app(f"f66-used-{label}")
+        assert imp(f66_src, selected_doc)["playlists"] == 1
+        assert imp(f66_used, used_doc)["playlists"] == 1
+        assert f66_used.write()["published"]
+        f66_inst = activate_into(f66_src, f66_used, f"f66-{label}", f"op-f66-{label}")
+        f66_post = f66_inst.write()
+        assert f66_post["published"]
+        for surv_fn, side in ((inspect_lone_core, "core"), (inspect_lone_history, "hist")):
+            rep = surv_fn(f66_inst, f66_post, f"f66-{label}-{side}")
+            assert rep["relation"] == "at_cut" and rep["changes"] == [], (label, side, rep)
+        f66_comp = f66_inst.write("compact")
+        assert f66_comp["published"]
+        f66_dest = base_dir / f"f66-{label}-restored"
+        f66_rr = restore_pair(f66_inst, f66_comp, f66_dest, f"op-f66-{label}-restore")
+        for stage_label, db_path in (
+            ("activated", core_path(f66_inst)),
+            ("restored", f66_dest / "data" / "generations" / f66_rr["installed"]["installation"] / "core.sqlite"),
+        ):
+            with closing(sqlite3.connect(db_path)) as db:
+                pl_rid = db.execute("SELECT rid FROM identity WHERE public_id=?", (playlist_id,)).fetchone()[0]
+                hdr = decode_cbor(db.execute("SELECT header FROM playlist WHERE playlist_rid=?", (pl_rid,)).fetchone()[0])
+                assert hdr.get("history") == expected_hist, (label, stage_label, hdr)
+                ctrl_kinds = db.execute(
+                    "SELECT kind, count(*) FROM playlist_history WHERE playlist_rid=? GROUP BY kind ORDER BY kind",
+                    (pl_rid,),
+                ).fetchall()
+                assert ctrl_kinds == expected_ctrl_kinds, (label, stage_label, ctrl_kinds)
+                prop_rows = db.execute(
+                    "SELECT retired FROM ops_portable_proposal WHERE playlist_rid=?", (pl_rid,)
+                ).fetchall()
+                assert prop_rows == [(0,)], (label, stage_label, prop_rows)
+                prop_kinds = db.execute(
+                    "SELECT kind, count(*) FROM ops_portable_proposal_record WHERE playlist_rid=? "
+                    "GROUP BY kind ORDER BY kind",
+                    (pl_rid,),
+                ).fetchall()
+                assert prop_kinds == expected_prop_kinds, (label, stage_label, prop_kinds)
+
+    # 67. Invalid MHM scope.selection shapes (unsorted, duplicate, wrong ID kind,
+    # missing required keys) are refused identically across capture, own restore,
+    # compaction, lone-Core inspection, and lone-History inspection.
+    f67_listener_2 = make_id("listener", 361)
+    assert mhm_listener < f67_listener_2
+    f67_ext = {"ext": {
+        "id": make_id("ext", 670),
+        "kind": "org.example.f67-mhm/1",
+        "class": "personal",
+        "about": [mhm_listen],
+        "value": "mhm-scope-check",
+    }}
+    f67_doc = make_mhm("f67-mhm", 670, mhm_listener, mhm_history, [*mhm_base_rows, f67_ext])
+    for case_name, bad_selection, expected_err in (
+        ("unsorted-listeners", {"listeners": [f67_listener_2, mhm_listener], "histories": [mhm_history]},
+         "Invalid recovery passage scope"),
+        ("dup-histories", {"listeners": [mhm_listener], "histories": [mhm_history, mhm_history]},
+         "Invalid recovery passage scope"),
+        ("bad-listener-kind", {"listeners": [playlist_id], "histories": [mhm_history]},
+         "ID-KIND"),
+        ("missing-histories", {"listeners": [mhm_listener]},
+         "Invalid recovery passage scope"),
+    ):
+        f67_app = new_app(f"f67-{case_name}")
+        assert imp(f67_app, f67_doc)["listens"] == 1
+        f67_ck = f67_app.write()
+        assert f67_ck["published"]
+
+        def mutate_mhm_selection(rows, sel=bad_selection):
+            out = []
+            found = False
+            for row in rows:
+                ext = row.get("ext", {})
+                if not found and ext.get("kind") == "org.muzaiten.recovery-portable-passage/1":
+                    found = True
+                    row = deepcopy(row)
+                    row["ext"]["value"]["scope"]["selection"] = sel
+                out.append(row)
+            assert found
+            return sort_ext_rows(out)
+
+        f67_mut = rewrite_tip(f67_app, f67_ck, mutate_mhm_selection)
+        f67_dest = base_dir / f"f67-{case_name}-refused"
+        restore_pair(f67_app, f67_mut, f67_dest, f"op-f67-{case_name}", status=1, contains=expected_err)
+        assert not (f67_dest / "data" / "generations").exists()
+        f67_app.write("compact", status=1, contains=expected_err)
+        inspect_lone_core(f67_app, f67_mut, f"f67-{case_name}-core", status=1, contains=expected_err)
+        inspect_lone_history(f67_app, f67_mut, f"f67-{case_name}-hist", status=1, contains=expected_err)
+
+        with closing(sqlite3.connect(core_path(f67_app))) as db:
+            row = db.execute("SELECT digest, scope FROM ops_portable_scope WHERE carrier='mhm'").fetchone()
+            assert row is not None
+            bad_scope = decode_cbor(row[1])
+            bad_scope["selection"] = bad_selection
+            with db:
+                db.execute("UPDATE ops_portable_scope SET scope=? WHERE digest=?",
+                           (encode_cbor_val(bad_scope), row[0]))
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        f67_cap_dir = base_dir / f"f67-{case_name}-cap"
+        f67_cap_dir.mkdir(mode=0o700)
+        f67_app.folder = f67_cap_dir
+        f67_app.write(status=1, contains=expected_err)
+
     print("Verified archive manifests, historical contexts, listen witnesses, source provenance, batched import retention, history refinement, empty retirements, and full-history native reorder")
 
 
