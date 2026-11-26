@@ -28,6 +28,7 @@ public:
     // per-album loading spinner while art is fetched. Within-artist selection
     // changes and narrow rating refreshes pass false (no spinner).
     void setAlbums(const QVector<Album> &albums, bool freshLoad = false);
+    void updateReleaseRating(const QString &releaseKey, int rating0To100, bool hasUserRating);
     // Drops the decoded cover thumbnails (reverting every cell to the fallback
     // art) to reclaim memory while the grid is idle-hidden; reloadArtwork()
     // re-streams the covers when the library view is shown again. The album rows

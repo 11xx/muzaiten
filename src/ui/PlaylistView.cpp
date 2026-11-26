@@ -1648,18 +1648,39 @@ void PlaylistView::refreshItemRatings()
 
 void PlaylistView::updateTrackRating(const QString &path, int effectiveRating0To100)
 {
-    if (usesCorePlaylists() || path.isEmpty()) {
+    if (path.isEmpty()) {
         return;
     }
     for (PlaylistItem &item : m_items) {
         if (item.trackPath == path) {
             item.effectiveRating0To100 = effectiveRating0To100;
+            if (usesCorePlaylists()) {
+                if (const auto it = m_trackCache.find(item.occurrenceId); it != m_trackCache.end()) {
+                    it->effectiveRating0To100 = effectiveRating0To100;
+                    it->hasUserRating = effectiveRating0To100 >= 0;
+                }
+            }
         }
     }
-    // A streaming import refreshes every item's rating from this cache, so it
-    // must hold the edit too or the next refresh reverts the shown stars.
-    if (const auto it = m_trackCache.find(path); it != m_trackCache.end()) {
-        it->effectiveRating0To100 = effectiveRating0To100;
+    for (QVector<PlaylistItem> &items : m_playlistItems) {
+        for (PlaylistItem &item : items) {
+            if (item.trackPath == path) {
+                item.effectiveRating0To100 = effectiveRating0To100;
+                if (usesCorePlaylists()) {
+                    if (const auto it = m_trackCache.find(item.occurrenceId); it != m_trackCache.end()) {
+                        it->effectiveRating0To100 = effectiveRating0To100;
+                        it->hasUserRating = effectiveRating0To100 >= 0;
+                    }
+                }
+            }
+        }
+    }
+    if (!usesCorePlaylists()) {
+        // A streaming import refreshes every item's rating from this cache, so it
+        // must hold the edit too or the next refresh reverts the shown stars.
+        if (const auto it = m_trackCache.find(path); it != m_trackCache.end()) {
+            it->effectiveRating0To100 = effectiveRating0To100;
+        }
     }
     if (m_itemModel != nullptr) {
         m_itemModel->updateRatingForPath(path, effectiveRating0To100);

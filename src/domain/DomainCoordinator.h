@@ -8,6 +8,7 @@
 #include <QPointer>
 #include <atomic>
 #include <chrono>
+#include <deque>
 
 namespace muzaiten::domain {
 
@@ -120,7 +121,8 @@ public:
 
     // Reserves both writer queues through both snapshots' first table reads.
     // The optional scan runs off the frontend with writers free to proceed.
-    // A second scan while this one is outstanding receives Busy.
+    // Additional reads while one is active queue FIFO up to the pending limit,
+    // after which admission returns Busy.
     // Finish runs on the reader lane after both snapshots close.
     CoreResult<DomainRequest> readPair(QObject *requester, Scan scan, ReadReply reply, FinishRead finish = {},
         PairReadAccounting accounting = PairReadAccounting::Timing);
@@ -164,6 +166,19 @@ private:
     void laneStopped();
     void assertFrontend() const;
 
+    struct PendingRead {
+        QPointer<QObject> interest;
+        bool hasRequester = false;
+        QMetaObject::Connection cancelOnDestruction;
+        std::shared_ptr<std::atomic_bool> cancelled;
+        Scan scan;
+        ReadReply reply;
+        FinishRead finish;
+        PairReadAccounting accounting = PairReadAccounting::Timing;
+    };
+    void startReadPair(PendingRead entry);
+    void drainPendingReads();
+
     struct Lanes;
     std::unique_ptr<Lanes> lanes;
     HistoryPath selected;
@@ -188,7 +203,9 @@ private:
     unsigned pendingCore = 0, pendingHistory = 0, pendingScans = 0;
     std::size_t pendingScanBytes = 0;
     bool propagationQueued = false, propagationNeeded = false;
+    bool destroying = false;
     std::shared_ptr<std::atomic_bool> reading, importing;
+    std::deque<PendingRead> pendingReads;
     std::vector<std::function<void()>> closeCallbacks;
     CoreError openingError{CoreErrorCode::Cancelled, "Generation owner closed during startup"};
 };

@@ -235,19 +235,26 @@ public:
         return row >= 0 && row < m_tracks.size() ? m_tracks.at(row) : Track{};
     }
 
-    // In-place rating patch: updates every row that matches the path without
-    // rebuilding the model, so a rating edit / file-write sync never reloads the
-    // whole table. No-op for paths not currently shown.
-    void updateRating(const QString &path, int effectiveRating, bool hasUserRating)
+    // In-place rating patch: updates every row that matches the path or Core
+    // recording without rebuilding the model, so a rating edit or file-write
+    // sync never reloads the whole table. No-op for rows not currently shown.
+    void updateRating(const QString &path, int effectiveRating, bool hasUserRating,
+                      const QString &recordingSubject = {})
     {
         for (int row = 0; row < m_tracks.size(); ++row) {
-            if (m_tracks[row].path != path || m_tracks[row].localCatalogue) {
+            const Track &track = m_tracks[row];
+            const bool pathMatch = !path.isEmpty() && track.path == path;
+            const bool subjectMatch = !recordingSubject.isEmpty() && track.localCatalogue
+                && (track.localCatalogue->recording == recordingSubject
+                    || track.localCatalogue->canonicalRecording == recordingSubject
+                    || track.localCatalogue->observedRecording == recordingSubject);
+            if (!pathMatch && !subjectMatch) {
                 continue;
             }
             m_tracks[row].effectiveRating0To100 = effectiveRating;
             m_tracks[row].hasUserRating = hasUserRating;
             const QModelIndex idx = index(row, 0);
-            emit dataChanged(idx, idx, {Qt::DisplayRole, Qt::EditRole, SortRole, TrackRole});
+            emit dataChanged(idx, idx, {Qt::DisplayRole, Qt::EditRole, Qt::ToolTipRole, SortRole, TrackRole});
         }
     }
 
@@ -572,13 +579,14 @@ void TrackTable::setTrackFlagResolver(std::function<bool(const Track &, const QS
     m_trackFlagResolver = std::move(resolver);
 }
 
-void TrackTable::updateTrackRating(const QString &path, int effectiveRating, bool hasUserRating)
+void TrackTable::updateTrackRating(const QString &path, int effectiveRating, bool hasUserRating,
+                                   const QString &recordingSubject)
 {
-    if (path.isEmpty()) {
+    if (path.isEmpty() && recordingSubject.isEmpty()) {
         return;
     }
     if (auto *trackModel = static_cast<TrackTableModel *>(model())) {
-        trackModel->updateRating(path, effectiveRating, hasUserRating);
+        trackModel->updateRating(path, effectiveRating, hasUserRating, recordingSubject);
     }
 }
 

@@ -323,6 +323,7 @@ private:
     void startRadioFromSeed(const QString &path);
     void startArtistRadio(const QString &artistName);
     void applyTrackFlag(const Track &track, const QString &flag, bool on);
+    void dispatchTrackFlagEdit(const QPair<QString, QString> &key);
     void startMix(const QString &mode);
     void patchQueueTracksFromMetadata(const QVector<Track> &tracks);
     void patchQueueRows(const QVector<int> &rows);
@@ -475,7 +476,15 @@ private:
         quint64 edit = 0;
         quint64 committed = 0;
     };
+    struct PendingFlagEdit {
+        bool confirmed = false;
+        bool desired = false;
+        bool inFlight = false;
+        bool inFlightValue = false;
+        quint64 editEpoch = 0;
+    };
     QHash<QString, QHash<QString, FlagWrite>> m_trackFlagWrites;
+    QHash<QPair<QString, QString>, PendingFlagEdit> m_pendingFlagEdits;
     QHash<QString, QHash<QString, bool>> m_trackFlags;
     QHash<QString, QString> m_pickReasons;
     QVector<Album> m_visibleAlbums;

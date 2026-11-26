@@ -70,7 +70,13 @@ public slots:
     // Update the exclusion rules; compiled once and applied to every query.
     void setExclusions(QVector<Search::ExcludeRule> rules);
 
+    // Patch a track rating in place inside the resident index (and optionally
+    // rewrite the on-disk cache) without re-reading Core or SQLite.
+    void updateTrackRating(const QString &path, int rating0To100, const QString &recordingSubject = {},
+                           bool persistCache = true);
+
 signals:
+    void ratingsUpdated();
     void cacheWriteFinished(bool published);
     void cacheDecision(QString reason, qint64 revision);
     void indexGrew(int trackCount);   // a cold-build batch landed — queries can run on the partial index
@@ -121,6 +127,7 @@ private:
     // Only the active writer holds a COW record snapshot. A pending write uses
     // the live index when the active writer exits, so rebuilds cannot queue copies.
     bool m_cacheWritePending = false;
+    bool m_cacheDirty = false;
 };
 
 } // namespace Search

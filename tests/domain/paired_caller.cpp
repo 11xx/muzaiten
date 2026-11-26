@@ -243,10 +243,33 @@ void race(DomainCoordinator &owner, const std::string &oldRecording, const std::
         }
     });
     timer.start();
+    std::vector<int> queuedOrder;
+    int queuedCompleted = 0;
+    bool queuedCancelledOk = false;
+    bool queuedPostCutObserved = true;
+    constexpr int maxQueuedReads = 16;
     const auto cut = take(await<CoreResult<PairedCut>>([&](auto done) {
         take(owner.readPair(nullptr, [&](const PairedRead &pair, const auto &stop) -> CoreResult<void> {
             QMetaObject::invokeMethod(&owner, [&] {
-                require(!owner.readPair(nullptr, {}, {}), "Concurrent full scan should be bounded");
+                for (int i = 0; i < maxQueuedReads; ++i) {
+                    auto req = owner.readPair(nullptr,
+                        [&, i](const PairedRead &queuedPair, const auto &) -> CoreResult<void> {
+                            queuedOrder.push_back(i);
+                            if (!take(queuedPair.core.find(newRecording)) || !take(queuedPair.history.find(newListen)))
+                                queuedPostCutObserved = false;
+                            return {};
+                        },
+                        [&, i](CoreResult<PairedCut> res) {
+                            if (i == 1) queuedCancelledOk = !res && res.error().code == CoreErrorCode::Cancelled;
+                            else require(res.has_value(), "Queued readPair failed unexpectedly");
+                            ++queuedCompleted;
+                        });
+                    require(req.has_value(), "Queued readPair within maxPending should be admitted");
+                    if (i == 1) req->cancel();
+                }
+                const auto overflow = owner.readPair(nullptr, {}, {});
+                require(!overflow && overflow.error().code == CoreErrorCode::Busy,
+                    "Concurrent full scan beyond pending limit should be bounded");
             }, Qt::QueuedConnection);
             const auto listener = take(pair.history.installation()).listener;
             const CountSelection selection{listener, std::nullopt, "none", {}};
@@ -263,6 +286,21 @@ void race(DomainCoordinator &owner, const std::string &oldRecording, const std::
             return {};
         }, std::move(done)));
     }));
+    await<bool>([&](auto done) {
+        auto *wait = new QTimer(&owner);
+        QObject::connect(wait, &QTimer::timeout, &owner, [&, wait, done] {
+            if (queuedCompleted < maxQueuedReads) return;
+            wait->stop();
+            wait->deleteLater();
+            done(true);
+        });
+        wait->start(1);
+    });
+    require(queuedCancelledOk, "Cancelled queued readPair did not report Cancelled");
+    require(queuedPostCutObserved, "Queued readPair did not observe post-cut commits");
+    require(queuedOrder.size() == maxQueuedReads - 1, "Queued readPair skipped or duplicated a live scan");
+    for (std::size_t idx = 1; idx < queuedOrder.size(); ++idx)
+        require(queuedOrder[idx - 1] < queuedOrder[idx], "Queued readPair did not drain in FIFO order");
     require(pinnedFacts, "Paired scan observed a mixed or missing cut");
     require(submitted && committed == 2 && !escaped, "Write escaped the barrier before both snapshots pinned");
     print(cut);

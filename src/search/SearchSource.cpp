@@ -67,7 +67,7 @@ QVector<SearchRecord> SelectedSearchSource::read(const std::function<bool()> &ca
                         if (records.size() + batch.size() >= 300000)
                             throw std::runtime_error("The selected search index exceeds the record limit");
                         batch.push_back(recordFromTrack(track));
-                    });
+                    }, /*allowNewerVersion=*/true);
                 if (!visited) throw std::runtime_error(visited.error().detail);
                 if (batch.size() == 3000) foldBatch();
             }

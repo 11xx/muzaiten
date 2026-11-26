@@ -222,6 +222,9 @@ public:
     void editGenreSettings(muzaiten::domain::GenreSettingsEdit edit, QObject *requester,
         std::function<void(muzaiten::domain::CoreResult<QString>)> reply);
     bool setTrackFlagForSong(const QString &trackPath, const QString &flag, bool on, QStringList *changedPaths = nullptr);
+    void setTrackFlagForSongAsync(const QString &trackPath, const QString &flag, bool on,
+                                  std::function<void(bool, QStringList)> reply);
+    std::optional<muzaiten::domain::CorePath> selectedCorePath() const;
     int forgetTrackBehaviorForSong(const QString &trackPath, bool includeImportedListens);
     bool recordRatingEvent(const Track &track,
                            bool hadOldUserRating,

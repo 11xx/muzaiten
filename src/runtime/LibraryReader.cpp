@@ -2,6 +2,7 @@
 #include "runtime/LocalCatalogue.h"
 
 #include "app/LegacyConversion.h"
+#include "core/ScanReadWitness.h"
 #include "db/AsyncStoreWorker.h"
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
@@ -304,12 +305,11 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
     if (roots) std::ranges::sort(*roots);
     auto core = requireRead(CoreStore::open(path));
     auto revision = requireRead(core.localCatalogueRevision());
-    const bool needsBrowse = query.selectedFiles.isEmpty()
-        || std::ranges::any_of(query.selectedFiles, [](const Track &track) {
-            return track.localCatalogue && !track.localCatalogue->albumKey.isEmpty();
-        });
-    if (needsBrowse
-        && (owned.browse.revision != revision || owned.browse.roots != roots || owned.browse.showPlaceholders != query.showPlaceholders)) {
+    const bool browseCurrent = owned.browse.revision == revision
+        && owned.browse.roots == roots
+        && owned.browse.showPlaceholders == query.showPlaceholders;
+    const bool needsBrowse = query.selectedFiles.isEmpty();
+    if (needsBrowse && !browseCurrent) {
         owned.browse = {};
         auto refreshed = makeBrowseIndex(core, std::move(revision), roots, query.showPlaceholders, cancelled);
         if (cancelled()) return {};
@@ -327,6 +327,16 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
     }
     DirectoryBudget budget;
     QSet<QString> acceptedKeys;
+    const auto matchesSelectedFile = [&](const LocalDirectoryFile &file, const Track &expected) {
+        if (file.placementVersion == expected.localFile->placementVersion)
+            return file.observed == expected.localFile->observed;
+        if (file.placementVersion < expected.localFile->placementVersion || file.pending || file.archive.empty())
+            return false;
+        if (expected.localCatalogue && !expected.localCatalogue->observedRecording.isEmpty()
+            && QString::fromUtf8(file.recording.data(), file.recording.size()) != expected.localCatalogue->observedRecording)
+            return false;
+        return requireRead(core.isRatingPublicationSuccessor(file.id, expected.localFile->observed, file.observed));
+    };
     const auto append = [&](const BrowseAlbum &album, const Track *expected) {
         const auto start = result.tracks.size();
         QSet<QByteArray> acceptedSlots;
@@ -335,12 +345,11 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
             if (query.oneFilePerSlot && !source.slot.isEmpty() && acceptedSlots.contains(source.slot)) continue;
             if (expected && (!expected->localFile || expected->localFile->id.toUtf8() != source.file
                 || expected->path != source.path || expected->localCatalogue != album.identity(source))) continue;
+            const auto minVersion = expected ? expected->localFile->placementVersion : source.version;
             requireRead(core.visitLocalFile(QFile::encodeName(source.path).toStdString(),
-                {source.file.toStdString(), source.version}, [&](const LocalDirectoryFile &file) {
+                {source.file.toStdString(), minVersion}, [&](const LocalDirectoryFile &file) {
                     if (file.pending && query.oneFilePerSlot) return;
-                    if (expected
-                        && (expected->localFile->observed != file.observed || expected->localFile->placementVersion != file.placementVersion))
-                        return;
+                    if (expected && !matchesSelectedFile(file, *expected)) return;
                     auto track = projectBrowseFile(file, source, album);
                     applyLocalRating(core, track, track.localCatalogue->recording, cancelled);
                     if (acceptedKeys.contains(track.selectionKey())) return;
@@ -348,7 +357,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                     acceptedKeys.insert(track.selectionKey());
                     if (!source.slot.isEmpty()) acceptedSlots.insert(source.slot);
                     result.tracks.push_back(std::move(track));
-                }));
+                }, /*allowNewerVersion=*/true));
         }
         if (!expected && album.display.browseId.startsWith(QStringLiteral("core-obs-album/"))) {
             std::sort(result.tracks.begin() + start, result.tracks.end(), [](const Track &a, const Track &b) {
@@ -364,19 +373,49 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                 if (!track.localCatalogue) result.tracks.push_back(track);
                 continue;
             }
-            if (!track.localCatalogue || track.localCatalogue->albumKey.isEmpty()) {
-                const auto native = QFile::encodeName(track.path).toStdString();
-                if (representablePath(native) != track.path || (roots && std::ranges::none_of(*roots, [&](const auto &root) {
-                    return native.starts_with(root == "/" ? root : root + '/');
-                }))) continue;
-                requireRead(core.visitLocalFile(native, {track.localFile->id.toStdString(), track.localFile->placementVersion},
-                    [&](const LocalDirectoryFile &file) {
-                        if (file.observed != track.localFile->observed) return;
-                        auto current = projectLocalFile(file, track.path).first;
-                        const auto observed = QString::fromUtf8(file.recording.data(), file.recording.size());
-                        auto recording = observed;
-                        if (track.localCatalogue) {
-                            const auto &held = track.localCatalogue->recording;
+            if (track.localCatalogue && !track.localCatalogue->albumKey.isEmpty() && browseCurrent) {
+                acceptedKeys.clear();
+                const auto artist = owned.browse.artists.constFind(track.localCatalogue->artistKey);
+                if (artist == owned.browse.artists.cend()) continue;
+                const auto album = artist->albums.constFind(track.localCatalogue->albumKey);
+                if (album != artist->albums.cend()) append(*album, &track);
+                continue;
+            }
+            const auto native = QFile::encodeName(track.path).toStdString();
+            if (representablePath(native) != track.path || (roots && std::ranges::none_of(*roots, [&](const auto &root) {
+                return native.starts_with(root == "/" ? root : root + '/');
+            }))) continue;
+            requireRead(core.visitLocalFile(native, {track.localFile->id.toStdString(), track.localFile->placementVersion},
+                [&](const LocalDirectoryFile &file) {
+                    if (!matchesSelectedFile(file, track)) return;
+                    auto current = projectLocalFile(file, track.path).first;
+                    const auto observed = QString::fromUtf8(file.recording.data(), file.recording.size());
+                    auto recording = observed;
+                    if (track.localCatalogue) {
+                        const auto &held = track.localCatalogue->recording;
+                        if (!track.localCatalogue->albumKey.isEmpty()) {
+                            if (track.localCatalogue->observedRecording.isEmpty() != observed.isEmpty()) return;
+                            if (!held.isEmpty() && held != observed) {
+                                bool sameSource = false;
+                                const auto canonical = requireRead(core.resolvePlaylistRecording(held.toStdString(),
+                                    track.localFile->id.toStdString(), roots, [&](const LocalDirectoryFile &candidate) {
+                                        sameSource = candidate.id == file.id && candidate.observed == file.observed;
+                                    }, cancelled));
+                                if (!sameSource) return;
+                                current.localCatalogue = *track.localCatalogue;
+                                current.localCatalogue->canonicalRecording = QString::fromStdString(canonical);
+                            } else {
+                                current.localCatalogue = *track.localCatalogue;
+                            }
+                            recording = held;
+                            if (!track.albumArtistName.isEmpty()) current.albumArtistName = track.albumArtistName;
+                            if (!track.albumTitle.isEmpty()) current.albumTitle = track.albumTitle;
+                            if (!track.date.isEmpty()) current.date = track.date;
+                            if (!track.originalDate.isEmpty()) current.originalDate = track.originalDate;
+                            if (track.trackNumber > 0) current.trackNumber = track.trackNumber;
+                            if (track.discNumber > 0) current.discNumber = track.discNumber;
+                            if (!track.title.isEmpty()) current.title = track.title;
+                        } else {
                             bool sameSource = false;
                             const auto canonical = requireRead(core.resolvePlaylistRecording(held.toStdString(),
                                 track.localFile->id.toStdString(), roots, [&](const LocalDirectoryFile &candidate) {
@@ -386,23 +425,17 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                             recording = held;
                             current.localCatalogue = *track.localCatalogue;
                             current.localCatalogue->canonicalRecording = QString::fromStdString(canonical);
-                        } else if (query.resolveSelectedRecordings && !observed.isEmpty()) {
-                            auto &identity = current.localCatalogue.emplace();
-                            identity.recording = observed;
-                            identity.observedRecording = observed;
                         }
-                        current.queueOccurrenceId = track.queueOccurrenceId;
-                        current.queueOccurrenceBody = track.queueOccurrenceBody;
-                        applyLocalRating(core, current, recording, cancelled);
-                        result.tracks.push_back(std::move(current));
-                    }));
-                continue;
-            }
-            acceptedKeys.clear();
-            const auto artist = owned.browse.artists.constFind(track.localCatalogue->artistKey);
-            if (artist == owned.browse.artists.cend()) continue;
-            const auto album = artist->albums.constFind(track.localCatalogue->albumKey);
-            if (album != artist->albums.cend()) append(*album, &track);
+                    } else if (query.resolveSelectedRecordings && !observed.isEmpty()) {
+                        auto &identity = current.localCatalogue.emplace();
+                        identity.recording = observed;
+                        identity.observedRecording = observed;
+                    }
+                    current.queueOccurrenceId = track.queueOccurrenceId;
+                    current.queueOccurrenceBody = track.queueOccurrenceBody;
+                    applyLocalRating(core, current, recording, cancelled);
+                    result.tracks.push_back(std::move(current));
+                }, /*allowNewerVersion=*/true));
         }
         return result;
     }
@@ -467,8 +500,18 @@ void readSelectedFile(const CorePath &path, ReadStores &owned, const Track &trac
     FilePlacementHandle handle{selected.id.toStdString(), selected.placementVersion};
     bool found = false;
     const auto project = [&](const LocalDirectoryFile &file) {
-        if (file.observed != selected.observed) return;
-        if (file.placementVersion != selected.placementVersion && (file.pending || file.archive.empty())) return;
+        if (file.placementVersion == selected.placementVersion) {
+            if (file.observed != selected.observed) return;
+        } else if (file.placementVersion < selected.placementVersion || file.pending || file.archive.empty()) {
+            return;
+        } else if (track.localCatalogue && !track.localCatalogue->observedRecording.isEmpty()
+            && QString::fromUtf8(file.recording.data(), file.recording.size()) != track.localCatalogue->observedRecording) {
+            return;
+        } else if (!acceptCompletedCapture && file.observed != selected.observed) {
+            if (!requireRead(core.isRatingPublicationSuccessor(file.id, selected.observed, file.observed))) return;
+            const auto live = scanPathWitness(native);
+            if (!live || *live != file.observed) return;
+        }
         found = true;
         auto details = projectLocalFile(file, track.path);
         const auto recording = track.localCatalogue ? track.localCatalogue->recording
@@ -476,11 +519,10 @@ void readSelectedFile(const CorePath &path, ReadStores &owned, const Track &trac
         applyLocalRating(core, details.first, recording, cancelled);
         visit(std::move(details), file.pending);
     };
-    requireRead(core.visitLocalFile(native, handle, project));
-    // Completing the selected pending placement consumes exactly one version.
+    requireRead(core.visitLocalFile(native, handle, project, /*allowNewerVersion=*/true));
     if (!found && acceptCompletedCapture && handle.version < std::numeric_limits<qint64>::max() && !cancelled()) {
         ++handle.version;
-        requireRead(core.visitLocalFile(native, handle, project));
+        requireRead(core.visitLocalFile(native, handle, project, /*allowNewerVersion=*/true));
     }
 }
 
@@ -847,8 +889,21 @@ void LibraryReader::personalAnnotations(QObject *context, Async::Revision revisi
                 const auto native = QFile::encodeName(file.path).toStdString();
                 if (representablePath(native) != file.path) throw AsyncStoreRejection("The file has no Core recording");
                 const auto held = requireRead(core.ratingSelection(native));
-                if (!held || held->file != file.localFile->id.toStdString()
-                    || held->version != file.localFile->placementVersion || held->selectedSource != file.localFile->observed)
+                const auto liveWitness = scanPathWitness(native);
+                const bool witnessMatch = [&] {
+                    if (!held || held->file != file.localFile->id.toStdString()
+                        || held->version < file.localFile->placementVersion
+                        || !liveWitness)
+                        return false;
+                    if (held->version == file.localFile->placementVersion)
+                        return *liveWitness == file.localFile->observed
+                            && (!held->selectedSource || *liveWitness == *held->selectedSource);
+                    if (!held->selectedSource || *liveWitness != *held->selectedSource)
+                        return false;
+                    return requireRead(core.isRatingPublicationSuccessor(
+                        held->file, file.localFile->observed, *liveWitness));
+                }();
+                if (!witnessMatch)
                     throw AsyncStoreRejection("The selected Core file or binding has changed");
                 original = held->recording;
             }

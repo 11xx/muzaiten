@@ -3149,6 +3149,12 @@ void AppCore::editGenreSettings(muzaiten::domain::GenreSettingsEdit edit, QObjec
     if (!submitted) reply(std::unexpected(submitted.error()));
 }
 
+std::optional<muzaiten::domain::CorePath> AppCore::selectedCorePath() const
+{
+    if (!m_selectedHistory) return std::nullopt;
+    return m_selectedHistory->corePath();
+}
+
 bool AppCore::setTrackFlagForSong(const QString &trackPath, const QString &flag, bool on, QStringList *changedPaths)
 {
     if (m_database == nullptr) {
@@ -3200,6 +3206,64 @@ bool AppCore::setTrackFlagForSong(const QString &trackPath, const QString &flag,
     }
     if (changedPaths) *changedPaths = paths;
     return true;
+}
+
+void AppCore::setTrackFlagForSongAsync(const QString &trackPath, const QString &flag, bool on,
+                                       std::function<void(bool, QStringList)> reply)
+{
+    if (!reply) return;
+    if (m_database == nullptr) {
+        reply(false, {});
+        return;
+    }
+    const std::optional<Database::TrackFlag> parsed = trackFlagFromName(flag);
+    if (!parsed.has_value()) {
+        reply(false, {});
+        return;
+    }
+    const QStringList paths = pathsForSongKeyOfTrack(trackPath);
+    if (paths.isEmpty()) {
+        reply(false, {});
+        return;
+    }
+    if (m_selectedHistory) {
+        using namespace muzaiten::domain;
+        if (!m_catalogueOwner || m_shutdownStarted) {
+            reply(false, {});
+            return;
+        }
+        const auto key = *parsed == Database::TrackFlag::NeverRadio ? RadioAnnotation::NeverRadio : RadioAnnotation::NoLearn;
+        EditRadioAnnotations edit{key, QDateTime::currentMSecsSinceEpoch(), {}};
+        const auto sources = radioSources();
+        QSet<QString> subjects;
+        for (const auto &path : paths) {
+            const auto track = sources.trackForPath(path);
+            if (!track.localCatalogue) {
+                reply(false, {});
+                return;
+            }
+            const auto &recording = track.localCatalogue->observedRecording;
+            if (!subjects.contains(recording)) {
+                subjects.insert(recording);
+                edit.values.emplace_back(recording.toStdString(), on);
+            }
+        }
+        const auto command = CoreCommand{QUuid::createUuid().toString().toStdString(), std::move(edit), {}};
+        const auto sent = m_catalogueOwner->submit(this, command,
+            [reply = std::move(reply), paths](CoreResult<CoreCommandOutcome> outcome) {
+                if (outcome.has_value()) reply(true, paths);
+                else reply(false, {});
+            });
+        if (!sent) reply(false, {});
+        return;
+    }
+    for (const QString &path : paths) {
+        if (!m_database->setTrackFlag(path, parsed.value(), on)) {
+            reply(false, {});
+            return;
+        }
+    }
+    reply(true, paths);
 }
 
 int AppCore::forgetTrackBehaviorForSong(const QString &trackPath, bool includeImportedListens)

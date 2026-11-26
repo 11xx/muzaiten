@@ -351,7 +351,11 @@ DomainCoordinator::DomainCoordinator(HistoryPath path, DomainOpen mode, Ready re
     start(std::move(path), mode);
 }
 
-DomainCoordinator::~DomainCoordinator() { close(); }
+DomainCoordinator::~DomainCoordinator()
+{
+    destroying = true;
+    close();
+}
 
 void DomainCoordinator::assertFrontend() const
 {
@@ -1039,13 +1043,28 @@ CoreResult<DomainRequest> DomainCoordinator::readPair(QObject *requester, Scan s
 {
     assertFrontend();
     Q_ASSERT(!requester || requester->thread() == thread());
-    if (phase != Phase::Ready || reading)
-        return std::unexpected(admissionError(phase == Phase::Ready, bool(reading)));
-    auto cancelled = reading = std::make_shared<std::atomic_bool>(false);
-    const auto stop = [cancelled] { return cancelled->load(); };
+    if (phase != Phase::Ready)
+        return std::unexpected(admissionError(false, false));
+    if (reading && pendingReads.size() >= maxPending)
+        return std::unexpected(admissionError(true, true));
+    auto cancelled = std::make_shared<std::atomic_bool>(false);
     const auto cancelOnDestruction = requester && requester != this
         ? QObject::connect(requester, &QObject::destroyed, this, [cancelled] { cancelled->store(true); })
         : QMetaObject::Connection{};
+    PendingRead entry{QPointer<QObject>(requester ? requester : this), requester != nullptr,
+        cancelOnDestruction, cancelled, std::move(scan), std::move(reply), std::move(finish), accounting};
+    if (reading) {
+        pendingReads.push_back(std::move(entry));
+    } else {
+        startReadPair(std::move(entry));
+    }
+    return DomainRequest(cancelled);
+}
+
+void DomainCoordinator::startReadPair(PendingRead entry)
+{
+    reading = entry.cancelled;
+    const auto stop = [cancelled = entry.cancelled] { return cancelled->load(); };
     using ReadClock = std::chrono::steady_clock;
     const auto start = ReadClock::now();
     auto fence = std::make_shared<ReadFence>();
@@ -1053,7 +1072,6 @@ CoreResult<DomainRequest> DomainCoordinator::readPair(QObject *requester, Scan s
     auto pinned = fence->pinned.get_future().share();
     auto resumed = fence->resumed.get_future().share();
     auto result = std::make_shared<CoreResult<PairedCut>>();
-    const QPointer interest(requester ? requester : this);
     lanes->pair(this, [fence, pinned, stop](CoreStore *core, const PairProtocol::HistoryCall &peer) {
         try {
             fence->drained.set_value(detail::storeResult([&] {
@@ -1067,7 +1085,8 @@ CoreResult<DomainRequest> DomainCoordinator::readPair(QObject *requester, Scan s
         pinned.wait();
     }, {}, [fence] { fence->resumed.set_value(); });
     lanes->reader.submit(this, {}, [path = selected, owner = generationLease.lock(), fence,
-        drained, resumed, scan = std::move(scan), finish = std::move(finish), stop, result, start, accounting](ReaderLane &) {
+        drained, resumed, scan = std::move(entry.scan), finish = std::move(entry.finish), stop, result, start,
+        accounting = entry.accounting](ReaderLane &) {
         struct Unpin {
             ReadFence &fence;
             void release() { fence.releasePin(); }
@@ -1104,7 +1123,8 @@ CoreResult<DomainRequest> DomainCoordinator::readPair(QObject *requester, Scan s
             }
             return cut;
         });
-    }, [this, life = QPointer(this), interest, result, fence, cancelOnDestruction, reply = std::move(reply)]
+    }, [this, life = QPointer(this), interest = entry.interest, result, fence,
+        cancelOnDestruction = entry.cancelOnDestruction, reply = std::move(entry.reply)]
         (auto, auto, Async::Status status, const Async::Error &error) {
         fence->releasePin();
         if (!life) return;
@@ -1116,8 +1136,25 @@ CoreResult<DomainRequest> DomainCoordinator::readPair(QObject *requester, Scan s
             if (status == Async::Status::Ok) reply(std::move(*result));
             else reply(std::unexpected(dispatcherError(error)));
         }
+        if (life) drainPendingReads();
     });
-    return DomainRequest(cancelled);
+}
+
+void DomainCoordinator::drainPendingReads()
+{
+    const QPointer life(this);
+    while (life && phase == Phase::Ready && !reading && !pendingReads.empty()) {
+        auto next = std::move(pendingReads.front());
+        pendingReads.pop_front();
+        if (next.cancelled->load() || (next.hasRequester && !next.interest)) {
+            QObject::disconnect(next.cancelOnDestruction);
+            if (next.interest && next.reply)
+                next.reply(std::unexpected(CoreError{CoreErrorCode::Cancelled, "Paired read cancelled"}));
+            continue;
+        }
+        startReadPair(std::move(next));
+        break;
+    }
 }
 
 void DomainCoordinator::flush(QObject *requester, std::function<void(bool)> done)
@@ -1163,12 +1200,25 @@ void DomainCoordinator::stop(CoreError reason)
     openingCancelled->store(true);
     if (reading) reading->store(true);
     if (importing) importing->store(true);
+    auto queued = std::exchange(pendingReads, {});
+    for (auto &entry : queued) {
+        QObject::disconnect(entry.cancelOnDestruction);
+        entry.cancelled->store(true);
+    }
     openingError = std::move(reason);
     stoppingLanes = 3;
     const auto stopped = [this, life = QPointer(this)] { if (life) laneStopped(); };
     lanes->core.stop(stopped);
     lanes->history.stop(stopped);
     lanes->reader.stop(stopped);
+    if (!destroying) {
+        const QPointer life(this);
+        for (auto &entry : queued) {
+            if (!life) break;
+            if (entry.interest && entry.reply)
+                entry.reply(std::unexpected(CoreError{CoreErrorCode::Cancelled, "Paired read cancelled"}));
+        }
+    }
 }
 
 void DomainCoordinator::laneStopped()

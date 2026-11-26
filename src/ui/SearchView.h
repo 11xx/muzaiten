@@ -46,6 +46,8 @@ public:
     // Force a rebuild of the index (after a scan/import, or manual F5 / re-press 3).
     void invalidateIndex(const StoreFile &dbPath, bool forceRefresh = false);
     void forceRefresh();
+    void updateTrackRating(const QString &path, int rating0To100, const QString &recordingSubject = {},
+                           bool persistCache = true);
 
     // Give keyboard focus to the search box ("input mode").
     void focusSearchBox();
