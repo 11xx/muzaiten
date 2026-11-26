@@ -29,6 +29,8 @@
 #include <QSignalSpy>
 #include <QScrollBar>
 #include <QSplitter>
+#include <QSqlDatabase>
+#include <QSqlQuery>
 #include <QTableView>
 #include <QHeaderView>
 #include <QHash>
@@ -1192,6 +1194,74 @@ private slots:
         QVERIFY(brushValue.isValid());
         QCOMPARE(brushValue.value<QBrush>().color(), headerLabelBrush(QApplication::palette(), kHeaderStyle.labels).color());
         QCOMPARE(header->styleSheet(), headerViewStyleSheet(kHeaderStyle, header));
+    }
+
+    void reloadFailuresShowVisibleHeaderErrorAndNotice()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString dbPath = dir.filePath(QStringLiteral("playlists.sqlite"));
+        PlaylistDatabase db(QStringLiteral("playlist-view-errors-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+        QVERIFY(db.open(dbPath));
+        const qint64 playlistId = db.createPlaylist(QStringLiteral("Short"));
+        QVERIFY(playlistId > 0);
+        PlaylistItem item;
+        item.titleSnapshot = QStringLiteral("Track One");
+        QVERIFY(db.addItem(playlistId, item) > 0);
+
+        PlaylistServices services(dir.path(), db);
+        QVERIFY(services.isOpen());
+        PlaylistView view;
+        view.resize(900, 320);
+        QVERIFY(services.attach(view));
+        view.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&view));
+        auto *header = view.findChild<QLabel *>(QStringLiteral("PlaylistHeader"));
+        QVERIFY(header != nullptr);
+        QTRY_VERIFY(header->isHidden());
+
+        const QString sqlConn = QStringLiteral("playlist-view-fault-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+        const auto runSql = [&](const QString &statement) {
+            bool ok = false;
+            {
+                QSqlDatabase raw = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), sqlConn);
+                raw.setDatabaseName(dbPath);
+                if (raw.open()) {
+                    QSqlQuery query(raw);
+                    ok = query.exec(statement);
+                    raw.close();
+                }
+            }
+            QSqlDatabase::removeDatabase(sqlConn);
+            return ok;
+        };
+
+        QSignalSpy notices(&view, &PlaylistView::playlistNotice);
+        QVERIFY(runSql(QStringLiteral("ALTER TABLE playlist_items RENAME TO playlist_items_hidden")));
+        view.reloadItems();
+        QTRY_VERIFY(!notices.isEmpty());
+        const QString itemsError = notices.last().first().toString();
+        QVERIFY(!itemsError.isEmpty());
+        QVERIFY(!header->isHidden());
+        QVERIFY(header->isVisible());
+        QCOMPARE(header->text(), itemsError);
+
+        notices.clear();
+        QVERIFY(runSql(QStringLiteral("ALTER TABLE playlists RENAME TO playlists_hidden")));
+        view.reloadPlaylists();
+        QTRY_VERIFY(!notices.isEmpty());
+        const QString selectorError = notices.last().first().toString();
+        QVERIFY(!selectorError.isEmpty());
+        QVERIFY(!header->isHidden());
+        QVERIFY(header->isVisible());
+        QCOMPARE(header->text(), selectorError);
+
+        QVERIFY(runSql(QStringLiteral("ALTER TABLE playlists_hidden RENAME TO playlists")));
+        QVERIFY(runSql(QStringLiteral("ALTER TABLE playlist_items_hidden RENAME TO playlist_items")));
+        view.reloadPlaylists();
+        QVERIFY(services.waitForSelector(view));
+        QTRY_VERIFY(header->isHidden());
+        QTRY_COMPARE(itemTable(view)->model()->rowCount(), 1);
     }
 };
 
