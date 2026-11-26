@@ -6,11 +6,19 @@ namespace muzaiten::domain { class CorePath; class CoreStore; }
 
 namespace Search {
 
+struct SearchReadBudgets {
+    qsizetype browseMemoryBytes = 128 * 1024 * 1024;
+    qsizetype maxRecords = 300000;
+};
+
 // The caller holds a profile DB read transaction. This object pins the
 // selected Core snapshot for the local and MPD projections.
 class SelectedSearchSource {
 public:
-    SelectedSearchSource(const Database &profile, const muzaiten::domain::CorePath &path);
+    using Budgets = SearchReadBudgets;
+
+    SelectedSearchSource(const Database &profile, const muzaiten::domain::CorePath &path,
+        Budgets budgets = {});
     ~SelectedSearchSource();
 
     const CacheSignature &signature() const { return m_signature; }
@@ -20,6 +28,7 @@ private:
     std::unique_ptr<muzaiten::domain::CoreStore> m_core;
     std::optional<std::vector<std::string>> m_roots;
     CacheSignature m_signature;
+    Budgets m_budgets;
 };
 
 QString scopedCachePath(const muzaiten::domain::CorePath *path);

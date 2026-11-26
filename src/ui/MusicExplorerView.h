@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/Album.h"
+#include "core/AsyncResult.h"
 #include "core/MusicSort.h"
 #include "core/Track.h"
 #include "search/SearchMatcher.h"
@@ -13,12 +14,14 @@
 #include <QWidget>
 
 #include <functional>
+#include <optional>
 
 class ArtworkCache;
 class QColor;
 class QMenu;
 class QScrollArea;
 class QVBoxLayout;
+class ReadFailureBanner;
 
 class MusicExplorerView final : public QWidget {
     Q_OBJECT
@@ -31,8 +34,13 @@ public:
     // device pixels, rounded up to the artwork size ladder.
     int artworkRequestSize() const;
     void setAlbums(const QVector<Album> &albums);
+    void setAlbumLoadError(const Async::Error &error, bool refreshFailed);
+    void clearAlbumLoadError();
+    bool hasAlbumLoadError() const;
+    bool hasTrackLoadError() const;
     void setTrackProvider(std::function<void(const Album &, QObject *, std::function<void(QVector<Track>)>)> provider);
-    void setTrackFlagResolver(std::function<bool(const Track &, const QString &)> resolver);
+    void setTrackResultProvider(std::function<void(const Album &, QObject *, std::function<void(Async::Result<QVector<Track>>)>)> provider);
+    void setTrackFlagResolver(std::function<std::optional<bool>(const Track &, const QString &)> resolver);
     void setQueueIsPlaylistSourced(bool sourced);
     void refreshExpandedTracks();
     void updateTrackRating(const QString &path, int effectiveRating, bool hasUserRating,
@@ -103,6 +111,7 @@ signals:
     void trackRatingChanged(const Track &track, int rating0To100);
     void albumGridViewSettingsChanged();
     void trackTableViewSettingsChanged();
+    void albumRetryRequested();
 
 protected:
     bool event(QEvent *event) override;
@@ -146,6 +155,8 @@ private:
     int availableGridWidth() const;
 
     ArtworkCache *m_artworkCache = nullptr;
+    ReadFailureBanner *m_albumFailureBanner = nullptr;
+    ReadFailureBanner *m_trackFailureBanner = nullptr;
     QScrollArea *m_scroll = nullptr;
     QWidget *m_content = nullptr;
     QVBoxLayout *m_rows = nullptr;
@@ -156,7 +167,7 @@ private:
     QVector<AlbumCard *> m_cards;
     QVector<QWidget *> m_gridRows;
     QHash<QString, QImage> m_artByTitle;
-    std::function<void(const Album &, QObject *, std::function<void(QVector<Track>)>)> m_trackProvider;
+    std::function<void(const Album &, QObject *, std::function<void(Async::Result<QVector<Track>>)>)> m_trackProvider;
     quint64 m_tracksRevision = 0;
     // The album whose tracks the inline table currently lists.
     QString m_inlineTracksKey;

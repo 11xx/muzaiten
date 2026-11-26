@@ -1,4 +1,5 @@
 #include "ui/QueueTable.h"
+#include "ui/ReadFailureBanner.h"
 
 #include "core/HumanQuantity.h"
 #include "core/TrackDisplay.h"
@@ -624,6 +625,12 @@ QueueTable::QueueTable(QueueTablePreset preset, QWidget *parent)
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(0);
 
+    m_annotationFailureBanner = new ReadFailureBanner(this);
+    m_annotationFailureBanner->setObjectName(QStringLiteral("QueueAnnotationFailureBanner"));
+    connect(m_annotationFailureBanner, &ReadFailureBanner::retryRequested,
+            this, &QueueTable::annotationRetryRequested);
+    layout->addWidget(m_annotationFailureBanner);
+
     auto *queueModel = new QueueTableModel(this);
     auto *queueView = new QueueTableView(this);
     m_model = queueModel;
@@ -799,9 +806,28 @@ void QueueTable::setPickReasonResolver(std::function<QString(const QString &)> r
     static_cast<QueueTableModel *>(m_model)->setPickReasonResolver(std::move(resolver));
 }
 
-void QueueTable::setTrackFlagResolver(std::function<bool(const Track &, const QString &)> resolver)
+void QueueTable::setTrackFlagResolver(std::function<std::optional<bool>(const Track &, const QString &)> resolver)
 {
     m_trackFlagResolver = std::move(resolver);
+}
+
+void QueueTable::setAnnotationLoadError(const Async::Error &error, bool refreshFailed)
+{
+    if (m_annotationFailureBanner != nullptr) {
+        m_annotationFailureBanner->showError(error, refreshFailed);
+    }
+}
+
+void QueueTable::clearAnnotationLoadError()
+{
+    if (m_annotationFailureBanner != nullptr) {
+        m_annotationFailureBanner->clearError();
+    }
+}
+
+bool QueueTable::hasAnnotationLoadError() const
+{
+    return m_annotationFailureBanner != nullptr && m_annotationFailureBanner->hasError();
 }
 
 QString QueueTable::viewSettingsJson() const
@@ -1200,12 +1226,22 @@ void QueueTable::showQueueMenu(const QPoint &pos)
         }
     }
     QMenu menu(this);
-    const auto allFlagged = [this, &actionTracks](const QString &flag) {
-        return !actionTracks.isEmpty()
-            && static_cast<bool>(m_trackFlagResolver)
-            && std::all_of(actionTracks.cbegin(), actionTracks.cend(), [this, &flag](const Track &candidate) {
-                   return !candidate.path.isEmpty() && m_trackFlagResolver(candidate, flag);
-               });
+    const auto allFlagged = [this, &actionTracks](const QString &flag) -> std::optional<bool> {
+        if (actionTracks.isEmpty() || !m_trackFlagResolver) {
+            return std::nullopt;
+        }
+        bool allTrue = true;
+        for (const Track &candidate : actionTracks) {
+            if (candidate.path.isEmpty()) {
+                return std::nullopt;
+            }
+            const std::optional<bool> value = m_trackFlagResolver(candidate, flag);
+            if (!value.has_value()) {
+                return std::nullopt;
+            }
+            allTrue = allTrue && *value;
+        }
+        return allTrue;
     };
     const auto setFlagForTracks = [this, actionTracks](const QString &flag, bool on) {
         for (const Track &candidate : actionTracks) {

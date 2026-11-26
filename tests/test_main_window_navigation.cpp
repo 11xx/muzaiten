@@ -3379,14 +3379,14 @@ private slots:
         window.loadTrackAnnotations({flagged}, &firstContext);
         window.loadTrackAnnotations({plain}, &secondContext);
         QVERIFY(coreRuntime.drain());
-        QTRY_VERIFY(window.cachedTrackFlag(flaggedPath, QStringLiteral("never_radio")));
+        QTRY_VERIFY(window.cachedTrackFlag(flaggedPath, QStringLiteral("never_radio")) == true);
 
         window.m_trackFlags.remove(flaggedPath);
         QObject thirdContext;
         window.loadTrackAnnotations({flagged}, &thirdContext);
         window.applyTrackFlag(plain, QStringLiteral("no_learn"), true);
         QVERIFY(coreRuntime.drain());
-        QTRY_VERIFY(window.cachedTrackFlag(flaggedPath, QStringLiteral("never_radio")));
+        QTRY_VERIFY(window.cachedTrackFlag(flaggedPath, QStringLiteral("never_radio")) == true);
     }
 
     void trackAnnotationsSupersedeWithEmptySelection()

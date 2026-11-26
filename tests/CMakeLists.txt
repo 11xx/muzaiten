@@ -1047,6 +1047,17 @@ add_test(NAME test_legacy_playlist_ingress COMMAND test_local_file_explorer lega
 add_test(NAME test_core_portable_controls COMMAND test_local_file_explorer portableControls remoteMetadataRedaction)
 set_tests_properties(test_core_portable_controls PROPERTIES TIMEOUT 60)
 
+add_executable(test_ui_refusals_and_duplicates
+    test_ui_refusals_and_duplicates.cpp
+    ../resources/resources.qrc)
+target_include_directories(test_ui_refusals_and_duplicates PRIVATE ../src)
+target_link_libraries(test_ui_refusals_and_duplicates PRIVATE
+    muzaiten_app muzaiten_ui_app muzaiten_domain Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Sql Qt6::Test
+    ${MUZAITEN_SQLITE_TARGET} PkgConfig::TAGLIB)
+target_compile_features(test_ui_refusals_and_duplicates PRIVATE cxx_std_26)
+add_test(NAME test_ui_refusals_and_duplicates COMMAND test_ui_refusals_and_duplicates)
+set_tests_properties(test_ui_refusals_and_duplicates PROPERTIES TIMEOUT 120)
+
 add_test(NAME test_core_history_desktop COMMAND test_local_file_explorer coreHistoryDesktop)
 set_tests_properties(test_core_history_desktop PROPERTIES TIMEOUT 50)
 add_test(NAME test_core_queue_desktop COMMAND test_local_file_explorer coreQueueDesktop)

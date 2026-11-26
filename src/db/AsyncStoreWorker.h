@@ -15,10 +15,49 @@
 #include <stdexcept>
 #include <utility>
 
-// A batch rejected its input; the lane's open connections remain usable.
+// A batch rejected its input or hit a configured resource limit; the lane's
+// open connections remain usable.
 class AsyncStoreRejection final : public std::runtime_error {
 public:
-    using std::runtime_error::runtime_error;
+    explicit AsyncStoreRejection(const std::string &message)
+        : std::runtime_error(message)
+        , m_error(Async::classifyStorageMessage(QString::fromStdString(message)))
+    {
+    }
+    explicit AsyncStoreRejection(const char *message)
+        : AsyncStoreRejection(std::string(message ? message : ""))
+    {
+    }
+    explicit AsyncStoreRejection(Async::Error error)
+        : std::runtime_error(error.message.toStdString())
+        , m_error(std::move(error))
+    {
+        if (m_error.code.isEmpty()) {
+            m_error.code = Async::errorKindCode(m_error.kind);
+        }
+    }
+    const Async::Error &error() const { return m_error; }
+
+private:
+    Async::Error m_error;
+};
+
+// A fatal lane storage fault carrying a typed classification; the worker drops
+// and reopens the lane's store handles on the next request.
+class AsyncStoreFault final : public std::runtime_error {
+public:
+    explicit AsyncStoreFault(Async::Error error)
+        : std::runtime_error(error.message.toStdString())
+        , m_error(std::move(error))
+    {
+        if (m_error.code.isEmpty()) {
+            m_error.code = Async::errorKindCode(m_error.kind);
+        }
+    }
+    const Async::Error &error() const { return m_error; }
+
+private:
+    Async::Error m_error;
 };
 
 // The dispatcher is confined to its frontend thread. Only request flags cross
@@ -88,7 +127,8 @@ public:
             }, Qt::QueuedConnection);
         };
         if (m_stopping) {
-            deliver(Async::Status::Failed, {QStringLiteral("store_stopped"), QStringLiteral("Storage worker is stopped")});
+            deliver(Async::Status::Failed, {QStringLiteral("store_stopped"), QStringLiteral("Storage worker is stopped"),
+                Async::ErrorKind::Cancelled});
             return request->id;
         }
         const auto lane = m_lanes.at(m_nextLane++ % m_lanes.size());
@@ -101,20 +141,33 @@ public:
                 if (!lane->stores) lane->stores = lane->factory();
                 QString error;
                 if (!lane->stores->open(error))
-                    throw std::runtime_error(error.isEmpty() ? "Storage could not be opened" : error.toStdString());
+                    throw AsyncStoreFault(Async::classifyStorageMessage(
+                        error.isEmpty() ? QStringLiteral("Storage could not be opened") : error,
+                        QStringLiteral("open_store")));
                 work(*lane->stores, [request] { return request->status.load() != Async::Status::Ok; });
                 lane->failed = false;
                 deliver(Async::Status::Ok, {});
-            } catch (const AsyncStoreRejection &error) {
-                deliver(Async::Status::Failed, {QStringLiteral("storage_error"), QString::fromUtf8(error.what())});
+            } catch (const AsyncStoreRejection &rejection) {
+                const Async::Error &err = rejection.error();
+                const Async::Status status = err.kind == Async::ErrorKind::Cancelled
+                    ? Async::Status::Canceled : Async::Status::Failed;
+                deliver(status, err);
+            } catch (const AsyncStoreFault &fault) {
+                lane->stores.reset();
+                lane->failed = true;
+                const Async::Error &err = fault.error();
+                const Async::Status status = err.kind == Async::ErrorKind::Cancelled
+                    ? Async::Status::Canceled : Async::Status::Failed;
+                deliver(status, err);
             } catch (const std::exception &error) {
                 lane->stores.reset();
                 lane->failed = true;
-                deliver(Async::Status::Failed, {QStringLiteral("storage_error"), QString::fromUtf8(error.what())});
+                deliver(Async::Status::Failed, Async::classifyStorageMessage(QString::fromUtf8(error.what())));
             } catch (...) {
                 lane->stores.reset();
                 lane->failed = true;
-                deliver(Async::Status::Failed, {QStringLiteral("storage_error"), QStringLiteral("Storage operation failed")});
+                deliver(Async::Status::Failed, {QStringLiteral("io_fault"), QStringLiteral("Storage operation failed"),
+                    Async::ErrorKind::IoFault});
             }
         }, Qt::QueuedConnection);
         return request->id;

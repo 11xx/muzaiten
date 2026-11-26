@@ -288,6 +288,9 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     if (!m_database->open(databasePath())) {
         StartupStorage::fail(QStringLiteral("library"), databasePath(), m_database->lastError());
     }
+    if (m_selectedHistory) {
+        m_database->setRejectContentGroupPinWrites(true);
+    }
     // Opening a current library writes nothing, and the WAL is removed when the
     // last connection closes: without a frame here, the session's first rating
     // would pay the fresh WAL's syncs. Failing it only leaves them to that write.
@@ -3223,6 +3226,69 @@ void AppCore::editGenreSettings(muzaiten::domain::GenreSettingsEdit edit, QObjec
         return;
     }
     auto submitted = m_catalogueOwner->submit(requester, std::move(edit), reply);
+    if (!submitted) reply(std::unexpected(submitted.error()));
+}
+
+void AppCore::editContentGroupPin(qint64 groupId, const QString &path, QObject *requester,
+    std::function<void(muzaiten::domain::CoreResult<void>)> reply)
+{
+    using namespace muzaiten::domain;
+    if (!m_selectedHistory || !m_catalogueOwner || m_shutdownStarted || !m_database) {
+        reply(std::unexpected(CoreError{CoreErrorCode::Unopened, "The selected Core library owner is unavailable"}));
+        return;
+    }
+    if (groupId < 0) {
+        reply(std::unexpected(CoreError{CoreErrorCode::Rejected, "Content group id must be non-negative"}));
+        return;
+    }
+    FeatureStore features(featuresPath());
+    if (!features.isOpen()) {
+        reply(std::unexpected(CoreError{CoreErrorCode::Unopened, "Analysis features are unavailable"}));
+        return;
+    }
+    const auto core = CoreStore::open(m_selectedHistory->corePath());
+    if (!core) {
+        reply(std::unexpected(core.error()));
+        return;
+    }
+    const auto files = SelectedRadioLibrary::read(*core, *m_database);
+    if (!files) {
+        reply(std::unexpected(files.error()));
+        return;
+    }
+    const auto analysis = SelectedRadioLibrary::analysis(features, *files);
+    if (!analysis || !analysis->isOpen()) {
+        reply(std::unexpected(CoreError{CoreErrorCode::Storage, "Selected analysis view is unavailable"}));
+        return;
+    }
+    EditRadioAnnotations edit{RadioAnnotation::ContentPin, QDateTime::currentMSecsSinceEpoch(), {}};
+    QSet<QString> seenFiles;
+    bool matched = path.isEmpty();
+    for (const auto &member : analysis->pathsInGroup(groupId)) {
+        const auto file = files->constFind(member);
+        if (file == files->cend() || !file->track.localFile) continue;
+        const QString &fileId = file->track.localFile->id;
+        if (fileId.isEmpty() || seenFiles.contains(fileId)) continue;
+        seenFiles.insert(fileId);
+        const bool chosen = member == path;
+        matched |= chosen;
+        edit.values.emplace_back(fileId.toStdString(), chosen);
+    }
+    if (!matched) {
+        reply(std::unexpected(CoreError{CoreErrorCode::Rejected, "The selected copy is not a current Core file in this content group"}));
+        return;
+    }
+    if (edit.values.empty()) {
+        reply({});
+        return;
+    }
+    const auto commandId = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+    const auto submitted = m_catalogueOwner->submit(requester,
+        muzaiten::domain::CoreCommand{commandId, std::move(edit), {}},
+        [reply = std::move(reply)](CoreResult<CoreCommandOutcome> saved) {
+            if (!saved) reply(std::unexpected(saved.error()));
+            else reply({});
+        });
     if (!submitted) reply(std::unexpected(submitted.error()));
 }
 

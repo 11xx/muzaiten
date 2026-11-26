@@ -1,6 +1,8 @@
 #include "search/SearchSource.h"
 
+#include "db/AsyncStoreWorker.h"
 #include "db/Database.h"
+#include "runtime/CoreErrorClassify.h"
 #include "runtime/LocalCatalogue.h"
 
 #include <QCryptographicHash>
@@ -16,16 +18,33 @@ namespace Search {
 using namespace muzaiten::domain;
 using namespace LocalCatalogue;
 
-SelectedSearchSource::SelectedSearchSource(const Database &profile, const CorePath &path)
+namespace {
+Async::Error searchRecordBudgetError(qsizetype limit, qsizetype observed)
+{
+    Async::Error err;
+    err.kind = Async::ErrorKind::BudgetRefused;
+    err.code = Async::errorKindCode(err.kind);
+    err.operation = QStringLiteral("search_index");
+    err.resourceKind = QStringLiteral("records");
+    err.unit = QStringLiteral("tracks");
+    err.budget = static_cast<qint64>(limit);
+    err.observed = static_cast<qint64>(observed);
+    err.message = QStringLiteral("The selected search index exceeds the record limit");
+    return err;
+}
+} // namespace
+
+SelectedSearchSource::SelectedSearchSource(const Database &profile, const CorePath &path, Budgets budgets)
+    : m_budgets(budgets)
 {
     auto core = CoreStore::open(path);
-    if (!core) throw std::runtime_error(core.error().detail);
+    if (!core) throw AsyncStoreRejection(Async::errorFromCore(core.error(), QStringLiteral("search_index")));
     const auto revision = core->localCatalogueRevision();
-    if (!revision) throw std::runtime_error(revision.error().detail);
+    if (!revision) throw AsyncStoreRejection(Async::errorFromCore(revision.error(), QStringLiteral("search_index")));
     m_core = std::make_unique<CoreStore>(std::move(*core));
     m_roots = configuredLocalRoots(profile, {});
     const auto mpdRevision = m_core->mpdCatalogueRevision();
-    if (!mpdRevision) throw std::runtime_error(mpdRevision.error().detail);
+    if (!mpdRevision) throw AsyncStoreRejection(Async::errorFromCore(mpdRevision.error(), QStringLiteral("search_index")));
     QByteArray scope;
     QDataStream stream(&scope, QIODevice::WriteOnly);
     stream.setVersion(QDataStream::Qt_6_0);
@@ -47,7 +66,8 @@ SelectedSearchSource::~SelectedSearchSource() = default;
 QVector<SearchRecord> SelectedSearchSource::read(const std::function<bool()> &cancelled) const
 {
     auto browse = makeBrowseIndex(*m_core, {m_signature.coreGeneration.toStdString(),
-        m_signature.coreWriterOrigin.toStdString(), m_signature.catalogueRevision}, m_roots, false, cancelled);
+        m_signature.coreWriterOrigin.toStdString(), m_signature.catalogueRevision}, m_roots, false, cancelled,
+        m_budgets.browseMemoryBytes);
     QVector<SearchRecord> records, batch;
     QHash<QString, QString> pool;
     const auto foldBatch = [&] {
@@ -64,11 +84,12 @@ QVector<SearchRecord> SelectedSearchSource::read(const std::function<bool()> &ca
                         if (file.pending || file.archive.empty()) return;
                         auto track = projectBrowseFile(file, source, album);
                         applyLocalRating(*m_core, track, track.localCatalogue->recording, cancelled);
-                        if (records.size() + batch.size() >= 300000)
-                            throw std::runtime_error("The selected search index exceeds the record limit");
+                        const qsizetype observed = records.size() + batch.size() + 1;
+                        if (observed > m_budgets.maxRecords)
+                            throw AsyncStoreRejection(searchRecordBudgetError(m_budgets.maxRecords, observed));
                         batch.push_back(recordFromTrack(track));
                     }, /*allowNewerVersion=*/true);
-                if (!visited) throw std::runtime_error(visited.error().detail);
+                if (!visited) throw AsyncStoreRejection(Async::errorFromCore(visited.error(), QStringLiteral("search_index")));
                 if (batch.size() == 3000) foldBatch();
             }
         }
@@ -76,15 +97,16 @@ QVector<SearchRecord> SelectedSearchSource::read(const std::function<bool()> &ca
     if (!batch.isEmpty()) foldBatch();
     const auto mpd = m_core->visitMpdTracks([&](const Track &track) {
         if (cancelled()) return false;
-        if (records.size() + batch.size() >= 300000)
-            throw std::runtime_error("The selected search index exceeds the record limit");
+        const qsizetype observed = records.size() + batch.size() + 1;
+        if (observed > m_budgets.maxRecords)
+            throw AsyncStoreRejection(searchRecordBudgetError(m_budgets.maxRecords, observed));
         auto record = recordFromTrack(track);
         record.source = TrackSource::Mpd;
         batch.push_back(std::move(record));
         if (batch.size() == 3000) foldBatch();
         return true;
     });
-    if (!mpd) throw std::runtime_error(mpd.error().detail);
+    if (!mpd) throw AsyncStoreRejection(Async::errorFromCore(mpd.error(), QStringLiteral("search_index")));
     if (cancelled()) return {};
     if (!batch.isEmpty()) foldBatch();
     return records;

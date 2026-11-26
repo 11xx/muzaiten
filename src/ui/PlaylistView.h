@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/AsyncResult.h"
 #include "core/Playlist.h"
 #include "core/Track.h"
 #include "search/SearchMatcher.h"
@@ -8,6 +9,7 @@
 #include "ui/TableViewState.h"
 
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 #include <QHash>
@@ -24,6 +26,7 @@ class LibraryReader;
 class LibraryWriter;
 class NavigableTableView;
 class PanelSearchBar;
+class ReadFailureBanner;
 class ResponsiveColumnLayout;
 class QListWidget;
 class QLabel;
@@ -114,7 +117,8 @@ public:
     // When true, the context menus also offer "(don't save to playlist)" queue
     // adds (the queue is mirroring a playlist).
     void setQueueIsPlaylistSourced(bool sourced) { m_queueIsPlaylistSourced = sourced; }
-    void setTrackFlagResolver(std::function<bool(const QString &, const QString &)> resolver);
+    void setTrackFlagResolver(std::function<std::optional<bool>(const QString &, const QString &)> resolver);
+    bool hasLoadError() const;
 
 public slots:
     void createPlaylist();
@@ -289,7 +293,8 @@ private:
     bool hasFreshCoreItems(qint64 playlistId) const;
     void loadCorePlaylistTracks(const QVector<qint64> &playlistIds,
                                 std::function<void(QVector<Track>)> done);
-    void setLoadError(const QString &message);
+    enum class FailedScope { None, Playlists, Items };
+    void setLoadError(const Async::Error &error, bool refreshFailed, FailedScope scope);
     void clearLoadError();
     void addPlaylistImportAction(QMenu &menu);
     void importPortableData();
@@ -316,11 +321,14 @@ private:
     qint64 m_afterItemsPlaylistId = 0;
     std::function<void()> m_afterItemsReload;
     QString m_loadError;
+    FailedScope m_failedScope = FailedScope::None;
+    bool m_playlistsLoaded = false;
+    ReadFailureBanner *m_failureBanner = nullptr;
     QHash<qint64, Playlist> m_playlists;
     QVector<Playlist> m_playlistOrder;
     QHash<qint64, QVector<PlaylistItem>> m_playlistItems;
     QHash<QString, Track> m_trackCache;
-    std::function<bool(const QString &, const QString &)> m_trackFlagResolver;
+    std::function<std::optional<bool>(const QString &, const QString &)> m_trackFlagResolver;
     QStringList m_annotationPaths;
     qint64 m_currentPlaylistId = 0;
     QString m_currentQueueSnapshotId;

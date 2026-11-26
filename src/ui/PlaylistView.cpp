@@ -1,6 +1,7 @@
 #include "domain/HistoryStore.h"
 #include "domain/PortableMatch.h"
 #include "ui/PlaylistView.h"
+#include "ui/ReadFailureBanner.h"
 
 #include "db/PlaylistDatabase.h"
 #include "db/Database.h"
@@ -731,6 +732,17 @@ PlaylistView::PlaylistView(QWidget *parent, int idleReleaseMs)
     m_header->setContentsMargins(8, 4, 8, 4);
     layout->addWidget(m_header);
 
+    m_failureBanner = new ReadFailureBanner(this);
+    m_failureBanner->setObjectName(QStringLiteral("PlaylistReadFailureBanner"));
+    connect(m_failureBanner, &ReadFailureBanner::retryRequested, this, [this]() {
+        if (m_failedScope == FailedScope::Playlists) {
+            reloadPlaylists();
+        } else {
+            reloadItems();
+        }
+    });
+    layout->addWidget(m_failureBanner);
+
     m_splitter = new QSplitter(Qt::Horizontal, this);
     m_splitter->setObjectName(QStringLiteral("PlaylistFrame"));
     layout->addWidget(m_splitter, 1);
@@ -956,17 +968,26 @@ bool PlaylistView::hasFreshCoreItems(qint64 playlistId) const
     return usesCorePlaylists() && playlistId > 0 && !m_coreItemsStale && m_playlistItems.contains(playlistId);
 }
 
-void PlaylistView::setLoadError(const QString &message)
+void PlaylistView::setLoadError(const Async::Error &error, bool refreshFailed, FailedScope scope)
 {
-    m_loadError = message;
+    m_failedScope = scope;
+    const QString summary = Async::formatErrorSummary(error);
+    m_loadError = summary;
+    if (m_failureBanner != nullptr) {
+        m_failureBanner->showError(error, refreshFailed);
+    }
     if (!m_selectorLoading) {
-        m_header->setToolTip(message);
+        m_header->setToolTip(summary);
     }
     updateHeader();
 }
 
 void PlaylistView::clearLoadError()
 {
+    m_failedScope = FailedScope::None;
+    if (m_failureBanner != nullptr) {
+        m_failureBanner->clearError();
+    }
     if (m_loadError.isEmpty() && (m_selectorLoading || m_header->toolTip().isEmpty())) {
         return;
     }
@@ -975,6 +996,11 @@ void PlaylistView::clearLoadError()
         m_header->setToolTip({});
     }
     updateHeader();
+}
+
+bool PlaylistView::hasLoadError() const
+{
+    return m_failureBanner != nullptr && m_failureBanner->hasError();
 }
 
 QString PlaylistView::corePlaylistId(qint64 row) const
@@ -1136,7 +1162,7 @@ std::vector<std::string> PlaylistView::coreOrder(const QVector<qint64> &ids) con
     return order;
 }
 
-void PlaylistView::setTrackFlagResolver(std::function<bool(const QString &, const QString &)> resolver)
+void PlaylistView::setTrackFlagResolver(std::function<std::optional<bool>(const QString &, const QString &)> resolver)
 {
     m_trackFlagResolver = std::move(resolver);
 }
@@ -2355,12 +2381,22 @@ void PlaylistView::showItemMenu(const QPoint &pos)
     const bool hasPlayableSelection = !selectedOnlyItemPaths().isEmpty();
     QMenu menu(this);
     const QStringList selectedPaths = selectedOnlyItemPaths();
-    const auto allFlagged = [this, &selectedPaths](const QString &flag) {
-        return !selectedPaths.isEmpty()
-            && static_cast<bool>(m_trackFlagResolver)
-            && std::all_of(selectedPaths.cbegin(), selectedPaths.cend(), [this, &flag](const QString &path) {
-                   return !path.isEmpty() && m_trackFlagResolver(path, flag);
-               });
+    const auto allFlagged = [this, &selectedPaths](const QString &flag) -> std::optional<bool> {
+        if (selectedPaths.isEmpty() || !m_trackFlagResolver) {
+            return std::nullopt;
+        }
+        bool allTrue = true;
+        for (const QString &path : selectedPaths) {
+            if (path.isEmpty()) {
+                return std::nullopt;
+            }
+            const std::optional<bool> value = m_trackFlagResolver(path, flag);
+            if (!value.has_value()) {
+                return std::nullopt;
+            }
+            allTrue = allTrue && *value;
+        }
+        return allTrue;
     };
     const auto setFlagForPaths = [this, selectedPaths](const QString &flag, bool on) {
         for (const QString &path : selectedPaths) {
@@ -3998,11 +4034,13 @@ void PlaylistView::reloadPlaylists()
         m_selectorLoading = false;
         if (!result.ok()) {
             if (result.status == Async::Status::Failed) {
-                const QString message = result.error.message.isEmpty()
-                    ? QStringLiteral("Failed to load playlists")
-                    : result.error.message;
-                setLoadError(message);
-                emit playlistNotice(message);
+                Async::Error err = result.error;
+                if (err.operation.isEmpty()) err.operation = QStringLiteral("playlists");
+                if (err.message.isEmpty()) err.message = QStringLiteral("Failed to load playlists");
+                Async::recordDiagnostic(QStringLiteral("playlists"), err);
+                const bool hasConfirmed = m_playlistsLoaded && !m_playlistOrder.isEmpty();
+                setLoadError(err, hasConfirmed, FailedScope::Playlists);
+                emit playlistNotice(Async::formatErrorSummary(err));
             } else {
                 m_header->setToolTip(m_loadError);
             }
@@ -4014,8 +4052,8 @@ void PlaylistView::reloadPlaylists()
             m_afterItemsReload = {};
             return;
         }
-        m_loadError.clear();
-        m_header->setToolTip({});
+        m_playlistsLoaded = true;
+        clearLoadError();
         ++m_itemsRevision;
         m_reader->supersede(this, m_itemsRevision);
         m_playlistOrder = result.value->playlists;
@@ -4121,22 +4159,25 @@ void PlaylistView::reloadItems()
                 }
                 if (!result.ok()) {
                     if (result.status == Async::Status::Failed) {
-                        const QString message = result.error.message.isEmpty()
-                            ? QStringLiteral("Failed to load playlist items")
-                            : result.error.message;
-                        m_playlistItems.remove(id);
-                        m_trackCache.clear();
-                        m_coreItemsStale = false;
-                        setLoadError(message);
-                        showCachedItems();
-                        emit playlistNotice(message);
+                        Async::Error err = result.error;
+                        if (err.operation.isEmpty()) err.operation = QStringLiteral("playlist_items");
+                        if (err.message.isEmpty()) err.message = QStringLiteral("Failed to load playlist items");
+                        Async::recordDiagnostic(QStringLiteral("playlists"), err);
+                        const bool hasConfirmed = m_playlistItems.contains(id) && !m_playlistItems.value(id).isEmpty();
+                        setLoadError(err, hasConfirmed, FailedScope::Items);
+                        if (!hasConfirmed) {
+                            m_playlistItems.remove(id);
+                            m_trackCache.clear();
+                            m_coreItemsStale = false;
+                            showCachedItems();
+                        }
+                        emit playlistNotice(Async::formatErrorSummary(err));
                     }
                     m_afterItemsPlaylistId = 0;
                     m_afterItemsReload = {};
                     return;
                 }
-                m_loadError.clear();
-                if (!m_selectorLoading) m_header->setToolTip({});
+                clearLoadError();
                 m_playlistItems.clear();
                 QVector<PlaylistItem> items;
                 if (!result.value->playlists.isEmpty()) {
@@ -4183,16 +4224,17 @@ void PlaylistView::reloadItems()
         if (revision != m_itemsRevision || id != m_currentPlaylistId || !m_currentQueueSnapshotId.isEmpty()) return;
         if (!result.ok()) {
             if (result.status == Async::Status::Failed) {
-                const QString message = result.error.message.isEmpty()
-                    ? QStringLiteral("Failed to load playlist items")
-                    : result.error.message;
-                setLoadError(message);
-                emit playlistNotice(message);
+                Async::Error err = result.error;
+                if (err.operation.isEmpty()) err.operation = QStringLiteral("playlist_items");
+                if (err.message.isEmpty()) err.message = QStringLiteral("Failed to load playlist items");
+                Async::recordDiagnostic(QStringLiteral("playlists"), err);
+                const bool hasConfirmed = m_playlistItems.contains(id) && !m_playlistItems.value(id).isEmpty();
+                setLoadError(err, hasConfirmed, FailedScope::Items);
+                emit playlistNotice(Async::formatErrorSummary(err));
             }
             return;
         }
-        m_loadError.clear();
-        if (!m_selectorLoading) m_header->setToolTip({});
+        clearLoadError();
         m_playlistItems.insert(id, std::move(result.value->items));
         for (const Track &track : result.value->tracks) m_trackCache.insert(track.path, track);
         showCachedItems();

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "app/StoreFile.h"
+#include "core/AsyncResult.h"
 
 #include "core/Track.h"
 #include "search/RankConfig.h"
@@ -15,6 +16,7 @@
 #include <QVector>
 
 #include <functional>
+#include <optional>
 
 class QLabel;
 class QLineEdit;
@@ -22,6 +24,7 @@ class QListView;
 class QModelIndex;
 class QThread;
 class QTimer;
+class ReadFailureBanner;
 class SearchResultDelegate;
 class SearchResultsModel;
 
@@ -63,7 +66,9 @@ public:
     // When true, the context menu also offers "(don't save to playlist)" queue
     // adds (the queue is mirroring a playlist).
     void setQueueIsPlaylistSourced(bool sourced) { m_queueIsPlaylistSourced = sourced; }
-    void setTrackFlagResolver(std::function<bool(const Track &, const QString &)> resolver);
+    void setTrackFlagResolver(std::function<std::optional<bool>(const Track &, const QString &)> resolver);
+    void setSearchReadBudgets(qsizetype browseMemoryBytes, qsizetype maxRecords);
+    bool hasLoadError() const;
 
 signals:
     void personalMenuRequested(class QMenu &menu, const Track &track);
@@ -100,6 +105,7 @@ private slots:
     void onIndexRefreshing();
     void onIndexRefreshed(int count);
     void onIndexError(const QString &error);
+    void onIndexFailed(const Async::Error &error);
     void onResultsReady(quint64 queryId, QVector<Search::ScoredResult> results,
                         int totalMatches, int hiddenMatches);
     void onSpinnerTick();
@@ -134,6 +140,7 @@ private:
     QLineEdit            *m_searchBox    = nullptr;
     QLabel               *m_statusLabel  = nullptr;
     QLabel               *m_hiddenLabel  = nullptr;
+    ReadFailureBanner    *m_failureBanner = nullptr;
     QListView            *m_resultList   = nullptr;
     SearchResultsModel   *m_model        = nullptr;
     SearchResultDelegate *m_delegate     = nullptr;
@@ -150,7 +157,8 @@ private:
 
     StoreFile   m_dbPath;
     std::shared_ptr<const muzaiten::domain::CorePath> m_core;
-    std::function<bool(const Track &, const QString &)> m_trackFlagResolver;
+    std::function<std::optional<bool>(const Track &, const QString &)> m_trackFlagResolver;
+    std::optional<std::pair<qsizetype, qsizetype>> m_readBudgets;
     bool      m_indexLoaded  = false;  // first batch arrived (or load done) — queries enabled
     bool      m_indexStreaming = false; // a cold streaming build is in progress (main spinner)
     bool      m_indexRefreshing = false; // a background cache-refresh is in progress (secondary spinner)

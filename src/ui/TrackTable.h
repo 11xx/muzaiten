@@ -5,6 +5,7 @@
 #include <QPersistentModelIndex>
 
 #include <functional>
+#include <optional>
 
 #include "core/Track.h"
 #include "search/SearchMatcher.h"
@@ -64,7 +65,7 @@ public:
     // When true, the context menu also offers "(don't save to playlist)" queue
     // adds (the queue is mirroring a playlist).
     void setQueueIsPlaylistSourced(bool sourced) { m_queueIsPlaylistSourced = sourced; }
-    void setTrackFlagResolver(std::function<bool(const Track &, const QString &)> resolver);
+    void setTrackFlagResolver(std::function<std::optional<bool>(const Track &, const QString &)> resolver);
 
 signals:
     void personalMenuRequested(class QMenu &menu, const Track &track);
@@ -106,7 +107,7 @@ private:
 
     QPersistentModelIndex m_hoverRatingIndex;
     QSet<QString> m_markedTrackPaths;
-    std::function<bool(const Track &, const QString &)> m_trackFlagResolver;
+    std::function<std::optional<bool>(const Track &, const QString &)> m_trackFlagResolver;
     ResponsiveColumnLayout *m_columnLayout = nullptr;
     int m_hoveredRow = -1;
     bool m_queueIsPlaylistSourced = false;

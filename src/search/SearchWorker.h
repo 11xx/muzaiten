@@ -1,6 +1,7 @@
 #pragma once
 
 #include "app/StoreFile.h"
+#include "core/AsyncResult.h"
 
 // Background worker that owns the search index and runs queries off the GUI
 // thread.  Lives on its own QThread (same pattern as MpdImportWorker).
@@ -13,7 +14,9 @@
 #include "search/NarrowingCache.h"
 #include "search/SearchIndex.h"
 #include "search/SearchQuery.h"
+#include "search/SearchSource.h"
 
+#include <QMutex>
 #include <QObject>
 #include <QString>
 #include <QVector>
@@ -40,6 +43,8 @@ public:
     ~SearchWorker() override;
     // Thread-safe submission: queued queries superseded before execution are skipped.
     void supersedeBuild() { ++m_scopeEpoch; }
+    void setReadBudgets(SelectedSearchSource::Budgets budgets);
+    SelectedSearchSource::Budgets readBudgets() const;
     void submitQuery(quint64 queryId, const QString &queryString, bool fuzzyMode);
 
 public slots:
@@ -84,6 +89,7 @@ signals:
     void indexRefreshing();           // a quiet background cache-refresh build has begun
     void indexRefreshed(int trackCount); // background refresh done; live index swapped to the fresh data
     void indexError(const QString &error);
+    void indexFailed(const Async::Error &error);
     void resultsReady(quint64 queryId, QVector<Search::ScoredResult> results,
                       int totalMatches, int hiddenMatches);
 
@@ -98,9 +104,13 @@ private:
     void closeSnapshot();
     void buildSelected(bool forceRefresh);
     void scheduleRefresh(quint64 generation);
+    void emitBuildError(Async::Error error);
     void cancelCacheWrite();
     void startCacheWrite();
     bool m_snapshotOpen = false;
+    bool m_lastBuildFailed = false;
+    mutable QMutex m_budgetMutex;
+    SelectedSearchSource::Budgets m_readBudgets;
 
     StoreFile   m_dbPath;
     std::shared_ptr<const muzaiten::domain::CorePath> m_core;

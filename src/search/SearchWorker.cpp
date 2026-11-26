@@ -1,10 +1,12 @@
 #include "search/SearchWorker.h"
 
+#include "db/AsyncStoreWorker.h"
 #include "db/Database.h"
 #include "search/SearchQuery.h"
 #include "search/SearchRecord.h"
 #include "search/SearchSource.h"
 
+#include <QMutexLocker>
 #include <QUuid>
 #include <QFileInfo>
 #include <QThread>
@@ -33,6 +35,27 @@ SearchWorker::~SearchWorker()
     }
     closeSnapshot();
     delete m_db;
+}
+
+void SearchWorker::setReadBudgets(SelectedSearchSource::Budgets budgets)
+{
+    QMutexLocker lock(&m_budgetMutex);
+    m_readBudgets = budgets;
+}
+
+SelectedSearchSource::Budgets SearchWorker::readBudgets() const
+{
+    QMutexLocker lock(&m_budgetMutex);
+    return m_readBudgets;
+}
+
+void SearchWorker::emitBuildError(Async::Error error)
+{
+    if (error.operation.isEmpty()) error.operation = QStringLiteral("search_index");
+    if (error.code.isEmpty()) error.code = Async::errorKindCode(error.kind);
+    if (error.message.isEmpty()) error.message = Async::errorKindLabel(error.kind);
+    emit indexFailed(error);
+    emit indexError(error.message);
 }
 
 void SearchWorker::closeSnapshot()
@@ -65,7 +88,7 @@ void SearchWorker::startBuild(bool forceRefresh)
             const QString err = m_db->lastError();
             delete m_db;
             m_db = nullptr;
-            emit indexError(err);
+            emitBuildError(Async::classifyStorageMessage(err, QStringLiteral("search_index")));
             return;
         }
     }
@@ -80,14 +103,15 @@ void SearchWorker::startBuild(bool forceRefresh)
     closeSnapshot();
     m_staging.clear();
     if (!m_db->beginTransaction()) {
-        emit indexError(m_db->lastError());
+        emitBuildError(Async::classifyStorageMessage(m_db->lastError(), QStringLiteral("search_index")));
         return;
     }
     m_snapshotOpen = true;
     const CacheSignature current = IndexCache::currentSignature(*m_db);
     if (!current.valid()) {
         closeSnapshot();
-        emit indexError(QStringLiteral("Search content revision is unavailable"));
+        emitBuildError(Async::classifyStorageMessage(
+            QStringLiteral("Search content revision is unavailable"), QStringLiteral("search_index")));
         return;
     }
     IndexCache::Loaded cached = IndexCache::read(IndexCache::defaultPath());
@@ -148,14 +172,19 @@ void SearchWorker::buildSelected(bool forceRefresh)
     };
     if (cancelled()) return;
     if (!m_db->beginTransaction()) {
-        emit indexError(m_db->lastError());
+        m_lastBuildFailed = true;
+        emitBuildError(Async::classifyStorageMessage(m_db->lastError(), QStringLiteral("search_index")));
         return;
     }
     m_snapshotOpen = true;
+    const SelectedSearchSource::Budgets budgets = readBudgets();
     try {
-        const SelectedSearchSource source(*m_db, *m_core);
+        const SelectedSearchSource source(*m_db, *m_core, budgets);
         const auto current = source.signature();
-        if (!current.valid()) throw std::runtime_error("Selected search content revision is unavailable");
+        if (!current.valid()) {
+            throw AsyncStoreRejection(Async::classifyStorageMessage(
+                QStringLiteral("Selected search content revision is unavailable"), QStringLiteral("search_index")));
+        }
         if (!forceRefresh && current == m_installedSignature) {
             closeSnapshot();
             if (cancelled()) return;
@@ -163,14 +192,13 @@ void SearchWorker::buildSelected(bool forceRefresh)
                 scheduleRefresh(m_buildGeneration);
                 return;
             }
+            m_lastBuildFailed = false;
             emit cacheDecision(QStringLiteral("hit"), current.catalogueRevision);
             emit indexLoaded(m_index.size());
             return;
         }
         const quint64 generation = ++m_buildGeneration;
         cancelCacheWrite();
-        m_index.clear();
-        m_installedSignature = {};
         const QString path = scopedCachePath(m_core.get());
         auto cached = forceRefresh ? IndexCache::Loaded{} : IndexCache::read(path, cancelled);
         const QString reason = forceRefresh ? QStringLiteral("forced-refresh") : cached.ok
@@ -189,18 +217,36 @@ void SearchWorker::buildSelected(bool forceRefresh)
             scheduleRefresh(generation);
             return;
         }
+        const bool hadIndex = !m_index.isEmpty() && m_installedSignature.valid();
         m_index.build(std::move(records));
         m_installedSignature = current;
         m_cacheDirty = false;
-        emit indexLoaded(m_index.size());
+        m_lastBuildFailed = false;
+        if (hadIndex && forceRefresh) emit indexRefreshed(m_index.size());
+        else emit indexLoaded(m_index.size());
         if (!hit) {
             m_pendingSignature = current;
             m_cacheWritePending = true;
             startCacheWrite();
         }
+    } catch (const AsyncStoreRejection &error) {
+        closeSnapshot();
+        if (!cancelled() && error.error().kind != Async::ErrorKind::Cancelled) {
+            m_lastBuildFailed = true;
+            emitBuildError(error.error());
+        }
+    } catch (const AsyncStoreFault &error) {
+        closeSnapshot();
+        if (!cancelled() && error.error().kind != Async::ErrorKind::Cancelled) {
+            m_lastBuildFailed = true;
+            emitBuildError(error.error());
+        }
     } catch (const std::exception &error) {
         closeSnapshot();
-        if (!cancelled()) emit indexError(QString::fromUtf8(error.what()));
+        if (!cancelled()) {
+            m_lastBuildFailed = true;
+            emitBuildError(Async::classifyStorageMessage(QString::fromUtf8(error.what()), QStringLiteral("search_index")));
+        }
     }
 }
 
@@ -216,7 +262,7 @@ void SearchWorker::readChunk(quint64 generation)
         const QString error = m_cursor->lastError();
         closeSnapshot();
         m_staging.clear();
-        emit indexError(error);
+        emitBuildError(Async::classifyStorageMessage(error, QStringLiteral("search_index")));
         return;
     }
     if (!batch.isEmpty()) {
@@ -248,7 +294,8 @@ void SearchWorker::finishBuild(quint64 generation)
     if (generation == m_buildGeneration) {
         const auto live = liveSignature(*m_db, m_core.get());
         if (!live.valid()) {
-            emit indexError(QStringLiteral("Search content revision is unavailable"));
+            emitBuildError(Async::classifyStorageMessage(
+                QStringLiteral("Search content revision is unavailable"), QStringLiteral("search_index")));
         } else if (live == m_pendingSignature) {
             m_cacheWritePending = true;
             startCacheWrite();
@@ -295,7 +342,8 @@ void SearchWorker::startCacheWrite()
             && !QThread::currentThread()->isInterruptionRequested()) {
             const auto live = liveSignature(*m_db, m_core.get());
             if (!live.valid()) {
-                emit indexError(QStringLiteral("Search content revision is unavailable"));
+                emitBuildError(Async::classifyStorageMessage(
+                    QStringLiteral("Search content revision is unavailable"), QStringLiteral("search_index")));
             } else if (live == signature) {
                 if (*prepared) published = (*prepared)->publish();
             } else {
@@ -320,6 +368,7 @@ void SearchWorker::clearIndex()
     m_index.clear();
     m_installedSignature = {};
     m_cacheDirty = false;
+    m_lastBuildFailed = false;
 }
 
 void SearchWorker::setExclusions(QVector<Search::ExcludeRule> rules)
@@ -355,7 +404,8 @@ void SearchWorker::submitQuery(quint64 queryId, const QString &queryString, bool
 
 void SearchWorker::runQuery(quint64 queryId, const QString &queryString, bool fuzzyMode)
 {
-    if (m_core && m_installedSignature.valid() && liveSignature(*m_db, m_core.get()) != m_installedSignature) {
+    if (m_core && !m_lastBuildFailed && m_installedSignature.valid()
+        && liveSignature(*m_db, m_core.get()) != m_installedSignature) {
         buildIndex();
         return;
     }
@@ -373,7 +423,7 @@ void SearchWorker::runQuery(quint64 queryId, const QString &queryString, bool fu
 
     // Only emit if this is still the most recent query
     if (m_latestQueryId.load() == queryId) {
-        if (m_core && liveSignature(*m_db, m_core.get()) != m_installedSignature) {
+        if (m_core && !m_lastBuildFailed && liveSignature(*m_db, m_core.get()) != m_installedSignature) {
             buildIndex();
             return;
         }
