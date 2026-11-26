@@ -57,6 +57,9 @@ private slots:
     void forcedRefreshCopiesWithoutTouchingAudio();
     void orphanedFileFeatureRowsAreSwept();
     void decodeCeilingReportsOversizedWithoutPartialWrite();
+    void replacingAnalyzedFileWithOversizedClearsFileFeatures();
+    void semanticProviderCancelEmitsTerminalResult_data();
+    void semanticProviderCancelEmitsTerminalResult();
     void decodeBudgetBoundsReservationsWithoutChangingResults();
     void refreshCheckpointsWalToZero();
 };
@@ -2268,6 +2271,237 @@ void IndexerScanTest::decodeCeilingReportsOversizedWithoutPartialWrite()
     QCOMPARE(fitsRows.size(), 2);
     QVERIFY(fitsRows.first().endsWith(QStringLiteral("|ok")));
     QCOMPARE(result.value(QStringLiteral("featured_groups")).toInt(), 1);
+}
+
+// Claim: replacing an analyzed track at the same path with an oversized track
+// clears its previous file_features row in the same committed transaction as
+// the oversized files upsert, even if the run is canceled before regrouping.
+void IndexerScanTest::replacingAnalyzedFileWithOversizedClearsFileFeatures()
+{
+    requireTool(QStringLiteral("ffmpeg"));
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QDir audioDir(dir.filePath(QStringLiteral("audio")));
+    QVERIFY(QDir().mkpath(audioDir.absolutePath()));
+    // 1. Normal refresh: replacing a fitting track at the same path with an
+    //    oversized stream updates files to oversized with null identity and
+    //    removes its previous file_features and group feature rows.
+    const QString normalTrack = audioDir.filePath(QStringLiteral("normal-track.wav"));
+    ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
+            QStringLiteral("anoisesrc=color=pink:duration=10:amplitude=0.2:sample_rate=44100:seed=10"), normalTrack});
+    const QString normalLibrary = dir.filePath(QStringLiteral("normal-library.sqlite"));
+    const QString normalFeatures = dir.filePath(QStringLiteral("normal-features.sqlite"));
+    const QString state = dir.filePath(QStringLiteral("state.sqlite"));
+    createLibrary(normalLibrary, {normalTrack});
+
+    const QJsonObject normalFirst = runIndexer({
+        QStringLiteral("refresh"), QStringLiteral("--library"), normalLibrary,
+        QStringLiteral("--features"), normalFeatures, QStringLiteral("--state"), state,
+        QStringLiteral("--jobs"), QStringLiteral("1"),
+        QStringLiteral("--decode-ceiling"), QStringLiteral("2M"), QStringLiteral("--json"),
+    });
+    QCOMPARE(normalFirst.value(QStringLiteral("scanned")).toInt(), 1);
+    QCOMPARE(normalFirst.value(QStringLiteral("failed")).toInt(), 0);
+    QCOMPARE(normalFirst.value(QStringLiteral("featured_groups")).toInt(), 1);
+    QCOMPARE(storeSnapshot(normalFeatures).size(), 2);
+
+    const QFileInfo normalPrevious(normalTrack);
+    ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
+            QStringLiteral("anoisesrc=color=pink:duration=40:amplitude=0.2:sample_rate=44100:seed=13"), normalTrack});
+    {
+        QFile file(normalTrack);
+        QVERIFY(file.open(QIODevice::ReadWrite));
+        QVERIFY(file.setFileTime(normalPrevious.lastModified().addSecs(10), QFileDevice::FileModificationTime));
+    }
+    QVERIFY(QFile::remove(normalLibrary));
+    createLibrary(normalLibrary, {normalTrack});
+    const QJsonObject normalSecond = runIndexer({
+        QStringLiteral("refresh"), QStringLiteral("--library"), normalLibrary,
+        QStringLiteral("--features"), normalFeatures, QStringLiteral("--state"), state,
+        QStringLiteral("--jobs"), QStringLiteral("1"),
+        QStringLiteral("--decode-ceiling"), QStringLiteral("2M"), QStringLiteral("--json"),
+    });
+    QCOMPARE(normalSecond.value(QStringLiteral("scanned")).toInt(), 1);
+    QCOMPARE(normalSecond.value(QStringLiteral("failed")).toInt(), 1);
+    QCOMPARE(normalSecond.value(QStringLiteral("decode_budget")).toObject().value(QStringLiteral("oversized")).toInt(), 1);
+    QCOMPARE(normalSecond.value(QStringLiteral("featured_groups")).toInt(), 0);
+    QCOMPARE(storeSnapshot(normalFeatures), QStringList{normalTrack + QStringLiteral("|NULL|NULL|NULL|oversized")});
+
+    // 2. Canceled before regrouping: proves file_features is deleted inside the
+    //    same committed transaction as the oversized files upsert, rather than
+    //    relying on deleteOrphanedGroupRows() later.
+    const QString track = audioDir.filePath(QStringLiteral("a-track.wav"));
+    ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
+            QStringLiteral("anoisesrc=color=pink:duration=10:amplitude=0.2:sample_rate=44100:seed=11"), track});
+    const QString library = dir.filePath(QStringLiteral("library.sqlite"));
+    const QString features = dir.filePath(QStringLiteral("features.sqlite"));
+    createLibrary(library, {track});
+
+    const QJsonObject first = runIndexer({
+        QStringLiteral("refresh"), QStringLiteral("--library"), library,
+        QStringLiteral("--features"), features, QStringLiteral("--state"), state,
+        QStringLiteral("--jobs"), QStringLiteral("1"),
+        QStringLiteral("--decode-ceiling"), QStringLiteral("2M"), QStringLiteral("--json"),
+    });
+    QCOMPARE(first.value(QStringLiteral("scanned")).toInt(), 1);
+    QCOMPARE(first.value(QStringLiteral("failed")).toInt(), 0);
+    QCOMPARE(first.value(QStringLiteral("featured_groups")).toInt(), 1);
+    QCOMPARE(storeSnapshot(features).size(), 2);
+
+    const QFileInfo previousInfo(track);
+    ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
+            QStringLiteral("anoisesrc=color=pink:duration=40:amplitude=0.2:sample_rate=44100:seed=12"), track});
+    {
+        QFile file(track);
+        QVERIFY(file.open(QIODevice::ReadWrite));
+        QVERIFY(file.setFileTime(previousInfo.lastModified().addSecs(10), QFileDevice::FileModificationTime));
+    }
+    const QString stalled = audioDir.filePath(QStringLiteral("z-stalled.wav"));
+    QCOMPARE(::mkfifo(QFile::encodeName(stalled).constData(), 0600), 0);
+    QVERIFY(QFile::remove(library));
+    createLibrary(library, {track, stalled});
+
+    {
+        QProcess process;
+        const auto releaseStalled = qScopeGuard([&stalled]() {
+            const int fd = ::open(QFile::encodeName(stalled).constData(), O_WRONLY | O_NONBLOCK);
+            if (fd >= 0) ::close(fd);
+        });
+        process.setReadChannel(QProcess::StandardError);
+        process.start(muzaitenIndexPath(), {
+            QStringLiteral("refresh"), QStringLiteral("--library"), library,
+            QStringLiteral("--features"), features, QStringLiteral("--state"), state,
+            QStringLiteral("--no-semantic"), QStringLiteral("--jobs"), QStringLiteral("1"),
+            QStringLiteral("--decode-ceiling"), QStringLiteral("2M"),
+            QStringLiteral("--progress=jsonl"), QStringLiteral("--verbose"),
+        });
+        QVERIFY2(process.waitForStarted(5000), qPrintable(process.errorString()));
+        QByteArray verboseBytes;
+        QElapsedTimer timer;
+        timer.start();
+        while (timer.elapsed() < 30000 && process.state() != QProcess::NotRunning
+               && !verboseBytes.contains(QFile::encodeName(track) + '\n')) {
+            process.waitForReadyRead(200);
+            verboseBytes.append(process.readAllStandardError());
+        }
+        QVERIFY2(verboseBytes.contains(QFile::encodeName(track) + '\n'), qPrintable(QString::fromUtf8(verboseBytes)));
+        process.terminate();
+        QVERIFY2(process.waitForFinished(30000), qPrintable(process.errorString()));
+        QCOMPARE(process.exitCode(), 130);
+    }
+
+    const QStringList canceledRows = storeSnapshot(features);
+    QCOMPARE(canceledRows, QStringList{track + QStringLiteral("|NULL|NULL|NULL|oversized")});
+}
+
+void IndexerScanTest::semanticProviderCancelEmitsTerminalResult_data()
+{
+    QTest::addColumn<QString>("stage");
+    QTest::addColumn<QString>("output");
+    QTest::newRow("scan-jsonl") << QStringLiteral("scan") << QStringLiteral("--progress=jsonl");
+    QTest::newRow("scan-json") << QStringLiteral("scan") << QStringLiteral("--json");
+    QTest::newRow("neighbors-jsonl") << QStringLiteral("neighbors") << QStringLiteral("--progress=jsonl");
+}
+
+void IndexerScanTest::semanticProviderCancelEmitsTerminalResult()
+{
+    QFETCH(QString, stage);
+    QFETCH(QString, output);
+    QVERIFY(QFileInfo::exists(muzaitenIndexPath()));
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString library = dir.filePath(QStringLiteral("library.sqlite"));
+    const QString features = dir.filePath(QStringLiteral("features.sqlite"));
+    const QString state = dir.filePath(QStringLiteral("state.sqlite"));
+    const QString readyMarker = dir.filePath(QStringLiteral("provider-ready"));
+    createLibrary(library, {});
+
+    const QString provider = dir.filePath(QStringLiteral("slow-cancel-provider"));
+    QFile script(provider);
+    QVERIFY(script.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    script.write(R"PY(#!/usr/bin/env python3
+import json, os, pathlib, signal, sys, time
+
+stop = False
+def on_term(_sig, _frame):
+    global stop
+    stop = True
+signal.signal(signal.SIGTERM, on_term)
+signal.signal(signal.SIGINT, on_term)
+
+request = json.load(sys.stdin)
+op = request["operation"]
+rid = request["request_id"]
+wait_op = os.environ["MUZAITEN_TEST_WAIT_OP"]
+marker = pathlib.Path(os.environ["MUZAITEN_TEST_READY_MARKER"])
+
+if op == "capabilities":
+    print(json.dumps({"protocol_version": 1, "request_id": rid, "event": "result",
+                      "result": {"capability": "clap", "protocol_versions": [1],
+                                 "operations": ["capabilities", "scan", "neighbors"]}}), flush=True)
+    sys.exit(0)
+
+if op == wait_op:
+    print(json.dumps({"protocol_version": 1, "request_id": rid, "event": "phase",
+                      "phase": f"semantic-{op}"}), flush=True)
+    print(json.dumps({"protocol_version": 1, "request_id": rid, "event": "progress",
+                      "phase": f"semantic-{op}", "completed": 0, "total": 1}), flush=True)
+    marker.write_text(op)
+    deadline = time.monotonic() + 30
+    while not stop and time.monotonic() < deadline:
+        time.sleep(0.02)
+    sys.exit(130)
+
+if op == "scan":
+    print(json.dumps({"protocol_version": 1, "request_id": rid, "event": "result",
+                      "result": {"embedded": 1}}), flush=True)
+    sys.exit(0)
+
+sys.exit(2)
+)PY");
+    script.close();
+    QVERIFY(script.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+
+    QProcess process;
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert(QStringLiteral("MUZAITEN_TEST_WAIT_OP"), stage);
+    env.insert(QStringLiteral("MUZAITEN_TEST_READY_MARKER"), readyMarker);
+    process.setProcessEnvironment(env);
+    process.start(muzaitenIndexPath(), {
+        QStringLiteral("refresh"), QStringLiteral("--library"), library,
+        QStringLiteral("--features"), features, QStringLiteral("--state"), state,
+        QStringLiteral("--semantic"), QStringLiteral("--provider"), provider,
+        QStringLiteral("--jobs"), QStringLiteral("1"), output,
+    });
+    QVERIFY2(process.waitForStarted(5000), qPrintable(process.errorString()));
+
+    QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(readyMarker), 15000);
+    process.terminate();
+    QVERIFY2(process.waitForFinished(15000), qPrintable(process.errorString()));
+    const QByteArray stdoutBytes = process.readAllStandardOutput();
+    const QByteArray stderrBytes = process.readAllStandardError();
+    QCOMPARE(process.exitStatus(), QProcess::NormalExit);
+    QCOMPARE(process.exitCode(), 130);
+
+    QJsonObject result;
+    if (output == QLatin1String("--progress=jsonl")) {
+        const QList<QByteArray> lines = stdoutBytes.trimmed().split('\n');
+        QVERIFY2(!lines.isEmpty(), qPrintable(QString::fromUtf8(stderrBytes)));
+        const QJsonObject terminal = parseJsonObject(lines.last());
+        QCOMPARE(terminal.value(QStringLiteral("protocol_version")).toInt(), 1);
+        QCOMPARE(terminal.value(QStringLiteral("event")).toString(), QStringLiteral("result"));
+        result = terminal.value(QStringLiteral("result")).toObject();
+    } else {
+        result = parseJsonObject(stdoutBytes);
+    }
+    QVERIFY2(result.value(QStringLiteral("canceled")).toBool(), stdoutBytes.constData());
+    const QJsonObject semantic = result.value(QStringLiteral("semantic")).toObject();
+    QCOMPARE(semantic.value(QStringLiteral("state")).toString(), QStringLiteral("canceled"));
+    if (stage == QLatin1String("neighbors")) {
+        QCOMPARE(semantic.value(QStringLiteral("scan")).toObject().value(QStringLiteral("embedded")).toInt(), 1);
+    }
 }
 
 // Claim: the decoded-memory budget bounds what admitted tracks reserve

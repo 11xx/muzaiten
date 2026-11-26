@@ -131,6 +131,15 @@ private:
     bool evict(qint64 rows, qint64 bytes, const QString &protectedKey, qint64 maxVictims, qint64 *freedRows,
                qint64 *freedBytes, QHash<int, ArtworkSizing::SizeSample> *freedBySize, QSqlError *error);
     void start();
+    // Loads retention totals, size samples, access ordinal and data_version
+    // within the caller's active SQLite transaction.
+    bool loadLedgerState(QSqlError *error);
+    // Reloads ledger state inside the caller's active transaction when another
+    // connection committed since the last sync.
+    bool syncLedgerInTransaction(QSqlError *error);
+    // Refreshes ledger state outside a write lock when another connection
+    // committed since the last sync.
+    bool refreshLedgerIfChanged();
     // Caps main-file growth at the file limit; returns false on a database error.
     bool applyFileLimit();
     void applyBudget();
@@ -169,6 +178,7 @@ private:
     qint64 m_rows = 0;
     qint64 m_payloadBytes = 0;
     QHash<int, ArtworkSizing::SizeSample> m_sizes;
+    std::optional<qint64> m_dataVersion;
     bool m_budgetKnown = false;
     bool m_inputsKnown = false;
     qint64 m_pageSize = 4096;

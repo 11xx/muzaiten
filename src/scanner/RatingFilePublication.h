@@ -30,8 +30,10 @@ public:
     State publish() const;
 
     // Worker operations. Recovery never publishes a previously staged output.
+    using SyncFn = int (*)(int fd);
     State settle(std::optional<ScanReadWitness> *published = nullptr,
-        bool *untouched = nullptr, std::string *preservedOriginal = nullptr) const;
+        bool *untouched = nullptr, std::string *preservedOriginal = nullptr,
+        SyncFn syncDir = nullptr) const;
     bool cleanup(State state) const;
     bool retireOriginal() const;
 

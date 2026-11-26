@@ -232,6 +232,67 @@ class FeaturesStatusTest(unittest.TestCase):
                 if other is not None:
                     other.close()
 
+    def test_symlink_store_resolves_canonical_target(self):
+        # 1. Symlink in a read-only directory pointing to a live WAL store in a
+        #    writable directory must NOT open immutable=1 and return stale data.
+        ro_link_dir = self.root / "ro-link-dir"
+        ro_link_dir.mkdir()
+        ro_link = ro_link_dir / "features.sqlite"
+        ro_link.symlink_to(self.store)
+        ro_link_dir.chmod(0o555)
+        self.addCleanup(ro_link_dir.chmod, 0o755)
+
+        writer = subprocess.Popen([sys.executable, "-c", WRITER, str(self.store)],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(writer.wait, 30)
+        self.addCleanup(writer.stdin.close)
+        self.addCleanup(writer.stdout.close)
+        self.assertEqual(writer.stdout.readline().strip(), "holding")
+        try:
+            for command in ("status", "doctor"):
+                with self.subTest(direction="ro-dir-to-rw-wal", command=command):
+                    result = self.features(command, "--provider", str(self.root / "absent-provider"),
+                                           "--json", store=ro_link, check=True)
+                    self.assertEqual(json.loads(result.stdout)["files"], 2)
+        finally:
+            writer.stdin.write("release\n")
+            writer.stdin.flush()
+            writer.wait(30)
+
+        # Checkpoint and close cleanly so no -wal/-shm sidecars remain beside self.store.
+        with closing(sqlite3.connect(self.store)) as db:
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+        self.assertEqual(sorted(p.name for p in self.store.parent.iterdir()), ["features.sqlite"])
+
+        # 2. Symlink in a writable directory pointing to a clean WAL store in a
+        #    read-only directory (and with an open connection keeping sidecars).
+        rw_link_dir = self.root / "rw-link-dir"
+        rw_link_dir.mkdir()
+        rw_link = rw_link_dir / "features.sqlite"
+        rw_link.symlink_to(self.store)
+        for connection_open in (False, True):
+            other = sqlite3.connect(self.store) if connection_open else None
+            if other is not None:
+                other.execute("SELECT COUNT(*) FROM files").fetchone()
+            before_target = sorted(p.name for p in self.store.parent.iterdir())
+            before_link_dir = sorted(p.name for p in rw_link_dir.iterdir())
+            self.store.chmod(0o444)
+            self.store.parent.chmod(0o555)
+            try:
+                for command in ("status", "doctor"):
+                    with self.subTest(direction="rw-dir-to-ro-store", command=command,
+                                      connection_open=connection_open):
+                        result = self.features(command, "--provider", str(self.root / "absent-provider"),
+                                               "--json", store=rw_link, check=True)
+                        self.assertEqual(json.loads(result.stdout)["files"], 2)
+                self.assertEqual(sorted(p.name for p in self.store.parent.iterdir()), before_target)
+                self.assertEqual(sorted(p.name for p in rw_link_dir.iterdir()), before_link_dir)
+            finally:
+                self.store.parent.chmod(0o755)
+                self.store.chmod(0o644)
+                if other is not None:
+                    other.close()
+
     def test_reads_last_commit_while_writer_holds_transaction(self):
         writer = subprocess.Popen([sys.executable, "-c", WRITER, str(self.store)],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)

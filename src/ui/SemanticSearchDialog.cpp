@@ -224,7 +224,7 @@ void SemanticSearchDialog::submitQuery()
                         && metadata.value(QStringLiteral("dim")).toInt() == identity.vectorDimension;
                     if (!matches) {
                         read.error = tr("The provider's model no longer matches the analyzed library; "
-                                        "run Library > Analyze library audio to refresh embeddings.");
+                                        "run Library > Audio analysis > Analyze library audio to refresh embeddings.");
                         return read;
                     }
                     QueryVectorCache cache(QueryVectorCache::defaultPath());

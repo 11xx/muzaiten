@@ -2121,10 +2121,10 @@ void deleteOrphanedGroupRows(QSqlDatabase &database)
                               "(SELECT id FROM content_groups) OR neighbor_group_id NOT IN "
                               "(SELECT id FROM content_groups)"));
     }
-    // Per-file scalar rows follow their files row's lifecycle exactly.
+    // Per-file scalar rows follow their ok files row's lifecycle exactly.
     execSql(database, QStringLiteral(
                           "DELETE FROM file_features WHERE path NOT IN "
-                          "(SELECT path FROM files)"));
+                          "(SELECT path FROM files WHERE status = 'ok')"));
 }
 
 qint64 countScalar(QSqlDatabase &database, const QString &sql);
@@ -3089,13 +3089,14 @@ void checkpointFeaturesWal(QSqlDatabase &database)
 
 void checkpointFeaturesWalFile(const QString &featuresPath)
 {
-    const QFileInfo walInfo(featuresPath + QStringLiteral("-wal"));
-    if (!walInfo.exists() || walInfo.size() <= 0) return;
     const QFileInfo info(featuresPath);
     if (!info.exists() || !info.isFile()) return;
+    const QString canonicalPath = info.canonicalFilePath().isEmpty() ? info.absoluteFilePath() : info.canonicalFilePath();
+    const QFileInfo walInfo(canonicalPath + QStringLiteral("-wal"));
+    if (!walInfo.exists() || walInfo.size() <= 0) return;
     SqlConnection connection;
     QSqlDatabase &database = connection.database();
-    database.setDatabaseName(QUrl::fromLocalFile(info.absoluteFilePath()).toString(QUrl::FullyEncoded)
+    database.setDatabaseName(QUrl::fromLocalFile(canonicalPath).toString(QUrl::FullyEncoded)
                              + QStringLiteral("?mode=rw"));
     database.setConnectOptions(QStringLiteral("QSQLITE_OPEN_URI;QSQLITE_BUSY_TIMEOUT=5000"));
     if (database.open()) checkpointFeaturesWal(database);
@@ -3224,6 +3225,8 @@ QJsonObject runNativeRefresh(const RefreshOptions &options)
 
     QSqlQuery fileFeaturesUpsert(database);
     prepareFileFeaturesUpsert(fileFeaturesUpsert);
+    QSqlQuery fileFeaturesDelete(database);
+    prepareOrFail(fileFeaturesDelete, QStringLiteral("DELETE FROM file_features WHERE path = ?"));
     beginTransaction(database);
     int uncommitted = 0;
     auto lastCommit = std::chrono::steady_clock::now();
@@ -3268,6 +3271,9 @@ QJsonObject runNativeRefresh(const RefreshOptions &options)
         if (analysis.status == QLatin1String("ok")) {
             upsertFileFeatures(fileFeaturesUpsert, analysis.candidate.path, analysis.scalars);
             writeAnalysisSource(database, analysis);
+        } else {
+            fileFeaturesDelete.bindValue(0, analysis.candidate.path);
+            execPrepared(fileFeaturesDelete);
         }
         ++scanned;
         ++uncommitted;
@@ -3422,6 +3428,11 @@ int runRefresh(const RefreshOptions &options)
     const QString savedProvider = readStateSetting(
         options.statePath, QStringLiteral("analysis.semantic.providerPath"));
     const auto provider = FeatureProvider::discover(options.providerPath, savedProvider);
+    if (stopRequested()) {
+        result.insert(QStringLiteral("canceled"), true);
+        emitTerminalResult(result, options.json, options.progress);
+        return 130;
+    }
     if (!provider) {
         failWithCode(3, QStringLiteral("semantic analysis is enabled but muzaiten-features-clap was not found or failed its capability handshake"));
     }
@@ -3444,6 +3455,22 @@ int runRefresh(const RefreshOptions &options)
         options.progress,
         stopRequested,
         0);
+    if (providerFailureCode(scan) == 130 || stopRequested()) {
+        result.insert(QStringLiteral("canceled"), true);
+        QJsonObject semantic{
+            {QStringLiteral("state"), QStringLiteral("canceled")},
+            {QStringLiteral("provider_path"), provider->path},
+            {QStringLiteral("provider_source"), provider->source},
+            {QStringLiteral("capabilities"), provider->capabilities},
+        };
+        if (!scan.result.isEmpty()) {
+            semantic.insert(QStringLiteral("scan"), scan.result);
+        }
+        result.insert(QStringLiteral("semantic"), semantic);
+        checkpointFeaturesWalFile(options.featuresPath);
+        emitTerminalResult(result, options.json, options.progress);
+        return 130;
+    }
     if (scan.exitCode != 0) {
         failWithCode(providerFailureCode(scan),
                      QStringLiteral("CLAP provider scan failed (%1): %2")
@@ -3465,6 +3492,17 @@ int runRefresh(const RefreshOptions &options)
             options.progress,
             stopRequested,
             0);
+        if (providerFailureCode(neighbor) == 130 || stopRequested()) {
+            result.insert(QStringLiteral("canceled"), true);
+            semantic.insert(QStringLiteral("state"), QStringLiteral("canceled"));
+            if (!neighbor.result.isEmpty()) {
+                semantic.insert(QStringLiteral("neighbors"), neighbor.result);
+            }
+            result.insert(QStringLiteral("semantic"), semantic);
+            checkpointFeaturesWalFile(options.featuresPath);
+            emitTerminalResult(result, options.json, options.progress);
+            return 130;
+        }
         if (neighbor.exitCode != 0) {
             failWithCode(providerFailureCode(neighbor),
                          QStringLiteral("CLAP provider neighbor rebuild failed (%1): %2")
@@ -3564,18 +3602,23 @@ void openCurrentStoreReadOnly(const QString &path, SqlConnection &connection)
     if (!info.isFile()) {
         failUnreadableStore(path, QStringLiteral("not a file"));
     }
-    // A WAL reader needs the shared-memory file. When neither sidecar exists
-    // and the directory cannot be written, no writer can be active either, so
-    // the store is read as immutable instead.
-    const bool immutable = !QFileInfo(info.absolutePath()).isWritable()
-        && !QFileInfo::exists(path + QStringLiteral("-wal")) && !QFileInfo::exists(path + QStringLiteral("-shm"));
+    const QString canonicalPath = info.canonicalFilePath().isEmpty() ? info.absoluteFilePath() : info.canonicalFilePath();
+    const QFileInfo canonicalInfo(canonicalPath);
+    // SQLite resolves symlinks to their canonical target and places WAL/SHM
+    // sidecars beside that target, so writability and sidecar checks must use
+    // the canonical path. When neither sidecar exists and the target directory
+    // cannot be written, no writer can be active either, so the store is read
+    // as immutable instead.
+    const bool immutable = !QFileInfo(canonicalInfo.absolutePath()).isWritable()
+        && !QFileInfo::exists(canonicalPath + QStringLiteral("-wal"))
+        && !QFileInfo::exists(canonicalPath + QStringLiteral("-shm"));
     QSqlDatabase &database = connection.database();
     if (immutable) {
-        database.setDatabaseName(QUrl::fromLocalFile(info.absoluteFilePath()).toString(QUrl::FullyEncoded)
+        database.setDatabaseName(QUrl::fromLocalFile(canonicalPath).toString(QUrl::FullyEncoded)
                                  + QStringLiteral("?immutable=1"));
         database.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY;QSQLITE_OPEN_URI"));
     } else {
-        database.setDatabaseName(path);
+        database.setDatabaseName(canonicalPath);
         database.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY;QSQLITE_BUSY_TIMEOUT=5000"));
     }
     if (!database.open()) {

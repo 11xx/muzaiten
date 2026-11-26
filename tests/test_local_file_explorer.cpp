@@ -7479,6 +7479,24 @@ void LocalFileExplorerTest::bootAndBrowsePerformanceRegressions()
         QCOMPARE(::lstat(QFile::encodeName(cachePath).constData(), &cacheInfo), 0);
         QCOMPARE(static_cast<int>(cacheInfo.st_mode & 07777), 0600);
 
+        // A FIFO at the cache path must be rejected without blocking and replaced cleanly.
+        QCOMPARE(::unlink(QFile::encodeName(cachePath).constData()), 0);
+        QCOMPARE(::mkfifo(QFile::encodeName(cachePath).constData(), 0600), 0);
+        QElapsedTimer fifoTimer;
+        fifoTimer.start();
+        bool refusedFifoCache = false;
+        try {
+            (void)LegacySource::readOriginalScrobbleSettings(legacyLib, blockedScratch, cachePath);
+        } catch (const StartupStorage::Failure &) {
+            refusedFifoCache = true;
+        }
+        QVERIFY(refusedFifoCache);
+        QVERIFY2(fifoTimer.elapsed() < 5000, "Reading a FIFO cache path blocked");
+        QCOMPARE(LegacySource::readOriginalScrobbleSettings(legacyLib, validScratch, cachePath), refreshed);
+        QCOMPARE(::lstat(QFile::encodeName(cachePath).constData(), &cacheInfo), 0);
+        QVERIFY(S_ISREG(cacheInfo.st_mode));
+        QCOMPARE(static_cast<int>(cacheInfo.st_mode & 07777), 0600);
+
         // Main database mutation (checkpoint + switch out of WAL) must also invalidate the cache.
         {
             sqlite3 *raw = nullptr;

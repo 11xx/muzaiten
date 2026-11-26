@@ -90,6 +90,25 @@ using namespace Qt::StringLiterals;
 using Clock = std::chrono::steady_clock;
 
 std::atomic_bool g_stripStatxMountIds{false};
+std::atomic<std::uint64_t> g_failFsyncDev{0};
+std::atomic<std::uint64_t> g_failFsyncInode{0};
+
+extern "C" int fsync(int fd)
+{
+    using FsyncFn = int (*)(int);
+    static const auto realFsync = reinterpret_cast<FsyncFn>(dlsym(RTLD_NEXT, "fsync"));
+    const auto failIno = g_failFsyncInode.load(std::memory_order_relaxed);
+    if (failIno != 0) {
+        struct stat st {};
+        if (fstat(fd, &st) == 0
+            && static_cast<std::uint64_t>(st.st_ino) == failIno
+            && static_cast<std::uint64_t>(st.st_dev) == g_failFsyncDev.load(std::memory_order_relaxed)) {
+            errno = EIO;
+            return -1;
+        }
+    }
+    return realFsync(fd);
+}
 
 extern "C" int statx(int dirfd, const char *__restrict path, int flags,
     unsigned int mask, struct statx *__restrict buf) noexcept
@@ -1638,6 +1657,10 @@ void qualifyPublicationRecoveryAndRollback(const QDir &scratch)
     const auto displacedVacant = makeFixture(u"displaced-vacant.flac"_s, "Displaced Vacant");
     const auto displacedOccupied = makeFixture(u"displaced-occupied.flac"_s, "Displaced Occupied");
     const auto publishedConflict = makeFixture(u"published-conflict.flac"_s, "Published Conflict");
+    const auto fsyncUntouched = makeFixture(u"fsync-untouched.flac"_s, "Fsync Untouched");
+    const auto fsyncUntouchedCtime = makeFixture(u"fsync-untouched-ctime.flac"_s, "Fsync Untouched Ctime");
+    const auto fsyncPublished = makeFixture(u"fsync-published.flac"_s, "Fsync Published");
+    const auto fsyncRollback = makeFixture(u"fsync-rollback.flac"_s, "Fsync Rollback");
     setRatingTags(matchingCancel, "85", "0.85");
     setRatingTags(matchingSupersede, "85", "0.85");
     setRatingTags(matchingRace, "85", "0.85");
@@ -2303,6 +2326,220 @@ void qualifyPublicationRecoveryAndRollback(const QDir &scratch)
         require(intentRow(item.intent) == std::pair{State::ExternalConflict, std::optional<int>{1}}
             && digest(QFile::decodeName(backupPath.c_str())) == origDigest,
             "Post-publish conflict failed to record ExternalConflict or deleted preserved original");
+        require(unlink(backupPath.c_str()) == 0, "Could not clean up conflict negative control backup");
+        for (const auto &side : sideDirs()) {
+            QDir(mediaDir.filePath(side)).removeRecursively();
+        }
+    }
+
+    // 7. Directory fsync failures during recovery return Retry, keep journal
+    //    unsettled and staging intact, and recover once sync succeeds across all
+    //    three recoverable layouts: untouched with output staged, published output
+    //    with original staged, and rollback before directory sync.
+    {
+        const auto failSync = [](int) -> int {
+            errno = EIO;
+            return -1;
+        };
+        const auto sidePathFor = [](const scanner::RatingFilePublication &pub) {
+            const auto backup = pub.originalBackupPath();
+            return backup.substr(0, backup.rfind('/'));
+        };
+        const auto setFsyncFault = [](const std::string &dirPath) {
+            struct stat st {};
+            require(stat(dirPath.c_str(), &st) == 0, "Missing directory for fsync fault injection");
+            g_failFsyncDev.store(static_cast<std::uint64_t>(st.st_dev), std::memory_order_relaxed);
+            g_failFsyncInode.store(static_cast<std::uint64_t>(st.st_ino), std::memory_order_relaxed);
+        };
+        const auto clearFsyncFault = [] {
+            g_failFsyncInode.store(0, std::memory_order_relaxed);
+            g_failFsyncDev.store(0, std::memory_order_relaxed);
+        };
+        const auto guardFault = qScopeGuard(clearFsyncFault);
+        const std::string mediaNative = QFile::encodeName(mediaDir.path()).toStdString();
+
+        // 7a. Source untouched with output staged (exact witness).
+        {
+            auto item = stageJournal(*owner, fsyncUntouched, 87);
+            const auto sideDir = sidePathFor(item.publication);
+            const auto outputFile = sideDir + "/output";
+            const auto origBytes = fileContents(fsyncUntouched);
+            std::optional<ScanReadWitness> published;
+            bool untouched = false;
+            std::string preserved;
+            require(item.publication.settle(&published, &untouched, &preserved, failSync) == PubState::Retry
+                && !published && !untouched && preserved.empty(),
+                "Exact untouched layout misclassified fsync failure instead of Retry");
+            require(!item.publication.cleanup(PubState::Retry),
+                "Cleanup must refuse to delete staging for Retry");
+
+            const auto intentId = item.intent;
+            owner.reset();
+            for (const std::string &faultDir : {sideDir, mediaNative}) {
+                setFsyncFault(faultDir);
+                ScanRuntime runtime(profile, generation);
+                runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+                waitRatingIdle(runtime);
+                runtime.stop();
+                clearFsyncFault();
+                require(intentRow(intentId) == std::pair{State::Pending, std::optional<int>{0}}
+                    && QFileInfo::exists(QFile::decodeName(outputFile.c_str()))
+                    && fileContents(fsyncUntouched) == origBytes,
+                    "Exact untouched fsync failure settled ExternalConflict or deleted staged output");
+            }
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+                require(QTest::qWaitFor([&] {
+                    return intentRow(intentId) == std::pair{State::Published, std::optional<int>{1}};
+                }, 10000), "Exact untouched layout did not recover to Published after fsync fault cleared");
+                waitRatingIdle(runtime);
+                runtime.stop();
+            }
+            require(sideDirs().isEmpty(), "Exact untouched recovery left staging behind");
+            owner = open(path, d::DomainOpen::ExistingPair);
+        }
+
+        // 7a-ctime. Source untouched in content/attributes with advanced ctime and output staged.
+        {
+            auto item = stageJournal(*owner, fsyncUntouchedCtime, 87);
+            const auto sideDir = sidePathFor(item.publication);
+            const auto outputFile = sideDir + "/output";
+            const auto backupPath = item.publication.originalBackupPath();
+            const auto origBytes = fileContents(fsyncUntouchedCtime);
+            QTest::qWait(20);
+            require(std::rename(QFile::encodeName(fsyncUntouchedCtime).constData(), backupPath.c_str()) == 0
+                && std::rename(backupPath.c_str(), QFile::encodeName(fsyncUntouchedCtime).constData()) == 0,
+                "Could not advance ctime for untouched fsync fault fixture");
+            std::optional<ScanReadWitness> published;
+            bool untouched = false;
+            std::string preserved;
+            require(item.publication.settle(&published, &untouched, &preserved, failSync) == PubState::Retry
+                && !published && !untouched && preserved.empty(),
+                "Advanced-ctime untouched layout misclassified fsync failure instead of Retry");
+
+            const auto intentId = item.intent;
+            owner.reset();
+            for (const std::string &faultDir : {sideDir, mediaNative}) {
+                setFsyncFault(faultDir);
+                ScanRuntime runtime(profile, generation);
+                runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+                waitRatingIdle(runtime);
+                runtime.stop();
+                clearFsyncFault();
+                require(intentRow(intentId) == std::pair{State::Pending, std::optional<int>{0}}
+                    && QFileInfo::exists(QFile::decodeName(outputFile.c_str()))
+                    && fileContents(fsyncUntouchedCtime) == origBytes,
+                    "Advanced-ctime untouched fsync failure settled ExternalConflict or deleted staged output");
+            }
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+                require(QTest::qWaitFor([&] {
+                    return intentRow(intentId) == std::pair{State::Stale, std::optional<int>{}};
+                }, 10000), "Advanced-ctime untouched layout did not settle cleanly after fsync fault cleared");
+                waitRatingIdle(runtime);
+                runtime.stop();
+            }
+            require(sideDirs().isEmpty() && fileContents(fsyncUntouchedCtime) == origBytes,
+                "Advanced-ctime untouched recovery left staging behind or altered source");
+            owner = open(path, d::DomainOpen::ExistingPair);
+        }
+
+        // 7b. Published output visible with original staged.
+        {
+            auto item = stageJournal(*owner, fsyncPublished, 87);
+            const auto sideDir = sidePathFor(item.publication);
+            const auto backupPath = item.publication.originalBackupPath();
+            require(item.publication.publish() == PubState::Published,
+                "Could not publish fixture for published-layout fsync fault");
+            const auto pubWitness = *scanPathWitness(fsyncPublished.toStdString());
+            const auto pubDigest = digest(fsyncPublished);
+            std::optional<ScanReadWitness> published;
+            bool untouched = false;
+            std::string preserved;
+            require(item.publication.settle(&published, &untouched, &preserved, failSync) == PubState::Retry
+                && !published && !untouched && preserved.empty(),
+                "Published layout misclassified fsync failure instead of Retry");
+
+            const auto intentId = item.intent;
+            owner.reset();
+            for (const std::string &faultDir : {sideDir, mediaNative}) {
+                setFsyncFault(faultDir);
+                ScanRuntime runtime(profile, generation);
+                runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+                waitRatingIdle(runtime);
+                runtime.stop();
+                clearFsyncFault();
+                require(intentRow(intentId) == std::pair{State::Pending, std::optional<int>{0}}
+                    && QFileInfo::exists(QFile::decodeName(backupPath.c_str()))
+                    && digest(fsyncPublished) == pubDigest,
+                    "Published fsync failure settled ExternalConflict or altered files");
+            }
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+                require(QTest::qWaitFor([&] {
+                    return intentRow(intentId) == std::pair{State::Published, std::optional<int>{1}};
+                }, 10000), "Published layout did not recover after fsync fault cleared");
+                waitRatingIdle(runtime);
+                runtime.stop();
+            }
+            require(scanPathWitness(fsyncPublished.toStdString()) == pubWitness
+                && digest(fsyncPublished) == pubDigest && sideDirs().isEmpty(),
+                "Published recovery repeated publication or left staging behind");
+            owner = open(path, d::DomainOpen::ExistingPair);
+        }
+
+        // 7c. Rollback moves original back to target before directory sync fails.
+        {
+            auto item = stageJournal(*owner, fsyncRollback, 87);
+            const auto sideDir = sidePathFor(item.publication);
+            const auto outputFile = sideDir + "/output";
+            const auto backupPath = item.publication.originalBackupPath();
+            const auto origBytes = fileContents(fsyncRollback);
+            const auto before = *scanPathWitness(fsyncRollback.toStdString());
+            require(std::rename(QFile::encodeName(fsyncRollback).constData(), backupPath.c_str()) == 0,
+                "Could not move target to side/original for rollback fsync fault");
+
+            const auto intentId = item.intent;
+            owner.reset();
+            setFsyncFault(mediaNative);
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+                waitRatingIdle(runtime);
+                runtime.stop();
+            }
+            clearFsyncFault();
+            const auto afterRestore = scanPathWitness(fsyncRollback.toStdString());
+            require(afterRestore && afterRestore->device == before.device && afterRestore->inode == before.inode
+                && fileContents(fsyncRollback) == origBytes
+                && !QFileInfo::exists(QFile::decodeName(backupPath.c_str()))
+                && QFileInfo::exists(QFile::decodeName(outputFile.c_str()))
+                && intentRow(intentId) == std::pair{State::Pending, std::optional<int>{0}},
+                "Rollback fsync failure misclassified as ExternalConflict or deleted staged output");
+
+            // Direct settle with working sync now recognizes the restored original as Unchanged.
+            std::optional<ScanReadWitness> published;
+            bool untouched = false;
+            std::string preserved;
+            require(item.publication.settle(&published, &untouched, &preserved) == PubState::Unchanged
+                && !published && untouched && preserved.empty(),
+                "Restored original did not settle as Unchanged once sync succeeded");
+            {
+                ScanRuntime runtime(profile, generation);
+                runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
+                require(QTest::qWaitFor([&] {
+                    return intentRow(intentId) == std::pair{State::Stale, std::optional<int>{}};
+                }, 10000), "Rollback layout did not settle cleanly after fsync fault cleared");
+                waitRatingIdle(runtime);
+                runtime.stop();
+            }
+            require(sideDirs().isEmpty() && fileContents(fsyncRollback) == origBytes,
+                "Rollback recovery left staging behind or altered restored source");
+            owner = open(path, d::DomainOpen::ExistingPair);
+        }
     }
     std::cout << "Publication rollback, displaced original recovery, terminal preservation and negative controls passed\n";
 }

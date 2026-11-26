@@ -5,6 +5,7 @@
 #include <QFileInfo>
 #include <QImage>
 #include <QObject>
+#include <QScopeGuard>
 #include <QSignalSpy>
 #include <QSqlDatabase>
 #include <QSqlError>
@@ -17,6 +18,7 @@
 #include "scanner/ArtworkSizing.h"
 
 #include <memory>
+#include <unistd.h>
 
 namespace {
 class Connection {
@@ -601,6 +603,124 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(QFileInfo(path).size() < 8 * 1024 * 1024, 10000);
         QCOMPARE(request(*worker, source(root, QStringLiteral("red"), qRgb(255, 0, 0))).pixel(0, 0), qRgb(255, 0, 0));
         QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs WHERE cache_key = '%1'").arg(entryKey(448))), 0);
+    }
+
+    // Claim: once a non-busy SQLite error disables persistence, maintenance and
+    // budget changes stop touching the database, never spin, and still serve
+    // decoded source art.
+    void disabledPersistenceStopsMaintenanceAndDoesNotWriteOrSpin()
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        const QString red = source(root, QStringLiteral("red"), qRgb(255, 0, 0));
+        const QString green = source(root, QStringLiteral("green"), qRgb(0, 255, 0));
+        const QString blue = source(root, QStringLiteral("blue"), qRgb(0, 0, 255));
+
+        // Init-time non-busy failure after open succeeds (read-only schema-v1 store).
+        if (::geteuid() != 0) {
+            const QString roPath = root.filePath(QStringLiteral("readonly-init.sqlite"));
+            {
+                auto setup = cache(roPath, 4 * 1024 * 1024, 10);
+                QVERIFY(!request(*setup, red).isNull());
+            }
+            QTRY_COMPARE_WITH_TIMEOUT(QFileInfo(roPath + QStringLiteral("-wal")).size(), 0, 5000);
+            QVERIFY(QFile::setPermissions(roPath, QFileDevice::ReadOwner));
+            const auto restorePerms = qScopeGuard([&] {
+                QFile::setPermissions(roPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+            });
+            CachePtr worker(new ArtworkCache(roPath));
+            QSignalSpy errors(worker.get(), &ArtworkCache::cacheUnavailable);
+            QTRY_COMPARE_WITH_TIMEOUT(errors.size(), 1, 5000);
+            worker->setBudgetInputs({.albumCount = 10, .gridSize = 128, .nowPlayingSize = 256,
+                                     .userBudgetBytes = 2 * 1024 * 1024});
+            QSignalSpy usage(worker.get(), &ArtworkCache::usageChanged);
+            worker->requestUsage();
+            QTRY_VERIFY_WITH_TIMEOUT(!usage.isEmpty(), 5000);
+            QCOMPARE(usage.last().at(0).value<ArtworkCacheUsage>().persistent, false);
+            QCOMPARE(request(*worker, green).pixel(0, 0), qRgb(0, 255, 0));
+            QTest::qWait(200);
+            QCOMPARE(errors.size(), 1);
+            // Worker remains responsive (no 0 ms maintenance spin) and closes cleanly.
+            usage.clear();
+            worker->requestUsage();
+            QTRY_VERIFY_WITH_TIMEOUT(!usage.isEmpty(), 5000);
+            QCOMPARE(usage.last().at(0).value<ArtworkCacheUsage>().persistent, false);
+        }
+
+        // Runtime non-busy failure while free pages remain pending reclamation.
+        const QString path = root.filePath(QStringLiteral("runtime-disabled.sqlite"));
+        auto worker = cache(path, {.payloadBytes = 16 * 524288, .rows = 100, .fileBytes = 64 * 1024 * 1024});
+        QTRY_COMPARE_WITH_TIMEOUT(QFileInfo(path + QStringLiteral("-wal")).size(), 0, 5000);
+        QVERIFY(fragment(path));
+        Connection db(path);
+        const qint64 freeBefore = db.scalar(QStringLiteral("PRAGMA freelist_count"));
+        QVERIFY(freeBefore >= 4096);
+        QVERIFY(db.exec(QStringLiteral(
+            "CREATE TRIGGER reject_runtime BEFORE INSERT ON artwork_retention "
+            "BEGIN SELECT RAISE(ABORT, 'runtime failure'); END")));
+        QSignalSpy errors(worker.get(), &ArtworkCache::cacheUnavailable);
+        QCOMPARE(request(*worker, blue).pixel(0, 0), qRgb(0, 0, 255));
+        QTRY_COMPARE_WITH_TIMEOUT(errors.size(), 1, 5000);
+        const qint64 freeAfterDisable = db.scalar(QStringLiteral("PRAGMA freelist_count"));
+        QCOMPARE(freeAfterDisable, freeBefore);
+        worker->setBudgetInputs({.albumCount = 10, .gridSize = 128, .nowPlayingSize = 256,
+                                 .userBudgetBytes = 524288});
+        QTest::qWait(300);
+        QCOMPARE(db.scalar(QStringLiteral("PRAGMA freelist_count")), freeAfterDisable);
+        QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 8);
+        QSignalSpy usage(worker.get(), &ArtworkCache::usageChanged);
+        worker->requestUsage();
+        QTRY_VERIFY_WITH_TIMEOUT(!usage.isEmpty(), 5000);
+        QCOMPARE(usage.last().at(0).value<ArtworkCacheUsage>().persistent, false);
+        QCOMPARE(errors.size(), 1);
+    }
+
+    // Claim: two open workers sharing one cache file refresh retention totals
+    // under the write lock after external commits and enforce row and byte limits.
+    void twoWorkersSharingOneCacheEnforceRetentionLimit()
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        const QString red = source(root, QStringLiteral("red"), qRgb(255, 0, 0));
+        const QString green = source(root, QStringLiteral("green"), qRgb(0, 255, 0));
+        const QString blue = source(root, QStringLiteral("blue"), qRgb(0, 0, 255));
+
+        const QString rowPath = root.filePath(QStringLiteral("shared-rows.sqlite"));
+        const ArtworkRetentionLimits oneRow{.payloadBytes = 4 * 1024 * 1024, .rows = 1, .fileBytes = 8 * 1024 * 1024};
+        auto workerA = cache(rowPath, oneRow);
+        auto workerB = cache(rowPath, oneRow);
+        Connection db(rowPath);
+
+        QCOMPARE(request(*workerA, red).pixel(0, 0), qRgb(255, 0, 0));
+        QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_retention")), 1);
+        QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 1);
+        QCOMPARE(colors(db), (QList<QRgb>{qRgb(255, 0, 0)}));
+        const qint64 accessAfterA = db.scalar(QStringLiteral("SELECT max(last_access) FROM artwork_retention"));
+
+        QCOMPARE(request(*workerB, green).pixel(0, 0), qRgb(0, 255, 0));
+        QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_retention")), 1);
+        QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 1);
+        QCOMPARE(colors(db), (QList<QRgb>{qRgb(0, 255, 0)}));
+        const qint64 accessAfterB = db.scalar(QStringLiteral("SELECT max(last_access) FROM artwork_retention"));
+        QVERIFY(accessAfterB > accessAfterA);
+
+        QCOMPARE(request(*workerA, blue).pixel(0, 0), qRgb(0, 0, 255));
+        QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_retention")), 1);
+        QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 1);
+        QCOMPARE(colors(db), (QList<QRgb>{qRgb(0, 0, 255)}));
+        QVERIFY(db.scalar(QStringLiteral("SELECT max(last_access) FROM artwork_retention")) > accessAfterB);
+
+        const QString bytePath = root.filePath(QStringLiteral("shared-bytes.sqlite"));
+        const QString noiseA = source(root, QStringLiteral("noise-a"), qRgb(11, 22, 33), true);
+        const QString noiseB = source(root, QStringLiteral("noise-b"), qRgb(44, 55, 66), true);
+        const ArtworkRetentionLimits byteCap{.payloadBytes = 80 * 1024, .rows = 100, .fileBytes = 8 * 1024 * 1024};
+        auto workerC = cache(bytePath, byteCap);
+        auto workerD = cache(bytePath, byteCap);
+        Connection byteDb(bytePath);
+        QVERIFY(!request(*workerC, noiseA).isNull());
+        QVERIFY(!request(*workerD, noiseB).isNull());
+        QCOMPARE(byteDb.scalar(QStringLiteral("SELECT count(*) FROM artwork_retention")), 1);
+        QVERIFY(byteDb.scalar(QStringLiteral("SELECT coalesce(sum(blob_bytes), 0) FROM artwork_retention")) <= 80 * 1024);
     }
 };
 

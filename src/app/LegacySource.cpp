@@ -960,7 +960,7 @@ std::optional<QHash<QString, QString>> readScrobbleSettingsCache(const QString &
 {
     if (cachePath.isEmpty()) return std::nullopt;
     const auto encoded = QFile::encodeName(cachePath);
-    const Fd fd(::open(encoded.constData(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+    const Fd fd(::open(encoded.constData(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
     if (fd.get() < 0) return std::nullopt;
     struct stat info{};
     if (::fstat(fd.get(), &info) != 0 || !S_ISREG(info.st_mode) || info.st_uid != ::geteuid()

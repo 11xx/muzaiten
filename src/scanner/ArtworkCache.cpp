@@ -383,7 +383,7 @@ void ArtworkCacheWorker::beginShutdown()
 
 void ArtworkCacheWorker::shutdown()
 {
-    if (m_db.isOpen()) {
+    if (m_persistent && m_db.isOpen()) {
         flushPendingAccess();
     }
     delete m_checkpointTimer;
@@ -393,8 +393,123 @@ void ArtworkCacheWorker::shutdown()
     }
     m_db = QSqlDatabase();
     m_persistent = false;
+    m_walDirty = false;
+    m_cacheFileIdentity.reset();
+    m_dataVersion.reset();
     m_pendingAdmissions.clear();
     m_pendingAccess.clear();
+}
+
+bool ArtworkCacheWorker::loadLedgerState(QSqlError *error)
+{
+    qint64 version = 0;
+    qint64 rows = 0;
+    qint64 payloadBytes = 0;
+    qint64 dbAccess = 0;
+    QHash<int, ArtworkSizing::SizeSample> sizes;
+    {
+        QSqlQuery query(m_db);
+        if (!query.exec(QStringLiteral("PRAGMA data_version")) || !query.next()) {
+            *error = query.lastError();
+            return false;
+        }
+        version = query.value(0).toLongLong();
+        query.finish();
+        // Overall retention totals and local-cover samples for the recommendation.
+        if (!query.exec(QStringLiteral(
+                "SELECT coalesce(b.width, 0), coalesce(b.source, -1), count(*), coalesce(sum(r.blob_bytes), 0) "
+                "FROM artwork_retention r LEFT JOIN artwork_blobs b ON b.cache_key = r.cache_key GROUP BY 1, 2"))) {
+            *error = query.lastError();
+            return false;
+        }
+        while (query.next()) {
+            const qint64 covers = query.value(2).toLongLong(), bytes = query.value(3).toLongLong();
+            if (query.value(1).toInt() != kSourceExtension) {
+                auto &sample = sizes[query.value(0).toInt()];
+                sample.covers += covers;
+                sample.bytes += bytes;
+            }
+            rows += covers;
+            payloadBytes += bytes;
+        }
+        if (query.lastError().isValid()) {
+            *error = query.lastError();
+            return false;
+        }
+        query.finish();
+        if (!query.exec(QStringLiteral("SELECT coalesce(max(last_access), 0) FROM artwork_retention"))
+            || !query.next()) {
+            *error = query.lastError();
+            return false;
+        }
+        dbAccess = query.value(0).toLongLong();
+    }
+    m_rows = rows;
+    m_payloadBytes = payloadBytes;
+    m_sizes = std::move(sizes);
+    if (m_pendingAccess.isEmpty()) {
+        m_access = std::max(m_access, dbAccess);
+    } else {
+        QList<std::pair<qint64, QString>> ordered;
+        ordered.reserve(m_pendingAccess.size());
+        for (auto it = m_pendingAccess.cbegin(); it != m_pendingAccess.cend(); ++it) {
+            ordered.append({it.value(), it.key()});
+        }
+        std::sort(ordered.begin(), ordered.end());
+        m_access = std::max(m_access, dbAccess);
+        for (const auto &[oldAccess, key] : ordered) {
+            Q_UNUSED(oldAccess);
+            m_pendingAccess.insert(key, ++m_access);
+        }
+    }
+    m_dataVersion = version;
+    return true;
+}
+
+bool ArtworkCacheWorker::syncLedgerInTransaction(QSqlError *error)
+{
+    qint64 version = 0;
+    {
+        QSqlQuery query(m_db);
+        if (!query.exec(QStringLiteral("PRAGMA data_version")) || !query.next()) {
+            *error = query.lastError();
+            return false;
+        }
+        version = query.value(0).toLongLong();
+    }
+    if (m_dataVersion && version == *m_dataVersion) return true;
+    return loadLedgerState(error);
+}
+
+bool ArtworkCacheWorker::refreshLedgerIfChanged()
+{
+    if (!m_persistent || !m_db.isOpen()) return false;
+    qint64 version = 0;
+    QSqlError error;
+    {
+        QSqlQuery query(m_db);
+        if (!query.exec(QStringLiteral("PRAGMA data_version")) || !query.next()) {
+            error = query.lastError();
+        } else {
+            version = query.value(0).toLongLong();
+        }
+    }
+    if (error.isValid()) {
+        writeFailed(error);
+        return false;
+    }
+    if (m_dataVersion && version == *m_dataVersion) return true;
+    if (!m_db.transaction()) {
+        writeFailed(m_db.lastError());
+        return false;
+    }
+    if (!syncLedgerInTransaction(&error) || !m_db.commit()) {
+        if (!error.isValid()) error = m_db.lastError();
+        m_db.rollback();
+        writeFailed(error);
+        return false;
+    }
+    return true;
 }
 
 void ArtworkCacheWorker::initialize()
@@ -410,6 +525,7 @@ void ArtworkCacheWorker::initialize()
         m_db.setConnectOptions(QStringLiteral("QSQLITE_BUSY_TIMEOUT=%1").arg(kBusyTimeoutMs));
     }
     const auto openCache = [&] {
+        m_dataVersion.reset();
         // SQLite creates its sidecars with the main file's permissions.
         const int created = ::open(QFile::encodeName(m_dbPath).constData(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
         if (created >= 0) ::close(created);
@@ -423,43 +539,45 @@ void ArtworkCacheWorker::initialize()
         return;
     }
 
-    QSqlQuery query(m_db);
     auto execute = [&](const QString &sql) {
-        if (query.exec(sql)) {
-            query.finish();
-            return true;
+        QSqlError error;
+        {
+            QSqlQuery query(m_db);
+            if (query.exec(sql)) return true;
+            error = query.lastError();
         }
-        initializationFailed(query.lastError());
+        initializationFailed(error);
         return false;
     };
-    if (!query.exec(QStringLiteral("PRAGMA user_version")) || !query.next()) {
-        initializationFailed(query.lastError());
-        return;
-    }
-    const int version = query.value(0).toInt();
-    query.finish();
+    auto readPragma = [&](const QString &sql, qint64 *value) {
+        QSqlError error;
+        {
+            QSqlQuery query(m_db);
+            if (query.exec(sql) && query.next()) {
+                *value = query.value(0).toLongLong();
+                return true;
+            }
+            error = query.lastError();
+        }
+        initializationFailed(error);
+        return false;
+    };
+    qint64 version = 0;
+    if (!readPragma(QStringLiteral("PRAGMA user_version"), &version)) return;
     if (version > 1) {
         disablePersistence(QStringLiteral("Unsupported artwork cache schema version: %1").arg(version));
-        m_db.close();
         return;
     }
-    if (!query.exec(QStringLiteral("PRAGMA page_count")) || !query.next()) {
-        initializationFailed(query.lastError());
-        return;
-    }
-    const qint64 pageCount = query.value(0).toLongLong();
-    query.finish();
-    if (!query.exec(QStringLiteral("PRAGMA auto_vacuum")) || !query.next()) {
-        initializationFailed(query.lastError());
-        return;
-    }
-    const int vacuumMode = query.value(0).toInt();
-    query.finish();
+    qint64 pageCount = 0;
+    if (!readPragma(QStringLiteral("PRAGMA page_count"), &pageCount)) return;
+    qint64 vacuumMode = 0;
+    if (!readPragma(QStringLiteral("PRAGMA auto_vacuum"), &vacuumMode)) return;
     // A store without retention, or without incremental auto-vacuum, holds
     // covers at one size the views no longer request; converting it would
     // rewrite gigabytes, so it is replaced by an empty store.
     if (pageCount > 0 && (version == 0 || vacuumMode != 2)) {
         m_db.close();
+        m_dataVersion.reset();
         for (const QString &suffix : {QString(), QStringLiteral("-wal"), QStringLiteral("-shm"), QStringLiteral("-journal")}) {
             QFile::remove(m_dbPath + suffix);
         }
@@ -482,62 +600,41 @@ void ArtworkCacheWorker::initialize()
         initializationFailed(beginError);
         return;
     }
-    const bool schemaReady = query.exec(QStringLiteral(
-        "CREATE TABLE IF NOT EXISTS artwork_blobs (cache_key TEXT PRIMARY KEY, source INTEGER NOT NULL, "
-        "width INTEGER, height INTEGER, format INTEGER NOT NULL DEFAULT 0, data BLOB NOT NULL, updated_at TEXT NOT NULL)"))
-        && query.exec(QStringLiteral(
-            "CREATE TABLE IF NOT EXISTS artwork_retention (cache_key TEXT PRIMARY KEY, "
-            "last_access INTEGER NOT NULL, blob_bytes INTEGER NOT NULL) WITHOUT ROWID"))
-        && query.exec(QStringLiteral(
-            "CREATE INDEX IF NOT EXISTS artwork_lru ON artwork_retention(last_access, cache_key)"))
-        && query.exec(QStringLiteral("PRAGMA user_version=1"));
-    if (!schemaReady || !m_db.commit()) {
-        const QSqlError error = query.lastError().isValid() ? query.lastError() : m_db.lastError();
+    bool schemaReady = false;
+    {
+        QSqlQuery query(m_db);
+        schemaReady = query.exec(QStringLiteral(
+            "CREATE TABLE IF NOT EXISTS artwork_blobs (cache_key TEXT PRIMARY KEY, source INTEGER NOT NULL, "
+            "width INTEGER, height INTEGER, format INTEGER NOT NULL DEFAULT 0, data BLOB NOT NULL, updated_at TEXT NOT NULL)"))
+            && query.exec(QStringLiteral(
+                "CREATE TABLE IF NOT EXISTS artwork_retention (cache_key TEXT PRIMARY KEY, "
+                "last_access INTEGER NOT NULL, blob_bytes INTEGER NOT NULL) WITHOUT ROWID"))
+            && query.exec(QStringLiteral(
+                "CREATE INDEX IF NOT EXISTS artwork_lru ON artwork_retention(last_access, cache_key)"))
+            && query.exec(QStringLiteral("PRAGMA user_version=1"));
+        if (!schemaReady) beginError = query.lastError();
+    }
+    if (!schemaReady || !loadLedgerState(&beginError) || !m_db.commit()) {
+        const QSqlError error = beginError.isValid() ? beginError : m_db.lastError();
         m_db.rollback();
         initializationFailed(error);
         return;
     }
-    // Overall retention totals and local-cover samples for the recommendation.
-    if (!query.exec(QStringLiteral(
-            "SELECT coalesce(b.width, 0), coalesce(b.source, -1), count(*), coalesce(sum(r.blob_bytes), 0) "
-            "FROM artwork_retention r LEFT JOIN artwork_blobs b ON b.cache_key = r.cache_key GROUP BY 1, 2"))) {
-        initializationFailed(query.lastError());
-        return;
-    }
-    m_rows = 0;
-    m_payloadBytes = 0;
-    m_sizes.clear();
-    while (query.next()) {
-        const qint64 covers = query.value(2).toLongLong(), bytes = query.value(3).toLongLong();
-        if (query.value(1).toInt() != kSourceExtension) {
-            auto &sample = m_sizes[query.value(0).toInt()];
-            sample.covers += covers;
-            sample.bytes += bytes;
-        }
-        m_rows += covers;
-        m_payloadBytes += bytes;
-    }
-    query.finish();
-    if (!query.exec(QStringLiteral("SELECT coalesce(max(last_access), 0) FROM artwork_retention")) || !query.next()) {
-        initializationFailed(query.lastError());
-        return;
-    }
-    m_access = query.value(0).toLongLong();
-    query.finish();
-    if (!query.exec(QStringLiteral("PRAGMA page_size")) || !query.next()) {
-        initializationFailed(query.lastError());
-        return;
-    }
-    m_pageSize = std::max<qint64>(512, query.value(0).toLongLong());
-    query.finish();
+    qint64 pageSize = 4096;
+    if (!readPragma(QStringLiteral("PRAGMA page_size"), &pageSize)) return;
+    m_pageSize = std::max<qint64>(512, pageSize);
     if (!applyFileLimit()) return;
-    m_checkpointTimer = new QTimer(this);
-    m_checkpointTimer->setSingleShot(true);
-    m_checkpointTimer->setInterval(kIdleCheckpointMs);
-    connect(m_checkpointTimer, &QTimer::timeout, this, [this] {
-        if (m_stopping.load()) return;
-        if (checkpoint()) m_checkpointTimer->start(kCheckpointRetryMs);
-    });
+    if (m_checkpointTimer == nullptr) {
+        m_checkpointTimer = new QTimer(this);
+        m_checkpointTimer->setSingleShot(true);
+        m_checkpointTimer->setInterval(kIdleCheckpointMs);
+        connect(m_checkpointTimer, &QTimer::timeout, this, [this] {
+            if (m_stopping.load() || !m_persistent || !m_db.isOpen()) return;
+            if (checkpoint() && m_persistent && m_db.isOpen() && m_checkpointTimer != nullptr) {
+                m_checkpointTimer->start(kCheckpointRetryMs);
+            }
+        });
+    }
     m_persistent = true;
     m_walDirty = true;
     applyBudget();
@@ -547,11 +644,16 @@ void ArtworkCacheWorker::initialize()
 
 bool ArtworkCacheWorker::applyFileLimit()
 {
+    if (!m_db.isOpen()) return false;
     // SQLite page numbers are 32-bit; it keeps the limit at or above the current size.
     const qint64 pages = std::min<qint64>(m_limits.fileBytes / m_pageSize, 0xfffffffeLL);
-    QSqlQuery query(m_db);
-    if (query.exec(QStringLiteral("PRAGMA max_page_count=%1").arg(pages))) return true;
-    disablePersistence(query.lastError().text());
+    QSqlError error;
+    {
+        QSqlQuery query(m_db);
+        if (query.exec(QStringLiteral("PRAGMA max_page_count=%1").arg(pages))) return true;
+        error = query.lastError();
+    }
+    disablePersistence(error.text());
     return false;
 }
 
@@ -573,6 +675,9 @@ void ArtworkCacheWorker::requestUsage()
     if (m_stopping.load()) return;
     QMetaObject::invokeMethod(this, [this] {
         if (m_stopping.load()) return;
+        if (m_persistent && m_db.isOpen()) {
+            refreshLedgerIfChanged();
+        }
         m_lastUsage = usage();
         emit usageChanged(m_lastUsage);
     }, Qt::QueuedConnection);
@@ -604,15 +709,15 @@ void ArtworkCacheWorker::applyBudget()
     m_limits = ArtworkRetentionLimits::forBudget(payload);
     m_limits.walBytes = walBytes;
     m_budgetKnown = true;
-    if (m_db.isOpen()) applyFileLimit();
+    if (m_persistent && m_db.isOpen()) applyFileLimit();
 }
 
 bool ArtworkCacheWorker::trimBatch()
 {
     constexpr qint64 kTrimBatch = 256;
     // Deleting never grows the file, so a file over a lowered cap is trimmed too.
-    if (!m_budgetKnown || (m_rows <= m_limits.rows && m_payloadBytes <= m_limits.payloadBytes) || !m_persistent
-        || walOverBrake()) {
+    if (!m_budgetKnown || (m_rows <= m_limits.rows && m_payloadBytes <= m_limits.payloadBytes)
+        || !m_persistent || !m_db.isOpen() || walOverBrake()) {
         return false;
     }
     QSqlError error;
@@ -623,7 +728,8 @@ bool ArtworkCacheWorker::trimBatch()
     qint64 freedRows = 0;
     qint64 freedBytes = 0;
     QHash<int, ArtworkSizing::SizeSample> freedBySize;
-    if (!writePendingAccess(&error)
+    if (!syncLedgerInTransaction(&error)
+        || !writePendingAccess(&error)
         || !evict(m_rows, m_payloadBytes, {}, kTrimBatch, &freedRows, &freedBytes, &freedBySize, &error)
         || !m_db.commit()) {
         if (!error.isValid()) error = m_db.lastError();
@@ -680,7 +786,7 @@ void ArtworkCacheWorker::reportStatus()
 
 void ArtworkCacheWorker::releaseCacheMemory()
 {
-    if (m_stopping.load() || !m_db.isOpen()) {
+    if (m_stopping.load() || !m_persistent || !m_db.isOpen()) {
         return;
     }
 
@@ -741,7 +847,7 @@ void ArtworkCacheWorker::handleRequest(const QString &token, const QString &dire
 
 QImage ArtworkCacheWorker::lookupBlob(const QString &cacheKey)
 {
-    if (!m_db.isOpen()) return {};
+    if (!m_persistent || !m_db.isOpen()) return {};
     QSqlQuery query(m_db);
     query.prepare(QStringLiteral("SELECT data FROM artwork_blobs WHERE cache_key = ?"));
     query.addBindValue(cacheKey);
@@ -794,7 +900,7 @@ void ArtworkCacheWorker::storeExtensionRendition(const ExtensionArtwork::CacheKe
 
 bool ArtworkCacheWorker::canWrite() const
 {
-    return m_persistent && QFileInfo(m_dbPath).size() <= m_limits.fileBytes && !walOverBrake();
+    return m_persistent && m_db.isOpen() && QFileInfo(m_dbPath).size() <= m_limits.fileBytes && !walOverBrake();
 }
 
 bool ArtworkCacheWorker::walOverBrake() const
@@ -826,9 +932,10 @@ void ArtworkCacheWorker::initializationFailed(const QSqlError &error)
         return;
     }
     // Lookups bypass the closed store until another connection lets it open.
+    m_dataVersion.reset();
     m_db.close();
     QTimer::singleShot(kInitializeRetryMs, this, [this] {
-        if (m_db.isValid() && !m_db.isOpen() && !m_stopping.load()) initialize();
+        if (m_db.isValid() && !m_db.isOpen() && !m_stopping.load() && m_error.isEmpty()) initialize();
     });
 }
 
@@ -836,16 +943,32 @@ void ArtworkCacheWorker::retryPendingAdmissions()
 {
     const QList<PendingAdmission> pending = std::exchange(m_pendingAdmissions, {});
     for (const PendingAdmission &admission : pending) {
+        if (!m_persistent || !m_db.isOpen()) break;
         storeBlob(admission.key, admission.source, admission.image, admission.png);
     }
 }
 
 void ArtworkCacheWorker::disablePersistence(const QString &error)
 {
+    const bool wasPersistent = m_persistent;
     m_persistent = false;
+    m_walDirty = false;
+    m_pendingAdmissions.clear();
+    m_pendingAccess.clear();
+    m_cacheFileIdentity.reset();
+    m_dataVersion.reset();
+    if (m_checkpointTimer != nullptr) {
+        m_checkpointTimer->stop();
+    }
+    if (m_db.isOpen()) {
+        m_db.close();
+    }
     if (m_error.isEmpty()) {
         m_error = error;
         emit cacheUnavailable(m_dbPath, m_error);
+    }
+    if (wasPersistent && !m_stopping.load()) {
+        emitUsageIfChanged();
     }
 }
 
@@ -920,7 +1043,7 @@ void ArtworkCacheWorker::flushPendingAccess()
         writeFailed(error);
         return;
     }
-    if (!writePendingAccess(&error) || !m_db.commit()) {
+    if (!syncLedgerInTransaction(&error) || !writePendingAccess(&error) || !m_db.commit()) {
         if (!error.isValid()) error = m_db.lastError();
         m_db.rollback();
         writeFailed(error);
@@ -945,51 +1068,59 @@ void ArtworkCacheWorker::storeBlob(const QString &cacheKey, int source, const QI
         writeFailed(error);
         return;
     }
-    QSqlQuery query(m_db);
-    query.prepare(QStringLiteral("SELECT blob_bytes FROM artwork_retention WHERE cache_key=?"));
-    query.addBindValue(cacheKey);
-    stored = query.exec();
-    const bool replacing = stored && query.next();
-    const qint64 replacedBytes = replacing ? query.value(0).toLongLong() : 0;
-    if (!stored) error = query.lastError();
-    query.finish();
-    const qint64 rows = m_rows + (replacing ? 0 : 1);
-    const qint64 bytes = m_payloadBytes - replacedBytes + png.size();
+    stored = syncLedgerInTransaction(&error);
+    bool replacing = false;
+    qint64 replacedBytes = 0;
+    qint64 rows = 0;
+    qint64 bytes = 0;
     qint64 freedRows = 0;
     qint64 freedBytes = 0;
     QHash<int, ArtworkSizing::SizeSample> freedBySize;
-    // Recency goes first so eviction sees every hit of this turn.
-    stored = stored && writePendingAccess(&error)
-        && evict(rows, bytes, cacheKey, std::numeric_limits<qint64>::max(), &freedRows, &freedBytes, &freedBySize,
-                 &error);
-    if (stored && (rows - freedRows > m_limits.rows || bytes - freedBytes > m_limits.payloadBytes)) {
-        stored = false;
-        error = QSqlError(QStringLiteral("Cannot enforce artwork cache budget"), {}, QSqlError::UnknownError);
-    }
     if (stored) {
-        query.prepare(QStringLiteral(
-            "INSERT INTO artwork_blobs(cache_key, source, width, height, format, data, updated_at) "
-            "VALUES(?, ?, ?, ?, 0, ?, datetime('now')) "
-            "ON CONFLICT(cache_key) DO UPDATE SET source=excluded.source, width=excluded.width, "
-            "height=excluded.height, data=excluded.data, updated_at=excluded.updated_at"));
-        query.addBindValue(cacheKey);
-        query.addBindValue(source);
-        query.addBindValue(image.width());
-        query.addBindValue(image.height());
-        query.addBindValue(png);
-        stored = query.exec();
+        {
+            QSqlQuery query(m_db);
+            query.prepare(QStringLiteral("SELECT blob_bytes FROM artwork_retention WHERE cache_key=?"));
+            query.addBindValue(cacheKey);
+            stored = query.exec();
+            replacing = stored && query.next();
+            replacedBytes = replacing ? query.value(0).toLongLong() : 0;
+            if (!stored) error = query.lastError();
+        }
+        rows = m_rows + (replacing ? 0 : 1);
+        bytes = m_payloadBytes - replacedBytes + png.size();
+        // Recency goes first so eviction sees every hit of this turn.
+        stored = stored && writePendingAccess(&error)
+            && evict(rows, bytes, cacheKey, std::numeric_limits<qint64>::max(), &freedRows, &freedBytes, &freedBySize,
+                     &error);
+        if (stored && (rows - freedRows > m_limits.rows || bytes - freedBytes > m_limits.payloadBytes)) {
+            stored = false;
+            error = QSqlError(QStringLiteral("Cannot enforce artwork cache budget"), {}, QSqlError::UnknownError);
+        }
+        if (stored) {
+            QSqlQuery query(m_db);
+            query.prepare(QStringLiteral(
+                "INSERT INTO artwork_blobs(cache_key, source, width, height, format, data, updated_at) "
+                "VALUES(?, ?, ?, ?, 0, ?, datetime('now')) "
+                "ON CONFLICT(cache_key) DO UPDATE SET source=excluded.source, width=excluded.width, "
+                "height=excluded.height, data=excluded.data, updated_at=excluded.updated_at"));
+            query.addBindValue(cacheKey);
+            query.addBindValue(source);
+            query.addBindValue(image.width());
+            query.addBindValue(image.height());
+            query.addBindValue(png);
+            stored = query.exec();
+            if (stored) {
+                query.prepare(QStringLiteral(
+                    "INSERT INTO artwork_retention VALUES(?, ?, ?) ON CONFLICT(cache_key) DO UPDATE SET "
+                    "last_access=excluded.last_access, blob_bytes=excluded.blob_bytes"));
+                query.addBindValue(cacheKey);
+                query.addBindValue(m_access + 1);
+                query.addBindValue(png.size());
+                stored = query.exec();
+            }
+            if (!stored && !error.isValid()) error = query.lastError();
+        }
     }
-    if (stored) {
-        query.prepare(QStringLiteral(
-            "INSERT INTO artwork_retention VALUES(?, ?, ?) ON CONFLICT(cache_key) DO UPDATE SET "
-            "last_access=excluded.last_access, blob_bytes=excluded.blob_bytes"));
-        query.addBindValue(cacheKey);
-        query.addBindValue(m_access + 1);
-        query.addBindValue(png.size());
-        stored = query.exec();
-    }
-    if (!stored && !error.isValid()) error = query.lastError();
-    query.finish();
     if (!stored || !m_db.commit()) {
         if (!error.isValid()) error = m_db.lastError();
         m_db.rollback();
@@ -1017,7 +1148,7 @@ void ArtworkCacheWorker::storeBlob(const QString &cacheKey, int source, const QI
 
 void ArtworkCacheWorker::scheduleMaintenance(int delayMs)
 {
-    if (m_stopping.load() || m_maintenanceScheduled || !m_db.isOpen()) return;
+    if (m_stopping.load() || m_maintenanceScheduled || !m_persistent || !m_db.isOpen()) return;
     m_maintenanceScheduled = true;
     QTimer::singleShot(delayMs, this, [this] {
         m_maintenanceScheduled = false;
@@ -1027,34 +1158,57 @@ void ArtworkCacheWorker::scheduleMaintenance(int delayMs)
 
 bool ArtworkCacheWorker::checkpoint()
 {
-    QSqlQuery query(m_db);
-    if (!query.exec(QStringLiteral("PRAGMA wal_checkpoint(TRUNCATE)")) || !query.next()) {
-        if (isBusy(query.lastError())) return true;
-        disablePersistence(query.lastError().text());
+    if (!m_persistent || !m_db.isOpen()) return false;
+    bool busy = false;
+    bool ok = false;
+    QSqlError error;
+    {
+        QSqlQuery query(m_db);
+        if (query.exec(QStringLiteral("PRAGMA wal_checkpoint(TRUNCATE)")) && query.next()) {
+            busy = query.value(0).toInt() != 0;
+            ok = true;
+        } else {
+            error = query.lastError();
+        }
+    }
+    if (!ok) {
+        if (isBusy(error)) return true;
+        disablePersistence(error.text());
         return false;
     }
-    const bool busy = query.value(0).toInt() != 0;
-    query.finish();
     if (!busy) m_walDirty = false;
     return busy;
 }
 
 void ArtworkCacheWorker::maintainStorage()
 {
-    if (!m_db.isOpen() || m_stopping.load()) return;
+    if (!m_persistent || !m_db.isOpen() || m_stopping.load()) return;
     flushPendingAccess();
+    if (!m_persistent || !m_db.isOpen() || m_stopping.load()) return;
     retryPendingAdmissions();
+    if (!m_persistent || !m_db.isOpen() || m_stopping.load()) return;
+    if (!refreshLedgerIfChanged()) return;
     applyBudget();
+    if (!m_persistent || !m_db.isOpen() || m_stopping.load()) return;
     const bool overBudget = trimBatch();
+    if (!m_persistent || !m_db.isOpen() || m_stopping.load()) return;
     emitUsageIfChanged();
     if (overBudget) scheduleMaintenance();
-    QSqlQuery query(m_db);
-    if (!query.exec(QStringLiteral("PRAGMA freelist_count")) || !query.next()) {
-        writeFailed(query.lastError());
+    qint64 freelistCount = 0;
+    QSqlError freelistError;
+    {
+        QSqlQuery query(m_db);
+        if (!query.exec(QStringLiteral("PRAGMA freelist_count")) || !query.next()) {
+            freelistError = query.lastError();
+        } else {
+            freelistCount = query.value(0).toLongLong();
+        }
+    }
+    if (freelistError.isValid()) {
+        writeFailed(freelistError);
         return;
     }
-    const qint64 batch = std::min(query.value(0).toLongLong(), kReclaimPagesPerPass);
-    query.finish();
+    const qint64 batch = std::min(freelistCount, kReclaimPagesPerPass);
     // Relocating pages writes the WAL, so reclamation waits out the brake with admission.
     const bool reclaim = batch > 0 && !walOverBrake();
     if (reclaim) {
@@ -1063,13 +1217,15 @@ void ArtworkCacheWorker::maintainStorage()
             writeFailed(error);
             return;
         }
-        // QSqlQuery finishes a column-less pragma after its first step, so each
-        // execution frees one page and a pass repeats it in one transaction.
-        query.prepare(QStringLiteral("PRAGMA incremental_vacuum(1)"));
         bool reclaimed = true;
-        for (qint64 page = 0; page < batch && reclaimed; ++page) reclaimed = query.exec();
-        if (!reclaimed) error = query.lastError();
-        query.finish();
+        {
+            QSqlQuery query(m_db);
+            // QSqlQuery finishes a column-less pragma after its first step, so each
+            // execution frees one page and a pass repeats it in one transaction.
+            query.prepare(QStringLiteral("PRAGMA incremental_vacuum(1)"));
+            for (qint64 page = 0; page < batch && reclaimed; ++page) reclaimed = query.exec();
+            if (!reclaimed) error = query.lastError();
+        }
         if (!reclaimed || !m_db.commit()) {
             if (!error.isValid()) error = m_db.lastError();
             m_db.rollback();
@@ -1082,19 +1238,31 @@ void ArtworkCacheWorker::maintainStorage()
     // pending free pages and a large WAL are checkpointed at once.
     const bool walLarge = QFileInfo(m_dbPath + QStringLiteral("-wal")).size() >= m_limits.walBytes / 4;
     if (!reclaim && batch == 0 && !walLarge) {
-        if (m_walDirty && m_checkpointTimer != nullptr) m_checkpointTimer->start(kIdleCheckpointMs);
+        if (m_walDirty && m_persistent && m_db.isOpen() && m_checkpointTimer != nullptr) {
+            m_checkpointTimer->start(kIdleCheckpointMs);
+        }
         return;
     }
     if (m_checkpointTimer != nullptr) m_checkpointTimer->stop();
     const bool busy = checkpoint();
-    if (!query.exec(QStringLiteral("PRAGMA freelist_count")) || !query.next()) {
-        writeFailed(query.lastError());
+    if (!m_persistent || !m_db.isOpen() || m_stopping.load()) return;
+    bool morePages = false;
+    QSqlError morePagesError;
+    {
+        QSqlQuery query(m_db);
+        if (!query.exec(QStringLiteral("PRAGMA freelist_count")) || !query.next()) {
+            morePagesError = query.lastError();
+        } else {
+            morePages = query.value(0).toLongLong() > 0;
+        }
+    }
+    if (morePagesError.isValid()) {
+        writeFailed(morePagesError);
         return;
     }
-    const bool morePages = query.value(0).toLongLong() > 0;
-    query.finish();
     // Reclaimed pages lower the file below the limit SQLite last kept.
     if (!morePages && !applyFileLimit()) return;
+    if (!m_persistent || !m_db.isOpen() || m_stopping.load()) return;
     if (busy || morePages) scheduleMaintenance(busy ? kCheckpointRetryMs : 0);
 }
 
