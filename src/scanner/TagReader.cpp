@@ -6,6 +6,7 @@
 #include "core/ScanReadWitness.h"
 
 #include "core/Rating.h"
+#include "domain/RatingPublicationProof.h"
 #include "scanner/TagRating.h"
 #include "scanner/FileRatingContainer.h"
 
@@ -291,6 +292,11 @@ std::optional<ScanReadWitness> TagReader::readObserved(const std::string &native
         track = readStream(path, stream, &metadata, &before->signature);
     }
     if (!track.scanError.isEmpty()) return {};
+    if (!muzaiten::domain::RatingPublicationProof::hasDecodableAudioFrame(
+            fd, QFileInfo(path).fileName().toUtf8().constData())) {
+        track.scanError = QStringLiteral("No decodable audio frames");
+        return {};
+    }
 
     using muzaiten::scanner::detail::readRatingContainer;
     QFile media;

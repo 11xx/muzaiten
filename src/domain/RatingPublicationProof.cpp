@@ -5,10 +5,20 @@
 
 #include <QDataStream>
 #include <QIODevice>
+#include <QScopeGuard>
 
 #include <taglib/audioproperties.h>
 #include <taglib/fileref.h>
 #include <taglib/tfilestream.h>
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/error.h>
+#include <libavutil/frame.h>
+#include <libavutil/log.h>
+#include <libavutil/mem.h>
+}
 
 #include <algorithm>
 #include <cerrno>
@@ -16,6 +26,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <linux/openat2.h>
+#include <mutex>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -135,7 +146,7 @@ QByteArray RatingPublicationProof::manifest() const
     stream << beforeHash << outputHash << attributes << preservedHeader << preservedTail;
     writeFields(stream, previousFields);
     writeFields(stream, intendedFields);
-    if (!nestedMounts.empty()) {
+    if (nestedMountsObserved) {
         stream << nestedMountExtensionMagic << quint32(nestedMounts.size());
         for (const auto &mount : nestedMounts) {
             stream << QByteArray::fromStdString(mount.relativePath)
@@ -170,8 +181,9 @@ std::expected<RatingPublicationProof, QString> RatingPublicationProof::restore(c
         quint32 magic = 0, count = 0;
         stream >> magic >> count;
         if (stream.status() != QDataStream::Ok || magic != nestedMountExtensionMagic
-            || count == 0 || count > maxNestedMounts)
+            || count > maxNestedMounts)
             return std::unexpected(QStringLiteral("Invalid rating journal"));
+        pending.nestedMountsObserved = true;
         pending.nestedMounts.reserve(count);
         for (quint32 i = 0; i < count; ++i) {
             QByteArray rel;
@@ -275,7 +287,8 @@ std::string relativePathUnderRoot(std::string_view rootPath, std::string_view fi
 }
 
 bool hasAnchoredTargetOrParent(int rootFd, std::string_view rootPath, std::string_view sourcePath,
-    std::uint64_t expectedParentDevice, std::uint64_t expectedParentInode)
+    std::uint64_t expectedParentDevice, std::uint64_t expectedParentInode,
+    const ScanReadWitness &before, const ScanReadWitness &output)
 {
     const std::string relPath = relativePathUnderRoot(rootPath, sourcePath);
     if (relPath.empty()) return false;
@@ -283,8 +296,16 @@ bool hasAnchoredTargetOrParent(int rootFd, std::string_view rootPath, std::strin
     {
         const ScopedFd targetFd(openRelative(rootFd, relPath, O_PATH | O_CLOEXEC));
         struct stat targetStat {};
-        if (targetFd && fstat(targetFd, &targetStat) == 0 && S_ISREG(targetStat.st_mode))
-            return true;
+        if (targetFd && fstat(targetFd, &targetStat) == 0 && S_ISREG(targetStat.st_mode)) {
+            const auto dev = static_cast<std::uint64_t>(targetStat.st_dev);
+            const auto ino = static_cast<std::uint64_t>(targetStat.st_ino);
+            const bool matchesBefore = before.device != 0 && before.inode != 0
+                && dev == before.device && ino == before.inode;
+            const bool matchesOutput = output.device != 0 && output.inode != 0
+                && dev == output.device && ino == output.inode;
+            if (matchesBefore || matchesOutput)
+                return true;
+        }
     }
 
     const auto slash = relPath.rfind('/');
@@ -294,26 +315,19 @@ bool hasAnchoredTargetOrParent(int rootFd, std::string_view rootPath, std::strin
         const ScopedFd parentFd(openRelative(rootFd, relParent, O_RDONLY | O_DIRECTORY | O_CLOEXEC));
         struct stat parentStat {};
         if (parentFd && fstat(parentFd, &parentStat) == 0 && S_ISDIR(parentStat.st_mode)
-            && parentStat.st_dev == expectedParentDevice
-            && parentStat.st_ino == expectedParentInode)
+            && static_cast<std::uint64_t>(parentStat.st_dev) == expectedParentDevice
+            && static_cast<std::uint64_t>(parentStat.st_ino) == expectedParentInode)
             return true;
     }
     return false;
 }
 
-struct DirMountInfo {
-    std::uint64_t device = 0;
-    std::uint64_t inode = 0;
-    std::uint64_t mountId = 0;
-    std::uint32_t mountIdMask = 0;
-};
-
-std::optional<DirMountInfo> statDirMount(int dirFd)
+std::optional<RatingPublicationProof::DirectoryMountInfo> statDirMount(int dirFd)
 {
     struct stat st {};
     if (fstat(dirFd, &st) != 0 || !S_ISDIR(st.st_mode))
         return {};
-    DirMountInfo info;
+    RatingPublicationProof::DirectoryMountInfo info;
     info.device = static_cast<std::uint64_t>(st.st_dev);
     info.inode = static_cast<std::uint64_t>(st.st_ino);
 
@@ -352,6 +366,61 @@ std::optional<DirMountInfo> statDirMount(int dirFd)
     return info;
 }
 
+struct FdAudioIoState {
+    int fd = -1;
+    std::int64_t size = 0;
+    std::int64_t offset = 0;
+    std::uint64_t bytesRead = 0;
+    static constexpr std::uint64_t maxBytesRead = 8 * 1024 * 1024;
+};
+
+int readFdAudioPacket(void *opaque, std::uint8_t *buf, int bufSize)
+{
+    auto *state = static_cast<FdAudioIoState *>(opaque);
+    if (!state || bufSize <= 0 || state->offset < 0 || state->offset >= state->size)
+        return AVERROR_EOF;
+    if (state->bytesRead >= FdAudioIoState::maxBytesRead)
+        return AVERROR_EOF;
+    const auto remainingBudget = FdAudioIoState::maxBytesRead - state->bytesRead;
+    const auto remainingFile = static_cast<std::uint64_t>(state->size - state->offset);
+    const auto want = static_cast<std::size_t>(
+        std::min<std::uint64_t>({static_cast<std::uint64_t>(bufSize), remainingBudget, remainingFile}));
+    if (want == 0)
+        return AVERROR_EOF;
+    for (;;) {
+        const ssize_t got = pread(state->fd, buf, want, static_cast<off_t>(state->offset));
+        if (got < 0 && errno == EINTR)
+            continue;
+        if (got <= 0)
+            return AVERROR_EOF;
+        state->offset += got;
+        state->bytesRead += static_cast<std::uint64_t>(got);
+        return static_cast<int>(got);
+    }
+}
+
+std::int64_t seekFdAudioPacket(void *opaque, std::int64_t offset, int whence)
+{
+    auto *state = static_cast<FdAudioIoState *>(opaque);
+    if (!state) return AVERROR(EINVAL);
+    if (whence == AVSEEK_SIZE)
+        return state->size;
+    const int mode = whence & ~AVSEEK_FORCE;
+    std::int64_t target = 0;
+    if (mode == SEEK_SET)
+        target = offset;
+    else if (mode == SEEK_CUR)
+        target = state->offset + offset;
+    else if (mode == SEEK_END)
+        target = state->size + offset;
+    else
+        return AVERROR(EINVAL);
+    if (target < 0 || target > state->size)
+        return AVERROR(EINVAL);
+    state->offset = target;
+    return state->offset;
+}
+
 bool isReadableAudioFile(int dirFd, const char *name)
 {
     const ScopedFd fd(openat(dirFd, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
@@ -377,7 +446,9 @@ bool isReadableAudioFile(int dirFd, const char *name)
     TagLib::FileRef file(&stream, /*readAudioProperties=*/true);
     if (file.isNull()) return false;
     const TagLib::AudioProperties *audio = file.audioProperties();
-    return audio != nullptr && audio->sampleRate() > 0 && audio->channels() > 0;
+    if (audio == nullptr || audio->sampleRate() <= 0 || audio->channels() <= 0)
+        return false;
+    return RatingPublicationProof::hasDecodableAudioFrame(fd, name);
 }
 
 bool rootContainsAudioFile(int rootFd)
@@ -460,8 +531,19 @@ bool rootContainsAudioFile(int rootFd)
 
 bool nestedParentVolumeReachable(int rootFd, std::uint64_t rootDevice,
     std::string_view relParent, std::uint64_t expectedParentDevice,
+    std::uint64_t expectedParentInode, bool nestedMountsObserved,
     std::span<const RatingPublicationProof::NestedMount> nestedMounts)
 {
+    if (!nestedMountsObserved) {
+        if (expectedParentDevice == 0 || expectedParentInode == 0)
+            return false;
+        const ScopedFd parentFd(openRelative(rootFd, std::string(relParent),
+            O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        struct stat parentStat {};
+        return parentFd && fstat(parentFd, &parentStat) == 0 && S_ISDIR(parentStat.st_mode)
+            && static_cast<std::uint64_t>(parentStat.st_dev) == expectedParentDevice
+            && static_cast<std::uint64_t>(parentStat.st_ino) == expectedParentInode;
+    }
     for (const auto &boundary : nestedMounts) {
         if (boundary.relativePath.empty() || boundary.device == 0 || boundary.inode == 0)
             return false;
@@ -501,24 +583,192 @@ bool nestedParentVolumeReachable(int rootFd, std::uint64_t rootDevice,
 
 }
 
-std::optional<std::vector<RatingPublicationProof::NestedMount>> RatingPublicationProof::observeNestedMounts(
+bool RatingPublicationProof::hasDecodableAudioFrame(int fd, const char *filenameHint)
+{
+    if (fd < 0)
+        return false;
+    struct stat st {};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0)
+        return false;
+
+    static std::once_flag quietLogOnce;
+    std::call_once(quietLogOnce, [] { av_log_set_level(AV_LOG_QUIET); });
+
+    constexpr int avioBufferSize = 32768;
+    auto *avioBuffer = static_cast<std::uint8_t *>(av_malloc(avioBufferSize));
+    if (!avioBuffer)
+        return false;
+
+    FdAudioIoState ioState{fd, static_cast<std::int64_t>(st.st_size), 0, 0};
+    AVIOContext *avioCtx = avio_alloc_context(
+        avioBuffer, avioBufferSize, /*write_flag=*/0, &ioState,
+        &readFdAudioPacket, nullptr, &seekFdAudioPacket);
+    if (!avioCtx) {
+        av_free(avioBuffer);
+        return false;
+    }
+    AVFormatContext *fmtCtx = avformat_alloc_context();
+    AVCodecContext *codecCtx = nullptr;
+    AVPacket *packet = nullptr;
+    AVFrame *frame = nullptr;
+    const auto cleanup = qScopeGuard([&] {
+        av_frame_free(&frame);
+        av_packet_free(&packet);
+        avcodec_free_context(&codecCtx);
+        if (fmtCtx)
+            avformat_close_input(&fmtCtx);
+        if (avioCtx) {
+            av_freep(&avioCtx->buffer);
+            avio_context_free(&avioCtx);
+        }
+    });
+    if (!fmtCtx)
+        return false;
+
+    fmtCtx->pb = avioCtx;
+    fmtCtx->flags |= AVFMT_FLAG_CUSTOM_IO;
+    fmtCtx->probesize = 1024 * 1024;
+    fmtCtx->max_analyze_duration = 2 * AV_TIME_BASE;
+
+    const char *hint = (filenameHint && filenameHint[0] != '\0') ? filenameHint : nullptr;
+    if (avformat_open_input(&fmtCtx, hint, nullptr, nullptr) < 0)
+        return false;
+    if (avformat_find_stream_info(fmtCtx, nullptr) < 0)
+        return false;
+
+    const AVCodec *decoder = nullptr;
+    const int streamIndex = av_find_best_stream(fmtCtx, AVMEDIA_TYPE_AUDIO, -1, -1, &decoder, 0);
+    if (streamIndex < 0 || !decoder)
+        return false;
+
+    const AVStream *stream = fmtCtx->streams[streamIndex];
+    if (!stream || !stream->codecpar
+        || stream->codecpar->codec_type != AVMEDIA_TYPE_AUDIO
+        || stream->codecpar->sample_rate <= 0
+        || stream->codecpar->ch_layout.nb_channels <= 0)
+        return false;
+
+    codecCtx = avcodec_alloc_context3(decoder);
+    if (!codecCtx)
+        return false;
+    if (avcodec_parameters_to_context(codecCtx, stream->codecpar) < 0)
+        return false;
+    codecCtx->thread_count = 1;
+    if (avcodec_open2(codecCtx, decoder, nullptr) < 0)
+        return false;
+
+    packet = av_packet_alloc();
+    frame = av_frame_alloc();
+    if (!packet || !frame)
+        return false;
+
+    const auto drainAudioFrame = [&]() -> bool {
+        for (;;) {
+            const int recv = avcodec_receive_frame(codecCtx, frame);
+            if (recv == 0) {
+                const bool valid = frame->nb_samples > 0
+                    && frame->sample_rate > 0
+                    && frame->ch_layout.nb_channels > 0;
+                av_frame_unref(frame);
+                if (valid)
+                    return true;
+                continue;
+            }
+            break;
+        }
+        return false;
+    };
+
+    constexpr int maxReadPackets = 64;
+    constexpr int maxAudioPackets = 16;
+    int readPackets = 0;
+    int audioPackets = 0;
+    while (readPackets < maxReadPackets && audioPackets < maxAudioPackets) {
+        if (av_read_frame(fmtCtx, packet) < 0)
+            break;
+        ++readPackets;
+        if (packet->stream_index != streamIndex) {
+            av_packet_unref(packet);
+            continue;
+        }
+        ++audioPackets;
+        const int sendRc = avcodec_send_packet(codecCtx, packet);
+        av_packet_unref(packet);
+        if (sendRc == 0 && drainAudioFrame())
+            return true;
+    }
+    if (audioPackets > 0 && avcodec_send_packet(codecCtx, nullptr) == 0)
+        return drainAudioFrame();
+    return false;
+}
+
+bool RatingPublicationProof::verifyAnchoredParent(
     std::string_view rootPath, std::string_view sourcePath,
     std::uint64_t expectedParentDevice, std::uint64_t expectedParentInode)
+{
+    if (rootPath.empty() || rootPath.front() != '/')
+        return false;
+    const std::string relPath = relativePathUnderRoot(rootPath, sourcePath);
+    if (relPath.empty())
+        return false;
+    ScopedFd currentFd(openAnchoredFolder(std::string(rootPath)));
+    struct stat rootStat {};
+    if (!currentFd || fstat(currentFd, &rootStat) != 0 || !S_ISDIR(rootStat.st_mode))
+        return false;
+
+    struct stat parentStat = rootStat;
+    const auto slash = relPath.rfind('/');
+    if (slash != std::string::npos && slash > 0) {
+        std::string_view remaining(relPath.data(), slash);
+        while (!remaining.empty()) {
+            const auto nextSlash = remaining.find('/');
+            const auto part = remaining.substr(0, nextSlash);
+            if (part.empty() || part == "." || part == "..")
+                return false;
+            const std::string component(part);
+            ScopedFd childFd(openat(currentFd, component.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+            if (!childFd || fstat(childFd, &parentStat) != 0 || !S_ISDIR(parentStat.st_mode))
+                return false;
+            currentFd = std::move(childFd);
+            if (nextSlash == std::string_view::npos) break;
+            remaining.remove_prefix(nextSlash + 1);
+        }
+    }
+    if (expectedParentDevice != 0 && expectedParentInode != 0
+        && (static_cast<std::uint64_t>(parentStat.st_dev) != expectedParentDevice
+            || static_cast<std::uint64_t>(parentStat.st_ino) != expectedParentInode))
+        return false;
+
+    const ScopedFd confirmRoot(openAnchoredFolder(std::string(rootPath)));
+    struct stat confirmStat {};
+    return confirmRoot && fstat(confirmRoot, &confirmStat) == 0 && S_ISDIR(confirmStat.st_mode)
+        && confirmStat.st_dev == rootStat.st_dev
+        && confirmStat.st_ino == rootStat.st_ino;
+}
+
+std::optional<std::vector<RatingPublicationProof::NestedMount>> RatingPublicationProof::observeNestedMounts(
+    std::string_view rootPath, std::string_view sourcePath,
+    std::uint64_t expectedParentDevice, std::uint64_t expectedParentInode,
+    DirectoryMountStatFn statDir)
 {
     if (rootPath.empty() || rootPath.front() != '/')
         return {};
     const std::string relPath = relativePathUnderRoot(rootPath, sourcePath);
     if (relPath.empty())
         return {};
+    const auto probe = statDir ? statDir : &statDirMount;
     const auto slash = relPath.rfind('/');
-    if (slash == std::string::npos || slash == 0)
+    if (slash == std::string::npos || slash == 0) {
+        if (!verifyAnchoredParent(rootPath, sourcePath, expectedParentDevice, expectedParentInode))
+            return {};
         return std::vector<NestedMount>{};
+    }
     const std::string_view relParent(relPath.data(), slash);
 
     ScopedFd currentFd(openAnchoredFolder(std::string(rootPath)));
     if (!currentFd) return {};
-    const auto rootInfo = statDirMount(currentFd);
-    if (!rootInfo) return {};
+    const auto rootInfo = probe(currentFd);
+    if (!rootInfo || rootInfo->mountIdMask == 0) return {};
 
     auto prev = *rootInfo;
     std::vector<NestedMount> boundaries;
@@ -532,15 +782,15 @@ std::optional<std::vector<RatingPublicationProof::NestedMount>> RatingPublicatio
         const std::string component(part);
         ScopedFd childFd(openat(currentFd, component.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
         if (!childFd) return {};
-        const auto child = statDirMount(childFd);
-        if (!child) return {};
+        const auto child = probe(childFd);
+        if (!child || child->mountIdMask == 0 || child->mountIdMask != prev.mountIdMask)
+            return {};
 
         if (!relPrefix.empty()) relPrefix.push_back('/');
         relPrefix.append(part);
 
         const bool deviceChanged = child->device != prev.device;
-        const bool mountIdChanged = prev.mountIdMask != 0 && prev.mountIdMask == child->mountIdMask
-            && child->mountId != prev.mountId;
+        const bool mountIdChanged = child->mountId != prev.mountId;
         if (deviceChanged || mountIdChanged) {
             if (boundaries.size() >= maxNestedMounts) return {};
             boundaries.push_back({relPrefix, child->device, child->inode});
@@ -556,10 +806,13 @@ std::optional<std::vector<RatingPublicationProof::NestedMount>> RatingPublicatio
         return {};
 
     const ScopedFd confirmRoot(openAnchoredFolder(std::string(rootPath)));
-    struct stat confirmStat {};
-    if (!confirmRoot || fstat(confirmRoot, &confirmStat) != 0 || !S_ISDIR(confirmStat.st_mode)
-        || static_cast<std::uint64_t>(confirmStat.st_dev) != rootInfo->device
-        || static_cast<std::uint64_t>(confirmStat.st_ino) != rootInfo->inode)
+    if (!confirmRoot) return {};
+    const auto confirmInfo = probe(confirmRoot);
+    if (!confirmInfo
+        || confirmInfo->device != rootInfo->device
+        || confirmInfo->inode != rootInfo->inode
+        || confirmInfo->mountIdMask != rootInfo->mountIdMask
+        || confirmInfo->mountId != rootInfo->mountId)
         return {};
 
     return boundaries;
@@ -594,25 +847,29 @@ bool RatingPublicationProof::scanRootReachable(std::string_view rootPath,
     }
 
     const bool hasNestedBoundary = !relParent.empty()
-        && (!nestedMounts.empty() || (parentDevice != 0 && rootStat.st_dev != parentDevice));
+        && (!nestedMountsObserved || !nestedMounts.empty()
+            || (parentDevice != 0 && rootStat.st_dev != parentDevice));
 
     if (rootIdentityMatched) {
-        if (!relParent.empty() && (parentDevice != 0 || !nestedMounts.empty()))
-            return nestedParentVolumeReachable(rootFd, rootStat.st_dev, relParent, parentDevice, nestedMounts);
+        if (!relParent.empty())
+            return nestedParentVolumeReachable(rootFd, rootStat.st_dev, relParent,
+                parentDevice, parentInode, nestedMountsObserved, nestedMounts);
         return true;
     }
 
     for (const auto &[dev, ino] : confirmedRoots) {
         if (!dev.empty() && !ino.empty() && dev == currentDevice && ino == currentInode) {
             if (!hasExpectedRoot && hasNestedBoundary)
-                return nestedParentVolumeReachable(rootFd, rootStat.st_dev, relParent, parentDevice, nestedMounts);
+                return nestedParentVolumeReachable(rootFd, rootStat.st_dev, relParent,
+                    parentDevice, parentInode, nestedMountsObserved, nestedMounts);
             return true;
         }
     }
-    if (hasAnchoredTargetOrParent(rootFd, rootPath, sourcePath, parentDevice, parentInode))
+    if (hasAnchoredTargetOrParent(rootFd, rootPath, sourcePath, parentDevice, parentInode, before, output))
         return true;
     if (!hasExpectedRoot && hasNestedBoundary)
-        return nestedParentVolumeReachable(rootFd, rootStat.st_dev, relParent, parentDevice, nestedMounts);
+        return nestedParentVolumeReachable(rootFd, rootStat.st_dev, relParent,
+            parentDevice, parentInode, nestedMountsObserved, nestedMounts);
     return rootContainsAudioFile(rootFd);
 }
 

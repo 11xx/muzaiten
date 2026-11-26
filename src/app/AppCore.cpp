@@ -430,6 +430,10 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
         m_coreScanStore->setRootAvailableCallback([this] {
             if (m_ratingSyncService) m_ratingSyncService->startCoreRatingWorker();
         });
+        connect(m_scanService, &ScanService::finished, this, [this](const ScanOutcome &outcome) {
+            if (outcome.background && outcome.indexed > 0 && outcome.error.isEmpty() && m_ratingSyncService)
+                m_ratingSyncService->startCoreRatingWorker();
+        });
     }
     m_analysisService = new AnalysisService(m_stores.library(false), m_stores.settings(false), featuresPath(), this);
     connect(m_scanService, &ScanService::notice, this, &AppCore::notice);

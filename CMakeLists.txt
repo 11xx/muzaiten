@@ -35,6 +35,11 @@ find_package(JPEG REQUIRED)
 find_package(PkgConfig REQUIRED)
 
 pkg_check_modules(TAGLIB REQUIRED IMPORTED_TARGET taglib)
+pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET
+    libavformat
+    libavcodec
+    libavutil
+)
 pkg_check_modules(ZSTD REQUIRED IMPORTED_TARGET libzstd)
 pkg_check_modules(GLIB REQUIRED IMPORTED_TARGET glib-2.0)
 pkg_check_modules(SECRET REQUIRED IMPORTED_TARGET libsecret-1)
@@ -139,6 +144,9 @@ target_link_libraries(mdm-conform PRIVATE muzaiten_musicdata_adapter)
 string(CONCAT MUZAITEN_TOOLCHAIN_ID
     "${CMAKE_CXX_COMPILER_ID}-${CMAKE_CXX_COMPILER_VERSION}-Qt${Qt6_VERSION}"
     "-TagLib${TAGLIB_VERSION}"
+    "-AVFormat${FFMPEG_libavformat_VERSION}"
+    "-AVCodec${FFMPEG_libavcodec_VERSION}"
+    "-AVUtil${FFMPEG_libavutil_VERSION}"
     "-libsecret${SECRET_VERSION}"
     "-libsodium${SODIUM_VERSION}"
     "-zstd${ZSTD_VERSION}"
@@ -981,7 +989,7 @@ add_library(muzaiten_domain STATIC
 set_target_properties(muzaiten_domain PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 muzaiten_configure_library(muzaiten_domain)
 target_link_libraries(muzaiten_domain PUBLIC muzaiten_musicdata muzaiten_store_paths
-    PRIVATE muzaiten_core Qt6::Sql ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB PkgConfig::TAGLIB)
+    PRIVATE muzaiten_core Qt6::Sql ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB PkgConfig::TAGLIB PkgConfig::FFMPEG)
 
 add_library(muzaiten_core STATIC ${MUZAITEN_CORE_SOURCES})
 muzaiten_configure_library(muzaiten_core)

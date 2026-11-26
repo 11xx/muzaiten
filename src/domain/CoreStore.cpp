@@ -1651,17 +1651,31 @@ std::vector<std::pair<std::string, std::string>> confirmedAvailableRoots(const D
     std::vector<std::pair<std::string, std::string>> roots;
     if (Query(db, "SELECT 1 FROM ops_file_root_unavailable WHERE root=?1", root).next())
         return roots;
-    Query walk(db, R"(SELECT br.device,br.inode
-        FROM ops_binding_root br
-        JOIN ops_file_root r ON r.root=br.root AND r.epoch=br.epoch
-        JOIN ops_file_scan_result sr ON sr.root=br.root AND sr.epoch=br.epoch AND sr.succeeded=1
-        WHERE br.root=?1)", root);
-    while (walk.next()) {
-        if (!walk.null(0) && !walk.null(1))
-            roots.emplace_back(std::string(walk.text(0)), std::string(walk.text(1)));
-    }
-    if (!roots.empty())
+    if (Query(db, R"(SELECT 1
+            FROM ops_binding_root br
+            JOIN ops_file_root r ON r.root=br.root AND r.epoch=br.epoch
+            WHERE br.root=?1)", root).next()) {
+        Query walk(db, R"(SELECT br.device,br.inode
+            FROM ops_binding_root br
+            JOIN ops_file_root r ON r.root=br.root AND r.epoch=br.epoch
+            JOIN ops_file_scan_result sr ON sr.root=br.root AND sr.epoch=br.epoch AND sr.succeeded=1
+            WHERE br.root=?1
+                AND EXISTS (SELECT 1
+                    FROM ops_file_placement p
+                    JOIN ops_file_capture c ON c.file_rid=p.file_rid AND c.version=p.version
+                    JOIN ops_binding_content w ON w.file_rid=c.file_rid AND w.version=c.version
+                    WHERE p.root=r.root AND p.present=1 AND p.pending=0
+                        AND c.byte_size=p.byte_size AND c.mtime_seconds=p.mtime_seconds
+                        AND c.mtime_nanoseconds IS p.mtime_nanoseconds
+                        AND NOT EXISTS (SELECT 1 FROM ops_file_failure f
+                            WHERE f.file_rid=p.file_rid AND f.version=p.version)
+                        AND w.root_device=br.device AND w.root_inode=br.inode))", root);
+        while (walk.next()) {
+            if (!walk.null(0) && !walk.null(1))
+                roots.emplace_back(std::string(walk.text(0)), std::string(walk.text(1)));
+        }
         return roots;
+    }
     Query siblings(db, R"(SELECT DISTINCT w.root_device,w.root_inode
         FROM ops_file_placement p
         JOIN ops_file_root r ON r.root=p.root
@@ -1681,6 +1695,24 @@ std::vector<std::pair<std::string, std::string>> confirmedAvailableRoots(const D
     return roots;
 }
 
+std::pair<std::string, std::string> resolveExpectedRoot(
+    const Query &row, int contentDevCol, int contentInoCol, int walkDevCol, int walkInoCol,
+    const std::vector<std::pair<std::string, std::string>> &confirmedRoots)
+{
+    if (!row.null(contentDevCol) && !row.null(contentInoCol))
+        return {std::string(row.text(contentDevCol)), std::string(row.text(contentInoCol))};
+    if (!row.null(walkDevCol) && !row.null(walkInoCol)) {
+        const std::string_view dev = row.text(walkDevCol);
+        const std::string_view ino = row.text(walkInoCol);
+        const bool confirmed = std::ranges::any_of(confirmedRoots, [&](const auto &entry) {
+            return entry.first == dev && entry.second == ino;
+        });
+        if (confirmed)
+            return {std::string(dev), std::string(ino)};
+    }
+    return {};
+}
+
 }
 
 CoreResult<std::vector<RatingJournalEntry>> CoreStore::ratingJournals(std::int64_t after) const
@@ -1694,7 +1726,7 @@ CoreResult<std::vector<RatingJournalEntry>> CoreStore::ratingJournals(std::int64
                 EXISTS(SELECT 1 FROM ops_file_placement fp
                     JOIN ops_file_root_unavailable u ON u.root=fp.root
                     WHERE fp.file_rid=i.file_rid),
-                r.absolute_path,COALESCE(w.root_device,br.device),COALESCE(w.root_inode,br.inode),
+                r.absolute_path,w.root_device,w.root_inode,br.device,br.inode,
                 fp.root
             FROM ops_rating_publication p JOIN ops_rating_intent i ON i.intent=p.intent
             JOIN ops_rating_act a ON a.edit=i.edit
@@ -1713,19 +1745,20 @@ CoreResult<std::vector<RatingJournalEntry>> CoreStore::ratingJournals(std::int64
             const auto bytes = rows.bytes(2);
             const bool unavailable = rows.integer(5) != 0;
             std::vector<std::pair<std::string, std::string>> confirmed;
-            if (!unavailable && !rows.null(9)) {
-                const auto rootId = rows.integer(9);
+            if (!unavailable && !rows.null(11)) {
+                const auto rootId = rows.integer(11);
                 auto [it, inserted] = confirmedByRoot.try_emplace(rootId);
                 if (inserted) it->second = confirmedAvailableRoots(db->sql, rootId);
                 confirmed = it->second;
             }
+            auto [expectedDevice, expectedInode] = resolveExpectedRoot(rows, 7, 8, 9, 10, confirmed);
             result.push_back({rows.integer(0), std::string(rows.text(1)),
                 QByteArray(reinterpret_cast<const char *>(bytes.data()), static_cast<qsizetype>(bytes.size())),
                 rows.integer(3) != 0, static_cast<RatingIntentState>(rows.integer(4)),
                 unavailable,
                 rows.null(6) ? std::string{} : std::string(rows.text(6)),
-                rows.null(7) ? std::string{} : std::string(rows.text(7)),
-                rows.null(8) ? std::string{} : std::string(rows.text(8)),
+                std::move(expectedDevice),
+                std::move(expectedInode),
                 std::move(confirmed)});
         }
         return result;
@@ -2378,7 +2411,7 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
         if (journal && !terminalNoOp) {
             Query rootRow(db->sql, R"(SELECT p.root,r.absolute_path,
                     EXISTS(SELECT 1 FROM ops_file_root_unavailable u WHERE u.root=p.root),
-                    COALESCE(w.root_device,br.device),COALESCE(w.root_inode,br.inode)
+                    w.root_device,w.root_inode,br.device,br.inode
                 FROM ops_file_placement p JOIN ops_file_root r ON r.root=p.root
                 LEFT JOIN ops_file_capture c ON c.file_rid=p.file_rid
                 LEFT JOIN ops_binding_content w ON w.file_rid=c.file_rid AND w.version=c.version
@@ -2388,9 +2421,9 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
                 if (rootRow.integer(2) != 0)
                     fail(CoreErrorCode::StaleRevision, "Rating scan root is currently unavailable");
                 journalRootPath = std::string(rootRow.text(1));
-                if (!rootRow.null(3)) journalRootDevice = std::string(rootRow.text(3));
-                if (!rootRow.null(4)) journalRootInode = std::string(rootRow.text(4));
                 confirmedRoots = confirmedAvailableRoots(db->sql, rootRow.integer(0));
+                std::tie(journalRootDevice, journalRootInode) =
+                    resolveExpectedRoot(rootRow, 3, 4, 5, 6, confirmedRoots);
                 if (proof && !proof->scanRootReachable(journalRootPath, journalRootDevice, journalRootInode, confirmedRoots))
                     fail(CoreErrorCode::StaleRevision, "Rating scan root is currently unavailable");
             }
@@ -2454,7 +2487,8 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
             const std::string beforeHex = proof->beforeHash.toHex().toStdString();
             Query current(db->sql, R"(SELECT p.present,p.pending,p.version,r.absolute_path,p.relative_path,
                     NOT EXISTS(SELECT 1 FROM ops_file_root_unavailable u WHERE u.root=p.root),
-                    NOT EXISTS(SELECT 1 FROM ops_file_failure f WHERE f.file_rid=p.file_rid AND f.version=p.version),
+                    NOT EXISTS(SELECT 1 FROM ops_file_failure f WHERE f.file_rid=p.file_rid),
+                    p.byte_size,p.mtime_seconds,p.mtime_nanoseconds,
                     c.version,c.evidence,c.byte_size,c.mtime_seconds,c.mtime_nanoseconds,
                     w.version,w.file_device,w.file_inode,w.ctime_seconds,w.ctime_nanoseconds,w.whole
                 FROM ops_file_placement p JOIN ops_file_root r ON r.root=p.root
@@ -2462,21 +2496,24 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
                 LEFT JOIN ops_binding_content w ON w.file_rid=c.file_rid AND w.version=c.version
                 WHERE p.file_rid=?1)", fileRid);
             if (!current.next() || !current.integer(0) || current.integer(1)
-                || !current.integer(5) || !current.integer(6)
-                || current.null(7) || current.integer(2) != current.integer(7))
+                || !current.integer(5) || !current.integer(6) || current.null(10))
+                fail(CoreErrorCode::StaleRevision, "Matching rating file placement or capture is not current");
+            const ScanFileSignature placeSig{current.integer(7), current.integer(8),
+                current.null(9) ? std::nullopt : std::optional(static_cast<int>(current.integer(9)))};
+            const ScanFileSignature capSig{current.integer(12), current.integer(13),
+                current.null(14) ? std::nullopt : std::optional(static_cast<int>(current.integer(14)))};
+            if (current.integer(2) != current.integer(10) && (placeSig != capSig || current.null(15)))
                 fail(CoreErrorCode::StaleRevision, "Matching rating file placement or capture is not current");
             const std::string rootPath(current.text(3));
             const std::string expectedPath = rootPath + (rootPath == "/" ? "" : "/") + std::string(current.text(4));
             if (expectedPath != proof->sourcePath)
                 fail(CoreErrorCode::StaleRevision, "Matching rating file locator changed before acknowledgement");
-            const ScanFileSignature capSig{current.integer(9), current.integer(10),
-                current.null(11) ? std::nullopt : std::optional(static_cast<int>(current.integer(11)))};
-            const auto capWitness = !current.null(12) ? readNativeCapture(current, 13, capSig) : std::nullopt;
+            const auto capWitness = !current.null(15) ? readNativeCapture(current, 16, capSig) : std::nullopt;
             if (!capWitness || *capWitness != proof->before)
                 fail(CoreErrorCode::StaleRevision, "Matching rating capture no longer matches the file");
-            const std::string capEvidence = current.null(8) ? intentEvidence : std::string(current.text(8));
-            const auto capWhole = !current.null(17)
-                ? std::optional<std::string>(std::string(current.text(17))) : std::nullopt;
+            const std::string capEvidence = current.null(11) ? intentEvidence : std::string(current.text(11));
+            const auto capWhole = !current.null(20)
+                ? std::optional<std::string>(std::string(current.text(20))) : std::nullopt;
             if (capWhole && *capWhole != beforeHex)
                 fail(CoreErrorCode::StaleRevision, "Matching rating capture content no longer matches the file");
             if (!intentLineageCurrent(db->sql, fileRid, intentTargets, authorizedRecordings, liveRecordings,
@@ -2795,7 +2832,7 @@ CoreResult<std::optional<CoreStore::RatingIntentRootContext>> CoreStore::ratingI
         if (db->version < ratingIntentSchemaVersion) fail(CoreErrorCode::MigrationRequired, "Rating intents need the rating schema");
         Query row(db->sql, R"(SELECT p.root,r.absolute_path,p.relative_path,
                 EXISTS(SELECT 1 FROM ops_file_root_unavailable u WHERE u.root=p.root),
-                COALESCE(w.root_device,br.device),COALESCE(w.root_inode,br.inode)
+                w.root_device,w.root_inode,br.device,br.inode
             FROM ops_rating_intent i
             JOIN ops_file_placement p ON p.file_rid=i.file_rid
             JOIN ops_file_root r ON r.root=p.root
@@ -2808,10 +2845,10 @@ CoreResult<std::optional<CoreStore::RatingIntentRootContext>> CoreStore::ratingI
         context.rootPath = std::string(row.text(1));
         context.relativePath = std::string(row.text(2));
         context.rootUnavailable = row.integer(3) != 0;
-        if (!row.null(4)) context.rootDevice = std::string(row.text(4));
-        if (!row.null(5)) context.rootInode = std::string(row.text(5));
         if (!context.rootUnavailable)
             context.confirmedRoots = confirmedAvailableRoots(db->sql, row.integer(0));
+        std::tie(context.rootDevice, context.rootInode) =
+            resolveExpectedRoot(row, 4, 5, 6, 7, context.confirmedRoots);
         return context;
     });
 }
