@@ -1628,6 +1628,7 @@ void PlayerCore::resetQueue(const QVector<Track> &tracks, int index, int playNex
 {
     m_backend->stabilizeGaplessHandoff();
     cancelMediaResolution();
+    releasePreparedLease();
     m_backend->prepareNext({});
     QVector<Track> replacement;
     replacement.reserve(tracks.size());
@@ -1639,6 +1640,7 @@ void PlayerCore::resetQueue(const QVector<Track> &tracks, int index, int playNex
     m_queue = std::move(replacement);
     m_preparedNext = {};
     m_preparedContext.reset();
+    m_preparedOccurrenceId.clear();
     m_queueIndex = std::clamp(index, -1, static_cast<int>(m_queue.size()) - 1);
     m_playNextInsertIndex = m_queue.isEmpty() || m_queueIndex < 0
         ? -1
@@ -2362,6 +2364,7 @@ void PlayerCore::finishCurrentTrack(std::optional<PreResolvedAutoNext> preResolv
     releaseActiveLease();
     m_sessionTracker->end(PlaybackSessionEvent::EndReason::Natural);
     if (m_queue.isEmpty() || m_queueIndex < 0) {
+        releasePreparedLease();
         disarmStopAfter(/*restoreGaplessPreparation=*/false);
         m_pendingStagedStartPath.clear();
         m_backend->stop();
@@ -2377,6 +2380,7 @@ void PlayerCore::finishCurrentTrack(std::optional<PreResolvedAutoNext> preResolv
         return;
     }
     if (m_queueResetGeneration != queueResetGenBefore || m_queue.isEmpty() || m_queueIndex < 0) {
+        releasePreparedLease();
         disarmStopAfter(/*restoreGaplessPreparation=*/false);
         m_pendingStagedStartPath.clear();
         m_backend->stop();
@@ -2428,6 +2432,7 @@ void PlayerCore::finishCurrentTrack(std::optional<PreResolvedAutoNext> preResolv
     }
     // End of queue: tear the pipeline down so hasSource() is false and
     // the output device is freed. A later Play will restart cleanly.
+    releasePreparedLease();
     disarmStopAfter(/*restoreGaplessPreparation=*/false);
     m_pendingStagedStartPath.clear();
     m_backend->stop();

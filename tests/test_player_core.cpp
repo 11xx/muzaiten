@@ -2717,6 +2717,101 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
         QVERIFY(!m_backend->hasSource());
     }
 
+    // Ordinary completion with an acquired PrepareNext extension lease must
+    // release that prepared lease when a direct trackFinished handler resets
+    // the queue with an explicit cursor, without advancing or leaking leases.
+    {
+        struct LeasingMediaResolver final : MediaResolver {
+            int nextLeaseNumber = 0;
+            QVector<MediaLease> releasedLeases;
+            Async::RequestId resolve(const Track &track, ResolvePurpose, Done done) override
+            {
+                Async::Result<PlayableSource> result;
+                result.status = Async::Status::Ok;
+                PlayableSource source;
+                source.url = QUrl(QStringLiteral("https://example.invalid/stream"));
+                source.local = false;
+                source.extensionId = QStringLiteral("example.provider");
+                source.mediaPath = track.path;
+                source.queueOccurrenceId = track.queueOccurrenceId;
+                source.lease = MediaLease{
+                    QStringLiteral("example.provider"),
+                    QStringLiteral("lease-%1").arg(++nextLeaseNumber),
+                    track.queueOccurrenceId,
+                    {},
+                    0,
+                    1,
+                    0,
+                };
+                result.value = std::move(source);
+                done(std::move(result));
+                return static_cast<Async::RequestId>(nextLeaseNumber);
+            }
+            void cancel(Async::RequestId) override {}
+            void releaseLease(const MediaLease &lease) override { releasedLeases.push_back(lease); }
+        };
+
+        LeasingMediaResolver resolver;
+        m_core->setMediaResolver(&resolver);
+        const QScopeGuard detach([this] { m_core->setMediaResolver(nullptr); });
+
+        const QString extUri = MediaRef{QStringLiteral("example.provider"), QStringLiteral("next")}.toUri();
+        m_backend->playedUrls.clear();
+        m_backend->preparedUrls.clear();
+        m_backend->stopCalls = 0;
+        m_core->setRadioActive(false);
+        m_core->setRepeatMode(RepeatMode::Off);
+        m_core->setShuffleMode(ShuffleMode::Off);
+        m_core->resetQueue(makeTracks({"/a", extUri}));
+        m_core->playAt(0);
+        QCOMPARE(resolver.nextLeaseNumber, 1);
+        QVERIFY(resolver.releasedLeases.isEmpty());
+
+        int finishedSignals = 0;
+        const auto conn = connect(m_core.get(), &PlayerCore::trackFinished, this,
+            [this, &finishedSignals](const Track &) {
+                ++finishedSignals;
+                m_core->resetQueue(makeTracks({"/x", "/y"}), 0);
+            });
+        emit m_backend->finished();
+        disconnect(conn);
+
+        QCOMPARE(finishedSignals, 1);
+        QCOMPARE(m_core->queueIndex(), 0);
+        QCOMPARE(m_backend->playedUrls, QVector<QUrl>{QUrl::fromLocalFile("/a")});
+        QCOMPARE(m_backend->stopCalls, 1);
+        QVERIFY(!m_backend->hasSource());
+        // Lease must be released at completion before detaching the resolver.
+        QCOMPARE(resolver.releasedLeases.size(), 1);
+        QCOMPARE(resolver.releasedLeases.first().leaseId, QStringLiteral("lease-1"));
+
+        // Control: resetQueue + playAt with a new extension successor releases
+        // the old prepared lease and preserves the newly acquired one.
+        m_backend->playedUrls.clear();
+        m_backend->stopCalls = 0;
+        resolver.releasedLeases.clear();
+        m_core->resetQueue(makeTracks({"/a", extUri}));
+        m_core->playAt(0);
+        QCOMPARE(resolver.nextLeaseNumber, 2);
+        QVERIFY(resolver.releasedLeases.isEmpty());
+
+        const QString extUri2 = MediaRef{QStringLiteral("example.provider"), QStringLiteral("next2")}.toUri();
+        const auto connPlay = connect(m_core.get(), &PlayerCore::trackFinished, this,
+            [this, extUri2](const Track &) {
+                m_core->resetQueue(makeTracks({"/x", extUri2}), 0);
+                m_core->playAt(0);
+            });
+        emit m_backend->finished();
+        disconnect(connPlay);
+
+        QCOMPARE(m_core->queueIndex(), 0);
+        QCOMPARE(m_core->currentTrack().path, QStringLiteral("/x"));
+        QCOMPARE(m_backend->stopCalls, 0);
+        QCOMPARE(resolver.nextLeaseNumber, 3);
+        QCOMPARE(resolver.releasedLeases.size(), 1);
+        QCOMPARE(resolver.releasedLeases.first().leaseId, QStringLiteral("lease-2"));
+    }
+
     // Synchronous trackFinished handler appending the pre-resolved library pick
     // must invalidate the fallback proposal so the next play selects a fresh track
     // instead of duplicating /lib in the queue.
