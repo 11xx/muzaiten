@@ -2720,9 +2720,20 @@ void collectCoreSurvivor(const Database &core, int version, ScratchCompare &scra
                 while (places.next()) {
                     stopFn();
                     const auto kind = places.integer(0) ? Occurrence : Former;
-                    survCoveredTargets.emplace(places.text(2));
+                    const auto occId = places.text(2);
+                    const auto rawBody = places.bytes(3);
+                    Value occBody;
+                    try {
+                        occBody = decodeRecord(rawBody);
+                    } catch (const CodecError &error) {
+                        fail(CoreErrorCode::RecoveryRequired,
+                            std::string("Invalid playlist occurrence body: ") + error.what());
+                    }
+                    if (occId.empty() || textMember(occBody, "id") != occId)
+                        fail(CoreErrorCode::RecoveryRequired, "Playlist occurrence body disagrees with its identity");
+                    survCoveredTargets.emplace(occId);
                     write(scratch.db, "INSERT OR IGNORE INTO retired_row VALUES(1,?1,?2,?3,?4)",
-                        playlist, static_cast<RowId>(kind), places.null(1) ? RowId(-1) : places.integer(1), places.bytes(3));
+                        playlist, static_cast<RowId>(kind), places.null(1) ? RowId(-1) : places.integer(1), rawBody);
                 }
                 Query revisions(core, "SELECT seq,kind,body,record_id FROM playlist_history WHERE playlist_rid=?1", row);
                 while (revisions.next()) {
@@ -2867,6 +2878,7 @@ void collectCoreSurvivor(const Database &core, int version, ScratchCompare &scra
                 }
             }
         };
+        std::map<std::string, Bytes> survPassageExtById;
         Query passages(core, R"(SELECT p.digest,lower(hex(p.digest)),s.carrier,s.scope,p.seq,p.body,s.digest
             FROM ops_portable_extension_source p
             LEFT JOIN ops_portable_scope s USING(digest)
@@ -2894,13 +2906,40 @@ void collectCoreSurvivor(const Database &core, int version, ScratchCompare &scra
                     std::string("Surviving store has an invalid scoped passage: ") + error.what());
             }
             validateRecoveryPassageFields(passageCarrier, seq, scopeVal, passageBody, CoreErrorCode::RecoveryRequired);
+            if (const auto extId = textMember(passageBody, "id"); !extId.empty()) {
+                const auto key = std::string(extId);
+                const auto passRaw = encodeRecord(passageBody);
+                auto [passIt, passInserted] = survPassageExtById.try_emplace(key, passRaw);
+                if (!passInserted && passIt->second != passRaw) {
+                    try {
+                        auto earlier = decodeRecord(passIt->second);
+                        auto incoming = decodeRecord(passRaw);
+                        joinImmutableRecord(Ext, earlier, incoming);
+                        passIt->second = encodeRecord(earlier);
+                    } catch (const CodecError &error) {
+                        fail(CoreErrorCode::RecoveryRequired,
+                            std::string("Contradictory recovery passage extension: ") + error.what());
+                    }
+                }
+                Query wireExt(core, R"(SELECT r.body FROM identity i JOIN record r USING(rid)
+                    WHERE i.public_id=?1 AND r.kind='ext')", key);
+                if (wireExt.next() && !std::ranges::equal(wireExt.bytes(0), ByteView(passIt->second))) {
+                    try {
+                        auto held = decodeRecord(wireExt.bytes(0));
+                        auto incoming = decodeRecord(passIt->second);
+                        joinImmutableRecord(Ext, held, incoming);
+                    } catch (const CodecError &error) {
+                        fail(CoreErrorCode::RecoveryRequired,
+                            std::string("Contradictory recovery passage extension: ") + error.what());
+                    }
+                }
+                survVisitedExt.emplace(passageCarrier, key);
+            }
             auto value = object();
             setMember(value, "digest", stringValue(digHex));
             setMember(value, "carrier", stringValue(carrierName));
             setMember(value, "scope", std::move(scopeVal));
             setMember(value, "sequence", signedValue(seq));
-            if (const auto extId = textMember(passageBody, "id"); !extId.empty())
-                survVisitedExt.emplace(passageCarrier, std::string(extId));
             collectSurvPassageTargets(passageCarrier, passageBody);
             setMember(value, "body", std::move(passageBody));
             const auto encoded = encodeRecord(value);

@@ -2033,7 +2033,7 @@ try {
 
     enum class HistoryMode { None, Orders, Full };
     HistoryMode mode = HistoryMode::None;
-    if (const auto *historyField = member(header, "history")) {
+    if (const auto *historyField = member(header, "history"); concrete(historyField)) {
         const auto modeName = asText(*historyField);
         if (modeName == "orders") mode = HistoryMode::Orders;
         else if (modeName == "full") mode = HistoryMode::Full;
@@ -2557,9 +2557,19 @@ ActiveSectionPartition partitionActiveSectionRows(const Database &db, std::int64
             checkStop();
             const bool cur = places.integer(0) != 0;
             if (!cur) hasFormers = true;
+            const auto occId = std::string(places.text(2));
             const auto raw = places.bytes(3);
+            Value body;
+            try {
+                body = decodeRecord(raw);
+            } catch (const CodecError &error) {
+                fail(CoreErrorCode::RecoveryRequired,
+                    std::string("Invalid playlist occurrence body: ") + error.what());
+            }
+            if (occId.empty() || textMember(body, "id") != occId)
+                fail(CoreErrorCode::RecoveryRequired, "Playlist occurrence body disagrees with its identity");
             occs.push_back({cur, places.null(1) ? RowId(0) : places.integer(1),
-                std::string(places.text(2)), {raw.begin(), raw.end()}});
+                occId, {raw.begin(), raw.end()}});
         }
     }
 

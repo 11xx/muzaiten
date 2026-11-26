@@ -5614,6 +5614,253 @@ def retired_section_lineage_and_archive_integrity(root):
         f67_app.folder = f67_cap_dir
         f67_app.write(status=1, contains=expected_err)
 
+    # 68. Native-valid MLB sections with explicit null history behave
+    # identically to omitted history across activation, competing-proposal
+    # capture, lone Core/History inspection, compaction, and own restore.
+    f68_null_doc = make_mlb("f68-null-hist", 680, dict(active_section, history=None), [full_controls[0]], shared=shared_rec)
+    f68_other_sec = {k: v for k, v in active_section.items() if k != "history"}
+    f68_other_place = deepcopy(full_controls[0])
+    f68_other_place["occurrence"]["id"] = occ_other
+    f68_other_doc = make_mlb("f68-other", 681, dict(f68_other_sec, revision=rev_77), [f68_other_place], shared=shared_rec)
+
+    f68_used = new_app("f68-null-used")
+    f68_src = fresh_source("f68-other-src")
+    assert imp(f68_used, f68_null_doc)["playlists"] == 1
+    assert imp(f68_src, f68_other_doc)["playlists"] == 1
+    assert f68_used.write()["published"]
+    f68_inst = activate_into(f68_src, f68_used, "f68-act", "op-f68-act")
+    f68_post = f68_inst.write()
+    assert f68_post["published"]
+    for surv_fn, side in ((inspect_lone_core, "core"), (inspect_lone_history, "hist")):
+        rep = surv_fn(f68_inst, f68_post, f"f68-act-{side}")
+        assert rep["relation"] == "at_cut" and rep["changes"] == [], (side, rep)
+    f68_comp = f68_inst.write("compact")
+    assert f68_comp["published"]
+    f68_dest = base_dir / "f68-act-restored"
+    f68_rr = restore_pair(f68_inst, f68_comp, f68_dest, "op-f68-act-restore")
+    for stage_label, db_path in (
+        ("activated", core_path(f68_inst)),
+        ("restored", f68_dest / "data" / "generations" / f68_rr["installed"]["installation"] / "core.sqlite"),
+    ):
+        with closing(sqlite3.connect(db_path)) as db:
+            pl_rid = db.execute("SELECT rid FROM identity WHERE public_id=?", (playlist_id,)).fetchone()[0]
+            prop_hdrs = [
+                decode_cbor(hdr)
+                for (hdr,) in db.execute("SELECT header FROM ops_portable_proposal WHERE playlist_rid=?", (pl_rid,))
+            ]
+            assert len(prop_hdrs) == 1 and prop_hdrs[0].get("history") is None, (stage_label, prop_hdrs)
+
+    f68_prop_app = new_app("f68-competing")
+    assert imp(f68_prop_app, f68_other_doc)["playlists"] == 1
+    assert imp(f68_prop_app, f68_null_doc)["proposals"] == 1
+    f68_prop_ck = f68_prop_app.write()
+    assert f68_prop_ck["published"]
+    for surv_fn, side in ((inspect_lone_core, "core"), (inspect_lone_history, "hist")):
+        rep = surv_fn(f68_prop_app, f68_prop_ck, f"f68-prop-{side}")
+        assert rep["relation"] == "at_cut" and rep["changes"] == [], (side, rep)
+    f68_prop_comp = f68_prop_app.write("compact")
+    assert f68_prop_comp["published"]
+    f68_prop_dest = base_dir / "f68-prop-restored"
+    f68_prop_rr = restore_pair(f68_prop_app, f68_prop_comp, f68_prop_dest, "op-f68-prop-restore")
+    with closing(sqlite3.connect(
+        f68_prop_dest / "data" / "generations" / f68_prop_rr["installed"]["installation"] / "core.sqlite"
+    )) as db:
+        pl_rid = db.execute("SELECT rid FROM identity WHERE public_id=?", (playlist_id,)).fetchone()[0]
+        assert db.execute("SELECT count(*) FROM ops_portable_proposal WHERE playlist_rid=?", (pl_rid,)).fetchone()[0] == 1
+
+    # 69. Equal-revision activation reconciles compatible additive trace.added_at
+    # observations (superset and disjoint union) in both directions without
+    # creating competing proposals, while conflicting observations on the same
+    # coordinate still preserve a competing proposal.
+    f69_first = {"episode": 0, "version": 0, "position": 1, "text": "first observation"}
+    f69_second = {"episode": 0, "version": 1, "position": 1, "text": "second observation"}
+    f69_conflict = {"episode": 0, "version": 1, "position": 1, "text": "conflicting observation"}
+    f69_thin_ctrls = deepcopy(full_controls)
+    f69_thin_ctrls[6]["trace"]["added_at"] = [f69_first]
+    f69_rich_ctrls = deepcopy(full_controls)
+    f69_rich_ctrls[6]["trace"]["added_at"] = [f69_first, f69_second]
+    f69_second_ctrls = deepcopy(full_controls)
+    f69_second_ctrls[6]["trace"]["added_at"] = [f69_second]
+    f69_conflict_ctrls = deepcopy(full_controls)
+    f69_conflict_ctrls[6]["trace"]["added_at"] = [f69_first, f69_conflict]
+    f69_thin_doc = make_mlb("f69-thin", 690, active_section, f69_thin_ctrls, shared=shared_rec)
+    f69_rich_doc = make_mlb("f69-rich", 691, active_section, f69_rich_ctrls, shared=shared_rec)
+    f69_second_doc = make_mlb("f69-second", 692, active_section, f69_second_ctrls, shared=shared_rec)
+    f69_conflict_doc = make_mlb("f69-conflict", 693, active_section, f69_conflict_ctrls, shared=shared_rec)
+
+    for label, sdoc, udoc in (
+        ("up", f69_thin_doc, f69_rich_doc),
+        ("down", f69_rich_doc, f69_thin_doc),
+        ("mutual-up", f69_thin_doc, f69_second_doc),
+        ("mutual-down", f69_second_doc, f69_thin_doc),
+    ):
+        f69_src = fresh_source(f"f69-src-{label}")
+        f69_used = new_app(f"f69-used-{label}")
+        assert imp(f69_src, sdoc)["playlists"] == 1
+        assert imp(f69_used, udoc)["playlists"] == 1
+        assert f69_used.write()["published"]
+        f69_inst = activate_into(f69_src, f69_used, f"f69-{label}", f"op-f69-{label}")
+        f69_post = f69_inst.write()
+        assert f69_post["published"]
+        for surv_fn, side in ((inspect_lone_core, "core"), (inspect_lone_history, "hist")):
+            rep = surv_fn(f69_inst, f69_post, f"f69-{label}-{side}")
+            assert rep["relation"] == "at_cut" and rep["changes"] == [], (label, side, rep)
+        f69_comp = f69_inst.write("compact")
+        assert f69_comp["published"]
+        f69_dest = base_dir / f"f69-{label}-restored"
+        f69_rr = restore_pair(f69_inst, f69_comp, f69_dest, f"op-f69-{label}-restore")
+        for stage_label, db_path in (
+            ("activated", core_path(f69_inst)),
+            ("restored", f69_dest / "data" / "generations" / f69_rr["installed"]["installation"] / "core.sqlite"),
+        ):
+            with closing(sqlite3.connect(db_path)) as db:
+                pl_rid = db.execute("SELECT rid FROM identity WHERE public_id=?", (playlist_id,)).fetchone()[0]
+                assert db.execute(
+                    "SELECT count(*) FROM ops_portable_proposal WHERE playlist_rid=?", (pl_rid,)
+                ).fetchone()[0] == 0, (label, stage_label)
+            live_added = [b["added_at"] for _, _, b in read_state(db_path)[3] if "added_at" in b]
+            assert live_added == [[f69_first, f69_second]], (label, stage_label, live_added)
+
+    f69_c_src = fresh_source("f69-src-conflict")
+    f69_c_used = new_app("f69-used-conflict")
+    assert imp(f69_c_src, f69_rich_doc)["playlists"] == 1
+    assert imp(f69_c_used, f69_conflict_doc)["playlists"] == 1
+    assert f69_c_used.write()["published"]
+    f69_c_inst = activate_into(f69_c_src, f69_c_used, "f69-conflict", "op-f69-conflict")
+    f69_c_post = f69_c_inst.write()
+    assert f69_c_post["published"]
+    for surv_fn, side in ((inspect_lone_core, "core"), (inspect_lone_history, "hist")):
+        rep = surv_fn(f69_c_inst, f69_c_post, f"f69-conflict-{side}")
+        assert rep["relation"] == "at_cut" and rep["changes"] == [], (side, rep)
+    f69_c_comp = f69_c_inst.write("compact")
+    assert f69_c_comp["published"]
+    f69_c_dest = base_dir / "f69-conflict-restored"
+    f69_c_rr = restore_pair(f69_c_inst, f69_c_comp, f69_c_dest, "op-f69-conflict-restore")
+    for stage_label, db_path in (
+        ("activated", core_path(f69_c_inst)),
+        ("restored", f69_c_dest / "data" / "generations" / f69_c_rr["installed"]["installation"] / "core.sqlite"),
+    ):
+        with closing(sqlite3.connect(db_path)) as db:
+            pl_rid = db.execute("SELECT rid FROM identity WHERE public_id=?", (playlist_id,)).fetchone()[0]
+            assert db.execute(
+                "SELECT count(*) FROM ops_portable_proposal WHERE playlist_rid=?", (pl_rid,)
+            ).fetchone()[0] == 1, stage_label
+            assert db.execute(
+                "SELECT count(*) FROM ops_portable_proposal_record WHERE instr(body, cast('conflicting observation' as blob)) > 0"
+            ).fetchone()[0] == 1, stage_label
+
+    # 70. Capture refuses a scoped extension passage whose body contradicts the
+    # held wire extension sharing its identity under ADAPTER-IMMUTABLE.
+    f70_sec = {k: v for k, v in active_section.items() if k != "history"}
+    f70_ext = {"ext": {
+        "id": make_id("ext", 700),
+        "kind": "org.example.f70-scoped/1",
+        "class": "personal",
+        "about": [occ_active],
+        "value": "original",
+    }}
+    f70_doc = make_mlb("f70-ext", 700, f70_sec, full_controls[:1], shared=[rec_row, f70_ext])
+    f70_app = new_app("f70-mismatch")
+    assert imp(f70_app, f70_doc)["playlists"] == 1
+    with closing(sqlite3.connect(core_path(f70_app))) as db:
+        raw = db.execute("SELECT body FROM ops_portable_extension_source").fetchone()[0]
+        body = decode_cbor(raw)
+        body["value"] = "changed"
+        with db:
+            db.execute("UPDATE ops_portable_extension_source SET body=?", (encode_cbor_val(body),))
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    f70_app.write(status=1, contains="ADAPTER-IMMUTABLE")
+
+    # 71. Capture refuses a local occurrence row whose CBOR body identity
+    # disagrees with its joined identity.public_id for both active and retired
+    # playlists instead of publishing an unrestorable listen witness.
+    f71_sec = {k: v for k, v in active_section.items() if k != "history"}
+    f71_doc = make_mlb("f71-occ", 710, f71_sec, full_controls[:1], shared=shared_rec)
+    f71_ret = make_mlb("f71-ret", 711, retired_sec(), parents=[f71_doc])
+    for case_name, docs in (("active", (f71_doc,)), ("retired", (f71_doc, f71_ret))):
+        f71_app = new_app(f"f71-{case_name}")
+        assert imp(f71_app, *docs)["playlists"] == 1
+        assert f71_app.call("listen-place", occ_active).strip().startswith("listen_")
+        with closing(sqlite3.connect(core_path(f71_app))) as db:
+            rid = db.execute("SELECT rid FROM identity WHERE public_id=?", (occ_active,)).fetchone()[0]
+            raw = db.execute("SELECT body FROM occurrence WHERE occurrence_rid=?", (rid,)).fetchone()[0]
+            body = decode_cbor(raw)
+            body["id"] = occ_other
+            with db:
+                db.execute("UPDATE occurrence SET body=? WHERE occurrence_rid=?", (encode_cbor_val(body), rid))
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        f71_app.write(status=1, contains="Playlist occurrence body disagrees with its identity")
+
+    # 72. Non-empty MHM scopes missing required selection or generation fields
+    # are refused identically across capture, own restore, compaction,
+    # lone-Core inspection, and lone-History inspection, while an empty legacy
+    # migrated scope map remains accepted.
+    for case_name, drop_key in (("missing-selection", "selection"), ("missing-generation", "generation")):
+        f72_app = new_app(f"f72-{case_name}")
+        assert imp(f72_app, f67_doc)["listens"] == 1
+        f72_ck = f72_app.write()
+        assert f72_ck["published"]
+
+        def drop_mhm_scope_key(rows, key=drop_key):
+            out = []
+            found = False
+            for row in rows:
+                ext = row.get("ext", {})
+                if not found and ext.get("kind") == "org.muzaiten.recovery-portable-passage/1":
+                    found = True
+                    row = deepcopy(row)
+                    del row["ext"]["value"]["scope"][key]
+                out.append(row)
+            assert found
+            return sort_ext_rows(out)
+
+        f72_mut = rewrite_tip(f72_app, f72_ck, drop_mhm_scope_key)
+        f72_dest = base_dir / f"f72-{case_name}-refused"
+        restore_pair(f72_app, f72_mut, f72_dest, f"op-f72-{case_name}",
+                     status=1, contains="Invalid recovery passage scope")
+        assert not (f72_dest / "data" / "generations").exists()
+        f72_app.write("compact", status=1, contains="Invalid recovery passage scope")
+        inspect_lone_core(f72_app, f72_mut, f"f72-{case_name}-core",
+                          status=1, contains="Invalid recovery passage scope")
+        inspect_lone_history(f72_app, f72_mut, f"f72-{case_name}-hist",
+                             status=1, contains="Invalid recovery passage scope")
+
+        with closing(sqlite3.connect(core_path(f72_app))) as db:
+            row = db.execute("SELECT digest, scope FROM ops_portable_scope WHERE carrier='mhm'").fetchone()
+            assert row is not None
+            bad_scope = decode_cbor(row[1])
+            del bad_scope[drop_key]
+            with db:
+                db.execute("UPDATE ops_portable_scope SET scope=? WHERE digest=?",
+                           (encode_cbor_val(bad_scope), row[0]))
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        f72_cap_dir = base_dir / f"f72-{case_name}-cap"
+        f72_cap_dir.mkdir(mode=0o700)
+        f72_app.folder = f72_cap_dir
+        f72_app.write(status=1, contains="Invalid recovery passage scope")
+
+    f72_empty = new_app("f72-empty-legacy-scope")
+    assert imp(f72_empty, f67_doc)["listens"] == 1
+    with closing(sqlite3.connect(core_path(f72_empty))) as db:
+        row = db.execute("SELECT digest FROM ops_portable_scope WHERE carrier='mhm'").fetchone()
+        assert row is not None
+        with db:
+            db.execute("UPDATE ops_portable_scope SET scope=? WHERE digest=?", (encode_cbor_val({}), row[0]))
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    f72_empty_ck = f72_empty.write()
+    assert f72_empty_ck["published"]
+    for surv_fn, side in ((inspect_lone_core, "core"), (inspect_lone_history, "hist")):
+        rep = surv_fn(f72_empty, f72_empty_ck, f"f72-empty-{side}")
+        assert rep["relation"] == "at_cut" and rep["changes"] == [], (side, rep)
+    f72_empty_comp = f72_empty.write("compact")
+    assert f72_empty_comp["published"]
+    f72_empty_dest = base_dir / "f72-empty-restored"
+    f72_empty_rr = restore_pair(f72_empty, f72_empty_comp, f72_empty_dest, "op-f72-empty")
+    with closing(sqlite3.connect(
+        f72_empty_dest / "data" / "generations" / f72_empty_rr["installed"]["installation"] / "core.sqlite"
+    )) as db:
+        assert db.execute("SELECT hex(scope) FROM ops_portable_scope WHERE carrier='mhm'").fetchall() == [("A0",)]
+
     print("Verified archive manifests, historical contexts, listen witnesses, source provenance, batched import retention, history refinement, empty retirements, and full-history native reorder")
 
 

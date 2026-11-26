@@ -274,17 +274,20 @@ void validateRecoveryPassageFields(Carrier format, RowId sequence, const Value &
     const auto *scopeMap = get<Value::Map>(&scope);
     if (!scopeMap)
         fail(errorCode, "Invalid recovery passage scope");
+    bool seenPlaylist = false, seenGeneration = false, seenSelection = false;
     for (const auto &[rawKey, val] : *scopeMap) {
         if (!std::holds_alternative<std::string>(rawKey.data))
             fail(errorCode, "Invalid recovery passage scope");
         const auto key = asText(rawKey);
         if (key == "playlist") {
+            seenPlaylist = true;
             if (format != Carrier::Mzt)
                 fail(errorCode, "Invalid catalogue source coordinates");
             const auto *text = get<std::string>(&val);
             if (!text) fail(errorCode, "Invalid catalogue source coordinates");
             checkCheckpointIdentity(*text, "playlist", errorCode);
         } else if (key == "generation") {
+            seenGeneration = true;
             if (format == Carrier::Mzt)
                 fail(errorCode, "Invalid catalogue source coordinates");
             const auto *text = get<std::string>(&val);
@@ -304,6 +307,7 @@ void validateRecoveryPassageFields(Carrier format, RowId sequence, const Value &
                 fail(errorCode, "Invalid catalogue source coordinates");
             }
         } else if (key == "selection") {
+            seenSelection = true;
             if (format != Carrier::Mhm)
                 fail(errorCode, "Invalid recovery passage scope");
             const auto *selMap = get<Value::Map>(&val);
@@ -343,6 +347,16 @@ void validateRecoveryPassageFields(Carrier format, RowId sequence, const Value &
         } else {
             fail(errorCode, "Invalid recovery passage scope");
         }
+    }
+    // An empty scope map represents an unknown legacy migrated source header.
+    // Any populated scope must retain the carrier's required header fields.
+    if (!scopeMap->empty()) {
+        if (format == Carrier::Mzt && !seenPlaylist)
+            fail(errorCode, "Invalid recovery passage scope");
+        if (format == Carrier::Mlb && !seenGeneration)
+            fail(errorCode, "Invalid recovery passage scope");
+        if (format == Carrier::Mhm && (!seenGeneration || !seenSelection))
+            fail(errorCode, "Invalid recovery passage scope");
     }
     if (!get<Value::Map>(&body))
         fail(errorCode, "Invalid scoped recovery passage");
@@ -873,6 +887,7 @@ void CheckpointInventory::collectPortable(const Database &core, std::string_view
         }
     };
 
+    std::map<std::string, Bytes> passageExtById;
     Query passages(core, R"(SELECT p.digest,lower(hex(p.digest)),s.carrier,s.scope,p.seq,p.body,s.digest
         FROM ops_portable_extension_source p
         LEFT JOIN ops_portable_scope s USING(digest)
@@ -899,13 +914,40 @@ void CheckpointInventory::collectPortable(const Database &core, std::string_view
             fail(CoreErrorCode::RecoveryRequired, std::string("Invalid scoped portable passage: ") + error.what());
         }
         validateRecoveryPassageFields(passageCarrier, seq, scopeVal, passageBody, CoreErrorCode::RecoveryRequired);
+        if (const auto extId = textMember(passageBody, "id"); !extId.empty()) {
+            const auto key = std::string(extId);
+            const auto passRaw = encodeRecord(passageBody);
+            auto [passIt, passInserted] = passageExtById.try_emplace(key, passRaw);
+            if (!passInserted && passIt->second != passRaw) {
+                try {
+                    auto earlier = decodeRecord(passIt->second);
+                    auto incoming = decodeRecord(passRaw);
+                    joinImmutableRecord(Ext, earlier, incoming);
+                    passIt->second = encodeRecord(earlier);
+                } catch (const CodecError &error) {
+                    fail(CoreErrorCode::RecoveryRequired,
+                        std::string("Contradictory recovery passage extension: ") + error.what());
+                }
+            }
+            Query wireExt(core, R"(SELECT r.body FROM identity i JOIN record r USING(rid)
+                WHERE i.public_id=?1 AND r.kind='ext')", key);
+            if (wireExt.next() && !std::ranges::equal(wireExt.bytes(0), ByteView(passIt->second))) {
+                try {
+                    auto held = decodeRecord(wireExt.bytes(0));
+                    auto incoming = decodeRecord(passIt->second);
+                    joinImmutableRecord(Ext, held, incoming);
+                } catch (const CodecError &error) {
+                    fail(CoreErrorCode::RecoveryRequired,
+                        std::string("Contradictory recovery passage extension: ") + error.what());
+                }
+            }
+            visitedExt.emplace(passageCarrier, key);
+        }
         auto value = object();
         setMember(value, "digest", stringValue(digHex));
         setMember(value, "carrier", stringValue(carrierName));
         setMember(value, "scope", std::move(scopeVal));
         setMember(value, "sequence", signedNumber(seq));
-        if (const auto extId = textMember(passageBody, "id"); !extId.empty())
-            visitedExt.emplace(passageCarrier, std::string(extId));
         checkPassageTargets(passageCarrier, passageBody);
         setMember(value, "body", std::move(passageBody));
         archivePortable("org.muzaiten.recovery-portable-passage/1", origin, std::move(value));
@@ -1127,6 +1169,8 @@ void CheckpointInventory::collectSections(const Database &core, const Check &che
         auto header = portableBundleSection(decodeRecord(sections.bytes(3)), retired);
         if (textMember(header, "kind") != sections.text(15))
             fail(CoreErrorCode::RecoveryRequired, "Playlist document kind disagrees with its header");
+        if (textMember(header, "playlist") != id)
+            fail(CoreErrorCode::RecoveryRequired, "Playlist document identity disagrees with its header");
         addQueueMetadata(header, sections);
         section(Held, id, Section, 0, {}, encodeNamed(Section, header));
 
@@ -1138,9 +1182,19 @@ void CheckpointInventory::collectSections(const Database &core, const Check &che
             while (places.next()) {
                 check();
                 const auto kind = places.integer(0) ? Occurrence : Former;
+                const auto occId = places.text(2);
                 const auto rawBody = places.bytes(3);
-                write(db, "INSERT OR IGNORE INTO archived_place VALUES(?1)", places.text(2));
-                write(db, "INSERT OR IGNORE INTO archived_target VALUES(?1)", places.text(2));
+                Value body;
+                try {
+                    body = decodeRecord(rawBody);
+                } catch (const CodecError &error) {
+                    fail(CoreErrorCode::RecoveryRequired,
+                        std::string("Invalid playlist occurrence body: ") + error.what());
+                }
+                if (occId.empty() || textMember(body, "id") != occId)
+                    fail(CoreErrorCode::RecoveryRequired, "Playlist occurrence body disagrees with its identity");
+                write(db, "INSERT OR IGNORE INTO archived_place VALUES(?1)", occId);
+                write(db, "INSERT OR IGNORE INTO archived_target VALUES(?1)", occId);
                 archiveRows.push_back({kind, places.null(1) ? RowId(-1) : places.integer(1),
                     {rawBody.begin(), rawBody.end()}});
             }
@@ -2075,6 +2129,37 @@ void CheckpointInventory::placeListenWitnesses(const std::function<bool()> &canc
         else if (!marked(curPlace)) eraseMember(listen, "occurrence");
         const auto raw = encodeNamed(Listen, listen);
         write(db, "UPDATE fact SET raw=?1 WHERE side=0 AND kind=?2 AND key=?3", ByteView(raw), rank(Listen), id);
+    }
+    {
+        std::map<std::string, std::string> emittedWitnesses;
+        Query emitted(db, R"(SELECT raw FROM fact WHERE side=0 AND kind=17
+            AND ext='org.muzaiten.recovery-listen-occurrence/1')");
+        while (emitted.next()) {
+            cancel(cancelled);
+            const auto wrapped = decodeRecord(emitted.bytes(0));
+            const auto *extBody = member(wrapped, "ext");
+            if (!extBody)
+                fail(CoreErrorCode::RecoveryRequired, "Invalid recovery occurrence witness");
+            const auto [listenId, occId] = validateListenOccurrenceWitness(*extBody, CoreErrorCode::RecoveryRequired);
+            Query listenRow(db, "SELECT raw FROM fact WHERE side=0 AND kind=?1 AND key=?2",
+                rank(Listen), listenId);
+            if (!listenRow.next())
+                fail(CoreErrorCode::RecoveryRequired, "A recovery occurrence witness has no held listen");
+            const auto listenWrapped = decodeRecord(listenRow.bytes(0));
+            const auto *listenBody = member(listenWrapped, "listen");
+            if (!listenBody)
+                fail(CoreErrorCode::RecoveryRequired, "A recovery occurrence witness has no held listen");
+            const auto *standard = member(*listenBody, "occurrence");
+            if (standard && !marked(standard) && asText(*standard) != occId)
+                fail(CoreErrorCode::RecoveryRequired, "Recovery occurrence disagrees with the standard listen");
+            const bool restorablePlace = Query(db, R"(SELECT 1 FROM held_place WHERE id=?1
+                UNION ALL SELECT 1 FROM archived_place WHERE id=?1 LIMIT 1)", occId).next();
+            if (!restorablePlace)
+                fail(CoreErrorCode::RecoveryRequired, "Recovery occurrence has no held place");
+            const auto [seenIt, seenInserted] = emittedWitnesses.try_emplace(listenId, occId);
+            if (!seenInserted && seenIt->second != occId)
+                fail(CoreErrorCode::RecoveryRequired, "A listen has contradictory occurrence witnesses");
+        }
     }
     tx.commit();
 }

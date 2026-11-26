@@ -2048,36 +2048,89 @@ bool controlsSemanticallyEquivalent(const std::optional<std::vector<CanonicalCon
     return true;
 }
 
-bool controlsStrictlyEnrich(const std::optional<std::vector<CanonicalControl>> &baseCanon,
-    const std::optional<std::vector<CanonicalControl>> &richerCanon)
+using AddedAtKey = std::tuple<std::uint64_t, std::uint64_t, std::uint64_t>;
+
+std::optional<std::map<AddedAtKey, Bytes>> indexAddedAt(const Value *field)
 {
-    if (!baseCanon || !richerCanon || baseCanon->size() != richerCanon->size() || baseCanon->empty())
-        return false;
-    bool sawEnrichment = false;
-    for (std::size_t i = 0; i < baseCanon->size(); ++i) {
-        const auto &base = (*baseCanon)[i];
-        const auto &richer = (*richerCanon)[i];
-        if (base.kind != richer.kind || base.id != richer.id) return false;
-        if (base.encoded == richer.encoded) continue;
-        const auto *baseMap = get<Value::Map>(&base.body);
-        const auto *richerMap = get<Value::Map>(&richer.body);
-        if (!baseMap || !richerMap) return false;
-        for (const auto &[rawKey, baseVal] : *baseMap) {
-            const auto key = asText(rawKey);
-            const auto *richerVal = member(richer.body, key);
-            if (!richerVal || encodeRecord(baseVal) != encodeRecord(*richerVal))
-                return false;
-        }
-        for (const auto &[rawKey, _] : *richerMap) {
-            const auto key = asText(rawKey);
-            if (member(base.body, key)) continue;
-            const bool allowedExtra = (base.kind == Trace && (key == "added_at" || key == "extensions"))
-                || ((base.kind == Baseline || base.kind == Binding) && key == "extensions");
-            if (!allowedExtra) return false;
-            sawEnrichment = true;
+    std::map<AddedAtKey, Bytes> out;
+    if (!field) return out;
+    const auto *arr = get<Value::Array>(field);
+    if (!arr) return std::nullopt;
+    for (const auto &entry : *arr) {
+        const auto *ep = get<std::uint64_t>(member(entry, "episode"));
+        const auto *ver = get<std::uint64_t>(member(entry, "version"));
+        const auto *pos = get<std::uint64_t>(member(entry, "position"));
+        if (!ep || !ver || !pos) return std::nullopt;
+        const auto enc = encodeRecord(entry);
+        const auto [it, inserted] = out.try_emplace(AddedAtKey{*ep, *ver, *pos}, enc);
+        if (!inserted && it->second != enc) return std::nullopt;
+    }
+    return out;
+}
+
+enum class ControlEnrichment {
+    Incompatible,
+    Equivalent,
+    RightEnrichesLeft,
+    LeftEnrichesRight,
+    Mutual,
+};
+
+ControlEnrichment compareControlEnrichment(const std::optional<std::vector<CanonicalControl>> &leftCanon,
+    const std::optional<std::vector<CanonicalControl>> &rightCanon)
+{
+    if (!leftCanon || !rightCanon || leftCanon->size() != rightCanon->size() || leftCanon->empty())
+        return ControlEnrichment::Incompatible;
+    bool leftExtra = false, rightExtra = false;
+    for (std::size_t i = 0; i < leftCanon->size(); ++i) {
+        const auto &left = (*leftCanon)[i];
+        const auto &right = (*rightCanon)[i];
+        if (left.kind != right.kind || left.id != right.id) return ControlEnrichment::Incompatible;
+        if (left.encoded == right.encoded) continue;
+        const auto *leftMap = get<Value::Map>(&left.body);
+        const auto *rightMap = get<Value::Map>(&right.body);
+        if (!leftMap || !rightMap) return ControlEnrichment::Incompatible;
+        std::set<std::string_view> keys;
+        for (const auto &[rawKey, _] : *leftMap) keys.insert(asText(rawKey));
+        for (const auto &[rawKey, _] : *rightMap) keys.insert(asText(rawKey));
+        for (const auto key : keys) {
+            if (left.kind == Trace && key == "added_at") {
+                const auto leftAdded = indexAddedAt(member(left.body, "added_at"));
+                const auto rightAdded = indexAddedAt(member(right.body, "added_at"));
+                if (!leftAdded || !rightAdded) return ControlEnrichment::Incompatible;
+                for (const auto &[coord, enc] : *leftAdded) {
+                    const auto it = rightAdded->find(coord);
+                    if (it == rightAdded->end()) leftExtra = true;
+                    else if (it->second != enc) return ControlEnrichment::Incompatible;
+                }
+                for (const auto &[coord, enc] : *rightAdded) {
+                    (void)enc;
+                    if (!leftAdded->contains(coord)) rightExtra = true;
+                }
+                continue;
+            }
+            const bool allowedExt = (left.kind == Trace || left.kind == Baseline || left.kind == Binding)
+                && key == "extensions";
+            const auto *lv = member(left.body, key);
+            const auto *rv = member(right.body, key);
+            if (allowedExt) {
+                if (lv && rv) {
+                    if (encodeRecord(*lv) != encodeRecord(*rv)) return ControlEnrichment::Incompatible;
+                } else if (lv) {
+                    leftExtra = true;
+                } else if (rv) {
+                    rightExtra = true;
+                }
+                continue;
+            }
+            if (!lv || !rv || encodeRecord(*lv) != encodeRecord(*rv))
+                return ControlEnrichment::Incompatible;
         }
     }
-    return sawEnrichment;
+    if (!leftExtra && !rightExtra) return ControlEnrichment::Equivalent;
+    if (!leftExtra) return ControlEnrichment::RightEnrichesLeft;
+    if (!rightExtra) return ControlEnrichment::LeftEnrichesRight;
+    return ControlEnrichment::Mutual;
 }
 
 void upsertMergedOccurrence(const Database &db, RowId playlistRow, std::string_view playlistId,
@@ -2127,10 +2180,15 @@ bool tryReconcileEqualPlaylistHistory(const Database &db, RowId existingRow, std
     const auto priorCanon = canonicalizeControls(priorControls, priorPlaceIds, member(priorHeader, "sources"));
     const int existingDepth = retired ? 0 : historyDepthOf(existingHeader);
     const int priorDepth = retired ? 0 : historyDepthOf(priorHeader);
-    const bool priorEnrichesExisting = (retired || existingDepth == priorDepth)
-        && controlsStrictlyEnrich(existingCanon, priorCanon);
-    const bool existingEnrichesPrior = (retired || existingDepth == priorDepth)
-        && controlsStrictlyEnrich(priorCanon, existingCanon);
+    const bool sameDepth = retired || existingDepth == priorDepth;
+    const auto enrichment = sameDepth
+        ? compareControlEnrichment(existingCanon, priorCanon)
+        : ControlEnrichment::Incompatible;
+    const bool controlsEquivalent = enrichment == ControlEnrichment::Equivalent
+        || (sameDepth && controlsSemanticallyEquivalent(existingCanon, priorCanon));
+    const bool priorEnrichesExisting = enrichment == ControlEnrichment::RightEnrichesLeft;
+    const bool existingEnrichesPrior = enrichment == ControlEnrichment::LeftEnrichesRight;
+    const bool mutualEnrichment = enrichment == ControlEnrichment::Mutual;
 
     const auto preserveFormersOnly = [&] {
         std::vector<RetiredSourceRow> extraFormers;
@@ -2148,10 +2206,141 @@ bool tryReconcileEqualPlaylistHistory(const Database &db, RowId existingRow, std
     };
 
     if (!existingControls.empty()) {
-        const bool sameDepth = retired || existingDepth == priorDepth;
-        if (sameDepth && (controlsSemanticallyEquivalent(existingCanon, priorCanon) || existingEnrichesPrior)) {
+        if (controlsEquivalent || existingEnrichesPrior) {
             preserveFormersOnly();
             return true;
+        }
+        if (mutualEnrichment && priorCanon) {
+            db.exec("SAVEPOINT reconcile_prior_history");
+            try {
+                std::map<std::string, const CanonicalControl *> priorTraces;
+                std::vector<const CanonicalControl *> priorBaselines, priorBindings;
+                for (const auto &ctrl : *priorCanon) {
+                    if (ctrl.kind == Trace) {
+                        const auto occId = std::string(textMember(ctrl.body, "occurrence"));
+                        if (occId.empty() || !priorTraces.emplace(occId, &ctrl).second)
+                            fail(CoreErrorCode::RecoveryRequired, "Duplicate trace occurrence");
+                    } else if (ctrl.kind == Baseline) {
+                        priorBaselines.push_back(&ctrl);
+                    } else if (ctrl.kind == Binding) {
+                        priorBindings.push_back(&ctrl);
+                    }
+                }
+                std::size_t baselineIdx = 0, bindingIdx = 0;
+                std::vector<RetiredSourceRow> merged;
+                merged.reserve(existingControls.size());
+                for (const auto &ctrl : existingControls) {
+                    checkStop();
+                    auto body = decodeRecord(ctrl.body);
+                    if (ctrl.kind == Trace) {
+                        const auto *occIdx = get<std::uint64_t>(member(body, "occurrence"));
+                        if (!occIdx || *occIdx >= existingPlaceIds.size())
+                            fail(CoreErrorCode::RecoveryRequired, "Trace occurrence index out of range");
+                        const auto it = priorTraces.find(existingPlaceIds[*occIdx]);
+                        if (it == priorTraces.end())
+                            fail(CoreErrorCode::RecoveryRequired, "Matching trace is missing");
+                        const auto &priorTrace = it->second->body;
+                        const auto existingAdded = indexAddedAt(member(body, "added_at"));
+                        const auto priorAdded = indexAddedAt(member(priorTrace, "added_at"));
+                        if (!existingAdded || !priorAdded)
+                            fail(CoreErrorCode::RecoveryRequired, "Invalid trace added_at entries");
+                        std::map<AddedAtKey, Bytes> combined = *existingAdded;
+                        for (const auto &[coord, enc] : *priorAdded)
+                            combined.try_emplace(coord, enc);
+                        if (!combined.empty()) {
+                            Value::Array arr;
+                            arr.reserve(combined.size());
+                            for (const auto &[coord, enc] : combined) {
+                                (void)coord;
+                                arr.push_back(decodeRecord(enc));
+                            }
+                            setMember(body, "added_at", Value{std::move(arr)});
+                        }
+                        if (!member(body, "extensions")) {
+                            if (const auto *ext = member(priorTrace, "extensions"))
+                                setMember(body, "extensions", decodeRecord(encodeRecord(*ext)));
+                        }
+                    } else if (ctrl.kind == Baseline) {
+                        if (baselineIdx >= priorBaselines.size())
+                            fail(CoreErrorCode::RecoveryRequired, "Matching baseline is missing");
+                        const auto &priorBase = priorBaselines[baselineIdx++]->body;
+                        if (!member(body, "extensions")) {
+                            if (const auto *ext = member(priorBase, "extensions"))
+                                setMember(body, "extensions", decodeRecord(encodeRecord(*ext)));
+                        }
+                    } else if (ctrl.kind == Binding) {
+                        if (bindingIdx >= priorBindings.size())
+                            fail(CoreErrorCode::RecoveryRequired, "Matching binding is missing");
+                        const auto &priorBind = priorBindings[bindingIdx++]->body;
+                        if (!member(body, "extensions")) {
+                            if (const auto *ext = member(priorBind, "extensions"))
+                                setMember(body, "extensions", decodeRecord(encodeRecord(*ext)));
+                        }
+                    }
+                    merged.push_back({ctrl.kind, ctrl.id, encodeRecord(body)});
+                }
+                write(db, "DELETE FROM playlist_history WHERE playlist_rid=?1", existingRow);
+                RowId seq = 0;
+                for (const auto &ctrl : merged) {
+                    write(db, "INSERT INTO playlist_history VALUES(?1,?2,?3,?4,?5)", existingRow, seq++,
+                        recordName(ctrl.kind),
+                        ctrl.id.empty() ? std::nullopt : std::optional<std::string_view>(ctrl.id),
+                        ByteView(ctrl.body));
+                }
+                preserveFormersOnly();
+                Query hdrRow(db, "SELECT header FROM playlist WHERE playlist_rid=?1", existingRow);
+                if (!hdrRow.next())
+                    fail(CoreErrorCode::Storage, "Restored playlist header is missing");
+                const auto heldHdr = decodeRecord(hdrRow.bytes(0));
+                validatePlaylistCoordinates(db, existingRow, heldHdr, checkStop);
+                if (retired) {
+                    std::vector<HistoricalSectionRow> finalRows;
+                    Query places(db, R"(SELECT o.current,o.place,o.body FROM occurrence o
+                        JOIN identity i ON i.rid=o.occurrence_rid WHERE o.playlist_rid=?1
+                        ORDER BY o.current DESC,o.place,i.public_id)", existingRow);
+                    while (places.next()) {
+                        checkStop();
+                        const auto raw = places.bytes(2);
+                        finalRows.push_back({
+                            places.integer(0) != 0 ? Occurrence : Former,
+                            places.null(1) ? RowId(-1) : places.integer(1),
+                            {raw.begin(), raw.end()},
+                        });
+                    }
+                    Query ctrls(db, "SELECT seq,kind,body FROM playlist_history WHERE playlist_rid=?1 ORDER BY seq",
+                        existingRow);
+                    while (ctrls.next()) {
+                        checkStop();
+                        const auto raw = ctrls.bytes(2);
+                        finalRows.push_back({recordKind(ctrls.text(1)), ctrls.integer(0), {raw.begin(), raw.end()}});
+                    }
+                    validateArchivedSectionRows(heldHdr, true, finalRows, checkStop,
+                        CoreErrorCode::RecoveryRequired, isTargetHeld);
+                } else {
+                    const auto part = partitionActiveSectionRows(db, existingRow, heldHdr, checkStop);
+                    auto secHdr = portableBundleSection(decodeRecord(encodeRecord(heldHdr)), false);
+                    std::vector<HistoricalSectionRow> wireRows;
+                    wireRows.reserve(1 + part.wirePlaces.size() + part.wireControls.size());
+                    wireRows.push_back({Section, 0, encodeRecord(secHdr)});
+                    RowId wireSeq = 1;
+                    for (const auto &placeRow : part.wirePlaces)
+                        wireRows.push_back({placeRow.kind, wireSeq++, placeRow.body});
+                    for (const auto &ctrlRow : part.wireControls)
+                        wireRows.push_back({ctrlRow.kind, wireSeq++, ctrlRow.body});
+                    validateHistoricalSection(Carrier::Mlb, playlistId, wireRows, checkStop,
+                        CoreErrorCode::RecoveryRequired, isTargetHeld);
+                }
+                db.exec("RELEASE SAVEPOINT reconcile_prior_history");
+                return true;
+            } catch (const Failure &failure) {
+                if (failure.error.code == CoreErrorCode::Cancelled || failure.error.code == CoreErrorCode::WrongOwner)
+                    throw;
+                db.exec("ROLLBACK TO SAVEPOINT reconcile_prior_history; RELEASE SAVEPOINT reconcile_prior_history");
+                return false;
+            } catch (const CodecError &) {
+                db.exec("ROLLBACK TO SAVEPOINT reconcile_prior_history; RELEASE SAVEPOINT reconcile_prior_history");
+                return false;
+            }
         }
         const bool existingStrictlyRicher = (!retired
                 && ((existingDepth > priorDepth && priorDepth == 1)
@@ -2648,6 +2837,16 @@ void mergePriorPlaylistsAndQueues(const Database &db, const Database &priorCore,
             while (occurrences.next()) {
                 checkCancelled(stop);
                 const auto occId = occurrences.text(0);
+                const auto rawOcc = occurrences.bytes(6);
+                Value occBody;
+                try {
+                    occBody = decodeRecord(rawOcc);
+                } catch (const CodecError &error) {
+                    fail(CoreErrorCode::RecoveryRequired,
+                        std::string("Invalid playlist occurrence body: ") + error.what());
+                }
+                if (occId.empty() || textMember(occBody, "id") != occId)
+                    fail(CoreErrorCode::RecoveryRequired, "Playlist occurrence body disagrees with its identity");
                 Query ownerCheck(db, "SELECT owner FROM ops_portable_occurrence_owner WHERE id=?1", occId);
                 if (ownerCheck.next() && ownerCheck.text(0) != playlistId)
                     fail(CoreErrorCode::WrongOwner, "Prior playlist occurrence belongs to another playlist");
@@ -2658,7 +2857,7 @@ void mergePriorPlaylistsAndQueues(const Database &db, const Database &priorCore,
                 const auto boundRow = occurrences.null(4) ? std::optional<RowId>{} : std::optional(identity(db, occurrences.text(4)));
                 write(db, "INSERT INTO occurrence VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
                     occRow, newRow, occurrences.integer(1), place, recRow, boundRow,
-                    occurrences.text(5), occurrences.bytes(6));
+                    occurrences.text(5), rawOcc);
             }
             Query history(priorCore, R"(SELECT seq,kind,record_id,body FROM playlist_history
                 WHERE playlist_rid=?1 ORDER BY seq)", priorRow);
@@ -2759,9 +2958,19 @@ void mergePriorPlaylistsAndQueues(const Database &db, const Database &priorCore,
                 WHERE o.playlist_rid=?1 ORDER BY o.current DESC,o.place,oi.public_id)", plRow);
             while (rows.next()) {
                 checkStop();
+                const auto occId = std::string(rows.text(1));
                 const auto raw = rows.bytes(2);
+                Value occBody;
+                try {
+                    occBody = decodeRecord(raw);
+                } catch (const CodecError &error) {
+                    fail(CoreErrorCode::RecoveryRequired,
+                        std::string("Invalid playlist occurrence body: ") + error.what());
+                }
+                if (occId.empty() || textMember(occBody, "id") != occId)
+                    fail(CoreErrorCode::RecoveryRequired, "Playlist occurrence body disagrees with its identity");
                 places.push_back({rows.integer(0) != 0 ? Occurrence : Former,
-                    std::string(rows.text(1)), {raw.begin(), raw.end()}});
+                    occId, {raw.begin(), raw.end()}});
             }
             return places;
         };
