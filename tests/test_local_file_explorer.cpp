@@ -448,6 +448,7 @@ struct CatalogueTrace {
 };
 CatalogueTrace catalogueTrace;
 std::atomic<int> playlistStatements = 0;
+std::atomic<int> playlistEditorRowQueries = 0;
 QByteArray legacyHistoryFile;
 std::atomic<int> legacyHistoryStatements = 0;
 std::atomic_bool traceLegacyRadio = false;
@@ -468,6 +469,10 @@ int traceDirectory(unsigned event, void *context, void *statement, void *)
         && QByteArrayView(sqlite3_db_filename(db, "main")) == QByteArrayView(legacyHistoryFile))
         ++legacyHistoryStatements;
     const QByteArrayView query(sqlite3_sql(sql));
+    if (event == SQLITE_TRACE_STMT && query.startsWith("SELECT o.occurrence_rid,o.place,o.body,")
+        && QByteArrayView(sqlite3_db_filename(db, "main")).endsWith("/core.sqlite")) {
+        ++playlistEditorRowQueries;
+    }
     if (event == SQLITE_TRACE_STMT && pauseQueueAnnotationRead) {
         const bool bulkOnRuntime = query == "SELECT canonical,body FROM ops_source_group"
             && QThread::currentThread()->objectName() == u"muzaiten-runtime"_s;
@@ -582,6 +587,7 @@ private slots:
     void selectedSearch();
     void selectedMpdImport();
     void corePlaylistParity();
+    void corePlaylistLazyLoading();
     void playlistPickerActivation_data();
     void playlistPickerActivation();
     void playlistOriginalCandidates();
@@ -2722,6 +2728,311 @@ void LocalFileExplorerTest::corePlaylistParity()
             {"matched", item.status == PlaylistItemStatus::Matched}, {"missing", item.status == PlaylistItemStatus::Missing}});
     }
     QCOMPARE((QJsonObject{{"name", summary.name}, {"item_count", summary.itemCount}, {"rows", rows}}), expected);
+    QVERIFY(desktop.shutdown());
+}
+
+void LocalFileExplorerTest::corePlaylistLazyLoading()
+{
+    const auto previous = qgetenv("MUZAITEN_STATE_ROOT");
+    const auto previousGen = qgetenv("MUZAITEN_STORE_GENERATION");
+    const QScopeGuard restoreEnv([previous, previousGen] {
+        qputenv("MUZAITEN_STATE_ROOT", previous);
+        if (previousGen.isNull()) qunsetenv("MUZAITEN_STORE_GENERATION");
+        else qputenv("MUZAITEN_STORE_GENERATION", previousGen);
+    });
+    QTemporaryDir state, media;
+    QVERIFY(state.isValid() && media.isValid());
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+    const auto stores = StoreGeneration::select();
+    const auto generation = domain::GenerationId::mint();
+    QVERIFY(initializePair(stores.profile(), generation));
+    const auto corePath = domain::CorePath::checked(stores.profile(), generation);
+    QVERIFY(corePath);
+    const QString coreFile = QDir(stores.profile().data).filePath(
+        u"generations/"_s + QString::fromStdString(generation.text()) + u"/core.sqlite"_s);
+
+    const auto alphaOnePath = media.filePath(u"alpha-one.wav"_s);
+    const auto alphaTwoPath = media.filePath(u"alpha-two.wav"_s);
+    const auto betaOnePath = media.filePath(u"beta-one.wav"_s);
+    const auto betaTwoPath = media.filePath(u"beta-two.wav"_s);
+    QVERIFY(taggedAudio(alphaOnePath, nullptr, "Alpha One", "1/2", "1/1"));
+    QVERIFY(taggedAudio(alphaTwoPath, nullptr, "Alpha Two", "2/2", "1/1"));
+    QVERIFY(taggedAudio(betaOnePath, nullptr, "Beta One", "1/2", "1/1"));
+    QVERIFY(taggedAudio(betaTwoPath, nullptr, "Beta Two", "2/2", "1/1"));
+
+    QCOMPARE(sqlite3_auto_extension(instrument), SQLITE_OK);
+    const QScopeGuard untrace([] { sqlite3_cancel_auto_extension(instrument); });
+
+    const auto factory = [] { return new RuntimeTest::InertPlayback; };
+    NavigationFixture desktop(factory, RuntimeHost::Mode::Threaded);
+    QVERIFY(desktop.start({}, 10000, &generation));
+    desktop.client()->post([root = media.path()](AppCore &core) { core.database()->saveScanRoot(scanRoot(root)); });
+    QVERIFY(desktop.drain());
+    QVERIFY(awaitScan(desktop, media.path()));
+
+    const auto makeItem = [&](const QString &filePath, const QString &title) {
+        PlaylistItem value;
+        value.titleSnapshot = title;
+        value.addedAt = 1704067200;
+        const auto core = domain::CoreStore::open(*corePath);
+        if (core) {
+            if (const auto pick = core->ratingSelection(QFile::encodeName(filePath).toStdString()); pick && *pick) {
+                value.recordingId = QString::fromStdString((**pick).recording);
+                value.boundSourceId = QString::fromStdString((**pick).file);
+            }
+        }
+        return value;
+    };
+    const auto alphaOne = makeItem(alphaOnePath, u"Alpha One"_s);
+    const auto alphaTwo = makeItem(alphaTwoPath, u"Alpha Two"_s);
+    const auto betaOne = makeItem(betaOnePath, u"Beta One"_s);
+    const auto betaTwo = makeItem(betaTwoPath, u"Beta Two"_s);
+    QVERIFY(!alphaOne.recordingId.isEmpty() && !alphaTwo.recordingId.isEmpty()
+            && !betaOne.recordingId.isEmpty() && !betaTwo.recordingId.isEmpty());
+
+    const auto createCorePlaylist = [&](const char *name, const std::vector<PlaylistItem> &items,
+                                        QString &playlistIdOut, QStringList &occIdsOut) {
+        std::vector<domain::PlaylistOccurrenceInput> inputs;
+        inputs.reserve(items.size());
+        for (const auto &it : items) inputs.push_back(LocalCatalogue::playlistInput(it));
+        QObject ctx;
+        bool done = false;
+        QString err;
+        desktop.client()->submitPlaylist(&ctx, {domain::CreatePlaylist{name, {}, "manual", "private",
+            false, false, std::move(inputs)}},
+            [&](QString pid, QStringList rows, QString failure) {
+                playlistIdOut = std::move(pid);
+                occIdsOut = std::move(rows);
+                err = std::move(failure);
+                done = true;
+            });
+        QVERIFY(QTest::qWaitFor([&] { return done; }, 10000));
+        QVERIFY2(err.isEmpty(), qPrintable(err));
+        QVERIFY(!playlistIdOut.isEmpty());
+    };
+
+    QString gammaId, betaId, alphaId;
+    QStringList gammaOccs, betaOccs, alphaOccs;
+    createCorePlaylist("Gamma", {alphaOne}, gammaId, gammaOccs);
+    createCorePlaylist("Beta", {betaOne, betaTwo}, betaId, betaOccs);
+    createCorePlaylist("Alpha", {alphaOne, alphaTwo}, alphaId, alphaOccs);
+    QCOMPARE(gammaOccs.size(), 1);
+    QCOMPARE(betaOccs.size(), 2);
+    QCOMPARE(alphaOccs.size(), 2);
+
+    qint64 gammaRid = 0;
+    QByteArray savedGammaHeader;
+    QByteArray savedGammaOccBody;
+    const auto mutateCoreDb = [&](const std::function<bool(sqlite3 *)> &fn) {
+        sqlite3 *db = nullptr;
+        if (sqlite3_open_v2(QFile::encodeName(coreFile).constData(), &db, SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK) {
+            if (db) sqlite3_close(db);
+            return false;
+        }
+        const QScopeGuard close([&] { sqlite3_close(db); });
+        sqlite3_busy_timeout(db, 5000);
+        return fn(db);
+    };
+    QVERIFY(mutateCoreDb([&](sqlite3 *db) {
+        sqlite3_stmt *stmt = nullptr;
+        if (sqlite3_prepare_v2(db,
+                "SELECT p.playlist_rid, p.header FROM identity i JOIN playlist p ON p.playlist_rid=i.rid WHERE i.public_id=?1",
+                -1, &stmt, nullptr) != SQLITE_OK) return false;
+        const QScopeGuard fin([&] { sqlite3_finalize(stmt); });
+        const QByteArray gid = gammaId.toUtf8();
+        sqlite3_bind_text(stmt, 1, gid.constData(), -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(stmt) != SQLITE_ROW) return false;
+        gammaRid = sqlite3_column_int64(stmt, 0);
+        savedGammaHeader = QByteArray(static_cast<const char *>(sqlite3_column_blob(stmt, 1)),
+                                      sqlite3_column_bytes(stmt, 1));
+        return gammaRid > 0 && !savedGammaHeader.isEmpty();
+    }));
+    QVERIFY(mutateCoreDb([&](sqlite3 *db) {
+        sqlite3_stmt *stmt = nullptr;
+        if (sqlite3_prepare_v2(db, "SELECT body FROM occurrence WHERE playlist_rid=?1 AND current=1 LIMIT 1",
+                -1, &stmt, nullptr) != SQLITE_OK) return false;
+        const QScopeGuard fin([&] { sqlite3_finalize(stmt); });
+        sqlite3_bind_int64(stmt, 1, gammaRid);
+        if (sqlite3_step(stmt) != SQLITE_ROW) return false;
+        savedGammaOccBody = QByteArray(static_cast<const char *>(sqlite3_column_blob(stmt, 0)),
+                                       sqlite3_column_bytes(stmt, 0));
+        return !savedGammaOccBody.isEmpty();
+    }));
+    const auto setGammaOccurrenceBody = [&](const QByteArray &blob) {
+        return mutateCoreDb([&](sqlite3 *db) {
+            sqlite3_stmt *stmt = nullptr;
+            if (sqlite3_prepare_v2(db, "UPDATE occurrence SET body=?1 WHERE playlist_rid=?2 AND current=1",
+                    -1, &stmt, nullptr) != SQLITE_OK) return false;
+            const QScopeGuard fin([&] { sqlite3_finalize(stmt); });
+            sqlite3_bind_blob(stmt, 1, blob.constData(), static_cast<int>(blob.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_int64(stmt, 2, gammaRid);
+            return sqlite3_step(stmt) == SQLITE_DONE;
+        });
+    };
+    const auto setGammaHeader = [&](const QByteArray &blob) {
+        return mutateCoreDb([&](sqlite3 *db) {
+            sqlite3_stmt *stmt = nullptr;
+            if (sqlite3_prepare_v2(db, "UPDATE playlist SET header=?1 WHERE playlist_rid=?2",
+                    -1, &stmt, nullptr) != SQLITE_OK) return false;
+            const QScopeGuard fin([&] { sqlite3_finalize(stmt); });
+            sqlite3_bind_blob(stmt, 1, blob.constData(), static_cast<int>(blob.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_int64(stmt, 2, gammaRid);
+            return sqlite3_step(stmt) == SQLITE_DONE;
+        });
+    };
+    const QScopeGuard restoreCorrupt([&] {
+        setGammaHeader(savedGammaHeader);
+        setGammaOccurrenceBody(savedGammaOccBody);
+    });
+
+    // Corrupt Gamma's occurrence body before opening Playlists: header-only
+    // selector loading must succeed for all 3 headers and load Alpha's items
+    // without touching Gamma's occurrences.
+    QVERIFY(setGammaOccurrenceBody(QByteArray("\xff", 1)));
+
+    desktop.showWindow();
+    desktop.window()->resize(960, 480);
+    QVERIFY(triggerShortcut(desktop.window(), u"5"_s));
+    auto *playlistView = desktop.window()->findChild<PlaylistView *>();
+    QVERIFY(playlistView);
+    auto *playlistList = playlistView->findChild<QListWidget *>(u"PlaylistList"_s);
+    auto *itemTable = playlistView->findChild<QTableView *>(u"PlaylistItemTable"_s);
+    auto *header = playlistView->findChild<QLabel *>(u"PlaylistHeader"_s);
+    QVERIFY(playlistList && itemTable && header);
+
+    QTRY_COMPARE(playlistList->count(), 3);
+    QCOMPARE(playlistList->item(0)->text(), u"Alpha"_s);
+    QCOMPARE(playlistList->item(1)->text(), u"Beta"_s);
+    QCOMPARE(playlistList->item(2)->text(), u"Gamma"_s);
+    QTRY_COMPARE(itemTable->model()->rowCount(), 2);
+    QCOMPARE(itemTable->model()->index(0, 1).data().toString(), u"Alpha One"_s);
+    QCOMPARE(itemTable->model()->index(1, 1).data().toString(), u"Alpha Two"_s);
+    QTRY_VERIFY(header->isHidden());
+
+    // A selector reload fetches headers only and then queries editor rows for
+    // only the active playlist (1 query, not 3).
+    playlistEditorRowQueries = 0;
+    QSignalSpy reloadedSpy(playlistView, &PlaylistView::viewSettingsChanged);
+    playlistView->reloadPlaylists();
+    QTRY_VERIFY(reloadedSpy.count() >= 1 && playlistEditorRowQueries.load() >= 1);
+    QCOMPARE(playlistEditorRowQueries.load(), 1);
+
+    // Switching to Beta loads only Beta's items on demand.
+    playlistEditorRowQueries = 0;
+    playlistList->setCurrentRow(1);
+    QTRY_COMPARE(itemTable->model()->rowCount(), 2);
+    QTRY_COMPARE(itemTable->model()->index(0, 1).data().toString(), u"Beta One"_s);
+    QCOMPARE(itemTable->model()->index(1, 1).data().toString(), u"Beta Two"_s);
+    QCOMPARE(playlistEditorRowQueries.load(), 1);
+
+    // Edits invalidate stale items and reflect the updated order after reload.
+    itemTable->selectRow(1);
+    playlistView->moveCurrentItemUp();
+    QTRY_COMPARE(itemTable->model()->index(0, 1).data().toString(), u"Beta Two"_s);
+    QCOMPARE(itemTable->model()->index(1, 1).data().toString(), u"Beta One"_s);
+
+    // selectCoreOccurrence switches playlists lazily and selects the target row
+    // after items finish loading, both across playlists and on the current one.
+    const auto rowIdentity = [itemTable](int row) {
+        return itemTable->model()->index(row, 0).data(TableViewState::IdentityRole).toString();
+    };
+    playlistView->selectCoreOccurrence(alphaId, alphaOccs.at(1));
+    QTRY_COMPARE(playlistView->corePlaylistId(playlistView->currentPlaylistId()), alphaId);
+    QTRY_COMPARE(itemTable->model()->rowCount(), 2);
+    QTRY_COMPARE(rowIdentity(itemTable->currentIndex().row()), alphaOccs.at(1));
+
+    playlistView->selectCoreOccurrence(alphaId, alphaOccs.at(0));
+    QTRY_COMPARE(rowIdentity(itemTable->currentIndex().row()), alphaOccs.at(0));
+
+    // selectForDemo waits for lazy Core items before focusing the matched track.
+    playlistView->selectForDemo(u"Beta"_s, u"Beta One"_s);
+    QTRY_COMPARE(playlistView->corePlaylistId(playlistView->currentPlaylistId()), betaId);
+    QTRY_COMPARE(itemTable->model()->rowCount(), 2);
+    QTRY_COMPARE(itemTable->currentIndex().row(), 1);
+    QCOMPARE(itemTable->model()->index(1, 1).data().toString(), u"Beta One"_s);
+
+    // Multi-select Play and Add to queue stay enabled and load unloaded Core
+    // playlists sequentially on demand (Alpha is not cached while Beta is active).
+    playlistList->clearSelection();
+    playlistList->item(0)->setSelected(true);
+    playlistList->item(1)->setSelected(true);
+    const auto triggerMultiMenuAction = [&](const QString &actionText) {
+        bool sawPlay = false, sawQueue = false, sawPlayNext = false, triggered = false;
+        QTimer::singleShot(0, [&] {
+            auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+            if (!menu) return;
+            for (QAction *action : menu->actions()) {
+                if (action->text() == u"Play"_s) sawPlay = action->isEnabled();
+                if (action->text() == u"Add to queue"_s) sawQueue = action->isEnabled();
+                if (action->text() == u"Play next"_s) sawPlayNext = action->isEnabled();
+                if (action->text() == actionText && action->isEnabled()) {
+                    triggered = true;
+                    action->trigger();
+                }
+            }
+            menu->close();
+        });
+        const QRect rect = playlistList->visualItemRect(playlistList->item(0));
+        QMetaObject::invokeMethod(playlistList, "customContextMenuRequested",
+                                  Qt::DirectConnection, Q_ARG(QPoint, rect.center()));
+        return sawPlay && sawQueue && sawPlayNext && triggered;
+    };
+
+    QSignalSpy corePlaySpy(playlistView, &PlaylistView::corePlayRequested);
+    QVERIFY(triggerMultiMenuAction(u"Play"_s));
+    QTRY_COMPARE(corePlaySpy.count(), 1);
+    const auto playedTracks = qvariant_cast<QVector<Track>>(corePlaySpy.first().at(0));
+    QCOMPARE(playedTracks.size(), 4);
+    QCOMPARE(playedTracks.at(0).title, u"Alpha One"_s);
+    QCOMPARE(playedTracks.at(1).title, u"Alpha Two"_s);
+    QCOMPARE(playedTracks.at(2).title, u"Beta Two"_s);
+    QCOMPARE(playedTracks.at(3).title, u"Beta One"_s);
+    QCOMPARE(corePlaySpy.first().at(2).toLongLong(), 0);
+
+    QSignalSpy coreQueueSpy(playlistView, &PlaylistView::coreQueueRequested);
+    QVERIFY(triggerMultiMenuAction(u"Add to queue"_s));
+    QTRY_COMPARE(coreQueueSpy.count(), 1);
+    const auto queuedTracks = qvariant_cast<QVector<Track>>(coreQueueSpy.first().at(0));
+    QCOMPARE(queuedTracks.size(), 4);
+    QCOMPARE(coreQueueSpy.first().at(1).toBool(), false);
+    QCOMPARE(coreQueueSpy.first().at(2).toBool(), false);
+
+    // Selecting Gamma triggers a reloadItems failure: error must appear visibly
+    // in m_header and playlistNotice, then clear on the next successful load.
+    QSignalSpy notices(playlistView, &PlaylistView::playlistNotice);
+    playlistList->setCurrentRow(2);
+    QTRY_VERIFY(!notices.isEmpty());
+    const QString itemError = notices.last().first().toString();
+    QVERIFY(!itemError.isEmpty());
+    QVERIFY(!header->isHidden());
+    QVERIFY(header->isVisible());
+    QCOMPARE(header->text(), itemError);
+    QCOMPARE(itemTable->model()->rowCount(), 0);
+
+    playlistList->setCurrentRow(0);
+    QTRY_COMPARE(itemTable->model()->rowCount(), 2);
+    QTRY_VERIFY(header->isHidden());
+
+    // Simulated reloadPlaylists failure surfaces visibly in m_header and
+    // playlistNotice, then clears once the store recovers and reloads.
+    QVERIFY(setGammaHeader(QByteArray("\xff", 1)));
+    notices.clear();
+    playlistView->reloadPlaylists();
+    QTRY_VERIFY(!notices.isEmpty());
+    const QString selectorError = notices.last().first().toString();
+    QVERIFY(!selectorError.isEmpty());
+    QVERIFY(!header->isHidden());
+    QVERIFY(header->isVisible());
+    QCOMPARE(header->text(), selectorError);
+
+    QVERIFY(setGammaHeader(savedGammaHeader));
+    QVERIFY(setGammaOccurrenceBody(savedGammaOccBody));
+    playlistView->reloadPlaylists();
+    QTRY_VERIFY(header->isHidden());
+    QTRY_COMPARE(itemTable->model()->rowCount(), 2);
+    playlistList->setCurrentRow(2);
+    QTRY_COMPARE(itemTable->model()->rowCount(), 1);
+
     QVERIFY(desktop.shutdown());
 }
 

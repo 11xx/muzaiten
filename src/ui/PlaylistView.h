@@ -286,6 +286,11 @@ private:
     void populatePlaylists();
     void showCachedItems();
     bool usesCorePlaylists() const;
+    bool hasFreshCoreItems(qint64 playlistId) const;
+    void loadCorePlaylistTracks(const QVector<qint64> &playlistIds,
+                                std::function<void(QVector<Track>)> done);
+    void setLoadError(const QString &message);
+    void clearLoadError();
     void addPlaylistImportAction(QMenu &menu);
     void importPortableData();
     void importIntoCurrentPlaylist();
@@ -302,10 +307,15 @@ private:
     QObject *m_selectorContext = nullptr;
     quint64 m_selectorRevision = 0;
     quint64 m_itemsRevision = 0;
+    bool m_selectorLoading = false;
+    bool m_coreItemsStale = false;
     bool m_writePending = false;
     CoreClient *m_coreClient = nullptr;
     bool m_coreWritePending = false;
     std::function<void()> m_afterSelectorReload;
+    qint64 m_afterItemsPlaylistId = 0;
+    std::function<void()> m_afterItemsReload;
+    QString m_loadError;
     QHash<qint64, Playlist> m_playlists;
     QVector<Playlist> m_playlistOrder;
     QHash<qint64, QVector<PlaylistItem>> m_playlistItems;
