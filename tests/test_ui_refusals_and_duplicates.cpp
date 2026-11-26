@@ -34,6 +34,7 @@
 #include <QMenu>
 #include <QPushButton>
 #include <QScopeGuard>
+#include <QShortcut>
 #include <QTableView>
 #include <QTableWidget>
 #include <QTemporaryDir>
@@ -269,6 +270,7 @@ private slots:
     void supersededRequestDoesNotOverwriteOrFlashError();
     void unrelatedIoAndMalformedFaultsRetainDistinctClassification();
     void failedTrackFlagLoadKeepsPlayWorkingAndShowsUnknownNotFalse();
+    void wiredMusicExplorerTrackRefusalAndDuplicatePinBusyBurst();
 };
 
 void TestUiRefusalsAndDuplicates::coreDuplicateCopiesLoadPinUnpinAndMovedFileReopen()
@@ -1115,6 +1117,91 @@ void TestUiRefusalsAndDuplicates::failedTrackFlagLoadKeepsPlayWorkingAndShowsUnk
     QCOMPARE(recoveredSnap.noLearnText, u"Don't learn from this"_s);
     QVERIFY(recoveredSnap.noLearnCheckable);
     QCOMPARE(recoveredSnap.noLearnState, u"false"_s);
+
+    QVERIFY(desktop.shutdown());
+}
+
+void TestUiRefusalsAndDuplicates::wiredMusicExplorerTrackRefusalAndDuplicatePinBusyBurst()
+{
+    QTemporaryDir state, media;
+    QVERIFY(state.isValid() && media.isValid());
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+    qunsetenv("MUZAITEN_STORE_GENERATION");
+
+    const auto stores = StoreGeneration::select();
+    const auto generation = domain::GenerationId::mint();
+    QVERIFY(initializePair(stores.profile(), generation));
+
+    const QString copyA = media.filePath(u"a.wav"_s);
+    const QString copyB = media.filePath(u"b.wav"_s);
+    QVERIFY(writeTaggedWav(copyA, "Track One", "Explorer Artist", "Explorer Album", 44100, 2, 16, 0x31, "Vinyl"));
+    QVERIFY(writeTaggedWav(copyB, "Track One", "Explorer Artist", "Explorer Album", 44100, 2, 16, 0x31, "CD"));
+
+    NavigationFixture desktop([] { return new RuntimeTest::InertPlayback; }, RuntimeHost::Mode::Threaded);
+    QVERIFY2(desktop.start({}, 10000, &generation), qPrintable(desktop.startupError()));
+    QVERIFY(awaitScan(desktop, media.path()));
+
+    const QString featuresPath = stores.features();
+    writeSchema5Features(featuresPath, 19, {copyA, copyB});
+
+    desktop.showWindow();
+    auto *artists = desktop.window()->findChild<ArtistSidebar *>(u"MainArtistSidebar"_s);
+    QVERIFY(artists != nullptr);
+    QTRY_COMPARE(artists->rowCount(), 1);
+
+    // Switch to Music Explorer through MainWindow's wired shortcut so the real
+    // MainWindow::ensureMusicExplorerView track result provider is exercised.
+    bool triggered = false;
+    for (auto *shortcut : desktop.window()->findChildren<QShortcut *>()) {
+        if (shortcut->key() == QKeySequence(u"2"_s) && shortcut->isEnabled()) {
+            shortcut->activated();
+            triggered = true;
+            break;
+        }
+    }
+    QVERIFY(triggered);
+    auto *explorer = desktop.window()->findChild<MusicExplorerView *>();
+    QVERIFY(explorer != nullptr);
+    QTRY_COMPARE(explorer->rowCount(), 1);
+
+    auto *trackBanner = explorer->findChild<ReadFailureBanner *>(u"MusicExplorerTrackFailureBanner"_s);
+    QVERIFY(trackBanner != nullptr);
+
+    // Shrink the directory/track-list memory budget so the wired localCatalogue
+    // track read fails with BudgetRefused instead of throwing bad_function_call.
+    auto small = desktop.reader()->readBudgets();
+    small.directoryMemoryBytes = 16;
+    desktop.reader()->setReadBudgets(small);
+
+    explorer->setCurrentRow(0);
+    explorer->expandCurrentAlbum(false);
+    QTRY_VERIFY(trackBanner->hasError());
+    QCOMPARE(trackBanner->error().kind, Async::ErrorKind::BudgetRefused);
+    QCOMPARE(explorer->trackRowCount(), 0);
+
+    // Restore budgets and recover via the inline Retry button.
+    desktop.reader()->setReadBudgets(LibraryReader::ReadBudgets{});
+    trackBanner->retryButton()->click();
+    QTRY_VERIFY(!trackBanner->hasError());
+    QTRY_VERIFY(explorer->trackRowCount() >= 1);
+
+    // Trigger rapid pin bursts exceeding DomainCoordinator::maxPending (16) so
+    // any synchronous Busy rejection in AppCore::editContentGroupPin delivers
+    // its reply cleanly without invoking a moved-from callback.
+    constexpr int burstCount = 24;
+    int completed = 0;
+    int succeeded = 0;
+    QObject requester;
+    for (int i = 0; i < burstCount; ++i) {
+        const QString target = (i % 2 == 0) ? copyA : copyB;
+        desktop.client()->editContentGroupPin(&requester, 19, target,
+            [&](Async::Result<bool> result) {
+                ++completed;
+                if (result.ok() && *result.value) ++succeeded;
+            });
+    }
+    QTRY_COMPARE_WITH_TIMEOUT(completed, burstCount, 15000);
+    QVERIFY(succeeded >= 1);
 
     QVERIFY(desktop.shutdown());
 }

@@ -2450,8 +2450,9 @@ MusicExplorerView *MainWindow::ensureMusicExplorerView()
             const QString musicDir = mpdMusicDirectory();
             const auto key = album.selectionKey();
             const auto artistKey = album.browseId.isEmpty() ? artist : m_currentArtist;
-            const auto finishOk = [this, key, artistKey, context, done = std::move(done)](
-                                      Async::RequestId request, Async::Revision revision, QVector<Track> tracks) mutable {
+            const auto finishOk = [this, key, artistKey, context](
+                                      const std::function<void(Async::Result<QVector<Track>>)> &replyCallback,
+                                      Async::RequestId request, Async::Revision revision, QVector<Track> tracks) {
                 m_ratingSyncController->applyOptimisticRatings(tracks);
                 if (!browsingLocalCatalogue()) loadTrackAnnotations(tracks, context);
                 Async::Result<QVector<Track>> reply;
@@ -2459,7 +2460,7 @@ MusicExplorerView *MainWindow::ensureMusicExplorerView()
                 reply.revision = revision;
                 reply.status = Async::Status::Ok;
                 reply.value = std::move(tracks);
-                done(std::move(reply));
+                if (replyCallback) replyCallback(std::move(reply));
                 const bool revealHere = m_pendingRevealMusicExplorer
                     && !m_pendingRevealPath.isEmpty()
                     && m_musicExplorerView != nullptr
@@ -2477,15 +2478,16 @@ MusicExplorerView *MainWindow::ensureMusicExplorerView()
                 const auto revision = ++m_readRevisions[context];
                 const auto epoch = m_catalogueEpoch;
                 m_libraryReader->localCatalogue(context, revision, std::move(query),
-                    [this, context, revision, epoch, finishOk = std::move(finishOk), done](Async::Result<LibraryReader::CatalogueRows> result) mutable {
+                    [this, context, revision, epoch, finishOk, done = std::move(done)](Async::Result<LibraryReader::CatalogueRows> result) mutable {
                         if (epoch != m_catalogueEpoch || !browsingLocalCatalogue()
                             || revision != m_readRevisions.value(context)) {
                             return;
                         }
                         if (result.ok()) {
-                            finishOk(result.request, result.revision, std::move(result.value->tracks));
+                            finishOk(done, result.request, result.revision, std::move(result.value->tracks));
                             return;
                         }
+                        if (!done) return;
                         Async::Result<QVector<Track>> forwarded;
                         forwarded.request = result.request;
                         forwarded.revision = result.revision;
@@ -2497,13 +2499,13 @@ MusicExplorerView *MainWindow::ensureMusicExplorerView()
                 const auto revision = ++m_readRevisions[context];
                 m_libraryReader->read(context, revision, [artist, title, mpd, musicDir](LibraryReader::Stores &stores) {
                     return mpd ? stores.mpdTracksForArtist(artist, musicDir, {title}) : stores.library.tracksForArtist(artist, title);
-                }, [this, context, revision, finishOk = std::move(finishOk), done](Async::Result<QVector<Track>> result) mutable {
+                }, [this, context, revision, finishOk, done = std::move(done)](Async::Result<QVector<Track>> result) mutable {
                     if (revision != m_readRevisions.value(context)) return;
                     if (result.ok()) {
-                        finishOk(result.request, result.revision, std::move(*result.value));
+                        finishOk(done, result.request, result.revision, std::move(*result.value));
                         return;
                     }
-                    done(std::move(result));
+                    if (done) done(std::move(result));
                 });
             }
         });

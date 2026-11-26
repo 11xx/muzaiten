@@ -3287,11 +3287,12 @@ void AppCore::editContentGroupPin(qint64 groupId, const QString &path, QObject *
     const auto commandId = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
     const auto submitted = m_catalogueOwner->submit(requester,
         muzaiten::domain::CoreCommand{commandId, std::move(edit), {}},
-        [reply = std::move(reply)](CoreResult<CoreCommandOutcome> saved) {
+        [reply](CoreResult<CoreCommandOutcome> saved) {
+            if (!reply) return;
             if (!saved) reply(std::unexpected(saved.error()));
             else reply({});
         });
-    if (!submitted) reply(std::unexpected(submitted.error()));
+    if (!submitted && reply) reply(std::unexpected(submitted.error()));
 }
 
 std::optional<muzaiten::domain::CorePath> AppCore::selectedCorePath() const
