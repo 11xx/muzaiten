@@ -1801,15 +1801,17 @@ bool PlaybackWitnesses::visitOriginal(CoreStore &core, std::string_view recordin
             const auto witness = storedFileWitness(row, 1,
                 {row.integer(5), row.integer(6), static_cast<int>(row.integer(7))});
             if (!witness) return false;
+            const auto live = directMediaWitness(path);
+            if (live != witness) return false;
             const auto duration = row.integer(8);
             bool found = false;
             requireRead(core.visitCapturedLocalFile(path, *witness, [&](const LocalDirectoryFile &capture) {
                 if (duration > 0 && !durationsAgree(duration, capture.durationMs)) return;
-                if (directMediaWitness(path) != witness || !acceptedFileBinding(core, file, recording) ||
+                if (!acceptedFileBinding(core, file, recording) ||
                     fileLocator(core, file) != locator(path)) return;
                 found = true;
                 visit(capture);
-            }));
+            }, *live));
             return found;
         };
         return (m_hasAutomatic && verify("witness")) || (m_hasReviewed && verify("reviewed_witness"));

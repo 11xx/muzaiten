@@ -20,6 +20,8 @@ using PublishedSources = std::atomic<std::shared_ptr<const SourceIndex>>;
 std::optional<IndexedRecordingSources> readSourceGroup(const Database &db, std::string_view canonical);
 void visitSourceGroups(const Database &db, const std::function<void(IndexedRecordingSources)> &visit,
     const std::function<bool()> &cancelled);
+void visitManagedLocalSourceGroups(const Database &db, const std::function<void(IndexedRecordingSources)> &visit,
+    const std::function<bool()> &cancelled);
 
 class SourceIndexWriter {
 public:

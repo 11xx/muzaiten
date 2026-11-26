@@ -361,6 +361,93 @@ void visitSourceGroups(const Database &db, const std::function<void(IndexedRecor
     }
 }
 
+void visitManagedLocalSourceGroups(const Database &db, const std::function<void(IndexedRecordingSources)> &visit,
+    const std::function<bool()> &cancelled)
+{
+    if (!Query(db, "SELECT 1 FROM ops_file_placement WHERE present=1 AND pending=0 LIMIT 1").next())
+        return;
+    const bool hasSameAs = Query(db, "SELECT 1 FROM alias WHERE relation='same-as' LIMIT 1").next();
+    // Resolve canonical source groups reachable from present captured local
+    // placements so non-present bridged rows are never scanned or decoded.
+    const char *sql = hasSameAs ? R"(
+        WITH bound_target(to_rid) AS (
+            SELECT DISTINCT k.to_rid
+            FROM ops_file_root r
+            CROSS JOIN ops_file_placement p ON p.root=r.root
+            CROSS JOIN link_key k ON k.from_rid=p.file_rid AND k.relation='file-of'
+            CROSS JOIN ops_file_capture c ON c.file_rid=p.file_rid
+            WHERE p.present=1 AND p.pending=0
+              AND k.state=3 AND k.to_rid IS NOT NULL
+              AND c.byte_size=p.byte_size
+              AND c.mtime_seconds=p.mtime_seconds
+              AND c.mtime_nanoseconds IS p.mtime_nanoseconds
+              AND NOT EXISTS (SELECT 1 FROM ops_file_root_unavailable u WHERE u.root=r.root)
+              AND NOT EXISTS (SELECT 1 FROM ops_file_failure f WHERE f.file_rid=p.file_rid AND f.version=p.version)
+        ),
+        bound_recording(rec_rid) AS (
+            SELECT b.to_rid
+            FROM bound_target b
+            JOIN identity i ON i.rid=b.to_rid
+            WHERE i.public_id>='recording_' AND i.public_id<'recording`'
+            UNION
+            SELECT pr.to_rid
+            FROM bound_target b
+            LEFT JOIN alias ta ON ta.relation='same-as' AND ta.member_rid=b.to_rid
+            LEFT JOIN alias tm ON tm.relation='same-as' AND tm.canon_rid=ta.canon_rid
+            JOIN track t ON t.track_rid=COALESCE(tm.member_rid, b.to_rid)
+            JOIN link_key pr ON pr.from_rid=t.track_rid AND pr.relation='plays-recording'
+                AND pr.state=3 AND pr.to_rid IS NOT NULL
+        ),
+        canonical_recording(public_id) AS (
+            SELECT DISTINCT i.public_id
+            FROM bound_recording r
+            LEFT JOIN alias ra ON ra.relation='same-as' AND ra.member_rid=r.rec_rid
+            JOIN identity i ON i.rid=COALESCE(ra.canon_rid, r.rec_rid)
+        )
+        SELECT g.canonical, g.body
+        FROM canonical_recording cr
+        JOIN ops_source_group g ON g.canonical=cr.public_id
+        ORDER BY g.canonical
+    )" : R"(
+        WITH bound_target(to_rid) AS (
+            SELECT DISTINCT k.to_rid
+            FROM ops_file_root r
+            CROSS JOIN ops_file_placement p ON p.root=r.root
+            CROSS JOIN link_key k ON k.from_rid=p.file_rid AND k.relation='file-of'
+            CROSS JOIN ops_file_capture c ON c.file_rid=p.file_rid
+            WHERE p.present=1 AND p.pending=0
+              AND k.state=3 AND k.to_rid IS NOT NULL
+              AND c.byte_size=p.byte_size
+              AND c.mtime_seconds=p.mtime_seconds
+              AND c.mtime_nanoseconds IS p.mtime_nanoseconds
+              AND NOT EXISTS (SELECT 1 FROM ops_file_root_unavailable u WHERE u.root=r.root)
+              AND NOT EXISTS (SELECT 1 FROM ops_file_failure f WHERE f.file_rid=p.file_rid AND f.version=p.version)
+        ),
+        bound_recording(rec_rid) AS (
+            SELECT b.to_rid
+            FROM bound_target b
+            JOIN identity i ON i.rid=b.to_rid
+            WHERE i.public_id>='recording_' AND i.public_id<'recording`'
+            UNION
+            SELECT pr.to_rid
+            FROM bound_target b
+            JOIN track t ON t.track_rid=b.to_rid
+            JOIN link_key pr ON pr.from_rid=t.track_rid AND pr.relation='plays-recording'
+                AND pr.state=3 AND pr.to_rid IS NOT NULL
+        )
+        SELECT g.canonical, g.body
+        FROM bound_recording r
+        JOIN identity i ON i.rid=r.rec_rid
+        JOIN ops_source_group g ON g.canonical=i.public_id
+        ORDER BY g.canonical
+    )";
+    Query rows(db, sql);
+    while (rows.next()) {
+        checkCancelled(cancelled);
+        visit(decodeGroup(rows.text(0), rows.bytes(1)));
+    }
+}
+
 void SourceIndexWriter::publish(std::shared_ptr<PublishedSources> published, const std::function<bool()> &cancelled)
 {
     using Data = SourceIndex::Data;

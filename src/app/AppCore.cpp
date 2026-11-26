@@ -276,7 +276,8 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     } catch (const StoreGeneration::Refusal &failure) {
         StartupStorage::fail(QStringLiteral("profile"), failure.path, QString::fromUtf8(failure.what()));
     }
-    const auto health = StartupStorage::inspect(m_stores, !scanner);
+    std::unique_ptr<FeatureStore> inspectedFeatures;
+    const auto health = StartupStorage::inspect(m_stores, !scanner, &inspectedFeatures);
     if (!health.ok()) throw StartupStorage::Failure(health);
     if (selected)
         m_selectedHistory = std::make_shared<muzaiten::domain::HistoryPath>(*selected);
@@ -333,7 +334,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     AppPaths::writeDefaultConfigIfMissing(m_stores.runtimeProfile());
     m_radioProfileStore.load(m_database->setting(QStringLiteral("radio.scoringWeights")).toUtf8());
 
-    m_features = std::make_unique<FeatureStore>(featuresPath());
+    m_features = inspectedFeatures ? std::move(inspectedFeatures) : std::make_unique<FeatureStore>(featuresPath());
     if (QFileInfo::exists(featuresPath()) && !m_features->isOpen()) {
         m_storageWarnings.append(QStringLiteral("Analysis features unavailable: %1").arg(featuresPath()));
     }
@@ -970,7 +971,8 @@ void AppCore::initializeScrobbleDelivery()
             const auto &home = m_stores.profile();
             if (m_selectedHistory) {
                 const auto source = QDir(home.data).filePath(QStringLiteral("library.sqlite"));
-                m_retainedScrobbles = LegacySource::readOriginalScrobbleSettings(source, bridge->cache);
+                const auto settingsCache = QDir(bridge->state).filePath(QStringLiteral(".legacy-scrobble-settings.cache"));
+                m_retainedScrobbles = LegacySource::readOriginalScrobbleSettings(source, bridge->cache, settingsCache);
                 // On ordinary adopted profiles, ExtensionHost runs on home and owns the
                 // shared ExtensionSecrets instance; only isolated roots need a separate one.
                 if (!home.root.isEmpty()) {

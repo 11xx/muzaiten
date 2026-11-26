@@ -29,7 +29,8 @@ public:
     IdentifierLookup identifier(std::string_view key);
     SubjectIdentifiers subjectIdentifiers(std::string_view subject);
     MetadataView metadataView(std::string_view subject);
-    MetadataView exactCatalogueMetadata(std::string_view subject);
+    MetadataView exactCatalogueMetadata(std::string_view subject,
+        const musicdata::Value *preloadedEntity = nullptr);
     std::vector<RecordingSource> recordingSources(std::string_view recording);
     std::vector<RecordingSource> ratingFiles(std::string_view recording);
     PreferredIdentifier preferred(std::string_view subject, std::span<const std::string> namespaces,
@@ -58,7 +59,8 @@ private:
     using TrackBindings = std::map<std::string, std::vector<std::string>>;
     TrackBindings playTracks(const AliasGroup &recording);
     SubjectIdentifiers identifiers(const AliasGroup &group, const TrackBindings &tracks);
-    MetadataView metadata(const AliasGroup &group, bool catalogueOnly = false);
+    MetadataView metadata(const AliasGroup &group, bool catalogueOnly = false,
+        const musicdata::Value *preloadedCanonical = nullptr);
     std::vector<RecordingSource> sources(const AliasGroup &group, const TrackBindings &tracks,
         bool includeUnacceptedFiles = false);
     IdentifierLookup lookupIdentifier(std::string_view normalized, bool observationsAndCandidates);

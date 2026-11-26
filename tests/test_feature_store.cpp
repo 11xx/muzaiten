@@ -30,6 +30,7 @@ private slots:
     void embeddingsAndNeighborsRoundTrip();
     void staleVersionRowsAreHiddenFromScalarReads();
     void untouchedOldStoreServesNoScalars();
+    void openInspectedAndClosedHandleValidAndInvalidStores();
 };
 
 namespace {
@@ -747,6 +748,49 @@ void FeatureStoreTest::untouchedOldStoreServesNoScalars()
     QCOMPARE(status.featured, 2);
     QCOMPARE(status.featuredFresh, 0);
     QCOMPARE(status.featuredStale, 2);
+}
+
+void FeatureStoreTest::openInspectedAndClosedHandleValidAndInvalidStores()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+
+    auto closedStore = FeatureStore::closed();
+    QVERIFY(closedStore != nullptr);
+    QVERIFY(!closedStore->isOpen());
+    QCOMPARE(closedStore->schemaVersion(), -1);
+
+    QString error;
+    const QString validPath = createFixture(temp, FeatureStore::maximumSchemaVersion, &error);
+    QVERIFY2(!validPath.isEmpty(), qPrintable(error));
+
+    QString inspectError;
+    auto opened = FeatureStore::openInspected(validPath, &inspectError);
+    QVERIFY2(inspectError.isEmpty(), qPrintable(inspectError));
+    QVERIFY(opened != nullptr);
+    QVERIFY(opened->isOpen());
+    QCOMPARE(opened->schemaVersion(), FeatureStore::maximumSchemaVersion);
+    QCOMPARE(opened->contentGroupForPath(QStringLiteral("/music/a.flac")), 10);
+
+    const QString corruptPath = temp.filePath(QStringLiteral("corrupt.sqlite"));
+    {
+        QFile bad(corruptPath);
+        QVERIFY(bad.open(QIODevice::WriteOnly));
+        bad.write("not a sqlite database");
+    }
+    inspectError.clear();
+    auto badStore = FeatureStore::openInspected(corruptPath, &inspectError);
+    QVERIFY(badStore != nullptr);
+    QVERIFY(!badStore->isOpen());
+    QVERIFY(!inspectError.isEmpty());
+
+    const QString futurePath = temp.filePath(QStringLiteral("future.sqlite"));
+    QVERIFY2(createFixtureDatabase(futurePath, FeatureStore::maximumSchemaVersion + 1, &error), qPrintable(error));
+    inspectError.clear();
+    auto futureStore = FeatureStore::openInspected(futurePath, &inspectError);
+    QVERIFY(futureStore != nullptr);
+    QVERIFY(!futureStore->isOpen());
+    QVERIFY2(inspectError.contains(QStringLiteral("Unsupported schema version")), qPrintable(inspectError));
 }
 
 QTEST_MAIN(FeatureStoreTest)

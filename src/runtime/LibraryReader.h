@@ -39,6 +39,7 @@ public:
         std::shared_ptr<const muzaiten::domain::HistoryPath> selectedHistory = {};
         ScrobbleDeliveryPath delivery = {};
     };
+    struct CoreCache;
     struct Stores {
         Database &library;
         PlaylistDatabase &playlists;
@@ -47,6 +48,7 @@ public:
         const muzaiten::domain::HistoryPath *selectedHistory = nullptr;
         ScrobbleDeliveryStore *delivery = nullptr;
         const muzaiten::domain::CorePath *selectedCatalogue = nullptr;
+        CoreCache *coreCache = nullptr;
 
         qint64 mpdSourceId() const;
         QVector<Artist> mpdAlbumArtists() const;

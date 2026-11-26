@@ -84,6 +84,28 @@ struct RankedField {
     }
 };
 
+Value cloneValue(const Value &value)
+{
+    return std::visit([](const auto &item) -> Value {
+        using T = std::decay_t<decltype(item)>;
+        if constexpr (std::is_same_v<T, Value::Array>) {
+            Value::Array copy;
+            copy.reserve(item.size());
+            for (const auto &element : item) copy.push_back(cloneValue(element));
+            return Value{std::move(copy)};
+        } else if constexpr (std::is_same_v<T, Value::Map>) {
+            Value::Map copy;
+            copy.reserve(item.size());
+            for (const auto &[k, v] : item) copy.emplace_back(cloneValue(k), cloneValue(v));
+            return Value{std::move(copy)};
+        } else if constexpr (std::is_same_v<T, Tag>) {
+            return Value{Tag{item.number, item.item ? std::make_unique<Value>(cloneValue(*item.item)) : nullptr}};
+        } else {
+            return Value{item};
+        }
+    }, value.data);
+}
+
 }
 
 CoreView::TrackBindings CoreView::playTracks(const AliasGroup &recording)
@@ -368,7 +390,8 @@ void CoreView::prioritizeMetadata(std::span<const MetadataSource> priorities)
     }
 }
 
-MetadataView CoreView::metadata(const AliasGroup &group, bool catalogueOnly)
+MetadataView CoreView::metadata(const AliasGroup &group, bool catalogueOnly,
+    const musicdata::Value *preloadedCanonical)
 {
     // Intern the lineage once, even when its key is large and the observation
     // contributes many fields.
@@ -428,25 +451,37 @@ MetadataView CoreView::metadata(const AliasGroup &group, bool catalogueOnly)
     }
 
     auto heldId = std::string_view(group.canonical);
-    auto held = entity(heldId);
-    if (!held) {
-        for (const auto &member : group.members) {
-            budget.step();
-            if (member == heldId) continue;
-            if ((held = entity(member))) {
-                heldId = member;
-                break;
-            }
-        }
-    }
-    if (held) {
-        for (auto &[field, value] : std::get<Value::Map>(held->data)) {
+    if (preloadedCanonical) {
+        for (const auto &[field, value] : std::get<Value::Map>(preloadedCanonical->data)) {
             budget.step();
             const auto name = asText(field);
             if (name != "identifiers" && isMetadataField(prefix(heldId), name) && !selected.contains(std::string(name))
                 && !std::holds_alternative<std::monostate>(value.data) && !marked(&value)) {
-                result.fields.push_back({std::string(name), std::move(value), MetadataBasis::Entity,
+                result.fields.push_back({std::string(name), cloneValue(value), MetadataBasis::Entity,
                     std::string(heldId), {}});
+            }
+        }
+    } else {
+        auto held = entity(heldId);
+        if (!held) {
+            for (const auto &member : group.members) {
+                budget.step();
+                if (member == heldId) continue;
+                if ((held = entity(member))) {
+                    heldId = member;
+                    break;
+                }
+            }
+        }
+        if (held) {
+            for (auto &[field, value] : std::get<Value::Map>(held->data)) {
+                budget.step();
+                const auto name = asText(field);
+                if (name != "identifiers" && isMetadataField(prefix(heldId), name) && !selected.contains(std::string(name))
+                    && !std::holds_alternative<std::monostate>(value.data) && !marked(&value)) {
+                    result.fields.push_back({std::string(name), std::move(value), MetadataBasis::Entity,
+                        std::string(heldId), {}});
+                }
             }
         }
     }
@@ -469,9 +504,10 @@ MetadataView CoreView::metadataView(std::string_view subject)
     return metadata(aliases(AliasRelation::SameAs, subject));
 }
 
-MetadataView CoreView::exactCatalogueMetadata(std::string_view subject)
+MetadataView CoreView::exactCatalogueMetadata(std::string_view subject,
+    const musicdata::Value *preloadedEntity)
 {
-    return metadata({std::string(subject), {std::string(subject)}, {}}, true);
+    return metadata({std::string(subject), {std::string(subject)}, {}}, true, preloadedEntity);
 }
 
 const AliasGroup &CoreView::sourceGroup(std::string_view recording)

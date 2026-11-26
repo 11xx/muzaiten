@@ -216,7 +216,30 @@ qsizetype textBytes(const QStringList &values)
     return bytes;
 }
 
-BrowseCredits browseCredits(const Value *value, CoreStore &core, QCache<QString, QString> &aliases)
+struct ArtistAliasLookup {
+    LocalArtistAliases preloaded;
+    QCache<QString, QString> fallback;
+
+    ArtistAliasLookup(CoreStore &core, qsizetype budget, const std::function<bool()> &cancelled)
+        : preloaded(requireRead(core.localArtistAliases(static_cast<std::size_t>(budget), cancelled))),
+          fallback(preloaded.complete ? 0 : budget) {}
+
+    QString canonical(std::string_view nativeId, const QString &id, CoreStore &core)
+    {
+        if (preloaded.complete && nativeId.starts_with("artist_")) {
+            const auto found = preloaded.canonical.find(nativeId);
+            return found == preloaded.canonical.end() ? id : displayText(found->second);
+        }
+        if (const auto *cached = fallback.object(id)) return *cached;
+        auto resolved = displayText(requireRead(core.localArtistCanonical(nativeId)));
+        if (resolved == id) resolved = id;
+        const auto cost = mapNodeOverhead + sizeof(QString) + textBytes(id) + textBytes(resolved);
+        fallback.insert(id, new QString(resolved), cost);
+        return resolved;
+    }
+};
+
+BrowseCredits browseCredits(const Value *value, CoreStore &core, ArtistAliasLookup &aliases)
 {
     BrowseCredits result;
     QString join;
@@ -229,13 +252,7 @@ BrowseCredits browseCredits(const Value *value, CoreStore &core, QCache<QString,
             const auto held = requireRead(core.find(nativeId));
             if (held) name = displayText(textMember(musicdata::decodeRecord(held->body), "name"));
         }
-        const auto *cached = aliases.object(id);
-        auto canonical = cached ? *cached : displayText(requireRead(core.localArtistCanonical(nativeId)));
-        if (!cached) {
-            if (canonical == id) canonical = id;
-            const auto cost = mapNodeOverhead + sizeof(QString) + textBytes(id) + textBytes(canonical);
-            aliases.insert(id, new QString(canonical), cost);
-        }
+        auto canonical = aliases.canonical(nativeId, id, core);
         result.ids.push_back(canonical == id ? canonical : id);
         result.canonical.push_back(std::move(canonical));
         result.label += join + name;
@@ -269,7 +286,30 @@ void spendBrowseBytes(qsizetype &remaining, qsizetype bytes)
     if (remaining < 0) throw AsyncStoreRejection("The local catalogue exceeds the browse memory limit");
 }
 
-EditionSummary summarizeEdition(CoreStore &core, std::string_view release, QCache<QString, QString> &aliases,
+EditionSummary summarizeLayoutOnly(const Value &layout, CoreStore &core, ArtistAliasLookup &aliases,
+    const std::function<bool()> &cancelled)
+{
+    const auto field = [&](std::string_view name) -> const Value * {
+        const auto *held = member(layout, name);
+        return held && !std::holds_alternative<std::monostate>(held->data) ? held : nullptr;
+    };
+    EditionSummary summary;
+    summary.title = browseText(field("title"));
+    summary.released = browseText(field("released"));
+    summary.originalReleased = browseText(field("original_released"));
+    summary.credits = browseCredits(field("credits"), core, aliases);
+    for (const auto &medium : musicdata::items(member(layout, "media"))) {
+        for (const auto &track : musicdata::items(member(medium, "tracks"))) {
+            if (cancelled()) return {};
+            summary.layout.push_back({displayText(textMember(track, "id")), slotPosition(medium), slotPosition(track),
+                displayText(textMember(track, "title"))});
+        }
+    }
+    std::ranges::sort(summary.layout, {}, &EditionSummary::Slot::id);
+    return summary;
+}
+
+EditionSummary summarizeEdition(CoreStore &core, std::string_view release, ArtistAliasLookup &aliases,
     const std::function<bool()> &cancelled)
 {
     const auto edition = requireRead(core.localEdition(release, {{}, cancelled}));
@@ -389,7 +429,8 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
     BrowseIndex result{std::move(revision), std::move(roots), showPlaceholders, {}};
     constexpr qsizetype creditCacheBytes = 2 * 1024 * 1024;
     constexpr qsizetype editionCacheBytes = 8 * 1024 * 1024;
-    QCache<QString, QString> aliases(creditCacheBytes);
+    ArtistAliasLookup aliases(core, creditCacheBytes, cancelled);
+    if (cancelled()) return {};
     QCache<QString, EditionSummary> editions(editionCacheBytes);
     qsizetype budget = 128 * 1024 * 1024 - creditCacheBytes - editionCacheBytes;
     requireRead(core.visitLocalCatalogue(result.roots, [&](LocalCatalogueFile file) {
@@ -428,7 +469,11 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
                     const bool reusable = !file.scannerEdition || !isObserved;
                     if (reusable) edition = editions.object(identity.release);
                     if (!edition) {
-                        openedEdition.emplace(summarizeEdition(core, *source.release, aliases, cancelled));
+                        if (!reusable && !std::holds_alternative<std::monostate>(file.observedReleaseLayout.data)) {
+                            openedEdition.emplace(summarizeLayoutOnly(file.observedReleaseLayout, core, aliases, cancelled));
+                        } else {
+                            openedEdition.emplace(summarizeEdition(core, *source.release, aliases, cancelled));
+                        }
                         if (cancelled()) return;
                         edition = &*openedEdition;
                         if (reusable) {

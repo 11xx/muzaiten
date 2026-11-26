@@ -63,9 +63,11 @@ struct StorageProbe {
     QString directoryError;
 };
 
-QString inspectStore(const StorageProbe &store, const QString &scratchParent, bool legacyStores)
+QString inspectStore(const StorageProbe &store, const QString &scratchParent, bool legacyStores,
+    std::unique_ptr<FeatureStore> *openedFeatures = nullptr)
 {
     if (!store.directoryError.isEmpty()) {
+        if (openedFeatures != nullptr) *openedFeatures = FeatureStore::closed();
         return store.directoryError;
     }
     const QFileInfo file(store.path);
@@ -74,9 +76,11 @@ QString inspectStore(const StorageProbe &store, const QString &scratchParent, bo
         parent.setFile(parent.absolutePath());
     }
     if (!parent.isDir() || !parent.isExecutable() || (store.writable && !parent.isWritable())) {
+        if (openedFeatures != nullptr) *openedFeatures = FeatureStore::closed();
         return QStringLiteral("The storage directory is unavailable or not writable");
     }
     if (!file.exists() && !file.isSymLink()) {
+        if (openedFeatures != nullptr) *openedFeatures = FeatureStore::closed();
         if (store.owner) {
             for (const auto &suffix : {QStringLiteral("-wal"), QStringLiteral("-shm"), QStringLiteral("-journal")}) {
                 const QFileInfo companion(store.path + suffix);
@@ -87,6 +91,7 @@ QString inspectStore(const StorageProbe &store, const QString &scratchParent, bo
         return {};
     }
     if (!file.isFile() || !file.isReadable() || (store.writable && !file.isWritable())) {
+        if (openedFeatures != nullptr) *openedFeatures = FeatureStore::closed();
         return QStringLiteral("The database is not a readable, writable regular file");
     }
     if (store.owner) {
@@ -96,6 +101,11 @@ QString inspectStore(const StorageProbe &store, const QString &scratchParent, bo
             return failure.report.issues.first().error;
         }
         return {};
+    }
+    if (openedFeatures != nullptr && store.name == QStringLiteral("features")) {
+        QString error;
+        *openedFeatures = FeatureStore::openInspected(store.path, &error);
+        return error;
     }
     const QString connection = QStringLiteral("startup-inspect-") + QUuid::createUuid().toString(QUuid::Id128);
     QString error;
@@ -177,7 +187,8 @@ Failure::Failure(Report value)
     throw Failure(Report{{Issue{store, QFileInfo(path).absoluteFilePath(), error, true}}, QStringLiteral("initialize")});
 }
 
-Report inspect(const StoreGeneration &generation, bool legacyStores)
+Report inspect(const StoreGeneration &generation, bool legacyStores,
+    std::unique_ptr<FeatureStore> *openedFeatures)
 {
     using LegacySource::Store;
     QString runtimeDataError;
@@ -212,7 +223,8 @@ Report inspect(const StoreGeneration &generation, bool legacyStores)
     Report report;
     for (const auto &store : stores) {
         if (!legacyStores && (store.owner == Store::Playlists || store.owner == Store::History)) continue;
-        const QString error = inspectStore(store, generation.profile().cache, legacyStores);
+        const QString error = inspectStore(store, generation.profile().cache, legacyStores,
+            store.name == QStringLiteral("features") ? openedFeatures : nullptr);
         if (!error.isEmpty()) report.issues.append({store.name, store.path, error, store.owner.has_value()});
     }
     const auto profileConfigStat = statDirectory(profileConfigPath);

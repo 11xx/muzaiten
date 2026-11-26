@@ -1,8 +1,15 @@
 #include "runtime/AnalysisService.h"
+#include "features/FeatureStoreLock.h"
 #include "ui/SemanticStatusProcess.h"
+#include <QFileInfo>
 #include <QJsonDocument>
+#include <QLockFile>
 #include <QRegularExpression>
+#include <QSqlDatabase>
+#include <QSqlQuery>
 #include <QTimer>
+#include <QUrl>
+#include <QUuid>
 #include <QVariant>
 #include <algorithm>
 #include <memory>
@@ -11,6 +18,37 @@
 namespace {
 constexpr qsizetype maximumLineBytes = 1024 * 1024;
 constexpr qsizetype maximumDiagnosticBytes = 64 * 1024;
+
+void checkpointFeaturesWalIfPresent(const QString &featuresPath)
+{
+    if (featuresPath.isEmpty()) return;
+    const QFileInfo walInfo(featuresPath + QStringLiteral("-wal"));
+    if (!walInfo.exists() || walInfo.size() <= 0) return;
+    const QFileInfo info(featuresPath);
+    if (!info.exists() || !info.isFile()) return;
+    const QString lockFile = FeatureStoreLock::lockPath(featuresPath);
+    if (lockFile.isEmpty()) return;
+    QLockFile lock(lockFile);
+    if (!lock.tryLock(0)) return;
+    const QString connectionName = QStringLiteral("muzaiten-features-checkpoint-%1")
+        .arg(QUuid::createUuid().toString(QUuid::Id128));
+    {
+        QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
+        db.setDatabaseName(QUrl::fromLocalFile(info.absoluteFilePath()).toString(QUrl::FullyEncoded)
+            + QStringLiteral("?mode=rw"));
+        db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_URI;QSQLITE_BUSY_TIMEOUT=1000"));
+        if (db.open()) {
+            QSqlQuery checkpoint(db);
+            if (!checkpoint.exec(QStringLiteral("PRAGMA wal_checkpoint(TRUNCATE)"))
+                || !checkpoint.next() || checkpoint.value(0).toInt() != 0) {
+                QSqlQuery passive(db);
+                (void)passive.exec(QStringLiteral("PRAGMA wal_checkpoint(PASSIVE)"));
+            }
+            db.close();
+        }
+    }
+    QSqlDatabase::removeDatabase(connectionName);
+}
 }
 AnalysisService::AnalysisService(StoreFile database, StoreFile settings, QString featuresPath, QObject *parent)
     : QObject(parent), m_database(std::move(database)), m_settings(std::move(settings)), m_featuresPath(std::move(featuresPath)) {}
@@ -149,6 +187,8 @@ void AnalysisService::finishAnalysis(int exitCode, QProcess::ExitStatus exitStat
         if (error.isEmpty()) error = QStringLiteral("exit code %1").arg(exitCode);
     } else if (!canceled && m_result.isEmpty()) error = QStringLiteral("Audio analysis finished but returned invalid JSON");
     const bool restart = std::exchange(m_restart,false) && !m_stopping;
+    if (!m_stopping && !restart && !canceled && error.isEmpty())
+        checkpointFeaturesWalIfPresent(m_featuresPath);
     m_process = nullptr; m_status = {};
     emit statusChanged(status()); emit finished(m_result,error,canceled);
     if (restart) start(m_binary,m_power);

@@ -3077,6 +3077,30 @@ qint64 resolveByteOption(const std::optional<qint64> &flag, const StoreFile &sta
     return parseByteSize(readStateSetting(statePath, key)).value_or(fallback);
 }
 
+void checkpointFeaturesWal(QSqlDatabase &database)
+{
+    QSqlQuery checkpoint(database);
+    if (checkpoint.exec(QStringLiteral("PRAGMA wal_checkpoint(TRUNCATE)")) && checkpoint.next()) {
+        if (checkpoint.value(0).toInt() == 0) return;
+    }
+    QSqlQuery fallback(database);
+    (void)fallback.exec(QStringLiteral("PRAGMA wal_checkpoint(PASSIVE)"));
+}
+
+void checkpointFeaturesWalFile(const QString &featuresPath)
+{
+    const QFileInfo walInfo(featuresPath + QStringLiteral("-wal"));
+    if (!walInfo.exists() || walInfo.size() <= 0) return;
+    const QFileInfo info(featuresPath);
+    if (!info.exists() || !info.isFile()) return;
+    SqlConnection connection;
+    QSqlDatabase &database = connection.database();
+    database.setDatabaseName(QUrl::fromLocalFile(info.absoluteFilePath()).toString(QUrl::FullyEncoded)
+                             + QStringLiteral("?mode=rw"));
+    database.setConnectOptions(QStringLiteral("QSQLITE_OPEN_URI;QSQLITE_BUSY_TIMEOUT=5000"));
+    if (database.open()) checkpointFeaturesWal(database);
+}
+
 QJsonObject runNativeRefresh(const RefreshOptions &options)
 {
     g_stopRequested.store(false, std::memory_order_relaxed);
@@ -3136,6 +3160,7 @@ QJsonObject runNativeRefresh(const RefreshOptions &options)
                                              effective.jobs,
                                              &fill);
         payload.insert(QStringLiteral("decode_budget"), decodeBudgetJson(limits, {}, 0, &fill));
+        checkpointFeaturesWal(database);
         return payload;
     }
 
@@ -3178,6 +3203,7 @@ QJsonObject runNativeRefresh(const RefreshOptions &options)
                      effective.jobs,
                      fillPtr);
         payload.insert(QStringLiteral("decode_budget"), decodeBudgetJson(limits, {}, 0, fillPtr));
+        checkpointFeaturesWal(database);
         return payload;
     }
 
@@ -3291,6 +3317,7 @@ QJsonObject runNativeRefresh(const RefreshOptions &options)
         payload.insert(QStringLiteral("staging"), stagingJson());
         payload.insert(QStringLiteral("decode_budget"),
                        decodeBudgetJson(limits, gate.admissionStats(), oversized, nullptr));
+        checkpointFeaturesWal(database);
         return payload;
     }
 
@@ -3328,6 +3355,7 @@ QJsonObject runNativeRefresh(const RefreshOptions &options)
     payload.insert(QStringLiteral("staging"), stagingJson());
     payload.insert(QStringLiteral("decode_budget"),
                    decodeBudgetJson(limits, gate.admissionStats(), oversized, fillPtr));
+    checkpointFeaturesWal(database);
     return payload;
 }
 
@@ -3447,6 +3475,7 @@ int runRefresh(const RefreshOptions &options)
         semantic.insert(QStringLiteral("neighbors"), QJsonObject{{QStringLiteral("state"), QStringLiteral("unchanged")}});
     }
     result.insert(QStringLiteral("semantic"), semantic);
+    checkpointFeaturesWalFile(options.featuresPath);
     emitTerminalResult(result, options.json, options.progress);
     return 0;
 }
@@ -3676,6 +3705,7 @@ int runIndexes(const IndexesOptions &options)
         SqlTransaction transaction(database, QStringLiteral("index maintenance"));
         created = createStoreIndexes(database);
         transaction.commit();
+        checkpointFeaturesWal(database);
     }
 
     if (options.json) {

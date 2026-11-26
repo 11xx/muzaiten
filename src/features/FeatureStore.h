@@ -60,6 +60,8 @@ public:
     };
 
     explicit FeatureStore(const QString &path);
+    static std::unique_ptr<FeatureStore> openInspected(const QString &path, QString *error);
+    static std::unique_ptr<FeatureStore> closed();
     // Owns a read snapshot of the analysis store and the qualified paths in
     // one selected catalogue cut. Open a new view for the next request.
     std::unique_ptr<FeatureStore> forSelectedFiles(const QList<SelectedFile> &files) const;
@@ -87,6 +89,7 @@ public:
     QStringList missingIndexes() const;
 
 private:
+    FeatureStore() = default;
     void close();
     QHash<qint64, QVector<float>> readEmbeddings(const QList<qint64> &groupIds, bool firstOnly) const;
     bool selectedPathCurrent(const QString &path) const;
