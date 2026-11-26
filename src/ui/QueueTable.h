@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/AsyncResult.h"
 #include "core/Track.h"
 #include "runtime/CoreCommands.h"
 #include "search/SearchMatcher.h"
@@ -20,6 +21,7 @@ class QMenu;
 class QStyledItemDelegate;
 class QTableView;
 class PanelSearchBar;
+class ReadFailureBanner;
 class ResponsiveColumnLayout;
 class StarRatingDelegate;
 
@@ -36,7 +38,10 @@ public:
 
     void setQueueStore(QueueStore *store);
     void setPickReasonResolver(std::function<QString(const QString &)> resolver);
-    void setTrackFlagResolver(std::function<bool(const Track &, const QString &)> resolver);
+    void setTrackFlagResolver(std::function<std::optional<bool>(const Track &, const QString &)> resolver);
+    void setAnnotationLoadError(const Async::Error &error, bool refreshFailed);
+    void clearAnnotationLoadError();
+    bool hasAnnotationLoadError() const;
     QString viewSettingsJson() const;
     void applyViewSettingsJson(const QString &json);
     void resetViewSettings();
@@ -87,6 +92,7 @@ signals:
     void addToPlaylistRequested(const QVector<Track> &tracks);
     void propertiesRequested(const Track &track);
     void viewSettingsChanged();
+    void annotationRetryRequested();
 
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
@@ -135,7 +141,8 @@ private:
     bool m_showPlayNextBadge = true;
     bool m_showPlayNextTitleAccent = false;
     PanelBorderEdges m_tableBorders;
-    std::function<bool(const Track &, const QString &)> m_trackFlagResolver;
+    std::function<std::optional<bool>(const Track &, const QString &)> m_trackFlagResolver;
+    ReadFailureBanner *m_annotationFailureBanner = nullptr;
     bool m_restoreScrollPending = false;
     bool m_restoreScrollScheduled = false;
     bool m_queueIsPlaylistSourced = false;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/AsyncResult.h"
 #include "core/MusicSort.h"
 #include "core/Track.h"
 #include "search/SearchMatcher.h"
@@ -22,6 +23,7 @@ class QTimer;
 class QTreeWidget;
 class QTreeWidgetItem;
 class PanelSearchBar;
+class ReadFailureBanner;
 
 enum class FileExplorerMode {
     Library,
@@ -41,6 +43,10 @@ public:
     void setRootPath(const QString &path);
     QString currentDirectory() const;
     void setLibraryEntries(const QStringList &directories, const QVector<Track> &tracks);
+    void setLoadError(const Async::Error &error, bool refreshFailed);
+    void clearLoadError();
+    bool hasLoadError() const;
+    int entryCount() const;
     void updateTrackRating(const QString &path, int effectiveRating, bool hasUserRating, bool useFileFallback = true);
 
     void setKeyBindingProfileName(const QString &name);
@@ -89,6 +95,7 @@ signals:
     void keyBindingProfileChanged(const QString &name);
     void keyHintVisibilityChanged(bool visible);
     void sortChanged(const QString &field, bool descending, bool reverseGroups);
+    void retryRequested();
 
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
@@ -136,6 +143,7 @@ private:
 
     QLabel *m_pathLabel = nullptr;
     QLabel *m_modeTitle = nullptr;
+    ReadFailureBanner *m_failureBanner = nullptr;
     QWidget *m_hintBar = nullptr;
     QLabel *m_hintLabel = nullptr;
     QTreeWidget *m_tree = nullptr;

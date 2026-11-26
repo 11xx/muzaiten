@@ -289,6 +289,9 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     if (!m_database->open(databasePath())) {
         StartupStorage::fail(QStringLiteral("library"), databasePath(), m_database->lastError());
     }
+    if (m_selectedHistory) {
+        m_database->setRejectContentGroupPinWrites(true);
+    }
     // Opening a current library writes nothing, and the WAL is removed when the
     // last connection closes: without a frame here, the session's first rating
     // would pay the fresh WAL's syncs. Failing it only leaves them to that write.
@@ -848,34 +851,42 @@ void AppCore::beginShutdown(std::function<void(bool)> done, std::chrono::millise
     const auto arrived = [this, drain] {
         if (--drain->pending != 0) return;
         // Every producer is stopped before the store barriers are posted.
-        const auto pending = std::make_shared<int>(m_operationalScrobbles ? 4 : 3);
-        const auto stored = [this, drain, pending](bool ok) {
-            drain->clean = drain->clean && ok;
-            if (--*pending != 0) return;
-            const auto workers = std::make_shared<int>(2 + int(bool(m_historyWriter)) + int(bool(m_operationalScrobbles)));
-            const auto retired = [this, drain, workers] {
-                if (--*workers != 0) return;
-                QTimer::singleShot(0, this, [drain] { if (drain->done) drain->done(drain->clean); });
+        const auto flushStores = [this, drain] {
+            const auto pending = std::make_shared<int>(m_operationalScrobbles ? 4 : 3);
+            const auto stored = [this, drain, pending](bool ok) {
+                drain->clean = drain->clean && ok;
+                if (--*pending != 0) return;
+                const auto workers = std::make_shared<int>(2 + int(bool(m_historyWriter)) + int(bool(m_operationalScrobbles)));
+                const auto retired = [this, drain, workers] {
+                    if (--*workers != 0) return;
+                    QTimer::singleShot(0, this, [drain] { if (drain->done) drain->done(drain->clean); });
+                };
+                drain->clean = drain->clean && !m_historyStorageFailed;
+                if (m_historyWriter) {
+                    connect(m_historyWriter, &HistoryWriter::stopped, this, retired, Qt::SingleShotConnection);
+                    m_historyWriter->stop();
+                }
+                connect(m_state->mirror().get(), &SettingsMirror::stopped, this, retired, Qt::SingleShotConnection);
+                connect(m_database->settingsMirror().get(), &SettingsMirror::stopped, this, retired, Qt::SingleShotConnection);
+                if (m_operationalScrobbles) {
+                    const auto mirror = m_operationalScrobbles->settingsMirror();
+                    connect(mirror.get(), &SettingsMirror::stopped, this, retired, Qt::SingleShotConnection);
+                    mirror->stop();
+                }
+                m_state->mirror()->stop();
+                m_database->settingsMirror()->stop();
             };
-            drain->clean = drain->clean && !m_historyStorageFailed;
-            if (m_historyWriter) {
-                connect(m_historyWriter, &HistoryWriter::stopped, this, retired, Qt::SingleShotConnection);
-                m_historyWriter->stop();
-            }
-            connect(m_state->mirror().get(), &SettingsMirror::stopped, this, retired, Qt::SingleShotConnection);
-            connect(m_database->settingsMirror().get(), &SettingsMirror::stopped, this, retired, Qt::SingleShotConnection);
-            if (m_operationalScrobbles) {
-                const auto mirror = m_operationalScrobbles->settingsMirror();
-                connect(mirror.get(), &SettingsMirror::stopped, this, retired, Qt::SingleShotConnection);
-                mirror->stop();
-            }
-            m_state->mirror()->stop();
-            m_database->settingsMirror()->stop();
+            m_state->mirror()->flush(this, stored);
+            m_database->settingsMirror()->flush(this, stored);
+            if (m_operationalScrobbles) m_operationalScrobbles->settingsMirror()->flush(this, stored);
+            m_queueSession->flushCoreQueue(stored);
         };
-        m_state->mirror()->flush(this, stored);
-        m_database->settingsMirror()->flush(this, stored);
-        if (m_operationalScrobbles) m_operationalScrobbles->settingsMirror()->flush(this, stored);
-        m_queueSession->flushCoreQueue(stored);
+        if (m_ratingContextInFlight || !m_pendingRatingContextRecords.empty()) {
+            m_ratingContextDrained = flushStores;
+            pumpRatingContextRecords();
+        } else {
+            flushStores();
+        }
     };
 
     ++drain->pending;
@@ -893,6 +904,10 @@ void AppCore::beginShutdown(std::function<void(bool)> done, std::chrono::millise
     ++drain->pending;
     connect(m_ratingSyncService, &RatingSyncService::stopped, this, arrived, Qt::SingleShotConnection);
     m_ratingSyncService->shutdown();
+    if (m_activeFlagSubmits > 0 || !m_queuedFlagBatches.empty()) {
+        ++drain->pending;
+        m_flagWritesDrained = arrived;
+    }
     ++drain->pending;
     connect(m_analysisService, &AnalysisService::stopped, this, arrived, Qt::SingleShotConnection);
     m_analysisService->shutdown();
@@ -1782,13 +1797,78 @@ bool AppCore::recordRatingEvent(const Track &track,
     setMember(body, "at", Value{static_cast<std::uint64_t>(event.occurredAtSecs) * 1000});
     setMember(body, "attribution", object());
     setMember(body, "value", std::move(value));
-    AdmitCatalogue batch;
-    batch.records.push_back({RecordKind::Evidence, encodeRecord(body)});
-    auto sent = m_catalogueOwner->submit(this, CoreCommand{id, std::move(batch), {}}, [this](CoreResult<CoreCommandOutcome> result) {
-        if (!result) historyFailed(QString::fromStdString(result.error().detail));
-    });
-    if (!sent) historyFailed(QString::fromStdString(sent.error().detail));
-    return bool(sent);
+    m_pendingRatingContextRecords.push_back({RecordKind::Evidence, encodeRecord(body)});
+    pumpRatingContextRecords();
+    return true;
+}
+
+void AppCore::pumpRatingContextRecords()
+{
+    using namespace muzaiten::domain;
+    using muzaiten::musicdata::TypeId;
+    if (m_ratingContextInFlight) return;
+    if (m_pendingRatingContextRecords.empty()) {
+        if (m_ratingContextDrained) {
+            auto done = std::exchange(m_ratingContextDrained, {});
+            done();
+        }
+        return;
+    }
+    if (!m_catalogueOwner) {
+        m_pendingRatingContextRecords.clear();
+        historyFailed(QStringLiteral("Generation owner is unavailable"));
+        if (m_ratingContextDrained) {
+            auto done = std::exchange(m_ratingContextDrained, {});
+            done();
+        }
+        return;
+    }
+
+    struct ContextBatch {
+        std::vector<CatalogueItem> records;
+        int busyRetries = 0;
+    };
+    auto batch = std::make_shared<ContextBatch>();
+    std::size_t bytes = 0;
+    while (!m_pendingRatingContextRecords.empty() && batch->records.size() < CatalogueBatch::maxRecords) {
+        const std::size_t nextBytes = m_pendingRatingContextRecords.front().body.size();
+        if (!batch->records.empty() && nextBytes > CatalogueBatch::maxBytes - bytes) break;
+        bytes += nextBytes;
+        batch->records.push_back(std::move(m_pendingRatingContextRecords.front()));
+        m_pendingRatingContextRecords.pop_front();
+    }
+
+    m_ratingContextInFlight = true;
+    auto submitBatch = std::make_shared<std::function<void()>>();
+    *submitBatch = [this, batch, submitBatch]() {
+        if (!m_catalogueOwner) {
+            m_ratingContextInFlight = false;
+            m_pendingRatingContextRecords.clear();
+            historyFailed(QStringLiteral("Generation owner is unavailable"));
+            pumpRatingContextRecords();
+            return;
+        }
+        AdmitCatalogue commandBody;
+        commandBody.records = batch->records;
+        const auto id = TypeId::mint("evidence").format();
+        auto sent = m_catalogueOwner->submit(this, CoreCommand{id, std::move(commandBody), {}},
+            [this](CoreResult<CoreCommandOutcome> result) {
+                m_ratingContextInFlight = false;
+                if (!result) historyFailed(QString::fromStdString(result.error().detail));
+                pumpRatingContextRecords();
+            });
+        if (!sent) {
+            if (sent.error().code == CoreErrorCode::Busy && batch->busyRetries < 100) {
+                ++batch->busyRetries;
+                QTimer::singleShot(10, this, [submitBatch] { (*submitBatch)(); });
+                return;
+            }
+            m_ratingContextInFlight = false;
+            historyFailed(QString::fromStdString(sent.error().detail));
+            pumpRatingContextRecords();
+        }
+    };
+    (*submitBatch)();
 }
 
 void AppCore::recordUserQueueRemovals(const QVector<int> &rows)
@@ -3151,6 +3231,69 @@ void AppCore::editGenreSettings(muzaiten::domain::GenreSettingsEdit edit, QObjec
     if (!submitted) reply(std::unexpected(submitted.error()));
 }
 
+void AppCore::editContentGroupPin(qint64 groupId, const QString &path, QObject *requester,
+    std::function<void(muzaiten::domain::CoreResult<void>)> reply)
+{
+    using namespace muzaiten::domain;
+    if (!m_selectedHistory || !m_catalogueOwner || m_shutdownStarted || !m_database) {
+        reply(std::unexpected(CoreError{CoreErrorCode::Unopened, "The selected Core library owner is unavailable"}));
+        return;
+    }
+    if (groupId < 0) {
+        reply(std::unexpected(CoreError{CoreErrorCode::Rejected, "Content group id must be non-negative"}));
+        return;
+    }
+    FeatureStore features(featuresPath());
+    if (!features.isOpen()) {
+        reply(std::unexpected(CoreError{CoreErrorCode::Unopened, "Analysis features are unavailable"}));
+        return;
+    }
+    const auto core = CoreStore::open(m_selectedHistory->corePath());
+    if (!core) {
+        reply(std::unexpected(core.error()));
+        return;
+    }
+    const auto files = SelectedRadioLibrary::read(*core, *m_database);
+    if (!files) {
+        reply(std::unexpected(files.error()));
+        return;
+    }
+    const auto analysis = SelectedRadioLibrary::analysis(features, *files);
+    if (!analysis || !analysis->isOpen()) {
+        reply(std::unexpected(CoreError{CoreErrorCode::Storage, "Selected analysis view is unavailable"}));
+        return;
+    }
+    EditRadioAnnotations edit{RadioAnnotation::ContentPin, QDateTime::currentMSecsSinceEpoch(), {}};
+    QSet<QString> seenFiles;
+    bool matched = path.isEmpty();
+    for (const auto &member : analysis->pathsInGroup(groupId)) {
+        const auto file = files->constFind(member);
+        if (file == files->cend() || !file->track.localFile) continue;
+        const QString &fileId = file->track.localFile->id;
+        if (fileId.isEmpty() || seenFiles.contains(fileId)) continue;
+        seenFiles.insert(fileId);
+        const bool chosen = member == path;
+        matched |= chosen;
+        edit.values.emplace_back(fileId.toStdString(), chosen);
+    }
+    if (!matched) {
+        reply(std::unexpected(CoreError{CoreErrorCode::Rejected, "The selected copy is not a current Core file in this content group"}));
+        return;
+    }
+    if (edit.values.empty()) {
+        reply({});
+        return;
+    }
+    const auto commandId = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+    const auto submitted = m_catalogueOwner->submit(requester,
+        muzaiten::domain::CoreCommand{commandId, std::move(edit), {}},
+        [reply = std::move(reply)](CoreResult<CoreCommandOutcome> saved) {
+            if (!saved) reply(std::unexpected(saved.error()));
+            else reply({});
+        });
+    if (!submitted) reply(std::unexpected(submitted.error()));
+}
+
 std::optional<muzaiten::domain::CorePath> AppCore::selectedCorePath() const
 {
     if (!m_selectedHistory) return std::nullopt;
@@ -3213,59 +3356,204 @@ bool AppCore::setTrackFlagForSong(const QString &trackPath, const QString &flag,
 void AppCore::setTrackFlagForSongAsync(const QString &trackPath, const QString &flag, bool on,
                                        std::function<void(bool, QStringList)> reply)
 {
-    if (!reply) return;
-    if (m_database == nullptr) {
-        reply(false, {});
+    setTrackFlagsForSongsAsync(flag, {{trackPath, on}},
+        [reply = std::move(reply)](QVector<TrackFlagEditResult> results) {
+            if (!reply) return;
+            if (!results.isEmpty() && results.first().ok) reply(true, results.first().changedPaths);
+            else reply(false, {});
+        });
+}
+
+void AppCore::setTrackFlagsForSongsAsync(const QString &flag, const QVector<TrackFlagEdit> &edits,
+                                         std::function<void(QVector<TrackFlagEditResult>)> reply)
+{
+    const auto failAll = [&] {
+        if (!reply) return;
+        QVector<TrackFlagEditResult> results;
+        results.reserve(edits.size());
+        for (const auto &edit : edits) results.push_back({edit.path, false, {}});
+        reply(std::move(results));
+    };
+    if (edits.isEmpty()) {
+        if (reply) reply({});
+        return;
+    }
+    if (m_database == nullptr || m_shutdownStarted) {
+        failAll();
         return;
     }
     const std::optional<Database::TrackFlag> parsed = trackFlagFromName(flag);
     if (!parsed.has_value()) {
-        reply(false, {});
+        failAll();
         return;
     }
-    const QStringList paths = pathsForSongKeyOfTrack(trackPath);
-    if (paths.isEmpty()) {
-        reply(false, {});
-        return;
-    }
-    if (m_selectedHistory) {
-        using namespace muzaiten::domain;
-        if (!m_catalogueOwner || m_shutdownStarted) {
-            reply(false, {});
-            return;
+    if (!m_selectedHistory) {
+        QVector<TrackFlagEditResult> results;
+        results.reserve(edits.size());
+        for (const auto &edit : edits) {
+            const QStringList paths = pathsForSongKeyOfTrack(edit.path);
+            bool ok = !paths.isEmpty();
+            for (const QString &path : paths) {
+                if (!m_database->setTrackFlag(path, parsed.value(), edit.on)) {
+                    ok = false;
+                    break;
+                }
+            }
+            results.push_back({edit.path, ok, ok ? paths : QStringList{}});
         }
-        const auto key = *parsed == Database::TrackFlag::NeverRadio ? RadioAnnotation::NeverRadio : RadioAnnotation::NoLearn;
-        EditRadioAnnotations edit{key, QDateTime::currentMSecsSinceEpoch(), {}};
+        if (reply) reply(std::move(results));
+        return;
+    }
+    if (!m_catalogueOwner) {
+        failAll();
+        return;
+    }
+    m_queuedFlagBatches.push_back({flag, edits, std::move(reply)});
+    pumpFlagBatches();
+}
+
+void AppCore::pumpFlagBatches()
+{
+    using namespace muzaiten::domain;
+    for (;;) {
+        auto nextIt = std::find_if(m_queuedFlagBatches.begin(), m_queuedFlagBatches.end(),
+            [this](const QueuedFlagBatch &queued) { return !m_inFlightFlagKinds.contains(queued.flag); });
+        if (nextIt == m_queuedFlagBatches.end()) break;
+
+        QueuedFlagBatch batch = std::move(*nextIt);
+        m_queuedFlagBatches.erase(nextIt);
+
+        QVector<TrackFlagEditResult> results;
+        results.reserve(batch.edits.size());
+        for (const auto &edit : batch.edits) results.push_back({edit.path, false, {}});
+
+        const std::optional<Database::TrackFlag> parsed = trackFlagFromName(batch.flag);
+        if (!m_catalogueOwner || !m_database || !parsed.has_value()) {
+            if (batch.reply) batch.reply(std::move(results));
+            continue;
+        }
+
+        const auto key = *parsed == Database::TrackFlag::NeverRadio
+            ? RadioAnnotation::NeverRadio : RadioAnnotation::NoLearn;
         const auto sources = radioSources();
-        QSet<QString> subjects;
-        for (const auto &path : paths) {
-            const auto track = sources.trackForPath(path);
-            if (!track.localCatalogue) {
-                reply(false, {});
+        std::vector<std::pair<std::string, bool>> values;
+        QHash<QString, std::size_t> subjectIndex;
+        QVector<qsizetype> validIndices;
+        QVector<QStringList> validChangedPaths;
+        validIndices.reserve(batch.edits.size());
+        validChangedPaths.reserve(batch.edits.size());
+
+        for (qsizetype i = 0; i < batch.edits.size(); ++i) {
+            const auto &edit = batch.edits.at(i);
+            const QStringList paths = pathsForSongKeyOfTrack(edit.path);
+            if (paths.isEmpty()) continue;
+            QVector<QString> recordings;
+            recordings.reserve(paths.size());
+            bool resolvedAll = true;
+            for (const auto &path : paths) {
+                const auto track = sources.trackForPath(path);
+                if (!track.localCatalogue || track.localCatalogue->observedRecording.isEmpty()) {
+                    resolvedAll = false;
+                    break;
+                }
+                recordings.push_back(track.localCatalogue->observedRecording);
+            }
+            if (!resolvedAll) continue;
+            for (const auto &recording : recordings) {
+                const auto existing = subjectIndex.constFind(recording);
+                if (existing != subjectIndex.cend()) {
+                    values[*existing].second = edit.on;
+                } else {
+                    subjectIndex.insert(recording, values.size());
+                    values.emplace_back(recording.toStdString(), edit.on);
+                }
+            }
+            validIndices.push_back(i);
+            validChangedPaths.push_back(paths);
+        }
+
+        if (values.empty()) {
+            if (batch.reply) batch.reply(std::move(results));
+            continue;
+        }
+
+        struct BatchRun {
+            QString flag;
+            RadioAnnotation key;
+            std::vector<std::pair<std::string, bool>> values;
+            std::size_t offset = 0;
+            int busyRetries = 0;
+            QVector<TrackFlagEditResult> results;
+            QVector<qsizetype> validIndices;
+            QVector<QStringList> validChangedPaths;
+            std::function<void(QVector<TrackFlagEditResult>)> reply;
+        };
+        auto run = std::make_shared<BatchRun>();
+        run->flag = batch.flag;
+        run->key = key;
+        run->values = std::move(values);
+        run->results = std::move(results);
+        run->validIndices = std::move(validIndices);
+        run->validChangedPaths = std::move(validChangedPaths);
+        run->reply = std::move(batch.reply);
+
+        m_inFlightFlagKinds.insert(run->flag);
+        ++m_activeFlagSubmits;
+
+        auto submitChunk = std::make_shared<std::function<void()>>();
+        *submitChunk = [this, run, submitChunk]() {
+            const auto finishRun = [this, run](bool ok) {
+                if (ok) {
+                    for (qsizetype idx = 0; idx < run->validIndices.size(); ++idx) {
+                        auto &res = run->results[run->validIndices.at(idx)];
+                        res.ok = true;
+                        res.changedPaths = run->validChangedPaths.at(idx);
+                    }
+                }
+                if (run->reply) run->reply(std::move(run->results));
+                m_inFlightFlagKinds.remove(run->flag);
+                Q_ASSERT(m_activeFlagSubmits > 0);
+                --m_activeFlagSubmits;
+                pumpFlagBatches();
+            };
+            if (!m_catalogueOwner) {
+                finishRun(false);
                 return;
             }
-            const auto &recording = track.localCatalogue->observedRecording;
-            if (!subjects.contains(recording)) {
-                subjects.insert(recording);
-                edit.values.emplace_back(recording.toStdString(), on);
+            const std::size_t chunkEnd = std::min(run->values.size(), run->offset + CatalogueBatch::maxRecords);
+            EditRadioAnnotations edit{run->key, QDateTime::currentMSecsSinceEpoch(), {}};
+            edit.values.assign(run->values.begin() + static_cast<std::ptrdiff_t>(run->offset),
+                               run->values.begin() + static_cast<std::ptrdiff_t>(chunkEnd));
+            const auto command = CoreCommand{QUuid::createUuid().toString().toStdString(), std::move(edit), {}};
+            const auto sent = m_catalogueOwner->submit(this, command,
+                [run, submitChunk, finishRun, chunkEnd](CoreResult<CoreCommandOutcome> outcome) {
+                    if (!outcome.has_value()) {
+                        finishRun(false);
+                        return;
+                    }
+                    run->offset = chunkEnd;
+                    if (run->offset < run->values.size()) {
+                        (*submitChunk)();
+                    } else {
+                        finishRun(true);
+                    }
+                });
+            if (!sent) {
+                if (sent.error().code == CoreErrorCode::Busy && run->busyRetries < 40) {
+                    ++run->busyRetries;
+                    QTimer::singleShot(10, this, [submitChunk] { (*submitChunk)(); });
+                    return;
+                }
+                finishRun(false);
             }
-        }
-        const auto command = CoreCommand{QUuid::createUuid().toString().toStdString(), std::move(edit), {}};
-        const auto sent = m_catalogueOwner->submit(this, command,
-            [reply = std::move(reply), paths](CoreResult<CoreCommandOutcome> outcome) {
-                if (outcome.has_value()) reply(true, paths);
-                else reply(false, {});
-            });
-        if (!sent) reply(false, {});
-        return;
+        };
+        (*submitChunk)();
     }
-    for (const QString &path : paths) {
-        if (!m_database->setTrackFlag(path, parsed.value(), on)) {
-            reply(false, {});
-            return;
-        }
+
+    if (m_activeFlagSubmits == 0 && m_queuedFlagBatches.empty() && m_flagWritesDrained) {
+        auto done = std::exchange(m_flagWritesDrained, {});
+        done();
     }
-    reply(true, paths);
 }
 
 int AppCore::forgetTrackBehaviorForSong(const QString &trackPath, bool includeImportedListens)

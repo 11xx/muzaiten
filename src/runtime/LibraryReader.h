@@ -65,6 +65,15 @@ public:
     LibraryReader(Paths paths, std::shared_ptr<const muzaiten::domain::CorePath> catalogue, QObject *parent);
     ~LibraryReader() override;
 
+    struct ReadBudgets {
+        qsizetype browseMemoryBytes = 128 * 1024 * 1024;
+        qsizetype directoryMemoryBytes = 64 * 1024 * 1024;
+        qsizetype playlistMemoryBytes = 64 * 1024 * 1024;
+        qsizetype trackFlagEntries = 100000;
+    };
+    void setReadBudgets(ReadBudgets budgets);
+    ReadBudgets readBudgets() const;
+
     struct DirectoryRows {
         QStringList directories;
         QVector<Track> tracks;

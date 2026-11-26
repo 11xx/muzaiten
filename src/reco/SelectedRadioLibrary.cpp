@@ -162,7 +162,25 @@ try {
     }
     return files;
 } catch (const AsyncStoreRejection &failure) {
-    return std::unexpected(CoreError{CoreErrorCode::Storage, failure.what()});
+    CoreErrorCode code = CoreErrorCode::Storage;
+    switch (failure.error().kind) {
+    case Async::ErrorKind::Busy:
+        code = CoreErrorCode::Busy;
+        break;
+    case Async::ErrorKind::Cancelled:
+        code = CoreErrorCode::Cancelled;
+        break;
+    case Async::ErrorKind::DiskSpace:
+    case Async::ErrorKind::BudgetRefused:
+        code = CoreErrorCode::ResourceRefused;
+        break;
+    case Async::ErrorKind::None:
+    case Async::ErrorKind::MalformedData:
+    case Async::ErrorKind::IoFault:
+        code = CoreErrorCode::Storage;
+        break;
+    }
+    return std::unexpected(CoreError{code, failure.what()});
 }
 
 std::unique_ptr<FeatureStore> analysis(const FeatureStore &store, const Files &files)
@@ -212,29 +230,42 @@ CoreResult<std::string> observedRecording(const CoreStore &core, const Track &tr
     return recording;
 }
 
-bool flag(const CoreStore &core, const CoreInstallation &installation, std::string_view subject, RadioAnnotation key)
+CoreResult<bool> readFlag(const CoreStore &core, const CoreInstallation &installation,
+    std::string_view subject, RadioAnnotation key)
 {
     auto annotation = AnnotationKey{installation.listener, std::string(subject), std::string(radioAnnotationKind(key))};
-    const auto exact = [&](const std::string &listener) -> std::optional<bool> {
+    const auto exact = [&](const std::string &listener) -> CoreResult<std::optional<bool>> {
         annotation.listener = listener;
         const auto heads = core.annotationHeads(annotation);
-        if (!heads || heads->ids.empty()) return std::nullopt;
+        if (!heads) return std::unexpected(heads.error());
+        if (heads->ids.empty()) return std::optional<bool>{};
         for (const auto &id : heads->ids) {
             const auto held = core.find(id);
-            if (!held || !*held) continue;
+            if (!held) return std::unexpected(held.error());
+            if (!*held) continue;
             const auto body = decodeRecord((*held)->body);
             const auto *value = get<bool>(member(body, "value"));
-            if (textMember(body, "state") == "set" && value && *value) return true;
+            if (textMember(body, "state") == "set" && value && *value) return std::optional<bool>{true};
         }
-        return false;
+        return std::optional<bool>{false};
     };
-    if (const auto own = exact(installation.listener)) return *own;
+    const auto own = exact(installation.listener);
+    if (!own) return std::unexpected(own.error());
+    if (*own) return **own;
     const auto listeners = core.canonical(AliasRelation::SameListener, installation.listener);
-    if (listeners) {
-        for (const auto &listener : listeners->members)
-            if (listener != installation.listener && exact(listener).value_or(false)) return true;
+    if (!listeners) return std::unexpected(listeners.error());
+    for (const auto &listener : listeners->members) {
+        if (listener == installation.listener) continue;
+        const auto inherited = exact(listener);
+        if (!inherited) return std::unexpected(inherited.error());
+        if (inherited->value_or(false)) return true;
     }
     return false;
+}
+
+bool flag(const CoreStore &core, const CoreInstallation &installation, std::string_view subject, RadioAnnotation key)
+{
+    return readFlag(core, installation, subject, key).value_or(false);
 }
 
 bool flag(const CoreStore &core, const Track &track, RadioAnnotation key)

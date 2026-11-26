@@ -6,6 +6,7 @@
 
 #include <functional>
 
+class CoreClient;
 class LibraryReader;
 class LibraryWriter;
 class QFormLayout;
@@ -13,6 +14,7 @@ class QLabel;
 class QPushButton;
 class QTableWidget;
 class QTimer;
+class ReadFailureBanner;
 
 class AudioAnalysisStatusDialog final : public QDialog {
     Q_OBJECT
@@ -47,11 +49,13 @@ class DuplicateCopiesDialog final : public QDialog {
     Q_OBJECT
 
 public:
-    DuplicateCopiesDialog(LibraryReader *reader, LibraryWriter *writer, const QString &featuresPath, QWidget *parent = nullptr);
+    DuplicateCopiesDialog(LibraryReader *reader, LibraryWriter *writer, CoreClient *core,
+                          const QString &featuresPath, QWidget *parent = nullptr);
 
 private:
+    bool usesCoreOwner() const;
     void refresh();
-    void showGroup(int row);
+    void showGroup(int row, const QString &preferredCopyPath = {});
     void pinSelectedCopy();
     void unpinSelectedGroup();
     void updateButtons();
@@ -60,8 +64,12 @@ private:
 
     LibraryReader *m_reader = nullptr;
     LibraryWriter *m_writer = nullptr;
+    CoreClient *m_core = nullptr;
     quint64 m_revision = 0;
+    bool m_hasLoaded = false;
+    bool m_writePending = false;
     QString m_featuresPath;
+    ReadFailureBanner *m_failureBanner = nullptr;
     QLabel *m_status = nullptr;
     QTableWidget *m_groupsTable = nullptr;
     QTableWidget *m_copiesTable = nullptr;

@@ -21,6 +21,9 @@ muzaiten::domain::CoreResult<Files> read(const CoreStore &core, const Database &
 std::unique_ptr<FeatureStore> analysis(const FeatureStore &store, const Files &files);
 muzaiten::domain::CoreResult<std::string> observedRecording(const CoreStore &core, const Track &track,
     const std::optional<std::vector<std::string>> &roots);
+muzaiten::domain::CoreResult<bool> readFlag(const CoreStore &core,
+    const muzaiten::domain::CoreInstallation &installation,
+    std::string_view subject, RadioAnnotation key);
 bool flag(const CoreStore &core, const muzaiten::domain::CoreInstallation &installation,
     std::string_view subject, RadioAnnotation key);
 bool flag(const CoreStore &core, const Track &track, RadioAnnotation key);

@@ -47,7 +47,8 @@ QString representablePath(std::string_view native);
 std::optional<std::vector<std::string>> configuredLocalRoots(const Database &library, const QString &directory);
 std::pair<Track, MetadataBlob::FullMetadata> projectLocalFile(const muzaiten::domain::LocalDirectoryFile &file, const QString &path);
 BrowseIndex makeBrowseIndex(muzaiten::domain::CoreStore &core, muzaiten::domain::LocalCatalogueRevision revision,
-    std::optional<std::vector<std::string>> roots, bool showPlaceholders, const std::function<bool()> &cancelled);
+    std::optional<std::vector<std::string>> roots, bool showPlaceholders, const std::function<bool()> &cancelled,
+    qsizetype browseBudgetBytes = 128 * 1024 * 1024);
 Track projectBrowseFile(const muzaiten::domain::LocalDirectoryFile &file, const BrowseFile &source,
     const BrowseAlbum &album);
 void applyLocalRating(const muzaiten::domain::CoreStore &core, Track &track, const QString &recording,

@@ -1,4 +1,5 @@
 #include "ui/MusicExplorerView.h"
+#include "ui/ReadFailureBanner.h"
 #include <QPointer>
 
 #include "core/HumanQuantity.h"
@@ -441,6 +442,12 @@ MusicExplorerView::MusicExplorerView(QWidget *parent)
     outer->setContentsMargins(0, 0, 0, 0);
     outer->setSpacing(0);
 
+    m_albumFailureBanner = new ReadFailureBanner(this);
+    m_albumFailureBanner->setObjectName(QStringLiteral("MusicExplorerAlbumFailureBanner"));
+    connect(m_albumFailureBanner, &ReadFailureBanner::retryRequested,
+            this, &MusicExplorerView::albumRetryRequested);
+    outer->addWidget(m_albumFailureBanner);
+
     m_scroll = new QScrollArea(this);
     m_scroll->setWidgetResizable(true);
     m_scroll->setFrameShape(QFrame::NoFrame);
@@ -453,7 +460,12 @@ MusicExplorerView::MusicExplorerView(QWidget *parent)
     m_rows->setContentsMargins(8, 8, 8, 8);
     m_rows->setSpacing(8);
     m_scroll->setWidget(m_content);
-    outer->addWidget(m_scroll);
+    outer->addWidget(m_scroll, 1);
+
+    m_trackFailureBanner = new ReadFailureBanner(this);
+    m_trackFailureBanner->setObjectName(QStringLiteral("MusicExplorerTrackFailureBanner"));
+    connect(m_trackFailureBanner, &ReadFailureBanner::retryRequested,
+            this, &MusicExplorerView::refreshExpandedTracks);
 
     m_inlineTrackTable = new TrackTable(this);
     m_inlineTrackTable->setChrome(TrackTableChrome::Inline);
@@ -517,8 +529,33 @@ void MusicExplorerView::setArtworkCache(ArtworkCache *cache)
     requestVisibleArtwork();
 }
 
+void MusicExplorerView::setAlbumLoadError(const Async::Error &error, bool refreshFailed)
+{
+    if (m_albumFailureBanner != nullptr) {
+        m_albumFailureBanner->showError(error, refreshFailed);
+    }
+}
+
+void MusicExplorerView::clearAlbumLoadError()
+{
+    if (m_albumFailureBanner != nullptr) {
+        m_albumFailureBanner->clearError();
+    }
+}
+
+bool MusicExplorerView::hasAlbumLoadError() const
+{
+    return m_albumFailureBanner != nullptr && m_albumFailureBanner->hasError();
+}
+
+bool MusicExplorerView::hasTrackLoadError() const
+{
+    return m_trackFailureBanner != nullptr && m_trackFailureBanner->hasError();
+}
+
 void MusicExplorerView::setAlbums(const QVector<Album> &albums)
 {
+    clearAlbumLoadError();
     // Redundant refreshes (re-selecting the same artist, a rating change
     // elsewhere, returning to the view) pass the same album set. Rebuilding for
     // those would clear all artwork and recreate every card, flashing the grid,
@@ -560,11 +597,29 @@ void MusicExplorerView::setAlbums(const QVector<Album> &albums)
 
 void MusicExplorerView::setTrackProvider(std::function<void(const Album &, QObject *, std::function<void(QVector<Track>)>)> provider)
 {
+    if (!provider) {
+        setTrackResultProvider({});
+        return;
+    }
+    setTrackResultProvider([provider = std::move(provider)](const Album &album, QObject *context,
+        std::function<void(Async::Result<QVector<Track>>)> done) {
+        provider(album, context, [done = std::move(done)](QVector<Track> tracks) {
+            Async::Result<QVector<Track>> result;
+            result.status = Async::Status::Ok;
+            result.value = std::move(tracks);
+            done(std::move(result));
+        });
+    });
+}
+
+void MusicExplorerView::setTrackResultProvider(
+    std::function<void(const Album &, QObject *, std::function<void(Async::Result<QVector<Track>>)>)> provider)
+{
     m_trackProvider = std::move(provider);
     refreshExpandedTracks();
 }
 
-void MusicExplorerView::setTrackFlagResolver(std::function<bool(const Track &, const QString &)> resolver)
+void MusicExplorerView::setTrackFlagResolver(std::function<std::optional<bool>(const Track &, const QString &)> resolver)
 {
     m_inlineTrackTable->setTrackFlagResolver(std::move(resolver));
 }
@@ -1003,6 +1058,7 @@ void MusicExplorerView::rebuildLayout()
                 m_expandedPanel = new ExpandedPanel(m_content);
                 m_expandedPanel->setUpdatesEnabled(false);
                 m_inlineTrackTable->setUpdatesEnabled(false);
+                m_expandedPanel->layout()->addWidget(m_trackFailureBanner);
                 m_expandedPanel->layout()->addWidget(m_inlineTrackTable);
                 m_inlineTrackTable->show();
                 m_rows->addWidget(m_expandedPanel);
@@ -1094,6 +1150,8 @@ void MusicExplorerView::applySortedAlbums(const QVector<Album> &albums)
 
 void MusicExplorerView::clearContent()
 {
+    m_trackFailureBanner->setParent(this);
+    m_trackFailureBanner->clearError();
     m_inlineTrackTable->setParent(this);
     m_inlineTrackTable->hide();
     m_expandedPanel = nullptr;
@@ -1173,6 +1231,7 @@ bool MusicExplorerView::placeExpandedPanelAtRow(int row)
         m_expandedPanel = new ExpandedPanel(m_content);
         m_expandedPanel->setUpdatesEnabled(false);
         m_inlineTrackTable->setUpdatesEnabled(false);
+        m_expandedPanel->layout()->addWidget(m_trackFailureBanner);
         m_expandedPanel->layout()->addWidget(m_inlineTrackTable);
         m_inlineTrackTable->show();
     } else {
@@ -1226,6 +1285,8 @@ bool MusicExplorerView::removeExpandedPanelInPlace()
         m_scroll->viewport()->setUpdatesEnabled(false);
         m_content->setUpdatesEnabled(false);
     }
+    m_trackFailureBanner->setParent(this);
+    m_trackFailureBanner->clearError();
     m_inlineTrackTable->setParent(this);
     m_inlineTrackTable->hide();
     m_rows->removeWidget(m_expandedPanel);
@@ -1270,6 +1331,8 @@ void MusicExplorerView::clearExpandedAlbum()
     m_expandedAlbumRow = -1;
     m_expandedAlbumKey.clear();
     m_inlineTracksKey.clear();
+    m_trackFailureBanner->setParent(this);
+    m_trackFailureBanner->clearError();
     m_inlineTrackTable->setParent(this);
     m_inlineTrackTable->hide();
     setFocus(Qt::OtherFocusReason);
@@ -1284,6 +1347,7 @@ void MusicExplorerView::refreshExpandedTracks()
         : rowForKey(m_expandedAlbumKey);
     const quint64 revision = ++m_tracksRevision;
     if (!m_trackProvider || row < 0) {
+        m_trackFailureBanner->clearError();
         m_inlineTrackTable->setTracks({});
         m_inlineTracksKey.clear();
         return;
@@ -1292,13 +1356,22 @@ void MusicExplorerView::refreshExpandedTracks()
     if (m_inlineTracksKey != title) {
         // The table still lists the previously expanded album. Clear it before
         // its read starts, so a row cannot activate the wrong album's track.
+        m_trackFailureBanner->clearError();
         m_inlineTrackTable->setTracks({});
         m_inlineTracksKey.clear();
     }
     const QPointer<MusicExplorerView> guard(this);
-    m_trackProvider(m_albums.at(row), this, [guard, revision, title](QVector<Track> tracks) {
+    m_trackProvider(m_albums.at(row), this, [guard, revision, title](Async::Result<QVector<Track>> result) {
         if (!guard || guard->m_tracksRevision != revision || guard->m_expandedAlbumKey != title) return;
-        guard->m_inlineTrackTable->setTracks(tracks);
+        if (result.status == Async::Status::Canceled || result.status == Async::Status::Superseded) return;
+        if (!result.ok()) {
+            Async::recordDiagnostic(QStringLiteral("music_explorer_tracks"), result.error);
+            const bool hasConfirmed = guard->m_inlineTracksKey == title && guard->m_inlineTrackTable->rowCount() > 0;
+            guard->m_trackFailureBanner->showError(result.error, hasConfirmed);
+            return;
+        }
+        guard->m_trackFailureBanner->clearError();
+        guard->m_inlineTrackTable->setTracks(*result.value);
         guard->m_inlineTracksKey = title;
     });
 }

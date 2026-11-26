@@ -37,6 +37,7 @@ QueueScreen::QueueScreen(QWidget *parent)
     connect(m_table, &QueueTable::trackFlagChanged, this, &QueueScreen::trackFlagChanged);
     connect(m_table, &QueueTable::trackLibraryRequested, this, &QueueScreen::trackLibraryRequested);
     connect(m_table, &QueueTable::viewSettingsChanged, this, &QueueScreen::viewSettingsChanged);
+    connect(m_table, &QueueTable::annotationRetryRequested, this, &QueueScreen::annotationRetryRequested);
 }
 
 void QueueScreen::setQueueStore(QueueStore *store)
@@ -49,9 +50,24 @@ void QueueScreen::setPickReasonResolver(std::function<QString(const QString &)> 
     m_table->setPickReasonResolver(std::move(resolver));
 }
 
-void QueueScreen::setTrackFlagResolver(std::function<bool(const Track &, const QString &)> resolver)
+void QueueScreen::setTrackFlagResolver(std::function<std::optional<bool>(const Track &, const QString &)> resolver)
 {
     m_table->setTrackFlagResolver(std::move(resolver));
+}
+
+void QueueScreen::setAnnotationLoadError(const Async::Error &error, bool refreshFailed)
+{
+    m_table->setAnnotationLoadError(error, refreshFailed);
+}
+
+void QueueScreen::clearAnnotationLoadError()
+{
+    m_table->clearAnnotationLoadError();
+}
+
+bool QueueScreen::hasAnnotationLoadError() const
+{
+    return m_table->hasAnnotationLoadError();
 }
 
 QString QueueScreen::viewSettingsJson() const

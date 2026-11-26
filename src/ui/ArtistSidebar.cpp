@@ -3,6 +3,7 @@
 #include "core/Artist.h"
 #include "ui/OverlayScrollBar.h"
 #include "ui/PanelBorderStyle.h"
+#include "ui/ReadFailureBanner.h"
 #include "ui/RowHeightWheel.h"
 #include "ui/SelectionColors.h"
 
@@ -133,6 +134,11 @@ ArtistSidebar::ArtistSidebar(QWidget *parent)
 
     connect(m_tabBar, &QTabBar::currentChanged, this, &ArtistSidebar::librarySourceChanged);
 
+    m_failureBanner = new ReadFailureBanner(this);
+    m_failureBanner->setObjectName(QStringLiteral("ArtistReadFailureBanner"));
+    connect(m_failureBanner, &ReadFailureBanner::retryRequested, this, &ArtistSidebar::retryRequested);
+    layout->addWidget(m_failureBanner);
+
     m_model = new QStandardItemModel(this);
     m_emptyMessage = new QLabel(QStringLiteral("Loading artists…"), this);
     m_emptyMessage->setObjectName(QStringLiteral("ArtistListStatus"));
@@ -161,12 +167,34 @@ ArtistSidebar::ArtistSidebar(QWidget *parent)
 
 void ArtistSidebar::setEmptyMessage(const QString &message)
 {
-    m_emptyMessage->setVisible(m_model->rowCount() == 0);
+    m_emptyMessage->setVisible(m_model->rowCount() == 0 && !m_failureBanner->hasError());
     if (m_model->rowCount() == 0) m_emptyMessage->setText(message);
+}
+
+void ArtistSidebar::setLoadError(const Async::Error &error, bool refreshFailed)
+{
+    m_failureBanner->showError(error, refreshFailed);
+    if (m_model->rowCount() == 0) {
+        m_emptyMessage->setVisible(false);
+    }
+}
+
+void ArtistSidebar::clearLoadError()
+{
+    m_failureBanner->clearError();
+    if (m_model->rowCount() == 0) {
+        m_emptyMessage->setVisible(true);
+    }
+}
+
+bool ArtistSidebar::hasLoadError() const
+{
+    return m_failureBanner != nullptr && m_failureBanner->hasError();
 }
 
 void ArtistSidebar::setArtists(const QVector<Artist> &artists)
 {
+    clearLoadError();
     // Preserve the user's selection + scroll across the clear/repopulate, so a
     // background refresh (the metadata fill re-runs this often) doesn't reset the
     // list to the top or yank it back to the selected artist.

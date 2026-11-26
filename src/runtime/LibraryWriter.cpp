@@ -19,6 +19,7 @@ public:
     {
         if (ready) return true;
         if (!library.open(paths.library.path())) { error = library.lastError(); return false; }
+        if (paths.selectedHistory) library.setRejectContentGroupPinWrites(true);
         if (!paths.playlists.isEmpty() && !playlists.open(paths.playlists.path())) { error = playlists.lastError(); return false; }
         if (!paths.history.isEmpty() && !history.isOpen()) { error = history.lastError(); return false; }
         if (paths.delivery.legacyBridge && !paths.history.isEmpty()) {
@@ -78,6 +79,7 @@ public:
             return false;
         }
         bool accepted = false;
+        bool sqlFault = false;
         try {
             SqlUtil::ErrorCapture failures;
             LibraryWriter::Stores written{library, playlists, history, delivery.get()};
@@ -85,6 +87,7 @@ public:
             if (!failures.error().isEmpty()) {
                 error = failures.error();
                 accepted = false;
+                sqlFault = true;
             }
         } catch (...) {
             rollback();
@@ -93,6 +96,9 @@ public:
         if (!accepted) {
             if (error.isEmpty()) error = QStringLiteral("Storage batch was rejected");
             rollback();
+            if (!sqlFault) {
+                throw AsyncStoreRejection(Async::classifyStorageMessage(error, QStringLiteral("library_write")));
+            }
             return false;
         }
         if (writesHistory && !history.commitBatch()) {
@@ -143,7 +149,8 @@ Async::RequestId LibraryWriter::write(QObject *context, Async::Revision revision
     const QPointer<QObject> recipient(context != nullptr ? context : this);
     return m_impl->workers.submit(context, revision, [stores, batch = std::move(batch)](WriteStores &writes) {
         QString error;
-        if (!writes.run(stores, batch, error)) throw std::runtime_error(error.toStdString());
+        if (!writes.run(stores, batch, error))
+            throw AsyncStoreFault(Async::classifyStorageMessage(error, QStringLiteral("library_write")));
     }, [this, recipient, done = std::move(done)](Async::RequestId id, Async::Revision rev, Async::Status status, Async::Error error) mutable {
         if (status == Async::Status::Failed) emit writeFailed(id, error.message);
         if (status == Async::Status::Ok) emit committed(id, rev);

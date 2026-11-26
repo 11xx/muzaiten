@@ -79,6 +79,49 @@ private slots:
                              QStringLiteral("Copy path"),
                          }));
     }
+
+    void unknownFlagsAreExplicitlyMarkedAndNotPresentedAsFalse()
+    {
+        QMenu menu;
+        bool neverRadioCalled = false;
+        bool neverRadioArg = false;
+        TrackMenuSections::Callbacks callbacks;
+        callbacks.playNow = []() {};
+        callbacks.setNeverRadio = [&](bool on) {
+            neverRadioCalled = true;
+            neverRadioArg = on;
+        };
+        callbacks.setNoLearn = [](bool) {};
+
+        TrackMenuSections::appendTrackSections(menu, callbacks, {
+            .trackCount = 1,
+            .neverRadioChecked = std::nullopt,
+            .noLearnChecked = std::nullopt,
+        });
+
+        QAction *playAction = nullptr;
+        QAction *neverRadio = nullptr;
+        QAction *noLearn = nullptr;
+        for (QAction *action : menu.actions()) {
+            if (action->text() == QStringLiteral("Play")) playAction = action;
+            if (action->text().startsWith(QStringLiteral("Never play on radio"))) neverRadio = action;
+            if (action->text().startsWith(QStringLiteral("Don't learn from this"))) noLearn = action;
+        }
+        QVERIFY(playAction != nullptr);
+        QVERIFY(playAction->isEnabled());
+        QVERIFY(neverRadio != nullptr);
+        QCOMPARE(neverRadio->text(), QStringLiteral("Never play on radio (unknown)"));
+        QVERIFY(!neverRadio->isCheckable());
+        QCOMPARE(neverRadio->property("flagState").toString(), QStringLiteral("unknown"));
+        QVERIFY(noLearn != nullptr);
+        QCOMPARE(noLearn->text(), QStringLiteral("Don't learn from this (unknown)"));
+        QVERIFY(!noLearn->isCheckable());
+        QCOMPARE(noLearn->property("flagState").toString(), QStringLiteral("unknown"));
+
+        neverRadio->trigger();
+        QVERIFY(neverRadioCalled);
+        QVERIFY(neverRadioArg);
+    }
 };
 
 QTEST_MAIN(TrackMenuSectionsTest)

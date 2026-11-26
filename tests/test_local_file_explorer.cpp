@@ -711,6 +711,7 @@ private slots:
     void playerBarPersonalEditsSurviveFrontierAdvances();
     void optimisticCoalescedRatingUx();
     void ratingsAfterTagPublishAvoidRebuildsAndStaleErrors();
+    void bulkRatingAndFlagPacingAndShutdownFlush();
     void remoteMetadataRedaction();
     void coreHistoryDesktop();
     void sharingPrivacyOccurrenceExtensions();
@@ -3061,9 +3062,20 @@ void LocalFileExplorerTest::corePlaylistLazyLoading()
 
     // Multi-select Play and Add to queue stay enabled and load unloaded Core
     // playlists sequentially on demand (Alpha is not cached while Beta is active).
+    const auto rowForPlaylist = [&](const QString &name) -> int {
+        for (int row = 0; row < playlistList->count(); ++row) {
+            if (playlistList->item(row)->text() == name) return row;
+        }
+        return -1;
+    };
+    const int alphaRow = rowForPlaylist(u"Alpha"_s);
+    const int betaRow = rowForPlaylist(u"Beta"_s);
+    const int gammaRow = rowForPlaylist(u"Gamma"_s);
+    QVERIFY(alphaRow >= 0 && betaRow >= 0 && gammaRow >= 0);
     playlistList->clearSelection();
-    playlistList->item(0)->setSelected(true);
-    playlistList->item(1)->setSelected(true);
+    playlistList->item(alphaRow)->setSelected(true);
+    playlistList->item(betaRow)->setSelected(true);
+    const int contextRow = std::min(alphaRow, betaRow);
     const auto triggerMultiMenuAction = [&](const QString &actionText) {
         bool sawPlay = false, sawQueue = false, sawPlayNext = false, triggered = false;
         QTimer::singleShot(0, [&] {
@@ -3080,21 +3092,23 @@ void LocalFileExplorerTest::corePlaylistLazyLoading()
             }
             menu->close();
         });
-        const QRect rect = playlistList->visualItemRect(playlistList->item(0));
+        const QRect rect = playlistList->visualItemRect(playlistList->item(contextRow));
         QMetaObject::invokeMethod(playlistList, "customContextMenuRequested",
                                   Qt::DirectConnection, Q_ARG(QPoint, rect.center()));
         return sawPlay && sawQueue && sawPlayNext && triggered;
     };
+
+    const QStringList expectedMultiTitles = alphaRow < betaRow
+        ? QStringList{u"Alpha One"_s, u"Alpha Two"_s, u"Beta Two"_s, u"Beta One"_s}
+        : QStringList{u"Beta Two"_s, u"Beta One"_s, u"Alpha One"_s, u"Alpha Two"_s};
 
     QSignalSpy corePlaySpy(playlistView, &PlaylistView::corePlayRequested);
     QVERIFY(triggerMultiMenuAction(u"Play"_s));
     QTRY_COMPARE(corePlaySpy.count(), 1);
     const auto playedTracks = qvariant_cast<QVector<Track>>(corePlaySpy.first().at(0));
     QCOMPARE(playedTracks.size(), 4);
-    QCOMPARE(playedTracks.at(0).title, u"Alpha One"_s);
-    QCOMPARE(playedTracks.at(1).title, u"Alpha Two"_s);
-    QCOMPARE(playedTracks.at(2).title, u"Beta Two"_s);
-    QCOMPARE(playedTracks.at(3).title, u"Beta One"_s);
+    for (int i = 0; i < expectedMultiTitles.size(); ++i)
+        QCOMPARE(playedTracks.at(i).title, expectedMultiTitles.at(i));
     QCOMPARE(corePlaySpy.first().at(2).toLongLong(), 0);
 
     QSignalSpy coreQueueSpy(playlistView, &PlaylistView::coreQueueRequested);
@@ -3102,13 +3116,15 @@ void LocalFileExplorerTest::corePlaylistLazyLoading()
     QTRY_COMPARE(coreQueueSpy.count(), 1);
     const auto queuedTracks = qvariant_cast<QVector<Track>>(coreQueueSpy.first().at(0));
     QCOMPARE(queuedTracks.size(), 4);
+    for (int i = 0; i < expectedMultiTitles.size(); ++i)
+        QCOMPARE(queuedTracks.at(i).title, expectedMultiTitles.at(i));
     QCOMPARE(coreQueueSpy.first().at(1).toBool(), false);
     QCOMPARE(coreQueueSpy.first().at(2).toBool(), false);
 
     // Selecting Gamma triggers a reloadItems failure: error must appear visibly
     // in m_header and playlistNotice, then clear on the next successful load.
     QSignalSpy notices(playlistView, &PlaylistView::playlistNotice);
-    playlistList->setCurrentRow(2);
+    playlistList->setCurrentRow(rowForPlaylist(u"Gamma"_s));
     QTRY_VERIFY(!notices.isEmpty());
     const QString itemError = notices.last().first().toString();
     QVERIFY(!itemError.isEmpty());
@@ -3117,7 +3133,7 @@ void LocalFileExplorerTest::corePlaylistLazyLoading()
     QCOMPARE(header->text(), itemError);
     QCOMPARE(itemTable->model()->rowCount(), 0);
 
-    playlistList->setCurrentRow(0);
+    playlistList->setCurrentRow(rowForPlaylist(u"Alpha"_s));
     QTRY_COMPARE(itemTable->model()->rowCount(), 2);
     QTRY_VERIFY(header->isHidden());
 
@@ -3138,7 +3154,7 @@ void LocalFileExplorerTest::corePlaylistLazyLoading()
     playlistView->reloadPlaylists();
     QTRY_VERIFY(header->isHidden());
     QTRY_COMPARE(itemTable->model()->rowCount(), 2);
-    playlistList->setCurrentRow(2);
+    playlistList->setCurrentRow(rowForPlaylist(u"Gamma"_s));
     QTRY_COMPARE(itemTable->model()->rowCount(), 1);
 
     QVERIFY(desktop.shutdown());
@@ -7916,6 +7932,333 @@ void LocalFileExplorerTest::bootAndBrowsePerformanceRegressions()
             QCOMPARE(restored[i].effectiveRating0To100, expectedRatings[i]);
         }
         QVERIFY(desktop.shutdown());
+    }
+}
+
+void LocalFileExplorerTest::bulkRatingAndFlagPacingAndShutdownFlush()
+{
+    using domain::PersonalState;
+    using domain::RadioAnnotation;
+
+    QTemporaryDir state, media;
+    QVERIFY(state.isValid() && media.isValid());
+    const auto priorRoot = qgetenv("MUZAITEN_STATE_ROOT");
+    const QScopeGuard restore([priorRoot] { qputenv("MUZAITEN_STATE_ROOT", priorRoot); });
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+
+    const auto stores = StoreGeneration::select();
+    const auto generation = domain::GenerationId::mint();
+    QVERIFY(initializePair(stores.profile(), generation));
+    const auto pair = domain::HistoryPath::checked(stores.profile(), generation);
+    QVERIFY(pair);
+
+    constexpr int kTrackCount = 26;
+    QStringList paths;
+    paths.reserve(kTrackCount);
+    for (int i = 0; i < kTrackCount; ++i) {
+        const QString file = media.filePath(QStringLiteral("%1-bulk.wav").arg(i + 1, 2, 10, QLatin1Char('0')));
+        const QByteArray title = QStringLiteral("Bulk Track %1").arg(i + 1, 2, 10, QLatin1Char('0')).toUtf8();
+        const QByteArray pos = QStringLiteral("%1/%2").arg(i + 1).arg(kTrackCount).toUtf8();
+        QVERIFY(taggedAudio(file, nullptr, title.constData(), pos.constData(), "1/1"));
+        paths.push_back(file);
+    }
+
+    const auto factory = [] { return new RuntimeTest::InertPlayback; };
+    {
+        NavigationFixture setup(factory, RuntimeHost::Mode::Threaded);
+        QVERIFY2(setup.start({}, 10000, &generation), qPrintable(setup.startupError()));
+        setup.client()->post([&](AppCore &core) {
+            QVERIFY(core.database()->saveScanRoot(scanRoot(media.path())));
+        });
+        QVERIFY(setup.drain());
+        QVERIFY(awaitScan(setup, media.path()));
+        QVERIFY(setup.shutdown());
+    }
+
+    std::vector<std::string> recordings;
+    recordings.reserve(kTrackCount);
+    QSet<QString> uniqueRecordings;
+    for (const QString &path : paths) {
+        const auto rec = pathRecording(*pair, path);
+        QVERIFY(!rec.empty());
+        uniqueRecordings.insert(QString::fromStdString(rec));
+        recordings.push_back(rec);
+    }
+    QCOMPARE(uniqueRecordings.size(), kTrackCount);
+
+    const auto held = [&](const std::string &subject) {
+        const auto core = domain::CoreStore::open(pair->corePath());
+        const auto install = core->installation();
+        const std::array subjects{subject};
+        auto view = core->personalViews(install->listener, subjects);
+        return std::move(view->front());
+    };
+    const auto coreFile = QDir(stores.profile().data).filePath(
+        u"generations/%1/core.sqlite"_s.arg(QString::fromStdString(generation.text())));
+    const auto countAnnotations = [&](const std::string &subject, const char *kind) {
+        sqlite3 *db = nullptr;
+        if (sqlite3_open_v2(QFile::encodeName(coreFile).constData(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+            if (db) sqlite3_close(db);
+            return -1;
+        }
+        const QScopeGuard close([&] { sqlite3_close(db); });
+        sqlite3_stmt *stmt = nullptr;
+        if (sqlite3_prepare_v2(db, R"(SELECT COUNT(*) FROM annotation a
+                JOIN annotation_key k ON k.k=a.k JOIN identity s ON s.rid=k.subject_rid
+                WHERE s.public_id=?1 AND k.kind=?2)", -1, &stmt, nullptr) != SQLITE_OK) return -1;
+        const QScopeGuard fin([&] { sqlite3_finalize(stmt); });
+        sqlite3_bind_text(stmt, 1, subject.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 2, kind, -1, SQLITE_TRANSIENT);
+        return sqlite3_step(stmt) == SQLITE_ROW ? sqlite3_column_int(stmt, 0) : -1;
+    };
+    const auto coreFlag = [&](const std::string &subject, RadioAnnotation key) {
+        const auto core = domain::CoreStore::open(pair->corePath());
+        const auto install = core->installation();
+        const auto grouped = core->groupedAnnotations(install->listener, subject,
+            key == RadioAnnotation::NeverRadio ? "org.muzaiten.never-radio/1" : "org.muzaiten.no-learn/1");
+        if (!grouped || grouped->heads.empty()) return false;
+        const auto &head = grouped->heads.front();
+        if (head.state != PersonalState::Set || !head.value) return false;
+        const auto *flag = muzaiten::musicdata::get<bool>(&*head.value);
+        return flag && *flag;
+    };
+
+    QVector<int> shutdownExpectedRatings(kTrackCount, Rating::unset);
+    QVector<bool> shutdownExpectedNeverRadio(kTrackCount, false);
+
+    {
+        NavigationFixture desktop(factory, RuntimeHost::Mode::Threaded);
+        QVERIFY2(desktop.start({}, 10000, &generation), qPrintable(desktop.startupError()));
+        desktop.showWindow();
+        desktop.window()->resize(1160, 760);
+        desktop.window()->activateWindow();
+
+        auto *sync = desktop.window()->findChild<RatingSyncController *>();
+        auto *table = desktop.window()->findChild<TrackTable *>();
+        auto *grid = desktop.window()->findChild<AlbumGrid *>();
+        QVERIFY(sync && table && grid);
+
+        QStringList statusMessages;
+        QObject::connect(desktop.window()->statusBar(), &QStatusBar::messageChanged, desktop.window(),
+            [&](const QString &msg) {
+                if (!msg.isEmpty()) statusMessages.push_back(msg);
+            });
+        const auto queueOrSaveError = [&]() -> QString {
+            for (const QString &msg : statusMessages) {
+                if (msg.contains(u"Generation command queue is full"_s, Qt::CaseInsensitive)
+                    || msg.contains(u"library is busy"_s, Qt::CaseInsensitive)
+                    || msg.contains(u"could not be saved"_s, Qt::CaseInsensitive)
+                    || msg.contains(u"Could not update taste control"_s, Qt::CaseInsensitive)) {
+                    return msg;
+                }
+            }
+            return {};
+        };
+
+        QTRY_COMPARE(grid->rowCount(), 1);
+        grid->setCurrentRow(0);
+        grid->activateCurrentAlbum();
+        QTRY_COMPARE(table->rowCount(), kTrackCount);
+
+        QVector<Track> tracks;
+        tracks.reserve(kTrackCount);
+        for (int i = 0; i < kTrackCount; ++i) tracks.push_back(panelTrack(table, i));
+        for (int i = 0; i < kTrackCount; ++i) {
+            QCOMPARE(tracks.at(i).path, paths.at(i));
+            QVERIFY(tracks.at(i).localFile.has_value());
+        }
+
+        // 1. Fire 26 distinct track rating edits in a single tick with 0 ms debounce
+        //    (well over DomainCoordinator::maxPending = 16).
+        statusMessages.clear();
+        sync->setEditDebounceMs(0);
+        for (int i = 0; i < kTrackCount; ++i) {
+            const int score = ((i % 5) + 1) * 20;
+            emit table->trackRatingChanged(tracks.at(i), score);
+        }
+        // Immediate 0 ms optimistic UI across all 26 rows.
+        for (int i = 0; i < kTrackCount; ++i) {
+            const QString expectedTip = QStringLiteral("%1/100").arg(((i % 5) + 1) * 20);
+            QCOMPARE(table->model()->index(i, 0).data(Qt::ToolTipRole).toString(), expectedTip);
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(!sync->hasPendingEdits(), 15000);
+        QVERIFY2(queueOrSaveError().isEmpty(), qPrintable(queueOrSaveError()));
+        for (int i = 0; i < kTrackCount; ++i) {
+            QCOMPARE(held(recordings.at(i)).active.score, std::optional<unsigned>(((i % 5) + 1) * 20));
+        }
+
+        // 2. Burst with round-trip coalescing (zero Core writes for round-trip subject,
+        //    one write for multi-step subject) across all 26 tracks in one tick.
+        statusMessages.clear();
+        const int beforeRoundTrip = countAnnotations(recordings.at(25), "rating/1");
+        const int beforeMultiStep = countAnnotations(recordings.at(24), "rating/1");
+        const int roundTripInitial = ((25 % 5) + 1) * 20;
+        sync->setEditDebounceMs(80);
+        for (int i = 0; i < 24; ++i) {
+            emit table->trackRatingChanged(tracks.at(i), ((i % 5) + 1) * 10);
+        }
+        emit table->trackRatingChanged(tracks.at(24), 10);
+        emit table->trackRatingChanged(tracks.at(24), 50);
+        emit table->trackRatingChanged(tracks.at(25), 10);
+        emit table->trackRatingChanged(tracks.at(25), roundTripInitial);
+        // Immediate optimistic UI reflects coalesced targets.
+        QCOMPARE(table->model()->index(24, 0).data(Qt::ToolTipRole).toString(), u"50/100"_s);
+        QCOMPARE(table->model()->index(25, 0).data(Qt::ToolTipRole).toString(),
+            QStringLiteral("%1/100").arg(roundTripInitial));
+        QTRY_VERIFY_WITH_TIMEOUT(!sync->hasPendingEdits(), 15000);
+        QVERIFY2(queueOrSaveError().isEmpty(), qPrintable(queueOrSaveError()));
+        for (int i = 0; i < 24; ++i) {
+            QCOMPARE(held(recordings.at(i)).active.score, std::optional<unsigned>(((i % 5) + 1) * 10));
+        }
+        QCOMPARE(held(recordings.at(24)).active.score, std::optional<unsigned>(50));
+        QCOMPARE(held(recordings.at(25)).active.score, std::optional<unsigned>(roundTripInitial));
+        QCOMPARE(countAnnotations(recordings.at(24), "rating/1"), beforeMultiStep + 1);
+        QCOMPARE(countAnnotations(recordings.at(25), "rating/1"), beforeRoundTrip);
+
+        // 3. Multi-select Clear rating across all 26 tracks in a single tick.
+        statusMessages.clear();
+        sync->setEditDebounceMs(0);
+        for (int i = 0; i < kTrackCount; ++i) {
+            emit table->trackRatingChanged(tracks.at(i), Rating::unset);
+        }
+        for (int i = 0; i < kTrackCount; ++i) {
+            QCOMPARE(panelTrack(table, i).effectiveRating0To100, Rating::unset);
+            QCOMPARE(table->model()->index(i, 0).data(Qt::ToolTipRole).toString(), tracks.at(i).path);
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(!sync->hasPendingEdits(), 15000);
+        QVERIFY2(queueOrSaveError().isEmpty(), qPrintable(queueOrSaveError()));
+        for (int i = 0; i < kTrackCount; ++i) {
+            QCOMPARE(held(recordings.at(i)).active.state, PersonalState::Cleared);
+        }
+
+        // 4. Bulk track-flag toggles: 26 distinct never_radio and 26 distinct no_learn
+        //    toggles in a single tick, plus rapid flip-flops on overlapping tracks.
+        statusMessages.clear();
+        auto *queue = desktop.window()->findChild<QueueTable *>();
+        QVERIFY(queue);
+        auto *queueRows = queue->findChild<QTableView *>();
+        QVERIFY(queueRows);
+        desktop.client()->post([tracks](AppCore &core) {
+            core.player()->resetQueue(tracks);
+        });
+        QTRY_COMPARE(queueRows->model()->rowCount(), kTrackCount);
+        const auto inspectQueueFlag = [](QTableView *view, int row, const QString &label) {
+            view->clearSelection();
+            view->selectRow(row);
+            view->scrollTo(view->model()->index(row, 1));
+            QRect rect;
+            for (int col = 0; col < view->model()->columnCount() && !rect.isValid(); ++col)
+                rect = view->visualRect(view->model()->index(row, col));
+            const auto checked = std::make_shared<bool>(false);
+            QTimer::singleShot(0, view, [checked, label] {
+                auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+                if (!menu) return;
+                for (auto *action : menu->actions()) {
+                    if (action->text() != label) continue;
+                    *checked = action->isChecked();
+                    break;
+                }
+                menu->close();
+            });
+            view->customContextMenuRequested(rect.center());
+            return *checked;
+        };
+
+        QVector<bool> expectedNeverRadio(kTrackCount, true);
+        QVector<bool> expectedNoLearn(kTrackCount, true);
+        for (int i = 0; i < kTrackCount; ++i) {
+            emit table->trackFlagChanged(tracks.at(i), u"never_radio"_s, true);
+            emit table->trackFlagChanged(tracks.at(i), u"no_learn"_s, true);
+        }
+        // Rapid flip-flop toggles on overlapping tracks in the same tick.
+        for (int i = 0; i < 12; i += 2) {
+            emit table->trackFlagChanged(tracks.at(i), u"never_radio"_s, false);
+            emit table->trackFlagChanged(tracks.at(i), u"never_radio"_s, true);
+            emit table->trackFlagChanged(tracks.at(i), u"never_radio"_s, false);
+            expectedNeverRadio[i] = false;
+        }
+        for (int i = 1; i < 12; i += 2) {
+            emit table->trackFlagChanged(tracks.at(i), u"no_learn"_s, false);
+            emit table->trackFlagChanged(tracks.at(i), u"no_learn"_s, true);
+            emit table->trackFlagChanged(tracks.at(i), u"no_learn"_s, false);
+            expectedNoLearn[i] = false;
+        }
+
+        // Immediate optimistic UI reflects final flip-flop states.
+        QVERIFY(!inspectQueueFlag(queueRows, 0, u"Never play on radio"_s));
+        QVERIFY(inspectQueueFlag(queueRows, 1, u"Never play on radio"_s));
+        QVERIFY(inspectQueueFlag(queueRows, 25, u"Never play on radio"_s));
+        QVERIFY(inspectQueueFlag(queueRows, 0, u"Don't learn from this"_s));
+        QVERIFY(!inspectQueueFlag(queueRows, 1, u"Don't learn from this"_s));
+        QVERIFY(inspectQueueFlag(queueRows, 25, u"Don't learn from this"_s));
+
+        QTRY_VERIFY_WITH_TIMEOUT(radioQuery(desktop, [&](AppCore &core) {
+            for (int i = 0; i < kTrackCount; ++i) {
+                if (core.trackFlag(tracks.at(i).path, u"never_radio"_s) != expectedNeverRadio.at(i)) return false;
+                if (core.trackFlag(tracks.at(i).path, u"no_learn"_s) != expectedNoLearn.at(i)) return false;
+            }
+            return true;
+        }), 15000);
+        QVERIFY2(queueOrSaveError().isEmpty(), qPrintable(queueOrSaveError()));
+
+        // Also exercise the real multi-select QueueTable context menu across all 26 rows.
+        queueRows->selectAll();
+        queueRows->scrollTo(queueRows->model()->index(0, 1));
+        {
+            QRect rect;
+            for (int col = 0; col < queueRows->model()->columnCount() && !rect.isValid(); ++col)
+                rect = queueRows->visualRect(queueRows->model()->index(0, col));
+            QTimer::singleShot(0, queueRows, [] {
+                auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+                if (!menu) return;
+                for (auto *action : menu->actions()) {
+                    if (action->text() == u"Never play on radio"_s) {
+                        action->trigger();
+                        break;
+                    }
+                }
+                menu->close();
+            });
+            queueRows->customContextMenuRequested(rect.center());
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(radioQuery(desktop, [&](AppCore &core) {
+            for (int i = 0; i < kTrackCount; ++i) {
+                if (!core.trackFlag(tracks.at(i).path, u"never_radio"_s)) return false;
+            }
+            return true;
+        }), 15000);
+        QVERIFY2(queueOrSaveError().isEmpty(), qPrintable(queueOrSaveError()));
+
+        // 5. Shutdown flush: queue 24 debouncing rating edits AND 22 pending flag toggles
+        //    under a 5-second debounce, then shut down immediately.
+        statusMessages.clear();
+        sync->setEditDebounceMs(5000);
+        for (int i = 0; i < 24; ++i) {
+            const int score = ((i % 5) + 1) * 20;
+            shutdownExpectedRatings[i] = score;
+            emit table->trackRatingChanged(tracks.at(i), score);
+        }
+        for (int i = 0; i < kTrackCount; ++i) {
+            shutdownExpectedNeverRadio[i] = (i >= 22) ? true : ((i % 2) == 0);
+            if (i < 22) emit table->trackFlagChanged(tracks.at(i), u"never_radio"_s, shutdownExpectedNeverRadio.at(i));
+        }
+        QVERIFY(sync->hasPendingEdits());
+        for (int i = 0; i < 24; ++i) {
+            QCOMPARE(held(recordings.at(i)).active.state, PersonalState::Cleared);
+        }
+        QVERIFY(desktop.shutdown(15000));
+        QVERIFY2(queueOrSaveError().isEmpty(), qPrintable(queueOrSaveError()));
+    }
+
+    // Verify all 24 shutdown-flushed ratings and all 26 flag states persisted cleanly in Core.
+    for (int i = 0; i < 24; ++i) {
+        QCOMPARE(held(recordings.at(i)).active.score, std::optional<unsigned>(shutdownExpectedRatings.at(i)));
+    }
+    for (int i = 24; i < kTrackCount; ++i) {
+        QCOMPARE(held(recordings.at(i)).active.state, PersonalState::Cleared);
+    }
+    for (int i = 0; i < kTrackCount; ++i) {
+        QCOMPARE(coreFlag(recordings.at(i), RadioAnnotation::NeverRadio), shutdownExpectedNeverRadio.at(i));
     }
 }
 

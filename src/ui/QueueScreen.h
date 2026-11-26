@@ -2,11 +2,13 @@
 
 #include <QWidget>
 
+#include "core/AsyncResult.h"
 #include "core/Track.h"
 #include "runtime/CoreCommands.h"
 #include "ui/KeybindCatalog.h"
 
 #include <functional>
+#include <optional>
 
 class QueueStore;
 class QueueTable;
@@ -19,7 +21,10 @@ public:
 
     void setQueueStore(QueueStore *store);
     void setPickReasonResolver(std::function<QString(const QString &)> resolver);
-    void setTrackFlagResolver(std::function<bool(const Track &, const QString &)> resolver);
+    void setTrackFlagResolver(std::function<std::optional<bool>(const Track &, const QString &)> resolver);
+    void setAnnotationLoadError(const Async::Error &error, bool refreshFailed);
+    void clearAnnotationLoadError();
+    bool hasAnnotationLoadError() const;
     QString viewSettingsJson() const;
     void applyViewSettingsJson(const QString &json);
     void resetViewSettings();
@@ -54,6 +59,7 @@ signals:
     void trackFlagChanged(const Track &track, const QString &flag, bool on);
     void trackLibraryRequested(const Track &track);
     void viewSettingsChanged();
+    void annotationRetryRequested();
 
 private:
     QueueTable *m_table = nullptr;

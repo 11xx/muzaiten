@@ -184,6 +184,7 @@ set(MUZAITEN_SOURCES
     src/app/DemoScreens.cpp
     src/app/MuzaitenApplication.cpp
     src/app/ShutdownSignalGuard.cpp
+    src/core/AsyncResult.cpp
     src/core/GenreTags.cpp
     src/core/HumanQuantity.cpp
     src/core/MetadataBlob.cpp
@@ -340,6 +341,7 @@ set(MUZAITEN_SOURCES
     src/ui/QueueScreen.cpp
     src/ui/QueueStore.cpp
     src/ui/QueueTable.cpp
+    src/ui/ReadFailureBanner.cpp
     src/ui/RankingDialog.cpp
     src/ui/ReorderableTableWidget.cpp
     src/ui/RowReorderSupport.cpp
@@ -509,6 +511,7 @@ set(MUZAITEN_HEADERS
     src/ui/QueueScreen.h
     src/ui/QueueStore.h
     src/ui/QueueTable.h
+    src/ui/ReadFailureBanner.h
     src/ui/RankingDialog.h
     src/ui/ReorderableTableWidget.h
     src/ui/RightSidebar.h
@@ -533,6 +536,7 @@ set(MUZAITEN_CORE_SOURCES
     src/app/ShutdownSignalGuard.cpp
     src/app/StoreGeneration.cpp
     src/core/AsyncResult.h
+    src/core/AsyncResult.cpp
     src/core/MediaRef.cpp
     src/core/PlainText.cpp
     src/core/ThreadGuard.cpp
@@ -708,6 +712,7 @@ set(MUZAITEN_UI_SUPPORT_SOURCES
     src/ui/NeighborColumnResizer.cpp
     src/ui/OverlayScrollBar.cpp
     src/ui/QueueKeybindings.cpp
+    src/ui/ReadFailureBanner.cpp
     src/ui/ReorderableTableWidget.cpp
     src/ui/ResponsiveColumnLayout.cpp
     src/ui/ResponsiveColumnOptionsDialog.cpp
@@ -1149,10 +1154,11 @@ add_library(muzaiten_ui_data STATIC ${MUZAITEN_UI_DATA_SOURCES})
 muzaiten_configure_library(muzaiten_ui_data)
 target_link_libraries(muzaiten_ui_data PUBLIC
     muzaiten_core
+    muzaiten_domain
     muzaiten_features
     Qt6::Core
     Qt6::Sql
-    PRIVATE muzaiten_db
+    PRIVATE muzaiten_db muzaiten_reco
 )
 
 add_library(muzaiten_ui_search STATIC ${MUZAITEN_UI_SEARCH_SOURCES})

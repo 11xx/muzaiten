@@ -1,6 +1,7 @@
 #pragma once
 
 #include <functional>
+#include <optional>
 
 class QMenu;
 
@@ -25,8 +26,8 @@ struct Callbacks {
 
 struct State {
     int trackCount = 1;
-    bool neverRadioChecked = false;
-    bool noLearnChecked = false;
+    std::optional<bool> neverRadioChecked = std::nullopt;
+    std::optional<bool> noLearnChecked = std::nullopt;
     bool refreshRadioPicksBelowEnabled = true;
 };
 

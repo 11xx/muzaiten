@@ -7,6 +7,7 @@
 
 #include "app/AppCore.h"
 #include "db/SettingsMirror.h"
+#include "runtime/CoreErrorClassify.h"
 #include "runtime/LibraryWriter.h"
 #include "runtime/OutputController.h"
 #include "scrobble/LastFmCredentials.h"
@@ -329,6 +330,43 @@ void CoreClient::editGenreSettings(QObject *context, muzaiten::domain::GenreSett
         return QJsonObject{};
     }, [finish](Async::Result<QJsonObject> result) {
         if (!result.ok()) finish(result.error.message);
+    });
+}
+
+void CoreClient::editContentGroupPin(QObject *context, qint64 groupId, const QString &path,
+    std::function<void(Async::Result<bool>)> done)
+{
+    const auto finish = [context = QPointer(context ? context : this), done = std::move(done)](Async::Result<bool> outcome) {
+        if (!context) return;
+        QMetaObject::invokeMethod(context, [context, done, outcome = std::move(outcome)]() mutable {
+            if (context && done) done(std::move(outcome));
+        }, Qt::QueuedConnection);
+    };
+    query(context, [groupId, path, finish](AppCore &core) mutable {
+        core.editContentGroupPin(groupId, path, &core, [finish](muzaiten::domain::CoreResult<void> result) {
+            Async::Result<bool> outcome;
+            if (result) {
+                outcome.status = Async::Status::Ok;
+                outcome.value = true;
+            } else {
+                outcome.error = Async::errorFromCore(result.error(), QStringLiteral("content_group_pin"));
+                outcome.status = outcome.error.kind == Async::ErrorKind::Cancelled
+                    ? Async::Status::Canceled : Async::Status::Failed;
+            }
+            finish(std::move(outcome));
+        });
+        return QJsonObject{};
+    }, [finish](Async::Result<QJsonObject> result) {
+        if (!result.ok()) {
+            Async::Result<bool> outcome;
+            outcome.request = result.request;
+            outcome.revision = result.revision;
+            outcome.status = result.status;
+            outcome.error = result.error.kind == Async::ErrorKind::None
+                ? Async::classifyStorageMessage(result.error.message, QStringLiteral("content_group_pin"))
+                : std::move(result.error);
+            finish(std::move(outcome));
+        }
     });
 }
 

@@ -318,6 +318,7 @@ public:
         qint64 revision = -1;
     };
     SearchContentState searchContentState(bool mpdOnly = false) const;
+    void setRejectContentGroupPinWrites(bool reject) { m_rejectContentGroupPinWrites = reject; }
 
 private:
     bool loadSettingsMirror(const QString &path);
@@ -340,4 +341,5 @@ private:
     QHash<QString, qint64> m_artistIdCache;
     QHash<QString, qint64> m_albumIdCache;
     bool m_showGuessedPlaceholders = false;
+    bool m_rejectContentGroupPinWrites = false;
 };

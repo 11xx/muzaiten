@@ -2410,6 +2410,10 @@ QHash<qint64, QString> Database::contentGroupPins() const
 bool Database::setContentGroupPin(qint64 groupId, const QString &path)
 {
     MUZAITEN_ASSERT_NOT_GUI("Database::setContentGroupPin");
+    if (m_rejectContentGroupPinWrites) {
+        m_lastError = QStringLiteral("Legacy content-group pin writes are disabled while Core is active");
+        return false;
+    }
     if (groupId < 0 || path.isEmpty()) {
         return false;
     }
@@ -2432,6 +2436,10 @@ bool Database::setContentGroupPin(qint64 groupId, const QString &path)
 bool Database::removeContentGroupPin(qint64 groupId)
 {
     MUZAITEN_ASSERT_NOT_GUI("Database::removeContentGroupPin");
+    if (m_rejectContentGroupPinWrites) {
+        m_lastError = QStringLiteral("Legacy content-group pin writes are disabled while Core is active");
+        return false;
+    }
     SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral("DELETE FROM content_group_pins WHERE content_group_id = ?"));
     query.addBindValue(groupId);
