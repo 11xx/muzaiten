@@ -38,6 +38,16 @@ struct ContentMatch {
 };
 
 inline constexpr std::uint64_t maxLocalBindingBytes = 32 * 1024 * 1024;
+inline constexpr std::string_view adHocContentContinuityRule = "org.muzaiten.adhoc-content-continuity/1";
+inline constexpr std::string_view adHocPromotionRule = "org.muzaiten.adhoc-promotion/1";
+
+struct AdHocContentProof {
+    std::optional<std::string> whole;
+    std::optional<ContentMatch> audio;
+    bool operator==(const AdHocContentProof &) const = default;
+};
+
+std::optional<AdHocContentProof> readAdHocContentProof(std::string_view nativePath, const ScanReadWitness &expected);
 
 class FileContentProof {
 public:

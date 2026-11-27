@@ -6,6 +6,7 @@
 #include "domain/binding/LocalFileBinding.h"
 #include "domain/binding/LocalBindingRestore.h"
 #include "core/ScanReadWitness.h"
+#include "core/StereoWave.h"
 #include "domain/binding/RecordingBinding.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TransformRecords.h"
@@ -18,10 +19,12 @@
 #include <cerrno>
 #include <cstdlib>
 #include <fcntl.h>
+#include <linux/openat2.h>
 #include <map>
 #include <ranges>
 #include <set>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include <utility>
 
@@ -2012,6 +2015,58 @@ bool verifyProofLocation(std::string_view rootPath, std::string_view relativePat
         && binding::RootIdentity{afterRoot.st_dev, afterRoot.st_ino} == expectedRoot;
 }
 
+}
+
+std::optional<binding::AdHocContentProof> binding::readAdHocContentProof(std::string_view nativePath,
+    const ScanReadWitness &expected)
+{
+    if (nativePath.empty() || nativePath.front() != '/' || expected.signature.size <= 0) return {};
+    const open_how how{O_RDONLY | O_CLOEXEC | O_NONBLOCK, 0, RESOLVE_NO_SYMLINKS};
+    ProofFd fd(static_cast<int>(syscall(SYS_openat2, AT_FDCWD, std::string(nativePath).c_str(), &how, sizeof how)));
+    if (!fd) return {};
+    struct stat before{}, after{};
+    if (fstat(fd.get(), &before) != 0 || scanReadWitness(before) != expected) return {};
+    const auto size = static_cast<std::uint64_t>(expected.signature.size);
+    const auto readAt = [&](std::uint64_t offset, std::span<char> out) -> bool {
+        if (offset > size || out.size() > size - offset) return false;
+        while (!out.empty()) {
+            const auto got = pread(fd.get(), out.data(), out.size(), static_cast<off_t>(offset));
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) return false;
+            offset += static_cast<std::size_t>(got);
+            out = out.subspan(static_cast<std::size_t>(got));
+        }
+        return true;
+    };
+    const auto sha256Range = [&](std::uint64_t offset, std::uint64_t length) -> std::optional<std::string> {
+        QCryptographicHash hash(QCryptographicHash::Sha256);
+        std::array<char, 65536> buf{};
+        while (length > 0) {
+            const auto chunk = static_cast<std::size_t>(std::min<std::uint64_t>(buf.size(), length));
+            if (!readAt(offset, std::span(buf).first(chunk))) return {};
+            hash.addData(QByteArrayView(buf.data(), static_cast<qsizetype>(chunk)));
+            offset += chunk;
+            length -= chunk;
+        }
+        return hash.result().toHex().toStdString();
+    };
+
+    AdHocContentProof proof;
+    proof.audio = FileContentProof::readFlacStreamInfoMd5(fd.get(), size);
+    if (size <= maxLocalBindingBytes) {
+        proof.whole = sha256Range(0, size);
+        if (!proof.audio) {
+            if (const auto payload = StereoWave::payload(size, readAt)) {
+                if (auto digest = sha256Range(payload->offset, payload->bytes)) {
+                    proof.audio = ContentMatch{ContentBasis::WaveStereoPcm16Sha256, std::move(*digest),
+                        payload->rate, payload->bytes / 4, 2, 16};
+                }
+            }
+        }
+    }
+    if (fstat(fd.get(), &after) != 0 || scanReadWitness(after) != expected) return {};
+    if (!proof.whole && !proof.audio) return {};
+    return proof;
 }
 
 bool binding::FileContentProof::verifyLocation(std::string_view rootPath, std::string_view relativePath) const

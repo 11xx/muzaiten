@@ -77,6 +77,8 @@
 #include <QtTest>
 
 #include <sqlite3.h>
+#include <taglib/fileref.h>
+#include <taglib/tpropertymap.h>
 #include <unistd.h>
 
 using namespace Qt::StringLiterals;
@@ -281,6 +283,7 @@ private slots:
     void freeRoamUiQueuePlaylistRatingHistoryAndRestart();
     void ipcPlayFileAndEnqueueUnmanagedAndMixed();
     void coreModeRejectsRawLocalTracksInPlayerCore();
+    void adHocRetagContinuityAndManagedPromotion();
 };
 
 void TestCoreAdHocFiles::schemaV23ToV24Migration()
@@ -301,6 +304,7 @@ void TestCoreAdHocFiles::schemaV23ToV24Migration()
         int persist = 1;
         QCOMPARE(sqlite3_file_control(db, "main", SQLITE_FCNTL_PERSIST_WAL, &persist), SQLITE_OK);
         QCOMPARE(sqlite3_exec(db,
+            "DROP TABLE IF EXISTS ops_adhoc_content;"
             "DROP TABLE IF EXISTS ops_binding_content_work;"
             "DROP TABLE IF EXISTS ops_binding_content_match_policy;"
             "DROP TABLE IF EXISTS ops_binding_audio_proof;"
@@ -1074,6 +1078,96 @@ void TestCoreAdHocFiles::coreModeRejectsRawLocalTracksInPlayerCore()
         QCOMPARE(legacyFixture.core().player()->queue().size(), 1);
         QCOMPARE(legacyFixture.core().player()->queue().front().path, rawPath);
         QVERIFY(legacyFixture.shutdown());
+    }
+}
+
+void TestCoreAdHocFiles::adHocRetagContinuityAndManagedPromotion()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString rootDir = temp.filePath(u"profile"_s);
+    const QString looseDir = temp.filePath(u"loose"_s);
+    const QString flac = looseDir + u"/song.flac"_s;
+    QVERIFY(writeTestFlac(flac, u"Original Title"_s, u"Indie Band"_s, u"Rough Mix"_s, 523, 0.4));
+
+    const auto setup = initSelectedProfile(rootDir);
+    QVERIFY(setup.has_value());
+    const auto &pair = setup->path;
+    const QString &coreFile = setup->coreFile;
+
+    bool ready = false;
+    domain::DomainCoordinator owner(pair, domain::DomainOpen::ExistingPair, [&](domain::CoreResult<void> res) {
+        ready = res.has_value();
+    });
+    QVERIFY(QTest::qWaitFor([&] { return ready; }, 10000));
+    const QScopeGuard closeOwner([&] {
+        bool stopped = false;
+        owner.close([&] { stopped = true; });
+        (void)QTest::qWaitFor([&] { return stopped; }, 10000);
+    });
+
+    // 1. Admit ad-hoc FLAC -> persists exact content proof in ops_adhoc_content.
+    const auto cmd1 = prepareAdHocCommand(flac);
+    const auto res1 = waitCoreCommand<domain::CoreCommandOutcome>(owner, domain::CoreCommand{
+        QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(), cmd1, {}});
+    QVERIFY(res1 && res1->has_value() && (*res1)->adHocFile.has_value());
+    const auto adm1 = *(*res1)->adHocFile;
+    QCOMPARE(countSqliteRows(coreFile, "SELECT count(*) FROM ops_adhoc_content WHERE audio_basis='flac-streaminfo-md5'"), 1);
+
+    // Rate the ad-hoc recording 85/100 and record a listen.
+    const auto install = domain::CoreStore::open(pair.corePath())->installation();
+    QVERIFY(install.has_value());
+    {
+        domain::EditAnnotation edit{install->listener, adm1.recording, QDateTime::currentMSecsSinceEpoch(), domain::RatingEdit{85u}};
+        const auto rated = waitCoreCommand<domain::CoreCommandOutcome>(owner, domain::CoreCommand{
+            md::TypeId::mint("edit").format(), std::move(edit), std::nullopt});
+        QVERIFY(rated && rated->has_value());
+    }
+
+    // 2. Retag the ad-hoc FLAC in place (changing TITLE & ALBUM -> whole-file SHA-256 changes, FLAC STREAMINFO MD5 stays identical).
+    {
+        TagLib::FileRef ref(QFile::encodeName(flac).constData(), false);
+        QVERIFY(!ref.isNull() && ref.file());
+        auto props = ref.file()->properties();
+        props.replace("TITLE", TagLib::String("Retagged Title"));
+        props.replace("ALBUM", TagLib::String("Final Master"));
+        QVERIFY(ref.file()->setProperties(props).isEmpty() && ref.file()->save());
+    }
+    const auto cmd2 = prepareAdHocCommand(flac);
+    const auto res2 = waitCoreCommand<domain::CoreCommandOutcome>(owner, domain::CoreCommand{
+        QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(), cmd2, {}});
+    QVERIFY(res2 && res2->has_value() && (*res2)->adHocFile.has_value());
+    const auto adm2 = *(*res2)->adHocFile;
+    QVERIFY(adm2.recording != adm1.recording);
+    QCOMPARE(adm2.canonicalRecording, std::min(adm1.recording, adm2.recording));
+    {
+        const auto ro = domain::CoreStore::open(pair.corePath());
+        QVERIFY(ro.has_value());
+        const auto group = ro->canonical(domain::AliasRelation::SameAs, adm2.recording);
+        QVERIFY(group && group->members.size() == 2);
+        const std::array<std::string, 1> subjects{adm2.recording};
+        const auto views = ro->personalViews(install->listener, subjects);
+        QVERIFY(views && !views->empty() && views->front().active.score == 85);
+    }
+
+    // 3. Promote the ad-hoc folder by scanning it as a managed root -> org.muzaiten.adhoc-promotion/1 transfers rating 85!
+    QVERIFY(scanManagedFile(owner, looseDir, flac));
+    QCOMPARE(countSqliteRows(coreFile, "SELECT count(*) FROM ops_adhoc_file"), 0);
+    QCOMPARE(countSqliteRows(coreFile, "SELECT count(*) FROM ops_adhoc_content"), 0);
+    const auto afterCmd = prepareAdHocCommand(flac);
+    const auto afterRes = waitCoreCommand<domain::CoreCommandOutcome>(owner, domain::CoreCommand{
+        QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(), afterCmd, {}});
+    QVERIFY(afterRes && afterRes->has_value() && (*afterRes)->adHocFile.has_value());
+    const auto managedAdm = *(*afterRes)->adHocFile;
+    QVERIFY(managedAdm.managed);
+    {
+        const auto ro = domain::CoreStore::open(pair.corePath());
+        QVERIFY(ro.has_value());
+        const auto group = ro->canonical(domain::AliasRelation::SameAs, managedAdm.recording);
+        QVERIFY(group && group->members.size() == 3);
+        const std::array<std::string, 1> subjects{managedAdm.recording};
+        const auto views = ro->personalViews(install->listener, subjects);
+        QVERIFY(views && !views->empty() && views->front().active.score == 85);
     }
 }
 

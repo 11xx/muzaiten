@@ -1037,7 +1037,20 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
         if (!old.null(2) && (prepared->releasePosition() || reconciling))
             observedSlots = observeSlot(db, batch, file.rid, ids, old.text(2), !reconciling, deferredSlots);
         std::vector<std::string> retiredAdHoc;
-        retireAdHocFileAtPath(db, batch, ids.origin, ids.at, file.path, retiredAdHoc);
+        if (const auto retired = retireAdHocFileAtPath(db, batch, ids.origin, ids.at, file.path, retiredAdHoc)) {
+            binding::AdHocContentProof currentProof;
+            if (command.content) {
+                if (command.content->whole()) currentProof.whole = command.content->whole()->sha256;
+                currentProof.audio = command.content->audio();
+            } else if (const auto observedProof = binding::readAdHocContentProof(file.path, command.witness)) {
+                currentProof = *observedProof;
+            }
+            if (retired->witness == command.witness
+                || adHocContentMatches(*retired, currentProof, track.durationMs, file.path)) {
+                appendAdHocSameAsLink(db, batch, ids.origin, ids.at, retired->recording, old.text(1),
+                    binding::adHocPromotionRule, retired->evidence, old.text(3));
+            }
+        }
         if (!batch.records.empty()) {
             commit = acceptBatch(db, batch, cancelled);
             keepRecordingRevision(db, file.rid, recording);
@@ -1148,7 +1161,20 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
     if (ids.releaseTrack)
         bindSource(db, *batch, ids, ids.releaseTrack->subject, "plays-recording", ids.recording.subject);
     std::vector<std::string> retiredAdHoc;
-    retireAdHocFileAtPath(db, *batch, ids.origin, ids.at, file.path, retiredAdHoc);
+    if (const auto retired = retireAdHocFileAtPath(db, *batch, ids.origin, ids.at, file.path, retiredAdHoc)) {
+        binding::AdHocContentProof currentProof;
+        if (command.content) {
+            if (command.content->whole()) currentProof.whole = command.content->whole()->sha256;
+            currentProof.audio = command.content->audio();
+        } else if (const auto observedProof = binding::readAdHocContentProof(file.path, command.witness)) {
+            currentProof = *observedProof;
+        }
+        if (retired->witness == command.witness
+            || adHocContentMatches(*retired, currentProof, track.durationMs, file.path)) {
+            appendAdHocSameAsLink(db, *batch, ids.origin, ids.at, retired->recording, ids.recording.subject,
+                binding::adHocPromotionRule, retired->evidence, ids.recording.evidence);
+        }
+    }
     auto evidenceBySubject = object();
     for (const auto &record : batch->records) {
         if (record.kind == RecordKind::Evidence) {

@@ -2,6 +2,7 @@
 
 #include "core/ScanRoot.h"
 #include "domain/HistoryStore.h"
+#include "domain/binding/FileContentProof.h"
 #include "domain/binding/PlacementWalk.h"
 
 #include <QByteArray>
@@ -118,6 +119,7 @@ struct AdmitAdHocLocalFile {
     ScanReadWitness witness;
     FileTagCapture tags;
     std::optional<std::vector<std::string>> enabledRoots = {};
+    std::optional<binding::AdHocContentProof> content = {};
 };
 
 struct AdHocFileAdmission {

@@ -30,7 +30,23 @@ inline constexpr int pairEventIndexSchemaVersion = 22;
 inline constexpr int fileLocatorIndexSchemaVersion = 23;
 inline constexpr int adHocFileSchemaVersion = 24;
 inline constexpr int exactContentIdentitySchemaVersion = 25;
-inline constexpr int schemaVersion = exactContentIdentitySchemaVersion;
+inline constexpr int adHocContentProofSchemaVersion = 26;
+inline constexpr int schemaVersion = adHocContentProofSchemaVersion;
+
+inline constexpr const char *adHocContentProofSchema[] = {
+    R"(CREATE TABLE ops_adhoc_content(
+        file_rid INTEGER PRIMARY KEY REFERENCES ops_adhoc_file(file_rid) ON DELETE CASCADE,
+        whole TEXT,
+        audio_basis TEXT,
+        audio_digest TEXT,
+        rate INTEGER,
+        frames INTEGER,
+        channels INTEGER,
+        bit_depth INTEGER
+    ))",
+    "CREATE INDEX ops_adhoc_content_audio ON ops_adhoc_content(audio_basis,audio_digest,rate,frames,channels,bit_depth) WHERE audio_digest IS NOT NULL",
+    "CREATE INDEX ops_adhoc_content_whole ON ops_adhoc_content(whole) WHERE whole IS NOT NULL",
+};
 
 inline constexpr const char *exactContentIdentitySchema[] = {
     R"(CREATE TABLE ops_binding_audio_proof(

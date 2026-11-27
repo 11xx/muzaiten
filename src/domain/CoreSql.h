@@ -1,6 +1,7 @@
 #pragma once
 
 #include "domain/CoreStore.h"
+#include "domain/binding/FileContentProof.h"
 #include "app/StorePathChecks.h"
 #include "musicdata/CodecError.h"
 
@@ -192,9 +193,23 @@ struct LegacyReconciliationContext {
 StorePaths::LibraryRootsLock verifyLegacyIdentityProofs(const Database &db,
     const ReconcileLegacyIdentities &command, const LegacyReconciliationContext &context,
     const std::function<bool()> &cancelled);
+struct RetiredAdHocFile {
+    std::string fileId;
+    std::string recording;
+    std::string evidence;
+    ScanReadWitness witness;
+    std::int64_t durationMs = 0;
+    binding::AdHocContentProof content;
+};
+
 std::optional<ScanReadWitness> directDiskWitness(const std::string &path);
 void verifyAdHocDiskWitness(const std::string &nativePath, const ScanReadWitness &expected, bool invokeTestHook = false);
-void retireAdHocFileAtPath(const Database &db, AdmitCatalogue &batch, std::string_view origin, std::int64_t at,
-    std::string_view nativePath, std::vector<std::string> &changedLocalFiles);
+std::optional<RetiredAdHocFile> retireAdHocFileAtPath(const Database &db, AdmitCatalogue &batch,
+    std::string_view origin, std::int64_t at, std::string_view nativePath, std::vector<std::string> &changedLocalFiles);
+bool adHocContentMatches(const RetiredAdHocFile &retired, const binding::AdHocContentProof &current,
+    std::int64_t currentDurationMs, std::string_view currentNativePath);
+void appendAdHocSameAsLink(const Database &db, AdmitCatalogue &batch, std::string_view origin, std::int64_t at,
+    std::string_view firstRecording, std::string_view secondRecording, std::string_view rule,
+    std::string_view firstEvidence, std::string_view secondEvidence);
 
 }

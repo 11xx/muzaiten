@@ -137,6 +137,8 @@ void verifyCoreSchemaObjects(const Database &db, RowId version)
         definitions.insert(std::begin(adHocFileSchema), std::end(adHocFileSchema));
     if (version >= exactContentIdentitySchemaVersion)
         definitions.insert(std::begin(exactContentIdentitySchema), std::end(exactContentIdentitySchema));
+    if (version >= adHocContentProofSchemaVersion)
+        definitions.insert(std::begin(adHocContentProofSchema), std::end(adHocContentProofSchema));
     Query objects(db, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
         AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
     while (objects.next()) {
@@ -294,7 +296,8 @@ enum class FileState {
     RestoreProposal = restoreProposalSchemaVersion, GenreSettings = genreSettingsSchemaVersion,
     PrivateDerivedIndex = privateDerivedIndexSchemaVersion, PairEventIndex = pairEventIndexSchemaVersion,
     FileLocatorIndex = fileLocatorIndexSchemaVersion, AdHocFile = adHocFileSchemaVersion,
-    ExactContentIdentity = exactContentIdentitySchemaVersion
+    ExactContentIdentity = exactContentIdentitySchemaVersion,
+    AdHocContentProof = adHocContentProofSchemaVersion
 };
 
 FileState diskFile(const fs::path &file)
@@ -331,6 +334,7 @@ FileState diskFile(const fs::path &file)
     case fileLocatorIndexSchemaVersion: return FileState::FileLocatorIndex;
     case adHocFileSchemaVersion: return FileState::AdHocFile;
     case exactContentIdentitySchemaVersion: return FileState::ExactContentIdentity;
+    case adHocContentProofSchemaVersion: return FileState::AdHocContentProof;
     default: fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
     }
 }
@@ -471,6 +475,9 @@ void upgrade(const Database &db, const GenerationId &generation, const std::func
     if (version < exactContentIdentitySchemaVersion) {
         for (const auto *definition : exactContentIdentitySchema) db.exec(definition);
     }
+    if (version < adHocContentProofSchemaVersion) {
+        for (const auto *definition : adHocContentProofSchema) db.exec(definition);
+    }
     db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     tx.commit();
 }
@@ -548,6 +555,7 @@ void initializeCoreSchema(const Database &db, std::string_view generation, std::
     for (const auto *definition : fileLocatorIndexSchema) db.exec(definition);
     for (const auto *definition : adHocFileSchema) db.exec(definition);
     for (const auto *definition : exactContentIdentitySchema) db.exec(definition);
+    for (const auto *definition : adHocContentProofSchema) db.exec(definition);
     db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     write(db, "INSERT INTO core_meta VALUES(1,?1,?2,?3,0)", generation, listener, origin);
     write(db, "INSERT INTO identity(public_id,required_kind) VALUES(?1,'listener'),(?2,'origin')", listener, origin);

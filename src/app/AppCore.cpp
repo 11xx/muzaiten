@@ -4737,7 +4737,8 @@ void AppCore::admitLocalFiles(QObject *requester, QStringList paths, LocalFileAd
             readTrack.fullMetadataRawSize = encoded.rawSize;
             readTrack.missing = false;
             readTrack.scanError.clear();
-            item.command.emplace(AdmitAdHocLocalFile{native, *observed, FileTagCapture(readTrack), enabledRoots});
+            const auto adHocProof = binding::readAdHocContentProof(native, *observed);
+            item.command.emplace(AdmitAdHocLocalFile{native, *observed, FileTagCapture(readTrack), enabledRoots, adHocProof});
             item.readTrack = std::move(readTrack);
         }
 

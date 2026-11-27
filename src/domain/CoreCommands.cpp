@@ -597,6 +597,20 @@ Bytes fingerprint(const AdmitAdHocLocalFile &command)
         body.add(command.enabledRoots->size());
         for (const auto &root : *command.enabledRoots) body.add(QByteArrayView(root));
     }
+    body.add(command.content.has_value());
+    if (const auto &proof = command.content) {
+        body.add(proof->whole.has_value());
+        if (proof->whole) body.add(QByteArrayView(*proof->whole));
+        body.add(proof->audio.has_value());
+        if (proof->audio) {
+            body.add(QByteArrayView(binding::audioBasisName(proof->audio->basis)));
+            body.add(QByteArrayView(proof->audio->sha256));
+            body.add(proof->audio->sampleRate);
+            body.add(proof->audio->frames);
+            body.add(proof->audio->channels);
+            body.add(proof->audio->bitDepth);
+        }
+    }
     return body.result(HashedAct::AdHocFile);
 }
 
@@ -1461,6 +1475,10 @@ CoreCommandOutcome admitAdHocLocalFile(const Database &db, const AdmitAdHocLocal
     if (!prepared) fail(CoreErrorCode::Rejected, "Invalid ad-hoc file observation");
 
     verifyAdHocDiskWitness(command.nativePath, command.witness, false);
+    const auto observedContent = binding::readAdHocContentProof(command.nativePath, command.witness);
+    if (command.content && (!observedContent || *command.content != *observedContent))
+        fail(CoreErrorCode::StaleRevision, "Ad-hoc file content proof does not match disk");
+    const auto effectiveContent = command.content ? command.content : observedContent;
 
     const auto installation = readInstallation(db);
     GraphBudget budget(cancelled);
@@ -1603,8 +1621,14 @@ CoreCommandOutcome admitAdHocLocalFile(const Database &db, const AdmitAdHocLocal
     }
 
     std::vector<std::string> retiredFiles;
+    std::optional<RetiredAdHocFile> retired;
     if (replacingExisting)
-        retireAdHocFileAtPath(db, *batch, ids.origin, ids.at, command.nativePath, retiredFiles);
+        retired = retireAdHocFileAtPath(db, *batch, ids.origin, ids.at, command.nativePath, retiredFiles);
+    if (retired && effectiveContent
+        && adHocContentMatches(*retired, *effectiveContent, tags.duration, command.nativePath)) {
+        appendAdHocSameAsLink(db, *batch, ids.origin, ids.at, retired->recording, ids.recording.subject,
+            binding::adHocContentContinuityRule, retired->evidence, ids.recording.evidence);
+    }
 
     auto evidenceBySubject = object();
     for (const auto &record : batch->records) {
@@ -1632,12 +1656,26 @@ CoreCommandOutcome admitAdHocLocalFile(const Database &db, const AdmitAdHocLocal
         command.witness.ctimeSeconds, static_cast<RowId>(command.witness.ctimeNanoseconds),
         ids.recording.subject, ids.recording.evidence, static_cast<RowId>(tags.duration),
         archiveBytes, static_cast<RowId>(tags.archiveSize), ByteView(references));
-    for (auto &retired : retiredFiles) commit.changedLocalFiles.push_back(std::move(retired));
+    if (effectiveContent && Query(db, "SELECT 1 FROM sqlite_master WHERE name='ops_adhoc_content'").next()) {
+        const auto &audio = effectiveContent->audio;
+        write(db, R"(INSERT INTO ops_adhoc_content(
+                file_rid,whole,audio_basis,audio_digest,rate,frames,channels,bit_depth)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8))",
+            *fileRid, effectiveContent->whole,
+            audio ? std::optional<std::string>(binding::audioBasisName(audio->basis)) : std::nullopt,
+            audio ? std::optional<std::string>(audio->sha256) : std::nullopt,
+            audio ? std::optional<RowId>(audio->sampleRate) : std::nullopt,
+            audio ? std::optional<RowId>(static_cast<RowId>(audio->frames)) : std::nullopt,
+            audio ? std::optional<RowId>(audio->channels) : std::nullopt,
+            audio ? std::optional<RowId>(audio->bitDepth) : std::nullopt);
+    }
+    for (auto &retiredId : retiredFiles) commit.changedLocalFiles.push_back(std::move(retiredId));
     commit.changedLocalFiles.push_back(ids.file);
 
+    const auto canonical = readCanonical(db, AliasRelation::SameAs, ids.recording.subject, GraphTrust{}, budget);
     CoreCommandOutcome outcome{commit.frontier, true, false, {}};
     outcome.adHocFile = AdHocFileAdmission{
-        ids.file, nextVersion, ids.recording.subject, ids.recording.subject,
+        ids.file, nextVersion, ids.recording.subject, canonical.canonical,
         ids.recording.evidence, false, command.witness};
     return outcome;
 }
@@ -1671,18 +1709,46 @@ void verifyAdHocDiskWitness(const std::string &nativePath, const ScanReadWitness
         fail(CoreErrorCode::StaleRevision, "Ad-hoc file witness changed before commit");
 }
 
-void retireAdHocFileAtPath(const Database &db, AdmitCatalogue &batch, std::string_view origin, std::int64_t at,
-    std::string_view nativePath, std::vector<std::string> &changedLocalFiles)
+std::optional<RetiredAdHocFile> retireAdHocFileAtPath(const Database &db, AdmitCatalogue &batch,
+    std::string_view origin, std::int64_t at, std::string_view nativePath, std::vector<std::string> &changedLocalFiles)
 {
-    if (!Query(db, "SELECT 1 FROM sqlite_master WHERE name='ops_adhoc_file'").next()) return;
+    if (!Query(db, "SELECT 1 FROM sqlite_master WHERE name='ops_adhoc_file'").next()) return {};
     RowId fileRid = 0;
-    std::string fileId;
+    RetiredAdHocFile retired;
     {
-        Query row(db, R"(SELECT a.file_rid,i.public_id FROM ops_adhoc_file a
+        Query row(db, R"(SELECT a.file_rid,i.public_id,a.recording,a.evidence,
+                a.byte_size,a.mtime_seconds,a.mtime_nanoseconds,
+                a.file_device,a.file_inode,a.ctime_seconds,a.ctime_nanoseconds,a.duration_ms
+            FROM ops_adhoc_file a
             JOIN identity i ON i.rid=a.file_rid WHERE a.native_path=?1)", nativePath);
-        if (!row.next()) return;
+        if (!row.next()) return {};
         fileRid = row.integer(0);
-        fileId = std::string(row.text(1));
+        retired.fileId = std::string(row.text(1));
+        retired.recording = std::string(row.text(2));
+        retired.evidence = std::string(row.text(3));
+        const ScanFileSignature sig{row.integer(4), row.integer(5), static_cast<int>(row.integer(6))};
+        if (const auto w = storedFileWitness(row, 7, sig)) retired.witness = *w;
+        retired.durationMs = row.integer(11);
+    }
+    if (Query(db, "SELECT 1 FROM sqlite_master WHERE name='ops_adhoc_content'").next()) {
+        Query proof(db, R"(SELECT whole,audio_basis,audio_digest,rate,frames,channels,bit_depth
+            FROM ops_adhoc_content WHERE file_rid=?1)", fileRid);
+        if (proof.next()) {
+            if (!proof.null(0)) retired.content.whole = std::string(proof.text(0));
+            if (!proof.null(1) && !proof.null(2)) {
+                const auto basisText = proof.text(1);
+                std::optional<binding::ContentBasis> basis;
+                if (basisText == binding::audioBasisName(binding::ContentBasis::FlacStreamInfoMd5))
+                    basis = binding::ContentBasis::FlacStreamInfoMd5;
+                else if (basisText == binding::audioBasisName(binding::ContentBasis::WaveStereoPcm16Sha256))
+                    basis = binding::ContentBasis::WaveStereoPcm16Sha256;
+                if (basis) {
+                    retired.content.audio = binding::ContentMatch{*basis, std::string(proof.text(2)),
+                        static_cast<std::uint32_t>(proof.integer(3)), static_cast<std::uint64_t>(proof.integer(4)),
+                        static_cast<std::uint16_t>(proof.integer(5)), static_cast<std::uint16_t>(proof.integer(6))};
+                }
+            }
+        }
     }
     GraphBudget budget;
     Query links(db, R"(SELECT k.k,k.to_term FROM link_key k
@@ -1696,7 +1762,7 @@ void retireAdHocFileAtPath(const Database &db, AdmitCatalogue &batch, std::strin
         auto link = object();
         setMember(link, "id", stringValue(mintUnused(db, "link")));
         setMember(link, "origin", stringValue(origin));
-        setMember(link, "from", stringValue(fileId));
+        setMember(link, "from", stringValue(retired.fileId));
         setMember(link, "relation", stringValue("file-of"));
         setMember(link, "to", stringValue(links.text(1)));
         setMember(link, "state", stringValue("retracted"));
@@ -1706,8 +1772,78 @@ void retireAdHocFileAtPath(const Database &db, AdmitCatalogue &batch, std::strin
         checkSemanticRecord(Link, link);
         batch.records.push_back({Link, encodeRecord(link)});
     }
+    if (Query(db, "SELECT 1 FROM sqlite_master WHERE name='ops_adhoc_content'").next())
+        write(db, "DELETE FROM ops_adhoc_content WHERE file_rid=?1", fileRid);
     write(db, "DELETE FROM ops_adhoc_file WHERE file_rid=?1", fileRid);
-    changedLocalFiles.push_back(std::move(fileId));
+    changedLocalFiles.push_back(retired.fileId);
+    return retired;
+}
+
+bool adHocContentMatches(const RetiredAdHocFile &retired, const binding::AdHocContentProof &current,
+    std::int64_t currentDurationMs, std::string_view currentNativePath)
+{
+    if (retired.durationMs <= 0 || currentDurationMs <= 0) return false;
+    const auto longer = std::max(retired.durationMs, currentDurationMs);
+    const auto shorter = std::min(retired.durationMs, currentDurationMs);
+    if (longer - shorter > std::max<std::int64_t>(3000, shorter / 50)) return false;
+
+    const bool sameAudio = retired.content.audio && current.audio && *retired.content.audio == *current.audio;
+    const bool sameWhole = retired.content.whole && current.whole && *retired.content.whole == *current.whole;
+    if (!sameAudio && !sameWhole) return false;
+    if (sameAudio && current.audio->basis == binding::ContentBasis::FlacStreamInfoMd5) {
+        const auto bytesPerSample = static_cast<std::uint64_t>((current.audio->bitDepth + 7) / 8);
+        const auto samples = current.audio->frames * current.audio->channels;
+        const auto uncompressed = bytesPerSample > 0 && samples <= std::numeric_limits<std::uint64_t>::max() / bytesPerSample
+            ? samples * bytesPerSample : std::numeric_limits<std::uint64_t>::max();
+        if (binding::FileContentProof::isZeroMd5(current.audio->sha256, uncompressed)) return false;
+    } else if (binding::FileContentProof::isSilentWaveFile(currentNativePath)) {
+        return false;
+    }
+    return true;
+}
+
+void appendAdHocSameAsLink(const Database &db, AdmitCatalogue &batch, std::string_view origin, std::int64_t at,
+    std::string_view firstRecording, std::string_view secondRecording, std::string_view rule,
+    std::string_view firstEvidence, std::string_view secondEvidence)
+{
+    if (firstRecording.empty() || secondRecording.empty() || firstRecording == secondRecording) return;
+    const std::string a(firstRecording);
+    const std::string b(secondRecording);
+    const auto [from, to] = std::minmax(a, b);
+    GraphBudget budget;
+    if (identityRow(db, a) && identityRow(db, b)) {
+        const auto group = readCanonical(db, AliasRelation::SameAs, a, GraphTrust{}, budget);
+        if (std::ranges::find(group.members, b) != group.members.end()) return;
+        const LinkKey key{from, "same-as", EntityTarget{to}};
+        if (const auto row = exactLinkKey(db, key)) {
+            const auto heads = storedHeads(db, {Link, *row}, budget);
+            for (const auto &head : heads) {
+                if (head.state != "candidate") return;
+            }
+        }
+    }
+    auto link = object();
+    setMember(link, "id", stringValue(mintUnused(db, "link")));
+    setMember(link, "origin", stringValue(origin));
+    setMember(link, "from", stringValue(from));
+    setMember(link, "relation", stringValue("same-as"));
+    setMember(link, "to", stringValue(to));
+    setMember(link, "rule", stringValue(rule));
+    setMember(link, "state", stringValue("accepted"));
+    setMember(link, "at", signedInteger(at));
+    setMember(link, "supersedes", Value{Value::Array{}});
+    std::vector<std::string> cites;
+    if (!firstEvidence.empty()) cites.emplace_back(firstEvidence);
+    if (!secondEvidence.empty() && secondEvidence != firstEvidence) cites.emplace_back(secondEvidence);
+    if (!cites.empty()) {
+        std::ranges::sort(cites);
+        Value::Array arr;
+        for (const auto &cid : cites) arr.push_back(stringValue(cid));
+        setMember(link, "cites", Value{std::move(arr)});
+    }
+    checkRecordShape(Link, link, batch.carrier, batch.profile);
+    checkSemanticRecord(Link, link);
+    batch.records.push_back({Link, encodeRecord(link)});
 }
 
 StorePaths::LibraryRootsLock verifyLegacyIdentityProofs(const Database &db,
