@@ -362,7 +362,8 @@ CoreCommandOutcome readHeldEdit(const Database &db, RowId editId, const EditGrou
 enum class HashedAct : std::uint8_t { Observation = 1, FileScan = 2, FilePlacements = 3, RereadPlacements = 4,
     FileCapture = 5, DeferCapture = 6, FinishScan = 7, FileBindings = 8, FileContent = 9, CompleteBindingWalk = 10, BindingRestore = 11,
     LocalRating = 12, RatingIntent = 13, RatingDifference = 14, RatingSplit = 15, Playlist = 16, Queue = 17, RadioAnnotation = 18, ProposeListingLink = 19,
-    FileRootCapture = 20, RootFilePlacements = 21, RootRereadPlacements = 22, ReconcileLegacyIdentities = 23, AdHocFile = 24 };
+    FileRootCapture = 20, RootFilePlacements = 21, RootRereadPlacements = 22, ReconcileLegacyIdentities = 23, AdHocFile = 24,
+    FileChromaprint = 25 };
 
 class CommandFingerprint {
 public:
@@ -614,6 +615,23 @@ Bytes fingerprint(const AdmitAdHocLocalFile &command)
     return body.result(HashedAct::AdHocFile);
 }
 
+Bytes fingerprint(const AdmitFileChromaprint &command)
+{
+    CommandFingerprint body;
+    body.add(QByteArrayView(command.file));
+    addSignature(body, command.witness.signature);
+    body.add(command.witness.device);
+    body.add(command.witness.inode);
+    body.add(static_cast<std::uint64_t>(command.witness.ctimeSeconds));
+    body.add(static_cast<std::uint64_t>(command.witness.ctimeNanoseconds));
+    body.add(static_cast<std::uint64_t>(command.algorithm));
+    body.add(command.durationMs);
+    body.add(QByteArrayView(reinterpret_cast<const char *>(command.fingerprint.data()),
+        static_cast<qsizetype>(command.fingerprint.size())));
+    body.add(static_cast<std::uint64_t>(command.at));
+    return body.result(HashedAct::FileChromaprint);
+}
+
 Bytes fingerprint(const UpdateFilePlacements &command)
 {
     CommandFingerprint body;
@@ -752,6 +770,8 @@ Bytes encodeOutcome(const CoreCommandOutcome &outcome)
         setMember(value, "state", stringValue(proposal->state));
         setMember(body, "link-proposal", std::move(value));
     }
+    if (outcome.evidenceId)
+        setMember(body, "evidence-id", stringValue(*outcome.evidenceId));
     return encodeRecord(body);
 }
 
@@ -861,6 +881,11 @@ CoreCommandOutcome previousOutcome(const Query &row)
         if (prefix(link) != "link" || prefix(evidence) != "evidence" || state.empty())
             fail(CoreErrorCode::Storage, "Invalid Core link proposal receipt");
         outcome.linkProposal = LinkProposalOutcome{std::string(link), std::string(evidence), std::string(state)};
+    }
+    if (const auto evidenceId = textMember(body, "evidence-id"); !evidenceId.empty()) {
+        if (prefix(evidenceId) != "evidence")
+            fail(CoreErrorCode::Storage, "Invalid Core evidence receipt");
+        outcome.evidenceId = std::string(evidenceId);
     }
     return outcome;
 }
@@ -1680,6 +1705,112 @@ CoreCommandOutcome admitAdHocLocalFile(const Database &db, const AdmitAdHocLocal
     return outcome;
 }
 
+CoreCommandOutcome admitFileChromaprint(const Database &db, const AdmitFileChromaprint &command,
+    const std::function<bool()> &cancelled, CatalogueCommit &commit)
+{
+    checkIdentity(command.file, "file");
+    if (!command.witness.signature.mtimeNanoseconds || command.algorithm != 2 || command.durationMs == 0
+        || command.at < 0 || command.fingerprint.size() < 4 || command.fingerprint.size() % 4 != 0
+        || command.fingerprint.size() > 64 * 1024)
+        fail(CoreErrorCode::Rejected, "Invalid chromaprint evidence command");
+
+    RowId fileRid = 0;
+    std::string nativePath;
+    {
+        Query managed(db, R"(SELECT i.rid, r.absolute_path, p.relative_path
+            FROM identity i
+            JOIN ops_file_placement p ON p.file_rid=i.rid
+            JOIN ops_file_root r ON r.root=p.root
+            WHERE i.public_id=?1 AND p.present=1)", command.file);
+        if (managed.next()) {
+            fileRid = managed.integer(0);
+            nativePath = std::string(managed.text(1));
+            const auto rel = managed.text(2);
+            if (!rel.empty()) {
+                if (!nativePath.empty() && nativePath.back() != '/') nativePath.push_back('/');
+                nativePath.append(rel);
+            }
+        }
+    }
+    if (fileRid == 0 && Query(db, "SELECT 1 FROM sqlite_master WHERE name='ops_adhoc_file'").next()) {
+        Query adHoc(db, R"(SELECT i.rid, a.native_path
+            FROM identity i
+            JOIN ops_adhoc_file a ON a.file_rid=i.rid
+            WHERE i.public_id=?1)", command.file);
+        if (adHoc.next()) {
+            fileRid = adHoc.integer(0);
+            nativePath = std::string(adHoc.text(1));
+        }
+    }
+    if (fileRid == 0 || nativePath.empty())
+        fail(CoreErrorCode::Unheld, "File is not an active local file");
+
+    {
+        const open_how how{O_PATH | O_CLOEXEC, 0, RESOLVE_NO_SYMLINKS};
+        const int fd = static_cast<int>(syscall(SYS_openat2, AT_FDCWD, nativePath.c_str(), &how, sizeof how));
+        if (fd < 0) {
+            if (errno == ELOOP) fail(CoreErrorCode::UnsafePath, "Audio file path uses a symbolic link");
+            fail(CoreErrorCode::StaleRevision, "Audio file is unavailable on disk");
+        }
+        struct stat info{};
+        const auto live = ::fstat(fd, &info) == 0 ? scanReadWitness(info) : std::nullopt;
+        ::close(fd);
+        if (!live || *live != command.witness)
+            fail(CoreErrorCode::StaleRevision, "Audio file witness changed before chromaprint admission");
+    }
+
+    {
+        Query existing(db, R"(SELECT i.public_id, r.body
+            FROM evidence e
+            JOIN identity i ON i.rid=e.rid
+            JOIN record r ON r.rid=e.rid
+            WHERE e.subject_rid=?1 AND e.kind='chromaprint/1'
+            ORDER BY e.rid DESC)", fileRid);
+        while (existing.next()) {
+            checkCancelled(cancelled);
+            const auto body = decodeRecord(existing.bytes(1), CatalogueBatch::maxRecordBytes);
+            const auto *val = member(body, "value");
+            const auto *alg = get<std::uint64_t>(member(val, "algorithm"));
+            const auto *dur = get<std::uint64_t>(member(val, "duration_ms"));
+            const auto *fp = get<Bytes>(member(val, "fingerprint"));
+            if (alg && *alg == command.algorithm && dur && *dur == command.durationMs
+                && fp && *fp == command.fingerprint) {
+                CoreCommandOutcome outcome{readInstallation(db).frontier, false, false, {}};
+                outcome.evidenceId = std::string(existing.text(0));
+                return outcome;
+            }
+        }
+    }
+
+    const auto installation = readInstallation(db);
+    const auto evidenceId = mintUnused(db, "evidence");
+    const auto atMs = command.at > 0
+        ? command.at
+        : std::max<std::int64_t>(0, QDateTime::currentMSecsSinceEpoch());
+    auto value = object();
+    setMember(value, "algorithm", Value{static_cast<std::uint64_t>(command.algorithm)});
+    setMember(value, "duration_ms", Value{command.durationMs});
+    setMember(value, "fingerprint", Value{command.fingerprint});
+
+    auto body = object();
+    setMember(body, "id", stringValue(evidenceId));
+    setMember(body, "subject", stringValue(command.file));
+    setMember(body, "kind", stringValue("chromaprint/1"));
+    setMember(body, "method", stringValue("derived"));
+    setMember(body, "at", signedInteger(atMs));
+    setMember(body, "origin", stringValue(installation.writerOrigin));
+    setMember(body, "attribution", object());
+    setMember(body, "value", std::move(value));
+    checkRecordShape(Evidence, body, Carrier::Mlb, ValueProfile::Muzaiten);
+    checkSemanticRecord(Evidence, body);
+    const auto encoded = encodeRecord(body);
+    const std::array<CatalogueRecord, 1> records{{{Evidence, encoded}}};
+    commit = acceptCatalogue(db, {{Carrier::Mlb, installation.writerOrigin, {}, {}}, records}, cancelled);
+    CoreCommandOutcome outcome{commit.frontier, commit.changed, false, {}};
+    outcome.evidenceId = evidenceId;
+    return outcome;
+}
+
 }
 
 std::optional<ScanReadWitness> directDiskWitness(const std::string &path)
@@ -1898,6 +2029,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
     const auto *proposeLink = std::get_if<ProposeListingLink>(&command.body);
     const auto *reconcile = std::get_if<ReconcileLegacyIdentities>(&command.body);
     const auto *adHoc = std::get_if<AdmitAdHocLocalFile>(&command.body);
+    const auto *chromaprint = std::get_if<AdmitFileChromaprint>(&command.body);
     const std::string_view kind = edit ? "annotation" : trust ? "trust" : "catalogue";
 
     auto act = object();
@@ -2106,6 +2238,8 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         body = hash.result(HashedAct::ReconcileLegacyIdentities);
     } else if (adHoc) {
         body = fingerprint(*adHoc);
+    } else if (chromaprint) {
+        body = fingerprint(*chromaprint);
     } else {
         if (trust->decision != UserTrust::Grant && trust->decision != UserTrust::Revoke)
             fail(CoreErrorCode::Rejected, "Invalid Core trust decision");
@@ -2124,6 +2258,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
             auto outcome = previousOutcome(prior);
             if (bool(outcome.bindings) != bool(bindings) || bool(outcome.fileCapture) != bool(capture) || bool(outcome.observation) != bool(observation) || bool(outcome.fileScan) != bool(scan)
                 || bool(outcome.linkProposal) != bool(proposeLink) || bool(outcome.adHocFile) != bool(adHoc)
+                || bool(outcome.evidenceId) != bool(chromaprint)
                 || outcome.filePlacements.size() != (placements ? placements->files.size() : 0))
                 fail(CoreErrorCode::Storage, "Core receipt result does not match the command");
             if (edit && !local) {
@@ -2224,6 +2359,8 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         outcome = admitLegacyIdentityReconciliation(db, *reconcile, reconcileContext, cancelled, commit);
     } else if (adHoc) {
         outcome = admitAdHocLocalFile(db, *adHoc, cancelled, commit);
+    } else if (chromaprint) {
+        outcome = admitFileChromaprint(db, *chromaprint, cancelled, commit);
     } else {
         commit = changeUserTrust(db, trust->origin, trust->decision, cancelled);
         outcome = {commit.frontier, commit.changed, false, {}};

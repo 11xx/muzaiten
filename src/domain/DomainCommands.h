@@ -285,6 +285,15 @@ struct ReconcileLegacyIdentities {
     std::int64_t at = 0;
 };
 
+struct AdmitFileChromaprint {
+    std::string file;
+    ScanReadWitness witness;
+    std::uint32_t algorithm = 2;
+    std::uint64_t durationMs = 0;
+    musicdata::Bytes fingerprint;
+    std::int64_t at = 0;
+};
+
 struct CoreCommand {
     // For an annotation this is also the portable edit TypeID. Other
     // commands use an independent, opaque client ID.
@@ -292,7 +301,7 @@ struct CoreCommand {
     std::variant<AdmitCatalogue, SetOriginTrust, EditAnnotation, AdmitObservation,
         BeginFileScan, UpdateFilePlacements, CompleteFileCapture, DeferFileCapture, FinishFileScan, ApplyFileBindings, StageFileBindingRestore,
         EditLocalRating, ChangeRatingIntent, ResolveRatingDifference, SplitRatingBinding, PlaylistCommand, QueueCommand, EditRadioAnnotations,
-        ProposeListingLink, ReconcileLegacyIdentities, AdmitAdHocLocalFile> body;
+        ProposeListingLink, ReconcileLegacyIdentities, AdmitAdHocLocalFile, AdmitFileChromaprint> body;
     std::optional<std::uint64_t> expectedFrontier;
 };
 
@@ -334,6 +343,7 @@ struct CoreCommandOutcome {
     std::optional<std::string> playlistId = {};
     std::vector<std::string> occurrenceIds = {};
     std::optional<LinkProposalOutcome> linkProposal = {};
+    std::optional<std::string> evidenceId = {};
     bool playlistChanged = false; // live notification, excluded from receipts
     bool queueSnapshotsChanged = false;
     bool queueChanged = false; // live notification, excluded from receipts

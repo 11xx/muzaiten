@@ -4298,6 +4298,72 @@ CoreResult<std::optional<std::string>> CoreStore::fileLocator(std::string_view f
     });
 }
 
+CoreResult<std::vector<CoreStore::LocalChromaprintCandidate>> CoreStore::localFilesForFingerprinting(
+    std::optional<std::string_view> fileFilter,
+    std::optional<std::string_view> pathFilter) const
+{
+    return storeResult([&] {
+        std::vector<LocalChromaprintCandidate> result;
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (fileFilter) checkIdentity(*fileFilter, "file");
+        if (pathFilter) checkScanPath(*pathFilter, true);
+        std::optional<Transaction> snapshot;
+        if (db->writable) snapshot.emplace(db->sql, false);
+
+        if (db->version >= scannerSourceSchemaVersion) {
+            const char *managedSql = db->version >= bindingSchemaVersion
+                ? R"(SELECT i.public_id, r.absolute_path, p.relative_path,
+                        COALESCE(c.recording, ''), COALESCE(w.duration, 0),
+                        EXISTS(SELECT 1 FROM evidence e WHERE e.subject_rid=i.rid AND e.kind='chromaprint/1')
+                    FROM ops_file_placement p
+                    JOIN identity i ON i.rid=p.file_rid
+                    JOIN ops_file_root r ON r.root=p.root
+                    LEFT JOIN ops_file_capture c ON c.file_rid=p.file_rid AND c.version=p.version
+                    LEFT JOIN ops_binding_content w ON w.file_rid=p.file_rid AND w.version=p.version
+                    WHERE p.present=1
+                      AND NOT EXISTS (SELECT 1 FROM ops_file_root_unavailable u WHERE u.root=p.root)
+                    ORDER BY r.absolute_path, p.relative_path)"
+                : R"(SELECT i.public_id, r.absolute_path, p.relative_path,
+                        COALESCE(c.recording, ''), 0,
+                        EXISTS(SELECT 1 FROM evidence e WHERE e.subject_rid=i.rid AND e.kind='chromaprint/1')
+                    FROM ops_file_placement p
+                    JOIN identity i ON i.rid=p.file_rid
+                    JOIN ops_file_root r ON r.root=p.root
+                    LEFT JOIN ops_file_capture c ON c.file_rid=p.file_rid AND c.version=p.version
+                    WHERE p.present=1
+                      AND NOT EXISTS (SELECT 1 FROM ops_file_root_unavailable u WHERE u.root=p.root)
+                    ORDER BY r.absolute_path, p.relative_path)";
+            Query managed(db->sql, managedSql);
+            while (managed.next()) {
+                const std::string fileId(managed.text(0));
+                const std::string nativePath = nativeFilePath(managed.text(1), managed.text(2));
+                if (fileFilter && fileId != *fileFilter) continue;
+                if (pathFilter && nativePath != *pathFilter) continue;
+                result.push_back(LocalChromaprintCandidate{
+                    fileId, nativePath, std::string(managed.text(3)),
+                    managed.integer(4), managed.integer(5) != 0, false});
+            }
+        }
+        if (db->version >= adHocFileSchemaVersion) {
+            Query adHoc(db->sql, R"(SELECT i.public_id, a.native_path, a.recording, a.duration_ms,
+                    EXISTS(SELECT 1 FROM evidence e WHERE e.subject_rid=i.rid AND e.kind='chromaprint/1')
+                FROM ops_adhoc_file a
+                JOIN identity i ON i.rid=a.file_rid
+                ORDER BY a.native_path)");
+            while (adHoc.next()) {
+                const std::string fileId(adHoc.text(0));
+                const std::string nativePath(adHoc.text(1));
+                if (fileFilter && fileId != *fileFilter) continue;
+                if (pathFilter && nativePath != *pathFilter) continue;
+                result.push_back(LocalChromaprintCandidate{
+                    fileId, nativePath, std::string(adHoc.text(2)),
+                    adHoc.integer(3), adHoc.integer(4) != 0, true});
+            }
+        }
+        return result;
+    });
+}
+
 CoreResult<std::vector<std::string>> CoreStore::localPathsForContentProof(
     std::string_view wholeSha256,
     std::optional<std::tuple<std::string_view, std::int64_t, std::int64_t>> pcmKey) const

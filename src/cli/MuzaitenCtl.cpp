@@ -8,6 +8,7 @@
 #include "cli/SearchCli.h"
 #include "cli/PortableCli.h"
 #include "cli/CheckpointSurvivorCli.h"
+#include "cli/IdentityCli.h"
 #include "cli/LegacyBridgeCli.h"
 #include "app/LegacySource.h"
 #include "app/StoreGeneration.h"
@@ -98,6 +99,8 @@ void printUsage()
         "  proposals PLAYLIST [DIGEST [FIRST]]  inspect imported order proposals\n"
         "  matches RECORDING  inspect qualified recording matches\n"
         "  match accept|withdraw RECORDING OTHER BASIS\n"
+        "  identity fingerprint [--all | --file ID | --path PATH] [--features-db PATH] [--force]\n"
+        "                          compute or import MDM chromaprint/1 audio evidence (works offline)\n"
         "  queue <index|occurrence> | jump <index|occurrence> [--revision N]\n"
         "  prefer <like|dislike|clear> [--recording ID | --occurrence ID]\n"
         "  rate also takes --recording ID, --file ID, or --occurrence ID, and --revision N\n"
@@ -3012,6 +3015,7 @@ int main(int argc, char **argv) try
     if (command == QLatin1String("matches")) return runPortableMatches(arguments, json, false);
     if (command == QLatin1String("match")) return runPortableMatches(arguments, json, true);
     if (command == QLatin1String("proposals")) return runPortableProposals(arguments, json);
+    if (command == QLatin1String("identity")) return runIdentityCli(arguments, json);
     QJsonObject args;
 
     if (command == QLatin1String("toggle")) {

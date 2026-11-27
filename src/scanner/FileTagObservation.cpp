@@ -235,6 +235,31 @@ ObservedCodes codes(const Tags &tags, TagKeys keys, std::string_view scheme)
     return result;
 }
 
+ObservedCodes acoustIdCodes(const Tags &tags)
+{
+    static const QRegularExpression uuidShape(u"\\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\\z"_s);
+    ObservedCodes result;
+    const auto &frame = values(tags, "ACOUSTID_ID"_L1);
+    if (frame.empty())
+        return result;
+    std::vector<std::string> ordered;
+    ordered.reserve(static_cast<std::size_t>(frame.size()));
+    for (const auto &tag : frame) {
+        const auto lower = tag.trimmed().toLower();
+        if (uuidShape.match(lower).hasMatch() && lower != u"00000000-0000-0000-0000-000000000000"_s) {
+            auto canonical = "acoustid/track:" + lower.toStdString();
+            result.values.insert(canonical);
+            ordered.push_back(std::move(canonical));
+        } else {
+            ordered.emplace_back();
+        }
+    }
+    if (std::ranges::none_of(ordered, &std::string::empty)
+        && std::ranges::adjacent_find(ordered, std::ranges::greater_equal{}) == ordered.end())
+        result.frames.push_back(u"ACOUSTID_ID"_s);
+    return result;
+}
+
 void putIdentifiers(Value &fields, const Codes &codes)
 {
     if (codes.empty())
@@ -498,6 +523,7 @@ std::expected<PreparedFileObservation, FileObservationError> prepareFileObservat
     alternates(recording, source, "TITLESORT"_L1, "TITLESORTEN"_L1);
     auto recordingCodes = codes(tags, {"MUSICBRAINZ_TRACKID"_L1, "MUSICBRAINZ_RECORDINGID"_L1}, "musicbrainz-recording");
     recordingCodes.merge(codes(tags, {"ISRC"_L1}, "isrc"));
+    recordingCodes.merge(acoustIdCodes(tags));
     putIdentifiers(recording, source, recordingCodes);
     prepared.performerCredits = creditList(tags, "ARTISTS"_L1, {"ARTIST"_L1}, "MUSICBRAINZ_ARTISTID"_L1,
         prepared.performerFrames);

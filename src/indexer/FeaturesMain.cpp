@@ -1,5 +1,6 @@
 #include "app/StoreGeneration.h"
 #include "features/AnalysisSource.h"
+#include "features/AudioFingerprint.h"
 #include "features/FeatureStoreIndexes.h"
 #include "features/FeatureStoreLock.h"
 #include "features/ProviderClient.h"
@@ -1197,64 +1198,14 @@ DecodedAudio decodeCanonical(const QString &path, bool hashPcm, DecodeAllowance 
     return decoded;
 }
 
-QByteArray encodeRawFingerprint(const uint32_t *fingerprint, int size)
-{
-    QByteArray blob;
-    blob.resize(static_cast<qsizetype>(size * static_cast<int>(sizeof(qint32))));
-    auto *data = reinterpret_cast<uchar *>(blob.data());
-    for (int index = 0; index < size; ++index) {
-        qToLittleEndian<qint32>(static_cast<qint32>(fingerprint[index]),
-                                data + static_cast<qsizetype>(index) * static_cast<qsizetype>(sizeof(qint32)));
-    }
-    return blob;
-}
-
 QByteArray chromaprintFingerprint(std::span<const float> samples, int sampleRate)
 {
-    const std::size_t cappedSamples = std::min<std::size_t>(
-        samples.size(), static_cast<std::size_t>(sampleRate) * static_cast<std::size_t>(kFingerprintSeconds));
-    std::vector<int16_t> pcm;
-    pcm.reserve(cappedSamples);
-    for (std::size_t index = 0; index < cappedSamples; ++index) {
-        const float clamped = std::clamp(samples[index], -1.0F, 1.0F);
-        pcm.push_back(static_cast<int16_t>(std::lrint(static_cast<double>(clamped) * 32767.0)));
+    const auto result = muzaiten::features::fingerprintFromFloatPcm(samples, sampleRate, kFingerprintSeconds);
+    if (!result) {
+        fail(result.error());
     }
-
-    ChromaprintContext *ctx = chromaprint_new(CHROMAPRINT_ALGORITHM_DEFAULT);
-    if (ctx == nullptr) {
-        fail(QStringLiteral("creating chromaprint context"));
-    }
-    auto freeContext = [&]() {
-        chromaprint_free(ctx);
-        ctx = nullptr;
-    };
-    if (!chromaprint_start(ctx, sampleRate, 1)) {
-        freeContext();
-        fail(QStringLiteral("starting chromaprint"));
-    }
-    if (!pcm.empty()
-        && !chromaprint_feed(ctx, pcm.data(), static_cast<int>(pcm.size()))) {
-        freeContext();
-        fail(QStringLiteral("feeding chromaprint"));
-    }
-    if (!chromaprint_finish(ctx)) {
-        freeContext();
-        fail(QStringLiteral("finishing chromaprint"));
-    }
-
-    uint32_t *raw = nullptr;
-    int size = 0;
-    if (!chromaprint_get_raw_fingerprint(ctx, &raw, &size) || raw == nullptr || size <= 0) {
-        if (raw != nullptr) {
-            chromaprint_dealloc(raw);
-        }
-        freeContext();
-        fail(QStringLiteral("chromaprint returned an empty fingerprint"));
-    }
-    const QByteArray encoded = encodeRawFingerprint(raw, size);
-    chromaprint_dealloc(raw);
-    freeContext();
-    return encoded;
+    return QByteArray(reinterpret_cast<const char *>(result->rawFingerprint.data()),
+                      static_cast<qsizetype>(result->rawFingerprint.size()));
 }
 
 // Extensions whose staged decode failed while a path decode of the same file

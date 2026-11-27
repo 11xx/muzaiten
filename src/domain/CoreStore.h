@@ -528,6 +528,17 @@ public:
     CoreResult<std::vector<std::string>> listingResolvedSubjects(std::string_view extension,
         std::string_view connection, std::string_view listing, const CoreViewOptions &options = {}) const;
     CoreResult<std::optional<std::string>> fileLocator(std::string_view fileId) const;
+    struct LocalChromaprintCandidate {
+        std::string fileId;
+        std::string nativePath;
+        std::string recording;
+        std::int64_t durationMs = 0;
+        bool hasChromaprint = false;
+        bool adHoc = false;
+    };
+    CoreResult<std::vector<LocalChromaprintCandidate>> localFilesForFingerprinting(
+        std::optional<std::string_view> fileFilter = std::nullopt,
+        std::optional<std::string_view> pathFilter = std::nullopt) const;
     CoreResult<std::vector<std::string>> localPathsForContentProof(
         std::string_view wholeSha256,
         std::optional<std::tuple<std::string_view, std::int64_t, std::int64_t>> pcmKey = std::nullopt) const;

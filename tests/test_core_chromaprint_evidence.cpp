@@ -1,0 +1,568 @@
+#include "app/StoreGeneration.h"
+#include "core/MetadataBlob.h"
+#include "core/ScanReadWitness.h"
+#include "core/ScanRoot.h"
+#include "core/Track.h"
+#include "db/Database.h"
+#include "domain/CoreStore.h"
+#include "domain/DomainCommands.h"
+#include "domain/DomainCoordinator.h"
+#include "domain/HistoryStore.h"
+#include "features/AudioFingerprint.h"
+#include "musicdata/TransformRecords.h"
+#include "musicdata/TypeId.h"
+#include "scanner/FileTagObservation.h"
+
+#define private public
+#include "app/AppCore.h"
+#undef private
+
+#include "runtime/CoreClient.h"
+#include "runtime/ScanService.h"
+
+#include "RuntimeFixture.h"
+
+#include <QCryptographicHash>
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QProcess>
+#include <QScopeGuard>
+#include <QTemporaryDir>
+#include <QtTest>
+
+#include <taglib/fileref.h>
+#include <taglib/tpropertymap.h>
+
+#include <sqlite3.h>
+#include <sys/stat.h>
+
+using namespace Qt::StringLiterals;
+namespace domain = muzaiten::domain;
+namespace features = muzaiten::features;
+namespace md = muzaiten::musicdata;
+namespace scanner = muzaiten::scanner;
+
+namespace {
+
+bool writeChordFlac(const QString &path, const QString &title, const QString &artist,
+    const QString &album, const QString &acoustId = {})
+{
+    if (!QDir().mkpath(QFileInfo(path).absolutePath())) return false;
+    QProcess ffmpeg;
+    ffmpeg.start(u"ffmpeg"_s, {
+        u"-y"_s, u"-v"_s, u"error"_s,
+        u"-f"_s, u"lavfi"_s,
+        u"-i"_s, u"aevalsrc=0.35*sin(2*PI*261.63*t)+0.25*sin(2*PI*329.63*t+0.5*sin(2*PI*2*t))+0.2*sin(2*PI*392.00*t+sin(2*PI*0.5*t)):s=44100:d=8"_s,
+        u"-ac"_s, u"2"_s, u"-threads"_s, u"1"_s,
+        u"-c:a"_s, u"flac"_s, path,
+    });
+    if (!ffmpeg.waitForFinished(20000) || ffmpeg.exitCode() != 0) return false;
+    const auto native = QFile::encodeName(path);
+    TagLib::FileRef ref(native.constData(), false);
+    if (ref.isNull() || !ref.file()) return false;
+    TagLib::PropertyMap props;
+    props.insert("TITLE", TagLib::String(title.toUtf8().constData(), TagLib::String::UTF8));
+    props.insert("ARTIST", TagLib::String(artist.toUtf8().constData(), TagLib::String::UTF8));
+    props.insert("ALBUMARTIST", TagLib::String(artist.toUtf8().constData(), TagLib::String::UTF8));
+    props.insert("ALBUM", TagLib::String(album.toUtf8().constData(), TagLib::String::UTF8));
+    props.insert("TRACKNUMBER", TagLib::String("1"));
+    props.insert("DISCNUMBER", TagLib::String("1"));
+    if (!acoustId.isEmpty()) {
+        props.insert("ACOUSTID_ID", TagLib::String(acoustId.toUtf8().constData(), TagLib::String::UTF8));
+    }
+    return ref.file()->setProperties(props).isEmpty() && ref.file()->save();
+}
+
+ScanRoot makeScanRoot(const QString &path)
+{
+    ScanRoot root;
+    root.path = path;
+    root.name = QFileInfo(path).fileName();
+    root.scanEnabled = true;
+    root.libraryEnabled = true;
+    return root;
+}
+
+bool awaitScan(RuntimeFixture &fixture, const QString &root)
+{
+    bool finished = false;
+    bool succeeded = false;
+    QObject scope;
+    QObject::connect(&fixture.client(), &CoreClient::scanFinished, &scope, [&](const ScanOutcome &outcome) {
+        if (outcome.background) return;
+        finished = true;
+        succeeded = outcome.error.isEmpty() && !outcome.canceled;
+    });
+    fixture.core().scanService()->startScan(root);
+    if (!QTest::qWaitFor([&] { return finished; }, 20000) || !succeeded) return false;
+    return QTest::qWaitFor([&] { return fixture.core().scanService()->idle(); }, 20000);
+}
+
+domain::CoreResult<domain::CoreCommandOutcome> submitCoreCommand(RuntimeFixture &fixture, domain::CoreCommand command)
+{
+    QObject scope;
+    std::optional<domain::CoreResult<domain::CoreCommandOutcome>> out;
+    const auto req = fixture.core().m_catalogueOwner->submit(
+        &scope, std::move(command), [&](auto res) { out = std::move(res); }, {});
+    if (!req.has_value()) {
+        return std::unexpected(req.error());
+    }
+    if (!QTest::qWaitFor([&] { return out.has_value(); }, 10000)) {
+        return std::unexpected(domain::CoreError{domain::CoreErrorCode::Storage, "Timed out waiting for command"});
+    }
+    return std::move(*out);
+}
+
+QByteArray fileSha256(const QString &path)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) return {};
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    hash.addData(&file);
+    return hash.result();
+}
+
+QString coreDbFile(const AppPaths::Profile &profile, const domain::GenerationId &generation)
+{
+    return profile.data + u"/generations/"_s + QString::fromStdString(generation.text()) + u"/core.sqlite"_s;
+}
+
+bool initializePair(const AppPaths::Profile &profile, const domain::GenerationId &generation)
+{
+    QDir().mkpath(profile.data);
+    QDir().mkpath(profile.state);
+    QDir().mkpath(profile.cache);
+    QDir().mkpath(profile.config);
+    ::chmod(QFile::encodeName(profile.data).constData(), 0700);
+    ::chmod(QFile::encodeName(profile.state).constData(), 0700);
+    ::chmod(QFile::encodeName(profile.cache).constData(), 0700);
+    ::chmod(QFile::encodeName(profile.config).constData(), 0700);
+    const auto path = domain::HistoryPath::checked(profile, generation);
+    if (!path) return false;
+    std::optional<domain::CoreResult<void>> ready;
+    domain::DomainCoordinator owner(*path, domain::DomainOpen::InitializePair, [&](auto value) { ready = std::move(value); });
+    if (!QTest::qWaitFor([&] { return ready.has_value(); }, 10000) || !ready->has_value()) return false;
+    bool stopped = false;
+    owner.close([&] { stopped = true; });
+    return QTest::qWaitFor([&] { return stopped; }, 10000);
+}
+
+QString sqlText(const QString &dbPath, const char *sql)
+{
+    sqlite3 *db = nullptr;
+    if (sqlite3_open_v2(QFile::encodeName(dbPath).constData(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+        if (db) sqlite3_close(db);
+        return {};
+    }
+    const QScopeGuard closeDb([&] { sqlite3_close(db); });
+    sqlite3_stmt *stmt = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) return {};
+    const QScopeGuard fin([&] { sqlite3_finalize(stmt); });
+    if (sqlite3_step(stmt) != SQLITE_ROW || sqlite3_column_type(stmt, 0) == SQLITE_NULL) return {};
+    return QString::fromUtf8(reinterpret_cast<const char *>(sqlite3_column_text(stmt, 0)), sqlite3_column_bytes(stmt, 0));
+}
+
+int sqlInt(const QString &dbPath, const char *sql)
+{
+    sqlite3 *db = nullptr;
+    if (sqlite3_open_v2(QFile::encodeName(dbPath).constData(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+        if (db) sqlite3_close(db);
+        return -1;
+    }
+    const QScopeGuard closeDb([&] { sqlite3_close(db); });
+    sqlite3_stmt *stmt = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) return -1;
+    const QScopeGuard fin([&] { sqlite3_finalize(stmt); });
+    if (sqlite3_step(stmt) != SQLITE_ROW) return -1;
+    return sqlite3_column_int(stmt, 0);
+}
+
+bool createSyntheticFeaturesDb(const QString &dbPath, const QString &audioPath,
+    qint64 mtimeSeconds, qint64 fileSize, qint64 durationMs, const std::vector<std::uint8_t> &rawFp)
+{
+    sqlite3 *db = nullptr;
+    if (sqlite3_open(QFile::encodeName(dbPath).constData(), &db) != SQLITE_OK) {
+        if (db) sqlite3_close(db);
+        return false;
+    }
+    const QScopeGuard closeDb([&] { sqlite3_close(db); });
+    const char *ddl =
+        "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);"
+        "INSERT INTO meta VALUES('schema_version', '5');"
+        "CREATE TABLE files("
+        " path TEXT PRIMARY KEY, mtime INTEGER NOT NULL, size INTEGER NOT NULL,"
+        " duration_ms INTEGER, decode_hash TEXT, chromaprint_fp BLOB,"
+        " content_group_id INTEGER, analyzed_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'ok');";
+    if (sqlite3_exec(db, ddl, nullptr, nullptr, nullptr) != SQLITE_OK) return false;
+
+    sqlite3_stmt *stmt = nullptr;
+    const char *ins = "INSERT INTO files(path, mtime, size, duration_ms, chromaprint_fp, analyzed_at, status) "
+                      "VALUES(?1, ?2, ?3, ?4, ?5, 1, 'ok')";
+    if (sqlite3_prepare_v2(db, ins, -1, &stmt, nullptr) != SQLITE_OK) return false;
+    const QScopeGuard fin([&] { sqlite3_finalize(stmt); });
+    const QByteArray utf8 = audioPath.toUtf8();
+    sqlite3_bind_text(stmt, 1, utf8.constData(), utf8.size(), SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 2, mtimeSeconds);
+    sqlite3_bind_int64(stmt, 3, fileSize);
+    sqlite3_bind_int64(stmt, 4, durationMs);
+    sqlite3_bind_blob(stmt, 5, rawFp.data(), static_cast<int>(rawFp.size()), SQLITE_TRANSIENT);
+    return sqlite3_step(stmt) == SQLITE_DONE;
+}
+
+} // namespace
+
+class CoreChromaprintEvidenceTest final : public QObject {
+    Q_OBJECT
+
+private slots:
+    void acoustIdTagExtractionAndLink();
+    void admitChromaprintIdempotentStaleAndFeaturesImport();
+    void cliIdentityFingerprintAndMdmConformExport();
+};
+
+void CoreChromaprintEvidenceTest::acoustIdTagExtractionAndLink()
+{
+    const auto hasResidualAcoustId = [](const scanner::PreparedFileObservation &prepared) -> bool {
+        scanner::FileObservationIds ids;
+        ids.file = md::TypeId::mint("file").format();
+        ids.origin = md::TypeId::mint("origin").format();
+        ids.at = 1700000000000LL;
+        ids.recording = {md::TypeId::mint("recording").format(), md::TypeId::mint("evidence").format()};
+        const auto batch = prepared.materialize(ids);
+        if (!batch) return false;
+        for (const auto &rec : batch->records) {
+            if (rec.kind != md::RecordKind::Evidence) continue;
+            const auto body = md::decodeRecord(rec.body);
+            if (md::textMember(body, "subject") != ids.recording.subject) continue;
+            const auto *ext = md::member(md::member(md::member(body, "value"), "extensions"), "org.muzaiten.file-tags");
+            return md::member(md::member(ext, "tags"), "ACOUSTID_ID") != nullptr;
+        }
+        return false;
+    };
+
+    // Direct tag observation tests: canonicalization, multi-value, malformed/nil rejection.
+    {
+        Track track;
+        track.path = u"/music/acoust.flac"_s;
+        track.fileSize = 1024;
+        track.fileMtime = 1700000000;
+        track.durationMs = 8000;
+        track.sampleRateHz = 44100;
+        track.channels = 2;
+        track.bitDepth = 16;
+        track.codec = u"FLAC"_s;
+
+        MetadataBlob::FullMetadata full;
+        full.tags.insert(u"TITLE"_s, {u"Acoust Track"_s});
+        full.tags.insert(u"ARTIST"_s, {u"Acoust Artist"_s});
+        full.tags.insert(u"ACOUSTID_ID"_s, {u"  A1B2C3D4-E5F6-4A7B-8C9D-0E1F2A3B4C5D "_s});
+        const auto encoded = MetadataBlob::encode(full);
+        track.fullMetadataBlob = encoded.data;
+        track.fullMetadataRawSize = encoded.rawSize;
+
+        const auto prepared = scanner::prepareFileObservation(track);
+        QVERIFY(prepared.has_value());
+        const auto *ids = md::member(prepared->recordingFields(), "identifiers");
+        QVERIFY(ids != nullptr);
+        const auto *arr = md::get<md::Value::Array>(ids);
+        QVERIFY(arr != nullptr);
+        QCOMPARE(arr->size(), std::size_t(1));
+        QCOMPARE(QString::fromStdString(std::string(md::asText(arr->front()))),
+                 u"acoustid/track:a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d"_s);
+        // Lossless single canonical frame is covered and omitted from residual tags.
+        QVERIFY(!hasResidualAcoustId(*prepared));
+    }
+
+    {
+        Track track;
+        track.path = u"/music/bad-acoust.flac"_s;
+        track.fileSize = 1024;
+        track.fileMtime = 1700000000;
+        track.durationMs = 8000;
+        track.sampleRateHz = 44100;
+        track.channels = 2;
+        track.codec = u"FLAC"_s;
+
+        MetadataBlob::FullMetadata full;
+        full.tags.insert(u"TITLE"_s, {u"Bad Acoust"_s});
+        full.tags.insert(u"ACOUSTID_ID"_s, {
+            u"00000000-0000-0000-0000-000000000000"_s,
+            u"not-a-valid-uuid"_s,
+            u"22222222-3333-4444-8555-666666666666"_s,
+        });
+        const auto encoded = MetadataBlob::encode(full);
+        track.fullMetadataBlob = encoded.data;
+        track.fullMetadataRawSize = encoded.rawSize;
+
+        const auto prepared = scanner::prepareFileObservation(track);
+        QVERIFY(prepared.has_value());
+        const auto *arr = md::get<md::Value::Array>(md::member(prepared->recordingFields(), "identifiers"));
+        QVERIFY(arr != nullptr);
+        QCOMPARE(arr->size(), std::size_t(1));
+        QCOMPARE(QString::fromStdString(std::string(md::asText(arr->front()))),
+                 u"acoustid/track:22222222-3333-4444-8555-666666666666"_s);
+        // Because invalid values were dropped, the raw frame remains preserved in residual tags.
+        QVERIFY(hasResidualAcoustId(*prepared));
+    }
+
+    // End-to-end scan + binding emits accepted identified-by link for acoustid/track:<uuid>.
+    const auto previous = qgetenv("MUZAITEN_STATE_ROOT");
+    const auto previousGen = qgetenv("MUZAITEN_STORE_GENERATION");
+    const QScopeGuard restore([previous, previousGen] {
+        qputenv("MUZAITEN_STATE_ROOT", previous);
+        if (previousGen.isEmpty()) qunsetenv("MUZAITEN_STORE_GENERATION");
+        else qputenv("MUZAITEN_STORE_GENERATION", previousGen);
+    });
+    QTemporaryDir state, media;
+    QVERIFY(state.isValid() && media.isValid());
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+    qunsetenv("MUZAITEN_STORE_GENERATION");
+
+    const auto generation = domain::GenerationId::mint();
+    const auto stores = StoreGeneration::select();
+    QVERIFY(initializePair(stores.profile(), generation));
+    qputenv("MUZAITEN_STORE_GENERATION", QByteArray::fromStdString(generation.text()));
+    const auto pair = domain::HistoryPath::checked(stores.profile(), generation);
+    QVERIFY(pair);
+
+    const QString root = media.filePath(u"Music"_s);
+    const QString flac = root + u"/acoust.flac"_s;
+    QVERIFY(writeChordFlac(flac, u"Tagged Track"_s, u"Chord Artist"_s, u"Chord LP"_s,
+        u"F0E1D2C3-B4A5-4968-8776-655443322110"_s));
+
+    RuntimeFixture fixture;
+    QVERIFY(fixture.start({}, 10000, &generation));
+    QVERIFY(fixture.core().database()->saveScanRoot(makeScanRoot(root)));
+    QVERIFY(awaitScan(fixture, root));
+
+    const auto store = domain::CoreStore::open(pair->corePath());
+    QVERIFY(store);
+    const auto lookup = store->identifierLookup("acoustid/track:f0e1d2c3-b4a5-4968-8776-655443322110");
+    QVERIFY(lookup);
+    QCOMPARE(lookup->state, domain::IdentifierLookupState::Unique);
+    QCOMPARE(lookup->matches.size(), std::size_t(1));
+    QVERIFY(fixture.shutdown());
+}
+
+void CoreChromaprintEvidenceTest::admitChromaprintIdempotentStaleAndFeaturesImport()
+{
+    const auto previous = qgetenv("MUZAITEN_STATE_ROOT");
+    const auto previousGen = qgetenv("MUZAITEN_STORE_GENERATION");
+    const QScopeGuard restore([previous, previousGen] {
+        qputenv("MUZAITEN_STATE_ROOT", previous);
+        if (previousGen.isEmpty()) qunsetenv("MUZAITEN_STORE_GENERATION");
+        else qputenv("MUZAITEN_STORE_GENERATION", previousGen);
+    });
+    QTemporaryDir state, media;
+    QVERIFY(state.isValid() && media.isValid());
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+    qunsetenv("MUZAITEN_STORE_GENERATION");
+
+    const auto generation = domain::GenerationId::mint();
+    const auto stores = StoreGeneration::select();
+    QVERIFY(initializePair(stores.profile(), generation));
+    qputenv("MUZAITEN_STORE_GENERATION", QByteArray::fromStdString(generation.text()));
+    const QString coreDb = coreDbFile(stores.profile(), generation);
+
+    const QString root = media.filePath(u"Music"_s);
+    const QString flac = root + u"/chord.flac"_s;
+    QVERIFY(writeChordFlac(flac, u"Chord Song"_s, u"Chord Artist"_s, u"Chord Album"_s));
+
+    const QByteArray digestBefore = fileSha256(flac);
+    const auto witnessBefore = scanPathWitness(QFile::encodeName(flac).toStdString());
+    QVERIFY(witnessBefore.has_value());
+
+    // Decode and verify raw chromaprint + AcoustID base64 encoding + self-alignment.
+    const auto decoded = features::decodeAndFingerprintFile(flac, 8000);
+    QVERIFY2(decoded.has_value(), decoded.has_value() ? "" : qPrintable(decoded.error()));
+    QCOMPARE(decoded->algorithm, features::kChromaprintAlgorithm);
+    QCOMPARE(decoded->durationMs, std::uint64_t(8000));
+    QVERIFY(decoded->rawFingerprint.size() >= 16);
+    QCOMPARE(decoded->rawFingerprint.size() % 4, std::size_t(0));
+    QVERIFY(!decoded->fromFeaturesStore);
+
+    const auto encodedAcoust = features::encodeForAcoustId(decoded->rawFingerprint, decoded->algorithm);
+    QVERIFY2(encodedAcoust.has_value(), encodedAcoust.has_value() ? "" : qPrintable(encodedAcoust.error()));
+    QVERIFY(!encodedAcoust->isEmpty());
+
+    const auto frames = features::unpackRawFingerprint(decoded->rawFingerprint);
+    const auto selfAlign = features::alignFingerprints(frames, frames);
+    QCOMPARE(selfAlign.score, std::uint32_t(10000));
+    QCOMPARE(selfAlign.offsetMs, std::int64_t(0));
+    QVERIFY(selfAlign.overlapMs > 2000);
+
+    // Fast-import from features.sqlite matches (path, mtime, size) and rejects mismatches.
+    const QString featuresDb = state.filePath(u"synthetic-features.sqlite"_s);
+    QVERIFY(createSyntheticFeaturesDb(featuresDb, flac,
+        witnessBefore->signature.mtimeSeconds, witnessBefore->signature.size, 8000, decoded->rawFingerprint));
+    const auto imported = features::readFromFeaturesStore(
+        featuresDb, flac, witnessBefore->signature.mtimeSeconds, witnessBefore->signature.size);
+    QVERIFY(imported.has_value());
+    QVERIFY(imported->fromFeaturesStore);
+    QCOMPARE(imported->rawFingerprint, decoded->rawFingerprint);
+    QVERIFY(!features::readFromFeaturesStore(
+        featuresDb, flac, witnessBefore->signature.mtimeSeconds + 1, witnessBefore->signature.size).has_value());
+    QVERIFY(!features::readFromFeaturesStore(
+        featuresDb, flac, witnessBefore->signature.mtimeSeconds, witnessBefore->signature.size + 1).has_value());
+
+    RuntimeFixture fixture;
+    QVERIFY(fixture.start({}, 10000, &generation));
+    QVERIFY(fixture.core().database()->saveScanRoot(makeScanRoot(root)));
+    QVERIFY(awaitScan(fixture, root));
+
+    const QString fileId = sqlText(coreDb,
+        "SELECT i.public_id FROM ops_file_placement p JOIN identity i ON i.rid=p.file_rid WHERE p.present=1");
+    QVERIFY(fileId.startsWith(u"file_"_s));
+
+    // Admit chromaprint/1 evidence.
+    domain::AdmitFileChromaprint admitCmd;
+    admitCmd.file = fileId.toStdString();
+    admitCmd.witness = *witnessBefore;
+    admitCmd.algorithm = decoded->algorithm;
+    admitCmd.durationMs = decoded->durationMs;
+    admitCmd.fingerprint = decoded->rawFingerprint;
+    admitCmd.at = QDateTime::currentMSecsSinceEpoch();
+
+    const auto first = submitCoreCommand(fixture,
+        domain::CoreCommand{md::TypeId::mint("cmd").format(), admitCmd, std::nullopt});
+    QVERIFY2(first.has_value(), first.has_value() ? "" : first.error().detail.c_str());
+    QVERIFY(first->changed);
+    QVERIFY(first->evidenceId.has_value());
+    const std::string evidenceId = *first->evidenceId;
+    QCOMPARE(sqlInt(coreDb, "SELECT count(*) FROM evidence WHERE kind='chromaprint/1'"), 1);
+
+    // Identical re-admission under a fresh command ID is idempotent.
+    const auto second = submitCoreCommand(fixture,
+        domain::CoreCommand{md::TypeId::mint("cmd").format(), admitCmd, std::nullopt});
+    QVERIFY2(second.has_value(), second.has_value() ? "" : second.error().detail.c_str());
+    QVERIFY(!second->changed);
+    QCOMPARE(second->evidenceId, std::optional<std::string>(evidenceId));
+    QCOMPARE(sqlInt(coreDb, "SELECT count(*) FROM evidence WHERE kind='chromaprint/1'"), 1);
+
+    // Stale witness is rejected.
+    auto staleCmd = admitCmd;
+    staleCmd.witness.signature.size += 1;
+    const auto stale = submitCoreCommand(fixture,
+        domain::CoreCommand{md::TypeId::mint("cmd").format(), std::move(staleCmd), std::nullopt});
+    QVERIFY(!stale.has_value());
+    QCOMPARE(stale.error().code, domain::CoreErrorCode::StaleRevision);
+
+    // Audio file bytes and mtime remain completely untouched.
+    QCOMPARE(fileSha256(flac), digestBefore);
+    QCOMPARE(scanPathWitness(QFile::encodeName(flac).toStdString()), witnessBefore);
+
+    QVERIFY(fixture.shutdown());
+}
+
+void CoreChromaprintEvidenceTest::cliIdentityFingerprintAndMdmConformExport()
+{
+    const QString ctlBin = QString::fromLocal8Bit(qgetenv("MUZAITENCTL_BINARY"));
+    const QString conformBin = QString::fromLocal8Bit(qgetenv("MDM_CONFORM_BINARY"));
+    QVERIFY2(!ctlBin.isEmpty() && QFileInfo::exists(ctlBin), "MUZAITENCTL_BINARY must point to muzaitenctl");
+    QVERIFY2(!conformBin.isEmpty() && QFileInfo::exists(conformBin), "MDM_CONFORM_BINARY must point to mdm-conform");
+
+    const auto previous = qgetenv("MUZAITEN_STATE_ROOT");
+    const auto previousGen = qgetenv("MUZAITEN_STORE_GENERATION");
+    const QScopeGuard restore([previous, previousGen] {
+        qputenv("MUZAITEN_STATE_ROOT", previous);
+        if (previousGen.isEmpty()) qunsetenv("MUZAITEN_STORE_GENERATION");
+        else qputenv("MUZAITEN_STORE_GENERATION", previousGen);
+    });
+    QTemporaryDir state, media;
+    QVERIFY(state.isValid() && media.isValid());
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+    qunsetenv("MUZAITEN_STORE_GENERATION");
+
+    const auto generation = domain::GenerationId::mint();
+    const auto stores = StoreGeneration::select();
+    QVERIFY(initializePair(stores.profile(), generation));
+    qputenv("MUZAITEN_STORE_GENERATION", QByteArray::fromStdString(generation.text()));
+    const QString coreDb = coreDbFile(stores.profile(), generation);
+
+    const QString root = media.filePath(u"Music"_s);
+    const QString flac = root + u"/exportable.flac"_s;
+    QVERIFY(writeChordFlac(flac, u"Exportable Chord"_s, u"Export Artist"_s, u"Export Album"_s,
+        u"11223344-5566-4778-899a-aabbccddeeff"_s));
+
+    QString playlistId;
+    {
+        RuntimeFixture fixture;
+        QVERIFY(fixture.start({}, 10000, &generation));
+        QVERIFY(fixture.core().database()->saveScanRoot(makeScanRoot(root)));
+        QVERIFY(awaitScan(fixture, root));
+
+        const QString recordingId = sqlText(coreDb, "SELECT recording FROM ops_file_capture");
+        const QString fileId = sqlText(coreDb,
+            "SELECT i.public_id FROM ops_file_placement p JOIN identity i ON i.rid=p.file_rid WHERE p.present=1");
+        QVERIFY(recordingId.startsWith(u"recording_"_s));
+        QVERIFY(fileId.startsWith(u"file_"_s));
+
+        // Create a playlist referencing the recording + file so MZT export carries chromaprint/1 & acoustid/track.
+        auto occBody = md::object();
+        md::setMember(occBody, "status", md::stringValue("resolved"));
+        md::setMember(occBody, "recording", md::stringValue(recordingId.toStdString()));
+        md::setMember(occBody, "bound_to", md::stringValue(fileId.toStdString()));
+        auto display = md::object();
+        md::setMember(display, "title", md::stringValue("Exportable Chord"));
+        md::setMember(display, "artist", md::stringValue("Export Artist"));
+        md::setMember(occBody, "display", std::move(display));
+
+        domain::CreatePlaylist createPl;
+        createPl.name = "Chromaprint Export Check";
+        createPl.occurrences.push_back(domain::PlaylistOccurrenceInput{md::encodeRecord(occBody)});
+        const auto created = submitCoreCommand(fixture,
+            domain::CoreCommand{md::TypeId::mint("cmd").format(), domain::PlaylistCommand{std::move(createPl)}, std::nullopt});
+        QVERIFY2(created.has_value(), created.has_value() ? "" : created.error().detail.c_str());
+        QVERIFY(created->playlistId.has_value());
+        playlistId = QString::fromStdString(*created->playlistId);
+
+        QVERIFY(fixture.shutdown());
+    }
+
+    auto runTool = [](const QString &program, const QStringList &args, QByteArray &out, QByteArray &err) -> int {
+        QProcess proc;
+        proc.start(program, args);
+        if (!proc.waitForFinished(30000)) return -1;
+        out = proc.readAllStandardOutput();
+        err = proc.readAllStandardError();
+        return proc.exitStatus() == QProcess::NormalExit ? proc.exitCode() : -1;
+    };
+
+    // First CLI run decodes & admits chromaprint/1.
+    QByteArray out, err;
+    const int rc1 = runTool(ctlBin, {u"--json"_s, u"identity"_s, u"fingerprint"_s, u"--all"_s}, out, err);
+    QVERIFY2(rc1 == 0, QByteArray("rc=" + QByteArray::number(rc1) + " out=" + out + " err=" + err).constData());
+    const QJsonObject firstJson = QJsonDocument::fromJson(out).object();
+    QVERIFY2(firstJson.value(u"ok"_s).toBool(), out.constData());
+    QCOMPARE(firstJson.value(u"admitted"_s).toInt(), 1);
+    QCOMPARE(firstJson.value(u"decoded"_s).toInt(), 1);
+    QCOMPARE(firstJson.value(u"skipped"_s).toInt(), 0);
+
+    // Second CLI run skips already-fingerprinted file.
+    const int rc2 = runTool(ctlBin, {u"--json"_s, u"identity"_s, u"fingerprint"_s, u"--all"_s}, out, err);
+    QVERIFY2(rc2 == 0, QByteArray("rc=" + QByteArray::number(rc2) + " out=" + out + " err=" + err).constData());
+    const QJsonObject secondJson = QJsonDocument::fromJson(out).object();
+    QVERIFY(secondJson.value(u"ok"_s).toBool());
+    QCOMPARE(secondJson.value(u"admitted"_s).toInt(), 0);
+    QCOMPARE(secondJson.value(u"skipped"_s).toInt(), 1);
+
+    // Export playlist as .mzt and validate with mdm-conform --profile muzaiten.
+    const QString mztPath = state.filePath(u"chromaprint-export.mzt"_s);
+    const int rc3 = runTool(ctlBin, {u"--json"_s, u"export"_s, u"playlist"_s, playlistId, mztPath}, out, err);
+    QVERIFY2(rc3 == 0, QByteArray("rc=" + QByteArray::number(rc3) + " out=" + out + " err=" + err).constData());
+    QVERIFY2(QFileInfo::exists(mztPath), out.constData());
+
+    const int rc4 = runTool(conformBin, {u"--profile"_s, u"muzaiten"_s, mztPath}, out, err);
+    QVERIFY2(rc4 == 0, QByteArray("rc=" + QByteArray::number(rc4) + " out=" + out + " err=" + err).constData());
+    const QJsonObject conformJson = QJsonDocument::fromJson(out).object();
+    QCOMPARE(conformJson.value(u"format"_s).toString(), u"mzt"_s);
+    QCOMPARE(conformJson.value(u"diagnostics"_s).toArray().size(), 0);
+}
+
+QTEST_MAIN(CoreChromaprintEvidenceTest)
+#include "test_core_chromaprint_evidence.moc"

@@ -329,6 +329,15 @@ std::size_t boundedBytes(const CoreCommand &command)
                 detail::fail(CoreErrorCode::ResourceRefused, "Legacy identity reconciliation exceeds the byte limit");
         }
         return bytes;
+    } else if (const auto *fp = std::get_if<AdmitFileChromaprint>(&command.body)) {
+        boundedCoordinate(fp->file);
+        if (!fp->witness.signature.mtimeNanoseconds)
+            detail::fail(CoreErrorCode::Rejected, "Chromaprint file witness lacks nanosecond timestamp");
+        if (fp->algorithm != 2 || fp->durationMs == 0 || fp->at < 0
+            || fp->fingerprint.size() < 4 || fp->fingerprint.size() % 4 != 0
+            || fp->fingerprint.size() > 64 * 1024)
+            detail::fail(CoreErrorCode::Rejected, "Invalid chromaprint evidence payload");
+        return 1 + fp->file.size() + fp->fingerprint.size();
     } else {
         boundedCoordinate(std::get<SetOriginTrust>(command.body).origin);
     }
