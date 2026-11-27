@@ -775,12 +775,30 @@ bool replacement(const Database &db, RowId file, const Query &old, const Complet
     Query proof(db, R"(SELECT whole,pcm,rate,frames,file_device,file_inode FROM ops_binding_content
         WHERE file_rid=?1)", file);
     const bool hasPriorProof = proof.next();
-    const bool hasWhole = hasPriorProof && command.content && proof.text(0) == command.content->whole().sha256;
+    const bool hasWhole = hasPriorProof && !proof.null(0) && command.content && command.content->whole()
+        && proof.text(0) == command.content->whole()->sha256;
     const bool comparePcm = hasPriorProof && !proof.null(1) && command.content && command.content->pcm();
-    const bool samePcm = comparePcm && proof.text(1) == command.content->pcm()->sha256
+    bool sameAudio = comparePcm && proof.text(1) == command.content->pcm()->sha256
         && proof.integer(2) == command.content->pcm()->sampleRate
         && static_cast<std::uint64_t>(proof.integer(3)) == command.content->pcm()->frames;
-    if (comparePcm && !samePcm) return true;
+    if (comparePcm && !sameAudio) return true;
+    if (command.content && command.content->audio()
+        && Query(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ops_binding_audio_proof'").next()) {
+        Query priorAudio(db, R"(SELECT audio_basis,audio_digest,rate,frames,channels,bit_depth
+            FROM ops_binding_audio_proof WHERE file_rid=?1)", file);
+        if (priorAudio.next()) {
+            const auto &nowAudio = *command.content->audio();
+            const bool matchedAudio = priorAudio.text(0) == binding::audioBasisName(nowAudio.basis)
+                && priorAudio.text(1) == nowAudio.sha256
+                && priorAudio.integer(2) == nowAudio.sampleRate
+                && static_cast<std::uint64_t>(priorAudio.integer(3)) == nowAudio.frames
+                && priorAudio.integer(4) == nowAudio.channels
+                && priorAudio.integer(5) == nowAudio.bitDepth;
+            if (!matchedAudio) return true;
+            sameAudio = true;
+        }
+    }
+    const bool samePcm = sameAudio;
 
     const auto *duration = get<std::uint64_t>(member(comparison, "duration"));
     const auto measured = static_cast<std::uint64_t>(command.tags.duration);

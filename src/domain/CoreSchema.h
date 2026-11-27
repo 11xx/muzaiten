@@ -29,7 +29,32 @@ inline constexpr int privateDerivedIndexSchemaVersion = 21;
 inline constexpr int pairEventIndexSchemaVersion = 22;
 inline constexpr int fileLocatorIndexSchemaVersion = 23;
 inline constexpr int adHocFileSchemaVersion = 24;
-inline constexpr int schemaVersion = adHocFileSchemaVersion;
+inline constexpr int exactContentIdentitySchemaVersion = 25;
+inline constexpr int schemaVersion = exactContentIdentitySchemaVersion;
+
+inline constexpr const char *exactContentIdentitySchema[] = {
+    R"(CREATE TABLE ops_binding_audio_proof(
+        file_rid INTEGER PRIMARY KEY REFERENCES ops_file_capture,
+        version INTEGER NOT NULL,
+        audio_basis TEXT NOT NULL,
+        audio_digest TEXT NOT NULL,
+        rate INTEGER NOT NULL,
+        frames INTEGER NOT NULL,
+        channels INTEGER NOT NULL,
+        bit_depth INTEGER NOT NULL
+    ))",
+    "CREATE INDEX ops_binding_audio_proof_match ON ops_binding_audio_proof(audio_basis,audio_digest,rate,frames,channels,bit_depth)",
+    R"(CREATE TABLE ops_binding_content_match_policy(
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+        local_content_match INTEGER NOT NULL
+    ))",
+    R"(CREATE TABLE ops_binding_content_work(
+        content_key TEXT PRIMARY KEY,
+        pending INTEGER NOT NULL,
+        reason TEXT NOT NULL
+    ))",
+    "CREATE INDEX ops_binding_content_work_pending ON ops_binding_content_work(pending,content_key)",
+};
 
 inline constexpr const char *adHocFileSchema[] = {
     R"(CREATE TABLE ops_adhoc_file(

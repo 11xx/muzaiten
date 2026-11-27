@@ -9,6 +9,7 @@ namespace muzaiten::domain::binding {
 
 inline constexpr std::string_view localMoveRule = "org.muzaiten.local-move/1";
 inline constexpr std::string_view restoredBindingRule = "org.muzaiten.restored-binding/1";
+inline constexpr std::string_view localContentMatchRule = "org.muzaiten.local-content-match/1";
 
 struct LocalBindingCoordinate {
     FileScanToken scan;
@@ -75,8 +76,9 @@ private:
     std::shared_ptr<const RootDirectory> rootDirectory;
     LocalBindingTarget target;
     std::vector<std::string> sourceHeads;
-    ContentMatch wholeFile;
+    std::optional<ContentMatch> wholeFile;
     std::optional<ContentMatch> pcm;
+    std::optional<ContentMatch> audio;
     std::array<std::string, 9> fields;
     std::int64_t duration = 0;
 };

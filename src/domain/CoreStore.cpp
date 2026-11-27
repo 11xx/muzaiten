@@ -135,6 +135,8 @@ void verifyCoreSchemaObjects(const Database &db, RowId version)
         definitions.insert(std::begin(fileLocatorIndexSchema), std::end(fileLocatorIndexSchema));
     if (version >= adHocFileSchemaVersion)
         definitions.insert(std::begin(adHocFileSchema), std::end(adHocFileSchema));
+    if (version >= exactContentIdentitySchemaVersion)
+        definitions.insert(std::begin(exactContentIdentitySchema), std::end(exactContentIdentitySchema));
     Query objects(db, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
         AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
     while (objects.next()) {
@@ -291,7 +293,8 @@ enum class FileState {
     Mpd = mpdSchemaVersion, Portable = portableSchemaVersion, PortableProvenance = portableProvenanceSchemaVersion,
     RestoreProposal = restoreProposalSchemaVersion, GenreSettings = genreSettingsSchemaVersion,
     PrivateDerivedIndex = privateDerivedIndexSchemaVersion, PairEventIndex = pairEventIndexSchemaVersion,
-    FileLocatorIndex = fileLocatorIndexSchemaVersion, AdHocFile = adHocFileSchemaVersion
+    FileLocatorIndex = fileLocatorIndexSchemaVersion, AdHocFile = adHocFileSchemaVersion,
+    ExactContentIdentity = exactContentIdentitySchemaVersion
 };
 
 FileState diskFile(const fs::path &file)
@@ -327,6 +330,7 @@ FileState diskFile(const fs::path &file)
     case pairEventIndexSchemaVersion: return FileState::PairEventIndex;
     case fileLocatorIndexSchemaVersion: return FileState::FileLocatorIndex;
     case adHocFileSchemaVersion: return FileState::AdHocFile;
+    case exactContentIdentitySchemaVersion: return FileState::ExactContentIdentity;
     default: fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
     }
 }
@@ -464,6 +468,9 @@ void upgrade(const Database &db, const GenerationId &generation, const std::func
     if (version < adHocFileSchemaVersion) {
         for (const auto *definition : adHocFileSchema) db.exec(definition);
     }
+    if (version < exactContentIdentitySchemaVersion) {
+        for (const auto *definition : exactContentIdentitySchema) db.exec(definition);
+    }
     db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     tx.commit();
 }
@@ -540,6 +547,7 @@ void initializeCoreSchema(const Database &db, std::string_view generation, std::
     db.exec(pairEventStateIndexSchema);
     for (const auto *definition : fileLocatorIndexSchema) db.exec(definition);
     for (const auto *definition : adHocFileSchema) db.exec(definition);
+    for (const auto *definition : exactContentIdentitySchema) db.exec(definition);
     db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     write(db, "INSERT INTO core_meta VALUES(1,?1,?2,?3,0)", generation, listener, origin);
     write(db, "INSERT INTO identity(public_id,required_kind) VALUES(?1,'listener'),(?2,'origin')", listener, origin);
@@ -3080,7 +3088,8 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
                 if (published->content->witness() != published->witness
                     || published->content->duration() != published->tags.duration)
                     return false;
-                if (proof && published->content->whole().sha256 != proof->outputHash.toHex().toStdString())
+                if (proof && (!published->content->whole()
+                        || published->content->whole()->sha256 != proof->outputHash.toHex().toStdString()))
                     return false;
             }
             return true;
@@ -3298,11 +3307,11 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
                                 saveBindingContent(db->sql, fileRid, capVersion, synthetic);
                             }
                             bool advancedSource = false;
-                            if (hasMatchingSource) {
+                            if (hasMatchingSource && published->content->whole()) {
                                 write(db->sql, R"(UPDATE ops_binding_source SET capture_evidence=?4,digest=?5
                                     WHERE file_rid=?1 AND capture_evidence=?2 AND digest=?3)",
                                     fileRid, intentEvidence, beforeHex,
-                                    capEvidence, published->content->whole().sha256);
+                                    capEvidence, published->content->whole()->sha256);
                                 advancedSource = sqlite3_changes(db->sql.get()) > 0;
                             }
                             if (needsProof || advancedSource) {
@@ -3312,8 +3321,8 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
                                 reconciled = true;
                             }
                         }
-                        const auto finalWhole = published->content
-                            ? std::optional(published->content->whole().sha256) : capWhole;
+                        const auto finalWhole = published->content && published->content->whole()
+                            ? std::optional(published->content->whole()->sha256) : capWhole;
                         if (intentLineageCurrent(db->sql, fileRid, intentTargets, authorizedRecordings, liveRecordings,
                                 capEvidence, finalWhole))
                             captureCurrent = true;
@@ -3333,21 +3342,21 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
                                 priorCapture ? CaptureRecordingPolicy::Reconcile : CaptureRecordingPolicy::Preserve,
                                 priorCapture ? &*priorCapture : nullptr);
                             structureChanged = !hasCap || !capMatchesPrior || admitted.recording != capRecording;
-                            if (published->content) {
+                            if (published->content && published->content->whole()) {
                                 if (hasMatchingSource) {
                                     write(db->sql, R"(UPDATE ops_binding_source SET capture_evidence=?4,digest=?5
                                         WHERE file_rid=?1 AND capture_evidence=?2 AND digest=?3)",
                                         fileRid, intentEvidence, beforeHex,
-                                        admitted.evidence, published->content->whole().sha256);
+                                        admitted.evidence, published->content->whole()->sha256);
                                 } else if (!proof && hasCap && capWhole) {
                                     write(db->sql, R"(UPDATE ops_binding_source SET capture_evidence=?4,digest=?5
                                         WHERE file_rid=?1 AND capture_evidence=?2 AND digest=?3)",
                                         fileRid, capEvidence, *capWhole,
-                                        admitted.evidence, published->content->whole().sha256);
+                                        admitted.evidence, published->content->whole()->sha256);
                                 }
                             }
-                            const auto finalWhole = published->content
-                                ? std::optional(published->content->whole().sha256)
+                            const auto finalWhole = published->content && published->content->whole()
+                                ? std::optional(published->content->whole()->sha256)
                                 : (hasCap && capWitness && *capWitness == published->witness ? capWhole : std::nullopt);
                             if (intentLineageCurrent(db->sql, fileRid, intentTargets, authorizedRecordings, liveRecordings,
                                     admitted.evidence, finalWhole)) {
@@ -3697,7 +3706,13 @@ CoreResult<bool> CoreStore::fileBindingWorkReady(const ApplyFileBindings &policy
         if (db->version < bindingSchemaVersion)
             fail(CoreErrorCode::MigrationRequired, "Binding work requires a Core schema upgrade");
         if (policy.scanRun == 0 && !Query(db->sql, "SELECT 1 FROM ops_binding_root LIMIT 1").next()) return false;
-        return !Query(db->sql, R"(SELECT 1 FROM ops_binding_policy WHERE singleton=1
+        const bool contentMatchReady = db->version >= exactContentIdentitySchemaVersion && (
+            !Query(db->sql, "SELECT 1 FROM ops_binding_content_match_policy WHERE singleton=1 AND local_content_match=?1",
+                RowId(policy.localContentMatch)).next()
+            || (policy.localContentMatch && !policy.roots.empty()
+                && Query(db->sql, "SELECT 1 FROM ops_binding_content_work WHERE pending IN (1,2) LIMIT 1").next()));
+        return contentMatchReady
+            || !Query(db->sql, R"(SELECT 1 FROM ops_binding_policy WHERE singleton=1
             AND file_tags=?1 AND recording_mbids=?2 AND local_moves=?3 AND restored_bindings=?4 AND change_limit=?5)",
                 RowId(policy.fileTags), RowId(policy.recordingMbids), RowId(policy.localMoves),
                 RowId(policy.restoredBindings), RowId(policy.changeLimit)).next()

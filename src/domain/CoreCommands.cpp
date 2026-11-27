@@ -542,12 +542,22 @@ Bytes fingerprint(const CompleteFileCapture &command)
     if (const auto &proof = command.content) {
         body.add(proof->root().device);
         body.add(proof->root().inode);
-        body.add(QByteArrayView(proof->whole().sha256));
+        body.add(proof->whole().has_value());
+        if (const auto &whole = proof->whole()) body.add(QByteArrayView(whole->sha256));
         body.add(proof->pcm().has_value());
         if (const auto &pcm = proof->pcm()) {
             body.add(QByteArrayView(pcm->sha256));
             body.add(pcm->sampleRate);
             body.add(pcm->frames);
+        }
+        body.add(proof->audio().has_value());
+        if (const auto &audio = proof->audio()) {
+            body.add(QByteArrayView(binding::audioBasisName(audio->basis)));
+            body.add(QByteArrayView(audio->sha256));
+            body.add(audio->sampleRate);
+            body.add(audio->frames);
+            body.add(audio->channels);
+            body.add(audio->bitDepth);
         }
         body.add(proof->duration());
         for (const auto &field : proof->description()) body.add(QByteArrayView(field));
@@ -1899,6 +1909,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         hash.add(bindings->recordingMbids);
         hash.add(bindings->localMoves);
         hash.add(bindings->restoredBindings);
+        hash.add(bindings->localContentMatch);
         hash.add(bindings->changeLimit);
         hash.add(bindings->roots.size());
         for (const auto &root : bindings->roots) hash.add(QByteArrayView(root));

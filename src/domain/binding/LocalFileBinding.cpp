@@ -153,7 +153,50 @@ std::optional<ContentMatch> wavePcm(int fd, std::uint64_t size, ReadBudget &budg
     if (!payload) return {};
     auto hash = sha256(fd, payload->offset, payload->bytes, budget);
     if (!hash) return {};
-    return ContentMatch{ContentBasis::WaveStereoPcm16Sha256, std::move(*hash), payload->rate, payload->bytes / 4};
+    return ContentMatch{ContentBasis::WaveStereoPcm16Sha256, std::move(*hash), payload->rate, payload->bytes / 4, 2, 16};
+}
+
+std::optional<ContentMatch> flacStreamInfoMd5(int fd, std::uint64_t size, ReadBudget &budget)
+{
+    if (size < 42) return {};
+    std::array<char, 10> prefix{};
+    if (!budget.read(fd, 0, prefix)) return {};
+    std::uint64_t offset = 0;
+    if (prefix[0] == 'I' && prefix[1] == 'D' && prefix[2] == '3') {
+        const auto *u = reinterpret_cast<const std::uint8_t *>(prefix.data());
+        if ((u[6] & 0x80u) || (u[7] & 0x80u) || (u[8] & 0x80u) || (u[9] & 0x80u)) return {};
+        const std::uint64_t tagSize = (std::uint64_t(u[6]) << 21) | (std::uint64_t(u[7]) << 14)
+            | (std::uint64_t(u[8]) << 7) | std::uint64_t(u[9]);
+        offset = 10 + tagSize + ((u[5] & 0x10u) ? 10u : 0u);
+    }
+    if (offset > size || size - offset < 42) return {};
+    std::array<char, 42> header{};
+    if (!budget.read(fd, offset, header)) return {};
+    if (header[0] != 'f' || header[1] != 'L' || header[2] != 'a' || header[3] != 'C') return {};
+    const auto *u = reinterpret_cast<const std::uint8_t *>(header.data());
+    if ((u[4] & 0x7fu) != 0) return {};
+    const std::uint32_t blockLength = (std::uint32_t(u[5]) << 16) | (std::uint32_t(u[6]) << 8) | std::uint32_t(u[7]);
+    if (blockLength != 34) return {};
+    const std::uint8_t *p = u + 8;
+    const std::uint32_t sampleRate = (std::uint32_t(p[10]) << 12) | (std::uint32_t(p[11]) << 4)
+        | (std::uint32_t(p[12]) >> 4);
+    const std::uint16_t channels = static_cast<std::uint16_t>(((p[12] >> 1) & 0x07u) + 1u);
+    const std::uint16_t bitDepth = static_cast<std::uint16_t>((((p[12] & 0x01u) << 4) | (p[13] >> 4)) + 1u);
+    const std::uint64_t totalSamples = (std::uint64_t(p[13] & 0x0fu) << 32)
+        | (std::uint64_t(p[14]) << 24) | (std::uint64_t(p[15]) << 16)
+        | (std::uint64_t(p[16]) << 8) | std::uint64_t(p[17]);
+    if (sampleRate == 0 || totalSamples == 0) return {};
+    bool nonZero = false;
+    for (std::size_t i = 18; i < 34; ++i) nonZero |= p[i] != 0;
+    if (!nonZero) return {};
+    static constexpr char hexDigits[] = "0123456789abcdef";
+    std::string digest;
+    digest.reserve(32);
+    for (std::size_t i = 18; i < 34; ++i) {
+        digest.push_back(hexDigits[p[i] >> 4]);
+        digest.push_back(hexDigits[p[i] & 0x0fu]);
+    }
+    return ContentMatch{ContentBasis::FlacStreamInfoMd5, std::move(digest), sampleRate, totalSamples, channels, bitDepth};
 }
 
 constexpr std::array<std::string_view, 9> descriptorNames{
@@ -161,8 +204,9 @@ constexpr std::array<std::string_view, 9> descriptorNames{
 };
 
 struct ReadMedia {
-    ContentMatch whole;
+    std::optional<ContentMatch> whole;
     std::optional<ContentMatch> pcm;
+    std::optional<ContentMatch> audio;
     std::array<std::string, descriptorNames.size()> fields;
     std::int64_t duration;
 };
@@ -186,9 +230,17 @@ std::optional<ReadMedia> readMedia(const PlacementWalk &walk, const FilePlacemen
     if (!media || fstat(media.get(), &before) != 0 || !precise(file.signature, before) || before.st_size == 0)
         return {};
     const auto size = static_cast<std::uint64_t>(before.st_size);
-    auto whole = sha256(media.get(), 0, size, budget);
-    if (!whole) return {};
-    auto pcm = needPcm && *whole != knownWhole ? wavePcm(media.get(), size, budget) : std::nullopt;
+    auto flac = flacStreamInfoMd5(media.get(), size, budget);
+    std::optional<ContentMatch> whole;
+    std::optional<ContentMatch> pcm;
+    if (size <= maxLocalBindingBytes || !flac) {
+        auto digest = sha256(media.get(), 0, size, budget);
+        if (!digest) return {};
+        const bool sameKnown = !knownWhole.empty() && *digest == knownWhole;
+        if (needPcm && !sameKnown && !flac) pcm = wavePcm(media.get(), size, budget);
+        whole = ContentMatch{ContentBasis::WholeFileSha256, std::move(*digest)};
+    }
+    auto audio = flac ? flac : pcm;
     budget.checkpoint();
     const auto track = TagReader().read(QStringLiteral("/proc/self/fd/%1").arg(media.get()));
     budget.checkpoint();
@@ -199,7 +251,7 @@ std::optional<ReadMedia> readMedia(const PlacementWalk &walk, const FilePlacemen
     if (fstat(media.get(), &after) != 0 || !precise(file.signature, after) || !sameVersion(before, after)
         || !locator || fstat(locator.get(), &located) != 0 || !precise(file.signature, located)
         || !sameVersion(after, located)) return {};
-    return ReadMedia{{ContentBasis::WholeFileSha256, std::move(*whole)}, std::move(pcm),
+    return ReadMedia{std::move(whole), std::move(pcm), std::move(audio),
         describe(track),
         track.scanError.isEmpty() ? track.durationMs : 0};
 }
@@ -312,15 +364,25 @@ std::shared_ptr<const FileContentProof> FileContentProof::read(const PendingFile
     const auto rootPath = prefix.size() == 1 ? prefix : prefix.substr(0, prefix.size() - 1);
     const auto size = static_cast<std::uint64_t>(witness.signature.size);
     auto charged = bytesRead.load();
-    std::uint64_t reserved;
-    bool needPcm;
+    std::uint64_t reserved = 0;
+    bool readWhole = false;
+    bool needPcm = false;
     do {
-        if (size > maxLocalBindingBytes - charged) return {};
-        needPcm = size * 2 + 1024 <= maxLocalBindingBytes - charged;
-        reserved = needPcm ? size * 2 + 1024 : size;
+        if (size + 64 <= maxLocalBindingBytes - charged) {
+            readWhole = true;
+            needPcm = size * 2 + 1024 <= maxLocalBindingBytes - charged;
+            reserved = needPcm ? size * 2 + 1024 : size + 64;
+        } else {
+            readWhole = false;
+            needPcm = false;
+            reserved = 0;
+            break;
+        }
     } while (!bytesRead.compare_exchange_weak(charged, charged + reserved));
     std::uint64_t consumed = 0;
-    const auto release = qScopeGuard([&] { bytesRead.fetch_sub(reserved - consumed); });
+    const auto release = qScopeGuard([&] {
+        if (reserved > 0) bytesRead.fetch_sub(reserved > consumed ? reserved - consumed : 0);
+    });
 
     auto root = openRoot(rootPath);
     struct stat rootStat {}, beforeRoot {}, info {};
@@ -331,16 +393,25 @@ std::shared_ptr<const FileContentProof> FileContentProof::read(const PendingFile
     if (!confirmRoot || fstat(confirmRoot.get(), &beforeRoot) != 0
         || beforeRoot.st_dev != rootStat.st_dev || beforeRoot.st_ino != rootStat.st_ino)
         return {};
-    ReadBudget budget(consumed, cancelled);
+    std::uint64_t headerConsumed = 0;
+    ReadBudget headerBudget(headerConsumed, cancelled, 4096);
+    ReadBudget budget(consumed, cancelled, readWhole ? reserved : 4096);
     try {
-        auto whole = sha256(fd.get(), 0, size, budget);
-        if (!whole) return {};
+        auto flac = flacStreamInfoMd5(fd.get(), size, headerBudget);
+        std::optional<ContentMatch> whole;
         std::optional<ContentMatch> pcm;
-        if (needPcm) pcm = wavePcm(fd.get(), size, budget);
+        if (readWhole) {
+            auto digest = sha256(fd.get(), 0, size, budget);
+            if (!digest) return {};
+            whole = ContentMatch{ContentBasis::WholeFileSha256, std::move(*digest)};
+            if (needPcm && !flac) pcm = wavePcm(fd.get(), size, budget);
+        }
+        auto audio = flac ? flac : pcm;
+        if (!whole && !audio) return {};
         budget.checkpoint();
         if (fstat(fd.get(), &info) != 0 || scanReadWitness(info) != witness) return {};
         auto result = std::shared_ptr<const FileContentProof>(new FileContentProof(
-            {ContentBasis::WholeFileSha256, std::move(*whole)}, std::move(pcm), describe(track),
+            std::move(whole), std::move(pcm), std::move(audio), describe(track),
             track.durationMs, witness, {rootStat.st_dev, rootStat.st_ino}));
         if (!result->verifyLocation(rootPath, relative)) return {};
         return result;
@@ -375,12 +446,14 @@ std::shared_ptr<const FileContentProof> FileContentProof::readVerified(std::stri
     try {
         auto whole = sha256(fd.get(), 0, size, budget);
         if (!whole || *whole != expectedWhole) return {};
+        auto flac = flacStreamInfoMd5(fd.get(), size, budget);
         std::optional<ContentMatch> pcm;
-        if (size <= maxLocalBindingBytes / 2) pcm = wavePcm(fd.get(), size, budget);
+        if (!flac && size <= maxLocalBindingBytes / 2) pcm = wavePcm(fd.get(), size, budget);
+        auto audio = flac ? flac : pcm;
         if (fstat(fd.get(), &info) != 0 || scanReadWitness(info) != witness) return {};
         auto result = std::shared_ptr<const FileContentProof>(new FileContentProof(
-            {ContentBasis::WholeFileSha256, std::move(*whole)}, std::move(pcm), describe(track),
-            track.durationMs, witness, {rootStat.st_dev, rootStat.st_ino}));
+            ContentMatch{ContentBasis::WholeFileSha256, std::move(*whole)}, std::move(pcm), std::move(audio),
+            describe(track), track.durationMs, witness, {rootStat.st_dev, rootStat.st_ino}));
         if (!result->verifyLocation(rootPath, relativePath)) return {};
         return result;
     } catch (const detail::Failure &error) {
@@ -464,6 +537,7 @@ CoreResult<HeldLocalSource> LocalBindingReader::hold(const CoreStore &core, cons
         source.sourceHeads = std::move(heads);
         source.wholeFile = std::move(observed->whole);
         source.pcm = std::move(observed->pcm);
+        source.audio = std::move(observed->audio);
         source.fields = std::move(observed->fields);
         source.duration = observed->duration;
         return source;
@@ -523,7 +597,7 @@ CoreResult<LocalBindingPreview> LocalBindingReader::move(const CorePath &path, c
                     auto file = checkedResult(core.filePlacement(candidateRoot.scan().root, change.relativePath));
                     if (!file) fail(CoreErrorCode::StaleRevision, "Local binding candidate changed");
                     const auto media = readMedia(candidateRoot, *file, budget,
-                        source.pcm.has_value(), source.wholeFile.sha256);
+                        source.pcm.has_value(), source.wholeFile ? std::string_view(source.wholeFile->sha256) : std::string_view{});
                     if (!media) {
                         result.witness.reset();
                         result.corroboratedFields.clear();
@@ -531,8 +605,9 @@ CoreResult<LocalBindingPreview> LocalBindingReader::move(const CorePath &path, c
                         return result;
                     }
                     std::optional<ContentMatch> witness;
-                    if (source.wholeFile == media->whole) witness = media->whole;
-                    else if (source.pcm && source.pcm == media->pcm) witness = media->pcm;
+                    if (source.wholeFile && media->whole && *source.wholeFile == *media->whole) witness = media->whole;
+                    else if (source.pcm && media->pcm && *source.pcm == *media->pcm) witness = media->pcm;
+                    else if (source.audio && media->audio && *source.audio == *media->audio) witness = media->audio;
 
                     const bool sameDescription = std::ranges::all_of(std::views::iota(0u, 5u), [&](auto i) {
                         return !source.fields[i].empty() && source.fields[i] == media->fields[i];
@@ -541,7 +616,7 @@ CoreResult<LocalBindingPreview> LocalBindingReader::move(const CorePath &path, c
                         || std::ranges::any_of(std::views::iota(std::size_t(0), source.fields.size()), [&](auto i) {
                             return !source.fields[i].empty() && !media->fields[i].empty() && source.fields[i] != media->fields[i];
                         });
-                    const bool comparable = source.pcm && media->pcm;
+                    const bool comparable = (source.pcm && media->pcm) || (source.audio && media->audio);
                     const bool possible = witness || (!comparable
                         && (file->signature == old.placement.signature || (sameDescription && !conflict)));
                     if (!possible) {
@@ -665,9 +740,10 @@ CoreResult<LocalBindingPreview> LocalBindingReader::restore(const CorePath &path
         ReadBudget budget(result.bytesRead, cancelled);
         try {
             auto media = readMedia(*walk, candidate.placement, budget, false);
-            if (media && media->whole == local->wholeFile) {
+            if (media && ((media->whole && local->wholeFile && *media->whole == *local->wholeFile)
+                    || (media->audio && local->audio && *media->audio == *local->audio))) {
                 result.status = Status::AlreadyBound;
-                result.witness = std::move(media->whole);
+                result.witness = media->whole ? std::move(*media->whole) : std::move(*media->audio);
             } else {
                 result.status = Status::ConflictingEvidence;
             }

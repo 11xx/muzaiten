@@ -157,6 +157,7 @@ struct ApplyFileBindings {
         std::vector<std::string> fileClaims, recordingKeys;
     };
     std::optional<Selection> selection = {};
+    bool localContentMatch = true;
 };
 
 struct StageFileBindingRestore {

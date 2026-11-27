@@ -300,8 +300,12 @@ void TestCoreAdHocFiles::schemaV23ToV24Migration()
         const QScopeGuard closeDb([&] { sqlite3_close(db); });
         int persist = 1;
         QCOMPARE(sqlite3_file_control(db, "main", SQLITE_FCNTL_PERSIST_WAL, &persist), SQLITE_OK);
-        QCOMPARE(sqlite3_exec(db, "DROP TABLE ops_adhoc_file; PRAGMA user_version=23; PRAGMA wal_checkpoint(TRUNCATE);",
-                              nullptr, nullptr, nullptr), SQLITE_OK);
+        QCOMPARE(sqlite3_exec(db,
+            "DROP TABLE IF EXISTS ops_binding_content_work;"
+            "DROP TABLE IF EXISTS ops_binding_content_match_policy;"
+            "DROP TABLE IF EXISTS ops_binding_audio_proof;"
+            "DROP TABLE ops_adhoc_file; PRAGMA user_version=23; PRAGMA wal_checkpoint(TRUNCATE);",
+            nullptr, nullptr, nullptr), SQLITE_OK);
     }
 
     // Read-only open at v23 succeeds without modifying the database.
@@ -311,7 +315,7 @@ void TestCoreAdHocFiles::schemaV23ToV24Migration()
         QCOMPARE(countSqliteRows(coreFile, "PRAGMA user_version"), 23);
     }
 
-    // Writer open upgrades v23 -> v24 and installs ops_adhoc_file + index cleanly.
+    // Writer open upgrades v23 -> current schema and installs ops_adhoc_file + index cleanly.
     {
         bool ready = false;
         bool ok = false;
@@ -326,7 +330,7 @@ void TestCoreAdHocFiles::schemaV23ToV24Migration()
         QVERIFY(QTest::qWaitFor([&] { return stopped; }, 10000));
     }
 
-    QCOMPARE(countSqliteRows(coreFile, "PRAGMA user_version"), 24);
+    QCOMPARE(countSqliteRows(coreFile, "PRAGMA user_version"), domain::detail::schemaVersion);
     QCOMPARE(countSqliteRows(coreFile, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='ops_adhoc_file'"), 1);
     QCOMPARE(countSqliteRows(coreFile, "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='ops_adhoc_file_recording'"), 1);
     QCOMPARE(countSqliteRows(coreFile, "SELECT count(*) FROM ops_adhoc_file"), 0);

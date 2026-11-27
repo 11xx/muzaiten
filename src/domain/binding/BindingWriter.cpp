@@ -11,6 +11,7 @@
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
 
+#include <QCryptographicHash>
 #include <QDateTime>
 
 #include <algorithm>
@@ -610,9 +611,83 @@ constexpr std::string_view liveProofs = R"(SELECT w.file_rid,w.first_serial,w.wh
     WHERE p.present=1 AND p.pending=0 AND c.byte_size=p.byte_size AND c.mtime_seconds=p.mtime_seconds
         AND c.mtime_nanoseconds IS p.mtime_nanoseconds AND )";
 
+std::string audioContentKey(std::string_view basis, std::string_view digest, RowId rate, RowId frames,
+    RowId channels, RowId bitDepth)
+{
+    return "audio:" + std::string(basis) + ':' + std::string(digest) + ':' + std::to_string(rate) + ':'
+        + std::to_string(frames) + ':' + std::to_string(channels) + ':' + std::to_string(bitDepth);
+}
+
+std::string wholeContentKey(std::string_view whole)
+{
+    return "whole:" + std::string(whole);
+}
+
+std::string foldSimpleAscii(std::string_view input)
+{
+    return QString::fromUtf8(input.data(), static_cast<qsizetype>(input.size())).trimmed().toCaseFolded().toStdString();
+}
+
+struct ParsedAudioKey {
+    std::string basis, digest;
+    RowId rate = 0, frames = 0, channels = 0, bitDepth = 0;
+};
+
+std::optional<ParsedAudioKey> parseAudioContentKey(std::string_view key)
+{
+    if (!key.starts_with("audio:")) return {};
+    key.remove_prefix(6);
+    std::array<std::string_view, 6> parts{};
+    for (std::size_t i = 0; i < 6; ++i) {
+        const auto pos = key.find(':');
+        if (i < 5 ? pos == key.npos : pos != key.npos) return {};
+        parts[i] = i < 5 ? key.substr(0, pos) : key;
+        if (parts[i].empty()) return {};
+        if (i < 5) key.remove_prefix(pos + 1);
+    }
+    const auto parseNum = [](std::string_view text) -> std::optional<RowId> {
+        RowId out = 0;
+        for (char c : text) {
+            if (c < '0' || c > '9') return {};
+            if (out > (std::numeric_limits<RowId>::max() - (c - '0')) / 10) return {};
+            out = out * 10 + (c - '0');
+        }
+        return out;
+    };
+    const auto rate = parseNum(parts[2]);
+    const auto frames = parseNum(parts[3]);
+    const auto channels = parseNum(parts[4]);
+    const auto bitDepth = parseNum(parts[5]);
+    if (!rate || !frames || !channels || !bitDepth) return {};
+    return ParsedAudioKey{std::string(parts[0]), std::string(parts[1]), *rate, *frames, *channels, *bitDepth};
+}
+
 bool hasTable(const Database &db, std::string_view name)
 {
     return Query(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1", name).next();
+}
+
+std::optional<std::string> currentContentKey(const Database &db, RowId file)
+{
+    if (hasTable(db, "ops_binding_audio_proof")) {
+        Query ap(db, R"(SELECT ap.audio_basis,ap.audio_digest,ap.rate,ap.frames,ap.channels,ap.bit_depth
+            FROM ops_binding_audio_proof ap JOIN ops_binding_content w
+                ON w.file_rid=ap.file_rid AND w.version=ap.version
+            WHERE ap.file_rid=?1)", file);
+        if (ap.next()) {
+            return audioContentKey(ap.text(0), ap.text(1), ap.integer(2), ap.integer(3), ap.integer(4), ap.integer(5));
+        }
+    }
+    Query w(db, "SELECT whole FROM ops_binding_content WHERE file_rid=?1 AND whole IS NOT NULL", file);
+    if (w.next()) return wholeContentKey(w.text(0));
+    return {};
+}
+
+void enqueueContentKey(const Database &db, std::string_view contentKey)
+{
+    if (contentKey.empty() || !hasTable(db, "ops_binding_content_work")) return;
+    write(db, R"(INSERT INTO ops_binding_content_work(content_key,pending,reason) VALUES(?1,1,'pending')
+        ON CONFLICT(content_key) DO UPDATE SET pending=1,reason='pending' WHERE pending<>1)", contentKey);
 }
 
 bool provisionalScannerEvidence(const Database &db, RowId subjectRid, RowId writerOriginRid, std::string_view formerId)
@@ -680,31 +755,52 @@ bool retireScannerMembership(const Database &db, RowId file, const LinkKey &key,
 std::string_view planMove(const Database &db, RowId former, const ApplyFileBindings &command, RootCoverage &coverage, GraphBudget &budget,
     std::vector<Action> &actions, std::vector<VerifiedSource> &sources)
 {
-    Query old(db, R"(SELECT p.relative_path, r.absolute_path, l.serial, w.whole, w.pcm,
-        w.rate,w.frames,w.description,w.duration,i.public_id,c.recording,c.track,w.root_device,w.root_inode,r.root
-        FROM ops_binding_loss l JOIN ops_file_placement p ON p.file_rid=l.file_rid AND p.version=l.version
-        JOIN ops_file_root r ON r.root=p.root AND r.epoch>=l.epoch
-        JOIN ops_binding_root walked ON walked.root=r.root AND walked.epoch=r.epoch AND walked.overflow=0
-        JOIN ops_binding_content w ON w.file_rid=p.file_rid AND w.whole IS NOT NULL
-            AND walked.device=w.root_device AND walked.inode=w.root_inode
-        JOIN ops_file_capture c ON c.file_rid=p.file_rid AND c.version=w.version
-        JOIN identity i ON i.rid=p.file_rid
-        WHERE l.file_rid=?1 AND p.present=0 AND r.root=l.root)", former);
+    const bool hasAudioProof = hasTable(db, "ops_binding_audio_proof");
+    Query old(db, hasAudioProof
+        ? R"(SELECT p.relative_path, r.absolute_path, l.serial, w.whole, w.pcm,
+            w.rate,w.frames,w.description,w.duration,i.public_id,c.recording,c.track,w.root_device,w.root_inode,r.root,
+            ap.audio_basis,ap.audio_digest,ap.rate,ap.frames,ap.channels,ap.bit_depth
+            FROM ops_binding_loss l JOIN ops_file_placement p ON p.file_rid=l.file_rid AND p.version=l.version
+            JOIN ops_file_root r ON r.root=p.root AND r.epoch>=l.epoch
+            JOIN ops_binding_root walked ON walked.root=r.root AND walked.epoch=r.epoch AND walked.overflow=0
+            JOIN ops_binding_content w ON w.file_rid=p.file_rid
+                AND walked.device=w.root_device AND walked.inode=w.root_inode
+            LEFT JOIN ops_binding_audio_proof ap ON ap.file_rid=w.file_rid AND ap.version=w.version
+            JOIN ops_file_capture c ON c.file_rid=p.file_rid AND c.version=w.version
+            JOIN identity i ON i.rid=p.file_rid
+            WHERE l.file_rid=?1 AND p.present=0 AND r.root=l.root AND (w.whole IS NOT NULL OR ap.file_rid IS NOT NULL))"
+        : R"(SELECT p.relative_path, r.absolute_path, l.serial, w.whole, w.pcm,
+            w.rate,w.frames,w.description,w.duration,i.public_id,c.recording,c.track,w.root_device,w.root_inode,r.root,
+            NULL,NULL,NULL,NULL,NULL,NULL
+            FROM ops_binding_loss l JOIN ops_file_placement p ON p.file_rid=l.file_rid AND p.version=l.version
+            JOIN ops_file_root r ON r.root=p.root AND r.epoch>=l.epoch
+            JOIN ops_binding_root walked ON walked.root=r.root AND walked.epoch=r.epoch AND walked.overflow=0
+            JOIN ops_binding_content w ON w.file_rid=p.file_rid AND w.whole IS NOT NULL
+                AND walked.device=w.root_device AND walked.inode=w.root_inode
+            JOIN ops_file_capture c ON c.file_rid=p.file_rid AND c.version=w.version
+            JOIN identity i ON i.rid=p.file_rid
+            WHERE l.file_rid=?1 AND p.present=0 AND r.root=l.root)", former);
     if (!old.next() || !std::ranges::binary_search(command.roots, old.text(1))
         || !coverage.complete(old.integer(14))
         || !missing(locator(old.text(1), old.text(0)))) return "source-unverified";
+
+    const std::string oldAudioSourceDigest = !old.null(15) && !old.null(16)
+        ? std::string(old.text(15)) + ':' + std::string(old.text(16))
+        : std::string{};
+    const std::string oldSourceDigest = !old.null(3) ? std::string(old.text(3)) : oldAudioSourceDigest;
 
     std::set<RowId> seen;
     std::optional<VerifiedSource> winner;
     std::string candidateId;
     unsigned plausible = 0;
-    const auto match = [&](Query &candidates) {
+    const auto match = [&](Query &candidates, bool matchedByAudioProof) {
         while (candidates.next()) {
             budget.step();
             const auto file = candidates.integer(0);
             if (!seen.insert(file).second || !std::ranges::binary_search(command.roots, candidates.text(5))) continue;
             ++plausible;
-            const bool exact = old.text(3) == candidates.text(2);
+            const bool sameWhole = !old.null(3) && !candidates.null(2) && old.text(3) == candidates.text(2);
+            const bool exact = sameWhole || (matchedByAudioProof && std::ranges::equal(old.bytes(7), candidates.bytes(3)));
             const auto duration = candidates.integer(4);
             if (candidates.null(13) || !coverage.complete(candidates.integer(13))
                 || !currentRoot(candidates.text(5), candidates.text(14), candidates.text(15)) || candidates.integer(1) < old.integer(2) || !corroborates(old.bytes(7), candidates.bytes(3), exact)
@@ -712,15 +808,25 @@ std::string_view planMove(const Database &db, RowId former, const ApplyFileBindi
                     > std::max<RowId>(3000, std::min(old.integer(8), duration) / 50)
                 || !unchanged(locator(candidates.text(5), candidates.text(6)), candidates.text(9), candidates.text(10),
                     candidates.integer(11), candidates.integer(12))) continue;
+            std::string candidateDigest = !candidates.null(2) ? std::string(candidates.text(2)) : oldAudioSourceDigest;
             winner = VerifiedSource{file, former, {}, std::string(candidates.text(7)),
-                std::string(candidates.text(2)), localMoveRule};
+                std::move(candidateDigest), localMoveRule};
             candidateId = candidates.text(8);
         }
     };
     const auto cap = static_cast<RowId>(maxLocalBindingChanges + 1);
-    Query missingProof(db, R"(SELECT r.absolute_path,w.duration FROM ops_binding_content w
-        JOIN ops_file_placement p ON p.file_rid=w.file_rid AND p.present=1
-        JOIN ops_file_root r ON r.root=p.root WHERE w.whole IS NULL AND w.first_serial>=?1 LIMIT ?2)", old.integer(2), cap);
+    Query missingProof(db, hasAudioProof
+        ? R"(SELECT r.absolute_path,w.duration FROM ops_binding_content w
+            JOIN ops_file_placement p ON p.file_rid=w.file_rid AND p.present=1
+            JOIN ops_file_root r ON r.root=p.root
+            WHERE w.whole IS NULL AND w.first_serial>=?1
+                AND NOT EXISTS (SELECT 1 FROM ops_binding_audio_proof ap
+                    WHERE ap.file_rid=w.file_rid AND ap.version=w.version)
+            LIMIT ?2)"
+        : R"(SELECT r.absolute_path,w.duration FROM ops_binding_content w
+            JOIN ops_file_placement p ON p.file_rid=w.file_rid AND p.present=1
+            JOIN ops_file_root r ON r.root=p.root WHERE w.whole IS NULL AND w.first_serial>=?1 LIMIT ?2)",
+        old.integer(2), cap);
     unsigned unchecked = 0;
     while (missingProof.next()) {
         if (++unchecked >= cap) return "input-limit";
@@ -730,12 +836,32 @@ std::string_view planMove(const Database &db, RowId former, const ApplyFileBindi
         const auto shorter = std::min(duration, old.integer(8));
         if (duration <= 0 || longer - shorter <= std::max<RowId>(3000, shorter / 50)) return "unverified-candidate";
     }
-    Query sameBytes(db, std::string(liveProofs) + "w.whole=?1 LIMIT ?2", old.text(3), cap);
-    match(sameBytes);
+    if (!old.null(3)) {
+        Query sameBytes(db, std::string(liveProofs) + "w.whole=?1 LIMIT ?2", old.text(3), cap);
+        match(sameBytes, false);
+    }
     if (!old.null(4) && plausible <= 1) {
         Query samePcm(db, std::string(liveProofs) + "w.pcm=?1 AND w.rate=?2 AND w.frames=?3 LIMIT ?4",
             old.text(4), old.integer(5), old.integer(6), cap);
-        match(samePcm);
+        match(samePcm, false);
+    }
+    if (hasAudioProof && !old.null(15) && !old.null(16) && plausible <= 1) {
+        Query sameAudio(db, R"(SELECT w.file_rid,w.first_serial,w.whole,w.description,
+            w.duration, r.absolute_path, p.relative_path, c.evidence, i.public_id, w.file_device, w.file_inode,
+            w.ctime_seconds,w.ctime_nanoseconds,walked.root,w.root_device,w.root_inode
+            FROM ops_binding_audio_proof ap
+            JOIN ops_binding_content w ON w.file_rid=ap.file_rid AND w.version=ap.version
+            JOIN ops_file_capture c ON c.file_rid=w.file_rid AND c.version=w.version
+            JOIN ops_file_placement p ON p.file_rid=w.file_rid JOIN ops_file_root r ON r.root=p.root
+            LEFT JOIN ops_binding_root walked ON walked.root=r.root AND walked.epoch=r.epoch AND walked.overflow=0
+                AND walked.device=w.root_device AND walked.inode=w.root_inode
+            JOIN identity i ON i.rid=w.file_rid
+            WHERE p.present=1 AND p.pending=0 AND c.byte_size=p.byte_size AND c.mtime_seconds=p.mtime_seconds
+                AND c.mtime_nanoseconds IS p.mtime_nanoseconds
+                AND ap.audio_basis=?1 AND ap.audio_digest=?2 AND ap.rate=?3 AND ap.frames=?4
+                AND ap.channels=?5 AND ap.bit_depth=?6 LIMIT ?7)",
+            old.text(15), old.text(16), old.integer(17), old.integer(18), old.integer(19), old.integer(20), cap);
+        match(sameAudio, true);
     }
     if (plausible > 1 || seen.size() >= static_cast<std::size_t>(cap)) return "ambiguous";
     if (!winner) return plausible ? "conflicting-evidence" : "no-verified-candidate";
@@ -743,7 +869,7 @@ std::string_view planMove(const Database &db, RowId former, const ApplyFileBindi
     std::vector<std::string> targets;
     std::set<std::string> inheritedSet, transfer;
     Query inherited(db, R"(SELECT target,rule FROM ops_binding_source
-        WHERE file_rid=?1 AND digest=?2 ORDER BY target LIMIT ?3)", former, old.text(3), RowId(maxLocalBindingChanges + 1));
+        WHERE file_rid=?1 AND digest=?2 ORDER BY target LIMIT ?3)", former, oldSourceDigest, RowId(maxLocalBindingChanges + 1));
     while (inherited.next()) {
         if (targets.size() >= maxLocalBindingChanges) return "input-limit";
         std::string target(inherited.text(0));
@@ -958,6 +1084,281 @@ void planRestores(const Database &db, const ApplyFileBindings &command, RootCove
         write(db, "UPDATE ops_binding_restore SET status='qualified' WHERE file_rid=?1 AND target=?2", file, target);
 }
 
+struct ContentCopy {
+    RowId fileRid = 0;
+    std::string recording;
+    std::string evidence;
+    RowId duration = 0;
+    std::string titleFold;
+    std::string performerFold;
+    std::string recordingMbidFold;
+    std::string nativePath;
+    std::set<std::string> acceptedMbids;
+    std::set<std::string> acceptedIsrcs;
+};
+
+void collectAcceptedIdentifiers(const Database &db, std::string_view recording,
+    std::set<std::string> &mbids, std::set<std::string> &isrcs)
+{
+    Query rows(db, R"(SELECT x.normalized FROM identity i JOIN link_key k ON k.from_rid=i.rid
+        JOIN identifier_link x ON x.k=k.k
+        WHERE i.public_id=?1 AND k.relation='identified-by' AND k.state=3)", recording);
+    while (rows.next()) {
+        const auto id = rows.text(0);
+        if (id.starts_with("musicbrainz-recording:")) mbids.emplace(id);
+        else if (id.starts_with("isrc:")) isrcs.emplace(id);
+    }
+}
+
+bool copiesCompatible(const ContentCopy &left, const ContentCopy &right)
+{
+    if (left.duration <= 0 || right.duration <= 0) return false;
+    const auto longer = std::max(left.duration, right.duration);
+    const auto shorter = std::min(left.duration, right.duration);
+    if (longer - shorter > std::max<RowId>(3000, shorter / 50)) return false;
+    if (!left.titleFold.empty() && !right.titleFold.empty() && left.titleFold != right.titleFold) return false;
+    if (!left.performerFold.empty() && !right.performerFold.empty() && left.performerFold != right.performerFold) return false;
+    if (!left.recordingMbidFold.empty() && !right.recordingMbidFold.empty() && left.recordingMbidFold != right.recordingMbidFold)
+        return false;
+    const auto disjoint = [](const std::set<std::string> &a, const std::set<std::string> &b) {
+        if (a.empty() || b.empty()) return false;
+        return std::ranges::none_of(a, [&](const auto &item) { return b.contains(item); });
+    };
+    if (disjoint(left.acceptedMbids, right.acceptedMbids) || disjoint(left.acceptedIsrcs, right.acceptedIsrcs))
+        return false;
+    return true;
+}
+
+WorkOutcome planContentMatches(const Database &db, const ApplyFileBindings &command, RootCoverage &coverage,
+    GraphBudget &budget, std::vector<Action> &actions)
+{
+    if (!hasTable(db, "ops_binding_content_work") || !hasTable(db, "ops_binding_content_match_policy")
+        || !hasTable(db, "ops_binding_audio_proof"))
+        return {};
+    const bool policyChanged = !Query(db, R"(SELECT 1 FROM ops_binding_content_match_policy
+        WHERE singleton=1 AND local_content_match=?1)", RowId(command.localContentMatch)).next();
+    if (policyChanged && command.selection)
+        fail(CoreErrorCode::Rejected, "The binding selection must use the current isolated policy");
+    if (policyChanged) {
+        write(db, R"(INSERT INTO ops_binding_content_match_policy VALUES(1,?1)
+            ON CONFLICT(singleton) DO UPDATE SET local_content_match=excluded.local_content_match)",
+            RowId(command.localContentMatch));
+        if (command.localContentMatch) {
+            Query audioRows(db, R"(SELECT DISTINCT ap.audio_basis,ap.audio_digest,ap.rate,ap.frames,ap.channels,ap.bit_depth
+                FROM ops_binding_audio_proof ap JOIN ops_binding_content w
+                    ON w.file_rid=ap.file_rid AND w.version=ap.version)");
+            while (audioRows.next()) {
+                enqueueContentKey(db, audioContentKey(audioRows.text(0), audioRows.text(1),
+                    audioRows.integer(2), audioRows.integer(3), audioRows.integer(4), audioRows.integer(5)));
+            }
+            Query wholeRows(db, R"(SELECT DISTINCT w.whole FROM ops_binding_content w
+                WHERE w.whole IS NOT NULL AND NOT EXISTS (SELECT 1 FROM ops_binding_audio_proof ap
+                    WHERE ap.file_rid=w.file_rid AND ap.version=w.version))");
+            while (wholeRows.next()) enqueueContentKey(db, wholeContentKey(wholeRows.text(0)));
+        }
+        write(db, "UPDATE ops_binding_content_work SET pending=1,reason='pending' WHERE pending<>1");
+    }
+    if (!command.localContentMatch || command.roots.empty() || command.selection) return {};
+
+    Query queuedRows(db, R"(SELECT content_key FROM ops_binding_content_work
+        WHERE pending IN (1,2) ORDER BY content_key LIMIT ?1)", static_cast<RowId>(bindingWorkPage + 1));
+    std::vector<std::string> keys;
+    while (queuedRows.next()) keys.emplace_back(queuedRows.text(0));
+    const bool more = keys.size() > bindingWorkPage;
+    if (more) keys.resize(bindingWorkPage);
+    if (keys.empty()) return {};
+
+    const auto startActions = actions.size();
+    std::vector<std::pair<std::string, std::string_view>> evaluated;
+    evaluated.reserve(keys.size());
+    bool limited = false;
+    const auto cap = static_cast<RowId>(maxBucketEntries + 1);
+
+    for (const auto &contentKey : keys) {
+        budget.step();
+        std::optional<ParsedAudioKey> parsedAudio;
+        std::string wholeDigest;
+        if (contentKey.starts_with("audio:")) {
+            parsedAudio = parseAudioContentKey(contentKey);
+            if (!parsedAudio) {
+                evaluated.emplace_back(contentKey, "malformed");
+                continue;
+            }
+        } else if (contentKey.starts_with("whole:") && contentKey.size() == 70) {
+            wholeDigest = contentKey.substr(6);
+        } else {
+            evaluated.emplace_back(contentKey, "malformed");
+            continue;
+        }
+
+        std::optional<Query> rows;
+        if (parsedAudio) {
+            rows.emplace(db, R"(SELECT w.file_rid,c.recording,c.evidence,w.duration,w.description,
+                r.absolute_path,p.relative_path,w.file_device,w.file_inode,w.ctime_seconds,w.ctime_nanoseconds,
+                walked.root,w.root_device,w.root_inode,p.root
+                FROM ops_binding_audio_proof ap
+                JOIN ops_binding_content w ON w.file_rid=ap.file_rid AND w.version=ap.version
+                JOIN ops_file_capture c ON c.file_rid=w.file_rid AND c.version=w.version
+                JOIN ops_file_placement p ON p.file_rid=w.file_rid JOIN ops_file_root r ON r.root=p.root
+                LEFT JOIN ops_binding_root walked ON walked.root=r.root AND walked.epoch=r.epoch AND walked.overflow=0
+                    AND walked.device=w.root_device AND walked.inode=w.root_inode
+                WHERE p.present=1 AND p.pending=0 AND c.byte_size=p.byte_size AND c.mtime_seconds=p.mtime_seconds
+                    AND c.mtime_nanoseconds IS p.mtime_nanoseconds
+                    AND ap.audio_basis=?1 AND ap.audio_digest=?2 AND ap.rate=?3 AND ap.frames=?4
+                    AND ap.channels=?5 AND ap.bit_depth=?6
+                ORDER BY c.recording, w.file_rid LIMIT ?7)",
+                parsedAudio->basis, parsedAudio->digest, parsedAudio->rate, parsedAudio->frames,
+                parsedAudio->channels, parsedAudio->bitDepth, cap);
+        } else {
+            rows.emplace(db, R"(SELECT w.file_rid,c.recording,c.evidence,w.duration,w.description,
+                r.absolute_path,p.relative_path,w.file_device,w.file_inode,w.ctime_seconds,w.ctime_nanoseconds,
+                walked.root,w.root_device,w.root_inode,p.root
+                FROM ops_binding_content w
+                JOIN ops_file_capture c ON c.file_rid=w.file_rid AND c.version=w.version
+                JOIN ops_file_placement p ON p.file_rid=w.file_rid JOIN ops_file_root r ON r.root=p.root
+                LEFT JOIN ops_binding_root walked ON walked.root=r.root AND walked.epoch=r.epoch AND walked.overflow=0
+                    AND walked.device=w.root_device AND walked.inode=w.root_inode
+                WHERE p.present=1 AND p.pending=0 AND c.byte_size=p.byte_size AND c.mtime_seconds=p.mtime_seconds
+                    AND c.mtime_nanoseconds IS p.mtime_nanoseconds
+                    AND w.whole=?1 AND NOT EXISTS (SELECT 1 FROM ops_binding_audio_proof ap
+                        WHERE ap.file_rid=w.file_rid AND ap.version=w.version)
+                ORDER BY c.recording, w.file_rid LIMIT ?2)",
+                wholeDigest, cap);
+        }
+
+        std::vector<ContentCopy> copies;
+        std::set<std::string> seenRecordings;
+        bool incomplete = false;
+        bool inputLimit = false;
+        std::size_t scanned = 0;
+        while (rows->next()) {
+            budget.step();
+            if (++scanned > maxBucketEntries) {
+                inputLimit = true;
+                break;
+            }
+            const auto rootPath = rows->text(5);
+            if (!std::ranges::binary_search(command.roots, rootPath)) continue;
+            const auto path = locator(rootPath, rows->text(6));
+            if (rows->null(11) || !coverage.complete(rows->integer(14))
+                || !currentRoot(rootPath, rows->text(12), rows->text(13))
+                || !unchanged(path, rows->text(7), rows->text(8), rows->integer(9), rows->integer(10))) {
+                incomplete = true;
+                continue;
+            }
+            const std::string rec(rows->text(1));
+            if (!seenRecordings.insert(rec).second) continue;
+            ContentCopy copy;
+            copy.fileRid = rows->integer(0);
+            copy.recording = rec;
+            copy.evidence = std::string(rows->text(2));
+            copy.duration = rows->integer(3);
+            copy.nativePath = path;
+            if (!rows->null(4)) {
+                const auto desc = decodeRecord(rows->bytes(4));
+                const auto &arr = items(&desc);
+                if (arr.size() == 9) {
+                    copy.titleFold = foldSimpleAscii(asText(arr[0]));
+                    copy.performerFold = foldSimpleAscii(asText(arr[1]));
+                    copy.recordingMbidFold = foldSimpleAscii(asText(arr[6]));
+                }
+            }
+            collectAcceptedIdentifiers(db, copy.recording, copy.acceptedMbids, copy.acceptedIsrcs);
+            copies.push_back(std::move(copy));
+        }
+
+        if (inputLimit) {
+            evaluated.emplace_back(contentKey, "input-limit");
+            continue;
+        }
+        if (incomplete) {
+            evaluated.emplace_back(contentKey, "incomplete");
+            continue;
+        }
+        if (copies.size() < 2) {
+            evaluated.emplace_back(contentKey, "single");
+            continue;
+        }
+
+        // Digital silence guard: do not auto-merge silent audio files.
+        bool silent = false;
+        if (parsedAudio && parsedAudio->basis == audioBasisName(ContentBasis::FlacStreamInfoMd5)) {
+            const auto bytesPerSample = static_cast<std::uint64_t>((parsedAudio->bitDepth + 7) / 8);
+            const auto samples = static_cast<std::uint64_t>(parsedAudio->frames) * static_cast<std::uint64_t>(parsedAudio->channels);
+            const auto uncompressedBytes = bytesPerSample > 0 && samples <= std::numeric_limits<std::uint64_t>::max() / bytesPerSample
+                ? samples * bytesPerSample : std::numeric_limits<std::uint64_t>::max();
+            silent = FileContentProof::isZeroMd5(parsedAudio->digest, uncompressedBytes);
+        } else {
+            silent = FileContentProof::isSilentWaveFile(copies.front().nativePath);
+        }
+        if (silent) {
+            evaluated.emplace_back(contentKey, "silence");
+            continue;
+        }
+
+        // Partition into mutually compatible clusters (sorted by recording id).
+        std::vector<std::vector<const ContentCopy *>> clusters;
+        for (const auto &copy : copies) {
+            bool placed = false;
+            for (auto &cluster : clusters) {
+                if (std::ranges::all_of(cluster, [&](const ContentCopy *member) {
+                        return copiesCompatible(*member, copy);
+                    })) {
+                    cluster.push_back(&copy);
+                    placed = true;
+                    break;
+                }
+            }
+            if (!placed) clusters.push_back({&copy});
+        }
+
+        bool linkedAny = false;
+        bool blockedByConflict = false;
+        for (const auto &cluster : clusters) {
+            if (cluster.size() < 2) continue;
+            const auto &anchor = *cluster.front();
+            const auto component = readCanonical(db, AliasRelation::SameAs, anchor.recording, GraphTrust{}, budget);
+            for (std::size_t i = 1; i < cluster.size(); ++i) {
+                const auto &other = *cluster[i];
+                if (std::ranges::find(component.members, other.recording) != component.members.end()) {
+                    linkedAny = true;
+                    continue;
+                }
+                const auto [first, second] = std::minmax(anchor.recording, other.recording);
+                const LinkKey link{first, "same-as", EntityTarget{second}};
+                if (auto change = action(db, localContentMatchRule, contentKey, link, true,
+                        {anchor.evidence, other.evidence}, budget)) {
+                    actions.push_back(std::move(*change));
+                    linkedAny = true;
+                    if (actions.size() - startActions > command.changeLimit) {
+                        limited = true;
+                        break;
+                    }
+                } else {
+                    blockedByConflict = true;
+                }
+            }
+            if (limited) break;
+        }
+        if (limited) break;
+        evaluated.emplace_back(contentKey, linkedAny ? "qualified"
+            : (blockedByConflict ? "standing-negative" : "conflicting-metadata"));
+    }
+
+    if (limited) {
+        actions.resize(startActions);
+        for (const auto &key : keys)
+            write(db, "UPDATE ops_binding_content_work SET pending=3,reason='change-limit' WHERE content_key=?1", key);
+        return {.more = more, .limited = true};
+    }
+    for (const auto &[key, reason] : evaluated) {
+        const Work state = (reason == "incomplete" || reason == "input-limit") ? Work::Withheld : Work::Settled;
+        write(db, "UPDATE ops_binding_content_work SET pending=?2,reason=?3 WHERE content_key=?1",
+            key, static_cast<RowId>(state), reason);
+    }
+    return {.more = more, .limited = false};
+}
+
 }
 
 void setBindingInstallation(const Database &db)
@@ -1032,8 +1433,8 @@ bool provisionalScannerRecording(const Database &db, RowId former, std::string_v
                     former, headRid).next())
                 return false;
         } else if (relation == "same-as") {
-            if (!Query(db, "SELECT 1 FROM ops_binding_revision WHERE revision=?1 AND rule=?2",
-                    headRid, recordingMbidRule).next())
+            if (!Query(db, "SELECT 1 FROM ops_binding_revision WHERE revision=?1 AND rule IN (?2,?3)",
+                    headRid, recordingMbidRule, localContentMatchRule).next())
                 return false;
         } else if (relation == "identified-by" && fromRid == *recordingRid) {
             if (!Query(db, "SELECT 1 FROM ops_binding_revision WHERE revision=?1 AND rule=?2",
@@ -1151,29 +1552,39 @@ void saveBindingContent(const Database &db, RowId file, RowId version, const Com
     const auto observedRoot = proof ? std::optional(proof->root()) : command.rootIdentity;
     const auto fileDevice = std::to_string(command.witness.device);
     const auto fileInode = std::to_string(command.witness.inode);
+    const bool hasAudioTable = hasTable(db, "ops_binding_audio_proof");
+    const auto priorContentKey = currentContentKey(db, file);
     Query current(db, R"(SELECT file_device,file_inode,ctime_seconds,ctime_nanoseconds,whole,root_device,root_inode
         FROM ops_binding_content WHERE file_rid=?1)", file);
     if (current.next() && current.text(0) == fileDevice && current.text(1) == fileInode
         && current.integer(2) == command.witness.ctimeSeconds
         && current.integer(3) == command.witness.ctimeNanoseconds) {
+        const bool hasStoredAudio = hasAudioTable
+            && Query(db, "SELECT 1 FROM ops_binding_audio_proof WHERE file_rid=?1", file).next();
+        const bool hasStoredProof = !current.null(4) || hasStoredAudio;
         bool keepExisting = false;
         if (proof) {
-            keepExisting = !current.null(4) && !current.null(5) && !current.null(6)
+            const bool audioSatisfied = !proof->audio() || hasStoredAudio;
+            const bool wholeSatisfied = !proof->whole() || !current.null(4);
+            keepExisting = hasStoredProof && audioSatisfied && wholeSatisfied
+                && !current.null(5) && !current.null(6)
                 && current.text(5) == std::to_string(proof->root().device)
                 && current.text(6) == std::to_string(proof->root().inode);
         } else if (observedRoot) {
             keepExisting = !current.null(5) && !current.null(6)
                 && current.text(5) == std::to_string(observedRoot->device)
                 && current.text(6) == std::to_string(observedRoot->inode);
-        } else if (current.null(4) && current.null(5) && current.null(6)) {
+        } else if (!hasStoredProof && current.null(5) && current.null(6)) {
             keepExisting = true;
-        } else if (!current.null(4) && !current.null(5) && !current.null(6)) {
+        } else if (hasStoredProof && !current.null(5) && !current.null(6)) {
             Query root(db, "SELECT absolute_path FROM ops_file_root WHERE root=?1", command.target.scan.root);
             keepExisting = root.next() && verifyAnchoredLocation(root.text(0), command.target.relativePath,
                 current.text(5), current.text(6), command.witness);
         }
         if (keepExisting) {
             write(db, "UPDATE ops_binding_content SET version=?2 WHERE file_rid=?1", file, version);
+            if (hasAudioTable)
+                write(db, "UPDATE ops_binding_audio_proof SET version=?2 WHERE file_rid=?1", file, version);
             return;
         }
     }
@@ -1188,27 +1599,65 @@ void saveBindingContent(const Database &db, RowId file, RowId version, const Com
         ctime_nanoseconds=excluded.ctime_nanoseconds,whole=NULL,pcm=NULL,
         rate=NULL,frames=NULL,duration=excluded.duration,description=NULL)", file, version, command.tags.duration,
         rootDevice, rootInode, fileDevice, fileInode, command.witness.ctimeSeconds, RowId(command.witness.ctimeNanoseconds));
-    if (!proof) return;
+    if (hasAudioTable)
+        write(db, "DELETE FROM ops_binding_audio_proof WHERE file_rid=?1", file);
+    if (!proof) {
+        if (priorContentKey) enqueueContentKey(db, *priorContentKey);
+        return;
+    }
     if (proof->witness() != command.witness || proof->duration() != command.tags.duration)
         fail(CoreErrorCode::Rejected, "Content proof is for another file read");
     const auto fields = encodeRecord(identifiers(proof->description()));
+    const auto &whole = proof->whole();
     const auto &pcm = proof->pcm();
+    const auto &audio = proof->audio();
     write(db, R"(UPDATE ops_binding_content SET root_device=?2,root_inode=?3,file_device=?4,file_inode=?5,
         ctime_seconds=?6,ctime_nanoseconds=?7,whole=?8,pcm=?9,rate=?10,frames=?11,duration=?12,description=?13
         WHERE file_rid=?1)", file, std::to_string(proof->root().device), std::to_string(proof->root().inode),
         std::to_string(command.witness.device), std::to_string(command.witness.inode),
-        command.witness.ctimeSeconds, RowId(command.witness.ctimeNanoseconds), proof->whole().sha256,
+        command.witness.ctimeSeconds, RowId(command.witness.ctimeNanoseconds),
+        whole ? std::optional(whole->sha256) : std::nullopt,
         pcm ? std::optional(pcm->sha256) : std::nullopt,
         pcm ? std::optional<RowId>(pcm->sampleRate) : std::nullopt,
         pcm ? std::optional<RowId>(static_cast<RowId>(pcm->frames)) : std::nullopt, proof->duration(), ByteView(fields));
-    write(db, R"(UPDATE ops_binding_loss SET reason='pending' WHERE reason NOT IN ('pending','qualified')
-        AND file_rid IN (SELECT file_rid FROM ops_binding_content WHERE whole=?1
-            UNION SELECT file_rid FROM ops_binding_content WHERE pcm=?2 AND rate=?3 AND frames=?4))",
-        proof->whole().sha256, pcm ? std::optional(pcm->sha256) : std::nullopt,
-        pcm ? std::optional<RowId>(pcm->sampleRate) : std::nullopt,
-        pcm ? std::optional<RowId>(static_cast<RowId>(pcm->frames)) : std::nullopt);
-    write(db, "UPDATE ops_binding_restore SET status='pending' WHERE digest=?1 AND status='candidate'",
-        proof->whole().sha256);
+    if (hasAudioTable && audio) {
+        write(db, R"(INSERT INTO ops_binding_audio_proof(file_rid,version,audio_basis,audio_digest,rate,frames,channels,bit_depth)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+            ON CONFLICT(file_rid) DO UPDATE SET version=excluded.version,audio_basis=excluded.audio_basis,
+            audio_digest=excluded.audio_digest,rate=excluded.rate,frames=excluded.frames,
+            channels=excluded.channels,bit_depth=excluded.bit_depth)",
+            file, version, audioBasisName(audio->basis), audio->sha256,
+            RowId(audio->sampleRate), static_cast<RowId>(audio->frames),
+            RowId(audio->channels), RowId(audio->bitDepth));
+    }
+    if (whole) {
+        write(db, R"(UPDATE ops_binding_loss SET reason='pending' WHERE reason NOT IN ('pending','qualified')
+            AND file_rid IN (SELECT file_rid FROM ops_binding_content WHERE whole=?1))", whole->sha256);
+        write(db, "UPDATE ops_binding_restore SET status='pending' WHERE digest=?1 AND status='candidate'",
+            whole->sha256);
+    }
+    if (pcm) {
+        write(db, R"(UPDATE ops_binding_loss SET reason='pending' WHERE reason NOT IN ('pending','qualified')
+            AND file_rid IN (SELECT file_rid FROM ops_binding_content WHERE pcm=?1 AND rate=?2 AND frames=?3))",
+            pcm->sha256, RowId(pcm->sampleRate), static_cast<RowId>(pcm->frames));
+    }
+    if (hasAudioTable && audio) {
+        write(db, R"(UPDATE ops_binding_loss SET reason='pending' WHERE reason NOT IN ('pending','qualified')
+            AND file_rid IN (SELECT file_rid FROM ops_binding_audio_proof
+                WHERE audio_basis=?1 AND audio_digest=?2 AND rate=?3 AND frames=?4 AND channels=?5 AND bit_depth=?6))",
+            audioBasisName(audio->basis), audio->sha256, RowId(audio->sampleRate),
+            static_cast<RowId>(audio->frames), RowId(audio->channels), RowId(audio->bitDepth));
+    }
+    std::optional<std::string> newContentKey;
+    if (hasAudioTable && audio) {
+        newContentKey = audioContentKey(audioBasisName(audio->basis), audio->sha256,
+            RowId(audio->sampleRate), static_cast<RowId>(audio->frames),
+            RowId(audio->channels), RowId(audio->bitDepth));
+    } else if (whole) {
+        newContentKey = wholeContentKey(whole->sha256);
+    }
+    if (priorContentKey && priorContentKey != newContentKey) enqueueContentKey(db, *priorContentKey);
+    if (newContentKey) enqueueContentKey(db, *newContentKey);
 }
 
 void recordBindingWalk(const Database &db, const FinishFileScan &command)
@@ -1263,9 +1712,16 @@ void recordBindingPlacement(const Database &db, const FileScanToken &scan, const
         if (!former.present) write(db, "DELETE FROM ops_binding_loss WHERE file_rid=?1", file);
         return;
     }
-    if (!former.present || former.pending || !Query(db, R"(SELECT 1 FROM ops_binding_content w
-        JOIN ops_file_capture c ON c.file_rid=w.file_rid AND c.version=w.version
-        WHERE w.file_rid=?1 AND w.whole IS NOT NULL AND c.byte_size=?2 AND c.mtime_seconds=?3 AND c.mtime_nanoseconds IS ?4)",
+    const bool hasAudioTable = hasTable(db, "ops_binding_audio_proof");
+    if (!former.present || former.pending || !Query(db, hasAudioTable
+        ? R"(SELECT 1 FROM ops_binding_content w
+            JOIN ops_file_capture c ON c.file_rid=w.file_rid AND c.version=w.version
+            WHERE w.file_rid=?1 AND (w.whole IS NOT NULL OR EXISTS (SELECT 1 FROM ops_binding_audio_proof ap
+                WHERE ap.file_rid=w.file_rid AND ap.version=w.version))
+                AND c.byte_size=?2 AND c.mtime_seconds=?3 AND c.mtime_nanoseconds IS ?4)"
+        : R"(SELECT 1 FROM ops_binding_content w
+            JOIN ops_file_capture c ON c.file_rid=w.file_rid AND c.version=w.version
+            WHERE w.file_rid=?1 AND w.whole IS NOT NULL AND c.byte_size=?2 AND c.mtime_seconds=?3 AND c.mtime_nanoseconds IS ?4)",
         file, former.signature.size, former.signature.mtimeSeconds,
         former.signature.mtimeNanoseconds ? std::optional<RowId>(*former.signature.mtimeNanoseconds) : std::nullopt).next())
         return;
@@ -1369,6 +1825,8 @@ void wakeBindingRoot(const Database &db, RowId root)
     write(db, R"(UPDATE ops_binding_work SET pending=1,reason='pending'
         WHERE scope='recording' AND pending<>1 AND reason='incomplete'
         AND subject IN (SELECT key FROM ops_binding_blocked_root WHERE root=?1))", root);
+    if (hasTable(db, "ops_binding_content_work"))
+        write(db, "UPDATE ops_binding_content_work SET pending=1,reason='pending' WHERE reason='incomplete'");
 }
 
 void queueBindingFile(const Database &db, std::string_view file)
@@ -1440,10 +1898,13 @@ CoreCommandOutcome applyFileBindings(const Database &db, std::string_view id, co
         recordings = planWork(db, bucketJob, command.changeLimit, selection ? &selection->recordingKeys : nullptr,
             [&](const auto &key, auto &planned) { return planBucket(db, key, coverage, budget, planned, cancelled); }, actions);
     std::vector<VerifiedSource> sources;
+    WorkOutcome contentMatches;
     bool more = tags.more || recordings.more;
     if (!more && !selection) {
         planMoves(db, command, coverage, budget, actions, sources);
         planRestores(db, command, coverage, budget, actions, sources);
+        contentMatches = planContentMatches(db, command, coverage, budget, actions);
+        more |= contentMatches.more;
     }
     auto revisions = emitActions(db, id, actions, cancelled, commit);
     std::size_t newSources = 0;
@@ -1474,14 +1935,16 @@ CoreCommandOutcome applyFileBindings(const Database &db, std::string_view id, co
         }
     }
     const auto count = static_cast<std::size_t>(std::ranges::count(actions, true, &Action::accept));
-    const bool pending = Query(db, R"(SELECT 1 FROM ops_binding_work WHERE pending<>0
+    const bool pendingContent = hasTable(db, "ops_binding_content_work")
+        && Query(db, "SELECT 1 FROM ops_binding_content_work WHERE pending<>0 LIMIT 1").next();
+    const bool pending = pendingContent || Query(db, R"(SELECT 1 FROM ops_binding_work WHERE pending<>0
         UNION ALL SELECT 1 FROM ops_binding_work WHERE scope='recording' AND reason<>'qualified'
         UNION ALL SELECT 1 FROM ops_binding_work WHERE scope='file' AND reason='incomplete'
         UNION ALL SELECT 1 FROM ops_binding_loss WHERE reason<>'qualified'
         UNION ALL SELECT 1 FROM ops_binding_restore WHERE status<>'qualified' LIMIT 1)").next();
     CoreCommandOutcome result{commit.frontier, commit.changed || newSources != 0, false, std::move(revisions)};
     result.bindings = BindingRunOutcome{command.scanRun, count, actions.size() - count, newSources,
-        pending, more, tags.limited || recordings.limited};
+        pending, more, tags.limited || recordings.limited || contentMatches.limited};
     return result;
 }
 
@@ -1554,6 +2017,129 @@ bool verifyProofLocation(std::string_view rootPath, std::string_view relativePat
 bool binding::FileContentProof::verifyLocation(std::string_view rootPath, std::string_view relativePath) const
 {
     return verifyProofLocation(rootPath, relativePath, m_root, m_witness);
+}
+
+std::optional<binding::ContentMatch> binding::FileContentProof::readFlacStreamInfoMd5(int fd, std::uint64_t size)
+{
+    if (size < 42) return {};
+    const auto readAt = [&](std::uint64_t offset, std::span<char> out) -> bool {
+        if (offset > size || out.size() > size - offset) return false;
+        while (!out.empty()) {
+            const auto got = pread(fd, out.data(), out.size(), static_cast<off_t>(offset));
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) return false;
+            offset += static_cast<std::size_t>(got);
+            out = out.subspan(static_cast<std::size_t>(got));
+        }
+        return true;
+    };
+    std::array<char, 10> prefix{};
+    if (!readAt(0, prefix)) return {};
+    std::uint64_t offset = 0;
+    if (prefix[0] == 'I' && prefix[1] == 'D' && prefix[2] == '3') {
+        const auto *u = reinterpret_cast<const std::uint8_t *>(prefix.data());
+        if ((u[6] & 0x80u) || (u[7] & 0x80u) || (u[8] & 0x80u) || (u[9] & 0x80u)) return {};
+        const std::uint64_t tagSize = (std::uint64_t(u[6]) << 21) | (std::uint64_t(u[7]) << 14)
+            | (std::uint64_t(u[8]) << 7) | std::uint64_t(u[9]);
+        offset = 10 + tagSize + ((u[5] & 0x10u) ? 10u : 0u);
+    }
+    if (offset > size || size - offset < 42) return {};
+    std::array<char, 42> header{};
+    if (!readAt(offset, header)) return {};
+    if (header[0] != 'f' || header[1] != 'L' || header[2] != 'a' || header[3] != 'C') return {};
+    const auto *u = reinterpret_cast<const std::uint8_t *>(header.data());
+    if ((u[4] & 0x7fu) != 0) return {};
+    const std::uint32_t blockLength = (std::uint32_t(u[5]) << 16) | (std::uint32_t(u[6]) << 8) | std::uint32_t(u[7]);
+    if (blockLength != 34) return {};
+    const std::uint8_t *p = u + 8;
+    const std::uint32_t sampleRate = (std::uint32_t(p[10]) << 12) | (std::uint32_t(p[11]) << 4)
+        | (std::uint32_t(p[12]) >> 4);
+    const std::uint16_t channels = static_cast<std::uint16_t>(((p[12] >> 1) & 0x07u) + 1u);
+    const std::uint16_t bitDepth = static_cast<std::uint16_t>((((p[12] & 0x01u) << 4) | (p[13] >> 4)) + 1u);
+    const std::uint64_t totalSamples = (std::uint64_t(p[13] & 0x0fu) << 32)
+        | (std::uint64_t(p[14]) << 24) | (std::uint64_t(p[15]) << 16)
+        | (std::uint64_t(p[16]) << 8) | std::uint64_t(p[17]);
+    if (sampleRate == 0 || totalSamples == 0) return {};
+    bool nonZero = false;
+    for (std::size_t i = 18; i < 34; ++i) nonZero |= p[i] != 0;
+    if (!nonZero) return {};
+    static constexpr char hexDigits[] = "0123456789abcdef";
+    std::string digest;
+    digest.reserve(32);
+    for (std::size_t i = 18; i < 34; ++i) {
+        digest.push_back(hexDigits[p[i] >> 4]);
+        digest.push_back(hexDigits[p[i] & 0x0fu]);
+    }
+    return binding::ContentMatch{binding::ContentBasis::FlacStreamInfoMd5, std::move(digest),
+        sampleRate, totalSamples, channels, bitDepth};
+}
+
+bool binding::FileContentProof::isZeroMd5(std::string_view hex, std::uint64_t byteCount)
+{
+    if (hex.size() != 32) return false;
+    if (byteCount == 0) return true;
+    if (byteCount > 64ull * 1024 * 1024) return false;
+    static constexpr std::array<char, 65536> zeros{};
+    QCryptographicHash hash(QCryptographicHash::Md5);
+    std::uint64_t remaining = byteCount;
+    while (remaining > 0) {
+        const auto chunk = static_cast<qsizetype>(std::min<std::uint64_t>(zeros.size(), remaining));
+        hash.addData(QByteArrayView(zeros.data(), chunk));
+        remaining -= static_cast<std::uint64_t>(chunk);
+    }
+    return hash.result().toHex().toStdString() == hex;
+}
+
+bool binding::FileContentProof::isSilentWaveFile(std::string_view path)
+{
+    if (path.empty() || path.front() != '/') return false;
+    ProofFd fd(open(std::string(path).c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+    if (!fd) return false;
+    struct stat info{};
+    if (fstat(fd.get(), &info) != 0 || !S_ISREG(info.st_mode) || info.st_size < 44) return false;
+    const auto size = static_cast<std::uint64_t>(info.st_size);
+    const auto readAt = [&](std::uint64_t offset, std::span<char> out) -> bool {
+        if (offset > size || out.size() > size - offset) return false;
+        while (!out.empty()) {
+            const auto got = pread(fd.get(), out.data(), out.size(), static_cast<off_t>(offset));
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) return false;
+            offset += static_cast<std::size_t>(got);
+            out = out.subspan(static_cast<std::size_t>(got));
+        }
+        return true;
+    };
+    std::array<char, 12> riff{};
+    if (!readAt(0, riff) || std::string_view(riff.data(), 4) != "RIFF"
+        || std::string_view(riff.data() + 8, 4) != "WAVE")
+        return false;
+    std::uint64_t pos = 12;
+    while (pos + 8 <= size) {
+        std::array<char, 8> chunk{};
+        if (!readAt(pos, chunk)) return false;
+        const auto *u = reinterpret_cast<const std::uint8_t *>(chunk.data());
+        const std::uint64_t chunkSize = std::uint64_t(u[4]) | (std::uint64_t(u[5]) << 8)
+            | (std::uint64_t(u[6]) << 16) | (std::uint64_t(u[7]) << 24);
+        pos += 8;
+        if (chunkSize > size - pos) return false;
+        if (std::string_view(chunk.data(), 4) == "data") {
+            if (chunkSize == 0) return true;
+            std::array<char, 65536> buf{};
+            std::uint64_t offset = pos;
+            std::uint64_t remaining = chunkSize;
+            while (remaining > 0) {
+                const auto len = static_cast<std::size_t>(std::min<std::uint64_t>(buf.size(), remaining));
+                if (!readAt(offset, std::span(buf).first(len))) return false;
+                for (std::size_t i = 0; i < len; ++i)
+                    if (buf[i] != 0) return false;
+                offset += len;
+                remaining -= len;
+            }
+            return true;
+        }
+        pos += chunkSize + (chunkSize & 1u);
+    }
+    return false;
 }
 
 std::optional<binding::RootIdentity> binding::FileContentProof::observeRoot(std::string_view rootPath)

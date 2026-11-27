@@ -324,8 +324,10 @@ QJsonObject preview(const binding::LocalBindingPreview &plan)
     }
     if (plan.addition) value.insert("add", QString::fromStdString(plan.addition->from));
     if (plan.witness) {
-        value.insert("basis", plan.witness->basis == binding::ContentBasis::WholeFileSha256
-            ? "whole-file-sha256/1" : "wave-stereo-pcm16le-sha256/1");
+        const char *basisName = "wave-stereo-pcm16le-sha256/1";
+        if (plan.witness->basis == binding::ContentBasis::WholeFileSha256) basisName = "whole-file-sha256/1";
+        else if (plan.witness->basis == binding::ContentBasis::FlacStreamInfoMd5) basisName = "flac-streaminfo-md5/1";
+        value.insert("basis", basisName);
         value.insert("sha256", QString::fromStdString(plan.witness->sha256));
         value.insert("rate", int(plan.witness->sampleRate));
         value.insert("frames", qint64(plan.witness->frames));

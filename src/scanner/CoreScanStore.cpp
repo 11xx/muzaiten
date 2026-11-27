@@ -177,7 +177,8 @@ void CoreScanStore::configurePipeline(ScanPipeline *pipeline, const Run &run,
     auto &previous = run.kind == Kind::Directory ? m_previousScan : m_previousFill;
     m_counts.remove(std::exchange(previous, run.id));
     m_counts.insert(run.id, CaptureCounts{});
-    if (enabled(QStringLiteral("local-move/1")) || enabled(QStringLiteral("restored-binding/1")))
+    if (enabled(QStringLiteral("local-move/1")) || enabled(QStringLiteral("restored-binding/1"))
+        || enabled(QStringLiteral("local-content-match/1")))
         pipeline->selectContentBudget(m_contentBudget);
     connect(pipeline, &ScanPipeline::fileReadReady, this,
         [this, id = run.id, delivery](PendingFileRead file, std::optional<ScanReadWitness> witness,
@@ -584,7 +585,8 @@ void CoreScanStore::settleBindingsAtCut(quint64 run, bool retry, std::function<v
     ApplyFileBindings requested{installation->localGeneration, *stamp, run, std::move(roots),
         enabled(QStringLiteral("file-tag-identifiers/1")), enabled(QStringLiteral("recording-mbid-bucket/1")),
         enabled(QStringLiteral("local-move/1")), enabled(QStringLiteral("restored-binding/1")),
-        std::min<std::size_t>(limit, maxBindingRunChanges)};
+        std::min<std::size_t>(limit, maxBindingRunChanges), std::nullopt,
+        enabled(QStringLiteral("local-content-match/1"))};
     const auto needed = reader->fileBindingWorkReady(requested);
     if (!needed || !*needed) { done(); return; }
     send(run, {commandId(), std::move(requested), installation->frontier}, [this, run, retry, done = std::move(done)](auto outcome) mutable {

@@ -1181,6 +1181,13 @@ target_compile_features(test_taste_radio_appcore PRIVATE cxx_std_26)
 add_test(NAME test_taste_radio_appcore COMMAND test_taste_radio_appcore)
 set_tests_properties(test_taste_radio_appcore PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 45)
 
+add_executable(test_core_exact_content_identity test_core_exact_content_identity.cpp)
+target_include_directories(test_core_exact_content_identity PRIVATE ../src)
+target_link_libraries(test_core_exact_content_identity PRIVATE muzaiten_app muzaiten_ui_app Qt6::Test PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET})
+target_compile_features(test_core_exact_content_identity PRIVATE cxx_std_26)
+add_test(NAME test_core_exact_content_identity COMMAND test_core_exact_content_identity)
+set_tests_properties(test_core_exact_content_identity PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 90)
+
 add_executable(test_radio_jit test_radio_jit.cpp)
 target_include_directories(test_radio_jit PRIVATE ../src)
 target_link_libraries(test_radio_jit PRIVATE muzaiten_app muzaiten_ui_app Qt6::Test)
