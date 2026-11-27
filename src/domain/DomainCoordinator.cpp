@@ -338,6 +338,22 @@ std::size_t boundedBytes(const CoreCommand &command)
             || fp->fingerprint.size() > 64 * 1024)
             detail::fail(CoreErrorCode::Rejected, "Invalid chromaprint evidence payload");
         return 1 + fp->file.size() + fp->fingerprint.size();
+    } else if (const auto *match = std::get_if<AdmitAudioMatch>(&command.body)) {
+        boundedCoordinate(match->subjectFile);
+        boundedCoordinate(match->otherFile);
+        boundedCoordinate(match->subjectFingerprintEvidence);
+        boundedCoordinate(match->otherFingerprintEvidence);
+        boundedCoordinate(match->method);
+        if (match->subjectFile == match->otherFile || match->score > 10000
+            || match->overlapMs == 0 || match->at < 0)
+            detail::fail(CoreErrorCode::Rejected, "Invalid audio match command");
+        return 1 + match->subjectFile.size() + match->otherFile.size() + match->method.size();
+    } else if (const auto *resolve = std::get_if<ResolveAudioMatch>(&command.body)) {
+        boundedCoordinate(resolve->recordingA);
+        boundedCoordinate(resolve->recordingB);
+        if (resolve->recordingA == resolve->recordingB || resolve->at < 0)
+            detail::fail(CoreErrorCode::Rejected, "Invalid audio match resolution command");
+        return 1 + resolve->recordingA.size() + resolve->recordingB.size();
     } else {
         boundedCoordinate(std::get<SetOriginTrust>(command.body).origin);
     }
@@ -714,7 +730,9 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CoreComm
     const bool affectsBindings = std::holds_alternative<AdmitCatalogue>(command.body)
         || std::holds_alternative<SetOriginTrust>(command.body) || std::holds_alternative<AdmitObservation>(command.body)
         || std::holds_alternative<SplitRatingBinding>(command.body) || std::holds_alternative<ProposeListingLink>(command.body)
-        || std::holds_alternative<ReconcileLegacyIdentities>(command.body);
+        || std::holds_alternative<ReconcileLegacyIdentities>(command.body)
+        || std::holds_alternative<AdmitAudioMatch>(command.body)
+        || std::holds_alternative<ResolveAudioMatch>(command.body);
     const bool affectsRatings = std::holds_alternative<EditLocalRating>(command.body)
         || (std::holds_alternative<EditAnnotation>(command.body)
             && std::holds_alternative<RatingEdit>(std::get<EditAnnotation>(command.body).value));

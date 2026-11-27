@@ -90,6 +90,43 @@ void Database::check(int status) const
     fail(CoreErrorCode::Storage, get() ? sqlite3_errmsg(get()) : sqlite3_errstr(status));
 }
 
+void upsertChromaprintIndex(const Database &db, RowId fileRid, RowId evidenceRid,
+    std::uint32_t algorithm, std::uint64_t durationMs, musicdata::ByteView fingerprint)
+{
+    if (durationMs == 0 || fingerprint.size() < 4 || fingerprint.size() % 4 != 0) return;
+    if (!Query(db, "SELECT 1 FROM sqlite_master WHERE name='ops_chromaprint_index'").next()) return;
+    const std::size_t frameCount = fingerprint.size() / 4;
+    write(db, R"(INSERT INTO ops_chromaprint_index(file_rid,evidence_rid,algorithm,duration_ms,frames,fingerprint)
+        VALUES(?1,?2,?3,?4,?5,?6)
+        ON CONFLICT(file_rid) DO UPDATE SET evidence_rid=excluded.evidence_rid, algorithm=excluded.algorithm,
+            duration_ms=excluded.duration_ms, frames=excluded.frames, fingerprint=excluded.fingerprint)",
+        fileRid, evidenceRid, static_cast<RowId>(algorithm), static_cast<RowId>(durationMs),
+        static_cast<RowId>(frameCount), fingerprint);
+    write(db, "DELETE FROM ops_chromaprint_band WHERE file_rid=?1", fileRid);
+    const std::size_t stride = std::max<std::size_t>(1, frameCount / 256);
+    Query insertBand(db, "INSERT OR IGNORE INTO ops_chromaprint_band(band,hash,file_rid) VALUES(?1,?2,?3)");
+    for (std::size_t idx = 0; idx < frameCount; idx += stride) {
+        const auto *p = fingerprint.data() + idx * 4;
+        const std::uint32_t frame = static_cast<std::uint32_t>(p[0])
+            | (static_cast<std::uint32_t>(p[1]) << 8)
+            | (static_cast<std::uint32_t>(p[2]) << 16)
+            | (static_cast<std::uint32_t>(p[3]) << 24);
+        const std::array<std::uint32_t, 4> bands{
+            frame & 0xFFFFu,
+            (frame >> 16) & 0xFFFFu,
+            ((frame & 0x00FFu) << 8) | ((frame >> 24) & 0x00FFu),
+            (frame >> 8) & 0xFFFFu,
+        };
+        for (int b = 0; b < 4; ++b) {
+            insertBand.bindInteger(1, b);
+            insertBand.bindInteger(2, static_cast<RowId>(bands[static_cast<std::size_t>(b)]));
+            insertBand.bindInteger(3, fileRid);
+            insertBand.next();
+            insertBand.reset();
+        }
+    }
+}
+
 void verifyCoreSchemaObjects(const Database &db, RowId version)
 {
     std::set<std::string_view> definitions(std::begin(catalogueSchema), std::end(catalogueSchema));
@@ -139,6 +176,8 @@ void verifyCoreSchemaObjects(const Database &db, RowId version)
         definitions.insert(std::begin(exactContentIdentitySchema), std::end(exactContentIdentitySchema));
     if (version >= adHocContentProofSchemaVersion)
         definitions.insert(std::begin(adHocContentProofSchema), std::end(adHocContentProofSchema));
+    if (version >= chromaprintMatchSchemaVersion)
+        definitions.insert(std::begin(chromaprintMatchSchema), std::end(chromaprintMatchSchema));
     Query objects(db, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
         AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
     while (objects.next()) {
@@ -297,7 +336,8 @@ enum class FileState {
     PrivateDerivedIndex = privateDerivedIndexSchemaVersion, PairEventIndex = pairEventIndexSchemaVersion,
     FileLocatorIndex = fileLocatorIndexSchemaVersion, AdHocFile = adHocFileSchemaVersion,
     ExactContentIdentity = exactContentIdentitySchemaVersion,
-    AdHocContentProof = adHocContentProofSchemaVersion
+    AdHocContentProof = adHocContentProofSchemaVersion,
+    ChromaprintMatch = chromaprintMatchSchemaVersion
 };
 
 FileState diskFile(const fs::path &file)
@@ -335,6 +375,7 @@ FileState diskFile(const fs::path &file)
     case adHocFileSchemaVersion: return FileState::AdHocFile;
     case exactContentIdentitySchemaVersion: return FileState::ExactContentIdentity;
     case adHocContentProofSchemaVersion: return FileState::AdHocContentProof;
+    case chromaprintMatchSchemaVersion: return FileState::ChromaprintMatch;
     default: fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
     }
 }
@@ -478,6 +519,23 @@ void upgrade(const Database &db, const GenerationId &generation, const std::func
     if (version < adHocContentProofSchemaVersion) {
         for (const auto *definition : adHocContentProofSchema) db.exec(definition);
     }
+    if (version < chromaprintMatchSchemaVersion) {
+        for (const auto *definition : chromaprintMatchSchema) db.exec(definition);
+        Query existing(db, R"(SELECT e.subject_rid, e.rid, r.body
+            FROM evidence e JOIN record r ON r.rid=e.rid
+            WHERE e.kind='chromaprint/1' ORDER BY e.rid ASC)");
+        while (existing.next()) {
+            const auto body = musicdata::decodeRecord(existing.bytes(2), CatalogueBatch::maxRecordBytes);
+            const auto *val = musicdata::member(body, "value");
+            const auto *alg = musicdata::get<std::uint64_t>(musicdata::member(val, "algorithm"));
+            const auto *dur = musicdata::get<std::uint64_t>(musicdata::member(val, "duration_ms"));
+            const auto *fp = musicdata::get<musicdata::Bytes>(musicdata::member(val, "fingerprint"));
+            if (alg && dur && fp && *dur > 0 && fp->size() >= 4 && fp->size() % 4 == 0) {
+                upsertChromaprintIndex(db, existing.integer(0), existing.integer(1),
+                    static_cast<std::uint32_t>(*alg), *dur, musicdata::ByteView(*fp));
+            }
+        }
+    }
     db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     tx.commit();
 }
@@ -556,6 +614,7 @@ void initializeCoreSchema(const Database &db, std::string_view generation, std::
     for (const auto *definition : adHocFileSchema) db.exec(definition);
     for (const auto *definition : exactContentIdentitySchema) db.exec(definition);
     for (const auto *definition : adHocContentProofSchema) db.exec(definition);
+    for (const auto *definition : chromaprintMatchSchema) db.exec(definition);
     db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     write(db, "INSERT INTO core_meta VALUES(1,?1,?2,?3,0)", generation, listener, origin);
     write(db, "INSERT INTO identity(public_id,required_kind) VALUES(?1,'listener'),(?2,'origin')", listener, origin);
@@ -4359,6 +4418,170 @@ CoreResult<std::vector<CoreStore::LocalChromaprintCandidate>> CoreStore::localFi
                     fileId, nativePath, std::string(adHoc.text(2)),
                     adHoc.integer(3), adHoc.integer(4) != 0, true});
             }
+        }
+        return result;
+    });
+}
+
+CoreResult<std::vector<CoreStore::IndexedChromaprint>> CoreStore::indexedChromaprints(
+    std::optional<std::string_view> fileFilter) const
+{
+    return storeResult([&] {
+        std::vector<IndexedChromaprint> result;
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < chromaprintMatchSchemaVersion) return result;
+        if (fileFilter) checkIdentity(*fileFilter, "file");
+        std::optional<Transaction> snapshot;
+        if (db->writable) snapshot.emplace(db->sql, false);
+
+        Query rows(db->sql, R"(SELECT fi.public_id, ei.public_id, ci.algorithm, ci.duration_ms, ci.fingerprint,
+                COALESCE(
+                    (SELECT c.recording FROM ops_file_placement p
+                        JOIN ops_file_capture c ON c.file_rid=p.file_rid AND c.version=p.version
+                        WHERE p.file_rid=ci.file_rid AND p.present=1
+                          AND NOT EXISTS (SELECT 1 FROM ops_file_root_unavailable u WHERE u.root=p.root)),
+                    (SELECT a.recording FROM ops_adhoc_file a WHERE a.file_rid=ci.file_rid),
+                    '')
+            FROM ops_chromaprint_index ci
+            JOIN identity fi ON fi.rid=ci.file_rid
+            JOIN identity ei ON ei.rid=ci.evidence_rid
+            ORDER BY fi.public_id)");
+        while (rows.next()) {
+            const std::string fileId(rows.text(0));
+            const std::string recordingId(rows.text(5));
+            if (recordingId.empty()) continue;
+            if (fileFilter && fileId != *fileFilter) continue;
+            const auto fpView = rows.bytes(4);
+            result.push_back(IndexedChromaprint{
+                fileId, std::string(rows.text(1)), recordingId,
+                static_cast<std::uint32_t>(rows.integer(2)),
+                static_cast<std::uint64_t>(rows.integer(3)),
+                musicdata::Bytes(fpView.begin(), fpView.end())});
+        }
+        return result;
+    });
+}
+
+CoreResult<std::vector<CoreStore::IndexedChromaprint>> CoreStore::chromaprintLshCandidates(
+    std::string_view fileId, unsigned limit) const
+{
+    return storeResult([&] {
+        std::vector<IndexedChromaprint> result;
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < chromaprintMatchSchemaVersion) return result;
+        checkIdentity(fileId, "file");
+        if (limit == 0 || limit > 256) limit = 64;
+        std::optional<Transaction> snapshot;
+        if (db->writable) snapshot.emplace(db->sql, false);
+
+        const auto fileRid = identityRow(db->sql, fileId);
+        if (!fileRid) return result;
+
+        Query rows(db->sql, R"(SELECT fi.public_id, ei.public_id, ci.algorithm, ci.duration_ms, ci.fingerprint,
+                COALESCE(
+                    (SELECT c.recording FROM ops_file_placement p
+                        JOIN ops_file_capture c ON c.file_rid=p.file_rid AND c.version=p.version
+                        WHERE p.file_rid=ci.file_rid AND p.present=1
+                          AND NOT EXISTS (SELECT 1 FROM ops_file_root_unavailable u WHERE u.root=p.root)),
+                    (SELECT a.recording FROM ops_adhoc_file a WHERE a.file_rid=ci.file_rid),
+                    '')
+            FROM (
+                SELECT b2.file_rid, COUNT(*) AS hits
+                FROM ops_chromaprint_band b1
+                JOIN ops_chromaprint_band b2 ON b2.band=b1.band AND b2.hash=b1.hash
+                WHERE b1.file_rid=?1 AND b2.file_rid<>?1
+                GROUP BY b2.file_rid
+                HAVING hits>=2
+                ORDER BY hits DESC, b2.file_rid ASC
+                LIMIT ?2
+            ) cand
+            JOIN ops_chromaprint_index ci ON ci.file_rid=cand.file_rid
+            JOIN identity fi ON fi.rid=ci.file_rid
+            JOIN identity ei ON ei.rid=ci.evidence_rid)",
+            *fileRid, static_cast<RowId>(limit));
+        while (rows.next()) {
+            const std::string recordingId(rows.text(5));
+            if (recordingId.empty()) continue;
+            const auto fpView = rows.bytes(4);
+            result.push_back(IndexedChromaprint{
+                std::string(rows.text(0)), std::string(rows.text(1)), recordingId,
+                static_cast<std::uint32_t>(rows.integer(2)),
+                static_cast<std::uint64_t>(rows.integer(3)),
+                musicdata::Bytes(fpView.begin(), fpView.end())});
+        }
+        return result;
+    });
+}
+
+CoreResult<std::vector<CoreStore::AudioMatchSummary>> CoreStore::audioMatchLinks(
+    std::optional<std::string_view> stateFilter) const
+{
+    return storeResult([&] {
+        std::vector<AudioMatchSummary> result;
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        db->requireAssertions();
+        std::optional<Transaction> snapshot;
+        if (db->writable) snapshot.emplace(db->sql, false);
+
+        Query rows(db->sql, R"(SELECT fi.public_id, ti.public_id, li.public_id, l.state, r.body
+            FROM link_head h
+            JOIN link l ON l.rid=h.rid
+            JOIN link_key k ON k.k=l.k
+            JOIN identity li ON li.rid=l.rid
+            JOIN identity fi ON fi.rid=k.from_rid
+            JOIN identity ti ON ti.rid=k.to_rid
+            JOIN record r ON r.rid=l.rid
+            WHERE k.relation='same-as' AND k.to_rid IS NOT NULL
+            ORDER BY fi.public_id, ti.public_id, li.public_id)");
+        while (rows.next()) {
+            const std::string state(rows.text(3));
+            if (stateFilter && !stateFilter->empty() && *stateFilter != "all" && state != *stateFilter)
+                continue;
+            const auto body = musicdata::decodeRecord(rows.bytes(4), CatalogueBatch::maxRecordBytes);
+            const auto rule = musicdata::textMember(body, "rule");
+
+            std::string matchEvidenceId;
+            std::string fileA, fileB;
+            std::uint32_t score = 0;
+            std::uint64_t overlapMs = 0;
+            std::int64_t offsetMs = 0;
+            bool citesAudioMatch = false;
+
+            const auto inspectEvidence = [&](std::string_view evId) {
+                Query evRow(db->sql, R"(SELECT e.kind, r.body FROM identity i
+                    JOIN evidence e ON e.rid=i.rid JOIN record r ON r.rid=e.rid
+                    WHERE i.public_id=?1)", evId);
+                if (!evRow.next() || evRow.text(0) != "audio-match/1") return false;
+                const auto evBody = musicdata::decodeRecord(evRow.bytes(1), CatalogueBatch::maxRecordBytes);
+                const auto *val = musicdata::member(evBody, "value");
+                if (!val) return false;
+                matchEvidenceId = std::string(evId);
+                fileA = std::string(musicdata::textMember(evBody, "subject"));
+                fileB = std::string(musicdata::textMember(*val, "other"));
+                if (const auto *s = musicdata::get<std::uint64_t>(musicdata::member(val, "score")))
+                    score = static_cast<std::uint32_t>(*s);
+                if (const auto *ov = musicdata::get<std::uint64_t>(musicdata::member(val, "overlap_ms")))
+                    overlapMs = *ov;
+                if (const auto *off = musicdata::get<std::uint64_t>(musicdata::member(val, "offset_ms")))
+                    offsetMs = static_cast<std::int64_t>(*off);
+                else if (const auto *neg = musicdata::get<musicdata::Negative>(musicdata::member(val, "offset_ms")))
+                    offsetMs = -static_cast<std::int64_t>(neg->argument) - 1;
+                return true;
+            };
+
+            for (const auto &cite : musicdata::items(musicdata::member(body, "cites"))) {
+                if (inspectEvidence(musicdata::asText(cite))) {
+                    citesAudioMatch = true;
+                    break;
+                }
+            }
+            if (!citesAudioMatch && rule != localAudioMatchRule) continue;
+
+            result.push_back(AudioMatchSummary{
+                std::string(rows.text(0)), std::string(rows.text(1)),
+                std::move(fileA), std::move(fileB),
+                std::string(rows.text(2)), std::move(matchEvidenceId),
+                state, std::string(rule), score, overlapMs, offsetMs});
         }
         return result;
     });

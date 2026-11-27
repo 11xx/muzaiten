@@ -539,6 +539,35 @@ public:
     CoreResult<std::vector<LocalChromaprintCandidate>> localFilesForFingerprinting(
         std::optional<std::string_view> fileFilter = std::nullopt,
         std::optional<std::string_view> pathFilter = std::nullopt) const;
+
+    struct IndexedChromaprint {
+        std::string fileId;
+        std::string evidenceId;
+        std::string recordingId;
+        std::uint32_t algorithm = 2;
+        std::uint64_t durationMs = 0;
+        musicdata::Bytes fingerprint;
+    };
+    CoreResult<std::vector<IndexedChromaprint>> indexedChromaprints(
+        std::optional<std::string_view> fileFilter = std::nullopt) const;
+    CoreResult<std::vector<IndexedChromaprint>> chromaprintLshCandidates(
+        std::string_view fileId, unsigned limit = 64) const;
+
+    struct AudioMatchSummary {
+        std::string recordingA;
+        std::string recordingB;
+        std::string fileA;
+        std::string fileB;
+        std::string linkId;
+        std::string evidenceId;
+        std::string state;
+        std::string rule;
+        std::uint32_t score = 0;
+        std::uint64_t overlapMs = 0;
+        std::int64_t offsetMs = 0;
+    };
+    CoreResult<std::vector<AudioMatchSummary>> audioMatchLinks(
+        std::optional<std::string_view> stateFilter = std::nullopt) const;
     CoreResult<std::vector<std::string>> localPathsForContentProof(
         std::string_view wholeSha256,
         std::optional<std::tuple<std::string_view, std::int64_t, std::int64_t>> pcmKey = std::nullopt) const;

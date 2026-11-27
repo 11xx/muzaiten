@@ -420,6 +420,8 @@ def test_private_derived_privacy(directory):
             with sqlite3.connect(core_db) as db:
                 with db:
                     db.execute("UPDATE link SET private_rid=NULL")
+                    db.execute("DROP TABLE IF EXISTS ops_chromaprint_band")
+                    db.execute("DROP TABLE IF EXISTS ops_chromaprint_index")
                     db.execute("DROP TABLE IF EXISTS ops_adhoc_content")
                     db.execute("DROP TABLE IF EXISTS ops_binding_content_work")
                     db.execute("DROP TABLE IF EXISTS ops_binding_content_match_policy")
@@ -431,10 +433,10 @@ def test_private_derived_privacy(directory):
                     db.execute("PRAGMA user_version=20")
                     assert db.execute("SELECT private_derived, private_rid FROM link").fetchall() == [(1, None)]
                 db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            # Reopening via a writer command upgrades schema 20 -> 26 and backfills link.private_rid.
+            # Reopening via a writer command upgrades schema 20 -> 27 and backfills link.private_rid.
             command(env, "genre-alias", "set", "backfill-probe", "backfill-canonical")
             with sqlite3.connect(f"{core_db.as_uri()}?mode=ro", uri=True) as db:
-                assert db.execute("PRAGMA user_version").fetchone() == (26,)
+                assert db.execute("PRAGMA user_version").fetchone() == (27,)
                 assert db.execute(
                     "SELECT l.private_derived, i.public_id FROM link l LEFT JOIN identity i ON i.rid=l.private_rid"
                 ).fetchall() == [(1, rec)]

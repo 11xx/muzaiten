@@ -294,6 +294,40 @@ struct AdmitFileChromaprint {
     std::int64_t at = 0;
 };
 
+inline constexpr std::string_view localAudioMatchRule = "org.muzaiten.local-audio-match/1";
+inline constexpr std::string_view chromaprintBerMethod = "org.muzaiten.chromaprint-ber/1";
+
+struct AdmitAudioMatch {
+    std::string subjectFile;
+    std::string otherFile;
+    std::string subjectFingerprintEvidence;
+    std::string otherFingerprintEvidence;
+    std::string method = std::string(chromaprintBerMethod);
+    std::uint32_t score = 0;
+    std::uint64_t overlapMs = 0;
+    std::int64_t offsetMs = 0;
+    bool allowAutoLink = true;
+    std::int64_t at = 0;
+};
+
+struct AudioMatchOutcome {
+    std::string evidenceId;
+    std::optional<std::string> linkId = {};
+    std::string disposition;
+    std::string recordingFrom;
+    std::string recordingTo;
+
+    bool operator==(const AudioMatchOutcome &) const = default;
+};
+
+struct ResolveAudioMatch {
+    enum class Decision { Accept, Reject, Retract };
+    std::string recordingA;
+    std::string recordingB;
+    Decision decision = Decision::Accept;
+    std::int64_t at = 0;
+};
+
 struct CoreCommand {
     // For an annotation this is also the portable edit TypeID. Other
     // commands use an independent, opaque client ID.
@@ -301,7 +335,7 @@ struct CoreCommand {
     std::variant<AdmitCatalogue, SetOriginTrust, EditAnnotation, AdmitObservation,
         BeginFileScan, UpdateFilePlacements, CompleteFileCapture, DeferFileCapture, FinishFileScan, ApplyFileBindings, StageFileBindingRestore,
         EditLocalRating, ChangeRatingIntent, ResolveRatingDifference, SplitRatingBinding, PlaylistCommand, QueueCommand, EditRadioAnnotations,
-        ProposeListingLink, ReconcileLegacyIdentities, AdmitAdHocLocalFile, AdmitFileChromaprint> body;
+        ProposeListingLink, ReconcileLegacyIdentities, AdmitAdHocLocalFile, AdmitFileChromaprint, AdmitAudioMatch, ResolveAudioMatch> body;
     std::optional<std::uint64_t> expectedFrontier;
 };
 
@@ -344,6 +378,7 @@ struct CoreCommandOutcome {
     std::vector<std::string> occurrenceIds = {};
     std::optional<LinkProposalOutcome> linkProposal = {};
     std::optional<std::string> evidenceId = {};
+    std::optional<AudioMatchOutcome> audioMatch = {};
     bool playlistChanged = false; // live notification, excluded from receipts
     bool queueSnapshotsChanged = false;
     bool queueChanged = false; // live notification, excluded from receipts

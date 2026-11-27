@@ -31,7 +31,26 @@ inline constexpr int fileLocatorIndexSchemaVersion = 23;
 inline constexpr int adHocFileSchemaVersion = 24;
 inline constexpr int exactContentIdentitySchemaVersion = 25;
 inline constexpr int adHocContentProofSchemaVersion = 26;
-inline constexpr int schemaVersion = adHocContentProofSchemaVersion;
+inline constexpr int chromaprintMatchSchemaVersion = 27;
+inline constexpr int schemaVersion = chromaprintMatchSchemaVersion;
+
+inline constexpr const char *chromaprintMatchSchema[] = {
+    R"(CREATE TABLE ops_chromaprint_index(
+        file_rid INTEGER PRIMARY KEY REFERENCES identity(rid),
+        evidence_rid INTEGER NOT NULL REFERENCES evidence(rid),
+        algorithm INTEGER NOT NULL,
+        duration_ms INTEGER NOT NULL CHECK(duration_ms>0),
+        frames INTEGER NOT NULL CHECK(frames>0),
+        fingerprint BLOB NOT NULL
+    ))",
+    R"(CREATE TABLE ops_chromaprint_band(
+        band INTEGER NOT NULL,
+        hash INTEGER NOT NULL,
+        file_rid INTEGER NOT NULL REFERENCES ops_chromaprint_index(file_rid) ON DELETE CASCADE,
+        PRIMARY KEY(band,hash,file_rid)
+    ) WITHOUT ROWID)",
+    "CREATE INDEX ops_chromaprint_band_file ON ops_chromaprint_band(file_rid)",
+};
 
 inline constexpr const char *adHocContentProofSchema[] = {
     R"(CREATE TABLE ops_adhoc_content(

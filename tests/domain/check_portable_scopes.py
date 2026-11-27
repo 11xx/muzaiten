@@ -263,7 +263,7 @@ def upgrade(tmp):
     cli(env, "export", "history", listener, history_export)
     assert old_history in dump(history_export)
     with sqlite3.connect(f"{dbpath.as_uri()}?mode=ro", uri=True) as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (26,)
+        assert db.execute("PRAGMA user_version").fetchone() == (27,)
         assert db.execute("SELECT * FROM ops_portable_inert WHERE kind='ext'").fetchall() == inert
         assert db.execute("SELECT count(*) FROM ops_portable_extension_source").fetchone() == (3,)
         assert db.execute("SELECT hex(scope) FROM ops_portable_scope WHERE carrier='mhm'").fetchall() == [("A0",)]

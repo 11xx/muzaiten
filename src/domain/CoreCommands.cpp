@@ -363,7 +363,7 @@ enum class HashedAct : std::uint8_t { Observation = 1, FileScan = 2, FilePlaceme
     FileCapture = 5, DeferCapture = 6, FinishScan = 7, FileBindings = 8, FileContent = 9, CompleteBindingWalk = 10, BindingRestore = 11,
     LocalRating = 12, RatingIntent = 13, RatingDifference = 14, RatingSplit = 15, Playlist = 16, Queue = 17, RadioAnnotation = 18, ProposeListingLink = 19,
     FileRootCapture = 20, RootFilePlacements = 21, RootRereadPlacements = 22, ReconcileLegacyIdentities = 23, AdHocFile = 24,
-    FileChromaprint = 25 };
+    FileChromaprint = 25, AudioMatch = 26, ResolveAudioMatch = 27 };
 
 class CommandFingerprint {
 public:
@@ -632,6 +632,32 @@ Bytes fingerprint(const AdmitFileChromaprint &command)
     return body.result(HashedAct::FileChromaprint);
 }
 
+Bytes fingerprint(const AdmitAudioMatch &command)
+{
+    CommandFingerprint body;
+    body.add(QByteArrayView(command.subjectFile));
+    body.add(QByteArrayView(command.otherFile));
+    body.add(QByteArrayView(command.subjectFingerprintEvidence));
+    body.add(QByteArrayView(command.otherFingerprintEvidence));
+    body.add(QByteArrayView(command.method));
+    body.add(static_cast<std::uint64_t>(command.score));
+    body.add(command.overlapMs);
+    body.add(static_cast<std::uint64_t>(command.offsetMs));
+    body.add(command.allowAutoLink);
+    body.add(static_cast<std::uint64_t>(command.at));
+    return body.result(HashedAct::AudioMatch);
+}
+
+Bytes fingerprint(const ResolveAudioMatch &command)
+{
+    CommandFingerprint body;
+    body.add(QByteArrayView(command.recordingA));
+    body.add(QByteArrayView(command.recordingB));
+    body.add(static_cast<std::uint64_t>(command.decision));
+    body.add(static_cast<std::uint64_t>(command.at));
+    return body.result(HashedAct::ResolveAudioMatch);
+}
+
 Bytes fingerprint(const UpdateFilePlacements &command)
 {
     CommandFingerprint body;
@@ -772,6 +798,15 @@ Bytes encodeOutcome(const CoreCommandOutcome &outcome)
     }
     if (outcome.evidenceId)
         setMember(body, "evidence-id", stringValue(*outcome.evidenceId));
+    if (const auto &match = outcome.audioMatch) {
+        auto value = object();
+        setMember(value, "evidence", stringValue(match->evidenceId));
+        if (match->linkId) setMember(value, "link", stringValue(*match->linkId));
+        setMember(value, "disposition", stringValue(match->disposition));
+        setMember(value, "from", stringValue(match->recordingFrom));
+        setMember(value, "to", stringValue(match->recordingTo));
+        setMember(body, "audio-match", std::move(value));
+    }
     return encodeRecord(body);
 }
 
@@ -886,6 +921,22 @@ CoreCommandOutcome previousOutcome(const Query &row)
         if (prefix(evidenceId) != "evidence")
             fail(CoreErrorCode::Storage, "Invalid Core evidence receipt");
         outcome.evidenceId = std::string(evidenceId);
+    }
+    if (const auto *value = member(body, "audio-match")) {
+        const auto ev = textMember(*value, "evidence");
+        const auto disp = textMember(*value, "disposition");
+        const auto from = textMember(*value, "from");
+        const auto to = textMember(*value, "to");
+        if (prefix(ev) != "evidence" || disp.empty())
+            fail(CoreErrorCode::Storage, "Invalid Core audio match receipt");
+        std::optional<std::string> linkId;
+        if (const auto link = textMember(*value, "link"); !link.empty()) {
+            if (prefix(link) != "link")
+                fail(CoreErrorCode::Storage, "Invalid Core audio match link receipt");
+            linkId = std::string(link);
+        }
+        outcome.audioMatch = AudioMatchOutcome{
+            std::string(ev), std::move(linkId), std::string(disp), std::string(from), std::string(to)};
     }
     return outcome;
 }
@@ -1775,8 +1826,13 @@ CoreCommandOutcome admitFileChromaprint(const Database &db, const AdmitFileChrom
             const auto *fp = get<Bytes>(member(val, "fingerprint"));
             if (alg && *alg == command.algorithm && dur && *dur == command.durationMs
                 && fp && *fp == command.fingerprint) {
+                const std::string existingId(existing.text(0));
+                if (const auto existingRid = identityRow(db, existingId)) {
+                    upsertChromaprintIndex(db, fileRid, *existingRid, command.algorithm, command.durationMs,
+                        ByteView(command.fingerprint));
+                }
                 CoreCommandOutcome outcome{readInstallation(db).frontier, false, false, {}};
-                outcome.evidenceId = std::string(existing.text(0));
+                outcome.evidenceId = existingId;
                 return outcome;
             }
         }
@@ -1806,9 +1862,401 @@ CoreCommandOutcome admitFileChromaprint(const Database &db, const AdmitFileChrom
     const auto encoded = encodeRecord(body);
     const std::array<CatalogueRecord, 1> records{{{Evidence, encoded}}};
     commit = acceptCatalogue(db, {{Carrier::Mlb, installation.writerOrigin, {}, {}}, records}, cancelled);
+    if (const auto evRid = identityRow(db, evidenceId)) {
+        upsertChromaprintIndex(db, fileRid, *evRid, command.algorithm, command.durationMs,
+            ByteView(command.fingerprint));
+    }
     CoreCommandOutcome outcome{commit.frontier, commit.changed, false, {}};
     outcome.evidenceId = evidenceId;
     return outcome;
+}
+
+struct ActiveLocalFileInfo {
+    RowId fileRid = 0;
+    std::string recording;
+};
+
+std::optional<ActiveLocalFileInfo> lookupActiveLocalFile(const Database &db, std::string_view fileId)
+{
+    Query managed(db, R"(SELECT i.rid, c.recording
+        FROM identity i
+        JOIN ops_file_placement p ON p.file_rid=i.rid
+        JOIN ops_file_capture c ON c.file_rid=p.file_rid AND c.version=p.version
+        WHERE i.public_id=?1 AND p.present=1)", fileId);
+    if (managed.next()) {
+        return ActiveLocalFileInfo{managed.integer(0), std::string(managed.text(1))};
+    }
+    if (Query(db, "SELECT 1 FROM sqlite_master WHERE name='ops_adhoc_file'").next()) {
+        Query adHoc(db, R"(SELECT i.rid, a.recording
+            FROM identity i
+            JOIN ops_adhoc_file a ON a.file_rid=i.rid
+            WHERE i.public_id=?1)", fileId);
+        if (adHoc.next()) {
+            return ActiveLocalFileInfo{adHoc.integer(0), std::string(adHoc.text(1))};
+        }
+    }
+    return std::nullopt;
+}
+
+struct StoredChromaprintProof {
+    std::uint64_t durationMs = 0;
+    std::size_t frameCount = 0;
+};
+
+std::optional<StoredChromaprintProof> verifyChromaprintEvidence(
+    const Database &db, RowId fileRid, std::string_view evidenceId)
+{
+    Query row(db, R"(SELECT r.body FROM identity i
+        JOIN evidence e ON e.rid=i.rid
+        JOIN record r ON r.rid=e.rid
+        WHERE i.public_id=?1 AND e.subject_rid=?2 AND e.kind='chromaprint/1')", evidenceId, fileRid);
+    if (!row.next()) return std::nullopt;
+    const auto body = decodeRecord(row.bytes(0), CatalogueBatch::maxRecordBytes);
+    const auto *val = member(body, "value");
+    const auto *dur = get<std::uint64_t>(member(val, "duration_ms"));
+    const auto *fp = get<Bytes>(member(val, "fingerprint"));
+    if (!dur || *dur == 0 || !fp || fp->size() < 4 || fp->size() % 4 != 0) return std::nullopt;
+    return StoredChromaprintProof{*dur, fp->size() / 4};
+}
+
+std::string normalizeComparisonText(std::string_view input)
+{
+    return QString::fromUtf8(input.data(), static_cast<qsizetype>(input.size()))
+        .simplified().toCaseFolded().toStdString();
+}
+
+struct RecordingGuardMetadata {
+    std::string title;
+    std::string performer;
+    std::set<std::string> mbids;
+    std::set<std::string> isrcs;
+};
+
+RecordingGuardMetadata readRecordingGuardMetadata(const Database &db, std::string_view recordingId, GraphBudget &budget)
+{
+    RecordingGuardMetadata meta;
+    const auto group = readCanonical(db, AliasRelation::SameAs, recordingId, GraphTrust{}, budget);
+    for (const auto &memberId : group.members) {
+        const auto rid = identityRow(db, memberId);
+        if (!rid) continue;
+        Query ids(db, R"(SELECT k.to_term FROM link_key k
+            WHERE k.from_rid=?1 AND k.relation='identified-by' AND k.state=3 AND k.to_term IS NOT NULL)", *rid);
+        while (ids.next()) {
+            const auto term = ids.text(0);
+            if (term.starts_with("musicbrainz-recording:")) meta.mbids.emplace(term);
+            else if (term.starts_with("isrc:")) meta.isrcs.emplace(term);
+        }
+        if (meta.title.empty() || meta.performer.empty()) {
+            Query ev(db, R"(SELECT r.body FROM evidence e JOIN record r ON r.rid=e.rid
+                WHERE e.subject_rid=?1 AND e.kind IN ('private-metadata/1','catalogue-metadata/1')
+                ORDER BY e.rid DESC LIMIT 4)", *rid);
+            while (ev.next() && (meta.title.empty() || meta.performer.empty())) {
+                const auto body = decodeRecord(ev.bytes(0), CatalogueBatch::maxRecordBytes);
+                const auto *fields = member(member(body, "value"), "fields");
+                if (!fields) continue;
+                if (meta.title.empty()) {
+                    const auto title = textMember(*fields, "title");
+                    if (!title.empty()) meta.title = normalizeComparisonText(title);
+                }
+                if (meta.performer.empty()) {
+                    for (const auto &credit : items(member(fields, "credits"))) {
+                        const auto name = textMember(credit, "name");
+                        if (!name.empty()) {
+                            meta.performer = normalizeComparisonText(name);
+                            break;
+                        }
+                    }
+                    if (meta.performer.empty()) {
+                        const auto *ext = member(member(member(body, "value"), "extensions"), "org.muzaiten.file-tags");
+                        const auto *tags = member(ext, "tags");
+                        for (const auto key : {"ARTIST", "ALBUMARTIST"}) {
+                            for (const auto &entry : items(member(tags, key))) {
+                                const auto name = asText(entry);
+                                if (!name.empty()) {
+                                    meta.performer = normalizeComparisonText(name);
+                                    break;
+                                }
+                            }
+                            if (!meta.performer.empty()) break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return meta;
+}
+
+bool disjointNonEmpty(const std::set<std::string> &left, const std::set<std::string> &right)
+{
+    if (left.empty() || right.empty()) return false;
+    for (const auto &item : left) {
+        if (right.contains(item)) return false;
+    }
+    return true;
+}
+
+CoreCommandOutcome admitAudioMatch(const Database &db, const AdmitAudioMatch &command,
+    const std::function<bool()> &cancelled, CatalogueCommit &commit)
+{
+    checkIdentity(command.subjectFile, "file");
+    checkIdentity(command.otherFile, "file");
+    checkIdentity(command.subjectFingerprintEvidence, "evidence");
+    checkIdentity(command.otherFingerprintEvidence, "evidence");
+    if (command.subjectFile == command.otherFile || command.score > 10000
+        || command.overlapMs == 0 || command.at < 0 || !isKindName(command.method))
+        fail(CoreErrorCode::Rejected, "Invalid audio match command");
+
+    const auto subjectInfo = lookupActiveLocalFile(db, command.subjectFile);
+    const auto otherInfo = lookupActiveLocalFile(db, command.otherFile);
+    if (!subjectInfo || !otherInfo)
+        fail(CoreErrorCode::Unheld, "Audio match files must be active local files");
+
+    const auto subjectFp = verifyChromaprintEvidence(db, subjectInfo->fileRid, command.subjectFingerprintEvidence);
+    const auto otherFp = verifyChromaprintEvidence(db, otherInfo->fileRid, command.otherFingerprintEvidence);
+    if (!subjectFp || !otherFp)
+        fail(CoreErrorCode::Rejected, "Audio match requires valid chromaprint/1 evidence on both files");
+
+    const auto installation = readInstallation(db);
+    const auto atMs = command.at > 0
+        ? command.at
+        : std::max<std::int64_t>(0, QDateTime::currentMSecsSinceEpoch());
+
+    std::string evidenceId;
+    bool needEvidence = true;
+    {
+        Query existing(db, R"(SELECT i.public_id, r.body
+            FROM evidence e
+            JOIN identity i ON i.rid=e.rid
+            JOIN record r ON r.rid=e.rid
+            WHERE e.subject_rid=?1 AND e.kind='audio-match/1'
+            ORDER BY e.rid DESC)", subjectInfo->fileRid);
+        while (existing.next()) {
+            checkCancelled(cancelled);
+            const auto body = decodeRecord(existing.bytes(1), CatalogueBatch::maxRecordBytes);
+            const auto *val = member(body, "value");
+            if (!val) continue;
+            const auto other = textMember(*val, "other");
+            const auto method = textMember(*val, "method");
+            const auto *score = get<std::uint64_t>(member(val, "score"));
+            const auto *overlap = get<std::uint64_t>(member(val, "overlap_ms"));
+            std::int64_t offset = 0;
+            bool hasOffset = false;
+            if (const auto *pos = get<std::uint64_t>(member(val, "offset_ms"))) {
+                offset = static_cast<std::int64_t>(*pos);
+                hasOffset = true;
+            } else if (const auto *neg = get<Negative>(member(val, "offset_ms"))) {
+                offset = -static_cast<std::int64_t>(neg->argument) - 1;
+                hasOffset = true;
+            }
+            if (other == command.otherFile && method == command.method
+                && score && *score == command.score && overlap && *overlap == command.overlapMs
+                && hasOffset && offset == command.offsetMs) {
+                evidenceId = std::string(existing.text(0));
+                needEvidence = false;
+                break;
+            }
+        }
+    }
+
+    std::vector<Bytes> encodedRecords;
+    std::vector<CatalogueRecord> records;
+    if (needEvidence) {
+        evidenceId = mintUnused(db, "evidence");
+        auto val = object();
+        setMember(val, "other", stringValue(command.otherFile));
+        setMember(val, "method", stringValue(command.method));
+        setMember(val, "score", Value{static_cast<std::uint64_t>(command.score)});
+        setMember(val, "overlap_ms", Value{command.overlapMs});
+        setMember(val, "offset_ms", signedInteger(command.offsetMs));
+
+        auto body = object();
+        setMember(body, "id", stringValue(evidenceId));
+        setMember(body, "subject", stringValue(command.subjectFile));
+        setMember(body, "kind", stringValue("audio-match/1"));
+        setMember(body, "method", stringValue("derived"));
+        setMember(body, "at", signedInteger(atMs));
+        setMember(body, "origin", stringValue(installation.writerOrigin));
+        setMember(body, "attribution", object());
+        setMember(body, "value", std::move(val));
+        checkRecordShape(Evidence, body, Carrier::Mlb, ValueProfile::Muzaiten);
+        checkSemanticRecord(Evidence, body);
+        encodedRecords.push_back(encodeRecord(body));
+    }
+
+    const std::string recA = subjectInfo->recording;
+    const std::string recB = otherInfo->recording;
+    const auto [fromRec, toRec] = std::minmax(recA, recB);
+
+    std::string disposition = "evidence-only";
+    std::optional<std::string> linkId;
+    if (recA == recB) {
+        disposition = "already-unified";
+    } else {
+        GraphBudget budget(cancelled);
+        const auto group = readCanonical(db, AliasRelation::SameAs, fromRec, GraphTrust{}, budget);
+        if (std::ranges::binary_search(group.members, toRec)) {
+            disposition = "already-unified";
+        } else {
+            const LinkKey key{fromRec, "same-as", EntityTarget{toRec}};
+            bool blocked = false;
+            bool hasCandidate = false;
+            std::vector<std::string> candidateParents;
+            if (const auto keyRow = exactLinkKey(db, key)) {
+                for (const auto &head : storedHeads(db, {Link, *keyRow}, budget)) {
+                    if (head.state == "rejected" || head.state == "retracted" || head.state == "disputed") {
+                        blocked = true;
+                        break;
+                    }
+                    if (head.state == "candidate") {
+                        hasCandidate = true;
+                        candidateParents.push_back(head.id);
+                    }
+                }
+            }
+            if (blocked) {
+                disposition = "blocked";
+            } else {
+                const std::uint64_t shorterDur = std::min(subjectFp->durationMs, otherFp->durationMs);
+                const std::uint64_t longerDur = std::max(subjectFp->durationMs, otherFp->durationMs);
+                const bool durationClose = (longerDur - shorterDur) <= std::max<std::uint64_t>(3000, shorterDur / 50);
+
+                constexpr double frameDurationMs = (4096.0 / 3.0) * 1000.0 / 11025.0;
+                const std::size_t shorterFrames = std::min(subjectFp->frameCount, otherFp->frameCount);
+                const auto expectedSpanMs = static_cast<std::uint64_t>(
+                    static_cast<double>(shorterFrames) * frameDurationMs);
+                const bool overlapStrong = command.overlapMs >= 3000
+                    && command.overlapMs * 100 >= expectedSpanMs * 90;
+                const bool offsetSmall = std::llabs(command.offsetMs) <= 1500;
+
+                const auto metaA = readRecordingGuardMetadata(db, fromRec, budget);
+                const auto metaB = readRecordingGuardMetadata(db, toRec, budget);
+                const bool idConflict = disjointNonEmpty(metaA.mbids, metaB.mbids)
+                    || disjointNonEmpty(metaA.isrcs, metaB.isrcs);
+                const bool titleConflict = !metaA.title.empty() && !metaB.title.empty() && metaA.title != metaB.title;
+                const bool performerConflict = !metaA.performer.empty() && !metaB.performer.empty()
+                    && metaA.performer != metaB.performer;
+
+                const bool highConfidence = command.allowAutoLink && command.score >= 9500
+                    && durationClose && overlapStrong && offsetSmall
+                    && !idConflict && !titleConflict && !performerConflict;
+                const bool mediumCandidate = command.score >= 8500 && command.overlapMs >= 3000;
+
+                if (highConfidence || (mediumCandidate && !hasCandidate)) {
+                    const auto mintedLink = mintUnused(db, "link");
+                    std::ranges::sort(candidateParents);
+                    std::vector<std::string> cites{
+                        evidenceId, command.subjectFingerprintEvidence, command.otherFingerprintEvidence};
+                    std::ranges::sort(cites);
+                    auto dup = std::ranges::unique(cites);
+                    cites.erase(dup.begin(), dup.end());
+
+                    auto link = object();
+                    setMember(link, "id", stringValue(mintedLink));
+                    setMember(link, "origin", stringValue(installation.writerOrigin));
+                    setMember(link, "from", stringValue(fromRec));
+                    setMember(link, "relation", stringValue("same-as"));
+                    setMember(link, "to", stringValue(toRec));
+                    setMember(link, "rule", stringValue(localAudioMatchRule));
+                    setMember(link, "state", stringValue(highConfidence ? "accepted" : "candidate"));
+                    setMember(link, "at", signedInteger(atMs));
+                    setMember(link, "supersedes", idArray(highConfidence ? candidateParents : std::vector<std::string>{}));
+                    setMember(link, "cites", idArray(cites));
+                    checkRecordShape(Link, link, Carrier::Mlb, ValueProfile::Muzaiten);
+                    checkSemanticRecord(Link, link);
+                    encodedRecords.push_back(encodeRecord(link));
+                    linkId = mintedLink;
+                    disposition = highConfidence ? "auto-accepted" : "candidate";
+                } else if (mediumCandidate && hasCandidate) {
+                    disposition = "candidate";
+                }
+            }
+        }
+    }
+
+    records.reserve(encodedRecords.size());
+    std::size_t idx = 0;
+    if (needEvidence) {
+        records.push_back({Evidence, encodedRecords[idx++]});
+    }
+    if (linkId) {
+        records.push_back({Link, encodedRecords[idx++]});
+    }
+
+    if (!records.empty()) {
+        commit = acceptCatalogue(db, {{Carrier::Mlb, installation.writerOrigin, {}, {}}, records}, cancelled);
+    } else {
+        commit = {installation.frontier, false, {}, {}};
+    }
+
+    CoreCommandOutcome outcome{commit.frontier, commit.changed, false, {}};
+    if (linkId) outcome.revisions.push_back(*linkId);
+    outcome.audioMatch = AudioMatchOutcome{evidenceId, linkId, disposition, fromRec, toRec};
+    return outcome;
+}
+
+CoreCommandOutcome resolveAudioMatch(const Database &db, const ResolveAudioMatch &command,
+    const std::function<bool()> &cancelled, CatalogueCommit &commit)
+{
+    checkIdentity(command.recordingA, "recording");
+    checkIdentity(command.recordingB, "recording");
+    if (command.recordingA == command.recordingB || command.at < 0)
+        fail(CoreErrorCode::Rejected, "Invalid audio match resolution");
+    const auto [fromRec, toRec] = std::minmax(command.recordingA, command.recordingB);
+    if (!identityRow(db, fromRec) || !identityRow(db, toRec))
+        fail(CoreErrorCode::Unheld, "Recording is not held");
+
+    GraphBudget budget(cancelled);
+    const LinkKey key{fromRec, "same-as", EntityTarget{toRec}};
+    std::vector<std::string> parents;
+    bool hasAccepted = false;
+    bool hasCandidate = false;
+    if (const auto keyRow = exactLinkKey(db, key)) {
+        for (const auto &head : storedHeads(db, {Link, *keyRow}, budget)) {
+            parents.push_back(head.id);
+            if (head.state == "accepted") hasAccepted = true;
+            if (head.state == "candidate") hasCandidate = true;
+        }
+    }
+    std::ranges::sort(parents);
+
+    std::string_view nextState;
+    switch (command.decision) {
+    case ResolveAudioMatch::Decision::Accept:
+        nextState = "accepted";
+        break;
+    case ResolveAudioMatch::Decision::Reject:
+        if (!hasCandidate && parents.empty())
+            fail(CoreErrorCode::Rejected, "No candidate audio match link to reject");
+        nextState = "rejected";
+        break;
+    case ResolveAudioMatch::Decision::Retract:
+        if (!hasAccepted)
+            fail(CoreErrorCode::Rejected, "No accepted audio match link to retract");
+        nextState = "retracted";
+        break;
+    }
+
+    const auto installation = readInstallation(db);
+    const auto linkId = mintUnused(db, "link");
+    const auto atMs = command.at > 0
+        ? command.at
+        : std::max<std::int64_t>(0, QDateTime::currentMSecsSinceEpoch());
+    auto link = object();
+    setMember(link, "id", stringValue(linkId));
+    setMember(link, "origin", stringValue(installation.writerOrigin));
+    setMember(link, "from", stringValue(fromRec));
+    setMember(link, "relation", stringValue("same-as"));
+    setMember(link, "to", stringValue(toRec));
+    setMember(link, "state", stringValue(nextState));
+    setMember(link, "at", signedInteger(atMs));
+    setMember(link, "supersedes", idArray(parents));
+    checkRecordShape(Link, link, Carrier::Mlb, ValueProfile::Muzaiten);
+    checkSemanticRecord(Link, link);
+    const auto encoded = encodeRecord(link);
+    const std::array<CatalogueRecord, 1> records{{{Link, encoded}}};
+    commit = acceptCatalogue(db, {{Carrier::Mlb, installation.writerOrigin, {}, {}}, records}, cancelled);
+    return {commit.frontier, commit.changed, false, {linkId}};
 }
 
 }
@@ -2030,6 +2478,8 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
     const auto *reconcile = std::get_if<ReconcileLegacyIdentities>(&command.body);
     const auto *adHoc = std::get_if<AdmitAdHocLocalFile>(&command.body);
     const auto *chromaprint = std::get_if<AdmitFileChromaprint>(&command.body);
+    const auto *audioMatch = std::get_if<AdmitAudioMatch>(&command.body);
+    const auto *resolveMatch = std::get_if<ResolveAudioMatch>(&command.body);
     const std::string_view kind = edit ? "annotation" : trust ? "trust" : "catalogue";
 
     auto act = object();
@@ -2240,6 +2690,10 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         body = fingerprint(*adHoc);
     } else if (chromaprint) {
         body = fingerprint(*chromaprint);
+    } else if (audioMatch) {
+        body = fingerprint(*audioMatch);
+    } else if (resolveMatch) {
+        body = fingerprint(*resolveMatch);
     } else {
         if (trust->decision != UserTrust::Grant && trust->decision != UserTrust::Revoke)
             fail(CoreErrorCode::Rejected, "Invalid Core trust decision");
@@ -2259,6 +2713,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
             if (bool(outcome.bindings) != bool(bindings) || bool(outcome.fileCapture) != bool(capture) || bool(outcome.observation) != bool(observation) || bool(outcome.fileScan) != bool(scan)
                 || bool(outcome.linkProposal) != bool(proposeLink) || bool(outcome.adHocFile) != bool(adHoc)
                 || bool(outcome.evidenceId) != bool(chromaprint)
+                || bool(outcome.audioMatch) != bool(audioMatch)
                 || outcome.filePlacements.size() != (placements ? placements->files.size() : 0))
                 fail(CoreErrorCode::Storage, "Core receipt result does not match the command");
             if (edit && !local) {
@@ -2361,6 +2816,10 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         outcome = admitAdHocLocalFile(db, *adHoc, cancelled, commit);
     } else if (chromaprint) {
         outcome = admitFileChromaprint(db, *chromaprint, cancelled, commit);
+    } else if (audioMatch) {
+        outcome = admitAudioMatch(db, *audioMatch, cancelled, commit);
+    } else if (resolveMatch) {
+        outcome = resolveAudioMatch(db, *resolveMatch, cancelled, commit);
     } else {
         commit = changeUserTrust(db, trust->origin, trust->decision, cancelled);
         outcome = {commit.frontier, commit.changed, false, {}};
@@ -2372,14 +2831,16 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
             return textMember(decoded, "kind") == "rating-context/1";
         });
     if (!bindings) {
-        if ((batch && !ratingContextOnly) || observation || trust || capture || split || proposeLink || reconcile)
+        if ((batch && !ratingContextOnly) || observation || trust || capture || split || proposeLink || reconcile
+            || audioMatch || resolveMatch)
             queueBindingChanges(db, commit.invalidation);
         if (placements)
             for (const auto &file : commit.changedLocalFiles) queueBindingFile(db, file);
     }
     outcome.catalogueChanged = capture || defer || commit.changedFileRoot
         || ((placements || bindings) && outcome.changed)
-        || ((radio || split || (batch && !ratingContextOnly) || trust || observation || proposeLink || reconcile) && commit.changed);
+        || ((radio || split || (batch && !ratingContextOnly) || trust || observation || proposeLink || reconcile
+            || audioMatch || resolveMatch) && commit.changed);
     if (outcome.catalogueChanged)
         db.exec("UPDATE ops_catalogue_revision SET revision=revision+1 WHERE singleton=1");
     const auto result = encodeOutcome(outcome);

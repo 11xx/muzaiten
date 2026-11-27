@@ -1198,6 +1198,16 @@ set_tests_properties(test_core_chromaprint_evidence PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITENCTL_BINARY=$<TARGET_FILE:muzaitenctl>;MDM_CONFORM_BINARY=$<TARGET_FILE:mdm-conform>"
     TIMEOUT 120)
 
+add_executable(test_core_local_audio_match test_core_local_audio_match.cpp)
+target_include_directories(test_core_local_audio_match PRIVATE ../src)
+target_link_libraries(test_core_local_audio_match PRIVATE muzaiten_app muzaiten_ui_app muzaiten_audio_fingerprint Qt6::Test PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET})
+target_compile_features(test_core_local_audio_match PRIVATE cxx_std_26)
+add_dependencies(test_core_local_audio_match muzaitenctl mdm-conform)
+add_test(NAME test_core_local_audio_match COMMAND test_core_local_audio_match)
+set_tests_properties(test_core_local_audio_match PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITENCTL_BINARY=$<TARGET_FILE:muzaitenctl>;MDM_CONFORM_BINARY=$<TARGET_FILE:mdm-conform>"
+    TIMEOUT 120)
+
 add_executable(test_radio_jit test_radio_jit.cpp)
 target_include_directories(test_radio_jit PRIVATE ../src)
 target_link_libraries(test_radio_jit PRIVATE muzaiten_app muzaiten_ui_app Qt6::Test)

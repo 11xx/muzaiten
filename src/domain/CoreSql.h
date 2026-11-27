@@ -211,5 +211,7 @@ bool adHocContentMatches(const RetiredAdHocFile &retired, const binding::AdHocCo
 void appendAdHocSameAsLink(const Database &db, AdmitCatalogue &batch, std::string_view origin, std::int64_t at,
     std::string_view firstRecording, std::string_view secondRecording, std::string_view rule,
     std::string_view firstEvidence, std::string_view secondEvidence);
+void upsertChromaprintIndex(const Database &db, RowId fileRid, RowId evidenceRid,
+    std::uint32_t algorithm, std::uint64_t durationMs, musicdata::ByteView fingerprint);
 
 }
