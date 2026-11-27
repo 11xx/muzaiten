@@ -4587,6 +4587,149 @@ CoreResult<std::vector<CoreStore::AudioMatchSummary>> CoreStore::audioMatchLinks
     });
 }
 
+CoreResult<CoreStore::AuthorityStatus> CoreStore::authorityStatus() const
+{
+    return storeResult([&] {
+        AuthorityStatus status;
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        db->requireAssertions();
+        std::optional<Transaction> snapshot;
+        if (db->writable) snapshot.emplace(db->sql, false);
+
+        Query evRows(db->sql, R"(SELECT r.body FROM evidence e JOIN record r ON r.rid=e.rid
+            WHERE e.kind='authority-resolution/1')");
+        while (evRows.next()) {
+            const auto body = musicdata::decodeRecord(evRows.bytes(0), CatalogueBatch::maxRecordBytes);
+            const auto *val = musicdata::member(body, "value");
+            const auto outcome = val ? musicdata::textMember(*val, "outcome") : std::string_view{};
+            if (outcome == "same") ++status.resolvedSame;
+            else if (outcome == "redirect") ++status.resolvedRedirect;
+            else if (outcome == "not-found") ++status.resolvedNotFound;
+            else if (outcome == "unavailable") ++status.resolvedUnavailable;
+        }
+        if (db->version >= chromaprintMatchSchemaVersion) {
+            Query fpCount(db->sql, "SELECT count(*) FROM ops_chromaprint_index");
+            if (fpCount.next()) status.fingerprintedFiles = static_cast<std::size_t>(fpCount.integer(0));
+        }
+        // Count candidate links minted by acoustIdLookupRule.
+        {
+            Query rows(db->sql, R"(SELECT r.body FROM link_head h
+                JOIN link l ON l.rid=h.rid JOIN record r ON r.rid=l.rid
+                WHERE l.state='candidate')");
+            while (rows.next()) {
+                const auto body = musicdata::decodeRecord(rows.bytes(0), CatalogueBatch::maxRecordBytes);
+                if (musicdata::textMember(body, "rule") == acoustIdLookupRule) ++status.candidateAcoustIdLinks;
+            }
+        }
+        if (db->version >= scannerSourceSchemaVersion) {
+            Query roots(db->sql, R"(SELECT r.absolute_path FROM ops_file_root r
+                WHERE NOT EXISTS (SELECT 1 FROM ops_file_root_unavailable u WHERE u.root=r.root)
+                ORDER BY r.absolute_path)");
+            while (roots.next()) status.enabledRoots.emplace_back(roots.text(0));
+        }
+        const auto pending = checkedResult(pendingAuthorityRecordingKeys(10000));
+        status.pendingRecordingMbids = pending.size();
+        return status;
+    });
+}
+
+CoreResult<std::vector<std::string>> CoreStore::pendingAuthorityRecordingKeys(unsigned limit) const
+{
+    return storeResult([&] {
+        std::vector<std::string> result;
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        db->requireAssertions();
+        if (limit == 0 || limit > 10000) limit = 100;
+        std::optional<Transaction> snapshot;
+        if (db->writable) snapshot.emplace(db->sql, false);
+
+        std::set<std::string> keys;
+        Query linked(db->sql, R"(SELECT DISTINCT to_term FROM link_key
+            WHERE relation='identified-by' AND state IN (1,3)
+              AND to_term >= 'musicbrainz-recording:' AND to_term < 'musicbrainz-recording;'
+            ORDER BY to_term)");
+        while (linked.next()) {
+            const auto normalized = musicdata::normalizeIdentifier(linked.text(0), true);
+            if (normalized && normalized->starts_with("musicbrainz-recording:"))
+                keys.insert(*normalized);
+        }
+        if (db->version >= bindingSchemaVersion) {
+            Query members(db->sql, R"(SELECT DISTINCT key FROM ops_binding_member
+                WHERE current=1 AND key >= 'musicbrainz-recording:' AND key < 'musicbrainz-recording;'
+                ORDER BY key)");
+            while (members.next()) {
+                const auto normalized = musicdata::normalizeIdentifier(members.text(0), true);
+                if (normalized && normalized->starts_with("musicbrainz-recording:"))
+                    keys.insert(*normalized);
+            }
+        }
+
+        for (const auto &key : keys) {
+            if (result.size() >= limit) break;
+            std::string authorityId;
+            try {
+                authorityId = musicdata::TypeId::forAuthorityRecord(key).format();
+            } catch (const musicdata::CodecError &) {
+                continue;
+            }
+            bool settled = false;
+            if (const auto authRid = identityRow(db->sql, authorityId)) {
+                Query ev(db->sql, R"(SELECT r.body FROM evidence e JOIN record r ON r.rid=e.rid
+                    WHERE e.subject_rid=?1 AND e.kind='authority-resolution/1')", *authRid);
+                while (ev.next()) {
+                    const auto body = musicdata::decodeRecord(ev.bytes(0), CatalogueBatch::maxRecordBytes);
+                    const auto *val = musicdata::member(body, "value");
+                    const auto outcome = val ? musicdata::textMember(*val, "outcome") : std::string_view{};
+                    if (outcome == "same" || outcome == "redirect" || outcome == "not-found") {
+                        settled = true;
+                        break;
+                    }
+                }
+            }
+            if (!settled) result.push_back(key);
+        }
+        return result;
+    });
+}
+
+CoreResult<std::vector<CoreStore::IndexedChromaprint>> CoreStore::filesPendingAcoustIdLookup(
+    std::optional<std::string_view> fileFilter, unsigned limit) const
+{
+    return storeResult([&] {
+        std::vector<IndexedChromaprint> result;
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < chromaprintMatchSchemaVersion) return result;
+        if (limit == 0 || limit > 1000) limit = 100;
+        const auto all = checkedResult(indexedChromaprints(fileFilter));
+        std::optional<Transaction> snapshot;
+        if (db->writable) snapshot.emplace(db->sql, false);
+        GraphBudget budget;
+        for (const auto &entry : all) {
+            if (result.size() >= limit) break;
+            if (fileFilter) {
+                result.push_back(entry);
+                continue;
+            }
+            const auto group = readCanonical(db->sql, AliasRelation::SameAs, entry.recordingId, GraphTrust{}, budget);
+            bool hasAcceptedMbid = false;
+            for (const auto &memberId : group.members) {
+                const auto rid = identityRow(db->sql, memberId);
+                if (!rid) continue;
+                Query check(db->sql, R"(SELECT 1 FROM link_key
+                    WHERE from_rid=?1 AND relation='identified-by' AND state=3
+                      AND to_term >= 'musicbrainz-recording:' AND to_term < 'musicbrainz-recording;'
+                    LIMIT 1)", *rid);
+                if (check.next()) {
+                    hasAcceptedMbid = true;
+                    break;
+                }
+            }
+            if (!hasAcceptedMbid) result.push_back(entry);
+        }
+        return result;
+    });
+}
+
 CoreResult<std::vector<std::string>> CoreStore::localPathsForContentProof(
     std::string_view wholeSha256,
     std::optional<std::tuple<std::string_view, std::int64_t, std::int64_t>> pcmKey) const

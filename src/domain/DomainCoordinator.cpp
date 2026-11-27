@@ -354,6 +354,43 @@ std::size_t boundedBytes(const CoreCommand &command)
         if (resolve->recordingA == resolve->recordingB || resolve->at < 0)
             detail::fail(CoreErrorCode::Rejected, "Invalid audio match resolution command");
         return 1 + resolve->recordingA.size() + resolve->recordingB.size();
+    } else if (const auto *auth = std::get_if<AdmitAuthorityResolution>(&command.body)) {
+        boundedCoordinate(auth->requested);
+        boundedCoordinate(auth->outcome);
+        if (auth->resolved) boundedCoordinate(*auth->resolved);
+        if (auth->at < 0)
+            detail::fail(CoreErrorCode::Rejected, "Invalid authority resolution timestamp");
+        std::size_t bytes = 1 + auth->requested.size() + auth->outcome.size();
+        if (auth->resolved) bytes += auth->resolved->size();
+        if (const auto &meta = auth->metadata) {
+            if (meta->title) {
+                if (meta->title->size() > 4096)
+                    detail::fail(CoreErrorCode::ResourceRefused, "Authority metadata title is too large");
+                bytes += meta->title->size();
+            }
+            if (meta->isrcs.size() > 64)
+                detail::fail(CoreErrorCode::ResourceRefused, "Authority metadata has too many ISRCs");
+            for (const auto &isrc : meta->isrcs) {
+                boundedCoordinate(isrc);
+                bytes += isrc.size();
+            }
+        }
+        return bytes;
+    } else if (const auto *acoust = std::get_if<AdmitAcoustIdCandidates>(&command.body)) {
+        boundedCoordinate(acoust->file);
+        if (acoust->at < 0 || (acoust->acoustIdTracks.empty() && acoust->recordingMbids.empty())
+            || acoust->acoustIdTracks.size() > 32 || acoust->recordingMbids.size() > 32)
+            detail::fail(CoreErrorCode::Rejected, "Invalid AcoustID candidate command");
+        std::size_t bytes = 1 + acoust->file.size();
+        for (const auto &id : acoust->acoustIdTracks) {
+            boundedCoordinate(id);
+            bytes += id.size();
+        }
+        for (const auto &id : acoust->recordingMbids) {
+            boundedCoordinate(id);
+            bytes += id.size();
+        }
+        return bytes;
     } else {
         boundedCoordinate(std::get<SetOriginTrust>(command.body).origin);
     }
@@ -732,7 +769,9 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CoreComm
         || std::holds_alternative<SplitRatingBinding>(command.body) || std::holds_alternative<ProposeListingLink>(command.body)
         || std::holds_alternative<ReconcileLegacyIdentities>(command.body)
         || std::holds_alternative<AdmitAudioMatch>(command.body)
-        || std::holds_alternative<ResolveAudioMatch>(command.body);
+        || std::holds_alternative<ResolveAudioMatch>(command.body)
+        || std::holds_alternative<AdmitAuthorityResolution>(command.body)
+        || std::holds_alternative<AdmitAcoustIdCandidates>(command.body);
     const bool affectsRatings = std::holds_alternative<EditLocalRating>(command.body)
         || (std::holds_alternative<EditAnnotation>(command.body)
             && std::holds_alternative<RatingEdit>(std::get<EditAnnotation>(command.body).value));

@@ -778,10 +778,11 @@ bool replacement(const Database &db, RowId file, const Query &old, const Complet
     const bool hasWhole = hasPriorProof && !proof.null(0) && command.content && command.content->whole()
         && proof.text(0) == command.content->whole()->sha256;
     const bool comparePcm = hasPriorProof && !proof.null(1) && command.content && command.content->pcm();
-    bool sameAudio = comparePcm && proof.text(1) == command.content->pcm()->sha256
+    const bool samePcm = comparePcm && proof.text(1) == command.content->pcm()->sha256
         && proof.integer(2) == command.content->pcm()->sampleRate
         && static_cast<std::uint64_t>(proof.integer(3)) == command.content->pcm()->frames;
-    if (comparePcm && !sameAudio) return true;
+    if (comparePcm && !samePcm) return true;
+    bool sameAudioProof = false;
     if (command.content && command.content->audio()
         && Query(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ops_binding_audio_proof'").next()) {
         Query priorAudio(db, R"(SELECT audio_basis,audio_digest,rate,frames,channels,bit_depth
@@ -795,10 +796,10 @@ bool replacement(const Database &db, RowId file, const Query &old, const Complet
                 && priorAudio.integer(4) == nowAudio.channels
                 && priorAudio.integer(5) == nowAudio.bitDepth;
             if (!matchedAudio) return true;
-            sameAudio = true;
+            sameAudioProof = true;
         }
     }
-    const bool samePcm = sameAudio;
+    const bool sameAudio = samePcm || sameAudioProof;
 
     const auto *duration = get<std::uint64_t>(member(comparison, "duration"));
     const auto measured = static_cast<std::uint64_t>(command.tags.duration);
@@ -819,7 +820,7 @@ bool replacement(const Database &db, RowId file, const Query &old, const Complet
     const bool retired = retiredScannerBinding(db, command.target.handle.file);
     if (sameArchive) {
         const bool described = !textMember(recording, "title").empty() || recordingMbid(recording).has_value();
-        return retired && !hasWhole && !(samePcm && described);
+        return retired && !hasWhole && !(sameAudio && described);
     }
     const auto prior = capturedFields(db, decodeRecord(old.bytes(8)), old.text(1), command.target.handle.file);
     const auto oldMbid = recordingMbid(prior), newMbid = recordingMbid(recording);
@@ -827,7 +828,7 @@ bool replacement(const Database &db, RowId file, const Query &old, const Complet
     const auto oldTitle = textMember(prior, "title"), newTitle = textMember(recording, "title");
     const bool sameMbid = oldMbid && oldMbid == newMbid;
     if (retired)
-        return !hasWhole && !(samePcm && (sameMbid || (!oldTitle.empty() && oldTitle == newTitle)));
+        return !hasWhole && !(sameAudio && (sameMbid || (!oldTitle.empty() && oldTitle == newTitle)));
     const bool replacedInode = hasPriorProof && !proof.null(4) && !proof.null(5)
         && (proof.text(4) != std::to_string(command.witness.device)
             || proof.text(5) != std::to_string(command.witness.inode));

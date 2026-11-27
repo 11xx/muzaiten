@@ -363,7 +363,7 @@ enum class HashedAct : std::uint8_t { Observation = 1, FileScan = 2, FilePlaceme
     FileCapture = 5, DeferCapture = 6, FinishScan = 7, FileBindings = 8, FileContent = 9, CompleteBindingWalk = 10, BindingRestore = 11,
     LocalRating = 12, RatingIntent = 13, RatingDifference = 14, RatingSplit = 15, Playlist = 16, Queue = 17, RadioAnnotation = 18, ProposeListingLink = 19,
     FileRootCapture = 20, RootFilePlacements = 21, RootRereadPlacements = 22, ReconcileLegacyIdentities = 23, AdHocFile = 24,
-    FileChromaprint = 25, AudioMatch = 26, ResolveAudioMatch = 27 };
+    FileChromaprint = 25, AudioMatch = 26, ResolveAudioMatch = 27, AuthorityResolution = 28, AcoustIdCandidates = 29 };
 
 class CommandFingerprint {
 public:
@@ -658,6 +658,38 @@ Bytes fingerprint(const ResolveAudioMatch &command)
     return body.result(HashedAct::ResolveAudioMatch);
 }
 
+Bytes fingerprint(const AdmitAuthorityResolution &command)
+{
+    CommandFingerprint body;
+    body.add(QByteArrayView(command.requested));
+    body.add(QByteArrayView(command.outcome));
+    body.add(command.resolved.has_value());
+    if (command.resolved) body.add(QByteArrayView(*command.resolved));
+    body.add(command.metadata.has_value());
+    if (const auto &meta = command.metadata) {
+        body.add(meta->title.has_value());
+        if (meta->title) body.add(QByteArrayView(*meta->title));
+        body.add(meta->durationMs.has_value());
+        if (meta->durationMs) body.add(*meta->durationMs);
+        body.add(meta->isrcs.size());
+        for (const auto &isrc : meta->isrcs) body.add(QByteArrayView(isrc));
+    }
+    body.add(static_cast<std::uint64_t>(command.at));
+    return body.result(HashedAct::AuthorityResolution);
+}
+
+Bytes fingerprint(const AdmitAcoustIdCandidates &command)
+{
+    CommandFingerprint body;
+    body.add(QByteArrayView(command.file));
+    body.add(command.acoustIdTracks.size());
+    for (const auto &id : command.acoustIdTracks) body.add(QByteArrayView(id));
+    body.add(command.recordingMbids.size());
+    for (const auto &mbid : command.recordingMbids) body.add(QByteArrayView(mbid));
+    body.add(static_cast<std::uint64_t>(command.at));
+    return body.result(HashedAct::AcoustIdCandidates);
+}
+
 Bytes fingerprint(const UpdateFilePlacements &command)
 {
     CommandFingerprint body;
@@ -807,6 +839,17 @@ Bytes encodeOutcome(const CoreCommandOutcome &outcome)
         setMember(value, "to", stringValue(match->recordingTo));
         setMember(body, "audio-match", std::move(value));
     }
+    if (const auto &auth = outcome.authorityResolution) {
+        auto value = object();
+        setMember(value, "requested-entity", stringValue(auth->requestedEntity));
+        if (auth->resolvedEntity) setMember(value, "resolved-entity", stringValue(*auth->resolvedEntity));
+        setMember(value, "evidence", stringValue(auth->evidenceId));
+        if (auth->linkId) setMember(value, "link", stringValue(*auth->linkId));
+        if (auth->redirectLinkId) setMember(value, "redirect-link", stringValue(*auth->redirectLinkId));
+        if (auth->metadataEvidenceId) setMember(value, "metadata-evidence", stringValue(*auth->metadataEvidenceId));
+        setMember(value, "outcome", stringValue(auth->outcome));
+        setMember(body, "authority-resolution", std::move(value));
+    }
     return encodeRecord(body);
 }
 
@@ -937,6 +980,21 @@ CoreCommandOutcome previousOutcome(const Query &row)
         }
         outcome.audioMatch = AudioMatchOutcome{
             std::string(ev), std::move(linkId), std::string(disp), std::string(from), std::string(to)};
+    }
+    if (const auto *value = member(body, "authority-resolution")) {
+        const auto reqEnt = textMember(*value, "requested-entity");
+        const auto ev = textMember(*value, "evidence");
+        const auto out = textMember(*value, "outcome");
+        if (prefix(reqEnt) != "recording" || prefix(ev) != "evidence" || out.empty())
+            fail(CoreErrorCode::Storage, "Invalid Core authority resolution receipt");
+        std::optional<std::string> resEnt, linkId, redirectLinkId, metaEvId;
+        if (const auto v = textMember(*value, "resolved-entity"); !v.empty()) resEnt = std::string(v);
+        if (const auto v = textMember(*value, "link"); !v.empty()) linkId = std::string(v);
+        if (const auto v = textMember(*value, "redirect-link"); !v.empty()) redirectLinkId = std::string(v);
+        if (const auto v = textMember(*value, "metadata-evidence"); !v.empty()) metaEvId = std::string(v);
+        outcome.authorityResolution = AuthorityResolutionOutcome{
+            std::string(reqEnt), std::move(resEnt), std::string(ev),
+            std::move(linkId), std::move(redirectLinkId), std::move(metaEvId), std::string(out)};
     }
     return outcome;
 }
@@ -2259,6 +2317,386 @@ CoreCommandOutcome resolveAudioMatch(const Database &db, const ResolveAudioMatch
     return {commit.frontier, commit.changed, false, {linkId}};
 }
 
+bool isValidCanonicalUuid(std::string_view value)
+{
+    if (value.size() != 36 || value == "00000000-0000-0000-0000-000000000000") return false;
+    for (std::size_t i = 0; i < value.size(); ++i) {
+        const char ch = value[i];
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (ch != '-') return false;
+        } else if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+CoreCommandOutcome admitAuthorityResolution(const Database &db, const AdmitAuthorityResolution &command,
+    const std::function<bool()> &cancelled, CatalogueCommit &commit)
+{
+    const auto normalizedReq = normalizeIdentifier(command.requested, false);
+    if (!normalizedReq || *normalizedReq != command.requested
+        || !command.requested.starts_with("musicbrainz-recording:") || command.at < 0) {
+        fail(CoreErrorCode::Rejected, "Invalid MusicBrainz recording authority key");
+    }
+    const bool isSame = command.outcome == "same";
+    const bool isRedirect = command.outcome == "redirect";
+    const bool isNegative = command.outcome == "not-found" || command.outcome == "unavailable";
+    if (!isSame && !isRedirect && !isNegative) {
+        fail(CoreErrorCode::Rejected, "Invalid authority resolution outcome");
+    }
+    if (isSame) {
+        if (!command.resolved || *command.resolved != command.requested) {
+            fail(CoreErrorCode::Rejected, "Authority same outcome requires resolved == requested");
+        }
+    } else if (isRedirect) {
+        if (!command.resolved || *command.resolved == command.requested) {
+            fail(CoreErrorCode::Rejected, "Authority redirect outcome requires a distinct resolved key");
+        }
+        const auto normalizedRes = normalizeIdentifier(*command.resolved, false);
+        if (!normalizedRes || *normalizedRes != *command.resolved
+            || !command.resolved->starts_with("musicbrainz-recording:")) {
+            fail(CoreErrorCode::Rejected, "Authority redirect target must be canonical in musicbrainz-recording");
+        }
+    } else if (command.resolved) {
+        fail(CoreErrorCode::Rejected, "Authority negative outcome must omit resolved");
+    }
+
+    const auto installation = readInstallation(db);
+    const auto atMs = command.at > 0
+        ? command.at
+        : std::max<std::int64_t>(0, QDateTime::currentMSecsSinceEpoch());
+    const std::string requestedEntity = TypeId::forAuthorityRecord(command.requested).format();
+    std::optional<std::string> resolvedEntity;
+    if (isRedirect) {
+        resolvedEntity = TypeId::forAuthorityRecord(*command.resolved).format();
+    }
+
+    GraphBudget budget(cancelled);
+    std::vector<std::pair<RecordKind, Bytes>> pendingRecords;
+    std::set<std::string> emittedEntities;
+
+    const auto ensureRecordingEntity = [&](const std::string &entityId, const AuthorityRecordingMetadata *meta) {
+        if (identityRow(db, entityId) || !emittedEntities.insert(entityId).second) return;
+        auto rec = object();
+        setMember(rec, "id", stringValue(entityId));
+        if (meta) {
+            if (meta->title && !meta->title->empty()) {
+                setMember(rec, "title", stringValue(*meta->title));
+            }
+            if (meta->durationMs && *meta->durationMs > 0) {
+                setMember(rec, "duration_ms", Value{*meta->durationMs});
+            }
+        }
+        checkRecordShape(Recording, rec, Carrier::Mlb, ValueProfile::Muzaiten);
+        checkSemanticRecord(Recording, rec);
+        pendingRecords.emplace_back(Recording, encodeRecord(rec));
+    };
+
+    const auto ensureAuthorityEvidence = [&](const std::string &entityId, const std::string &reqKey,
+        std::string_view outName, const std::optional<std::string> &resKey) -> std::string {
+        if (const auto entityRid = identityRow(db, entityId)) {
+            Query existing(db, R"(SELECT i.public_id, r.body FROM evidence e
+                JOIN identity i ON i.rid=e.rid JOIN record r ON r.rid=e.rid
+                WHERE e.subject_rid=?1 AND e.kind='authority-resolution/1'
+                ORDER BY e.rid DESC)", *entityRid);
+            while (existing.next()) {
+                checkCancelled(cancelled);
+                const auto body = decodeRecord(existing.bytes(1), CatalogueBatch::maxRecordBytes);
+                const auto *val = member(body, "value");
+                if (!val) continue;
+                if (textMember(*val, "requested") != reqKey || textMember(*val, "outcome") != outName) continue;
+                const auto *existingRes = get<std::string>(member(val, "resolved"));
+                if (resKey ? (existingRes && *existingRes == *resKey) : !existingRes) {
+                    return std::string(existing.text(0));
+                }
+            }
+        }
+        const std::string evId = mintUnused(db, "evidence");
+        auto val = object();
+        setMember(val, "requested", stringValue(reqKey));
+        setMember(val, "outcome", stringValue(outName));
+        if (resKey) setMember(val, "resolved", stringValue(*resKey));
+
+        auto attr = object();
+        setMember(attr, "scope", stringValue("public"));
+        setMember(attr, "key", stringValue(reqKey));
+
+        auto body = object();
+        setMember(body, "id", stringValue(evId));
+        setMember(body, "subject", stringValue(entityId));
+        setMember(body, "kind", stringValue("authority-resolution/1"));
+        setMember(body, "method", stringValue("observed"));
+        setMember(body, "at", signedInteger(atMs));
+        setMember(body, "origin", stringValue(installation.writerOrigin));
+        setMember(body, "attribution", std::move(attr));
+        setMember(body, "value", std::move(val));
+        checkRecordShape(Evidence, body, Carrier::Mlb, ValueProfile::Muzaiten);
+        checkSemanticRecord(Evidence, body);
+        pendingRecords.emplace_back(Evidence, encodeRecord(body));
+        return evId;
+    };
+
+    const auto ensureIdentifiedByLink = [&](const std::string &entityId, const std::string &targetKey,
+        const std::string &citesEvidenceId) -> std::optional<std::string> {
+        const LinkKey key{entityId, "identified-by", LiteralTarget{targetKey}};
+        std::vector<std::string> parents;
+        if (const auto keyRow = exactLinkKey(db, key)) {
+            for (const auto &head : storedHeads(db, {Link, *keyRow}, budget)) {
+                if (head.state == "accepted") return head.id;
+                if (head.state == "rejected" || head.state == "retracted" || head.state == "disputed") {
+                    return std::nullopt;
+                }
+                parents.push_back(head.id);
+            }
+        }
+        std::ranges::sort(parents);
+        const std::string linkId = mintUnused(db, "link");
+        auto link = object();
+        setMember(link, "id", stringValue(linkId));
+        setMember(link, "origin", stringValue(installation.writerOrigin));
+        setMember(link, "from", stringValue(entityId));
+        setMember(link, "relation", stringValue("identified-by"));
+        setMember(link, "to", stringValue(targetKey));
+        setMember(link, "rule", stringValue(authorityResolverRule));
+        setMember(link, "state", stringValue("accepted"));
+        setMember(link, "at", signedInteger(atMs));
+        setMember(link, "supersedes", idArray(parents));
+        setMember(link, "cites", idArray(std::array{citesEvidenceId}));
+        checkRecordShape(Link, link, Carrier::Mlb, ValueProfile::Muzaiten);
+        checkSemanticRecord(Link, link);
+        pendingRecords.emplace_back(Link, encodeRecord(link));
+        return linkId;
+    };
+
+    const auto ensureCatalogueMetadata = [&](const std::string &entityId, const std::string &targetKey,
+        const AuthorityRecordingMetadata &meta) -> std::optional<std::string> {
+        auto fields = object();
+        if (meta.title && !meta.title->empty()) {
+            setMember(fields, "title", stringValue(*meta.title));
+        }
+        if (meta.durationMs && *meta.durationMs > 0) {
+            setMember(fields, "duration_ms", Value{*meta.durationMs});
+        }
+        std::set<std::string> isrcs;
+        for (const auto &raw : meta.isrcs) {
+            if (const auto canonical = normalizeIdentifier(raw, false);
+                canonical && canonical->starts_with("isrc:")) {
+                isrcs.insert(*canonical);
+            }
+        }
+        if (!isrcs.empty()) {
+            setMember(fields, "identifiers", idArray(isrcs));
+        }
+        if (std::get<Value::Map>(fields.data).empty()) return std::nullopt;
+
+        const std::string uuidPart = targetKey.substr(std::string_view("musicbrainz-recording:").size());
+        auto val = object();
+        setMember(val, "service", stringValue("musicbrainz"));
+        setMember(val, "item", stringValue("recording"));
+        setMember(val, "key", stringValue(uuidPart));
+        setMember(val, "fields", std::move(fields));
+        const Bytes encodedVal = encodeRecord(val);
+
+        if (const auto entityRid = identityRow(db, entityId)) {
+            Query existing(db, R"(SELECT i.public_id, r.body FROM evidence e
+                JOIN identity i ON i.rid=e.rid JOIN record r ON r.rid=e.rid
+                WHERE e.subject_rid=?1 AND e.kind='catalogue-metadata/1'
+                ORDER BY e.rid DESC)", *entityRid);
+            while (existing.next()) {
+                checkCancelled(cancelled);
+                const auto body = decodeRecord(existing.bytes(1), CatalogueBatch::maxRecordBytes);
+                if (const auto *existingVal = member(body, "value");
+                    existingVal && encodeRecord(*existingVal) == encodedVal) {
+                    return std::string(existing.text(0));
+                }
+            }
+        }
+
+        const std::string metaEvId = mintUnused(db, "evidence");
+        auto attr = object();
+        setMember(attr, "scope", stringValue("public"));
+        setMember(attr, "key", stringValue(targetKey));
+
+        auto body = object();
+        setMember(body, "id", stringValue(metaEvId));
+        setMember(body, "subject", stringValue(entityId));
+        setMember(body, "kind", stringValue("catalogue-metadata/1"));
+        setMember(body, "method", stringValue("observed"));
+        setMember(body, "at", signedInteger(atMs));
+        setMember(body, "origin", stringValue(installation.writerOrigin));
+        setMember(body, "attribution", std::move(attr));
+        setMember(body, "value", std::move(val));
+        checkRecordShape(Evidence, body, Carrier::Mlb, ValueProfile::Muzaiten);
+        checkSemanticRecord(Evidence, body);
+        pendingRecords.emplace_back(Evidence, encodeRecord(body));
+        return metaEvId;
+    };
+
+    std::string evidenceId;
+    std::optional<std::string> linkId;
+    std::optional<std::string> redirectLinkId;
+    std::optional<std::string> metadataEvidenceId;
+
+    if (isSame) {
+        ensureRecordingEntity(requestedEntity, command.metadata ? &*command.metadata : nullptr);
+        evidenceId = ensureAuthorityEvidence(requestedEntity, command.requested, "same", command.resolved);
+        linkId = ensureIdentifiedByLink(requestedEntity, command.requested, evidenceId);
+        if (command.metadata) {
+            metadataEvidenceId = ensureCatalogueMetadata(requestedEntity, command.requested, *command.metadata);
+        }
+    } else if (isRedirect) {
+        ensureRecordingEntity(requestedEntity, nullptr);
+        ensureRecordingEntity(*resolvedEntity, command.metadata ? &*command.metadata : nullptr);
+        evidenceId = ensureAuthorityEvidence(requestedEntity, command.requested, "redirect", command.resolved);
+        const std::string resolvedEvId = ensureAuthorityEvidence(*resolvedEntity, *command.resolved, "same", command.resolved);
+        linkId = ensureIdentifiedByLink(*resolvedEntity, *command.resolved, resolvedEvId);
+        if (command.metadata) {
+            metadataEvidenceId = ensureCatalogueMetadata(*resolvedEntity, *command.resolved, *command.metadata);
+        }
+        const auto [fromRec, toRec] = std::minmax(requestedEntity, *resolvedEntity);
+        bool alreadyUnified = false;
+        if (identityRow(db, fromRec) && identityRow(db, toRec)) {
+            const auto group = readCanonical(db, AliasRelation::SameAs, fromRec, GraphTrust{}, budget);
+            alreadyUnified = std::ranges::binary_search(group.members, toRec);
+        }
+        if (!alreadyUnified) {
+            const LinkKey sameKey{fromRec, "same-as", EntityTarget{toRec}};
+            bool blocked = false;
+            std::vector<std::string> parents;
+            if (const auto keyRow = exactLinkKey(db, sameKey)) {
+                for (const auto &head : storedHeads(db, {Link, *keyRow}, budget)) {
+                    if (head.state == "rejected" || head.state == "retracted" || head.state == "disputed") {
+                        blocked = true;
+                        break;
+                    }
+                    parents.push_back(head.id);
+                }
+            }
+            if (!blocked) {
+                std::ranges::sort(parents);
+                std::vector<std::string> cites{evidenceId, resolvedEvId};
+                std::ranges::sort(cites);
+                auto dup = std::ranges::unique(cites);
+                cites.erase(dup.begin(), dup.end());
+                const std::string redirId = mintUnused(db, "link");
+                auto link = object();
+                setMember(link, "id", stringValue(redirId));
+                setMember(link, "origin", stringValue(installation.writerOrigin));
+                setMember(link, "from", stringValue(fromRec));
+                setMember(link, "relation", stringValue("same-as"));
+                setMember(link, "to", stringValue(toRec));
+                setMember(link, "rule", stringValue(authorityRedirectRule));
+                setMember(link, "state", stringValue("accepted"));
+                setMember(link, "at", signedInteger(atMs));
+                setMember(link, "supersedes", idArray(parents));
+                setMember(link, "cites", idArray(cites));
+                checkRecordShape(Link, link, Carrier::Mlb, ValueProfile::Muzaiten);
+                checkSemanticRecord(Link, link);
+                pendingRecords.emplace_back(Link, encodeRecord(link));
+                redirectLinkId = redirId;
+            }
+        }
+    } else {
+        ensureRecordingEntity(requestedEntity, nullptr);
+        evidenceId = ensureAuthorityEvidence(requestedEntity, command.requested, command.outcome, std::nullopt);
+    }
+
+    if (!pendingRecords.empty()) {
+        std::vector<CatalogueRecord> records;
+        records.reserve(pendingRecords.size());
+        for (const auto &[kind, bytes] : pendingRecords) {
+            records.push_back({kind, bytes});
+        }
+        commit = acceptCatalogue(db, {{Carrier::Mlb, installation.writerOrigin, {}, {}}, records}, cancelled);
+    } else {
+        commit = {installation.frontier, false, {}, {}};
+    }
+
+    if ((isSame || isRedirect) && Query(db, "SELECT 1 FROM sqlite_master WHERE name='ops_binding_work'").next()) {
+        write(db, "UPDATE ops_binding_work SET pending=1,reason='pending' WHERE scope='recording' AND subject=?1 AND pending<>1",
+            command.requested);
+        if (command.resolved && *command.resolved != command.requested) {
+            write(db, "UPDATE ops_binding_work SET pending=1,reason='pending' WHERE scope='recording' AND subject=?1 AND pending<>1",
+                *command.resolved);
+        }
+    }
+
+    CoreCommandOutcome outcome{commit.frontier, commit.changed, false, {}};
+    if (linkId) outcome.revisions.push_back(*linkId);
+    if (redirectLinkId) outcome.revisions.push_back(*redirectLinkId);
+    outcome.authorityResolution = AuthorityResolutionOutcome{
+        requestedEntity, std::move(resolvedEntity), std::move(evidenceId),
+        std::move(linkId), std::move(redirectLinkId), std::move(metadataEvidenceId), command.outcome};
+    return outcome;
+}
+
+CoreCommandOutcome admitAcoustIdCandidates(const Database &db, const AdmitAcoustIdCandidates &command,
+    const std::function<bool()> &cancelled, CatalogueCommit &commit)
+{
+    checkIdentity(command.file, "file");
+    if (command.at < 0) fail(CoreErrorCode::Rejected, "Invalid AcoustID candidate timestamp");
+    const auto fileInfo = lookupActiveLocalFile(db, command.file);
+    if (!fileInfo) fail(CoreErrorCode::Unheld, "AcoustID lookup target must be an active local file");
+
+    std::set<std::string> candidateKeys;
+    constexpr std::string_view acoustPrefix = "acoustid/track:";
+    for (const auto &entry : command.acoustIdTracks) {
+        if (!entry.starts_with(acoustPrefix) || !isValidCanonicalUuid(std::string_view(entry).substr(acoustPrefix.size()))) {
+            fail(CoreErrorCode::Rejected, "Invalid AcoustID track identifier");
+        }
+        candidateKeys.insert(entry);
+    }
+    for (const auto &entry : command.recordingMbids) {
+        const auto normalized = normalizeIdentifier(entry, false);
+        if (!normalized || *normalized != entry || !entry.starts_with("musicbrainz-recording:")) {
+            fail(CoreErrorCode::Rejected, "Invalid MusicBrainz recording candidate identifier");
+        }
+        candidateKeys.insert(entry);
+    }
+
+    const auto installation = readInstallation(db);
+    const auto atMs = command.at > 0
+        ? command.at
+        : std::max<std::int64_t>(0, QDateTime::currentMSecsSinceEpoch());
+    GraphBudget budget(cancelled);
+    std::vector<Bytes> encodedLinks;
+    std::vector<std::string> mintedIds;
+
+    for (const auto &targetKey : candidateKeys) {
+        checkCancelled(cancelled);
+        const LinkKey key{fileInfo->recording, "identified-by", LiteralTarget{targetKey}};
+        if (const auto keyRow = exactLinkKey(db, key)) {
+            if (!storedHeads(db, {Link, *keyRow}, budget).empty()) continue;
+        }
+        const std::string linkId = mintUnused(db, "link");
+        auto link = object();
+        setMember(link, "id", stringValue(linkId));
+        setMember(link, "origin", stringValue(installation.writerOrigin));
+        setMember(link, "from", stringValue(fileInfo->recording));
+        setMember(link, "relation", stringValue("identified-by"));
+        setMember(link, "to", stringValue(targetKey));
+        setMember(link, "rule", stringValue(acoustIdLookupRule));
+        setMember(link, "state", stringValue("candidate"));
+        setMember(link, "at", signedInteger(atMs));
+        setMember(link, "supersedes", Value{Value::Array{}});
+        checkRecordShape(Link, link, Carrier::Mlb, ValueProfile::Muzaiten);
+        checkSemanticRecord(Link, link);
+        encodedLinks.push_back(encodeRecord(link));
+        mintedIds.push_back(linkId);
+    }
+
+    if (!encodedLinks.empty()) {
+        std::vector<CatalogueRecord> records;
+        records.reserve(encodedLinks.size());
+        for (const auto &bytes : encodedLinks) records.push_back({Link, bytes});
+        commit = acceptCatalogue(db, {{Carrier::Mlb, installation.writerOrigin, {}, {}}, records}, cancelled);
+    } else {
+        commit = {installation.frontier, false, {}, {}};
+    }
+    return {commit.frontier, commit.changed, false, std::move(mintedIds)};
+}
+
 }
 
 std::optional<ScanReadWitness> directDiskWitness(const std::string &path)
@@ -2480,6 +2918,8 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
     const auto *chromaprint = std::get_if<AdmitFileChromaprint>(&command.body);
     const auto *audioMatch = std::get_if<AdmitAudioMatch>(&command.body);
     const auto *resolveMatch = std::get_if<ResolveAudioMatch>(&command.body);
+    const auto *authorityRes = std::get_if<AdmitAuthorityResolution>(&command.body);
+    const auto *acoustIdCand = std::get_if<AdmitAcoustIdCandidates>(&command.body);
     const std::string_view kind = edit ? "annotation" : trust ? "trust" : "catalogue";
 
     auto act = object();
@@ -2694,6 +3134,10 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         body = fingerprint(*audioMatch);
     } else if (resolveMatch) {
         body = fingerprint(*resolveMatch);
+    } else if (authorityRes) {
+        body = fingerprint(*authorityRes);
+    } else if (acoustIdCand) {
+        body = fingerprint(*acoustIdCand);
     } else {
         if (trust->decision != UserTrust::Grant && trust->decision != UserTrust::Revoke)
             fail(CoreErrorCode::Rejected, "Invalid Core trust decision");
@@ -2714,6 +3158,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
                 || bool(outcome.linkProposal) != bool(proposeLink) || bool(outcome.adHocFile) != bool(adHoc)
                 || bool(outcome.evidenceId) != bool(chromaprint)
                 || bool(outcome.audioMatch) != bool(audioMatch)
+                || bool(outcome.authorityResolution) != bool(authorityRes)
                 || outcome.filePlacements.size() != (placements ? placements->files.size() : 0))
                 fail(CoreErrorCode::Storage, "Core receipt result does not match the command");
             if (edit && !local) {
@@ -2820,6 +3265,10 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         outcome = admitAudioMatch(db, *audioMatch, cancelled, commit);
     } else if (resolveMatch) {
         outcome = resolveAudioMatch(db, *resolveMatch, cancelled, commit);
+    } else if (authorityRes) {
+        outcome = admitAuthorityResolution(db, *authorityRes, cancelled, commit);
+    } else if (acoustIdCand) {
+        outcome = admitAcoustIdCandidates(db, *acoustIdCand, cancelled, commit);
     } else {
         commit = changeUserTrust(db, trust->origin, trust->decision, cancelled);
         outcome = {commit.frontier, commit.changed, false, {}};
@@ -2832,7 +3281,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         });
     if (!bindings) {
         if ((batch && !ratingContextOnly) || observation || trust || capture || split || proposeLink || reconcile
-            || audioMatch || resolveMatch)
+            || audioMatch || resolveMatch || authorityRes || acoustIdCand)
             queueBindingChanges(db, commit.invalidation);
         if (placements)
             for (const auto &file : commit.changedLocalFiles) queueBindingFile(db, file);
@@ -2840,7 +3289,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
     outcome.catalogueChanged = capture || defer || commit.changedFileRoot
         || ((placements || bindings) && outcome.changed)
         || ((radio || split || (batch && !ratingContextOnly) || trust || observation || proposeLink || reconcile
-            || audioMatch || resolveMatch) && commit.changed);
+            || audioMatch || resolveMatch || authorityRes || acoustIdCand) && commit.changed);
     if (outcome.catalogueChanged)
         db.exec("UPDATE ops_catalogue_revision SET revision=revision+1 WHERE singleton=1");
     const auto result = encodeOutcome(outcome);

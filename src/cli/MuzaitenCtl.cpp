@@ -9,6 +9,7 @@
 #include "cli/PortableCli.h"
 #include "cli/CheckpointSurvivorCli.h"
 #include "cli/IdentityCli.h"
+#include "cli/AuthorityCli.h"
 #include "cli/LegacyBridgeCli.h"
 #include "app/LegacySource.h"
 #include "app/StoreGeneration.h"
@@ -105,6 +106,11 @@ void printUsage()
         "                          match local Chromaprint evidence and link identical audio (works offline)\n"
         "  identity matches [--state candidate|accepted|rejected|retracted|all]\n"
         "  identity accept|reject|retract <REC_A> <REC_B>\n"
+        "  authority status        show MusicBrainz authority and AcoustID resolution coverage (works offline)\n"
+        "  authority resolve [--mbid UUID | --pending] [--base-url URL] [--cache-dir DIR] [--limit N] [--no-apply-bindings]\n"
+        "                          resolve MusicBrainz recording MBIDs and unify authority recordings\n"
+        "  authority lookup-acoustid [--file ID | --pending] [--api-key KEY] [--base-url URL] [--limit N]\n"
+        "                          opt-in AcoustID lookup emitting candidate-only identifier links\n"
         "  queue <index|occurrence> | jump <index|occurrence> [--revision N]\n"
         "  prefer <like|dislike|clear> [--recording ID | --occurrence ID]\n"
         "  rate also takes --recording ID, --file ID, or --occurrence ID, and --revision N\n"
@@ -3020,6 +3026,7 @@ int main(int argc, char **argv) try
     if (command == QLatin1String("match")) return runPortableMatches(arguments, json, true);
     if (command == QLatin1String("proposals")) return runPortableProposals(arguments, json);
     if (command == QLatin1String("identity")) return runIdentityCli(arguments, json);
+    if (command == QLatin1String("authority")) return runAuthorityCli(arguments, json);
     QJsonObject args;
 
     if (command == QLatin1String("toggle")) {

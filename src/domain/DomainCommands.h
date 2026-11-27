@@ -328,6 +328,43 @@ struct ResolveAudioMatch {
     std::int64_t at = 0;
 };
 
+inline constexpr std::string_view authorityResolverRule = "org.muzaiten.authority-resolver/1";
+inline constexpr std::string_view authorityRedirectRule = "org.muzaiten.authority-redirect/1";
+inline constexpr std::string_view acoustIdLookupRule = "org.muzaiten.acoustid-lookup/1";
+
+struct AuthorityRecordingMetadata {
+    std::optional<std::string> title = {};
+    std::optional<std::uint64_t> durationMs = {};
+    std::vector<std::string> isrcs = {};
+};
+
+struct AdmitAuthorityResolution {
+    std::string requested;
+    std::string outcome; // "same" | "redirect" | "not-found" | "unavailable"
+    std::optional<std::string> resolved = {};
+    std::optional<AuthorityRecordingMetadata> metadata = {};
+    std::int64_t at = 0;
+};
+
+struct AuthorityResolutionOutcome {
+    std::string requestedEntity;
+    std::optional<std::string> resolvedEntity = {};
+    std::string evidenceId;
+    std::optional<std::string> linkId = {};
+    std::optional<std::string> redirectLinkId = {};
+    std::optional<std::string> metadataEvidenceId = {};
+    std::string outcome;
+
+    bool operator==(const AuthorityResolutionOutcome &) const = default;
+};
+
+struct AdmitAcoustIdCandidates {
+    std::string file;
+    std::vector<std::string> acoustIdTracks;
+    std::vector<std::string> recordingMbids;
+    std::int64_t at = 0;
+};
+
 struct CoreCommand {
     // For an annotation this is also the portable edit TypeID. Other
     // commands use an independent, opaque client ID.
@@ -335,7 +372,8 @@ struct CoreCommand {
     std::variant<AdmitCatalogue, SetOriginTrust, EditAnnotation, AdmitObservation,
         BeginFileScan, UpdateFilePlacements, CompleteFileCapture, DeferFileCapture, FinishFileScan, ApplyFileBindings, StageFileBindingRestore,
         EditLocalRating, ChangeRatingIntent, ResolveRatingDifference, SplitRatingBinding, PlaylistCommand, QueueCommand, EditRadioAnnotations,
-        ProposeListingLink, ReconcileLegacyIdentities, AdmitAdHocLocalFile, AdmitFileChromaprint, AdmitAudioMatch, ResolveAudioMatch> body;
+        ProposeListingLink, ReconcileLegacyIdentities, AdmitAdHocLocalFile, AdmitFileChromaprint, AdmitAudioMatch, ResolveAudioMatch,
+        AdmitAuthorityResolution, AdmitAcoustIdCandidates> body;
     std::optional<std::uint64_t> expectedFrontier;
 };
 
@@ -379,6 +417,7 @@ struct CoreCommandOutcome {
     std::optional<LinkProposalOutcome> linkProposal = {};
     std::optional<std::string> evidenceId = {};
     std::optional<AudioMatchOutcome> audioMatch = {};
+    std::optional<AuthorityResolutionOutcome> authorityResolution = {};
     bool playlistChanged = false; // live notification, excluded from receipts
     bool queueSnapshotsChanged = false;
     bool queueChanged = false; // live notification, excluded from receipts

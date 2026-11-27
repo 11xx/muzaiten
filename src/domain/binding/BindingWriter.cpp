@@ -800,7 +800,10 @@ std::string_view planMove(const Database &db, RowId former, const ApplyFileBindi
         while (candidates.next()) {
             budget.step();
             const auto file = candidates.integer(0);
-            if (!seen.insert(file).second || !std::ranges::binary_search(command.roots, candidates.text(5))) continue;
+            if (!std::ranges::binary_search(command.roots, candidates.text(5))) continue;
+            if (matchedByAudioProof && !corroborates(old.bytes(7), candidates.bytes(3), false))
+                continue;
+            if (!seen.insert(file).second) continue;
             ++plausible;
             const bool sameWhole = !old.null(3) && !candidates.null(2) && old.text(3) == candidates.text(2);
             const bool exact = sameWhole || (matchedByAudioProof && std::ranges::equal(old.bytes(7), candidates.bytes(3)));
@@ -848,7 +851,7 @@ std::string_view planMove(const Database &db, RowId former, const ApplyFileBindi
             old.text(4), old.integer(5), old.integer(6), cap);
         match(samePcm, false);
     }
-    if (hasAudioProof && !old.null(15) && !old.null(16) && plausible <= 1) {
+    if (hasAudioProof && !old.null(15) && !old.null(16) && !winner && plausible <= 1) {
         Query sameAudio(db, R"(SELECT w.file_rid,w.first_serial,w.whole,w.description,
             w.duration, r.absolute_path, p.relative_path, c.evidence, i.public_id, w.file_device, w.file_inode,
             w.ctime_seconds,w.ctime_nanoseconds,walked.root,w.root_device,w.root_inode
@@ -862,7 +865,7 @@ std::string_view planMove(const Database &db, RowId former, const ApplyFileBindi
             WHERE p.present=1 AND p.pending=0 AND c.byte_size=p.byte_size AND c.mtime_seconds=p.mtime_seconds
                 AND c.mtime_nanoseconds IS p.mtime_nanoseconds
                 AND ap.audio_basis=?1 AND ap.audio_digest=?2 AND ap.rate=?3 AND ap.frames=?4
-                AND ap.channels=?5 AND ap.bit_depth=?6 LIMIT ?7)",
+                AND ap.channels=?5 AND ap.bit_depth=?6 ORDER BY w.first_serial DESC LIMIT ?7)",
             old.text(15), old.text(16), old.integer(17), old.integer(18), old.integer(19), old.integer(20), cap);
         match(sameAudio, true);
     }
@@ -1645,9 +1648,13 @@ void saveBindingContent(const Database &db, RowId file, RowId version, const Com
             pcm->sha256, RowId(pcm->sampleRate), static_cast<RowId>(pcm->frames));
     }
     if (hasAudioTable && audio) {
-        write(db, R"(UPDATE ops_binding_loss SET reason='pending' WHERE reason NOT IN ('pending','qualified')
-            AND file_rid IN (SELECT file_rid FROM ops_binding_audio_proof
-                WHERE audio_basis=?1 AND audio_digest=?2 AND rate=?3 AND frames=?4 AND channels=?5 AND bit_depth=?6))",
+        write(db, R"(UPDATE ops_binding_loss SET reason='pending' WHERE file_rid IN (
+            SELECT l.file_rid FROM ops_binding_loss l
+            JOIN ops_binding_audio_proof ap ON ap.file_rid=l.file_rid
+            WHERE l.reason NOT IN ('pending','qualified')
+              AND ap.audio_basis=?1 AND ap.audio_digest=?2 AND ap.rate=?3 AND ap.frames=?4
+              AND ap.channels=?5 AND ap.bit_depth=?6
+            ORDER BY l.serial DESC LIMIT 32))",
             audioBasisName(audio->basis), audio->sha256, RowId(audio->sampleRate),
             static_cast<RowId>(audio->frames), RowId(audio->channels), RowId(audio->bitDepth));
     }

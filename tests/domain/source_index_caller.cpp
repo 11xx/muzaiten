@@ -4964,12 +4964,14 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 const auto targetPath = subDir.filePath(tag + u".flac"_s);
                 media(subDir, tag + u".flac"_s);
                 if (positioned) {
-                    retag(targetPath, "Plain Bounce Positioned", "1", {});
+                    const auto title = ("Plain Bounce Positioned " + tag).toStdString();
+                    retag(targetPath, title.c_str(), "1", {});
                 } else {
                     TagLib::FileRef ref(QFile::encodeName(targetPath).constData(), false);
                     require(!ref.isNull(), "Could not open unpositioned plain-bounce fixture");
                     TagLib::PropertyMap props;
-                    props.insert("TITLE", TagLib::String("Plain Bounce Unpositioned"));
+                    const auto title = ("Plain Bounce Unpositioned " + tag).toStdString();
+                    props.insert("TITLE", TagLib::String(title.c_str(), TagLib::String::UTF8));
                     props.insert("ALBUM", TagLib::String("Fixture Album"));
                     props.insert("ARTIST", TagLib::String("Fixture Artist"));
                     props.insert("TRACKNUMBER", TagLib::String("1"));
@@ -6595,7 +6597,9 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 const auto relPath = "sub/" + stem + ".flac";
                 const auto targetPath = subDir.filePath(QString::fromStdString(stem + ".flac"));
                 media(subDir, QString::fromStdString(stem + ".flac"));
-                retag(targetPath, contestTrack ? "Contested Retracted Track" : "Contested Retracted Recording", "1", {});
+                const auto title = std::string(contestTrack ? "Contested Retracted Track " : "Contested Retracted Recording ")
+                    + (rescanBeforeRecovery ? "rescan" : "direct");
+                retag(targetPath, title.c_str(), "1", {});
                 {
                     TagLib::FileRef ref(QFile::encodeName(targetPath).constData(), false);
                     require(!ref.isNull(), "Could not open contested-retracted fixture for initial rating");

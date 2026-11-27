@@ -568,6 +568,21 @@ public:
     };
     CoreResult<std::vector<AudioMatchSummary>> audioMatchLinks(
         std::optional<std::string_view> stateFilter = std::nullopt) const;
+
+    struct AuthorityStatus {
+        std::size_t pendingRecordingMbids = 0;
+        std::size_t resolvedSame = 0;
+        std::size_t resolvedRedirect = 0;
+        std::size_t resolvedNotFound = 0;
+        std::size_t resolvedUnavailable = 0;
+        std::size_t fingerprintedFiles = 0;
+        std::size_t candidateAcoustIdLinks = 0;
+        std::vector<std::string> enabledRoots = {};
+    };
+    CoreResult<AuthorityStatus> authorityStatus() const;
+    CoreResult<std::vector<std::string>> pendingAuthorityRecordingKeys(unsigned limit = 100) const;
+    CoreResult<std::vector<IndexedChromaprint>> filesPendingAcoustIdLookup(
+        std::optional<std::string_view> fileFilter = std::nullopt, unsigned limit = 100) const;
     CoreResult<std::vector<std::string>> localPathsForContentProof(
         std::string_view wholeSha256,
         std::optional<std::tuple<std::string_view, std::int64_t, std::int64_t>> pcmKey = std::nullopt) const;

@@ -1043,6 +1043,11 @@ set_target_properties(muzaiten_audio_fingerprint PROPERTIES AUTOMOC OFF AUTOUIC 
 muzaiten_configure_library(muzaiten_audio_fingerprint)
 target_link_libraries(muzaiten_audio_fingerprint PUBLIC Qt6::Core PRIVATE PkgConfig::Chromaprint ${MUZAITEN_SQLITE_TARGET})
 
+add_library(muzaiten_authority STATIC src/authority/AuthorityClient.cpp)
+set_target_properties(muzaiten_authority PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+muzaiten_configure_library(muzaiten_authority)
+target_link_libraries(muzaiten_authority PUBLIC muzaiten_domain muzaiten_audio_fingerprint Qt6::Core Qt6::Network PRIVATE muzaiten_version PkgConfig::GLIB)
+
 add_library(muzaiten_reco STATIC ${MUZAITEN_RECO_SOURCES})
 muzaiten_configure_library(muzaiten_reco)
 target_link_libraries(muzaiten_reco PUBLIC muzaiten_core Qt6::Core PRIVATE muzaiten_catalogue_search muzaiten_db muzaiten_domain muzaiten_features Qt6::Sql PkgConfig::GLIB)
@@ -1318,6 +1323,7 @@ add_executable(muzaitenctl
     src/cli/CheckpointSurvivorCli.cpp
     src/cli/LegacyBridgeCli.cpp
     src/cli/IdentityCli.cpp
+    src/cli/AuthorityCli.cpp
 )
 muzaiten_configure_executable(muzaitenctl)
 target_link_libraries(muzaitenctl PRIVATE
@@ -1326,6 +1332,7 @@ target_link_libraries(muzaitenctl PRIVATE
     muzaiten_cli
     muzaiten_features
     muzaiten_audio_fingerprint
+    muzaiten_authority
     muzaiten_ipc
     muzaiten_reco
     muzaiten_scrobble

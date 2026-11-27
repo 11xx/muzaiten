@@ -384,7 +384,7 @@ add_executable(features_cancel_fixture
 target_include_directories(features_cancel_fixture PRIVATE ../src)
 target_link_libraries(features_cancel_fixture PRIVATE
     muzaiten_version
-    muzaiten_core muzaiten_dsp muzaiten_features Qt6::Core Qt6::Sql PkgConfig::Chromaprint
+    muzaiten_core muzaiten_dsp muzaiten_features muzaiten_audio_fingerprint Qt6::Core Qt6::Sql PkgConfig::Chromaprint
 )
 target_compile_features(features_cancel_fixture PRIVATE cxx_std_26)
 target_compile_options(features_cancel_fixture PRIVATE
@@ -1205,6 +1205,16 @@ target_compile_features(test_core_local_audio_match PRIVATE cxx_std_26)
 add_dependencies(test_core_local_audio_match muzaitenctl mdm-conform)
 add_test(NAME test_core_local_audio_match COMMAND test_core_local_audio_match)
 set_tests_properties(test_core_local_audio_match PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITENCTL_BINARY=$<TARGET_FILE:muzaitenctl>;MDM_CONFORM_BINARY=$<TARGET_FILE:mdm-conform>"
+    TIMEOUT 120)
+
+add_executable(test_core_authority_resolver test_core_authority_resolver.cpp)
+target_include_directories(test_core_authority_resolver PRIVATE ../src)
+target_link_libraries(test_core_authority_resolver PRIVATE muzaiten_app muzaiten_ui_app muzaiten_authority muzaiten_audio_fingerprint Qt6::Network Qt6::Test PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET})
+target_compile_features(test_core_authority_resolver PRIVATE cxx_std_26)
+add_dependencies(test_core_authority_resolver muzaitenctl mdm-conform)
+add_test(NAME test_core_authority_resolver COMMAND test_core_authority_resolver)
+set_tests_properties(test_core_authority_resolver PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITENCTL_BINARY=$<TARGET_FILE:muzaitenctl>;MDM_CONFORM_BINARY=$<TARGET_FILE:mdm-conform>"
     TIMEOUT 120)
 
