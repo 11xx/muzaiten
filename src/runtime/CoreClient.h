@@ -180,6 +180,9 @@ public:
         std::function<void(Async::Result<bool>)> done);
     void submitPlaylist(QObject *context, muzaiten::domain::PlaylistCommand command,
         std::function<void(QString, QStringList, QString)> done);
+    void admitLocalFiles(QObject *context, QStringList paths,
+        std::function<void(AppCore::LocalFileAdmissionResult)> done,
+        std::shared_ptr<const std::atomic_bool> cancelled = {});
     void beginLibraryRootsUpdate(QObject *context, std::function<void(bool)> done);
     void endLibraryRootsUpdate(std::optional<QVector<ScanRoot>> updated = std::nullopt);
     void updateLibraryRoots(LibraryWriter &writer, QVector<ScanRoot> existing, QVector<ScanRoot> updated,

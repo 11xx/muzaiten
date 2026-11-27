@@ -148,7 +148,8 @@ std::pair<Track, MetadataBlob::FullMetadata> projectLocalFile(const LocalDirecto
     track.fileMtime = file.signature.mtimeSeconds;
     track.codec = info.suffix().toLower();
     track.durationMs = file.durationMs;
-    track.localFile = LocalFileIdentity{QString::fromUtf8(file.id.data(), file.id.size()), file.placementVersion, file.observed};
+    track.localFile = LocalFileIdentity{
+        QString::fromUtf8(file.id.data(), file.id.size()), file.placementVersion, file.observed, file.adHoc};
     MetadataBlob::FullMetadata tags;
     if (!file.archive.empty()) {
         const auto archive = QByteArray::fromRawData(reinterpret_cast<const char *>(file.archive.data()), file.archive.size());

@@ -248,6 +248,19 @@ public:
         std::function<void(muzaiten::domain::CoreResult<QString>)> reply);
     void editContentGroupPin(qint64 groupId, const QString &path, QObject *requester,
         std::function<void(muzaiten::domain::CoreResult<void>)> reply);
+
+    struct LocalFileAdmissionItem {
+        QString path;
+        std::optional<Track> track;
+        QString error;
+    };
+    struct LocalFileAdmissionResult {
+        QVector<LocalFileAdmissionItem> items;
+        QString error;
+    };
+    using LocalFileAdmissionReply = std::function<void(LocalFileAdmissionResult)>;
+    void admitLocalFiles(QObject *requester, QStringList paths, LocalFileAdmissionReply reply,
+        std::function<bool()> cancelled = {});
     struct TrackFlagEdit {
         QString path;
         bool on = false;
@@ -694,6 +707,9 @@ private:
     std::function<void()> m_radioPreparationFinishedHook;
     std::function<void()> m_radioPreparationBeforeCommitHook;
     QSet<QThread *> m_radioWorkers;
+    std::shared_ptr<std::atomic_bool> m_adHocAdmissionCancel = std::make_shared<std::atomic_bool>(false);
+    int m_activeAdHocAdmissions = 0;
+    std::function<void()> m_adHocAdmissionsDrained;
     quint64           m_radioSessionRevision = 0;
     quint64           m_radioQueueRevision = 0;
     // "Adventurous" boost state -- see setRadioAdventurous's doc comment.

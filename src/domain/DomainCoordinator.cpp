@@ -196,6 +196,29 @@ std::size_t boundedBytes(const CoreCommand &command)
         return contentBytes + captureBytes(capture->target) + static_cast<std::size_t>(tags.archive.size())
             + 2 * static_cast<std::size_t>(tags.path.size() + tags.codec.size());
     }
+    if (const auto *adHoc = std::get_if<AdmitAdHocLocalFile>(&command.body)) {
+        detail::checkScanPath(adHoc->nativePath, true);
+        if (!adHoc->witness.signature.mtimeNanoseconds)
+            detail::fail(CoreErrorCode::Rejected, "Ad-hoc file witness lacks nanosecond timestamp");
+        const auto &tags = adHoc->tags;
+        constexpr qsizetype limit = 256 * 1024;
+        if (!tags.path.isValidUtf16() || !tags.codec.isValidUtf16())
+            detail::fail(CoreErrorCode::Rejected, "Malformed ad-hoc file capture text");
+        if (tags.archive.size() > limit || tags.archiveSize < 0 || tags.archiveSize > limit
+            || tags.path.size() > 4096 || tags.codec.size() > 4096)
+            detail::fail(CoreErrorCode::ResourceRefused, "Ad-hoc file capture exceeds the admission limit");
+        std::size_t bytes = 1 + adHoc->nativePath.size() + static_cast<std::size_t>(tags.archive.size())
+            + 2 * static_cast<std::size_t>(tags.path.size() + tags.codec.size());
+        if (adHoc->enabledRoots) {
+            if (adHoc->enabledRoots->size() > maxBindingRoots)
+                detail::fail(CoreErrorCode::ResourceRefused, "Ad-hoc file enabled roots exceed the limit");
+            for (const auto &root : *adHoc->enabledRoots) {
+                detail::checkScanPath(root, true);
+                bytes += root.size();
+            }
+        }
+        return bytes;
+    }
     if (const auto *defer = std::get_if<DeferFileCapture>(&command.body)) return captureBytes(defer->target);
     if (const auto *finish = std::get_if<FinishFileScan>(&command.body)) {
         boundedCoordinate(finish->scan.generation);

@@ -973,9 +973,13 @@ std::vector<RatingTargetDecision> keepRatingIntents(const Database &db, std::str
         const auto native = capture.witness();
         const bool chosen = source.id == selected.file;
         auto state = targetState(db, view, file, source, subjects, capture, chosen);
-        // Exempt only verified bridged legacy surrogate files unified with a
-        // managed placement at the same path; keep CaptureRequired and
-        // BindingConflict for all other unmanaged sources.
+        // Exempt verified bridged legacy surrogate files unified with a
+        // managed placement at the same path, as well as ad-hoc Core files
+        // outside managed roots; keep CaptureRequired and BindingConflict for
+        // all other unmanaged sources.
+        if (!capture.found && Query(db, "SELECT 1 FROM sqlite_master WHERE name='ops_adhoc_file'").next()
+            && Query(db, "SELECT 1 FROM ops_adhoc_file WHERE file_rid=?1", file).next())
+            continue;
         if (!capture.found && state == State::CaptureRequired
             && isVerifiedLegacySurrogate(db, installation, file, source, subjects, files, view.budget))
             continue;

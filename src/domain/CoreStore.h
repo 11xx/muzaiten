@@ -243,6 +243,7 @@ struct LocalDirectoryFile {
     std::int64_t archiveSize = 0;
     std::int64_t durationMs = 0;
     std::string_view recording;
+    bool adHoc = false;
 };
 
 struct CorePlaylist {
@@ -331,6 +332,8 @@ enum class LegacyIdentityCommitStage {
 };
 using LegacyIdentityCommitHook = std::function<void(LegacyIdentityCommitStage)>;
 LegacyIdentityCommitHook setLegacyIdentityCommitHookForTesting(LegacyIdentityCommitHook hook);
+using AdHocFileCommitHook = std::function<void()>;
+AdHocFileCommitHook setAdHocFileCommitHookForTesting(AdHocFileCommitHook hook);
 
 // Thread-confined connection. A ReadSnapshot pins one committed SQLite read
 // transaction for its lifetime. A ReusableRead handle stays outside any SQLite

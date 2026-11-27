@@ -3509,6 +3509,7 @@ QVector<Track> Database::mpdTracksForArtist(const QString &albumArtist, const QS
         track.date = query.value(8).toString();
         track.rating0To100 = Rating::unset;
         track.effectiveRating0To100 = Rating::unset;
+        track.mpdCatalogue = true;
         tracks.push_back(track);
     }
     return tracks;

@@ -17,6 +17,7 @@ struct LocalFileIdentity {
     QString id;
     qint64 placementVersion = 0;
     ScanReadWitness observed{};
+    bool adHoc = false;
 
     bool operator==(const LocalFileIdentity &) const = default;
 };
@@ -79,6 +80,7 @@ struct Track {
                     // back to the file extension when it already names the codec
     std::optional<LocalFileIdentity> localFile;
     std::optional<LocalCatalogueIdentity> localCatalogue;
+    bool mpdCatalogue = false;
 
     QString queueOccurrenceId;
     QByteArray queueOccurrenceBody;

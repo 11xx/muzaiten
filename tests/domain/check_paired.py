@@ -487,7 +487,7 @@ def migrate(root):
             db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         Path(f"{store}.accepted").unlink()
     assert pair.cut() == "cut 2 2 0 0 0 0 1"
-    for store, previous, version in zip((pair.file, pair.history), prior, (23, 9)):
+    for store, previous, version in zip((pair.file, pair.history), prior, (24, 9)):
         with closing(sqlite3.connect(store)) as db:
             assert rows(db) == previous
             assert db.execute("PRAGMA user_version").fetchone() == (version,)

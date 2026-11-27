@@ -536,6 +536,14 @@ QString PlayerCore::resolvePath(const Track &track) const
     return m_resolvePath ? m_resolvePath(track) : track.path;
 }
 
+bool PlayerCore::acceptTrack(const Track &track) const
+{
+    if (track.path.isEmpty()) return false;
+    if (!m_trackGuard || m_trackGuard(track)) return true;
+    qWarning("PlayerCore rejected unadmitted track in Core mode: %s", qPrintable(track.path));
+    return false;
+}
+
 void PlayerCore::setRandomTrackProvider(RandomTrackProvider provider)
 {
     m_randomTracks = std::move(provider);
@@ -1226,7 +1234,7 @@ void PlayerCore::setVolume(double volume0To1)
 
 void PlayerCore::appendAndPlay(const Track &track)
 {
-    if (track.path.isEmpty()) {
+    if (!acceptTrack(track)) {
         return;
     }
 
@@ -1263,19 +1271,22 @@ void PlayerCore::appendAndPlay(const Track &track)
 
 void PlayerCore::playTracksNext(const QVector<Track> &tracks)
 {
-    if (tracks.isEmpty()) {
+    QVector<Track> accepted;
+    accepted.reserve(tracks.size());
+    for (const Track &track : tracks) {
+        if (acceptTrack(track)) accepted.push_back(track);
+    }
+    if (accepted.isEmpty()) {
         return;
     }
     cancelPendingInjectedServiceStart();
     m_backend->stabilizeGaplessHandoff();
-    emit aboutToAddTracks(tracks);
+    emit aboutToAddTracks(accepted);
 
     if (m_queueIndex < 0 || m_queue.isEmpty()) {
         const int start = static_cast<int>(m_queue.size());
-        for (const Track &track : tracks) {
-            if (!track.path.isEmpty()) {
-                m_queue.push_back(queueOccurrence(track, m_queue));
-            }
+        for (const Track &track : accepted) {
+            m_queue.push_back(queueOccurrence(track, m_queue));
         }
         ++m_queueRevision;
         if (m_queueIndex < 0 && start < m_queue.size()) {
@@ -1295,10 +1306,7 @@ void PlayerCore::playTracksNext(const QVector<Track> &tracks)
     }
 
     int inserted = 0;
-    for (const Track &track : tracks) {
-        if (track.path.isEmpty()) {
-            continue;
-        }
+    for (const Track &track : accepted) {
         m_queue.insert(insertAt + inserted, queueOccurrence(track, m_queue));
         ++inserted;
     }
@@ -1313,13 +1321,19 @@ void PlayerCore::playTracksNext(const QVector<Track> &tracks)
 
 void PlayerCore::appendTracks(const QVector<Track> &tracks)
 {
+    QVector<Track> accepted;
+    accepted.reserve(tracks.size());
+    for (const Track &track : tracks) {
+        if (acceptTrack(track)) accepted.push_back(track);
+    }
+    if (accepted.isEmpty()) {
+        return;
+    }
     cancelPendingInjectedServiceStart();
     m_backend->stabilizeGaplessHandoff();
-    emit aboutToAddTracks(tracks);
-    for (const Track &track : tracks) {
-        if (!track.path.isEmpty()) {
-            m_queue.push_back(queueOccurrence(track, m_queue));
-        }
+    emit aboutToAddTracks(accepted);
+    for (const Track &track : accepted) {
+        m_queue.push_back(queueOccurrence(track, m_queue));
     }
     collapsePlayNextIfStale();
     ++m_queueRevision;
@@ -1332,6 +1346,7 @@ void PlayerCore::restoreEnqueuedTracks(const QVector<std::pair<qsizetype, Track>
     cancelPendingInjectedServiceStart();
     m_backend->stabilizeGaplessHandoff();
     for (const auto &[place, track] : placements) {
+        if (!acceptTrack(track)) continue;
         const auto index = std::clamp(place, qsizetype{0}, m_queue.size());
         m_queue.insert(index, track);
         if (index <= m_queueIndex) ++m_queueIndex;
@@ -1348,7 +1363,7 @@ void PlayerCore::injectTracks(const QVector<Track> &tracks)
     m_backend->stabilizeGaplessHandoff();
     bool appended = false;
     for (const Track &track : tracks) {
-        if (track.path.isEmpty()) {
+        if (!acceptTrack(track)) {
             continue;
         }
         emit aboutToInjectLibraryTrack(track);
@@ -1760,7 +1775,7 @@ void PlayerCore::resetQueue(const QVector<Track> &tracks, int index, int playNex
     QVector<Track> replacement;
     replacement.reserve(tracks.size());
     for (const Track &track : tracks) {
-        if (!track.path.isEmpty()) {
+        if (acceptTrack(track)) {
             replacement.push_back(queueOccurrence(track, replacement));
         }
     }
@@ -1785,6 +1800,7 @@ void PlayerCore::resetQueue(const QVector<Track> &tracks, int index, int playNex
 
 void PlayerCore::presentTrack(const Track &track)
 {
+    if (!track.path.isEmpty() && !acceptTrack(track)) return;
     m_pendingStagedStartPath.clear();
     m_currentTrack = track;
     emit currentTrackChanged(m_currentTrack, /*notifyScrobbler=*/false);

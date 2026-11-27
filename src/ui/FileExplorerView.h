@@ -77,6 +77,7 @@ signals:
     void personalMenuRequested(class QMenu &menu, const Track &track);
     void directoryRequested(const QString &path);
     void trackActivated(const Track &track);
+    void playAllRequested(const QVector<Track> &tracks);
     void playNextRequested(const QVector<Track> &tracks);
     void addToQueueRequested(const QVector<Track> &tracks);
     // "(don't save to playlist)" variants: add to the queue only, never mirroring

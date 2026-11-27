@@ -586,6 +586,7 @@ def test_survivor_suite(root: Path):
         shutil.copytree(g0_core_dir, schema19_dir)
         con = sqlite3.connect(schema19_dir / "core.sqlite")
         try:
+            con.execute("DROP TABLE IF EXISTS ops_adhoc_file")
             con.execute("DROP TABLE IF EXISTS ops_file_locator")
             con.execute("DROP INDEX IF EXISTS ops_pair_event_state")
             con.execute("DROP TABLE ops_genre_settings")

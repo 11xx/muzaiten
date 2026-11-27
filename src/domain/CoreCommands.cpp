@@ -2,6 +2,7 @@
 
 #include "app/StorePathChecks.h"
 #include "core/ScanReadWitness.h"
+#include "core/Track.h"
 #include "domain/CoreViewsInternal.h"
 #include "domain/CorePlaylists.h"
 #include "domain/FileCapturesSql.h"
@@ -15,6 +16,7 @@
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
+#include "scanner/FileTagObservation.h"
 
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -25,6 +27,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <fcntl.h>
 #include <limits>
 #include <linux/openat2.h>
@@ -42,6 +45,9 @@ namespace {
 std::mutex g_legacyIdentityCommitHookMutex;
 LegacyIdentityCommitHook g_legacyIdentityCommitHook;
 std::atomic_bool g_hasLegacyIdentityCommitHook{false};
+std::mutex g_adHocFileCommitHookMutex;
+AdHocFileCommitHook g_adHocFileCommitHook;
+std::atomic_bool g_hasAdHocFileCommitHook{false};
 
 void invokeLegacyIdentityCommitHook(LegacyIdentityCommitStage stage)
 {
@@ -53,6 +59,17 @@ void invokeLegacyIdentityCommitHook(LegacyIdentityCommitStage stage)
     }
     if (hook) hook(stage);
 }
+
+void invokeAdHocFileCommitHook()
+{
+    if (!g_hasAdHocFileCommitHook.load(std::memory_order_acquire)) return;
+    AdHocFileCommitHook hook;
+    {
+        std::lock_guard<std::mutex> guard(g_adHocFileCommitHookMutex);
+        hook = g_adHocFileCommitHook;
+    }
+    if (hook) hook();
+}
 }
 
 LegacyIdentityCommitHook setLegacyIdentityCommitHookForTesting(LegacyIdentityCommitHook hook)
@@ -60,6 +77,14 @@ LegacyIdentityCommitHook setLegacyIdentityCommitHookForTesting(LegacyIdentityCom
     std::lock_guard<std::mutex> guard(g_legacyIdentityCommitHookMutex);
     auto previous = std::exchange(g_legacyIdentityCommitHook, std::move(hook));
     g_hasLegacyIdentityCommitHook.store(static_cast<bool>(g_legacyIdentityCommitHook), std::memory_order_release);
+    return previous;
+}
+
+AdHocFileCommitHook setAdHocFileCommitHookForTesting(AdHocFileCommitHook hook)
+{
+    std::lock_guard<std::mutex> guard(g_adHocFileCommitHookMutex);
+    auto previous = std::exchange(g_adHocFileCommitHook, std::move(hook));
+    g_hasAdHocFileCommitHook.store(static_cast<bool>(g_adHocFileCommitHook), std::memory_order_release);
     return previous;
 }
 
@@ -337,7 +362,7 @@ CoreCommandOutcome readHeldEdit(const Database &db, RowId editId, const EditGrou
 enum class HashedAct : std::uint8_t { Observation = 1, FileScan = 2, FilePlacements = 3, RereadPlacements = 4,
     FileCapture = 5, DeferCapture = 6, FinishScan = 7, FileBindings = 8, FileContent = 9, CompleteBindingWalk = 10, BindingRestore = 11,
     LocalRating = 12, RatingIntent = 13, RatingDifference = 14, RatingSplit = 15, Playlist = 16, Queue = 17, RadioAnnotation = 18, ProposeListingLink = 19,
-    FileRootCapture = 20, RootFilePlacements = 21, RootRereadPlacements = 22, ReconcileLegacyIdentities = 23 };
+    FileRootCapture = 20, RootFilePlacements = 21, RootRereadPlacements = 22, ReconcileLegacyIdentities = 23, AdHocFile = 24 };
 
 class CommandFingerprint {
 public:
@@ -536,6 +561,35 @@ Bytes fingerprint(const CompleteFileCapture &command)
     return body.result(HashedAct::FileCapture);
 }
 
+Bytes fingerprint(const AdmitAdHocLocalFile &command)
+{
+    CommandFingerprint body;
+    body.add(QByteArrayView(command.nativePath));
+    addSignature(body, command.witness.signature);
+    body.add(command.witness.device);
+    body.add(command.witness.inode);
+    body.add(static_cast<std::uint64_t>(command.witness.ctimeSeconds));
+    body.add(static_cast<std::uint64_t>(command.witness.ctimeNanoseconds));
+    const auto &tags = command.tags;
+    body.add(tags.path.toUtf8());
+    body.add(static_cast<std::uint64_t>(tags.size));
+    body.add(static_cast<std::uint64_t>(tags.modified));
+    body.add(static_cast<std::uint64_t>(tags.duration));
+    body.add(static_cast<std::uint64_t>(tags.bitrate));
+    body.add(static_cast<std::uint64_t>(tags.sampleRate));
+    body.add(static_cast<std::uint64_t>(tags.channels));
+    body.add(static_cast<std::uint64_t>(tags.bitDepth));
+    body.add(tags.codec.toUtf8());
+    body.add(tags.archive);
+    body.add(static_cast<std::uint64_t>(tags.archiveSize));
+    body.add(command.enabledRoots.has_value());
+    if (command.enabledRoots) {
+        body.add(command.enabledRoots->size());
+        for (const auto &root : *command.enabledRoots) body.add(QByteArrayView(root));
+    }
+    return body.result(HashedAct::AdHocFile);
+}
+
 Bytes fingerprint(const UpdateFilePlacements &command)
 {
     CommandFingerprint body;
@@ -572,6 +626,18 @@ RowId receiptNumber(const Value *value)
     return static_cast<RowId>(*number);
 }
 
+std::int64_t receiptSigned(const Value *value)
+{
+    if (const auto *number = musicdata::get<std::uint64_t>(value)) {
+        if (*number <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+            return static_cast<std::int64_t>(*number);
+    } else if (const auto *neg = musicdata::get<Negative>(value)) {
+        if (neg->argument <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+            return -static_cast<std::int64_t>(neg->argument) - 1;
+    }
+    fail(CoreErrorCode::Storage, "Invalid signed integer in Core command receipt");
+}
+
 Bytes encodeOutcome(const CoreCommandOutcome &outcome)
 {
     auto body = object();
@@ -599,6 +665,24 @@ Bytes encodeOutcome(const CoreCommandOutcome &outcome)
         setMember(value, "recording", stringValue(capture->recording));
         setMember(value, "evidence", stringValue(capture->evidence));
         setMember(body, "file-capture", std::move(value));
+    }
+    if (const auto &adHoc = outcome.adHocFile) {
+        auto value = object();
+        setMember(value, "file", stringValue(adHoc->file));
+        setMember(value, "version", positiveInteger(adHoc->version));
+        setMember(value, "recording", stringValue(adHoc->recording));
+        setMember(value, "canonical-recording", stringValue(adHoc->canonicalRecording));
+        setMember(value, "evidence", stringValue(adHoc->evidence));
+        setMember(value, "managed", Value{adHoc->managed});
+        setMember(value, "byte-size", positiveInteger(adHoc->witness.signature.size));
+        setMember(value, "mtime-seconds", signedInteger(adHoc->witness.signature.mtimeSeconds));
+        setMember(value, "mtime-nanoseconds",
+            Value{static_cast<std::uint64_t>(adHoc->witness.signature.mtimeNanoseconds.value_or(0))});
+        setMember(value, "file-device", Value{adHoc->witness.device});
+        setMember(value, "file-inode", Value{adHoc->witness.inode});
+        setMember(value, "ctime-seconds", signedInteger(adHoc->witness.ctimeSeconds));
+        setMember(value, "ctime-nanoseconds", Value{static_cast<std::uint64_t>(adHoc->witness.ctimeNanoseconds)});
+        setMember(body, "ad-hoc-file", std::move(value));
     }
     if (const auto &binding = outcome.bindings) {
         auto value = object();
@@ -680,6 +764,27 @@ CoreCommandOutcome previousOutcome(const Query &row)
             fail(CoreErrorCode::Storage, "Invalid Core capture receipt");
         outcome.fileCapture = FileCaptureAdmission{{std::string(file), receiptNumber(member(*value, "version"))},
             std::string(recording), std::string(evidence)};
+    }
+    if (const auto *value = member(body, "ad-hoc-file")) {
+        const auto file = textMember(*value, "file");
+        const auto recording = textMember(*value, "recording");
+        const auto canonical = textMember(*value, "canonical-recording");
+        const auto evidence = textMember(*value, "evidence");
+        const auto *managed = get<bool>(member(*value, "managed"));
+        const auto *mtimeNs = get<std::uint64_t>(member(*value, "mtime-nanoseconds"));
+        const auto *device = get<std::uint64_t>(member(*value, "file-device"));
+        const auto *inode = get<std::uint64_t>(member(*value, "file-inode"));
+        const auto *ctimeNs = get<std::uint64_t>(member(*value, "ctime-nanoseconds"));
+        if (prefix(file) != "file" || prefix(recording) != "recording" || prefix(canonical) != "recording"
+            || prefix(evidence) != "evidence" || !managed || !mtimeNs || *mtimeNs >= 1000000000
+            || !device || !inode || !ctimeNs || *ctimeNs >= 1000000000)
+            fail(CoreErrorCode::Storage, "Invalid Core ad-hoc file receipt");
+        ScanReadWitness witness{
+            {receiptNumber(member(*value, "byte-size")), receiptSigned(member(*value, "mtime-seconds")),
+                static_cast<int>(*mtimeNs)},
+            *device, *inode, receiptSigned(member(*value, "ctime-seconds")), static_cast<int>(*ctimeNs)};
+        outcome.adHocFile = AdHocFileAdmission{std::string(file), receiptNumber(member(*value, "version")),
+            std::string(recording), std::string(canonical), std::string(evidence), *managed, witness};
     }
     if (const auto *value = member(body, "bindings")) {
         const auto integer = [&](std::string_view name) {
@@ -848,17 +953,6 @@ CoreCommandOutcome proposeListingLink(const Database &db, const ProposeListingLi
     CoreCommandOutcome outcome{commit.frontier, commit.changed, false, {linkId}};
     outcome.linkProposal = LinkProposalOutcome{linkId, evidenceId, "candidate"};
     return outcome;
-}
-
-std::optional<ScanReadWitness> directDiskWitness(const std::string &path)
-{
-    const open_how how{O_PATH | O_CLOEXEC, 0, RESOLVE_NO_SYMLINKS};
-    const int fd = static_cast<int>(syscall(SYS_openat2, AT_FDCWD, path.c_str(), &how, sizeof how));
-    if (fd < 0) return {};
-    struct stat info{};
-    const auto witness = ::fstat(fd, &info) == 0 ? scanReadWitness(info) : std::nullopt;
-    ::close(fd);
-    return witness;
 }
 
 bool directRootMatches(const std::string &rootPath, std::string_view expectedDevice, std::string_view expectedInode)
@@ -1313,6 +1407,297 @@ bool reachesReceipt(const Database &db, const EditGroup &group, const std::vecto
     return false;
 }
 
+CoreCommandOutcome admitAdHocLocalFile(const Database &db, const AdmitAdHocLocalFile &command,
+    const std::function<bool()> &cancelled, CatalogueCommit &commit)
+{
+    checkCancelled(cancelled);
+    checkScanPath(command.nativePath, true);
+    if (!command.witness.signature.mtimeNanoseconds
+        || command.witness.signature.size <= 0
+        || *command.witness.signature.mtimeNanoseconds < 0
+        || *command.witness.signature.mtimeNanoseconds >= 1000000000
+        || command.witness.ctimeNanoseconds < 0
+        || command.witness.ctimeNanoseconds >= 1000000000)
+        fail(CoreErrorCode::Rejected, "Invalid ad-hoc file witness");
+
+    const auto &tags = command.tags;
+    constexpr qsizetype maxArchiveBytes = 256 * 1024;
+    if (!tags.path.isValidUtf16() || !tags.codec.isValidUtf16()
+        || tags.path.toUtf8().toStdString() != command.nativePath
+        || QString::fromStdString(command.nativePath) != tags.path
+        || tags.size != command.witness.signature.size
+        || tags.modified != command.witness.signature.mtimeSeconds
+        || tags.duration < 0
+        || (tags.sampleRate <= 0 && tags.channels <= 0)
+        || tags.archiveSize < 0
+        || tags.archive.size() > maxArchiveBytes
+        || tags.archiveSize > maxArchiveBytes
+        || tags.archive.isEmpty() != (tags.archiveSize == 0))
+        fail(CoreErrorCode::Rejected, "Invalid ad-hoc file tag capture");
+
+    Track track;
+    track.path = tags.path;
+    track.fileSize = tags.size;
+    track.fileMtime = tags.modified;
+    track.durationMs = tags.duration;
+    track.bitrateKbps = tags.bitrate;
+    track.sampleRateHz = tags.sampleRate;
+    track.channels = tags.channels;
+    track.bitDepth = tags.bitDepth;
+    track.codec = tags.codec;
+    track.fullMetadataBlob = tags.archive;
+    track.fullMetadataRawSize = tags.archiveSize;
+    const auto prepared = scanner::prepareFileObservation(track);
+    if (!prepared) fail(CoreErrorCode::Rejected, "Invalid ad-hoc file observation");
+
+    verifyAdHocDiskWitness(command.nativePath, command.witness, false);
+
+    const auto installation = readInstallation(db);
+    GraphBudget budget(cancelled);
+
+    if (command.enabledRoots) {
+        if (command.enabledRoots->size() > maxBindingRoots)
+            fail(CoreErrorCode::Rejected, "Invalid enabled roots for ad-hoc file admission");
+        for (const auto &root : *command.enabledRoots) checkScanPath(root, true);
+    }
+    const bool allowManagedDedup = !command.enabledRoots
+        || pathWithinRoots(command.nativePath, *command.enabledRoots);
+
+    // Prefer an already captured, available managed placement at this path
+    // when the path is within the currently enabled library roots.
+    const std::string_view nativeView(command.nativePath);
+    for (auto slash = allowManagedDedup ? nativeView.rfind('/') : nativeView.npos; slash != nativeView.npos;
+         slash = slash ? nativeView.rfind('/', slash - 1) : nativeView.npos) {
+        checkCancelled(cancelled);
+        Query managed(db, R"(SELECT i.public_id,p.version,p.byte_size,p.mtime_seconds,p.mtime_nanoseconds,
+            w.file_device,w.file_inode,w.ctime_seconds,w.ctime_nanoseconds,c.recording,c.evidence
+            FROM ops_file_root r
+            CROSS JOIN ops_file_placement p ON p.root=r.root
+            JOIN identity i ON i.rid=p.file_rid
+            JOIN ops_file_capture c ON c.file_rid=p.file_rid AND p.pending=0
+                AND c.byte_size=p.byte_size AND c.mtime_seconds=p.mtime_seconds
+                AND c.mtime_nanoseconds IS p.mtime_nanoseconds
+                AND (c.version=p.version OR EXISTS (
+                    SELECT 1 FROM ops_binding_content prior WHERE prior.file_rid=c.file_rid
+                    AND prior.version=c.version AND prior.file_device IS NOT NULL))
+            LEFT JOIN ops_binding_content w ON w.file_rid=c.file_rid AND w.version=c.version
+            WHERE r.absolute_path=?1 AND p.relative_path=?2 AND p.present=1
+                AND NOT EXISTS (SELECT 1 FROM ops_file_failure f WHERE f.file_rid=p.file_rid AND f.version=p.version)
+                AND NOT EXISTS (SELECT 1 FROM ops_file_root_unavailable u WHERE u.root=r.root))",
+            nativeView.substr(0, slash ? slash : 1), nativeView.substr(slash + 1));
+        if (!managed.next()) continue;
+        if (managed.integer(2) != command.witness.signature.size
+            || managed.integer(3) != command.witness.signature.mtimeSeconds
+            || (!managed.null(4) && managed.integer(4) != *command.witness.signature.mtimeNanoseconds))
+            continue;
+        if (const auto stored = storedFileWitness(managed, 5, command.witness.signature);
+            stored && *stored != command.witness)
+            continue;
+        const std::string recording(managed.text(9));
+        const auto canonical = readCanonical(db, AliasRelation::SameAs, recording, GraphTrust{}, budget);
+        commit.frontier = installation.frontier;
+        commit.changed = false;
+        CoreCommandOutcome outcome{installation.frontier, false, false, {}};
+        outcome.adHocFile = AdHocFileAdmission{
+            std::string(managed.text(0)), managed.integer(1), recording, canonical.canonical,
+            std::string(managed.text(10)), true, command.witness};
+        return outcome;
+    }
+
+    RowId nextVersion = 1;
+    bool replacingExisting = false;
+    {
+        Query existing(db, R"(SELECT a.file_rid,i.public_id,a.version,a.byte_size,a.mtime_seconds,a.mtime_nanoseconds,
+            a.file_device,a.file_inode,a.ctime_seconds,a.ctime_nanoseconds,a.recording,a.evidence
+            FROM ops_adhoc_file a JOIN identity i ON i.rid=a.file_rid WHERE a.native_path=?1)", command.nativePath);
+        if (existing.next()) {
+            const ScanFileSignature storedSig{existing.integer(3), existing.integer(4), static_cast<int>(existing.integer(5))};
+            const auto storedWitness = storedFileWitness(existing, 6, storedSig);
+            if (storedWitness && *storedWitness == command.witness) {
+                const std::string recording(existing.text(10));
+                const auto canonical = readCanonical(db, AliasRelation::SameAs, recording, GraphTrust{}, budget);
+                commit.frontier = installation.frontier;
+                commit.changed = false;
+                CoreCommandOutcome outcome{installation.frontier, false, false, {}};
+                outcome.adHocFile = AdHocFileAdmission{
+                    std::string(existing.text(1)), existing.integer(2), recording, canonical.canonical,
+                    std::string(existing.text(11)), false, command.witness};
+                return outcome;
+            }
+            const RowId oldVersion = existing.integer(2);
+            if (oldVersion == std::numeric_limits<RowId>::max())
+                fail(CoreErrorCode::ResourceRefused, "Ad-hoc file version exhausted");
+            nextVersion = oldVersion + 1;
+            replacingExisting = true;
+        }
+    }
+
+    const auto mintSubject = [&](std::string_view kind) {
+        return scanner::FileSubjectIds{mintUnused(db, kind), mintUnused(db, "evidence")};
+    };
+    const auto mintCredits = [&](const scanner::PreparedFileObservation::CreditList &list) {
+        std::vector<std::optional<scanner::FileArtistIds>> bound;
+        if (list.credits.empty() || list.unusableNames) return bound;
+        bound.reserve(list.credits.size());
+        for (std::size_t i = 0; i < list.credits.size(); ++i) {
+            bound.emplace_back(scanner::FileArtistIds{
+                mintUnused(db, "artist"),
+                i == 0 && list.statedIdentifier ? mintUnused(db, "evidence") : std::string()});
+        }
+        return bound;
+    };
+
+    scanner::FileObservationIds ids;
+    ids.file = mintUnused(db, "file");
+    ids.origin = installation.writerOrigin;
+    ids.at = std::max<std::int64_t>(0, QDateTime::currentMSecsSinceEpoch());
+    ids.recording = mintSubject("recording");
+    if (prepared->releaseFields()) ids.release = mintSubject("release");
+    if (prepared->trackFields()) ids.releaseTrack = mintSubject("track");
+    if (prepared->releaseGroupFields()) ids.releaseGroup = mintSubject("release_group");
+    if (prepared->workFields()) ids.work = mintSubject("work");
+    ids.performers = mintCredits(prepared->performers());
+    if (ids.release) ids.albumArtists = mintCredits(prepared->albumArtists());
+
+    auto batch = prepared->materialize(ids);
+    if (!batch) fail(CoreErrorCode::Rejected, "Unable to materialize ad-hoc file observation");
+
+    for (auto &record : batch->records) {
+        if (record.kind != RecordKind::File) continue;
+        auto fileBody = decodeRecord(record.body);
+        setMember(fileBody, "locator", stringValue(localFileLocator(command.nativePath)));
+        checkRecordShape(File, fileBody, batch->carrier, batch->profile);
+        checkSemanticRecord(File, fileBody);
+        record.body = encodeRecord(fileBody);
+        break;
+    }
+
+    const auto appendLink = [&](std::string_view from, std::string_view relation, std::string_view to) {
+        auto link = object();
+        setMember(link, "id", stringValue(mintUnused(db, "link")));
+        setMember(link, "origin", stringValue(ids.origin));
+        setMember(link, "from", stringValue(from));
+        setMember(link, "relation", stringValue(relation));
+        setMember(link, "to", stringValue(to));
+        setMember(link, "state", stringValue("accepted"));
+        setMember(link, "at", signedInteger(ids.at));
+        setMember(link, "supersedes", Value{Value::Array{}});
+        checkRecordShape(Link, link, batch->carrier, batch->profile);
+        checkSemanticRecord(Link, link);
+        batch->records.push_back({Link, encodeRecord(link)});
+    };
+    appendLink(ids.file, "file-of", ids.recording.subject);
+    if (ids.releaseTrack) {
+        appendLink(ids.file, "file-of", ids.releaseTrack->subject);
+        appendLink(ids.releaseTrack->subject, "plays-recording", ids.recording.subject);
+    }
+
+    std::vector<std::string> retiredFiles;
+    if (replacingExisting)
+        retireAdHocFileAtPath(db, *batch, ids.origin, ids.at, command.nativePath, retiredFiles);
+
+    auto evidenceBySubject = object();
+    for (const auto &record : batch->records) {
+        if (record.kind == RecordKind::Evidence) {
+            const auto body = decodeRecord(record.body);
+            setMember(evidenceBySubject, textMember(body, "subject"), stringValue(textMember(body, "id")));
+        }
+    }
+    const auto references = encodeRecord(evidenceBySubject);
+
+    commit = acceptBatch(db, *batch, cancelled);
+    const auto fileRid = identityRow(db, ids.file);
+    if (!fileRid) fail(CoreErrorCode::Storage, "Missing admitted ad-hoc file identity");
+    const ByteView archiveBytes(
+        reinterpret_cast<const std::uint8_t *>(tags.archive.constData()),
+        static_cast<std::size_t>(tags.archive.size()));
+    write(db, R"(INSERT INTO ops_adhoc_file(
+            file_rid,native_path,version,byte_size,mtime_seconds,mtime_nanoseconds,
+            file_device,file_inode,ctime_seconds,ctime_nanoseconds,
+            recording,evidence,duration_ms,archive,archive_size,subject_evidence)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16))",
+        *fileRid, command.nativePath, nextVersion, command.witness.signature.size,
+        command.witness.signature.mtimeSeconds, static_cast<RowId>(*command.witness.signature.mtimeNanoseconds),
+        std::to_string(command.witness.device), std::to_string(command.witness.inode),
+        command.witness.ctimeSeconds, static_cast<RowId>(command.witness.ctimeNanoseconds),
+        ids.recording.subject, ids.recording.evidence, static_cast<RowId>(tags.duration),
+        archiveBytes, static_cast<RowId>(tags.archiveSize), ByteView(references));
+    for (auto &retired : retiredFiles) commit.changedLocalFiles.push_back(std::move(retired));
+    commit.changedLocalFiles.push_back(ids.file);
+
+    CoreCommandOutcome outcome{commit.frontier, true, false, {}};
+    outcome.adHocFile = AdHocFileAdmission{
+        ids.file, nextVersion, ids.recording.subject, ids.recording.subject,
+        ids.recording.evidence, false, command.witness};
+    return outcome;
+}
+
+}
+
+std::optional<ScanReadWitness> directDiskWitness(const std::string &path)
+{
+    const open_how how{O_PATH | O_CLOEXEC, 0, RESOLVE_NO_SYMLINKS};
+    const int fd = static_cast<int>(syscall(SYS_openat2, AT_FDCWD, path.c_str(), &how, sizeof how));
+    if (fd < 0) return {};
+    struct stat info{};
+    const auto witness = ::fstat(fd, &info) == 0 ? scanReadWitness(info) : std::nullopt;
+    ::close(fd);
+    return witness;
+}
+
+void verifyAdHocDiskWitness(const std::string &nativePath, const ScanReadWitness &expected, bool invokeTestHook)
+{
+    if (invokeTestHook) invokeAdHocFileCommitHook();
+    const open_how how{O_PATH | O_CLOEXEC, 0, RESOLVE_NO_SYMLINKS};
+    const int fd = static_cast<int>(syscall(SYS_openat2, AT_FDCWD, nativePath.c_str(), &how, sizeof how));
+    if (fd < 0) {
+        if (errno == ELOOP) fail(CoreErrorCode::UnsafePath, "Ad-hoc file path uses a symbolic link");
+        fail(CoreErrorCode::StaleRevision, "Ad-hoc file is unavailable on disk");
+    }
+    struct stat info{};
+    const auto live = ::fstat(fd, &info) == 0 ? scanReadWitness(info) : std::nullopt;
+    ::close(fd);
+    if (!live || *live != expected)
+        fail(CoreErrorCode::StaleRevision, "Ad-hoc file witness changed before commit");
+}
+
+void retireAdHocFileAtPath(const Database &db, AdmitCatalogue &batch, std::string_view origin, std::int64_t at,
+    std::string_view nativePath, std::vector<std::string> &changedLocalFiles)
+{
+    if (!Query(db, "SELECT 1 FROM sqlite_master WHERE name='ops_adhoc_file'").next()) return;
+    RowId fileRid = 0;
+    std::string fileId;
+    {
+        Query row(db, R"(SELECT a.file_rid,i.public_id FROM ops_adhoc_file a
+            JOIN identity i ON i.rid=a.file_rid WHERE a.native_path=?1)", nativePath);
+        if (!row.next()) return;
+        fileRid = row.integer(0);
+        fileId = std::string(row.text(1));
+    }
+    GraphBudget budget;
+    Query links(db, R"(SELECT k.k,k.to_term FROM link_key k
+        WHERE k.from_rid=?1 AND k.relation='file-of' AND k.state=3)", fileRid);
+    while (links.next()) {
+        const auto heads = storedHeads(db, {Link, links.integer(0)}, budget);
+        if (heads.empty()) continue;
+        Value::Array parents;
+        parents.reserve(heads.size());
+        for (const auto &head : heads) parents.push_back(stringValue(head.id));
+        auto link = object();
+        setMember(link, "id", stringValue(mintUnused(db, "link")));
+        setMember(link, "origin", stringValue(origin));
+        setMember(link, "from", stringValue(fileId));
+        setMember(link, "relation", stringValue("file-of"));
+        setMember(link, "to", stringValue(links.text(1)));
+        setMember(link, "state", stringValue("retracted"));
+        setMember(link, "at", signedInteger(at));
+        setMember(link, "supersedes", Value{std::move(parents)});
+        checkRecordShape(Link, link, batch.carrier, batch.profile);
+        checkSemanticRecord(Link, link);
+        batch.records.push_back({Link, encodeRecord(link)});
+    }
+    write(db, "DELETE FROM ops_adhoc_file WHERE file_rid=?1", fileRid);
+    changedLocalFiles.push_back(std::move(fileId));
 }
 
 StorePaths::LibraryRootsLock verifyLegacyIdentityProofs(const Database &db,
@@ -1366,6 +1751,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
     const auto *restore = std::get_if<StageFileBindingRestore>(&command.body);
     const auto *proposeLink = std::get_if<ProposeListingLink>(&command.body);
     const auto *reconcile = std::get_if<ReconcileLegacyIdentities>(&command.body);
+    const auto *adHoc = std::get_if<AdmitAdHocLocalFile>(&command.body);
     const std::string_view kind = edit ? "annotation" : trust ? "trust" : "catalogue";
 
     auto act = object();
@@ -1571,6 +1957,8 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
             hash.add(static_cast<std::uint64_t>(proof.witnessDurationMs));
         }
         body = hash.result(HashedAct::ReconcileLegacyIdentities);
+    } else if (adHoc) {
+        body = fingerprint(*adHoc);
     } else {
         if (trust->decision != UserTrust::Grant && trust->decision != UserTrust::Revoke)
             fail(CoreErrorCode::Rejected, "Invalid Core trust decision");
@@ -1588,7 +1976,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
                 fail(CoreErrorCode::Rejected, edit ? "WRITE-EDIT-REUSED" : "CORE-COMMAND-ID-REUSED");
             auto outcome = previousOutcome(prior);
             if (bool(outcome.bindings) != bool(bindings) || bool(outcome.fileCapture) != bool(capture) || bool(outcome.observation) != bool(observation) || bool(outcome.fileScan) != bool(scan)
-                || bool(outcome.linkProposal) != bool(proposeLink)
+                || bool(outcome.linkProposal) != bool(proposeLink) || bool(outcome.adHocFile) != bool(adHoc)
                 || outcome.filePlacements.size() != (placements ? placements->files.size() : 0))
                 fail(CoreErrorCode::Storage, "Core receipt result does not match the command");
             if (edit && !local) {
@@ -1687,6 +2075,8 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         outcome = proposeListingLink(db, *proposeLink, cancelled, commit);
     } else if (reconcile) {
         outcome = admitLegacyIdentityReconciliation(db, *reconcile, reconcileContext, cancelled, commit);
+    } else if (adHoc) {
+        outcome = admitAdHocLocalFile(db, *adHoc, cancelled, commit);
     } else {
         commit = changeUserTrust(db, trust->origin, trust->decision, cancelled);
         outcome = {commit.frontier, commit.changed, false, {}};

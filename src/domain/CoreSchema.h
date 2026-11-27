@@ -28,7 +28,30 @@ inline constexpr int genreSettingsSchemaVersion = 20;
 inline constexpr int privateDerivedIndexSchemaVersion = 21;
 inline constexpr int pairEventIndexSchemaVersion = 22;
 inline constexpr int fileLocatorIndexSchemaVersion = 23;
-inline constexpr int schemaVersion = fileLocatorIndexSchemaVersion;
+inline constexpr int adHocFileSchemaVersion = 24;
+inline constexpr int schemaVersion = adHocFileSchemaVersion;
+
+inline constexpr const char *adHocFileSchema[] = {
+    R"(CREATE TABLE ops_adhoc_file(
+        file_rid INTEGER PRIMARY KEY REFERENCES entity(rid),
+        native_path TEXT NOT NULL UNIQUE COLLATE BINARY,
+        version INTEGER NOT NULL CHECK(version>=1),
+        byte_size INTEGER NOT NULL CHECK(byte_size>0),
+        mtime_seconds INTEGER NOT NULL,
+        mtime_nanoseconds INTEGER NOT NULL CHECK(mtime_nanoseconds>=0 AND mtime_nanoseconds<1000000000),
+        file_device TEXT NOT NULL,
+        file_inode TEXT NOT NULL,
+        ctime_seconds INTEGER NOT NULL,
+        ctime_nanoseconds INTEGER NOT NULL CHECK(ctime_nanoseconds>=0 AND ctime_nanoseconds<1000000000),
+        recording TEXT NOT NULL,
+        evidence TEXT NOT NULL,
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        archive BLOB NOT NULL,
+        archive_size INTEGER NOT NULL CHECK(archive_size>=0),
+        subject_evidence BLOB NOT NULL
+    ))",
+    "CREATE INDEX ops_adhoc_file_recording ON ops_adhoc_file(recording,file_rid)",
+};
 
 inline constexpr const char *fileLocatorIndexSchema[] = {
     R"(CREATE TABLE ops_file_locator(

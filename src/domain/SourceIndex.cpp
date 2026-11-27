@@ -105,7 +105,7 @@ bool bindingLink(std::string_view relation)
 }
 
 std::vector<IndexedSource> indexedSources(const Database &db, CoreView &view, std::string_view recording,
-    bool scannerManaged, bool bindingManaged)
+    bool scannerManaged, bool bindingManaged, bool adHocManaged)
 {
     std::vector<IndexedSource> result;
     for (auto &accepted : view.recordingSources(recording)) {
@@ -150,6 +150,15 @@ std::vector<IndexedSource> indexedSources(const Database &db, CoreView &view, st
                             });
                         if (source.accepted.bindings.empty()) continue;
                     }
+                } else if (adHocManaged) {
+                    Query adHoc(db, R"(SELECT a.native_path
+                        FROM identity i JOIN ops_adhoc_file a ON a.file_rid=i.rid
+                        WHERE i.public_id=?1)", source.accepted.id);
+                    if (adHoc.next()) {
+                        address.locator = std::string(adHoc.text(0));
+                        address.managedPresent = true;
+                        address.scanRoot = 0;
+                    }
                 }
             }
             source.address = std::move(address);
@@ -171,13 +180,14 @@ void project(const Database &db, const AffectedRecordings &affected,
 {
     const bool scannerManaged = Query(db, "SELECT 1 FROM sqlite_master WHERE name='ops_file_capture'").next();
     const bool bindingManaged = Query(db, "SELECT 1 FROM sqlite_master WHERE name='ops_binding_source'").next();
+    const bool adHocManaged = Query(db, "SELECT 1 FROM sqlite_master WHERE name='ops_adhoc_file'").next();
     std::set<std::string, std::less<>> visited;
     for (const auto &recording : affected.ids) {
         if (visited.contains(recording)) continue;
         CoreView view(db, {{}, cancelled});
         const auto &group = view.sourceGroup(recording);
         visited.insert(group.members.begin(), group.members.end());
-        visit(group, indexedSources(db, view, recording, scannerManaged, bindingManaged));
+        visit(group, indexedSources(db, view, recording, scannerManaged, bindingManaged, adHocManaged));
     }
 }
 
@@ -290,9 +300,10 @@ IndexedRecordingSources decodeGroup(std::string_view canonical, ByteView bytes)
             LocalSourceAddress local{std::move(field<std::string>(address[0]))};
             if (address.size() == 3) {
                 const auto root = field<std::uint64_t>(address[2]);
-                if (root == 0 || !std::in_range<RowId>(root)) invalidProjection();
+                if (!std::in_range<RowId>(root)) invalidProjection();
                 local.managedPresent = field<bool>(address[1]);
                 local.scanRoot = static_cast<RowId>(root);
+                if (local.scanRoot == 0 && local.managedPresent != true) invalidProjection();
             }
             indexed.address = std::move(local);
         } else {

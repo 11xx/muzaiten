@@ -576,7 +576,7 @@ QString selectCoreFile(CoreStore &core, LegacySource::PlaybackWitnesses &bridge,
         selected.clear();
         const auto canonical = core.resolvePlaylistRecording(occurrence.recording, id, roots,
             [&](const LocalDirectoryFile &file) {
-                if (file.id != id || file.path != local->locator || !file.archiveSize) return;
+                if (file.id != id || file.path != local->locator || (!file.adHoc && !file.archiveSize)) return;
                 project(file);
             }, {});
         if (canonical && !selected.isEmpty()) return selected;
@@ -841,8 +841,12 @@ QJsonObject QueueSession::snapshotTrackToJson(const Track &track, bool core)
             };
             if (track.localFile->observed.signature.mtimeNanoseconds)
                 file.insert(QStringLiteral("mtimeNanoseconds"), *track.localFile->observed.signature.mtimeNanoseconds);
+            if (track.localFile->adHoc)
+                file.insert(QStringLiteral("adHoc"), true);
             json.insert(QStringLiteral("localFile"), file);
         }
+        if (track.mpdCatalogue)
+            json.insert(QStringLiteral("mpdCatalogue"), true);
     }
     return json;
 }
@@ -877,9 +881,11 @@ Track QueueSession::snapshotTrackFromJson(const QJsonObject &object)
             identity.observed.inode = file.value(QStringLiteral("inode")).toString().toULongLong();
             identity.observed.ctimeSeconds = file.value(QStringLiteral("ctimeSeconds")).toString().toLongLong();
             identity.observed.ctimeNanoseconds = file.value(QStringLiteral("ctimeNanoseconds")).toInt();
+            identity.adHoc = file.value(QStringLiteral("adHoc")).toBool(false);
             track.localFile = std::move(identity);
         }
     }
+    track.mpdCatalogue = object.value(QStringLiteral("mpdCatalogue")).toBool(false);
     return track;
 }
 
@@ -1099,7 +1105,7 @@ QString QueueSession::corePlaybackPath(const Track &track) const
         // catalogue association. Its exact placement still has a live witness.
         if (!track.queueOccurrenceBody.isEmpty() || !track.localFile) return {};
         const auto path = QFile::encodeName(track.path).toStdString();
-        if (m_coreSourceRoots && std::ranges::none_of(*m_coreSourceRoots, [&](const auto &root) {
+        if (!track.localFile->adHoc && m_coreSourceRoots && std::ranges::none_of(*m_coreSourceRoots, [&](const auto &root) {
                 return path.starts_with(root == "/" ? root : root + '/');
             })) return {};
         auto core = CoreStore::open(m_core->ratingCorePath());
@@ -1111,12 +1117,12 @@ QString QueueSession::corePlaybackPath(const Track &track) const
                 const bool matching = [&] {
                     if (file.placementVersion == track.localFile->placementVersion)
                         return file.observed == track.localFile->observed;
-                    if (file.pending) return false;
+                    if (file.pending || file.adHoc) return false;
                     const auto published = core->isRatingPublicationSuccessor(
                         file.id, track.localFile->observed, file.observed);
                     return published && *published;
                 }();
-                if (matching && file.archiveSize) selected = track.path;
+                if (matching && (file.adHoc || file.archiveSize)) selected = track.path;
             }, /*allowNewerVersion=*/true);
         return checked ? selected : QString{};
     }

@@ -668,11 +668,8 @@ void FileExplorerView::showContextMenu(const QPoint &pos)
         else if (addQueueTemp != nullptr && selected == addQueueTemp) action = 4;
         if (action < 0) return;
         auto deliver = [this, action](QVector<Track> tracks) {
-            if (action == 0 && !tracks.isEmpty()) {
-                emit trackActivated(tracks.first());
-                tracks.removeFirst();
-                if (!tracks.isEmpty()) emit addToQueueRequested(tracks);
-            } else if (action == 1) emit playNextRequested(tracks);
+            if (action == 0 && !tracks.isEmpty()) emit playAllRequested(tracks);
+            else if (action == 1) emit playNextRequested(tracks);
             else if (action == 2) emit addToQueueRequested(tracks);
             else if (action == 3) emit playNextTemporaryRequested(tracks);
             else if (action == 4) emit addToQueueTemporaryRequested(tracks);

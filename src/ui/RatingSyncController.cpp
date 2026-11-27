@@ -1,6 +1,7 @@
 #include "ui/RatingSyncController.h"
 #include "ui/MainWindow.h"
 #include "app/AppCore.h"
+#include "core/MediaRef.h"
 #include "core/ScanReadWitness.h"
 #include "domain/CoreStore.h"
 #include "runtime/CoreClient.h"
@@ -1201,7 +1202,7 @@ void RatingSyncController::dispatchEdit(const EditKey &key, bool immediateRead)
 
     m_window.m_core->post([commitTrack, subject = key.subject, isPref, prefText, commitRating, commitSource,
         expectedHeads, immediateRead, editToken, onReply = std::move(onReply)](AppCore &core) mutable {
-        if (!isPref && commitTrack.localFile) {
+        if (!isPref && commitTrack.localFile && !commitTrack.localFile->adHoc) {
             core.ratingSyncService()->applyIsolatedRating(commitTrack, commitRating,
                 [onReply = std::move(onReply)](RatingEditAck result) mutable {
                     onReply(std::move(result.revisions), std::move(result.error));
@@ -1551,8 +1552,27 @@ void RatingSyncController::applyReleaseRating(const QString &release, int rating
 
 void RatingSyncController::applyTrackRating(const Track &track, int rating, const QString &source)
 {
-    if (m_window.m_core->environment().selectedHistory && (track.localFile || !recordingOf(track).isEmpty()))
-        return applyCoreRating(track, recordingOf(track), rating, source);
+    if (m_window.m_core->environment().selectedHistory) {
+        if (track.localFile || !recordingOf(track).isEmpty())
+            return applyCoreRating(track, recordingOf(track), rating, source);
+        if (!track.path.isEmpty() && !isExtensionMedia(track.path) && !track.mpdCatalogue) {
+            m_window.m_core->admitLocalFiles(this, {track.path},
+                [this, receiver = QPointer(this), rating, source](AppCore::LocalFileAdmissionResult result) {
+                    if (!receiver) return;
+                    if (!result.error.isEmpty() || result.items.isEmpty() || !result.items.front().track) {
+                        const QString error = !result.error.isEmpty() ? result.error
+                            : (!result.items.isEmpty() && !result.items.front().error.isEmpty()
+                                ? result.items.front().error
+                                : QStringLiteral("Could not admit file for Core rating"));
+                        m_window.statusBar()->showMessage(error, 10000);
+                        return;
+                    }
+                    const Track admitted = *result.items.front().track;
+                    applyCoreRating(admitted, recordingOf(admitted), rating, source);
+                });
+            return;
+        }
+    }
     m_window.m_core->post([track, rating, source, receiver = QPointer(this)](AppCore &core) {
         auto &ratings = *core.ratingSyncService();
         if (!ratings.isolated() || track.localFile) return ratings.applyTrackRating(track, rating, source);

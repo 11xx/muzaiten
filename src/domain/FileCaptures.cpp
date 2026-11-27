@@ -1018,11 +1018,14 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
         SlotRevisions observedSlots;
         if (!old.null(2) && (prepared->releasePosition() || reconciling))
             observedSlots = observeSlot(db, batch, file.rid, ids, old.text(2), !reconciling, deferredSlots);
+        std::vector<std::string> retiredAdHoc;
+        retireAdHocFileAtPath(db, batch, ids.origin, ids.at, file.path, retiredAdHoc);
         if (!batch.records.empty()) {
             commit = acceptBatch(db, batch, cancelled);
             keepRecordingRevision(db, file.rid, recording);
             keepSlotRevisions(db, file.rid, observedSlots);
         }
+        for (auto &id : retiredAdHoc) commit.changedLocalFiles.push_back(std::move(id));
         storeDeferredSlots(db, file.rid, assignments, deferredSlots);
         storeDiscardedEvidence(db, assignments, discardedEvidence);
         const auto updatedAssignments = encodeRecord(assignments);
@@ -1126,6 +1129,8 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
         slotRevisions = observeSlot(db, *batch, file.rid, ids, desiredSlot, retained && !reconciling, deferredSlots);
     if (ids.releaseTrack)
         bindSource(db, *batch, ids, ids.releaseTrack->subject, "plays-recording", ids.recording.subject);
+    std::vector<std::string> retiredAdHoc;
+    retireAdHocFileAtPath(db, *batch, ids.origin, ids.at, file.path, retiredAdHoc);
     auto evidenceBySubject = object();
     for (const auto &record : batch->records) {
         if (record.kind == RecordKind::Evidence) {
@@ -1134,6 +1139,7 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
         }
     }
     commit = acceptBatch(db, *batch, cancelled);
+    for (auto &id : retiredAdHoc) commit.changedLocalFiles.push_back(std::move(id));
     if (!retractedRecordingRevision.empty())
         retractedRecordings[std::string(old.text(1))] = retractedRecordingRevision;
     if (!recordingRevision.empty()) {

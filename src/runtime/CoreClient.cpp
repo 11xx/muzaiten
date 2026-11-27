@@ -485,6 +485,56 @@ void CoreClient::submitPlaylist(QObject *context, muzaiten::domain::PlaylistComm
     else if (done) done({}, {}, QStringLiteral("Runtime is unavailable"));
 }
 
+void CoreClient::admitLocalFiles(QObject *context, QStringList paths,
+    std::function<void(AppCore::LocalFileAdmissionResult)> done,
+    std::shared_ptr<const std::atomic_bool> cancelled)
+{
+    QObject *target = context ? context : this;
+    Q_ASSERT(target->thread() == thread());
+    const QPointer<QObject> interest(target);
+    auto localCancel = std::make_shared<std::atomic_bool>(false);
+    const auto closed = connect(target, &QObject::destroyed, this, [localCancel] {
+        localCancel->store(true, std::memory_order_release);
+    });
+    auto combinedCancel = cancelled;
+    if (!combinedCancel) {
+        combinedCancel = localCancel;
+    } else {
+        // Also cancel localCancel if the caller's token is already set.
+        if (combinedCancel->load(std::memory_order_acquire))
+            localCancel->store(true, std::memory_order_release);
+    }
+    const auto finish = [receiver = QPointer(this), interest, closed, done = std::move(done)]
+        (AppCore::LocalFileAdmissionResult result) {
+        if (!receiver) return;
+        QMetaObject::invokeMethod(receiver, [interest, closed, done, result = std::move(result)]() mutable {
+            QObject::disconnect(closed);
+            if (interest && done) done(std::move(result));
+        }, Qt::QueuedConnection);
+    };
+    query(target, [paths = std::move(paths), finish, localCancel, cancelled](AppCore &core) mutable {
+        auto isCancelled = [localCancel, cancelled]() {
+            return localCancel->load(std::memory_order_acquire)
+                || (cancelled && cancelled->load(std::memory_order_acquire));
+        };
+        if (isCancelled()) {
+            finish({{}, QStringLiteral("Cancelled")});
+            return QJsonObject{};
+        }
+        core.admitLocalFiles(&core, std::move(paths),
+            [finish, isCancelled](AppCore::LocalFileAdmissionResult result) mutable {
+                if (isCancelled()) return;
+                finish(std::move(result));
+            }, isCancelled);
+        return QJsonObject{};
+    }, [finish](Async::Result<QJsonObject> result) {
+        if (!result.ok()) {
+            finish({{}, result.error.message.isEmpty()
+                ? QStringLiteral("Runtime is unavailable") : result.error.message});
+        }
+    });
+}
+
 void CoreClient::openCatalogue(QUuid route, quint64 serial, QString extension, QString destination)
 {
     sendCatalogue(route, serial, [route, serial, extension = std::move(extension), destination = std::move(destination)](ExtensionHost &host) {

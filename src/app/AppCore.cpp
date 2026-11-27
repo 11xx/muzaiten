@@ -17,6 +17,7 @@
 #include "core/MediaRef.h"
 #include "core/GenreTags.h"
 #include "core/MetadataBlob.h"
+#include "core/ScanReadWitness.h"
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
 #include "db/SettingsStore.h"
@@ -60,6 +61,7 @@
 #include "runtime/ScanService.h"
 #include "scanner/CoreScanStore.h"
 #include "scanner/LegacyScanStore.h"
+#include "scanner/TagReader.h"
 #include "runtime/ImportService.h"
 #include "runtime/RatingSyncService.h"
 #include "runtime/AnalysisService.h"
@@ -83,10 +85,17 @@
 #include <QThread>
 #include <QTimer>
 #include <QUuid>
+#include <QtConcurrent/QtConcurrentRun>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
+#include <fcntl.h>
+#include <linux/openat2.h>
 #include <optional>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #include <utility>
 
 #if defined(__GLIBC__)
@@ -571,6 +580,13 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
         const PathResolution resolution = resolver.resolveLocalPath(track.path, PathUse::Read);
         return resolution.preferredPath;
     });
+    if (scanner) {
+        m_player->setTrackGuard([](const Track &track) {
+            return isExtensionMedia(track.path) || track.localFile.has_value()
+                || track.localCatalogue.has_value() || track.mpdCatalogue
+                || !track.queueOccurrenceBody.isEmpty();
+        });
+    }
     m_player->setRandomTrackProvider([this](int count, const QSet<QString> &excludePaths) {
         return radioSources().randomTracks(count, excludePaths);
     });
@@ -1001,6 +1017,7 @@ void AppCore::beginShutdown(std::function<void(bool)> done, std::chrono::millise
     m_legacyIdentityReconcilePending = false;
     if (m_legacyIdentityCancel) m_legacyIdentityCancel->store(true, std::memory_order_release);
     if (m_legacyIdentityRequest) m_legacyIdentityRequest->cancel();
+    if (m_adHocAdmissionCancel) m_adHocAdmissionCancel->store(true, std::memory_order_release);
     ++m_radioRequestId;
     ++m_radioShuffleSyncId;
     cancelRadioStartPreparation();
@@ -1089,6 +1106,10 @@ void AppCore::beginShutdown(std::function<void(bool)> done, std::chrono::millise
         ++drain->pending;
         m_legacyIdentityDrained = arrived;
     }
+    if (m_activeAdHocAdmissions > 0) {
+        ++drain->pending;
+        m_adHocAdmissionsDrained = arrived;
+    }
     ++drain->pending;
     connect(m_analysisService, &AnalysisService::stopped, this, arrived, Qt::SingleShotConnection);
     m_analysisService->shutdown();
@@ -1156,6 +1177,10 @@ void AppCore::beginLibraryRootsUpdate(std::function<void()> ready)
     m_legacyIdentityReconcilePending = false;
     if (m_legacyIdentityCancel) m_legacyIdentityCancel->store(true, std::memory_order_release);
     if (m_legacyIdentityRequest) m_legacyIdentityRequest->cancel();
+    if (m_adHocAdmissionCancel) {
+        std::exchange(m_adHocAdmissionCancel, std::make_shared<std::atomic_bool>(false))
+            ->store(true, std::memory_order_release);
+    }
     if (m_catalogueOwner) {
         m_catalogueOwner->flush(this, [ready = std::move(ready)](bool) {
             if (ready) ready();
@@ -4530,6 +4555,286 @@ void AppCore::submitCatalogueAction(ExtensionCatalogue::ActionSelection selectio
     enqueue(action == Enqueue ? QueuePlacement::Append : action == PlayNext ? QueuePlacement::Next : QueuePlacement::Replace);
 }
 
+void AppCore::admitLocalFiles(QObject *requester, QStringList paths, LocalFileAdmissionReply reply,
+    std::function<bool()> cancelled)
+{
+    using namespace muzaiten::domain;
+    const QPointer<QObject> interest(requester ? requester : this);
+    auto failImmediate = [interest, &reply](const QString &message) {
+        if (interest && reply) reply({{}, message});
+    };
+    if (m_shutdownStarted || !m_selectedHistory || !m_catalogueOwner) {
+        failImmediate(QStringLiteral("Core local file admission is unavailable"));
+        return;
+    }
+    if (paths.isEmpty()) {
+        if (interest && reply) reply({});
+        return;
+    }
+    if (paths.size() > 5000) {
+        failImmediate(QStringLiteral("Too many local files requested for admission"));
+        return;
+    }
+
+    struct PreparedItem {
+        QString requestedPath{};
+        QString cleanedPath{};
+        std::optional<Track> resolvedTrack{};
+        std::optional<AdmitAdHocLocalFile> command{};
+        std::optional<Track> readTrack{};
+        QString error{};
+    };
+
+    ++m_activeAdHocAdmissions;
+    auto shutdownCancel = m_adHocAdmissionCancel;
+    const auto isCancelled = [shutdownCancel, cancelled = std::move(cancelled)]() {
+        return (shutdownCancel && shutdownCancel->load(std::memory_order_acquire))
+            || (cancelled && cancelled());
+    };
+    auto finishRequest = [this, interest, reply = std::move(reply)](LocalFileAdmissionResult result) mutable {
+        Q_ASSERT(m_activeAdHocAdmissions > 0);
+        if (--m_activeAdHocAdmissions == 0) {
+            if (auto drained = std::exchange(m_adHocAdmissionsDrained, {})) drained();
+        }
+        if (interest && reply) reply(std::move(result));
+    };
+
+    const auto corePath = m_selectedHistory->corePath();
+    const auto enabledRoots = LocalCatalogue::configuredLocalRoots(*m_database, {});
+
+    auto prepared = std::make_shared<std::vector<PreparedItem>>();
+    prepared->reserve(static_cast<std::size_t>(paths.size()));
+    for (const QString &path : paths) {
+        PreparedItem item;
+        item.requestedPath = path;
+        prepared->push_back(std::move(item));
+    }
+
+    auto readWitness = [](const std::string &native, QString &error) -> std::optional<ScanReadWitness> {
+        const open_how how{O_PATH | O_CLOEXEC, 0, RESOLVE_NO_SYMLINKS};
+        const int fd = static_cast<int>(syscall(SYS_openat2, AT_FDCWD, native.c_str(), &how, sizeof how));
+        if (fd < 0) {
+            error = errno == ELOOP
+                ? QStringLiteral("Symbolic link paths are not supported")
+                : QStringLiteral("File is unavailable");
+            return std::nullopt;
+        }
+        struct stat info{};
+        const auto witness = ::fstat(fd, &info) == 0 ? scanReadWitness(info) : std::nullopt;
+        ::close(fd);
+        if (!witness || witness->signature.size <= 0) {
+            error = QStringLiteral("Path is not a readable regular file");
+            return std::nullopt;
+        }
+        return witness;
+    };
+
+    auto applyPersonalRating = [](const CoreStore &core, const CoreInstallation &install,
+                                  Track &track, const std::string &subject) {
+        if (subject.empty()) return;
+        const std::array subjects{subject};
+        const auto views = core.personalViews(install.listener, subjects, {});
+        if (!views || views->empty()) return;
+        const auto &rating = views->front().active;
+        if (rating.state == PersonalState::Unobserved) {
+            track.hasUserRating = false;
+            return;
+        }
+        track.hasUserRating = rating.state == PersonalState::Set || rating.state == PersonalState::Cleared;
+        track.effectiveRating0To100 = rating.score ? static_cast<int>(*rating.score) : Rating::unset;
+    };
+
+    (void)QtConcurrent::run([this, life = QPointer(this), corePath, enabledRoots, prepared,
+                             isCancelled, readWitness, applyPersonalRating,
+                             finishRequest = std::move(finishRequest)]() mutable {
+        std::optional<CoreStore> core;
+        std::optional<CoreInstallation> install;
+        if (auto opened = CoreStore::open(corePath)) {
+            if (auto inst = opened->installation()) {
+                install = std::move(*inst);
+                core.emplace(std::move(*opened));
+            }
+        }
+        TagReader reader;
+        for (auto &item : *prepared) {
+            if (isCancelled()) break;
+            if (item.requestedPath.isEmpty() || TrackJson::publicPath(item.requestedPath) != item.requestedPath
+                || isExtensionMedia(item.requestedPath)) {
+                item.error = QStringLiteral("Invalid local file path");
+                continue;
+            }
+            const QString cleaned = QDir::cleanPath(QFileInfo(item.requestedPath).absoluteFilePath());
+            if (cleaned.isEmpty() || !cleaned.startsWith(u'/') || cleaned.startsWith(QLatin1String("//"))
+                || cleaned.contains(QChar::Null)) {
+                item.error = QStringLiteral("Invalid local file path");
+                continue;
+            }
+            const std::string native = QFile::encodeName(cleaned).toStdString();
+            if (native.empty() || native.size() > 4096 || LocalCatalogue::representablePath(native) != cleaned) {
+                item.error = QStringLiteral("File path cannot be represented in Core");
+                continue;
+            }
+            item.cleanedPath = cleaned;
+            const auto witness = readWitness(native, item.error);
+            if (!witness) continue;
+
+            if (core && install) {
+                Track matched;
+                const auto lookup = core->visitLocalCatalogueFile(native, enabledRoots,
+                    [&](const LocalDirectoryFile &capture,
+                        const std::vector<LocalCatalogueFile::Membership> &memberships) {
+                        if (capture.pending || capture.archive.empty() || capture.observed != *witness) return;
+                        matched = LocalCatalogue::projectLocalFile(capture, cleaned).first;
+                        auto &identity = matched.localCatalogue.emplace();
+                        const QString observedRec = QString::fromUtf8(capture.recording.data(), capture.recording.size());
+                        identity.observedRecording = observedRec;
+                        if (!memberships.empty()) {
+                            identity.recording = QString::fromStdString(memberships.front().recording);
+                            identity.canonicalRecording = QString::fromStdString(memberships.front().canonicalRecording);
+                        } else if (!observedRec.isEmpty()) {
+                            identity.recording = observedRec;
+                            if (const auto canon = core->canonical(AliasRelation::SameAs, capture.recording))
+                                identity.canonicalRecording = QString::fromStdString(canon->canonical);
+                            else
+                                identity.canonicalRecording = observedRec;
+                        }
+                        if (!identity.recording.isEmpty()) {
+                            const auto subject = !identity.canonicalRecording.isEmpty()
+                                ? identity.canonicalRecording.toStdString()
+                                : identity.recording.toStdString();
+                            applyPersonalRating(*core, *install, matched, subject);
+                        }
+                    });
+                if (lookup && *lookup == LocalCatalogueFileLookup::Matched && matched.localFile
+                    && matched.localCatalogue && !matched.localCatalogue->recording.isEmpty()) {
+                    item.resolvedTrack = std::move(matched);
+                    continue;
+                }
+            }
+
+            Track readTrack;
+            MetadataBlob::FullMetadata fullMetadata;
+            const auto observed = reader.readObserved(
+                native, witness->signature, readTrack, fullMetadata, /*rejectSymlinkAncestors=*/true);
+            if (!observed || !readTrack.scanError.isEmpty()
+                || (readTrack.sampleRateHz <= 0 && readTrack.channels <= 0)) {
+                item.error = !readTrack.scanError.isEmpty()
+                    ? readTrack.scanError : QStringLiteral("File is not playable audio");
+                continue;
+            }
+            const auto encoded = MetadataBlob::encode(fullMetadata);
+            constexpr qsizetype maxArchiveBytes = 256 * 1024;
+            if (encoded.data.isEmpty() || encoded.data.size() > maxArchiveBytes || encoded.rawSize > maxArchiveBytes) {
+                item.error = QStringLiteral("File metadata exceeds the admission limit");
+                continue;
+            }
+            readTrack.path = cleaned;
+            readTrack.parentDir = QFileInfo(cleaned).absolutePath();
+            readTrack.filename = QFileInfo(cleaned).fileName();
+            readTrack.fileSize = observed->signature.size;
+            readTrack.fileMtime = observed->signature.mtimeSeconds;
+            readTrack.fullMetadataBlob = encoded.data;
+            readTrack.fullMetadataRawSize = encoded.rawSize;
+            readTrack.missing = false;
+            readTrack.scanError.clear();
+            item.command.emplace(AdmitAdHocLocalFile{native, *observed, FileTagCapture(readTrack), enabledRoots});
+            item.readTrack = std::move(readTrack);
+        }
+
+        if (!life) return;
+        QMetaObject::invokeMethod(life.data(), [this, life, corePath, prepared, isCancelled,
+                                              applyPersonalRating,
+                                              finishRequest = std::move(finishRequest)]() mutable {
+            if (!life) return;
+            if (m_shutdownStarted || !m_catalogueOwner || isCancelled()) {
+                finishRequest({{}, QStringLiteral("Ad-hoc file admission cancelled")});
+                return;
+            }
+            auto finishHolder = std::make_shared<decltype(finishRequest)>(std::move(finishRequest));
+            auto pump = std::make_shared<std::function<void(std::size_t, int)>>();
+            *pump = [this, life, corePath, prepared, isCancelled, applyPersonalRating,
+                     finishHolder, pump](std::size_t index, int busyRetries) mutable {
+                if (!life) return;
+                if (m_shutdownStarted || !m_catalogueOwner || isCancelled()) {
+                    (*finishHolder)({{}, QStringLiteral("Ad-hoc file admission cancelled")});
+                    *pump = {};
+                    return;
+                }
+                while (index < prepared->size() && !(*prepared)[index].command) {
+                    ++index;
+                }
+                if (index >= prepared->size()) {
+                    std::optional<CoreStore> hydrateCore;
+                    std::optional<CoreInstallation> hydrateInstall;
+                    if (auto opened = CoreStore::open(corePath)) {
+                        if (auto inst = opened->installation()) {
+                            hydrateInstall = std::move(*inst);
+                            hydrateCore.emplace(std::move(*opened));
+                        }
+                    }
+                    LocalFileAdmissionResult out;
+                    out.items.reserve(static_cast<qsizetype>(prepared->size()));
+                    for (auto &item : *prepared) {
+                        if (item.resolvedTrack && item.resolvedTrack->localCatalogue && hydrateCore && hydrateInstall
+                            && item.command) {
+                            const auto &cat = *item.resolvedTrack->localCatalogue;
+                            const auto subject = !cat.canonicalRecording.isEmpty()
+                                ? cat.canonicalRecording.toStdString()
+                                : cat.recording.toStdString();
+                            applyPersonalRating(*hydrateCore, *hydrateInstall, *item.resolvedTrack, subject);
+                        }
+                        out.items.push_back({item.requestedPath, std::move(item.resolvedTrack), std::move(item.error)});
+                    }
+                    (*finishHolder)(std::move(out));
+                    *pump = {};
+                    return;
+                }
+
+                auto &item = (*prepared)[index];
+                CoreCommand cmd{QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(), *item.command, {}};
+                const auto sent = m_catalogueOwner->submit(this, std::move(cmd),
+                    [life, prepared, index, pump](CoreResult<CoreCommandOutcome> outcome) {
+                        if (!life) return;
+                        auto &slot = (*prepared)[index];
+                        if (!outcome || !outcome->adHocFile) {
+                            slot.error = !outcome
+                                ? QString::fromStdString(outcome.error().detail)
+                                : QStringLiteral("Ad-hoc file admission did not return an identity");
+                        } else {
+                            const auto &admitted = *outcome->adHocFile;
+                            Track hydrated = *slot.readTrack;
+                            hydrated.missing = false;
+                            hydrated.scanError.clear();
+                            hydrated.localFile = LocalFileIdentity{
+                                QString::fromStdString(admitted.file),
+                                admitted.version,
+                                admitted.witness,
+                                !admitted.managed,
+                            };
+                            auto &cat = hydrated.localCatalogue.emplace();
+                            cat.recording = QString::fromStdString(admitted.recording);
+                            cat.canonicalRecording = QString::fromStdString(admitted.canonicalRecording);
+                            cat.observedRecording = cat.recording;
+                            slot.resolvedTrack = std::move(hydrated);
+                        }
+                        if (*pump) (*pump)(index + 1, 0);
+                    });
+                if (!sent) {
+                    if (sent.error().code == CoreErrorCode::Busy && busyRetries < 40) {
+                        QTimer::singleShot(15, this, [life, index, busyRetries, pump] {
+                            if (life && *pump) (*pump)(index, busyRetries + 1);
+                        });
+                        return;
+                    }
+                    item.error = QString::fromStdString(sent.error().detail);
+                    if (*pump) (*pump)(index + 1, 0);
+                }
+            };
+            (*pump)(0, 0);
+        }, Qt::QueuedConnection);
+    });
+}
+
 Track AppCore::ipcPathTrack(const RadioSources &sources, const QString &input) const
 {
     if (input.isEmpty() || TrackJson::publicPath(input) != input || isExtensionMedia(input)) return {};
@@ -4645,7 +4950,7 @@ void AppCore::editPortableAnnotation(const Track &track, QString recording, cons
 {
     const auto reject = [reply](const QString &why) { reply({{QStringLiteral("error"), why}}); };
     if (!m_catalogueOwner || !m_selectedHistory) return reject(QStringLiteral("Core annotations are unavailable"));
-    if (preference.isEmpty() && recording.isEmpty() && track.localFile) {
+    if (preference.isEmpty() && recording.isEmpty() && track.localFile && !track.localFile->adHoc) {
         m_ratingSyncService->applyIsolatedRating(track, rating, [this, reply, reject](RatingEditAck result) {
             if (!result.error.isEmpty()) return reject(result.error);
             reply({{QStringLiteral("status"), ipcStatus()}, {QStringLiteral("ratingEdit"), QJsonObject{
@@ -4867,17 +5172,90 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
                 return handleIpcCommand(QStringLiteral("queue-jump"), args);
             tracks = portableTracks(kind, id);
             if (tracks.isEmpty()) return error(QStringLiteral("Portable playback target is unavailable"));
-        } else if (enqueue) {
-            const auto paths = args.value(QStringLiteral("paths")).toArray();
-            if (paths.isEmpty()) return error(QStringLiteral("enqueue needs a non-empty paths array"));
-            const auto sources = radioSources();
-            for (const auto &path : paths) {
-                auto track = ipcPathTrack(sources, path.toString());
-                if (!track.path.isEmpty()) tracks.push_back(std::move(track));
-            }
         } else {
-            auto track = ipcPathTrack(radioSources(), args.value(QStringLiteral("path")).toString());
-            if (!track.path.isEmpty()) tracks.push_back(std::move(track));
+            QStringList requestedPaths;
+            if (enqueue) {
+                const auto paths = args.value(QStringLiteral("paths")).toArray();
+                if (paths.isEmpty()) return error(QStringLiteral("enqueue needs a non-empty paths array"));
+                requestedPaths.reserve(paths.size());
+                for (const auto &path : paths) requestedPaths.push_back(path.toString());
+            } else {
+                requestedPaths.push_back(args.value(QStringLiteral("path")).toString());
+            }
+            const auto sources = radioSources();
+            if (m_selectedHistory) {
+                QVector<std::optional<Track>> resolved(requestedPaths.size());
+                QVector<qsizetype> unmanagedIndices;
+                QStringList unmanagedPaths;
+                for (qsizetype i = 0; i < requestedPaths.size(); ++i) {
+                    const QString &input = requestedPaths.at(i);
+                    auto track = ipcPathTrack(sources, input);
+                    if (!track.path.isEmpty()) {
+                        resolved[i] = std::move(track);
+                    } else if (!input.isEmpty() && TrackJson::publicPath(input) == input && !isExtensionMedia(input)) {
+                        unmanagedIndices.push_back(i);
+                        unmanagedPaths.push_back(input);
+                    }
+                }
+                if (!unmanagedPaths.isEmpty()) {
+                    auto ipcCancel = std::make_shared<std::atomic_bool>(false);
+                    auto deferred = m_ipc->deferReply([ipcCancel] {
+                        ipcCancel->store(true, std::memory_order_release);
+                    });
+                    if (!deferred) return error(QStringLiteral("Deferred IPC reply is unavailable"));
+                    const auto placement = !enqueue ? QueuePlacement::Play
+                        : args.value(QStringLiteral("next")).toBool() ? QueuePlacement::Next : QueuePlacement::Append;
+                    const bool play = args.value(QStringLiteral("play")).toBool() && enqueue;
+                    const bool hasExpectedRevision = args.contains(QStringLiteral("revision"));
+                    const qint64 expectedRevision = args.value(QStringLiteral("revision")).toInteger(-1);
+                    admitLocalFiles(this, std::move(unmanagedPaths),
+                        [this, ipcCancel, deferred = std::move(deferred), error, enqueue, placement, play,
+                         hasExpectedRevision, expectedRevision, resolved = std::move(resolved),
+                         unmanagedIndices = std::move(unmanagedIndices)](LocalFileAdmissionResult admitted) mutable {
+                            if (ipcCancel->load(std::memory_order_acquire)) return;
+                            if (m_shutdownStarted) {
+                                deferred(error(QStringLiteral("Runtime is shutting down")));
+                                return;
+                            }
+                            if (hasExpectedRevision && (expectedRevision < 0
+                                || static_cast<quint64>(expectedRevision) != m_player->queueRevision())) {
+                                deferred(error(QStringLiteral("Queue revision is stale or invalid")));
+                                return;
+                            }
+                            QString firstError = admitted.error;
+                            for (qsizetype k = 0; k < unmanagedIndices.size() && k < admitted.items.size(); ++k) {
+                                if (admitted.items[k].track) {
+                                    resolved[unmanagedIndices[k]] = std::move(*admitted.items[k].track);
+                                } else if (firstError.isEmpty() && !admitted.items[k].error.isEmpty()) {
+                                    firstError = admitted.items[k].error;
+                                }
+                            }
+                            QVector<Track> merged;
+                            merged.reserve(resolved.size());
+                            for (auto &slot : resolved) {
+                                if (slot && !slot->path.isEmpty()) merged.push_back(std::move(*slot));
+                            }
+                            if (merged.isEmpty()) {
+                                deferred(error(firstError.isEmpty()
+                                    ? QStringLiteral("No playable Core file at the supplied paths")
+                                    : QStringLiteral("No playable Core file at the supplied paths: %1").arg(firstError)));
+                                return;
+                            }
+                            auto reply = submitQueueTracks(merged, placement, play);
+                            if (enqueue) reply.insert(QStringLiteral("enqueued"), static_cast<int>(merged.size()));
+                            deferred(reply);
+                        }, [ipcCancel] { return ipcCancel->load(std::memory_order_acquire); });
+                    return {};
+                }
+                for (auto &slot : resolved) {
+                    if (slot && !slot->path.isEmpty()) tracks.push_back(std::move(*slot));
+                }
+            } else {
+                for (const QString &input : requestedPaths) {
+                    auto track = ipcPathTrack(sources, input);
+                    if (!track.path.isEmpty()) tracks.push_back(std::move(track));
+                }
+            }
         }
         if (tracks.isEmpty()) {
             if (m_selectedHistory) return error(QStringLiteral("No playable Core file at the supplied paths"));

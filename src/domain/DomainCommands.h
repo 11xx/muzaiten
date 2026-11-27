@@ -113,6 +113,25 @@ struct CompleteFileCapture {
     std::optional<binding::RootIdentity> rootIdentity = {};
 };
 
+struct AdmitAdHocLocalFile {
+    std::string nativePath;
+    ScanReadWitness witness;
+    FileTagCapture tags;
+    std::optional<std::vector<std::string>> enabledRoots = {};
+};
+
+struct AdHocFileAdmission {
+    std::string file;
+    std::int64_t version = 0;
+    std::string recording;
+    std::string canonicalRecording;
+    std::string evidence;
+    bool managed = false;
+    ScanReadWitness witness{};
+
+    bool operator==(const AdHocFileAdmission &) const = default;
+};
+
 struct DeferFileCapture {
     FileCaptureTarget target;
 };
@@ -270,7 +289,7 @@ struct CoreCommand {
     std::variant<AdmitCatalogue, SetOriginTrust, EditAnnotation, AdmitObservation,
         BeginFileScan, UpdateFilePlacements, CompleteFileCapture, DeferFileCapture, FinishFileScan, ApplyFileBindings, StageFileBindingRestore,
         EditLocalRating, ChangeRatingIntent, ResolveRatingDifference, SplitRatingBinding, PlaylistCommand, QueueCommand, EditRadioAnnotations,
-        ProposeListingLink, ReconcileLegacyIdentities> body;
+        ProposeListingLink, ReconcileLegacyIdentities, AdmitAdHocLocalFile> body;
     std::optional<std::uint64_t> expectedFrontier;
 };
 
@@ -306,6 +325,7 @@ struct CoreCommandOutcome {
     std::optional<FileScanToken> fileScan = {};
     std::vector<FilePlacementHandle> filePlacements = {};
     std::optional<FileCaptureAdmission> fileCapture = {};
+    std::optional<AdHocFileAdmission> adHocFile = {};
     std::optional<BindingRunOutcome> bindings = {};
     std::vector<RatingTargetDecision> ratingTargets = {};
     std::optional<std::string> playlistId = {};

@@ -133,6 +133,8 @@ void verifyCoreSchemaObjects(const Database &db, RowId version)
     if (version >= pairEventIndexSchemaVersion) definitions.insert(pairEventStateIndexSchema);
     if (version >= fileLocatorIndexSchemaVersion)
         definitions.insert(std::begin(fileLocatorIndexSchema), std::end(fileLocatorIndexSchema));
+    if (version >= adHocFileSchemaVersion)
+        definitions.insert(std::begin(adHocFileSchema), std::end(adHocFileSchema));
     Query objects(db, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
         AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
     while (objects.next()) {
@@ -289,7 +291,7 @@ enum class FileState {
     Mpd = mpdSchemaVersion, Portable = portableSchemaVersion, PortableProvenance = portableProvenanceSchemaVersion,
     RestoreProposal = restoreProposalSchemaVersion, GenreSettings = genreSettingsSchemaVersion,
     PrivateDerivedIndex = privateDerivedIndexSchemaVersion, PairEventIndex = pairEventIndexSchemaVersion,
-    FileLocatorIndex = fileLocatorIndexSchemaVersion
+    FileLocatorIndex = fileLocatorIndexSchemaVersion, AdHocFile = adHocFileSchemaVersion
 };
 
 FileState diskFile(const fs::path &file)
@@ -324,6 +326,7 @@ FileState diskFile(const fs::path &file)
     case privateDerivedIndexSchemaVersion: return FileState::PrivateDerivedIndex;
     case pairEventIndexSchemaVersion: return FileState::PairEventIndex;
     case fileLocatorIndexSchemaVersion: return FileState::FileLocatorIndex;
+    case adHocFileSchemaVersion: return FileState::AdHocFile;
     default: fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
     }
 }
@@ -458,6 +461,9 @@ void upgrade(const Database &db, const GenerationId &generation, const std::func
             indexFileLocator(db, files.integer(0), musicdata::decodeRecord(files.bytes(1)));
         }
     }
+    if (version < adHocFileSchemaVersion) {
+        for (const auto *definition : adHocFileSchema) db.exec(definition);
+    }
     db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     tx.commit();
 }
@@ -533,6 +539,7 @@ void initializeCoreSchema(const Database &db, std::string_view generation, std::
     db.exec(queueHintSchema);
     db.exec(pairEventStateIndexSchema);
     for (const auto *definition : fileLocatorIndexSchema) db.exec(definition);
+    for (const auto *definition : adHocFileSchema) db.exec(definition);
     db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     write(db, "INSERT INTO core_meta VALUES(1,?1,?2,?3,0)", generation, listener, origin);
     write(db, "INSERT INTO identity(public_id,required_kind) VALUES(?1,'listener'),(?2,'origin')", listener, origin);
@@ -928,6 +935,24 @@ void visitDirectoryFile(const Query &row, std::string_view path, const std::func
         row.integer(6) != 0, *live, row.bytes(7), row.integer(8), duration ? static_cast<std::int64_t>(*duration) : 0, row.text(14)});
 }
 
+constexpr auto adHocFileColumns = R"(SELECT a.native_path,i.public_id,a.version,a.byte_size,
+    a.mtime_seconds,a.mtime_nanoseconds,a.file_device,a.file_inode,a.ctime_seconds,a.ctime_nanoseconds,
+    a.archive,a.archive_size,a.duration_ms,a.recording
+    FROM identity i JOIN ops_adhoc_file a ON a.file_rid=i.rid )";
+
+bool visitAdHocFileRow(const Query &row, const std::function<void(const LocalDirectoryFile &)> &visit)
+{
+    const auto path = row.text(0);
+    const auto live = directDiskWitness(std::string(path));
+    if (!live) return false;
+    const ScanFileSignature storedSig{row.integer(3), row.integer(4), static_cast<int>(row.integer(5))};
+    const auto stored = storedFileWitness(row, 6, storedSig);
+    if (!stored || *stored != *live) return false;
+    visit({path, row.text(1), row.integer(2), storedSig, false, *live,
+        row.bytes(10), row.integer(11), row.integer(12), row.text(13), true});
+    return true;
+}
+
 constexpr auto directoryFileColumns = R"(SELECT p.relative_path,i.public_id,p.version,p.byte_size,
     p.mtime_seconds,p.mtime_nanoseconds,p.pending,c.archive,c.archive_size,c.comparable )";
 
@@ -1066,8 +1091,16 @@ CoreResult<void> CoreStore::visitLocalFile(std::string_view path, const FilePlac
             JOIN ops_file_root r ON r.root=p.root LEFT JOIN ops_file_capture c ON )" + fileSql.captureJoin
             + " WHERE i.public_id=?1" + std::string(versionPredicate) + std::string(eligiblePlacement)
             + " AND " + std::string(availableRoot), file.file, file.version);
-        if (row.next() && nativeFilePath(row.text(15), row.text(0)) == path)
+        if (row.next() && nativeFilePath(row.text(15), row.text(0)) == path) {
             visitDirectoryFile(row, path, visit);
+            return;
+        }
+        if (db->version >= adHocFileSchemaVersion) {
+            const auto adHocVersion = allowNewerVersion ? " AND a.version>=?2" : " AND a.version=?2";
+            Query adHoc(db->sql, std::string(adHocFileColumns) + "WHERE i.public_id=?1" + adHocVersion
+                + " AND a.native_path=?3", file.file, file.version, path);
+            if (adHoc.next()) visitAdHocFileRow(adHoc, visit);
+        }
     });
 }
 
@@ -1429,6 +1462,32 @@ CoreResult<std::string> CoreStore::resolvePlaylistRecording(std::string_view rec
                 if (rows.text(1) != boundSource && visitCandidate(rows)) return group.canonical;
             }
         }
+        if (db->version >= adHocFileSchemaVersion) {
+            const auto visitBoundAdHoc = [&](std::string_view id) {
+                Query row(sql, std::string(adHocFileColumns) + "WHERE i.public_id=?1", id);
+                if (!row.next()) return false;
+                const bool accepted = sources && std::ranges::any_of(sources->sources, [&](const auto &source) {
+                    return source.accepted.id == id && std::holds_alternative<LocalSourceAddress>(source.address);
+                });
+                return (accepted || std::ranges::binary_search(group.members, row.text(13)))
+                    && visitAdHocFileRow(row, visit);
+            };
+            if (boundSource.starts_with("file_") && visitBoundAdHoc(boundSource)) return group.canonical;
+            if (sources) {
+                for (const auto &source : sources->sources) {
+                    budget.step();
+                    if (source.accepted.id != boundSource && std::holds_alternative<LocalSourceAddress>(source.address)
+                        && visitBoundAdHoc(source.accepted.id)) return group.canonical;
+                }
+            }
+            for (const auto &member : group.members) {
+                Query rows(sql, std::string(adHocFileColumns) + "WHERE a.recording=?1 ORDER BY i.public_id", member);
+                while (rows.next()) {
+                    budget.step();
+                    if (rows.text(1) != boundSource && visitAdHocFileRow(rows, visit)) return group.canonical;
+                }
+            }
+        }
         return group.canonical;
     });
 }
@@ -1499,6 +1558,8 @@ CoreResult<void> CoreStore::visitBridgedLocalFile(std::string_view file, std::st
         if (!url.isLocalFile() || !url.host().isEmpty() || QFile::encodeName(url.toLocalFile()).toStdString() != nativePath) return;
         if (db->version >= placementSchemaVersion && Query(db->sql, R"(SELECT 1 FROM identity i
             JOIN ops_file_placement p ON p.file_rid=i.rid WHERE i.public_id=?1)", file).next()) return;
+        if (db->version >= adHocFileSchemaVersion && Query(db->sql, R"(SELECT 1 FROM identity i
+            JOIN ops_adhoc_file a ON a.file_rid=i.rid WHERE i.public_id=?1)", file).next()) return;
         for (const auto &[key, heads] : checkedResult(fileBindingHeads(file))) {
             const auto &target = std::get<EntityTarget>(key.to).id;
             if (heads.state != LinkState::Accepted || musicdata::prefix(target) != "recording") continue;
@@ -1523,12 +1584,19 @@ CoreResult<void> CoreStore::visitBridgedLocalFileByPath(std::string_view nativeP
             }
         };
         if (db->version >= fileLocatorIndexSchemaVersion) {
-            Query files(db->sql, R"(SELECT i.public_id
-                FROM ops_file_locator l
-                JOIN identity i ON i.rid=l.file_rid
-                WHERE l.native_path=?1
-                  AND NOT EXISTS (SELECT 1 FROM ops_file_placement p WHERE p.file_rid=l.file_rid))",
-                nativePath);
+            const char *locatorSql = db->version >= adHocFileSchemaVersion
+                ? R"(SELECT i.public_id
+                    FROM ops_file_locator l
+                    JOIN identity i ON i.rid=l.file_rid
+                    WHERE l.native_path=?1
+                      AND NOT EXISTS (SELECT 1 FROM ops_file_placement p WHERE p.file_rid=l.file_rid)
+                      AND NOT EXISTS (SELECT 1 FROM ops_adhoc_file a WHERE a.file_rid=l.file_rid))"
+                : R"(SELECT i.public_id
+                    FROM ops_file_locator l
+                    JOIN identity i ON i.rid=l.file_rid
+                    WHERE l.native_path=?1
+                      AND NOT EXISTS (SELECT 1 FROM ops_file_placement p WHERE p.file_rid=l.file_rid))";
+            Query files(db->sql, locatorSql, nativePath);
             while (files.next()) {
                 visitMatchedFile(files.text(0));
             }
@@ -2077,7 +2145,26 @@ CoreResult<std::optional<CoreStore::CurrentFileCapture>> CoreStore::currentFileC
         Query row(db->sql, R"(SELECT c.version,c.byte_size,c.mtime_seconds,c.mtime_nanoseconds,c.recording,
             c.evidence,c.track,c.archive,c.archive_size,c.subject_evidence FROM identity i JOIN ops_file_capture c ON c.file_rid=i.rid
             WHERE i.public_id=?1)", file);
-        if (!row.next()) return {};
+        if (!row.next()) {
+            if (db->version < adHocFileSchemaVersion) return {};
+            Query adHoc(db->sql, R"(SELECT a.version,a.byte_size,a.mtime_seconds,a.mtime_nanoseconds,a.recording,
+                a.evidence,a.archive,a.archive_size,a.subject_evidence,
+                a.file_device,a.file_inode,a.ctime_seconds,a.ctime_nanoseconds
+                FROM identity i JOIN ops_adhoc_file a ON a.file_rid=i.rid WHERE i.public_id=?1)", file);
+            if (!adHoc.next()) return {};
+            const auto raw = adHoc.bytes(6);
+            CurrentFileCapture result{adHoc.integer(0),
+                {adHoc.integer(1), adHoc.integer(2), static_cast<int>(adHoc.integer(3))},
+                std::string(adHoc.text(4)), std::string(adHoc.text(5)), std::nullopt,
+                musicdata::Bytes(raw.begin(), raw.end()), adHoc.integer(7), {}};
+            result.witness = readNativeCapture(adHoc, 9, result.signature);
+            const auto ids = musicdata::decodeRecord(adHoc.bytes(8));
+            const auto *references = musicdata::get<musicdata::Value::Map>(&ids);
+            if (!references) fail(CoreErrorCode::Storage, "Invalid current ad-hoc file evidence references");
+            for (const auto &[subject, evidence] : *references)
+                result.subjectEvidence.emplace_back(musicdata::asText(subject), musicdata::asText(evidence));
+            return result;
+        }
         const auto raw = row.bytes(7);
         CurrentFileCapture result{row.integer(0), {row.integer(1), row.integer(2), static_cast<int>(row.integer(3))},
             std::string(row.text(4)), std::string(row.text(5)),
@@ -3521,6 +3608,8 @@ CoreResult<CoreCommandOutcome> CoreStore::execute(const CoreCommand &command,
         StorePaths::LibraryRootsLock rootsLock;
         std::function<void()> beforeCommit;
         if (capture) beforeCommit = [&] { verifyFileRead(db->sql, *capture, true); };
+        if (const auto *adHoc = std::get_if<AdmitAdHocLocalFile>(&command.body))
+            beforeCommit = [&] { detail::verifyAdHocDiskWitness(adHoc->nativePath, adHoc->witness, true); };
         if (placements && placements->enumeratedRoot)
             beforeCommit = [&] { verifyPlacementRoot(db->sql, *placements); };
         if (std::holds_alternative<ApplyFileBindings>(command.body))
@@ -3679,6 +3768,7 @@ Track mpdTrack(const Query &row)
     track.musicBrainz.releaseId = mpdText(row, 12);
     track.musicBrainz.recordingId = mpdText(row, 13);
     track.musicBrainz.trackId = mpdText(row, 14);
+    track.mpdCatalogue = true;
     return track;
 }
 

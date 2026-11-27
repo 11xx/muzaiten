@@ -470,7 +470,7 @@ def migration(caller, old, root):
         assert upgraded.run("writer") == meta
         output, errors = pinned.communicate(b"\n", timeout=10)
         assert pinned.returncode == 0 and not errors and output.decode().splitlines() == [f"canonical {A}", f"member {A}"]
-    assert snapshot(23) == prior
+    assert snapshot(24) == prior
     result = ask(upgraded, request)
     assert result["state"] == "unique" and result["stated"] == [EVIDENCE(1)] and result["matches"][0]["links"] == [LINK(1)]
     print("Migrated signed-base schema 2; all pre-existing table rows preserved", flush=True)

@@ -47,6 +47,9 @@ public:
     // Resolves a track to a readable file path (link roots etc.); an empty
     // result marks the track unplayable.
     using PathResolver = std::function<QString(const Track &)>;
+    // Optional admission predicate guarding tracks entering the queue or
+    // presentation state (used in Core mode to reject unadmitted raw local tracks).
+    using TrackGuard = std::function<bool(const Track &)>;
     // Supplies up to `count` library tracks for library-wide shuffle, excluding
     // anything already in the queue. Keeps PlayerCore free of any DB dependency.
     using RandomTrackProvider = std::function<QVector<Track>(int count, const QSet<QString> &excludePaths)>;
@@ -106,6 +109,7 @@ public:
 
     PlaybackBackend *backend() const { return m_backend; }
     void setPathResolver(PathResolver resolver) { m_resolvePath = std::move(resolver); }
+    void setTrackGuard(TrackGuard guard) { m_trackGuard = std::move(guard); }
     // The next boundary decides afresh with the installed provider.
     void setRandomTrackProvider(RandomTrackProvider provider);
     // Radio's recommendation-driven provider. Explicit Start Radio consults it
@@ -386,6 +390,7 @@ private:
     void onFinished();
     void finishCurrentTrack(std::optional<PreResolvedAutoNext> preResolved, bool emitFinishedSignal = true);
     QString resolvePath(const Track &track) const;
+    bool acceptTrack(const Track &track) const;
 
     PlaybackBackend *m_backend = nullptr;
     MediaResolver *m_mediaResolver = nullptr;
@@ -429,6 +434,7 @@ private:
     int m_stopAfterRemainingCompletions = 0;
     bool m_preservePreparedNextForStopAfter = false;
     PathResolver m_resolvePath;
+    TrackGuard m_trackGuard;
     RandomTrackProvider m_randomTracks;
     RandomTrackProvider m_radioTracks;
     RadioPickCommit m_commitRadioPick;

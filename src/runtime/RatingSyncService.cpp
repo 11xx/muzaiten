@@ -481,13 +481,27 @@ void RatingSyncService::editPersonalAnnotationInternal(QString subject, const QS
     }
     ++m_activeCoreCommits;
     const auto result = m_coreOwner->submit(this, CoreCommand{id, std::move(edit), {}},
-        [this, reply, reject, id, editToken, isPreference, allowDuringShutdown](CoreResult<CoreCommandOutcome> saved) {
+        [this, reply, reject, id, editToken, isPreference, allowDuringShutdown, isRating, subject, rating](CoreResult<CoreCommandOutcome> saved) {
             Q_ASSERT(m_activeCoreCommits > 0);
             --m_activeCoreCommits;
             if (!saved) {
                 const QString detail = QString::fromStdString(saved.error().detail);
                 reject(detail);
             } else {
+                if (isRating) {
+                    QSet<QString> matchingPaths;
+                    const auto matches = [&](const Track &track) {
+                        return track.localCatalogue && (track.localCatalogue->recording == subject
+                            || track.localCatalogue->canonicalRecording == subject);
+                    };
+                    for (const Track &queued : m_player.queue()) {
+                        if (matches(queued)) matchingPaths.insert(queued.path);
+                    }
+                    if (matches(m_player.currentTrack())) matchingPaths.insert(m_player.currentTrack().path);
+                    for (const QString &path : matchingPaths) {
+                        m_player.updateTrackRating(path, rating, true, /*useFileFallback=*/false);
+                    }
+                }
                 recordTrackedEditOutcome(editToken, {}, isPreference, {}, allowDuringShutdown);
                 reply(QString::fromStdString(id), std::move(saved->revisions), {});
             }
@@ -579,18 +593,37 @@ void RatingSyncService::pumpFlushQueue()
             std::string subject = item.rawSubject.startsWith(QLatin1String("file:"))
                 ? std::string{} : item.rawSubject.toStdString();
             if (subject.empty() && item.track.localFile) {
-                const auto native = QFile::encodeName(item.track.path).toStdString();
-                const auto sel = store->ratingSelection(native);
-                if (!sel) {
-                    recordFlushFailure(itemSubject, item.isPreference, QString::fromStdString(sel.error().detail));
-                    continue;
+                if (item.track.localFile->adHoc) {
+                    if (item.track.localCatalogue && !item.track.localCatalogue->recording.isEmpty()) {
+                        subject = item.track.localCatalogue->recording.toStdString();
+                    } else {
+                        const auto capture = store->currentFileCapture(item.track.localFile->id.toStdString());
+                        if (!capture) {
+                            recordFlushFailure(itemSubject, item.isPreference,
+                                QString::fromStdString(capture.error().detail));
+                            continue;
+                        }
+                        if (!*capture || (*capture)->recording.empty()) {
+                            recordFlushFailure(itemSubject, item.isPreference,
+                                QStringLiteral("The selected file has no current accepted Core recording"));
+                            continue;
+                        }
+                        subject = (*capture)->recording;
+                    }
+                } else {
+                    const auto native = QFile::encodeName(item.track.path).toStdString();
+                    const auto sel = store->ratingSelection(native);
+                    if (!sel) {
+                        recordFlushFailure(itemSubject, item.isPreference, QString::fromStdString(sel.error().detail));
+                        continue;
+                    }
+                    if (!*sel) {
+                        recordFlushFailure(itemSubject, item.isPreference,
+                            QStringLiteral("The selected file has no current accepted Core recording"));
+                        continue;
+                    }
+                    subject = (*sel)->recording;
                 }
-                if (!*sel) {
-                    recordFlushFailure(itemSubject, item.isPreference,
-                        QStringLiteral("The selected file has no current accepted Core recording"));
-                    continue;
-                }
-                subject = (*sel)->recording;
             }
             if (subject.empty()) {
                 recordFlushFailure(itemSubject, item.isPreference,
@@ -627,7 +660,7 @@ void RatingSyncService::pumpFlushQueue()
         const auto expected = item.hasExpectedHeads
             ? std::optional<std::vector<std::string>>(item.expectedHeads) : std::nullopt;
         bool busy = false;
-        if (!item.isPreference && item.track.localFile) {
+        if (!item.isPreference && item.track.localFile && !item.track.localFile->adHoc) {
             applyIsolatedRatingInternal(item.track, item.rating,
                 [this, resolvedSubject](RatingEditAck ack) {
                     if (!ack.error.isEmpty()) recordFlushFailure(resolvedSubject, false, ack.error);

@@ -1062,6 +1062,17 @@ target_compile_features(test_ui_refusals_and_duplicates PRIVATE cxx_std_26)
 add_test(NAME test_ui_refusals_and_duplicates COMMAND test_ui_refusals_and_duplicates)
 set_tests_properties(test_ui_refusals_and_duplicates PROPERTIES TIMEOUT 120)
 
+add_executable(test_core_adhoc_files
+    test_core_adhoc_files.cpp
+    ../resources/resources.qrc)
+target_include_directories(test_core_adhoc_files PRIVATE ../src)
+target_link_libraries(test_core_adhoc_files PRIVATE
+    muzaiten_app muzaiten_ui_app muzaiten_domain Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Sql Qt6::Network Qt6::Test
+    ${MUZAITEN_SQLITE_TARGET} PkgConfig::TAGLIB)
+target_compile_features(test_core_adhoc_files PRIVATE cxx_std_26)
+add_test(NAME test_core_adhoc_files COMMAND test_core_adhoc_files)
+set_tests_properties(test_core_adhoc_files PROPERTIES TIMEOUT 120)
+
 add_test(NAME test_core_history_desktop COMMAND test_local_file_explorer coreHistoryDesktop)
 set_tests_properties(test_core_history_desktop PROPERTIES TIMEOUT 50)
 add_test(NAME test_core_queue_desktop COMMAND test_local_file_explorer coreQueueDesktop)

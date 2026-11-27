@@ -192,5 +192,9 @@ struct LegacyReconciliationContext {
 StorePaths::LibraryRootsLock verifyLegacyIdentityProofs(const Database &db,
     const ReconcileLegacyIdentities &command, const LegacyReconciliationContext &context,
     const std::function<bool()> &cancelled);
+std::optional<ScanReadWitness> directDiskWitness(const std::string &path);
+void verifyAdHocDiskWitness(const std::string &nativePath, const ScanReadWitness &expected, bool invokeTestHook = false);
+void retireAdHocFileAtPath(const Database &db, AdmitCatalogue &batch, std::string_view origin, std::int64_t at,
+    std::string_view nativePath, std::vector<std::string> &changedLocalFiles);
 
 }

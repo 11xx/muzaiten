@@ -465,6 +465,7 @@ private:
     };
     std::optional<LibraryFilePlay> m_libraryFilePlay;
     QObject *m_libraryFilePlayRequests = nullptr;
+    std::shared_ptr<std::atomic_bool> m_adHocPlayCancel;
     Async::Revision m_playbackIntent = 0;
     std::shared_ptr<quint64> m_queueReplaceRevision = std::make_shared<quint64>(0);
     bool m_librarySourcesChanging = false;

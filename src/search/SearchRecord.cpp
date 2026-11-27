@@ -62,6 +62,7 @@ Track trackFromRecord(const SearchRecord &record)
     track.fileMtime = record.fileMtime;
     track.localFile = record.localFile;
     track.localCatalogue = record.localCatalogue;
+    track.mpdCatalogue = (record.source == TrackSource::Mpd);
     const auto separator = record.path.lastIndexOf(u'/');
     if (separator >= 0) track.parentDir = record.path.left(separator);
     track.effectiveRating0To100 = track.rating0To100 = record.rating0To100;

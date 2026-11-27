@@ -518,9 +518,10 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                 continue;
             }
             const auto native = QFile::encodeName(track.path).toStdString();
-            if (representablePath(native) != track.path || (roots && std::ranges::none_of(*roots, [&](const auto &root) {
-                return native.starts_with(root == "/" ? root : root + '/');
-            }))) continue;
+            if (representablePath(native) != track.path
+                || (!track.localFile->adHoc && roots && std::ranges::none_of(*roots, [&](const auto &root) {
+                    return native.starts_with(root == "/" ? root : root + '/');
+                }))) continue;
             requireRead(core.visitLocalFile(native, {track.localFile->id.toStdString(), track.localFile->placementVersion},
                 [&](const LocalDirectoryFile &file) {
                     if (!matchesSelectedFile(file, track)) return;
@@ -746,10 +747,12 @@ void readSelectedFile(const CorePath &path, ReadStores &owned, const Track &trac
     const auto parentPath = QFileInfo(track.path).absolutePath();
     const QFileInfo parent(parentPath);
     if (!parent.isDir() || parent.isSymLink()) return;
-    const auto scope = configuredLocalRoots(owned.library, parentPath);
-    if (scope && std::ranges::none_of(*scope, [&](const auto &root) {
-        return native.starts_with(root == "/" ? root : root + '/');
-    })) return;
+    if (!track.localFile->adHoc) {
+        const auto scope = configuredLocalRoots(owned.library, parentPath);
+        if (scope && std::ranges::none_of(*scope, [&](const auto &root) {
+            return native.starts_with(root == "/" ? root : root + '/');
+        })) return;
+    }
     if (cancelled()) return;
 
     auto [core, snapshot] = owned.core.acquire(path);
@@ -1199,26 +1202,33 @@ void LibraryReader::personalAnnotations(QObject *context, Async::Revision revisi
             const auto install = requireRead(core.installation());
             auto original = subject.toStdString();
             if (original.empty() && file.localFile) {
-                const auto native = QFile::encodeName(file.path).toStdString();
-                if (representablePath(native) != file.path) throw AsyncStoreRejection("The file has no Core recording");
-                const auto held = requireRead(core.ratingSelection(native));
-                const auto liveWitness = scanPathWitness(native);
-                const bool witnessMatch = [&] {
-                    if (!held || held->file != file.localFile->id.toStdString()
-                        || held->version < file.localFile->placementVersion
-                        || !liveWitness)
-                        return false;
-                    if (held->version == file.localFile->placementVersion)
-                        return *liveWitness == file.localFile->observed
-                            && (!held->selectedSource || *liveWitness == *held->selectedSource);
-                    if (!held->selectedSource || *liveWitness != *held->selectedSource)
-                        return false;
-                    return requireRead(core.isRatingPublicationSuccessor(
-                        held->file, file.localFile->observed, *liveWitness));
-                }();
-                if (!witnessMatch)
-                    throw AsyncStoreRejection("The selected Core file or binding has changed");
-                original = held->recording;
+                if (file.localFile->adHoc) {
+                    const auto capture = requireRead(core.currentFileCapture(file.localFile->id.toStdString()));
+                    if (!capture || capture->recording.empty())
+                        throw AsyncStoreRejection("The selected Core file or binding has changed");
+                    original = capture->recording;
+                } else {
+                    const auto native = QFile::encodeName(file.path).toStdString();
+                    if (representablePath(native) != file.path) throw AsyncStoreRejection("The file has no Core recording");
+                    const auto held = requireRead(core.ratingSelection(native));
+                    const auto liveWitness = scanPathWitness(native);
+                    const bool witnessMatch = [&] {
+                        if (!held || held->file != file.localFile->id.toStdString()
+                            || held->version < file.localFile->placementVersion
+                            || !liveWitness)
+                            return false;
+                        if (held->version == file.localFile->placementVersion)
+                            return *liveWitness == file.localFile->observed
+                                && (!held->selectedSource || *liveWitness == *held->selectedSource);
+                        if (!held->selectedSource || *liveWitness != *held->selectedSource)
+                            return false;
+                        return requireRead(core.isRatingPublicationSuccessor(
+                            held->file, file.localFile->observed, *liveWitness));
+                    }();
+                    if (!witnessMatch)
+                        throw AsyncStoreRejection("The selected Core file or binding has changed");
+                    original = held->recording;
+                }
             }
             const std::array subjects{std::move(original)};
             auto views = requireRead(core.personalViews(install.listener, subjects, {}, {{}, cancelled}));

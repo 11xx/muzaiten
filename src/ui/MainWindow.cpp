@@ -2339,6 +2339,19 @@ void MainWindow::ensureFileExplorers()
         refreshLibraryFileExplorer();
     });
     connect(m_libraryFileExplorer, &FileExplorerView::trackActivated, this, &MainWindow::appendAndPlayTrack);
+    connect(m_libraryFileExplorer, &FileExplorerView::playAllRequested, this, [this](const QVector<Track> &tracks) {
+        if (tracks.isEmpty()) return;
+        cancelLibraryFilePlayback();
+        const auto intent = m_playbackIntent;
+        validateCatalogueTracks(tracks, [this, intent](QVector<Track> current) {
+            if (intent != m_playbackIntent || current.isEmpty()) return;
+            m_core->post([current = std::move(current)](AppCore &core) {
+                const int start = static_cast<int>(core.player()->queue().size());
+                core.player()->appendTracks(current);
+                core.player()->playAt(start, true, false, /*explicitJump=*/true);
+            });
+        });
+    });
     connect(m_libraryFileExplorer, &FileExplorerView::playNextRequested, this, [this](const QVector<Track> &tracks) {
         enqueueTracksFromMenu(tracks, QueueAddMode::PlayNext, false);
     });
@@ -2360,6 +2373,19 @@ void MainWindow::ensureFileExplorers()
     connect(m_libraryFileExplorer, &FileExplorerView::addToPlaylistRequested, this, &MainWindow::openAddToPlaylistDialog);
     connect(m_freeRoamFileExplorer, &FileExplorerView::directoryRequested, this, &MainWindow::setFreeRoamDirectory);
     connect(m_freeRoamFileExplorer, &FileExplorerView::trackActivated, this, &MainWindow::appendAndPlayTrack);
+    connect(m_freeRoamFileExplorer, &FileExplorerView::playAllRequested, this, [this](const QVector<Track> &tracks) {
+        if (tracks.isEmpty()) return;
+        cancelLibraryFilePlayback();
+        const auto intent = m_playbackIntent;
+        validateCatalogueTracks(tracks, [this, intent](QVector<Track> current) {
+            if (intent != m_playbackIntent || current.isEmpty()) return;
+            m_core->post([current = std::move(current)](AppCore &core) {
+                const int start = static_cast<int>(core.player()->queue().size());
+                core.player()->appendTracks(current);
+                core.player()->playAt(start, true, false, /*explicitJump=*/true);
+            });
+        });
+    });
     connect(m_freeRoamFileExplorer, &FileExplorerView::playNextRequested, this, [this](const QVector<Track> &tracks) {
         enqueueTracksFromMenu(tracks, QueueAddMode::PlayNext, false);
     });
@@ -5589,6 +5615,37 @@ void MainWindow::appendAndPlayTrack(const Track &track)
         readLibraryFileForPlayback(false);
         return;
     }
+    if (m_libraryReader->readsLocalCatalogue() && !isExtensionMedia(track.path) && !track.mpdCatalogue) {
+        if (m_librarySourcesChanging) {
+            statusBar()->showMessage(QStringLiteral("Library sources are updating; try again"), 5000);
+            return;
+        }
+        if (track.path.isEmpty()) {
+            statusBar()->showMessage(QStringLiteral("No playable audio metadata is available"), 8000);
+            return;
+        }
+        auto cancel = std::make_shared<std::atomic_bool>(false);
+        m_adHocPlayCancel = cancel;
+        const auto intent = m_playbackIntent;
+        const QString filename = track.filename.isEmpty() ? QFileInfo(track.path).fileName() : track.filename;
+        m_core->admitLocalFiles(this, {track.path},
+            [this, intent, filename](AppCore::LocalFileAdmissionResult result) {
+                if (intent != m_playbackIntent) return;
+                m_adHocPlayCancel.reset();
+                if (!result.error.isEmpty()) {
+                    statusBar()->showMessage(QStringLiteral("Could not play %1. %2").arg(filename, result.error), 8000);
+                    return;
+                }
+                if (result.items.isEmpty() || !result.items.front().track) {
+                    const QString reason = !result.items.isEmpty() && !result.items.front().error.isEmpty()
+                        ? result.items.front().error : QStringLiteral("No playable audio metadata is available");
+                    statusBar()->showMessage(QStringLiteral("Could not play %1. %2").arg(filename, reason), 8000);
+                    return;
+                }
+                m_player->appendAndPlay(*result.items.front().track);
+            }, std::move(cancel));
+        return;
+    }
     m_player->appendAndPlay(track);
 }
 
@@ -5631,6 +5688,10 @@ void MainWindow::readLibraryFileForPlayback(bool fillFinished)
 void MainWindow::cancelLibraryFilePlayback()
 {
     ++m_playbackIntent;
+    if (m_adHocPlayCancel) {
+        m_adHocPlayCancel->store(true, std::memory_order_release);
+        m_adHocPlayCancel.reset();
+    }
     if (!m_libraryFilePlay) return;
     m_libraryFilePlay.reset();
     m_libraryReader->supersede(m_libraryFilePlayRequests, m_playbackIntent);
@@ -6213,7 +6274,9 @@ static PlaylistItem corePlaylistItemFromTrack(const Track &track, const QString 
 
 void MainWindow::validatePlaylistTracks(const QVector<Track> &tracks, std::function<void(QVector<Track>)> done)
 {
-    if (std::ranges::any_of(tracks, [](const Track &track) { return !track.localFile; })) {
+    if (std::ranges::any_of(tracks, [](const Track &track) {
+        return !track.localFile && (track.path.isEmpty() || isExtensionMedia(track.path) || track.mpdCatalogue);
+    })) {
         statusBar()->showMessage(QStringLiteral("Select current Core library tracks to edit playlists"), 5000);
         return;
     }
@@ -6696,10 +6759,13 @@ void MainWindow::openSemanticSearchDialog()
         connect(m_semanticSearchDialog, &SemanticSearchDialog::playNowRequested, this,
                 [this](const QVector<Track> &tracks) {
                     if (tracks.isEmpty()) return;
-                    m_core->post([tracks](AppCore &core) {
-                        const int start = static_cast<int>(core.player()->queue().size());
-                        core.player()->appendTracks(tracks);
-                        core.player()->playAt(start);
+                    validateCatalogueTracks(tracks, [this](QVector<Track> current) {
+                        if (current.isEmpty()) return;
+                        m_core->post([current = std::move(current)](AppCore &core) {
+                            const int start = static_cast<int>(core.player()->queue().size());
+                            core.player()->appendTracks(current);
+                            core.player()->playAt(start);
+                        });
                     });
                 });
         connect(m_semanticSearchDialog, &SemanticSearchDialog::statusMessageRequested, this,
@@ -6952,21 +7018,100 @@ void MainWindow::loadTrackAnnotationsForPaths(const QStringList &paths, QObject 
 void MainWindow::validateCatalogueTracks(const QVector<Track> &tracks, std::function<void(QVector<Track>)> done,
     bool resolveSelectedRecordings)
 {
-    if (std::ranges::none_of(tracks, [](const Track &track) { return track.localFile || track.localCatalogue; })) {
+    if (!m_libraryReader->readsLocalCatalogue()) {
+        if (std::ranges::none_of(tracks, [](const Track &track) { return track.localFile || track.localCatalogue; })) {
+            done(tracks);
+        }
+        return;
+    }
+    if (m_librarySourcesChanging) return;
+    if (tracks.isEmpty()) {
         done(tracks);
         return;
     }
-    if (!m_libraryReader->readsLocalCatalogue() || m_librarySourcesChanging) return;
-    auto *request = new QObject(this);
+
+    QVector<qsizetype> coreIndices;
+    QVector<Track> coreTracks;
+    QVector<qsizetype> rawIndices;
+    QStringList rawPaths;
+    for (qsizetype i = 0; i < tracks.size(); ++i) {
+        const Track &track = tracks.at(i);
+        if (track.localFile || track.localCatalogue) {
+            coreIndices.push_back(i);
+            coreTracks.push_back(track);
+        } else if (!isExtensionMedia(track.path) && !track.mpdCatalogue) {
+            rawIndices.push_back(i);
+            rawPaths.push_back(track.path);
+        }
+    }
+    if (coreTracks.isEmpty() && rawPaths.isEmpty()) {
+        done(tracks);
+        return;
+    }
+
+    struct State {
+        QVector<Track> merged;
+        int remaining = 0;
+        bool failed = false;
+        QString error;
+        std::function<void(QVector<Track>)> done;
+    };
+    auto state = std::make_shared<State>();
+    state->merged = tracks;
+    state->remaining = (coreTracks.isEmpty() ? 0 : 1) + (rawPaths.isEmpty() ? 0 : 1);
+    state->done = std::move(done);
     const auto epoch = m_catalogueEpoch;
-    m_libraryReader->localCatalogue(request, 1,
-        {LibraryReader::CatalogueQuery::Page::Tracks, {}, {}, false, tracks, guessedPlaceholdersEnabled(), resolveSelectedRecordings},
-        [this, request, epoch, done = std::move(done), count = tracks.size()](auto result) {
-            request->deleteLater();
-            if (epoch != m_catalogueEpoch || m_librarySourcesChanging) return;
-            if (result.ok() && result.value->tracks.size() == count) done(std::move(result.value->tracks));
-            else statusBar()->showMessage(QStringLiteral("The selected Core catalogue files have changed"), 5000);
-        });
+
+    const auto settle = [this, epoch, state] {
+        if (--state->remaining != 0) return;
+        if (epoch != m_catalogueEpoch || m_librarySourcesChanging) return;
+        if (state->failed) {
+            statusBar()->showMessage(state->error.isEmpty()
+                ? QStringLiteral("The selected Core catalogue files have changed") : state->error, 5000);
+            return;
+        }
+        if (state->done) state->done(std::move(state->merged));
+    };
+
+    if (!coreTracks.isEmpty()) {
+        auto *request = new QObject(this);
+        m_libraryReader->localCatalogue(request, 1,
+            {LibraryReader::CatalogueQuery::Page::Tracks, {}, {}, false, coreTracks,
+             guessedPlaceholdersEnabled(), resolveSelectedRecordings},
+            [this, request, epoch, state, coreIndices = std::move(coreIndices), settle](auto result) {
+                request->deleteLater();
+                if (epoch != m_catalogueEpoch || m_librarySourcesChanging) return;
+                if (result.ok() && result.value->tracks.size() == coreIndices.size()) {
+                    for (qsizetype i = 0; i < coreIndices.size(); ++i)
+                        state->merged[coreIndices[i]] = std::move(result.value->tracks[i]);
+                } else {
+                    state->failed = true;
+                }
+                settle();
+            });
+    }
+
+    if (!rawPaths.isEmpty()) {
+        m_core->admitLocalFiles(this, std::move(rawPaths),
+            [this, epoch, state, rawIndices = std::move(rawIndices), settle](AppCore::LocalFileAdmissionResult result) {
+                if (epoch != m_catalogueEpoch || m_librarySourcesChanging) return;
+                if (!result.error.isEmpty() || result.items.size() != rawIndices.size()) {
+                    state->failed = true;
+                    if (!result.error.isEmpty()) state->error = result.error;
+                } else {
+                    for (qsizetype i = 0; i < rawIndices.size(); ++i) {
+                        if (!result.items[i].track) {
+                            state->failed = true;
+                            if (state->error.isEmpty() && !result.items[i].error.isEmpty())
+                                state->error = result.items[i].error;
+                            break;
+                        }
+                        state->merged[rawIndices[i]] = std::move(*result.items[i].track);
+                    }
+                }
+                settle();
+            });
+    }
 }
 
 void MainWindow::readArtistTracks(const QString &artist, const QStringList &albums, std::function<void(QVector<Track>)> done)
