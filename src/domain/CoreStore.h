@@ -304,6 +304,7 @@ struct LocalCatalogueFile {
     std::string observedRelease;
     musicdata::Value releaseFields;
     musicdata::Value performerFields;
+    musicdata::Value workFields;
 
     struct Membership {
         std::string canonicalRecording, recording;
@@ -312,6 +313,12 @@ struct LocalCatalogueFile {
     std::vector<Membership> memberships;
     bool scannerEdition = false;
     musicdata::Value observedReleaseLayout = {};
+    std::vector<std::string> tagComposers = {};
+};
+
+struct LocalCatalogueReadOptions {
+    bool includeRecordingFields = false;
+    bool includeWorkFields = false;
 };
 
 enum class LocalCatalogueFileLookup { Matched, ManagedUnavailable, NotManaged };
@@ -391,7 +398,8 @@ public:
         const std::optional<ScanReadWitness> &observedLive = {}) const;
 
     CoreResult<void> visitLocalCatalogue(const std::optional<std::vector<std::string>> &enabledRoots,
-        const std::function<void(LocalCatalogueFile)> &visit, const std::function<bool()> &cancelled) const;
+        const std::function<void(LocalCatalogueFile)> &visit, const std::function<bool()> &cancelled,
+        LocalCatalogueReadOptions options = {}) const;
     CoreResult<LocalCatalogueFileLookup> visitLocalCatalogueFile(std::string_view path,
         const std::optional<std::vector<std::string>> &enabledRoots,
         const std::function<void(const LocalDirectoryFile &,

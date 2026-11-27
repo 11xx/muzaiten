@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/Artist.h"
 #include "core/AsyncResult.h"
 #include "search/SearchMatcher.h"
 
@@ -8,11 +9,13 @@
 #include <QString>
 #include <QVector>
 
-class Artist;
+class QActionGroup;
 class QLabel;
 class QListView;
+class QMenu;
 class QStandardItemModel;
 class QTabBar;
+class QToolButton;
 class ReadFailureBanner;
 
 class ArtistSidebar final : public QWidget {
@@ -34,12 +37,16 @@ public:
     void resetViewSettings();
     void setMpdAvailable(bool available);
     void setLibrarySourceIndex(int index);
+    void setGroupingAvailable(bool available);
+    BrowseGroupMode groupMode() const { return m_groupMode; }
+    void setGroupMode(BrowseGroupMode mode, bool emitSignals = true);
     QWidget *navigationWidget() const;
     void setNavigationScrollPadding(int rows);
     int rowCount() const;
     int currentRow() const;
     QString currentArtistName() const;
     QString currentArtistKey() const;
+    QString artistNameForKey(const QString &key) const;
     void setCurrentRow(int row);
     void setCurrentRow(int row, int scrollDirection);
     void moveCurrentRow(int delta, bool activate);
@@ -51,6 +58,7 @@ signals:
     void artistPlayRequested(const QString &artistName);
     void artistAddToQueueRequested(const QString &artistName);
     void startArtistRadioRequested(const QString &artistName);
+    void groupModeChanged(BrowseGroupMode mode);
     void viewSettingsChanged();
     void librarySourceChanged(int index);
     void retryRequested();
@@ -58,6 +66,7 @@ signals:
 private:
     void showContextMenu(const QPoint &pos);
     void applyRowHeight();
+    void updateGroupButton();
     void scrollRowToNavigationAnchor(int row, int direction, int previousTopRow);
 
 protected:
@@ -67,6 +76,9 @@ protected:
 private:
     void restyleChrome();
     QTabBar *m_tabBar = nullptr;
+    QToolButton *m_groupButton = nullptr;
+    QMenu *m_groupMenu = nullptr;
+    QActionGroup *m_groupActions = nullptr;
     ReadFailureBanner *m_failureBanner = nullptr;
     QLabel *m_emptyMessage = nullptr;
     QListView *m_view = nullptr;
@@ -75,4 +87,6 @@ private:
     int m_rowHeight = 18;
     int m_navigationScrollPadding = 3;
     bool m_mpdAvailable = false;
+    bool m_groupingAvailable = false;
+    BrowseGroupMode m_groupMode = BrowseGroupMode::AlbumArtist;
 };

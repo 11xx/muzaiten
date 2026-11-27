@@ -68,6 +68,22 @@ QString firstProperty(const TagLib::PropertyMap &properties, const QStringList &
     return {};
 }
 
+QString joinProperty(const TagLib::PropertyMap &properties, const QStringList &keys,
+                     const QString &separator = QStringLiteral("; "))
+{
+    for (const QString &key : keys) {
+        const TagLib::String tagKey(key.toStdString(), TagLib::String::UTF8);
+        const auto values = properties[tagKey];
+        QStringList nonEmpty;
+        for (const auto &entry : values) {
+            const QString text = toQString(entry).trimmed();
+            if (!text.isEmpty()) nonEmpty.append(text);
+        }
+        if (!nonEmpty.isEmpty()) return nonEmpty.join(separator);
+    }
+    return {};
+}
+
 int firstIntProperty(const TagLib::PropertyMap &properties, const QStringList &keys)
 {
     const QString value = firstProperty(properties, keys);
@@ -87,7 +103,7 @@ int firstTrackPart(const TagLib::PropertyMap &properties, const QStringList &key
 
 void applyProperties(Track &track, const TagLib::PropertyMap &properties)
 {
-    track.albumArtistName = firstProperty(properties, {
+    track.albumArtistName = joinProperty(properties, {
         QStringLiteral("ALBUMARTIST"),
         QStringLiteral("ALBUM ARTIST"),
         QStringLiteral("ALBUM_ARTIST"),
@@ -541,7 +557,10 @@ Track TagReader::readStream(const QString &path, TagLib::IOStream &stream, Metad
     const TagLib::PropertyMap properties = propertySource->properties();
     if (const TagLib::Tag *tag = tagSource) {
         track.title = toQString(tag->title());
-        track.artistName = toQString(tag->artist());
+        track.artistName = joinProperty(properties, {QStringLiteral("ARTIST")});
+        if (track.artistName.isEmpty()) {
+            track.artistName = toQString(tag->artist());
+        }
         track.albumTitle = toQString(tag->album());
         track.date = firstProperty(properties, {QStringLiteral("DATE")});
         if (track.date.isEmpty() && tag->year() > 0) {
@@ -604,13 +623,18 @@ void TagReader::applyCapturedTags(Track &track, const MetadataBlob::FullMetadata
     const auto suffix = QFileInfo(track.filename).suffix().toLower();
     const bool mp4 = capture.codec == QStringLiteral("alac") || capture.codec == QStringLiteral("aac")
         || suffix == QStringLiteral("mp4") || suffix == QStringLiteral("m4a") || suffix == QStringLiteral("m4b");
-    const auto separator = mp4 ? QStringLiteral(", ") : QStringLiteral(" / ");
-    const auto raw = [&](const char *key) {
-        return capture.tags.value(QString::fromLatin1(key)).join(separator);
+    const auto separator = mp4 ? QStringLiteral(", ") : QStringLiteral("; ");
+    const auto raw = [&](const char *key, const QString &joiner) {
+        QStringList values;
+        for (const auto &entry : capture.tags.value(QString::fromLatin1(key))) {
+            const QString trimmed = entry.trimmed();
+            if (!trimmed.isEmpty()) values.append(trimmed);
+        }
+        return values.join(joiner);
     };
-    track.title = raw("TITLE");
-    track.artistName = raw("ARTIST");
-    track.albumTitle = raw("ALBUM");
+    track.title = raw("TITLE", separator);
+    track.artistName = raw("ARTIST", QStringLiteral("; "));
+    track.albumTitle = raw("ALBUM", separator);
     track.date = firstProperty(properties, {QStringLiteral("DATE")});
     track.sampleRateHz = capture.sampleRateHz;
     track.bitrateKbps = capture.bitrateKbps;

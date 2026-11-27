@@ -729,20 +729,18 @@ private slots:
                 const auto browse = LocalCatalogue::makeBrowseIndex(*browseCore, *revision, roots, true, [] { return false; });
                 int flacExplorerCount = 0, mp3ExplorerCount = 0;
                 Track flacExplorerTrack;
-                for (const auto &artist : browse.artists) {
-                    for (const auto &album : artist.albums) {
-                        for (const auto &source : album.sources) {
-                            if (source.path == flacPath) {
-                                ++flacExplorerCount;
-                                QVERIFY(browseCore->visitLocalFile(flacNative,
-                                    {source.file.toStdString(), source.version}, [&](const LocalDirectoryFile &local) {
-                                        flacExplorerTrack = LocalCatalogue::projectBrowseFile(local, source, album);
-                                        LocalCatalogue::applyLocalRating(*browseCore, flacExplorerTrack,
-                                            flacExplorerTrack.localCatalogue->recording, [] { return false; });
-                                    }, true).has_value());
-                            } else if (source.path == path) {
-                                ++mp3ExplorerCount;
-                            }
+                for (const auto &album : browse.albums) {
+                    for (const auto &source : album.sources) {
+                        if (source.path == flacPath) {
+                            ++flacExplorerCount;
+                            QVERIFY(browseCore->visitLocalFile(flacNative,
+                                {source.file.toStdString(), source.version}, [&](const LocalDirectoryFile &local) {
+                                    flacExplorerTrack = LocalCatalogue::projectBrowseFile(local, source, album);
+                                    LocalCatalogue::applyLocalRating(*browseCore, flacExplorerTrack,
+                                        flacExplorerTrack.localCatalogue->recording, [] { return false; });
+                                }, true).has_value());
+                        } else if (source.path == path) {
+                            ++mp3ExplorerCount;
                         }
                     }
                 }

@@ -233,10 +233,17 @@ int slotPosition(const Value &body)
     return position && std::in_range<int>(*position) ? static_cast<int>(*position) : 0;
 }
 
+struct BrowseCreditEntry {
+    QString id;
+    QString canonical;
+    QString name;
+};
+
 struct BrowseCredits {
     QString label;
     QStringList ids;
     QStringList canonical;
+    QVector<BrowseCreditEntry> entries;
 };
 
 constexpr qsizetype allocationOverhead = 2 * sizeof(void *);
@@ -296,11 +303,13 @@ BrowseCredits browseCredits(const Value *value, CoreStore &core, ArtistAliasLook
             if (held) name = displayText(textMember(musicdata::decodeRecord(held->body), "name"));
         }
         auto canonical = aliases.canonical(nativeId, id, core);
-        result.ids.push_back(canonical == id ? canonical : id);
-        result.canonical.push_back(std::move(canonical));
+        const QString storedId = canonical == id ? canonical : id;
+        result.ids.push_back(storedId);
+        result.canonical.push_back(canonical);
+        result.entries.push_back({storedId, std::move(canonical), name});
         result.label += join + name;
         const auto *separator = musicdata::get<std::string>(member(credit, "join"));
-        join = separator ? displayText(*separator) : QStringLiteral(" / ");
+        join = separator ? displayText(*separator) : QStringLiteral("; ");
     }
     return result;
 }
@@ -395,10 +404,72 @@ qsizetype editionBytes(const QString &id, const EditionSummary &edition)
     qsizetype bytes = mapNodeOverhead + sizeof(EditionSummary) + textBytes(id) + textBytes(edition.title)
         + textBytes(edition.released) + textBytes(edition.originalReleased) + textBytes(edition.credits.label)
         + textBytes(edition.credits.ids) + textBytes(edition.credits.canonical)
+        + edition.credits.entries.capacity() * sizeof(BrowseCreditEntry)
         + edition.layout.capacity() * sizeof(EditionSummary::Slot);
+    for (const auto &entry : edition.credits.entries)
+        bytes += textBytes(entry.id) + textBytes(entry.canonical) + textBytes(entry.name);
     for (const auto &slot : edition.layout)
         bytes += textBytes(slot.id) + textBytes(slot.title);
     return bytes;
+}
+
+QString foldBrowseLabel(const QString &text)
+{
+    return text.simplified().normalized(QString::NormalizationForm_C).toCaseFolded();
+}
+
+QString extractYear(const QString &date)
+{
+    const QString trimmed = date.trimmed();
+    if (trimmed.size() < 4) return {};
+    for (int i = 0; i < 4; ++i) {
+        const QChar c = trimmed.at(i);
+        if (c < u'0' || c > u'9') return {};
+    }
+    const QString year = trimmed.left(4);
+    return year == QLatin1String("0000") ? QString{} : year;
+}
+
+struct SidebarGroup {
+    QString key;
+    QString name;
+    QString detail;
+};
+
+QVector<SidebarGroup> splitCreditGroups(const BrowseCredits &credits, bool foldUnaliased, const QString &dir)
+{
+    QVector<SidebarGroup> groups;
+    if (credits.entries.isEmpty()) {
+        groups.push_back({QStringLiteral("core-unknown-artist"), QStringLiteral("Unknown artist"), {}});
+        return groups;
+    }
+    QSet<QString> seen;
+    groups.reserve(credits.entries.size());
+    for (const auto &entry : credits.entries) {
+        const QString folded = foldBrowseLabel(entry.name);
+        const QString key = (foldUnaliased && !folded.isEmpty() && entry.id == entry.canonical)
+            ? QStringLiteral("core-obs-artist/") + folded
+            : QStringLiteral("core-artist/") + entry.canonical;
+        if (seen.contains(key)) continue;
+        seen.insert(key);
+        QString detail = dir;
+        if (!entry.id.isEmpty()) detail += u'\n' + entry.id;
+        groups.push_back({key, entry.name.isEmpty() ? QStringLiteral("Unknown artist") : entry.name, std::move(detail)});
+    }
+    return groups;
+}
+
+QVector<SidebarGroup> combinedCreditGroups(const BrowseCredits &credits, bool foldUnaliased, const QString &dir)
+{
+    if (credits.canonical.isEmpty())
+        return {{QStringLiteral("core-unknown-artist"), QStringLiteral("Unknown artist"), {}}};
+    const QString folded = foldBrowseLabel(credits.label);
+    const QString key = (foldUnaliased && !folded.isEmpty() && credits.ids == credits.canonical)
+        ? QStringLiteral("core-obs-artist/") + folded
+        : QStringLiteral("core-artist/") + credits.canonical.join(u'/');
+    QString detail = dir;
+    if (!credits.ids.isEmpty()) detail += u'\n' + credits.ids.join(QStringLiteral(", "));
+    return {{key, credits.label.isEmpty() ? QStringLiteral("Unknown artist") : credits.label, std::move(detail)}};
 }
 
 // Artist and album coordinates are shared. Reconstruct the UTF-16 identity
@@ -506,9 +577,9 @@ std::string BrowseAlbum::recordingId(const BrowseFile &source) const
 
 BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
     std::optional<std::vector<std::string>> roots, bool showPlaceholders, const std::function<bool()> &cancelled,
-    qsizetype browseBudgetBytes)
+    qsizetype browseBudgetBytes, BrowseGroupMode groupMode)
 {
-    BrowseIndex result{std::move(revision), std::move(roots), showPlaceholders, {}};
+    BrowseIndex result{std::move(revision), std::move(roots), showPlaceholders, groupMode, {}, {}};
     constexpr qsizetype defaultCreditCacheBytes = 2 * 1024 * 1024;
     constexpr qsizetype defaultEditionCacheBytes = 8 * 1024 * 1024;
     const qsizetype totalBudget = std::max<qsizetype>(0, browseBudgetBytes);
@@ -524,6 +595,16 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
     if (cancelled()) return {};
     QCache<QString, EditionSummary> editions(std::max<qsizetype>(1, editionCacheBytes));
     BrowseBudget budget{totalBudget, creditCacheBytes + editionCacheBytes, indexLimit, 0};
+    const bool trackFiltered = groupMode == BrowseGroupMode::TrackArtist
+        || groupMode == BrowseGroupMode::Genre
+        || groupMode == BrowseGroupMode::Year
+        || groupMode == BrowseGroupMode::Composer;
+    LocalCatalogueReadOptions readOptions;
+    readOptions.includeRecordingFields = groupMode == BrowseGroupMode::TrackArtist
+        || groupMode == BrowseGroupMode::Genre
+        || groupMode == BrowseGroupMode::Composer;
+    readOptions.includeWorkFields = groupMode == BrowseGroupMode::Composer;
+    QHash<QString, QHash<QString, QVector<qsizetype>>> pendingFilteredSources;
     requireRead(core.visitLocalCatalogue(result.roots, [&](LocalCatalogueFile file) {
         if (!showPlaceholders && file.observedRecording.empty()) return;
         const auto path = representablePath(file.path);
@@ -590,16 +671,13 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
             identity.albumArtists = credits.ids;
             if (credits.ids.isEmpty() && sameObservation)
                 credits = browseCredits(member(file.performerFields, "credits"), core, aliases);
-            const auto artistLabel = credits.label.simplified().normalized(QString::NormalizationForm_C).toCaseFolded();
+            const auto artistLabel = foldBrowseLabel(credits.label);
             const bool scannerObservation = sameObservation && (!edition || file.scannerEdition);
-            identity.artistKey = credits.canonical.isEmpty()
-                ? QStringLiteral("core-unknown-artist")
-                : QStringLiteral("core-artist/") + credits.canonical.join(u'/');
+            const auto albumArtistGroups = splitCreditGroups(credits, scannerObservation, dir);
+            identity.artistKey = albumArtistGroups.first().key;
             identity.albumKey = edition ? identity.release : QStringLiteral("core-file-album/") + QString::fromUtf8(fileId);
             const auto observedTitle = browseText(releaseField("title"));
             if (scannerObservation) {
-                if (!artistLabel.isEmpty() && credits.ids == credits.canonical)
-                    identity.artistKey = QStringLiteral("core-obs-artist/") + artistLabel;
                 QByteArray coordinates;
                 QDataStream key(&coordinates, QIODevice::WriteOnly);
                 key << dir << observedTitle << artistLabel;
@@ -614,22 +692,91 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
                 identity.albumKey = QStringLiteral("core-obs-album/")
                     + QString::fromLatin1(QCryptographicHash::hash(coordinates, QCryptographicHash::Sha256).toHex());
             }
-            auto &artist = result.artists[identity.artistKey];
-            if (artist.display.browseId.isEmpty()) {
-                artist.display.browseId = identity.artistKey;
-                artist.display.name = credits.label.isEmpty() ? QStringLiteral("Unknown artist") : credits.label;
-                if (!credits.canonical.isEmpty()) {
-                    artist.display.browseDetail = dir;
-                    if (!credits.ids.isEmpty()) artist.display.browseDetail += u'\n' + credits.ids.join(QStringLiteral(", "));
-                }
-                budget.spend(mapNodeOverhead + sizeof(BrowseArtist)
-                    + textBytes(artist.display.browseId) + textBytes(artist.display.name) + textBytes(artist.display.browseDetail));
+
+            QVector<SidebarGroup> groups;
+            switch (groupMode) {
+            case BrowseGroupMode::AlbumArtist:
+                groups = albumArtistGroups;
+                break;
+            case BrowseGroupMode::AlbumArtistCombined:
+                groups = combinedCreditGroups(credits, scannerObservation, dir);
+                break;
+            case BrowseGroupMode::TrackArtist: {
+                auto performers = browseCredits(member(file.performerFields, "credits"), core, aliases);
+                if (performers.entries.isEmpty()) performers = credits;
+                groups = splitCreditGroups(performers, true, dir);
+                break;
             }
-            auto &album = artist.albums[identity.albumKey];
+            case BrowseGroupMode::Genre: {
+                QSet<QString> seen;
+                const auto collectGenres = [&](const Value *list) {
+                    for (const auto &item : musicdata::items(list)) {
+                        const QString name = displayText(musicdata::asText(item)).trimmed();
+                        const QString folded = foldBrowseLabel(name);
+                        if (folded.isEmpty() || seen.contains(folded)) continue;
+                        seen.insert(folded);
+                        groups.push_back({QStringLiteral("core-genre/") + folded, name, {}});
+                    }
+                };
+                collectGenres(member(file.performerFields, "genres"));
+                collectGenres(releaseField("genres"));
+                if (groups.isEmpty())
+                    groups.push_back({QStringLiteral("core-unknown-genre"), QStringLiteral("Unknown genre"), {}});
+                break;
+            }
+            case BrowseGroupMode::Year: {
+                const QString originalReleased = edition && !edition->originalReleased.isEmpty()
+                    ? edition->originalReleased : browseText(releaseField("original_released"));
+                const QString released = edition && !edition->released.isEmpty()
+                    ? edition->released : browseText(releaseField("released"));
+                QString year = extractYear(originalReleased);
+                if (year.isEmpty()) year = extractYear(released);
+                if (year.isEmpty())
+                    groups.push_back({QStringLiteral("core-unknown-year"), QStringLiteral("Unknown year"), {}});
+                else
+                    groups.push_back({QStringLiteral("core-year/") + year, year, {}});
+                break;
+            }
+            case BrowseGroupMode::Composer: {
+                QSet<QString> seen;
+                const auto collectComposers = [&](const Value *contributors) {
+                    for (const auto &entry : musicdata::items(contributors)) {
+                        const QString name = displayText(textMember(entry, "name")).trimmed();
+                        if (name.isEmpty()) continue;
+                        bool isComposer = false;
+                        for (const auto &role : musicdata::items(member(entry, "roles"))) {
+                            if (textMember(role, "role") == "composer") {
+                                isComposer = true;
+                                break;
+                            }
+                        }
+                        if (!isComposer) continue;
+                        const QString folded = foldBrowseLabel(name);
+                        if (folded.isEmpty() || seen.contains(folded)) continue;
+                        seen.insert(folded);
+                        groups.push_back({QStringLiteral("core-composer/") + folded, name, {}});
+                    }
+                };
+                collectComposers(member(file.workFields, "contributors"));
+                collectComposers(member(file.performerFields, "contributors"));
+                for (const auto &raw : file.tagComposers) {
+                    const QString name = displayText(raw).trimmed();
+                    const QString folded = foldBrowseLabel(name);
+                    if (folded.isEmpty() || seen.contains(folded)) continue;
+                    seen.insert(folded);
+                    groups.push_back({QStringLiteral("core-composer/") + folded, name, {}});
+                }
+                if (groups.isEmpty())
+                    groups.push_back({QStringLiteral("core-unknown-composer"), QStringLiteral("Unknown composer"), {}});
+                break;
+            }
+            }
+
+            auto &album = result.albums[identity.albumKey];
             if (album.display.browseId.isEmpty()) {
                 album.display.browseId = identity.albumKey;
-                album.artistKey = artist.display.browseId;
-                album.display.albumArtistName = artist.display.name;
+                album.artistKey = identity.artistKey;
+                album.display.albumArtistName = credits.label.isEmpty() ? QStringLiteral("Unknown artist") : credits.label;
                 album.display.title = edition && !edition->title.isEmpty() ? edition->title : browseText(releaseField("title"));
                 if (album.display.title.isEmpty()) album.display.title = QStringLiteral("Unknown release");
                 album.display.date = edition && !edition->released.isEmpty() ? edition->released : browseText(releaseField("released"));
@@ -640,6 +787,7 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
                                                      : (scannerObservation ? dir : QStringLiteral("File observation: %1").arg(path));
                 album.commonAlbumArtists = identity.albumArtists;
                 budget.spend(mapNodeOverhead + sizeof(BrowseAlbum) + textBytes(album.display.browseId)
+                    + textBytes(album.artistKey) + textBytes(album.display.albumArtistName)
                     + textBytes(album.display.title) + textBytes(album.display.date) + textBytes(album.display.originalDate)
                     + textBytes(album.display.representativeDir) + textBytes(album.display.browseDetail)
                     + textBytes(album.commonAlbumArtists));
@@ -649,10 +797,29 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
             budget.spend(textBytes(slotId) + textBytes(slot.title) + textBytes(evidence));
             album.display.addedMtime = std::max(album.display.addedMtime, static_cast<qint64>(file.modified));
             const auto capacity = album.sources.capacity();
+            const qsizetype sourceOrdinal = album.sources.size();
             album.sources.push_back({path, fileId, std::move(slotId), file.placementVersion, slot.medium, slot.position,
                 std::move(slot.title), std::move(evidence)});
             budget.spend((album.sources.capacity() - capacity) * sizeof(BrowseFile)
                 + (capacity == 0 ? allocationOverhead : 0));
+
+            for (const auto &group : groups) {
+                auto &artist = result.artists[group.key];
+                if (artist.display.browseId.isEmpty()) {
+                    artist.display.browseId = group.key;
+                    artist.display.name = group.name;
+                    artist.display.browseDetail = group.detail;
+                    budget.spend(mapNodeOverhead + sizeof(BrowseArtist)
+                        + textBytes(artist.display.browseId) + textBytes(artist.display.name) + textBytes(artist.display.browseDetail));
+                }
+                if (!artist.albums.contains(identity.albumKey)) {
+                    artist.albums.insert(identity.albumKey, {});
+                    budget.spend(mapNodeOverhead + textBytes(identity.albumKey));
+                }
+                if (trackFiltered) {
+                    pendingFilteredSources[identity.albumKey][group.key].push_back(sourceOrdinal);
+                }
+            }
         };
         QVarLengthArray<const LocalCatalogueFile::Membership *, 4> slotsById;
         for (const auto &membership : file.memberships) {
@@ -676,28 +843,59 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
             add(file.memberships.size() == 1 && !file.memberships.front().source.release
                 ? &file.memberships.front() : nullptr);
         }
-    }, cancelled));
+    }, cancelled, readOptions));
     if (cancelled()) return {};
+    for (auto it = result.albums.begin(); it != result.albums.end(); ++it) {
+        if (cancelled()) return {};
+        auto &album = it.value();
+        const auto count = album.sources.size();
+        if (count == 1) {
+            album.display.trackCount = 1;
+            continue;
+        }
+        QVector<qsizetype> order(count);
+        for (qsizetype i = 0; i < count; ++i) order[i] = i;
+        std::ranges::sort(order, [&](qsizetype ia, qsizetype ib) {
+            const auto &a = album.sources[ia];
+            const auto &b = album.sources[ib];
+            const auto placementA = std::tie(a.medium, a.position, a.path, a.file, a.slot);
+            const auto placementB = std::tie(b.medium, b.position, b.path, b.file, b.slot);
+            if (placementA != placementB) return placementA < placementB;
+            return album.identity(a).recording < album.identity(b).recording;
+        });
+        QVector<BrowseFile> sorted;
+        sorted.reserve(count);
+        QVector<qsizetype> newPosition(count);
+        for (qsizetype pos = 0; pos < count; ++pos) {
+            newPosition[order[pos]] = pos;
+            sorted.push_back(std::move(album.sources[order[pos]]));
+        }
+        album.sources = std::move(sorted);
+        QSet<QByteArray> slotsSeen;
+        for (const auto &source : album.sources)
+            slotsSeen.insert(source.slot.isEmpty() ? source.file : source.slot);
+        album.display.trackCount = static_cast<int>(slotsSeen.size());
+
+        if (trackFiltered) {
+            const auto filteredIt = pendingFilteredSources.constFind(it.key());
+            if (filteredIt != pendingFilteredSources.cend()) {
+                for (auto groupIt = filteredIt->cbegin(); groupIt != filteredIt->cend(); ++groupIt) {
+                    QVector<qsizetype> remapped;
+                    remapped.reserve(groupIt.value().size());
+                    for (const qsizetype oldOrdinal : groupIt.value()) remapped.push_back(newPosition[oldOrdinal]);
+                    std::ranges::sort(remapped);
+                    remapped.erase(std::ranges::unique(remapped).begin(), remapped.end());
+                    if (remapped.size() < count) {
+                        auto &artist = result.artists[groupIt.key()];
+                        artist.albums[it.key()] = std::move(remapped);
+                    }
+                }
+            }
+        }
+    }
     for (auto &artist : result.artists) {
         if (cancelled()) return {};
         artist.display.albumCount = static_cast<int>(artist.albums.size());
-        for (auto &album : artist.albums) {
-            if (cancelled()) return {};
-            if (album.sources.size() == 1) {
-                album.display.trackCount = 1;
-                continue;
-            }
-            QSet<QByteArray> slotsSeen;
-            std::ranges::sort(album.sources, [&](const BrowseFile &a, const BrowseFile &b) {
-                const auto placementA = std::tie(a.medium, a.position, a.path, a.file, a.slot);
-                const auto placementB = std::tie(b.medium, b.position, b.path, b.file, b.slot);
-                if (placementA != placementB) return placementA < placementB;
-                return album.identity(a).recording < album.identity(b).recording;
-            });
-            for (const auto &source : album.sources)
-                slotsSeen.insert(source.slot.isEmpty() ? source.file : source.slot);
-            album.display.trackCount = static_cast<int>(slotsSeen.size());
-        }
     }
     return result;
 }

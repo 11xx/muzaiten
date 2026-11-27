@@ -52,7 +52,7 @@ struct CacheSignature {
 namespace IndexCache {
 
 // Layout version of the serialized record stream; bump on any field change.
-inline constexpr quint32 kFormatVersion = 6;
+inline constexpr quint32 kFormatVersion = 7;
 
 // Default cache file under AppPaths::cacheDir().
 QString defaultPath();

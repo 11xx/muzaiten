@@ -920,6 +920,17 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
     connect(m_artistSidebar, &ArtistSidebar::startArtistRadioRequested,
             this, &MainWindow::startArtistRadio);
     connect(m_artistSidebar, &ArtistSidebar::retryRequested, this, &MainWindow::refreshArtists);
+    connect(m_artistSidebar, &ArtistSidebar::groupModeChanged, this, [this](BrowseGroupMode) {
+        if (!browsingLocalCatalogue()) return;
+        ++m_catalogueEpoch;
+        clearPendingReveal();
+        m_currentArtist.clear();
+        m_selectedAlbumTitles.clear();
+        m_selectedAlbumTitle.clear();
+        m_loadedPanelArtist.clear();
+        m_loadedPanelAlbumFilter.clear();
+        refreshArtists();
+    });
     connect(m_stopScanButton, &QPushButton::clicked, this, &MainWindow::cancelScan);
     connect(m_artistSidebar, &ArtistSidebar::librarySourceChanged, this, &MainWindow::onLibrarySourceChanged);
     connect(m_trackTable, &TrackTable::trackActivated, this, &MainWindow::appendAndPlayTrack);
@@ -1669,11 +1680,13 @@ void MainWindow::onArtworkMissing(const QString &token, quint64 generation)
 
 void MainWindow::loadExistingLibrary()
 {
+    m_artistSidebar->setGroupingAvailable(browsingLocalCatalogue());
     readLibrary([](LibraryReader::Stores &stores) { return stores.mpdSourceId(); }, [this](qint64 id) {
         m_mpdSourceId = id;
         m_artistSidebar->setMpdAvailable(id > 0);
         if (m_librarySource == LibrarySource::Mpd && id <= 0) m_librarySource = LibrarySource::Local;
         m_artistSidebar->setLibrarySourceIndex(m_librarySource == LibrarySource::Mpd ? 1 : 0);
+        m_artistSidebar->setGroupingAvailable(browsingLocalCatalogue());
         refreshArtists();
     });
 }
@@ -1689,6 +1702,7 @@ void MainWindow::readLocalCatalogue(QObject *context, LibraryReader::CatalogueQu
 {
     if (m_librarySourcesChanging) return;
     query.showPlaceholders = guessedPlaceholdersEnabled();
+    query.groupMode = m_artistSidebar->groupMode();
     const auto revision = context ? ++m_readRevisions[context] : 1;
     const auto epoch = m_catalogueEpoch;
     auto *request = context ? context : new QObject(this);
@@ -2519,6 +2533,7 @@ MusicExplorerView *MainWindow::ensureMusicExplorerView()
                 if (m_librarySourcesChanging) return;
                 LibraryReader::CatalogueQuery query{LibraryReader::CatalogueQuery::Page::Tracks, artistKey, {key}};
                 query.showPlaceholders = guessedPlaceholdersEnabled();
+                query.groupMode = m_artistSidebar->groupMode();
                 const auto revision = ++m_readRevisions[context];
                 const auto epoch = m_catalogueEpoch;
                 m_libraryReader->localCatalogue(context, revision, std::move(query),
@@ -3213,7 +3228,21 @@ void MainWindow::revealTrackInLibrary(const Track &track)
             return;
         }
         const auto &identity = *track.localCatalogue;
-        m_artistSidebar->selectArtist(identity.artistKey);
+        if (!m_artistSidebar->selectArtist(identity.artistKey)
+            && m_artistSidebar->groupMode() != BrowseGroupMode::AlbumArtist) {
+            m_artistSidebar->setGroupMode(BrowseGroupMode::AlbumArtist);
+            m_coreArtist = identity.artistKey;
+            m_coreAlbums = identity.albumKey;
+            m_pendingRevealPath = track.path;
+            m_pendingRevealTrackKey = track.selectionKey();
+            m_pendingRevealArtist = identity.artistKey;
+            m_pendingRevealAlbum = identity.albumKey;
+            m_pendingRevealMusicExplorer = m_mainView == MainView::LibraryMusicExplorer;
+            m_selectedAlbumTitles = {identity.albumKey};
+            if (!m_pendingRevealMusicExplorer && m_panelSearch)
+                m_panelSearch->setActivePanel(MainPanelId::Tracks, true);
+            return;
+        }
         m_pendingRevealPath = track.path;
         m_pendingRevealTrackKey = track.selectionKey();
         m_pendingRevealArtist = identity.artistKey;
@@ -4456,8 +4485,14 @@ void MainWindow::jumpToTrackInfoArtist(const QString &artistName)
 {
     if (browsingLocalCatalogue()) {
         const auto &track = m_player->currentTrack();
-        if (track.localCatalogue && m_artistSidebar->selectArtist(track.localCatalogue->artistKey))
+        if (!track.localCatalogue) return;
+        if (m_artistSidebar->selectArtist(track.localCatalogue->artistKey)) {
             selectArtist(track.localCatalogue->artistKey);
+        } else if (m_artistSidebar->groupMode() != BrowseGroupMode::AlbumArtist) {
+            m_artistSidebar->setGroupMode(BrowseGroupMode::AlbumArtist);
+            m_coreArtist = track.localCatalogue->artistKey;
+            m_coreAlbums.clear();
+        }
         return;
     }
     if (artistName.isEmpty()) {
@@ -4974,6 +5009,7 @@ void MainWindow::onLibrarySourceChanged(int index)
             m_libraryReader->supersede(context, ++m_readRevisions[context]);
     }
     m_librarySource = (index == 1) ? LibrarySource::Mpd : LibrarySource::Local;
+    m_artistSidebar->setGroupingAvailable(browsingLocalCatalogue());
     const bool local = m_librarySource == LibrarySource::Local;
     m_core->post([local](AppCore &core) { core.scanService()->setLocalSource(local); core.ratingSyncService()->setLocalSource(local); });
 
@@ -5822,6 +5858,17 @@ void MainWindow::startRadioFromSeed(const QString &path)
 void MainWindow::startArtistRadio(const QString &artist)
 {
     if (browsingLocalCatalogue() && artist.startsWith(QLatin1String("core-"))) {
+        if (isArtistBrowseGroupMode(m_artistSidebar->groupMode())) {
+            const QString sidebarName = m_artistSidebar->artistNameForKey(artist).trimmed();
+            if (!sidebarName.isEmpty() && sidebarName != QLatin1String("Unknown artist")) {
+                beginQueueReplaceIntent();
+                CoreCommand command;
+                command.kind = CoreCommand::Kind::StartArtistRadio;
+                command.text = sidebarName;
+                m_core->post(command);
+                return;
+            }
+        }
         const quint64 intent = beginQueueReplaceIntent();
         readArtistTracks(artist, {}, [this, intent](const QVector<Track> &tracks) {
             if (intent != *m_queueReplaceRevision) return;

@@ -75,23 +75,21 @@ QVector<SearchRecord> SelectedSearchSource::read(const std::function<bool()> &ca
         records.append(std::move(batch));
         batch.clear();
     };
-    for (const auto &artist : browse.artists) {
-        for (const auto &album : artist.albums) {
-            for (const auto &source : album.sources) {
-                if (cancelled()) return {};
-                const auto visited = m_core->visitLocalFile(QFile::encodeName(source.path).toStdString(),
-                    {source.file.toStdString(), source.version}, [&](const LocalDirectoryFile &file) {
-                        if (file.pending || file.archive.empty()) return;
-                        auto track = projectBrowseFile(file, source, album);
-                        applyLocalRating(*m_core, track, track.localCatalogue->recording, cancelled);
-                        const qsizetype observed = records.size() + batch.size() + 1;
-                        if (observed > m_budgets.maxRecords)
-                            throw AsyncStoreRejection(searchRecordBudgetError(m_budgets.maxRecords, observed));
-                        batch.push_back(recordFromTrack(track));
-                    }, /*allowNewerVersion=*/true);
-                if (!visited) throw AsyncStoreRejection(Async::errorFromCore(visited.error(), QStringLiteral("search_index")));
-                if (batch.size() == 3000) foldBatch();
-            }
+    for (const auto &album : browse.albums) {
+        for (const auto &source : album.sources) {
+            if (cancelled()) return {};
+            const auto visited = m_core->visitLocalFile(QFile::encodeName(source.path).toStdString(),
+                {source.file.toStdString(), source.version}, [&](const LocalDirectoryFile &file) {
+                    if (file.pending || file.archive.empty()) return;
+                    auto track = projectBrowseFile(file, source, album);
+                    applyLocalRating(*m_core, track, track.localCatalogue->recording, cancelled);
+                    const qsizetype observed = records.size() + batch.size() + 1;
+                    if (observed > m_budgets.maxRecords)
+                        throw AsyncStoreRejection(searchRecordBudgetError(m_budgets.maxRecords, observed));
+                    batch.push_back(recordFromTrack(track));
+                }, /*allowNewerVersion=*/true);
+            if (!visited) throw AsyncStoreRejection(Async::errorFromCore(visited.error(), QStringLiteral("search_index")));
+            if (batch.size() == 3000) foldBatch();
         }
     }
     if (!batch.isEmpty()) foldBatch();

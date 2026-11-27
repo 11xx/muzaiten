@@ -827,6 +827,7 @@ private slots:
     void bootAndBrowsePerformanceRegressions();
     void coreAlbumRatingsAndSorting();
     void unknownAndAlbumlessGrouping();
+    void multiArtistSplitAndSidebarGrouping();
 };
 
 void LocalFileExplorerTest::selectedDesktopJourney()
@@ -9328,12 +9329,12 @@ void LocalFileExplorerTest::bootAndBrowsePerformanceRegressions()
         for (const auto &artist : index.artists) {
             if (artist.albums.contains(ed1.release) && artist.albums.contains(ed2.release))
                 mergedAlbums = static_cast<int>(artist.albums.size());
-            for (const auto &album : artist.albums) {
-                if (album.display.title == u"Catalogue Override Title"_s) sawOverride = true;
-                for (const auto &src : album.sources) {
-                    QVERIFY(!src.path.startsWith(u"/bridged-missing"_s));
-                    ++totalSources;
-                }
+        }
+        for (const auto &album : index.albums) {
+            if (album.display.title == u"Catalogue Override Title"_s) sawOverride = true;
+            for (const auto &src : album.sources) {
+                QVERIFY(!src.path.startsWith(u"/bridged-missing"_s));
+                ++totalSources;
             }
         }
         QVERIFY2(sawOverride, "Expected catalogue-metadata/1 title override on scanner release");
@@ -10881,7 +10882,8 @@ void LocalFileExplorerTest::unknownAndAlbumlessGrouping()
         QObject ctx;
         std::optional<Async::Result<LibraryReader::CatalogueRows>> out;
         desktop.reader()->localCatalogue(&ctx, 1, std::move(query), [&](auto res) { out = std::move(res); });
-        QTest::qWaitFor([&] { return out.has_value(); }, 10000);
+        const bool ready = QTest::qWaitFor([&] { return out.has_value(); }, 10000);
+        Q_ASSERT(ready);
         return out.value();
     };
 
@@ -10960,6 +10962,252 @@ void LocalFileExplorerTest::unknownAndAlbumlessGrouping()
     table->activateCurrentTrack();
     QTRY_COMPARE(desktop.client()->player()->queue().size(), 1);
     QCOMPARE(desktop.client()->player()->currentTrack().path, root + u"/VEiiLA/Singles/01.wav"_s);
+
+    QVERIFY(desktop.shutdown());
+}
+
+void LocalFileExplorerTest::multiArtistSplitAndSidebarGrouping()
+{
+    const auto previous = qgetenv("MUZAITEN_STATE_ROOT");
+    const QScopeGuard restore([previous] { qputenv("MUZAITEN_STATE_ROOT", previous); });
+    QTemporaryDir state, media;
+    QVERIFY(state.isValid() && media.isValid());
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+    const auto stores = StoreGeneration::select();
+    const auto generation = domain::GenerationId::mint();
+    QVERIFY(initializePair(stores.profile(), generation));
+
+    const auto writeWavWithTags = [](const QString &path, const TagLib::PropertyMap &tags) {
+        if (!QDir().mkpath(QFileInfo(path).absolutePath())) return false;
+        {
+            QFile file(path);
+            if (!file.open(QIODevice::WriteOnly)) return false;
+            QDataStream stream(&file);
+            stream.setByteOrder(QDataStream::LittleEndian);
+            constexpr quint32 rate = 8000;
+            constexpr quint32 bytes = rate * 2;
+            stream.writeRawData("RIFF", 4);
+            stream << quint32{36 + bytes};
+            stream.writeRawData("WAVEfmt ", 8);
+            stream << quint32{16} << quint16{1} << quint16{1} << rate << quint32{rate * 2} << quint16{2} << quint16{16};
+            stream.writeRawData("data", 4);
+            stream << bytes;
+            stream.writeRawData(QByteArray(bytes, '\0').constData(), bytes);
+            if (stream.status() != QDataStream::Ok) return false;
+        }
+        const auto native = QFile::encodeName(path);
+        TagLib::FileRef ref(native.constData(), false);
+        return !ref.isNull() && ref.file()->setProperties(tags).isEmpty() && ref.file()->save();
+    };
+
+    const auto root = media.filePath(u"Library"_s);
+    // 1. Collaborative release with two album artists (multi-valued tag, no explicit join phrase)
+    // and two tracks with different track artists, genres, and composers.
+    TagLib::PropertyMap collab1;
+    collab1.insert("ALBUMARTIST", TagLib::StringList{"ACCVSED", "The Narrator"});
+    collab1.insert("ARTIST", TagLib::StringList{"ACCVSED", "Guest Alpha"});
+    collab1.insert("ALBUM", TagLib::String("Split Signal"));
+    collab1.insert("TITLE", TagLib::String("Signal One"));
+    collab1.insert("GENRE", TagLib::String("Metalcore"));
+    collab1.insert("DATE", TagLib::String("2025-04-01"));
+    collab1.insert("COMPOSER", TagLib::String("Composer A"));
+    collab1.insert("TRACKNUMBER", TagLib::String("1/2"));
+    collab1.insert("DISCNUMBER", TagLib::String("1/1"));
+
+    TagLib::PropertyMap collab2;
+    collab2.insert("ALBUMARTIST", TagLib::StringList{"ACCVSED", "The Narrator"});
+    collab2.insert("ARTIST", TagLib::String("The Narrator"));
+    collab2.insert("ALBUM", TagLib::String("Split Signal"));
+    collab2.insert("TITLE", TagLib::String("Signal Two"));
+    collab2.insert("GENRE", TagLib::String("Post-Hardcore"));
+    collab2.insert("DATE", TagLib::String("2025-04-01"));
+    collab2.insert("COMPOSER", TagLib::String("Composer B"));
+    collab2.insert("TRACKNUMBER", TagLib::String("2/2"));
+    collab2.insert("DISCNUMBER", TagLib::String("1/1"));
+
+    // 2. Solo release by ACCVSED from an earlier year.
+    TagLib::PropertyMap solo;
+    solo.insert("ALBUMARTIST", TagLib::String("ACCVSED"));
+    solo.insert("ARTIST", TagLib::String("ACCVSED"));
+    solo.insert("ALBUM", TagLib::String("Solo Horizon"));
+    solo.insert("TITLE", TagLib::String("Horizon"));
+    solo.insert("GENRE", TagLib::String("Metalcore"));
+    solo.insert("DATE", TagLib::String("2022"));
+    solo.insert("COMPOSER", TagLib::String("Composer A"));
+    solo.insert("TRACKNUMBER", TagLib::String("1/1"));
+    solo.insert("DISCNUMBER", TagLib::String("1/1"));
+
+    QVERIFY(writeWavWithTags(root + u"/Collab/01.wav"_s, collab1));
+    QVERIFY(writeWavWithTags(root + u"/Collab/02.wav"_s, collab2));
+    QVERIFY(writeWavWithTags(root + u"/Solo/01.wav"_s, solo));
+
+    NavigationFixture desktop({}, RuntimeHost::Mode::Threaded);
+    QVERIFY2(desktop.start({}, 10000, &generation), qPrintable(desktop.startupError()));
+    desktop.client()->post([root](AppCore &core) { QVERIFY(core.database()->saveScanRoot(scanRoot(root))); });
+    QVERIFY(desktop.drain());
+    desktop.showWindow();
+    QVERIFY(awaitScan(desktop, root));
+
+    using Page = LibraryReader::CatalogueQuery::Page;
+    const auto readCatalogue = [&](LibraryReader::CatalogueQuery query) {
+        QObject ctx;
+        std::optional<Async::Result<LibraryReader::CatalogueRows>> out;
+        desktop.reader()->localCatalogue(&ctx, 1, std::move(query), [&](auto res) { out = std::move(res); });
+        const bool ready = QTest::qWaitFor([&] { return out.has_value(); }, 10000);
+        Q_ASSERT(ready);
+        return out.value();
+    };
+
+    // Default mode (AlbumArtist): ACCVSED (2 albums) and The Narrator (1 album), no combined row.
+    const auto splitArtists = readCatalogue({Page::Artists, {}, {}, false, {}, true, false, BrowseGroupMode::AlbumArtist});
+    QVERIFY(splitArtists.ok());
+    QCOMPARE(splitArtists.value->artists.size(), 2);
+    QString accvsedKey, narratorKey;
+    for (const auto &artist : splitArtists.value->artists) {
+        if (artist.name == u"ACCVSED"_s) {
+            accvsedKey = artist.browseId;
+            QCOMPARE(artist.albumCount, 2);
+        } else if (artist.name == u"The Narrator"_s) {
+            narratorKey = artist.browseId;
+            QCOMPARE(artist.albumCount, 1);
+        }
+    }
+    QVERIFY(!accvsedKey.isEmpty() && !narratorKey.isEmpty());
+
+    // Collaborative album appears under both artists with full "; "-separated credit (never " / ").
+    const auto narratorAlbums = readCatalogue({Page::Albums, narratorKey, {}, false, {}, true, false, BrowseGroupMode::AlbumArtist});
+    QVERIFY(narratorAlbums.ok());
+    QCOMPARE(narratorAlbums.value->albums.size(), 1);
+    const Album collabCard = narratorAlbums.value->albums.first();
+    QCOMPARE(collabCard.title, u"Split Signal"_s);
+    QCOMPARE(collabCard.albumArtistName, u"ACCVSED; The Narrator"_s);
+    QCOMPARE(collabCard.trackCount, 2);
+
+    const auto accvsedAlbums = readCatalogue({Page::Albums, accvsedKey, {}, false, {}, true, false, BrowseGroupMode::AlbumArtist});
+    QVERIFY(accvsedAlbums.ok());
+    QCOMPARE(accvsedAlbums.value->albums.size(), 2);
+    bool foundCollabUnderAccvsed = false;
+    for (const auto &album : accvsedAlbums.value->albums) {
+        if (album.browseId == collabCard.browseId) {
+            foundCollabUnderAccvsed = true;
+            QCOMPARE(album.albumArtistName, u"ACCVSED; The Narrator"_s);
+        }
+    }
+    QVERIFY(foundCollabUnderAccvsed);
+
+    // Track artist credit uses "; " (never " / ") when multiple values have no explicit join phrase.
+    const auto collabTracks = readCatalogue({Page::Tracks, narratorKey, {collabCard.browseId}, false, {}, true, false, BrowseGroupMode::AlbumArtist});
+    QVERIFY(collabTracks.ok());
+    QCOMPARE(collabTracks.value->tracks.size(), 2);
+    QCOMPARE(collabTracks.value->tracks.at(0).artistName, u"ACCVSED; Guest Alpha"_s);
+    QCOMPARE(collabTracks.value->tracks.at(0).albumArtistName, u"ACCVSED; The Narrator"_s);
+
+    // Search index must not duplicate collaborative albums.
+    {
+        const auto selectedPath = domain::CorePath::checked(stores.profile(), generation);
+        QVERIFY(selectedPath);
+        auto core = domain::CoreStore::open(*selectedPath);
+        QVERIFY(core);
+        const auto rev = core->localCatalogueRevision();
+        QVERIFY(rev);
+        const auto browse = LocalCatalogue::makeBrowseIndex(*core, *rev, std::vector<std::string>{root.toStdString()}, true, [] { return false; });
+        QCOMPARE(browse.albums.size(), 2);
+    }
+
+    // AlbumArtistCombined mode keeps the full credit as a distinct sidebar row.
+    const auto combinedArtists = readCatalogue({Page::Artists, {}, {}, false, {}, true, false, BrowseGroupMode::AlbumArtistCombined});
+    QVERIFY(combinedArtists.ok());
+    QCOMPARE(combinedArtists.value->artists.size(), 2);
+    QStringList combinedNames;
+    for (const auto &artist : combinedArtists.value->artists) combinedNames.push_back(artist.name);
+    QVERIFY(combinedNames.contains(u"ACCVSED"_s));
+    QVERIFY(combinedNames.contains(u"ACCVSED; The Narrator"_s));
+
+    // TrackArtist mode includes Guest Alpha and narrows Split Signal to only the matching track.
+    const auto trackArtists = readCatalogue({Page::Artists, {}, {}, false, {}, true, false, BrowseGroupMode::TrackArtist});
+    QVERIFY(trackArtists.ok());
+    QString guestKey;
+    for (const auto &artist : trackArtists.value->artists) {
+        if (artist.name == u"Guest Alpha"_s) {
+            guestKey = artist.browseId;
+            QCOMPARE(artist.albumCount, 1);
+        }
+    }
+    QVERIFY(!guestKey.isEmpty());
+    const auto guestAlbums = readCatalogue({Page::Albums, guestKey, {}, false, {}, true, false, BrowseGroupMode::TrackArtist});
+    QVERIFY(guestAlbums.ok());
+    QCOMPARE(guestAlbums.value->albums.size(), 1);
+    QCOMPARE(guestAlbums.value->albums.first().trackCount, 1);
+    const auto guestTracks = readCatalogue({Page::Tracks, guestKey, {}, false, {}, true, false, BrowseGroupMode::TrackArtist});
+    QVERIFY(guestTracks.ok());
+    QCOMPARE(guestTracks.value->tracks.size(), 1);
+    QCOMPARE(guestTracks.value->tracks.first().title, u"Signal One"_s);
+
+    // Genre mode filters album tracks to matching genre.
+    const auto genres = readCatalogue({Page::Artists, {}, {}, false, {}, true, false, BrowseGroupMode::Genre});
+    QVERIFY(genres.ok());
+    QString postHardcoreKey;
+    for (const auto &entry : genres.value->artists) {
+        if (entry.name == u"Post-Hardcore"_s) {
+            postHardcoreKey = entry.browseId;
+            QCOMPARE(entry.albumCount, 1);
+        }
+    }
+    QVERIFY(!postHardcoreKey.isEmpty());
+    const auto genreTracks = readCatalogue({Page::Tracks, postHardcoreKey, {}, false, {}, true, false, BrowseGroupMode::Genre});
+    QVERIFY(genreTracks.ok());
+    QCOMPARE(genreTracks.value->tracks.size(), 1);
+    QCOMPARE(genreTracks.value->tracks.first().title, u"Signal Two"_s);
+
+    // Year mode sorts years descending (2025 before 2022).
+    const auto years = readCatalogue({Page::Artists, {}, {}, false, {}, true, false, BrowseGroupMode::Year});
+    QVERIFY(years.ok());
+    QCOMPARE(years.value->artists.size(), 2);
+    QCOMPARE(years.value->artists.at(0).name, u"2025"_s);
+    QCOMPARE(years.value->artists.at(1).name, u"2022"_s);
+
+    // Composer mode groups by work composer and narrows Split Signal tracks.
+    const auto composers = readCatalogue({Page::Artists, {}, {}, false, {}, true, false, BrowseGroupMode::Composer});
+    QVERIFY(composers.ok());
+    QString composerBKey;
+    for (const auto &entry : composers.value->artists) {
+        if (entry.name == u"Composer B"_s) {
+            composerBKey = entry.browseId;
+            QCOMPARE(entry.albumCount, 1);
+        }
+    }
+    QVERIFY(!composerBKey.isEmpty());
+    const auto composerTracks = readCatalogue({Page::Tracks, composerBKey, {}, false, {}, true, false, BrowseGroupMode::Composer});
+    QVERIFY(composerTracks.ok());
+    QCOMPARE(composerTracks.value->tracks.size(), 1);
+    QCOMPARE(composerTracks.value->tracks.first().title, u"Signal Two"_s);
+
+    // UI wiring: ArtistSidebar group button + mode switching + settings JSON round-trip.
+    auto *sidebar = desktop.window()->findChild<ArtistSidebar *>();
+    auto *grid = desktop.window()->findChild<AlbumGrid *>();
+    auto *table = desktop.window()->findChild<TrackTable *>();
+    QVERIFY(sidebar && grid && table);
+    auto *groupButton = sidebar->findChild<QToolButton *>(u"ArtistSidebarGroupButton"_s);
+    QVERIFY(groupButton && groupButton->isVisible());
+    QCOMPARE(sidebar->groupMode(), BrowseGroupMode::AlbumArtist);
+    QTRY_COMPARE(sidebar->rowCount(), 2);
+
+    sidebar->setGroupMode(BrowseGroupMode::Year);
+    QTRY_COMPARE(sidebar->rowCount(), 2);
+    QTRY_COMPARE(sidebar->currentArtistName(), u"2025"_s);
+    QVERIFY(sidebar->viewSettingsJson().contains(u"\"groupBy\":\"year\""_s));
+    QTRY_COMPARE(grid->rowCount(), 1);
+    QTRY_COMPARE(table->rowCount(), 2);
+
+    sidebar->setGroupMode(BrowseGroupMode::Genre);
+    QTRY_VERIFY(sidebar->selectArtist(postHardcoreKey));
+    sidebar->activateCurrentArtist();
+    QTRY_COMPARE(table->rowCount(), 1);
+    QCOMPARE(panelTrack(table, 0).title, u"Signal Two"_s);
+
+    sidebar->resetViewSettings();
+    QCOMPARE(sidebar->groupMode(), BrowseGroupMode::AlbumArtist);
+    QTRY_COMPARE(sidebar->rowCount(), 2);
 
     QVERIFY(desktop.shutdown());
 }

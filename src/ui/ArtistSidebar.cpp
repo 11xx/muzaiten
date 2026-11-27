@@ -8,6 +8,7 @@
 #include "ui/SelectionColors.h"
 
 #include <QAction>
+#include <QActionGroup>
 #include <QApplication>
 #include <QEvent>
 #include <QFrame>
@@ -23,9 +24,11 @@
 #include <QStyledItemDelegate>
 #include <QStyle>
 #include <QTabBar>
+#include <QToolButton>
 #include <QVBoxLayout>
 #include <QWheelEvent>
 #include <algorithm>
+#include <array>
 
 namespace {
 
@@ -112,6 +115,36 @@ QString artistListStyleSheet(const QWidget *widget)
         widget);
 }
 
+QString groupButtonStyleSheet(const QWidget *widget)
+{
+    return QStringLiteral(
+        "QToolButton#ArtistSidebarGroupButton {"
+        "  border: 1px solid %1;"
+        "  border-radius: 3px;"
+        "  padding: 1px 18px 1px 6px;"
+        "  background: palette(button);"
+        "  color: palette(button-text);"
+        "  text-align: left;"
+        "}"
+        "QToolButton#ArtistSidebarGroupButton:hover {"
+        "  background: palette(base);"
+        "}"
+        "QToolButton#ArtistSidebarGroupButton::menu-indicator {"
+        "  subcontrol-origin: padding;"
+        "  subcontrol-position: right center;"
+        "  right: 5px;"
+        "}").arg(panelSeparatorColorCss(widget));
+}
+
+constexpr std::array<BrowseGroupMode, 6> kGroupModes{
+    BrowseGroupMode::AlbumArtist,
+    BrowseGroupMode::AlbumArtistCombined,
+    BrowseGroupMode::TrackArtist,
+    BrowseGroupMode::Genre,
+    BrowseGroupMode::Year,
+    BrowseGroupMode::Composer,
+};
+
 } // namespace
 
 ArtistSidebar::ArtistSidebar(QWidget *parent)
@@ -133,6 +166,30 @@ ArtistSidebar::ArtistSidebar(QWidget *parent)
     layout->addWidget(m_tabBar);
 
     connect(m_tabBar, &QTabBar::currentChanged, this, &ArtistSidebar::librarySourceChanged);
+
+    m_groupButton = new QToolButton(this);
+    m_groupButton->setObjectName(QStringLiteral("ArtistSidebarGroupButton"));
+    m_groupButton->setFixedHeight(22);
+    m_groupButton->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    m_groupButton->setPopupMode(QToolButton::InstantPopup);
+    m_groupButton->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    m_groupButton->setToolTip(QStringLiteral("Group library sidebar entries"));
+    m_groupMenu = new QMenu(m_groupButton);
+    m_groupActions = new QActionGroup(m_groupMenu);
+    m_groupActions->setExclusive(true);
+    for (const BrowseGroupMode mode : kGroupModes) {
+        QAction *action = m_groupMenu->addAction(browseGroupModeLabel(mode));
+        action->setCheckable(true);
+        action->setData(browseGroupModeKey(mode));
+        m_groupActions->addAction(action);
+        connect(action, &QAction::triggered, this, [this, mode]() {
+            setGroupMode(mode);
+        });
+    }
+    m_groupButton->setMenu(m_groupMenu);
+    m_groupButton->setVisible(false);
+    updateGroupButton();
+    layout->addWidget(m_groupButton);
 
     m_failureBanner = new ReadFailureBanner(this);
     m_failureBanner->setObjectName(QStringLiteral("ArtistReadFailureBanner"));
@@ -212,7 +269,9 @@ void ArtistSidebar::setArtists(const QVector<Artist> &artists)
         item->setData(m_showAlbumCount, Qt::UserRole + 2);
         m_model->appendRow(item);
     }
-    setEmptyMessage(QStringLiteral("No artists in this library."));
+    setEmptyMessage((!m_groupingAvailable || isArtistBrowseGroupMode(m_groupMode))
+        ? QStringLiteral("No artists in this library.")
+        : QStringLiteral("No entries in this library."));
     applyRowHeight();
 
     if (!previousArtist.isEmpty() && selectArtist(previousArtist, /*reveal=*/false)) {
@@ -237,6 +296,39 @@ void ArtistSidebar::setLibrarySourceIndex(int index)
     const int safeIndex = (index == 1 && m_mpdAvailable) ? 1 : 0;
     const QSignalBlocker blocker(m_tabBar);
     m_tabBar->setCurrentIndex(safeIndex);
+}
+
+void ArtistSidebar::setGroupingAvailable(bool available)
+{
+    m_groupingAvailable = available;
+    if (m_groupButton != nullptr) {
+        m_groupButton->setVisible(available);
+    }
+}
+
+void ArtistSidebar::setGroupMode(BrowseGroupMode mode, bool emitSignals)
+{
+    const bool changed = m_groupMode != mode;
+    m_groupMode = mode;
+    updateGroupButton();
+    if (changed && emitSignals) {
+        emit viewSettingsChanged();
+        emit groupModeChanged(m_groupMode);
+    }
+}
+
+void ArtistSidebar::updateGroupButton()
+{
+    if (m_groupButton != nullptr) {
+        m_groupButton->setText(QStringLiteral("Group: %1").arg(browseGroupModeLabel(m_groupMode)));
+    }
+    if (m_groupActions != nullptr) {
+        const QString targetKey = browseGroupModeKey(m_groupMode);
+        for (QAction *action : m_groupActions->actions()) {
+            const QSignalBlocker blocker(action);
+            action->setChecked(action->data().toString() == targetKey);
+        }
+    }
 }
 
 bool ArtistSidebar::selectArtist(const QString &artistName, bool reveal)
@@ -293,6 +385,20 @@ QString ArtistSidebar::currentArtistKey() const
 {
     const QModelIndex index = m_view->currentIndex();
     return index.data(Qt::UserRole).toString();
+}
+
+QString ArtistSidebar::artistNameForKey(const QString &key) const
+{
+    if (m_model == nullptr || key.isEmpty()) {
+        return QString();
+    }
+    for (int row = 0; row < m_model->rowCount(); ++row) {
+        const QModelIndex index = m_model->index(row, 0);
+        if (index.data(Qt::UserRole).toString() == key) {
+            return index.data(Qt::DisplayRole).toString();
+        }
+    }
+    return QString();
 }
 
 void ArtistSidebar::setCurrentRow(int row)
@@ -398,6 +504,7 @@ QString ArtistSidebar::viewSettingsJson() const
     QJsonObject root;
     root.insert(QStringLiteral("showAlbumCount"), m_showAlbumCount);
     root.insert(QStringLiteral("rowHeight"), m_rowHeight);
+    root.insert(QStringLiteral("groupBy"), browseGroupModeKey(m_groupMode));
     return QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact));
 }
 
@@ -410,15 +517,22 @@ void ArtistSidebar::applyViewSettingsJson(const QString &json)
     const QJsonObject root = QJsonDocument::fromJson(json.toUtf8()).object();
     m_showAlbumCount = root.value(QStringLiteral("showAlbumCount")).toBool(true);
     m_rowHeight = std::clamp(root.value(QStringLiteral("rowHeight")).toInt(18), 18, 40);
+    setGroupMode(browseGroupModeFromKey(root.value(QStringLiteral("groupBy")).toString()), false);
     applyRowHeight();
 }
 
 void ArtistSidebar::resetViewSettings()
 {
+    const bool groupChanged = m_groupMode != BrowseGroupMode::AlbumArtist;
     m_showAlbumCount = true;
     m_rowHeight = 18;
+    m_groupMode = BrowseGroupMode::AlbumArtist;
+    updateGroupButton();
     applyRowHeight();
     emit viewSettingsChanged();
+    if (groupChanged) {
+        emit groupModeChanged(m_groupMode);
+    }
 }
 
 void ArtistSidebar::applyRowHeight()
@@ -468,6 +582,12 @@ void ArtistSidebar::restyleChrome()
             m_tabBar->setStyleSheet(style);
         }
     }
+    if (m_groupButton != nullptr) {
+        const QString style = groupButtonStyleSheet(m_groupButton);
+        if (m_groupButton->styleSheet() != style) {
+            m_groupButton->setStyleSheet(style);
+        }
+    }
     if (m_view != nullptr) {
         const QString style = artistListStyleSheet(m_view);
         if (m_view->styleSheet() != style) {
@@ -480,10 +600,13 @@ void ArtistSidebar::showContextMenu(const QPoint &pos)
 {
     QMenu menu(this);
     const QModelIndex index = m_view->indexAt(pos);
+    const bool artistMode = !m_groupingAvailable || isArtistBrowseGroupMode(m_groupMode);
     if (index.isValid()) {
         const QString artistName = index.data(Qt::UserRole).toString();
         if (!artistName.isEmpty()) {
-            QAction *playArtist = menu.addAction(QStringLiteral("Play all by artist"));
+            QAction *playArtist = menu.addAction(artistMode
+                ? QStringLiteral("Play all by artist")
+                : QStringLiteral("Play all in group"));
             connect(playArtist, &QAction::triggered, this, [this, artistName]() {
                 emit artistPlayRequested(artistName);
             });
@@ -491,12 +614,29 @@ void ArtistSidebar::showContextMenu(const QPoint &pos)
             connect(addArtist, &QAction::triggered, this, [this, artistName]() {
                 emit artistAddToQueueRequested(artistName);
             });
-            QAction *startArtistRadio = menu.addAction(QStringLiteral("Start Artist Radio"));
-            connect(startArtistRadio, &QAction::triggered, this, [this, artistName]() {
-                emit startArtistRadioRequested(artistName);
-            });
+            if (artistMode) {
+                QAction *startArtistRadio = menu.addAction(QStringLiteral("Start Artist Radio"));
+                connect(startArtistRadio, &QAction::triggered, this, [this, artistName]() {
+                    emit startArtistRadioRequested(artistName);
+                });
+            }
             menu.addSeparator();
         }
+    }
+    if (m_groupingAvailable) {
+        QMenu *groupSubmenu = menu.addMenu(QStringLiteral("Group by"));
+        auto *actions = new QActionGroup(groupSubmenu);
+        actions->setExclusive(true);
+        for (const BrowseGroupMode mode : kGroupModes) {
+            QAction *action = groupSubmenu->addAction(browseGroupModeLabel(mode));
+            action->setCheckable(true);
+            action->setChecked(mode == m_groupMode);
+            actions->addAction(action);
+            connect(action, &QAction::triggered, this, [this, mode]() {
+                setGroupMode(mode);
+            });
+        }
+        menu.addSeparator();
     }
     QAction *showCount = menu.addAction(QStringLiteral("Show album count"));
     showCount->setCheckable(true);

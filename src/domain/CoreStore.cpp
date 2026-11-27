@@ -1737,7 +1737,8 @@ private:
 } // namespace
 
 CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<std::string>> &enabledRoots,
-    const std::function<void(LocalCatalogueFile)> &visit, const std::function<bool()> &cancelled) const
+    const std::function<void(LocalCatalogueFile)> &visit, const std::function<bool()> &cancelled,
+    LocalCatalogueReadOptions options) const
 {
     return storeResult([&] {
         using namespace musicdata;
@@ -1833,19 +1834,37 @@ CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<
             auto path = nativeFilePath(rows.text(0), rows.text(1));
             if (!inScope(path)) continue;
             LocalCatalogueFile file{std::move(path), std::string(rows.text(2)), std::string(rows.text(5)),
-                rows.integer(3), rows.integer(4), {}, {}, {}, {}, false, {}};
+                rows.integer(3), rows.integer(4), {}, {}, {}, {}, {}, false, {}};
             if (!rows.null(7)) {
                 const auto evidence = decodeRecord(rows.bytes(7));
                 const auto *references = get<Value::Map>(&evidence);
                 if (!references) fail(CoreErrorCode::Storage, "Invalid current file evidence references");
                 for (const auto &[subject, reference] : *references) {
-                    if (!asText(subject).starts_with("release_")) continue;
-                    file.observedRelease = asText(subject);
-                    file.releaseFields = fields(asText(reference));
-                    break;
+                    const auto id = asText(subject);
+                    if (file.observedRelease.empty() && id.starts_with("release_")) {
+                        file.observedRelease = id;
+                        file.releaseFields = fields(asText(reference));
+                    } else if (options.includeWorkFields && std::holds_alternative<std::monostate>(file.workFields.data)
+                               && id.starts_with("work_")) {
+                        file.workFields = fields(asText(reference));
+                    }
                 }
-                if (items(member(file.releaseFields, "credits")).empty())
-                    file.performerFields = fields(rows.text(6));
+                if (options.includeRecordingFields || options.includeWorkFields
+                    || items(member(file.releaseFields, "credits")).empty()) {
+                    record.bindText(1, rows.text(6));
+                    auto body = record.next() ? decodeRecord(record.bytes(0)) : Value{};
+                    record.reset();
+                    if (auto *value = editMember(body, "value")) {
+                        if (options.includeWorkFields) {
+                            const auto *tags = member(member(member(*value, "extensions"), "org.muzaiten.file-tags"), "tags");
+                            for (const auto &raw : items(member(tags, "COMPOSER"))) {
+                                if (const auto text = asText(raw); !text.empty())
+                                    file.tagComposers.emplace_back(text);
+                            }
+                        }
+                        if (auto *result = editMember(*value, "fields")) file.performerFields = std::move(*result);
+                    }
+                }
                 file.memberships = memberships.forFile(file.file);
                 // A scanner-created slot has a private assertion on this exact
                 // file. Any independently accepted head or held copy makes the

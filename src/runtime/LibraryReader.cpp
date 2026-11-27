@@ -441,12 +441,13 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
     const bool browseCurrent = !reindexRequested
         && owned.browse.revision == revision
         && owned.browse.roots == roots
-        && owned.browse.showPlaceholders == query.showPlaceholders;
+        && owned.browse.showPlaceholders == query.showPlaceholders
+        && owned.browse.groupMode == query.groupMode;
     const bool needsBrowse = query.selectedFiles.isEmpty();
     if (needsBrowse && !browseCurrent) {
         owned.browse = {};
         auto refreshed = makeBrowseIndex(core, std::move(revision), roots, query.showPlaceholders, cancelled,
-            budgets.browseMemoryBytes);
+            budgets.browseMemoryBytes, query.groupMode);
         if (cancelled()) return {};
         owned.browse = std::move(refreshed);
     }
@@ -454,10 +455,20 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
     LibraryReader::CatalogueRows result;
     if (query.page == Page::Artists) {
         for (const auto &artist : owned.browse.artists) result.artists.push_back(artist.display);
-        std::stable_sort(result.artists.begin(), result.artists.end(), [](const Artist &a, const Artist &b) {
-            const int order = QString::localeAwareCompare(a.name, b.name);
-            return order != 0 ? order < 0 : a.browseId < b.browseId;
-        });
+        if (query.groupMode == BrowseGroupMode::Year) {
+            std::stable_sort(result.artists.begin(), result.artists.end(), [](const Artist &a, const Artist &b) {
+                const bool unknownA = a.browseId == QLatin1String("core-unknown-year");
+                const bool unknownB = b.browseId == QLatin1String("core-unknown-year");
+                if (unknownA != unknownB) return !unknownA;
+                if (a.name != b.name) return a.name > b.name;
+                return a.browseId < b.browseId;
+            });
+        } else {
+            std::stable_sort(result.artists.begin(), result.artists.end(), [](const Artist &a, const Artist &b) {
+                const int order = QString::localeAwareCompare(a.name, b.name);
+                return order != 0 ? order < 0 : a.browseId < b.browseId;
+            });
+        }
         return result;
     }
     DirectoryBudget budget{budgets.directoryMemoryBytes, QStringLiteral("local_catalogue_tracks"),
@@ -473,14 +484,15 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
             return false;
         return requireRead(core.isRatingPublicationSuccessor(file.id, expected.localFile->observed, file.observed));
     };
-    const auto append = [&](const BrowseAlbum &album, const Track *expected) {
+    const auto append = [&](const BrowseAlbum &album, const Track *expected,
+                            const QVector<qsizetype> *matchingIndices = nullptr) {
         const auto start = result.tracks.size();
         QSet<QByteArray> acceptedSlots;
-        for (const auto &source : album.sources) {
+        const auto processSource = [&](const BrowseFile &source) {
             if (cancelled()) return;
-            if (query.oneFilePerSlot && !source.slot.isEmpty() && acceptedSlots.contains(source.slot)) continue;
+            if (query.oneFilePerSlot && !source.slot.isEmpty() && acceptedSlots.contains(source.slot)) return;
             if (expected && (!expected->localFile || expected->localFile->id.toUtf8() != source.file
-                || expected->path != source.path || expected->localCatalogue != album.identity(source))) continue;
+                || expected->path != source.path || expected->localCatalogue != album.identity(source))) return;
             const auto minVersion = expected ? expected->localFile->placementVersion : source.version;
             requireRead(core.visitLocalFile(QFile::encodeName(source.path).toStdString(),
                 {source.file.toStdString(), minVersion}, [&](const LocalDirectoryFile &file) {
@@ -494,6 +506,17 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                     if (!source.slot.isEmpty()) acceptedSlots.insert(source.slot);
                     result.tracks.push_back(std::move(track));
                 }, /*allowNewerVersion=*/true));
+        };
+        if (matchingIndices && !matchingIndices->isEmpty()) {
+            for (const qsizetype idx : *matchingIndices) {
+                if (idx >= 0 && idx < album.sources.size()) processSource(album.sources[idx]);
+                if (cancelled()) return;
+            }
+        } else {
+            for (const auto &source : album.sources) {
+                processSource(source);
+                if (cancelled()) return;
+            }
         }
         if (!expected && album.display.browseId.startsWith(QStringLiteral("core-obs-album/"))) {
             std::sort(result.tracks.begin() + start, result.tracks.end(), [](const Track &a, const Track &b) {
@@ -509,12 +532,12 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                 if (!track.localCatalogue) result.tracks.push_back(track);
                 continue;
             }
-            if (track.localCatalogue && !track.localCatalogue->albumKey.isEmpty() && browseCurrent) {
+            if (track.localCatalogue && !track.localCatalogue->albumKey.isEmpty() && !reindexRequested
+                && owned.browse.revision == revision && owned.browse.roots == roots
+                && owned.browse.showPlaceholders == query.showPlaceholders) {
                 acceptedKeys.clear();
-                const auto artist = owned.browse.artists.constFind(track.localCatalogue->artistKey);
-                if (artist == owned.browse.artists.cend()) continue;
-                const auto album = artist->albums.constFind(track.localCatalogue->albumKey);
-                if (album != artist->albums.cend()) append(*album, &track);
+                const auto album = owned.browse.albums.constFind(track.localCatalogue->albumKey);
+                if (album != owned.browse.albums.cend()) append(*album, &track);
                 continue;
             }
             const auto native = QFile::encodeName(track.path).toStdString();
@@ -579,13 +602,31 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
     const auto artist = owned.browse.artists.constFind(query.artist);
     if (artist == owned.browse.artists.cend()) return result;
     if (query.page == Page::Albums) {
-        QVector<const BrowseAlbum *> browseAlbums;
+        struct AlbumViewRef {
+            const BrowseAlbum *album = nullptr;
+            const QVector<qsizetype> *matching = nullptr;
+        };
+        QVector<AlbumViewRef> browseAlbums;
         browseAlbums.reserve(artist->albums.size());
         result.albums.reserve(artist->albums.size());
-        for (const auto &album : artist->albums) {
+        for (auto it = artist->albums.cbegin(); it != artist->albums.cend(); ++it) {
             if (cancelled()) return {};
-            browseAlbums.push_back(&album);
-            result.albums.push_back(album.display);
+            const auto albumIt = owned.browse.albums.constFind(it.key());
+            if (albumIt == owned.browse.albums.cend()) continue;
+            const auto *matching = it.value().isEmpty() ? nullptr : &it.value();
+            Album display = albumIt->display;
+            if (matching) {
+                QSet<QByteArray> slotsSeen;
+                slotsSeen.reserve(matching->size());
+                for (const qsizetype idx : *matching) {
+                    if (idx < 0 || idx >= albumIt->sources.size()) continue;
+                    const auto &source = albumIt->sources[idx];
+                    slotsSeen.insert(source.slot.isEmpty() ? source.file : source.slot);
+                }
+                display.trackCount = static_cast<int>(slotsSeen.size());
+            }
+            browseAlbums.push_back({&albumIt.value(), matching});
+            result.albums.push_back(std::move(display));
         }
         const auto install = requireRead(core.installation());
 
@@ -608,6 +649,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
         };
         for (qsizetype row = 0; row < result.albums.size(); ++row) {
             if (cancelled()) return {};
+            if (browseAlbums[row].matching) continue;
             const auto &key = result.albums[row].browseId;
             if (!key.startsWith(QLatin1String("release_"))) continue;
             releaseSubjects.push_back(key.toStdString());
@@ -627,14 +669,15 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
         QHash<QByteArray, qsizetype> recordingIndexById;
         for (qsizetype row = 0; row < browseAlbums.size(); ++row) {
             if (cancelled()) return {};
-            const auto &album = *browseAlbums[row];
+            const auto &album = *browseAlbums[row].album;
+            const auto *matching = browseAlbums[row].matching;
+            const qsizetype count = matching ? matching->size() : album.sources.size();
             QSet<QByteArray> seenSlots;
-            if (album.sources.size() > 1) seenSlots.reserve(album.sources.size());
-            for (const auto &source : album.sources) {
-                if (cancelled()) return {};
-                if (album.sources.size() > 1) {
+            if (count > 1) seenSlots.reserve(count);
+            const auto consider = [&](const BrowseFile &source) {
+                if (count > 1) {
                     const QByteArray &slotKey = source.slot.isEmpty() ? source.file : source.slot;
-                    if (seenSlots.contains(slotKey)) continue;
+                    if (seenSlots.contains(slotKey)) return;
                     seenSlots.insert(slotKey);
                 }
                 qsizetype recIdx = -1;
@@ -651,6 +694,17 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                     }
                 }
                 entries.push_back({row, &source, recIdx});
+            };
+            if (matching) {
+                for (const qsizetype idx : *matching) {
+                    if (cancelled()) return {};
+                    if (idx >= 0 && idx < album.sources.size()) consider(album.sources[idx]);
+                }
+            } else {
+                for (const auto &source : album.sources) {
+                    if (cancelled()) return {};
+                    consider(source);
+                }
             }
         }
 
@@ -728,11 +782,18 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
         return result;
     }
     if (query.albums.isEmpty()) {
-        for (const auto &album : artist->albums) append(album, nullptr);
+        for (auto it = artist->albums.cbegin(); it != artist->albums.cend(); ++it) {
+            const auto album = owned.browse.albums.constFind(it.key());
+            if (album != owned.browse.albums.cend())
+                append(*album, nullptr, it.value().isEmpty() ? nullptr : &it.value());
+        }
     } else {
         for (const auto &key : query.albums) {
-            const auto album = artist->albums.constFind(key);
-            if (album != artist->albums.cend()) append(*album, nullptr);
+            const auto matchIt = artist->albums.constFind(key);
+            if (matchIt == artist->albums.cend()) continue;
+            const auto album = owned.browse.albums.constFind(key);
+            if (album != owned.browse.albums.cend())
+                append(*album, nullptr, matchIt.value().isEmpty() ? nullptr : &matchIt.value());
         }
     }
     return result;

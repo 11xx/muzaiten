@@ -9,6 +9,7 @@
 #include "core/Artist.h"
 #include "core/Playlist.h"
 #include "core/MetadataBlob.h"
+#include "runtime/LocalCatalogue.h"
 
 #include <QObject>
 #include <QHash>
@@ -103,6 +104,7 @@ public:
         QVector<Track> selectedFiles = {};
         bool showPlaceholders = true;
         bool resolveSelectedRecordings = false;
+        LocalCatalogue::BrowseGroupMode groupMode = LocalCatalogue::BrowseGroupMode::AlbumArtist;
     };
 
     struct CatalogueRows {
