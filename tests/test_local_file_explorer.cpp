@@ -826,6 +826,7 @@ private slots:
     void sharingPrivacyOccurrenceExtensions();
     void bootAndBrowsePerformanceRegressions();
     void coreAlbumRatingsAndSorting();
+    void unknownAndAlbumlessGrouping();
 };
 
 void LocalFileExplorerTest::selectedDesktopJourney()
@@ -1810,7 +1811,7 @@ void LocalFileExplorerTest::selectedCataloguePanels()
             });
             QVERIFY(desktop.drain());
             QVERIFY(awaitScan(desktop, unrelated, true));
-            QTRY_COMPARE_WITH_TIMEOUT(sidebar->rowCount(), 1026, 10000);
+            QTRY_COMPARE_WITH_TIMEOUT(sidebar->rowCount(), 3, 10000);
             QVERIFY(sidebar->selectArtist(u"core-artist/"_s + first.artist));
             sidebar->activateCurrentArtist();
             QTRY_COMPARE(explorer->rowCount(), 2);
@@ -10789,6 +10790,176 @@ void LocalFileExplorerTest::coreAlbumRatingsAndSorting()
     QTRY_VERIFY_WITH_TIMEOUT(desktop.window()->statusBar()->currentMessage().contains(u"could not be saved"_s), 5000);
     QTRY_COMPARE_WITH_TIMEOUT(grid->model()->index(0, 0).data(Qt::UserRole + 2).toInt(), 20, 5000);
     QTRY_VERIFY_WITH_TIMEOUT(explorer->cardWidgetForTests(0)->toolTip().contains(u"20/100"_s), 5000);
+
+    QVERIFY(desktop.shutdown());
+}
+
+void LocalFileExplorerTest::unknownAndAlbumlessGrouping()
+{
+    const auto previous = qgetenv("MUZAITEN_STATE_ROOT");
+    const QScopeGuard restore([previous] { qputenv("MUZAITEN_STATE_ROOT", previous); });
+    QTemporaryDir state, media;
+    QVERIFY(state.isValid() && media.isValid());
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+    const auto stores = StoreGeneration::select();
+    const auto generation = domain::GenerationId::mint();
+    QVERIFY(initializePair(stores.profile(), generation));
+
+    const auto writeWavWithTags = [](const QString &path, const TagLib::PropertyMap &tags) {
+        if (!QDir().mkpath(QFileInfo(path).absolutePath())) return false;
+        {
+            QFile file(path);
+            if (!file.open(QIODevice::WriteOnly)) return false;
+            QDataStream stream(&file);
+            stream.setByteOrder(QDataStream::LittleEndian);
+            constexpr quint32 rate = 8000;
+            constexpr quint32 bytes = rate * 2;
+            stream.writeRawData("RIFF", 4);
+            stream << quint32{36 + bytes};
+            stream.writeRawData("WAVEfmt ", 8);
+            stream << quint32{16} << quint16{1} << quint16{1} << rate << quint32{rate * 2} << quint16{2} << quint16{16};
+            stream.writeRawData("data", 4);
+            stream << bytes;
+            stream.writeRawData(QByteArray(bytes, '\0').constData(), bytes);
+            if (stream.status() != QDataStream::Ok) return false;
+        }
+        if (tags.isEmpty()) return true;
+        const auto native = QFile::encodeName(path);
+        TagLib::FileRef ref(native.constData(), false);
+        return !ref.isNull() && ref.file()->setProperties(tags).isEmpty() && ref.file()->save();
+    };
+
+    const auto root = media.filePath(u"Library"_s);
+    // 1. Two untagged folders (2 tracks each) -> 1 Unknown artist, 2 directory-grouped Unknown release cards.
+    QVERIFY(writeWavWithTags(root + u"/UntaggedA/01.wav"_s, {}));
+    QVERIFY(writeWavWithTags(root + u"/UntaggedA/02.wav"_s, {}));
+    QVERIFY(writeWavWithTags(root + u"/UntaggedB/01.wav"_s, {}));
+    QVERIFY(writeWavWithTags(root + u"/UntaggedB/02.wav"_s, {}));
+
+    // 2. Folder with ALBUM tag only (no ARTIST/ALBUMARTIST) -> same Unknown artist row, 1 titled card.
+    TagLib::PropertyMap ost1;
+    ost1.insert("ALBUM", TagLib::String("Artistless OST"));
+    ost1.insert("TITLE", TagLib::String("Track One"));
+    TagLib::PropertyMap ost2;
+    ost2.insert("ALBUM", TagLib::String("Artistless OST"));
+    ost2.insert("TITLE", TagLib::String("Track Two"));
+    QVERIFY(writeWavWithTags(root + u"/ArtistlessOst/01.wav"_s, ost1));
+    QVERIFY(writeWavWithTags(root + u"/ArtistlessOst/02.wav"_s, ost2));
+
+    // 3. Artist with a tagged album AND two albumless singles -> 1 artist row (zero duplicates).
+    TagLib::PropertyMap alb1;
+    alb1.insert("ARTIST", TagLib::String("VEiiLA"));
+    alb1.insert("ALBUMARTIST", TagLib::String("VEiiLA"));
+    alb1.insert("ALBUM", TagLib::String("Dive"));
+    alb1.insert("TITLE", TagLib::String("Dive"));
+    alb1.insert("TRACKNUMBER", TagLib::String("1/2"));
+    alb1.insert("DISCNUMBER", TagLib::String("1/1"));
+    TagLib::PropertyMap alb2 = alb1;
+    alb2.replace("TITLE", TagLib::String("No Cry"));
+    alb2.replace("TRACKNUMBER", TagLib::String("2/2"));
+    QVERIFY(writeWavWithTags(root + u"/VEiiLA/Dive/01.wav"_s, alb1));
+    QVERIFY(writeWavWithTags(root + u"/VEiiLA/Dive/02.wav"_s, alb2));
+
+    TagLib::PropertyMap single1;
+    single1.insert("ARTIST", TagLib::String("VEiiLA"));
+    single1.insert("TITLE", TagLib::String("Don't Fool Yourself (single)"));
+    TagLib::PropertyMap single2;
+    single2.insert("ARTIST", TagLib::String("VEiiLA"));
+    single2.insert("TITLE", TagLib::String("Push The Pedal (single)"));
+    QVERIFY(writeWavWithTags(root + u"/VEiiLA/Singles/01.wav"_s, single1));
+    QVERIFY(writeWavWithTags(root + u"/VEiiLA/Singles/02.wav"_s, single2));
+
+    NavigationFixture desktop({}, RuntimeHost::Mode::Threaded);
+    QVERIFY2(desktop.start({}, 10000, &generation), qPrintable(desktop.startupError()));
+    desktop.client()->post([root](AppCore &core) { QVERIFY(core.database()->saveScanRoot(scanRoot(root))); });
+    QVERIFY(desktop.drain());
+    desktop.showWindow();
+    QVERIFY(awaitScan(desktop, root));
+
+    using Page = LibraryReader::CatalogueQuery::Page;
+    const auto readCatalogue = [&](LibraryReader::CatalogueQuery query) {
+        QObject ctx;
+        std::optional<Async::Result<LibraryReader::CatalogueRows>> out;
+        desktop.reader()->localCatalogue(&ctx, 1, std::move(query), [&](auto res) { out = std::move(res); });
+        QTest::qWaitFor([&] { return out.has_value(); }, 10000);
+        return out.value();
+    };
+
+    const auto artistsRes = readCatalogue({Page::Artists});
+    QVERIFY(artistsRes.ok());
+    QCOMPARE(artistsRes.value->artists.size(), 2);
+
+    QString unknownKey, veiilaKey;
+    for (const auto &artist : artistsRes.value->artists) {
+        if (artist.name == u"Unknown artist"_s) {
+            unknownKey = artist.browseId;
+            QCOMPARE(artist.browseId, u"core-unknown-artist"_s);
+            QCOMPARE(artist.albumCount, 3);
+        } else if (artist.name == u"VEiiLA"_s) {
+            veiilaKey = artist.browseId;
+            QCOMPARE(artist.browseId, u"core-obs-artist/veiila"_s);
+            QCOMPARE(artist.albumCount, 2);
+        }
+    }
+    QVERIFY(!unknownKey.isEmpty() && !veiilaKey.isEmpty());
+
+    const auto unknownAlbums = readCatalogue({Page::Albums, unknownKey});
+    QVERIFY(unknownAlbums.ok());
+    QCOMPARE(unknownAlbums.value->albums.size(), 3);
+    int unknownReleaseCards = 0, ostCards = 0;
+    QString untaggedAlbumKey;
+    for (const auto &album : unknownAlbums.value->albums) {
+        QVERIFY(album.browseId.startsWith(u"core-obs-album/"_s));
+        QCOMPARE(album.trackCount, 2);
+        if (album.title == u"Unknown release"_s) {
+            ++unknownReleaseCards;
+            QVERIFY(album.browseDetail == root + u"/UntaggedA"_s || album.browseDetail == root + u"/UntaggedB"_s);
+            if (album.browseDetail == root + u"/UntaggedA"_s) untaggedAlbumKey = album.browseId;
+        } else if (album.title == u"Artistless OST"_s) {
+            ++ostCards;
+        }
+    }
+    QCOMPARE(unknownReleaseCards, 2);
+    QCOMPARE(ostCards, 1);
+    QVERIFY(!untaggedAlbumKey.isEmpty());
+
+    const auto untaggedTracks = readCatalogue({Page::Tracks, unknownKey, {untaggedAlbumKey}});
+    QVERIFY(untaggedTracks.ok());
+    QCOMPARE(untaggedTracks.value->tracks.size(), 2);
+    QCOMPARE(untaggedTracks.value->tracks.at(0).path, root + u"/UntaggedA/01.wav"_s);
+    QCOMPARE(untaggedTracks.value->tracks.at(1).path, root + u"/UntaggedA/02.wav"_s);
+
+    const auto veiilaAlbums = readCatalogue({Page::Albums, veiilaKey});
+    QVERIFY(veiilaAlbums.ok());
+    QCOMPARE(veiilaAlbums.value->albums.size(), 2);
+    QString singlesAlbumKey;
+    for (const auto &album : veiilaAlbums.value->albums) {
+        QVERIFY(album.browseId.startsWith(u"core-obs-album/"_s));
+        QCOMPARE(album.trackCount, 2);
+        if (album.title == u"Unknown release"_s) singlesAlbumKey = album.browseId;
+    }
+    QVERIFY(!singlesAlbumKey.isEmpty());
+
+    // Verify playing an albumless single from the merged artist row works end to end.
+    auto *sidebar = desktop.window()->findChild<ArtistSidebar *>();
+    auto *grid = desktop.window()->findChild<AlbumGrid *>();
+    auto *table = desktop.window()->findChild<TrackTable *>();
+    QVERIFY(sidebar && grid && table);
+    QTRY_COMPARE(sidebar->rowCount(), 2);
+    QVERIFY(sidebar->selectArtist(veiilaKey));
+    sidebar->activateCurrentArtist();
+    QTRY_COMPARE(grid->rowCount(), 2);
+    for (int row = 0; row < grid->rowCount(); ++row) {
+        grid->setCurrentRow(row);
+        if (grid->currentAlbumKey() == singlesAlbumKey) break;
+    }
+    QCOMPARE(grid->currentAlbumKey(), singlesAlbumKey);
+    grid->activateCurrentAlbum();
+    QTRY_COMPARE(table->rowCount(), 2);
+    table->setCurrentRow(0);
+    table->activateCurrentTrack();
+    QTRY_COMPARE(desktop.client()->player()->queue().size(), 1);
+    QCOMPARE(desktop.client()->player()->currentTrack().path, root + u"/VEiiLA/Singles/01.wav"_s);
 
     QVERIFY(desktop.shutdown());
 }

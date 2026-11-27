@@ -590,19 +590,19 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
             identity.albumArtists = credits.ids;
             if (credits.ids.isEmpty() && sameObservation)
                 credits = browseCredits(member(file.performerFields, "credits"), core, aliases);
+            const auto artistLabel = credits.label.simplified().normalized(QString::NormalizationForm_C).toCaseFolded();
+            const bool scannerObservation = sameObservation && (!edition || file.scannerEdition);
             identity.artistKey = credits.canonical.isEmpty()
-                ? QStringLiteral("core-file-artist/") + QString::fromUtf8(fileId)
+                ? QStringLiteral("core-unknown-artist")
                 : QStringLiteral("core-artist/") + credits.canonical.join(u'/');
             identity.albumKey = edition ? identity.release : QStringLiteral("core-file-album/") + QString::fromUtf8(fileId);
             const auto observedTitle = browseText(releaseField("title"));
-            const auto label = file.scannerEdition && sameObservation && !observedTitle.isEmpty() && !credits.ids.isEmpty()
-                ? credits.label.simplified().normalized(QString::NormalizationForm_C).toCaseFolded() : QString{};
-            if (!label.isEmpty()) {
-                if (credits.ids == credits.canonical)
-                    identity.artistKey = QStringLiteral("core-obs-artist/") + label;
+            if (scannerObservation) {
+                if (!artistLabel.isEmpty() && credits.ids == credits.canonical)
+                    identity.artistKey = QStringLiteral("core-obs-artist/") + artistLabel;
                 QByteArray coordinates;
                 QDataStream key(&coordinates, QIODevice::WriteOnly);
-                key << dir << observedTitle << label;
+                key << dir << observedTitle << artistLabel;
                 for (const auto *field : {"released", "original_released", "identifiers", "catalogue_numbers", "country", "labels"}) {
                     if (const auto *value = releaseField(field)) {
                         const auto encoded = musicdata::encodeRecord(*value);
@@ -618,8 +618,10 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
             if (artist.display.browseId.isEmpty()) {
                 artist.display.browseId = identity.artistKey;
                 artist.display.name = credits.label.isEmpty() ? QStringLiteral("Unknown artist") : credits.label;
-                artist.display.browseDetail = dir;
-                if (!credits.ids.isEmpty()) artist.display.browseDetail += u'\n' + credits.ids.join(QStringLiteral(", "));
+                if (!credits.canonical.isEmpty()) {
+                    artist.display.browseDetail = dir;
+                    if (!credits.ids.isEmpty()) artist.display.browseDetail += u'\n' + credits.ids.join(QStringLiteral(", "));
+                }
                 budget.spend(mapNodeOverhead + sizeof(BrowseArtist)
                     + textBytes(artist.display.browseId) + textBytes(artist.display.name) + textBytes(artist.display.browseDetail));
             }
@@ -635,7 +637,7 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
                     ? edition->originalReleased : browseText(releaseField("original_released"));
                 album.display.representativeDir = dir;
                 album.display.browseDetail = edition ? dir + u'\n' + identity.release
-                                                     : QStringLiteral("File observation: %1").arg(path);
+                                                     : (scannerObservation ? dir : QStringLiteral("File observation: %1").arg(path));
                 album.commonAlbumArtists = identity.albumArtists;
                 budget.spend(mapNodeOverhead + sizeof(BrowseAlbum) + textBytes(album.display.browseId)
                     + textBytes(album.display.title) + textBytes(album.display.date) + textBytes(album.display.originalDate)
