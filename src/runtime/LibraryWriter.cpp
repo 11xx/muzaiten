@@ -1,5 +1,6 @@
 #include "runtime/LibraryWriter.h"
 
+#include "app/StorePathChecks.h"
 #include "db/AsyncStoreWorker.h"
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
@@ -53,6 +54,9 @@ public:
             }
             delivery = std::move(selected);
         }
+        const auto rootsLock = (writesLibrary && !paths.library.path().isEmpty())
+            ? StorePaths::lockLibraryRoots(StorePaths::absolute(paths.library.path()))
+            : StorePaths::LibraryRootsLock{};
         const auto rollback = [&] {
             if (writesDelivery) delivery->rollbackBatch();
             if (writesHistory) history.rollbackBatch();

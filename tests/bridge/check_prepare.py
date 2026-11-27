@@ -240,6 +240,74 @@ os._exit(0)
         self.assertNotIn("value", recovered)
         self.assertIn({"reference": str(unsafe), "reason": "raw_tag_unavailable"}, guarded["preview"]["examples"])
 
+    def test_large_and_id3_prefixed_flac_rating_adoption(self):
+        media = self.data / "media"
+        large = media / "large-rated.flac"
+        wrapped = media / "id3-wrapped-rated.flac"
+        try:
+            rated_flac(large, "85")
+            large.chmod(0o600)
+            payload = large.read_bytes()
+            min_size = (33 << 20)
+            with large.open("ab") as handle:
+                chunk = b"\x00" * (1 << 20)
+                remaining = max(0, min_size - len(payload))
+                while remaining > 0:
+                    step = min(remaining, len(chunk))
+                    handle.write(chunk[:step])
+                    remaining -= step
+            large.chmod(0o400)
+            self.assertGreater(large.stat().st_size, 32 << 20)
+
+            rated_flac(wrapped, "70")
+            wrapped.chmod(0o600)
+            title_payload = b"\x03ID3 Wrapped FLAC"
+            frame = b"TIT2" + struct.pack("!I", len(title_payload)) + b"\x00\x00" + title_payload
+            body = frame + bytes(16)
+            syncsafe_len = bytes((len(body) >> shift) & 127 for shift in (21, 14, 7, 0))
+            wrapped.write_bytes(b"ID3\x03\x00\x00" + syncsafe_len + body + wrapped.read_bytes())
+            wrapped.chmod(0o400)
+
+            large_stat = large.stat()
+            wrapped_stat = wrapped.stat()
+            sparse_invalid = media / "sparse-64m-invalid.flac"
+            with sparse_invalid.open("wb") as handle:
+                handle.truncate(64 << 20)
+            sparse_invalid.chmod(0o400)
+            sparse_stat = sparse_invalid.stat()
+            with connect(self.library) as lib, lib:
+                lib.execute("INSERT INTO scan_roots(path,created_at) VALUES(?,datetime('now'))", (str(media),))
+                lib.execute("UPDATE tracks SET path=?,parent_dir=?,filename=?,file_size=?,file_mtime=?,codec='flac',"
+                            "rating_0_100=90,rating_source='musicbee-compatible',metadata_scanned=1 WHERE id=7",
+                            (str(large), str(media), large.name, large_stat.st_size, int(large_stat.st_mtime)))
+                lib.execute("UPDATE tracks SET path=?,parent_dir=?,filename=?,file_size=?,file_mtime=?,codec='flac',"
+                            "rating_0_100=70,rating_source='musicbee-compatible',metadata_scanned=1 WHERE id=3",
+                            (str(wrapped), str(media), wrapped.name, wrapped_stat.st_size, int(wrapped_stat.st_mtime)))
+                lib.execute("""INSERT INTO tracks
+                    (id,path,parent_dir,filename,title,duration_ms,rating_0_100,rating_source,
+                     file_size,file_mtime,scanned_at,metadata_scanned,codec)
+                    VALUES (12,?,?,?,'Sparse invalid',3000,80,'musicbee-compatible',?,?,?,1,'flac')""",
+                            (str(sparse_invalid), str(media), sparse_invalid.name,
+                             sparse_stat.st_size, int(sparse_stat.st_mtime), legacy_fixture.UPDATED))
+
+            result = self.prepare("large-id3-flac", self.digest(), extra=("--media-root", media))
+            ratings = {row["path"]: row for row in result["rating_sample"]}
+            self.assertEqual(ratings[str(large)].get("value"), 85, ratings[str(large)])
+            self.assertEqual(ratings[str(large)]["heads"], 1, ratings[str(large)])
+            self.assertEqual(ratings[str(wrapped)].get("value"), 70, ratings[str(wrapped)])
+            self.assertEqual(ratings[str(wrapped)]["heads"], 1, ratings[str(wrapped)])
+            self.assertNotIn("value", ratings[str(sparse_invalid)], ratings[str(sparse_invalid)])
+            unavailable = {row["reference"] for row in result["preview"]["examples"]
+                           if row["reason"] == "raw_tag_unavailable"}
+            self.assertNotIn(str(large), unavailable)
+            self.assertNotIn(str(wrapped), unavailable)
+            self.assertIn(str(sparse_invalid), unavailable)
+        finally:
+            for artifact in (large, media / "sparse-64m-invalid.flac"):
+                if artifact.exists():
+                    artifact.chmod(0o600)
+                    artifact.unlink()
+
     def test_orphan_relation_and_borrowed_destination(self):
         (self.workspace / "prepared-borrowed").mkdir(mode=0o700)
         borrowed = self.workspace / "prepared-borrowed/untouched"

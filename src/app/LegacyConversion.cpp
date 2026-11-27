@@ -9,6 +9,7 @@
 #include "domain/Checkpoint.h"
 #include "domain/CheckpointInventory.h"
 #include "domain/CheckpointGenreSettings.h"
+#include "domain/DomainCoordinator.h"
 #include "domain/FilePlacementsSql.h"
 #include "domain/HistoryRecords.h"
 #include "ipc/IpcSocket.h"
@@ -21,6 +22,7 @@
 
 #include <QDateTime>
 #include <QDir>
+#include <QEventLoop>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -40,6 +42,7 @@
 #include <linux/openat2.h>
 #include <limits>
 #include <map>
+#include <set>
 #include <span>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -60,7 +63,6 @@ using enum RecordKind;
 constexpr auto legacyKey = "org.muzaiten.legacy-source.v1";
 constexpr auto queueKey = "org.muzaiten.recovery-queue.v1";
 constexpr auto metadataBytes = 4 << 20;
-constexpr auto ratingReadLimit = 32LL << 20;
 constexpr auto playbackWitnessName = ".legacy-playback.sqlite";
 constexpr auto playbackWitnessStageName = ".legacy-playback.sqlite.stage";
 constexpr auto playbackWitnessAppId = 1297763408; // MZLP
@@ -834,8 +836,8 @@ void Converter::ratings()
         if (!observed && (scanned || headCount || hasMirror) && !root.empty() && tracks.text(5).empty() &&
             StorePaths::within(std::filesystem::path(path), root) && path != request.mediaRoot) {
             const auto stamp = scanPathWitness(path);
-            if (stamp && stamp->signature.size == tracks.integer(3) && stamp->signature.mtimeSeconds == tracks.integer(4)
-                && stamp->signature.size <= ratingReadLimit) {
+            if (stamp && stamp->signature.size > 0 && stamp->signature.size == tracks.integer(3)
+                && stamp->signature.mtimeSeconds == tracks.integer(4)) {
                 Track track;
                 const auto verified = TagReader().readObserved(path, stamp->signature, track, metadata, true);
                 if (verified && *verified == *stamp) {
@@ -2134,6 +2136,289 @@ CoreResult<QJsonObject> confirmLegacyRelink(const StoreGeneration &generation, c
             publishRelinks(state, preview, stopped);
         preview.report.insert("confirmed", static_cast<qint64>(preview.candidates.size()));
         return preview.report;
+    });
+}
+
+CoreResult<LegacyIdentityReconciliationPlan> planLegacyIdentityReconciliation(
+    const CorePath &corePath, const std::optional<std::vector<std::string>> &enabledRoots,
+    const std::function<bool()> &stopped)
+{
+    return storeResult([&]() -> LegacyIdentityReconciliationPlan {
+        checkCancelled(stopped);
+        LegacyIdentityReconciliationPlan plan;
+        if (!enabledRoots || enabledRoots->empty()) return plan;
+        plan.enabledRoots = *enabledRoots;
+        std::ranges::sort(plan.enabledRoots);
+        const auto dupRoots = std::ranges::unique(plan.enabledRoots);
+        plan.enabledRoots.erase(dupRoots.begin(), dupRoots.end());
+
+        const auto &profile = corePath.profilePaths();
+        const auto anchor = StoreGeneration::legacyAdoptionAnchor(profile,
+            QString::fromStdString(corePath.generationId().text()));
+        if (anchor.isEmpty()) return plan;
+        const auto state = StorePaths::absolute(QDir(profile.data).filePath(
+            QStringLiteral("generations/") + anchor + QStringLiteral("/bridge-runtime/state")));
+        const auto witnesses = readPlaybackWitnesses(state / playbackWitnessName);
+        if (!witnesses) return plan;
+        validatePlaybackWitnessSchema(*witnesses);
+        // Only unmodified original adoption witnesses establish recording identity.
+        // Reviewed playback relinks authorize playback without merging recordings.
+        if (!hasTable(*witnesses, "witness")) return plan;
+
+        auto core = checkedResult(CoreStore::open(corePath));
+        const auto installation = checkedResult(core.installation());
+        plan.frontier = installation.frontier;
+        plan.at = std::max<qint64>(0, QDateTime::currentMSecsSinceEpoch());
+
+        std::set<std::pair<std::string, std::string>> seenWitnesses;
+        std::set<std::pair<std::string, std::string>> plannedPairs;
+        Query rows(*witnesses,
+            "SELECT file,recording,path,device,inode,ctime,ctime_ns,bytes,mtime,mtime_ns,duration "
+            "FROM witness ORDER BY file,recording");
+        while (rows.next()) {
+            checkCancelled(stopped);
+            const auto fileL = std::string(rows.text(0));
+            const auto recordingL = std::string(rows.text(1));
+            if (!seenWitnesses.emplace(fileL, recordingL).second) continue;
+            ++plan.counts.checked;
+            const auto path = std::string(rows.text(2));
+            if (!fileL.starts_with("file_") || !recordingL.starts_with("recording_") || path.empty()) {
+                ++plan.counts.skipped;
+                continue;
+            }
+            if (!pathEnabled(path, enabledRoots)) {
+                ++plan.counts.skipped;
+                continue;
+            }
+            const auto witness = storedFileWitness(rows, 3,
+                {rows.integer(7), rows.integer(8), static_cast<int>(rows.integer(9))});
+            if (!witness) {
+                ++plan.counts.skipped;
+                continue;
+            }
+            const auto live = directMediaWitness(path);
+            if (!live || *live != *witness) {
+                ++plan.counts.skipped;
+                continue;
+            }
+            const auto duration = rows.integer(10);
+            struct MatchedCapture {
+                std::string file;
+                std::string recording;
+            };
+            std::optional<MatchedCapture> matchedCapture;
+            requireRead(core.visitCapturedLocalFile(path, *witness, [&](const LocalDirectoryFile &capture) {
+                if (matchedCapture) return;
+                if (duration > 0 && !durationsAgree(duration, capture.durationMs)) return;
+                if (!capture.id.starts_with("file_") || !capture.recording.starts_with("recording_")) return;
+                matchedCapture = MatchedCapture{std::string(capture.id), std::string(capture.recording)};
+            }, *live));
+            if (!matchedCapture || matchedCapture->file == fileL
+                || !acceptedFileBinding(core, fileL, recordingL)
+                || !acceptedFileBinding(core, matchedCapture->file, matchedCapture->recording)
+                || fileLocator(core, fileL) != locator(path)) {
+                ++plan.counts.skipped;
+                continue;
+            }
+            ++plan.counts.matched;
+            if (matchedCapture->recording == recordingL) {
+                ++plan.counts.alreadyLinked;
+                continue;
+            }
+            const auto [first, second] = std::minmax(matchedCapture->recording, recordingL);
+            const auto group = checkedResult(core.canonical(AliasRelation::SameAs, first));
+            if (std::ranges::binary_search(group.members, second)) {
+                ++plan.counts.alreadyLinked;
+                continue;
+            }
+            const auto forward = checkedResult(core.linkHeads({first, "same-as", EntityTarget{second}}));
+            const auto reverse = checkedResult(core.linkHeads({second, "same-as", EntityTarget{first}}));
+            if ((forward.state == LinkState::Accepted && !forward.negative)
+                || (reverse.state == LinkState::Accepted && !reverse.negative)) {
+                ++plan.counts.alreadyLinked;
+                continue;
+            }
+            // Any standing head (candidate, rejected, retracted, or conflicted)
+            // blocks automatic admission so reconciliation never creates conflicts
+            // or overrides standing decisions.
+            if (!forward.heads.ids.empty() || forward.negative || forward.state != LinkState::Inactive
+                || !reverse.heads.ids.empty() || reverse.negative || reverse.state != LinkState::Inactive) {
+                ++plan.counts.skipped;
+                continue;
+            }
+            if (!plannedPairs.emplace(first, second).second) {
+                ++plan.counts.alreadyLinked;
+                continue;
+            }
+            const auto current = checkedResult(core.currentFileCapture(matchedCapture->file));
+            if (!current || current->recording != matchedCapture->recording || current->witness != *witness
+                || !current->evidence.starts_with("evidence_")) {
+                plannedPairs.erase({first, second});
+                ++plan.counts.skipped;
+                continue;
+            }
+            const auto heldEvidence = checkedResult(core.find(current->evidence));
+            if (!heldEvidence || heldEvidence->kind != "evidence") {
+                plannedPairs.erase({first, second});
+                ++plan.counts.skipped;
+                continue;
+            }
+            plan.links.push_back(LegacyIdentityLinkProof{
+                fileL,
+                recordingL,
+                matchedCapture->file,
+                matchedCapture->recording,
+                current->evidence,
+                path,
+                *witness,
+                duration > 0 ? duration : 0,
+            });
+            ++plan.counts.linked;
+        }
+        return plan;
+    });
+}
+
+CoreResult<LegacyIdentityReconciliationCounts> reconcileLegacyIdentities(
+    const StoreGeneration &generation, const std::function<bool()> &stopped)
+{
+    return storeResult([&]() -> LegacyIdentityReconciliationCounts {
+        checkCancelled(stopped);
+        const auto selected = generation.selectedHistory();
+        if (!selected || !generation.legacyBridge())
+            fail(CoreErrorCode::Unopened, "Choose an adopted Core generation to reconcile legacy identities");
+
+        constexpr int maxAttempts = 3;
+        QEventLoop loop;
+        CoreResult<LegacyIdentityReconciliationCounts> outcome = std::unexpected(
+            CoreError{CoreErrorCode::Unopened, "Core writer is unavailable"});
+
+        struct ReconcileDriver : std::enable_shared_from_this<ReconcileDriver> {
+            DomainCoordinator *owner = nullptr;
+            QEventLoop *loop = nullptr;
+            CoreResult<LegacyIdentityReconciliationCounts> *outcome = nullptr;
+            const StoreGeneration *generation = nullptr;
+            CorePath corePath;
+            const std::function<bool()> *stopped = nullptr;
+            int attemptsLeft = maxAttempts;
+            std::int64_t committedLinked = 0;
+            std::uint64_t expectedFrontier = 0;
+            std::int64_t at = 0;
+            std::vector<std::string> enabledRoots;
+            LegacyIdentityReconciliationCounts counts;
+            std::vector<LegacyIdentityLinkProof> links;
+            std::size_t offset = 0;
+            bool finished = false;
+
+            ReconcileDriver(DomainCoordinator *ownerIn, QEventLoop *loopIn,
+                CoreResult<LegacyIdentityReconciliationCounts> *outcomeIn,
+                const StoreGeneration *generationIn, CorePath corePathIn,
+                const std::function<bool()> *stoppedIn)
+                : owner(ownerIn), loop(loopIn), outcome(outcomeIn), generation(generationIn),
+                  corePath(std::move(corePathIn)), stopped(stoppedIn) {}
+
+            void complete(CoreResult<LegacyIdentityReconciliationCounts> result)
+            {
+                if (finished) return;
+                finished = true;
+                *outcome = std::move(result);
+                QEventLoop *targetLoop = loop;
+                owner->close([targetLoop] { targetLoop->quit(); });
+            }
+
+            void startAttempt()
+            {
+                if (stopped && *stopped && (*stopped)()) {
+                    complete(std::unexpected(
+                        CoreError{CoreErrorCode::Cancelled, "Legacy identity reconciliation cancelled"}));
+                    return;
+                }
+                --attemptsLeft;
+                auto roots = storeResult([this] { return relinkRoots(*generation); });
+                if (!roots) {
+                    complete(std::unexpected(roots.error()));
+                    return;
+                }
+                auto planned = planLegacyIdentityReconciliation(
+                    corePath, *roots, stopped ? *stopped : std::function<bool()>{});
+                if (!planned) {
+                    complete(std::unexpected(planned.error()));
+                    return;
+                }
+                expectedFrontier = planned->frontier;
+                at = planned->at;
+                enabledRoots = std::move(planned->enabledRoots);
+                counts = planned->counts;
+                if (committedLinked > 0) {
+                    const auto prior = std::min(counts.alreadyLinked, committedLinked);
+                    counts.alreadyLinked -= prior;
+                }
+                counts.linked = committedLinked;
+                links = std::move(planned->links);
+                offset = 0;
+                if (links.empty()) {
+                    complete(counts);
+                    return;
+                }
+                submitNext();
+            }
+
+            void submitNext()
+            {
+                if (stopped && *stopped && (*stopped)()) {
+                    complete(std::unexpected(
+                        CoreError{CoreErrorCode::Cancelled, "Legacy identity reconciliation cancelled"}));
+                    return;
+                }
+                if (offset >= links.size()) {
+                    auto finalCounts = counts;
+                    finalCounts.linked = committedLinked;
+                    complete(finalCounts);
+                    return;
+                }
+                const auto count = std::min(legacyIdentityReconcileBatchSize, links.size() - offset);
+                std::vector<LegacyIdentityLinkProof> chunk;
+                chunk.reserve(count);
+                for (std::size_t i = 0; i < count; ++i)
+                    chunk.push_back(links[offset + i]);
+                offset += count;
+                CoreCommand command{
+                    QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(),
+                    ReconcileLegacyIdentities{enabledRoots, std::move(chunk), at},
+                    expectedFrontier};
+                auto self = shared_from_this();
+                const auto sent = owner->submit(loop, std::move(command),
+                    [self](CoreResult<CoreCommandOutcome> admitted) {
+                        if (!admitted) {
+                            if (admitted.error().code == CoreErrorCode::StaleRevision && self->attemptsLeft > 0) {
+                                self->startAttempt();
+                                return;
+                            }
+                            self->complete(std::unexpected(admitted.error()));
+                            return;
+                        }
+                        if (admitted->acceptedFrontier)
+                            self->expectedFrontier = *admitted->acceptedFrontier;
+                        self->committedLinked += static_cast<std::int64_t>(admitted->revisions.size());
+                        self->submitNext();
+                    });
+                if (!sent) complete(std::unexpected(sent.error()));
+            }
+        };
+
+        std::shared_ptr<ReconcileDriver> driver;
+        DomainCoordinator owner(*selected, DomainOpen::ExistingPair,
+            [&owner, &loop, &outcome, &generation, selected, &stopped, &driver](CoreResult<void> opened) {
+                driver = std::make_shared<ReconcileDriver>(
+                    &owner, &loop, &outcome, &generation, selected->corePath(), &stopped);
+                if (!opened) {
+                    driver->complete(std::unexpected(opened.error()));
+                    return;
+                }
+                driver->startAttempt();
+            });
+        loop.exec();
+        return checkedResult(std::move(outcome));
     });
 }
 

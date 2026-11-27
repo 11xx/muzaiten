@@ -6,6 +6,7 @@
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
 #include "app/StartupStorage.h"
+#include "app/LegacyConversion.h"
 #include "app/LegacySource.h"
 #include <QScopedValueRollback>
 #include <QPointer>
@@ -598,10 +599,14 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     if (m_coreScanStore) {
         m_coreScanStore->setRootAvailableCallback([this] {
             if (m_ratingSyncService) m_ratingSyncService->startCoreRatingWorker();
+            scheduleLegacyIdentityReconciliation();
         });
         connect(m_scanService, &ScanService::finished, this, [this](const ScanOutcome &outcome) {
-            if (outcome.background && outcome.indexed > 0 && outcome.error.isEmpty() && m_ratingSyncService)
-                m_ratingSyncService->startCoreRatingWorker();
+            if (outcome.error.isEmpty() && !outcome.canceled) {
+                if (outcome.background && outcome.indexed > 0 && m_ratingSyncService)
+                    m_ratingSyncService->startCoreRatingWorker();
+                scheduleLegacyIdentityReconciliation();
+            }
         });
     }
     m_analysisService = new AnalysisService(m_stores.library(false), m_stores.settings(false), featuresPath(), this);
@@ -993,6 +998,9 @@ void AppCore::beginShutdown(std::function<void(bool)> done, std::chrono::millise
     m_scrobbleSessions->invalidateAll();
     if (m_bridgeSecrets) m_bridgeSecrets->stop();
     m_quitting = true;
+    m_legacyIdentityReconcilePending = false;
+    if (m_legacyIdentityCancel) m_legacyIdentityCancel->store(true, std::memory_order_release);
+    if (m_legacyIdentityRequest) m_legacyIdentityRequest->cancel();
     ++m_radioRequestId;
     ++m_radioShuffleSyncId;
     cancelRadioStartPreparation();
@@ -1077,6 +1085,10 @@ void AppCore::beginShutdown(std::function<void(bool)> done, std::chrono::millise
         ++drain->pending;
         m_flagWritesDrained = arrived;
     }
+    if (m_legacyIdentityReconciling) {
+        ++drain->pending;
+        m_legacyIdentityDrained = arrived;
+    }
     ++drain->pending;
     connect(m_analysisService, &AnalysisService::stopped, this, arrived, Qt::SingleShotConnection);
     m_analysisService->shutdown();
@@ -1113,6 +1125,187 @@ void AppCore::beginShutdown(std::function<void(bool)> done, std::chrono::millise
         else m_featureIndexProcess->kill();
     }
     arrived();
+}
+
+struct AppCore::LegacyIdentityReconcileRun {
+    std::uint64_t expectedFrontier = 0;
+    std::int64_t at = 0;
+    std::vector<std::string> enabledRoots;
+    std::vector<muzaiten::domain::LegacyIdentityLinkProof> links;
+    std::size_t offset = 0;
+    int retriesLeft = 0;
+    std::shared_ptr<std::atomic_bool> cancel;
+};
+
+void AppCore::scheduleLegacyIdentityReconciliation()
+{
+    if (m_shutdownStarted || m_quitting || m_libraryRootsUpdateDepth > 0
+        || !m_stores.legacyBridge() || !m_catalogueOwner || !m_selectedHistory)
+        return;
+    if (m_legacyIdentityReconciling) {
+        m_legacyIdentityReconcilePending = true;
+        return;
+    }
+    startLegacyIdentityReconciliation();
+}
+
+void AppCore::beginLibraryRootsUpdate(std::function<void()> ready)
+{
+    ++m_libraryRootsUpdateDepth;
+    m_libraryRootsUpdating.store(true, std::memory_order_release);
+    m_legacyIdentityReconcilePending = false;
+    if (m_legacyIdentityCancel) m_legacyIdentityCancel->store(true, std::memory_order_release);
+    if (m_legacyIdentityRequest) m_legacyIdentityRequest->cancel();
+    if (m_catalogueOwner) {
+        m_catalogueOwner->flush(this, [ready = std::move(ready)](bool) {
+            if (ready) ready();
+        });
+        return;
+    }
+    if (ready) ready();
+}
+
+void AppCore::endLibraryRootsUpdate(std::optional<QVector<ScanRoot>> updated)
+{
+    if (m_libraryRootsUpdateDepth > 0) --m_libraryRootsUpdateDepth;
+    m_libraryRootsUpdating.store(m_libraryRootsUpdateDepth > 0, std::memory_order_release);
+    if (updated) m_queueSession->setCoreSourceDirectories(*updated);
+    if (m_libraryRootsUpdateDepth == 0) scheduleLegacyIdentityReconciliation();
+}
+
+void AppCore::startLegacyIdentityReconciliation(int retriesLeft)
+{
+    using namespace muzaiten::domain;
+    if (m_shutdownStarted || m_quitting || m_libraryRootsUpdateDepth > 0
+        || !m_stores.legacyBridge() || !m_catalogueOwner || !m_selectedHistory) {
+        finishLegacyIdentityReconciliation();
+        return;
+    }
+    m_legacyIdentityIdle.store(false, std::memory_order_release);
+    m_legacyIdentityReconciling = true;
+    m_legacyIdentityReconcilePending = false;
+    std::vector<std::string> roots;
+    const auto enabled = m_database->enabledLibraryRoots();
+    roots.reserve(static_cast<std::size_t>(enabled.size()));
+    for (const auto &root : enabled)
+        roots.push_back(QFile::encodeName(root.path).toStdString());
+    std::ranges::sort(roots);
+    const auto dup = std::ranges::unique(roots);
+    roots.erase(dup.begin(), dup.end());
+    auto cancel = std::make_shared<std::atomic_bool>(false);
+    m_legacyIdentityCancel = cancel;
+    auto result = std::make_shared<CoreResult<LegacySource::LegacyIdentityReconciliationPlan>>(
+        LegacySource::LegacyIdentityReconciliationPlan{});
+    auto corePath = m_selectedHistory->corePath();
+    auto *worker = QThread::create([corePath = std::move(corePath), roots = std::move(roots), cancel, result] {
+        try {
+            *result = LegacySource::planLegacyIdentityReconciliation(
+                corePath, std::optional(roots), [cancel] { return cancel->load(std::memory_order_acquire); });
+        } catch (...) {
+            *result = std::unexpected(CoreError{CoreErrorCode::Storage, "Legacy identity reconciliation failed"});
+        }
+    });
+    worker->setObjectName(QStringLiteral("muzaiten-legacy-identity"));
+    m_legacyIdentityWorker = worker;
+    connect(worker, &QThread::finished, this, [this, worker, cancel, result, retriesLeft] {
+        worker->wait();
+        if (m_legacyIdentityWorker == worker) m_legacyIdentityWorker = nullptr;
+        worker->deleteLater();
+        if (m_shutdownStarted || m_libraryRootsUpdateDepth > 0
+            || cancel->load(std::memory_order_acquire) || !m_catalogueOwner
+            || !*result || (*result)->links.empty()) {
+            finishLegacyIdentityReconciliation();
+            return;
+        }
+        auto run = std::make_shared<LegacyIdentityReconcileRun>();
+        run->expectedFrontier = (*result)->frontier;
+        run->at = (*result)->at;
+        run->enabledRoots = std::move((*result)->enabledRoots);
+        run->links = std::move((*result)->links);
+        run->retriesLeft = retriesLeft;
+        run->cancel = cancel;
+        submitLegacyIdentityReconciliationChunk(std::move(run));
+    });
+    worker->start();
+}
+
+void AppCore::submitLegacyIdentityReconciliationChunk(std::shared_ptr<LegacyIdentityReconcileRun> run)
+{
+    using namespace muzaiten::domain;
+    if (m_shutdownStarted || m_libraryRootsUpdateDepth > 0 || !m_catalogueOwner
+        || run->cancel->load(std::memory_order_acquire)
+        || run->offset >= run->links.size()) {
+        finishLegacyIdentityReconciliation();
+        return;
+    }
+    std::vector<std::string> currentRoots;
+    const auto enabled = m_database->enabledLibraryRoots();
+    currentRoots.reserve(static_cast<std::size_t>(enabled.size()));
+    for (const auto &root : enabled)
+        currentRoots.push_back(QFile::encodeName(root.path).toStdString());
+    std::ranges::sort(currentRoots);
+    const auto dup = std::ranges::unique(currentRoots);
+    currentRoots.erase(dup.begin(), dup.end());
+    if (currentRoots != run->enabledRoots) {
+        if (run->retriesLeft > 0 && !m_quitting && m_libraryRootsUpdateDepth == 0) {
+            startLegacyIdentityReconciliation(run->retriesLeft - 1);
+            return;
+        }
+        finishLegacyIdentityReconciliation();
+        return;
+    }
+    const auto count = std::min(LegacySource::legacyIdentityReconcileBatchSize,
+        run->links.size() - run->offset);
+    std::vector<LegacyIdentityLinkProof> chunk;
+    chunk.reserve(count);
+    for (std::size_t i = 0; i < count; ++i)
+        chunk.push_back(std::move(run->links[run->offset + i]));
+    run->offset += count;
+    CoreCommand command{
+        QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(),
+        ReconcileLegacyIdentities{
+            run->enabledRoots,
+            std::move(chunk),
+            run->at},
+        run->expectedFrontier};
+    auto sent = m_catalogueOwner->submit(this, std::move(command),
+        [this, run](CoreResult<CoreCommandOutcome> outcome) {
+            m_legacyIdentityRequest.reset();
+            if (!outcome) {
+                if (outcome.error().code == CoreErrorCode::StaleRevision && run->retriesLeft > 0
+                    && !m_shutdownStarted && !m_quitting && m_libraryRootsUpdateDepth == 0
+                    && !run->cancel->load(std::memory_order_acquire)) {
+                    startLegacyIdentityReconciliation(run->retriesLeft - 1);
+                    return;
+                }
+                finishLegacyIdentityReconciliation();
+                return;
+            }
+            if (outcome->acceptedFrontier)
+                run->expectedFrontier = *outcome->acceptedFrontier;
+            submitLegacyIdentityReconciliationChunk(run);
+        });
+    if (!sent) {
+        finishLegacyIdentityReconciliation();
+        return;
+    }
+    m_legacyIdentityRequest = std::move(*sent);
+}
+
+void AppCore::finishLegacyIdentityReconciliation()
+{
+    m_legacyIdentityRequest.reset();
+    m_legacyIdentityReconciling = false;
+    if (m_legacyIdentityReconcilePending && !m_shutdownStarted && !m_quitting && m_libraryRootsUpdateDepth == 0) {
+        startLegacyIdentityReconciliation();
+        return;
+    }
+    m_legacyIdentityReconcilePending = false;
+    m_legacyIdentityIdle.store(true, std::memory_order_release);
+    if (m_legacyIdentityDrained) {
+        auto drained = std::move(m_legacyIdentityDrained);
+        drained();
+    }
 }
 
 PlayerCore *AppCore::player() const { return m_player; }

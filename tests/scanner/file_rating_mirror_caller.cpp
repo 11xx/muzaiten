@@ -120,9 +120,21 @@ int check(int argc, char **argv)
         return 0;
     }
     const Cost beforeScan;
-    require(TagReader().readObserved(native, witness->signature, track, archive) == witness,
-        "TagReader refused the selected test source");
+    const auto observedWitness = TagReader().readObserved(native, witness->signature, track, archive);
     const Cost afterScan;
+    if (mode == "probe") {
+        if (observedWitness != witness) {
+            write({{u"status"_s, u"refused"_s}, {u"error"_s, track.scanError},
+                {u"scan"_s, afterScan.since(beforeScan)}});
+            return 0;
+        }
+        auto result = rating(observeFileRating(archive), track.rating0To100);
+        result.insert(u"scan"_s, afterScan.since(beforeScan));
+        write(result);
+        return 0;
+    }
+    require(observedWitness == witness,
+        "TagReader refused the selected test source");
     if (mode == "bool-only-archive") {
         archive.ratingStream.reset();
         archive.ratingWholeStreamFile = false;

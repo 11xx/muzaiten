@@ -15,13 +15,18 @@
 #include <QStringList>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
+#include <cstdint>
 #include <fcntl.h>
+#include <limits>
 #include <unistd.h>
+#include <vector>
 
 #include <taglib/audioproperties.h>
 #include <taglib/fileref.h>
 #include <taglib/tfilestream.h>
+#include <taglib/tiostream.h>
 #include <taglib/tpropertymap.h>
 #include <taglib/tstring.h>
 #include <taglib/tstringlist.h>
@@ -229,6 +234,146 @@ struct ActiveScanFile {
     ~ActiveScanFile() { g_currentScanFile.clear(); }
 };
 
+// Read-only TagLib stream pinned to an open descriptor with bounded I/O and allocation.
+class BoundedFdStream final : public TagLib::IOStream {
+public:
+    BoundedFdStream(int fd, const QByteArray &name, TagLib::offset_t size, std::uint64_t maxBytesRead)
+        : m_fd(fd), m_name(name), m_size(size), m_maxBytesRead(maxBytesRead) {}
+
+    TagLib::FileName name() const override { return m_name.constData(); }
+
+    TagLib::ByteVector readBlock(size_t length) override
+    {
+        if (length == 0 || m_fd < 0 || m_pos < 0 || m_pos >= m_size || m_budgetExhausted || m_ioError != 0)
+            return {};
+        const std::uint64_t available = static_cast<std::uint64_t>(m_size - m_pos);
+        const std::uint64_t want = std::min<std::uint64_t>(static_cast<std::uint64_t>(length), available);
+        if (want > m_maxBytesRead - m_bytesRead) {
+            m_budgetExhausted = true;
+            return {};
+        }
+        TagLib::ByteVector buffer(static_cast<unsigned int>(want), '\0');
+        std::uint64_t total = 0;
+        while (total < want) {
+            const ssize_t got = ::pread(m_fd, buffer.data() + total,
+                static_cast<std::size_t>(want - total),
+                static_cast<off_t>(m_pos + static_cast<TagLib::offset_t>(total)));
+            if (got < 0) {
+                if (errno == EINTR) continue;
+                m_ioError = errno;
+                return {};
+            }
+            if (got == 0) break;
+            total += static_cast<std::uint64_t>(got);
+        }
+        m_pos += static_cast<TagLib::offset_t>(total);
+        m_bytesRead += total;
+        if (total < want) buffer.resize(static_cast<unsigned int>(total));
+        return buffer;
+    }
+
+    void writeBlock(const TagLib::ByteVector &) override {}
+    void insert(const TagLib::ByteVector &, TagLib::offset_t, size_t) override {}
+    void removeBlock(TagLib::offset_t, size_t) override {}
+    bool readOnly() const override { return true; }
+    bool isOpen() const override { return m_fd >= 0 && !m_budgetExhausted && m_ioError == 0; }
+
+    void seek(TagLib::offset_t offset, Position p = Beginning) override
+    {
+        TagLib::offset_t base = 0;
+        switch (p) {
+        case Beginning: base = 0; break;
+        case Current: base = m_pos; break;
+        case End: base = m_size; break;
+        }
+        TagLib::offset_t target = 0;
+        if (__builtin_add_overflow(base, offset, &target) || target < 0) return;
+        m_pos = target;
+    }
+
+    TagLib::offset_t tell() const override { return m_pos; }
+    TagLib::offset_t length() override { return m_size; }
+    void truncate(TagLib::offset_t) override {}
+
+    bool budgetExhausted() const { return m_budgetExhausted; }
+    int ioError() const { return m_ioError; }
+
+private:
+    int m_fd = -1;
+    const QByteArray &m_name;
+    TagLib::offset_t m_size = 0;
+    TagLib::offset_t m_pos = 0;
+    std::uint64_t m_bytesRead = 0;
+    std::uint64_t m_maxBytesRead = 0;
+    bool m_budgetExhausted = false;
+    int m_ioError = 0;
+};
+
+bool preadBounded(int fd, void *dst, std::size_t size, std::int64_t offset, std::size_t &gotOut, int &ioError)
+{
+    gotOut = 0;
+    auto *out = static_cast<unsigned char *>(dst);
+    while (gotOut < size) {
+        const ssize_t n = ::pread(fd, out + gotOut, size - gotOut,
+            static_cast<off_t>(offset + static_cast<std::int64_t>(gotOut)));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ioError = errno;
+            return false;
+        }
+        if (n == 0) break;
+        gotOut += static_cast<std::size_t>(n);
+    }
+    return true;
+}
+
+bool isTransientIoError(int err)
+{
+    return err == EIO || err == ESTALE || err == ENOMEM || err == EAGAIN;
+}
+
+// Verify that a FLAC file exposes its "fLaC" marker after bounded ID3v2 skips
+// or within a small leading search window before invoking TagLib's full-file scan.
+bool hasBoundedFlacMarker(int fd, std::int64_t fileSize, int &ioError)
+{
+    constexpr std::int64_t maxId3SkipBytes = 20ll * 1024 * 1024;
+    constexpr std::size_t maxLinearProbeBytes = 64 * 1024;
+    if (fileSize < 4) return false;
+
+    std::array<unsigned char, 10> hdr{};
+    std::size_t got = 0;
+    std::int64_t pos = 0;
+    for (int tagCount = 0; tagCount < 8 && pos + 4 <= fileSize; ++tagCount) {
+        const std::size_t want = static_cast<std::size_t>(std::min<std::int64_t>(10, fileSize - pos));
+        if (!preadBounded(fd, hdr.data(), want, pos, got, ioError)) return false;
+        if (got >= 4 && hdr[0] == 'f' && hdr[1] == 'L' && hdr[2] == 'a' && hdr[3] == 'C')
+            return true;
+        if (got < 10 || hdr[0] != 'I' || hdr[1] != 'D' || hdr[2] != '3')
+            break;
+        const unsigned major = hdr[3], minor = hdr[4], flags = hdr[5];
+        if (major < 2u || major > 4u || minor == 0xffu) break;
+        if ((hdr[6] | hdr[7] | hdr[8] | hdr[9]) >= 0x80u) break;
+        const std::int64_t bodyLen = (static_cast<std::int64_t>(hdr[6]) << 21)
+            | (static_cast<std::int64_t>(hdr[7]) << 14)
+            | (static_cast<std::int64_t>(hdr[8]) << 7)
+            | static_cast<std::int64_t>(hdr[9]);
+        const std::int64_t footerLen = (major == 4u && (flags & 0x10u) != 0) ? 10 : 0;
+        const std::int64_t nextPos = pos + 10 + bodyLen + footerLen;
+        if (nextPos <= pos || nextPos > maxId3SkipBytes || nextPos + 4 > fileSize)
+            break;
+        pos = nextPos;
+    }
+
+    const std::size_t probeSize = static_cast<std::size_t>(
+        std::min<std::int64_t>(fileSize, static_cast<std::int64_t>(maxLinearProbeBytes)));
+    std::vector<unsigned char> probe(probeSize);
+    if (!preadBounded(fd, probe.data(), probeSize, 0, got, ioError) || got < 4)
+        return false;
+    constexpr std::array<unsigned char, 4> flacMagic{'f', 'L', 'a', 'C'};
+    const auto end = probe.begin() + static_cast<std::ptrdiff_t>(got);
+    return std::search(probe.begin(), end, flacMagic.begin(), flacMagic.end()) != end;
+}
+
 } // namespace
 
 QString TagReader::currentScanFile()
@@ -287,21 +432,40 @@ std::optional<ScanReadWitness> TagReader::readObserved(const std::string &native
     }
     if (before != selected) return {};
 
-    // TagLib selects a parser from the original name, while the stream opens
-    // the pinned descriptor. Neither rename nor replacement redirects it.
-    class NamedStream final : public TagLib::FileStream {
-    public:
-        NamedStream(const QByteArray &descriptorPath, const QByteArray &name)
-            : TagLib::FileStream(descriptorPath.constData(), true), nativeName(name) {}
-        TagLib::FileName name() const override { return nativeName.constData(); }
-    private:
-        const QByteArray &nativeName;
-    };
+    const QString suffix = QFileInfo(path).suffix().toLower();
+    if (suffix == QLatin1String("flac")) {
+        int probeIoErr = 0;
+        if (!hasBoundedFlacMarker(fd, before->signature.size, probeIoErr)) {
+            if (inconclusive && isTransientIoError(probeIoErr))
+                *inconclusive = true;
+            metadata = {};
+            track = {};
+            track.path = path;
+            track.scanError = probeIoErr != 0
+                ? QStringLiteral("FLAC header read failed")
+                : QStringLiteral("No FLAC stream marker within header budget");
+            return {};
+        }
+    }
+
+    // TagLib selects a parser from the original name, while the stream reads
+    // the pinned descriptor directly under a bounded I/O and allocation budget.
+    constexpr std::uint64_t maxTagLibReadBytes = 24ull * 1024 * 1024;
     {
         const ActiveScanFile active(path);
-        NamedStream stream(QByteArrayLiteral("/proc/self/fd/") + QByteArray::number(fd), native);
+        BoundedFdStream stream(fd, native, before->signature.size, maxTagLibReadBytes);
         metadata = {};
         track = readStream(path, stream, &metadata, &before->signature);
+        if (stream.ioError() != 0) {
+            if (inconclusive && isTransientIoError(stream.ioError()))
+                *inconclusive = true;
+            track.scanError = QStringLiteral("Media tag read failed");
+            return {};
+        }
+        if (stream.budgetExhausted()) {
+            track.scanError = QStringLiteral("Media header exceeds read budget");
+            return {};
+        }
     }
     if (!track.scanError.isEmpty()) return {};
     using ProbeResult = muzaiten::domain::RatingPublicationProof::AudioFrameProbeResult;
@@ -319,8 +483,8 @@ std::optional<ScanReadWitness> TagReader::readObserved(const std::string &native
 
     using muzaiten::scanner::detail::readRatingContainer;
     QFile media;
-    if (media.open(fd, QIODevice::ReadOnly, QFileDevice::DontCloseHandle)) {
-        if (const auto header = readRatingContainer(media, QFileInfo(path).suffix().toLower(), false)) {
+    if (media.open(fd, QIODevice::ReadOnly, QFileDevice::DontCloseHandle) && media.seek(0)) {
+        if (const auto header = readRatingContainer(media, suffix, false)) {
             const auto compatible = [&](const QString &key, const std::optional<QStringList> &raw) {
                 const auto mapped = metadata.tags.value(key);
                 if (!raw) return mapped.empty();

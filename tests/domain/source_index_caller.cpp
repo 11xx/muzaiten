@@ -2979,6 +2979,97 @@ int qualifyRatingIntents()
         require(!omittedSubject && omittedSubject.error().detail == "WRITE-EDIT-REUSED",
             "Reusing command ID without expectedSubject was not rejected");
     }
+
+    // Verify rating-intent suppression is restricted strictly to verified bridged legacy
+    // surrogates unified with a managed placement at the same path; ordinary unmanaged files,
+    // mismatched-path legacy files, and conflicted unmanaged bindings retain CaptureRequired /
+    // BindingConflict dispositions.
+    {
+        const auto editionPath = QFile::encodeName(third).toStdString();
+        const auto otherPath = QFile::encodeName(second).toStdString();
+        const auto editionUrl = QUrl::fromLocalFile(third).toEncoded().toStdString();
+        const auto otherUrl = QUrl::fromLocalFile(second).toEncoded().toStdString();
+        const auto makeFileAt = [&](const std::string &fileId, const std::string &url) {
+            return record(m::RecordKind::File, fileId, {{"locator", text(url)}});
+        };
+        const auto makeRuleLink = [&](const std::string &linkId, const std::string &from, std::string_view relation,
+            const std::string &to, std::string_view rule, std::string_view cite = {}) {
+            std::string_view left = from, right = to;
+            if (relation == "same-as" && left > right) std::swap(left, right);
+            m::Value::Array cites;
+            if (!cite.empty()) cites.push_back(text(cite));
+            auto body = object({{"id", text(linkId)}, {"origin", text(origin)}, {"from", text(left)},
+                {"relation", text(relation)}, {"to", text(right)}, {"state", text("accepted")},
+                {"rule", text(rule)}, {"at", number(2)}, {"supersedes", {m::Value::Array{}}}});
+            if (!cites.empty()) m::setMember(body, "cites", {std::move(cites)});
+            return d::CatalogueItem{m::RecordKind::Link, m::encodeRecord(body)};
+        };
+        const auto makeLegacyRowEvidence = [&](const std::string &subject, const std::string &pathStr) {
+            return record(m::RecordKind::Evidence, id("evidence"), {
+                {"subject", text(subject)},
+                {"kind", text("org.muzaiten.library-row/1")},
+                {"class", text("private")},
+                {"method", text("native-bridge")},
+                {"at", number(0)},
+                {"origin", text(origin)},
+                {"attribution", m::object()},
+                {"value", object({{"table", text("library.tracks")},
+                    {"columns", object({{"path", text(pathStr)}})}})},
+            });
+        };
+
+        const auto ordinaryUnmanaged = id("file");
+        const auto conflictedUnmanaged = id("file");
+        const auto verifiedSurrogate = id("file");
+        const auto verifiedLegacyRec = id("recording");
+        const auto wrongPathLegacy = id("file");
+        const auto wrongPathLegacyRec = id("recording");
+        const auto conflictedLegacy = id("file");
+        write(*owner, "unmanaged-surrogate-scoping", {
+            file(ordinaryUnmanaged),
+            link(id("link"), origin, ordinaryUnmanaged, "file-of", edition.capture.recording),
+            file(conflictedUnmanaged),
+            link(id("link"), origin, conflictedUnmanaged, "file-of", edition.capture.recording),
+            link(id("link"), origin, conflictedUnmanaged, "file-of", a.capture.recording),
+            record(m::RecordKind::Recording, verifiedLegacyRec, {{"title", text("Legacy Surrogate")}}),
+            makeFileAt(verifiedSurrogate, editionUrl),
+            makeRuleLink(id("link"), verifiedSurrogate, "file-of", verifiedLegacyRec, d::legacyBridgeRule),
+            makeLegacyRowEvidence(verifiedLegacyRec, editionPath),
+            makeRuleLink(id("link"), verifiedLegacyRec, "same-as", edition.capture.recording,
+                d::legacyAdoptionIdentityRule, edition.capture.evidence),
+            record(m::RecordKind::Recording, wrongPathLegacyRec, {{"title", text("Legacy Wrong Path")}}),
+            makeFileAt(wrongPathLegacy, otherUrl),
+            makeRuleLink(id("link"), wrongPathLegacy, "file-of", wrongPathLegacyRec, d::legacyBridgeRule),
+            makeLegacyRowEvidence(wrongPathLegacyRec, otherPath),
+            makeRuleLink(id("link"), wrongPathLegacyRec, "same-as", edition.capture.recording,
+                d::legacyAdoptionIdentityRule, edition.capture.evidence),
+            makeFileAt(conflictedLegacy, editionUrl),
+            makeRuleLink(id("link"), conflictedLegacy, "file-of", verifiedLegacyRec, d::legacyBridgeRule),
+            link(id("link"), origin, conflictedLegacy, "file-of", a.capture.recording),
+        });
+
+        const auto scopedOutcome = take(submit<d::CoreCommandOutcome>(*owner, ratingCommand(core, third, id("edit"), 64)));
+        const auto findTarget = [&](const std::string &targetFile) {
+            return std::ranges::find(scopedOutcome.ratingTargets, targetFile, &d::RatingTargetDecision::file);
+        };
+        const auto managedIt = findTarget(edition.placement.handle.file);
+        require(managedIt != scopedOutcome.ratingTargets.end() && managedIt->state == State::Pending,
+            "Managed edition file did not receive Pending intent");
+        const auto ordinaryIt = findTarget(ordinaryUnmanaged);
+        require(ordinaryIt != scopedOutcome.ratingTargets.end() && ordinaryIt->state == State::CaptureRequired,
+            "Ordinary accepted-bound unmanaged file lost CaptureRequired disposition");
+        const auto conflictedIt = findTarget(conflictedUnmanaged);
+        require(conflictedIt != scopedOutcome.ratingTargets.end() && conflictedIt->state == State::BindingConflict,
+            "Conflicted unmanaged file lost BindingConflict disposition");
+        const auto wrongPathIt = findTarget(wrongPathLegacy);
+        require(wrongPathIt != scopedOutcome.ratingTargets.end() && wrongPathIt->state == State::CaptureRequired,
+            "Mismatched-path legacy file was erroneously exempted from CaptureRequired");
+        const auto conflictedLegacyIt = findTarget(conflictedLegacy);
+        require(conflictedLegacyIt != scopedOutcome.ratingTargets.end() && conflictedLegacyIt->state == State::BindingConflict,
+            "Conflicted legacy surrogate lost BindingConflict disposition");
+        require(findTarget(verifiedSurrogate) == scopedOutcome.ratingTargets.end(),
+            "Verified unified legacy surrogate was not exempted from CaptureRequired");
+    }
     owner.reset();
     require(fileContents(second) == secondOriginal && fileContents(third) == thirdOriginal
         && fileContents(fourth) == fourthOriginal,

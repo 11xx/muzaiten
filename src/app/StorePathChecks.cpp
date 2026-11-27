@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <map>
 #include <unistd.h>
 #include <vector>
 
@@ -159,6 +160,29 @@ void checkDatabase(const QString &db, const fs::path &root, bool noAliases)
         checkDatabaseFile(db + extension, root, noAliases);
         if (aliased) checkDatabaseFile(canonical + extension, root, noAliases);
     }
+}
+
+LibraryRootsLock lockLibraryRoots(const fs::path &libraryDatabasePath)
+{
+    if (libraryDatabasePath.empty()) return {};
+    const auto key = libraryDatabasePath.lexically_normal();
+    static std::mutex registryMutex;
+    static std::map<fs::path, std::weak_ptr<std::recursive_mutex>> registry;
+    std::shared_ptr<std::recursive_mutex> mutex;
+    {
+        std::lock_guard<std::mutex> guard(registryMutex);
+        auto &slot = registry[key];
+        mutex = slot.lock();
+        if (!mutex) {
+            mutex = std::make_shared<std::recursive_mutex>();
+            slot = mutex;
+        }
+        if (registry.size() > 64) {
+            std::erase_if(registry, [](const auto &entry) { return entry.second.expired(); });
+        }
+    }
+    std::unique_lock<std::recursive_mutex> lock(*mutex);
+    return LibraryRootsLock(std::move(mutex), std::move(lock));
 }
 
 }

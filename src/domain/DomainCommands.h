@@ -248,6 +248,21 @@ struct ProposeListingLink {
     musicdata::Bytes evidence;
 };
 
+inline constexpr std::string_view legacyBridgeRule = "org.muzaiten.legacy-bridge/1";
+inline constexpr std::string_view legacyAdoptionIdentityRule = "org.muzaiten.legacy-adoption-identity/1";
+
+struct LegacyIdentityLinkProof {
+    std::string legacyFile, legacyRecording, scannerFile, scannerRecording, captureEvidence, path;
+    ScanReadWitness witness;
+    std::int64_t witnessDurationMs = 0;
+};
+
+struct ReconcileLegacyIdentities {
+    std::vector<std::string> enabledRoots;
+    std::vector<LegacyIdentityLinkProof> links;
+    std::int64_t at = 0;
+};
+
 struct CoreCommand {
     // For an annotation this is also the portable edit TypeID. Other
     // commands use an independent, opaque client ID.
@@ -255,7 +270,7 @@ struct CoreCommand {
     std::variant<AdmitCatalogue, SetOriginTrust, EditAnnotation, AdmitObservation,
         BeginFileScan, UpdateFilePlacements, CompleteFileCapture, DeferFileCapture, FinishFileScan, ApplyFileBindings, StageFileBindingRestore,
         EditLocalRating, ChangeRatingIntent, ResolveRatingDifference, SplitRatingBinding, PlaylistCommand, QueueCommand, EditRadioAnnotations,
-        ProposeListingLink> body;
+        ProposeListingLink, ReconcileLegacyIdentities> body;
     std::optional<std::uint64_t> expectedFrontier;
 };
 

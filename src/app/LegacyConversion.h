@@ -2,12 +2,32 @@
 
 #include "app/LegacySource.h"
 #include "app/StoreFile.h"
+#include "domain/DomainCommands.h"
 #include "domain/LegacyPreparation.h"
 #include "domain/CoreStore.h"
 
 namespace muzaiten::domain::detail { class Database; }
 
 namespace LegacySource {
+
+inline constexpr std::string_view legacyAdoptionIdentityRule = muzaiten::domain::legacyAdoptionIdentityRule;
+inline constexpr std::size_t legacyIdentityReconcileBatchSize = 512;
+
+struct LegacyIdentityReconciliationCounts {
+    std::int64_t checked = 0;
+    std::int64_t matched = 0;
+    std::int64_t alreadyLinked = 0;
+    std::int64_t linked = 0;
+    std::int64_t skipped = 0;
+};
+
+struct LegacyIdentityReconciliationPlan {
+    std::uint64_t frontier = 0;
+    std::int64_t at = 0;
+    std::vector<std::string> enabledRoots;
+    LegacyIdentityReconciliationCounts counts;
+    std::vector<muzaiten::domain::LegacyIdentityLinkProof> links;
+};
 
 muzaiten::domain::LegacyPreparedRecords convert(const Capture &source,
     const muzaiten::domain::LegacyPreparation &request, const CaptureOptions &options);
@@ -28,6 +48,12 @@ muzaiten::domain::CoreResult<QJsonObject> previewLegacyRelink(const StoreGenerat
     bool includeDiffering, const std::function<bool()> &stopped);
 muzaiten::domain::CoreResult<QJsonObject> confirmLegacyRelink(const StoreGeneration &generation,
     const QString &digest, bool includeDiffering, const std::function<bool()> &stopped);
+muzaiten::domain::CoreResult<LegacyIdentityReconciliationPlan> planLegacyIdentityReconciliation(
+    const muzaiten::domain::CorePath &corePath,
+    const std::optional<std::vector<std::string>> &enabledRoots,
+    const std::function<bool()> &stopped);
+muzaiten::domain::CoreResult<LegacyIdentityReconciliationCounts> reconcileLegacyIdentities(
+    const StoreGeneration &generation, const std::function<bool()> &stopped);
 
 class PlaybackWitnesses {
 public:

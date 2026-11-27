@@ -186,6 +186,22 @@ binding applies to every eligible occurrence of that file and recording
 pair. The scan capture and on-disk file must still agree when playback opens
 the file. A replacement requires a fresh scan and review.
 
+### Reconcile migrated recording identities
+
+```sh
+muzaitenctl [--json] legacy-bridge reconcile-identities
+```
+
+Verifies unmodified adoption witnesses in the active adopted generation against
+current Core file captures and on-disk files, and admits `same-as` links
+(`org.muzaiten.legacy-adoption-identity/1`) between matching scanner and
+adopted recording identities without mutating audio tags, merging reviewed
+playback relinks, or overriding standing candidate, negative, or retracted
+links. With `--json`, returns counts under schema
+`muzaiten-legacy-identity-reconcile/1` (`checked`, `matched`, `already_linked`,
+`linked`, `skipped`). Close the running player first so the offline command can
+acquire the Core generation lease.
+
 ## Transport and queue
 
 ```sh

@@ -360,6 +360,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                         state->core->m_coreScanStore->settleBindings(0, true, [] {});
                         state->core->scanService()->pumpMetadataFill();
                         state->core->ratingSyncService()->startCoreRatingWorker();
+                        state->core->scheduleLegacyIdentityReconciliation();
                     }
                 }
                 if (!receiver) return;

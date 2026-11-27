@@ -4137,7 +4137,6 @@ void MainWindow::configureSourceDirectories()
         connect(&dialog, &SourceDirectoriesDialog::scanRootsRequested, this, &MainWindow::scanSourceRoots);
         if (dialog.exec() != QDialog::Accepted) return;
         const auto updated = dialog.scanRoots();
-        auto *context = new QObject(this);
         m_librarySourcesChanging = m_libraryReader->readsLocalCatalogue();
         if (m_librarySourcesChanging) {
             cancelLibraryFilePlayback();
@@ -4151,28 +4150,13 @@ void MainWindow::configureSourceDirectories()
             m_libraryReader->supersede(m_directoryRequests, ++m_readRevisions[m_directoryRequests]);
             if (m_libraryFileExplorer) m_libraryFileExplorer->setLibraryEntries({}, {});
         }
-        m_libraryWriter->write(context, 1, LibraryWriter::Store::Library,
-            [existing, updated](LibraryWriter::Stores &stores, QString &error) {
-                for (const auto &root : existing) {
-                    const bool present = std::ranges::any_of(updated, [&root](const auto &candidate) { return candidate.id == root.id; });
-                    if (!present && !stores.library.removeScanRoot(root.id)) {
-                        error = stores.library.lastError();
-                        return false;
-                    }
-                }
-                for (const auto &root : updated) {
-                    if (!stores.library.saveScanRoot(root)) {
-                        error = stores.library.lastError();
-                        return false;
-                    }
-                }
-                return true;
-            }, [this, context, updated](Async::Result<bool> result) {
-                context->deleteLater();
+        m_core->updateLibraryRoots(*m_libraryWriter, existing, updated, m_librarySourcesChanging, this,
+            [this](Async::Result<bool> result) {
+                const bool ok = result.ok() && *result.value;
                 const bool refresh = std::exchange(m_librarySourcesChanging, false);
                 if (refresh && m_searchView) m_searchView->invalidateIndex(databasePath());
                 if (refresh && m_playlistView) m_playlistView->reloadPlaylists();
-                if (!result.ok() || !*result.value) {
+                if (!ok) {
                     if (refresh) {
                         refreshArtists();
                         refreshLibraryFileExplorer();
@@ -4180,7 +4164,6 @@ void MainWindow::configureSourceDirectories()
                     if (result.status == Async::Status::Failed) showStorageError(result.error.message);
                     return;
                 }
-                if (refresh) m_core->post([updated](AppCore &core) { core.queueSession()->setCoreSourceDirectories(updated); });
                 refreshArtists();
                 refreshLibraryFileExplorer();
                 statusBar()->showMessage(QStringLiteral("Source directories updated"), 3000);

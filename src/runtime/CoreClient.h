@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/ScanRoot.h"
 #include "runtime/CoreCommands.h"
 #include "runtime/ScanService.h"
 #include "runtime/ImportService.h"
@@ -179,6 +180,10 @@ public:
         std::function<void(Async::Result<bool>)> done);
     void submitPlaylist(QObject *context, muzaiten::domain::PlaylistCommand command,
         std::function<void(QString, QStringList, QString)> done);
+    void beginLibraryRootsUpdate(QObject *context, std::function<void(bool)> done);
+    void endLibraryRootsUpdate(std::optional<QVector<ScanRoot>> updated = std::nullopt);
+    void updateLibraryRoots(LibraryWriter &writer, QVector<ScanRoot> existing, QVector<ScanRoot> updated,
+        bool fenceCore, QObject *uiContext, std::function<void(Async::Result<bool>)> uiDone = {});
     void openCatalogue(QUuid route, quint64 serial, QString extension, QString destination);
     void queryCatalogue(QUuid route, quint64 serial, ExtensionCatalogue::Query query);
     void admitCatalogue(QObject &requester, ExtensionCatalogue::AdmissionRequest request,

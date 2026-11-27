@@ -784,6 +784,92 @@ std::optional<CorrectionRow> correctionRow(const Database &db, CoreView &view,
     return CorrectionRow{std::move(row), score, std::move(binding), std::move(group)};
 }
 
+bool isVerifiedLegacySurrogate(const Database &db, const CoreInstallation &installation, RowId fileRid,
+    const RecordingSource &source, const AliasGroup &subjects, std::span<const RecordingSource> files,
+    GraphBudget &budget)
+{
+    if (source.bindings.size() != 1) return false;
+    const auto &binding = source.bindings.front();
+    if (binding.release || prefix(binding.target) != "recording" || binding.links.empty())
+        return false;
+
+    Query locator(db, "SELECT native_path FROM ops_file_locator WHERE file_rid=?1", fileRid);
+    if (!locator.next()) return false;
+    const std::string nativePath(locator.text(0));
+    if (nativePath.empty()) return false;
+
+    const std::string &recordingL = binding.target;
+    Query fileHeads(db, R"(SELECT l.state,r.body FROM link_key k
+        JOIN link_head h ON h.k=k.k JOIN link l ON l.rid=h.rid JOIN record r ON r.rid=l.rid
+        WHERE k.from_rid=?1 AND k.relation='file-of' AND k.to_term=?2 AND k.state=3 AND k.negative=0)",
+        fileRid, recordingL);
+    bool hasBridgeHead = false;
+    while (fileHeads.next()) {
+        budget.step();
+        if (fileHeads.text(0) != "accepted"
+            || textMember(decodeRecord(fileHeads.bytes(1)), "rule") != legacyBridgeRule)
+            return false;
+        hasBridgeHead = true;
+    }
+    if (!hasBridgeHead) return false;
+
+    Query legacyRows(db, R"(SELECT r.body FROM identity i
+        JOIN evidence e ON e.subject_rid=i.rid JOIN record r ON r.rid=e.rid
+        WHERE i.public_id=?1 AND e.kind='org.muzaiten.library-row/1')", recordingL);
+    bool hasTrackRow = false;
+    while (legacyRows.next()) {
+        budget.step();
+        const auto body = decodeRecord(legacyRows.bytes(0));
+        const auto *value = member(body, "value");
+        const auto *columns = value && textMember(*value, "table") == "library.tracks"
+            ? member(*value, "columns") : nullptr;
+        if (columns && textMember(*columns, "path") == nativePath) {
+            hasTrackRow = true;
+            break;
+        }
+    }
+    if (!hasTrackRow) return false;
+
+    for (const auto &other : files) {
+        budget.step();
+        if (other.id == source.id || other.bindings.empty()) continue;
+        const auto managedRid = identityRow(db, other.id);
+        if (!managedRid) continue;
+        const FileContext managed(db, *managedRid);
+        if (!managed.found || managed.recording().empty() || managed.path() != nativePath) continue;
+        const std::string recordingS(managed.recording());
+        if (recordingS == recordingL || !std::ranges::binary_search(subjects.members, recordingS))
+            continue;
+        const auto [first, second] = std::minmax(recordingL, recordingS);
+        Query sameAs(db, R"(SELECT h.rid,r.body FROM identity leftid
+            JOIN link_key k ON k.from_rid=leftid.rid AND k.relation='same-as' AND k.to_term=?2
+            JOIN link_head h ON h.k=k.k JOIN link l ON l.rid=h.rid
+            JOIN identity origin ON origin.rid=l.origin_rid JOIN record r ON r.rid=l.rid
+            WHERE leftid.public_id=?1 AND k.state=3 AND k.negative=0
+              AND l.state='accepted' AND origin.public_id=?3)",
+            first, second, installation.writerOrigin);
+        while (sameAs.next()) {
+            budget.step();
+            if (textMember(decodeRecord(sameAs.bytes(1)), "rule") != legacyAdoptionIdentityRule)
+                continue;
+            Query cited(db, R"(SELECT subj.public_id,r.body FROM cites c
+                JOIN evidence e ON e.rid=c.cited_rid
+                JOIN identity subj ON subj.rid=e.subject_rid
+                JOIN record r ON r.rid=e.rid
+                WHERE c.revision_rid=?1 AND e.kind='private-metadata/1')", sameAs.integer(0));
+            while (cited.next()) {
+                budget.step();
+                if (cited.text(0) != recordingS) continue;
+                const auto evBody = decodeRecord(cited.bytes(1));
+                const auto *evSource = member(member(evBody, "value"), "source");
+                if (evSource && textMember(*evSource, "file") == other.id)
+                    return true;
+            }
+        }
+    }
+    return false;
+}
+
 }
 
 musicdata::Bytes encodeRatingWitness(const ScanReadWitness &witness)
@@ -887,6 +973,12 @@ std::vector<RatingTargetDecision> keepRatingIntents(const Database &db, std::str
         const auto native = capture.witness();
         const bool chosen = source.id == selected.file;
         auto state = targetState(db, view, file, source, subjects, capture, chosen);
+        // Exempt only verified bridged legacy surrogate files unified with a
+        // managed placement at the same path; keep CaptureRequired and
+        // BindingConflict for all other unmanaged sources.
+        if (!capture.found && state == State::CaptureRequired
+            && isVerifiedLegacySurrogate(db, installation, file, source, subjects, files, view.budget))
+            continue;
         if (state == State::Pending && !chosen && subjects.members.size() > 1) {
             if (!unsettled) unsettled = unsettledRecordings(db, view, subjects);
             if (*unsettled || unsettledFile(db, file)) state = State::NeedsApply;

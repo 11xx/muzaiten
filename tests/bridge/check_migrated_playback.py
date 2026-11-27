@@ -68,6 +68,17 @@ def replace_media(path, stamp):
     assert path.stat().st_ino != stamp.st_ino
 
 
+def replace_with_different_audio(path):
+    replacement = path.with_name("different.mp3")
+    prep.subprocess.run(
+        ["ffmpeg", "-v", "error", "-nostdin", "-y", "-f", "lavfi",
+         "-i", "sine=frequency=660:duration=2", "-c:a", "libmp3lame",
+         "-metadata", "title=Replacement Recording", str(replacement)],
+        check=True,
+    )
+    replacement.replace(path)
+
+
 def check_reviewed_relinks(exercise, *, differing):
     with LegacyCutover().fixture() as case:
         path, stamp = use_real_media(case, unproven=True, differing=differing)
@@ -172,10 +183,9 @@ def check_reviewed_relinks(exercise, *, differing):
         assert relink("relink-confirm", digest, *opts, expected=2)["code"] == "StaleRevision"
         assert prep.fingerprint(case.root) == before
 
-        exercise(case, "play")
         if not differing:
             # A witness table using non-canonical column collation (e.g. COLLATE RTRIM)
-            # must neither match a trailing-space file ID during playback nor pass relink-confirm.
+            # must neither match a trailing-space file ID during playback/reconciliation nor pass relink-confirm.
             valid_witness = witness.read_bytes()
             with prep.connect(witness) as db:
                 row = db.execute("SELECT file,recording,path,device,inode,bytes,mtime,mtime_ns,ctime,ctime_ns,duration,"
@@ -212,23 +222,204 @@ def check_reviewed_relinks(exercise, *, differing):
                 assert witness.read_bytes() == rtrim_bytes
             witness.write_bytes(valid_witness)
             witness.chmod(0o600)
-            exercise(case, "play")
 
-            replace_media(path, path.stat())
-            exercise(case, "blocked")
+        # Reviewed playback relinks authorize playback without merging recording identities.
+        reconcile_reviewed = relink("reconcile-identities")
+        if differing:
+            assert reconcile_reviewed["checked"] == 0 and reconcile_reviewed["linked"] == 0, reconcile_reviewed
+        else:
+            # 01.flac was already unified via unmodified adoption witness; 02.mp3 is reviewed-only.
+            assert reconcile_reviewed["checked"] == 1 and reconcile_reviewed["linked"] == 0, reconcile_reviewed
+        exercise(case, "play", expect_unified=False)
+        if not differing:
+            # Replacing a file with different audio detaches the scanner recording on re-scan;
+            # the adopted occurrence stays blocked until a fresh review confirms the new capture,
+            # and confirming --include-differing must NEVER merge the different recording identity.
+            replace_with_different_audio(path)
             exercise(case, "scan")
-            refreshed = relink("relink-preview")
+            exercise(case, "blocked")
+            refreshed = relink("relink-preview", "--include-differing")
             assert refreshed["summary"]["eligible"] == 1 and refreshed["review_digest"] != digest, refreshed
-            assert relink("relink-confirm", refreshed["review_digest"])["confirmed"] == 1
-        exercise(case, "saved")
+            assert relink("relink-confirm", refreshed["review_digest"], "--include-differing")["confirmed"] == 1
+            reconcile_diff = relink("reconcile-identities")
+            assert reconcile_diff["linked"] == 0, reconcile_diff
+            exercise(case, "reconcile-reject-replacement")
+        exercise(case, "saved", expect_unified=False)
+
+
+def check_identity_reconciliation(exercise):
+    with LegacyCutover().fixture() as case:
+        media = case.data / "media"
+        flac_path = media / "01.flac"
+        mp3_path = media / "02.mp3"
+        flac_stamp = flac_path.stat()
+        mp3_stamp = mp3_path.stat()
+        while int(time.time()) <= int(max(flac_stamp.st_ctime, mp3_stamp.st_ctime)):
+            time.sleep(0.025)
+        scanned_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        orig_flac = prep.legacy_fixture.track(1)
+        orig_mp3 = prep.legacy_fixture.track(2)
+        with prep.connect(case.library) as db, db:
+            db.execute("INSERT INTO scan_roots(path,created_at) VALUES(?,datetime('now'))", (str(media),))
+            db.execute("UPDATE tracks SET path=?,parent_dir=?,file_size=?,file_mtime=?,scanned_at=?,"
+                       "metadata_scanned=1,duration_ms=NULL WHERE path=?",
+                       (str(flac_path), str(media), flac_stamp.st_size, int(flac_stamp.st_mtime), scanned_at, orig_flac))
+            db.execute("UPDATE tracks SET path=?,parent_dir=?,file_size=?,file_mtime=?,scanned_at=?,"
+                       "metadata_scanned=1,duration_ms=NULL WHERE path=?",
+                       (str(mp3_path), str(media), mp3_stamp.st_size, int(mp3_stamp.st_mtime), scanned_at, orig_mp3))
+            db.execute("UPDATE user_track_ratings SET track_path=? WHERE track_path=?", (str(flac_path), orig_flac))
+            db.execute("UPDATE user_track_flags SET track_path=? WHERE track_path=?", (str(mp3_path), orig_mp3))
+        with prep.connect(case.history) as db, db:
+            db.execute("UPDATE rating_events SET track_path=? WHERE track_path=?",
+                       (flac_path.as_uri(), prep.legacy_fixture.uri(1)))
+            db.execute("UPDATE rating_events SET track_path=? WHERE track_path=?",
+                       (mp3_path.as_uri(), prep.legacy_fixture.uri(2)))
+            db.execute("UPDATE listens SET path=? WHERE id=7", (str(mp3_path),))
+        with prep.connect(case.data / "playlists.sqlite") as db, db:
+            db.execute("UPDATE playlist_items SET track_path=? WHERE track_path=?", (str(mp3_path), orig_mp3))
+        with prep.connect(case.state / "state.sqlite") as db, db:
+            for key in ("queue.state", "queue.snapshots"):
+                (value,) = db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+                changed = value.replace(orig_mp3, str(mp3_path))
+                json.loads(changed)
+                db.execute("UPDATE settings SET value=? WHERE key=?", (changed, key))
+
+        def cli(*args, expected=0, env=None):
+            return json.loads(case.run_cli(*case.command, *args, expected=expected, env=env or case.selected()).stdout)
+
+        refused_legacy = cli("reconcile-identities", expected=2, env=case.env)
+        assert refused_legacy["schema"] == "muzaiten-legacy-identity-reconcile/1", refused_legacy
+        assert refused_legacy["code"] == "Unopened", refused_legacy
+
+        prepared = case.prepare("identity-reconcile")
+        case.cutover("confirm")
+        generation = case.data / "generations" / prepared["generation"]
+        witness = generation / "bridge-runtime/state/.legacy-playback.sqlite"
+        saved_witness = witness.read_bytes()
+        # Scan without the witness file first so reconciliation can be exercised explicitly via CLI.
+        witness.unlink()
+        exercise(case, "scan")
+        exercise(case, "blocked")
+        witness.write_bytes(saved_witness)
+        witness.chmod(0o600)
+
+        first = cli("reconcile-identities")
+        assert first == {
+            "schema": "muzaiten-legacy-identity-reconcile/1",
+            "checked": 2,
+            "matched": 2,
+            "already_linked": 0,
+            "linked": 2,
+            "skipped": 0,
+        }, first
+
+        core_db = generation / "core.sqlite"
+        with prep.connect(core_db) as db:
+            (frontier_after_first,) = db.execute("SELECT frontier FROM core_meta WHERE singleton=1").fetchone()
+
+        second = cli("reconcile-identities")
+        assert second == {
+            "schema": "muzaiten-legacy-identity-reconcile/1",
+            "checked": 2,
+            "matched": 2,
+            "already_linked": 2,
+            "linked": 0,
+            "skipped": 0,
+        }, second
+        with prep.connect(core_db) as db:
+            (frontier_after_second,) = db.execute("SELECT frontier FROM core_meta WHERE singleton=1").fetchone()
+        assert frontier_after_second == frontier_after_first, (frontier_after_first, frontier_after_second)
+
+        plain = case.run_cli(prep.CTL, "legacy-bridge", "reconcile-identities", env=case.selected()).stdout
+        assert all(text in plain for text in ("checked 2", "matched 2", "already linked 2", "linked 0")), plain
+
+        # Verify unified ratings, zero duplicates across Explorer/Search/Radio, single-file rating intents,
+        # and then retract 01.flac's same-as link via SplitRatingBinding.
+        exercise(case, "verify-unified")
+
+        # Retracted same-as link must never be overridden by CLI or runtime reconciliation.
+        after_split = cli("reconcile-identities")
+        assert after_split == {
+            "schema": "muzaiten-legacy-identity-reconcile/1",
+            "checked": 2,
+            "matched": 2,
+            "already_linked": 1,
+            "linked": 0,
+            "skipped": 1,
+        }, after_split
+        exercise(case, "verify-split")
+
+
+def check_reconciliation_fences_and_candidates(exercise):
+    with LegacyCutover().fixture() as case:
+        media = case.data / "media"
+        flac_path = media / "01.flac"
+        mp3_path = media / "02.mp3"
+        flac_stamp = flac_path.stat()
+        mp3_stamp = mp3_path.stat()
+        while int(time.time()) <= int(max(flac_stamp.st_ctime, mp3_stamp.st_ctime)):
+            time.sleep(0.025)
+        scanned_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        orig_flac = prep.legacy_fixture.track(1)
+        orig_mp3 = prep.legacy_fixture.track(2)
+        with prep.connect(case.library) as db, db:
+            db.execute("INSERT INTO scan_roots(path,created_at) VALUES(?,datetime('now'))", (str(media),))
+            db.execute("UPDATE tracks SET path=?,parent_dir=?,file_size=?,file_mtime=?,scanned_at=?,"
+                       "metadata_scanned=1,duration_ms=NULL WHERE path=?",
+                       (str(flac_path), str(media), flac_stamp.st_size, int(flac_stamp.st_mtime), scanned_at, orig_flac))
+            db.execute("UPDATE tracks SET path=?,parent_dir=?,file_size=?,file_mtime=?,scanned_at=?,"
+                       "metadata_scanned=1,duration_ms=NULL WHERE path=?",
+                       (str(mp3_path), str(media), mp3_stamp.st_size, int(mp3_stamp.st_mtime), scanned_at, orig_mp3))
+        with prep.connect(case.data / "playlists.sqlite") as db, db:
+            db.execute("UPDATE playlist_items SET track_path=? WHERE track_path=?", (str(mp3_path), orig_mp3))
+        with prep.connect(case.state / "state.sqlite") as db, db:
+            for key in ("queue.state", "queue.snapshots"):
+                (value,) = db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+                changed = value.replace(orig_mp3, str(mp3_path))
+                json.loads(changed)
+                db.execute("UPDATE settings SET value=? WHERE key=?", (changed, key))
+
+        prepared = case.prepare("reconcile-fences")
+        case.cutover("confirm")
+        generation = case.data / "generations" / prepared["generation"]
+        witness = generation / "bridge-runtime/state/.legacy-playback.sqlite"
+        saved_witness = witness.read_bytes()
+        witness.unlink()
+        exercise(case, "scan")
+        witness.write_bytes(saved_witness)
+        witness.chmod(0o600)
+
+        # Exercise stale frontier, standing candidate head, and concurrent disk witness change
+        # directly against writer admission.
+        exercise(case, "reconcile-fences")
+
+        # CLI reconcile-identities must skip both the candidate-blocked 01.flac and ctime-changed 02.mp3.
+        res = json.loads(case.run_cli(*case.command, "reconcile-identities", env=case.selected()).stdout)
+        assert res == {
+            "schema": "muzaiten-legacy-identity-reconcile/1",
+            "checked": 2,
+            "matched": 1,
+            "already_linked": 0,
+            "linked": 0,
+            "skipped": 2,
+        }, res
+
+        # Replacing 02.mp3 with different audio and rescanning produces a fresh scanner capture
+        # matching disk at the old path, while .legacy-playback.sqlite still holds the original
+        # adoption witness. Submitting the fresh replacement capture directly to writer admission
+        # must be rejected without admitting an alias.
+        replace_with_different_audio(mp3_path)
+        exercise(case, "scan")
+        exercise(case, "reconcile-reject-replacement")
 
 
 def run_case():
     caller = Path(sys.argv[1]).resolve()
 
-    def exercise(case, phase):
+    def exercise(case, phase, *, expect_unified=True):
         env = dict(case.selected(), MUZAITEN_BRIDGE_PLAYBACK_FIXTURE=str(case.root),
-                   MUZAITEN_BRIDGE_PLAYBACK_PHASE=phase)
+                   MUZAITEN_BRIDGE_PLAYBACK_PHASE=phase,
+                   MUZAITEN_BRIDGE_EXPECT_UNIFIED="1" if expect_unified else "0")
         case.run_cli(caller, env=env)
 
     with LegacyCutover().fixture() as case:
@@ -242,13 +433,11 @@ def run_case():
         assert not list(initial_state.glob(".legacy-playback.sqlite.stage*"))
         assert not (case.workspace / "legacy-bridge/cut").exists()
 
-        exercise(case, "scan")
-        exercise(case, "play")
-
         # Model an already adopted store created before playback witnesses were retained.
         generation = case.data / "generations" / prepared["generation"]
         witness = generation / "bridge-runtime/state/.legacy-playback.sqlite"
         witness.rename(case.workspace / "initial-playback-proof.sqlite")
+        exercise(case, "scan")
         exercise(case, "blocked")
         assert case.cutover("confirm")["replayed"]
         exercise(case, "play")
@@ -279,17 +468,28 @@ def run_case():
         assert case.cutover("resume")["replayed"]
         exercise(case, "play")
 
-        # Keep the original pathname, byte length, and exact mtime. The fresh scan must
-        # finish, but the substituted inode must remain unavailable to the old occurrence.
+    with LegacyCutover().fixture() as case:
+        # Keep the original pathname, byte length, and exact mtime, substituting a new inode
+        # before scanning. The scan must finish, but the substituted inode must neither be
+        # aliased by reconciliation nor become available to the adopted occurrence.
+        path, stamp = use_real_media(case)
+        prepared = case.prepare("substituted-inode")
+        case.cutover("confirm")
+        generation = case.data / "generations" / prepared["generation"]
+        witness = generation / "bridge-runtime/state/.legacy-playback.sqlite"
         replace_media(path, stamp)
         exercise(case, "scan")
         exercise(case, "blocked")
+        reconcile = json.loads(case.run_cli(*case.command, "reconcile-identities", env=case.selected()).stdout)
+        assert reconcile["linked"] == 0 and reconcile["skipped"] >= 1, reconcile
         witness.rename(case.workspace / "replayed-playback-proof.sqlite")
         assert case.cutover("confirm")["replayed"]
         exercise(case, "blocked")
 
     check_reviewed_relinks(exercise, differing=False)
     check_reviewed_relinks(exercise, differing=True)
+    check_identity_reconciliation(exercise)
+    check_reconciliation_fences_and_candidates(exercise)
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@
 #include <sqlite3.h>
 #include <type_traits>
 
-namespace muzaiten::domain { struct AdmitCatalogue; }
+namespace muzaiten::domain { struct AdmitCatalogue; struct ReconcileLegacyIdentities; }
 
 namespace muzaiten::domain::detail {
 
@@ -183,6 +183,14 @@ CoreInstallation readInstallation(const Database &db);
 CatalogueCommit acceptBatch(const Database &db, const AdmitCatalogue &batch,
     const std::function<bool()> &cancelled);
 CatalogueCommit acceptCatalogue(const Database &db, const CatalogueBatch &batch,
+    const std::function<bool()> &cancelled);
+struct LegacyReconciliationContext {
+    std::filesystem::path witnessDbPath;
+    std::filesystem::path rootsDbPath;
+};
+
+StorePaths::LibraryRootsLock verifyLegacyIdentityProofs(const Database &db,
+    const ReconcileLegacyIdentities &command, const LegacyReconciliationContext &context,
     const std::function<bool()> &cancelled);
 
 }

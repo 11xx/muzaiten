@@ -1,5 +1,7 @@
 #include "domain/DomainCommands.h"
 
+#include "app/StorePathChecks.h"
+#include "core/ScanReadWitness.h"
 #include "domain/CoreViewsInternal.h"
 #include "domain/CorePlaylists.h"
 #include "domain/FileCapturesSql.h"
@@ -16,14 +18,51 @@
 
 #include <QCryptographicHash>
 #include <QDateTime>
+#include <QFile>
+#include <QUrl>
 #include <QtEndian>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <fcntl.h>
 #include <limits>
+#include <linux/openat2.h>
 #include <map>
+#include <mutex>
 #include <set>
+#include <span>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#include <utility>
 
 namespace muzaiten::domain {
+namespace {
+std::mutex g_legacyIdentityCommitHookMutex;
+LegacyIdentityCommitHook g_legacyIdentityCommitHook;
+std::atomic_bool g_hasLegacyIdentityCommitHook{false};
+
+void invokeLegacyIdentityCommitHook(LegacyIdentityCommitStage stage)
+{
+    if (!g_hasLegacyIdentityCommitHook.load(std::memory_order_acquire)) return;
+    LegacyIdentityCommitHook hook;
+    {
+        std::lock_guard<std::mutex> guard(g_legacyIdentityCommitHookMutex);
+        hook = g_legacyIdentityCommitHook;
+    }
+    if (hook) hook(stage);
+}
+}
+
+LegacyIdentityCommitHook setLegacyIdentityCommitHookForTesting(LegacyIdentityCommitHook hook)
+{
+    std::lock_guard<std::mutex> guard(g_legacyIdentityCommitHookMutex);
+    auto previous = std::exchange(g_legacyIdentityCommitHook, std::move(hook));
+    g_hasLegacyIdentityCommitHook.store(static_cast<bool>(g_legacyIdentityCommitHook), std::memory_order_release);
+    return previous;
+}
+
 std::string_view radioAnnotationKind(RadioAnnotation key)
 {
     switch (key) {
@@ -298,7 +337,7 @@ CoreCommandOutcome readHeldEdit(const Database &db, RowId editId, const EditGrou
 enum class HashedAct : std::uint8_t { Observation = 1, FileScan = 2, FilePlacements = 3, RereadPlacements = 4,
     FileCapture = 5, DeferCapture = 6, FinishScan = 7, FileBindings = 8, FileContent = 9, CompleteBindingWalk = 10, BindingRestore = 11,
     LocalRating = 12, RatingIntent = 13, RatingDifference = 14, RatingSplit = 15, Playlist = 16, Queue = 17, RadioAnnotation = 18, ProposeListingLink = 19,
-    FileRootCapture = 20, RootFilePlacements = 21, RootRereadPlacements = 22 };
+    FileRootCapture = 20, RootFilePlacements = 21, RootRereadPlacements = 22, ReconcileLegacyIdentities = 23 };
 
 class CommandFingerprint {
 public:
@@ -811,6 +850,454 @@ CoreCommandOutcome proposeListingLink(const Database &db, const ProposeListingLi
     return outcome;
 }
 
+std::optional<ScanReadWitness> directDiskWitness(const std::string &path)
+{
+    const open_how how{O_PATH | O_CLOEXEC, 0, RESOLVE_NO_SYMLINKS};
+    const int fd = static_cast<int>(syscall(SYS_openat2, AT_FDCWD, path.c_str(), &how, sizeof how));
+    if (fd < 0) return {};
+    struct stat info{};
+    const auto witness = ::fstat(fd, &info) == 0 ? scanReadWitness(info) : std::nullopt;
+    ::close(fd);
+    return witness;
+}
+
+bool directRootMatches(const std::string &rootPath, std::string_view expectedDevice, std::string_view expectedInode)
+{
+    const open_how how{O_PATH | O_DIRECTORY | O_CLOEXEC, 0, RESOLVE_NO_SYMLINKS};
+    const int fd = static_cast<int>(syscall(SYS_openat2, AT_FDCWD, rootPath.c_str(), &how, sizeof how));
+    if (fd < 0) return false;
+    struct stat info{};
+    const bool ok = ::fstat(fd, &info) == 0 && S_ISDIR(info.st_mode)
+        && (expectedDevice.empty() || std::to_string(static_cast<std::uint64_t>(info.st_dev)) == expectedDevice)
+        && (expectedInode.empty() || std::to_string(static_cast<std::uint64_t>(info.st_ino)) == expectedInode);
+    ::close(fd);
+    return ok;
+}
+
+bool pathWithinRoots(std::string_view path, const std::vector<std::string> &roots)
+{
+    return std::ranges::any_of(roots, [&](const std::string &root) {
+        return path.starts_with(root == "/" ? std::string("/") : root + '/');
+    });
+}
+
+std::string localFileLocator(std::string_view path)
+{
+    return QUrl::fromLocalFile(QString::fromUtf8(path.data(), static_cast<qsizetype>(path.size())))
+        .toEncoded().toStdString();
+}
+
+std::vector<std::string> readLiveEnabledRoots(const std::filesystem::path &path)
+{
+    const std::string rootsDatabasePath = path.native();
+    checkScanPath(rootsDatabasePath, true);
+    const auto wal = path.native() + "-wal";
+    const auto shm = path.native() + "-shm";
+    const auto journal = path.native() + "-journal";
+    if (StorePaths::privateFile(journal))
+        fail(CoreErrorCode::StaleRevision, "Enabled library roots database is updating");
+
+    const auto walInfo = StorePaths::privateFile(wal);
+    const auto shmInfo = StorePaths::privateFile(shm);
+    std::vector<std::string> roots;
+    constexpr auto select = "SELECT path FROM scan_roots WHERE library_enabled=1 ORDER BY path";
+    if (shmInfo || (walInfo && walInfo->st_size > 0)) {
+        if (!shmInfo)
+            fail(CoreErrorCode::Busy, "Enabled library roots database requires WAL recovery");
+        const Database config(path, false, true);
+        Query enabled(config, select);
+        while (enabled.next()) roots.emplace_back(enabled.text(0));
+    } else {
+        const auto before = directDiskWitness(rootsDatabasePath);
+        if (!before)
+            fail(CoreErrorCode::StaleRevision, "Enabled library roots database is unavailable");
+        const auto uri = QUrl::fromLocalFile(QFile::decodeName(rootsDatabasePath.c_str())).toEncoded() + "?immutable=1";
+        sqlite3 *raw = nullptr;
+        const int opened = sqlite3_open_v2(
+            uri.constData(), &raw, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOFOLLOW, nullptr);
+        const std::unique_ptr<sqlite3, decltype(&sqlite3_close_v2)> config(raw, sqlite3_close_v2);
+        if (opened != SQLITE_OK
+            || sqlite3_db_config(config.get(), SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, nullptr) != SQLITE_OK
+            || sqlite3_exec(config.get(), select, [](void *output, int, char **row, char **) {
+                if (row[0]) static_cast<std::vector<std::string> *>(output)->emplace_back(row[0]);
+                return 0;
+            }, &roots, nullptr) != SQLITE_OK)
+            fail(CoreErrorCode::StaleRevision, "Cannot read live enabled library roots");
+        const auto afterWal = StorePaths::privateFile(wal);
+        if (directDiskWitness(rootsDatabasePath) != before
+            || (afterWal && afterWal->st_size > 0)
+            || StorePaths::privateFile(journal))
+            fail(CoreErrorCode::StaleRevision, "Enabled library roots changed during reconciliation");
+    }
+    std::ranges::sort(roots);
+    const auto dup = std::ranges::unique(roots);
+    roots.erase(dup.begin(), dup.end());
+    return roots;
+}
+
+void verifyLiveEnabledRoots(const std::filesystem::path &rootsDatabasePath, const ReconcileLegacyIdentities &command)
+{
+    if (rootsDatabasePath.empty())
+        fail(CoreErrorCode::Rejected, "Missing authoritative enabled library roots database");
+    const auto liveRoots = readLiveEnabledRoots(rootsDatabasePath);
+    for (const auto &proof : command.links) {
+        if (!pathWithinRoots(proof.path, liveRoots))
+            fail(CoreErrorCode::StaleRevision, "Legacy identity file is no longer under an enabled library root");
+    }
+}
+
+constexpr RowId legacyWitnessApplicationId = 1297763408; // MZLP
+
+struct WitnessColumnSpec {
+    std::string_view name;
+    std::string_view type;
+    RowId pk;
+};
+
+constexpr std::array<WitnessColumnSpec, 11> originalWitnessColumns{{
+    {"file", "TEXT", 1},
+    {"recording", "TEXT", 2},
+    {"path", "TEXT", 0},
+    {"device", "TEXT", 0},
+    {"inode", "TEXT", 0},
+    {"bytes", "INTEGER", 0},
+    {"mtime", "INTEGER", 0},
+    {"mtime_ns", "INTEGER", 0},
+    {"ctime", "INTEGER", 0},
+    {"ctime_ns", "INTEGER", 0},
+    {"duration", "INTEGER", 0},
+}};
+
+constexpr std::string_view originalWitnessTableDdl =
+    "CREATE TABLE witness(file TEXT NOT NULL,recording TEXT NOT NULL,path TEXT NOT NULL,"
+    "device TEXT NOT NULL,inode TEXT NOT NULL,bytes INTEGER NOT NULL,mtime INTEGER NOT NULL,"
+    "mtime_ns INTEGER NOT NULL,ctime INTEGER NOT NULL,ctime_ns INTEGER NOT NULL,duration INTEGER NOT NULL,"
+    "PRIMARY KEY(file,recording)) WITHOUT ROWID";
+
+bool equalAsciiIgnoreCase(std::string_view a, std::string_view b)
+{
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const auto lower = [](unsigned char c) {
+            return c >= 'A' && c <= 'Z' ? static_cast<unsigned char>(c - 'A' + 'a') : c;
+        };
+        if (lower(static_cast<unsigned char>(a[i])) != lower(static_cast<unsigned char>(b[i]))) return false;
+    }
+    return true;
+}
+
+std::optional<std::string> normalizeWitnessDdl(std::string_view sql)
+{
+    std::string out;
+    out.reserve(sql.size());
+    bool pendingSpace = false;
+    for (const char ch : sql) {
+        const auto byte = static_cast<unsigned char>(ch);
+        if (byte == 0) return std::nullopt;
+        if (byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r' || byte == '\f' || byte == '\v') {
+            if (!out.empty() && out.back() != '(' && out.back() != ',') pendingSpace = true;
+            continue;
+        }
+        if (byte == '(' || byte == ',' || byte == ')') {
+            pendingSpace = false;
+        } else if (pendingSpace) {
+            out.push_back(' ');
+            pendingSpace = false;
+        }
+        out.push_back(ch);
+    }
+    return out;
+}
+
+std::unique_ptr<Database> openOriginalAdoptionWitness(const std::filesystem::path &witnessDbPath)
+{
+    if (witnessDbPath.empty())
+        fail(CoreErrorCode::Rejected, "Legacy adoption playback witness database is unavailable");
+    const auto info = StorePaths::privateFile(witnessDbPath);
+    if (!info)
+        fail(CoreErrorCode::Rejected, "Legacy adoption playback witness database is unavailable");
+    if (info->st_mode & 077)
+        fail(CoreErrorCode::UnsafePath, "Playback witness database must be private");
+    for (const auto *suffix : {"-journal", "-wal", "-shm"}) {
+        const auto sidecar = StorePaths::privateFile(witnessDbPath.native() + suffix);
+        if (sidecar && (sidecar->st_mode & 077))
+            fail(CoreErrorCode::UnsafePath, "Playback witness database must be private");
+    }
+    auto witnessDb = std::make_unique<Database>(witnessDbPath, false, true);
+    if (pragma(*witnessDb, "PRAGMA application_id") != legacyWitnessApplicationId)
+        fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+    return witnessDb;
+}
+
+void validateOriginalAdoptionWitnessSchema(const Database &witnessDb)
+{
+    Query unexpected(witnessDb, R"(SELECT 1 FROM sqlite_master
+        WHERE NOT (type='table' AND (name IN ('witness','reviewed_witness') OR name GLOB 'sqlite_stat[1-4]')))");
+    if (unexpected.next())
+        fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+
+    Query ddl(witnessDb, "SELECT sql FROM sqlite_master WHERE type='table' AND name='witness'");
+    if (!ddl.next() || ddl.null(0))
+        fail(CoreErrorCode::Rejected, "Original legacy adoption witness table is absent");
+    const auto normalized = normalizeWitnessDdl(ddl.text(0));
+    if (!normalized || !equalAsciiIgnoreCase(*normalized, originalWitnessTableDdl))
+        fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+
+    {
+        constexpr std::string_view rowidProbe = "SELECT _rowid_ FROM witness LIMIT 0";
+        sqlite3_stmt *raw = nullptr;
+        const int status = sqlite3_prepare_v2(witnessDb.get(), rowidProbe.data(),
+            static_cast<int>(rowidProbe.size()), &raw, nullptr);
+        const std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> statement(raw, sqlite3_finalize);
+        if (status == SQLITE_OK)
+            fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+        if ((status & 0xff) != SQLITE_ERROR) witnessDb.check(status);
+    }
+
+    Query columns(witnessDb, "PRAGMA table_xinfo(witness)");
+    std::size_t index = 0;
+    while (columns.next()) {
+        if (index >= originalWitnessColumns.size())
+            fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+        const auto &spec = originalWitnessColumns[index];
+        if (columns.integer(0) != static_cast<RowId>(index)
+            || columns.text(1) != spec.name
+            || !equalAsciiIgnoreCase(columns.text(2), spec.type)
+            || columns.integer(3) != 1
+            || !columns.null(4)
+            || columns.integer(5) != spec.pk
+            || columns.integer(6) != 0)
+            fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+        ++index;
+    }
+    if (index != originalWitnessColumns.size())
+        fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+
+    if (Query(witnessDb, "PRAGMA foreign_key_list(witness)").next())
+        fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+
+    Query indexes(witnessDb, "PRAGMA index_list(witness)");
+    if (!indexes.next())
+        fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+    const auto indexName = std::string(indexes.text(1));
+    const bool validPrimaryIndex = indexes.integer(2) == 1 && indexes.text(3) == "pk" && indexes.integer(4) == 0
+        && !indexName.empty()
+        && indexName.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_") == std::string::npos;
+    if (!validPrimaryIndex || indexes.next())
+        fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+
+    Query keyInfo(witnessDb, "PRAGMA index_xinfo(\"" + indexName + "\")");
+    int keyColumns = 0;
+    while (keyInfo.next()) {
+        if (keyInfo.integer(5) == 0) continue;
+        if ((keyColumns == 0 && (keyInfo.integer(0) != 0 || keyInfo.integer(1) != 0
+                || keyInfo.text(2) != "file" || keyInfo.integer(3) != 0 || keyInfo.text(4) != "BINARY"))
+            || (keyColumns == 1 && (keyInfo.integer(0) != 1 || keyInfo.integer(1) != 1
+                || keyInfo.text(2) != "recording" || keyInfo.integer(3) != 0 || keyInfo.text(4) != "BINARY"))
+            || keyColumns >= 2)
+            fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+        ++keyColumns;
+    }
+    if (keyColumns != 2)
+        fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
+}
+
+void verifyOriginalAdoptionWitnessRow(const Database &witnessDb, const LegacyIdentityLinkProof &proof)
+{
+    if (proof.witnessDurationMs < 0)
+        fail(CoreErrorCode::Rejected, "Invalid legacy identity witness duration");
+    Query row(witnessDb,
+        "SELECT path,device,inode,ctime,ctime_ns,bytes,mtime,mtime_ns,duration "
+        "FROM witness WHERE file=?1 AND recording=?2",
+        proof.legacyFile, proof.legacyRecording);
+    if (!row.next())
+        fail(CoreErrorCode::Rejected, "Legacy identity proof has no matching original adoption witness");
+    if (row.text(0) != proof.path)
+        fail(CoreErrorCode::Rejected, "Legacy identity proof path disagrees with original adoption witness");
+    const RowId witnessBytes = row.integer(5);
+    const RowId witnessMtime = row.integer(6);
+    const RowId witnessMtimeNs = row.integer(7);
+    const RowId witnessDuration = row.integer(8);
+    if (witnessBytes <= 0 || witnessMtimeNs < 0 || witnessMtimeNs >= 1000000000 || witnessDuration < 0)
+        fail(CoreErrorCode::Rejected, "Original legacy adoption witness row is invalid");
+    const auto expectedWitness = readNativeCapture(
+        row, 1, {witnessBytes, witnessMtime, static_cast<int>(witnessMtimeNs)});
+    if (!expectedWitness || *expectedWitness != proof.witness)
+        fail(CoreErrorCode::Rejected, "Legacy identity proof witness disagrees with original adoption witness");
+    if (proof.witnessDurationMs != witnessDuration)
+        fail(CoreErrorCode::Rejected, "Legacy identity proof duration disagrees with original adoption witness");
+}
+
+void verifyLegacyProofLocationAndDisk(const Database &db, const std::vector<std::string> &enabledRoots,
+    const LegacyIdentityLinkProof &proof)
+{
+    if (!pathWithinRoots(proof.path, enabledRoots))
+        fail(CoreErrorCode::StaleRevision, "Legacy identity file is no longer under an enabled library root");
+    if (directDiskWitness(proof.path) != proof.witness)
+        fail(CoreErrorCode::StaleRevision, "Legacy identity media witness changed before commit");
+    Query rootInfo(db, R"(SELECT r.absolute_path,w.root_device,w.root_inode
+        FROM identity i
+        JOIN ops_file_placement p ON p.file_rid=i.rid
+        JOIN ops_file_root r ON r.root=p.root
+        JOIN ops_file_capture c ON c.file_rid=p.file_rid
+        LEFT JOIN ops_binding_content w ON w.file_rid=c.file_rid AND w.version=c.version
+        WHERE i.public_id=?1)", proof.scannerFile);
+    if (!rootInfo.next())
+        fail(CoreErrorCode::StaleRevision, "Legacy identity scanner placement vanished before commit");
+    const std::string rootPath(rootInfo.text(0));
+    const std::string_view rootDev = rootInfo.null(1) ? std::string_view{} : rootInfo.text(1);
+    const std::string_view rootIno = rootInfo.null(2) ? std::string_view{} : rootInfo.text(2);
+    if (!directRootMatches(rootPath, rootDev, rootIno))
+        fail(CoreErrorCode::StaleRevision, "Legacy identity scan root changed before commit");
+}
+
+CoreCommandOutcome admitLegacyIdentityReconciliation(const Database &db, const ReconcileLegacyIdentities &command,
+    const LegacyReconciliationContext *context, const std::function<bool()> &cancelled, CatalogueCommit &commit)
+{
+    if (!context)
+        fail(CoreErrorCode::Rejected, "Legacy identity reconciliation requires an adopted generation");
+    if (command.enabledRoots.empty() || command.enabledRoots.size() > maxBindingRoots
+        || command.links.empty() || command.links.size() > CatalogueBatch::maxRecords || command.at < 0)
+        fail(CoreErrorCode::Rejected, "Invalid legacy identity reconciliation batch");
+    for (const auto &root : command.enabledRoots) checkScanPath(root, true);
+    {
+        const auto initialRootsLock = StorePaths::lockLibraryRoots(context->rootsDbPath);
+        verifyLiveEnabledRoots(context->rootsDbPath, command);
+    }
+
+    const auto witnessDb = openOriginalAdoptionWitness(context->witnessDbPath);
+    const Transaction witnessSnapshot(*witnessDb, false);
+    validateOriginalAdoptionWitnessSchema(*witnessDb);
+
+    const auto installation = readInstallation(db);
+    GraphBudget budget(cancelled);
+    std::set<std::pair<std::string, std::string>> plannedPairs;
+    std::vector<Bytes> bodies;
+    std::vector<std::string> linkIds;
+    bodies.reserve(command.links.size());
+    linkIds.reserve(command.links.size());
+
+    for (const auto &proof : command.links) {
+        checkCancelled(cancelled);
+        checkIdentity(proof.legacyFile, "file");
+        checkIdentity(proof.legacyRecording, "recording");
+        checkIdentity(proof.scannerFile, "file");
+        checkIdentity(proof.scannerRecording, "recording");
+        checkIdentity(proof.captureEvidence, "evidence");
+        checkScanPath(proof.path, true);
+        if (proof.legacyFile == proof.scannerFile || proof.legacyRecording == proof.scannerRecording
+            || !proof.witness.signature.mtimeNanoseconds)
+            fail(CoreErrorCode::Rejected, "Invalid legacy identity link proof");
+
+        verifyOriginalAdoptionWitnessRow(*witnessDb, proof);
+        verifyLegacyProofLocationAndDisk(db, command.enabledRoots, proof);
+
+        // Verify the unmanaged bridged legacy file, its locator, and its accepted binding.
+        Query legacyFile(db, R"(SELECT r.body,
+                EXISTS(SELECT 1 FROM ops_file_placement p WHERE p.file_rid=e.rid)
+            FROM identity i JOIN entity e ON e.rid=i.rid JOIN record r ON r.rid=e.rid
+            WHERE i.public_id=?1 AND e.kind='file')", proof.legacyFile);
+        if (!legacyFile.next() || legacyFile.integer(1) != 0
+            || textMember(decodeRecord(legacyFile.bytes(0)), "locator") != localFileLocator(proof.path))
+            fail(CoreErrorCode::StaleRevision, "Legacy file locator or placement changed");
+        const auto legacyBinding = readLinkHeads(db, {proof.legacyFile, "file-of", EntityTarget{proof.legacyRecording}}, {});
+        if (legacyBinding.state != LinkState::Accepted || legacyBinding.negative)
+            fail(CoreErrorCode::StaleRevision, "Legacy file binding is no longer accepted");
+
+        // Verify the current scanner placement, capture evidence, native witness, and binding.
+        Query capture(db, R"(SELECT r.absolute_path,p.relative_path,p.present,p.pending,
+                c.recording,c.evidence,c.byte_size,c.mtime_seconds,c.mtime_nanoseconds,
+                c.comparable,c.archive_size,
+                w.file_device,w.file_inode,w.ctime_seconds,w.ctime_nanoseconds,
+                NOT EXISTS(SELECT 1 FROM ops_file_root_unavailable u WHERE u.root=r.root),
+                NOT EXISTS(SELECT 1 FROM ops_file_failure f WHERE f.file_rid=p.file_rid AND f.version=p.version),
+                (c.byte_size=p.byte_size AND c.mtime_seconds=p.mtime_seconds AND c.mtime_nanoseconds IS p.mtime_nanoseconds)
+            FROM identity i
+            JOIN ops_file_placement p ON p.file_rid=i.rid
+            JOIN ops_file_root r ON r.root=p.root
+            JOIN ops_file_capture c ON c.file_rid=p.file_rid
+            JOIN ops_binding_content w ON w.file_rid=c.file_rid AND w.version=c.version
+            WHERE i.public_id=?1)", proof.scannerFile);
+        if (!capture.next() || !capture.integer(2) || capture.integer(3) || !capture.integer(15)
+            || !capture.integer(16) || !capture.integer(17) || capture.integer(10) <= 0)
+            fail(CoreErrorCode::StaleRevision, "Scanner file placement or capture is not current");
+        std::string placedPath(capture.text(0));
+        if (placedPath != "/") placedPath += '/';
+        placedPath += capture.text(1);
+        if (placedPath != proof.path || capture.text(4) != proof.scannerRecording || capture.text(5) != proof.captureEvidence)
+            fail(CoreErrorCode::StaleRevision, "Scanner capture no longer matches reconciliation proof");
+        const auto capturedWitness = readNativeCapture(capture, 11,
+            {capture.integer(6), capture.integer(7), static_cast<int>(capture.integer(8))});
+        if (!capturedWitness || *capturedWitness != proof.witness)
+            fail(CoreErrorCode::StaleRevision, "Scanner capture witness no longer matches disk");
+        if (proof.witnessDurationMs > 0) {
+            const auto comparable = capture.bytes(9);
+            const auto measurements = comparable.empty() ? Value{} : decodeRecord(comparable);
+            const auto *duration = get<std::uint64_t>(member(measurements, "duration"));
+            const RowId captureDuration = duration ? static_cast<RowId>(*duration) : 0;
+            if (captureDuration <= 0
+                || std::max<RowId>(proof.witnessDurationMs, captureDuration)
+                    - std::min<RowId>(proof.witnessDurationMs, captureDuration) > 50)
+                fail(CoreErrorCode::StaleRevision, "Scanner capture duration disagrees with adoption witness");
+        }
+        const auto scannerBinding = readLinkHeads(db, {proof.scannerFile, "file-of", EntityTarget{proof.scannerRecording}}, {});
+        if (scannerBinding.state != LinkState::Accepted || scannerBinding.negative)
+            fail(CoreErrorCode::StaleRevision, "Scanner file binding is no longer accepted");
+        if (!Query(db, R"(SELECT 1 FROM identity i JOIN evidence e ON e.rid=i.rid WHERE i.public_id=?1)",
+                proof.captureEvidence).next())
+            fail(CoreErrorCode::StaleRevision, "Scanner capture evidence is missing");
+
+        // Ensure neither recording pair is already linked nor has any standing head
+        // (including candidate, rejected, retracted, or conflicted) in either direction.
+        const auto [first, second] = std::minmax(proof.scannerRecording, proof.legacyRecording);
+        if (!plannedPairs.emplace(first, second).second)
+            fail(CoreErrorCode::Rejected, "Duplicate recording pair in legacy identity batch");
+        const auto group = readCanonical(db, AliasRelation::SameAs, first, GraphTrust{}, budget);
+        if (std::ranges::binary_search(group.members, second))
+            fail(CoreErrorCode::StaleRevision, "Legacy identity pair is already unified");
+        const auto forward = readLinkHeads(db, {first, "same-as", EntityTarget{second}}, {});
+        const auto reverse = readLinkHeads(db, {second, "same-as", EntityTarget{first}}, {});
+        if (!forward.heads.ids.empty() || forward.negative || forward.state != LinkState::Inactive
+            || !reverse.heads.ids.empty() || reverse.negative || reverse.state != LinkState::Inactive)
+            fail(CoreErrorCode::StaleRevision, "Standing same-as link heads block legacy identity reconciliation");
+
+        const auto linkId = mintUnused(db, "link");
+        auto body = object();
+        for (const auto &[field, value] : {std::pair{"id", std::string_view(linkId)},
+                 {"origin", std::string_view(installation.writerOrigin)},
+                 {"from", std::string_view(first)},
+                 {"to", std::string_view(second)},
+                 {"relation", std::string_view("same-as")},
+                 {"rule", legacyAdoptionIdentityRule},
+                 {"state", std::string_view("accepted")}}) {
+            setMember(body, field, stringValue(value));
+        }
+        setMember(body, "at", Value{static_cast<std::uint64_t>(command.at)});
+        setMember(body, "supersedes", Value{Value::Array{}});
+        Value::Array cites;
+        cites.push_back(stringValue(proof.captureEvidence));
+        setMember(body, "cites", Value{std::move(cites)});
+        checkRecordShape(Link, body, Carrier::Mlb, ValueProfile::Muzaiten);
+        checkSemanticRecord(Link, body);
+        bodies.push_back(encodeRecord(body));
+        linkIds.push_back(linkId);
+    }
+
+    std::vector<CatalogueRecord> records;
+    records.reserve(bodies.size());
+    for (const auto &raw : bodies) records.push_back({Link, raw});
+    commit = acceptCatalogue(db, {{Carrier::Mlb, installation.writerOrigin, {}, {}}, records}, cancelled);
+
+    for (const auto &[first, second] : plannedPairs) {
+        const auto heads = readLinkHeads(db, {first, "same-as", EntityTarget{second}}, {});
+        const auto unified = readCanonical(db, AliasRelation::SameAs, first, GraphTrust{}, budget);
+        if (heads.state != LinkState::Accepted || heads.negative
+            || !std::ranges::binary_search(unified.members, second))
+            fail(CoreErrorCode::StaleRevision, "Admitted legacy identity link did not unify recordings");
+    }
+    return {commit.frontier, commit.changed, false, std::move(linkIds)};
+}
+
 bool reachesReceipt(const Database &db, const EditGroup &group, const std::vector<std::string> &ids,
     GraphBudget &budget)
 {
@@ -828,9 +1315,29 @@ bool reachesReceipt(const Database &db, const EditGroup &group, const std::vecto
 
 }
 
+StorePaths::LibraryRootsLock verifyLegacyIdentityProofs(const Database &db,
+    const ReconcileLegacyIdentities &command, const LegacyReconciliationContext &context,
+    const std::function<bool()> &cancelled)
+{
+    checkCancelled(cancelled);
+    invokeLegacyIdentityCommitHook(LegacyIdentityCommitStage::BeforeRootsLock);
+    checkCancelled(cancelled);
+    auto rootsLock = StorePaths::lockLibraryRoots(context.rootsDbPath);
+    checkCancelled(cancelled);
+    for (const auto &proof : command.links) {
+        checkCancelled(cancelled);
+        verifyLegacyProofLocationAndDisk(db, command.enabledRoots, proof);
+    }
+    verifyLiveEnabledRoots(context.rootsDbPath, command);
+    invokeLegacyIdentityCommitHook(LegacyIdentityCommitStage::AfterVerification);
+    checkCancelled(cancelled);
+    return rootsLock;
+}
+
 CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &command,
     const std::function<bool()> &cancelled, bool &invalidated,
-    const std::function<void(Transaction &, const CatalogueCommit &)> &commitSources)
+    const std::function<void(Transaction &, const CatalogueCommit &)> &commitSources,
+    const LegacyReconciliationContext *reconcileContext)
 {
     if (command.id.empty() || command.id.size() > 128)
         fail(CoreErrorCode::Rejected, "Invalid Core command ID");
@@ -858,6 +1365,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
     const auto *bindings = std::get_if<ApplyFileBindings>(&command.body);
     const auto *restore = std::get_if<StageFileBindingRestore>(&command.body);
     const auto *proposeLink = std::get_if<ProposeListingLink>(&command.body);
+    const auto *reconcile = std::get_if<ReconcileLegacyIdentities>(&command.body);
     const std::string_view kind = edit ? "annotation" : trust ? "trust" : "catalogue";
 
     auto act = object();
@@ -1043,6 +1551,26 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         hash.add(command.expectedFrontier.has_value());
         if (command.expectedFrontier) hash.add(*command.expectedFrontier);
         body = hash.result(HashedAct::ProposeListingLink);
+    } else if (reconcile) {
+        CommandFingerprint hash;
+        hash.add(command.expectedFrontier.has_value());
+        if (command.expectedFrontier) hash.add(*command.expectedFrontier);
+        hash.add(static_cast<std::uint64_t>(reconcile->at));
+        hash.add(reconcile->enabledRoots.size());
+        for (const auto &root : reconcile->enabledRoots) hash.add(QByteArrayView(root));
+        hash.add(reconcile->links.size());
+        for (const auto &proof : reconcile->links) {
+            for (const auto *part : {&proof.legacyFile, &proof.legacyRecording, &proof.scannerFile,
+                     &proof.scannerRecording, &proof.captureEvidence, &proof.path})
+                hash.add(QByteArrayView(*part));
+            addSignature(hash, proof.witness.signature);
+            hash.add(proof.witness.device);
+            hash.add(proof.witness.inode);
+            hash.add(static_cast<std::uint64_t>(proof.witness.ctimeSeconds));
+            hash.add(static_cast<std::uint64_t>(proof.witness.ctimeNanoseconds));
+            hash.add(static_cast<std::uint64_t>(proof.witnessDurationMs));
+        }
+        body = hash.result(HashedAct::ReconcileLegacyIdentities);
     } else {
         if (trust->decision != UserTrust::Grant && trust->decision != UserTrust::Revoke)
             fail(CoreErrorCode::Rejected, "Invalid Core trust decision");
@@ -1157,6 +1685,8 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         outcome = stageBindingRestore(db, *restore);
     } else if (proposeLink) {
         outcome = proposeListingLink(db, *proposeLink, cancelled, commit);
+    } else if (reconcile) {
+        outcome = admitLegacyIdentityReconciliation(db, *reconcile, reconcileContext, cancelled, commit);
     } else {
         commit = changeUserTrust(db, trust->origin, trust->decision, cancelled);
         outcome = {commit.frontier, commit.changed, false, {}};
@@ -1168,14 +1698,14 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
             return textMember(decoded, "kind") == "rating-context/1";
         });
     if (!bindings) {
-        if ((batch && !ratingContextOnly) || observation || trust || capture || split || proposeLink)
+        if ((batch && !ratingContextOnly) || observation || trust || capture || split || proposeLink || reconcile)
             queueBindingChanges(db, commit.invalidation);
         if (placements)
             for (const auto &file : commit.changedLocalFiles) queueBindingFile(db, file);
     }
     outcome.catalogueChanged = capture || defer || commit.changedFileRoot
         || ((placements || bindings) && outcome.changed)
-        || ((radio || split || (batch && !ratingContextOnly) || trust || observation || proposeLink) && commit.changed);
+        || ((radio || split || (batch && !ratingContextOnly) || trust || observation || proposeLink || reconcile) && commit.changed);
     if (outcome.catalogueChanged)
         db.exec("UPDATE ops_catalogue_revision SET revision=revision+1 WHERE singleton=1");
     const auto result = encodeOutcome(outcome);

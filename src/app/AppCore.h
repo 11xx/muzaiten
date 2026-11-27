@@ -3,7 +3,9 @@
 #include "app/StoreGeneration.h"
 
 #include "app/RadioPreparation.h"
+#include "core/ScanRoot.h"
 #include "core/Track.h"
+#include "domain/DomainCoordinator.h"
 #include "domain/PortableCommands.h"
 #include "playback/PlaybackTypes.h"
 #include "reco/RadioProfile.h"
@@ -107,6 +109,17 @@ public:
     HistoryWriter *historyWriter() const { return m_historyWriter; }
     void beginShutdown(std::function<void(bool)> done,
                        std::chrono::milliseconds budget = std::chrono::milliseconds(5000));
+    void scheduleLegacyIdentityReconciliation();
+    void beginLibraryRootsUpdate(std::function<void()> ready);
+    void endLibraryRootsUpdate(std::optional<QVector<ScanRoot>> updated = std::nullopt);
+    bool libraryRootsUpdateActive() const
+    {
+        return m_libraryRootsUpdating.load(std::memory_order_acquire);
+    }
+    bool legacyIdentityReconciliationIdle() const
+    {
+        return m_legacyIdentityIdle.load(std::memory_order_acquire);
+    }
     void setFrontendAvailable(bool available);
     RecoveryFolder *recoveryFolder() const { return m_recoveryFolder; }
     // Persists the queue and radio session a closing window owns.
@@ -538,6 +551,20 @@ private:
     bool m_ratingContextInFlight = false;
     std::function<void()> m_ratingContextDrained;
     void pumpRatingContextRecords();
+
+    struct LegacyIdentityReconcileRun;
+    std::atomic<bool> m_legacyIdentityIdle{true};
+    bool m_legacyIdentityReconciling = false;
+    bool m_legacyIdentityReconcilePending = false;
+    int m_libraryRootsUpdateDepth = 0;
+    std::atomic<bool> m_libraryRootsUpdating{false};
+    std::shared_ptr<std::atomic_bool> m_legacyIdentityCancel;
+    std::optional<muzaiten::domain::DomainRequest> m_legacyIdentityRequest;
+    QThread *m_legacyIdentityWorker = nullptr;
+    std::function<void()> m_legacyIdentityDrained;
+    void startLegacyIdentityReconciliation(int retriesLeft = 3);
+    void submitLegacyIdentityReconciliationChunk(std::shared_ptr<LegacyIdentityReconcileRun> run);
+    void finishLegacyIdentityReconciliation();
 
     StoreFile legacyHistoryFile() const;
     void initializeScrobbleDelivery();

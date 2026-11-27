@@ -3,6 +3,7 @@
 #include "domain/CorePlaylists.h"
 #include "domain/LegacyPreparation.h"
 
+#include "app/StoreGeneration.h"
 #include "app/StorePathChecks.h"
 #include "core/Album.h"
 #include "core/Artist.h"
@@ -543,7 +544,11 @@ void initializeCoreSchema(const Database &db, std::string_view generation, std::
 struct CoreStore::Connection {
     Connection(const CorePath &path, std::shared_ptr<GenerationLease> owner, bool write, bool roWal)
         : lease(std::move(owner)), snapshot(lease ? nullptr : std::make_unique<LocalSnapshot>(path)),
-          sql(path.file, write, roWal), sources(sql), writable(write), readOnlyWal(roWal) {}
+          sql(path.file, write, roWal), sources(sql), writable(write),
+          profile(path.profilePaths()),
+          dataRoot(StorePaths::absolute(path.profilePaths().data)),
+          generation(path.generationId().text()),
+          readOnlyWal(roWal) {}
     void requireAssertions() const
     {
         if (version == catalogueSchemaVersion)
@@ -558,7 +563,9 @@ struct CoreStore::Connection {
     int version = schemaVersion;
     std::function<bool()> readCancelled;
     unsigned readStepsLeft = 0;
+    AppPaths::Profile profile;
     std::filesystem::path file;
+    std::filesystem::path dataRoot;
     std::string generation;
     dev_t device = 0;
     ino_t inode = 0;
@@ -3499,7 +3506,8 @@ void CoreStore::commitSources(Transaction &tx, const CatalogueCommit &change,
 
 namespace detail {
 CoreCommandOutcome executeCoreCommand(const Database &, const CoreCommand &, const std::function<bool()> &,
-    bool &, const std::function<void(Transaction &, const CatalogueCommit &)> &);
+    bool &, const std::function<void(Transaction &, const CatalogueCommit &)> &,
+    const LegacyReconciliationContext * = nullptr);
 }
 
 CoreResult<CoreCommandOutcome> CoreStore::execute(const CoreCommand &command,
@@ -3509,14 +3517,40 @@ CoreResult<CoreCommandOutcome> CoreStore::execute(const CoreCommand &command,
         if (!db || !db->writable) fail(CoreErrorCode::WrongOwner, "Core command requires the owner");
         const auto *capture = std::get_if<CompleteFileCapture>(&command.body);
         const auto *placements = std::get_if<UpdateFilePlacements>(&command.body);
+        std::optional<detail::LegacyReconciliationContext> reconcileContext;
+        StorePaths::LibraryRootsLock rootsLock;
         std::function<void()> beforeCommit;
         if (capture) beforeCommit = [&] { verifyFileRead(db->sql, *capture, true); };
         if (placements && placements->enumeratedRoot)
             beforeCommit = [&] { verifyPlacementRoot(db->sql, *placements); };
         if (std::holds_alternative<ApplyFileBindings>(command.body))
             beforeCommit = [&] { verifyBindingSources(db->sql, command.id); };
+        if (const auto *reconcile = std::get_if<ReconcileLegacyIdentities>(&command.body)) {
+            const auto anchor = StoreGeneration::legacyAdoptionAnchor(
+                db->profile, QString::fromStdString(db->generation));
+            if (anchor.isEmpty())
+                fail(CoreErrorCode::Rejected, "Legacy identity reconciliation requires an adopted generation");
+            const auto bridge = StoreGeneration::bridgeRuntimeProfile(db->profile, anchor);
+            const auto witnessPath = StorePaths::absolute(
+                QDir(bridge.state).filePath(QStringLiteral(".legacy-playback.sqlite")));
+            const auto rootsPath = StorePaths::absolute(
+                QDir(bridge.data).filePath(QStringLiteral("library.sqlite")));
+            StorePaths::checkDatabase(QFile::decodeName(witnessPath.c_str()), StorePaths::absolute(bridge.state), true);
+            StorePaths::checkDatabase(QFile::decodeName(rootsPath.c_str()), StorePaths::absolute(bridge.data), true);
+            reconcileContext = detail::LegacyReconciliationContext{witnessPath, rootsPath};
+            beforeCommit = [&] {
+                rootsLock = detail::verifyLegacyIdentityProofs(db->sql, *reconcile, *reconcileContext, cancelled);
+            };
+        }
         auto outcome = detail::executeCoreCommand(db->sql, command, cancelled, invalidated,
-            [&](Transaction &tx, const CatalogueCommit &commit) { db->sources.commit(tx, commit, cancelled, beforeCommit); });
+            [&](Transaction &tx, const CatalogueCommit &commit) {
+                struct ReleaseRootsLock {
+                    StorePaths::LibraryRootsLock &lock;
+                    ~ReleaseRootsLock() { lock.unlock(); }
+                } release{rootsLock};
+                db->sources.commit(tx, commit, cancelled, beforeCommit);
+            },
+            reconcileContext ? &*reconcileContext : nullptr);
         auto published = storeResult([&] { PairProtocol::publish(*this); });
         if (!published && unpublishedEnqueue && !outcome.committedQueueKey.empty())
             *unpublishedEnqueue = std::move(outcome);

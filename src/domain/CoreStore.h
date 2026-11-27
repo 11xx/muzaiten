@@ -325,6 +325,13 @@ struct LocalArtistAliases {
     bool complete = true;
 };
 
+enum class LegacyIdentityCommitStage {
+    BeforeRootsLock,
+    AfterVerification,
+};
+using LegacyIdentityCommitHook = std::function<void(LegacyIdentityCommitStage)>;
+LegacyIdentityCommitHook setLegacyIdentityCommitHookForTesting(LegacyIdentityCommitHook hook);
+
 // Thread-confined connection. A ReadSnapshot pins one committed SQLite read
 // transaction for its lifetime. A ReusableRead handle stays outside any SQLite
 // transaction between ReadSnapshotScope lifetimes. Cancellation callbacks must

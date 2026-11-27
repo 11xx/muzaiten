@@ -139,9 +139,58 @@ void appendFlacBlock(QByteArray &out, uint typeAndLast, QByteArrayView bytes)
     out.append(bytes);
 }
 
+std::optional<quint32> syncsafe(QByteArrayView field)
+{
+    quint32 result = 0;
+    for (const auto character : field) {
+        const auto part = byte(character);
+        if (part > 127) return {};
+        result = (result << 7) | part;
+    }
+    return result;
+}
+
 std::expected<RatingContainerHeader, Error> flac(QFile &file, bool rawWitness, const FileRatingFields *desired)
 {
-    if (file.read(4) != "fLaC") return std::unexpected(Error::Unsupported);
+    const auto magic = file.read(4);
+    if (magic.size() != 4) return std::unexpected(Error::Unsupported);
+    if (magic != "fLaC") {
+        // Read-only observation may skip a validated leading ID3v2 header.
+        // Write staging keeps rejecting ID3-prefixed FLAC containers.
+        if (rawWitness || desired || !magic.startsWith("ID3"))
+            return std::unexpected(Error::Unsupported);
+        const auto rest = file.read(6);
+        if (rest.size() != 6) return std::unexpected(Error::Malformed);
+        const uint versionMajor = byte(magic[3]);
+        const uint versionMinor = byte(rest[0]);
+        const uint flags = byte(rest[1]);
+        const auto sizeBytes = QByteArrayView(rest).sliced(2, 4);
+        const auto bodySize = syncsafe(sizeBytes);
+        if (versionMajor < 2u || versionMajor > 4u || versionMinor == 0xffu || !bodySize)
+            return std::unexpected(Error::Malformed);
+        const uint reservedFlags = versionMajor == 2u ? 0x3fu : versionMajor == 3u ? 0x1fu : 0x0fu;
+        if ((flags & reservedFlags) != 0)
+            return std::unexpected(Error::Malformed);
+        const bool hasFooter = versionMajor == 4u && (flags & 0x10u) != 0;
+        const qint64 footerOffset = 10 + static_cast<qint64>(*bodySize);
+        const qint64 id3Size = footerOffset + (hasFooter ? 10 : 0);
+        if (id3Size + 4 > maxHeaderBytes) return std::unexpected(Error::TooLarge);
+        if (id3Size + 4 > file.size()) return std::unexpected(Error::Malformed);
+        if (hasFooter) {
+            if (!file.seek(footerOffset)) return std::unexpected(Error::Io);
+            const auto footer = file.read(10);
+            if (footer.size() != 10) return std::unexpected(Error::Malformed);
+            if (!footer.startsWith("3DI")
+                || byte(footer[3]) != versionMajor
+                || byte(footer[4]) != versionMinor
+                || byte(footer[5]) != flags
+                || QByteArrayView(footer).sliced(6, 4) != sizeBytes)
+                return std::unexpected(Error::Malformed);
+        } else if (!file.seek(id3Size)) {
+            return std::unexpected(Error::Io);
+        }
+        if (file.read(4) != "fLaC") return std::unexpected(Error::Unsupported);
+    }
     RatingContainerHeader result;
     if (rawWitness) result.original = result.preserved = QByteArrayLiteral("fLaC");
     if (desired) result.replacement = QByteArrayLiteral("fLaC");
@@ -180,17 +229,6 @@ std::expected<RatingContainerHeader, Error> flac(QFile &file, bool rawWitness, c
         }
     }
     if (!hasComments && rawWitness) return std::unexpected(Error::Unsupported);
-    return result;
-}
-
-std::optional<quint32> syncsafe(QByteArrayView field)
-{
-    quint32 result = 0;
-    for (const auto character : field) {
-        const auto part = byte(character);
-        if (part > 127) return {};
-        result = (result << 7) | part;
-    }
     return result;
 }
 

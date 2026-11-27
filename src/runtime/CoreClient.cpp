@@ -6,12 +6,14 @@
 #include "extensions/ExtensionHost.h"
 
 #include "app/AppCore.h"
+#include "db/Database.h"
 #include "db/SettingsMirror.h"
 #include "runtime/CoreErrorClassify.h"
 #include "runtime/LibraryWriter.h"
 #include "runtime/OutputController.h"
 #include "scrobble/LastFmCredentials.h"
 #include <QMetaObject>
+#include <algorithm>
 
 BackendClient::BackendClient(CoreClient &client) : QObject(&client), m_client(client) {}
 PlayerClient::PlayerClient(CoreClient &client) : QObject(&client), m_client(client) {}
@@ -331,6 +333,110 @@ void CoreClient::editGenreSettings(QObject *context, muzaiten::domain::GenreSett
         return QJsonObject{};
     }, [finish](Async::Result<QJsonObject> result) {
         if (!result.ok()) finish(result.error.message);
+    });
+}
+
+void CoreClient::beginLibraryRootsUpdate(QObject *context, std::function<void(bool)> done)
+{
+    const auto finish = [receiver = QPointer(this), context = QPointer(context ? context : this),
+        done = std::move(done)](bool fenced) {
+        if (!receiver) return;
+        QMetaObject::invokeMethod(receiver, [receiver, context, done, fenced] {
+            if (!receiver) return;
+            if (context && done) {
+                done(fenced);
+            } else if (fenced) {
+                receiver->endLibraryRootsUpdate(std::nullopt);
+            }
+        }, Qt::QueuedConnection);
+    };
+    query(this, [finish](AppCore &core) {
+        core.beginLibraryRootsUpdate([finish] { finish(true); });
+        return QJsonObject{};
+    }, [finish](Async::Result<QJsonObject> result) {
+        if (!result.ok()) finish(false);
+    });
+}
+
+void CoreClient::endLibraryRootsUpdate(std::optional<QVector<ScanRoot>> updated)
+{
+    post([updated = std::move(updated)](AppCore &core) mutable {
+        core.endLibraryRootsUpdate(std::move(updated));
+    });
+}
+
+void CoreClient::updateLibraryRoots(LibraryWriter &writer, QVector<ScanRoot> existing, QVector<ScanRoot> updated,
+    bool fenceCore, QObject *uiContext, std::function<void(Async::Result<bool>)> uiDone)
+{
+    struct FenceSettlement {
+        QPointer<CoreClient> core;
+        bool active = false;
+        void finish(std::optional<QVector<ScanRoot>> committed)
+        {
+            if (!std::exchange(active, false) || !core) return;
+            core->endLibraryRootsUpdate(std::move(committed));
+        }
+        ~FenceSettlement() { finish(std::nullopt); }
+    };
+
+    const QPointer<CoreClient> self(this);
+    const QPointer<LibraryWriter> writerPtr(&writer);
+    const QPointer<QObject> ui(uiContext);
+    auto submitWrite = [writerPtr, existing = std::move(existing), updated = std::move(updated),
+        ui, uiDone = std::move(uiDone)](std::shared_ptr<FenceSettlement> fence) mutable {
+        if (!writerPtr) {
+            if (fence) fence->finish(std::nullopt);
+            if (ui && uiDone) {
+                Async::Result<bool> canceled;
+                canceled.status = Async::Status::Canceled;
+                canceled.error = {QStringLiteral("writer_gone"), QStringLiteral("Library writer is unavailable")};
+                uiDone(std::move(canceled));
+            }
+            return;
+        }
+        writerPtr->write(nullptr, 1, LibraryWriter::Store::Library,
+            [existing = std::move(existing), updated](LibraryWriter::Stores &stores, QString &error) {
+                for (const auto &root : existing) {
+                    const bool present = std::ranges::any_of(updated,
+                        [&root](const auto &candidate) { return candidate.id == root.id; });
+                    if (!present && !stores.library.removeScanRoot(root.id)) {
+                        error = stores.library.lastError();
+                        return false;
+                    }
+                }
+                for (const auto &root : updated) {
+                    if (!stores.library.saveScanRoot(root)) {
+                        error = stores.library.lastError();
+                        return false;
+                    }
+                }
+                return true;
+            },
+            [updated, fence = std::move(fence), ui, uiDone = std::move(uiDone)](Async::Result<bool> result) mutable {
+                const bool ok = result.ok() && *result.value;
+                if (fence) fence->finish(ok ? std::optional(updated) : std::nullopt);
+                if (ui && uiDone) uiDone(std::move(result));
+            });
+    };
+
+    if (!fenceCore) {
+        submitWrite({});
+        return;
+    }
+    beginLibraryRootsUpdate(this, [self, ui, uiDone, submitWrite = std::move(submitWrite)](bool ready) mutable {
+        if (!ready) {
+            if (ui && uiDone) {
+                Async::Result<bool> canceled;
+                canceled.status = Async::Status::Canceled;
+                canceled.error = {QStringLiteral("runtime_gone"), QStringLiteral("Runtime is unavailable")};
+                uiDone(std::move(canceled));
+            }
+            return;
+        }
+        auto fence = std::make_shared<FenceSettlement>();
+        fence->core = self;
+        fence->active = true;
+        submitWrite(std::move(fence));
     });
 }
 

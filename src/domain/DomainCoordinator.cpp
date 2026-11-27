@@ -281,6 +281,31 @@ std::size_t boundedBytes(const CoreCommand &command)
         if (proposal->evidence.empty() || proposal->evidence.size() > 16384)
             detail::fail(CoreErrorCode::ResourceRefused, "Link proposal evidence exceeds its limit");
         return 1 + proposal->evidence.size();
+    } else if (const auto *reconcile = std::get_if<ReconcileLegacyIdentities>(&command.body)) {
+        if (reconcile->links.empty() || reconcile->links.size() > CatalogueBatch::maxRecords
+            || reconcile->enabledRoots.empty() || reconcile->enabledRoots.size() > maxBindingRoots)
+            detail::fail(CoreErrorCode::ResourceRefused, "Legacy identity reconciliation exceeds its batch limit");
+        std::size_t bytes = 1;
+        for (const auto &root : reconcile->enabledRoots) {
+            detail::checkScanPath(root, true);
+            bytes += root.size();
+        }
+        for (const auto &proof : reconcile->links) {
+            boundedCoordinate(proof.legacyFile);
+            boundedCoordinate(proof.legacyRecording);
+            boundedCoordinate(proof.scannerFile);
+            boundedCoordinate(proof.scannerRecording);
+            boundedCoordinate(proof.captureEvidence);
+            detail::checkScanPath(proof.path, true);
+            if (!proof.witness.signature.mtimeNanoseconds)
+                detail::fail(CoreErrorCode::Rejected, "Legacy identity witness lacks nanosecond timestamp");
+            bytes += proof.legacyFile.size() + proof.legacyRecording.size() + proof.scannerFile.size()
+                + proof.scannerRecording.size() + proof.captureEvidence.size() + proof.path.size()
+                + sizeof(LegacyIdentityLinkProof);
+            if (bytes > CatalogueBatch::maxBytes)
+                detail::fail(CoreErrorCode::ResourceRefused, "Legacy identity reconciliation exceeds the byte limit");
+        }
+        return bytes;
     } else {
         boundedCoordinate(std::get<SetOriginTrust>(command.body).origin);
     }
@@ -656,7 +681,8 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CoreComm
     auto unpublished = projectEnqueue ? std::make_shared<CoreCommandOutcome>() : nullptr;
     const bool affectsBindings = std::holds_alternative<AdmitCatalogue>(command.body)
         || std::holds_alternative<SetOriginTrust>(command.body) || std::holds_alternative<AdmitObservation>(command.body)
-        || std::holds_alternative<SplitRatingBinding>(command.body) || std::holds_alternative<ProposeListingLink>(command.body);
+        || std::holds_alternative<SplitRatingBinding>(command.body) || std::holds_alternative<ProposeListingLink>(command.body)
+        || std::holds_alternative<ReconcileLegacyIdentities>(command.body);
     const bool affectsRatings = std::holds_alternative<EditLocalRating>(command.body)
         || (std::holds_alternative<EditAnnotation>(command.body)
             && std::holds_alternative<RatingEdit>(std::get<EditAnnotation>(command.body).value));

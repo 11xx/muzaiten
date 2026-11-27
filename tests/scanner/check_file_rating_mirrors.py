@@ -145,6 +145,115 @@ def chapter_offsets(root, caller):
         assert call("verify", source, shifted) == "preservation-mismatch"
 
 
+def id3_prefixed_flac(root, caller):
+    def invoke(mode, path, *args):
+        return json.loads(output(caller, mode, path, *args))
+
+    base = root / "id3-base.flac"
+    media(base, "85", "0.85")
+    raw_flac = base.read_bytes()
+    assert raw_flac.startswith(b"fLaC")
+
+    title_payload = b"\x03Wrapped title"
+    frame = b"TIT2" + struct.pack("!I", len(title_payload)) + b"\x00\x00" + title_payload
+    v23_body = frame + bytes(16)
+    v23_path = root / "id3v23-wrapped.flac"
+    v23_path.write_bytes(b"ID3\x03\x00\x00" + syncsafe(len(v23_body)) + v23_body + raw_flac)
+    obs_v23 = invoke("observe", v23_path)
+    assert (obs_v23["status"], obs_v23["exact"], obs_v23["fields"]) == (
+        "exact", 85, rating_fields("85", "0.85")), obs_v23
+    for edit in ("87", "clear"):
+        stage = root / f"id3v23-stage-{edit}.flac"
+        res = invoke("prepare", v23_path, edit, stage)
+        assert res["status"] == "unsupported" and not stage.exists(), (edit, res)
+
+    v22_body = b"TT2" + (len(title_payload)).to_bytes(3, "big") + title_payload + bytes(8)
+    v22_path = root / "id3v22-wrapped.flac"
+    v22_path.write_bytes(b"ID3\x02\x00\x00" + syncsafe(len(v22_body)) + v22_body + raw_flac)
+    obs_v22 = invoke("observe", v22_path)
+    assert (obs_v22["status"], obs_v22["exact"], obs_v22["fields"]) == (
+        "exact", 85, rating_fields("85", "0.85")), obs_v22
+    stage_v22 = root / "id3v22-stage.flac"
+    res_v22 = invoke("prepare", v22_path, "87", stage_v22)
+    assert res_v22["status"] == "unsupported" and not stage_v22.exists(), res_v22
+
+    v24_frame = b"TIT2" + syncsafe(len(title_payload)) + b"\x00\x00" + title_payload
+    v24_footer = b"3DI\x04\x00\x10" + syncsafe(len(v24_frame))
+    v24_path = root / "id3v24-footer-wrapped.flac"
+    v24_path.write_bytes(b"ID3\x04\x00\x10" + syncsafe(len(v24_frame)) + v24_frame + v24_footer + raw_flac)
+    obs_v24 = invoke("observe", v24_path)
+    assert (obs_v24["status"], obs_v24["exact"], obs_v24["fields"]) == (
+        "exact", 85, rating_fields("85", "0.85")), obs_v24
+    stage_v24 = root / "id3v24-stage.flac"
+    res_v24 = invoke("prepare", v24_path, "87", stage_v24)
+    assert res_v24["status"] == "unsupported" and not stage_v24.exists(), res_v24
+
+    for label, prefix in [
+        ("bad-syncsafe", b"ID3\x03\x00\x00\x00\x00\x80\x00" + bytes(16)),
+        ("bad-version-ff", b"ID3\xff\x00\x00\x00\x00\x00\x00"),
+        ("bad-version-5", b"ID3\x05\x00\x00" + syncsafe(len(v23_body)) + v23_body),
+        ("bad-v22-reserved-flag", b"ID3\x02\x00\x20" + syncsafe(len(v22_body)) + v22_body),
+        ("bad-v23-reserved-0x10-footer", b"ID3\x03\x00\x10" + syncsafe(len(v23_body)) + v23_body
+         + b"3DI\x03\x00\x10" + syncsafe(len(v23_body))),
+        ("bad-v24-reserved-flag", b"ID3\x04\x00\x08" + syncsafe(len(v24_frame)) + v24_frame),
+        ("bad-v24-footer-magic", b"ID3\x04\x00\x10" + syncsafe(len(v24_frame)) + v24_frame
+         + b"XYZ\x04\x00\x10" + syncsafe(len(v24_frame))),
+        ("bad-v24-footer-major", b"ID3\x04\x00\x10" + syncsafe(len(v24_frame)) + v24_frame
+         + b"3DI\x03\x00\x10" + syncsafe(len(v24_frame))),
+        ("bad-v24-footer-minor", b"ID3\x04\x00\x10" + syncsafe(len(v24_frame)) + v24_frame
+         + b"3DI\x04\x01\x10" + syncsafe(len(v24_frame))),
+        ("bad-v24-footer-flags", b"ID3\x04\x00\x10" + syncsafe(len(v24_frame)) + v24_frame
+         + b"3DI\x04\x00\x00" + syncsafe(len(v24_frame))),
+        ("bad-v24-footer-size", b"ID3\x04\x00\x10" + syncsafe(len(v24_frame)) + v24_frame
+         + b"3DI\x04\x00\x10" + syncsafe(len(v24_frame) + 1)),
+    ]:
+        bad = root / f"id3-{label}.flac"
+        bad.write_bytes(prefix + raw_flac)
+        obs = invoke("observe", bad)
+        assert obs["status"] == "unsupported" and obs["exact"] is None, (label, obs)
+        stage = root / f"id3-{label}-stage.flac"
+        res = invoke("prepare", bad, "87", stage)
+        assert res["status"] == "unsupported" and not stage.exists(), (label, res)
+
+    bad_v23_no_footer = root / "id3-bad-v23-reserved-0x10-no-footer.flac"
+    bad_v23_no_footer.write_bytes(b"ID3\x03\x00\x10" + syncsafe(len(v23_body)) + v23_body + raw_flac)
+    probed_v23 = invoke("probe", bad_v23_no_footer)
+    assert probed_v23["status"] in ("refused", "unsupported") and probed_v23.get("exact") is None, probed_v23
+
+    sparse_unframed = root / "sparse-64m-no-flac-magic.flac"
+    try:
+        with sparse_unframed.open("wb") as handle:
+            handle.truncate(64 << 20)
+        probed = invoke("probe", sparse_unframed)
+        assert probed["status"] == "refused", probed
+        assert probed["scan"]["read"] < 256 * 1024, probed
+        assert probed["scan"]["readCalls"] < 64, probed
+    finally:
+        if sparse_unframed.exists():
+            sparse_unframed.unlink()
+
+    oversized_body = (16 << 20) + 16
+    oversized = root / "id3-oversized.flac"
+    try:
+        oversized.write_bytes(b"ID3\x03\x00\x00" + syncsafe(oversized_body) + bytes(oversized_body) + raw_flac)
+        obs = invoke("observe", oversized)
+        assert obs["status"] == "unsupported", obs
+        stage = root / "id3-oversized-stage.flac"
+        res = invoke("prepare", oversized, "87", stage)
+        assert res["status"] == "unsupported" and not stage.exists(), res
+    finally:
+        if oversized.exists():
+            oversized.unlink()
+
+    no_magic = root / "id3-no-flac-magic.flac"
+    no_magic.write_bytes(b"ID3\x03\x00\x00" + syncsafe(4) + b"1234NOPE" + raw_flac)
+    obs = invoke("observe", no_magic)
+    assert obs["status"] == "unsupported", obs
+    stage = root / "id3-no-flac-magic-stage.flac"
+    res = invoke("prepare", no_magic, "87", stage)
+    assert res["status"] == "unsupported" and not stage.exists(), res
+
+
 def sha(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -196,6 +305,7 @@ def check(root, caller, core):
         return result
 
     chapter_offsets(stage_root, caller)
+    id3_prefixed_flac(stage_root, caller)
 
     # The caller sees exact values on restart without writing a tag or an annotation.
     expected_core = {}

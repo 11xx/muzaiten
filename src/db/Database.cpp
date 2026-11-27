@@ -1,4 +1,5 @@
 #include "db/Database.h"
+#include "app/StorePathChecks.h"
 #include "db/LegacyRating.h"
 #include "db/SettingsMirror.h"
 #include "core/ThreadGuard.h"
@@ -2649,6 +2650,10 @@ QVector<ScanRoot> Database::enabledLibraryRoots() const
 bool Database::saveScanRoot(const ScanRoot &root)
 {
     MUZAITEN_ASSERT_NOT_GUI("Database::saveScanRoot");
+    const QString dbName = m_db.databaseName();
+    const auto rootsLock = (!dbName.isEmpty() && dbName != QLatin1String(":memory:"))
+        ? StorePaths::lockLibraryRoots(StorePaths::absolute(dbName))
+        : StorePaths::LibraryRootsLock{};
     const QString path = cleanRootPath(root.path);
     if (path.trimmed().isEmpty()) {
         m_lastError = QStringLiteral("Source directory path is required");
@@ -2694,6 +2699,10 @@ bool Database::saveScanRoot(const ScanRoot &root)
 bool Database::removeScanRoot(int id)
 {
     MUZAITEN_ASSERT_NOT_GUI("Database::removeScanRoot");
+    const QString dbName = m_db.databaseName();
+    const auto rootsLock = (!dbName.isEmpty() && dbName != QLatin1String(":memory:"))
+        ? StorePaths::lockLibraryRoots(StorePaths::absolute(dbName))
+        : StorePaths::LibraryRootsLock{};
     SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral("DELETE FROM scan_roots WHERE id = ?"));
     query.addBindValue(id);
