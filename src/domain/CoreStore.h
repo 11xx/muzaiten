@@ -370,6 +370,7 @@ public:
         const std::function<bool()> &cancelled, unsigned maxVmSteps);
     CoreResult<ReadSnapshotScope> beginSnapshot(const CorePath &path);
     bool matchesPath(const CorePath &path) const;
+    void shrinkMemory() const;
     ~CoreStore();
     CoreStore(CoreStore &&) noexcept;
     CoreStore &operator=(CoreStore &&) noexcept;

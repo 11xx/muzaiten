@@ -18,6 +18,9 @@
 
 #include <condition_variable>
 #include <future>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 namespace muzaiten::domain {
 namespace {
@@ -1328,6 +1331,24 @@ void DomainCoordinator::flush(QObject *requester, std::function<void(bool)> done
     };
     lanes->core.flush(this, acknowledge);
     lanes->history.flush(this, acknowledge);
+}
+
+void DomainCoordinator::releaseIdleMemory()
+{
+    assertFrontend();
+    if (phase != Phase::Ready) return;
+    lanes->core.forEachLane([](CoreLane &lane) {
+        if (lane.store) lane.store->shrinkMemory();
+#if defined(__GLIBC__)
+        malloc_trim(0);
+#endif
+    });
+    lanes->history.forEachLane([](HistoryLane &lane) {
+        if (lane.store) lane.store->shrinkMemory();
+#if defined(__GLIBC__)
+        malloc_trim(0);
+#endif
+    });
 }
 
 void DomainCoordinator::close(std::function<void()> done)

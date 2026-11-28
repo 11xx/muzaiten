@@ -19,6 +19,9 @@
 #include <QSystemTrayIcon>
 #include <QTextStream>
 #include <QTimer>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 DesktopShell::DesktopShell(QObject *parent)
     : DesktopShell(RuntimeHost::Mode::Threaded, {}, parent) {}
@@ -26,7 +29,8 @@ DesktopShell::DesktopShell(QObject *parent)
 DesktopShell::DesktopShell(RuntimeHost::Mode mode, RuntimeHost::BackendFactory factory, QObject *parent)
     : QObject(parent), m_runtime(new RuntimeHost(mode, std::move(factory), this)),
       m_client(new CoreClient(*m_runtime, this)), m_tray(new QSystemTrayIcon(this)),
-      m_trayMenu(new QMenu), m_releaseTimer(new QTimer(this)), m_shutdownTimer(new QTimer(this))
+      m_trayMenu(new QMenu), m_releaseTimer(new QTimer(this)), m_shutdownTimer(new QTimer(this)),
+      m_memoryTrimTimer(new QTimer(this))
 {
     qApp->setQuitOnLastWindowClosed(false);
 #ifndef NDEBUG
@@ -59,6 +63,17 @@ DesktopShell::DesktopShell(RuntimeHost::Mode mode, RuntimeHost::BackendFactory f
     connect(m_releaseTimer, &QTimer::timeout, this, [this] { releaseWindow(); });
     m_shutdownTimer->setSingleShot(true);
     m_shutdownTimer->setInterval(8000);
+    m_memoryTrimTimer->setInterval(120000);
+    connect(m_memoryTrimTimer, &QTimer::timeout, this, [this] {
+        if (m_quitting) return;
+        if (m_reader) m_reader->releaseIdleMemory(/*dropBrowseIndex=*/false);
+        if (m_writer) m_writer->releaseIdleMemory();
+        if (m_artwork) m_artwork->releaseCacheMemory();
+        m_client->post([](AppCore &core) { core.trimMemoryCaches(); });
+#if defined(__GLIBC__)
+        malloc_trim(0);
+#endif
+    });
     connect(m_shutdownTimer, &QTimer::timeout, this, [this] {
         m_clean = false;
         if (m_finished) return;
@@ -115,6 +130,7 @@ void DesktopShell::initializeFrontend()
     });
     if (m_showWhenReady) showWindow();
     if (m_quitting) return;
+    m_memoryTrimTimer->start();
     emit ready();
 }
 void DesktopShell::showWindow()
@@ -200,6 +216,8 @@ void DesktopShell::releaseWindow(bool saveRuntimeState)
             if (saveRuntimeState) core.saveWindowState();
         });
         if (m_artwork) m_artwork->releaseCacheMemory();
+        if (m_reader) m_reader->releaseIdleMemory(/*dropBrowseIndex=*/true);
+        if (m_writer) m_writer->releaseIdleMemory();
     }
     updateTray();
 }
@@ -217,6 +235,7 @@ void DesktopShell::quit()
     }
     if (m_quitting) return;
     m_quitting = true;
+    m_memoryTrimTimer->stop();
     releaseWindow();
     m_tray->hide();
     m_shutdownTimer->start();

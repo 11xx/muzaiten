@@ -40,6 +40,7 @@ public:
     void supersede(QObject *context, Async::Revision revision);
     void cancel(Async::RequestId request);
     void flush(QObject *context, std::function<void(bool)> done);
+    void releaseIdleMemory();
     void stop();
 
 signals:

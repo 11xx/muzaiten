@@ -123,6 +123,7 @@ public:
     bool migrate();
     QString lastError() const;
     void releaseCacheMemory();
+    void shrinkCacheMemory();
     void restoreCacheMemory();
 
     bool beginTransaction();

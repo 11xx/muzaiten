@@ -201,6 +201,17 @@ public:
         if (request) request->status.store(Async::Status::Canceled);
     }
 
+    void forEachLane(std::function<void(Stores &)> work)
+    {
+        assertOwner();
+        if (m_stopping || !work) return;
+        for (const auto &lane : m_lanes) {
+            QMetaObject::invokeMethod(lane->target, [lane, work] {
+                if (lane->stores) work(*lane->stores);
+            }, Qt::QueuedConnection);
+        }
+    }
+
     void flush(QObject *context, std::function<void(bool)> done)
     {
         assertOwner();

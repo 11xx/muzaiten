@@ -25,7 +25,8 @@
 
 namespace {
 
-constexpr int kInteractiveCacheKiB = 65536;
+constexpr int kInteractiveCacheKiB = 16384;
+constexpr int kReadOnlyCacheKiB = 4096;
 constexpr int kIdleCacheKiB = 2000;
 constexpr int kTrackSongIdentityKeyVersion = 1;
 
@@ -350,11 +351,11 @@ bool Database::open(const QString &path)
     pragma.exec(QStringLiteral("PRAGMA synchronous=NORMAL"));
     pragma.exec(QStringLiteral("PRAGMA foreign_keys=ON"));
     pragma.exec(QStringLiteral("PRAGMA busy_timeout=5000"));
-    // Burst-friendly tuning: keep temp B-trees/sorts in RAM, memory-map the DB
-    // for fewer read syscalls on large-library scans/queries, and give the page
-    // cache ~64 MB (negative = KiB). All are per-connection and safe with WAL.
+    // Keep temp B-trees/sorts in RAM, cap mmap and page cache to bounded
+    // interactive budgets per connection. All settings are per-connection and
+    // safe with WAL.
     pragma.exec(QStringLiteral("PRAGMA temp_store=MEMORY"));
-    pragma.exec(QStringLiteral("PRAGMA mmap_size=268435456"));
+    pragma.exec(QStringLiteral("PRAGMA mmap_size=67108864"));
     pragma.exec(QStringLiteral("PRAGMA cache_size=-%1").arg(kInteractiveCacheKiB));
 
     if (!migrate()
@@ -401,6 +402,8 @@ bool Database::openReadOnly(const QString &path)
         return false;
     }
     if (!execSql(query, QStringLiteral("PRAGMA query_only=ON"), &m_lastError)) return false;
+    query.exec(QStringLiteral("PRAGMA cache_size=-%1").arg(kReadOnlyCacheKiB));
+    query.exec(QStringLiteral("PRAGMA mmap_size=0"));
     return loadSettingsMirror(path);
 }
 
@@ -428,6 +431,17 @@ void Database::releaseCacheMemory()
 
     SqlUtil::Query pragma(m_db);
     pragma.exec(QStringLiteral("PRAGMA cache_size=-%1").arg(kIdleCacheKiB));
+    pragma.exec(QStringLiteral("PRAGMA shrink_memory"));
+}
+
+void Database::shrinkCacheMemory()
+{
+    MUZAITEN_ASSERT_NOT_GUI("Database::shrinkCacheMemory");
+    if (!m_db.isOpen()) {
+        return;
+    }
+
+    SqlUtil::Query pragma(m_db);
     pragma.exec(QStringLiteral("PRAGMA shrink_memory"));
 }
 

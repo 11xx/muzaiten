@@ -9465,6 +9465,37 @@ void LocalFileExplorerTest::bootAndBrowsePerformanceRegressions()
         QVERIFY2(ann->ok(), qPrintable(ann->error.message));
         QCOMPARE(ann->value->view->active.score, std::optional<unsigned>(80));
 
+        // Releasing idle memory across LibraryReader and DomainCoordinator must drop
+        // cached browse state and shrink SQLite caches without disrupting follow-up reads.
+        reader.releaseIdleMemory(/*dropBrowseIndex=*/true);
+        owner->releaseIdleMemory();
+        {
+            std::optional<Async::Result<LibraryReader::CatalogueRows>> artistsAfterTrim;
+            reader.localCatalogue(&req, ++rev, {Page::Artists}, [&](auto r) { artistsAfterTrim = std::move(r); });
+            QTRY_VERIFY_WITH_TIMEOUT(artistsAfterTrim.has_value(), 10000);
+            QVERIFY2(artistsAfterTrim->ok(), qPrintable(artistsAfterTrim->error.message));
+            QCOMPARE(artistsAfterTrim->value->artists.size(), singleCount + 1);
+
+            std::optional<Async::Result<LibraryReader::PersonalAnnotations>> annAfterTrim;
+            reader.personalAnnotations(&req, ++rev, singleRecordings[0], Track{}, [&](auto r) { annAfterTrim = std::move(r); });
+            QTRY_VERIFY_WITH_TIMEOUT(annAfterTrim.has_value(), 10000);
+            QVERIFY2(annAfterTrim->ok(), qPrintable(annAfterTrim->error.message));
+            QCOMPARE(annAfterTrim->value->view->active.score, std::optional<unsigned>(80));
+        }
+
+        // Transient snapshot opens on an already-verified generation reuse the schema
+        // verification cache without rescanning sqlite_master.
+        perfTrace.reset();
+        perfTrace.measure = true;
+        {
+            const auto snapCore = domain::CoreStore::open(corePath);
+            QVERIFY(snapCore);
+            const auto snapHistory = domain::HistoryStore::open(*historyPath);
+            QVERIFY(snapHistory);
+        }
+        perfTrace.measure = false;
+        QCOMPARE(perfTrace.schemaVerifications.load(), 0);
+
         QSignalSpy readerStopped(&reader, &LibraryReader::stopped);
         readerClosed = true;
         reader.stop();

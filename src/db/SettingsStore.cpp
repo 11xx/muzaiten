@@ -82,6 +82,7 @@ bool SettingsStore::isOpen() const
 
 void SettingsStore::releaseCacheMemory()
 {
+    if (m_mirror) m_mirror->releaseCacheMemory();
     if (!m_db.isValid()) return;
     MUZAITEN_ASSERT_NOT_GUI("SettingsStore::releaseCacheMemory");
     if (!m_db.isOpen()) {

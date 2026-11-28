@@ -44,9 +44,24 @@ public:
     }
     ~SettingsWorker() override
     {
-        db.close();
+        closeDb();
+    }
+    void closeDb()
+    {
+        if (db.isValid()) db.close();
         db = QSqlDatabase();
-        if (!connection.isEmpty()) QSqlDatabase::removeDatabase(connection);
+        if (!connection.isEmpty()) {
+            QSqlDatabase::removeDatabase(connection);
+            connection.clear();
+        }
+        policyReady = false;
+        checkpointDisabled = false;
+    }
+    void shrinkMemory()
+    {
+        if (!db.isOpen()) return;
+        QSqlQuery pragma(db);
+        pragma.exec(QStringLiteral("PRAGMA shrink_memory"));
     }
     void schedule()
     {
@@ -184,7 +199,7 @@ public:
         thread->start();
     }
     std::shared_ptr<MirrorState> state;
-    QThread *thread = nullptr;
+    QPointer<QThread> thread;
     SettingsWorker *worker = nullptr;
 };
 
@@ -215,7 +230,13 @@ std::shared_ptr<SettingsMirror> SettingsMirror::acquire(const QString &path, Tab
 SettingsMirror::SettingsMirror(QString path, Table table, QHash<QString, QString> values)
     : m_impl(std::make_unique<Impl>(this, std::move(path), table, std::move(values))) {}
 
-SettingsMirror::~SettingsMirror() { stop(); }
+SettingsMirror::~SettingsMirror()
+{
+    stop();
+    if (m_impl && m_impl->thread && m_impl->thread != QThread::currentThread()) {
+        m_impl->thread->wait();
+    }
+}
 
 QString SettingsMirror::setting(const QString &key, const QString &fallback) const
 {
@@ -302,6 +323,15 @@ void SettingsMirror::flush(QObject *context, std::function<void(bool)> done)
     }, Qt::QueuedConnection);
 }
 
+void SettingsMirror::releaseCacheMemory()
+{
+    QReadLocker guard(&m_impl->state->lock);
+    if (m_impl->state->stopping || m_impl->state->stopped) return;
+    QMetaObject::invokeMethod(m_impl->worker, [worker = m_impl->worker] {
+        worker->shrinkMemory();
+    }, Qt::QueuedConnection);
+}
+
 void SettingsMirror::stop()
 {
     QWriteLocker guard(&m_impl->state->lock);
@@ -313,6 +343,7 @@ void SettingsMirror::stop()
     m_impl->state->stopping = true;
     QMetaObject::invokeMethod(m_impl->worker, [worker = m_impl->worker, thread = m_impl->thread] {
         worker->drain();
-        thread->quit();
+        worker->closeDb();
+        if (thread) thread->quit();
     }, Qt::QueuedConnection);
 }

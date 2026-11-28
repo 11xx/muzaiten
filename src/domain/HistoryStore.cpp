@@ -15,8 +15,12 @@
 #include <QFile>
 
 #include <algorithm>
+#include <map>
+#include <mutex>
 #include <set>
 #include <thread>
+#include <vector>
+#include <sys/stat.h>
 
 namespace muzaiten::domain {
 namespace {
@@ -50,42 +54,74 @@ void verifyPair(const HistoryInstallation &meta, const CoreInstallation &partner
     fail(CoreErrorCode::UnknownSchema, "Invalid History writer identity");
 }
 
-unsigned verifySchema(const Database &sql)
+const std::vector<std::string_view> &expectedHistorySchemaDefinitions(RowId version)
+{
+    static std::mutex cacheMutex;
+    static std::map<RowId, std::vector<std::string_view>> cache;
+    std::scoped_lock lock(cacheMutex);
+    if (const auto it = cache.find(version); it != cache.end()) return it->second;
+    std::vector<std::string_view> definitions(std::begin(historySchema), std::end(historySchema));
+    const auto appendRange = [&](const auto &range) {
+        definitions.insert(definitions.end(), std::begin(range), std::end(range));
+    };
+    if (version >= pairedHistorySchemaVersion) appendRange(historyPairSchema);
+    if (version >= componentHistorySchemaVersion) appendRange(historyCountSchema);
+    if (version >= componentHistorySchemaVersion && version < historySchemaVersion)
+        definitions.push_back(historyCountSubjectV3);
+    if (version == componentHistorySchemaVersion) {
+        definitions.push_back(historyCountComponentV3);
+        definitions.push_back(historyCountScopeV3);
+    }
+    if (version >= singletonHistorySchemaVersion) appendRange(historySingletonCountSchema);
+    if (version >= runtimeHistorySchemaVersion) appendRange(historyRuntimeSchema);
+    if (version >= timelineHistorySchemaVersion) appendRange(historyTimelineSchema);
+    if (version >= selectionHistorySchemaVersion) appendRange(historySelectionIndexes);
+    if (version >= recoveryOccurrenceHistorySchemaVersion) definitions.push_back(recoveryOccurrenceSchema);
+    if (version >= historySchemaVersion) definitions.push_back(historyCountEditOriginSchema);
+    std::sort(definitions.begin(), definitions.end());
+    definitions.erase(std::unique(definitions.begin(), definitions.end()), definitions.end());
+    return cache.emplace(version, std::move(definitions)).first->second;
+}
+
+unsigned verifySchema(const Database &sql, const std::optional<struct stat> &fileInfo = std::nullopt,
+    std::string_view generation = {}, bool allowCache = false)
 {
     if (pragma(sql, "PRAGMA application_id") != historyApplicationId)
         fail(CoreErrorCode::WrongApplication, "File belongs to another SQLite application");
     const auto version = pragma(sql, "PRAGMA user_version");
     if (version < initialHistorySchemaVersion || version > historySchemaVersion)
         fail(CoreErrorCode::UnknownSchema, "Unsupported History schema");
-    std::set<std::string_view> definitions(std::begin(historySchema), std::end(historySchema));
-    if (version >= pairedHistorySchemaVersion)
-        definitions.insert(std::begin(historyPairSchema), std::end(historyPairSchema));
-    if (version >= componentHistorySchemaVersion)
-        definitions.insert(std::begin(historyCountSchema), std::end(historyCountSchema));
-    if (version >= componentHistorySchemaVersion && version < historySchemaVersion)
-        definitions.insert(historyCountSubjectV3);
-    if (version == componentHistorySchemaVersion) {
-        definitions.insert(historyCountComponentV3);
-        definitions.insert(historyCountScopeV3);
+    std::optional<VerifiedSchemaKey> cacheKey;
+    if (fileInfo && !generation.empty()) {
+        cacheKey = VerifiedSchemaKey{
+            fileInfo->st_dev,
+            fileInfo->st_ino,
+            historyApplicationId,
+            version,
+            pragma(sql, "PRAGMA schema_version"),
+            std::string(generation),
+        };
     }
-    if (version >= singletonHistorySchemaVersion)
-        definitions.insert(std::begin(historySingletonCountSchema), std::end(historySingletonCountSchema));
-    if (version >= runtimeHistorySchemaVersion)
-        definitions.insert(std::begin(historyRuntimeSchema), std::end(historyRuntimeSchema));
-    if (version >= timelineHistorySchemaVersion)
-        definitions.insert(std::begin(historyTimelineSchema), std::end(historyTimelineSchema));
-    if (version >= selectionHistorySchemaVersion)
-        definitions.insert(std::begin(historySelectionIndexes), std::end(historySelectionIndexes));
-    if (version >= recoveryOccurrenceHistorySchemaVersion)
-        definitions.insert(recoveryOccurrenceSchema);
-    if (version >= historySchemaVersion)
-        definitions.insert(historyCountEditOriginSchema);
+    if (allowCache && cacheKey && isSchemaVerifiedCached(*cacheKey))
+        return static_cast<unsigned>(version);
+    const auto &expected = expectedHistorySchemaDefinitions(version);
+    std::vector<std::uint8_t> seen(expected.size(), 0);
+    std::size_t remaining = expected.size();
     Query objects(sql, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
         AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
-    while (objects.next())
-        if (!definitions.erase(objects.text(0)))
+    while (objects.next()) {
+        const auto text = objects.text(0);
+        const auto it = std::lower_bound(expected.begin(), expected.end(), text);
+        if (it == expected.end() || *it != text)
             fail(CoreErrorCode::UnknownSchema, "Unexpected History schema object");
-    if (!definitions.empty()) fail(CoreErrorCode::UnknownSchema, "Incomplete History schema");
+        const auto index = static_cast<std::size_t>(it - expected.begin());
+        if (seen[index])
+            fail(CoreErrorCode::UnknownSchema, "Unexpected History schema object");
+        seen[index] = 1;
+        --remaining;
+    }
+    if (remaining != 0) fail(CoreErrorCode::UnknownSchema, "Incomplete History schema");
+    if (cacheKey) markSchemaVerified(std::move(*cacheKey));
     return static_cast<unsigned>(version);
 }
 
@@ -270,7 +306,9 @@ struct HistoryStore::Connection {
     Connection(const HistoryPath &selected, std::shared_ptr<GenerationLease> owner)
         : path(selected), lease(std::move(owner)),
           snapshot(lease ? nullptr : std::make_unique<LocalSnapshot>(path.core)),
-          sql(path.file, bool(lease), !lease), thread(std::this_thread::get_id()), writable(bool(lease)) {}
+          sql(path.file, bool(lease), !lease,
+              lease ? CacheProfile::WritableOwner : CacheProfile::TransientReader),
+          thread(std::this_thread::get_id()), writable(bool(lease)) {}
     HistoryPath path;
     std::shared_ptr<GenerationLease> lease;
     std::unique_ptr<LocalSnapshot> snapshot;
@@ -284,6 +322,11 @@ HistoryStore::HistoryStore(std::unique_ptr<Connection> connection) : db(std::mov
 HistoryStore::~HistoryStore() = default;
 HistoryStore::HistoryStore(HistoryStore &&) noexcept = default;
 HistoryStore &HistoryStore::operator=(HistoryStore &&) noexcept = default;
+
+void HistoryStore::shrinkMemory() const
+{
+    if (db) db->sql.shrinkMemory();
+}
 
 const HistoryStore::Connection &HistoryStore::connection(bool writable) const
 {
@@ -322,11 +365,19 @@ CoreResult<HistoryStore> HistoryStore::open(const HistoryPath &path, HistoryOpen
                 fail(CoreErrorCode::Busy, "History requires journal recovery by its owner");
         }
 
+        const auto statInfo = [&]() -> std::optional<struct stat> {
+            if (fresh) return std::nullopt;
+            try {
+                return StorePaths::privateFile(path.file);
+            } catch (const StorePaths::Refusal &error) {
+                fail(CoreErrorCode::UnsafePath, error.what());
+            }
+        }();
         const auto pair = partner ? *partner : checkedResult(
             checkedResult(CoreStore::open(path.core)).installation());
-        const auto verify = [&](const Database &sql) {
+        const auto verify = [&](const Database &sql, bool allowSchemaCache) {
             sql.exec("BEGIN");
-            const auto version = verifySchema(sql);
+            const auto version = verifySchema(sql, statInfo, path.core.generationId().text(), allowSchemaCache);
             if (version < headerVersion)
                 fail(CoreErrorCode::UnknownSchema, "History WAL predates its checkpointed schema");
             const auto installation = readHistoryInstallation(sql);
@@ -342,16 +393,21 @@ CoreResult<HistoryStore> HistoryStore::open(const HistoryPath &path, HistoryOpen
             && privateFileExists(path.file.native() + "-shm")) {
             // Check the effective schema before a writable open can checkpoint
             // it. This private mapping closes before the owner maps the WAL.
-            const Database inspection(path.file, false, true);
-            verify(inspection);
+            const Database inspection(path.file, false, true, CacheProfile::TransientReader);
+            verify(inspection, false);
         }
         if (fresh) seedDatabase(path.file, true);
         auto opened = std::make_unique<Connection>(path, std::move(lease));
         const auto &sql = opened->sql;
         if (fresh) {
             initialize(sql, pair);
+            if (const auto freshStat = StorePaths::privateFile(path.file)) {
+                markSchemaVerified({freshStat->st_dev, freshStat->st_ino, historyApplicationId,
+                    historySchemaVersion, pragma(sql, "PRAGMA schema_version"),
+                    path.core.generationId().text()});
+            }
         } else {
-            const auto version = verify(sql);
+            const auto version = verify(sql, !owner);
             if (owner) {
                 sql.exec("COMMIT");
                 sql.exec("PRAGMA synchronous=FULL");
@@ -366,6 +422,11 @@ CoreResult<HistoryStore> HistoryStore::open(const HistoryPath &path, HistoryOpen
                     if (version < recoveryOccurrenceHistorySchemaVersion) installRecoveryOccurrence(sql);
                     if (version < historySchemaVersion) upgradeCountEditOrigin(sql);
                     migration.commit();
+                    if (statInfo) {
+                        markSchemaVerified({statInfo->st_dev, statInfo->st_ino, historyApplicationId,
+                            historySchemaVersion, pragma(sql, "PRAGMA schema_version"),
+                            path.core.generationId().text()});
+                    }
                 }
             }
         }

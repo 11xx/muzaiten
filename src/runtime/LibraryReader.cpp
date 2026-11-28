@@ -31,6 +31,9 @@
 #include <limits>
 #include <stdexcept>
 #include <tuple>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 namespace {
 using namespace LocalCatalogue;
@@ -76,6 +79,11 @@ struct LibraryReader::CoreCache final {
     Handle acquire(const muzaiten::domain::CorePath &path, const QString &operation = QStringLiteral("library_read"))
     {
         return requireCoreRead(tryAcquire(path), operation);
+    }
+
+    void shrinkMemory()
+    {
+        if (store) store->shrinkMemory();
     }
 
     std::optional<muzaiten::domain::CoreStore> store;
@@ -128,6 +136,20 @@ public:
     {
         refreshFeatures();
         return *m_features;
+    }
+    void releaseIdleMemory(bool dropBrowseIndex)
+    {
+        if (dropBrowseIndex) browse = {};
+        if (libraryReady) library.shrinkCacheMemory();
+        if (ready) {
+            playlists.releaseCacheMemory();
+            if (history) history->releaseCacheMemory();
+        }
+        if (m_features) m_features->releaseCacheMemory();
+        core.shrinkMemory();
+#if defined(__GLIBC__)
+        malloc_trim(0);
+#endif
     }
     LibraryReader::Paths paths;
     Database library;
@@ -450,6 +472,9 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
             budgets.browseMemoryBytes, query.groupMode);
         if (cancelled()) return {};
         owned.browse = std::move(refreshed);
+#if defined(__GLIBC__)
+        malloc_trim(0);
+#endif
     }
 
     LibraryReader::CatalogueRows result;
@@ -1305,6 +1330,14 @@ void LibraryReader::supersede(QObject *context, Async::Revision revision)
     if (m_impl->catalogue) m_impl->catalogue->supersede(context, revision);
 }
 void LibraryReader::cancel(Async::RequestId request) { m_impl->workers.cancel(request); }
+void LibraryReader::releaseIdleMemory(bool dropBrowseIndex)
+{
+    const auto trim = [dropBrowseIndex](ReadStores &owned) {
+        owned.releaseIdleMemory(dropBrowseIndex);
+    };
+    m_impl->workers.forEachLane(trim);
+    if (m_impl->catalogue) m_impl->catalogue->forEachLane(trim);
+}
 void LibraryReader::stop()
 {
     auto remaining = std::make_shared<int>(m_impl->catalogue ? 2 : 1);

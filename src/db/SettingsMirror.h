@@ -29,6 +29,7 @@ public:
     // policy on their own connection. Failures arrive through writeFailed.
     bool disableAutoCheckpoint();
     void flush(QObject *context = nullptr, std::function<void(bool)> done = {});
+    void releaseCacheMemory();
     void stop();
 
 signals:

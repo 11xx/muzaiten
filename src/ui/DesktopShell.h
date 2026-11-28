@@ -51,6 +51,7 @@ private:
     QMenu *m_trayMenu;
     QTimer *m_releaseTimer;
     QTimer *m_shutdownTimer;
+    QTimer *m_memoryTrimTimer;
     quint64 m_showGeneration = 0;
     bool m_showWhenReady = true;
     bool m_creatingWindow = false;

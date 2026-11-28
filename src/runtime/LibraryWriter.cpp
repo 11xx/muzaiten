@@ -9,6 +9,9 @@
 
 #include <QUuid>
 #include <stdexcept>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 namespace {
 class WriteStores final {
@@ -195,4 +198,16 @@ Async::RequestId LibraryWriter::appendPlaylistItems(QObject *context, Async::Rev
 void LibraryWriter::supersede(QObject *context, Async::Revision revision) { m_impl->workers.supersede(context, revision); }
 void LibraryWriter::cancel(Async::RequestId request) { m_impl->workers.cancel(request); }
 void LibraryWriter::flush(QObject *context, std::function<void(bool)> done) { m_impl->workers.flush(context, std::move(done)); }
+void LibraryWriter::releaseIdleMemory()
+{
+    m_impl->workers.forEachLane([](WriteStores &writes) {
+        if (!writes.ready) return;
+        writes.library.shrinkCacheMemory();
+        writes.playlists.releaseCacheMemory();
+        writes.history.releaseCacheMemory();
+#if defined(__GLIBC__)
+        malloc_trim(0);
+#endif
+    });
+}
 void LibraryWriter::stop() { m_impl->workers.stop([this] { emit stopped(); }); }

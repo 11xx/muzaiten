@@ -185,6 +185,7 @@ public:
     HistoryStore(HistoryStore &&) noexcept;
     HistoryStore &operator=(HistoryStore &&) noexcept;
 
+    void shrinkMemory() const;
     CoreResult<HistoryInstallation> installation() const;
     CoreResult<std::optional<std::string>> listenOccurrence(std::string_view listen) const;
     CoreResult<std::optional<Holding>> find(std::string_view id) const;

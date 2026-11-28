@@ -130,6 +130,7 @@ public:
     // Fences admitted work on each lane, independently. Close first stops
     // admission, then drains work and releases the generation lease.
     void flush(QObject *requester, std::function<void(bool)> done);
+    void releaseIdleMemory();
     void close(std::function<void()> done = {});
 
     // Frontend acquisition. The returned view is immutable and can outlive

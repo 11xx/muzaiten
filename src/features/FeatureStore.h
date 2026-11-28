@@ -81,6 +81,7 @@ public:
     FeatureStore &operator=(const FeatureStore &) = delete;
 
     bool isOpen() const;
+    void releaseCacheMemory();
     int schemaVersion() const;
     qint64 contentGroupForPath(const QString &path) const;
     QHash<QString, qint64> contentGroupsForPaths(const QStringList &paths) const;

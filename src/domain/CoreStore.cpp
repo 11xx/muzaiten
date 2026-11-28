@@ -45,16 +45,19 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <map>
+#include <mutex>
 #include <set>
 #include <tuple>
 #include <utility>
+#include <vector>
 #include <sys/stat.h>
 #include <unistd.h>
 
 namespace muzaiten::domain {
 namespace detail {
 
-Database::Database(const std::filesystem::path &file, bool writable, bool readOnlyWal)
+Database::Database(const std::filesystem::path &file, bool writable, bool readOnlyWal,
+    std::optional<CacheProfile> profile)
 {
     sqlite3 *connection = nullptr;
     int flags = writable ? SQLITE_OPEN_READWRITE : SQLITE_OPEN_READONLY;
@@ -73,10 +76,56 @@ Database::Database(const std::filesystem::path &file, bool writable, bool readOn
     handle.reset(connection);
     check(status);
     check(sqlite3_busy_timeout(get(), 1500));
-    exec("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA cache_size=-65536");
-    if constexpr (sizeof(void *) >= 8) {
-        if (!file.empty()) exec("PRAGMA mmap_size=268435456");
+    const auto effective = profile.value_or(writable ? CacheProfile::WritableOwner : CacheProfile::TransientReader);
+    const char *cachePragma = "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA cache_size=-2048";
+    const char *mmapPragma = "PRAGMA mmap_size=0";
+    switch (effective) {
+    case CacheProfile::WritableOwner:
+        cachePragma = "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA cache_size=-4096";
+        mmapPragma = "PRAGMA mmap_size=67108864";
+        break;
+    case CacheProfile::ReusableReader:
+        cachePragma = "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA cache_size=-8192";
+        mmapPragma = "PRAGMA mmap_size=33554432";
+        break;
+    case CacheProfile::TransientReader:
+        break;
     }
+    exec(cachePragma);
+    if constexpr (sizeof(void *) >= 8) {
+        if (!file.empty()) exec(mmapPragma);
+    }
+}
+
+namespace {
+std::mutex &verifiedSchemaMutex()
+{
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::vector<VerifiedSchemaKey> &verifiedSchemaCache()
+{
+    static std::vector<VerifiedSchemaKey> entries;
+    return entries;
+}
+}
+
+bool isSchemaVerifiedCached(const VerifiedSchemaKey &key)
+{
+    std::scoped_lock lock(verifiedSchemaMutex());
+    const auto &entries = verifiedSchemaCache();
+    return std::find(entries.begin(), entries.end(), key) != entries.end();
+}
+
+void markSchemaVerified(VerifiedSchemaKey key)
+{
+    std::scoped_lock lock(verifiedSchemaMutex());
+    auto &entries = verifiedSchemaCache();
+    if (std::find(entries.begin(), entries.end(), key) != entries.end()) return;
+    constexpr std::size_t kMaxCachedSchemas = 32;
+    if (entries.size() >= kMaxCachedSchemas) entries.erase(entries.begin());
+    entries.push_back(std::move(key));
 }
 
 void Database::check(int status) const
@@ -127,64 +176,68 @@ void upsertChromaprintIndex(const Database &db, RowId fileRid, RowId evidenceRid
     }
 }
 
+namespace {
+const std::vector<std::string_view> &expectedCoreSchemaDefinitions(RowId version)
+{
+    static std::mutex cacheMutex;
+    static std::map<RowId, std::vector<std::string_view>> cache;
+    std::scoped_lock lock(cacheMutex);
+    if (const auto it = cache.find(version); it != cache.end()) return it->second;
+    std::vector<std::string_view> definitions(std::begin(catalogueSchema), std::end(catalogueSchema));
+    const auto appendRange = [&](const auto &range) {
+        definitions.insert(definitions.end(), std::begin(range), std::end(range));
+    };
+    if (version >= assertionSchemaVersion) appendRange(assertionSchema);
+    if (version >= viewSchemaVersion) appendRange(viewSchema);
+    if (version >= commandSchemaVersion) appendRange(commandSchema);
+    if (version >= pairSchemaVersion) appendRange(corePairSchema);
+    if (version >= observationSchemaVersion) appendRange(observationSchema);
+    if (version >= sourceSchemaVersion) definitions.push_back(sourceSchema);
+    if (version >= placementSchemaVersion) appendRange(filePlacementSchema);
+    if (version >= captureSchemaVersion) appendRange(fileCaptureSchema);
+    if (version >= scannerSourceSchemaVersion) appendRange(scannerSourceSchema);
+    if (version >= bindingSchemaVersion) appendRange(bindingSchema);
+    if (version >= ratingIntentSchemaVersion) appendRange(ratingIntentSchema);
+    if (version >= catalogueRevisionSchemaVersion) definitions.push_back(catalogueRevisionSchema);
+    if (version >= playlistSchemaVersion) appendRange(playlistSchema);
+    if (version >= queueSchemaVersion) appendRange(queueSchema);
+    if (version >= mpdSchemaVersion) appendRange(MpdCatalogue::Sql::schema);
+    if (version >= portableSchemaVersion) appendRange(portableSchema);
+    if (version >= portableProvenanceSchemaVersion) appendRange(portableProvenanceSchema);
+    if (version >= restoreProposalSchemaVersion) definitions.push_back(restoreProposalSchema);
+    if (version >= genreSettingsSchemaVersion) definitions.push_back(genreSettingsSchema);
+    if (version >= privateDerivedIndexSchemaVersion) definitions.push_back(queueHintSchema);
+    if (version >= pairEventIndexSchemaVersion) definitions.push_back(pairEventStateIndexSchema);
+    if (version >= fileLocatorIndexSchemaVersion) appendRange(fileLocatorIndexSchema);
+    if (version >= adHocFileSchemaVersion) appendRange(adHocFileSchema);
+    if (version >= exactContentIdentitySchemaVersion) appendRange(exactContentIdentitySchema);
+    if (version >= adHocContentProofSchemaVersion) appendRange(adHocContentProofSchema);
+    if (version >= chromaprintMatchSchemaVersion) appendRange(chromaprintMatchSchema);
+    std::sort(definitions.begin(), definitions.end());
+    definitions.erase(std::unique(definitions.begin(), definitions.end()), definitions.end());
+    return cache.emplace(version, std::move(definitions)).first->second;
+}
+}
+
 void verifyCoreSchemaObjects(const Database &db, RowId version)
 {
-    std::set<std::string_view> definitions(std::begin(catalogueSchema), std::end(catalogueSchema));
-    if (version >= assertionSchemaVersion)
-        definitions.insert(std::begin(assertionSchema), std::end(assertionSchema));
-    if (version >= viewSchemaVersion)
-        definitions.insert(std::begin(viewSchema), std::end(viewSchema));
-    if (version >= commandSchemaVersion)
-        definitions.insert(std::begin(commandSchema), std::end(commandSchema));
-    if (version >= pairSchemaVersion)
-        definitions.insert(std::begin(corePairSchema), std::end(corePairSchema));
-    if (version >= observationSchemaVersion)
-        definitions.insert(std::begin(observationSchema), std::end(observationSchema));
-    if (version >= sourceSchemaVersion)
-        definitions.insert(sourceSchema);
-    if (version >= placementSchemaVersion)
-        definitions.insert(std::begin(filePlacementSchema), std::end(filePlacementSchema));
-    if (version >= captureSchemaVersion)
-        definitions.insert(std::begin(fileCaptureSchema), std::end(fileCaptureSchema));
-    if (version >= scannerSourceSchemaVersion)
-        definitions.insert(std::begin(scannerSourceSchema), std::end(scannerSourceSchema));
-    if (version >= bindingSchemaVersion)
-        definitions.insert(std::begin(bindingSchema), std::end(bindingSchema));
-    if (version >= ratingIntentSchemaVersion)
-        definitions.insert(std::begin(ratingIntentSchema), std::end(ratingIntentSchema));
-    if (version >= catalogueRevisionSchemaVersion)
-        definitions.insert(catalogueRevisionSchema);
-    if (version >= playlistSchemaVersion)
-        definitions.insert(std::begin(playlistSchema), std::end(playlistSchema));
-    if (version >= queueSchemaVersion)
-        definitions.insert(std::begin(queueSchema), std::end(queueSchema));
-    if (version >= mpdSchemaVersion)
-        definitions.insert(std::begin(MpdCatalogue::Sql::schema), std::end(MpdCatalogue::Sql::schema));
-    if (version >= portableSchemaVersion)
-        definitions.insert(std::begin(portableSchema), std::end(portableSchema));
-    if (version >= portableProvenanceSchemaVersion)
-        definitions.insert(std::begin(portableProvenanceSchema), std::end(portableProvenanceSchema));
-    if (version >= restoreProposalSchemaVersion) definitions.insert(restoreProposalSchema);
-    if (version >= genreSettingsSchemaVersion) definitions.insert(genreSettingsSchema);
-    if (version >= privateDerivedIndexSchemaVersion) definitions.insert(queueHintSchema);
-    if (version >= pairEventIndexSchemaVersion) definitions.insert(pairEventStateIndexSchema);
-    if (version >= fileLocatorIndexSchemaVersion)
-        definitions.insert(std::begin(fileLocatorIndexSchema), std::end(fileLocatorIndexSchema));
-    if (version >= adHocFileSchemaVersion)
-        definitions.insert(std::begin(adHocFileSchema), std::end(adHocFileSchema));
-    if (version >= exactContentIdentitySchemaVersion)
-        definitions.insert(std::begin(exactContentIdentitySchema), std::end(exactContentIdentitySchema));
-    if (version >= adHocContentProofSchemaVersion)
-        definitions.insert(std::begin(adHocContentProofSchema), std::end(adHocContentProofSchema));
-    if (version >= chromaprintMatchSchemaVersion)
-        definitions.insert(std::begin(chromaprintMatchSchema), std::end(chromaprintMatchSchema));
+    const auto &expected = expectedCoreSchemaDefinitions(version);
+    std::vector<std::uint8_t> seen(expected.size(), 0);
+    std::size_t remaining = expected.size();
     Query objects(db, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
         AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
     while (objects.next()) {
-        if (!definitions.erase(objects.text(0)))
+        const auto sql = objects.text(0);
+        const auto it = std::lower_bound(expected.begin(), expected.end(), sql);
+        if (it == expected.end() || *it != sql)
             fail(CoreErrorCode::UnknownSchema, "Unexpected Core schema object");
+        const auto index = static_cast<std::size_t>(it - expected.begin());
+        if (seen[index])
+            fail(CoreErrorCode::UnknownSchema, "Unexpected Core schema object");
+        seen[index] = 1;
+        --remaining;
     }
-    if (!definitions.empty()) fail(CoreErrorCode::UnknownSchema, "Incomplete Core schema");
+    if (remaining != 0) fail(CoreErrorCode::UnknownSchema, "Incomplete Core schema");
 }
 
 CoreInstallation readInstallation(const Database &db)
@@ -380,14 +433,27 @@ FileState diskFile(const fs::path &file)
     }
 }
 
-int verifyInstallation(const Database &db, const GenerationId &generation)
+int verifyInstallation(const Database &db, const GenerationId &generation,
+    const std::optional<struct stat> &fileInfo = std::nullopt, bool allowSchemaCache = false)
 {
     if (pragma(db, "PRAGMA application_id") != applicationId)
         fail(CoreErrorCode::WrongApplication, "File belongs to another SQLite application");
     const auto version = pragma(db, "PRAGMA user_version");
     if (version < catalogueSchemaVersion || version > schemaVersion)
         fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
-    verifyCoreSchemaObjects(db, version);
+    std::optional<VerifiedSchemaKey> cacheKey;
+    if (fileInfo) {
+        cacheKey = VerifiedSchemaKey{
+            fileInfo->st_dev,
+            fileInfo->st_ino,
+            applicationId,
+            version,
+            pragma(db, "PRAGMA schema_version"),
+            generation.text(),
+        };
+    }
+    const bool cached = allowSchemaCache && cacheKey && isSchemaVerifiedCached(*cacheKey);
+    if (!cached) verifyCoreSchemaObjects(db, version);
     const auto meta = readInstallation(db);
     const auto validLocalId = [](std::string_view value, std::string_view prefix, bool minted) {
         try {
@@ -405,6 +471,7 @@ int verifyInstallation(const Database &db, const GenerationId &generation)
     Query basis(db, R"(SELECT 1 FROM identity i JOIN principal_trust t ON t.origin_rid=i.rid
         WHERE i.public_id=?1 AND t.basis='own-origin')", meta.writerOrigin);
     if (!basis.next()) fail(CoreErrorCode::UnknownSchema, "Missing local writer basis");
+    if (cacheKey && !cached) markSchemaVerified(std::move(*cacheKey));
     return static_cast<int>(version);
 }
 
@@ -624,9 +691,12 @@ void initializeCoreSchema(const Database &db, std::string_view generation, std::
 }
 
 struct CoreStore::Connection {
-    Connection(const CorePath &path, std::shared_ptr<GenerationLease> owner, bool write, bool roWal)
+    Connection(const CorePath &path, std::shared_ptr<GenerationLease> owner, bool write, bool roWal, bool reusableMode)
         : lease(std::move(owner)), snapshot(lease ? nullptr : std::make_unique<LocalSnapshot>(path)),
-          sql(path.file, write, roWal), sources(sql), writable(write),
+          sql(path.file, write, roWal,
+              write ? CacheProfile::WritableOwner
+                    : (reusableMode ? CacheProfile::ReusableReader : CacheProfile::TransientReader)),
+          sources(sql), writable(write),
           profile(path.profilePaths()),
           dataRoot(StorePaths::absolute(path.profilePaths().data)),
           generation(path.generationId().text()),
@@ -724,6 +794,11 @@ bool CoreStore::matchesPath(const CorePath &path) const
     }
 }
 
+void CoreStore::shrinkMemory() const
+{
+    if (db) db->sql.shrinkMemory();
+}
+
 CoreResult<CoreStore::ReadSnapshotScope> CoreStore::beginSnapshot(const CorePath &path)
 {
     return storeResult([&] {
@@ -747,7 +822,7 @@ CoreResult<CoreStore::ReadSnapshotScope> CoreStore::beginSnapshot(const CorePath
         if (version < catalogueSchemaVersion || version > schemaVersion)
             fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
         if (version != db->version)
-            db->version = verifyInstallation(db->sql, path.generation);
+            db->version = verifyInstallation(db->sql, path.generation, info, true);
         return scope;
     });
 }
@@ -790,11 +865,11 @@ CoreResult<CoreStore> CoreStore::open(const CorePath &path, CoreOpen mode,
         if (state == FileState::Missing || (state == FileState::Empty && mode != CoreOpen::Initialize))
             fail(CoreErrorCode::Unopened, "Core has not been initialized");
 
-        const auto statInfo = reusable ? checkedPrivateFile(path.file) : std::nullopt;
+        const auto statInfo = checkedPrivateFile(path.file);
         const bool readOnlyWal = paired && !writable;
         if (readOnlyWal && privateFileExists(path.file.native() + "-journal"))
             fail(CoreErrorCode::Busy, "Core requires journal recovery by its owner");
-        auto connection = std::make_unique<Connection>(path, std::move(lease), writable, readOnlyWal);
+        auto connection = std::make_unique<Connection>(path, std::move(lease), writable, readOnlyWal, reusable);
         const auto &sql = connection->sql;
         if (maxReadVmSteps) {
             connection->readCancelled = cancelled;
@@ -809,9 +884,13 @@ CoreResult<CoreStore> CoreStore::open(const CorePath &path, CoreOpen mode,
         }
         if (state == FileState::Empty) {
             initialize(sql, path.generation);
+            if (statInfo) {
+                markSchemaVerified({statInfo->st_dev, statInfo->st_ino, applicationId, schemaVersion,
+                    pragma(sql, "PRAGMA schema_version"), path.generation.text()});
+            }
         } else {
             sql.exec("BEGIN");
-            connection->version = verifyInstallation(sql, path.generation);
+            connection->version = verifyInstallation(sql, path.generation, statInfo, !writable);
             if (connection->version < static_cast<int>(state))
                 fail(CoreErrorCode::UnknownSchema, "Core WAL predates its checkpointed schema");
             if (writable && connection->version < schemaVersion) {
@@ -839,6 +918,10 @@ CoreResult<CoreStore> CoreStore::open(const CorePath &path, CoreOpen mode,
             if (connection->version < schemaVersion && !deferUpgrade) {
                 upgrade(sql, path.generation, cancelled);
                 connection->version = schemaVersion;
+                if (statInfo) {
+                    markSchemaVerified({statInfo->st_dev, statInfo->st_ino, applicationId, schemaVersion,
+                        pragma(sql, "PRAGMA schema_version"), path.generation.text()});
+                }
             }
             sql.configureWal(paired);
             // The first WAL mapping in this process belongs to the owner.

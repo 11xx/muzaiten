@@ -127,6 +127,7 @@ public:
     // Drops retained store pages once the frontend that asked for them is
     // destroyed, and restores the interactive budget when a window opens.
     void releaseIdleMemory();
+    void trimMemoryCaches();
     void restoreInteractiveMemory();
     void setAnalysisRunning(bool running) { m_analysisRunning = running; }
     bool radioLoading() const { return m_radioLoading; }

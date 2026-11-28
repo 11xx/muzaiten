@@ -167,6 +167,7 @@ public:
         std::function<void(Async::Result<PersonalAnnotations>)> done);
     void supersede(QObject *context, Async::Revision revision);
     void cancel(Async::RequestId request);
+    void releaseIdleMemory(bool dropBrowseIndex = true);
     void stop();
 
 signals:

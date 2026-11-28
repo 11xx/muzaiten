@@ -4,6 +4,11 @@
 
 ### Performance
 
+- Right-sized SQLite page cache and mmap budgets by connection role across Core,
+  History, Library, and Feature stores, cached verified schema checks across
+  repeated read-only opens keyed by file identity and schema version, and wired
+  background store/browse idle memory trimming across `DomainCoordinator`,
+  `LibraryReader`, `LibraryWriter`, `AppCore`, `DesktopShell`, and `MainWindow`.
 - Eliminated Search typing blank flicker by keeping visible results and
   highlight queries intact until replacement results swap in, removed
   per-keystroke CoreStore opens from `SearchWorker::runQuery`, enabled

@@ -586,6 +586,9 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
     new IdleReleaseController(m_rootSplitter,
                              [this] {
                                  QMetaObject::invokeMethod(m_artworkCache, "releaseCacheMemory", Qt::QueuedConnection);
+                                 if (m_libraryReader != nullptr) {
+                                     m_libraryReader->releaseIdleMemory(/*dropBrowseIndex=*/true);
+                                 }
                              },
                              {},
                              deepReleaseMs());

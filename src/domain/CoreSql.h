@@ -6,6 +6,7 @@
 #include "musicdata/CodecError.h"
 
 #include <sqlite3.h>
+#include <sys/types.h>
 #include <type_traits>
 
 namespace muzaiten::domain { struct AdmitCatalogue; struct ReconcileLegacyIdentities; }
@@ -62,20 +63,37 @@ void createPrivateDirectories(const std::filesystem::path &path);
 std::uint64_t walFileBytes(const std::filesystem::path &file);
 void seedDatabase(const std::filesystem::path &file, bool exclusive = false);
 
+enum class CacheProfile { WritableOwner, ReusableReader, TransientReader };
+
 class Database {
 public:
     // SQLite owns the local, delete-on-close backing file of a temporary database.
     Database() : Database({}, true) {}
-    explicit Database(const std::filesystem::path &file, bool writable, bool readOnlyWal = false);
+    explicit Database(const std::filesystem::path &file, bool writable, bool readOnlyWal = false,
+        std::optional<CacheProfile> profile = std::nullopt);
     void check(int status) const;
     void exec(const char *sql) const { check(sqlite3_exec(handle.get(), sql, nullptr, nullptr, nullptr)); }
     RowId inserted() const { return sqlite3_last_insert_rowid(handle.get()); }
     sqlite3 *get() const { return handle.get(); }
     void configureWal(bool persistent) const;
+    void shrinkMemory() const { if (handle) sqlite3_db_release_memory(handle.get()); }
 
 private:
     std::unique_ptr<sqlite3, decltype(&sqlite3_close_v2)> handle{nullptr, sqlite3_close_v2};
 };
+
+struct VerifiedSchemaKey {
+    dev_t device = 0;
+    ino_t inode = 0;
+    RowId application = 0;
+    RowId userVersion = 0;
+    RowId schemaVersion = 0;
+    std::string generation;
+    bool operator==(const VerifiedSchemaKey &) const = default;
+};
+
+bool isSchemaVerifiedCached(const VerifiedSchemaKey &key);
+void markSchemaVerified(VerifiedSchemaKey key);
 
 RowId pragma(const Database &db, const char *sql);
 void verifyCoreSchemaObjects(const Database &db, RowId version);

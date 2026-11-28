@@ -1995,6 +1995,32 @@ void AppCore::releaseIdleMemory()
     if (m_listenHistory) {
         m_listenHistory->releaseCacheMemory();
     }
+    if (m_catalogueOwner) {
+        m_catalogueOwner->releaseIdleMemory();
+    }
+
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
+}
+
+void AppCore::trimMemoryCaches()
+{
+    if (m_database) {
+        m_database->shrinkCacheMemory();
+    }
+    if (m_playlistDb) {
+        m_playlistDb->releaseCacheMemory();
+    }
+    if (m_state) {
+        m_state->releaseCacheMemory();
+    }
+    if (m_listenHistory) {
+        m_listenHistory->releaseCacheMemory();
+    }
+    if (m_catalogueOwner) {
+        m_catalogueOwner->releaseIdleMemory();
+    }
 
 #if defined(__GLIBC__)
     malloc_trim(0);

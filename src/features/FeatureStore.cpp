@@ -159,6 +159,8 @@ FeatureStore::FeatureStore(const QString &path)
 
     SqlUtil::Query queryOnly(m_db);
     queryOnly.exec(QStringLiteral("PRAGMA query_only=ON"));
+    queryOnly.exec(QStringLiteral("PRAGMA cache_size=-4096"));
+    queryOnly.exec(QStringLiteral("PRAGMA mmap_size=0"));
 
     SqlUtil::Query versionQuery(m_db);
     if (!versionQuery.exec(QStringLiteral("SELECT value FROM meta WHERE key = 'schema_version'"))
@@ -183,6 +185,16 @@ FeatureStore::FeatureStore(const QString &path)
 std::unique_ptr<FeatureStore> FeatureStore::closed()
 {
     return std::unique_ptr<FeatureStore>(new FeatureStore());
+}
+
+void FeatureStore::releaseCacheMemory()
+{
+    MUZAITEN_ASSERT_NOT_GUI("FeatureStore::releaseCacheMemory");
+    if (!m_db.isOpen()) {
+        return;
+    }
+    SqlUtil::Query pragma(m_db);
+    pragma.exec(QStringLiteral("PRAGMA shrink_memory"));
 }
 
 std::unique_ptr<FeatureStore> FeatureStore::openInspected(const QString &path, QString *error)
