@@ -805,6 +805,15 @@ add_test(NAME test_fold_han_data
 add_test(NAME test_fold_han_rare
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_fold_han_rare.py)
 
+add_executable(test_idle_timers
+    test_idle_timers.cpp
+)
+target_include_directories(test_idle_timers PRIVATE ../src .)
+target_link_libraries(test_idle_timers PRIVATE muzaiten_runtime muzaiten_ui_app Qt6::Core Qt6::Widgets Qt6::Test)
+target_compile_features(test_idle_timers PRIVATE cxx_std_26)
+add_test(NAME test_idle_timers COMMAND test_idle_timers)
+set_tests_properties(test_idle_timers PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
 add_executable(test_allocator_and_lazy_history
     test_allocator_and_lazy_history.cpp
 )

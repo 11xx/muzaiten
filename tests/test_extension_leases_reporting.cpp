@@ -1817,6 +1817,7 @@ void ExtensionLeasesReportingTest::disableBehaviorAndBoundedShutdown()
     const qsizetype unackedBeforeShutdown = fx.outboxEvents(id, true).size();
     QVERIFY(unackedBeforeShutdown >= 2);
     bool clean = false;
+    player.setMediaResolver(nullptr);
     QVERIFY(fx.close(std::chrono::milliseconds(2000), &clean));
     QVERIFY(clean);
     QVERIFY(QTest::qWaitFor([&] { return ::kill(static_cast<pid_t>(secondPid), 0) != 0; }, 5000));

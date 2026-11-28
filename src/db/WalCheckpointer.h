@@ -84,6 +84,7 @@ public:
     // Returns without joining. Completion follows worker cleanup and thread exit.
     void shutdown(QObject *context, std::function<void()> done = {});
     bool isStopped() const;
+    bool isIdleTimerActiveForTest() const;
 
 private:
     struct State;

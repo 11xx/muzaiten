@@ -31,7 +31,8 @@ PlaybackStateKeeper::PlaybackStateKeeper(PlayerCore &player, PlaybackBackend &ba
     m_savePosition = settings.value(QStringLiteral("savePosition")).toBool(true);
     m_restoreState = settings.value(QStringLiteral("restorePlaybackState")).toBool(true);
     m_saveTimer.setSingleShot(true);
-    m_saveTimer.setInterval(1000);
+    m_saveTimer.setTimerType(Qt::CoarseTimer);
+    m_saveTimer.setInterval(5000);
     connect(&m_saveTimer, &QTimer::timeout, this, [this] { save(); });
     connect(&m_player, &PlayerCore::stopAfterTriggered, this, &PlaybackStateKeeper::invalidateResume);
     connect(&m_player, &PlayerCore::queueChanged, this, [this] {
@@ -75,8 +76,8 @@ PlaybackStateKeeper::PlaybackStateKeeper(PlayerCore &player, PlaybackBackend &ba
             settleResume(*m_resume);
         }, Qt::QueuedConnection);
     });
-    connect(&m_backend, &PlaybackBackend::stateChanged, this, [this] { schedule(); });
-    connect(&m_backend, &PlaybackBackend::positionChanged, this, [this] { schedule(); });
+    connect(&m_backend, &PlaybackBackend::stateChanged, this, [this] { schedule(false, 250); });
+    connect(&m_backend, &PlaybackBackend::positionChanged, this, [this] { schedule(false, 5000); });
 }
 
 void PlaybackStateKeeper::setResumeSettings(bool savePosition, bool restoreState)
@@ -90,11 +91,18 @@ void PlaybackStateKeeper::setResumeSettings(bool savePosition, bool restoreState
         emit failed(m_library.lastError());
 }
 
-void PlaybackStateKeeper::schedule(bool immediate)
+void PlaybackStateKeeper::schedule(bool immediate, int delayMs)
 {
     if (m_stopping || (!m_savePosition && !m_restoreState)) return;
-    if (immediate) save();
-    else if (!m_saveTimer.isActive()) m_saveTimer.start();
+    if (immediate) {
+        m_saveTimer.stop();
+        save();
+        return;
+    }
+    const int targetMs = std::max(0, delayMs);
+    if (!m_saveTimer.isActive() || m_saveTimer.remainingTime() > targetMs) {
+        m_saveTimer.start(targetMs);
+    }
 }
 
 void PlaybackStateKeeper::save(bool force)

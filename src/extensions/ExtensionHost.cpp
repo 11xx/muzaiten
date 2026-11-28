@@ -429,7 +429,6 @@ public:
         QObject::connect(&wakeTimer, &QTimer::timeout, q, [this] { serviceWakes(); });
         maintenance.setInterval(timing.maintenanceMs);
         QObject::connect(&maintenance, &QTimer::timeout, q, [this] { tick(); });
-        maintenance.start();
         QObject::connect(&shutdownTimer, &QTimer::timeout, q, [this] { checkShutdown(); });
         QObject::connect(q, &ExtensionHost::extensionsChanged, q, [this] {
             for (const auto &route : catalogueRoutes.keys()) advanceCatalogueRoute(route);
@@ -601,6 +600,7 @@ public:
                         ++current->manifest.status.outboxBacklog;
                         if (current->manifest.status.oldestUnackedMs == 0)
                             current->manifest.status.oldestUnackedMs = now();
+                        syncMaintenanceTimer();
                     }
                     if (!shuttingDown) refresh();
                     if (current && current->enabled
@@ -1418,6 +1418,7 @@ public:
             QDir(paths.dataRoot).filePath(id), QDir(paths.stateRoot).filePath(id), QDir(paths.cacheRoot).filePath(id), q);
         entry.process = process;
         entry.manifest.status.state = ExtensionStatus::State::Starting;
+        syncMaintenanceTimer();
         process->releaseAbandonedLease = [this, id, generation](const QString &leaseId, const QString &occurrence,
                                                                 const std::optional<ExtensionConnectionRef> &scope) {
             MediaLease lease;
@@ -1517,6 +1518,7 @@ public:
         if (entry->activeWork == 0) entry->activeHoldStarted = false;
         if (deferForConnection && !entry->binding) {
             entry->pendingScoped.append({requestId, entry->generation, method, *expectedBinding, params, std::move(done), now() + 8000});
+            syncMaintenanceTimer();
             return requestId;
         }
         auto scoped = params;
@@ -2311,9 +2313,32 @@ public:
             if (shutdownDraining) checkShutdown();
         });
     }
+    bool needsMaintenance() const
+    {
+        if (shuttingDown) return false;
+        for (const auto &[id, entry] : entries) {
+            const auto &status = entry.manifest.status;
+            if (!entry.pendingScoped.isEmpty()) return true;
+            if (status.oldestUnackedMs > 0 && !entry.backlogNotice) return true;
+            if (status.outboxBacklog > 0) return true;
+            if (entry.process) return true;
+        }
+        return false;
+    }
+    void syncMaintenanceTimer()
+    {
+        if (needsMaintenance()) {
+            if (!maintenance.isActive()) maintenance.start();
+        } else if (maintenance.isActive()) {
+            maintenance.stop();
+        }
+    }
     void tick()
     {
-        if (shuttingDown) return;
+        if (shuttingDown) {
+            maintenance.stop();
+            return;
+        }
         for (auto &[id, entry] : entries) {
             auto &status = entry.manifest.status;
             const qint64 nowMs = now();
@@ -2340,6 +2365,7 @@ public:
                 && (entry.activeWork == 0 || entry.activeUntil.hasExpired()) && nowMs - entry.idleSince >= timing.idleMs)
                 entry.process->stop();
         }
+        syncMaintenanceTimer();
     }
     void finishShutdown(bool clean)
     {
@@ -3014,6 +3040,11 @@ void ExtensionHost::shutdown(std::chrono::milliseconds budget, std::function<voi
     d->shutdownStarting = false;
     d->checkShutdown();
 }
+bool ExtensionHost::maintenanceTimerActiveForTest() const
+{
+    return d && d->maintenance.isActive();
+}
+
 QJsonObject ExtensionHost::handleIpc(const QString &command, const QJsonObject &args)
 {
     if (command == QStringLiteral("extensions-list") || command == QStringLiteral("extensions-status")) {

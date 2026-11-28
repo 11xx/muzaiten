@@ -97,6 +97,7 @@ public:
     using CorrelationDrain = std::function<void(std::function<void(bool)>)>;
     void shutdown(std::chrono::milliseconds budget, std::function<void(bool)> done,
                   CorrelationDrain drainCorrelations = {});
+    bool maintenanceTimerActiveForTest() const;
     QJsonObject handleIpc(const QString &command, const QJsonObject &args);
 signals:
     void extensionsChanged();

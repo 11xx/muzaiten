@@ -16,7 +16,7 @@ class PlaybackStateKeeper final : public QObject {
 public:
     PlaybackStateKeeper(PlayerCore &player, PlaybackBackend &backend, Database &library,
                         SettingsStore &state, QueueSession &queue, QObject *parent = nullptr);
-    void schedule(bool immediate = false);
+    void schedule(bool immediate = false, int delayMs = 250);
     void save(bool force = false);
     void restore();
     void resumeAt(int queueIndex, qint64 positionMs, bool playing, int settleDelayMs = 250);

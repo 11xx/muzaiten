@@ -3,6 +3,7 @@
 #include "core/ThreadGuard.h"
 
 #include <QFileInfo>
+#include <QFileSystemWatcher>
 #include <QHash>
 #include <QMetaObject>
 #include <QObject>
@@ -103,8 +104,10 @@ std::shared_ptr<WatchSlot> findWatchSlot(const QString &canonicalPath)
 // used and closed there.
 class WalCheckpointWorker final : public QObject {
 public:
-    explicit WalCheckpointWorker(std::chrono::milliseconds pollInterval)
-        : m_pollInterval(pollInterval)
+    WalCheckpointWorker(std::chrono::milliseconds pollInterval,
+                        std::shared_ptr<std::atomic<bool>> idleTimerActive)
+        : m_pollInterval(pollInterval),
+          m_idleTimerActive(std::move(idleTimerActive))
     {
     }
 
@@ -148,14 +151,24 @@ public:
         watched.slot->workerThread = QThread::currentThread();
         watched.slot->connectionName = watched.connectionName;
         registerWatchSlot(watched.canonicalPath, watched.slot);
+        const QString walPath = watched.walPath;
+        const QString parentDir = QFileInfo(walPath).absolutePath();
         m_watched.push_back(std::move(watched));
+        ensureWatcher();
+        if (!parentDir.isEmpty() && !m_fsWatcher->directories().contains(parentDir)) {
+            m_fsWatcher->addPath(parentDir);
+        }
+        if (QFileInfo::exists(walPath) && !m_fsWatcher->files().contains(walPath)) {
+            m_fsWatcher->addPath(walPath);
+        }
         if (m_timer == nullptr) {
             m_timer = new QTimer(this);
+            m_timer->setSingleShot(true);
             m_timer->setTimerType(Qt::CoarseTimer);
             m_timer->setInterval(m_pollInterval);
             connect(m_timer, &QTimer::timeout, this, [this] { poll(); });
-            m_timer->start();
         }
+        checkAndArmIdlePoll();
         return true;
     }
 
@@ -186,8 +199,11 @@ public:
 
     void shutdown()
     {
+        delete m_fsWatcher;
+        m_fsWatcher = nullptr;
         delete m_timer;
         m_timer = nullptr;
+        if (m_idleTimerActive) m_idleTimerActive->store(false, std::memory_order_release);
         delete m_retryTimer;
         m_retryTimer = nullptr;
         for (const Watched &watched : m_watched) {
@@ -331,15 +347,66 @@ private:
         return query.value(0).toLongLong();
     }
 
+    static qint64 walFrames(const Watched &watched)
+    {
+        return std::max<qint64>(0, QFileInfo(watched.walPath).size() - 32) / watched.frameBytes;
+    }
+
+    void ensureWatcher()
+    {
+        if (m_fsWatcher != nullptr) return;
+        m_fsWatcher = new QFileSystemWatcher(this);
+        connect(m_fsWatcher, &QFileSystemWatcher::fileChanged, this, [this](const QString &) {
+            onFilesystemActivity();
+        });
+        connect(m_fsWatcher, &QFileSystemWatcher::directoryChanged, this, [this](const QString &) {
+            onFilesystemActivity();
+        });
+    }
+
+    void onFilesystemActivity()
+    {
+        if (m_fsWatcher != nullptr) {
+            const QStringList tracked = m_fsWatcher->files();
+            for (const Watched &watched : m_watched) {
+                if (QFileInfo::exists(watched.walPath) && !tracked.contains(watched.walPath)) {
+                    m_fsWatcher->addPath(watched.walPath);
+                }
+            }
+        }
+        checkAndArmIdlePoll();
+    }
+
+    void checkAndArmIdlePoll()
+    {
+        if (m_timer == nullptr) return;
+        bool anyDirty = false;
+        for (const Watched &watched : m_watched) {
+            if (walFrames(watched) >= WalCheckpointer::kIdleCheckpointFrames) {
+                anyDirty = true;
+                break;
+            }
+        }
+        if (anyDirty) {
+            if (!m_timer->isActive()) {
+                m_timer->start();
+            }
+            if (m_idleTimerActive) m_idleTimerActive->store(true, std::memory_order_release);
+        } else if (!m_timer->isActive()) {
+            if (m_idleTimerActive) m_idleTimerActive->store(false, std::memory_order_release);
+        }
+    }
+
     void poll()
     {
+        if (m_idleTimerActive) m_idleTimerActive->store(false, std::memory_order_release);
         for (Watched &watched : m_watched) {
             // The WAL file holds a 32-byte header and then whole frames; this
             // connection's restarts truncate it, so its size counts the frames
             // written since. A restart by a writer that checkpoints its own
             // commits leaves the size behind, which keeps this count high
             // until the next restart here truncates the file.
-            const qint64 frames = std::max<qint64>(0, QFileInfo(watched.walPath).size() - 32) / watched.frameBytes;
+            const qint64 frames = walFrames(watched);
             if (frames < WalCheckpointer::kIdleCheckpointFrames) continue;
             const QSqlDatabase db = QSqlDatabase::database(watched.connectionName, false);
             const std::optional<qint64> version = dataVersion(db);
@@ -363,6 +430,7 @@ private:
                 }
             }
         }
+        checkAndArmIdlePoll();
     }
 
     static CheckpointResult checkpoint(QSqlDatabase db)
@@ -387,13 +455,16 @@ private:
     }
 
     std::chrono::milliseconds m_pollInterval;
+    std::shared_ptr<std::atomic<bool>> m_idleTimerActive;
     std::vector<Watched> m_watched;
+    QFileSystemWatcher *m_fsWatcher = nullptr;
     QTimer *m_timer = nullptr;
     QTimer *m_retryTimer = nullptr;
 };
 
 struct WalCheckpointer::State {
     std::atomic<bool> stopped{false};
+    std::shared_ptr<std::atomic<bool>> idleTimerActive = std::make_shared<std::atomic<bool>>(false);
 };
 
 WalCheckpointer::CommitOutcome WalCheckpointer::notifyWalCommit(const QString &databasePath, int walFrames)
@@ -477,7 +548,7 @@ WalCheckpointer::SlotStatus WalCheckpointer::slotStatus(const StoreFile &file)
 
 WalCheckpointer::WalCheckpointer(std::chrono::milliseconds pollInterval)
     : m_state(std::make_shared<State>()), m_thread(new QThread),
-      m_worker(new WalCheckpointWorker(pollInterval))
+      m_worker(new WalCheckpointWorker(pollInterval, m_state->idleTimerActive))
 {
     MUZAITEN_ASSERT_NOT_GUI("WalCheckpointer::WalCheckpointer");
     m_thread->setObjectName(QStringLiteral("WalCheckpointer"));
@@ -497,6 +568,11 @@ WalCheckpointer::~WalCheckpointer()
 bool WalCheckpointer::isStopped() const
 {
     return m_state->stopped.load(std::memory_order_acquire);
+}
+
+bool WalCheckpointer::isIdleTimerActiveForTest() const
+{
+    return m_state->idleTimerActive->load(std::memory_order_acquire);
 }
 
 void WalCheckpointer::shutdown(QObject *context, std::function<void()> done)

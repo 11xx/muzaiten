@@ -358,10 +358,20 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                         QTimer::singleShot(20000, state->core.data(), &AppCore::maybeAutoResumeListenBrainzBackfill);
                         state->core->restoreQueueSession();
                         state->core->publishExternalControls();
-                        state->core->m_coreScanStore->settleBindings(0, true, [] {});
-                        state->core->scanService()->pumpMetadataFill();
-                        state->core->ratingSyncService()->startCoreRatingWorker();
-                        state->core->scheduleLegacyIdentityReconciliation();
+                        const QPointer<AppCore> coreGuard(state->core.data());
+                        const auto scheduleStartupJob = [state, coreGuard](int delayMs, auto &&job) {
+                            QTimer::singleShot(delayMs, state->core.data(),
+                                [state, coreGuard, job = std::forward<decltype(job)>(job)]() mutable {
+                                    if (!state || state->stopping || !coreGuard) return;
+                                    job(*coreGuard);
+                                });
+                        };
+                        scheduleStartupJob(250, [](AppCore &c) { c.ratingSyncService()->startCoreRatingWorker(); });
+                        scheduleStartupJob(750, [](AppCore &c) {
+                            if (c.m_coreScanStore) c.m_coreScanStore->settleBindings(0, true, [] {});
+                        });
+                        scheduleStartupJob(1500, [](AppCore &c) { c.scanService()->pumpMetadataFill(); });
+                        scheduleStartupJob(2500, [](AppCore &c) { c.scheduleLegacyIdentityReconciliation(); });
                         state->core->scheduleFileSummaryBackfill();
                     }
                 }

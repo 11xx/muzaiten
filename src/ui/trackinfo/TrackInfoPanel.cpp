@@ -12,6 +12,7 @@
 #include <QFileInfo>
 #include <QFont>
 #include <QGuiApplication>
+#include <QHideEvent>
 #include <QJsonValue>
 #include <QLabel>
 #include <QMap>
@@ -19,7 +20,9 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPaintEvent>
+#include <QPointer>
 #include <QResizeEvent>
+#include <QShowEvent>
 #include <QTimer>
 #include <QVBoxLayout>
 
@@ -38,7 +41,8 @@ enum class TrackInfoOverflowMode {
 class TrackInfoLabel final : public QLabel {
 public:
     explicit TrackInfoLabel(QWidget *parent = nullptr)
-        : QLabel(parent)
+        : QLabel(parent),
+          m_scrollTimer(this)
     {
         setTextInteractionFlags(Qt::NoTextInteraction);
         setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
@@ -116,14 +120,38 @@ protected:
         resetScrollState();
     }
 
+    void showEvent(QShowEvent *event) override
+    {
+        QLabel::showEvent(event);
+        syncWindowWatcher();
+        updateScrollTimer();
+    }
+
+    void hideEvent(QHideEvent *event) override
+    {
+        QLabel::hideEvent(event);
+        m_scrollTimer.stop();
+    }
+
     void changeEvent(QEvent *event) override
     {
         QLabel::changeEvent(event);
         if (event->type() == QEvent::FontChange) {
             resetScrollState();
+        } else if (event->type() == QEvent::ParentChange) {
+            syncWindowWatcher();
+            updateScrollTimer();
         } else if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange || event->type() == QEvent::StyleChange) {
             update();
         }
+    }
+
+    bool eventFilter(QObject *watched, QEvent *event) override
+    {
+        if (watched == m_watchedWindow && event->type() == QEvent::WindowStateChange) {
+            updateScrollTimer();
+        }
+        return QLabel::eventFilter(watched, event);
     }
 
     void mousePressEvent(QMouseEvent *event) override
@@ -250,9 +278,27 @@ private:
         update();
     }
 
+    void syncWindowWatcher()
+    {
+        QWidget *top = window();
+        if (top == this) top = nullptr;
+        if (m_watchedWindow == top) return;
+        if (m_watchedWindow) m_watchedWindow->removeEventFilter(this);
+        m_watchedWindow = top;
+        if (m_watchedWindow) m_watchedWindow->installEventFilter(this);
+    }
+
+    bool isEffectivelyVisible() const
+    {
+        if (!isVisible()) return false;
+        const QWidget *top = window();
+        return !top || !(top->windowState() & Qt::WindowMinimized);
+    }
+
     void updateScrollTimer()
     {
-        const bool needsScroll = m_overflowMode == TrackInfoOverflowMode::Scroll
+        const bool needsScroll = isEffectivelyVisible()
+            && m_overflowMode == TrackInfoOverflowMode::Scroll
             && fontMetrics().horizontalAdvance(m_fullText) > contentsRect().width()
             && !m_fullText.isEmpty();
         if (needsScroll) {
@@ -266,6 +312,10 @@ private:
 
     void advanceScroll()
     {
+        if (!isEffectivelyVisible()) {
+            m_scrollTimer.stop();
+            return;
+        }
         const QFontMetrics fm(clickableFont());
         const int textWidth = fm.horizontalAdvance(m_fullText);
         const int gap = std::max(24, fm.horizontalAdvance(QStringLiteral("   ")));
@@ -290,6 +340,7 @@ private:
     bool m_hovered = false;
     TrackInfoOverflowMode m_overflowMode = TrackInfoOverflowMode::Scroll;
     Qt::Alignment m_textAlignment = Qt::AlignLeft;
+    QPointer<QWidget> m_watchedWindow;
     QTimer m_scrollTimer;
     int m_scrollOffset = 0;
     int m_pauseTicksRemaining = 0;

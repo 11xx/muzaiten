@@ -1215,11 +1215,33 @@ void AppCore::startLegacyIdentityReconciliation(int retriesLeft)
     std::vector<std::string> roots;
     const auto enabled = m_database->enabledLibraryRoots();
     roots.reserve(static_cast<std::size_t>(enabled.size()));
-    for (const auto &root : enabled)
-        roots.push_back(QFile::encodeName(root.path).toStdString());
+    QStringList rootKeys;
+    rootKeys.reserve(enabled.size());
+    for (const auto &root : enabled) {
+        const QByteArray encoded = QFile::encodeName(root.path);
+        roots.push_back(encoded.toStdString());
+        rootKeys.push_back(root.path);
+    }
     std::ranges::sort(roots);
     const auto dup = std::ranges::unique(roots);
     roots.erase(dup.begin(), dup.end());
+    rootKeys.sort();
+    rootKeys.removeDuplicates();
+
+    QString cleanStamp;
+    if (m_state) {
+        if (const auto cut = m_catalogueOwner->currentCut()) {
+            const auto corePath = m_selectedHistory->corePath();
+            cleanStamp = QStringLiteral("%1|%2|%3").arg(
+                QString::fromStdString(corePath.generationId().text()),
+                QString::number(cut->coreFrontier),
+                rootKeys.join(QLatin1Char('\x1f')));
+            if (m_state->setting(QStringLiteral("startup.legacyIdentityCleanStamp")) == cleanStamp) {
+                finishLegacyIdentityReconciliation();
+                return;
+            }
+        }
+    }
     auto cancel = std::make_shared<std::atomic_bool>(false);
     m_legacyIdentityCancel = cancel;
     auto result = std::make_shared<CoreResult<LegacySource::LegacyIdentityReconciliationPlan>>(
@@ -1235,13 +1257,18 @@ void AppCore::startLegacyIdentityReconciliation(int retriesLeft)
     });
     worker->setObjectName(QStringLiteral("muzaiten-legacy-identity"));
     m_legacyIdentityWorker = worker;
-    connect(worker, &QThread::finished, this, [this, worker, cancel, result, retriesLeft] {
+    connect(worker, &QThread::finished, this, [this, worker, cancel, result, retriesLeft, cleanStamp] {
         worker->wait();
         if (m_legacyIdentityWorker == worker) m_legacyIdentityWorker = nullptr;
         worker->deleteLater();
         if (m_shutdownStarted || m_libraryRootsUpdateDepth > 0
             || cancel->load(std::memory_order_acquire) || !m_catalogueOwner
             || !*result || (*result)->links.empty()) {
+            if (!m_shutdownStarted && m_libraryRootsUpdateDepth == 0
+                && !cancel->load(std::memory_order_acquire) && *result && (*result)->links.empty()
+                && m_state && !cleanStamp.isEmpty()) {
+                m_state->setSetting(QStringLiteral("startup.legacyIdentityCleanStamp"), cleanStamp);
+            }
             finishLegacyIdentityReconciliation();
             return;
         }
