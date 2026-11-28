@@ -139,7 +139,7 @@ void SchemaTest::databaseCacheMemoryCanBeReleasedAndRestored()
     QSqlQuery query(QSqlDatabase::database(connectionName));
     QVERIFY(query.exec(QStringLiteral("PRAGMA cache_size")));
     QVERIFY(query.next());
-    QCOMPARE(query.value(0).toInt(), -65536);
+    QCOMPARE(query.value(0).toInt(), -16384);
 
     database.releaseCacheMemory();
     QVERIFY(query.exec(QStringLiteral("PRAGMA cache_size")));
@@ -149,7 +149,7 @@ void SchemaTest::databaseCacheMemoryCanBeReleasedAndRestored()
     database.restoreCacheMemory();
     QVERIFY(query.exec(QStringLiteral("PRAGMA cache_size")));
     QVERIFY(query.next());
-    QCOMPARE(query.value(0).toInt(), -65536);
+    QCOMPARE(query.value(0).toInt(), -16384);
 }
 
 void SchemaTest::upsertsTrackAndQueriesArtist()

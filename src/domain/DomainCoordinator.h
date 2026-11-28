@@ -214,6 +214,7 @@ private:
     unsigned pendingCore = 0, pendingHistory = 0, pendingScans = 0;
     std::size_t pendingScanBytes = 0;
     bool propagationQueued = false, propagationNeeded = false;
+    bool fileSummaryBackfillNeeded = false;
     bool destroying = false;
     std::shared_ptr<std::atomic_bool> reading, importing;
     std::deque<PendingRead> pendingReads;

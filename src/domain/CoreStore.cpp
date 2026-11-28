@@ -1624,6 +1624,20 @@ CoreResult<void> CoreStore::visitLocalFileSummaries(const std::optional<std::vec
     });
 }
 
+CoreResult<bool> CoreStore::hasUnbackfilledFileSummaries() const
+{
+    return storeResult([&]() -> bool {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < fileSummarySchemaVersion) return false;
+        Query row(db->sql, R"(SELECT 1
+            FROM ops_file_capture c
+            LEFT JOIN ops_file_summary s ON s.file_rid=c.file_rid AND s.version=c.version
+            WHERE s.file_rid IS NULL
+            LIMIT 1)");
+        return row.next();
+    });
+}
+
 CoreResult<std::size_t> CoreStore::backfillFileSummaries(unsigned limit, const std::function<bool()> &cancelled)
 {
     return storeResult([&]() -> std::size_t {

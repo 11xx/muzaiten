@@ -2815,6 +2815,8 @@ void LocalFileExplorerTest::selectedSearch()
             stale.signature.catalogueRevision -= 1;
             QVERIFY(Search::IndexCache::write(cache, stale.signature, stale.records));
 
+            while (catalogueTrace.entered.tryAcquire()) {}
+            while (catalogueTrace.release.tryAcquire()) {}
             catalogueTrace.pausedFile = record(list).localFile->id.toUtf8();
             catalogueTrace.pause = true;
             const QScopeGuard releaseStale([] { catalogueTrace.pause = false; catalogueTrace.release.release(); });

@@ -555,6 +555,7 @@ void DomainCoordinator::start(HistoryPath path, DomainOpen mode)
     struct Startup {
         std::weak_ptr<GenerationLease> lease;
         CoreInstallation installation;
+        bool needsFileSummaryBackfill = false;
     };
     auto core = std::make_shared<CoreResult<Startup>>();
     const auto pathForCore = path.core;
@@ -570,12 +571,15 @@ void DomainCoordinator::start(HistoryPath path, DomainOpen mode)
                 detail::fail(CoreErrorCode::Unopened, "History is incomplete");
             lane.store.emplace(detail::checkedResult(CoreStore::open(pathForCore,
                 fresh ? CoreOpen::Initialize : CoreOpen::WriteExisting, lease, true, cancel)));
-            return Startup{lease, detail::checkedResult(lane.store->installation())};
+            const bool needsBackfill = !fresh
+                && detail::checkedResult(lane.store->hasUnbackfilledFileSummaries());
+            return Startup{lease, detail::checkedResult(lane.store->installation()), needsBackfill};
         });
     }, [this, life, core, path = std::move(path), fresh, cancel](auto, auto, Async::Status status, Async::Error error) {
         if (!life || phase != Phase::Starting) return;
         if (status != Async::Status::Ok) return stop(dispatcherError(error));
         if (!*core) return stop(std::move(core->error()));
+        fileSummaryBackfillNeeded = core->value().needsFileSummaryBackfill;
         auto history = std::make_shared<CoreResult<void>>();
         auto owner = core->value().lease.lock();
         lanes->history.submit(this, {}, [history, path, fresh, core, owner = std::move(owner)](HistoryLane &lane) {
@@ -1339,7 +1343,7 @@ void DomainCoordinator::backfillFileSummaries(QObject *requester, unsigned limit
     assertFrontend();
     Q_ASSERT(!requester || requester->thread() == thread());
     QPointer<QObject> interest(requester ? requester : this);
-    if (phase != Phase::Ready || limit == 0) {
+    if (phase != Phase::Ready || limit == 0 || !fileSummaryBackfillNeeded) {
         if (reply) {
             QTimer::singleShot(0, this, [interest, reply = std::move(reply)] {
                 if (interest) reply(std::size_t{0});
@@ -1355,10 +1359,14 @@ void DomainCoordinator::backfillFileSummaries(QObject *requester, unsigned limit
         }
         return;
     }
+    const QPointer self(this);
     dispatch<std::size_t>(lanes->core, requester,
         [limit](CoreStore &store, const std::function<bool()> &cancelled) {
             return store.backfillFileSummaries(limit, cancelled);
-        }, std::move(reply), pendingCore);
+        }, [self, limit, reply = std::move(reply)](CoreResult<std::size_t> result) mutable {
+            if (self && result && *result < limit) self->fileSummaryBackfillNeeded = false;
+            if (reply) reply(std::move(result));
+        }, pendingCore);
 }
 
 void DomainCoordinator::releaseIdleMemory()

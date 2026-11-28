@@ -586,6 +586,13 @@ def test_survivor_suite(root: Path):
         shutil.copytree(g0_core_dir, schema19_dir)
         con = sqlite3.connect(schema19_dir / "core.sqlite")
         try:
+            con.execute("DROP TABLE IF EXISTS ops_file_summary")
+            con.execute("DROP TABLE IF EXISTS ops_chromaprint_band")
+            con.execute("DROP TABLE IF EXISTS ops_chromaprint_index")
+            con.execute("DROP TABLE IF EXISTS ops_adhoc_content")
+            con.execute("DROP TABLE IF EXISTS ops_binding_audio_proof")
+            con.execute("DROP TABLE IF EXISTS ops_binding_content_match_policy")
+            con.execute("DROP TABLE IF EXISTS ops_binding_content_work")
             con.execute("DROP TABLE IF EXISTS ops_adhoc_file")
             con.execute("DROP TABLE IF EXISTS ops_file_locator")
             con.execute("DROP INDEX IF EXISTS ops_pair_event_state")

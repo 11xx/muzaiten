@@ -666,6 +666,7 @@ private:
     CoreResult<QString> editGenreSettings(const GenreSettingsEdit &edit, const std::function<bool()> &cancelled);
     CoreResult<bool> applyMpdImport(const MpdCatalogue::Step &step, const std::function<bool()> &cancelled);
     CoreResult<void> recordRatingJournal(const RatingMirrorClaim &claim, const QByteArray &manifest);
+    CoreResult<bool> hasUnbackfilledFileSummaries() const;
     CoreResult<std::size_t> backfillFileSummaries(unsigned limit, const std::function<bool()> &cancelled = {});
     CoreResult<void> fenceRatingPublication(const RatingMirrorClaim &claim, const std::function<void()> &publish);
     CoreResult<RatingPublicationSettlement> settleRatingPublication(std::int64_t intent, std::string_view attempt,
