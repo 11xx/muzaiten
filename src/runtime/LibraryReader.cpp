@@ -14,6 +14,7 @@
 #include "domain/HistoryStore.h"
 #include "features/FeatureStore.h"
 #include "musicdata/ReaderRules.h"
+#include "projections/CatalogueCompiler.h"
 #include "reco/SelectedRadioLibrary.h"
 #include "scrobble/ListenHistoryStore.h"
 
@@ -469,13 +470,33 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
     auto [core, snapshot] = owned.core.acquire(path, QStringLiteral("local_catalogue"));
     auto revision = requireRead(core.localCatalogueRevision(), QStringLiteral("local_catalogue"));
     const bool reindexRequested = budgetState.consumeReindex();
-    const bool browseCurrent = !reindexRequested
+    const bool needsBrowse = query.selectedFiles.isEmpty();
+
+    // Shared zero-copy mmap path: when a fresh catalogue.idx covers the default
+    // AlbumArtist browse view without placeholders, serve Artists / Albums / Tracks
+    // straight from the process-wide CatalogueSnapshot without allocating a per-lane
+    // heap BrowseIndex.
+    std::shared_ptr<const muzaiten::projections::CatalogueSnapshot> mappedBrowse;
+    if (needsBrowse && !reindexRequested && !query.showPlaceholders
+        && query.groupMode == BrowseGroupMode::AlbumArtist) {
+        const std::string expectedStamp = muzaiten::projections::buildCatalogueStamp(owned.library, path, core);
+        if (!expectedStamp.empty()) {
+            auto candidate = muzaiten::projections::CatalogueRegistry::openCached(
+                muzaiten::projections::catalogueProjectionPath(path), expectedStamp);
+            if (candidate && candidate->hasBrowseSection()) {
+                mappedBrowse = std::move(candidate);
+                owned.browse = {};
+            }
+        }
+    }
+
+    const bool browseCurrent = !mappedBrowse
+        && !reindexRequested
         && owned.browse.revision == revision
         && owned.browse.roots == roots
         && owned.browse.showPlaceholders == query.showPlaceholders
         && owned.browse.groupMode == query.groupMode;
-    const bool needsBrowse = query.selectedFiles.isEmpty();
-    if (needsBrowse && !browseCurrent) {
+    if (needsBrowse && !mappedBrowse && !browseCurrent) {
         owned.browse = {};
         auto refreshed = makeBrowseIndex(core, std::move(revision), roots, query.showPlaceholders, cancelled,
             budgets.browseMemoryBytes, query.groupMode);
@@ -486,7 +507,15 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
 
     LibraryReader::CatalogueRows result;
     if (query.page == Page::Artists) {
-        for (const auto &artist : owned.browse.artists) result.artists.push_back(artist.display);
+        if (mappedBrowse) {
+            const auto artists = mappedBrowse->browseArtists();
+            result.artists.reserve(static_cast<qsizetype>(artists.size()));
+            for (std::size_t i = 0; i < artists.size(); ++i) {
+                result.artists.push_back(mappedBrowse->materializeBrowseArtist(static_cast<std::uint32_t>(i)));
+            }
+        } else {
+            for (const auto &artist : owned.browse.artists) result.artists.push_back(artist.display);
+        }
         if (query.groupMode == BrowseGroupMode::Year) {
             std::stable_sort(result.artists.begin(), result.artists.end(), [](const Artist &a, const Artist &b) {
                 const bool unknownA = a.browseId == QLatin1String("core-unknown-year");
@@ -655,6 +684,189 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
         applyPendingRatings(pendingRatings);
         return result;
     }
+    if (mappedBrowse) {
+        const QByteArray artistKeyUtf8 = query.artist.toUtf8();
+        const auto artIdxOpt = mappedBrowse->findBrowseArtist(
+            std::string_view(artistKeyUtf8.constData(), static_cast<std::size_t>(artistKeyUtf8.size())));
+        if (!artIdxOpt) return result;
+        const auto &packedArtist = mappedBrowse->browseArtists()[*artIdxOpt];
+        const auto allArtistAlbums = mappedBrowse->browseArtistAlbums();
+        if (packedArtist.albumsLen == 0 || packedArtist.albumsOff > allArtistAlbums.size()
+            || packedArtist.albumsLen > allArtistAlbums.size() - packedArtist.albumsOff) {
+            return result;
+        }
+        const auto artistAlbums = allArtistAlbums.subspan(packedArtist.albumsOff, packedArtist.albumsLen);
+        if (query.page == Page::Albums) {
+            QVector<BrowseAlbum> ownedAlbums;
+            ownedAlbums.reserve(static_cast<qsizetype>(artistAlbums.size()));
+            result.albums.reserve(static_cast<qsizetype>(artistAlbums.size()));
+            for (const std::uint32_t albIdx : artistAlbums) {
+                if (cancelled()) return {};
+                ownedAlbums.push_back(muzaiten::projections::browseAlbumFromSnapshot(*mappedBrowse, albIdx));
+                result.albums.push_back(ownedAlbums.back().display);
+            }
+            const auto install = requireRead(core.installation());
+
+            struct PersonalRatingSummary {
+                PersonalState state = PersonalState::Unobserved;
+                std::optional<unsigned> score;
+            };
+            QHash<qsizetype, PersonalRatingSummary> releaseRatings;
+            std::vector<std::string> releaseSubjects;
+            QVector<qsizetype> releaseRows;
+            for (qsizetype row = 0; row < result.albums.size(); ++row) {
+                if (cancelled()) return {};
+                const auto &key = result.albums[row].browseId;
+                if (!key.startsWith(QLatin1String("release_"))) continue;
+                releaseSubjects.push_back(key.toStdString());
+                releaseRows.push_back(row);
+            }
+            if (!releaseSubjects.empty()) {
+                const auto active = requireRead(core.activeRatings(install.listener, releaseSubjects, {}, {{}, cancelled}));
+                for (qsizetype i = 0; i < releaseRows.size(); ++i) {
+                    const auto &rating = active[static_cast<std::size_t>(i)];
+                    releaseRatings.insert(releaseRows[i], {rating.state, rating.score});
+                }
+            }
+            if (cancelled()) return {};
+
+            struct TrackEntry {
+                qsizetype albumRow = 0;
+                const BrowseFile *source = nullptr;
+                qsizetype recordingIndex = -1;
+            };
+            std::vector<TrackEntry> entries;
+            std::vector<std::string> recordingSubjects;
+            QHash<QByteArray, qsizetype> recordingIndexById;
+            for (qsizetype row = 0; row < ownedAlbums.size(); ++row) {
+                if (cancelled()) return {};
+                const auto &album = ownedAlbums[row];
+                const qsizetype count = album.sources.size();
+                QSet<QByteArray> seenSlots;
+                if (count > 1) seenSlots.reserve(count);
+                for (const auto &source : album.sources) {
+                    if (cancelled()) return {};
+                    if (count > 1) {
+                        const QByteArray &slotKey = source.slot.isEmpty() ? source.file : source.slot;
+                        if (seenSlots.contains(slotKey)) continue;
+                        seenSlots.insert(slotKey);
+                    }
+                    qsizetype recIdx = -1;
+                    auto recording = album.recordingId(source);
+                    if (!recording.empty()) {
+                        const QByteArray key(recording.data(), static_cast<qsizetype>(recording.size()));
+                        const auto it = recordingIndexById.constFind(key);
+                        if (it != recordingIndexById.cend()) {
+                            recIdx = it.value();
+                        } else {
+                            recIdx = static_cast<qsizetype>(recordingSubjects.size());
+                            recordingIndexById.insert(key, recIdx);
+                            recordingSubjects.push_back(std::move(recording));
+                        }
+                    }
+                    entries.push_back({row, &source, recIdx});
+                }
+            }
+            std::vector<PersonalRatingSummary> recordingRatings(recordingSubjects.size());
+            if (!recordingSubjects.empty()) {
+                const auto active = requireRead(core.activeRatings(install.listener, recordingSubjects, {}, {{}, cancelled}));
+                for (std::size_t i = 0; i < recordingSubjects.size(); ++i) {
+                    recordingRatings[i] = {active[i].state, active[i].score};
+                }
+            }
+            if (cancelled()) return {};
+
+            QVector<qint64> ratingSums(result.albums.size(), 0);
+            QVector<int> ratingCounts(result.albums.size(), 0);
+            std::vector<FilePlacementHandle> unobservedFiles;
+            std::vector<qsizetype> unobservedAlbumRows;
+            for (const auto &entry : entries) {
+                if (cancelled()) return {};
+                if (entry.recordingIndex >= 0) {
+                    const auto &rating = recordingRatings[static_cast<std::size_t>(entry.recordingIndex)];
+                    if (rating.state == PersonalState::Set && rating.score) {
+                        ratingSums[entry.albumRow] += static_cast<qint64>(*rating.score);
+                        ++ratingCounts[entry.albumRow];
+                        continue;
+                    }
+                    if (rating.state != PersonalState::Unobserved) continue;
+                }
+                unobservedFiles.push_back({entry.source->file.toStdString(), entry.source->version});
+                unobservedAlbumRows.push_back(entry.albumRow);
+            }
+            if (!unobservedFiles.empty()) {
+                requireRead(core.visitLocalFileRatings(unobservedFiles,
+                    [&](std::size_t index, int rating) {
+                        if (rating >= 0) {
+                            const qsizetype albumRow = unobservedAlbumRows[index];
+                            ratingSums[albumRow] += rating;
+                            ++ratingCounts[albumRow];
+                        }
+                    },
+                    [&](std::size_t index, muzaiten::musicdata::ByteView archive, std::int64_t archiveSize) {
+                        const int rating = capturedFileRating(archive, archiveSize);
+                        if (rating >= 0) {
+                            const qsizetype albumRow = unobservedAlbumRows[index];
+                            ratingSums[albumRow] += rating;
+                            ++ratingCounts[albumRow];
+                        }
+                    }, cancelled));
+                if (cancelled()) return {};
+            }
+            for (qsizetype row = 0; row < result.albums.size(); ++row) {
+                auto &album = result.albums[row];
+                album.knownRatingCount = ratingCounts[row];
+                album.averageRating0To100 = ratingCounts[row] > 0
+                    ? static_cast<int>((ratingSums[row] * 2 + ratingCounts[row]) / (static_cast<qint64>(ratingCounts[row]) * 2))
+                    : Rating::unset;
+                const auto explicitIt = releaseRatings.constFind(row);
+                if (explicitIt != releaseRatings.cend()) {
+                    const auto &release = explicitIt.value();
+                    if (release.state == PersonalState::Set && release.score) {
+                        album.hasUserRating = true;
+                        album.effectiveRating0To100 = static_cast<int>(*release.score);
+                    } else if (release.state == PersonalState::Unobserved) {
+                        album.hasUserRating = false;
+                        album.effectiveRating0To100 = album.averageRating0To100;
+                    } else {
+                        album.hasUserRating = false;
+                        album.effectiveRating0To100 = Rating::unset;
+                    }
+                } else {
+                    album.hasUserRating = false;
+                    album.effectiveRating0To100 = album.averageRating0To100;
+                }
+            }
+            return result;
+        }
+        if (query.albums.isEmpty()) {
+            for (const std::uint32_t albIdx : artistAlbums) {
+                const auto album = muzaiten::projections::browseAlbumFromSnapshot(*mappedBrowse, albIdx);
+                append(album, nullptr);
+            }
+        } else {
+            for (const auto &key : query.albums) {
+                const QByteArray keyUtf8 = key.toUtf8();
+                const auto albIdxOpt = mappedBrowse->findBrowseAlbum(
+                    std::string_view(keyUtf8.constData(), static_cast<std::size_t>(keyUtf8.size())));
+                if (!albIdxOpt) continue;
+                if (std::ranges::find(artistAlbums, *albIdxOpt) == artistAlbums.end()) continue;
+                const auto album = muzaiten::projections::browseAlbumFromSnapshot(*mappedBrowse, *albIdxOpt);
+                append(album, nullptr);
+            }
+        }
+        if (!result.tracks.isEmpty()) {
+            QVector<std::pair<qsizetype, QString>> pendingRatings;
+            pendingRatings.reserve(result.tracks.size());
+            for (qsizetype i = 0; i < result.tracks.size(); ++i) {
+                if (result.tracks[i].localCatalogue)
+                    pendingRatings.push_back({i, result.tracks[i].localCatalogue->recording});
+            }
+            applyPendingRatings(pendingRatings);
+        }
+        return result;
+    }
+
     const auto artist = owned.browse.artists.constFind(query.artist);
     if (artist == owned.browse.artists.cend()) return result;
     if (query.page == Page::Albums) {

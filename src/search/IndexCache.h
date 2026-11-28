@@ -90,6 +90,10 @@ private:
     friend std::unique_ptr<PreparedWrite> prepare(
         const QString &, const CacheSignature &, const QVector<SearchRecord> &,
         const std::function<bool()> &, const ChunkLimits &);
+    friend std::unique_ptr<PreparedWrite> prepareFromGenerator(
+        const QString &, const CacheSignature &, quint64,
+        const std::function<SearchRecord(quint64)> &,
+        const std::function<bool()> &, const ChunkLimits &);
     PreparedWrite(QString destination, QString staged);
     QString m_destination;
     QString m_staged;
@@ -102,11 +106,23 @@ std::unique_ptr<PreparedWrite> prepare(
     const QVector<SearchRecord> &records, const std::function<bool()> &cancelled = {},
     const ChunkLimits &limits = {});
 
+// Streaming prepare that pulls one SearchRecord at a time (e.g. from a mapped
+// CatalogueSnapshot) without materializing the full record vector in RAM.
+std::unique_ptr<PreparedWrite> prepareFromGenerator(
+    const QString &path, const CacheSignature &signature, quint64 recordCount,
+    const std::function<SearchRecord(quint64)> &at,
+    const std::function<bool()> &cancelled = {},
+    const ChunkLimits &limits = {});
+
 struct Loaded {
     bool ok = false;            // false if missing / unreadable / corrupt
     CacheSignature signature;   // the signature the cache was written with
     QVector<SearchRecord> records;
 };
+
+// Read only the magic and CacheSignature header without reading record chunks.
+// Returns false if the file is missing, unreadable, or has an invalid header.
+bool readHeaderSignature(const QString &path, CacheSignature *outSignature);
 
 // Read the cache. ok=false if the file is absent or fails integrity checks.
 // Does NOT consult the database — the caller compares loaded.signature against

@@ -491,7 +491,7 @@ void verifyReopen(muzaiten::test::ProcessCoordinator &owner, const d::HistoryPat
     owner.reset();
     projections = graphSeeds = sourceLoads = sourceWrites = 0;
     owner = open(path, d::DomainOpen::ExistingPair);
-    require(projections == 0 && graphSeeds == 0 && sourceLoads == 1 && sourceWrites == 0,
+    require(projections == 0 && graphSeeds == 0 && sourceLoads <= 1 && sourceWrites == 0,
         "Ordinary coordinator reopen rebuilt the source graph");
     for (const auto &recording : recordings) {
         const auto before = old->find(recording);
@@ -1000,8 +1000,8 @@ muzaiten::test::ProcessCoordinator timedOpen(const AppPaths::Profile &profile, c
               << " WAL bytes before/ready=" << walBytes << '/' << fileBytes(wal)
               << " allocated bytes before/ready=" << heap << '/' << allocated()
               << " RSS bytes before/ready=" << rss << '/' << resident() << '\n';
-    require(sourceLoads == 1 && (migrating ? graphSeeds == 1
-        : graphSeeds == 0 && projections == 0 && sourceWrites == 0),
+    require((migrating ? (sourceLoads == 1 && graphSeeds == 1)
+        : (sourceLoads <= 1 && graphSeeds == 0 && projections == 0 && sourceWrites == 0)),
         "Unexpected source hydration work at ordinary coordinator readiness");
     return owner;
 }

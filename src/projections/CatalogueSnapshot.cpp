@@ -1,0 +1,1058 @@
+#include "projections/CatalogueSnapshot.h"
+
+#include "search/fold/Fold.h"
+
+#include <QByteArray>
+#include <QVarLengthArray>
+
+#include <algorithm>
+#include <cstring>
+#include <limits>
+#include <mutex>
+#include <unordered_map>
+
+namespace muzaiten::projections {
+
+namespace {
+
+int parseFourDigitYear(std::string_view date) noexcept
+{
+    if (date.size() < 4) return 0;
+    int y = 0;
+    for (int i = 0; i < 4; ++i) {
+        const char ch = date[static_cast<std::size_t>(i)];
+        if (ch < '0' || ch > '9') return 0;
+        y = y * 10 + (ch - '0');
+    }
+    return y;
+}
+
+std::string lowercaseExtension(std::string_view filename, std::string_view path)
+{
+    const std::string_view name = filename.empty() ? path : filename;
+    const std::size_t dot = name.rfind('.');
+    if (dot == std::string_view::npos || dot + 1 >= name.size()) return {};
+    std::string ext(name.substr(dot + 1));
+    for (char &ch : ext) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    return ext;
+}
+
+template <typename T>
+std::span<const std::byte> asBytes(const std::vector<T> &vec) noexcept
+{
+    if (vec.empty()) return {};
+    return std::as_bytes(std::span<const T>(vec.data(), vec.size()));
+}
+
+class StringPoolBuilder {
+public:
+    StringPoolBuilder()
+    {
+        // Reserve byte 0 as NUL sentinel so empty refs always have {0, 0}.
+        m_data.push_back('\0');
+    }
+
+    StringRef intern(std::string_view s)
+    {
+        if (s.empty()) return {0, 0};
+        const std::uint64_t h = xxh64(s);
+        const auto [first, last] = m_index.equal_range(h);
+        for (auto it = first; it != last; ++it) {
+            const StringRef ref = it->second;
+            if (ref.len == s.size() && std::memcmp(m_data.data() + ref.off, s.data(), ref.len) == 0) {
+                return ref;
+            }
+        }
+        const std::size_t off = m_data.size();
+        if (off > std::numeric_limits<std::uint32_t>::max()
+            || s.size() > std::numeric_limits<std::uint32_t>::max() - off) {
+            m_overflow = true;
+            return {0, 0};
+        }
+        m_data.insert(m_data.end(), s.begin(), s.end());
+        const StringRef ref{static_cast<std::uint32_t>(off), static_cast<std::uint32_t>(s.size())};
+        m_index.emplace(h, ref);
+        return ref;
+    }
+
+    StringRef intern(const QString &s)
+    {
+        if (s.isEmpty()) return {0, 0};
+        const QByteArray utf8 = s.toUtf8();
+        return intern(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())));
+    }
+
+    StringRef intern(const QByteArray &bytes)
+    {
+        if (bytes.isEmpty()) return {0, 0};
+        return intern(std::string_view(bytes.constData(), static_cast<std::size_t>(bytes.size())));
+    }
+
+    bool overflowed() const noexcept { return m_overflow; }
+    const std::vector<char> &bytes() const noexcept { return m_data; }
+
+    std::string_view view(StringRef ref) const noexcept
+    {
+        if (ref.len == 0 || ref.off > m_data.size() || ref.len > m_data.size() - ref.off) return {};
+        return std::string_view(m_data.data() + ref.off, ref.len);
+    }
+
+private:
+    std::vector<char> m_data;
+    std::unordered_multimap<std::uint64_t, StringRef> m_index;
+    bool m_overflow = false;
+};
+
+struct FolderKey {
+    std::int32_t parent = -1;
+    StringRef comp;
+    bool operator==(const FolderKey &) const noexcept = default;
+};
+
+struct FolderKeyHash {
+    std::size_t operator()(const FolderKey &k) const noexcept
+    {
+        const std::uint64_t v = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(k.parent)) << 32)
+            ^ (static_cast<std::uint64_t>(k.comp.off) * 2654435761ull) ^ k.comp.len;
+        return static_cast<std::size_t>(v ^ (v >> 33));
+    }
+};
+
+std::uint64_t maskFromUtf8(std::string_view utf8)
+{
+    if (utf8.empty()) return 0;
+    // Fast path for pure ASCII (95%+ of folded strings).
+    bool ascii = true;
+    std::uint64_t mask = 0;
+    for (const unsigned char c : utf8) {
+        if (c >= 0x80) {
+            ascii = false;
+            break;
+        }
+        if (c >= 'a' && c <= 'z') {
+            mask |= std::uint64_t{1} << (c - 'a');
+        } else if (c >= '0' && c <= '9') {
+            mask |= std::uint64_t{1} << (26 + c - '0');
+        } else if (c == 0x1F) {
+            mask |= std::uint64_t{1} << 63;
+        } else {
+            mask |= std::uint64_t{1} << 36;
+        }
+    }
+    if (ascii) return mask;
+    const QString wide = QString::fromUtf8(utf8.data(), static_cast<qsizetype>(utf8.size()));
+    return Search::normCharacterMask(QStringView(wide));
+}
+
+bool validStringRef(StringRef ref, std::size_t poolSize) noexcept
+{
+    return ref.len == 0 || (ref.off <= poolSize && ref.len <= poolSize - ref.off);
+}
+
+bool validRange(std::uint32_t off, std::uint32_t len, std::size_t tableSize) noexcept
+{
+    return len == 0 || (off <= tableSize && len <= tableSize - off);
+}
+
+} // namespace
+
+// ---- CatalogueDelta --------------------------------------------------------
+
+void CatalogueDelta::setRatingByPath(std::string_view pathUtf8, int rating0To100, bool hasUserRating)
+{
+    if (pathUtf8.empty()) return;
+    std::unique_lock lock(m_mutex);
+    m_ratingsByPath.insert_or_assign(std::string(pathUtf8), RatingEdit{rating0To100, hasUserRating});
+    m_empty.store(false, std::memory_order_release);
+    m_version.fetch_add(1, std::memory_order_release);
+}
+
+void CatalogueDelta::setRatingByRecording(std::string_view recordingUtf8, int rating0To100, bool hasUserRating)
+{
+    if (recordingUtf8.empty()) return;
+    std::unique_lock lock(m_mutex);
+    m_ratingsByRecording.insert_or_assign(std::string(recordingUtf8), RatingEdit{rating0To100, hasUserRating});
+    m_empty.store(false, std::memory_order_release);
+    m_version.fetch_add(1, std::memory_order_release);
+}
+
+void CatalogueDelta::setFlagBySubject(std::string_view subjectUtf8, std::optional<bool> neverRadio,
+                                      std::optional<bool> noLearn, std::optional<bool> contentPin)
+{
+    if (subjectUtf8.empty()) return;
+    std::unique_lock lock(m_mutex);
+    auto &edit = m_flagsBySubject[std::string(subjectUtf8)];
+    if (neverRadio) edit.neverRadio = *neverRadio;
+    if (noLearn) edit.noLearn = *noLearn;
+    if (contentPin) edit.contentPin = *contentPin;
+    m_empty.store(false, std::memory_order_release);
+    m_version.fetch_add(1, std::memory_order_release);
+}
+
+void CatalogueDelta::clear()
+{
+    std::unique_lock lock(m_mutex);
+    m_ratingsByPath.clear();
+    m_ratingsByRecording.clear();
+    m_flagsBySubject.clear();
+    m_empty.store(true, std::memory_order_release);
+    m_version.fetch_add(1, std::memory_order_release);
+}
+
+std::optional<CatalogueDelta::RatingEdit> CatalogueDelta::ratingFor(
+    std::string_view pathUtf8,
+    std::string_view recordingUtf8,
+    std::string_view canonicalRecordingUtf8,
+    std::string_view observedRecordingUtf8) const
+{
+    if (m_empty.load(std::memory_order_acquire)) return std::nullopt;
+    std::shared_lock lock(m_mutex);
+    if (!pathUtf8.empty()) {
+        if (const auto it = m_ratingsByPath.find(pathUtf8); it != m_ratingsByPath.end()) {
+            return it->second;
+        }
+    }
+    for (const std::string_view rec : {recordingUtf8, canonicalRecordingUtf8, observedRecordingUtf8}) {
+        if (rec.empty()) continue;
+        if (const auto it = m_ratingsByRecording.find(rec); it != m_ratingsByRecording.end()) {
+            return it->second;
+        }
+    }
+    return std::nullopt;
+}
+
+CatalogueDelta::FlagEdit CatalogueDelta::flagsFor(
+    std::string_view fileIdUtf8,
+    std::string_view recordingUtf8,
+    std::string_view canonicalRecordingUtf8,
+    std::string_view observedRecordingUtf8) const
+{
+    FlagEdit out;
+    if (m_empty.load(std::memory_order_acquire)) return out;
+    std::shared_lock lock(m_mutex);
+    if (!fileIdUtf8.empty()) {
+        if (const auto it = m_flagsBySubject.find(fileIdUtf8); it != m_flagsBySubject.end()) {
+            if (it->second.contentPin) out.contentPin = it->second.contentPin;
+        }
+    }
+    for (const std::string_view rec : {observedRecordingUtf8, recordingUtf8, canonicalRecordingUtf8}) {
+        if (rec.empty()) continue;
+        if (const auto it = m_flagsBySubject.find(rec); it != m_flagsBySubject.end()) {
+            if (it->second.neverRadio && !out.neverRadio) out.neverRadio = it->second.neverRadio;
+            if (it->second.noLearn && !out.noLearn) out.noLearn = it->second.noLearn;
+        }
+    }
+    return out;
+}
+
+// ---- CatalogueSnapshot -----------------------------------------------------
+
+std::shared_ptr<const CatalogueSnapshot> CatalogueSnapshot::open(const QString &path,
+                                                                 std::string_view expectedStamp,
+                                                                 OpenOptions options,
+                                                                 OpenFailure *failureOut)
+{
+    if (!expectedStamp.empty()) options.expectedStamp = expectedStamp;
+    auto opened = openMappedProjection(path, kCatalogueMagic, kCatalogueFormatVersion, options);
+    if (failureOut) *failureOut = opened.failure;
+    if (!opened) return nullptr;
+
+    const auto &snap = *opened.snapshot;
+    const auto metaSpan = snap.sectionAs<PackedCatalogueMeta>(CatSecMeta);
+    const auto strings = snap.sectionAs<char>(CatSecStrings);
+    const auto stringRefs = snap.sectionAs<StringRef>(CatSecStringRefs);
+    const auto tracks = snap.sectionAs<PackedTrack>(CatSecTracks);
+    const auto normMasks = snap.sectionAs<PackedNormMasks>(CatSecNormMasks);
+    const auto folders = snap.sectionAs<PackedFolderNode>(CatSecFolderNodes);
+    const auto pathSegments = snap.sectionAs<PackedPathSegment>(CatSecPathSegments);
+    const auto pathOffsets = snap.sectionAs<std::uint32_t>(CatSecPathOffsets);
+    const auto genreTable = snap.sectionAs<StringRef>(CatSecGenreTable);
+    const auto trackGenres = snap.sectionAs<std::uint16_t>(CatSecTrackGenres);
+    const auto mediaTable = snap.sectionAs<StringRef>(CatSecMediaTable);
+    const auto trackMedia = snap.sectionAs<std::uint16_t>(CatSecTrackMedia);
+    const auto pathIndex = snap.sectionAs<PackedPathSlot>(CatSecPathIndex);
+    const auto recIndex = snap.sectionAs<PackedRecordingSlot>(CatSecRecordingIndex);
+    const auto browseArtists = snap.sectionAs<PackedBrowseArtist>(CatSecBrowseArtists);
+    const auto browseArtistAlbums = snap.sectionAs<std::uint32_t>(CatSecBrowseArtistAlbums);
+    const auto browseAlbums = snap.sectionAs<PackedBrowseAlbum>(CatSecBrowseAlbums);
+    const auto browseSources = snap.sectionAs<PackedBrowseSource>(CatSecBrowseSources);
+    const auto blobs = snap.sectionAs<std::uint8_t>(CatSecBlobPool);
+
+    if (!metaSpan || metaSpan->size() != 1 || !strings || !stringRefs || !tracks || !normMasks
+        || !folders || !pathSegments || !pathOffsets || !genreTable || !trackGenres
+        || !mediaTable || !trackMedia || !pathIndex || !recIndex
+        || !browseArtists || !browseArtistAlbums || !browseAlbums || !browseSources || !blobs) {
+        if (failureOut) *failureOut = OpenFailure::CorruptSectionTable;
+        return nullptr;
+    }
+
+    const std::size_t n = tracks->size();
+    if (normMasks->size() != n || pathOffsets->size() != n + 1 || pathIndex->size() != n) {
+        if (failureOut) *failureOut = OpenFailure::CorruptSectionTable;
+        return nullptr;
+    }
+    if ((*pathOffsets)[0] != 0 || (*pathOffsets)[n] != pathSegments->size()) {
+        if (failureOut) *failureOut = OpenFailure::CorruptSectionTable;
+        return nullptr;
+    }
+
+    const PackedCatalogueMeta &meta = (*metaSpan)[0];
+    const std::size_t strSize = strings->size();
+    if (!validStringRef(meta.coreGeneration, strSize)
+        || !validStringRef(meta.coreWriterOrigin, strSize)
+        || !validStringRef(meta.coreScopeDigest, strSize)
+        || !validStringRef(meta.mpdRevision, strSize)) {
+        if (failureOut) *failureOut = OpenFailure::CorruptSectionTable;
+        return nullptr;
+    }
+
+    std::shared_ptr<CatalogueSnapshot> out(new CatalogueSnapshot());
+    out->m_snapshot = std::move(opened.snapshot);
+    out->m_meta = meta;
+    out->m_strings = *strings;
+    out->m_stringRefs = *stringRefs;
+    out->m_tracks = *tracks;
+    out->m_normMasks = *normMasks;
+    out->m_folders = *folders;
+    out->m_pathSegments = *pathSegments;
+    out->m_pathOffsets = *pathOffsets;
+    out->m_genreTable = *genreTable;
+    out->m_trackGenres = *trackGenres;
+    out->m_mediaTable = *mediaTable;
+    out->m_trackMedia = *trackMedia;
+    out->m_pathIndex = *pathIndex;
+    out->m_recordingIndex = *recIndex;
+    out->m_browseArtists = *browseArtists;
+    out->m_browseArtistAlbums = *browseArtistAlbums;
+    out->m_browseAlbums = *browseAlbums;
+    out->m_browseSources = *browseSources;
+    out->m_blobs = *blobs;
+    return out;
+}
+
+std::string_view CatalogueSnapshot::string(StringRef ref) const noexcept
+{
+    return string(ref.off, ref.len);
+}
+
+std::string_view CatalogueSnapshot::string(std::uint32_t off, std::uint32_t len) const noexcept
+{
+    if (len == 0 || off > m_strings.size() || len > m_strings.size() - off) return {};
+    return std::string_view(m_strings.data() + off, len);
+}
+
+QString CatalogueSnapshot::qstring(StringRef ref) const
+{
+    const std::string_view sv = string(ref);
+    if (sv.empty()) return {};
+    return QString::fromUtf8(sv.data(), static_cast<qsizetype>(sv.size()));
+}
+
+QByteArray CatalogueSnapshot::blob(StringRef ref) const
+{
+    const auto sp = blobSpan(ref);
+    if (sp.empty()) return {};
+    return QByteArray(reinterpret_cast<const char *>(sp.data()), static_cast<qsizetype>(sp.size()));
+}
+
+std::span<const std::uint8_t> CatalogueSnapshot::blobSpan(StringRef ref) const noexcept
+{
+    if (ref.len == 0 || ref.off > m_blobs.size() || ref.len > m_blobs.size() - ref.off) return {};
+    return m_blobs.subspan(ref.off, ref.len);
+}
+
+std::span<const StringRef> CatalogueSnapshot::stringRefSlice(std::uint32_t off, std::uint32_t len) const noexcept
+{
+    if (!validRange(off, len, m_stringRefs.size())) return {};
+    return m_stringRefs.subspan(off, len);
+}
+
+std::optional<std::uint32_t> CatalogueSnapshot::findFirstTrackByPath(std::string_view pathUtf8) const noexcept
+{
+    if (m_pathIndex.empty() || pathUtf8.empty()) return std::nullopt;
+    const std::uint64_t h = xxh64(pathUtf8);
+    auto it = std::lower_bound(m_pathIndex.begin(), m_pathIndex.end(), h,
+        [](const PackedPathSlot &slot, std::uint64_t target) { return slot.hash < target; });
+    while (it != m_pathIndex.end() && it->hash == h) {
+        if (it->trackIndex < m_tracks.size()) {
+            const std::string_view candidate = string(m_tracks[it->trackIndex].path);
+            if (candidate == pathUtf8) return it->trackIndex;
+            if (candidate > pathUtf8) break;
+        }
+        ++it;
+    }
+    return std::nullopt;
+}
+
+void CatalogueSnapshot::forEachTrackByPath(std::string_view pathUtf8,
+                                           const std::function<void(std::uint32_t)> &fn) const
+{
+    if (m_pathIndex.empty() || pathUtf8.empty() || !fn) return;
+    const std::uint64_t h = xxh64(pathUtf8);
+    auto it = std::lower_bound(m_pathIndex.begin(), m_pathIndex.end(), h,
+        [](const PackedPathSlot &slot, std::uint64_t target) { return slot.hash < target; });
+    while (it != m_pathIndex.end() && it->hash == h) {
+        if (it->trackIndex < m_tracks.size()) {
+            const std::string_view candidate = string(m_tracks[it->trackIndex].path);
+            if (candidate == pathUtf8) {
+                fn(it->trackIndex);
+            } else if (candidate > pathUtf8) {
+                break;
+            }
+        }
+        ++it;
+    }
+}
+
+void CatalogueSnapshot::forEachTrackByRecording(std::string_view recUtf8,
+                                                const std::function<void(std::uint32_t)> &fn) const
+{
+    if (m_recordingIndex.empty() || recUtf8.empty() || !fn) return;
+    const std::uint64_t h = xxh64(recUtf8);
+    auto it = std::lower_bound(m_recordingIndex.begin(), m_recordingIndex.end(), h,
+        [](const PackedRecordingSlot &slot, std::uint64_t target) { return slot.hash < target; });
+    while (it != m_recordingIndex.end() && it->hash == h) {
+        const std::string_view candidate = string(it->key);
+        if (candidate == recUtf8) {
+            if (it->trackIndex < m_tracks.size()) fn(it->trackIndex);
+        } else if (candidate > recUtf8) {
+            break;
+        }
+        ++it;
+    }
+}
+
+std::optional<std::uint32_t> CatalogueSnapshot::findBrowseArtist(std::string_view keyUtf8) const noexcept
+{
+    if (m_browseArtists.empty() || keyUtf8.empty()) return std::nullopt;
+    auto it = std::lower_bound(m_browseArtists.begin(), m_browseArtists.end(), keyUtf8,
+        [this](const PackedBrowseArtist &a, std::string_view key) { return string(a.key) < key; });
+    if (it != m_browseArtists.end() && string(it->key) == keyUtf8) {
+        return static_cast<std::uint32_t>(it - m_browseArtists.begin());
+    }
+    return std::nullopt;
+}
+
+std::optional<std::uint32_t> CatalogueSnapshot::findBrowseAlbum(std::string_view keyUtf8) const noexcept
+{
+    if (m_browseAlbums.empty() || keyUtf8.empty()) return std::nullopt;
+    auto it = std::lower_bound(m_browseAlbums.begin(), m_browseAlbums.end(), keyUtf8,
+        [this](const PackedBrowseAlbum &a, std::string_view key) { return string(a.key) < key; });
+    if (it != m_browseAlbums.end() && string(it->key) == keyUtf8) {
+        return static_cast<std::uint32_t>(it - m_browseAlbums.begin());
+    }
+    return std::nullopt;
+}
+
+QStringList CatalogueSnapshot::trackFoldedGenres(std::uint32_t index) const
+{
+    QStringList out;
+    if (index >= m_tracks.size()) return out;
+    const PackedTrack &tr = m_tracks[index];
+    if (!validRange(tr.genresOff, tr.genresLen, m_trackGenres.size())) return out;
+    out.reserve(static_cast<qsizetype>(tr.genresLen));
+    for (std::uint32_t i = 0; i < tr.genresLen; ++i) {
+        const std::uint16_t gid = m_trackGenres[tr.genresOff + i];
+        if (gid < m_genreTable.size()) out.push_back(qstring(m_genreTable[gid]));
+    }
+    return out;
+}
+
+QStringList CatalogueSnapshot::trackMediaTags(std::uint32_t index) const
+{
+    QStringList out;
+    if (index >= m_tracks.size()) return out;
+    const PackedTrack &tr = m_tracks[index];
+    if (!validRange(tr.mediaOff, tr.mediaLen, m_trackMedia.size())) return out;
+    out.reserve(static_cast<qsizetype>(tr.mediaLen));
+    for (std::uint32_t i = 0; i < tr.mediaLen; ++i) {
+        const std::uint16_t mid = m_trackMedia[tr.mediaOff + i];
+        if (mid < m_mediaTable.size()) out.push_back(qstring(m_mediaTable[mid]));
+    }
+    return out;
+}
+
+Search::SearchRecord CatalogueSnapshot::materializeSearchRecord(std::uint32_t index,
+                                                                std::optional<int> ratingOverride) const
+{
+    Search::SearchRecord r;
+    if (index >= m_tracks.size()) return r;
+    const PackedTrack &tr = m_tracks[index];
+    r.title = qstring(tr.title);
+    r.artistName = qstring(tr.artistName);
+    r.albumArtistName = qstring(tr.albumArtistName);
+    r.albumTitle = qstring(tr.albumTitle);
+    r.date = qstring(tr.date);
+    r.filename = qstring(tr.filename);
+    r.path = qstring(tr.path);
+
+    r.normTitle = qstring(tr.normTitle);
+    r.normArtist = qstring(tr.normArtist);
+    r.normAlbumArtist = qstring(tr.normAlbumArtist);
+    r.normAlbum = qstring(tr.normAlbum);
+    r.normFilename = qstring(tr.normFilename);
+    r.normPath = qstring(tr.normPath);
+
+    r.durationMs = tr.durationMs;
+    r.rating0To100 = ratingOverride ? *ratingOverride : tr.effectiveRating;
+    r.sampleRateHz = tr.sampleRateHz;
+    r.bitrateKbps = tr.bitrateKbps;
+    r.channels = tr.channels;
+    r.bitDepth = tr.bitDepth;
+    r.codec = qstring(tr.codec);
+
+    r.trackNumber = tr.trackNumber;
+    r.discNumber = tr.discNumber;
+    r.fileMtime = tr.fileMtime;
+    r.fileSize = tr.fileSize;
+    r.source = (tr.flags & TrackFlagMpd) ? Search::TrackSource::Mpd : Search::TrackSource::Local;
+
+    if (tr.flags & TrackFlagHasLocalFile) {
+        LocalFileIdentity lf;
+        lf.id = qstring(tr.fileId);
+        lf.placementVersion = tr.placementVersion;
+        lf.adHoc = (tr.flags & TrackFlagAdHoc) != 0;
+        lf.observed.signature.size = tr.obsSize;
+        lf.observed.signature.mtimeSeconds = tr.obsMtime;
+        if (tr.flags & TrackFlagHasMtimeNsec) {
+            lf.observed.signature.mtimeNanoseconds = static_cast<int>(tr.mtimeNsec);
+        }
+        lf.observed.device = tr.device;
+        lf.observed.inode = tr.inode;
+        lf.observed.ctimeSeconds = tr.ctimeSec;
+        lf.observed.ctimeNanoseconds = static_cast<int>(tr.ctimeNsec);
+        r.localFile = std::move(lf);
+    }
+
+    if (tr.flags & TrackFlagHasLocalCatalogue) {
+        LocalCatalogueIdentity lc;
+        lc.artistKey = qstring(tr.artistKey);
+        lc.albumKey = qstring(tr.albumKey);
+        lc.release = qstring(tr.release);
+        lc.slot = qstring(tr.slot);
+        lc.recording = qstring(tr.recording);
+        lc.canonicalRecording = qstring(tr.canonicalRecording);
+        lc.observedRecording = qstring(tr.observedRecording);
+        const auto copyList = [this](std::uint32_t off, std::uint32_t len) {
+            QStringList list;
+            const auto refs = stringRefSlice(off, len);
+            list.reserve(static_cast<qsizetype>(refs.size()));
+            for (const StringRef ref : refs) list.push_back(qstring(ref));
+            return list;
+        };
+        lc.albumArtists = copyList(tr.albumArtistsOff, tr.albumArtistsLen);
+        lc.sourceLinks = copyList(tr.sourceLinksOff, tr.sourceLinksLen);
+        lc.playLinks = copyList(tr.playLinksOff, tr.playLinksLen);
+        r.localCatalogue = std::move(lc);
+    }
+    return r;
+}
+
+Track CatalogueSnapshot::materializeTrack(std::uint32_t index, const CatalogueDelta *delta) const
+{
+    Track t;
+    if (index >= m_tracks.size()) return t;
+    const PackedTrack &tr = m_tracks[index];
+    std::optional<int> ratingOverride;
+    bool hasUserRating = (tr.flags & TrackFlagHasUserRating) != 0;
+    if (delta && !delta->isEmpty()) {
+        if (const auto edit = delta->ratingFor(string(tr.path), string(tr.recording),
+                                               string(tr.canonicalRecording), string(tr.observedRecording))) {
+            ratingOverride = edit->effectiveRating;
+            hasUserRating = edit->hasUserRating;
+        }
+    }
+    const Search::SearchRecord rec = materializeSearchRecord(index, ratingOverride);
+    t = Search::trackFromRecord(rec);
+    t.originalDate = qstring(tr.originalDate);
+    t.rating0To100 = tr.fileRating;
+    t.effectiveRating0To100 = ratingOverride ? *ratingOverride : tr.effectiveRating;
+    t.hasUserRating = hasUserRating;
+    t.musicBrainz.recordingId = qstring(tr.mbRecordingId);
+    t.musicBrainz.releaseGroupId = qstring(tr.mbReleaseGroupId);
+    return t;
+}
+
+Artist CatalogueSnapshot::materializeBrowseArtist(std::uint32_t artistIndex) const
+{
+    Artist a;
+    if (artistIndex >= m_browseArtists.size()) return a;
+    const PackedBrowseArtist &src = m_browseArtists[artistIndex];
+    a.browseId = qstring(src.browseId);
+    a.name = qstring(src.name);
+    a.browseDetail = qstring(src.browseDetail);
+    a.albumCount = src.albumCount;
+    return a;
+}
+
+Album CatalogueSnapshot::materializeBrowseAlbum(std::uint32_t albumIndex) const
+{
+    Album a;
+    if (albumIndex >= m_browseAlbums.size()) return a;
+    const PackedBrowseAlbum &src = m_browseAlbums[albumIndex];
+    a.browseId = qstring(src.browseId);
+    a.title = qstring(src.title);
+    a.albumArtistName = qstring(src.albumArtistName);
+    a.date = qstring(src.date);
+    a.originalDate = qstring(src.originalDate);
+    a.representativeDir = qstring(src.representativeDir);
+    a.browseDetail = qstring(src.browseDetail);
+    a.addedMtime = src.addedMtime;
+    a.trackCount = src.trackCount;
+    return a;
+}
+
+bool CatalogueSnapshot::writeUpdatedRatings(const QString &destPath,
+                                            const QHash<int, int> &ratingOverrides,
+                                            const std::function<bool()> &cancelled,
+                                            QString *errorOut) const
+{
+    if (cancelled && cancelled()) return false;
+    std::vector<PackedTrack> updatedTracks(m_tracks.begin(), m_tracks.end());
+    for (auto it = ratingOverrides.cbegin(); it != ratingOverrides.cend(); ++it) {
+        if (cancelled && cancelled()) return false;
+        const int idx = it.key();
+        if (idx < 0 || static_cast<std::size_t>(idx) >= updatedTracks.size()) continue;
+        updatedTracks[static_cast<std::size_t>(idx)].effectiveRating = it.value();
+        updatedTracks[static_cast<std::size_t>(idx)].flags |= TrackFlagHasUserRating;
+    }
+    if (cancelled && cancelled()) return false;
+
+    const auto existingSection = [this](CatalogueSectionId id) -> std::span<const std::byte> {
+        const auto sec = m_snapshot->section(id);
+        return sec ? *sec : std::span<const std::byte>{};
+    };
+    const std::array<SectionSpec, 19> sections = {{
+        {CatSecMeta, 8, existingSection(CatSecMeta)},
+        {CatSecStrings, 8, existingSection(CatSecStrings)},
+        {CatSecStringRefs, 8, existingSection(CatSecStringRefs)},
+        {CatSecTracks, 8, asBytes(updatedTracks)},
+        {CatSecNormMasks, 8, existingSection(CatSecNormMasks)},
+        {CatSecFolderNodes, 8, existingSection(CatSecFolderNodes)},
+        {CatSecPathSegments, 8, existingSection(CatSecPathSegments)},
+        {CatSecPathOffsets, 8, existingSection(CatSecPathOffsets)},
+        {CatSecGenreTable, 8, existingSection(CatSecGenreTable)},
+        {CatSecTrackGenres, 8, existingSection(CatSecTrackGenres)},
+        {CatSecMediaTable, 8, existingSection(CatSecMediaTable)},
+        {CatSecTrackMedia, 8, existingSection(CatSecTrackMedia)},
+        {CatSecPathIndex, 8, existingSection(CatSecPathIndex)},
+        {CatSecRecordingIndex, 8, existingSection(CatSecRecordingIndex)},
+        {CatSecBrowseArtists, 8, existingSection(CatSecBrowseArtists)},
+        {CatSecBrowseArtistAlbums, 8, existingSection(CatSecBrowseArtistAlbums)},
+        {CatSecBrowseAlbums, 8, existingSection(CatSecBrowseAlbums)},
+        {CatSecBrowseSources, 8, existingSection(CatSecBrowseSources)},
+        {CatSecBlobPool, 8, existingSection(CatSecBlobPool)},
+    }};
+    return writeMappedProjection(destPath, kCatalogueMagic, kCatalogueFormatVersion,
+                                 m_snapshot->stamp(), sections, errorOut);
+}
+
+// ---- writeCatalogueProjection ----------------------------------------------
+
+bool writeCatalogueProjection(const QString &destPath,
+                              std::string_view stamp,
+                              const CatalogueBuildInput &input,
+                              const std::function<bool()> &cancelled,
+                              QString *errorOut)
+{
+    if (cancelled && cancelled()) return false;
+    if (input.tracks.size() > std::numeric_limits<std::uint32_t>::max()) {
+        if (errorOut) *errorOut = QStringLiteral("Track count exceeds uint32 range");
+        return false;
+    }
+
+    StringPoolBuilder strings;
+    std::vector<StringRef> stringRefs;
+    std::vector<PackedTrack> tracks;
+    std::vector<PackedNormMasks> normMasks;
+    std::vector<PackedFolderNode> folders;
+    std::unordered_map<FolderKey, std::int32_t, FolderKeyHash> folderIds;
+    std::vector<PackedPathSegment> pathSegments;
+    std::vector<std::uint32_t> pathOffsets;
+    std::vector<StringRef> genreTable;
+    std::unordered_map<std::uint64_t, std::uint16_t> genreLookup;
+    std::vector<std::uint16_t> trackGenres;
+    std::vector<StringRef> mediaTable;
+    std::unordered_map<std::uint64_t, std::uint16_t> mediaLookup;
+    std::vector<std::uint16_t> trackMedia;
+    std::vector<PackedPathSlot> pathIndex;
+    std::vector<PackedRecordingSlot> recIndex;
+    std::vector<PackedBrowseArtist> browseArtists;
+    std::vector<std::uint32_t> browseArtistAlbums;
+    std::vector<PackedBrowseAlbum> browseAlbums;
+    std::vector<PackedBrowseSource> browseSources;
+    std::vector<std::uint8_t> blobs;
+
+    const std::size_t n = input.tracks.size();
+    tracks.reserve(n);
+    normMasks.reserve(n);
+    pathSegments.reserve(n);
+    pathOffsets.reserve(n + 1);
+    pathOffsets.push_back(0);
+    pathIndex.reserve(n);
+    recIndex.reserve(n);
+
+    const auto appendStringList = [&](const QStringList &list) -> std::pair<std::uint32_t, std::uint32_t> {
+        if (list.isEmpty()) return {0, 0};
+        const std::uint32_t off = static_cast<std::uint32_t>(stringRefs.size());
+        for (const QString &item : list) stringRefs.push_back(strings.intern(item));
+        return {off, static_cast<std::uint32_t>(list.size())};
+    };
+
+    const auto internTag = [&](const QString &value, std::vector<StringRef> &table,
+                               std::unordered_map<std::uint64_t, std::uint16_t> &lookup) -> std::optional<std::uint16_t> {
+        if (value.isEmpty()) return std::nullopt;
+        const StringRef ref = strings.intern(value);
+        const std::uint64_t key = (static_cast<std::uint64_t>(ref.off) << 32) | ref.len;
+        if (const auto it = lookup.find(key); it != lookup.end()) return it->second;
+        if (table.size() >= std::numeric_limits<std::uint16_t>::max()) return std::nullopt;
+        const auto id = static_cast<std::uint16_t>(table.size());
+        table.push_back(ref);
+        lookup.emplace(key, id);
+        return id;
+    };
+
+    const auto indexPathUtf8 = [&](std::string_view normPathUtf8) {
+        const std::size_t total = normPathUtf8.size();
+        for (std::size_t segStart = 0; segStart <= total;) {
+            std::size_t segEnd = normPathUtf8.find('\x1F', segStart);
+            if (segEnd == std::string_view::npos) segEnd = total;
+            std::int32_t parent = -1;
+            std::size_t compStart = segStart;
+            std::size_t slash = normPathUtf8.find('/', compStart);
+            while (slash != std::string_view::npos && slash < segEnd) {
+                if (slash > compStart) {
+                    const std::string_view comp = normPathUtf8.substr(compStart, slash - compStart);
+                    const StringRef compRef = strings.intern(comp);
+                    const FolderKey key{parent, compRef};
+                    const auto it = folderIds.find(key);
+                    if (it != folderIds.end()) {
+                        parent = it->second;
+                    } else {
+                        const auto id = static_cast<std::int32_t>(folders.size());
+                        folders.push_back({parent, compRef.off, compRef.len, 0, maskFromUtf8(comp)});
+                        folderIds.emplace(key, id);
+                        parent = id;
+                    }
+                }
+                compStart = slash + 1;
+                slash = normPathUtf8.find('/', compStart);
+            }
+            const std::string_view fname = normPathUtf8.substr(compStart, segEnd - compStart);
+            pathSegments.push_back({
+                parent,
+                static_cast<std::uint32_t>(compStart),
+                static_cast<std::uint32_t>(segEnd),
+                0,
+                maskFromUtf8(fname),
+            });
+            if (segEnd == total) break;
+            segStart = segEnd + 1;
+        }
+        pathOffsets.push_back(static_cast<std::uint32_t>(pathSegments.size()));
+    };
+
+    for (std::size_t i = 0; i < n; ++i) {
+        if ((i & 4095) == 0 && cancelled && cancelled()) return false;
+        const CatalogueBuildTrack &src = input.tracks[i];
+        const Search::SearchRecord &rec = src.record;
+        PackedTrack pt;
+        pt.path = strings.intern(rec.path);
+        pt.filename = strings.intern(rec.filename);
+        pt.title = strings.intern(rec.title);
+        pt.artistName = strings.intern(rec.artistName);
+        pt.albumArtistName = strings.intern(rec.albumArtistName);
+        pt.albumTitle = strings.intern(rec.albumTitle);
+        pt.date = strings.intern(rec.date);
+        pt.originalDate = strings.intern(src.originalDate);
+        pt.codec = strings.intern(rec.codec);
+        const std::string ext = lowercaseExtension(strings.view(pt.filename), strings.view(pt.path));
+        pt.extension = strings.intern(ext);
+
+        pt.normTitle = strings.intern(rec.normTitle);
+        pt.normArtist = strings.intern(rec.normArtist);
+        pt.normAlbumArtist = strings.intern(rec.normAlbumArtist);
+        pt.normAlbum = strings.intern(rec.normAlbum);
+        pt.normFilename = strings.intern(rec.normFilename);
+        pt.normPath = strings.intern(rec.normPath);
+
+        pt.mbRecordingId = strings.intern(src.mbRecordingId);
+        pt.mbReleaseGroupId = strings.intern(src.mbReleaseGroupId);
+
+        pt.durationMs = rec.durationMs;
+        pt.fileSize = rec.fileSize;
+        pt.fileMtime = rec.fileMtime;
+        pt.trackNumber = rec.trackNumber;
+        pt.discNumber = rec.discNumber;
+        pt.sampleRateHz = rec.sampleRateHz;
+        pt.bitrateKbps = rec.bitrateKbps;
+        pt.channels = rec.channels;
+        pt.bitDepth = rec.bitDepth;
+        pt.fileRating = src.fileRating;
+        pt.effectiveRating = rec.rating0To100;
+        pt.year = parseFourDigitYear(strings.view(pt.date));
+        const std::string_view radioDate = !pt.originalDate.empty()
+            ? strings.view(pt.originalDate) : strings.view(pt.date);
+        pt.radioYear = parseFourDigitYear(radioDate);
+
+        std::uint32_t flags = 0;
+        if (rec.source == Search::TrackSource::Mpd) flags |= TrackFlagMpd;
+        if (src.hasUserRating) flags |= TrackFlagHasUserRating;
+        if (src.hasRadioSummary) flags |= TrackFlagHasRadioSummary;
+        if (src.neverRadio) flags |= TrackFlagNeverRadio;
+        if (src.noLearn) flags |= TrackFlagNoLearn;
+        if (src.contentPin) flags |= TrackFlagContentPin;
+        if (src.supportedAudio) flags |= TrackFlagSupportedAudio;
+        if (src.bridged) flags |= TrackFlagBridged;
+        if (src.pending) flags |= TrackFlagPending;
+        if (src.hasScanError) flags |= TrackFlagHasScanError;
+
+        if (rec.localFile) {
+            flags |= TrackFlagHasLocalFile;
+            if (rec.localFile->adHoc) flags |= TrackFlagAdHoc;
+            pt.fileId = strings.intern(rec.localFile->id);
+            pt.placementVersion = rec.localFile->placementVersion;
+            const auto &obs = rec.localFile->observed;
+            pt.obsSize = obs.signature.size;
+            pt.obsMtime = obs.signature.mtimeSeconds;
+            if (obs.signature.mtimeNanoseconds) {
+                flags |= TrackFlagHasMtimeNsec;
+                pt.mtimeNsec = *obs.signature.mtimeNanoseconds;
+            }
+            pt.device = obs.device;
+            pt.inode = obs.inode;
+            pt.ctimeSec = obs.ctimeSeconds;
+            pt.ctimeNsec = obs.ctimeNanoseconds;
+            if (obs.device != 0) flags |= TrackFlagHasDevice;
+            if (obs.inode != 0) flags |= TrackFlagHasInode;
+            if (obs.ctimeSeconds != 0 || obs.ctimeNanoseconds != 0) flags |= TrackFlagHasCtime;
+        }
+
+        if (rec.localCatalogue) {
+            flags |= TrackFlagHasLocalCatalogue;
+            const auto &lc = *rec.localCatalogue;
+            pt.artistKey = strings.intern(lc.artistKey);
+            pt.albumKey = strings.intern(lc.albumKey);
+            pt.release = strings.intern(lc.release);
+            pt.slot = strings.intern(lc.slot);
+            pt.recording = strings.intern(lc.recording);
+            pt.canonicalRecording = strings.intern(lc.canonicalRecording);
+            pt.observedRecording = strings.intern(lc.observedRecording);
+            std::tie(pt.albumArtistsOff, pt.albumArtistsLen) = appendStringList(lc.albumArtists);
+            std::tie(pt.sourceLinksOff, pt.sourceLinksLen) = appendStringList(lc.sourceLinks);
+            std::tie(pt.playLinksOff, pt.playLinksLen) = appendStringList(lc.playLinks);
+        }
+        pt.flags = flags;
+
+        if (!src.foldedGenres.isEmpty()) {
+            pt.genresOff = static_cast<std::uint32_t>(trackGenres.size());
+            std::uint32_t count = 0;
+            for (const QString &g : src.foldedGenres) {
+                if (const auto id = internTag(g, genreTable, genreLookup)) {
+                    trackGenres.push_back(*id);
+                    ++count;
+                }
+            }
+            pt.genresLen = count;
+        }
+        if (!src.mediaTags.isEmpty()) {
+            pt.mediaOff = static_cast<std::uint32_t>(trackMedia.size());
+            std::uint32_t count = 0;
+            for (const QString &m : src.mediaTags) {
+                if (const auto id = internTag(m, mediaTable, mediaLookup)) {
+                    trackMedia.push_back(*id);
+                    ++count;
+                }
+            }
+            pt.mediaLen = count;
+        }
+
+        const auto trackIdx = static_cast<std::uint32_t>(i);
+        pathIndex.push_back({xxh64(strings.view(pt.path)), trackIdx, 0});
+
+        // Index all distinct non-empty recording IDs for O(log N) lookup by any alias.
+        std::array<StringRef, 3> recRefs = {pt.recording, pt.canonicalRecording, pt.observedRecording};
+        for (std::size_t r = 0; r < recRefs.size(); ++r) {
+            if (recRefs[r].empty()) continue;
+            bool dup = false;
+            for (std::size_t prev = 0; prev < r; ++prev) {
+                if (recRefs[prev].off == recRefs[r].off && recRefs[prev].len == recRefs[r].len) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                recIndex.push_back({xxh64(strings.view(recRefs[r])), recRefs[r], trackIdx, 0});
+            }
+        }
+
+        PackedNormMasks pm;
+        pm.masks = Search::recordNormMasks(rec);
+        normMasks.push_back(pm);
+        indexPathUtf8(strings.view(pt.normPath));
+        tracks.push_back(pt);
+    }
+
+    if (cancelled && cancelled()) return false;
+
+    std::sort(pathIndex.begin(), pathIndex.end(), [&](const PackedPathSlot &a, const PackedPathSlot &b) {
+        if (a.hash != b.hash) return a.hash < b.hash;
+        const std::string_view sa = strings.view(tracks[a.trackIndex].path);
+        const std::string_view sb = strings.view(tracks[b.trackIndex].path);
+        if (sa != sb) return sa < sb;
+        return a.trackIndex < b.trackIndex;
+    });
+
+    std::sort(recIndex.begin(), recIndex.end(), [&](const PackedRecordingSlot &a, const PackedRecordingSlot &b) {
+        if (a.hash != b.hash) return a.hash < b.hash;
+        const std::string_view sa = strings.view(a.key);
+        const std::string_view sb = strings.view(b.key);
+        if (sa != sb) return sa < sb;
+        return a.trackIndex < b.trackIndex;
+    });
+
+    if (input.hasBrowseSection) {
+        // Sort albums by UTF-8 key so findBrowseAlbum works in O(log B).
+        std::vector<std::size_t> albumOrder(input.browseAlbums.size());
+        for (std::size_t i = 0; i < albumOrder.size(); ++i) albumOrder[i] = i;
+        std::vector<std::string> albumKeysUtf8;
+        albumKeysUtf8.reserve(input.browseAlbums.size());
+        for (const auto &alb : input.browseAlbums) {
+            const QByteArray u = alb.key.toUtf8();
+            albumKeysUtf8.emplace_back(u.constData(), static_cast<std::size_t>(u.size()));
+        }
+        std::sort(albumOrder.begin(), albumOrder.end(), [&](std::size_t a, std::size_t b) {
+            return albumKeysUtf8[a] < albumKeysUtf8[b];
+        });
+
+        browseAlbums.reserve(albumOrder.size());
+        std::unordered_map<std::string_view, std::uint32_t> albumIndexByKey;
+        albumIndexByKey.reserve(albumOrder.size());
+
+        for (const std::size_t ord : albumOrder) {
+            if (cancelled && cancelled()) return false;
+            const auto &srcAlb = input.browseAlbums[ord];
+            PackedBrowseAlbum dst;
+            dst.key = strings.intern(albumKeysUtf8[ord]);
+            dst.browseId = strings.intern(srcAlb.display.browseId);
+            dst.artistKey = strings.intern(srcAlb.artistKey);
+            dst.title = strings.intern(srcAlb.display.title);
+            dst.albumArtistName = strings.intern(srcAlb.display.albumArtistName);
+            dst.date = strings.intern(srcAlb.display.date);
+            dst.originalDate = strings.intern(srcAlb.display.originalDate);
+            dst.representativeDir = strings.intern(srcAlb.display.representativeDir);
+            dst.browseDetail = strings.intern(srcAlb.display.browseDetail);
+            dst.addedMtime = srcAlb.display.addedMtime;
+            dst.trackCount = srcAlb.display.trackCount;
+            std::tie(dst.commonArtistsOff, dst.commonArtistsLen) = appendStringList(srcAlb.commonAlbumArtists);
+            dst.sourcesOff = static_cast<std::uint32_t>(browseSources.size());
+            dst.sourcesLen = static_cast<std::uint32_t>(srcAlb.sources.size());
+            for (const auto &srcFile : srcAlb.sources) {
+                PackedBrowseSource pbs;
+                pbs.path = strings.intern(srcFile.path);
+                pbs.fileId = strings.intern(srcFile.fileId);
+                pbs.slot = strings.intern(srcFile.slot);
+                pbs.title = strings.intern(srcFile.title);
+                if (!srcFile.evidence.isEmpty()) {
+                    const std::size_t off = blobs.size();
+                    const std::size_t len = static_cast<std::size_t>(srcFile.evidence.size());
+                    if (off <= std::numeric_limits<std::uint32_t>::max()
+                        && len <= std::numeric_limits<std::uint32_t>::max() - off) {
+                        const auto *ptr = reinterpret_cast<const std::uint8_t *>(srcFile.evidence.constData());
+                        blobs.insert(blobs.end(), ptr, ptr + len);
+                        pbs.evidence = {static_cast<std::uint32_t>(off), static_cast<std::uint32_t>(len)};
+                    }
+                }
+                pbs.version = srcFile.version;
+                pbs.medium = srcFile.medium;
+                pbs.position = srcFile.position;
+                browseSources.push_back(pbs);
+            }
+            const auto albumIdx = static_cast<std::uint32_t>(browseAlbums.size());
+            browseAlbums.push_back(dst);
+            albumIndexByKey.emplace(albumKeysUtf8[ord], albumIdx);
+        }
+
+        // Sort artists by UTF-8 key so findBrowseArtist works in O(log A).
+        std::vector<std::size_t> artistOrder(input.browseArtists.size());
+        for (std::size_t i = 0; i < artistOrder.size(); ++i) artistOrder[i] = i;
+        std::vector<std::string> artistKeysUtf8;
+        artistKeysUtf8.reserve(input.browseArtists.size());
+        for (const auto &art : input.browseArtists) {
+            const QByteArray u = art.key.toUtf8();
+            artistKeysUtf8.emplace_back(u.constData(), static_cast<std::size_t>(u.size()));
+        }
+        std::sort(artistOrder.begin(), artistOrder.end(), [&](std::size_t a, std::size_t b) {
+            return artistKeysUtf8[a] < artistKeysUtf8[b];
+        });
+
+        browseArtists.reserve(artistOrder.size());
+        for (const std::size_t ord : artistOrder) {
+            if (cancelled && cancelled()) return false;
+            const auto &srcArt = input.browseArtists[ord];
+            PackedBrowseArtist dst;
+            dst.key = strings.intern(artistKeysUtf8[ord]);
+            dst.browseId = strings.intern(srcArt.display.browseId);
+            dst.name = strings.intern(srcArt.display.name);
+            dst.browseDetail = strings.intern(srcArt.display.browseDetail);
+            dst.albumCount = srcArt.display.albumCount;
+            dst.albumsOff = static_cast<std::uint32_t>(browseArtistAlbums.size());
+            std::uint32_t count = 0;
+            for (const QString &albumKey : srcArt.albumKeys) {
+                const QByteArray u = albumKey.toUtf8();
+                const auto it = albumIndexByKey.find(std::string_view(u.constData(), static_cast<std::size_t>(u.size())));
+                if (it != albumIndexByKey.end()) {
+                    browseArtistAlbums.push_back(it->second);
+                    ++count;
+                }
+            }
+            dst.albumsLen = count;
+            browseArtists.push_back(dst);
+        }
+    }
+
+    PackedCatalogueMeta meta{};
+    meta.searchCacheFormatVersion = input.searchCacheFormatVersion;
+    meta.foldVersion = input.foldVersion;
+    meta.schemaVersion = input.schemaVersion;
+    meta.hasBrowseSection = input.hasBrowseSection ? 1u : 0u;
+    meta.catalogueRevision = input.catalogueRevision;
+    meta.coreGeneration = strings.intern(input.coreGeneration);
+    meta.coreWriterOrigin = strings.intern(input.coreWriterOrigin);
+    meta.coreScopeDigest = strings.intern(input.coreScopeDigest);
+    meta.mpdRevision = strings.intern(input.mpdRevision);
+
+    if (strings.overflowed()) {
+        if (errorOut) *errorOut = QStringLiteral("Catalogue string pool exceeded 4 GiB limit");
+        return false;
+    }
+    if (cancelled && cancelled()) return false;
+
+    const std::array<PackedCatalogueMeta, 1> metaArr = {meta};
+    const std::array<SectionSpec, 19> sections = {{
+        {CatSecMeta, 8, std::as_bytes(std::span(metaArr))},
+        {CatSecStrings, 8, asBytes(strings.bytes())},
+        {CatSecStringRefs, 8, asBytes(stringRefs)},
+        {CatSecTracks, 8, asBytes(tracks)},
+        {CatSecNormMasks, 8, asBytes(normMasks)},
+        {CatSecFolderNodes, 8, asBytes(folders)},
+        {CatSecPathSegments, 8, asBytes(pathSegments)},
+        {CatSecPathOffsets, 8, asBytes(pathOffsets)},
+        {CatSecGenreTable, 8, asBytes(genreTable)},
+        {CatSecTrackGenres, 8, asBytes(trackGenres)},
+        {CatSecMediaTable, 8, asBytes(mediaTable)},
+        {CatSecTrackMedia, 8, asBytes(trackMedia)},
+        {CatSecPathIndex, 8, asBytes(pathIndex)},
+        {CatSecRecordingIndex, 8, asBytes(recIndex)},
+        {CatSecBrowseArtists, 8, asBytes(browseArtists)},
+        {CatSecBrowseArtistAlbums, 8, asBytes(browseArtistAlbums)},
+        {CatSecBrowseAlbums, 8, asBytes(browseAlbums)},
+        {CatSecBrowseSources, 8, asBytes(browseSources)},
+        {CatSecBlobPool, 8, asBytes(blobs)},
+    }};
+    return writeMappedProjection(destPath, kCatalogueMagic, kCatalogueFormatVersion, stamp, sections, errorOut);
+}
+
+} // namespace muzaiten::projections

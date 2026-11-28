@@ -2,6 +2,8 @@
 
 #include "domain/SourceIndex.h"
 
+#include <QString>
+
 #include <atomic>
 #include <functional>
 #include <list>
@@ -28,7 +30,8 @@ public:
     explicit SourceIndexWriter(const Database &database) : db(database) {}
     ~SourceIndexWriter();
     static void backfill(const Database &db, const std::function<bool()> &cancelled, bool placementsOnly = false);
-    void publish(std::shared_ptr<PublishedSources> published, const std::function<bool()> &cancelled);
+    void publish(std::shared_ptr<PublishedSources> published, const std::function<bool()> &cancelled,
+        const QString &cachePath = {}, const QString &dbPath = {});
     void commit(Transaction &tx, const CatalogueCommit &change, const std::function<bool()> &cancelled,
         const std::function<void()> &beforeCommit = {});
 

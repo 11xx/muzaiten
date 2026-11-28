@@ -30,6 +30,7 @@
 #include "extensions/CatalogueObservation.h"
 #include "domain/CoreViewsInternal.h"
 #include "domain/SourceIndexWriter.h"
+#include "projections/MappedProjection.h"
 #include "domain/binding/RecordingBinding.h"
 #include "musicdata/CodecError.h"
 #include "musicdata/ReaderRules.h"
@@ -4623,7 +4624,12 @@ void CoreStore::startSourceIndex(std::shared_ptr<PublishedSources> output, const
         upgrade(db->sql, generation, cancelled);
         db->version = schemaVersion;
     }
-    db->sources.publish(std::move(output), cancelled);
+    const QString dbPath = QFile::decodeName(db->file.c_str());
+    const QString cacheDir = AppPaths::cacheDir(db->profile, false);
+    const QString cachePath = (!cacheDir.isEmpty() && !dbPath.isEmpty())
+        ? projections::projectionCachePath(cacheDir, QStringLiteral("source-index"), dbPath)
+        : QString{};
+    db->sources.publish(std::move(output), cancelled, cachePath, dbPath);
 }
 
 void CoreStore::commitSources(Transaction &tx, const CatalogueCommit &change,
@@ -5372,6 +5378,130 @@ CoreResult<std::map<std::string, ActiveRating, std::less<>>> CoreStore::allActiv
             }
         }
         return results;
+    });
+}
+
+CoreResult<CoreStore::ActiveRadioFlags> CoreStore::allActiveRadioFlags(std::string_view listener,
+    const CoreViewOptions &options) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < viewSchemaVersion)
+            fail(CoreErrorCode::MigrationRequired, "Core grouped views require a schema upgrade");
+        checkTrust(options.trust);
+        checkIdentity(listener, "listener");
+
+        ActiveRadioFlags flags;
+        if (options.trust.scope == AssertionTrust::Scope::Selected && options.trust.origins.empty())
+            return flags;
+
+        DirectoryReadCancellation cancel(db->sql, options.cancelled);
+        cancel.check();
+        std::optional<Transaction> snapshot;
+        if (db->writable) {
+            snapshot.emplace(db->sql, false);
+            readInstallation(db->sql);
+        }
+
+        const auto resolveListenerSet = [&]() -> std::pair<std::optional<RowId>, std::vector<RowId>> {
+            GraphBudget aliasBudget(options.cancelled, options.maxRows, options.maxBytes);
+            const auto ownRid = identityRow(db->sql, listener);
+            const auto people = readCanonical(db->sql, AliasRelation::SameListener, listener,
+                options.trust.scope == AssertionTrust::Scope::Installation ? GraphTrust{} : GraphTrust(options.trust),
+                aliasBudget);
+            std::vector<RowId> inherited;
+            for (const auto &member : people.members) {
+                if (member == listener) continue;
+                if (const auto rid = identityRow(db->sql, member)) inherited.push_back(*rid);
+            }
+            return {ownRid, std::move(inherited)};
+        };
+        const auto [ownRid, inheritedRids] = resolveListenerSet();
+
+        // Track own-listener decisions separately from inherited listeners so
+        // an explicit own-listener head (even state='cleared' or value=false)
+        // overrides inherited SameListener values, matching SelectedRadioLibrary::readFlag.
+        struct FlagState {
+            bool hasOwnHead = false;
+            bool ownTrue = false;
+            bool inheritedTrue = false;
+        };
+        std::array<std::map<std::string, FlagState, std::less<>>, 3> states;
+        const auto kindIndex = [](std::string_view kind) -> int {
+            if (kind == radioAnnotationKind(RadioAnnotation::NeverRadio)) return 0;
+            if (kind == radioAnnotationKind(RadioAnnotation::NoLearn)) return 1;
+            if (kind == radioAnnotationKind(RadioAnnotation::ContentPin)) return 2;
+            return -1;
+        };
+        const auto headIsSetTrue = [](musicdata::ByteView raw) -> bool {
+            const auto body = musicdata::decodeRecord(raw);
+            const auto *value = musicdata::get<bool>(musicdata::member(body, "value"));
+            return musicdata::textMember(body, "state") == "set" && value && *value;
+        };
+
+        Query scan(db->sql, R"(SELECT k.kind, s.public_id, r.body
+            FROM annotation_key k
+            JOIN identity s ON s.rid=k.subject_rid
+            JOIN annotation_head h ON h.k=k.k
+            JOIN record r ON r.rid=h.rid
+            WHERE k.listener_rid=?1
+              AND k.kind IN ('org.muzaiten.never-radio/1','org.muzaiten.no-learn/1','org.muzaiten.content-pin/1'))");
+
+        const auto visitListener = [&](RowId listenerRid, bool isOwn) {
+            cancel.check();
+            scan.bindInteger(1, listenerRid);
+            while (scan.next()) {
+                cancel.check();
+                const int idx = kindIndex(scan.text(0));
+                if (idx < 0) continue;
+                auto &entry = states[static_cast<std::size_t>(idx)][std::string(scan.text(1))];
+                const bool truth = headIsSetTrue(scan.bytes(2));
+                if (isOwn) {
+                    entry.hasOwnHead = true;
+                    entry.ownTrue = entry.ownTrue || truth;
+                } else {
+                    entry.inheritedTrue = entry.inheritedTrue || truth;
+                }
+            }
+            scan.reset();
+        };
+
+        if (ownRid) visitListener(*ownRid, true);
+        for (const RowId rid : inheritedRids) visitListener(rid, false);
+
+        const auto finalize = [](const std::map<std::string, FlagState, std::less<>> &map,
+                                 std::set<std::string, std::less<>> &out) {
+            for (const auto &[subject, st] : map) {
+                const bool active = st.hasOwnHead ? st.ownTrue : st.inheritedTrue;
+                if (active) out.insert(subject);
+            }
+        };
+        finalize(states[0], flags.neverRadio);
+        finalize(states[1], flags.noLearn);
+        finalize(states[2], flags.contentPin);
+        return flags;
+    });
+}
+
+CoreResult<std::map<std::string, std::string, std::less<>>> CoreStore::allRecordingAliases(
+    const std::function<bool()> &cancelled) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        std::map<std::string, std::string, std::less<>> result;
+        if (db->version < assertionSchemaVersion) return result;
+        DirectoryReadCancellation cancel(db->sql, cancelled);
+        cancel.check();
+        Query rows(db->sql, R"(SELECT m.public_id,c.public_id FROM alias a
+            JOIN identity m ON m.rid=a.member_rid
+            JOIN identity c ON c.rid=a.canon_rid
+            WHERE a.relation='same-as' AND a.member_rid<>a.canon_rid
+              AND m.public_id>='recording_' AND m.public_id<'recording`')");
+        while (rows.next()) {
+            cancel.check();
+            result.emplace(std::string(rows.text(0)), std::string(rows.text(1)));
+        }
+        return result;
     });
 }
 

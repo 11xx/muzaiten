@@ -293,6 +293,7 @@ set(MUZAITEN_SOURCES
     src/scrobble/PlayEventRecorder.cpp
     src/scrobble/ScrobbleBackfill.cpp
     src/scrobble/ScrobbleDestination.cpp
+    src/projections/CatalogueSnapshot.cpp
     src/search/Exclusion.cpp
     src/search/fold/Fold.cpp
     src/search/fold/FoldAbjad.cpp
@@ -588,6 +589,7 @@ set(MUZAITEN_CORE_SOURCES
 )
 
 set(MUZAITEN_SEARCH_SOURCES
+    src/projections/CatalogueSnapshot.cpp
     src/search/Exclusion.cpp
     src/search/fold/Fold.cpp
     src/search/fold/FoldAbjad.cpp
@@ -1144,6 +1146,7 @@ muzaiten_configure_library(muzaiten_mpris)
 target_link_libraries(muzaiten_mpris PUBLIC muzaiten_core muzaiten_player Qt6::Core Qt6::DBus PRIVATE muzaiten_db)
 
 add_library(muzaiten_catalogue_search STATIC
+    src/projections/CatalogueCompiler.cpp
     src/runtime/LocalCatalogue.cpp
     src/search/SearchSource.cpp
     src/search/SearchWorker.cpp

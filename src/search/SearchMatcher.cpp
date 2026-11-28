@@ -3,6 +3,8 @@
 #include "search/FuzzyMatch.h"
 #include "search/SearchRecord.h"
 
+#include <QVarLengthArray>
+
 #include <algorithm>
 #include <climits>
 #include <span>
@@ -172,7 +174,7 @@ int componentFieldScore(QStringView segment, QStringView needle, int weight)
 // `byComponent`, a fuzzy term aligns inside one component of a segment.
 // `segmented` is 1 or 0 when the caller knows whether the norm holds a
 // separator, -1 to look.
-int scoreTextField(const QString &norm, const Term &term, bool fuzzyMode, int weight,
+int scoreTextField(QStringView norm, const Term &term, bool fuzzyMode, int weight,
                    bool byComponent = false, int segmented = -1)
 {
     const bool exact = !isFuzzyTerm(term, fuzzyMode);
@@ -183,15 +185,14 @@ int scoreTextField(const QString &norm, const Term &term, bool fuzzyMode, int we
     };
     if ((exact && !term.prefixAnchor && !term.suffixAnchor) || segmented == 0
         || (segmented < 0 && !norm.contains(Fold::kSegmentSeparator))) {
-        return scoreSegment(QStringView(norm));
+        return scoreSegment(norm);
     }
     int best = INT_MIN;
-    const QStringView view(norm);
-    for (qsizetype start = 0; start <= view.size();) {
-        qsizetype end = view.indexOf(Fold::kSegmentSeparator, start);
-        if (end < 0) end = view.size();
-        consider(scoreSegment(view.mid(start, end - start)), best);
-        if (end == view.size()) break;
+    for (qsizetype start = 0; start <= norm.size();) {
+        qsizetype end = norm.indexOf(Fold::kSegmentSeparator, start);
+        if (end < 0) end = norm.size();
+        consider(scoreSegment(norm.mid(start, end - start)), best);
+        if (end == norm.size()) break;
         start = end + 1;
     }
     return best;
@@ -595,6 +596,104 @@ int textTermScoreMasked(const SearchRecord &rec, const NormMasks &masks, const T
     return best;
 }
 
+struct StackUtf16 {
+    QVarLengthArray<char16_t, 256> asciiBuf;
+    QString wideBuf;
+
+    QStringView decode(std::string_view utf8)
+    {
+        if (utf8.empty()) return {};
+        asciiBuf.resize(static_cast<qsizetype>(utf8.size()));
+        for (std::size_t i = 0; i < utf8.size(); ++i) {
+            const unsigned char c = static_cast<unsigned char>(utf8[i]);
+            if (c >= 0x80) {
+                wideBuf = QString::fromUtf8(utf8.data(), static_cast<qsizetype>(utf8.size()));
+                return QStringView(wideBuf);
+            }
+            asciiBuf[static_cast<qsizetype>(i)] = c;
+        }
+        return QStringView(asciiBuf.constData(), asciiBuf.size());
+    }
+};
+
+bool nonTextTermMatches(const MappedRecordView &rec, const Term &term, int *score)
+{
+    *score = 0;
+    switch (term.kind) {
+    case TermKind::Year: {
+        const bool m = rec.year > 0 && compareNumeric(rec.year, term.op, term.numericValue);
+        if (m) *score = 60;
+        return m;
+    }
+    case TermKind::Rating: {
+        const bool m = rec.rating0To100 >= 0 && compareNumeric(rec.rating0To100, term.op, term.numericValue);
+        if (m) *score = 60;
+        return m;
+    }
+    case TermKind::DurationMs: {
+        const bool m = rec.durationMs > 0 && compareNumeric(rec.durationMs, term.op, term.numericValue);
+        if (m) *score = 60;
+        return m;
+    }
+    case TermKind::SampleRateHz: {
+        const bool m = rec.sampleRateHz > 0 && compareNumeric(rec.sampleRateHz, term.op, term.numericValue);
+        if (m) *score = 60;
+        return m;
+    }
+    case TermKind::BitrateKbps: {
+        const bool m = rec.bitrateKbps > 0 && compareNumeric(rec.bitrateKbps, term.op, term.numericValue);
+        if (m) *score = 60;
+        return m;
+    }
+    case TermKind::Channels: {
+        const bool m = rec.channels > 0 && compareNumeric(rec.channels, term.op, term.numericValue);
+        if (m) *score = 60;
+        return m;
+    }
+    case TermKind::Extension: {
+        if (rec.extension.empty()) return false;
+        StackUtf16 buf;
+        const bool m = buf.decode(rec.extension) == term.text;
+        if (m) *score = 80;
+        return m;
+    }
+    case TermKind::CodecText: {
+        if (rec.codec.empty()) return false;
+        StackUtf16 buf;
+        const bool m = holdsExact(buf.decode(rec.codec), term);
+        if (m) *score = 60;
+        return m;
+    }
+    default:
+        return false;
+    }
+}
+
+int textTermScoreMaskedMapped(const MappedRecordView &rec, const NormMasks &masks, const Term &term,
+                              quint64 termMask, bool fuzzyMode,
+                              const PathTermLookup *componentPath = nullptr, qsizetype termIndex = -1)
+{
+    const int headroom = maxTextScore(term, fuzzyMode);
+    int best = INT_MIN;
+    StackUtf16 buf;
+    for (const NormField &field : textFields(term.kind)) {
+        if (!fitsMask(masks[field.slot], termMask)) continue;
+        const int weight = fieldWeight(field.role);
+        if (best != INT_MIN && qint64{best} >= qint64{weight} + headroom) continue;
+        if (field.slot == NormPath && componentPath) {
+            const int componentScore = (*componentPath)(termIndex, true);
+            if (componentScore != INT_MIN) consider(weight + componentScore, best);
+            continue;
+        }
+        const QStringView normView = buf.decode(rec.norms[field.slot]);
+        consider(scoreTextField(normView, term, fuzzyMode, weight,
+                                field.slot == NormPath && pathByComponent(term, fuzzyMode),
+                                segmentedFlag(masks[field.slot])),
+                 best);
+    }
+    return best;
+}
+
 } // namespace
 
 bool atWordBoundaries(QStringView text, qsizetype start, qsizetype length)
@@ -751,6 +850,99 @@ int scoreSearchRecord(const SearchRecord &rec, const NormMasks &masks,
             matched = score != INT_MIN;
         } else {
             matched = termMatches(rec, term, fuzzyMode, &score);
+        }
+        if (term.negate) {
+            matched = !matched;
+            score = 0;
+        }
+        if (matched) group = std::max(group, score);
+        if (!endsGroup(query, t)) continue;
+        if (group == INT_MIN) return INT_MIN;
+        total = std::min<qint64>(INT_MAX - 1, total + group);
+        group = INT_MIN;
+    }
+    return static_cast<int>(total);
+}
+
+int matchSearchRecordBound(const MappedRecordView &rec, const NormMasks &masks,
+                           const SearchQuery &query, const QVector<quint64> &termMasks,
+                           bool fuzzyMode, bool *exact, const PathTermLookup *pathLookup)
+{
+    *exact = true;
+    if (query.isEmpty()) return INT_MIN;
+    qint64 total = 0;
+    int group = INT_MIN;
+    StackUtf16 buf;
+    for (qsizetype t = 0; t < query.terms.size(); ++t) {
+        const Term &term = query.terms[t];
+        const quint64 termMask = termMasks[t];
+        bool matched = false;
+        int score = 0;
+        const bool fuzzyTerm = isFuzzyTerm(term, fuzzyMode);
+        if (!isTextKind(term.kind)) {
+            matched = nonTextTermMatches(rec, term, &score);
+        } else if (term.text.isEmpty()) {
+            matched = false;
+        } else if (fuzzyTerm || (pathLookup && usesPathTree(term, fuzzyMode))
+                   || (maskDecides(term) && !term.prefixAnchor && !term.suffixAnchor)) {
+            const bool byMask = maskDecides(term);
+            for (const NormField &field : textFields(term.kind)) {
+                if (!fitsMask(masks[field.slot], termMask)) continue;
+                bool holds = false;
+                if (field.slot == NormPath && pathLookup && usesPathTree(term, fuzzyMode)) {
+                    holds = (*pathLookup)(t, false) != INT_MIN;
+                } else if (byMask) {
+                    holds = true;
+                } else {
+                    holds = maskedFieldHolds(buf.decode(rec.norms[field.slot]), masks[field.slot], term,
+                                             termMask, fuzzyMode,
+                                             field.slot == NormPath && pathByComponent(term, fuzzyMode));
+                }
+                if (holds) {
+                    matched = true;
+                    score = static_cast<int>(std::min<qint64>(INT_MAX - 1,
+                        static_cast<qint64>(fieldWeight(field.role)) + maxTextScore(term, fuzzyMode)));
+                    break;
+                }
+            }
+            if (matched && !term.negate) *exact = false;
+        } else {
+            score = textTermScoreMaskedMapped(rec, masks, term, termMask, fuzzyMode);
+            matched = score != INT_MIN;
+        }
+        if (term.negate) {
+            matched = !matched;
+            score = 0;
+        }
+        if (matched) group = std::max(group, score);
+        if (!endsGroup(query, t)) continue;
+        if (group == INT_MIN) return INT_MIN;
+        total = std::min<qint64>(INT_MAX - 1, total + group);
+        group = INT_MIN;
+    }
+    return static_cast<int>(total);
+}
+
+int scoreSearchRecord(const MappedRecordView &rec, const NormMasks &masks,
+                      const SearchQuery &query, const QVector<quint64> &termMasks,
+                      bool fuzzyMode, const PathTermLookup *pathLookup)
+{
+    if (query.isEmpty()) return INT_MIN;
+    qint64 total = 0;
+    int group = INT_MIN;
+    for (qsizetype t = 0; t < query.terms.size(); ++t) {
+        const Term &term = query.terms[t];
+        int score = 0;
+        bool matched;
+        if (isTextKind(term.kind) && !term.text.isEmpty()) {
+            const bool componentPath = pathLookup && pathByComponent(term, fuzzyMode);
+            score = textTermScoreMaskedMapped(rec, masks, term, termMasks[t], fuzzyMode,
+                                              componentPath ? pathLookup : nullptr, t);
+            matched = score != INT_MIN;
+        } else if (!isTextKind(term.kind)) {
+            matched = nonTextTermMatches(rec, term, &score);
+        } else {
+            matched = false;
         }
         if (term.negate) {
             matched = !matched;

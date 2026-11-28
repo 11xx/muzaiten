@@ -4,6 +4,7 @@
 #include "db/AsyncStoreWorker.h"
 #include "db/Database.h"
 #include "domain/CoreStore.h"
+#include "projections/CatalogueCompiler.h"
 #include "runtime/CoreErrorClassify.h"
 #include "search/SearchQuery.h"
 #include "search/SearchRecord.h"
@@ -41,9 +42,22 @@ bool sameCoreScope(const CacheSignature &a, const CacheSignature &b)
 struct SelectedBuildOutcome {
     bool ok = false;
     CacheSignature signature;
+    std::shared_ptr<const muzaiten::projections::CatalogueSnapshot> mapped;
     QVector<SearchRecord> records;
     std::optional<Async::Error> error;
 };
+
+bool mappedMatchesScope(const muzaiten::projections::CatalogueSnapshot &snap, const CacheSignature &target)
+{
+    const auto &meta = snap.meta();
+    return target.valid()
+        && meta.searchCacheFormatVersion == target.formatVersion
+        && meta.foldVersion == target.foldVersion
+        && meta.schemaVersion == target.schemaVersion
+        && snap.coreGeneration() == target.coreGeneration.toStdString()
+        && snap.coreWriterOrigin() == target.coreWriterOrigin.toStdString()
+        && snap.coreScopeDigest() == target.coreScopeDigest.toStdString();
+}
 
 } // namespace
 
@@ -57,6 +71,7 @@ SearchWorker::SearchWorker(const StoreFile &dbPath, QObject *parent, CacheWriter
              const QVector<SearchRecord> &records, const std::function<bool()> &cancelled) {
               return IndexCache::prepare(path, signature, records, cancelled);
           }})
+    , m_hasCustomCacheWriter(static_cast<bool>(writer))
 {
 }
 
@@ -343,15 +358,19 @@ void SearchWorker::startSelectedBuild(quint64 generation, const CacheSignature &
                     return;
                 }
                 const auto rollback = qScopeGuard([&bgDb] { bgDb.rollbackTransaction(); });
-                const SelectedSearchSource source(bgDb, *core, budgets);
-                outcome->signature = source.signature();
+                auto compiled = muzaiten::projections::compileCatalogueProjection(
+                    bgDb, *core, budgets, isCancelled, /*writeProjectionFile=*/true);
+                outcome->signature = compiled.signature;
                 if (!outcome->signature.valid()) {
                     outcome->error = Async::classifyStorageMessage(
                         QStringLiteral("Selected search content revision is unavailable"), QStringLiteral("search_index"));
                     return;
                 }
-                outcome->records = source.read(isCancelled);
-                if (!isCancelled()) outcome->ok = true;
+                if (compiled.ok && !isCancelled()) {
+                    outcome->mapped = std::move(compiled.snapshot);
+                    outcome->records = std::move(compiled.fallbackRecords);
+                    outcome->ok = true;
+                }
             } catch (const AsyncStoreRejection &error) {
                 if (!isCancelled() && error.error().kind != Async::ErrorKind::Cancelled) outcome->error = error.error();
             } catch (const AsyncStoreFault &error) {
@@ -381,7 +400,11 @@ void SearchWorker::startSelectedBuild(quint64 generation, const CacheSignature &
         if (!superseded) {
             if (outcome->ok) {
                 const bool hadIndex = !m_index.isEmpty() && m_installedSignature.valid();
-                m_index.build(std::move(outcome->records));
+                if (outcome->mapped) {
+                    m_index.attachMapped(std::move(outcome->mapped));
+                } else {
+                    m_index.build(std::move(outcome->records));
+                }
                 m_installedSignature = outcome->signature;
                 m_cacheDirty = false;
                 m_lastBuildFailed = false;
@@ -410,6 +433,7 @@ void SearchWorker::startSelectedBuild(quint64 generation, const CacheSignature &
         } else {
             m_pendingBuildRatings.clear();
         }
+        outcome->mapped.reset();
         outcome->records = QVector<SearchRecord>{};
         trimMallocHeap();
         if (wasPending && !QThread::currentThread()->isInterruptionRequested()) {
@@ -492,6 +516,53 @@ void SearchWorker::buildSelected(bool forceRefresh)
     const quint64 generation = ++m_buildGeneration;
     cancelCacheWrite();
     const QString path = scopedCachePath(m_core.get());
+    const QString catPath = muzaiten::projections::catalogueProjectionPath(*m_core);
+    const std::string expectedStamp = muzaiten::projections::catalogueStampFromSignature(current);
+
+    // If a legacy search-index-<gen>.cache file exists on disk with an explicit
+    // mismatching or corrupt header (e.g. a stale or tampered cache), do not
+    // bypass it with an older catalogue.idx fast hit.
+    bool legacyDisagrees = false;
+    if (!forceRefresh && QFileInfo::exists(path)) {
+        CacheSignature legacySig;
+        const bool headerOk = IndexCache::readHeaderSignature(path, &legacySig);
+        legacyDisagrees = !headerOk || legacySig != current;
+    }
+
+    if (!forceRefresh && !legacyDisagrees && !expectedStamp.empty()) {
+        auto mapped = muzaiten::projections::CatalogueRegistry::openCached(catPath, expectedStamp);
+        if (mapped) {
+            cancelSelectedBuild();
+            const bool hadIndex = !m_index.isEmpty() && m_installedSignature.valid();
+            m_index.attachMapped(std::move(mapped));
+            m_installedSignature = current;
+            m_cacheDirty = false;
+            m_lastBuildFailed = false;
+            emit cacheDecision(QStringLiteral("hit"), current.catalogueRevision);
+            if (hadIndex) emit indexRefreshed(m_index.size());
+            else emit indexLoaded(m_index.size());
+            return;
+        }
+    }
+
+    // Try compatible stale catalogue.idx before falling back to zstd IndexCache.
+    if (!forceRefresh && !keepLiveIndex && !legacyDisagrees) {
+        auto staleMapped = muzaiten::projections::CatalogueSnapshot::open(catPath, {});
+        if (staleMapped && mappedMatchesScope(*staleMapped, current)) {
+            CacheSignature staleSig = current;
+            staleSig.catalogueRevision = staleMapped->meta().catalogueRevision;
+            emit cacheDecision(IndexCache::mismatchReason(staleSig, current), current.catalogueRevision);
+            m_index.attachMapped(std::move(staleMapped));
+            m_installedSignature = staleSig;
+            m_cacheDirty = false;
+            m_lastBuildFailed = false;
+            emit indexLoaded(m_index.size());
+            emit indexRefreshing();
+            m_selectedBuildPendingForce = m_selectedBuildPendingForce || forceRefresh;
+            startSelectedBuild(generation, current);
+            return;
+        }
+    }
 
     IndexCache::Loaded cached;
     CacheSignature diskSignature;
@@ -628,6 +699,81 @@ void SearchWorker::startCacheWrite()
     const auto cancelled = std::make_shared<std::atomic<bool>>(false);
     m_cacheCancelled = cancelled;
     auto prepared = std::make_shared<std::unique_ptr<IndexCache::PreparedWrite>>();
+    if (m_index.isMapped() && !m_hasCustomCacheWriter) {
+        auto mapped = m_index.mappedSnapshot();
+        auto overrides = m_index.mappedRatingOverrides();
+        const QString catPath = m_core ? muzaiten::projections::catalogueProjectionPath(*m_core) : QString{};
+        auto updatedMapped = std::make_shared<std::shared_ptr<const muzaiten::projections::CatalogueSnapshot>>();
+        m_cacheThread = QThread::create(
+            [path = scopedCachePath(m_core.get()), catPath, signature, mapped = std::move(mapped),
+             overrides = std::move(overrides), cancelled, prepared, updatedMapped, this, epoch]() mutable {
+                const auto isCancelled = [cancelled, this, epoch] {
+                    return cancelled->load() || m_scopeEpoch.load() != epoch;
+                };
+                if (!overrides.isEmpty() && !catPath.isEmpty() && !isCancelled()) {
+                    if (mapped->writeUpdatedRatings(catPath, overrides, isCancelled)) {
+                        *updatedMapped = muzaiten::projections::CatalogueSnapshot::open(catPath, mapped->stamp());
+                    }
+                }
+                if (!isCancelled()) {
+                    *prepared = IndexCache::prepareFromGenerator(
+                        path, signature, static_cast<quint64>(mapped->trackCount()),
+                        [&mapped, &overrides](quint64 idx) {
+                            const int key = static_cast<int>(idx);
+                            const auto it = overrides.constFind(key);
+                            std::optional<int> ratingOv;
+                            if (it != overrides.cend()) ratingOv = it.value();
+                            return mapped->materializeSearchRecord(static_cast<std::uint32_t>(idx), ratingOv);
+                        },
+                        isCancelled);
+                }
+                mapped.reset();
+                trimMallocHeap();
+            });
+        connect(m_cacheThread, &QThread::finished, this,
+                [this, generation, signature, cancelled, prepared, updatedMapped, catPath, epoch] {
+            m_cacheThread->wait();
+            delete m_cacheThread;
+            m_cacheThread = nullptr;
+            m_cacheCancelled.reset();
+            bool published = false;
+            if (!cancelled->load() && generation == m_buildGeneration && epoch == m_scopeEpoch.load()
+                && !QThread::currentThread()->isInterruptionRequested()) {
+                const auto live = currentLiveSignature();
+                if (!live.valid()) {
+                    emitBuildError(Async::classifyStorageMessage(
+                        QStringLiteral("Search content revision is unavailable"), QStringLiteral("search_index")));
+                } else if (live == signature) {
+                    if (*updatedMapped && !catPath.isEmpty()) {
+                        muzaiten::projections::CatalogueRegistry::publishCached(catPath, *updatedMapped);
+                        if (m_index.isMapped() && m_installedSignature == signature) {
+                            // Keep any newer rating edits made while the write ran.
+                            const auto pendingOverrides = m_index.mappedRatingOverrides();
+                            m_index.attachMapped(*updatedMapped);
+                            for (auto it = pendingOverrides.cbegin(); it != pendingOverrides.cend(); ++it) {
+                                const auto idx = static_cast<std::uint32_t>(it.key());
+                                if (idx < (*updatedMapped)->trackCount()
+                                    && (*updatedMapped)->tracks()[idx].effectiveRating != it.value()) {
+                                    const auto p = (*updatedMapped)->qstring((*updatedMapped)->tracks()[idx].path);
+                                    m_index.updateTrackRating(p, it.value());
+                                }
+                            }
+                        }
+                    }
+                    if (*prepared) published = (*prepared)->publish();
+                } else if (!m_cursor && !m_selectedBuildThread) {
+                    scheduleRefresh(generation);
+                }
+            }
+            updatedMapped->reset();
+            prepared->reset();
+            trimMallocHeap();
+            emit cacheWriteFinished(published);
+            startCacheWrite();
+        }, Qt::QueuedConnection);
+        m_cacheThread->start();
+        return;
+    }
     m_cacheThread = QThread::create(
         [writer = m_cacheWriter, path = scopedCachePath(m_core.get()), signature,
          records = m_index.records(), cancelled, prepared, this, epoch]() mutable {
@@ -690,6 +836,20 @@ void SearchWorker::setExclusions(QVector<Search::ExcludeRule> rules)
 void SearchWorker::updateTrackRating(const QString &path, int rating0To100, const QString &recordingSubject,
                                      bool persistCache)
 {
+    if (m_core) {
+        auto delta = muzaiten::projections::CatalogueRegistry::deltaFor(
+            muzaiten::projections::catalogueProjectionPath(*m_core));
+        if (!path.isEmpty()) {
+            const QByteArray u = path.toUtf8();
+            delta->setRatingByPath(std::string_view(u.constData(), static_cast<std::size_t>(u.size())),
+                                   rating0To100, true);
+        }
+        if (!recordingSubject.isEmpty()) {
+            const QByteArray u = recordingSubject.toUtf8();
+            delta->setRatingByRecording(std::string_view(u.constData(), static_cast<std::size_t>(u.size())),
+                                        rating0To100, true);
+        }
+    }
     if (m_selectedBuildThread) {
         m_pendingBuildRatings.push_back({path, rating0To100, recordingSubject});
     }

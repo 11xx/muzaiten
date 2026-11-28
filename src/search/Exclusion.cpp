@@ -4,6 +4,7 @@
 #include "search/fold/Fold.h"
 
 #include <QRegularExpression>
+#include <QVarLengthArray>
 
 namespace Search {
 
@@ -109,7 +110,7 @@ ExcludeMatcher::ExcludeMatcher(const ExcludeRule &rule)
     m_valid = true;
 }
 
-bool ExcludeMatcher::matchField(const QString &normField) const
+bool ExcludeMatcher::matchField(QStringView normField) const
 {
     if (normField.isEmpty()) return false;
     switch (m_kind) {
@@ -119,7 +120,7 @@ bool ExcludeMatcher::matchField(const QString &normField) const
     case Kind::Regex:
         // A norm holds one segment per folded form; a glob matches a form, never
         // a span across two of them.
-        for (const QStringView segment : QStringView(normField).tokenize(Fold::kSegmentSeparator)) {
+        for (const QStringView segment : normField.tokenize(Fold::kSegmentSeparator)) {
             const bool hit = m_kind == Kind::Prefix ? segment.startsWith(m_needle)
                            : m_kind == Kind::Suffix ? segment.endsWith(m_needle)
                                                     : m_regex.matchView(segment).hasMatch();
@@ -130,15 +131,53 @@ bool ExcludeMatcher::matchField(const QString &normField) const
     return false;
 }
 
+bool ExcludeMatcher::matchFieldUtf8(std::string_view normField) const
+{
+    if (normField.empty()) return false;
+    QVarLengthArray<char16_t, 256> asciiBuf;
+    asciiBuf.resize(static_cast<qsizetype>(normField.size()));
+    bool ascii = true;
+    for (std::size_t i = 0; i < normField.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(normField[i]);
+        if (c >= 0x80) {
+            ascii = false;
+            break;
+        }
+        asciiBuf[static_cast<qsizetype>(i)] = c;
+    }
+    if (ascii) {
+        return matchField(QStringView(asciiBuf.constData(), asciiBuf.size()));
+    }
+    const QString wide = QString::fromUtf8(normField.data(), static_cast<qsizetype>(normField.size()));
+    return matchField(QStringView(wide));
+}
+
 bool ExcludeMatcher::matches(const SearchRecord &rec) const
 {
     if (!m_valid) return false;
-    if (matchField(rec.normPath)) return true;
+    if (matchField(QStringView(rec.normPath))) return true;
     if (m_scope == ExcludeScope::AnyField) {
-        return matchField(rec.normTitle)
-            || matchField(rec.normArtist)
-            || matchField(rec.normAlbumArtist)
-            || matchField(rec.normAlbum);
+        return matchField(QStringView(rec.normTitle))
+            || matchField(QStringView(rec.normArtist))
+            || matchField(QStringView(rec.normAlbumArtist))
+            || matchField(QStringView(rec.normAlbum));
+    }
+    return false;
+}
+
+bool ExcludeMatcher::matchesUtf8(std::string_view normPath,
+                                 std::string_view normTitle,
+                                 std::string_view normArtist,
+                                 std::string_view normAlbumArtist,
+                                 std::string_view normAlbum) const
+{
+    if (!m_valid) return false;
+    if (matchFieldUtf8(normPath)) return true;
+    if (m_scope == ExcludeScope::AnyField) {
+        return matchFieldUtf8(normTitle)
+            || matchFieldUtf8(normArtist)
+            || matchFieldUtf8(normAlbumArtist)
+            || matchFieldUtf8(normAlbum);
     }
     return false;
 }

@@ -1284,6 +1284,12 @@ set_tests_properties(test_lastfm_build_inputs PROPERTIES TIMEOUT 120)
 add_test(NAME test_fold_han_notice
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_fold_han_notice.py)
 
+add_executable(test_catalogue_projection test_catalogue_projection.cpp)
+target_include_directories(test_catalogue_projection PRIVATE ../src)
+target_link_libraries(test_catalogue_projection PRIVATE muzaiten_catalogue_search Qt6::Core Qt6::Test)
+target_compile_features(test_catalogue_projection PRIVATE cxx_std_26)
+add_test(NAME test_catalogue_projection COMMAND test_catalogue_projection)
+
 set_tests_properties(test_version test_cli_version test_fold_han_notice test_arch_provider_gate
     test_lastfm_build_credentials test_lastfm_build_inputs
     PROPERTIES LABELS publication)

@@ -23,7 +23,10 @@
 #include <QVector>
 
 #include <functional>
+#include <memory>
 #include <vector>
+
+namespace muzaiten::projections { class CatalogueSnapshot; }
 
 namespace Search {
 
@@ -58,6 +61,13 @@ public:
     // Replace the index contents. Takes ownership of the supplied records.
     void build(QVector<SearchRecord> records);
 
+    // Attach a zero-copy mapped CatalogueSnapshot. Clears any heap records and
+    // serves queries directly from the mapped file pages.
+    void attachMapped(std::shared_ptr<const muzaiten::projections::CatalogueSnapshot> snapshot);
+    bool isMapped() const { return m_mapped != nullptr; }
+    const std::shared_ptr<const muzaiten::projections::CatalogueSnapshot> &mappedSnapshot() const { return m_mapped; }
+    const QHash<int, int> &mappedRatingOverrides() const { return m_ratingOverrides; }
+
     // Append a batch of records to the index without disturbing the existing
     // ones. Used by the streaming build to grow the index incrementally so
     // queries can run against a partial index as more records load.
@@ -89,11 +99,11 @@ public:
 
     quint64 generation() const { return m_generation; }
 
-    int size() const { return static_cast<int>(m_records.size()); }
-    bool isEmpty() const { return m_records.isEmpty(); }
+    int size() const;
+    bool isEmpty() const { return size() == 0; }
 
     // The indexed records, for persisting to the on-disk cache.
-    const QVector<SearchRecord> &records() const { return m_records; }
+    const QVector<SearchRecord> &records() const;
 
 private:
     // The offline benchmark observes backing-storage capacities.
@@ -114,6 +124,16 @@ private:
     };
 
     void indexPath(const QString &normPath);
+    QVector<ScoredResult> matchMapped(const SearchQuery &query, bool fuzzyMode,
+                                      const ExclusionSet &excludes,
+                                      int *totalMatches, QVector<int> *matchingIndices,
+                                      const QVector<int> *candidateIndices,
+                                      const std::function<bool()> &cancelled,
+                                      int *hiddenMatches) const;
+
+    std::shared_ptr<const muzaiten::projections::CatalogueSnapshot> m_mapped;
+    QHash<int, int> m_ratingOverrides;
+    mutable QVector<SearchRecord> m_materializedRecords;
     QVector<SearchRecord> m_records;
     std::vector<NormMasks> m_masks;
     std::vector<FolderNode> m_folders;

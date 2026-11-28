@@ -17,6 +17,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <variant>
@@ -568,6 +569,15 @@ public:
         const CoreViewOptions &options = {}) const;
     CoreResult<std::map<std::string, ActiveRating, std::less<>>> allActiveRatings(std::string_view listener,
         const ActiveRatingPolicy &selection = {}, const CoreViewOptions &options = {}) const;
+    struct ActiveRadioFlags {
+        std::set<std::string, std::less<>> neverRadio;
+        std::set<std::string, std::less<>> noLearn;
+        std::set<std::string, std::less<>> contentPin;
+    };
+    CoreResult<ActiveRadioFlags> allActiveRadioFlags(std::string_view listener,
+        const CoreViewOptions &options = {}) const;
+    CoreResult<std::map<std::string, std::string, std::less<>>> allRecordingAliases(
+        const std::function<bool()> &cancelled = {}) const;
     CoreResult<CitationBasis> citationBasis(std::string_view revision, const CoreViewOptions &options = {}) const;
     CoreResult<IdentifierLookup> identifierLookup(std::string_view key, const CoreViewOptions &options = {}) const;
     CoreResult<SubjectIdentifiers> subjectIdentifiers(std::string_view subject, const CoreViewOptions &options = {}) const;

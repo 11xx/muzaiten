@@ -13,7 +13,10 @@
 #include <QMetaType>
 #include <QRegularExpression>
 #include <QString>
+#include <QStringView>
 #include <QVector>
+
+#include <string_view>
 
 namespace Search {
 
@@ -35,13 +38,19 @@ public:
 
     // True if the record should be excluded from results.
     bool matches(const SearchRecord &rec) const;
+    bool matchesUtf8(std::string_view normPath,
+                     std::string_view normTitle,
+                     std::string_view normArtist,
+                     std::string_view normAlbumArtist,
+                     std::string_view normAlbum) const;
 
     bool isValid() const { return m_valid; }
 
 private:
     enum class Kind { Substring, Prefix, Suffix, Regex };
 
-    bool matchField(const QString &normField) const;
+    bool matchField(QStringView normField) const;
+    bool matchFieldUtf8(std::string_view normField) const;
 
     ExcludeScope        m_scope = ExcludeScope::Path;
     Kind                m_kind  = Kind::Substring;

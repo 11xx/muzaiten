@@ -264,9 +264,11 @@ QString mismatchReason(const CacheSignature &cached, const CacheSignature &curre
     return QStringLiteral("hit");
 }
 
-static bool writeCache(const QString &path, const CacheSignature &signature,
-                       const QVector<SearchRecord> &records, const ChunkLimits &limits,
-                       const std::function<bool()> &cancelled)
+static bool writeCacheFromGenerator(const QString &path, const CacheSignature &signature,
+                                    quint64 recordCount,
+                                    const std::function<SearchRecord(quint64)> &at,
+                                    const ChunkLimits &limits,
+                                    const std::function<bool()> &cancelled)
 {
     if ((cancelled && cancelled()) || !signature.valid() || signature.formatVersion != kFormatVersion
         || limits.records == 0 || limits.records > kMaxChunkRecords
@@ -284,7 +286,7 @@ static bool writeCache(const QString &path, const CacheSignature &signature,
     s.setVersion(kDataStreamVersion);
     s << kMagic;
     writeSignature(s, signature);
-    s << static_cast<quint64>(records.size());
+    s << recordCount;
 
     std::unique_ptr<ZSTD_CCtx, ZstdCCtxDeleter> cctx(ZSTD_createCCtx());
     QByteArray raw;
@@ -305,11 +307,12 @@ static bool writeCache(const QString &path, const CacheSignature &signature,
         return true;
     };
     QByteArray serialized;
-    for (const SearchRecord &record : records) {
+    for (quint64 i = 0; i < recordCount; ++i) {
         if (cancelled && cancelled()) {
             file.cancelWriting();
             return false;
         }
+        const SearchRecord record = at(i);
         serialized.clear();
         {
             QDataStream one(&serialized, QIODevice::WriteOnly);
@@ -320,8 +323,6 @@ static bool writeCache(const QString &path, const CacheSignature &signature,
                 return false;
             }
         }
-        // A record larger than a whole chunk may hold is not cacheable; any
-        // other record starts a new chunk when it would overflow this one.
         const auto size = static_cast<quint64>(serialized.size());
         if (size > limits.maxBytes
             || (static_cast<quint64>(raw.size()) + size > limits.maxBytes && !flush())) {
@@ -346,6 +347,15 @@ static bool writeCache(const QString &path, const CacheSignature &signature,
         return false;
     }
     return file.commit();
+}
+
+static bool writeCache(const QString &path, const CacheSignature &signature,
+                       const QVector<SearchRecord> &records, const ChunkLimits &limits,
+                       const std::function<bool()> &cancelled)
+{
+    return writeCacheFromGenerator(path, signature, static_cast<quint64>(records.size()),
+        [&records](quint64 i) -> SearchRecord { return records[static_cast<qsizetype>(i)]; },
+        limits, cancelled);
 }
 
 bool write(const QString &path, const CacheSignature &signature,
@@ -384,6 +394,22 @@ std::unique_ptr<PreparedWrite> prepare(
     const QString stagedPath = staged.fileName();
     staged.close();
     if (!writeCache(stagedPath, signature, records, limits, cancelled)
+        || (cancelled && cancelled())) return {};
+    auto prepared = std::unique_ptr<PreparedWrite>(new PreparedWrite(path, stagedPath));
+    staged.setAutoRemove(false);
+    return prepared;
+}
+
+std::unique_ptr<PreparedWrite> prepareFromGenerator(
+    const QString &path, const CacheSignature &signature, quint64 recordCount,
+    const std::function<SearchRecord(quint64)> &at,
+    const std::function<bool()> &cancelled, const ChunkLimits &limits)
+{
+    QTemporaryFile staged(path + QStringLiteral(".XXXXXX"));
+    if (!staged.open()) return {};
+    const QString stagedPath = staged.fileName();
+    staged.close();
+    if (!writeCacheFromGenerator(stagedPath, signature, recordCount, at, limits, cancelled)
         || (cancelled && cancelled())) return {};
     auto prepared = std::unique_ptr<PreparedWrite>(new PreparedWrite(path, stagedPath));
     staged.setAutoRemove(false);
@@ -450,6 +476,22 @@ bool forEachRecordImpl(const QString &path, CacheSignature *outSignature,
 }
 
 } // namespace
+
+bool readHeaderSignature(const QString &path, CacheSignature *outSignature)
+{
+    if (outSignature) *outSignature = {};
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) return false;
+    QDataStream s(&file);
+    s.setVersion(kDataStreamVersion);
+    quint32 magic = 0;
+    s >> magic;
+    if (s.status() != QDataStream::Ok || magic != kMagic) return false;
+    CacheSignature sig;
+    const bool valid = readSignature(s, sig);
+    if (outSignature) *outSignature = sig;
+    return valid && sig.valid();
+}
 
 bool forEachRecord(const QString &path, CacheSignature *outSignature,
                    const std::function<void(SearchRecord)> &sink,

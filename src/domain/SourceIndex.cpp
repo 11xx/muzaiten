@@ -1,15 +1,21 @@
 #include "domain/SourceIndexWriter.h"
 
+#include "core/AllocatorTuning.h"
 #include "domain/CoreViewsInternal.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/Utf8.h"
+#include "projections/MappedProjection.h"
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <limits>
 #include <map>
 #include <mutex>
 #include <set>
+#include <span>
+#include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 
@@ -268,17 +274,63 @@ struct SourceIndex::Data {
             std::uint32_t canonicalSize = 0;
             std::uint32_t bodySize = 0;
         };
+        static_assert(std::is_trivially_copyable_v<GroupSlot> && sizeof(GroupSlot) == 24);
         struct MemberEntry {
             std::uint64_t hash = 0;
             std::uint64_t textOffset = 0;
             std::uint32_t textSize = 0;
             std::uint32_t groupIndex = 0;
         };
+        static_assert(std::is_trivially_copyable_v<MemberEntry> && sizeof(MemberEntry) == 24);
 
+        static constexpr std::array<char, 8> kMagic = {'M', 'Z', 'T', 'S', 'R', 'C', '\0', '\0'};
+        static constexpr std::uint32_t kFormatVersion = 1;
+        enum SectionId : std::uint32_t {
+            SecStrings = 1,
+            SecBlobs = 2,
+            SecGroups = 3,
+            SecMembers = 4,
+        };
+
+        std::shared_ptr<const projections::MappedSnapshot> mapped;
         std::vector<char> strings;
         std::vector<std::uint8_t> blobs;
         std::vector<GroupSlot> groups;
         std::vector<MemberEntry> members;
+
+        std::span<const char> stringsView;
+        std::span<const std::uint8_t> blobsView;
+        std::span<const GroupSlot> groupsView;
+        std::span<const MemberEntry> membersView;
+
+        void bindHeap() noexcept
+        {
+            mapped.reset();
+            stringsView = strings;
+            blobsView = blobs;
+            groupsView = groups;
+            membersView = members;
+        }
+
+        bool bindMapped(std::shared_ptr<const projections::MappedSnapshot> snapshot) noexcept
+        {
+            if (!snapshot) return false;
+            const auto s = snapshot->sectionAs<char>(SecStrings);
+            const auto b = snapshot->sectionAs<std::uint8_t>(SecBlobs);
+            const auto g = snapshot->sectionAs<GroupSlot>(SecGroups);
+            const auto m = snapshot->sectionAs<MemberEntry>(SecMembers);
+            if (!s || !b || !g || !m) return false;
+            mapped = std::move(snapshot);
+            stringsView = *s;
+            blobsView = *b;
+            groupsView = *g;
+            membersView = *m;
+            std::vector<char>().swap(strings);
+            std::vector<std::uint8_t>().swap(blobs);
+            std::vector<GroupSlot>().swap(groups);
+            std::vector<MemberEntry>().swap(members);
+            return true;
+        }
 
         static constexpr std::size_t cacheStripes = 64;
         static constexpr std::size_t hotRingSize = 8;
@@ -290,23 +342,25 @@ struct SourceIndex::Data {
         };
         mutable std::array<CacheStripe, cacheStripes> stripes;
 
-        std::string_view stringAt(std::uint64_t offset, std::uint32_t size) const noexcept
+        std::string_view stringAt(std::uint64_t offset, std::uint32_t size) const
         {
-            return {strings.data() + offset, size};
+            if (offset > stringsView.size() || size > stringsView.size() - offset) invalidProjection();
+            return {stringsView.data() + offset, size};
         }
 
-        musicdata::ByteView blobAt(std::uint64_t offset, std::uint32_t size) const noexcept
+        musicdata::ByteView blobAt(std::uint64_t offset, std::uint32_t size) const
         {
-            return {blobs.data() + offset, size};
+            if (offset > blobsView.size() || size > blobsView.size() - offset) invalidProjection();
+            return {blobsView.data() + offset, size};
         }
 
-        std::optional<std::uint32_t> lookupGroup(std::string_view recording) const noexcept
+        std::optional<std::uint32_t> lookupGroup(std::string_view recording) const
         {
-            if (members.empty()) return std::nullopt;
+            if (membersView.empty()) return std::nullopt;
             const std::uint64_t targetHash = fnv1a64(recording);
-            auto it = std::lower_bound(members.begin(), members.end(), targetHash,
+            auto it = std::lower_bound(membersView.begin(), membersView.end(), targetHash,
                 [](const MemberEntry &entry, std::uint64_t hash) { return entry.hash < hash; });
-            while (it != members.end() && it->hash == targetHash) {
+            while (it != membersView.end() && it->hash == targetHash) {
                 const auto candidate = stringAt(it->textOffset, it->textSize);
                 if (candidate == recording) return it->groupIndex;
                 if (candidate > recording) break;
@@ -317,6 +371,7 @@ struct SourceIndex::Data {
 
         Entry resolveGroup(std::uint32_t groupIndex) const
         {
+            if (groupIndex >= groupsView.size()) invalidProjection();
             auto &stripe = stripes[groupIndex % cacheStripes];
             {
                 std::scoped_lock lock(stripe.mutex);
@@ -324,7 +379,7 @@ struct SourceIndex::Data {
                     if (auto live = it->second.lock()) return live;
                 }
             }
-            const auto &slot = groups[groupIndex];
+            const auto &slot = groupsView[groupIndex];
             auto fresh = std::make_shared<const IndexedRecordingSources>(
                 decodeSourceGroupDirect(stringAt(slot.canonicalOffset, slot.canonicalSize),
                     blobAt(slot.bodyOffset, slot.bodySize)));
@@ -709,7 +764,8 @@ void visitManagedLocalSourceGroups(const Database &db, const std::function<void(
     }
 }
 
-void SourceIndexWriter::publish(std::shared_ptr<PublishedSources> published, const std::function<bool()> &cancelled)
+void SourceIndexWriter::publish(std::shared_ptr<PublishedSources> published, const std::function<bool()> &cancelled,
+    const QString &cachePath, const QString &dbPath)
 {
     using Data = SourceIndex::Data;
     using Base = Data::Base;
@@ -724,49 +780,104 @@ void SourceIndexWriter::publish(std::shared_ptr<PublishedSources> published, con
     };
 
     Transaction read(db, false);
-    {
-        Query rows(db, "SELECT canonical,body FROM ops_source_group");
-        while (rows.next()) {
-            checkCancelled(cancelled);
-            const auto canonical = rows.text(0);
-            const auto body = rows.bytes(1);
-            if (body.size() > std::numeric_limits<std::uint32_t>::max()) invalidProjection();
-            if (base->groups.size() >= std::numeric_limits<std::uint32_t>::max()) invalidProjection();
-            const auto groupIndex = static_cast<std::uint32_t>(base->groups.size());
-            const auto [canonOff, canonSize] = appendString(canonical);
-            const std::uint64_t bodyOff = base->blobs.size();
-            base->blobs.insert(base->blobs.end(), body.begin(), body.end());
-            base->groups.push_back({canonOff, bodyOff, canonSize, static_cast<std::uint32_t>(body.size())});
+    std::string stamp;
+    if (!cachePath.isEmpty() && !dbPath.isEmpty()) {
+        const std::string fileStamp = projections::sqliteFileStamp(dbPath);
+        if (!fileStamp.empty()) {
+            Query meta(db, "SELECT local_generation, writer_origin, frontier FROM core_meta WHERE singleton=1");
+            if (meta.next()) {
+                stamp.reserve(fileStamp.size() + 128);
+                stamp.append(fileStamp);
+                stamp.push_back('|');
+                stamp.append(meta.text(0));
+                stamp.push_back('|');
+                stamp.append(meta.text(1));
+                stamp.push_back('|');
+                stamp.append(std::to_string(meta.integer(2)));
+            }
+        }
+    }
 
-            validateSourceGroup(canonical, body, [&](std::string_view member) {
-                if (member == canonical) {
-                    base->members.push_back({fnv1a64(member), canonOff, canonSize, groupIndex});
-                } else {
-                    const auto [mOff, mSize] = appendString(member);
-                    base->members.push_back({fnv1a64(member), mOff, mSize, groupIndex});
-                }
+    bool loadedFromMap = false;
+    if (!stamp.empty()) {
+        auto opened = projections::openMappedProjection(cachePath, Base::kMagic, Base::kFormatVersion,
+            {.expectedStamp = stamp});
+        if (opened && base->bindMapped(std::move(opened.snapshot))) {
+            loadedFromMap = true;
+        }
+    }
+
+    if (!loadedFromMap) {
+        {
+            Query rows(db, "SELECT canonical,body FROM ops_source_group");
+            while (rows.next()) {
+                checkCancelled(cancelled);
+                const auto canonical = rows.text(0);
+                const auto body = rows.bytes(1);
+                if (body.size() > std::numeric_limits<std::uint32_t>::max()) invalidProjection();
+                if (base->groups.size() >= std::numeric_limits<std::uint32_t>::max()) invalidProjection();
+                const auto groupIndex = static_cast<std::uint32_t>(base->groups.size());
+                const auto [canonOff, canonSize] = appendString(canonical);
+                const std::uint64_t bodyOff = base->blobs.size();
+                base->blobs.insert(base->blobs.end(), body.begin(), body.end());
+                base->groups.push_back({canonOff, bodyOff, canonSize, static_cast<std::uint32_t>(body.size())});
+
+                validateSourceGroup(canonical, body, [&](std::string_view member) {
+                    if (member == canonical) {
+                        base->members.push_back({fnv1a64(member), canonOff, canonSize, groupIndex});
+                    } else {
+                        const auto [mOff, mSize] = appendString(member);
+                        base->members.push_back({fnv1a64(member), mOff, mSize, groupIndex});
+                    }
+                });
+            }
+        }
+        checkCancelled(cancelled);
+
+        base->bindHeap();
+        std::sort(base->members.begin(), base->members.end(),
+            [&](const Base::MemberEntry &a, const Base::MemberEntry &b) {
+                if (a.hash != b.hash) return a.hash < b.hash;
+                return base->stringAt(a.textOffset, a.textSize) < base->stringAt(b.textOffset, b.textSize);
             });
+        for (std::size_t i = 1; i < base->members.size(); ++i) {
+            const auto &prev = base->members[i - 1];
+            const auto &curr = base->members[i];
+            if (prev.hash == curr.hash
+                && base->stringAt(prev.textOffset, prev.textSize) == base->stringAt(curr.textOffset, curr.textSize)) {
+                invalidProjection();
+            }
         }
-    }
-    checkCancelled(cancelled);
 
-    std::sort(base->members.begin(), base->members.end(),
-        [&](const Base::MemberEntry &a, const Base::MemberEntry &b) {
-            if (a.hash != b.hash) return a.hash < b.hash;
-            return base->stringAt(a.textOffset, a.textSize) < base->stringAt(b.textOffset, b.textSize);
-        });
-    for (std::size_t i = 1; i < base->members.size(); ++i) {
-        const auto &prev = base->members[i - 1];
-        const auto &curr = base->members[i];
-        if (prev.hash == curr.hash
-            && base->stringAt(prev.textOffset, prev.textSize) == base->stringAt(curr.textOffset, curr.textSize)) {
-            invalidProjection();
+        bool publishedMap = false;
+        if (!stamp.empty() && projections::isPathMmapSafe(cachePath)) {
+            const auto asBytes = [](const auto &vec) -> std::span<const std::byte> {
+                if (vec.empty()) return {};
+                return std::as_bytes(std::span(vec));
+            };
+            const std::array<projections::SectionSpec, 4> sections = {{
+                {Base::SecStrings, 8, asBytes(base->strings)},
+                {Base::SecBlobs, 8, asBytes(base->blobs)},
+                {Base::SecGroups, 8, asBytes(base->groups)},
+                {Base::SecMembers, 8, asBytes(base->members)},
+            }};
+            if (projections::writeMappedProjection(cachePath, Base::kMagic, Base::kFormatVersion, stamp, sections)) {
+                auto reopened = projections::openMappedProjection(cachePath, Base::kMagic, Base::kFormatVersion,
+                    {.expectedStamp = stamp});
+                if (reopened && base->bindMapped(std::move(reopened.snapshot))) {
+                    publishedMap = true;
+                    AllocatorTuning::reclaimUnusedMemory();
+                }
+            }
+        }
+        if (!publishedMap) {
+            base->strings.shrink_to_fit();
+            base->blobs.shrink_to_fit();
+            base->groups.shrink_to_fit();
+            base->members.shrink_to_fit();
+            base->bindHeap();
         }
     }
-    base->strings.shrink_to_fit();
-    base->blobs.shrink_to_fit();
-    base->groups.shrink_to_fit();
-    base->members.shrink_to_fit();
     contents->base = std::move(base);
 
     auto unavailable = std::make_shared<std::set<std::int64_t>>();

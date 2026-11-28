@@ -8,6 +8,7 @@
 #include <array>
 #include <QVector>
 #include <functional>
+#include <string_view>
 
 namespace Search {
 
@@ -106,6 +107,27 @@ int matchSearchRecordBound(const SearchRecord &rec, const NormMasks &masks,
                            bool fuzzyMode, bool *exact,
                            const PathTermLookup *pathLookup = nullptr);
 int scoreSearchRecord(const SearchRecord &rec, const NormMasks &masks,
+                      const SearchQuery &query, const QVector<quint64> &termMasks,
+                      bool fuzzyMode, const PathTermLookup *pathLookup = nullptr);
+
+// Zero-copy UTF-8 view over a mapped PackedTrack for SearchIndex::match().
+struct MappedRecordView {
+    std::array<std::string_view, NormSlotCount> norms{};
+    std::string_view codec;
+    std::string_view extension;
+    int year = 0;
+    int rating0To100 = -1;
+    qint64 durationMs = 0;
+    int sampleRateHz = 0;
+    int bitrateKbps = 0;
+    int channels = 0;
+};
+
+int matchSearchRecordBound(const MappedRecordView &rec, const NormMasks &masks,
+                           const SearchQuery &query, const QVector<quint64> &termMasks,
+                           bool fuzzyMode, bool *exact,
+                           const PathTermLookup *pathLookup = nullptr);
+int scoreSearchRecord(const MappedRecordView &rec, const NormMasks &masks,
                       const SearchQuery &query, const QVector<quint64> &termMasks,
                       bool fuzzyMode, const PathTermLookup *pathLookup = nullptr);
 

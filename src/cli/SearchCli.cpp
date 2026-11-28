@@ -1,6 +1,7 @@
 #include "cli/SearchCli.h"
 
 #include "db/Database.h"
+#include "projections/CatalogueCompiler.h"
 #include "search/IndexCache.h"
 #include "search/SearchRecord.h"
 #include "search/SearchSource.h"
@@ -22,7 +23,13 @@ bool clearCache(QString *path, std::shared_ptr<const muzaiten::domain::CorePath>
     if (path) {
         *path = file;
     }
-    return QFile::exists(file) && QFile::remove(file);
+    bool removed = QFile::exists(file) && QFile::remove(file);
+    if (core) {
+        const QString catPath = muzaiten::projections::catalogueProjectionPath(*core);
+        muzaiten::projections::CatalogueRegistry::invalidate(catPath);
+        if (QFile::exists(catPath) && QFile::remove(catPath)) removed = true;
+    }
+    return removed;
 }
 
 namespace {
@@ -74,6 +81,26 @@ LoadResult loadIndex(const StoreFile &library, Search::SearchIndex &index, bool 
             if (!current.valid()) throw std::runtime_error("Selected search content revision is unavailable");
             result.sourceRevision = current.catalogueRevision;
             const QString cache = cachePath(core);
+            const QString catPath = muzaiten::projections::catalogueProjectionPath(*core);
+            const std::string expectedStamp = muzaiten::projections::catalogueStampFromSignature(current);
+            bool legacyDisagrees = false;
+            if (!forceRefresh && QFile::exists(cache)) {
+                Search::CacheSignature legacySig;
+                legacyDisagrees = !Search::IndexCache::readHeaderSignature(cache, &legacySig) || legacySig != current;
+            }
+            if (!forceRefresh && !legacyDisagrees && !expectedStamp.empty()) {
+                auto mapped = muzaiten::projections::CatalogueRegistry::openCached(catPath, expectedStamp);
+                if (mapped) {
+                    db.rollbackTransaction();
+                    rollback.dismiss();
+                    index.attachMapped(std::move(mapped));
+                    result.trackCount = index.size();
+                    result.cacheReason = QStringLiteral("hit");
+                    result.usedCache = true;
+                    result.ok = true;
+                    return result;
+                }
+            }
             auto cached = forceRefresh ? Search::IndexCache::Loaded{} : Search::IndexCache::read(cache);
             result.cacheReason = forceRefresh ? QStringLiteral("forced-refresh") : cached.ok
                 ? Search::IndexCache::mismatchReason(cached.signature, current)
