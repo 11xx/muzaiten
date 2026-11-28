@@ -32,6 +32,31 @@ Async::Error searchRecordBudgetError(qsizetype limit, qsizetype observed)
     err.message = QStringLiteral("The selected search index exceeds the record limit");
     return err;
 }
+CacheSignature buildSelectedSignature(const Database &profile, const CorePath &path, const CoreStore &core,
+    std::optional<std::vector<std::string>> *outRoots)
+{
+    const auto revision = core.localCatalogueRevision();
+    if (!revision) throw AsyncStoreRejection(Async::errorFromCore(revision.error(), QStringLiteral("search_index")));
+    auto roots = configuredLocalRoots(profile, {});
+    const auto mpdRevision = core.mpdCatalogueRevision();
+    if (!mpdRevision) throw AsyncStoreRejection(Async::errorFromCore(mpdRevision.error(), QStringLiteral("search_index")));
+    QByteArray scope;
+    QDataStream stream(&scope, QIODevice::WriteOnly);
+    stream.setVersion(QDataStream::Qt_6_0);
+    stream << bool(roots) << *mpdRevision;
+    if (roots) {
+        std::ranges::sort(*roots);
+        for (const auto &root : *roots) stream << QByteArray(root.data(), root.size());
+    }
+    CacheSignature signature = IndexCache::sourceSignature(QString::fromStdString(revision->writerOrigin),
+        AppPaths::dataDir(path.profilePaths(), false), 0);
+    signature.coreGeneration = QString::fromStdString(revision->localGeneration);
+    signature.coreWriterOrigin = QString::fromStdString(revision->writerOrigin);
+    signature.coreScopeDigest = QString::fromLatin1(QCryptographicHash::hash(scope, QCryptographicHash::Sha256).toHex());
+    signature.catalogueRevision = revision->revision;
+    if (outRoots) *outRoots = std::move(roots);
+    return signature;
+}
 } // namespace
 
 SelectedSearchSource::SelectedSearchSource(const Database &profile, const CorePath &path, Budgets budgets)
@@ -39,26 +64,8 @@ SelectedSearchSource::SelectedSearchSource(const Database &profile, const CorePa
 {
     auto core = CoreStore::open(path);
     if (!core) throw AsyncStoreRejection(Async::errorFromCore(core.error(), QStringLiteral("search_index")));
-    const auto revision = core->localCatalogueRevision();
-    if (!revision) throw AsyncStoreRejection(Async::errorFromCore(revision.error(), QStringLiteral("search_index")));
     m_core = std::make_unique<CoreStore>(std::move(*core));
-    m_roots = configuredLocalRoots(profile, {});
-    const auto mpdRevision = m_core->mpdCatalogueRevision();
-    if (!mpdRevision) throw AsyncStoreRejection(Async::errorFromCore(mpdRevision.error(), QStringLiteral("search_index")));
-    QByteArray scope;
-    QDataStream stream(&scope, QIODevice::WriteOnly);
-    stream.setVersion(QDataStream::Qt_6_0);
-    stream << bool(m_roots) << *mpdRevision;
-    if (m_roots) {
-        std::ranges::sort(*m_roots);
-        for (const auto &root : *m_roots) stream << QByteArray(root.data(), root.size());
-    }
-    m_signature = IndexCache::sourceSignature(QString::fromStdString(revision->writerOrigin),
-        AppPaths::dataDir(path.profilePaths(), false), 0);
-    m_signature.coreGeneration = QString::fromStdString(revision->localGeneration);
-    m_signature.coreWriterOrigin = QString::fromStdString(revision->writerOrigin);
-    m_signature.coreScopeDigest = QString::fromLatin1(QCryptographicHash::hash(scope, QCryptographicHash::Sha256).toHex());
-    m_signature.catalogueRevision = revision->revision;
+    m_signature = buildSelectedSignature(profile, path, *m_core, &m_roots);
 }
 
 SelectedSearchSource::~SelectedSearchSource() = default;
@@ -115,6 +122,11 @@ QString scopedCachePath(const CorePath *path)
     if (!path) return IndexCache::defaultPath();
     return QDir(AppPaths::cacheDir(path->profilePaths(), true)).filePath(
         QStringLiteral("search-index-%1.cache").arg(QString::fromStdString(path->generationId().text())));
+}
+
+CacheSignature readSelectedSignature(const Database &profile, const CorePath &path, const CoreStore &core)
+{
+    return buildSelectedSignature(profile, path, core, nullptr);
 }
 
 CacheSignature liveSignature(Database &profile, const CorePath *path)

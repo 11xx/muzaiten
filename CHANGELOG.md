@@ -4,6 +4,12 @@
 
 ### Performance
 
+- Eliminated Search typing blank flicker by keeping visible results and
+  highlight queries intact until replacement results swap in, removed
+  per-keystroke CoreStore opens from `SearchWorker::runQuery`, enabled
+  stale-while-revalidate loading of compatible on-disk Core search caches with
+  off-thread background rebuilds, reused zstd contexts, and interned Core
+  catalogue strings in `IndexCache`.
 - Replaced random-key `WITHOUT ROWID` scratch tables in `CheckpointInventory`
   with sequential `ROWID` payload storage, scaled SQLite scratch page cache,
   reusable prepared statements, canonical `Evidence` / `Annotation` / `Link`

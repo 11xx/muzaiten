@@ -32,6 +32,8 @@ private:
 };
 
 QString scopedCachePath(const muzaiten::domain::CorePath *path);
+CacheSignature readSelectedSignature(const Database &profile, const muzaiten::domain::CorePath &path,
+    const muzaiten::domain::CoreStore &core);
 CacheSignature liveSignature(Database &profile, const muzaiten::domain::CorePath *path);
 
 } // namespace Search

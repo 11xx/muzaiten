@@ -2798,6 +2798,49 @@ void LocalFileExplorerTest::selectedSearch()
                 return row.title == u"Replacement title"_s;
             });
         }());
+        // A stale compatible on-disk Core cache must become queryable immediately
+        // while the updated Core snapshot rebuilds off the query thread.
+        {
+            auto stale = Search::IndexCache::read(cache);
+            QVERIFY(stale.ok && stale.signature.catalogueRevision > 0);
+            stale.signature.catalogueRevision -= 1;
+            QVERIFY(Search::IndexCache::write(cache, stale.signature, stale.records));
+
+            catalogueTrace.pausedFile = record(list).localFile->id.toUtf8();
+            catalogueTrace.pause = true;
+            const QScopeGuard releaseStale([] { catalogueTrace.pause = false; catalogueTrace.release.release(); });
+
+            QThread staleLane;
+            auto *staleWorker = new Search::SearchWorker(stores.library(false), nullptr, {}, selected);
+            staleWorker->moveToThread(&staleLane);
+            connect(&staleLane, &QThread::finished, staleWorker, &QObject::deleteLater);
+            QSignalSpy loaded(staleWorker, &Search::SearchWorker::indexLoaded);
+            QSignalSpy refreshing(staleWorker, &Search::SearchWorker::indexRefreshing);
+            QSignalSpy refreshed(staleWorker, &Search::SearchWorker::indexRefreshed);
+            QSignalSpy results(staleWorker, &Search::SearchWorker::resultsReady);
+            staleLane.start();
+            const QScopeGuard stopStale([&] {
+                staleWorker->supersedeBuild();
+                staleLane.requestInterruption();
+                staleLane.quit();
+                staleLane.wait();
+            });
+
+            QMetaObject::invokeMethod(staleWorker, "buildIndex", Qt::QueuedConnection);
+            QTRY_COMPARE(loaded.size(), 1);
+            QTRY_COMPARE(refreshing.size(), 1);
+            QTRY_VERIFY(catalogueTrace.entered.available() == 1);
+            catalogueTrace.entered.acquire();
+
+            staleWorker->submitQuery(1, u"title:replacement"_s, false);
+            QTRY_COMPARE(results.size(), 1);
+            QCOMPARE(results.first().at(2).toInt(), 1);
+            QCOMPARE(refreshed.size(), 0);
+
+            catalogueTrace.pause = false;
+            catalogueTrace.release.release();
+            QTRY_COMPARE(refreshed.size(), 1);
+        }
         QVERIFY(SearchCli::clearCache(nullptr, selected));
         QVERIFY(QFile::exists(legacyCache) && QFile::exists(otherCache));
         QVERIFY(sentinel(cache));

@@ -22,12 +22,13 @@
 #include <QVector>
 #include <atomic>
 #include <memory>
+#include <optional>
 
 class Database;
 class TrackSearchCursor;
 class QThread;
 
-namespace muzaiten::domain { class CorePath; }
+namespace muzaiten::domain { class CorePath; class CoreStore; }
 
 namespace Search {
 
@@ -103,6 +104,9 @@ private:
     void startBuild(bool forceRefresh, bool preserveLiveIndex = false);
     void closeSnapshot();
     void buildSelected(bool forceRefresh);
+    void cancelSelectedBuild();
+    void startSelectedBuild(quint64 generation, const CacheSignature &target);
+    CacheSignature currentLiveSignature();
     void scheduleRefresh(quint64 generation);
     void emitBuildError(Async::Error error);
     void cancelCacheWrite();
@@ -114,6 +118,7 @@ private:
 
     StoreFile   m_dbPath;
     std::shared_ptr<const muzaiten::domain::CorePath> m_core;
+    std::unique_ptr<muzaiten::domain::CoreStore> m_coreReader;
     std::atomic<quint64> m_scopeEpoch{0};
     CacheSignature m_installedSignature;
     SearchIndex m_index;       // live, queryable index
@@ -131,6 +136,18 @@ private:
     CacheSignature m_buildSignature;      // signature pinned by the in-flight streaming build
     CacheSignature m_cacheWriteSignature; // signature to stamp the next queued disk cache write
     std::unique_ptr<TrackSearchCursor> m_cursor;
+
+    struct PendingRatingPatch {
+        QString path;
+        int rating0To100 = -1;
+        QString recordingSubject;
+    };
+    QThread *m_selectedBuildThread = nullptr;
+    std::shared_ptr<std::atomic<bool>> m_selectedBuildCancelled;
+    CacheSignature m_selectedBuildSignature;
+    bool m_selectedBuildPending = false;
+    bool m_selectedBuildPendingForce = false;
+    QVector<PendingRatingPatch> m_pendingBuildRatings;
 
     CacheWriter m_cacheWriter;
     QThread *m_cacheThread = nullptr;

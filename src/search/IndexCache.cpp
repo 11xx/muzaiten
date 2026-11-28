@@ -54,34 +54,43 @@ bool readBoundedString(QDataStream &s, QString &out)
     return s.status() == QDataStream::Ok;
 }
 
-QByteArray zstdCompress(const QByteArray &raw)
+struct ZstdCCtxDeleter { void operator()(ZSTD_CCtx *ctx) const { ZSTD_freeCCtx(ctx); } };
+struct ZstdDCtxDeleter { void operator()(ZSTD_DCtx *ctx) const { ZSTD_freeDCtx(ctx); } };
+
+bool zstdCompressInto(ZSTD_CCtx *ctx, const QByteArray &raw, QByteArray &out)
 {
     const size_t bound = ZSTD_compressBound(static_cast<size_t>(raw.size()));
     if (bound == 0 || bound > static_cast<size_t>(std::numeric_limits<int>::max())) {
-        return {};
+        return false;
     }
-    QByteArray out(static_cast<int>(bound), Qt::Uninitialized);
-    const size_t written = ZSTD_compress(out.data(), bound, raw.constData(),
-                                         static_cast<size_t>(raw.size()), kZstdLevel);
+    out.resize(static_cast<int>(bound));
+    const size_t written = ctx
+        ? ZSTD_compressCCtx(ctx, out.data(), bound, raw.constData(), static_cast<size_t>(raw.size()), kZstdLevel)
+        : ZSTD_compress(out.data(), bound, raw.constData(), static_cast<size_t>(raw.size()), kZstdLevel);
     if (ZSTD_isError(written)) {
-        return {};
+        out.clear();
+        return false;
     }
     out.resize(static_cast<int>(written));
-    return out;
+    return true;
 }
 
-QByteArray zstdDecompress(const QByteArray &blob, quint64 rawSize)
+bool zstdDecompressInto(ZSTD_DCtx *ctx, const QByteArray &blob, quint64 rawSize, QByteArray &out)
 {
     if (blob.isEmpty() || rawSize == 0 || rawSize > kMaxChunkBytes) {
-        return {};
+        return false;
     }
-    QByteArray out(static_cast<int>(rawSize), Qt::Uninitialized);
-    const size_t written = ZSTD_decompress(out.data(), static_cast<size_t>(rawSize),
-                                           blob.constData(), static_cast<size_t>(blob.size()));
+    out.resize(static_cast<int>(rawSize));
+    const size_t written = ctx
+        ? ZSTD_decompressDCtx(ctx, out.data(), static_cast<size_t>(rawSize),
+                              blob.constData(), static_cast<size_t>(blob.size()))
+        : ZSTD_decompress(out.data(), static_cast<size_t>(rawSize),
+                          blob.constData(), static_cast<size_t>(blob.size()));
     if (ZSTD_isError(written) || written != static_cast<size_t>(rawSize)) {
-        return {};
+        out.clear();
+        return false;
     }
-    return out;
+    return true;
 }
 
 void writeSignature(QDataStream &s, const CacheSignature &sig)
@@ -197,8 +206,12 @@ SearchRecord readRecord(QDataStream &s, QHash<QString, QString> *pool)
     }
     if (localCatalogue) {
         auto &c = r.localCatalogue.emplace();
-        s >> c.artistKey >> c.albumKey >> c.albumArtists >> c.release >> c.slot >> c.recording
-          >> c.canonicalRecording >> c.observedRecording >> c.sourceLinks >> c.playLinks;
+        c.artistKey = intern(readString(s));
+        c.albumKey = intern(readString(s));
+        s >> c.albumArtists;
+        for (QString &artist : c.albumArtists) artist = intern(artist);
+        c.release = intern(readString(s));
+        s >> c.slot >> c.recording >> c.canonicalRecording >> c.observedRecording >> c.sourceLinks >> c.playLinks;
         if (!r.localFile || c.artistKey.isEmpty() || c.albumKey.isEmpty())
             s.setStatus(QDataStream::ReadCorruptData);
     }
@@ -273,19 +286,21 @@ static bool writeCache(const QString &path, const CacheSignature &signature,
     writeSignature(s, signature);
     s << static_cast<quint64>(records.size());
 
+    std::unique_ptr<ZSTD_CCtx, ZstdCCtxDeleter> cctx(ZSTD_createCCtx());
     QByteArray raw;
+    raw.reserve(static_cast<qsizetype>(std::min<quint64>(limits.targetBytes, 8ull * 1024 * 1024)));
+    QByteArray compressed;
     quint32 count = 0;
     const auto flush = [&] {
         if (cancelled && cancelled()) return false;
         if (count == 0) return true;
-        const QByteArray compressed = zstdCompress(raw);
-        if (compressed.isEmpty()) return false;
+        if (!zstdCompressInto(cctx.get(), raw, compressed) || compressed.isEmpty()) return false;
         s << count << static_cast<quint64>(raw.size()) << static_cast<quint64>(compressed.size());
         if (s.status() != QDataStream::Ok
             || s.writeRawData(compressed.constData(), compressed.size()) != compressed.size()) {
             return false;
         }
-        raw.clear();
+        raw.resize(0);
         count = 0;
         return true;
     };
@@ -375,9 +390,12 @@ std::unique_ptr<PreparedWrite> prepare(
     return prepared;
 }
 
-bool forEachRecord(const QString &path, CacheSignature *outSignature,
-                   const std::function<void(SearchRecord)> &sink,
-                   const CacheSignature *expected, ReadMode mode, const std::function<bool()> &cancelled)
+namespace {
+
+bool forEachRecordImpl(const QString &path, CacheSignature *outSignature,
+                       const std::function<void(SearchRecord)> &sink,
+                       const std::function<void(quint64)> &onTotal,
+                       const CacheSignature *expected, ReadMode mode, const std::function<bool()> &cancelled)
 {
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly)) return false;
@@ -395,9 +413,13 @@ bool forEachRecord(const QString &path, CacheSignature *outSignature,
     quint64 total = 0;
     s >> total;
     if (s.status() != QDataStream::Ok) return false;
+    if (onTotal) onTotal(total);
     quint64 seen = 0;
     QHash<QString, QString> pool;
     QHash<QString, QString> *internPool = mode == ReadMode::Interned ? &pool : nullptr;
+    std::unique_ptr<ZSTD_DCtx, ZstdDCtxDeleter> dctx(ZSTD_createDCtx());
+    QByteArray compressed;
+    QByteArray raw;
     while (true) {
         if (cancelled && cancelled()) return false;
         quint32 count = 0;
@@ -410,10 +432,9 @@ bool forEachRecord(const QString &path, CacheSignature *outSignature,
             || count > total - seen || rawSize == 0 || rawSize > kMaxChunkBytes
             || compressedSize == 0 || compressedSize > ZSTD_compressBound(kMaxChunkBytes)
             || compressedSize > static_cast<quint64>(file.bytesAvailable())) return false;
-        QByteArray compressed(static_cast<qsizetype>(compressedSize), Qt::Uninitialized);
+        compressed.resize(static_cast<qsizetype>(compressedSize));
         if (s.readRawData(compressed.data(), compressed.size()) != compressed.size()) return false;
-        const QByteArray raw = zstdDecompress(compressed, rawSize);
-        if (raw.isEmpty()) return false;
+        if (!zstdDecompressInto(dctx.get(), compressed, rawSize, raw) || raw.isEmpty()) return false;
         QDataStream chunk(raw);
         chunk.setVersion(kDataStreamVersion);
         for (quint32 i = 0; i < count; ++i) {
@@ -428,13 +449,27 @@ bool forEachRecord(const QString &path, CacheSignature *outSignature,
     }
 }
 
+} // namespace
+
+bool forEachRecord(const QString &path, CacheSignature *outSignature,
+                   const std::function<void(SearchRecord)> &sink,
+                   const CacheSignature *expected, ReadMode mode, const std::function<bool()> &cancelled)
+{
+    return forEachRecordImpl(path, outSignature, sink, {}, expected, mode, cancelled);
+}
+
 Loaded read(const QString &path, const std::function<bool()> &cancelled)
 {
     Loaded result;
     QVector<SearchRecord> records;
     CacheSignature signature;
-    const bool ok = forEachRecord(path, &signature,
-                                  [&records](SearchRecord rec) { records.push_back(std::move(rec)); }, nullptr, ReadMode::Interned, cancelled);
+    const bool ok = forEachRecordImpl(
+        path, &signature,
+        [&records](SearchRecord rec) { records.push_back(std::move(rec)); },
+        [&records](quint64 total) {
+            records.reserve(static_cast<qsizetype>(std::min<quint64>(total, 500000)));
+        },
+        nullptr, ReadMode::Interned, cancelled);
     if (!ok) {
         return result;
     }

@@ -584,7 +584,6 @@ void SearchView::releaseIdleResources()
 void SearchView::onTextChanged()
 {
     ++m_queryId;
-    if (m_core) m_model->clear();
     clearAnnotationLoadError();
     m_hiddenMatchCount = 0;
     if (m_searchBox->text().trimmed().isEmpty()) {
@@ -609,16 +608,17 @@ void SearchView::submitQuery()
     ++m_queryId;
     m_hiddenMatchCount = 0;
     m_hiddenLabel->hide();
+    m_submittedQueryText = text;
+    m_submittedFuzzyMode = m_fuzzyMode;
     m_worker->submitQuery(m_queryId, text, m_fuzzyMode);
     if (text.isEmpty()) {
+        ++m_resultRevision;
         m_matchCount = 0;
         m_delegate->setQuery(Search::SearchQuery{}, m_fuzzyMode);
         m_model->clear();
         updateStatusLabel();
         return;
     }
-    // Give the delegate the parsed query so it can highlight on-screen rows.
-    m_delegate->setQuery(Search::SearchQuery::parse(text), m_fuzzyMode);
 }
 
 void SearchView::onIndexGrew(int count)
@@ -735,15 +735,18 @@ void SearchView::onResultsReady(quint64 queryId, QVector<Search::ScoredResult> r
 
     const quint64 resultRevision = ++m_resultRevision;
     const auto config = m_rankConfig;
+    const QString queryText = m_submittedQueryText;
+    const bool fuzzy = m_submittedFuzzyMode;
     AsyncUiWork::run(this, [results = std::move(results), config]() mutable {
         Search::ResultRanker ranker;
         ranker.setConfig(config);
         ranker.sort(results);
         return results;
-    }, [this, queryId, resultRevision, totalMatches, hiddenMatches](QVector<Search::ScoredResult> ranked) {
+    }, [this, queryId, resultRevision, totalMatches, hiddenMatches, queryText, fuzzy](QVector<Search::ScoredResult> ranked) {
         if (queryId != m_queryId || resultRevision != m_resultRevision) return;
         m_matchCount = totalMatches;
         m_hiddenMatchCount = hiddenMatches;
+        m_delegate->setQuery(Search::SearchQuery::parse(queryText), fuzzy);
         m_model->setResults(std::move(ranked));
 
         if (m_model->rowCount() != 0) {

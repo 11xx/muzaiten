@@ -790,6 +790,12 @@ void TestUiRefusalsAndDuplicates::refreshRefusalPreservesConfirmedRowsAcrossView
         QTRY_COMPARE(list->model()->rowCount(), 1);
         QVERIFY(!searchBanner->hasError());
 
+        // Refining a non-empty query must keep visible results until the new
+        // result set swaps in rather than flashing empty on keystroke.
+        box->setText(u"Confirm"_s);
+        QCOMPARE(list->model()->rowCount(), 1);
+        QTRY_COMPARE(list->model()->rowCount(), 1);
+
         searchView.setSearchReadBudgets(128 * 1024 * 1024, 0);
         searchView.forceRefresh();
 

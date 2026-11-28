@@ -173,6 +173,8 @@ private:
     bool      m_fuzzyMode    = false;
     quint64   m_queryId      = 0;
     quint64 m_resultRevision = 0;
+    QString   m_submittedQueryText;
+    bool      m_submittedFuzzyMode = false;
     int       m_totalIndexed = 0;
     int       m_matchCount   = 0;  // total matches for the current query (uncapped)
     int       m_hiddenMatchCount = 0;
