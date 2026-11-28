@@ -348,6 +348,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                     if (!state->stopping && state->core && state->core->m_coreScanStore) {
                         auto &runtime = *state->core;
                         runtime.m_recoveryFolder = new RecoveryFolder(*runtime.m_catalogueOwner, runtime.stores().profile(), &runtime);
+                        runtime.updateRecoveryBulkActivity();
                         if (receiver)
                             QObject::connect(runtime.m_recoveryFolder, &RecoveryFolder::changed, receiver,
                                 &RuntimeHost::recoveryFolderChanged, Qt::QueuedConnection);

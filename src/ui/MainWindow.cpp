@@ -724,22 +724,77 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
         m_artworkUsage = usage;
     });
     if (m_libraryReader->readsLocalCatalogue()) {
+        constexpr int kIdleCatalogueRefreshMs = 120;
+        constexpr int kScanCatalogueRefreshMs = 1500;
         m_catalogueRefresh = new QTimer(this);
         m_catalogueRefresh->setSingleShot(true);
-        m_catalogueRefresh->setInterval(120);
+        m_catalogueRefresh->setInterval(kIdleCatalogueRefreshMs);
         connect(m_catalogueRefresh, &QTimer::timeout, this, [this] {
+            const bool scanning = m_core->snapshot().scanBusy;
             if (browsingLocalCatalogue()) refreshArtists();
-            if (m_searchView) m_searchView->invalidateIndex(databasePath());
+            if (!scanning && m_searchView) {
+                m_searchInvalidationDeferred = false;
+                m_searchView->invalidateIndex(databasePath());
+            } else if (scanning) {
+                m_searchInvalidationDeferred = true;
+            }
+        });
+        m_playlistRefresh = new QTimer(this);
+        m_playlistRefresh->setSingleShot(true);
+        m_playlistRefresh->setInterval(kIdleCatalogueRefreshMs);
+        connect(m_playlistRefresh, &QTimer::timeout, this, [this] {
+            if (m_playlistView) m_playlistView->reloadPlaylists();
         });
         connect(m_core, &CoreClient::localCatalogueChanged, this, [this] {
             m_ratingSyncController->presentTrack(m_player->currentTrack());
-            m_catalogueRefresh->start();
+            const bool scanning = m_core->snapshot().scanBusy;
+            if (scanning) {
+                m_catalogueChangedWhileScanning = true;
+                m_searchInvalidationDeferred = true;
+                if (!m_catalogueRefresh->isActive()) {
+                    m_catalogueRefresh->start(kScanCatalogueRefreshMs);
+                }
+                if (m_playlistView && !m_playlistRefresh->isActive()) {
+                    m_playlistRefresh->start(kScanCatalogueRefreshMs);
+                }
+                return;
+            }
+            m_searchInvalidationDeferred = true;
+            m_catalogueRefresh->start(kIdleCatalogueRefreshMs);
+            if (m_playlistView) {
+                m_playlistRefresh->start(kIdleCatalogueRefreshMs);
+            }
             if (!browsingLocalCatalogue()) return;
             ++m_catalogueEpoch;
             for (auto *context : {m_artistRequests, m_albumRequests, m_trackRequests})
                 m_libraryReader->supersede(context, ++m_readRevisions[context]);
             if (m_musicExplorerView)
                 m_libraryReader->supersede(m_musicExplorerView, ++m_readRevisions[m_musicExplorerView]);
+        });
+        connect(m_core, &CoreClient::scanBusyChanged, this, [this](bool busy) {
+            if (busy) return;
+            m_catalogueRefresh->setInterval(kIdleCatalogueRefreshMs);
+            m_playlistRefresh->setInterval(kIdleCatalogueRefreshMs);
+            const bool hadChanges = std::exchange(m_catalogueChangedWhileScanning, false);
+            const bool hadSearch = std::exchange(m_searchInvalidationDeferred, false);
+            if (hadChanges) {
+                m_catalogueRefresh->stop();
+                if (browsingLocalCatalogue()) {
+                    ++m_catalogueEpoch;
+                    for (auto *context : {m_artistRequests, m_albumRequests, m_trackRequests})
+                        m_libraryReader->supersede(context, ++m_readRevisions[context]);
+                    if (m_musicExplorerView)
+                        m_libraryReader->supersede(m_musicExplorerView, ++m_readRevisions[m_musicExplorerView]);
+                    refreshArtists();
+                }
+                if (m_playlistView) {
+                    m_playlistRefresh->stop();
+                    m_playlistView->reloadPlaylists();
+                }
+            }
+            if (hadSearch && m_searchView) {
+                m_searchView->invalidateIndex(databasePath());
+            }
         });
     }
     m_artworkBudgetTimer = new QTimer(this);
@@ -1723,6 +1778,10 @@ void MainWindow::refreshArtists()
 {
     if (browsingLocalCatalogue()) {
         if (m_catalogueRefresh) m_catalogueRefresh->stop();
+        if (m_searchInvalidationDeferred && !m_core->snapshot().scanBusy && m_searchView) {
+            m_searchInvalidationDeferred = false;
+            m_searchView->invalidateIndex(databasePath());
+        }
         if (m_mainView != MainView::LibraryPanels && m_mainView != MainView::LibraryMusicExplorer) return;
     }
     m_artistSidebar->setEmptyMessage(QStringLiteral("Loading artists…"));
@@ -2780,9 +2839,6 @@ PlaylistView *MainWindow::ensurePlaylistView()
     m_playlistView->setPlayIntentRevision(m_queueReplaceRevision);
     m_playlistView->setCoreClient(m_core);
     m_playlistView->setLibraryServices(m_libraryReader, m_libraryWriter);
-    if (m_libraryReader->readsLocalCatalogue()) {
-        connect(m_core, &CoreClient::localCatalogueChanged, m_playlistView, &PlaylistView::reloadPlaylists);
-    }
     connect(m_playlistView, &PlaylistView::playlistNotice, this, [this](const QString &text) {
         statusBar()->showMessage(text, 5000);
     });

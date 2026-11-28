@@ -49,6 +49,7 @@ public:
     QVector<QPair<QString, int>> genreCountsForArtist(const QString &artist) const;
     QSet<QString> flaggedPaths(Database::TrackFlag flag) const;
     bool trackFlag(const QString &path, Database::TrackFlag flag) const;
+    bool trackFlag(const Track &track, Database::TrackFlag flag) const;
 
     QStringList foldedGenresForTrack(const QString &path, const QHash<QString, QString> &genreAliases,
                                      const QSet<QString> &ignoredRadioGenres) const;

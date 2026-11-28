@@ -303,6 +303,16 @@ bool RadioSources::trackFlag(const QString &path, Database::TrackFlag flag) cons
     return m_selected->core && SelectedRadioLibrary::flag(*m_selected->core, trackForPath(path), radioKey(flag));
 }
 
+bool RadioSources::trackFlag(const Track &track, Database::TrackFlag flag) const
+{
+    if (!m_selected) return m_library && m_library->trackFlag(track.path, flag);
+    if (!m_selected->core) return false;
+    if (track.localFile && track.localCatalogue && !track.localCatalogue->observedRecording.isEmpty()) {
+        return SelectedRadioLibrary::flag(*m_selected->core, track, radioKey(flag));
+    }
+    return trackFlag(track.path, flag);
+}
+
 QSet<QString> RadioSources::flaggedPaths(Database::TrackFlag flag) const
 {
     if (!m_selected) return m_library ? m_library->flaggedPaths(flag) : QSet<QString>{};
@@ -1208,7 +1218,7 @@ ShuffleRadioInputs prepareShuffleRadio(const RadioSources &sources, const QStrin
         : sources.foldedGenresForTrack(seed.path, genreAliases, ignoredRadioGenres);
     inputs.pool = sources.candidatePool(GenreTags::informative(seedGenresFolded), genreAliases, ignoredRadioGenres,
                                         resolvedSongKeys, seed.path.isEmpty() ? QStringList{} : QStringList{seed.path});
-    if (!seed.path.isEmpty() && (!seed.localFile || !sources.trackFlag(seed.path, Database::TrackFlag::NeverRadio))) {
+    if (!seed.path.isEmpty() && (!seed.localFile || !sources.trackFlag(seed, Database::TrackFlag::NeverRadio))) {
         TrackScorer::Candidate currentCandidate = sources.seedCandidate(seed, seedGenresFolded, resolvedSongKeys);
         const auto existing = std::find_if(inputs.pool.begin(), inputs.pool.end(),
                                            [&seed](const TrackScorer::Candidate &candidate) {

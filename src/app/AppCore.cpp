@@ -626,6 +626,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
         });
     }
     m_analysisService = new AnalysisService(m_stores.library(false), m_stores.settings(false), featuresPath(), this);
+    connect(m_scanService, &ScanService::busyChanged, this, [this](bool) { updateRecoveryBulkActivity(); });
     connect(m_scanService, &ScanService::notice, this, &AppCore::notice);
     connect(m_importService, &ImportService::notice, this, &AppCore::notice);
     connect(m_ratingSyncService, &RatingSyncService::notice, this, &AppCore::notice);
@@ -1209,6 +1210,7 @@ void AppCore::startLegacyIdentityReconciliation(int retriesLeft)
     m_legacyIdentityIdle.store(false, std::memory_order_release);
     m_legacyIdentityReconciling = true;
     m_legacyIdentityReconcilePending = false;
+    updateRecoveryBulkActivity();
     std::vector<std::string> roots;
     const auto enabled = m_database->enabledLibraryRoots();
     roots.reserve(static_cast<std::size_t>(enabled.size()));
@@ -1327,10 +1329,18 @@ void AppCore::finishLegacyIdentityReconciliation()
     }
     m_legacyIdentityReconcilePending = false;
     m_legacyIdentityIdle.store(true, std::memory_order_release);
+    updateRecoveryBulkActivity();
     if (m_legacyIdentityDrained) {
         auto drained = std::move(m_legacyIdentityDrained);
         drained();
     }
+}
+
+void AppCore::updateRecoveryBulkActivity()
+{
+    if (!m_recoveryFolder) return;
+    const bool scanBusy = m_scanService && m_scanService->running();
+    m_recoveryFolder->setBulkActivity(scanBusy || m_legacyIdentityReconciling);
 }
 
 PlayerCore *AppCore::player() const { return m_player; }
@@ -3092,7 +3102,7 @@ bool AppCore::canCommitRadioPick(const Track &pick) const
     return m_radioProposal.has_value() && m_radioSession
         && m_radioProposal->sessionRevision == m_radioSessionRevision
         && std::ranges::any_of(m_radioProposal->picks, [&pick](const Track &track) { return track.path == pick.path; })
-        && (m_database == nullptr || !radioSources().trackFlag(pick.path, Database::TrackFlag::NeverRadio));
+        && (m_database == nullptr || !radioSources().trackFlag(pick, Database::TrackFlag::NeverRadio));
 }
 
 bool AppCore::commitRadioPicks(const Track &pick)

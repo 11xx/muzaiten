@@ -4,6 +4,16 @@
 
 ### Performance
 
+- Coalesced Core catalogue, playlist, and search refresh notifications in
+  `MainWindow` during active scans without superseding in-flight interactive
+  browse reads, and deferred automatic `RecoveryFolder` checkpoints while
+  library scans or legacy identity reconciliation are active.
+- Batched queue hydration in `QueueSession` over `resolvePlaylistRecordings`
+  (`ops_file_summary`) and `activeRatings`, cached unchanged hydrated saved
+  queue snapshots across queue saves, batched `LibraryReader` track-page rating
+  loads, reused prepared SQL statements across legacy reconciliation proofs,
+  and checked `NeverRadio` annotations directly on resolved radio tracks
+  without re-reading file captures.
 - Replaced `SourceIndex`'s eager full-catalogue CBOR materialization and 256
   `std::map` shards with a compact contiguous raw-CBOR byte arena validated via
   streaming CBOR parsing, striped `weak_ptr`/hot-ring lazy decoding preserving

@@ -540,33 +540,62 @@ std::optional<SourceOccurrence> sourceOccurrence(const Track &track)
     return sourceOccurrenceFromBody(queueOccurrenceBody(track), track.queueOccurrenceId);
 }
 
+void applyHydratedTrack(Track *hydrated, const QString &selected, const Track &source)
+{
+    if (!hydrated || selected.isEmpty()) return;
+    hydrated->path = selected;
+    hydrated->missing = false;
+    hydrated->localFile = source.localFile;
+    hydrated->codec = source.codec;
+    hydrated->sampleRateHz = source.sampleRateHz;
+    hydrated->bitDepth = source.bitDepth;
+    hydrated->bitrateKbps = source.bitrateKbps;
+    hydrated->channels = source.channels;
+    hydrated->rating0To100 = source.rating0To100;
+    hydrated->effectiveRating0To100 = source.effectiveRating0To100;
+}
+
+QByteArray snapshotOccurrencesFingerprint(const std::vector<CorePlaylistOccurrence> &occurrences)
+{
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    const auto addInt = [&hash](std::int64_t value) {
+        hash.addData(QByteArrayView(reinterpret_cast<const char *>(&value), sizeof(value)));
+    };
+    addInt(static_cast<std::int64_t>(occurrences.size()));
+    for (const auto &row : occurrences) {
+        addInt(row.row);
+        addInt(row.place);
+        const auto bodyBytes = encodeRecord(row.body);
+        addInt(static_cast<std::int64_t>(bodyBytes.size()));
+        hash.addData(QByteArrayView(reinterpret_cast<const char *>(bodyBytes.data()),
+            static_cast<qsizetype>(bodyBytes.size())));
+        const auto hintBytes = encodeRecord(row.privateHints);
+        addInt(static_cast<std::int64_t>(hintBytes.size()));
+        hash.addData(QByteArrayView(reinterpret_cast<const char *>(hintBytes.data()),
+            static_cast<qsizetype>(hintBytes.size())));
+    }
+    return hash.result();
+}
+
 QString selectCoreFile(CoreStore &core, LegacySource::PlaybackWitnesses &bridge,
     const std::shared_ptr<const SourceIndex> &index,
     const std::optional<std::vector<std::string>> &roots, const SourceOccurrence &occurrence,
-    const SourcePreferences &preferences, Track *hydrated = nullptr)
+    const SourcePreferences &preferences, Track *hydrated = nullptr,
+    SourceAvailability availability = {})
 {
     QString selected;
     const auto project = [&](const LocalDirectoryFile &file) {
         selected = LocalCatalogue::representablePath(file.path);
         if (hydrated && !selected.isEmpty()) {
-            const auto source = LocalCatalogue::projectLocalFile(file, selected).first;
-            hydrated->path = selected;
-            hydrated->missing = false;
-            hydrated->localFile = source.localFile;
-            hydrated->codec = source.codec;
-            hydrated->sampleRateHz = source.sampleRateHz;
-            hydrated->bitDepth = source.bitDepth;
-            hydrated->bitrateKbps = source.bitrateKbps;
-            hydrated->channels = source.channels;
-            hydrated->rating0To100 = source.rating0To100;
-            hydrated->effectiveRating0To100 = source.effectiveRating0To100;
+            applyHydratedTrack(hydrated, selected, LocalCatalogue::projectLocalFile(file, selected).first);
         }
     };
-    if (occurrence.original && !occurrence.original->connection && !occurrence.pinnedRelease &&
-        bridge.visitOriginal(core, occurrence.recording, occurrence.original->id, roots, project) && !selected.isEmpty())
+    if (availability.unavailableLocalFiles.empty() && occurrence.original
+        && !occurrence.original->connection && !occurrence.pinnedRelease && bridge.hasWitnesses()
+        && bridge.visitOriginal(core, occurrence.recording, occurrence.original->id, roots, project)
+        && !selected.isEmpty())
         return selected;
 
-    SourceAvailability availability;
     const SourceWindow window{occurrence, {}, {}};
     while (const auto decision = decideSources(index, window, availability, preferences).front()) {
         if (!decision->actual) break;
@@ -574,12 +603,23 @@ QString selectCoreFile(CoreStore &core, LegacySource::PlaybackWitnesses &bridge,
         const auto *local = std::get_if<LocalSourceAddress>(&decision->actual->address);
         if (!local) break;
         selected.clear();
-        const auto canonical = core.resolvePlaylistRecording(occurrence.recording, id, roots,
-            [&](const LocalDirectoryFile &file) {
-                if (file.id != id || file.path != local->locator || (!file.adHoc && !file.archiveSize)) return;
-                project(file);
+        const std::array query{CoreStore::PlaylistRecordingQuery{occurrence.recording, id}};
+        const auto resolved = core.resolvePlaylistRecordings(query, roots,
+            [&](std::size_t, std::string_view, const CoreStore::LocalFileSummaryRow *summary,
+                const LocalDirectoryFile *adHoc) {
+                if (summary) {
+                    if (summary->fileId != id || summary->path != local->locator
+                        || (!summary->hasSummary && !summary->archiveSize)) return;
+                    selected = LocalCatalogue::representablePath(summary->path);
+                    if (hydrated && !selected.isEmpty()) {
+                        applyHydratedTrack(hydrated, selected, LocalCatalogue::projectLocalSummary(*summary, selected));
+                    }
+                } else if (adHoc) {
+                    if (adHoc->id != id || adHoc->path != local->locator) return;
+                    project(*adHoc);
+                }
             }, {});
-        if (canonical && !selected.isEmpty()) return selected;
+        if (resolved && !selected.isEmpty()) return selected;
         availability.unavailableLocalFiles.insert(id);
     }
     return {};
@@ -591,16 +631,50 @@ QVector<Track> hydrateQueueTracks(CoreStore &core, LegacySource::PlaybackWitness
     const std::vector<CorePlaylistOccurrence> &occurrences,
     const SourcePreferences &preferences, bool clearOccurrenceId = false)
 {
+    struct PendingLocalResolve {
+        qsizetype trackIndex = 0;
+        SourceOccurrence occurrence;
+        std::string fileId;
+        std::string locator;
+    };
+
     QVector<Track> tracks;
     tracks.reserve(static_cast<qsizetype>(occurrences.size()));
+    std::vector<PendingLocalResolve> pending;
+    pending.reserve(occurrences.size());
     std::vector<std::string> subjects;
     QHash<QString, QVector<qsizetype>> subjectTracks;
+    const bool hasBridgeWitnesses = bridge.hasWitnesses();
+
     for (const auto &row : occurrences) {
         auto track = queueOccurrenceTrack(row.body, row.privateHints);
         const bool extensionMedia = isExtensionMedia(track.path);
         if (!extensionMedia) track.missing = true;
         if (const auto occurrence = sourceOccurrenceFromBody(row.body, track.queueOccurrenceId, track.extensionConnectionId)) {
-            selectCoreFile(core, bridge, index, roots, *occurrence, preferences, &track);
+            bool resolvedOriginal = false;
+            if (hasBridgeWitnesses && occurrence->original && !occurrence->original->connection
+                && !occurrence->pinnedRelease) {
+                QString selected;
+                const auto project = [&](const LocalDirectoryFile &file) {
+                    selected = LocalCatalogue::representablePath(file.path);
+                    if (!selected.isEmpty()) {
+                        applyHydratedTrack(&track, selected, LocalCatalogue::projectLocalFile(file, selected).first);
+                    }
+                };
+                if (bridge.visitOriginal(core, occurrence->recording, occurrence->original->id, roots, project)
+                    && !selected.isEmpty()) {
+                    resolvedOriginal = true;
+                }
+            }
+            if (!resolvedOriginal) {
+                const SourceWindow window{*occurrence, {}, {}};
+                if (const auto decision = decideSources(index, window, {}, preferences).front();
+                    decision && decision->actual) {
+                    if (const auto *local = std::get_if<LocalSourceAddress>(&decision->actual->address)) {
+                        pending.push_back({tracks.size(), *occurrence, decision->actual->accepted.id, local->locator});
+                    }
+                }
+            }
             auto &identity = track.localCatalogue.emplace();
             identity.recording = QString::fromStdString(occurrence->recording);
             if (const auto group = index ? index->find(occurrence->recording) : nullptr) {
@@ -620,10 +694,48 @@ QVector<Track> hydrateQueueTracks(CoreStore &core, LegacySource::PlaybackWitness
         if (clearOccurrenceId) track.queueOccurrenceId.clear();
         tracks.append(std::move(track));
     }
+
+    if (!pending.empty()) {
+        std::vector<CoreStore::PlaylistRecordingQuery> queries;
+        queries.reserve(pending.size());
+        for (const auto &item : pending) {
+            queries.push_back({item.occurrence.recording, item.fileId});
+        }
+        std::vector<bool> matched(pending.size(), false);
+        (void)core.resolvePlaylistRecordings(queries, roots,
+            [&](std::size_t idx, std::string_view, const CoreStore::LocalFileSummaryRow *summary,
+                const LocalDirectoryFile *adHoc) {
+                if (idx >= pending.size()) return;
+                const auto &item = pending[idx];
+                if (summary) {
+                    if (summary->fileId != item.fileId || summary->path != item.locator
+                        || (!summary->hasSummary && !summary->archiveSize)) return;
+                    const QString selected = LocalCatalogue::representablePath(summary->path);
+                    if (selected.isEmpty()) return;
+                    applyHydratedTrack(&tracks[item.trackIndex], selected,
+                        LocalCatalogue::projectLocalSummary(*summary, selected));
+                    matched[idx] = true;
+                } else if (adHoc) {
+                    if (adHoc->id != item.fileId || adHoc->path != item.locator) return;
+                    const QString selected = LocalCatalogue::representablePath(adHoc->path);
+                    if (selected.isEmpty()) return;
+                    applyHydratedTrack(&tracks[item.trackIndex], selected,
+                        LocalCatalogue::projectLocalFile(*adHoc, selected).first);
+                    matched[idx] = true;
+                }
+            }, {});
+        for (std::size_t i = 0; i < pending.size(); ++i) {
+            if (matched[i]) continue;
+            SourceAvailability fallbackAvailability;
+            fallbackAvailability.unavailableLocalFiles.insert(pending[i].fileId);
+            selectCoreFile(core, bridge, index, roots, pending[i].occurrence, preferences,
+                &tracks[pending[i].trackIndex], std::move(fallbackAvailability));
+        }
+    }
+
     if (!subjects.empty()) {
         if (const auto installation = core.installation()) {
-            const auto applyView = [&](const std::string &subject, const PersonalView &view) {
-                const auto &rating = view.active;
+            const auto applyRating = [&](const std::string &subject, const ActiveRating &rating) {
                 const auto indices = subjectTracks.value(QString::fromStdString(subject));
                 if (rating.state == PersonalState::Unobserved) {
                     for (const qsizetype idx : indices) {
@@ -631,25 +743,18 @@ QVector<Track> hydrateQueueTracks(CoreStore &core, LegacySource::PlaybackWitness
                     }
                     return;
                 }
-                const bool hasUser = rating.state == PersonalState::Set || rating.state == PersonalState::Cleared;
-                const int effective = rating.score ? static_cast<int>(*rating.score) : Rating::unset;
                 for (const qsizetype idx : indices) {
-                    tracks[idx].hasUserRating = hasUser;
-                    tracks[idx].effectiveRating0To100 = effective;
+                    LocalCatalogue::applyActiveRating(tracks[idx], rating);
                 }
             };
-            for (std::size_t offset = 0; offset < subjects.size(); offset += maxCoreViewPage) {
-                const auto count = std::min<std::size_t>(maxCoreViewPage, subjects.size() - offset);
-                const auto chunk = std::span<const std::string>(subjects.data() + offset, count);
-                const auto ratings = core.personalViews(installation->listener, chunk, {});
-                if (ratings && ratings->size() == count) {
-                    for (std::size_t i = 0; i < count; ++i) applyView(chunk[i], (*ratings)[i]);
-                } else {
-                    for (const auto &subject : chunk) {
-                        const std::array single{subject};
-                        const auto rating = core.personalViews(installation->listener, single, {});
-                        if (rating && !rating->empty()) applyView(subject, rating->front());
-                    }
+            const auto ratings = core.activeRatings(installation->listener, subjects);
+            if (ratings && ratings->size() == subjects.size()) {
+                for (std::size_t i = 0; i < subjects.size(); ++i) applyRating(subjects[i], (*ratings)[i]);
+            } else {
+                for (const auto &subject : subjects) {
+                    const std::array single{subject};
+                    const auto rating = core.activeRatings(installation->listener, single);
+                    if (rating && !rating->empty()) applyRating(subject, rating->front());
                 }
             }
         }
@@ -894,6 +999,8 @@ void QueueSession::bindCore(DomainCoordinator &owner)
     m_core = &owner;
     owner.observeQueueChanges(this, [this](bool snapshots) { if (snapshots) refreshCoreSnapshots(); });
     owner.observeSavedQueueInvalidation(this, [this](bool immediate) {
+        m_hydratedSnapshots.clear();
+        m_hydratedSnapshotRevision.reset();
         if (!m_restored || (!m_coreSnapshots.isEmpty() && !hasCoreSavedQueues(m_coreSnapshots))) return;
         if (immediate) refreshCoreSnapshots();
         else scheduleCoreSnapshotRefresh();
@@ -926,15 +1033,34 @@ void QueueSession::refreshCoreSnapshots()
     }
     const auto index = m_core->sourceIndex();
     const auto preferences = sourcePreferences(m_state);
-    LegacySource::PlaybackWitnesses bridge(m_core->ratingCorePath());
+    const auto revision = core->localCatalogueRevision();
+    const std::optional<std::int64_t> currentRevision = revision ? std::optional(revision->revision) : std::nullopt;
+    if (!currentRevision || m_hydratedSnapshotRevision != currentRevision
+        || m_hydratedSnapshotPreferLocal != preferences.preferLocal) {
+        m_hydratedSnapshots.clear();
+        m_hydratedSnapshotRevision = currentRevision;
+        m_hydratedSnapshotPreferLocal = preferences.preferLocal;
+    }
+    std::optional<LegacySource::PlaybackWitnesses> bridge;
+    QHash<QString, HydratedSnapshotCache> nextCache;
+    nextCache.reserve(static_cast<qsizetype>(docs->size()));
     QJsonArray saved, autoRing, radio;
     for (const auto &doc : *docs) {
         const auto &metadata = doc.metadata;
+        const QString docId = QString::fromStdString(doc.id);
+        const QByteArray fingerprint = snapshotOccurrencesFingerprint(doc.occurrences);
         QJsonArray tracks;
-        for (const auto &track : hydrateQueueTracks(*core, bridge, index, m_coreSourceRoots,
-                doc.occurrences, preferences, /*clearOccurrenceId=*/false))
-            tracks.append(snapshotTrackToJson(track, true));
-        QJsonObject snapshot{{QStringLiteral("id"), QString::fromStdString(doc.id)},
+        const auto cached = m_hydratedSnapshots.constFind(docId);
+        if (cached != m_hydratedSnapshots.cend() && cached->fingerprint == fingerprint) {
+            tracks = cached->tracks;
+        } else {
+            if (!bridge) bridge.emplace(m_core->ratingCorePath());
+            for (const auto &track : hydrateQueueTracks(*core, *bridge, index, m_coreSourceRoots,
+                    doc.occurrences, preferences, /*clearOccurrenceId=*/false))
+                tracks.append(snapshotTrackToJson(track, true));
+        }
+        nextCache.insert(docId, {fingerprint, tracks});
+        QJsonObject snapshot{{QStringLiteral("id"), docId},
             {QStringLiteral("key"), QString::fromStdString(metadata.key)},
             {QStringLiteral("name"), QString::fromStdString(metadata.name)},
             {QStringLiteral("savedAt"), static_cast<qint64>(metadata.savedAt)},
@@ -953,6 +1079,7 @@ void QueueSession::refreshCoreSnapshots()
             saved.append(snapshot);
         }
     }
+    m_hydratedSnapshots = std::move(nextCache);
     auto root = QJsonObject{{QStringLiteral("saved"), saved}, {QStringLiteral("backlog"), autoRing},
         {QStringLiteral("radioBacklog"), radio}};
     if (std::exchange(m_coreSnapshots, root) != root) emit snapshotsChanged();
@@ -1092,6 +1219,8 @@ void QueueSession::setCoreSourceDirectories(const QVector<ScanRoot> &roots)
     }
     if (m_coreSourceRoots == scope) return;
     m_coreSourceRoots = std::move(scope);
+    m_hydratedSnapshots.clear();
+    m_hydratedSnapshotRevision.reset();
     if (!m_player.queue().isEmpty()) m_player.prepareNext();
     if (m_core && m_restored) refreshCoreSnapshots();
 }

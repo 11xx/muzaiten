@@ -1,5 +1,7 @@
 #pragma once
 #include <QByteArray>
+#include <QHash>
+#include <QJsonArray>
 #include <QObject>
 #include <QJsonObject>
 #include <QSet>
@@ -88,6 +90,13 @@ private:
     QString m_queueSourcePlaylistCoreId;
     muzaiten::domain::DomainCoordinator *m_core = nullptr;
     QJsonObject m_coreSnapshots;
+    struct HydratedSnapshotCache {
+        QByteArray fingerprint;
+        QJsonArray tracks;
+    };
+    QHash<QString, HydratedSnapshotCache> m_hydratedSnapshots;
+    std::optional<std::int64_t> m_hydratedSnapshotRevision;
+    std::optional<bool> m_hydratedSnapshotPreferLocal;
     std::optional<std::vector<std::string>> m_coreSourceRoots;
     std::optional<std::pair<int, int>> m_coreCursor;
     bool m_coreSaveFailed = false;

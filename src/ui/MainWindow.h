@@ -475,6 +475,9 @@ private:
     quint64 m_extensionsGeneration = 0;
     quint64 m_catalogueEpoch = 0;
     QTimer *m_catalogueRefresh = nullptr;
+    QTimer *m_playlistRefresh = nullptr;
+    bool m_catalogueChangedWhileScanning = false;
+    bool m_searchInvalidationDeferred = false;
     struct AnnotationLoad {
         QObject *receiver;
         Async::Revision revision = 0;

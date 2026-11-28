@@ -525,7 +525,6 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                     if (file.pending && query.oneFilePerSlot) return;
                     if (expected && !matchesSelectedFile(file, *expected)) return;
                     auto track = projectBrowseFile(file, source, album);
-                    applyLocalRating(core, track, track.localCatalogue->recording, cancelled);
                     if (acceptedKeys.contains(track.selectionKey())) return;
                     budget.accept(sizeof(Track) + 6 * source.path.size() + std::max<qint64>(file.archiveSize, 0));
                     acceptedKeys.insert(track.selectionKey());
@@ -551,7 +550,26 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
             });
         }
     };
+    const auto applyPendingRatings = [&](const QVector<std::pair<qsizetype, QString>> &pendingRatings) {
+        if (cancelled() || pendingRatings.isEmpty()) return;
+        std::vector<std::string> subjects;
+        QHash<QString, QVector<qsizetype>> tracksBySubject;
+        for (const auto &[trackIdx, rec] : pendingRatings) {
+            if (rec.isEmpty() || trackIdx < 0 || trackIdx >= result.tracks.size()) continue;
+            auto &indices = tracksBySubject[rec];
+            if (indices.isEmpty()) subjects.push_back(rec.toStdString());
+            indices.push_back(trackIdx);
+        }
+        if (subjects.empty()) return;
+        const auto install = requireRead(core.installation());
+        const auto active = requireRead(core.activeRatings(install.listener, subjects, {}, {{}, cancelled}));
+        for (std::size_t i = 0; i < subjects.size(); ++i) {
+            const auto indices = tracksBySubject.value(QString::fromStdString(subjects[i]));
+            for (const qsizetype idx : indices) applyActiveRating(result.tracks[idx], active[i]);
+        }
+    };
     if (!query.selectedFiles.isEmpty()) {
+        QVector<std::pair<qsizetype, QString>> pendingRatings;
         for (const auto &track : query.selectedFiles) {
             if (cancelled()) return {};
             if (!track.localFile) {
@@ -562,8 +580,13 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                 && owned.browse.revision == revision && owned.browse.roots == roots
                 && owned.browse.showPlaceholders == query.showPlaceholders) {
                 acceptedKeys.clear();
+                const auto before = result.tracks.size();
                 const auto album = owned.browse.albums.constFind(track.localCatalogue->albumKey);
                 if (album != owned.browse.albums.cend()) append(*album, &track);
+                for (qsizetype i = before; i < result.tracks.size(); ++i) {
+                    if (result.tracks[i].localCatalogue)
+                        pendingRatings.push_back({i, result.tracks[i].localCatalogue->recording});
+                }
                 continue;
             }
             const auto native = QFile::encodeName(track.path).toStdString();
@@ -619,10 +642,11 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                     }
                     current.queueOccurrenceId = track.queueOccurrenceId;
                     current.queueOccurrenceBody = track.queueOccurrenceBody;
-                    applyLocalRating(core, current, recording, cancelled);
+                    pendingRatings.push_back({result.tracks.size(), recording});
                     result.tracks.push_back(std::move(current));
                 }, /*allowNewerVersion=*/true));
         }
+        applyPendingRatings(pendingRatings);
         return result;
     }
     const auto artist = owned.browse.artists.constFind(query.artist);
@@ -819,6 +843,15 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
             if (album != owned.browse.albums.cend())
                 append(*album, nullptr, matchIt.value().isEmpty() ? nullptr : &matchIt.value());
         }
+    }
+    if (!result.tracks.isEmpty()) {
+        QVector<std::pair<qsizetype, QString>> pendingRatings;
+        pendingRatings.reserve(result.tracks.size());
+        for (qsizetype i = 0; i < result.tracks.size(); ++i) {
+            if (result.tracks[i].localCatalogue)
+                pendingRatings.push_back({i, result.tracks[i].localCatalogue->recording});
+        }
+        applyPendingRatings(pendingRatings);
     }
     return result;
 }

@@ -416,14 +416,14 @@ void RecoveryFolder::markDirty(bool immediate)
 
 void RecoveryFolder::schedule()
 {
-    if (m_stopped || m_job || m_unavailable || m_pausedOnFailure || !m_firstDirty) return;
+    if (m_stopped || m_job || m_unavailable || m_pausedOnFailure || m_bulkActive || !m_firstDirty) return;
     const auto deadline = std::max(m_retryAfter, std::min(m_latestDirty + quietMs, *m_firstDirty + maximumDelayMs));
     m_timer.start(static_cast<int>(std::max<qint64>(0, deadline - m_clock.elapsed())));
 }
 
 void RecoveryFolder::start()
 {
-    if (m_stopped || m_job || pathOf(m_choice).isEmpty() || !m_firstDirty) return;
+    if (m_stopped || m_job || m_bulkActive || pathOf(m_choice).isEmpty() || !m_firstDirty) return;
     m_firstDirty.reset();
     if (current()) return;
     const auto selected = destination();
@@ -555,6 +555,17 @@ QString RecoveryFolder::exportFile(const QString &path)
 void RecoveryFolder::cancel()
 {
     if (m_job) m_job->cancel();
+}
+
+void RecoveryFolder::setBulkActivity(bool active)
+{
+    if (m_bulkActive == active) return;
+    m_bulkActive = active;
+    if (m_bulkActive) {
+        m_timer.stop();
+    } else {
+        schedule();
+    }
 }
 
 void RecoveryFolder::stop()

@@ -422,6 +422,7 @@ private:
     void restoreSavedPlayback();
     void restorePlaybackModes();
     void updateMprisCapabilities();
+    void updateRecoveryBulkActivity();
     void notifyScrobblersTrackStarted(const Track &track);
     enum class QueuePlacement { Append, Next, Play, Replace };
     QJsonObject submitQueueTracks(const QVector<Track> &tracks, QueuePlacement placement, bool play = false);

@@ -24,6 +24,7 @@ public:
     QString exportFile(const QString &path);
     void cancel();
     void stop();
+    void setBulkActivity(bool active);
 
 signals:
     void changed();
@@ -60,6 +61,7 @@ private:
     bool m_cancelled = false;
     bool m_unavailable = false;
     bool m_pausedOnFailure = false;
+    bool m_bulkActive = false;
     bool m_stopped = false;
     int m_consecutiveFailures = 0;
     QElapsedTimer m_clock;

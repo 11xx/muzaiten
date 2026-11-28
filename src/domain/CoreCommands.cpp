@@ -1354,14 +1354,25 @@ void validateOriginalAdoptionWitnessSchema(const Database &witnessDb)
         fail(CoreErrorCode::WrongApplication, "Invalid playback witness database");
 }
 
-void verifyOriginalAdoptionWitnessRow(const Database &witnessDb, const LegacyIdentityLinkProof &proof)
+constexpr std::string_view originalAdoptionWitnessSql =
+    "SELECT path,device,inode,ctime,ctime_ns,bytes,mtime,mtime_ns,duration "
+    "FROM witness WHERE file=?1 AND recording=?2";
+
+constexpr std::string_view legacyProofRootInfoSql = R"(SELECT r.absolute_path,w.root_device,w.root_inode
+        FROM identity i
+        JOIN ops_file_placement p ON p.file_rid=i.rid
+        JOIN ops_file_root r ON r.root=p.root
+        JOIN ops_file_capture c ON c.file_rid=p.file_rid
+        LEFT JOIN ops_binding_content w ON w.file_rid=c.file_rid AND w.version=c.version
+        WHERE i.public_id=?1)";
+
+void verifyOriginalAdoptionWitnessRow(Query &row, const LegacyIdentityLinkProof &proof)
 {
     if (proof.witnessDurationMs < 0)
         fail(CoreErrorCode::Rejected, "Invalid legacy identity witness duration");
-    Query row(witnessDb,
-        "SELECT path,device,inode,ctime,ctime_ns,bytes,mtime,mtime_ns,duration "
-        "FROM witness WHERE file=?1 AND recording=?2",
-        proof.legacyFile, proof.legacyRecording);
+    row.reset();
+    row.bindText(1, proof.legacyFile);
+    row.bindText(2, proof.legacyRecording);
     if (!row.next())
         fail(CoreErrorCode::Rejected, "Legacy identity proof has no matching original adoption witness");
     if (row.text(0) != proof.path)
@@ -1378,22 +1389,18 @@ void verifyOriginalAdoptionWitnessRow(const Database &witnessDb, const LegacyIde
         fail(CoreErrorCode::Rejected, "Legacy identity proof witness disagrees with original adoption witness");
     if (proof.witnessDurationMs != witnessDuration)
         fail(CoreErrorCode::Rejected, "Legacy identity proof duration disagrees with original adoption witness");
+    row.reset();
 }
 
-void verifyLegacyProofLocationAndDisk(const Database &db, const std::vector<std::string> &enabledRoots,
+void verifyLegacyProofLocationAndDisk(Query &rootInfo, const std::vector<std::string> &enabledRoots,
     const LegacyIdentityLinkProof &proof)
 {
     if (!pathWithinRoots(proof.path, enabledRoots))
         fail(CoreErrorCode::StaleRevision, "Legacy identity file is no longer under an enabled library root");
     if (directDiskWitness(proof.path) != proof.witness)
         fail(CoreErrorCode::StaleRevision, "Legacy identity media witness changed before commit");
-    Query rootInfo(db, R"(SELECT r.absolute_path,w.root_device,w.root_inode
-        FROM identity i
-        JOIN ops_file_placement p ON p.file_rid=i.rid
-        JOIN ops_file_root r ON r.root=p.root
-        JOIN ops_file_capture c ON c.file_rid=p.file_rid
-        LEFT JOIN ops_binding_content w ON w.file_rid=c.file_rid AND w.version=c.version
-        WHERE i.public_id=?1)", proof.scannerFile);
+    rootInfo.reset();
+    rootInfo.bindText(1, proof.scannerFile);
     if (!rootInfo.next())
         fail(CoreErrorCode::StaleRevision, "Legacy identity scanner placement vanished before commit");
     const std::string rootPath(rootInfo.text(0));
@@ -1401,6 +1408,7 @@ void verifyLegacyProofLocationAndDisk(const Database &db, const std::vector<std:
     const std::string_view rootIno = rootInfo.null(2) ? std::string_view{} : rootInfo.text(2);
     if (!directRootMatches(rootPath, rootDev, rootIno))
         fail(CoreErrorCode::StaleRevision, "Legacy identity scan root changed before commit");
+    rootInfo.reset();
 }
 
 CoreCommandOutcome admitLegacyIdentityReconciliation(const Database &db, const ReconcileLegacyIdentities &command,
@@ -1420,6 +1428,27 @@ CoreCommandOutcome admitLegacyIdentityReconciliation(const Database &db, const R
     const auto witnessDb = openOriginalAdoptionWitness(context->witnessDbPath);
     const Transaction witnessSnapshot(*witnessDb, false);
     validateOriginalAdoptionWitnessSchema(*witnessDb);
+
+    Query witnessQuery(*witnessDb, originalAdoptionWitnessSql);
+    Query rootInfoQuery(db, legacyProofRootInfoSql);
+    Query legacyFile(db, R"(SELECT r.body,
+                EXISTS(SELECT 1 FROM ops_file_placement p WHERE p.file_rid=e.rid)
+            FROM identity i JOIN entity e ON e.rid=i.rid JOIN record r ON r.rid=e.rid
+            WHERE i.public_id=?1 AND e.kind='file')");
+    Query capture(db, R"(SELECT r.absolute_path,p.relative_path,p.present,p.pending,
+                c.recording,c.evidence,c.byte_size,c.mtime_seconds,c.mtime_nanoseconds,
+                c.comparable,c.archive_size,
+                w.file_device,w.file_inode,w.ctime_seconds,w.ctime_nanoseconds,
+                NOT EXISTS(SELECT 1 FROM ops_file_root_unavailable u WHERE u.root=r.root),
+                NOT EXISTS(SELECT 1 FROM ops_file_failure f WHERE f.file_rid=p.file_rid AND f.version=p.version),
+                (c.byte_size=p.byte_size AND c.mtime_seconds=p.mtime_seconds AND c.mtime_nanoseconds IS p.mtime_nanoseconds)
+            FROM identity i
+            JOIN ops_file_placement p ON p.file_rid=i.rid
+            JOIN ops_file_root r ON r.root=p.root
+            JOIN ops_file_capture c ON c.file_rid=p.file_rid
+            JOIN ops_binding_content w ON w.file_rid=c.file_rid AND w.version=c.version
+            WHERE i.public_id=?1)");
+    Query captureEvidenceQuery(db, R"(SELECT 1 FROM identity i JOIN evidence e ON e.rid=i.rid WHERE i.public_id=?1)");
 
     const auto installation = readInstallation(db);
     GraphBudget budget(cancelled);
@@ -1441,35 +1470,23 @@ CoreCommandOutcome admitLegacyIdentityReconciliation(const Database &db, const R
             || !proof.witness.signature.mtimeNanoseconds)
             fail(CoreErrorCode::Rejected, "Invalid legacy identity link proof");
 
-        verifyOriginalAdoptionWitnessRow(*witnessDb, proof);
-        verifyLegacyProofLocationAndDisk(db, command.enabledRoots, proof);
+        verifyOriginalAdoptionWitnessRow(witnessQuery, proof);
+        verifyLegacyProofLocationAndDisk(rootInfoQuery, command.enabledRoots, proof);
 
         // Verify the unmanaged bridged legacy file, its locator, and its accepted binding.
-        Query legacyFile(db, R"(SELECT r.body,
-                EXISTS(SELECT 1 FROM ops_file_placement p WHERE p.file_rid=e.rid)
-            FROM identity i JOIN entity e ON e.rid=i.rid JOIN record r ON r.rid=e.rid
-            WHERE i.public_id=?1 AND e.kind='file')", proof.legacyFile);
+        legacyFile.reset();
+        legacyFile.bindText(1, proof.legacyFile);
         if (!legacyFile.next() || legacyFile.integer(1) != 0
             || textMember(decodeRecord(legacyFile.bytes(0)), "locator") != localFileLocator(proof.path))
             fail(CoreErrorCode::StaleRevision, "Legacy file locator or placement changed");
+        legacyFile.reset();
         const auto legacyBinding = readLinkHeads(db, {proof.legacyFile, "file-of", EntityTarget{proof.legacyRecording}}, {});
         if (legacyBinding.state != LinkState::Accepted || legacyBinding.negative)
             fail(CoreErrorCode::StaleRevision, "Legacy file binding is no longer accepted");
 
         // Verify the current scanner placement, capture evidence, native witness, and binding.
-        Query capture(db, R"(SELECT r.absolute_path,p.relative_path,p.present,p.pending,
-                c.recording,c.evidence,c.byte_size,c.mtime_seconds,c.mtime_nanoseconds,
-                c.comparable,c.archive_size,
-                w.file_device,w.file_inode,w.ctime_seconds,w.ctime_nanoseconds,
-                NOT EXISTS(SELECT 1 FROM ops_file_root_unavailable u WHERE u.root=r.root),
-                NOT EXISTS(SELECT 1 FROM ops_file_failure f WHERE f.file_rid=p.file_rid AND f.version=p.version),
-                (c.byte_size=p.byte_size AND c.mtime_seconds=p.mtime_seconds AND c.mtime_nanoseconds IS p.mtime_nanoseconds)
-            FROM identity i
-            JOIN ops_file_placement p ON p.file_rid=i.rid
-            JOIN ops_file_root r ON r.root=p.root
-            JOIN ops_file_capture c ON c.file_rid=p.file_rid
-            JOIN ops_binding_content w ON w.file_rid=c.file_rid AND w.version=c.version
-            WHERE i.public_id=?1)", proof.scannerFile);
+        capture.reset();
+        capture.bindText(1, proof.scannerFile);
         if (!capture.next() || !capture.integer(2) || capture.integer(3) || !capture.integer(15)
             || !capture.integer(16) || !capture.integer(17) || capture.integer(10) <= 0)
             fail(CoreErrorCode::StaleRevision, "Scanner file placement or capture is not current");
@@ -1492,12 +1509,15 @@ CoreCommandOutcome admitLegacyIdentityReconciliation(const Database &db, const R
                     - std::min<RowId>(proof.witnessDurationMs, captureDuration) > 50)
                 fail(CoreErrorCode::StaleRevision, "Scanner capture duration disagrees with adoption witness");
         }
+        capture.reset();
         const auto scannerBinding = readLinkHeads(db, {proof.scannerFile, "file-of", EntityTarget{proof.scannerRecording}}, {});
         if (scannerBinding.state != LinkState::Accepted || scannerBinding.negative)
             fail(CoreErrorCode::StaleRevision, "Scanner file binding is no longer accepted");
-        if (!Query(db, R"(SELECT 1 FROM identity i JOIN evidence e ON e.rid=i.rid WHERE i.public_id=?1)",
-                proof.captureEvidence).next())
+        captureEvidenceQuery.reset();
+        captureEvidenceQuery.bindText(1, proof.captureEvidence);
+        if (!captureEvidenceQuery.next())
             fail(CoreErrorCode::StaleRevision, "Scanner capture evidence is missing");
+        captureEvidenceQuery.reset();
 
         // Ensure neither recording pair is already linked nor has any standing head
         // (including candidate, rejected, retracted, or conflicted) in either direction.
@@ -2872,9 +2892,10 @@ StorePaths::LibraryRootsLock verifyLegacyIdentityProofs(const Database &db,
     checkCancelled(cancelled);
     auto rootsLock = StorePaths::lockLibraryRoots(context.rootsDbPath);
     checkCancelled(cancelled);
+    Query rootInfoQuery(db, legacyProofRootInfoSql);
     for (const auto &proof : command.links) {
         checkCancelled(cancelled);
-        verifyLegacyProofLocationAndDisk(db, command.enabledRoots, proof);
+        verifyLegacyProofLocationAndDisk(rootInfoQuery, command.enabledRoots, proof);
     }
     verifyLiveEnabledRoots(context.rootsDbPath, command);
     invokeLegacyIdentityCommitHook(LegacyIdentityCommitStage::AfterVerification);
