@@ -247,6 +247,7 @@ set(MUZAITEN_SOURCES
     src/ipc/IpcSocket.cpp
     src/mpris/MprisService.cpp
     src/player/PlayerCore.cpp
+    src/projections/HistoryAffinityProjection.cpp
     src/reco/AffinityPool.cpp
     src/reco/ArtistRadio.cpp
     src/reco/RadioFilters.cpp
@@ -636,6 +637,7 @@ set(MUZAITEN_FEATURES_SOURCES
 )
 
 set(MUZAITEN_RECO_SOURCES
+    src/projections/HistoryAffinityProjection.cpp
     src/reco/AffinityPool.cpp
     src/reco/ArtistRadio.cpp
     src/reco/GenreCuration.cpp

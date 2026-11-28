@@ -383,12 +383,18 @@ bool isLocalMmapFilesystem(int fd) noexcept
 
 bool isPathMmapSafe(const QString &path)
 {
-    const QByteArray encoded = QFile::encodeName(path);
-    if (encoded.isEmpty()) return false;
-    int fd = ::open(encoded.constData(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0 && errno == ENOENT) {
-        const QByteArray parent = QFile::encodeName(QFileInfo(path).absolutePath());
-        fd = ::open(parent.constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (path.isEmpty()) return false;
+    QString probe = path;
+    int fd = -1;
+    for (int depth = 0; depth < 32; ++depth) {
+        const QByteArray encoded = QFile::encodeName(probe);
+        if (encoded.isEmpty()) return false;
+        fd = ::open(encoded.constData(), (depth == 0 ? O_RDONLY : (O_RDONLY | O_DIRECTORY)) | O_CLOEXEC);
+        if (fd >= 0) break;
+        if (errno != ENOENT) return false;
+        const QString parent = QFileInfo(probe).absolutePath();
+        if (parent.isEmpty() || parent == probe) return false;
+        probe = parent;
     }
     if (fd < 0) return false;
     const bool safe = isLocalMmapFilesystem(fd);

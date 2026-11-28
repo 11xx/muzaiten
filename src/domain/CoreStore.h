@@ -85,6 +85,7 @@ class CorePath {
 public:
     const GenerationId &generationId() const { return generation; }
     const AppPaths::Profile &profilePaths() const { return profile; }
+    QString filePath() const;
 
     // An explicit path, when supplied, must name the selected Core file exactly.
     static CoreResult<CorePath> checked(const AppPaths::Profile &profile, const GenerationId &generation,
@@ -578,6 +579,7 @@ public:
         const CoreViewOptions &options = {}) const;
     CoreResult<std::map<std::string, std::string, std::less<>>> allRecordingAliases(
         const std::function<bool()> &cancelled = {}) const;
+    CoreResult<std::string> sameAsAliasStamp(const std::function<bool()> &cancelled = {}) const;
     CoreResult<CitationBasis> citationBasis(std::string_view revision, const CoreViewOptions &options = {}) const;
     CoreResult<IdentifierLookup> identifierLookup(std::string_view key, const CoreViewOptions &options = {}) const;
     CoreResult<SubjectIdentifiers> subjectIdentifiers(std::string_view subject, const CoreViewOptions &options = {}) const;

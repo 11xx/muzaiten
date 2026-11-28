@@ -749,6 +749,54 @@ CoreResult<void> HistoryStore::visitRadioListens(
     });
 }
 
+CoreResult<void> HistoryStore::visitRadioListenSummaries(
+    const std::function<void(const RadioListenSummary &)> &visit,
+    const std::function<bool()> &cancelled) const
+{
+    return storeResult([&] {
+        const auto &sql = connection().sql;
+        // Read indexed history_listen columns directly (avoiding CBOR decode of
+        // history_record.body on native/imported listens). Bridge listens are
+        // filtered to table='listens' via a lazy scalar subquery only when needed.
+        Query rows(sql, R"(SELECT h.kind, l.recording_id, l.file_id, l.utc_order,
+            CASE WHEN h.kind='bridge' THEN (
+                SELECT er.body FROM history_evidence e
+                JOIN history_record er ON er.rid=e.rid
+                WHERE e.subject_rid=l.rid AND e.kind='org.muzaiten.native-row/1'
+                LIMIT 1
+            ) ELSE NULL END
+            FROM history_listen l
+            JOIN history_lineage h ON h.rid=l.history_rid
+            WHERE h.kind IN ('native','imported','bridge'))");
+        while (rows.next()) {
+            if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "History listen scan cancelled");
+            const std::string_view lineage = rows.text(0);
+            if (lineage == "bridge") {
+                if (rows.null(4)) continue;
+                const auto native = musicdata::decodeRecord(rows.bytes(4));
+                const auto *value = musicdata::member(native, "value");
+                if (!value || musicdata::textMember(*value, "table") != "listens") continue;
+            }
+            std::int64_t atSecs = 0;
+            const auto order = rows.bytes(3);
+            if (order.size() == 9 && order[0] == 1) {
+                std::uint64_t ms = 0;
+                for (std::size_t i = 1; i < 9; ++i) ms = (ms << 8) | order[i];
+                if (std::in_range<std::int64_t>(ms)) {
+                    const auto signedMs = static_cast<std::int64_t>(ms);
+                    atSecs = signedMs / 1000 + (signedMs % 1000 != 0 ? 1 : 0);
+                }
+            }
+            RadioListenSummary summary;
+            summary.lineage = lineage;
+            if (!rows.null(1)) summary.recordingId = rows.text(1);
+            if (!rows.null(2)) summary.fileId = rows.text(2);
+            summary.atSecs = atSecs;
+            visit(summary);
+        }
+    });
+}
+
 CoreResult<void> HistoryStore::visitRadioEvidence(std::string_view kind,
     const std::function<void(const musicdata::Value &)> &visit) const
 {

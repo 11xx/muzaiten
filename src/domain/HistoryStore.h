@@ -84,6 +84,7 @@ public:
         std::string_view expectedGeneration, bool requireHistory);
     bool storesExist() const;
     const CorePath &corePath() const { return core; }
+    QString filePath() const;
 
 private:
     friend class HistoryStore;
@@ -203,6 +204,15 @@ public:
     CoreResult<std::vector<HistoryRuntimeRecord>> recentRuntimeRecords(std::string_view kind, unsigned limit) const;
     CoreResult<void> visitRadioListens(
         const std::function<void(const musicdata::Value &listen, std::string_view lineage)> &visit) const;
+    struct RadioListenSummary {
+        std::string_view lineage;
+        std::string_view recordingId;
+        std::string_view fileId;
+        std::int64_t atSecs = 0;
+    };
+    CoreResult<void> visitRadioListenSummaries(
+        const std::function<void(const RadioListenSummary &)> &visit,
+        const std::function<bool()> &cancelled = {}) const;
     CoreResult<void> visitRadioEvidence(std::string_view kind,
         const std::function<void(const musicdata::Value &evidence)> &visit) const;
     CoreResult<void> visitRuntimeRecords(std::string_view kind,

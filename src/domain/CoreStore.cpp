@@ -5505,6 +5505,23 @@ CoreResult<std::map<std::string, std::string, std::less<>>> CoreStore::allRecord
     });
 }
 
+CoreResult<std::string> CoreStore::sameAsAliasStamp(const std::function<bool()> &cancelled) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < assertionSchemaVersion) return std::string("0:0:0:0:0");
+        DirectoryReadCancellation cancel(db->sql, cancelled);
+        cancel.check();
+        Query row(db->sql, R"(SELECT COUNT(*), COALESCE(SUM(member_rid),0), COALESCE(SUM(canon_rid),0),
+            COALESCE(MAX(member_rid),0), COALESCE(MAX(canon_rid),0)
+            FROM alias WHERE relation='same-as' AND member_rid<>canon_rid)");
+        if (!row.next()) return std::string("0:0:0:0:0");
+        return std::to_string(row.integer(0)) + ':' + std::to_string(row.integer(1)) + ':'
+            + std::to_string(row.integer(2)) + ':' + std::to_string(row.integer(3)) + ':'
+            + std::to_string(row.integer(4));
+    });
+}
+
 CoreResult<CitationBasis> CoreStore::citationBasis(std::string_view revision, const CoreViewOptions &options) const
 {
     return queryView(options, [&](CoreView &view) { return view.citations(revision); });

@@ -4169,13 +4169,18 @@ QHash<QString, ListenHistoryStore::TrackAffinityRow> ListenHistoryStore::trackAf
     // and overlapping account observations remain independent in storage.
     SqlUtil::Query listens(m_db);
     if (listens.exec(QStringLiteral(
-            "SELECT path, COUNT(*) FROM ("
+            "SELECT path, COUNT(*), MAX(listened_at) FROM ("
             " SELECT path, listened_at, artist, title FROM listens WHERE path IS NOT NULL AND path <> ''"
             " UNION SELECT matched_track_path, listened_at, artist, title FROM imported_listens"
             " WHERE matched_track_path IS NOT NULL AND matched_track_path <> ''"
             ") GROUP BY path"))) {
         while (listens.next()) {
-            affinities[listens.value(0).toString()].listenCount += listens.value(1).toInt();
+            TrackAffinityRow &row = affinities[listens.value(0).toString()];
+            row.listenCount += listens.value(1).toInt();
+            const qint64 listenedAt = listens.value(2).toLongLong();
+            if (listenedAt > row.lastPlayedAtSecs) {
+                row.lastPlayedAtSecs = listenedAt;
+            }
         }
     }
 

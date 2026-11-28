@@ -743,6 +743,16 @@ bool isCanonicalReceiptLineage(std::string_view sourceInstallation,
         && installedHistoryOrigin != sourceHistoryOrigin;
 }
 
+QString CorePath::filePath() const
+{
+    return displayPath(file);
+}
+
+QString HistoryPath::filePath() const
+{
+    return displayPath(file);
+}
+
 CoreResult<CorePath> CorePath::checked(const AppPaths::Profile &profile, const GenerationId &generation,
     const QString &explicitFile)
 {

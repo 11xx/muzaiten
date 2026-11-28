@@ -4368,7 +4368,7 @@ void RadioTest::trackAffinitiesAggregateAllSources()
     QCOMPARE(row.playEvents, 5);
     QCOMPARE(row.finished, 3);
     QCOMPARE(row.skipped, 1);          // the late skip is not a dislike
-    QCOMPARE(row.lastPlayedAtSecs, qint64(1004));
+    QCOMPARE(row.lastPlayedAtSecs, qint64(7002)); // latest across play_events, local listens, and imported listens
     QCOMPARE(row.listenCount, 5);      // 2 local + 3 imported
     QCOMPARE(row.baselineMax, 42);     // max(42, 30), never 72
 }
