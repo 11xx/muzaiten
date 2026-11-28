@@ -4,6 +4,8 @@
 #include "musicdata/TypeId.h"
 
 #include <QFile>
+#include <QFileInfo>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -118,6 +120,25 @@ QByteArray submissionSnapshot(const Track &track)
     return QJsonDocument(ListenHistoryStore::trackSnapshot(clean)).toJson(QJsonDocument::Compact);
 }
 
+struct SharedDeliveryConnection {
+    QString connectionName;
+    QSqlDatabase db;
+    int refCount = 0;
+};
+
+QHash<QString, SharedDeliveryConnection> &threadDeliveryPool()
+{
+    thread_local QHash<QString, SharedDeliveryConnection> pool;
+    return pool;
+}
+
+QString canonicalDeliveryKey(const QString &path)
+{
+    const QFileInfo info(path);
+    const QString canonical = info.canonicalFilePath();
+    return canonical.isEmpty() ? info.absoluteFilePath() : canonical;
+}
+
 }
 
 ScrobbleDeliveryStore::ScrobbleDeliveryStore(const ScrobbleDeliveryPath &path)
@@ -134,6 +155,16 @@ ScrobbleDeliveryStore::ScrobbleDeliveryStore(const ScrobbleDeliveryPath &path)
         m_error = QStringLiteral("Cannot create private scrobble delivery store");
         return;
     }
+    const QString key = canonicalDeliveryKey(path.file.path());
+    auto &pool = threadDeliveryPool();
+    if (const auto existing = pool.find(key); existing != pool.end() && existing->db.isOpen()) {
+        m_poolKey = key;
+        m_connection = existing->connectionName;
+        m_db = existing->db;
+        ++existing->refCount;
+        m_ready = true;
+        return;
+    }
     m_db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), m_connection);
     m_db.setDatabaseName(path.file.path());
     m_db.setConnectOptions(QStringLiteral("QSQLITE_BUSY_TIMEOUT=5000"));
@@ -142,6 +173,8 @@ ScrobbleDeliveryStore::ScrobbleDeliveryStore(const ScrobbleDeliveryPath &path)
         return;
     }
     QSqlQuery query(m_db);
+    (void)query.exec(QStringLiteral("PRAGMA cache_size=-1024"));
+    (void)query.exec(QStringLiteral("PRAGMA mmap_size=0"));
     const bool walReady = execute(query, QStringLiteral("PRAGMA journal_mode=WAL")) && query.next()
         && query.value(0).toString() == QStringLiteral("wal")
         && execute(query, QStringLiteral("PRAGMA synchronous=FULL"));
@@ -164,13 +197,39 @@ ScrobbleDeliveryStore::ScrobbleDeliveryStore(const ScrobbleDeliveryPath &path)
         }
     }
     if (!m_ready && m_error.isEmpty()) m_error = QStringLiteral("Cannot enable scrobble delivery WAL mode");
+    if (m_ready) {
+        m_poolKey = key;
+        pool.insert(key, SharedDeliveryConnection{m_connection, m_db, 1});
+    }
 }
 
 ScrobbleDeliveryStore::~ScrobbleDeliveryStore()
 {
     if (!m_db.isValid()) return;
+    if (!m_poolKey.isEmpty()) {
+        auto &pool = threadDeliveryPool();
+        const auto it = pool.find(m_poolKey);
+        m_db = {};
+        if (it != pool.end()) {
+            if (--it->refCount > 0) return;
+            const QString conn = it->connectionName;
+            it->db.close();
+            it->db = {};
+            pool.erase(it);
+            QSqlDatabase::removeDatabase(conn);
+            return;
+        }
+    }
+    m_db.close();
     m_db = {};
     QSqlDatabase::removeDatabase(m_connection);
+}
+
+void ScrobbleDeliveryStore::releaseCacheMemory()
+{
+    if (m_ready && m_db.isOpen()) {
+        QSqlQuery(m_db).exec(QStringLiteral("PRAGMA shrink_memory"));
+    }
 }
 
 bool ScrobbleDeliveryStore::execute(QSqlQuery &query, const QString &sql, const QVariantList &values) const

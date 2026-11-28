@@ -3,6 +3,7 @@
 #include "runtime/LocalCatalogue.h"
 
 #include "app/LegacyConversion.h"
+#include "core/AllocatorTuning.h"
 #include "core/ScanReadWitness.h"
 #include "db/AsyncStoreWorker.h"
 #include "db/Database.h"
@@ -121,14 +122,19 @@ public:
         if (!paths.history.isEmpty() && !history->isOpen()) {
             throw std::runtime_error(history->lastError().toStdString());
         }
-        if (paths.delivery.legacyBridge && !paths.history.isEmpty() &&
+        if (!paths.selectedHistory && paths.delivery.legacyBridge && !paths.history.isEmpty() &&
             !history->bindBridgedDeliveries(paths.delivery.file.path()))
             throw std::runtime_error("Could not read the legacy delivery ledger");
-        if (!paths.delivery.generation.isEmpty()) {
-            delivery = std::make_unique<ScrobbleDeliveryStore>(paths.delivery);
-            if (!delivery->isOpen()) throw std::runtime_error(delivery->lastError().toStdString());
-        }
         ready = true;
+    }
+    ScrobbleDeliveryStore *ensureDelivery()
+    {
+        if (delivery) return delivery.get();
+        if (paths.delivery.generation.isEmpty() || paths.delivery.isEmpty()) return nullptr;
+        auto opened = std::make_unique<ScrobbleDeliveryStore>(paths.delivery);
+        if (!opened->isOpen()) throw std::runtime_error(opened->lastError().toStdString());
+        delivery = std::move(opened);
+        return delivery.get();
     }
     // features.sqlite appears only after the first analysis run. A lane keeps
     // its stores across requests, so the feature store reopens when the file
@@ -146,11 +152,10 @@ public:
             playlists.releaseCacheMemory();
             if (history) history->releaseCacheMemory();
         }
+        delivery.reset();
         if (m_features) m_features->releaseCacheMemory();
         core.shrinkMemory();
-#if defined(__GLIBC__)
-        malloc_trim(0);
-#endif
+        muzaiten::AllocatorTuning::reclaimUnusedMemory();
     }
     LibraryReader::Paths paths;
     Database library;
@@ -310,7 +315,8 @@ QList<ListenHistoryStore::HistoryRow> LibraryReader::Stores::historyRows(int lim
                 }
             }
         }
-        if (delivery) row.deliveries = delivery->deliveries(row.listenId);
+        ScrobbleDeliveryStore *activeDelivery = delivery ? delivery : (ensureDelivery ? ensureDelivery() : nullptr);
+        if (activeDelivery) row.deliveries = activeDelivery->deliveries(row.listenId);
         rows.push_back(std::move(row));
     }
     return rows;
@@ -328,7 +334,8 @@ int LibraryReader::Stores::totalListens() const
 
 int LibraryReader::Stores::deliveryCount(const QString &destination, bool sent) const
 {
-    if (delivery) return delivery->countWithLegacy(destination, sent);
+    ScrobbleDeliveryStore *activeDelivery = delivery ? delivery : (ensureDelivery ? ensureDelivery() : nullptr);
+    if (activeDelivery) return activeDelivery->countWithLegacy(destination, sent);
     return sent ? history.sentCount(destination) : history.pendingCount(destination);
 }
 
@@ -342,7 +349,8 @@ Async::RequestId LibraryReader::enqueue(QObject *context, Async::Revision revisi
             owned.openLegacy();
             SqlUtil::ErrorCapture failures;
             Stores stores{owned.library, owned.playlists, *owned.history, owned.featureStore(),
-                owned.paths.selectedHistory.get(), owned.delivery.get(), catalogue.get(), &owned.core};
+                owned.paths.selectedHistory.get(), owned.delivery.get(), catalogue.get(), &owned.core,
+                [&owned] { return owned.ensureDelivery(); }};
             work(stores);
             if (!failures.error().isEmpty())
                 throw AsyncStoreFault(Async::classifyStorageMessage(failures.error(), QStringLiteral("library_read")));
@@ -473,9 +481,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
             budgets.browseMemoryBytes, query.groupMode);
         if (cancelled()) return {};
         owned.browse = std::move(refreshed);
-#if defined(__GLIBC__)
-        malloc_trim(0);
-#endif
+        muzaiten::AllocatorTuning::reclaimUnusedMemory();
     }
 
     LibraryReader::CatalogueRows result;

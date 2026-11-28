@@ -13,6 +13,7 @@
 #include "cli/LegacyBridgeCli.h"
 #include "app/LegacySource.h"
 #include "app/StoreGeneration.h"
+#include "core/AllocatorTuning.h"
 #include "core/TrackJson.h"
 #include "domain/DomainCoordinator.h"
 #include "domain/CheckpointRestore.h"
@@ -3003,6 +3004,7 @@ bool takeTarget(QStringList &arguments, QJsonObject &args, const QStringList &al
 
 int main(int argc, char **argv) try
 {
+    muzaiten::AllocatorTuning::configureProcess();
     QCoreApplication app(argc, argv);
     QStringList arguments = QCoreApplication::arguments();
     arguments.removeFirst();

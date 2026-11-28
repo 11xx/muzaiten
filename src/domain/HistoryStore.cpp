@@ -307,7 +307,7 @@ struct HistoryStore::Connection {
         : path(selected), lease(std::move(owner)),
           snapshot(lease ? nullptr : std::make_unique<LocalSnapshot>(path.core)),
           sql(path.file, bool(lease), !lease,
-              lease ? CacheProfile::WritableOwner : CacheProfile::TransientReader),
+              lease ? CacheProfile::WritableNoMmap : CacheProfile::TransientReader),
           thread(std::this_thread::get_id()), writable(bool(lease)) {}
     HistoryPath path;
     std::shared_ptr<GenerationLease> lease;

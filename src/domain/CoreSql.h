@@ -63,7 +63,7 @@ void createPrivateDirectories(const std::filesystem::path &path);
 std::uint64_t walFileBytes(const std::filesystem::path &file);
 void seedDatabase(const std::filesystem::path &file, bool exclusive = false);
 
-enum class CacheProfile { WritableOwner, ReusableReader, TransientReader };
+enum class CacheProfile { WritableOwner, WritableNoMmap, ReusableReader, TransientReader };
 
 class Database {
 public:

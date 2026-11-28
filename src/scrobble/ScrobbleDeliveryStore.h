@@ -80,6 +80,7 @@ public:
     std::expected<std::optional<QString>, QString> tryMetaValue(const QString &key) const;
     bool setMetaValue(const QString &key, const QString &value);
     bool removeMetaValue(const QString &key);
+    void releaseCacheMemory();
 
 private:
     QString epochGeneration() const { return m_legacyBridge ? legacyGeneration : m_generation; }
@@ -90,7 +91,7 @@ private:
     bool execute(QSqlQuery &query, const QString &sql, const QVariantList &values = {}) const;
     int erase(const QString &condition, const QString &id);
 
-    QString m_connection, m_generation, m_sessionListenRun;
+    QString m_connection, m_poolKey, m_generation, m_sessionListenRun;
     QSqlDatabase m_db;
     bool m_legacyBridge;
     bool m_ready = false;

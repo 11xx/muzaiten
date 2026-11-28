@@ -1,5 +1,6 @@
 #include "search/SearchWorker.h"
 
+#include "core/AllocatorTuning.h"
 #include "db/AsyncStoreWorker.h"
 #include "db/Database.h"
 #include "domain/CoreStore.h"
@@ -23,9 +24,7 @@ namespace {
 
 void trimMallocHeap()
 {
-#ifdef __GLIBC__
-    ::malloc_trim(0);
-#endif
+    muzaiten::AllocatorTuning::reclaimUnusedMemory();
 }
 
 bool sameCoreScope(const CacheSignature &a, const CacheSignature &b)

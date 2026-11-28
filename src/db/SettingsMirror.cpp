@@ -41,6 +41,16 @@ public:
         timer->setSingleShot(true);
         timer->setInterval(250);
         connect(timer, &QTimer::timeout, this, [this] { drain(); });
+        idleCloseTimer = new QTimer(this);
+        idleCloseTimer->setSingleShot(true);
+        idleCloseTimer->setTimerType(Qt::CoarseTimer);
+        idleCloseTimer->setInterval(30000);
+        connect(idleCloseTimer, &QTimer::timeout, this, [this] {
+            QReadLocker guard(&state->lock);
+            if (!state->pending.isEmpty()) return;
+            guard.unlock();
+            closeDb();
+        });
     }
     ~SettingsWorker() override
     {
@@ -48,6 +58,7 @@ public:
     }
     void closeDb()
     {
+        if (idleCloseTimer) idleCloseTimer->stop();
         if (db.isValid()) db.close();
         db = QSqlDatabase();
         if (!connection.isEmpty()) {
@@ -60,16 +71,26 @@ public:
     void shrinkMemory()
     {
         if (!db.isOpen()) return;
+        {
+            QReadLocker guard(&state->lock);
+            if (state->pending.isEmpty()) {
+                guard.unlock();
+                closeDb();
+                return;
+            }
+        }
         QSqlQuery pragma(db);
         pragma.exec(QStringLiteral("PRAGMA shrink_memory"));
     }
     void schedule()
     {
+        if (idleCloseTimer) idleCloseTimer->stop();
         if (!timer->isActive()) timer->start();
     }
     bool drain()
     {
         timer->stop();
+        if (idleCloseTimer) idleCloseTimer->stop();
         QHash<QString, std::optional<QString>> edits;
         Async::Revision revision;
         {
@@ -88,6 +109,10 @@ public:
                 for (auto it = edits.cbegin(); it != edits.cend(); ++it)
                     if (!state->pending.contains(it.key())) state->pending.insert(it.key(), it.value());
             }
+        }
+        if (db.isOpen()) {
+            QReadLocker guard(&state->lock);
+            if (state->pending.isEmpty() && idleCloseTimer) idleCloseTimer->start();
         }
         const auto owner = state->owner;
         if (owner) QMetaObject::invokeMethod(owner, [owner, revision, ok, error] {
@@ -126,6 +151,7 @@ public:
     }
     std::shared_ptr<MirrorState> state;
     QTimer *timer = nullptr;
+    QTimer *idleCloseTimer = nullptr;
 private:
     bool open(QString &error)
     {

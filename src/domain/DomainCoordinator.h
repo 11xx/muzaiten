@@ -6,6 +6,7 @@
 
 #include <QObject>
 #include <QPointer>
+#include <QTimer>
 #include <atomic>
 #include <chrono>
 #include <deque>
@@ -168,6 +169,9 @@ private:
         std::function<void(CoreResult<Outcome>)> reply, unsigned &pending, std::size_t scanBytes = 0,
         std::shared_ptr<bool> invalidated = {});
     void start(HistoryPath path, DomainOpen mode);
+    void markHistoryActive();
+    void scheduleHistoryIdleClose();
+    void closeIdleHistory();
     void propagate();
     void stop(CoreError reason);
     void laneStopped();
@@ -216,6 +220,9 @@ private:
     bool propagationQueued = false, propagationNeeded = false;
     bool fileSummaryBackfillNeeded = false;
     bool destroying = false;
+    QTimer historyIdleTimer;
+    int historyIdleCloseMs = 30000;
+    std::shared_ptr<std::atomic<std::uint64_t>> historyActivityEpoch = std::make_shared<std::atomic<std::uint64_t>>(0);
     std::shared_ptr<std::atomic_bool> reading, importing;
     std::deque<PendingRead> pendingReads;
     std::vector<std::function<void()>> closeCallbacks;

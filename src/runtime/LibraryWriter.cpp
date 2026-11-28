@@ -1,4 +1,5 @@
 #include "runtime/LibraryWriter.h"
+#include "core/AllocatorTuning.h"
 
 #include "app/StorePathChecks.h"
 #include "db/AsyncStoreWorker.h"
@@ -205,9 +206,7 @@ void LibraryWriter::releaseIdleMemory()
         writes.library.shrinkCacheMemory();
         writes.playlists.releaseCacheMemory();
         writes.history.releaseCacheMemory();
-#if defined(__GLIBC__)
-        malloc_trim(0);
-#endif
+        muzaiten::AllocatorTuning::reclaimUnusedMemory();
     });
 }
 void LibraryWriter::stop() { m_impl->workers.stop([this] { emit stopped(); }); }

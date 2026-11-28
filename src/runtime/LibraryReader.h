@@ -50,6 +50,7 @@ public:
         ScrobbleDeliveryStore *delivery = nullptr;
         const muzaiten::domain::CorePath *selectedCatalogue = nullptr;
         CoreCache *coreCache = nullptr;
+        std::function<ScrobbleDeliveryStore *()> ensureDelivery = {};
 
         qint64 mpdSourceId() const;
         QVector<Artist> mpdAlbumArtists() const;

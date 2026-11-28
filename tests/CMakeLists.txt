@@ -805,6 +805,14 @@ add_test(NAME test_fold_han_data
 add_test(NAME test_fold_han_rare
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_fold_han_rare.py)
 
+add_executable(test_allocator_and_lazy_history
+    test_allocator_and_lazy_history.cpp
+)
+target_include_directories(test_allocator_and_lazy_history PRIVATE ../src)
+target_link_libraries(test_allocator_and_lazy_history PRIVATE muzaiten_core muzaiten_domain muzaiten_scrobble Qt6::Core Qt6::Test)
+target_compile_features(test_allocator_and_lazy_history PRIVATE cxx_std_26)
+add_test(NAME test_allocator_and_lazy_history COMMAND test_allocator_and_lazy_history)
+
 add_executable(test_keybindings_dialog
     test_keybindings_dialog.cpp
 )

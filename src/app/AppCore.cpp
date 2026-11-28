@@ -1,4 +1,5 @@
 #include "app/AppCore.h"
+#include "core/AllocatorTuning.h"
 
 #include "domain/DomainCoordinator.h"
 #include "app/RecoveryFolder.h"
@@ -2032,9 +2033,7 @@ void AppCore::releaseIdleMemory()
         m_catalogueOwner->releaseIdleMemory();
     }
 
-#if defined(__GLIBC__)
-    malloc_trim(0);
-#endif
+    muzaiten::AllocatorTuning::reclaimUnusedMemory();
 }
 
 void AppCore::trimMemoryCaches()
@@ -2055,9 +2054,7 @@ void AppCore::trimMemoryCaches()
         m_catalogueOwner->releaseIdleMemory();
     }
 
-#if defined(__GLIBC__)
-    malloc_trim(0);
-#endif
+    muzaiten::AllocatorTuning::reclaimUnusedMemory();
 }
 
 void AppCore::restoreInteractiveMemory()

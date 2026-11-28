@@ -5,6 +5,7 @@
 #include "domain/binding/LocalBindingRestore.h"
 #include "domain/FilePlacementsSql.h"
 
+#include "core/AllocatorTuning.h"
 #include "db/AsyncStoreWorker.h"
 #include "domain/CoreSql.h"
 #include "domain/GenerationLease.h"
@@ -17,10 +18,8 @@
 #include <QTimer>
 
 #include <condition_variable>
+#include <cstdlib>
 #include <future>
-#if defined(__GLIBC__)
-#include <malloc.h>
-#endif
 
 namespace muzaiten::domain {
 namespace {
@@ -30,6 +29,17 @@ constexpr unsigned maxPendingScans = 2;
 constexpr std::size_t maxPendingScanBytes =
     CatalogueBatch::maxBytes + CatalogueBatch::maxRecords * sizeof(CatalogueItem) + 1;
 
+int resolveHistoryIdleCloseMs()
+{
+    constexpr int defaultMs = 30000;
+    const char *env = std::getenv("MZT_HISTORY_IDLE_CLOSE_MS");
+    if (!env || !*env) return defaultMs;
+    char *end = nullptr;
+    const long value = std::strtol(env, &end, 10);
+    if (!end || *end != '\0' || value < 0 || value > 3600000) return defaultMs;
+    return static_cast<int>(value);
+}
+
 template<class Store>
 struct WriterLane {
     std::optional<Store> store;
@@ -37,7 +47,34 @@ struct WriterLane {
 };
 
 using CoreLane = WriterLane<CoreStore>;
-using HistoryLane = WriterLane<HistoryStore>;
+
+struct HistoryLane {
+    std::optional<HistoryStore> store;
+    std::function<CoreResult<HistoryStore>()> reopen;
+    bool open(QString &) const { return true; }
+
+    HistoryStore *ensureOpen(CoreError *error = nullptr)
+    {
+        if (store) return &*store;
+        if (!reopen) {
+            if (error) *error = {CoreErrorCode::Unopened, "History writer lane is unavailable"};
+            return nullptr;
+        }
+        auto reopened = reopen();
+        if (!reopened) {
+            if (error) *error = std::move(reopened.error());
+            return nullptr;
+        }
+        store.emplace(std::move(*reopened));
+        return &*store;
+    }
+
+    void closeIdle()
+    {
+        store.reset();
+    }
+};
+
 struct ReaderLane { bool open(QString &) const { return true; } };
 using detail::PairProtocol;
 
@@ -47,8 +84,10 @@ class HistoryWindow {
 public:
     void run(std::function<void(HistoryStore &)> work)
     {
-        Task task([work = std::move(work)](HistoryStore *store) {
-            if (!store) detail::fail(CoreErrorCode::Unopened, "History writer lane is unavailable");
+        Task task([work = std::move(work)](HistoryLane &lane) {
+            CoreError openError;
+            auto *store = lane.ensureOpen(&openError);
+            if (!store) detail::fail(openError.code, std::move(openError.detail));
             work(*store);
         });
         auto result = task.get_future();
@@ -60,7 +99,7 @@ public:
         result.get();
     }
 
-    void serve(HistoryStore *store)
+    void serve(HistoryLane &lane)
     {
         for (;;) {
             auto task = [&]() -> std::optional<Task> {
@@ -70,7 +109,7 @@ public:
             }();
             if (!task) return;
             auto call = std::move(*task);
-            call(store);
+            call(lane);
         }
     }
 
@@ -84,7 +123,7 @@ public:
     }
 
 private:
-    using Task = std::packaged_task<void(HistoryStore *)>;
+    using Task = std::packaged_task<void(HistoryLane &)>;
     std::mutex mutex;
     std::condition_variable ready;
     std::optional<Task> next;
@@ -439,7 +478,7 @@ struct DomainCoordinator::Lanes {
     {
         auto window = std::make_shared<HistoryWindow>();
         history.submit(context, {}, [window](HistoryLane &lane) {
-            window->serve(lane.store ? &*lane.store : nullptr);
+            window->serve(lane);
         }, {});
         core.submit(context, {}, [window, work = std::move(work), released = std::move(released)](CoreLane &lane) {
             struct Release {
@@ -459,9 +498,41 @@ struct DomainCoordinator::Lanes {
 
 DomainCoordinator::DomainCoordinator(HistoryPath path, DomainOpen mode, Ready ready)
     : lanes(std::make_unique<Lanes>()), selected(path),
-      publishedSources(std::make_shared<detail::PublishedSources>()), opened(std::move(ready))
+      publishedSources(std::make_shared<detail::PublishedSources>()), opened(std::move(ready)),
+      historyIdleCloseMs(resolveHistoryIdleCloseMs())
 {
+    historyIdleTimer.setSingleShot(true);
+    historyIdleTimer.setTimerType(Qt::CoarseTimer);
+    QObject::connect(&historyIdleTimer, &QTimer::timeout, this, &DomainCoordinator::closeIdleHistory);
     start(std::move(path), mode);
+}
+
+void DomainCoordinator::markHistoryActive()
+{
+    historyIdleTimer.stop();
+    historyActivityEpoch->fetch_add(1, std::memory_order_relaxed);
+}
+
+void DomainCoordinator::scheduleHistoryIdleClose()
+{
+    if (phase != Phase::Ready || historyIdleCloseMs <= 0
+        || pendingHistory > 0 || propagationQueued || reading || importing) {
+        return;
+    }
+    historyIdleTimer.start(historyIdleCloseMs);
+}
+
+void DomainCoordinator::closeIdleHistory()
+{
+    if (phase != Phase::Ready || pendingHistory > 0 || propagationQueued || reading || importing) return;
+    const auto expectedEpoch = historyActivityEpoch->load(std::memory_order_relaxed);
+    lanes->history.submit(this, {}, [epoch = historyActivityEpoch, expectedEpoch](HistoryLane &lane) {
+        if (epoch->load(std::memory_order_relaxed) != expectedEpoch) return;
+        if (lane.store) {
+            lane.closeIdle();
+            AllocatorTuning::reclaimUnusedMemory();
+        }
+    }, {});
 }
 
 DomainCoordinator::~DomainCoordinator()
@@ -585,8 +656,17 @@ void DomainCoordinator::start(HistoryPath path, DomainOpen mode)
         lanes->history.submit(this, {}, [history, path, fresh, core, owner = std::move(owner)](HistoryLane &lane) {
             const auto historyMode = fresh ? HistoryOpen::InitializePair : HistoryOpen::WriteExisting;
             auto result = HistoryStore::open(path, historyMode, owner, &core->value().installation);
-            if (result) lane.store.emplace(std::move(*result));
-            else *history = std::unexpected(std::move(result.error()));
+            if (result) {
+                lane.store.emplace(std::move(*result));
+                lane.reopen = [path, weakOwner = std::weak_ptr<GenerationLease>(owner),
+                               partner = core->value().installation]() -> CoreResult<HistoryStore> {
+                    auto locked = weakOwner.lock();
+                    if (!locked) return std::unexpected(CoreError{CoreErrorCode::Unopened, "Generation lease is unavailable"});
+                    return HistoryStore::open(path, HistoryOpen::WriteExisting, std::move(locked), &partner);
+                };
+            } else {
+                *history = std::unexpected(std::move(result.error()));
+            }
         }, [this, life, history, core, generation = path.core.generation, cancel]
             (auto, auto, Async::Status second, Async::Error reason) {
             if (!life || phase != Phase::Starting) return;
@@ -622,6 +702,7 @@ void DomainCoordinator::start(HistoryPath path, DomainOpen mode)
                 generationLease = core->value().lease;
                 generationLease.lock()->publishReaders();
                 phase = Phase::Ready;
+                scheduleHistoryIdleClose();
                 if (auto callback = std::exchange(opened, {})) callback({});
             });
         });
@@ -645,22 +726,32 @@ DomainRequest DomainCoordinator::dispatch(Worker &worker, QObject *requester, Wo
         ++pendingScans;
         pendingScanBytes += scanBytes;
     }
+    if constexpr (std::is_same_v<Worker, AsyncStoreWorker<HistoryLane>>) {
+        markHistoryActive();
+    }
     worker.submit(this, {}, [result, cancel, work = std::move(work), coreSnap, historySnap](auto &lane) {
-        if (lane.store) {
-            *result = work(*lane.store, [cancel] { return cancel->load(); });
-            if constexpr (std::is_same_v<Worker, AsyncStoreWorker<CoreLane>>) {
+        if constexpr (std::is_same_v<Worker, AsyncStoreWorker<HistoryLane>>) {
+            CoreError openError;
+            auto *store = lane.ensureOpen(&openError);
+            if (store) {
+                *result = work(*store, [cancel] { return cancel->load(); });
+                if (historySnap) {
+                    if (auto progress = detail::storeResult([&] { return PairProtocol::historyProgress(*store); }))
+                        *historySnap = std::move(*progress);
+                }
+            } else {
+                *result = std::unexpected(std::move(openError));
+            }
+        } else {
+            if (lane.store) {
+                *result = work(*lane.store, [cancel] { return cancel->load(); });
                 if (coreSnap) {
                     if (auto progress = detail::storeResult([&] { return PairProtocol::coreProgress(*lane.store); }))
                         *coreSnap = std::move(*progress);
                 }
-            } else if constexpr (std::is_same_v<Worker, AsyncStoreWorker<HistoryLane>>) {
-                if (historySnap) {
-                    if (auto progress = detail::storeResult([&] { return PairProtocol::historyProgress(*lane.store); }))
-                        *historySnap = std::move(*progress);
-                }
+            } else {
+                *result = std::unexpected(CoreError{CoreErrorCode::Unopened, "Generation writer lane has failed"});
             }
-        } else {
-            *result = std::unexpected(CoreError{CoreErrorCode::Unopened, "Generation writer lane has failed"});
         }
     }, [this, life = QPointer(this), result, interest, reply = std::move(reply), &pending, scanBytes,
         invalidated = std::move(invalidated), coreSnap, historySnap]
@@ -684,7 +775,12 @@ DomainRequest DomainCoordinator::dispatch(Worker &worker, QObject *requester, Wo
             if (status == Async::Status::Ok) reply(std::move(*result));
             else reply(std::unexpected(dispatcherError(error)));
         }
-        if (life) propagate();
+        if (life) {
+            propagate();
+            if constexpr (std::is_same_v<Worker, AsyncStoreWorker<HistoryLane>>) {
+                scheduleHistoryIdleClose();
+            }
+        }
     });
     return DomainRequest(cancel);
 }
@@ -1041,6 +1137,7 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CrossSto
     ++pendingHistory;
     ++pendingScans;
     pendingScanBytes += *bytes;
+    markHistoryActive();
     lanes->pair(this, [command = std::move(command), cancelled, result, pairedCut](CoreStore *core, const PairProtocol::HistoryCall &peer) {
         *result = detail::storeResult([&] {
             if (!core) detail::fail(CoreErrorCode::Unopened, "Core writer lane is unavailable");
@@ -1071,7 +1168,10 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CrossSto
             if (status == Async::Status::Ok) reply(std::move(*result));
             else reply(std::unexpected(dispatcherError(error)));
         }
-        if (life) propagate();
+        if (life) {
+            propagate();
+            scheduleHistoryIdleClose();
+        }
     });
     return DomainRequest(cancelled);
 }
@@ -1134,6 +1234,7 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, ImportPo
             return finish(std::unexpected(admissionError(true, true)));
         ++pendingCore;
         ++pendingHistory;
+        markHistoryActive();
         const auto result = std::make_shared<CoreResult<PortableImportOutcome>>();
         const auto pairedCut = frontierReceiver && frontierObserver ? std::make_shared<std::optional<PairedCut>>() : nullptr;
         lanes->pair(this, [prepared, stop, result, pairedCut](CoreStore *core, const PairProtocol::HistoryCall &peer) {
@@ -1156,6 +1257,7 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, ImportPo
             if (!life) return;
             if (completed == Async::Status::Ok) finish(std::move(*result));
             else finish(std::unexpected(dispatcherError(failed)));
+            if (life) scheduleHistoryIdleClose();
         });
     });
     return DomainRequest(cancel);
@@ -1169,6 +1271,7 @@ void DomainCoordinator::propagate()
     if (phase != Phase::Ready || propagationQueued || !propagationNeeded || pendingCore != 0) return;
     propagationNeeded = false;
     propagationQueued = true;
+    markHistoryActive();
     auto pairedCut = frontierReceiver && frontierObserver ? std::make_shared<std::optional<PairedCut>>() : nullptr;
     lanes->pair(this, [pairedCut](CoreStore *core, const PairProtocol::HistoryCall &peer) {
         if (!core) return;
@@ -1184,7 +1287,10 @@ void DomainCoordinator::propagate()
         if (!life || phase != Phase::Ready) return;
         propagationQueued = false;
         if (pairedCut && *pairedCut) updatePairedCut(**pairedCut);
-        if (life) propagate();
+        if (life) {
+            propagate();
+            scheduleHistoryIdleClose();
+        }
     });
 }
 
@@ -1225,6 +1331,7 @@ CoreResult<DomainRequest> DomainCoordinator::readPair(QObject *requester, Scan s
 void DomainCoordinator::startReadPair(PendingRead entry)
 {
     reading = entry.cancelled;
+    markHistoryActive();
     const auto stop = [cancelled = entry.cancelled] { return cancelled->load(); };
     using ReadClock = std::chrono::steady_clock;
     const auto start = ReadClock::now();
@@ -1297,7 +1404,10 @@ void DomainCoordinator::startReadPair(PendingRead entry)
             if (status == Async::Status::Ok) reply(std::move(*result));
             else reply(std::unexpected(dispatcherError(error)));
         }
-        if (life) drainPendingReads();
+        if (life) {
+            drainPendingReads();
+            scheduleHistoryIdleClose();
+        }
     });
 }
 
@@ -1375,15 +1485,16 @@ void DomainCoordinator::releaseIdleMemory()
     if (phase != Phase::Ready) return;
     lanes->core.forEachLane([](CoreLane &lane) {
         if (lane.store) lane.store->shrinkMemory();
-#if defined(__GLIBC__)
-        malloc_trim(0);
-#endif
+        AllocatorTuning::reclaimUnusedMemory();
     });
-    lanes->history.forEachLane([](HistoryLane &lane) {
-        if (lane.store) lane.store->shrinkMemory();
-#if defined(__GLIBC__)
-        malloc_trim(0);
-#endif
+    const auto expectedEpoch = historyActivityEpoch->load(std::memory_order_relaxed);
+    lanes->history.forEachLane([epoch = historyActivityEpoch, expectedEpoch](HistoryLane &lane) {
+        if (epoch->load(std::memory_order_relaxed) == expectedEpoch) {
+            lane.closeIdle();
+        } else if (lane.store) {
+            lane.store->shrinkMemory();
+        }
+        AllocatorTuning::reclaimUnusedMemory();
     });
 }
 
@@ -1407,6 +1518,7 @@ void DomainCoordinator::close(std::function<void()> done)
 
 void DomainCoordinator::stop(CoreError reason)
 {
+    historyIdleTimer.stop();
     phase = Phase::Closing;
     openingCancelled->store(true);
     if (reading) reading->store(true);

@@ -1,4 +1,5 @@
 #include "app/StoreGeneration.h"
+#include "core/AllocatorTuning.h"
 #include "features/AnalysisSource.h"
 #include "features/AudioFingerprint.h"
 #include "features/FeatureStoreIndexes.h"
@@ -4145,6 +4146,7 @@ StatusOptions parseStatus(QStringList arguments, bool semanticOnlyAllowed)
 
 int main(int argc, char **argv)
 {
+    muzaiten::AllocatorTuning::configureProcess();
     QCoreApplication app(argc, argv);
     QStringList arguments = app.arguments();
     arguments.removeFirst();

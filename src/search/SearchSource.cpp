@@ -1,4 +1,5 @@
 #include "search/SearchSource.h"
+#include "core/AllocatorTuning.h"
 
 #include "core/MetadataBlob.h"
 #include "db/AsyncStoreWorker.h"
@@ -263,9 +264,7 @@ QVector<SearchRecord> SelectedSearchSource::read(const std::function<bool()> &ca
     if (!mpd) throw AsyncStoreRejection(Async::errorFromCore(mpd.error(), QStringLiteral("search_index")));
     if (cancelled()) return {};
     if (!batch.isEmpty()) foldBatch();
-#if defined(__GLIBC__)
-    malloc_trim(0);
-#endif
+    muzaiten::AllocatorTuning::reclaimUnusedMemory();
     return records;
 }
 

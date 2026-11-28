@@ -1,4 +1,5 @@
 #include "ui/DesktopShell.h"
+#include "core/AllocatorTuning.h"
 
 #include "app/AppCore.h"
 #include "db/SettingsMirror.h"
@@ -70,9 +71,7 @@ DesktopShell::DesktopShell(RuntimeHost::Mode mode, RuntimeHost::BackendFactory f
         if (m_writer) m_writer->releaseIdleMemory();
         if (m_artwork) m_artwork->releaseCacheMemory();
         m_client->post([](AppCore &core) { core.trimMemoryCaches(); });
-#if defined(__GLIBC__)
-        malloc_trim(0);
-#endif
+        muzaiten::AllocatorTuning::reclaimUnusedMemory();
     });
     connect(m_shutdownTimer, &QTimer::timeout, this, [this] {
         m_clean = false;

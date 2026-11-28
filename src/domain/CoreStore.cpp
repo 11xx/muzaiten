@@ -86,6 +86,10 @@ Database::Database(const std::filesystem::path &file, bool writable, bool readOn
         cachePragma = "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA cache_size=-4096";
         mmapPragma = "PRAGMA mmap_size=67108864";
         break;
+    case CacheProfile::WritableNoMmap:
+        cachePragma = "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA cache_size=-2048";
+        mmapPragma = "PRAGMA mmap_size=0";
+        break;
     case CacheProfile::ReusableReader:
         cachePragma = "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA cache_size=-8192";
         mmapPragma = "PRAGMA mmap_size=33554432";

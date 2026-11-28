@@ -1,5 +1,6 @@
 #include "domain/Checkpoint.h"
 
+#include "core/AllocatorTuning.h"
 #include "core/ScanReadWitness.h"
 #include "domain/CheckpointInventory.h"
 #include "musicdata/DocumentReadInternal.h"
@@ -50,9 +51,7 @@ struct InventoryReleaseGuard {
     ~InventoryReleaseGuard()
     {
         inventory.reset();
-#ifdef __GLIBC__
-        ::malloc_trim(0);
-#endif
+        muzaiten::AllocatorTuning::reclaimUnusedMemory();
     }
 };
 

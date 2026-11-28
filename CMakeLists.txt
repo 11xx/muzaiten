@@ -49,6 +49,34 @@ pkg_check_modules(Chromaprint REQUIRED IMPORTED_TARGET libchromaprint)
 # a mixer move is kept for the next stream. Without it, Auto prefers the
 # PulseAudio transport, which reports moves itself.
 pkg_check_modules(PIPEWIRE IMPORTED_TARGET libpipewire-0.3)
+set(MUZAITEN_ALLOCATOR "AUTO" CACHE STRING "Memory allocator: AUTO, MIMALLOC, JEMALLOC, SYSTEM")
+set_property(CACHE MUZAITEN_ALLOCATOR PROPERTY STRINGS AUTO MIMALLOC JEMALLOC SYSTEM)
+string(TOUPPER "${MUZAITEN_ALLOCATOR}" MUZAITEN_ALLOCATOR_UPPER)
+set(MUZAITEN_ACTIVE_ALLOCATOR "system")
+set(MUZAITEN_ALLOCATOR_TARGET "")
+if(MUZAITEN_ALLOCATOR_UPPER STREQUAL "AUTO" OR MUZAITEN_ALLOCATOR_UPPER STREQUAL "MIMALLOC")
+    pkg_check_modules(MIMALLOC IMPORTED_TARGET mimalloc)
+    if(MIMALLOC_FOUND)
+        set(MUZAITEN_ACTIVE_ALLOCATOR "mimalloc")
+        set(MUZAITEN_ALLOCATOR_TARGET PkgConfig::MIMALLOC)
+    elseif(MUZAITEN_ALLOCATOR_UPPER STREQUAL "MIMALLOC")
+        message(FATAL_ERROR "MUZAITEN_ALLOCATOR=MIMALLOC requested, but pkg-config could not find mimalloc")
+    endif()
+endif()
+if(MUZAITEN_ACTIVE_ALLOCATOR STREQUAL "system"
+   AND (MUZAITEN_ALLOCATOR_UPPER STREQUAL "AUTO" OR MUZAITEN_ALLOCATOR_UPPER STREQUAL "JEMALLOC"))
+    pkg_check_modules(JEMALLOC IMPORTED_TARGET jemalloc)
+    if(JEMALLOC_FOUND)
+        set(MUZAITEN_ACTIVE_ALLOCATOR "jemalloc")
+        set(MUZAITEN_ALLOCATOR_TARGET PkgConfig::JEMALLOC)
+    elseif(MUZAITEN_ALLOCATOR_UPPER STREQUAL "JEMALLOC")
+        message(FATAL_ERROR "MUZAITEN_ALLOCATOR=JEMALLOC requested, but pkg-config could not find jemalloc")
+    endif()
+endif()
+if(NOT MUZAITEN_ALLOCATOR_UPPER MATCHES "^(AUTO|MIMALLOC|JEMALLOC|SYSTEM)$")
+    message(FATAL_ERROR "Invalid MUZAITEN_ALLOCATOR='${MUZAITEN_ALLOCATOR}' (expected AUTO, MIMALLOC, JEMALLOC, or SYSTEM)")
+endif()
+message(STATUS "Muzaiten memory allocator: ${MUZAITEN_ACTIVE_ALLOCATOR}")
 pkg_check_modules(GSTREAMER REQUIRED IMPORTED_TARGET
     gstreamer-1.0
     gstreamer-audio-1.0
@@ -155,7 +183,8 @@ string(CONCAT MUZAITEN_TOOLCHAIN_ID
     "-GStreamerAudio${GSTREAMER_gstreamer-audio-1.0_VERSION}"
     "-GStreamerPbutils${GSTREAMER_gstreamer-pbutils-1.0_VERSION}"
     "-GLib${GSTREAMER_glib-2.0_VERSION}"
-    "-GObject${GSTREAMER_gobject-2.0_VERSION}")
+    "-GObject${GSTREAMER_gobject-2.0_VERSION}"
+    "-Allocator${MUZAITEN_ACTIVE_ALLOCATOR}")
 set(MUZAITEN_TOOLCHAIN_MARKER "${CMAKE_BINARY_DIR}/toolchain-changed.stamp")
 if(DEFINED CACHE{MUZAITEN_TOOLCHAIN_CONFIGURED}
    AND NOT "$CACHE{MUZAITEN_TOOLCHAIN_CONFIGURED}" STREQUAL "${MUZAITEN_TOOLCHAIN_ID}")
@@ -187,6 +216,7 @@ set(MUZAITEN_SOURCES
     src/core/AsyncResult.cpp
     src/core/GenreTags.cpp
     src/core/HumanQuantity.cpp
+    src/core/AllocatorTuning.cpp
     src/core/MetadataBlob.cpp
     src/core/MusicSort.cpp
     src/core/Rating.cpp
@@ -542,6 +572,7 @@ set(MUZAITEN_CORE_SOURCES
     src/core/ThreadGuard.cpp
     src/core/GenreTags.cpp
     src/core/HumanQuantity.cpp
+    src/core/AllocatorTuning.cpp
     src/core/MetadataBlob.cpp
     src/core/MusicSort.cpp
     src/core/Rating.cpp
@@ -1001,7 +1032,12 @@ target_link_libraries(muzaiten_domain PUBLIC muzaiten_musicdata muzaiten_store_p
 
 add_library(muzaiten_core STATIC ${MUZAITEN_CORE_SOURCES})
 muzaiten_configure_library(muzaiten_core)
-target_link_libraries(muzaiten_core PUBLIC muzaiten_store_paths Qt6::Core PRIVATE PkgConfig::ZSTD)
+target_link_libraries(muzaiten_core PUBLIC muzaiten_store_paths Qt6::Core ${MUZAITEN_ALLOCATOR_TARGET} PRIVATE PkgConfig::ZSTD)
+if(MUZAITEN_ACTIVE_ALLOCATOR STREQUAL "mimalloc")
+    target_compile_definitions(muzaiten_core PUBLIC MUZAITEN_HAVE_MIMALLOC=1)
+elseif(MUZAITEN_ACTIVE_ALLOCATOR STREQUAL "jemalloc")
+    target_compile_definitions(muzaiten_core PUBLIC MUZAITEN_HAVE_JEMALLOC=1)
+endif()
 
 # The search fold's per-code-point tables are compiled from the hand-authored
 # tables and the Han reading data by tools/foldgen.py.
