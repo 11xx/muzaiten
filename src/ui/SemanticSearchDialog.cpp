@@ -6,6 +6,7 @@
 #include "features/FeatureStore.h"
 #include "features/QueryEmbedding.h"
 #include "features/QueryVectorCache.h"
+#include "projections/CatalogueSnapshot.h"
 #include "reco/SelectedRadioLibrary.h"
 #include "ui/AsyncUiWork.h"
 
@@ -160,17 +161,31 @@ void SemanticSearchDialog::submitQuery()
         }
 
         if (stores.selectedCatalogue) {
-            const auto core = SelectedRadioLibrary::CoreStore::open(*stores.selectedCatalogue);
+            auto core = SelectedRadioLibrary::CoreStore::open(*stores.selectedCatalogue);
             if (!core) { read.error = QString::fromStdString(core.error().detail); return read; }
-            const auto files = SelectedRadioLibrary::read(*core, stores.library);
-            if (!files) { read.error = QString::fromStdString(files.error().detail); return read; }
-            const auto analysis = SelectedRadioLibrary::analysis(features, *files);
+            auto handle = SelectedRadioLibrary::openSnapshot(*core, stores.library, *stores.selectedCatalogue, /*allowCompile=*/true);
+            if (!handle) { read.error = QString::fromStdString(handle.error().detail); return read; }
+            std::unique_ptr<FeatureStore> analysis;
+            if (handle->snapshot && !handle->hasBridged) {
+                analysis = SelectedRadioLibrary::analysis(features, *handle->snapshot);
+            } else {
+                const auto files = SelectedRadioLibrary::read(*core, stores.library, &*stores.selectedCatalogue);
+                if (!files) { read.error = QString::fromStdString(files.error().detail); return read; }
+                analysis = SelectedRadioLibrary::analysis(features, *files);
+            }
             read.identity = modelIdentity(*analysis);
             if (!read.identity.valid() || !analysis->hasUsableEmbedding())
                 read.error = tr("No qualified audio embeddings are available for the selected library.");
             return read;
         }
         read.identity = modelIdentity(features);
+        if (features.mappedProjection()) {
+            if (!features.hasUsableEmbedding()) {
+                read.error = tr("The feature store has no semantic embeddings yet. Enable semantic "
+                                "analysis and run Library > Audio analysis > Analyze library audio.");
+            }
+            return read;
+        }
         auto embeddings = embeddingsSnapshot;
         if (!embeddings) {
             embeddings = std::make_shared<QHash<qint64, QVector<float>>>(
@@ -257,26 +272,43 @@ void SemanticSearchDialog::submitQuery()
                     rankTimer.start();
                     Database &db = stores.library;
                     std::optional<SelectedRadioLibrary::CoreStore> core;
+                    SelectedRadioLibrary::SnapshotHandle snapHandle;
                     SelectedRadioLibrary::Files files;
                     std::unique_ptr<FeatureStore> selected;
-                    auto vectors = embeddings;
                     if (stores.selectedCatalogue) {
                         auto snapshot = SelectedRadioLibrary::CoreStore::open(*stores.selectedCatalogue);
                         if (!snapshot) { outcome.error = QString::fromStdString(snapshot.error().detail); return outcome; }
                         core.emplace(std::move(*snapshot));
-                        auto available = SelectedRadioLibrary::read(*core, db);
-                        if (!available) { outcome.error = QString::fromStdString(available.error().detail); return outcome; }
-                        files = std::move(*available);
-                        selected = SelectedRadioLibrary::analysis(features, files);
+                        auto handle = SelectedRadioLibrary::openSnapshot(*core, db, *stores.selectedCatalogue, /*allowCompile=*/true);
+                        if (!handle) { outcome.error = QString::fromStdString(handle.error().detail); return outcome; }
+                        snapHandle = std::move(*handle);
+                        if (snapHandle.snapshot && !snapHandle.hasBridged) {
+                            selected = SelectedRadioLibrary::analysis(features, *snapHandle.snapshot);
+                        } else {
+                            auto available = SelectedRadioLibrary::read(*core, db, &*stores.selectedCatalogue);
+                            if (!available) { outcome.error = QString::fromStdString(available.error().detail); return outcome; }
+                            files = std::move(*available);
+                            selected = SelectedRadioLibrary::analysis(features, files);
+                        }
                         if (modelIdentity(*selected) != identity) {
                             outcome.error = tr("Audio analysis changed during the search. Run the search again.");
                             return outcome;
                         }
-                        vectors = std::make_shared<QHash<qint64, QVector<float>>>(
-                            selected->embeddingsForGroups(selected->contentGroupIds()));
                     }
                     const auto &analysis = selected ? *selected : features;
-                    const auto ranked = SemanticSearchData::rankEmbeddings(vector, *vectors, kCandidateLimit);
+                    QVector<SemanticSearchData::GroupScore> ranked;
+                    qsizetype embeddingCount = 0;
+                    if (core || analysis.mappedProjection() || !embeddings) {
+                        const auto fastRanked = analysis.rankSemantic(vector, kCandidateLimit, &embeddingCount);
+                        ranked.reserve(fastRanked.size());
+                        for (const auto &m : fastRanked) ranked.push_back({m.groupId, m.score});
+                    } else {
+                        ranked = SemanticSearchData::rankEmbeddings(vector, *embeddings, kCandidateLimit);
+                        embeddingCount = embeddings->size();
+                        outcome.embeddings = embeddings;
+                    }
+
+                    const bool useSnapshotTracks = core.has_value() && snapHandle.snapshot != nullptr && !snapHandle.hasBridged;
                     const auto pins = core ? QHash<qint64, QString>{} : db.contentGroupPins();
                     QHash<qint64, QStringList> groupPaths;
                     QStringList paths;
@@ -286,7 +318,17 @@ void SemanticSearchDialog::submitQuery()
                         choices += analysis.pathsInGroup(candidate.groupId);
                         if (core) {
                             const auto pinned = std::find_if(choices.cbegin(), choices.cend(), [&](const auto &path) {
-                                return SelectedRadioLibrary::flag(*core, files[path].track, SelectedRadioLibrary::RadioAnnotation::ContentPin);
+                                if (useSnapshotTracks) {
+                                    const QByteArray utf8 = path.toUtf8();
+                                    const auto idx = snapHandle.snapshot->findFirstTrackByPath(
+                                        std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())));
+                                    if (!idx) return false;
+                                    bool never = false, noLearn = false, pin = false;
+                                    snapHandle.snapshot->resolveRadioFlags(*idx, snapHandle.delta.get(), never, noLearn, pin);
+                                    return pin;
+                                }
+                                const auto it = files.constFind(path);
+                                return it != files.cend() && it->contentPin;
                             });
                             if (pinned != choices.cend()) choices.move(pinned - choices.cbegin(), 0);
                         }
@@ -295,8 +337,18 @@ void SemanticSearchDialog::submitQuery()
                     }
                     paths.removeDuplicates();
                     QHash<QString, Track> tracks;
-                    if (core) {
-                        for (const auto &path : paths) tracks.insert(path, files[path].track);
+                    if (useSnapshotTracks) {
+                        for (const auto &path : paths) {
+                            const QByteArray utf8 = path.toUtf8();
+                            if (const auto idx = snapHandle.snapshot->findFirstTrackByPath(
+                                    std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())))) {
+                                tracks.insert(path, snapHandle.snapshot->materializeRadioTrack(*idx, snapHandle.delta.get()));
+                            }
+                        }
+                    } else if (core) {
+                        for (const auto &path : paths) {
+                            if (const auto it = files.constFind(path); it != files.cend()) tracks.insert(path, it->track);
+                        }
                     } else {
                         for (const Track &track : db.tracksForPaths(paths)) if (!track.path.isEmpty()) tracks.insert(track.path, track);
                     }
@@ -310,10 +362,9 @@ void SemanticSearchDialog::submitQuery()
                         if (outcome.rows.size() >= kResultLimit) break;
                     }
 
-                    if (!core) outcome.embeddings = vectors;
                     outcome.statusDetail = tr("%1 matches from %2 embeddings. Query %3 ms (%4), ranking %5 ms.")
                                                .arg(outcome.rows.size())
-                                               .arg(QLocale().toString(static_cast<qlonglong>(vectors->size())))
+                                               .arg(QLocale().toString(static_cast<qlonglong>(embeddingCount)))
                                                .arg(embedMs)
                                                .arg(fromCache ? tr("cached") : tr("provider"))
                                                .arg(rankTimer.elapsed());

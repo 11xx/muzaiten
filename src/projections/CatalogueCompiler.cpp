@@ -235,7 +235,7 @@ CatalogueCompileResult compileCatalogueProjection(
     const std::function<bool()> &cancelled,
     bool writeProjectionFile)
 {
-    const auto isCancelled = [&cancelled] { return cancelled && cancelled(); };
+    const std::function<bool()> isCancelled = [&cancelled] { return cancelled && cancelled(); };
     CatalogueCompileResult out;
 
     std::optional<std::vector<std::string>> roots;
@@ -247,16 +247,16 @@ CatalogueCompileResult compileCatalogueProjection(
         {out.signature.coreGeneration.toStdString(),
          out.signature.coreWriterOrigin.toStdString(),
          out.signature.catalogueRevision},
-        roots, /*showPlaceholders=*/false, cancelled, budgets.browseMemoryBytes, BrowseGroupMode::AlbumArtist);
+        roots, /*showPlaceholders=*/false, isCancelled, budgets.browseMemoryBytes, BrowseGroupMode::AlbumArtist);
     if (isCancelled()) return out;
 
     const auto install = core.installation();
     if (!install) throw AsyncStoreRejection(Async::errorFromCore(install.error(), QStringLiteral("search_index")));
-    auto activeRatings = core.allActiveRatings(install->listener, {}, {{}, cancelled});
+    auto activeRatings = core.allActiveRatings(install->listener, {}, {{}, isCancelled});
     if (!activeRatings) throw AsyncStoreRejection(Async::errorFromCore(activeRatings.error(), QStringLiteral("search_index")));
     if (isCancelled()) return out;
 
-    auto activeFlags = core.allActiveRadioFlags(install->listener, {{}, cancelled});
+    auto activeFlags = core.allActiveRadioFlags(install->listener, {{}, isCancelled});
     if (!activeFlags) throw AsyncStoreRejection(Async::errorFromCore(activeFlags.error(), QStringLiteral("search_index")));
     if (isCancelled()) return out;
 
@@ -292,6 +292,13 @@ CatalogueCompileResult compileCatalogueProjection(
     QVector<Search::SearchRecord> batchRecords;
     struct BatchExtra {
         QString originalDate;
+        QString fileTitle;
+        QString fileAlbumArtist;
+        QString fileAlbumTitle;
+        QString fileDate;
+        QString fileOriginalDate;
+        int fileTrackNumber = 0;
+        int fileDiscNumber = 0;
         QString mbRecordingId;
         QString mbReleaseGroupId;
         QStringList foldedGenres;
@@ -304,6 +311,9 @@ CatalogueCompileResult compileCatalogueProjection(
         bool contentPin = false;
         bool supportedAudio = false;
         bool hasScanError = false;
+        bool multiMembership = false;
+        bool observedNeverRadio = false;
+        bool observedNoLearn = false;
     };
     std::vector<BatchExtra> batchExtras;
     batchRecords.reserve(3000);
@@ -328,6 +338,13 @@ CatalogueCompileResult compileCatalogueProjection(
             buildInput.tracks.push_back({
                 std::move(batchRecords[i]),
                 std::move(ex.originalDate),
+                std::move(ex.fileTitle),
+                std::move(ex.fileAlbumArtist),
+                std::move(ex.fileAlbumTitle),
+                std::move(ex.fileDate),
+                std::move(ex.fileOriginalDate),
+                ex.fileTrackNumber,
+                ex.fileDiscNumber,
                 std::move(ex.mbRecordingId),
                 std::move(ex.mbReleaseGroupId),
                 std::move(ex.foldedGenres),
@@ -342,6 +359,9 @@ CatalogueCompileResult compileCatalogueProjection(
                 /*bridged=*/false,
                 /*pending=*/false,
                 ex.hasScanError,
+                ex.multiMembership,
+                ex.observedNeverRadio,
+                ex.observedNoLearn,
             });
         }
         batchRecords.clear();
@@ -386,6 +406,7 @@ CatalogueCompileResult compileCatalogueProjection(
 
         const QString fileIdStr = fromUtf8(row.fileId);
         const bool contentPin = activeFlags->contentPin.contains(row.fileId);
+        const bool multiMembership = matchIt.value().size() > 1;
         for (const auto &ref : matchIt.value()) {
             const auto &album = *ref.album;
             const auto &source = album.sources[ref.sourceIndex];
@@ -400,6 +421,7 @@ CatalogueCompileResult compileCatalogueProjection(
             BatchExtra extra;
             extra.supportedAudio = supportedAudio;
             extra.contentPin = contentPin;
+            extra.multiMembership = multiMembership;
 
             record.path = source.path;
             record.filename = filename;
@@ -414,6 +436,13 @@ CatalogueCompileResult compileCatalogueProjection(
                 record.artistName = intern(fromUtf8(row.artistName));
                 record.date = intern(fromUtf8(row.date));
                 extra.originalDate = intern(fromUtf8(row.originalDate));
+                extra.fileTitle = record.title;
+                extra.fileAlbumArtist = intern(fromUtf8(row.albumArtistName));
+                extra.fileAlbumTitle = intern(fromUtf8(row.albumTitle));
+                extra.fileDate = record.date;
+                extra.fileOriginalDate = extra.originalDate;
+                extra.fileTrackNumber = row.trackNumber;
+                extra.fileDiscNumber = row.discNumber;
                 record.titleSort = fromUtf8(row.titleSort);
                 record.artistSort = fromUtf8(row.artistSort);
                 record.albumArtistSort = fromUtf8(row.albumArtistSort);
@@ -433,6 +462,13 @@ CatalogueCompileResult compileCatalogueProjection(
                     extra.mediaTags = splitUnitSeparated(row.mediaTags);
                     extra.mbRecordingId = fromUtf8(row.mbRecordingId);
                     extra.mbReleaseGroupId = fromUtf8(row.mbReleaseGroupId);
+                } else if (!row.archive.empty()) {
+                    ensureFallback();
+                    extra.hasRadioSummary = true;
+                    extra.foldedGenres = fallbackSummary.foldedGenres;
+                    extra.mediaTags = fallbackSummary.mediaTags;
+                    extra.mbRecordingId = fallbackSummary.mbRecordingId;
+                    extra.mbReleaseGroupId = fallbackSummary.mbReleaseGroupId;
                 }
             } else {
                 ensureFallback();
@@ -440,6 +476,13 @@ CatalogueCompileResult compileCatalogueProjection(
                 record.artistName = intern(fallbackSummary.artistName);
                 record.date = intern(fallbackSummary.date);
                 extra.originalDate = intern(fallbackSummary.originalDate);
+                extra.fileTitle = fallbackSummary.title;
+                extra.fileAlbumArtist = intern(fallbackSummary.albumArtistName);
+                extra.fileAlbumTitle = intern(fallbackSummary.albumTitle);
+                extra.fileDate = record.date;
+                extra.fileOriginalDate = extra.originalDate;
+                extra.fileTrackNumber = fallbackSummary.trackNumber;
+                extra.fileDiscNumber = fallbackSummary.discNumber;
                 record.titleSort = fallbackSummary.titleSort;
                 record.artistSort = fallbackSummary.artistSort;
                 record.albumArtistSort = fallbackSummary.albumArtistSort;
@@ -507,6 +550,8 @@ CatalogueCompileResult compileCatalogueProjection(
             };
             extra.neverRadio = hasFlag(activeFlags->neverRadio);
             extra.noLearn = hasFlag(activeFlags->noLearn);
+            extra.observedNeverRadio = !obsRecUtf8.empty() && activeFlags->neverRadio.contains(obsRecUtf8);
+            extra.observedNoLearn = !obsRecUtf8.empty() && activeFlags->noLearn.contains(obsRecUtf8);
 
             record.localCatalogue = std::move(identity);
             batchRecords.push_back(std::move(record));

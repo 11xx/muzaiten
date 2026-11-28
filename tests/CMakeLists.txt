@@ -1292,7 +1292,7 @@ add_test(NAME test_catalogue_projection COMMAND test_catalogue_projection)
 
 add_executable(test_history_affinity_projection test_history_affinity_projection.cpp)
 target_include_directories(test_history_affinity_projection PRIVATE ../src)
-target_link_libraries(test_history_affinity_projection PRIVATE muzaiten_reco muzaiten_domain muzaiten_musicdata Qt6::Core Qt6::Test)
+target_link_libraries(test_history_affinity_projection PRIVATE muzaiten_reco muzaiten_search muzaiten_domain muzaiten_musicdata Qt6::Core Qt6::Test)
 target_compile_features(test_history_affinity_projection PRIVATE cxx_std_26)
 add_test(NAME test_history_affinity_projection COMMAND test_history_affinity_projection)
 

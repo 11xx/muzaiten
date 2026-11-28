@@ -575,6 +575,61 @@ Track CatalogueSnapshot::materializeTrack(std::uint32_t index, const CatalogueDe
     return t;
 }
 
+Track CatalogueSnapshot::materializeRadioTrack(std::uint32_t index, const CatalogueDelta *delta) const
+{
+    Track t = materializeTrack(index, delta);
+    if (index >= m_tracks.size()) return t;
+    const PackedTrack &tr = m_tracks[index];
+    if (tr.flags & TrackFlagHasRadioSummary) {
+        t.title = qstring(tr.fileTitle);
+        t.albumArtistName = qstring(tr.fileAlbumArtist);
+        t.albumTitle = qstring(tr.fileAlbumTitle);
+        t.date = qstring(tr.fileDate);
+        t.originalDate = qstring(tr.fileOriginalDate);
+        t.trackNumber = tr.fileTrackNumber;
+        t.discNumber = tr.fileDiscNumber;
+    }
+    if (t.localCatalogue) {
+        auto &lc = *t.localCatalogue;
+        const bool multi = (tr.flags & TrackFlagMultiMembership) != 0;
+        if (multi) {
+            lc.recording = lc.observedRecording;
+            lc.canonicalRecording = lc.observedRecording;
+            lc.release.clear();
+            lc.slot.clear();
+            lc.sourceLinks.clear();
+            lc.playLinks.clear();
+            lc.albumKey = t.localFile ? t.localFile->id : QString{};
+        } else if (lc.slot.isEmpty()) {
+            lc.release.clear();
+            lc.albumKey = t.localFile ? t.localFile->id : QString{};
+        } else if (!lc.release.isEmpty()) {
+            lc.albumKey = lc.release;
+        }
+    }
+    return t;
+}
+
+void CatalogueSnapshot::resolveRadioFlags(std::uint32_t index, const CatalogueDelta *delta,
+                                          bool &neverRadio, bool &noLearn, bool &contentPin) const
+{
+    neverRadio = false;
+    noLearn = false;
+    contentPin = false;
+    if (index >= m_tracks.size()) return;
+    const PackedTrack &tr = m_tracks[index];
+    neverRadio = (tr.flags & TrackFlagObservedNeverRadio) != 0;
+    noLearn = (tr.flags & TrackFlagObservedNoLearn) != 0;
+    contentPin = (tr.flags & TrackFlagContentPin) != 0;
+    if (delta && !delta->isEmpty()) {
+        const auto edit = delta->flagsFor(string(tr.fileId), string(tr.recording),
+                                          string(tr.canonicalRecording), string(tr.observedRecording));
+        if (edit.neverRadio) neverRadio = *edit.neverRadio;
+        if (edit.noLearn) noLearn = *edit.noLearn;
+        if (edit.contentPin) contentPin = *edit.contentPin;
+    }
+}
+
 Artist CatalogueSnapshot::materializeBrowseArtist(std::uint32_t artistIndex) const
 {
     Artist a;
@@ -767,6 +822,11 @@ bool writeCatalogueProjection(const QString &destPath,
         pt.albumTitle = strings.intern(rec.albumTitle);
         pt.date = strings.intern(rec.date);
         pt.originalDate = strings.intern(src.originalDate);
+        pt.fileTitle = strings.intern(src.fileTitle);
+        pt.fileAlbumArtist = strings.intern(src.fileAlbumArtist);
+        pt.fileAlbumTitle = strings.intern(src.fileAlbumTitle);
+        pt.fileDate = strings.intern(src.fileDate);
+        pt.fileOriginalDate = strings.intern(src.fileOriginalDate);
         pt.codec = strings.intern(rec.codec);
         const std::string ext = lowercaseExtension(strings.view(pt.filename), strings.view(pt.path));
         pt.extension = strings.intern(ext);
@@ -786,6 +846,8 @@ bool writeCatalogueProjection(const QString &destPath,
         pt.fileMtime = rec.fileMtime;
         pt.trackNumber = rec.trackNumber;
         pt.discNumber = rec.discNumber;
+        pt.fileTrackNumber = src.fileTrackNumber;
+        pt.fileDiscNumber = src.fileDiscNumber;
         pt.sampleRateHz = rec.sampleRateHz;
         pt.bitrateKbps = rec.bitrateKbps;
         pt.channels = rec.channels;
@@ -793,8 +855,11 @@ bool writeCatalogueProjection(const QString &destPath,
         pt.fileRating = src.fileRating;
         pt.effectiveRating = rec.rating0To100;
         pt.year = parseFourDigitYear(strings.view(pt.date));
-        const std::string_view radioDate = !pt.originalDate.empty()
-            ? strings.view(pt.originalDate) : strings.view(pt.date);
+        const std::string_view radioDate = !pt.fileOriginalDate.empty()
+            ? strings.view(pt.fileOriginalDate)
+            : (!pt.fileDate.empty()
+                ? strings.view(pt.fileDate)
+                : (!pt.originalDate.empty() ? strings.view(pt.originalDate) : strings.view(pt.date)));
         pt.radioYear = parseFourDigitYear(radioDate);
 
         std::uint32_t flags = 0;
@@ -808,6 +873,9 @@ bool writeCatalogueProjection(const QString &destPath,
         if (src.bridged) flags |= TrackFlagBridged;
         if (src.pending) flags |= TrackFlagPending;
         if (src.hasScanError) flags |= TrackFlagHasScanError;
+        if (src.multiMembership) flags |= TrackFlagMultiMembership;
+        if (src.observedNeverRadio) flags |= TrackFlagObservedNeverRadio;
+        if (src.observedNoLearn) flags |= TrackFlagObservedNoLearn;
 
         if (rec.localFile) {
             flags |= TrackFlagHasLocalFile;

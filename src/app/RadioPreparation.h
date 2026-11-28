@@ -79,6 +79,7 @@ public:
 
 private:
     struct Selected;
+    bool ensureCatalogueSnapshot(bool allowCompile) const;
     const SelectedRadioLibrary::Files &localFiles() const;
     const SelectedRadioLibrary::File *localFile(const QString &path) const;
     QVector<RadioCandidateRow> localCandidateRows(int limit, const QStringList &paths = {},

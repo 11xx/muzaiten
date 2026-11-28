@@ -6,21 +6,49 @@
 
 #include <QMap>
 
+#include <cstdint>
+#include <memory>
+
+namespace muzaiten::projections {
+class CatalogueDelta;
+class CatalogueSnapshot;
+} // namespace muzaiten::projections
+
 namespace SelectedRadioLibrary {
+using muzaiten::domain::CorePath;
 using muzaiten::domain::CoreStore;
 using muzaiten::domain::RadioAnnotation;
 
 struct File {
     Track track;
     QStringList foldedGenres, media;
+    bool neverRadio = false;
+    bool noLearn = false;
+    bool contentPin = false;
 };
 
 using Files = QMap<QString, File>;
 
-muzaiten::domain::CoreResult<Files> read(const CoreStore &core, const Database &config);
+struct SnapshotHandle {
+    std::shared_ptr<const muzaiten::projections::CatalogueSnapshot> snapshot;
+    std::shared_ptr<muzaiten::projections::CatalogueDelta> delta;
+    bool hasBridged = false;
+};
+
+// Opens (and when allowCompile is true, compiles on cache miss) the shared mmap
+// CatalogueSnapshot for corePath. When allowCompile is false, performs only a
+// lock-free cache check with zero SQLite catalogue scans (safe for runtime
+// point lookups).
+muzaiten::domain::CoreResult<SnapshotHandle> openSnapshot(
+    CoreStore &core, const Database &config, const CorePath &corePath, bool allowCompile = true);
+
+muzaiten::domain::CoreResult<Files> read(const CoreStore &core, const Database &config,
+    const CorePath *corePath = nullptr);
 muzaiten::domain::CoreResult<std::optional<File>> readFile(const CoreStore &core, const Database &config,
     const QString &path);
 std::unique_ptr<FeatureStore> analysis(const FeatureStore &store, const Files &files);
+std::unique_ptr<FeatureStore> analysis(const FeatureStore &store,
+    const muzaiten::projections::CatalogueSnapshot &snapshot);
 muzaiten::domain::CoreResult<std::string> observedRecording(const CoreStore &core, const Track &track,
     const std::optional<std::vector<std::string>> &roots);
 muzaiten::domain::CoreResult<bool> readFlag(const CoreStore &core,
@@ -30,4 +58,6 @@ bool flag(const CoreStore &core, const muzaiten::domain::CoreInstallation &insta
     std::string_view subject, RadioAnnotation key);
 bool flag(const CoreStore &core, const Track &track, RadioAnnotation key);
 RadioCandidateRow candidateRow(const File &file);
+RadioCandidateRow candidateRow(const muzaiten::projections::CatalogueSnapshot &snapshot,
+    std::uint32_t index, const muzaiten::projections::CatalogueDelta *delta = nullptr);
 }

@@ -18,11 +18,41 @@
 #include <QVariant>
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstring>
+#include <span>
 #include <utility>
 
 namespace {
+
+std::string_view formatWitnessVersionUtf8(const ScanReadWitness &witness, char *buf, std::size_t cap) noexcept
+{
+    if (!witness.signature.mtimeNanoseconds) return {};
+    char *p = buf;
+    char *const end = buf + cap;
+    const auto appendNum = [&](auto val) -> bool {
+        const auto res = std::to_chars(p, end, val);
+        if (res.ec != std::errc{}) return false;
+        p = res.ptr;
+        return true;
+    };
+    const auto appendColon = [&]() -> bool {
+        if (p >= end) return false;
+        *p++ = ':';
+        return true;
+    };
+    if (!appendNum(witness.signature.size) || !appendColon()
+        || !appendNum(witness.signature.mtimeSeconds) || !appendColon()
+        || !appendNum(*witness.signature.mtimeNanoseconds) || !appendColon()
+        || !appendNum(witness.device) || !appendColon()
+        || !appendNum(witness.inode) || !appendColon()
+        || !appendNum(witness.ctimeSeconds) || !appendColon()
+        || !appendNum(witness.ctimeNanoseconds)) {
+        return {};
+    }
+    return std::string_view(buf, static_cast<std::size_t>(p - buf));
+}
 
 constexpr int kMinSupportedSchemaVersion = 1;
 constexpr int kMaxSupportedSchemaVersion = FeatureStore::maximumSchemaVersion;
@@ -295,15 +325,21 @@ std::unique_ptr<FeatureStore> FeatureStore::forSelectedFiles(const QList<Selecte
     if (view->m_projection && view->m_projection->qualified()) {
         const auto &proj = *view->m_projection;
         const bool matchMoves = proj.hasContentKeys();
+        paths.byPath.reserve(files.size());
+        paths.witnessed.reserve(files.size());
+        paths.byGroup.reserve(files.size());
+        char versionBuf[192];
         for (const auto &file : files) {
             const QByteArray utf8 = file.path.toUtf8();
-            const std::string capturedVersion = AnalysisSource::version(file.captured).toStdString();
+            const std::string_view capturedVersion = formatWitnessVersionUtf8(file.captured, versionBuf, sizeof(versionBuf));
             qint64 group = -1;
             bool checkedLive = false;
-            if (const auto match = proj.findPath(
-                    std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())))) {
-                if (match->fileVersion == capturedVersion) {
-                    group = match->groupId;
+            if (!capturedVersion.empty()) {
+                if (const auto match = proj.findPath(
+                        std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())))) {
+                    if (match->fileVersion == capturedVersion) {
+                        group = match->groupId;
+                    }
                 }
             }
             if (group < 0 && matchMoves) {
@@ -653,6 +689,49 @@ QHash<QString, qint64> FeatureStore::contentGroupsForPaths(const QStringList &pa
     return groups;
 }
 
+QHash<QString, qint64> FeatureStore::contentGroupsForSongIdentity() const
+{
+    MUZAITEN_ASSERT_NOT_GUI("FeatureStore::contentGroupsForSongIdentity");
+    QHash<QString, qint64> groups;
+    if (m_selected) {
+        groups.reserve(m_selected->byPath.size());
+        for (auto it = m_selected->byGroup.cbegin(); it != m_selected->byGroup.cend(); ++it) {
+            const qint64 gid = it.key();
+            const QStringList &members = it.value();
+            if (members.size() == 1) {
+                groups.insert(members.front(), gid);
+            } else {
+                for (const QString &path : members) {
+                    if (selectedPathCurrent(path)) {
+                        groups.insert(path, gid);
+                    }
+                }
+            }
+        }
+        return groups;
+    }
+    if (!isOpen()) return groups;
+    if (m_projection && !m_projection->qualified()) {
+        groups.reserve(static_cast<qsizetype>(m_projection->pathCount()));
+        const std::size_t n = m_projection->groupCount();
+        for (std::size_t gIdx = 0; gIdx < n; ++gIdx) {
+            const qint64 gid = m_projection->groupIdAt(static_cast<std::uint32_t>(gIdx));
+            for (const std::uint32_t pIdx : m_projection->pathIndicesInGroupIdx(static_cast<std::uint32_t>(gIdx))) {
+                const std::string_view p = m_projection->pathAt(pIdx);
+                groups.insert(QString::fromUtf8(p.data(), static_cast<qsizetype>(p.size())), gid);
+            }
+        }
+        return groups;
+    }
+    SqlUtil::Query query(m_db);
+    if (query.exec(QStringLiteral("SELECT path, content_group_id FROM files WHERE content_group_id IS NOT NULL"))) {
+        while (query.next()) {
+            groups.insert(query.value(0).toString(), query.value(1).toLongLong());
+        }
+    }
+    return groups;
+}
+
 QVector<qint64> FeatureStore::contentGroupIds(int minSize) const
 {
     MUZAITEN_ASSERT_NOT_GUI("FeatureStore::contentGroupIds");
@@ -891,6 +970,103 @@ QHash<qint64, QVector<float>> FeatureStore::readEmbeddings(const QList<qint64> &
         }
     }
     return rows;
+}
+
+QVector<FeatureStore::SemanticRankMatch> FeatureStore::rankSemantic(
+    const QVector<float> &queryVector, int limit, qsizetype *embeddingCountOut) const
+{
+    MUZAITEN_ASSERT_NOT_GUI("FeatureStore::rankSemantic");
+    QVector<SemanticRankMatch> matches;
+    if (embeddingCountOut != nullptr) *embeddingCountOut = 0;
+    if (!isOpen() || queryVector.isEmpty() || limit <= 0) {
+        return matches;
+    }
+
+    if (m_projection && m_projection->qualified() == m_selected.has_value()) {
+        const auto &proj = *m_projection;
+        if (proj.embeddingCount() == 0) return matches;
+        if (m_selected) {
+            qsizetype matchedCount = 0;
+            const auto accept = [&](qint64 gid) -> bool {
+                if (!m_selected->byGroup.contains(gid)) return false;
+                ++matchedCount;
+                return true;
+            };
+            if (queryVector.size() == proj.vectorDimension()) {
+                const auto ranked = proj.rankQuery(
+                    std::span<const float>(queryVector.constData(), static_cast<std::size_t>(queryVector.size())),
+                    limit, accept);
+                matches.reserve(ranked.size());
+                for (const auto &r : ranked) {
+                    matches.push_back({r.groupId, static_cast<double>(r.score)});
+                }
+            } else {
+                for (auto it = m_selected->byGroup.cbegin(); it != m_selected->byGroup.cend(); ++it) {
+                    const auto gIdx = proj.groupIndex(it.key());
+                    if (gIdx && proj.hasEmbeddingForGroupIdx(*gIdx)) ++matchedCount;
+                }
+            }
+            if (embeddingCountOut != nullptr) *embeddingCountOut = matchedCount;
+            return matches;
+        }
+        if (embeddingCountOut != nullptr) {
+            *embeddingCountOut = static_cast<qsizetype>(proj.embeddingCount());
+        }
+        if (queryVector.size() != proj.vectorDimension()) return matches;
+        const auto ranked = proj.rankQuery(
+            std::span<const float>(queryVector.constData(), static_cast<std::size_t>(queryVector.size())),
+            limit);
+        matches.reserve(ranked.size());
+        for (const auto &r : ranked) {
+            matches.push_back({r.groupId, static_cast<double>(r.score)});
+        }
+        return matches;
+    }
+
+    const QVector<qint64> groupIds = contentGroupIds(1);
+    QList<qint64> groupList;
+    groupList.reserve(groupIds.size());
+    for (qint64 gid : groupIds) groupList.push_back(gid);
+    const QHash<qint64, QVector<float>> embeddings = embeddingsForGroups(groupList);
+    if (embeddingCountOut != nullptr) *embeddingCountOut = embeddings.size();
+    if (embeddings.isEmpty()) return matches;
+
+    double queryNormSq = 0.0;
+    for (float v : queryVector) {
+        if (!std::isfinite(v)) return matches;
+        queryNormSq += static_cast<double>(v) * static_cast<double>(v);
+    }
+    if (!(queryNormSq > 0.0) || !std::isfinite(queryNormSq)) return matches;
+    const double queryNorm = std::sqrt(queryNormSq);
+
+    matches.reserve(embeddings.size());
+    for (auto it = embeddings.cbegin(); it != embeddings.cend(); ++it) {
+        const QVector<float> &emb = it.value();
+        if (emb.size() != queryVector.size()) continue;
+        double dot = 0.0;
+        double embNormSq = 0.0;
+        bool ok = true;
+        for (qsizetype i = 0; i < emb.size(); ++i) {
+            const float e = emb.at(i);
+            if (!std::isfinite(e)) { ok = false; break; }
+            dot += static_cast<double>(queryVector.at(i)) * static_cast<double>(e);
+            embNormSq += static_cast<double>(e) * static_cast<double>(e);
+        }
+        if (!ok || !(embNormSq > 0.0) || !std::isfinite(embNormSq)) continue;
+        const double cosine = dot / (queryNorm * std::sqrt(embNormSq));
+        if (std::isfinite(cosine)) {
+            matches.push_back({it.key(), cosine});
+        }
+    }
+    const auto better = [](const SemanticRankMatch &a, const SemanticRankMatch &b) {
+        return a.score != b.score ? a.score > b.score : a.groupId < b.groupId;
+    };
+    if (matches.size() > limit) {
+        std::nth_element(matches.begin(), matches.begin() + limit, matches.end(), better);
+        matches.resize(limit);
+    }
+    std::sort(matches.begin(), matches.end(), better);
+    return matches;
 }
 
 QList<QPair<qint64, double>> FeatureStore::neighborsOfGroup(qint64 groupId, int limit) const

@@ -31,7 +31,7 @@
 namespace muzaiten::projections {
 
 inline constexpr std::array<char, 8> kCatalogueMagic = {'M', 'Z', 'T', 'C', 'A', 'T', '\0', '\0'};
-inline constexpr std::uint32_t kCatalogueFormatVersion = 1;
+inline constexpr std::uint32_t kCatalogueFormatVersion = 2;
 
 enum CatalogueSectionId : std::uint32_t {
     CatSecMeta = 1,
@@ -82,6 +82,9 @@ enum TrackFlags : std::uint32_t {
     TrackFlagHasInode          = 1u << 14,
     TrackFlagHasCtime          = 1u << 15,
     TrackFlagHasScanError      = 1u << 16,
+    TrackFlagMultiMembership   = 1u << 17,
+    TrackFlagObservedNeverRadio = 1u << 18,
+    TrackFlagObservedNoLearn   = 1u << 19,
 };
 
 struct PackedCatalogueMeta {
@@ -106,6 +109,11 @@ struct PackedTrack {
     StringRef albumTitle;
     StringRef date;
     StringRef originalDate;
+    StringRef fileTitle;
+    StringRef fileAlbumArtist;
+    StringRef fileAlbumTitle;
+    StringRef fileDate;
+    StringRef fileOriginalDate;
     StringRef codec;
     StringRef extension;
 
@@ -153,6 +161,8 @@ struct PackedTrack {
 
     std::int32_t trackNumber = 0;
     std::int32_t discNumber = 0;
+    std::int32_t fileTrackNumber = 0;
+    std::int32_t fileDiscNumber = 0;
     std::int32_t sampleRateHz = 0;
     std::int32_t bitrateKbps = 0;
     std::int32_t channels = 0;
@@ -360,6 +370,11 @@ public:
     Search::SearchRecord materializeSearchRecord(std::uint32_t index,
                                                  std::optional<int> ratingOverride = std::nullopt) const;
     Track materializeTrack(std::uint32_t index, const CatalogueDelta *delta = nullptr) const;
+    // Materializes a local Track matching file-captured tags (not browse release
+    // display overrides) and single-membership binding rules for Radio/Taste/Analysis.
+    Track materializeRadioTrack(std::uint32_t index, const CatalogueDelta *delta = nullptr) const;
+    void resolveRadioFlags(std::uint32_t index, const CatalogueDelta *delta,
+                           bool &neverRadio, bool &noLearn, bool &contentPin) const;
     Artist materializeBrowseArtist(std::uint32_t artistIndex) const;
     Album materializeBrowseAlbum(std::uint32_t albumIndex) const;
 
@@ -398,6 +413,13 @@ private:
 struct CatalogueBuildTrack {
     Search::SearchRecord record;
     QString originalDate;
+    QString fileTitle;
+    QString fileAlbumArtist;
+    QString fileAlbumTitle;
+    QString fileDate;
+    QString fileOriginalDate;
+    int fileTrackNumber = 0;
+    int fileDiscNumber = 0;
     QString mbRecordingId;
     QString mbReleaseGroupId;
     QStringList foldedGenres;
@@ -412,6 +434,9 @@ struct CatalogueBuildTrack {
     bool bridged = false;
     bool pending = false;
     bool hasScanError = false;
+    bool multiMembership = false;
+    bool observedNeverRadio = false;
+    bool observedNoLearn = false;
 };
 
 struct CatalogueBuildBrowseSource {

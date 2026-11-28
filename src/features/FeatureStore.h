@@ -65,6 +65,11 @@ public:
         ScanReadWitness captured;
     };
 
+    struct SemanticRankMatch {
+        qint64 groupId = -1;
+        double score = 0.0;
+    };
+
     explicit FeatureStore(const QString &path);
     static std::unique_ptr<FeatureStore> openInspected(const QString &path, QString *error);
     static std::unique_ptr<FeatureStore> closed();
@@ -91,6 +96,11 @@ public:
     int schemaVersion() const;
     qint64 contentGroupForPath(const QString &path) const;
     QHash<QString, qint64> contentGroupsForPaths(const QStringList &paths) const;
+    // Returns path -> content_group_id for SongIdentity clustering. In selected
+    // mode, verifies live disk witnesses on multi-member duplicate groups while
+    // avoiding upfront lstat() across singleton groups (which are verified
+    // lazily when consumed for scoring or playback).
+    QHash<QString, qint64> contentGroupsForSongIdentity() const;
     QVector<qint64> contentGroupIds(int minSize = 1) const;
     QStringList pathsInGroup(qint64 groupId) const;
     Scalars scalarsForGroup(qint64 groupId) const;
@@ -98,6 +108,9 @@ public:
     bool hasUsableEmbedding() const;
     QVector<float> embeddingForGroup(qint64 groupId) const;
     QHash<qint64, QVector<float>> embeddingsForGroups(const QList<qint64> &groupIds) const;
+    QVector<SemanticRankMatch> rankSemantic(const QVector<float> &queryVector,
+                                            int limit,
+                                            qsizetype *embeddingCountOut = nullptr) const;
     QList<QPair<qint64, double>> neighborsOfGroup(qint64 groupId, int limit) const;
     SemanticGeneration activeSemanticGeneration() const;
     Status status() const;

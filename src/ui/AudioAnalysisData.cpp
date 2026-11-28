@@ -357,10 +357,6 @@ muzaiten::domain::CoreResult<QVector<DuplicateGroup>> loadDuplicateGroups(
     if (!files) {
         return std::unexpected(files.error());
     }
-    const auto installation = core.installation();
-    if (!installation) {
-        return std::unexpected(installation.error());
-    }
     const auto analysis = SelectedRadioLibrary::analysis(features, *files);
     if (!analysis || !analysis->isOpen()) {
         return std::unexpected(CoreError{CoreErrorCode::Storage, "Selected analysis view is unavailable"});
@@ -383,15 +379,11 @@ muzaiten::domain::CoreResult<QVector<DuplicateGroup>> loadDuplicateGroups(
             }
             const Track &track = it->track;
             const QStringList &mediaTags = it->media;
-            const auto pinned = SelectedRadioLibrary::readFlag(
-                core, *installation, track.localFile->id.toStdString(), RadioAnnotation::ContentPin);
-            if (!pinned) {
-                return std::unexpected(pinned.error());
-            }
+            const bool pinned = it->contentPin;
             const QualityRank::Copy copy = qualityCopyForTrack(track, mediaTags);
             const int score = QualityRank::score(copy);
             qualityCopies.push_back(copy);
-            if (*pinned && group.pinnedPath.isEmpty()) {
+            if (pinned && group.pinnedPath.isEmpty()) {
                 group.pinnedPath = track.path;
             }
             group.copies.push_back({
@@ -406,7 +398,7 @@ muzaiten::domain::CoreResult<QVector<DuplicateGroup>> loadDuplicateGroups(
                 track.bitrateKbps,
                 mediaTags,
                 score,
-                *pinned,
+                pinned,
                 false,
                 qualitySummary(track, mediaTags, score),
                 track.localFile->id,

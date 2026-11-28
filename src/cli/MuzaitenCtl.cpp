@@ -17,6 +17,7 @@
 #include "core/TrackJson.h"
 #include "domain/DomainCoordinator.h"
 #include "domain/CheckpointRestore.h"
+#include "projections/CatalogueSnapshot.h"
 #include "reco/SelectedRadioLibrary.h"
 #include <QEventLoop>
 #include <QSet>
@@ -432,7 +433,9 @@ struct DuplicateMember {
 };
 
 QVector<DuplicateMember> duplicateMembers(Database &db, const FeatureStore &features,
-                                          qint64 groupId, const QString &pinnedPath, const SelectedRadioLibrary::Files *selected = nullptr)
+                                          qint64 groupId, const QString &pinnedPath,
+                                          const SelectedRadioLibrary::Files *selected = nullptr,
+                                          const SelectedRadioLibrary::SnapshotHandle *snapshot = nullptr)
 {
     QVector<DuplicateMember> members;
     const QStringList paths = features.pathsInGroup(groupId);
@@ -440,7 +443,14 @@ QVector<DuplicateMember> duplicateMembers(Database &db, const FeatureStore &feat
     for (const QString &path : paths) {
         Track track;
         QStringList mediaTags;
-        if (selected) {
+        if (snapshot && snapshot->snapshot && !snapshot->hasBridged) {
+            const QByteArray utf8 = path.toUtf8();
+            const auto idx = snapshot->snapshot->findFirstTrackByPath(
+                std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())));
+            if (!idx) continue;
+            track = snapshot->snapshot->materializeRadioTrack(*idx, snapshot->delta.get());
+            mediaTags = snapshot->snapshot->trackMediaTags(*idx);
+        } else if (selected) {
             const auto file = selected->constFind(path);
             if (file == selected->cend()) continue;
             track = file->track;
@@ -480,45 +490,18 @@ QJsonObject duplicateMemberJson(const DuplicateMember &member)
     };
 }
 
-struct SemanticScore {
-    qint64 groupId = -1;
-    double score = 0.0;
-};
-
 struct SemanticSearchResult {
     qint64 groupId = -1;
     double score = 0.0;
     DuplicateMember member;
 };
 
-double cosineSimilarity(const QVector<float> &left, const QVector<float> &right)
-{
-    if (left.size() != right.size() || left.isEmpty()) {
-        return std::numeric_limits<double>::quiet_NaN();
-    }
-    double dot = 0.0;
-    double leftNorm = 0.0;
-    double rightNorm = 0.0;
-    for (qsizetype i = 0; i < left.size(); ++i) {
-        const double a = left.at(i);
-        const double b = right.at(i);
-        if (!std::isfinite(a) || !std::isfinite(b)) {
-            return std::numeric_limits<double>::quiet_NaN();
-        }
-        dot += a * b;
-        leftNorm += a * a;
-        rightNorm += b * b;
-    }
-    if (!(leftNorm > 0.0) || !(rightNorm > 0.0)) {
-        return std::numeric_limits<double>::quiet_NaN();
-    }
-    return dot / (std::sqrt(leftNorm) * std::sqrt(rightNorm));
-}
-
 DuplicateMember bestCopyForGroup(Database &db, const FeatureStore &features,
-                                 qint64 groupId, const QString &pinnedPath, const SelectedRadioLibrary::Files *files)
+                                 qint64 groupId, const QString &pinnedPath,
+                                 const SelectedRadioLibrary::Files *files,
+                                 const SelectedRadioLibrary::SnapshotHandle *snapshot = nullptr)
 {
-    const QVector<DuplicateMember> members = duplicateMembers(db, features, groupId, pinnedPath, files);
+    const QVector<DuplicateMember> members = duplicateMembers(db, features, groupId, pinnedPath, files, snapshot);
     if (members.isEmpty()) {
         return {};
     }
@@ -543,36 +526,19 @@ QVector<SemanticSearchResult> rankSemanticMatches(const QVector<float> &queryVec
                                                   int limit,
                                                   QString *error,
                                                   const CoreStore *core,
-                                                  const SelectedRadioLibrary::Files &files)
+                                                  const SelectedRadioLibrary::Files &files,
+                                                  const SelectedRadioLibrary::SnapshotHandle *snapshot = nullptr)
 {
-    const QVector<qint64> groupIds = features.contentGroupIds(1);
-    QList<qint64> groupList;
-    groupList.reserve(groupIds.size());
-    for (qint64 groupId : groupIds) {
-        groupList.push_back(groupId);
-    }
-
-    const QHash<qint64, QVector<float>> embeddings = features.embeddingsForGroups(groupList);
-    if (embeddings.isEmpty()) {
+    const int maxCandidates = static_cast<int>(std::max<qsizetype>(static_cast<qsizetype>(limit) * 20, 500));
+    qsizetype embeddingCount = 0;
+    const auto ranked = features.rankSemantic(queryVector, maxCandidates, &embeddingCount);
+    if (embeddingCount == 0) {
         if (error != nullptr) {
             *error = QStringLiteral("features.sqlite has no active embeddings; run muzaiten-features refresh --semantic");
         }
         return {};
     }
-
-    QVector<SemanticScore> scores;
-    scores.reserve(embeddings.size());
-    for (qint64 groupId : groupIds) {
-        const QVector<float> embedding = embeddings.value(groupId);
-        if (embedding.isEmpty() || embedding.size() != queryVector.size()) {
-            continue;
-        }
-        const double score = cosineSimilarity(queryVector, embedding);
-        if (std::isfinite(score)) {
-            scores.push_back({groupId, score});
-        }
-    }
-    if (scores.isEmpty()) {
+    if (ranked.isEmpty()) {
         if (error != nullptr) {
             *error = QStringLiteral("features.sqlite has no embeddings matching query dimension %1")
                          .arg(queryVector.size());
@@ -580,41 +546,40 @@ QVector<SemanticSearchResult> rankSemanticMatches(const QVector<float> &queryVec
         return {};
     }
 
-    std::sort(scores.begin(), scores.end(), [](const SemanticScore &left, const SemanticScore &right) {
-        if (left.score != right.score) {
-            return left.score > right.score;
-        }
-        return left.groupId < right.groupId;
-    });
-
+    const bool useSnapshot = core != nullptr && snapshot != nullptr && snapshot->snapshot != nullptr && !snapshot->hasBridged;
     const QHash<qint64, QString> pins = core ? QHash<qint64, QString>{} : db.contentGroupPins();
     QVector<SemanticSearchResult> results;
-    results.reserve(std::min(static_cast<qsizetype>(limit), scores.size()));
-    // Each candidate group costs several library queries. When the stores
-    // disagree (stale features.sqlite vs pruned library), no candidate ever
-    // matches and an unbounded walk would turn one search into minutes of
-    // full-store probing; a healthy store fills `limit` within the first
-    // few candidates, so the cap only bites in the mismatched case.
-    const qsizetype maxCandidates = std::max<qsizetype>(static_cast<qsizetype>(limit) * 20, 500);
-    qsizetype examined = 0;
-    for (const SemanticScore &score : scores) {
-        if (++examined > maxCandidates) {
-            break;
-        }
-        QString pin = pins.value(score.groupId);
+    results.reserve(std::min(static_cast<qsizetype>(limit), ranked.size()));
+    for (const auto &match : ranked) {
+        QString pin = pins.value(match.groupId);
         if (core) {
-            for (const auto &path : features.pathsInGroup(score.groupId)) {
-                if (SelectedRadioLibrary::flag(*core, files[path].track, RadioAnnotation::ContentPin)) {
+            for (const auto &path : features.pathsInGroup(match.groupId)) {
+                bool pinned = false;
+                if (useSnapshot) {
+                    const QByteArray utf8 = path.toUtf8();
+                    if (const auto idx = snapshot->snapshot->findFirstTrackByPath(
+                            std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())))) {
+                        bool never = false, noLearn = false;
+                        snapshot->snapshot->resolveRadioFlags(*idx, snapshot->delta.get(), never, noLearn, pinned);
+                    }
+                } else {
+                    const auto it = files.constFind(path);
+                    pinned = (it != files.cend() && it->contentPin);
+                }
+                if (pinned) {
                     pin = path;
                     break;
                 }
             }
         }
-        const DuplicateMember member = bestCopyForGroup(db, features, score.groupId, pin, core ? &files : nullptr);
+        const DuplicateMember member = bestCopyForGroup(
+            db, features, match.groupId, pin,
+            (core && !useSnapshot) ? &files : nullptr,
+            useSnapshot ? snapshot : nullptr);
         if (member.track.path.isEmpty()) {
             continue;
         }
-        results.push_back({score.groupId, score.score, member});
+        results.push_back({match.groupId, match.score, member});
         if (results.size() >= limit) {
             break;
         }
@@ -1777,16 +1742,24 @@ int runSemanticSearch(QStringList arguments, bool json)
     Database db(QStringLiteral("muzaitenctl-semantic-search-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
     if (!(selected ? db.openReadOnly(library.path()) : db.open(library.path()))) return fail(db.lastError());
     std::optional<CoreStore> core;
+    SelectedRadioLibrary::SnapshotHandle snapHandle;
     SelectedRadioLibrary::Files files;
     std::unique_ptr<FeatureStore> selectedFeatures;
     if (selected) {
         auto snapshot = CoreStore::open(*selected);
         if (!snapshot) return fail(QString::fromStdString(snapshot.error().detail));
         core.emplace(std::move(*snapshot));
-        auto available = SelectedRadioLibrary::read(*core, db);
-        if (!available) return fail(QString::fromStdString(available.error().detail));
-        files = std::move(*available);
-        selectedFeatures = SelectedRadioLibrary::analysis(rawFeatures, files);
+        auto handle = SelectedRadioLibrary::openSnapshot(*core, db, *selected, /*allowCompile=*/true);
+        if (!handle) return fail(QString::fromStdString(handle.error().detail));
+        snapHandle = std::move(*handle);
+        if (snapHandle.snapshot && !snapHandle.hasBridged) {
+            selectedFeatures = SelectedRadioLibrary::analysis(rawFeatures, *snapHandle.snapshot);
+        } else {
+            auto available = SelectedRadioLibrary::read(*core, db, &*selected);
+            if (!available) return fail(QString::fromStdString(available.error().detail));
+            files = std::move(*available);
+            selectedFeatures = SelectedRadioLibrary::analysis(rawFeatures, files);
+        }
         if (!selectedFeatures->activeSemanticGeneration().valid() || !selectedFeatures->hasUsableEmbedding())
             return fail(QStringLiteral("No qualified audio embeddings are available for the selected library"));
     }
@@ -1848,7 +1821,7 @@ int runSemanticSearch(QStringList arguments, bool json)
 
     QString rankError;
     const QVector<SemanticSearchResult> results = rankSemanticMatches(queryVector, features, db, limit, &rankError,
-        core ? &*core : nullptr, files);
+        core ? &*core : nullptr, files, core ? &snapHandle : nullptr);
     if (results.isEmpty() && !rankError.isEmpty()) {
         return fail(rankError);
     }
@@ -2035,7 +2008,7 @@ int runDuplicateGroups(QStringList arguments, bool json)
         auto snapshot = CoreStore::open(*selected);
         if (!snapshot) return fail(QString::fromStdString(snapshot.error().detail));
         core = std::move(*snapshot);
-        auto read = SelectedRadioLibrary::read(*core, db);
+        auto read = SelectedRadioLibrary::read(*core, db, &*selected);
         if (!read) return fail(QString::fromStdString(read.error().detail));
         files = std::move(*read);
     } else {
@@ -2051,7 +2024,7 @@ int runDuplicateGroups(QStringList arguments, bool json)
             for (const auto &path : analysis.pathsInGroup(groupId)) {
                 const auto file = files.constFind(path);
                 if (file != files.cend() && (pinnedPath.isEmpty() || path < pinnedPath)
-                    && SelectedRadioLibrary::flag(*core, file->track, RadioAnnotation::ContentPin))
+                    && file->contentPin)
                     pinnedPath = path;
             }
         }

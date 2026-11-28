@@ -26,6 +26,8 @@
 
 namespace muzaiten::projections {
 
+class CatalogueSnapshot;
+
 inline constexpr std::array<char, 8> kHistoryAffinityMagic = {'M', 'Z', 'T', 'H', 'I', 'S', 'T', '\0'};
 inline constexpr std::uint32_t kHistoryAffinityFormatVersion = 1;
 
@@ -174,6 +176,16 @@ public:
         const QSet<QString> &noLearnPaths,
         const HistoryAffinityDelta *delta = nullptr) const;
 
+    // Zero-materialization resolver directly over a mapped CatalogueSnapshot.
+    // Avoids building full library QMap/unordered_map structures when resolving
+    // affinities for Radio start.
+    QHash<QString, TrackScorer::Affinity> resolveForCatalogue(
+        const CatalogueSnapshot &catalogue,
+        const QHash<QString, QString> &songKeys,
+        const QSet<QString> &noLearnPaths,
+        const std::map<std::string, std::string, std::less<>> *sameAsAliases = nullptr,
+        const HistoryAffinityDelta *delta = nullptr) const;
+
 private:
     HistoryAffinitySnapshot() = default;
 
@@ -210,6 +222,7 @@ public:
 
 struct HistoryAffinityCompileResult {
     bool ok = false;
+    bool fromCache = false;
     std::string stamp;
     QString error;
     std::shared_ptr<const HistoryAffinitySnapshot> snapshot;

@@ -1276,6 +1276,7 @@ target_link_libraries(muzaiten_ui_dialogs PUBLIC
         muzaiten_playback
         muzaiten_playlist
         muzaiten_reco
+        muzaiten_search
         Qt6::Concurrent
 )
 

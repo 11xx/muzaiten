@@ -16,6 +16,8 @@
 #include "reco/RadioHistory.h"
 #include "reco/WeightLearnerData.h"
 #include "musicdata/RecordShape.h"
+#include "projections/CatalogueSnapshot.h"
+#include "projections/HistoryAffinityProjection.h"
 #include "reco/RadioSession.h"
 #include "runtime/LocalCatalogue.h"
 #include "scrobble/ListenHistoryStore.h"
@@ -152,6 +154,11 @@ struct RadioSources::Selected {
     std::shared_ptr<const muzaiten::domain::HistoryPath> path;
     muzaiten::domain::CoreResult<muzaiten::domain::CoreStore> core;
     std::shared_ptr<const QHash<qint64, QStringList>> groupPeers;
+    bool snapshotAttempted = false;
+    bool snapshotCompiled = false;
+    bool hasBridged = false;
+    std::shared_ptr<const muzaiten::projections::CatalogueSnapshot> snapshot;
+    std::shared_ptr<muzaiten::projections::CatalogueDelta> snapshotDelta;
     std::optional<SelectedRadioLibrary::Files> files;
     QHash<QString, std::optional<SelectedRadioLibrary::File>> pointFiles;
     std::unique_ptr<FeatureStore> analysis;
@@ -195,12 +202,48 @@ qint64 RadioSources::revision() const
     return revision ? revision->revision : -1;
 }
 
+namespace {
+bool isSnapshotRadioTrack(const muzaiten::projections::PackedTrack &tr) noexcept
+{
+    using namespace muzaiten::projections;
+    return !(tr.flags & TrackFlagMpd)
+        && (tr.flags & TrackFlagSupportedAudio)
+        && !(tr.flags & TrackFlagHasScanError)
+        && (tr.flags & TrackFlagHasLocalFile)
+        && (tr.flags & TrackFlagHasLocalCatalogue);
+}
+} // namespace
+
+bool RadioSources::ensureCatalogueSnapshot(bool allowCompile) const
+{
+    if (!m_selected || !m_selected->core || !m_library) return false;
+    if (m_selected->snapshot && (!allowCompile || m_selected->snapshotCompiled)) {
+        return !m_selected->hasBridged;
+    }
+    if (m_selected->snapshotAttempted && (!allowCompile || m_selected->snapshotCompiled)) {
+        return m_selected->snapshot != nullptr && !m_selected->hasBridged;
+    }
+    m_selected->snapshotAttempted = true;
+    if (allowCompile) m_selected->snapshotCompiled = true;
+    auto handle = SelectedRadioLibrary::openSnapshot(
+        *m_selected->core, *m_library, m_selected->path->corePath(), allowCompile);
+    if (!handle) {
+        m_selected->readError = QString::fromStdString(handle.error().detail);
+        return false;
+    }
+    m_selected->snapshot = std::move(handle->snapshot);
+    m_selected->snapshotDelta = std::move(handle->delta);
+    m_selected->hasBridged = handle->hasBridged;
+    return m_selected->snapshot != nullptr && !m_selected->hasBridged;
+}
+
 const SelectedRadioLibrary::Files &RadioSources::localFiles() const
 {
     if (!m_selected->files) {
         m_selected->files.emplace();
         if (m_selected->core && m_library) {
-            const auto files = SelectedRadioLibrary::read(*m_selected->core, *m_library);
+            const auto corePath = m_selected->path->corePath();
+            const auto files = SelectedRadioLibrary::read(*m_selected->core, *m_library, &corePath);
             if (files) *m_selected->files = std::move(*files);
             else m_selected->readError = QString::fromStdString(files.error().detail);
         }
@@ -219,6 +262,22 @@ const SelectedRadioLibrary::File *RadioSources::localFile(const QString &path) c
     if (cached != m_selected->pointFiles.cend()) {
         return cached.value() ? &(*cached.value()) : nullptr;
     }
+    if (ensureCatalogueSnapshot(/*allowCompile=*/false) || m_selected->snapshot) {
+        const auto &snap = *m_selected->snapshot;
+        const QByteArray utf8 = path.toUtf8();
+        if (const auto idx = snap.findFirstTrackByPath(
+                std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())));
+            idx && isSnapshotRadioTrack(snap.tracks()[*idx])) {
+            const auto *delta = m_selected->snapshotDelta.get();
+            SelectedRadioLibrary::File file;
+            file.track = snap.materializeRadioTrack(*idx, delta);
+            file.foldedGenres = snap.trackFoldedGenres(*idx);
+            file.media = snap.trackMediaTags(*idx);
+            snap.resolveRadioFlags(*idx, delta, file.neverRadio, file.noLearn, file.contentPin);
+            const auto inserted = m_selected->pointFiles.insert(path, std::move(file));
+            return &(*inserted.value());
+        }
+    }
     std::optional<SelectedRadioLibrary::File> loaded;
     if (m_selected->core && m_library) {
         auto result = SelectedRadioLibrary::readFile(*m_selected->core, *m_library, path);
@@ -232,7 +291,13 @@ const SelectedRadioLibrary::File *RadioSources::localFile(const QString &path) c
 const FeatureStore *RadioSources::features() const
 {
     if (!m_selected || !m_features) return m_features;
-    if (!m_selected->analysis) m_selected->analysis = SelectedRadioLibrary::analysis(*m_features, localFiles());
+    if (!m_selected->analysis) {
+        if (ensureCatalogueSnapshot(/*allowCompile=*/true)) {
+            m_selected->analysis = SelectedRadioLibrary::analysis(*m_features, *m_selected->snapshot);
+        } else {
+            m_selected->analysis = SelectedRadioLibrary::analysis(*m_features, localFiles());
+        }
+    }
     return m_selected->analysis.get();
 }
 
@@ -255,6 +320,29 @@ QVector<Track> RadioSources::randomTracks(int count, const QSet<QString> &exclud
 {
     if (!m_selected) return m_library ? m_library->randomTracks(count, excludePaths) : QVector<Track>{};
     if (count <= 0) return {};
+    if (ensureCatalogueSnapshot(/*allowCompile=*/true)) {
+        const auto &snap = *m_selected->snapshot;
+        const auto *delta = m_selected->snapshotDelta.get();
+        const auto tracksSpan = snap.tracks();
+        std::vector<std::uint32_t> indices;
+        indices.reserve(tracksSpan.size());
+        for (std::size_t i = 0; i < tracksSpan.size(); ++i) {
+            const auto &tr = tracksSpan[i];
+            if (!isSnapshotRadioTrack(tr)) continue;
+            if (i > 0 && tr.path == tracksSpan[i - 1].path) continue;
+            if (!excludePaths.isEmpty() && excludePaths.contains(snap.qstring(tr.path))) continue;
+            indices.push_back(static_cast<std::uint32_t>(i));
+        }
+        auto *rng = QRandomGenerator::global();
+        std::shuffle(indices.begin(), indices.end(), *rng);
+        const std::size_t take = std::min<std::size_t>(static_cast<std::size_t>(count), indices.size());
+        QVector<Track> tracks;
+        tracks.reserve(static_cast<qsizetype>(take));
+        for (std::size_t i = 0; i < take; ++i) {
+            tracks.push_back(snap.materializeRadioTrack(indices[i], delta));
+        }
+        return tracks;
+    }
     QStringList paths;
     const auto &files = localFiles();
     for (auto it = files.cbegin(); it != files.cend(); ++it)
@@ -270,6 +358,25 @@ QVector<Track> RadioSources::randomTracks(int count, const QSet<QString> &exclud
 QVector<Track> RadioSources::tracksForArtist(const QString &artist) const
 {
     if (!m_selected) return m_library ? m_library->tracksForArtist(artist) : QVector<Track>{};
+    if (ensureCatalogueSnapshot(/*allowCompile=*/true)) {
+        const auto &snap = *m_selected->snapshot;
+        const auto *delta = m_selected->snapshotDelta.get();
+        const auto tracksSpan = snap.tracks();
+        const QByteArray artistUtf8 = artist.toUtf8();
+        const std::string_view artistSv(artistUtf8.constData(), static_cast<std::size_t>(artistUtf8.size()));
+        QVector<Track> tracks;
+        for (std::size_t i = 0; i < tracksSpan.size(); ++i) {
+            const auto &tr = tracksSpan[i];
+            if (!isSnapshotRadioTrack(tr)) continue;
+            if (i > 0 && tr.path == tracksSpan[i - 1].path) continue;
+            const auto ref = (tr.flags & muzaiten::projections::TrackFlagHasRadioSummary)
+                ? tr.fileAlbumArtist : tr.albumArtistName;
+            if (snap.string(ref) == artistSv) {
+                tracks.push_back(snap.materializeRadioTrack(static_cast<std::uint32_t>(i), delta));
+            }
+        }
+        return tracks;
+    }
     QVector<Track> tracks;
     for (const auto &file : localFiles())
         if (file.track.albumArtistName == artist) tracks.push_back(file.track);
@@ -279,6 +386,38 @@ QVector<Track> RadioSources::tracksForArtist(const QString &artist) const
 QVector<QPair<QString, int>> RadioSources::genreCountsForArtist(const QString &artist) const
 {
     if (!m_selected) return m_library ? m_library->genreCountsForArtist(artist) : QVector<QPair<QString, int>>{};
+    if (ensureCatalogueSnapshot(/*allowCompile=*/true)) {
+        const auto &snap = *m_selected->snapshot;
+        const auto tracksSpan = snap.tracks();
+        const auto genreTable = snap.genreTable();
+        const auto trackGenres = snap.trackGenres();
+        const QByteArray artistUtf8 = artist.toUtf8();
+        const std::string_view artistSv(artistUtf8.constData(), static_cast<std::size_t>(artistUtf8.size()));
+        std::vector<int> counts(genreTable.size(), 0);
+        for (std::size_t i = 0; i < tracksSpan.size(); ++i) {
+            const auto &tr = tracksSpan[i];
+            if (!isSnapshotRadioTrack(tr)) continue;
+            if (i > 0 && tr.path == tracksSpan[i - 1].path) continue;
+            const auto ref = (tr.flags & muzaiten::projections::TrackFlagHasRadioSummary)
+                ? tr.fileAlbumArtist : tr.albumArtistName;
+            if (snap.string(ref) != artistSv) continue;
+            if (tr.genresOff <= trackGenres.size() && tr.genresLen <= trackGenres.size() - tr.genresOff) {
+                for (std::uint32_t g = 0; g < tr.genresLen; ++g) {
+                    const std::uint16_t gid = trackGenres[tr.genresOff + g];
+                    if (gid < counts.size()) ++counts[gid];
+                }
+            }
+        }
+        QMap<QString, int> ordered;
+        for (std::size_t gid = 0; gid < counts.size(); ++gid) {
+            if (counts[gid] > 0) ordered[snap.qstring(genreTable[gid])] += counts[gid];
+        }
+        QVector<QPair<QString, int>> result;
+        result.reserve(ordered.size());
+        for (auto it = ordered.cbegin(); it != ordered.cend(); ++it) result.push_back({it.key(), it.value()});
+        std::stable_sort(result.begin(), result.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+        return result;
+    }
     QMap<QString, int> counts;
     for (const auto &file : localFiles())
         if (file.track.albumArtistName == artist)
@@ -300,32 +439,144 @@ auto radioKey(Database::TrackFlag flag)
 bool RadioSources::trackFlag(const QString &path, Database::TrackFlag flag) const
 {
     if (!m_selected) return m_library && m_library->trackFlag(path, flag);
-    return m_selected->core && SelectedRadioLibrary::flag(*m_selected->core, trackForPath(path), radioKey(flag));
+    const auto *entry = localFile(path);
+    if (!entry) return false;
+    return flag == Database::TrackFlag::NeverRadio ? entry->neverRadio : entry->noLearn;
 }
 
 bool RadioSources::trackFlag(const Track &track, Database::TrackFlag flag) const
 {
     if (!m_selected) return m_library && m_library->trackFlag(track.path, flag);
     if (!m_selected->core) return false;
+    if (const auto *entry = localFile(track.path)) {
+        return flag == Database::TrackFlag::NeverRadio ? entry->neverRadio : entry->noLearn;
+    }
     if (track.localFile && track.localCatalogue && !track.localCatalogue->observedRecording.isEmpty()) {
         return SelectedRadioLibrary::flag(*m_selected->core, track, radioKey(flag));
     }
-    return trackFlag(track.path, flag);
+    return false;
 }
 
 QSet<QString> RadioSources::flaggedPaths(Database::TrackFlag flag) const
 {
     if (!m_selected) return m_library ? m_library->flaggedPaths(flag) : QSet<QString>{};
     QSet<QString> paths;
-    if (m_selected->core)
-        for (const auto &file : localFiles())
-            if (SelectedRadioLibrary::flag(*m_selected->core, file.track, radioKey(flag))) paths.insert(file.track.path);
+    if (ensureCatalogueSnapshot(/*allowCompile=*/true)) {
+        const auto &snap = *m_selected->snapshot;
+        const auto *delta = m_selected->snapshotDelta.get();
+        const bool checkNever = (flag == Database::TrackFlag::NeverRadio);
+        const auto tracksSpan = snap.tracks();
+        const bool hasDelta = delta != nullptr && !delta->isEmpty();
+        const std::uint32_t bit = checkNever
+            ? muzaiten::projections::TrackFlagObservedNeverRadio
+            : muzaiten::projections::TrackFlagObservedNoLearn;
+        for (std::size_t i = 0; i < tracksSpan.size(); ++i) {
+            const auto &tr = tracksSpan[i];
+            if (!isSnapshotRadioTrack(tr)) continue;
+            if (i > 0 && tr.path == tracksSpan[i - 1].path) continue;
+            if (!hasDelta) {
+                if (tr.flags & bit) paths.insert(snap.qstring(tr.path));
+            } else {
+                bool never = false, noLearn = false, pin = false;
+                snap.resolveRadioFlags(static_cast<std::uint32_t>(i), delta, never, noLearn, pin);
+                if (checkNever ? never : noLearn) paths.insert(snap.qstring(tr.path));
+            }
+        }
+        return paths;
+    }
+    const bool checkNever = (flag == Database::TrackFlag::NeverRadio);
+    for (const auto &file : localFiles()) {
+        if (checkNever ? file.neverRadio : file.noLearn) paths.insert(file.track.path);
+    }
     return paths;
 }
 
 QVector<RadioCandidateRow> RadioSources::localCandidateRows(int limit, const QStringList &paths,
     const QStringList &genres, const QHash<QString, QString> &aliases, const QSet<QString> &ignored) const
 {
+    if (ensureCatalogueSnapshot(/*allowCompile=*/true)) {
+        const auto &snap = *m_selected->snapshot;
+        const auto *delta = m_selected->snapshotDelta.get();
+        const auto tracksSpan = snap.tracks();
+        QVector<RadioCandidateRow> rows;
+        if (!paths.isEmpty()) {
+            rows.reserve(paths.size());
+            for (const auto &path : paths) {
+                const QByteArray utf8 = path.toUtf8();
+                if (const auto idx = snap.findFirstTrackByPath(
+                        std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())));
+                    idx && isSnapshotRadioTrack(tracksSpan[*idx])) {
+                    rows.push_back(SelectedRadioLibrary::candidateRow(snap, *idx, delta));
+                }
+            }
+            return rows;
+        }
+
+        std::vector<std::uint8_t> targetGenreIds;
+        if (!genres.isEmpty()) {
+            QSet<QString> targets;
+            for (const auto &genre : genres) {
+                const auto canonical = GenreTags::canonical(genre, aliases);
+                if (!canonical.isEmpty() && !ignored.contains(canonical)) targets.insert(canonical);
+            }
+            if (targets.isEmpty()) return rows;
+            const auto table = snap.genreTable();
+            targetGenreIds.assign(table.size(), 0);
+            bool anyMatch = false;
+            for (std::size_t gid = 0; gid < table.size(); ++gid) {
+                const QString canonical = GenreTags::canonical(snap.qstring(table[gid]), aliases);
+                if (targets.contains(canonical)) {
+                    targetGenreIds[gid] = 1;
+                    anyMatch = true;
+                }
+            }
+            if (!anyMatch) return rows;
+        }
+
+        const auto trackGenres = snap.trackGenres();
+        std::vector<std::uint32_t> matched;
+        matched.reserve(genres.isEmpty() ? tracksSpan.size() : std::min<std::size_t>(tracksSpan.size(), 4096));
+        for (std::size_t i = 0; i < tracksSpan.size(); ++i) {
+            const auto &tr = tracksSpan[i];
+            if (!isSnapshotRadioTrack(tr)) continue;
+            if (i > 0 && tr.path == tracksSpan[i - 1].path) continue;
+            if (!genres.isEmpty()) {
+                bool hit = false;
+                if (tr.genresOff <= trackGenres.size() && tr.genresLen <= trackGenres.size() - tr.genresOff) {
+                    for (std::uint32_t g = 0; g < tr.genresLen; ++g) {
+                        const std::uint16_t gid = trackGenres[tr.genresOff + g];
+                        if (gid < targetGenreIds.size() && targetGenreIds[gid]) {
+                            hit = true;
+                            break;
+                        }
+                    }
+                }
+                if (!hit) continue;
+            }
+            matched.push_back(static_cast<std::uint32_t>(i));
+        }
+
+        if (limit > 0 && matched.size() > static_cast<std::size_t>(limit)) {
+            if (genres.isEmpty()) {
+                std::shuffle(matched.begin(), matched.end(), *QRandomGenerator::global());
+            } else {
+                std::sort(matched.begin(), matched.end(), [&](std::uint32_t a, std::uint32_t b) {
+                    return snap.string(tracksSpan[a].path) < snap.string(tracksSpan[b].path);
+                });
+            }
+            matched.resize(static_cast<std::size_t>(limit));
+        } else {
+            std::sort(matched.begin(), matched.end(), [&](std::uint32_t a, std::uint32_t b) {
+                return snap.string(tracksSpan[a].path) < snap.string(tracksSpan[b].path);
+            });
+        }
+        rows.reserve(static_cast<qsizetype>(matched.size()));
+        for (const std::uint32_t idx : matched) {
+            rows.push_back(SelectedRadioLibrary::candidateRow(snap, idx, delta));
+        }
+        return rows;
+    }
+
     QVector<RadioCandidateRow> rows;
     const auto &files = localFiles();
     if (!paths.isEmpty()) {
@@ -377,6 +628,31 @@ QHash<QString, QString> RadioSources::resolvedSongKeys() const
         return resolved;
     }
 
+    const auto *store = features();
+    if (m_selected && ensureCatalogueSnapshot(/*allowCompile=*/true)) {
+        const auto &snap = *m_selected->snapshot;
+        const auto tracksSpan = snap.tracks();
+        const QHash<QString, qint64> contentGroups = store ? store->contentGroupsForSongIdentity() : QHash<QString, qint64>{};
+        QList<SongIdentity::TrackIdentity> identities;
+        identities.reserve(static_cast<qsizetype>(tracksSpan.size()));
+        for (std::size_t i = 0; i < tracksSpan.size(); ++i) {
+            const auto &tr = tracksSpan[i];
+            if (!isSnapshotRadioTrack(tr)) continue;
+            if (i > 0 && tr.path == tracksSpan[i - 1].path) continue;
+            const QString path = snap.qstring(tr.path);
+            const auto titleRef = (tr.flags & muzaiten::projections::TrackFlagHasRadioSummary)
+                ? tr.fileTitle : tr.title;
+            identities.push_back({
+                path,
+                snap.qstring(tr.artistName),
+                snap.qstring(titleRef),
+                snap.qstring(tr.mbRecordingId),
+                contentGroups.value(path, -1),
+            });
+        }
+        return SongIdentity::resolvedSongKeys(identities);
+    }
+
     auto rows = decltype(m_library->trackMatchRows()){};
     if (m_selected) {
         for (const auto &file : localFiles()) {
@@ -386,17 +662,8 @@ QHash<QString, QString> RadioSources::resolvedSongKeys() const
     } else {
         rows = m_library->trackMatchRows();
     }
-    QStringList paths;
-    paths.reserve(rows.size());
-    for (const auto &[path, artist, title, recordingMbid] : rows) {
-        Q_UNUSED(artist);
-        Q_UNUSED(title);
-        Q_UNUSED(recordingMbid);
-        paths.push_back(path);
-    }
 
-    const auto *store = features();
-    const QHash<QString, qint64> contentGroups = store ? store->contentGroupsForPaths(paths) : QHash<QString, qint64>{};
+    const QHash<QString, qint64> contentGroups = store ? store->contentGroupsForSongIdentity() : QHash<QString, qint64>{};
 
     QList<SongIdentity::TrackIdentity> identities;
     identities.reserve(rows.size());
@@ -647,9 +914,34 @@ QHash<QString, double> RadioSources::genreIdf(const QHash<QString, QString> &gen
     int taggedTrackTotal = 0;
     QHash<QString, int> genreDf;
     if (m_selected) {
-        for (const auto &file : localFiles()) {
-            if (!file.foldedGenres.isEmpty()) ++taggedTrackTotal;
-            for (const auto &genre : file.foldedGenres) ++genreDf[genre];
+        if (ensureCatalogueSnapshot(/*allowCompile=*/true)) {
+            const auto &snap = *m_selected->snapshot;
+            const auto tracksSpan = snap.tracks();
+            const auto genreTable = snap.genreTable();
+            const auto trackGenres = snap.trackGenres();
+            std::vector<int> counts(genreTable.size(), 0);
+            for (std::size_t i = 0; i < tracksSpan.size(); ++i) {
+                const auto &tr = tracksSpan[i];
+                if (!isSnapshotRadioTrack(tr)) continue;
+                if (i > 0 && tr.path == tracksSpan[i - 1].path) continue;
+                if (tr.genresLen == 0) continue;
+                ++taggedTrackTotal;
+                if (tr.genresOff <= trackGenres.size() && tr.genresLen <= trackGenres.size() - tr.genresOff) {
+                    for (std::uint32_t g = 0; g < tr.genresLen; ++g) {
+                        const std::uint16_t gid = trackGenres[tr.genresOff + g];
+                        if (gid < counts.size()) ++counts[gid];
+                    }
+                }
+            }
+            genreDf.reserve(static_cast<qsizetype>(counts.size()));
+            for (std::size_t gid = 0; gid < counts.size(); ++gid) {
+                if (counts[gid] > 0) genreDf[snap.qstring(genreTable[gid])] += counts[gid];
+            }
+        } else {
+            for (const auto &file : localFiles()) {
+                if (!file.foldedGenres.isEmpty()) ++taggedTrackTotal;
+                for (const auto &genre : file.foldedGenres) ++genreDf[genre];
+            }
         }
     } else {
         genreDf = m_library->genreTrackCounts(&taggedTrackTotal);
@@ -696,142 +988,59 @@ QHash<QString, TrackScorer::Affinity> RadioSources::localAffinities(
     const QHash<QString, QString> &keys, const QSet<QString> &noLearn) const
 {
     using namespace muzaiten::domain;
-    using namespace muzaiten::musicdata;
-    QHash<QString, TrackScorer::Affinity> result;
-    auto history = HistoryStore::open(*m_selected->path);
-    if (!history) {
-        m_selected->readError = QString::fromStdString(history.error().detail);
-        return result;
-    }
-    if (!m_selected->core) return result;
-    const auto text = [](const Value &value, std::string_view key) {
-        const auto field = textMember(value, key);
-        return QString::fromUtf8(field.data(), field.size());
-    };
-    const auto number = [](const Value *value) -> qint64 {
-        const auto *n = value ? std::get_if<std::uint64_t>(&value->data) : nullptr;
-        return n && std::in_range<qint64>(*n) ? static_cast<qint64>(*n) : 0;
-    };
+    using namespace muzaiten::projections;
+    if (!m_selected || !m_selected->core) return {};
 
-    QHash<QString, QString> canonicals, filePaths;
-    QHash<QString, QStringList> byRecording;
-    auto canonical = [&](const QString &recording) {
-        if (recording.isEmpty()) return QString{};
-        auto it = canonicals.constFind(recording);
-        if (it != canonicals.cend()) return it.value();
-        const auto group = m_selected->core->canonical(AliasRelation::SameAs, recording.toStdString());
-        if (!group) return recording;
-        const auto id = QString::fromStdString(group->canonical);
-        for (const auto &member : group->members) canonicals.insert(QString::fromStdString(member), id);
-        return id;
+    // Fast path: shared mmap history-affinity.idx + live HistoryAffinityDelta.
+    // On warm hits, history.sqlite is never opened and zero CBOR listen payloads
+    // are decoded.
+    const auto compiled = openOrCompileHistoryAffinity(*m_selected->path, *m_selected->core);
+    if (!compiled.ok) {
+        m_selected->readError = compiled.error;
+        return {};
+    }
+
+    const QString projPath = historyAffinityProjectionPath(*m_selected->path);
+    const auto liveDelta = compiled.fromCache ? HistoryAffinityRegistry::deltaFor(projPath) : nullptr;
+    const HistoryAffinityDelta *deltaPtr = (liveDelta && !liveDelta->isEmpty()) ? liveDelta.get() : nullptr;
+
+    if (compiled.snapshot && ensureCatalogueSnapshot(/*allowCompile=*/true)) {
+        const auto aliases = m_selected->core->allRecordingAliases();
+        const auto *aliasMap = (aliases && !aliases->empty()) ? &*aliases : nullptr;
+        return compiled.snapshot->resolveForCatalogue(
+            *m_selected->snapshot, keys, noLearn, aliasMap, deltaPtr);
+    }
+
+    // Fallback when bridged files are present or mmap is disabled: resolve via
+    // AffinityTrackTarget descriptors built from localFiles().
+    const auto aliases = m_selected->core->allRecordingAliases();
+    const auto canonicalOf = [&](const QString &rec) -> QString {
+        if (rec.isEmpty() || !aliases || aliases->empty()) return rec;
+        const auto it = aliases->find(rec.toStdString());
+        return it == aliases->end() ? rec : QString::fromStdString(it->second);
     };
     const auto &files = localFiles();
+    std::vector<AffinityTrackTarget> targets;
+    targets.reserve(static_cast<std::size_t>(files.size()));
     for (const auto &file : files) {
         const auto &track = file.track;
+        if (!track.localCatalogue || !track.localFile) continue;
         const auto &identity = *track.localCatalogue;
-        filePaths.insert(track.localFile->id, track.path);
-        const QString observed = canonical(identity.observedRecording);
-        const QString accepted = canonical(identity.recording);
-        byRecording[observed].push_back(track.path);
-        if (accepted != observed) byRecording[accepted].push_back(track.path);
-    }
-
-    struct Cutoff {
-        qint64 play = std::numeric_limits<qint64>::min();
-        qint64 imported = std::numeric_limits<qint64>::min();
-    };
-    QHash<QString, Cutoff> byPathCutoff, byRecordingCutoff;
-    const auto forgot = RadioHistory::visitRuntime(*history, "org.muzaiten.forget-behavior/1", [&](const QJsonObject &body) {
-        const auto timestamp = body.value(QStringLiteral("occurred_at")).toInteger();
-        const bool imported = body.value(QStringLiteral("include_imported")).toBool();
-        const auto update = [&](Cutoff &cutoff) {
-            cutoff.play = std::max(cutoff.play, timestamp);
-            if (imported) cutoff.imported = std::max(cutoff.imported, timestamp);
-        };
-        for (const auto &path : body.value(QStringLiteral("paths")).toArray())
-            if (path.isString()) update(byPathCutoff[path.toString()]);
-        for (const auto &field : {QStringLiteral("recording"), QStringLiteral("observed_recording")}) {
-            const auto recording = canonical(body.value(field).toString());
-            if (!recording.isEmpty()) update(byRecordingCutoff[recording]);
-        }
-    });
-
-    // A qualified file or runtime path supplies the provenance for a
-    // per-file exclusion. Recording-only evidence contributes once per song.
-    const auto assign = [&](QString path, const QString &file, const QString &recording, qint64 at,
-        bool play, bool imported, const auto &add) {
-        if (!file.isEmpty()) path = filePaths.value(file);
-        auto subject = canonical(recording);
-        if (subject.isEmpty()) {
-            const auto direct = files.constFind(path);
-            if (direct != files.cend()) subject = canonical(direct->track.localCatalogue->observedRecording);
-        }
-        const auto eligible = [&](const QString &candidate) {
-            if (noLearn.contains(candidate) || !files.contains(candidate)) return false;
-            const auto cutoff = byPathCutoff.value(candidate);
-            const auto groupCutoff = byRecordingCutoff.value(subject);
-            if (play) return at > std::max(cutoff.play, groupCutoff.play);
-            if (imported) return at > std::max(cutoff.imported, groupCutoff.imported);
-            return true;
-        };
-        if (files.contains(path)) {
-            if (eligible(path)) add(result[path]);
-            return;
-        }
-        if ((play && at <= byPathCutoff.value(path).play)
-            || (imported && at <= byPathCutoff.value(path).imported)) return;
-        QSet<QString> seenSongs;
-        for (const auto &candidate : byRecording.value(subject)) {
-            const auto key = keys.value(candidate, candidate);
-            if (eligible(candidate) && !seenSongs.contains(key)) {
-                seenSongs.insert(key);
-                add(result[candidate]);
-            }
-        }
-    };
-
-    const auto plays = RadioHistory::visitPlays(*history, [&](const RadioHistory::Play &event) {
-        assign(event.path, event.file, event.recording, event.started, true, false, [&](auto &row) {
-            ++row.playEvents;
-            row.finished += event.outcome == QLatin1String("finished");
-            row.skipped += WeightLearnerData::isEarlySkip(event.outcome, event.playedMs, event.durationMs);
-            row.lastPlayedAtSecs = std::max(row.lastPlayedAtSecs, event.started);
+        targets.push_back({
+            track.path,
+            track.localFile->id,
+            canonicalOf(identity.recording),
+            canonicalOf(identity.observedRecording),
+            keys.value(track.path, track.path),
         });
-    });
-    const auto listens = history->visitRadioListens([&](const Value &listen, std::string_view lineage) {
-        if (lineage == "bridge") {
-            const auto rows = history->evidenceFor(textMember(listen, "id"), "org.muzaiten.native-row/1", 1);
-            if (!rows || rows->empty()) return;
-            const auto native = decodeRecord(rows->front().body);
-            const auto *value = member(native, "value");
-            if (!value || textMember(*value, "table") != "listens") return;
-        }
-        const auto *source = member(listen, "source");
-        const auto *when = member(listen, "at");
-        const auto milliseconds = when ? number(member(*when, "utc")) : 0;
-        const auto at = milliseconds / 1000 + (milliseconds % 1000 != 0);
-        assign({}, source ? text(*source, "file") : QString{}, text(listen, "recording"), at,
-            false, lineage == "imported", [](auto &row) { ++row.listenCount; });
-    });
-    const auto baselines = history->visitRadioEvidence("aggregate-count/1", [&](const Value &evidence) {
-        const auto *value = member(evidence, "value");
-        if (!value) return;
-        auto recording = text(*value, "recording");
-        const auto subject = text(evidence, "subject");
-        if (recording.isEmpty() && subject.startsWith(QLatin1String("recording_"))) recording = subject;
-        const auto count = static_cast<int>(std::min<qint64>(number(member(*value, "count")), std::numeric_limits<int>::max()));
-        const auto *source = member(*value, "source");
-        assign({}, source ? text(*source, "file") : QString{}, recording, 0, false, false, [&](auto &row) {
-            row.baselineMax = std::max(row.baselineMax, count);
-        });
-    });
-    for (const auto *read : {&forgot, &plays, &listens, &baselines}) {
-        if (!*read) {
-            m_selected->readError = QString::fromStdString(read->error().detail);
-            return {};
-        }
     }
-    return result;
+    if (compiled.snapshot) {
+        return compiled.snapshot->resolveForLibrary(targets, noLearn, deltaPtr);
+    }
+    if (compiled.fallback) {
+        return resolveHistoryAffinityFallback(*compiled.fallback, targets, noLearn, deltaPtr);
+    }
+    return {};
 }
 
 Track RadioSources::bestCopyForPick(const Track &track, const QSet<QString> &blockedPaths) const
@@ -841,8 +1050,7 @@ Track RadioSources::bestCopyForPick(const Track &track, const QSet<QString> &blo
         const auto available = [&](const QString &path) {
             const auto *entry = localFile(path);
             return entry != nullptr && !blockedPaths.contains(path)
-                && !SelectedRadioLibrary::flag(*m_selected->core, entry->track,
-                                               SelectedRadioLibrary::RadioAnnotation::NeverRadio)
+                && !entry->neverRadio
                 && QFileInfo(path).isFile();
         };
         const auto best = [&](const QStringList &paths, bool usePin) -> Track {
@@ -851,8 +1059,7 @@ Track RadioSources::bestCopyForPick(const Track &track, const QSet<QString> &blo
             for (const auto &path : paths) {
                 if (!available(path)) continue;
                 const auto *entry = localFile(path);
-                if (usePin && (pinned.isEmpty() || path < pinned) && SelectedRadioLibrary::flag(
-                    *m_selected->core, entry->track, SelectedRadioLibrary::RadioAnnotation::ContentPin))
+                if (usePin && (pinned.isEmpty() || path < pinned) && entry->contentPin)
                     pinned = path;
                 copies.push_back(qualityCopyForTrack(entry->track, entry->media));
             }
@@ -861,7 +1068,7 @@ Track RadioSources::bestCopyForPick(const Track &track, const QSet<QString> &blo
             const auto *winner = localFile(path);
             return winner ? winner->track : Track{};
         };
-        if (m_selected->files) {
+        if (m_selected->files || (m_selected->snapshot && !m_selected->hasBridged)) {
             if (const auto *store = features()) {
                 const auto group = store->contentGroupForPath(track.path);
                 if (group >= 0) {

@@ -28,6 +28,7 @@
 #include "features/QualityRank.h"
 #include "features/SongIdentity.h"
 #include "projections/FeaturesProjection.h"
+#include "projections/HistoryAffinityProjection.h"
 #include "fs/LinkRoot.h"
 #include "ipc/IpcServer.h"
 #include "ipc/IpcSocket.h"
@@ -43,6 +44,7 @@
 #include "player/PlayerCore.h"
 #include "reco/AffinityPool.h"
 #include "reco/ArtistRadio.h"
+#include "reco/WeightLearnerData.h"
 #include "reco/RadioFilters.h"
 #include "reco/RadioMix.h"
 #include "reco/RadioProfile.h"
@@ -752,21 +754,39 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
                 auto track = ListenHistoryStore::trackSnapshot(event.track);
                 if (event.track.localCatalogue) track.insert(QStringLiteral("recording"), event.track.localCatalogue->recording);
                 if (event.track.localFile) track.insert(QStringLiteral("file"), event.track.localFile->id);
-                recordSelectedHistoryEvent("play-event/1", {
-                    {QStringLiteral("started_at"), event.startedAtSecs},
-                    {QStringLiteral("ended_at"), event.endedAtSecs},
-                    {QStringLiteral("played_ms"), event.playedMs},
-                    {QStringLiteral("duration_ms"), event.durationMs},
-                    {QStringLiteral("completion"), event.completion < 0 ? QJsonValue() : QJsonValue(event.completion)},
-                    {QStringLiteral("outcome"), event.outcome},
-                    {QStringLiteral("user_initiated"), event.userInitiated},
-                    {QStringLiteral("source"), event.source},
-                    {QStringLiteral("shuffle_mode"), event.shuffleMode},
-                    {QStringLiteral("previous"), event.previousTrackPath},
-                    {QStringLiteral("previous_recording"), event.previousRecording},
-                    {QStringLiteral("session_id"), event.sessionId},
-                    {QStringLiteral("track"), track}
-                });
+                if (recordSelectedHistoryEvent("play-event/1", {
+                        {QStringLiteral("started_at"), event.startedAtSecs},
+                        {QStringLiteral("ended_at"), event.endedAtSecs},
+                        {QStringLiteral("played_ms"), event.playedMs},
+                        {QStringLiteral("duration_ms"), event.durationMs},
+                        {QStringLiteral("completion"), event.completion < 0 ? QJsonValue() : QJsonValue(event.completion)},
+                        {QStringLiteral("outcome"), event.outcome},
+                        {QStringLiteral("user_initiated"), event.userInitiated},
+                        {QStringLiteral("source"), event.source},
+                        {QStringLiteral("shuffle_mode"), event.shuffleMode},
+                        {QStringLiteral("previous"), event.previousTrackPath},
+                        {QStringLiteral("previous_recording"), event.previousRecording},
+                        {QStringLiteral("session_id"), event.sessionId},
+                        {QStringLiteral("track"), track}
+                    })) {
+                    const QString projPath = muzaiten::projections::historyAffinityProjectionPath(*m_selectedHistory);
+                    if (const auto delta = muzaiten::projections::HistoryAffinityRegistry::deltaFor(projPath)) {
+                        const QByteArray pathUtf8 = event.track.path.toUtf8();
+                        const QByteArray fileUtf8 = event.track.localFile ? event.track.localFile->id.toUtf8() : QByteArray{};
+                        const QByteArray recUtf8 = event.track.localCatalogue
+                            ? (!event.track.localCatalogue->canonicalRecording.isEmpty()
+                                  ? event.track.localCatalogue->canonicalRecording.toUtf8()
+                                  : event.track.localCatalogue->recording.toUtf8())
+                            : QByteArray{};
+                        delta->recordPlay(
+                            std::string_view(pathUtf8.constData(), static_cast<std::size_t>(pathUtf8.size())),
+                            std::string_view(fileUtf8.constData(), static_cast<std::size_t>(fileUtf8.size())),
+                            std::string_view(recUtf8.constData(), static_cast<std::size_t>(recUtf8.size())),
+                            event.startedAtSecs,
+                            event.outcome == QLatin1String("finished"),
+                            WeightLearnerData::isEarlySkip(event.outcome, event.playedMs, event.durationMs));
+                    }
+                }
             });
     // Seed the recorder with the current shuffle mode and keep it in sync so the
     // value at each track start is stamped into that track's play event.
@@ -3930,12 +3950,13 @@ void AppCore::editContentGroupPin(qint64 groupId, const QString &path, QObject *
         reply(std::unexpected(CoreError{CoreErrorCode::Unopened, "Analysis features are unavailable"}));
         return;
     }
-    const auto core = CoreStore::open(m_selectedHistory->corePath());
+    const auto corePath = m_selectedHistory->corePath();
+    const auto core = CoreStore::open(corePath);
     if (!core) {
         reply(std::unexpected(core.error()));
         return;
     }
-    const auto files = SelectedRadioLibrary::read(*core, *m_database);
+    const auto files = SelectedRadioLibrary::read(*core, *m_database, &corePath);
     if (!files) {
         reply(std::unexpected(files.error()));
         return;
@@ -4253,18 +4274,32 @@ int AppCore::forgetTrackBehaviorForSong(const QString &trackPath, bool includeIm
     if (paths.isEmpty()) return 0;
     if (m_selectedHistory) {
         const auto track = radioSources().trackForPath(trackPath);
+        const qint64 occurredAt = QDateTime::currentSecsSinceEpoch();
         QJsonObject body{
-            {QStringLiteral("occurred_at"), QDateTime::currentSecsSinceEpoch()},
+            {QStringLiteral("occurred_at"), occurredAt},
             {QStringLiteral("paths"), QJsonArray::fromStringList(paths)},
             {QStringLiteral("include_imported"), includeImportedListens}
         };
+        std::vector<std::string> recsUtf8;
         if (track.localCatalogue) {
             const auto &identity = *track.localCatalogue;
             body.insert(QStringLiteral("recording"), identity.recording);
-            if (identity.observedRecording != identity.recording)
+            if (!identity.canonicalRecording.isEmpty()) recsUtf8.push_back(identity.canonicalRecording.toStdString());
+            if (!identity.recording.isEmpty()) recsUtf8.push_back(identity.recording.toStdString());
+            if (identity.observedRecording != identity.recording) {
                 body.insert(QStringLiteral("observed_recording"), identity.observedRecording);
+                if (!identity.observedRecording.isEmpty()) recsUtf8.push_back(identity.observedRecording.toStdString());
+            }
         }
-        return recordSelectedHistoryEvent("org.muzaiten.forget-behavior/1", body) ? static_cast<int>(paths.size()) : 0;
+        if (!recordSelectedHistoryEvent("org.muzaiten.forget-behavior/1", body)) return 0;
+        const QString projPath = muzaiten::projections::historyAffinityProjectionPath(*m_selectedHistory);
+        if (const auto delta = muzaiten::projections::HistoryAffinityRegistry::deltaFor(projPath)) {
+            std::vector<std::string> pathsUtf8;
+            pathsUtf8.reserve(static_cast<std::size_t>(paths.size()));
+            for (const QString &p : paths) pathsUtf8.push_back(p.toUtf8().toStdString());
+            delta->recordForget(pathsUtf8, recsUtf8, occurredAt, includeImportedListens);
+        }
+        return static_cast<int>(paths.size());
     }
     return m_listenHistory ? m_listenHistory->forgetTrackBehavior(paths, includeImportedListens) : 0;
 }
@@ -5015,9 +5050,10 @@ QVector<Track> AppCore::portableTracks(const QString &kind, const QString &id) c
         const auto row = std::ranges::find(queue, id, &Track::queueOccurrenceId);
         return row == queue.end() || row->path.isEmpty() ? QVector<Track>{} : QVector<Track>{*row};
     }
-    const auto core = CoreStore::open(m_selectedHistory->corePath());
+    const auto corePath = m_selectedHistory->corePath();
+    const auto core = CoreStore::open(corePath);
     if (!core) return {};
-    const auto files = SelectedRadioLibrary::read(*core, *m_database);
+    const auto files = SelectedRadioLibrary::read(*core, *m_database, &corePath);
     if (!files) return {};
     const auto recordingMatch = [](const Track &track, const QString &recording) {
         return track.localCatalogue && (track.localCatalogue->recording == recording

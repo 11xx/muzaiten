@@ -70,7 +70,11 @@ QHash<QString, QString> resolvedSongKeys(const QList<TrackIdentity> &tracks)
     QHash<qint64, int> firstByGroup;
     QHash<QString, int> firstByMbid;
     QHash<QString, int> firstByFallback;
+    firstByGroup.reserve(tracks.size());
+    firstByMbid.reserve(tracks.size() / 4);
+    firstByFallback.reserve(tracks.size());
 
+    QVector<QString> fallbacks(tracks.size());
     for (qsizetype i = 0; i < tracks.size(); ++i) {
         const TrackIdentity &track = tracks.at(i);
         const int index = static_cast<int>(i);
@@ -90,13 +94,14 @@ QHash<QString, QString> resolvedSongKeys(const QList<TrackIdentity> &tracks)
                 unions.unite(*it, index);
             }
         } else {
-            const QString fallback = FoldKey::songKey({}, track.artist, track.title);
+            QString fallback = FoldKey::songKey({}, track.artist, track.title);
             const auto it = firstByFallback.constFind(fallback);
             if (it == firstByFallback.constEnd()) {
                 firstByFallback.insert(fallback, index);
             } else {
                 unions.unite(*it, index);
             }
+            fallbacks[i] = std::move(fallback);
         }
     }
 
@@ -106,6 +111,7 @@ QHash<QString, QString> resolvedSongKeys(const QList<TrackIdentity> &tracks)
         QString fallbackKey;
     };
     QHash<int, Representative> representatives;
+    representatives.reserve(tracks.size());
     for (qsizetype i = 0; i < tracks.size(); ++i) {
         const TrackIdentity &track = tracks.at(i);
         Representative &representative = representatives[unions.find(static_cast<int>(i))];
@@ -117,7 +123,7 @@ QHash<QString, QString> resolvedSongKeys(const QList<TrackIdentity> &tracks)
             representative.mbRecordingId = track.mbRecordingId;
         }
         if (track.mbRecordingId.isEmpty()) {
-            const QString fallback = FoldKey::songKey({}, track.artist, track.title);
+            const QString &fallback = fallbacks.at(i);
             if (representative.fallbackKey.isEmpty() || fallback < representative.fallbackKey) {
                 representative.fallbackKey = fallback;
             }

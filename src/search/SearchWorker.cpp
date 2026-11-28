@@ -66,12 +66,12 @@ SearchWorker::SearchWorker(const StoreFile &dbPath, QObject *parent, CacheWriter
     : QObject(parent)
     , m_dbPath(dbPath)
     , m_core(std::move(core))
+    , m_hasCustomCacheWriter(static_cast<bool>(writer))
     , m_cacheWriter(writer ? std::move(writer) : CacheWriter{
           [](const QString &path, const CacheSignature &signature,
              const QVector<SearchRecord> &records, const std::function<bool()> &cancelled) {
               return IndexCache::prepare(path, signature, records, cancelled);
           }})
-    , m_hasCustomCacheWriter(static_cast<bool>(writer))
 {
 }
 

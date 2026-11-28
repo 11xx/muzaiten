@@ -3,6 +3,7 @@
 #include "app/AppPaths.h"
 #include "core/AllocatorTuning.h"
 #include "musicdata/ReaderRules.h"
+#include "projections/CatalogueSnapshot.h"
 #include "reco/RadioHistory.h"
 #include "reco/WeightLearnerData.h"
 
@@ -522,6 +523,214 @@ QHash<QString, TrackScorer::Affinity> HistoryAffinitySnapshot::resolveForLibrary
     return result;
 }
 
+QHash<QString, TrackScorer::Affinity> HistoryAffinitySnapshot::resolveForCatalogue(
+    const CatalogueSnapshot &catalogue,
+    const QHash<QString, QString> &songKeys,
+    const QSet<QString> &noLearnPaths,
+    const std::map<std::string, std::string, std::less<>> *sameAsAliases,
+    const HistoryAffinityDelta *delta) const
+{
+    QHash<QString, TrackScorer::Affinity> result;
+    const auto tracks = catalogue.tracks();
+    if (tracks.empty()) return result;
+
+    const bool hasDelta = delta != nullptr && !delta->isEmpty();
+    if (m_fileEntries.empty() && m_pathEntries.empty() && m_recordingEntries.empty() && !hasDelta) {
+        return result;
+    }
+
+    // Build reverse SameAs alias expansion (canon -> alias members) only if any
+    // SameAs aliases exist in Core (typically empty or a small set).
+    std::unordered_map<std::string, std::vector<std::string>> canonToMembers;
+    if (sameAsAliases && !sameAsAliases->empty()) {
+        canonToMembers.reserve(sameAsAliases->size());
+        for (const auto &[member, canon] : *sameAsAliases) {
+            canonToMembers[canon].push_back(member);
+        }
+    }
+
+    const auto isRadioLocal = [](const PackedTrack &tr) noexcept {
+        return !(tr.flags & TrackFlagMpd)
+            && (tr.flags & TrackFlagSupportedAudio)
+            && !(tr.flags & TrackFlagHasScanError)
+            && (tr.flags & TrackFlagHasLocalFile)
+            && (tr.flags & TrackFlagHasLocalCatalogue);
+    };
+
+    const auto forEachRecordingMatch = [&](std::string_view canonRec, const auto &fn) {
+        if (canonRec.empty()) return;
+        std::vector<std::uint32_t> indices;
+        const auto collect = [&](std::string_view key) {
+            catalogue.forEachTrackByRecording(key, [&](std::uint32_t idx) {
+                if (idx < tracks.size() && isRadioLocal(tracks[idx])) {
+                    indices.push_back(idx);
+                }
+            });
+        };
+        collect(canonRec);
+        if (!canonToMembers.empty()) {
+            if (const auto it = canonToMembers.find(std::string(canonRec)); it != canonToMembers.end()) {
+                for (const std::string &member : it->second) {
+                    collect(member);
+                }
+            }
+        }
+        if (indices.empty()) return;
+        std::sort(indices.begin(), indices.end());
+        indices.erase(std::unique(indices.begin(), indices.end()), indices.end());
+        QSet<QString> seenPaths;
+        QSet<QString> seenSongs;
+        for (const std::uint32_t idx : indices) {
+            const QString path = catalogue.qstring(tracks[idx].path);
+            if (seenPaths.contains(path) || noLearnPaths.contains(path)) continue;
+            seenPaths.insert(path);
+            const QString songKey = songKeys.value(path, path);
+            if (seenSongs.contains(songKey)) continue;
+            seenSongs.insert(songKey);
+            fn(path);
+        }
+    };
+
+    // 1. File-scoped entries: scan catalogue tracks once against sorted m_fileEntries
+    //    (zero heap allocations for unplayed tracks) and record matched entry indices
+    //    so orphaned file entries fall back by canonical recording.
+    if (!m_fileEntries.empty()) {
+        std::vector<std::uint8_t> matched(m_fileEntries.size(), 0);
+        for (std::size_t i = 0; i < tracks.size(); ++i) {
+            const PackedTrack &tr = tracks[i];
+            if (!isRadioLocal(tr)) continue;
+            if (i > 0 && tr.path == tracks[i - 1].path) continue;
+            const std::string_view fid = catalogue.string(tr.fileId);
+            if (fid.empty()) continue;
+            const std::uint64_t h = xxh64(fid);
+            auto it = std::lower_bound(m_fileEntries.begin(), m_fileEntries.end(), h,
+                [](const PackedAffinityEntry &e, std::uint64_t target) { return e.keyHash < target; });
+            while (it != m_fileEntries.end() && it->keyHash == h) {
+                const std::string_view cand = string(it->key);
+                if (cand == fid) {
+                    matched[static_cast<std::size_t>(it - m_fileEntries.begin())] = 1;
+                    const QString path = catalogue.qstring(tr.path);
+                    if (!noLearnPaths.contains(path)) {
+                        mergePacked(result[path], *it);
+                    }
+                    break;
+                }
+                if (cand > fid) break;
+                ++it;
+            }
+        }
+        for (std::size_t idx = 0; idx < m_fileEntries.size(); ++idx) {
+            if (matched[idx]) continue;
+            const PackedAffinityEntry &entry = m_fileEntries[idx];
+            const std::string_view canon = string(entry.canonicalRecording);
+            if (canon.empty()) continue;
+            forEachRecordingMatch(canon, [&](const QString &path) {
+                mergePacked(result[path], entry);
+            });
+        }
+    }
+
+    // 2. Path-scoped entries: O(H_path * log N) lookup directly into catalogue pathIndex.
+    for (const PackedAffinityEntry &entry : m_pathEntries) {
+        const std::string_view p = string(entry.key);
+        if (const auto idx = catalogue.findFirstTrackByPath(p);
+            idx && *idx < tracks.size() && isRadioLocal(tracks[*idx])) {
+            const QString path = catalogue.qstring(tracks[*idx].path);
+            if (!noLearnPaths.contains(path)) mergePacked(result[path], entry);
+            continue;
+        }
+        const std::string_view canon = string(entry.canonicalRecording);
+        if (canon.empty()) continue;
+        forEachRecordingMatch(canon, [&](const QString &path) {
+            mergePacked(result[path], entry);
+        });
+    }
+
+    // 3. Recording-scoped entries: O(H_rec * log N) lookup directly into catalogue recordingIndex.
+    for (const PackedAffinityEntry &entry : m_recordingEntries) {
+        const std::string_view canon = string(entry.key);
+        forEachRecordingMatch(canon, [&](const QString &path) {
+            mergePacked(result[path], entry);
+        });
+    }
+
+    // 4. Optional live session delta (tiny: only events recorded in-session before next rebuild).
+    if (hasDelta) {
+        const auto snap = delta->snapshot();
+        // Map any referenced fileIds to paths in one pass only if needed.
+        std::unordered_map<std::string, QString> deltaFileToPath;
+        for (const auto &ev : snap.events) {
+            if (!ev.fileId.empty()) deltaFileToPath.emplace(ev.fileId, QString{});
+        }
+        if (!deltaFileToPath.empty()) {
+            for (std::size_t i = 0; i < tracks.size(); ++i) {
+                const PackedTrack &tr = tracks[i];
+                if (!isRadioLocal(tr)) continue;
+                if (i > 0 && tr.path == tracks[i - 1].path) continue;
+                const std::string_view fid = catalogue.string(tr.fileId);
+                if (const auto it = deltaFileToPath.find(std::string(fid)); it != deltaFileToPath.end() && it->second.isEmpty()) {
+                    it->second = catalogue.qstring(tr.path);
+                }
+            }
+        }
+        const auto applyEv = [](TrackScorer::Affinity &dst, const HistoryAffinityDelta::LiveEvent &ev) {
+            if (ev.isPlay) {
+                ++dst.playEvents;
+                if (ev.finished) ++dst.finished;
+                if (ev.earlySkip) ++dst.skipped;
+                if (ev.atSecs > dst.lastPlayedAtSecs) dst.lastPlayedAtSecs = ev.atSecs;
+            }
+            if (ev.listenDelta > 0) {
+                dst.listenCount += static_cast<int>(ev.listenDelta);
+                if (ev.atSecs > dst.lastPlayedAtSecs) dst.lastPlayedAtSecs = ev.atSecs;
+            }
+        };
+        const auto passesDeltaCutoff = [&](const QString &candPath, const std::string &canonRec,
+                                           std::int64_t atSecs, bool isPlay, bool isImported) -> bool {
+            if (!isPlay && !isImported) return true;
+            std::int64_t cut = std::numeric_limits<std::int64_t>::min();
+            if (const auto it = snap.pathCutoffs.find(toUtf8(candPath)); it != snap.pathCutoffs.end()) {
+                cut = std::max(cut, isPlay ? it->second.play : it->second.imported);
+            }
+            if (!canonRec.empty()) {
+                if (const auto it = snap.recordingCutoffs.find(canonRec); it != snap.recordingCutoffs.end()) {
+                    cut = std::max(cut, isPlay ? it->second.play : it->second.imported);
+                }
+            }
+            return atSecs > cut;
+        };
+        for (const auto &ev : snap.events) {
+            QString targetPath;
+            if (!ev.fileId.empty()) {
+                if (const auto it = deltaFileToPath.find(ev.fileId); it != deltaFileToPath.end()) {
+                    targetPath = it->second;
+                }
+            } else if (!ev.path.empty()) {
+                if (const auto idx = catalogue.findFirstTrackByPath(ev.path);
+                    idx && *idx < tracks.size() && isRadioLocal(tracks[*idx])) {
+                    targetPath = catalogue.qstring(tracks[*idx].path);
+                }
+            }
+            if (!targetPath.isEmpty()) {
+                if (!noLearnPaths.contains(targetPath)
+                    && passesDeltaCutoff(targetPath, ev.canonicalRecording, ev.atSecs, ev.isPlay, ev.isImported)) {
+                    applyEv(result[targetPath], ev);
+                }
+                continue;
+            }
+            if (!ev.canonicalRecording.empty()) {
+                forEachRecordingMatch(ev.canonicalRecording, [&](const QString &path) {
+                    if (passesDeltaCutoff(path, ev.canonicalRecording, ev.atSecs, ev.isPlay, ev.isImported)) {
+                        applyEv(result[path], ev);
+                    }
+                });
+            }
+        }
+    }
+
+    return result;
+}
+
 // ---- Registry & Stamping ---------------------------------------------------
 
 QString historyAffinityProjectionPath(const HistoryPath &path)
@@ -945,6 +1154,7 @@ HistoryAffinityCompileResult openOrCompileHistoryAffinity(
         if (cached) {
             out.snapshot = std::move(cached);
             out.ok = true;
+            out.fromCache = true;
             return out;
         }
     }

@@ -149,8 +149,8 @@ private:
     bool m_selectedBuildPendingForce = false;
     QVector<PendingRatingPatch> m_pendingBuildRatings;
 
-    CacheWriter m_cacheWriter;
     bool m_hasCustomCacheWriter = false;
+    CacheWriter m_cacheWriter;
     QThread *m_cacheThread = nullptr;
     std::shared_ptr<std::atomic<bool>> m_cacheCancelled;
     // Only the active writer holds a COW record snapshot. A pending write uses

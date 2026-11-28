@@ -5,6 +5,7 @@
 #include "core/GenreTags.h"
 #include "db/Database.h"
 #include "features/FeatureStore.h"
+#include "projections/CatalogueSnapshot.h"
 #include "reco/TrackScorer.h"
 #include "reco/SelectedRadioLibrary.h"
 
@@ -54,12 +55,45 @@ bool libraryCandidates(const StoreFile &libraryFile, const QString &featuresPath
             auto selectedSettings = core->genreSettings();
             if (!selectedSettings) return unreadable(QString::fromStdString(selectedSettings.error().detail));
             settings = std::move(*selectedSettings);
-            auto files = SelectedRadioLibrary::read(*core, library);
-            if (!files) return unreadable(QString::fromStdString(files.error().detail));
-            selectedFeatures = SelectedRadioLibrary::analysis(rawFeatures, *files);
-            for (const auto &file : *files) {
-                if (!SelectedRadioLibrary::flag(*core, file.track, SelectedRadioLibrary::RadioAnnotation::NoLearn))
-                    rows.push_back(SelectedRadioLibrary::candidateRow(file));
+
+            auto handle = SelectedRadioLibrary::openSnapshot(*core, library, *selected, /*allowCompile=*/true);
+            if (!handle) return unreadable(QString::fromStdString(handle.error().detail));
+            if (handle->snapshot && !handle->hasBridged) {
+                using namespace muzaiten::projections;
+                const auto &snap = *handle->snapshot;
+                const CatalogueDelta *delta = handle->delta.get();
+                const bool hasDelta = delta != nullptr && !delta->isEmpty();
+                const auto packedTracks = snap.tracks();
+                rows.reserve(static_cast<qsizetype>(packedTracks.size()));
+                for (std::size_t i = 0; i < packedTracks.size(); ++i) {
+                    const PackedTrack &tr = packedTracks[i];
+                    if ((tr.flags & TrackFlagMpd) || !(tr.flags & TrackFlagSupportedAudio)
+                        || (tr.flags & TrackFlagHasScanError) || !(tr.flags & TrackFlagHasLocalFile)
+                        || !(tr.flags & TrackFlagHasLocalCatalogue)) {
+                        continue;
+                    }
+                    if (i > 0 && tr.path == packedTracks[i - 1].path) continue;
+                    const auto idx = static_cast<std::uint32_t>(i);
+                    bool trackNoLearn = (tr.flags & TrackFlagObservedNoLearn) != 0;
+                    if (hasDelta) {
+                        bool never = false, pin = false;
+                        snap.resolveRadioFlags(idx, delta, never, trackNoLearn, pin);
+                    }
+                    if (!trackNoLearn) {
+                        rows.push_back(SelectedRadioLibrary::candidateRow(snap, idx, delta));
+                    }
+                }
+                selectedFeatures = SelectedRadioLibrary::analysis(rawFeatures, snap);
+            } else {
+                auto files = SelectedRadioLibrary::read(*core, library, selected);
+                if (!files) return unreadable(QString::fromStdString(files.error().detail));
+                selectedFeatures = SelectedRadioLibrary::analysis(rawFeatures, *files);
+                rows.reserve(files->size());
+                for (const auto &file : *files) {
+                    if (!file.noLearn) {
+                        rows.push_back(SelectedRadioLibrary::candidateRow(file));
+                    }
+                }
             }
         } else {
             QString reason;
@@ -87,13 +121,13 @@ bool libraryCandidates(const StoreFile &libraryFile, const QString &featuresPath
         }
     }
     const auto &features = selectedFeatures ? *selectedFeatures : rawFeatures;
-    QStringList paths;
-    paths.reserve(tracks.size());
+    const auto groups = features.contentGroupsForSongIdentity();
+    QSet<qint64> uniqueGroups;
+    uniqueGroups.reserve(tracks.size());
     for (const auto &track : tracks) {
-        paths.append(track.path);
+        const qint64 group = groups.value(track.path, -1);
+        if (group >= 0) uniqueGroups.insert(group);
     }
-    const auto groups = features.contentGroupsForPaths(paths);
-    const QSet<qint64> uniqueGroups(groups.begin(), groups.end());
     const auto scalarsByGroup = features.scalarsForGroups(uniqueGroups.values());
     for (auto &track : tracks) {
         const qint64 group = groups.value(track.path, -1);

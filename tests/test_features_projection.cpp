@@ -1,3 +1,4 @@
+#include "app/AppPaths.h"
 #include "core/ScanReadWitness.h"
 #include "features/AnalysisSource.h"
 #include "features/FeatureStore.h"
@@ -6,6 +7,7 @@
 #include "projections/FeaturesProjection.h"
 
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QSqlDatabase>
 #include <QSqlError>
@@ -326,6 +328,122 @@ private slots:
         const auto res = FeatureStoreProvenance::backfill(dbPath, {});
         QVERIFY(!res.attempted);
         QVERIFY(res.skippedNative);
+    }
+
+    void rankSemanticUsesMappedProjectionAndMatchesFallback()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString dbPath = dir.filePath(QStringLiteral("rank-semantic.sqlite"));
+        const QString cacheDir = dir.filePath(QStringLiteral("cache"));
+        const QString prevCache = qEnvironmentVariable("XDG_CACHE_HOME");
+        qputenv("XDG_CACHE_HOME", QFile::encodeName(cacheDir));
+        const QScopeGuard restoreEnv([&] {
+            if (prevCache.isEmpty()) qunsetenv("XDG_CACHE_HOME");
+            else qputenv("XDG_CACHE_HOME", QFile::encodeName(prevCache));
+        });
+
+        constexpr int kGroups = 20000;
+        constexpr int kDim = 512;
+        const QString connName = QStringLiteral("fproj-rank-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+        {
+            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connName);
+            db.setDatabaseName(dbPath);
+            QVERIFY(db.open());
+            QSqlQuery q(db);
+            QVERIFY(q.exec(QStringLiteral("PRAGMA synchronous = OFF")));
+            QVERIFY(q.exec(QStringLiteral("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")));
+            QVERIFY(q.exec(QStringLiteral("INSERT INTO meta VALUES('schema_version', '5')")));
+            QVERIFY(q.exec(QStringLiteral("CREATE TABLE content_groups(id INTEGER PRIMARY KEY)")));
+            QVERIFY(q.exec(QStringLiteral("CREATE TABLE files(path TEXT PRIMARY KEY, mtime INTEGER, size INTEGER, content_group_id INTEGER, status TEXT)")));
+            QVERIFY(q.exec(QStringLiteral(
+                "CREATE TABLE features(content_group_id INTEGER PRIMARY KEY, tempo_bpm REAL, loudness_lufs REAL,"
+                " loudness_std_db REAL, spectral_centroid_mean_hz REAL, spectral_centroid_std_hz REAL,"
+                " spectral_flatness_mean REAL, zero_crossing_rate REAL, onset_rate_hz REAL,"
+                " energy REAL, extractor TEXT NOT NULL, version TEXT NOT NULL)")));
+            QVERIFY(q.exec(QStringLiteral(
+                "CREATE TABLE semantic_generations(id INTEGER PRIMARY KEY, capability TEXT NOT NULL,"
+                " model TEXT NOT NULL, checkpoint_sha256 TEXT NOT NULL, feature_revision TEXT NOT NULL,"
+                " vector_dim INTEGER NOT NULL, active INTEGER NOT NULL)")));
+            QVERIFY(q.exec(QStringLiteral(
+                "CREATE TABLE embeddings(content_group_id INTEGER NOT NULL, generation_id INTEGER NOT NULL,"
+                " dim INTEGER NOT NULL, vector BLOB NOT NULL, PRIMARY KEY(content_group_id, generation_id))")));
+            QVERIFY(q.exec(QStringLiteral(
+                "CREATE TABLE track_neighbors(content_group_id INTEGER NOT NULL, neighbor_group_id INTEGER NOT NULL,"
+                " rank INTEGER NOT NULL, cosine REAL NOT NULL, generation_id INTEGER NOT NULL,"
+                " algorithm_revision TEXT NOT NULL, top_k INTEGER NOT NULL,"
+                " PRIMARY KEY(content_group_id, generation_id, rank))")));
+            QVERIFY(q.exec(QStringLiteral("INSERT INTO semantic_generations VALUES(1, 'audio-text', 'clap', 'sha', 'rev1', 512, 1)")));
+
+            QVERIFY(db.transaction());
+            QSqlQuery insG(db), insF(db), insE(db);
+            QVERIFY(insG.prepare(QStringLiteral("INSERT INTO content_groups VALUES(?)")));
+            QVERIFY(insF.prepare(QStringLiteral("INSERT INTO files VALUES(?, 100, 200, ?, 'ok')")));
+            QVERIFY(insE.prepare(QStringLiteral("INSERT INTO embeddings VALUES(?, 1, 512, ?)")));
+            std::mt19937 rng(42);
+            std::normal_distribution<float> dist(0.0F, 1.0F);
+            std::vector<float> vec(kDim);
+            for (int g = 1; g <= kGroups; ++g) {
+                insG.bindValue(0, g);
+                QVERIFY(insG.exec());
+                insF.bindValue(0, QStringLiteral("/music/g%1.flac").arg(g));
+                insF.bindValue(1, g);
+                QVERIFY(insF.exec());
+                double n2 = 0.0;
+                for (int d = 0; d < kDim; ++d) {
+                    vec[static_cast<std::size_t>(d)] = (g == 777) ? (d == 0 ? 1.0F : 0.0F) : dist(rng);
+                    n2 += static_cast<double>(vec[static_cast<std::size_t>(d)]) * vec[static_cast<std::size_t>(d)];
+                }
+                const float inv = static_cast<float>(1.0 / std::sqrt(n2));
+                for (float &v : vec) v *= inv;
+                insE.bindValue(0, g);
+                insE.bindValue(1, encodeFloatVector(vec));
+                QVERIFY(insE.exec());
+            }
+            QVERIFY(db.commit());
+            db.close();
+        }
+        QSqlDatabase::removeDatabase(connName);
+
+        QVector<float> query(kDim, 0.0F);
+        query[0] = 1.0F;
+
+        // 1. SQL fallback (no features.idx yet)
+        qsizetype fbCount = 0;
+        QVector<FeatureStore::SemanticRankMatch> fbMatches;
+        {
+            FeatureStore store(dbPath);
+            QVERIFY(store.isOpen());
+            QVERIFY(store.mappedProjection() == nullptr);
+            fbMatches = store.rankSemantic(query, 20, &fbCount);
+            QCOMPARE(fbCount, qsizetype(kGroups));
+            QCOMPARE(fbMatches.size(), 20);
+            QCOMPARE(fbMatches.first().groupId, qint64(777));
+            QVERIFY(std::abs(fbMatches.first().score - 1.0) < 1e-4);
+        }
+
+        // 2. Build features.idx (unqualified) and verify mapped rankSemantic
+        const QString idxPath = FeaturesProjection::defaultIndexPath(dbPath, AppPaths::resolveProfile().cache);
+        QString buildErr;
+        QVERIFY2(FeaturesProjection::build(dbPath, idxPath, /*qualifiedMode=*/false, &buildErr), qPrintable(buildErr));
+        {
+            FeatureStore store(dbPath);
+            QVERIFY(store.isOpen());
+            QVERIFY(store.mappedProjection() != nullptr);
+            QElapsedTimer timer;
+            timer.start();
+            qsizetype mappedCount = 0;
+            const auto mappedMatches = store.rankSemantic(query, 20, &mappedCount);
+            const qint64 rankMs = timer.elapsed();
+            QCOMPARE(mappedCount, qsizetype(kGroups));
+            QCOMPARE(mappedMatches.size(), 20);
+            QCOMPARE(mappedMatches.first().groupId, qint64(777));
+            QVERIFY(std::abs(mappedMatches.first().score - 1.0) < 1e-3);
+            qInfo("FeatureStore::rankSemantic (%d x %dd float16 mmap): %lld ms",
+                  kGroups, kDim, static_cast<long long>(rankMs));
+            QVERIFY(rankMs < 100);
+        }
+        QFile::remove(idxPath);
     }
 };
 
