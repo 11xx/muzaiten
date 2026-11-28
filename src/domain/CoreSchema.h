@@ -33,7 +33,8 @@ inline constexpr int exactContentIdentitySchemaVersion = 25;
 inline constexpr int adHocContentProofSchemaVersion = 26;
 inline constexpr int chromaprintMatchSchemaVersion = 27;
 inline constexpr int fileSummarySchemaVersion = 28;
-inline constexpr int schemaVersion = fileSummarySchemaVersion;
+inline constexpr int fileSummaryRadioSchemaVersion = 29;
+inline constexpr int schemaVersion = fileSummaryRadioSchemaVersion;
 
 inline constexpr const char *fileSummarySchema = R"(CREATE TABLE ops_file_summary(
         file_rid INTEGER PRIMARY KEY REFERENCES ops_file_capture(file_rid) ON DELETE CASCADE,
@@ -57,6 +58,34 @@ inline constexpr const char *fileSummarySchema = R"(CREATE TABLE ops_file_summar
         bit_depth INTEGER NOT NULL,
         codec TEXT NOT NULL,
         file_rating INTEGER NOT NULL
+    ))";
+
+inline constexpr const char *fileSummaryRadioSchema = R"(CREATE TABLE ops_file_summary(
+        file_rid INTEGER PRIMARY KEY REFERENCES ops_file_capture(file_rid) ON DELETE CASCADE,
+        version INTEGER NOT NULL CHECK(version>0),
+        title TEXT NOT NULL,
+        artist_name TEXT NOT NULL,
+        album_artist_name TEXT NOT NULL,
+        album_title TEXT NOT NULL,
+        title_sort TEXT NOT NULL,
+        artist_sort TEXT NOT NULL,
+        album_artist_sort TEXT NOT NULL,
+        album_sort TEXT NOT NULL,
+        date TEXT NOT NULL,
+        original_date TEXT NOT NULL,
+        track_number INTEGER NOT NULL,
+        disc_number INTEGER NOT NULL,
+        duration_ms INTEGER NOT NULL,
+        sample_rate_hz INTEGER NOT NULL,
+        bitrate_kbps INTEGER NOT NULL,
+        channels INTEGER NOT NULL,
+        bit_depth INTEGER NOT NULL,
+        codec TEXT NOT NULL,
+        file_rating INTEGER NOT NULL,
+        genres TEXT NOT NULL DEFAULT '',
+        media_tags TEXT NOT NULL DEFAULT '',
+        mb_recording_id TEXT NOT NULL DEFAULT '',
+        mb_release_group_id TEXT NOT NULL DEFAULT ''
     ))";
 
 inline constexpr const char *chromaprintMatchSchema[] = {

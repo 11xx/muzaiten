@@ -426,6 +426,11 @@ public:
         int channels = 0;
         int bitDepth = 0;
         int fileRating = -1;
+        bool hasRadioSummary = false;
+        std::string_view genres;
+        std::string_view mediaTags;
+        std::string_view mbRecordingId;
+        std::string_view mbReleaseGroupId;
         musicdata::ByteView archive;
         std::int64_t archiveSize = 0;
     };

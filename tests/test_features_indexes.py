@@ -153,6 +153,24 @@ class FeaturesIndexesTest(unittest.TestCase):
             self.assertEqual(observer.execute("PRAGMA data_version").fetchone()[0], version)
             self.assertEqual(list(observer.iterdump()), dump)
 
+    def test_checkpoints_nonempty_wal_when_indexes_up_to_date(self):
+        self.assertEqual(self.run_features("indexes").returncode, 0)
+        wal = Path(f"{self.store}-wal")
+        # Hold a read-only connection open across writer close so SQLite cannot
+        # auto-checkpoint on close, leaving a real non-empty WAL on disk.
+        with closing(sqlite3.connect(f"file:{self.store}?mode=ro", uri=True)) as holder:
+            holder.execute("SELECT count(*) FROM files").fetchone()
+            with closing(sqlite3.connect(self.store)) as db:
+                db.execute("PRAGMA journal_mode=WAL")
+                db.execute("PRAGMA wal_autocheckpoint=0")
+                with db:
+                    db.execute("INSERT INTO content_groups(id) VALUES (999)")
+        self.assertTrue(wal.exists() and wal.stat().st_size > 0)
+        result = self.run_features("indexes")
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(result.stdout, "indexes up to date\n")
+        self.assertTrue(not wal.exists() or wal.stat().st_size == 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -367,17 +367,23 @@ private:
 void refreshHistoryCounts(const Database &db, std::uint64_t sequence,
     const std::function<bool()> &cancelled, const std::function<CoreStore()> &openCore)
 {
+    constexpr RowId kRetainDirtyTail = 1024;
     const auto frontier = static_cast<RowId>(historyFrontier(db));
     const auto position = static_cast<RowId>(sequence);
     RowId previous;
     bool rebuild;
+    bool pruneDirty = false;
     {
         Query cut(db, "SELECT sequence,frontier,dirty FROM history_count_cut WHERE singleton=1");
         if (!cut.next() || cut.integer(0) > position || cut.integer(1) > frontier)
             fail(CoreErrorCode::RecoveryRequired, "Invalid History count index position");
         previous = cut.integer(0);
         rebuild = cut.integer(2) != 0;
-        if (!rebuild && previous == position && cut.integer(1) == frontier
+        if (position > kRetainDirtyTail) {
+            pruneDirty = Query(db, "SELECT 1 FROM ops_dirty_listen WHERE seq<=?1 LIMIT 1",
+                position - kRetainDirtyTail).next();
+        }
+        if (!rebuild && !pruneDirty && previous == position && cut.integer(1) == frontier
             && !pragma(db, "SELECT EXISTS(SELECT 1 FROM history_count_dirty)")) return;
     }
     Transaction tx(db);
@@ -455,6 +461,9 @@ void refreshHistoryCounts(const Database &db, std::uint64_t sequence,
         graph.saveLinks();
     }
     db.exec("DELETE FROM history_count_dirty");
+    if (position > kRetainDirtyTail) {
+        write(db, "DELETE FROM ops_dirty_listen WHERE seq<=?1", position - kRetainDirtyTail);
+    }
     write(db, "UPDATE history_count_cut SET sequence=?1,frontier=?2,dirty=0 WHERE singleton=1", position, frontier);
     checkCancelled(cancelled);
     tx.commit();

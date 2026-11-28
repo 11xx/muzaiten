@@ -157,10 +157,10 @@ with TemporaryDirectory(prefix="mzt-catalogue-migration-") as scratch:
     assert core.read_bytes() == held_bytes
     assert snapshot(directory, 13) == before
     run(caller, "--rating-publication-stamp", profile, generation)
-    assert snapshot(directory, 28) == before
-    run(caller, "--binding-migration-read", profile, generation, "28")
-    assert snapshot(directory, 28) == before
-    print("Core 13 to 28 preserved every previous row and both accepted witnesses")
+    assert snapshot(directory, 29) == before
+    run(caller, "--binding-migration-read", profile, generation, "29")
+    assert snapshot(directory, 29) == before
+    print("Core 13 to 29 preserved every previous row and both accepted witnesses")
 
     with closing(sqlite3.connect(core)) as db, db:
         strip_mpd(db)
@@ -171,7 +171,7 @@ with TemporaryDirectory(prefix="mzt-catalogue-migration-") as scratch:
     run(caller, "--binding-migration-read", profile, generation, "12")
     assert snapshot(directory, 12, ignore_catalogue=True) == before
     run(caller, "--rating-publication-stamp", profile, generation)
-    assert snapshot(directory, 28, ignore_catalogue=True) == before
+    assert snapshot(directory, 29, ignore_catalogue=True) == before
     print("Core 12 upgrade preserved every previous row and both accepted witnesses")
 
     # A native writer seeds a valid draft-4 header, occurrence and history.
@@ -190,8 +190,8 @@ with TemporaryDirectory(prefix="mzt-catalogue-migration-") as scratch:
     run(caller, "--binding-migration-read", profile, generation, "14")
     assert core.read_bytes() == held_bytes
     run(caller, "--rating-publication-stamp", profile, generation)
-    assert snapshot(directory, 28, include_playlists=True) == before
-    print("Core 14 to 28 preserved every previous row and both accepted witnesses")
+    assert snapshot(directory, 29, include_playlists=True) == before
+    print("Core 14 to 29 preserved every previous row and both accepted witnesses")
 
     with closing(sqlite3.connect(core)) as db, db:
         strip_mpd(db)
@@ -201,8 +201,8 @@ with TemporaryDirectory(prefix="mzt-catalogue-migration-") as scratch:
     run(caller, "--binding-migration-read", profile, generation, "15")
     assert core.read_bytes() == held_bytes
     run(caller, "--rating-publication-stamp", profile, generation)
-    assert snapshot(directory, 28, include_playlists=True) == before
-    print("Core 15 to 28 added an empty MPD catalogue and preserved rows and accepted witnesses")
+    assert snapshot(directory, 29, include_playlists=True) == before
+    print("Core 15 to 29 added an empty MPD catalogue and preserved rows and accepted witnesses")
 
     with closing(sqlite3.connect(core)) as db, db:
         strip_portable(db)
@@ -221,10 +221,10 @@ with TemporaryDirectory(prefix="mzt-catalogue-migration-") as scratch:
     run(caller, "--binding-migration-read", profile, generation, "16")
     assert core.read_bytes() == held_bytes
     run(caller, "--rating-publication-stamp", profile, generation)
-    assert snapshot(directory, 28, include_playlists=True) == before
+    assert snapshot(directory, 29, include_playlists=True) == before
     print("Core 16 / History 5 upgrade added interchange tables and a timeline index, preserving rows and witnesses")
 
-    # Schema 23 -> 28 upgrade preserves every previous row and accepted witnesses.
+    # Schema 23 -> 29 upgrade preserves every previous row and accepted witnesses.
     with closing(sqlite3.connect(core)) as db, db:
         for table in ("ops_file_summary", "ops_chromaprint_band", "ops_chromaprint_index", "ops_adhoc_content",
                       "ops_binding_content_work", "ops_binding_content_match_policy",
@@ -236,10 +236,10 @@ with TemporaryDirectory(prefix="mzt-catalogue-migration-") as scratch:
     run(caller, "--binding-migration-read", profile, generation, "23")
     assert core.read_bytes() == held_bytes
     run(caller, "--rating-publication-stamp", profile, generation)
-    assert snapshot(directory, 28, include_playlists=True) == before
-    print("Core 23 to 28 preserved every previous row and both accepted witnesses")
+    assert snapshot(directory, 29, include_playlists=True) == before
+    print("Core 23 to 29 preserved every previous row and both accepted witnesses")
 
-    # Schema 27 -> 28 upgrade preserves every previous row and accepted witnesses.
+    # Schema 27 -> 29 upgrade preserves every previous row and accepted witnesses.
     with closing(sqlite3.connect(core)) as db, db:
         db.execute("DROP TABLE IF EXISTS ops_file_summary")
         db.execute("PRAGMA user_version=27")
@@ -248,8 +248,46 @@ with TemporaryDirectory(prefix="mzt-catalogue-migration-") as scratch:
     run(caller, "--binding-migration-read", profile, generation, "27")
     assert core.read_bytes() == held_bytes
     run(caller, "--rating-publication-stamp", profile, generation)
-    assert snapshot(directory, 28, include_playlists=True) == before
-    print("Core 27 to 28 preserved every previous row and both accepted witnesses")
+    assert snapshot(directory, 29, include_playlists=True) == before
+    print("Core 27 to 29 preserved every previous row and both accepted witnesses")
+
+    # Schema 28 -> 29 upgrade drops and recreates ops_file_summary with radio columns while preserving all other rows.
+    with closing(sqlite3.connect(core)) as db, db:
+        db.execute("DROP TABLE IF EXISTS ops_file_summary")
+        db.execute("""CREATE TABLE ops_file_summary(
+        file_rid INTEGER PRIMARY KEY REFERENCES ops_file_capture(file_rid) ON DELETE CASCADE,
+        version INTEGER NOT NULL CHECK(version>0),
+        title TEXT NOT NULL,
+        artist_name TEXT NOT NULL,
+        album_artist_name TEXT NOT NULL,
+        album_title TEXT NOT NULL,
+        title_sort TEXT NOT NULL,
+        artist_sort TEXT NOT NULL,
+        album_artist_sort TEXT NOT NULL,
+        album_sort TEXT NOT NULL,
+        date TEXT NOT NULL,
+        original_date TEXT NOT NULL,
+        track_number INTEGER NOT NULL,
+        disc_number INTEGER NOT NULL,
+        duration_ms INTEGER NOT NULL,
+        sample_rate_hz INTEGER NOT NULL,
+        bitrate_kbps INTEGER NOT NULL,
+        channels INTEGER NOT NULL,
+        bit_depth INTEGER NOT NULL,
+        codec TEXT NOT NULL,
+        file_rating INTEGER NOT NULL
+    )""")
+        db.execute("PRAGMA user_version=28")
+    before = snapshot(directory, 28, include_playlists=True)
+    held_bytes = core.read_bytes()
+    run(caller, "--binding-migration-read", profile, generation, "28")
+    assert core.read_bytes() == held_bytes
+    run(caller, "--rating-publication-stamp", profile, generation)
+    assert snapshot(directory, 29, include_playlists=True) == before
+    with closing(sqlite3.connect(f"{core.as_uri()}?mode=ro", uri=True)) as db:
+        cols = {row[1] for row in db.execute("PRAGMA table_info(ops_file_summary)")}
+        assert {"genres", "media_tags", "mb_recording_id", "mb_release_group_id"}.issubset(cols), cols
+    print("Core 28 to 29 rebuilt ops_file_summary with radio columns and preserved rows and witnesses")
 
     # Offline selected search reads the existing profile before any writer upgrades it.
     library = profile / "data" / "library.sqlite"

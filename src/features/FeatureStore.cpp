@@ -257,6 +257,7 @@ std::unique_ptr<FeatureStore> FeatureStore::forSelectedFiles(const QList<Selecte
     const auto db = view->m_db;
     if (!view->isOpen() || view->m_schemaVersion != maximumSchemaVersion
         || !hasTable(db, QStringLiteral("analysis_file_sources")) || !view->m_db.transaction()) return view;
+    view->m_hasTransaction = true;
 
     const auto qualifiedGroup = [&](SqlUtil::Query &query, const QString &key, const QString &version) {
         query.bindValue(0, key);
@@ -442,7 +443,13 @@ void FeatureStore::close()
     MUZAITEN_ASSERT_NOT_GUI("FeatureStore::close");
     m_schemaVersion = -1;
     if (m_db.isValid()) {
+        if (m_hasTransaction && m_db.isOpen()) {
+            m_db.rollback();
+        }
+        m_hasTransaction = false;
         m_db.close();
+    } else {
+        m_hasTransaction = false;
     }
     m_db = QSqlDatabase();
     if (m_connectionAdded) {

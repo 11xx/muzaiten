@@ -588,7 +588,7 @@ def schema3(pair):
                 "SELECT name FROM sqlite_master WHERE type='table' "
                 "AND name NOT GLOB 'ops_file_*' AND name NOT GLOB 'ops_binding_*' AND name NOT GLOB 'sqlite_*' "
                 "AND name NOT GLOB 'history_count_*' AND name NOT GLOB 'history_timeline*' AND name NOT IN ('history_runtime','history_recovery_occurrence','ops_source_group') "
-                "AND name NOT GLOB 'ops_rating_*' AND name NOT GLOB 'ops_portable_*' AND name NOT GLOB 'mpd_*' AND name NOT IN ('ops_catalogue_revision','ops_genre_settings','playlist','occurrence','playlist_history','ops_queue_doc','ops_queue_occurrence_hint','ops_adhoc_file')"
+                "AND name NOT GLOB 'ops_rating_*' AND name NOT GLOB 'ops_portable_*' AND name NOT GLOB 'mpd_*' AND name NOT IN ('ops_catalogue_revision','ops_genre_settings','playlist','occurrence','playlist_history','ops_queue_doc','ops_queue_occurrence_hint','ops_adhoc_file','ops_adhoc_content','ops_chromaprint_index','ops_chromaprint_band')"
             ).fetchall()
             return {table: db.execute(f'SELECT * FROM "{table}" ORDER BY 1').fetchall() for table, in tables}
 
@@ -611,7 +611,7 @@ def schema3(pair):
     assert pair.view("binding", listen=A5)["entry"]["recording"] == R
     assert old == [private_rows(path) for path in stores]
     assert original == [path.read_bytes() for path in witnesses]
-    for path, version in zip(stores, (24, 9), strict=True):
+    for path, version in zip(stores, (29, 9), strict=True):
         with closing(sqlite3.connect(path)) as db:
             assert db.execute("PRAGMA user_version").fetchone() == (version,)
             if path == pair.history:
@@ -643,6 +643,41 @@ def _history_rows(path, statements):
         return [db.execute(sql).fetchall() for sql in statements]
 
 
+def dirty_listen_pruning(make_pair, root):
+    """Settled ops_dirty_listen rows beyond the 1024-sequence retention tail are pruned on refresh."""
+    pair = make_pair(root)
+    pair.call("init")
+    assert pair.call("trust", "seed-trust", ACTOR, "grant").splitlines()[0] == "core 1 0"
+    # Seed settled pair sequence 2..1500 so position > 1024 triggers tail pruning even when cut is current.
+    with closing(sqlite3.connect(pair.file)) as core_db, core_db:
+        effect = core_db.execute("SELECT effect FROM ops_pair_event WHERE seq=1").fetchone()[0]
+        core_frontier = core_db.execute("SELECT frontier FROM core_meta WHERE singleton=1").fetchone()[0]
+        core_db.executemany(
+            "INSERT INTO ops_pair_event(seq,token,command_id,request,effect,core_frontier,core_changed,state) "
+            "VALUES(?,?,NULL,NULL,?,?,0,1)",
+            [(seq, f"prune-tok-{seq}", effect, core_frontier) for seq in range(2, 1501)],
+        )
+        core_db.execute("UPDATE ops_pair_progress SET settled=1500 WHERE singleton=1")
+    with closing(sqlite3.connect(pair.history)) as hist_db, hist_db:
+        hist_frontier = hist_db.execute("SELECT frontier FROM history_meta WHERE singleton=1").fetchone()[0]
+        hist_db.executemany(
+            "INSERT INTO ops_pair_receipt(seq,token,core_frontier,history_frontier,history_changed,diagnostic) "
+            "VALUES(?,?,?,?,0,NULL)",
+            [(seq, f"prune-tok-{seq}", core_frontier, hist_frontier) for seq in range(2, 1501)],
+        )
+        hist_db.execute("UPDATE history_count_cut SET sequence=1500,frontier=?,dirty=0 WHERE singleton=1",
+                        (hist_frontier,))
+        hist_db.executemany(
+            "INSERT OR IGNORE INTO ops_dirty_listen(seq,listen_id) VALUES(?,?)",
+            [(1, A1), (100, A2), (476, A3), (477, A5), (1500, A1)],
+        )
+    assert pair.view(recording=R)["buckets"]["counted"] == 0
+    with closing(sqlite3.connect(pair.history)) as hist_db:
+        remaining = hist_db.execute("SELECT seq, listen_id FROM ops_dirty_listen ORDER BY seq, listen_id").fetchall()
+    assert remaining == [(477, A5), (1500, A1)], remaining
+    print("Settled ops_dirty_listen rows older than the 1024-sequence retention tail pruned cleanly")
+
+
 def main():
     paired, single, core, native, archive = (Path(arg).resolve() for arg in sys.argv[1:6])
     reference = Path(sys.argv[6]).resolve() if len(sys.argv) > 6 and sys.argv[6] != "-" else None
@@ -669,6 +704,7 @@ def main():
         singleton_cancel(make_pair, root / "singleton-cancel")
         history_edit_trust_invalidation(make_pair, root / "edit-trust")
         singleton_cost(make_pair, root / "singleton-cost")
+        dirty_listen_pruning(make_pair, root / "dirty-prune")
 
 
 if __name__ == "__main__":

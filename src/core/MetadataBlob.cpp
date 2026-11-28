@@ -1,6 +1,7 @@
 #include "core/MetadataBlob.h"
 
 #include "core/FileRatingObservation.h"
+#include "core/GenreTags.h"
 
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -355,6 +356,23 @@ CapturedSummary summarizeCaptured(const FullMetadata &capture, QStringView filen
     out.mbRecordingId = firstOf({QLatin1String("MUSICBRAINZ_TRACKID"), QLatin1String("MUSICBRAINZ_RECORDINGID")});
     out.mbTrackId = firstOf({QLatin1String("MUSICBRAINZ_RELEASETRACKID")});
     out.mbWorkId = firstOf({QLatin1String("MUSICBRAINZ_WORKID")});
+
+    const QStringList displayGenres = GenreTags::fromMetadata(capture);
+    out.foldedGenres.reserve(displayGenres.size());
+    for (const QString &genre : displayGenres) {
+        const QString folded = GenreTags::folded(genre);
+        if (!folded.isEmpty() && !out.foldedGenres.contains(folded)) {
+            out.foldedGenres.append(folded);
+        }
+    }
+    for (auto it = capture.tags.cbegin(); it != capture.tags.cend(); ++it) {
+        if (it.key().compare(QLatin1String("MEDIA"), Qt::CaseInsensitive) == 0) {
+            for (const QString &entry : it.value()) {
+                const QString trimmed = entry.trimmed();
+                if (!trimmed.isEmpty()) out.mediaTags.append(trimmed);
+            }
+        }
+    }
 
     if (out.title.isEmpty()) out.title = baseName;
     if (out.albumTitle.isEmpty()) out.albumTitle = QStringLiteral("[unknown album]");

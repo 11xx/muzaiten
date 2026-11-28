@@ -178,6 +178,23 @@ void upsertChromaprintIndex(const Database &db, RowId fileRid, RowId evidenceRid
     }
 }
 
+namespace {
+std::string joinUnitSeparated(const QStringList &items)
+{
+    if (items.isEmpty()) return {};
+    std::string out;
+    bool first = true;
+    for (const QString &item : items) {
+        const QByteArray utf8 = item.toUtf8();
+        if (utf8.isEmpty()) continue;
+        if (!first) out.push_back('\x1f');
+        first = false;
+        out.append(utf8.constData(), static_cast<std::size_t>(utf8.size()));
+    }
+    return out;
+}
+} // namespace
+
 void upsertFileSummary(const Database &db, RowId fileRid, RowId version, std::string_view nativePath,
     std::int64_t durationMs, musicdata::ByteView archive, std::int64_t archiveSize)
 {
@@ -197,8 +214,9 @@ void upsertFileSummary(const Database &db, RowId fileRid, RowId version, std::st
             file_rid,version,title,artist_name,album_artist_name,album_title,
             title_sort,artist_sort,album_artist_sort,album_sort,
             date,original_date,track_number,disc_number,duration_ms,
-            sample_rate_hz,bitrate_kbps,channels,bit_depth,codec,file_rating)
-        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
+            sample_rate_hz,bitrate_kbps,channels,bit_depth,codec,file_rating,
+            genres,media_tags,mb_recording_id,mb_release_group_id)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)
         ON CONFLICT(file_rid) DO UPDATE SET
             version=excluded.version,title=excluded.title,artist_name=excluded.artist_name,
             album_artist_name=excluded.album_artist_name,album_title=excluded.album_title,
@@ -208,14 +226,18 @@ void upsertFileSummary(const Database &db, RowId fileRid, RowId version, std::st
             track_number=excluded.track_number,disc_number=excluded.disc_number,
             duration_ms=excluded.duration_ms,sample_rate_hz=excluded.sample_rate_hz,
             bitrate_kbps=excluded.bitrate_kbps,channels=excluded.channels,
-            bit_depth=excluded.bit_depth,codec=excluded.codec,file_rating=excluded.file_rating)",
+            bit_depth=excluded.bit_depth,codec=excluded.codec,file_rating=excluded.file_rating,
+            genres=excluded.genres,media_tags=excluded.media_tags,
+            mb_recording_id=excluded.mb_recording_id,mb_release_group_id=excluded.mb_release_group_id)",
         fileRid, version, utf8(summary.title), utf8(summary.artistName), utf8(summary.albumArtistName),
         utf8(summary.albumTitle), utf8(summary.titleSort), utf8(summary.artistSort),
         utf8(summary.albumArtistSort), utf8(summary.albumSort), utf8(summary.date), utf8(summary.originalDate),
         static_cast<RowId>(summary.trackNumber), static_cast<RowId>(summary.discNumber),
         static_cast<RowId>(durationMs), static_cast<RowId>(summary.sampleRateHz),
         static_cast<RowId>(summary.bitrateKbps), static_cast<RowId>(summary.channels),
-        static_cast<RowId>(summary.bitDepth), utf8(summary.codec), static_cast<RowId>(summary.rating0To100));
+        static_cast<RowId>(summary.bitDepth), utf8(summary.codec), static_cast<RowId>(summary.rating0To100),
+        joinUnitSeparated(summary.foldedGenres), joinUnitSeparated(summary.mediaTags),
+        utf8(summary.mbRecordingId), utf8(summary.mbReleaseGroupId));
     stmt.next();
 }
 
@@ -256,7 +278,8 @@ const std::vector<std::string_view> &expectedCoreSchemaDefinitions(RowId version
     if (version >= exactContentIdentitySchemaVersion) appendRange(exactContentIdentitySchema);
     if (version >= adHocContentProofSchemaVersion) appendRange(adHocContentProofSchema);
     if (version >= chromaprintMatchSchemaVersion) appendRange(chromaprintMatchSchema);
-    if (version >= fileSummarySchemaVersion) definitions.push_back(fileSummarySchema);
+    if (version == fileSummarySchemaVersion) definitions.push_back(fileSummarySchema);
+    else if (version >= fileSummaryRadioSchemaVersion) definitions.push_back(fileSummaryRadioSchema);
     std::sort(definitions.begin(), definitions.end());
     definitions.erase(std::unique(definitions.begin(), definitions.end()), definitions.end());
     return cache.emplace(version, std::move(definitions)).first->second;
@@ -435,7 +458,8 @@ enum class FileState {
     ExactContentIdentity = exactContentIdentitySchemaVersion,
     AdHocContentProof = adHocContentProofSchemaVersion,
     ChromaprintMatch = chromaprintMatchSchemaVersion,
-    FileSummary = fileSummarySchemaVersion
+    FileSummary = fileSummarySchemaVersion,
+    FileSummaryRadio = fileSummaryRadioSchemaVersion
 };
 
 FileState diskFile(const fs::path &file)
@@ -475,6 +499,7 @@ FileState diskFile(const fs::path &file)
     case adHocContentProofSchemaVersion: return FileState::AdHocContentProof;
     case chromaprintMatchSchemaVersion: return FileState::ChromaprintMatch;
     case fileSummarySchemaVersion: return FileState::FileSummary;
+    case fileSummaryRadioSchemaVersion: return FileState::FileSummaryRadio;
     default: fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
     }
 }
@@ -650,7 +675,10 @@ void upgrade(const Database &db, const GenerationId &generation, const std::func
         }
     }
     if (version < fileSummarySchemaVersion) {
-        db.exec(fileSummarySchema);
+        db.exec(fileSummaryRadioSchema);
+    } else if (version < fileSummaryRadioSchemaVersion) {
+        db.exec("DROP TABLE ops_file_summary");
+        db.exec(fileSummaryRadioSchema);
     }
     db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     tx.commit();
@@ -731,7 +759,7 @@ void initializeCoreSchema(const Database &db, std::string_view generation, std::
     for (const auto *definition : exactContentIdentitySchema) db.exec(definition);
     for (const auto *definition : adHocContentProofSchema) db.exec(definition);
     for (const auto *definition : chromaprintMatchSchema) db.exec(definition);
-    db.exec(fileSummarySchema);
+    db.exec(fileSummaryRadioSchema);
     db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     write(db, "INSERT INTO core_meta VALUES(1,?1,?2,?3,0)", generation, listener, origin);
     write(db, "INSERT INTO identity(public_id,required_kind) VALUES(?1,'listener'),(?2,'origin')", listener, origin);
@@ -1521,6 +1549,7 @@ CoreResult<void> CoreStore::visitLocalFileSummaries(const std::optional<std::vec
 
         const bool hasBinding = db->version > scannerSourceSchemaVersion;
         const bool hasSummaryTable = db->version >= fileSummarySchemaVersion;
+        const bool hasRadioSummary = db->version >= fileSummaryRadioSchemaVersion;
         const std::string captureJoin = !hasBinding
             ? std::string(currentCapture) + " AND c.version=p.version"
             : std::string(currentCapture) + R"( AND (c.version=p.version OR EXISTS (
@@ -1532,12 +1561,20 @@ CoreResult<void> CoreStore::visitLocalFileSummaries(const std::optional<std::vec
         const std::string witnessJoin = hasBinding
             ? " LEFT JOIN ops_binding_content w ON w.file_rid=c.file_rid AND w.version=c.version"
             : "";
-        const std::string summaryCols = hasSummaryTable
+        const std::string summaryCols = hasRadioSummary
             ? "s.file_rid,s.title,s.artist_name,s.album_artist_name,s.album_title,"
               "s.title_sort,s.artist_sort,s.album_artist_sort,s.album_sort,"
               "s.date,s.original_date,s.track_number,s.disc_number,s.duration_ms,"
-              "s.sample_rate_hz,s.bitrate_kbps,s.channels,s.bit_depth,s.codec,s.file_rating"
-            : "NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL";
+              "s.sample_rate_hz,s.bitrate_kbps,s.channels,s.bit_depth,s.codec,s.file_rating,"
+              "s.genres,s.media_tags,s.mb_recording_id,s.mb_release_group_id"
+            : (hasSummaryTable
+                ? "s.file_rid,s.title,s.artist_name,s.album_artist_name,s.album_title,"
+                  "s.title_sort,s.artist_sort,s.album_artist_sort,s.album_sort,"
+                  "s.date,s.original_date,s.track_number,s.disc_number,s.duration_ms,"
+                  "s.sample_rate_hz,s.bitrate_kbps,s.channels,s.bit_depth,s.codec,s.file_rating,"
+                  "NULL,NULL,NULL,NULL"
+                : "NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,"
+                  "NULL,NULL,NULL,NULL");
         const std::string summaryJoin = hasSummaryTable
             ? " LEFT JOIN ops_file_summary s ON s.file_rid=c.file_rid AND s.version=c.version"
             : "";
@@ -1601,6 +1638,13 @@ CoreResult<void> CoreStore::visitLocalFileSummaries(const std::optional<std::vec
                 out.bitDepth = static_cast<int>(rows.integer(30));
                 out.codec = rows.text(31);
                 out.fileRating = static_cast<int>(rows.integer(32));
+                if (hasRadioSummary) {
+                    out.hasRadioSummary = true;
+                    out.genres = rows.text(33);
+                    out.mediaTags = rows.text(34);
+                    out.mbRecordingId = rows.text(35);
+                    out.mbReleaseGroupId = rows.text(36);
+                }
                 visit(out);
                 continue;
             }
@@ -1690,8 +1734,9 @@ CoreResult<std::size_t> CoreStore::backfillFileSummaries(unsigned limit, const s
                 file_rid,version,title,artist_name,album_artist_name,album_title,
                 title_sort,artist_sort,album_artist_sort,album_sort,
                 date,original_date,track_number,disc_number,duration_ms,
-                sample_rate_hz,bitrate_kbps,channels,bit_depth,codec,file_rating)
-            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
+                sample_rate_hz,bitrate_kbps,channels,bit_depth,codec,file_rating,
+                genres,media_tags,mb_recording_id,mb_release_group_id)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)
             ON CONFLICT(file_rid) DO UPDATE SET
                 version=excluded.version,title=excluded.title,artist_name=excluded.artist_name,
                 album_artist_name=excluded.album_artist_name,album_title=excluded.album_title,
@@ -1701,7 +1746,9 @@ CoreResult<std::size_t> CoreStore::backfillFileSummaries(unsigned limit, const s
                 track_number=excluded.track_number,disc_number=excluded.disc_number,
                 duration_ms=excluded.duration_ms,sample_rate_hz=excluded.sample_rate_hz,
                 bitrate_kbps=excluded.bitrate_kbps,channels=excluded.channels,
-                bit_depth=excluded.bit_depth,codec=excluded.codec,file_rating=excluded.file_rating)");
+                bit_depth=excluded.bit_depth,codec=excluded.codec,file_rating=excluded.file_rating,
+                genres=excluded.genres,media_tags=excluded.media_tags,
+                mb_recording_id=excluded.mb_recording_id,mb_release_group_id=excluded.mb_release_group_id)");
 
         std::size_t filled = 0;
         constexpr qint64 maxCaptureBytes = 256 * 1024;
@@ -1742,6 +1789,12 @@ CoreResult<std::size_t> CoreStore::backfillFileSummaries(unsigned limit, const s
             upsert.bindInteger(19, static_cast<RowId>(summary.bitDepth));
             bindQString(20, summary.codec);
             upsert.bindInteger(21, static_cast<RowId>(summary.rating0To100));
+            const std::string genresJoined = joinUnitSeparated(summary.foldedGenres);
+            const std::string mediaJoined = joinUnitSeparated(summary.mediaTags);
+            upsert.bindText(22, genresJoined);
+            upsert.bindText(23, mediaJoined);
+            bindQString(24, summary.mbRecordingId);
+            bindQString(25, summary.mbReleaseGroupId);
             upsert.next();
             upsert.reset();
             ++filled;
@@ -2141,6 +2194,7 @@ CoreResult<void> CoreStore::resolvePlaylistRecordings(std::span<const PlaylistRe
 
         const bool hasBinding = db->version > scannerSourceSchemaVersion;
         const bool hasSummaryTable = db->version >= fileSummarySchemaVersion;
+        const bool hasRadioSummary = db->version >= fileSummaryRadioSchemaVersion;
         const std::string captureJoin = !hasBinding
             ? std::string(currentCapture) + " AND c.version=p.version"
             : std::string(currentCapture) + R"( AND (c.version=p.version OR EXISTS (
@@ -2152,12 +2206,20 @@ CoreResult<void> CoreStore::resolvePlaylistRecordings(std::span<const PlaylistRe
         const std::string witnessJoin = hasBinding
             ? " LEFT JOIN ops_binding_content w ON w.file_rid=c.file_rid AND w.version=c.version"
             : "";
-        const std::string summaryCols = hasSummaryTable
+        const std::string summaryCols = hasRadioSummary
             ? "s.file_rid,s.title,s.artist_name,s.album_artist_name,s.album_title,"
               "s.title_sort,s.artist_sort,s.album_artist_sort,s.album_sort,"
               "s.date,s.original_date,s.track_number,s.disc_number,s.duration_ms,"
-              "s.sample_rate_hz,s.bitrate_kbps,s.channels,s.bit_depth,s.codec,s.file_rating"
-            : "NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL";
+              "s.sample_rate_hz,s.bitrate_kbps,s.channels,s.bit_depth,s.codec,s.file_rating,"
+              "s.genres,s.media_tags,s.mb_recording_id,s.mb_release_group_id"
+            : (hasSummaryTable
+                ? "s.file_rid,s.title,s.artist_name,s.album_artist_name,s.album_title,"
+                  "s.title_sort,s.artist_sort,s.album_artist_sort,s.album_sort,"
+                  "s.date,s.original_date,s.track_number,s.disc_number,s.duration_ms,"
+                  "s.sample_rate_hz,s.bitrate_kbps,s.channels,s.bit_depth,s.codec,s.file_rating,"
+                  "NULL,NULL,NULL,NULL"
+                : "NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,"
+                  "NULL,NULL,NULL,NULL");
         const std::string summaryJoin = hasSummaryTable
             ? " LEFT JOIN ops_file_summary s ON s.file_rid=c.file_rid AND s.version=c.version"
             : "";
@@ -2255,6 +2317,13 @@ CoreResult<void> CoreStore::resolvePlaylistRecordings(std::span<const PlaylistRe
                 out.bitDepth = static_cast<int>(row.integer(30));
                 out.codec = row.text(31);
                 out.fileRating = static_cast<int>(row.integer(32));
+                if (hasRadioSummary) {
+                    out.hasRadioSummary = true;
+                    out.genres = row.text(33);
+                    out.mediaTags = row.text(34);
+                    out.mbRecordingId = row.text(35);
+                    out.mbReleaseGroupId = row.text(36);
+                }
                 visit(index, canonical, &out, nullptr);
                 return true;
             }

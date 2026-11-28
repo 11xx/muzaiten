@@ -11344,6 +11344,10 @@ void LocalFileExplorerTest::fileSummaryBackfillAndActiveRatingsParity()
         tags.insert("TRACKNUMBER", TagLib::String(trackPos));
         tags.insert("DISCNUMBER", TagLib::String("1/1"));
         tags.insert("DATE", TagLib::String(date));
+        tags.insert("GENRE", TagLib::String("Synth-Pop; Indie Rock"));
+        tags.insert("MEDIA", TagLib::String("Vinyl"));
+        tags.insert("MUSICBRAINZ_TRACKID", TagLib::String("11111111-2222-3333-4444-555555555555"));
+        tags.insert("MUSICBRAINZ_RELEASEGROUPID", TagLib::String("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
         if (fmpsTag && *fmpsTag) tags.insert("FMPS_RATING", TagLib::String(fmpsTag));
         return file.file()->setProperties(tags).isEmpty() && file.file()->save();
     };
@@ -11446,6 +11450,22 @@ void LocalFileExplorerTest::fileSummaryBackfillAndActiveRatingsParity()
             [&](std::size_t, md::ByteView, std::int64_t) { ++fallbackHits; }).has_value());
         QCOMPARE(summaryHits, 4);
         QCOMPARE(fallbackHits, 0);
+
+        int radioSummaryRows = 0;
+        QVERIFY(coreRo->visitLocalFileSummaries(std::nullopt, [&](const domain::CoreStore::LocalFileSummaryRow &row) {
+            QVERIFY(row.hasSummary);
+            QVERIFY(row.hasRadioSummary);
+            QCOMPARE(QString::fromUtf8(row.genres.data(), static_cast<qsizetype>(row.genres.size())),
+                     u"synth-pop\x1findie rock"_s);
+            QCOMPARE(QString::fromUtf8(row.mediaTags.data(), static_cast<qsizetype>(row.mediaTags.size())),
+                     u"Vinyl"_s);
+            QCOMPARE(QString::fromUtf8(row.mbRecordingId.data(), static_cast<qsizetype>(row.mbRecordingId.size())),
+                     u"11111111-2222-3333-4444-555555555555"_s);
+            QCOMPARE(QString::fromUtf8(row.mbReleaseGroupId.data(), static_cast<qsizetype>(row.mbReleaseGroupId.size())),
+                     u"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"_s);
+            ++radioSummaryRows;
+        }).has_value());
+        QCOMPARE(radioSummaryRows, 4);
 
         Database profileDb(u"summary-parity-with"_s);
         QVERIFY(profileDb.open(stores.library(false).path()));
@@ -11553,6 +11573,22 @@ void LocalFileExplorerTest::fileSummaryBackfillAndActiveRatingsParity()
             [&](std::size_t, md::ByteView, std::int64_t) { ++fallbackHits; }).has_value());
         QCOMPARE(summaryHits, 4);
         QCOMPARE(fallbackHits, 0);
+
+        int radioSummaryRows = 0;
+        QVERIFY(coreRo->visitLocalFileSummaries(std::nullopt, [&](const domain::CoreStore::LocalFileSummaryRow &row) {
+            QVERIFY(row.hasSummary);
+            QVERIFY(row.hasRadioSummary);
+            QCOMPARE(QString::fromUtf8(row.genres.data(), static_cast<qsizetype>(row.genres.size())),
+                     u"synth-pop\x1findie rock"_s);
+            QCOMPARE(QString::fromUtf8(row.mediaTags.data(), static_cast<qsizetype>(row.mediaTags.size())),
+                     u"Vinyl"_s);
+            QCOMPARE(QString::fromUtf8(row.mbRecordingId.data(), static_cast<qsizetype>(row.mbRecordingId.size())),
+                     u"11111111-2222-3333-4444-555555555555"_s);
+            QCOMPARE(QString::fromUtf8(row.mbReleaseGroupId.data(), static_cast<qsizetype>(row.mbReleaseGroupId.size())),
+                     u"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"_s);
+            ++radioSummaryRows;
+        }).has_value());
+        QCOMPARE(radioSummaryRows, 4);
     }
 }
 

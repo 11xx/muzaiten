@@ -109,6 +109,7 @@ private:
     QSqlDatabase m_db;
     int m_schemaVersion = -1;
     bool m_connectionAdded = false;
+    bool m_hasTransaction = false;
     struct SelectedPaths {
         QHash<QString, qint64> byPath;
         QHash<QString, ScanReadWitness> witnessed;

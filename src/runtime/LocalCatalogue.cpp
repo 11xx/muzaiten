@@ -223,6 +223,10 @@ Track projectLocalSummary(const CoreStore::LocalFileSummaryRow &file, const QStr
     track.codec = capturedCodec.isEmpty() ? suffix : capturedCodec;
     track.rating0To100 = file.fileRating;
     track.effectiveRating0To100 = file.fileRating;
+    if (file.hasRadioSummary) {
+        track.musicBrainz.recordingId = utf8(file.mbRecordingId);
+        track.musicBrainz.releaseGroupId = utf8(file.mbReleaseGroupId);
+    }
     return track;
 }
 

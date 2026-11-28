@@ -80,6 +80,8 @@ struct CapturedSummary {
     QString mbRecordingId;
     QString mbTrackId;
     QString mbWorkId;
+    QStringList foldedGenres;
+    QStringList mediaTags;
 };
 
 // Projects display, sort, rating, technical, and MusicBrainz fields directly

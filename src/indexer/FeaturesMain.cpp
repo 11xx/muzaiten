@@ -3719,6 +3719,14 @@ int runIndexes(const IndexesOptions &options)
         created = createStoreIndexes(database);
         transaction.commit();
         checkpointFeaturesWal(database);
+    } else {
+        const QString canonicalPath = info.canonicalFilePath().isEmpty()
+            ? info.absoluteFilePath()
+            : info.canonicalFilePath();
+        const QFileInfo walInfo(canonicalPath + QStringLiteral("-wal"));
+        if (walInfo.exists() && walInfo.size() > 0) {
+            checkpointFeaturesWal(database);
+        }
     }
 
     if (options.json) {
