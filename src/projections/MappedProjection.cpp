@@ -1,0 +1,799 @@
+#include "projections/MappedProjection.h"
+
+#include <QByteArray>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+
+#include <algorithm>
+#include <atomic>
+#include <bit>
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <vector>
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
+#include <unistd.h>
+
+namespace muzaiten::projections {
+namespace {
+
+constexpr std::uint32_t kFlagLittleEndian = 1u << 0;
+constexpr std::size_t kHeaderAlignment = 64;
+constexpr std::uint32_t kMaxSections = 64;
+constexpr std::uint32_t kMaxStampBytes = 64 * 1024;
+
+#pragma pack(push, 1)
+struct WireHeader {
+    char magic[8];
+    std::uint32_t formatVersion;
+    std::uint32_t flags;
+    std::uint64_t totalBytes;
+    std::uint64_t payloadOffset;
+    std::uint64_t payloadChecksum;
+    std::uint64_t headerChecksum;
+    std::uint32_t stampBytes;
+    std::uint32_t sectionCount;
+    std::uint64_t reserved;
+};
+
+struct WireSectionEntry {
+    std::uint32_t id;
+    std::uint32_t alignment;
+    std::uint64_t offset;
+    std::uint64_t length;
+};
+#pragma pack(pop)
+
+static_assert(sizeof(WireHeader) == 64);
+static_assert(sizeof(WireSectionEntry) == 24);
+
+constexpr std::uint64_t kPrime1 = 11400714785074694791ULL;
+constexpr std::uint64_t kPrime2 = 14029467366897019727ULL;
+constexpr std::uint64_t kPrime3 = 1609587929392839161ULL;
+constexpr std::uint64_t kPrime4 = 9650029242287828579ULL;
+constexpr std::uint64_t kPrime5 = 2870177450012600261ULL;
+
+inline std::uint64_t readLe64(const std::byte *p) noexcept
+{
+    std::uint64_t v = 0;
+    std::memcpy(&v, p, sizeof(v));
+    if constexpr (std::endian::native == std::endian::big) v = std::byteswap(v);
+    return v;
+}
+
+inline std::uint32_t readLe32(const std::byte *p) noexcept
+{
+    std::uint32_t v = 0;
+    std::memcpy(&v, p, sizeof(v));
+    if constexpr (std::endian::native == std::endian::big) v = std::byteswap(v);
+    return v;
+}
+
+inline std::uint64_t xxhRound(std::uint64_t acc, std::uint64_t input) noexcept
+{
+    acc += input * kPrime2;
+    acc = std::rotl(acc, 31);
+    return acc * kPrime1;
+}
+
+inline std::uint64_t xxhMergeRound(std::uint64_t acc, std::uint64_t val) noexcept
+{
+    val = xxhRound(0, val);
+    acc ^= val;
+    return acc * kPrime1 + kPrime4;
+}
+
+class Xxh64Stream final {
+public:
+    explicit Xxh64Stream(std::uint64_t seed = 0) noexcept
+        : m_seed(seed)
+        , m_v1(seed + kPrime1 + kPrime2)
+        , m_v2(seed + kPrime2)
+        , m_v3(seed)
+        , m_v4(seed - kPrime1)
+    {
+    }
+
+    void update(std::span<const std::byte> data) noexcept
+    {
+        const std::byte *p = data.data();
+        const std::byte *const end = p + data.size();
+        m_totalLen += data.size();
+
+        if (m_bufLen + data.size() < 32) {
+            if (!data.empty()) {
+                std::memcpy(m_buf + m_bufLen, p, data.size());
+                m_bufLen += data.size();
+            }
+            return;
+        }
+        if (m_bufLen > 0) {
+            const std::size_t fill = 32 - m_bufLen;
+            std::memcpy(m_buf + m_bufLen, p, fill);
+            m_v1 = xxhRound(m_v1, readLe64(m_buf + 0));
+            m_v2 = xxhRound(m_v2, readLe64(m_buf + 8));
+            m_v3 = xxhRound(m_v3, readLe64(m_buf + 16));
+            m_v4 = xxhRound(m_v4, readLe64(m_buf + 24));
+            p += fill;
+            m_bufLen = 0;
+        }
+        while (p + 32 <= end) {
+            m_v1 = xxhRound(m_v1, readLe64(p + 0));
+            m_v2 = xxhRound(m_v2, readLe64(p + 8));
+            m_v3 = xxhRound(m_v3, readLe64(p + 16));
+            m_v4 = xxhRound(m_v4, readLe64(p + 24));
+            p += 32;
+        }
+        if (p < end) {
+            m_bufLen = static_cast<std::size_t>(end - p);
+            std::memcpy(m_buf, p, m_bufLen);
+        }
+    }
+
+    std::uint64_t digest() const noexcept
+    {
+        std::uint64_t h = 0;
+        if (m_totalLen >= 32) {
+            h = std::rotl(m_v1, 1) + std::rotl(m_v2, 7) + std::rotl(m_v3, 12) + std::rotl(m_v4, 18);
+            h = xxhMergeRound(h, m_v1);
+            h = xxhMergeRound(h, m_v2);
+            h = xxhMergeRound(h, m_v3);
+            h = xxhMergeRound(h, m_v4);
+        } else {
+            h = m_seed + kPrime5;
+        }
+        h += m_totalLen;
+
+        const std::byte *p = m_buf;
+        const std::byte *const end = m_buf + m_bufLen;
+        while (p + 8 <= end) {
+            std::uint64_t k1 = xxhRound(0, readLe64(p));
+            h ^= k1;
+            h = std::rotl(h, 27) * kPrime1 + kPrime4;
+            p += 8;
+        }
+        if (p + 4 <= end) {
+            h ^= static_cast<std::uint64_t>(readLe32(p)) * kPrime1;
+            h = std::rotl(h, 23) * kPrime2 + kPrime3;
+            p += 4;
+        }
+        while (p < end) {
+            h ^= static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(*p)) * kPrime5;
+            h = std::rotl(h, 11) * kPrime1;
+            ++p;
+        }
+        h ^= h >> 33;
+        h *= kPrime2;
+        h ^= h >> 29;
+        h *= kPrime3;
+        h ^= h >> 32;
+        return h;
+    }
+
+private:
+    std::uint64_t m_seed = 0;
+    std::uint64_t m_v1 = 0;
+    std::uint64_t m_v2 = 0;
+    std::uint64_t m_v3 = 0;
+    std::uint64_t m_v4 = 0;
+    std::uint64_t m_totalLen = 0;
+    std::byte m_buf[32]{};
+    std::size_t m_bufLen = 0;
+};
+
+constexpr std::uint64_t alignUp(std::uint64_t value, std::uint64_t alignment) noexcept
+{
+    if (alignment <= 1) return value;
+    const std::uint64_t rem = value % alignment;
+    return rem == 0 ? value : value + (alignment - rem);
+}
+
+constexpr bool isPowerOfTwo(std::uint32_t value) noexcept
+{
+    return value != 0 && (value & (value - 1)) == 0;
+}
+
+bool writeAll(int fd, const void *data, std::size_t size) noexcept
+{
+    const auto *bytes = static_cast<const std::byte *>(data);
+    std::size_t written = 0;
+    while (written < size) {
+        const ssize_t n = ::write(fd, bytes + written, size - written);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        written += static_cast<std::size_t>(n);
+    }
+    return true;
+}
+
+bool writeZeros(int fd, std::size_t count) noexcept
+{
+    static constexpr std::byte kZeros[256]{};
+    while (count > 0) {
+        const std::size_t chunk = std::min(count, sizeof(kZeros));
+        if (!writeAll(fd, kZeros, chunk)) return false;
+        count -= chunk;
+    }
+    return true;
+}
+
+bool fsyncDirectory(const QByteArray &dirPath) noexcept
+{
+    const int dirFd = ::open(dirPath.constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dirFd < 0) return false;
+    int rc = 0;
+    do {
+        rc = ::fsync(dirFd);
+    } while (rc < 0 && errno == EINTR);
+    ::close(dirFd);
+    return rc == 0;
+}
+
+std::uint64_t computeHeaderChecksum(const WireHeader &header,
+                                    std::string_view stamp,
+                                    std::span<const WireSectionEntry> sections) noexcept
+{
+    WireHeader copy = header;
+    copy.headerChecksum = 0;
+    Xxh64Stream h;
+    h.update(std::as_bytes(std::span(&copy, 1)));
+    h.update(std::span(reinterpret_cast<const std::byte *>(stamp.data()), stamp.size()));
+    h.update(std::as_bytes(sections));
+    return h.digest();
+}
+
+bool envMmapDisabled() noexcept
+{
+    const char *env = std::getenv("MZT_DISABLE_MMAP_PROJECTIONS");
+    return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
+}
+
+std::uint32_t readBe32(const unsigned char *p) noexcept
+{
+    return (static_cast<std::uint32_t>(p[0]) << 24)
+         | (static_cast<std::uint32_t>(p[1]) << 16)
+         | (static_cast<std::uint32_t>(p[2]) << 8)
+         | static_cast<std::uint32_t>(p[3]);
+}
+
+bool preadExact(int fd, void *buf, std::size_t count, off_t offset) noexcept
+{
+    auto *p = static_cast<std::byte *>(buf);
+    std::size_t done = 0;
+    while (done < count) {
+        const ssize_t n = ::pread(fd, p + done, count - done, offset + static_cast<off_t>(done));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        done += static_cast<std::size_t>(n);
+    }
+    return true;
+}
+
+std::atomic<std::uint64_t> g_tempCounter{0};
+
+} // namespace
+
+std::uint64_t xxh64(std::span<const std::byte> data, std::uint64_t seed) noexcept
+{
+    Xxh64Stream stream(seed);
+    stream.update(data);
+    return stream.digest();
+}
+
+std::uint64_t xxh64(std::string_view text, std::uint64_t seed) noexcept
+{
+    return xxh64(std::span(reinterpret_cast<const std::byte *>(text.data()), text.size()), seed);
+}
+
+MappedSnapshot::~MappedSnapshot()
+{
+    if (m_base != nullptr && m_base != MAP_FAILED && m_size > 0) {
+        ::munmap(m_base, m_size);
+    }
+}
+
+std::span<const std::byte> MappedSnapshot::bytes() const noexcept
+{
+    if (m_base == nullptr || m_size == 0) return {};
+    return {static_cast<const std::byte *>(m_base), m_size};
+}
+
+bool MappedSnapshot::verifyPayloadChecksum() const noexcept
+{
+    if (m_base == nullptr || m_payloadOffset > m_size) return false;
+    const auto all = bytes();
+    const auto payload = all.subspan(static_cast<std::size_t>(m_payloadOffset));
+    return xxh64(payload) == m_payloadChecksum;
+}
+
+std::optional<std::span<const std::byte>> MappedSnapshot::section(std::uint32_t id) const noexcept
+{
+    if (m_base == nullptr) return std::nullopt;
+    for (std::size_t i = 0; i < m_sectionCount; ++i) {
+        const SectionEntry &entry = m_sections[i];
+        if (entry.id == id) {
+            return std::span<const std::byte>(
+                static_cast<const std::byte *>(m_base) + entry.offset,
+                static_cast<std::size_t>(entry.length));
+        }
+    }
+    return std::nullopt;
+}
+
+void MappedSnapshot::adviseSequential() const noexcept
+{
+    if (m_base != nullptr && m_size > 0) {
+        (void)::madvise(m_base, m_size, MADV_SEQUENTIAL);
+    }
+}
+
+void MappedSnapshot::adviseRandom() const noexcept
+{
+    if (m_base != nullptr && m_size > 0) {
+        (void)::madvise(m_base, m_size, MADV_RANDOM);
+    }
+}
+
+void MappedSnapshot::adviseDontNeed() const noexcept
+{
+    if (m_base != nullptr && m_size > 0) {
+        (void)::madvise(m_base, m_size, MADV_DONTNEED);
+    }
+}
+
+bool isLocalMmapFilesystem(int fd) noexcept
+{
+    struct statfs fs{};
+    if (::fstatfs(fd, &fs) != 0) return false;
+    const auto magic = static_cast<std::uint64_t>(fs.f_type);
+    switch (magic) {
+    case 0x6969ULL:       // NFS_SUPER_MAGIC
+    case 0x517BULL:       // SMB_SUPER_MAGIC
+    case 0xFE534D42ULL:   // SMB2_SUPER_MAGIC
+    case 0xFF534D42ULL:   // CIFS_SUPER_MAGIC
+    case 0x65735546ULL:   // FUSE_SUPER_MAGIC (sshfs, rclone, etc.)
+    case 0x65735543ULL:   // FUSECTL_SUPER_MAGIC
+    case 0x01021997ULL:   // V9FS_MAGIC (9p)
+    case 0x5346414FULL:   // AFS_SUPER_MAGIC
+    case 0x73757245ULL:   // CODA_SUPER_MAGIC
+    case 0x564CULL:       // NCP_SUPER_MAGIC
+    case 0x00C36400ULL:   // CEPH_SUPER_MAGIC
+    case 0x0BD00BD0ULL:   // LUSTRE_SUPER_MAGIC
+    case 0x7461636FULL:   // OCFS2_SUPER_MAGIC
+    case 0x01161970ULL:   // GFS2_MAGIC
+    case 0x19830326ULL:   // FHGFS / BeeGFS
+    case 0x5A3C69F0ULL:   // GPFS
+        return false;
+    default:
+        return true;
+    }
+}
+
+bool isPathMmapSafe(const QString &path)
+{
+    const QByteArray encoded = QFile::encodeName(path);
+    if (encoded.isEmpty()) return false;
+    int fd = ::open(encoded.constData(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0 && errno == ENOENT) {
+        const QByteArray parent = QFile::encodeName(QFileInfo(path).absolutePath());
+        fd = ::open(parent.constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    }
+    if (fd < 0) return false;
+    const bool safe = isLocalMmapFilesystem(fd);
+    ::close(fd);
+    return safe;
+}
+
+OpenResult openMappedProjection(const QString &path,
+                                const std::array<char, 8> &expectedMagic,
+                                std::uint32_t expectedVersion,
+                                const OpenOptions &options)
+{
+    OpenResult out;
+    if (!options.ignoreEnvDisable && envMmapDisabled()) {
+        out.failure = OpenFailure::DisabledByEnv;
+        out.error = QStringLiteral("Mapped projections disabled via MZT_DISABLE_MMAP_PROJECTIONS");
+        return out;
+    }
+    const QByteArray encoded = QFile::encodeName(path);
+    if (encoded.isEmpty()) {
+        out.failure = OpenFailure::NotFound;
+        out.error = QStringLiteral("Empty projection path");
+        return out;
+    }
+    const int fd = ::open(encoded.constData(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) {
+        out.failure = OpenFailure::NotFound;
+        out.error = QString::fromLocal8Bit(std::strerror(errno));
+        return out;
+    }
+
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(fd);
+        out.failure = OpenFailure::NotRegularFile;
+        out.error = QStringLiteral("Projection path is not a regular file");
+        return out;
+    }
+    if (options.forceRejectFilesystem || !isLocalMmapFilesystem(fd)) {
+        ::close(fd);
+        out.failure = OpenFailure::NonLocalFilesystem;
+        out.error = QStringLiteral("Projection resides on a non-local filesystem");
+        return out;
+    }
+    if (st.st_size < static_cast<off_t>(sizeof(WireHeader))) {
+        ::close(fd);
+        out.failure = OpenFailure::TooSmall;
+        out.error = QStringLiteral("Projection file smaller than header");
+        return out;
+    }
+    const std::size_t fileSize = static_cast<std::size_t>(st.st_size);
+    void *mapped = ::mmap(nullptr, fileSize, PROT_READ, MAP_SHARED, fd, 0);
+    const int mapErr = errno;
+    ::close(fd);
+    if (mapped == MAP_FAILED) {
+        out.failure = OpenFailure::MapFailed;
+        out.error = QString::fromLocal8Bit(std::strerror(mapErr));
+        return out;
+    }
+
+    auto snap = std::shared_ptr<MappedSnapshot>(new MappedSnapshot());
+    snap->m_base = mapped;
+    snap->m_size = fileSize;
+
+    WireHeader header{};
+    std::memcpy(&header, mapped, sizeof(WireHeader));
+    if (std::memcmp(header.magic, expectedMagic.data(), expectedMagic.size()) != 0) {
+        out.failure = OpenFailure::BadMagic;
+        out.error = QStringLiteral("Projection magic mismatch");
+        return out;
+    }
+    if constexpr (std::endian::native == std::endian::little) {
+        if ((header.flags & kFlagLittleEndian) == 0) {
+            out.failure = OpenFailure::BadEndianness;
+            out.error = QStringLiteral("Projection endianness mismatch");
+            return out;
+        }
+    } else {
+        if ((header.flags & kFlagLittleEndian) != 0) {
+            out.failure = OpenFailure::BadEndianness;
+            out.error = QStringLiteral("Projection endianness mismatch");
+            return out;
+        }
+    }
+    if (header.formatVersion != expectedVersion) {
+        out.failure = OpenFailure::BadVersion;
+        out.error = QStringLiteral("Projection format version mismatch");
+        return out;
+    }
+    if (header.totalBytes != fileSize) {
+        out.failure = OpenFailure::SizeMismatch;
+        out.error = QStringLiteral("Projection size mismatch");
+        return out;
+    }
+    if (header.stampBytes > kMaxStampBytes || header.sectionCount > kMaxSections) {
+        out.failure = OpenFailure::CorruptHeader;
+        out.error = QStringLiteral("Projection header bounds exceeded");
+        return out;
+    }
+    const std::uint64_t stampOffset = sizeof(WireHeader);
+    const std::uint64_t tableOffset = stampOffset + header.stampBytes;
+    const std::uint64_t tableBytes = static_cast<std::uint64_t>(header.sectionCount) * sizeof(WireSectionEntry);
+    const std::uint64_t minPayloadOffset = alignUp(tableOffset + tableBytes, kHeaderAlignment);
+    if (tableOffset + tableBytes > fileSize || header.payloadOffset < minPayloadOffset || header.payloadOffset > fileSize) {
+        out.failure = OpenFailure::CorruptHeader;
+        out.error = QStringLiteral("Projection header offsets out of range");
+        return out;
+    }
+
+    const auto *rawBytes = static_cast<const std::byte *>(mapped);
+    const std::string_view stampView(reinterpret_cast<const char *>(rawBytes + stampOffset), header.stampBytes);
+    std::vector<WireSectionEntry> wireSections(header.sectionCount);
+    if (header.sectionCount > 0) {
+        std::memcpy(wireSections.data(), rawBytes + tableOffset, static_cast<std::size_t>(tableBytes));
+    }
+    if (computeHeaderChecksum(header, stampView, wireSections) != header.headerChecksum) {
+        out.failure = OpenFailure::CorruptHeader;
+        out.error = QStringLiteral("Projection header checksum mismatch");
+        return out;
+    }
+    if (!options.expectedStamp.empty() && stampView != options.expectedStamp) {
+        out.failure = OpenFailure::StampMismatch;
+        out.error = QStringLiteral("Projection upstream stamp mismatch");
+        return out;
+    }
+
+    auto entries = std::make_unique<MappedSnapshot::SectionEntry[]>(header.sectionCount);
+    for (std::uint32_t i = 0; i < header.sectionCount; ++i) {
+        const WireSectionEntry &ws = wireSections[i];
+        if (!isPowerOfTwo(ws.alignment) || ws.alignment > 4096) {
+            out.failure = OpenFailure::CorruptSectionTable;
+            out.error = QStringLiteral("Invalid section alignment");
+            return out;
+        }
+        if (ws.offset < header.payloadOffset || ws.offset > fileSize || ws.length > fileSize - ws.offset) {
+            out.failure = OpenFailure::CorruptSectionTable;
+            out.error = QStringLiteral("Section range out of bounds");
+            return out;
+        }
+        if (ws.length > 0 && (ws.offset % ws.alignment) != 0) {
+            out.failure = OpenFailure::CorruptSectionTable;
+            out.error = QStringLiteral("Section offset misaligned");
+            return out;
+        }
+        for (std::uint32_t prev = 0; prev < i; ++prev) {
+            if (entries[prev].id == ws.id) {
+                out.failure = OpenFailure::CorruptSectionTable;
+                out.error = QStringLiteral("Duplicate section id");
+                return out;
+            }
+        }
+        entries[i] = {ws.id, ws.offset, ws.length};
+    }
+
+    std::memcpy(snap->m_magic.data(), header.magic, 8);
+    snap->m_formatVersion = header.formatVersion;
+    snap->m_payloadOffset = header.payloadOffset;
+    snap->m_payloadChecksum = header.payloadChecksum;
+    snap->m_stamp.assign(stampView.data(), stampView.size());
+    snap->m_sections = std::move(entries);
+    snap->m_sectionCount = header.sectionCount;
+
+    if (options.verifyPayloadChecksum && !snap->verifyPayloadChecksum()) {
+        out.failure = OpenFailure::CorruptHeader;
+        out.error = QStringLiteral("Projection payload checksum mismatch");
+        return out;
+    }
+
+    out.snapshot = std::move(snap);
+    out.failure = OpenFailure::None;
+    return out;
+}
+
+bool writeMappedProjection(const QString &path,
+                           const std::array<char, 8> &magic,
+                           std::uint32_t formatVersion,
+                           std::string_view stamp,
+                           std::span<const SectionSpec> sections,
+                           QString *errorOut)
+{
+    const auto fail = [errorOut](const QString &msg) {
+        if (errorOut) *errorOut = msg;
+        return false;
+    };
+    if (path.isEmpty()) return fail(QStringLiteral("Empty target path"));
+    if (stamp.size() > kMaxStampBytes) return fail(QStringLiteral("Stamp exceeds maximum size"));
+    if (sections.size() > kMaxSections) return fail(QStringLiteral("Too many sections"));
+
+    const QFileInfo targetInfo(path);
+    const QString parentPath = targetInfo.absolutePath();
+    if (!QDir().mkpath(parentPath)) {
+        return fail(QStringLiteral("Failed to create directory %1").arg(parentPath));
+    }
+
+    const std::uint64_t tableOffset = sizeof(WireHeader) + stamp.size();
+    const std::uint64_t tableBytes = static_cast<std::uint64_t>(sections.size()) * sizeof(WireSectionEntry);
+    const std::uint64_t payloadOffset = alignUp(tableOffset + tableBytes, kHeaderAlignment);
+
+    std::vector<WireSectionEntry> wireSections;
+    wireSections.reserve(sections.size());
+    std::uint64_t cursor = payloadOffset;
+    for (std::size_t i = 0; i < sections.size(); ++i) {
+        const SectionSpec &spec = sections[i];
+        const std::uint32_t align = spec.alignment == 0 ? 1u : spec.alignment;
+        if (!isPowerOfTwo(align) || align > 4096) {
+            return fail(QStringLiteral("Invalid section alignment"));
+        }
+        for (std::size_t prev = 0; prev < i; ++prev) {
+            if (sections[prev].id == spec.id) {
+                return fail(QStringLiteral("Duplicate section id"));
+            }
+        }
+        cursor = alignUp(cursor, align);
+        wireSections.push_back(WireSectionEntry{
+            spec.id,
+            align,
+            cursor,
+            static_cast<std::uint64_t>(spec.data.size()),
+        });
+        cursor += static_cast<std::uint64_t>(spec.data.size());
+    }
+    const std::uint64_t totalBytes = alignUp(cursor, 8);
+
+    // Compute payload checksum over [payloadOffset, totalBytes) including alignment padding zeros.
+    Xxh64Stream payloadHash;
+    std::uint64_t hashPos = payloadOffset;
+    static constexpr std::byte kZeros[64]{};
+    for (std::size_t i = 0; i < sections.size(); ++i) {
+        const std::uint64_t pad = wireSections[i].offset - hashPos;
+        if (pad > 0) {
+            std::uint64_t rem = pad;
+            while (rem > 0) {
+                const std::size_t n = static_cast<std::size_t>(std::min<std::uint64_t>(rem, sizeof(kZeros)));
+                payloadHash.update(std::span(kZeros, n));
+                rem -= n;
+            }
+            hashPos += pad;
+        }
+        if (!sections[i].data.empty()) {
+            payloadHash.update(sections[i].data);
+            hashPos += sections[i].data.size();
+        }
+    }
+    if (totalBytes > hashPos) {
+        const std::size_t tailPad = static_cast<std::size_t>(totalBytes - hashPos);
+        payloadHash.update(std::span(kZeros, tailPad));
+    }
+
+    WireHeader header{};
+    std::memcpy(header.magic, magic.data(), 8);
+    header.formatVersion = formatVersion;
+    header.flags = (std::endian::native == std::endian::little) ? kFlagLittleEndian : 0u;
+    header.totalBytes = totalBytes;
+    header.payloadOffset = payloadOffset;
+    header.payloadChecksum = payloadHash.digest();
+    header.stampBytes = static_cast<std::uint32_t>(stamp.size());
+    header.sectionCount = static_cast<std::uint32_t>(sections.size());
+    header.reserved = 0;
+    header.headerChecksum = computeHeaderChecksum(header, stamp, wireSections);
+
+    const std::uint64_t seq = g_tempCounter.fetch_add(1, std::memory_order_relaxed);
+    const QString tmpPath = QStringLiteral("%1.tmp.%2.%3")
+                                .arg(path)
+                                .arg(static_cast<qulonglong>(::getpid()))
+                                .arg(static_cast<qulonglong>(seq));
+    const QByteArray tmpEncoded = QFile::encodeName(tmpPath);
+    const QByteArray finalEncoded = QFile::encodeName(path);
+
+    const int fd = ::open(tmpEncoded.constData(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        return fail(QStringLiteral("Failed to create temp projection %1: %2")
+                        .arg(tmpPath, QString::fromLocal8Bit(std::strerror(errno))));
+    }
+
+    bool ok = true;
+    ok = ok && writeAll(fd, &header, sizeof(header));
+    if (ok && !stamp.empty()) ok = writeAll(fd, stamp.data(), stamp.size());
+    if (ok && !wireSections.empty()) {
+        ok = writeAll(fd, wireSections.data(), wireSections.size() * sizeof(WireSectionEntry));
+    }
+    std::uint64_t filePos = tableOffset + tableBytes;
+    if (ok && payloadOffset > filePos) {
+        ok = writeZeros(fd, static_cast<std::size_t>(payloadOffset - filePos));
+        filePos = payloadOffset;
+    }
+    for (std::size_t i = 0; ok && i < sections.size(); ++i) {
+        if (wireSections[i].offset > filePos) {
+            ok = writeZeros(fd, static_cast<std::size_t>(wireSections[i].offset - filePos));
+            filePos = wireSections[i].offset;
+        }
+        if (ok && !sections[i].data.empty()) {
+            ok = writeAll(fd, sections[i].data.data(), sections[i].data.size());
+            filePos += sections[i].data.size();
+        }
+    }
+    if (ok && totalBytes > filePos) {
+        ok = writeZeros(fd, static_cast<std::size_t>(totalBytes - filePos));
+    }
+    if (ok) {
+        int rc = 0;
+        do {
+            rc = ::fdatasync(fd);
+        } while (rc < 0 && errno == EINTR);
+        ok = (rc == 0);
+    }
+    const int writeErr = errno;
+    if (::close(fd) != 0 && ok) {
+        ok = false;
+    }
+    if (!ok) {
+        ::unlink(tmpEncoded.constData());
+        return fail(QStringLiteral("Failed writing projection %1: %2")
+                        .arg(path, QString::fromLocal8Bit(std::strerror(writeErr))));
+    }
+    if (::rename(tmpEncoded.constData(), finalEncoded.constData()) != 0) {
+        const int renErr = errno;
+        ::unlink(tmpEncoded.constData());
+        return fail(QStringLiteral("Failed publishing projection %1: %2")
+                        .arg(path, QString::fromLocal8Bit(std::strerror(renErr))));
+    }
+    (void)fsyncDirectory(QFile::encodeName(parentPath));
+    return true;
+}
+
+std::string sqliteFileStamp(const QString &dbPath)
+{
+    const QByteArray encoded = QFile::encodeName(dbPath);
+    if (encoded.isEmpty()) return {};
+    const int fd = ::open(encoded.constData(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return {};
+    struct stat st{};
+    unsigned char hdr[100]{};
+    const bool statOk = (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode));
+    const bool hdrOk = statOk && st.st_size >= 100 && preadExact(fd, hdr, sizeof(hdr), 0);
+    ::close(fd);
+    if (!statOk) return {};
+
+    std::uint32_t changeCounter = 0;
+    std::uint32_t pageCount = 0;
+    std::uint32_t schemaCookie = 0;
+    if (hdrOk) {
+        changeCounter = readBe32(hdr + 24);
+        pageCount = readBe32(hdr + 28);
+        schemaCookie = readBe32(hdr + 40);
+    }
+
+    std::uint64_t walSize = 0;
+    std::int64_t walMtimeSec = 0;
+    std::int64_t walMtimeNsec = 0;
+    std::uint64_t walFingerprint = 0;
+    const QByteArray walEncoded = QFile::encodeName(dbPath + QStringLiteral("-wal"));
+    const int walFd = ::open(walEncoded.constData(), O_RDONLY | O_CLOEXEC);
+    if (walFd >= 0) {
+        struct stat wst{};
+        if (::fstat(walFd, &wst) == 0 && S_ISREG(wst.st_mode) && wst.st_size > 0) {
+            walSize = static_cast<std::uint64_t>(wst.st_size);
+            walMtimeSec = wst.st_mtim.tv_sec;
+            walMtimeNsec = wst.st_mtim.tv_nsec;
+            Xxh64Stream wh;
+            std::byte head[64]{};
+            const std::size_t headLen = static_cast<std::size_t>(std::min<off_t>(wst.st_size, 64));
+            if (preadExact(walFd, head, headLen, 0)) {
+                wh.update(std::span(head, headLen));
+            }
+            if (wst.st_size > 64) {
+                std::byte tail[64]{};
+                const std::size_t tailLen = static_cast<std::size_t>(std::min<off_t>(wst.st_size - 64, 64));
+                if (preadExact(walFd, tail, tailLen, wst.st_size - static_cast<off_t>(tailLen))) {
+                    wh.update(std::span(tail, tailLen));
+                }
+            }
+            walFingerprint = wh.digest();
+        }
+        ::close(walFd);
+    }
+
+    char buf[256];
+    const int n = std::snprintf(
+        buf, sizeof(buf),
+        "v1:%llu:%llu:%lld.%09lld:%u:%u:%u:w%llu:%lld.%09lld:%016llx",
+        static_cast<unsigned long long>(st.st_ino),
+        static_cast<unsigned long long>(st.st_size),
+        static_cast<long long>(st.st_mtim.tv_sec),
+        static_cast<long long>(st.st_mtim.tv_nsec),
+        changeCounter,
+        pageCount,
+        schemaCookie,
+        static_cast<unsigned long long>(walSize),
+        static_cast<long long>(walMtimeSec),
+        static_cast<long long>(walMtimeNsec),
+        static_cast<unsigned long long>(walFingerprint));
+    if (n <= 0) return {};
+    return std::string(buf, static_cast<std::size_t>(std::min<int>(n, static_cast<int>(sizeof(buf) - 1))));
+}
+
+QString projectionCachePath(const QString &cacheDir, const QString &prefix, const QString &sourcePath)
+{
+    if (cacheDir.isEmpty() || sourcePath.isEmpty()) return {};
+    const QFileInfo info(sourcePath);
+    const QString canonical = info.canonicalFilePath().isEmpty() ? info.absoluteFilePath() : info.canonicalFilePath();
+    const QByteArray utf8 = canonical.toUtf8();
+    const std::uint64_t hash = xxh64(std::span(reinterpret_cast<const std::byte *>(utf8.constData()),
+                                               static_cast<std::size_t>(utf8.size())));
+    return QDir(cacheDir).filePath(QStringLiteral("projections/%1-%2.idx")
+                                       .arg(prefix, QString::number(hash, 16).rightJustified(16, u'0')));
+}
+
+} // namespace muzaiten::projections

@@ -372,6 +372,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                         });
                         scheduleStartupJob(1500, [](AppCore &c) { c.scanService()->pumpMetadataFill(); });
                         scheduleStartupJob(2500, [](AppCore &c) { c.scheduleLegacyIdentityReconciliation(); });
+                        scheduleStartupJob(3500, [](AppCore &c) { c.scheduleFeaturesProjectionMaintenance(); });
                         state->core->scheduleFileSummaryBackfill();
                     }
                 }

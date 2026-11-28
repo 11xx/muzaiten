@@ -112,6 +112,7 @@ public:
     void scheduleLegacyIdentityReconciliation();
     void scheduleFileSummaryBackfill();
     void pumpFileSummaryBackfill();
+    void scheduleFeaturesProjectionMaintenance();
     void beginLibraryRootsUpdate(std::function<void()> ready);
     void endLibraryRootsUpdate(std::optional<QVector<ScanRoot>> updated = std::nullopt);
     bool libraryRootsUpdateActive() const
@@ -711,6 +712,9 @@ private:
     std::function<void()> m_radioPreparationFinishedHook;
     std::function<void()> m_radioPreparationBeforeCommitHook;
     QSet<QThread *> m_radioWorkers;
+    QThread *m_featuresMaintenanceWorker = nullptr;
+    std::shared_ptr<std::atomic_bool> m_featuresMaintenanceCancel;
+    std::function<void()> m_featuresMaintenanceDrained;
     std::shared_ptr<std::atomic_bool> m_adHocAdmissionCancel = std::make_shared<std::atomic_bool>(false);
     int m_activeAdHocAdmissions = 0;
     std::function<void()> m_adHocAdmissionsDrained;

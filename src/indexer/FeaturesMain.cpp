@@ -1,3 +1,4 @@
+#include "app/AppPaths.h"
 #include "app/StoreGeneration.h"
 #include "core/AllocatorTuning.h"
 #include "features/AnalysisSource.h"
@@ -5,6 +6,7 @@
 #include "features/FeatureStoreIndexes.h"
 #include "features/FeatureStoreLock.h"
 #include "features/ProviderClient.h"
+#include "projections/FeaturesProjection.h"
 #include "fs/MediaProbe.h"
 #include "indexer/DecodeGate.h"
 #include "indexer/Dsp.h"
@@ -1596,6 +1598,11 @@ void writeAnalysisSource(QSqlDatabase &database, const FileAnalysis &analysis)
     query.addBindValue(analysis.sourceKey.isEmpty() ? QVariant() : QVariant(analysis.sourceKey));
     query.addBindValue(QLatin1String(Dsp::kDspVersion));
     execPrepared(query);
+    QSqlQuery markNative(database);
+    prepareOrFail(markNative, QStringLiteral(
+        "INSERT INTO meta(key, value) VALUES('provenance_native', '1')"
+        " ON CONFLICT(key) DO UPDATE SET value = '1'"));
+    execPrepared(markNative);
 }
 
 void prepareFileFeaturesUpsert(QSqlQuery &query)
@@ -3385,7 +3392,16 @@ int runRefresh(const RefreshOptions &options)
 
     const bool semanticEnabled = options.semantic.value_or(settingEnabled(readStateSetting(
         options.statePath, QStringLiteral("analysis.semantic.enabled"), QStringLiteral("false"))));
+    const auto refreshProjection = [&] {
+        if (stopRequested()) return;
+        const QString cacheDir = AppPaths::resolveProfile().cache;
+        const QString idxPath = muzaiten::projections::FeaturesProjection::defaultIndexPath(options.featuresPath, cacheDir);
+        if (!idxPath.isEmpty() && muzaiten::projections::isPathMmapSafe(idxPath)) {
+            (void)muzaiten::projections::FeaturesProjection::build(options.featuresPath, idxPath, /*qualifiedMode=*/true);
+        }
+    };
     if (!semanticEnabled) {
+        refreshProjection();
         result.insert(QStringLiteral("semantic"), QJsonObject{{QStringLiteral("state"), QStringLiteral("disabled")}});
         emitTerminalResult(result, options.json, options.progress);
         return 0;
@@ -3480,6 +3496,7 @@ int runRefresh(const RefreshOptions &options)
     }
     result.insert(QStringLiteral("semantic"), semantic);
     checkpointFeaturesWalFile(options.featuresPath);
+    refreshProjection();
     if (stopRequested()) {
         result.insert(QStringLiteral("canceled"), true);
         emitTerminalResult(result, options.json, options.progress);

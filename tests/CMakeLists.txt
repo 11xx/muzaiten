@@ -285,6 +285,24 @@ target_compile_features(test_feature_store PRIVATE cxx_std_26)
 add_test(NAME test_feature_store COMMAND test_feature_store)
 set_tests_properties(test_feature_store PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
+add_executable(test_mapped_projection
+    test_mapped_projection.cpp
+)
+target_include_directories(test_mapped_projection PRIVATE ../src)
+target_link_libraries(test_mapped_projection PRIVATE muzaiten_core Qt6::Core Qt6::Sql Qt6::Test)
+target_compile_features(test_mapped_projection PRIVATE cxx_std_26)
+add_test(NAME test_mapped_projection COMMAND test_mapped_projection)
+set_tests_properties(test_mapped_projection PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+add_executable(test_features_projection
+    test_features_projection.cpp
+)
+target_include_directories(test_features_projection PRIVATE ../src)
+target_link_libraries(test_features_projection PRIVATE muzaiten_features Qt6::Core Qt6::Sql Qt6::Test)
+target_compile_features(test_features_projection PRIVATE cxx_std_26)
+add_test(NAME test_features_projection COMMAND test_features_projection)
+set_tests_properties(test_features_projection PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
 add_executable(test_feature_store_lock
     test_feature_store_lock.cpp
 )

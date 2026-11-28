@@ -222,6 +222,8 @@ set(MUZAITEN_SOURCES
     src/core/Rating.cpp
     src/core/FileRatingObservation.cpp
     src/core/TrackDisplay.cpp
+    src/projections/MappedProjection.cpp
+    src/projections/FeaturesProjection.cpp
     src/db/Database.cpp
     src/db/SearchRevision.cpp
     src/db/PlaylistDatabase.cpp
@@ -231,6 +233,7 @@ set(MUZAITEN_SOURCES
     src/features/AnalysisSource.cpp
     src/features/FeatureStore.cpp
     src/features/FeatureStoreLock.cpp
+    src/features/FeatureStoreProvenance.cpp
     src/features/QualityRank.cpp
     src/features/QueryVectorCache.cpp
     src/features/SongIdentity.cpp
@@ -578,6 +581,7 @@ set(MUZAITEN_CORE_SOURCES
     src/core/Rating.cpp
     src/core/FileRatingObservation.cpp
     src/core/TrackDisplay.cpp
+    src/projections/MappedProjection.cpp
     src/fs/FilePublish.cpp
     src/fs/MediaProbe.cpp
     src/fs/PathResolver.cpp
@@ -620,11 +624,13 @@ set(MUZAITEN_FEATURES_SOURCES
     src/features/AnalysisSource.cpp
     src/features/FeatureStore.cpp
     src/features/FeatureStoreLock.cpp
+    src/features/FeatureStoreProvenance.cpp
     src/features/ProviderClient.cpp
     src/features/QualityRank.cpp
     src/features/QueryEmbedding.cpp
     src/features/QueryVectorCache.cpp
     src/features/SongIdentity.cpp
+    src/projections/FeaturesProjection.cpp
 )
 
 set(MUZAITEN_RECO_SOURCES

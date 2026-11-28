@@ -14,6 +14,10 @@
 #include <memory>
 #include <optional>
 
+namespace muzaiten::projections {
+class FeaturesProjection;
+}
+
 class FeatureStore final {
 public:
     static constexpr int maximumSchemaVersion = 5;
@@ -81,6 +85,8 @@ public:
     FeatureStore &operator=(const FeatureStore &) = delete;
 
     bool isOpen() const;
+    QString databasePath() const;
+    std::shared_ptr<const muzaiten::projections::FeaturesProjection> mappedProjection() const;
     void releaseCacheMemory();
     int schemaVersion() const;
     qint64 contentGroupForPath(const QString &path) const;
@@ -102,6 +108,7 @@ public:
 private:
     FeatureStore() = default;
     void close();
+    void attachMappedProjection(bool qualifiedMode);
     QHash<qint64, QVector<float>> readEmbeddings(const QList<qint64> &groupIds, bool firstOnly) const;
     bool selectedPathCurrent(const QString &path) const;
 
@@ -110,10 +117,12 @@ private:
     int m_schemaVersion = -1;
     bool m_connectionAdded = false;
     bool m_hasTransaction = false;
+    std::shared_ptr<const muzaiten::projections::FeaturesProjection> m_projection;
     struct SelectedPaths {
         QHash<QString, qint64> byPath;
         QHash<QString, ScanReadWitness> witnessed;
         QHash<qint64, QStringList> byGroup;
+        mutable QHash<QString, bool> liveVerified;
     };
     std::optional<SelectedPaths> m_selected;
 };

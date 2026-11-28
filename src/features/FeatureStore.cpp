@@ -1,10 +1,12 @@
 #include "features/FeatureStore.h"
+#include "app/AppPaths.h"
 #include "core/ThreadGuard.h"
 #include "db/SqlUtil.h"
 
 #include "features/AnalysisSource.h"
 #include "features/FeatureStoreIndexes.h"
 #include "indexer/DspVersion.h"
+#include "projections/FeaturesProjection.h"
 
 #include <QDebug>
 #include <QFileInfo>
@@ -180,11 +182,35 @@ FeatureStore::FeatureStore(const QString &path)
         return;
     }
     m_schemaVersion = version;
+    attachMappedProjection(/*qualifiedMode=*/false);
 }
 
 std::unique_ptr<FeatureStore> FeatureStore::closed()
 {
     return std::unique_ptr<FeatureStore>(new FeatureStore());
+}
+
+QString FeatureStore::databasePath() const
+{
+    MUZAITEN_ASSERT_NOT_GUI("FeatureStore::databasePath");
+    return m_db.isValid() ? m_db.databaseName() : QString();
+}
+
+std::shared_ptr<const muzaiten::projections::FeaturesProjection> FeatureStore::mappedProjection() const
+{
+    MUZAITEN_ASSERT_NOT_GUI("FeatureStore::mappedProjection");
+    return m_projection;
+}
+
+void FeatureStore::attachMappedProjection(bool qualifiedMode)
+{
+    m_projection.reset();
+    if (!isOpen()) return;
+    const QString dbPath = m_db.databaseName();
+    const QString cacheDir = AppPaths::resolveProfile().cache;
+    const QString idxPath = muzaiten::projections::FeaturesProjection::defaultIndexPath(dbPath, cacheDir);
+    if (idxPath.isEmpty()) return;
+    m_projection = muzaiten::projections::FeaturesProjection::open(dbPath, idxPath, qualifiedMode);
 }
 
 void FeatureStore::releaseCacheMemory()
@@ -258,48 +284,139 @@ std::unique_ptr<FeatureStore> FeatureStore::forSelectedFiles(const QList<Selecte
     if (!view->isOpen() || view->m_schemaVersion != maximumSchemaVersion
         || !hasTable(db, QStringLiteral("analysis_file_sources")) || !view->m_db.transaction()) return view;
     view->m_hasTransaction = true;
+    view->attachMappedProjection(/*qualifiedMode=*/true);
 
-    const auto qualifiedGroup = [&](SqlUtil::Query &query, const QString &key, const QString &version) {
-        query.bindValue(0, key);
-        if (!query.exec()) return qint64{-1};
-        qint64 group = -1;
-        while (query.next()) {
-            const auto candidate = query.value(0).toLongLong();
-            const auto contentKey = query.value(2).toString();
-            const bool sameVersion = query.value(1).toString() == query.value(3).toString();
-            const bool sameContent = !contentKey.isEmpty() && contentKey == query.value(4).toString();
-            if ((!version.isEmpty() && query.value(1).toString() != version) || (!sameVersion && !sameContent)) continue;
-            if (group >= 0 && candidate != group) return qint64{-1};
-            group = candidate;
-        }
-        return group;
-    };
-    const auto statement = QStringLiteral(
-        "SELECT f.content_group_id, member.file_version, member.content_key, source.file_version, source.content_key"
-        " FROM analysis_file_sources member JOIN files f ON f.path = member.path")
-        + representativeJoin(QStringLiteral("f.content_group_id"))
-        + QStringLiteral(" WHERE f.status = 'ok' AND member.%1 = ?");
-    SqlUtil::Query byPath(db), byContent(db);
-    if (!byPath.prepare(statement.arg(QStringLiteral("path")))
-        || !byContent.prepare(statement.arg(QStringLiteral("content_key")))) return view;
-    // Exact path checks need one stat and indexed lookups. A content fallback
-    // reads bounded bytes, even when a catalogue has many unanalysed files.
     qint64 budget = 4 * AnalysisSource::maxFileBytes;
-    SqlUtil::Query indexedContent(db);
-    const bool matchMoves = indexedContent.exec(QStringLiteral(
-        "SELECT 1 FROM analysis_file_sources WHERE content_key IS NOT NULL LIMIT 1")) && indexedContent.next();
+
+    // Fast path 1: zero-copy mapped features.idx (qualified). Matches captured
+    // Core witnesses in memory with zero upfront lstat() calls and zero SQL
+    // queries; live lstat() is verified lazily per consumed path via
+    // selectedPathCurrent().
+    if (view->m_projection && view->m_projection->qualified()) {
+        const auto &proj = *view->m_projection;
+        const bool matchMoves = proj.hasContentKeys();
+        for (const auto &file : files) {
+            const QByteArray utf8 = file.path.toUtf8();
+            const std::string capturedVersion = AnalysisSource::version(file.captured).toStdString();
+            qint64 group = -1;
+            bool checkedLive = false;
+            if (const auto match = proj.findPath(
+                    std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())))) {
+                if (match->fileVersion == capturedVersion) {
+                    group = match->groupId;
+                }
+            }
+            if (group < 0 && matchMoves) {
+                const auto live = AnalysisSource::observe(file.path);
+                if (!live || *live != file.captured) continue;
+                checkedLive = true;
+                const QString content = AnalysisSource::contentKey(file.path, *live, budget);
+                if (!content.isEmpty()) {
+                    const QByteArray cUtf8 = content.toUtf8();
+                    const auto candidates = proj.groupsForContentKey(
+                        std::string_view(cUtf8.constData(), static_cast<std::size_t>(cUtf8.size())));
+                    if (candidates.size() == 1) {
+                        group = candidates.front();
+                    }
+                }
+            }
+            if (group >= 0) {
+                paths.byPath.insert(file.path, group);
+                paths.witnessed.insert(file.path, file.captured);
+                paths.byGroup[group].push_back(file.path);
+                if (checkedLive) paths.liveVerified.insert(file.path, true);
+            }
+        }
+        for (auto &group : paths.byGroup) std::sort(group.begin(), group.end());
+        return view;
+    }
+
+    // Fast path 2 (fallback when features.idx is absent/stale): one streaming
+    // scan over files + analysis_file_sources in SQLite instead of N prepared
+    // per-file queries and N upfront lstat() calls.
+    struct RepSource {
+        QString fileVersion;
+        QString contentKey;
+    };
+    struct MemberEntry {
+        qint64 groupId = -1;
+        QString fileVersion;
+        QString contentKey;
+    };
+    QHash<qint64, RepSource> repByGroup;
+    QHash<QString, MemberEntry> byPathMap;
+    QHash<QString, qint64> byContentGroup; // -2 marks ambiguous multi-group content_key
+    {
+        SqlUtil::Query scan(db);
+        if (!scan.exec(QStringLiteral(
+                "SELECT f.path, f.content_group_id, s.file_version, s.content_key"
+                " FROM files f LEFT JOIN analysis_file_sources s ON s.path = f.path"
+                " WHERE f.status = 'ok' AND f.content_group_id IS NOT NULL"
+                " ORDER BY f.path"))) {
+            return view;
+        }
+        struct PendingMember {
+            QString path;
+            qint64 groupId;
+            QString fileVersion;
+            QString contentKey;
+        };
+        std::vector<PendingMember> members;
+        while (scan.next()) {
+            const QString p = scan.value(0).toString();
+            const qint64 gid = scan.value(1).toLongLong();
+            const QString ver = scan.value(2).isNull() ? QString() : scan.value(2).toString();
+            const QString ckey = scan.value(3).isNull() ? QString() : scan.value(3).toString();
+            if (!repByGroup.contains(gid)) {
+                repByGroup.insert(gid, RepSource{ver, ckey});
+            }
+            if (!ver.isEmpty()) {
+                members.push_back(PendingMember{p, gid, ver, ckey});
+            }
+        }
+        byPathMap.reserve(static_cast<qsizetype>(members.size()));
+        for (const PendingMember &m : members) {
+            const auto repIt = repByGroup.constFind(m.groupId);
+            if (repIt == repByGroup.cend() || repIt->fileVersion.isEmpty()) continue;
+            const bool sameVersion = (m.fileVersion == repIt->fileVersion);
+            const bool sameContent = (!m.contentKey.isEmpty() && m.contentKey == repIt->contentKey);
+            if (!sameVersion && !sameContent) continue;
+            byPathMap.insert(m.path, MemberEntry{m.groupId, m.fileVersion, m.contentKey});
+            if (!m.contentKey.isEmpty()) {
+                const auto existing = byContentGroup.constFind(m.contentKey);
+                if (existing == byContentGroup.cend()) {
+                    byContentGroup.insert(m.contentKey, m.groupId);
+                } else if (existing.value() != m.groupId) {
+                    byContentGroup.insert(m.contentKey, -2);
+                }
+            }
+        }
+    }
+
+    const bool matchMoves = !byContentGroup.isEmpty();
     for (const auto &file : files) {
-        const auto live = AnalysisSource::observe(file.path);
-        if (!live || *live != file.captured) continue;
-        auto group = qualifiedGroup(byPath, file.path, AnalysisSource::version(*live));
+        const QString capturedVersion = AnalysisSource::version(file.captured);
+        qint64 group = -1;
+        bool checkedLive = false;
+        if (const auto it = byPathMap.constFind(file.path);
+            it != byPathMap.cend() && it->fileVersion == capturedVersion) {
+            group = it->groupId;
+        }
         if (group < 0 && matchMoves) {
-            const auto content = AnalysisSource::contentKey(file.path, *live, budget);
-            if (!content.isEmpty()) group = qualifiedGroup(byContent, content, {});
+            const auto live = AnalysisSource::observe(file.path);
+            if (!live || *live != file.captured) continue;
+            checkedLive = true;
+            const QString content = AnalysisSource::contentKey(file.path, *live, budget);
+            if (!content.isEmpty()) {
+                const qint64 candidate = byContentGroup.value(content, -1);
+                if (candidate >= 0) group = candidate;
+            }
         }
         if (group >= 0) {
             paths.byPath.insert(file.path, group);
-            paths.witnessed.insert(file.path, *live);
+            paths.witnessed.insert(file.path, file.captured);
             paths.byGroup[group].push_back(file.path);
+            if (checkedLive) paths.liveVerified.insert(file.path, true);
         }
     }
     for (auto &group : paths.byGroup) std::sort(group.begin(), group.end());
@@ -314,8 +431,14 @@ QHash<qint64, QStringList> FeatureStore::selectedGroupPeers() const
         return groups;
     }
     for (auto it = m_selected->byGroup.cbegin(); it != m_selected->byGroup.cend(); ++it) {
-        if (it.value().size() >= 2) {
-            groups.insert(it.key(), it.value());
+        if (it.value().size() < 2) continue;
+        QStringList livePaths;
+        livePaths.reserve(it.value().size());
+        for (const QString &path : it.value()) {
+            if (selectedPathCurrent(path)) livePaths.push_back(path);
+        }
+        if (livePaths.size() >= 2) {
+            groups.insert(it.key(), std::move(livePaths));
         }
     }
     return groups;
@@ -429,8 +552,13 @@ QStringList FeatureStore::selectedGroupPathsForFile(const SelectedFile &file,
 
 bool FeatureStore::selectedPathCurrent(const QString &path) const
 {
+    if (const auto cached = m_selected->liveVerified.constFind(path); cached != m_selected->liveVerified.cend()) {
+        return cached.value();
+    }
     const auto witness = m_selected->witnessed.constFind(path);
-    return witness != m_selected->witnessed.cend() && AnalysisSource::observe(path) == *witness;
+    const bool ok = (witness != m_selected->witnessed.cend() && AnalysisSource::observe(path) == *witness);
+    m_selected->liveVerified.insert(path, ok);
+    return ok;
 }
 
 FeatureStore::~FeatureStore()
@@ -441,6 +569,7 @@ FeatureStore::~FeatureStore()
 void FeatureStore::close()
 {
     MUZAITEN_ASSERT_NOT_GUI("FeatureStore::close");
+    m_projection.reset();
     m_schemaVersion = -1;
     if (m_db.isValid()) {
         if (m_hasTransaction && m_db.isOpen()) {
@@ -613,6 +742,16 @@ QHash<qint64, FeatureStore::Scalars> FeatureStore::scalarsForGroups(const QList<
     }
 
     if (m_selected && m_selected->byGroup.isEmpty()) return rows;
+    if (m_projection && m_projection->qualified() == m_selected.has_value()) {
+        rows.reserve(groupIds.size());
+        for (qint64 gid : groupIds) {
+            if (m_selected && !m_selected->byGroup.contains(gid)) continue;
+            const Scalars s = m_projection->scalarsForGroup(gid);
+            if (!s.valid) continue;
+            if (!m_selected || !pathsInGroup(gid).isEmpty()) rows.insert(gid, s);
+        }
+        return rows;
+    }
     const bool hasAdoptions = m_selected && hasTable(m_db, QStringLiteral("analysis_scalar_adoptions"));
     for (qsizetype start = 0; start < groupIds.size(); start += kMaxSqlBindings) {
         const qsizetype count = std::min(kMaxSqlBindings, groupIds.size() - start);
@@ -683,6 +822,18 @@ QHash<qint64, QVector<float>> FeatureStore::embeddingsForGroups(const QList<qint
 
 bool FeatureStore::hasUsableEmbedding() const
 {
+    MUZAITEN_ASSERT_NOT_GUI("FeatureStore::hasUsableEmbedding");
+    if (m_projection && m_projection->qualified() == m_selected.has_value()) {
+        if (m_projection->embeddingCount() == 0) return false;
+        if (!m_selected) return true;
+        for (auto it = m_selected->byGroup.cbegin(); it != m_selected->byGroup.cend(); ++it) {
+            const auto gIdx = m_projection->groupIndex(it.key());
+            if (gIdx && m_projection->hasEmbeddingForGroupIdx(*gIdx) && !pathsInGroup(it.key()).isEmpty()) {
+                return true;
+            }
+        }
+        return false;
+    }
     return !readEmbeddings(contentGroupIds(), true).isEmpty();
 }
 
@@ -748,6 +899,31 @@ QList<QPair<qint64, double>> FeatureStore::neighborsOfGroup(qint64 groupId, int 
     QList<QPair<qint64, double>> rows;
     if (!isOpen() || groupId < 0 || limit <= 0) {
         return rows;
+    }
+
+    if (m_projection && m_projection->qualified() == m_selected.has_value()) {
+        if (m_selected) {
+            if (!m_selected->byGroup.contains(groupId) || pathsInGroup(groupId).isEmpty()) return {};
+            if (m_projection->schemaVersion() >= 5 && m_projection->neighborTopK() > 0
+                && limit > m_projection->neighborTopK()) {
+                return {};
+            }
+            const auto gIdx = m_projection->groupIndex(groupId);
+            if (!gIdx || !m_projection->hasEmbeddingForGroupIdx(*gIdx)) return {};
+            const auto edges = m_projection->rawNeighborsForGroupIdx(*gIdx);
+            const std::size_t scanLimit = std::min<std::size_t>(edges.size(), static_cast<std::size_t>(std::max(limit, 200)));
+            for (std::size_t i = 0; i < scanLimit; ++i) {
+                const auto &e = edges[i];
+                if (e.neighborGroupIdx >= m_projection->groupCount()) continue;
+                const qint64 peerGid = m_projection->groupIdAt(e.neighborGroupIdx);
+                if (m_selected->byGroup.contains(peerGid) && !pathsInGroup(peerGid).isEmpty()) {
+                    rows.push_back({peerGid, e.cosine()});
+                    if (rows.size() >= limit) break;
+                }
+            }
+            return rows;
+        }
+        return m_projection->neighborsOfGroup(groupId, limit);
     }
 
     const auto generation = m_selected ? activeSemanticGeneration() : SemanticGeneration{};

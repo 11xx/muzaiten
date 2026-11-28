@@ -24,8 +24,10 @@
 #include "db/SettingsStore.h"
 #include "db/WalCheckpointer.h"
 #include "features/FeatureStore.h"
+#include "features/FeatureStoreProvenance.h"
 #include "features/QualityRank.h"
 #include "features/SongIdentity.h"
+#include "projections/FeaturesProjection.h"
 #include "fs/LinkRoot.h"
 #include "ipc/IpcServer.h"
 #include "ipc/IpcSocket.h"
@@ -1019,6 +1021,7 @@ void AppCore::beginShutdown(std::function<void(bool)> done, std::chrono::millise
     m_legacyIdentityReconcilePending = false;
     if (m_legacyIdentityCancel) m_legacyIdentityCancel->store(true, std::memory_order_release);
     if (m_legacyIdentityRequest) m_legacyIdentityRequest->cancel();
+    if (m_featuresMaintenanceCancel) m_featuresMaintenanceCancel->store(true, std::memory_order_release);
     if (m_adHocAdmissionCancel) m_adHocAdmissionCancel->store(true, std::memory_order_release);
     ++m_radioRequestId;
     ++m_radioShuffleSyncId;
@@ -1107,6 +1110,10 @@ void AppCore::beginShutdown(std::function<void(bool)> done, std::chrono::millise
     if (m_legacyIdentityReconciling) {
         ++drain->pending;
         m_legacyIdentityDrained = arrived;
+    }
+    if (m_featuresMaintenanceWorker != nullptr) {
+        ++drain->pending;
+        m_featuresMaintenanceDrained = arrived;
     }
     if (m_activeAdHocAdmissions > 0) {
         ++drain->pending;
@@ -2040,6 +2047,58 @@ void AppCore::pumpFileSummaryBackfill()
             QTimer::singleShot(50, this, &AppCore::pumpFileSummaryBackfill);
         }
     });
+}
+
+void AppCore::scheduleFeaturesProjectionMaintenance()
+{
+    if (m_shutdownStarted || m_featuresMaintenanceWorker != nullptr || !m_selectedHistory) return;
+    const QString featuresPath = m_stores.features(false);
+    if (featuresPath.isEmpty() || !QFileInfo::exists(featuresPath)) return;
+    const QString cacheDir = m_stores.profile().cache;
+    const QString idxPath = muzaiten::projections::FeaturesProjection::defaultIndexPath(featuresPath, cacheDir);
+    const auto corePath = m_selectedHistory->corePath();
+
+    auto cancel = std::make_shared<std::atomic_bool>(false);
+    m_featuresMaintenanceCancel = cancel;
+    auto *worker = QThread::create([featuresPath, idxPath, corePath, cancel] {
+        if (cancel->load(std::memory_order_acquire)) return;
+        if (FeatureStoreProvenance::needsBackfill(featuresPath)) {
+            if (auto core = muzaiten::domain::CoreStore::open(corePath)) {
+                QList<FeatureStoreProvenance::WitnessEntry> witnesses;
+                const auto isCancelled = [&cancel] { return cancel->load(std::memory_order_acquire); };
+                const auto visited = core->visitLocalFileSummaries(
+                    std::nullopt,
+                    [&](const muzaiten::domain::CoreStore::LocalFileSummaryRow &row) {
+                        const QString path = LocalCatalogue::representablePath(row.path);
+                        if (!path.isEmpty() && row.observed.signature.size >= 0) {
+                            witnesses.push_back({path, row.observed});
+                        }
+                    },
+                    isCancelled);
+                if (visited && !isCancelled() && !witnesses.isEmpty()) {
+                    (void)FeatureStoreProvenance::backfill(featuresPath, witnesses);
+                }
+            }
+        }
+        if (cancel->load(std::memory_order_acquire)) return;
+        if (!idxPath.isEmpty() && muzaiten::projections::isPathMmapSafe(idxPath)) {
+            if (!muzaiten::projections::FeaturesProjection::open(featuresPath, idxPath, /*qualifiedMode=*/true)) {
+                (void)muzaiten::projections::FeaturesProjection::build(featuresPath, idxPath, /*qualifiedMode=*/true);
+            }
+        }
+    });
+    worker->setObjectName(QStringLiteral("muzaiten-features-proj"));
+    m_featuresMaintenanceWorker = worker;
+    connect(worker, &QThread::finished, this, [this, worker] {
+        worker->wait();
+        if (m_featuresMaintenanceWorker == worker) m_featuresMaintenanceWorker = nullptr;
+        worker->deleteLater();
+        if (m_featuresMaintenanceDrained) {
+            auto drained = std::exchange(m_featuresMaintenanceDrained, {});
+            drained();
+        }
+    });
+    worker->start(QThread::LowPriority);
 }
 
 void AppCore::releaseIdleMemory()
