@@ -1981,6 +1981,29 @@ void AppCore::saveWindowState()
     saveRadioSessionState();
 }
 
+void AppCore::scheduleFileSummaryBackfill()
+{
+    if (m_shutdownStarted || !m_catalogueOwner) return;
+    QTimer::singleShot(3000, this, &AppCore::pumpFileSummaryBackfill);
+}
+
+void AppCore::pumpFileSummaryBackfill()
+{
+    if (m_shutdownStarted || !m_catalogueOwner) return;
+    m_catalogueOwner->backfillFileSummaries(this, 500, [this](muzaiten::domain::CoreResult<std::size_t> filled) {
+        if (m_shutdownStarted || !m_catalogueOwner) return;
+        if (!filled) {
+            if (filled.error().code == muzaiten::domain::CoreErrorCode::Busy) {
+                QTimer::singleShot(250, this, &AppCore::pumpFileSummaryBackfill);
+            }
+            return;
+        }
+        if (*filled > 0) {
+            QTimer::singleShot(50, this, &AppCore::pumpFileSummaryBackfill);
+        }
+    });
+}
+
 void AppCore::releaseIdleMemory()
 {
     if (m_database) {

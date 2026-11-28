@@ -1,9 +1,12 @@
 #pragma once
 
+#include "core/Rating.h"
+
 #include <QByteArray>
 #include <QMap>
 #include <QString>
 #include <QStringList>
+#include <QStringView>
 #include <QtTypes>
 #include <expected>
 #include <optional>
@@ -47,5 +50,40 @@ enum class DecodeError { InvalidArchive, TooLarge };
 // For consumers that need to distinguish an unreadable archive from empty tags.
 std::expected<FullMetadata, DecodeError> decodeChecked(const QByteArray &blob, qint64 rawSize,
                                                       qint64 maxDecodedBytes);
+
+struct CapturedSummary {
+    QString title;
+    QString artistName;
+    QString albumArtistName;
+    QString albumTitle;
+    QString titleSort;
+    QString artistSort;
+    QString albumArtistSort;
+    QString albumSort;
+    QString date;
+    QString originalDate;
+    int trackNumber = 0;
+    int trackTotal = 0;
+    int discNumber = 0;
+    int discTotal = 0;
+    int sampleRateHz = 0;
+    int bitrateKbps = 0;
+    int channels = 0;
+    int bitDepth = 0;
+    QString codec;
+    int rating0To100 = Rating::unset;
+    Rating::Source ratingSource = Rating::Source::None;
+    QString mbArtistId;
+    QString mbAlbumArtistId;
+    QString mbReleaseId;
+    QString mbReleaseGroupId;
+    QString mbRecordingId;
+    QString mbTrackId;
+    QString mbWorkId;
+};
+
+// Projects display, sort, rating, technical, and MusicBrainz fields directly
+// from a decoded MetadataBlob capture without constructing a TagLib PropertyMap.
+CapturedSummary summarizeCaptured(const FullMetadata &capture, QStringView filename);
 
 } // namespace MetadataBlob

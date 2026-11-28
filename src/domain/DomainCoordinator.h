@@ -130,6 +130,8 @@ public:
     // Fences admitted work on each lane, independently. Close first stops
     // admission, then drains work and releases the generation lease.
     void flush(QObject *requester, std::function<void(bool)> done);
+    void backfillFileSummaries(QObject *requester, unsigned limit,
+        std::function<void(CoreResult<std::size_t>)> reply);
     void releaseIdleMemory();
     void close(std::function<void()> done = {});
 

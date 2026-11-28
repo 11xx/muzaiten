@@ -32,7 +32,32 @@ inline constexpr int adHocFileSchemaVersion = 24;
 inline constexpr int exactContentIdentitySchemaVersion = 25;
 inline constexpr int adHocContentProofSchemaVersion = 26;
 inline constexpr int chromaprintMatchSchemaVersion = 27;
-inline constexpr int schemaVersion = chromaprintMatchSchemaVersion;
+inline constexpr int fileSummarySchemaVersion = 28;
+inline constexpr int schemaVersion = fileSummarySchemaVersion;
+
+inline constexpr const char *fileSummarySchema = R"(CREATE TABLE ops_file_summary(
+        file_rid INTEGER PRIMARY KEY REFERENCES ops_file_capture(file_rid) ON DELETE CASCADE,
+        version INTEGER NOT NULL CHECK(version>0),
+        title TEXT NOT NULL,
+        artist_name TEXT NOT NULL,
+        album_artist_name TEXT NOT NULL,
+        album_title TEXT NOT NULL,
+        title_sort TEXT NOT NULL,
+        artist_sort TEXT NOT NULL,
+        album_artist_sort TEXT NOT NULL,
+        album_sort TEXT NOT NULL,
+        date TEXT NOT NULL,
+        original_date TEXT NOT NULL,
+        track_number INTEGER NOT NULL,
+        disc_number INTEGER NOT NULL,
+        duration_ms INTEGER NOT NULL,
+        sample_rate_hz INTEGER NOT NULL,
+        bitrate_kbps INTEGER NOT NULL,
+        channels INTEGER NOT NULL,
+        bit_depth INTEGER NOT NULL,
+        codec TEXT NOT NULL,
+        file_rating INTEGER NOT NULL
+    ))";
 
 inline constexpr const char *chromaprintMatchSchema[] = {
     R"(CREATE TABLE ops_chromaprint_index(

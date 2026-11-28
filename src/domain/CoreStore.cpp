@@ -7,6 +7,7 @@
 #include "app/StorePathChecks.h"
 #include "core/Album.h"
 #include "core/Artist.h"
+#include "core/MetadataBlob.h"
 #include "core/Track.h"
 #include "core/ScanReadWitness.h"
 #include "domain/CoreSchema.h"
@@ -176,6 +177,47 @@ void upsertChromaprintIndex(const Database &db, RowId fileRid, RowId evidenceRid
     }
 }
 
+void upsertFileSummary(const Database &db, RowId fileRid, RowId version, std::string_view nativePath,
+    std::int64_t durationMs, musicdata::ByteView archive, std::int64_t archiveSize)
+{
+    if (archive.empty() || archiveSize <= 0) return;
+    if (!Query(db, "SELECT 1 FROM sqlite_master WHERE name='ops_file_summary'").next()) return;
+    const auto raw = QByteArray::fromRawData(reinterpret_cast<const char *>(archive.data()),
+        static_cast<qsizetype>(archive.size()));
+    constexpr qint64 maxCaptureBytes = 256 * 1024;
+    const auto decoded = MetadataBlob::decodeChecked(raw, archiveSize, maxCaptureBytes);
+    if (!decoded) return;
+    const auto slash = nativePath.rfind('/');
+    const auto base = slash == std::string_view::npos ? nativePath : nativePath.substr(slash + 1);
+    const QString filename = QFile::decodeName(QByteArray(base.data(), static_cast<qsizetype>(base.size())));
+    const auto summary = MetadataBlob::summarizeCaptured(*decoded, filename);
+    const auto utf8 = [](const QString &value) { return value.toUtf8().toStdString(); };
+    Query stmt(db, R"(INSERT INTO ops_file_summary(
+            file_rid,version,title,artist_name,album_artist_name,album_title,
+            title_sort,artist_sort,album_artist_sort,album_sort,
+            date,original_date,track_number,disc_number,duration_ms,
+            sample_rate_hz,bitrate_kbps,channels,bit_depth,codec,file_rating)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
+        ON CONFLICT(file_rid) DO UPDATE SET
+            version=excluded.version,title=excluded.title,artist_name=excluded.artist_name,
+            album_artist_name=excluded.album_artist_name,album_title=excluded.album_title,
+            title_sort=excluded.title_sort,artist_sort=excluded.artist_sort,
+            album_artist_sort=excluded.album_artist_sort,album_sort=excluded.album_sort,
+            date=excluded.date,original_date=excluded.original_date,
+            track_number=excluded.track_number,disc_number=excluded.disc_number,
+            duration_ms=excluded.duration_ms,sample_rate_hz=excluded.sample_rate_hz,
+            bitrate_kbps=excluded.bitrate_kbps,channels=excluded.channels,
+            bit_depth=excluded.bit_depth,codec=excluded.codec,file_rating=excluded.file_rating)",
+        fileRid, version, utf8(summary.title), utf8(summary.artistName), utf8(summary.albumArtistName),
+        utf8(summary.albumTitle), utf8(summary.titleSort), utf8(summary.artistSort),
+        utf8(summary.albumArtistSort), utf8(summary.albumSort), utf8(summary.date), utf8(summary.originalDate),
+        static_cast<RowId>(summary.trackNumber), static_cast<RowId>(summary.discNumber),
+        static_cast<RowId>(durationMs), static_cast<RowId>(summary.sampleRateHz),
+        static_cast<RowId>(summary.bitrateKbps), static_cast<RowId>(summary.channels),
+        static_cast<RowId>(summary.bitDepth), utf8(summary.codec), static_cast<RowId>(summary.rating0To100));
+    stmt.next();
+}
+
 namespace {
 const std::vector<std::string_view> &expectedCoreSchemaDefinitions(RowId version)
 {
@@ -213,6 +255,7 @@ const std::vector<std::string_view> &expectedCoreSchemaDefinitions(RowId version
     if (version >= exactContentIdentitySchemaVersion) appendRange(exactContentIdentitySchema);
     if (version >= adHocContentProofSchemaVersion) appendRange(adHocContentProofSchema);
     if (version >= chromaprintMatchSchemaVersion) appendRange(chromaprintMatchSchema);
+    if (version >= fileSummarySchemaVersion) definitions.push_back(fileSummarySchema);
     std::sort(definitions.begin(), definitions.end());
     definitions.erase(std::unique(definitions.begin(), definitions.end()), definitions.end());
     return cache.emplace(version, std::move(definitions)).first->second;
@@ -390,7 +433,8 @@ enum class FileState {
     FileLocatorIndex = fileLocatorIndexSchemaVersion, AdHocFile = adHocFileSchemaVersion,
     ExactContentIdentity = exactContentIdentitySchemaVersion,
     AdHocContentProof = adHocContentProofSchemaVersion,
-    ChromaprintMatch = chromaprintMatchSchemaVersion
+    ChromaprintMatch = chromaprintMatchSchemaVersion,
+    FileSummary = fileSummarySchemaVersion
 };
 
 FileState diskFile(const fs::path &file)
@@ -429,6 +473,7 @@ FileState diskFile(const fs::path &file)
     case exactContentIdentitySchemaVersion: return FileState::ExactContentIdentity;
     case adHocContentProofSchemaVersion: return FileState::AdHocContentProof;
     case chromaprintMatchSchemaVersion: return FileState::ChromaprintMatch;
+    case fileSummarySchemaVersion: return FileState::FileSummary;
     default: fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
     }
 }
@@ -603,6 +648,9 @@ void upgrade(const Database &db, const GenerationId &generation, const std::func
             }
         }
     }
+    if (version < fileSummarySchemaVersion) {
+        db.exec(fileSummarySchema);
+    }
     db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     tx.commit();
 }
@@ -682,6 +730,7 @@ void initializeCoreSchema(const Database &db, std::string_view generation, std::
     for (const auto *definition : exactContentIdentitySchema) db.exec(definition);
     for (const auto *definition : adHocContentProofSchema) db.exec(definition);
     for (const auto *definition : chromaprintMatchSchema) db.exec(definition);
+    db.exec(fileSummarySchema);
     db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     write(db, "INSERT INTO core_meta VALUES(1,?1,?2,?3,0)", generation, listener, origin);
     write(db, "INSERT INTO identity(public_id,required_kind) VALUES(?1,'listener'),(?2,'origin')", listener, origin);
@@ -1341,6 +1390,349 @@ CoreResult<void> CoreStore::visitLocalFileRatingArchives(std::span<const FilePla
             }
             archiveRow.reset();
         }
+    });
+}
+
+CoreResult<void> CoreStore::visitLocalFileRatings(std::span<const FilePlacementHandle> files,
+    const std::function<void(std::size_t index, int rating0To100)> &onSummaryRating,
+    const std::function<void(std::size_t index, musicdata::ByteView archive, std::int64_t archiveSize)> &onFallbackArchive,
+    const std::function<bool()> &cancelled) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < scannerSourceSchemaVersion)
+            fail(CoreErrorCode::MigrationRequired, "Local file browsing requires a Core schema upgrade");
+        DirectoryReadCancellation cancel(db->sql, cancelled);
+        cancel.check();
+        if (files.empty()) return;
+
+        const bool hasSummary = db->version >= fileSummarySchemaVersion;
+        const std::string captureJoin = db->version == scannerSourceSchemaVersion
+            ? std::string(currentCapture) + " AND c.version=p.version"
+            : std::string(currentCapture) + R"( AND (c.version=p.version OR EXISTS (
+                SELECT 1 FROM ops_binding_content prior WHERE prior.file_rid=c.file_rid
+                AND prior.version=c.version AND prior.file_device IS NOT NULL)))";
+        const std::string sql = hasSummary
+            ? "SELECT c.file_rid,c.evidence,s.file_rating FROM identity i JOIN ops_file_placement p ON p.file_rid=i.rid "
+              "JOIN ops_file_root r ON r.root=p.root JOIN ops_file_capture c ON " + captureJoin
+              + " LEFT JOIN ops_file_summary s ON s.file_rid=c.file_rid AND s.version=c.version "
+                "WHERE i.public_id=?1 AND p.version>=?2 AND " + std::string(eligiblePlacement)
+              + " AND " + std::string(availableRoot)
+            : "SELECT c.file_rid,c.evidence,NULL FROM identity i JOIN ops_file_placement p ON p.file_rid=i.rid "
+              "JOIN ops_file_root r ON r.root=p.root JOIN ops_file_capture c ON " + captureJoin
+              + " WHERE i.public_id=?1 AND p.version>=?2 AND " + std::string(eligiblePlacement)
+              + " AND " + std::string(availableRoot);
+        Query placement(db->sql, sql);
+        std::optional<Query> evidenceBody;
+        std::optional<Query> archiveRow;
+
+        const auto containsBytes = [](musicdata::ByteView haystack, std::string_view needle) {
+            if (needle.empty() || haystack.size() < needle.size()) return false;
+            const auto found = std::search(haystack.begin(), haystack.end(), needle.begin(), needle.end(),
+                [](std::uint8_t a, char b) { return a == static_cast<std::uint8_t>(b); });
+            return found != haystack.end();
+        };
+        const auto containsAsciiCaseInsensitive = [](musicdata::ByteView haystack, std::string_view needle) {
+            if (needle.empty() || haystack.size() < needle.size()) return false;
+            const auto lower = [](std::uint8_t ch) -> std::uint8_t {
+                return (ch >= 'A' && ch <= 'Z') ? static_cast<std::uint8_t>(ch + ('a' - 'A')) : ch;
+            };
+            const auto found = std::search(haystack.begin(), haystack.end(), needle.begin(), needle.end(),
+                [&](std::uint8_t a, char b) { return lower(a) == lower(static_cast<std::uint8_t>(b)); });
+            return found != haystack.end();
+        };
+
+        std::map<std::string, bool, std::less<>> evidenceMayHaveRating;
+        for (std::size_t index = 0; index < files.size(); ++index) {
+            cancel.check();
+            const auto &handle = files[index];
+            placement.bindText(1, handle.file);
+            placement.bindInteger(2, handle.version);
+            if (!placement.next()) {
+                placement.reset();
+                continue;
+            }
+            if (hasSummary && !placement.null(2)) {
+                const int rating = static_cast<int>(placement.integer(2));
+                placement.reset();
+                if (onSummaryRating) onSummaryRating(index, rating);
+                continue;
+            }
+            const RowId fileRid = placement.integer(0);
+            const std::string evidenceId(placement.text(1));
+            placement.reset();
+
+            if (!onFallbackArchive) continue;
+            bool mayHaveRating = true;
+            if (!evidenceId.empty()) {
+                if (const auto cached = evidenceMayHaveRating.find(evidenceId); cached != evidenceMayHaveRating.end()) {
+                    mayHaveRating = cached->second;
+                } else {
+                    if (!evidenceBody)
+                        evidenceBody.emplace(db->sql, "SELECT r.body FROM identity i JOIN record r ON r.rid=i.rid WHERE i.public_id=?1");
+                    evidenceBody->bindText(1, evidenceId);
+                    if (evidenceBody->next()) {
+                        const auto body = evidenceBody->bytes(0);
+                        if (containsBytes(body, "org.muzaiten.file-tags"))
+                            mayHaveRating = containsAsciiCaseInsensitive(body, "rating");
+                    }
+                    evidenceBody->reset();
+                    evidenceMayHaveRating.emplace(evidenceId, mayHaveRating);
+                }
+            }
+            if (!mayHaveRating) continue;
+
+            if (!archiveRow)
+                archiveRow.emplace(db->sql, "SELECT c.archive,c.archive_size FROM ops_file_capture c WHERE c.file_rid=?1");
+            archiveRow->bindInteger(1, fileRid);
+            if (archiveRow->next()) {
+                const auto raw = archiveRow->bytes(0);
+                const auto rawSize = archiveRow->integer(1);
+                if (!raw.empty() && rawSize > 0) onFallbackArchive(index, raw, rawSize);
+            }
+            archiveRow->reset();
+        }
+    });
+}
+
+CoreResult<void> CoreStore::visitLocalFileSummaries(const std::optional<std::vector<std::string>> &enabledRoots,
+    const std::function<void(const LocalFileSummaryRow &)> &visit,
+    const std::function<bool()> &cancelled) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < scannerSourceSchemaVersion)
+            fail(CoreErrorCode::MigrationRequired, "Local file browsing requires a Core schema upgrade");
+        DirectoryReadCancellation cancel(db->sql, cancelled);
+        cancel.check();
+        if (enabledRoots && enabledRoots->empty()) return;
+
+        std::vector<std::string> prefixes;
+        if (enabledRoots) {
+            prefixes.reserve(enabledRoots->size());
+            for (const auto &root : *enabledRoots) prefixes.push_back(directoryPrefix(root));
+        }
+        const auto inScope = [&](std::string_view path) {
+            return !enabledRoots || std::ranges::any_of(prefixes, [&](const auto &prefix) {
+                return path.starts_with(prefix);
+            });
+        };
+
+        const bool hasBinding = db->version > scannerSourceSchemaVersion;
+        const bool hasSummaryTable = db->version >= fileSummarySchemaVersion;
+        const std::string captureJoin = !hasBinding
+            ? std::string(currentCapture) + " AND c.version=p.version"
+            : std::string(currentCapture) + R"( AND (c.version=p.version OR EXISTS (
+                SELECT 1 FROM ops_binding_content prior WHERE prior.file_rid=c.file_rid
+                AND prior.version=c.version AND prior.file_device IS NOT NULL)))";
+        const std::string witnessCols = hasBinding
+            ? "w.file_device,w.file_inode,w.ctime_seconds,w.ctime_nanoseconds"
+            : "NULL,NULL,NULL,NULL";
+        const std::string witnessJoin = hasBinding
+            ? " LEFT JOIN ops_binding_content w ON w.file_rid=c.file_rid AND w.version=c.version"
+            : "";
+        const std::string summaryCols = hasSummaryTable
+            ? "s.file_rid,s.title,s.artist_name,s.album_artist_name,s.album_title,"
+              "s.title_sort,s.artist_sort,s.album_artist_sort,s.album_sort,"
+              "s.date,s.original_date,s.track_number,s.disc_number,s.duration_ms,"
+              "s.sample_rate_hz,s.bitrate_kbps,s.channels,s.bit_depth,s.codec,s.file_rating"
+            : "NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL";
+        const std::string summaryJoin = hasSummaryTable
+            ? " LEFT JOIN ops_file_summary s ON s.file_rid=c.file_rid AND s.version=c.version"
+            : "";
+
+        const std::string sql =
+            "SELECT i.public_id,p.version,p.byte_size,p.mtime_seconds,p.mtime_nanoseconds,"
+            "r.absolute_path,p.relative_path,c.file_rid,c.recording,"
+            + witnessCols + "," + summaryCols
+            + " FROM ops_file_placement p JOIN identity i ON i.rid=p.file_rid "
+              "JOIN ops_file_root r ON r.root=p.root JOIN ops_file_capture c ON " + captureJoin
+            + witnessJoin + summaryJoin
+            + " WHERE " + std::string(eligiblePlacement) + " AND " + std::string(availableRoot);
+
+        Query rows(db->sql, sql);
+        std::optional<Query> fallbackCapture;
+        while (rows.next()) {
+            cancel.check();
+            const std::string fullPath = nativeFilePath(rows.text(5), rows.text(6));
+            if (!inScope(fullPath)) continue;
+
+            const ScanFileSignature signature{
+                rows.integer(2),
+                rows.integer(3),
+                rows.null(4) ? std::nullopt : std::optional(static_cast<int>(rows.integer(4)))
+            };
+            std::optional<ScanReadWitness> observed;
+            if (!rows.null(9)) {
+                observed = storedFileWitness(rows, 9, signature);
+            }
+            if (!observed) {
+                observed = matchingFileWitness(rows, fullPath, 2, 9);
+                if (!observed) continue;
+            }
+
+            LocalFileSummaryRow out;
+            out.fileId = rows.text(0);
+            out.placementVersion = rows.integer(1);
+            out.path = fullPath;
+            out.signature = signature;
+            out.observed = *observed;
+            out.recording = rows.text(8);
+
+            if (hasSummaryTable && !rows.null(13)) {
+                out.hasSummary = true;
+                out.title = rows.text(14);
+                out.artistName = rows.text(15);
+                out.albumArtistName = rows.text(16);
+                out.albumTitle = rows.text(17);
+                out.titleSort = rows.text(18);
+                out.artistSort = rows.text(19);
+                out.albumArtistSort = rows.text(20);
+                out.albumSort = rows.text(21);
+                out.date = rows.text(22);
+                out.originalDate = rows.text(23);
+                out.trackNumber = static_cast<int>(rows.integer(24));
+                out.discNumber = static_cast<int>(rows.integer(25));
+                out.durationMs = rows.integer(26);
+                out.sampleRateHz = static_cast<int>(rows.integer(27));
+                out.bitrateKbps = static_cast<int>(rows.integer(28));
+                out.channels = static_cast<int>(rows.integer(29));
+                out.bitDepth = static_cast<int>(rows.integer(30));
+                out.codec = rows.text(31);
+                out.fileRating = static_cast<int>(rows.integer(32));
+                visit(out);
+                continue;
+            }
+
+            if (!fallbackCapture) {
+                fallbackCapture.emplace(db->sql,
+                    "SELECT archive,archive_size,comparable FROM ops_file_capture WHERE file_rid=?1");
+            }
+            fallbackCapture->bindInteger(1, rows.integer(7));
+            if (fallbackCapture->next()) {
+                const auto comparable = fallbackCapture->bytes(2);
+                const auto measurements = comparable.empty() ? musicdata::Value{} : musicdata::decodeRecord(comparable);
+                const auto *duration = musicdata::get<std::uint64_t>(musicdata::member(measurements, "duration"));
+                out.durationMs = duration ? static_cast<std::int64_t>(*duration) : 0;
+                out.archive = fallbackCapture->bytes(0);
+                out.archiveSize = fallbackCapture->integer(1);
+                visit(out);
+            }
+            fallbackCapture->reset();
+        }
+    });
+}
+
+CoreResult<std::size_t> CoreStore::backfillFileSummaries(unsigned limit, const std::function<bool()> &cancelled)
+{
+    return storeResult([&]() -> std::size_t {
+        if (!db || !db->writable) fail(CoreErrorCode::WrongOwner, "File summary backfill requires the selected Core writer");
+        if (db->version < fileSummarySchemaVersion || limit == 0) return 0;
+        DirectoryReadCancellation cancel(db->sql, cancelled);
+        cancel.check();
+
+        struct PendingSummary {
+            RowId fileRid = 0;
+            RowId version = 0;
+            std::string path;
+            std::int64_t durationMs = 0;
+            std::int64_t archiveSize = 0;
+            musicdata::Bytes archive;
+        };
+        std::vector<PendingSummary> batch;
+        batch.reserve(std::min<unsigned>(limit, 1024));
+
+        Transaction tx(db->sql);
+        {
+            Query rows(db->sql, R"(SELECT c.file_rid,c.version,r.absolute_path,p.relative_path,
+                    c.archive,c.archive_size,c.comparable
+                FROM ops_file_capture c
+                JOIN ops_file_placement p ON p.file_rid=c.file_rid
+                JOIN ops_file_root r ON r.root=p.root
+                LEFT JOIN ops_file_summary s ON s.file_rid=c.file_rid AND s.version=c.version
+                WHERE s.file_rid IS NULL
+                ORDER BY c.file_rid
+                LIMIT ?1)", static_cast<RowId>(limit));
+            while (rows.next()) {
+                cancel.check();
+                const auto raw = rows.bytes(4);
+                const auto comparable = rows.bytes(6);
+                const auto measurements = comparable.empty() ? musicdata::Value{} : musicdata::decodeRecord(comparable);
+                const auto *duration = musicdata::get<std::uint64_t>(musicdata::member(measurements, "duration"));
+                batch.push_back({
+                    rows.integer(0),
+                    rows.integer(1),
+                    nativeFilePath(rows.text(2), rows.text(3)),
+                    duration ? static_cast<std::int64_t>(*duration) : 0,
+                    rows.integer(5),
+                    musicdata::Bytes(raw.begin(), raw.end())
+                });
+            }
+        }
+        if (batch.empty()) return 0;
+
+        Query upsert(db->sql, R"(INSERT INTO ops_file_summary(
+                file_rid,version,title,artist_name,album_artist_name,album_title,
+                title_sort,artist_sort,album_artist_sort,album_sort,
+                date,original_date,track_number,disc_number,duration_ms,
+                sample_rate_hz,bitrate_kbps,channels,bit_depth,codec,file_rating)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
+            ON CONFLICT(file_rid) DO UPDATE SET
+                version=excluded.version,title=excluded.title,artist_name=excluded.artist_name,
+                album_artist_name=excluded.album_artist_name,album_title=excluded.album_title,
+                title_sort=excluded.title_sort,artist_sort=excluded.artist_sort,
+                album_artist_sort=excluded.album_artist_sort,album_sort=excluded.album_sort,
+                date=excluded.date,original_date=excluded.original_date,
+                track_number=excluded.track_number,disc_number=excluded.disc_number,
+                duration_ms=excluded.duration_ms,sample_rate_hz=excluded.sample_rate_hz,
+                bitrate_kbps=excluded.bitrate_kbps,channels=excluded.channels,
+                bit_depth=excluded.bit_depth,codec=excluded.codec,file_rating=excluded.file_rating)");
+
+        std::size_t filled = 0;
+        constexpr qint64 maxCaptureBytes = 256 * 1024;
+        for (const auto &entry : batch) {
+            cancel.check();
+            if (entry.archive.empty() || entry.archiveSize <= 0) continue;
+            const auto raw = QByteArray::fromRawData(reinterpret_cast<const char *>(entry.archive.data()),
+                static_cast<qsizetype>(entry.archive.size()));
+            const auto decoded = MetadataBlob::decodeChecked(raw, entry.archiveSize, maxCaptureBytes);
+            if (!decoded) continue;
+            const auto slash = entry.path.rfind('/');
+            const auto base = slash == std::string::npos ? std::string_view(entry.path)
+                                                         : std::string_view(entry.path).substr(slash + 1);
+            const QString filename = QFile::decodeName(QByteArray(base.data(), static_cast<qsizetype>(base.size())));
+            const auto summary = MetadataBlob::summarizeCaptured(*decoded, filename);
+            const auto bindQString = [&](int col, const QString &value) {
+                const QByteArray bytes = value.toUtf8();
+                upsert.bindText(col, std::string_view(bytes.constData(), static_cast<std::size_t>(bytes.size())));
+            };
+            upsert.bindInteger(1, entry.fileRid);
+            upsert.bindInteger(2, entry.version);
+            bindQString(3, summary.title);
+            bindQString(4, summary.artistName);
+            bindQString(5, summary.albumArtistName);
+            bindQString(6, summary.albumTitle);
+            bindQString(7, summary.titleSort);
+            bindQString(8, summary.artistSort);
+            bindQString(9, summary.albumArtistSort);
+            bindQString(10, summary.albumSort);
+            bindQString(11, summary.date);
+            bindQString(12, summary.originalDate);
+            upsert.bindInteger(13, static_cast<RowId>(summary.trackNumber));
+            upsert.bindInteger(14, static_cast<RowId>(summary.discNumber));
+            upsert.bindInteger(15, static_cast<RowId>(entry.durationMs));
+            upsert.bindInteger(16, static_cast<RowId>(summary.sampleRateHz));
+            upsert.bindInteger(17, static_cast<RowId>(summary.bitrateKbps));
+            upsert.bindInteger(18, static_cast<RowId>(summary.channels));
+            upsert.bindInteger(19, static_cast<RowId>(summary.bitDepth));
+            bindQString(20, summary.codec);
+            upsert.bindInteger(21, static_cast<RowId>(summary.rating0To100));
+            upsert.next();
+            upsert.reset();
+            ++filled;
+        }
+        if (filled > 0) tx.commit();
+        return filled;
     });
 }
 
@@ -4216,6 +4608,297 @@ CoreResult<std::vector<PersonalView>> CoreStore::personalViews(std::string_view 
         page.reserve(subjects.size());
         for (const auto &subject : subjects) page.push_back(view.personal(listener, subject, selection));
         return page;
+    });
+}
+
+namespace {
+
+ActiveRating decodeSingleRatingHead(musicdata::ByteView bodyBytes)
+{
+    auto body = musicdata::decodeRecord(bodyBytes, CatalogueBatch::maxRecordBytes);
+    const auto stateText = musicdata::textMember(body, "state");
+    const auto *value = musicdata::member(body, "value");
+    PersonalState state = PersonalState::Cleared;
+    if (stateText == "set") {
+        state = musicdata::marked(value) ? PersonalState::Withheld : PersonalState::Set;
+    } else if (stateText == "erased") {
+        state = PersonalState::Erased;
+    }
+    std::optional<unsigned> score;
+    if (value) {
+        if (const auto *number = musicdata::get<std::uint64_t>(value))
+            score = static_cast<unsigned>(*number);
+    }
+    return ActiveRating{state, score, std::string(musicdata::textMember(body, "id")), RatingReason::Causal};
+}
+
+} // namespace
+
+CoreResult<std::vector<ActiveRating>> CoreStore::activeRatings(std::string_view listener,
+    std::span<const std::string> subjects, const ActiveRatingPolicy &selection, const CoreViewOptions &options) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < viewSchemaVersion)
+            fail(CoreErrorCode::MigrationRequired, "Core grouped views require a schema upgrade");
+        checkTrust(options.trust);
+        checkIdentity(listener, "listener");
+        checkRatingPolicy(selection);
+        for (const auto &subject : subjects) checkCoreViewSubject(subject);
+
+        std::vector<ActiveRating> results(subjects.size());
+        if (subjects.empty()) return results;
+        if (options.trust.scope == AssertionTrust::Scope::Selected && options.trust.origins.empty())
+            return results;
+
+        DirectoryReadCancellation cancel(db->sql, options.cancelled);
+        cancel.check();
+        std::optional<Transaction> snapshot;
+        if (db->writable) {
+            snapshot.emplace(db->sql, false);
+            readInstallation(db->sql);
+        }
+
+        std::optional<CoreView> fallbackView;
+        const auto ensureView = [&]() -> CoreView & {
+            if (!fallbackView) fallbackView.emplace(db->sql, options);
+            return *fallbackView;
+        };
+
+        if (options.trust.scope != AssertionTrust::Scope::Installation) {
+            std::map<std::string_view, ActiveRating> cache;
+            for (std::size_t i = 0; i < subjects.size(); ++i) {
+                cancel.check();
+                if (const auto it = cache.find(subjects[i]); it != cache.end()) {
+                    results[i] = it->second;
+                    continue;
+                }
+                auto rating = ensureView().activeRating(listener, subjects[i], selection);
+                cache.emplace(subjects[i], rating);
+                results[i] = std::move(rating);
+            }
+            return results;
+        }
+
+        GraphBudget aliasBudget(options.cancelled, options.maxRows, options.maxBytes);
+        const auto people = readCanonical(db->sql, AliasRelation::SameListener, listener, GraphTrust{}, aliasBudget);
+        std::vector<RowId> peopleRids;
+        peopleRids.reserve(people.members.size());
+        for (const auto &member : people.members) {
+            if (const auto rid = identityRow(db->sql, member)) peopleRids.push_back(*rid);
+        }
+        if (peopleRids.empty()) return results;
+
+        Query lookupSubject(db->sql, R"(SELECT i.rid,a.canon_rid
+            FROM identity i
+            LEFT JOIN alias a ON a.relation='same-as' AND a.member_rid=i.rid
+            WHERE i.public_id=?1)");
+        std::optional<Query> singleHeadQuery;
+        if (peopleRids.size() == 1) {
+            singleHeadQuery.emplace(db->sql, R"(SELECT h.rid,r.body
+                FROM annotation_key k
+                JOIN annotation_head h ON h.k=k.k
+                JOIN record r ON r.rid=h.rid
+                WHERE k.listener_rid=?1 AND k.subject_rid=?2 AND k.kind='rating/1')");
+        }
+
+        std::map<std::string_view, ActiveRating> bySubject;
+        std::map<RowId, ActiveRating> byCanonRid;
+        for (std::size_t i = 0; i < subjects.size(); ++i) {
+            cancel.check();
+            if (const auto cached = bySubject.find(subjects[i]); cached != bySubject.end()) {
+                results[i] = cached->second;
+                continue;
+            }
+            lookupSubject.bindText(1, subjects[i]);
+            if (!lookupSubject.next()) {
+                lookupSubject.reset();
+                bySubject.emplace(subjects[i], ActiveRating{});
+                continue;
+            }
+            const RowId subjectRid = lookupSubject.integer(0);
+            const bool aliased = !lookupSubject.null(1);
+            const RowId canonRid = aliased ? lookupSubject.integer(1) : subjectRid;
+            lookupSubject.reset();
+
+            if (const auto cached = byCanonRid.find(canonRid); cached != byCanonRid.end()) {
+                bySubject.emplace(subjects[i], cached->second);
+                results[i] = cached->second;
+                continue;
+            }
+
+            ActiveRating resolved;
+            if (!aliased && singleHeadQuery) {
+                singleHeadQuery->bindInteger(1, peopleRids.front());
+                singleHeadQuery->bindInteger(2, subjectRid);
+                int headCount = 0;
+                musicdata::Bytes firstBody;
+                while (singleHeadQuery->next()) {
+                    ++headCount;
+                    if (headCount == 1) {
+                        const auto raw = singleHeadQuery->bytes(1);
+                        firstBody.assign(raw.begin(), raw.end());
+                    } else {
+                        break;
+                    }
+                }
+                singleHeadQuery->reset();
+                if (headCount == 1) {
+                    resolved = decodeSingleRatingHead(firstBody);
+                } else if (headCount > 1) {
+                    resolved = ensureView().activeRating(listener, subjects[i], selection);
+                }
+            } else {
+                resolved = ensureView().activeRating(listener, subjects[i], selection);
+            }
+
+            byCanonRid.emplace(canonRid, resolved);
+            bySubject.emplace(subjects[i], resolved);
+            results[i] = std::move(resolved);
+        }
+        return results;
+    });
+}
+
+CoreResult<std::map<std::string, ActiveRating, std::less<>>> CoreStore::allActiveRatings(std::string_view listener,
+    const ActiveRatingPolicy &selection, const CoreViewOptions &options) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < viewSchemaVersion)
+            fail(CoreErrorCode::MigrationRequired, "Core grouped views require a schema upgrade");
+        checkTrust(options.trust);
+        checkIdentity(listener, "listener");
+        checkRatingPolicy(selection);
+
+        std::map<std::string, ActiveRating, std::less<>> results;
+        if (options.trust.scope == AssertionTrust::Scope::Selected && options.trust.origins.empty())
+            return results;
+
+        DirectoryReadCancellation cancel(db->sql, options.cancelled);
+        cancel.check();
+        std::optional<Transaction> snapshot;
+        if (db->writable) {
+            snapshot.emplace(db->sql, false);
+            readInstallation(db->sql);
+        }
+
+        std::optional<CoreView> fallbackView;
+        const auto ensureView = [&]() -> CoreView & {
+            if (!fallbackView) fallbackView.emplace(db->sql, options);
+            return *fallbackView;
+        };
+
+        if (options.trust.scope != AssertionTrust::Scope::Installation) {
+            Query subjects(db->sql, R"(SELECT DISTINCT s.public_id
+                FROM annotation_key k JOIN identity s ON s.rid=k.subject_rid
+                WHERE k.kind='rating/1')");
+            std::set<std::string, std::less<>> seen;
+            while (subjects.next()) {
+                cancel.check();
+                const std::string id(subjects.text(0));
+                if (!coreCatalogueOwnerKind(musicdata::prefix(id)) || seen.contains(id)) continue;
+                auto &view = ensureView();
+                const auto group = readCanonical(db->sql, AliasRelation::SameAs, id, GraphTrust(options.trust), view.budget);
+                for (const auto &member : group.members) seen.insert(member);
+                const auto rating = view.activeRating(listener, id, selection);
+                if (rating.state == PersonalState::Unobserved) continue;
+                for (const auto &member : group.members) results.emplace(member, rating);
+            }
+            return results;
+        }
+
+        GraphBudget aliasBudget(options.cancelled, options.maxRows, options.maxBytes);
+        const auto people = readCanonical(db->sql, AliasRelation::SameListener, listener, GraphTrust{}, aliasBudget);
+        std::vector<RowId> peopleRids;
+        peopleRids.reserve(people.members.size());
+        for (const auto &member : people.members) {
+            if (const auto rid = identityRow(db->sql, member)) peopleRids.push_back(*rid);
+        }
+        if (peopleRids.empty()) return results;
+
+        struct RatingGroup {
+            std::string sampleSubject;
+            RowId firstKey = 0;
+            bool multiKey = false;
+            bool hasAliasRow = false;
+            int headCount = 0;
+            musicdata::Bytes singleHeadBody;
+        };
+        std::map<RowId, RatingGroup> groups;
+
+        Query scan(db->sql, R"(SELECT k.k,k.subject_rid,s.public_id,a.canon_rid,h.rid,r.body
+            FROM annotation_key k
+            JOIN identity s ON s.rid=k.subject_rid
+            LEFT JOIN alias a ON a.relation='same-as' AND a.member_rid=k.subject_rid
+            LEFT JOIN annotation_head h ON h.k=k.k
+            LEFT JOIN record r ON r.rid=h.rid
+            WHERE k.listener_rid=?1 AND k.kind='rating/1')");
+        for (const RowId listenerRid : peopleRids) {
+            cancel.check();
+            scan.bindInteger(1, listenerRid);
+            while (scan.next()) {
+                cancel.check();
+                const auto subjectId = scan.text(2);
+                if (!coreCatalogueOwnerKind(musicdata::prefix(subjectId))) continue;
+                const RowId keyId = scan.integer(0);
+                const RowId subjectRid = scan.integer(1);
+                const bool hasAlias = !scan.null(3);
+                const RowId canonRid = hasAlias ? scan.integer(3) : subjectRid;
+
+                auto [it, inserted] = groups.try_emplace(canonRid);
+                auto &group = it->second;
+                if (inserted) {
+                    group.sampleSubject.assign(subjectId);
+                    group.firstKey = keyId;
+                } else if (group.firstKey != keyId) {
+                    group.multiKey = true;
+                    group.singleHeadBody.clear();
+                }
+                group.hasAliasRow = group.hasAliasRow || hasAlias;
+                if (!scan.null(4)) {
+                    ++group.headCount;
+                    if (!group.multiKey && group.headCount == 1) {
+                        const auto raw = scan.bytes(5);
+                        group.singleHeadBody.assign(raw.begin(), raw.end());
+                    } else {
+                        group.singleHeadBody.clear();
+                    }
+                }
+            }
+            scan.reset();
+        }
+
+        std::optional<Query> aliasMembers;
+        for (auto &[canonRid, group] : groups) {
+            cancel.check();
+            if (!group.multiKey && group.headCount == 0) continue;
+            ActiveRating rating;
+            if (!group.multiKey && group.headCount == 1) {
+                rating = decodeSingleRatingHead(group.singleHeadBody);
+            } else {
+                rating = ensureView().activeRating(listener, group.sampleSubject, selection);
+            }
+            if (rating.state == PersonalState::Unobserved) continue;
+            if (!group.hasAliasRow) {
+                results.emplace(std::move(group.sampleSubject), std::move(rating));
+            } else {
+                if (!aliasMembers) {
+                    aliasMembers.emplace(db->sql, R"(SELECT i.public_id FROM alias a
+                        JOIN identity i ON i.rid=a.member_rid
+                        WHERE a.relation='same-as' AND a.canon_rid=?1)");
+                }
+                aliasMembers->bindInteger(1, canonRid);
+                bool emitted = false;
+                while (aliasMembers->next()) {
+                    results.emplace(std::string(aliasMembers->text(0)), rating);
+                    emitted = true;
+                }
+                aliasMembers->reset();
+                if (!emitted) results.emplace(std::move(group.sampleSubject), std::move(rating));
+            }
+        }
+        return results;
     });
 }
 

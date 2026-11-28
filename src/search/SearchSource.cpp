@@ -1,5 +1,6 @@
 #include "search/SearchSource.h"
 
+#include "core/MetadataBlob.h"
 #include "db/AsyncStoreWorker.h"
 #include "db/Database.h"
 #include "runtime/CoreErrorClassify.h"
@@ -9,10 +10,15 @@
 #include <QDataStream>
 #include <QDir>
 #include <QFile>
+#include <QHash>
 #include <QIODevice>
 #include <QScopeGuard>
 #include <algorithm>
 #include <stdexcept>
+#include <vector>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 namespace Search {
 using namespace muzaiten::domain;
@@ -75,31 +81,174 @@ QVector<SearchRecord> SelectedSearchSource::read(const std::function<bool()> &ca
     auto browse = makeBrowseIndex(*m_core, {m_signature.coreGeneration.toStdString(),
         m_signature.coreWriterOrigin.toStdString(), m_signature.catalogueRevision}, m_roots, false, cancelled,
         m_budgets.browseMemoryBytes);
+    if (cancelled()) return {};
+
+    const auto install = m_core->installation();
+    if (!install) throw AsyncStoreRejection(Async::errorFromCore(install.error(), QStringLiteral("search_index")));
+    auto activeRatings = m_core->allActiveRatings(install->listener, {}, {{}, cancelled});
+    if (!activeRatings) throw AsyncStoreRejection(Async::errorFromCore(activeRatings.error(), QStringLiteral("search_index")));
+    if (cancelled()) return {};
+
+    struct BrowseRef {
+        const BrowseAlbum *album = nullptr;
+        qsizetype sourceIndex = 0;
+    };
+    QHash<QByteArray, std::vector<BrowseRef>> sourcesByFile;
+    qsizetype estimatedFiles = 0;
+    for (const auto &album : browse.albums) estimatedFiles += album.sources.size();
+    sourcesByFile.reserve(estimatedFiles);
+    for (auto it = browse.albums.cbegin(); it != browse.albums.cend(); ++it) {
+        const auto &album = it.value();
+        for (qsizetype idx = 0; idx < album.sources.size(); ++idx) {
+            sourcesByFile[album.sources[idx].file].push_back({&album, idx});
+        }
+    }
+
     QVector<SearchRecord> records, batch;
+    records.reserve(std::min<qsizetype>(estimatedFiles, m_budgets.maxRecords));
+    batch.reserve(3000);
     QHash<QString, QString> pool;
+    const auto intern = [&pool](const QString &value) -> QString {
+        if (value.isEmpty()) return value;
+        const auto it = pool.constFind(value);
+        if (it != pool.constEnd()) return it.value();
+        pool.insert(value, value);
+        return value;
+    };
+    const auto fromUtf8 = [](std::string_view value) {
+        return value.empty() ? QString{} : QString::fromUtf8(value.data(), static_cast<qsizetype>(value.size()));
+    };
     const auto foldBatch = [&] {
         foldRecordBatch(batch, &pool);
         records.append(std::move(batch));
         batch.clear();
     };
-    for (const auto &album : browse.albums) {
-        for (const auto &source : album.sources) {
-            if (cancelled()) return {};
-            const auto visited = m_core->visitLocalFile(QFile::encodeName(source.path).toStdString(),
-                {source.file.toStdString(), source.version}, [&](const LocalDirectoryFile &file) {
-                    if (file.pending || file.archive.empty()) return;
-                    auto track = projectBrowseFile(file, source, album);
-                    applyLocalRating(*m_core, track, track.localCatalogue->recording, cancelled);
-                    const qsizetype observed = records.size() + batch.size() + 1;
-                    if (observed > m_budgets.maxRecords)
-                        throw AsyncStoreRejection(searchRecordBudgetError(m_budgets.maxRecords, observed));
-                    batch.push_back(recordFromTrack(track));
-                }, /*allowNewerVersion=*/true);
-            if (!visited) throw AsyncStoreRejection(Async::errorFromCore(visited.error(), QStringLiteral("search_index")));
+
+    const auto visited = m_core->visitLocalFileSummaries(m_roots, [&](const CoreStore::LocalFileSummaryRow &row) {
+        if (cancelled()) return;
+        const QByteArray fileKey(row.fileId.data(), static_cast<qsizetype>(row.fileId.size()));
+        const auto matchIt = sourcesByFile.constFind(fileKey);
+        if (matchIt == sourcesByFile.cend()) return;
+
+        const QString displayPath = representablePath(row.path);
+        if (displayPath.isEmpty()) return;
+        const qsizetype lastSlash = displayPath.lastIndexOf(u'/');
+        const QString filename = lastSlash >= 0 ? displayPath.mid(lastSlash + 1) : displayPath;
+        const qsizetype lastDot = filename.lastIndexOf(u'.');
+        const QString suffix = lastDot > 0 ? filename.mid(lastDot + 1).toLower() : QString{};
+
+        MetadataBlob::CapturedSummary fallbackSummary;
+        bool decodedFallback = false;
+        const auto ensureFallback = [&] {
+            if (decodedFallback) return;
+            const auto archive = QByteArray::fromRawData(
+                reinterpret_cast<const char *>(row.archive.data()),
+                static_cast<qsizetype>(row.archive.size()));
+            constexpr qint64 maxCaptureBytes = 256 * 1024;
+            auto decoded = MetadataBlob::decodeChecked(archive, row.archiveSize, maxCaptureBytes);
+            if (!decoded) {
+                Async::Error err;
+                err.kind = Async::ErrorKind::MalformedData;
+                err.code = Async::errorKindCode(err.kind);
+                err.operation = QStringLiteral("project_local_file");
+                err.resourceKind = QStringLiteral("metadata_capture");
+                err.message = QStringLiteral("Invalid local file capture");
+                throw AsyncStoreRejection(std::move(err));
+            }
+            fallbackSummary = MetadataBlob::summarizeCaptured(*decoded, filename);
+            decodedFallback = true;
+        };
+
+        const QString fileIdStr = fromUtf8(row.fileId);
+        for (const auto &ref : matchIt.value()) {
+            const auto &album = *ref.album;
+            const auto &source = album.sources[ref.sourceIndex];
+            if (row.placementVersion < source.version || displayPath != source.path) continue;
+            if (!row.hasSummary && row.archive.empty()) continue;
+
+            const qsizetype observed = records.size() + batch.size() + 1;
+            if (observed > m_budgets.maxRecords)
+                throw AsyncStoreRejection(searchRecordBudgetError(m_budgets.maxRecords, observed));
+
+            SearchRecord record;
+            record.path = source.path;
+            record.filename = filename;
+            record.fileSize = row.signature.size;
+            record.fileMtime = row.signature.mtimeSeconds;
+            record.durationMs = row.durationMs;
+            record.localFile = LocalFileIdentity{fileIdStr, row.placementVersion, row.observed, false};
+
+            int fileRating = Rating::unset;
+            if (row.hasSummary) {
+                record.title = fromUtf8(row.title);
+                record.artistName = intern(fromUtf8(row.artistName));
+                record.date = intern(fromUtf8(row.date));
+                record.titleSort = fromUtf8(row.titleSort);
+                record.artistSort = fromUtf8(row.artistSort);
+                record.albumArtistSort = fromUtf8(row.albumArtistSort);
+                record.albumSort = fromUtf8(row.albumSort);
+                record.trackNumber = row.trackNumber;
+                record.discNumber = row.discNumber;
+                record.sampleRateHz = row.sampleRateHz;
+                record.bitrateKbps = row.bitrateKbps;
+                record.channels = row.channels;
+                record.bitDepth = row.bitDepth;
+                const QString capturedCodec = fromUtf8(row.codec);
+                record.codec = intern(capturedCodec.isEmpty() ? suffix : capturedCodec);
+                fileRating = row.fileRating;
+            } else {
+                ensureFallback();
+                record.title = fallbackSummary.title;
+                record.artistName = intern(fallbackSummary.artistName);
+                record.date = intern(fallbackSummary.date);
+                record.titleSort = fallbackSummary.titleSort;
+                record.artistSort = fallbackSummary.artistSort;
+                record.albumArtistSort = fallbackSummary.albumArtistSort;
+                record.albumSort = fallbackSummary.albumSort;
+                record.trackNumber = fallbackSummary.trackNumber;
+                record.discNumber = fallbackSummary.discNumber;
+                record.sampleRateHz = fallbackSummary.sampleRateHz;
+                record.bitrateKbps = fallbackSummary.bitrateKbps;
+                record.channels = fallbackSummary.channels;
+                record.bitDepth = fallbackSummary.bitDepth;
+                record.codec = intern(fallbackSummary.codec.isEmpty() ? suffix : fallbackSummary.codec);
+                fileRating = fallbackSummary.rating0To100;
+            }
+
+            auto identity = album.identity(source);
+            identity.artistKey = intern(identity.artistKey);
+            identity.albumKey = intern(identity.albumKey);
+            identity.release = intern(identity.release);
+            for (QString &artistId : identity.albumArtists) artistId = intern(artistId);
+            record.albumArtistName = intern(album.display.albumArtistName);
+            record.albumTitle = intern(album.display.title);
+            if (!album.display.date.isEmpty()) record.date = intern(album.display.date);
+            if (source.position > 0) record.trackNumber = source.position;
+            if (source.medium > 0) record.discNumber = source.medium;
+            if (!source.title.isEmpty()) record.title = source.title;
+            if (record.title.isEmpty()) record.title = record.filename;
+
+            record.rating0To100 = fileRating;
+            if (!identity.recording.isEmpty()) {
+                const auto ratingIt = activeRatings->find(identity.recording.toStdString());
+                if (ratingIt != activeRatings->end() && ratingIt->second.state != PersonalState::Unobserved) {
+                    record.rating0To100 = ratingIt->second.score
+                        ? static_cast<int>(*ratingIt->second.score) : Rating::unset;
+                }
+            }
+            record.localCatalogue = std::move(identity);
+            batch.push_back(std::move(record));
             if (batch.size() == 3000) foldBatch();
         }
-    }
+    }, cancelled);
+    if (!visited) throw AsyncStoreRejection(Async::errorFromCore(visited.error(), QStringLiteral("search_index")));
+    if (cancelled()) return {};
     if (!batch.isEmpty()) foldBatch();
+
+    sourcesByFile.clear();
+    browse = {};
+    activeRatings->clear();
+
     const auto mpd = m_core->visitMpdTracks([&](const Track &track) {
         if (cancelled()) return false;
         const qsizetype observed = records.size() + batch.size() + 1;
@@ -114,6 +263,9 @@ QVector<SearchRecord> SelectedSearchSource::read(const std::function<bool()> &ca
     if (!mpd) throw AsyncStoreRejection(Async::errorFromCore(mpd.error(), QStringLiteral("search_index")));
     if (cancelled()) return {};
     if (!batch.isEmpty()) foldBatch();
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
     return records;
 }
 

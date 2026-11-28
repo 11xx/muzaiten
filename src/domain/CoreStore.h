@@ -394,6 +394,44 @@ public:
     CoreResult<void> visitLocalFileRatingArchives(std::span<const FilePlacementHandle> files,
         const std::function<void(std::size_t index, musicdata::ByteView archive, std::int64_t archiveSize)> &visit,
         const std::function<bool()> &cancelled = {}) const;
+    CoreResult<void> visitLocalFileRatings(std::span<const FilePlacementHandle> files,
+        const std::function<void(std::size_t index, int rating0To100)> &onSummaryRating,
+        const std::function<void(std::size_t index, musicdata::ByteView archive, std::int64_t archiveSize)> &onFallbackArchive,
+        const std::function<bool()> &cancelled = {}) const;
+
+    struct LocalFileSummaryRow {
+        std::string_view fileId;
+        std::int64_t placementVersion = 0;
+        std::string_view path;
+        ScanFileSignature signature;
+        ScanReadWitness observed;
+        std::string_view recording;
+        bool hasSummary = false;
+        std::string_view title;
+        std::string_view artistName;
+        std::string_view albumArtistName;
+        std::string_view albumTitle;
+        std::string_view titleSort;
+        std::string_view artistSort;
+        std::string_view albumArtistSort;
+        std::string_view albumSort;
+        std::string_view date;
+        std::string_view originalDate;
+        std::string_view codec;
+        int trackNumber = 0;
+        int discNumber = 0;
+        std::int64_t durationMs = 0;
+        int sampleRateHz = 0;
+        int bitrateKbps = 0;
+        int channels = 0;
+        int bitDepth = 0;
+        int fileRating = -1;
+        musicdata::ByteView archive;
+        std::int64_t archiveSize = 0;
+    };
+    CoreResult<void> visitLocalFileSummaries(const std::optional<std::vector<std::string>> &enabledRoots,
+        const std::function<void(const LocalFileSummaryRow &)> &visit,
+        const std::function<bool()> &cancelled = {}) const;
     CoreResult<void> visitCapturedLocalFile(std::string_view path, const std::optional<ScanReadWitness> &expected,
         const std::function<void(const LocalDirectoryFile &)> &visit,
         const std::optional<ScanReadWitness> &observedLive = {}) const;
@@ -511,6 +549,11 @@ public:
     CoreResult<std::vector<PersonalView>> personalViews(std::string_view listener,
         std::span<const std::string> subjects, const ActiveRatingPolicy &selection = {},
         const CoreViewOptions &options = {}) const;
+    CoreResult<std::vector<ActiveRating>> activeRatings(std::string_view listener,
+        std::span<const std::string> subjects, const ActiveRatingPolicy &selection = {},
+        const CoreViewOptions &options = {}) const;
+    CoreResult<std::map<std::string, ActiveRating, std::less<>>> allActiveRatings(std::string_view listener,
+        const ActiveRatingPolicy &selection = {}, const CoreViewOptions &options = {}) const;
     CoreResult<CitationBasis> citationBasis(std::string_view revision, const CoreViewOptions &options = {}) const;
     CoreResult<IdentifierLookup> identifierLookup(std::string_view key, const CoreViewOptions &options = {}) const;
     CoreResult<SubjectIdentifiers> subjectIdentifiers(std::string_view subject, const CoreViewOptions &options = {}) const;
@@ -614,6 +657,7 @@ private:
     CoreResult<QString> editGenreSettings(const GenreSettingsEdit &edit, const std::function<bool()> &cancelled);
     CoreResult<bool> applyMpdImport(const MpdCatalogue::Step &step, const std::function<bool()> &cancelled);
     CoreResult<void> recordRatingJournal(const RatingMirrorClaim &claim, const QByteArray &manifest);
+    CoreResult<std::size_t> backfillFileSummaries(unsigned limit, const std::function<bool()> &cancelled = {});
     CoreResult<void> fenceRatingPublication(const RatingMirrorClaim &claim, const std::function<void()> &publish);
     CoreResult<RatingPublicationSettlement> settleRatingPublication(std::int64_t intent, std::string_view attempt,
         RatingIntentState state, bool journal, const RatingPublicationRead *published, bool &invalidated,

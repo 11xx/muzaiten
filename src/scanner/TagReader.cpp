@@ -613,34 +613,36 @@ Track TagReader::readStream(const QString &path, TagLib::IOStream &stream, Metad
 
 void TagReader::applyCapturedTags(Track &track, const MetadataBlob::FullMetadata &capture)
 {
-    TagLib::PropertyMap properties;
-    for (auto it = capture.tags.cbegin(); it != capture.tags.cend(); ++it) {
-        TagLib::StringList values;
-        for (const auto &value : it.value())
-            values.append(TagLib::String(value.toStdString(), TagLib::String::UTF8));
-        properties.insert(TagLib::String(it.key().toStdString(), TagLib::String::UTF8), values);
+    const auto summary = MetadataBlob::summarizeCaptured(capture, track.filename);
+    track.title = summary.title;
+    track.artistName = summary.artistName;
+    track.albumArtistName = summary.albumArtistName;
+    track.albumTitle = summary.albumTitle;
+    track.titleSort = summary.titleSort;
+    track.artistSort = summary.artistSort;
+    track.albumArtistSort = summary.albumArtistSort;
+    track.albumSort = summary.albumSort;
+    track.date = summary.date;
+    track.originalDate = summary.originalDate;
+    track.trackNumber = summary.trackNumber;
+    track.trackTotal = summary.trackTotal;
+    track.discNumber = summary.discNumber;
+    track.discTotal = summary.discTotal;
+    track.sampleRateHz = summary.sampleRateHz;
+    track.bitrateKbps = summary.bitrateKbps;
+    track.channels = summary.channels;
+    track.bitDepth = summary.bitDepth;
+    if (!summary.codec.isEmpty()) track.codec = summary.codec;
+    if (summary.rating0To100 >= 0) {
+        track.rating0To100 = summary.rating0To100;
+        track.ratingSource = summary.ratingSource;
     }
-    const auto suffix = QFileInfo(track.filename).suffix().toLower();
-    const bool mp4 = capture.codec == QStringLiteral("alac") || capture.codec == QStringLiteral("aac")
-        || suffix == QStringLiteral("mp4") || suffix == QStringLiteral("m4a") || suffix == QStringLiteral("m4b");
-    const auto separator = mp4 ? QStringLiteral(", ") : QStringLiteral("; ");
-    const auto raw = [&](const char *key, const QString &joiner) {
-        QStringList values;
-        for (const auto &entry : capture.tags.value(QString::fromLatin1(key))) {
-            const QString trimmed = entry.trimmed();
-            if (!trimmed.isEmpty()) values.append(trimmed);
-        }
-        return values.join(joiner);
-    };
-    track.title = raw("TITLE", separator);
-    track.artistName = raw("ARTIST", QStringLiteral("; "));
-    track.albumTitle = raw("ALBUM", separator);
-    track.date = firstProperty(properties, {QStringLiteral("DATE")});
-    track.sampleRateHz = capture.sampleRateHz;
-    track.bitrateKbps = capture.bitrateKbps;
-    track.channels = capture.channels;
-    track.bitDepth = capture.bitDepth;
-    if (!capture.codec.isEmpty()) track.codec = capture.codec;
-    applyProperties(track, properties);
+    track.musicBrainz.artistId = summary.mbArtistId;
+    track.musicBrainz.albumArtistId = summary.mbAlbumArtistId;
+    track.musicBrainz.releaseId = summary.mbReleaseId;
+    track.musicBrainz.releaseGroupId = summary.mbReleaseGroupId;
+    track.musicBrainz.recordingId = summary.mbRecordingId;
+    track.musicBrainz.trackId = summary.mbTrackId;
+    track.musicBrainz.workId = summary.mbWorkId;
     track.effectiveRating0To100 = track.rating0To100;
 }

@@ -132,10 +132,10 @@ def migration(caller, root, old_binary):
     assert contents() == old_rows
     assert store.run("trust", origin) == "own"
     with sqlite3.connect(store.file) as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (27,)
+        assert db.execute("PRAGMA user_version").fetchone() == (28,)
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
     db.close()
-    assert int.from_bytes(store.file.read_bytes()[60:64], "big") == 27
+    assert int.from_bytes(store.file.read_bytes()[60:64], "big") == 28
     if stale:
         stale.run("meta", error="unknown-schema")
     assert not (store.root / "data" / "current-generation").exists()

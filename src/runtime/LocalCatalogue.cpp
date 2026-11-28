@@ -139,14 +139,19 @@ std::optional<std::vector<std::string>> configuredLocalRoots(const Database &lib
 
 std::pair<Track, MetadataBlob::FullMetadata> projectLocalFile(const LocalDirectoryFile &file, const QString &path)
 {
-    const QFileInfo info(path);
+    const qsizetype lastSlash = path.lastIndexOf(u'/');
+    const QString filename = lastSlash >= 0 ? path.mid(lastSlash + 1) : path;
+    const QString parentDir = lastSlash > 0 ? path.left(lastSlash)
+        : (lastSlash == 0 ? QStringLiteral("/") : QString{});
+    const qsizetype lastDot = filename.lastIndexOf(u'.');
+    const QString suffix = lastDot > 0 ? filename.mid(lastDot + 1).toLower() : QString{};
     Track track;
     track.path = path;
-    track.filename = info.fileName();
-    track.parentDir = info.absolutePath();
+    track.filename = filename;
+    track.parentDir = parentDir;
     track.fileSize = file.signature.size;
     track.fileMtime = file.signature.mtimeSeconds;
-    track.codec = info.suffix().toLower();
+    track.codec = suffix;
     track.durationMs = file.durationMs;
     track.localFile = LocalFileIdentity{
         QString::fromUtf8(file.id.data(), file.id.size()), file.placementVersion, file.observed, file.adHoc};
@@ -190,20 +195,7 @@ int capturedFileRating(muzaiten::musicdata::ByteView rawArchive, qint64 archiveS
         err.message = QStringLiteral("Invalid local file capture");
         throw AsyncStoreRejection(std::move(err));
     }
-    if (const auto exact = muzaiten::observeFileRating(*captured).value)
-        return *exact;
-    TagLib::PropertyMap properties;
-    for (auto it = captured->tags.cbegin(); it != captured->tags.cend(); ++it) {
-        if (it.key().compare(QLatin1String("RATING"), Qt::CaseInsensitive) != 0
-            && it.key().compare(QLatin1String("FMPS_RATING"), Qt::CaseInsensitive) != 0) {
-            continue;
-        }
-        TagLib::StringList values;
-        for (const auto &value : it.value())
-            values.append(TagLib::String(value.toStdString(), TagLib::String::UTF8));
-        properties.insert(TagLib::String(it.key().toStdString(), TagLib::String::UTF8), values);
-    }
-    return readRating(properties).rating0To100;
+    return MetadataBlob::summarizeCaptured(*captured, {}).rating0To100;
 }
 
 namespace {

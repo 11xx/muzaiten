@@ -671,11 +671,19 @@ int traceDirectory(unsigned event, void *context, void *statement, void *)
         }
     }
     const bool media = query.startsWith("SELECT p.relative_path,i.public_id") && query.contains("i.public_id=?1");
+    const bool summaryStream = query.startsWith("SELECT i.public_id,p.version,p.byte_size,p.mtime_seconds,p.mtime_nanoseconds,r.absolute_path,p.relative_path");
     if (media && event == SQLITE_TRACE_STMT && catalogueTrace.pause) {
         char *expanded = sqlite3_expanded_sql(sql);
         const bool paused = QByteArrayView(expanded).contains(catalogueTrace.pausedFile) && catalogueTrace.pause.exchange(false);
         sqlite3_free(expanded);
         if (paused) {
+            catalogueTrace.entered.release();
+            (void)catalogueTrace.release.tryAcquire(1, 10000);
+        }
+    } else if (summaryStream && event == SQLITE_TRACE_ROW && catalogueTrace.pause) {
+        const auto *id = reinterpret_cast<const char *>(sqlite3_column_text(sql, 0));
+        const int len = sqlite3_column_bytes(sql, 0);
+        if (id && QByteArrayView(id, len) == catalogueTrace.pausedFile && catalogueTrace.pause.exchange(false)) {
             catalogueTrace.entered.release();
             (void)catalogueTrace.release.tryAcquire(1, 10000);
         }
@@ -828,6 +836,7 @@ private slots:
     void coreAlbumRatingsAndSorting();
     void unknownAndAlbumlessGrouping();
     void multiArtistSplitAndSidebarGrouping();
+    void fileSummaryBackfillAndActiveRatingsParity();
 };
 
 void LocalFileExplorerTest::selectedDesktopJourney()
@@ -11284,6 +11293,265 @@ void LocalFileExplorerTest::multiArtistSplitAndSidebarGrouping()
     QTRY_COMPARE(sidebar->rowCount(), 2);
 
     QVERIFY(desktop.shutdown());
+}
+
+void LocalFileExplorerTest::fileSummaryBackfillAndActiveRatingsParity()
+{
+    using domain::PersonalState;
+    namespace md = muzaiten::musicdata;
+
+    QTemporaryDir state, media;
+    QVERIFY(state.isValid() && media.isValid());
+    const auto priorRoot = qgetenv("MUZAITEN_STATE_ROOT");
+    const QScopeGuard restore([priorRoot] { qputenv("MUZAITEN_STATE_ROOT", priorRoot); });
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+
+    const auto stores = StoreGeneration::select();
+    const auto generation = domain::GenerationId::mint();
+    QVERIFY(initializePair(stores.profile(), generation));
+    const auto pair = domain::HistoryPath::checked(stores.profile(), generation);
+    QVERIFY(pair);
+
+    const auto writeWav = [](const QString &path, const char *title, const char *artist,
+        const char *album, const char *trackPos, const char *date, const char *fmpsTag) -> bool {
+        if (!QDir().mkpath(QFileInfo(path).absolutePath())) return false;
+        {
+            QFile file(path);
+            if (!file.open(QIODevice::WriteOnly)) return false;
+            QDataStream stream(&file);
+            stream.setByteOrder(QDataStream::LittleEndian);
+            constexpr quint32 rate = 8000;
+            constexpr quint32 bytes = rate * 2;
+            stream.writeRawData("RIFF", 4);
+            stream << quint32{36 + bytes};
+            stream.writeRawData("WAVEfmt ", 8);
+            stream << quint32{16} << quint16{1} << quint16{1} << rate << quint32{rate * 2} << quint16{2} << quint16{16};
+            stream.writeRawData("data", 4);
+            stream << bytes;
+            stream.writeRawData(QByteArray(bytes, '\0').constData(), bytes);
+            if (stream.status() != QDataStream::Ok) return false;
+        }
+        const auto native = QFile::encodeName(path);
+        TagLib::FileRef file(native.constData(), false);
+        if (file.isNull()) return false;
+        TagLib::PropertyMap tags;
+        tags.insert("TITLE", TagLib::String(title));
+        tags.insert("ARTIST", TagLib::String(artist));
+        tags.insert("ALBUMARTIST", TagLib::String("Summary Band"));
+        tags.insert("ALBUM", TagLib::String(album));
+        tags.insert("TRACKNUMBER", TagLib::String(trackPos));
+        tags.insert("DISCNUMBER", TagLib::String("1/1"));
+        tags.insert("DATE", TagLib::String(date));
+        if (fmpsTag && *fmpsTag) tags.insert("FMPS_RATING", TagLib::String(fmpsTag));
+        return file.file()->setProperties(tags).isEmpty() && file.file()->save();
+    };
+
+    const QString root = media.filePath(u"Library"_s);
+    const QString path1 = root + u"/Album/01.wav"_s;
+    const QString path2 = root + u"/Album/02.wav"_s;
+    const QString path3 = root + u"/Album/03.wav"_s;
+    const QString path4 = root + u"/Album/04.wav"_s;
+    QVERIFY(writeWav(path1, "First Song", "Artist One", "Summary Album", "1/4", "2024", "0.8"));
+    QVERIFY(writeWav(path2, "Second Song", "Artist Two", "Summary Album", "2/4", "2024", "0.6"));
+    QVERIFY(writeWav(path3, "Third Song", "Artist Three", "Summary Album", "3/4", "2024", nullptr));
+    QVERIFY(writeWav(path4, "Fourth Song", "Artist Four", "Summary Album", "4/4", "2024", "0.7"));
+
+    std::string listener;
+    std::string rec1, rec2, rec3, rec4;
+    std::vector<domain::FilePlacementHandle> handles;
+    QVector<Search::SearchRecord> withSummaries;
+
+    {
+        NavigationFixture desktop({}, RuntimeHost::Mode::Threaded);
+        QVERIFY2(desktop.start({}, 10000, &generation), qPrintable(desktop.startupError()));
+        desktop.client()->post([root](AppCore &core) {
+            QVERIFY(core.database()->saveScanRoot(scanRoot(root)));
+        });
+        QVERIFY(desktop.drain());
+        QVERIFY(awaitScan(desktop, root));
+
+        const auto submitCore = [&](domain::CoreCommand command) -> bool {
+            auto done = std::make_shared<std::atomic_bool>(false);
+            auto ok = std::make_shared<std::atomic_bool>(false);
+            desktop.client()->post([command = std::move(command), done, ok](AppCore &core) mutable {
+                const auto sent = core.m_catalogueOwner->submit(&core, std::move(command),
+                    [done, ok](domain::CoreResult<domain::CoreCommandOutcome> result) {
+                        ok->store(result.has_value());
+                        done->store(true);
+                    });
+                if (!sent) done->store(true);
+            });
+            return QTest::qWaitFor([&] { return done->load(); }, 10000) && ok->load();
+        };
+
+        auto coreRo = domain::CoreStore::open(pair->corePath());
+        QVERIFY(coreRo);
+        listener = coreRo->installation()->listener;
+
+        const auto scannedRoot = coreRo->fileRoot(QFile::encodeName(root).toStdString());
+        QVERIFY(scannedRoot && *scannedRoot);
+        const auto placements = coreRo->filePlacements((**scannedRoot).root, {}, 16);
+        QVERIFY(placements && placements->size() == 4);
+        for (const auto &placement : *placements) handles.push_back(placement.handle);
+
+        rec1 = *coreRo->currentObservedRecordingForPath(QFile::encodeName(path1).toStdString());
+        rec2 = *coreRo->currentObservedRecordingForPath(QFile::encodeName(path2).toStdString());
+        rec3 = *coreRo->currentObservedRecordingForPath(QFile::encodeName(path3).toStdString());
+        rec4 = *coreRo->currentObservedRecordingForPath(QFile::encodeName(path4).toStdString());
+        QVERIFY(!rec1.empty() && !rec2.empty() && !rec3.empty() && !rec4.empty());
+
+        // Set Core rating on rec1 (95, overrides file 80); Set then Clear rec2 (overrides file 60 -> unset).
+        QVERIFY(submitCore({md::TypeId::mint("edit").format(),
+            domain::EditAnnotation{listener, rec1, 100, domain::RatingEdit{95}}, {}}));
+        QVERIFY(submitCore({md::TypeId::mint("edit").format(),
+            domain::EditAnnotation{listener, rec2, 101, domain::RatingEdit{50}}, {}}));
+        QVERIFY(submitCore({md::TypeId::mint("edit").format(),
+            domain::EditAnnotation{listener, rec2, 102, domain::RatingEdit{std::nullopt}}, {}}));
+
+        // Verify ops_file_summary was populated during capture and activeRatings/allActiveRatings match personalViews.
+        coreRo = domain::CoreStore::open(pair->corePath());
+        QVERIFY(coreRo);
+        const std::vector<std::string> subjects{rec1, rec2, rec3, rec4};
+        const auto personal = coreRo->personalViews(listener, subjects);
+        const auto active = coreRo->activeRatings(listener, subjects);
+        const auto allActive = coreRo->allActiveRatings(listener);
+        QVERIFY(personal && active && allActive);
+        QCOMPARE(active->size(), personal->size());
+        for (std::size_t i = 0; i < subjects.size(); ++i) {
+            QCOMPARE((*active)[i].state, (*personal)[i].active.state);
+            QCOMPARE((*active)[i].score, (*personal)[i].active.score);
+            QCOMPARE((*active)[i].revision, (*personal)[i].active.revision);
+            QCOMPARE((*active)[i].reason, (*personal)[i].active.reason);
+            const auto found = allActive->find(subjects[i]);
+            if ((*personal)[i].active.state == PersonalState::Unobserved) {
+                QVERIFY(found == allActive->end());
+            } else {
+                QVERIFY(found != allActive->end());
+                QCOMPARE(found->second.state, (*personal)[i].active.state);
+                QCOMPARE(found->second.score, (*personal)[i].active.score);
+                QCOMPARE(found->second.revision, (*personal)[i].active.revision);
+            }
+        }
+        QCOMPARE((*active)[0].state, PersonalState::Set);
+        QCOMPARE((*active)[0].score, std::optional<unsigned>(95));
+        QCOMPARE((*active)[1].state, PersonalState::Cleared);
+        QCOMPARE((*active)[2].state, PersonalState::Unobserved);
+        QCOMPARE((*active)[3].state, PersonalState::Unobserved);
+
+        int summaryHits = 0, fallbackHits = 0;
+        QVERIFY(coreRo->visitLocalFileRatings(handles,
+            [&](std::size_t, int) { ++summaryHits; },
+            [&](std::size_t, md::ByteView, std::int64_t) { ++fallbackHits; }).has_value());
+        QCOMPARE(summaryHits, 4);
+        QCOMPARE(fallbackHits, 0);
+
+        Database profileDb(u"summary-parity-with"_s);
+        QVERIFY(profileDb.open(stores.library(false).path()));
+        const Search::SelectedSearchSource source(profileDb, pair->corePath());
+        withSummaries = source.read([] { return false; });
+        QCOMPARE(withSummaries.size(), 4);
+        QHash<QString, int> ratingsByPath;
+        for (const auto &rec : withSummaries) ratingsByPath.insert(rec.path, rec.rating0To100);
+        QCOMPARE(ratingsByPath.value(path1), 95);
+        QCOMPARE(ratingsByPath.value(path2), Rating::unset);
+        QCOMPARE(ratingsByPath.value(path3), Rating::unset);
+        QCOMPARE(ratingsByPath.value(path4), 70);
+
+        QVERIFY(desktop.shutdown());
+    }
+
+    // Clear ops_file_summary to simulate a pre-backfill v28 database and verify fallback parity + incremental backfill.
+    const QString coreFile = AppPaths::dataDir(stores.profile(), false)
+        + u"/generations/"_s + QString::fromStdString(generation.text()) + u"/core.sqlite"_s;
+    {
+        sqlite3 *rawDb = nullptr;
+        QCOMPARE(sqlite3_open_v2(QFile::encodeName(coreFile).constData(), &rawDb, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+        const QScopeGuard closeDb([&] { sqlite3_close(rawDb); });
+        int persist = 1;
+        QCOMPARE(sqlite3_file_control(rawDb, "main", SQLITE_FCNTL_PERSIST_WAL, &persist), SQLITE_OK);
+        QCOMPARE(sqlite3_exec(rawDb, "DELETE FROM ops_file_summary; PRAGMA wal_checkpoint(TRUNCATE);",
+            nullptr, nullptr, nullptr), SQLITE_OK);
+    }
+
+    {
+        auto coreRo = domain::CoreStore::open(pair->corePath());
+        QVERIFY(coreRo);
+        int summaryHits = 0, fallbackHits = 0;
+        QVERIFY(coreRo->visitLocalFileRatings(handles,
+            [&](std::size_t, int) { ++summaryHits; },
+            [&](std::size_t, md::ByteView, std::int64_t) { ++fallbackHits; }).has_value());
+        QCOMPARE(summaryHits, 0);
+        QVERIFY(fallbackHits >= 3);
+
+        Database profileDb(u"summary-parity-with"_s);
+        QVERIFY(profileDb.open(stores.library(false).path()));
+        const Search::SelectedSearchSource source(profileDb, pair->corePath());
+        const auto withoutSummaries = source.read([] { return false; });
+        QCOMPARE(withoutSummaries.size(), withSummaries.size());
+        const auto byPath = [](const QVector<Search::SearchRecord> &rows) {
+            QHash<QString, Search::SearchRecord> map;
+            for (const auto &row : rows) map.insert(row.path, row);
+            return map;
+        };
+        const auto beforeMap = byPath(withSummaries);
+        const auto afterMap = byPath(withoutSummaries);
+        for (const auto &path : {path1, path2, path3, path4}) {
+            QVERIFY(beforeMap.contains(path) && afterMap.contains(path));
+            const auto &a = beforeMap.value(path);
+            const auto &b = afterMap.value(path);
+            QCOMPARE(b.title, a.title);
+            QCOMPARE(b.artistName, a.artistName);
+            QCOMPARE(b.albumArtistName, a.albumArtistName);
+            QCOMPARE(b.albumTitle, a.albumTitle);
+            QCOMPARE(b.date, a.date);
+            QCOMPARE(b.trackNumber, a.trackNumber);
+            QCOMPARE(b.discNumber, a.discNumber);
+            QCOMPARE(b.durationMs, a.durationMs);
+            QCOMPARE(b.sampleRateHz, a.sampleRateHz);
+            QCOMPARE(b.bitrateKbps, a.bitrateKbps);
+            QCOMPARE(b.channels, a.channels);
+            QCOMPARE(b.bitDepth, a.bitDepth);
+            QCOMPARE(b.codec, a.codec);
+            QCOMPARE(b.rating0To100, a.rating0To100);
+            QCOMPARE(b.localFile, a.localFile);
+        }
+    }
+
+    // Backfill in chunks of 2 via DomainCoordinator and verify summary path is restored.
+    {
+        bool ready = false, openOk = false;
+        domain::DomainCoordinator owner(*pair, domain::DomainOpen::ExistingPair, [&](domain::CoreResult<void> res) {
+            ready = true;
+            openOk = res.has_value();
+        });
+        QVERIFY(QTest::qWaitFor([&] { return ready; }, 10000));
+        QVERIFY(openOk);
+
+        const auto pump = [&](unsigned limit) -> std::optional<std::size_t> {
+            std::optional<domain::CoreResult<std::size_t>> out;
+            owner.backfillFileSummaries(nullptr, limit, [&](auto res) { out = std::move(res); });
+            if (!QTest::qWaitFor([&] { return out.has_value(); }, 10000) || !out->has_value()) return std::nullopt;
+            return **out;
+        };
+        QCOMPARE(pump(2), std::optional<std::size_t>(2));
+        QCOMPARE(pump(2), std::optional<std::size_t>(2));
+        QCOMPARE(pump(2), std::optional<std::size_t>(0));
+
+        bool stopped = false;
+        owner.close([&] { stopped = true; });
+        QVERIFY(QTest::qWaitFor([&] { return stopped; }, 10000));
+    }
+
+    {
+        auto coreRo = domain::CoreStore::open(pair->corePath());
+        QVERIFY(coreRo);
+        int summaryHits = 0, fallbackHits = 0;
+        QVERIFY(coreRo->visitLocalFileRatings(handles,
+            [&](std::size_t, int) { ++summaryHits; },
+            [&](std::size_t, md::ByteView, std::int64_t) { ++fallbackHits; }).has_value());
+        QCOMPARE(summaryHits, 4);
+        QCOMPARE(fallbackHits, 0);
+    }
 }
 
 QTEST_MAIN(LocalFileExplorerTest)

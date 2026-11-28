@@ -289,6 +289,12 @@ PreferenceView CoreView::preference(std::string_view listener, std::string_view 
     return preference;
 }
 
+ActiveRating CoreView::activeRating(std::string_view listener, std::string_view subject, const ActiveRatingPolicy &policy)
+{
+    auto ratings = annotations(listener, subject, "rating/1");
+    return selectRating(ratings, policy);
+}
+
 PersonalView CoreView::personal(std::string_view listener, std::string_view subject, const ActiveRatingPolicy &policy)
 {
     auto ratings = annotations(listener, subject, "rating/1");

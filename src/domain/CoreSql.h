@@ -233,5 +233,7 @@ void appendAdHocSameAsLink(const Database &db, AdmitCatalogue &batch, std::strin
     std::string_view firstEvidence, std::string_view secondEvidence);
 void upsertChromaprintIndex(const Database &db, RowId fileRid, RowId evidenceRid,
     std::uint32_t algorithm, std::uint64_t durationMs, musicdata::ByteView fingerprint);
+void upsertFileSummary(const Database &db, RowId fileRid, RowId version, std::string_view nativePath,
+    std::int64_t durationMs, musicdata::ByteView archive, std::int64_t archiveSize);
 
 }

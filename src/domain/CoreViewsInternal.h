@@ -22,6 +22,7 @@ public:
 
     AnnotationView annotations(std::string_view listener, std::string_view subject, std::string_view kind);
     PreferenceView preference(std::string_view listener, std::string_view subject);
+    ActiveRating activeRating(std::string_view listener, std::string_view subject, const ActiveRatingPolicy &policy);
     PersonalView personal(std::string_view listener, std::string_view subject, const ActiveRatingPolicy &policy);
     CitationBasis citations(std::string_view revision);
     void prioritizeMetadata(std::span<const MetadataSource> priorities);

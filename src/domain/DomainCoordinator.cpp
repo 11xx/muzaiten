@@ -1333,6 +1333,34 @@ void DomainCoordinator::flush(QObject *requester, std::function<void(bool)> done
     lanes->history.flush(this, acknowledge);
 }
 
+void DomainCoordinator::backfillFileSummaries(QObject *requester, unsigned limit,
+    std::function<void(CoreResult<std::size_t>)> reply)
+{
+    assertFrontend();
+    Q_ASSERT(!requester || requester->thread() == thread());
+    QPointer<QObject> interest(requester ? requester : this);
+    if (phase != Phase::Ready || limit == 0) {
+        if (reply) {
+            QTimer::singleShot(0, this, [interest, reply = std::move(reply)] {
+                if (interest) reply(std::size_t{0});
+            });
+        }
+        return;
+    }
+    if (pendingCore > 0) {
+        if (reply) {
+            QTimer::singleShot(0, this, [interest, reply = std::move(reply)] {
+                if (interest) reply(std::unexpected(CoreError{CoreErrorCode::Busy, "Core lane busy"}));
+            });
+        }
+        return;
+    }
+    dispatch<std::size_t>(lanes->core, requester,
+        [limit](CoreStore &store, const std::function<bool()> &cancelled) {
+            return store.backfillFileSummaries(limit, cancelled);
+        }, std::move(reply), pendingCore);
+}
+
 void DomainCoordinator::releaseIdleMemory()
 {
     assertFrontend();

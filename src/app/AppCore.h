@@ -110,6 +110,8 @@ public:
     void beginShutdown(std::function<void(bool)> done,
                        std::chrono::milliseconds budget = std::chrono::milliseconds(5000));
     void scheduleLegacyIdentityReconciliation();
+    void scheduleFileSummaryBackfill();
+    void pumpFileSummaryBackfill();
     void beginLibraryRootsUpdate(std::function<void()> ready);
     void endLibraryRootsUpdate(std::optional<QVector<ScanRoot>> updated = std::nullopt);
     bool libraryRootsUpdateActive() const

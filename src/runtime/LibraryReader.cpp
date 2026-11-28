@@ -662,16 +662,6 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
         QHash<qsizetype, PersonalRatingSummary> releaseRatings;
         std::vector<std::string> releaseSubjects;
         QVector<qsizetype> releaseRows;
-        const auto fetchReleaseRatings = [&] {
-            if (releaseSubjects.empty() || cancelled()) return;
-            const auto views = requireRead(core.personalViews(install.listener, releaseSubjects, {}, {{}, cancelled}));
-            for (qsizetype i = 0; i < releaseRows.size(); ++i) {
-                const auto &active = views[static_cast<std::size_t>(i)].active;
-                releaseRatings.insert(releaseRows[i], {active.state, active.score});
-            }
-            releaseSubjects.clear();
-            releaseRows.clear();
-        };
         for (qsizetype row = 0; row < result.albums.size(); ++row) {
             if (cancelled()) return {};
             if (browseAlbums[row].matching) continue;
@@ -679,9 +669,14 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
             if (!key.startsWith(QLatin1String("release_"))) continue;
             releaseSubjects.push_back(key.toStdString());
             releaseRows.push_back(row);
-            if (releaseSubjects.size() == maxCoreViewPage) fetchReleaseRatings();
         }
-        fetchReleaseRatings();
+        if (!releaseSubjects.empty()) {
+            const auto active = requireRead(core.activeRatings(install.listener, releaseSubjects, {}, {{}, cancelled}));
+            for (qsizetype i = 0; i < releaseRows.size(); ++i) {
+                const auto &rating = active[static_cast<std::size_t>(i)];
+                releaseRatings.insert(releaseRows[i], {rating.state, rating.score});
+            }
+        }
         if (cancelled()) return {};
 
         struct TrackEntry {
@@ -734,14 +729,10 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
         }
 
         std::vector<PersonalRatingSummary> recordingRatings(recordingSubjects.size());
-        for (std::size_t offset = 0; offset < recordingSubjects.size(); offset += maxCoreViewPage) {
-            if (cancelled()) return {};
-            const auto count = std::min<std::size_t>(maxCoreViewPage, recordingSubjects.size() - offset);
-            const auto chunk = std::span<const std::string>(recordingSubjects.data() + offset, count);
-            const auto views = requireRead(core.personalViews(install.listener, chunk, {}, {{}, cancelled}));
-            for (std::size_t i = 0; i < count; ++i) {
-                const auto &active = views[i].active;
-                recordingRatings[offset + i] = {active.state, active.score};
+        if (!recordingSubjects.empty()) {
+            const auto active = requireRead(core.activeRatings(install.listener, recordingSubjects, {}, {{}, cancelled}));
+            for (std::size_t i = 0; i < recordingSubjects.size(); ++i) {
+                recordingRatings[i] = {active[i].state, active[i].score};
             }
         }
         if (cancelled()) return {};
@@ -768,7 +759,14 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
         }
 
         if (!unobservedFiles.empty()) {
-            requireRead(core.visitLocalFileRatingArchives(unobservedFiles,
+            requireRead(core.visitLocalFileRatings(unobservedFiles,
+                [&](std::size_t index, int rating) {
+                    if (rating >= 0) {
+                        const qsizetype albumRow = unobservedAlbumRows[index];
+                        ratingSums[albumRow] += rating;
+                        ++ratingCounts[albumRow];
+                    }
+                },
                 [&](std::size_t index, muzaiten::musicdata::ByteView archive, std::int64_t archiveSize) {
                     const int rating = capturedFileRating(archive, archiveSize);
                     if (rating >= 0) {

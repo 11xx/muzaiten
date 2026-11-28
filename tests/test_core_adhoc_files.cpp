@@ -304,6 +304,7 @@ void TestCoreAdHocFiles::schemaV23ToV24Migration()
         int persist = 1;
         QCOMPARE(sqlite3_file_control(db, "main", SQLITE_FCNTL_PERSIST_WAL, &persist), SQLITE_OK);
         QCOMPARE(sqlite3_exec(db,
+            "DROP TABLE IF EXISTS ops_file_summary;"
             "DROP TABLE IF EXISTS ops_chromaprint_band;"
             "DROP TABLE IF EXISTS ops_chromaprint_index;"
             "DROP TABLE IF EXISTS ops_adhoc_content;"

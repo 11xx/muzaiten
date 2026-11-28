@@ -1066,6 +1066,14 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
         write(db, R"(UPDATE ops_file_capture SET version=?2,byte_size=?3,mtime_seconds=?4,mtime_nanoseconds=?5,
             assignments=?6,comparable=?7 WHERE file_rid=?1)", file.rid, version, signature.size, signature.mtimeSeconds,
             *signature.mtimeNanoseconds, ByteView(updatedAssignments), ByteView(comparison));
+        if (Query(db, "SELECT 1 FROM sqlite_master WHERE name='ops_file_summary'").next()) {
+            Query bumpSummary(db, "UPDATE ops_file_summary SET version=?2 WHERE file_rid=?1", file.rid, version);
+            bumpSummary.next();
+            if (bumpSummary.changes() == 0) {
+                upsertFileSummary(db, file.rid, version, file.path, track.durationMs,
+                    bytes(track.fullMetadataBlob), track.fullMetadataRawSize);
+            }
+        }
         saveBindingContent(db, file.rid, version, command);
         queueBindingFile(db, target.handle.file);
         commit.changedLocalFiles.push_back(target.handle.file);
@@ -1217,6 +1225,8 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
         file.rid, version, signature.size, signature.mtimeSeconds, *signature.mtimeNanoseconds,
         ids.recording.subject, slot, ByteView(assigned), ids.recording.evidence,
         bytes(track.fullMetadataBlob), track.fullMetadataRawSize, ByteView(comparison), ByteView(references), ids.at);
+    upsertFileSummary(db, file.rid, version, file.path, track.durationMs,
+        bytes(track.fullMetadataBlob), track.fullMetadataRawSize);
     saveBindingContent(db, file.rid, version, command);
     indexBindingCapture(db, file.rid);
     commit.changedLocalFiles.push_back(target.handle.file);

@@ -4,6 +4,13 @@
 
 ### Performance
 
+- Added a persistent `ops_file_summary` projection table (Core schema 28) with
+  incremental idle background backfill, single-pass `visitLocalFileSummaries` /
+  `visitLocalFileRatings` streaming queries, and rating-only bulk Core APIs
+  (`activeRatings`, `allActiveRatings`) to eliminate per-file SQL, `lstat`,
+  and zstd metadata decode overhead during Core Search index rebuilds and
+  Library Explorer album rating loads, plus reused thread-local zstd contexts
+  and direct tag projection in `MetadataBlob`.
 - Right-sized SQLite page cache and mmap budgets by connection role across Core,
   History, Library, and Feature stores, cached verified schema checks across
   repeated read-only opens keyed by file identity and schema version, and wired

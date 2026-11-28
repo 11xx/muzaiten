@@ -361,6 +361,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                         state->core->scanService()->pumpMetadataFill();
                         state->core->ratingSyncService()->startCoreRatingWorker();
                         state->core->scheduleLegacyIdentityReconciliation();
+                        state->core->scheduleFileSummaryBackfill();
                     }
                 }
                 if (!receiver) return;
