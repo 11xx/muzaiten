@@ -535,6 +535,15 @@ public:
     CoreResult<std::string> resolvePlaylistRecording(std::string_view recording, std::string_view boundSource,
         const std::optional<std::vector<std::string>> &enabledRoots,
         const std::function<void(const LocalDirectoryFile &)> &visit, const std::function<bool()> &cancelled) const;
+    struct PlaylistRecordingQuery {
+        std::string_view recording;
+        std::string_view boundSource;
+    };
+    CoreResult<void> resolvePlaylistRecordings(std::span<const PlaylistRecordingQuery> queries,
+        const std::optional<std::vector<std::string>> &enabledRoots,
+        const std::function<void(std::size_t index, std::string_view canonical,
+            const LocalFileSummaryRow *summary, const LocalDirectoryFile *adHoc)> &visit,
+        const std::function<bool()> &cancelled = {}) const;
     CoreResult<bool> fileBindingWorkReady(const ApplyFileBindings &policy) const;
     CoreResult<bool> isRatingPublicationSuccessor(std::string_view fileId,
         const ScanReadWitness &heldWitness, const ScanReadWitness &liveWitness) const;

@@ -49,6 +49,7 @@
 #include <mutex>
 #include <set>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #include <sys/stat.h>
@@ -1908,40 +1909,96 @@ CoreResult<void> CoreStore::visitPlaylistEditorRows(std::string_view id,
         DirectoryReadCancellation cancel(db->sql, cancelled);
         const auto installation = readInstallation(db->sql);
         const auto listenerRid = identityRow(db->sql, installation.listener);
+
+        struct RawOccurrence {
+            RowId row = 0;
+            RowId place = 0;
+            musicdata::Bytes body;
+        };
+        std::vector<RawOccurrence> occurrences;
+        RowId playlistRid = 0;
+        {
+            Query rows(db->sql, R"(SELECT o.occurrence_rid,o.place,o.body,p.playlist_rid
+                FROM identity i JOIN playlist p ON p.playlist_rid=i.rid JOIN occurrence o ON o.playlist_rid=p.playlist_rid
+                WHERE i.public_id=?1 AND p.kind='playlist' AND p.retired=0 AND o.current=1 ORDER BY o.place)", id);
+            while (rows.next()) {
+                cancel.check();
+                if (playlistRid == 0) playlistRid = rows.integer(3);
+                const auto body = rows.bytes(2);
+                occurrences.push_back({rows.integer(0), rows.integer(1), musicdata::Bytes(body.begin(), body.end())});
+            }
+        }
+        if (occurrences.empty()) return;
+
         // Conflicting legacy observations remain available for export. Neither is an editor default.
-        Query rows(db->sql, R"(SELECT o.occurrence_rid,o.place,o.body,(
-                SELECT r.body FROM evidence e JOIN record r ON r.rid=e.rid
-                WHERE e.subject_rid=o.occurrence_rid AND e.kind=?2
-                GROUP BY e.subject_rid HAVING count(*)=1),(
-                SELECT r.body FROM evidence e JOIN record r ON r.rid=e.rid
-                WHERE e.subject_rid=o.occurrence_rid AND e.kind=?3
-                ORDER BY e.rid DESC LIMIT 1),(
-                SELECT r.body FROM annotation_key k
+        std::unordered_map<RowId, musicdata::Bytes> legacyMatches;
+        {
+            Query rows(db->sql, R"(SELECT o.occurrence_rid,r.body
+                FROM occurrence o
+                JOIN evidence e ON e.subject_rid=o.occurrence_rid AND e.kind=?2
+                JOIN record r ON r.rid=e.rid
+                WHERE o.playlist_rid=?1 AND o.current=1
+                GROUP BY o.occurrence_rid
+                HAVING count(*)=1)", playlistRid, legacyPlaylistMatchKind);
+            while (rows.next()) {
+                cancel.check();
+                const auto raw = rows.bytes(1);
+                legacyMatches.emplace(rows.integer(0), musicdata::Bytes(raw.begin(), raw.end()));
+            }
+        }
+
+        std::unordered_map<RowId, musicdata::Bytes> editorMetadata;
+        {
+            Query rows(db->sql, R"(SELECT o.occurrence_rid,r.body
+                FROM occurrence o
+                JOIN evidence e ON e.subject_rid=o.occurrence_rid AND e.kind=?2
+                JOIN record r ON r.rid=e.rid
+                WHERE o.playlist_rid=?1 AND o.current=1
+                ORDER BY o.occurrence_rid,e.rid DESC)", playlistRid, playlistItemMetadataKind);
+            while (rows.next()) {
+                cancel.check();
+                const RowId occRid = rows.integer(0);
+                if (editorMetadata.contains(occRid)) continue;
+                const auto raw = rows.bytes(1);
+                editorMetadata.emplace(occRid, musicdata::Bytes(raw.begin(), raw.end()));
+            }
+        }
+
+        std::unordered_map<RowId, std::string> comments;
+        if (listenerRid) {
+            Query rows(db->sql, R"(SELECT o.occurrence_rid,r.body
+                FROM occurrence o
+                JOIN annotation_key k ON k.listener_rid=?2 AND k.subject_rid=o.occurrence_rid AND k.kind='comment/1'
                 JOIN annotation_head h ON h.k=k.k
                 JOIN annotation a ON a.rid=h.rid
                 JOIN record r ON r.rid=a.rid
-                WHERE k.listener_rid=?4 AND k.subject_rid=o.occurrence_rid AND k.kind='comment/1'
-                ORDER BY CASE WHEN a.state='set' THEN 0 ELSE 1 END, a.rid DESC LIMIT 1)
-            FROM identity i JOIN playlist p ON p.playlist_rid=i.rid JOIN occurrence o ON o.playlist_rid=p.playlist_rid
-            WHERE i.public_id=?1 AND p.kind='playlist' AND p.retired=0 AND o.current=1 ORDER BY o.place)",
-            id, legacyPlaylistMatchKind, playlistItemMetadataKind, listenerRid ? *listenerRid : RowId(-1));
-        while (rows.next()) {
-            cancel.check();
-            std::optional<std::string> commentStorage;
-            if (!rows.null(5)) {
-                const auto ann = musicdata::decodeRecord(rows.bytes(5));
+                WHERE o.playlist_rid=?1 AND o.current=1
+                ORDER BY o.occurrence_rid, CASE WHEN a.state='set' THEN 0 ELSE 1 END, a.rid DESC)",
+                playlistRid, *listenerRid);
+            while (rows.next()) {
+                cancel.check();
+                const RowId occRid = rows.integer(0);
+                if (comments.contains(occRid)) continue;
+                const auto ann = musicdata::decodeRecord(rows.bytes(1));
                 if (musicdata::textMember(ann, "state") == "set")
-                    commentStorage.emplace(musicdata::textMember(ann, "value"));
+                    comments.emplace(occRid, std::string(musicdata::textMember(ann, "value")));
                 else
-                    commentStorage.emplace();
+                    comments.emplace(occRid, std::string{});
             }
+        }
+
+        for (const auto &occ : occurrences) {
+            cancel.check();
+            const auto legacyIt = legacyMatches.find(occ.row);
+            const auto metaIt = editorMetadata.find(occ.row);
+            const auto commentIt = comments.find(occ.row);
             visit(PlaylistEditorRow{
-                rows.integer(0),
-                rows.integer(1),
-                rows.bytes(2),
-                rows.bytes(3),
-                rows.bytes(4),
-                commentStorage ? std::optional<std::string_view>(*commentStorage) : std::nullopt,
+                occ.row,
+                occ.place,
+                occ.body,
+                legacyIt != legacyMatches.end() ? musicdata::ByteView(legacyIt->second) : musicdata::ByteView{},
+                metaIt != editorMetadata.end() ? musicdata::ByteView(metaIt->second) : musicdata::ByteView{},
+                commentIt != comments.end() ? std::optional<std::string_view>(commentIt->second) : std::nullopt,
             });
         }
     });
@@ -2039,6 +2096,303 @@ CoreResult<std::string> CoreStore::resolvePlaylistRecording(std::string_view rec
             }
         }
         return group.canonical;
+    });
+}
+
+CoreResult<void> CoreStore::resolvePlaylistRecordings(std::span<const PlaylistRecordingQuery> queries,
+    const std::optional<std::vector<std::string>> &enabledRoots,
+    const std::function<void(std::size_t index, std::string_view canonical,
+        const LocalFileSummaryRow *summary, const LocalDirectoryFile *adHoc)> &visit,
+    const std::function<bool()> &cancelled) const
+{
+    return storeResult([&] {
+        if (!db || db->version < playlistSchemaVersion)
+            fail(CoreErrorCode::MigrationRequired, "Playlist store is unavailable");
+        if (queries.empty()) return;
+        DirectoryReadCancellation cancel(db->sql, cancelled);
+        cancel.check();
+
+        const auto &sql = db->sql;
+        GraphBudget budget(cancelled);
+        std::vector<std::string> prefixes;
+        if (enabledRoots) {
+            prefixes.reserve(enabledRoots->size());
+            for (const auto &root : *enabledRoots) prefixes.push_back(directoryPrefix(root));
+        }
+        const auto inScope = [&](std::string_view path) {
+            return !enabledRoots || std::ranges::any_of(prefixes, [&](const auto &prefix) {
+                return path.starts_with(prefix);
+            });
+        };
+
+        const bool hasBinding = db->version > scannerSourceSchemaVersion;
+        const bool hasSummaryTable = db->version >= fileSummarySchemaVersion;
+        const std::string captureJoin = !hasBinding
+            ? std::string(currentCapture) + " AND c.version=p.version"
+            : std::string(currentCapture) + R"( AND (c.version=p.version OR EXISTS (
+                SELECT 1 FROM ops_binding_content prior WHERE prior.file_rid=c.file_rid
+                AND prior.version=c.version AND prior.file_device IS NOT NULL)))";
+        const std::string witnessCols = hasBinding
+            ? "w.file_device,w.file_inode,w.ctime_seconds,w.ctime_nanoseconds"
+            : "NULL,NULL,NULL,NULL";
+        const std::string witnessJoin = hasBinding
+            ? " LEFT JOIN ops_binding_content w ON w.file_rid=c.file_rid AND w.version=c.version"
+            : "";
+        const std::string summaryCols = hasSummaryTable
+            ? "s.file_rid,s.title,s.artist_name,s.album_artist_name,s.album_title,"
+              "s.title_sort,s.artist_sort,s.album_artist_sort,s.album_sort,"
+              "s.date,s.original_date,s.track_number,s.disc_number,s.duration_ms,"
+              "s.sample_rate_hz,s.bitrate_kbps,s.channels,s.bit_depth,s.codec,s.file_rating"
+            : "NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL";
+        const std::string summaryJoin = hasSummaryTable
+            ? " LEFT JOIN ops_file_summary s ON s.file_rid=c.file_rid AND s.version=c.version"
+            : "";
+        const std::string selectCols =
+            "SELECT i.public_id,p.version,p.byte_size,p.mtime_seconds,p.mtime_nanoseconds,"
+            "r.absolute_path,p.relative_path,c.file_rid,c.recording,"
+            + witnessCols + "," + summaryCols;
+
+        Query lookupAlias(sql, R"(SELECT i.rid,a.canon_rid
+            FROM identity i
+            LEFT JOIN alias a ON a.relation='same-as' AND a.member_rid=i.rid
+            WHERE i.public_id=?1)");
+        Query byFileId(sql, selectCols
+            + " FROM identity i JOIN ops_file_placement p ON p.file_rid=i.rid "
+              "JOIN ops_file_root r ON r.root=p.root JOIN ops_file_capture c ON " + captureJoin
+            + witnessJoin + summaryJoin
+            + " WHERE i.public_id=?1 AND " + std::string(eligiblePlacement) + " AND " + std::string(availableRoot));
+        std::optional<Query> byRecording;
+        std::optional<Query> fallbackCapture;
+        std::optional<Query> adHocById;
+        std::optional<Query> adHocByRecording;
+
+        std::map<std::string, std::shared_ptr<const AliasGroup>, std::less<>> aliasByMember;
+        std::map<RowId, std::shared_ptr<const AliasGroup>> aliasByCanonRid;
+        std::map<std::string, std::optional<IndexedRecordingSources>, std::less<>> sourceGroups;
+
+        const auto resolveGroup = [&](std::string_view recording) -> const AliasGroup & {
+            if (const auto it = aliasByMember.find(recording); it != aliasByMember.end())
+                return *it->second;
+            checkIdentity(recording);
+            if (!coreCatalogueOwnerKind(musicdata::prefix(recording)))
+                fail(CoreErrorCode::WrongOwner, "Identity is outside Core catalogue alias scope");
+            lookupAlias.bindText(1, recording);
+            const bool found = lookupAlias.next();
+            const bool aliased = found && !lookupAlias.null(1);
+            const RowId canonRid = aliased ? lookupAlias.integer(1) : 0;
+            lookupAlias.reset();
+
+            if (!aliased) {
+                auto group = std::make_shared<AliasGroup>(AliasGroup{std::string(recording), {std::string(recording)}, {}});
+                return *aliasByMember.emplace(std::string(recording), std::move(group)).first->second;
+            }
+            if (const auto it = aliasByCanonRid.find(canonRid); it != aliasByCanonRid.end()) {
+                aliasByMember.emplace(std::string(recording), it->second);
+                return *it->second;
+            }
+            auto group = std::make_shared<AliasGroup>(
+                readCanonical(sql, AliasRelation::SameAs, recording, GraphTrust{}, budget));
+            aliasByCanonRid.emplace(canonRid, group);
+            for (const auto &member : group->members) aliasByMember.emplace(member, group);
+            return *group;
+        };
+
+        const auto loadSourceGroup = [&](const std::string &canonical) -> const std::optional<IndexedRecordingSources> & {
+            if (const auto it = sourceGroups.find(canonical); it != sourceGroups.end()) return it->second;
+            return sourceGroups.emplace(canonical, readSourceGroup(sql, canonical)).first->second;
+        };
+
+        const auto emitManagedRow = [&](std::size_t index, std::string_view canonical, const Query &row) -> bool {
+            const std::string fullPath = nativeFilePath(row.text(5), row.text(6));
+            if (!inScope(fullPath)) return false;
+            const auto live = matchingFileWitness(row, fullPath, 2, 9);
+            if (!live) return false;
+
+            LocalFileSummaryRow out;
+            out.fileId = row.text(0);
+            out.placementVersion = row.integer(1);
+            out.path = fullPath;
+            out.signature = {
+                row.integer(2),
+                row.integer(3),
+                row.null(4) ? std::nullopt : std::optional(static_cast<int>(row.integer(4)))
+            };
+            out.observed = *live;
+            out.recording = row.text(8);
+
+            if (hasSummaryTable && !row.null(13)) {
+                out.hasSummary = true;
+                out.title = row.text(14);
+                out.artistName = row.text(15);
+                out.albumArtistName = row.text(16);
+                out.albumTitle = row.text(17);
+                out.titleSort = row.text(18);
+                out.artistSort = row.text(19);
+                out.albumArtistSort = row.text(20);
+                out.albumSort = row.text(21);
+                out.date = row.text(22);
+                out.originalDate = row.text(23);
+                out.trackNumber = static_cast<int>(row.integer(24));
+                out.discNumber = static_cast<int>(row.integer(25));
+                out.durationMs = row.integer(26);
+                out.sampleRateHz = static_cast<int>(row.integer(27));
+                out.bitrateKbps = static_cast<int>(row.integer(28));
+                out.channels = static_cast<int>(row.integer(29));
+                out.bitDepth = static_cast<int>(row.integer(30));
+                out.codec = row.text(31);
+                out.fileRating = static_cast<int>(row.integer(32));
+                visit(index, canonical, &out, nullptr);
+                return true;
+            }
+
+            if (!fallbackCapture) {
+                fallbackCapture.emplace(sql,
+                    "SELECT archive,archive_size,comparable FROM ops_file_capture WHERE file_rid=?1");
+            }
+            fallbackCapture->bindInteger(1, row.integer(7));
+            bool ok = false;
+            if (fallbackCapture->next()) {
+                const auto comparable = fallbackCapture->bytes(2);
+                const auto measurements = comparable.empty() ? musicdata::Value{} : musicdata::decodeRecord(comparable);
+                const auto *duration = musicdata::get<std::uint64_t>(musicdata::member(measurements, "duration"));
+                out.durationMs = duration ? static_cast<std::int64_t>(*duration) : 0;
+                out.archive = fallbackCapture->bytes(0);
+                out.archiveSize = fallbackCapture->integer(1);
+                visit(index, canonical, &out, nullptr);
+                ok = true;
+            }
+            fallbackCapture->reset();
+            return ok;
+        };
+
+        for (std::size_t idx = 0; idx < queries.size(); ++idx) {
+            cancel.check();
+            const auto recording = queries[idx].recording;
+            const auto boundSource = queries[idx].boundSource;
+            const auto &group = resolveGroup(recording);
+
+            bool matched = false;
+            const std::optional<IndexedRecordingSources> *loadedSources = nullptr;
+            const auto getSources = [&]() -> const std::optional<IndexedRecordingSources> & {
+                if (!loadedSources) loadedSources = &loadSourceGroup(group.canonical);
+                return *loadedSources;
+            };
+
+            const auto tryManagedFileId = [&](std::string_view fileId, bool alreadyAccepted) -> bool {
+                byFileId.bindText(1, fileId);
+                bool hit = false;
+                if (byFileId.next()) {
+                    const bool inMembers = std::ranges::binary_search(group.members, byFileId.text(8));
+                    bool allowed = alreadyAccepted || inMembers;
+                    if (!allowed) {
+                        const auto &sources = getSources();
+                        allowed = sources && std::ranges::any_of(sources->sources, [&](const auto &source) {
+                            return source.accepted.id == fileId
+                                && std::holds_alternative<LocalSourceAddress>(source.address);
+                        });
+                    }
+                    if (allowed) hit = emitManagedRow(idx, group.canonical, byFileId);
+                }
+                byFileId.reset();
+                return hit;
+            };
+
+            if (boundSource.starts_with("file_") && tryManagedFileId(boundSource, false)) {
+                continue;
+            }
+
+            const auto &sources = getSources();
+            if (sources) {
+                for (const auto &source : sources->sources) {
+                    cancel.check();
+                    if (source.accepted.id != boundSource
+                        && std::holds_alternative<LocalSourceAddress>(source.address)
+                        && tryManagedFileId(source.accepted.id, true)) {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if (matched) continue;
+
+            for (const auto &member : group.members) {
+                cancel.check();
+                if (!byRecording) {
+                    byRecording.emplace(sql, selectCols
+                        + " FROM ops_file_capture c JOIN ops_file_placement p ON " + captureJoin
+                        + " JOIN ops_file_root r ON r.root=p.root JOIN identity i ON i.rid=p.file_rid"
+                        + witnessJoin + summaryJoin
+                        + " WHERE c.recording=?1 AND " + std::string(eligiblePlacement)
+                        + " AND " + std::string(availableRoot) + " ORDER BY i.public_id");
+                }
+                byRecording->bindText(1, member);
+                while (byRecording->next()) {
+                    cancel.check();
+                    if (byRecording->text(0) != boundSource && emitManagedRow(idx, group.canonical, *byRecording)) {
+                        matched = true;
+                        break;
+                    }
+                }
+                byRecording->reset();
+                if (matched) break;
+            }
+            if (matched) continue;
+
+            if (db->version >= adHocFileSchemaVersion) {
+                const auto emitAdHoc = [&](const LocalDirectoryFile &file) {
+                    visit(idx, group.canonical, nullptr, &file);
+                };
+                const auto tryAdHocFileId = [&](std::string_view fileId, bool alreadyAccepted) -> bool {
+                    if (!adHocById) adHocById.emplace(sql, std::string(adHocFileColumns) + "WHERE i.public_id=?1");
+                    adHocById->bindText(1, fileId);
+                    bool hit = false;
+                    if (adHocById->next()) {
+                        const bool allowed = alreadyAccepted
+                            || std::ranges::binary_search(group.members, adHocById->text(13))
+                            || (sources && std::ranges::any_of(sources->sources, [&](const auto &source) {
+                                return source.accepted.id == fileId
+                                    && std::holds_alternative<LocalSourceAddress>(source.address);
+                            }));
+                        if (allowed) hit = visitAdHocFileRow(*adHocById, emitAdHoc);
+                    }
+                    adHocById->reset();
+                    return hit;
+                };
+                if (boundSource.starts_with("file_") && tryAdHocFileId(boundSource, false)) continue;
+                if (sources) {
+                    for (const auto &source : sources->sources) {
+                        cancel.check();
+                        if (source.accepted.id != boundSource
+                            && std::holds_alternative<LocalSourceAddress>(source.address)
+                            && tryAdHocFileId(source.accepted.id, true)) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+                if (matched) continue;
+                for (const auto &member : group.members) {
+                    cancel.check();
+                    if (!adHocByRecording) {
+                        adHocByRecording.emplace(sql,
+                            std::string(adHocFileColumns) + "WHERE a.recording=?1 ORDER BY i.public_id");
+                    }
+                    adHocByRecording->bindText(1, member);
+                    while (adHocByRecording->next()) {
+                        cancel.check();
+                        if (adHocByRecording->text(1) != boundSource && visitAdHocFileRow(*adHocByRecording, emitAdHoc)) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    adHocByRecording->reset();
+                    if (matched) break;
+                }
+                if (matched) continue;
+            }
+
+            visit(idx, group.canonical, nullptr, nullptr);
+        }
     });
 }
 

@@ -28,6 +28,7 @@
 #include <QJsonDocument>
 #include <QLockFile>
 #include <QRegularExpression>
+#include <QScopeGuard>
 #include <QSet>
 #include <QTemporaryFile>
 #include <QUrl>
@@ -1773,39 +1774,63 @@ std::string fileLocator(CoreStore &core, std::string_view file)
 PlaybackWitnesses::PlaybackWitnesses(const CorePath &path) : m_path(path) {}
 PlaybackWitnesses::~PlaybackWitnesses() = default;
 
+void PlaybackWitnesses::ensureOpened()
+{
+    if (m_opened) return;
+    m_opened = true;
+    const auto &profile = m_path.profilePaths();
+    const auto anchor = StoreGeneration::legacyAdoptionAnchor(profile,
+        QString::fromStdString(m_path.generationId().text()));
+    if (anchor.isEmpty()) return;
+    const auto state = StorePaths::absolute(QDir(profile.data).filePath(
+        QStringLiteral("generations/") + anchor + QStringLiteral("/bridge-runtime/state")));
+    m_witnesses = readPlaybackWitnesses(state / playbackWitnessName);
+    if (m_witnesses) {
+        validatePlaybackWitnessSchema(*m_witnesses);
+        m_hasAutomatic = hasTable(*m_witnesses, "witness");
+        m_hasReviewed = hasTable(*m_witnesses, "reviewed_witness");
+        if (m_hasAutomatic) {
+            m_automaticQuery = std::make_unique<Query>(*m_witnesses,
+                "SELECT path,device,inode,ctime,ctime_ns,bytes,mtime,mtime_ns,duration "
+                "FROM witness WHERE file=?1 AND recording=?2");
+        }
+        if (m_hasReviewed) {
+            m_reviewedQuery = std::make_unique<Query>(*m_witnesses,
+                "SELECT path,device,inode,ctime,ctime_ns,bytes,mtime,mtime_ns,duration "
+                "FROM reviewed_witness WHERE file=?1 AND recording=?2");
+        }
+    }
+}
+
+bool PlaybackWitnesses::hasWitnesses()
+{
+    return storeResult([&] {
+        ensureOpened();
+        return m_witnesses != nullptr && (m_hasAutomatic || m_hasReviewed);
+    }).value_or(false);
+}
+
 bool PlaybackWitnesses::visitOriginal(CoreStore &core, std::string_view recording, std::string_view file,
     const std::optional<std::vector<std::string>> &roots, const std::function<void(const LocalDirectoryFile &)> &visit)
 {
     if (!roots || roots->empty() || !file.starts_with("file_") || !recording.starts_with("recording_")) return false;
     const auto result = storeResult([&] {
-        if (!m_opened) {
-            m_opened = true;
-            const auto &profile = m_path.profilePaths();
-            const auto anchor = StoreGeneration::legacyAdoptionAnchor(profile,
-                QString::fromStdString(m_path.generationId().text()));
-            if (anchor.isEmpty()) return false;
-            const auto state = StorePaths::absolute(QDir(profile.data).filePath(
-                QStringLiteral("generations/") + anchor + QStringLiteral("/bridge-runtime/state")));
-            m_witnesses = readPlaybackWitnesses(state / playbackWitnessName);
-            if (m_witnesses) {
-                validatePlaybackWitnessSchema(*m_witnesses);
-                m_hasAutomatic = hasTable(*m_witnesses, "witness");
-                m_hasReviewed = hasTable(*m_witnesses, "reviewed_witness");
-            }
-        }
+        ensureOpened();
         if (!m_witnesses) return false;
-        const auto verify = [&](std::string_view table) {
-            Query row(*m_witnesses, std::string("SELECT path,device,inode,ctime,ctime_ns,bytes,mtime,mtime_ns,duration FROM ")
-                + std::string(table) + " WHERE file=?1 AND recording=?2", file, recording);
-            if (!row.next()) return false;
-            const auto path = std::string(row.text(0));
+        const auto verify = [&](Query *stmt) {
+            if (!stmt) return false;
+            stmt->bindText(1, file);
+            stmt->bindText(2, recording);
+            const auto reset = qScopeGuard([stmt] { stmt->reset(); });
+            if (!stmt->next()) return false;
+            const auto path = std::string(stmt->text(0));
             if (!pathEnabled(path, roots)) return false;
-            const auto witness = storedFileWitness(row, 1,
-                {row.integer(5), row.integer(6), static_cast<int>(row.integer(7))});
+            const auto witness = storedFileWitness(*stmt, 1,
+                {stmt->integer(5), stmt->integer(6), static_cast<int>(stmt->integer(7))});
             if (!witness) return false;
             const auto live = directMediaWitness(path);
             if (live != witness) return false;
-            const auto duration = row.integer(8);
+            const auto duration = stmt->integer(8);
             bool found = false;
             requireRead(core.visitCapturedLocalFile(path, *witness, [&](const LocalDirectoryFile &capture) {
                 if (duration > 0 && !durationsAgree(duration, capture.durationMs)) return;
@@ -1816,7 +1841,8 @@ bool PlaybackWitnesses::visitOriginal(CoreStore &core, std::string_view recordin
             }, *live));
             return found;
         };
-        return (m_hasAutomatic && verify("witness")) || (m_hasReviewed && verify("reviewed_witness"));
+        return (m_hasAutomatic && verify(m_automaticQuery.get()))
+            || (m_hasReviewed && verify(m_reviewedQuery.get()));
     });
     return result.value_or(false);
 }

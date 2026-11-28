@@ -179,6 +179,53 @@ std::pair<Track, MetadataBlob::FullMetadata> projectLocalFile(const LocalDirecto
     return std::make_pair(std::move(track), std::move(tags));
 }
 
+Track projectLocalSummary(const CoreStore::LocalFileSummaryRow &file, const QString &path)
+{
+    if (!file.hasSummary) {
+        LocalDirectoryFile dirFile{file.path, file.fileId, file.placementVersion, file.signature, false,
+            file.observed, file.archive, file.archiveSize, file.durationMs, file.recording, false};
+        return projectLocalFile(dirFile, path).first;
+    }
+    const qsizetype lastSlash = path.lastIndexOf(u'/');
+    const QString filename = lastSlash >= 0 ? path.mid(lastSlash + 1) : path;
+    const QString parentDir = lastSlash > 0 ? path.left(lastSlash)
+        : (lastSlash == 0 ? QStringLiteral("/") : QString{});
+    const qsizetype lastDot = filename.lastIndexOf(u'.');
+    const QString suffix = lastDot > 0 ? filename.mid(lastDot + 1).toLower() : QString{};
+    const auto utf8 = [](std::string_view value) {
+        return value.empty() ? QString{} : QString::fromUtf8(value.data(), static_cast<qsizetype>(value.size()));
+    };
+    Track track;
+    track.path = path;
+    track.filename = filename;
+    track.parentDir = parentDir;
+    track.fileSize = file.signature.size;
+    track.fileMtime = file.signature.mtimeSeconds;
+    track.durationMs = file.durationMs;
+    track.localFile = LocalFileIdentity{utf8(file.fileId), file.placementVersion, file.observed, false};
+    track.title = utf8(file.title);
+    track.artistName = utf8(file.artistName);
+    track.albumArtistName = utf8(file.albumArtistName);
+    track.albumTitle = utf8(file.albumTitle);
+    track.titleSort = utf8(file.titleSort);
+    track.artistSort = utf8(file.artistSort);
+    track.albumArtistSort = utf8(file.albumArtistSort);
+    track.albumSort = utf8(file.albumSort);
+    track.date = utf8(file.date);
+    track.originalDate = utf8(file.originalDate);
+    track.trackNumber = file.trackNumber;
+    track.discNumber = file.discNumber;
+    track.sampleRateHz = file.sampleRateHz;
+    track.bitrateKbps = file.bitrateKbps;
+    track.channels = file.channels;
+    track.bitDepth = file.bitDepth;
+    const QString capturedCodec = utf8(file.codec);
+    track.codec = capturedCodec.isEmpty() ? suffix : capturedCodec;
+    track.rating0To100 = file.fileRating;
+    track.effectiveRating0To100 = file.fileRating;
+    return track;
+}
+
 int capturedFileRating(muzaiten::musicdata::ByteView rawArchive, qint64 archiveSize)
 {
     if (rawArchive.empty() || archiveSize <= 0) return Rating::unset;
@@ -908,16 +955,20 @@ Track projectBrowseFile(const LocalDirectoryFile &file, const BrowseFile &source
     return std::move(projected.first);
 }
 
+void applyActiveRating(Track &track, const ActiveRating &rating)
+{
+    if (rating.state == PersonalState::Unobserved) return;
+    track.hasUserRating = rating.state == PersonalState::Set || rating.state == PersonalState::Cleared;
+    track.effectiveRating0To100 = rating.score ? static_cast<int>(*rating.score) : Rating::unset;
+}
+
 void applyLocalRating(const CoreStore &core, Track &track, const QString &recording, const std::function<bool()> &cancelled)
 {
     if (recording.isEmpty()) return;
     const auto installation = requireRead(core.installation());
     const std::array subjects{recording.toStdString()};
-    const auto ratings = requireRead(core.personalViews(installation.listener, subjects, {}, {{}, cancelled}));
-    const auto &rating = ratings.front().active;
-    if (rating.state == PersonalState::Unobserved) return;
-    track.hasUserRating = rating.state == PersonalState::Set || rating.state == PersonalState::Cleared;
-    track.effectiveRating0To100 = rating.score ? static_cast<int>(*rating.score) : Rating::unset;
+    const auto ratings = requireRead(core.activeRatings(installation.listener, subjects, {}, {{}, cancelled}));
+    applyActiveRating(track, ratings.front());
 }
 
 } // namespace LocalCatalogue

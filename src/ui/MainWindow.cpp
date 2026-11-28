@@ -664,7 +664,6 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
     connect(m_queueSnapshotStore, &QueueSnapshotStore::snapshotsChanged, this, &MainWindow::refreshSavedQueuePlaylistEntries);
     connect(m_queueSnapshotStore, &QueueSnapshotStore::playlistItemsChanged, this, [this]() {
         if (m_playlistView != nullptr) {
-            m_playlistView->reloadItems();
             m_playlistView->reloadPlaylists();
         }
     });
@@ -1656,7 +1655,7 @@ void MainWindow::removeMissingTracks()
                     }
                     if (!rows.isEmpty()) core.player()->removeRows(rows);
                 });
-                if (m_playlistView) { m_playlistView->reloadItems(); m_playlistView->reloadPlaylists(); }
+                if (m_playlistView) m_playlistView->reloadPlaylists();
                 refreshArtists();
                 refreshLibraryFileExplorer();
             }
@@ -6457,7 +6456,7 @@ void MainWindow::openPlaylistAddModal(qint64 playlistId)
                     addedIds->append(id);
                 }
                 refresh();
-                if (m_playlistView) { m_playlistView->reloadItems(); m_playlistView->reloadPlaylists(); }
+                if (m_playlistView) m_playlistView->reloadPlaylists();
                 syncPlaylistBackedQueue(playlistId);
             });
         });
@@ -6472,7 +6471,7 @@ void MainWindow::openPlaylistAddModal(qint64 playlistId)
                 if (!result.ok()) { showStorageError(result.error.message); return; }
                 for (auto it = items->begin(); it != items->end(); ++it) if (it->id == id) { dialog->setQueryText(it->query); items->erase(it); break; }
                 refresh();
-                if (m_playlistView) { m_playlistView->reloadItems(); m_playlistView->reloadPlaylists(); }
+                if (m_playlistView) m_playlistView->reloadPlaylists();
                 syncPlaylistBackedQueue(playlistId);
             });
         });
@@ -6648,7 +6647,7 @@ void MainWindow::commitImportItems(qint64 playlistId, const QVector<PlaylistImpo
     if (!items.isEmpty() && stores.playlists.appendItems(playlistId, items).size() != items.size()) { error = stores.playlists.lastError(); return false; }
     return true;
     }, [this, playlistId, counts] {
-        if (m_playlistView) { m_playlistView->reloadItems(); m_playlistView->reloadPlaylists(); }
+        if (m_playlistView) m_playlistView->reloadPlaylists();
         syncPlaylistBackedQueue(playlistId);
         statusBar()->showMessage(QStringLiteral("Imported %1 items (%2 duplicates skipped)").arg(counts->first).arg(counts->second), 5000);
     });
@@ -6757,7 +6756,7 @@ void MainWindow::openPlaylistEditModal(qint64 playlistId, qint64 itemId, const Q
                 error = stores.playlists.lastError();
                 return false;
             }, [this, playlistId, itemId] {
-                if (m_playlistView) { m_playlistView->reloadItems(); m_playlistView->reloadPlaylists(); m_playlistView->selectItemById(itemId); }
+                if (m_playlistView) { m_playlistView->reloadPlaylists(); m_playlistView->selectItemById(itemId); }
                 syncPlaylistBackedQueue(playlistId);
             });
         });
@@ -6786,7 +6785,7 @@ void MainWindow::resolvePlaylistMultiMatches(qint64 playlistId)
         for (const auto &item : updates) if (!stores.playlists.updateItem(item)) { error = stores.playlists.lastError(); return false; }
         *count = updates.size(); return true;
     }, [this, playlistId, count] {
-        if (m_playlistView) { m_playlistView->reloadItems(); m_playlistView->reloadPlaylists(); }
+        if (m_playlistView) m_playlistView->reloadPlaylists();
         syncPlaylistBackedQueue(playlistId);
         statusBar()->showMessage(QStringLiteral("Resolved %1 multi-matches to best guess (Approximate)").arg(*count), 6000);
     });
@@ -6886,7 +6885,7 @@ void MainWindow::openAddToPlaylistDialog(const QVector<Track> &tracks)
             if (stores.playlists.appendItems(*id, items).size() != items.size()) { error = stores.playlists.lastError(); return false; }
             return true;
         }, [this, id] {
-            if (m_playlistView) { m_playlistView->reloadItems(); m_playlistView->reloadPlaylists(); }
+            if (m_playlistView) m_playlistView->reloadPlaylists();
             syncPlaylistBackedQueue(*id);
         });
     });

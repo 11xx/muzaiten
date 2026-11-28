@@ -6,7 +6,7 @@
 #include "domain/LegacyPreparation.h"
 #include "domain/CoreStore.h"
 
-namespace muzaiten::domain::detail { class Database; }
+namespace muzaiten::domain::detail { class Database; class Query; }
 
 namespace LegacySource {
 
@@ -59,15 +59,19 @@ class PlaybackWitnesses {
 public:
     explicit PlaybackWitnesses(const muzaiten::domain::CorePath &path);
     ~PlaybackWitnesses();
+    bool hasWitnesses();
     bool visitOriginal(muzaiten::domain::CoreStore &core, std::string_view recording, std::string_view file,
         const std::optional<std::vector<std::string>> &roots,
         const std::function<void(const muzaiten::domain::LocalDirectoryFile &)> &visit);
 
 private:
+    void ensureOpened();
     const muzaiten::domain::CorePath &m_path;
     bool m_opened = false;
     bool m_hasAutomatic = false, m_hasReviewed = false;
     std::unique_ptr<muzaiten::domain::detail::Database> m_witnesses;
+    std::unique_ptr<muzaiten::domain::detail::Query> m_automaticQuery;
+    std::unique_ptr<muzaiten::domain::detail::Query> m_reviewedQuery;
 };
 
 }

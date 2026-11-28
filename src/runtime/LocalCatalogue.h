@@ -57,6 +57,7 @@ muzaiten::domain::PlaylistOccurrenceInput playlistInput(const PlaylistItem &item
 QString representablePath(std::string_view native);
 std::optional<std::vector<std::string>> configuredLocalRoots(const Database &library, const QString &directory);
 std::pair<Track, MetadataBlob::FullMetadata> projectLocalFile(const muzaiten::domain::LocalDirectoryFile &file, const QString &path);
+Track projectLocalSummary(const muzaiten::domain::CoreStore::LocalFileSummaryRow &file, const QString &path);
 int capturedFileRating(muzaiten::musicdata::ByteView rawArchive, qint64 archiveSize);
 BrowseIndex makeBrowseIndex(muzaiten::domain::CoreStore &core, muzaiten::domain::LocalCatalogueRevision revision,
     std::optional<std::vector<std::string>> roots, bool showPlaceholders, const std::function<bool()> &cancelled,
@@ -64,6 +65,7 @@ BrowseIndex makeBrowseIndex(muzaiten::domain::CoreStore &core, muzaiten::domain:
     BrowseGroupMode groupMode = BrowseGroupMode::AlbumArtist);
 Track projectBrowseFile(const muzaiten::domain::LocalDirectoryFile &file, const BrowseFile &source,
     const BrowseAlbum &album);
+void applyActiveRating(Track &track, const muzaiten::domain::ActiveRating &rating);
 void applyLocalRating(const muzaiten::domain::CoreStore &core, Track &track, const QString &recording,
     const std::function<bool()> &cancelled);
 

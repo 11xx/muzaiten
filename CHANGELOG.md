@@ -4,6 +4,12 @@
 
 ### Performance
 
+- Replaced per-occurrence correlated subqueries in `visitPlaylistEditorRows`,
+  per-row `ops_source_group` / zstd archive decodes, and per-row `personalViews`
+  calls in `LibraryReader::corePlaylists` with set-based metadata/comment
+  queries, batched `resolvePlaylistRecordings` using `ops_file_summary`,
+  reusable legacy witness statements, single-batch `activeRatings` resolution,
+  and removed redundant `reloadItems()` calls before `reloadPlaylists()`.
 - Added a persistent `ops_file_summary` projection table (Core schema 28) with
   incremental idle background backfill, single-pass `visitLocalFileSummaries` /
   `visitLocalFileRatings` streaming queries, and rating-only bulk Core APIs
