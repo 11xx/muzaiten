@@ -644,6 +644,15 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
         || groupMode == BrowseGroupMode::Composer;
     readOptions.includeWorkFields = groupMode == BrowseGroupMode::Composer;
     QHash<QString, QHash<QString, QVector<qsizetype>>> pendingFilteredSources;
+    QHash<QString, QString> foldedLabelCache;
+    const auto cachedFold = [&](const QString &label) -> QString {
+        if (label.isEmpty()) return {};
+        const auto it = foldedLabelCache.constFind(label);
+        if (it != foldedLabelCache.cend()) return it.value();
+        const QString folded = foldBrowseLabel(label);
+        foldedLabelCache.insert(label, folded);
+        return folded;
+    };
     requireRead(core.visitLocalCatalogue(result.roots, [&](LocalCatalogueFile file) {
         if (!showPlaceholders && file.observedRecording.empty()) return;
         const auto path = representablePath(file.path);
@@ -651,7 +660,9 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
         const auto fileId = QByteArray::fromStdString(file.file);
         const auto observedRecording = displayText(file.observedRecording);
         const auto observedRelease = displayText(file.observedRelease);
-        const auto dir = QFileInfo(path).absolutePath();
+        const qsizetype lastSlash = path.lastIndexOf(u'/');
+        const QString dir = lastSlash > 0 ? path.left(lastSlash)
+            : (lastSlash == 0 ? QStringLiteral("/") : QString{});
         budget.spend(textBytes(path) + textBytes(fileId));
         bool hasEdition = false;
         const auto add = [&](const LocalCatalogueFile::Membership *membership) {
@@ -710,7 +721,7 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
             identity.albumArtists = credits.ids;
             if (credits.ids.isEmpty() && sameObservation)
                 credits = browseCredits(member(file.performerFields, "credits"), core, aliases);
-            const auto artistLabel = foldBrowseLabel(credits.label);
+            const auto artistLabel = cachedFold(credits.label);
             const bool scannerObservation = sameObservation && (!edition || file.scannerEdition);
             const auto albumArtistGroups = splitCreditGroups(credits, scannerObservation, dir);
             identity.artistKey = albumArtistGroups.first().key;

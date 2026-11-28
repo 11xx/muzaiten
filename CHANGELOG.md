@@ -4,6 +4,16 @@
 
 ### Performance
 
+- Replaced `SourceIndex`'s eager full-catalogue CBOR materialization and 256
+  `std::map` shards with a compact contiguous raw-CBOR byte arena validated via
+  streaming CBOR parsing, striped `weak_ptr`/hot-ring lazy decoding preserving
+  alias pointer identity, and copy-on-write mutation overlays, cutting startup
+  time and steady-state RSS dramatically on large Core libraries.
+- Preloaded active provisional scanner slots in a single set-based query and
+  cached bare release checks in `CoreStore::visitLocalCatalogue`, decoded
+  `ops_source_group` records directly without intermediate `musicdata::Value`
+  trees, and removed per-track `QFileInfo` and repeated label-folding work from
+  `LocalCatalogue::makeBrowseIndex`.
 - Replaced per-occurrence correlated subqueries in `visitPlaylistEditorRows`,
   per-row `ops_source_group` / zstd archive decodes, and per-row `personalViews`
   calls in `LibraryReader::corePlaylists` with set-based metadata/comment

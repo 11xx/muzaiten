@@ -2,18 +2,344 @@
 
 #include "domain/CoreViewsInternal.h"
 #include "musicdata/ReaderRules.h"
+#include "musicdata/Utf8.h"
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <map>
+#include <mutex>
 #include <set>
+#include <unordered_map>
 #include <utility>
 
 namespace muzaiten::domain {
 
+namespace {
+
+constexpr std::uint64_t fnv1a64(std::string_view text) noexcept
+{
+    std::uint64_t hash = 14695981039346656037ULL;
+    for (const unsigned char ch : text) {
+        hash ^= ch;
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+[[noreturn]] void invalidProjection()
+{
+    detail::fail(CoreErrorCode::Storage, "Invalid persisted source group");
+}
+
+class SourceGroupCursor {
+public:
+    explicit SourceGroupCursor(musicdata::ByteView input) : bytes(input) {}
+
+    std::size_t readArrayCount()
+    {
+        const auto [major, arg] = readHead();
+        if (major != 4 || arg > bytes.size() - offset) invalidProjection();
+        return static_cast<std::size_t>(arg);
+    }
+
+    std::string_view readText()
+    {
+        const auto [major, arg] = readHead();
+        if (major != 3 || arg > bytes.size() - offset) invalidProjection();
+        const std::size_t len = static_cast<std::size_t>(arg);
+        const std::string_view view(reinterpret_cast<const char *>(bytes.data() + offset), len);
+        offset += len;
+        if (!musicdata::validUtf8(view)) invalidProjection();
+        return view;
+    }
+
+    std::optional<std::string_view> readOptionalText()
+    {
+        if (offset >= bytes.size()) invalidProjection();
+        if (bytes[offset] == 0xf6) {
+            ++offset;
+            return std::nullopt;
+        }
+        return readText();
+    }
+
+    bool readBool()
+    {
+        if (offset >= bytes.size()) invalidProjection();
+        const std::uint8_t byte = bytes[offset++];
+        if (byte == 0xf4) return false;
+        if (byte == 0xf5) return true;
+        invalidProjection();
+    }
+
+    std::uint64_t readUint64()
+    {
+        const auto [major, arg] = readHead();
+        if (major != 0) invalidProjection();
+        return arg;
+    }
+
+    void checkEnd() const
+    {
+        if (offset != bytes.size()) invalidProjection();
+    }
+
+private:
+    std::pair<unsigned, std::uint64_t> readHead()
+    {
+        if (offset >= bytes.size()) invalidProjection();
+        const std::uint8_t initial = bytes[offset++];
+        const unsigned major = initial >> 5;
+        const unsigned extra = initial & 31;
+        if (major == 7) invalidProjection();
+        if (extra < 24) return {major, extra};
+        if (extra > 27) invalidProjection();
+        constexpr std::uint64_t minimum[]{24, 256, 65536, std::uint64_t{1} << 32};
+        const unsigned width = extra - 24;
+        const std::size_t count = std::size_t{1} << width;
+        if (count > bytes.size() - offset) invalidProjection();
+        std::uint64_t value = 0;
+        for (std::size_t i = 0; i < count; ++i)
+            value = (value << 8) | bytes[offset++];
+        if (value < minimum[width]) invalidProjection();
+        return {major, value};
+    }
+
+    musicdata::ByteView bytes;
+    std::size_t offset = 0;
+};
+
+template<class OnMember>
+void validateSourceGroup(std::string_view canonical, musicdata::ByteView bytes, OnMember &&onMember)
+{
+    SourceGroupCursor cursor(bytes);
+    if (cursor.readArrayCount() != 2) invalidProjection();
+
+    const std::size_t memberCount = cursor.readArrayCount();
+    std::string_view prevMember;
+    bool hasPrevMember = false;
+    bool sawCanonical = false;
+    for (std::size_t i = 0; i < memberCount; ++i) {
+        const auto member = cursor.readText();
+        if (hasPrevMember && prevMember > member) invalidProjection();
+        if (musicdata::prefix(member) != "recording") invalidProjection();
+        if (member == canonical) sawCanonical = true;
+        prevMember = member;
+        hasPrevMember = true;
+        onMember(member);
+    }
+    if (!sawCanonical) invalidProjection();
+
+    const std::size_t sourceCount = cursor.readArrayCount();
+    if (sourceCount == 0) invalidProjection();
+    std::string_view prevSourceId;
+    bool hasPrevSource = false;
+    for (std::size_t i = 0; i < sourceCount; ++i) {
+        if (cursor.readArrayCount() != 3) invalidProjection();
+        const auto id = cursor.readText();
+        if (hasPrevSource && prevSourceId >= id) invalidProjection();
+        prevSourceId = id;
+        hasPrevSource = true;
+
+        const bool file = musicdata::prefix(id) == "file";
+        if (file) {
+            const std::size_t addrCount = cursor.readArrayCount();
+            if (addrCount != 1 && addrCount != 3) invalidProjection();
+            (void)cursor.readText();
+            if (addrCount == 3) {
+                const bool present = cursor.readBool();
+                const std::uint64_t root = cursor.readUint64();
+                if (!std::in_range<detail::RowId>(root)) invalidProjection();
+                if (root == 0 && !present) invalidProjection();
+            }
+        } else {
+            if (musicdata::prefix(id) != "listing") invalidProjection();
+            if (cursor.readArrayCount() != 4) invalidProjection();
+            (void)cursor.readText();
+            (void)cursor.readText();
+            (void)cursor.readBool();
+            (void)cursor.readOptionalText();
+        }
+
+        const std::size_t bindingCount = cursor.readArrayCount();
+        if (bindingCount == 0) invalidProjection();
+        for (std::size_t b = 0; b < bindingCount; ++b) {
+            if (cursor.readArrayCount() != 4) invalidProjection();
+            (void)cursor.readText();
+            const std::size_t linksCount = cursor.readArrayCount();
+            for (std::size_t l = 0; l < linksCount; ++l) (void)cursor.readText();
+            const std::size_t playsCount = cursor.readArrayCount();
+            for (std::size_t p = 0; p < playsCount; ++p) (void)cursor.readText();
+            (void)cursor.readOptionalText();
+        }
+    }
+    cursor.checkEnd();
+}
+
+IndexedRecordingSources decodeSourceGroupDirect(std::string_view canonical, musicdata::ByteView bytes)
+{
+    SourceGroupCursor cursor(bytes);
+    if (cursor.readArrayCount() != 2) invalidProjection();
+
+    const std::size_t memberCount = cursor.readArrayCount();
+    IndexedRecordingSources entry{std::string(canonical), {}, {}};
+    entry.members.reserve(memberCount);
+    bool sawCanonical = false;
+    for (std::size_t i = 0; i < memberCount; ++i) {
+        const auto member = cursor.readText();
+        if (!entry.members.empty() && entry.members.back() > member) invalidProjection();
+        if (member == canonical) sawCanonical = true;
+        entry.members.emplace_back(member);
+    }
+    if (!sawCanonical) invalidProjection();
+
+    const std::size_t sourceCount = cursor.readArrayCount();
+    if (sourceCount == 0) invalidProjection();
+    entry.sources.reserve(sourceCount);
+    for (std::size_t i = 0; i < sourceCount; ++i) {
+        if (cursor.readArrayCount() != 3) invalidProjection();
+        const auto id = cursor.readText();
+        if (!entry.sources.empty() && entry.sources.back().accepted.id >= id) invalidProjection();
+        const bool file = musicdata::prefix(id) == "file";
+        IndexedSource indexed{{std::string(id), RecordingSourceKind::File, true, {}}, LocalSourceAddress{}};
+        if (file) {
+            const std::size_t addrCount = cursor.readArrayCount();
+            if (addrCount != 1 && addrCount != 3) invalidProjection();
+            LocalSourceAddress local{std::string(cursor.readText())};
+            if (addrCount == 3) {
+                const bool present = cursor.readBool();
+                const std::uint64_t root = cursor.readUint64();
+                if (!std::in_range<detail::RowId>(root)) invalidProjection();
+                local.managedPresent = present;
+                local.scanRoot = static_cast<detail::RowId>(root);
+                if (local.scanRoot == 0 && local.managedPresent != true) invalidProjection();
+            }
+            indexed.address = std::move(local);
+        } else {
+            if (musicdata::prefix(indexed.accepted.id) != "listing") invalidProjection();
+            if (cursor.readArrayCount() != 4) invalidProjection();
+            std::string service(cursor.readText());
+            std::string key(cursor.readText());
+            const bool accountScoped = cursor.readBool();
+            const auto instance = cursor.readOptionalText();
+            indexed.accepted.kind = RecordingSourceKind::Listing;
+            indexed.accepted.privateSource = accountScoped;
+            indexed.address = ListingSourceAddress{
+                std::move(service), std::move(key), accountScoped,
+                instance ? std::optional<std::string>(*instance) : std::nullopt};
+        }
+
+        const std::size_t bindingCount = cursor.readArrayCount();
+        if (bindingCount == 0) invalidProjection();
+        indexed.accepted.bindings.reserve(bindingCount);
+        for (std::size_t b = 0; b < bindingCount; ++b) {
+            if (cursor.readArrayCount() != 4) invalidProjection();
+            std::string target(cursor.readText());
+            const std::size_t linksCount = cursor.readArrayCount();
+            std::vector<std::string> links;
+            links.reserve(linksCount);
+            for (std::size_t l = 0; l < linksCount; ++l) links.emplace_back(cursor.readText());
+            const std::size_t playsCount = cursor.readArrayCount();
+            std::vector<std::string> plays;
+            plays.reserve(playsCount);
+            for (std::size_t p = 0; p < playsCount; ++p) plays.emplace_back(cursor.readText());
+            const auto release = cursor.readOptionalText();
+            indexed.accepted.bindings.push_back({
+                std::move(target), std::move(links), std::move(plays),
+                release ? std::optional<std::string>(*release) : std::nullopt});
+        }
+        entry.sources.push_back(std::move(indexed));
+    }
+    cursor.checkEnd();
+    return entry;
+}
+
+} // namespace
+
 struct SourceIndex::Data {
     using Entry = std::shared_ptr<const IndexedRecordingSources>;
     using Shard = std::map<std::string, Entry, std::less<>>;
+
+    struct Base {
+        struct GroupSlot {
+            std::uint64_t canonicalOffset = 0;
+            std::uint64_t bodyOffset = 0;
+            std::uint32_t canonicalSize = 0;
+            std::uint32_t bodySize = 0;
+        };
+        struct MemberEntry {
+            std::uint64_t hash = 0;
+            std::uint64_t textOffset = 0;
+            std::uint32_t textSize = 0;
+            std::uint32_t groupIndex = 0;
+        };
+
+        std::vector<char> strings;
+        std::vector<std::uint8_t> blobs;
+        std::vector<GroupSlot> groups;
+        std::vector<MemberEntry> members;
+
+        static constexpr std::size_t cacheStripes = 64;
+        static constexpr std::size_t hotRingSize = 8;
+        struct CacheStripe {
+            std::mutex mutex;
+            std::unordered_map<std::uint32_t, std::weak_ptr<const IndexedRecordingSources>> weak;
+            std::array<Entry, hotRingSize> hot{};
+            std::size_t hotCursor = 0;
+        };
+        mutable std::array<CacheStripe, cacheStripes> stripes;
+
+        std::string_view stringAt(std::uint64_t offset, std::uint32_t size) const noexcept
+        {
+            return {strings.data() + offset, size};
+        }
+
+        musicdata::ByteView blobAt(std::uint64_t offset, std::uint32_t size) const noexcept
+        {
+            return {blobs.data() + offset, size};
+        }
+
+        std::optional<std::uint32_t> lookupGroup(std::string_view recording) const noexcept
+        {
+            if (members.empty()) return std::nullopt;
+            const std::uint64_t targetHash = fnv1a64(recording);
+            auto it = std::lower_bound(members.begin(), members.end(), targetHash,
+                [](const MemberEntry &entry, std::uint64_t hash) { return entry.hash < hash; });
+            while (it != members.end() && it->hash == targetHash) {
+                const auto candidate = stringAt(it->textOffset, it->textSize);
+                if (candidate == recording) return it->groupIndex;
+                if (candidate > recording) break;
+                ++it;
+            }
+            return std::nullopt;
+        }
+
+        Entry resolveGroup(std::uint32_t groupIndex) const
+        {
+            auto &stripe = stripes[groupIndex % cacheStripes];
+            {
+                std::scoped_lock lock(stripe.mutex);
+                if (const auto it = stripe.weak.find(groupIndex); it != stripe.weak.end()) {
+                    if (auto live = it->second.lock()) return live;
+                }
+            }
+            const auto &slot = groups[groupIndex];
+            auto fresh = std::make_shared<const IndexedRecordingSources>(
+                decodeSourceGroupDirect(stringAt(slot.canonicalOffset, slot.canonicalSize),
+                    blobAt(slot.bodyOffset, slot.bodySize)));
+            std::scoped_lock lock(stripe.mutex);
+            if (const auto it = stripe.weak.find(groupIndex); it != stripe.weak.end()) {
+                if (auto live = it->second.lock()) return live;
+            }
+            if (stripe.weak.size() >= 64) {
+                std::erase_if(stripe.weak, [](const auto &kv) { return kv.second.expired(); });
+            }
+            stripe.weak.insert_or_assign(groupIndex, fresh);
+            stripe.hot[stripe.hotCursor++ % hotRingSize] = fresh;
+            return fresh;
+        }
+    };
 
     static constexpr std::size_t shardCount = 256;
     static std::size_t shardFor(std::string_view id)
@@ -22,16 +348,24 @@ struct SourceIndex::Data {
     }
 
     std::uint64_t revision = 0;
-    std::array<std::shared_ptr<const Shard>, shardCount> shards;
+    std::shared_ptr<const Base> base;
+    std::array<std::shared_ptr<const Shard>, shardCount> overlays;
     std::shared_ptr<const std::set<std::int64_t>> unavailableRoots;
 };
 
 std::shared_ptr<const IndexedRecordingSources> SourceIndex::find(std::string_view recording) const
 {
-    const auto &shard = data->shards[Data::shardFor(recording)];
-    if (!shard) return {};
-    const auto entry = shard->find(recording);
-    return entry != shard->end() ? entry->second : nullptr;
+    if (const auto &overlay = data->overlays[Data::shardFor(recording)]) {
+        if (const auto entry = overlay->find(recording); entry != overlay->end()) {
+            return entry->second;
+        }
+    }
+    if (data->base) {
+        if (const auto group = data->base->lookupGroup(recording)) {
+            return data->base->resolveGroup(*group);
+        }
+    }
+    return {};
 }
 
 std::uint64_t SourceIndex::revision() const { return data->revision; }
@@ -238,93 +572,9 @@ Bytes encodeGroup(const IndexedRecordingSources &entry)
     return encodeRecord(pack(strings(entry.members), std::move(sources)));
 }
 
-[[noreturn]] void invalidProjection()
-{
-    fail(CoreErrorCode::Storage, "Invalid persisted source group");
-}
-
-template<class T>
-T &field(Value &value)
-{
-    if (auto *typed = std::get_if<T>(&value.data)) return *typed;
-    invalidProjection();
-}
-
-Value::Array &fields(Value &value, std::size_t size)
-{
-    auto &array = field<Value::Array>(value);
-    if (array.size() != size) invalidProjection();
-    return array;
-}
-
-std::vector<std::string> readStrings(Value &value)
-{
-    auto &array = field<Value::Array>(value);
-    std::vector<std::string> result;
-    result.reserve(array.size());
-    for (auto &item : array) result.push_back(std::move(field<std::string>(item)));
-    return result;
-}
-
-std::optional<std::string> readOptionalString(Value &value)
-{
-    if (std::holds_alternative<std::monostate>(value.data)) return {};
-    return std::move(field<std::string>(value));
-}
-
 IndexedRecordingSources decodeGroup(std::string_view canonical, ByteView bytes)
 {
-    Value value;
-    try {
-        value = decodeRecord(bytes);
-    } catch (const CodecError &) {
-        invalidProjection();
-    }
-    auto &group = fields(value, 2);
-    IndexedRecordingSources entry{std::string(canonical), {}, readStrings(group[0])};
-    if (!std::ranges::is_sorted(entry.members) || !std::ranges::binary_search(entry.members, canonical))
-        invalidProjection();
-
-    auto &sources = field<Value::Array>(group[1]);
-    if (sources.empty()) invalidProjection();
-    entry.sources.reserve(sources.size());
-    for (auto &item : sources) {
-        auto &source = fields(item, 3);
-        auto &id = field<std::string>(source[0]);
-        if (!entry.sources.empty() && entry.sources.back().accepted.id >= id) invalidProjection();
-        const bool file = prefix(id) == "file";
-        IndexedSource indexed{{std::move(id), RecordingSourceKind::File, true, {}}, LocalSourceAddress{}};
-        if (file) {
-            auto &address = field<Value::Array>(source[1]);
-            if (address.size() != 1 && address.size() != 3) invalidProjection();
-            LocalSourceAddress local{std::move(field<std::string>(address[0]))};
-            if (address.size() == 3) {
-                const auto root = field<std::uint64_t>(address[2]);
-                if (!std::in_range<RowId>(root)) invalidProjection();
-                local.managedPresent = field<bool>(address[1]);
-                local.scanRoot = static_cast<RowId>(root);
-                if (local.scanRoot == 0 && local.managedPresent != true) invalidProjection();
-            }
-            indexed.address = std::move(local);
-        } else {
-            if (prefix(indexed.accepted.id) != "listing") invalidProjection();
-            auto &address = fields(source[1], 4);
-            indexed.accepted.kind = RecordingSourceKind::Listing;
-            indexed.accepted.privateSource = field<bool>(address[2]);
-            indexed.address = ListingSourceAddress{std::move(field<std::string>(address[0])),
-                std::move(field<std::string>(address[1])), indexed.accepted.privateSource, readOptionalString(address[3])};
-        }
-        auto &bindings = field<Value::Array>(source[2]);
-        if (bindings.empty()) invalidProjection();
-        indexed.accepted.bindings.reserve(bindings.size());
-        for (auto &binding : bindings) {
-            auto &bind = fields(binding, 4);
-            indexed.accepted.bindings.push_back({std::move(field<std::string>(bind[0])),
-                readStrings(bind[1]), readStrings(bind[2]), readOptionalString(bind[3])});
-        }
-        entry.sources.push_back(std::move(indexed));
-    }
-    return entry;
+    return decodeSourceGroupDirect(canonical, bytes);
 }
 
 void persistGroup(const Database &db, const IndexedRecordingSources &entry)
@@ -462,18 +712,63 @@ void visitManagedLocalSourceGroups(const Database &db, const std::function<void(
 void SourceIndexWriter::publish(std::shared_ptr<PublishedSources> published, const std::function<bool()> &cancelled)
 {
     using Data = SourceIndex::Data;
+    using Base = Data::Base;
     auto contents = std::make_shared<Data>();
-    std::array<std::shared_ptr<Data::Shard>, Data::shardCount> shards;
+    auto base = std::make_shared<Base>();
+
+    const auto appendString = [&](std::string_view text) -> std::pair<std::uint64_t, std::uint32_t> {
+        if (text.size() > std::numeric_limits<std::uint32_t>::max()) invalidProjection();
+        const std::uint64_t off = base->strings.size();
+        base->strings.insert(base->strings.end(), text.begin(), text.end());
+        return {off, static_cast<std::uint32_t>(text.size())};
+    };
+
     Transaction read(db, false);
-    visitSourceGroups(db, [&](IndexedRecordingSources group) {
-        auto entry = std::make_shared<const IndexedRecordingSources>(std::move(group));
-        for (const auto &member : entry->members) {
-            auto &shard = shards[Data::shardFor(member)];
-            if (!shard) shard = std::make_shared<Data::Shard>();
-            if (prefix(member) != "recording" || !shard->emplace(member, entry).second) invalidProjection();
+    {
+        Query rows(db, "SELECT canonical,body FROM ops_source_group");
+        while (rows.next()) {
+            checkCancelled(cancelled);
+            const auto canonical = rows.text(0);
+            const auto body = rows.bytes(1);
+            if (body.size() > std::numeric_limits<std::uint32_t>::max()) invalidProjection();
+            if (base->groups.size() >= std::numeric_limits<std::uint32_t>::max()) invalidProjection();
+            const auto groupIndex = static_cast<std::uint32_t>(base->groups.size());
+            const auto [canonOff, canonSize] = appendString(canonical);
+            const std::uint64_t bodyOff = base->blobs.size();
+            base->blobs.insert(base->blobs.end(), body.begin(), body.end());
+            base->groups.push_back({canonOff, bodyOff, canonSize, static_cast<std::uint32_t>(body.size())});
+
+            validateSourceGroup(canonical, body, [&](std::string_view member) {
+                if (member == canonical) {
+                    base->members.push_back({fnv1a64(member), canonOff, canonSize, groupIndex});
+                } else {
+                    const auto [mOff, mSize] = appendString(member);
+                    base->members.push_back({fnv1a64(member), mOff, mSize, groupIndex});
+                }
+            });
         }
-    }, cancelled);
-    std::ranges::move(shards, contents->shards.begin());
+    }
+    checkCancelled(cancelled);
+
+    std::sort(base->members.begin(), base->members.end(),
+        [&](const Base::MemberEntry &a, const Base::MemberEntry &b) {
+            if (a.hash != b.hash) return a.hash < b.hash;
+            return base->stringAt(a.textOffset, a.textSize) < base->stringAt(b.textOffset, b.textSize);
+        });
+    for (std::size_t i = 1; i < base->members.size(); ++i) {
+        const auto &prev = base->members[i - 1];
+        const auto &curr = base->members[i];
+        if (prev.hash == curr.hash
+            && base->stringAt(prev.textOffset, prev.textSize) == base->stringAt(curr.textOffset, curr.textSize)) {
+            invalidProjection();
+        }
+    }
+    base->strings.shrink_to_fit();
+    base->blobs.shrink_to_fit();
+    base->groups.shrink_to_fit();
+    base->members.shrink_to_fit();
+    contents->base = std::move(base);
+
     auto unavailable = std::make_shared<std::set<std::int64_t>>();
     Query roots(db, "SELECT root FROM ops_file_root_unavailable");
     while (roots.next()) {
@@ -533,11 +828,16 @@ void SourceIndexWriter::commit(Transaction &tx, const CatalogueCommit &change,
                 const auto slot = Data::shardFor(member);
                 auto &edit = edits[slot];
                 if (!edit) {
-                    const auto &original = old->data->shards[slot];
+                    const auto &original = old->data->overlays[slot];
                     edit = original ? std::make_shared<Data::Shard>(*original) : std::make_shared<Data::Shard>();
                 }
-                if (entry) edit->insert_or_assign(member, entry);
-                else edit->erase(member);
+                if (entry) {
+                    edit->insert_or_assign(member, entry);
+                } else if (old->data->base && old->data->base->lookupGroup(member)) {
+                    edit->insert_or_assign(member, nullptr);
+                } else {
+                    edit->erase(member);
+                }
             }
         });
     }
@@ -546,7 +846,7 @@ void SourceIndexWriter::commit(Transaction &tx, const CatalogueCommit &change,
         auto contents = std::make_shared<Data>(*old->data);
         ++contents->revision;
         for (std::size_t slot = 0; slot < edits.size(); ++slot)
-            if (edits[slot]) contents->shards[slot] = std::move(edits[slot]);
+            if (edits[slot]) contents->overlays[slot] = std::move(edits[slot]);
         if (const auto root = change.changedFileRoot) {
             auto unavailable = std::make_shared<std::set<std::int64_t>>(*contents->unavailableRoots);
             if (Query(db, "SELECT 1 FROM ops_file_root_unavailable WHERE root=?1", *root).next())

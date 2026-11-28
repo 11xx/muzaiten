@@ -2713,26 +2713,47 @@ CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<
                 if (auto *result = editMember(*value, "fields")) return std::move(*result);
             return Value{};
         };
-        Query provisional(sql, R"(SELECT e.public_id,r.body,
-            EXISTS(SELECT 1 FROM evidence ev WHERE ev.subject_rid=owner.release_rid AND ev.kind='catalogue-metadata/1')
-            FROM identity t
-            JOIN track owner ON owner.track_rid=t.rid
-            JOIN identity e ON e.rid=owner.release_rid
-            LEFT JOIN record r ON r.rid=owner.release_rid AND r.kind='release'
-            JOIN ops_file_slot_assertion scanned ON scanned.track_rid=t.rid AND scanned.file_rid=?2
-            JOIN link_head h ON h.rid=scanned.revision_rid
-            JOIN link_key k ON k.k=h.k AND k.state=3
-            WHERE t.public_id=?1 AND NOT EXISTS (
-                SELECT 1 FROM track other WHERE other.release_rid=owner.release_rid AND other.track_rid<>t.rid
-            ) AND NOT EXISTS (
-                SELECT 1 FROM link_key binding JOIN link_head head ON head.k=binding.k
-                JOIN link accepted ON accepted.rid=head.rid AND accepted.state='accepted'
-                WHERE binding.to_rid=t.rid AND binding.relation='file-of' AND binding.state=3
-                    AND head.rid<>scanned.revision_rid
-            ))");
-        Query bare(sql, R"(SELECT r.body FROM identity i JOIN record r ON r.rid=i.rid
-            WHERE i.public_id=?1 AND r.kind='release'
-            AND NOT EXISTS (SELECT 1 FROM track t WHERE t.release_rid=i.rid))");
+        // Preload all active provisional scanner slots in one set-based scan
+        // instead of executing a 6-table join per managed file.
+        struct ProvisionalSlot {
+            std::string track;
+            std::string release;
+            musicdata::Bytes releaseLayout;
+        };
+        std::unordered_map<RowId, ProvisionalSlot> provisionalSlots;
+        {
+            Query slotRows(sql, R"(SELECT scanned.file_rid,t.public_id,e.public_id,
+                CASE WHEN EXISTS(SELECT 1 FROM evidence ev WHERE ev.subject_rid=owner.release_rid AND ev.kind='catalogue-metadata/1')
+                     THEN NULL ELSE r.body END
+                FROM ops_file_slot_assertion scanned
+                JOIN ops_file_capture c ON c.file_rid=scanned.file_rid
+                JOIN identity t ON t.rid=scanned.track_rid AND c.track=t.public_id
+                JOIN track owner ON owner.track_rid=scanned.track_rid
+                JOIN identity e ON e.rid=owner.release_rid
+                LEFT JOIN record r ON r.rid=owner.release_rid AND r.kind='release'
+                JOIN link_head h ON h.rid=scanned.revision_rid
+                JOIN link_key k ON k.k=h.k AND k.state=3
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM track other WHERE other.release_rid=owner.release_rid AND other.track_rid<>scanned.track_rid
+                ) AND NOT EXISTS (
+                    SELECT 1 FROM link_key binding JOIN link_head head ON head.k=binding.k
+                    JOIN link accepted ON accepted.rid=head.rid AND accepted.state='accepted'
+                    WHERE binding.to_rid=scanned.track_rid AND binding.relation='file-of' AND binding.state=3
+                        AND head.rid<>scanned.revision_rid
+                ))");
+            while (slotRows.next()) {
+                cancel.check();
+                ProvisionalSlot slot{std::string(slotRows.text(1)), std::string(slotRows.text(2)), {}};
+                if (!slotRows.null(3)) {
+                    const auto raw = slotRows.bytes(3);
+                    if (raw.size() <= CatalogueBatch::maxRecordBytes)
+                        slot.releaseLayout.assign(raw.begin(), raw.end());
+                }
+                provisionalSlots.emplace(slotRows.integer(0), std::move(slot));
+            }
+        }
+        std::optional<Query> bare;
+        std::unordered_map<std::string, bool> bareCache;
         while (rows.next()) {
             cancel.check();
             auto path = nativeFilePath(rows.text(0), rows.text(1));
@@ -2774,27 +2795,38 @@ CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<
                 // file. Any independently accepted head or held copy makes the
                 // release a concrete choice, regardless of the writer origin.
                 if (!rows.null(9)) {
-                    provisional.bindText(1, rows.text(9));
-                    provisional.bindInteger(2, rows.integer(8));
-                    if (provisional.next() && provisional.text(0) == file.observedRelease) {
+                    if (const auto slotIt = provisionalSlots.find(rows.integer(8));
+                        slotIt != provisionalSlots.end()
+                        && slotIt->second.track == rows.text(9)
+                        && slotIt->second.release == file.observedRelease) {
                         file.scannerEdition = true;
-                        if (!provisional.null(1) && provisional.integer(2) == 0) {
-                            const auto raw = provisional.bytes(1);
-                            if (raw.size() <= CatalogueBatch::maxRecordBytes)
-                                file.observedReleaseLayout = decodeRecord(raw, CatalogueBatch::maxRecordBytes);
+                        if (!slotIt->second.releaseLayout.empty()) {
+                            file.observedReleaseLayout = decodeRecord(
+                                slotIt->second.releaseLayout, CatalogueBatch::maxRecordBytes);
                         }
                     }
-                    provisional.reset();
                 } else if (!file.observedRelease.empty()) {
                     // Without a witnessed position the scanner holds only a
                     // bare release and file-scoped evidence, with no layout.
-                    bare.bindText(1, file.observedRelease);
-                    if (bare.next()) {
-                        const auto release = decodeRecord(bare.bytes(0));
-                        const auto *attributes = get<Value::Map>(&release);
-                        file.scannerEdition = attributes && attributes->size() == 1 && member(release, "id");
+                    if (const auto cached = bareCache.find(file.observedRelease); cached != bareCache.end()) {
+                        file.scannerEdition = cached->second;
+                    } else {
+                        if (!bare) {
+                            bare.emplace(sql, R"(SELECT r.body FROM identity i JOIN record r ON r.rid=i.rid
+                                WHERE i.public_id=?1 AND r.kind='release'
+                                AND NOT EXISTS (SELECT 1 FROM track t WHERE t.release_rid=i.rid))");
+                        }
+                        bare->bindText(1, file.observedRelease);
+                        bool isBare = false;
+                        if (bare->next()) {
+                            const auto release = decodeRecord(bare->bytes(0));
+                            const auto *attributes = get<Value::Map>(&release);
+                            isBare = attributes && attributes->size() == 1 && member(release, "id");
+                        }
+                        bare->reset();
+                        bareCache.emplace(file.observedRelease, isBare);
+                        file.scannerEdition = isBare;
                     }
-                    bare.reset();
                 }
 
             }
