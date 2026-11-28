@@ -14,6 +14,7 @@
 #include <QJsonObject>
 
 #include <algorithm>
+#include <array>
 #include <map>
 #include <set>
 
@@ -76,6 +77,45 @@ bool delivery(const Value &body)
 {
     return textMember(body, "kind") == "org.muzaiten.delivery-obligation/1";
 }
+
+bool containsBytes(ByteView haystack, std::string_view needle)
+{
+    const std::string_view view(reinterpret_cast<const char *>(haystack.data()), haystack.size());
+    return view.find(needle) != std::string_view::npos;
+}
+
+bool hasSectionSubjectHint(ByteView body)
+{
+    return containsBytes(body, "occurrence_") || containsBytes(body, "version_")
+        || containsBytes(body, "revision_") || containsBytes(body, "proposal_")
+        || containsBytes(body, "episode_");
+}
+
+const Bytes &namedPrefix(RecordKind kind)
+{
+    static const auto table = [] {
+        std::array<Bytes, static_cast<std::size_t>(RecordKind::Count)> prefixes;
+        for (std::size_t i = 0; i < prefixes.size(); ++i) {
+            const auto rk = static_cast<RecordKind>(i);
+            auto bytes = encodeRecord(stringValue(recordName(rk)));
+            bytes.insert(bytes.begin(), 0xa1);
+            prefixes[i] = std::move(bytes);
+        }
+        return prefixes;
+    }();
+    return table[static_cast<std::size_t>(kind)];
+}
+
+struct QueryResetGuard {
+    Query &query;
+    ~QueryResetGuard()
+    {
+        try {
+            query.reset();
+        } catch (...) {
+        }
+    }
+};
 
 Value occurrenceFallback(std::string_view listen, std::string_view occurrence)
 {
@@ -686,21 +726,23 @@ std::vector<ProtectedHistoricalSection> collectProtectedHistoricalSections(const
 CheckpointInventory::CheckpointInventory(std::uint64_t budget)
 {
     if (budget < 64 * 1024) fail(CoreErrorCode::ResourceRefused, "Checkpoint scratch limit is too small");
-    db.exec("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-8192; PRAGMA temp_store=FILE");
+    const auto cacheKiB = std::clamp<std::uint64_t>(budget / 4096, 2048, 65536);
+    db.exec(("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-"
+        + std::to_string(cacheKiB) + "; PRAGMA temp_store=FILE").c_str());
     const auto pages = budget / pragma(db, "PRAGMA page_size");
     db.exec(("PRAGMA max_page_count=" + std::to_string(pages)).c_str());
     db.exec(R"(
         CREATE TABLE fact(side INTEGER, kind INTEGER, key TEXT, ext TEXT NOT NULL, raw BLOB NOT NULL,
-            PRIMARY KEY(side,kind,key)) WITHOUT ROWID;
+            UNIQUE(side,kind,key));
         CREATE INDEX extension_order ON fact(side,ext,raw) WHERE kind=17;
         CREATE TABLE section(side INTEGER, id TEXT, kind INTEGER, seq INTEGER, pos TEXT, raw BLOB NOT NULL,
-            PRIMARY KEY(side,id,kind,seq,pos)) WITHOUT ROWID;
+            UNIQUE(side,id,kind,seq,pos));
         CREATE TABLE archive_state(side INTEGER NOT NULL, playlist TEXT NOT NULL, retired INTEGER NOT NULL,
             count INTEGER NOT NULL, snapshot TEXT NOT NULL, generation TEXT NOT NULL,
             PRIMARY KEY(side,playlist)) WITHOUT ROWID;
         CREATE TABLE archive_row(side INTEGER NOT NULL, playlist TEXT NOT NULL, snapshot TEXT NOT NULL,
             record_kind TEXT NOT NULL, seq INTEGER NOT NULL, body BLOB NOT NULL, raw BLOB NOT NULL,
-            PRIMARY KEY(side,playlist,snapshot,record_kind,seq,body)) WITHOUT ROWID;
+            UNIQUE(side,playlist,snapshot,record_kind,seq,body));
         CREATE TABLE emit_archive_ext(ext TEXT NOT NULL, raw BLOB NOT NULL,
             PRIMARY KEY(ext,raw)) WITHOUT ROWID;
         CREATE TABLE changed(id TEXT PRIMARY KEY) WITHOUT ROWID;
@@ -750,30 +792,109 @@ CheckpointInventory::CheckpointInventory(std::uint64_t budget)
             body BLOB NOT NULL, raw BLOB NOT NULL);
         CREATE TABLE prev_track(id TEXT PRIMARY KEY) WITHOUT ROWID;
     )");
+    stmtInsertFactIgnore = std::make_unique<Query>(db,
+        "INSERT OR IGNORE INTO fact(side,kind,key,ext,raw) VALUES(?1,?2,?3,?4,?5)");
+    stmtSelectFactRaw = std::make_unique<Query>(db,
+        "SELECT raw FROM fact WHERE side=?1 AND kind=?2 AND key=?3");
+    stmtUpdateFactRaw = std::make_unique<Query>(db,
+        "UPDATE fact SET raw=?1 WHERE side=?2 AND kind=?3 AND key=?4");
+    stmtInsertSection = std::make_unique<Query>(db,
+        "INSERT INTO section(side,id,kind,seq,pos,raw) VALUES(?1,?2,?3,?4,?5,?6)");
+    stmtInsertFactSectionSubject = std::make_unique<Query>(db,
+        "INSERT OR IGNORE INTO fact_section_subject VALUES(?1,?2,?3)");
+    stmtInsertListenPlace = std::make_unique<Query>(db,
+        "INSERT OR IGNORE INTO listen_place VALUES(?1,?2)");
+    stmtInsertExtTarget = std::make_unique<Query>(db,
+        "INSERT OR IGNORE INTO extension_target VALUES(?1,?2,?3)");
+    stmtInsertPrevPlace = std::make_unique<Query>(db,
+        "INSERT OR IGNORE INTO prev_place VALUES(?1)");
+    stmtInsertPrevSectionTarget = std::make_unique<Query>(db,
+        "INSERT OR IGNORE INTO prev_section_target VALUES(?1)");
+    stmtInsertPrevTrack = std::make_unique<Query>(db,
+        "INSERT OR IGNORE INTO prev_track VALUES(?1)");
+    stmtInsertInventory = std::make_unique<Query>(db,
+        "INSERT OR IGNORE INTO inventory VALUES(?1,?2)");
     static_assert(rank(Ext) == 17 && rank(Section) == 18);
+}
+
+CheckpointInventory::~CheckpointInventory()
+{
+    stmtInsertInventory.reset();
+    stmtInsertPrevTrack.reset();
+    stmtInsertPrevSectionTarget.reset();
+    stmtInsertPrevPlace.reset();
+    stmtInsertExtTarget.reset();
+    stmtInsertListenPlace.reset();
+    stmtInsertFactSectionSubject.reset();
+    stmtInsertSection.reset();
+    stmtUpdateFactRaw.reset();
+    stmtSelectFactRaw.reset();
+    stmtInsertFactIgnore.reset();
+    if (db.get()) sqlite3_exec(db.get(), "PRAGMA shrink_memory", nullptr, nullptr, nullptr);
+}
+
+void CheckpointInventory::upsertFact(Side side, RecordKind kind, std::string_view key, std::string_view ext,
+    ByteView raw, ConflictPolicy policy)
+{
+    const auto kindRank = rank(kind);
+    {
+        QueryResetGuard guard{*stmtInsertFactIgnore};
+        stmtInsertFactIgnore->bindInteger(1, side);
+        stmtInsertFactIgnore->bindInteger(2, kindRank);
+        stmtInsertFactIgnore->bindText(3, key);
+        stmtInsertFactIgnore->bindText(4, ext);
+        stmtInsertFactIgnore->bindBytes(5, raw);
+        if (stmtInsertFactIgnore->next()) fail(CoreErrorCode::Storage, "Unexpected result from domain store write");
+        if (stmtInsertFactIgnore->changes() > 0) return;
+    }
+
+    Bytes priorBytes;
+    bool identical = false;
+    {
+        QueryResetGuard guard{*stmtSelectFactRaw};
+        stmtSelectFactRaw->bindInteger(1, side);
+        stmtSelectFactRaw->bindInteger(2, kindRank);
+        stmtSelectFactRaw->bindText(3, key);
+        if (!stmtSelectFactRaw->next())
+            fail(CoreErrorCode::Storage, "Conflicting checkpoint fact row disappeared");
+        const auto existing = stmtSelectFactRaw->bytes(0);
+        identical = std::ranges::equal(existing, raw);
+        if (!identical && policy == ConflictPolicy::MergeImmutable)
+            priorBytes.assign(existing.begin(), existing.end());
+    }
+    if (identical) return;
+
+    if (policy == ConflictPolicy::FailIfDifferent)
+        fail(CoreErrorCode::Rejected, "Core and History disagree about the same holding");
+
+    Bytes merged;
+    ByteView replacement = raw;
+    if (policy == ConflictPolicy::MergeImmutable) {
+        auto earlier = decodeRecord(priorBytes);
+        auto incoming = decodeRecord(raw);
+        auto &held = *editMember(earlier, recordName(kind));
+        auto &next = *editMember(incoming, recordName(kind));
+        joinImmutableRecord(kind, held, next);
+        merged = encodeNamed(kind, held);
+        replacement = merged;
+    }
+    QueryResetGuard guard{*stmtUpdateFactRaw};
+    stmtUpdateFactRaw->bindBytes(1, replacement);
+    stmtUpdateFactRaw->bindInteger(2, side);
+    stmtUpdateFactRaw->bindInteger(3, kindRank);
+    stmtUpdateFactRaw->bindText(4, key);
+    if (stmtUpdateFactRaw->next()) fail(CoreErrorCode::Storage, "Unexpected result from domain store write");
 }
 
 void CheckpointInventory::shared(Side side, RecordKind kind, const Value &body, ByteView raw)
 {
-    std::string key(textMember(body, "id"));
+    const auto id = textMember(body, "id");
+    std::string key(id);
     const auto extension = kind == Ext ? textMember(body, "kind") : std::string_view{};
     if (key.empty())
         key = items(member(body, "about")).empty() ? "." + std::string(extension) : "#" + hex(valueDigest(body));
-    Bytes merged;
-    if (side == Held && !textMember(body, "id").empty()) {
-        Query prior(db, "SELECT raw FROM fact WHERE side=?1 AND kind=?2 AND key=?3", side, rank(kind), key);
-        if (prior.next() && !std::ranges::equal(prior.bytes(0), raw)) {
-            auto earlier = decodeRecord(prior.bytes(0));
-            auto incoming = decodeRecord(raw);
-            auto &held = *editMember(earlier, recordName(kind));
-            auto &next = *editMember(incoming, recordName(kind));
-            joinImmutableRecord(kind, held, next);
-            merged = encodeNamed(kind, held);
-            raw = merged;
-        }
-    }
-    write(db, "INSERT INTO fact VALUES(?1,?2,?3,?4,?5) ON CONFLICT(side,kind,key) DO UPDATE SET raw=excluded.raw",
-        side, rank(kind), key, extension, raw);
+    const auto policy = (side == Held && !id.empty()) ? ConflictPolicy::MergeImmutable : ConflictPolicy::Overwrite;
+    upsertFact(side, kind, key, extension, raw, policy);
 }
 
 void CheckpointInventory::archivePortable(std::string_view name, std::string_view owner, Value payload)
@@ -1104,42 +1225,67 @@ void CheckpointInventory::recordArchiveSnapshot(std::string_view playlist, bool 
 void CheckpointInventory::holding(RecordKind kind, std::string_view id, ByteView body)
 {
     if (kind <= Header || kind >= Section) fail(CoreErrorCode::Rejected, "Non-portable holding in checkpoint source");
+    const auto wrapCanonical = [&](RecordKind k, ByteView payload) -> ByteView {
+        const auto &pfx = namedPrefix(k);
+        rawBuf.clear();
+        rawBuf.reserve(pfx.size() + payload.size());
+        rawBuf.insert(rawBuf.end(), pfx.begin(), pfx.end());
+        rawBuf.insert(rawBuf.end(), payload.begin(), payload.end());
+        return rawBuf;
+    };
     if (kind != Ext && kind != Evidence) {
         // Store bodies are canonical. Prefix the one-entry named map without
-        // allocating a value tree for every native listen.
-        Bytes raw;
-        constexpr std::string_view occurrenceKey = "occurrence";
-        const auto hasOccurrence = kind == Listen && std::ranges::search(body,
-            ByteView(reinterpret_cast<const std::uint8_t *>(occurrenceKey.data()), occurrenceKey.size())).begin() != body.end();
-        if (hasOccurrence) {
+        // allocating a value tree for every native record.
+        ByteView raw;
+        Bytes encoded;
+        if (kind == Listen && containsBytes(body, "occurrence")) {
             auto listen = decodeRecord(body);
             const auto place = textMember(listen, "occurrence");
-            if (!place.empty())
-                write(db, "INSERT OR IGNORE INTO listen_place VALUES(?1,?2)", id, place);
-            raw = encodeNamed(kind, listen);
+            if (!place.empty()) {
+                QueryResetGuard guard{*stmtInsertListenPlace};
+                stmtInsertListenPlace->bindText(1, id);
+                stmtInsertListenPlace->bindText(2, place);
+                if (stmtInsertListenPlace->next())
+                    fail(CoreErrorCode::Storage, "Unexpected result from domain store write");
+            }
+            encoded = encodeNamed(kind, listen);
+            raw = encoded;
         } else {
-            raw = encodeRecord(stringValue(recordName(kind)));
-            raw.insert(raw.begin(), 0xa1);
-            raw.insert(raw.end(), body.begin(), body.end());
+            raw = wrapCanonical(kind, body);
         }
-        if (kind == Annotation) {
+        if (kind == Annotation && hasSectionSubjectHint(body)) {
             const auto ann = decodeRecord(body);
             if (const auto subject = textMember(ann, "subject");
-                oneOf(prefix(subject), "occurrence|version|revision|proposal|episode"))
-                write(db, "INSERT OR IGNORE INTO fact_section_subject VALUES(?1,?2,?3)", rank(Annotation), id, subject);
+                oneOf(prefix(subject), "occurrence|version|revision|proposal|episode")) {
+                QueryResetGuard guard{*stmtInsertFactSectionSubject};
+                stmtInsertFactSectionSubject->bindInteger(1, rank(Annotation));
+                stmtInsertFactSectionSubject->bindText(2, id);
+                stmtInsertFactSectionSubject->bindText(3, subject);
+                if (stmtInsertFactSectionSubject->next())
+                    fail(CoreErrorCode::Storage, "Unexpected result from domain store write");
+            }
         }
-        Query same(db, "SELECT raw FROM fact WHERE side=?1 AND kind=?2 AND key=?3", Held, rank(kind), id);
-        if (same.next() && !std::ranges::equal(same.bytes(0), raw))
-            fail(CoreErrorCode::Rejected, "Core and History disagree about the same holding");
-        write(db, "INSERT OR IGNORE INTO fact VALUES(?1,?2,?3,'',?4)", Held, rank(kind), id, ByteView(raw));
+        upsertFact(Held, kind, id, {}, raw, ConflictPolicy::FailIfDifferent);
+        return;
+    }
+    if (kind == Evidence && !id.empty()
+        && !containsBytes(body, "org.muzaiten.delivery-obligation/1")
+        && !hasSectionSubjectHint(body)) {
+        upsertFact(Held, Evidence, id, {}, wrapCanonical(Evidence, body), ConflictPolicy::MergeImmutable);
         return;
     }
     auto value = decodeRecord(body);
     if (kind == Evidence) {
         if (delivery(value)) return;
         if (const auto subject = textMember(value, "subject");
-            oneOf(prefix(subject), "occurrence|version|revision|proposal|episode"))
-            write(db, "INSERT OR IGNORE INTO fact_section_subject VALUES(?1,?2,?3)", rank(Evidence), id, subject);
+            oneOf(prefix(subject), "occurrence|version|revision|proposal|episode")) {
+            QueryResetGuard guard{*stmtInsertFactSectionSubject};
+            stmtInsertFactSectionSubject->bindInteger(1, rank(Evidence));
+            stmtInsertFactSectionSubject->bindText(2, id);
+            stmtInsertFactSectionSubject->bindText(3, subject);
+            if (stmtInsertFactSectionSubject->next())
+                fail(CoreErrorCode::Storage, "Unexpected result from domain store write");
+        }
     }
     if (kind == Ext) {
         if (textMember(value, "kind") == checkpointGenreSettingsKind) return;
@@ -1148,7 +1294,12 @@ void CheckpointInventory::holding(RecordKind kind, std::string_view id, ByteView
             const auto name = prefix(asText(target));
             const auto targetKind = (historyRecordKind(name) && name != "track") || name == "collection" || name == "member"
                 ? recordKind(name) : Header;
-            write(db, "INSERT OR IGNORE INTO extension_target VALUES(?1,?2,?3)", key, asText(target), rank(targetKind));
+            QueryResetGuard guard{*stmtInsertExtTarget};
+            stmtInsertExtTarget->bindText(1, key);
+            stmtInsertExtTarget->bindText(2, asText(target));
+            stmtInsertExtTarget->bindInteger(3, rank(targetKind));
+            if (stmtInsertExtTarget->next())
+                fail(CoreErrorCode::Storage, "Unexpected result from domain store write");
         }
     }
     const auto raw = encodeNamed(kind, value);
@@ -1158,7 +1309,14 @@ void CheckpointInventory::holding(RecordKind kind, std::string_view id, ByteView
 void CheckpointInventory::section(Side side, std::string_view id, RecordKind kind, RowId seq,
     std::string_view order, ByteView raw)
 {
-    write(db, "INSERT INTO section VALUES(?1,?2,?3,?4,?5,?6)", side, id, rank(kind), seq, order, raw);
+    QueryResetGuard guard{*stmtInsertSection};
+    stmtInsertSection->bindInteger(1, side);
+    stmtInsertSection->bindText(2, id);
+    stmtInsertSection->bindInteger(3, rank(kind));
+    stmtInsertSection->bindInteger(4, seq);
+    stmtInsertSection->bindText(5, order);
+    stmtInsertSection->bindBytes(6, raw);
+    if (stmtInsertSection->next()) fail(CoreErrorCode::Storage, "Unexpected result from domain store write");
 }
 
 void CheckpointInventory::collectSections(const Database &core, const Check &check)
@@ -1555,16 +1713,27 @@ void CheckpointInventory::finish(const Digest &digest)
 void CheckpointInventory::record(Carrier, RecordKind kind, const Value &body, ByteView raw)
 {
     if (kind == Header || kind == Trailer) return;
-    if (kind == Occurrence || kind == Former)
-        write(db, "INSERT OR IGNORE INTO prev_place VALUES(?1)", textMember(body, "id"));
+    if (kind == Occurrence || kind == Former) {
+        QueryResetGuard guard{*stmtInsertPrevPlace};
+        stmtInsertPrevPlace->bindText(1, textMember(body, "id"));
+        if (stmtInsertPrevPlace->next()) fail(CoreErrorCode::Storage, "Unexpected result from domain store write");
+    }
     if (kind == Version || kind == Revision || kind == Proposal) {
-        if (const auto id = textMember(body, "id"); !id.empty())
-            write(db, "INSERT OR IGNORE INTO prev_section_target VALUES(?1)", id);
+        if (const auto id = textMember(body, "id"); !id.empty()) {
+            QueryResetGuard guard{*stmtInsertPrevSectionTarget};
+            stmtInsertPrevSectionTarget->bindText(1, id);
+            if (stmtInsertPrevSectionTarget->next())
+                fail(CoreErrorCode::Storage, "Unexpected result from domain store write");
+        }
     }
     if (kind == Trace) {
         for (const auto &episode : items(member(body, "episodes"))) {
-            if (const auto id = textMember(episode, "id"); !id.empty())
-                write(db, "INSERT OR IGNORE INTO prev_section_target VALUES(?1)", id);
+            if (const auto id = textMember(episode, "id"); !id.empty()) {
+                QueryResetGuard guard{*stmtInsertPrevSectionTarget};
+                stmtInsertPrevSectionTarget->bindText(1, id);
+                if (stmtInsertPrevSectionTarget->next())
+                    fail(CoreErrorCode::Storage, "Unexpected result from domain store write");
+            }
         }
     }
     if (kind == Section) {
@@ -1601,8 +1770,12 @@ void CheckpointInventory::record(Carrier, RecordKind kind, const Value &body, By
         if (kind == Release) {
             for (const auto &medium : items(member(body, "media"))) {
                 for (const auto &track : items(member(medium, "tracks"))) {
-                    if (const auto tid = textMember(track, "id"); !tid.empty())
-                        write(db, "INSERT OR IGNORE INTO prev_track VALUES(?1)", tid);
+                    if (const auto tid = textMember(track, "id"); !tid.empty()) {
+                        QueryResetGuard guard{*stmtInsertPrevTrack};
+                        stmtInsertPrevTrack->bindText(1, tid);
+                        if (stmtInsertPrevTrack->next())
+                            fail(CoreErrorCode::Storage, "Unexpected result from domain store write");
+                    }
                 }
             }
         }
@@ -1664,16 +1837,9 @@ void CheckpointInventory::record(Carrier, RecordKind kind, const Value &body, By
             }
         }
         if (immutableRecord(kind)) {
-            const auto id = textMember(body, "id");
-            Query prior(db, "SELECT raw FROM fact WHERE side=?1 AND kind=?2 AND key=?3", Previous, rank(kind), id);
-            if (!id.empty() && prior.next() && !std::ranges::equal(prior.bytes(0), raw)) {
-                auto earlier = decodeRecord(prior.bytes(0));
-                auto incoming = decodeRecord(raw);
-                auto &held = *editMember(earlier, recordName(kind));
-                auto &next = *editMember(incoming, recordName(kind));
-                joinImmutableRecord(kind, held, next);
-                auto merged = encodeNamed(kind, held);
-                shared(Previous, kind, held, merged);
+            if (const auto id = textMember(body, "id"); !id.empty()) {
+                const auto extension = kind == Ext ? textMember(body, "kind") : std::string_view{};
+                upsertFact(Previous, kind, id, extension, raw, ConflictPolicy::MergeImmutable);
                 return;
             }
         }
@@ -2317,7 +2483,10 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
     const RowId delta = base != nullptr;
     const auto &generation = manifest.segments.back().generation;
     const auto inventory = [&](std::string_view group, std::string_view id) {
-        write(db, "INSERT OR IGNORE INTO inventory VALUES(?1,?2)", group, id);
+        QueryResetGuard guard{*stmtInsertInventory};
+        stmtInsertInventory->bindText(1, group);
+        stmtInsertInventory->bindText(2, id);
+        if (stmtInsertInventory->next()) fail(CoreErrorCode::Storage, "Unexpected result from domain store write");
     };
     db.exec("DELETE FROM inventory; DELETE FROM emit_archive_ext;");
     {
@@ -3185,12 +3354,17 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
                 fail(CoreErrorCode::RecoveryRequired,
                     "Cannot compact checkpoint losslessly. An extension targets a section record absent from the checkpoint");
         }
-        Query rows(db, sharedRows, side, delta);
+        constexpr auto inventoryRows = R"(SELECT cur.kind,cur.raw FROM fact cur
+            WHERE cur.side=?1 AND cur.kind IN (?3,?4,?5,?6) AND (NOT ?2 OR NOT EXISTS
+                (SELECT 1 FROM fact old WHERE old.side=1 AND old.kind=cur.kind AND old.key=cur.key AND old.raw=cur.raw))
+            ORDER BY cur.kind,cur.key)";
+        Query rows(db, inventoryRows, side, delta, rank(History), rank(Annotation), rank(Link), rank(Collection));
         while (rows.next()) {
             cancel(cancelled);
             const auto kind = static_cast<RecordKind>(rows.integer(0));
-            if (kind != History && kind != Annotation && kind != Link && kind != Collection) continue;
-            const auto record = decodeRecord(rows.bytes(1));
+            const auto rawBytes = rows.bytes(1);
+            if (kind == Link && !containsBytes(rawBytes, "same-listener")) continue;
+            const auto record = decodeRecord(rawBytes);
             const auto &body = *member(record, recordName(kind));
             if (const auto group = inventoryKey(kind); !group.empty())
                 inventory(group, textMember(body, "id"));

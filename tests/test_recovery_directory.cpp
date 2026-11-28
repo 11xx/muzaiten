@@ -51,6 +51,7 @@ private slots:
     void refusesUnsafeChoices();
     void detectsReplacementAtSavedPath();
     void refusesMutatedNewSegmentDuringPublication();
+    void pausesAutomaticRetriesOnDeterministicFailure();
 
 private:
     QTemporaryDir m_fixture;
@@ -348,6 +349,77 @@ void RecoveryDirectoryTest::refusesMutatedNewSegmentDuringPublication()
             QCOMPARE(lineage.points.front().kind, CheckpointPointKind::Current);
         }
     }
+}
+
+// Structural checkpoint failures must pause automatic retries so subsequent
+// commits do not re-run failing checkpoints in a tight loop, while explicit
+// retry resumes protection once the destination is repaired.
+void RecoveryDirectoryTest::pausesAutomaticRetriesOnDeterministicFailure()
+{
+    namespace fs = std::filesystem;
+    using namespace muzaiten::musicdata;
+
+    const QDir area(QDir(m_root).filePath(u"deterministic-pause"_s));
+    QVERIFY(QDir().mkpath(area.path()));
+
+    RecoveryFolder recovery(*m_owner, m_profile, nullptr);
+    const auto chosen = recovery.choose(area.path());
+    QVERIFY2(chosen.isEmpty(), qPrintable(chosen));
+    QVERIFY(QTest::qWaitFor([&] { return recovery.status().value(u"current"_s).toBool(); }, 15000));
+
+    const fs::path folder = fs::path(QFile::encodeName(recovery.status().value(u"folder"_s).toString()).constData());
+    fs::path manifestPath;
+    for (const auto &entry : fs::directory_iterator(folder)) {
+        if (!entry.is_directory()) continue;
+        const auto candidate = entry.path() / "current.cbor";
+        if (fs::exists(candidate)) {
+            manifestPath = candidate;
+            break;
+        }
+    }
+    QVERIFY(!manifestPath.empty());
+
+    // Corrupt current.cbor to induce a deterministic RecoveryRequired failure.
+    {
+        std::ofstream corrupt(manifestPath, std::ios::binary | std::ios::trunc);
+        corrupt << "corrupted-manifest";
+    }
+    recovery.retry();
+    QVERIFY(QTest::qWaitFor([&] {
+        const auto s = recovery.status();
+        return !s.value(u"busy"_s).toBool() && !s.value(u"error"_s).toString().isEmpty();
+    }, 15000));
+    QVERIFY(!recovery.status().value(u"current"_s).toBool());
+
+    int busyTransitions = 0;
+    QObject::connect(&recovery, &RecoveryFolder::changed, &recovery, [&] {
+        if (recovery.status().value(u"busy"_s).toBool()) ++busyTransitions;
+    });
+
+    // Advance the store: observe() should report newer work without restarting
+    // the failing checkpoint job automatically.
+    auto body = object();
+    setMember(body, "id", stringValue(TypeId::mint("recording").format()));
+    setMember(body, "title", stringValue("Paused retry check"));
+    AdmitCatalogue batch;
+    batch.records.push_back({RecordKind::Recording, encodeRecord(body)});
+    std::optional<CoreResult<CoreCommandOutcome>> done;
+    auto req = m_owner->submit(m_owner.get(), CoreCommand{"pause-retry-1", std::move(batch), {}},
+        [&](CoreResult<CoreCommandOutcome> reply) { done = std::move(reply); });
+    QVERIFY(req.has_value());
+    QVERIFY(QTest::qWaitFor([&] { return done.has_value(); }, 10000));
+    QVERIFY(done->has_value());
+    QTest::qWait(2600);
+    QCOMPARE(busyTransitions, 0);
+    QVERIFY(recovery.status().value(u"newer"_s).toBool());
+
+    // Removing the corrupt manifest and invoking explicit retry recovers cleanly.
+    std::error_code ec;
+    fs::remove(manifestPath, ec);
+    QVERIFY(!ec);
+    recovery.retry();
+    QVERIFY(QTest::qWaitFor([&] { return recovery.status().value(u"current"_s).toBool(); }, 15000));
+    QVERIFY(recovery.status().value(u"error"_s).toString().isEmpty());
 }
 
 QTEST_GUILESS_MAIN(RecoveryDirectoryTest)

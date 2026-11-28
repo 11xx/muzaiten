@@ -16,6 +16,9 @@
 #include <sys/stat.h>
 #include <tuple>
 #include <unistd.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 namespace muzaiten::domain {
 namespace {
@@ -40,6 +43,17 @@ public:
     ~Descriptor() { if (fd >= 0) ::close(fd); }
     Descriptor(const Descriptor &) = delete;
     int fd;
+};
+
+struct InventoryReleaseGuard {
+    std::unique_ptr<CheckpointInventory> &inventory;
+    ~InventoryReleaseGuard()
+    {
+        inventory.reset();
+#ifdef __GLIBC__
+        ::malloc_trim(0);
+#endif
+    }
 };
 
 [[noreturn]] void ioFailure(std::string_view operation)
@@ -1372,7 +1386,12 @@ CoreResult<DomainRequest> checkpoint(DomainCoordinator &owner, QObject *requeste
                 if (work->mode != CheckpointMode::Compact && work->progress)
                     work->progress(CheckpointPhase::Pinned);
                 work->inventory = std::make_unique<CheckpointInventory>(work->limits.scratchBytes);
-                work->inventory->capture(read, work->outcome.manifest, work->mode, work->limits, work->outcome.metrics, stop);
+                try {
+                    work->inventory->capture(read, work->outcome.manifest, work->mode, work->limits, work->outcome.metrics, stop);
+                } catch (...) {
+                    InventoryReleaseGuard release{work->inventory};
+                    throw;
+                }
             });
         },
         [work, reply = std::move(reply)](CoreResult<PairedCut> cut) {
@@ -1382,8 +1401,8 @@ CoreResult<DomainRequest> checkpoint(DomainCoordinator &owner, QObject *requeste
         },
         [work](const PairedCut &cut, const auto &stop) {
             return result([&] {
+                InventoryReleaseGuard release{work->inventory};
                 writeCheckpoint(*work, cut, stop);
-                work->inventory.reset();
             });
         }, mode == CheckpointMode::Compact ? PairReadAccounting::Timing : PairReadAccounting::WalGrowth);
 }
@@ -1413,8 +1432,13 @@ CoreResult<DomainRequest> exportCheckpointFile(DomainCoordinator &owner, QObject
             return result([&] {
                 work->outcome.manifest.capturedAtMs = now();
                 work->inventory = std::make_unique<CheckpointInventory>(limits.scratchBytes);
-                work->inventory->capture(read, work->outcome.manifest, CheckpointMode::Advance, limits,
-                    work->outcome.metrics, stop);
+                try {
+                    work->inventory->capture(read, work->outcome.manifest, CheckpointMode::Advance, limits,
+                        work->outcome.metrics, stop);
+                } catch (...) {
+                    InventoryReleaseGuard release{work->inventory};
+                    throw;
+                }
             });
         },
         [work, reply = std::move(reply)](CoreResult<PairedCut> cut) {
@@ -1423,6 +1447,7 @@ CoreResult<DomainRequest> exportCheckpointFile(DomainCoordinator &owner, QObject
         },
         [work, limits](const PairedCut &cut, const auto &stop) {
             return result([&] {
+                InventoryReleaseGuard release{work->inventory};
                 auto &out = work->outcome;
                 out.manifest.cut = cut;
                 out.manifest.segments.push_back({TypeId::mint("generation").format(), {}});

@@ -38,6 +38,7 @@ private:
     bool refreshFileVersions();
     void destinationChanged();
     void markDirty(bool immediate = false);
+    void resetFailureBackoff();
     void schedule();
     void start();
     void finish(muzaiten::domain::CoreResult<muzaiten::domain::CheckpointOutcome> result);
@@ -58,7 +59,9 @@ private:
     bool m_exporting = false;
     bool m_cancelled = false;
     bool m_unavailable = false;
+    bool m_pausedOnFailure = false;
     bool m_stopped = false;
+    int m_consecutiveFailures = 0;
     QElapsedTimer m_clock;
     std::optional<qint64> m_firstDirty;
     qint64 m_latestDirty = 0;

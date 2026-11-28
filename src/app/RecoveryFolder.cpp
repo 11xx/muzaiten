@@ -15,6 +15,7 @@
 #include <QUuid>
 
 #include <algorithm>
+#include <array>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -240,6 +241,7 @@ QString RecoveryFolder::choose(const QString &parent)
         m_verified.reset();
         m_error.clear();
         m_cancelled = m_unavailable = false;
+        resetFailureBackoff();
         watchDestination();
         markDirty(true);
         emit changed();
@@ -262,6 +264,7 @@ QString RecoveryFolder::decline()
     m_firstDirty.reset();
     m_error.clear();
     m_cancelled = m_unavailable = false;
+    resetFailureBackoff();
     m_timer.stop();
     watchDestination();
     emit changed();
@@ -355,6 +358,7 @@ void RecoveryFolder::destinationChanged()
         m_verified.reset();
         m_unavailable = false;
         m_error.clear();
+        resetFailureBackoff();
         markDirty(true);
         emit changed();
     } else {
@@ -373,7 +377,7 @@ void RecoveryFolder::prepareForSleep(bool sleeping)
 {
     if (sleeping || m_stopped || pathOf(m_choice).isEmpty()) return;
     destinationChanged();
-    if (!m_unavailable && !current() && !m_cancelled) markDirty(true);
+    if (!m_unavailable && !current() && !m_cancelled && !m_pausedOnFailure) markDirty(true);
 }
 
 bool RecoveryFolder::current() const
@@ -387,8 +391,15 @@ void RecoveryFolder::observe(const Cut &cut)
     const auto hadNewer = m_live && !meetsCut(m_lastPoint, *m_live);
     m_live = cut;
     if (pathOf(m_choice).isEmpty() || m_stopped) return;
-    if (!current()) markDirty();
+    if (!current() && !m_pausedOnFailure) markDirty();
     if (wasCurrent != current() || hadNewer != !meetsCut(m_lastPoint, cut)) emit changed();
+}
+
+void RecoveryFolder::resetFailureBackoff()
+{
+    m_consecutiveFailures = 0;
+    m_pausedOnFailure = false;
+    m_retryAfter = 0;
 }
 
 void RecoveryFolder::markDirty(bool immediate)
@@ -405,7 +416,7 @@ void RecoveryFolder::markDirty(bool immediate)
 
 void RecoveryFolder::schedule()
 {
-    if (m_stopped || m_job || m_unavailable || !m_firstDirty) return;
+    if (m_stopped || m_job || m_unavailable || m_pausedOnFailure || !m_firstDirty) return;
     const auto deadline = std::max(m_retryAfter, std::min(m_latestDirty + quietMs, *m_firstDirty + maximumDelayMs));
     m_timer.start(static_cast<int>(std::max<qint64>(0, deadline - m_clock.elapsed())));
 }
@@ -439,18 +450,20 @@ void RecoveryFolder::finish(CoreResult<CheckpointOutcome> result)
 {
     m_job.reset();
     if (m_stopped) return;
+    bool modifiedAfterVerify = false;
     if (result) {
         m_fileVersions.clear();
         for (const auto &[file, version] : result->verifiedFiles) m_fileVersions.emplace(file, version);
         watchDestination();
         if (refreshFileVersions()) {
+            modifiedAfterVerify = true;
             result = std::unexpected(CoreError{CoreErrorCode::RecoveryRequired, "Checkpoint files changed after verification"});
             m_verified.reset();
             watchDestination();
-            markDirty();
         }
     }
     if (result) {
+        resetFailureBackoff();
         m_verified = result->manifest.cut;
         m_lastPoint = pointStatus(result->manifest);
         m_choice.insert(u"last"_s, m_lastPoint);
@@ -458,13 +471,38 @@ void RecoveryFolder::finish(CoreResult<CheckpointOutcome> result)
         if (current()) m_firstDirty.reset();
         else if (!m_firstDirty) markDirty();
     } else {
-        if (result.error().code == CoreErrorCode::RecoveryRequired) m_verified.reset();
-        m_cancelled = result.error().code == CoreErrorCode::Cancelled && !m_unavailable;
+        const auto code = result.error().code;
+        if (code == CoreErrorCode::RecoveryRequired) m_verified.reset();
+        m_cancelled = code == CoreErrorCode::Cancelled && !m_unavailable;
         if (!m_cancelled && !m_unavailable) m_error = QString::fromStdString(result.error().detail);
-        m_retryAfter = m_clock.elapsed() + retryDelayMs;
-        if (m_cancelled) m_firstDirty.reset();
-        // Another paired reader can briefly occupy the only read lane.
-        if (result.error().code == CoreErrorCode::Busy && !m_firstDirty) markDirty();
+        if (m_cancelled) {
+            m_firstDirty.reset();
+        } else if (code == CoreErrorCode::Busy) {
+            // Another paired reader can briefly occupy the only read lane.
+            ++m_consecutiveFailures;
+            const int shift = std::min(m_consecutiveFailures - 1, 3);
+            m_retryAfter = m_clock.elapsed() + (retryDelayMs << shift);
+            if (!m_firstDirty) markDirty();
+        } else if (modifiedAfterVerify || code == CoreErrorCode::ResourceRefused || code == CoreErrorCode::Storage) {
+            // Transient resource pressure or post-verification modification uses
+            // bounded exponential backoff before pausing automatic retries.
+            ++m_consecutiveFailures;
+            static constexpr std::array<qint64, 3> backoffMs{60000, 300000, 1800000};
+            if (m_consecutiveFailures <= static_cast<int>(backoffMs.size())) {
+                m_retryAfter = m_clock.elapsed() + backoffMs[static_cast<std::size_t>(m_consecutiveFailures - 1)];
+                if (modifiedAfterVerify && !m_firstDirty) markDirty();
+            } else {
+                m_pausedOnFailure = true;
+                m_firstDirty.reset();
+                m_timer.stop();
+            }
+        } else {
+            // Deterministic structural failures repeat identically until the
+            // destination changes or the user explicitly requests a retry.
+            m_pausedOnFailure = true;
+            m_firstDirty.reset();
+            m_timer.stop();
+        }
     }
     emit changed();
     schedule();
@@ -474,6 +512,7 @@ void RecoveryFolder::retry()
 {
     if (m_stopped || m_job || pathOf(m_choice).isEmpty()) return;
     m_cancelled = false;
+    resetFailureBackoff();
     m_verified.reset();
     destinationChanged();
     if (!m_unavailable) markDirty(true);

@@ -6,6 +6,7 @@
 #include "musicdata/TransformRecords.h"
 
 #include <map>
+#include <memory>
 #include <set>
 
 class QJsonObject;
@@ -81,6 +82,7 @@ class CheckpointInventory final : public musicdata::RecordVisitor {
 public:
     enum Side : RowId { Held, Previous };
     explicit CheckpointInventory(std::uint64_t budget);
+    ~CheckpointInventory() override;
 
     void capture(const PairedRead &read, CheckpointManifest &manifest, CheckpointMode mode, const CheckpointLimits &limits,
         CheckpointMetrics &metrics, const std::function<bool()> &cancelled);
@@ -104,6 +106,9 @@ public:
     bool compareAdvance(const std::function<bool()> &cancelled);
 
 private:
+    enum class ConflictPolicy { FailIfDifferent, MergeImmutable, Overwrite };
+    void upsertFact(Side side, musicdata::RecordKind kind, std::string_view key, std::string_view ext,
+        musicdata::ByteView raw, ConflictPolicy policy);
     void shared(Side side, musicdata::RecordKind kind, const musicdata::Value &body, musicdata::ByteView raw);
     void section(Side side, std::string_view playlist, musicdata::RecordKind kind, RowId seq,
         std::string_view order, musicdata::ByteView raw);
@@ -117,6 +122,18 @@ private:
     void collectTrust(const Database &core, const std::function<void()> &check);
 
     Database db;
+    std::unique_ptr<Query> stmtInsertFactIgnore;
+    std::unique_ptr<Query> stmtSelectFactRaw;
+    std::unique_ptr<Query> stmtUpdateFactRaw;
+    std::unique_ptr<Query> stmtInsertSection;
+    std::unique_ptr<Query> stmtInsertFactSectionSubject;
+    std::unique_ptr<Query> stmtInsertListenPlace;
+    std::unique_ptr<Query> stmtInsertExtTarget;
+    std::unique_ptr<Query> stmtInsertPrevPlace;
+    std::unique_ptr<Query> stmtInsertPrevSectionTarget;
+    std::unique_ptr<Query> stmtInsertPrevTrack;
+    std::unique_ptr<Query> stmtInsertInventory;
+    musicdata::Bytes rawBuf;
     std::string previousSection;
     std::map<std::string, std::string> previousSectionKinds;
     std::set<std::string> previousSegmentArchiveManifests;

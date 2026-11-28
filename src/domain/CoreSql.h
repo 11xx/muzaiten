@@ -95,7 +95,9 @@ public:
 
     void bindText(int index, std::string_view value) { bind(index, value); }
     void bindInteger(int index, RowId value) { bind(index, value); }
+    void bindBytes(int index, musicdata::ByteView value) { bind(index, value); }
     void reset() { db.check(sqlite3_reset(statement.get())); }
+    int changes() const { return sqlite3_changes(db.get()); }
 
     bool next()
     {

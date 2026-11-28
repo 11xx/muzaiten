@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Performance
+
+- Replaced random-key `WITHOUT ROWID` scratch tables in `CheckpointInventory`
+  with sequential `ROWID` payload storage, scaled SQLite scratch page cache,
+  reusable prepared statements, canonical `Evidence` / `Annotation` / `Link`
+  fast paths, and immediate scratch release with glibc arena trimming after
+  checkpoint capture and publication.
+- Added bounded exponential backoff and automatic retry pausing for persistent
+  or structural `RecoveryFolder` checkpoint failures so failing automatic
+  checkpoints do not loop on every commit or track listen.
+
 ### Added
 
 - A confirmed migration selects the existing installation’s Core and History for
