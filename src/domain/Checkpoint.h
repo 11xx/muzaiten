@@ -31,12 +31,12 @@ enum class CheckpointPhase { Pinned, BeforeSegment, SegmentDurable, BeforeManife
 using CheckpointProgress = std::function<void(CheckpointPhase)>;
 
 struct CheckpointLimits {
-    std::chrono::milliseconds pinnedTime = std::chrono::seconds(60);
-    std::uint64_t walGrowthBytes = 128ULL << 20;
-    std::uint64_t scratchBytes = 2ULL << 30;
-    std::uint64_t decodedBytes = 2ULL << 30;
-    std::uint64_t serializedBytes = 512ULL << 20;
-    std::size_t verifierBytes = 1280ULL << 20;
+    std::chrono::milliseconds pinnedTime = std::chrono::seconds(180);
+    std::uint64_t walGrowthBytes = 512ULL << 20;
+    std::uint64_t scratchBytes = 8ULL << 30;
+    std::uint64_t decodedBytes = 8ULL << 30;
+    std::uint64_t serializedBytes = 2ULL << 30;
+    std::size_t verifierBytes = 2048ULL << 20;
 };
 
 struct CheckpointMetrics {

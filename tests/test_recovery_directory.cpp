@@ -52,6 +52,7 @@ private slots:
     void detectsReplacementAtSavedPath();
     void refusesMutatedNewSegmentDuringPublication();
     void pausesAutomaticRetriesOnDeterministicFailure();
+    void rollsOverSixteenSegmentsAndCleansScratch();
 
 private:
     QTemporaryDir m_fixture;
@@ -420,6 +421,59 @@ void RecoveryDirectoryTest::pausesAutomaticRetriesOnDeterministicFailure()
     recovery.retry();
     QVERIFY(QTest::qWaitFor([&] { return recovery.status().value(u"current"_s).toBool(); }, 15000));
     QVERIFY(recovery.status().value(u"error"_s).toString().isEmpty());
+}
+
+// Rolling over a 16-segment chain must succeed via content-addressed scratch
+// storage under XDG_CACHE_HOME without leaving stray scratch files behind.
+void RecoveryDirectoryTest::rollsOverSixteenSegmentsAndCleansScratch()
+{
+    namespace fs = std::filesystem;
+    using namespace muzaiten::musicdata;
+
+    const QDir area(QDir(m_root).filePath(u"rollover-16"_s));
+    QVERIFY(QDir().mkpath(area.path()));
+    const fs::path folder = fs::path(QFile::encodeName(area.filePath(u"recovery"_s)).constData());
+    QCOMPARE(::mkdir(folder.c_str(), 0700), 0);
+
+    for (int i = 0; i < 17; ++i) {
+        auto body = object();
+        setMember(body, "id", stringValue(TypeId::mint("recording").format()));
+        setMember(body, "title", stringValue("Rollover track " + std::to_string(i)));
+        AdmitCatalogue batch;
+        batch.records.push_back({RecordKind::Recording, encodeRecord(body)});
+        std::optional<CoreResult<CoreCommandOutcome>> committed;
+        auto req = m_owner->submit(m_owner.get(), CoreCommand{
+            "rollover-16-" + std::to_string(i), std::move(batch), {}
+        }, [&](CoreResult<CoreCommandOutcome> reply) { committed = std::move(reply); });
+        QVERIFY2(req.has_value(), req ? "" : req.error().detail.c_str());
+        QVERIFY(QTest::qWaitFor([&] { return committed.has_value(); }, 10000));
+        QVERIFY2(committed->has_value(), *committed ? "" : committed->error().detail.c_str());
+
+        std::optional<CoreResult<CheckpointOutcome>> done;
+        auto cp = checkpoint(*m_owner, m_owner.get(), folder, CheckpointMode::Rollover,
+            [&](CoreResult<CheckpointOutcome> reply) { done = std::move(reply); });
+        QVERIFY2(cp.has_value(), cp ? "" : cp.error().detail.c_str());
+        QVERIFY(QTest::qWaitFor([&] { return done.has_value(); }, 20000));
+        QVERIFY2(done->has_value(), *done ? "" : done->error().detail.c_str());
+        if (i == 16) {
+            QCOMPARE((*done)->manifest.segments.size(), std::size_t(1));
+        }
+    }
+
+    const fs::path scratchDir = fs::path(QFile::encodeName(QDir(m_root).filePath(u"XDG_CACHE_HOME"_s)).constData())
+        / "muzaiten" / "checkpoint-scratch";
+    QVERIFY(fs::is_directory(scratchDir));
+    int remaining = 0;
+    for (const auto &entry : fs::directory_iterator(scratchDir)) {
+        Q_UNUSED(entry);
+        ++remaining;
+    }
+    QCOMPARE(remaining, 0);
+
+    const auto scan = discoverCheckpoints(folder);
+    QVERIFY2(scan.has_value(), scan ? "" : scan.error().detail.c_str());
+    QCOMPARE(scan->lineages.size(), std::size_t(1));
+    QCOMPARE(scan->lineages.front().current, CheckpointRecoveryLineage::Current::Verified);
 }
 
 QTEST_GUILESS_MAIN(RecoveryDirectoryTest)

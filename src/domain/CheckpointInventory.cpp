@@ -15,8 +15,12 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
+#include <fcntl.h>
 #include <map>
 #include <set>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace muzaiten::domain::detail {
 namespace {
@@ -249,6 +253,59 @@ RowId integerField(const Value &map, std::string_view key, CoreErrorCode errorCo
     if (const auto *n = get<Negative>(entry); n && n->argument <= static_cast<std::uint64_t>(INT64_MAX))
         return -1 - static_cast<RowId>(n->argument);
     fail(errorCode, "Invalid checkpoint recovery integer");
+}
+
+RowId factBlobHash(ByteView raw)
+{
+    std::uint64_t hash = 14695981039346656037ULL ^ static_cast<std::uint64_t>(raw.size());
+    for (const std::uint8_t byte : raw) {
+        hash ^= byte;
+        hash *= 1099511628211ULL;
+    }
+    hash ^= hash >> 33;
+    hash *= 0xff51afd7ed558ccdULL;
+    hash ^= hash >> 33;
+    return static_cast<RowId>(hash);
+}
+
+Database openCheckpointScratch(std::filesystem::path &outPath)
+{
+    namespace fs = std::filesystem;
+    outPath.clear();
+    fs::path cacheBase;
+    if (const char *xdg = std::getenv("XDG_CACHE_HOME"); xdg && xdg[0] == '/') {
+        cacheBase = fs::path(xdg);
+    } else if (const char *home = std::getenv("HOME"); home && home[0] == '/') {
+        cacheBase = fs::path(home) / ".cache";
+    }
+    if (!cacheBase.empty()) {
+        std::error_code ec;
+        const fs::path scratchDir = cacheBase / "muzaiten" / "checkpoint-scratch";
+        fs::create_directories(scratchDir, ec);
+        if (!ec) {
+            (void)::chmod((cacheBase / "muzaiten").c_str(), 0700);
+            (void)::chmod(scratchDir.c_str(), 0700);
+            struct stat st{};
+            if (::lstat(scratchDir.c_str(), &st) == 0 && S_ISDIR(st.st_mode)
+                && st.st_uid == ::geteuid() && !(st.st_mode & 077)) {
+                std::string tmpl = (scratchDir / "scratch-XXXXXX").string();
+                const int fd = ::mkostemp(tmpl.data(), O_CLOEXEC);
+                if (fd >= 0) {
+                    (void)::fchmod(fd, 0600);
+                    ::close(fd);
+                    try {
+                        fs::path candidate(tmpl);
+                        Database opened(candidate, true, false, CacheProfile::TransientReader);
+                        outPath = std::move(candidate);
+                        return opened;
+                    } catch (...) {
+                        ::unlink(tmpl.c_str());
+                    }
+                }
+            }
+        }
+    }
+    return Database();
 }
 
 } // namespace
@@ -724,6 +781,7 @@ std::vector<ProtectedHistoricalSection> collectProtectedHistoricalSections(const
 }
 
 CheckpointInventory::CheckpointInventory(std::uint64_t budget)
+    : db(openCheckpointScratch(scratchFile))
 {
     if (budget < 64 * 1024) fail(CoreErrorCode::ResourceRefused, "Checkpoint scratch limit is too small");
     const auto cacheKiB = std::clamp<std::uint64_t>(budget / 4096, 2048, 65536);
@@ -732,9 +790,11 @@ CheckpointInventory::CheckpointInventory(std::uint64_t budget)
     const auto pages = budget / pragma(db, "PRAGMA page_size");
     db.exec(("PRAGMA max_page_count=" + std::to_string(pages)).c_str());
     db.exec(R"(
-        CREATE TABLE fact(side INTEGER, kind INTEGER, key TEXT, ext TEXT NOT NULL, raw BLOB NOT NULL,
-            UNIQUE(side,kind,key));
-        CREATE INDEX extension_order ON fact(side,ext,raw) WHERE kind=17;
+        CREATE TABLE fact_blob(blob_id INTEGER PRIMARY KEY, hash INTEGER NOT NULL, raw BLOB NOT NULL);
+        CREATE INDEX fact_blob_hash ON fact_blob(hash);
+        CREATE TABLE fact(side INTEGER NOT NULL, kind INTEGER NOT NULL, key TEXT NOT NULL,
+            ext TEXT NOT NULL, blob_id INTEGER NOT NULL, PRIMARY KEY(side,kind,key)) WITHOUT ROWID;
+        CREATE INDEX extension_order ON fact(side,ext,blob_id) WHERE kind=17;
         CREATE TABLE section(side INTEGER, id TEXT, kind INTEGER, seq INTEGER, pos TEXT, raw BLOB NOT NULL,
             UNIQUE(side,id,kind,seq,pos));
         CREATE TABLE archive_state(side INTEGER NOT NULL, playlist TEXT NOT NULL, retired INTEGER NOT NULL,
@@ -792,12 +852,16 @@ CheckpointInventory::CheckpointInventory(std::uint64_t budget)
             body BLOB NOT NULL, raw BLOB NOT NULL);
         CREATE TABLE prev_track(id TEXT PRIMARY KEY) WITHOUT ROWID;
     )");
+    stmtFindFactBlob = std::make_unique<Query>(db,
+        "SELECT blob_id,raw FROM fact_blob WHERE hash=?1");
+    stmtInsertFactBlob = std::make_unique<Query>(db,
+        "INSERT INTO fact_blob(hash,raw) VALUES(?1,?2)");
     stmtInsertFactIgnore = std::make_unique<Query>(db,
-        "INSERT OR IGNORE INTO fact(side,kind,key,ext,raw) VALUES(?1,?2,?3,?4,?5)");
+        "INSERT OR IGNORE INTO fact(side,kind,key,ext,blob_id) VALUES(?1,?2,?3,?4,?5)");
     stmtSelectFactRaw = std::make_unique<Query>(db,
-        "SELECT raw FROM fact WHERE side=?1 AND kind=?2 AND key=?3");
+        "SELECT f.blob_id,b.raw FROM fact f JOIN fact_blob b ON b.blob_id=f.blob_id WHERE f.side=?1 AND f.kind=?2 AND f.key=?3");
     stmtUpdateFactRaw = std::make_unique<Query>(db,
-        "UPDATE fact SET raw=?1 WHERE side=?2 AND kind=?3 AND key=?4");
+        "UPDATE fact SET blob_id=?1 WHERE side=?2 AND kind=?3 AND key=?4");
     stmtInsertSection = std::make_unique<Query>(db,
         "INSERT INTO section(side,id,kind,seq,pos,raw) VALUES(?1,?2,?3,?4,?5,?6)");
     stmtInsertFactSectionSubject = std::make_unique<Query>(db,
@@ -830,20 +894,48 @@ CheckpointInventory::~CheckpointInventory()
     stmtUpdateFactRaw.reset();
     stmtSelectFactRaw.reset();
     stmtInsertFactIgnore.reset();
+    stmtInsertFactBlob.reset();
+    stmtFindFactBlob.reset();
     if (db.get()) sqlite3_exec(db.get(), "PRAGMA shrink_memory", nullptr, nullptr, nullptr);
+    db.close();
+    if (!scratchFile.empty()) {
+        ::unlink(scratchFile.c_str());
+        ::unlink((scratchFile.native() + "-journal").c_str());
+        ::unlink((scratchFile.native() + "-wal").c_str());
+        ::unlink((scratchFile.native() + "-shm").c_str());
+    }
+}
+
+RowId CheckpointInventory::internFactBlob(ByteView raw)
+{
+    const RowId hash = factBlobHash(raw);
+    {
+        QueryResetGuard guard{*stmtFindFactBlob};
+        stmtFindFactBlob->bindInteger(1, hash);
+        while (stmtFindFactBlob->next()) {
+            if (std::ranges::equal(stmtFindFactBlob->bytes(1), raw))
+                return stmtFindFactBlob->integer(0);
+        }
+    }
+    QueryResetGuard guard{*stmtInsertFactBlob};
+    stmtInsertFactBlob->bindInteger(1, hash);
+    stmtInsertFactBlob->bindBytes(2, raw);
+    if (stmtInsertFactBlob->next()) fail(CoreErrorCode::Storage, "Unexpected result from domain store write");
+    return db.inserted();
 }
 
 void CheckpointInventory::upsertFact(Side side, RecordKind kind, std::string_view key, std::string_view ext,
     ByteView raw, ConflictPolicy policy)
 {
     const auto kindRank = rank(kind);
+    const RowId incomingBlob = internFactBlob(raw);
     {
         QueryResetGuard guard{*stmtInsertFactIgnore};
         stmtInsertFactIgnore->bindInteger(1, side);
         stmtInsertFactIgnore->bindInteger(2, kindRank);
         stmtInsertFactIgnore->bindText(3, key);
         stmtInsertFactIgnore->bindText(4, ext);
-        stmtInsertFactIgnore->bindBytes(5, raw);
+        stmtInsertFactIgnore->bindInteger(5, incomingBlob);
         if (stmtInsertFactIgnore->next()) fail(CoreErrorCode::Storage, "Unexpected result from domain store write");
         if (stmtInsertFactIgnore->changes() > 0) return;
     }
@@ -857,29 +949,29 @@ void CheckpointInventory::upsertFact(Side side, RecordKind kind, std::string_vie
         stmtSelectFactRaw->bindText(3, key);
         if (!stmtSelectFactRaw->next())
             fail(CoreErrorCode::Storage, "Conflicting checkpoint fact row disappeared");
-        const auto existing = stmtSelectFactRaw->bytes(0);
-        identical = std::ranges::equal(existing, raw);
-        if (!identical && policy == ConflictPolicy::MergeImmutable)
+        identical = stmtSelectFactRaw->integer(0) == incomingBlob;
+        if (!identical && policy == ConflictPolicy::MergeImmutable) {
+            const auto existing = stmtSelectFactRaw->bytes(1);
             priorBytes.assign(existing.begin(), existing.end());
+        }
     }
     if (identical) return;
 
     if (policy == ConflictPolicy::FailIfDifferent)
         fail(CoreErrorCode::Rejected, "Core and History disagree about the same holding");
 
-    Bytes merged;
-    ByteView replacement = raw;
+    RowId replacementBlob = incomingBlob;
     if (policy == ConflictPolicy::MergeImmutable) {
         auto earlier = decodeRecord(priorBytes);
         auto incoming = decodeRecord(raw);
         auto &held = *editMember(earlier, recordName(kind));
         auto &next = *editMember(incoming, recordName(kind));
         joinImmutableRecord(kind, held, next);
-        merged = encodeNamed(kind, held);
-        replacement = merged;
+        const auto merged = encodeNamed(kind, held);
+        replacementBlob = internFactBlob(merged);
     }
     QueryResetGuard guard{*stmtUpdateFactRaw};
-    stmtUpdateFactRaw->bindBytes(1, replacement);
+    stmtUpdateFactRaw->bindInteger(1, replacementBlob);
     stmtUpdateFactRaw->bindInteger(2, side);
     stmtUpdateFactRaw->bindInteger(3, kindRank);
     stmtUpdateFactRaw->bindText(4, key);
@@ -2285,10 +2377,12 @@ void CheckpointInventory::placeListenWitnesses(const std::function<bool()> &canc
     Transaction tx(db);
     const bool hasPriorFallbacks = Query(db, R"(SELECT 1 FROM fact WHERE side=1 AND kind=17
         AND ext='org.muzaiten.recovery-listen-occurrence/1' LIMIT 1)").next();
-    Query rows(db, R"(SELECT link.id,link.place,cur.raw,old.raw,p.id
+    Query rows(db, R"(SELECT link.id,link.place,curb.raw,oldb.raw,p.id
         FROM listen_place link
         LEFT JOIN fact cur ON cur.side=0 AND cur.kind=?1 AND cur.key=link.id
+        LEFT JOIN fact_blob curb ON curb.blob_id=cur.blob_id
         LEFT JOIN fact old ON old.side=1 AND old.kind=?1 AND old.key=link.id
+        LEFT JOIN fact_blob oldb ON oldb.blob_id=old.blob_id
         LEFT JOIN (SELECT id FROM held_place UNION SELECT id FROM prev_place) p ON p.id=link.place
         ORDER BY link.id)", rank(Listen));
     while (rows.next()) {
@@ -2330,12 +2424,13 @@ void CheckpointInventory::placeListenWitnesses(const std::function<bool()> &canc
         if (marked(priorPlace)) setMember(listen, "occurrence", std::move(*priorPlace));
         else if (!marked(curPlace)) eraseMember(listen, "occurrence");
         const auto raw = encodeNamed(Listen, listen);
-        write(db, "UPDATE fact SET raw=?1 WHERE side=0 AND kind=?2 AND key=?3", ByteView(raw), rank(Listen), id);
+        write(db, "UPDATE fact SET blob_id=?1 WHERE side=0 AND kind=?2 AND key=?3", internFactBlob(raw), rank(Listen), id);
     }
     {
         std::map<std::string, std::string> emittedWitnesses;
-        Query emitted(db, R"(SELECT raw FROM fact WHERE side=0 AND kind=17
-            AND ext='org.muzaiten.recovery-listen-occurrence/1')");
+        Query emitted(db, R"(SELECT b.raw FROM fact f JOIN fact_blob b ON b.blob_id=f.blob_id
+            WHERE f.side=0 AND f.kind=17
+            AND f.ext='org.muzaiten.recovery-listen-occurrence/1')");
         while (emitted.next()) {
             cancel(cancelled);
             const auto wrapped = decodeRecord(emitted.bytes(0));
@@ -2343,7 +2438,8 @@ void CheckpointInventory::placeListenWitnesses(const std::function<bool()> &canc
             if (!extBody)
                 fail(CoreErrorCode::RecoveryRequired, "Invalid recovery occurrence witness");
             const auto [listenId, occId] = validateListenOccurrenceWitness(*extBody, CoreErrorCode::RecoveryRequired);
-            Query listenRow(db, "SELECT raw FROM fact WHERE side=0 AND kind=?1 AND key=?2",
+            Query listenRow(db, R"(SELECT b.raw FROM fact f JOIN fact_blob b ON b.blob_id=f.blob_id
+                WHERE f.side=0 AND f.kind=?1 AND f.key=?2)",
                 rank(Listen), listenId);
             if (!listenRow.next())
                 fail(CoreErrorCode::RecoveryRequired, "A recovery occurrence witness has no held listen");
@@ -2440,7 +2536,7 @@ bool CheckpointInventory::compareAdvance(const std::function<bool()> &cancelled)
 
     return archiveChanged || Query(db, "SELECT 1 FROM changed LIMIT 1").next() || Query(db, R"(
         SELECT 1 FROM fact cur WHERE cur.side=0 AND NOT EXISTS
-        (SELECT 1 FROM fact old WHERE old.side=1 AND old.kind=cur.kind AND old.key=cur.key AND old.raw=cur.raw)
+        (SELECT 1 FROM fact old WHERE old.side=1 AND old.kind=cur.kind AND old.key=cur.key AND old.blob_id=cur.blob_id)
         LIMIT 1)").next();
 }
 
@@ -2467,14 +2563,16 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
 {
     // All shared ordering is by primary key or the partial extension index.
     // Section rows use their own current/former and revision coordinates.
-    constexpr auto sharedRows = R"(SELECT cur.kind,cur.raw FROM fact cur
+    constexpr auto sharedRows = R"(SELECT cur.kind,b.raw FROM fact cur
+        JOIN fact_blob b ON b.blob_id=cur.blob_id
         WHERE cur.side=?1 AND cur.kind<17 AND (NOT ?2 OR NOT EXISTS
-            (SELECT 1 FROM fact old WHERE old.side=1 AND old.kind=cur.kind AND old.key=cur.key AND old.raw=cur.raw))
+            (SELECT 1 FROM fact old WHERE old.side=1 AND old.kind=cur.kind AND old.key=cur.key AND old.blob_id=cur.blob_id))
         ORDER BY cur.kind,cur.key)";
     constexpr auto extensions = R"(SELECT kind,raw FROM (
-        SELECT cur.kind AS kind,cur.ext AS ext,cur.raw AS raw FROM fact cur
+        SELECT cur.kind AS kind,cur.ext AS ext,b.raw AS raw FROM fact cur
+            JOIN fact_blob b ON b.blob_id=cur.blob_id
             WHERE cur.side=?1 AND cur.kind=17 AND (NOT ?2 OR NOT EXISTS
-                (SELECT 1 FROM fact old WHERE old.side=1 AND old.kind=cur.kind AND old.key=cur.key AND old.raw=cur.raw))
+                (SELECT 1 FROM fact old WHERE old.side=1 AND old.kind=cur.kind AND old.key=cur.key AND old.blob_id=cur.blob_id))
         UNION ALL
         SELECT 17 AS kind,ext,raw FROM emit_archive_ext
     ) ORDER BY ext,raw)";
@@ -2509,7 +2607,8 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
         if (side == Held) {
             db.exec(R"(INSERT OR IGNORE INTO emit_archive_ext
                 SELECT r.ext,r.raw FROM rollover_historical_ext r
-                WHERE NOT EXISTS(SELECT 1 FROM fact cur WHERE cur.side=0 AND cur.kind=17 AND cur.raw=r.raw))");
+                WHERE NOT EXISTS(SELECT 1 FROM fact cur JOIN fact_blob b ON b.blob_id=cur.blob_id
+                    WHERE cur.side=0 AND cur.kind=17 AND b.raw=r.raw))");
             Query states(db, "SELECT playlist,retired,count,snapshot FROM archive_state WHERE side=0 ORDER BY playlist");
             while (states.next()) {
                 cancel(cancelled);
@@ -2632,7 +2731,7 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
             std::vector<std::pair<std::string, std::string>> prevListenWitnesses;
 
             {
-                Query listens(db, "SELECT raw FROM fact WHERE side=1 AND kind=?1", rank(Listen));
+                Query listens(db, "SELECT b.raw FROM fact f JOIN fact_blob b ON b.blob_id=f.blob_id WHERE f.side=1 AND f.kind=?1", rank(Listen));
                 while (listens.next()) {
                     checkCancel();
                     const auto wrapped = decodeRecord(listens.bytes(0));
@@ -2641,7 +2740,7 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
                             prevReferencedTargets.emplace(occ);
                     }
                 }
-                Query exts(db, "SELECT ext,raw FROM fact WHERE side=1 AND kind=17");
+                Query exts(db, "SELECT f.ext,b.raw FROM fact f JOIN fact_blob b ON b.blob_id=f.blob_id WHERE f.side=1 AND f.kind=17");
                 while (exts.next()) {
                     checkCancel();
                     const auto extKind = std::string(exts.text(0));
@@ -2927,7 +3026,7 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
             }
             {
                 std::vector<std::pair<RowId, std::string>> staleAssertions;
-                Query assertions(db, "SELECT kind,key,raw FROM fact WHERE side=1 AND kind IN (?1,?2)",
+                Query assertions(db, "SELECT f.kind,f.key,b.raw FROM fact f JOIN fact_blob b ON b.blob_id=f.blob_id WHERE f.side=1 AND f.kind IN (?1,?2)",
                     rank(Evidence), rank(Annotation));
                 while (assertions.next()) {
                     checkCancel();
@@ -3197,7 +3296,7 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
                 std::map<std::string, std::string> checkedListenWitnesses;
                 for (const auto &[listenId, occId] : prevListenWitnesses) {
                     checkCancel();
-                    Query listenRow(db, "SELECT raw FROM fact WHERE side=1 AND kind=?1 AND key=?2",
+                    Query listenRow(db, "SELECT b.raw FROM fact f JOIN fact_blob b ON b.blob_id=f.blob_id WHERE f.side=1 AND f.kind=?1 AND f.key=?2",
                         rank(Listen), listenId);
                     if (!listenRow.next())
                         fail(CoreErrorCode::RecoveryRequired, "Recovery occurrence has no held listen");
@@ -3354,9 +3453,10 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
                 fail(CoreErrorCode::RecoveryRequired,
                     "Cannot compact checkpoint losslessly. An extension targets a section record absent from the checkpoint");
         }
-        constexpr auto inventoryRows = R"(SELECT cur.kind,cur.raw FROM fact cur
+        constexpr auto inventoryRows = R"(SELECT cur.kind,b.raw FROM fact cur
+            JOIN fact_blob b ON b.blob_id=cur.blob_id
             WHERE cur.side=?1 AND cur.kind IN (?3,?4,?5,?6) AND (NOT ?2 OR NOT EXISTS
-                (SELECT 1 FROM fact old WHERE old.side=1 AND old.kind=cur.kind AND old.key=cur.key AND old.raw=cur.raw))
+                (SELECT 1 FROM fact old WHERE old.side=1 AND old.kind=cur.kind AND old.key=cur.key AND old.blob_id=cur.blob_id))
             ORDER BY cur.kind,cur.key)";
         Query rows(db, inventoryRows, side, delta, rank(History), rank(Annotation), rank(Link), rank(Collection));
         while (rows.next()) {

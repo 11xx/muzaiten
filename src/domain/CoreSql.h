@@ -77,6 +77,7 @@ public:
     sqlite3 *get() const { return handle.get(); }
     void configureWal(bool persistent) const;
     void shrinkMemory() const { if (handle) sqlite3_db_release_memory(handle.get()); }
+    void close() { handle.reset(); }
 
 private:
     std::unique_ptr<sqlite3, decltype(&sqlite3_close_v2)> handle{nullptr, sqlite3_close_v2};

@@ -26,8 +26,16 @@ namespace fs = std::filesystem;
 namespace {
 
 constexpr qint64 quietMs = 2000;
+constexpr qint64 startupDelayMs = 15000;
 constexpr qint64 maximumDelayMs = 60000;
 constexpr qint64 retryDelayMs = 30000;
+
+bool isTransientResourceRefusal(const CoreError &error)
+{
+    if (error.code != CoreErrorCode::ResourceRefused) return false;
+    return error.detail.find("WAL growth") != std::string::npos
+        || error.detail.find("time limit") != std::string::npos;
+}
 
 QString pathOf(const QJsonObject &choice) { return choice.value(u"folder"_s).toString(); }
 
@@ -184,7 +192,13 @@ RecoveryFolder::RecoveryFolder(DomainCoordinator &owner, AppPaths::Profile profi
     watchDestination();
     if (!pathOf(m_choice).isEmpty()) {
         m_owner.observeDurableFrontiers(this, [this](const Cut &cut) { observe(cut); });
-        markDirty(true);
+        // Defer the initial launch check so startup UI and store initialization
+        // do not immediately compete with a background checkpoint rollover.
+        const auto now = m_clock.elapsed();
+        m_firstDirty = now;
+        m_latestDirty = now;
+        m_retryAfter = now + startupDelayMs;
+        schedule();
     }
 }
 
@@ -483,7 +497,8 @@ void RecoveryFolder::finish(CoreResult<CheckpointOutcome> result)
             const int shift = std::min(m_consecutiveFailures - 1, 3);
             m_retryAfter = m_clock.elapsed() + (retryDelayMs << shift);
             if (!m_firstDirty) markDirty();
-        } else if (modifiedAfterVerify || code == CoreErrorCode::ResourceRefused || code == CoreErrorCode::Storage) {
+        } else if (modifiedAfterVerify || isTransientResourceRefusal(result.error())
+            || code == CoreErrorCode::Storage) {
             // Transient resource pressure or post-verification modification uses
             // bounded exponential backoff before pausing automatic retries.
             ++m_consecutiveFailures;
@@ -497,8 +512,8 @@ void RecoveryFolder::finish(CoreResult<CheckpointOutcome> result)
                 m_timer.stop();
             }
         } else {
-            // Deterministic structural failures repeat identically until the
-            // destination changes or the user explicitly requests a retry.
+            // Deterministic structural or budget refusals repeat identically until
+            // the destination changes or the user explicitly requests a retry.
             m_pausedOnFailure = true;
             m_firstDirty.reset();
             m_timer.stop();

@@ -107,6 +107,7 @@ public:
 
 private:
     enum class ConflictPolicy { FailIfDifferent, MergeImmutable, Overwrite };
+    RowId internFactBlob(musicdata::ByteView raw);
     void upsertFact(Side side, musicdata::RecordKind kind, std::string_view key, std::string_view ext,
         musicdata::ByteView raw, ConflictPolicy policy);
     void shared(Side side, musicdata::RecordKind kind, const musicdata::Value &body, musicdata::ByteView raw);
@@ -121,7 +122,10 @@ private:
     void collectRuntime(const Database &history, const std::function<void()> &check);
     void collectTrust(const Database &core, const std::function<void()> &check);
 
+    std::filesystem::path scratchFile;
     Database db;
+    std::unique_ptr<Query> stmtFindFactBlob;
+    std::unique_ptr<Query> stmtInsertFactBlob;
     std::unique_ptr<Query> stmtInsertFactIgnore;
     std::unique_ptr<Query> stmtSelectFactRaw;
     std::unique_ptr<Query> stmtUpdateFactRaw;
