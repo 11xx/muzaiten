@@ -1,5 +1,6 @@
 #include "ui/TrackPropertiesDialog.h"
 
+#include "core/MediaRef.h"
 #include "core/Rating.h"
 
 #include <QDateTime>
@@ -184,11 +185,25 @@ void TrackPropertiesDialog::rebuild()
         {QStringLiteral("Play count"), t.playCount > 0 ? QString::number(t.playCount) : QString()},
     }, textColor, labelColor);
 
-    html += section(QStringLiteral("File"), {
-        {QStringLiteral("Path"), t.path},
-        {QStringLiteral("Size"), humanSize(t.fileSize)},
-        {QStringLiteral("Modified"), humanTimestamp(t.fileMtime)},
-    }, textColor, labelColor);
+    if (isExtensionMedia(t.path)) {
+        const auto ref = MediaRef::fromUri(t.path);
+        const QString webUrl = (ref && ref->extensionId == QLatin1String("org.muzaiten.ytm") && !ref->item.isEmpty())
+            ? QStringLiteral("https://music.youtube.com/watch?v=%1").arg(ref->item)
+            : QString();
+        html += section(QStringLiteral("Source"), {
+            {QStringLiteral("Service"), !t.sourceAttribution.trimmed().isEmpty()
+                 ? t.sourceAttribution.trimmed()
+                 : (ref ? ref->extensionId : QStringLiteral("Extension"))},
+            {QStringLiteral("Item ID"), ref ? ref->item : t.path},
+            {QStringLiteral("Web link"), webUrl},
+        }, textColor, labelColor);
+    } else {
+        html += section(QStringLiteral("File"), {
+            {QStringLiteral("Path"), t.path},
+            {QStringLiteral("Size"), humanSize(t.fileSize)},
+            {QStringLiteral("Modified"), humanTimestamp(t.fileMtime)},
+        }, textColor, labelColor);
+    }
 
     if (!m_extraRows.isEmpty()) {
         html += section(m_extraTitle.isEmpty() ? QStringLiteral("Playlist") : m_extraTitle,

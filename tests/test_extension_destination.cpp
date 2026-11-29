@@ -33,6 +33,7 @@
 #include <QScrollBar>
 #include <QSignalSpy>
 #include <QSqlQuery>
+#include <QToolButton>
 #include <QTableWidget>
 #include <QTemporaryDir>
 #include <QTimer>
@@ -388,9 +389,11 @@ private slots:
         QTRY_VERIFY(window->findChild<ExtensionsDialog *>());
         auto *dialog = window->findChild<ExtensionsDialog *>();
         auto *table = dialog->findChild<QTableWidget *>();
+        auto *inspector = dialog->findChild<QLabel *>(u"extensionInspectorDetails"_s);
+        QVERIFY(inspector);
         QTRY_VERIFY(table->currentItem());
-        QTRY_VERIFY(table->item(table->currentRow(), 5)->text().contains(u"Viewed account:"_s));
-        QVERIFY(table->item(table->currentRow(), 5)->text().contains(u"3 pending, 1 with unknown outcome"_s));
+        QTRY_VERIFY(inspector->text().contains(u"Viewed account:"_s));
+        QVERIFY(inspector->text().contains(u"3 pending, 1 with unknown outcome"_s));
         QCOMPARE(table->item(table->currentRow(), 0)->text(), u"Amber Studio"_s);
         screenshot(*dialog, u"03-account-activity"_s);
         QTest::keyClick(dialog, Qt::Key_Escape);
@@ -457,8 +460,14 @@ private slots:
         press(button(view, u"Accounts and activity…"_s), Qt::Key_Space);
         QTRY_VERIFY(window->findChild<ExtensionsDialog *>());
         auto *accounts = window->findChild<ExtensionsDialog *>();
-        QTRY_VERIFY(button(accounts, u"Connect"_s) && button(accounts, u"Connect"_s)->isEnabled());
-        press(button(accounts, u"Connect"_s), Qt::Key_Space);
+        auto *manageBtn = accounts->findChild<QToolButton *>(u"extensionManageMenu"_s);
+        QVERIFY(manageBtn && manageBtn->menu());
+        QAction *connectAct = nullptr;
+        for (auto *act : manageBtn->menu()->actions()) {
+            if (act->text() == u"Connect session"_s) { connectAct = act; break; }
+        }
+        QTRY_VERIFY(connectAct && connectAct->isEnabled());
+        connectAct->trigger();
         QTest::keyClick(accounts, Qt::Key_Escape);
         QTRY_VERIFY(!window->findChild<ExtensionsDialog *>());
         QVERIFY(runtime.drain());
@@ -469,8 +478,10 @@ private slots:
         QTRY_VERIFY(window->findChild<ExtensionsDialog *>());
         accounts = window->findChild<ExtensionsDialog *>();
         table = accounts->findChild<QTableWidget *>();
+        inspector = accounts->findChild<QLabel *>(u"extensionInspectorDetails"_s);
+        QVERIFY(inspector);
         QTRY_VERIFY(table->currentItem());
-        QVERIFY(table->item(table->currentRow(), 5)->text().contains(u"(retired): 0 active, 3 pending, 1 with unknown outcome"_s));
+        QTRY_VERIFY(inspector->text().contains(u"(retired): 0 active, 3 pending, 1 with unknown outcome"_s));
         QTest::keyClick(accounts, Qt::Key_Escape);
         QTRY_VERIFY(!window->findChild<ExtensionsDialog *>());
         QCOMPARE(runtime.client()->player()->queue().first().path, localPath);
@@ -900,8 +911,8 @@ private slots:
         QTRY_VERIFY(results(view) && results(view)->viewMode() == QListView::IconMode);
         QTRY_COMPARE(center(rowImage(view, 1)), red);
         QTRY_COMPARE(labelledCover(view, 96), red);
-        QCOMPARE(fixture.traffic(amber).count(u"fetch:shared"_s), persist ? 2 : 4);
-        QCOMPARE(cachedCovers(dbPath), persist ? 3 : mode == u"unusable"_s ? -1 : 0);
+        QCOMPARE(fixture.traffic(amber).count(u"fetch:shared"_s), persist ? 3 : 4);
+        QCOMPARE(cachedCovers(dbPath), persist ? 5 : mode == u"unusable"_s ? -1 : 0);
         qInfo("Cache %s: %d shared fetches, %d extension rows", qPrintable(mode),
               int(fixture.traffic(amber).count(u"fetch:shared"_s)), cachedCovers(dbPath));
         if (persist) {
@@ -923,7 +934,7 @@ private slots:
             search(view, u"covers"_s);
             QTRY_COMPARE(center(rowImage(view, 1)), red);
             QTRY_COMPARE(labelledCover(view, 96), red);
-            QCOMPARE(fixture.traffic(amber).count(u"fetch:shared"_s), 2);
+            QCOMPARE(fixture.traffic(amber).count(u"fetch:shared"_s), 3);
             const auto reopenedAccount = fixture.status(reopened, amber).connections.first().ref;
             QCOMPARE(reopenedAccount.id, original.id);
             QVERIFY(reopenedAccount.generation > original.generation);

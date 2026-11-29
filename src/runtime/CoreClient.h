@@ -189,6 +189,9 @@ public:
     void admitLocalFiles(QObject *context, QStringList paths,
         std::function<void(AppCore::LocalFileAdmissionResult)> done,
         std::shared_ptr<const std::atomic_bool> cancelled = {});
+    void admitExtensionTracks(QObject *context, QVector<Track> tracks,
+        std::function<void(AppCore::LocalFileAdmissionResult)> done,
+        std::shared_ptr<const std::atomic_bool> cancelled = {});
     void beginLibraryRootsUpdate(QObject *context, std::function<void(bool)> done);
     void endLibraryRootsUpdate(std::optional<QVector<ScanRoot>> updated = std::nullopt);
     void updateLibraryRoots(LibraryWriter &writer, QVector<ScanRoot> existing, QVector<ScanRoot> updated,
@@ -201,6 +204,14 @@ public:
     void requestPlaybackArtwork(QUuid handle, std::optional<ExtensionArtwork::CachedRendition> cached);
     void closeCatalogueDetail(QUuid route);
     void closeCatalogue(QUuid route);
+    void submitDirectCatalogueAction(QObject *context, ExtensionCatalogue::DirectActionSelection selection,
+                                     std::function<void(QJsonObject)> reply);
+    void approveExtensionUpdate(QObject *context, QString id, QStringList optionalGrants, bool migrateSession,
+                                std::function<void(bool, QString)> done);
+    void listExtensionAccounts(QObject *context, QString id,
+                               std::function<void(Async::Result<QVector<ExtensionAccountEntry>>)> done);
+    void switchExtensionAccount(QObject *context, QString id, QString accountId, QString label, QString handle,
+                                std::function<void(Async::Result<QJsonObject>)> done);
     void showWindow(); void releaseWindow(); void quit();
 signals:
     void scrobbleCredentialsChanged(QString id);

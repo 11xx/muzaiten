@@ -40,6 +40,16 @@ struct ObservationIdentity {
     }
 };
 
+// Canonical profile-scoped observation coordinate for an extension media track
+// (independent of ephemeral connection UUIDs so Core ratings, flags, and local
+// playlists survive extension updates and re-sign-in).
+inline ObservationIdentity mediaTrackIdentity(const QString &extension, const QString &itemKey,
+                                              muzaiten::musicdata::RecordKind recordKind)
+{
+    return {extension, QStringLiteral("media"), {extension, QStringLiteral("recording"), itemKey},
+            SubjectKind::Recording, recordKind};
+}
+
 using ObservationAssignments = QHash<ObservationIdentity, std::string>;
 
 struct ObservationFact {

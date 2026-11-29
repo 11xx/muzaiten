@@ -4,6 +4,7 @@
 
 #include "app/LegacyConversion.h"
 #include "core/AllocatorTuning.h"
+#include "core/MediaRef.h"
 #include "core/ScanReadWitness.h"
 #include "db/AsyncStoreWorker.h"
 #include "db/Database.h"
@@ -12,6 +13,7 @@
 #include "domain/CoreStore.h"
 #include "domain/FilePlacementsSql.h"
 #include "domain/HistoryStore.h"
+#include "extensions/CatalogueObservation.h"
 #include "features/FeatureStore.h"
 #include "musicdata/ReaderRules.h"
 #include "projections/CatalogueCompiler.h"
@@ -1486,6 +1488,39 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                         item.localCatalogue = slot.track.localCatalogue;
                         item.trackPath = slot.track.path;
                         snapshot->tracks.insert(item.occurrenceId, std::move(slot.track));
+                    } else if (item.boundSourceId.startsWith(QLatin1String("listing_"))) {
+                        if (const auto held = core.find(item.boundSourceId.toStdString());
+                            held && *held && !(*held)->body.empty()) {
+                            try {
+                                const auto listingBody = decodeRecord((*held)->body);
+                                const QString service = text(listingBody, "service");
+                                const QString key = text(listingBody, "key");
+                                const QString uri = MediaRef{service, key}.toUri();
+                                if (!uri.isEmpty()) {
+                                    slot.track.path = uri;
+                                    slot.track.title = item.titleSnapshot;
+                                    slot.track.artistName = item.artistSnapshot;
+                                    slot.track.albumTitle = item.albumSnapshot;
+                                    slot.track.durationMs = item.durationMs;
+                                    slot.track.extensionListingId = item.boundSourceId;
+                                    LocalCatalogueIdentity identity;
+                                    identity.recording = item.recordingId;
+                                    identity.observedRecording = item.recordingId;
+                                    identity.canonicalRecording = canonicalId.isEmpty() ? item.recordingId : canonicalId;
+                                    slot.track.localCatalogue = identity;
+                                    item.status = PlaylistItemStatus::Matched;
+                                    item.localCatalogue = std::move(identity);
+                                    item.trackPath = uri;
+                                    snapshot->tracks.insert(item.occurrenceId, std::move(slot.track));
+                                }
+                            } catch (const CodecError &) {}
+                        }
+                        if (item.status != PlaylistItemStatus::Matched) {
+                            LocalCatalogueIdentity identity;
+                            identity.recording = item.recordingId;
+                            identity.canonicalRecording = canonicalId;
+                            item.localCatalogue = std::move(identity);
+                        }
                     } else {
                         LocalCatalogueIdentity identity;
                         identity.recording = item.recordingId;
@@ -1590,8 +1625,16 @@ void LibraryReader::trackFlags(QObject *context, Async::Revision revision, QVect
                 if (cancelled()) return;
                 if (track.path.isEmpty() || resolved.contains(track.path)) continue;
                 checkFlagBudget(value->size() + 1);
-                const auto subject = requireRead(SelectedRadioLibrary::observedRecording(core, track, roots),
+                auto subject = requireRead(SelectedRadioLibrary::observedRecording(core, track, roots),
                     QStringLiteral("track_flags"));
+                if (subject.empty() && isExtensionMedia(track.path)) {
+                    if (const auto ref = MediaRef::fromUri(track.path)) {
+                        const auto obs = requireRead(core.observationIdentity(
+                            ExtensionCatalogue::mediaTrackIdentity(ref->extensionId, ref->item,
+                                muzaiten::musicdata::RecordKind::Recording)), QStringLiteral("track_flags"));
+                        if (obs && !obs->empty()) subject = *obs;
+                    }
+                }
                 auto &flags = (*value)[track.path];
                 if (subject.empty()) continue;
                 flags.neverRadio = requireRead(
@@ -1637,6 +1680,17 @@ void LibraryReader::personalAnnotations(QObject *context, Async::Revision revisi
             auto [core, snapshot] = owned.core.acquire(*path);
             const auto install = requireRead(core.installation());
             auto original = subject.toStdString();
+            if (original.empty() && isExtensionMedia(file.path)) {
+                if (const auto ref = MediaRef::fromUri(file.path)) {
+                    const auto obs = requireRead(core.observationIdentity(
+                        ExtensionCatalogue::mediaTrackIdentity(ref->extensionId, ref->item,
+                            muzaiten::musicdata::RecordKind::Recording)));
+                    if (obs && !obs->empty()) original = *obs;
+                }
+            }
+            if (original.empty() && !file.localFile) {
+                throw AsyncStoreRejection("Extension track has no Core annotations yet");
+            }
             if (original.empty() && file.localFile) {
                 if (file.localFile->adHoc) {
                     const auto capture = requireRead(core.currentFileCapture(file.localFile->id.toStdString()));

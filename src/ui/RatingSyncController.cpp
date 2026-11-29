@@ -720,6 +720,42 @@ void RatingSyncController::presentTrackInternal(const Track &track, bool keepExi
     auto *reader = m_window.m_libraryReader;
     reader->supersede(this, revision);
     if (recordingOf(track).isEmpty() && !track.localFile) {
+        if (isExtensionMedia(track.path)) {
+            reader->personalAnnotations(this, revision, {}, track, [this, track, revision, bar](auto result) {
+                if (revision != m_playerRead || !sameSelection(track, m_window.m_player->currentTrack())) return;
+                if (result.ok()) {
+                    m_presentedSnapshot = *result.value;
+                    applyPresentedControls();
+                    return;
+                }
+                m_presentedSnapshot.reset();
+                PlayerBar::PersonalControls ui{};
+                ui.rating = Rating::unset;
+                ui.ratingDescription = QStringLiteral("Rate this track");
+                ui.preferenceDescription = QStringLiteral("Preference not set");
+                ui.heartAction = QStringLiteral("Like");
+                ui.rate = [this, track](int value) { applyTrackRating(track, value, QStringLiteral("player_bar")); };
+                auto applyPref = [this, track](const QString &pref) {
+                    m_window.m_core->admitExtensionTracks(this, {track},
+                        [this, receiver = QPointer(this), pref](AppCore::LocalFileAdmissionResult admitted) {
+                            if (!receiver || admitted.items.isEmpty() || !admitted.items.front().track) return;
+                            const Track t = *admitted.items.front().track;
+                            const QString rec = recordingOf(t);
+                            if (rec.isEmpty()) return;
+                            enqueueEdit(t, rec, /*isPreference=*/true, /*isRelease=*/false, pref, -1,
+                                QStringLiteral("player_bar"), {}, true);
+                            presentTrackInternal(t, true);
+                        });
+                };
+                ui.heart = [applyPref] { applyPref(QStringLiteral("like")); };
+                ui.preferenceMenu = [applyPref](QMenu &menu) {
+                    menu.addAction(QStringLiteral("Like"), [applyPref] { applyPref(QStringLiteral("like")); });
+                    menu.addAction(QStringLiteral("Dislike"), [applyPref] { applyPref(QStringLiteral("dislike")); });
+                };
+                bar->setPersonalControls(true, std::move(ui));
+            });
+            return;
+        }
         if (!track.path.isEmpty()) {
             PlayerBar::PersonalControls ui{};
             ui.rating = Rating::unset;
@@ -831,12 +867,29 @@ void RatingSyncController::appendPreferenceActions(QMenu &menu, const Track &tra
 
 void RatingSyncController::appendTrackPersonalMenu(QMenu &menu, const Track &track)
 {
-    if (!m_window.m_core->environment().selectedHistory || (recordingOf(track).isEmpty() && !track.localFile)) return;
+    if (!m_window.m_core->environment().selectedHistory
+        || (recordingOf(track).isEmpty() && !track.localFile && !isExtensionMedia(track.path))) return;
     auto *personal = menu.addMenu(QStringLiteral("Rating && preference"));
     personal->addAction(QStringLiteral("Loading Core annotations…"))->setEnabled(false);
     m_window.m_libraryReader->personalAnnotations(personal, 1, recordingOf(track), track, [this, personal, track](auto result) {
         personal->clear();
         if (!result.ok()) {
+            if (isExtensionMedia(track.path)) {
+                auto applyPref = [this, track](const QString &pref) {
+                    m_window.m_core->admitExtensionTracks(this, {track},
+                        [this, receiver = QPointer(this), pref](AppCore::LocalFileAdmissionResult admitted) {
+                            if (!receiver || admitted.items.isEmpty() || !admitted.items.front().track) return;
+                            const Track t = *admitted.items.front().track;
+                            const QString rec = recordingOf(t);
+                            if (rec.isEmpty()) return;
+                            enqueueEdit(t, rec, /*isPreference=*/true, /*isRelease=*/false, pref, -1,
+                                QStringLiteral("track_menu"), {}, true);
+                        });
+                };
+                personal->addAction(QStringLiteral("Like"), this, [applyPref] { applyPref(QStringLiteral("like")); });
+                personal->addAction(QStringLiteral("Dislike"), this, [applyPref] { applyPref(QStringLiteral("dislike")); });
+                return;
+            }
             personal->addAction(QStringLiteral("Core annotations unavailable"))->setEnabled(false);
             return;
         }
@@ -1555,6 +1608,23 @@ void RatingSyncController::applyTrackRating(const Track &track, int rating, cons
     if (m_window.m_core->environment().selectedHistory) {
         if (track.localFile || !recordingOf(track).isEmpty())
             return applyCoreRating(track, recordingOf(track), rating, source);
+        if (isExtensionMedia(track.path)) {
+            m_window.m_core->admitExtensionTracks(this, {track},
+                [this, receiver = QPointer(this), rating, source](AppCore::LocalFileAdmissionResult result) {
+                    if (!receiver) return;
+                    if (!result.error.isEmpty() || result.items.isEmpty() || !result.items.front().track) {
+                        const QString error = !result.error.isEmpty() ? result.error
+                            : (!result.items.isEmpty() && !result.items.front().error.isEmpty()
+                                ? result.items.front().error
+                                : QStringLiteral("Could not admit extension track for Core rating"));
+                        m_window.statusBar()->showMessage(error, 10000);
+                        return;
+                    }
+                    const Track admitted = *result.items.front().track;
+                    applyCoreRating(admitted, recordingOf(admitted), rating, source);
+                });
+            return;
+        }
         if (!track.path.isEmpty() && !isExtensionMedia(track.path) && !track.mpdCatalogue) {
             m_window.m_core->admitLocalFiles(this, {track.path},
                 [this, receiver = QPointer(this), rating, source](AppCore::LocalFileAdmissionResult result) {

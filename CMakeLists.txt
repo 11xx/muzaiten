@@ -337,6 +337,7 @@ set(MUZAITEN_SOURCES
     src/ui/LinkRootsDialog.cpp
     src/ui/ListeningHistoryPanel.cpp
     src/ui/MainWindow.cpp
+    src/ui/NavigationBar.cpp
     src/ui/RecoveryFolderDialog.cpp
     src/ui/CheckpointRestoreDialog.cpp
     src/ui/LegacyAdoptionDialog.cpp
@@ -839,6 +840,7 @@ set(MUZAITEN_UI_APP_SOURCES
     src/ui/ArtistSidebar.cpp
     src/ui/FileExplorerView.cpp
     src/ui/MainWindow.cpp
+    src/ui/NavigationBar.cpp
     src/ui/RecoveryFolderDialog.cpp
     src/ui/CheckpointRestoreDialog.cpp
     src/ui/LegacyAdoptionDialog.cpp

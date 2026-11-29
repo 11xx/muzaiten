@@ -2,6 +2,7 @@
 #include "core/AllocatorTuning.h"
 #include "domain/DomainCoordinator.h"
 #include "domain/HistoryStore.h"
+#include "musicdata/Cbor.h"
 #include "musicdata/TypeId.h"
 #include "scrobble/ScrobbleDeliveryStore.h"
 
@@ -151,7 +152,7 @@ private slots:
         const auto closeCoordinator = qScopeGuard([&] {
             if (!closed) {
                 coordinator.close([&] { closed = true; });
-                QTest::qWaitFor([&] { return closed; }, 10000);
+                (void)QTest::qWaitFor([&] { return closed; }, 10000);
             }
         });
         QVERIFY(QTest::qWaitFor([&] { return ready; }, 10000));
@@ -186,6 +187,41 @@ private slots:
         QVERIFY(!mapsContainPath(canonicalHistory));
 
         // And closes idle again after the write settles.
+        QVERIFY(QTest::qWaitFor([&] { return countOpenFdsMatching(canonicalHistory) == 0; }, 5000));
+
+        // ListenCommand (scrobble + native listen history) must also lazily reopen
+        // HistoryStore after idle-close AND after explicit releaseIdleMemory().
+        const auto submitListenAfterClose = [&](const char *title) {
+            using namespace muzaiten::musicdata;
+            Value::Map at;
+            at.emplace_back(Value{std::string("anchor")}, Value{std::string("start")});
+            at.emplace_back(Value{std::string("precision")}, Value{std::string("second")});
+            at.emplace_back(Value{std::string("utc")}, Value{static_cast<std::uint64_t>(1700000123000ULL)});
+            Value::Map display;
+            display.emplace_back(Value{std::string("artist")}, Value{std::string("Test Artist")});
+            display.emplace_back(Value{std::string("duration_ms")}, Value{static_cast<std::uint64_t>(180000ULL)});
+            display.emplace_back(Value{std::string("title")}, Value{std::string(title)});
+            ListenCommand listen;
+            listen.id = TypeId::mint("listen").format();
+            listen.at = encodeRecord(Value{std::move(at)});
+            listen.display = encodeRecord(Value{std::move(display)});
+            listen.snapshot = QByteArrayLiteral("{\"title\":\"Lazy Listen\",\"artist\":\"Test Artist\",\"durationMs\":180000}");
+            bool done = false;
+            bool okListen = false;
+            std::string errListen;
+            auto reqListen = coordinator.submit(this, std::move(listen), [&](CoreResult<NativeListenOutcome> res) {
+                done = true;
+                okListen = res.has_value();
+                if (!res) errListen = res.error().detail;
+            });
+            QVERIFY(reqListen.has_value());
+            QVERIFY(QTest::qWaitFor([&] { return done; }, 10000));
+            QVERIFY2(okListen, errListen.c_str());
+        };
+        submitListenAfterClose("After Idle Timeout");
+        QVERIFY(QTest::qWaitFor([&] { return countOpenFdsMatching(canonicalHistory) == 0; }, 5000));
+        coordinator.releaseIdleMemory();
+        submitListenAfterClose("After Release Idle Memory");
         QVERIFY(QTest::qWaitFor([&] { return countOpenFdsMatching(canonicalHistory) == 0; }, 5000));
 
         coordinator.close([&] { closed = true; });

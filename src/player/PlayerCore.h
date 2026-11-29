@@ -176,6 +176,8 @@ public:
     // is false, an external resume coordinator (PlaybackStateKeeper) owns the
     // post-start seek and settlement rather than resolveDsdTakeover().
     bool setPendingDsdResumePosition(qint64 positionMs, bool seekOnResolve = true);
+    bool hasPendingServiceResolution() const { return m_resolveRequest != 0 || m_pendingServiceStart.has_value(); }
+    void patchExtensionIdentity(const QString &path, const LocalCatalogueIdentity &catalogue, const QString &listingId);
 
     // -- queue mutation ------------------------------------------------------
     void appendAndPlay(const Track &track);

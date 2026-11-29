@@ -1039,6 +1039,7 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, ListenCo
             stop, command.expectedFrontier, true, allowRetry ? &attempt->retryCoreWitness : nullptr);
     };
     ++pendingHistory;
+    markHistoryActive();
     const auto finish = [this, life = QPointer(this), interest, attempt, reply = std::move(reply)]
         (auto, auto, Async::Status status, const Async::Error &error) {
         if (!life) return;
@@ -1050,11 +1051,15 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, ListenCo
             if (status == Async::Status::Ok) reply(std::move(attempt->result));
             else reply(std::unexpected(dispatcherError(error)));
         }
-        if (life) propagate();
+        if (life) {
+            propagate();
+            scheduleHistoryIdleClose();
+        }
     };
     lanes->history.submit(this, {}, [append, attempt](HistoryLane &lane) {
-        if (lane.store) append(*lane.store, true);
-        else attempt->result = std::unexpected(CoreError{CoreErrorCode::Unopened, "History writer lane is unavailable"});
+        CoreError openError;
+        if (auto *store = lane.ensureOpen(&openError)) append(*store, true);
+        else attempt->result = std::unexpected(std::move(openError));
     }, [this, life = QPointer(this), append, attempt, finish, stop]
         (auto key, auto request, Async::Status status, const Async::Error &error) {
         if (!life) return;
@@ -1487,9 +1492,10 @@ void DomainCoordinator::releaseIdleMemory()
         if (lane.store) lane.store->shrinkMemory();
         AllocatorTuning::reclaimUnusedMemory();
     });
+    const bool historyIdle = pendingHistory == 0 && !propagationQueued && !reading && !importing;
     const auto expectedEpoch = historyActivityEpoch->load(std::memory_order_relaxed);
-    lanes->history.forEachLane([epoch = historyActivityEpoch, expectedEpoch](HistoryLane &lane) {
-        if (epoch->load(std::memory_order_relaxed) == expectedEpoch) {
+    lanes->history.forEachLane([epoch = historyActivityEpoch, expectedEpoch, historyIdle](HistoryLane &lane) {
+        if (historyIdle && epoch->load(std::memory_order_relaxed) == expectedEpoch) {
             lane.closeIdle();
         } else if (lane.store) {
             lane.store->shrinkMemory();

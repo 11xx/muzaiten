@@ -125,7 +125,7 @@ ExtensionManifest read(const QString &path)
         if (!declared.contains(QStringLiteral("actions"))
             || !idPattern.match(a.id).hasMatch() || actionIds.contains(a.id)
             || a.label.isEmpty() || a.label.size() > 80 || a.label.contains(QLatin1Char('\n'))
-            || a.placement != QStringLiteral("extensions-menu")
+            || (a.placement != QStringLiteral("extensions-menu") && a.placement != QStringLiteral("catalogue"))
             || (a.input != QStringLiteral("none") && a.input != QStringLiteral("text")))
             return fail(QStringLiteral("Invalid extension action"));
         if (const auto catalogue = action.value(QStringLiteral("catalogue")); !catalogue.isUndefined()) {

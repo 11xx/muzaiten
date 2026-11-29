@@ -1989,6 +1989,26 @@ void PlayerCore::resetQueue(const QVector<Track> &tracks, int index, int playNex
     emit queueReset();
 }
 
+void PlayerCore::patchExtensionIdentity(const QString &path, const LocalCatalogueIdentity &catalogue,
+                                        const QString &listingId)
+{
+    if (path.isEmpty()) return;
+    bool queueTouched = false;
+    for (Track &row : m_queue) {
+        if (row.path != path) continue;
+        row.localCatalogue = catalogue;
+        if (!listingId.isEmpty()) row.extensionListingId = listingId;
+        queueTouched = true;
+    }
+    if (m_currentTrack.path == path) {
+        m_currentTrack.localCatalogue = catalogue;
+        if (!listingId.isEmpty()) m_currentTrack.extensionListingId = listingId;
+    }
+    if (queueTouched) {
+        emit queueChanged();
+    }
+}
+
 void PlayerCore::presentTrack(const Track &track)
 {
     if (!track.path.isEmpty() && !acceptTrack(track)) return;

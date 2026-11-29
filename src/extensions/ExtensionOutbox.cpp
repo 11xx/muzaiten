@@ -390,6 +390,11 @@ public:
             query.prepare(QStringLiteral("UPDATE connections SET retired=2,wake_ms=NULL") + scope);
         } else if (op.kind == Kind::ConsumeWake) {
             query.prepare(QStringLiteral("UPDATE connections SET wake_ms=NULL") + scope + QStringLiteral(" AND wake_ms=?"));
+        } else if (op.kind == Kind::MigrateFingerprint) {
+            if (op.newFingerprint.isEmpty() || op.ref.generation >= extensionSafeInteger)
+                return QStringLiteral("connection_unavailable");
+            query.prepare(QStringLiteral("UPDATE connections SET fingerprint=?,generation=generation+1") + scope);
+            query.addBindValue(op.newFingerprint);
         } else {
             query.prepare(QStringLiteral("UPDATE connections SET pending=?,unknown=?,wake_ms=?") + scope);
             query.addBindValue(op.work.pending ? QVariant(*op.work.pending) : QVariant());

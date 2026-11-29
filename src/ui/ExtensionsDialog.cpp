@@ -1,4 +1,5 @@
 #include "ui/ExtensionsDialog.h"
+#include "ui/PanelBorderStyle.h"
 #include "ui/VaultPrompt.h"
 
 #include "app/AppCore.h"
@@ -6,23 +7,30 @@
 #include "extensions/ExtensionAuth.h"
 #include "runtime/CoreClient.h"
 
+#include <QAction>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QCoreApplication>
-#include <QHBoxLayout>
 #include <QDateTime>
 #include <QDialogButtonBox>
-#include <QHeaderView>
+#include <QEvent>
 #include <QFormLayout>
+#include <QFrame>
+#include <QHBoxLayout>
+#include <QHeaderView>
 #include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMenu>
 #include <QMessageBox>
 #include <QProcess>
 #include <QPushButton>
+#include <QScrollArea>
+#include <QSplitter>
 #include <QStandardPaths>
 #include <QTableWidget>
 #include <QTimer>
+#include <QToolButton>
 #include <QUuid>
 #include <QVBoxLayout>
 #include <algorithm>
@@ -45,15 +53,14 @@ QString backendLabel(Backend backend)
 QString secretStorageDescription(ExtensionSecretStatus status)
 {
     if (status.backend == Backend::SessionMemory)
-        return QStringLiteral("Credentials stay in memory for this session only (no passphrase vault needed).");
+        return QStringLiteral("Stored in memory for this session only.");
     switch (status.health) {
     case ExtensionSecretHealth::Unchecked:
-        return QStringLiteral("Uses your desktop OS keyring automatically (no passphrase vault needed). Checked when an extension requests a credential.");
     case ExtensionSecretHealth::Ready:
-        return QStringLiteral("Using your desktop OS keyring automatically (no passphrase vault needed).");
+        return QStringLiteral("Managed automatically by your desktop OS keyring.");
     case ExtensionSecretHealth::Locked: return QStringLiteral("The OS keyring is locked. Unlock it in your desktop and retry.");
     case ExtensionSecretHealth::Denied: return QStringLiteral("The OS keyring denied access.");
-    default: return QStringLiteral("The OS keyring is unavailable. Switch storage to Passphrase vault or Memory for this session.");
+    default: return QStringLiteral("OS keyring unavailable. Switch to Passphrase vault or Memory for this session.");
     }
 }
 
@@ -62,9 +69,9 @@ QString vaultDescription(ExtensionSecrets::VaultState vault, Backend backend)
     if (vault.opening) return QStringLiteral("Checking passphrase vault…");
     if (backend != Backend::Passphrase) {
         if (vault.unlocked)
-            return QStringLiteral("Optional passphrase vault unlocked (not active while %1 is selected).").arg(backendLabel(backend));
+            return QStringLiteral("Passphrase vault unlocked (not active while %1 is selected).").arg(backendLabel(backend));
         if (vault.result == SecretResult::Ok || vault.result == SecretResult::Missing || vault.result == SecretResult::Locked)
-            return QStringLiteral("Passphrase vault is optional. Only needed if you switch Credential storage to Passphrase vault on a desktop without an OS keyring.");
+            return QStringLiteral("Passphrase vault is optional. Use it only if your desktop has no OS keyring or you want to copy credentials.");
     }
     switch (vault.result) {
     case SecretResult::Ok:
@@ -72,7 +79,7 @@ QString vaultDescription(ExtensionSecrets::VaultState vault, Backend backend)
         if (vault.unlocked) return QStringLiteral("Passphrase vault unlocked.");
         return QStringLiteral("Create a passphrase vault for this profile.");
     case SecretResult::Locked: return QStringLiteral("The passphrase vault is locked.");
-    case SecretResult::Denied: return QStringLiteral("Check the passphrase vault’s file permissions.");
+    case SecretResult::Denied: return QStringLiteral("Check the passphrase vault's file permissions.");
     case SecretResult::VolatileDestination:
     case SecretResult::Unavailable: return QStringLiteral("The passphrase vault is unavailable.");
     case SecretResult::ReadOnly: return QStringLiteral("The passphrase vault is read-only.");
@@ -117,11 +124,62 @@ QString capabilityLabel(const QString &cap)
     return cap;
 }
 
+QString shortCapabilityName(const QString &cap)
+{
+    if (cap == QStringLiteral("catalogue")) return QStringLiteral("Catalogue");
+    if (cap == QStringLiteral("resource.fetch")) return QStringLiteral("Artwork");
+    if (cap == QStringLiteral("media.resolve")) return QStringLiteral("Playback");
+    if (cap == QStringLiteral("playback.report")) return QStringLiteral("History reporting");
+    if (cap == QStringLiteral("actions")) return QStringLiteral("Actions");
+    if (cap == QStringLiteral("connections")) return QStringLiteral("Account session");
+    if (cap == QStringLiteral("auth.interaction")) return QStringLiteral("Sign-in");
+    if (cap == QStringLiteral("secrets")) return QStringLiteral("Credentials");
+    if (cap == QStringLiteral("playlists.write")) return QStringLiteral("Playlist edits");
+    if (cap == QStringLiteral("radio")) return QStringLiteral("Radio");
+    if (cap == QStringLiteral("lease")) return QStringLiteral("Stream leases");
+    if (cap == QStringLiteral("work.status")) return QStringLiteral("Work status");
+    return cap;
+}
+
 bool defaultCheckedOptionalCapability(const QString &cap)
 {
     return cap != QStringLiteral("library.files")
         && cap != QStringLiteral("library.read")
         && cap != QStringLiteral("library.command");
+}
+
+bool extensionNeedsSignIn(const ExtensionStatus &ext)
+{
+    return std::ranges::any_of(ext.readiness, [](const ExtensionReadiness &r) {
+        return r.state == ExtensionReadiness::State::NeedsSignIn;
+    });
+}
+
+bool extensionCatalogueReady(const ExtensionStatus &ext)
+{
+    return ext.granted.contains(QStringLiteral("catalogue"))
+        && std::ranges::any_of(ext.readiness, [](const ExtensionReadiness &r) {
+            return r.capability == QStringLiteral("catalogue")
+                && r.state == ExtensionReadiness::State::Ready;
+        });
+}
+
+QString friendlyStatusLabel(const ExtensionStatus &ext)
+{
+    if (ext.updateAvailable) return QStringLiteral("Update ready");
+    switch (ext.state) {
+    case ExtensionStatus::State::Disabled: return QStringLiteral("Disabled");
+    case ExtensionStatus::State::NeedsApproval: return QStringLiteral("Needs approval");
+    case ExtensionStatus::State::Stopped: return QStringLiteral("Ready (idle)");
+    case ExtensionStatus::State::Starting: return QStringLiteral("Starting…");
+    case ExtensionStatus::State::Crashed: return QStringLiteral("Crashed");
+    case ExtensionStatus::State::Refused: return QStringLiteral("Unavailable");
+    case ExtensionStatus::State::NeedsAttention:
+        return extensionNeedsSignIn(ext) ? QStringLiteral("Needs sign-in") : QStringLiteral("Needs attention");
+    case ExtensionStatus::State::Ready:
+        return extensionNeedsSignIn(ext) ? QStringLiteral("Needs sign-in") : QStringLiteral("Ready");
+    }
+    return QStringLiteral("Unavailable");
 }
 
 QString transferOutcome(SecretResult result)
@@ -148,46 +206,228 @@ struct StorageView {
     ExtensionSecretStatus storage;
     ExtensionSecrets::VaultState vault;
 };
-}
+} // namespace
 
 ExtensionsDialog::ExtensionsDialog(CoreClient *client, QWidget *parent, QString extension, QString account)
     : QDialog(parent), m_client(client), m_requestedExtension(extension),
       m_requestedAccount(std::move(account)), m_accountExtension(std::move(extension))
 {
     setWindowTitle(QStringLiteral("Extensions"));
-    resize(900, 420);
-    auto *layout = new QVBoxLayout(this);
-    auto *trust = new QLabel(QStringLiteral("Extensions are separate local programs. They run with your permissions and are not sandboxed."), this);
-    trust->setWordWrap(true);
-    layout->addWidget(trust);
-    m_table = new QTableWidget(0, 6, this);
-    m_table->setAccessibleName(QStringLiteral("Extension account and operation status"));
-    m_table->setHorizontalHeaderLabels({QStringLiteral("Extension"), QStringLiteral("Version"),
-        QStringLiteral("State"), QStringLiteral("Undelivered reports"), QStringLiteral("Oldest report"), QStringLiteral("Status and error")});
+    resize(860, 560);
+    setMinimumSize(700, 440);
+
+    auto *outer = new QVBoxLayout(this);
+    outer->setContentsMargins(16, 14, 16, 14);
+    outer->setSpacing(12);
+
+    m_trustNotice = new QLabel(
+        QStringLiteral("Extensions run locally with your user permissions and are not sandboxed."), this);
+    m_trustNotice->setWordWrap(true);
+    outer->addWidget(m_trustNotice);
+
+    auto *splitter = new QSplitter(Qt::Horizontal, this);
+    splitter->setChildrenCollapsible(false);
+
+    // Master list: clean 3-column summary (Extension | Version | Status)
+    m_table = new QTableWidget(0, 3, splitter);
+    m_table->setObjectName(QStringLiteral("extensionsTable"));
+    m_table->setAccessibleName(QStringLiteral("Installed extensions"));
+    m_table->setHorizontalHeaderLabels({QStringLiteral("Extension"), QStringLiteral("Version"), QStringLiteral("Status")});
+    m_table->verticalHeader()->setVisible(false);
+    m_table->verticalHeader()->setDefaultSectionSize(34);
     m_table->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_table->setSelectionMode(QAbstractItemView::SingleSelection);
     m_table->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    m_table->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
-    m_table->horizontalHeader()->setSectionResizeMode(5, QHeaderView::Stretch);
-    layout->addWidget(m_table, 1);
-    m_message = new QLabel(QStringLiteral("Loading extensions"), this);
+    m_table->setShowGrid(false);
+    m_table->setAlternatingRowColors(true);
+    m_table->horizontalHeader()->setHighlightSections(false);
+    m_table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+    m_table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    m_table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+    m_table->setMinimumWidth(280);
+    splitter->addWidget(m_table);
+
+    // Details Inspector Panel
+    m_inspector = new QFrame(splitter);
+    m_inspector->setObjectName(QStringLiteral("extensionInspector"));
+    auto *inspLayout = new QVBoxLayout(m_inspector);
+    inspLayout->setContentsMargins(16, 14, 16, 14);
+    inspLayout->setSpacing(10);
+
+    auto *titleRow = new QHBoxLayout;
+    titleRow->setSpacing(8);
+    m_detailName = new QLabel(QStringLiteral("No extension selected"), m_inspector);
+    {
+        QFont f = m_detailName->font();
+        f.setWeight(QFont::DemiBold);
+        f.setPointSizeF(f.pointSizeF() * 1.25);
+        m_detailName->setFont(f);
+    }
+    m_detailVersion = new QLabel(m_inspector);
+    m_detailStatusPill = new QLabel(m_inspector);
+    m_detailStatusPill->setObjectName(QStringLiteral("extensionStatusPill"));
+    titleRow->addWidget(m_detailName);
+    titleRow->addWidget(m_detailVersion);
+    titleRow->addStretch(1);
+    titleRow->addWidget(m_detailStatusPill);
+    inspLayout->addLayout(titleRow);
+
+    // Update Banner (visible only when extension.updateAvailable == true)
+    m_updateBanner = new QFrame(m_inspector);
+    m_updateBanner->setObjectName(QStringLiteral("extensionUpdateBanner"));
+    auto *updLayout = new QVBoxLayout(m_updateBanner);
+    updLayout->setContentsMargins(12, 10, 12, 10);
+    updLayout->setSpacing(6);
+    m_updateSummary = new QLabel(m_updateBanner);
+    {
+        QFont f = m_updateSummary->font();
+        f.setWeight(QFont::DemiBold);
+        m_updateSummary->setFont(f);
+    }
+    m_updateSummary->setWordWrap(true);
+    m_updateCaps = new QLabel(m_updateBanner);
+    m_updateCaps->setWordWrap(true);
+    m_keepSessionCheck = new QCheckBox(QStringLiteral("Keep my saved sign-in session and credentials"), m_updateBanner);
+    m_keepSessionCheck->setChecked(true);
+    m_updateBtn = new QPushButton(QStringLiteral("&Update and keep session"), m_updateBanner);
+    m_updateBtn->setObjectName(QStringLiteral("extensionUpdateApply"));
+    m_updateBtn->setCursor(Qt::PointingHandCursor);
+    updLayout->addWidget(m_updateSummary);
+    updLayout->addWidget(m_updateCaps);
+    updLayout->addWidget(m_keepSessionCheck);
+    auto *updBtnRow = new QHBoxLayout;
+    updBtnRow->addWidget(m_updateBtn);
+    updBtnRow->addStretch(1);
+    updLayout->addLayout(updBtnRow);
+    m_updateBanner->hide();
+    inspLayout->addWidget(m_updateBanner);
+
+    auto *detailsScroll = new QScrollArea(m_inspector);
+    detailsScroll->setFrameShape(QFrame::NoFrame);
+    detailsScroll->setWidgetResizable(true);
+    detailsScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    detailsScroll->viewport()->setAutoFillBackground(false);
+    detailsScroll->setStyleSheet(QStringLiteral("QScrollArea { background: transparent; border: none; }"));
+    auto *detailsHost = new QWidget(detailsScroll);
+    detailsHost->setAutoFillBackground(false);
+    auto *detailsForm = new QFormLayout(detailsHost);
+    detailsForm->setContentsMargins(0, 2, 4, 2);
+    detailsForm->setHorizontalSpacing(14);
+    detailsForm->setVerticalSpacing(8);
+    detailsForm->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
+    detailsForm->setRowWrapPolicy(QFormLayout::DontWrapRows);
+    detailsForm->setLabelAlignment(Qt::AlignLeft | Qt::AlignTop);
+    m_detailAccount = new QLabel(detailsHost);
+    m_detailAccount->setWordWrap(true);
+    m_detailAccount->setTextFormat(Qt::PlainText);
+    m_detailAccount->setAlignment(Qt::AlignLeft | Qt::AlignTop);
+    m_detailAccount->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
+    m_detailCaps = new QLabel(detailsHost);
+    m_detailCaps->setWordWrap(true);
+    m_detailCaps->setTextFormat(Qt::PlainText);
+    m_detailCaps->setAlignment(Qt::AlignLeft | Qt::AlignTop);
+    m_detailCaps->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
+    m_detailActivityLabel = new QLabel(QStringLiteral("Diagnostics"), detailsHost);
+    m_detailActivity = new QLabel(detailsHost);
+    m_detailActivity->setObjectName(QStringLiteral("extensionInspectorDetails"));
+    m_detailActivity->setWordWrap(true);
+    m_detailActivity->setTextFormat(Qt::PlainText);
+    m_detailActivity->setAlignment(Qt::AlignLeft | Qt::AlignTop);
+    m_detailActivity->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
+    detailsForm->addRow(QStringLiteral("Account"), m_detailAccount);
+    detailsForm->addRow(QStringLiteral("Capabilities"), m_detailCaps);
+    detailsForm->addRow(m_detailActivityLabel, m_detailActivity);
+    detailsScroll->setWidget(detailsHost);
+    inspLayout->addWidget(detailsScroll, 1);
+
+    m_message = new QLabel(QStringLiteral("Loading extensions…"), m_inspector);
     m_message->setWordWrap(true);
-    layout->addWidget(m_message);
-    auto *storage = new QFormLayout;
-    m_secretBackend = new QComboBox(this);
+    m_message->setTextFormat(Qt::PlainText);
+    inspLayout->addWidget(m_message);
+
+    // State-driven Primary Action Row inside Inspector (max 2 contextual buttons + Manage menu)
+    auto *actionRow = new QHBoxLayout;
+    actionRow->setSpacing(8);
+    m_openBtn = new QPushButton(QStringLiteral("Open"), m_inspector);
+    m_openBtn->setObjectName(QStringLiteral("extensionOpenCatalogue"));
+    m_openBtn->setCursor(Qt::PointingHandCursor);
+    m_enable = new QPushButton(QStringLiteral("Enable"), m_inspector);
+    m_enable->setCursor(Qt::PointingHandCursor);
+    m_signIn = new QPushButton(QStringLiteral("Sign in…"), m_inspector);
+    m_signIn->setObjectName(QStringLiteral("extensionSignIn"));
+    m_signIn->setCursor(Qt::PointingHandCursor);
+
+    m_manageBtn = new QToolButton(m_inspector);
+    m_manageBtn->setObjectName(QStringLiteral("extensionManageMenu"));
+    m_manageBtn->setText(QStringLiteral("Manage"));
+    m_manageBtn->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    m_manageBtn->setPopupMode(QToolButton::InstantPopup);
+    m_manageBtn->setCursor(Qt::PointingHandCursor);
+    m_manageMenu = new QMenu(m_manageBtn);
+    m_signInMenuAction = m_manageMenu->addAction(QStringLiteral("Sign in / Switch account…"), this, &ExtensionsDialog::signIn);
+    m_connectAction = m_manageMenu->addAction(QStringLiteral("Connect session"), this, [this] { changeConnection(false); });
+    m_grantAction = m_manageMenu->addAction(QStringLiteral("Grant capabilities…"), this, &ExtensionsDialog::grantOptional);
+    m_action = m_manageMenu->addAction(QStringLiteral("Run action…"), this, &ExtensionsDialog::invokeSelectedAction);
+    m_manageMenu->addSeparator();
+    m_updateFreshAction = m_manageMenu->addAction(QStringLiteral("Update without keeping session…"), this, [this] { approveSelectedUpdate(false); });
+    m_disableAction = m_manageMenu->addAction(QStringLiteral("Disable extension"), this, [this] { setSelectedEnabled(false); });
+    m_removeAction = m_manageMenu->addAction(QStringLiteral("Remove connection…"), this, [this] { changeConnection(true); });
+    m_manageMenu->addSeparator();
+    m_manageMenu->addAction(QStringLiteral("Refresh"), this, &ExtensionsDialog::refresh);
+    m_manageBtn->setMenu(m_manageMenu);
+
+    actionRow->addWidget(m_openBtn);
+    actionRow->addWidget(m_enable);
+    actionRow->addWidget(m_signIn);
+    actionRow->addWidget(m_manageBtn);
+    actionRow->addStretch(1);
+    inspLayout->addLayout(actionRow);
+
+    splitter->addWidget(m_inspector);
+    splitter->setStretchFactor(0, 2);
+    splitter->setStretchFactor(1, 3);
+    splitter->setSizes({320, 460});
+    outer->addWidget(splitter, 1);
+
+    // Progressive Disclosure Credential Storage Footer
+    m_storageFooter = new QFrame(this);
+    m_storageFooter->setObjectName(QStringLiteral("extensionStorageFooter"));
+    auto *storageOuter = new QVBoxLayout(m_storageFooter);
+    storageOuter->setContentsMargins(0, 10, 0, 0);
+    storageOuter->setSpacing(6);
+
+    auto *storageRow = new QHBoxLayout;
+    storageRow->setSpacing(8);
+    storageRow->addWidget(new QLabel(QStringLiteral("Credential storage"), m_storageFooter));
+    m_secretBackend = new QComboBox(m_storageFooter);
     m_secretBackend->setObjectName(QStringLiteral("extensionSecretBackend"));
     for (const auto backend : backends) m_secretBackend->addItem(backendLabel(backend));
     m_secretBackend->setEnabled(false);
-    storage->addRow(QStringLiteral("Credential storage"), m_secretBackend);
-    m_secretStatus = new QLabel(this);
+    storageRow->addWidget(m_secretBackend);
+
+    m_secretStatus = new QLabel(m_storageFooter);
     m_secretStatus->setObjectName(QStringLiteral("extensionSecretStatus"));
     m_secretStatus->setWordWrap(true);
-    storage->addRow(m_secretStatus);
+    storageRow->addWidget(m_secretStatus, 1);
+
+    m_vaultToggle = new QPushButton(QStringLiteral("Vault options ▾"), m_storageFooter);
+    m_vaultToggle->setObjectName(QStringLiteral("extensionVaultToggle"));
+    m_vaultToggle->setCheckable(true);
+    m_vaultToggle->setFlat(true);
+    m_vaultToggle->setCursor(Qt::PointingHandCursor);
+    storageRow->addWidget(m_vaultToggle);
+    storageOuter->addLayout(storageRow);
+
+    m_vaultPanel = new QWidget(m_storageFooter);
+    auto *vaultPanelLayout = new QVBoxLayout(m_vaultPanel);
+    vaultPanelLayout->setContentsMargins(0, 4, 0, 0);
+    vaultPanelLayout->setSpacing(6);
     auto *vaultActions = new QHBoxLayout;
-    m_createVault = new QPushButton(QStringLiteral("Create vault…"), this);
-    m_unlockVault = new QPushButton(QStringLiteral("Unlock vault…"), this);
-    m_lockVault = new QPushButton(QStringLiteral("Lock vault"), this);
-    m_copyCredentials = new QPushButton(QStringLiteral("Copy credentials…"), this);
+    vaultActions->setSpacing(6);
+    m_createVault = new QPushButton(QStringLiteral("Create vault…"), m_vaultPanel);
+    m_unlockVault = new QPushButton(QStringLiteral("Unlock vault…"), m_vaultPanel);
+    m_lockVault = new QPushButton(QStringLiteral("Lock vault"), m_vaultPanel);
+    m_copyCredentials = new QPushButton(QStringLiteral("Copy credentials…"), m_vaultPanel);
     m_createVault->setObjectName(QStringLiteral("extensionVaultCreate"));
     m_unlockVault->setObjectName(QStringLiteral("extensionVaultUnlock"));
     m_lockVault->setObjectName(QStringLiteral("extensionVaultLock"));
@@ -196,18 +436,38 @@ ExtensionsDialog::ExtensionsDialog(CoreClient *client, QWidget *parent, QString 
     vaultActions->addWidget(m_unlockVault);
     vaultActions->addWidget(m_lockVault);
     vaultActions->addWidget(m_copyCredentials);
-    vaultActions->addStretch();
-    storage->addRow(vaultActions);
-    m_vaultStatus = new QLabel(this);
+    vaultActions->addStretch(1);
+    vaultPanelLayout->addLayout(vaultActions);
+
+    m_vaultStatus = new QLabel(m_vaultPanel);
     m_vaultStatus->setObjectName(QStringLiteral("extensionVaultStatus"));
     m_vaultStatus->setWordWrap(true);
-    storage->addRow(m_vaultStatus);
-    m_copyStatus = new QLabel(this);
+    vaultPanelLayout->addWidget(m_vaultStatus);
+
+    m_copyStatus = new QLabel(m_vaultPanel);
     m_copyStatus->setObjectName(QStringLiteral("extensionCopyStatus"));
     m_copyStatus->setTextFormat(Qt::PlainText);
     m_copyStatus->setWordWrap(true);
     m_copyStatus->hide();
-    storage->addRow(m_copyStatus);
+    vaultPanelLayout->addWidget(m_copyStatus);
+    m_vaultPanel->hide();
+    storageOuter->addWidget(m_vaultPanel);
+
+    outer->addWidget(m_storageFooter);
+
+    auto *closeRow = new QDialogButtonBox(QDialogButtonBox::Close, this);
+    if (auto *closeBtn = closeRow->button(QDialogButtonBox::Close)) {
+        closeBtn->setAutoDefault(false);
+        closeBtn->setDefault(false);
+    }
+    connect(closeRow, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    outer->addWidget(closeRow);
+
+    connect(m_vaultToggle, &QPushButton::toggled, this, [this](bool checked) {
+        m_vaultExpandedManually = checked;
+        m_vaultPanel->setVisible(checked || m_secretBackend->currentIndex() == 2 || m_vaultUnlocked || !m_copyStatus->text().isEmpty());
+        m_vaultToggle->setText(m_vaultPanel->isVisible() ? QStringLiteral("Vault options ▴") : QStringLiteral("Vault options ▾"));
+    });
     connect(m_createVault, &QPushButton::clicked, this, [this] { promptForPassphrase(true); });
     connect(m_unlockVault, &QPushButton::clicked, this, [this] { promptForPassphrase(false); });
     connect(m_lockVault, &QPushButton::clicked, this, [this] {
@@ -217,30 +477,25 @@ ExtensionsDialog::ExtensionsDialog(CoreClient *client, QWidget *parent, QString 
     });
     connect(m_copyCredentials, &QPushButton::clicked, this, &ExtensionsDialog::copyCredentials);
     connect(this, &QDialog::finished, this, [this] { if (m_copyPermit) *m_copyPermit = false; });
-    layout->addLayout(storage);
     connect(m_secretBackend, &QComboBox::activated, this, &ExtensionsDialog::selectSecretBackend);
-    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, this);
-    m_enable = buttons->addButton(QStringLiteral("Enable"), QDialogButtonBox::ActionRole);
-    m_disable = buttons->addButton(QStringLiteral("Disable"), QDialogButtonBox::ActionRole);
-    m_grant = buttons->addButton(QStringLiteral("Grant capability…"), QDialogButtonBox::ActionRole);
-    m_connect = buttons->addButton(QStringLiteral("Connect"), QDialogButtonBox::ActionRole);
-    m_signIn = buttons->addButton(QStringLiteral("Sign in…"), QDialogButtonBox::ActionRole);
-    m_signIn->setObjectName(QStringLiteral("extensionSignIn"));
-    m_remove = buttons->addButton(QStringLiteral("Remove connection…"), QDialogButtonBox::ActionRole);
-    m_action = buttons->addButton(QStringLiteral("Run action…"), QDialogButtonBox::ActionRole);
-    auto *reload = buttons->addButton(QStringLiteral("Refresh"), QDialogButtonBox::ActionRole);
-    connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
-    connect(reload, &QPushButton::clicked, this, &ExtensionsDialog::refresh);
+
+    connect(m_openBtn, &QPushButton::clicked, this, [this] {
+        const auto *ext = selected();
+        if (!ext || ext->destinations.isEmpty()) return;
+        emit openCatalogueRequested(ext->id, ext->destinations.first().id);
+        accept();
+    });
+    connect(m_updateBtn, &QPushButton::clicked, this, [this] {
+        approveSelectedUpdate(m_keepSessionCheck->isVisible() && m_keepSessionCheck->isChecked());
+    });
     connect(m_enable, &QPushButton::clicked, this, [this] { setSelectedEnabled(true); });
-    connect(m_disable, &QPushButton::clicked, this, [this] { setSelectedEnabled(false); });
-    connect(m_grant, &QPushButton::clicked, this, &ExtensionsDialog::grantOptional);
-    connect(m_connect, &QPushButton::clicked, this, [this] { changeConnection(false); });
     connect(m_signIn, &QPushButton::clicked, this, &ExtensionsDialog::signIn);
     connect(this, &QDialog::finished, this, &ExtensionsDialog::cancelSignIn);
-    connect(m_remove, &QPushButton::clicked, this, [this] { changeConnection(true); });
-    connect(m_action, &QPushButton::clicked, this, &ExtensionsDialog::invokeSelectedAction);
-    connect(m_table, &QTableWidget::itemSelectionChanged, this, &ExtensionsDialog::updateActions);
-    layout->addWidget(buttons);
+    connect(m_table, &QTableWidget::itemSelectionChanged, this, [this] {
+        updateInspector();
+        updateActions();
+    });
+
     auto *timer = new QTimer(this);
     timer->setInterval(2000);
     connect(timer, &QTimer::timeout, this, &ExtensionsDialog::refresh);
@@ -249,6 +504,9 @@ ExtensionsDialog::ExtensionsDialog(CoreClient *client, QWidget *parent, QString 
         connect(m_client, &CoreClient::extensionsChanged, this, &ExtensionsDialog::refresh);
         connect(m_client, &CoreClient::extensionsChanged, this, &ExtensionsDialog::refreshSignIn);
     }
+
+    applyTheme();
+    updateInspector();
     updateActions();
     refresh();
 }
@@ -259,10 +517,185 @@ ExtensionsDialog::~ExtensionsDialog()
     cancelSignIn();
 }
 
+void ExtensionsDialog::changeEvent(QEvent *event)
+{
+    QDialog::changeEvent(event);
+    if (event->type() == QEvent::PaletteChange || event->type() == QEvent::StyleChange
+        || event->type() == QEvent::ApplicationPaletteChange) {
+        applyTheme();
+    }
+}
+
+void ExtensionsDialog::applyTheme()
+{
+    const QPalette pal = palette();
+    const QColor sep = panelSeparatorColor(this);
+    const QColor text = pal.color(QPalette::WindowText);
+    QColor muted = text;
+    muted.setAlphaF(0.68f);
+    const QColor accent = pal.color(QPalette::Highlight);
+    QColor accentSoft = accent;
+    accentSoft.setAlphaF(0.14f);
+    QColor subtleBg = text;
+    subtleBg.setAlphaF(0.03f);
+
+    m_trustNotice->setStyleSheet(QStringLiteral("QLabel { color: %1; }").arg(muted.name(QColor::HexArgb)));
+    m_detailVersion->setStyleSheet(QStringLiteral("QLabel { color: %1; }").arg(muted.name(QColor::HexArgb)));
+    m_secretStatus->setStyleSheet(QStringLiteral("QLabel { color: %1; }").arg(muted.name(QColor::HexArgb)));
+    m_vaultStatus->setStyleSheet(QStringLiteral("QLabel { color: %1; }").arg(muted.name(QColor::HexArgb)));
+    m_message->setStyleSheet(QStringLiteral("QLabel { color: %1; }").arg(muted.name(QColor::HexArgb)));
+
+    m_inspector->setStyleSheet(QStringLiteral(
+        "QFrame#extensionInspector { border: 1px solid %1; border-radius: 7px; background: %2; }")
+        .arg(sep.name(QColor::HexRgb), subtleBg.name(QColor::HexArgb)));
+
+    m_updateBanner->setStyleSheet(QStringLiteral(
+        "QFrame#extensionUpdateBanner { border: 1px solid %1; border-radius: 6px; background: %2; }")
+        .arg(accent.name(QColor::HexRgb), accentSoft.name(QColor::HexArgb)));
+
+    m_storageFooter->setStyleSheet(QStringLiteral(
+        "QFrame#extensionStorageFooter { border-top: 1px solid %1; }")
+        .arg(sep.name(QColor::HexRgb)));
+
+    const QString primaryCss = QStringLiteral(
+        "QPushButton { background: %1; color: %2; border: 1px solid transparent; border-radius: 5px; padding: 5px 14px; font-weight: 600; }"
+        "QPushButton:focus { border: 1px solid %3; }"
+        "QPushButton:disabled { opacity: 0.45; }")
+        .arg(accent.name(QColor::HexRgb),
+             pal.color(QPalette::HighlightedText).name(QColor::HexRgb),
+             text.name(QColor::HexRgb));
+    m_updateBtn->setStyleSheet(primaryCss);
+    m_openBtn->setStyleSheet(primaryCss);
+
+    m_detailStatusPill->setStyleSheet(QStringLiteral(
+        "QLabel#extensionStatusPill { background: %1; color: %2; border-radius: 9px; padding: 2px 9px; font-weight: 600; }")
+        .arg(accentSoft.name(QColor::HexArgb), text.name(QColor::HexRgb)));
+}
+
 const ExtensionStatus *ExtensionsDialog::selected() const
 {
     const int row = m_table->currentRow();
     return row >= 0 && row < m_extensions.size() ? &m_extensions.at(row) : nullptr;
+}
+
+void ExtensionsDialog::updateInspector()
+{
+    const ExtensionStatus *ext = selected();
+    if (!ext) {
+        m_detailName->setText(m_extensions.isEmpty() ? QStringLiteral("No extensions installed") : QStringLiteral("Select an extension"));
+        m_detailVersion->clear();
+        m_detailStatusPill->hide();
+        m_updateBanner->hide();
+        m_detailAccount->setText(QStringLiteral("None"));
+        m_detailCaps->setText(QStringLiteral("None"));
+        m_detailActivityLabel->hide();
+        m_detailActivity->hide();
+        return;
+    }
+
+    m_detailName->setText(ext->name);
+    m_detailVersion->setText(ext->version.isEmpty() ? QString() : QStringLiteral("v%1").arg(ext->version));
+    m_detailStatusPill->setText(friendlyStatusLabel(*ext));
+    m_detailStatusPill->show();
+
+    // Update Banner
+    if (ext->updateAvailable) {
+        const QString verDiff = (!ext->approvedVersion.isEmpty() && ext->approvedVersion != ext->version)
+            ? QStringLiteral("Update ready: v%1 to v%2").arg(ext->approvedVersion, ext->version)
+            : QStringLiteral("Updated program detected on disk (v%1)").arg(ext->version);
+        m_updateSummary->setText(verDiff);
+        if (ext->addedCapabilities.isEmpty()) {
+            m_updateCaps->setText(QStringLiteral("No new capabilities requested."));
+        } else {
+            QStringList names;
+            for (const auto &c : ext->addedCapabilities) names.append(shortCapabilityName(c));
+            m_updateCaps->setText(QStringLiteral("New capabilities available: %1").arg(names.join(QStringLiteral(", "))));
+        }
+        m_keepSessionCheck->setVisible(ext->hasMigratableSession);
+        m_keepSessionCheck->setChecked(ext->hasMigratableSession);
+        m_updateBtn->setText(ext->hasMigratableSession
+            ? QStringLiteral("&Update and keep session")
+            : QStringLiteral("&Approve update"));
+        m_updateBanner->show();
+    } else {
+        m_updateBanner->hide();
+    }
+
+    // Account line
+    QString accountText;
+    if (!ext->accountLabel.isEmpty()) {
+        accountText = ext->accountHandle.isEmpty()
+            ? ext->accountLabel
+            : QStringLiteral("%1 (%2)").arg(ext->accountLabel, ext->accountHandle);
+    } else if (extensionNeedsSignIn(*ext)) {
+        accountText = QStringLiteral("Sign-in required");
+    } else {
+        const auto activeConn = std::ranges::find_if(ext->connections, [](const auto &c) { return !c.retired; });
+        if (activeConn != ext->connections.end()) {
+            accountText = activeConn->connected ? QStringLiteral("Connected") : QStringLiteral("Saved session (idle)");
+            if (ext->id == m_accountExtension && activeConn->ref.id == m_requestedAccount)
+                accountText += QStringLiteral(" (active view)");
+        } else if (ext->granted.contains(QStringLiteral("connections"))) {
+            accountText = QStringLiteral("Not connected yet");
+        } else {
+            accountText = QStringLiteral("Not used");
+        }
+    }
+    m_detailAccount->setText(accountText);
+
+    // Capabilities summary
+    if (ext->granted.isEmpty()) {
+        m_detailCaps->setText(QStringLiteral("None granted yet"));
+    } else {
+        QStringList readable;
+        for (const auto &cap : ext->granted) {
+            const QString s = shortCapabilityName(cap);
+            if (!readable.contains(s)) readable.append(s);
+        }
+        m_detailCaps->setText(readable.join(QStringLiteral(", ")));
+    }
+
+    // Diagnostics / Activity (shown only when actionable or non-zero)
+    QStringList diag;
+    if (!ext->message.isEmpty()) diag.append(ext->message);
+    if (!ext->lastError.isEmpty()) diag.append(ext->lastError);
+    if (ext->outboxBacklog > 0) {
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        const QString age = ext->oldestUnackedMs > 0
+            ? QStringLiteral(" (oldest %1 s ago)").arg(qMax<qint64>(0, (nowMs - ext->oldestUnackedMs) / 1000))
+            : QString();
+        diag.append(QStringLiteral("%1 undelivered playback report(s)%2").arg(ext->outboxBacklog).arg(age));
+    }
+    for (const auto &r : ext->readiness) {
+        if (r.state != ExtensionReadiness::State::Ready) {
+            QString line = QStringLiteral("%1: %2").arg(shortCapabilityName(r.capability), extensionReadinessName(r.state));
+            if (!r.reason.isEmpty()) line += QStringLiteral(" (%1)").arg(r.reason);
+            diag.append(line);
+        }
+    }
+    for (const auto &connection : ext->connections) {
+        const bool hasWork = connection.work.active > 0
+            || (connection.work.pending && *connection.work.pending > 0)
+            || (connection.work.unknown && *connection.work.unknown > 0);
+        const bool isViewed = ext->id == m_accountExtension && !m_requestedAccount.isEmpty()
+            && connection.ref.id == m_requestedAccount;
+        if (hasWork || isViewed || (connection.retired && hasWork)) {
+            const auto state = connection.retired ? QStringLiteral("retired")
+                : connection.connected ? QStringLiteral("connected") : QStringLiteral("disconnected");
+            auto line = QStringLiteral("%1 (%2): %3 active, %4 pending, %5 with unknown outcome")
+                .arg(connection.ref.id, state).arg(connection.work.active)
+                .arg(connection.work.pending ? QString::number(*connection.work.pending) : QStringLiteral("unknown"))
+                .arg(connection.work.unknown ? QString::number(*connection.work.unknown) : QStringLiteral("unknown"));
+            if (isViewed) line.prepend(QStringLiteral("Viewed account: "));
+            if (connection.work.nextWakeMs > 0)
+                line += QStringLiteral(", wake %1").arg(QDateTime::fromMSecsSinceEpoch(connection.work.nextWakeMs).toString(Qt::ISODate));
+            diag.append(line);
+        }
+    }
+    const bool showDiag = !diag.isEmpty();
+    m_detailActivityLabel->setVisible(showDiag);
+    m_detailActivity->setVisible(showDiag);
+    if (showDiag) m_detailActivity->setText(diag.join(QLatin1Char('\n')));
 }
 
 void ExtensionsDialog::updateActions()
@@ -274,6 +707,7 @@ void ExtensionsDialog::updateActions()
         && extension->state != ExtensionStatus::State::NeedsApproval;
     const bool credentialConnection = enabled && extension->granted.contains(QStringLiteral("secrets"))
         && std::ranges::any_of(extension->connections, [](const auto &row) { return row.connected && !row.retired; });
+
     m_createVault->setEnabled(m_storageLoaded && !m_mutating && !m_vaultUnlocked && !m_vaultOpening);
     m_unlockVault->setEnabled(m_createVault->isEnabled());
     m_lockVault->setEnabled(m_vaultUnlocked || m_vaultOpening);
@@ -281,34 +715,49 @@ void ExtensionsDialog::updateActions()
     m_copyCredentials->setEnabled(m_copyPermit ? bool(*m_copyPermit)
         : m_storageLoaded && !m_mutating && !m_vaultOpening && credentialConnection);
     m_copyCredentials->setText(m_copyPermit ? QStringLiteral("Cancel copy") : QStringLiteral("Copy credentials…"));
+
+    const bool showVault = m_vaultExpandedManually || m_secretBackend->currentIndex() == 2
+        || m_vaultUnlocked || m_vaultOpening || !m_copyStatus->text().isEmpty();
+    m_vaultPanel->setVisible(showVault);
+    m_vaultToggle->setChecked(m_vaultExpandedManually);
+    m_vaultToggle->setText(showVault ? QStringLiteral("Vault options ▴") : QStringLiteral("Vault options ▾"));
+
+    m_updateBtn->setEnabled(extension && extension->updateAvailable && !m_mutating);
+
+    const bool canOpen = extension && enabled && !m_mutating && !extension->updateAvailable
+        && extension->granted.contains(QStringLiteral("catalogue"))
+        && !extension->destinations.isEmpty() && !extensionNeedsSignIn(*extension);
+    m_openBtn->setVisible(canOpen);
+    m_openBtn->setEnabled(canOpen);
+
     m_enable->setEnabled(extension && !m_mutating && !enabled);
     m_enable->setText(extension && extension->state == ExtensionStatus::State::NeedsApproval
         ? QStringLiteral("Approve and enable")
         : blocked ? QStringLiteral("Re-enable") : QStringLiteral("Enable"));
-    m_disable->setEnabled(extension && !m_mutating && extension->state != ExtensionStatus::State::Disabled);
-    m_grant->setEnabled(extension && !m_mutating && !blocked
+    m_enable->setVisible(extension != nullptr && !enabled && !extension->updateAvailable);
+
+    const bool signInActive = !m_signInOwner.isEmpty();
+    const bool canSignIn = signInActive || (enabled && !m_mutating && extension->signInAvailable);
+    m_signIn->setText(signInActive ? QStringLiteral("Cancel sign-in") : QStringLiteral("Sign in…"));
+    m_signIn->setEnabled(canSignIn);
+    // Show Sign in as a primary button whenever sign-in is active or the extension is not yet catalogue-ready.
+    const bool showSignInPrimary = signInActive || (enabled && !extensionCatalogueReady(*extension));
+    m_signIn->setVisible(showSignInPrimary);
+
+    m_manageBtn->setEnabled(extension != nullptr && !m_mutating);
+    m_signInMenuAction->setText(signInActive ? QStringLiteral("Cancel sign-in") : QStringLiteral("Sign in / Switch account…"));
+    m_signInMenuAction->setEnabled(canSignIn);
+    m_connectAction->setEnabled(enabled && !m_mutating && extension->granted.contains(QStringLiteral("connections")));
+    m_grantAction->setEnabled(extension && !m_mutating && !blocked
         && std::any_of(extension->availableOptional.cbegin(), extension->availableOptional.cend(),
             [extension](const auto &cap) { return !extension->granted.contains(cap); }));
-    m_connect->setEnabled(enabled && !m_mutating && extension->granted.contains(QStringLiteral("connections")));
-    m_connect->setToolTip(!extension ? QString()
-        : !enabled ? QStringLiteral("Enable the extension first.")
-        : !extension->granted.contains(QStringLiteral("connections"))
-            ? QStringLiteral("Grant the 'connections' capability first.")
-            : QStringLiteral("Start the extension and open its account connection."));
-    m_signIn->setText(m_signInOwner.isEmpty() ? QStringLiteral("Sign in…") : QStringLiteral("Cancel sign-in"));
-    m_signIn->setEnabled(!m_signInOwner.isEmpty() || (enabled && !m_mutating && extension->signInAvailable));
-    m_signIn->setToolTip(!extension ? QString()
-        : !m_signInOwner.isEmpty() ? QStringLiteral("Cancel the active sign-in flow.")
-        : !enabled ? QStringLiteral("Enable the extension first.")
-        : !extension->granted.contains(QStringLiteral("connections")) || !extension->granted.contains(QStringLiteral("auth.interaction"))
-            ? QStringLiteral("Grant 'connections' and 'auth.interaction' capabilities, then connect to enable sign-in.")
-            : !extension->signInAvailable
-                ? QStringLiteral("Click Connect first to start the extension before signing in.")
-                : QStringLiteral("Sign in to your account for this extension."));
-    m_remove->setEnabled(extension && !m_mutating
-        && std::any_of(extension->connections.cbegin(), extension->connections.cend(), [](const auto &row) { return !row.retired; }));
     m_action->setEnabled(extension && !m_mutating && extensionCanInvokeActions(extension->state)
         && !extension->actions.isEmpty());
+    m_updateFreshAction->setVisible(extension && extension->updateAvailable);
+    m_updateFreshAction->setEnabled(extension && extension->updateAvailable && !m_mutating);
+    m_disableAction->setEnabled(extension && !m_mutating && extension->state != ExtensionStatus::State::Disabled);
+    m_removeAction->setEnabled(extension && !m_mutating
+        && std::any_of(extension->connections.cbegin(), extension->connections.cend(), [](const auto &row) { return !row.retired; }));
 }
 
 void ExtensionsDialog::refresh()
@@ -337,56 +786,33 @@ void ExtensionsDialog::refresh()
         m_secretStatus->setText(storage.backend == Backend::Passphrase ? QString() : secretStorageDescription(storage));
         m_secretStatus->setVisible(storage.backend != Backend::Passphrase);
         m_vaultStatus->setText(vaultDescription(vault, storage.backend));
+
+        m_table->blockSignals(true);
         m_table->setRowCount(static_cast<int>(m_extensions.size()));
-        const qint64 now = QDateTime::currentMSecsSinceEpoch();
         int selectedRow = -1;
-        for (int row = 0; row < m_extensions.size(); ++row) {
+        for (int row = 0; row < static_cast<int>(m_extensions.size()); ++row) {
             const auto &extension = m_extensions.at(row);
-            const QString age = extension.oldestUnackedMs > 0
-                ? QStringLiteral("%1 s ago").arg(qMax<qint64>(0, (now - extension.oldestUnackedMs) / 1000)) : QString();
-            QString message = extension.lastError.isEmpty() ? extension.message
-                : extension.message + QStringLiteral("\n") + extension.lastError;
-            QStringList details;
-            details.append(extension.granted.isEmpty() ? QStringLiteral("Granted: none")
-                : QStringLiteral("Granted: %1").arg(extension.granted.join(QStringLiteral(", "))));
-            for (const auto &status : extension.readiness) {
-                auto line = QStringLiteral("%1: %2").arg(status.capability, extensionReadinessName(status.state));
-                if (status.connection) line += QStringLiteral(" (%1)").arg(status.connection->id);
-                if (!status.reason.isEmpty()) line += QStringLiteral(" (%1)").arg(status.reason);
-                details.append(line);
-            }
-            for (const auto &connection : extension.connections) {
-                const auto state = connection.retired ? QStringLiteral("retired")
-                    : connection.connected ? QStringLiteral("connected") : QStringLiteral("disconnected");
-                auto line = QStringLiteral("%1 (%2): %3 active, %4 pending, %5 with unknown outcome")
-                    .arg(connection.ref.id, state).arg(connection.work.active)
-                    .arg(connection.work.pending ? QString::number(*connection.work.pending) : QStringLiteral("unknown"))
-                    .arg(connection.work.unknown ? QString::number(*connection.work.unknown) : QStringLiteral("unknown"));
-                if (extension.id == m_accountExtension && connection.ref.id == m_requestedAccount)
-                    line.prepend(QStringLiteral("Viewed account: "));
-                if (connection.work.nextWakeMs > 0)
-                    line += QStringLiteral(", wake %1").arg(QDateTime::fromMSecsSinceEpoch(connection.work.nextWakeMs).toString(Qt::ISODate));
-                details.append(line);
-            }
-            if (!message.isEmpty()) details.prepend(message);
-            message = details.join(QLatin1Char('\n'));
-            const QStringList values{extension.name, extension.version, extensionStateName(extension.state),
-                QString::number(extension.outboxBacklog), age, message};
-            for (int column = 0; column < values.size(); ++column) {
-                auto *item = new QTableWidgetItem(values.at(column));
-                const auto tooltip = column == 0 ? extension.id : values.at(column);
-                item->setToolTip(QStringLiteral("<qt>%1</qt>").arg(
-                    tooltip.toHtmlEscaped().replace(QLatin1Char('\n'), QStringLiteral("<br>"))));
-                m_table->setItem(row, column, item);
-            }
-            m_table->resizeRowToContents(row);
+            auto *nameItem = new QTableWidgetItem(extension.name);
+            QFont nf = nameItem->font();
+            nf.setWeight(QFont::DemiBold);
+            nameItem->setFont(nf);
+            nameItem->setToolTip(extension.id);
+
+            auto *verItem = new QTableWidgetItem(extension.version);
+            auto *statusItem = new QTableWidgetItem(friendlyStatusLabel(extension));
+            m_table->setItem(row, 0, nameItem);
+            m_table->setItem(row, 1, verItem);
+            m_table->setItem(row, 2, statusItem);
             if (extension.id == keep) selectedRow = row;
         }
         if (selectedRow >= 0) m_table->selectRow(selectedRow);
         else if (!m_extensions.isEmpty()) m_table->selectRow(0);
+        m_table->blockSignals(false);
+
         m_message->setText(!m_signInMessage.isEmpty() ? m_signInMessage
             : m_extensions.isEmpty() ? QStringLiteral("No extensions are installed.")
-            : QStringLiteral("Disabling keeps every undelivered report. Changed programs require approval again."));
+            : QString());
+        updateInspector();
         updateActions();
     });
 }
@@ -492,6 +918,40 @@ void ExtensionsDialog::copyCredentials()
     });
 }
 
+void ExtensionsDialog::approveSelectedUpdate(bool migrateSession)
+{
+    const auto *entry = selected();
+    if (!entry || !m_client || m_mutating) return;
+    const ExtensionStatus extension = *entry;
+
+    QStringList grants = extension.previousOptionalGrants;
+    for (const auto &cap : extension.availableOptional) {
+        if (!grants.contains(cap) && defaultCheckedOptionalCapability(cap)) grants.append(cap);
+    }
+
+    m_mutating = true;
+    ++m_revision;
+    m_message->setText(migrateSession
+        ? QStringLiteral("Updating %1 and carrying over saved session…").arg(extension.name)
+        : QStringLiteral("Approving update for %1…").arg(extension.name));
+    updateActions();
+
+    m_client->approveExtensionUpdate(this, extension.id, grants, migrateSession,
+        [this, name = extension.name, migrateSession](bool ok, QString error) {
+            m_mutating = false;
+            if (!ok) {
+                QMessageBox::warning(this, QStringLiteral("Update extension"),
+                    error.isEmpty() ? QStringLiteral("Could not update %1.").arg(name) : error);
+            } else {
+                m_message->setText(migrateSession
+                    ? QStringLiteral("Updated %1 and kept your saved session.").arg(name)
+                    : QStringLiteral("Updated %1.").arg(name));
+            }
+            updateActions();
+            refresh();
+        });
+}
+
 void ExtensionsDialog::setSelectedEnabled(bool enabled, const QStringList &grants)
 {
     const auto *entry = selected();
@@ -510,6 +970,8 @@ void ExtensionsDialog::setSelectedEnabled(bool enabled, const QStringList &grant
         confirm.setWindowTitle(QStringLiteral("Enable extension"));
         confirm.setMinimumWidth(460);
         auto *layout = new QVBoxLayout(&confirm);
+        layout->setContentsMargins(18, 16, 18, 16);
+        layout->setSpacing(10);
         const QString changed = extension.state == ExtensionStatus::State::NeedsApproval
             ? QStringLiteral("The manifest or executable changed. Approve the current program again?\n\n") : QString();
         const QString requested = effectiveGrants.isEmpty() ? QString()
@@ -590,6 +1052,8 @@ void ExtensionsDialog::grantOptional()
     picker.setWindowTitle(QStringLiteral("Grant capabilities"));
     picker.setMinimumWidth(440);
     auto *layout = new QVBoxLayout(&picker);
+    layout->setContentsMargins(18, 16, 18, 16);
+    layout->setSpacing(10);
     auto *prompt = new QLabel(QStringLiteral("Select optional capabilities to grant to \"%1\":").arg(entry->name), &picker);
     prompt->setTextFormat(Qt::PlainText);
     prompt->setWordWrap(true);
@@ -613,6 +1077,7 @@ void ExtensionsDialog::grantOptional()
     }
     if (!chosen.isEmpty()) setSelectedEnabled(true, chosen);
 }
+
 void ExtensionsDialog::changeConnection(bool remove)
 {
     const auto *entry = selected();
@@ -653,7 +1118,6 @@ bool openSignInUrl(const QUrl &url)
     if (url.isEmpty()) return false;
     const auto program = QStandardPaths::findExecutable(QStringLiteral("xdg-open"));
     if (program.isEmpty()) return false;
-    // Qt platform launch diagnostics can include the full URL.
     QProcess launcher;
     launcher.setProgram(program);
     launcher.setArguments({url.toString(QUrl::FullyEncoded)});
@@ -667,8 +1131,8 @@ QString signInMessage(ExtensionSignIn::State state)
 {
     using enum ExtensionSignIn::State;
     switch (state) {
-    case Pending: return QStringLiteral("Waiting for the extension’s sign-in request.");
-    case Finished: return QStringLiteral("Sign-in interaction finished. See the extension’s status for account readiness.");
+    case Pending: return QStringLiteral("Waiting for the extension's sign-in request.");
+    case Finished: return QStringLiteral("Sign-in interaction finished. Checking account readiness.");
     case Cancelled: return QStringLiteral("Sign-in cancelled.");
     case TimedOut: return QStringLiteral("Sign-in timed out.");
     case Unavailable: return QStringLiteral("Native sign-in is unavailable for this connection.");
@@ -677,7 +1141,7 @@ QString signInMessage(ExtensionSignIn::State state)
     }
     return {};
 }
-}
+} // namespace
 
 void ExtensionsDialog::signIn()
 {
@@ -760,19 +1224,35 @@ void ExtensionsDialog::showSignIn(const ExtensionSignIn::View &view, const Exten
     auto *dialog = new QDialog(this);
     m_prompt = dialog;
     dialog->setObjectName(QStringLiteral("extensionSignInPrompt"));
-    dialog->setWindowTitle(QStringLiteral("Extension sign-in"));
-    dialog->setMinimumWidth(420);
+    dialog->setWindowTitle(QStringLiteral("Sign in to %1").arg(view.extensionName));
+    dialog->setMinimumWidth(460);
     auto *layout = new QVBoxLayout(dialog);
-    const auto label = [dialog, layout](const QString &text) {
+    layout->setContentsMargins(18, 16, 18, 16);
+    layout->setSpacing(10);
+
+    const auto addText = [dialog, layout](const QString &text, bool bold = false, bool muted = false) {
         auto *widget = new QLabel(text, dialog);
         widget->setTextFormat(Qt::PlainText);
         widget->setWordWrap(true);
+        if (bold) {
+            QFont f = widget->font();
+            f.setWeight(QFont::DemiBold);
+            f.setPointSizeF(f.pointSizeF() * 1.15);
+            widget->setFont(f);
+        }
+        if (muted) {
+            QColor m = dialog->palette().color(QPalette::WindowText);
+            m.setAlphaF(0.65f);
+            widget->setStyleSheet(QStringLiteral("QLabel { color: %1; }").arg(m.name(QColor::HexArgb)));
+        }
         layout->addWidget(widget);
         return widget;
     };
-    label(view.extensionName);
-    label(QStringLiteral("Connection %1").arg(view.connectionId));
-    label(prompt.purpose);
+
+    addText(view.extensionName, true);
+    addText(QStringLiteral("Connection %1").arg(view.connectionId), false, true);
+    addText(prompt.purpose);
+
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Cancel, dialog);
     connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
     connect(dialog, &QDialog::rejected, this, [this, dialog] {
@@ -787,9 +1267,9 @@ void ExtensionsDialog::showSignIn(const ExtensionSignIn::View &view, const Exten
         choices = new QComboBox(dialog);
         for (const auto &choice : choose->options) choices->addItem(choice.label, choice.id);
         layout->addWidget(choices);
-        action = QStringLiteral("Choose");
+        action = QStringLiteral("Continue");
     } else if (const auto *credential = std::get_if<MaskedInput>(&prompt.form)) {
-        label(credential->credential == QStringLiteral("password") ? QStringLiteral("Password")
+        addText(credential->credential == QStringLiteral("password") ? QStringLiteral("Password")
             : credential->credential == QStringLiteral("token") ? QStringLiteral("Access token") : QStringLiteral("One-time code"));
         secret = new QLineEdit(dialog);
         secret->setEchoMode(QLineEdit::Password);
@@ -797,45 +1277,46 @@ void ExtensionsDialog::showSignIn(const ExtensionSignIn::View &view, const Exten
         layout->addWidget(secret);
         action = QStringLiteral("Submit");
     } else if (std::holds_alternative<Loopback>(prompt.form)) {
-        if (prompt.waiting) label(QStringLiteral("Waiting for the browser callback."));
+        if (prompt.waiting) addText(QStringLiteral("Waiting for the browser callback."), false, true);
         action = QStringLiteral("Wait for callback");
     } else {
         const auto *device = std::get_if<DeviceCode>(&prompt.form);
         const auto *url = std::get_if<OpenUrl>(&prompt.form);
         if (device) {
-            label(QStringLiteral("Copy or note this code before opening the browser."));
-            label(device->code)->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
+            addText(QStringLiteral("Copy or note this code before opening the browser."));
+            auto *codeLbl = addText(device->code, true);
+            codeLbl->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
         }
         if (device || url) {
-            label(QStringLiteral("Open %1 in the browser?").arg(device ? device->url.authority() : url->url.authority()));
+            addText(QStringLiteral("Open %1 in the browser?").arg(device ? device->url.authority() : url->url.authority()));
             action = QStringLiteral("Open browser");
             opensUrl = true;
         }
     }
 
-    auto *accept = buttons->addButton(action, QDialogButtonBox::ActionRole);
-    accept->setObjectName(QStringLiteral("extensionSignInAccept"));
-    accept->setAutoDefault(false);
-    accept->setEnabled(!secret && !prompt.waiting);
+    auto *acceptBtn = buttons->addButton(action, QDialogButtonBox::ActionRole);
+    acceptBtn->setObjectName(QStringLiteral("extensionSignInAccept"));
+    acceptBtn->setAutoDefault(false);
+    acceptBtn->setEnabled(!secret && !prompt.waiting);
     if (secret) {
-        auto *limit = label(QStringLiteral("Enter valid text of at most 1,024 UTF-8 bytes."));
+        auto *limit = addText(QStringLiteral("Enter valid text of at most 1,024 UTF-8 bytes."), false, true);
         limit->hide();
-        connect(secret, &QLineEdit::textChanged, accept, [accept, limit](const QString &text) {
+        connect(secret, &QLineEdit::textChanged, acceptBtn, [acceptBtn, limit](const QString &text) {
             const bool valid = validMaskedValue(text);
-            accept->setEnabled(valid);
+            acceptBtn->setEnabled(valid);
             limit->setVisible(!text.isEmpty() && !valid);
         });
     }
-    connect(accept, &QPushButton::clicked, dialog, [this, dialog, choices, secret, accept, opensUrl, ticket = prompt.ticket] {
+    connect(acceptBtn, &QPushButton::clicked, dialog, [this, dialog, choices, secret, acceptBtn, opensUrl, ticket = prompt.ticket] {
         if (!m_client || m_prompt != dialog) return;
         if (opensUrl) {
-            accept->setEnabled(false);
+            acceptBtn->setEnabled(false);
             launchSignInUrl(ticket);
             return;
         }
         const auto value = choices ? choices->currentData().toString() : secret ? secret->text() : QString();
         if (secret) { secret->clear(); secret->setEnabled(false); }
-        accept->setEnabled(false);
+        acceptBtn->setEnabled(false);
         m_client->post([id = m_signInExtension, owner = m_signInOwner, ticket, value](AppCore &core) {
             if (auto *host = core.extensionHost()) host->answerSignIn(id, owner, ticket, value);
         });

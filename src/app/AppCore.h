@@ -32,7 +32,7 @@
 #include <optional>
 
 namespace muzaiten::domain { class HistoryPath; class DomainCoordinator; struct NativeListenAssociation; struct PortableMatch; }
-namespace ExtensionCatalogue { struct ActionSelection; }
+namespace ExtensionCatalogue { struct ActionSelection; struct DirectActionSelection; }
 class CoreScanStore;
 
 class Database;
@@ -265,6 +265,8 @@ public:
     using LocalFileAdmissionReply = std::function<void(LocalFileAdmissionResult)>;
     void admitLocalFiles(QObject *requester, QStringList paths, LocalFileAdmissionReply reply,
         std::function<bool()> cancelled = {});
+    void admitExtensionTracks(QObject *requester, QVector<Track> tracks, LocalFileAdmissionReply reply,
+        std::function<bool()> cancelled = {});
     struct TrackFlagEdit {
         QString path;
         bool on = false;
@@ -311,6 +313,8 @@ public:
     QString databasePath() const;
     void submitCatalogueAction(ExtensionCatalogue::ActionSelection selection, QJsonObject input,
                                std::function<void(QJsonObject)> reply);
+    void submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelection selection,
+                                     std::function<void(QJsonObject)> reply);
     const StoreGeneration &stores() const { return m_stores; }
     QString playlistDatabasePath() const;
     QString featuresPath() const;

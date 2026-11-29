@@ -488,9 +488,21 @@ bool choose(ExtensionsDialog &manager, int index)
 
 const auto passphrase = u"synthetic-vault-passphrase é e\u0301 🛰   "_s;
 
+bool ensureVaultVisible(ExtensionsDialog &manager)
+{
+    auto *toggle = manager.findChild<QPushButton *>(u"extensionVaultToggle"_s);
+    auto *create = manager.findChild<QPushButton *>(u"extensionVaultCreate"_s);
+    if (toggle && create && !create->isVisibleTo(&manager)) {
+        QTest::mouseClick(toggle, Qt::LeftButton);
+        return QTest::qWaitFor([create, &manager] { return create->isVisibleTo(&manager); });
+    }
+    return true;
+}
+
 bool vaultAction(ExtensionsDialog &manager, bool create, const QString &text, const QString &confirmation = {},
                  bool accepts = true)
 {
+    if (!ensureVaultVisible(manager)) return false;
     auto *button = manager.findChild<QPushButton *>(create ? u"extensionVaultCreate"_s : u"extensionVaultUnlock"_s);
     if (!button || !QTest::qWaitFor([button] { return button->isEnabled(); })) return false;
     bool exercised = false;
@@ -514,6 +526,7 @@ bool vaultAction(ExtensionsDialog &manager, bool create, const QString &text, co
 
 bool lockVault(ExtensionsDialog &manager)
 {
+    if (!ensureVaultVisible(manager)) return false;
     auto *button = manager.findChild<QPushButton *>(u"extensionVaultLock"_s);
     if (!button || !QTest::qWaitFor([button] { return button->isEnabled(); })) return false;
     QTest::mouseClick(button, Qt::LeftButton);
@@ -522,6 +535,7 @@ bool lockVault(ExtensionsDialog &manager)
 
 QString copyNative(ExtensionsDialog &manager, int destination, bool accept = true)
 {
+    if (!ensureVaultVisible(manager)) return {};
     auto *button = manager.findChild<QPushButton *>(u"extensionCopyCredentials"_s);
     auto *status = manager.findChild<QLabel *>(u"extensionCopyStatus"_s);
     if (!button || !status || !QTest::qWaitFor([button] { return button->isEnabled(); })) return {};
@@ -1328,6 +1342,20 @@ private slots:
         QVERIFY(f.connection(second).ref.id != previousApproval.id);
         QCOMPARE(f.run({{u"op"_s, u"delete"_s}, {u"context"_s, previousApproval.toJson()}}, second), u"stale_connection"_s);
         QCOMPARE(f.call(u"get"_s, {}, second), u"secret_missing"_s);
+
+        // Approving an update with session migration carries both the connection ID
+        // and the registered keyring secret across the executable fingerprint change.
+        QCOMPARE(f.call(u"put"_s, u"first"_s, second), u"ok"_s);
+        const auto migratedConn = f.connection(second).ref;
+        QVERIFY(f.add(second, u"3"_s));
+        std::optional<bool> updateOk;
+        f.host()->approveUpdate(second, {ExtensionSecrets::capability}, true,
+            [&updateOk](bool ok, QString) { updateOk = ok; });
+        QTRY_VERIFY(updateOk.has_value());
+        QVERIFY(*updateOk);
+        QTRY_VERIFY(f.connection(second).connected && f.connection(second).ref.generation > migratedConn.generation);
+        QCOMPARE(f.connection(second).ref.id, migratedConn.id);
+        QCOMPARE(f.call(u"get"_s, u"first"_s, second), u"ok"_s);
 
         QVERIFY(lockDefaultCollection());
         QCOMPARE(f.call(u"get"_s), u"secret_locked"_s);

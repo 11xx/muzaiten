@@ -14,7 +14,8 @@
 #include <utility>
 
 namespace {
-constexpr qsizetype lineLimit = 1024 * 1024;
+constexpr qsizetype defaultLineLimit = 1024 * 1024;
+constexpr qsizetype bulkLineLimit = 16 * 1024 * 1024;
 constexpr int pendingLimit = 16;
 constexpr qint64 lateReplyMs = 120000;
 qint64 now() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
@@ -40,7 +41,8 @@ QString requestError(const QString &method, const QJsonObject &error, const std:
     const bool playlistWrite = method == "playlists.list"_L1 || method == "playlists.read"_L1
         || method == "playlists.apply_diff"_L1 || method == "track.feedback"_L1;
     const bool radio = method == "radio.start"_L1 || method == "radio.next"_L1 || method == "radio.tune"_L1;
-    if (resource || mediaOrLease || playlistWrite || radio
+    const bool accounts = method == "accounts.list"_L1 || method == "accounts.switch"_L1;
+    if (resource || mediaOrLease || playlistWrite || radio || accounts
         || method == "catalogue.page"_L1 || method == "catalogue.search"_L1 || method == "catalogue.detail"_L1) {
         if ((error.contains(QStringLiteral("connection")) || error.contains(QStringLiteral("generation")))
             && ExtensionConnectionRef::read(error) != scope) return QStringLiteral("stale_connection");
@@ -163,7 +165,7 @@ bool ExtensionProcess::send(const QJsonObject &message)
 {
     if (!running()) return false;
     const QByteArray line = QJsonDocument(message).toJson(QJsonDocument::Compact) + '\n';
-    if (line.size() > lineLimit || m_process->bytesToWrite() + line.size() > 4 * lineLimit) {
+    if (line.size() > defaultLineLimit || m_process->bytesToWrite() + line.size() > 4 * defaultLineLimit) {
         fail(QStringLiteral("extension_output_limit"));
         return false;
     }
@@ -335,7 +337,17 @@ void ExtensionProcess::readOutput()
         m_process->readAllStandardOutput();
         return;
     }
-    if (m_process->bytesAvailable() + m_input.size() > 2 * lineLimit) {
+    const auto activeLineLimit = [&] {
+        for (const auto &p : m_pending) {
+            if (p.sent && (p.method == QStringLiteral("actions.invoke")
+                           || p.method == QStringLiteral("playlists.read"))) {
+                return bulkLineLimit;
+            }
+        }
+        return defaultLineLimit;
+    };
+    const qsizetype currentLimit = activeLineLimit();
+    if (m_process->bytesAvailable() + m_input.size() > 2 * currentLimit) {
         fail(QStringLiteral("extension_protocol_error"));
         return;
     }
@@ -346,7 +358,7 @@ void ExtensionProcess::readOutput()
         consumed += chunk.size();
         qsizetype newline = -1;
         while ((newline = m_input.indexOf('\n')) >= 0) {
-            if (newline + 1 > lineLimit) { fail(QStringLiteral("extension_protocol_error")); return; }
+            if (newline + 1 > activeLineLimit()) { fail(QStringLiteral("extension_protocol_error")); return; }
             const QByteArray line = m_input.left(newline);
             m_input.remove(0, newline + 1);
             QStringDecoder decoder(QStringDecoder::Utf8, QStringConverter::Flag::Stateless);
@@ -356,10 +368,10 @@ void ExtensionProcess::readOutput()
             if (decoder.hasError() || error.error != QJsonParseError::NoError || !document.isObject()) {
                 fail(QStringLiteral("extension_protocol_error")); return;
             }
-            receive(document.object());
+            receive(document.object(), newline + 1);
             if (m_failureReported || m_stopping) return;
         }
-        if (m_input.size() >= lineLimit) { fail(QStringLiteral("extension_protocol_error")); return; }
+        if (m_input.size() >= activeLineLimit()) { fail(QStringLiteral("extension_protocol_error")); return; }
         if (consumed >= 256 * 1024) {
             if (!m_readScheduled) {
                 m_readScheduled = true;
@@ -372,11 +384,12 @@ void ExtensionProcess::readOutput()
         }
     }
 }
-void ExtensionProcess::receive(const QJsonObject &message)
+void ExtensionProcess::receive(const QJsonObject &message, qsizetype lineBytes)
 {
     if (message.value(QStringLiteral("v")) != QJsonValue(1)) { fail(QStringLiteral("extension_protocol_error")); return; }
     const QString type = message.value(QStringLiteral("type")).toString();
     if (!m_ready) {
+        if (lineBytes > defaultLineLimit) { fail(QStringLiteral("extension_protocol_error")); return; }
         const auto identity = message.value(QStringLiteral("extension")).toObject();
         if (type != QStringLiteral("hello") || message.value(QStringLiteral("protocol_version")) != QJsonValue(1)
             || identity.value(QStringLiteral("id")).toString() != m_manifest.status.id
@@ -412,6 +425,12 @@ void ExtensionProcess::receive(const QJsonObject &message)
         }
         const auto pending = m_pending.value(id);
         if (!pending.sent) { fail(QStringLiteral("extension_protocol_error")); return; }
+        const bool isBulkMethod = pending.method == QStringLiteral("actions.invoke")
+            || pending.method == QStringLiteral("playlists.read");
+        if (lineBytes > defaultLineLimit && !isBulkMethod) {
+            fail(QStringLiteral("extension_protocol_error"));
+            return;
+        }
         if (now() >= pending.deadline) {
             finish(id, Async::Status::Failed, value, QStringLiteral("timeout"));
             return;
@@ -424,6 +443,8 @@ void ExtensionProcess::receive(const QJsonObject &message)
         }
         finish(id, success ? Async::Status::Ok : Async::Status::Failed, value,
                success ? QString() : requestError(pending.method, message.value(QStringLiteral("error")).toObject(), scope));
+    } else if (lineBytes > defaultLineLimit) {
+        fail(QStringLiteral("extension_protocol_error"));
     } else if (type == QStringLiteral("ack")) {
         qint64 sequence = 0;
         if (!extensionPositiveInteger(message.value(QStringLiteral("seq")), sequence)) { fail(QStringLiteral("extension_protocol_error")); return; }

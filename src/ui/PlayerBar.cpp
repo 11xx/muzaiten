@@ -1851,9 +1851,11 @@ void PlayerBar::setExtensions(const QVector<ExtensionStatus> &extensions)
 {
     if (!m_extensionsMenu) return;
     QVector<ExtensionMenuEntry> entries;
+    QHash<QString, int> destCountByExt;
     for (const auto &extension : extensions) {
         if (!extensionCanInvokeActions(extension.state)) continue;
         if (extension.granted.contains(QStringLiteral("catalogue"))) {
+            destCountByExt[extension.id] = static_cast<int>(extension.destinations.size());
             for (const auto &destination : extension.destinations)
                 entries.append({extension.id, extension.name, destination});
         }
@@ -1867,16 +1869,42 @@ void PlayerBar::setExtensions(const QVector<ExtensionStatus> &extensions)
     m_extensionsMenu->clear();
     m_extensionsMenu->addAction(QStringLiteral("Manage extensions…"), this, &PlayerBar::manageExtensionsRequested);
     if (!m_extensionMenuEntries.isEmpty()) m_extensionsMenu->addSeparator();
+    QHash<QString, QMenu *> extSubmenus;
     for (const auto &entry : m_extensionMenuEntries) {
+        const bool groupInSubmenu = destCountByExt.value(entry.extension) > 3;
         std::visit([&](const auto &value) {
-            QString text = QStringLiteral("%1: %2").arg(entry.name, value.label);
-            text.replace(QLatin1Char('&'), QStringLiteral("&&"));
-            m_extensionsMenu->addAction(text, this, [this, id = entry.extension, value] {
-                if constexpr (std::is_same_v<std::decay_t<decltype(value)>, ExtensionDestination>)
-                    emit extensionDestinationRequested(id, value.id);
-                else
-                    emit extensionActionRequested(id, value);
-            });
+            if (groupInSubmenu) {
+                QMenu *sub = extSubmenus.value(entry.extension, nullptr);
+                if (!sub) {
+                    QString title = entry.name;
+                    title.replace(QLatin1Char('&'), QStringLiteral("&&"));
+                    sub = m_extensionsMenu->addMenu(title);
+                    extSubmenus.insert(entry.extension, sub);
+                }
+                QString itemText = value.label;
+                itemText.replace(QLatin1Char('&'), QStringLiteral("&&"));
+                if constexpr (!std::is_same_v<std::decay_t<decltype(value)>, ExtensionDestination>) {
+                    if (!sub->isEmpty() && !sub->property("hasActionSep").toBool()) {
+                        sub->addSeparator();
+                        sub->setProperty("hasActionSep", true);
+                    }
+                }
+                sub->addAction(itemText, this, [this, id = entry.extension, value] {
+                    if constexpr (std::is_same_v<std::decay_t<decltype(value)>, ExtensionDestination>)
+                        emit extensionDestinationRequested(id, value.id);
+                    else
+                        emit extensionActionRequested(id, value);
+                });
+            } else {
+                QString text = QStringLiteral("%1: %2").arg(entry.name, value.label);
+                text.replace(QLatin1Char('&'), QStringLiteral("&&"));
+                m_extensionsMenu->addAction(text, this, [this, id = entry.extension, value] {
+                    if constexpr (std::is_same_v<std::decay_t<decltype(value)>, ExtensionDestination>)
+                        emit extensionDestinationRequested(id, value.id);
+                    else
+                        emit extensionActionRequested(id, value);
+                });
+            }
         }, entry.entry);
     }
 }

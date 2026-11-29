@@ -68,6 +68,19 @@ void ListenTracker::playbackStateChanged(bool playing)
     }
 }
 
+void ListenTracker::updateDuration(qint64 durationMs)
+{
+    if (!m_hasCurrentTrack || durationMs <= 0) {
+        return;
+    }
+    if (m_currentTrack.durationMs > 0 && std::abs(m_currentTrack.durationMs - durationMs) < 1000) {
+        return;
+    }
+    m_currentTrack.durationMs = durationMs;
+    m_requiredMs = requiredListenMs(m_currentTrack);
+    checkListenProgress();
+}
+
 void ListenTracker::checkListenProgress()
 {
     if (!m_playing || !m_hasCurrentTrack || m_listenReached) {

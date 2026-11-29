@@ -1,5 +1,6 @@
 #include "ui/trackinfo/TrackInfoPanel.h"
 
+#include "core/MediaRef.h"
 #include "ui/trackinfo/TrackInfoSettings.h"
 #include "ui/trackinfo/TrackInfoSettingsDialog.h"
 
@@ -423,13 +424,18 @@ void TrackInfoPanel::updateTrackInfoLabels()
                                           m_trackInfoMetadataItems,
                                           m_trackInfoMetadataSeparator,
                                           m_trackInfoMetadataSpacing);
+    const QString sourceLine = isExtensionMedia(m_currentTrack.path)
+        ? (!m_currentTrack.sourceAttribution.trimmed().isEmpty()
+               ? m_currentTrack.sourceAttribution.trimmed()
+               : QStringLiteral("Extension stream"))
+        : m_currentTrack.path;
     const QVector<QPair<QWidget *, QString>> values = {
         {m_trackInfoTitle, m_currentTrack.title.isEmpty() ? m_currentTrack.filename : m_currentTrack.title},
         {m_trackInfoArtist, m_currentTrack.artistName},
         {m_trackInfoAlbum, m_currentTrack.albumTitle},
         {m_trackInfoYear, displayDate(m_currentTrack)},
         {m_trackInfoProperties, metadata},
-        {m_trackInfoFile, m_currentTrack.path},
+        {m_trackInfoFile, sourceLine},
     };
     for (const auto &[label, text] : values) {
         static_cast<TrackInfoLabel *>(label)->setFullText(text);
@@ -437,7 +443,7 @@ void TrackInfoPanel::updateTrackInfoLabels()
         // a blank line in the panel, so collapse it instead of rendering empty.
         label->setVisible(!label->property("muzaitenHidden").toBool() && !text.trimmed().isEmpty());
     }
-    m_trackInfoFile->setToolTip(m_currentTrack.path);
+    m_trackInfoFile->setToolTip(sourceLine);
 }
 
 void TrackInfoPanel::configure(QWidget *dialogParent)

@@ -121,6 +121,7 @@ private slots:
     void schemaTwoMigrationPreservesConnectionsAndEnrichesEvents();
     void faultyMigrationDroppingUnackedRowsFailsAndRollsBack();
     void sessionListenCorrelationIsIdempotentAndRejectsConflict();
+    void migrateFingerprintPreservesConnectionIdAndBumpsGeneration();
     void newerStoreIsRefusedWithoutChangingItsJournalMode();
 };
 
@@ -611,6 +612,54 @@ void ExtensionOutboxTest::sessionListenCorrelationIsIdempotentAndRejectsConflict
     QVERIFY(lookup->value.has_value());
     QCOMPARE(lookup->value->listenId, QStringLiteral("listen_01h00000000000000000000001"));
     QCOMPARE(lookup->value->connectionId, QStringLiteral("conn-1"));
+}
+
+void ExtensionOutboxTest::migrateFingerprintPreservesConnectionIdAndBumpsGeneration()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const auto path = directory.filePath(QStringLiteral("extensions.sqlite"));
+    Box box(path);
+    QVERIFY(box.initialize()->ok);
+
+    struct ConnRes { bool done = false; QVector<ExtensionStoredConnection> rows; QString code; };
+    auto runConn = [&](ExtensionConnectionOperation op) {
+        auto res = std::make_shared<ConnRes>();
+        box.outbox->connections(std::move(op), [res](QVector<ExtensionStoredConnection> rows, QString code) {
+            res->rows = std::move(rows); res->code = std::move(code); res->done = true;
+        });
+        awaitCallback([&] { return res->done; });
+        return res;
+    };
+
+    ExtensionConnectionOperation openOp;
+    openOp.kind = ExtensionConnectionOperation::Kind::Open;
+    openOp.extension = QStringLiteral("org.muzaiten.ytm");
+    openOp.fingerprint = QByteArray("old-fp-hash");
+    openOp.accountHash = QByteArray("acct-hash");
+    const auto opened = runConn(openOp);
+    QVERIFY(opened->code.isEmpty());
+    QCOMPARE(opened->rows.size(), 1);
+    const auto origRef = opened->rows.first().status.ref;
+    QCOMPARE(origRef.generation, 1);
+
+    ExtensionConnectionOperation migrateOp;
+    migrateOp.kind = ExtensionConnectionOperation::Kind::MigrateFingerprint;
+    migrateOp.extension = openOp.extension;
+    migrateOp.fingerprint = QByteArray("old-fp-hash");
+    migrateOp.newFingerprint = QByteArray("new-fp-hash");
+    migrateOp.ref = origRef;
+    const auto migrated = runConn(migrateOp);
+    QVERIFY(migrated->code.isEmpty());
+    QCOMPARE(migrated->rows.size(), 1);
+    QCOMPARE(migrated->rows.first().status.ref.id, origRef.id);
+    QCOMPARE(migrated->rows.first().status.ref.generation, 2);
+    QCOMPARE(migrated->rows.first().fingerprint, QByteArray("new-fp-hash"));
+    QVERIFY(!migrated->rows.first().status.retired);
+
+    // Replaying with stale generation/old fingerprint is cleanly rejected.
+    const auto stale = runConn(migrateOp);
+    QCOMPARE(stale->code, QStringLiteral("stale_connection"));
 }
 
 // Refusal of a newer operational schema happens before switching a real

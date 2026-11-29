@@ -1,6 +1,7 @@
 #include "runtime/QueueSession.h"
 #include "app/LegacyConversion.h"
 #include "domain/DomainCoordinator.h"
+#include "extensions/CatalogueObservation.h"
 #include "musicdata/CodecError.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/ReaderRules.h"
@@ -690,6 +691,30 @@ QVector<Track> hydrateQueueTracks(CoreStore &core, LegacySource::PlaybackWitness
             auto &indices = subjectTracks[subjectKey];
             if (indices.isEmpty()) subjects.push_back(subject);
             indices.push_back(tracks.size());
+        } else if (extensionMedia) {
+            if (const auto ref = MediaRef::fromUri(track.path)) {
+                const auto rec = core.observationIdentity(
+                    ExtensionCatalogue::mediaTrackIdentity(ref->extensionId, ref->item, RecordKind::Recording));
+                if (rec && *rec && !(*rec)->empty()) {
+                    auto &identity = track.localCatalogue.emplace();
+                    identity.recording = QString::fromStdString(**rec);
+                    identity.observedRecording = identity.recording;
+                    if (const auto canonicalGroup = core.canonical(AliasRelation::SameAs, **rec);
+                        canonicalGroup && !canonicalGroup->canonical.empty()) {
+                        identity.canonicalRecording = QString::fromStdString(canonicalGroup->canonical);
+                    } else {
+                        identity.canonicalRecording = identity.recording;
+                    }
+                    const auto lst = core.observationIdentity(
+                        ExtensionCatalogue::mediaTrackIdentity(ref->extensionId, ref->item, RecordKind::Listing));
+                    if (lst && *lst && !(*lst)->empty() && track.extensionListingId.isEmpty())
+                        track.extensionListingId = QString::fromStdString(**lst);
+                    const std::string subject = identity.canonicalRecording.toStdString();
+                    auto &indices = subjectTracks[identity.canonicalRecording];
+                    if (indices.isEmpty()) subjects.push_back(subject);
+                    indices.push_back(tracks.size());
+                }
+            }
         }
         if (clearOccurrenceId) track.queueOccurrenceId.clear();
         tracks.append(std::move(track));
@@ -835,6 +860,7 @@ std::vector<PlaylistOccurrenceInput> playlistMirrorInputs(const QVector<Track> &
         setMember(display, "duration_ms", Value{static_cast<std::uint64_t>(std::max<qint64>(0, track.durationMs))});
         setMember(body, "display", std::move(display));
         std::string recording = track.localCatalogue ? track.localCatalogue->recording.toStdString() : std::string{};
+        std::string extensionListing = track.extensionListingId.toStdString();
         if (recording.empty() && track.localFile) {
             if (auto *core = ensureReader()) {
                 (void)core->visitLocalFile(QFile::encodeName(track.path).toStdString(),
@@ -844,15 +870,33 @@ std::vector<PlaylistOccurrenceInput> playlistMirrorInputs(const QVector<Track> &
                             recording = std::string(file.recording);
                     });
             }
+        } else if (isExtensionMedia(track.path) && (recording.empty() || extensionListing.empty())) {
+            if (const auto ref = MediaRef::fromUri(track.path)) {
+                if (auto *core = ensureReader()) {
+                    if (recording.empty()) {
+                        if (const auto rec = core->observationIdentity(
+                                ExtensionCatalogue::mediaTrackIdentity(ref->extensionId, ref->item, RecordKind::Recording));
+                            rec && *rec && !(*rec)->empty()) {
+                            recording = **rec;
+                        }
+                    }
+                    if (extensionListing.empty()) {
+                        if (const auto lst = core->observationIdentity(
+                                ExtensionCatalogue::mediaTrackIdentity(ref->extensionId, ref->item, RecordKind::Listing));
+                            lst && *lst && !(*lst)->empty()) {
+                            extensionListing = **lst;
+                        }
+                    }
+                }
+            }
         }
         setMember(body, "recording", recording.empty() ? Value{} : stringValue(recording));
         setMember(body, "status", stringValue(!recording.empty() ? "resolved" : track.missing ? "missing" : "unresolved"));
         if (track.localFile) {
             const auto id = track.localFile->id.toStdString();
             if (isHeld(id, "file")) setMember(body, "bound_to", stringValue(id));
-        } else if (!track.extensionListingId.isEmpty()) {
-            const auto id = track.extensionListingId.toStdString();
-            if (isHeld(id, "listing")) setMember(body, "bound_to", stringValue(id));
+        } else if (!extensionListing.empty()) {
+            if (isHeld(extensionListing, "listing")) setMember(body, "bound_to", stringValue(extensionListing));
         }
         if (validConnectionTypeId(track.extensionConnectionId)) {
             const auto id = track.extensionConnectionId.toStdString();

@@ -566,6 +566,7 @@ std::optional<Request> encode(const Query &query, const ExtensionConnectionRef &
         if constexpr (std::is_same_v<T, Detail>) {
             if (!validRef(input.ref) || !compatible(input.ref, input.kind)) return {};
             params.insert("ref"_L1, QJsonObject{{u"service"_s, input.ref.service}, {u"item"_s, input.ref.item}, {u"key"_s, input.ref.key}});
+            if (input.limit > 0) params.insert("limit"_L1, std::clamp(input.limit, 1, 100));
             return Request{u"catalogue.detail"_s, std::move(params)};
         } else if constexpr (std::is_same_v<T, Browse>) {
             if (input.destination.isEmpty() || !safeText(input.destination, keyBytes)) return {};
@@ -587,8 +588,17 @@ std::optional<Decoded> decode(const QJsonObject &response, const Query &query)
     Decoded result;
     if (const auto *detail = std::get_if<Detail>(&query)) {
         auto &item = result.content.emplace<Item>();
-        if (response.contains("items"_L1) || response.contains("next"_L1) || !reader.readItem(response.value("item"_L1), item)
+        if (!reader.readItem(response.value("item"_L1), item)
             || item.source.ref != detail->ref || item.kind != detail->kind) return {};
+        if (response.contains("items"_L1) && !reader.items(response.value("items"_L1), result.detailItems))
+            return {};
+        if (response.contains("next"_L1) && !reader.next(response.value("next"_L1), result.next))
+            return {};
+        if (const auto total = response.value("total_count"_L1); !total.isUndefined() && !total.isNull()) {
+            const qint64 count = total.toInteger(-1);
+            if (!total.isDouble() || count < 0 || count > 1000000) return {};
+            result.detailTotalCount = static_cast<int>(count);
+        }
     } else {
         auto &page = result.content.emplace<Page>();
         if (response.contains("item"_L1) || !reader.items(response.value("items"_L1), page.items)

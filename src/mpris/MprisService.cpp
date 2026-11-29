@@ -634,7 +634,24 @@ QVariantMap MprisService::buildMetadata(const Track &track) const
     if (track.effectiveRating0To100 >= 0) {
         map.insert(QStringLiteral("xesam:userRating"), static_cast<double>(track.effectiveRating0To100) / 100.0);
     }
+    if (m_artworkUrl.isValid() && !m_artworkUrl.isEmpty()) {
+        map.insert(QStringLiteral("mpris:artUrl"), m_artworkUrl.toString());
+    }
     return map;
+}
+
+void MprisService::setArtworkUrl(const QUrl &url)
+{
+    if (m_artworkUrl == url) {
+        return;
+    }
+    m_artworkUrl = url;
+    if (!m_registered) {
+        return;
+    }
+    QVariantMap changed;
+    changed.insert(QStringLiteral("Metadata"), buildMetadata(m_track));
+    emitPropertiesChanged(QString::fromLatin1(playerInterface), changed);
 }
 
 QString MprisService::buildCurrentTrackJson(const Track &track) const
@@ -712,6 +729,9 @@ QString MprisService::buildCurrentTrackJson(const Track &track) const
     }
     if (!musicbrainz.isEmpty()) {
         trackObj.insert(QStringLiteral("musicbrainz"), musicbrainz);
+    }
+    if (m_artworkUrl.isValid() && !m_artworkUrl.isEmpty()) {
+        insertString(trackObj, QStringLiteral("artwork_url"), m_artworkUrl.toString());
     }
 
     QJsonObject audio;

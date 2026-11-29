@@ -39,6 +39,7 @@ class QDialog;
 class QEvent;
 class QImage;
 class PlayerBar;
+class NavigationBar;
 class PanelSearchController;
 struct MainPanelTarget;
 class QTimer;
@@ -438,6 +439,7 @@ private:
     QStackedWidget *m_libraryCenterStack = nullptr;
     QSplitter *m_centerSplitter = nullptr;
     PlayerBar *m_playerBar = nullptr;
+    NavigationBar *m_navBar = nullptr;
     ReadFailureBanner *m_albumFailureBanner = nullptr;
     AlbumGrid *m_albumGrid = nullptr;
     ReadFailureBanner *m_trackFailureBanner = nullptr;

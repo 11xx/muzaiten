@@ -166,6 +166,7 @@ std::streamsize OutputStage::xsputn(const char *data, std::streamsize size)
     requireRule(!sealed && bytes <= limits.stageBytes - written, "RESOURCE-REFUSED");
     checkOutputIo(std::fwrite(data, 1, static_cast<std::size_t>(size), file) == bytes);
     written += bytes;
+    ownStagedBytes += bytes;
     return size;
 }
 
@@ -222,7 +223,8 @@ OutputStage::DescriptorIdentity OutputStage::descriptorIdentity() const
 
 void OutputStage::publish(std::ostream *destinationStream)
 {
-    const auto bytes = context.report.stagedBytes;
+    const auto bytes = ownStagedBytes;
+    requireRule(context.report.stagedBytes <= context.options.limits.outputBytes, "RESOURCE-REFUSED");
     requireRule(bytes <= context.options.limits.outputBytes, "RESOURCE-REFUSED");
     seal();
     context.checkpoint();

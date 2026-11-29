@@ -206,7 +206,12 @@ void AppCore::recordSelectedListen(const Track &track, qint64 startedAt, const Q
     const bool staged = m_delivery->owe({id, startedAt, track}, owed, false) >= 0;
     if (!staged) historyFailed(m_delivery->lastError());
     ++m_pendingSelectedListens;
-    const auto done = [this, id, association = command.association, accepted = std::move(accepted), staged](CoreResult<NativeListenOutcome> result) {
+    const std::string listenFileId = track.localFile ? track.localFile->id.toStdString() : std::string{};
+    const std::string listenRecId = !command.recording.empty()
+        ? command.recording
+        : (track.localCatalogue ? track.localCatalogue->canonicalRecording.toStdString() : std::string{});
+    const auto done = [this, id, association = command.association, accepted = std::move(accepted), staged,
+                       listenFileId, listenRecId, startedAt](CoreResult<NativeListenOutcome> result) {
         const auto drained = qScopeGuard([this] { finishSelectedListen(); });
         if (!result) {
             // An ambiguous write leaves the private effects for recovery at
@@ -219,27 +224,23 @@ void AppCore::recordSelectedListen(const Track &track, qint64 startedAt, const Q
             if (m_player) m_player->attachListenId(QString::fromStdString(association->session), id);
             publishSelectedSessionListen(id, *association);
         }
+        if (m_selectedHistory) {
+            const QString projPath = muzaiten::projections::historyAffinityProjectionPath(*m_selectedHistory);
+            if (const auto delta = muzaiten::projections::HistoryAffinityRegistry::deltaFor(projPath)) {
+                delta->recordListen(listenFileId, listenRecId, startedAt, /*isImported=*/false);
+            }
+        }
         if (staged && !m_delivery->accept(id)) {
             historyFailed(m_delivery->lastError());
             return;
         }
         accepted();
     };
-    const std::string listenFileId = track.localFile ? track.localFile->id.toStdString() : std::string{};
-    const std::string listenRecId = !command.recording.empty()
-        ? command.recording
-        : (track.localCatalogue ? track.localCatalogue->canonicalRecording.toStdString() : std::string{});
     auto sent = m_catalogueOwner->submit(this, std::move(command), done);
     if (!sent) {
         m_delivery->discard(id);
         done(std::unexpected(sent.error()));
         return;
-    }
-    if (m_selectedHistory) {
-        const QString projPath = muzaiten::projections::historyAffinityProjectionPath(*m_selectedHistory);
-        if (const auto delta = muzaiten::projections::HistoryAffinityRegistry::deltaFor(projPath)) {
-            delta->recordListen(listenFileId, listenRecId, startedAt, /*isImported=*/false);
-        }
     }
     m_playingListenId = id;
 }

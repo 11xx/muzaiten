@@ -87,6 +87,8 @@ QJsonObject extensionStatusJson(const ExtensionStatus &status)
         auto row = value.ref.toJson();
         row.insert(QStringLiteral("connected"), value.connected);
         row.insert(QStringLiteral("retired"), value.retired);
+        if (!value.accountLabel.isEmpty()) row.insert(QStringLiteral("account_label"), value.accountLabel);
+        if (!value.accountHandle.isEmpty()) row.insert(QStringLiteral("account_handle"), value.accountHandle);
         row.insert(QStringLiteral("work"), QJsonObject{
             {QStringLiteral("active"), value.work.active},
             {QStringLiteral("pending"), value.work.pending ? QJsonValue(*value.work.pending) : QJsonValue()},
@@ -101,7 +103,13 @@ QJsonObject extensionStatusJson(const ExtensionStatus &status)
             {QStringLiteral("optional_capabilities"), QJsonArray::fromStringList(status.optionalCapabilities)},
             {QStringLiteral("available_optional"), QJsonArray::fromStringList(status.availableOptional)},
             {QStringLiteral("granted"), QJsonArray::fromStringList(status.granted)},
-            {QStringLiteral("sign_in_available"), status.signInAvailable}, {QStringLiteral("readiness"), readiness}, {QStringLiteral("connections"), connections},
+            {QStringLiteral("sign_in_available"), status.signInAvailable},
+            {QStringLiteral("update_available"), status.updateAvailable},
+            {QStringLiteral("approved_version"), status.approvedVersion},
+            {QStringLiteral("has_migratable_session"), status.hasMigratableSession},
+            {QStringLiteral("account_label"), status.accountLabel},
+            {QStringLiteral("account_handle"), status.accountHandle},
+            {QStringLiteral("readiness"), readiness}, {QStringLiteral("connections"), connections},
             {QStringLiteral("state"), extensionStateName(status.state)}, {QStringLiteral("message"), status.message},
             {QStringLiteral("actions"), actions}, {QStringLiteral("outbox_backlog"), status.outboxBacklog},
             {QStringLiteral("oldest_unacked_ms"), status.oldestUnackedMs}, {QStringLiteral("last_error"), status.lastError}};

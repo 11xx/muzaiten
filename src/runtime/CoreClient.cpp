@@ -546,6 +546,51 @@ void CoreClient::admitLocalFiles(QObject *context, QStringList paths,
     });
 }
 
+void CoreClient::admitExtensionTracks(QObject *context, QVector<Track> tracks,
+    std::function<void(AppCore::LocalFileAdmissionResult)> done,
+    std::shared_ptr<const std::atomic_bool> cancelled)
+{
+    QObject *target = context ? context : this;
+    Q_ASSERT(target->thread() == thread());
+    const QPointer<QObject> interest(target);
+    auto localCancel = std::make_shared<std::atomic_bool>(false);
+    const auto closed = connect(target, &QObject::destroyed, this, [localCancel] {
+        localCancel->store(true, std::memory_order_release);
+    });
+    if (cancelled && cancelled->load(std::memory_order_acquire))
+        localCancel->store(true, std::memory_order_release);
+    auto settled = std::make_shared<std::atomic_bool>(false);
+    const auto finish = [receiver = QPointer(this), interest, closed, settled, done = std::move(done)]
+        (AppCore::LocalFileAdmissionResult result) {
+        if (!receiver || settled->exchange(true, std::memory_order_acq_rel)) return;
+        QMetaObject::invokeMethod(receiver, [interest, closed, done, result = std::move(result)]() mutable {
+            QObject::disconnect(closed);
+            if (interest && done) done(std::move(result));
+        }, Qt::QueuedConnection);
+    };
+    query(target, [tracks = std::move(tracks), localCancel, cancelled, finish](AppCore &core) mutable {
+        auto isCancelled = [localCancel, cancelled]() {
+            return localCancel->load(std::memory_order_acquire)
+                || (cancelled && cancelled->load(std::memory_order_acquire));
+        };
+        if (isCancelled()) {
+            finish({{}, QStringLiteral("Cancelled")});
+            return QJsonObject{};
+        }
+        core.admitExtensionTracks(&core, std::move(tracks),
+            [finish, isCancelled](AppCore::LocalFileAdmissionResult result) mutable {
+                if (isCancelled()) return;
+                finish(std::move(result));
+            }, isCancelled);
+        return QJsonObject{};
+    }, [finish](Async::Result<QJsonObject> result) {
+        if (!result.ok()) {
+            finish({{}, result.error.message.isEmpty()
+                ? QStringLiteral("Runtime is unavailable") : result.error.message});
+        }
+    });
+}
+
 void CoreClient::openCatalogue(QUuid route, quint64 serial, QString extension, QString destination)
 {
     sendCatalogue(route, serial, [route, serial, extension = std::move(extension), destination = std::move(destination)](ExtensionHost &host) {
@@ -607,6 +652,105 @@ void CoreClient::requestPlaybackArtwork(QUuid handle, std::optional<ExtensionArt
 void CoreClient::closeCatalogue(QUuid route)
 {
     post([route](AppCore &core) { if (auto *host = core.extensionHost()) host->closeCatalogueRoute(route); });
+}
+void CoreClient::submitDirectCatalogueAction(QObject *context, ExtensionCatalogue::DirectActionSelection selection,
+                                             std::function<void(QJsonObject)> reply)
+{
+    QObject *target = context ? context : this;
+    Q_ASSERT(target->thread() == thread());
+    const QPointer<QObject> interest(target);
+    auto settled = std::make_shared<std::atomic_bool>(false);
+    const auto finish = [receiver = QPointer(this), interest, settled, reply = std::move(reply)](QJsonObject res) {
+        if (!receiver || settled->exchange(true, std::memory_order_acq_rel)) return;
+        QMetaObject::invokeMethod(receiver, [interest, reply, res = std::move(res)]() mutable {
+            if (interest && reply) reply(std::move(res));
+        }, Qt::QueuedConnection);
+    };
+    query(target, [selection = std::move(selection), finish](AppCore &core) mutable {
+        core.submitDirectCatalogueAction(std::move(selection), finish);
+        return QJsonObject{};
+    }, [finish](Async::Result<QJsonObject> result) {
+        if (!result.ok()) {
+            finish({{QStringLiteral("error"), result.error.message.isEmpty()
+                ? QStringLiteral("Runtime is unavailable.") : result.error.message}});
+        }
+    });
+}
+void CoreClient::approveExtensionUpdate(QObject *context, QString id, QStringList optionalGrants, bool migrateSession,
+                                        std::function<void(bool, QString)> done)
+{
+    QObject *target = context ? context : this;
+    Q_ASSERT(target->thread() == thread());
+    const QPointer<QObject> interest(target);
+    auto settled = std::make_shared<std::atomic_bool>(false);
+    const auto finish = [receiver = QPointer(this), interest, settled, done = std::move(done)](bool ok, QString err) {
+        if (!receiver || settled->exchange(true, std::memory_order_acq_rel)) return;
+        QMetaObject::invokeMethod(receiver, [interest, done, ok, err = std::move(err)]() mutable {
+            if (interest && done) done(ok, std::move(err));
+        }, Qt::QueuedConnection);
+    };
+    query(target, [id = std::move(id), optionalGrants = std::move(optionalGrants), migrateSession, finish](AppCore &core) mutable {
+        if (auto *host = core.extensionHost())
+            host->approveUpdate(id, optionalGrants, migrateSession, finish);
+        else
+            finish(false, QStringLiteral("Extension host is unavailable."));
+        return QJsonObject{};
+    }, [finish](Async::Result<QJsonObject> result) {
+        if (!result.ok()) {
+            finish(false, result.error.message.isEmpty()
+                ? QStringLiteral("Runtime is unavailable.") : result.error.message);
+        }
+    });
+}
+void CoreClient::listExtensionAccounts(QObject *context, QString id,
+                                       std::function<void(Async::Result<QVector<ExtensionAccountEntry>>)> done)
+{
+    QObject *target = context ? context : this;
+    Q_ASSERT(target->thread() == thread());
+    const QPointer<QObject> interest(target);
+    auto settled = std::make_shared<std::atomic_bool>(false);
+    const auto finish = [receiver = QPointer(this), interest, settled, done = std::move(done)]
+        (Async::Result<QVector<ExtensionAccountEntry>> res) {
+        if (!receiver || settled->exchange(true, std::memory_order_acq_rel)) return;
+        QMetaObject::invokeMethod(receiver, [interest, done, res = std::move(res)]() mutable {
+            if (interest && done) done(std::move(res));
+        }, Qt::QueuedConnection);
+    };
+    query(target, [id = std::move(id), finish](AppCore &core) mutable {
+        if (auto *host = core.extensionHost())
+            host->listAccounts(id, finish);
+        else
+            finish({0, 0, Async::Status::Failed, {}, {QStringLiteral("extension_unavailable"), QStringLiteral("Extension host is unavailable")}});
+        return QJsonObject{};
+    }, [finish](Async::Result<QJsonObject> result) {
+        if (!result.ok()) {
+            finish({0, 0, result.status, {}, result.error});
+        }
+    });
+}
+void CoreClient::switchExtensionAccount(QObject *context, QString id, QString accountId, QString label, QString handle,
+                                        std::function<void(Async::Result<QJsonObject>)> done)
+{
+    QObject *target = context ? context : this;
+    Q_ASSERT(target->thread() == thread());
+    const QPointer<QObject> interest(target);
+    auto settled = std::make_shared<std::atomic_bool>(false);
+    const auto finish = [receiver = QPointer(this), interest, settled, done = std::move(done)](Async::Result<QJsonObject> res) {
+        if (!receiver || settled->exchange(true, std::memory_order_acq_rel)) return;
+        QMetaObject::invokeMethod(receiver, [interest, done, res = std::move(res)]() mutable {
+            if (interest && done) done(std::move(res));
+        }, Qt::QueuedConnection);
+    };
+    query(target, [id = std::move(id), accountId = std::move(accountId), label = std::move(label),
+                   handle = std::move(handle), finish](AppCore &core) mutable {
+        if (auto *host = core.extensionHost())
+            host->switchAccount(id, accountId, label, handle, finish);
+        else
+            finish({0, 0, Async::Status::Failed, {}, {QStringLiteral("extension_unavailable"), QStringLiteral("Extension host is unavailable")}});
+        return QJsonObject{};
+    }, [finish](Async::Result<QJsonObject> result) {
+        if (!result.ok()) finish(result);
+    });
 }
 void CoreClient::showWindow() { post(CoreCommand{.kind = CoreCommand::Kind::ShowWindow}); }
 void CoreClient::releaseWindow() { post(CoreCommand{.kind = CoreCommand::Kind::ReleaseWindow}); }

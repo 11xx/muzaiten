@@ -26,12 +26,14 @@
 #include "runtime/QueueSession.h"
 #include "ui/ExtensionsDialog.h"
 #include "ui/ExtensionCatalogueView.h"
+#include "ui/NavigationBar.h"
 #include "extensions/ExtensionHost.h"
 #include "fs/LinkRoot.h"
 #include "player/PlayerCore.h"
 #include "playback/PlaybackBackend.h"
 #include "playback/PlaybackProfileJson.h"
 #include "mpd/MpdConfig.h"
+#include "mpris/MprisService.h"
 #include "scanner/ArtworkCache.h"
 #include "scanner/ArtworkSizing.h"
 #include "ui/ArtworkCacheDialog.h"
@@ -102,6 +104,7 @@
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QEvent>
+#include <QStandardPaths>
 #include <QFileInfo>
 #include <QFileDialog>
 #include <QCheckBox>
@@ -496,6 +499,39 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
 
     m_playerBar = new PlayerBar(central);
     centralLayout->addWidget(m_playerBar, 0);
+
+    m_navBar = new NavigationBar(central);
+    centralLayout->addWidget(m_navBar, 0);
+    connect(m_navBar, &NavigationBar::sectionRequested, this, [this](NavigationBar::Section section) {
+        switch (section) {
+        case NavigationBar::Section::Library:
+            switchMainView(m_mainView == MainView::LibraryMusicExplorer
+                ? MainView::LibraryMusicExplorer : MainView::LibraryPanels);
+            break;
+        case NavigationBar::Section::Queue:
+            switchMainView(MainView::Queue);
+            break;
+        case NavigationBar::Section::Playlists:
+            switchMainView(MainView::Playlist);
+            break;
+        case NavigationBar::Section::Files:
+            switchMainView(MainView::LibraryFileExplorer);
+            break;
+        case NavigationBar::Section::Search:
+            switchMainView(MainView::Search);
+            break;
+        case NavigationBar::Section::Extensions:
+            break;
+        }
+    });
+    connect(m_navBar, &NavigationBar::historyRequested, this, &MainWindow::showListeningHistory);
+    connect(m_navBar, &NavigationBar::extensionCatalogueRequested, this, &MainWindow::openCatalogue);
+    connect(m_navBar, &NavigationBar::manageExtensionsRequested, this, [this](const QString &extId) {
+        auto *dialog = new ExtensionsDialog(m_core, this, extId);
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        connect(dialog, &ExtensionsDialog::openCatalogueRequested, this, &MainWindow::openCatalogue);
+        dialog->open();
+    });
 
     m_mainStack = new QStackedWidget(central);
     m_queueStore = new QueueStore(this);
@@ -1087,6 +1123,8 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
                 if (result.ok() && generation == m_extensionsGeneration) {
                     m_extensions = std::move(*result.value);
                     m_playerBar->setExtensions(m_extensions);
+                    if (m_navBar) m_navBar->setExtensions(m_extensions);
+                    if (m_catalogueView) m_catalogueView->setExtensions(m_extensions);
                     refreshExtensionQueueCapabilities();
                 }
             });
@@ -1096,7 +1134,9 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
     connect(m_playerBar, &PlayerBar::extensionDestinationRequested, this, &MainWindow::openCatalogue);
     connect(m_playerBar, &PlayerBar::manageExtensionsRequested, this, [this] {
         auto *dialog = new ExtensionsDialog(m_core, this);
-        dialog->setAttribute(Qt::WA_DeleteOnClose); dialog->open();
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        connect(dialog, &ExtensionsDialog::openCatalogueRequested, this, &MainWindow::openCatalogue);
+        dialog->open();
     });
     connect(m_playerBar, &PlayerBar::extensionActionRequested, this, [this](const QString &id, const ExtensionAction &action) {
         QJsonObject input;
@@ -1594,6 +1634,7 @@ void MainWindow::changeEvent(QEvent *event)
         restylePanelBorders();
         if (m_playerBar != nullptr) {
             m_playerBar->scheduleThemeRefresh();
+            if (m_navBar) m_navBar->scheduleThemeRefresh();
         }
     } else if (event->type() == QEvent::WindowStateChange) {
         const auto *stateEvent = static_cast<const QWindowStateChangeEvent *>(event);
@@ -1734,6 +1775,17 @@ void MainWindow::onArtworkReady(const QString &token, const QImage &image, quint
     if (token == QStringLiteral("current") && generation == m_currentArtGeneration && !image.isNull()) {
         m_rightSidebar->setAlbumArt(image);
         m_playerBar->setAlbumArt(image);
+        const QString cacheDir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+        if (!cacheDir.isEmpty()) {
+            QDir().mkpath(cacheDir);
+            const QString coverPath = cacheDir + QStringLiteral("/now-playing-cover.png");
+            if (image.scaled(512, 512, Qt::KeepAspectRatio, Qt::SmoothTransformation).save(coverPath, "PNG")) {
+                const QUrl coverUrl = QUrl::fromLocalFile(coverPath);
+                m_core->post([coverUrl](AppCore &core) {
+                    if (core.mpris()) core.mpris()->setArtworkUrl(coverUrl);
+                });
+            }
+        }
     }
 }
 
@@ -1742,6 +1794,9 @@ void MainWindow::onArtworkMissing(const QString &token, quint64 generation)
     if (token == QStringLiteral("current") && generation == m_currentArtGeneration) {
         m_rightSidebar->setAlbumArt(QString());
         m_playerBar->setAlbumArt(QString());
+        m_core->post([](AppCore &core) {
+            if (core.mpris()) core.mpris()->setArtworkUrl(QUrl{});
+        });
     }
 }
 
@@ -3022,6 +3077,30 @@ void MainWindow::switchMainView(MainView view)
     m_playerBar->setExplorerOptionsVisible(view == MainView::LibraryFileExplorer || view == MainView::FreeRoamFileExplorer);
     m_playerBar->setAlbumArtVisible(!showsSidebarAlbumArt(view));
     m_playerBar->setPlaylistViewActionsActive(view == MainView::Playlist);
+    if (m_navBar) {
+        switch (view) {
+        case MainView::LibraryPanels:
+        case MainView::LibraryMusicExplorer:
+            m_navBar->setActiveSection(NavigationBar::Section::Library);
+            break;
+        case MainView::Queue:
+            m_navBar->setActiveSection(NavigationBar::Section::Queue);
+            break;
+        case MainView::Playlist:
+            m_navBar->setActiveSection(NavigationBar::Section::Playlists);
+            break;
+        case MainView::LibraryFileExplorer:
+        case MainView::FreeRoamFileExplorer:
+            m_navBar->setActiveSection(NavigationBar::Section::Files);
+            break;
+        case MainView::Search:
+            m_navBar->setActiveSection(NavigationBar::Section::Search);
+            break;
+        case MainView::ExtensionCatalogue:
+            m_navBar->setActiveSection(NavigationBar::Section::Extensions);
+            break;
+        }
+    }
     if (view == MainView::LibraryPanels) {
         m_libraryCenterStack->setCurrentWidget(m_centerSplitter);
         m_mainStack->setCurrentWidget(m_rootSplitter);
@@ -3093,6 +3172,8 @@ void MainWindow::openCatalogue(const QString &extensionId, const QString &destin
         || !extension->granted.contains(ExtensionCatalogue::capability)) return;
     const auto destination = std::ranges::find(extension->destinations, destinationId, &ExtensionDestination::id);
     if (destination == extension->destinations.end()) return;
+    const ExtensionStatus extCopy = *extension;
+    const ExtensionDestination destCopy = *destination;
     if (!m_catalogueView) {
         m_catalogueView = new ExtensionCatalogueView(m_core, m_artworkCache, m_mainStack);
         m_mainStack->addWidget(m_catalogueView);
@@ -3112,6 +3193,27 @@ void MainWindow::openCatalogue(const QString &extensionId, const QString &destin
                 dialog->open();
             });
         connect(m_catalogueView, &ExtensionCatalogueView::destinationRequested, this, &MainWindow::openCatalogue);
+        connect(m_catalogueView, &ExtensionCatalogueView::directActionRequested, this,
+            [this](ExtensionCatalogue::DirectActionSelection selection, const QString &description) {
+                statusBar()->showMessage(QStringLiteral("Loading %1…").arg(description), 3000);
+                m_core->submitDirectCatalogueAction(this, std::move(selection),
+                    [owner = QPointer<MainWindow>(this), description](QJsonObject reply) {
+                        if (!owner) return;
+                        const auto error = reply.value(QStringLiteral("error")).toString();
+                        const auto message = reply.value(QStringLiteral("message")).toString();
+                        if (!error.isEmpty()) {
+                            owner->statusBar()->showMessage(error, 7000);
+                        } else if (!message.isEmpty()) {
+                            owner->statusBar()->showMessage(message, 5000);
+                        } else {
+                            owner->statusBar()->showMessage(QStringLiteral("Queued %1").arg(description), 3500);
+                        }
+                    });
+            });
+        connect(m_catalogueView, &ExtensionCatalogueView::extensionActionRequested, this,
+            [this](const QString &id, const ExtensionAction &action) {
+                emit m_playerBar->extensionActionRequested(id, action);
+            });
         connect(m_catalogueView, &ExtensionCatalogueView::actionRequested, this,
             [this](ExtensionCatalogue::ActionSelection selection, const QString &title,
                    const QVector<ExtensionActionField> &fields) {
@@ -3164,7 +3266,9 @@ void MainWindow::openCatalogue(const QString &extensionId, const QString &destin
             ? focus : active ? active->focusWidget() : nullptr;
         switchMainView(MainView::ExtensionCatalogue);
     }
-    m_catalogueView->open(*extension, *destination);
+    if (m_navBar) m_navBar->setExtensions(m_extensions, extCopy.id);
+    m_catalogueView->setExtensions(m_extensions);
+    m_catalogueView->open(extCopy, destCopy);
 }
 
 bool MainWindow::showDemoArtist(const QString &artistName)
@@ -3805,13 +3909,39 @@ void MainWindow::openQueuePlaylistDiffDialog()
         case QueuePlaylistDiffDialog::Outcome::Cancel:
             return;
         case QueuePlaylistDiffDialog::Outcome::ApplySelected: {
-            const QVector<Track> target = applySelectedDiffHunks(
+            QVector<Track> target = applySelectedDiffHunks(
                 ctx.baseTracks, ctx.liveTracks, dialog.currentDiff(), dialog.selectedHunkIds());
-            m_core->post([target](AppCore &core) {
-                if (core.queueSession()->applyTracksToBackingPlaylist(target)) {
-                    emit core.notice(QStringLiteral("Applied queue changes to playlist"), 3500);
-                }
-            });
+            QVector<Track> extToAdmit;
+            for (const Track &t : target) {
+                if (isExtensionMedia(t.path) && (!t.localCatalogue || t.extensionListingId.isEmpty()))
+                    extToAdmit.push_back(t);
+            }
+            auto applyNow = [this](QVector<Track> readyTracks) {
+                m_core->post([readyTracks = std::move(readyTracks)](AppCore &core) {
+                    if (core.queueSession()->applyTracksToBackingPlaylist(readyTracks)) {
+                        emit core.notice(QStringLiteral("Applied queue changes to playlist"), 3500);
+                    }
+                });
+            };
+            if (extToAdmit.isEmpty() || !m_core->environment().selectedHistory) {
+                applyNow(target);
+            } else {
+                m_core->admitExtensionTracks(this, extToAdmit,
+                    [receiver = QPointer(this), target, applyNow = std::move(applyNow)](AppCore::LocalFileAdmissionResult admitted) mutable {
+                        if (!receiver) return;
+                        QHash<QString, Track> byPath;
+                        for (const auto &it : admitted.items) {
+                            if (it.track) byPath.insert(it.path, *it.track);
+                        }
+                        for (Track &t : target) {
+                            if (const auto found = byPath.constFind(t.path); found != byPath.cend()) {
+                                t.localCatalogue = found->localCatalogue;
+                                t.extensionListingId = found->extensionListingId;
+                            }
+                        }
+                        applyNow(std::move(target));
+                    });
+            }
             return;
         }
         case QueuePlaylistDiffDialog::Outcome::RevertSelected: {
@@ -3847,12 +3977,38 @@ void MainWindow::openQueuePlaylistDiffDialog()
         case QueuePlaylistDiffDialog::Outcome::ForkAsNewPlaylist: {
             const QString name = dialog.forkPlaylistName();
             if (name.isEmpty()) return;
-            const QVector<Track> tracks = ctx.liveTracks;
-            m_core->post([name, tracks](AppCore &core) {
-                if (core.queueSession()->forkQueueAsNewPlaylist(name, tracks)) {
-                    emit core.notice(QStringLiteral("Forked queue as new playlist “%1”").arg(name), 4000);
-                }
-            });
+            QVector<Track> tracks = ctx.liveTracks;
+            QVector<Track> extToAdmit;
+            for (const Track &t : tracks) {
+                if (isExtensionMedia(t.path) && (!t.localCatalogue || t.extensionListingId.isEmpty()))
+                    extToAdmit.push_back(t);
+            }
+            auto forkNow = [this, name](QVector<Track> readyTracks) {
+                m_core->post([name, readyTracks = std::move(readyTracks)](AppCore &core) {
+                    if (core.queueSession()->forkQueueAsNewPlaylist(name, readyTracks)) {
+                        emit core.notice(QStringLiteral("Forked queue as new playlist “%1”").arg(name), 4000);
+                    }
+                });
+            };
+            if (extToAdmit.isEmpty() || !m_core->environment().selectedHistory) {
+                forkNow(std::move(tracks));
+            } else {
+                m_core->admitExtensionTracks(this, extToAdmit,
+                    [receiver = QPointer(this), tracks = std::move(tracks), forkNow = std::move(forkNow)](AppCore::LocalFileAdmissionResult admitted) mutable {
+                        if (!receiver) return;
+                        QHash<QString, Track> byPath;
+                        for (const auto &it : admitted.items) {
+                            if (it.track) byPath.insert(it.path, *it.track);
+                        }
+                        for (Track &t : tracks) {
+                            if (const auto found = byPath.constFind(t.path); found != byPath.cend()) {
+                                t.localCatalogue = found->localCatalogue;
+                                t.extensionListingId = found->extensionListingId;
+                            }
+                        }
+                        forkNow(std::move(tracks));
+                    });
+            }
             return;
         }
         case QueuePlaylistDiffDialog::Outcome::PushToRemote: {
@@ -6334,6 +6490,18 @@ void MainWindow::startArtistRadio(const QString &artist)
 void MainWindow::applyTrackFlag(const Track &track, const QString &flag, bool on)
 {
     if (track.path.isEmpty()) return;
+    if (isExtensionMedia(track.path) && m_core->environment().selectedHistory
+        && (!track.localCatalogue || track.localCatalogue->observedRecording.isEmpty())) {
+        m_core->admitExtensionTracks(this, {track},
+            [this, receiver = QPointer(this), flag, on](AppCore::LocalFileAdmissionResult admitted) {
+                if (!receiver || admitted.items.isEmpty() || !admitted.items.front().track) {
+                    if (receiver) statusBar()->showMessage(QStringLiteral("Could not prepare extension track for taste control"), 5000);
+                    return;
+                }
+                applyTrackFlag(*admitted.items.front().track, flag, on);
+            });
+        return;
+    }
     const auto key = qMakePair(track.path, flag);
     const auto edit = ++m_flagWriteEpoch;
     auto it = m_pendingFlagEdits.find(key);
@@ -6766,8 +6934,8 @@ static PlaylistItem playlistItemFromTrack(const Track &track, const QString &que
 static PlaylistItem corePlaylistItemFromTrack(const Track &track, const QString &query)
 {
     auto item = playlistItemFromTrack(track, query);
-    item.recordingId = track.localCatalogue->recording;
-    item.boundSourceId = track.localFile->id;
+    item.recordingId = track.localCatalogue ? track.localCatalogue->recording : QString();
+    item.boundSourceId = track.localFile ? track.localFile->id : track.extensionListingId;
     item.addedAt = QDateTime::currentSecsSinceEpoch();
     return item;
 }
@@ -6775,20 +6943,72 @@ static PlaylistItem corePlaylistItemFromTrack(const Track &track, const QString 
 void MainWindow::validatePlaylistTracks(const QVector<Track> &tracks, std::function<void(QVector<Track>)> done)
 {
     if (std::ranges::any_of(tracks, [](const Track &track) {
-        return !track.localFile && (track.path.isEmpty() || isExtensionMedia(track.path) || track.mpdCatalogue);
+        return !track.localFile && (track.path.isEmpty() || track.mpdCatalogue);
     })) {
-        statusBar()->showMessage(QStringLiteral("Select current Core library tracks to edit playlists"), 5000);
+        statusBar()->showMessage(QStringLiteral("Select playable library or extension tracks to edit playlists"), 5000);
         return;
     }
-    validateCatalogueTracks(tracks, [this, done = std::move(done)](QVector<Track> current) {
-        if (std::ranges::any_of(current, [](const Track &track) {
-            return !track.localFile || !track.localCatalogue || track.localCatalogue->recording.isEmpty();
-        })) {
-            statusBar()->showMessage(QStringLiteral("The selected files have no current Core recording"), 5000);
+
+    QVector<qsizetype> localIndices;
+    QVector<Track> localTracks;
+    QVector<qsizetype> extIndices;
+    QVector<Track> extTracks;
+    for (qsizetype i = 0; i < tracks.size(); ++i) {
+        if (isExtensionMedia(tracks.at(i).path)) {
+            extIndices.push_back(i);
+            extTracks.push_back(tracks.at(i));
+        } else {
+            localIndices.push_back(i);
+            localTracks.push_back(tracks.at(i));
+        }
+    }
+
+    auto merged = std::make_shared<QVector<Track>>(tracks.size());
+    auto finishLocal = [this, merged, localIndices, localTracks, done = std::move(done)]() mutable {
+        if (localTracks.isEmpty()) {
+            done(std::move(*merged));
             return;
         }
-        done(std::move(current));
-    }, true);
+        validateCatalogueTracks(localTracks, [this, merged, localIndices, done = std::move(done)](QVector<Track> current) {
+            if (current.size() != localIndices.size()
+                || std::ranges::any_of(current, [](const Track &track) {
+                    return !track.localFile || !track.localCatalogue || track.localCatalogue->recording.isEmpty();
+                })) {
+                statusBar()->showMessage(QStringLiteral("The selected files have no current Core recording"), 5000);
+                return;
+            }
+            for (qsizetype i = 0; i < current.size(); ++i) {
+                (*merged)[localIndices.at(i)] = std::move(current[i]);
+            }
+            done(std::move(*merged));
+        }, true);
+    };
+
+    if (extTracks.isEmpty()) {
+        finishLocal();
+        return;
+    }
+    m_core->admitExtensionTracks(this, extTracks,
+        [this, receiver = QPointer(this), merged, extIndices, finishLocal = std::move(finishLocal)]
+        (AppCore::LocalFileAdmissionResult admitted) mutable {
+            if (!receiver) return;
+            if (!admitted.error.isEmpty() || admitted.items.size() != extIndices.size()) {
+                statusBar()->showMessage(admitted.error.isEmpty()
+                    ? QStringLiteral("Could not prepare extension tracks for playlist")
+                    : admitted.error, 6000);
+                return;
+            }
+            for (qsizetype i = 0; i < admitted.items.size(); ++i) {
+                if (!admitted.items.at(i).track || !admitted.items.at(i).track->localCatalogue) {
+                    statusBar()->showMessage(admitted.items.at(i).error.isEmpty()
+                        ? QStringLiteral("Could not prepare extension track for playlist")
+                        : admitted.items.at(i).error, 6000);
+                    return;
+                }
+                (*merged)[extIndices.at(i)] = *admitted.items.at(i).track;
+            }
+            finishLocal();
+        });
 }
 
 void MainWindow::openCorePlaylistModal(qint64 playlistId, qint64 itemId, const QString &query)

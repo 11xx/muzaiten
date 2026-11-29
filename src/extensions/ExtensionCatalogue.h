@@ -100,6 +100,8 @@ struct Search {
 struct Detail {
     Reference ref;
     SubjectKind kind;
+    Cursor cursor = {};
+    int limit = 50;
 };
 using Query = std::variant<Browse, Search, Detail>;
 
@@ -133,8 +135,21 @@ struct Result {
     std::variant<Page, Item> content;
     qsizetype retainedBytes = 0;
     Presentation presentation;
+    QVector<Item> detailItems;
+    Cursor detailNext;
+    std::optional<int> detailTotalCount;
 };
 using Reply = std::function<void(Async::Result<Result>)>;
+
+struct DirectActionSelection {
+    QUuid route;
+    quint64 serial = 0;
+    bool detail = false;
+    Session session;
+    QVector<Reference> subjects;
+    QString action; // "play_now", "play_next", "enqueue", or manifest catalogue action id
+    quint64 revision = 0;
+};
 
 struct ActionSelection {
     QUuid route;

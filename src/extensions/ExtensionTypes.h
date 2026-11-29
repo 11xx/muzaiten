@@ -44,6 +44,16 @@ struct ExtensionConnectionStatus {
     bool retired = false;
     bool connected = false;
     ExtensionWorkStatus work;
+    QString accountLabel;
+    QString accountHandle;
+};
+struct ExtensionAccountEntry {
+    QString id;
+    QString label;
+    QString handle;
+    bool active = false;
+    bool isBrand = false;
+    bool operator==(const ExtensionAccountEntry &) const = default;
 };
 struct ExtensionReadiness {
     enum class State { Ready, NeedsSignIn, Degraded, Unavailable };
@@ -81,6 +91,15 @@ struct ExtensionStatus {
     qint64 oldestUnackedMs = 0; // Unix time of the oldest retained event, zero when empty.
     QString lastError;
     bool signInAvailable = false;
+    bool updateAvailable = false;
+    QString approvedVersion;
+    QByteArray approvedFingerprint;
+    QByteArray currentFingerprint;
+    QStringList previousOptionalGrants;
+    QStringList addedCapabilities;
+    bool hasMigratableSession = false;
+    QString accountLabel;
+    QString accountHandle;
 };
 struct ActionResult {
     QString kind;
@@ -191,6 +210,8 @@ QString extensionStateName(ExtensionStatus::State state);
 bool extensionCanInvokeActions(ExtensionStatus::State state);
 QJsonObject extensionStatusJson(const ExtensionStatus &status);
 Q_DECLARE_METATYPE(ExtensionAction)
+Q_DECLARE_METATYPE(ExtensionAccountEntry)
+Q_DECLARE_METATYPE(QVector<ExtensionAccountEntry>)
 Q_DECLARE_METATYPE(ExtensionStatus)
 Q_DECLARE_METATYPE(QVector<ExtensionStatus>)
 Q_DECLARE_METATYPE(ActionResult)

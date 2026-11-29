@@ -1,5 +1,6 @@
 #pragma once
 
+#include "domain/DomainCommands.h"
 #include "extensions/CatalogueObservation.h"
 #include "extensions/ExtensionArtwork.h"
 #include "extensions/ExtensionLibrary.h"
@@ -45,6 +46,13 @@ public:
     QVector<ExtensionStatus> extensions() const;
     bool setEnabled(const QString &id, bool enabled, bool acknowledgeBacklog = false,
                     const QStringList &optionalGrants = {});
+    void approveUpdate(const QString &id, const QStringList &optionalGrants, bool migrateSession,
+                       std::function<void(bool, QString)> done);
+    Async::RequestId listAccounts(const QString &id,
+                                  std::function<void(Async::Result<QVector<ExtensionAccountEntry>>)> done);
+    Async::RequestId switchAccount(const QString &id, const QString &accountId,
+                                   const QString &label, const QString &handle,
+                                   std::function<void(Async::Result<QJsonObject>)> done);
     QString lastError() const;
     ExtensionSecretStatus secretStatus() const;
     bool selectSecretBackend(ExtensionSecretBackend backend);
@@ -90,6 +98,8 @@ public:
     void queryCatalogueRoute(QUuid route, quint64 serial, ExtensionCatalogue::Query query);
     [[nodiscard]] ExtensionCatalogue::PrepareObservation
     prepareCatalogueObservation(const ExtensionCatalogue::ObservationSelection &selection);
+    [[nodiscard]] static std::expected<muzaiten::domain::AdmitObservation, QString>
+    prepareExtensionTrackObservation(const Track &track);
     void admitCatalogue(ExtensionCatalogue::AdmissionRequest request, ExtensionCatalogue::AdmissionReply reply);
     void requestCatalogueArtwork(ExtensionArtwork::RouteRequest request);
     ExtensionArtwork::PlaybackOffer playbackArtwork() const;
@@ -97,6 +107,9 @@ public:
     std::optional<ExtensionCatalogue::CheckedAction> checkedCatalogueAction(const ExtensionCatalogue::ActionSelection &selection);
     void invokeCatalogueAction(ExtensionCatalogue::ActionSelection selection, QJsonObject input,
                                ExtensionCatalogue::ActionReply reply);
+    std::optional<QVector<ExtensionCatalogue::Item>> resolveDirectCatalogueItems(const ExtensionCatalogue::DirectActionSelection &selection);
+    void invokeDirectCatalogueAction(ExtensionCatalogue::DirectActionSelection selection,
+                                     ExtensionCatalogue::ActionReply reply);
     void closeCatalogueDetail(QUuid route);
     void closeCatalogueRoute(QUuid route);
     void cancel(Async::RequestId request);

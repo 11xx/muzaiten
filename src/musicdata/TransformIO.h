@@ -80,6 +80,7 @@ private:
     std::ostream stream{this};
     std::istream staged{this};
     bool sealed = false;
+    std::uint64_t ownStagedBytes = 0;
     std::array<char, 16384> buffer;
 };
 

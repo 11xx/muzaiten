@@ -86,18 +86,6 @@ constexpr ColumnSpec columns[] = {
     {"track", "Track", 8, 36, 49, 12},
 };
 
-QString joinedTrackPaths(const QVector<Track> &tracks)
-{
-    QStringList paths;
-    paths.reserve(tracks.size());
-    for (const Track &track : tracks) {
-        if (!track.path.isEmpty()) {
-            paths << track.path;
-        }
-    }
-    return paths.join(QLatin1Char('\n'));
-}
-
 constexpr int kCellHorizontalPadding = 3;
 
 enum QueueRoles {
@@ -1416,9 +1404,25 @@ void QueueTable::showQueueMenu(const QPoint &pos)
     }
     callbacks.setNeverRadio = [setFlagForTracks](bool on) { setFlagForTracks(QStringLiteral("never_radio"), on); };
     callbacks.setNoLearn = [setFlagForTracks](bool on) { setFlagForTracks(QStringLiteral("no_learn"), on); };
-    callbacks.findInLibrary = [this, track]() { emit trackLibraryRequested(track); };
-    callbacks.openContainingDirectory = [this, track]() { emit findFileRequested(track); };
-    callbacks.copyPath = [actionTracks]() { QGuiApplication::clipboard()->setText(joinedTrackPaths(actionTracks)); };
+    const bool isExtTrack = isExtensionMedia(track.path);
+    if (!isExtTrack) {
+        callbacks.findInLibrary = [this, track]() { emit trackLibraryRequested(track); };
+        callbacks.openContainingDirectory = [this, track]() { emit findFileRequested(track); };
+    }
+    callbacks.copyPath = [actionTracks]() {
+        QStringList lines;
+        lines.reserve(actionTracks.size());
+        for (const Track &t : actionTracks) {
+            if (const auto ref = MediaRef::fromUri(t.path)) {
+                if (ref->extensionId == QLatin1String("org.muzaiten.ytm") && !ref->item.isEmpty()) {
+                    lines.append(QStringLiteral("https://music.youtube.com/watch?v=%1").arg(ref->item));
+                    continue;
+                }
+            }
+            if (!t.path.isEmpty()) lines.append(t.path);
+        }
+        QGuiApplication::clipboard()->setText(lines.join(QLatin1Char('\n')));
+    };
     callbacks.properties = [this, track]() { emit propertiesRequested(track); };
     TrackMenuSections::State state;
     state.trackCount = std::max(1, static_cast<int>(actionTracks.size()));
@@ -1464,6 +1468,10 @@ void QueueTable::showQueueMenu(const QPoint &pos)
         QAction *dislikeAction = menu.addAction(QStringLiteral("Dislike on service"));
         connect(dislikeAction, &QAction::triggered, this, [this, extId = ref->extensionId, item = ref->item]() {
             emit extensionTrackFeedbackRequested(extId, item, QStringLiteral("dislike"));
+        });
+        QAction *clearFeedbackAction = menu.addAction(QStringLiteral("Clear service rating"));
+        connect(clearFeedbackAction, &QAction::triggered, this, [this, extId = ref->extensionId, item = ref->item]() {
+            emit extensionTrackFeedbackRequested(extId, item, QStringLiteral("clear"));
         });
     }
 

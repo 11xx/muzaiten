@@ -495,6 +495,7 @@ private slots:
     void libraryReadAndCommandTypedScopedAndIdempotent();
     void libraryReadRetiresQueuedAndRunningWork();
     void redactionReservedCapabilitiesAndV1Compatibility();
+    void listenTrackerUpdateDurationShortensThreshold();
 };
 
 void ExtensionLeasesReportingTest::initTestCase()
@@ -2662,6 +2663,27 @@ void ExtensionLeasesReportingTest::redactionReservedCapabilitiesAndV1Compatibili
     QVERIFY(!player.activeSource().lease.valid());
     player.stop();
     QVERIFY(QTest::qWaitFor([&] { return fx.status(v1Only)->outboxBacklog == 0 && !fx.outboxEvents(v1Only).isEmpty(); }, 5000));
+}
+
+void ExtensionLeasesReportingTest::listenTrackerUpdateDurationShortensThreshold()
+{
+    ListenTracker tracker;
+    QSignalSpy reached(&tracker, &ListenTracker::listenReached);
+    Track extTrack;
+    extTrack.path = u"muzaiten-ext://org.muzaiten.ytm/item/abc123"_s;
+    extTrack.title = u"Unknown Upfront Duration"_s;
+    extTrack.artistName = u"Artist"_s;
+    extTrack.durationMs = 0; // Missing upfront duration defaults to 240s threshold.
+    tracker.resumeTrack(extTrack, 75000, true);
+    QCOMPARE(reached.count(), 0);
+    // Real duration arrives from GStreamer (140s -> 70s threshold); 75s elapsed now qualifies.
+    tracker.updateDuration(140000);
+    QCOMPARE(reached.count(), 1);
+    const auto emitted = reached.first().first().value<Track>();
+    QCOMPARE(emitted.durationMs, qint64{140000});
+    // Subsequent duration jitter must not duplicate the listen.
+    tracker.updateDuration(142000);
+    QCOMPARE(reached.count(), 1);
 }
 
 QTEST_MAIN(ExtensionLeasesReportingTest)

@@ -2401,6 +2401,41 @@ private slots:
         QVERIFY(overRef.ready());
         QCOMPARE(overRef.error(), u"invalid_catalogue_reply"_s);
     }
+
+    void detailChunkPaginationWire()
+    {
+        const Reference plRef{u"ytm"_s, u"playlist"_s, u"PL_TEST_123"_s};
+        const Detail query{plRef, SubjectKind::Playlist, {}, 50};
+        const ExtensionConnectionRef conn{u"0123456789abcdef0123456789abcdef"_s, 1};
+        const auto encoded = Wire::encode(query, conn);
+        QVERIFY(encoded.has_value());
+        QCOMPARE(encoded->method, u"catalogue.detail"_s);
+        QCOMPARE(encoded->params.value(u"limit"_s).toInt(), 50);
+
+        const QJsonObject trackRow{
+            {u"ref"_s, QJsonObject{{u"service"_s, u"ytm"_s}, {u"item"_s, u"recording"_s}, {u"key"_s, u"vid1"_s}}},
+            {u"subject_kind"_s, u"recording"_s},
+            {u"playable"_s, true},
+            {u"fields"_s, QJsonObject{{u"title"_s, u"Track One"_s}, {u"duration_ms"_s, 185000}}}
+        };
+        const QJsonObject plItem{
+            {u"ref"_s, QJsonObject{{u"service"_s, u"ytm"_s}, {u"item"_s, u"playlist"_s}, {u"key"_s, u"PL_TEST_123"_s}}},
+            {u"subject_kind"_s, u"playlist"_s},
+            {u"fields"_s, QJsonObject{{u"title"_s, u"Big Playlist"_s}}}
+        };
+        const QJsonObject response{
+            {u"item"_s, plItem},
+            {u"items"_s, QJsonArray{trackRow}},
+            {u"next"_s, u"offset:50"_s},
+            {u"total_count"_s, 166}
+        };
+        const auto decoded = Wire::decode(response, query);
+        QVERIFY(decoded.has_value());
+        QCOMPARE(decoded->detailItems.size(), 1);
+        QCOMPARE(decoded->next, u"offset:50"_s);
+        QVERIFY(decoded->detailTotalCount.has_value());
+        QCOMPARE(*decoded->detailTotalCount, 166);
+    }
 };
 
 int main(int argc, char **argv)

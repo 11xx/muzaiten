@@ -26,6 +26,7 @@ public slots:
     // crossed the threshold is assumed recorded by the prior session.
     void resumeTrack(const Track &track, qint64 elapsedMs, bool playing);
     void playbackStateChanged(bool playing);
+    void updateDuration(qint64 durationMs);
     void checkListenProgress();
 
 signals:

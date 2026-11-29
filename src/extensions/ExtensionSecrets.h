@@ -58,6 +58,9 @@ public:
     void transfer(const QString &extension, const QByteArray &fingerprint, const QString &connection,
                   const QStringList &registeredSlots, ExtensionSecretBackend source, ExtensionSecretBackend destination,
                   bool removeVaultSource, Active active, TransferReply reply);
+    void migrateFingerprint(const QString &extension, const QByteArray &oldFingerprint,
+                            const QByteArray &newFingerprint, const QString &connection,
+                            const QStringList &registeredSlots, Active active, TransferReply reply);
     void request(const QString &extension, const QByteArray &fingerprint, const QString &connection,
                  const QString &slot, Operation operation, QByteArray value, QDeadlineTimer deadline,
                  Active active, Reply reply);

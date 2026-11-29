@@ -7,6 +7,7 @@
 #include <QPainter>
 #include <QPalette>
 #include <QPoint>
+#include <QPointer>
 #include <QStyle>
 #include <QStyleOptionFrame>
 #include <QWidget>
@@ -80,6 +81,32 @@ inline QColor panelSeparatorColor(const QWidget *widget)
 {
     const QPalette palette = widget != nullptr ? widget->palette() : QApplication::palette();
     const QColor background = palette.color(QPalette::Window);
+    const QString styleName = QApplication::style() != nullptr ? QApplication::style()->objectName() : QString();
+    struct CacheKey {
+        QString style;
+        QRgb window = 0;
+        QRgb light = 0;
+        QRgb dark = 0;
+        QRgb mid = 0;
+        QRgb shadow = 0;
+        bool operator==(const CacheKey &) const = default;
+    };
+    const CacheKey key{
+        styleName,
+        background.rgba(),
+        palette.color(QPalette::Light).rgba(),
+        palette.color(QPalette::Dark).rgba(),
+        palette.color(QPalette::Mid).rgba(),
+        palette.color(QPalette::Shadow).rgba(),
+    };
+
+    static CacheKey cachedKey;
+    static QColor cachedColor;
+    if (cachedColor.isValid() && cachedKey == key) {
+        return cachedColor;
+    }
+
+    const QPointer<QWidget> previousActive = QApplication::activeWindow();
 
     QFrame separator;
     separator.setFrameShape(QFrame::HLine);
@@ -88,10 +115,15 @@ inline QColor panelSeparatorColor(const QWidget *widget)
     separator.setPalette(palette);
     separator.resize(64, 4);
     separator.setAttribute(Qt::WA_DontShowOnScreen);
+    separator.setAttribute(Qt::WA_ShowWithoutActivating);
     separator.show();
     QApplication::processEvents();
     const QImage image = separator.grab().toImage();
     separator.hide();
+
+    if (previousActive && QApplication::activeWindow() != previousActive) {
+        previousActive->activateWindow();
+    }
 
     const auto distance = [&background](QRgb c) {
         const QColor cc = QColor::fromRgba(c);
@@ -115,9 +147,10 @@ inline QColor panelSeparatorColor(const QWidget *widget)
             }
         }
     }
-    if (best.isValid()) return best;
-
-    return palette.color(QPalette::Light);
+    const QColor resolved = best.isValid() ? best : palette.color(QPalette::Light);
+    cachedKey = key;
+    cachedColor = resolved;
+    return resolved;
 }
 
 inline QString panelSeparatorColorCss(const QWidget *widget)

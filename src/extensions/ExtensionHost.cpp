@@ -78,23 +78,26 @@ struct Approval {
     QStringList capabilities;
     bool enabled = false;
     bool legacy = false;
+    QString version;
 };
 Approval readApproval(const QString &setting)
 {
     if (setting.isEmpty()) return {};
     const auto object = QJsonDocument::fromJson(setting.toUtf8()).object();
-    if (object.isEmpty()) return {setting.toLatin1(), {}, true, true};
+    if (object.isEmpty()) return {setting.toLatin1(), {}, true, true, {}};
     Approval approval{object.value(QStringLiteral("fingerprint")).toString().toLatin1(), {},
-                      object.value(QStringLiteral("enabled")).toBool(), false};
+                      object.value(QStringLiteral("enabled")).toBool(), false,
+                      object.value(QStringLiteral("version")).toString()};
     for (const auto &capability : object.value(QStringLiteral("approved")).toArray())
         approval.capabilities.append(capability.toString());
     return approval;
 }
 bool saveApproval(SettingsStore &settings, const QString &id, const Approval &approval)
 {
-    const QJsonObject value{{QStringLiteral("fingerprint"), QString::fromLatin1(approval.fingerprint)},
+    QJsonObject value{{QStringLiteral("fingerprint"), QString::fromLatin1(approval.fingerprint)},
         {QStringLiteral("approved"), QJsonArray::fromStringList(approval.capabilities)},
         {QStringLiteral("enabled"), approval.enabled}};
+    if (!approval.version.isEmpty()) value.insert(QStringLiteral("version"), approval.version);
     return settings.setSetting(approvalKey(id), QString::fromUtf8(QJsonDocument(value).toJson(QJsonDocument::Compact)));
 }
 QStringList grantFor(const ExtensionManifest &manifest, const Approval &approval)
@@ -232,7 +235,8 @@ public:
         bool reopenRejected = false;
         std::shared_ptr<ExtensionProcess::Incoming> opening;
         std::shared_ptr<std::atomic_bool> secretBinding;
-        bool removing = false, allowAfterRemoval = false, waking = false, wakeFailed = false;
+        bool removing = false, allowAfterRemoval = false, waking = false, wakeFailed = false, updating = false;
+        QString accountLabel, accountHandle;
         int activeWork = 0;
         bool activeHoldStarted = false;
         QDeadlineTimer activeUntil;
@@ -284,6 +288,7 @@ public:
             Async::RequestId request;
             std::variant<ExtensionCatalogue::Page, ExtensionCatalogue::Item> content;
             ExtensionCatalogue::Presentation presentation;
+            QVector<ExtensionCatalogue::Item> detailItems;
         };
         QObject pageOwner, detailOwner;
         QTimer deadline;
@@ -795,6 +800,8 @@ public:
         clearLibraryCursors(entry);
         resetDelivery(entry);
         entry.binding.reset();
+        entry.accountLabel.clear();
+        entry.accountHandle.clear();
         entry.activeWork = 0;
         entry.manifest.status.readiness.erase(
             std::remove_if(entry.manifest.status.readiness.begin(), entry.manifest.status.readiness.end(),
@@ -1166,6 +1173,10 @@ public:
         const bool scoped = data.contains(QStringLiteral("connection")) || data.contains(QStringLiteral("generation"));
         if (scoped && (!ref || ref != entry->binding || entry->removing)) return;
         if (name == QStringLiteral("status")) {
+            if (data.contains(QStringLiteral("account_label")))
+                entry->accountLabel = plainText(data.value(QStringLiteral("account_label")).toString()).left(120);
+            if (data.contains(QStringLiteral("account_handle")))
+                entry->accountHandle = plainText(data.value(QStringLiteral("account_handle")).toString()).left(120);
             const auto stateName = data.value(QStringLiteral("state")).toString();
             if (!data.contains(QStringLiteral("capability"))) {
                 if (scoped) return;
@@ -1498,14 +1509,18 @@ public:
                     : (method == QStringLiteral("radio.start") || method == QStringLiteral("radio.next")
                        || method == QStringLiteral("radio.tune"))
                         ? QStringLiteral("radio")
-                        : method;
+                        : (method == QStringLiteral("accounts.list") || method == QStringLiteral("accounts.switch"))
+                            ? QStringLiteral("connections")
+                            : method;
         const bool usesConnections = entry && entry->manifest.status.granted.contains(QStringLiteral("connections"));
         const auto *storedConn = entry ? currentConnection(*entry) : nullptr;
         const bool hasStoredConn = storedConn && storedConn->fingerprint == entry->manifest.fingerprint;
         const bool media = method == QStringLiteral("media.resolve");
         const bool connectionScopedFeature = media
             || capability == QStringLiteral("playlists.write")
-            || capability == QStringLiteral("radio");
+            || capability == QStringLiteral("radio")
+            || method == QStringLiteral("accounts.list")
+            || method == QStringLiteral("accounts.switch");
         const auto expectedId = media ? params.value(QStringLiteral("connection")).toString() : QString{};
         const auto expectedBinding = entry && entry->binding ? entry->binding
             : hasStoredConn ? std::optional{storedConn->status.ref} : std::nullopt;
@@ -1528,8 +1543,15 @@ public:
         requests.insert(requestId, id);
         entry->idleSince = now();
         if (entry->activeWork == 0) entry->activeHoldStarted = false;
+        const int requestDeadlineMs =
+            (method == QStringLiteral("actions.invoke")
+             || method == QStringLiteral("playlists.read")
+             || method == QStringLiteral("playlists.apply_diff"))
+                ? 30000
+                : (method == QStringLiteral("accounts.list") || method == QStringLiteral("accounts.switch"))
+                    ? 15000 : 8000;
         if (deferForConnection && !entry->binding) {
-            entry->pendingScoped.append({requestId, entry->generation, method, *expectedBinding, params, std::move(done), now() + 8000});
+            entry->pendingScoped.append({requestId, entry->generation, method, *expectedBinding, params, std::move(done), now() + requestDeadlineMs});
             syncMaintenanceTimer();
             return requestId;
         }
@@ -1538,7 +1560,7 @@ public:
             const auto context = entry->binding->toJson();
             for (auto it = context.begin(); it != context.end(); ++it) scoped.insert(it.key(), it.value());
         }
-        entry->process->request(requestId, method, scoped, 8000, [this, requestId, done = std::move(done)](auto result) mutable {
+        entry->process->request(requestId, method, scoped, requestDeadlineMs, [this, requestId, done = std::move(done)](auto result) mutable {
             requests.remove(requestId);
             done(std::move(result));
         });
@@ -1696,23 +1718,30 @@ public:
             const auto issue = [&](Item &item) {
                 if (!item.artwork) return;
                 item.artwork->handle = QUuid::createUuid();
-                it->artwork.append(*item.artwork);
+                if (it->artwork.size() < 5000) it->artwork.append(*item.artwork);
             };
-            if (auto *page = std::get_if<Page>(&decoded->content)) for (auto &item : page->items) issue(item);
-            else issue(std::get<Item>(decoded->content));
+            if (auto *page = std::get_if<Page>(&decoded->content)) {
+                for (auto &item : page->items) issue(item);
+            } else {
+                issue(std::get<Item>(decoded->content));
+                for (auto &child : decoded->detailItems) issue(child);
+            }
         }
+        Cursor detailNext;
         if (!decoded || (decoded->next.isEmpty() && it->artwork.isEmpty())) {
             QObject::disconnect(it->destroyed);
             catalogue.erase(it);
         } else if (!decoded->next.isEmpty()) {
             it->cursor = QUuid::createUuid();
             it->wireCursor = std::move(decoded->next);
-            std::get<Page>(decoded->content).next = it->cursor;
+            if (auto *page = std::get_if<Page>(&decoded->content)) page->next = it->cursor;
+            else detailNext = it->cursor;
         }
         if (!pending.done) return;
         if (!reason.isEmpty()) pending.done(catalogueFailure(request, std::move(reason)));
         else pending.done({request, 0, Async::Status::Ok, Result{
-            session, std::move(decoded->content), decoded->retainedBytes, std::move(decoded->presentation)}, {}});
+            session, std::move(decoded->content), decoded->retainedBytes, std::move(decoded->presentation),
+            std::move(decoded->detailItems), detailNext, decoded->detailTotalCount}, {}});
     }
     Async::RequestId requestCatalogue(QObject &owner, const QString &id, const ExtensionConnectionRef &connection,
                                       ExtensionCatalogue::Query query, ExtensionCatalogue::Reply done)
@@ -1750,8 +1779,10 @@ public:
             const auto generation = current->generation;
             wire->params.insert(u"cursor"_s, std::exchange(current->wireCursor, {}));
             current->cursor = {};
-            current->artwork.clear();
-            abandonNavigationArtwork(&owner, u"stale_navigation"_s);
+            if (!std::holds_alternative<Detail>(query)) {
+                current->artwork.clear();
+                abandonNavigationArtwork(&owner, u"stale_navigation"_s);
+            }
             current = catalogue.find(&owner);
             if (current == catalogue.end() || current->generation != generation) return reject(u"stale_navigation"_s);
         }
@@ -1875,21 +1906,31 @@ public:
     {
         using namespace ExtensionCatalogue;
         const bool detail = std::holds_alternative<Detail>(query);
+        const bool detailContinuation = detail && !std::get<Detail>(query).cursor.isNull();
         if (!detail) closeCatalogueDetail(route);
         (detail ? route.detailSerial : route.pageSerial) = serial;
-        (detail ? route.detail : route.page).reset();
+        if (!detailContinuation) (detail ? route.detail : route.page).reset();
         if (const auto *browse = std::get_if<Browse>(&query); browse && browse->destination != route.destination) {
             abandonCatalogue(&route.pageOwner, u"stale_navigation"_s);
             emit q->catalogueUpdated({key, serial, catalogueFailure(0, u"invalid_catalogue_request"_s)});
             return;
         }
         requestCatalogue(detail ? route.detailOwner : route.pageOwner, route.extension,
-                         route.session->connection, std::move(query), [this, key, serial, detail](auto reply) {
+                         route.session->connection, std::move(query), [this, key, serial, detail, detailContinuation](auto reply) {
             const auto active = catalogueRoutes.value(key);
             if (active && reply.ok() && active->session == reply.value->session
                 && (detail ? active->detailSerial : active->pageSerial) == serial) {
-                // Page rows share the checked reply's Qt storage.
-                (detail ? active->detail : active->page).emplace(reply.request, reply.value->content, reply.value->presentation);
+                if (detail && detailContinuation && active->detail) {
+                    active->detail->request = reply.request;
+                    for (const auto &child : reply.value->detailItems) {
+                        if (active->detail->detailItems.size() < 5000) active->detail->detailItems.append(child);
+                    }
+                } else {
+                    // Page rows share the checked reply's Qt storage.
+                    auto &slot = (detail ? active->detail : active->page);
+                    slot.emplace(CatalogueRoute::Checked{reply.request, reply.value->content, reply.value->presentation,
+                                                         detail ? reply.value->detailItems : QVector<Item>{}});
+                }
             }
             emit q->catalogueUpdated({key, serial, std::move(reply)});
         });
@@ -2485,11 +2526,38 @@ QVector<ExtensionStatus> ExtensionHost::extensions() const
         auto status = entry.manifest.status;
         status.outboxBacklog += entry.pendingWrites;
         status.signInAvailable = hasSignInSlot && d->signInAvailable(entry) && (!entry.signIn || !entry.signIn->active());
+        status.currentFingerprint = entry.manifest.fingerprint;
+        status.approvedFingerprint = entry.approval.fingerprint;
+        status.approvedVersion = entry.approval.version;
+        status.accountLabel = entry.accountLabel;
+        status.accountHandle = entry.accountHandle;
+        status.updateAvailable = entry.manifest.valid && !entry.approval.fingerprint.isEmpty()
+            && entry.approval.fingerprint != entry.manifest.fingerprint;
+        if (status.updateAvailable) {
+            for (const auto &cap : status.availableOptional) {
+                if (entry.approval.capabilities.contains(cap)) status.previousOptionalGrants.append(cap);
+            }
+            for (const auto &cap : status.capabilities) {
+                if (!entry.approval.capabilities.contains(cap) && !status.addedCapabilities.contains(cap))
+                    status.addedCapabilities.append(cap);
+            }
+            for (const auto &cap : status.availableOptional) {
+                if (!entry.approval.capabilities.contains(cap) && !status.addedCapabilities.contains(cap))
+                    status.addedCapabilities.append(cap);
+            }
+            const auto *row = Impl::currentConnection(entry);
+            status.hasMigratableSession = row != nullptr && row->fingerprint == entry.approval.fingerprint
+                && !row->status.retired && !row->removed;
+        }
         if (extensionCanInvokeActions(status.state) && !status.granted.contains(QStringLiteral("actions"))) status.actions.clear();
         for (const auto &row : entry.connections) {
             auto connection = row.status;
             connection.connected = entry.binding == connection.ref;
-            if (connection.connected) connection.work.active = entry.activeWork;
+            if (connection.connected) {
+                connection.work.active = entry.activeWork;
+                connection.accountLabel = entry.accountLabel;
+                connection.accountHandle = entry.accountHandle;
+            }
             status.connections.append(std::move(connection));
         }
         statuses.append(std::move(status));
@@ -2546,7 +2614,7 @@ bool ExtensionHost::setEnabled(const QString &id, bool enabled, bool acknowledge
         if (entry->manifest.status.message == QStringLiteral("Duplicate extension identifier")) {
             d->error = QStringLiteral("Duplicate extension identifier"); return false;
         }
-        Approval approval{current.fingerprint, current.status.capabilities, true, false};
+        Approval approval{current.fingerprint, current.status.capabilities, true, false, current.status.version};
         if (entry->approval.fingerprint == current.fingerprint)
             for (const auto &cap : current.status.availableOptional)
                 if (entry->approval.capabilities.contains(cap)) approval.capabilities.append(cap);
@@ -2654,6 +2722,227 @@ bool ExtensionHost::setEnabled(const QString &id, bool enabled, bool acknowledge
     d->scheduleWakes();
     return true;
 }
+
+void ExtensionHost::approveUpdate(const QString &id, const QStringList &optionalGrants, bool migrateSession,
+                                  std::function<void(bool, QString)> done)
+{
+    auto settled = std::make_shared<std::atomic_bool>(false);
+    auto finish = std::make_shared<std::function<void(bool, QString)>>(
+        [settled, done = std::move(done)](bool ok, QString message) mutable {
+            if (settled->exchange(true, std::memory_order_acq_rel)) return;
+            if (done) done(ok, std::move(message));
+        });
+    auto *entry = d->find(id);
+    if (!entry || d->shuttingDown) { (*finish)(false, QStringLiteral("Extension is unavailable")); return; }
+    if (!d->initialized || !d->backlogsLoaded) { (*finish)(false, QStringLiteral("Extension report storage is not ready")); return; }
+    if (entry->updating) { (*finish)(false, QStringLiteral("An update for this extension is already in progress")); return; }
+
+    auto current = ExtensionManifestReader::read(entry->manifest.path);
+    if (!current.valid || current.status.id != id) {
+        (*finish)(false, QStringLiteral("Extension manifest or executable is invalid"));
+        return;
+    }
+    if (entry->manifest.status.message == QStringLiteral("Duplicate extension identifier")) {
+        (*finish)(false, QStringLiteral("Duplicate extension identifier"));
+        return;
+    }
+
+    Approval approval{current.fingerprint, current.status.capabilities, true, false, current.status.version};
+    for (const auto &cap : optionalGrants) {
+        if (!current.status.availableOptional.contains(cap)) {
+            (*finish)(false, QStringLiteral("Optional capability is unavailable for this extension"));
+            return;
+        }
+        if (!approval.capabilities.contains(cap)) approval.capabilities.append(cap);
+    }
+    current.status.granted = grantFor(current, approval);
+
+    const QByteArray oldFingerprint = entry->approval.fingerprint;
+    const auto *row = Impl::currentConnection(*entry);
+    const bool canMigrate = migrateSession && !oldFingerprint.isEmpty() && oldFingerprint != current.fingerprint
+        && row != nullptr && row->fingerprint == oldFingerprint && !row->status.retired && !row->removed
+        && current.status.capabilities.contains(QStringLiteral("connections"));
+
+    if (!canMigrate) {
+        const bool ok = setEnabled(id, true, false, optionalGrants);
+        (*finish)(ok, ok ? QString() : d->error);
+        return;
+    }
+
+    const ExtensionConnectionRef oldRef = row->status.ref;
+    const QByteArray newFingerprint = current.fingerprint;
+    const QStringList slotsToMigrate = current.secretSlots;
+    const bool migrateSecrets = entry->approval.capabilities.contains(ExtensionSecrets::capability)
+        && approval.capabilities.contains(ExtensionSecrets::capability)
+        && !slotsToMigrate.isEmpty();
+    entry->updating = true;
+    auto updatePermit = std::make_shared<std::atomic_bool>(true);
+
+    auto commitMigration = [this, id, oldFingerprint, newFingerprint, oldRef, approval, current = std::move(current),
+                            updatePermit, finish]() mutable {
+        ExtensionConnectionOperation op;
+        op.kind = ExtensionConnectionOperation::Kind::MigrateFingerprint;
+        op.extension = id;
+        op.fingerprint = oldFingerprint;
+        op.newFingerprint = newFingerprint;
+        op.ref = oldRef;
+        op.stillRequested = [updatePermit] {
+            return updatePermit->load(std::memory_order_acquire);
+        };
+        d->outbox.connections(std::move(op),
+            [this, id, approval, current = std::move(current), updatePermit, finish]
+            (QVector<ExtensionStoredConnection> rows, QString code) mutable {
+                updatePermit->store(false, std::memory_order_release);
+                auto *e = d->find(id);
+                if (!e || d->shuttingDown) { (*finish)(false, QStringLiteral("Extension is unavailable")); return; }
+                e->updating = false;
+                if (!code.isEmpty()) {
+                    (*finish)(false, QStringLiteral("Could not carry over saved session (%1)").arg(code));
+                    return;
+                }
+                if (!saveApproval(d->settings, id, approval)) {
+                    (*finish)(false, QStringLiteral("Cannot save extension approval"));
+                    return;
+                }
+                e->connections = std::move(rows);
+                d->invalidateCatalogue(*e, u"capability_denied"_s);
+                e->approval = std::move(approval);
+                const auto backlog = e->manifest.status.outboxBacklog;
+                const auto oldest = e->manifest.status.oldestUnackedMs;
+                e->manifest = std::move(current);
+                e->manifest.status.outboxBacklog = backlog;
+                e->manifest.status.oldestUnackedMs = oldest;
+                if (e->disableStopTimer) {
+                    e->disableStopTimer->stop();
+                    e->disableStopTimer->deleteLater();
+                    e->disableStopTimer = nullptr;
+                }
+                d->invalidateSignIn(*e);
+                if (e->process) {
+                    ++e->generation;
+                    e->process->stop();
+                    e->process->deleteLater();
+                    e->process = nullptr;
+                }
+                d->clearBinding(*e, QStringLiteral("connection_replaced"));
+                e->opening.reset();
+                e->allowAfterRemoval = false;
+                e->blocked = false; e->crashes.clear(); e->retryAt = 0; e->wakeFailed = false;
+                e->enabled = true;
+                e->manifest.status.state = ExtensionStatus::State::Stopped;
+                const auto *migrated = Impl::currentConnection(*e);
+                if (migrated && migrated->fingerprint == e->manifest.fingerprint) {
+                    d->start(*e, migrated->status.ref);
+                }
+                emit extensionsChanged();
+                d->tick();
+                d->scheduleWakes();
+                (*finish)(true, {});
+            });
+    };
+
+    if (!migrateSecrets) {
+        commitMigration();
+        return;
+    }
+
+    d->secrets.migrateFingerprint(id, oldFingerprint, newFingerprint, oldRef.id, slotsToMigrate,
+        [updatePermit] {
+            return updatePermit->load(std::memory_order_acquire);
+        },
+        [this, id, updatePermit, finish, commitMigration = std::move(commitMigration)](ExtensionSecrets::TransferReport report) mutable {
+            auto *e = d->find(id);
+            if (!e || d->shuttingDown) {
+                updatePermit->store(false, std::memory_order_release);
+                (*finish)(false, QStringLiteral("Extension is unavailable"));
+                return;
+            }
+            if (report.result != ExtensionSecrets::Result::Ok) {
+                updatePermit->store(false, std::memory_order_release);
+                e->updating = false;
+                QString reason;
+                switch (report.result) {
+                case ExtensionSecrets::Result::Locked:
+                    reason = QStringLiteral("Unlock your passphrase vault first to carry over your saved session.");
+                    break;
+                case ExtensionSecrets::Result::Denied:
+                    reason = QStringLiteral("OS keyring denied access to saved credentials.");
+                    break;
+                case ExtensionSecrets::Result::Unavailable:
+                    reason = QStringLiteral("Credential storage is unavailable right now.");
+                    break;
+                case ExtensionSecrets::Result::Busy:
+                    reason = QStringLiteral("Credential storage is busy. Try again in a moment.");
+                    break;
+                default:
+                    reason = QStringLiteral("Saved credentials could not be migrated across the update.");
+                    break;
+                }
+                (*finish)(false, reason);
+                return;
+            }
+            commitMigration();
+        });
+}
+
+Async::RequestId ExtensionHost::listAccounts(const QString &id,
+                                             std::function<void(Async::Result<QVector<ExtensionAccountEntry>>)> done)
+{
+    return d->request(id, QStringLiteral("accounts.list"), {},
+        [this, id, done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
+            Async::Result<QVector<ExtensionAccountEntry>> result;
+            result.request = reply.request; result.status = reply.status; result.error = reply.error;
+            if (reply.ok()) {
+                QVector<ExtensionAccountEntry> accounts;
+                const auto raw = reply.value->value(QStringLiteral("accounts")).toArray();
+                for (const auto &val : raw) {
+                    const auto obj = val.toObject();
+                    ExtensionAccountEntry entry;
+                    entry.id = obj.value(QStringLiteral("id")).toString();
+                    entry.label = plainText(obj.value(QStringLiteral("label")).toString()).left(120);
+                    entry.handle = plainText(obj.value(QStringLiteral("handle")).toString()).left(120);
+                    entry.active = obj.value(QStringLiteral("active")).toBool();
+                    entry.isBrand = obj.value(QStringLiteral("is_brand")).toBool();
+                    if (!entry.label.isEmpty() || !entry.id.isEmpty()) {
+                        if (entry.active) {
+                            if (auto *e = d->find(id)) {
+                                if (e->accountLabel != entry.label || e->accountHandle != entry.handle) {
+                                    e->accountLabel = entry.label;
+                                    e->accountHandle = entry.handle;
+                                    emit extensionsChanged();
+                                }
+                            }
+                        }
+                        accounts.append(std::move(entry));
+                    }
+                }
+                result.value = std::move(accounts);
+            }
+            if (done) done(std::move(result));
+        });
+}
+
+Async::RequestId ExtensionHost::switchAccount(const QString &id, const QString &accountId,
+                                              const QString &label, const QString &handle,
+                                              std::function<void(Async::Result<QJsonObject>)> done)
+{
+    QJsonObject params{{QStringLiteral("account_id"), accountId}};
+    if (!label.isEmpty()) params.insert(QStringLiteral("label"), label);
+    if (!handle.isEmpty()) params.insert(QStringLiteral("handle"), handle);
+    return d->request(id, QStringLiteral("accounts.switch"), params,
+        [this, id, label, handle, done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
+            if (reply.ok()) {
+                if (auto *e = d->find(id)) {
+                    const QString nextLabel = plainText(reply.value->value(QStringLiteral("account_label")).toString()).left(120);
+                    const QString nextHandle = plainText(reply.value->value(QStringLiteral("account_handle")).toString()).left(120);
+                    e->accountLabel = nextLabel.isEmpty() ? label : nextLabel;
+                    e->accountHandle = nextHandle.isEmpty() ? handle : nextHandle;
+                    emit extensionsChanged();
+                }
+            }
+            if (done) done(std::move(reply));
+        });
+}
 bool ExtensionHost::beginSignIn(const QString &id, const ExtensionConnectionRef &connection, const QString &owner)
 {
     auto *entry = d->find(id);
@@ -2719,6 +3008,7 @@ Async::RequestId ExtensionHost::invokeAction(const QString &id, const QString &a
                 else if (actionResult.kind == QStringLiteral("enqueue") || actionResult.kind == QStringLiteral("play-next") || actionResult.kind == QStringLiteral("play-now")) {
                     const auto items = reply.value->value(QStringLiteral("items")).toArray();
                     valid = reply.value->value(QStringLiteral("items")).isArray() && items.size() <= 5000;
+                    const QString connId = reply.value->value(QStringLiteral("connection")).toString();
                     for (const auto &value : items) {
                         const auto object = value.toObject();
                         const QString item = object.value(QStringLiteral("item")).toString();
@@ -2737,6 +3027,13 @@ Async::RequestId ExtensionHost::invokeAction(const QString &id, const QString &a
                         track.sampleRateHz = std::max(0, object.value(QStringLiteral("sample_rate_hz")).toInt());
                         track.bitDepth = std::max(0, object.value(QStringLiteral("bit_depth")).toInt());
                         track.channels = std::max(0, object.value(QStringLiteral("channels")).toInt());
+                        track.extensionConnectionId = connId;
+                        if (const auto art = object.value(QStringLiteral("artwork")).toObject(); !art.isEmpty()) {
+                            track.extensionArtworkRef = art.value(QStringLiteral("ref")).toString();
+                            track.extensionArtworkSha256 = art.value(QStringLiteral("sha256")).toString();
+                            track.extensionArtworkWidth = std::max(0, art.value(QStringLiteral("w")).toInt());
+                            track.extensionArtworkHeight = std::max(0, art.value(QStringLiteral("h")).toInt());
+                        }
                         actionResult.tracks.append(std::move(track));
                     }
                 } else valid = false;
@@ -3082,6 +3379,25 @@ ExtensionHost::prepareCatalogueObservation(const ExtensionCatalogue::Observation
     }
     Q_UNREACHABLE();
 }
+std::expected<muzaiten::domain::AdmitObservation, QString>
+ExtensionHost::prepareExtensionTrackObservation(const Track &track)
+{
+    using namespace ExtensionCatalogue;
+    const auto ref = MediaRef::fromUri(track.path);
+    if (!ref || ref->extensionId.isEmpty() || ref->item.isEmpty())
+        return std::unexpected(QStringLiteral("Track is not a valid extension media item"));
+    Item item;
+    item.kind = SubjectKind::Recording;
+    item.playable = Playability::Playable;
+    item.source.ref = {ref->extensionId, QStringLiteral("recording"), ref->item};
+    item.supplier = ref->extensionId;
+    const QString title = plainText(track.title);
+    item.fields.title = title.isEmpty() ? ref->item : title;
+    if (track.durationMs > 0) item.fields.durationMs = static_cast<quint64>(track.durationMs);
+    Session session{ref->extensionId, {}, 0, {QStringLiteral("media"), 1}};
+    return muzaiten::domain::AdmitObservation(std::shared_ptr<PreparedObservation>(
+        new PreparedObservation(session, item, muzaiten::musicdata::RecordKind::Recording)));
+}
 void ExtensionHost::bindCatalogueOwner(muzaiten::domain::DomainCoordinator &owner)
 {
     Q_ASSERT(QThread::currentThread() == thread() && owner.thread() == thread());
@@ -3214,6 +3530,113 @@ void ExtensionHost::invokeCatalogueAction(ExtensionCatalogue::ActionSelection se
                         return reply({{u"error"_s, u"Extension returned an invalid catalogue queue outcome."_s}});
                 }
                 return reply({{u"queue"_s, expected}, {u"items"_s, items}});
+            }
+            if (response.size() != 4 || !singlePlayable)
+                return reply({{u"error"_s, u"Extension returned an invalid catalogue queue outcome."_s}});
+            reply({{u"queue"_s, expected}});
+        });
+}
+
+std::optional<QVector<ExtensionCatalogue::Item>>
+ExtensionHost::resolveDirectCatalogueItems(const ExtensionCatalogue::DirectActionSelection &selection)
+{
+    using namespace ExtensionCatalogue;
+    const auto route = d->catalogueRoutes.value(selection.route);
+    if (!route || !route->session || *route->session != selection.session || !selection.serial
+        || selection.detail != (route->detailSerial != 0)
+        || (selection.detail ? route->detailSerial : route->pageSerial) != selection.serial
+        || selection.subjects.isEmpty()) return {};
+    const auto &checked = selection.detail ? route->detail : route->page;
+    auto *entry = d->find(selection.session.extension);
+    if (!checked || !d->serviceAdmission(entry, selection.session.connection, capability).isEmpty()
+        || entry->generation != selection.session.processGeneration
+        || entry->approval.fingerprint != selection.session.fingerprint) return {};
+
+    const auto approval = readApproval(d->settings.setting(approvalKey(selection.session.extension)));
+    const auto liveGrants = grantFor(entry->manifest, approval);
+    if (!entry->manifest.status.granted.contains(u"media.resolve"_s) || !liveGrants.contains(u"media.resolve"_s))
+        return {};
+
+    const auto findItem = [&](const Reference &ref) -> const Item * {
+        if (const auto *page = std::get_if<Page>(&checked->content)) {
+            for (const auto &it : page->items) {
+                if (it.source.ref == ref) return &it;
+            }
+            return nullptr;
+        }
+        const auto &rootItem = std::get<Item>(checked->content);
+        if (rootItem.source.ref == ref) return &rootItem;
+        for (const auto &child : checked->detailItems) {
+            if (child.source.ref == ref) return &child;
+        }
+        return nullptr;
+    };
+
+    QVector<Item> items;
+    items.reserve(selection.subjects.size());
+    for (const auto &ref : selection.subjects) {
+        const auto *found = findItem(ref);
+        if (!found) return {};
+        items.append(*found);
+    }
+    return items;
+}
+
+void ExtensionHost::invokeDirectCatalogueAction(ExtensionCatalogue::DirectActionSelection selection,
+                                                ExtensionCatalogue::ActionReply reply)
+{
+    using namespace ExtensionCatalogue;
+    if (selection.subjects.size() != 1)
+        return reply({{u"error"_s, u"Select one item for this catalogue action."_s}});
+    const auto items = resolveDirectCatalogueItems(selection);
+    auto *entry = d->find(selection.session.extension);
+    if (!items || items->isEmpty() || !entry)
+        return reply({{u"error"_s, u"Catalogue item is stale or unavailable."_s}});
+    const auto approval = readApproval(d->settings.setting(approvalKey(selection.session.extension)));
+    const auto liveGrants = grantFor(entry->manifest, approval);
+    if (!entry->manifest.status.granted.contains(u"actions"_s) || !liveGrants.contains(u"actions"_s))
+        return reply({{u"error"_s, u"Extension action capability is not granted."_s}});
+    const auto &actions = entry->manifest.status.actions;
+    const auto declared = std::ranges::find(actions, selection.action, &ExtensionAction::id);
+    if (declared == actions.end() || !declared->catalogue)
+        return reply({{u"error"_s, u"Catalogue action is unavailable."_s}});
+
+    const auto &ref = selection.subjects.first();
+    const auto &subjectItem = items->first();
+    QJsonObject binding{{u"action"_s, declared->id},
+                        {u"route_serial"_s, static_cast<qint64>(selection.serial)},
+                        {u"subject"_s, QJsonObject{{u"service"_s, ref.service}, {u"item"_s, ref.item}, {u"key"_s, ref.key}}}};
+    auto params = selection.session.connection.toJson();
+    for (auto it = binding.begin(); it != binding.end(); ++it) params.insert(it.key(), it.value());
+    params.insert(u"input"_s, QJsonObject{});
+    params.insert(u"outcome"_s, declared->catalogue->outcome);
+    const bool singlePlayable = subjectItem.playable == Playability::Playable
+        && (subjectItem.kind == SubjectKind::Track || subjectItem.kind == SubjectKind::Recording);
+    d->request(selection.session.extension, u"actions.invoke"_s, params,
+        [this, selection, binding, expected = declared->catalogue->outcome, singlePlayable, reply](Async::Result<QJsonObject> result) {
+            if (!resolveDirectCatalogueItems(selection))
+                return reply({{u"error"_s, u"Catalogue action is stale or unavailable."_s}});
+            if (!result.ok()) return reply({{u"error"_s, u"Catalogue action did not complete."_s}});
+            const auto &response = *result.value;
+            if (response.value(u"binding"_s).toObject() != binding || response.value(u"kind"_s) != expected)
+                return reply({{u"error"_s, u"Extension returned a mismatched catalogue action outcome."_s}});
+            if (expected == u"message"_s) {
+                const auto message = response.value(u"text"_s);
+                if (!message.isString() || message.toString().toUtf8().size() > 1024 || response.size() != 5)
+                    return reply({{u"error"_s, u"Extension returned an invalid catalogue action message."_s}});
+                return reply({{u"message"_s, plainText(message.toString())}});
+            }
+            if (response.contains(u"items"_s)) {
+                const auto rawItems = response.value(u"items"_s);
+                const auto rawArray = rawItems.toArray();
+                if (response.size() != 5 || !rawItems.isArray() || rawArray.isEmpty() || rawArray.size() > 5000)
+                    return reply({{u"error"_s, u"Extension returned an invalid catalogue queue outcome."_s}});
+                for (const auto &entryObj : rawArray) {
+                    Track parsed;
+                    if (!entryObj.isObject() || !parseExtensionTrackObject(selection.session.extension, entryObj.toObject(), parsed))
+                        return reply({{u"error"_s, u"Extension returned an invalid catalogue queue outcome."_s}});
+                }
+                return reply({{u"queue"_s, expected}, {u"items"_s, rawArray}});
             }
             if (response.size() != 4 || !singlePlayable)
                 return reply({{u"error"_s, u"Extension returned an invalid catalogue queue outcome."_s}});

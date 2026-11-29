@@ -50,6 +50,7 @@ public:
     void setQueueCapabilities(bool canGoPrevious, bool canGoNext, bool canPlay);
     void setRepeatMode(RepeatMode mode);
     void setShuffleMode(ShuffleMode mode);
+    void setArtworkUrl(const QUrl &url);
 
 signals:
     void raiseRequested();
@@ -87,4 +88,5 @@ private:
     bool m_canPlay = false;
     RepeatMode m_repeatMode = RepeatMode::Off;
     ShuffleMode m_shuffleMode = ShuffleMode::Off;
+    QUrl m_artworkUrl;
 };

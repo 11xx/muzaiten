@@ -41,10 +41,10 @@ struct ExtensionStoredConnection {
     bool removed = false;
 };
 struct ExtensionConnectionOperation {
-    enum class Kind { Load, Open, Remove, Work, ConsumeWake };
+    enum class Kind { Load, Open, Remove, Work, ConsumeWake, MigrateFingerprint };
     Kind kind = Kind::Load;
     QString extension;
-    QByteArray fingerprint, accountHash;
+    QByteArray fingerprint, newFingerprint, accountHash;
     ExtensionConnectionRef ref;
     std::optional<ExtensionConnectionRef> reopenOnly;
     ExtensionWorkStatus work;

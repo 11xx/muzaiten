@@ -71,7 +71,7 @@ private:
     bool m_readScheduled = false;
     bool send(const QJsonObject &message);
     void readOutput();
-    void receive(const QJsonObject &message);
+    void receive(const QJsonObject &message, qsizetype lineBytes);
     void tick();
     void fail(const QString &code);
     void finish(qint64 wireId, Async::Status status, QJsonObject value, QString code);

@@ -21,6 +21,8 @@ struct Decoded {
     QString next;
     qsizetype retainedBytes = 0;
     Presentation presentation;
+    QVector<Item> detailItems;
+    std::optional<int> detailTotalCount;
 };
 std::optional<Decoded> decode(const QJsonObject &response, const Query &query);
 }
