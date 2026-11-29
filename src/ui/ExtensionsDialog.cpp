@@ -6,6 +6,7 @@
 #include "extensions/ExtensionAuth.h"
 #include "runtime/CoreClient.h"
 
+#include <QCheckBox>
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QHBoxLayout>
@@ -44,19 +45,27 @@ QString backendLabel(Backend backend)
 QString secretStorageDescription(ExtensionSecretStatus status)
 {
     if (status.backend == Backend::SessionMemory)
-        return QStringLiteral("Session credentials last until you quit or change storage.");
+        return QStringLiteral("Credentials stay in memory for this session only (no passphrase vault needed).");
     switch (status.health) {
-    case ExtensionSecretHealth::Unchecked: return QStringLiteral("The OS keyring is checked when an extension requests a credential.");
-    case ExtensionSecretHealth::Ready: return QStringLiteral("The OS keyring is available.");
+    case ExtensionSecretHealth::Unchecked:
+        return QStringLiteral("Uses your desktop OS keyring automatically (no passphrase vault needed). Checked when an extension requests a credential.");
+    case ExtensionSecretHealth::Ready:
+        return QStringLiteral("Using your desktop OS keyring automatically (no passphrase vault needed).");
     case ExtensionSecretHealth::Locked: return QStringLiteral("The OS keyring is locked. Unlock it in your desktop and retry.");
     case ExtensionSecretHealth::Denied: return QStringLiteral("The OS keyring denied access.");
-    default: return QStringLiteral("The OS keyring is unavailable.");
+    default: return QStringLiteral("The OS keyring is unavailable. Switch storage to Passphrase vault or Memory for this session.");
     }
 }
 
-QString vaultDescription(ExtensionSecrets::VaultState vault)
+QString vaultDescription(ExtensionSecrets::VaultState vault, Backend backend)
 {
     if (vault.opening) return QStringLiteral("Checking passphrase vault…");
+    if (backend != Backend::Passphrase) {
+        if (vault.unlocked)
+            return QStringLiteral("Optional passphrase vault unlocked (not active while %1 is selected).").arg(backendLabel(backend));
+        if (vault.result == SecretResult::Ok || vault.result == SecretResult::Missing || vault.result == SecretResult::Locked)
+            return QStringLiteral("Passphrase vault is optional — only needed if you switch Credential storage to Passphrase vault on a desktop without an OS keyring.");
+    }
     switch (vault.result) {
     case SecretResult::Ok:
     case SecretResult::Missing:
@@ -77,6 +86,42 @@ QString vaultDescription(ExtensionSecrets::VaultState vault)
     case SecretResult::Cancelled: return QStringLiteral("The vault operation was cancelled.");
     }
     Q_UNREACHABLE();
+}
+
+QString capabilityLabel(const QString &cap)
+{
+    if (cap == QStringLiteral("secrets"))
+        return QStringLiteral("Save sign-in credentials in Credential storage (secrets)");
+    if (cap == QStringLiteral("connections"))
+        return QStringLiteral("Connect an account session (connections)");
+    if (cap == QStringLiteral("auth.interaction"))
+        return QStringLiteral("Interactive sign-in prompts (auth.interaction)");
+    if (cap == QStringLiteral("catalogue"))
+        return QStringLiteral("Browse catalogue and search (catalogue)");
+    if (cap == QStringLiteral("resource.fetch"))
+        return QStringLiteral("Fetch cover artwork (resource.fetch)");
+    if (cap == QStringLiteral("lease"))
+        return QStringLiteral("Keep stream playback leases alive (lease)");
+    if (cap == QStringLiteral("playlists.write"))
+        return QStringLiteral("Edit remote playlists and track likes/dislikes (playlists.write)");
+    if (cap == QStringLiteral("radio"))
+        return QStringLiteral("Seed and tune extension radio (radio)");
+    if (cap == QStringLiteral("work.status"))
+        return QStringLiteral("Report background work status (work.status)");
+    if (cap == QStringLiteral("library.read"))
+        return QStringLiteral("Read owned library records (library.read)");
+    if (cap == QStringLiteral("library.command"))
+        return QStringLiteral("Enqueue tracks or propose links in library (library.command)");
+    if (cap == QStringLiteral("library.files"))
+        return QStringLiteral("Access local library file paths (library.files)");
+    return cap;
+}
+
+bool defaultCheckedOptionalCapability(const QString &cap)
+{
+    return cap != QStringLiteral("library.files")
+        && cap != QStringLiteral("library.read")
+        && cap != QStringLiteral("library.command");
 }
 
 QString transferOutcome(SecretResult result)
@@ -245,8 +290,21 @@ void ExtensionsDialog::updateActions()
         && std::any_of(extension->availableOptional.cbegin(), extension->availableOptional.cend(),
             [extension](const auto &cap) { return !extension->granted.contains(cap); }));
     m_connect->setEnabled(enabled && !m_mutating && extension->granted.contains(QStringLiteral("connections")));
+    m_connect->setToolTip(!extension ? QString()
+        : !enabled ? QStringLiteral("Enable the extension first.")
+        : !extension->granted.contains(QStringLiteral("connections"))
+            ? QStringLiteral("Grant the 'connections' capability first.")
+            : QStringLiteral("Start the extension and open its account connection."));
     m_signIn->setText(m_signInOwner.isEmpty() ? QStringLiteral("Sign in…") : QStringLiteral("Cancel sign-in"));
     m_signIn->setEnabled(!m_signInOwner.isEmpty() || (enabled && !m_mutating && extension->signInAvailable));
+    m_signIn->setToolTip(!extension ? QString()
+        : !m_signInOwner.isEmpty() ? QStringLiteral("Cancel the active sign-in flow.")
+        : !enabled ? QStringLiteral("Enable the extension first.")
+        : !extension->granted.contains(QStringLiteral("connections")) || !extension->granted.contains(QStringLiteral("auth.interaction"))
+            ? QStringLiteral("Grant 'connections' and 'auth.interaction' capabilities, then connect to enable sign-in.")
+            : !extension->signInAvailable
+                ? QStringLiteral("Click Connect first to start the extension before signing in.")
+                : QStringLiteral("Sign in to your account for this extension."));
     m_remove->setEnabled(extension && !m_mutating
         && std::any_of(extension->connections.cbegin(), extension->connections.cend(), [](const auto &row) { return !row.retired; }));
     m_action->setEnabled(extension && !m_mutating && extensionCanInvokeActions(extension->state)
@@ -278,7 +336,7 @@ void ExtensionsDialog::refresh()
         m_secretBackend->setEnabled(true);
         m_secretStatus->setText(storage.backend == Backend::Passphrase ? QString() : secretStorageDescription(storage));
         m_secretStatus->setVisible(storage.backend != Backend::Passphrase);
-        m_vaultStatus->setText(vaultDescription(vault));
+        m_vaultStatus->setText(vaultDescription(vault, storage.backend));
         m_table->setRowCount(static_cast<int>(m_extensions.size()));
         const qint64 now = QDateTime::currentMSecsSinceEpoch();
         int selectedRow = -1;
@@ -440,15 +498,53 @@ void ExtensionsDialog::setSelectedEnabled(bool enabled, const QStringList &grant
     if (!entry || !m_client || m_mutating) return;
     const ExtensionStatus extension = *entry;
     bool acknowledgeBacklog = false;
+    QStringList effectiveGrants = grants;
     if (enabled) {
+        QStringList ungrantedOptional;
+        if (effectiveGrants.isEmpty()) {
+            for (const auto &cap : extension.availableOptional) {
+                if (!extension.granted.contains(cap)) ungrantedOptional.append(cap);
+            }
+        }
+        QDialog confirm(this);
+        confirm.setWindowTitle(QStringLiteral("Enable extension"));
+        confirm.setMinimumWidth(460);
+        auto *layout = new QVBoxLayout(&confirm);
         const QString changed = extension.state == ExtensionStatus::State::NeedsApproval
             ? QStringLiteral("The manifest or executable changed. Approve the current program again?\n\n") : QString();
-        const QString requested = grants.isEmpty() ? QString()
-            : QStringLiteral("Grant protocol capability %1?\n\n").arg(grants.join(QStringLiteral(", ")));
-        if (QMessageBox::warning(this, QStringLiteral("Enable extension"), changed + requested
+        const QString requested = effectiveGrants.isEmpty() ? QString()
+            : QStringLiteral("Grant protocol capabilities: %1?\n\n").arg(effectiveGrants.join(QStringLiteral(", ")));
+        auto *summary = new QLabel(changed + requested
             + QStringLiteral("Enable \"%1\"?\n\nProgram: %2\n\nThis runs unsandboxed code with your user permissions, including access to files and the network. Only enable programs you trust.")
-                .arg(extension.name, extension.executable), QMessageBox::Yes | QMessageBox::Cancel,
-            QMessageBox::Cancel) != QMessageBox::Yes) return;
+                .arg(extension.name, extension.executable), &confirm);
+        summary->setTextFormat(Qt::PlainText);
+        summary->setWordWrap(true);
+        layout->addWidget(summary);
+
+        QVector<QPair<QString, QCheckBox *>> optionalChecks;
+        if (!ungrantedOptional.isEmpty()) {
+            auto *optHeading = new QLabel(QStringLiteral("Optional capabilities to grant now:"), &confirm);
+            optHeading->setTextFormat(Qt::PlainText);
+            layout->addWidget(optHeading);
+            for (const auto &cap : ungrantedOptional) {
+                auto *box = new QCheckBox(capabilityLabel(cap), &confirm);
+                box->setChecked(defaultCheckedOptionalCapability(cap));
+                layout->addWidget(box);
+                optionalChecks.append({cap, box});
+            }
+        }
+
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Cancel, &confirm);
+        auto *approve = buttons->addButton(effectiveGrants.isEmpty() ? QStringLiteral("Enable") : QStringLiteral("Grant"),
+            QDialogButtonBox::AcceptRole);
+        approve->setDefault(false);
+        connect(buttons, &QDialogButtonBox::accepted, &confirm, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &confirm, &QDialog::reject);
+        layout->addWidget(buttons);
+        if (confirm.exec() != QDialog::Accepted) return;
+        for (const auto &[cap, box] : optionalChecks) {
+            if (box->isChecked() && !effectiveGrants.contains(cap)) effectiveGrants.append(cap);
+        }
     } else if (extension.outboxBacklog > 0) {
         if (QMessageBox::question(this, QStringLiteral("Disable extension"),
             QStringLiteral("\"%1\" has %2 undelivered reports. Disable it and keep these reports until it is enabled again?")
@@ -459,10 +555,18 @@ void ExtensionsDialog::setSelectedEnabled(bool enabled, const QStringList &grant
     m_mutating = true;
     ++m_revision;
     updateActions();
-    m_client->query(this, [id = extension.id, enabled, acknowledgeBacklog, grants](AppCore &core) {
-        if (!core.extensionHost()) return QJsonObject{{QStringLiteral("error"), QStringLiteral("Extensions are unavailable.")}};
-        const bool ok = core.extensionHost()->setEnabled(id, enabled, acknowledgeBacklog, grants);
-        return QJsonObject{{QStringLiteral("ok"), ok}, {QStringLiteral("error"), core.extensionHost()->lastError()}};
+    m_client->query(this, [id = extension.id, enabled, acknowledgeBacklog, effectiveGrants](AppCore &core) {
+        auto *host = core.extensionHost();
+        if (!host) return QJsonObject{{QStringLiteral("error"), QStringLiteral("Extensions are unavailable.")}};
+        const bool ok = host->setEnabled(id, enabled, acknowledgeBacklog, effectiveGrants);
+        if (ok && enabled) {
+            const auto all = host->extensions();
+            const auto it = std::ranges::find_if(all, [&](const auto &item) { return item.id == id; });
+            if (it != all.end() && it->granted.contains(QStringLiteral("connections"))) {
+                host->handleIpc(QStringLiteral("extensions-connect"), {{QStringLiteral("id"), id}});
+            }
+        }
+        return QJsonObject{{QStringLiteral("ok"), ok}, {QStringLiteral("error"), host->lastError()}};
     }, [this](Async::Result<QJsonObject> result) {
         m_mutating = false;
         if (!result.ok() || !result.value->value(QStringLiteral("ok")).toBool()) {
@@ -481,10 +585,33 @@ void ExtensionsDialog::grantOptional()
     QStringList options;
     for (const auto &cap : entry->availableOptional) if (!entry->granted.contains(cap)) options.append(cap);
     if (options.isEmpty()) return;
-    bool accepted = false;
-    const auto cap = QInputDialog::getItem(this, QStringLiteral("Grant capability"), QStringLiteral("Optional capability:"),
-        options, 0, false, &accepted);
-    if (accepted) setSelectedEnabled(true, {cap});
+
+    QDialog picker(this);
+    picker.setWindowTitle(QStringLiteral("Grant capabilities"));
+    picker.setMinimumWidth(440);
+    auto *layout = new QVBoxLayout(&picker);
+    auto *prompt = new QLabel(QStringLiteral("Select optional capabilities to grant to \"%1\":").arg(entry->name), &picker);
+    prompt->setTextFormat(Qt::PlainText);
+    prompt->setWordWrap(true);
+    layout->addWidget(prompt);
+    QVector<QPair<QString, QCheckBox *>> checks;
+    for (const auto &cap : options) {
+        auto *box = new QCheckBox(capabilityLabel(cap), &picker);
+        box->setChecked(defaultCheckedOptionalCapability(cap));
+        layout->addWidget(box);
+        checks.append({cap, box});
+    }
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &picker);
+    connect(buttons, &QDialogButtonBox::accepted, &picker, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &picker, &QDialog::reject);
+    layout->addWidget(buttons);
+    if (picker.exec() != QDialog::Accepted) return;
+
+    QStringList chosen;
+    for (const auto &[cap, box] : checks) {
+        if (box->isChecked()) chosen.append(cap);
+    }
+    if (!chosen.isEmpty()) setSelectedEnabled(true, chosen);
 }
 void ExtensionsDialog::changeConnection(bool remove)
 {
