@@ -63,6 +63,22 @@ public:
     void signInLaunched(const QString &id, const QString &owner, const QString &ticket, bool opened);
     Async::RequestId invokeAction(const QString &id, const QString &action, const QJsonObject &input,
                                   std::function<void(Async::Result<ActionResult>)> done);
+    Async::RequestId listExtensionPlaylists(const QString &id, const QString &cursor,
+                                            std::function<void(Async::Result<ExtensionPlaylistList>)> done);
+    Async::RequestId readExtensionPlaylist(const QString &id, const QString &playlistId, const QString &cursor,
+                                           std::function<void(Async::Result<ExtensionPlaylistDetail>)> done);
+    Async::RequestId applyExtensionPlaylistDiff(const QString &id, const QString &playlistId,
+                                                const QString &expectedRevision,
+                                                const QVector<ExtensionPlaylistDiffOp> &ops,
+                                                std::function<void(Async::Result<ExtensionPlaylistApplyResult>)> done);
+    Async::RequestId sendTrackFeedback(const QString &id, const QString &item, const QString &feedback,
+                                       std::function<void(Async::Result<ExtensionTrackFeedbackResult>)> done);
+    Async::RequestId startExtensionRadio(const QString &id, const ExtensionRadioSeed &seed, const QString &chip,
+                                         std::function<void(Async::Result<ExtensionRadioPage>)> done);
+    Async::RequestId nextExtensionRadio(const QString &id, const QString &sessionId, const QString &cursor,
+                                        std::function<void(Async::Result<ExtensionRadioPage>)> done);
+    Async::RequestId tuneExtensionRadio(const QString &id, const QString &sessionId, const QString &chip,
+                                        std::function<void(Async::Result<ExtensionRadioPage>)> done);
     // Each runtime-thread owner has one navigation. A fresh query replaces it.
     Async::RequestId requestCatalogue(QObject &owner, const QString &id, const ExtensionConnectionRef &connection,
                                       ExtensionCatalogue::Query query, ExtensionCatalogue::Reply done);

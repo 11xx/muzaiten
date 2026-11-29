@@ -2,6 +2,7 @@
 #include "ui/ReadFailureBanner.h"
 
 #include "core/HumanQuantity.h"
+#include "core/MediaRef.h"
 #include "core/TrackDisplay.h"
 #include "ui/HeaderLabelStyle.h"
 #include "ui/NeighborColumnResizer.h"
@@ -739,6 +740,16 @@ void QueueTable::setQueueIsPlaylistSourced(bool sourced)
     m_queueIsPlaylistSourced = sourced;
 }
 
+void QueueTable::setExtensionRadioProviders(const QVector<QPair<QString, QString>> &providers)
+{
+    m_extensionRadioProviders = providers;
+}
+
+void QueueTable::setExtensionFeedbackProviders(const QSet<QString> &extensionIds)
+{
+    m_extensionFeedbackProviders = extensionIds;
+}
+
 void QueueTable::setTableBorders(PanelBorderEdges edges)
 {
     if (m_tableBorders == edges) {
@@ -1417,6 +1428,44 @@ void QueueTable::showQueueMenu(const QPoint &pos)
     TrackMenuSections::appendTrackSections(menu, callbacks, state);
 
     if (actionRows.size() == 1) emit personalMenuRequested(menu, track);
+
+    if (!m_extensionRadioProviders.isEmpty()) {
+        if (!menu.actions().isEmpty() && !menu.actions().last()->isSeparator()) {
+            menu.addSeparator();
+        }
+        if (m_extensionRadioProviders.size() == 1) {
+            const auto &[extId, extName] = m_extensionRadioProviders.first();
+            QString safeName = extName;
+            safeName.replace(QLatin1Char('&'), QStringLiteral("&&"));
+            QAction *extRadio = menu.addAction(QStringLiteral("Start %1 Radio").arg(safeName));
+            connect(extRadio, &QAction::triggered, this, [this, extId, track]() {
+                emit startExtensionRadioRequested(extId, track);
+            });
+        } else {
+            QMenu *radioMenu = menu.addMenu(QStringLiteral("Start Extension Radio"));
+            for (const auto &[extId, extName] : m_extensionRadioProviders) {
+                QString safeName = extName;
+                safeName.replace(QLatin1Char('&'), QStringLiteral("&&"));
+                QAction *extRadio = radioMenu->addAction(safeName);
+                connect(extRadio, &QAction::triggered, this, [this, extId, track]() {
+                    emit startExtensionRadioRequested(extId, track);
+                });
+            }
+        }
+    }
+    if (const auto ref = MediaRef::fromUri(track.path); ref && m_extensionFeedbackProviders.contains(ref->extensionId)) {
+        if (!menu.actions().isEmpty() && !menu.actions().last()->isSeparator()) {
+            menu.addSeparator();
+        }
+        QAction *likeAction = menu.addAction(QStringLiteral("Like on service"));
+        connect(likeAction, &QAction::triggered, this, [this, extId = ref->extensionId, item = ref->item]() {
+            emit extensionTrackFeedbackRequested(extId, item, QStringLiteral("like"));
+        });
+        QAction *dislikeAction = menu.addAction(QStringLiteral("Dislike on service"));
+        connect(dislikeAction, &QAction::triggered, this, [this, extId = ref->extensionId, item = ref->item]() {
+            emit extensionTrackFeedbackRequested(extId, item, QStringLiteral("dislike"));
+        });
+    }
 
     if (track.missing) {
         QVector<int> missingRows;

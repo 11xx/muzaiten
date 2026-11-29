@@ -75,7 +75,8 @@ ExtensionManifest read(const QString &path)
     const QStringList supported{QStringLiteral("actions"), QStringLiteral("media.resolve"),
         QStringLiteral("playback.report"), QStringLiteral("connections"), QStringLiteral("work.status"),
         QStringLiteral("auth.interaction"), ExtensionCatalogue::capability, ExtensionArtwork::capability,
-        QStringLiteral("lease"), QStringLiteral("library.read"), QStringLiteral("library.command")};
+        QStringLiteral("lease"), QStringLiteral("library.read"), QStringLiteral("library.command"),
+        QStringLiteral("playlists.write"), QStringLiteral("radio")};
     const QStringList optionalOnly{ExtensionSecrets::capability, QStringLiteral("library.files")};
     QSet<QString> declared;
     for (const auto &key : {QStringLiteral("capabilities"), QStringLiteral("optional_capabilities")}) {

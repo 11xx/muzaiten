@@ -64,7 +64,8 @@ grants govern the pipe. The process has the user's operating-system permissions.
 
 The host supports `actions`, `media.resolve`, `playback.report`, `connections`,
 `work.status`, `auth.interaction`, `secrets`, `catalogue`, `resource.fetch`,
-`lease`, `library.read`, `library.command` and optional-only `library.files`.
+`lease`, `library.read`, `library.command`, `playlists.write`, `radio` and
+optional-only `library.files`.
 `operations` and `ui.surface` remain reserved and are never advertised or
 granted. See the [service design](design/extension-v1-services.md) for the
 service boundaries.
@@ -813,6 +814,51 @@ pending reports. Removing an extension's executable or manifest does not remove
 its outbox. Status includes backlog count, oldest event timestamp and last
 host error. The UI and CLI derive backlog age from that timestamp. Reports
 pending for more than 24 hours produce a notice.
+
+### Remote playlists and track feedback
+
+With the optional `playlists.write` grant, the host can list, read, diff-update,
+and send like/dislike feedback to service-backed playlists over the pipe. When
+`connections` is also granted, requests carry the current `connection` and
+`generation`.
+
+- **`playlists.list` (host -> helper):** takes `{connection?, generation?, cursor?}`
+  and returns `{playlists: [{id, title, item_count?, editable, revision?}], next}`.
+- **`playlists.read` (host -> helper):** takes `{connection?, generation?, playlist_id, cursor?}`
+  and returns `{playlist_id, title, revision, editable, items: [{item, occurrence_key, title, artist?, album?, duration_ms?}], next}`.
+  Each `occurrence_key` uniquely identifies one playlist entry instance (for example,
+  a service's per-entry `setVideoId`) so duplicate tracks can be moved or removed
+  unambiguously.
+- **`playlists.apply_diff` (host -> helper):** takes
+  `{connection?, generation?, playlist_id?, expected_revision?, ops: [...]}` where
+  each op is one of:
+  - `{"op": "create", "title": "...", "description"?: "...", "items"?: ["..."]}`
+  - `{"op": "rename", "title": "..."}`
+  - `{"op": "add", "item": "...", "after_occurrence_key"?: "..."}`
+  - `{"op": "move_before", "occurrence_key": "...", "before_occurrence_key"?: "..."}`
+  - `{"op": "remove", "occurrence_key": "...", "item"?: "..."}`
+  When `expected_revision` is supplied and no longer matches the remote playlist,
+  the helper must refuse the write with error code `revision_conflict` without
+  mutating the remote playlist. On success it returns
+  `{playlist_id, revision, occurrence_keys: [{item, occurrence_key}]}`.
+- **`track.feedback` (host -> helper):** takes
+  `{connection?, generation?, item, feedback: "like" | "dislike" | "clear"}` and
+  returns `{item, feedback}`.
+
+### Extension radio and live tuner chips
+
+With the optional `radio` grant, the host can seed service-backed radio queues
+from service items, playlists, artists, mixes, or local track metadata, paginate
+continuations, and live-retune upcoming tracks through provider-supplied tuner chips.
+
+- **`radio.start` (host -> helper):** takes
+  `{connection?, generation?, seed: {kind, id?, track?}, chip?}` where `kind` is
+  `item`, `playlist`, `artist`, `mix`, or `track` (with `{title, artist?, album?, duration_ms?, isrc?}`).
+  Returns `{session_id, title, tracks: [...], chips: [{id, label, active}], next_cursor}`.
+- **`radio.next` (host -> helper):** takes `{connection?, generation?, session_id, cursor}`
+  and returns `{session_id, tracks: [...], next_cursor}`.
+- **`radio.tune` (host -> helper):** takes `{connection?, generation?, session_id, chip}`
+  and returns `{session_id, title?, tracks: [...], chips: [{id, label, active}], next_cursor}`.
 
 ## IPC and command line
 

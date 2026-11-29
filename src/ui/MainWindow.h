@@ -314,6 +314,13 @@ private:
     bool queueIsPlaylistSourced() const;
     void unlinkQueueFromPlaylist();
     void openQueuePlaylistDiffDialog();
+    void pushTracksToRemotePlaylist(const QString &suggestedTitle, const QVector<Track> &tracks);
+    void startExtensionRadioFromTrack(const QString &extensionId, const Track &seedTrack);
+    void tuneActiveExtensionRadio(const QString &chipId);
+    void loadMoreExtensionRadio();
+    void dismissActiveExtensionRadio();
+    void sendExtensionTrackFeedback(const QString &extensionId, const QString &itemKey, const QString &feedback);
+    void refreshExtensionQueueCapabilities();
     PlaylistMirrorChoice promptPlaylistMirror(int trackCount);
     void moveQueueRows(const QVector<int> &rows, int destinationRow);
     void removeQueueRows(const QVector<int> &rows);
@@ -417,6 +424,14 @@ private:
     QStackedWidget *m_mainStack = nullptr;
     ExtensionCatalogueView *m_catalogueView = nullptr;
     QVector<ExtensionStatus> m_extensions;
+    struct ActiveExtensionRadio {
+        QString extensionId;
+        QString sessionId;
+        QString title;
+        QVector<ExtensionRadioChip> chips;
+        QString nextCursor;
+    };
+    std::optional<ActiveExtensionRadio> m_activeExtensionRadio;
     QPointer<QWidget> m_preCatalogueFocus;
     MainView m_preCatalogueView = MainView::LibraryPanels;
     QSplitter *m_rootSplitter = nullptr;

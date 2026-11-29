@@ -1492,23 +1492,33 @@ public:
             ? QStringLiteral("actions")
             : (method == QStringLiteral("lease.check") || method == QStringLiteral("lease.release"))
                 ? QStringLiteral("lease")
-                : method;
+                : (method == QStringLiteral("playlists.list") || method == QStringLiteral("playlists.read")
+                   || method == QStringLiteral("playlists.apply_diff") || method == QStringLiteral("track.feedback"))
+                    ? QStringLiteral("playlists.write")
+                    : (method == QStringLiteral("radio.start") || method == QStringLiteral("radio.next")
+                       || method == QStringLiteral("radio.tune"))
+                        ? QStringLiteral("radio")
+                        : method;
         const bool usesConnections = entry && entry->manifest.status.granted.contains(QStringLiteral("connections"));
         const auto *storedConn = entry ? currentConnection(*entry) : nullptr;
         const bool hasStoredConn = storedConn && storedConn->fingerprint == entry->manifest.fingerprint;
         const bool media = method == QStringLiteral("media.resolve");
+        const bool connectionScopedFeature = media
+            || capability == QStringLiteral("playlists.write")
+            || capability == QStringLiteral("radio");
         const auto expectedId = media ? params.value(QStringLiteral("connection")).toString() : QString{};
         const auto expectedBinding = entry && entry->binding ? entry->binding
             : hasStoredConn ? std::optional{storedConn->status.ref} : std::nullopt;
         const bool wrongAccount = !expectedId.isEmpty() && (!usesConnections || !expectedBinding
             || expectedBinding->id != expectedId);
-        const bool deferForConnection = media
+        const bool deferForConnection = connectionScopedFeature
             && usesConnections && entry && !entry->binding && hasStoredConn && !entry->removing;
         if (wrongAccount || !entry || !entry->manifest.status.granted.contains(capability)
             || (entry->binding && (entry->opening || entry->removing))
-            || (method == QStringLiteral("media.resolve") && usesConnections && !entry->binding && !hasStoredConn)
+            || (connectionScopedFeature && usesConnections && !entry->binding && !hasStoredConn)
             || !start(*entry, deferForConnection ? expectedBinding : std::nullopt)) {
-            const QString code = wrongAccount ? QStringLiteral("stale_connection") : (media && usesConnections && entry && !entry->binding && !hasStoredConn)
+            const QString code = wrongAccount ? QStringLiteral("stale_connection")
+                : (connectionScopedFeature && usesConnections && entry && !entry->binding && !hasStoredConn)
                 ? QStringLiteral("needs_sign_in") : QStringLiteral("extension_unavailable");
             QTimer::singleShot(0, q, [requestId, code, done = std::move(done)]() mutable {
                 done({requestId, 0, Async::Status::Failed, {}, {code, QStringLiteral("Extension is unavailable or needs approval")}});
@@ -2734,6 +2744,296 @@ Async::RequestId ExtensionHost::invokeAction(const QString &id, const QString &a
                 else {
                     result.status = Async::Status::Failed;
                     result.error = {QStringLiteral("invalid_action_result"), QStringLiteral("Extension returned an invalid action result")};
+                }
+            }
+            done(std::move(result));
+        });
+}
+
+namespace {
+
+bool parseExtensionTrackObject(const QString &extensionId, const QJsonObject &object, Track &out)
+{
+    const QString item = object.value(QStringLiteral("item")).toString();
+    out.title = plainText(object.value(QStringLiteral("title")).toString());
+    if (item.isEmpty() || item.toUtf8().size() > 512 || item.contains(QChar::Null) || out.title.isEmpty()) {
+        return false;
+    }
+    out.path = MediaRef{extensionId, item}.toUri();
+    out.artistName = plainText(object.value(QStringLiteral("artist")).toString());
+    out.albumArtistName = plainText(object.value(QStringLiteral("album_artist")).toString());
+    out.albumTitle = plainText(object.value(QStringLiteral("album")).toString());
+    out.date = plainText(object.value(QStringLiteral("date")).toString());
+    out.codec = plainText(object.value(QStringLiteral("codec")).toString());
+    out.durationMs = std::max<qint64>(0, object.value(QStringLiteral("duration_ms")).toInteger());
+    out.trackNumber = std::max(0, object.value(QStringLiteral("track_number")).toInt());
+    out.discNumber = std::max(0, object.value(QStringLiteral("disc_number")).toInt());
+    out.sampleRateHz = std::max(0, object.value(QStringLiteral("sample_rate_hz")).toInt());
+    out.bitDepth = std::max(0, object.value(QStringLiteral("bit_depth")).toInt());
+    out.channels = std::max(0, object.value(QStringLiteral("channels")).toInt());
+    if (const auto art = object.value(QStringLiteral("artwork")).toObject(); !art.isEmpty()) {
+        out.extensionArtworkRef = art.value(QStringLiteral("ref")).toString();
+        out.extensionArtworkSha256 = art.value(QStringLiteral("sha256")).toString();
+        out.extensionArtworkWidth = std::max(0, art.value(QStringLiteral("w")).toInt());
+        out.extensionArtworkHeight = std::max(0, art.value(QStringLiteral("h")).toInt());
+    }
+    return true;
+}
+
+bool parseRadioPageObject(const QString &extensionId, const QJsonObject &reply, ExtensionRadioPage &out)
+{
+    out.sessionId = reply.value(QStringLiteral("session_id")).toString();
+    if (out.sessionId.isEmpty() || out.sessionId.toUtf8().size() > 512) {
+        return false;
+    }
+    out.title = plainText(reply.value(QStringLiteral("title")).toString());
+    out.nextCursor = reply.value(QStringLiteral("next_cursor")).isString()
+        ? reply.value(QStringLiteral("next_cursor")).toString()
+        : QString{};
+    if (!reply.value(QStringLiteral("tracks")).isArray()) {
+        return false;
+    }
+    const auto tracksArr = reply.value(QStringLiteral("tracks")).toArray();
+    if (tracksArr.size() > 500) {
+        return false;
+    }
+    out.tracks.reserve(tracksArr.size());
+    for (const auto &value : tracksArr) {
+        Track track;
+        if (!parseExtensionTrackObject(extensionId, value.toObject(), track)) {
+            return false;
+        }
+        out.tracks.append(std::move(track));
+    }
+    if (reply.contains(QStringLiteral("chips"))) {
+        if (!reply.value(QStringLiteral("chips")).isArray()) {
+            return false;
+        }
+        const auto chipsArr = reply.value(QStringLiteral("chips")).toArray();
+        if (chipsArr.size() > 32) {
+            return false;
+        }
+        for (const auto &value : chipsArr) {
+            const auto obj = value.toObject();
+            const QString chipId = obj.value(QStringLiteral("id")).toString();
+            const QString label = plainText(obj.value(QStringLiteral("label")).toString());
+            if (chipId.isEmpty() || chipId.toUtf8().size() > 512 || label.isEmpty() || label.size() > 80) {
+                return false;
+            }
+            out.chips.append({chipId, label, obj.value(QStringLiteral("active")).toBool()});
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+Async::RequestId ExtensionHost::listExtensionPlaylists(const QString &id, const QString &cursor,
+                                                       std::function<void(Async::Result<ExtensionPlaylistList>)> done)
+{
+    QJsonObject params;
+    if (!cursor.isEmpty()) params.insert(QStringLiteral("cursor"), cursor);
+    return d->request(id, QStringLiteral("playlists.list"), params,
+        [done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
+            Async::Result<ExtensionPlaylistList> result;
+            result.request = reply.request; result.status = reply.status; result.error = reply.error;
+            if (reply.ok()) {
+                const auto arr = reply.value->value(QStringLiteral("playlists")).toArray();
+                bool valid = reply.value->value(QStringLiteral("playlists")).isArray() && arr.size() <= 500;
+                ExtensionPlaylistList list;
+                list.nextCursor = reply.value->value(QStringLiteral("next")).isString()
+                    ? reply.value->value(QStringLiteral("next")).toString() : QString{};
+                for (const auto &val : arr) {
+                    const auto obj = val.toObject();
+                    ExtensionPlaylistSummary summary;
+                    summary.id = obj.value(QStringLiteral("id")).toString();
+                    summary.title = plainText(obj.value(QStringLiteral("title")).toString());
+                    summary.revision = obj.value(QStringLiteral("revision")).toString();
+                    summary.itemCount = obj.value(QStringLiteral("item_count")).toInt(-1);
+                    summary.editable = obj.value(QStringLiteral("editable")).toBool(false);
+                    if (summary.id.isEmpty() || summary.id.toUtf8().size() > 512 || summary.title.isEmpty()) {
+                        valid = false;
+                        break;
+                    }
+                    list.playlists.append(std::move(summary));
+                }
+                if (valid) result.value = std::move(list);
+                else {
+                    result.status = Async::Status::Failed;
+                    result.error = {QStringLiteral("invalid_playlist_list"), QStringLiteral("Extension returned an invalid playlist list")};
+                }
+            }
+            done(std::move(result));
+        });
+}
+
+Async::RequestId ExtensionHost::readExtensionPlaylist(const QString &id, const QString &playlistId, const QString &cursor,
+                                                      std::function<void(Async::Result<ExtensionPlaylistDetail>)> done)
+{
+    QJsonObject params{{QStringLiteral("playlist_id"), playlistId}};
+    if (!cursor.isEmpty()) params.insert(QStringLiteral("cursor"), cursor);
+    return d->request(id, QStringLiteral("playlists.read"), params,
+        [id, done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
+            Async::Result<ExtensionPlaylistDetail> result;
+            result.request = reply.request; result.status = reply.status; result.error = reply.error;
+            if (reply.ok()) {
+                ExtensionPlaylistDetail detail;
+                detail.playlistId = reply.value->value(QStringLiteral("playlist_id")).toString();
+                detail.title = plainText(reply.value->value(QStringLiteral("title")).toString());
+                detail.revision = reply.value->value(QStringLiteral("revision")).toString();
+                detail.editable = reply.value->value(QStringLiteral("editable")).toBool(false);
+                detail.nextCursor = reply.value->value(QStringLiteral("next")).isString()
+                    ? reply.value->value(QStringLiteral("next")).toString() : QString{};
+                const auto itemsVal = reply.value->value(QStringLiteral("items"));
+                const auto itemsArr = itemsVal.toArray();
+                bool valid = !detail.playlistId.isEmpty() && !detail.revision.isEmpty()
+                    && itemsVal.isArray() && itemsArr.size() <= 5000;
+                for (const auto &val : itemsArr) {
+                    const auto obj = val.toObject();
+                    ExtensionPlaylistItem entry;
+                    entry.item = obj.value(QStringLiteral("item")).toString();
+                    entry.occurrenceKey = obj.value(QStringLiteral("occurrence_key")).toString();
+                    if (entry.occurrenceKey.isEmpty() || !parseExtensionTrackObject(id, obj, entry.track)) {
+                        valid = false;
+                        break;
+                    }
+                    entry.track.queueOccurrenceId = entry.occurrenceKey;
+                    detail.items.append(std::move(entry));
+                }
+                if (valid) result.value = std::move(detail);
+                else {
+                    result.status = Async::Status::Failed;
+                    result.error = {QStringLiteral("invalid_playlist_detail"), QStringLiteral("Extension returned an invalid playlist detail")};
+                }
+            }
+            done(std::move(result));
+        });
+}
+
+Async::RequestId ExtensionHost::applyExtensionPlaylistDiff(const QString &id, const QString &playlistId,
+                                                           const QString &expectedRevision,
+                                                           const QVector<ExtensionPlaylistDiffOp> &ops,
+                                                           std::function<void(Async::Result<ExtensionPlaylistApplyResult>)> done)
+{
+    QJsonObject params;
+    if (!playlistId.isEmpty()) params.insert(QStringLiteral("playlist_id"), playlistId);
+    if (!expectedRevision.isEmpty()) params.insert(QStringLiteral("expected_revision"), expectedRevision);
+    QJsonArray opsArr;
+    for (const auto &op : ops) opsArr.append(op.toJson());
+    params.insert(QStringLiteral("ops"), opsArr);
+    return d->request(id, QStringLiteral("playlists.apply_diff"), params,
+        [done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
+            Async::Result<ExtensionPlaylistApplyResult> result;
+            result.request = reply.request; result.status = reply.status; result.error = reply.error;
+            if (reply.ok()) {
+                ExtensionPlaylistApplyResult applied;
+                applied.playlistId = reply.value->value(QStringLiteral("playlist_id")).toString();
+                applied.revision = reply.value->value(QStringLiteral("revision")).toString();
+                bool valid = !applied.playlistId.isEmpty() && !applied.revision.isEmpty();
+                if (reply.value->contains(QStringLiteral("occurrence_keys"))) {
+                    const auto keysVal = reply.value->value(QStringLiteral("occurrence_keys"));
+                    if (!keysVal.isArray()) {
+                        valid = false;
+                    } else {
+                        for (const auto &val : keysVal.toArray()) {
+                            const auto obj = val.toObject();
+                            const QString item = obj.value(QStringLiteral("item")).toString();
+                            const QString occ = obj.value(QStringLiteral("occurrence_key")).toString();
+                            if (item.isEmpty() || occ.isEmpty()) { valid = false; break; }
+                            applied.occurrenceKeys.append({item, occ});
+                        }
+                    }
+                }
+                if (valid) result.value = std::move(applied);
+                else {
+                    result.status = Async::Status::Failed;
+                    result.error = {QStringLiteral("invalid_playlist_apply"), QStringLiteral("Extension returned an invalid playlist diff reply")};
+                }
+            }
+            done(std::move(result));
+        });
+}
+
+Async::RequestId ExtensionHost::sendTrackFeedback(const QString &id, const QString &item, const QString &feedback,
+                                                  std::function<void(Async::Result<ExtensionTrackFeedbackResult>)> done)
+{
+    const QJsonObject params{{QStringLiteral("item"), item}, {QStringLiteral("feedback"), feedback}};
+    return d->request(id, QStringLiteral("track.feedback"), params,
+        [done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
+            Async::Result<ExtensionTrackFeedbackResult> result;
+            result.request = reply.request; result.status = reply.status; result.error = reply.error;
+            if (reply.ok()) {
+                ExtensionTrackFeedbackResult fb{
+                    reply.value->value(QStringLiteral("item")).toString(),
+                    reply.value->value(QStringLiteral("feedback")).toString()
+                };
+                if (!fb.item.isEmpty() && (fb.feedback == QStringLiteral("like")
+                    || fb.feedback == QStringLiteral("dislike") || fb.feedback == QStringLiteral("clear"))) {
+                    result.value = std::move(fb);
+                } else {
+                    result.status = Async::Status::Failed;
+                    result.error = {QStringLiteral("invalid_feedback_reply"), QStringLiteral("Extension returned an invalid feedback reply")};
+                }
+            }
+            done(std::move(result));
+        });
+}
+
+Async::RequestId ExtensionHost::startExtensionRadio(const QString &id, const ExtensionRadioSeed &seed, const QString &chip,
+                                                    std::function<void(Async::Result<ExtensionRadioPage>)> done)
+{
+    QJsonObject params{{QStringLiteral("seed"), seed.toJson()}};
+    if (!chip.isEmpty()) params.insert(QStringLiteral("chip"), chip);
+    return d->request(id, QStringLiteral("radio.start"), params,
+        [id, done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
+            Async::Result<ExtensionRadioPage> result;
+            result.request = reply.request; result.status = reply.status; result.error = reply.error;
+            if (reply.ok()) {
+                ExtensionRadioPage page;
+                if (parseRadioPageObject(id, *reply.value, page)) result.value = std::move(page);
+                else {
+                    result.status = Async::Status::Failed;
+                    result.error = {QStringLiteral("invalid_radio_reply"), QStringLiteral("Extension returned an invalid radio page")};
+                }
+            }
+            done(std::move(result));
+        });
+}
+
+Async::RequestId ExtensionHost::nextExtensionRadio(const QString &id, const QString &sessionId, const QString &cursor,
+                                                   std::function<void(Async::Result<ExtensionRadioPage>)> done)
+{
+    const QJsonObject params{{QStringLiteral("session_id"), sessionId}, {QStringLiteral("cursor"), cursor}};
+    return d->request(id, QStringLiteral("radio.next"), params,
+        [id, done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
+            Async::Result<ExtensionRadioPage> result;
+            result.request = reply.request; result.status = reply.status; result.error = reply.error;
+            if (reply.ok()) {
+                ExtensionRadioPage page;
+                if (parseRadioPageObject(id, *reply.value, page)) result.value = std::move(page);
+                else {
+                    result.status = Async::Status::Failed;
+                    result.error = {QStringLiteral("invalid_radio_reply"), QStringLiteral("Extension returned an invalid radio continuation")};
+                }
+            }
+            done(std::move(result));
+        });
+}
+
+Async::RequestId ExtensionHost::tuneExtensionRadio(const QString &id, const QString &sessionId, const QString &chip,
+                                                   std::function<void(Async::Result<ExtensionRadioPage>)> done)
+{
+    const QJsonObject params{{QStringLiteral("session_id"), sessionId}, {QStringLiteral("chip"), chip}};
+    return d->request(id, QStringLiteral("radio.tune"), params,
+        [id, done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
+            Async::Result<ExtensionRadioPage> result;
+            result.request = reply.request; result.status = reply.status; result.error = reply.error;
+            if (reply.ok()) {
+                ExtensionRadioPage page;
+                if (parseRadioPageObject(id, *reply.value, page)) result.value = std::move(page);
+                else {
+                    result.status = Async::Status::Failed;
+                    result.error = {QStringLiteral("invalid_radio_reply"), QStringLiteral("Extension returned an invalid radio tune reply")};
                 }
             }
             done(std::move(result));

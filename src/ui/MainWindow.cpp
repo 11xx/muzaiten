@@ -1087,6 +1087,7 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
                 if (result.ok() && generation == m_extensionsGeneration) {
                     m_extensions = std::move(*result.value);
                     m_playerBar->setExtensions(m_extensions);
+                    refreshExtensionQueueCapabilities();
                 }
             });
     };
@@ -2283,6 +2284,12 @@ QueueScreen *MainWindow::ensureQueueScreen()
             ? QStringLiteral("Playlist Live Mirror enabled")
             : QStringLiteral("Playlist Staged Sync enabled (review edits before applying)"), 3000);
     });
+    connect(m_queueScreen, &QueueScreen::startExtensionRadioRequested, this, &MainWindow::startExtensionRadioFromTrack);
+    connect(m_queueScreen, &QueueScreen::extensionTrackFeedbackRequested, this, &MainWindow::sendExtensionTrackFeedback);
+    connect(m_queueScreen, &QueueScreen::extensionRadioChipSelected, this, &MainWindow::tuneActiveExtensionRadio);
+    connect(m_queueScreen, &QueueScreen::extensionRadioNextRequested, this, &MainWindow::loadMoreExtensionRadio);
+    connect(m_queueScreen, &QueueScreen::extensionRadioDismissed, this, &MainWindow::dismissActiveExtensionRadio);
+    refreshExtensionQueueCapabilities();
     connect(m_queueScreen, &QueueScreen::trackLibraryRequested, this, &MainWindow::revealTrackInLibrary);
     connect(m_queueScreen, &QueueScreen::viewSettingsChanged, this, &MainWindow::saveQueueScreenViewSettings);
     connect(m_queueScreen, &QueueScreen::annotationRetryRequested, this, [this]() {
@@ -3785,6 +3792,9 @@ void MainWindow::openQueuePlaylistDiffDialog()
         inputs.playNextEnd = ctx.playNextEnd;
         inputs.liveMirror = ctx.liveMirror;
         inputs.revisions = ctx.revisions;
+        inputs.remotePushAvailable = std::any_of(m_extensions.cbegin(), m_extensions.cend(), [](const ExtensionStatus &ext) {
+            return extensionCanInvokeActions(ext.state) && ext.granted.contains(QStringLiteral("playlists.write"));
+        });
 
         QueuePlaylistDiffDialog dialog(inputs, this);
         dialog.exec();
@@ -3845,9 +3855,319 @@ void MainWindow::openQueuePlaylistDiffDialog()
             });
             return;
         }
-        case QueuePlaylistDiffDialog::Outcome::PushToRemote:
+        case QueuePlaylistDiffDialog::Outcome::PushToRemote: {
+            const QVector<Track> target = dialog.selectedHunkIds().isEmpty()
+                ? ctx.liveTracks
+                : applySelectedDiffHunks(ctx.baseTracks, ctx.liveTracks, dialog.currentDiff(), dialog.selectedHunkIds());
+            pushTracksToRemotePlaylist(ctx.playlistName, target);
             return;
         }
+        }
+    });
+}
+
+void MainWindow::refreshExtensionQueueCapabilities()
+{
+    QVector<QPair<QString, QString>> radioProviders;
+    QSet<QString> feedbackProviders;
+    for (const ExtensionStatus &ext : m_extensions) {
+        if (!extensionCanInvokeActions(ext.state)) continue;
+        if (ext.granted.contains(QStringLiteral("radio"))) {
+            radioProviders.push_back({ext.id, ext.name});
+        }
+        if (ext.granted.contains(QStringLiteral("playlists.write"))) {
+            feedbackProviders.insert(ext.id);
+        }
+    }
+    if (m_queueScreen != nullptr) {
+        m_queueScreen->setExtensionRadioProviders(radioProviders);
+        m_queueScreen->setExtensionFeedbackProviders(feedbackProviders);
+    }
+    if (m_rightSidebar != nullptr) {
+        for (auto *table : m_rightSidebar->findChildren<QueueTable *>()) {
+            table->setExtensionRadioProviders(radioProviders);
+            table->setExtensionFeedbackProviders(feedbackProviders);
+            disconnect(table, &QueueTable::startExtensionRadioRequested, this, &MainWindow::startExtensionRadioFromTrack);
+            disconnect(table, &QueueTable::extensionTrackFeedbackRequested, this, &MainWindow::sendExtensionTrackFeedback);
+            connect(table, &QueueTable::startExtensionRadioRequested, this, &MainWindow::startExtensionRadioFromTrack);
+            connect(table, &QueueTable::extensionTrackFeedbackRequested, this, &MainWindow::sendExtensionTrackFeedback);
+        }
+    }
+}
+
+void MainWindow::startExtensionRadioFromTrack(const QString &extensionId, const Track &seedTrack)
+{
+    ExtensionRadioSeed seed;
+    if (const auto ref = MediaRef::fromUri(seedTrack.path); ref && ref->extensionId == extensionId) {
+        seed.kind = QStringLiteral("item");
+        seed.id = ref->item;
+    } else {
+        seed.kind = QStringLiteral("track");
+        seed.title = seedTrack.title.isEmpty() ? seedTrack.filename : seedTrack.title;
+        seed.artist = seedTrack.artistName.isEmpty() ? seedTrack.albumArtistName : seedTrack.artistName;
+        seed.album = seedTrack.albumTitle;
+        seed.durationMs = seedTrack.durationMs;
+    }
+    statusBar()->showMessage(QStringLiteral("Starting extension radio…"), 3000);
+    QPointer<MainWindow> guard(this);
+    m_core->post([guard, extensionId, seed](AppCore &core) {
+        core.extensionHost()->startExtensionRadio(extensionId, seed, {},
+            [guard, extensionId](Async::Result<ExtensionRadioPage> result) {
+                QMetaObject::invokeMethod(guard, [guard, extensionId, result = std::move(result)]() mutable {
+                    if (!guard) return;
+                    if (!result.ok() || result.value->tracks.isEmpty()) {
+                        guard->statusBar()->showMessage(result.error.message.isEmpty()
+                            ? QStringLiteral("Extension radio returned no tracks")
+                            : result.error.message, 5000);
+                        return;
+                    }
+                    const auto &page = *result.value;
+                    guard->m_activeExtensionRadio = ActiveExtensionRadio{
+                        extensionId, page.sessionId, page.title, page.chips, page.nextCursor
+                    };
+                    if (guard->m_queueScreen != nullptr) {
+                        guard->m_queueScreen->setExtensionRadioState(
+                            true, page.title, page.chips, !page.nextCursor.isEmpty());
+                    }
+                    guard->replaceQueueWithTracks(page.tracks, 0, QStringLiteral("queue"), 0, page.title);
+                    guard->statusBar()->showMessage(page.title.isEmpty()
+                        ? QStringLiteral("Started extension radio (%1 tracks)").arg(page.tracks.size())
+                        : QStringLiteral("%1 (%2 tracks)").arg(page.title).arg(page.tracks.size()), 4000);
+                }, Qt::QueuedConnection);
+            });
+    });
+}
+
+void MainWindow::tuneActiveExtensionRadio(const QString &chipId)
+{
+    if (!m_activeExtensionRadio) return;
+    const QString extId = m_activeExtensionRadio->extensionId;
+    const QString sessionId = m_activeExtensionRadio->sessionId;
+    QPointer<MainWindow> guard(this);
+    m_core->post([guard, extId, sessionId, chipId](AppCore &core) {
+        core.extensionHost()->tuneExtensionRadio(extId, sessionId, chipId,
+            [guard, extId, sessionId](Async::Result<ExtensionRadioPage> result) {
+                QMetaObject::invokeMethod(guard, [guard, extId, sessionId, result = std::move(result)]() mutable {
+                    if (!guard || !guard->m_activeExtensionRadio
+                        || guard->m_activeExtensionRadio->extensionId != extId
+                        || guard->m_activeExtensionRadio->sessionId != sessionId) return;
+                    if (!result.ok()) {
+                        guard->statusBar()->showMessage(result.error.message.isEmpty()
+                            ? QStringLiteral("Failed to retune extension radio")
+                            : result.error.message, 5000);
+                        return;
+                    }
+                    const auto &page = *result.value;
+                    if (!page.title.isEmpty()) guard->m_activeExtensionRadio->title = page.title;
+                    if (!page.chips.isEmpty()) guard->m_activeExtensionRadio->chips = page.chips;
+                    guard->m_activeExtensionRadio->nextCursor = page.nextCursor;
+                    if (guard->m_queueScreen != nullptr) {
+                        guard->m_queueScreen->setExtensionRadioState(
+                            true, guard->m_activeExtensionRadio->title,
+                            guard->m_activeExtensionRadio->chips, !page.nextCursor.isEmpty());
+                    }
+                    // Replace only upcoming unplayed tracks after the current playing row so playback stays uninterrupted.
+                    const int currentIdx = guard->m_player->queueIndex();
+                    const int total = static_cast<int>(guard->m_player->queue().size());
+                    if (currentIdx >= 0 && currentIdx + 1 < total) {
+                        QVector<int> trailing;
+                        trailing.reserve(total - (currentIdx + 1));
+                        for (int r = currentIdx + 1; r < total; ++r) trailing.push_back(r);
+                        guard->m_player->removeRows(trailing);
+                    }
+                    if (!page.tracks.isEmpty()) {
+                        guard->m_player->injectTracks(page.tracks);
+                    }
+                    guard->statusBar()->showMessage(QStringLiteral("Updated upcoming radio picks"), 3000);
+                }, Qt::QueuedConnection);
+            });
+    });
+}
+
+void MainWindow::loadMoreExtensionRadio()
+{
+    if (!m_activeExtensionRadio || m_activeExtensionRadio->nextCursor.isEmpty()) return;
+    const QString extId = m_activeExtensionRadio->extensionId;
+    const QString sessionId = m_activeExtensionRadio->sessionId;
+    const QString cursor = m_activeExtensionRadio->nextCursor;
+    QPointer<MainWindow> guard(this);
+    m_core->post([guard, extId, sessionId, cursor](AppCore &core) {
+        core.extensionHost()->nextExtensionRadio(extId, sessionId, cursor,
+            [guard, extId, sessionId](Async::Result<ExtensionRadioPage> result) {
+                QMetaObject::invokeMethod(guard, [guard, extId, sessionId, result = std::move(result)]() mutable {
+                    if (!guard || !guard->m_activeExtensionRadio
+                        || guard->m_activeExtensionRadio->extensionId != extId
+                        || guard->m_activeExtensionRadio->sessionId != sessionId) return;
+                    if (!result.ok()) {
+                        guard->statusBar()->showMessage(result.error.message, 5000);
+                        return;
+                    }
+                    const auto &page = *result.value;
+                    guard->m_activeExtensionRadio->nextCursor = page.nextCursor;
+                    if (guard->m_queueScreen != nullptr) {
+                        guard->m_queueScreen->setExtensionRadioState(
+                            true, guard->m_activeExtensionRadio->title,
+                            guard->m_activeExtensionRadio->chips, !page.nextCursor.isEmpty());
+                    }
+                    if (!page.tracks.isEmpty()) {
+                        guard->m_player->injectTracks(page.tracks);
+                    }
+                }, Qt::QueuedConnection);
+            });
+    });
+}
+
+void MainWindow::dismissActiveExtensionRadio()
+{
+    m_activeExtensionRadio.reset();
+    if (m_queueScreen != nullptr) {
+        m_queueScreen->setExtensionRadioState(false, {}, {}, false);
+    }
+}
+
+void MainWindow::sendExtensionTrackFeedback(const QString &extensionId, const QString &itemKey, const QString &feedback)
+{
+    QPointer<MainWindow> guard(this);
+    m_core->post([guard, extensionId, itemKey, feedback](AppCore &core) {
+        core.extensionHost()->sendTrackFeedback(extensionId, itemKey, feedback,
+            [guard, feedback](Async::Result<ExtensionTrackFeedbackResult> result) {
+                QMetaObject::invokeMethod(guard, [guard, feedback, result = std::move(result)]() {
+                    if (!guard) return;
+                    if (!result.ok()) {
+                        guard->statusBar()->showMessage(result.error.message.isEmpty()
+                            ? QStringLiteral("Failed to send feedback")
+                            : result.error.message, 5000);
+                        return;
+                    }
+                    guard->statusBar()->showMessage(feedback == QStringLiteral("like")
+                        ? QStringLiteral("Liked track on service")
+                        : feedback == QStringLiteral("dislike")
+                            ? QStringLiteral("Disliked track on service")
+                            : QStringLiteral("Cleared track feedback on service"), 3000);
+                }, Qt::QueuedConnection);
+            });
+    });
+}
+
+void MainWindow::pushTracksToRemotePlaylist(const QString &suggestedTitle, const QVector<Track> &tracks)
+{
+    QVector<QPair<QString, QString>> providers;
+    for (const ExtensionStatus &ext : m_extensions) {
+        if (extensionCanInvokeActions(ext.state) && ext.granted.contains(QStringLiteral("playlists.write"))) {
+            providers.push_back({ext.id, ext.name});
+        }
+    }
+    if (providers.isEmpty()) return;
+    QString extId = providers.first().first;
+    if (providers.size() > 1) {
+        QStringList labels;
+        for (const auto &[id, name] : providers) labels << name;
+        bool ok = false;
+        const QString picked = QInputDialog::getItem(this, QStringLiteral("Push to remote playlist"),
+                                                     QStringLiteral("Extension:"), labels, 0, false, &ok);
+        if (!ok) return;
+        const int idx = static_cast<int>(labels.indexOf(picked));
+        if (idx < 0) return;
+        extId = providers.at(idx).first;
+    }
+    QStringList itemKeys;
+    for (const Track &t : tracks) {
+        if (const auto ref = MediaRef::fromUri(t.path); ref && ref->extensionId == extId) {
+            itemKeys.push_back(ref->item);
+        }
+    }
+    if (itemKeys.isEmpty()) {
+        statusBar()->showMessage(QStringLiteral("No tracks from the selected extension in queue to push"), 5000);
+        return;
+    }
+    QPointer<MainWindow> guard(this);
+    m_core->post([guard, extId, suggestedTitle, itemKeys](AppCore &core) {
+        core.extensionHost()->listExtensionPlaylists(extId, {},
+            [guard, extId, suggestedTitle, itemKeys](Async::Result<ExtensionPlaylistList> result) {
+                QMetaObject::invokeMethod(guard, [guard, extId, suggestedTitle, itemKeys, result = std::move(result)]() {
+                    if (!guard) return;
+                    if (!result.ok()) {
+                        guard->statusBar()->showMessage(result.error.message, 5000);
+                        return;
+                    }
+                    QStringList choices{QStringLiteral("Create new remote playlist…")};
+                    QVector<ExtensionPlaylistSummary> editable;
+                    for (const auto &pl : result.value->playlists) {
+                        if (pl.editable) {
+                            editable.push_back(pl);
+                            choices << pl.title;
+                        }
+                    }
+                    bool ok = false;
+                    const QString picked = QInputDialog::getItem(guard, QStringLiteral("Push to remote playlist"),
+                                                                 QStringLiteral("Target playlist:"), choices, 0, false, &ok);
+                    if (!ok) return;
+                    const int idx = static_cast<int>(choices.indexOf(picked));
+                    if (idx == 0) {
+                        const QString title = QInputDialog::getText(guard, QStringLiteral("New remote playlist"),
+                                                                    QStringLiteral("Title:"), QLineEdit::Normal,
+                                                                    suggestedTitle.isEmpty() ? QStringLiteral("Muzaiten Queue") : suggestedTitle,
+                                                                    &ok).trimmed();
+                        if (!ok || title.isEmpty()) return;
+                        ExtensionPlaylistDiffOp createOp;
+                        createOp.op = QStringLiteral("create");
+                        createOp.title = title;
+                        createOp.items = itemKeys;
+                        guard->m_core->post([guard, extId, createOp](AppCore &c) {
+                            c.extensionHost()->applyExtensionPlaylistDiff(extId, {}, {}, {createOp},
+                                [guard, title = createOp.title](Async::Result<ExtensionPlaylistApplyResult> applyRes) {
+                                    QMetaObject::invokeMethod(guard, [guard, title, applyRes = std::move(applyRes)]() {
+                                        if (!guard) return;
+                                        guard->statusBar()->showMessage(applyRes.ok()
+                                            ? QStringLiteral("Created remote playlist “%1”").arg(title)
+                                            : applyRes.error.message, 5000);
+                                    }, Qt::QueuedConnection);
+                                });
+                        });
+                        return;
+                    }
+                    const auto &target = editable.at(idx - 1);
+                    guard->m_core->post([guard, extId, targetId = target.id, targetTitle = target.title, itemKeys](AppCore &c) {
+                        c.extensionHost()->readExtensionPlaylist(extId, targetId, {},
+                            [guard, extId, targetId, targetTitle, itemKeys, host = c.extensionHost()]
+                            (Async::Result<ExtensionPlaylistDetail> readRes) {
+                                if (!readRes.ok()) {
+                                    QMetaObject::invokeMethod(guard, [guard, msg = readRes.error.message]() {
+                                        if (guard) guard->statusBar()->showMessage(msg, 5000);
+                                    }, Qt::QueuedConnection);
+                                    return;
+                                }
+                                QVector<ExtensionPlaylistDiffOp> ops;
+                                QSet<QString> existingItems;
+                                for (const auto &it : readRes.value->items) existingItems.insert(it.item);
+                                for (const QString &item : itemKeys) {
+                                    if (!existingItems.contains(item)) {
+                                        ExtensionPlaylistDiffOp addOp;
+                                        addOp.op = QStringLiteral("add");
+                                        addOp.item = item;
+                                        ops.push_back(std::move(addOp));
+                                        existingItems.insert(item);
+                                    }
+                                }
+                                if (ops.isEmpty()) {
+                                    QMetaObject::invokeMethod(guard, [guard, targetTitle]() {
+                                        if (guard) guard->statusBar()->showMessage(QStringLiteral("Remote playlist “%1” is already up to date").arg(targetTitle), 4000);
+                                    }, Qt::QueuedConnection);
+                                    return;
+                                }
+                                host->applyExtensionPlaylistDiff(extId, targetId, readRes.value->revision, ops,
+                                    [guard, targetTitle](Async::Result<ExtensionPlaylistApplyResult> applyRes) {
+                                        QMetaObject::invokeMethod(guard, [guard, targetTitle, applyRes = std::move(applyRes)]() {
+                                            if (!guard) return;
+                                            guard->statusBar()->showMessage(applyRes.ok()
+                                                ? QStringLiteral("Pushed changes to remote playlist “%1”").arg(targetTitle)
+                                                : applyRes.error.message, 5000);
+                                        }, Qt::QueuedConnection);
+                                    });
+                            });
+                    });
+                }, Qt::QueuedConnection);
+            });
     });
 }
 

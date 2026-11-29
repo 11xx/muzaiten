@@ -37,13 +37,21 @@ QString requestError(const QString &method, const QJsonObject &error, const std:
     using namespace Qt::StringLiterals;
     const bool resource = method == "resource.fetch"_L1 || method == "resource.consumed"_L1;
     const bool mediaOrLease = method == "media.resolve"_L1 || method == "lease.check"_L1 || method == "lease.release"_L1;
-    if (resource || mediaOrLease || method == "catalogue.page"_L1 || method == "catalogue.search"_L1 || method == "catalogue.detail"_L1) {
+    const bool playlistWrite = method == "playlists.list"_L1 || method == "playlists.read"_L1
+        || method == "playlists.apply_diff"_L1 || method == "track.feedback"_L1;
+    const bool radio = method == "radio.start"_L1 || method == "radio.next"_L1 || method == "radio.tune"_L1;
+    if (resource || mediaOrLease || playlistWrite || radio
+        || method == "catalogue.page"_L1 || method == "catalogue.search"_L1 || method == "catalogue.detail"_L1) {
         if ((error.contains(QStringLiteral("connection")) || error.contains(QStringLiteral("generation")))
             && ExtensionConnectionRef::read(error) != scope) return QStringLiteral("stale_connection");
         const auto code = error.value(QStringLiteral("code")).toString();
         if (resource && (code == "resource_unavailable"_L1 || code == "stale_ticket"_L1)) return code;
         if (mediaOrLease && (code == "rendition_unavailable"_L1 || code == "lease_unavailable"_L1
                              || code == "source_unavailable"_L1)) return code;
+        if (playlistWrite && (code == "revision_conflict"_L1 || code == "playlist_not_found"_L1
+                              || code == "read_only_playlist"_L1 || code == "invalid_diff"_L1)) return code;
+        if (radio && (code == "radio_unavailable"_L1 || code == "unknown_session"_L1
+                      || code == "invalid_chip"_L1)) return code;
         for (const auto &known : {QStringLiteral("unknown_item"), QStringLiteral("stale_cursor"),
                  QStringLiteral("stale_connection"), QStringLiteral("needs_sign_in"), QStringLiteral("upstream_unavailable"),
                  QStringLiteral("storage_unavailable"), QStringLiteral("unavailable"), QStringLiteral("canceled"),

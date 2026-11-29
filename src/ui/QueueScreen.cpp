@@ -36,6 +36,30 @@ QueueScreen::QueueScreen(QWidget *parent)
     connect(m_reviewDiffButton, &QPushButton::clicked, this, &QueueScreen::reviewPlaylistDiffRequested);
     connect(m_liveMirrorCheck, &QCheckBox::toggled, this, &QueueScreen::playlistLiveMirrorToggled);
 
+    m_radioTunerBar = new QWidget(this);
+    m_radioTunerBar->setObjectName(QStringLiteral("QueueExtensionRadioBar"));
+    auto *radioLayout = new QHBoxLayout(m_radioTunerBar);
+    radioLayout->setContentsMargins(6, 2, 6, 2);
+    radioLayout->setSpacing(6);
+    m_radioTunerTitle = new QLabel(m_radioTunerBar);
+    radioLayout->addWidget(m_radioTunerTitle);
+    m_radioChipsLayout = new QHBoxLayout;
+    m_radioChipsLayout->setContentsMargins(0, 0, 0, 0);
+    m_radioChipsLayout->setSpacing(4);
+    radioLayout->addLayout(m_radioChipsLayout);
+    radioLayout->addStretch(1);
+    m_radioMoreButton = new QPushButton(QStringLiteral("Load more"), m_radioTunerBar);
+    radioLayout->addWidget(m_radioMoreButton);
+    m_radioDismissButton = new QPushButton(QStringLiteral("×"), m_radioTunerBar);
+    m_radioDismissButton->setFixedWidth(24);
+    m_radioDismissButton->setToolTip(QStringLiteral("Dismiss extension radio tuner"));
+    radioLayout->addWidget(m_radioDismissButton);
+    m_radioTunerBar->setVisible(false);
+    layout->addWidget(m_radioTunerBar);
+
+    connect(m_radioMoreButton, &QPushButton::clicked, this, &QueueScreen::extensionRadioNextRequested);
+    connect(m_radioDismissButton, &QPushButton::clicked, this, &QueueScreen::extensionRadioDismissed);
+
     m_table = new QueueTable(QueueTablePreset::FullScreen, this);
     m_table->setTableBorders(panelAllBorders());
     layout->addWidget(m_table, 1);
@@ -57,6 +81,8 @@ QueueScreen::QueueScreen(QWidget *parent)
     connect(m_table, &QueueTable::addToPlaylistRequested, this, &QueueScreen::addToPlaylistRequested);
     connect(m_table, &QueueTable::propertiesRequested, this, &QueueScreen::propertiesRequested);
     connect(m_table, &QueueTable::startRadioRequested, this, &QueueScreen::startRadioRequested);
+    connect(m_table, &QueueTable::startExtensionRadioRequested, this, &QueueScreen::startExtensionRadioRequested);
+    connect(m_table, &QueueTable::extensionTrackFeedbackRequested, this, &QueueScreen::extensionTrackFeedbackRequested);
     connect(m_table, &QueueTable::trackFlagChanged, this, &QueueScreen::trackFlagChanged);
     connect(m_table, &QueueTable::trackLibraryRequested, this, &QueueScreen::trackLibraryRequested);
     connect(m_table, &QueueTable::viewSettingsChanged, this, &QueueScreen::viewSettingsChanged);
@@ -192,4 +218,45 @@ void QueueScreen::setPlaylistDiffStatus(bool playlistSourced, const QString &pla
 void QueueScreen::setRadioActive(bool active)
 {
     m_table->setRadioActive(active);
+}
+
+void QueueScreen::setExtensionRadioProviders(const QVector<QPair<QString, QString>> &providers)
+{
+    m_table->setExtensionRadioProviders(providers);
+}
+
+void QueueScreen::setExtensionFeedbackProviders(const QSet<QString> &extensionIds)
+{
+    m_table->setExtensionFeedbackProviders(extensionIds);
+}
+
+void QueueScreen::setExtensionRadioState(bool active, const QString &title,
+                                         const QVector<ExtensionRadioChip> &chips, bool hasMore)
+{
+    if (m_radioTunerBar == nullptr || m_radioChipsLayout == nullptr) {
+        return;
+    }
+    while (QLayoutItem *child = m_radioChipsLayout->takeAt(0)) {
+        if (QWidget *w = child->widget()) w->deleteLater();
+        delete child;
+    }
+    if (!active) {
+        m_radioTunerBar->setVisible(false);
+        return;
+    }
+    m_radioTunerTitle->setText(title.isEmpty() ? QStringLiteral("Radio:") : title + QLatin1Char(':'));
+    for (const ExtensionRadioChip &chip : chips) {
+        QString safeLabel = chip.label;
+        safeLabel.replace(QLatin1Char('&'), QStringLiteral("&&"));
+        auto *button = new QPushButton(safeLabel, m_radioTunerBar);
+        button->setCheckable(true);
+        button->setChecked(chip.active);
+        button->setProperty("radioChipId", chip.id);
+        connect(button, &QPushButton::clicked, this, [this, chipId = chip.id]() {
+            emit extensionRadioChipSelected(chipId);
+        });
+        m_radioChipsLayout->addWidget(button);
+    }
+    m_radioMoreButton->setVisible(hasMore);
+    m_radioTunerBar->setVisible(true);
 }

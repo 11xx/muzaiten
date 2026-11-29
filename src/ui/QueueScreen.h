@@ -4,15 +4,19 @@
 
 #include "core/AsyncResult.h"
 #include "core/Track.h"
+#include "extensions/ExtensionTypes.h"
 #include "runtime/CoreCommands.h"
 #include "ui/KeybindCatalog.h"
 
+#include <QPair>
+#include <QSet>
 #include <functional>
 #include <optional>
 
 class QueueStore;
 class QueueTable;
 class QCheckBox;
+class QHBoxLayout;
 class QLabel;
 class QPushButton;
 class QWidget;
@@ -45,10 +49,19 @@ public:
                                int added, int removed, int moved, int ephemeral,
                                bool liveMirror);
     void setRadioActive(bool active);
+    void setExtensionRadioProviders(const QVector<QPair<QString, QString>> &providers);
+    void setExtensionFeedbackProviders(const QSet<QString> &extensionIds);
+    void setExtensionRadioState(bool active, const QString &title,
+                                const QVector<ExtensionRadioChip> &chips, bool hasMore);
 
 signals:
     void reviewPlaylistDiffRequested();
     void playlistLiveMirrorToggled(bool enabled);
+    void startExtensionRadioRequested(const QString &extensionId, const Track &seedTrack);
+    void extensionTrackFeedbackRequested(const QString &extensionId, const QString &itemKey, const QString &feedback);
+    void extensionRadioChipSelected(const QString &chipId);
+    void extensionRadioNextRequested();
+    void extensionRadioDismissed();
     void queueCommandRequested(CoreCommand command);
     void queueTrackActivated(int index);
     void queueTrackRatingChanged(const Track &track, int rating0To100);
@@ -75,5 +88,10 @@ private:
     QLabel *m_playlistDiffLabel = nullptr;
     QPushButton *m_reviewDiffButton = nullptr;
     QCheckBox *m_liveMirrorCheck = nullptr;
+    QWidget *m_radioTunerBar = nullptr;
+    QLabel *m_radioTunerTitle = nullptr;
+    QHBoxLayout *m_radioChipsLayout = nullptr;
+    QPushButton *m_radioMoreButton = nullptr;
+    QPushButton *m_radioDismissButton = nullptr;
     QueueTable *m_table = nullptr;
 };

@@ -2,8 +2,10 @@
 
 #include "core/AsyncResult.h"
 #include "core/Track.h"
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QMetaType>
+#include <QPair>
 #include <QStringList>
 #include <optional>
 
@@ -84,6 +86,103 @@ struct ActionResult {
     QString kind;
     QVector<Track> tracks;
     QString message;
+};
+struct ExtensionPlaylistSummary {
+    QString id;
+    QString title;
+    QString revision;
+    int itemCount = -1;
+    bool editable = false;
+};
+struct ExtensionPlaylistList {
+    QVector<ExtensionPlaylistSummary> playlists;
+    QString nextCursor;
+};
+struct ExtensionPlaylistItem {
+    QString item;
+    QString occurrenceKey;
+    Track track;
+};
+struct ExtensionPlaylistDetail {
+    QString playlistId;
+    QString title;
+    QString revision;
+    bool editable = false;
+    QVector<ExtensionPlaylistItem> items;
+    QString nextCursor;
+};
+struct ExtensionPlaylistDiffOp {
+    QString op; // "create", "rename", "add", "move_before", "remove"
+    QString item;
+    QString occurrenceKey;
+    QString beforeOccurrenceKey;
+    QString afterOccurrenceKey;
+    QString title;
+    QString description;
+    QStringList items;
+
+    QJsonObject toJson() const
+    {
+        QJsonObject obj{{QStringLiteral("op"), op}};
+        if (!item.isEmpty()) obj.insert(QStringLiteral("item"), item);
+        if (!occurrenceKey.isEmpty()) obj.insert(QStringLiteral("occurrence_key"), occurrenceKey);
+        if (!beforeOccurrenceKey.isEmpty()) obj.insert(QStringLiteral("before_occurrence_key"), beforeOccurrenceKey);
+        if (!afterOccurrenceKey.isEmpty()) obj.insert(QStringLiteral("after_occurrence_key"), afterOccurrenceKey);
+        if (!title.isEmpty()) obj.insert(QStringLiteral("title"), title);
+        if (!description.isEmpty()) obj.insert(QStringLiteral("description"), description);
+        if (!items.isEmpty()) {
+            QJsonArray arr;
+            for (const QString &entry : items) arr.append(entry);
+            obj.insert(QStringLiteral("items"), arr);
+        }
+        return obj;
+    }
+};
+struct ExtensionPlaylistApplyResult {
+    QString playlistId;
+    QString revision;
+    QVector<QPair<QString, QString>> occurrenceKeys;
+};
+struct ExtensionTrackFeedbackResult {
+    QString item;
+    QString feedback;
+};
+struct ExtensionRadioChip {
+    QString id;
+    QString label;
+    bool active = false;
+    bool operator==(const ExtensionRadioChip &) const = default;
+};
+struct ExtensionRadioSeed {
+    QString kind; // "item", "playlist", "artist", "mix", "track"
+    QString id;
+    QString title;
+    QString artist;
+    QString album;
+    QString isrc;
+    qint64 durationMs = 0;
+
+    QJsonObject toJson() const
+    {
+        QJsonObject obj{{QStringLiteral("kind"), kind}};
+        if (!id.isEmpty()) obj.insert(QStringLiteral("id"), id);
+        if (kind == QStringLiteral("track")) {
+            QJsonObject trackObj{{QStringLiteral("title"), title}};
+            if (!artist.isEmpty()) trackObj.insert(QStringLiteral("artist"), artist);
+            if (!album.isEmpty()) trackObj.insert(QStringLiteral("album"), album);
+            if (!isrc.isEmpty()) trackObj.insert(QStringLiteral("isrc"), isrc);
+            if (durationMs > 0) trackObj.insert(QStringLiteral("duration_ms"), durationMs);
+            obj.insert(QStringLiteral("track"), trackObj);
+        }
+        return obj;
+    }
+};
+struct ExtensionRadioPage {
+    QString sessionId;
+    QString title;
+    QVector<Track> tracks;
+    QVector<ExtensionRadioChip> chips;
+    QString nextCursor;
 };
 QString extensionStateName(ExtensionStatus::State state);
 // An enabled extension keeps its actions available while its helper is idle;

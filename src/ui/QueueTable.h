@@ -8,6 +8,8 @@
 #include "ui/KeybindCatalog.h"
 #include "ui/PanelBorderStyle.h"
 
+#include <QPair>
+#include <QSet>
 #include <QWidget>
 
 #include <functional>
@@ -80,12 +82,16 @@ public:
     // the live queue is mirroring a playlist.
     void setQueueIsPlaylistSourced(bool sourced);
     void setRadioActive(bool active) { m_radioActive = active; }
+    void setExtensionRadioProviders(const QVector<QPair<QString, QString>> &providers);
+    void setExtensionFeedbackProviders(const QSet<QString> &extensionIds);
 
 signals:
     void personalMenuRequested(class QMenu &menu, const Track &track);
     void queueCommandRequested(CoreCommand command);
     void trackActivated(int index);
     void startRadioRequested(const QVector<Track> &tracks);
+    void startExtensionRadioRequested(const QString &extensionId, const Track &seedTrack);
+    void extensionTrackFeedbackRequested(const QString &extensionId, const QString &itemKey, const QString &feedback);
     void trackFlagChanged(const Track &track, const QString &flag, bool on);
     void trackRatingChanged(const Track &track, int rating0To100);
     void rowsMoveRequested(const QVector<int> &rows, int destinationRow);
@@ -157,6 +163,8 @@ private:
     bool m_restoreScrollScheduled = false;
     bool m_queueIsPlaylistSourced = false;
     bool m_radioActive = false;
+    QVector<QPair<QString, QString>> m_extensionRadioProviders;
+    QSet<QString> m_extensionFeedbackProviders;
 
     // Incremental "/" find (FullScreen preset only); null for the sidebar preset.
     PanelSearchBar *m_search = nullptr;
