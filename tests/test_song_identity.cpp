@@ -12,6 +12,7 @@ private slots:
     void disjointRowsStayDisjoint();
     void closedFeatureStoreShapeMatchesOldKeys();
     void narrowTraversalMatchesFullResolution();
+    void canonicalRecordingUnifiesDistinctTitlesAndContentGroups();
 };
 
 void SongIdentityTest::contentGroupBeatsMbidInequality()
@@ -102,6 +103,37 @@ void SongIdentityTest::narrowTraversalMatchesFullResolution()
     for (const SongIdentity::TrackIdentity &track : tracks) {
         QCOMPARE(SongIdentity::pathsConnectedToTrack(tracks, track.path), fullPaths(track.path));
     }
+}
+
+void SongIdentityTest::canonicalRecordingUnifiesDistinctTitlesAndContentGroups()
+{
+    const QList<SongIdentity::TrackIdentity> tracks{
+        // Two remasters with different titles/MBIDs linked via MDM SameAs canonical recording.
+        {QStringLiteral("/orig.flac"), QStringLiteral("Artist A"), QStringLiteral("Chorus"),
+         QStringLiteral("mbid-orig"), 7, QStringLiteral("recording_canon_1")},
+        {QStringLiteral("/remaster.flac"), QStringLiteral("Artist A"), QStringLiteral("Chorus (2024 Remaster)"),
+         QStringLiteral("mbid-remaster"), -1, QStringLiteral("recording_canon_1")},
+        // Another pair sharing canonicalRecording without any contentGroupId or MBID.
+        {QStringLiteral("/live-a.flac"), QStringLiteral("Artist B"), QStringLiteral("Live Cut A"),
+         {}, -1, QStringLiteral("recording_canon_2")},
+        {QStringLiteral("/live-b.flac"), QStringLiteral("Artist B"), QStringLiteral("Live Cut B"),
+         {}, -1, QStringLiteral("recording_canon_2")},
+        // Unrelated track with its own distinct canonical recording.
+        {QStringLiteral("/other.flac"), QStringLiteral("Artist C"), QStringLiteral("Other"),
+         {}, -1, QStringLiteral("recording_canon_3")},
+    };
+
+    const QHash<QString, QString> keys = SongIdentity::resolvedSongKeys(tracks);
+    QCOMPARE(keys.value(QStringLiteral("/orig.flac")), QStringLiteral("cg:7"));
+    QCOMPARE(keys.value(QStringLiteral("/remaster.flac")), QStringLiteral("cg:7"));
+    QCOMPARE(keys.value(QStringLiteral("/live-a.flac")), keys.value(QStringLiteral("/live-b.flac")));
+    QVERIFY(keys.value(QStringLiteral("/other.flac")) != keys.value(QStringLiteral("/orig.flac")));
+    QVERIFY(keys.value(QStringLiteral("/other.flac")) != keys.value(QStringLiteral("/live-a.flac")));
+
+    QCOMPARE(SongIdentity::pathsConnectedToTrack(tracks, QStringLiteral("/remaster.flac")),
+             QStringList({QStringLiteral("/orig.flac"), QStringLiteral("/remaster.flac")}));
+    QCOMPARE(SongIdentity::pathsConnectedToTrack(tracks, QStringLiteral("/live-b.flac")),
+             QStringList({QStringLiteral("/live-a.flac"), QStringLiteral("/live-b.flac")}));
 }
 
 QTEST_MAIN(SongIdentityTest)

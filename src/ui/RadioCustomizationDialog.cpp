@@ -80,9 +80,11 @@ RadioCustomizationDialog::RadioCustomizationDialog(CoreClient *client, QWidget *
     auto *weightsBox = new QGroupBox(QStringLiteral("Scoring weights"), content);
     auto *weightsForm = new QFormLayout(weightsBox);
     for (const TrackScorer::WeightSpec &spec : TrackScorer::weightSpecs()) {
-        const QString label = spec.fallbackOnly
-            ? spec.label + QStringLiteral(" (fallback only)")
-            : spec.label;
+        const QString label = !spec.fallbackOnly
+            ? spec.label
+            : (spec.key == QLatin1String("genreWeight")
+                ? QStringLiteral("Genre match (fallback when audio analysis is unavailable)")
+                : spec.label + QStringLiteral(" (fallback only)"));
         const QString tooltip = spec.fallbackOnly
             ? spec.tooltip + QStringLiteral("\n\nApplies only to tracks without audio analysis data. "
                                             "Tracks with DSP and CLAP features ignore this weight.")

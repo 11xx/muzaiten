@@ -24,6 +24,8 @@ struct File {
     QStringList foldedGenres, media;
     bool neverRadio = false;
     bool noLearn = false;
+    bool canonicalNeverRadio = false;
+    bool canonicalNoLearn = false;
     bool contentPin = false;
 };
 

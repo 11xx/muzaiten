@@ -7,18 +7,41 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRandomGenerator>
+#include <QVarLengthArray>
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numeric>
 #include <utility>
 
 namespace {
 
-// Draw from among the top-scoring candidates rather than always the single best:
-// a deterministic top-1 queue quickly feels dead (same track every time the same
-// context recurs). K is small so picks stay strongly on-theme.
-constexpr int kTopK = 5;
+// Exploration smoothly scales both the candidate window width (3..25) and the
+// Boltzmann softmax temperature (0.15..2.00).
+int effectiveTopKForExploration(int exploration0To100)
+{
+    const double e = static_cast<double>(std::clamp(exploration0To100, 0, 100)) / 100.0;
+    return std::clamp(static_cast<int>(std::lround(3.0 + e * 22.0)), 3, 25);
+}
+
+double softmaxTemperatureForExploration(int exploration0To100)
+{
+    const double e = static_cast<double>(std::clamp(exploration0To100, 0, 100)) / 100.0;
+    return 0.15 + 1.85 * e * e;
+}
+
+QSet<QString> recentArtistTokens(const QStringList &recentArtists)
+{
+    QSet<QString> tokens;
+    for (const QString &artist : recentArtists) {
+        for (const QString &token : FoldKey::artistTokens(artist)) {
+            tokens.insert(token);
+        }
+    }
+    return tokens;
+}
+
 // Hard sequencing throttles (enforced before scoring, not as score terms).
 constexpr int kThrottleArtists = 3;   // no artist within the last 3 picks/plays
 constexpr int kAlbumCap = 2;          // at most 2 tracks per album per session
@@ -289,7 +312,8 @@ TrackScorer::Candidate candidateFromTrack(const Track &track)
     candidate.songKey = FoldKey::songKey(track.musicBrainz.recordingId,
                                          track.artistName, track.title);
     candidate.artistFolded = FoldKey::fold(track.artistName);
-    candidate.albumKey = FoldKey::albumKey(track.albumArtistName, track.albumTitle);
+    candidate.albumKey = FoldKey::albumGroupKey(track.musicBrainz.releaseGroupId,
+                                                track.albumArtistName, track.albumTitle);
     candidate.year = trackYear(track);
     candidate.effectiveRating0To100 = track.effectiveRating0To100;
     candidate.hasUserRating = track.hasUserRating;
@@ -776,7 +800,7 @@ TrackScorer::SeedContext RadioSession::movingContext(const TrackScorer::Candidat
     context.weightedGenres = std::move(weightedGenres);
     context.genreIdf = m_genreIdf;
     const QStringList artists = pendingArtists();
-    context.recentArtistsFolded = QSet<QString>(artists.cbegin(), artists.cend());
+    context.recentArtistsFolded = recentArtistTokens(artists);
     context.contextYear = yearWeightSum > 0.0 ? yearSum / yearWeightSum : 0.0;
     context.contextTempoBpm = tempoWeightSum > 0.0 ? tempoSum / tempoWeightSum : -1.0;
     context.contextEnergy = energyWeightSum > 0.0 ? energySum / energyWeightSum : -1.0;
@@ -829,7 +853,7 @@ TrackScorer::SeedContext RadioSession::permanentMultiContext(const TrackScorer::
     TrackScorer::SeedContext context;
     context.genresFolded = genres;
     context.genreIdf = m_genreIdf;
-    context.recentArtistsFolded = QSet<QString>(recentArtists.cbegin(), recentArtists.cend());
+    context.recentArtistsFolded = recentArtistTokens(recentArtists);
     context.year = base.year;
     context.contextTempoBpm = tempoCount > 0 ? tempo / tempoCount : base.tempoBpm;
     context.contextEnergy = energyCount > 0 ? energy / energyCount : base.energy;
@@ -890,19 +914,28 @@ QVector<Track> RadioSession::nextTracks(int count, const QSet<QString> &excludeP
         return left.first.score != right.first.score ? left.first.score < right.first.score
                                                      : left.second->path > right.second->path;
     };
-    const auto chooseFromWindow = [](const QList<ScoredEntry> &window, double unitRoll) {
-        double minScore = window.front().first.score;
+    const int effectiveTopK = effectiveTopKForExploration(m_exploration);
+    const double temperature = softmaxTemperatureForExploration(m_exploration);
+    const auto chooseFromWindow = [temperature](const QList<ScoredEntry> &window, double unitRoll) {
+        double maxScore = window.front().first.score;
         for (const ScoredEntry &entry : window) {
-            minScore = std::min(minScore, entry.first.score);
+            maxScore = std::max(maxScore, entry.first.score);
         }
+        QVarLengthArray<double, 32> weights;
+        weights.reserve(window.size());
         double total = 0.0;
         for (const ScoredEntry &entry : window) {
-            total += (entry.first.score - minScore) + 0.001;
+            const double w = std::exp((entry.first.score - maxScore) / temperature);
+            weights.push_back(w);
+            total += w;
+        }
+        if (!(total > 0.0) || !std::isfinite(total)) {
+            return 0;
         }
         double roll = unitRoll * total;
         int chosenIndex = static_cast<int>(window.size()) - 1;
         for (int i = 0; i < window.size(); ++i) {
-            roll -= (window.at(i).first.score - minScore) + 0.001;
+            roll -= weights[i];
             if (roll <= 0.0) {
                 chosenIndex = i;
                 break;
@@ -927,65 +960,154 @@ QVector<Track> RadioSession::nextTracks(int count, const QSet<QString> &excludeP
         // itself the same way successive single picks (fed back via notePlayed) do.
         QStringList batchArtists = m_recentArtists;
 
+        // In PermanentAnchor single-anchor mode, every context feature except
+        // sessionTrackNumber (which decays only "rating" and "novelty") stays
+        // constant across picks within one nextTracks() call. Hard-throttled
+        // artists are excluded before selection, so eligible candidates never
+        // receive a same-artist penalty. Score the eligible pool once, rank by
+        // index, and update only rating/novelty in place if session decay steps.
+        TrackScorer::SeedContext baseContext;
+        baseContext.genresFolded = rollingGenres();
+        baseContext.genreIdf = m_genreIdf;
+        baseContext.year = m_seed.year;
+        baseContext.contextTempoBpm = rollingTempoBpm();
+        baseContext.contextEnergy = rollingEnergy();
+        baseContext.audioCentroid = rollingAudioCentroid();
+        baseContext.embeddingsByGroup = &m_embeddingsByGroup;
+        baseContext.nowSecs = m_nowSecs;
+        baseContext.exploration0To100 = m_exploration;
+        baseContext.sessionTrackNumber = m_generatedPickCount + 1;
+        baseContext.sessionDecay = m_sessionDecay;
+        baseContext.tasteProfile = m_tasteProfileName.isEmpty() ? nullptr : &m_tasteProfile;
+        baseContext.tasteProfileName = m_tasteProfileName;
+
+        QList<ScoredEntry> batchScored;
+        batchScored.reserve(m_pool.size());
+        for (const TrackScorer::Candidate &candidate : std::as_const(m_pool)) {
+            if (candidate.path.isEmpty() || m_usedPaths.contains(candidate.path)
+                || excludePaths.contains(candidate.path) || anchorExcluded(candidate)) {
+                continue;
+            }
+            if (!candidate.songKey.isEmpty()
+                && (m_usedSongKeys.contains(candidate.songKey) || excludedSongKeys.contains(candidate.songKey))) {
+                continue;
+            }
+            if (m_albumCounts.value(candidate.albumKey) >= kAlbumCap) {
+                continue;
+            }
+            batchScored.push_back({TrackScorer::score(candidate, m_affinities.value(candidate.path),
+                                                      baseContext, m_weights),
+                                   &candidate});
+        }
+        if (batchScored.isEmpty()) {
+            return result;
+        }
+
+        std::vector<qsizetype> order(static_cast<std::size_t>(batchScored.size()));
+        std::iota(order.begin(), order.end(), qsizetype{0});
+        const auto betterIndex = [&batchScored](qsizetype left, qsizetype right) {
+            const auto &l = batchScored.at(left);
+            const auto &r = batchScored.at(right);
+            return l.first.score != r.first.score ? l.first.score > r.first.score
+                                                  : l.second->path < r.second->path;
+        };
+        std::sort(order.begin(), order.end(), betterIndex);
+
+        double cachedRatingWeight = TrackScorer::applyDecayToRatingWeight(
+            m_weights.ratingWeight, baseContext.sessionTrackNumber, m_sessionDecay);
+        double cachedNoveltyWeight = TrackScorer::applyDecayToNoveltyWeight(
+            m_weights.noveltyWeight, baseContext.sessionTrackNumber, m_sessionDecay);
+
+        const auto updateDecayedComponents = [&](double newRatingWeight, double newNoveltyWeight) {
+            const double explorationScale = 0.5 + static_cast<double>(m_exploration) / 100.0;
+            for (ScoredEntry &entry : batchScored) {
+                const TrackScorer::Candidate &candidate = *entry.second;
+                if (m_usedPaths.contains(candidate.path) || failedPaths.contains(candidate.path)) {
+                    continue;
+                }
+                double newRating = 0.0;
+                if (candidate.effectiveRating0To100 >= 0) {
+                    const double base = newRatingWeight * (candidate.effectiveRating0To100 / 100.0);
+                    newRating = candidate.hasUserRating ? base * m_weights.userRatingBoost : base;
+                }
+                const TrackScorer::Affinity affinity = m_affinities.value(candidate.path);
+                const int totalPlays = affinity.playEvents + affinity.listenCount + affinity.baselineMax;
+                const double noveltyRatio = std::max(0.0, 1.0 - totalPlays / m_weights.noveltyZeroAt);
+                const double newNovelty = noveltyRatio > 0.0
+                    ? newNoveltyWeight * noveltyRatio * explorationScale : 0.0;
+
+                auto &components = entry.first.components;
+                double totalScore = 0.0;
+                for (qsizetype ci = 0; ci < components.size();) {
+                    if (components[ci].name == QLatin1String("rating")) {
+                        if (newRating != 0.0) {
+                            components[ci].value = newRating;
+                            totalScore += newRating;
+                            ++ci;
+                        } else {
+                            components.removeAt(ci);
+                        }
+                    } else if (components[ci].name == QLatin1String("novelty")) {
+                        if (newNovelty != 0.0) {
+                            components[ci].value = newNovelty;
+                            totalScore += newNovelty;
+                            ++ci;
+                        } else {
+                            components.removeAt(ci);
+                        }
+                    } else {
+                        totalScore += components[ci].value;
+                        ++ci;
+                    }
+                }
+                entry.first.score = totalScore;
+            }
+            std::sort(order.begin(), order.end(), betterIndex);
+            cachedRatingWeight = newRatingWeight;
+            cachedNoveltyWeight = newNoveltyWeight;
+        };
+
         for (int picked = 0; picked < count && failedResolutions < kMaxFailedResolutionsPerCall; ++picked) {
-            TrackScorer::SeedContext context;
-            context.genresFolded = rollingGenres();
-            context.genreIdf = m_genreIdf;
-            context.recentArtistsFolded = QSet<QString>(batchArtists.cbegin(), batchArtists.cend());
-            context.year = m_seed.year;
-            context.contextTempoBpm = rollingTempoBpm();
-            context.contextEnergy = rollingEnergy();
-            context.audioCentroid = rollingAudioCentroid();
-            context.embeddingsByGroup = &m_embeddingsByGroup;
-            context.nowSecs = m_nowSecs;
-            context.exploration0To100 = m_exploration;
-            context.sessionTrackNumber = m_generatedPickCount + 1;
-            context.sessionDecay = m_sessionDecay;
-            context.tasteProfile = m_tasteProfileName.isEmpty() ? nullptr : &m_tasteProfile;
-            context.tasteProfileName = m_tasteProfileName;
-
-            const QSet<QString> throttled = context.recentArtistsFolded;
-            QList<ScoredEntry> scored;
-            scored.reserve(m_pool.size());
-            for (const TrackScorer::Candidate &candidate : std::as_const(m_pool)) {
-                if (candidate.path.isEmpty() || m_usedPaths.contains(candidate.path)
-                    || excludePaths.contains(candidate.path) || anchorExcluded(candidate)
-                    || failedPaths.contains(candidate.path)) {
-                    continue;
-                }
-                if (!candidate.songKey.isEmpty()
-                    && (m_usedSongKeys.contains(candidate.songKey) || excludedSongKeys.contains(candidate.songKey))) {
-                    continue;
-                }
-                if (!candidate.artistFolded.isEmpty() && throttled.contains(candidate.artistFolded)) {
-                    continue;
-                }
-                if (m_albumCounts.value(candidate.albumKey) >= kAlbumCap) {
-                    continue;
-                }
-                scored.push_back({TrackScorer::score(candidate, m_affinities.value(candidate.path), context, m_weights),
-                                  &candidate});
-            }
-            if (scored.isEmpty()) {
-                break;
+            const int currentTrackNumber = m_generatedPickCount + 1;
+            const double currentRatingWeight = TrackScorer::applyDecayToRatingWeight(
+                m_weights.ratingWeight, currentTrackNumber, m_sessionDecay);
+            const double currentNoveltyWeight = TrackScorer::applyDecayToNoveltyWeight(
+                m_weights.noveltyWeight, currentTrackNumber, m_sessionDecay);
+            if (currentRatingWeight != cachedRatingWeight || currentNoveltyWeight != cachedNoveltyWeight) {
+                updateDecayedComponents(currentRatingWeight, currentNoveltyWeight);
             }
 
-            std::make_heap(scored.begin(), scored.end(), worseCandidate);
+            const QSet<QString> throttled = recentArtistTokens(batchArtists);
             QList<ScoredEntry> topWindow;
-            topWindow.reserve(kTopK);
+            topWindow.reserve(effectiveTopK);
+            std::size_t scanPos = 0;
             const auto refillWindow = [&]() {
-                while (topWindow.size() < kTopK && !scored.isEmpty()) {
-                    std::pop_heap(scored.begin(), scored.end(), worseCandidate);
-                    topWindow.push_back(scored.takeLast());
+                while (topWindow.size() < effectiveTopK && scanPos < order.size()) {
+                    const ScoredEntry &entry = batchScored.at(order[scanPos++]);
+                    const TrackScorer::Candidate &candidate = *entry.second;
+                    if (m_usedPaths.contains(candidate.path) || failedPaths.contains(candidate.path)) {
+                        continue;
+                    }
+                    if (!candidate.songKey.isEmpty() && m_usedSongKeys.contains(candidate.songKey)) {
+                        continue;
+                    }
+                    if (!candidate.artistFolded.isEmpty()
+                        && FoldKey::artistsOverlap(candidate.artistFolded, throttled)) {
+                        continue;
+                    }
+                    if (m_albumCounts.value(candidate.albumKey) >= kAlbumCap) {
+                        continue;
+                    }
+                    topWindow.push_back(entry);
                 }
             };
             refillWindow();
+            if (topWindow.isEmpty()) {
+                break;
+            }
 
             bool producedPick = false;
             while (!topWindow.isEmpty() && failedResolutions < kMaxFailedResolutionsPerCall) {
-                // Weighted-random draw among the top N. Scores can be negative, so shift
-                // by the batch minimum plus a floor to keep every weight positive while
-                // preserving the ordering's relative pull.
                 const int chosenIndex = chooseFromWindow(topWindow, m_rng->generateDouble());
                 const ScoredEntry chosenEntry = topWindow.takeAt(chosenIndex);
                 const TrackScorer::Candidate &chosen = *chosenEntry.second;
@@ -1017,7 +1139,7 @@ QVector<Track> RadioSession::nextTracks(int count, const QSet<QString> &excludeP
     QSet<QString> failedSongKeys;
     for (int picked = 0; picked < count && failedResolutions < kMaxFailedResolutionsPerCall; ++picked) {
         const TrackScorer::Candidate *assignedAnchor = nextAnchor();
-        const QSet<QString> throttled(batchArtists.cbegin(), batchArtists.cend());
+        const QSet<QString> throttled = recentArtistTokens(batchArtists);
         TrackScorer::SeedContext context = m_contextMode == ContextMode::MovingContext
             ? movingContext(assignedAnchor)
             : permanentMultiContext(assignedAnchor, batchArtists);
@@ -1039,7 +1161,7 @@ QVector<Track> RadioSession::nextTracks(int count, const QSet<QString> &excludeP
                     || failedSongKeys.contains(candidate.songKey))) {
                 continue;
             }
-            if (!candidate.artistFolded.isEmpty() && throttled.contains(candidate.artistFolded)) {
+            if (!candidate.artistFolded.isEmpty() && FoldKey::artistsOverlap(candidate.artistFolded, throttled)) {
                 continue;
             }
             if (m_albumCounts.value(candidate.albumKey) >= kAlbumCap) {
@@ -1054,9 +1176,9 @@ QVector<Track> RadioSession::nextTracks(int count, const QSet<QString> &excludeP
 
         std::make_heap(scored.begin(), scored.end(), worseCandidate);
         QList<ScoredEntry> topWindow;
-        topWindow.reserve(kTopK);
+        topWindow.reserve(effectiveTopK);
         const auto refillWindow = [&]() {
-            while (topWindow.size() < kTopK && !scored.isEmpty()) {
+            while (topWindow.size() < effectiveTopK && !scored.isEmpty()) {
                 std::pop_heap(scored.begin(), scored.end(), worseCandidate);
                 ScoredEntry next = scored.takeLast();
                 if (!next.second->songKey.isEmpty() && failedSongKeys.contains(next.second->songKey)) {
@@ -1215,7 +1337,8 @@ void RadioSession::notePlayed(const Track &track)
     QStringList genres;
     PlayedScalars scalars;
     qint64 contentGroupId = -1;
-    QString albumKey = FoldKey::albumKey(track.albumArtistName, track.albumTitle);
+    QString albumKey = FoldKey::albumGroupKey(track.musicBrainz.releaseGroupId,
+                                              track.albumArtistName, track.albumTitle);
     QString songKey = FoldKey::songKey(track.musicBrainz.recordingId, track.artistName, track.title);
     auto it = m_byPath.constFind(track.path);
     if (m_contextMode == ContextMode::MovingContext && it == m_byPath.constEnd()) {

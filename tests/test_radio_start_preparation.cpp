@@ -8,6 +8,7 @@
 #include "core/GenreTags.h"
 #include "db/Database.h"
 #include "db/SettingsStore.h"
+#include "features/FeatureStore.h"
 #include "ipc/IpcServer.h"
 #include "playback/PlaybackBackend.h"
 #include "player/PlayerCore.h"
@@ -25,6 +26,8 @@
 #include <QProcessEnvironment>
 #include <QRandomGenerator>
 #include <QScopeGuard>
+#include <QSqlDatabase>
+#include <QSqlQuery>
 #include <QTemporaryDir>
 #include <QtTest>
 
@@ -960,6 +963,97 @@ private slots:
             QVERIFY(core.player()->queue().first().path != freshSentinel.path);
             core.stopRadio();
         }
+    }
+
+    void expandedNeighborCandidatePathsFindsTwoHopNeighborsAndPrefersSonicPool()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        Database db(QStringLiteral("radio-two-hop-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+        QVERIFY2(db.open(dir.filePath(QStringLiteral("library.sqlite"))), qPrintable(db.lastError()));
+
+        const auto addFileTrack = [&](const QString &name, const QStringList &genres,
+                                      const QString &rgMbid = {}) -> Track {
+            Track t;
+            t.parentDir = dir.path();
+            t.filename = name;
+            t.path = dir.filePath(name);
+            t.title = name;
+            t.artistName = t.albumArtistName = QStringLiteral("Artist ") + name;
+            t.albumTitle = QStringLiteral("Album ") + name;
+            t.musicBrainz.releaseGroupId = rgMbid;
+            t.codec = QStringLiteral("flac");
+            t.durationMs = 180000;
+            MetadataBlob::FullMetadata md;
+            if (!genres.isEmpty()) md.tags.insert(QStringLiteral("GENRE"), genres);
+            const auto enc = MetadataBlob::encode(md);
+            t.fullMetadataBlob = enc.data;
+            t.fullMetadataRawSize = enc.rawSize;
+            QFile f(t.path);
+            if (!f.open(QIODevice::WriteOnly)) return {};
+            f.write("x");
+            if (!db.upsertTrack(t)) return {};
+            return t;
+        };
+
+        const Track anchor = addFileTrack(QStringLiteral("anchor.flac"), {QStringLiteral("Rock")}, QStringLiteral("rg-anchor"));
+        const Track hop1 = addFileTrack(QStringLiteral("hop1.flac"), {});
+        const Track hop2 = addFileTrack(QStringLiteral("hop2.flac"), {});
+        const Track unrelated = addFileTrack(QStringLiteral("unrelated.flac"), {QStringLiteral("Rock")});
+        QVERIFY(!anchor.path.isEmpty() && !hop1.path.isEmpty() && !hop2.path.isEmpty() && !unrelated.path.isEmpty());
+
+        // Build a minimal v3 FeatureStore with 1-hop (100 -> 200) and 2-hop (200 -> 300) edges.
+        const QString featuresPath = dir.filePath(QStringLiteral("features.sqlite"));
+        {
+            const QString conn = QStringLiteral("two-hop-feat-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+            {
+                QSqlDatabase fdb = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
+                fdb.setDatabaseName(featuresPath);
+                QVERIFY(fdb.open());
+                QSqlQuery q(fdb);
+                QVERIFY(q.exec(QStringLiteral("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")));
+                QVERIFY(q.exec(QStringLiteral("INSERT INTO meta VALUES('schema_version','3')")));
+                QVERIFY(q.exec(QStringLiteral("CREATE TABLE content_groups(id INTEGER PRIMARY KEY)")));
+                QVERIFY(q.exec(QStringLiteral("CREATE TABLE files(path TEXT PRIMARY KEY, content_group_id INTEGER, status TEXT DEFAULT 'ok')")));
+                QVERIFY(q.exec(QStringLiteral("CREATE TABLE track_neighbors(content_group_id INTEGER, neighbor_group_id INTEGER, rank INTEGER, cosine REAL, PRIMARY KEY(content_group_id, neighbor_group_id))")));
+                for (int g : {100, 200, 300, 400}) {
+                    QVERIFY(q.exec(QStringLiteral("INSERT INTO content_groups VALUES(%1)").arg(g)));
+                }
+                const QList<QPair<QString, int>> fileGroups{
+                    {anchor.path, 100}, {hop1.path, 200}, {hop2.path, 300}, {unrelated.path, 400},
+                };
+                for (const auto &[p, g] : fileGroups) {
+                    q.prepare(QStringLiteral("INSERT INTO files(path, content_group_id, status) VALUES(?, ?, 'ok')"));
+                    q.addBindValue(p);
+                    q.addBindValue(g);
+                    QVERIFY(q.exec());
+                }
+                QVERIFY(q.exec(QStringLiteral("INSERT INTO track_neighbors VALUES(100, 200, 1, 0.92)")));
+                QVERIFY(q.exec(QStringLiteral("INSERT INTO track_neighbors VALUES(200, 100, 1, 0.92)")));
+                QVERIFY(q.exec(QStringLiteral("INSERT INTO track_neighbors VALUES(200, 300, 2, 0.85)")));
+            }
+            QSqlDatabase::removeDatabase(conn);
+        }
+
+        FeatureStore features(featuresPath);
+        QVERIFY(features.isOpen());
+        const RadioSources sources(&db, &features, static_cast<const ListenHistoryStore *>(nullptr));
+
+        // 1-hop helper stays 1-hop; expanded helper reaches hop2 via hop1.
+        QCOMPARE(sources.neighborCandidatePaths({anchor.path}), QStringList({hop1.path}));
+        QCOMPARE(sources.expandedNeighborCandidatePaths({anchor.path}, 10),
+                 QStringList({hop1.path, hop2.path}));
+
+        // seedCandidate uses unified albumGroupKey (rg:<mbid>).
+        const TrackScorer::Candidate seedCand = sources.seedCandidate(anchor, {QStringLiteral("rock")}, {});
+        QCOMPARE(seedCand.albumKey, QStringLiteral("rg:rg-anchor"));
+
+        // candidatePool puts 1-hop + 2-hop sonic neighbors ahead of genre rows.
+        const QVector<TrackScorer::Candidate> pool = sources.candidatePool(
+            {QStringLiteral("rock")}, {}, {}, {}, {anchor.path});
+        QVERIFY(pool.size() >= 2);
+        QCOMPARE(pool.at(0).path, hop1.path);
+        QCOMPARE(pool.at(1).path, hop2.path);
     }
 
 private:

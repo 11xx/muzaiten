@@ -6239,9 +6239,13 @@ void LocalFileExplorerTest::coreRadioParity()
         QVERIFY2(worker.isOpen(), qPrintable(worker.error()));
         const auto sources = worker.sources();
         const auto keys = sources.resolvedSongKeys();
-        QCOMPARE(keys, expectedKeys);
+        // MDM SameAs unites a and c under the same song key while unaliased
+        // tracks preserve exact parity with the legacy oracle.
+        auto expectedMdmKeys = expectedKeys;
+        expectedMdmKeys.insert(c, expectedKeys.value(a));
+        QCOMPARE(keys, expectedMdmKeys);
         QCOMPARE(keys.value(a), keys.value(b));
-        QVERIFY(keys.value(a) != keys.value(c)); // An alias-canonical song key merges these distinct fold keys.
+        QCOMPARE(keys.value(a), keys.value(c));
         QCOMPARE(keys.size(), paths.size());
         QVERIFY(!keys.contains(remote));
         const auto poolPaths = [](const auto &pool) {
@@ -6277,13 +6281,15 @@ void LocalFileExplorerTest::coreRadioParity()
         QCOMPARE(inputs.affinities.value(a).playEvents, 2);
         QCOMPARE(inputs.affinities.value(a).skipped, 1);
         QVERIFY(!inputs.affinities.contains(b));
-        QCOMPARE(inputs.affinities.value(c).skipped, 0); // Queue removal is a learner label only.
+        // Because a and c share a SameAs canonical recording, their song-key
+        // affinity pools without double-counting cRecording's imported listen;
+        // queue removal on c remains a learner label only (skipped stays 1 from a).
         for (const auto &path : {a, c}) {
             const auto actual = inputs.affinities.value(path);
-            const auto expected = legacyInputs.affinities.value(path);
+            const auto expected = legacyInputs.affinities.value(a);
             QCOMPARE(actual.playEvents, expected.playEvents);
             QCOMPARE(actual.skipped, expected.skipped);
-            QCOMPARE(actual.listenCount, path == a ? 2 : 1);
+            QCOMPARE(actual.listenCount, 2);
             QCOMPARE(actual.listenCount, expected.listenCount);
             QCOMPARE(actual.baselineMax, 9); // A sum yields 15.
             QCOMPARE(actual.baselineMax, expected.baselineMax);
@@ -6297,7 +6303,7 @@ void LocalFileExplorerTest::coreRadioParity()
             const auto &actual = inputs.pool[i];
             const auto &expected = legacyInputs.pool[i];
             QCOMPARE(actual.path, expected.path);
-            QCOMPARE(actual.songKey, expected.songKey);
+            QCOMPARE(actual.songKey, actual.path == c ? keys.value(a) : expected.songKey);
             QCOMPARE(actual.effectiveRating0To100, expected.effectiveRating0To100);
             QCOMPARE(actual.hasUserRating, expected.hasUserRating);
             QVERIFY(std::ranges::is_permutation(actual.genresFolded, expected.genresFolded));
@@ -6428,7 +6434,7 @@ void LocalFileExplorerTest::coreRadioParity()
         QCOMPARE(track.localCatalogue->recording, boundRecording);
         QVERIFY(track.localCatalogue->observedRecording != boundRecording);
         QCOMPARE(track.localCatalogue->canonicalRecording, boundRecording);
-        QVERIFY(keys.value(extra) != keys.value(closer));
+        QCOMPARE(keys.value(extra), keys.value(closer));
         QCOMPARE(sources.affinities(keys).value(closer).listenCount, 1);
         const auto pool = sources.fallbackPool(500, {}, {}, keys);
         const auto candidate = std::ranges::find(pool, extra, &TrackScorer::Candidate::path);
@@ -6458,7 +6464,7 @@ void LocalFileExplorerTest::coreRadioParity()
     }, 10000));
     QCOMPARE(radioQuery(desktop, [extra](AppCore &core) {
         return core.forgetTrackBehaviorForSong(extra, true);
-    }), 1);
+    }), 2);
     QVERIFY(desktop.shutdown());
 
     const RadioWorkerStores worker(workerPaths);

@@ -59,6 +59,7 @@ public:
     void attachFeatures(QVector<TrackScorer::Candidate> &candidates) const;
     void attachFeatures(TrackScorer::Candidate &candidate) const;
     QStringList neighborCandidatePaths(const QStringList &anchorPaths) const;
+    QStringList expandedNeighborCandidatePaths(const QStringList &anchorPaths, int maxTracks = 2000) const;
     QHash<qint64, QVector<float>> embeddingsForSession(const QVector<TrackScorer::Candidate> &pool,
                                                        const QVector<TrackScorer::Candidate> &anchors = {}) const;
     TrackScorer::Candidate seedCandidate(const Track &seed, const QStringList &seedGenresFolded,

@@ -260,6 +260,24 @@ CatalogueCompileResult compileCatalogueProjection(
     if (!activeFlags) throw AsyncStoreRejection(Async::errorFromCore(activeFlags.error(), QStringLiteral("search_index")));
     if (isCancelled()) return out;
 
+    auto recordingAliases = core.allRecordingAliases(isCancelled);
+    if (!recordingAliases) throw AsyncStoreRejection(Async::errorFromCore(recordingAliases.error(), QStringLiteral("search_index")));
+    if (isCancelled()) return out;
+
+    const auto expandFlagSet = [&](const std::set<std::string, std::less<>> &raw) {
+        std::set<std::string, std::less<>> expanded = raw;
+        if (!recordingAliases->empty()) {
+            for (const std::string &subject : raw) {
+                if (const auto it = recordingAliases->find(subject); it != recordingAliases->end()) {
+                    expanded.insert(it->second);
+                }
+            }
+        }
+        return expanded;
+    };
+    const auto expandedNeverRadio = expandFlagSet(activeFlags->neverRadio);
+    const auto expandedNoLearn = expandFlagSet(activeFlags->noLearn);
+
     struct BrowseRef {
         const BrowseAlbum *album = nullptr;
         qsizetype sourceIndex = 0;
@@ -543,13 +561,22 @@ CatalogueCompileResult compileCatalogueProjection(
             const std::string obsRecUtf8 = identity.observedRecording.toStdString();
             const std::string recUtf8 = identity.recording.toStdString();
             const std::string canonUtf8 = identity.canonicalRecording.toStdString();
-            const auto hasFlag = [&](const std::set<std::string, std::less<>> &set) {
-                return (!obsRecUtf8.empty() && set.contains(obsRecUtf8))
-                    || (!recUtf8.empty() && set.contains(recUtf8))
-                    || (!canonUtf8.empty() && set.contains(canonUtf8));
+            const auto hasCanonicalFlag = [&](const std::set<std::string, std::less<>> &expanded) {
+                if (expanded.empty()) return false;
+                for (const std::string *id : {&obsRecUtf8, &recUtf8, &canonUtf8}) {
+                    if (id->empty()) continue;
+                    if (expanded.contains(*id)) return true;
+                    if (!recordingAliases->empty()) {
+                        if (const auto it = recordingAliases->find(*id);
+                            it != recordingAliases->end() && expanded.contains(it->second)) {
+                            return true;
+                        }
+                    }
+                }
+                return false;
             };
-            extra.neverRadio = hasFlag(activeFlags->neverRadio);
-            extra.noLearn = hasFlag(activeFlags->noLearn);
+            extra.neverRadio = hasCanonicalFlag(expandedNeverRadio);
+            extra.noLearn = hasCanonicalFlag(expandedNoLearn);
             extra.observedNeverRadio = !obsRecUtf8.empty() && activeFlags->neverRadio.contains(obsRecUtf8);
             extra.observedNoLearn = !obsRecUtf8.empty() && activeFlags->noLearn.contains(obsRecUtf8);
 

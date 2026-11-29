@@ -13,6 +13,7 @@ struct TrackIdentity {
     QString title;
     QString mbRecordingId;
     qint64 contentGroupId = -1;
+    QString canonicalRecording = {};
 };
 
 // Builds path -> resolved song key. Content groups are strongest, MBID equality

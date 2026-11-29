@@ -13,6 +13,7 @@
 #include <QUrl>
 
 #include <algorithm>
+#include <set>
 #include <unordered_map>
 #include <utility>
 
@@ -158,9 +159,27 @@ void applySelectedRating(const CoreStore &core, File &file)
     if (!file.track.hasUserRating) file.track.effectiveRating0To100 = file.track.rating0To100;
 }
 
+std::set<std::string, std::less<>> expandFlagsWithAliases(
+    const std::set<std::string, std::less<>> &raw,
+    const std::map<std::string, std::string, std::less<>> *aliases)
+{
+    std::set<std::string, std::less<>> expanded = raw;
+    if (aliases && !aliases->empty()) {
+        for (const std::string &subject : raw) {
+            if (const auto it = aliases->find(subject); it != aliases->end()) {
+                expanded.insert(it->second);
+            }
+        }
+    }
+    return expanded;
+}
+
 void applyBulkRatingAndFlags(File &file,
                              const std::map<std::string, ActiveRating, std::less<>> &ratings,
-                             const CoreStore::ActiveRadioFlags &flags)
+                             const CoreStore::ActiveRadioFlags &flags,
+                             const std::map<std::string, std::string, std::less<>> *aliases,
+                             const std::set<std::string, std::less<>> &expandedNeverRadio,
+                             const std::set<std::string, std::less<>> &expandedNoLearn)
 {
     const auto &identity = *file.track.localCatalogue;
     const auto applyFor = [&](const QString &rec) {
@@ -180,8 +199,25 @@ void applyBulkRatingAndFlags(File &file,
         file.track.effectiveRating0To100 = file.track.rating0To100;
     }
     const std::string obsRec = identity.observedRecording.toStdString();
+    const std::string rec = identity.recording.toStdString();
+    const std::string canon = identity.canonicalRecording.toStdString();
+    const auto hasCanonicalFlag = [&](const std::set<std::string, std::less<>> &expanded) {
+        if (expanded.empty()) return false;
+        for (const std::string *id : {&obsRec, &rec, &canon}) {
+            if (id->empty()) continue;
+            if (expanded.contains(*id)) return true;
+            if (aliases && !aliases->empty()) {
+                if (const auto it = aliases->find(*id); it != aliases->end() && expanded.contains(it->second)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
     file.neverRadio = !obsRec.empty() && flags.neverRadio.contains(obsRec);
     file.noLearn = !obsRec.empty() && flags.noLearn.contains(obsRec);
+    file.canonicalNeverRadio = hasCanonicalFlag(expandedNeverRadio);
+    file.canonicalNoLearn = hasCanonicalFlag(expandedNoLearn);
     file.contentPin = file.track.localFile && !file.track.localFile->id.isEmpty()
         && flags.contentPin.contains(file.track.localFile->id.toStdString());
 }
@@ -199,11 +235,16 @@ CoreResult<void> appendBridgedFiles(const CoreStore &core,
                                     const std::optional<std::vector<std::string>> &roots,
                                     Files &files,
                                     const std::map<std::string, ActiveRating, std::less<>> *preloadedRatings,
-                                    const CoreStore::ActiveRadioFlags *preloadedFlags)
+                                    const CoreStore::ActiveRadioFlags *preloadedFlags,
+                                    const std::map<std::string, std::string, std::less<>> *preloadedAliases = nullptr,
+                                    const std::set<std::string, std::less<>> *preloadedExpandedNever = nullptr,
+                                    const std::set<std::string, std::less<>> *preloadedExpandedNoLearn = nullptr)
 {
-    std::optional<std::map<std::string, std::string, std::less<>>> aliases;
+    std::optional<std::map<std::string, std::string, std::less<>>> lazyAliases;
     std::optional<std::map<std::string, ActiveRating, std::less<>>> lazyRatings;
     std::optional<CoreStore::ActiveRadioFlags> lazyFlags;
+    std::optional<std::set<std::string, std::less<>>> lazyExpandedNever;
+    std::optional<std::set<std::string, std::less<>>> lazyExpandedNoLearn;
     std::optional<CoreError> failure;
 
     const auto bridged = core.visitBridgedLocalFiles([&](std::string_view file, std::string_view locator,
@@ -215,11 +256,12 @@ CoreResult<void> appendBridgedFiles(const CoreStore &core,
         if (files.contains(path) || !LibraryScanner::isSupportedAudioFile(path) || !bridgeRowForPath(columns, path)) return;
         const auto native = QFile::encodeName(path).toStdString();
         if (!inLibraryRoots(native, roots)) return;
-        if (!aliases) {
+        if (!preloadedAliases && !lazyAliases) {
             auto loaded = core.allRecordingAliases();
             if (!loaded) { failure = loaded.error(); return; }
-            aliases = std::move(*loaded);
+            lazyAliases = std::move(*loaded);
         }
+        const auto *aliasMap = preloadedAliases ? preloadedAliases : &*lazyAliases;
         if (!preloadedRatings && !lazyRatings) {
             const auto install = core.installation();
             if (!install) { failure = install.error(); return; }
@@ -230,9 +272,14 @@ CoreResult<void> appendBridgedFiles(const CoreStore &core,
             lazyRatings = std::move(*r);
             lazyFlags = std::move(*f);
         }
+        const auto &flagRef = preloadedFlags ? *preloadedFlags : *lazyFlags;
+        if (!preloadedExpandedNever && !lazyExpandedNever) {
+            lazyExpandedNever = expandFlagsWithAliases(flagRef.neverRadio, aliasMap);
+            lazyExpandedNoLearn = expandFlagsWithAliases(flagRef.noLearn, aliasMap);
+        }
         auto track = bridgeTrack(columns, path, file);
         setIdentity(track, recording, nullptr);
-        if (const auto it = aliases->find(recording); it != aliases->end()) {
+        if (const auto it = aliasMap->find(recording); it != aliasMap->end()) {
             track.localCatalogue->canonicalRecording = display(it->second);
         }
         MetadataBlob::FullMetadata metadata;
@@ -242,7 +289,10 @@ CoreResult<void> appendBridgedFiles(const CoreStore &core,
         File entry{std::move(track), std::move(genres), stringList(member(columns, "media_tags"))};
         applyBulkRatingAndFlags(entry,
             preloadedRatings ? *preloadedRatings : *lazyRatings,
-            preloadedFlags ? *preloadedFlags : *lazyFlags);
+            flagRef,
+            aliasMap,
+            preloadedExpandedNever ? *preloadedExpandedNever : *lazyExpandedNever,
+            preloadedExpandedNoLearn ? *preloadedExpandedNoLearn : *lazyExpandedNoLearn);
         files.insert(path, std::move(entry));
     });
     if (!bridged) return std::unexpected(bridged.error());
@@ -306,6 +356,8 @@ try {
                 entry.foldedGenres = snap.trackFoldedGenres(idx);
                 entry.media = snap.trackMediaTags(idx);
                 snap.resolveRadioFlags(idx, delta, entry.neverRadio, entry.noLearn, entry.contentPin);
+                bool unusedPin = false;
+                snap.resolveCanonicalRadioFlags(idx, delta, entry.canonicalNeverRadio, entry.canonicalNoLearn, unusedPin);
                 const QString path = entry.track.path;
                 files.insert(path, std::move(entry));
             }
@@ -324,6 +376,10 @@ try {
     if (!activeRatings) return std::unexpected(activeRatings.error());
     const auto activeFlags = core.allActiveRadioFlags(install->listener);
     if (!activeFlags) return std::unexpected(activeFlags.error());
+    const auto recordingAliases = core.allRecordingAliases();
+    if (!recordingAliases) return std::unexpected(recordingAliases.error());
+    const auto expandedNeverRadio = expandFlagsWithAliases(activeFlags->neverRadio, &*recordingAliases);
+    const auto expandedNoLearn = expandFlagsWithAliases(activeFlags->noLearn, &*recordingAliases);
 
     // Collect single-membership bindings from local catalogue once.
     std::map<std::string, LocalCatalogueFile::Membership, std::less<>> singleBindingByFile;
@@ -365,13 +421,20 @@ try {
         const auto bindIt = singleBindingByFile.find(row.fileId);
         const auto *binding = bindIt == singleBindingByFile.end() ? nullptr : &bindIt->second;
         setIdentity(track, row.recording, binding);
+        if (binding == nullptr) {
+            if (const auto aliasIt = recordingAliases->find(row.recording); aliasIt != recordingAliases->end()) {
+                track.localCatalogue->canonicalRecording = display(aliasIt->second);
+            }
+        }
         File entry{std::move(track), std::move(genres), std::move(media)};
-        applyBulkRatingAndFlags(entry, *activeRatings, *activeFlags);
+        applyBulkRatingAndFlags(entry, *activeRatings, *activeFlags, &*recordingAliases,
+                                expandedNeverRadio, expandedNoLearn);
         files.insert(path, std::move(entry));
     }, {});
     if (!summaries) return std::unexpected(summaries.error());
 
-    const auto bridged = appendBridgedFiles(core, roots, files, &*activeRatings, &*activeFlags);
+    const auto bridged = appendBridgedFiles(core, roots, files, &*activeRatings, &*activeFlags,
+                                            &*recordingAliases, &expandedNeverRadio, &expandedNoLearn);
     if (!bridged) return std::unexpected(bridged.error());
     return files;
 } catch (const AsyncStoreRejection &failure) {
@@ -401,6 +464,11 @@ try {
             if (!track.scanError.isEmpty()) return;
             const auto *binding = memberships.size() == 1 ? &memberships.front() : nullptr;
             setIdentity(track, capture.recording, binding);
+            if (binding == nullptr) {
+                if (const auto canonical = core.canonical(AliasRelation::SameAs, capture.recording)) {
+                    track.localCatalogue->canonicalRecording = display(canonical->canonical);
+                }
+            }
             QStringList genres = GenreTags::fromMetadata(metadata);
             for (auto &genre : genres) genre = GenreTags::folded(genre);
             QStringList media;
@@ -432,9 +500,35 @@ try {
         if (const auto install = core.installation()) {
             const auto &identity = *result->track.localCatalogue;
             const std::string obsRec = identity.observedRecording.toStdString();
+            const std::string rec = identity.recording.toStdString();
+            const std::string canon = identity.canonicalRecording.toStdString();
             if (!obsRec.empty()) {
                 result->neverRadio = flag(core, *install, obsRec, RadioAnnotation::NeverRadio);
                 result->noLearn = flag(core, *install, obsRec, RadioAnnotation::NoLearn);
+            }
+            result->canonicalNeverRadio = result->neverRadio;
+            result->canonicalNoLearn = result->noLearn;
+            if (!result->canonicalNeverRadio || !result->canonicalNoLearn) {
+                std::set<std::string, std::less<>> subjects;
+                for (const std::string *seed : {&obsRec, &rec, &canon}) {
+                    if (seed->empty()) continue;
+                    subjects.insert(*seed);
+                    if (const auto group = core.canonical(AliasRelation::SameAs, *seed)) {
+                        for (const std::string &member : group->members) {
+                            if (!member.empty()) subjects.insert(member);
+                        }
+                    }
+                }
+                for (const std::string &subj : subjects) {
+                    if (subj == obsRec) continue;
+                    if (!result->canonicalNeverRadio && flag(core, *install, subj, RadioAnnotation::NeverRadio)) {
+                        result->canonicalNeverRadio = true;
+                    }
+                    if (!result->canonicalNoLearn && flag(core, *install, subj, RadioAnnotation::NoLearn)) {
+                        result->canonicalNoLearn = true;
+                    }
+                    if (result->canonicalNeverRadio && result->canonicalNoLearn) break;
+                }
             }
             if (result->track.localFile && !result->track.localFile->id.isEmpty()) {
                 result->contentPin = flag(core, *install, result->track.localFile->id.toStdString(),

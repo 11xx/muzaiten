@@ -1,5 +1,7 @@
 #include "reco/TrackScorer.h"
 
+#include "core/FoldKey.h"
+
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonValue>
@@ -489,8 +491,9 @@ Scored score(const Candidate &candidate, const Affinity &affinity, const SeedCon
     }
 
     // same-artist: a soft nudge away from an artist heard in the rolling window.
+    // Tokenized so multi-artist credits ("A; B", "A feat. B") match component artists.
     // The hard "no same artist within k picks" throttle lives in RadioSession.
-    if (!candidate.artistFolded.isEmpty() && seed.recentArtistsFolded.contains(candidate.artistFolded)) {
+    if (FoldKey::artistsOverlap(candidate.artistFolded, seed.recentArtistsFolded)) {
         pushIfNonZero(scored, QStringLiteral("same-artist"), effectiveWeights.sameArtistPenalty);
     }
 

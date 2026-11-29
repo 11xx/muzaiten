@@ -74,10 +74,10 @@ bool libraryCandidates(const StoreFile &libraryFile, const QString &featuresPath
                     }
                     if (i > 0 && tr.path == packedTracks[i - 1].path) continue;
                     const auto idx = static_cast<std::uint32_t>(i);
-                    bool trackNoLearn = (tr.flags & TrackFlagObservedNoLearn) != 0;
+                    bool trackNoLearn = (tr.flags & TrackFlagNoLearn) != 0;
                     if (hasDelta) {
                         bool never = false, pin = false;
-                        snap.resolveRadioFlags(idx, delta, never, trackNoLearn, pin);
+                        snap.resolveCanonicalRadioFlags(idx, delta, never, trackNoLearn, pin);
                     }
                     if (!trackNoLearn) {
                         rows.push_back(SelectedRadioLibrary::candidateRow(snap, idx, delta));
@@ -90,7 +90,7 @@ bool libraryCandidates(const StoreFile &libraryFile, const QString &featuresPath
                 selectedFeatures = SelectedRadioLibrary::analysis(rawFeatures, *files);
                 rows.reserve(files->size());
                 for (const auto &file : *files) {
-                    if (!file.noLearn) {
+                    if (!file.canonicalNoLearn && !file.noLearn) {
                         rows.push_back(SelectedRadioLibrary::candidateRow(file));
                     }
                 }

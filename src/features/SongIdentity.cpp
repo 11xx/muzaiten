@@ -69,9 +69,11 @@ QHash<QString, QString> resolvedSongKeys(const QList<TrackIdentity> &tracks)
     UnionFind unions(tracks.size());
     QHash<qint64, int> firstByGroup;
     QHash<QString, int> firstByMbid;
+    QHash<QString, int> firstByCanonical;
     QHash<QString, int> firstByFallback;
     firstByGroup.reserve(tracks.size());
     firstByMbid.reserve(tracks.size() / 4);
+    firstByCanonical.reserve(tracks.size());
     firstByFallback.reserve(tracks.size());
 
     QVector<QString> fallbacks(tracks.size());
@@ -82,6 +84,14 @@ QHash<QString, QString> resolvedSongKeys(const QList<TrackIdentity> &tracks)
             const auto it = firstByGroup.constFind(track.contentGroupId);
             if (it == firstByGroup.constEnd()) {
                 firstByGroup.insert(track.contentGroupId, index);
+            } else {
+                unions.unite(*it, index);
+            }
+        }
+        if (!track.canonicalRecording.isEmpty()) {
+            const auto it = firstByCanonical.constFind(track.canonicalRecording);
+            if (it == firstByCanonical.constEnd()) {
+                firstByCanonical.insert(track.canonicalRecording, index);
             } else {
                 unions.unite(*it, index);
             }
@@ -156,6 +166,7 @@ QStringList pathsConnectedToTrack(const QList<TrackIdentity> &tracks, const QStr
 
     QHash<QString, int> indexByPath;
     QHash<qint64, QList<int>> indicesByGroup;
+    QHash<QString, QList<int>> indicesByCanonical;
     QHash<QString, QList<int>> indicesByMbid;
     QHash<QString, QList<int>> indicesByFallback;
     indexByPath.reserve(tracks.size());
@@ -167,6 +178,9 @@ QStringList pathsConnectedToTrack(const QList<TrackIdentity> &tracks, const QStr
         }
         if (track.contentGroupId >= 0) {
             indicesByGroup[track.contentGroupId].push_back(index);
+        }
+        if (!track.canonicalRecording.isEmpty()) {
+            indicesByCanonical[track.canonicalRecording].push_back(index);
         }
         if (!track.mbRecordingId.isEmpty()) {
             indicesByMbid[track.mbRecordingId].push_back(index);
@@ -183,6 +197,7 @@ QStringList pathsConnectedToTrack(const QList<TrackIdentity> &tracks, const QStr
     QVector<int> pending{*target};
     QSet<int> visited{*target};
     QSet<qint64> expandedGroups;
+    QSet<QString> expandedCanonicals;
     QSet<QString> expandedMbids;
     QSet<QString> expandedFallbacks;
     const auto enqueue = [&pending, &visited](const QList<int> &indices) {
@@ -199,6 +214,10 @@ QStringList pathsConnectedToTrack(const QList<TrackIdentity> &tracks, const QStr
         if (track.contentGroupId >= 0 && !expandedGroups.contains(track.contentGroupId)) {
             expandedGroups.insert(track.contentGroupId);
             enqueue(indicesByGroup.value(track.contentGroupId));
+        }
+        if (!track.canonicalRecording.isEmpty() && !expandedCanonicals.contains(track.canonicalRecording)) {
+            expandedCanonicals.insert(track.canonicalRecording);
+            enqueue(indicesByCanonical.value(track.canonicalRecording));
         }
         if (!track.mbRecordingId.isEmpty()) {
             if (!expandedMbids.contains(track.mbRecordingId)) {

@@ -630,6 +630,26 @@ void CatalogueSnapshot::resolveRadioFlags(std::uint32_t index, const CatalogueDe
     }
 }
 
+void CatalogueSnapshot::resolveCanonicalRadioFlags(std::uint32_t index, const CatalogueDelta *delta,
+                                                   bool &neverRadio, bool &noLearn, bool &contentPin) const
+{
+    neverRadio = false;
+    noLearn = false;
+    contentPin = false;
+    if (index >= m_tracks.size()) return;
+    const PackedTrack &tr = m_tracks[index];
+    neverRadio = (tr.flags & TrackFlagNeverRadio) != 0;
+    noLearn = (tr.flags & TrackFlagNoLearn) != 0;
+    contentPin = (tr.flags & TrackFlagContentPin) != 0;
+    if (delta && !delta->isEmpty()) {
+        const auto edit = delta->flagsFor(string(tr.fileId), string(tr.recording),
+                                          string(tr.canonicalRecording), string(tr.observedRecording));
+        if (edit.neverRadio) neverRadio = *edit.neverRadio;
+        if (edit.noLearn) noLearn = *edit.noLearn;
+        if (edit.contentPin) contentPin = *edit.contentPin;
+    }
+}
+
 Artist CatalogueSnapshot::materializeBrowseArtist(std::uint32_t artistIndex) const
 {
     Artist a;

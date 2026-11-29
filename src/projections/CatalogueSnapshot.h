@@ -375,6 +375,11 @@ public:
     Track materializeRadioTrack(std::uint32_t index, const CatalogueDelta *delta = nullptr) const;
     void resolveRadioFlags(std::uint32_t index, const CatalogueDelta *delta,
                            bool &neverRadio, bool &noLearn, bool &contentPin) const;
+    // Resolves NeverRadio / NoLearn across the track's full MDM canonical
+    // recording / SameAs equivalence group (for radio filtering and taste
+    // exclusion), while contentPin stays file-scoped.
+    void resolveCanonicalRadioFlags(std::uint32_t index, const CatalogueDelta *delta,
+                                    bool &neverRadio, bool &noLearn, bool &contentPin) const;
     Artist materializeBrowseArtist(std::uint32_t artistIndex) const;
     Album materializeBrowseAlbum(std::uint32_t albumIndex) const;
 

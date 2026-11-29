@@ -327,6 +327,13 @@ private slots:
     void genreCanonicalStoplistAfterMapping();
     void nonGenrePlaceholdersAreStoplisted();
     void informativeFiltersStoplistedGenres();
+
+    // Multi-artist tokenization, unified album cap, smooth Boltzmann exploration & batch scoring
+    void foldKeyArtistTokensHandlesMultiArtistFeaturedAndBands();
+    void radioSessionThrottlesMultiArtistTokens();
+    void radioSessionUnifiesAlbumGroupCapWithReleaseGroupMbid();
+    void radioSessionBoltzmannExplorationScalesWindowAndSpread();
+    void radioSessionPermanentAnchorBatchScoringMatchesSinglePicksAcrossDecay();
 };
 
 // ---- FoldKey ---------------------------------------------------------------
@@ -4597,6 +4604,224 @@ void RadioTest::informativeFiltersStoplistedGenres()
     QVERIFY(GenreTags::informative({QStringLiteral("other")}).isEmpty());
 
     QVERIFY(GenreTags::informative({}).isEmpty());
+}
+
+void RadioTest::foldKeyArtistTokensHandlesMultiArtistFeaturedAndBands()
+{
+    QCOMPARE(FoldKey::artistTokens(QStringLiteral("Daft Punk; Pharrell Williams")),
+             QStringList({QStringLiteral("daft punk"), QStringLiteral("pharrell williams")}));
+    QCOMPARE(FoldKey::artistTokens(QStringLiteral("The Weeknd feat. Daft Punk")),
+             QStringList({QStringLiteral("the weeknd"), QStringLiteral("daft punk")}));
+    QCOMPARE(FoldKey::artistTokens(QStringLiteral("Miles Davis (ft. John Coltrane)")),
+             QStringList({QStringLiteral("miles davis"), QStringLiteral("john coltrane")}));
+    QCOMPARE(FoldKey::artistTokens(QStringLiteral("Simon & Garfunkel")),
+             QStringList({QStringLiteral("simon & garfunkel")}));
+    QCOMPARE(FoldKey::artistTokens(QStringLiteral("Crosby, Stills & Nash")),
+             QStringList({QStringLiteral("crosby, stills & nash")}));
+
+    const QSet<QString> recent{QStringLiteral("daft punk")};
+    QVERIFY(FoldKey::artistsOverlap(QStringLiteral("Daft Punk; Pharrell Williams"), recent));
+    QVERIFY(FoldKey::artistsOverlap(QStringLiteral("The Weeknd feat. Daft Punk"), recent));
+    QVERIFY(!FoldKey::artistsOverlap(QStringLiteral("Pharrell Williams"), recent));
+}
+
+void RadioTest::radioSessionThrottlesMultiArtistTokens()
+{
+    const auto makeCand = [](const QString &path, const QString &artist, const QString &album) {
+        TrackScorer::Candidate c;
+        c.path = path;
+        c.songKey = QStringLiteral("song:") + path;
+        c.artistFolded = FoldKey::fold(artist);
+        c.albumKey = FoldKey::albumKey(artist, album);
+        c.genresFolded = {QStringLiteral("electronic")};
+        c.effectiveRating0To100 = 80;
+        return c;
+    };
+
+    const TrackScorer::Candidate seed = makeCand(
+        QStringLiteral("/seed.flac"), QStringLiteral("Artist A; Artist B"), QStringLiteral("Collab"));
+    const QVector<TrackScorer::Candidate> pool{
+        makeCand(QStringLiteral("/solo-a.flac"), QStringLiteral("Artist A"), QStringLiteral("A1")),
+        makeCand(QStringLiteral("/solo-b.flac"), QStringLiteral("Artist B"), QStringLiteral("B1")),
+        makeCand(QStringLiteral("/feat-b.flac"), QStringLiteral("Artist C feat. Artist B"), QStringLiteral("C1")),
+        makeCand(QStringLiteral("/other.flac"), QStringLiteral("Artist D"), QStringLiteral("D1")),
+    };
+    const QHash<QString, double> idf{{QStringLiteral("electronic"), 2.0}};
+    QRandomGenerator rng(77);
+    RadioSession session(pool, {}, idf, seed, /*exploration=*/0, 1'700'000'000, &rng);
+    const QVector<Track> picks = session.nextTracks(1, {}, [](const QString &path) {
+        Track t;
+        t.path = path;
+        return t;
+    });
+    QCOMPARE(picks.size(), 1);
+    QCOMPARE(picks.first().path, QStringLiteral("/other.flac"));
+}
+
+void RadioTest::radioSessionUnifiesAlbumGroupCapWithReleaseGroupMbid()
+{
+    const QString rg = QStringLiteral("rg-shared-001");
+    const auto makeCand = [&](const QString &path, const QString &artist, const QString &album) {
+        TrackScorer::Candidate c;
+        c.path = path;
+        c.songKey = QStringLiteral("song:") + path;
+        c.artistFolded = FoldKey::fold(artist);
+        c.albumKey = FoldKey::albumGroupKey(rg, artist, album);
+        c.genresFolded = {QStringLiteral("jazz")};
+        c.effectiveRating0To100 = 90;
+        return c;
+    };
+
+    const QVector<TrackScorer::Candidate> pool{
+        makeCand(QStringLiteral("/t1.flac"), QStringLiteral("Artist 1"), QStringLiteral("Album")),
+        makeCand(QStringLiteral("/t2.flac"), QStringLiteral("Artist 2"), QStringLiteral("Album (Deluxe)")),
+        makeCand(QStringLiteral("/t3.flac"), QStringLiteral("Artist 3"), QStringLiteral("Album (Remaster)")),
+    };
+    const QHash<QString, double> idf{{QStringLiteral("jazz"), 2.0}};
+    QRandomGenerator rng(99);
+    RadioSession session(pool, {}, idf, /*exploration=*/0, 1'700'000'000, &rng);
+
+    // Note the seed track with the same releaseGroupId (different album title);
+    // it must share the rg: bucket so only 1 additional pool track is allowed before kAlbumCap=2.
+    Track seedTrack;
+    seedTrack.path = QStringLiteral("/seed-rg.flac");
+    seedTrack.artistName = QStringLiteral("Artist 0");
+    seedTrack.albumArtistName = QStringLiteral("Artist 0");
+    seedTrack.albumTitle = QStringLiteral("Original Pressing");
+    seedTrack.musicBrainz.releaseGroupId = rg;
+    session.notePlayed(seedTrack);
+
+    const QVector<Track> picks = session.nextTracks(3, {}, [](const QString &path) {
+        Track t;
+        t.path = path;
+        return t;
+    });
+    QCOMPARE(picks.size(), 1);
+}
+
+void RadioTest::radioSessionBoltzmannExplorationScalesWindowAndSpread()
+{
+    QVector<TrackScorer::Candidate> pool;
+    pool.reserve(30);
+    for (int i = 0; i < 30; ++i) {
+        TrackScorer::Candidate c;
+        c.path = QStringLiteral("/cand-%1.flac").arg(i, 2, 10, QLatin1Char('0'));
+        c.songKey = QStringLiteral("song-%1").arg(i);
+        c.artistFolded = QStringLiteral("artist-%1").arg(i);
+        c.albumKey = QStringLiteral("album-%1").arg(i);
+        c.genresFolded = {QStringLiteral("ambient")};
+        // Descending ratings so index 0..2 are top-ranked and 15..24 are lower-ranked.
+        c.effectiveRating0To100 = 100 - i * 3;
+        pool.push_back(c);
+    }
+    const QHash<QString, double> idf{{QStringLiteral("ambient"), 2.0}};
+
+    QSet<QString> lowExpPicks;
+    QSet<QString> highExpPicks;
+    for (quint32 seed = 1; seed <= 80; ++seed) {
+        QRandomGenerator rngLow(seed);
+        RadioSession lowSession(pool, {}, idf, /*exploration=*/0, 1'700'000'000, &rngLow);
+        const auto lowPick = lowSession.nextTracks(1, {}, [](const QString &p) {
+            Track t; t.path = p; return t;
+        });
+        QCOMPARE(lowPick.size(), 1);
+        lowExpPicks.insert(lowPick.first().path);
+
+        QRandomGenerator rngHigh(seed);
+        RadioSession highSession(pool, {}, idf, /*exploration=*/100, 1'700'000'000, &rngHigh);
+        const auto highPick = highSession.nextTracks(1, {}, [](const QString &p) {
+            Track t; t.path = p; return t;
+        });
+        QCOMPARE(highPick.size(), 1);
+        highExpPicks.insert(highPick.first().path);
+    }
+    // At exploration=0 (effectiveTopK=3, T=0.15), picks stay strictly within top 3.
+    QVERIFY(lowExpPicks.size() <= 3);
+    for (const QString &p : lowExpPicks) {
+        QVERIFY2(p == QStringLiteral("/cand-00.flac") || p == QStringLiteral("/cand-01.flac")
+                     || p == QStringLiteral("/cand-02.flac"),
+                 qPrintable(p));
+    }
+    // At exploration=100 (effectiveTopK=25, T=2.0), picks explore well beyond top 5.
+    QVERIFY2(highExpPicks.size() >= 10, qPrintable(QString::number(highExpPicks.size())));
+}
+
+void RadioTest::radioSessionPermanentAnchorBatchScoringMatchesSinglePicksAcrossDecay()
+{
+    QVector<TrackScorer::Candidate> pool;
+    QHash<QString, TrackScorer::Affinity> affinities;
+    for (int i = 0; i < 20; ++i) {
+        TrackScorer::Candidate c;
+        c.path = QStringLiteral("/decay-%1.flac").arg(i, 2, 10, QLatin1Char('0'));
+        c.songKey = QStringLiteral("song-%1").arg(i);
+        c.artistFolded = QStringLiteral("artist-%1").arg(i % 7);
+        c.albumKey = QStringLiteral("album-%1").arg(i);
+        c.genresFolded = {QStringLiteral("shoegaze")};
+        c.year = 1990 + (i % 10);
+        c.effectiveRating0To100 = 40 + (i * 3) % 61;
+        c.hasUserRating = (i % 2 == 0);
+        pool.push_back(c);
+
+        TrackScorer::Affinity a;
+        a.playEvents = i % 4;
+        a.listenCount = i % 3;
+        affinities.insert(c.path, a);
+    }
+
+    TrackScorer::Candidate seed;
+    seed.path = QStringLiteral("/seed.flac");
+    seed.songKey = QStringLiteral("song-seed");
+    seed.artistFolded = QStringLiteral("artist-0");
+    seed.albumKey = QStringLiteral("album-seed");
+    seed.genresFolded = {QStringLiteral("shoegaze")};
+    seed.year = 1995;
+
+    TrackScorer::RadioSessionDecay decay;
+    decay.decayStartTrack = 3;
+    decay.decayCurve = 0.0; // linear drop reaching 0 to test component erasure & floor behavior
+    decay.noveltyDecayFloor = 0.0;
+    decay.ratingDecayFloor = 0.0;
+
+    const QHash<QString, double> idf{{QStringLiteral("shoegaze"), 2.5}};
+    const auto resolve = [](const QString &path) {
+        Track t;
+        t.path = path;
+        return t;
+    };
+
+    QRandomGenerator batchRng(20261128);
+    RadioSession batchSession(pool, affinities, idf, seed, /*exploration=*/30, 1'700'000'000,
+                              &batchRng, TrackScorer::defaultWeights(), {}, decay);
+    const QVector<Track> batchPicks = batchSession.nextTracks(8, {}, resolve);
+    QCOMPARE(batchPicks.size(), 8);
+
+    // Reference: step one pick at a time while syncing only the batch-local artist window,
+    // verifying every pick's exact score components match fresh TrackScorer::score().
+    QStringList recentArtists{seed.artistFolded};
+    for (int step = 0; step < batchPicks.size(); ++step) {
+        const QString &pickedPath = batchPicks.at(step).path;
+        const auto candIt = std::find_if(pool.cbegin(), pool.cend(), [&](const auto &c) {
+            return c.path == pickedPath;
+        });
+        QVERIFY(candIt != pool.cend());
+        TrackScorer::SeedContext ctx;
+        ctx.genresFolded = seed.genresFolded;
+        ctx.genreIdf = idf;
+        ctx.year = seed.year;
+        ctx.nowSecs = 1'700'000'000;
+        ctx.exploration0To100 = 30;
+        ctx.sessionTrackNumber = step + 1;
+        ctx.sessionDecay = decay;
+        const TrackScorer::Scored fresh = TrackScorer::score(*candIt, affinities.value(pickedPath), ctx);
+        const auto recorded = batchSession.reasonComponentsFor(pickedPath);
+        QCOMPARE(recorded.size(), fresh.components.size());
+        for (qsizetype ci = 0; ci < recorded.size(); ++ci) {
+            QCOMPARE(recorded.at(ci).name, fresh.components.at(ci).name);
+            QVERIFY(qFuzzyCompare(recorded.at(ci).value + 1.0, fresh.components.at(ci).value + 1.0));
+        }
+        recentArtists.push_back(candIt->artistFolded);
+        while (recentArtists.size() > 3) recentArtists.removeFirst();
+    }
 }
 
 QTEST_GUILESS_MAIN(RadioTest)

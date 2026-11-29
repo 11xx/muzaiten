@@ -458,6 +458,63 @@ private slots:
                 << "fuzzy=" << fuzzyMs << "ms";
         QVERIFY2(openUs < 50000, "Warm mmap open should be well under 50 ms");
     }
+
+    void canonicalRadioFlagsPropagateWhileObservedStaysPerFile()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString idxPath = dir.filePath(QStringLiteral("canon-flags.idx"));
+
+        CatalogueBuildInput input;
+        input.catalogueRevision = 7;
+
+        CatalogueBuildTrack t1 = makeTrack(
+            QStringLiteral("/music/a.flac"), QStringLiteral("Song A"), QStringLiteral("Artist"),
+            QStringLiteral("Artist"), QStringLiteral("Album"), QStringLiteral("2020"),
+            QStringLiteral("flac"), 80, 200000, 44100, 900, 2, {}, {},
+            QStringLiteral("recording_a"), QStringLiteral("recording_canon"), QStringLiteral("recording_a"));
+        t1.neverRadio = true;
+        t1.observedNeverRadio = true;
+
+        // SameAs peer: canonical flag is true, observed flag stays false.
+        CatalogueBuildTrack t2 = makeTrack(
+            QStringLiteral("/music/b.flac"), QStringLiteral("Song A (Remaster)"), QStringLiteral("Artist"),
+            QStringLiteral("Artist"), QStringLiteral("Album Deluxe"), QStringLiteral("2024"),
+            QStringLiteral("flac"), 80, 200000, 44100, 900, 2, {}, {},
+            QStringLiteral("recording_b"), QStringLiteral("recording_canon"), QStringLiteral("recording_b"));
+        t2.neverRadio = true;
+        t2.observedNeverRadio = false;
+        t2.noLearn = true;
+        t2.observedNoLearn = true;
+
+        input.tracks.push_back(std::move(t1));
+        input.tracks.push_back(std::move(t2));
+
+        QString err;
+        QVERIFY2(writeCatalogueProjection(idxPath, "canon-flags-1", input, {}, &err), qPrintable(err));
+        auto snap = CatalogueSnapshot::open(idxPath, "canon-flags-1");
+        QVERIFY(snap != nullptr);
+
+        const auto idxA = snap->findFirstTrackByPath("/music/a.flac");
+        const auto idxB = snap->findFirstTrackByPath("/music/b.flac");
+        QVERIFY(idxA.has_value() && idxB.has_value());
+
+        bool obsNever = false, obsNoLearn = false, pin = false;
+        bool canonNever = false, canonNoLearn = false;
+        snap->resolveRadioFlags(*idxB, nullptr, obsNever, obsNoLearn, pin);
+        snap->resolveCanonicalRadioFlags(*idxB, nullptr, canonNever, canonNoLearn, pin);
+        QVERIFY(!obsNever);
+        QVERIFY(obsNoLearn);
+        QVERIFY(canonNever);
+        QVERIFY(canonNoLearn);
+
+        snap->resolveRadioFlags(*idxA, nullptr, obsNever, obsNoLearn, pin);
+        snap->resolveCanonicalRadioFlags(*idxA, nullptr, canonNever, canonNoLearn, pin);
+        QVERIFY(obsNever);
+        QVERIFY(!obsNoLearn);
+        QVERIFY(canonNever);
+        QVERIFY(!canonNoLearn);
+    }
 };
 
 QTEST_GUILESS_MAIN(TestCatalogueProjection)
