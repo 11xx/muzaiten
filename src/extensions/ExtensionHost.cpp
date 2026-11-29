@@ -643,6 +643,7 @@ public:
         }
         entry->leases.insert(lease.leaseId, lease);
         entry->idleSince = now();
+        syncMaintenanceTimer();
         return true;
     }
     void sendLeaseRelease(Entry &entry, const MediaLease &lease)
@@ -688,6 +689,7 @@ public:
             sendLeaseRelease(*entry, lease);
             entry->idleSince = now();
         }
+        syncMaintenanceTimer();
     }
     Async::RequestId checkLease(const MediaLease &lease, MediaResolver::CheckDone done)
     {

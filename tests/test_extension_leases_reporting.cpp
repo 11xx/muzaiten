@@ -484,6 +484,8 @@ private slots:
     void lateResolveReservesReleaseAtProcessLimit();
     void nativeAdvanceRequiresDurableStart();
     void nativeLoopbackDeliveryRefusesRedirects();
+    void activeLoopbackLeaseSurvivesIdleTimeout();
+    void loopbackGatewayRangeSeeking();
     void nativeShutdownCorrelatesAcceptedHistory();
     void selectedHistoryRecoversCommittedSessionCorrelation();
     void selectedHistoryOwnsTheListen_data();
@@ -1354,6 +1356,127 @@ void ExtensionLeasesReportingTest::nativeLoopbackDeliveryRefusesRedirects()
     player.playAt(0);
     QTRY_VERIFY(!errors.isEmpty());
     QVERIFY(redirects >= 1);
+    QCOMPARE(prohibited.size(), 0);
+}
+
+void ExtensionLeasesReportingTest::activeLoopbackLeaseSurvivesIdleTimeout()
+{
+    const auto id = u"example.loopback-idle"_s;
+    HostFixture fx;
+    fx.timing.maintenanceMs = 25;
+    fx.timing.idleMs = 180;
+    QVERIFY(fx.addE1b(id));
+    QVERIFY(fx.start());
+    QVERIFY(fx.enableAndConnect(id, {u"connections"_s, u"lease"_s}));
+
+    auto *backend = new FakeBackend;
+    PlayerCore player(backend);
+    player.setMediaResolver(&fx.host->resolver());
+    connect(&player, &PlayerCore::playbackSessionEvent, fx.host.get(), &ExtensionHost::recordSessionEvent);
+
+    player.resetQueue({makeExtTrack(id, u"track-gateway"_s)});
+    player.playAt(0);
+    QVERIFY(QTest::qWaitFor([&] { return backend->state() == PlaybackBackend::State::Playing; }, 5000));
+    QCOMPARE(player.activeSource().deliveryKind, u"loopback-gateway"_s);
+    QVERIFY(player.activeSource().lease.valid());
+
+    // Pause and wait beyond idleMs: active lease must keep the loopback gateway process alive.
+    player.togglePlayPause();
+    QCOMPARE(backend->state(), PlaybackBackend::State::Paused);
+    QTest::qWait(420);
+    QCOMPARE(fx.status(id)->state, ExtensionStatus::State::Ready);
+
+    // Stopping releases the lease and allows the idle timer to reclaim the extension cleanly.
+    player.stop();
+    QVERIFY(QTest::qWaitFor([&] { return fx.status(id)->state == ExtensionStatus::State::Stopped; }, 5000));
+}
+
+void ExtensionLeasesReportingTest::loopbackGatewayRangeSeeking()
+{
+    const auto id = u"example.loopback-range"_s;
+    HostFixture fx;
+    QVERIFY(fx.addE1b(id));
+    QVERIFY(fx.start());
+    QVERIFY(fx.enableAndConnect(id, {u"connections"_s, u"lease"_s}));
+    const auto wav = readRawFile(QDir(fx.paths.dataRoot).filePath(id + u"/fixture.wav"_s));
+    QVERIFY(wav.size() > 64);
+
+    QTcpServer origin, decoy;
+    QVERIFY(origin.listen(QHostAddress::LocalHost));
+    QVERIFY(decoy.listen(QHostAddress::LocalHost));
+    int requests = 0;
+    int rangeRequests = 0;
+    connect(&origin, &QTcpServer::newConnection, this, [&] {
+        auto *socket = origin.nextPendingConnection();
+        connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+        connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+            if (socket->bytesAvailable() < 4 || !socket->peek(8192).contains("\r\n\r\n")) return;
+            const auto request = socket->readAll();
+            ++requests;
+            const qsizetype total = wav.size();
+            qsizetype start = 0;
+            qsizetype end = total - 1;
+            bool partial = false;
+            const auto lines = request.split('\n');
+            for (const auto &rawLine : lines) {
+                const auto line = rawLine.trimmed();
+                if (line.toLower().startsWith("range: bytes=")) {
+                    const auto spec = line.mid(13);
+                    const auto dash = spec.indexOf('-');
+                    if (dash >= 0) {
+                        bool okStart = false;
+                        const qsizetype parsedStart = spec.left(dash).toLongLong(&okStart);
+                        if (okStart && parsedStart >= 0 && parsedStart < total) {
+                            start = parsedStart;
+                            const auto endPart = spec.mid(dash + 1);
+                            bool okEnd = false;
+                            const qsizetype parsedEnd = endPart.toLongLong(&okEnd);
+                            if (okEnd && parsedEnd >= start && parsedEnd < total) end = parsedEnd;
+                            partial = true;
+                            ++rangeRequests;
+                        }
+                    }
+                }
+            }
+            const QByteArray slice = wav.mid(start, end - start + 1);
+            if (partial) {
+                socket->write("HTTP/1.1 206 Partial Content\r\nConnection: close\r\nAccept-Ranges: bytes\r\n"
+                              "Content-Type: audio/wav\r\nContent-Range: bytes "
+                              + QByteArray::number(start) + "-" + QByteArray::number(end) + "/"
+                              + QByteArray::number(total) + "\r\nContent-Length: "
+                              + QByteArray::number(slice.size()) + "\r\n\r\n" + slice);
+            } else {
+                socket->write("HTTP/1.1 200 OK\r\nConnection: close\r\nAccept-Ranges: bytes\r\n"
+                              "Content-Type: audio/wav\r\nContent-Length: "
+                              + QByteArray::number(slice.size()) + "\r\n\r\n" + slice);
+            }
+            socket->disconnectFromHost();
+        });
+    });
+
+    QVERIFY(touchFile(QDir(fx.stateDir(id)).filePath(u"fixture-http"_s), QByteArray::number(origin.serverPort())));
+    const auto originalProxy = qgetenv("http_proxy");
+    const auto restore = qScopeGuard([&] {
+        if (originalProxy.isNull()) qunsetenv("http_proxy");
+        else qputenv("http_proxy", originalProxy);
+    });
+    qputenv("http_proxy", "http://127.0.0.1:" + QByteArray::number(decoy.serverPort()));
+    QSignalSpy prohibited(&decoy, &QTcpServer::newConnection);
+
+    auto *backend = new GStreamerPlaybackBackend;
+    PlayerCore player(backend);
+    player.setMediaResolver(&fx.host->resolver());
+    connect(&player, &PlayerCore::playbackSessionEvent, fx.host.get(), &ExtensionHost::recordSessionEvent);
+    QSignalSpy errors(backend, &PlaybackBackend::errorOccurred);
+    QSignalSpy finished(backend, &PlaybackBackend::finished);
+
+    player.resetQueue({makeExtTrack(id, u"native-http"_s)});
+    player.playAt(0);
+    QVERIFY(QTest::qWaitFor([&] { return backend->state() == PlaybackBackend::State::Playing; }, 5000));
+    player.seekTo(50);
+    QTRY_COMPARE(finished.size(), 1);
+    QCOMPARE(errors.size(), 0);
+    QVERIFY(requests >= 1);
     QCOMPARE(prohibited.size(), 0);
 }
 
