@@ -91,6 +91,14 @@ PlayerSnapshot SnapshotPublisher::snapshot() const
     result.queue.sourcePlaylistId = session->sourcePlaylistId();
     result.queue.sourcePlaylistCoreId = session->sourcePlaylistCoreId();
     result.queue.sourceName = session->sourceName();
+    result.queue.playlistLiveMirror = session->playlistSyncMode() == PlaylistSyncMode::LiveMirror;
+    if (result.queue.sourceKind == QStringLiteral("playlist")) {
+        const auto diff = session->currentPlaylistDiff(/*includeEphemeral=*/false);
+        result.queue.playlistDiffAdded = diff.addedCount;
+        result.queue.playlistDiffRemoved = diff.removedCount;
+        result.queue.playlistDiffMoved = diff.movedCount;
+        result.queue.playlistDiffEphemeral = diff.ephemeralCount;
+    }
     result.currentTrack = player->currentTrack();
     result.playbackArtwork = m_core.extensionHost()->playbackArtwork();
     result.currentTrackSerial = m_currentTrackSerial;

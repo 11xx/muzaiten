@@ -543,6 +543,7 @@ private slots:
             QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
             [[maybe_unused]] AppCore &core = coreRuntime.core();
             core.player()->resetQueue(tracks.mid(0, 2), 0);
+            core.queueSession()->setPlaylistSyncMode(PlaylistSyncMode::LiveMirror);
             core.queueSession()->setQueueIdentity(QStringLiteral("queue:playlist"), QStringLiteral("playlist"),
                                                   core.playlistDatabase()->createPlaylist(QStringLiteral("Source")),
                                                   QStringLiteral("Source"));

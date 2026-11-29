@@ -30,6 +30,11 @@ struct QueueSnapshot {
     qint64 sourcePlaylistId = 0;
     QString sourcePlaylistCoreId;
     QString sourceName;
+    bool playlistLiveMirror = false;
+    int playlistDiffAdded = 0;
+    int playlistDiffRemoved = 0;
+    int playlistDiffMoved = 0;
+    int playlistDiffEphemeral = 0;
 };
 
 struct PlayerSnapshot {

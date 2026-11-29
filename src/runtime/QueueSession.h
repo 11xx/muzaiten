@@ -7,6 +7,7 @@
 #include <QSet>
 #include <QStringList>
 #include <QVector>
+#include "core/QueuePlaylistDiff.h"
 #include "domain/DomainCommands.h"
 
 namespace muzaiten::domain { class DomainCoordinator; }
@@ -35,6 +36,20 @@ public:
     QString sourceName() const { return m_queueSourceName; }
     void setQueueIdentity(const QString &id, const QString &kind = QStringLiteral("queue"),
                           qint64 playlistId = 0, const QString &name = {}, const QString &coreId = {});
+    void setBasePlaylistTracks(const QVector<Track> &tracks);
+    const QVector<Track> &basePlaylistTracks() const { return m_basePlaylistTracks; }
+    const QSet<QString> &ephemeralOccurrenceIds() const { return m_ephemeralOccurrenceIds; }
+    struct PlaylistRevision {
+        QString label;
+        QVector<Track> tracks;
+    };
+    const QVector<PlaylistRevision> &playlistRevisions() const { return m_playlistRevisions; }
+    PlaylistSyncMode playlistSyncMode() const { return m_playlistSyncMode; }
+    void setPlaylistSyncMode(PlaylistSyncMode mode);
+    QueuePlaylistDiffResult currentPlaylistDiff(bool includeEphemeral = false) const;
+    bool applyTracksToBackingPlaylist(const QVector<Track> &targetTracks, const QString &revisionLabel = {});
+    bool forkQueueAsNewPlaylist(const QString &name, const QVector<Track> &tracks);
+    void resetQueueToBasePlaylist();
     void setPlaylistMirrorSuppressed(bool suppressed) { m_suppressPlaylistMirror = suppressed; }
     void loadQueueState();
     void saveQueueState();
@@ -106,6 +121,11 @@ private:
     bool m_coreSnapshotRefreshPending = false;
     bool m_restored = false;
     bool m_suppressPlaylistMirror = false;
+    PlaylistSyncMode m_playlistSyncMode = PlaylistSyncMode::Staged;
+    QVector<Track> m_basePlaylistTracks;
+    QSet<QString> m_ephemeralOccurrenceIds;
+    QStringList m_pendingEphemeralPaths;
+    QVector<PlaylistRevision> m_playlistRevisions;
     // Empty until the first successful load or admitted structural save.
     QByteArray m_savedStructureFingerprint;
 };

@@ -19,7 +19,12 @@ QueueSnapshotStore::QueueSnapshotStore(CoreClient &client, SettingsMirror &state
             const auto &queue = snapshot.queue;
             if (previous.id == queue.id && previous.sourceKind == queue.sourceKind
                 && previous.sourcePlaylistId == queue.sourcePlaylistId
-                && previous.sourcePlaylistCoreId == queue.sourcePlaylistCoreId && previous.sourceName == queue.sourceName) return;
+                && previous.sourcePlaylistCoreId == queue.sourcePlaylistCoreId && previous.sourceName == queue.sourceName
+                && previous.playlistLiveMirror == queue.playlistLiveMirror
+                && previous.playlistDiffAdded == queue.playlistDiffAdded
+                && previous.playlistDiffRemoved == queue.playlistDiffRemoved
+                && previous.playlistDiffMoved == queue.playlistDiffMoved
+                && previous.playlistDiffEphemeral == queue.playlistDiffEphemeral) return;
             previous = queue;
             emit sourceChanged();
         });
@@ -34,10 +39,27 @@ QString QueueSnapshotStore::sourceKind() const { return m_client.snapshot().queu
 qint64 QueueSnapshotStore::sourcePlaylistId() const { return m_client.snapshot().queue.sourcePlaylistId; }
 QString QueueSnapshotStore::sourcePlaylistCoreId() const { return m_client.snapshot().queue.sourcePlaylistCoreId; }
 QString QueueSnapshotStore::sourceName() const { return m_client.snapshot().queue.sourceName; }
+bool QueueSnapshotStore::playlistLiveMirror() const { return m_client.snapshot().queue.playlistLiveMirror; }
+int QueueSnapshotStore::playlistDiffAdded() const { return m_client.snapshot().queue.playlistDiffAdded; }
+int QueueSnapshotStore::playlistDiffRemoved() const { return m_client.snapshot().queue.playlistDiffRemoved; }
+int QueueSnapshotStore::playlistDiffMoved() const { return m_client.snapshot().queue.playlistDiffMoved; }
+int QueueSnapshotStore::playlistDiffEphemeral() const { return m_client.snapshot().queue.playlistDiffEphemeral; }
 void QueueSnapshotStore::setQueueIdentity(const QString &id, const QString &kind, qint64 playlistId, const QString &name, const QString &coreId)
 {
     m_client.post([id, kind, playlistId, name, coreId](AppCore &core) {
         core.queueSession()->setQueueIdentity(id, kind, playlistId, name, coreId);
+    });
+}
+void QueueSnapshotStore::setBasePlaylistTracks(const QVector<Track> &tracks)
+{
+    m_client.post([tracks](AppCore &core) {
+        core.queueSession()->setBasePlaylistTracks(tracks);
+    });
+}
+void QueueSnapshotStore::setPlaylistLiveMirror(bool enabled)
+{
+    m_client.post([enabled](AppCore &core) {
+        core.queueSession()->setPlaylistSyncMode(enabled ? PlaylistSyncMode::LiveMirror : PlaylistSyncMode::Staged);
     });
 }
 void QueueSnapshotStore::setPlaylistMirrorSuppressed(bool suppressed)

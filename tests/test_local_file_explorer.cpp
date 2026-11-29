@@ -4192,6 +4192,7 @@ void LocalFileExplorerTest::sharingPrivacyOccurrenceExtensions()
         extTrack.sourceAttribution = u"secret-provider-attribution"_s;
 
         desktop.client()->post([playlistId, localTrack, extTrack](AppCore &runtime) {
+            runtime.queueSession()->setPlaylistSyncMode(PlaylistSyncMode::LiveMirror);
             runtime.queueSession()->setQueueIdentity(u"mirror-q"_s, u"playlist"_s, 1, u"Privacy List"_s, playlistId);
             runtime.player()->appendTracks({localTrack, extTrack});
         });

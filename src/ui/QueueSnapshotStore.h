@@ -22,8 +22,15 @@ public:
     qint64 sourcePlaylistId() const;
     QString sourcePlaylistCoreId() const;
     QString sourceName() const;
+    bool playlistLiveMirror() const;
+    int playlistDiffAdded() const;
+    int playlistDiffRemoved() const;
+    int playlistDiffMoved() const;
+    int playlistDiffEphemeral() const;
     void setQueueIdentity(const QString &id, const QString &kind = QStringLiteral("queue"),
                           qint64 playlistId = 0, const QString &name = {}, const QString &coreId = {});
+    void setBasePlaylistTracks(const QVector<Track> &tracks);
+    void setPlaylistLiveMirror(bool enabled);
     void setPlaylistMirrorSuppressed(bool suppressed);
     void saveQueueState();
     void scheduleQueueStateSave(bool immediate = false);

@@ -12,6 +12,10 @@
 
 class QueueStore;
 class QueueTable;
+class QCheckBox;
+class QLabel;
+class QPushButton;
+class QWidget;
 
 class QueueScreen final : public QWidget {
     Q_OBJECT
@@ -37,9 +41,14 @@ public:
     void followCurrentPlaying();
     void selectForDemo(const QString &query);
     void setQueueIsPlaylistSourced(bool sourced);
+    void setPlaylistDiffStatus(bool playlistSourced, const QString &playlistName,
+                               int added, int removed, int moved, int ephemeral,
+                               bool liveMirror);
     void setRadioActive(bool active);
 
 signals:
+    void reviewPlaylistDiffRequested();
+    void playlistLiveMirrorToggled(bool enabled);
     void queueCommandRequested(CoreCommand command);
     void queueTrackActivated(int index);
     void queueTrackRatingChanged(const Track &track, int rating0To100);
@@ -62,5 +71,9 @@ signals:
     void annotationRetryRequested();
 
 private:
+    QWidget *m_playlistDiffBar = nullptr;
+    QLabel *m_playlistDiffLabel = nullptr;
+    QPushButton *m_reviewDiffButton = nullptr;
+    QCheckBox *m_liveMirrorCheck = nullptr;
     QueueTable *m_table = nullptr;
 };

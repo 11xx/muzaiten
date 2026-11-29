@@ -313,6 +313,7 @@ private:
     void enqueueTracksFromMenu(const QVector<Track> &tracks, QueueAddMode mode, bool temporary);
     bool queueIsPlaylistSourced() const;
     void unlinkQueueFromPlaylist();
+    void openQueuePlaylistDiffDialog();
     PlaylistMirrorChoice promptPlaylistMirror(int trackCount);
     void moveQueueRows(const QVector<int> &rows, int destinationRow);
     void removeQueueRows(const QVector<int> &rows);

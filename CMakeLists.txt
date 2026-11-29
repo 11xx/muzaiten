@@ -221,6 +221,7 @@ set(MUZAITEN_SOURCES
     src/core/MusicSort.cpp
     src/core/Rating.cpp
     src/core/FileRatingObservation.cpp
+    src/core/QueuePlaylistDiff.cpp
     src/core/TrackDisplay.cpp
     src/projections/MappedProjection.cpp
     src/projections/FeaturesProjection.cpp
@@ -370,6 +371,7 @@ set(MUZAITEN_SOURCES
     src/ui/RadioCustomizationDialog.cpp
     src/ui/PlaylistAddDialog.cpp
     src/ui/PlaylistImportDialog.cpp
+    src/ui/QueuePlaylistDiffDialog.cpp
     src/ui/PlaylistView.cpp
     src/ui/QueueKeybindings.cpp
     src/ui/QueueScreen.cpp
@@ -539,6 +541,7 @@ set(MUZAITEN_HEADERS
     src/ui/HeaderLabelStyle.h
     src/ui/PanelBorderStyle.h
     src/ui/PlaylistImportDialog.h
+    src/ui/QueuePlaylistDiffDialog.h
     src/ui/PlaylistView.h
     src/ui/QueueKeybindings.h
     src/ui/QueueScreen.h
@@ -580,6 +583,7 @@ set(MUZAITEN_CORE_SOURCES
     src/core/MusicSort.cpp
     src/core/Rating.cpp
     src/core/FileRatingObservation.cpp
+    src/core/QueuePlaylistDiff.cpp
     src/core/TrackDisplay.cpp
     src/projections/MappedProjection.cpp
     src/fs/FilePublish.cpp
@@ -811,6 +815,7 @@ set(MUZAITEN_UI_DIALOG_SOURCES
     src/ui/PlaybackResumeDialog.cpp
     src/ui/PlaylistAddDialog.cpp
     src/ui/PlaylistImportDialog.cpp
+    src/ui/QueuePlaylistDiffDialog.cpp
     src/ui/RankingDialog.cpp
     src/ui/SemanticSearchDialog.cpp
     src/ui/SourceDirectoriesDialog.cpp

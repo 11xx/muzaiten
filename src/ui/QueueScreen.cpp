@@ -2,6 +2,11 @@
 
 #include "ui/QueueTable.h"
 
+#include <QCheckBox>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QPushButton>
+#include <QSignalBlocker>
 #include <QVBoxLayout>
 
 #include <utility>
@@ -11,7 +16,25 @@ QueueScreen::QueueScreen(QWidget *parent)
 {
     auto *layout = new QVBoxLayout(this);
     layout->setContentsMargins(6, 6, 6, 6);
-    layout->setSpacing(0);
+    layout->setSpacing(4);
+
+    m_playlistDiffBar = new QWidget(this);
+    m_playlistDiffBar->setObjectName(QStringLiteral("QueuePlaylistDiffBar"));
+    auto *diffLayout = new QHBoxLayout(m_playlistDiffBar);
+    diffLayout->setContentsMargins(6, 2, 6, 2);
+    diffLayout->setSpacing(8);
+    m_playlistDiffLabel = new QLabel(m_playlistDiffBar);
+    diffLayout->addWidget(m_playlistDiffLabel, 1);
+    m_reviewDiffButton = new QPushButton(QStringLiteral("Review Diff…"), m_playlistDiffBar);
+    diffLayout->addWidget(m_reviewDiffButton);
+    m_liveMirrorCheck = new QCheckBox(QStringLiteral("Live Mirror"), m_playlistDiffBar);
+    m_liveMirrorCheck->setToolTip(QStringLiteral("Automatically sync queue edits back to the backing playlist"));
+    diffLayout->addWidget(m_liveMirrorCheck);
+    m_playlistDiffBar->setVisible(false);
+    layout->addWidget(m_playlistDiffBar);
+
+    connect(m_reviewDiffButton, &QPushButton::clicked, this, &QueueScreen::reviewPlaylistDiffRequested);
+    connect(m_liveMirrorCheck, &QCheckBox::toggled, this, &QueueScreen::playlistLiveMirrorToggled);
 
     m_table = new QueueTable(QueueTablePreset::FullScreen, this);
     m_table->setTableBorders(panelAllBorders());
@@ -128,6 +151,42 @@ void QueueScreen::selectForDemo(const QString &query)
 void QueueScreen::setQueueIsPlaylistSourced(bool sourced)
 {
     m_table->setQueueIsPlaylistSourced(sourced);
+    if (!sourced && m_playlistDiffBar != nullptr) {
+        m_playlistDiffBar->setVisible(false);
+    }
+}
+
+void QueueScreen::setPlaylistDiffStatus(bool playlistSourced, const QString &playlistName,
+                                        int added, int removed, int moved, int ephemeral,
+                                        bool liveMirror)
+{
+    m_table->setQueueIsPlaylistSourced(playlistSourced);
+    if (m_playlistDiffBar == nullptr) {
+        return;
+    }
+    const bool hasDiff = added > 0 || removed > 0 || moved > 0;
+    if (!playlistSourced || (!hasDiff && ephemeral == 0 && !liveMirror)) {
+        m_playlistDiffBar->setVisible(false);
+        return;
+    }
+    QStringList parts;
+    if (added > 0) parts << QStringLiteral("+%1").arg(added);
+    if (removed > 0) parts << QStringLiteral("-%1").arg(removed);
+    if (moved > 0) parts << QStringLiteral("↕%1").arg(moved);
+    const QString labelName = playlistName.isEmpty() ? QStringLiteral("Playlist") : playlistName;
+    if (!parts.isEmpty()) {
+        m_playlistDiffLabel->setText(QStringLiteral("%1: %2").arg(labelName, parts.join(QLatin1Char(' '))));
+    } else if (ephemeral > 0) {
+        m_playlistDiffLabel->setText(QStringLiteral("%1: in sync (%2 temporary detour%3)")
+                                         .arg(labelName)
+                                         .arg(ephemeral)
+                                         .arg(ephemeral == 1 ? QString() : QStringLiteral("s")));
+    } else {
+        m_playlistDiffLabel->setText(QStringLiteral("%1: live mirror active").arg(labelName));
+    }
+    const QSignalBlocker blocker(m_liveMirrorCheck);
+    m_liveMirrorCheck->setChecked(liveMirror);
+    m_playlistDiffBar->setVisible(true);
 }
 
 void QueueScreen::setRadioActive(bool active)

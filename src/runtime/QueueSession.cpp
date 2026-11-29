@@ -907,9 +907,34 @@ QueueSession::QueueSession(PlayerCore &player, Database &database, PlaylistDatab
         connect(qApp, &QCoreApplication::aboutToQuit, this, &QueueSession::saveQueueState);
     connect(&m_player, &PlayerCore::queueChanged, this, &QueueSession::syncQueueIdentity);
     connect(&m_player, &PlayerCore::queueReset, this, &QueueSession::syncQueueIdentity);
+    m_playlistSyncMode = m_state.setting(QStringLiteral("queue.playlistSyncMode")).trimmed() == QStringLiteral("live-mirror")
+        ? PlaylistSyncMode::LiveMirror
+        : PlaylistSyncMode::Staged;
     connect(&m_player, &PlayerCore::currentIndexChanged, this, [this]() { scheduleQueueStateSave(); });
     connect(&m_player, &PlayerCore::playNextRangeChanged, this, [this]() { scheduleQueueStateSave(); });
     connect(&m_player, &PlayerCore::queueTracksChanged, this, [this]() { scheduleQueueStateSave(); });
+    connect(&m_player, &PlayerCore::queueChanged, this, [this]() {
+        if (!m_pendingEphemeralPaths.isEmpty()) {
+            const auto &q = m_player.queue();
+            for (const QString &path : m_pendingEphemeralPaths) {
+                for (int i = static_cast<int>(q.size()) - 1; i >= 0; --i) {
+                    if (q.at(i).path == path && !q.at(i).queueOccurrenceId.isEmpty()
+                        && !m_ephemeralOccurrenceIds.contains(q.at(i).queueOccurrenceId)) {
+                        m_ephemeralOccurrenceIds.insert(q.at(i).queueOccurrenceId);
+                        break;
+                    }
+                }
+            }
+            m_pendingEphemeralPaths.clear();
+        }
+        if (!m_ephemeralOccurrenceIds.isEmpty()) {
+            QSet<QString> liveIds;
+            for (const Track &t : m_player.queue()) {
+                if (!t.queueOccurrenceId.isEmpty()) liveIds.insert(t.queueOccurrenceId);
+            }
+            m_ephemeralOccurrenceIds.intersect(liveIds);
+        }
+    });
     connect(&m_player, &PlayerCore::aboutToAddTracks, this, &QueueSession::prepareQueueForTrackAddition);
     connect(&m_player, &PlayerCore::aboutToInjectLibraryTrack, this, &QueueSession::prepareQueueForLibraryInjection);
     connect(&m_player, &PlayerCore::radioActiveChanged, this, [this](bool active) {
@@ -1735,11 +1760,320 @@ void QueueSession::saveCurrentQueueAs(const QString &name)
 void QueueSession::setQueueIdentity(const QString &id, const QString &kind,
                                           qint64 playlistId, const QString &name, const QString &coreId)
 {
+    const QString normalizedKind = normalizedQueueSourceKind(kind);
+    const qint64 nextPlaylistId = normalizedKind == QStringLiteral("playlist") ? playlistId : 0;
+    const QString nextCoreId = normalizedKind == QStringLiteral("playlist") ? coreId : QString{};
+    const bool playlistTargetChanged = normalizedKind != m_queueSourceKind
+        || nextPlaylistId != m_queueSourcePlaylistId
+        || nextCoreId != m_queueSourcePlaylistCoreId;
     m_queueId = id;
-    m_queueSourceKind = normalizedQueueSourceKind(kind);
-    m_queueSourcePlaylistId = m_queueSourceKind == QStringLiteral("playlist") ? playlistId : 0;
+    m_queueSourceKind = normalizedKind;
+    m_queueSourcePlaylistId = nextPlaylistId;
     m_queueSourceName = name;
-    m_queueSourcePlaylistCoreId = m_queueSourceKind == QStringLiteral("playlist") ? coreId : QString{};
+    m_queueSourcePlaylistCoreId = nextCoreId;
+    if (playlistTargetChanged) {
+        m_ephemeralOccurrenceIds.clear();
+        m_pendingEphemeralPaths.clear();
+        m_playlistRevisions.clear();
+        m_basePlaylistTracks = m_queueSourceKind == QStringLiteral("playlist")
+            ? m_player.queue()
+            : QVector<Track>{};
+    }
+    emit sourceChanged();
+    scheduleQueueStateSave();
+}
+
+void QueueSession::setBasePlaylistTracks(const QVector<Track> &tracks)
+{
+    m_basePlaylistTracks = tracks;
+    emit sourceChanged();
+}
+
+void QueueSession::setPlaylistSyncMode(PlaylistSyncMode mode)
+{
+    if (m_playlistSyncMode == mode) {
+        return;
+    }
+    m_playlistSyncMode = mode;
+    m_state.setSetting(QStringLiteral("queue.playlistSyncMode"),
+                       mode == PlaylistSyncMode::LiveMirror ? QStringLiteral("live-mirror")
+                                                            : QStringLiteral("staged"));
+    emit sourceChanged();
+}
+
+QueuePlaylistDiffResult QueueSession::currentPlaylistDiff(bool includeEphemeral) const
+{
+    if (m_queueSourceKind != QStringLiteral("playlist")) {
+        return {};
+    }
+    const int playNextBegin = m_player.queueIndex() >= 0 ? m_player.queueIndex() + 1 : -1;
+    const int playNextEnd = m_player.playNextInsertIndex();
+    return computeQueuePlaylistDiff(m_basePlaylistTracks,
+                                    m_player.queue(),
+                                    m_ephemeralOccurrenceIds,
+                                    playNextBegin,
+                                    playNextEnd,
+                                    includeEphemeral);
+}
+
+bool QueueSession::applyTracksToBackingPlaylist(const QVector<Track> &targetTracks, const QString &revisionLabel)
+{
+    if (m_queueSourceKind != QStringLiteral("playlist")) {
+        return false;
+    }
+    const QString label = revisionLabel.isEmpty()
+        ? QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss"))
+        : revisionLabel;
+    auto pushRevision = [this, label]() {
+        constexpr int kMaxRevisions = 32;
+        m_playlistRevisions.push_back({label, m_basePlaylistTracks});
+        if (m_playlistRevisions.size() > kMaxRevisions) {
+            m_playlistRevisions.removeFirst();
+        }
+    };
+
+    if (m_core) {
+        if (m_queueSourcePlaylistCoreId.isEmpty()) {
+            return false;
+        }
+        const std::string playlistCore = m_queueSourcePlaylistCoreId.toStdString();
+        auto store = CoreStore::open(m_core->ratingCorePath());
+        if (!store) {
+            return false;
+        }
+        const auto existingRows = store->playlistOccurrences(playlistCore);
+        if (!existingRows) {
+            return false;
+        }
+
+        // Map existing occurrences by occurrenceId and by canonical key for matching.
+        QHash<QString, std::string> existingByOccId;
+        QHash<QString, QVector<std::string>> existingByKey;
+        std::vector<std::string> allExistingIds;
+        allExistingIds.reserve(existingRows->size());
+        for (const auto &row : *existingRows) {
+            const std::string occId = std::string(textMember(row.body, "id"));
+            allExistingIds.push_back(occId);
+            existingByOccId.insert(QString::fromStdString(occId), occId);
+            const std::string recId = std::string(textMember(row.body, "recording"));
+            const auto *display = member(row.body, "display");
+            QString key;
+            if (!recId.empty()) {
+                key = QStringLiteral("rec:") + QString::fromStdString(recId);
+            } else if (display) {
+                key = QStringLiteral("meta:") + QString::fromStdString(std::string(textMember(*display, "title")))
+                    + QLatin1Char('|') + QString::fromStdString(std::string(textMember(*display, "artist")));
+            }
+            if (!key.isEmpty()) {
+                existingByKey[key].push_back(occId);
+            }
+        }
+
+        QSet<QString> usedIds;
+        QVector<std::string> resolvedOrder;
+        resolvedOrder.reserve(targetTracks.size());
+        QVector<int> newTrackIndices;
+        QVector<Track> newTracks;
+
+        for (int i = 0; i < targetTracks.size(); ++i) {
+            const Track &track = targetTracks.at(i);
+            std::string matched;
+            if (!track.queueOccurrenceId.isEmpty() && existingByOccId.contains(track.queueOccurrenceId)
+                && !usedIds.contains(track.queueOccurrenceId)) {
+                matched = existingByOccId.value(track.queueOccurrenceId);
+            } else {
+                const QString key = track.localCatalogue && !track.localCatalogue->recording.isEmpty()
+                    ? QStringLiteral("rec:") + track.localCatalogue->recording
+                    : QStringLiteral("meta:") + track.title + QLatin1Char('|') + track.artistName;
+                auto it = existingByKey.find(key);
+                if (it != existingByKey.end()) {
+                    for (const std::string &candidate : it.value()) {
+                        const QString qCand = QString::fromStdString(candidate);
+                        if (!usedIds.contains(qCand)) {
+                            matched = candidate;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!matched.empty()) {
+                usedIds.insert(QString::fromStdString(matched));
+                resolvedOrder.push_back(std::move(matched));
+            } else {
+                newTrackIndices.push_back(static_cast<int>(resolvedOrder.size()));
+                resolvedOrder.push_back({});
+                newTracks.push_back(track);
+            }
+        }
+
+        std::vector<std::string> toRemove;
+        for (const std::string &existingId : allExistingIds) {
+            if (!usedIds.contains(QString::fromStdString(existingId))) {
+                toRemove.push_back(existingId);
+            }
+        }
+
+        pushRevision();
+
+        auto finalizeReorder = [this, playlistCore, targetTracks](std::vector<std::string> finalOrder) {
+            if (!finalOrder.empty()) {
+                submitCore({newQueueIdentity().toStdString(),
+                            PlaylistCommand{ReorderPlaylistOccurrences{playlistCore, std::move(finalOrder)}}, {}});
+            }
+            m_basePlaylistTracks = targetTracks;
+            emit sourceChanged();
+            emit playlistItemsChanged();
+        };
+
+        if (!toRemove.empty()) {
+            submitCore({newQueueIdentity().toStdString(),
+                        PlaylistCommand{RemovePlaylistOccurrences{playlistCore, std::move(toRemove)}}, {}});
+        }
+
+        if (!newTracks.isEmpty()) {
+            auto inputs = playlistMirrorInputs(newTracks, m_core->ratingCorePath());
+            if (!inputs.empty()) {
+                const auto admitted = m_core->submit(this,
+                    {newQueueIdentity().toStdString(),
+                     PlaylistCommand{AppendPlaylistOccurrences{playlistCore, std::move(inputs)}}, {}},
+                    [finalizeReorder, resolvedOrder = std::move(resolvedOrder), newTrackIndices = std::move(newTrackIndices)]
+                    (CoreResult<CoreCommandOutcome> outcome) mutable {
+                        if (!outcome) return;
+                        std::size_t appendCursor = 0;
+                        for (int slot : newTrackIndices) {
+                            if (appendCursor < outcome->occurrenceIds.size()) {
+                                resolvedOrder[slot] = outcome->occurrenceIds[appendCursor++];
+                            }
+                        }
+                        std::vector<std::string> compact;
+                        compact.reserve(static_cast<std::size_t>(resolvedOrder.size()));
+                        for (const std::string &id : resolvedOrder) {
+                            if (!id.empty()) compact.push_back(id);
+                        }
+                        finalizeReorder(std::move(compact));
+                    });
+                return admitted.has_value();
+            }
+        }
+
+        std::vector<std::string> compact;
+        compact.reserve(static_cast<std::size_t>(resolvedOrder.size()));
+        for (const std::string &id : resolvedOrder) {
+            if (!id.empty()) compact.push_back(id);
+        }
+        finalizeReorder(std::move(compact));
+        return true;
+    }
+
+    if (!m_legacyPlaylists || m_queueSourcePlaylistId <= 0) {
+        return false;
+    }
+    pushRevision();
+    const QVector<PlaylistItem> currentItems = m_playlists.items(m_queueSourcePlaylistId);
+    QHash<QString, QVector<qint64>> idsByPath;
+    QSet<qint64> allCurrentIds;
+    for (const PlaylistItem &item : currentItems) {
+        allCurrentIds.insert(item.id);
+        idsByPath[item.trackPath].push_back(item.id);
+    }
+    QHash<QString, int> cursorByPath;
+    QSet<qint64> keptIds;
+    QVector<qint64> desiredIds;
+    desiredIds.reserve(targetTracks.size());
+    for (const Track &track : targetTracks) {
+        if (track.path.isEmpty()) continue;
+        qint64 itemId = 0;
+        const auto it = idsByPath.constFind(track.path);
+        if (it != idsByPath.cend()) {
+            int &cursor = cursorByPath[track.path];
+            if (cursor < it.value().size()) {
+                itemId = it.value().at(cursor++);
+            }
+        }
+        if (itemId <= 0) {
+            PlaylistItem item;
+            item.trackPath = track.path;
+            item.titleSnapshot = track.title.isEmpty() ? track.filename : track.title;
+            item.artistSnapshot = track.artistName.isEmpty() ? track.albumArtistName : track.artistName;
+            item.albumSnapshot = track.albumTitle;
+            item.durationMs = track.durationMs;
+            item.status = track.missing ? PlaylistItemStatus::Missing : PlaylistItemStatus::Matched;
+            item.effectiveRating0To100 = track.effectiveRating0To100;
+            itemId = m_playlists.addItem(m_queueSourcePlaylistId, item);
+            if (itemId <= 0) return false;
+        }
+        keptIds.insert(itemId);
+        desiredIds.push_back(itemId);
+    }
+    for (qint64 id : allCurrentIds) {
+        if (!keptIds.contains(id)) {
+            if (!m_playlists.removeItem(id)) return false;
+        }
+    }
+    if (!desiredIds.isEmpty() && !m_playlists.reorderItems(m_queueSourcePlaylistId, desiredIds)) {
+        return false;
+    }
+    m_basePlaylistTracks = targetTracks;
+    emit sourceChanged();
+    emit playlistItemsChanged();
+    return true;
+}
+
+bool QueueSession::forkQueueAsNewPlaylist(const QString &name, const QVector<Track> &tracks)
+{
+    const QString trimmed = name.trimmed();
+    if (trimmed.isEmpty() || tracks.isEmpty()) {
+        return false;
+    }
+    if (m_core) {
+        auto inputs = playlistMirrorInputs(tracks, m_core->ratingCorePath());
+        if (inputs.empty()) return false;
+        return submitCore({newQueueIdentity().toStdString(),
+                           PlaylistCommand{CreatePlaylist{trimmed.toStdString(), {}, "manual", "private",
+                                                          false, false, std::move(inputs)}}, {}});
+    }
+    if (!m_legacyPlaylists) {
+        return false;
+    }
+    const qint64 playlistId = m_playlists.createPlaylist(trimmed);
+    if (playlistId <= 0) {
+        return false;
+    }
+    for (const Track &track : tracks) {
+        if (track.path.isEmpty()) continue;
+        PlaylistItem item;
+        item.trackPath = track.path;
+        item.titleSnapshot = track.title.isEmpty() ? track.filename : track.title;
+        item.artistSnapshot = track.artistName.isEmpty() ? track.albumArtistName : track.artistName;
+        item.albumSnapshot = track.albumTitle;
+        item.durationMs = track.durationMs;
+        item.status = track.missing ? PlaylistItemStatus::Missing : PlaylistItemStatus::Matched;
+        item.effectiveRating0To100 = track.effectiveRating0To100;
+        m_playlists.addItem(playlistId, item);
+    }
+    emit playlistItemsChanged();
+    return true;
+}
+
+void QueueSession::resetQueueToBasePlaylist()
+{
+    if (m_queueSourceKind != QStringLiteral("playlist")) {
+        return;
+    }
+    const QString currentPath = m_player.currentTrack().path;
+    int restoredIndex = -1;
+    if (!currentPath.isEmpty()) {
+        for (int i = 0; i < m_basePlaylistTracks.size(); ++i) {
+            if (m_basePlaylistTracks.at(i).path == currentPath) {
+                restoredIndex = i;
+                break;
+            }
+        }
+    }
+    m_ephemeralOccurrenceIds.clear();
+    m_pendingEphemeralPaths.clear();
+    m_player.resetQueue(m_basePlaylistTracks, restoredIndex);
+    m_player.prepareNext();
     emit sourceChanged();
     scheduleQueueStateSave();
 }
@@ -1758,12 +2092,20 @@ void QueueSession::prepareQueueForTrackAddition(const QVector<Track> &tracks)
 {
     if (tracks.isEmpty()) return;
     if (m_queueSourceKind == QStringLiteral("playlist")) {
+        if (m_playlistSyncMode != PlaylistSyncMode::LiveMirror) {
+            return;
+        }
         if (m_core) {
             if (m_suppressPlaylistMirror || m_queueSourcePlaylistCoreId.isEmpty()) return;
             AppendPlaylistOccurrences append{m_queueSourcePlaylistCoreId.toStdString(),
                 playlistMirrorInputs(tracks, m_core->ratingCorePath())};
-            if (!append.occurrences.empty())
+            if (!append.occurrences.empty()) {
+                m_playlistRevisions.push_back({QStringLiteral("Live mirror %1").arg(QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss"))), m_basePlaylistTracks});
+                if (m_playlistRevisions.size() > 32) m_playlistRevisions.removeFirst();
                 submitCore({newQueueIdentity().toStdString(), PlaylistCommand{std::move(append)}, {}});
+                m_basePlaylistTracks += tracks;
+                emit sourceChanged();
+            }
             return;
         }
         if (!m_legacyPlaylists || m_suppressPlaylistMirror || m_queueSourcePlaylistId <= 0
@@ -1772,6 +2114,7 @@ void QueueSession::prepareQueueForTrackAddition(const QVector<Track> &tracks)
         for (const PlaylistItem &item : m_playlists.items(m_queueSourcePlaylistId)) {
             if (!item.trackPath.isEmpty()) existingPaths.insert(item.trackPath);
         }
+        QVector<Track> mirrored;
         bool changed = false;
         for (const Track &track : tracks) {
             if (track.path.isEmpty() || existingPaths.contains(track.path)) continue;
@@ -1783,10 +2126,19 @@ void QueueSession::prepareQueueForTrackAddition(const QVector<Track> &tracks)
             item.durationMs = track.durationMs;
             item.status = PlaylistItemStatus::Matched;
             item.effectiveRating0To100 = track.effectiveRating0To100;
-            changed = m_playlists.addItem(m_queueSourcePlaylistId, item) > 0 || changed;
+            if (m_playlists.addItem(m_queueSourcePlaylistId, item) > 0) {
+                changed = true;
+                mirrored.push_back(track);
+            }
             existingPaths.insert(track.path);
         }
-        if (changed) emit playlistItemsChanged();
+        if (changed) {
+            m_playlistRevisions.push_back({QStringLiteral("Live mirror %1").arg(QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss"))), m_basePlaylistTracks});
+            if (m_playlistRevisions.size() > 32) m_playlistRevisions.removeFirst();
+            m_basePlaylistTracks += mirrored;
+            emit sourceChanged();
+            emit playlistItemsChanged();
+        }
     } else if (m_queueSourceKind == QStringLiteral("album")) {
         markQueueAsSpontaneous();
     } else {
@@ -1796,8 +2148,17 @@ void QueueSession::prepareQueueForTrackAddition(const QVector<Track> &tracks)
 
 void QueueSession::prepareQueueForLibraryInjection(const Track &track)
 {
-    // Player-selected library/radio tracks stay queue-only in a playlist session.
-    if (track.path.isEmpty() || m_queueSourceKind == QStringLiteral("playlist")) return;
+    // Player-selected library/radio tracks stay queue-only in a playlist session
+    // and are tagged as ephemeral detours so they stay out of playlist diffs by default.
+    if (track.path.isEmpty()) return;
+    if (m_queueSourceKind == QStringLiteral("playlist")) {
+        if (!track.queueOccurrenceId.isEmpty()) {
+            m_ephemeralOccurrenceIds.insert(track.queueOccurrenceId);
+        } else {
+            m_pendingEphemeralPaths.push_back(track.path);
+        }
+        return;
+    }
     if (m_queueSourceKind == QStringLiteral("album")) {
         markQueueAsSpontaneous();
     } else {

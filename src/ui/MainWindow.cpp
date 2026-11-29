@@ -71,6 +71,7 @@
 #include "ui/RightSidebar.h"
 #include "ui/PlaylistAddDialog.h"
 #include "ui/PlaylistImportDialog.h"
+#include "ui/QueuePlaylistDiffDialog.h"
 #include "ui/PlaylistView.h"
 #include "ui/RadioCustomizationDialog.h"
 #include "ui/TasteProfileDialog.h"
@@ -2275,6 +2276,13 @@ QueueScreen *MainWindow::ensureQueueScreen()
     connect(m_queueScreen, &QueueScreen::refreshRadioPicksBelowRequested,
             this, [this](int row) { CoreCommand command; command.kind = CoreCommand::Kind::RefreshRadioPicks; command.row = m_queueStore->rowRef(row); m_core->post(command); });
     connect(m_queueScreen, &QueueScreen::unlinkQueueFromPlaylistRequested, this, &MainWindow::unlinkQueueFromPlaylist);
+    connect(m_queueScreen, &QueueScreen::reviewPlaylistDiffRequested, this, &MainWindow::openQueuePlaylistDiffDialog);
+    connect(m_queueScreen, &QueueScreen::playlistLiveMirrorToggled, this, [this](bool enabled) {
+        m_queueSnapshotStore->setPlaylistLiveMirror(enabled);
+        statusBar()->showMessage(enabled
+            ? QStringLiteral("Playlist Live Mirror enabled")
+            : QStringLiteral("Playlist Staged Sync enabled (review edits before applying)"), 3000);
+    });
     connect(m_queueScreen, &QueueScreen::trackLibraryRequested, this, &MainWindow::revealTrackInLibrary);
     connect(m_queueScreen, &QueueScreen::viewSettingsChanged, this, &MainWindow::saveQueueScreenViewSettings);
     connect(m_queueScreen, &QueueScreen::annotationRetryRequested, this, [this]() {
@@ -3735,6 +3743,114 @@ void MainWindow::unlinkQueueFromPlaylist()
     scheduleQueueStateSave();
 }
 
+void MainWindow::openQueuePlaylistDiffDialog()
+{
+    if (!queueIsPlaylistSourced()) {
+        return;
+    }
+    struct DiffContext {
+        QString playlistName;
+        QVector<Track> baseTracks;
+        QVector<Track> liveTracks;
+        QSet<QString> ephemeralIds;
+        int playNextBegin = -1;
+        int playNextEnd = -1;
+        bool liveMirror = false;
+        QVector<QueuePlaylistDiffDialog::RevisionEntry> revisions;
+    };
+    m_core->queryValue(this, [](AppCore &core) {
+        DiffContext ctx;
+        const auto *session = core.queueSession();
+        const auto *player = core.player();
+        ctx.playlistName = session->sourceName();
+        ctx.baseTracks = session->basePlaylistTracks();
+        ctx.liveTracks = player->queue();
+        ctx.ephemeralIds = session->ephemeralOccurrenceIds();
+        ctx.playNextBegin = player->queueIndex() >= 0 ? player->queueIndex() + 1 : -1;
+        ctx.playNextEnd = player->playNextInsertIndex();
+        ctx.liveMirror = session->playlistSyncMode() == PlaylistSyncMode::LiveMirror;
+        for (const auto &rev : session->playlistRevisions()) {
+            ctx.revisions.push_back({rev.label, rev.tracks});
+        }
+        return ctx;
+    }, [this](Async::Result<DiffContext> result) {
+        if (!result.ok()) return;
+        const DiffContext &ctx = *result.value;
+        QueuePlaylistDiffDialog::Inputs inputs;
+        inputs.playlistName = ctx.playlistName;
+        inputs.baseTracks = ctx.baseTracks;
+        inputs.liveTracks = ctx.liveTracks;
+        inputs.ephemeralOccurrenceIds = ctx.ephemeralIds;
+        inputs.playNextBegin = ctx.playNextBegin;
+        inputs.playNextEnd = ctx.playNextEnd;
+        inputs.liveMirror = ctx.liveMirror;
+        inputs.revisions = ctx.revisions;
+
+        QueuePlaylistDiffDialog dialog(inputs, this);
+        dialog.exec();
+        if (dialog.liveMirrorEnabled() != ctx.liveMirror) {
+            m_queueSnapshotStore->setPlaylistLiveMirror(dialog.liveMirrorEnabled());
+        }
+        switch (dialog.outcome()) {
+        case QueuePlaylistDiffDialog::Outcome::Cancel:
+            return;
+        case QueuePlaylistDiffDialog::Outcome::ApplySelected: {
+            const QVector<Track> target = applySelectedDiffHunks(
+                ctx.baseTracks, ctx.liveTracks, dialog.currentDiff(), dialog.selectedHunkIds());
+            m_core->post([target](AppCore &core) {
+                if (core.queueSession()->applyTracksToBackingPlaylist(target)) {
+                    emit core.notice(QStringLiteral("Applied queue changes to playlist"), 3500);
+                }
+            });
+            return;
+        }
+        case QueuePlaylistDiffDialog::Outcome::RevertSelected: {
+            const QVector<Track> reverted = revertSelectedDiffHunks(
+                ctx.baseTracks, ctx.liveTracks, dialog.currentDiff(), dialog.selectedHunkIds());
+            const QString currentPath = m_player->currentTrack().path;
+            int newIndex = -1;
+            for (int i = 0; i < reverted.size(); ++i) {
+                if (reverted.at(i).path == currentPath) { newIndex = i; break; }
+            }
+            m_player->resetQueue(reverted, newIndex);
+            statusBar()->showMessage(QStringLiteral("Reverted selected changes in queue"), 3000);
+            return;
+        }
+        case QueuePlaylistDiffDialog::Outcome::ResetQueueToPlaylist:
+            m_core->post([](AppCore &core) {
+                core.queueSession()->resetQueueToBasePlaylist();
+                emit core.notice(QStringLiteral("Reset queue to backing playlist"), 3000);
+            });
+            return;
+        case QueuePlaylistDiffDialog::Outcome::RestoreRevision: {
+            const int revIdx = dialog.selectedRevisionIndex();
+            if (revIdx < 0 || revIdx >= ctx.revisions.size()) return;
+            const QVector<Track> restored = ctx.revisions.at(revIdx).tracks;
+            const QString revLabel = QStringLiteral("Restore %1").arg(ctx.revisions.at(revIdx).label);
+            m_core->post([restored, revLabel](AppCore &core) {
+                if (core.queueSession()->applyTracksToBackingPlaylist(restored, revLabel)) {
+                    emit core.notice(QStringLiteral("Restored earlier playlist revision"), 3500);
+                }
+            });
+            return;
+        }
+        case QueuePlaylistDiffDialog::Outcome::ForkAsNewPlaylist: {
+            const QString name = dialog.forkPlaylistName();
+            if (name.isEmpty()) return;
+            const QVector<Track> tracks = ctx.liveTracks;
+            m_core->post([name, tracks](AppCore &core) {
+                if (core.queueSession()->forkQueueAsNewPlaylist(name, tracks)) {
+                    emit core.notice(QStringLiteral("Forked queue as new playlist “%1”").arg(name), 4000);
+                }
+            });
+            return;
+        }
+        case QueuePlaylistDiffDialog::Outcome::PushToRemote:
+            return;
+        }
+    });
+}
+
 PlaylistMirrorChoice MainWindow::promptPlaylistMirror(int trackCount)
 {
     // "Don't ask again" stays in effect only while the same playlist backs the
@@ -3798,7 +3914,8 @@ void MainWindow::enqueueValidatedTracks(const QVector<Track> &tracks, QueueAddMo
     }
     const bool coreRows = std::ranges::any_of(tracks, [](const Track &track) { return track.localFile || track.localCatalogue; });
     bool suppressMirror = temporary || (coreRows && !m_libraryReader->readsLocalCatalogue());
-    if (!suppressMirror && queueIsPlaylistSourced() && !m_libraryReader->readsLocalCatalogue()) {
+    if (!suppressMirror && queueIsPlaylistSourced() && m_queueSnapshotStore->playlistLiveMirror()
+        && !m_libraryReader->readsLocalCatalogue()) {
         switch (promptPlaylistMirror(static_cast<int>(tracks.size()))) {
         case PlaylistMirrorChoice::Cancel:
             return;
@@ -3831,6 +3948,9 @@ void MainWindow::replaceQueueWithTracks(const QVector<Track> &tracks, int playIn
     if (playable.isEmpty()) return;
     snapshotCurrentQueueAsPrevious();
     m_queueSnapshotStore->setQueueIdentity(newQueueIdentity(), sourceKind, playlistId, sourceName, coreId);
+    if (sourceKind == QStringLiteral("playlist")) {
+        m_queueSnapshotStore->setBasePlaylistTracks(playable);
+    }
     m_player->replaceAndPlay(playable, std::clamp(playIndex, 0, static_cast<int>(playable.size()) - 1));
 }
 
@@ -6052,7 +6172,15 @@ void MainWindow::refreshQueueSourceDependentUi()
     if (m_freeRoamFileExplorer != nullptr) m_freeRoamFileExplorer->setQueueIsPlaylistSourced(playlistSourced);
     if (m_searchView != nullptr) m_searchView->setQueueIsPlaylistSourced(playlistSourced);
     if (m_playlistView != nullptr) m_playlistView->setQueueIsPlaylistSourced(playlistSourced);
-    if (m_queueScreen != nullptr) m_queueScreen->setQueueIsPlaylistSourced(playlistSourced);
+    if (m_queueScreen != nullptr) {
+        m_queueScreen->setPlaylistDiffStatus(playlistSourced,
+                                             m_queueSnapshotStore->sourceName(),
+                                             m_queueSnapshotStore->playlistDiffAdded(),
+                                             m_queueSnapshotStore->playlistDiffRemoved(),
+                                             m_queueSnapshotStore->playlistDiffMoved(),
+                                             m_queueSnapshotStore->playlistDiffEphemeral(),
+                                             m_queueSnapshotStore->playlistLiveMirror());
+    }
     if (m_rightSidebar != nullptr) m_rightSidebar->setQueueIsPlaylistSourced(playlistSourced);
     if (m_playerBar != nullptr) m_playerBar->setMergeSavedQueueEnabled(!playlistSourced);
     refreshPlaylistNowPlaying();
