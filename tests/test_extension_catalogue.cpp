@@ -1633,6 +1633,18 @@ private slots:
         }
         QVERIFY(submit(select(3)).contains(u"revision"_s));
         QCOMPARE(core.player()->queue().size(), 1);
+        // A playlist subject cannot use direct single-track enqueue, but a manifest-declared
+        // catalogue invoke action returning an items list queues all returned tracks.
+        client.queryCatalogue(route.route, route.next(), ExtensionCatalogue::Search{u"native-collection"_s, {}});
+        QVERIFY(route.ready());
+        QVERIFY(denied(select(1)));
+        const auto beforeCollection = core.player()->queue().size();
+        const auto collectionReceipt = submit(select(2));
+        QVERIFY2(collectionReceipt.contains(u"revision"_s), qPrintable(collectionReceipt.value(u"error"_s).toString()));
+        QCOMPARE(core.player()->queue().size(), beforeCollection + 2);
+        QCOMPARE(core.player()->queue().at(beforeCollection).title, u"Mix Track A"_s);
+        QCOMPARE(core.player()->queue().at(beforeCollection + 1).title, u"Mix Track B"_s);
+        QVERIFY(search());
         std::optional<Async::Result<ActionResult>> legacy;
         f.host().invokeAction(id, u"legacy"_s, {}, [&](auto result) { legacy = std::move(result); });
         QTRY_VERIFY(legacy && legacy->ok());

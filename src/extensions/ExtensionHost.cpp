@@ -3161,10 +3161,12 @@ ExtensionHost::checkedCatalogueAction(const ExtensionCatalogue::ActionSelection 
         if (declared == actions.end() || !declared->catalogue || !granted(u"actions"_s)) return {};
         invoke = declared->catalogue;
     }
-    const bool queue = component->action == Enqueue || component->action == PlayNow || component->action == PlayNext
-        || (invoke && invoke->outcome != u"message"_s);
-    if (queue && (!granted(u"media.resolve"_s) || component->actionRow < 0
+    const bool directQueue = component->action == Enqueue || component->action == PlayNow || component->action == PlayNext;
+    const bool invokeQueue = invoke && invoke->outcome != u"message"_s;
+    if (directQueue && (!granted(u"media.resolve"_s) || component->actionRow < 0
         || subject.playable != Playability::Playable || (subject.kind != SubjectKind::Track && subject.kind != SubjectKind::Recording)))
+        return {};
+    if (invokeQueue && (!granted(u"media.resolve"_s) || component->actionRow < 0))
         return {};
     return CheckedAction{*component, std::move(subject), std::move(invoke)};
 }
@@ -3184,8 +3186,11 @@ void ExtensionHost::invokeCatalogueAction(ExtensionCatalogue::ActionSelection se
     for (auto it = binding.begin(); it != binding.end(); ++it) params.insert(it.key(), it.value());
     params.insert(u"input"_s, std::move(input));
     params.insert(u"outcome"_s, checked->invocation->outcome);
+    const bool singlePlayable = checked->item.playable == ExtensionCatalogue::Playability::Playable
+        && (checked->item.kind == ExtensionCatalogue::SubjectKind::Track
+            || checked->item.kind == ExtensionCatalogue::SubjectKind::Recording);
     d->request(selection.session.extension, u"actions.invoke"_s, params,
-        [this, selection, binding, expected = checked->invocation->outcome, reply](Async::Result<QJsonObject> result) {
+        [this, selection, binding, expected = checked->invocation->outcome, singlePlayable, reply](Async::Result<QJsonObject> result) {
             if (!checkedCatalogueAction(selection))
                 return reply({{u"error"_s, u"Catalogue action is stale or unavailable."_s}});
             if (!result.ok()) return reply({{u"error"_s, u"Catalogue action did not complete."_s}});
@@ -3198,7 +3203,19 @@ void ExtensionHost::invokeCatalogueAction(ExtensionCatalogue::ActionSelection se
                     return reply({{u"error"_s, u"Extension returned an invalid catalogue action message."_s}});
                 return reply({{u"message"_s, plainText(message.toString())}});
             }
-            if (response.size() != 4)
+            if (response.contains(u"items"_s)) {
+                const auto rawItems = response.value(u"items"_s);
+                const auto items = rawItems.toArray();
+                if (response.size() != 5 || !rawItems.isArray() || items.isEmpty() || items.size() > 5000)
+                    return reply({{u"error"_s, u"Extension returned an invalid catalogue queue outcome."_s}});
+                for (const auto &entry : items) {
+                    Track parsed;
+                    if (!entry.isObject() || !parseExtensionTrackObject(selection.session.extension, entry.toObject(), parsed))
+                        return reply({{u"error"_s, u"Extension returned an invalid catalogue queue outcome."_s}});
+                }
+                return reply({{u"queue"_s, expected}, {u"items"_s, items}});
+            }
+            if (response.size() != 4 || !singlePlayable)
                 return reply({{u"error"_s, u"Extension returned an invalid catalogue queue outcome."_s}});
             reply({{u"queue"_s, expected}});
         });

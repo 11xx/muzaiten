@@ -457,6 +457,13 @@ def catalogue(request, method, params):
         # Explicit unsupported scope cannot smuggle arbitrary objects.
     if route == "native-actions":
         items = [observation_item("studio")]
+    if route == "native-collection":
+        items = [{
+            "ref": {"service": "example", "item": "playlist", "key": "pl-mix-1"},
+            "subject_kind": "playlist",
+            "scope": "public",
+            "fields": {"title": "Mix One"},
+        }]
     result = response(request, items=items, next=cursor)
     if route == "native-actions":
         subject = {"row": 0}
@@ -468,6 +475,15 @@ def catalogue(request, method, params):
                            "subject": subject}
                           for action in ("catalogue-message", "catalogue-enqueue", "legacy", "undeclared"))
         result["result"]["presentation"] = {"pm_version": 1, "components": components}
+    if route == "native-collection":
+        subject = {"row": 0}
+        result["result"]["presentation"] = {
+            "pm_version": 1,
+            "components": [
+                {"type": "action", "action": "enqueue", "label": "direct-enqueue", "subject": subject},
+                {"type": "action", "action": "invoke", "label": "enqueue-playlist", "id": "catalogue-enqueue", "subject": subject},
+            ],
+        }
     if route == "wrong-echo":
         result["result"]["connection"] = "0123456789abcdef0123456789abcdef"
     if route == "wrong-generation":
@@ -540,6 +556,11 @@ for line in sys.stdin:
             result = {"kind": outcome, "binding": binding}
             if outcome == "message":
                 result["text"] = "Native reply"
+            elif binding.get("subject", {}).get("item") == "playlist":
+                result["items"] = [
+                    {"item": "track-a", "title": "Mix Track A", "artist": "Artist A", "duration_ms": 180000},
+                    {"item": "track-b", "title": "Mix Track B", "artist": "Artist B", "duration_ms": 210000},
+                ]
             send(response(request, **result))
     elif kind == "request" and msg["method"].startswith("catalogue."):
         if "catalogue" in grants:

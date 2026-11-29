@@ -374,9 +374,14 @@ void ExtensionCatalogueView::displayDetail(const Item &item, const Presentation 
     const auto artist = credits(item);
     const auto version = fact(item.fields.version);
     const auto released = fact(item.fields.released);
-    m_detailResults->addWidget(label(artist.isEmpty() ? u"Artist credit unavailable"_s : artist));
-    m_detailResults->addWidget(label(version.isEmpty() ? u"Version unavailable"_s : u"Version: %1"_s.arg(version)));
-    m_detailResults->addWidget(label(released.isEmpty() ? u"Release date unavailable"_s : u"Released: %1"_s.arg(released)));
+    const bool hasTrackMeta = item.kind == SubjectKind::Track || item.kind == SubjectKind::Recording
+        || item.kind == SubjectKind::Release || item.kind == SubjectKind::ReleaseGroup;
+    if (!artist.isEmpty() || hasTrackMeta)
+        m_detailResults->addWidget(label(artist.isEmpty() ? u"Artist credit unavailable"_s : artist));
+    if (!version.isEmpty())
+        m_detailResults->addWidget(label(u"Version: %1"_s.arg(version)));
+    if (!released.isEmpty())
+        m_detailResults->addWidget(label(u"Released: %1"_s.arg(released)));
     if (presentation.mode == Presentation::Mode::Layout) render(m_detailResults, presentation.components, &item);
     m_detailResults->addStretch();
 }

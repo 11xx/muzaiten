@@ -4693,10 +4693,20 @@ void AppCore::submitCatalogueAction(ExtensionCatalogue::ActionSelection selectio
                                       checked->component.rating, reply);
     }
 
-    const auto enqueue = [this, selection, reply, reject,
-                           item = checked->item](QueuePlacement placement) {
+    const auto submitTracks = [this, selection, reply, reject](QVector<Track> tracks, QueuePlacement placement) {
         if (m_shutdownStarted || selection.revision != m_player->queueRevision())
             return reject(QStringLiteral("Queue changed before the catalogue action completed."));
+        if (tracks.isEmpty()) return reject(QStringLiteral("Catalogue item has no playable source."));
+        if (placement != QueuePlacement::Replace) {
+            m_queueSession->markQueueAsSpontaneous();
+            m_queueSession->setPlaylistMirrorSuppressed(true);
+        }
+        const auto receipt = submitQueueTracks(tracks, placement);
+        m_queueSession->setPlaylistMirrorSuppressed(false);
+        reply(receipt);
+    };
+
+    const auto enqueue = [submitTracks, selection, reject, item = checked->item](QueuePlacement placement) {
         Track track;
         track.path = MediaRef{selection.session.extension, item.source.ref.key}.toUri();
         if (track.path.isEmpty()) return reject(QStringLiteral("Catalogue item has no playable source."));
@@ -4709,23 +4719,50 @@ void AppCore::submitCatalogueAction(ExtensionCatalogue::ActionSelection selectio
         }
         if (const auto *duration = std::get_if<quint64>(&item.fields.durationMs))
             track.durationMs = static_cast<qint64>(*duration);
-        if (placement != QueuePlacement::Replace) {
-            m_queueSession->markQueueAsSpontaneous();
-            m_queueSession->setPlaylistMirrorSuppressed(true);
-        }
-        const auto receipt = submitQueueTracks({track}, placement);
-        m_queueSession->setPlaylistMirrorSuppressed(false);
-        reply(receipt);
+        submitTracks({std::move(track)}, placement);
     };
 
     if (checked->component.action == Invoke) {
-        m_extensions->invokeCatalogueAction(std::move(selection), std::move(input), [enqueue, reply](QJsonObject result) {
-            const auto queue = result.value(QStringLiteral("queue"));
-            if (queue == QLatin1String("enqueue")) return enqueue(QueuePlacement::Append);
-            if (queue == QLatin1String("play-next")) return enqueue(QueuePlacement::Next);
-            if (queue == QLatin1String("play-now")) return enqueue(QueuePlacement::Replace);
-            reply(std::move(result));
-        });
+        m_extensions->invokeCatalogueAction(std::move(selection), std::move(input),
+            [submitTracks, enqueue, reply, extId = selection.session.extension](QJsonObject result) {
+                const auto queue = result.value(QStringLiteral("queue"));
+                std::optional<QueuePlacement> placement;
+                if (queue == QLatin1String("enqueue")) placement = QueuePlacement::Append;
+                else if (queue == QLatin1String("play-next")) placement = QueuePlacement::Next;
+                else if (queue == QLatin1String("play-now")) placement = QueuePlacement::Replace;
+                if (!placement) return reply(std::move(result));
+                const auto rawItems = result.value(QStringLiteral("items")).toArray();
+                if (rawItems.isEmpty()) return enqueue(*placement);
+                QVector<Track> tracks;
+                tracks.reserve(rawItems.size());
+                for (const auto &entry : rawItems) {
+                    const auto obj = entry.toObject();
+                    const QString itemKey = obj.value(QStringLiteral("item")).toString();
+                    Track track;
+                    track.title = obj.value(QStringLiteral("title")).toString().trimmed();
+                    if (itemKey.isEmpty() || track.title.isEmpty()) continue;
+                    track.path = MediaRef{extId, itemKey}.toUri();
+                    track.artistName = obj.value(QStringLiteral("artist")).toString().trimmed();
+                    track.albumArtistName = obj.value(QStringLiteral("album_artist")).toString().trimmed();
+                    track.albumTitle = obj.value(QStringLiteral("album")).toString().trimmed();
+                    track.date = obj.value(QStringLiteral("date")).toString().trimmed();
+                    track.codec = obj.value(QStringLiteral("codec")).toString().trimmed();
+                    track.durationMs = std::max<qint64>(0, obj.value(QStringLiteral("duration_ms")).toInteger());
+                    track.trackNumber = std::max(0, obj.value(QStringLiteral("track_number")).toInt());
+                    track.discNumber = std::max(0, obj.value(QStringLiteral("disc_number")).toInt());
+                    track.sampleRateHz = std::max(0, obj.value(QStringLiteral("sample_rate_hz")).toInt());
+                    track.bitDepth = std::max(0, obj.value(QStringLiteral("bit_depth")).toInt());
+                    track.channels = std::max(0, obj.value(QStringLiteral("channels")).toInt());
+                    if (const auto art = obj.value(QStringLiteral("artwork")).toObject(); !art.isEmpty()) {
+                        track.extensionArtworkRef = art.value(QStringLiteral("ref")).toString();
+                        track.extensionArtworkSha256 = art.value(QStringLiteral("sha256")).toString();
+                        track.extensionArtworkWidth = std::max(0, art.value(QStringLiteral("w")).toInt());
+                        track.extensionArtworkHeight = std::max(0, art.value(QStringLiteral("h")).toInt());
+                    }
+                    tracks.append(std::move(track));
+                }
+                submitTracks(std::move(tracks), *placement);
+            });
         return;
     }
     const auto action = checked->component.action;
