@@ -4,7 +4,6 @@
 #include "core/Playlist.h"
 #include "core/Track.h"
 #include "search/SearchMatcher.h"
-#include "ui/IdleReleaseController.h"
 #include "ui/KeyBindingTypes.h"
 #include "ui/TableViewState.h"
 
@@ -61,8 +60,7 @@ namespace muzaiten::musicdata { enum class Carrier; }
 class PlaylistView final : public QWidget {
     Q_OBJECT
 public:
-    explicit PlaylistView(QWidget *parent = nullptr,
-                          int idleReleaseMs = IdleReleaseController::kDefaultIdleMs);
+    explicit PlaylistView(QWidget *parent = nullptr);
 
     enum class SelectorMetadata { None, CreatedAt, UpdatedAt, Comment };
 
@@ -217,9 +215,6 @@ private:
     void sortByColumn(int column);
     void populateItems();
     void populateItems(const TableViewState::Snapshot &state);
-    // Frees the populated track rows when idle-hidden; reloadPlaylists() (run on
-    // the way back in) refetches them.
-    void releaseIdleResources();
     // Backing for the "/" PanelSearchBar over the item table (display order).
     QVector<Search::MatchDocument> searchDocuments() const;
     void refreshItemRatings();

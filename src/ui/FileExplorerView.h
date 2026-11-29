@@ -6,7 +6,6 @@
 #include "search/SearchMatcher.h"
 #include "ui/FileExplorerKeybindings.h"
 #include "ui/KeybindCatalog.h"
-#include "ui/IdleReleaseController.h"
 
 #include <QHash>
 #include <QList>
@@ -34,8 +33,7 @@ class FileExplorerView final : public QWidget {
     Q_OBJECT
 
 public:
-    explicit FileExplorerView(QWidget *parent = nullptr,
-                              int idleReleaseMs = IdleReleaseController::kDefaultIdleMs);
+    explicit FileExplorerView(QWidget *parent = nullptr);
 
     void setMode(FileExplorerMode mode);
     FileExplorerMode mode() const;
@@ -105,9 +103,6 @@ protected:
 
 private:
     void refreshFreeRoam();
-    // Frees the populated tree when idle-hidden; the owning view repopulates it
-    // on the next navigation.
-    void releaseIdleResources();
     // Backing for the "/" PanelSearchBar: one document per top-level row, plus
     // cursor row accessors over the tree's top-level items.
     QVector<Search::MatchDocument> searchDocuments() const;

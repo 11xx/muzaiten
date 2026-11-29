@@ -510,7 +510,7 @@ void MusicExplorerView::setArtworkCache(ArtworkCache *cache)
             const int row = token.mid(QStringLiteral("musicExplorer:").size()).toInt(&ok) - kAlbumBatchTokenBase;
             if (!ok || row < 0 || row >= m_albums.size()) return;
             const QString title = m_albums.at(row).selectionKey();
-            m_artByTitle.insert(title, image);
+            recordArtworkImage(title, image);
             if (row < m_cards.size() && m_cards.at(row) != nullptr) {
                 m_cards.at(row)->setArtwork(image);
             }
@@ -626,7 +626,16 @@ void MusicExplorerView::setAlbums(const QVector<Album> &albums)
         }
     }
     for (auto it = m_artByTitle.begin(); it != m_artByTitle.end();) {
-        it = retainedTitles.contains(it.key()) ? std::next(it) : m_artByTitle.erase(it);
+        if (retainedTitles.contains(it.key())) {
+            ++it;
+        } else {
+            m_artByTitleBytes = std::max<qint64>(0, m_artByTitleBytes - static_cast<qint64>(it.value().sizeInBytes()));
+            if (const auto pos = m_artLruPos.find(it.key()); pos != m_artLruPos.end()) {
+                m_artLru.erase(pos.value());
+                m_artLruPos.erase(pos);
+            }
+            it = m_artByTitle.erase(it);
+        }
     }
     ++m_artworkGeneration;
     const int current = rowForKey(currentTitle);
@@ -1217,6 +1226,78 @@ void MusicExplorerView::clearContent()
         }
         delete item;
     }
+}
+
+void MusicExplorerView::recordArtworkImage(const QString &title, const QImage &image)
+{
+    const qint64 newBytes = static_cast<qint64>(image.sizeInBytes());
+    if (const auto existing = m_artByTitle.find(title); existing != m_artByTitle.end()) {
+        m_artByTitleBytes = std::max<qint64>(0, m_artByTitleBytes - static_cast<qint64>(existing.value().sizeInBytes()));
+        existing.value() = image;
+        m_artByTitleBytes += newBytes;
+        if (const auto pos = m_artLruPos.find(title); pos != m_artLruPos.end()) {
+            m_artLru.splice(m_artLru.begin(), m_artLru, pos.value());
+        } else {
+            m_artLru.push_front(title);
+            m_artLruPos.insert(title, m_artLru.begin());
+        }
+    } else {
+        m_artByTitle.insert(title, image);
+        m_artLru.push_front(title);
+        m_artLruPos.insert(title, m_artLru.begin());
+        m_artByTitleBytes += newBytes;
+    }
+    evictArtworkToBudget(title);
+}
+
+void MusicExplorerView::evictArtworkToBudget(const QString &protectedTitle)
+{
+    while (m_artByTitleBytes > kDefaultArtworkMemoryBudgetBytes && m_artLru.size() > 1) {
+        QString victim;
+        for (auto it = m_artLru.rbegin(); it != m_artLru.rend(); ++it) {
+            if (*it != protectedTitle && *it != m_expandedAlbumKey) {
+                victim = *it;
+                break;
+            }
+        }
+        if (victim.isEmpty()) {
+            break;
+        }
+        if (const auto artIt = m_artByTitle.find(victim); artIt != m_artByTitle.end()) {
+            m_artByTitleBytes = std::max<qint64>(0, m_artByTitleBytes - static_cast<qint64>(artIt.value().sizeInBytes()));
+            m_artByTitle.erase(artIt);
+        }
+        if (const auto pos = m_artLruPos.find(victim); pos != m_artLruPos.end()) {
+            m_artLru.erase(pos.value());
+            m_artLruPos.erase(pos);
+        }
+        const int row = rowForKey(victim);
+        if (row >= 0 && row < m_cards.size() && m_cards.at(row) != nullptr) {
+            m_cards.at(row)->setArtwork(QImage());
+        }
+    }
+}
+
+void MusicExplorerView::releaseArtwork()
+{
+    ++m_artworkGeneration;
+    m_artByTitle.clear();
+    m_artLru.clear();
+    m_artLruPos.clear();
+    m_artByTitleBytes = 0;
+    for (AlbumCard *card : m_cards) {
+        if (card != nullptr) {
+            card->setArtwork(QImage());
+        }
+    }
+}
+
+void MusicExplorerView::reloadArtwork()
+{
+    if (m_artworkCache == nullptr || m_albums.isEmpty()) {
+        return;
+    }
+    requestVisibleArtwork();
 }
 
 void MusicExplorerView::requestVisibleArtwork()

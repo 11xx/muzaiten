@@ -8,7 +8,6 @@
 #include "search/ResultRanker.h"
 #include "search/SearchIndex.h"
 #include "search/SearchRecord.h"
-#include "ui/IdleReleaseController.h"
 #include "ui/KeyBindingTypes.h"
 
 #include <QWidget>
@@ -38,13 +37,11 @@ class SearchView : public QWidget {
     Q_OBJECT
 public:
     explicit SearchView(QWidget *parent = nullptr,
-                        int idleReleaseMs = IdleReleaseController::kDefaultIdleMs,
                         std::shared_ptr<const muzaiten::domain::CorePath> core = {});
     ~SearchView() override;
 
-    // Called by MainWindow when the view becomes visible; builds the in-memory
-    // index from the database on first use (kept resident for the session, with
-    // a delayed release after the view is hidden — see the cleanup timer).
+    // Called by MainWindow when the view becomes visible; attaches the shared
+    // mmap catalogue index (or loads the legacy index) on first use.
     void ensureIndexLoaded(const StoreFile &dbPath);
     // Force a rebuild of the index (after a scan/import, or manual F5 / re-press 3).
     void invalidateIndex(const StoreFile &dbPath, bool forceRefresh = false);
@@ -118,14 +115,11 @@ private slots:
     void onDoubleClicked(const QModelIndex &index);
 
 private:
-    void setupUi(int idleReleaseMs);
+    void setupUi();
     void setupWorker(const StoreFile &dbPath);
     void teardownWorker();
     void submitQuery();
     void updateStatusLabel();
-    // Frees the resident search index when idle-hidden; the index is rebuilt on
-    // the next show (and on explicit navigation back to search).
-    void releaseIdleResources();
 
     // Returns true if the key was a navigation/action key we handled.
     bool handleNavKey(class QKeyEvent *ke);

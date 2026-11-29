@@ -197,6 +197,7 @@ void AlbumGrid::setAlbums(const QVector<Album> &albums, bool freshLoad)
     m_pendingAlbums = sorted;
     m_nextAlbumRow = 0;
     m_nextArtworkRow = 0;
+    m_requestedArtworkRows.clear();
     m_showLoading = freshLoad && m_artworkCache != nullptr;
     m_loadingCount = m_showLoading ? static_cast<int>(albums.size()) : 0;
 
@@ -204,7 +205,9 @@ void AlbumGrid::setAlbums(const QVector<Album> &albums, bool freshLoad)
     const int target = static_cast<int>(m_pendingAlbums.size());
 
     while (itemModel->rowCount() > target) {
-        itemModel->removeRow(itemModel->rowCount() - 1);
+        const int lastRow = itemModel->rowCount() - 1;
+        removeResidentArtwork(lastRow);
+        itemModel->removeRow(lastRow);
     }
 
     // Recompute cell sizes for the new album count before populating so every
@@ -212,7 +215,7 @@ void AlbumGrid::setAlbums(const QVector<Album> &albums, bool freshLoad)
     m_displayItemCount = target;
     applySettingsToView();
 
-    const QIcon fallbackIcon(AlbumArtFallback::resourcePath(palette()));
+    const QIcon fallback = fallbackIcon();
     for (int i = 0; i < itemModel->rowCount(); ++i) {
         QStandardItem *item = itemModel->item(i);
         // Reset stale art when a reused row now shows a different album, so a
@@ -221,7 +224,8 @@ void AlbumGrid::setAlbums(const QVector<Album> &albums, bool freshLoad)
             || item->data(AlbumArtistRole) != m_pendingAlbums[i].albumArtistName;
         populateItemFromAlbum(item, m_pendingAlbums[i]);
         if (albumChanged) {
-            item->setIcon(fallbackIcon);
+            removeResidentArtwork(i);
+            item->setIcon(fallback);
         }
     }
     m_nextAlbumRow = itemModel->rowCount();
@@ -1089,6 +1093,15 @@ void AlbumGrid::resizeEvent(QResizeEvent *event)
         viewport()->setUpdatesEnabled(true);
         viewport()->update();
     }
+    touchVisibleArtwork();
+    scheduleVisibleArtworkLoad();
+}
+
+void AlbumGrid::scrollContentsBy(int dx, int dy)
+{
+    QListView::scrollContentsBy(dx, dy);
+    touchVisibleArtwork();
+    scheduleVisibleArtworkLoad();
 }
 
 void AlbumGrid::applySettingsToView()
@@ -1107,6 +1120,19 @@ void AlbumGrid::updateArtworkRequestSize()
         return;
     }
     m_artworkRequestSize = size;
+    // Clear LRU tracking so visible tiles re-request at the new ladder size.
+    ++m_artworkGeneration;
+    m_artworkLru.clear();
+    m_residentArtwork.clear();
+    m_requestedArtworkRows.clear();
+    m_residentArtworkBytes = 0;
+    if (auto *itemModel = qobject_cast<QStandardItemModel *>(model()); itemModel != nullptr) {
+        for (int i = 0; i < itemModel->rowCount(); ++i) {
+            if (QStandardItem *item = itemModel->item(i); item != nullptr) {
+                item->setData(m_artworkGeneration, ArtworkGenerationRole);
+            }
+        }
+    }
     // A hidden grid re-streams its covers when it is shown again.
     if (isVisible()) {
         reloadArtwork();
@@ -1349,35 +1375,185 @@ QString AlbumGrid::titleForRow(int row) const
     return model()->index(row, 0).data(AlbumKeyRole).toString();
 }
 
+QIcon AlbumGrid::fallbackIcon() const
+{
+    return QIcon(AlbumArtFallback::resourcePath(palette()));
+}
+
+QPair<int, int> AlbumGrid::visibleArtworkRowRange(int extraViewportHeights) const
+{
+    auto *itemModel = qobject_cast<QStandardItemModel *>(model());
+    const int count = itemModel != nullptr ? itemModel->rowCount() : 0;
+    if (count <= 0) {
+        return {-1, -1};
+    }
+    const int cols = std::max(1, gridColumnCount());
+    const int cellH = std::max(1, m_effectiveCellHeight);
+    const int vpH = viewport()->height();
+    if (vpH <= 0) {
+        return {0, std::min(count - 1, 63)};
+    }
+    const int scrollY = verticalScrollBar() != nullptr ? verticalScrollBar()->value() : 0;
+    const int marginPx = std::max(0, extraViewportHeights) * vpH;
+    const int topRow = std::max(0, (scrollY - marginPx) / cellH);
+    const int bottomRow = std::max(topRow, (scrollY + vpH + marginPx) / cellH);
+    const int first = std::clamp(topRow * cols, 0, count - 1);
+    const int last = std::clamp((bottomRow + 1) * cols - 1, first, count - 1);
+    return {first, last};
+}
+
+bool AlbumGrid::isRowNearViewport(int row, int extraViewportHeights) const
+{
+    const auto [first, last] = visibleArtworkRowRange(extraViewportHeights);
+    return first >= 0 && row >= first && row <= last;
+}
+
+void AlbumGrid::touchResidentArtwork(int row)
+{
+    const auto it = m_residentArtwork.find(row);
+    if (it == m_residentArtwork.end()) {
+        return;
+    }
+    m_artworkLru.splice(m_artworkLru.begin(), m_artworkLru, it->lruIt);
+}
+
+void AlbumGrid::touchVisibleArtwork()
+{
+    if (m_residentArtwork.isEmpty()) {
+        return;
+    }
+    const auto [first, last] = visibleArtworkRowRange(0);
+    if (first < 0) {
+        return;
+    }
+    for (int row = first; row <= last; ++row) {
+        touchResidentArtwork(row);
+    }
+}
+
+void AlbumGrid::removeResidentArtwork(int row)
+{
+    const auto it = m_residentArtwork.find(row);
+    if (it == m_residentArtwork.end()) {
+        return;
+    }
+    m_residentArtworkBytes = std::max<qint64>(0, m_residentArtworkBytes - it->bytes);
+    m_artworkLru.erase(it->lruIt);
+    m_residentArtwork.erase(it);
+}
+
+void AlbumGrid::evictArtworkToBudget(int protectedRow)
+{
+    auto *itemModel = qobject_cast<QStandardItemModel *>(model());
+    if (itemModel == nullptr || m_residentArtworkBytes <= m_artworkBudgetBytes) {
+        return;
+    }
+    const QIcon fallback = fallbackIcon();
+    while (m_residentArtworkBytes > m_artworkBudgetBytes && m_artworkLru.size() > 1) {
+        int victim = -1;
+        // Prefer evicting the least-recently-used row that is currently off-viewport.
+        for (auto it = m_artworkLru.rbegin(); it != m_artworkLru.rend(); ++it) {
+            if (*it != protectedRow && !isRowNearViewport(*it, 0)) {
+                victim = *it;
+                break;
+            }
+        }
+        // If all resident rows are on-viewport and still exceed a tight budget,
+        // fall back to the oldest non-protected row so the byte cap holds strictly.
+        if (victim < 0) {
+            for (auto it = m_artworkLru.rbegin(); it != m_artworkLru.rend(); ++it) {
+                if (*it != protectedRow) {
+                    victim = *it;
+                    break;
+                }
+            }
+        }
+        if (victim < 0) {
+            break;
+        }
+        if (QStandardItem *item = itemModel->item(victim); item != nullptr) {
+            item->setIcon(fallback);
+        }
+        removeResidentArtwork(victim);
+        m_requestedArtworkRows.remove(victim);
+    }
+}
+
+void AlbumGrid::scheduleVisibleArtworkLoad()
+{
+    if (m_artworkCache == nullptr || m_artworkTimer->isActive()) {
+        return;
+    }
+    const auto [first, last] = visibleArtworkRowRange(1);
+    if (first < 0) {
+        return;
+    }
+    for (int row = first; row <= last; ++row) {
+        if (!m_residentArtwork.contains(row) && !m_requestedArtworkRows.contains(row)) {
+            m_artworkTimer->start();
+            return;
+        }
+    }
+}
+
+void AlbumGrid::setArtworkMemoryBudgetBytes(qint64 bytes)
+{
+    m_artworkBudgetBytes = std::max<qint64>(0, bytes);
+    evictArtworkToBudget(-1);
+}
+
 void AlbumGrid::loadNextAlbumArtwork()
 {
     auto *itemModel = qobject_cast<QStandardItemModel *>(model());
-    if (itemModel == nullptr) {
+    if (itemModel == nullptr || m_artworkCache == nullptr) {
         m_artworkTimer->stop();
         return;
     }
 
-    while (m_nextArtworkRow < itemModel->rowCount()) {
-        QStandardItem *item = itemModel->item(m_nextArtworkRow);
-        const int row = m_nextArtworkRow;
-        ++m_nextArtworkRow;
-        if (item == nullptr || item->data(ArtworkGenerationRole).toInt() != m_artworkGeneration) {
-            continue;
+    const auto requestRow = [&](int row) -> bool {
+        if (m_residentArtwork.contains(row) || m_requestedArtworkRows.contains(row)) {
+            return false;
         }
-
+        QStandardItem *item = itemModel->item(row);
+        if (item == nullptr || item->data(ArtworkGenerationRole).toInt() != m_artworkGeneration) {
+            m_requestedArtworkRows.insert(row);
+            return false;
+        }
         const QString representativeDir = item->data(RepresentativeDirRole).toString();
         if (representativeDir.isEmpty()) {
-            return;
+            m_requestedArtworkRows.insert(row);
+            clearItemLoading(row);
+            return false;
         }
+        m_requestedArtworkRows.insert(row);
+        m_artworkCache->requestArtwork(QString::number(row), representativeDir, QString(), m_artworkRequestSize,
+                                       static_cast<quint64>(m_artworkGeneration));
+        return true;
+    };
 
-        // Request art asynchronously (folder art only for the grid). The SVG
-        // fallback is already set at item creation; onArtworkReady fills in the
-        // real cover when it arrives, guarded by the artwork generation.
-        if (m_artworkCache != nullptr) {
-            m_artworkCache->requestArtwork(QString::number(row), representativeDir, QString(), m_artworkRequestSize,
-                                           static_cast<quint64>(m_artworkGeneration));
+    // Priority 1: visible viewport plus one viewport of prefetch margin.
+    const auto [visFirst, visLast] = visibleArtworkRowRange(1);
+    if (visFirst >= 0) {
+        for (int row = visFirst; row <= visLast; ++row) {
+            if (requestRow(row)) {
+                return;
+            }
         }
-        return;
+    }
+
+    // Priority 2: warm nearby rows only while the decoded thumbnail LRU still
+    // has headroom, preventing needless decode/eviction churn on large libraries.
+    const qint64 estTileBytes = std::max<qint64>(
+        1, static_cast<qint64>(m_artworkRequestSize) * m_artworkRequestSize * 4);
+    const qint64 projectedBytes = m_residentArtworkBytes
+        + static_cast<qint64>(m_requestedArtworkRows.size()) * estTileBytes;
+    if (projectedBytes < m_artworkBudgetBytes) {
+        while (m_nextArtworkRow < itemModel->rowCount()) {
+            const int row = m_nextArtworkRow++;
+            if (requestRow(row)) {
+                return;
+            }
+        }
     }
 
     if (!m_populateTimer->isActive()) {
@@ -1392,13 +1568,18 @@ void AlbumGrid::releaseArtwork()
         return;
     }
     m_artworkTimer->stop();
+    ++m_artworkGeneration;
+    m_artworkLru.clear();
+    m_residentArtwork.clear();
+    m_requestedArtworkRows.clear();
+    m_residentArtworkBytes = 0;
     // Replace every decoded cover with the shared fallback icon, releasing the
-    // per-cell QPixmaps. Keeping the same fallback the cells already use means no
-    // new allocation for the placeholder.
-    const QIcon fallbackIcon(AlbumArtFallback::resourcePath(palette()));
+    // per-cell QPixmaps. Bumping the generation drops any in-flight replies.
+    const QIcon fallback = fallbackIcon();
     for (int i = 0; i < itemModel->rowCount(); ++i) {
         if (QStandardItem *item = itemModel->item(i); item != nullptr) {
-            item->setIcon(fallbackIcon);
+            item->setData(m_artworkGeneration, ArtworkGenerationRole);
+            item->setIcon(fallback);
         }
     }
 }
@@ -1409,8 +1590,9 @@ void AlbumGrid::reloadArtwork()
     if (itemModel == nullptr || m_artworkCache == nullptr) {
         return;
     }
-    // Re-stream covers from the top against the current generation; the artwork
+    // Re-stream visible covers against the current generation; the artwork
     // cache serves still-resident decodes instantly and re-reads the rest.
+    m_requestedArtworkRows.clear();
     m_nextArtworkRow = 0;
     if (itemModel->rowCount() > 0 && !m_artworkTimer->isActive()) {
         m_artworkTimer->start();
@@ -1431,9 +1613,24 @@ void AlbumGrid::onArtworkReady(const QString &token, const QImage &image, quint6
     if (!ok) {
         return; // not a grid token (e.g. the sidebar's "current")
     }
+    m_requestedArtworkRows.remove(row);
     QStandardItem *item = itemModel->item(row);
     if (item != nullptr && item->data(ArtworkGenerationRole).toInt() == m_artworkGeneration) {
-        item->setIcon(QIcon(QPixmap::fromImage(image)));
+        const QPixmap pixmap = QPixmap::fromImage(image);
+        const qint64 bytes = std::max<qint64>(
+            static_cast<qint64>(image.sizeInBytes()),
+            static_cast<qint64>(pixmap.width()) * pixmap.height() * 4);
+        item->setIcon(QIcon(pixmap));
+        if (const auto existing = m_residentArtwork.find(row); existing != m_residentArtwork.end()) {
+            m_residentArtworkBytes = std::max<qint64>(0, m_residentArtworkBytes - existing->bytes) + bytes;
+            existing->bytes = bytes;
+            m_artworkLru.splice(m_artworkLru.begin(), m_artworkLru, existing->lruIt);
+        } else {
+            m_artworkLru.push_front(row);
+            m_residentArtwork.insert(row, ResidentArtwork{m_artworkLru.begin(), bytes});
+            m_residentArtworkBytes += bytes;
+        }
+        evictArtworkToBudget(row);
     }
     clearItemLoading(row);
 }
@@ -1452,11 +1649,13 @@ void AlbumGrid::onArtworkMissing(const QString &token, quint64 generation)
     if (!ok) {
         return; // not a grid token (e.g. the sidebar's "current")
     }
+    m_requestedArtworkRows.remove(row);
+    removeResidentArtwork(row);
     QStandardItem *item = itemModel->item(row);
     if (item != nullptr && item->data(ArtworkGenerationRole).toInt() == m_artworkGeneration) {
         // No art for this album: ensure the fallback shows (clears any stale
         // cover carried over from a reused row).
-        item->setIcon(QIcon(AlbumArtFallback::resourcePath(palette())));
+        item->setIcon(fallbackIcon());
     }
     clearItemLoading(row);
 }

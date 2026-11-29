@@ -14,7 +14,6 @@
 #include <QSignalBlocker>
 #include "ui/DenseTableDelegate.h"
 #include "ui/HeaderLabelStyle.h"
-#include "ui/IdleReleaseController.h"
 #include "ui/NavigableTableView.h"
 #include "ui/NeighborColumnResizer.h"
 #include "ui/OverlayScrollBar.h"
@@ -736,7 +735,7 @@ private:
     QVector<int> m_hoverRatings;
 };
 
-PlaylistView::PlaylistView(QWidget *parent, int idleReleaseMs)
+PlaylistView::PlaylistView(QWidget *parent)
     : QWidget(parent)
 {
     setAcceptDrops(true);
@@ -918,32 +917,6 @@ PlaylistView::PlaylistView(QWidget *parent, int idleReleaseMs)
 
     updatePaneFocus();
     updateHeader();
-
-    // Free the populated track rows once the view has been hidden for a while;
-    // switchMainView calls reloadPlaylists() on the way back in, which refetches
-    // the items from the database (or saved-queue store).
-    new IdleReleaseController(this, [this] { releaseIdleResources(); }, {}, idleReleaseMs);
-}
-
-void PlaylistView::releaseIdleResources()
-{
-    rememberTracklistViewState();
-    if (usesCorePlaylists()) {
-        ++m_itemsRevision;
-        if (m_reader != nullptr) {
-            m_reader->supersede(this, m_itemsRevision);
-        }
-        m_playlistItems.clear();
-        m_trackCache.clear();
-        m_coreItemsStale = false;
-        m_afterItemsPlaylistId = 0;
-        m_afterItemsReload = {};
-    }
-    m_items.clear();
-    if (m_itemModel != nullptr) {
-        m_itemModel->setItems({});
-    }
-    m_loadedTracklistStateKey.clear();
 }
 
 QVector<Search::MatchDocument> PlaylistView::searchDocuments() const

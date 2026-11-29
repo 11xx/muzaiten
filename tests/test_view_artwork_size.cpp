@@ -5,6 +5,7 @@
 #include <QApplication>
 #include <QDir>
 #include <QImage>
+#include <QScrollBar>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
@@ -98,6 +99,81 @@ private slots:
         for (const QSize &size : deliveredSizes(ready, QStringLiteral("musicExplorer:"))) {
             QCOMPARE(size, QSize(expected, expected));
         }
+        QVERIFY(view.residentArtworkBytes() > 0);
+        view.releaseArtwork();
+        QCOMPARE(view.residentArtworkBytes(), qint64(0));
+        ready.clear();
+        view.reloadArtwork();
+        QTRY_VERIFY_WITH_TIMEOUT(deliveredSizes(ready, QStringLiteral("musicExplorer:")).size() >= 3, 10000);
+        QVERIFY(view.residentArtworkBytes() > 0);
+    }
+
+    // Claim: AlbumGrid strictly enforces its decoded thumbnail byte budget via
+    // LRU eviction, reloads evicted covers when scrolled back into view, and
+    // drops all resident pixmaps on releaseArtwork() (window minimize).
+    void albumGridEnforcesArtworkLruBudgetAndReleaseReload()
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        QVector<Album> albums;
+        for (int i = 0; i < 8; ++i) {
+            const QString title = QStringLiteral("Album %1").arg(i, 2, 10, QLatin1Char('0'));
+            const QString directory = root.filePath(title);
+            QVERIFY(QDir().mkpath(directory));
+            QImage cover(512, 512, QImage::Format_RGB32);
+            cover.fill(qRgb(20 + i * 25, 80, 200 - i * 15));
+            QVERIFY(cover.save(directory + QStringLiteral("/cover.png")));
+            Album album;
+            album.title = title;
+            album.albumArtistName = QStringLiteral("Artist");
+            album.date = QString::number(2020 - i);
+            album.trackCount = 1;
+            album.representativeDir = directory;
+            albums.append(album);
+        }
+
+        auto cache = openCache(root);
+        AlbumGrid grid;
+        QCOMPARE(grid.artworkMemoryBudgetBytes(), AlbumGrid::kDefaultArtworkMemoryBudgetBytes);
+        QCOMPARE(AlbumGrid::kDefaultArtworkMemoryBudgetBytes, qint64(64) * 1024 * 1024);
+
+        grid.setFixedSize(240, 320); // 1 column, ~1 visible row at a time
+        grid.setArtworkCache(cache.get());
+        grid.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&grid));
+
+        grid.setAlbums(albums, false);
+        const qint64 tileBytes = qint64(grid.artworkRequestSize()) * grid.artworkRequestSize() * 4;
+        const qint64 tightBudget = tileBytes * 2 + tileBytes / 2; // strictly fits at most 2 decoded covers
+        grid.setArtworkMemoryBudgetBytes(tightBudget);
+
+        QTRY_VERIFY_WITH_TIMEOUT(grid.residentArtworkCount() == 2, 10000);
+        QVERIFY2(grid.residentArtworkBytes() <= tightBudget,
+                 qPrintable(QStringLiteral("resident=%1 budget=%2").arg(grid.residentArtworkBytes()).arg(tightBudget)));
+        QCOMPARE(grid.residentArtworkCount(), 2);
+
+        // Scroll to the bottom so later albums load and evict earlier off-viewport rows.
+        QSignalSpy scrolledReady(cache.get(), &ArtworkCache::artworkReady);
+        grid.verticalScrollBar()->setValue(grid.verticalScrollBar()->maximum());
+        QTRY_VERIFY_WITH_TIMEOUT(scrolledReady.size() >= 1, 10000);
+        QVERIFY2(grid.residentArtworkBytes() <= tightBudget,
+                 qPrintable(QStringLiteral("resident=%1 budget=%2").arg(grid.residentArtworkBytes()).arg(tightBudget)));
+        QVERIFY(grid.residentArtworkCount() <= 2);
+
+        // Scroll back to top: evicted top rows must lazily re-request and reload.
+        scrolledReady.clear();
+        grid.verticalScrollBar()->setValue(0);
+        QTRY_VERIFY_WITH_TIMEOUT(scrolledReady.size() >= 1, 10000);
+        QVERIFY(grid.residentArtworkBytes() <= tightBudget);
+
+        // Window-minimize release drops resident artwork to 0; reload brings it back.
+        grid.releaseArtwork();
+        QCOMPARE(grid.residentArtworkBytes(), qint64(0));
+        QCOMPARE(grid.residentArtworkCount(), 0);
+        scrolledReady.clear();
+        grid.reloadArtwork();
+        QTRY_VERIFY_WITH_TIMEOUT(grid.residentArtworkCount() >= 1 && scrolledReady.size() >= 1, 10000);
+        QVERIFY(grid.residentArtworkBytes() <= tightBudget);
     }
 };
 

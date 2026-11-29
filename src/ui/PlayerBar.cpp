@@ -785,7 +785,6 @@ PlayerBar::PlayerBar(QWidget *parent)
     m_legacyAdoption = settingsMenu->addAction(QStringLiteral("Legacy library adoption…"), this, &PlayerBar::legacyAdoptionRequested);
     m_legacyAdoption->setVisible(false);
     QAction *searchRanking = settingsMenu->addAction(QStringLiteral("Search ranking…"));
-    QAction *memoryReclaim = settingsMenu->addAction(QStringLiteral("Memory reclaim…"));
     QAction *keybindings = settingsMenu->addAction(QStringLiteral("Keybinds…"));
     m_compactMenu = settingsMenu->addAction(QStringLiteral("Use compact menu"));
     m_compactMenu->setCheckable(true);
@@ -1130,7 +1129,6 @@ PlayerBar::PlayerBar(QWidget *parent)
     connect(artworkCache, &QAction::triggered, this, &PlayerBar::artworkCacheRequested);
     connect(playlistMetadataDisplay, &QAction::triggered, this, &PlayerBar::playlistMetadataDisplayRequested);
     connect(searchRanking, &QAction::triggered, this, &PlayerBar::searchRankingRequested);
-    connect(memoryReclaim, &QAction::triggered, this, &PlayerBar::memoryReclaimRequested);
     connect(keybindings, &QAction::triggered, this, &PlayerBar::keybindingsRequested);
     connect(resetPanelOrder, &QAction::triggered, this, &PlayerBar::resetPanelOrderRequested);
     connect(resetViewPreferences, &QAction::triggered, this, &PlayerBar::resetViewPreferencesRequested);

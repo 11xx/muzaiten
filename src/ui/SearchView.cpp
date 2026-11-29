@@ -7,7 +7,6 @@
 #include "search/SearchQuery.h"
 #include "search/SearchRecord.h"
 #include "search/SearchWorker.h"
-#include "ui/IdleReleaseController.h"
 #include "ui/OverlayScrollBar.h"
 #include "ui/ReadFailureBanner.h"
 #include "ui/SearchResultDelegate.h"
@@ -74,10 +73,10 @@ QString joinedTrackPaths(const QVector<Track> &tracks)
 
 }
 
-SearchView::SearchView(QWidget *parent, int idleReleaseMs, std::shared_ptr<const muzaiten::domain::CorePath> core)
+SearchView::SearchView(QWidget *parent, std::shared_ptr<const muzaiten::domain::CorePath> core)
     : QWidget(parent), m_core(std::move(core))
 {
-    setupUi(idleReleaseMs);
+    setupUi();
 }
 
 SearchView::~SearchView()
@@ -85,7 +84,7 @@ SearchView::~SearchView()
     teardownWorker();
 }
 
-void SearchView::setupUi(int idleReleaseMs)
+void SearchView::setupUi()
 {
     auto *layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
@@ -215,14 +214,6 @@ void SearchView::setupUi(int idleReleaseMs)
     m_resultList->viewport()->installEventFilter(this);
 
     updateStatusLabel();
-
-    // Free the resident index a while after the view is hidden (it's the bulk of
-    // the app's heap for a large library), and rebuild it on return — but only if
-    // it was actually freed, so quick re-opens stay instant.
-    new IdleReleaseController(this,
-                              [this] { releaseIdleResources(); },
-                              [this] { if (!m_dbPath.isEmpty()) ensureIndexLoaded(m_dbPath); },
-                              idleReleaseMs);
 }
 
 void SearchView::changeEvent(QEvent *event)
@@ -552,33 +543,6 @@ void SearchView::teardownWorker()
         m_workerThread = nullptr;
         m_worker = nullptr;
     }
-}
-
-void SearchView::releaseIdleResources()
-{
-    if (m_worker) {
-        if (m_core) m_worker->supersedeBuild();
-        QMetaObject::invokeMethod(m_worker, "clearIndex", Qt::QueuedConnection);
-    }
-    m_indexLoaded = false;
-    m_indexStreaming = false;
-    m_indexRefreshing = false;
-    m_cacheUpdatedRecently = false;
-    m_spinnerTimer->stop();
-    m_streamRerunTimer->stop();
-    m_cacheMsgTimer->stop();
-    m_totalIndexed = 0;
-    m_hiddenMatchCount = 0;
-    QSizePolicy hiddenPolicy = m_hiddenLabel->sizePolicy();
-    hiddenPolicy.setRetainSizeWhenHidden(false);
-    m_hiddenLabel->setSizePolicy(hiddenPolicy);
-    m_hiddenLabel->clear();
-    m_hiddenLabel->hide();
-    m_model->clear();
-    if (m_failureBanner != nullptr) {
-        m_failureBanner->clearError();
-    }
-    clearAnnotationLoadError();
 }
 
 void SearchView::onTextChanged()

@@ -330,7 +330,6 @@ set(MUZAITEN_SOURCES
     src/ui/FileExplorerView.cpp
     src/ui/FileExplorerKeybindings.cpp
     src/ui/KeybindCatalog.cpp
-    src/ui/IdleReleaseController.cpp
     src/ui/KeybindingsDialog.cpp
     src/ui/TasteProfileDialog.cpp
     src/ui/GenreCurationDialog.cpp
@@ -515,7 +514,6 @@ set(MUZAITEN_HEADERS
     src/ui/DenseTableDelegate.h
     src/ui/FileExplorerView.h
     src/ui/FileExplorerKeybindings.h
-    src/ui/IdleReleaseController.h
     src/ui/KeybindingsDialog.h
     src/ui/TasteProfileDialog.h
     src/ui/GenreCurationDialog.h
@@ -746,7 +744,6 @@ set(MUZAITEN_UI_SUPPORT_SOURCES
     src/ui/DenseTableDelegate.cpp
     src/ui/FileExplorerKeybindings.cpp
     src/ui/KeybindCatalog.cpp
-    src/ui/IdleReleaseController.cpp
     src/ui/MainPanelKeybindings.cpp
     src/ui/MenuHighlightStyle.cpp
     src/ui/NavigableTableView.cpp

@@ -994,15 +994,6 @@ target_link_libraries(test_shutdown_signal_guard PRIVATE muzaiten_core Qt6::Core
 target_compile_features(test_shutdown_signal_guard PRIVATE cxx_std_26)
 add_test(NAME test_shutdown_signal_guard COMMAND test_shutdown_signal_guard)
 
-add_executable(test_idle_release_controller
-    test_idle_release_controller.cpp
-)
-target_include_directories(test_idle_release_controller PRIVATE ../src)
-target_link_libraries(test_idle_release_controller PRIVATE muzaiten_ui_support Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Test)
-target_compile_features(test_idle_release_controller PRIVATE cxx_std_26)
-add_test(NAME test_idle_release_controller COMMAND test_idle_release_controller)
-set_tests_properties(test_idle_release_controller PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
-
 add_executable(test_menu_highlight_style test_menu_highlight_style.cpp)
 target_include_directories(test_menu_highlight_style PRIVATE ../src)
 target_link_libraries(test_menu_highlight_style PRIVATE muzaiten_ui_support Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Test)

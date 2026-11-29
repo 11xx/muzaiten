@@ -6,7 +6,6 @@
 #include "core/MusicSort.h"
 #include "scanner/LibraryScanner.h"
 #include "scanner/TagReader.h"
-#include "ui/IdleReleaseController.h"
 #include "ui/OverlayScrollBar.h"
 #include "ui/PanelSearchBar.h"
 #include "ui/ReadFailureBanner.h"
@@ -166,7 +165,7 @@ QString cleanPath(const QString &path)
 
 } // namespace
 
-FileExplorerView::FileExplorerView(QWidget *parent, int idleReleaseMs)
+FileExplorerView::FileExplorerView(QWidget *parent)
     : QWidget(parent)
 {
     auto *layout = new QVBoxLayout(this);
@@ -292,19 +291,6 @@ FileExplorerView::FileExplorerView(QWidget *parent, int idleReleaseMs)
         const auto file = current->data(0, TrackRole).value<Track>().localFile;
         m_lastSelectedByDir.insert(m_currentDirectory, {current->data(0, PathRole).toString(), file ? file->id : QString{}});
     });
-
-    // Drop the populated tree once the explorer has been hidden for a while; the
-    // owning view repopulates it (setLibraryEntries / setRootPath) on the next
-    // navigation, and per-directory selection memory survives the release.
-    new IdleReleaseController(this, [this] { releaseIdleResources(); }, {}, idleReleaseMs);
-}
-
-void FileExplorerView::releaseIdleResources()
-{
-    m_metadataTimer->stop();
-    m_pendingMetadata.clear();
-    ++m_modelRevision;
-    m_tree->clear();
 }
 
 QVector<Search::MatchDocument> FileExplorerView::searchDocuments() const

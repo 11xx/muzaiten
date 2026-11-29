@@ -250,12 +250,9 @@ private:
     void noteLibraryAlbumCount(const QVector<Artist> &artists);
     void configurePlaylistMetadataDisplay();
     void configureSearchRanking();
-    void configureMemoryReclaim();
     void configureKeybindings();
     KeyBindingOverrides savedKeyBindingOverrides(const char *scopeId) const;
     void loadSearchRankingConfig();
-    int idleReleaseMs() const;
-    int deepReleaseMs() const;
     void jumpToTrackInfoArtist(const QString &artistName);
     void jumpToTrackInfoAlbum(const QString &artistName, const QString &albumTitle);
     void showRadioCustomization();

@@ -4,9 +4,12 @@
 #include "core/MusicSort.h"
 #include "search/SearchMatcher.h"
 
+#include <QHash>
 #include <QListView>
 #include <QSet>
 #include <QVector>
+
+#include <list>
 
 class ArtworkCache;
 class QEvent;
@@ -30,11 +33,19 @@ public:
     void setAlbums(const QVector<Album> &albums, bool freshLoad = false);
     void updateReleaseRating(const QString &releaseKey, int rating0To100, bool hasUserRating);
     // Drops the decoded cover thumbnails (reverting every cell to the fallback
-    // art) to reclaim memory while the grid is idle-hidden; reloadArtwork()
-    // re-streams the covers when the library view is shown again. The album rows
-    // themselves are untouched, so the layout and selection survive.
+    // art) to reclaim memory while the window is minimized; reloadArtwork()
+    // re-streams visible covers when restored. Album rows, layout, and
+    // selection survive untouched.
     void releaseArtwork();
     void reloadArtwork();
+    // Byte cap on resident decoded cover thumbnails held on grid items.
+    // Off-viewport thumbnails are evicted LRU back to the fallback icon and
+    // re-requested automatically when scrolled back into view.
+    static constexpr qint64 kDefaultArtworkMemoryBudgetBytes = 64LL * 1024 * 1024;
+    void setArtworkMemoryBudgetBytes(qint64 bytes);
+    qint64 artworkMemoryBudgetBytes() const { return m_artworkBudgetBytes; }
+    qint64 residentArtworkBytes() const { return m_residentArtworkBytes; }
+    int residentArtworkCount() const { return static_cast<int>(m_residentArtwork.size()); }
     // Square pixel size the grid requests covers at: its drawn art size in
     // device pixels, rounded up to the artwork size ladder.
     int artworkRequestSize() const { return m_artworkRequestSize; }
@@ -100,6 +111,7 @@ protected:
     void leaveEvent(QEvent *event) override;
     void wheelEvent(QWheelEvent *event) override;
     void resizeEvent(QResizeEvent *event) override;
+    void scrollContentsBy(int dx, int dy) override;
     bool event(QEvent *event) override;
 
 private:
@@ -121,6 +133,18 @@ private:
     void onArtworkReady(const QString &token, const QImage &image, quint64 generation);
     void onArtworkMissing(const QString &token, quint64 generation);
     void clearItemLoading(int row);
+    struct ResidentArtwork {
+        std::list<int>::iterator lruIt;
+        qint64 bytes = 0;
+    };
+    QPair<int, int> visibleArtworkRowRange(int extraViewportHeights = 0) const;
+    bool isRowNearViewport(int row, int extraViewportHeights = 0) const;
+    void touchResidentArtwork(int row);
+    void touchVisibleArtwork();
+    void evictArtworkToBudget(int protectedRow = -1);
+    void removeResidentArtwork(int row);
+    void scheduleVisibleArtworkLoad();
+    QIcon fallbackIcon() const;
     void reselectMarkedAlbums();
     // Emits albumNarrowFollowRequested for the current action set (the marked
     // albums, or the lone current album when nothing is marked).
@@ -170,6 +194,11 @@ private:
     qsizetype m_nextAlbumRow = 0;
     int m_nextArtworkRow = 0;
     int m_artworkGeneration = 0;
+    std::list<int> m_artworkLru; // MRU at front, LRU at back
+    QHash<int, ResidentArtwork> m_residentArtwork;
+    QSet<int> m_requestedArtworkRows;
+    qint64 m_residentArtworkBytes = 0;
+    qint64 m_artworkBudgetBytes = kDefaultArtworkMemoryBudgetBytes;
     int m_cellWidth = 204;   // configured base (C-scroll target / persisted)
     int m_cellHeight = 292;
     int m_artSize = 176;

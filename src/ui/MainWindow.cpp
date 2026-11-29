@@ -10,6 +10,7 @@
 #include <limits>
 
 #include "app/AppCore.h"
+#include "core/AllocatorTuning.h"
 #include "core/MusicSort.h"
 #include "core/MediaRef.h"
 #include "core/Rating.h"
@@ -47,7 +48,6 @@
 #include "ui/FileExplorerKeybindings.h"
 #include "ui/FileExplorerView.h"
 #include "ui/GenreCurationDialog.h"
-#include "ui/IdleReleaseController.h"
 #include "ui/KeybindCatalog.h"
 #include "ui/KeybindingsDialog.h"
 #include "ui/LinkRootsDialog.h"
@@ -123,6 +123,7 @@
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QCloseEvent>
+#include <QWindowStateChangeEvent>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QRegularExpression>
@@ -160,9 +161,6 @@ constexpr int kArtistSidebarMinimumWidth = 180;
 constexpr int kCenterPaneMinimumWidth = 500;
 constexpr int kRightSidebarMinimumWidth = 220;
 constexpr int kPanelMinimumHeight = 140;
-constexpr int kDefaultIdleReleaseSeconds = 60;
-constexpr int kDefaultDeepReleaseSeconds = 300;
-constexpr int kMaxMemoryReleaseSeconds = 3600;
 constexpr int kAutomaticSavedQueueLimit = 15;
 
 QString mainArtistSidebarStyleSheet(const QWidget *widget)
@@ -571,27 +569,6 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
     m_rootSplitter->setStretchFactor(2, 0);
     m_rootSplitter->setSizes({197, 1296, 298});
     restylePanelBorders();
-
-    // The library home stays constructed (it's the default view), but its decoded
-    // cover thumbnails are the single biggest heap consumer. Drop them once the
-    // user has been on another screen past the idle window, and re-stream them
-    // when they return.
-    new IdleReleaseController(m_rootSplitter,
-                             [this] { m_albumGrid->releaseArtwork(); },
-                             [this] { m_albumGrid->reloadArtwork(); },
-                             idleReleaseMs());
-    // A longer second tier asks SQLite to drop retained artwork-cache pages too.
-    // Returning to the library can still re-stream covers, but a long stay on a
-    // different screen reclaims more memory than dropping per-cell QIcons alone.
-    new IdleReleaseController(m_rootSplitter,
-                             [this] {
-                                 QMetaObject::invokeMethod(m_artworkCache, "releaseCacheMemory", Qt::QueuedConnection);
-                                 if (m_libraryReader != nullptr) {
-                                     m_libraryReader->releaseIdleMemory(/*dropBrowseIndex=*/true);
-                                 }
-                             },
-                             {},
-                             deepReleaseMs());
 
     m_panelSearch = new PanelSearchController(central);
 
@@ -1295,7 +1272,6 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
     connect(m_playerBar, &PlayerBar::artworkCacheRequested, this, &MainWindow::configureArtworkCache);
     connect(m_playerBar, &PlayerBar::playlistMetadataDisplayRequested, this, &MainWindow::configurePlaylistMetadataDisplay);
     connect(m_playerBar, &PlayerBar::searchRankingRequested, this, &MainWindow::configureSearchRanking);
-    connect(m_playerBar, &PlayerBar::memoryReclaimRequested, this, &MainWindow::configureMemoryReclaim);
     connect(m_playerBar, &PlayerBar::keybindingsRequested, this, &MainWindow::configureKeybindings);
     connect(m_playerBar, &PlayerBar::resetPanelOrderRequested, this, &MainWindow::resetPanelOrder);
     connect(m_playerBar, &PlayerBar::resetViewPreferencesRequested, this, &MainWindow::resetViewPreferences);
@@ -1616,6 +1592,38 @@ void MainWindow::changeEvent(QEvent *event)
         restylePanelBorders();
         if (m_playerBar != nullptr) {
             m_playerBar->scheduleThemeRefresh();
+        }
+    } else if (event->type() == QEvent::WindowStateChange) {
+        const auto *stateEvent = static_cast<const QWindowStateChangeEvent *>(event);
+        const bool wasMinimized = (stateEvent->oldState() & Qt::WindowMinimized) != 0;
+        const bool nowMinimized = isMinimized();
+        if (nowMinimized && !wasMinimized) {
+            if (m_albumGrid != nullptr) {
+                m_albumGrid->releaseArtwork();
+            }
+            if (m_musicExplorerView != nullptr) {
+                m_musicExplorerView->releaseArtwork();
+            }
+            if (m_artworkCache != nullptr) {
+                QMetaObject::invokeMethod(m_artworkCache, "releaseCacheMemory", Qt::QueuedConnection);
+            }
+            if (m_libraryReader != nullptr) {
+                m_libraryReader->releaseIdleMemory(/*dropBrowseIndex=*/false);
+            }
+            if (m_libraryWriter != nullptr) {
+                m_libraryWriter->releaseIdleMemory();
+            }
+            if (m_core != nullptr) {
+                m_core->post([](AppCore &core) { core.trimMemoryCaches(); });
+            }
+            muzaiten::AllocatorTuning::reclaimUnusedMemory();
+        } else if (!nowMinimized && wasMinimized) {
+            if (m_albumGrid != nullptr) {
+                m_albumGrid->reloadArtwork();
+            }
+            if (m_musicExplorerView != nullptr) {
+                m_musicExplorerView->reloadArtwork();
+            }
         }
     }
 }
@@ -2286,7 +2294,7 @@ SearchView *MainWindow::ensureSearchView()
         return m_searchView;
     }
 
-    m_searchView = new SearchView(m_mainStack, idleReleaseMs(), m_core->environment().localCatalogue);
+    m_searchView = new SearchView(m_mainStack, m_core->environment().localCatalogue);
     m_searchView->setRankConfig(Search::RankConfig::fromJsonString(m_librarySettings->setting(QStringLiteral("search.ranking"))));
     m_searchView->setQueueIsPlaylistSourced(queueIsPlaylistSourced());
     m_searchView->setTrackFlagResolver([this](const Track &track, const QString &flag) {
@@ -2357,13 +2365,12 @@ void MainWindow::ensureFileExplorers()
         return;
     }
 
-    const int idleMs = idleReleaseMs();
-    m_libraryFileExplorer = new FileExplorerView(m_mainStack, idleMs);
+    m_libraryFileExplorer = new FileExplorerView(m_mainStack);
     m_libraryFileExplorer->setMode(FileExplorerMode::Library);
     m_libraryFileExplorer->setModeTitle(QStringLiteral("Library Explorer"));
     m_libraryFileExplorer->setQueueIsPlaylistSourced(queueIsPlaylistSourced());
 
-    m_freeRoamFileExplorer = new FileExplorerView(m_mainStack, idleMs);
+    m_freeRoamFileExplorer = new FileExplorerView(m_mainStack);
     m_freeRoamFileExplorer->setMode(FileExplorerMode::FreeRoam);
     m_freeRoamFileExplorer->setRootPath(m_freeRoamDirectory.isEmpty() ? QDir::homePath() : m_freeRoamDirectory);
     m_freeRoamFileExplorer->setModeTitle(QStringLiteral("File System Explorer"));
@@ -2835,7 +2842,7 @@ PlaylistView *MainWindow::ensurePlaylistView()
         return m_playlistView;
     }
 
-    m_playlistView = new PlaylistView(m_mainStack, idleReleaseMs());
+    m_playlistView = new PlaylistView(m_mainStack);
     m_playlistView->setPlayIntentRevision(m_queueReplaceRevision);
     m_playlistView->setCoreClient(m_core);
     m_playlistView->setLibraryServices(m_libraryReader, m_libraryWriter);
@@ -4149,24 +4156,6 @@ void MainWindow::loadSearchRankingConfig()
     }
 }
 
-int MainWindow::idleReleaseMs() const
-{
-    const int seconds = std::clamp(m_state->setting(QStringLiteral("memory.idleReleaseSeconds"),
-                                                    QString::number(kDefaultIdleReleaseSeconds)).toInt(),
-                                   0,
-                                   kMaxMemoryReleaseSeconds);
-    return seconds * 1000;
-}
-
-int MainWindow::deepReleaseMs() const
-{
-    const int seconds = std::clamp(m_state->setting(QStringLiteral("memory.deepReleaseSeconds"),
-                                                    QString::number(kDefaultDeepReleaseSeconds)).toInt(),
-                                   0,
-                                   kMaxMemoryReleaseSeconds);
-    return seconds * 1000;
-}
-
 void MainWindow::configureSearchRanking()
 {
     const QString json = m_librarySettings->setting(QStringLiteral("search.ranking"));
@@ -4184,48 +4173,6 @@ void MainWindow::configureSearchRanking()
         m_searchView->setRankConfig(updated);
     }
     statusBar()->showMessage(QStringLiteral("Search ranking updated"), 3000);
-}
-
-void MainWindow::configureMemoryReclaim()
-{
-    QDialog dialog(this);
-    dialog.setWindowTitle(QStringLiteral("Memory reclaim"));
-    auto *layout = new QVBoxLayout(&dialog);
-    auto *form = new QFormLayout;
-
-    auto *idleSeconds = new QSpinBox(&dialog);
-    idleSeconds->setRange(0, kMaxMemoryReleaseSeconds);
-    idleSeconds->setSuffix(QStringLiteral(" seconds"));
-    idleSeconds->setSpecialValueText(QStringLiteral("Disabled"));
-    idleSeconds->setValue(std::clamp(m_state->setting(QStringLiteral("memory.idleReleaseSeconds"),
-                                                      QString::number(kDefaultIdleReleaseSeconds)).toInt(),
-                                     0,
-                                     kMaxMemoryReleaseSeconds));
-    form->addRow(QStringLiteral("Hidden screen release:"), idleSeconds);
-
-    auto *deepSeconds = new QSpinBox(&dialog);
-    deepSeconds->setRange(0, kMaxMemoryReleaseSeconds);
-    deepSeconds->setSuffix(QStringLiteral(" seconds"));
-    deepSeconds->setSpecialValueText(QStringLiteral("Disabled"));
-    deepSeconds->setValue(std::clamp(m_state->setting(QStringLiteral("memory.deepReleaseSeconds"),
-                                                      QString::number(kDefaultDeepReleaseSeconds)).toInt(),
-                                     0,
-                                     kMaxMemoryReleaseSeconds));
-    form->addRow(QStringLiteral("Artwork cache release:"), deepSeconds);
-
-    layout->addLayout(form);
-    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
-    layout->addWidget(buttons);
-    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
-    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-
-    if (dialog.exec() != QDialog::Accepted) {
-        return;
-    }
-
-    m_state->setSetting(QStringLiteral("memory.idleReleaseSeconds"), QString::number(idleSeconds->value()));
-    m_state->setSetting(QStringLiteral("memory.deepReleaseSeconds"), QString::number(deepSeconds->value()));
-    statusBar()->showMessage(QStringLiteral("Memory reclaim settings updated"), 3000);
 }
 
 void MainWindow::configureLinkRoots()

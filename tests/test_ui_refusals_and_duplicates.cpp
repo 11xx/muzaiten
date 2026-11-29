@@ -777,7 +777,7 @@ void TestUiRefusalsAndDuplicates::refreshRefusalPreservesConfirmedRowsAcrossView
 
     // 4. SearchView refresh failure preserves confirmed search results and recovers on Retry.
     {
-        SearchView searchView(nullptr, IdleReleaseController::kDefaultIdleMs, desktop.client()->environment().localCatalogue);
+        SearchView searchView(nullptr, desktop.client()->environment().localCatalogue);
         searchView.resize(800, 400);
         searchView.show();
         searchView.ensureIndexLoaded(stores.library(false));

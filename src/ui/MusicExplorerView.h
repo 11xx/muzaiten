@@ -14,6 +14,7 @@
 #include <QWidget>
 
 #include <functional>
+#include <list>
 #include <optional>
 
 class ArtworkCache;
@@ -30,6 +31,12 @@ public:
     explicit MusicExplorerView(QWidget *parent = nullptr);
 
     void setArtworkCache(ArtworkCache *cache);
+    // Drops decoded card covers while the window is minimized; reloadArtwork()
+    // re-streams covers when restored.
+    void releaseArtwork();
+    void reloadArtwork();
+    static constexpr qint64 kDefaultArtworkMemoryBudgetBytes = 64LL * 1024 * 1024;
+    qint64 residentArtworkBytes() const { return m_artByTitleBytes; }
     // Square pixel size the cards request covers at: their drawn art size in
     // device pixels, rounded up to the artwork size ladder.
     int artworkRequestSize() const;
@@ -133,6 +140,8 @@ private:
     bool recomputeEffectiveMetrics();
     void applySortedAlbums(const QVector<Album> &albums);
     void clearContent();
+    void recordArtworkImage(const QString &title, const QImage &image);
+    void evictArtworkToBudget(const QString &protectedTitle = {});
     void requestVisibleArtwork();
     void requestArtworkForAlbum(int row);
     void setCurrentRowInternal(int row, bool ensureVisible);
@@ -169,6 +178,9 @@ private:
     QVector<AlbumCard *> m_cards;
     QVector<QWidget *> m_gridRows;
     QHash<QString, QImage> m_artByTitle;
+    std::list<QString> m_artLru;
+    QHash<QString, std::list<QString>::iterator> m_artLruPos;
+    qint64 m_artByTitleBytes = 0;
     std::function<void(const Album &, QObject *, std::function<void(Async::Result<QVector<Track>>)>)> m_trackProvider;
     quint64 m_tracksRevision = 0;
     // The album whose tracks the inline table currently lists.
