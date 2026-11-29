@@ -20,7 +20,7 @@ QString formatHunkLabel(const QueuePlaylistDiffHunk &hunk)
     const QString artist = trackdisplay::artist(hunk.track);
     const QString trackText = artist.isEmpty()
         ? title
-        : QStringLiteral("%1 — %2").arg(title, artist);
+        : QStringLiteral("%1 - %2").arg(title, artist);
     QString prefix;
     QString detail;
     switch (hunk.kind) {
@@ -50,8 +50,8 @@ QueuePlaylistDiffDialog::QueuePlaylistDiffDialog(const Inputs &inputs, QWidget *
     , m_inputs(inputs)
 {
     setWindowTitle(m_inputs.playlistName.isEmpty()
-        ? QStringLiteral("Queue ↔ Playlist Diff")
-        : QStringLiteral("Queue ↔ Playlist Diff — %1").arg(m_inputs.playlistName));
+        ? QStringLiteral("Queue / Playlist Diff")
+        : QStringLiteral("Queue / Playlist Diff: %1").arg(m_inputs.playlistName));
     resize(640, 440);
 
     auto *layout = new QVBoxLayout(this);

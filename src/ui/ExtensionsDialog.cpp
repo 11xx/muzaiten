@@ -64,7 +64,7 @@ QString vaultDescription(ExtensionSecrets::VaultState vault, Backend backend)
         if (vault.unlocked)
             return QStringLiteral("Optional passphrase vault unlocked (not active while %1 is selected).").arg(backendLabel(backend));
         if (vault.result == SecretResult::Ok || vault.result == SecretResult::Missing || vault.result == SecretResult::Locked)
-            return QStringLiteral("Passphrase vault is optional — only needed if you switch Credential storage to Passphrase vault on a desktop without an OS keyring.");
+            return QStringLiteral("Passphrase vault is optional. Only needed if you switch Credential storage to Passphrase vault on a desktop without an OS keyring.");
     }
     switch (vault.result) {
     case SecretResult::Ok:
