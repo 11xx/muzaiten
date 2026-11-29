@@ -81,8 +81,14 @@ public:
     void setRadioActive(bool active);
     void appendAndPlay(const Track &track); void playTracksNext(const QVector<Track> &tracks);
     void appendTracks(const QVector<Track> &tracks); void injectTracks(const QVector<Track> &tracks);
+    void insertTracksAt(int destinationRow, const QVector<Track> &tracks);
     void moveRows(const QVector<int> &rows, int destinationRow);
     void removeRows(const QVector<int> &rows);
+    void deduplicateQueue();
+    void undoQueueEdit();
+    void redoQueueEdit();
+    bool canUndoQueueEdit() const;
+    bool canRedoQueueEdit() const;
     void clearKeepingCurrent(); void clearAll(); void collapsePlayNext();
     void patchTracksFromMetadata(const QVector<Track> &tracks);
     void markTracksMissing(const QStringList &paths);

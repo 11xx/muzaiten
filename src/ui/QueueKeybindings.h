@@ -12,6 +12,15 @@ namespace QueueAction {
     inline constexpr auto PageUp         = "page_up";
     inline constexpr auto MoveItemDown   = "move_item_down";
     inline constexpr auto MoveItemUp     = "move_item_up";
+    inline constexpr auto MoveItemTop    = "move_item_top";
+    inline constexpr auto MoveItemBottom = "move_item_bottom";
+    inline constexpr auto PromoteToPlayNext = "promote_to_play_next";
+    inline constexpr auto CutSelected    = "cut_selected";
+    inline constexpr auto CopySelected   = "copy_selected";
+    inline constexpr auto PasteTracks    = "paste_tracks";
+    inline constexpr auto DeduplicateQueue = "deduplicate_queue";
+    inline constexpr auto UndoEdit       = "undo_edit";
+    inline constexpr auto RedoEdit       = "redo_edit";
     inline constexpr auto PlaySelected   = "play_selected";
     inline constexpr auto RemoveSelected = "remove_selected";
     inline constexpr auto ClearQueue     = "clear_queue";

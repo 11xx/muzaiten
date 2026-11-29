@@ -28,6 +28,8 @@ public:
     int currentIndex() const { return m_currentIndex; }
     int playNextBegin() const { return m_playNextBegin; }
     int playNextEnd() const { return m_playNextEnd; }
+    bool canUndoEdit() const { return m_canUndoEdit; }
+    bool canRedoEdit() const { return m_canRedoEdit; }
     QVector<Search::MatchDocument> searchDocuments() const;
 
 signals:
@@ -43,4 +45,6 @@ private:
     int m_currentIndex = -1;
     int m_playNextBegin = -1;
     int m_playNextEnd = -1;
+    bool m_canUndoEdit = false;
+    bool m_canRedoEdit = false;
 };

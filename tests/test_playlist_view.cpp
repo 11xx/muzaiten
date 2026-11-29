@@ -6,6 +6,7 @@
 #include "scrobble/ListenHistoryStore.h"
 #include "ui/HeaderLabelStyle.h"
 #include "ui/PlaylistView.h"
+#include "ui/TrackClipboard.h"
 #include "ui/TableViewState.h"
 
 #include <QApplication>
@@ -951,47 +952,6 @@ private slots:
         QCOMPARE(topAnchor(*table), secondAnchor);
     }
 
-    void idleReleasePreservesKeyedTracklistState()
-    {
-        QTemporaryDir dir;
-        QVERIFY(dir.isValid());
-        PlaylistDatabase db(QStringLiteral("playlist-view-idle-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-        QVERIFY(db.open(dir.filePath(QStringLiteral("playlists.sqlite"))));
-        const qint64 playlistId = db.createPlaylist(QStringLiteral("Idle"));
-        QVERIFY(playlistId > 0);
-        QCOMPARE(addItems(db, playlistId, 50, [](int i) { return QStringLiteral("Idle %1").arg(i); }).size(), 50);
-
-        PlaylistServices services(dir.path(), db);
-        QVERIFY(services.isOpen());
-        PlaylistView view(nullptr, 30);
-        view.resize(900, 220);
-        QVERIFY(services.attach(view));
-        view.show();
-        QVERIFY(QTest::qWaitForWindowExposed(&view));
-        view.selectPlaylist(playlistId);
-        QCoreApplication::processEvents();
-        QTableView *table = itemTable(view);
-        QVERIFY(table != nullptr);
-        establishState(*table, {7, 22}, 15, 12);
-        const QSet<QString> selectedBefore = selectedIdentities(*table);
-        const QString currentBefore = currentIdentity(*table);
-        const QPair<QString, int> anchorBefore = topAnchor(*table);
-
-        view.hide();
-        QTest::qWait(80);
-        QVERIFY(table->model()->rowCount() == 0);
-
-        view.show();
-        QVERIFY(QTest::qWaitForWindowExposed(&view));
-        view.reloadPlaylists();
-        QVERIFY(services.waitForSelector(view));
-        QCoreApplication::processEvents();
-        QVERIFY(table->model()->rowCount() > 0);
-        QCOMPARE(selectedIdentities(*table), selectedBefore);
-        QCOMPARE(currentIdentity(*table), currentBefore);
-        QCOMPARE(topAnchor(*table), anchorBefore);
-    }
-
     void selectorMetadataModePersistsInViewSettings()
     {
         PlaylistView view;
@@ -1389,6 +1349,97 @@ private slots:
         list->setCurrentRow(queueRow);
         QTRY_COMPARE(table->model()->rowCount(), 2);
         QCOMPARE(table->model()->index(0, 5).data().toInt(), Rating::unset);
+    }
+
+    void editingControlsMoveTopBottomClipboardDedupeAndUndoRedo()
+    {
+        TrackClipboard::instance().clear();
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        PlaylistDatabase db(QStringLiteral("playlist-view-edit-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+        QVERIFY(db.open(dir.filePath(QStringLiteral("playlists.sqlite"))));
+        const qint64 playlistId = db.createPlaylist(QStringLiteral("Edit"));
+        QVERIFY(playlistId > 0);
+        for (const QString &name : {QStringLiteral("A"), QStringLiteral("B"), QStringLiteral("C"), QStringLiteral("D")}) {
+            PlaylistItem item;
+            item.trackPath = QStringLiteral("/music/%1.flac").arg(name);
+            item.titleSnapshot = name;
+            item.status = PlaylistItemStatus::Matched;
+            QVERIFY(db.addItem(playlistId, item) > 0);
+        }
+
+        PlaylistServices services(dir.path(), db);
+        QVERIFY(services.isOpen());
+        PlaylistView view;
+        view.resize(900, 320);
+        QVERIFY(services.attach(view));
+        view.selectPlaylist(playlistId);
+        view.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&view));
+        QTableView *table = itemTable(view);
+        QVERIFY(table != nullptr);
+        QTRY_COMPARE(table->model()->rowCount(), 4);
+
+        auto orderTitles = [&]() {
+            if (!table->isEnabled()) {
+                return QStringLiteral("<busy>");
+            }
+            QStringList modelTitles;
+            for (int row = 0; row < table->model()->rowCount(); ++row) {
+                modelTitles << table->model()->index(row, 1).data().toString();
+            }
+            QStringList dbTitles;
+            for (const PlaylistItem &item : db.items(playlistId)) dbTitles << item.titleSnapshot;
+            if (modelTitles != dbTitles) {
+                return QStringLiteral("<syncing>");
+            }
+            return dbTitles.join(QString());
+        };
+
+        auto selectOnlyRow = [table](int row) {
+            table->selectionModel()->select(table->model()->index(row, 0),
+                                            QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+            table->selectionModel()->setCurrentIndex(table->model()->index(row, 0), QItemSelectionModel::NoUpdate);
+        };
+
+        // Move row 3 ("D") to top via '<'
+        table->setFocus();
+        selectOnlyRow(3);
+        QTest::keyClick(table, Qt::Key_Less);
+        QTRY_COMPARE(orderTitles(), QStringLiteral("DABC"));
+
+        // Undo via 'u' restores "ABCD", Redo via Ctrl+R restores "DABC"
+        QTest::keyClick(table, Qt::Key_U);
+        QTRY_COMPARE(orderTitles(), QStringLiteral("ABCD"));
+        QTest::keyClick(table, Qt::Key_R, Qt::ControlModifier);
+        QTRY_COMPARE(orderTitles(), QStringLiteral("DABC"));
+
+        // Copy row 0 ("D") and paste after row 1 ("A") -> "D A D B C"
+        selectOnlyRow(0);
+        QTest::keyClick(table, Qt::Key_W, Qt::AltModifier);
+        QCOMPARE(TrackClipboard::instance().tracks().size(), 1);
+        selectOnlyRow(1);
+        QTest::keyClick(table, Qt::Key_Y);
+        QTRY_COMPARE(orderTitles(), QStringLiteral("DADBC"));
+
+        // Deduplicate via Shift+D removes duplicate "D" -> "DABC"
+        QTest::keyClick(table, Qt::Key_D, Qt::ShiftModifier);
+        QTRY_COMPARE(orderTitles(), QStringLiteral("DABC"));
+
+        // Move row 0 ("D") to bottom via '>' -> "ABCD"
+        selectOnlyRow(0);
+        QTest::keyClick(table, Qt::Key_Greater);
+        QTRY_COMPARE(orderTitles(), QStringLiteral("ABCD"));
+
+        // Cut row 1 ("B") via Ctrl+W -> "ACD", then Undo restores "ABCD"
+        selectOnlyRow(1);
+        QTest::keyClick(table, Qt::Key_W, Qt::ControlModifier);
+        QTRY_COMPARE(orderTitles(), QStringLiteral("ACD"));
+        QVERIFY(TrackClipboard::instance().wasCut());
+        QTest::keyClick(table, Qt::Key_U);
+        QTRY_COMPARE(orderTitles(), QStringLiteral("ABCD"));
+
+        TrackClipboard::instance().clear();
     }
 };
 

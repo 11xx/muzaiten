@@ -258,6 +258,9 @@ private slots:
     void stagedStartSurvivesQueuePreservingMutations();
     void resetQueueChangedCurrentClearsStagedStart();
     void queueResetEmitsOnceOnlyForReset();
+    void insertTracksAtAdjustsCurrentIndexAndIsUndoable();
+    void deduplicateQueueKeepsPlayingOccurrenceAndSupportsUndoRedo();
+    void multiStepQueueUndoRedoPreservesPlayback();
     void stopAfterOrdinaryPauseResumeDoesNotDuplicateNotification();
     void stopAfterManualNavigationClearsStagedNotification();
     void stopAfterLateSuppressionCommitsPreparedShuffleRow();
@@ -3669,6 +3672,89 @@ void PlayerCoreTest::dsdTakeoverAcceptanceRevalidatesPathBeforeCommit()
         QCOMPARE(committed, QStringList{"/live-fallback.flac"});
         QCOMPARE(m_backend->playedUrls, QVector<QUrl>{QUrl::fromLocalFile(QStringLiteral("/live-fallback.flac"))});
     }
+}
+
+void PlayerCoreTest::insertTracksAtAdjustsCurrentIndexAndIsUndoable()
+{
+    m_core->resetQueue(makeTracks({"/a", "/b", "/c"}));
+    m_core->playAt(1);
+    QVERIFY(!m_core->canUndoQueueEdit());
+
+    m_core->insertTracksAt(1, makeTracks({"/x", "/y"}));
+    QCOMPARE(m_core->queue().size(), 5);
+    QCOMPARE(m_core->queue().at(0).path, QStringLiteral("/a"));
+    QCOMPARE(m_core->queue().at(1).path, QStringLiteral("/x"));
+    QCOMPARE(m_core->queue().at(2).path, QStringLiteral("/y"));
+    QCOMPARE(m_core->queue().at(3).path, QStringLiteral("/b"));
+    QCOMPARE(m_core->queueIndex(), 3);
+    QVERIFY(m_core->canUndoQueueEdit());
+
+    QVERIFY(m_core->undoQueueEdit());
+    QCOMPARE(m_core->queue().size(), 3);
+    QCOMPARE(m_core->queueIndex(), 1);
+    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/b"));
+    QVERIFY(m_core->canRedoQueueEdit());
+
+    QVERIFY(m_core->redoQueueEdit());
+    QCOMPARE(m_core->queue().size(), 5);
+    QCOMPARE(m_core->queueIndex(), 3);
+    QCOMPARE(m_core->queue().at(1).path, QStringLiteral("/x"));
+}
+
+void PlayerCoreTest::deduplicateQueueKeepsPlayingOccurrenceAndSupportsUndoRedo()
+{
+    m_core->resetQueue(makeTracks({"/a", "/b", "/a", "/c", "/b"}));
+    m_core->playAt(2); // currently playing the SECOND "/a"
+
+    const int removed = m_core->deduplicateQueue();
+    QCOMPARE(removed, 2);
+    QCOMPARE(m_core->queue().size(), 3);
+    QCOMPARE(m_core->queue().at(0).path, QStringLiteral("/b"));
+    QCOMPARE(m_core->queue().at(1).path, QStringLiteral("/a"));
+    QCOMPARE(m_core->queue().at(2).path, QStringLiteral("/c"));
+    QCOMPARE(m_core->queueIndex(), 1);
+    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/a"));
+
+    QCOMPARE(m_core->deduplicateQueue(), 0);
+
+    QVERIFY(m_core->undoQueueEdit());
+    QCOMPARE(m_core->queue().size(), 5);
+    QCOMPARE(m_core->queueIndex(), 2);
+
+    QVERIFY(m_core->redoQueueEdit());
+    QCOMPARE(m_core->queue().size(), 3);
+    QCOMPARE(m_core->queueIndex(), 1);
+}
+
+void PlayerCoreTest::multiStepQueueUndoRedoPreservesPlayback()
+{
+    m_core->resetQueue(makeTracks({"/a", "/b", "/c", "/d"}));
+    m_core->playAt(1); // playing /b
+    const qsizetype playsBefore = m_backend->playedUrls.size();
+
+    m_core->moveRows({0, 2}, 4); // [/b, /d, /a, /c], current /b at 0
+    QCOMPARE(m_core->queue().at(0).path, QStringLiteral("/b"));
+    QCOMPARE(m_core->queueIndex(), 0);
+
+    m_core->removeRows({1}); // [/b, /a, /c]
+    QCOMPARE(m_core->queue().size(), 3);
+
+    QVERIFY(m_core->undoQueueEdit()); // back to [/b, /d, /a, /c]
+    QCOMPARE(m_core->queue().size(), 4);
+    QCOMPARE(m_core->queue().at(1).path, QStringLiteral("/d"));
+    QCOMPARE(m_core->queueIndex(), 0);
+    QCOMPARE(m_backend->playedUrls.size(), playsBefore);
+
+    QVERIFY(m_core->undoQueueEdit()); // back to [/a, /b, /c, /d], current /b at 1
+    QCOMPARE(m_core->queue().at(0).path, QStringLiteral("/a"));
+    QCOMPARE(m_core->queueIndex(), 1);
+    QCOMPARE(m_backend->playedUrls.size(), playsBefore);
+
+    QVERIFY(!m_core->undoQueueEdit());
+    QVERIFY(m_core->redoQueueEdit());
+    QCOMPARE(m_core->queue().at(0).path, QStringLiteral("/b"));
+    QCOMPARE(m_core->queueIndex(), 0);
+    QCOMPARE(m_backend->playedUrls.size(), playsBefore);
 }
 
 QTEST_GUILESS_MAIN(PlayerCoreTest)

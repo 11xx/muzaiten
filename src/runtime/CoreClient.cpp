@@ -88,6 +88,12 @@ void PlayerClient::appendAndPlay(const Track &track) { m_client.post(CoreCommand
 void PlayerClient::playTracksNext(const QVector<Track> &tracks) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::PlayTracksNext, .tracks = tracks}); }
 void PlayerClient::appendTracks(const QVector<Track> &tracks) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::AppendTracks, .tracks = tracks}); }
 void PlayerClient::injectTracks(const QVector<Track> &tracks) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::InjectTracks, .tracks = tracks}); }
+void PlayerClient::insertTracksAt(int destination, const QVector<Track> &tracks)
+{
+    CoreCommand command{.kind = CoreCommand::Kind::InsertTracksAt, .tracks = tracks};
+    command.destination = destination;
+    m_client.post(std::move(command));
+}
 void PlayerClient::moveRows(const QVector<int> &rows, int destination)
 {
     CoreCommand command{.kind = CoreCommand::Kind::MoveRows};
@@ -102,6 +108,11 @@ void PlayerClient::removeRows(const QVector<int> &rows)
     for (int row : rows) command.rows.append(rowRef(row));
     m_client.post(std::move(command));
 }
+void PlayerClient::deduplicateQueue() { m_client.post(CoreCommand{.kind = CoreCommand::Kind::DeduplicateQueue}); }
+void PlayerClient::undoQueueEdit() { m_client.post(CoreCommand{.kind = CoreCommand::Kind::UndoQueueEdit}); }
+void PlayerClient::redoQueueEdit() { m_client.post(CoreCommand{.kind = CoreCommand::Kind::RedoQueueEdit}); }
+bool PlayerClient::canUndoQueueEdit() const { return m_client.snapshot().queue.canUndoEdit; }
+bool PlayerClient::canRedoQueueEdit() const { return m_client.snapshot().queue.canRedoEdit; }
 void PlayerClient::clearKeepingCurrent() { m_client.post(CoreCommand{.kind = CoreCommand::Kind::ClearKeepingCurrent}); }
 void PlayerClient::clearAll() { m_client.post(CoreCommand{.kind = CoreCommand::Kind::ClearAll}); }
 void PlayerClient::collapsePlayNext() { m_client.post(CoreCommand{.kind = CoreCommand::Kind::CollapsePlayNext}); }

@@ -16,6 +16,7 @@ SnapshotPublisher::SnapshotPublisher(AppCore &core, QObject *parent)
     auto *backend = core.backend();
     const auto structureChanged = [this] { ++m_contentRevision; publish(); };
     connect(player, &PlayerCore::queueChanged, this, structureChanged);
+    connect(player, &PlayerCore::queueUndoStateChanged, this, &SnapshotPublisher::publish);
     connect(player, &PlayerCore::queueReset, this, [this, structureChanged] { ++m_queueResetSerial; structureChanged(); });
     connect(player, &PlayerCore::queueTracksChanged, this, [this] { ++m_contentRevision; publish(); });
     connect(player, &PlayerCore::currentIndexChanged, this, [this](int, bool userInitiated) {
@@ -83,6 +84,8 @@ PlayerSnapshot SnapshotPublisher::snapshot() const
     result.queue.tracks = player->queue();
     result.queue.currentIndex = player->queueIndex();
     result.queue.playNextInsertIndex = player->playNextInsertIndex();
+    result.queue.canUndoEdit = player->canUndoQueueEdit();
+    result.queue.canRedoEdit = player->canRedoQueueEdit();
     result.queue.id = session->queueId();
     result.queue.sourceKind = session->sourceKind();
     result.queue.sourcePlaylistId = session->sourcePlaylistId();

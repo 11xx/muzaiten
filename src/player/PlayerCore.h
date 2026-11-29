@@ -190,8 +190,14 @@ public:
     // (see MainWindow::prepareQueueForTrackAddition) -- exactly what a batch of
     // radio picks must NOT do, since they were never part of that playlist.
     void injectTracks(const QVector<Track> &tracks);
+    void insertTracksAt(int destinationRow, const QVector<Track> &tracks);
     void moveRows(const QVector<int> &rows, int destinationRow);
     void removeRows(const QVector<int> &rows);
+    int deduplicateQueue();
+    bool undoQueueEdit();
+    bool redoQueueEdit();
+    bool canUndoQueueEdit() const { return !m_queueUndoStack.isEmpty(); }
+    bool canRedoQueueEdit() const { return !m_queueRedoStack.isEmpty(); }
     // Queue clearing; user confirmation and snapshot/backlog policy stay with
     // the caller.
     void clearKeepingCurrent();
@@ -229,6 +235,7 @@ signals:
     void aboutToInjectLibraryTrack(const Track &track);
     // Queue contents/order changed; observers re-derive every queue view.
     void queueChanged();
+    void queueUndoStateChanged();
     // A silent queue replacement completed; emitted because resetQueue() intentionally does not emit queueChanged.
     void queueReset();
     // Queue track metadata changed in place; row order/current index did not.
@@ -391,6 +398,13 @@ private:
     void finishCurrentTrack(std::optional<PreResolvedAutoNext> preResolved, bool emitFinishedSignal = true);
     QString resolvePath(const Track &track) const;
     bool acceptTrack(const Track &track) const;
+    struct QueueEditSnapshot {
+        QVector<Track> queue;
+        int queueIndex = -1;
+        int playNextInsertIndex = -1;
+    };
+    void pushQueueUndoSnapshot();
+    void restoreQueueEditSnapshot(const QueueEditSnapshot &snapshot);
 
     PlaybackBackend *m_backend = nullptr;
     MediaResolver *m_mediaResolver = nullptr;
@@ -503,4 +517,7 @@ private:
     // one loop instead of recursing a stack frame per skipped track.
     bool m_skipInProgress = false;
     bool m_skipPending = false;
+    QVector<QueueEditSnapshot> m_queueUndoStack;
+    QVector<QueueEditSnapshot> m_queueRedoStack;
+    bool m_suppressQueueUndo = false;
 };

@@ -118,6 +118,8 @@ void QueueStore::setSnapshot(const QueueSnapshot &snapshot)
 {
     const bool rowsChanged = m_revision != snapshot.revision;
     m_revision = snapshot.revision;
+    m_canUndoEdit = snapshot.canUndoEdit;
+    m_canRedoEdit = snapshot.canRedoEdit;
     if (rowsChanged) setTracks(snapshot.tracks);
     setCurrentIndex(snapshot.currentIndex);
     setPlayNextRange(snapshot.currentIndex + 1, snapshot.playNextInsertIndex);

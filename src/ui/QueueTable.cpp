@@ -19,6 +19,7 @@
 #include "ui/SelectionColors.h"
 #include "ui/StarRating.h"
 #include "ui/StarRatingDelegate.h"
+#include "ui/TrackClipboard.h"
 #include "ui/TrackMenuSections.h"
 
 #include <QAbstractItemView>
@@ -956,27 +957,160 @@ void QueueTable::moveSelectedRows(int delta)
     if (delta == 0 || rowCount() == 0) {
         return;
     }
-    QVector<int> rows = selectedRowsForAction();
-    const bool contiguous = !rows.isEmpty() && rows.back() - rows.front() + 1 == rows.size();
-    if (!contiguous) {
-        if (currentRow() < 0) {
-            return;
-        }
-        rows = {currentRow()};
-    }
-    const int first = rows.front();
-    const int last = rows.back();
-    if ((delta < 0 && first == 0) || (delta > 0 && last >= rowCount() - 1)) {
+    const QVector<int> rows = selectedRowsForAction();
+    if (rows.isEmpty()) {
         return;
     }
-    // The destination is an insertion point in the current order: before the row
-    // above the block, or after the row below it.
-    const int destination = delta > 0 ? last + 2 : first - 1;
-    const int newFirst = delta > 0 ? first + 1 : first - 1;
+    const bool contiguous = rows.back() - rows.front() + 1 == rows.size();
+    const int first = rows.front();
+    const int last = rows.back();
+    if (contiguous && ((delta < 0 && first == 0) || (delta > 0 && last >= rowCount() - 1))) {
+        return;
+    }
+    const int destination = delta > 0
+        ? std::min(rowCount(), last + 2)
+        : std::max(0, first - 1);
+    moveSelectedRowsTo(destination, delta);
+}
+
+void QueueTable::moveSelectedRowsTo(int destination, int direction)
+{
+    if (rowCount() == 0) {
+        return;
+    }
+    const QVector<int> rows = selectedRowsForAction();
+    if (rows.isEmpty()) {
+        return;
+    }
+    destination = std::clamp(destination, 0, rowCount());
+    int removedBefore = 0;
+    for (int row : rows) {
+        if (row < destination) {
+            ++removedBefore;
+        }
+    }
+    const int adjustedDestination = destination - removedBefore;
+    bool alreadyInPlace = true;
+    for (int i = 0; i < rows.size(); ++i) {
+        if (rows.at(i) != adjustedDestination + i) {
+            alreadyInPlace = false;
+            break;
+        }
+    }
+    if (alreadyInPlace) {
+        return;
+    }
     const int cursor = currentRow();
-    const int cursorOffset = cursor >= first && cursor <= last ? cursor - first : 0;
-    m_movedRows = MovedRows{newFirst, static_cast<int>(rows.size()), newFirst + cursorOffset, delta};
+    int cursorIndex = static_cast<int>(rows.indexOf(cursor));
+    if (cursorIndex < 0) {
+        cursorIndex = 0;
+    }
+    m_movedRows = MovedRows{adjustedDestination, static_cast<int>(rows.size()),
+                            adjustedDestination + cursorIndex, direction};
     emit rowsMoveRequested(rows, destination);
+}
+
+void QueueTable::moveSelectedRowsToTop()
+{
+    moveSelectedRowsTo(0, -1);
+}
+
+void QueueTable::moveSelectedRowsToBottom()
+{
+    moveSelectedRowsTo(rowCount(), +1);
+}
+
+void QueueTable::promoteSelectedRowsToPlayNext()
+{
+    if (m_store == nullptr || rowCount() <= 1) {
+        return;
+    }
+    const int target = m_store->currentIndex() >= 0
+        ? std::clamp(m_store->currentIndex() + 1, 0, rowCount())
+        : 0;
+    moveSelectedRowsTo(target, 0);
+}
+
+void QueueTable::cutSelectedRows()
+{
+    if (m_store == nullptr) {
+        return;
+    }
+    const QVector<int> rows = selectedRowsForAction();
+    if (rows.isEmpty()) {
+        return;
+    }
+    QVector<Track> tracks;
+    tracks.reserve(rows.size());
+    for (int row : rows) {
+        if (row >= 0 && row < m_store->tracks().size()) {
+            tracks.push_back(m_store->tracks().at(row));
+        }
+    }
+    if (tracks.isEmpty()) {
+        return;
+    }
+    TrackClipboard::instance().setTracks(std::move(tracks), /*cut=*/true);
+    emit rowsRemoveRequested(rows);
+}
+
+void QueueTable::copySelectedRows()
+{
+    if (m_store == nullptr) {
+        return;
+    }
+    const QVector<int> rows = selectedRowsForAction();
+    if (rows.isEmpty()) {
+        return;
+    }
+    QVector<Track> tracks;
+    tracks.reserve(rows.size());
+    for (int row : rows) {
+        if (row >= 0 && row < m_store->tracks().size()) {
+            tracks.push_back(m_store->tracks().at(row));
+        }
+    }
+    if (!tracks.isEmpty()) {
+        TrackClipboard::instance().setTracks(std::move(tracks), /*cut=*/false);
+    }
+}
+
+void QueueTable::pasteTracks()
+{
+    if (m_store == nullptr || TrackClipboard::instance().isEmpty()) {
+        return;
+    }
+    const QVector<Track> tracks = TrackClipboard::instance().tracks();
+    const int destination = currentRow() >= 0 ? currentRow() + 1 : rowCount();
+    CoreCommand command;
+    command.kind = CoreCommand::Kind::InsertTracksAt;
+    command.destination = destination;
+    command.tracks = tracks;
+    emit queueCommandRequested(std::move(command));
+}
+
+void QueueTable::deduplicateQueue()
+{
+    if (m_store == nullptr || rowCount() <= 1) {
+        return;
+    }
+    CoreCommand command;
+    command.kind = CoreCommand::Kind::DeduplicateQueue;
+    emit queueCommandRequested(std::move(command));
+}
+
+void QueueTable::undoQueueEdit()
+{
+    CoreCommand command;
+    command.kind = CoreCommand::Kind::UndoQueueEdit;
+    emit queueCommandRequested(std::move(command));
+}
+
+void QueueTable::redoQueueEdit()
+{
+    CoreCommand command;
+    command.kind = CoreCommand::Kind::RedoQueueEdit;
+    emit queueCommandRequested(std::move(command));
 }
 
 void QueueTable::activateCurrentRow()
@@ -1310,6 +1444,24 @@ void QueueTable::showQueueMenu(const QPoint &pos)
     if (!menu.actions().isEmpty() && !menu.actions().last()->isSeparator()) {
         menu.addSeparator();
     }
+    QAction *moveTop = menu.addAction(QStringLiteral("Move to top"));
+    moveTop->setEnabled(rowCount() > 1);
+    connect(moveTop, &QAction::triggered, this, &QueueTable::moveSelectedRowsToTop);
+    QAction *moveBottom = menu.addAction(QStringLiteral("Move to bottom"));
+    moveBottom->setEnabled(rowCount() > 1);
+    connect(moveBottom, &QAction::triggered, this, &QueueTable::moveSelectedRowsToBottom);
+    QAction *promoteNext = menu.addAction(QStringLiteral("Move after playing"));
+    promoteNext->setEnabled(rowCount() > 1 && m_store->currentIndex() >= 0);
+    connect(promoteNext, &QAction::triggered, this, &QueueTable::promoteSelectedRowsToPlayNext);
+    menu.addSeparator();
+    QAction *cutAction = menu.addAction(QStringLiteral("Cut"));
+    connect(cutAction, &QAction::triggered, this, &QueueTable::cutSelectedRows);
+    QAction *copyAction = menu.addAction(QStringLiteral("Copy"));
+    connect(copyAction, &QAction::triggered, this, &QueueTable::copySelectedRows);
+    QAction *pasteAction = menu.addAction(QStringLiteral("Paste"));
+    pasteAction->setEnabled(!TrackClipboard::instance().isEmpty());
+    connect(pasteAction, &QAction::triggered, this, &QueueTable::pasteTracks);
+    menu.addSeparator();
     QAction *removeSelected = menu.addAction(QStringLiteral("Remove selected"));
     connect(removeSelected, &QAction::triggered, this, [this, actionRefs, actionRow] {
         CoreCommand command; command.kind = CoreCommand::Kind::RemoveRows; command.rows = actionRefs; command.row = actionRow;
@@ -1325,6 +1477,31 @@ void QueueTable::appendQueueWideActions(QMenu &menu)
 {
     if (m_store == nullptr) {
         return;
+    }
+
+    if (!TrackClipboard::instance().isEmpty() && menu.actions().isEmpty()) {
+        QAction *pasteAction = menu.addAction(QStringLiteral("Paste tracks"));
+        connect(pasteAction, &QAction::triggered, this, &QueueTable::pasteTracks);
+    }
+    if (m_store->canUndoEdit() || m_store->canRedoEdit()) {
+        if (!menu.actions().isEmpty() && !menu.actions().last()->isSeparator()) {
+            menu.addSeparator();
+        }
+        if (m_store->canUndoEdit()) {
+            QAction *undoAction = menu.addAction(QStringLiteral("Undo queue edit"));
+            connect(undoAction, &QAction::triggered, this, &QueueTable::undoQueueEdit);
+        }
+        if (m_store->canRedoEdit()) {
+            QAction *redoAction = menu.addAction(QStringLiteral("Redo queue edit"));
+            connect(redoAction, &QAction::triggered, this, &QueueTable::redoQueueEdit);
+        }
+    }
+    if (rowCount() > 1) {
+        if (!menu.actions().isEmpty() && !menu.actions().last()->isSeparator()) {
+            menu.addSeparator();
+        }
+        QAction *dedupeAction = menu.addAction(QStringLiteral("Remove duplicates"));
+        connect(dedupeAction, &QAction::triggered, this, &QueueTable::deduplicateQueue);
     }
 
     QAction *clearPlayNext = menu.addAction(QStringLiteral("Clear play next priority"));
@@ -1385,6 +1562,24 @@ bool QueueTable::handleKeyPress(QKeyEvent *event)
         moveSelectedRows(+1);
     } else if (action == QString::fromLatin1(QueueAction::MoveItemUp)) {
         moveSelectedRows(-1);
+    } else if (action == QString::fromLatin1(QueueAction::MoveItemTop)) {
+        moveSelectedRowsToTop();
+    } else if (action == QString::fromLatin1(QueueAction::MoveItemBottom)) {
+        moveSelectedRowsToBottom();
+    } else if (action == QString::fromLatin1(QueueAction::PromoteToPlayNext)) {
+        promoteSelectedRowsToPlayNext();
+    } else if (action == QString::fromLatin1(QueueAction::CutSelected)) {
+        cutSelectedRows();
+    } else if (action == QString::fromLatin1(QueueAction::CopySelected)) {
+        copySelectedRows();
+    } else if (action == QString::fromLatin1(QueueAction::PasteTracks)) {
+        pasteTracks();
+    } else if (action == QString::fromLatin1(QueueAction::DeduplicateQueue)) {
+        deduplicateQueue();
+    } else if (action == QString::fromLatin1(QueueAction::UndoEdit)) {
+        undoQueueEdit();
+    } else if (action == QString::fromLatin1(QueueAction::RedoEdit)) {
+        redoQueueEdit();
     } else if (action == QString::fromLatin1(QueueAction::PlaySelected)) {
         activateCurrentRow();
     } else if (action == QString::fromLatin1(QueueAction::RemoveSelected)) {

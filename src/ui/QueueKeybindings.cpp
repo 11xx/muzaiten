@@ -7,7 +7,7 @@ QVector<KeyBindingProfile> defaultQueueKeyBindingProfiles()
     KeyBindingProfile profile;
     profile.name = QStringLiteral("dired_hjkl");
     profile.label = QStringLiteral("Dired-style + hjkl arrows");
-    profile.hintText = QStringLiteral("j/n↓ k/p↑ N/P move item C-v/M-v page Ret play d remove c clear x clear-priority f file l library o playing / search Esc/C-g clear");
+    profile.hintText = QStringLiteral("j/n↓ k/p↑ N/P/</> move m next C-w/M-w/y cut/copy/paste u/C-r undo/redo d remove D dedupe c clear o playing / search");
     profile.bindings = {
         {Qt::Key_J, MoveDown},
         {Qt::Key_N, MoveDown},
@@ -19,6 +19,19 @@ QVector<KeyBindingProfile> defaultQueueKeyBindingProfiles()
         {QKeySequence(Qt::ControlModifier | Qt::Key_P), MoveUp},
         {QKeySequence(Qt::ShiftModifier | Qt::Key_N), MoveItemDown},
         {QKeySequence(Qt::ShiftModifier | Qt::Key_P), MoveItemUp},
+        {Qt::Key_Less, MoveItemTop},
+        {Qt::Key_Greater, MoveItemBottom},
+        {Qt::Key_M, PromoteToPlayNext},
+        {QKeySequence(Qt::ControlModifier | Qt::Key_W), CutSelected},
+        {QKeySequence(Qt::AltModifier | Qt::Key_W), CopySelected},
+        {Qt::Key_Y, PasteTracks},
+        {QKeySequence(Qt::ControlModifier | Qt::ShiftModifier | Qt::Key_V), PasteTracks},
+        {QKeySequence(Qt::ShiftModifier | Qt::Key_D), DeduplicateQueue},
+        {Qt::Key_U, UndoEdit},
+        {QKeySequence(Qt::ControlModifier | Qt::Key_Z), UndoEdit},
+        {QKeySequence(Qt::ControlModifier | Qt::Key_Slash), UndoEdit},
+        {QKeySequence(Qt::ControlModifier | Qt::Key_R), RedoEdit},
+        {QKeySequence(Qt::ControlModifier | Qt::ShiftModifier | Qt::Key_Z), RedoEdit},
         {Qt::Key_PageDown, PageDown},
         {QKeySequence(Qt::ControlModifier | Qt::Key_V), PageDown},
         {Qt::Key_PageUp, PageUp},

@@ -3,6 +3,7 @@
 #include "ui/QueueStore.h"
 #include "ui/QueueTable.h"
 #include "ui/QueueKeybindings.h"
+#include "ui/TrackClipboard.h"
 #include "ui/ResponsiveColumnLayout.h"
 #include "ui/StarRatingDelegate.h"
 
@@ -530,13 +531,79 @@ private slots:
         QVERIFY(view->selectionModel()->isRowSelected(2, {}));
         QVERIFY(view->selectionModel()->isRowSelected(3, {}));
 
-        // A scattered selection moves only the cursor row.
+        // A discontiguous selection gathers into an ordered block and moves together.
         table.setCurrentRow(0);
         view->selectionModel()->select(view->model()->index(4, 0),
                                        QItemSelectionModel::Select | QItemSelectionModel::Rows);
         QTest::keyClick(view, Qt::Key_N, Qt::ShiftModifier);
-        QCOMPARE(titles(store), QStringLiteral("dbace"));
-        QCOMPARE(table.currentRow(), 1);
+        QCOMPARE(titles(store), QStringLiteral("dacbe"));
+        QCOMPARE(table.currentRow(), 3);
+        QCOMPARE(view->selectionModel()->selectedRows().size(), 2);
+        QVERIFY(view->selectionModel()->isRowSelected(3, {}));
+        QVERIFY(view->selectionModel()->isRowSelected(4, {}));
+    }
+
+    void moveToTopBottomPromoteClipboardDedupeAndUndoRedo()
+    {
+        TrackClipboard::instance().clear();
+        QueueStore store;
+        store.setSnapshot(tracksNamed({"a", "b", "c", "d", "e"}), 1, -1, -1);
+        QueueTable table(QueueTablePreset::FullScreen);
+        table.setQueueStore(&store);
+        applyMovesLikePlayerCore(table, store);
+        auto *view = table.findChild<QTableView *>();
+        QVERIFY(view != nullptr);
+
+        QVector<CoreCommand> commands;
+        connect(&table, &QueueTable::queueCommandRequested, &table,
+                [&commands](CoreCommand command) { commands.push_back(std::move(command)); });
+        QSignalSpy removeSpy(&table, &QueueTable::rowsRemoveRequested);
+
+        // Discontiguous selection [1, 3] ("b", "d") -> Move to top (<)
+        table.setCurrentRow(1);
+        view->selectionModel()->select(view->model()->index(3, 0),
+                                       QItemSelectionModel::Select | QItemSelectionModel::Rows);
+        QTest::keyClick(view, Qt::Key_Less);
+        QCOMPARE(titles(store), QStringLiteral("bdace"));
+        QVERIFY(view->selectionModel()->isRowSelected(0, {}));
+        QVERIFY(view->selectionModel()->isRowSelected(1, {}));
+
+        // Move to bottom (>)
+        QTest::keyClick(view, Qt::Key_Greater);
+        QCOMPARE(titles(store), QStringLiteral("acebd"));
+
+        // Promote after playing (m): currentIndex is 1 ("c"), select row 4 ("d") -> lands at row 2
+        table.setCurrentRow(4);
+        QTest::keyClick(view, Qt::Key_M);
+        QCOMPARE(titles(store), QStringLiteral("acdeb"));
+
+        // Copy (Alt+W) and Paste (y) right after cursor
+        table.setCurrentRow(0);
+        QTest::keyClick(view, Qt::Key_W, Qt::AltModifier);
+        QCOMPARE(TrackClipboard::instance().tracks().size(), 1);
+        QCOMPARE(TrackClipboard::instance().tracks().first().title, QStringLiteral("a"));
+
+        QTest::keyClick(view, Qt::Key_Y);
+        QCOMPARE(commands.size(), 1);
+        QCOMPARE(commands.last().kind, CoreCommand::Kind::InsertTracksAt);
+        QCOMPARE(commands.last().destination, 1);
+        QCOMPARE(commands.last().tracks.size(), 1);
+
+        // Cut (Ctrl+W) captures tracks and emits remove
+        table.setCurrentRow(2);
+        QTest::keyClick(view, Qt::Key_W, Qt::ControlModifier);
+        QVERIFY(TrackClipboard::instance().wasCut());
+        QCOMPARE(TrackClipboard::instance().tracks().first().title, QStringLiteral("d"));
+        QCOMPARE(removeSpy.count(), 1);
+
+        // Deduplicate (Shift+D), Undo (u), Redo (Ctrl+R)
+        QTest::keyClick(view, Qt::Key_D, Qt::ShiftModifier);
+        QCOMPARE(commands.last().kind, CoreCommand::Kind::DeduplicateQueue);
+        QTest::keyClick(view, Qt::Key_U);
+        QCOMPARE(commands.last().kind, CoreCommand::Kind::UndoQueueEdit);
+        QTest::keyClick(view, Qt::Key_R, Qt::ControlModifier);
+        QCOMPARE(commands.last().kind, CoreCommand::Kind::RedoQueueEdit);
+        TrackClipboard::instance().clear();
     }
 
     void customKeysReplaceAnActionsPresetKeys()

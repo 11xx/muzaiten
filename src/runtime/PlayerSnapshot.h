@@ -23,6 +23,8 @@ struct QueueSnapshot {
     QVector<Track> tracks;
     int currentIndex = -1;
     int playNextInsertIndex = -1;
+    bool canUndoEdit = false;
+    bool canRedoEdit = false;
     QString id;
     QString sourceKind = QStringLiteral("queue");
     qint64 sourcePlaylistId = 0;

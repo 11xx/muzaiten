@@ -101,8 +101,23 @@ CommandReply executeCommand(AppCore &core, SnapshotPublisher &publisher,
     case Kind::PlayTracksNext: player->playTracksNext(command.tracks); break;
     case Kind::AppendTracks: player->appendTracks(command.tracks); break;
     case Kind::InjectTracks: player->injectTracks(command.tracks); break;
+    case Kind::InsertTracksAt: player->insertTracksAt(command.destination, command.tracks); break;
     case Kind::MoveRows: player->moveRows(rows, command.destination); break;
     case Kind::RemoveRows: core.recordUserQueueRemovals(rows); player->removeRows(rows); break;
+    case Kind::DeduplicateQueue: {
+        const int removed = player->deduplicateQueue();
+        emit core.notice(removed > 0
+            ? (removed == 1 ? QStringLiteral("Removed 1 duplicate track from queue")
+                            : QStringLiteral("Removed %1 duplicate tracks from queue").arg(removed))
+            : QStringLiteral("No duplicate tracks in queue"), 3000);
+        break;
+    }
+    case Kind::UndoQueueEdit:
+        if (player->undoQueueEdit()) emit core.notice(QStringLiteral("Undid queue edit"), 2500);
+        break;
+    case Kind::RedoQueueEdit:
+        if (player->redoQueueEdit()) emit core.notice(QStringLiteral("Redid queue edit"), 2500);
+        break;
     case Kind::ClearKeepingCurrent: player->clearKeepingCurrent(); break;
     case Kind::ClearAll: player->clearAll(); break;
     case Kind::CollapsePlayNext: player->collapsePlayNext(); break;

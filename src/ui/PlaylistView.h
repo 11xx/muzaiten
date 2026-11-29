@@ -144,6 +144,14 @@ public slots:
     void addCurrentPlaylistToQueue();
     void moveCurrentItemUp();
     void moveCurrentItemDown();
+    void moveSelectedItemsToTop();
+    void moveSelectedItemsToBottom();
+    void cutSelectedItems();
+    void copySelectedItems();
+    void pasteItems();
+    void deduplicateCurrentPlaylist();
+    void undoLastChange();
+    void redoLastChange();
 
 signals:
     void personalMenuRequested(class QMenu &menu, const Track &track);
@@ -242,8 +250,9 @@ private:
     // reorder (keyboard or drag) and removal — snapshots the playlist's items
     // first; undo restores that snapshot, re-adding removed rows as needed.
     void pushUndoSnapshot();
-    void undoLastChange();
     void restorePlaylistItems(qint64 playlistId, const QVector<PlaylistItem> &snapshot);
+    QVector<int> selectedItemDisplayRows() const;
+    QVector<Track> selectedTracksForClipboard() const;
     // Recomputes which display row (if any) the now-playing track maps to and
     // pushes it to the item delegates. Called on track/queue-source change and
     // whenever the tracklist is rebuilt (populateItems).
@@ -347,6 +356,7 @@ private:
         QVector<PlaylistItem> items;  // canonical ordinal order, pre-mutation
     };
     QVector<UndoSnapshot> m_undoStack;
+    QVector<UndoSnapshot> m_redoStack;
     QSet<qint64> m_importingPlaylists;   // placeholders with a live drop-import
     QTimer *m_spinnerTimer = nullptr;    // animates the selector spinner
     int m_spinnerAngle = 0;

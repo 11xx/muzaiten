@@ -51,9 +51,19 @@ public:
     void setCurrentRow(int row);
     void setCurrentRow(int row, int scrollDirection);
     void moveCurrentRow(int delta);
-    // Moves the selected rows one place up (delta < 0) or down as a block; a
-    // selection that is not one contiguous run moves only the cursor row.
+    // Moves the selected rows one place up (delta < 0) or down; discontiguous
+    // selections gather into a single ordered block shifted in that direction.
     void moveSelectedRows(int delta);
+    void moveSelectedRowsTo(int destination, int direction = 0);
+    void moveSelectedRowsToTop();
+    void moveSelectedRowsToBottom();
+    void promoteSelectedRowsToPlayNext();
+    void cutSelectedRows();
+    void copySelectedRows();
+    void pasteTracks();
+    void deduplicateQueue();
+    void undoQueueEdit();
+    void redoQueueEdit();
     void activateCurrentRow();
     // Centers the playing row and makes it the cursor row.
     void revealCurrentPlaying();
