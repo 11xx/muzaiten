@@ -7,18 +7,24 @@
 #include <QResizeEvent>
 #include <QScrollBar>
 
-OverlayScrollBar::OverlayScrollBar(QAbstractScrollArea *area, QWidget *parent)
+OverlayScrollBar::OverlayScrollBar(QAbstractScrollArea *area, Qt::Orientation orientation, QWidget *parent)
     : QWidget(parent != nullptr ? parent : area)
     , m_area(area)
-    , m_scrollBar(area->verticalScrollBar())
+    , m_scrollBar(orientation == Qt::Horizontal ? area->horizontalScrollBar() : area->verticalScrollBar())
+    , m_orientation(orientation)
 {
     // The widget is purely visual; all mouse interaction is handled via the
     // viewport event filter so the widget never intercepts viewport events.
     setAttribute(Qt::WA_TransparentForMouseEvents, true);
     setAttribute(Qt::WA_NoSystemBackground, true);
 
-    // Hide the native vertical scrollbar so the viewport uses the full width.
-    area->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    // Hide the native scrollbar so the viewport uses the full span.
+    if (m_orientation == Qt::Horizontal) {
+        area->setProperty("_muzaitenOverlayHScroll", true);
+        area->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    } else {
+        area->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    }
 
     // Receive mouse and resize events from the viewport.
     area->viewport()->setMouseTracking(true);
@@ -31,11 +37,11 @@ OverlayScrollBar::OverlayScrollBar(QAbstractScrollArea *area, QWidget *parent)
     connect(m_scrollBar, &QScrollBar::rangeChanged, this, [this](int, int) { update(); });
 }
 
-void OverlayScrollBar::install(QAbstractScrollArea *area)
+void OverlayScrollBar::install(QAbstractScrollArea *area, Qt::Orientation orientation)
 {
     // Parented to the scroll area (not its viewport): a viewport child would be
     // blitted along with the content on every scroll, making the handle flicker.
-    new OverlayScrollBar(area);
+    new OverlayScrollBar(area, orientation);
 }
 
 // ---------------------------------------------------------------------------
@@ -44,15 +50,18 @@ void OverlayScrollBar::install(QAbstractScrollArea *area)
 
 void OverlayScrollBar::reposition()
 {
-    // Position over the viewport's right edge, in the scroll area's coordinates.
     const QRect vr = m_area->viewport()->geometry();
-    setGeometry(vr.x() + vr.width() - ghostZone, vr.y(), ghostZone, vr.height());
+    if (m_orientation == Qt::Horizontal) {
+        setGeometry(vr.x(), vr.y() + vr.height() - ghostZone, vr.width(), ghostZone);
+    } else {
+        setGeometry(vr.x() + vr.width() - ghostZone, vr.y(), ghostZone, vr.height());
+    }
     raise();
 }
 
-int OverlayScrollBar::viewportHeight() const
+int OverlayScrollBar::viewportSpan() const
 {
-    return m_area->viewport()->height();
+    return m_orientation == Qt::Horizontal ? m_area->viewport()->width() : m_area->viewport()->height();
 }
 
 bool OverlayScrollBar::isScrollable() const
@@ -63,21 +72,25 @@ bool OverlayScrollBar::isScrollable() const
 // Returns the handle rect in widget coordinates.
 QRect OverlayScrollBar::handleRect() const
 {
-    const int vh = viewportHeight();
+    const int span = viewportSpan();
     const int minimum = m_scrollBar->minimum();
     const int maximum = m_scrollBar->maximum();
     const int total = maximum - minimum;
     const int pageStep = m_scrollBar->pageStep();
 
     if (total <= 0 || pageStep <= 0) {
-        return QRect(ghostZone - handleWidth, 0, handleWidth, vh);
+        return m_orientation == Qt::Horizontal
+            ? QRect(0, ghostZone - handleWidth, span, handleWidth)
+            : QRect(ghostZone - handleWidth, 0, handleWidth, span);
     }
 
     const int fullRange = total + pageStep;
-    const int hh = std::max(handleMinLen, vh * pageStep / fullRange);
-    const int track = vh - hh;
-    const int hy = track <= 0 ? 0 : track * (m_scrollBar->value() - minimum) / total;
-    return QRect(ghostZone - handleWidth, hy, handleWidth, hh);
+    const int len = std::max(handleMinLen, static_cast<int>(qint64(span) * pageStep / fullRange));
+    const int track = span - len;
+    const int offset = track <= 0 ? 0 : static_cast<int>(qint64(track) * (m_scrollBar->value() - minimum) / total);
+    return m_orientation == Qt::Horizontal
+        ? QRect(offset, ghostZone - handleWidth, len, handleWidth)
+        : QRect(ghostZone - handleWidth, offset, handleWidth, len);
 }
 
 // ---------------------------------------------------------------------------
@@ -111,7 +124,11 @@ void OverlayScrollBar::paintEvent(QPaintEvent *)
         // Faint hairline at the handle position (idle indicator)
         QColor color = palette().color(QPalette::Mid);
         color.setAlpha(70);
-        painter.fillRect(QRect(ghostZone - 2, hr.top(), 2, hr.height()), color);
+        if (m_orientation == Qt::Horizontal) {
+            painter.fillRect(QRect(hr.left(), ghostZone - 2, hr.width(), 2), color);
+        } else {
+            painter.fillRect(QRect(ghostZone - 2, hr.top(), 2, hr.height()), color);
+        }
     }
 }
 
@@ -154,16 +171,15 @@ bool OverlayScrollBar::eventFilter(QObject *watched, QEvent *event)
     case QEvent::MouseButtonPress: {
         auto *mouse = static_cast<QMouseEvent *>(event);
         if (!m_dragging && m_hovered && isScrollable() && mouse->button() == Qt::LeftButton) {
-            // Convert viewport-local cursor pos to overlay-local coords. The
-            // overlay's left edge sits at (viewportWidth - ghostZone) and its
-            // top aligns with the viewport top.
-            const QPoint local(mouse->pos().x() - (m_area->viewport()->width() - ghostZone),
-                               mouse->pos().y());
+            const QPoint local = m_orientation == Qt::Horizontal
+                ? QPoint(mouse->pos().x(), mouse->pos().y() - (m_area->viewport()->height() - ghostZone))
+                : QPoint(mouse->pos().x() - (m_area->viewport()->width() - ghostZone), mouse->pos().y());
             if (handleRect().contains(local)) {
                 m_dragging = true;
-                m_dragStartPos = mouse->pos().y();
+                m_dragStartPos = m_orientation == Qt::Horizontal ? mouse->pos().x() : mouse->pos().y();
                 m_dragStartValue = m_scrollBar->value();
-                m_dragTrack = viewportHeight() - handleRect().height();
+                m_dragTrack = viewportSpan()
+                    - (m_orientation == Qt::Horizontal ? handleRect().width() : handleRect().height());
                 update();
                 return true; // eat: don't pass click to content beneath the handle
             }
@@ -189,11 +205,12 @@ bool OverlayScrollBar::eventFilter(QObject *watched, QEvent *event)
                 update();
                 break;
             }
-            const int delta = mouse->pos().y() - m_dragStartPos;
+            const int curPos = m_orientation == Qt::Horizontal ? mouse->pos().x() : mouse->pos().y();
+            const int delta = curPos - m_dragStartPos;
             const int total = m_scrollBar->maximum() - m_scrollBar->minimum();
             if (m_dragTrack > 0 && total > 0) {
                 m_scrollBar->setValue(std::clamp(
-                    m_dragStartValue + delta * total / m_dragTrack,
+                    m_dragStartValue + static_cast<int>(qint64(delta) * total / m_dragTrack),
                     m_scrollBar->minimum(),
                     m_scrollBar->maximum()));
             }
@@ -201,7 +218,9 @@ bool OverlayScrollBar::eventFilter(QObject *watched, QEvent *event)
             return true; // eat during drag so content doesn't get spurious hovers
         }
         const bool inGhostZone = isScrollable()
-            && mouse->pos().x() >= m_area->viewport()->width() - ghostZone;
+            && (m_orientation == Qt::Horizontal
+                ? mouse->pos().y() >= m_area->viewport()->height() - ghostZone
+                : mouse->pos().x() >= m_area->viewport()->width() - ghostZone);
         if (inGhostZone != m_hovered) {
             setHovered(inGhostZone);
         }

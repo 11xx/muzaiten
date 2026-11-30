@@ -80,6 +80,7 @@ struct ColumnSpec {
 
 constexpr int kQueueTableSettingsSchemaVersion = 2;
 constexpr int kCoverColumn = 9;
+constexpr int kDateColumn = 10;
 
 constexpr ColumnSpec columns[] = {
     {"position", "#", 0, 49, 24},
@@ -90,8 +91,9 @@ constexpr ColumnSpec columns[] = {
     {"album", "Album", 5, 120, 483},
     {"duration", "Duration", 6, 70, 67, 24},
     {"year", "Year", 7, 58, 24},
+    {"date", "Date", kDateColumn, 92, 96, 60},
     {"track", "Track", 8, 36, 49, 12},
-    {"cover", "Art", 9, 32, 36, 20},
+    {"cover", "Art", kCoverColumn, 32, 36, 20},
 };
 
 constexpr int kCellHorizontalPadding = 3;
@@ -155,7 +157,7 @@ ResponsiveColumnPriority defaultPriorityForColumn(int column)
 
 QVector<int> queueResponsiveDropOrder()
 {
-    return {7, 0, 3, 8, 6, 2, 5, kCoverColumn, 4, 1};
+    return {kDateColumn, 7, 0, 3, 8, 6, 2, 5, kCoverColumn, 4, 1};
 }
 
 QVector<ResponsiveColumnSpec> responsiveSpecsForPreset(QueueTablePreset preset)
@@ -507,7 +509,7 @@ public:
 
     int columnCount(const QModelIndex &parent = {}) const override
     {
-        return parent.isValid() ? 0 : 10;
+        return parent.isValid() ? 0 : 11;
     }
 
     QVariant headerData(int section, Qt::Orientation orientation, int role) const override
@@ -609,6 +611,8 @@ public:
             return trackNumberText(track);
         case kCoverColumn:
             return QString();
+        case kDateColumn:
+            return trackdisplay::date(track);
         default:
             return {};
         }

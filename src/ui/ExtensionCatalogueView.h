@@ -24,8 +24,10 @@ class QListWidgetItem;
 class QPushButton;
 class QScrollArea;
 class QStackedWidget;
+class QTimer;
 class QToolButton;
 class QVBoxLayout;
+class SmoothScrollDriver;
 
 class ExtensionCatalogueView final : public QWidget {
     Q_OBJECT
@@ -146,7 +148,7 @@ private:
     void populateAccountMenu();
     void rebuildOverflowMenu();
     void watchCovers(QWidget *widget);
-    void queueCovers();
+    void queueCovers(bool deferred = false);
     void loadCovers();
     void sendCover(QUuid route, quint64 token, QImage cached = {});
     void acceptCover(ExtensionArtwork::RouteImage update);
@@ -222,7 +224,8 @@ private:
     CoverSurface m_pageCovers, m_detailCovers;
     QHash<quint64, CoverJob> m_coverJobs;
     quint64 m_coverToken = 0;
-    bool m_coversScheduled = false;
+    QTimer *m_coverTimer = nullptr;
+    bool m_coverTimerImmediate = false;
     QString m_extension, m_extensionName, m_destination, m_account;
     QString m_accountLabel, m_accountHandle, m_accountSignature;
     QString m_playingMediaKey;
@@ -275,6 +278,7 @@ private:
     std::optional<DetailHistoryEntry> m_pendingDetailOpen;
     QPointer<QLabel> m_detailHeroMeta;
     QPointer<QWidget> m_detailHeroClip;
+    QPointer<SmoothScrollDriver> m_detailUnifiedScroller;
     QPointer<CatalogueTrackTable> m_detailTable;
     QVector<QPointer<CatalogueTrackTable>> m_detailTrackTables;
     QVector<QPointer<QListWidget>> m_detailListWidgets;

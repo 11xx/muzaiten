@@ -9,6 +9,7 @@
 #include "ui/AlbumArtView.h"
 #include "ui/CatalogueTrackTable.h"
 #include "ui/ExtensionCatalogueView.h"
+#include "ui/OverlayScrollBar.h"
 #include "ui/PlayerBar.h"
 #include "ui/QueueScreen.h"
 #include "ui/QueueTable.h"
@@ -1597,23 +1598,25 @@ private slots:
                      qPrintable(u"Detail table height=%1 vs vp=%2"_s.arg(tableInitialH).arg(detailVpH)));
 
             // Simulate downward wheel scrolling over table viewport to collapse hero smoothly.
+            QVERIFY(view.m_pageScroll->findChild<OverlayScrollBar *>() != nullptr);
+            QVERIFY(view.m_detailScroll->findChild<OverlayScrollBar *>() != nullptr);
+            QCOMPARE(view.m_detailTable->findChildren<OverlayScrollBar *>().size(), 2);
             for (int tick = 0; tick < 6; ++tick) {
                 QWheelEvent down(QPointF(40, 40), view.m_detailTable->viewport()->mapToGlobal(QPoint(40, 40)),
                                  QPoint(), QPoint(0, -120), Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
                 QApplication::sendEvent(view.m_detailTable->viewport(), &down);
             }
-            QTest::qWait(30);
-            QCOMPARE(view.m_detailHeroClip->height(), 0);
+            QTRY_COMPARE_WITH_TIMEOUT(view.m_detailHeroClip->height(), 0, 1000);
             QVERIFY2(view.m_detailTable->height() > tableInitialH + 140,
                      qPrintable(u"Collapsed table height=%1 vs initial=%2"_s.arg(view.m_detailTable->height()).arg(tableInitialH)));
 
-            // Verify ScrollPerItem nearBottomReached fires when scrolled near bottom of 50-track table.
+            // Verify nearBottomReached fires when scrolled near bottom of 50-track table.
             QSignalSpy nearBottomSpy(view.m_detailTable, &CatalogueTrackTable::nearBottomReached);
             auto *vbar = view.m_detailTable->verticalScrollBar();
             QVERIFY(vbar->maximum() > 0);
             vbar->setValue(vbar->maximum());
             QTest::qWait(20);
-            QVERIFY2(nearBottomSpy.count() >= 1, "CatalogueTrackTable::nearBottomReached did not fire in ScrollPerItem mode");
+            QVERIFY2(nearBottomSpy.count() >= 1, "CatalogueTrackTable::nearBottomReached did not fire");
 
             // Scroll back to top and wheel up to restore hero smoothly.
             vbar->setValue(0);
@@ -1622,8 +1625,7 @@ private slots:
                                QPoint(), QPoint(0, 120), Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
                 QApplication::sendEvent(view.m_detailTable->viewport(), &up);
             }
-            QTest::qWait(30);
-            QCOMPARE(view.m_detailHeroClip->height(), heroInitialH);
+            QTRY_COMPARE_WITH_TIMEOUT(view.m_detailHeroClip->height(), heroInitialH, 1000);
         }
 
         // 8. Completed Finite Album detail (61 tracks, no next): footer hidden completely; Play now + overflow menu.
@@ -1632,7 +1634,7 @@ private slots:
             albumRoot.source.ref = {u"ytm"_s, u"album"_s, u"MPRE_ALB_61"_s};
             albumRoot.kind = SubjectKind::Release;
             albumRoot.fields.title = u"Grand Deluxe Album"_s;
-            albumRoot.fields.released = u"2026"_s;
+            albumRoot.fields.released = u"2026-05-19"_s;
             Credit artistCredit;
             artistCredit.name = u"Featured Collective"_s;
             artistCredit.artist.ref = {u"ytm"_s, u"artist"_s, u"UC_ART_MAIN"_s};
@@ -1642,6 +1644,7 @@ private slots:
             for (int i = 0; i < 61; ++i) {
                 Item tr = makeTrackItem(i + 1, u"Album Track"_s);
                 tr.trackNumber = i + 1;
+                tr.fields.released = u"2026-05-19"_s;
                 tr.release = ReleaseSummary{u"Grand Deluxe Album"_s, albumRoot.source.ref};
                 tr.fields.credits = QVector<Credit>{artistCredit};
                 albumTracks.append(tr);
@@ -1665,6 +1668,10 @@ private slots:
             actionsGroup.children.append(makeAct(u"Play next"_s, u"play-collection-next"_s, 1));
             actionsGroup.children.append(makeAct(u"Enqueue all"_s, u"enqueue-collection"_s, 2));
             pres.components.append(actionsGroup);
+            Component subtitleText;
+            subtitleText.kind = Component::Kind::Text;
+            subtitleText.text = u"Album • 2026-05-19"_s;
+            pres.components.append(subtitleText);
 
             view.m_stack->setCurrentWidget(view.m_detail);
             view.displayDetail(2, albumRoot, pres, albumTracks, {}, 61, false, false);
@@ -1674,7 +1681,11 @@ private slots:
             QVERIFY(view.m_detailFooterWidget != nullptr);
             QVERIFY(!view.m_detailFooterWidget->isVisible());
             QVERIFY(view.m_detailHeroMeta && view.m_detailHeroMeta->text().contains(u"61 tracks"_s));
-            QVERIFY(button(&view, u"Play now"_s) != nullptr);
+            QCOMPARE(view.m_detailHeroMeta->textFormat(), Qt::PlainText);
+            QVERIFY(view.m_detailTable->rowAt(0) != nullptr);
+            QCOMPARE(view.m_detailTable->rowAt(0)->date, u"2026-05-19"_s);
+            auto *playNowBtn = button(&view, u"Play now"_s);
+            QVERIFY(playNowBtn != nullptr && playNowBtn->isEnabled());
             QVERIFY(button(&view, u"Play next"_s) == nullptr);
             QVERIFY(button(&view, u"Enqueue all"_s) == nullptr);
             auto *overflowBtn = view.findChild<QToolButton *>(u"catalogueDetailOverflow"_s);
@@ -1694,8 +1705,7 @@ private slots:
                                  QPoint(), QPoint(0, -120), Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
                 QApplication::sendEvent(view.m_detailTable->viewport(), &down);
             }
-            QTest::qWait(30);
-            QCOMPARE(view.m_detailHeroClip->height(), 0);
+            QTRY_COMPARE_WITH_TIMEOUT(view.m_detailHeroClip->height(), 0, 1000);
             maybeShot(u"detail_album_scrolled"_s);
         }
 
@@ -1797,6 +1807,8 @@ private slots:
             QCOMPARE(view.m_detailListWidgets.at(0)->count(), 6);
             QCOMPARE(view.m_detailListWidgets.at(1)->count(), 4);
             QVERIFY(!view.m_detailListWidgets.at(0)->isWrapping());
+            QVERIFY(view.m_detailListWidgets.at(0)->findChild<OverlayScrollBar *>() != nullptr);
+            QCOMPARE(view.m_detailListWidgets.at(0)->horizontalScrollBarPolicy(), Qt::ScrollBarAlwaysOff);
             maybeShot(u"detail_artist_shelves"_s);
 
             // Verify Go-to navigation menu helper (single artist vs 2+ artists submenu + album).

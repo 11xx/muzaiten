@@ -16,6 +16,7 @@
 #include "core/MusicSort.h"
 #include "core/MediaRef.h"
 #include "core/Rating.h"
+#include "core/TrackDisplay.h"
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
 #include "db/SettingsMirror.h"
@@ -6612,14 +6613,14 @@ void MainWindow::presentNowPlaying(const Track &track)
     } else {
         subtitle = album;
     }
-    const QString year = displayed.date.left(4);
+    const QString displayDate = trackdisplay::date(displayed);
     bool isNumericYear = false;
-    const int yearValue = year.toInt(&isNumericYear);
+    const int yearValue = displayDate.left(4).toInt(&isNumericYear);
     if (isNumericYear && yearValue > 0) {
         if (!subtitle.isEmpty()) {
-            subtitle += QStringLiteral(" (%1)").arg(year);
+            subtitle += QStringLiteral(" (%1)").arg(displayDate);
         } else {
-            subtitle = year;
+            subtitle = displayDate;
         }
     }
     m_playerBar->setTrackInfo(title, subtitle, displayed.effectiveRating0To100);

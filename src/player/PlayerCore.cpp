@@ -58,7 +58,9 @@ bool applySourceMetadata(Track &track, const PlayableSource &source)
             track.albumArtistName = meta.albumArtist;
             metadataBackfilled = true;
         }
-        if (track.date.isEmpty() && !meta.date.isEmpty()) {
+        if (!meta.date.isEmpty()
+            && (track.date.isEmpty()
+                || (meta.date.size() > track.date.size() && meta.date.startsWith(track.date)))) {
             track.date = meta.date;
             metadataBackfilled = true;
         }

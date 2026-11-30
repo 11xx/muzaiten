@@ -1,10 +1,13 @@
 #include "ui/ExtensionCatalogueView.h"
 #include "ui/CatalogueTrackTable.h"
 #include "ui/ExtensionCoverRegistry.h"
+#include "ui/OverlayScrollBar.h"
 #include "ui/PanelBorderStyle.h"
 #include "ui/SelectionColors.h"
+#include "ui/SmoothScroller.h"
 
 #include "core/MediaRef.h"
+#include "core/TrackDisplay.h"
 #include "runtime/CoreClient.h"
 #include "scanner/ArtworkCache.h"
 
@@ -35,6 +38,9 @@
 #include <QStackedWidget>
 #include <QStyle>
 #include <QStyledItemDelegate>
+#include <QTextCharFormat>
+#include <QTextLayout>
+#include <QTextOption>
 #include <QTimer>
 #include <QToolButton>
 #include <QVBoxLayout>
@@ -81,6 +87,145 @@ constexpr QLatin1StringView kSettingDestTabs("extensionCatalogue.destTabs");
 
 int gridCardWidth(int coverSide) { return coverSide + 20; }
 int gridCardHeight(int coverSide) { return coverSide + 72; }
+
+QString normalizeInlineBulletForPaint(const QString &text)
+{
+    if (!text.contains(QChar(0x2022))) return text;
+    QString out = text;
+    for (int i = 1; i + 1 < out.size(); ++i) {
+        if (out.at(i) == QChar(0x2022) && out.at(i - 1).isSpace() && out.at(i + 1).isSpace()) {
+            out[i] = QChar(0x00B7);
+        }
+    }
+    return out;
+}
+
+bool containsDotSeparator(const QString &text)
+{
+    return text.contains(QChar(0x00B7)) || text.contains(QChar(0x2022));
+}
+
+void drawTextWithMutedDots(QPainter *painter, const QRect &rect, const QFontMetrics &fm,
+                           const QString &rawText, const QColor &textCol, const QColor &dotCol,
+                           int secondaryStart = -1, const QColor &secondaryCol = {})
+{
+    const QString display = normalizeInlineBulletForPaint(rawText);
+    const QString elided = fm.elidedText(display, Qt::ElideRight, rect.width());
+    const bool hasSecondary = secondaryStart >= 0 && secondaryStart < elided.size() && secondaryCol.isValid();
+    if (!containsDotSeparator(elided) && !hasSecondary) {
+        painter->setPen(textCol);
+        painter->drawText(rect, Qt::AlignLeft | Qt::AlignVCenter, elided);
+        return;
+    }
+
+    QTextLayout layout(elided, painter->font());
+    QList<QTextLayout::FormatRange> formats;
+    if (hasSecondary) {
+        QTextCharFormat secFmt;
+        secFmt.setForeground(secondaryCol);
+        formats.append({secondaryStart, static_cast<int>(elided.size()) - secondaryStart, secFmt});
+    }
+    QTextCharFormat dotFmt;
+    dotFmt.setForeground(dotCol);
+    for (int i = 0; i < elided.size(); ++i) {
+        if (elided.at(i) == QChar(0x00B7) || elided.at(i) == QChar(0x2022)) {
+            formats.append({i, 1, dotFmt});
+        }
+    }
+    layout.setFormats(formats);
+    layout.beginLayout();
+    QTextLine line = layout.createLine();
+    if (line.isValid()) {
+        line.setLineWidth(std::max(1, rect.width()));
+        line.setPosition(QPointF(0.0, 0.0));
+    }
+    layout.endLayout();
+    const qreal y = rect.top() + (rect.height() - (line.isValid() ? line.height() : fm.height())) * 0.5;
+    painter->setPen(textCol);
+    layout.draw(painter, QPointF(rect.left(), y));
+}
+
+class MutedDotLabel final : public QLabel {
+public:
+    explicit MutedDotLabel(QString text = {}, qreal textAlpha = 0.68, qreal dotAlphaFactor = 0.42,
+                           QWidget *parent = nullptr)
+        : QLabel(parent), m_textAlpha(textAlpha), m_dotAlphaFactor(dotAlphaFactor)
+    {
+        setTextFormat(Qt::PlainText);
+        setWordWrap(true);
+        setText(std::move(text));
+    }
+
+protected:
+    void paintEvent(QPaintEvent *event) override
+    {
+        Q_UNUSED(event);
+        const QString raw = text();
+        if (raw.isEmpty()) return;
+
+        const QString display = normalizeInlineBulletForPaint(raw);
+        QPainter p(this);
+        p.setRenderHint(QPainter::TextAntialiasing, true);
+        const QRect cr = contentsRect();
+
+        QColor textCol = palette().color(QPalette::WindowText);
+        textCol.setAlphaF(static_cast<float>(textCol.alphaF() * m_textAlpha));
+        QColor dotCol = textCol;
+        dotCol.setAlphaF(static_cast<float>(textCol.alphaF() * m_dotAlphaFactor));
+
+        QTextLayout layout(display, font());
+        QTextOption opt;
+        opt.setAlignment(alignment());
+        opt.setWrapMode(wordWrap() ? QTextOption::WrapAtWordBoundaryOrAnywhere : QTextOption::NoWrap);
+        layout.setTextOption(opt);
+
+        QList<QTextLayout::FormatRange> formats;
+        QTextCharFormat dotFmt;
+        dotFmt.setForeground(dotCol);
+        for (int i = 0; i < display.size(); ++i) {
+            if (display.at(i) == QChar(0x00B7) || display.at(i) == QChar(0x2022)) {
+                formats.append({i, 1, dotFmt});
+            }
+        }
+        layout.setFormats(formats);
+
+        layout.beginLayout();
+        qreal y = 0.0;
+        const qreal lineW = std::max<qreal>(1.0, cr.width());
+        while (true) {
+            QTextLine line = layout.createLine();
+            if (!line.isValid()) break;
+            line.setLineWidth(lineW);
+            line.setPosition(QPointF(0.0, y));
+            y += line.height();
+        }
+        layout.endLayout();
+
+        qreal yOffset = 0.0;
+        if (alignment().testFlag(Qt::AlignVCenter)) {
+            yOffset = std::max<qreal>(0.0, (cr.height() - y) * 0.5);
+        } else if (alignment().testFlag(Qt::AlignBottom)) {
+            yOffset = std::max<qreal>(0.0, cr.height() - y);
+        }
+        p.setPen(textCol);
+        layout.draw(&p, QPointF(cr.left(), cr.top() + yOffset));
+    }
+
+private:
+    qreal m_textAlpha = 0.68;
+    qreal m_dotAlphaFactor = 0.42;
+};
+
+QLabel *makeMutedDotLabel(QString text = {}, double scale = 1.0, qreal textAlpha = 0.68)
+{
+    auto *widget = new MutedDotLabel(std::move(text), textAlpha, 0.42);
+    if (scale != 1.0) {
+        auto font = widget->font();
+        font.setPointSizeF(font.pointSizeF() * scale);
+        widget->setFont(font);
+    }
+    return widget;
+}
 
 QLabel *makeLabel(QString text = {}, bool heading = false, double scale = 1.0)
 {
@@ -213,6 +358,8 @@ QScrollArea *createResultArea(QVBoxLayout *outer, QVBoxLayout *&layout)
     layout->setContentsMargins(16, 10, 16, 14);
     layout->setSpacing(10);
     scroll->setWidget(content);
+    OverlayScrollBar::install(scroll, Qt::Vertical);
+    SmoothScroller::install(scroll, Qt::Vertical);
     outer->addWidget(scroll, 1);
     return scroll;
 }
@@ -454,11 +601,11 @@ public:
                 QFont subFont = option.font;
                 subFont.setPointSizeF(std::max(7.5, subFont.pointSizeF() * (gridCoverSide < 108 ? 0.82 : 0.90)));
                 painter->setFont(subFont);
-                painter->setPen(mutedCol);
+                QColor dotCol = mutedCol;
+                dotCol.setAlphaF(mutedCol.alphaF() * 0.42f);
                 const QFontMetrics subFm(subFont);
                 const QRect subRect(coverX, titleRect.bottom() + 1, gridCoverSide, subFm.height() + 2);
-                painter->drawText(subRect, Qt::AlignLeft | Qt::AlignVCenter,
-                                  subFm.elidedText(subtitle, Qt::ElideRight, subRect.width()));
+                drawTextWithMutedDots(painter, subRect, subFm, subtitle, mutedCol, dotCol);
             }
         } else {
             const int coverSide = std::clamp(option.rect.height() - 6, 14, 48);
@@ -510,10 +657,12 @@ public:
             const QFontMetrics titleFm(titleFont);
 
             if (compactSingleLine) {
+                QColor dotCol = mutedCol;
+                dotCol.setAlphaF(mutedCol.alphaF() * 0.42f);
                 const QString combined = subtitle.isEmpty() ? title : title + u"  ·  "_s + subtitle;
-                painter->drawText(QRect(textLeft, option.rect.top(), textWidth, option.rect.height()),
-                                  Qt::AlignLeft | Qt::AlignVCenter,
-                                  titleFm.elidedText(combined, Qt::ElideRight, textWidth));
+                const int secStart = subtitle.isEmpty() ? -1 : static_cast<int>(title.size()) + 5;
+                drawTextWithMutedDots(painter, QRect(textLeft, option.rect.top(), textWidth, option.rect.height()),
+                                      titleFm, combined, textCol, dotCol, secStart, mutedCol);
             } else {
                 const int titleY = subtitle.isEmpty()
                     ? option.rect.top() + (option.rect.height() - titleFm.height()) / 2
@@ -526,11 +675,11 @@ public:
                     QFont subFont = option.font;
                     subFont.setPointSizeF(std::max(8.0, subFont.pointSizeF() * 0.90));
                     painter->setFont(subFont);
-                    painter->setPen(mutedCol);
+                    QColor dotCol = mutedCol;
+                    dotCol.setAlphaF(mutedCol.alphaF() * 0.42f);
                     const QFontMetrics subFm(subFont);
-                    painter->drawText(QRect(textLeft, titleY + titleFm.height() + 1, textWidth, subFm.height()),
-                                      Qt::AlignLeft | Qt::AlignVCenter,
-                                      subFm.elidedText(subtitle, Qt::ElideRight, textWidth));
+                    drawTextWithMutedDots(painter, QRect(textLeft, titleY + titleFm.height() + 1, textWidth, subFm.height()),
+                                          subFm, subtitle, mutedCol, dotCol);
                 }
             }
 
@@ -579,7 +728,7 @@ public:
             setGridSize(QSize(cw + 8, ch + 8));
             setIconSize(QSize(gridCoverSide, gridCoverSide));
             if (isHorizontalCarousel) {
-                setFixedHeight(ch + 22);
+                setFixedHeight(ch + 14);
             } else {
                 setMinimumHeight(ch + 14);
                 setMaximumHeight(QWIDGETSIZE_MAX);
@@ -605,6 +754,17 @@ protected:
             return;
         }
         if (onInteraction) onInteraction();
+        if (isHorizontalCarousel && !event->modifiers().testFlag(Qt::ShiftModifier)) {
+            const QPoint pd = event->pixelDelta();
+            const QPoint ad = event->angleDelta();
+            const int dx = pd.x() != 0 ? pd.x() : ad.x();
+            const int dy = pd.y() != 0 ? pd.y() : ad.y();
+            if (std::abs(dy) >= std::abs(dx) && dy != 0) {
+                // Propagate plain vertical wheel events directly to the parent scroll view.
+                event->ignore();
+                return;
+            }
+        }
         QListWidget::wheelEvent(event);
     }
 
@@ -854,11 +1014,18 @@ ExtensionCatalogueView::ExtensionCatalogueView(CoreClient *client, ArtworkCache 
     m_detailScroll = createResultArea(detailLayout, m_detailResults);
     m_stack->addWidget(m_detail);
 
+    m_coverTimer = new QTimer(this);
+    m_coverTimer->setSingleShot(true);
+    connect(m_coverTimer, &QTimer::timeout, this, [this] {
+        m_coverTimerImmediate = false;
+        loadCovers();
+    });
+
     for (auto *scroll : {m_pageScroll, m_detailScroll}) {
         watchCovers(scroll->viewport());
         connect(scroll->verticalScrollBar(), &QScrollBar::valueChanged, this, [this] {
             touchInteraction();
-            queueCovers();
+            queueCovers(true);
         });
     }
     connect(m_detailScroll->verticalScrollBar(), &QScrollBar::valueChanged, this, [this](int value) {
@@ -974,7 +1141,7 @@ CatalogueTrackRow ExtensionCatalogueView::buildTrackRow(
     row.title = itemTitle(item);
     row.artist = credits(item);
     row.album = item.release ? item.release->title : QString();
-    row.date = fact(item.fields.released);
+    row.date = trackdisplay::isoDate(fact(item.fields.released));
     row.duration = formatDuration(item);
     if (const auto *dur = std::get_if<quint64>(&item.fields.durationMs)) {
         row.durationMs = static_cast<qint64>(*dur);
@@ -1012,7 +1179,7 @@ Track ExtensionCatalogueView::trackFromCatalogueItem(const Item &item) const
     }
     if (item.trackNumber) track.trackNumber = *item.trackNumber;
     if (!item.likeStatus.isEmpty()) track.extensionLikeStatus = item.likeStatus;
-    track.date = fact(item.fields.released);
+    track.date = trackdisplay::isoDate(fact(item.fields.released));
     if (const auto *dur = std::get_if<quint64>(&item.fields.durationMs)) {
         track.durationMs = static_cast<qint64>(*dur);
     }
@@ -1508,6 +1675,9 @@ void ExtensionCatalogueView::openCustomizeDestTabsDialog()
     auto *list = new QListWidget(&dlg);
     list->setDragDropMode(QAbstractItemView::InternalMove);
     list->setSelectionMode(QAbstractItemView::SingleSelection);
+    list->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    OverlayScrollBar::install(list, Qt::Vertical);
+    SmoothScroller::install(list, Qt::Vertical);
     layout->addWidget(list, 1);
 
     const auto cfgIt = m_destTabConfigs.constFind(m_extension);
@@ -1579,6 +1749,9 @@ void ExtensionCatalogueView::openCustomizeShelvesDialog()
     layout->addWidget(hint);
 
     auto *list = new QListWidget(&dlg);
+    list->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    OverlayScrollBar::install(list, Qt::Vertical);
+    SmoothScroller::install(list, Qt::Vertical);
     layout->addWidget(list, 1);
 
     const QString key = pagePrefsKey();
@@ -1850,6 +2023,8 @@ void ExtensionCatalogueView::clearDetail()
     m_detailLoadFailed = false;
     m_detailHeroMeta.clear();
     m_detailHeroClip.clear();
+    if (m_detailUnifiedScroller) m_detailUnifiedScroller->cancel();
+    m_detailUnifiedScroller.clear();
     m_detailTable.clear();
     m_detailTrackTables.clear();
     m_detailListWidgets.clear();
@@ -2482,7 +2657,7 @@ QWidget *ExtensionCatalogueView::buildTrackTableSection(const QVector<int> &rows
     });
     connect(table->verticalScrollBar(), &QScrollBar::valueChanged, this, [this] {
         touchInteraction();
-        queueCovers();
+        queueCovers(true);
     });
 
     m_pageTrackTables.append(table);
@@ -2539,6 +2714,8 @@ QWidget *ExtensionCatalogueView::buildListSection(const QVector<int> &rows, bool
 
     const bool multiSection = m_pageSectionCount > 1;
     list->isHorizontalCarousel = grid && multiSection;
+    list->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    list->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
     if (grid) {
         list->setViewMode(QListView::IconMode);
         list->setFlow(QListView::LeftToRight);
@@ -2548,20 +2725,23 @@ QWidget *ExtensionCatalogueView::buildListSection(const QVector<int> &rows, bool
         list->setGridSize(QSize(cw + 8, ch + 8));
         list->setSpacing(4);
         list->setIconSize(QSize(m_gridCoverSide, m_gridCoverSide));
-        list->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
-        list->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
         if (multiSection) {
             list->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-            list->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+            OverlayScrollBar::install(list, Qt::Horizontal);
+            SmoothScroller::install(list, Qt::Horizontal);
         } else {
             list->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-            list->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+            OverlayScrollBar::install(list, Qt::Vertical);
+            SmoothScroller::install(list, Qt::Vertical);
         }
     } else {
         list->setViewMode(QListView::ListMode);
         list->setSpacing(0);
         const int thumb = std::clamp(m_listRowHeight - 6, 14, 48);
         list->setIconSize(QSize(thumb, thumb));
+        list->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        OverlayScrollBar::install(list, Qt::Vertical);
+        SmoothScroller::install(list, Qt::Vertical);
     }
 
     const bool canPlayCollection = hasCatalogueAction(u"play-collection"_s);
@@ -2594,7 +2774,7 @@ QWidget *ExtensionCatalogueView::buildListSection(const QVector<int> &rows, bool
 
     if (grid) {
         if (multiSection) {
-            list->setFixedHeight(gridCardHeight(m_gridCoverSide) + 22);
+            list->setFixedHeight(gridCardHeight(m_gridCoverSide) + 14);
         } else {
             list->setMinimumHeight(gridCardHeight(m_gridCoverSide) + 14);
             list->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
@@ -2635,11 +2815,11 @@ QWidget *ExtensionCatalogueView::buildListSection(const QVector<int> &rows, bool
     watchCovers(list->viewport());
     connect(list->verticalScrollBar(), &QScrollBar::valueChanged, this, [this] {
         touchInteraction();
-        queueCovers();
+        queueCovers(true);
     });
     connect(list->horizontalScrollBar(), &QScrollBar::valueChanged, this, [this] {
         touchInteraction();
-        queueCovers();
+        queueCovers(true);
     });
     connect(list, &QListWidget::itemActivated, this, [this](QListWidgetItem *entry) {
         touchInteraction();
@@ -2784,11 +2964,10 @@ void ExtensionCatalogueView::displayDetail(quint64 serial, const Item &item, con
     }
     if (const auto dur = formatDuration(item); !dur.isEmpty()) metaBits.append(dur);
 
-    auto *typeMeta = makeLabel(metaBits.join(u" · "_s), false, 0.92);
+    auto *typeMeta = makeMutedDotLabel(metaBits.join(u" · "_s), 0.92, 0.68);
     m_detailHeroMeta = typeMeta;
     QColor muted = palette().color(QPalette::WindowText);
     muted.setAlphaF(0.68f);
-    typeMeta->setStyleSheet(QStringLiteral("QLabel { color: %1; }").arg(muted.name(QColor::HexArgb)));
     metaCol->addWidget(typeMeta);
 
     QString displayTitle = rootTitle;
@@ -2803,7 +2982,7 @@ void ExtensionCatalogueView::displayDetail(quint64 serial, const Item &item, con
         auto *artistLbl = makeLabel(artist, false, 1.04);
         metaCol->addWidget(artistLbl);
     }
-    if (const auto released = fact(item.fields.released); !released.isEmpty()) {
+    if (const auto released = trackdisplay::isoDate(fact(item.fields.released)); !released.isEmpty()) {
         auto *relLbl = makeLabel(u"Released: %1"_s.arg(released), false, 0.92);
         relLbl->setStyleSheet(QStringLiteral("QLabel { color: %1; }").arg(muted.name(QColor::HexArgb)));
         metaCol->addWidget(relLbl);
@@ -2849,7 +3028,32 @@ void ExtensionCatalogueView::displayDetail(quint64 serial, const Item &item, con
     overflowBtn->setMenu(overflowMenu);
 
     if (!heroActions.isEmpty()) {
-        action(actionRow, heroActions.at(0), &item, true);
+        const auto &firstAct = heroActions.at(0);
+        const bool canInstantPlayLoaded = !detailItems.isEmpty() && !hasDetailShelves && hasPlayableDetailTracks
+            && firstAct.action == Component::Action::Invoke && firstAct.target == u"play-collection"_s;
+        if (canInstantPlayLoaded) {
+            QString label = firstAct.text.isEmpty() ? u"Play now"_s : firstAct.text;
+            auto *playBtn = new QPushButton(label.replace(u'&', u"&&"_s));
+            playBtn->setCursor(Qt::PointingHandCursor);
+            const QPalette pal = palette();
+            playBtn->setStyleSheet(QStringLiteral(
+                "QPushButton { background: %1; color: %2; border: none; border-radius: 5px; padding: 6px 18px; font-weight: 600; }")
+                .arg(pal.color(QPalette::Highlight).name(QColor::HexRgb),
+                     pal.color(QPalette::HighlightedText).name(QColor::HexRgb)));
+            connect(playBtn, &QPushButton::clicked, this, [this, item] {
+                touchInteraction();
+                for (int i = 0; i < m_detailItems.size(); ++i) {
+                    if (isPlayableTrack(m_detailItems.at(i))) {
+                        triggerDetailTrackPlay(i);
+                        return;
+                    }
+                }
+                triggerQuickPlay(item, true, u"play-collection"_s);
+            });
+            actionRow->addWidget(playBtn);
+        } else {
+            action(actionRow, firstAct, &item, true);
+        }
         for (qsizetype i = 1; i < heroActions.size(); ++i) {
             addComponentActionToMenu(overflowMenu, heroActions.at(i), &item);
         }
@@ -3062,7 +3266,7 @@ QWidget *ExtensionCatalogueView::buildDetailShelfTrackTable(const QVector<int> &
     });
     connect(table->verticalScrollBar(), &QScrollBar::valueChanged, this, [this] {
         touchInteraction();
-        queueCovers();
+        queueCovers(true);
     });
 
     m_detailTrackTables.append(table);
@@ -3098,7 +3302,8 @@ QWidget *ExtensionCatalogueView::buildDetailShelfCarousel(const QVector<int> &ro
     list->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
     list->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
     list->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    list->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    OverlayScrollBar::install(list, Qt::Horizontal);
+    SmoothScroller::install(list, Qt::Horizontal);
 
     const bool canPlayCollection = hasCatalogueAction(u"play-collection"_s);
     for (const int row : rows) {
@@ -3106,7 +3311,7 @@ QWidget *ExtensionCatalogueView::buildDetailShelfCarousel(const QVector<int> &ro
         const auto title = itemTitle(item);
         const auto artist = credits(item);
         const auto version = fact(item.fields.version);
-        const auto released = fact(item.fields.released);
+        const auto released = trackdisplay::isoDate(fact(item.fields.released));
         QStringList subParts;
         if (!artist.isEmpty()) subParts.append(artist);
         else subParts.append(kindLabel(item.kind));
@@ -3128,7 +3333,7 @@ QWidget *ExtensionCatalogueView::buildDetailShelfCarousel(const QVector<int> &ro
                   .list = list, .row = entry}, true);
     }
 
-    list->setFixedHeight(gridCardHeight(m_gridCoverSide) + 22);
+    list->setFixedHeight(gridCardHeight(m_gridCoverSide) + 14);
     list->onInteraction = [this] { touchInteraction(); };
     list->onQuickPlay = [this](int row) {
         touchInteraction();
@@ -3151,7 +3356,7 @@ QWidget *ExtensionCatalogueView::buildDetailShelfCarousel(const QVector<int> &ro
     watchCovers(list->viewport());
     connect(list->horizontalScrollBar(), &QScrollBar::valueChanged, this, [this] {
         touchInteraction();
-        queueCovers();
+        queueCovers(true);
     });
     connect(list, &QListWidget::itemActivated, this, [this](QListWidgetItem *entry) {
         touchInteraction();
@@ -3208,19 +3413,67 @@ void ExtensionCatalogueView::buildDetailTrackSection(const QVector<Item> &initia
             showItemContextMenu(globalPos, chosen, true, singleRow);
         }
     });
+    table->setSmoothScrollingEnabled(false);
+
     if (!m_detailDynamic) {
         connect(table, &CatalogueTrackTable::nearBottomReached, this, &ExtensionCatalogueView::loadMoreDetailTracks);
     }
     connect(table->verticalScrollBar(), &QScrollBar::valueChanged, this, [this](int value) {
         touchInteraction();
-        if (value > 0 && m_detailHeroClip) {
-            if (auto *clip = static_cast<DetailHeroClip *>(m_detailHeroClip.data());
-                clip->scrollOffset() < clip->fullHeight()) {
-                clip->setScrollOffset(clip->fullHeight());
+        const bool fromDriver = m_detailUnifiedScroller && m_detailUnifiedScroller->isApplyingStep();
+        if (!fromDriver) {
+            if (m_detailUnifiedScroller) m_detailUnifiedScroller->cancel();
+            if (value > 0 && m_detailHeroClip) {
+                if (auto *clip = static_cast<DetailHeroClip *>(m_detailHeroClip.data());
+                    clip->scrollOffset() < clip->fullHeight()) {
+                    clip->setScrollOffset(clip->fullHeight());
+                }
             }
         }
-        queueCovers();
+        queueCovers(true);
     });
+
+    SmoothScrollDriver::Hooks hooks;
+    hooks.range = [this]() -> std::pair<int, int> {
+        if (!m_detailTable) return {0, 0};
+        const auto *vbar = m_detailTable->verticalScrollBar();
+        const int vMax = vbar ? vbar->maximum() : 0;
+        const int curOff = m_detailHeroClip
+            ? static_cast<DetailHeroClip *>(m_detailHeroClip.data())->scrollOffset()
+            : 0;
+        return {0, std::max(0, vMax + curOff)};
+    };
+    hooks.value = [this]() -> int {
+        if (!m_detailTable) return 0;
+        const auto *vbar = m_detailTable->verticalScrollBar();
+        const int curOff = m_detailHeroClip
+            ? static_cast<DetailHeroClip *>(m_detailHeroClip.data())->scrollOffset()
+            : 0;
+        return curOff + (vbar ? vbar->value() : 0);
+    };
+    hooks.setValue = [this](int virtualPos) {
+        if (!m_detailTable) return;
+        auto *vbar = m_detailTable->verticalScrollBar();
+        if (m_detailHeroClip) {
+            auto *clip = static_cast<DetailHeroClip *>(m_detailHeroClip.data());
+            const int fullH = clip->fullHeight();
+            const int clipOff = std::clamp(virtualPos, 0, fullH);
+            const int tblVal = std::max(0, virtualPos - fullH);
+            clip->setScrollOffset(clipOff);
+            if (vbar) {
+                vbar->setValue(std::clamp(tblVal, vbar->minimum(), vbar->maximum()));
+            }
+        } else if (vbar) {
+            vbar->setValue(std::clamp(virtualPos, vbar->minimum(), vbar->maximum()));
+        }
+        queueCovers(true);
+    };
+    hooks.notchPixels = [this]() -> int {
+        const int lines = std::max(1, QApplication::wheelScrollLines());
+        const int rowH = m_detailTable ? std::max(18, m_detailTable->rowHeightValue()) : 34;
+        return lines * rowH;
+    };
+    m_detailUnifiedScroller = new SmoothScrollDriver(std::move(hooks), table);
 
     m_detailTable = table;
     m_detailResults->addWidget(table, 1);
@@ -3590,7 +3843,9 @@ void ExtensionCatalogueView::render(QVBoxLayout *layout, const QVector<Component
             break;
         }
         case Text: {
-            auto *txt = makeLabel(component.text);
+            QLabel *txt = containsDotSeparator(component.text)
+                ? makeMutedDotLabel(component.text, 0.94, 0.72)
+                : makeLabel(component.text);
             txt->setMaximumWidth(780);
             layout->addWidget(txt);
             break;
@@ -3605,7 +3860,11 @@ void ExtensionCatalogueView::render(QVBoxLayout *layout, const QVector<Component
             }
             auto *titles = new QVBoxLayout;
             titles->addWidget(makeLabel(component.text, true, 1.08));
-            if (!component.subtitle.isEmpty()) titles->addWidget(makeLabel(component.subtitle));
+            if (!component.subtitle.isEmpty()) {
+                titles->addWidget(containsDotSeparator(component.subtitle)
+                    ? makeMutedDotLabel(component.subtitle, 0.94, 0.72)
+                    : makeLabel(component.subtitle));
+            }
             header->addLayout(titles, 1);
             break;
         }
@@ -3631,32 +3890,30 @@ bool ExtensionCatalogueView::eventFilter(QObject *object, QEvent *event)
     if (event->type() == QEvent::Show || event->type() == QEvent::Resize) {
         queueCovers();
     } else if (event->type() == QEvent::Wheel && m_detailHeroClip && m_detailTable
-               && m_stack->currentWidget() == m_detail
+               && m_detailUnifiedScroller && m_stack->currentWidget() == m_detail
                && (object == m_detailHeroClip || object == m_detailTable->viewport())) {
         auto *we = static_cast<QWheelEvent *>(event);
-        if (!we->modifiers().testFlag(Qt::ControlModifier)) {
-            int dy = we->pixelDelta().y();
-            if (dy == 0) dy = we->angleDelta().y() / 2;
-            if (dy != 0) {
-                auto *clip = static_cast<DetailHeroClip *>(m_detailHeroClip.data());
-                const int fullH = clip->fullHeight();
-                const int curOff = clip->scrollOffset();
-                auto *vbar = m_detailTable->verticalScrollBar();
-                const bool canScrollTable = vbar && vbar->maximum() > 0;
-                if (dy < 0) {
-                    if ((canScrollTable || curOff > 0) && curOff < fullH) {
-                        clip->setScrollOffset(std::min(fullH, curOff - dy));
-                        touchInteraction();
-                        queueCovers();
-                        we->accept();
-                        return true;
-                    }
-                } else if (dy > 0) {
-                    const bool atTop = !vbar || vbar->value() <= vbar->minimum();
-                    if (atTop && curOff > 0) {
-                        clip->setScrollOffset(std::max(0, curOff - dy));
-                        touchInteraction();
-                        queueCovers();
+        if (!we->modifiers().testFlag(Qt::ControlModifier) && !we->modifiers().testFlag(Qt::ShiftModifier)) {
+            const QPoint pd = we->pixelDelta();
+            const QPoint ad = we->angleDelta();
+            const int rawX = pd.x() != 0 ? pd.x() : ad.x();
+            const int rawY = pd.y() != 0 ? pd.y() : ad.y();
+            if (rawY != 0 && std::abs(rawY) >= std::abs(rawX)) {
+                const int lines = std::max(1, QApplication::wheelScrollLines());
+                const int rowH = std::max(18, m_detailTable->rowHeightValue());
+                const int notchPx = lines * rowH;
+                double deltaPx = 0.0;
+                bool immediate = false;
+                if (pd.y() != 0) {
+                    deltaPx = -static_cast<double>(pd.y());
+                    immediate = (we->phase() != Qt::NoScrollPhase);
+                } else {
+                    deltaPx = -(static_cast<double>(ad.y()) / 120.0) * static_cast<double>(notchPx);
+                }
+                if (deltaPx != 0.0) {
+                    const bool moved = m_detailUnifiedScroller->applyWheelDelta(deltaPx, immediate);
+                    touchInteraction();
+                    if (moved || !m_detailScroll || m_detailScroll->verticalScrollBar()->maximum() <= 0) {
                         we->accept();
                         return true;
                     }
@@ -3672,14 +3929,18 @@ void ExtensionCatalogueView::watchCovers(QWidget *widget)
     widget->installEventFilter(this);
 }
 
-void ExtensionCatalogueView::queueCovers()
+void ExtensionCatalogueView::queueCovers(bool deferred)
 {
-    if (m_coversScheduled) return;
-    m_coversScheduled = true;
-    QTimer::singleShot(0, this, [this] {
-        m_coversScheduled = false;
-        loadCovers();
-    });
+    if (!m_coverTimer) return;
+    if (!deferred) {
+        if (!m_coverTimer->isActive() || !m_coverTimerImmediate) {
+            m_coverTimerImmediate = true;
+            m_coverTimer->start(0);
+        }
+        return;
+    }
+    if (m_coverTimer->isActive() && m_coverTimerImmediate) return;
+    m_coverTimer->start(45);
 }
 
 void ExtensionCatalogueView::loadCovers()

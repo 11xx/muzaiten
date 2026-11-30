@@ -68,6 +68,7 @@ struct ColumnSpec {
 
 constexpr int kTrackTableSettingsSchemaVersion = 2;
 constexpr int kCoverColumn = 7;
+constexpr int kDateColumn = 8;
 
 constexpr ColumnSpec columns[] = {
     {"rating", "Rating", 0},
@@ -77,7 +78,8 @@ constexpr ColumnSpec columns[] = {
     {"artist", "Artist", 4},
     {"duration", "Duration", 5},
     {"year", "Year", 6},
-    {"cover", "Art", 7},
+    {"date", "Date", kDateColumn},
+    {"cover", "Art", kCoverColumn},
 };
 
 enum TrackRoles {
@@ -114,7 +116,7 @@ public:
 
     int columnCount(const QModelIndex &parent = {}) const override
     {
-        return parent.isValid() ? 0 : 8;
+        return parent.isValid() ? 0 : 9;
     }
 
     void setCoverLookup(std::function<QPixmap(int, const Track &)> lookup)
@@ -225,6 +227,8 @@ public:
             return trackdisplay::year(track);
         case kCoverColumn:
             return QString();
+        case kDateColumn:
+            return trackdisplay::date(track);
         default:
             return {};
         }
@@ -262,6 +266,22 @@ public:
 
         beginResetModel();
         const auto compare = MusicSort::makeComparator<Track>(field, dir, /*reverseGroups=*/false);
+        if (column == kDateColumn) {
+            std::stable_sort(m_tracks.begin(), m_tracks.end(), [&](const Track &a, const Track &b) {
+                const QString da = trackdisplay::date(a);
+                const QString db = trackdisplay::date(b);
+                if (da.isEmpty() != db.isEmpty()) {
+                    return !da.isEmpty();
+                }
+                if (da != db) {
+                    return order == Qt::AscendingOrder ? da < db : da > db;
+                }
+                return compare(a, b);
+            });
+            m_hoverRatings.fill(StarRating::unset, m_tracks.size());
+            endResetModel();
+            return;
+        }
         const bool byMedium = field == MusicSort::SortField::TrackNumber
             && std::ranges::all_of(m_tracks, [](const Track &track) { return track.localCatalogue.has_value(); });
         std::stable_sort(m_tracks.begin(), m_tracks.end(), [&](const Track &a, const Track &b) {
@@ -320,6 +340,7 @@ private:
         case 4:  return MusicSort::SortField::Artist;
         case 5:  return MusicSort::SortField::Duration;
         case 6:  return MusicSort::SortField::Year;
+        case kDateColumn: return MusicSort::SortField::Year;
         default: return MusicSort::SortField::Title;
         }
     }
@@ -341,6 +362,8 @@ private:
             return track.durationMs;
         case 6:
             return trackdisplay::year(track);
+        case kDateColumn:
+            return trackdisplay::date(track);
         default:
             return {};
         }
@@ -389,6 +412,8 @@ int minWidthForColumn(int column)
         return 40;
     case kCoverColumn:
         return 20;
+    case kDateColumn:
+        return 60;
     default:
         return 36;
     }
@@ -413,6 +438,8 @@ int preferredWidthForColumn(int column)
         return 58;
     case kCoverColumn:
         return 36;
+    case kDateColumn:
+        return 96;
     default:
         return 80;
     }
@@ -434,12 +461,12 @@ ResponsiveColumnPriority defaultPriorityForColumn(int column)
 
 QVector<int> trackResponsiveDropOrder()
 {
-    return {6, 1, 5, 0, 3, kCoverColumn, 4, 2};
+    return {kDateColumn, 6, 1, 5, 0, 3, kCoverColumn, 4, 2};
 }
 
 QVector<int> defaultTrackVisualOrder()
 {
-    return {1, kCoverColumn, 2, 3, 4, 5, 6, 0};
+    return {1, kCoverColumn, 2, 3, 4, 5, 6, kDateColumn, 0};
 }
 
 QVector<ResponsiveColumnSpec> trackResponsiveSpecs()
@@ -458,11 +485,13 @@ QVector<ResponsiveColumnSpec> trackResponsiveSpecs()
     return specs;
 }
 
-QSet<QString> allTrackColumnKeys()
+QSet<QString> defaultTrackVisibleKeys()
 {
     QSet<QString> keys;
     for (const ColumnSpec &spec : columns) {
-        keys.insert(QString::fromLatin1(spec.key));
+        if (spec.index != kDateColumn) {
+            keys.insert(QString::fromLatin1(spec.key));
+        }
     }
     return keys;
 }
@@ -541,7 +570,7 @@ TrackTable::TrackTable(QWidget *parent)
 
     m_columnLayout = new ResponsiveColumnLayout(this, trackResponsiveSpecs(), this);
     m_columnLayout->resetToDefaults();
-    m_columnLayout->setUserVisibleColumns(allTrackColumnKeys());
+    m_columnLayout->setUserVisibleColumns(defaultTrackVisibleKeys());
 
     connect(ratingDelegate, &StarRatingDelegate::ratingEdited, this, [this](const QModelIndex &index, int rating) {
         const Track track = index.data(TrackRole).value<Track>();
@@ -782,7 +811,7 @@ void TrackTable::resetViewSettings()
     }
     applyDefaultTrackColumnOrder(horizontalHeader());
     m_columnLayout->resetToDefaults();
-    m_columnLayout->setUserVisibleColumns(allTrackColumnKeys());
+    m_columnLayout->setUserVisibleColumns(defaultTrackVisibleKeys());
     setArtworkFitMode(ArtworkFitMode::Fit, false);
     setHeaderHeight(20);
     verticalHeader()->setDefaultSectionSize(20);

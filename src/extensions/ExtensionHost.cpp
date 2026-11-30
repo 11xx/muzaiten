@@ -3611,14 +3611,23 @@ void ExtensionHost::invokeCatalogueAction(ExtensionCatalogue::ActionSelection se
             if (response.contains(u"items"_s)) {
                 const auto rawItems = response.value(u"items"_s);
                 const auto items = rawItems.toArray();
-                if (response.size() != 5 || !rawItems.isArray() || items.isEmpty() || items.size() > 5000)
+                const bool hasNext = response.contains(u"next"_s);
+                const bool hasDynamic = response.contains(u"is_dynamic"_s);
+                const qsizetype expectedSize = 5 + (hasNext ? 1 : 0) + (hasDynamic ? 1 : 0);
+                const QString nextToken = hasNext ? response.value(u"next"_s).toString() : QString();
+                if (response.size() != expectedSize || !rawItems.isArray() || items.isEmpty() || items.size() > 5000
+                    || (hasNext && (!response.value(u"next"_s).isString() || nextToken.isEmpty() || nextToken.toUtf8().size() > 256))
+                    || (hasDynamic && !response.value(u"is_dynamic"_s).isBool()))
                     return reply({{u"error"_s, u"Extension returned an invalid catalogue queue outcome."_s}});
                 for (const auto &entry : items) {
                     Track parsed;
                     if (!entry.isObject() || !parseExtensionTrackObject(selection.session.extension, entry.toObject(), parsed))
                         return reply({{u"error"_s, u"Extension returned an invalid catalogue queue outcome."_s}});
                 }
-                return reply({{u"queue"_s, expected}, {u"items"_s, items}});
+                QJsonObject out{{u"queue"_s, expected}, {u"items"_s, items}};
+                if (hasNext) out.insert(u"next"_s, nextToken);
+                if (hasDynamic) out.insert(u"is_dynamic"_s, response.value(u"is_dynamic"_s).toBool());
+                return reply(std::move(out));
             }
             if (response.size() != 4 || !singlePlayable)
                 return reply({{u"error"_s, u"Extension returned an invalid catalogue queue outcome."_s}});
@@ -3718,14 +3727,23 @@ void ExtensionHost::invokeDirectCatalogueAction(ExtensionCatalogue::DirectAction
             if (response.contains(u"items"_s)) {
                 const auto rawItems = response.value(u"items"_s);
                 const auto rawArray = rawItems.toArray();
-                if (response.size() != 5 || !rawItems.isArray() || rawArray.isEmpty() || rawArray.size() > 5000)
+                const bool hasNext = response.contains(u"next"_s);
+                const bool hasDynamic = response.contains(u"is_dynamic"_s);
+                const qsizetype expectedSize = 5 + (hasNext ? 1 : 0) + (hasDynamic ? 1 : 0);
+                const QString nextToken = hasNext ? response.value(u"next"_s).toString() : QString();
+                if (response.size() != expectedSize || !rawItems.isArray() || rawArray.isEmpty() || rawArray.size() > 5000
+                    || (hasNext && (!response.value(u"next"_s).isString() || nextToken.isEmpty() || nextToken.toUtf8().size() > 256))
+                    || (hasDynamic && !response.value(u"is_dynamic"_s).isBool()))
                     return reply({{u"error"_s, u"Extension returned an invalid catalogue queue outcome."_s}});
                 for (const auto &entryObj : rawArray) {
                     Track parsed;
                     if (!entryObj.isObject() || !parseExtensionTrackObject(selection.session.extension, entryObj.toObject(), parsed))
                         return reply({{u"error"_s, u"Extension returned an invalid catalogue queue outcome."_s}});
                 }
-                return reply({{u"queue"_s, expected}, {u"items"_s, rawArray}});
+                QJsonObject out{{u"queue"_s, expected}, {u"items"_s, rawArray}};
+                if (hasNext) out.insert(u"next"_s, nextToken);
+                if (hasDynamic) out.insert(u"is_dynamic"_s, response.value(u"is_dynamic"_s).toBool());
+                return reply(std::move(out));
             }
             if (response.size() != 4 || !singlePlayable)
                 return reply({{u"error"_s, u"Extension returned an invalid catalogue queue outcome."_s}});
@@ -3766,6 +3784,27 @@ ExtensionCatalogue::Cursor ExtensionHost::forkCatalogueCursor(QObject &newOwner,
     d->catalogue.insert(&newOwner, {session, ++d->nextNavigation, &newOwner, destroyed,
                                     method, params, forked, wireCursor, {}, {}});
     return forked;
+}
+ExtensionCatalogue::Cursor ExtensionHost::seedDetailContinuationCursor(QObject &newOwner,
+                                                                       const ExtensionCatalogue::Session &session,
+                                                                       const ExtensionCatalogue::Reference &detailRef,
+                                                                       ExtensionCatalogue::SubjectKind detailKind,
+                                                                       int limit, const QString &wireCursor)
+{
+    using namespace ExtensionCatalogue;
+    Q_ASSERT(newOwner.thread() == thread());
+    if (wireCursor.isEmpty() || wireCursor.toUtf8().size() > 256) return {};
+    auto wire = Wire::encode(Detail{detailRef, detailKind, {}, std::clamp(limit, 1, 200)}, session.connection);
+    if (!wire) return {};
+    d->abandonCatalogue(&newOwner, u"stale_navigation"_s);
+    if (d->catalogue.size() >= Wire::maxNavigations) return {};
+    const auto seeded = QUuid::createUuid();
+    auto destroyed = QObject::connect(&newOwner, &QObject::destroyed, this, [this, key = &newOwner] {
+        d->abandonCatalogue(key, u"canceled"_s);
+    });
+    d->catalogue.insert(&newOwner, {session, ++d->nextNavigation, &newOwner, destroyed,
+                                    std::move(wire->method), std::move(wire->params), seeded, wireCursor, {}, {}});
+    return seeded;
 }
 void ExtensionHost::cancel(Async::RequestId request) { d->cancel(request); }
 void ExtensionHost::bindPlaybackArtwork(PlayerCore &player)

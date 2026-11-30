@@ -317,7 +317,9 @@ void ResponsiveColumnLayout::relayout()
         visibleMinTotal += minForSpec(m_specs.at(specIndex));
     }
     const bool needsHorizontalScroll = visibleMinTotal > availableWidth;
-    m_view->setHorizontalScrollBarPolicy(needsHorizontalScroll ? Qt::ScrollBarAsNeeded : Qt::ScrollBarAlwaysOff);
+    if (!m_view->property("_muzaitenOverlayHScroll").toBool()) {
+        m_view->setHorizontalScrollBarPolicy(needsHorizontalScroll ? Qt::ScrollBarAsNeeded : Qt::ScrollBarAlwaysOff);
+    }
 
     for (int specIndex = 0; specIndex < m_specs.size(); ++specIndex) {
         const ResponsiveColumnSpec &spec = m_specs.at(specIndex);

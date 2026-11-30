@@ -14,6 +14,7 @@ class QMenu;
 class QMouseEvent;
 class QWheelEvent;
 class ResponsiveColumnLayout;
+class SmoothScroller;
 class StarRatingDelegate;
 
 struct CatalogueTrackRow {
@@ -60,6 +61,7 @@ public:
     void setPlayingMediaKey(const QString &mediaKey);
     void setShowPositionColumn(bool show);
     void setShowAlbumColumn(bool show);
+    void setSmoothScrollingEnabled(bool enabled);
     void setArtworkFitMode(ArtworkFitMode mode, bool emitChanged = false);
     ArtworkFitMode artworkFitMode() const;
     int sortColumn() const;
@@ -99,6 +101,7 @@ private:
     void scheduleRelayout();
 
     ResponsiveColumnLayout *m_columnLayout = nullptr;
+    SmoothScroller *m_smoothScroller = nullptr;
     DenseTableDelegate *m_delegate = nullptr;
     StarRatingDelegate *m_ratingDelegate = nullptr;
     QPersistentModelIndex m_hoverRatingIndex;

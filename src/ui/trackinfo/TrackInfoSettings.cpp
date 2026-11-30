@@ -2,6 +2,7 @@
 
 #include "core/HumanQuantity.h"
 #include "core/Track.h"
+#include "core/TrackDisplay.h"
 
 #include <QFileInfo>
 #include <QJsonObject>
@@ -305,10 +306,7 @@ QString metadataText(const Track &track,
 
 QString displayDate(const Track &track)
 {
-    if (!track.originalDate.isEmpty()) {
-        return track.originalDate;
-    }
-    return track.date;
+    return trackdisplay::date(track);
 }
 
 Qt::Alignment trackInfoAlignment(const QString &alignment)

@@ -7,8 +7,10 @@
 #include "scanner/ArtworkCache.h"
 #include "scanner/ArtworkSizing.h"
 #include "ui/AlbumArtFallback.h"
+#include "ui/OverlayScrollBar.h"
 #include "ui/PanelBorderStyle.h"
 #include "ui/SelectionColors.h"
+#include "ui/SmoothScroller.h"
 #include "ui/StarRating.h"
 
 #include <QApplication>
@@ -61,13 +63,7 @@ int yearFromAlbum(const Album &album)
 
 QString displayYearFromAlbum(const Album &album)
 {
-    for (const QString &candidate : {album.originalDate, album.date}) {
-        const QString year = candidate.trimmed().left(4);
-        if (!year.isEmpty()) {
-            return year;
-        }
-    }
-    return {};
+    return trackdisplay::displayDate(album.originalDate, album.date);
 }
 
 Qt::Alignment alignmentFromString(const QString &value)
@@ -454,6 +450,8 @@ MusicExplorerView::MusicExplorerView(QWidget *parent)
     m_scroll->setWidgetResizable(true);
     m_scroll->setFrameShape(QFrame::NoFrame);
     m_scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    OverlayScrollBar::install(m_scroll, Qt::Vertical);
+    SmoothScroller::install(m_scroll, Qt::Vertical);
     m_scroll->viewport()->installEventFilter(this);
     m_scroll->viewport()->setContextMenuPolicy(Qt::CustomContextMenu);
     m_content = new QWidget(m_scroll);

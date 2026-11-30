@@ -324,6 +324,7 @@ set(MUZAITEN_SOURCES
     src/ui/ResponsiveColumnLayout.cpp
     src/ui/ResponsiveColumnOptionsDialog.cpp
     src/ui/OverlayScrollBar.cpp
+    src/ui/SmoothScroller.cpp
     src/ui/AlbumGridDelegate.cpp
     src/ui/AlbumArtFallback.cpp
     src/ui/ArtistSidebar.cpp
@@ -512,6 +513,7 @@ set(MUZAITEN_HEADERS
     src/ui/ResponsiveColumnLayout.h
     src/ui/ResponsiveColumnOptionsDialog.h
     src/ui/OverlayScrollBar.h
+    src/ui/SmoothScroller.h
     src/ui/AlbumArtFallback.h
     src/ui/ArtistSidebar.h
     src/ui/DenseTableDelegate.h
@@ -755,6 +757,7 @@ set(MUZAITEN_UI_SUPPORT_SOURCES
     src/ui/NavigableTableView.cpp
     src/ui/NeighborColumnResizer.cpp
     src/ui/OverlayScrollBar.cpp
+    src/ui/SmoothScroller.cpp
     src/ui/QueueKeybindings.cpp
     src/ui/ReadFailureBanner.cpp
     src/ui/ReorderableTableWidget.cpp

@@ -210,6 +210,33 @@ void NavigableTableView::scrollNavigationRowToAnchor(int row, int direction, int
     const int visibleRows = std::max(1, viewport()->height() / rowHeightPx);
     const int padding = std::clamp(m_navigationScrollPadding, 0, std::max(0, visibleRows - 1));
     QScrollBar *bar = verticalScrollBar();
+    if (verticalScrollMode() == QAbstractItemView::ScrollPerPixel) {
+        const int topRow = std::max(0, previousTopRow / rowHeightPx);
+        int desiredTop = topRow;
+        if (direction > 0) {
+            const int anchor = visibleRows - 1 - padding;
+            if (row - topRow > anchor) {
+                desiredTop = row - anchor;
+            }
+        } else if (direction < 0) {
+            const int anchor = padding;
+            if (row - topRow < anchor) {
+                desiredTop = row - anchor;
+            }
+        } else {
+            if (row < topRow) {
+                desiredTop = row;
+            } else if (row >= topRow + visibleRows) {
+                desiredTop = row - visibleRows + 1;
+            }
+        }
+        const int desiredPx = std::clamp(desiredTop * rowHeightPx, bar->minimum(), bar->maximum());
+        if (desiredPx != bar->value()) {
+            bar->setValue(desiredPx);
+        }
+        return;
+    }
+
     const int topRow = std::clamp(previousTopRow, bar->minimum(), bar->maximum());
     int desiredTop = topRow;
 

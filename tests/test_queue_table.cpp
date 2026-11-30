@@ -1,9 +1,12 @@
+#include "core/TrackDisplay.h"
 #include "ui/HeaderLabelStyle.h"
+#include "ui/OverlayScrollBar.h"
 #include "ui/PanelSearchBar.h"
 #include "ui/QueueStore.h"
 #include "ui/QueueTable.h"
 #include "ui/QueueKeybindings.h"
 #include "ui/TrackClipboard.h"
+#include "ui/TrackTable.h"
 #include "ui/ResponsiveColumnLayout.h"
 #include "ui/StarRatingDelegate.h"
 
@@ -797,6 +800,83 @@ private slots:
         QVERIFY(!btn->isEnabled());
         full.setLoadMoreState(false, false);
         QVERIFY(footer->isHidden());
+    }
+
+    void isoDateNormalizationAndDateColumnsInQueueAndTrackTables()
+    {
+        QCOMPARE(trackdisplay::isoDate(QStringLiteral("2026-05-19")), QStringLiteral("2026-05-19"));
+        QCOMPARE(trackdisplay::isoDate(QStringLiteral("2026-05-19T12:00:00Z")), QStringLiteral("2026-05-19"));
+        QCOMPARE(trackdisplay::isoDate(QStringLiteral("2026/5/9")), QStringLiteral("2026-05-09"));
+        QCOMPARE(trackdisplay::isoDate(QStringLiteral("20260519")), QStringLiteral("2026-05-19"));
+        QCOMPARE(trackdisplay::isoDate(QStringLiteral("2026-05")), QStringLiteral("2026-05"));
+        QCOMPARE(trackdisplay::isoDate(QStringLiteral("2026-00-00")), QStringLiteral("2026"));
+        QCOMPARE(trackdisplay::isoDate(QStringLiteral("2026")), QStringLiteral("2026"));
+
+        Track a;
+        a.path = QStringLiteral("/a.flac");
+        a.title = QStringLiteral("Early");
+        a.originalDate = QStringLiteral("2024");
+        a.date = QStringLiteral("2024-03-15");
+
+        Track b;
+        b.path = QStringLiteral("/b.flac");
+        b.title = QStringLiteral("Later");
+        b.originalDate = QStringLiteral("2026-05-19");
+        b.date = QStringLiteral("2026-05-19");
+
+        Track c;
+        c.path = QStringLiteral("/c.flac");
+        c.title = QStringLiteral("Remaster");
+        c.originalDate = QStringLiteral("1994");
+        c.date = QStringLiteral("2025-11-01");
+
+        Track d;
+        d.path = QStringLiteral("/d.flac");
+        d.title = QStringLiteral("Undated");
+
+        QCOMPARE(trackdisplay::date(a), QStringLiteral("2024-03-15"));
+        QCOMPARE(trackdisplay::year(a), QStringLiteral("2024"));
+        QCOMPARE(trackdisplay::date(b), QStringLiteral("2026-05-19"));
+        QCOMPARE(trackdisplay::date(c), QStringLiteral("1994"));
+        QCOMPARE(trackdisplay::date(d), QString());
+
+        // QueueTable Date column (index 10) sits alongside Year (index 7) and round-trips in settings.
+        QueueStore store;
+        store.setSnapshot({a, b, c, d}, 0, -1, -1);
+        QueueTable queue(QueueTablePreset::FullScreen);
+        queue.setQueueStore(&store);
+        auto *qView = queue.findChild<QTableView *>();
+        QVERIFY(qView != nullptr);
+        QCOMPARE(qView->model()->columnCount(), 11);
+        QCOMPARE(qView->model()->headerData(7, Qt::Horizontal).toString(), QStringLiteral("Year"));
+        QCOMPARE(qView->model()->headerData(10, Qt::Horizontal).toString(), QStringLiteral("Date"));
+        QCOMPARE(qView->model()->index(0, 7).data().toString(), QStringLiteral("2024"));
+        QCOMPARE(qView->model()->index(0, 10).data().toString(), QStringLiteral("2024-03-15"));
+        QCOMPARE(qView->model()->index(1, 10).data().toString(), QStringLiteral("2026-05-19"));
+        QCOMPARE(qView->model()->index(2, 10).data().toString(), QStringLiteral("1994"));
+
+        auto *qLayout = queue.findChild<ResponsiveColumnLayout *>();
+        QVERIFY(qLayout != nullptr);
+        QSet<QString> qVisible = qLayout->userVisibleColumns();
+        qVisible.insert(QStringLiteral("date"));
+        qLayout->setUserVisibleColumns(qVisible);
+        QueueTable queueRestored(QueueTablePreset::FullScreen);
+        queueRestored.applyViewSettingsJson(queue.viewSettingsJson());
+        auto *qRestoredView = queueRestored.findChild<QTableView *>();
+        QVERIFY(qRestoredView != nullptr);
+        QVERIFY(!qRestoredView->isColumnHidden(10));
+
+        // TrackTable Date column (index 8) sits alongside Year (index 6) and sorts chronologically.
+        TrackTable trackTable;
+        trackTable.setTracks({d, b, a, c});
+        QCOMPARE(trackTable.model()->columnCount(), 9);
+        QCOMPARE(trackTable.model()->headerData(6, Qt::Horizontal).toString(), QStringLiteral("Year"));
+        QCOMPARE(trackTable.model()->headerData(8, Qt::Horizontal).toString(), QStringLiteral("Date"));
+        trackTable.sortByColumn(8, Qt::AscendingOrder);
+        QCOMPARE(trackTable.model()->index(0, 8).data().toString(), QStringLiteral("1994"));
+        QCOMPARE(trackTable.model()->index(1, 8).data().toString(), QStringLiteral("2024-03-15"));
+        QCOMPARE(trackTable.model()->index(2, 8).data().toString(), QStringLiteral("2026-05-19"));
+        QCOMPARE(trackTable.model()->index(3, 8).data().toString(), QString());
     }
 };
 

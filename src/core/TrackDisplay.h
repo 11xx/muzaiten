@@ -22,4 +22,17 @@ QString artist(const Track &track);
 // are blank. Returned as a string so callers can render it or .toInt() it.
 QString year(const Track &track);
 
+// Normalizes a raw date string to ISO-8601 form (YYYY-MM-DD, falling back to
+// YYYY-MM or YYYY when only partial precision is available).
+QString isoDate(const QString &raw);
+
+// Full display date in ISO-8601 form (YYYY-MM-DD, YYYY-MM, or YYYY), preferring
+// originalDate over date and upgrading a year-only originalDate when date has
+// fuller precision in the same year.
+QString displayDate(const QString &originalDate, const QString &date);
+
+// Full display date in ISO-8601 form (YYYY-MM-DD, YYYY-MM, or YYYY), taken from
+// the same originalDate -> date preference as year().
+QString date(const Track &track);
+
 } // namespace trackdisplay

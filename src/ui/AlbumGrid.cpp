@@ -2,11 +2,13 @@
 
 #include "core/Album.h"
 #include "core/MusicSort.h"
+#include "core/TrackDisplay.h"
 #include "scanner/ArtworkCache.h"
 #include "scanner/ArtworkSizing.h"
 #include "ui/AlbumArtFallback.h"
 #include "ui/AlbumGridDelegate.h"
 #include "ui/OverlayScrollBar.h"
+#include "ui/SmoothScroller.h"
 #include "ui/StarRating.h"
 
 #include <QAction>
@@ -155,6 +157,10 @@ AlbumGrid::AlbumGrid(QWidget *parent)
 
     connect(this, &QListView::customContextMenuRequested, this, &AlbumGrid::showContextMenu);
     OverlayScrollBar::install(this);
+    SmoothScroller::install(this, Qt::Vertical, [this]() {
+        const int lines = std::max(1, QApplication::wheelScrollLines());
+        return lines * std::max(28, verticalScrollBar()->singleStep());
+    });
 }
 
 void AlbumGrid::setArtworkCache(ArtworkCache *cache)
@@ -318,19 +324,11 @@ void AlbumGrid::updateReleaseRating(const QString &releaseKey, int rating0To100,
 
 void AlbumGrid::populateItemFromAlbum(QStandardItem *item, const Album &album)
 {
-    // Show original year if available, otherwise fall back to release date.
-    const QString displayYear = [&album]() -> QString {
-        for (const QString &candidate : {album.originalDate, album.date}) {
-            const QString y = candidate.trimmed().left(4);
-            if (!y.isEmpty()) {
-                return y;
-            }
-        }
-        return {};
-    }();
+    // Show full ISO original date if available, otherwise fall back to release date.
+    const QString displayDate = trackdisplay::displayDate(album.originalDate, album.date);
     QString label = album.title;
-    if (!displayYear.isEmpty()) {
-        label += QStringLiteral("\n%1").arg(displayYear);
+    if (!displayDate.isEmpty()) {
+        label += QStringLiteral("\n%1").arg(displayDate);
     }
     item->setText(label);
     item->setData(album.title, AlbumTitleRole);

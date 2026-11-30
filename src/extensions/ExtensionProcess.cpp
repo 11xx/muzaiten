@@ -174,7 +174,11 @@ bool ExtensionProcess::send(const QJsonObject &message)
 }
 void ExtensionProcess::request(Async::RequestId id, QString method, QJsonObject params, int timeoutMs, Reply done)
 {
-    if (m_pending.size() + m_cancelOutstanding.size() >= pendingLimit || m_nextId == extensionSafeInteger || m_stopping || m_failureReported) {
+    if (m_stopping || m_failureReported) {
+        done({id, 0, Async::Status::Failed, {}, {QStringLiteral("extension_unavailable"), QStringLiteral("Extension is stopping or restarting")}});
+        return;
+    }
+    if (m_pending.size() + m_cancelOutstanding.size() >= pendingLimit || m_nextId == extensionSafeInteger) {
         done({id, 0, Async::Status::Failed, {}, {QStringLiteral("extension_busy"), QStringLiteral("Extension request limit reached")}});
         return;
     }

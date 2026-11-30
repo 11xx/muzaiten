@@ -6,11 +6,13 @@
 #include "ui/ResponsiveColumnLayout.h"
 #include "ui/ResponsiveColumnOptionsDialog.h"
 #include "ui/RowHeightWheel.h"
+#include "ui/SmoothScroller.h"
 #include "ui/StarRatingDelegate.h"
 
 #include <QAbstractTableModel>
 #include <QAction>
 #include <QActionGroup>
+#include <QApplication>
 #include <QCursor>
 #include <QHash>
 #include <QHeaderView>
@@ -69,7 +71,7 @@ constexpr ColumnSpec kColumns[] = {
     {"title",    "Title",    ColTitle,    320, 140, ResponsiveColumnPriority::Keep,      true},
     {"artist",   "Artist",   ColArtist,   200,  90, ResponsiveColumnPriority::Normal,    false},
     {"album",    "Album",    ColAlbum,    180,  80, ResponsiveColumnPriority::HideEarly, false},
-    {"date",     "Date",     ColDate,      76,  48, ResponsiveColumnPriority::HideEarly, false},
+    {"date",     "Date",     ColDate,      96,  60, ResponsiveColumnPriority::HideEarly, false},
     {"rating",   "Rating",   ColRating,    96,  56, ResponsiveColumnPriority::HideEarly, false},
     {"duration", "Duration", ColDuration,  64,  44, ResponsiveColumnPriority::Normal,    false},
 };
@@ -587,7 +589,29 @@ CatalogueTrackTable::CatalogueTrackTable(QWidget *parent)
         emit selectionRowsChanged(static_cast<int>(selectedRows().size()));
     });
 
-    OverlayScrollBar::install(this);
+    setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
+    OverlayScrollBar::install(this, Qt::Vertical);
+    OverlayScrollBar::install(this, Qt::Horizontal);
+    setSmoothScrollingEnabled(true);
+}
+
+void CatalogueTrackTable::setSmoothScrollingEnabled(bool enabled)
+{
+    if (enabled) {
+        if (!m_smoothScroller) {
+            m_smoothScroller = SmoothScroller::install(this, Qt::Vertical, [this]() {
+                const int lines = std::max(1, QApplication::wheelScrollLines());
+                const int rowH = verticalHeader() && verticalHeader()->defaultSectionSize() > 0
+                    ? verticalHeader()->defaultSectionSize()
+                    : kDefaultRowHeight;
+                return lines * rowH;
+            });
+        }
+    } else if (m_smoothScroller) {
+        delete m_smoothScroller;
+        m_smoothScroller = nullptr;
+    }
 }
 
 void CatalogueTrackTable::setRows(const QVector<CatalogueTrackRow> &rows)

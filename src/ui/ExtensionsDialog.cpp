@@ -1,5 +1,7 @@
 #include "ui/ExtensionsDialog.h"
+#include "ui/OverlayScrollBar.h"
 #include "ui/PanelBorderStyle.h"
+#include "ui/SmoothScroller.h"
 #include "ui/VaultPrompt.h"
 
 #include "app/AppCore.h"
@@ -238,6 +240,10 @@ ExtensionsDialog::ExtensionsDialog(CoreClient *client, QWidget *parent, QString 
     m_table->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_table->setSelectionMode(QAbstractItemView::SingleSelection);
     m_table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_table->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    m_table->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    OverlayScrollBar::install(m_table, Qt::Vertical);
+    SmoothScroller::install(m_table, Qt::Vertical);
     m_table->setShowGrid(false);
     m_table->setAlternatingRowColors(true);
     m_table->horizontalHeader()->setHighlightSections(false);
@@ -306,6 +312,8 @@ ExtensionsDialog::ExtensionsDialog(CoreClient *client, QWidget *parent, QString 
     detailsScroll->setFrameShape(QFrame::NoFrame);
     detailsScroll->setWidgetResizable(true);
     detailsScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    OverlayScrollBar::install(detailsScroll, Qt::Vertical);
+    SmoothScroller::install(detailsScroll, Qt::Vertical);
     detailsScroll->viewport()->setAutoFillBackground(false);
     detailsScroll->setStyleSheet(QStringLiteral("QScrollArea { background: transparent; border: none; }"));
     auto *detailsHost = new QWidget(detailsScroll);

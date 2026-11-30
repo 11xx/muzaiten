@@ -118,6 +118,11 @@ public:
     void closeCatalogueRoute(QUuid route);
     ExtensionCatalogue::Cursor forkCatalogueCursor(QObject &newOwner, QUuid fromRoute, bool detail,
                                                    ExtensionCatalogue::Cursor cursor);
+    ExtensionCatalogue::Cursor seedDetailContinuationCursor(QObject &newOwner,
+                                                            const ExtensionCatalogue::Session &session,
+                                                            const ExtensionCatalogue::Reference &detailRef,
+                                                            ExtensionCatalogue::SubjectKind detailKind,
+                                                            int limit, const QString &wireCursor);
     void cancel(Async::RequestId request);
     MediaResolver &resolver();
     bool isStorageHealthy() const;

@@ -4917,7 +4917,8 @@ void AppCore::submitCatalogueAction(ExtensionCatalogue::ActionSelection selectio
                                       checked->component.rating, reply);
     }
 
-    const auto submitTracks = [this, selection, reply, reject](QVector<Track> tracks, QueuePlacement placement) {
+    const auto submitTracks = [this, selection, reply, reject](QVector<Track> tracks, QueuePlacement placement,
+                                                               std::optional<DynamicQueueContinuation> continuation = {}) {
         if (m_shutdownStarted || (placement != QueuePlacement::Replace && selection.revision != m_player->queueRevision()))
             return reject(QStringLiteral("Queue changed before the catalogue action completed."));
         if (tracks.isEmpty()) return reject(QStringLiteral("Catalogue item has no playable source."));
@@ -4925,8 +4926,23 @@ void AppCore::submitCatalogueAction(ExtensionCatalogue::ActionSelection selectio
             m_queueSession->markQueueAsSpontaneous();
             m_queueSession->setPlaylistMirrorSuppressed(true);
         }
+        QScopedValueRollback setting(m_settingDynamicQueue, placement == QueuePlacement::Replace && continuation.has_value());
         const auto receipt = submitQueueTracks(tracks, placement);
         m_queueSession->setPlaylistMirrorSuppressed(false);
+        if (placement == QueuePlacement::Replace) {
+            if (continuation) {
+                const bool isDynamic = continuation->isDynamic;
+                m_dynamicQueueContinuation = std::move(continuation);
+                emit dynamicQueueStateChanged();
+                if (!isDynamic) {
+                    requestMoreDynamicQueueTracks();
+                } else {
+                    maybeTopUpDynamicQueue(m_player ? m_player->queueIndex() : 0);
+                }
+            } else {
+                clearDynamicQueueContinuation();
+            }
+        }
         reply(receipt);
     };
 
@@ -4971,8 +4987,12 @@ void AppCore::submitCatalogueAction(ExtensionCatalogue::ActionSelection selectio
 
     if (checked->component.action == Invoke) {
         const bool isStartRadio = checked->component.target == QLatin1String("start-radio");
+        const auto actionSession = selection.session;
+        const auto subjectRef = checked->item.source.ref;
+        const auto subjectKind = checked->item.kind;
         m_extensions->invokeCatalogueAction(std::move(selection), std::move(input),
-            [this, submitTracks, enqueue, reply, isStartRadio, extId = selection.session.extension, connId = selection.session.connection.id](QJsonObject result) {
+            [this, submitTracks, enqueue, reply, isStartRadio, actionSession, subjectRef, subjectKind,
+             extId = actionSession.extension, connId = actionSession.connection.id](QJsonObject result) {
                 const auto queue = result.value(QStringLiteral("queue"));
                 std::optional<QueuePlacement> placement;
                 if (queue == QLatin1String("enqueue")) placement = QueuePlacement::Append;
@@ -5033,7 +5053,24 @@ void AppCore::submitCatalogueAction(ExtensionCatalogue::ActionSelection selectio
                            {QStringLiteral("revision"), static_cast<qint64>(m_player->queueRevision())}});
                     return;
                 }
-                submitTracks(std::move(tracks), *placement);
+                std::optional<DynamicQueueContinuation> cont;
+                const QString nextWire = result.value(QStringLiteral("next")).toString();
+                if (*placement == QueuePlacement::Replace && !nextWire.isEmpty() && !subjectRef.key.isEmpty()) {
+                    const auto seeded = m_extensions->seedDetailContinuationCursor(
+                        m_dynamicQueueOwner, actionSession, subjectRef, subjectKind, 50, nextWire);
+                    if (!seeded.isNull()) {
+                        DynamicQueueContinuation c;
+                        c.extensionId = extId;
+                        c.connection = actionSession.connection;
+                        c.detailRef = subjectRef;
+                        c.detailKind = subjectKind;
+                        c.nextCursor = seeded;
+                        c.limit = 50;
+                        c.isDynamic = result.value(QStringLiteral("is_dynamic")).toBool(false);
+                        cont = std::move(c);
+                    }
+                }
+                submitTracks(std::move(tracks), *placement, std::move(cont));
             });
         return;
     }
@@ -5162,8 +5199,13 @@ void AppCore::submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelect
 
     const auto session = selection.session;
     const bool isStartRadio = selection.action == QLatin1String("start-radio");
+    const Reference subjectRef = selection.subjects.isEmpty() ? Reference{} : selection.subjects.first();
+    const SubjectKind subjectKind = (subjectRef.item == QLatin1String("release") || subjectRef.item == QLatin1String("album"))
+        ? SubjectKind::Release
+        : (subjectRef.item == QLatin1String("artist") ? SubjectKind::Artist : SubjectKind::Playlist);
     m_extensions->invokeDirectCatalogueAction(std::move(selection),
-        [this, submitTracks, reply, isStartRadio, extId = session.extension, connId = session.connection.id](QJsonObject result) {
+        [this, submitTracks, reply, isStartRadio, session, subjectRef, subjectKind,
+         extId = session.extension, connId = session.connection.id](QJsonObject result) {
             const auto queue = result.value(QStringLiteral("queue"));
             std::optional<QueuePlacement> placement;
             if (queue == QLatin1String("enqueue")) placement = QueuePlacement::Append;
@@ -5224,7 +5266,24 @@ void AppCore::submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelect
                        {QStringLiteral("revision"), static_cast<qint64>(m_player->queueRevision())}});
                 return;
             }
-            submitTracks(std::move(tracks), *placement);
+            std::optional<DynamicQueueContinuation> cont;
+            const QString nextWire = result.value(QStringLiteral("next")).toString();
+            if (*placement == QueuePlacement::Replace && !nextWire.isEmpty() && !subjectRef.key.isEmpty()) {
+                const auto seeded = m_extensions->seedDetailContinuationCursor(
+                    m_dynamicQueueOwner, session, subjectRef, subjectKind, 50, nextWire);
+                if (!seeded.isNull()) {
+                    DynamicQueueContinuation c;
+                    c.extensionId = extId;
+                    c.connection = session.connection;
+                    c.detailRef = subjectRef;
+                    c.detailKind = subjectKind;
+                    c.nextCursor = seeded;
+                    c.limit = 50;
+                    c.isDynamic = result.value(QStringLiteral("is_dynamic")).toBool(false);
+                    cont = std::move(c);
+                }
+            }
+            submitTracks(std::move(tracks), *placement, 0, std::move(cont));
         });
 }
 
