@@ -580,6 +580,9 @@ public:
             setIconSize(QSize(gridCoverSide, gridCoverSide));
             if (isHorizontalCarousel) {
                 setFixedHeight(ch + 22);
+            } else {
+                setMinimumHeight(ch + 14);
+                setMaximumHeight(QWIDGETSIZE_MAX);
             }
         } else {
             const int thumb = std::clamp(listRowHeight - 6, 14, 48);
@@ -778,7 +781,7 @@ ExtensionCatalogueView::ExtensionCatalogueView(CoreClient *client, ArtworkCache 
         });
     }
     connect(m_detailScroll->verticalScrollBar(), &QScrollBar::valueChanged, this, [this](int value) {
-        if (m_detailLoadingMore || m_detailNext.isNull() || m_stack->currentWidget() != m_detail) return;
+        if (m_detailDynamic || m_detailLoadingMore || m_detailNext.isNull() || m_stack->currentWidget() != m_detail) return;
         const auto *bar = m_detailScroll->verticalScrollBar();
         if (bar->maximum() > 0 && value >= bar->maximum() - 220) {
             loadMoreDetailTracks();
@@ -1720,8 +1723,9 @@ void ExtensionCatalogueView::controls()
     m_browse->setEnabled(list && !m_opening);
     m_search->setEnabled(m_ready);
     m_find->setEnabled(m_ready && !m_search->text().trimmed().isEmpty());
-    m_nextButton->setEnabled(list && !m_next.isNull() && !m_pageAppending);
-    m_nextButton->setVisible(list && (!m_items.isEmpty() || !m_next.isNull()));
+    const bool hasInlineLoadMore = !m_likedLoadMoreBtn.isNull();
+    m_nextButton->setEnabled(list && !hasInlineLoadMore && !m_next.isNull() && !m_pageAppending);
+    m_nextButton->setVisible(list && !hasInlineLoadMore && (!m_items.isEmpty() || !m_next.isNull()));
     rebuildAccountControls();
 }
 
@@ -2039,8 +2043,12 @@ void ExtensionCatalogueView::rerenderCurrentPage()
                     secLayout->addWidget(body, stretchable ? 1 : 0);
 
                     const int initialStretch = (!folded && stretchable) ? 1 : 0;
+                    secContainer->setSizePolicy(
+                        QSizePolicy::Expanding,
+                        initialStretch ? QSizePolicy::Expanding : QSizePolicy::Preferred);
                     m_results->addWidget(secContainer, initialStretch);
-                    m_pageSections.append({secKey, c.text, isGrid, secContainer, body, chevron});
+                    m_pageSections.append({secKey, c.text, isGrid, folded,
+                                           static_cast<int>(next.rows.size()), secContainer, body, chevron});
                     continue;
                 }
             }
@@ -2050,8 +2058,11 @@ void ExtensionCatalogueView::rerenderCurrentPage()
                 const bool isGrid = (c.kind == Component::Kind::Grid);
                 const bool stretchable = !isGrid || (visibleSections == 1);
                 QWidget *body = buildCollectionWidget(c.rows, isGrid, stretchable);
+                body->setSizePolicy(QSizePolicy::Expanding,
+                                    stretchable ? QSizePolicy::Expanding : QSizePolicy::Preferred);
                 m_results->addWidget(body, stretchable ? 1 : 0);
-                m_pageSections.append({secKey, {}, isGrid, body, body, nullptr});
+                m_pageSections.append({secKey, {}, isGrid, false,
+                                       static_cast<int>(c.rows.size()), body, body, nullptr});
                 continue;
             }
             // Render other components (Heading without list, Text, Header, Action) normally
@@ -2074,30 +2085,71 @@ void ExtensionCatalogueView::rerenderCurrentPage()
 
 void ExtensionCatalogueView::updateVerticalSectionStretches()
 {
-    bool anySectionStretching = false;
+    auto naturalTableHeight = [this](const PageSectionEntry &sec) {
+        int rowH = m_listRowHeight;
+        if (auto *tbl = qobject_cast<CatalogueTrackTable *>(sec.body.data())) {
+            rowH = tbl->rowHeightValue();
+        } else if (auto *nestedTbl = sec.body->findChild<CatalogueTrackTable *>()) {
+            rowH = nestedTbl->rowHeightValue();
+        }
+        return 28 + sec.rowCount * std::max(18, rowH) + 8;
+    };
+    auto isCompactMultiSectionList = [this](const PageSectionEntry &sec) {
+        return !sec.isGrid && m_pageSectionCount > 1 && sec.rowCount > 0 && sec.rowCount <= 5;
+    };
+
+    int stretchingCount = 0;
+    for (const auto &sec : m_pageSections) {
+        if (!sec.container || !sec.body) continue;
+        if (!sec.folded && !isCompactMultiSectionList(sec) && (!sec.isGrid || m_pageSectionCount == 1)) {
+            ++stretchingCount;
+        }
+    }
+
     for (const auto &sec : m_pageSections) {
         if (!sec.container || !sec.body) continue;
         const int idx = m_results->indexOf(sec.container);
         if (idx < 0) continue;
-        const bool expanded = sec.body->isVisible();
-        const bool shouldStretch = expanded && (!sec.isGrid || m_pageSectionCount == 1);
+        const bool expanded = !sec.folded;
+        const bool compactList = expanded && isCompactMultiSectionList(sec);
+        const bool shouldStretch = expanded && !compactList && (!sec.isGrid || m_pageSectionCount == 1);
+        sec.container->setSizePolicy(
+            QSizePolicy::Expanding,
+            shouldStretch ? QSizePolicy::Expanding : QSizePolicy::Preferred);
         m_results->setStretch(idx, shouldStretch ? 1 : 0);
-        if (!sec.isGrid && expanded) {
-            sec.body->setMinimumHeight(180);
+        if (compactList) {
+            const int fitH = std::max(56, naturalTableHeight(sec));
+            sec.body->setMinimumHeight(fitH);
+            sec.body->setMaximumHeight(fitH);
+            sec.body->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        } else if (!sec.isGrid && expanded) {
+            int minH = 180;
+            if (stretchingCount > 1 && sec.rowCount > 0) {
+                minH = std::clamp(naturalTableHeight(sec), 68, 280);
+            }
+            sec.body->setMinimumHeight(minH);
             sec.body->setMaximumHeight(QWIDGETSIZE_MAX);
+            sec.body->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+        } else if (sec.isGrid && expanded && m_pageSectionCount == 1) {
+            sec.body->setMinimumHeight(gridCardHeight(m_gridCoverSide) + 14);
+            sec.body->setMaximumHeight(QWIDGETSIZE_MAX);
+            sec.body->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
         }
-        if (shouldStretch) anySectionStretching = true;
     }
 
     if (m_pageTrailingSpacer) {
-        // Show trailing spacer ONLY when nothing stretches to fill the viewport
-        // (e.g. grid-only pages or when all foldable sections are collapsed).
-        const bool showSpacer = !anySectionStretching && !(m_pageSectionCount == 1 && m_pageSections.isEmpty() && !m_items.isEmpty());
+        // Show trailing spacer only when nothing stretches to fill the viewport
+        // (for example, multi-carousel grid-only pages or when all foldable sections are collapsed).
+        const bool showSpacer = (stretchingCount == 0)
+            && !(m_pageSectionCount == 1 && m_pageSections.isEmpty() && !m_items.isEmpty());
         m_pageTrailingSpacer->setVisible(showSpacer);
         const int spIdx = m_results->indexOf(m_pageTrailingSpacer);
         if (spIdx >= 0) m_results->setStretch(spIdx, showSpacer ? 1 : 0);
     }
     m_results->activate();
+    if (m_pageScroll && m_pageScroll->widget()) {
+        m_pageScroll->widget()->updateGeometry();
+    }
     queueCovers();
 }
 
@@ -2112,8 +2164,9 @@ void ExtensionCatalogueView::toggleSectionFolded(const QString &sectionKey)
     if (foldedSet.isEmpty()) m_foldedSectionsByPage.remove(key);
     saveFoldedSections();
 
-    for (const auto &sec : m_pageSections) {
+    for (auto &sec : m_pageSections) {
         if (sec.key == sectionKey) {
+            sec.folded = nowFolded;
             if (sec.body) sec.body->setVisible(!nowFolded);
             if (sec.chevron) sec.chevron->setText(nowFolded ? u"▸"_s : u"▾"_s);
         }
@@ -2152,7 +2205,7 @@ void ExtensionCatalogueView::syncTableSettingsFrom(CatalogueTrackTable *source)
     if (m_detailTable && m_detailTable != source) {
         m_detailTable->applyViewSettingsJson(json);
     }
-    queueCovers();
+    updateVerticalSectionStretches();
 }
 
 QWidget *ExtensionCatalogueView::buildCollectionWidget(const QVector<int> &rows, bool grid, bool stretchable)
@@ -2251,6 +2304,7 @@ QWidget *ExtensionCatalogueView::buildTrackTableSection(const QVector<int> &rows
         auto *footer = new QHBoxLayout;
         footer->setContentsMargins(4, 4, 4, 4);
         m_likedCountLabel = makeLabel({}, false, 0.92);
+        m_likedCountLabel->setWordWrap(false);
         QColor muted = palette().color(QPalette::WindowText);
         muted.setAlphaF(0.68f);
         m_likedCountLabel->setStyleSheet(QStringLiteral("QLabel { color: %1; }").arg(muted.name(QColor::HexArgb)));
@@ -2298,9 +2352,14 @@ QWidget *ExtensionCatalogueView::buildListSection(const QVector<int> &rows, bool
         list->setGridSize(QSize(cw + 8, ch + 8));
         list->setSpacing(4);
         list->setIconSize(QSize(m_gridCoverSide, m_gridCoverSide));
+        list->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+        list->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
         if (multiSection) {
             list->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
             list->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        } else {
+            list->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+            list->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
         }
     } else {
         list->setViewMode(QListView::ListMode);
@@ -2689,6 +2748,7 @@ void ExtensionCatalogueView::buildDetailTrackSection(const QVector<Item> &initia
     auto *footer = new QHBoxLayout;
     footer->setContentsMargins(4, 4, 4, 4);
     m_detailCountLabel = makeLabel({}, false, 0.92);
+    m_detailCountLabel->setWordWrap(false);
     QColor muted = palette().color(QPalette::WindowText);
     muted.setAlphaF(0.68f);
     m_detailCountLabel->setStyleSheet(QStringLiteral("QLabel { color: %1; }").arg(muted.name(QColor::HexArgb)));

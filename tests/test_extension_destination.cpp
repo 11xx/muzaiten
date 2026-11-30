@@ -7,6 +7,7 @@
 #include "extensions/ExtensionHost.h"
 #include "scanner/ArtworkCache.h"
 #include "ui/AlbumArtView.h"
+#include "ui/CatalogueTrackTable.h"
 #include "ui/ExtensionCatalogueView.h"
 #include "ui/PlayerBar.h"
 #include "ui/QueueScreen.h"
@@ -30,7 +31,9 @@
 #include <QMenu>
 #include <QPushButton>
 #include <QScopeGuard>
+#include <QScrollArea>
 #include <QScrollBar>
+#include <QStackedWidget>
 #include <QSignalSpy>
 #include <QSqlQuery>
 #include <QToolButton>
@@ -1321,6 +1324,287 @@ private slots:
             QCOMPARE(*shutdownClean, true);
             QVERIFY2(timer.elapsed() < 1200, qPrintable(QString::number(timer.elapsed())));
             QCOMPARE(fixture.traffic(amber).count(u"fetch:digestless"_s), 0);
+        }
+    }
+
+    void catalogueTabViewportHeights()
+    {
+        using namespace ExtensionCatalogue;
+
+        ExtensionCatalogueView view(nullptr, nullptr);
+        view.m_extension = u"org.muzaiten.ytm"_s;
+        view.m_extensionName = u"YouTube Music"_s;
+        view.m_ready = true;
+        view.m_destinations = {
+            {u"home"_s, u"Home"_s},
+            {u"mixes"_s, u"Mixes & Radio"_s},
+            {u"explore"_s, u"Explore"_s},
+            {u"library"_s, u"Library"_s},
+            {u"playlists"_s, u"Playlists"_s},
+            {u"liked"_s, u"Liked Songs"_s},
+            {u"history"_s, u"History"_s},
+        };
+        view.m_title->setText(u"YouTube Music"_s);
+        view.rebuildDestinationTabs();
+        view.resize(1360, 860);
+        view.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&view));
+        QTest::qWait(30);
+
+        const QString shotDir = qEnvironmentVariable("MUZAITEN_TAB_SHOT_DIR");
+        if (!shotDir.isEmpty()) QDir().mkpath(shotDir);
+        const auto maybeShot = [&](const QString &name) {
+            if (!shotDir.isEmpty()) {
+                QTest::qWait(25);
+                QVERIFY(view.grab().save(shotDir + u"/"_s + name + u".png"_s));
+            }
+        };
+
+        auto makeTrackItem = [](int n, const QString &prefix = u"Track"_s) {
+            Item it;
+            it.kind = SubjectKind::Recording;
+            it.source.ref.key = u"vid-%1-%2"_s.arg(prefix).arg(n);
+            it.playable = Playability::Playable;
+            it.fields.title = u"%1 %2"_s.arg(prefix).arg(n);
+            Credit cr;
+            cr.name = u"Artist %1"_s.arg((n % 5) + 1);
+            it.fields.credits = QVector<Credit>{cr};
+            it.fields.released = u"%1"_s.arg(2020 + (n % 6));
+            it.fields.durationMs = quint64((150 + n * 7) * 1000);
+            return it;
+        };
+        auto makePlaylistItem = [](int n, const QString &prefix = u"Playlist"_s) {
+            Item it;
+            it.kind = SubjectKind::Playlist;
+            it.source.ref.key = u"PL-%1-%2"_s.arg(prefix).arg(n);
+            it.playable = Playability::Unknown;
+            it.fields.title = u"%1 %2"_s.arg(prefix).arg(n);
+            return it;
+        };
+        auto makeRows = [](int start, int count) {
+            QVector<int> rows;
+            rows.reserve(count);
+            for (int i = 0; i < count; ++i) rows.append(start + i);
+            return rows;
+        };
+        auto makeShelfComponents = [](const QString &pageTitle,
+                                      const QVector<std::tuple<QString, Component::Kind, QVector<int>>> &shelves) {
+            Presentation pres;
+            pres.mode = Presentation::Mode::Layout;
+            if (!pageTitle.isEmpty()) {
+                Component hdr;
+                hdr.kind = Component::Kind::Header;
+                hdr.text = pageTitle;
+                pres.components.append(hdr);
+            }
+            for (const auto &[heading, kind, rows] : shelves) {
+                Component h;
+                h.kind = Component::Kind::Heading;
+                h.text = heading;
+                pres.components.append(h);
+                Component body;
+                body.kind = kind;
+                body.rows = rows;
+                pres.components.append(body);
+            }
+            return pres;
+        };
+
+        const int scrollVpH = view.m_pageScroll->viewport()->height();
+        QVERIFY2(scrollVpH > 650, qPrintable(QString::number(scrollVpH)));
+
+        // 1. Playlists / Library: single-shelf wrapping grid of 25 items must fill full viewport height.
+        {
+            view.m_destination = u"playlists"_s;
+            view.m_pageQuery = Browse{u"playlists"_s, {}};
+            view.rebuildDestinationTabs();
+            Page page;
+            for (int i = 0; i < 25; ++i) page.items.append(makePlaylistItem(i + 1));
+            const auto pres = makeShelfComponents({}, {{u"Library"_s, Component::Kind::Grid, makeRows(0, 25)}});
+            view.displayPage(page, pres, false);
+            view.controls();
+            QTest::qWait(30);
+
+            auto *grid = view.findChild<QListWidget *>(u"catalogueResults"_s);
+            QVERIFY(grid != nullptr);
+            QVERIFY(grid->isWrapping());
+            QVERIFY2(grid->height() >= scrollVpH * 0.78,
+                     qPrintable(u"Playlists single-shelf grid height=%1 vs vp=%2"_s.arg(grid->height()).arg(scrollVpH)));
+            QVERIFY(!view.m_pageTrailingSpacer->isVisible());
+            maybeShot(u"tab_playlists_single_grid"_s);
+        }
+
+        // 2. Liked Songs: single-shelf track table + bottom Load more tracks footer fills viewport; top Next page hidden.
+        {
+            view.m_destination = u"liked"_s;
+            view.m_pageQuery = Browse{u"liked"_s, {}};
+            view.rebuildDestinationTabs();
+            Page page;
+            page.next = QUuid::createUuid();
+            for (int i = 0; i < 25; ++i) page.items.append(makeTrackItem(i + 1, u"Liked"_s));
+            const auto pres = makeShelfComponents(
+                u"Liked Music"_s,
+                {{u"Liked Songs"_s, Component::Kind::List, makeRows(0, 25)}});
+            view.displayPage(page, pres, false);
+            view.controls();
+            QTest::qWait(30);
+
+            QVERIFY(view.m_likedTrackTable != nullptr);
+            QVERIFY(view.m_likedLoadMoreBtn != nullptr);
+            QVERIFY(view.m_likedLoadMoreBtn->isVisible());
+            QVERIFY(!view.m_nextButton->isVisible());
+            QVERIFY2(view.m_likedTrackTable->height() >= scrollVpH * 0.68,
+                     qPrintable(u"Liked Songs table height=%1 vs vp=%2"_s.arg(view.m_likedTrackTable->height()).arg(scrollVpH)));
+            QVERIFY(!view.m_pageTrailingSpacer->isVisible());
+            maybeShot(u"tab_liked_songs"_s);
+        }
+
+        // 3. Home: horizontal grid carousel + vertical track table must stretch table to fill remaining viewport.
+        {
+            view.m_destination = u"home"_s;
+            view.m_pageQuery = Browse{u"home"_s, {}};
+            view.rebuildDestinationTabs();
+            Page page;
+            for (int i = 0; i < 12; ++i) page.items.append(makePlaylistItem(i + 1, u"Listen again"_s));
+            for (int i = 0; i < 20; ++i) page.items.append(makeTrackItem(i + 1, u"Mix Track"_s));
+            const auto pres = makeShelfComponents({}, {
+                {u"Listen again"_s, Component::Kind::Grid, makeRows(0, 12)},
+                {u"Song mixes"_s, Component::Kind::List, makeRows(12, 20)},
+            });
+            view.displayPage(page, pres, false);
+            view.controls();
+            QTest::qWait(30);
+
+            auto *carousel = view.findChild<QListWidget *>(u"catalogueResults"_s);
+            auto *tbl = view.findChild<CatalogueTrackTable *>(u"catalogueTrackTable"_s);
+            QVERIFY(carousel && tbl);
+            QVERIFY(!carousel->isWrapping());
+            QVERIFY2(carousel->height() < 300, qPrintable(QString::number(carousel->height())));
+            QVERIFY2(tbl->height() >= scrollVpH - carousel->height() - 150,
+                     qPrintable(u"Home track table height=%1 carousel=%2 vp=%3"_s.arg(tbl->height()).arg(carousel->height()).arg(scrollVpH)));
+            QVERIFY(!view.m_pageTrailingSpacer->isVisible());
+            maybeShot(u"tab_home_mixed"_s);
+        }
+
+        // 4. Mixes & Radio: single-shelf grid and mixed shelves both fill viewport cleanly.
+        {
+            view.m_destination = u"mixes"_s;
+            view.m_pageQuery = Browse{u"mixes"_s, {}};
+            view.rebuildDestinationTabs();
+            Page page;
+            for (int i = 0; i < 18; ++i) page.items.append(makePlaylistItem(i + 1, u"Supermix"_s));
+            const auto pres = makeShelfComponents(
+                u"Mixes & Radio"_s,
+                {{u"Mixed for you"_s, Component::Kind::Grid, makeRows(0, 18)}});
+            view.displayPage(page, pres, false);
+            view.controls();
+            QTest::qWait(30);
+
+            auto *grid = view.findChild<QListWidget *>(u"catalogueResults"_s);
+            QVERIFY(grid != nullptr);
+            QVERIFY(grid->isWrapping());
+            QVERIFY2(grid->height() >= scrollVpH * 0.72,
+                     qPrintable(u"Mixes single-shelf grid height=%1 vs vp=%2"_s.arg(grid->height()).arg(scrollVpH)));
+            maybeShot(u"tab_mixes_single_grid"_s);
+        }
+
+        // 5. History: multiple track tables get generous height, and collapsing others expands the remaining shelf to full viewport.
+        {
+            view.m_destination = u"history"_s;
+            view.m_pageQuery = Browse{u"history"_s, {}};
+            view.rebuildDestinationTabs();
+            Page page;
+            for (int i = 0; i < 60; ++i) page.items.append(makeTrackItem(i + 1, u"History"_s));
+            const auto pres = makeShelfComponents({}, {
+                {u"Today"_s, Component::Kind::List, makeRows(0, 20)},
+                {u"Yesterday"_s, Component::Kind::List, makeRows(20, 20)},
+                {u"Last week"_s, Component::Kind::List, makeRows(40, 20)},
+            });
+            view.displayPage(page, pres, false);
+            view.controls();
+            QTest::qWait(30);
+
+            QCOMPARE(view.m_pageTrackTables.size(), 3);
+            for (const auto &tbl : view.m_pageTrackTables) {
+                QVERIFY2(tbl->height() >= 240,
+                         qPrintable(u"History multi-shelf table height=%1"_s.arg(tbl->height())));
+            }
+            maybeShot(u"tab_history_multi"_s);
+
+            view.toggleSectionFolded(u"yesterday"_s);
+            view.toggleSectionFolded(u"last week"_s);
+            QTest::qWait(30);
+            QVERIFY2(view.m_pageTrackTables.first()->height() >= scrollVpH * 0.68,
+                     qPrintable(u"History single expanded height=%1 vs vp=%2"_s.arg(view.m_pageTrackTables.first()->height()).arg(scrollVpH)));
+        }
+
+        // 6. Explore: multi-shelf horizontal carousels stay compact single rows.
+        {
+            view.m_destination = u"explore"_s;
+            view.m_pageQuery = Browse{u"explore"_s, {}};
+            view.rebuildDestinationTabs();
+            Page page;
+            for (int i = 0; i < 30; ++i) page.items.append(makePlaylistItem(i + 1, u"Explore"_s));
+            const auto pres = makeShelfComponents({}, {
+                {u"New albums & singles"_s, Component::Kind::Grid, makeRows(0, 10)},
+                {u"Moods & genres"_s, Component::Kind::Grid, makeRows(10, 10)},
+                {u"Charts"_s, Component::Kind::Grid, makeRows(20, 10)},
+            });
+            view.displayPage(page, pres, false);
+            view.controls();
+            QTest::qWait(30);
+
+            const auto lists = view.findChildren<QListWidget *>(u"catalogueResults"_s);
+            QCOMPARE(lists.size(), 3);
+            for (auto *l : lists) {
+                QVERIFY(!l->isWrapping());
+                QVERIFY(l->height() < 300);
+            }
+            maybeShot(u"tab_explore_carousels"_s);
+        }
+
+        // 7. Playlist detail view: track table fills all remaining viewport height below hero header.
+        {
+            Item root = makePlaylistItem(1, u"My Playlist"_s);
+            QVector<Item> detailTracks;
+            for (int i = 0; i < 30; ++i) detailTracks.append(makeTrackItem(i + 1, u"Detail"_s));
+            Presentation pres;
+            pres.mode = Presentation::Mode::Layout;
+            view.m_stack->setCurrentWidget(view.m_detail);
+            view.displayDetail(1, root, pres, detailTracks, QUuid::createUuid(), 120, false, false);
+            view.controls();
+            QTest::qWait(30);
+
+            maybeShot(u"tab_detail_playlist"_s);
+            const int detailVpH = view.m_detailScroll->viewport()->height();
+            QVERIFY(view.m_detailTable != nullptr);
+            QVERIFY2(view.m_detailTable->height() >= detailVpH - 390,
+                     qPrintable(u"Detail table height=%1 vs vp=%2"_s.arg(view.m_detailTable->height()).arg(detailVpH)));
+        }
+
+        // 8. Search results: compact 1-row/3-row shelves alongside a grid stay clean without empty bloat.
+        {
+            view.m_stack->setCurrentWidget(view.m_page);
+            view.m_pageQuery = ExtensionCatalogue::Search{u"synth"_s, {}};
+            Page page;
+            page.items.append(makeTrackItem(1, u"Top Hit"_s));
+            for (int i = 0; i < 3; ++i) page.items.append(makeTrackItem(i + 1, u"Song"_s));
+            for (int i = 0; i < 8; ++i) page.items.append(makePlaylistItem(i + 1, u"Album"_s));
+            const auto pres = makeShelfComponents({}, {
+                {u"Top result"_s, Component::Kind::List, makeRows(0, 1)},
+                {u"Songs"_s, Component::Kind::List, makeRows(1, 3)},
+                {u"Albums"_s, Component::Kind::Grid, makeRows(4, 8)},
+            });
+            view.displayPage(page, pres, false);
+            view.controls();
+            QTest::qWait(30);
+
+            QCOMPARE(view.m_pageTrackTables.size(), 2);
+            QVERIFY2(view.m_pageTrackTables.at(0)->height() < 110,
+                     qPrintable(u"Search 1-row Top result height=%1"_s.arg(view.m_pageTrackTables.at(0)->height())));
+            QVERIFY2(view.m_pageTrackTables.at(1)->height() < 180,
+                     qPrintable(u"Search 3-row Songs height=%1"_s.arg(view.m_pageTrackTables.at(1)->height())));
+            maybeShot(u"tab_search_mixed"_s);
         }
     }
 

@@ -29,6 +29,7 @@ class QVBoxLayout;
 
 class ExtensionCatalogueView final : public QWidget {
     Q_OBJECT
+    friend class ExtensionDestinationTest;
 public:
     explicit ExtensionCatalogueView(CoreClient *client, ArtworkCache *cache, QWidget *parent = nullptr);
     ~ExtensionCatalogueView() override;
@@ -90,6 +91,8 @@ private:
         QString key;
         QString title;
         bool isGrid = false;
+        bool folded = false;
+        int rowCount = 0;
         QPointer<QWidget> container;
         QPointer<QWidget> body;
         QPointer<QLabel> chevron;
