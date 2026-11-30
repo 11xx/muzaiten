@@ -56,6 +56,7 @@ SnapshotPublisher::SnapshotPublisher(AppCore &core, QObject *parent)
     connect(&core, &AppCore::backfillStatusChanged, this, &SnapshotPublisher::publish);
     connect(&core, &AppCore::featureIndexMaintenanceFinished, this, &SnapshotPublisher::publish);
     connect(&core, &AppCore::radioLoadingChanged, this, &SnapshotPublisher::publish);
+    connect(&core, &AppCore::dynamicQueueStateChanged, this, &SnapshotPublisher::publish);
     connect(core.queueSession(), &QueueSession::sourceChanged, this, &SnapshotPublisher::publish);
     connect(core.queueSession(), &QueueSession::snapshotsChanged, this, &SnapshotPublisher::publish);
     if (auto *output = core.outputController()) {
@@ -113,6 +114,8 @@ PlayerSnapshot SnapshotPublisher::snapshot() const
     result.radioShufflePercent = player->radioShufflePercent();
     result.radioActive = player->radioActive();
     result.radioLoading = m_core.radioLoading();
+    result.dynamicQueueHasMore = m_core.dynamicQueueHasMore();
+    result.dynamicQueueLoading = m_core.dynamicQueueLoading();
     result.radioExploration = m_core.radioExploration();
     result.radioBatchSize = m_core.radioBatchSize();
     result.radioRefillThreshold = m_core.radioRefillThreshold();

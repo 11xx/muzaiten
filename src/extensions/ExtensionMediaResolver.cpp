@@ -244,6 +244,41 @@ Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurp
                 if (!safePlainText(attr, 256)) metaValid = false;
                 else sourceAttribution = attr;
             }
+            ResolvedTrackMetadata resolvedMeta;
+            const qint64 topDurationMs = body.value(QStringLiteral("duration_ms")).toInteger(0);
+            if (topDurationMs > 0 && topDurationMs <= 86400000LL) {
+                resolvedMeta.durationMs = topDurationMs;
+            }
+            if (body.contains(QStringLiteral("metadata")) && body.value(QStringLiteral("metadata")).isObject()) {
+                const auto m = body.value(QStringLiteral("metadata")).toObject();
+                const auto readTextField = [&](const QString &key, QString &out, qsizetype maxLen = 512) {
+                    if (!m.contains(key) || !m.value(key).isString()) return;
+                    const QString val = m.value(key).toString().trimmed();
+                    if (!val.isEmpty() && safePlainText(val, maxLen)) out = val;
+                };
+                readTextField(QStringLiteral("title"), resolvedMeta.title);
+                readTextField(QStringLiteral("artist"), resolvedMeta.artist);
+                readTextField(QStringLiteral("album"), resolvedMeta.album);
+                readTextField(QStringLiteral("album_artist"), resolvedMeta.albumArtist);
+                readTextField(QStringLiteral("date"), resolvedMeta.date, 32);
+                if (resolvedMeta.date.isEmpty()) {
+                    readTextField(QStringLiteral("released"), resolvedMeta.date, 32);
+                }
+                readTextField(QStringLiteral("isrc"), resolvedMeta.isrc, 32);
+                QString like;
+                readTextField(QStringLiteral("like_status"), like, 32);
+                like = like.toLower();
+                if (like == QLatin1String("like") || like == QLatin1String("dislike")
+                    || like == QLatin1String("indifferent")) {
+                    resolvedMeta.likeStatus = like;
+                }
+                const qint64 metaDur = m.value(QStringLiteral("duration_ms")).toInteger(0);
+                if (metaDur > 0 && metaDur <= 86400000LL) resolvedMeta.durationMs = metaDur;
+                const int tn = m.value(QStringLiteral("track_number")).toInt(0);
+                if (tn > 0 && tn <= 9999) resolvedMeta.trackNumber = tn;
+                const int dn = m.value(QStringLiteral("disc_number")).toInt(0);
+                if (dn > 0 && dn <= 999) resolvedMeta.discNumber = dn;
+            }
 
             // Extract lease token and verify occurrence echo when lease is granted.
             QString leaseId;
@@ -317,6 +352,7 @@ Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurp
                 source.deliveryKind = deliveryKind;
                 source.artwork = std::move(artworkRef);
                 source.sourceAttribution = std::move(sourceAttribution);
+                source.metadata = std::move(resolvedMeta);
                 source.listingId = listingId;
                 source.mediaPath = path;
                 source.queueOccurrenceId = expectedOccurrence;

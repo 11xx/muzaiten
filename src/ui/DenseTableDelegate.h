@@ -7,6 +7,16 @@
 #include <QStyledItemDelegate>
 #include <QVector>
 
+#include <functional>
+
+class QMenu;
+class QPixmap;
+
+void paintTableCoverThumbnail(QPainter *painter, const QRect &cellRect, const QPixmap &pixmap,
+                              const QPalette &palette, ArtworkFitMode mode = ArtworkFitMode::Fit);
+void appendArtworkFitModeMenu(QMenu &menu, ArtworkFitMode current,
+                              std::function<void(ArtworkFitMode)> onSelected);
+
 // Nested sub-row displayed beneath a primary track row inside the same unified
 // table row surface (for future multi-row track expansions such as versions,
 // credits, or grouped matches).
@@ -37,6 +47,8 @@ public:
     // queue is sourced from that playlist). -1 disables the indicator.
     void setPlayingRow(int row);
     void setRowStyle(const TrackTableRowStyle &style);
+    void setArtworkFitMode(ArtworkFitMode mode);
+    ArtworkFitMode artworkFitMode() const { return m_artworkFitMode; }
     // Logical column index that hosts nested sub-rows when a model supplies
     // TrackTableRoles::SubRowsRole (-1 uses the first text column).
     void setSubRowColumn(int column);
@@ -45,6 +57,7 @@ public:
 
 private:
     TrackTableRowStyle m_rowStyle;
+    ArtworkFitMode m_artworkFitMode = ArtworkFitMode::Fit;
     int m_hoveredRow = -1;
     int m_playingRow = -1;
     int m_subRowColumn = -1;

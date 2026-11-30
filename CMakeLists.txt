@@ -1237,6 +1237,7 @@ target_link_libraries(muzaiten_ui_search PUBLIC
 add_library(muzaiten_ui_tables STATIC ${MUZAITEN_UI_TABLE_SOURCES})
 muzaiten_configure_library(muzaiten_ui_tables)
 target_link_libraries(muzaiten_ui_tables PUBLIC
+    muzaiten_artwork
     muzaiten_ui_support
     muzaiten_ui_search
     Qt6::Core

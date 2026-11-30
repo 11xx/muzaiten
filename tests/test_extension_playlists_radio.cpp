@@ -1,5 +1,6 @@
 #include "db/SettingsMirror.h"
 #include "db/SettingsStore.h"
+#include "extensions/ExtensionCatalogueWire.h"
 #include "extensions/ExtensionHost.h"
 #include "ui/QueueScreen.h"
 
@@ -219,6 +220,68 @@ private slots:
         familiarBtn->click();
         QCOMPARE(chipSpy.count(), 1);
         QCOMPARE(chipSpy.first().first().toString(), QStringLiteral("familiar"));
+
+        // 5. Verify QueueScreen bottom Load More footer button emits loadMoreRequested
+        screen.setLoadMoreState(true, false);
+        QSignalSpy loadMoreSpy(&screen, &QueueScreen::loadMoreRequested);
+        auto *loadBtn = screen.findChild<QPushButton *>(QStringLiteral("QueueLoadMoreButton"));
+        QVERIFY(loadBtn != nullptr);
+        QVERIFY(!loadBtn->isHidden());
+        loadBtn->click();
+        QCOMPARE(loadMoreSpy.count(), 1);
+    }
+
+    void catalogueWireDecodesReleaseDateTrackNumberLikeStatusAndDynamicDetail()
+    {
+        const QJsonObject trackObj{
+            {QStringLiteral("ref"), QJsonObject{{QStringLiteral("service"), QStringLiteral("ytm")},
+                                                {QStringLiteral("item"), QStringLiteral("recording")},
+                                                {QStringLiteral("key"), QStringLiteral("vid-1")}}},
+            {QStringLiteral("subject_kind"), QStringLiteral("recording")},
+            {QStringLiteral("playable"), true},
+            {QStringLiteral("fields"), QJsonObject{
+                {QStringLiteral("title"), QStringLiteral("Sebep")},
+                {QStringLiteral("released"), QStringLiteral("2024")},
+                {QStringLiteral("duration_ms"), 154000},
+            }},
+            {QStringLiteral("release"), QJsonObject{
+                {QStringLiteral("title"), QStringLiteral("Single Album")},
+                {QStringLiteral("ref"), QJsonObject{{QStringLiteral("service"), QStringLiteral("ytm")},
+                                                    {QStringLiteral("item"), QStringLiteral("release")},
+                                                    {QStringLiteral("key"), QStringLiteral("MPREb_1")}}},
+            }},
+            {QStringLiteral("track_number"), 4},
+            {QStringLiteral("like_status"), QStringLiteral("like")},
+        };
+        const QJsonObject reply{
+            {QStringLiteral("item"), QJsonObject{
+                {QStringLiteral("ref"), QJsonObject{{QStringLiteral("service"), QStringLiteral("ytm")},
+                                                    {QStringLiteral("item"), QStringLiteral("playlist")},
+                                                    {QStringLiteral("key"), QStringLiteral("RDAMVM1")}}},
+                {QStringLiteral("subject_kind"), QStringLiteral("playlist")},
+                {QStringLiteral("fields"), QJsonObject{{QStringLiteral("title"), QStringLiteral("My Mix")}}},
+            }},
+            {QStringLiteral("items"), QJsonArray{trackObj}},
+            {QStringLiteral("is_dynamic"), true},
+        };
+        const ExtensionCatalogue::Detail query{
+            {QStringLiteral("ytm"), QStringLiteral("playlist"), QStringLiteral("RDAMVM1")},
+            ExtensionCatalogue::SubjectKind::Playlist,
+            {},
+            50,
+        };
+        const auto decoded = ExtensionCatalogue::Wire::decode(reply, query);
+        QVERIFY(decoded.has_value());
+        QVERIFY(decoded->detailDynamic);
+        QCOMPARE(decoded->detailItems.size(), 1);
+        const auto &item = decoded->detailItems.first();
+        QVERIFY(item.release.has_value());
+        QCOMPARE(item.release->title, QStringLiteral("Single Album"));
+        QCOMPARE(item.trackNumber.value_or(0), 4);
+        QCOMPARE(item.likeStatus, QStringLiteral("like"));
+        const auto *released = std::get_if<QString>(&item.fields.released);
+        QVERIFY(released != nullptr);
+        QCOMPARE(*released, QStringLiteral("2024"));
     }
 };
 

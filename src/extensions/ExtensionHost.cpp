@@ -1741,7 +1741,7 @@ public:
         if (!reason.isEmpty()) pending.done(catalogueFailure(request, std::move(reason)));
         else pending.done({request, 0, Async::Status::Ok, Result{
             session, std::move(decoded->content), decoded->retainedBytes, std::move(decoded->presentation),
-            std::move(decoded->detailItems), detailNext, decoded->detailTotalCount}, {}});
+            std::move(decoded->detailItems), detailNext, decoded->detailTotalCount, decoded->detailDynamic}, {}});
     }
     Async::RequestId requestCatalogue(QObject &owner, const QString &id, const ExtensionConnectionRef &connection,
                                       ExtensionCatalogue::Query query, ExtensionCatalogue::Reply done)
@@ -3087,6 +3087,11 @@ bool parseExtensionTrackObject(const QString &extensionId, const QJsonObject &ob
         out.extensionArtworkWidth = std::max(0, art.value(QStringLiteral("w")).toInt());
         out.extensionArtworkHeight = std::max(0, art.value(QStringLiteral("h")).toInt());
     }
+    const QString likeStatus = plainText(object.value(QStringLiteral("like_status")).toString()).toLower();
+    if (likeStatus == QLatin1String("like") || likeStatus == QLatin1String("dislike")
+        || likeStatus == QLatin1String("indifferent")) {
+        out.extensionLikeStatus = likeStatus;
+    }
     return true;
 }
 
@@ -3289,6 +3294,13 @@ Async::RequestId ExtensionHost::sendTrackFeedback(const QString &id, const QStri
         });
 }
 
+bool ExtensionHost::canSendTrackFeedback(const QString &extensionId) const
+{
+    const auto *entry = d->find(extensionId);
+    return entry && entry->enabled
+        && entry->manifest.status.granted.contains(QStringLiteral("playlists.write"));
+}
+
 Async::RequestId ExtensionHost::startExtensionRadio(const QString &id, const ExtensionRadioSeed &seed, const QString &chip,
                                                     std::function<void(Async::Result<ExtensionRadioPage>)> done)
 {
@@ -3358,6 +3370,39 @@ Async::RequestId ExtensionHost::requestArtwork(QObject &owner, const ExtensionCa
                                                const ExtensionCatalogue::Artwork &artwork, ExtensionArtwork::Reply done)
 {
     return d->requestArtwork(owner, session, artwork, std::move(done));
+}
+Async::RequestId ExtensionHost::requestTrackThumbnail(const QString &extensionId, const QString &connectionId,
+                                                      const QString &artworkRef, std::function<void(QByteArray, int)> done)
+{
+    using namespace ExtensionArtwork;
+    if (!done || extensionId.isEmpty() || artworkRef.isEmpty() || d->shuttingDown) {
+        if (done) QTimer::singleShot(0, this, [done = std::move(done)]() { done({}, 0); });
+        return 0;
+    }
+    auto *entry = d->find(extensionId);
+    if (!entry || !entry->binding || !entry->process || !entry->process->running()) {
+        QTimer::singleShot(0, this, [done = std::move(done)]() { done({}, 0); });
+        return 0;
+    }
+    const ExtensionConnectionRef conn = (!connectionId.isEmpty() && entry->binding->id == connectionId)
+        ? *entry->binding
+        : *entry->binding;
+    ExtensionCatalogue::Session session{extensionId, entry->approval.fingerprint, entry->generation, conn};
+    if (!d->artworkSessionAdmission(session).isEmpty() || d->artwork.size() >= ExtensionArtwork::maxPending) {
+        QTimer::singleShot(0, this, [done = std::move(done)]() { done({}, 0); });
+        return 0;
+    }
+    ExtensionCatalogue::Artwork descriptor{artworkRef, std::nullopt, std::nullopt, std::nullopt, QUuid::createUuid()};
+    const auto req = ++d->nextRequest;
+    constexpr int side = static_cast<int>(Size::Header);
+    d->fetchArtwork(req, *this, {}, session, descriptor, [done = std::move(done)](auto reply) mutable {
+        if (reply.ok() && reply.value && reply.value->image.rendition.size() == side * side * 4) {
+            done(std::move(reply.value->image.rendition), side);
+            return;
+        }
+        done({}, 0);
+    }, Size::Header);
+    return req;
 }
 void ExtensionHost::closeCatalogue(QObject &owner) { d->abandonCatalogue(&owner, u"canceled"_s); }
 void ExtensionHost::openCatalogueRoute(QUuid route, quint64 serial, QString extension, QString destination)

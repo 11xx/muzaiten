@@ -1,8 +1,10 @@
 #include "ui/MainWindow.h"
 #include "ui/RecoveryFolderDialog.h"
 
+#include "domain/CoreStore.h"
 #include "domain/DomainCommands.h"
 #include "runtime/LocalCatalogue.h"
+#include "ui/ExtensionCoverRegistry.h"
 #include "ui/ScrobbleCredentialsDialog.h"
 
 #include "app/AppPaths.h"
@@ -681,10 +683,11 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
         m_ratingSyncController, &RatingSyncController::appendReleaseRatingMenu);
     for (auto *table : m_rightSidebar->findChildren<QueueTable *>()) {
         connect(table, &QueueTable::personalMenuRequested, m_ratingSyncController, &RatingSyncController::appendTrackPersonalMenu);
-        connect(table, &QueueTable::nearBottomReached, this, [this]() {
-            m_core->post([](AppCore &core) { core.requestMoreDynamicQueueTracks(); });
-        });
     }
+    connect(m_rightSidebar, &RightSidebar::loadMoreRequested, this, &MainWindow::requestMoreQueueTracks);
+    connect(m_core, &CoreClient::dynamicQueueStateChanged, this, [this](bool, bool) {
+        updateQueueLoadMoreState();
+    });
     // Frontend snapshots and queued actions keep runtime objects out of views.
     connect(m_queueSnapshotStore, &QueueSnapshotStore::sourceChanged, this, &MainWindow::refreshQueueSourceDependentUi);
     connect(m_queueSnapshotStore, &QueueSnapshotStore::snapshotsChanged, this, &MainWindow::refreshSavedQueuePlaylistEntries);
@@ -694,7 +697,12 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
         }
     });
     connect(m_player, &PlayerClient::queueChanged, this, &MainWindow::syncQueueState);
-    connect(m_player, &PlayerClient::queueReset, this, &MainWindow::syncQueueState);
+    connect(m_player, &PlayerClient::queueReset, this, [this]() {
+        if (!m_settingExtensionRadioQueue && m_activeExtensionRadio) {
+            dismissActiveExtensionRadio();
+        }
+        syncQueueState();
+    });
     connect(m_player, &PlayerClient::queueTracksChanged, this, &MainWindow::patchQueueRows);
     connect(m_player, &PlayerClient::currentIndexChanged, this, &MainWindow::onPlayerIndexChanged);
     connect(m_player, &PlayerClient::playNextRangeChanged, this, &MainWindow::refreshPlayNextRange);
@@ -744,6 +752,11 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
         const auto image = QImage(reinterpret_cast<const uchar *>(cover.rgba.constData()), side, side,
                                   QImage::Format_RGBA8888).copy();
         if (m_artworkCache && cover.admission) m_artworkCache->storeExtensionRendition(*cover.admission, image);
+        const Track cur = m_player->currentTrack();
+        if (const auto ref = MediaRef::fromUri(cur.path)) {
+            ExtensionCoverRegistry::instance().remember(cur.path, ref->extensionId, cur.extensionArtworkRef,
+                                                        QPixmap::fromImage(image));
+        }
         onArtworkReady(QStringLiteral("current"), image, m_currentArtGeneration);
     });
     connect(m_artworkCache, &ArtworkCache::usageChanged, this, [this](const ArtworkCacheUsage &usage) {
@@ -1522,6 +1535,15 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
     });
 
     m_albumGrid->setArtworkCache(m_artworkCache);
+    m_trackTable->setArtworkCache(m_artworkCache);
+    m_trackTable->setExtensionArtworkFetcher([this](const Track &track, std::function<void(QImage)> done) {
+        fetchExtensionTrackThumbnail(track, std::move(done));
+    });
+    m_rightSidebar->setArtworkCache(m_artworkCache);
+    m_rightSidebar->setExtensionArtworkFetcher([this](const Track &track, std::function<void(QImage)> done) {
+        fetchExtensionTrackThumbnail(track, std::move(done));
+    });
+    updateQueueLoadMoreState();
     connect(m_albumGrid, &AlbumGrid::artworkRequestSizeChanged, this, &MainWindow::scheduleArtworkBudgetUpdate);
     loadPlaybackProfile();
     loadPlaybackResumeSettings();
@@ -2438,11 +2460,14 @@ QueueScreen *MainWindow::ensureQueueScreen()
     m_queueScreen->setNavigationScrollPadding(mainPanelScrollPadding);
     m_queueScreen->setQueueIsPlaylistSourced(queueIsPlaylistSourced());
     m_queueScreen->setRadioActive(m_player->radioActive());
+    m_queueScreen->setArtworkCache(m_artworkCache);
+    m_queueScreen->setExtensionArtworkFetcher([this](const Track &track, std::function<void(QImage)> done) {
+        fetchExtensionTrackThumbnail(track, std::move(done));
+    });
 
     connect(m_queueScreen, &QueueScreen::queueCommandRequested, this, [this](CoreCommand command) { m_core->post(std::move(command)); });
-    connect(m_queueScreen, &QueueScreen::nearBottomReached, this, [this]() {
-        m_core->post([](AppCore &core) { core.requestMoreDynamicQueueTracks(); });
-    });
+    connect(m_queueScreen, &QueueScreen::loadMoreRequested, this, &MainWindow::requestMoreQueueTracks);
+    updateQueueLoadMoreState();
     connect(m_queueScreen, &QueueScreen::queueTrackActivated, this, [this](int index) {
         playQueueIndex(index, /*notifyScrobbler=*/true, /*startPaused=*/false, /*explicitJump=*/true);
     });
@@ -3316,6 +3341,17 @@ void MainWindow::openCatalogue(const QString &extensionId, const QString &destin
                 [state = m_state](const QString &key) { return state->setting(key); },
                 [state = m_state](const QString &key, const QString &val) { state->setSetting(key, val); });
         }
+        m_catalogueView->setRatingLookup([this](const QStringList &mediaPaths) {
+            return lookupExtensionTrackRatings(mediaPaths);
+        });
+        connect(m_catalogueView, &ExtensionCatalogueView::trackRatingChanged, this,
+            [this](const Track &track, int rating) {
+                applyTrackRating(track, rating, QStringLiteral("extension_catalogue"));
+            });
+        connect(m_catalogueView, &ExtensionCatalogueView::startExtensionRadioRequested,
+                this, &MainWindow::startExtensionRadioFromTrack);
+        connect(m_catalogueView, &ExtensionCatalogueView::personalMenuRequested,
+                m_ratingSyncController, &RatingSyncController::appendTrackPersonalMenu);
         if (m_player) {
             m_catalogueView->setPlayingTrackPath(m_player->currentTrack().path);
         }
@@ -4207,12 +4243,13 @@ void MainWindow::startExtensionRadioFromTrack(const QString &extensionId, const 
         seed.album = seedTrack.albumTitle;
         seed.durationMs = seedTrack.durationMs;
     }
-    statusBar()->showMessage(QStringLiteral("Starting extension radio…"), 3000);
+    statusBar()->showMessage(QStringLiteral("Starting extension radio..."), 3000);
+    const QString seedPath = seedTrack.path;
     QPointer<MainWindow> guard(this);
-    m_core->post([guard, extensionId, seed](AppCore &core) {
+    m_core->post([guard, extensionId, seed, seedPath](AppCore &core) {
         core.extensionHost()->startExtensionRadio(extensionId, seed, {},
-            [guard, extensionId](Async::Result<ExtensionRadioPage> result) {
-                QMetaObject::invokeMethod(guard, [guard, extensionId, result = std::move(result)]() mutable {
+            [guard, extensionId, seedPath](Async::Result<ExtensionRadioPage> result) {
+                QMetaObject::invokeMethod(guard, [guard, extensionId, seedPath, result = std::move(result)]() mutable {
                     if (!guard) return;
                     if (!result.ok() || result.value->tracks.isEmpty()) {
                         guard->statusBar()->showMessage(result.error.message.isEmpty()
@@ -4222,13 +4259,54 @@ void MainWindow::startExtensionRadioFromTrack(const QString &extensionId, const 
                     }
                     const auto &page = *result.value;
                     guard->m_activeExtensionRadio = ActiveExtensionRadio{
-                        extensionId, page.sessionId, page.title, page.chips, page.nextCursor
+                        extensionId, page.sessionId, page.title, page.chips, page.nextCursor, false
                     };
                     if (guard->m_queueScreen != nullptr) {
                         guard->m_queueScreen->setExtensionRadioState(
                             true, page.title, page.chips, !page.nextCursor.isEmpty());
                     }
+                    const auto snap = guard->m_core->snapshot();
+                    const bool keepPlaying = !seedPath.isEmpty()
+                        && snap.hasSource
+                        && snap.state != PlaybackBackend::State::Stopped
+                        && snap.currentTrack.path == seedPath;
+                    if (keepPlaying) {
+                        QVector<Track> tail;
+                        tail.reserve(page.tracks.size());
+                        bool strippedLeadingSeed = false;
+                        for (const Track &t : page.tracks) {
+                            if (!strippedLeadingSeed && t.path == seedPath) {
+                                strippedLeadingSeed = true;
+                                continue;
+                            }
+                            tail.append(t);
+                        }
+                        guard->m_core->post([tail = std::move(tail)](AppCore &core) {
+                            if (core.queueSession()) {
+                                core.queueSession()->pushQueueSnapshotToBacklog(
+                                    core.queueSession()->captureCurrentQueueSnapshot(QStringLiteral("radio")));
+                                core.queueSession()->markQueueAsSpontaneous();
+                                core.queueSession()->setPlaylistMirrorSuppressed(true);
+                            }
+                            if (core.player()) {
+                                core.player()->clearKeepingCurrent();
+                                if (!tail.isEmpty()) {
+                                    core.player()->injectTracks(tail);
+                                }
+                            }
+                            if (core.queueSession()) {
+                                core.queueSession()->setPlaylistMirrorSuppressed(false);
+                            }
+                        });
+                        guard->updateQueueLoadMoreState();
+                        guard->statusBar()->showMessage(page.title.isEmpty()
+                            ? QStringLiteral("Started extension radio (%1 upcoming tracks)").arg(tail.size())
+                            : QStringLiteral("%1 (%2 upcoming tracks)").arg(page.title).arg(tail.size()), 4000);
+                        return;
+                    }
+                    QScopedValueRollback settingRadio(guard->m_settingExtensionRadioQueue, true);
                     guard->replaceQueueWithTracks(page.tracks, 0, QStringLiteral("queue"), 0, page.title);
+                    guard->updateQueueLoadMoreState();
                     guard->statusBar()->showMessage(page.title.isEmpty()
                         ? QStringLiteral("Started extension radio (%1 tracks)").arg(page.tracks.size())
                         : QStringLiteral("%1 (%2 tracks)").arg(page.title).arg(page.tracks.size()), 4000);
@@ -4260,11 +4338,13 @@ void MainWindow::tuneActiveExtensionRadio(const QString &chipId)
                     if (!page.title.isEmpty()) guard->m_activeExtensionRadio->title = page.title;
                     if (!page.chips.isEmpty()) guard->m_activeExtensionRadio->chips = page.chips;
                     guard->m_activeExtensionRadio->nextCursor = page.nextCursor;
+                    guard->m_activeExtensionRadio->loadingMore = false;
                     if (guard->m_queueScreen != nullptr) {
                         guard->m_queueScreen->setExtensionRadioState(
                             true, guard->m_activeExtensionRadio->title,
                             guard->m_activeExtensionRadio->chips, !page.nextCursor.isEmpty());
                     }
+                    guard->updateQueueLoadMoreState();
                     // Replace only upcoming unplayed tracks after the current playing row so playback stays uninterrupted.
                     const int currentIdx = guard->m_player->queueIndex();
                     const int total = static_cast<int>(guard->m_player->queue().size());
@@ -4285,7 +4365,10 @@ void MainWindow::tuneActiveExtensionRadio(const QString &chipId)
 
 void MainWindow::loadMoreExtensionRadio()
 {
-    if (!m_activeExtensionRadio || m_activeExtensionRadio->nextCursor.isEmpty()) return;
+    if (!m_activeExtensionRadio || m_activeExtensionRadio->nextCursor.isEmpty()
+        || m_activeExtensionRadio->loadingMore) return;
+    m_activeExtensionRadio->loadingMore = true;
+    updateQueueLoadMoreState();
     const QString extId = m_activeExtensionRadio->extensionId;
     const QString sessionId = m_activeExtensionRadio->sessionId;
     const QString cursor = m_activeExtensionRadio->nextCursor;
@@ -4297,7 +4380,9 @@ void MainWindow::loadMoreExtensionRadio()
                     if (!guard || !guard->m_activeExtensionRadio
                         || guard->m_activeExtensionRadio->extensionId != extId
                         || guard->m_activeExtensionRadio->sessionId != sessionId) return;
+                    guard->m_activeExtensionRadio->loadingMore = false;
                     if (!result.ok()) {
+                        guard->updateQueueLoadMoreState();
                         guard->statusBar()->showMessage(result.error.message, 5000);
                         return;
                     }
@@ -4308,6 +4393,7 @@ void MainWindow::loadMoreExtensionRadio()
                             true, guard->m_activeExtensionRadio->title,
                             guard->m_activeExtensionRadio->chips, !page.nextCursor.isEmpty());
                     }
+                    guard->updateQueueLoadMoreState();
                     if (!page.tracks.isEmpty()) {
                         guard->m_player->injectTracks(page.tracks);
                     }
@@ -4322,6 +4408,109 @@ void MainWindow::dismissActiveExtensionRadio()
     if (m_queueScreen != nullptr) {
         m_queueScreen->setExtensionRadioState(false, {}, {}, false);
     }
+    updateQueueLoadMoreState();
+}
+
+void MainWindow::updateQueueLoadMoreState()
+{
+    const auto snap = m_core ? m_core->snapshot() : PlayerSnapshot{};
+    const bool radioHasMore = m_activeExtensionRadio && !m_activeExtensionRadio->nextCursor.isEmpty();
+    const bool radioLoading = m_activeExtensionRadio && m_activeExtensionRadio->loadingMore;
+    const bool hasMore = radioHasMore || snap.dynamicQueueHasMore;
+    const bool loading = radioLoading || snap.dynamicQueueLoading;
+    if (m_rightSidebar != nullptr) {
+        m_rightSidebar->setLoadMoreState(hasMore, loading);
+    }
+    if (m_queueScreen != nullptr) {
+        m_queueScreen->setLoadMoreState(hasMore, loading);
+    }
+}
+
+void MainWindow::requestMoreQueueTracks()
+{
+    if (m_activeExtensionRadio && !m_activeExtensionRadio->nextCursor.isEmpty()) {
+        loadMoreExtensionRadio();
+        return;
+    }
+    if (m_core) {
+        m_core->post([](AppCore &core) { core.requestMoreDynamicQueueTracks(); });
+    }
+}
+
+void MainWindow::fetchExtensionTrackThumbnail(const Track &track, std::function<void(QImage)> done)
+{
+    if (!done || !m_core || track.extensionArtworkRef.isEmpty()) {
+        if (done) done({});
+        return;
+    }
+    const auto ref = MediaRef::fromUri(track.path);
+    if (!ref || ref->extensionId.isEmpty()) {
+        done({});
+        return;
+    }
+    const QPointer<MainWindow> guard(this);
+    const QString extId = ref->extensionId;
+    const QString connId = track.extensionConnectionId;
+    const QString artRef = track.extensionArtworkRef;
+    m_core->post([guard, extId, connId, artRef, done = std::move(done)](AppCore &core) mutable {
+        core.extensionHost()->requestTrackThumbnail(extId, connId, artRef,
+            [guard, done = std::move(done)](QByteArray rgba, int side) mutable {
+                if (!guard) return;
+                QMetaObject::invokeMethod(guard, [guard, rgba = std::move(rgba), side, done = std::move(done)]() mutable {
+                    if (!guard || !done) return;
+                    QImage image;
+                    if (side > 0 && rgba.size() == side * side * 4) {
+                        image = QImage(reinterpret_cast<const uchar *>(rgba.constData()),
+                                       side, side, QImage::Format_RGBA8888).copy();
+                    }
+                    done(std::move(image));
+                }, Qt::QueuedConnection);
+            });
+    });
+}
+
+QHash<QString, std::pair<int, QString>> MainWindow::lookupExtensionTrackRatings(const QStringList &mediaPaths) const
+{
+    QHash<QString, std::pair<int, QString>> result;
+    if (mediaPaths.isEmpty() || !m_core) return result;
+    const auto &selectedHistory = m_core->environment().selectedHistory;
+    if (!selectedHistory) return result;
+    const auto core = muzaiten::domain::CoreStore::open(selectedHistory->corePath());
+    if (!core) return result;
+    const auto install = core->installation();
+    if (!install || install->listener.empty()) return result;
+
+    QHash<QString, std::string> pathToRec;
+    std::vector<std::string> subjects;
+    subjects.reserve(static_cast<std::size_t>(mediaPaths.size()));
+    for (const QString &path : mediaPaths) {
+        const auto ref = MediaRef::fromUri(path);
+        if (!ref) continue;
+        const auto rec = core->observationIdentity(
+            ExtensionCatalogue::mediaTrackIdentity(ref->extensionId, ref->item,
+                                                   muzaiten::musicdata::RecordKind::Recording));
+        if (!rec || !*rec || (*rec)->empty()) continue;
+        pathToRec.insert(path, **rec);
+        subjects.push_back(**rec);
+    }
+    if (subjects.empty()) return result;
+    const auto ratings = core->activeRatings(install->listener, subjects);
+    if (!ratings || ratings->size() != subjects.size()) return result;
+    std::unordered_map<std::string, int> recToRating;
+    recToRating.reserve(subjects.size());
+    for (std::size_t i = 0; i < subjects.size(); ++i) {
+        const auto &r = ratings->at(i);
+        const int val = (r.state == muzaiten::domain::PersonalState::Set && r.score)
+            ? static_cast<int>(*r.score)
+            : Rating::unset;
+        recToRating.emplace(subjects[i], val);
+    }
+    for (auto it = pathToRec.cbegin(); it != pathToRec.cend(); ++it) {
+        const auto rIt = recToRating.find(it.value());
+        const int val = rIt != recToRating.end() ? rIt->second : Rating::unset;
+        result.insert(it.key(), {val, QString::fromStdString(it.value())});
+    }
+    return result;
 }
 
 void MainWindow::sendExtensionTrackFeedback(const QString &extensionId, const QString &itemKey, const QString &feedback)
@@ -6318,12 +6507,25 @@ void MainWindow::presentNowPlaying(const Track &track)
     Track displayed = track;
     m_ratingSyncController->applyOptimisticRating(displayed);
     const QString title = displayed.title.isEmpty() ? displayed.filename : displayed.title;
-    QString subtitle = QStringLiteral("%1 - %2").arg(displayed.artistName, displayed.albumTitle);
+    const QString artist = displayed.artistName.trimmed();
+    const QString album = displayed.albumTitle.trimmed();
+    QString subtitle;
+    if (!artist.isEmpty() && !album.isEmpty()) {
+        subtitle = QStringLiteral("%1 - %2").arg(artist, album);
+    } else if (!artist.isEmpty()) {
+        subtitle = artist;
+    } else {
+        subtitle = album;
+    }
     const QString year = displayed.date.left(4);
     bool isNumericYear = false;
     const int yearValue = year.toInt(&isNumericYear);
     if (isNumericYear && yearValue > 0) {
-        subtitle += QStringLiteral(" (%1)").arg(year);
+        if (!subtitle.isEmpty()) {
+            subtitle += QStringLiteral(" (%1)").arg(year);
+        } else {
+            subtitle = year;
+        }
     }
     m_playerBar->setTrackInfo(title, subtitle, displayed.effectiveRating0To100);
     m_ratingSyncController->presentTrack(track);
@@ -6377,6 +6579,13 @@ void MainWindow::onPlayerIndexChanged(int index, bool userInitiated)
         m_rightSidebar->followCurrentPlaying();
         if (m_mainView == MainView::Queue) {
             ensureQueueScreen()->followCurrentPlaying();
+        }
+    }
+    if (m_activeExtensionRadio && !m_activeExtensionRadio->nextCursor.isEmpty()
+        && !m_activeExtensionRadio->loadingMore) {
+        const int total = static_cast<int>(m_player->queue().size());
+        if (index >= 0 && total > 0 && (total - 1 - index) <= 5) {
+            loadMoreExtensionRadio();
         }
     }
     scheduleQueueStateSave();

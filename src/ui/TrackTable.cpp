@@ -1,10 +1,13 @@
 #include "ui/TrackTable.h"
 
 #include "core/HumanQuantity.h"
+#include "core/MediaRef.h"
 #include "core/MusicSort.h"
 #include "core/Track.h"
 #include "core/TrackDisplay.h"
+#include "scanner/ArtworkCache.h"
 #include "ui/DenseTableDelegate.h"
+#include "ui/ExtensionCoverRegistry.h"
 #include "ui/HeaderLabelStyle.h"
 #include "ui/NeighborColumnResizer.h"
 #include "ui/OverlayScrollBar.h"
@@ -20,6 +23,7 @@
 #include <QActionGroup>
 #include <QAbstractTableModel>
 #include <QClipboard>
+#include <QFileInfo>
 #include <QFrame>
 #include <QHash>
 #include <QGuiApplication>
@@ -62,6 +66,9 @@ struct ColumnSpec {
     int index;
 };
 
+constexpr int kTrackTableSettingsSchemaVersion = 2;
+constexpr int kCoverColumn = 7;
+
 constexpr ColumnSpec columns[] = {
     {"rating", "Rating", 0},
     {"track", "Track", 1},
@@ -70,6 +77,7 @@ constexpr ColumnSpec columns[] = {
     {"artist", "Artist", 4},
     {"duration", "Duration", 5},
     {"year", "Year", 6},
+    {"cover", "Art", 7},
 };
 
 enum TrackRoles {
@@ -106,7 +114,39 @@ public:
 
     int columnCount(const QModelIndex &parent = {}) const override
     {
-        return parent.isValid() ? 0 : 7;
+        return parent.isValid() ? 0 : 8;
+    }
+
+    void setCoverLookup(std::function<QPixmap(int, const Track &)> lookup)
+    {
+        m_coverLookup = std::move(lookup);
+    }
+
+    void notifyCoverRows(const QVector<int> &rows)
+    {
+        for (int row : rows) {
+            if (row >= 0 && row < m_tracks.size()) {
+                const QModelIndex idx = index(row, kCoverColumn);
+                emit dataChanged(idx, idx, {TrackTableRoles::CoverArtRole});
+            }
+        }
+    }
+
+    void notifyCoverForMedia(const QString &mediaPath, const QString &refKey)
+    {
+        for (int row = 0; row < m_tracks.size(); ++row) {
+            const Track &t = m_tracks.at(row);
+            bool match = !mediaPath.isEmpty() && t.path == mediaPath;
+            if (!match && !refKey.isEmpty() && !t.extensionArtworkRef.isEmpty()) {
+                if (const auto ref = MediaRef::fromUri(t.path)) {
+                    match = ExtensionCoverRegistry::refKey(ref->extensionId, t.extensionArtworkRef) == refKey;
+                }
+            }
+            if (match) {
+                const QModelIndex idx = index(row, kCoverColumn);
+                emit dataChanged(idx, idx, {TrackTableRoles::CoverArtRole});
+            }
+        }
     }
 
     QVariant headerData(int section, Qt::Orientation orientation, int role) const override
@@ -116,6 +156,9 @@ public:
         }
         if (const QVariant styleData = headerLabelStyleData(role, kTableHeaderStyle.labels); styleData.isValid()) {
             return styleData;
+        }
+        if (role == Qt::TextAlignmentRole && section == kCoverColumn) {
+            return QVariant::fromValue(Qt::Alignment(Qt::AlignCenter));
         }
         if (role != Qt::DisplayRole) {
             return {};
@@ -137,6 +180,12 @@ public:
         const Track &track = m_tracks.at(index.row());
         if (role == TrackIdentityRole) {
             return track.selectionKey().isEmpty() ? QVariant() : track.selectionKey();
+        }
+        if (role == TrackTableRoles::CoverArtRole && index.column() == kCoverColumn) {
+            return QVariant::fromValue(m_coverLookup ? m_coverLookup(index.row(), track) : QPixmap{});
+        }
+        if (role == Qt::TextAlignmentRole && index.column() == kCoverColumn) {
+            return QVariant::fromValue(Qt::Alignment(Qt::AlignCenter));
         }
         if (role == Qt::ToolTipRole && (track.localCatalogue || track.localFile)) {
             if (index.column() == 0 && track.effectiveRating0To100 >= 0)
@@ -174,6 +223,8 @@ public:
             return humanquantity::formatClock(track.durationMs);
         case 6:
             return trackdisplay::year(track);
+        case kCoverColumn:
+            return QString();
         default:
             return {};
         }
@@ -197,7 +248,7 @@ public:
 
     void sort(int column, Qt::SortOrder order = Qt::AscendingOrder) override
     {
-        if (column < 0 || column >= columnCount()) {
+        if (column == kCoverColumn || column < 0 || column >= columnCount()) {
             return;
         }
 
@@ -297,6 +348,7 @@ private:
 
     QVector<Track> m_tracks;
     QVector<int> m_hoverRatings;
+    std::function<QPixmap(int, const Track &)> m_coverLookup;
 };
 
 QString columnKey(int column)
@@ -335,6 +387,8 @@ int minWidthForColumn(int column)
         return 48;
     case 6:
         return 40;
+    case kCoverColumn:
+        return 20;
     default:
         return 36;
     }
@@ -344,7 +398,7 @@ int preferredWidthForColumn(int column)
 {
     switch (column) {
     case 0:
-        return 72;
+        return 96;
     case 1:
         return 48;
     case 2:
@@ -357,6 +411,8 @@ int preferredWidthForColumn(int column)
         return 70;
     case 6:
         return 58;
+    case kCoverColumn:
+        return 36;
     default:
         return 80;
     }
@@ -369,6 +425,7 @@ ResponsiveColumnPriority defaultPriorityForColumn(int column)
         return ResponsiveColumnPriority::Keep;
     case 3:
     case 4:
+    case kCoverColumn:
         return ResponsiveColumnPriority::Normal;
     default:
         return ResponsiveColumnPriority::HideEarly;
@@ -377,12 +434,12 @@ ResponsiveColumnPriority defaultPriorityForColumn(int column)
 
 QVector<int> trackResponsiveDropOrder()
 {
-    return {6, 1, 5, 0, 3, 4, 2};
+    return {6, 1, 5, 0, 3, kCoverColumn, 4, 2};
 }
 
 QVector<int> defaultTrackVisualOrder()
 {
-    return {1, 2, 3, 4, 5, 6, 0};
+    return {1, kCoverColumn, 2, 3, 4, 5, 6, 0};
 }
 
 QVector<ResponsiveColumnSpec> trackResponsiveSpecs()
@@ -450,7 +507,12 @@ void applyDefaultTrackColumnOrder(QHeaderView *header)
 TrackTable::TrackTable(QWidget *parent)
     : NavigableTableView(parent)
 {
-    setModel(new TrackTableModel(this));
+    auto *trackModel = new TrackTableModel(this);
+    trackModel->setCoverLookup([this](int row, const Track &track) { return coverForRow(row, track); });
+    setModel(trackModel);
+    ExtensionCoverRegistry::instance().subscribe(this, [this](const QString &mediaPath, const QString &refKey) {
+        onExtensionCoverStored(mediaPath, refKey);
+    });
     auto *denseDelegate = new DenseTableDelegate(this);
     setItemDelegate(denseDelegate);
     auto *ratingDelegate = new StarRatingDelegate(this);
@@ -490,9 +552,17 @@ TrackTable::TrackTable(QWidget *parent)
 
     connect(horizontalHeader(), &QHeaderView::customContextMenuRequested, this, &TrackTable::showHeaderMenu);
     connect(this, &QTableView::customContextMenuRequested, this, &TrackTable::showCellMenu);
-    connect(horizontalHeader(), &QHeaderView::sortIndicatorChanged, this, [this]() {
-        emit viewSettingsChanged();
-    });
+    connect(horizontalHeader(), &QHeaderView::sortIndicatorChanged, this,
+            [this](int logicalIndex, Qt::SortOrder order) {
+                if (logicalIndex == kCoverColumn) {
+                    const QSignalBlocker blocker(horizontalHeader());
+                    horizontalHeader()->setSortIndicator(m_lastSortColumn, m_lastSortOrder);
+                    return;
+                }
+                m_lastSortColumn = logicalIndex;
+                m_lastSortOrder = order;
+                emit viewSettingsChanged();
+            });
     connect(horizontalHeader(), &QHeaderView::sectionMoved, this, [this]() {
         emit viewSettingsChanged();
     });
@@ -640,11 +710,13 @@ QString TrackTable::viewSettingsJson() const
     }
 
     QJsonObject root;
+    root.insert(QStringLiteral("schemaVersion"), kTrackTableSettingsSchemaVersion);
     root.insert(QStringLiteral("visibleColumns"), visibleColumns);
     root.insert(QStringLiteral("sortColumn"), columnKey(sortColumn()));
     root.insert(QStringLiteral("sortOrder"), sortOrder() == Qt::DescendingOrder ? QStringLiteral("descending") : QStringLiteral("ascending"));
     root.insert(QStringLiteral("rowHeight"), verticalHeader()->defaultSectionSize());
     root.insert(QStringLiteral("headerHeight"), horizontalHeader()->height());
+    root.insert(QStringLiteral("artworkFitMode"), artworkFitModeToString(artworkFitMode()));
     root.insert(QStringLiteral("headerState"), QString::fromLatin1(horizontalHeader()->saveState().toBase64()));
     m_columnLayout->writeSavedWidthsJson(&root);
     m_columnLayout->writePrioritiesJson(&root);
@@ -660,6 +732,7 @@ void TrackTable::applyViewSettingsJson(const QString &json)
     }
 
     const QJsonObject root = QJsonDocument::fromJson(json.toUtf8()).object();
+    const int schemaVersion = root.value(QStringLiteral("schemaVersion")).toInt(1);
     const QJsonArray visible = root.value(QStringLiteral("visibleColumns")).toArray();
     QSet<QString> visibleKeys = m_columnLayout->userVisibleColumns();
     if (!visible.isEmpty()) {
@@ -671,17 +744,27 @@ void TrackTable::applyViewSettingsJson(const QString &json)
             }
         }
     }
+    if (schemaVersion < kTrackTableSettingsSchemaVersion) {
+        visibleKeys.insert(QStringLiteral("cover"));
+    }
 
     const int rowHeight = root.value(QStringLiteral("rowHeight")).toInt(20);
     verticalHeader()->setDefaultSectionSize(std::clamp(rowHeight, 18, 48));
     setHeaderHeight(root.value(QStringLiteral("headerHeight")).toInt(20));
+    setArtworkFitMode(artworkFitModeFromString(root.value(QStringLiteral("artworkFitMode")).toString()), false);
 
     const int column = columnFromKey(root.value(QStringLiteral("sortColumn")).toString(QStringLiteral("rating")));
     const Qt::SortOrder order = root.value(QStringLiteral("sortOrder")).toString() == QStringLiteral("descending") ? Qt::DescendingOrder : Qt::AscendingOrder;
-    sortByColumn(column, order);
+    sortByColumn(column == kCoverColumn ? 0 : column, order);
     const QByteArray headerState = QByteArray::fromBase64(root.value(QStringLiteral("headerState")).toString().toLatin1());
     if (!headerState.isEmpty()) {
         horizontalHeader()->restoreState(headerState);
+    }
+    if (schemaVersion < kTrackTableSettingsSchemaVersion) {
+        const int curVisual = horizontalHeader()->visualIndex(kCoverColumn);
+        if (curVisual >= 0 && curVisual != 1) {
+            horizontalHeader()->moveSection(curVisual, 1);
+        }
     }
     horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive);
     m_columnLayout->applyPrioritiesJson(root);
@@ -700,9 +783,121 @@ void TrackTable::resetViewSettings()
     applyDefaultTrackColumnOrder(horizontalHeader());
     m_columnLayout->resetToDefaults();
     m_columnLayout->setUserVisibleColumns(allTrackColumnKeys());
+    setArtworkFitMode(ArtworkFitMode::Fit, false);
     setHeaderHeight(20);
     verticalHeader()->setDefaultSectionSize(20);
     emit viewSettingsChanged();
+}
+
+void TrackTable::setArtworkCache(ArtworkCache *cache)
+{
+    if (m_artworkCache == cache) return;
+    if (m_artworkCache) disconnect(m_artworkCache, nullptr, this, nullptr);
+    m_artworkCache = cache;
+    ++m_artGeneration;
+    m_pendingArtTokens.clear();
+    m_missingArtTokens.clear();
+    m_artTokenRows.clear();
+    if (m_artworkCache) {
+        connect(m_artworkCache, &ArtworkCache::artworkReady, this, &TrackTable::onArtworkReady);
+        connect(m_artworkCache, &ArtworkCache::artworkMissing, this, &TrackTable::onArtworkMissing);
+    }
+    viewport()->update();
+}
+
+void TrackTable::setExtensionArtworkFetcher(std::function<void(const Track &, std::function<void(QImage)>)> fetcher)
+{
+    m_extensionArtworkFetcher = std::move(fetcher);
+    viewport()->update();
+}
+
+void TrackTable::setArtworkFitMode(ArtworkFitMode mode, bool emitChanged)
+{
+    auto *denseDelegate = qobject_cast<DenseTableDelegate *>(itemDelegate());
+    if (!denseDelegate || denseDelegate->artworkFitMode() == mode) return;
+    denseDelegate->setArtworkFitMode(mode);
+    viewport()->update();
+    if (emitChanged) emit viewSettingsChanged();
+}
+
+ArtworkFitMode TrackTable::artworkFitMode() const
+{
+    if (const auto *denseDelegate = qobject_cast<const DenseTableDelegate *>(itemDelegate())) {
+        return denseDelegate->artworkFitMode();
+    }
+    return ArtworkFitMode::Fit;
+}
+
+QPixmap TrackTable::coverForRow(int row, const Track &track)
+{
+    if (track.path.isEmpty()) return {};
+    if (isExtensionMedia(track.path)) {
+        const auto ref = MediaRef::fromUri(track.path);
+        const QString extId = ref ? ref->extensionId : QString();
+        const QPixmap cached = ExtensionCoverRegistry::instance().lookup(track.path, extId, track.extensionArtworkRef);
+        if (!cached.isNull()) return cached;
+        if (m_extensionArtworkFetcher && !track.extensionArtworkRef.isEmpty()
+            && !m_pendingArtTokens.contains(track.path) && !m_missingArtTokens.contains(track.path)) {
+            m_pendingArtTokens.insert(track.path);
+            const QPointer<TrackTable> guard(this);
+            const QString mediaPath = track.path;
+            const QString artRef = track.extensionArtworkRef;
+            m_extensionArtworkFetcher(track, [guard, mediaPath, extId, artRef](QImage img) {
+                if (!guard) return;
+                guard->m_pendingArtTokens.remove(mediaPath);
+                if (!img.isNull()) {
+                    ExtensionCoverRegistry::instance().remember(mediaPath, extId, artRef, QPixmap::fromImage(img));
+                } else {
+                    guard->m_missingArtTokens.insert(mediaPath);
+                }
+            });
+        }
+        return {};
+    }
+
+    const QString token = track.path;
+    const auto it = m_localCoverCache.constFind(token);
+    if (it != m_localCoverCache.cend()) return it.value();
+    if (!m_artworkCache || m_missingArtTokens.contains(token)) return {};
+    auto &rows = m_artTokenRows[token];
+    if (!rows.contains(row)) rows.append(row);
+    if (!m_pendingArtTokens.contains(token)) {
+        m_pendingArtTokens.insert(token);
+        const QString dir = QFileInfo(track.path).absolutePath();
+        m_artworkCache->requestArtwork(token, dir, track.path, 128, m_artGeneration);
+    }
+    return {};
+}
+
+void TrackTable::onArtworkReady(const QString &token, const QImage &image, quint64 generation)
+{
+    if (generation != m_artGeneration) return;
+    m_pendingArtTokens.remove(token);
+    const QVector<int> rows = m_artTokenRows.take(token);
+    if (image.isNull()) {
+        m_missingArtTokens.insert(token);
+        return;
+    }
+    if (m_localCoverCache.size() >= 600) m_localCoverCache.clear();
+    m_localCoverCache.insert(token, QPixmap::fromImage(image));
+    if (auto *trackModel = static_cast<TrackTableModel *>(model())) {
+        trackModel->notifyCoverRows(rows);
+    }
+}
+
+void TrackTable::onArtworkMissing(const QString &token, quint64 generation)
+{
+    if (generation != m_artGeneration) return;
+    m_pendingArtTokens.remove(token);
+    m_artTokenRows.remove(token);
+    m_missingArtTokens.insert(token);
+}
+
+void TrackTable::onExtensionCoverStored(const QString &mediaPath, const QString &refKey)
+{
+    if (auto *trackModel = static_cast<TrackTableModel *>(model())) {
+        trackModel->notifyCoverForMedia(mediaPath, refKey);
+    }
 }
 
 void TrackTable::setHeaderHeight(int height)
@@ -722,6 +917,9 @@ void TrackTable::setTracks(const QVector<Track> &tracks)
     }
 
     const TableViewState::Snapshot state = TableViewState::capture(*this);
+    ++m_artGeneration;
+    m_pendingArtTokens.clear();
+    m_artTokenRows.clear();
     trackModel->setTracks(tracks);
     QSet<QString> availablePaths;
     availablePaths.reserve(tracks.size());
@@ -998,6 +1196,9 @@ void TrackTable::showHeaderMenu(const QPoint &pos)
         });
     }
     menu.addSeparator();
+    appendArtworkFitModeMenu(menu, artworkFitMode(), [this](ArtworkFitMode mode) {
+        setArtworkFitMode(mode, true);
+    });
     QMenu *priorityMenu = menu.addMenu(QStringLiteral("Responsive priority"));
     for (const ColumnSpec &spec : columns) {
         const QString key = QString::fromLatin1(spec.key);

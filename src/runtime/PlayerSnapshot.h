@@ -54,6 +54,8 @@ struct PlayerSnapshot {
     int radioShufflePercent = 0;
     bool radioActive = false;
     bool radioLoading = false;
+    bool dynamicQueueHasMore = false;
+    bool dynamicQueueLoading = false;
     int radioExploration = 30;
     int radioBatchSize = 15;
     int radioRefillThreshold = 5;

@@ -821,7 +821,7 @@ PlaylistView::PlaylistView(QWidget *parent)
     m_itemTable->horizontalHeader()->setContextMenuPolicy(Qt::CustomContextMenu);
     applyHeaderViewStyle(m_itemTable->horizontalHeader(), kTableHeaderStyle);
     m_itemTable->verticalHeader()->setDefaultSectionSize(20);
-    m_itemTable->verticalHeader()->setMinimumSectionSize(20);
+    m_itemTable->verticalHeader()->setMinimumSectionSize(18);
     m_itemTable->setContextMenuPolicy(Qt::CustomContextMenu);
     m_itemTable->setMouseTracking(true);
     m_itemTable->installEventFilter(this);
@@ -1320,7 +1320,7 @@ void PlaylistView::applyViewSettingsJson(const QString &json)
         m_selectorDateFormat = defaultTimestampFormat();
     }
     m_playlistRowHeight = std::clamp(root.value(QStringLiteral("playlistRowHeight")).toInt(18), 18, 48);
-    m_itemTable->verticalHeader()->setDefaultSectionSize(std::clamp(root.value(QStringLiteral("rowHeight")).toInt(20), 20, 48));
+    m_itemTable->verticalHeader()->setDefaultSectionSize(std::clamp(root.value(QStringLiteral("rowHeight")).toInt(20), 18, 48));
     setHeaderHeight(root.value(QStringLiteral("headerHeight")).toInt(20));
     const QByteArray headerState = QByteArray::fromBase64(root.value(QStringLiteral("headerState")).toString().toLatin1());
     if (!headerState.isEmpty()) {
@@ -4083,7 +4083,7 @@ bool PlaylistView::eventFilter(QObject *watched, QEvent *event)
             return true;
         }
         if (itemTableWatched
-            && ui::applyCtrlWheelRowHeight(wheel, m_itemTable->verticalHeader()->defaultSectionSize(), 20, 48,
+            && ui::applyCtrlWheelRowHeight(wheel, m_itemTable->verticalHeader()->defaultSectionSize(), 18, 48,
                    [this](int h) {
                        m_itemTable->verticalHeader()->setDefaultSectionSize(h);
                        emit viewSettingsChanged();

@@ -13,10 +13,12 @@
 #include <functional>
 #include <optional>
 
+class ArtworkCache;
 class QueueStore;
 class QueueTable;
 class QCheckBox;
 class QHBoxLayout;
+class QImage;
 class QLabel;
 class QPushButton;
 class QWidget;
@@ -28,6 +30,9 @@ public:
     explicit QueueScreen(QWidget *parent = nullptr);
 
     void setQueueStore(QueueStore *store);
+    void setArtworkCache(ArtworkCache *cache);
+    void setExtensionArtworkFetcher(std::function<void(const Track &, std::function<void(QImage)>)> fetcher);
+    void setLoadMoreState(bool hasMore, bool loading = false);
     void setPickReasonResolver(std::function<QString(const QString &)> resolver);
     void setTrackFlagResolver(std::function<std::optional<bool>(const Track &, const QString &)> resolver);
     void setAnnotationLoadError(const Async::Error &error, bool refreshFailed);
@@ -82,6 +87,7 @@ signals:
     void trackLibraryRequested(const Track &track);
     void viewSettingsChanged();
     void annotationRetryRequested();
+    void loadMoreRequested();
     void nearBottomReached();
 
 private:

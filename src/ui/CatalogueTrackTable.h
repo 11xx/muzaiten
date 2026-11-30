@@ -2,7 +2,9 @@
 
 #include "ui/DenseTableDelegate.h"
 #include "ui/NavigableTableView.h"
+#include "ui/StarRating.h"
 
+#include <QPersistentModelIndex>
 #include <QPixmap>
 #include <QString>
 #include <QVector>
@@ -12,14 +14,21 @@ class QMenu;
 class QMouseEvent;
 class QWheelEvent;
 class ResponsiveColumnLayout;
+class StarRatingDelegate;
 
 struct CatalogueTrackRow {
     int sourceIndex = -1;
+    int displayPosition = 0;
     QString title;
     QString artist;
     QString album;
+    QString date;
     QString duration;
+    qint64 durationMs = 0;
     QString mediaKey;
+    QString recordingSubject;
+    int rating0To100 = StarRating::unset;
+    bool hasUserRating = false;
     QPixmap cover;
     QVector<TrackSubRow> subRows;
     bool playable = true;
@@ -28,8 +37,8 @@ struct CatalogueTrackRow {
 // Unified tracklist table for extension catalogue pages and detail views.
 // Shares Muzaiten's NavigableTableView, ResponsiveColumnLayout,
 // NeighborColumnResizer, header customization menu, Ctrl+wheel row density,
-// and DenseTableDelegate whole-row painting (with scaling cover art and
-// optional nested sub-rows).
+// local display click-sorting, StarRatingDelegate rating editing, and
+// DenseTableDelegate whole-row painting with configurable artwork display modes.
 class CatalogueTrackTable final : public NavigableTableView {
     Q_OBJECT
 
@@ -44,12 +53,20 @@ public:
     void appendRows(const QVector<CatalogueTrackRow> &rows);
     void clearRows();
     void setRowCover(int row, const QPixmap &pixmap);
+    void setRowCoverBySourceIndex(int sourceIndex, const QPixmap &pixmap);
     void setRowSubRows(int row, const QVector<TrackSubRow> &subRows);
+    void updateTrackRating(const QString &mediaKey, const QString &recordingSubject,
+                           int rating0To100, bool hasUserRating);
     void setPlayingMediaKey(const QString &mediaKey);
     void setShowPositionColumn(bool show);
     void setShowAlbumColumn(bool show);
+    void setArtworkFitMode(ArtworkFitMode mode, bool emitChanged = false);
+    ArtworkFitMode artworkFitMode() const;
+    int sortColumn() const;
+    Qt::SortOrder sortOrder() const;
 
     int rowCount() const;
+    int visibleRowForSourceIndex(int sourceIndex) const;
     QVector<int> selectedRows() const;
     const CatalogueTrackRow *rowAt(int row) const;
     int rowHeightValue() const;
@@ -63,6 +80,7 @@ signals:
     void rowActivated(int row);
     void rowsContextMenuRequested(const QVector<int> &rows, const QPoint &globalPos);
     void selectionRowsChanged(int selectedCount);
+    void trackRatingChanged(int sourceIndex, int rating0To100);
     void viewSettingsChanged();
     void nearBottomReached();
 
@@ -78,12 +96,18 @@ private:
     void updateHoverFromCursor();
     void updatePlayingRow();
     void checkNearBottom();
+    void scheduleRelayout();
 
     ResponsiveColumnLayout *m_columnLayout = nullptr;
     DenseTableDelegate *m_delegate = nullptr;
+    StarRatingDelegate *m_ratingDelegate = nullptr;
+    QPersistentModelIndex m_hoverRatingIndex;
     int m_hoveredRow = -1;
+    int m_lastSortColumn = 0;
+    Qt::SortOrder m_lastSortOrder = Qt::AscendingOrder;
     QString m_playingMediaKey;
     bool m_showPosition = true;
     bool m_showAlbum = false;
     bool m_applyingSettings = false;
+    bool m_relayoutScheduled = false;
 };

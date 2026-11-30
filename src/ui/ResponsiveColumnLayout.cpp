@@ -489,9 +489,41 @@ QVector<ResponsiveColumnLayout::LayoutColumn> ResponsiveColumnLayout::computeWid
         }
     }
     if (currentTotal > target) {
+        const int excess = currentTotal - target;
+        int totalShrinkable = 0;
         for (int specIndex : specIndexes) {
             const ResponsiveColumnSpec &spec = m_specs.at(specIndex);
-            widths.insert(specIndex, minForSpec(spec));
+            totalShrinkable += std::max(0, widths.value(specIndex) - minForSpec(spec));
+        }
+        if (totalShrinkable <= 0 || excess >= totalShrinkable) {
+            for (int specIndex : specIndexes) {
+                const ResponsiveColumnSpec &spec = m_specs.at(specIndex);
+                widths.insert(specIndex, minForSpec(spec));
+            }
+        } else {
+            int remainingExcess = excess;
+            for (int specIndex : specIndexes) {
+                if (remainingExcess <= 0) break;
+                const ResponsiveColumnSpec &spec = m_specs.at(specIndex);
+                const int cur = widths.value(specIndex);
+                const int shrinkable = std::max(0, cur - minForSpec(spec));
+                if (shrinkable <= 0) continue;
+                const int cut = std::min(shrinkable,
+                    static_cast<int>((static_cast<qint64>(excess) * shrinkable) / totalShrinkable));
+                widths.insert(specIndex, cur - cut);
+                remainingExcess -= cut;
+            }
+            for (int pass = 0; pass < 2 && remainingExcess > 0; ++pass) {
+                for (int i = static_cast<int>(specIndexes.size()) - 1; i >= 0 && remainingExcess > 0; --i) {
+                    const int specIndex = specIndexes.at(i);
+                    const ResponsiveColumnSpec &spec = m_specs.at(specIndex);
+                    const int cur = widths.value(specIndex);
+                    if (cur > minForSpec(spec)) {
+                        widths.insert(specIndex, cur - 1);
+                        --remainingExcess;
+                    }
+                }
+            }
         }
     }
 

@@ -503,6 +503,9 @@ void MusicExplorerView::setArtworkCache(ArtworkCache *cache)
         disconnect(m_artworkCache, nullptr, this, nullptr);
     }
     m_artworkCache = cache;
+    if (m_inlineTrackTable != nullptr) {
+        m_inlineTrackTable->setArtworkCache(cache);
+    }
     if (m_artworkCache != nullptr) {
         connect(m_artworkCache, &ArtworkCache::artworkReady, this, [this](const QString &token, const QImage &image, quint64 generation) {
             if (generation != quint64(m_artworkGeneration) || !token.startsWith(QStringLiteral("musicExplorer:"))) return;

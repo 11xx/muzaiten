@@ -325,6 +325,10 @@ private:
     void tuneActiveExtensionRadio(const QString &chipId);
     void loadMoreExtensionRadio();
     void dismissActiveExtensionRadio();
+    void updateQueueLoadMoreState();
+    void requestMoreQueueTracks();
+    void fetchExtensionTrackThumbnail(const Track &track, std::function<void(QImage)> done);
+    QHash<QString, std::pair<int, QString>> lookupExtensionTrackRatings(const QStringList &mediaPaths) const;
     void sendExtensionTrackFeedback(const QString &extensionId, const QString &itemKey, const QString &feedback);
     void refreshExtensionQueueCapabilities();
     PlaylistMirrorChoice promptPlaylistMirror(int trackCount);
@@ -436,8 +440,10 @@ private:
         QString title;
         QVector<ExtensionRadioChip> chips;
         QString nextCursor;
+        bool loadingMore = false;
     };
     std::optional<ActiveExtensionRadio> m_activeExtensionRadio;
+    bool m_settingExtensionRadioQueue = false;
     QPointer<QWidget> m_preCatalogueFocus;
     MainView m_preCatalogueView = MainView::LibraryPanels;
     QSplitter *m_rootSplitter = nullptr;

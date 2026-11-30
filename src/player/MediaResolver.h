@@ -112,6 +112,27 @@ struct LeaseCheckResult {
     qint64 expiresAtMs = 0;
 };
 
+struct ResolvedTrackMetadata {
+    QString title;
+    QString artist;
+    QString album;
+    QString albumArtist;
+    QString date;
+    QString isrc;
+    QString likeStatus;
+    qint64 durationMs = 0;
+    int trackNumber = 0;
+    int discNumber = 0;
+
+    bool isEmpty() const
+    {
+        return title.isEmpty() && artist.isEmpty() && album.isEmpty() && albumArtist.isEmpty()
+            && date.isEmpty() && isrc.isEmpty() && likeStatus.isEmpty()
+            && durationMs <= 0 && trackNumber <= 0 && discNumber <= 0;
+    }
+    bool operator==(const ResolvedTrackMetadata &) const = default;
+};
+
 struct PlayableSource {
     QUrl url;
     qint64 expiresAtMs = 0;
@@ -125,6 +146,7 @@ struct PlayableSource {
     QString deliveryKind;
     MediaArtworkRef artwork;
     QString sourceAttribution;
+    ResolvedTrackMetadata metadata;
     QString listingId;
     QString connectionId;
     qint64 connectionGeneration = 0;

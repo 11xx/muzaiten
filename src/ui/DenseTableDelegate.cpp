@@ -2,9 +2,12 @@
 
 #include "ui/SelectionColors.h"
 
+#include <QAction>
+#include <QActionGroup>
 #include <QApplication>
 #include <QIcon>
 #include <QImage>
+#include <QMenu>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPixmap>
@@ -12,6 +15,7 @@
 #include <QWidget>
 
 #include <algorithm>
+#include <cmath>
 
 namespace {
 
@@ -41,37 +45,151 @@ QPixmap resolveCoverPixmap(const QModelIndex &index, int side, qreal dpr)
     return pm;
 }
 
-void paintCoverThumbnail(QPainter *painter, const QRect &cellRect, const QPixmap &pm, const QPalette &palette)
+} // namespace
+
+void paintTableCoverThumbnail(QPainter *painter, const QRect &cellRect, const QPixmap &pm,
+                              const QPalette &palette, ArtworkFitMode mode)
 {
-    const int h = cellRect.height();
-    const int pad = h <= 22 ? 2 : (h <= 28 ? 3 : 4);
-    const int side = std::max(12, std::min(cellRect.width() - pad * 2, h - pad * 2));
-    const QRect target(cellRect.left() + (cellRect.width() - side) / 2,
-                       cellRect.top() + (h - side) / 2,
-                       side, side);
-    const qreal radius = std::clamp(static_cast<qreal>(side) / 7.0, 2.0, 5.0);
+    if (!painter || cellRect.width() <= 0 || cellRect.height() <= 0) return;
+
+    const int cw = cellRect.width();
+    const int ch = cellRect.height();
 
     painter->save();
     painter->setRenderHint(QPainter::Antialiasing, true);
     painter->setRenderHint(QPainter::SmoothPixmapTransform, true);
-    QPainterPath clip;
-    clip.addRoundedRect(QRectF(target), radius, radius);
-    painter->setClipPath(clip);
 
-    if (!pm.isNull()) {
-        const QSize src = pm.size();
-        const int crop = std::min(src.width(), src.height());
-        const QRect srcRect((src.width() - crop) / 2, (src.height() - crop) / 2, crop, crop);
-        painter->drawPixmap(target, pm, srcRect);
-    } else {
+    if (pm.isNull() || pm.width() <= 0 || pm.height() <= 0) {
+        QRectF placeholder;
+        qreal radius = 0.0;
+        switch (mode) {
+        case ArtworkFitMode::Fit: {
+            const int pad = ch <= 22 ? 2 : (ch <= 28 ? 3 : 4);
+            const int side = std::max(8, std::min(cw - pad * 2, ch - pad * 2));
+            placeholder = QRectF(cellRect.left() + (cw - side) * 0.5,
+                                 cellRect.top() + (ch - side) * 0.5,
+                                 side, side);
+            radius = std::clamp(static_cast<qreal>(side) / 7.0, 2.0, 5.0);
+            break;
+        }
+        case ArtworkFitMode::FillCell:
+            placeholder = QRectF(cellRect);
+            break;
+        case ArtworkFitMode::FillHorizontal: {
+            const qreal h = std::min(cw, ch);
+            placeholder = QRectF(cellRect.left(), cellRect.top() + (ch - h) * 0.5, cw, h);
+            break;
+        }
+        case ArtworkFitMode::FillVertical: {
+            const qreal w = std::min(cw, ch);
+            placeholder = QRectF(cellRect.left() + (cw - w) * 0.5, cellRect.top(), w, ch);
+            break;
+        }
+        }
         QColor bg = palette.color(QPalette::WindowText);
         bg.setAlphaF(0.08f);
-        painter->fillRect(target, bg);
+        if (radius > 0.0) {
+            QPainterPath clip;
+            clip.addRoundedRect(placeholder, radius, radius);
+            painter->fillPath(clip, bg);
+        } else {
+            painter->fillRect(placeholder, bg);
+        }
+        painter->restore();
+        return;
     }
+
+    const qreal sw = pm.width();
+    const qreal sh = pm.height();
+
+    switch (mode) {
+    case ArtworkFitMode::Fit: {
+        const int pad = ch <= 22 ? 2 : (ch <= 28 ? 3 : 4);
+        const qreal aw = std::max(8, cw - pad * 2);
+        const qreal ah = std::max(8, ch - pad * 2);
+        const qreal scale = std::min(aw / sw, ah / sh);
+        const qreal dw = std::max<qreal>(1.0, sw * scale);
+        const qreal dh = std::max<qreal>(1.0, sh * scale);
+        const QRectF target(cellRect.left() + (cw - dw) * 0.5,
+                            cellRect.top() + (ch - dh) * 0.5,
+                            dw, dh);
+        const qreal radius = std::clamp(std::min(dw, dh) / 7.0, 2.0, 5.0);
+        QPainterPath clip;
+        clip.addRoundedRect(target, radius, radius);
+        painter->setClipPath(clip);
+        painter->drawPixmap(target, pm, QRectF(0.0, 0.0, sw, sh));
+        break;
+    }
+    case ArtworkFitMode::FillCell: {
+        painter->setClipRect(cellRect);
+        const qreal scale = std::max(static_cast<qreal>(cw) / sw, static_cast<qreal>(ch) / sh);
+        const qreal srcW = std::min(sw, static_cast<qreal>(cw) / scale);
+        const qreal srcH = std::min(sh, static_cast<qreal>(ch) / scale);
+        const QRectF srcRect((sw - srcW) * 0.5, (sh - srcH) * 0.5, srcW, srcH);
+        painter->drawPixmap(QRectF(cellRect), pm, srcRect);
+        break;
+    }
+    case ArtworkFitMode::FillHorizontal: {
+        painter->setClipRect(cellRect);
+        const qreal scale = static_cast<qreal>(cw) / sw;
+        const qreal scaledH = sh * scale;
+        if (scaledH >= ch) {
+            const qreal srcH = std::min(sh, static_cast<qreal>(ch) / scale);
+            const QRectF srcRect(0.0, (sh - srcH) * 0.5, sw, srcH);
+            painter->drawPixmap(QRectF(cellRect), pm, srcRect);
+        } else {
+            const qreal dh = std::max<qreal>(1.0, scaledH);
+            const QRectF target(cellRect.left(), cellRect.top() + (ch - dh) * 0.5, cw, dh);
+            painter->drawPixmap(target, pm, QRectF(0.0, 0.0, sw, sh));
+        }
+        break;
+    }
+    case ArtworkFitMode::FillVertical: {
+        painter->setClipRect(cellRect);
+        const qreal scale = static_cast<qreal>(ch) / sh;
+        const qreal scaledW = sw * scale;
+        if (scaledW >= cw) {
+            const qreal srcW = std::min(sw, static_cast<qreal>(cw) / scale);
+            const QRectF srcRect((sw - srcW) * 0.5, 0.0, srcW, sh);
+            painter->drawPixmap(QRectF(cellRect), pm, srcRect);
+        } else {
+            const qreal dw = std::max<qreal>(1.0, scaledW);
+            const QRectF target(cellRect.left() + (cw - dw) * 0.5, cellRect.top(), dw, ch);
+            painter->drawPixmap(target, pm, QRectF(0.0, 0.0, sw, sh));
+        }
+        break;
+    }
+    }
+
     painter->restore();
 }
 
-} // namespace
+void appendArtworkFitModeMenu(QMenu &menu, ArtworkFitMode current,
+                              std::function<void(ArtworkFitMode)> onSelected)
+{
+    QMenu *artMenu = menu.addMenu(QStringLiteral("Artwork display"));
+    auto *group = new QActionGroup(artMenu);
+    group->setExclusive(true);
+    struct Option {
+        ArtworkFitMode mode;
+        const char *label;
+    };
+    constexpr Option options[] = {
+        {ArtworkFitMode::Fit, "Fit inside cell"},
+        {ArtworkFitMode::FillCell, "Fill cell (crop)"},
+        {ArtworkFitMode::FillHorizontal, "Fill width"},
+        {ArtworkFitMode::FillVertical, "Fill height"},
+    };
+    for (const Option &opt : options) {
+        QAction *act = artMenu->addAction(QString::fromLatin1(opt.label));
+        act->setCheckable(true);
+        act->setActionGroup(group);
+        act->setChecked(current == opt.mode);
+        QObject::connect(act, &QAction::triggered, artMenu, [onSelected, mode = opt.mode]() {
+            if (onSelected) onSelected(mode);
+        });
+    }
+}
 
 DenseTableDelegate::DenseTableDelegate(QObject *parent)
     : QStyledItemDelegate(parent)
@@ -91,6 +209,11 @@ void DenseTableDelegate::setPlayingRow(int row)
 void DenseTableDelegate::setRowStyle(const TrackTableRowStyle &style)
 {
     m_rowStyle = style;
+}
+
+void DenseTableDelegate::setArtworkFitMode(ArtworkFitMode mode)
+{
+    m_artworkFitMode = mode;
 }
 
 void DenseTableDelegate::setSubRowColumn(int column)
@@ -184,7 +307,7 @@ void DenseTableDelegate::paint(QPainter *painter, const QStyleOptionViewItem &op
     if (hasCoverOnly) {
         const qreal dpr = opt.widget ? opt.widget->devicePixelRatioF() : 1.0;
         const QPixmap pm = resolveCoverPixmap(index, primaryRect.height(), dpr);
-        paintCoverThumbnail(painter, primaryRect, pm, opt.palette);
+        paintTableCoverThumbnail(painter, primaryRect, pm, opt.palette, m_artworkFitMode);
         return;
     }
 

@@ -1,5 +1,6 @@
 #include "ui/ExtensionCatalogueView.h"
 #include "ui/CatalogueTrackTable.h"
+#include "ui/ExtensionCoverRegistry.h"
 #include "ui/PanelBorderStyle.h"
 #include "ui/SelectionColors.h"
 
@@ -834,6 +835,111 @@ void ExtensionCatalogueView::setSettingsAccessors(std::function<QString(const QS
     loadPreferences();
 }
 
+void ExtensionCatalogueView::setRatingLookup(std::function<QHash<QString, std::pair<int, QString>>(const QStringList &mediaPaths)> lookup)
+{
+    m_ratingLookup = std::move(lookup);
+}
+
+void ExtensionCatalogueView::updateTrackRating(const QString &mediaPath, const QString &recordingSubject,
+                                               int rating0To100, bool hasUserRating)
+{
+    for (const auto &tbl : m_pageTrackTables) {
+        if (tbl) tbl->updateTrackRating(mediaPath, recordingSubject, rating0To100, hasUserRating);
+    }
+    if (m_detailTable) {
+        m_detailTable->updateTrackRating(mediaPath, recordingSubject, rating0To100, hasUserRating);
+    }
+}
+
+QHash<QString, std::pair<int, QString>> ExtensionCatalogueView::lookupRatingsForItems(
+    const QVector<Item> &items, const QVector<int> &rows) const
+{
+    if (!m_ratingLookup || items.isEmpty()) return {};
+    QStringList paths;
+    if (rows.isEmpty()) {
+        paths.reserve(items.size());
+        for (const auto &it : items) {
+            const QString uri = MediaRef{m_extension, it.source.ref.key}.toUri();
+            if (!uri.isEmpty()) paths.append(uri);
+        }
+    } else {
+        paths.reserve(rows.size());
+        for (const int r : rows) {
+            if (r >= 0 && r < items.size()) {
+                const QString uri = MediaRef{m_extension, items.at(r).source.ref.key}.toUri();
+                if (!uri.isEmpty()) paths.append(uri);
+            }
+        }
+    }
+    if (paths.isEmpty()) return {};
+    return m_ratingLookup(paths);
+}
+
+CatalogueTrackRow ExtensionCatalogueView::buildTrackRow(
+    int sourceIndex, const Item &item, bool useTrackNumber,
+    const QHash<QString, std::pair<int, QString>> &ratings) const
+{
+    CatalogueTrackRow row;
+    row.sourceIndex = sourceIndex;
+    row.displayPosition = (useTrackNumber && item.trackNumber && *item.trackNumber > 0)
+        ? *item.trackNumber
+        : (sourceIndex + 1);
+    row.title = itemTitle(item);
+    row.artist = credits(item);
+    row.album = item.release ? item.release->title : QString();
+    row.date = fact(item.fields.released);
+    row.duration = formatDuration(item);
+    if (const auto *dur = std::get_if<quint64>(&item.fields.durationMs)) {
+        row.durationMs = static_cast<qint64>(*dur);
+    }
+    row.mediaKey = MediaRef{m_extension, item.source.ref.key}.toUri();
+    row.playable = isPlayableTrack(item);
+    if (const auto it = ratings.constFind(row.mediaKey); it != ratings.cend()) {
+        row.rating0To100 = it.value().first;
+        row.hasUserRating = row.rating0To100 >= 0;
+        row.recordingSubject = it.value().second;
+    }
+    return row;
+}
+
+Track ExtensionCatalogueView::trackFromCatalogueItem(const Item &item) const
+{
+    Track track;
+    track.path = MediaRef{m_extension, item.source.ref.key}.toUri();
+    track.extensionConnectionId = m_session.connection.id;
+    track.title = itemTitle(item);
+    track.artistName = credits(item);
+    if (item.release) track.albumTitle = item.release->title;
+    if (item.trackNumber) track.trackNumber = *item.trackNumber;
+    if (!item.likeStatus.isEmpty()) track.extensionLikeStatus = item.likeStatus;
+    track.date = fact(item.fields.released);
+    if (const auto *dur = std::get_if<quint64>(&item.fields.durationMs)) {
+        track.durationMs = static_cast<qint64>(*dur);
+    }
+    if (item.artwork) {
+        track.extensionArtworkRef = item.artwork->ref;
+        if (item.artwork->sha256) track.extensionArtworkSha256 = QString::fromLatin1(item.artwork->sha256->toHex());
+        track.extensionArtworkWidth = item.artwork->width.value_or(0);
+        track.extensionArtworkHeight = item.artwork->height.value_or(0);
+    }
+    return track;
+}
+
+void ExtensionCatalogueView::updateLikedFooter()
+{
+    if (!m_likedCountLabel || !m_likedLoadMoreBtn) return;
+    const int shown = static_cast<int>(m_items.size());
+    const bool hasMore = !m_next.isNull();
+    if (hasMore) {
+        m_likedCountLabel->setText(u"Showing %1+ tracks"_s.arg(shown));
+    } else {
+        m_likedCountLabel->setText(shown == 1 ? u"1 track"_s : u"%1 tracks"_s.arg(shown));
+    }
+    m_likedLoadMoreBtn->setVisible(hasMore || m_pageAppending);
+    m_likedLoadMoreBtn->setEnabled(hasMore && !m_pageAppending);
+    m_likedLoadMoreBtn->setText(m_pageAppending ? u"Loading more..."_s : u"Load more tracks"_s);
+}
+
 void ExtensionCatalogueView::setPlayingTrackPath(const QString &mediaPath)
 {
     if (m_playingMediaKey == mediaPath) return;
@@ -1581,6 +1687,8 @@ void ExtensionCatalogueView::clearPage()
     m_pageTrailingSpacer.clear();
     m_pageTrackTables.clear();
     m_likedTrackTable.clear();
+    m_likedCountLabel.clear();
+    m_likedLoadMoreBtn.clear();
     m_pageListWidgets.clear();
     m_listFocus.clear();
     clearLayout(m_results);
@@ -1593,6 +1701,7 @@ void ExtensionCatalogueView::clearDetail()
     m_detailItems.clear();
     m_detailNext = {};
     m_detailTotalCount.reset();
+    m_detailDynamic = false;
     m_detailLoadingMore = false;
     m_detailHeroMeta.clear();
     m_detailTable.clear();
@@ -1640,6 +1749,7 @@ void ExtensionCatalogueView::loadMoreLikedTracks()
     if (!m_ready || !m_client || m_pageAppending || m_next.isNull()) return;
     if (m_destination != u"liked"_s || !std::holds_alternative<Browse>(m_pageQuery)) return;
     requestPage(Browse{m_destination, m_next}, true);
+    updateLikedFooter();
 }
 
 void ExtensionCatalogueView::requestDetail(const Item &item)
@@ -1710,6 +1820,7 @@ void ExtensionCatalogueView::accept(Update update)
         }
         setStatus(detail && update.serial ? m_detailStatus : m_pageStatus, failure(update.reply.error.code));
         updateDetailFooter();
+        updateLikedFooter();
         controls();
         return;
     }
@@ -1725,7 +1836,8 @@ void ExtensionCatalogueView::accept(Update update)
         const bool appendChunk = m_detailLoadingMore && m_detailRoot.has_value();
         m_detailLoadingMore = false;
         displayDetail(update.serial, std::get<Item>(result.content), result.presentation,
-                      result.detailItems, result.detailNext, result.detailTotalCount, appendChunk);
+                      result.detailItems, result.detailNext, result.detailTotalCount,
+                      result.detailDynamic, appendChunk);
     }
     controls();
     rebuildOverflowMenu();
@@ -1747,35 +1859,30 @@ void ExtensionCatalogueView::displayPage(Page page, const Presentation &presenta
             if (!cover.requested) continue;
             const bool missing = std::ranges::any_of(cover.targets, [](const CoverTarget &t) {
                 if (!t.trackTable || t.trackRow < 0) return false;
-                const auto *r = t.trackTable->rowAt(t.trackRow);
+                const int vr = t.trackTable->visibleRowForSourceIndex(t.trackRow);
+                const auto *r = vr >= 0 ? t.trackTable->rowAt(vr) : nullptr;
                 return r && r->cover.isNull();
             });
             if (missing) cover.requested = false;
         }
 
+        const auto ratings = lookupRatingsForItems(incoming);
         QVector<CatalogueTrackRow> newRows;
         newRows.reserve(incoming.size());
-        const int existingTableRows = m_likedTrackTable->rowCount();
         for (int i = 0; i < incoming.size(); ++i) {
-            const auto &it = incoming.at(i);
-            CatalogueTrackRow row;
-            row.sourceIndex = startIdx + i;
-            row.title = itemTitle(it);
-            row.artist = credits(it);
-            row.album = fact(it.fields.version);
-            row.duration = formatDuration(it);
-            row.mediaKey = MediaRef{m_extension, it.source.ref.key}.toUri();
-            row.playable = isPlayableTrack(it);
-            newRows.append(std::move(row));
+            newRows.append(buildTrackRow(startIdx + i, incoming.at(i), false, ratings));
         }
         m_likedTrackTable->appendRows(newRows);
         for (int i = 0; i < incoming.size(); ++i) {
-            addCover(incoming.at(i), ExtensionArtwork::Size::Row,
-                     {.title = itemTitle(incoming.at(i)), .trackTable = m_likedTrackTable, .trackRow = existingTableRows + i},
+            const auto &it = incoming.at(i);
+            addCover(it, ExtensionArtwork::Size::Row,
+                     {.title = itemTitle(it), .mediaPath = MediaRef{m_extension, it.source.ref.key}.toUri(),
+                      .trackTable = m_likedTrackTable, .trackRow = startIdx + i},
                      false);
         }
         const qsizetype count = m_items.size();
         setStatus(m_pageStatus, count == 1 ? u"1 result"_s : u"%1 results"_s.arg(count));
+        updateLikedFooter();
         return;
     }
 
@@ -1797,6 +1904,8 @@ void ExtensionCatalogueView::rerenderCurrentPage()
     m_pageTrailingSpacer.clear();
     m_pageTrackTables.clear();
     m_likedTrackTable.clear();
+    m_likedCountLabel.clear();
+    m_likedLoadMoreBtn.clear();
     m_pageListWidgets.clear();
     m_listFocus.clear();
     clearLayout(m_results);
@@ -1924,12 +2033,12 @@ void ExtensionCatalogueView::rerenderCurrentPage()
                     };
                     secLayout->addWidget(header);
 
-                    const bool stretchable = !isGrid && (visibleSections == 1 || m_pageVerticalOnly);
+                    const bool stretchable = !isGrid || (visibleSections == 1);
                     QWidget *body = buildCollectionWidget(next.rows, isGrid, stretchable);
                     body->setVisible(!folded);
-                    secLayout->addWidget(body, (stretchable || (visibleSections == 1 && isGrid)) ? 1 : 0);
+                    secLayout->addWidget(body, stretchable ? 1 : 0);
 
-                    const int initialStretch = (!folded && (stretchable || (visibleSections == 1 && isGrid))) ? 1 : 0;
+                    const int initialStretch = (!folded && stretchable) ? 1 : 0;
                     m_results->addWidget(secContainer, initialStretch);
                     m_pageSections.append({secKey, c.text, isGrid, secContainer, body, chevron});
                     continue;
@@ -1939,7 +2048,7 @@ void ExtensionCatalogueView::rerenderCurrentPage()
                 const QString secKey = normalizeSectionKey({}, secIdx++);
                 if (hiddenShelves.contains(secKey)) continue;
                 const bool isGrid = (c.kind == Component::Kind::Grid);
-                const bool stretchable = (visibleSections == 1) || (!isGrid && m_pageVerticalOnly);
+                const bool stretchable = !isGrid || (visibleSections == 1);
                 QWidget *body = buildCollectionWidget(c.rows, isGrid, stretchable);
                 m_results->addWidget(body, stretchable ? 1 : 0);
                 m_pageSections.append({secKey, {}, isGrid, body, body, nullptr});
@@ -1965,40 +2074,24 @@ void ExtensionCatalogueView::rerenderCurrentPage()
 
 void ExtensionCatalogueView::updateVerticalSectionStretches()
 {
-    bool anyExpandedGrid = false;
-    for (const auto &sec : m_pageSections) {
-        if (!sec.container || !sec.body) continue;
-        if (sec.body->isVisible() && sec.isGrid) {
-            anyExpandedGrid = true;
-        }
-    }
-
     bool anySectionStretching = false;
     for (const auto &sec : m_pageSections) {
         if (!sec.container || !sec.body) continue;
         const int idx = m_results->indexOf(sec.container);
         if (idx < 0) continue;
         const bool expanded = sec.body->isVisible();
-        const bool shouldStretch = expanded && (
-            (m_pageSectionCount == 1)
-            || (!sec.isGrid && !anyExpandedGrid)
-        );
+        const bool shouldStretch = expanded && (!sec.isGrid || m_pageSectionCount == 1);
         m_results->setStretch(idx, shouldStretch ? 1 : 0);
         if (!sec.isGrid && expanded) {
-            if (shouldStretch) {
-                sec.body->setMinimumHeight(140);
-                sec.body->setMaximumHeight(QWIDGETSIZE_MAX);
-            } else {
-                sec.body->setMinimumHeight(160);
-                sec.body->setMaximumHeight(360);
-            }
+            sec.body->setMinimumHeight(180);
+            sec.body->setMaximumHeight(QWIDGETSIZE_MAX);
         }
         if (shouldStretch) anySectionStretching = true;
     }
 
     if (m_pageTrailingSpacer) {
         // Show trailing spacer ONLY when nothing stretches to fill the viewport
-        // (e.g. mixed carousel pages or when all foldable sections are collapsed).
+        // (e.g. grid-only pages or when all foldable sections are collapsed).
         const bool showSpacer = !anySectionStretching && !(m_pageSectionCount == 1 && m_pageSections.isEmpty() && !m_items.isEmpty());
         m_pageTrailingSpacer->setVisible(showSpacer);
         const int spIdx = m_results->indexOf(m_pageTrailingSpacer);
@@ -2044,7 +2137,7 @@ void ExtensionCatalogueView::applyZoomToActiveLists()
             lw->applyZoom(m_gridCoverSide, m_listRowHeight);
         }
     }
-    queueCovers();
+    updateVerticalSectionStretches();
 }
 
 void ExtensionCatalogueView::syncTableSettingsFrom(CatalogueTrackTable *source)
@@ -2075,45 +2168,34 @@ QWidget *ExtensionCatalogueView::buildCollectionWidget(const QVector<int> &rows,
 
 QWidget *ExtensionCatalogueView::buildTrackTableSection(const QVector<int> &rows, bool stretchable)
 {
+    Q_UNUSED(stretchable);
     auto *table = new CatalogueTrackTable;
     table->setObjectName(u"catalogueTrackTable"_s);
     const bool isLiked = (m_destination == u"liked"_s && std::holds_alternative<Browse>(m_pageQuery));
     table->setShowPositionColumn(isLiked);
-    table->setShowAlbumColumn(false);
+    table->setShowAlbumColumn(true);
     if (!m_tableSettingsJson.isEmpty()) {
         table->applyViewSettingsJson(m_tableSettingsJson);
     }
     table->setPlayingMediaKey(m_playingMediaKey);
 
+    const auto ratings = lookupRatingsForItems(m_items, rows);
     QVector<CatalogueTrackRow> tableRows;
     tableRows.reserve(rows.size());
     for (const int r : rows) {
-        const auto &item = m_items.at(r);
-        CatalogueTrackRow row;
-        row.sourceIndex = r;
-        row.title = itemTitle(item);
-        row.artist = credits(item);
-        row.album = fact(item.fields.version);
-        row.duration = formatDuration(item);
-        row.mediaKey = MediaRef{m_extension, item.source.ref.key}.toUri();
-        row.playable = isPlayableTrack(item);
-        tableRows.append(std::move(row));
+        tableRows.append(buildTrackRow(r, m_items.at(r), false, ratings));
     }
     table->setRows(tableRows);
-    for (int i = 0; i < rows.size(); ++i) {
-        const auto &item = m_items.at(rows.at(i));
+    for (const int r : rows) {
+        const auto &item = m_items.at(r);
         addCover(item, ExtensionArtwork::Size::Row,
-                 {.title = itemTitle(item), .trackTable = table, .trackRow = i}, false);
+                 {.title = itemTitle(item), .mediaPath = MediaRef{m_extension, item.source.ref.key}.toUri(),
+                  .trackTable = table, .trackRow = r}, false);
     }
 
-    if (stretchable) {
-        table->setMinimumHeight(140);
-        table->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
-    } else {
-        const int estH = static_cast<int>(rows.size()) * table->rowHeightValue() + 34;
-        table->setMinimumHeight(std::min(estH, 160));
-        table->setMaximumHeight(std::clamp(estH, 160, 360));
-    }
+    table->setMinimumHeight(180);
+    table->setMaximumHeight(QWIDGETSIZE_MAX);
+    table->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
 
     connect(table, &CatalogueTrackTable::viewSettingsChanged, this, [this, table] {
         touchInteraction();
@@ -2128,6 +2210,11 @@ QWidget *ExtensionCatalogueView::buildTrackTableSection(const QVector<int> &rows
         } else {
             triggerQuickPlay(m_items.at(r->sourceIndex), false, u"play_now"_s);
         }
+    });
+    connect(table, &CatalogueTrackTable::trackRatingChanged, this, [this](int sourceIndex, int rating) {
+        touchInteraction();
+        if (sourceIndex < 0 || sourceIndex >= m_items.size()) return;
+        emit trackRatingChanged(trackFromCatalogueItem(m_items.at(sourceIndex)), rating);
     });
     connect(table, &CatalogueTrackTable::rowsContextMenuRequested, this,
             [this, table, isLiked](const QVector<int> &tableRowsSel, const QPoint &globalPos) {
@@ -2148,13 +2235,38 @@ QWidget *ExtensionCatalogueView::buildTrackTableSection(const QVector<int> &rows
         touchInteraction();
         queueCovers();
     });
-    if (isLiked) {
-        m_likedTrackTable = table;
-        connect(table, &CatalogueTrackTable::nearBottomReached, this, &ExtensionCatalogueView::loadMoreLikedTracks);
-    }
 
     m_pageTrackTables.append(table);
     watchCovers(table->viewport());
+
+    if (isLiked) {
+        m_likedTrackTable = table;
+        auto *wrapper = new QWidget;
+        wrapper->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+        auto *wLayout = new QVBoxLayout(wrapper);
+        wLayout->setContentsMargins(0, 0, 0, 0);
+        wLayout->setSpacing(4);
+        wLayout->addWidget(table, 1);
+
+        auto *footer = new QHBoxLayout;
+        footer->setContentsMargins(4, 4, 4, 4);
+        m_likedCountLabel = makeLabel({}, false, 0.92);
+        QColor muted = palette().color(QPalette::WindowText);
+        muted.setAlphaF(0.68f);
+        m_likedCountLabel->setStyleSheet(QStringLiteral("QLabel { color: %1; }").arg(muted.name(QColor::HexArgb)));
+        footer->addWidget(m_likedCountLabel);
+        footer->addStretch(1);
+
+        m_likedLoadMoreBtn = new QPushButton(u"Load more tracks"_s);
+        m_likedLoadMoreBtn->setObjectName(u"catalogueLikedLoadMore"_s);
+        m_likedLoadMoreBtn->setCursor(Qt::PointingHandCursor);
+        connect(m_likedLoadMoreBtn, &QPushButton::clicked, this, &ExtensionCatalogueView::loadMoreLikedTracks);
+        footer->addWidget(m_likedLoadMoreBtn);
+        wLayout->addLayout(footer);
+        updateLikedFooter();
+        return wrapper;
+    }
+
     return table;
 }
 
@@ -2220,7 +2332,9 @@ QWidget *ExtensionCatalogueView::buildListSection(const QVector<int> &rows, bool
         entry->setData(RoleGridMode, grid);
 
         const auto artSize = grid ? ExtensionArtwork::Size::Detail : ExtensionArtwork::Size::Row;
-        addCover(item, artSize, {.title = title, .list = list, .row = entry}, false);
+        addCover(item, artSize,
+                 {.title = title, .mediaPath = MediaRef{m_extension, item.source.ref.key}.toUri(),
+                  .list = list, .row = entry}, false);
     }
 
     if (grid) {
@@ -2231,13 +2345,10 @@ QWidget *ExtensionCatalogueView::buildListSection(const QVector<int> &rows, bool
             list->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
         }
     } else {
-        if (stretchable) {
-            list->setMinimumHeight(140);
-            list->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
-        } else {
-            const int visRows = std::min<int>(static_cast<int>(rows.size()), 6);
-            list->setFixedHeight(visRows * (m_listRowHeight + 2) + 6);
-        }
+        Q_UNUSED(stretchable);
+        list->setMinimumHeight(140);
+        list->setMaximumHeight(QWIDGETSIZE_MAX);
+        list->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     }
 
     list->onInteraction = [this] { touchInteraction(); };
@@ -2286,10 +2397,11 @@ QWidget *ExtensionCatalogueView::buildListSection(const QVector<int> &rows, bool
 
 void ExtensionCatalogueView::displayDetail(quint64 serial, const Item &item, const Presentation &presentation,
                                            const QVector<Item> &detailItems, Cursor detailNext,
-                                           std::optional<int> detailTotalCount, bool appendChunk)
+                                           std::optional<int> detailTotalCount, bool detailDynamic, bool appendChunk)
 {
     m_detailNext = detailNext;
     if (detailTotalCount) m_detailTotalCount = detailTotalCount;
+    if (detailDynamic) m_detailDynamic = true;
 
     if (appendChunk && m_detailTable) {
         m_detailCovers.serial = serial;
@@ -2297,7 +2409,8 @@ void ExtensionCatalogueView::displayDetail(quint64 serial, const Item &item, con
             if (!cover.requested) continue;
             const bool missingIcon = std::ranges::any_of(cover.targets, [](const CoverTarget &t) {
                 if (!t.trackTable || t.trackRow < 0) return false;
-                const auto *r = t.trackTable->rowAt(t.trackRow);
+                const int vr = t.trackTable->visibleRowForSourceIndex(t.trackRow);
+                const auto *r = vr >= 0 ? t.trackTable->rowAt(vr) : nullptr;
                 return r && r->cover.isNull();
             });
             if (missingIcon) cover.requested = false;
@@ -2312,6 +2425,7 @@ void ExtensionCatalogueView::displayDetail(quint64 serial, const Item &item, con
     m_detailRoot = item;
     m_detailNext = detailNext;
     m_detailTotalCount = detailTotalCount;
+    m_detailDynamic = detailDynamic;
 
     setStatus(m_detailStatus, presentation.mode == Presentation::Mode::Fallback ? fallbackMessage : QString());
 
@@ -2517,7 +2631,9 @@ void ExtensionCatalogueView::buildDetailTrackSection(const QVector<Item> &initia
     table->setObjectName(u"catalogueDetailTracks"_s);
     table->setAccessibleName(u"Track list"_s);
     table->setShowPositionColumn(true);
-    table->setShowAlbumColumn(false);
+    const bool isAlbumDetail = m_detailRoot
+        && (m_detailRoot->kind == SubjectKind::Release || m_detailRoot->kind == SubjectKind::ReleaseGroup);
+    table->setShowAlbumColumn(!isAlbumDetail);
     if (!m_tableSettingsJson.isEmpty()) {
         table->applyViewSettingsJson(m_tableSettingsJson);
     }
@@ -2532,26 +2648,35 @@ void ExtensionCatalogueView::buildDetailTrackSection(const QVector<Item> &initia
         touchInteraction();
         syncTableSettingsFrom(table);
     });
-    connect(table, &CatalogueTrackTable::rowActivated, this, [this](int row) {
+    connect(table, &CatalogueTrackTable::rowActivated, this, [this, table](int visibleRow) {
         touchInteraction();
-        triggerDetailTrackPlay(row);
+        if (const auto *r = table->rowAt(visibleRow)) {
+            triggerDetailTrackPlay(r->sourceIndex);
+        }
+    });
+    connect(table, &CatalogueTrackTable::trackRatingChanged, this, [this](int sourceIndex, int rating) {
+        touchInteraction();
+        if (sourceIndex < 0 || sourceIndex >= m_detailItems.size()) return;
+        emit trackRatingChanged(trackFromCatalogueItem(m_detailItems.at(sourceIndex)), rating);
     });
     connect(table, &CatalogueTrackTable::rowsContextMenuRequested, this,
-            [this](const QVector<int> &rows, const QPoint &globalPos) {
+            [this, table](const QVector<int> &rows, const QPoint &globalPos) {
         touchInteraction();
         QVector<Item> chosen;
         int singleRow = -1;
-        for (const int r : rows) {
-            if (r >= 0 && r < m_detailItems.size()) {
-                chosen.append(m_detailItems.at(r));
-                if (rows.size() == 1) singleRow = r;
+        for (const int visibleRow : rows) {
+            if (const auto *r = table->rowAt(visibleRow); r && r->sourceIndex >= 0 && r->sourceIndex < m_detailItems.size()) {
+                chosen.append(m_detailItems.at(r->sourceIndex));
+                if (rows.size() == 1) singleRow = r->sourceIndex;
             }
         }
         if (!chosen.isEmpty()) {
             showItemContextMenu(globalPos, chosen, true, singleRow);
         }
     });
-    connect(table, &CatalogueTrackTable::nearBottomReached, this, &ExtensionCatalogueView::loadMoreDetailTracks);
+    if (!m_detailDynamic) {
+        connect(table, &CatalogueTrackTable::nearBottomReached, this, &ExtensionCatalogueView::loadMoreDetailTracks);
+    }
     connect(table->verticalScrollBar(), &QScrollBar::valueChanged, this, [this] {
         touchInteraction();
         queueCovers();
@@ -2586,27 +2711,22 @@ void ExtensionCatalogueView::appendDetailTrackRows(const QVector<Item> &chunk)
     if (!m_detailTable || chunk.isEmpty()) return;
     const int startRow = static_cast<int>(m_detailItems.size());
     m_detailItems.append(chunk);
+    const bool isAlbumDetail = m_detailRoot
+        && (m_detailRoot->kind == SubjectKind::Release || m_detailRoot->kind == SubjectKind::ReleaseGroup);
 
+    const auto ratings = lookupRatingsForItems(chunk);
     QVector<CatalogueTrackRow> rows;
     rows.reserve(chunk.size());
     for (int i = 0; i < static_cast<int>(chunk.size()); ++i) {
-        const auto &trackItem = chunk.at(i);
-        CatalogueTrackRow row;
-        row.sourceIndex = startRow + i;
-        row.title = itemTitle(trackItem);
-        row.artist = credits(trackItem);
-        row.album = fact(trackItem.fields.version);
-        row.duration = formatDuration(trackItem);
-        row.mediaKey = MediaRef{m_extension, trackItem.source.ref.key}.toUri();
-        row.playable = isPlayableTrack(trackItem);
-        rows.append(std::move(row));
+        rows.append(buildTrackRow(startRow + i, chunk.at(i), isAlbumDetail, ratings));
     }
     m_detailTable->appendRows(rows);
     for (int i = 0; i < static_cast<int>(chunk.size()); ++i) {
-        const int row = startRow + i;
+        const int srcIdx = startRow + i;
         const auto &trackItem = chunk.at(i);
         addCover(trackItem, ExtensionArtwork::Size::Row,
-                 {.title = itemTitle(trackItem), .trackTable = m_detailTable, .trackRow = row}, true);
+                 {.title = itemTitle(trackItem), .mediaPath = MediaRef{m_extension, trackItem.source.ref.key}.toUri(),
+                  .trackTable = m_detailTable, .trackRow = srcIdx}, true);
     }
 }
 
@@ -2677,6 +2797,7 @@ void ExtensionCatalogueView::triggerDetailTrackPlay(int row)
         sel.continuationDetailKind = m_detailRoot->kind;
         sel.continuationNext = m_detailNext;
         sel.continuationLimit = 50;
+        sel.continuationDynamic = m_detailDynamic;
     }
     emit directActionRequested(std::move(sel), itemTitle(m_detailItems.at(row)));
 }
@@ -2709,6 +2830,7 @@ void ExtensionCatalogueView::triggerLikedTrackPlay(int sourceIndex)
         sel.continuationDestination = m_destination;
         sel.continuationNext = m_next;
         sel.continuationLimit = 25;
+        sel.continuationDynamic = true;
     }
     emit directActionRequested(std::move(sel), itemTitle(m_items.at(sourceIndex)));
 }
@@ -2718,13 +2840,16 @@ void ExtensionCatalogueView::triggerDetailSelectedAction(const QString &actionKi
     if (!m_detailTable || !m_client || !m_ready) return;
     const QVector<int> selRows = m_detailTable->selectedRows();
     if (selRows.size() == 1 && actionKind == u"play_now"_s) {
-        triggerDetailTrackPlay(selRows.first());
+        if (const auto *r = m_detailTable->rowAt(selRows.first())) {
+            triggerDetailTrackPlay(r->sourceIndex);
+        }
         return;
     }
     QVector<Reference> refs;
-    for (const int r : selRows) {
-        if (r >= 0 && r < m_detailItems.size()) {
-            const auto &it = m_detailItems.at(r);
+    for (const int visibleRow : selRows) {
+        const auto *r = m_detailTable->rowAt(visibleRow);
+        if (r && r->sourceIndex >= 0 && r->sourceIndex < m_detailItems.size()) {
+            const auto &it = m_detailItems.at(r->sourceIndex);
             if (isPlayableTrack(it)) refs.append(it.source.ref);
         }
     }
@@ -2793,13 +2918,17 @@ void ExtensionCatalogueView::showItemContextMenu(const QPoint &globalPos, const 
         menu.addAction(u"Add to queue"_s, this, [submitMulti] { submitMulti(u"enqueue"_s); });
         if (single && hasCatalogueAction(u"start-radio"_s)) {
             menu.addSeparator();
-            menu.addAction(u"Start song radio"_s, this, [this, first, detail] {
-                triggerQuickPlay(first, detail, u"start-radio"_s);
+            menu.addAction(u"Start song radio"_s, this, [this, first] {
+                emit startExtensionRadioRequested(m_extension, trackFromCatalogueItem(first));
             });
         }
         if (single && !detail) {
             menu.addSeparator();
             menu.addAction(u"Open details"_s, this, [this, first] { requestDetail(first); });
+        }
+        if (single) {
+            menu.addSeparator();
+            emit personalMenuRequested(menu, trackFromCatalogueItem(first));
         }
     } else if (single && isPlayableCollection(first)) {
         if (hasCatalogueAction(u"play-collection"_s))
@@ -2876,7 +3005,7 @@ void ExtensionCatalogueView::render(QVBoxLayout *layout, const QVector<Component
 
 void ExtensionCatalogueView::collection(QVBoxLayout *layout, const QVector<int> &rows, bool grid)
 {
-    const bool stretchable = (m_pageSectionCount == 1) || (!grid && m_pageVerticalOnly);
+    const bool stretchable = !grid || (m_pageSectionCount == 1);
     QWidget *widget = buildCollectionWidget(rows, grid, stretchable);
     layout->addWidget(widget, stretchable ? 1 : 0);
 }
@@ -2914,7 +3043,9 @@ void ExtensionCatalogueView::loadCovers()
         if (cover.requested || !std::ranges::any_of(cover.targets, [](const auto &target) {
                 if (target.label) return !target.label->visibleRegion().isEmpty();
                 if (target.trackTable && target.trackRow >= 0 && target.trackTable->model()) {
-                    const QModelIndex idx = target.trackTable->model()->index(target.trackRow, 0);
+                    const int visibleRow = target.trackTable->visibleRowForSourceIndex(target.trackRow);
+                    if (visibleRow < 0) return false;
+                    const QModelIndex idx = target.trackTable->model()->index(visibleRow, 0);
                     if (!idx.isValid()) return false;
                     const auto bounds = target.trackTable->visualRect(idx);
                     return target.trackTable->viewport()->visibleRegion().intersects(bounds.adjusted(-48, -96, 48, 96));
@@ -2980,8 +3111,14 @@ void ExtensionCatalogueView::acceptCover(ExtensionArtwork::RouteImage update)
     if (update.rgba.size() != side * side * 4) return;
     auto image = QImage(reinterpret_cast<const uchar *>(update.rgba.constData()), side, side, QImage::Format_RGBA8888).copy();
     if (m_cache && update.admission) m_cache->storeExtensionRendition(*update.admission, image);
-    const QIcon icon(QPixmap::fromImage(std::move(image)));
-    for (const auto &target : cover.targets) setCover(target, cover.size, icon);
+    const QPixmap pm = QPixmap::fromImage(std::move(image));
+    const QIcon icon(pm);
+    for (const auto &target : cover.targets) {
+        setCover(target, cover.size, icon);
+        if (!pm.isNull() && (!target.mediaPath.isEmpty() || !cover.descriptor.ref.isEmpty())) {
+            ExtensionCoverRegistry::instance().remember(target.mediaPath, m_extension, cover.descriptor.ref, pm);
+        }
+    }
 }
 
 void ExtensionCatalogueView::setCover(const CoverTarget &target, ExtensionArtwork::Size size, const QIcon &icon)
@@ -3002,7 +3139,7 @@ void ExtensionCatalogueView::setCover(const CoverTarget &target, ExtensionArtwor
         target.label->setAccessibleName(description);
     } else if (target.trackTable && target.trackRow >= 0) {
         const int side = static_cast<int>(size);
-        target.trackTable->setRowCover(target.trackRow, icon.isNull() ? QPixmap{} : icon.pixmap(side));
+        target.trackTable->setRowCoverBySourceIndex(target.trackRow, icon.isNull() ? QPixmap{} : icon.pixmap(side));
     } else if (target.row) {
         target.row->setIcon(icon);
         target.row->setData(Qt::AccessibleDescriptionRole, description);

@@ -785,6 +785,10 @@ void CoreClient::acceptSnapshot(PlayerSnapshot snapshot)
     if (old.radioShufflePercent != current.radioShufflePercent) emit m_player->radioShufflePercentChanged(current.radioShufflePercent);
     if (old.radioActive != current.radioActive) emit m_player->radioActiveChanged(current.radioActive);
     if (old.radioLoading != current.radioLoading) emit radioLoadingChanged(current.radioLoading);
+    if (old.dynamicQueueHasMore != current.dynamicQueueHasMore
+        || old.dynamicQueueLoading != current.dynamicQueueLoading) {
+        emit dynamicQueueStateChanged(current.dynamicQueueHasMore, current.dynamicQueueLoading);
+    }
     if (old.stopAfter.mode != current.stopAfter.mode || old.stopAfter.remainingMs != current.stopAfter.remainingMs
         || old.stopAfter.remainingCompletions != current.stopAfter.remainingCompletions) emit m_player->stopAfterChanged();
     if (old.state != current.state) emit m_backend->stateChanged(current.state);

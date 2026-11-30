@@ -13,6 +13,7 @@
 #include <QAbstractItemView>
 #include <QAction>
 #include <QCheckBox>
+#include <QCursor>
 #include <QDateTime>
 #include <QEvent>
 #include <QHeaderView>
@@ -20,7 +21,9 @@
 #include <QItemSelectionModel>
 #include <QLabel>
 #include <QMessageBox>
+#include <QMouseEvent>
 #include <QPushButton>
+#include <QScrollBar>
 #include <QSet>
 #include <QTableView>
 #include <QVBoxLayout>
@@ -286,13 +289,19 @@ ListeningHistoryPanel::ListeningHistoryPanel(LibraryReader *reader, LibraryWrite
     m_view->setSelectionMode(QAbstractItemView::ExtendedSelection);
     m_view->setSortingEnabled(false);
     m_view->setWordWrap(false);
-    m_view->setItemDelegate(new DenseTableDelegate(this));
+    m_view->setMouseTracking(true);
+    m_view->viewport()->setMouseTracking(true);
+    m_delegate = new DenseTableDelegate(this);
+    m_view->setItemDelegate(m_delegate);
     m_view->verticalHeader()->setVisible(false);
     m_view->verticalHeader()->setDefaultSectionSize(18);
     m_view->verticalHeader()->setMinimumSectionSize(18);
     m_view->horizontalHeader()->setSectionsMovable(false);
     m_view->horizontalHeader()->setStretchLastSection(false);
     m_view->viewport()->installEventFilter(this);
+    if (auto *vbar = m_view->verticalScrollBar()) {
+        connect(vbar, &QScrollBar::valueChanged, this, &ListeningHistoryPanel::updateHoverFromCursor);
+    }
     keepSelectionVisibleWhileUnfocused(m_view);
     m_columnLayout = new ResponsiveColumnLayout(m_view, historyResponsiveSpecs(), this);
     const QVector<ResponsiveColumnSpec> specs = historyResponsiveSpecs();
@@ -338,17 +347,52 @@ ListeningHistoryPanel::ListeningHistoryPanel(LibraryReader *reader, LibraryWrite
 
 bool ListeningHistoryPanel::eventFilter(QObject *watched, QEvent *event)
 {
-    if (watched == m_view->viewport() && event->type() == QEvent::Wheel) {
-        auto *wheel = static_cast<QWheelEvent *>(event);
-        if (ui::applyCtrlWheelRowHeight(wheel, m_view->verticalHeader()->defaultSectionSize(), 18, 48,
-                [this](int h) {
-                    m_view->verticalHeader()->setDefaultSectionSize(h);
-                    emit rowHeightChanged(h);  // persisted by the owner; dialog is per-open
-                })) {
-            return true;
+    if (watched == m_view->viewport()) {
+        if (event->type() == QEvent::MouseMove) {
+            auto *mouse = static_cast<QMouseEvent *>(event);
+            const QModelIndex idx = m_view->indexAt(mouse->pos());
+            setHoveredRow(idx.isValid() ? idx.row() : -1);
+        } else if (event->type() == QEvent::Leave) {
+            setHoveredRow(-1);
+        } else if (event->type() == QEvent::Wheel) {
+            auto *wheel = static_cast<QWheelEvent *>(event);
+            if (ui::applyCtrlWheelRowHeight(wheel, m_view->verticalHeader()->defaultSectionSize(), 18, 48,
+                    [this](int h) {
+                        m_view->verticalHeader()->setDefaultSectionSize(h);
+                        emit rowHeightChanged(h);  // persisted by the owner; dialog is per-open
+                    })) {
+                return true;
+            }
         }
     }
     return QWidget::eventFilter(watched, event);
+}
+
+void ListeningHistoryPanel::setHoveredRow(int row)
+{
+    if (m_hoveredRow == row) return;
+    const int previous = m_hoveredRow;
+    m_hoveredRow = row;
+    if (m_delegate) m_delegate->setHoveredRow(row);
+    if (previous >= 0 && previous < m_model->rowCount()) {
+        const QRect rect = m_view->visualRect(m_model->index(previous, 0));
+        m_view->viewport()->update(QRect(0, rect.top(), m_view->viewport()->width(), rect.height()));
+    }
+    if (row >= 0 && row < m_model->rowCount()) {
+        const QRect rect = m_view->visualRect(m_model->index(row, 0));
+        m_view->viewport()->update(QRect(0, rect.top(), m_view->viewport()->width(), rect.height()));
+    }
+}
+
+void ListeningHistoryPanel::updateHoverFromCursor()
+{
+    const QPoint pos = m_view->viewport()->mapFromGlobal(QCursor::pos());
+    if (!m_view->viewport()->rect().contains(pos)) {
+        setHoveredRow(-1);
+        return;
+    }
+    const QModelIndex idx = m_view->indexAt(pos);
+    setHoveredRow(idx.isValid() ? idx.row() : -1);
 }
 
 void ListeningHistoryPanel::setRowHeight(int height)

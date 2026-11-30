@@ -14,6 +14,7 @@
 #include "search/SearchMatcher.h"
 #include "ui/QueueTable.h"
 
+class ArtworkCache;
 class LibraryReader;
 class QImage;
 class QLabel;
@@ -30,6 +31,9 @@ public:
 
     void setLibraryReader(LibraryReader *reader) { m_reader = reader; }
     void setQueueStore(QueueStore *store);
+    void setArtworkCache(ArtworkCache *cache);
+    void setExtensionArtworkFetcher(std::function<void(const Track &, std::function<void(QImage)>)> fetcher);
+    void setLoadMoreState(bool hasMore, bool loading = false);
     void setPickReasonResolver(std::function<QString(const QString &)> resolver);
     void setTrackFlagResolver(std::function<std::optional<bool>(const Track &, const QString &)> resolver);
     void setAnnotationLoadError(const Async::Error &error, bool refreshFailed);
@@ -83,6 +87,7 @@ signals:
     void trackLibraryRequested(const Track &track);
     void viewSettingsChanged();
     void annotationRetryRequested();
+    void loadMoreRequested();
 
 protected:
     void changeEvent(QEvent *event) override;

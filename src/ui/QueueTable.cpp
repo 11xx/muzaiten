@@ -4,6 +4,9 @@
 #include "core/HumanQuantity.h"
 #include "core/MediaRef.h"
 #include "core/TrackDisplay.h"
+#include "scanner/ArtworkCache.h"
+#include "ui/DenseTableDelegate.h"
+#include "ui/ExtensionCoverRegistry.h"
 #include "ui/HeaderLabelStyle.h"
 #include "ui/NeighborColumnResizer.h"
 #include "ui/NavigableTableView.h"
@@ -46,6 +49,7 @@
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPushButton>
 #include <QScrollBar>
 #include <QSet>
 #include <QSignalBlocker>
@@ -74,6 +78,9 @@ struct ColumnSpec {
     int minWidth = 24;
 };
 
+constexpr int kQueueTableSettingsSchemaVersion = 2;
+constexpr int kCoverColumn = 9;
+
 constexpr ColumnSpec columns[] = {
     {"position", "#", 0, 49, 24},
     {"title", "Title", 1, 163, 842, 140},
@@ -84,6 +91,7 @@ constexpr ColumnSpec columns[] = {
     {"duration", "Duration", 6, 70, 67, 24},
     {"year", "Year", 7, 58, 24},
     {"track", "Track", 8, 36, 49, 12},
+    {"cover", "Art", 9, 32, 36, 20},
 };
 
 constexpr int kCellHorizontalPadding = 3;
@@ -138,6 +146,7 @@ ResponsiveColumnPriority defaultPriorityForColumn(int column)
     case 4:
     case 5:
     case 2:
+    case kCoverColumn:
         return ResponsiveColumnPriority::Normal;
     default:
         return ResponsiveColumnPriority::HideEarly;
@@ -146,7 +155,7 @@ ResponsiveColumnPriority defaultPriorityForColumn(int column)
 
 QVector<int> queueResponsiveDropOrder()
 {
-    return {7, 0, 3, 8, 6, 2, 5, 4, 1};
+    return {7, 0, 3, 8, 6, 2, 5, kCoverColumn, 4, 1};
 }
 
 QVector<ResponsiveColumnSpec> responsiveSpecsForPreset(QueueTablePreset preset)
@@ -170,8 +179,8 @@ QVector<ResponsiveColumnSpec> responsiveSpecsForPreset(QueueTablePreset preset)
 QVector<int> defaultVisibleColumnsForPreset(QueueTablePreset preset)
 {
     return preset == QueueTablePreset::FullScreen
-        ? QVector<int>{4, 8, 1, 5, 6, 2}
-        : QVector<int>{0, 1, 3};
+        ? QVector<int>{4, 8, kCoverColumn, 1, 5, 6, 2}
+        : QVector<int>{0, kCoverColumn, 1, 3};
 }
 
 QSet<QString> defaultVisibleKeysForPreset(QueueTablePreset preset)
@@ -311,6 +320,16 @@ public:
         m_forcePlayingHighlight = force;
     }
 
+    void setArtworkFitMode(ArtworkFitMode mode)
+    {
+        m_artworkFitMode = mode;
+    }
+
+    ArtworkFitMode artworkFitMode() const
+    {
+        return m_artworkFitMode;
+    }
+
     void paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const override
     {
         QStyleOptionViewItem opt(option);
@@ -361,6 +380,12 @@ public:
         opt.state &= ~QStyle::State_HasFocus;
         opt.features &= ~QStyleOptionViewItem::Alternate;
         opt.backgroundBrush = Qt::NoBrush;
+        if (index.column() == kCoverColumn) {
+            const QVariant coverVar = index.data(TrackTableRoles::CoverArtRole);
+            const QPixmap pm = coverVar.canConvert<QPixmap>() ? coverVar.value<QPixmap>() : QPixmap{};
+            paintTableCoverThumbnail(painter, opt.rect, pm, opt.palette, m_artworkFitMode);
+            return;
+        }
         opt.displayAlignment = opt.displayAlignment | Qt::AlignVCenter;
         if (index.column() == 6 || index.column() == 8) {
             opt.displayAlignment = Qt::AlignRight | Qt::AlignVCenter;
@@ -395,6 +420,7 @@ private:
     int m_currentRow = -1;
     bool m_showTitleAccent = false;
     bool m_forcePlayingHighlight = false;
+    ArtworkFitMode m_artworkFitMode = ArtworkFitMode::Fit;
 };
 
 class QueueTableModel final : public QAbstractTableModel {
@@ -440,6 +466,40 @@ public:
         m_pickReasonResolver = std::move(resolver);
     }
 
+    void setCoverLookup(std::function<QPixmap(int, const Track &)> lookup)
+    {
+        m_coverLookup = std::move(lookup);
+    }
+
+    void notifyCoverRows(const QVector<int> &rows)
+    {
+        for (int row : rows) {
+            if (row >= 0 && row < rowCount()) {
+                const QModelIndex idx = index(row, kCoverColumn);
+                emit dataChanged(idx, idx, {TrackTableRoles::CoverArtRole});
+            }
+        }
+    }
+
+    void notifyCoverForMedia(const QString &mediaPath, const QString &refKey)
+    {
+        if (!m_store) return;
+        const auto &tracks = m_store->tracks();
+        for (int row = 0; row < tracks.size(); ++row) {
+            const Track &t = tracks.at(row);
+            bool match = !mediaPath.isEmpty() && t.path == mediaPath;
+            if (!match && !refKey.isEmpty() && !t.extensionArtworkRef.isEmpty()) {
+                if (const auto ref = MediaRef::fromUri(t.path)) {
+                    match = ExtensionCoverRegistry::refKey(ref->extensionId, t.extensionArtworkRef) == refKey;
+                }
+            }
+            if (match) {
+                const QModelIndex idx = index(row, kCoverColumn);
+                emit dataChanged(idx, idx, {TrackTableRoles::CoverArtRole});
+            }
+        }
+    }
+
     int rowCount(const QModelIndex &parent = {}) const override
     {
         return parent.isValid() || m_store == nullptr ? 0 : static_cast<int>(m_store->tracks().size());
@@ -447,7 +507,7 @@ public:
 
     int columnCount(const QModelIndex &parent = {}) const override
     {
-        return parent.isValid() ? 0 : 9;
+        return parent.isValid() ? 0 : 10;
     }
 
     QVariant headerData(int section, Qt::Orientation orientation, int role) const override
@@ -457,6 +517,9 @@ public:
         }
         if (const QVariant styleData = headerLabelStyleData(role, kTableHeaderStyle.labels); styleData.isValid()) {
             return styleData;
+        }
+        if (role == Qt::TextAlignmentRole && section == kCoverColumn) {
+            return QVariant::fromValue(Qt::Alignment(Qt::AlignCenter));
         }
         if (role != Qt::DisplayRole) {
             return {};
@@ -474,6 +537,12 @@ public:
         }
 
         const Track &track = m_store->tracks().at(index.row());
+        if (role == TrackTableRoles::CoverArtRole && index.column() == kCoverColumn) {
+            return QVariant::fromValue(m_coverLookup ? m_coverLookup(index.row(), track) : QPixmap{});
+        }
+        if (role == Qt::TextAlignmentRole && index.column() == kCoverColumn) {
+            return QVariant::fromValue(Qt::Alignment(Qt::AlignCenter));
+        }
         if (role == Qt::ToolTipRole) {
             if ((index.column() == 2 || index.column() == 3) && (track.localCatalogue || track.localFile)
                 && track.effectiveRating0To100 >= 0)
@@ -538,6 +607,8 @@ public:
             return trackdisplay::year(track);
         case 8:
             return trackNumberText(track);
+        case kCoverColumn:
+            return QString();
         default:
             return {};
         }
@@ -602,6 +673,7 @@ private:
 
     QueueStore *m_store = nullptr;
     std::function<QString(const QString &)> m_pickReasonResolver;
+    std::function<QPixmap(int, const Track &)> m_coverLookup;
     QVector<int> m_hoverRatings;
     bool m_showPlayNextBadge = true;
 };
@@ -625,6 +697,10 @@ QueueTable::QueueTable(QueueTablePreset preset, QWidget *parent)
     layout->addWidget(m_annotationFailureBanner);
 
     auto *queueModel = new QueueTableModel(this);
+    queueModel->setCoverLookup([this](int row, const Track &track) { return coverForRow(row, track); });
+    ExtensionCoverRegistry::instance().subscribe(this, [this](const QString &mediaPath, const QString &refKey) {
+        onExtensionCoverStored(mediaPath, refKey);
+    });
     auto *queueView = new QueueTableView(this);
     m_model = queueModel;
     m_view = queueView;
@@ -647,7 +723,7 @@ QueueTable::QueueTable(QueueTablePreset preset, QWidget *parent)
     connect(queueView, &NavigableTableView::contentsScrolled, this, &QueueTable::updateHoverFromCursor);
     m_view->verticalHeader()->setVisible(false);
     m_view->verticalHeader()->setDefaultSectionSize(preset == QueueTablePreset::FullScreen ? 20 : 18);
-    m_view->verticalHeader()->setMinimumSectionSize(preset == QueueTablePreset::FullScreen ? 20 : 18);
+    m_view->verticalHeader()->setMinimumSectionSize(18);
     m_view->horizontalHeader()->setFixedHeight(20);
     m_view->horizontalHeader()->setMinimumSectionSize(8);
     m_view->horizontalHeader()->setSectionsMovable(true);
@@ -663,6 +739,21 @@ QueueTable::QueueTable(QueueTablePreset preset, QWidget *parent)
         queueView->setMainPanelActive(true);
     }
     layout->addWidget(m_view, 1);
+
+    m_loadMoreFooter = new QWidget(this);
+    m_loadMoreFooter->setObjectName(QStringLiteral("QueueLoadMoreFooter"));
+    auto *footerLayout = new QHBoxLayout(m_loadMoreFooter);
+    footerLayout->setContentsMargins(6, 4, 6, 4);
+    footerLayout->setSpacing(0);
+    m_loadMoreButton = new QPushButton(QStringLiteral("Load more tracks"), m_loadMoreFooter);
+    m_loadMoreButton->setObjectName(QStringLiteral("QueueLoadMoreButton"));
+    m_loadMoreButton->setCursor(Qt::PointingHandCursor);
+    m_loadMoreButton->setFlat(true);
+    connect(m_loadMoreButton, &QPushButton::clicked, this, &QueueTable::loadMoreRequested);
+    footerLayout->addWidget(m_loadMoreButton, 1);
+    m_loadMoreFooter->setVisible(false);
+    applyLoadMoreFooterStyle();
+    layout->addWidget(m_loadMoreFooter);
 
     if (preset == QueueTablePreset::FullScreen) {
         m_search = new PanelSearchBar(this);
@@ -703,12 +794,6 @@ QueueTable::QueueTable(QueueTablePreset preset, QWidget *parent)
     connect(m_view->verticalScrollBar(), &QScrollBar::rangeChanged, this, [this](int, int) {
         m_columnLayout->relayout();
         scheduleRestoreScrollToCurrentRow();
-    });
-    connect(m_view->verticalScrollBar(), &QScrollBar::valueChanged, this, [this](int value) {
-        const auto *bar = m_view->verticalScrollBar();
-        if (bar && bar->maximum() > 0 && value >= bar->maximum() - 240) {
-            emit nearBottomReached();
-        }
     });
     connect(m_view, &QWidget::customContextMenuRequested, this, &QueueTable::showQueueMenu);
     connect(queueView, &NavigableTableView::rowsReorderRequested, this,
@@ -771,6 +856,9 @@ void QueueTable::setQueueStore(QueueStore *store)
         return;
     }
     connect(m_store, &QueueStore::tracksReset, this, [this]() {
+        ++m_artGeneration;
+        m_pendingArtTokens.clear();
+        m_artTokenRows.clear();
         if (m_movedRows.has_value()) {
             const MovedRows moved = *m_movedRows;
             m_movedRows.reset();
@@ -808,6 +896,137 @@ void QueueTable::setQueueStore(QueueStore *store)
     static_cast<QueueTableView *>(m_view)->setCurrentPlayingRow(store->currentIndex());
     static_cast<QueueItemDelegate *>(m_itemDelegate)->setCurrentRow(store->currentIndex());
     m_ratingDelegate->setPlayingRow(store->currentIndex());
+}
+
+void QueueTable::setArtworkCache(ArtworkCache *cache)
+{
+    if (m_artworkCache == cache) return;
+    if (m_artworkCache) disconnect(m_artworkCache, nullptr, this, nullptr);
+    m_artworkCache = cache;
+    ++m_artGeneration;
+    m_pendingArtTokens.clear();
+    m_missingArtTokens.clear();
+    m_artTokenRows.clear();
+    if (m_artworkCache) {
+        connect(m_artworkCache, &ArtworkCache::artworkReady, this, &QueueTable::onArtworkReady);
+        connect(m_artworkCache, &ArtworkCache::artworkMissing, this, &QueueTable::onArtworkMissing);
+    }
+    m_view->viewport()->update();
+}
+
+void QueueTable::setExtensionArtworkFetcher(std::function<void(const Track &, std::function<void(QImage)>)> fetcher)
+{
+    m_extensionArtworkFetcher = std::move(fetcher);
+    m_view->viewport()->update();
+}
+
+void QueueTable::setArtworkFitMode(ArtworkFitMode mode, bool emitChanged)
+{
+    auto *delegate = static_cast<QueueItemDelegate *>(m_itemDelegate);
+    if (!delegate || delegate->artworkFitMode() == mode) return;
+    delegate->setArtworkFitMode(mode);
+    m_view->viewport()->update();
+    if (emitChanged) emit viewSettingsChanged();
+}
+
+ArtworkFitMode QueueTable::artworkFitMode() const
+{
+    return static_cast<const QueueItemDelegate *>(m_itemDelegate)->artworkFitMode();
+}
+
+void QueueTable::setLoadMoreState(bool hasMore, bool loading)
+{
+    if (!m_loadMoreFooter || !m_loadMoreButton) return;
+    m_loadMoreFooter->setVisible(hasMore);
+    m_loadMoreButton->setEnabled(!loading);
+    m_loadMoreButton->setText(loading
+        ? QStringLiteral("Loading more tracks...")
+        : QStringLiteral("Load more tracks"));
+}
+
+void QueueTable::applyLoadMoreFooterStyle()
+{
+    if (!m_loadMoreFooter || !m_loadMoreButton) return;
+    const QPalette pal = palette();
+    const QColor border = pal.color(QPalette::Mid);
+    const QColor text = pal.color(QPalette::Text);
+    const QColor hover = pal.color(QPalette::AlternateBase);
+    m_loadMoreFooter->setStyleSheet(QStringLiteral(
+        "#QueueLoadMoreFooter { border-top: 1px solid rgba(%1,%2,%3,70); }"
+        "#QueueLoadMoreButton { padding: 4px 10px; border-radius: 4px; color: rgba(%4,%5,%6,210); font-size: 12px; }"
+        "#QueueLoadMoreButton:hover { background: rgba(%7,%8,%9,180); }"
+        "#QueueLoadMoreButton:disabled { color: rgba(%4,%5,%6,115); }")
+        .arg(border.red()).arg(border.green()).arg(border.blue())
+        .arg(text.red()).arg(text.green()).arg(text.blue())
+        .arg(hover.red()).arg(hover.green()).arg(hover.blue()));
+}
+
+QPixmap QueueTable::coverForRow(int row, const Track &track)
+{
+    if (track.path.isEmpty()) return {};
+    if (isExtensionMedia(track.path)) {
+        const auto ref = MediaRef::fromUri(track.path);
+        const QString extId = ref ? ref->extensionId : QString();
+        const QPixmap cached = ExtensionCoverRegistry::instance().lookup(track.path, extId, track.extensionArtworkRef);
+        if (!cached.isNull()) return cached;
+        if (m_extensionArtworkFetcher && !track.extensionArtworkRef.isEmpty()
+            && !m_pendingArtTokens.contains(track.path) && !m_missingArtTokens.contains(track.path)) {
+            m_pendingArtTokens.insert(track.path);
+            const QPointer<QueueTable> guard(this);
+            const QString mediaPath = track.path;
+            const QString artRef = track.extensionArtworkRef;
+            m_extensionArtworkFetcher(track, [guard, mediaPath, extId, artRef](QImage img) {
+                if (!guard) return;
+                guard->m_pendingArtTokens.remove(mediaPath);
+                if (!img.isNull()) {
+                    ExtensionCoverRegistry::instance().remember(mediaPath, extId, artRef, QPixmap::fromImage(img));
+                } else {
+                    guard->m_missingArtTokens.insert(mediaPath);
+                }
+            });
+        }
+        return {};
+    }
+
+    const QString token = track.path;
+    const auto it = m_localCoverCache.constFind(token);
+    if (it != m_localCoverCache.cend()) return it.value();
+    if (!m_artworkCache || m_missingArtTokens.contains(token)) return {};
+    auto &rows = m_artTokenRows[token];
+    if (!rows.contains(row)) rows.append(row);
+    if (!m_pendingArtTokens.contains(token)) {
+        m_pendingArtTokens.insert(token);
+        const QString dir = QFileInfo(track.path).absolutePath();
+        m_artworkCache->requestArtwork(token, dir, track.path, 128, m_artGeneration);
+    }
+    return {};
+}
+
+void QueueTable::onArtworkReady(const QString &token, const QImage &image, quint64 generation)
+{
+    if (generation != m_artGeneration) return;
+    m_pendingArtTokens.remove(token);
+    const QVector<int> rows = m_artTokenRows.take(token);
+    if (image.isNull()) {
+        m_missingArtTokens.insert(token);
+        return;
+    }
+    if (m_localCoverCache.size() >= 600) m_localCoverCache.clear();
+    m_localCoverCache.insert(token, QPixmap::fromImage(image));
+    static_cast<QueueTableModel *>(m_model)->notifyCoverRows(rows);
+}
+
+void QueueTable::onArtworkMissing(const QString &token, quint64 generation)
+{
+    if (generation != m_artGeneration) return;
+    m_pendingArtTokens.remove(token);
+    m_artTokenRows.remove(token);
+    m_missingArtTokens.insert(token);
+}
+
+void QueueTable::onExtensionCoverStored(const QString &mediaPath, const QString &refKey)
+{
+    static_cast<QueueTableModel *>(m_model)->notifyCoverForMedia(mediaPath, refKey);
 }
 
 void QueueTable::setPickReasonResolver(std::function<QString(const QString &)> resolver)
@@ -850,9 +1069,11 @@ QString QueueTable::viewSettingsJson() const
     }
 
     QJsonObject root;
+    root.insert(QStringLiteral("schemaVersion"), kQueueTableSettingsSchemaVersion);
     root.insert(QStringLiteral("visibleColumns"), visibleColumns);
     root.insert(QStringLiteral("headerHeight"), m_view->horizontalHeader()->height());
     root.insert(QStringLiteral("rowHeight"), m_view->verticalHeader()->defaultSectionSize());
+    root.insert(QStringLiteral("artworkFitMode"), artworkFitModeToString(artworkFitMode()));
     root.insert(QStringLiteral("headerState"), QString::fromLatin1(m_view->horizontalHeader()->saveState().toBase64()));
     m_columnLayout->writeSavedWidthsJson(&root);
     m_columnLayout->writePrioritiesJson(&root);
@@ -872,6 +1093,7 @@ void QueueTable::applyViewSettingsJson(const QString &json)
     }
 
     const QJsonObject root = QJsonDocument::fromJson(json.toUtf8()).object();
+    const int schemaVersion = root.value(QStringLiteral("schemaVersion")).toInt(1);
     const QJsonArray visible = root.value(QStringLiteral("visibleColumns")).toArray();
     QSet<QString> visibleKeys = m_columnLayout->userVisibleColumns();
     if (!visible.isEmpty()) {
@@ -883,13 +1105,25 @@ void QueueTable::applyViewSettingsJson(const QString &json)
             }
         }
     }
+    if (schemaVersion < kQueueTableSettingsSchemaVersion) {
+        visibleKeys.insert(QStringLiteral("cover"));
+    }
 
     setHeaderHeight(root.value(QStringLiteral("headerHeight")).toInt(20));
     const int defaultRowHeight = m_preset == QueueTablePreset::FullScreen ? 20 : 18;
-    m_view->verticalHeader()->setDefaultSectionSize(std::clamp(root.value(QStringLiteral("rowHeight")).toInt(defaultRowHeight), defaultRowHeight, 48));
+    m_view->verticalHeader()->setDefaultSectionSize(std::clamp(root.value(QStringLiteral("rowHeight")).toInt(defaultRowHeight), 18, 48));
+    setArtworkFitMode(artworkFitModeFromString(root.value(QStringLiteral("artworkFitMode")).toString()), false);
     const QByteArray headerState = QByteArray::fromBase64(root.value(QStringLiteral("headerState")).toString().toLatin1());
     if (!headerState.isEmpty()) {
         m_view->horizontalHeader()->restoreState(headerState);
+    }
+    if (schemaVersion < kQueueTableSettingsSchemaVersion) {
+        const int curVisual = m_view->horizontalHeader()->visualIndex(kCoverColumn);
+        const int titleVisual = m_view->horizontalHeader()->visualIndex(1);
+        const int targetVisual = titleVisual >= 0 ? titleVisual : 1;
+        if (curVisual >= 0 && curVisual != targetVisual) {
+            m_view->horizontalHeader()->moveSection(curVisual, targetVisual);
+        }
     }
     m_columnLayout->applyPrioritiesJson(root);
     m_columnLayout->applyMinimumWidthsJson(root);
@@ -918,6 +1152,7 @@ void QueueTable::resetViewSettings()
     m_showPlayNextTitleAccent = false;
     static_cast<QueueTableModel *>(m_model)->setShowPlayNextBadge(m_showPlayNextBadge);
     static_cast<QueueItemDelegate *>(m_itemDelegate)->setShowTitleAccent(m_showPlayNextTitleAccent);
+    setArtworkFitMode(ArtworkFitMode::Fit, false);
     setHeaderHeight(20);
     const int defaultRowHeight = m_preset == QueueTablePreset::FullScreen ? 20 : 18;
     m_view->verticalHeader()->setDefaultSectionSize(defaultRowHeight);
@@ -1216,8 +1451,7 @@ bool QueueTable::eventFilter(QObject *watched, QEvent *event)
     }
     if (watched == m_view->viewport() && event->type() == QEvent::Wheel) {
         auto *wheel = static_cast<QWheelEvent *>(event);
-        const int minHeight = m_preset == QueueTablePreset::FullScreen ? 20 : 18;
-        if (ui::applyCtrlWheelRowHeight(wheel, m_view->verticalHeader()->defaultSectionSize(), minHeight, 48,
+        if (ui::applyCtrlWheelRowHeight(wheel, m_view->verticalHeader()->defaultSectionSize(), 18, 48,
                 [this](int h) {
                     m_view->verticalHeader()->setDefaultSectionSize(h);
                     emit viewSettingsChanged();
@@ -1241,6 +1475,7 @@ void QueueTable::changeEvent(QEvent *event)
     if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange || event->type() == QEvent::StyleChange || event->type() == QEvent::FontChange) {
         applyHeaderViewStyle(m_view->horizontalHeader(), kTableHeaderStyle);
         applyTableFrameStyle();
+        applyLoadMoreFooterStyle();
         if (auto *view = qobject_cast<NavigableTableView *>(m_view)) {
             view->refreshTheme();
         }
@@ -1281,6 +1516,9 @@ void QueueTable::showHeaderMenu(const QPoint &pos)
         });
     }
     menu.addSeparator();
+    appendArtworkFitModeMenu(menu, artworkFitMode(), [this](ArtworkFitMode mode) {
+        setArtworkFitMode(mode, true);
+    });
 
     QMenu *priorityMenu = menu.addMenu(QStringLiteral("Responsive priority"));
     for (const ColumnSpec &spec : columns) {
@@ -1465,23 +1703,6 @@ void QueueTable::showQueueMenu(const QPoint &pos)
                 });
             }
         }
-    }
-    if (const auto ref = MediaRef::fromUri(track.path); ref && m_extensionFeedbackProviders.contains(ref->extensionId)) {
-        if (!menu.actions().isEmpty() && !menu.actions().last()->isSeparator()) {
-            menu.addSeparator();
-        }
-        QAction *likeAction = menu.addAction(QStringLiteral("Like on service"));
-        connect(likeAction, &QAction::triggered, this, [this, extId = ref->extensionId, item = ref->item]() {
-            emit extensionTrackFeedbackRequested(extId, item, QStringLiteral("like"));
-        });
-        QAction *dislikeAction = menu.addAction(QStringLiteral("Dislike on service"));
-        connect(dislikeAction, &QAction::triggered, this, [this, extId = ref->extensionId, item = ref->item]() {
-            emit extensionTrackFeedbackRequested(extId, item, QStringLiteral("dislike"));
-        });
-        QAction *clearFeedbackAction = menu.addAction(QStringLiteral("Clear service rating"));
-        connect(clearFeedbackAction, &QAction::triggered, this, [this, extId = ref->extensionId, item = ref->item]() {
-            emit extensionTrackFeedbackRequested(extId, item, QStringLiteral("clear"));
-        });
     }
 
     if (track.missing) {

@@ -23,6 +23,7 @@ struct Decoded {
     Presentation presentation;
     QVector<Item> detailItems;
     std::optional<int> detailTotalCount;
+    bool detailDynamic = false;
 };
 std::optional<Decoded> decode(const QJsonObject &response, const Query &query);
 }

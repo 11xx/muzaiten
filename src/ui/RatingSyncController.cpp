@@ -7,6 +7,7 @@
 #include "runtime/CoreClient.h"
 #include "runtime/RatingSyncService.h"
 #include "ui/AlbumGrid.h"
+#include "ui/ExtensionCatalogueView.h"
 #include "ui/FileExplorerView.h"
 #include "ui/TrackTable.h"
 #include "ui/PlaylistView.h"
@@ -639,6 +640,8 @@ RatingSyncController::RatingSyncController(MainWindow &window)
             m_window.m_freeRoamFileExplorer->updateTrackRating(path, rating, hasUserRating, /*useFileFallback=*/!coreMode);
         if (m_window.m_searchView)
             m_window.m_searchView->updateTrackRating(path, rating, {}, /*persistCache=*/true);
+        if (m_window.m_catalogueView)
+            m_window.m_catalogueView->updateTrackRating(path, {}, rating, hasUserRating);
         if (!m_window.browsingLocalCatalogue()) m_window.refreshAlbumGrid(false);
     });
     connect(m_window.m_core, &CoreClient::albumRatingChanged, this, [this] { m_window.refreshAlbumGrid(); });
@@ -1101,6 +1104,8 @@ void RatingSyncController::applyViews(const Track &target, const EditKey &key, c
                 m_window.m_freeRoamFileExplorer->updateTrackRating(path, displayed, hasUser, /*useFileFallback=*/!coreMode);
             if (m_window.m_searchView)
                 m_window.m_searchView->updateTrackRating(path, displayed, recSubject, persistSearchCache);
+            if (m_window.m_catalogueView)
+                m_window.m_catalogueView->updateTrackRating(path, recSubject, displayed, hasUser);
         }
     }
     if (m_presentedSnapshot && m_presentedSnapshot->view
@@ -1262,7 +1267,11 @@ void RatingSyncController::dispatchEdit(const EditKey &key, bool immediateRead)
                 }, commitSource, {}, expectedHeads, subject, immediateRead, editToken);
         } else {
             core.ratingSyncService()->editPersonalAnnotation(subject, prefText, commitRating, expectedHeads,
-                [onReply = std::move(onReply)](QString, std::vector<std::string> revisions, QString error) mutable {
+                [corePtr = QPointer<AppCore>(&core), commitTrack, subject, isPref, prefText, onReply = std::move(onReply)]
+                (QString, std::vector<std::string> revisions, QString error) mutable {
+                    if (isPref && error.isEmpty() && corePtr) {
+                        corePtr->propagatePreferenceToExtension(commitTrack, subject, prefText, /*playbackCheckOnly=*/false);
+                    }
                     onReply(std::move(revisions), std::move(error));
                 }, editToken);
         }

@@ -129,7 +129,15 @@ public:
             && fact(obj, "quality"_L1, item.quality, [this](auto v, auto &out) {
                 return array(v, out, [this](auto row, auto &rendition) { return readRendition(row, rendition); }, 32);
             })
-            && optional(obj, "artwork"_L1, item.artwork, [this](auto v, auto &out) { return readArtwork(v, out); });
+            && optional(obj, "artwork"_L1, item.artwork, [this](auto v, auto &out) { return readArtwork(v, out); })
+            && optional(obj, "release"_L1, item.release, [this](auto v, auto &out) { return readReleaseSummary(v, out); })
+            && optional(obj, "track_number"_L1, item.trackNumber, [](auto v, int &num) {
+                quint64 n = 0;
+                if (!number(v, n) || n == 0 || n > 9999) return false;
+                num = static_cast<int>(n);
+                return true;
+            })
+            && readOptionalLikeStatus(obj, item.likeStatus);
     }
 
     bool next(const QJsonValue &value, QString &out)
@@ -384,6 +392,27 @@ private:
             })
             && optional(obj, "w"_L1, out.width, dimension) && optional(obj, "h"_L1, out.height, dimension);
     }
+
+    bool readReleaseSummary(const QJsonValue &value, ReleaseSummary &out)
+    {
+        if (!value.isObject()) return false;
+        const auto obj = value.toObject();
+        if (!text(obj.value("title"_L1), out.title) || out.title.isEmpty()) return false;
+        return optional(obj, "ref"_L1, out.ref, [this](auto v, auto &ref) {
+            return readRef(v, ref) && compatible(ref, SubjectKind::Release);
+        });
+    }
+
+    bool readOptionalLikeStatus(const QJsonObject &obj, QString &out)
+    {
+        const auto value = obj.value("like_status"_L1);
+        if (value.isUndefined() || value.isNull()) return true;
+        QString s;
+        if (!text(value, s, tokenBytes)) return false;
+        if (s != "like"_L1 && s != "dislike"_L1 && s != "indifferent"_L1) return false;
+        out = std::move(s);
+        return true;
+    }
 };
 
 class PresentationReader {
@@ -598,6 +627,10 @@ std::optional<Decoded> decode(const QJsonObject &response, const Query &query)
             const qint64 count = total.toInteger(-1);
             if (!total.isDouble() || count < 0 || count > 1000000) return {};
             result.detailTotalCount = static_cast<int>(count);
+        }
+        if (const auto dyn = response.value("is_dynamic"_L1); !dyn.isUndefined() && !dyn.isNull()) {
+            if (!dyn.isBool()) return {};
+            result.detailDynamic = dyn.toBool();
         }
     } else {
         auto &page = result.content.emplace<Page>();

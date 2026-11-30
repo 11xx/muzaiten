@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/Track.h"
 #include "extensions/ExtensionArtwork.h"
 
 #include <QHash>
@@ -7,10 +8,12 @@
 #include <QSet>
 #include <QWidget>
 #include <functional>
+#include <utility>
 
 class CoreClient;
 class ArtworkCache;
 class CatalogueTrackTable;
+struct CatalogueTrackRow;
 class QFrame;
 class QHBoxLayout;
 class QLabel;
@@ -32,6 +35,9 @@ public:
 
     void setSettingsAccessors(std::function<QString(const QString &)> getter,
                               std::function<void(const QString &, const QString &)> setter);
+    void setRatingLookup(std::function<QHash<QString, std::pair<int, QString>>(const QStringList &mediaPaths)> lookup);
+    void updateTrackRating(const QString &mediaPath, const QString &recordingSubject,
+                           int rating0To100, bool hasUserRating);
     void setPlayingTrackPath(const QString &mediaPath);
     void open(const ExtensionStatus &extension, const ExtensionDestination &destination);
     void setExtensions(const QVector<ExtensionStatus> &extensions);
@@ -46,6 +52,9 @@ signals:
                          QVector<ExtensionActionField> fields);
     void directActionRequested(ExtensionCatalogue::DirectActionSelection selection, QString description);
     void extensionActionRequested(QString extension, ExtensionAction action);
+    void trackRatingChanged(const Track &track, int rating0To100);
+    void startExtensionRadioRequested(const QString &extensionId, const Track &seedTrack);
+    void personalMenuRequested(class QMenu &menu, const Track &track);
 
 protected:
     void changeEvent(QEvent *event) override;
@@ -53,6 +62,7 @@ protected:
 private:
     struct CoverTarget {
         QString title;
+        QString mediaPath;
         QLabel *label = nullptr;
         QListWidget *list = nullptr;
         QListWidgetItem *row = nullptr;
@@ -152,7 +162,13 @@ private:
     void syncTableSettingsFrom(CatalogueTrackTable *source);
     void displayDetail(quint64 serial, const ExtensionCatalogue::Item &item, const ExtensionCatalogue::Presentation &presentation,
                        const QVector<ExtensionCatalogue::Item> &detailItems, ExtensionCatalogue::Cursor detailNext,
-                       std::optional<int> detailTotalCount, bool appendChunk);
+                       std::optional<int> detailTotalCount, bool detailDynamic, bool appendChunk);
+    CatalogueTrackRow buildTrackRow(int sourceIndex, const ExtensionCatalogue::Item &item, bool useTrackNumber,
+                                    const QHash<QString, std::pair<int, QString>> &ratings) const;
+    QHash<QString, std::pair<int, QString>> lookupRatingsForItems(const QVector<ExtensionCatalogue::Item> &items,
+                                                                  const QVector<int> &rows = {}) const;
+    Track trackFromCatalogueItem(const ExtensionCatalogue::Item &item) const;
+    void updateLikedFooter();
     void render(QVBoxLayout *layout, const QVector<ExtensionCatalogue::Component> &components,
                 const ExtensionCatalogue::Item *detail = nullptr);
     QWidget *buildCollectionWidget(const QVector<int> &rows, bool grid, bool stretchable);
@@ -179,6 +195,7 @@ private:
     QPointer<ArtworkCache> m_cache;
     std::function<QString(const QString &)> m_getSetting;
     std::function<void(const QString &, const QString &)> m_setSetting;
+    std::function<QHash<QString, std::pair<int, QString>>(const QStringList &)> m_ratingLookup;
     bool m_prefsLoaded = false;
 
     QUuid m_route;
@@ -212,6 +229,8 @@ private:
     QPointer<QWidget> m_pageTrailingSpacer;
     QVector<QPointer<CatalogueTrackTable>> m_pageTrackTables;
     QPointer<CatalogueTrackTable> m_likedTrackTable;
+    QPointer<QLabel> m_likedCountLabel;
+    QPointer<QPushButton> m_likedLoadMoreBtn;
     QVector<QPointer<QListWidget>> m_pageListWidgets;
 
     // Persisted preferences
@@ -231,6 +250,7 @@ private:
     QVector<ExtensionCatalogue::Item> m_detailItems;
     ExtensionCatalogue::Cursor m_detailNext;
     std::optional<int> m_detailTotalCount;
+    bool m_detailDynamic = false;
     bool m_detailLoadingMore = false;
     QPointer<QLabel> m_detailHeroMeta;
     QPointer<CatalogueTrackTable> m_detailTable;

@@ -81,6 +81,7 @@ public:
                                                 std::function<void(Async::Result<ExtensionPlaylistApplyResult>)> done);
     Async::RequestId sendTrackFeedback(const QString &id, const QString &item, const QString &feedback,
                                        std::function<void(Async::Result<ExtensionTrackFeedbackResult>)> done);
+    bool canSendTrackFeedback(const QString &extensionId) const;
     Async::RequestId startExtensionRadio(const QString &id, const ExtensionRadioSeed &seed, const QString &chip,
                                          std::function<void(Async::Result<ExtensionRadioPage>)> done);
     Async::RequestId nextExtensionRadio(const QString &id, const QString &sessionId, const QString &cursor,
@@ -93,6 +94,9 @@ public:
     // Use a descriptor issued to this owner's current catalogue result.
     Async::RequestId requestArtwork(QObject &owner, const ExtensionCatalogue::Session &session,
                                     const ExtensionCatalogue::Artwork &artwork, ExtensionArtwork::Reply done);
+    // Lightweight sandboxed thumbnail fetch for queued/displayed extension tracks (returns RGBA8888 bytes and side px).
+    Async::RequestId requestTrackThumbnail(const QString &extensionId, const QString &connectionId,
+                                           const QString &artworkRef, std::function<void(QByteArray, int)> done);
     void closeCatalogue(QObject &owner);
     void openCatalogueRoute(QUuid route, quint64 serial, QString extension, QString destination);
     void queryCatalogueRoute(QUuid route, quint64 serial, ExtensionCatalogue::Query query);

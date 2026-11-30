@@ -72,6 +72,7 @@ RightSidebar::RightSidebar(QWidget *parent)
     connect(m_queueTable, &QueueTable::trackLibraryRequested, this, &RightSidebar::trackLibraryRequested);
     connect(m_queueTable, &QueueTable::viewSettingsChanged, this, &RightSidebar::viewSettingsChanged);
     connect(m_queueTable, &QueueTable::annotationRetryRequested, this, &RightSidebar::annotationRetryRequested);
+    connect(m_queueTable, &QueueTable::loadMoreRequested, this, &RightSidebar::loadMoreRequested);
 
     m_trackInfoPanel = new TrackInfoPanel(m_splitter);
     connect(m_trackInfoPanel, &TrackInfoPanel::artistRequested, this, &RightSidebar::artistRequested);
@@ -112,6 +113,21 @@ void RightSidebar::setQueueStore(QueueStore *store)
 {
     m_queueStore = store;
     m_queueTable->setQueueStore(store);
+}
+
+void RightSidebar::setArtworkCache(ArtworkCache *cache)
+{
+    m_queueTable->setArtworkCache(cache);
+}
+
+void RightSidebar::setExtensionArtworkFetcher(std::function<void(const Track &, std::function<void(QImage)>)> fetcher)
+{
+    m_queueTable->setExtensionArtworkFetcher(std::move(fetcher));
+}
+
+void RightSidebar::setLoadMoreState(bool hasMore, bool loading)
+{
+    m_queueTable->setLoadMoreState(hasMore, loading);
 }
 
 void RightSidebar::setPickReasonResolver(std::function<QString(const QString &)> resolver)

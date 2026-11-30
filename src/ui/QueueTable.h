@@ -7,19 +7,26 @@
 #include "ui/KeyBindingTypes.h"
 #include "ui/KeybindCatalog.h"
 #include "ui/PanelBorderStyle.h"
+#include "ui/TrackTableRowStyle.h"
 
+#include <QHash>
+#include <QImage>
 #include <QPair>
+#include <QPixmap>
+#include <QPointer>
 #include <QSet>
 #include <QWidget>
 
 #include <functional>
 #include <optional>
 
+class ArtworkCache;
 class QueueStore;
 class QAbstractTableModel;
 class QLabel;
 class QLineEdit;
 class QMenu;
+class QPushButton;
 class QStyledItemDelegate;
 class QTableView;
 class PanelSearchBar;
@@ -39,6 +46,11 @@ public:
     explicit QueueTable(QueueTablePreset preset, QWidget *parent = nullptr);
 
     void setQueueStore(QueueStore *store);
+    void setArtworkCache(ArtworkCache *cache);
+    void setExtensionArtworkFetcher(std::function<void(const Track &, std::function<void(QImage)>)> fetcher);
+    void setArtworkFitMode(ArtworkFitMode mode, bool emitChanged = false);
+    ArtworkFitMode artworkFitMode() const;
+    void setLoadMoreState(bool hasMore, bool loading = false);
     void setPickReasonResolver(std::function<QString(const QString &)> resolver);
     void setTrackFlagResolver(std::function<std::optional<bool>(const Track &, const QString &)> resolver);
     void setAnnotationLoadError(const Async::Error &error, bool refreshFailed);
@@ -109,6 +121,7 @@ signals:
     void propertiesRequested(const Track &track);
     void viewSettingsChanged();
     void annotationRetryRequested();
+    void loadMoreRequested();
     void nearBottomReached();
 
 protected:
@@ -131,9 +144,23 @@ private:
     Track currentTrackForAction() const;
     void scheduleRestoreScrollToCurrentRow();
     void restoreScrollToCurrentRowOnce();
+    QPixmap coverForRow(int row, const Track &track);
+    void onArtworkReady(const QString &token, const QImage &image, quint64 generation);
+    void onArtworkMissing(const QString &token, quint64 generation);
+    void onExtensionCoverStored(const QString &mediaPath, const QString &refKey);
+    void applyLoadMoreFooterStyle();
 
     QueueTablePreset m_preset = QueueTablePreset::Sidebar;
     QueueStore *m_store = nullptr;
+    QPointer<ArtworkCache> m_artworkCache;
+    std::function<void(const Track &, std::function<void(QImage)>)> m_extensionArtworkFetcher;
+    QHash<QString, QPixmap> m_localCoverCache;
+    QSet<QString> m_pendingArtTokens;
+    QSet<QString> m_missingArtTokens;
+    QHash<QString, QVector<int>> m_artTokenRows;
+    quint64 m_artGeneration = 0;
+    QWidget *m_loadMoreFooter = nullptr;
+    QPushButton *m_loadMoreButton = nullptr;
     Async::Revision m_dragRevision = 0;
     QVector<RowRef> m_dragRows;
     KeyBindingMap m_keyBindings;

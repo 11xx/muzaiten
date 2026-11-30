@@ -539,6 +539,54 @@ private slots:
 
         QCOMPARE(table.horizontalScrollBar()->value(), horizontalValue);
     }
+
+    void overflowBeyondAbsorberShrinksProportionallyWithoutCollapseCliff()
+    {
+        QTableView view;
+        QStandardItemModel model;
+        prepareView(&view, &model);
+        QVector<ResponsiveColumnSpec> specs{
+            {0, QStringLiteral("title"), 220, 120, ResponsiveColumnPriority::Keep, true},
+            {1, QStringLiteral("artist"), 200, 80, ResponsiveColumnPriority::Keep, false},
+            {2, QStringLiteral("album"), 200, 80, ResponsiveColumnPriority::Keep, false},
+            {3, QStringLiteral("duration"), 100, 40, ResponsiveColumnPriority::Keep, false},
+        };
+        ResponsiveColumnLayout layout(&view, specs);
+        layout.setUserVisibleColumns({QStringLiteral("title"), QStringLiteral("artist"),
+                                      QStringLiteral("album"), QStringLiteral("duration")});
+        // Total baseline = 720; after absorber (title) shrinks to min 120, remaining = 620.
+        // Available viewport ~490 is above minTotal (320) but below 620 -> proportional shrink, NOT min cliff!
+        view.resize(500, 120);
+        layout.relayout();
+        const int target = view.viewport()->width();
+        const int sum = view.columnWidth(0) + view.columnWidth(1) + view.columnWidth(2) + view.columnWidth(3);
+        QCOMPARE(sum, target);
+        QCOMPARE(view.columnWidth(0), 120);
+        QVERIFY(view.columnWidth(1) > 80);
+        QVERIFY(view.columnWidth(2) > 80);
+        QVERIFY(view.columnWidth(3) > 40);
+    }
+
+    void trackTableHasArtSecondColumnByDefaultAndPersistsArtworkFitMode()
+    {
+        TrackTable table;
+        table.resize(1100, 240);
+        table.show();
+        QTest::qWait(0);
+
+        QVector<int> order;
+        for (int v = 0; v < table.horizontalHeader()->count(); ++v) {
+            order.push_back(table.horizontalHeader()->logicalIndex(v));
+        }
+        QCOMPARE(order, (QVector<int>{1, 7, 2, 3, 4, 5, 6, 0}));
+        QVERIFY(!table.isColumnHidden(7));
+
+        table.setArtworkFitMode(ArtworkFitMode::FillHorizontal, false);
+        const QString json = table.viewSettingsJson();
+        TrackTable restored;
+        restored.applyViewSettingsJson(json);
+        QCOMPARE(restored.artworkFitMode(), ArtworkFitMode::FillHorizontal);
+    }
 };
 
 QTEST_MAIN(ResponsiveColumnLayoutTest)

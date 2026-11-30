@@ -70,6 +70,11 @@ struct Artwork {
     QUuid handle;
     bool operator==(const Artwork &) const = default;
 };
+struct ReleaseSummary {
+    QString title;
+    std::optional<Reference> ref;
+    bool operator==(const ReleaseSummary &) const = default;
+};
 struct Item {
     Source source;
     SubjectKind kind = SubjectKind::Track;
@@ -78,6 +83,9 @@ struct Item {
     Fact<QVector<Rendition>> quality;
     Playability playable = Playability::Unknown;
     std::optional<Artwork> artwork;
+    std::optional<ReleaseSummary> release;
+    std::optional<int> trackNumber;
+    QString likeStatus;
 };
 
 // Sources and descriptors in the result are scoped to this live account.
@@ -138,6 +146,7 @@ struct Result {
     QVector<Item> detailItems;
     Cursor detailNext;
     std::optional<int> detailTotalCount;
+    bool detailDynamic = false;
 };
 using Reply = std::function<void(Async::Result<Result>)>;
 
@@ -155,6 +164,7 @@ struct DirectActionSelection {
     SubjectKind continuationDetailKind = SubjectKind::Playlist;
     Cursor continuationNext;
     int continuationLimit = 50;
+    bool continuationDynamic = true;
 };
 
 struct ActionSelection {

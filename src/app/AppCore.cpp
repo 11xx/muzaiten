@@ -2250,8 +2250,10 @@ void AppCore::setupMprisWiring()
         m_mpris->setPositionMs(0);
         updateMprisCapabilities();
         armPlaybackFingerprintIfNeeded(track);
+        syncExtensionPreferenceOnPlayback(track);
     });
     connect(m_player, &PlayerCore::currentTrackUpdated, this, publishMprisTrack);
+    connect(m_player, &PlayerCore::extensionTrackMetadataBackfilled, this, &AppCore::enrichExtensionTrackObservation);
     connect(m_player, &PlayerCore::playbackCleared, this, [this]() {
         m_mpris->setTrack({});
         if (m_playback) m_playback->setPlaybackFingerprintTarget({});
@@ -4940,6 +4942,9 @@ void AppCore::submitCatalogueAction(ExtensionCatalogue::ActionSelection selectio
         if (const auto *credits = std::get_if<QVector<Credit>>(&item.fields.credits)) {
             for (const auto &credit : *credits) track.artistName += credit.name + credit.join.value_or(QString());
         }
+        if (item.release) track.albumTitle = item.release->title;
+        if (item.trackNumber) track.trackNumber = *item.trackNumber;
+        if (!item.likeStatus.isEmpty()) track.extensionLikeStatus = item.likeStatus;
         if (const auto *released = std::get_if<QString>(&item.fields.released)) track.date = *released;
         if (const auto *duration = std::get_if<quint64>(&item.fields.durationMs))
             track.durationMs = static_cast<qint64>(*duration);
@@ -4954,8 +4959,9 @@ void AppCore::submitCatalogueAction(ExtensionCatalogue::ActionSelection selectio
     };
 
     if (checked->component.action == Invoke) {
+        const bool isStartRadio = checked->component.target == QLatin1String("start-radio");
         m_extensions->invokeCatalogueAction(std::move(selection), std::move(input),
-            [submitTracks, enqueue, reply, extId = selection.session.extension, connId = selection.session.connection.id](QJsonObject result) {
+            [this, submitTracks, enqueue, reply, isStartRadio, extId = selection.session.extension, connId = selection.session.connection.id](QJsonObject result) {
                 const auto queue = result.value(QStringLiteral("queue"));
                 std::optional<QueuePlacement> placement;
                 if (queue == QLatin1String("enqueue")) placement = QueuePlacement::Append;
@@ -4985,6 +4991,7 @@ void AppCore::submitCatalogueAction(ExtensionCatalogue::ActionSelection selectio
                     track.sampleRateHz = std::max(0, obj.value(QStringLiteral("sample_rate_hz")).toInt());
                     track.bitDepth = std::max(0, obj.value(QStringLiteral("bit_depth")).toInt());
                     track.channels = std::max(0, obj.value(QStringLiteral("channels")).toInt());
+                    track.extensionLikeStatus = obj.value(QStringLiteral("like_status")).toString().trimmed();
                     if (const auto art = obj.value(QStringLiteral("artwork")).toObject(); !art.isEmpty()) {
                         track.extensionArtworkRef = art.value(QStringLiteral("ref")).toString();
                         track.extensionArtworkSha256 = art.value(QStringLiteral("sha256")).toString();
@@ -4992,6 +4999,26 @@ void AppCore::submitCatalogueAction(ExtensionCatalogue::ActionSelection selectio
                         track.extensionArtworkHeight = std::max(0, art.value(QStringLiteral("h")).toInt());
                     }
                     tracks.append(std::move(track));
+                }
+                if (isStartRadio && *placement == QueuePlacement::Replace && !tracks.isEmpty()
+                    && m_player && m_playback && m_playback->hasSource()
+                    && m_playback->state() != PlaybackBackend::State::Stopped
+                    && m_player->currentTrack().path == tracks.first().path) {
+                    QVector<Track> tail;
+                    tail.reserve(std::max<qsizetype>(0, tracks.size() - 1));
+                    for (qsizetype i = 1; i < tracks.size(); ++i) tail.append(tracks.at(i));
+                    if (m_queueSession) {
+                        m_queueSession->pushQueueSnapshotToBacklog(
+                            m_queueSession->captureCurrentQueueSnapshot(QStringLiteral("radio")));
+                        m_queueSession->markQueueAsSpontaneous();
+                        m_queueSession->setPlaylistMirrorSuppressed(true);
+                    }
+                    m_player->clearKeepingCurrent();
+                    if (!tail.isEmpty()) m_player->injectTracks(tail);
+                    if (m_queueSession) m_queueSession->setPlaylistMirrorSuppressed(false);
+                    reply({{QStringLiteral("status"), ipcStatus()},
+                           {QStringLiteral("revision"), static_cast<qint64>(m_player->queueRevision())}});
+                    return;
                 }
                 submitTracks(std::move(tracks), *placement);
             });
@@ -5023,6 +5050,9 @@ void AppCore::submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelect
         if (const auto *credits = std::get_if<QVector<Credit>>(&item.fields.credits)) {
             for (const auto &credit : *credits) track.artistName += credit.name + credit.join.value_or(QString());
         }
+        if (item.release) track.albumTitle = item.release->title;
+        if (item.trackNumber) track.trackNumber = *item.trackNumber;
+        if (!item.likeStatus.isEmpty()) track.extensionLikeStatus = item.likeStatus;
         if (const auto *released = std::get_if<QString>(&item.fields.released)) track.date = *released;
         if (const auto *duration = std::get_if<quint64>(&item.fields.durationMs))
             track.durationMs = static_cast<qint64>(*duration);
@@ -5050,8 +5080,14 @@ void AppCore::submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelect
         m_queueSession->setPlaylistMirrorSuppressed(false);
         if (placement == QueuePlacement::Replace) {
             if (continuation) {
+                const bool isDynamic = continuation->isDynamic;
                 m_dynamicQueueContinuation = std::move(continuation);
-                maybeTopUpDynamicQueue(m_player ? m_player->queueIndex() : startIndex);
+                emit dynamicQueueStateChanged();
+                if (!isDynamic) {
+                    requestMoreDynamicQueueTracks();
+                } else {
+                    maybeTopUpDynamicQueue(m_player ? m_player->queueIndex() : startIndex);
+                }
             } else {
                 clearDynamicQueueContinuation();
             }
@@ -5092,6 +5128,7 @@ void AppCore::submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelect
                 c.detailKind = selection.continuationDetailKind;
                 c.nextCursor = forkedCursor;
                 c.limit = std::clamp(selection.continuationLimit, 10, 100);
+                c.isDynamic = selection.continuationDynamic;
                 cont = std::move(c);
             }
         }
@@ -5100,8 +5137,9 @@ void AppCore::submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelect
     }
 
     const auto session = selection.session;
+    const bool isStartRadio = selection.action == QLatin1String("start-radio");
     m_extensions->invokeDirectCatalogueAction(std::move(selection),
-        [submitTracks, reply, extId = session.extension, connId = session.connection.id](QJsonObject result) {
+        [this, submitTracks, reply, isStartRadio, extId = session.extension, connId = session.connection.id](QJsonObject result) {
             const auto queue = result.value(QStringLiteral("queue"));
             std::optional<QueuePlacement> placement;
             if (queue == QLatin1String("enqueue")) placement = QueuePlacement::Append;
@@ -5131,6 +5169,7 @@ void AppCore::submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelect
                 track.sampleRateHz = std::max(0, obj.value(QStringLiteral("sample_rate_hz")).toInt());
                 track.bitDepth = std::max(0, obj.value(QStringLiteral("bit_depth")).toInt());
                 track.channels = std::max(0, obj.value(QStringLiteral("channels")).toInt());
+                track.extensionLikeStatus = obj.value(QStringLiteral("like_status")).toString().trimmed();
                 if (const auto art = obj.value(QStringLiteral("artwork")).toObject(); !art.isEmpty()) {
                     track.extensionArtworkRef = art.value(QStringLiteral("ref")).toString();
                     track.extensionArtworkSha256 = art.value(QStringLiteral("sha256")).toString();
@@ -5138,6 +5177,26 @@ void AppCore::submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelect
                     track.extensionArtworkHeight = std::max(0, art.value(QStringLiteral("h")).toInt());
                 }
                 tracks.append(std::move(track));
+            }
+            if (isStartRadio && *placement == QueuePlacement::Replace && !tracks.isEmpty()
+                && m_player && m_playback && m_playback->hasSource()
+                && m_playback->state() != PlaybackBackend::State::Stopped
+                && m_player->currentTrack().path == tracks.first().path) {
+                QVector<Track> tail;
+                tail.reserve(std::max<qsizetype>(0, tracks.size() - 1));
+                for (qsizetype i = 1; i < tracks.size(); ++i) tail.append(tracks.at(i));
+                if (m_queueSession) {
+                    m_queueSession->pushQueueSnapshotToBacklog(
+                        m_queueSession->captureCurrentQueueSnapshot(QStringLiteral("radio")));
+                    m_queueSession->markQueueAsSpontaneous();
+                    m_queueSession->setPlaylistMirrorSuppressed(true);
+                }
+                m_player->clearKeepingCurrent();
+                if (!tail.isEmpty()) m_player->injectTracks(tail);
+                if (m_queueSession) m_queueSession->setPlaylistMirrorSuppressed(false);
+                reply({{QStringLiteral("status"), ipcStatus()},
+                       {QStringLiteral("revision"), static_cast<qint64>(m_player->queueRevision())}});
+                return;
             }
             submitTracks(std::move(tracks), *placement);
         });
@@ -5664,11 +5723,154 @@ QJsonObject AppCore::submitQueueTracks(const QVector<Track> &tracks, QueuePlacem
             {QStringLiteral("revision"), static_cast<qint64>(m_player->queueRevision())}};
 }
 
+bool AppCore::dynamicQueueHasMore() const
+{
+    return m_dynamicQueueContinuation && !m_dynamicQueueContinuation->nextCursor.isNull();
+}
+
+bool AppCore::dynamicQueueLoading() const
+{
+    return m_dynamicQueueContinuation && m_dynamicQueueContinuation->inFlight;
+}
+
+void AppCore::enrichExtensionTrackObservation(const Track &track)
+{
+    using namespace muzaiten::domain;
+    if (m_shutdownStarted || !m_selectedHistory || !m_catalogueOwner || !isExtensionMedia(track.path)) return;
+    const QString key = track.path + QLatin1Char('|') + track.title + QLatin1Char('|')
+        + track.artistName + QLatin1Char('|') + track.date + QLatin1Char('|')
+        + QString::number(track.durationMs);
+    if (m_enrichedExtensionObservationKeys.contains(key)) return;
+    if (m_enrichedExtensionObservationKeys.size() >= 2000) {
+        m_enrichedExtensionObservationKeys.clear();
+    }
+    m_enrichedExtensionObservationKeys.insert(key);
+    auto prepared = ExtensionHost::prepareExtensionTrackObservation(track);
+    if (!prepared) return;
+    (void)m_catalogueOwner->submit(this, CoreCommand{
+        QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(),
+        std::move(*prepared), {}}, {});
+}
+
+void AppCore::propagatePreferenceToExtension(const Track &track, const QString &recordingSubject,
+                                             const QString &preference, bool playbackCheckOnly)
+{
+    Q_UNUSED(recordingSubject);
+    if (m_shutdownStarted || !m_extensions || !isExtensionMedia(track.path)) return;
+    const auto ref = MediaRef::fromUri(track.path);
+    if (!ref || ref->extensionId.isEmpty() || ref->item.isEmpty()) return;
+    if (!m_extensions->canSendTrackFeedback(ref->extensionId)) return;
+
+    const QString extId = ref->extensionId;
+    const QString itemKey = ref->item;
+    const QString cacheKey = extId + QLatin1Char('|') + track.extensionConnectionId + QLatin1Char('|') + itemKey;
+
+    QString desiredFeedback;
+    QString desiredState;
+    if (preference == QLatin1String("like")) {
+        desiredFeedback = QStringLiteral("like");
+        desiredState = QStringLiteral("like");
+    } else if (preference == QLatin1String("dislike")) {
+        if (m_extensionsWithoutDislike.contains(extId)) {
+            desiredFeedback = QStringLiteral("clear");
+            desiredState = QStringLiteral("indifferent");
+        } else {
+            desiredFeedback = QStringLiteral("dislike");
+            desiredState = QStringLiteral("dislike");
+        }
+    } else {
+        desiredFeedback = QStringLiteral("clear");
+        desiredState = QStringLiteral("indifferent");
+    }
+
+    const QString cachedState = m_syncedServiceFeedback.value(cacheKey);
+    const QString observedState = track.extensionLikeStatus.trimmed().toLower();
+    const QString knownRemote = !cachedState.isEmpty() ? cachedState : observedState;
+
+    if (playbackCheckOnly) {
+        if (knownRemote == desiredState) return;
+        if (desiredFeedback == QLatin1String("clear") && knownRemote.isEmpty()) return;
+    }
+
+    const QPointer<AppCore> guard(this);
+    m_extensions->sendTrackFeedback(extId, itemKey, desiredFeedback,
+        [guard, extId, itemKey, cacheKey, desiredFeedback, desiredState](Async::Result<ExtensionTrackFeedbackResult> res) {
+            if (!guard || guard->m_shutdownStarted) return;
+            if (res.ok()) {
+                if (guard->m_syncedServiceFeedback.size() >= 4000) {
+                    guard->m_syncedServiceFeedback.clear();
+                }
+                guard->m_syncedServiceFeedback.insert(cacheKey, desiredState);
+                return;
+            }
+            if (desiredFeedback == QLatin1String("dislike")) {
+                const QString code = res.error.code.trimmed().toLower();
+                const QString msg = res.error.message.trimmed().toLower();
+                const bool dislikeUnsupported = code == QLatin1String("unsupported")
+                    || code == QLatin1String("unsupported_feedback")
+                    || code == QLatin1String("invalid_feedback")
+                    || code == QLatin1String("not_supported")
+                    || msg.contains(QLatin1String("dislike"));
+                if (dislikeUnsupported && guard->m_extensions) {
+                    guard->m_extensionsWithoutDislike.insert(extId);
+                    guard->m_extensions->sendTrackFeedback(extId, itemKey, QStringLiteral("clear"),
+                        [guard, cacheKey](Async::Result<ExtensionTrackFeedbackResult> clearRes) {
+                            if (guard && clearRes.ok()) {
+                                guard->m_syncedServiceFeedback.insert(cacheKey, QStringLiteral("indifferent"));
+                            }
+                        });
+                }
+            }
+        });
+}
+
+void AppCore::syncExtensionPreferenceOnPlayback(const Track &track)
+{
+    using namespace muzaiten::domain;
+    using namespace muzaiten::musicdata;
+    if (m_shutdownStarted || !m_selectedHistory || !m_extensions || !isExtensionMedia(track.path)) return;
+    const auto ref = MediaRef::fromUri(track.path);
+    if (!ref || !m_extensions->canSendTrackFeedback(ref->extensionId)) return;
+
+    const auto core = CoreStore::open(m_selectedHistory->corePath());
+    if (!core) return;
+    const auto install = core->installation();
+    if (!install || install->listener.empty()) return;
+
+    std::string recording;
+    if (track.localCatalogue && !track.localCatalogue->recording.isEmpty()) {
+        recording = track.localCatalogue->recording.toStdString();
+    } else {
+        const auto rec = core->observationIdentity(
+            ExtensionCatalogue::mediaTrackIdentity(ref->extensionId, ref->item, RecordKind::Recording));
+        if (rec && *rec && !(*rec)->empty()) recording = **rec;
+    }
+    if (recording.empty()) return;
+
+    const auto prefView = core->preferenceView(install->listener, recording);
+    if (!prefView) return;
+    if (prefView->state == PersonalState::Set && prefView->value) {
+        const QString prefStr = *prefView->value == Preference::Like
+            ? QStringLiteral("like")
+            : QStringLiteral("dislike");
+        propagatePreferenceToExtension(track, QString::fromStdString(recording), prefStr, /*playbackCheckOnly=*/true);
+    } else if (prefView->state == PersonalState::Cleared) {
+        const QString cacheKey = ref->extensionId + QLatin1Char('|') + track.extensionConnectionId + QLatin1Char('|') + ref->item;
+        const QString cached = m_syncedServiceFeedback.value(cacheKey);
+        const QString knownRemote = !cached.isEmpty() ? cached : track.extensionLikeStatus.trimmed().toLower();
+        if (knownRemote == QLatin1String("like") || knownRemote == QLatin1String("dislike")) {
+            propagatePreferenceToExtension(track, QString::fromStdString(recording),
+                                           QStringLiteral("clear"), /*playbackCheckOnly=*/true);
+        }
+    }
+}
+
 void AppCore::clearDynamicQueueContinuation()
 {
     if (!m_dynamicQueueContinuation) return;
     if (m_extensions) m_extensions->closeCatalogue(m_dynamicQueueOwner);
     m_dynamicQueueContinuation.reset();
+    emit dynamicQueueStateChanged();
 }
 
 void AppCore::maybeTopUpDynamicQueue(int currentIndex)
@@ -5691,6 +5893,7 @@ void AppCore::requestMoreDynamicQueueTracks()
     auto &cont = *m_dynamicQueueContinuation;
     if (cont.inFlight || cont.nextCursor.isNull()) return;
     cont.inFlight = true;
+    emit dynamicQueueStateChanged();
 
     Query query;
     if (cont.detailRef) {
@@ -5742,6 +5945,9 @@ void AppCore::requestMoreDynamicQueueTracks()
                 if (const auto *credits = std::get_if<QVector<Credit>>(&item.fields.credits)) {
                     for (const auto &credit : *credits) track.artistName += credit.name + credit.join.value_or(QString());
                 }
+                if (item.release) track.albumTitle = item.release->title;
+                if (item.trackNumber) track.trackNumber = *item.trackNumber;
+                if (!item.likeStatus.isEmpty()) track.extensionLikeStatus = item.likeStatus;
                 if (const auto *released = std::get_if<QString>(&item.fields.released)) track.date = *released;
                 if (const auto *duration = std::get_if<quint64>(&item.fields.durationMs))
                     track.durationMs = static_cast<qint64>(*duration);
@@ -5755,13 +5961,22 @@ void AppCore::requestMoreDynamicQueueTracks()
                 tracks.append(std::move(track));
             }
             live.nextCursor = nextCursor;
+            const bool shouldAutoChain = !live.isDynamic && !nextCursor.isNull()
+                && !tracks.isEmpty() && (++live.autoPagesFetched < 40);
             if (nextCursor.isNull()) {
                 guard->clearDynamicQueueContinuation();
+            } else {
+                emit guard->dynamicQueueStateChanged();
             }
             if (!tracks.isEmpty() && guard->m_player && guard->m_queueSession) {
                 guard->m_queueSession->setPlaylistMirrorSuppressed(true);
                 guard->m_player->appendTracks(tracks);
                 guard->m_queueSession->setPlaylistMirrorSuppressed(false);
+            }
+            if (shouldAutoChain) {
+                QMetaObject::invokeMethod(guard, [guard]() {
+                    if (guard && !guard->m_shutdownStarted) guard->requestMoreDynamicQueueTracks();
+                }, Qt::QueuedConnection);
             }
         });
 }
@@ -5787,8 +6002,11 @@ void AppCore::editPortableAnnotation(const Track &track, QString recording, cons
         return reject(QStringLiteral("Select an accepted Core recording"));
     const bool isRating = preference.isEmpty();
     m_ratingSyncService->editPersonalAnnotation(recording, preference, rating, {},
-        [this, reply, reject, recording, isRating, rating, preference](QString id, QString error) {
+        [this, reply, reject, track, recording, isRating, rating, preference](QString id, QString error) {
             if (!error.isEmpty()) return reject(error);
+            if (!isRating) {
+                propagatePreferenceToExtension(track, recording, preference, /*playbackCheckOnly=*/false);
+            }
             const auto value = isRating ? (rating < 0 ? QJsonValue(QJsonValue::Null) : QJsonValue(rating))
                 : (preference == QLatin1String("clear") ? QJsonValue(QJsonValue::Null) : QJsonValue(preference));
             const QJsonObject receipt{{QStringLiteral("id"), id},

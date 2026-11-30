@@ -9,6 +9,7 @@
 
 #include <optional>
 
+class DenseTableDelegate;
 class LibraryReader;
 class LibraryWriter;
 class QAction;
@@ -58,6 +59,8 @@ private:
     QStringList effectiveScopeIds() const;
     QString destinationName(const QString &destinationId) const;
     std::optional<ListenHistoryStore::HistoryRow> selectedHistoryRow() const;
+    void setHoveredRow(int row);
+    void updateHoverFromCursor();
 
     LibraryReader *m_reader = nullptr;
     LibraryWriter *m_writer = nullptr;
@@ -66,6 +69,8 @@ private:
     QHash<QString, int> m_sentCounts;
     QAbstractTableModel *m_model = nullptr;
     QTableView *m_view = nullptr;
+    DenseTableDelegate *m_delegate = nullptr;
+    int m_hoveredRow = -1;
     ResponsiveColumnLayout *m_columnLayout = nullptr;
     QLabel *m_summary = nullptr;
     QPushButton *m_destinationButton = nullptr;

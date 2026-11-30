@@ -14,6 +14,7 @@
 #include <QLineEdit>
 #include <QLabel>
 #include <QMenu>
+#include <QPushButton>
 #include <QScrollBar>
 #include <QSignalSpy>
 #include <QTableView>
@@ -101,7 +102,7 @@ private slots:
                 visible.push_back(logical);
             }
         }
-        QCOMPARE(visible, (QVector<int>{4, 8, 1, 5, 6, 2}));
+        QCOMPARE(visible, (QVector<int>{4, 8, 9, 1, 5, 6, 2}));
     }
 
     void fullScreenDefaultsUseScreenshotProportions()
@@ -750,6 +751,52 @@ private slots:
         // so it must not build its own inline search bar.
         QueueTable table(QueueTablePreset::Sidebar);
         QVERIFY(table.findChild<QLineEdit *>() == nullptr);
+    }
+
+    void sidebarArtColumnIsSecondAndLoadMoreFooterAnd18PxWork()
+    {
+        QueueTable sidebar(QueueTablePreset::Sidebar);
+        auto *sidebarView = sidebar.findChild<QTableView *>();
+        QVERIFY(sidebarView != nullptr);
+        QVector<int> sidebarVisible;
+        for (int v = 0; v < sidebarView->horizontalHeader()->count(); ++v) {
+            const int logical = sidebarView->horizontalHeader()->logicalIndex(v);
+            if (!sidebarView->isColumnHidden(logical)) sidebarVisible.push_back(logical);
+        }
+        QCOMPARE(sidebarVisible, (QVector<int>{0, 9, 1, 3}));
+
+        QueueTable full(QueueTablePreset::FullScreen);
+        auto *fullView = full.findChild<QTableView *>();
+        QVERIFY(fullView != nullptr);
+        QCOMPARE(fullView->verticalHeader()->minimumSectionSize(), 18);
+        fullView->verticalHeader()->setDefaultSectionSize(18);
+        full.setArtworkFitMode(ArtworkFitMode::FillCell, false);
+        const QString saved = full.viewSettingsJson();
+
+        QueueTable restored(QueueTablePreset::FullScreen);
+        restored.applyViewSettingsJson(saved);
+        auto *restoredView = restored.findChild<QTableView *>();
+        QVERIFY(restoredView != nullptr);
+        QCOMPARE(restoredView->verticalHeader()->defaultSectionSize(), 18);
+        QCOMPARE(restored.artworkFitMode(), ArtworkFitMode::FillCell);
+
+        auto *footer = full.findChild<QWidget *>(QStringLiteral("QueueLoadMoreFooter"));
+        auto *btn = full.findChild<QPushButton *>(QStringLiteral("QueueLoadMoreButton"));
+        QVERIFY(footer != nullptr);
+        QVERIFY(btn != nullptr);
+        QVERIFY(footer->isHidden());
+
+        full.setLoadMoreState(true, false);
+        QVERIFY(!footer->isHidden());
+        QVERIFY(btn->isEnabled());
+        QSignalSpy loadMoreSpy(&full, &QueueTable::loadMoreRequested);
+        btn->click();
+        QCOMPARE(loadMoreSpy.count(), 1);
+
+        full.setLoadMoreState(true, true);
+        QVERIFY(!btn->isEnabled());
+        full.setLoadMoreState(false, false);
+        QVERIFY(footer->isHidden());
     }
 };
 

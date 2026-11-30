@@ -87,12 +87,28 @@ QueueScreen::QueueScreen(QWidget *parent)
     connect(m_table, &QueueTable::trackLibraryRequested, this, &QueueScreen::trackLibraryRequested);
     connect(m_table, &QueueTable::viewSettingsChanged, this, &QueueScreen::viewSettingsChanged);
     connect(m_table, &QueueTable::annotationRetryRequested, this, &QueueScreen::annotationRetryRequested);
+    connect(m_table, &QueueTable::loadMoreRequested, this, &QueueScreen::loadMoreRequested);
     connect(m_table, &QueueTable::nearBottomReached, this, &QueueScreen::nearBottomReached);
 }
 
 void QueueScreen::setQueueStore(QueueStore *store)
 {
     m_table->setQueueStore(store);
+}
+
+void QueueScreen::setArtworkCache(ArtworkCache *cache)
+{
+    m_table->setArtworkCache(cache);
+}
+
+void QueueScreen::setExtensionArtworkFetcher(std::function<void(const Track &, std::function<void(QImage)>)> fetcher)
+{
+    m_table->setExtensionArtworkFetcher(std::move(fetcher));
+}
+
+void QueueScreen::setLoadMoreState(bool hasMore, bool loading)
+{
+    m_table->setLoadMoreState(hasMore, loading);
 }
 
 void QueueScreen::setPickReasonResolver(std::function<QString(const QString &)> resolver)

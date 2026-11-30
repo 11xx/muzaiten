@@ -285,6 +285,7 @@ private slots:
     void radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted();
     void dsdTakeoverAcceptanceRevalidatesPathBeforeCommit();
     void patchExtensionIdentityPreservesServiceArtworkAndBackfillsDuration();
+    void extensionStreamResolveBackfillsMetadataAndDoesNotEmitOnRatingEdits();
 
 private:
     // A natural end as the backend reports it: the preloaded row takes over
@@ -3822,6 +3823,69 @@ void PlayerCoreTest::patchExtensionIdentityPreservesServiceArtworkAndBackfillsDu
     QCOMPARE(m_core->currentTrack().durationMs, 215000LL);
     QCOMPARE(m_core->queue().at(0).durationMs, 215000LL);
     QCOMPARE(m_backend->playedUrls.size(), playsBefore);
+
+    m_core->setMediaResolver(nullptr);
+}
+
+void PlayerCoreTest::extensionStreamResolveBackfillsMetadataAndDoesNotEmitOnRatingEdits()
+{
+    class BackfillMediaResolver final : public MediaResolver {
+    public:
+        Async::RequestId resolve(const Track &track, ResolvePurpose, Done done) override
+        {
+            Async::Result<PlayableSource> result;
+            result.status = Async::Status::Ok;
+            PlayableSource src;
+            src.url = QUrl(QStringLiteral("file:///tmp/backfill-stream.opus"));
+            src.extensionId = QStringLiteral("org.muzaiten.ytm");
+            src.mediaPath = track.path;
+            src.queueOccurrenceId = track.queueOccurrenceId;
+            src.connectionId = track.extensionConnectionId;
+            src.metadata.durationMs = 204000;
+            src.metadata.album = QStringLiteral("Backfilled Album");
+            src.metadata.date = QStringLiteral("2024");
+            src.metadata.artist = QStringLiteral("Resolved Artist");
+            src.metadata.trackNumber = 3;
+            src.metadata.likeStatus = QStringLiteral("like");
+            result.value = std::move(src);
+            done(result);
+            return ++m_req;
+        }
+        void cancel(Async::RequestId) override {}
+        bool sourceIsCurrent(const PlayableSource &) const override { return true; }
+    private:
+        Async::RequestId m_req = 0;
+    };
+
+    BackfillMediaResolver resolver;
+    m_core->setMediaResolver(&resolver);
+    QSignalSpy backfillSpy(m_core.get(), &PlayerCore::extensionTrackMetadataBackfilled);
+
+    Track ext;
+    ext.path = MediaRef{QStringLiteral("org.muzaiten.ytm"), QStringLiteral("vid-bf-1")}.toUri();
+    ext.title = QStringLiteral("Sparse Track");
+    ext.artistName = QStringLiteral("Initial Artist");
+    ext.extensionConnectionId = QStringLiteral("conn-1");
+
+    m_core->resetQueue({ext, ext});
+    m_core->playAt(0);
+
+    QCOMPARE(m_core->currentTrack().albumTitle, QStringLiteral("Backfilled Album"));
+    QCOMPARE(m_core->currentTrack().date, QStringLiteral("2024"));
+    QCOMPARE(m_core->currentTrack().durationMs, 204000LL);
+    QCOMPARE(m_core->currentTrack().trackNumber, 3);
+    QCOMPARE(m_core->currentTrack().extensionLikeStatus, QStringLiteral("like"));
+    // Existing artistName should be preserved (only missing fields are backfilled).
+    QCOMPARE(m_core->currentTrack().artistName, QStringLiteral("Initial Artist"));
+    // Both matching queue rows received the backfilled facts.
+    QCOMPARE(m_core->queue().at(0).albumTitle, QStringLiteral("Backfilled Album"));
+    QCOMPARE(m_core->queue().at(1).date, QStringLiteral("2024"));
+    QCOMPARE(backfillSpy.count(), 1);
+
+    // Rating edits must NOT emit extensionTrackMetadataBackfilled.
+    m_core->updateTrackRating(ext.path, 80, true, false);
+    m_core->applyRatingSync(ext.path, 100);
+    QCOMPARE(backfillSpy.count(), 1);
 
     m_core->setMediaResolver(nullptr);
 }

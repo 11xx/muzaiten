@@ -1,5 +1,9 @@
 #pragma once
 
+#include <QHash>
+#include <QImage>
+#include <QPixmap>
+#include <QPointer>
 #include <QSet>
 #include <QVector>
 #include <QPersistentModelIndex>
@@ -12,6 +16,7 @@
 #include "ui/NavigableTableView.h"
 #include "ui/TrackTableRowStyle.h"
 
+class ArtworkCache;
 class QEvent;
 class QMenu;
 class QMouseEvent;
@@ -30,6 +35,10 @@ public:
     explicit TrackTable(QWidget *parent = nullptr);
 
     void setTracks(const QVector<Track> &tracks);
+    void setArtworkCache(ArtworkCache *cache);
+    void setExtensionArtworkFetcher(std::function<void(const Track &, std::function<void(QImage)>)> fetcher);
+    void setArtworkFitMode(ArtworkFitMode mode, bool emitChanged = false);
+    ArtworkFitMode artworkFitMode() const;
     void setChrome(TrackTableChrome chrome);
     TrackTableChrome chrome() const { return m_chrome; }
     void setRowStyle(const TrackTableRowStyle &style);
@@ -104,10 +113,23 @@ private:
     void setCurrentTrackMarked(bool marked);
     void setHoveredRow(int row);
     void updateHoverFromCursor();
+    QPixmap coverForRow(int row, const Track &track);
+    void onArtworkReady(const QString &token, const QImage &image, quint64 generation);
+    void onArtworkMissing(const QString &token, quint64 generation);
+    void onExtensionCoverStored(const QString &mediaPath, const QString &refKey);
 
     QPersistentModelIndex m_hoverRatingIndex;
     QSet<QString> m_markedTrackPaths;
     std::function<std::optional<bool>(const Track &, const QString &)> m_trackFlagResolver;
+    std::function<void(const Track &, std::function<void(QImage)>)> m_extensionArtworkFetcher;
+    QPointer<ArtworkCache> m_artworkCache;
+    QHash<QString, QPixmap> m_localCoverCache;
+    QSet<QString> m_pendingArtTokens;
+    QSet<QString> m_missingArtTokens;
+    QHash<QString, QVector<int>> m_artTokenRows;
+    quint64 m_artGeneration = 0;
+    int m_lastSortColumn = 0;
+    Qt::SortOrder m_lastSortOrder = Qt::AscendingOrder;
     ResponsiveColumnLayout *m_columnLayout = nullptr;
     int m_hoveredRow = -1;
     bool m_queueIsPlaylistSourced = false;

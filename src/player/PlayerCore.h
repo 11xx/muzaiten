@@ -253,6 +253,9 @@ signals:
     // The current track object changed in place (metadata/rating refresh);
     // update displays without resetting playback position or scrobble state.
     void currentTrackUpdated(const Track &track);
+    // Newly resolved or observed stream metadata backfilled missing fields on
+    // an extension track; observers may persist the enriched facts to Core.
+    void extensionTrackMetadataBackfilled(const Track &track);
     // The playing track reached its natural end (backend-finished or gapless
     // advance). Telemetry-only: observers must not drive transport from it —
     // auto-advance is already handled internally. Covers both the

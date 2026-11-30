@@ -318,6 +318,10 @@ public:
     void submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelection selection,
                                      std::function<void(QJsonObject)> reply);
     void requestMoreDynamicQueueTracks();
+    bool dynamicQueueHasMore() const;
+    bool dynamicQueueLoading() const;
+    void propagatePreferenceToExtension(const Track &track, const QString &recordingSubject,
+                                        const QString &preference, bool playbackCheckOnly = false);
     const StoreGeneration &stores() const { return m_stores; }
     QString playlistDatabasePath() const;
     QString featuresPath() const;
@@ -382,6 +386,7 @@ signals:
     // A destination switched itself off after repeated delivery failures.
     void scrobbleDestinationDisabled(QString destinationId, QString message);
     void radioLoadingChanged(bool loading);
+    void dynamicQueueStateChanged();
     void featureIndexMaintenanceFinished();
 
 public slots:
@@ -614,6 +619,8 @@ private:
                                           quint64 durationMs, const QByteArray &rawFingerprint);
     void clearDynamicQueueContinuation();
     void maybeTopUpDynamicQueue(int currentIndex);
+    void enrichExtensionTrackObservation(const Track &track);
+    void syncExtensionPreferenceOnPlayback(const Track &track);
 
     struct DynamicQueueContinuation {
         QString extensionId;
@@ -623,11 +630,16 @@ private:
         ExtensionCatalogue::SubjectKind detailKind = ExtensionCatalogue::SubjectKind::Playlist;
         ExtensionCatalogue::Cursor nextCursor;
         int limit = 50;
+        bool isDynamic = true;
+        int autoPagesFetched = 0;
         bool inFlight = false;
     };
     QObject m_dynamicQueueOwner;
     std::optional<DynamicQueueContinuation> m_dynamicQueueContinuation;
     bool m_settingDynamicQueue = false;
+    QSet<QString> m_enrichedExtensionObservationKeys;
+    QHash<QString, QString> m_syncedServiceFeedback;
+    QSet<QString> m_extensionsWithoutDislike;
     // Declared after the stores it watches, so its connections close first and
     // a store's own close remains the one that removes the WAL.
     std::unique_ptr<WalCheckpointer>   m_walCheckpointer;
