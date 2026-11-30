@@ -13,6 +13,7 @@
 #include <QAbstractItemModel>
 #include <QApplication>
 #include <QBrush>
+#include <QCheckBox>
 #include <QHeaderView>
 #include <QLineEdit>
 #include <QLabel>
@@ -792,14 +793,56 @@ private slots:
         full.setLoadMoreState(true, false);
         QVERIFY(!footer->isHidden());
         QVERIFY(btn->isEnabled());
+        QCOMPARE(btn->text(), QStringLiteral("Load more tracks"));
         QSignalSpy loadMoreSpy(&full, &QueueTable::loadMoreRequested);
         btn->click();
         QCOMPARE(loadMoreSpy.count(), 1);
 
         full.setLoadMoreState(true, true);
         QVERIFY(!btn->isEnabled());
+        QCOMPARE(btn->text(), QStringLiteral("Loading more tracks..."));
+
+        full.setLoadMoreState(true, false, true);
+        QVERIFY(!footer->isHidden());
+        QVERIFY(btn->isEnabled());
+        QCOMPARE(btn->text(), QStringLiteral("Generate more tracks"));
+
+        full.setLoadMoreState(true, true, true);
+        QVERIFY(!btn->isEnabled());
+        QCOMPARE(btn->text(), QStringLiteral("Generating more tracks..."));
+
         full.setLoadMoreState(false, false);
         QVERIFY(footer->isHidden());
+    }
+
+    void autoplayCheckboxTogglesAndSyncsWithoutLoop()
+    {
+        for (const QueueTablePreset preset : {QueueTablePreset::FullScreen, QueueTablePreset::Sidebar}) {
+            QueueTable table(preset);
+            auto *bar = table.findChild<QWidget *>(QStringLiteral("QueueAutoplayBar"));
+            auto *check = table.findChild<QCheckBox *>(QStringLiteral("QueueAutoplayCheckBox"));
+            QVERIFY(bar != nullptr);
+            QVERIFY(check != nullptr);
+            QVERIFY(!bar->isHidden());
+            QVERIFY(!table.autoplayEnabled());
+            QVERIFY(!check->isChecked());
+
+            QSignalSpy toggleSpy(&table, &QueueTable::autoplayToggled);
+            check->click();
+            QCOMPARE(toggleSpy.count(), 1);
+            QCOMPARE(toggleSpy.last().first().toBool(), true);
+            QVERIFY(table.autoplayEnabled());
+
+            check->click();
+            QCOMPARE(toggleSpy.count(), 2);
+            QCOMPARE(toggleSpy.last().first().toBool(), false);
+            QVERIFY(!table.autoplayEnabled());
+
+            table.setAutoplayEnabled(true);
+            QVERIFY(table.autoplayEnabled());
+            QVERIFY(check->isChecked());
+            QCOMPARE(toggleSpy.count(), 2);
+        }
     }
 
     void isoDateNormalizationAndDateColumnsInQueueAndTrackTables()

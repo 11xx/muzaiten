@@ -132,6 +132,8 @@ public:
     bool radioLoading() const { return m_snapshot.radioLoading; }
     bool dynamicQueueHasMore() const { return m_snapshot.dynamicQueueHasMore; }
     bool dynamicQueueLoading() const { return m_snapshot.dynamicQueueLoading; }
+    bool dynamicQueueIsGenerated() const { return m_snapshot.dynamicQueueIsGenerated; }
+    bool queueAutoplay() const { return m_snapshot.queueAutoplay; }
     PlaybackProfile activePlaybackProfile() const { return m_snapshot.playbackProfile; }
     enum class LastFmApplicationFallback {
         None,
@@ -266,6 +268,7 @@ signals:
     void notice(QString message, int timeoutMs);
     void radioLoadingChanged(bool loading);
     void dynamicQueueStateChanged(bool hasMore, bool loading);
+    void queueAutoplayChanged(bool enabled);
     void showWindowRequested(); void releaseWindowRequested(quint64 showGeneration); void quitRequested();
 private:
     void sendCatalogue(QUuid route, quint64 serial, std::function<void(ExtensionHost &)> work);

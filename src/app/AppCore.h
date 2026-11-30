@@ -199,7 +199,7 @@ public:
     // An already playing first seed is kept in place without restarting; another
     // seed starts immediately. Recommendation preparation and queue extension
     // follow asynchronously. Returns false when any path is not in the library.
-    bool startRadio(const QStringList &seedPaths);
+    bool startRadio(const QStringList &seedPaths, bool preserveQueueHistory = false);
     bool startRadio(const QString &seedPath);
 
     // How a start whose preparation outlives the call ended. Canceled: a later
@@ -320,6 +320,9 @@ public:
     void requestMoreDynamicQueueTracks();
     bool dynamicQueueHasMore() const;
     bool dynamicQueueLoading() const;
+    bool dynamicQueueIsGenerated() const;
+    bool queueAutoplay() const { return m_queueAutoplay; }
+    void setQueueAutoplay(bool enabled);
     void propagatePreferenceToExtension(const Track &track, const QString &recordingSubject,
                                         const QString &preference, bool playbackCheckOnly = false);
     const StoreGeneration &stores() const { return m_stores; }
@@ -387,6 +390,7 @@ signals:
     void scrobbleDestinationDisabled(QString destinationId, QString message);
     void radioLoadingChanged(bool loading);
     void dynamicQueueStateChanged();
+    void queueAutoplayChanged(bool enabled);
     void featureIndexMaintenanceFinished();
 
 public slots:
@@ -637,6 +641,7 @@ private:
     QObject m_dynamicQueueOwner;
     std::optional<DynamicQueueContinuation> m_dynamicQueueContinuation;
     bool m_settingDynamicQueue = false;
+    bool m_queueAutoplay = false;
     QSet<QString> m_enrichedExtensionObservationKeys;
     QHash<QString, QString> m_syncedServiceFeedback;
     QSet<QString> m_extensionsWithoutDislike;

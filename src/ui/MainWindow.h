@@ -325,11 +325,14 @@ private:
     void openQueuePlaylistDiffDialog();
     void pushTracksToRemotePlaylist(const QString &suggestedTitle, const QVector<Track> &tracks);
     void startExtensionRadioFromTrack(const QString &extensionId, const Track &seedTrack);
+    void startExtensionRadioFromTrackImpl(const QString &extensionId, const Track &seedTrack, bool appendOnly);
     void tuneActiveExtensionRadio(const QString &chipId);
     void loadMoreExtensionRadio();
     void dismissActiveExtensionRadio();
     void updateQueueLoadMoreState();
     void requestMoreQueueTracks();
+    void setQueueAutoplay(bool enabled, bool fromUi);
+    void maybeAutoplayQueueTopUp();
     void fetchExtensionTrackThumbnail(const Track &track, std::function<void(QImage)> done);
     QHash<QString, std::pair<int, QString>> lookupExtensionTrackRatings(const QStringList &mediaPaths) const;
     void sendExtensionTrackFeedback(const QString &extensionId, const QString &itemKey, const QString &feedback);
@@ -447,6 +450,9 @@ private:
     };
     std::optional<ActiveExtensionRadio> m_activeExtensionRadio;
     bool m_settingExtensionRadioQueue = false;
+    bool m_queueAutoplay = false;
+    bool m_autoplayTopUpInFlight = false;
+    QString m_autoplayLastSeedKey;
     QPointer<QWidget> m_preCatalogueFocus;
     MainView m_preCatalogueView = MainView::LibraryPanels;
     QSplitter *m_rootSplitter = nullptr;

@@ -1582,6 +1582,7 @@ private slots:
             const int detailVpH = view.m_detailScroll->viewport()->height();
             QVERIFY(view.m_detailTable != nullptr);
             QVERIFY(!view.findChild<QFrame *>(u"catalogueDetailSelectionBar"_s));
+            QVERIFY(view.shouldAutoPaginateDetail());
             QVERIFY(view.m_detailLoadMoreBtn != nullptr);
             QVERIFY(!view.m_detailLoadMoreBtn->isVisible());
             QVERIFY(view.m_detailFooterWidget != nullptr && view.m_detailFooterWidget->isVisible());
@@ -1709,7 +1710,7 @@ private slots:
             maybeShot(u"detail_album_scrolled"_s);
         }
 
-        // 9. Dynamic Mix detail: manual Load more tracks button stays visible.
+        // 9. Dynamic Mix detail: never auto-paginates; manual Generate more tracks button stays visible.
         {
             Item mixRoot = makePlaylistItem(2, u"My Supermix"_s);
             QVector<Item> mixTracks;
@@ -1721,10 +1722,40 @@ private slots:
             view.controls();
             QTest::qWait(30);
 
+            QVERIFY(!view.shouldAutoPaginateDetail());
+            QVERIFY(view.m_detailFooterWidget && view.m_detailFooterWidget->isVisible());
+            QVERIFY(view.m_detailLoadMoreBtn && view.m_detailLoadMoreBtn->isVisible());
+            QCOMPARE(view.m_detailLoadMoreBtn->text(), u"Generate more tracks"_s);
+            maybeShot(u"detail_dynamic_mix"_s);
+        }
+
+        // 9b. Unknown-total playlist and short non-scrollable finite playlist: keep manual Load more tracks visible without runaway auto-fill.
+        {
+            Item unknownTotalRoot = makePlaylistItem(3, u"Saved Mix"_s);
+            QVector<Item> savedTracks;
+            for (int i = 0; i < 25; ++i) savedTracks.append(makeTrackItem(i + 1, u"Saved Song"_s));
+            Presentation pres;
+            pres.mode = Presentation::Mode::Layout;
+            view.m_stack->setCurrentWidget(view.m_detail);
+            view.displayDetail(4, unknownTotalRoot, pres, savedTracks, QUuid::createUuid(), std::nullopt, false, false);
+            view.controls();
+            QTest::qWait(30);
+
+            QVERIFY(!view.shouldAutoPaginateDetail());
             QVERIFY(view.m_detailFooterWidget && view.m_detailFooterWidget->isVisible());
             QVERIFY(view.m_detailLoadMoreBtn && view.m_detailLoadMoreBtn->isVisible());
             QCOMPARE(view.m_detailLoadMoreBtn->text(), u"Load more tracks"_s);
-            maybeShot(u"detail_dynamic_mix"_s);
+
+            QVector<Item> shortFiniteTracks;
+            for (int i = 0; i < 5; ++i) shortFiniteTracks.append(makeTrackItem(i + 1, u"Short Page"_s));
+            view.displayDetail(5, unknownTotalRoot, pres, shortFiniteTracks, QUuid::createUuid(), 120, false, false);
+            view.controls();
+            QTest::qWait(30);
+
+            QVERIFY(view.shouldAutoPaginateDetail());
+            QCOMPARE(view.m_detailTable->verticalScrollBar()->maximum(), 0);
+            QVERIFY(view.m_detailLoadMoreBtn && view.m_detailLoadMoreBtn->isVisible());
+            QCOMPARE(view.m_detailLoadMoreBtn->text(), u"Load more tracks"_s);
         }
 
         // 10. Full multi-shelf Artist page: subscriber subtitle, bio, Songs table + Albums/Singles carousels + Go-to menu.
@@ -1795,7 +1826,7 @@ private slots:
             appendShelf(u"Singles & EPs"_s, Component::Kind::Grid, makeRows(11, 4));
 
             view.m_stack->setCurrentWidget(view.m_detail);
-            view.displayDetail(4, artistRoot, pres, shelfItems, {}, std::nullopt, false, false);
+            view.displayDetail(6, artistRoot, pres, shelfItems, {}, std::nullopt, false, false);
             view.controls();
             QTest::qWait(30);
 

@@ -786,8 +786,12 @@ void CoreClient::acceptSnapshot(PlayerSnapshot snapshot)
     if (old.radioActive != current.radioActive) emit m_player->radioActiveChanged(current.radioActive);
     if (old.radioLoading != current.radioLoading) emit radioLoadingChanged(current.radioLoading);
     if (old.dynamicQueueHasMore != current.dynamicQueueHasMore
-        || old.dynamicQueueLoading != current.dynamicQueueLoading) {
+        || old.dynamicQueueLoading != current.dynamicQueueLoading
+        || old.dynamicQueueIsGenerated != current.dynamicQueueIsGenerated) {
         emit dynamicQueueStateChanged(current.dynamicQueueHasMore, current.dynamicQueueLoading);
+    }
+    if (old.queueAutoplay != current.queueAutoplay) {
+        emit queueAutoplayChanged(current.queueAutoplay);
     }
     if (old.stopAfter.mode != current.stopAfter.mode || old.stopAfter.remainingMs != current.stopAfter.remainingMs
         || old.stopAfter.remainingCompletions != current.stopAfter.remainingCompletions) emit m_player->stopAfterChanged();

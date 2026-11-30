@@ -602,6 +602,8 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     });
 
     m_queueSession = new QueueSession(*m_player, *m_database, *m_playlistDb, *m_state, this, !scanner);
+    m_queueAutoplay = m_state != nullptr
+        && m_state->setting(QStringLiteral("queue.autoplay"), QStringLiteral("0")) == QStringLiteral("1");
     connect(m_queueSession, &QueueSession::failed, this, [this](const QString &error) { emit notice(error, 10000); });
     m_playbackStateKeeper = new PlaybackStateKeeper(*m_player, *m_playback, *m_database,
                                                    *m_state, *m_queueSession, this);
@@ -2278,6 +2280,9 @@ void AppCore::setupMprisWiring()
         m_listenBrainzHub->playbackStateChanged(playing);
         QMetaObject::invokeMethod(m_lastFmScrobbler, "playbackStateChanged", Qt::QueuedConnection, Q_ARG(bool, playing));
         updateMprisCapabilities();
+        if (playing && m_player) {
+            maybeTopUpDynamicQueue(m_player->queueIndex());
+        }
     });
     connect(m_playback, &PlaybackBackend::positionChanged, this, [this]() {
         m_mpris->setPositionMs(std::max<qint64>(0, m_playback->position()));
@@ -3513,10 +3518,10 @@ void AppCore::finishRadioShuffleSession(ShuffleRadioInputs inputs)
 
 bool AppCore::startRadio(const QString &seedPath)
 {
-    return startRadio(QStringList{seedPath});
+    return startRadio(QStringList{seedPath}, false);
 }
 
-bool AppCore::startRadio(const QStringList &requestedSeedPaths)
+bool AppCore::startRadio(const QStringList &requestedSeedPaths, bool preserveQueueHistory)
 {
     if (m_database == nullptr || m_player == nullptr) {
         return false;
@@ -3577,10 +3582,12 @@ bool AppCore::startRadio(const QStringList &requestedSeedPaths)
         && m_playback != nullptr && m_playback->hasSource()
         && m_playback->state() != PlaybackBackend::State::Stopped;
     if (seedAlreadyPlaying) {
-        // Starting radio from the audible track is a queue-mode migration, not
-        // a new play. Keep the backend and timeline untouched while replacing
-        // the old queue tail with the radio tail that is about to arrive.
-        m_player->clearKeepingCurrent();
+        if (!preserveQueueHistory) {
+            // Starting radio from the audible track is a queue-mode migration, not
+            // a new play. Keep the backend and timeline untouched while replacing
+            // the old queue tail with the radio tail that is about to arrive.
+            m_player->clearKeepingCurrent();
+        }
     } else {
         m_player->clearAll();
         m_player->appendAndPlay(seed);
@@ -5820,6 +5827,26 @@ bool AppCore::dynamicQueueLoading() const
     return m_dynamicQueueContinuation && m_dynamicQueueContinuation->inFlight;
 }
 
+bool AppCore::dynamicQueueIsGenerated() const
+{
+    return m_dynamicQueueContinuation
+        && m_dynamicQueueContinuation->isDynamic
+        && m_dynamicQueueContinuation->detailRef.has_value();
+}
+
+void AppCore::setQueueAutoplay(bool enabled)
+{
+    if (m_queueAutoplay == enabled) return;
+    m_queueAutoplay = enabled;
+    if (m_state) {
+        m_state->setSetting(QStringLiteral("queue.autoplay"), enabled ? QStringLiteral("1") : QStringLiteral("0"));
+    }
+    emit queueAutoplayChanged(m_queueAutoplay);
+    if (m_queueAutoplay && m_player) {
+        maybeTopUpDynamicQueue(m_player->queueIndex());
+    }
+}
+
 void AppCore::enrichExtensionTrackObservation(const Track &track)
 {
     using namespace muzaiten::domain;
@@ -5968,7 +5995,11 @@ void AppCore::maybeTopUpDynamicQueue(int currentIndex)
         clearDynamicQueueContinuation();
         return;
     }
-    if (currentIndex >= 0 && (size - 1 - currentIndex) <= 5) {
+    if (!m_dynamicQueueContinuation->isDynamic) return;
+    if (!m_queueAutoplay) return;
+    if (m_playback && m_playback->state() != PlaybackBackend::State::Playing) return;
+    if (m_player->repeatMode() != RepeatMode::Off) return;
+    if (currentIndex >= 0 && (size - 1 - currentIndex) <= 2) {
         requestMoreDynamicQueueTracks();
     }
 }
@@ -6057,6 +6088,29 @@ void AppCore::requestMoreDynamicQueueTracks()
                     track.extensionArtworkHeight = item.artwork->height.value_or(0);
                 }
                 tracks.append(std::move(track));
+            }
+            if (res.detailDynamic) {
+                live.isDynamic = true;
+            }
+            if (live.isDynamic && guard->m_player && !tracks.isEmpty()) {
+                QSet<QString> existingPaths;
+                const auto &q = guard->m_player->queue();
+                const int startTail = std::max(0, static_cast<int>(q.size()) - 200);
+                for (int i = startTail; i < q.size(); ++i) {
+                    existingPaths.insert(q.at(i).path);
+                }
+                QVector<Track> deduped;
+                deduped.reserve(tracks.size());
+                for (Track &t : tracks) {
+                    if (!existingPaths.contains(t.path)) {
+                        existingPaths.insert(t.path);
+                        deduped.append(std::move(t));
+                    }
+                }
+                tracks = std::move(deduped);
+                if (tracks.isEmpty()) {
+                    nextCursor = {};
+                }
             }
             live.nextCursor = nextCursor;
             const bool shouldAutoChain = !live.isDynamic && !nextCursor.isNull()

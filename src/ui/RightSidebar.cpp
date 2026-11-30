@@ -73,6 +73,7 @@ RightSidebar::RightSidebar(QWidget *parent)
     connect(m_queueTable, &QueueTable::viewSettingsChanged, this, &RightSidebar::viewSettingsChanged);
     connect(m_queueTable, &QueueTable::annotationRetryRequested, this, &RightSidebar::annotationRetryRequested);
     connect(m_queueTable, &QueueTable::loadMoreRequested, this, &RightSidebar::loadMoreRequested);
+    connect(m_queueTable, &QueueTable::autoplayToggled, this, &RightSidebar::autoplayToggled);
     connect(m_queueTable, &QueueTable::openExtensionAlbumRequested, this, &RightSidebar::openExtensionAlbumRequested);
     connect(m_queueTable, &QueueTable::openExtensionArtistRequested, this, &RightSidebar::openExtensionArtistRequested);
 
@@ -127,9 +128,14 @@ void RightSidebar::setExtensionArtworkFetcher(std::function<void(const Track &, 
     m_queueTable->setExtensionArtworkFetcher(std::move(fetcher));
 }
 
-void RightSidebar::setLoadMoreState(bool hasMore, bool loading)
+void RightSidebar::setLoadMoreState(bool hasMore, bool loading, bool dynamicFeed)
 {
-    m_queueTable->setLoadMoreState(hasMore, loading);
+    m_queueTable->setLoadMoreState(hasMore, loading, dynamicFeed);
+}
+
+void RightSidebar::setAutoplayEnabled(bool enabled)
+{
+    m_queueTable->setAutoplayEnabled(enabled);
 }
 
 void RightSidebar::setPickReasonResolver(std::function<QString(const QString &)> resolver)

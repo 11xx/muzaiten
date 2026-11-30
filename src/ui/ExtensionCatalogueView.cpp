@@ -1029,9 +1029,9 @@ ExtensionCatalogueView::ExtensionCatalogueView(CoreClient *client, ArtworkCache 
         });
     }
     connect(m_detailScroll->verticalScrollBar(), &QScrollBar::valueChanged, this, [this](int value) {
-        if (m_detailDynamic || m_detailLoadingMore || m_detailNext.isNull() || m_stack->currentWidget() != m_detail) return;
+        if (!shouldAutoPaginateDetail() || m_detailLoadingMore || m_stack->currentWidget() != m_detail) return;
         const auto *bar = m_detailScroll->verticalScrollBar();
-        if (bar->maximum() > 0 && value >= bar->maximum() - 220) {
+        if (bar->maximum() > 0 && value > 0 && value >= bar->maximum() - 220) {
             loadMoreDetailTracks();
         }
     });
@@ -2852,17 +2852,6 @@ void ExtensionCatalogueView::displayDetail(quint64 serial, const Item &item, con
         }
         appendDetailTrackRows(detailItems);
         updateDetailFooter();
-        if (!m_detailDynamic && !m_detailNext.isNull() && !m_detailLoadingMore && !m_detailLoadFailed) {
-            QTimer::singleShot(60, this, [this] {
-                if (!m_detailTable || m_detailDynamic || m_detailLoadingMore || m_detailLoadFailed
-                    || m_detailNext.isNull() || m_stack->currentWidget() != m_detail) {
-                    return;
-                }
-                if (m_detailTable->verticalScrollBar()->maximum() == 0) {
-                    loadMoreDetailTracks();
-                }
-            });
-        }
         return;
     }
 
@@ -3415,9 +3404,14 @@ void ExtensionCatalogueView::buildDetailTrackSection(const QVector<Item> &initia
     });
     table->setSmoothScrollingEnabled(false);
 
-    if (!m_detailDynamic) {
-        connect(table, &CatalogueTrackTable::nearBottomReached, this, &ExtensionCatalogueView::loadMoreDetailTracks);
-    }
+    connect(table, &CatalogueTrackTable::nearBottomReached, this, [this] {
+        if (shouldAutoPaginateDetail()) {
+            loadMoreDetailTracks();
+        }
+    });
+    connect(table->verticalScrollBar(), &QScrollBar::rangeChanged, this, [this](int, int) {
+        updateDetailFooter();
+    });
     connect(table->verticalScrollBar(), &QScrollBar::valueChanged, this, [this](int value) {
         touchInteraction();
         const bool fromDriver = m_detailUnifiedScroller && m_detailUnifiedScroller->isApplyingStep();
@@ -3501,18 +3495,17 @@ void ExtensionCatalogueView::buildDetailTrackSection(const QVector<Item> &initia
 
     appendDetailTrackRows(initialItems);
     updateDetailFooter();
+}
 
-    if (!m_detailDynamic && !m_detailNext.isNull() && !m_detailLoadingMore && !m_detailLoadFailed) {
-        QTimer::singleShot(60, this, [this] {
-            if (!m_detailTable || m_detailDynamic || m_detailLoadingMore || m_detailLoadFailed
-                || m_detailNext.isNull() || m_stack->currentWidget() != m_detail) {
-                return;
-            }
-            if (m_detailTable->verticalScrollBar()->maximum() == 0) {
-                loadMoreDetailTracks();
-            }
-        });
+bool ExtensionCatalogueView::shouldAutoPaginateDetail() const
+{
+    if (m_detailDynamic || m_detailNext.isNull() || m_detailLoadFailed) {
+        return false;
     }
+    if (!m_detailTotalCount || *m_detailTotalCount <= 0) {
+        return false;
+    }
+    return static_cast<int>(m_detailItems.size()) < *m_detailTotalCount;
 }
 
 void ExtensionCatalogueView::appendDetailTrackRows(const QVector<Item> &chunk)
@@ -3557,9 +3550,13 @@ void ExtensionCatalogueView::updateDetailFooter()
 
     if (!m_detailFooterWidget || !m_detailCountLabel || !m_detailLoadMoreBtn) return;
 
-    if (!m_detailDynamic) {
-        // Finite albums and playlists paginate automatically on scroll; hide the footer when complete.
-        if (!hasMore && !m_detailLoadingMore && !m_detailLoadFailed) {
+    if (!m_detailDynamic && m_detailTotalCount && *m_detailTotalCount > 0) {
+        const bool remainingFinite = hasMore && shown < *m_detailTotalCount;
+        // Finite albums and playlists with a known count auto-load on scroll once scrollable;
+        // hide the footer when complete. When all currently loaded rows already fit on screen
+        // with no scrollbar yet (e.g. compact rows on a large display), keep the manual Load
+        // more button visible instead of auto-paginating in a background loop.
+        if (!remainingFinite && !m_detailLoadingMore && !(m_detailLoadFailed && hasMore)) {
             m_detailFooterWidget->hide();
             return;
         }
@@ -3573,22 +3570,32 @@ void ExtensionCatalogueView::updateDetailFooter()
             m_detailLoadMoreBtn->setEnabled(true);
             m_detailLoadMoreBtn->show();
         } else {
-            if (m_detailTotalCount && *m_detailTotalCount > shown) {
-                m_detailCountLabel->setText(u"Showing %1 of %2 tracks"_s.arg(shown).arg(*m_detailTotalCount));
-            } else {
-                m_detailCountLabel->setText(u"Showing %1+ tracks"_s.arg(shown));
-            }
-            m_detailLoadMoreBtn->hide();
+            m_detailCountLabel->setText(u"Showing %1 of %2 tracks"_s.arg(shown).arg(*m_detailTotalCount));
+            const bool scrollable = m_detailTable && m_detailTable->verticalScrollBar()
+                && m_detailTable->verticalScrollBar()->maximum() > 0;
+            m_detailLoadMoreBtn->setText(u"Load more tracks"_s);
+            m_detailLoadMoreBtn->setEnabled(true);
+            m_detailLoadMoreBtn->setVisible(!scrollable);
         }
         return;
     }
 
-    // Dynamic feeds (such as radio mixes) keep explicit manual pagination.
-    if (!hasMore && !m_detailLoadingMore) {
+    // Dynamic feeds (radio mixes, saved mixes, Liked Music) and unknown-size playlists
+    // never auto-paginate; they always use explicit manual generation/loading.
+    if (!hasMore && !m_detailLoadingMore && !m_detailLoadFailed) {
         m_detailFooterWidget->hide();
         return;
     }
     m_detailFooterWidget->show();
+    if (m_detailLoadFailed && hasMore) {
+        m_detailCountLabel->setText(m_detailDynamic
+            ? u"Could not generate more tracks."_s
+            : u"Could not load more tracks."_s);
+        m_detailLoadMoreBtn->setText(u"Retry"_s);
+        m_detailLoadMoreBtn->setEnabled(true);
+        m_detailLoadMoreBtn->show();
+        return;
+    }
     if (hasMore) {
         m_detailCountLabel->setText(u"Showing %1+ tracks"_s.arg(shown));
     } else {
@@ -3596,7 +3603,11 @@ void ExtensionCatalogueView::updateDetailFooter()
     }
     m_detailLoadMoreBtn->setVisible(hasMore || m_detailLoadingMore);
     m_detailLoadMoreBtn->setEnabled(hasMore && !m_detailLoadingMore);
-    m_detailLoadMoreBtn->setText(m_detailLoadingMore ? u"Loading more…"_s : u"Load more tracks"_s);
+    if (m_detailDynamic) {
+        m_detailLoadMoreBtn->setText(m_detailLoadingMore ? u"Generating more…"_s : u"Generate more tracks"_s);
+    } else {
+        m_detailLoadMoreBtn->setText(m_detailLoadingMore ? u"Loading more…"_s : u"Load more tracks"_s);
+    }
 }
 
 void ExtensionCatalogueView::triggerDetailTrackPlay(int row)
@@ -3628,7 +3639,7 @@ void ExtensionCatalogueView::triggerDetailTrackPlay(int row)
         sel.continuationDetailKind = m_detailRoot->kind;
         sel.continuationNext = m_detailNext;
         sel.continuationLimit = 50;
-        sel.continuationDynamic = m_detailDynamic;
+        sel.continuationDynamic = m_detailDynamic || !m_detailTotalCount.has_value();
     }
     emit directActionRequested(std::move(sel), itemTitle(m_detailItems.at(row)));
 }

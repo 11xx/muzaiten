@@ -31,6 +31,7 @@
 #include <QAction>
 #include <QApplication>
 #include <QActionGroup>
+#include <QCheckBox>
 #include <QClipboard>
 #include <QDataStream>
 #include <QFileInfo>
@@ -756,8 +757,24 @@ QueueTable::QueueTable(QueueTablePreset preset, QWidget *parent)
     connect(m_loadMoreButton, &QPushButton::clicked, this, &QueueTable::loadMoreRequested);
     footerLayout->addWidget(m_loadMoreButton, 1);
     m_loadMoreFooter->setVisible(false);
-    applyLoadMoreFooterStyle();
     layout->addWidget(m_loadMoreFooter);
+
+    m_autoplayBar = new QWidget(this);
+    m_autoplayBar->setObjectName(QStringLiteral("QueueAutoplayBar"));
+    auto *autoplayLayout = new QHBoxLayout(m_autoplayBar);
+    autoplayLayout->setContentsMargins(8, 3, 8, 3);
+    autoplayLayout->setSpacing(6);
+    m_autoplayCheck = new QCheckBox(QStringLiteral("Autoplay"), m_autoplayBar);
+    m_autoplayCheck->setObjectName(QStringLiteral("QueueAutoplayCheckBox"));
+    m_autoplayCheck->setCursor(Qt::PointingHandCursor);
+    m_autoplayCheck->setToolTip(QStringLiteral(
+        "Automatically add similar tracks when playback nears the end of the queue"));
+    connect(m_autoplayCheck, &QCheckBox::toggled, this, &QueueTable::autoplayToggled);
+    autoplayLayout->addWidget(m_autoplayCheck);
+    autoplayLayout->addStretch(1);
+    layout->addWidget(m_autoplayBar);
+
+    applyLoadMoreFooterStyle();
 
     if (preset == QueueTablePreset::FullScreen) {
         m_search = new PanelSearchBar(this);
@@ -938,31 +955,58 @@ ArtworkFitMode QueueTable::artworkFitMode() const
     return static_cast<const QueueItemDelegate *>(m_itemDelegate)->artworkFitMode();
 }
 
-void QueueTable::setLoadMoreState(bool hasMore, bool loading)
+void QueueTable::setLoadMoreState(bool hasMore, bool loading, bool dynamicFeed)
 {
     if (!m_loadMoreFooter || !m_loadMoreButton) return;
     m_loadMoreFooter->setVisible(hasMore);
     m_loadMoreButton->setEnabled(!loading);
-    m_loadMoreButton->setText(loading
-        ? QStringLiteral("Loading more tracks...")
-        : QStringLiteral("Load more tracks"));
+    if (dynamicFeed) {
+        m_loadMoreButton->setText(loading
+            ? QStringLiteral("Generating more tracks...")
+            : QStringLiteral("Generate more tracks"));
+    } else {
+        m_loadMoreButton->setText(loading
+            ? QStringLiteral("Loading more tracks...")
+            : QStringLiteral("Load more tracks"));
+    }
+}
+
+void QueueTable::setAutoplayEnabled(bool enabled)
+{
+    if (!m_autoplayCheck || m_autoplayCheck->isChecked() == enabled) return;
+    const QSignalBlocker blocker(m_autoplayCheck);
+    m_autoplayCheck->setChecked(enabled);
+}
+
+bool QueueTable::autoplayEnabled() const
+{
+    return m_autoplayCheck != nullptr && m_autoplayCheck->isChecked();
 }
 
 void QueueTable::applyLoadMoreFooterStyle()
 {
-    if (!m_loadMoreFooter || !m_loadMoreButton) return;
     const QPalette pal = palette();
     const QColor border = pal.color(QPalette::Mid);
     const QColor text = pal.color(QPalette::Text);
     const QColor hover = pal.color(QPalette::AlternateBase);
-    m_loadMoreFooter->setStyleSheet(QStringLiteral(
-        "#QueueLoadMoreFooter { border-top: 1px solid rgba(%1,%2,%3,70); }"
-        "#QueueLoadMoreButton { padding: 4px 10px; border-radius: 4px; color: rgba(%4,%5,%6,210); font-size: 12px; }"
-        "#QueueLoadMoreButton:hover { background: rgba(%7,%8,%9,180); }"
-        "#QueueLoadMoreButton:disabled { color: rgba(%4,%5,%6,115); }")
-        .arg(border.red()).arg(border.green()).arg(border.blue())
-        .arg(text.red()).arg(text.green()).arg(text.blue())
-        .arg(hover.red()).arg(hover.green()).arg(hover.blue()));
+    if (m_loadMoreFooter && m_loadMoreButton) {
+        m_loadMoreFooter->setStyleSheet(QStringLiteral(
+            "#QueueLoadMoreFooter { border-top: 1px solid rgba(%1,%2,%3,70); }"
+            "#QueueLoadMoreButton { padding: 4px 10px; border-radius: 4px; color: rgba(%4,%5,%6,210); font-size: 12px; }"
+            "#QueueLoadMoreButton:hover { background: rgba(%7,%8,%9,180); }"
+            "#QueueLoadMoreButton:disabled { color: rgba(%4,%5,%6,115); }")
+            .arg(border.red()).arg(border.green()).arg(border.blue())
+            .arg(text.red()).arg(text.green()).arg(text.blue())
+            .arg(hover.red()).arg(hover.green()).arg(hover.blue()));
+    }
+    if (m_autoplayBar && m_autoplayCheck) {
+        m_autoplayBar->setStyleSheet(QStringLiteral(
+            "#QueueAutoplayBar { border-top: 1px solid rgba(%1,%2,%3,55); }"
+            "#QueueAutoplayCheckBox { color: rgba(%4,%5,%6,185); font-size: 11px; spacing: 5px; }"
+            "#QueueAutoplayCheckBox:hover { color: rgba(%4,%5,%6,240); }")
+            .arg(border.red()).arg(border.green()).arg(border.blue())
+            .arg(text.red()).arg(text.green()).arg(text.blue()));
+    }
 }
 
 QPixmap QueueTable::coverForRow(int row, const Track &track)

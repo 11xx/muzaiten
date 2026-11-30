@@ -206,6 +206,7 @@ private:
                              bool detail, int singleSourceIndex = -1);
     void buildDetailTrackSection(const QVector<ExtensionCatalogue::Item> &initialItems);
     void appendDetailTrackRows(const QVector<ExtensionCatalogue::Item> &chunk);
+    bool shouldAutoPaginateDetail() const;
     void updateDetailFooter();
     bool hasCatalogueAction(const QString &actionId) const;
     void clearPage();

@@ -90,6 +90,7 @@ QueueScreen::QueueScreen(QWidget *parent)
     connect(m_table, &QueueTable::viewSettingsChanged, this, &QueueScreen::viewSettingsChanged);
     connect(m_table, &QueueTable::annotationRetryRequested, this, &QueueScreen::annotationRetryRequested);
     connect(m_table, &QueueTable::loadMoreRequested, this, &QueueScreen::loadMoreRequested);
+    connect(m_table, &QueueTable::autoplayToggled, this, &QueueScreen::autoplayToggled);
     connect(m_table, &QueueTable::nearBottomReached, this, &QueueScreen::nearBottomReached);
 }
 
@@ -108,9 +109,14 @@ void QueueScreen::setExtensionArtworkFetcher(std::function<void(const Track &, s
     m_table->setExtensionArtworkFetcher(std::move(fetcher));
 }
 
-void QueueScreen::setLoadMoreState(bool hasMore, bool loading)
+void QueueScreen::setLoadMoreState(bool hasMore, bool loading, bool dynamicFeed)
 {
-    m_table->setLoadMoreState(hasMore, loading);
+    m_table->setLoadMoreState(hasMore, loading, dynamicFeed);
+}
+
+void QueueScreen::setAutoplayEnabled(bool enabled)
+{
+    m_table->setAutoplayEnabled(enabled);
 }
 
 void QueueScreen::setPickReasonResolver(std::function<QString(const QString &)> resolver)

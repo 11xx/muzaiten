@@ -32,7 +32,8 @@ public:
     void setQueueStore(QueueStore *store);
     void setArtworkCache(ArtworkCache *cache);
     void setExtensionArtworkFetcher(std::function<void(const Track &, std::function<void(QImage)>)> fetcher);
-    void setLoadMoreState(bool hasMore, bool loading = false);
+    void setLoadMoreState(bool hasMore, bool loading = false, bool dynamicFeed = false);
+    void setAutoplayEnabled(bool enabled);
     void setPickReasonResolver(std::function<QString(const QString &)> resolver);
     void setTrackFlagResolver(std::function<std::optional<bool>(const Track &, const QString &)> resolver);
     void setAnnotationLoadError(const Async::Error &error, bool refreshFailed);
@@ -90,6 +91,7 @@ signals:
     void viewSettingsChanged();
     void annotationRetryRequested();
     void loadMoreRequested();
+    void autoplayToggled(bool enabled);
     void nearBottomReached();
 
 private:

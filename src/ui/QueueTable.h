@@ -23,6 +23,7 @@
 class ArtworkCache;
 class QueueStore;
 class QAbstractTableModel;
+class QCheckBox;
 class QLabel;
 class QLineEdit;
 class QMenu;
@@ -50,7 +51,9 @@ public:
     void setExtensionArtworkFetcher(std::function<void(const Track &, std::function<void(QImage)>)> fetcher);
     void setArtworkFitMode(ArtworkFitMode mode, bool emitChanged = false);
     ArtworkFitMode artworkFitMode() const;
-    void setLoadMoreState(bool hasMore, bool loading = false);
+    void setLoadMoreState(bool hasMore, bool loading = false, bool dynamicFeed = false);
+    void setAutoplayEnabled(bool enabled);
+    bool autoplayEnabled() const;
     void setPickReasonResolver(std::function<QString(const QString &)> resolver);
     void setTrackFlagResolver(std::function<std::optional<bool>(const Track &, const QString &)> resolver);
     void setAnnotationLoadError(const Async::Error &error, bool refreshFailed);
@@ -124,6 +127,7 @@ signals:
     void viewSettingsChanged();
     void annotationRetryRequested();
     void loadMoreRequested();
+    void autoplayToggled(bool enabled);
     void nearBottomReached();
 
 protected:
@@ -163,6 +167,8 @@ private:
     quint64 m_artGeneration = 0;
     QWidget *m_loadMoreFooter = nullptr;
     QPushButton *m_loadMoreButton = nullptr;
+    QWidget *m_autoplayBar = nullptr;
+    QCheckBox *m_autoplayCheck = nullptr;
     Async::Revision m_dragRevision = 0;
     QVector<RowRef> m_dragRows;
     KeyBindingMap m_keyBindings;

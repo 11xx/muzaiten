@@ -685,7 +685,12 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
     for (auto *table : m_rightSidebar->findChildren<QueueTable *>()) {
         connect(table, &QueueTable::personalMenuRequested, m_ratingSyncController, &RatingSyncController::appendTrackPersonalMenu);
     }
+    m_queueAutoplay = m_state->setting(QStringLiteral("queue.autoplay"), QStringLiteral("0")) == QStringLiteral("1");
+    m_rightSidebar->setAutoplayEnabled(m_queueAutoplay);
     connect(m_rightSidebar, &RightSidebar::loadMoreRequested, this, &MainWindow::requestMoreQueueTracks);
+    connect(m_rightSidebar, &RightSidebar::autoplayToggled, this, [this](bool enabled) {
+        setQueueAutoplay(enabled, /*fromUi=*/true);
+    });
     connect(m_rightSidebar, &RightSidebar::openExtensionAlbumRequested, this,
             [this](const QString &extensionId, const QString &albumKey, const QString &albumTitle) {
         openExtensionItemDetail(extensionId, ExtensionCatalogue::SubjectKind::Release, albumKey, albumTitle);
@@ -696,6 +701,9 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
     });
     connect(m_core, &CoreClient::dynamicQueueStateChanged, this, [this](bool, bool) {
         updateQueueLoadMoreState();
+    });
+    connect(m_core, &CoreClient::queueAutoplayChanged, this, [this](bool enabled) {
+        setQueueAutoplay(enabled, /*fromUi=*/false);
     });
     // Frontend snapshots and queued actions keep runtime objects out of views.
     connect(m_queueSnapshotStore, &QueueSnapshotStore::sourceChanged, this, &MainWindow::refreshQueueSourceDependentUi);
@@ -710,6 +718,8 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
         if (!m_settingExtensionRadioQueue && m_activeExtensionRadio) {
             dismissActiveExtensionRadio();
         }
+        m_autoplayLastSeedKey.clear();
+        m_autoplayTopUpInFlight = false;
         syncQueueState();
     });
     connect(m_player, &PlayerClient::queueTracksChanged, this, &MainWindow::patchQueueRows);
@@ -1535,6 +1545,9 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
         // back), so the button offers a pause.
         m_playerBar->setPlaying(state == PlaybackBackend::State::Playing
                                 || state == PlaybackBackend::State::Buffering);
+        if (state == PlaybackBackend::State::Playing) {
+            maybeAutoplayQueueTopUp();
+        }
     });
     connect(m_playback, &BackendClient::errorOccurred, this, [this](const QString &error) {
         if (!error.isEmpty()) statusBar()->showMessage(QStringLiteral("Playback error: %1").arg(error), 10000);
@@ -2505,6 +2518,10 @@ QueueScreen *MainWindow::ensureQueueScreen()
 
     connect(m_queueScreen, &QueueScreen::queueCommandRequested, this, [this](CoreCommand command) { m_core->post(std::move(command)); });
     connect(m_queueScreen, &QueueScreen::loadMoreRequested, this, &MainWindow::requestMoreQueueTracks);
+    m_queueScreen->setAutoplayEnabled(m_queueAutoplay);
+    connect(m_queueScreen, &QueueScreen::autoplayToggled, this, [this](bool enabled) {
+        setQueueAutoplay(enabled, /*fromUi=*/true);
+    });
     updateQueueLoadMoreState();
     connect(m_queueScreen, &QueueScreen::queueTrackActivated, this, [this](int index) {
         playQueueIndex(index, /*notifyScrobbler=*/true, /*startPaused=*/false, /*explicitJump=*/true);
@@ -4308,6 +4325,11 @@ void MainWindow::refreshExtensionQueueCapabilities()
 
 void MainWindow::startExtensionRadioFromTrack(const QString &extensionId, const Track &seedTrack)
 {
+    startExtensionRadioFromTrackImpl(extensionId, seedTrack, /*appendOnly=*/false);
+}
+
+void MainWindow::startExtensionRadioFromTrackImpl(const QString &extensionId, const Track &seedTrack, bool appendOnly)
+{
     ExtensionRadioSeed seed;
     if (const auto ref = MediaRef::fromUri(seedTrack.path); ref && ref->extensionId == extensionId) {
         seed.kind = QStringLiteral("item");
@@ -4319,18 +4341,25 @@ void MainWindow::startExtensionRadioFromTrack(const QString &extensionId, const 
         seed.album = seedTrack.albumTitle;
         seed.durationMs = seedTrack.durationMs;
     }
-    statusBar()->showMessage(QStringLiteral("Starting extension radio..."), 3000);
+    if (!appendOnly) {
+        statusBar()->showMessage(QStringLiteral("Starting extension radio..."), 3000);
+    }
     const QString seedPath = seedTrack.path;
     QPointer<MainWindow> guard(this);
-    m_core->post([guard, extensionId, seed, seedPath](AppCore &core) {
+    m_core->post([guard, extensionId, seed, seedPath, appendOnly](AppCore &core) {
         core.extensionHost()->startExtensionRadio(extensionId, seed, {},
-            [guard, extensionId, seedPath](Async::Result<ExtensionRadioPage> result) {
-                QMetaObject::invokeMethod(guard, [guard, extensionId, seedPath, result = std::move(result)]() mutable {
+            [guard, extensionId, seedPath, appendOnly](Async::Result<ExtensionRadioPage> result) {
+                QMetaObject::invokeMethod(guard, [guard, extensionId, seedPath, appendOnly, result = std::move(result)]() mutable {
                     if (!guard) return;
+                    if (appendOnly) {
+                        guard->m_autoplayTopUpInFlight = false;
+                    }
                     if (!result.ok() || result.value->tracks.isEmpty()) {
-                        guard->statusBar()->showMessage(result.error.message.isEmpty()
-                            ? QStringLiteral("Extension radio returned no tracks")
-                            : result.error.message, 5000);
+                        if (!appendOnly) {
+                            guard->statusBar()->showMessage(result.error.message.isEmpty()
+                                ? QStringLiteral("Extension radio returned no tracks")
+                                : result.error.message, 5000);
+                        }
                         return;
                     }
                     const auto &page = *result.value;
@@ -4346,38 +4375,56 @@ void MainWindow::startExtensionRadioFromTrack(const QString &extensionId, const 
                         && snap.hasSource
                         && snap.state != PlaybackBackend::State::Stopped
                         && snap.currentTrack.path == seedPath;
-                    if (keepPlaying) {
+                    if (keepPlaying || appendOnly) {
                         QVector<Track> tail;
                         tail.reserve(page.tracks.size());
+                        QSet<QString> recentPaths;
+                        if (appendOnly) {
+                            const int startTail = std::max(0, static_cast<int>(snap.queue.tracks.size()) - 50);
+                            for (int i = startTail; i < snap.queue.tracks.size(); ++i) {
+                                recentPaths.insert(snap.queue.tracks.at(i).path);
+                            }
+                        }
                         bool strippedLeadingSeed = false;
                         for (const Track &t : page.tracks) {
                             if (!strippedLeadingSeed && t.path == seedPath) {
                                 strippedLeadingSeed = true;
                                 continue;
                             }
+                            if (appendOnly && recentPaths.contains(t.path)) {
+                                continue;
+                            }
                             tail.append(t);
                         }
-                        guard->m_core->post([tail = std::move(tail)](AppCore &core) {
-                            if (core.queueSession()) {
-                                core.queueSession()->pushQueueSnapshotToBacklog(
-                                    core.queueSession()->captureCurrentQueueSnapshot(QStringLiteral("radio")));
-                                core.queueSession()->markQueueAsSpontaneous();
-                                core.queueSession()->setPlaylistMirrorSuppressed(true);
+                        guard->m_core->post([tail = std::move(tail), appendOnly](AppCore &c) {
+                            if (c.queueSession()) {
+                                if (!appendOnly) {
+                                    c.queueSession()->pushQueueSnapshotToBacklog(
+                                        c.queueSession()->captureCurrentQueueSnapshot(QStringLiteral("radio")));
+                                }
+                                c.queueSession()->markQueueAsSpontaneous();
+                                c.queueSession()->setPlaylistMirrorSuppressed(true);
                             }
-                            if (core.player()) {
-                                core.player()->clearKeepingCurrent();
+                            if (c.player()) {
+                                if (!appendOnly) {
+                                    c.player()->clearKeepingCurrent();
+                                }
                                 if (!tail.isEmpty()) {
-                                    core.player()->injectTracks(tail);
+                                    c.player()->injectTracks(tail);
                                 }
                             }
-                            if (core.queueSession()) {
-                                core.queueSession()->setPlaylistMirrorSuppressed(false);
+                            if (c.queueSession()) {
+                                c.queueSession()->setPlaylistMirrorSuppressed(false);
                             }
                         });
                         guard->updateQueueLoadMoreState();
-                        guard->statusBar()->showMessage(page.title.isEmpty()
-                            ? QStringLiteral("Started extension radio (%1 upcoming tracks)").arg(tail.size())
-                            : QStringLiteral("%1 (%2 upcoming tracks)").arg(page.title).arg(tail.size()), 4000);
+                        if (!tail.isEmpty()) {
+                            guard->statusBar()->showMessage(appendOnly
+                                ? QStringLiteral("Autoplay added %1 upcoming tracks").arg(tail.size())
+                                : (page.title.isEmpty()
+                                    ? QStringLiteral("Started extension radio (%1 upcoming tracks)").arg(tail.size())
+                                    : QStringLiteral("%1 (%2 upcoming tracks)").arg(page.title).arg(tail.size())), 4000);
+                        }
                         return;
                     }
                     QScopedValueRollback settingRadio(guard->m_settingExtensionRadioQueue, true);
@@ -4494,11 +4541,12 @@ void MainWindow::updateQueueLoadMoreState()
     const bool radioLoading = m_activeExtensionRadio && m_activeExtensionRadio->loadingMore;
     const bool hasMore = radioHasMore || snap.dynamicQueueHasMore;
     const bool loading = radioLoading || snap.dynamicQueueLoading;
+    const bool dynamicFeed = radioHasMore || snap.dynamicQueueIsGenerated;
     if (m_rightSidebar != nullptr) {
-        m_rightSidebar->setLoadMoreState(hasMore, loading);
+        m_rightSidebar->setLoadMoreState(hasMore, loading, dynamicFeed);
     }
     if (m_queueScreen != nullptr) {
-        m_queueScreen->setLoadMoreState(hasMore, loading);
+        m_queueScreen->setLoadMoreState(hasMore, loading, dynamicFeed);
     }
 }
 
@@ -4511,6 +4559,72 @@ void MainWindow::requestMoreQueueTracks()
     if (m_core) {
         m_core->post([](AppCore &core) { core.requestMoreDynamicQueueTracks(); });
     }
+}
+
+void MainWindow::setQueueAutoplay(bool enabled, bool fromUi)
+{
+    const bool changed = (m_queueAutoplay != enabled);
+    m_queueAutoplay = enabled;
+    if (m_rightSidebar != nullptr) {
+        m_rightSidebar->setAutoplayEnabled(enabled);
+    }
+    if (m_queueScreen != nullptr) {
+        m_queueScreen->setAutoplayEnabled(enabled);
+    }
+    if (fromUi && m_core) {
+        m_core->post([enabled](AppCore &core) { core.setQueueAutoplay(enabled); });
+    }
+    if (enabled && (changed || fromUi)) {
+        maybeAutoplayQueueTopUp();
+    }
+}
+
+void MainWindow::maybeAutoplayQueueTopUp()
+{
+    if (!m_queueAutoplay || !m_core || !m_player) return;
+    const auto snap = m_core->snapshot();
+    if (snap.state != PlaybackBackend::State::Playing) return;
+    if (snap.repeatMode != RepeatMode::Off) return;
+    const int total = static_cast<int>(snap.queue.tracks.size());
+    const int index = snap.queue.currentIndex;
+    if (index < 0 || index >= total) return;
+
+    if (m_activeExtensionRadio) {
+        if (!m_activeExtensionRadio->nextCursor.isEmpty() && !m_activeExtensionRadio->loadingMore
+            && (total - 1 - index) <= 2) {
+            loadMoreExtensionRadio();
+        }
+        return;
+    }
+    if (snap.dynamicQueueHasMore || snap.radioActive || snap.radioLoading || m_autoplayTopUpInFlight) {
+        return;
+    }
+    if (index != total - 1) {
+        return;
+    }
+
+    const Track &current = snap.queue.tracks.at(index);
+    if (current.path.isEmpty()) return;
+    const QString seedKey = QString::number(snap.queue.revision) + QLatin1Char('|') + current.path;
+    if (seedKey == m_autoplayLastSeedKey) return;
+    m_autoplayLastSeedKey = seedKey;
+
+    if (const auto ref = MediaRef::fromUri(current.path)) {
+        const bool canRadio = std::ranges::any_of(m_extensions, [&](const ExtensionStatus &ext) {
+            return ext.id == ref->extensionId && extensionCanInvokeActions(ext.state)
+                && ext.granted.contains(QStringLiteral("radio"));
+        });
+        if (canRadio) {
+            m_autoplayTopUpInFlight = true;
+            startExtensionRadioFromTrackImpl(ref->extensionId, current, /*appendOnly=*/true);
+        }
+        return;
+    }
+
+    const QString path = current.path;
+    m_core->post([path](AppCore &core) {
+        core.startRadio(QStringList{path}, /*preserveQueueHistory=*/true);
+    });
 }
 
 void MainWindow::fetchExtensionTrackThumbnail(const Track &track, std::function<void(QImage)> done)
@@ -6677,13 +6791,7 @@ void MainWindow::onPlayerIndexChanged(int index, bool userInitiated)
             ensureQueueScreen()->followCurrentPlaying();
         }
     }
-    if (m_activeExtensionRadio && !m_activeExtensionRadio->nextCursor.isEmpty()
-        && !m_activeExtensionRadio->loadingMore) {
-        const int total = static_cast<int>(m_player->queue().size());
-        if (index >= 0 && total > 0 && (total - 1 - index) <= 5) {
-            loadMoreExtensionRadio();
-        }
-    }
+    maybeAutoplayQueueTopUp();
     scheduleQueueStateSave();
 }
 
