@@ -3041,6 +3041,10 @@ Async::RequestId ExtensionHost::invokeAction(const QString &id, const QString &a
                         track.bitDepth = std::max(0, object.value(QStringLiteral("bit_depth")).toInt());
                         track.channels = std::max(0, object.value(QStringLiteral("channels")).toInt());
                         track.extensionConnectionId = connId;
+                        const QString albumKey = plainText(object.value(QStringLiteral("album_key")).toString());
+                        if (!albumKey.isEmpty() && albumKey.size() <= 512) track.extensionAlbumKey = albumKey;
+                        const QString artistKey = plainText(object.value(QStringLiteral("artist_key")).toString());
+                        if (!artistKey.isEmpty() && artistKey.size() <= 512) track.extensionArtistKey = artistKey;
                         if (const auto art = object.value(QStringLiteral("artwork")).toObject(); !art.isEmpty()) {
                             track.extensionArtworkRef = art.value(QStringLiteral("ref")).toString();
                             track.extensionArtworkSha256 = art.value(QStringLiteral("sha256")).toString();
@@ -3092,6 +3096,10 @@ bool parseExtensionTrackObject(const QString &extensionId, const QJsonObject &ob
         || likeStatus == QLatin1String("indifferent")) {
         out.extensionLikeStatus = likeStatus;
     }
+    const QString albumKey = plainText(object.value(QStringLiteral("album_key")).toString());
+    if (!albumKey.isEmpty() && albumKey.size() <= 512) out.extensionAlbumKey = albumKey;
+    const QString artistKey = plainText(object.value(QStringLiteral("artist_key")).toString());
+    if (!artistKey.isEmpty() && artistKey.size() <= 512) out.extensionArtistKey = artistKey;
     return true;
 }
 

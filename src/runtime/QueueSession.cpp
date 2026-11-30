@@ -240,6 +240,8 @@ QJsonObject trackToJson(const Track &track)
     if (!track.extensionArtworkSha256.isEmpty()) root.insert(QStringLiteral("extensionArtworkSha256"), track.extensionArtworkSha256);
     if (track.extensionArtworkWidth > 0) root.insert(QStringLiteral("extensionArtworkWidth"), track.extensionArtworkWidth);
     if (track.extensionArtworkHeight > 0) root.insert(QStringLiteral("extensionArtworkHeight"), track.extensionArtworkHeight);
+    if (!track.extensionAlbumKey.isEmpty()) root.insert(QStringLiteral("extensionAlbumKey"), track.extensionAlbumKey);
+    if (!track.extensionArtistKey.isEmpty()) root.insert(QStringLiteral("extensionArtistKey"), track.extensionArtistKey);
     if (!track.sourceAttribution.isEmpty()) root.insert(QStringLiteral("sourceAttribution"), track.sourceAttribution);
     return root;
 }
@@ -281,6 +283,8 @@ Track trackFromJson(const QJsonObject &root)
     track.extensionArtworkSha256 = root.value(QStringLiteral("extensionArtworkSha256")).toString();
     track.extensionArtworkWidth = root.value(QStringLiteral("extensionArtworkWidth")).toInt();
     track.extensionArtworkHeight = root.value(QStringLiteral("extensionArtworkHeight")).toInt();
+    track.extensionAlbumKey = root.value(QStringLiteral("extensionAlbumKey")).toString();
+    track.extensionArtistKey = root.value(QStringLiteral("extensionArtistKey")).toString();
     track.sourceAttribution = root.value(QStringLiteral("sourceAttribution")).toString();
     return track;
 }
@@ -390,6 +394,10 @@ std::pair<Value, Value> queueOccurrenceParts(const Track &track)
             setMember(privateHints, "artwork_width", Value{static_cast<std::uint64_t>(track.extensionArtworkWidth)});
         if (track.extensionArtworkHeight > 0)
             setMember(privateHints, "artwork_height", Value{static_cast<std::uint64_t>(track.extensionArtworkHeight)});
+        if (!track.extensionAlbumKey.isEmpty())
+            setMember(privateHints, "album_key", stringValue(track.extensionAlbumKey.toStdString()));
+        if (!track.extensionArtistKey.isEmpty())
+            setMember(privateHints, "artist_key", stringValue(track.extensionArtistKey.toStdString()));
         if (!track.sourceAttribution.isEmpty())
             setMember(privateHints, "source_attribution", stringValue(track.sourceAttribution.toStdString()));
     } else if (QFileInfo(track.path).isAbsolute() || track.path.startsWith(QStringLiteral("http"), Qt::CaseInsensitive)) {
@@ -513,6 +521,10 @@ Track queueOccurrenceTrack(const Value &body, const Value &privateHints = {})
         track.extensionArtworkWidth = hintUint("artwork_width");
     if (track.extensionArtworkHeight <= 0)
         track.extensionArtworkHeight = hintUint("artwork_height");
+    if (track.extensionAlbumKey.isEmpty())
+        track.extensionAlbumKey = hintText("album_key");
+    if (track.extensionArtistKey.isEmpty())
+        track.extensionArtistKey = hintText("artist_key");
     if (track.sourceAttribution.isEmpty())
         track.sourceAttribution = hintText("source_attribution");
     return track;

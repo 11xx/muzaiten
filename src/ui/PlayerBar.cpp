@@ -867,19 +867,24 @@ PlayerBar::PlayerBar(QWidget *parent)
     // The box shows the fallback artwork until a track supplies its own; a
     // theme change re-applies it for the new palette.
     setAlbumArt(QString());
-    connect(m_albumArt, &QWidget::customContextMenuRequested, this, [this](const QPoint &pos) {
+    const auto showCurrentTrackMenu = [this](QWidget *anchor, const QPoint &pos) {
         if (!m_hasTrack) {
             return;
         }
         QMenu menu(this);
-        QAction *findLibrary = menu.addAction(QStringLiteral("Find in library"));
-        QAction *findFile = menu.addAction(QStringLiteral("Open containing directory"));
-        QAction *selected = menu.exec(m_albumArt->mapToGlobal(pos));
-        if (selected == findLibrary) {
-            emit currentTrackLibraryRequested();
-        } else if (selected == findFile) {
-            emit currentTrackFileRequested();
+        emit currentTrackContextMenuRequested(menu);
+        if (menu.isEmpty()) {
+            QAction *findLibrary = menu.addAction(QStringLiteral("Find in library"));
+            QAction *findFile = menu.addAction(QStringLiteral("Open containing directory"));
+            connect(findLibrary, &QAction::triggered, this, &PlayerBar::currentTrackLibraryRequested);
+            connect(findFile, &QAction::triggered, this, &PlayerBar::currentTrackFileRequested);
         }
+        if (!menu.isEmpty()) {
+            menu.exec(anchor->mapToGlobal(pos));
+        }
+    };
+    connect(m_albumArt, &QWidget::customContextMenuRequested, this, [this, showCurrentTrackMenu](const QPoint &pos) {
+        showCurrentTrackMenu(m_albumArt, pos);
     });
     controls->addWidget(m_albumArt, 0, Qt::AlignVCenter);
 
@@ -913,11 +918,19 @@ PlayerBar::PlayerBar(QWidget *parent)
     m_title->setFont(titleFont);
     m_title->setTextInteractionFlags(Qt::NoTextInteraction);
     m_title->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    m_title->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_title, &QWidget::customContextMenuRequested, this, [this, showCurrentTrackMenu](const QPoint &pos) {
+        showCurrentTrackMenu(m_title, pos);
+    });
     textLayout->addWidget(m_title);
 
     m_subtitle = new QLabel(this);
     m_subtitle->setTextInteractionFlags(Qt::NoTextInteraction);
     m_subtitle->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    m_subtitle->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_subtitle, &QWidget::customContextMenuRequested, this, [this, showCurrentTrackMenu](const QPoint &pos) {
+        showCurrentTrackMenu(m_subtitle, pos);
+    });
     textLayout->addWidget(m_subtitle);
     metaLayout->addLayout(textLayout, 1);
 

@@ -272,6 +272,8 @@ Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurp
                     || like == QLatin1String("indifferent")) {
                     resolvedMeta.likeStatus = like;
                 }
+                readTextField(QStringLiteral("album_key"), resolvedMeta.albumKey, 512);
+                readTextField(QStringLiteral("artist_key"), resolvedMeta.artistKey, 512);
                 const qint64 metaDur = m.value(QStringLiteral("duration_ms")).toInteger(0);
                 if (metaDur > 0 && metaDur <= 86400000LL) resolvedMeta.durationMs = metaDur;
                 const int tn = m.value(QStringLiteral("track_number")).toInt(0);

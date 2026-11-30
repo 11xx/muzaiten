@@ -83,6 +83,8 @@ QueueScreen::QueueScreen(QWidget *parent)
     connect(m_table, &QueueTable::startRadioRequested, this, &QueueScreen::startRadioRequested);
     connect(m_table, &QueueTable::startExtensionRadioRequested, this, &QueueScreen::startExtensionRadioRequested);
     connect(m_table, &QueueTable::extensionTrackFeedbackRequested, this, &QueueScreen::extensionTrackFeedbackRequested);
+    connect(m_table, &QueueTable::openExtensionAlbumRequested, this, &QueueScreen::openExtensionAlbumRequested);
+    connect(m_table, &QueueTable::openExtensionArtistRequested, this, &QueueScreen::openExtensionArtistRequested);
     connect(m_table, &QueueTable::trackFlagChanged, this, &QueueScreen::trackFlagChanged);
     connect(m_table, &QueueTable::trackLibraryRequested, this, &QueueScreen::trackLibraryRequested);
     connect(m_table, &QueueTable::viewSettingsChanged, this, &QueueScreen::viewSettingsChanged);

@@ -88,6 +88,8 @@ signals:
     void viewSettingsChanged();
     void annotationRetryRequested();
     void loadMoreRequested();
+    void openExtensionAlbumRequested(const QString &extensionId, const QString &albumKey, const QString &albumTitle);
+    void openExtensionArtistRequested(const QString &extensionId, const QString &artistKey, const QString &artistName);
 
 protected:
     void changeEvent(QEvent *event) override;

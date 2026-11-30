@@ -40,6 +40,7 @@
 #include <QTableWidget>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <QWheelEvent>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -1563,11 +1564,12 @@ private slots:
             maybeShot(u"tab_explore_carousels"_s);
         }
 
-        // 7. Playlist detail view: track table fills all remaining viewport height below hero header.
+        // 7. Finite Playlist detail view: no selection bar, single primary Play now + overflow menu,
+        //    scrollable hero collapse/expand, no manual Load more button, and ScrollPerItem nearBottomReached.
         {
             Item root = makePlaylistItem(1, u"My Playlist"_s);
             QVector<Item> detailTracks;
-            for (int i = 0; i < 30; ++i) detailTracks.append(makeTrackItem(i + 1, u"Detail"_s));
+            for (int i = 0; i < 50; ++i) detailTracks.append(makeTrackItem(i + 1, u"Detail"_s));
             Presentation pres;
             pres.mode = Presentation::Mode::Layout;
             view.m_stack->setCurrentWidget(view.m_detail);
@@ -1578,11 +1580,245 @@ private slots:
             maybeShot(u"tab_detail_playlist"_s);
             const int detailVpH = view.m_detailScroll->viewport()->height();
             QVERIFY(view.m_detailTable != nullptr);
-            QVERIFY2(view.m_detailTable->height() >= detailVpH - 390,
-                     qPrintable(u"Detail table height=%1 vs vp=%2"_s.arg(view.m_detailTable->height()).arg(detailVpH)));
+            QVERIFY(!view.findChild<QFrame *>(u"catalogueDetailSelectionBar"_s));
+            QVERIFY(view.m_detailLoadMoreBtn != nullptr);
+            QVERIFY(!view.m_detailLoadMoreBtn->isVisible());
+            QVERIFY(view.m_detailFooterWidget != nullptr && view.m_detailFooterWidget->isVisible());
+
+            auto *overflowBtn = view.findChild<QToolButton *>(u"catalogueDetailOverflow"_s);
+            QVERIFY(overflowBtn && overflowBtn->isVisible() && overflowBtn->menu());
+            QVERIFY(!overflowBtn->menu()->actions().isEmpty());
+
+            QVERIFY(view.m_detailHeroClip != nullptr);
+            const int heroInitialH = view.m_detailHeroClip->height();
+            const int tableInitialH = view.m_detailTable->height();
+            QVERIFY2(heroInitialH > 150, qPrintable(QString::number(heroInitialH)));
+            QVERIFY2(tableInitialH >= detailVpH - 390,
+                     qPrintable(u"Detail table height=%1 vs vp=%2"_s.arg(tableInitialH).arg(detailVpH)));
+
+            // Simulate downward wheel scrolling over table viewport to collapse hero smoothly.
+            for (int tick = 0; tick < 6; ++tick) {
+                QWheelEvent down(QPointF(40, 40), view.m_detailTable->viewport()->mapToGlobal(QPoint(40, 40)),
+                                 QPoint(), QPoint(0, -120), Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+                QApplication::sendEvent(view.m_detailTable->viewport(), &down);
+            }
+            QTest::qWait(30);
+            QCOMPARE(view.m_detailHeroClip->height(), 0);
+            QVERIFY2(view.m_detailTable->height() > tableInitialH + 140,
+                     qPrintable(u"Collapsed table height=%1 vs initial=%2"_s.arg(view.m_detailTable->height()).arg(tableInitialH)));
+
+            // Verify ScrollPerItem nearBottomReached fires when scrolled near bottom of 50-track table.
+            QSignalSpy nearBottomSpy(view.m_detailTable, &CatalogueTrackTable::nearBottomReached);
+            auto *vbar = view.m_detailTable->verticalScrollBar();
+            QVERIFY(vbar->maximum() > 0);
+            vbar->setValue(vbar->maximum());
+            QTest::qWait(20);
+            QVERIFY2(nearBottomSpy.count() >= 1, "CatalogueTrackTable::nearBottomReached did not fire in ScrollPerItem mode");
+
+            // Scroll back to top and wheel up to restore hero smoothly.
+            vbar->setValue(0);
+            for (int tick = 0; tick < 6; ++tick) {
+                QWheelEvent up(QPointF(40, 40), view.m_detailTable->viewport()->mapToGlobal(QPoint(40, 40)),
+                               QPoint(), QPoint(0, 120), Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+                QApplication::sendEvent(view.m_detailTable->viewport(), &up);
+            }
+            QTest::qWait(30);
+            QCOMPARE(view.m_detailHeroClip->height(), heroInitialH);
         }
 
-        // 8. Search results: compact 1-row/3-row shelves alongside a grid stay clean without empty bloat.
+        // 8. Completed Finite Album detail (61 tracks, no next): footer hidden completely; Play now + overflow menu.
+        {
+            Item albumRoot;
+            albumRoot.source.ref = {u"ytm"_s, u"album"_s, u"MPRE_ALB_61"_s};
+            albumRoot.kind = SubjectKind::Release;
+            albumRoot.fields.title = u"Grand Deluxe Album"_s;
+            albumRoot.fields.released = u"2026"_s;
+            Credit artistCredit;
+            artistCredit.name = u"Featured Collective"_s;
+            artistCredit.artist.ref = {u"ytm"_s, u"artist"_s, u"UC_ART_MAIN"_s};
+            albumRoot.fields.credits = QVector<Credit>{artistCredit};
+
+            QVector<Item> albumTracks;
+            for (int i = 0; i < 61; ++i) {
+                Item tr = makeTrackItem(i + 1, u"Album Track"_s);
+                tr.trackNumber = i + 1;
+                tr.release = ReleaseSummary{u"Grand Deluxe Album"_s, albumRoot.source.ref};
+                tr.fields.credits = QVector<Credit>{artistCredit};
+                albumTracks.append(tr);
+            }
+
+            Presentation pres;
+            pres.mode = Presentation::Mode::Layout;
+            Component actionsGroup;
+            actionsGroup.kind = Component::Kind::Group;
+            auto makeAct = [](const QString &label, const QString &target, int idx) {
+                Component c;
+                c.kind = Component::Kind::Action;
+                c.text = label;
+                c.action = Component::Action::Invoke;
+                c.target = target;
+                c.actionIndex = idx;
+                c.actionRow = 0;
+                return c;
+            };
+            actionsGroup.children.append(makeAct(u"Play now"_s, u"play-collection"_s, 0));
+            actionsGroup.children.append(makeAct(u"Play next"_s, u"play-collection-next"_s, 1));
+            actionsGroup.children.append(makeAct(u"Enqueue all"_s, u"enqueue-collection"_s, 2));
+            pres.components.append(actionsGroup);
+
+            view.m_stack->setCurrentWidget(view.m_detail);
+            view.displayDetail(2, albumRoot, pres, albumTracks, {}, 61, false, false);
+            view.controls();
+            QTest::qWait(30);
+
+            QVERIFY(view.m_detailFooterWidget != nullptr);
+            QVERIFY(!view.m_detailFooterWidget->isVisible());
+            QVERIFY(view.m_detailHeroMeta && view.m_detailHeroMeta->text().contains(u"61 tracks"_s));
+            QVERIFY(button(&view, u"Play now"_s) != nullptr);
+            QVERIFY(button(&view, u"Play next"_s) == nullptr);
+            QVERIFY(button(&view, u"Enqueue all"_s) == nullptr);
+            auto *overflowBtn = view.findChild<QToolButton *>(u"catalogueDetailOverflow"_s);
+            QVERIFY(overflowBtn && overflowBtn->menu());
+            QStringList overflowLabels;
+            for (auto *a : overflowBtn->menu()->actions()) {
+                if (!a->isSeparator()) overflowLabels.append(a->text());
+            }
+            QVERIFY(overflowLabels.contains(u"Play next"_s));
+            QVERIFY(overflowLabels.contains(u"Add to queue"_s));
+            QVERIFY(overflowLabels.contains(u"Go to artist"_s));
+            QVERIFY(overflowLabels.contains(u"Refresh"_s));
+            maybeShot(u"detail_album_unscrolled"_s);
+
+            for (int tick = 0; tick < 6; ++tick) {
+                QWheelEvent down(QPointF(40, 40), view.m_detailTable->viewport()->mapToGlobal(QPoint(40, 40)),
+                                 QPoint(), QPoint(0, -120), Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+                QApplication::sendEvent(view.m_detailTable->viewport(), &down);
+            }
+            QTest::qWait(30);
+            QCOMPARE(view.m_detailHeroClip->height(), 0);
+            maybeShot(u"detail_album_scrolled"_s);
+        }
+
+        // 9. Dynamic Mix detail: manual Load more tracks button stays visible.
+        {
+            Item mixRoot = makePlaylistItem(2, u"My Supermix"_s);
+            QVector<Item> mixTracks;
+            for (int i = 0; i < 25; ++i) mixTracks.append(makeTrackItem(i + 1, u"Mix Song"_s));
+            Presentation pres;
+            pres.mode = Presentation::Mode::Layout;
+            view.m_stack->setCurrentWidget(view.m_detail);
+            view.displayDetail(3, mixRoot, pres, mixTracks, QUuid::createUuid(), std::nullopt, true, false);
+            view.controls();
+            QTest::qWait(30);
+
+            QVERIFY(view.m_detailFooterWidget && view.m_detailFooterWidget->isVisible());
+            QVERIFY(view.m_detailLoadMoreBtn && view.m_detailLoadMoreBtn->isVisible());
+            QCOMPARE(view.m_detailLoadMoreBtn->text(), u"Load more tracks"_s);
+            maybeShot(u"detail_dynamic_mix"_s);
+        }
+
+        // 10. Full multi-shelf Artist page: subscriber subtitle, bio, Songs table + Albums/Singles carousels + Go-to menu.
+        {
+            Item artistRoot;
+            artistRoot.source.ref = {u"ytm"_s, u"artist"_s, u"UC_ARTIST_PAGE"_s};
+            artistRoot.kind = SubjectKind::Artist;
+            artistRoot.fields.name = u"Midnight Pulse"_s;
+
+            QVector<Item> shelfItems;
+            for (int i = 0; i < 5; ++i) shelfItems.append(makeTrackItem(i + 1, u"Top Hit"_s));
+            for (int i = 0; i < 6; ++i) {
+                Item alb = makePlaylistItem(i + 1, u"Studio Album"_s);
+                alb.kind = SubjectKind::Release;
+                alb.fields.released = u"2025"_s;
+                shelfItems.append(alb);
+            }
+            for (int i = 0; i < 4; ++i) {
+                Item single = makePlaylistItem(i + 1, u"Single Release"_s);
+                single.kind = SubjectKind::Release;
+                single.fields.released = u"2026"_s;
+                shelfItems.append(single);
+            }
+
+            Presentation pres;
+            pres.mode = Presentation::Mode::Layout;
+            Component hdr;
+            hdr.kind = Component::Kind::Header;
+            hdr.text = u"Midnight Pulse"_s;
+            hdr.subtitle = u"1.8M subscribers"_s;
+            pres.components.append(hdr);
+
+            Component actGrp;
+            actGrp.kind = Component::Kind::Group;
+            auto makeAct = [](const QString &label, const QString &target, int idx) {
+                Component c;
+                c.kind = Component::Kind::Action;
+                c.text = label;
+                c.action = Component::Action::Invoke;
+                c.target = target;
+                c.actionIndex = idx;
+                c.actionRow = 0;
+                return c;
+            };
+            actGrp.children.append(makeAct(u"Play now"_s, u"play-collection"_s, 0));
+            actGrp.children.append(makeAct(u"Play next"_s, u"play-collection-next"_s, 1));
+            actGrp.children.append(makeAct(u"Add to queue"_s, u"enqueue-collection"_s, 2));
+            actGrp.children.append(makeAct(u"Start artist radio"_s, u"start-radio"_s, 3));
+            pres.components.append(actGrp);
+
+            Component bio;
+            bio.kind = Component::Kind::Text;
+            bio.text = u"Electronic duo blending analog synthesizers with modern club percussion."_s;
+            pres.components.append(bio);
+
+            auto appendShelf = [&](const QString &heading, Component::Kind kind, QVector<int> rows) {
+                Component h;
+                h.kind = Component::Kind::Heading;
+                h.text = heading;
+                pres.components.append(h);
+                Component body;
+                body.kind = kind;
+                body.rows = std::move(rows);
+                pres.components.append(body);
+            };
+            appendShelf(u"Songs"_s, Component::Kind::List, makeRows(0, 5));
+            appendShelf(u"Albums"_s, Component::Kind::Grid, makeRows(5, 6));
+            appendShelf(u"Singles & EPs"_s, Component::Kind::Grid, makeRows(11, 4));
+
+            view.m_stack->setCurrentWidget(view.m_detail);
+            view.displayDetail(4, artistRoot, pres, shelfItems, {}, std::nullopt, false, false);
+            view.controls();
+            QTest::qWait(30);
+
+            QVERIFY(view.m_detailHeroMeta != nullptr);
+            QVERIFY(view.m_detailHeroMeta->text().contains(u"1.8M subscribers"_s));
+            QVERIFY(!view.m_detailHeroMeta->text().contains(u"tracks"_s));
+            QCOMPARE(view.m_detailTrackTables.size(), 1);
+            QCOMPARE(view.m_detailListWidgets.size(), 2);
+            QCOMPARE(view.m_detailListWidgets.at(0)->count(), 6);
+            QCOMPARE(view.m_detailListWidgets.at(1)->count(), 4);
+            QVERIFY(!view.m_detailListWidgets.at(0)->isWrapping());
+            maybeShot(u"detail_artist_shelves"_s);
+
+            // Verify Go-to navigation menu helper (single artist vs 2+ artists submenu + album).
+            Item trackWithNav = makeTrackItem(1, u"Collab Song"_s);
+            trackWithNav.release = ReleaseSummary{u"Collab Album"_s, Reference{u"ytm"_s, u"album"_s, u"MPRE_COLLAB"_s}};
+            Credit c1; c1.name = u"Artist One"_s; c1.artist.ref = {u"ytm"_s, u"artist"_s, u"UC_1"_s};
+            Credit c2; c2.name = u"Artist Two"_s; c2.artist.ref = {u"ytm"_s, u"artist"_s, u"UC_2"_s};
+            trackWithNav.fields.credits = QVector<Credit>{c1, c2};
+            QMenu navMenu;
+            view.appendGoToNavigationActions(&navMenu, trackWithNav, false);
+            bool foundAlbum = false;
+            QMenu *artistSub = nullptr;
+            for (auto *a : navMenu.actions()) {
+                if (a->text() == u"Go to album"_s) foundAlbum = true;
+                if (a->text() == u"Go to artist"_s && a->menu()) artistSub = a->menu();
+            }
+            QVERIFY(foundAlbum);
+            QVERIFY(artistSub != nullptr);
+            QCOMPARE(artistSub->actions().size(), 2);
+        }
+
+        // 11. Search results: compact 1-row/3-row shelves alongside a grid stay clean without empty bloat.
         {
             view.m_stack->setCurrentWidget(view.m_page);
             view.m_pageQuery = ExtensionCatalogue::Search{u"synth"_s, {}};

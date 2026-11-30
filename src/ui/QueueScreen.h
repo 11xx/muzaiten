@@ -64,6 +64,8 @@ signals:
     void playlistLiveMirrorToggled(bool enabled);
     void startExtensionRadioRequested(const QString &extensionId, const Track &seedTrack);
     void extensionTrackFeedbackRequested(const QString &extensionId, const QString &itemKey, const QString &feedback);
+    void openExtensionAlbumRequested(const QString &extensionId, const QString &albumKey, const QString &albumTitle);
+    void openExtensionArtistRequested(const QString &extensionId, const QString &artistKey, const QString &artistName);
     void extensionRadioChipSelected(const QString &chipId);
     void extensionRadioNextRequested();
     void extensionRadioDismissed();

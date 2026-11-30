@@ -644,6 +644,87 @@ protected:
     }
 };
 
+class DetailHeroClip final : public QWidget {
+public:
+    explicit DetailHeroClip(QWidget *inner, QWidget *parent = nullptr)
+        : QWidget(parent), m_inner(inner)
+    {
+        setObjectName(u"catalogueDetailHeroClip"_s);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        if (m_inner) {
+            m_inner->setParent(this);
+            m_inner->show();
+        }
+        syncLayout();
+    }
+
+    int fullHeight() const { return m_fullHeight; }
+    int scrollOffset() const { return m_offset; }
+
+    void setScrollOffset(int offset)
+    {
+        syncFullHeight();
+        const int clamped = std::clamp(offset, 0, m_fullHeight);
+        if (clamped == m_offset && height() == std::max(0, m_fullHeight - clamped)) return;
+        m_offset = clamped;
+        setFixedHeight(std::max(0, m_fullHeight - m_offset));
+        if (m_inner) {
+            const int w = width() > 0 ? width() : m_inner->sizeHint().width();
+            m_inner->setGeometry(0, -m_offset, w, m_fullHeight);
+        }
+        update();
+    }
+
+    void syncLayout()
+    {
+        syncFullHeight();
+        m_offset = std::clamp(m_offset, 0, m_fullHeight);
+        setFixedHeight(std::max(0, m_fullHeight - m_offset));
+        if (m_inner) {
+            const int w = width() > 0 ? width() : m_inner->sizeHint().width();
+            m_inner->setGeometry(0, -m_offset, w, m_fullHeight);
+        }
+    }
+
+protected:
+    void resizeEvent(QResizeEvent *event) override
+    {
+        QWidget::resizeEvent(event);
+        if (m_inner && width() > 0) {
+            m_inner->setFixedWidth(width());
+            syncFullHeight();
+            m_offset = std::clamp(m_offset, 0, m_fullHeight);
+            setFixedHeight(std::max(0, m_fullHeight - m_offset));
+            m_inner->setGeometry(0, -m_offset, width(), m_fullHeight);
+        }
+    }
+
+private:
+    void syncFullHeight()
+    {
+        if (!m_inner) {
+            m_fullHeight = 0;
+            return;
+        }
+        if (auto *lay = m_inner->layout()) lay->activate();
+        const int h = (m_inner->hasHeightForWidth() && width() > 0)
+            ? m_inner->heightForWidth(width())
+            : m_inner->sizeHint().height();
+        m_fullHeight = std::max(h, m_inner->minimumSizeHint().height());
+    }
+
+    QPointer<QWidget> m_inner;
+    int m_fullHeight = 0;
+    int m_offset = 0;
+};
+
+QString serviceNameForItem(const Item &item, const QString &fallbackExt)
+{
+    if (!item.source.ref.service.isEmpty()) return item.source.ref.service;
+    if (fallbackExt == u"org.muzaiten.ytm"_s) return u"ytm"_s;
+    return fallbackExt;
+}
+
 const auto fallbackMessage = u"This layout is unavailable. Showing standard catalogue details."_s;
 } // namespace
 
@@ -852,6 +933,9 @@ void ExtensionCatalogueView::updateTrackRating(const QString &mediaPath, const Q
     if (m_detailTable) {
         m_detailTable->updateTrackRating(mediaPath, recordingSubject, rating0To100, hasUserRating);
     }
+    for (const auto &tbl : m_detailTrackTables) {
+        if (tbl) tbl->updateTrackRating(mediaPath, recordingSubject, rating0To100, hasUserRating);
+    }
 }
 
 QHash<QString, std::pair<int, QString>> ExtensionCatalogueView::lookupRatingsForItems(
@@ -912,7 +996,20 @@ Track ExtensionCatalogueView::trackFromCatalogueItem(const Item &item) const
     track.extensionConnectionId = m_session.connection.id;
     track.title = itemTitle(item);
     track.artistName = credits(item);
-    if (item.release) track.albumTitle = item.release->title;
+    if (const auto *cr = std::get_if<QVector<Credit>>(&item.fields.credits)) {
+        for (const auto &credit : *cr) {
+            if (!credit.artist.ref.key.isEmpty() && !credit.artist.ref.key.startsWith(QLatin1String("name-"))) {
+                track.extensionArtistKey = credit.artist.ref.key;
+                break;
+            }
+        }
+    }
+    if (item.release) {
+        track.albumTitle = item.release->title;
+        if (item.release->ref && !item.release->ref->key.isEmpty()) {
+            track.extensionAlbumKey = item.release->ref->key;
+        }
+    }
     if (item.trackNumber) track.trackNumber = *item.trackNumber;
     if (!item.likeStatus.isEmpty()) track.extensionLikeStatus = item.likeStatus;
     track.date = fact(item.fields.released);
@@ -951,6 +1048,9 @@ void ExtensionCatalogueView::setPlayingTrackPath(const QString &mediaPath)
         if (tbl) tbl->setPlayingMediaKey(m_playingMediaKey);
     }
     if (m_detailTable) m_detailTable->setPlayingMediaKey(m_playingMediaKey);
+    for (const auto &tbl : m_detailTrackTables) {
+        if (tbl) tbl->setPlayingMediaKey(m_playingMediaKey);
+    }
 }
 
 void ExtensionCatalogueView::touchInteraction()
@@ -1246,6 +1346,8 @@ void ExtensionCatalogueView::setExtensions(const QVector<ExtensionStatus> &exten
 void ExtensionCatalogueView::open(const ExtensionStatus &extension, const ExtensionDestination &destination)
 {
     loadPreferences();
+    m_detailHistory.clear();
+    m_pendingDetailOpen.reset();
     const QString newSig = extensionAccountSignature(extension);
     const bool sameTarget = (m_extension == extension.id && m_destination == destination.id
                              && m_accountSignature == newSig);
@@ -1295,6 +1397,45 @@ void ExtensionCatalogueView::open(const ExtensionStatus &extension, const Extens
 
     reopen(false);
     m_back->setFocus(Qt::OtherFocusReason);
+}
+
+void ExtensionCatalogueView::openItemDetail(const ExtensionStatus &extension, ExtensionCatalogue::SubjectKind kind,
+                                            const QString &itemKey, const QString &displayTitle)
+{
+    if (extension.id.isEmpty() || itemKey.isEmpty()) return;
+    const QString service = extension.id == u"org.muzaiten.ytm"_s ? u"ytm"_s : extension.id;
+    QString itemType = u"playlist"_s;
+    switch (kind) {
+    case SubjectKind::Release: itemType = u"release"_s; break;
+    case SubjectKind::ReleaseGroup: itemType = u"release-group"_s; break;
+    case SubjectKind::Artist: itemType = u"artist"_s; break;
+    case SubjectKind::Recording: itemType = u"recording"_s; break;
+    case SubjectKind::Track: itemType = u"track"_s; break;
+    case SubjectKind::Playlist: itemType = u"playlist"_s; break;
+    default: break;
+    }
+    Reference ref{service, itemType, itemKey};
+    if (m_extension == extension.id && m_ready && !m_route.isNull()) {
+        if (!m_items.isEmpty() && !m_items.first().source.ref.service.isEmpty()) {
+            ref.service = m_items.first().source.ref.service;
+        } else if (m_detailRoot && !m_detailRoot->source.ref.service.isEmpty()) {
+            ref.service = m_detailRoot->source.ref.service;
+        }
+        requestDetailRef(ref, kind, displayTitle, true);
+        return;
+    }
+    const ExtensionDestination dest = !extension.destinations.isEmpty()
+        ? extension.destinations.first()
+        : ExtensionDestination{u"home"_s, u"Home"_s};
+    open(extension, dest);
+    if (m_ready && !m_route.isNull()) {
+        if (!m_items.isEmpty() && !m_items.first().source.ref.service.isEmpty()) {
+            ref.service = m_items.first().source.ref.service;
+        }
+        requestDetailRef(ref, kind, displayTitle, false);
+    } else {
+        m_pendingDetailOpen = DetailHistoryEntry{ref, kind, displayTitle};
+    }
 }
 
 void ExtensionCatalogueView::rebuildDestinationTabs()
@@ -1706,10 +1847,13 @@ void ExtensionCatalogueView::clearDetail()
     m_detailTotalCount.reset();
     m_detailDynamic = false;
     m_detailLoadingMore = false;
+    m_detailLoadFailed = false;
     m_detailHeroMeta.clear();
+    m_detailHeroClip.clear();
     m_detailTable.clear();
-    m_detailSelectionBar.clear();
-    m_detailSelectionLabel.clear();
+    m_detailTrackTables.clear();
+    m_detailListWidgets.clear();
+    m_detailFooterWidget.clear();
     m_detailCountLabel.clear();
     m_detailLoadMoreBtn.clear();
     clearLayout(m_detailResults);
@@ -1734,6 +1878,8 @@ void ExtensionCatalogueView::requestPage(Query query, bool appendChunk)
     if (!m_ready || !m_client) return;
     touchInteraction();
     if (!appendChunk) {
+        m_detailHistory.clear();
+        m_pendingDetailOpen.reset();
         clearPage();
         clearDetail();
         m_stack->setCurrentWidget(m_page);
@@ -1758,16 +1904,37 @@ void ExtensionCatalogueView::loadMoreLikedTracks()
 
 void ExtensionCatalogueView::requestDetail(const Item &item)
 {
-    if (!m_ready || !m_client || m_stack->currentWidget() != m_page) return;
+    QString title = fact(item.fields.title);
+    if (title.isEmpty()) title = fact(item.fields.name);
+    requestDetailRef(item.source.ref, item.kind, title, true);
+}
+
+void ExtensionCatalogueView::requestDetailRef(const Reference &ref, SubjectKind kind,
+                                              const QString &title, bool pushHistory)
+{
+    if (!m_ready || !m_client || ref.key.isEmpty()) return;
     touchInteraction();
-    m_listFocus = focusWidget();
-    m_requestedDetailTitle = fact(item.fields.title);
+    if (m_stack->currentWidget() == m_page) {
+        m_listFocus = focusWidget();
+        m_detailHistory.clear();
+    } else if (pushHistory && m_detailRoot) {
+        if (m_detailRoot->source.ref == ref && m_detailRoot->kind == kind) return;
+        QString prevTitle = itemTitle(*m_detailRoot);
+        if ((prevTitle == u"Playlist"_s || prevTitle == u"Album"_s || prevTitle == u"Title unavailable"_s)
+            && !m_requestedDetailTitle.isEmpty()) {
+            prevTitle = m_requestedDetailTitle;
+        }
+        m_detailHistory.append({m_detailRoot->source.ref, m_detailRoot->kind, prevTitle});
+        if (m_detailHistory.size() > 16) m_detailHistory.removeFirst();
+    }
+    m_requestedDetailTitle = title;
     clearDetail();
     m_stack->setCurrentWidget(m_detail);
     setStatus(m_detailStatus, u"Loading…"_s);
     controls();
     m_back->setFocus(Qt::OtherFocusReason);
-    m_client->queryCatalogue(m_route, ++m_serial, Detail{item.source.ref, item.kind, {}, 50});
+    const int initialLimit = (kind == SubjectKind::Release || kind == SubjectKind::ReleaseGroup) ? 200 : 50;
+    m_client->queryCatalogue(m_route, ++m_serial, Detail{ref, kind, {}, initialLimit});
 }
 
 void ExtensionCatalogueView::loadMoreDetailTracks()
@@ -1775,14 +1942,22 @@ void ExtensionCatalogueView::loadMoreDetailTracks()
     if (!m_ready || !m_client || m_detailLoadingMore || m_detailNext.isNull() || !m_detailRoot) return;
     touchInteraction();
     m_detailLoadingMore = true;
+    m_detailLoadFailed = false;
     updateDetailFooter();
-    m_client->queryCatalogue(m_route, ++m_serial, Detail{m_detailRoot->source.ref, m_detailRoot->kind, m_detailNext, 50});
+    const int chunkLimit = (m_detailRoot->kind == SubjectKind::Release || m_detailRoot->kind == SubjectKind::ReleaseGroup)
+        ? 200 : 50;
+    m_client->queryCatalogue(m_route, ++m_serial, Detail{m_detailRoot->source.ref, m_detailRoot->kind, m_detailNext, chunkLimit});
 }
 
 void ExtensionCatalogueView::back()
 {
     touchInteraction();
     if (m_stack->currentWidget() == m_page) { emit backRequested(); return; }
+    if (!m_detailHistory.isEmpty() && m_ready && m_client) {
+        const DetailHistoryEntry prev = m_detailHistory.takeLast();
+        requestDetailRef(prev.ref, prev.kind, prev.title, false);
+        return;
+    }
     ++m_serial;
     if (m_client) m_client->closeCatalogueDetail(m_route);
     clearDetail();
@@ -1812,11 +1987,14 @@ void ExtensionCatalogueView::accept(Update update)
     const bool wasAppending = std::exchange(m_pageAppending, false);
     const bool detail = m_stack->currentWidget() == m_detail;
     if (!update.reply.ok()) {
-        m_detailLoadingMore = false;
+        const bool wasDetailLoadMore = std::exchange(m_detailLoadingMore, false);
+        if (wasDetailLoadMore) m_detailLoadFailed = true;
+        m_pendingDetailOpen.reset();
         if (!update.serial) {
             evictCachedTabsForExtension(m_extension);
             m_ready = false;
             m_session = {};
+            m_detailHistory.clear();
             clearPage();
             clearDetail();
             m_stack->setCurrentWidget(m_page);
@@ -1836,9 +2014,19 @@ void ExtensionCatalogueView::accept(Update update)
     if (auto *page = std::get_if<Page>(&result.content)) {
         m_pageCovers.serial = update.serial;
         displayPage(std::move(*page), result.presentation, wasAppending);
+        if (m_pendingDetailOpen) {
+            DetailHistoryEntry target = *m_pendingDetailOpen;
+            m_pendingDetailOpen.reset();
+            if (!m_items.isEmpty() && !m_items.first().source.ref.service.isEmpty()) {
+                target.ref.service = m_items.first().source.ref.service;
+            }
+            requestDetailRef(target.ref, target.kind, target.title, false);
+            return;
+        }
     } else {
         const bool appendChunk = m_detailLoadingMore && m_detailRoot.has_value();
         m_detailLoadingMore = false;
+        m_detailLoadFailed = false;
         displayDetail(update.serial, std::get<Item>(result.content), result.presentation,
                       result.detailItems, result.detailNext, result.detailTotalCount,
                       result.detailDynamic, appendChunk);
@@ -2190,6 +2378,11 @@ void ExtensionCatalogueView::applyZoomToActiveLists()
             lw->applyZoom(m_gridCoverSide, m_listRowHeight);
         }
     }
+    for (const auto &listPtr : m_detailListWidgets) {
+        if (auto *lw = dynamic_cast<CatalogueListWidget *>(listPtr.data())) {
+            lw->applyZoom(m_gridCoverSide, m_listRowHeight);
+        }
+    }
     updateVerticalSectionStretches();
 }
 
@@ -2204,6 +2397,9 @@ void ExtensionCatalogueView::syncTableSettingsFrom(CatalogueTrackTable *source)
     }
     if (m_detailTable && m_detailTable != source) {
         m_detailTable->applyViewSettingsJson(json);
+    }
+    for (const auto &tbl : m_detailTrackTables) {
+        if (tbl && tbl != source) tbl->applyViewSettingsJson(json);
     }
     updateVerticalSectionStretches();
 }
@@ -2476,6 +2672,17 @@ void ExtensionCatalogueView::displayDetail(quint64 serial, const Item &item, con
         }
         appendDetailTrackRows(detailItems);
         updateDetailFooter();
+        if (!m_detailDynamic && !m_detailNext.isNull() && !m_detailLoadingMore && !m_detailLoadFailed) {
+            QTimer::singleShot(60, this, [this] {
+                if (!m_detailTable || m_detailDynamic || m_detailLoadingMore || m_detailLoadFailed
+                    || m_detailNext.isNull() || m_stack->currentWidget() != m_detail) {
+                    return;
+                }
+                if (m_detailTable->verticalScrollBar()->maximum() == 0) {
+                    loadMoreDetailTracks();
+                }
+            });
+        }
         return;
     }
 
@@ -2487,6 +2694,67 @@ void ExtensionCatalogueView::displayDetail(quint64 serial, const Item &item, con
     m_detailDynamic = detailDynamic;
 
     setStatus(m_detailStatus, presentation.mode == Presentation::Mode::Fallback ? fallbackMessage : QString());
+
+    // Partition detail presentation components into hero actions, metadata subtitles/bio,
+    // multi-shelf artist sections, and remaining body blocks (such as lyrics).
+    QVector<Component> heroActions;
+    QVector<Component> flatNonActions;
+    if (presentation.mode == Presentation::Mode::Layout) {
+        const auto split = [&](const auto &self, const QVector<Component> &comps) -> void {
+            for (const auto &c : comps) {
+                if (c.kind == Component::Kind::Action) {
+                    heroActions.append(c);
+                } else if (c.kind == Component::Kind::Group) {
+                    const bool onlyActions = !c.children.isEmpty()
+                        && std::ranges::all_of(c.children, [](const Component &ch) {
+                               return ch.kind == Component::Kind::Action;
+                           });
+                    if (onlyActions) {
+                        for (const auto &ch : c.children) heroActions.append(ch);
+                    } else {
+                        self(self, c.children);
+                    }
+                } else {
+                    flatNonActions.append(c);
+                }
+            }
+        };
+        split(split, presentation.components);
+    }
+
+    const bool hasDetailShelves = !detailItems.isEmpty()
+        && std::ranges::any_of(flatNonActions, [](const Component &c) {
+               return c.kind == Component::Kind::List || c.kind == Component::Kind::Grid;
+           });
+
+    QStringList heroSubtitles;
+    QStringList heroBios;
+    QVector<Component> shelfComponents;
+    QVector<Component> extraBodyComponents;
+    bool seenShelf = false;
+    const QString rootTitle = itemTitle(item);
+    for (const auto &c : flatNonActions) {
+        if (c.kind == Component::Kind::Header) {
+            if (c.text == rootTitle) {
+                if (!c.subtitle.isEmpty()) heroSubtitles.append(c.subtitle);
+            } else {
+                extraBodyComponents.append(c);
+            }
+        } else if (hasDetailShelves) {
+            if (c.kind == Component::Kind::Text && !seenShelf && item.kind == SubjectKind::Artist) {
+                if (!c.text.trimmed().isEmpty()) heroBios.append(c.text.trimmed());
+            } else if (c.kind == Component::Kind::Heading
+                       || c.kind == Component::Kind::List
+                       || c.kind == Component::Kind::Grid) {
+                if (c.kind == Component::Kind::List || c.kind == Component::Kind::Grid) seenShelf = true;
+                shelfComponents.append(c);
+            } else {
+                extraBodyComponents.append(c);
+            }
+        } else {
+            extraBodyComponents.append(c);
+        }
+    }
 
     // Architectural Hero Header
     auto *heroFrame = new QFrame;
@@ -2503,11 +2771,16 @@ void ExtensionCatalogueView::displayDetail(quint64 serial, const Item &item, con
 
     QStringList metaBits{kindLabel(item.kind)};
     if (const auto version = fact(item.fields.version); !version.isEmpty()) metaBits.append(version);
-    if (m_detailTotalCount && *m_detailTotalCount > 0) {
-        metaBits.append(*m_detailTotalCount == 1 ? u"1 track"_s : u"%1 tracks"_s.arg(*m_detailTotalCount));
-    } else if (!detailItems.isEmpty()) {
-        if (!m_detailNext.isNull()) metaBits.append(u"%1+ tracks"_s.arg(detailItems.size()));
-        else metaBits.append(detailItems.size() == 1 ? u"1 track"_s : u"%1 tracks"_s.arg(detailItems.size()));
+    for (const auto &sub : heroSubtitles) {
+        if (!metaBits.contains(sub)) metaBits.append(sub);
+    }
+    if (!hasDetailShelves) {
+        if (m_detailTotalCount && *m_detailTotalCount > 0) {
+            metaBits.append(*m_detailTotalCount == 1 ? u"1 track"_s : u"%1 tracks"_s.arg(*m_detailTotalCount));
+        } else if (!detailItems.isEmpty()) {
+            if (!m_detailNext.isNull()) metaBits.append(u"%1+ tracks"_s.arg(detailItems.size()));
+            else metaBits.append(detailItems.size() == 1 ? u"1 track"_s : u"%1 tracks"_s.arg(detailItems.size()));
+        }
     }
     if (const auto dur = formatDuration(item); !dur.isEmpty()) metaBits.append(dur);
 
@@ -2518,7 +2791,7 @@ void ExtensionCatalogueView::displayDetail(quint64 serial, const Item &item, con
     typeMeta->setStyleSheet(QStringLiteral("QLabel { color: %1; }").arg(muted.name(QColor::HexArgb)));
     metaCol->addWidget(typeMeta);
 
-    QString displayTitle = itemTitle(item);
+    QString displayTitle = rootTitle;
     if ((displayTitle == u"Playlist"_s || displayTitle == u"Album"_s || displayTitle == u"Title unavailable"_s)
         && !m_requestedDetailTitle.isEmpty()) {
         displayTitle = m_requestedDetailTitle;
@@ -2535,45 +2808,53 @@ void ExtensionCatalogueView::displayDetail(quint64 serial, const Item &item, con
         relLbl->setStyleSheet(QStringLiteral("QLabel { color: %1; }").arg(muted.name(QColor::HexArgb)));
         metaCol->addWidget(relLbl);
     }
+    if (!heroBios.isEmpty()) {
+        const QString fullBio = heroBios.join(u" "_s);
+        QString shortBio = fullBio;
+        if (shortBio.size() > 240) {
+            shortBio = shortBio.left(237).trimmed() + u"…"_s;
+        }
+        auto *bioLbl = makeLabel(shortBio, false, 0.90);
+        bioLbl->setMaximumWidth(680);
+        bioLbl->setToolTip(fullBio);
+        bioLbl->setStyleSheet(QStringLiteral("QLabel { color: %1; }").arg(muted.name(QColor::HexArgb)));
+        metaCol->addWidget(bioLbl);
+    }
 
     auto *actionRow = new QHBoxLayout;
     actionRow->setContentsMargins(0, 6, 0, 0);
     actionRow->setSpacing(8);
 
-    QVector<Component> heroActions;
-    QVector<Component> bodyComponents;
-    if (presentation.mode == Presentation::Mode::Layout) {
-        const auto split = [&](const auto &self, const QVector<Component> &comps) -> void {
-            for (const auto &c : comps) {
-                if (c.kind == Component::Kind::Action) {
-                    heroActions.append(c);
-                } else if (c.kind == Component::Kind::Group) {
-                    bool onlyActions = !c.children.isEmpty() && std::ranges::all_of(c.children, [](const Component &ch) {
-                        return ch.kind == Component::Kind::Action;
-                    });
-                    if (onlyActions) {
-                        for (const auto &ch : c.children) heroActions.append(ch);
-                    } else {
-                        self(self, c.children);
-                    }
-                } else if (c.kind == Component::Kind::Header) {
-                    if (c.text != itemTitle(item) || !c.subtitle.isEmpty()) bodyComponents.append(c);
-                } else {
-                    bodyComponents.append(c);
-                }
-            }
-        };
-        split(split, presentation.components);
-    }
-
     const bool hasPlayableDetailTracks = std::ranges::any_of(detailItems, isPlayableTrack);
 
+    auto *overflowBtn = new QToolButton;
+    overflowBtn->setObjectName(u"catalogueDetailOverflow"_s);
+    overflowBtn->setText(u"⋯"_s);
+    overflowBtn->setToolTip(u"More actions"_s);
+    overflowBtn->setAccessibleName(u"More actions"_s);
+    overflowBtn->setPopupMode(QToolButton::InstantPopup);
+    overflowBtn->setCursor(Qt::PointingHandCursor);
+    {
+        const QPalette pal = palette();
+        const QColor borderCol = m_separatorColor.isValid() ? m_separatorColor : pal.color(QPalette::Mid);
+        QColor hoverBg = pal.color(QPalette::WindowText);
+        hoverBg.setAlphaF(0.08f);
+        overflowBtn->setStyleSheet(QStringLiteral(
+            "QToolButton { border: 1px solid %1; border-radius: 5px; padding: 5px 11px; font-weight: 600; }"
+            "QToolButton:hover { background: %2; }"
+            "QToolButton::menu-indicator { image: none; width: 0px; }")
+            .arg(borderCol.name(QColor::HexRgb), hoverBg.name(QColor::HexArgb)));
+    }
+    auto *overflowMenu = new QMenu(overflowBtn);
+    overflowBtn->setMenu(overflowMenu);
+
     if (!heroActions.isEmpty()) {
-        for (qsizetype i = 0; i < heroActions.size(); ++i) {
-            action(actionRow, heroActions.at(i), &item, i == 0);
+        action(actionRow, heroActions.at(0), &item, true);
+        for (qsizetype i = 1; i < heroActions.size(); ++i) {
+            addComponentActionToMenu(overflowMenu, heroActions.at(i), &item);
         }
     } else if (isPlayableTrack(item)) {
-        auto *playBtn = new QPushButton(u"Play"_s);
+        auto *playBtn = new QPushButton(u"Play now"_s);
         playBtn->setCursor(Qt::PointingHandCursor);
         const QPalette pal = palette();
         playBtn->setStyleSheet(QStringLiteral(
@@ -2583,15 +2864,16 @@ void ExtensionCatalogueView::displayDetail(quint64 serial, const Item &item, con
         connect(playBtn, &QPushButton::clicked, this, [this, item] { triggerQuickPlay(item, true, u"play_now"_s); });
         actionRow->addWidget(playBtn);
 
-        auto *nextBtn = new QPushButton(u"Play next"_s);
-        connect(nextBtn, &QPushButton::clicked, this, [this, item] { triggerQuickPlay(item, true, u"play_next"_s); });
-        actionRow->addWidget(nextBtn);
-
-        auto *enqueueBtn = new QPushButton(u"Add to queue"_s);
-        connect(enqueueBtn, &QPushButton::clicked, this, [this, item] { triggerQuickPlay(item, true, u"enqueue"_s); });
-        actionRow->addWidget(enqueueBtn);
+        overflowMenu->addAction(u"Play next"_s, this, [this, item] { triggerQuickPlay(item, true, u"play_next"_s); });
+        overflowMenu->addAction(u"Add to queue"_s, this, [this, item] { triggerQuickPlay(item, true, u"enqueue"_s); });
+        if (hasCatalogueAction(u"start-radio"_s)) {
+            overflowMenu->addSeparator();
+            overflowMenu->addAction(u"Start song radio"_s, this, [this, item] {
+                emit startExtensionRadioRequested(m_extension, trackFromCatalogueItem(item));
+            });
+        }
     } else if (isPlayableCollection(item) && (hasPlayableDetailTracks || hasCatalogueAction(u"play-collection"_s))) {
-        auto *playBtn = new QPushButton(u"Play all"_s);
+        auto *playBtn = new QPushButton(u"Play now"_s);
         playBtn->setCursor(Qt::PointingHandCursor);
         const QPalette pal = palette();
         playBtn->setStyleSheet(QStringLiteral(
@@ -2610,82 +2892,278 @@ void ExtensionCatalogueView::displayDetail(quint64 serial, const Item &item, con
         actionRow->addWidget(playBtn);
 
         if (hasCatalogueAction(u"play-collection-next"_s)) {
-            auto *nextBtn = new QPushButton(u"Play next"_s);
-            connect(nextBtn, &QPushButton::clicked, this, [this, item] { triggerQuickPlay(item, true, u"play-collection-next"_s); });
-            actionRow->addWidget(nextBtn);
+            overflowMenu->addAction(u"Play next"_s, this, [this, item] { triggerQuickPlay(item, true, u"play-collection-next"_s); });
         }
         if (hasCatalogueAction(u"enqueue-collection"_s)) {
-            auto *enqueueBtn = new QPushButton(u"Add to queue"_s);
-            connect(enqueueBtn, &QPushButton::clicked, this, [this, item] { triggerQuickPlay(item, true, u"enqueue-collection"_s); });
-            actionRow->addWidget(enqueueBtn);
+            overflowMenu->addAction(u"Add to queue"_s, this, [this, item] { triggerQuickPlay(item, true, u"enqueue-collection"_s); });
         }
         if (hasCatalogueAction(u"start-radio"_s)) {
-            auto *radioBtn = new QPushButton(u"Start radio"_s);
-            connect(radioBtn, &QPushButton::clicked, this, [this, item] { triggerQuickPlay(item, true, u"start-radio"_s); });
-            actionRow->addWidget(radioBtn);
+            if (!overflowMenu->isEmpty()) overflowMenu->addSeparator();
+            overflowMenu->addAction(u"Start radio"_s, this, [this, item] { triggerQuickPlay(item, true, u"start-radio"_s); });
         }
     }
+
+    appendGoToNavigationActions(overflowMenu, item, true);
+
+    if (isPlayableTrack(item)) {
+        if (!overflowMenu->isEmpty()) overflowMenu->addSeparator();
+        emit personalMenuRequested(*overflowMenu, trackFromCatalogueItem(item));
+    }
+
+    if (!overflowMenu->isEmpty()) overflowMenu->addSeparator();
+    overflowMenu->addAction(u"Refresh"_s, this, [this, ref = item.source.ref, kind = item.kind, displayTitle] {
+        requestDetailRef(ref, kind, displayTitle, false);
+    });
+
+    actionRow->addWidget(overflowBtn);
     actionRow->addStretch(1);
     metaCol->addLayout(actionRow);
     metaCol->addStretch(1);
     heroLayout->addLayout(metaCol, 1);
-    m_detailResults->addWidget(heroFrame);
 
     auto *divider = new QFrame;
     divider->setFrameShape(QFrame::HLine);
     divider->setFrameShadow(QFrame::Plain);
     divider->setStyleSheet(QStringLiteral("color: %1;").arg(
         (m_separatorColor.isValid() ? m_separatorColor : palette().color(QPalette::Mid)).name(QColor::HexRgb)));
-    m_detailResults->addWidget(divider);
 
-    if (!detailItems.isEmpty()) {
+    if (!detailItems.isEmpty() && !hasDetailShelves) {
+        auto *heroBundle = new QWidget;
+        auto *bundleLayout = new QVBoxLayout(heroBundle);
+        bundleLayout->setContentsMargins(0, 0, 0, 0);
+        bundleLayout->setSpacing(6);
+        bundleLayout->addWidget(heroFrame);
+        bundleLayout->addWidget(divider);
+
+        auto *clip = new DetailHeroClip(heroBundle);
+        clip->installEventFilter(this);
+        m_detailHeroClip = clip;
+        m_detailResults->addWidget(clip, 0);
+
         buildDetailTrackSection(detailItems);
+
+        if (!extraBodyComponents.isEmpty()) {
+            render(m_detailResults, extraBodyComponents, &item);
+        }
+    } else if (hasDetailShelves) {
+        m_detailResults->addWidget(heroFrame);
+        m_detailResults->addWidget(divider);
+        m_detailItems = detailItems;
+
+        QString pendingHeading;
+        for (const auto &c : shelfComponents) {
+            if (c.kind == Component::Kind::Heading) {
+                pendingHeading = c.text;
+            } else if (c.kind == Component::Kind::List || c.kind == Component::Kind::Grid) {
+                QVector<int> validRows;
+                validRows.reserve(c.rows.size());
+                for (const int row : c.rows) {
+                    if (row >= 0 && row < m_detailItems.size()) validRows.append(row);
+                }
+                if (validRows.isEmpty()) {
+                    pendingHeading.clear();
+                    continue;
+                }
+                if (!pendingHeading.isEmpty()) {
+                    auto *hdr = makeLabel(pendingHeading, true, 1.12);
+                    hdr->setContentsMargins(0, 8, 0, 2);
+                    m_detailResults->addWidget(hdr);
+                    pendingHeading.clear();
+                }
+                const bool allTracks = std::ranges::all_of(validRows, [this](int r) {
+                    return isPlayableTrack(m_detailItems.at(r));
+                });
+                if (c.kind == Component::Kind::List && allTracks) {
+                    m_detailResults->addWidget(buildDetailShelfTrackTable(validRows));
+                } else {
+                    m_detailResults->addWidget(buildDetailShelfCarousel(validRows));
+                }
+            }
+        }
+        if (!extraBodyComponents.isEmpty()) {
+            render(m_detailResults, extraBodyComponents, &item);
+        }
+        m_detailResults->addStretch(1);
+    } else {
+        m_detailResults->addWidget(heroFrame);
+        m_detailResults->addWidget(divider);
+        if (!extraBodyComponents.isEmpty()) {
+            render(m_detailResults, extraBodyComponents, &item);
+        }
+        m_detailResults->addStretch(1);
+    }
+}
+
+QWidget *ExtensionCatalogueView::buildDetailShelfTrackTable(const QVector<int> &rows)
+{
+    auto *table = new CatalogueTrackTable;
+    table->setObjectName(u"catalogueDetailShelfTracks"_s);
+    table->setAccessibleName(u"Songs"_s);
+    table->setShowPositionColumn(true);
+    table->setShowAlbumColumn(true);
+    if (!m_tableSettingsJson.isEmpty()) {
+        table->applyViewSettingsJson(m_tableSettingsJson);
+    }
+    table->setPlayingMediaKey(m_playingMediaKey);
+
+    const auto ratings = lookupRatingsForItems(m_detailItems, rows);
+    QVector<CatalogueTrackRow> trackRows;
+    trackRows.reserve(rows.size());
+    for (int i = 0; i < rows.size(); ++i) {
+        const int srcIdx = rows.at(i);
+        CatalogueTrackRow rowData = buildTrackRow(srcIdx, m_detailItems.at(srcIdx), false, ratings);
+        rowData.displayPosition = i + 1;
+        trackRows.append(std::move(rowData));
+    }
+    table->setRows(trackRows);
+
+    for (const int srcIdx : rows) {
+        const auto &item = m_detailItems.at(srcIdx);
+        addCover(item, ExtensionArtwork::Size::Row,
+                 {.title = itemTitle(item), .mediaPath = MediaRef{m_extension, item.source.ref.key}.toUri(),
+                  .trackTable = table, .trackRow = srcIdx}, true);
     }
 
-    if (!bodyComponents.isEmpty()) {
-        render(m_detailResults, bodyComponents, &item);
+    const int headerH = table->horizontalHeader()->height() > 0 ? table->horizontalHeader()->height() : 30;
+    const int rowH = table->verticalHeader()->defaultSectionSize() > 0 ? table->verticalHeader()->defaultSectionSize() : 34;
+    const int visibleRows = std::clamp(static_cast<int>(rows.size()), 1, 10);
+    table->setFixedHeight(headerH + visibleRows * rowH + 6);
+    table->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+
+    connect(table, &CatalogueTrackTable::viewSettingsChanged, this, [this, table] {
+        touchInteraction();
+        syncTableSettingsFrom(table);
+    });
+    connect(table, &CatalogueTrackTable::rowActivated, this, [this, table](int visibleRow) {
+        touchInteraction();
+        if (const auto *r = table->rowAt(visibleRow)) {
+            triggerDetailTrackPlay(r->sourceIndex);
+        }
+    });
+    connect(table, &CatalogueTrackTable::trackRatingChanged, this, [this](int sourceIndex, int rating) {
+        touchInteraction();
+        if (sourceIndex < 0 || sourceIndex >= m_detailItems.size()) return;
+        emit trackRatingChanged(trackFromCatalogueItem(m_detailItems.at(sourceIndex)), rating);
+    });
+    connect(table, &CatalogueTrackTable::rowsContextMenuRequested, this,
+            [this, table](const QVector<int> &visRows, const QPoint &globalPos) {
+        touchInteraction();
+        QVector<Item> chosen;
+        int singleRow = -1;
+        for (const int vr : visRows) {
+            if (const auto *r = table->rowAt(vr); r && r->sourceIndex >= 0 && r->sourceIndex < m_detailItems.size()) {
+                chosen.append(m_detailItems.at(r->sourceIndex));
+                if (visRows.size() == 1) singleRow = r->sourceIndex;
+            }
+        }
+        if (!chosen.isEmpty()) {
+            showItemContextMenu(globalPos, chosen, true, singleRow);
+        }
+    });
+    connect(table->verticalScrollBar(), &QScrollBar::valueChanged, this, [this] {
+        touchInteraction();
+        queueCovers();
+    });
+
+    m_detailTrackTables.append(table);
+    watchCovers(table->viewport());
+    return table;
+}
+
+QWidget *ExtensionCatalogueView::buildDetailShelfCarousel(const QVector<int> &rows)
+{
+    auto *list = new CatalogueListWidget;
+    list->setObjectName(u"catalogueDetailShelfGrid"_s);
+    list->setAccessibleName(u"Catalogue shelf"_s);
+    list->setUniformItemSizes(true);
+    list->setWordWrap(false);
+    list->setSelectionMode(QAbstractItemView::SingleSelection);
+    list->setFrameShape(QFrame::NoFrame);
+    list->isGridMode = true;
+    list->isHorizontalCarousel = true;
+
+    auto *delegate = new CatalogueCardDelegate(list);
+    delegate->gridCoverSide = m_gridCoverSide;
+    list->cardDelegate = delegate;
+    list->setItemDelegate(delegate);
+
+    list->setViewMode(QListView::IconMode);
+    list->setFlow(QListView::LeftToRight);
+    list->setWrapping(false);
+    list->setResizeMode(QListView::Adjust);
+    list->setMovement(QListView::Static);
+    list->setSpacing(10);
+    list->setGridSize(QSize(gridCardWidth(m_gridCoverSide), gridCardHeight(m_gridCoverSide)));
+    list->setIconSize(QSize(m_gridCoverSide, m_gridCoverSide));
+    list->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    list->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
+    list->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    list->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+
+    const bool canPlayCollection = hasCatalogueAction(u"play-collection"_s);
+    for (const int row : rows) {
+        const auto &item = m_detailItems.at(row);
+        const auto title = itemTitle(item);
+        const auto artist = credits(item);
+        const auto version = fact(item.fields.version);
+        const auto released = fact(item.fields.released);
+        QStringList subParts;
+        if (!artist.isEmpty()) subParts.append(artist);
+        else subParts.append(kindLabel(item.kind));
+        if (!released.isEmpty()) subParts.append(released);
+        else if (!version.isEmpty()) subParts.append(version);
+        const QString subtitle = subParts.join(u" · "_s);
+        const bool playable = isPlayableTrack(item) || (canPlayCollection && isPlayableCollection(item));
+
+        auto *entry = new QListWidgetItem(title, list);
+        entry->setData(RoleRowIndex, row);
+        entry->setData(RoleTitle, title);
+        entry->setData(RoleSubtitle, subtitle);
+        entry->setData(RoleDuration, formatDuration(item));
+        entry->setData(RolePlayable, playable);
+        entry->setData(RoleGridMode, true);
+
+        addCover(item, ExtensionArtwork::Size::Detail,
+                 {.title = title, .mediaPath = MediaRef{m_extension, item.source.ref.key}.toUri(),
+                  .list = list, .row = entry}, true);
     }
 
-    if (detailItems.isEmpty()) {
-        m_detailResults->addStretch();
-    }
+    list->setFixedHeight(gridCardHeight(m_gridCoverSide) + 22);
+    list->onInteraction = [this] { touchInteraction(); };
+    list->onQuickPlay = [this](int row) {
+        touchInteraction();
+        if (row >= 0 && row < m_detailItems.size()) triggerQuickPlay(m_detailItems.at(row), true);
+    };
+    list->onContextMenu = [this](int row, const QPoint &globalPos) {
+        touchInteraction();
+        if (row >= 0 && row < m_detailItems.size()) showItemContextMenu(globalPos, {m_detailItems.at(row)}, true);
+    };
+    list->onZoomDelta = [this](int stepDir) {
+        touchInteraction();
+        const int next = std::clamp(m_gridCoverSide + stepDir * kGridCoverStep, kMinGridCoverSide, kMaxGridCoverSide);
+        if (next == m_gridCoverSide) return;
+        m_gridCoverSide = next;
+        saveZoomSettings();
+        applyZoomToActiveLists();
+    };
+
+    m_detailListWidgets.append(list);
+    watchCovers(list->viewport());
+    connect(list->horizontalScrollBar(), &QScrollBar::valueChanged, this, [this] {
+        touchInteraction();
+        queueCovers();
+    });
+    connect(list, &QListWidget::itemActivated, this, [this](QListWidgetItem *entry) {
+        touchInteraction();
+        const int idx = entry->data(RoleRowIndex).toInt();
+        if (idx < 0 || idx >= m_detailItems.size()) return;
+        requestDetail(m_detailItems.at(idx));
+    });
+    return list;
 }
 
 void ExtensionCatalogueView::buildDetailTrackSection(const QVector<Item> &initialItems)
 {
-    auto *selBar = new QFrame;
-    selBar->setObjectName(u"catalogueDetailSelectionBar"_s);
-    const QPalette pal = palette();
-    QColor selBg = SelectionColors::tableSelectedFill(pal, true);
-    selBar->setStyleSheet(QStringLiteral(
-        "QFrame#catalogueDetailSelectionBar { background: %1; border-radius: 6px; padding: 4px 10px; }")
-        .arg(selBg.name(QColor::HexArgb)));
-    auto *selLayout = new QHBoxLayout(selBar);
-    selLayout->setContentsMargins(10, 6, 10, 6);
-    selLayout->setSpacing(8);
-    m_detailSelectionLabel = makeLabel({}, true, 0.95);
-    selLayout->addWidget(m_detailSelectionLabel);
-    selLayout->addStretch(1);
-
-    auto *selPlay = new QPushButton(u"Play selected"_s, selBar);
-    auto *selNext = new QPushButton(u"Play next"_s, selBar);
-    auto *selEnqueue = new QPushButton(u"Add to queue"_s, selBar);
-    auto *selClear = new QPushButton(u"Clear"_s, selBar);
-    selClear->setFlat(true);
-    connect(selPlay, &QPushButton::clicked, this, [this] { triggerDetailSelectedAction(u"play_now"_s); });
-    connect(selNext, &QPushButton::clicked, this, [this] { triggerDetailSelectedAction(u"play_next"_s); });
-    connect(selEnqueue, &QPushButton::clicked, this, [this] { triggerDetailSelectedAction(u"enqueue"_s); });
-    connect(selClear, &QPushButton::clicked, this, [this] {
-        if (m_detailTable) m_detailTable->clearSelection();
-    });
-    selLayout->addWidget(selPlay);
-    selLayout->addWidget(selNext);
-    selLayout->addWidget(selEnqueue);
-    selLayout->addWidget(selClear);
-    selBar->hide();
-    m_detailSelectionBar = selBar;
-    m_detailResults->addWidget(selBar);
-
     auto *table = new CatalogueTrackTable;
     table->setObjectName(u"catalogueDetailTracks"_s);
     table->setAccessibleName(u"Track list"_s);
@@ -2697,12 +3175,9 @@ void ExtensionCatalogueView::buildDetailTrackSection(const QVector<Item> &initia
         table->applyViewSettingsJson(m_tableSettingsJson);
     }
     table->setPlayingMediaKey(m_playingMediaKey);
-    table->setMinimumHeight(240);
+    table->setMinimumHeight(200);
     table->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
 
-    connect(table, &CatalogueTrackTable::selectionRowsChanged, this, [this](int) {
-        updateDetailSelectionBar();
-    });
     connect(table, &CatalogueTrackTable::viewSettingsChanged, this, [this, table] {
         touchInteraction();
         syncTableSettingsFrom(table);
@@ -2736,8 +3211,14 @@ void ExtensionCatalogueView::buildDetailTrackSection(const QVector<Item> &initia
     if (!m_detailDynamic) {
         connect(table, &CatalogueTrackTable::nearBottomReached, this, &ExtensionCatalogueView::loadMoreDetailTracks);
     }
-    connect(table->verticalScrollBar(), &QScrollBar::valueChanged, this, [this] {
+    connect(table->verticalScrollBar(), &QScrollBar::valueChanged, this, [this](int value) {
         touchInteraction();
+        if (value > 0 && m_detailHeroClip) {
+            if (auto *clip = static_cast<DetailHeroClip *>(m_detailHeroClip.data());
+                clip->scrollOffset() < clip->fullHeight()) {
+                clip->setScrollOffset(clip->fullHeight());
+            }
+        }
         queueCovers();
     });
 
@@ -2745,7 +3226,9 @@ void ExtensionCatalogueView::buildDetailTrackSection(const QVector<Item> &initia
     m_detailResults->addWidget(table, 1);
     watchCovers(table->viewport());
 
-    auto *footer = new QHBoxLayout;
+    auto *footerWidget = new QWidget;
+    footerWidget->setObjectName(u"catalogueDetailFooter"_s);
+    auto *footer = new QHBoxLayout(footerWidget);
     footer->setContentsMargins(4, 4, 4, 4);
     m_detailCountLabel = makeLabel({}, false, 0.92);
     m_detailCountLabel->setWordWrap(false);
@@ -2760,10 +3243,23 @@ void ExtensionCatalogueView::buildDetailTrackSection(const QVector<Item> &initia
     m_detailLoadMoreBtn->setCursor(Qt::PointingHandCursor);
     connect(m_detailLoadMoreBtn, &QPushButton::clicked, this, &ExtensionCatalogueView::loadMoreDetailTracks);
     footer->addWidget(m_detailLoadMoreBtn);
-    m_detailResults->addLayout(footer);
+    m_detailFooterWidget = footerWidget;
+    m_detailResults->addWidget(footerWidget, 0);
 
     appendDetailTrackRows(initialItems);
     updateDetailFooter();
+
+    if (!m_detailDynamic && !m_detailNext.isNull() && !m_detailLoadingMore && !m_detailLoadFailed) {
+        QTimer::singleShot(60, this, [this] {
+            if (!m_detailTable || m_detailDynamic || m_detailLoadingMore || m_detailLoadFailed
+                || m_detailNext.isNull() || m_stack->currentWidget() != m_detail) {
+                return;
+            }
+            if (m_detailTable->verticalScrollBar()->maximum() == 0) {
+                loadMoreDetailTracks();
+            }
+        });
+    }
 }
 
 void ExtensionCatalogueView::appendDetailTrackRows(const QVector<Item> &chunk)
@@ -2790,29 +3286,11 @@ void ExtensionCatalogueView::appendDetailTrackRows(const QVector<Item> &chunk)
     }
 }
 
-void ExtensionCatalogueView::updateDetailSelectionBar()
-{
-    if (!m_detailTable || !m_detailSelectionBar || !m_detailSelectionLabel) return;
-    const int count = static_cast<int>(m_detailTable->selectedRows().size());
-    m_detailSelectionBar->setVisible(count > 0);
-    if (count > 0) {
-        m_detailSelectionLabel->setText(count == 1 ? u"1 track selected"_s : u"%1 tracks selected"_s.arg(count));
-    }
-}
-
 void ExtensionCatalogueView::updateDetailFooter()
 {
-    if (!m_detailCountLabel || !m_detailLoadMoreBtn) return;
     const int shown = static_cast<int>(m_detailItems.size());
     const bool hasMore = !m_detailNext.isNull();
-    if (m_detailTotalCount && *m_detailTotalCount > shown) {
-        m_detailCountLabel->setText(u"Showing %1 of %2 tracks"_s.arg(shown).arg(*m_detailTotalCount));
-    } else if (hasMore) {
-        m_detailCountLabel->setText(u"Showing %1+ tracks"_s.arg(shown));
-    } else {
-        m_detailCountLabel->setText(shown == 1 ? u"1 track"_s : u"%1 tracks"_s.arg(shown));
-    }
-    if (m_detailHeroMeta && m_detailRoot) {
+    if (m_detailHeroMeta && m_detailRoot && m_detailTable) {
         QStringList metaBits{kindLabel(m_detailRoot->kind)};
         if (const auto version = fact(m_detailRoot->fields.version); !version.isEmpty()) metaBits.append(version);
         if (m_detailTotalCount && *m_detailTotalCount > 0) {
@@ -2822,6 +3300,46 @@ void ExtensionCatalogueView::updateDetailFooter()
         }
         if (const auto dur = formatDuration(*m_detailRoot); !dur.isEmpty()) metaBits.append(dur);
         m_detailHeroMeta->setText(metaBits.join(u" · "_s));
+    }
+
+    if (!m_detailFooterWidget || !m_detailCountLabel || !m_detailLoadMoreBtn) return;
+
+    if (!m_detailDynamic) {
+        // Finite albums and playlists paginate automatically on scroll; hide the footer when complete.
+        if (!hasMore && !m_detailLoadingMore && !m_detailLoadFailed) {
+            m_detailFooterWidget->hide();
+            return;
+        }
+        m_detailFooterWidget->show();
+        if (m_detailLoadingMore) {
+            m_detailCountLabel->setText(u"Loading more tracks…"_s);
+            m_detailLoadMoreBtn->hide();
+        } else if (m_detailLoadFailed && hasMore) {
+            m_detailCountLabel->setText(u"Could not load remaining tracks."_s);
+            m_detailLoadMoreBtn->setText(u"Retry"_s);
+            m_detailLoadMoreBtn->setEnabled(true);
+            m_detailLoadMoreBtn->show();
+        } else {
+            if (m_detailTotalCount && *m_detailTotalCount > shown) {
+                m_detailCountLabel->setText(u"Showing %1 of %2 tracks"_s.arg(shown).arg(*m_detailTotalCount));
+            } else {
+                m_detailCountLabel->setText(u"Showing %1+ tracks"_s.arg(shown));
+            }
+            m_detailLoadMoreBtn->hide();
+        }
+        return;
+    }
+
+    // Dynamic feeds (such as radio mixes) keep explicit manual pagination.
+    if (!hasMore && !m_detailLoadingMore) {
+        m_detailFooterWidget->hide();
+        return;
+    }
+    m_detailFooterWidget->show();
+    if (hasMore) {
+        m_detailCountLabel->setText(u"Showing %1+ tracks"_s.arg(shown));
+    } else {
+        m_detailCountLabel->setText(shown == 1 ? u"1 track"_s : u"%1 tracks"_s.arg(shown));
     }
     m_detailLoadMoreBtn->setVisible(hasMore || m_detailLoadingMore);
     m_detailLoadMoreBtn->setEnabled(hasMore && !m_detailLoadingMore);
@@ -2895,36 +3413,6 @@ void ExtensionCatalogueView::triggerLikedTrackPlay(int sourceIndex)
     emit directActionRequested(std::move(sel), itemTitle(m_items.at(sourceIndex)));
 }
 
-void ExtensionCatalogueView::triggerDetailSelectedAction(const QString &actionKind)
-{
-    if (!m_detailTable || !m_client || !m_ready) return;
-    const QVector<int> selRows = m_detailTable->selectedRows();
-    if (selRows.size() == 1 && actionKind == u"play_now"_s) {
-        if (const auto *r = m_detailTable->rowAt(selRows.first())) {
-            triggerDetailTrackPlay(r->sourceIndex);
-        }
-        return;
-    }
-    QVector<Reference> refs;
-    for (const int visibleRow : selRows) {
-        const auto *r = m_detailTable->rowAt(visibleRow);
-        if (r && r->sourceIndex >= 0 && r->sourceIndex < m_detailItems.size()) {
-            const auto &it = m_detailItems.at(r->sourceIndex);
-            if (isPlayableTrack(it)) refs.append(it.source.ref);
-        }
-    }
-    if (refs.isEmpty()) return;
-    DirectActionSelection sel;
-    sel.route = m_route;
-    sel.serial = m_detailCovers.serial;
-    sel.detail = true;
-    sel.session = m_session;
-    sel.subjects = std::move(refs);
-    sel.action = actionKind;
-    sel.revision = m_client->snapshot().queue.revision;
-    emit directActionRequested(std::move(sel), actionKind);
-}
-
 void ExtensionCatalogueView::triggerQuickPlay(const Item &item, bool detail, const QString &actionOverride)
 {
     if (!m_client || !m_ready) return;
@@ -2945,6 +3433,65 @@ void ExtensionCatalogueView::triggerQuickPlay(const Item &item, bool detail, con
     emit directActionRequested(std::move(sel), itemTitle(item));
 }
 
+void ExtensionCatalogueView::appendGoToNavigationActions(QMenu *menu, const Item &item, bool excludeCurrentDetail)
+{
+    if (!menu) return;
+
+    std::optional<std::pair<Reference, QString>> albumNav;
+    if (item.release && item.release->ref && !item.release->ref->key.isEmpty()) {
+        Reference ref = *item.release->ref;
+        if (ref.service.isEmpty()) ref.service = serviceNameForItem(item, m_extension);
+        const bool sameAsCurrent = excludeCurrentDetail && m_detailRoot
+            && (m_detailRoot->kind == SubjectKind::Release || m_detailRoot->kind == SubjectKind::ReleaseGroup)
+            && m_detailRoot->source.ref.key == ref.key;
+        if (!sameAsCurrent) {
+            albumNav = {ref, item.release->title};
+        }
+    }
+
+    QVector<std::pair<Reference, QString>> artistNavs;
+    QSet<QString> seenArtistKeys;
+    if (const auto *cr = std::get_if<QVector<Credit>>(&item.fields.credits)) {
+        for (const auto &credit : *cr) {
+            if (credit.artist.ref.key.isEmpty() || credit.artist.ref.key.startsWith(u"name-"_s)) continue;
+            if (seenArtistKeys.contains(credit.artist.ref.key)) continue;
+            seenArtistKeys.insert(credit.artist.ref.key);
+            const bool sameAsCurrent = excludeCurrentDetail && m_detailRoot
+                && m_detailRoot->kind == SubjectKind::Artist
+                && m_detailRoot->source.ref.key == credit.artist.ref.key;
+            if (sameAsCurrent) continue;
+            Reference ref = credit.artist.ref;
+            if (ref.service.isEmpty()) ref.service = serviceNameForItem(item, m_extension);
+            artistNavs.append({ref, credit.name});
+        }
+    }
+
+    if (!albumNav && artistNavs.isEmpty()) return;
+
+    if (!menu->isEmpty()) menu->addSeparator();
+    if (albumNav) {
+        const auto [ref, title] = *albumNav;
+        menu->addAction(u"Go to album"_s, this, [this, ref, title] {
+            requestDetailRef(ref, SubjectKind::Release, title, true);
+        });
+    }
+    if (artistNavs.size() == 1) {
+        const auto [ref, name] = artistNavs.first();
+        menu->addAction(u"Go to artist"_s, this, [this, ref, name] {
+            requestDetailRef(ref, SubjectKind::Artist, name, true);
+        });
+    } else if (artistNavs.size() > 1) {
+        auto *artistMenu = menu->addMenu(u"Go to artist"_s);
+        for (const auto &[ref, name] : artistNavs) {
+            QString label = name.isEmpty() ? u"Artist"_s : name;
+            label.replace(u'&', u"&&"_s);
+            artistMenu->addAction(label, this, [this, ref, name] {
+                requestDetailRef(ref, SubjectKind::Artist, name, true);
+            });
+        }
+    }
+}
+
 void ExtensionCatalogueView::showItemContextMenu(const QPoint &globalPos, const QVector<Item> &items,
                                                  bool detail, int singleSourceIndex)
 {
@@ -2952,6 +3499,8 @@ void ExtensionCatalogueView::showItemContextMenu(const QPoint &globalPos, const 
     QMenu menu(this);
     const bool single = items.size() == 1;
     const Item &first = items.first();
+    const bool isDifferentFromCurrentDetail = !detail || !m_detailRoot
+        || m_detailRoot->source.ref.key != first.source.ref.key;
 
     bool allPlayableTracks = std::ranges::all_of(items, isPlayableTrack);
     if (allPlayableTracks) {
@@ -2982,6 +3531,9 @@ void ExtensionCatalogueView::showItemContextMenu(const QPoint &globalPos, const 
                 emit startExtensionRadioRequested(m_extension, trackFromCatalogueItem(first));
             });
         }
+        if (single) {
+            appendGoToNavigationActions(&menu, first, detail);
+        }
         if (single && !detail) {
             menu.addSeparator();
             menu.addAction(u"Open details"_s, this, [this, first] { requestDetail(first); });
@@ -3001,7 +3553,8 @@ void ExtensionCatalogueView::showItemContextMenu(const QPoint &globalPos, const 
             menu.addSeparator();
             menu.addAction(u"Start radio"_s, this, [this, first, detail] { triggerQuickPlay(first, detail, u"start-radio"_s); });
         }
-        if (!detail) {
+        appendGoToNavigationActions(&menu, first, detail);
+        if (isDifferentFromCurrentDetail) {
             menu.addSeparator();
             menu.addAction(u"Open details"_s, this, [this, first] { requestDetail(first); });
         }
@@ -3009,7 +3562,10 @@ void ExtensionCatalogueView::showItemContextMenu(const QPoint &globalPos, const 
         if (hasCatalogueAction(u"start-radio"_s) && first.kind == SubjectKind::Artist) {
             menu.addAction(u"Start artist radio"_s, this, [this, first, detail] { triggerQuickPlay(first, detail, u"start-radio"_s); });
         }
-        if (!detail) menu.addAction(u"Open details"_s, this, [this, first] { requestDetail(first); });
+        if (isDifferentFromCurrentDetail) {
+            if (!menu.isEmpty()) menu.addSeparator();
+            menu.addAction(u"Open details"_s, this, [this, first] { requestDetail(first); });
+        }
     }
 
     if (!menu.isEmpty()) menu.exec(globalPos);
@@ -3072,7 +3628,42 @@ void ExtensionCatalogueView::collection(QVBoxLayout *layout, const QVector<int> 
 
 bool ExtensionCatalogueView::eventFilter(QObject *object, QEvent *event)
 {
-    if (event->type() == QEvent::Show || event->type() == QEvent::Resize) queueCovers();
+    if (event->type() == QEvent::Show || event->type() == QEvent::Resize) {
+        queueCovers();
+    } else if (event->type() == QEvent::Wheel && m_detailHeroClip && m_detailTable
+               && m_stack->currentWidget() == m_detail
+               && (object == m_detailHeroClip || object == m_detailTable->viewport())) {
+        auto *we = static_cast<QWheelEvent *>(event);
+        if (!we->modifiers().testFlag(Qt::ControlModifier)) {
+            int dy = we->pixelDelta().y();
+            if (dy == 0) dy = we->angleDelta().y() / 2;
+            if (dy != 0) {
+                auto *clip = static_cast<DetailHeroClip *>(m_detailHeroClip.data());
+                const int fullH = clip->fullHeight();
+                const int curOff = clip->scrollOffset();
+                auto *vbar = m_detailTable->verticalScrollBar();
+                const bool canScrollTable = vbar && vbar->maximum() > 0;
+                if (dy < 0) {
+                    if ((canScrollTable || curOff > 0) && curOff < fullH) {
+                        clip->setScrollOffset(std::min(fullH, curOff - dy));
+                        touchInteraction();
+                        queueCovers();
+                        we->accept();
+                        return true;
+                    }
+                } else if (dy > 0) {
+                    const bool atTop = !vbar || vbar->value() <= vbar->minimum();
+                    if (atTop && curOff > 0) {
+                        clip->setScrollOffset(std::max(0, curOff - dy));
+                        touchInteraction();
+                        queueCovers();
+                        we->accept();
+                        return true;
+                    }
+                }
+            }
+        }
+    }
     return QWidget::eventFilter(object, event);
 }
 
@@ -3185,7 +3776,7 @@ void ExtensionCatalogueView::setCover(const CoverTarget &target, ExtensionArtwor
 {
     const auto description = (icon.isNull() ? u"Artwork unavailable for %1"_s : u"Cover artwork for %1"_s).arg(target.title);
     if (target.label) {
-        const int side = static_cast<int>(size);
+        const int side = target.label->width() > 0 ? target.label->width() : static_cast<int>(size);
         if (icon.isNull()) {
             QPixmap placeholder(side, side);
             placeholder.fill(Qt::transparent);
@@ -3194,7 +3785,7 @@ void ExtensionCatalogueView::setCover(const CoverTarget &target, ExtensionArtwor
             paintPlaceholderCover(&p, QRectF(0, 0, side, side), palette(), 8.0);
             target.label->setPixmap(placeholder);
         } else {
-            target.label->setPixmap(roundedPixmap(icon.pixmap(side), side, 8.0));
+            target.label->setPixmap(roundedPixmap(icon.pixmap(static_cast<int>(size)), side, 8.0));
         }
         target.label->setAccessibleName(description);
     } else if (target.trackTable && target.trackRow >= 0) {
@@ -3221,19 +3812,22 @@ void ExtensionCatalogueView::addCover(const Item &item, ExtensionArtwork::Size s
     else match->targets.append(std::move(target));
 }
 
-void ExtensionCatalogueView::coverLabel(QLayout *layout, const Item &item, ExtensionArtwork::Size size, bool detail)
+void ExtensionCatalogueView::coverLabel(QLayout *layout, const Item &item, ExtensionArtwork::Size size,
+                                        bool detail, int displaySide)
 {
+    const int side = displaySide > 0 ? displaySide : static_cast<int>(size);
     auto *cover = makeLabel();
-    cover->setFixedSize(static_cast<int>(size), static_cast<int>(size));
+    cover->setFixedSize(side, side);
     cover->setAlignment(Qt::AlignCenter);
     layout->addWidget(cover);
-    addCover(item, size, {.title = itemTitle(item), .label = cover}, detail);
+    addCover(item, size, {.title = itemTitle(item), .mediaPath = {}, .label = cover}, detail);
 }
 
-void ExtensionCatalogueView::action(QLayout *layout, const Component &component, const Item *detail, bool primary)
+void ExtensionCatalogueView::action(QLayout *layout, const Component &component, const Item *detail,
+                                    bool primary, const QString &labelOverride)
 {
     using enum Component::Action;
-    auto text = component.text;
+    auto text = labelOverride.isEmpty() ? component.text : labelOverride;
     auto *button = new QPushButton(text.replace(u'&', u"&&"_s));
     button->setCursor(Qt::PointingHandCursor);
     if (primary) {
@@ -3287,5 +3881,55 @@ void ExtensionCatalogueView::action(QLayout *layout, const Component &component,
     } else {
         button->setEnabled(false);
         button->setToolTip(u"This action is unavailable in the catalogue."_s);
+    }
+}
+
+void ExtensionCatalogueView::addComponentActionToMenu(QMenu *menu, const Component &component, const Item *detail)
+{
+    using enum Component::Action;
+    if (!menu) return;
+    QString text = component.text;
+    if (text == u"Enqueue all"_s) text = u"Add to queue"_s;
+    text.replace(u'&', u"&&"_s);
+    auto *act = menu->addAction(text);
+    const auto target = component.target;
+    if (component.action == Search) {
+        connect(act, &QAction::triggered, this, [this, target] {
+            touchInteraction();
+            m_search->setText(target);
+            requestPage(ExtensionCatalogue::Search{target, {}});
+        });
+    } else if (component.action == OpenDestination && std::ranges::any_of(m_destinations, [&](const auto &destination) {
+        return destination.id == target;
+    })) {
+        connect(act, &QAction::triggered, this, [this, target] {
+            touchInteraction();
+            emit destinationRequested(m_extension, target);
+        });
+    } else if (component.action != Unavailable && component.action != OpenDestination) {
+        QVector<ExtensionActionField> fields;
+        if (component.action == Invoke) {
+            const auto declaration = std::ranges::find(m_actions, target, &ExtensionAction::id);
+            if (declaration == m_actions.end() || !declaration->catalogue) {
+                act->setEnabled(false);
+                return;
+            }
+            fields = declaration->catalogue->fields;
+        }
+        const auto subject = component.actionRow < 0 ? Reference{}
+            : (detail ? detail->source.ref : m_items.at(component.actionRow).source.ref);
+        const auto serial = detail ? m_detailCovers.serial : m_pageCovers.serial;
+        ActionSelection selection{m_route, serial, detail != nullptr, m_session, component.actionIndex, subject, 0};
+        connect(act, &QAction::triggered, this,
+            [this, selection, label = component.text, fields]() mutable {
+                touchInteraction();
+                if (!m_client || !m_ready || m_route != selection.route || m_session != selection.session
+                    || selection.detail != (m_stack->currentWidget() == m_detail)) return;
+                selection.serial = selection.detail ? m_detailCovers.serial : m_pageCovers.serial;
+                selection.revision = m_client->snapshot().queue.revision;
+                emit actionRequested(selection, label, fields);
+            });
+    } else {
+        act->setEnabled(false);
     }
 }

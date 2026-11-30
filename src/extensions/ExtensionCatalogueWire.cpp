@@ -417,7 +417,8 @@ private:
 
 class PresentationReader {
 public:
-    explicit PresentationReader(qsizetype items) : itemCount(items) {}
+    explicit PresentationReader(qsizetype actionItems, qsizetype listItems = -1)
+        : actionItemCount(actionItems), listItemCount(listItems >= 0 ? listItems : actionItems) {}
 
     bool read(const QJsonValue &value, QVector<Component> &out, int depth = 1)
     {
@@ -435,10 +436,11 @@ public:
         return true;
     }
 
-    qsizetype bytes() const { return components * qsizetype(sizeof(Component)) + textSize + itemCount * qsizetype(sizeof(int)); }
+    qsizetype bytes() const { return components * qsizetype(sizeof(Component)) + textSize + std::max(actionItemCount, listItemCount) * qsizetype(sizeof(int)); }
 
 private:
-    const qsizetype itemCount;
+    const qsizetype actionItemCount;
+    const qsizetype listItemCount;
     qsizetype components = 0, textSize = 0;
     int actions = 0;
     QSet<int> usedRows;
@@ -455,10 +457,10 @@ private:
     {
         if (!value.isArray()) return false;
         const auto array = value.toArray();
-        if (array.size() > itemCount - usedRows.size()) return false;
+        if (array.size() > listItemCount - usedRows.size()) return false;
         for (const auto &entry : array) {
             const auto row = entry.toInteger(-1);
-            if (row < 0 || row >= itemCount || usedRows.contains(int(row))) return false;
+            if (row < 0 || row >= listItemCount || usedRows.contains(int(row))) return false;
             usedRows.insert(int(row));
             out.append(int(row));
         }
@@ -490,7 +492,7 @@ private:
         if (out.action == OpenDestination || (out.action == Invoke && !object.contains("subject"_L1))) return true;
         const auto subject = object.value("subject"_L1).toObject();
         const auto row = subject.value("row"_L1).toInteger(-1);
-        if (subject.size() != 1 || row < 0 || row >= itemCount) return false;
+        if (subject.size() != 1 || row < 0 || row >= actionItemCount) return false;
         out.actionRow = int(row);
         if (out.action == Rate) {
             const auto rating = object.value("value"_L1);
@@ -514,7 +516,7 @@ private:
         if (object.contains("artwork"_L1) || (!cover.isUndefined() && !cover.isBool())) return false;
         if (!object.contains("subject"_L1)) return cover.isUndefined();
         const auto row = subject.value("row"_L1).toInteger(-1);
-        if (subject.size() != 1 || row < 0 || row >= itemCount) return false;
+        if (subject.size() != 1 || row < 0 || row >= actionItemCount) return false;
         out.subject = Component::HeaderSubject{int(row), cover.toBool()};
         return true;
     }
@@ -595,7 +597,7 @@ std::optional<Request> encode(const Query &query, const ExtensionConnectionRef &
         if constexpr (std::is_same_v<T, Detail>) {
             if (!validRef(input.ref) || !compatible(input.ref, input.kind)) return {};
             params.insert("ref"_L1, QJsonObject{{u"service"_s, input.ref.service}, {u"item"_s, input.ref.item}, {u"key"_s, input.ref.key}});
-            if (input.limit > 0) params.insert("limit"_L1, std::clamp(input.limit, 1, 100));
+            if (input.limit > 0) params.insert("limit"_L1, std::clamp(input.limit, 1, 200));
             return Request{u"catalogue.detail"_s, std::move(params)};
         } else if constexpr (std::is_same_v<T, Browse>) {
             if (input.destination.isEmpty() || !safeText(input.destination, keyBytes)) return {};
@@ -644,7 +646,8 @@ std::optional<Decoded> decode(const QJsonObject &response, const Query &query)
         const auto document = presentation.toObject();
         auto &layout = result.presentation;
         const auto *page = std::get_if<Page>(&result.content);
-        PresentationReader layoutReader(page ? page->items.size() : 1);
+        PresentationReader layoutReader(page ? page->items.size() : 1,
+                                        page ? page->items.size() : result.detailItems.size());
         if (shallow(presentation, maxDepth - 1) && document.value("pm_version"_L1) == QJsonValue(1)
             && layoutReader.read(document.value("components"_L1), layout.components)
             && result.retainedBytes + layoutReader.bytes() <= resultBytes) {

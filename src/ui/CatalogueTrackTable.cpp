@@ -977,10 +977,17 @@ void CatalogueTrackTable::updatePlayingRow()
 void CatalogueTrackTable::checkNearBottom()
 {
     auto *vbar = verticalScrollBar();
-    const int minOverflow = verticalHeader()->defaultSectionSize() * 2;
-    if (!vbar || vbar->maximum() <= minOverflow || vbar->value() <= 0) return;
-    if (vbar->value() >= vbar->maximum() - 120) {
-        emit nearBottomReached();
+    if (!vbar || vbar->maximum() <= 0 || vbar->value() <= 0) return;
+    if (verticalScrollMode() == QAbstractItemView::ScrollPerItem) {
+        const int threshold = std::max(1, vbar->maximum() - 8);
+        if (vbar->value() >= threshold) {
+            emit nearBottomReached();
+        }
+    } else {
+        const int threshold = std::max(1, vbar->maximum() - 180);
+        if (vbar->value() >= threshold) {
+            emit nearBottomReached();
+        }
     }
 }
 

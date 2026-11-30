@@ -73,6 +73,8 @@ RightSidebar::RightSidebar(QWidget *parent)
     connect(m_queueTable, &QueueTable::viewSettingsChanged, this, &RightSidebar::viewSettingsChanged);
     connect(m_queueTable, &QueueTable::annotationRetryRequested, this, &RightSidebar::annotationRetryRequested);
     connect(m_queueTable, &QueueTable::loadMoreRequested, this, &RightSidebar::loadMoreRequested);
+    connect(m_queueTable, &QueueTable::openExtensionAlbumRequested, this, &RightSidebar::openExtensionAlbumRequested);
+    connect(m_queueTable, &QueueTable::openExtensionArtistRequested, this, &RightSidebar::openExtensionArtistRequested);
 
     m_trackInfoPanel = new TrackInfoPanel(m_splitter);
     connect(m_trackInfoPanel, &TrackInfoPanel::artistRequested, this, &RightSidebar::artistRequested);

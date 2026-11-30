@@ -4940,9 +4940,20 @@ void AppCore::submitCatalogueAction(ExtensionCatalogue::ActionSelection selectio
             if (const auto *name = std::get_if<QString>(&item.fields.name)) track.title = *name;
         }
         if (const auto *credits = std::get_if<QVector<Credit>>(&item.fields.credits)) {
-            for (const auto &credit : *credits) track.artistName += credit.name + credit.join.value_or(QString());
+            for (const auto &credit : *credits) {
+                track.artistName += credit.name + credit.join.value_or(QString());
+                if (track.extensionArtistKey.isEmpty() && !credit.artist.ref.key.isEmpty()
+                    && !credit.artist.ref.key.startsWith(QLatin1String("name-"))) {
+                    track.extensionArtistKey = credit.artist.ref.key;
+                }
+            }
         }
-        if (item.release) track.albumTitle = item.release->title;
+        if (item.release) {
+            track.albumTitle = item.release->title;
+            if (item.release->ref && !item.release->ref->key.isEmpty()) {
+                track.extensionAlbumKey = item.release->ref->key;
+            }
+        }
         if (item.trackNumber) track.trackNumber = *item.trackNumber;
         if (!item.likeStatus.isEmpty()) track.extensionLikeStatus = item.likeStatus;
         if (const auto *released = std::get_if<QString>(&item.fields.released)) track.date = *released;
@@ -4992,6 +5003,8 @@ void AppCore::submitCatalogueAction(ExtensionCatalogue::ActionSelection selectio
                     track.bitDepth = std::max(0, obj.value(QStringLiteral("bit_depth")).toInt());
                     track.channels = std::max(0, obj.value(QStringLiteral("channels")).toInt());
                     track.extensionLikeStatus = obj.value(QStringLiteral("like_status")).toString().trimmed();
+                    track.extensionAlbumKey = obj.value(QStringLiteral("album_key")).toString().trimmed();
+                    track.extensionArtistKey = obj.value(QStringLiteral("artist_key")).toString().trimmed();
                     if (const auto art = obj.value(QStringLiteral("artwork")).toObject(); !art.isEmpty()) {
                         track.extensionArtworkRef = art.value(QStringLiteral("ref")).toString();
                         track.extensionArtworkSha256 = art.value(QStringLiteral("sha256")).toString();
@@ -5048,9 +5061,20 @@ void AppCore::submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelect
             if (const auto *name = std::get_if<QString>(&item.fields.name)) track.title = *name;
         }
         if (const auto *credits = std::get_if<QVector<Credit>>(&item.fields.credits)) {
-            for (const auto &credit : *credits) track.artistName += credit.name + credit.join.value_or(QString());
+            for (const auto &credit : *credits) {
+                track.artistName += credit.name + credit.join.value_or(QString());
+                if (track.extensionArtistKey.isEmpty() && !credit.artist.ref.key.isEmpty()
+                    && !credit.artist.ref.key.startsWith(QLatin1String("name-"))) {
+                    track.extensionArtistKey = credit.artist.ref.key;
+                }
+            }
         }
-        if (item.release) track.albumTitle = item.release->title;
+        if (item.release) {
+            track.albumTitle = item.release->title;
+            if (item.release->ref && !item.release->ref->key.isEmpty()) {
+                track.extensionAlbumKey = item.release->ref->key;
+            }
+        }
         if (item.trackNumber) track.trackNumber = *item.trackNumber;
         if (!item.likeStatus.isEmpty()) track.extensionLikeStatus = item.likeStatus;
         if (const auto *released = std::get_if<QString>(&item.fields.released)) track.date = *released;
@@ -5170,6 +5194,8 @@ void AppCore::submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelect
                 track.bitDepth = std::max(0, obj.value(QStringLiteral("bit_depth")).toInt());
                 track.channels = std::max(0, obj.value(QStringLiteral("channels")).toInt());
                 track.extensionLikeStatus = obj.value(QStringLiteral("like_status")).toString().trimmed();
+                track.extensionAlbumKey = obj.value(QStringLiteral("album_key")).toString().trimmed();
+                track.extensionArtistKey = obj.value(QStringLiteral("artist_key")).toString().trimmed();
                 if (const auto art = obj.value(QStringLiteral("artwork")).toObject(); !art.isEmpty()) {
                     track.extensionArtworkRef = art.value(QStringLiteral("ref")).toString();
                     track.extensionArtworkSha256 = art.value(QStringLiteral("sha256")).toString();
@@ -5725,7 +5751,9 @@ QJsonObject AppCore::submitQueueTracks(const QVector<Track> &tracks, QueuePlacem
 
 bool AppCore::dynamicQueueHasMore() const
 {
-    return m_dynamicQueueContinuation && !m_dynamicQueueContinuation->nextCursor.isNull();
+    return m_dynamicQueueContinuation
+        && m_dynamicQueueContinuation->isDynamic
+        && !m_dynamicQueueContinuation->nextCursor.isNull();
 }
 
 bool AppCore::dynamicQueueLoading() const
@@ -5943,9 +5971,20 @@ void AppCore::requestMoreDynamicQueueTracks()
                     if (const auto *name = std::get_if<QString>(&item.fields.name)) track.title = *name;
                 }
                 if (const auto *credits = std::get_if<QVector<Credit>>(&item.fields.credits)) {
-                    for (const auto &credit : *credits) track.artistName += credit.name + credit.join.value_or(QString());
+                    for (const auto &credit : *credits) {
+                        track.artistName += credit.name + credit.join.value_or(QString());
+                        if (track.extensionArtistKey.isEmpty() && !credit.artist.ref.key.isEmpty()
+                            && !credit.artist.ref.key.startsWith(QLatin1String("name-"))) {
+                            track.extensionArtistKey = credit.artist.ref.key;
+                        }
+                    }
                 }
-                if (item.release) track.albumTitle = item.release->title;
+                if (item.release) {
+                    track.albumTitle = item.release->title;
+                    if (item.release->ref && !item.release->ref->key.isEmpty()) {
+                        track.extensionAlbumKey = item.release->ref->key;
+                    }
+                }
                 if (item.trackNumber) track.trackNumber = *item.trackNumber;
                 if (!item.likeStatus.isEmpty()) track.extensionLikeStatus = item.likeStatus;
                 if (const auto *released = std::get_if<QString>(&item.fields.released)) track.date = *released;

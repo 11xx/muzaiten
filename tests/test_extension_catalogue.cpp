@@ -2436,6 +2436,66 @@ private slots:
         QVERIFY(decoded->detailTotalCount.has_value());
         QCOMPARE(*decoded->detailTotalCount, 166);
     }
+
+    void artistMultiShelfDetailWire()
+    {
+        const Reference artistRef{u"ytm"_s, u"artist"_s, u"UC_ARTIST_1"_s};
+        const Detail query{artistRef, SubjectKind::Artist, {}, 200};
+        const ExtensionConnectionRef conn{u"0123456789abcdef0123456789abcdef"_s, 1};
+        const auto encoded = Wire::encode(query, conn);
+        QVERIFY(encoded.has_value());
+        QCOMPARE(encoded->params.value(u"limit"_s).toInt(), 200);
+
+        const QJsonObject artistItem{
+            {u"ref"_s, QJsonObject{{u"service"_s, u"ytm"_s}, {u"item"_s, u"artist"_s}, {u"key"_s, u"UC_ARTIST_1"_s}}},
+            {u"subject_kind"_s, u"artist"_s},
+            {u"fields"_s, QJsonObject{{u"name"_s, u"Synth Artist"_s}}}
+        };
+        const QJsonObject songRow{
+            {u"ref"_s, QJsonObject{{u"service"_s, u"ytm"_s}, {u"item"_s, u"recording"_s}, {u"key"_s, u"vid_s1"_s}}},
+            {u"subject_kind"_s, u"recording"_s},
+            {u"playable"_s, true},
+            {u"fields"_s, QJsonObject{{u"title"_s, u"Hit Song"_s}, {u"duration_ms"_s, 210000}}}
+        };
+        const QJsonObject albumRow{
+            {u"ref"_s, QJsonObject{{u"service"_s, u"ytm"_s}, {u"item"_s, u"album"_s}, {u"key"_s, u"MPRE_ALB1"_s}}},
+            {u"subject_kind"_s, u"release"_s},
+            {u"fields"_s, QJsonObject{{u"title"_s, u"Neon LP"_s}, {u"released"_s, u"2025"_s}}}
+        };
+        const QJsonObject presentation{
+            {u"pm_version"_s, 1},
+            {u"components"_s, QJsonArray{
+                QJsonObject{{u"type"_s, u"header"_s}, {u"title"_s, u"Synth Artist"_s}, {u"subtitle"_s, u"1.8M subscribers"_s}},
+                QJsonObject{{u"type"_s, u"heading"_s}, {u"text"_s, u"Songs"_s}},
+                QJsonObject{{u"type"_s, u"list"_s}, {u"rows"_s, QJsonArray{0}}},
+                QJsonObject{{u"type"_s, u"heading"_s}, {u"text"_s, u"Albums"_s}},
+                QJsonObject{{u"type"_s, u"grid"_s}, {u"rows"_s, QJsonArray{1}}}
+            }}
+        };
+        const QJsonObject response{
+            {u"item"_s, artistItem},
+            {u"items"_s, QJsonArray{songRow, albumRow}},
+            {u"presentation"_s, presentation}
+        };
+        const auto decoded = Wire::decode(response, query);
+        QVERIFY(decoded.has_value());
+        QCOMPARE(decoded->presentation.mode, Presentation::Mode::Layout);
+        QCOMPARE(decoded->detailItems.size(), 2);
+        QCOMPARE(decoded->presentation.components.size(), 5);
+        QCOMPARE(decoded->presentation.components.at(2).kind, Component::Kind::List);
+        QCOMPARE(decoded->presentation.components.at(4).kind, Component::Kind::Grid);
+
+        // Out-of-range detail list row must still safely fall back.
+        QJsonObject badPres = presentation;
+        badPres.insert(u"components"_s, QJsonArray{
+            QJsonObject{{u"type"_s, u"list"_s}, {u"rows"_s, QJsonArray{99}}}
+        });
+        QJsonObject badResp = response;
+        badResp.insert(u"presentation"_s, badPres);
+        const auto badDecoded = Wire::decode(badResp, query);
+        QVERIFY(badDecoded.has_value());
+        QCOMPARE(badDecoded->presentation.mode, Presentation::Mode::Fallback);
+    }
 };
 
 int main(int argc, char **argv)

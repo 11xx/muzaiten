@@ -77,6 +77,14 @@ bool applySourceMetadata(Track &track, const PlayableSource &source)
         if (!meta.likeStatus.isEmpty() && track.extensionLikeStatus.isEmpty()) {
             track.extensionLikeStatus = meta.likeStatus;
         }
+        if (!meta.albumKey.isEmpty() && track.extensionAlbumKey.isEmpty()) {
+            track.extensionAlbumKey = meta.albumKey;
+            metadataBackfilled = true;
+        }
+        if (!meta.artistKey.isEmpty() && track.extensionArtistKey.isEmpty()) {
+            track.extensionArtistKey = meta.artistKey;
+            metadataBackfilled = true;
+        }
     }
     return metadataBackfilled;
 }

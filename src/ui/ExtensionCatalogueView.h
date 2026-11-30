@@ -41,6 +41,8 @@ public:
                            int rating0To100, bool hasUserRating);
     void setPlayingTrackPath(const QString &mediaPath);
     void open(const ExtensionStatus &extension, const ExtensionDestination &destination);
+    void openItemDetail(const ExtensionStatus &extension, ExtensionCatalogue::SubjectKind kind,
+                        const QString &itemKey, const QString &displayTitle = {});
     void setExtensions(const QVector<ExtensionStatus> &extensions);
     void suspend();
     void leave();
@@ -113,6 +115,11 @@ private:
         QStringList order;
         QSet<QString> hidden;
     };
+    struct DetailHistoryEntry {
+        ExtensionCatalogue::Reference ref;
+        ExtensionCatalogue::SubjectKind kind = ExtensionCatalogue::SubjectKind::Playlist;
+        QString title;
+    };
 
     bool eventFilter(QObject *object, QEvent *event) override;
     void applyTheme();
@@ -145,12 +152,15 @@ private:
     void acceptCover(ExtensionArtwork::RouteImage update);
     void addCover(const ExtensionCatalogue::Item &item, ExtensionArtwork::Size size, CoverTarget target, bool detail);
     void setCover(const CoverTarget &target, ExtensionArtwork::Size size, const QIcon &icon);
-    void coverLabel(QLayout *layout, const ExtensionCatalogue::Item &item, ExtensionArtwork::Size size, bool detail);
+    void coverLabel(QLayout *layout, const ExtensionCatalogue::Item &item, ExtensionArtwork::Size size,
+                    bool detail, int displaySide = 0);
 
     void reopen(bool forceRefresh = false);
     void requestPage(ExtensionCatalogue::Query query, bool appendChunk = false);
     void loadMoreLikedTracks();
     void requestDetail(const ExtensionCatalogue::Item &item);
+    void requestDetailRef(const ExtensionCatalogue::Reference &ref, ExtensionCatalogue::SubjectKind kind,
+                          const QString &title, bool pushHistory = true);
     void loadMoreDetailTracks();
     void accept(ExtensionCatalogue::Update update);
     void back();
@@ -177,9 +187,16 @@ private:
     QWidget *buildCollectionWidget(const QVector<int> &rows, bool grid, bool stretchable);
     QWidget *buildTrackTableSection(const QVector<int> &rows, bool stretchable);
     QWidget *buildListSection(const QVector<int> &rows, bool grid, bool stretchable);
+    QWidget *buildDetailShelfTrackTable(const QVector<int> &rows);
+    QWidget *buildDetailShelfCarousel(const QVector<int> &rows);
     void collection(QVBoxLayout *layout, const QVector<int> &rows, bool grid);
     void action(QLayout *layout, const ExtensionCatalogue::Component &component,
-                const ExtensionCatalogue::Item *detail, bool primary = false);
+                const ExtensionCatalogue::Item *detail, bool primary = false,
+                const QString &labelOverride = {});
+    void addComponentActionToMenu(QMenu *menu, const ExtensionCatalogue::Component &component,
+                                  const ExtensionCatalogue::Item *detail);
+    void appendGoToNavigationActions(QMenu *menu, const ExtensionCatalogue::Item &item,
+                                     bool excludeCurrentDetail);
     void triggerQuickPlay(const ExtensionCatalogue::Item &item, bool detail, const QString &actionOverride = {});
     void triggerDetailTrackPlay(int row);
     void triggerLikedTrackPlay(int sourceIndex);
@@ -187,9 +204,7 @@ private:
                              bool detail, int singleSourceIndex = -1);
     void buildDetailTrackSection(const QVector<ExtensionCatalogue::Item> &initialItems);
     void appendDetailTrackRows(const QVector<ExtensionCatalogue::Item> &chunk);
-    void updateDetailSelectionBar();
     void updateDetailFooter();
-    void triggerDetailSelectedAction(const QString &actionKind);
     bool hasCatalogueAction(const QString &actionId) const;
     void clearPage();
     void clearDetail();
@@ -247,7 +262,7 @@ private:
     // In-memory LRU tab cache with sliding-window idle TTL
     QVector<CachedTab> m_tabCache;
 
-    // Detail state for chunked pagination & track selection
+    // Detail state for chunked pagination, multi-shelf artist pages, scrollable hero, and Back history
     QString m_requestedDetailTitle;
     std::optional<ExtensionCatalogue::Item> m_detailRoot;
     QVector<ExtensionCatalogue::Item> m_detailItems;
@@ -255,10 +270,15 @@ private:
     std::optional<int> m_detailTotalCount;
     bool m_detailDynamic = false;
     bool m_detailLoadingMore = false;
+    bool m_detailLoadFailed = false;
+    QVector<DetailHistoryEntry> m_detailHistory;
+    std::optional<DetailHistoryEntry> m_pendingDetailOpen;
     QPointer<QLabel> m_detailHeroMeta;
+    QPointer<QWidget> m_detailHeroClip;
     QPointer<CatalogueTrackTable> m_detailTable;
-    QPointer<QWidget> m_detailSelectionBar;
-    QPointer<QLabel> m_detailSelectionLabel;
+    QVector<QPointer<CatalogueTrackTable>> m_detailTrackTables;
+    QVector<QPointer<QListWidget>> m_detailListWidgets;
+    QPointer<QWidget> m_detailFooterWidget;
     QPointer<QLabel> m_detailCountLabel;
     QPointer<QPushButton> m_detailLoadMoreBtn;
 

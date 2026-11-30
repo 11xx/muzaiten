@@ -120,6 +120,8 @@ struct ResolvedTrackMetadata {
     QString date;
     QString isrc;
     QString likeStatus;
+    QString albumKey;
+    QString artistKey;
     qint64 durationMs = 0;
     int trackNumber = 0;
     int discNumber = 0;
@@ -128,6 +130,7 @@ struct ResolvedTrackMetadata {
     {
         return title.isEmpty() && artist.isEmpty() && album.isEmpty() && albumArtist.isEmpty()
             && date.isEmpty() && isrc.isEmpty() && likeStatus.isEmpty()
+            && albumKey.isEmpty() && artistKey.isEmpty()
             && durationMs <= 0 && trackNumber <= 0 && discNumber <= 0;
     }
     bool operator==(const ResolvedTrackMetadata &) const = default;

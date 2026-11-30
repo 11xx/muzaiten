@@ -122,6 +122,7 @@ signals:
     void playbackMenuAboutToShow();
     void currentTrackLibraryRequested();
     void currentTrackFileRequested();
+    void currentTrackContextMenuRequested(QMenu &menu);
     void linkRootsRequested();
     void mpdSourceRequested();
     void mpdImportRequested();

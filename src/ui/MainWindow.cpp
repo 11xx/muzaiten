@@ -685,6 +685,14 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
         connect(table, &QueueTable::personalMenuRequested, m_ratingSyncController, &RatingSyncController::appendTrackPersonalMenu);
     }
     connect(m_rightSidebar, &RightSidebar::loadMoreRequested, this, &MainWindow::requestMoreQueueTracks);
+    connect(m_rightSidebar, &RightSidebar::openExtensionAlbumRequested, this,
+            [this](const QString &extensionId, const QString &albumKey, const QString &albumTitle) {
+        openExtensionItemDetail(extensionId, ExtensionCatalogue::SubjectKind::Release, albumKey, albumTitle);
+    });
+    connect(m_rightSidebar, &RightSidebar::openExtensionArtistRequested, this,
+            [this](const QString &extensionId, const QString &artistKey, const QString &artistName) {
+        openExtensionItemDetail(extensionId, ExtensionCatalogue::SubjectKind::Artist, artistKey, artistName);
+    });
     connect(m_core, &CoreClient::dynamicQueueStateChanged, this, [this](bool, bool) {
         updateQueueLoadMoreState();
     });
@@ -1235,6 +1243,35 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
         if (!current.path.isEmpty()) {
             findTrackFile(current);
         }
+    });
+    connect(m_playerBar, &PlayerBar::currentTrackContextMenuRequested, this, [this](QMenu &menu) {
+        const Track current = m_player->currentTrack();
+        if (current.path.isEmpty()) return;
+        if (isExtensionMedia(current.path)) {
+            if (const auto ref = MediaRef::fromUri(current.path); ref && !ref->extensionId.isEmpty()) {
+                if (!current.extensionAlbumKey.isEmpty()) {
+                    menu.addAction(QStringLiteral("Go to album"), this,
+                                   [this, extId = ref->extensionId, key = current.extensionAlbumKey, title = current.albumTitle]() {
+                        openExtensionItemDetail(extId, ExtensionCatalogue::SubjectKind::Release, key, title);
+                    });
+                }
+                if (!current.extensionArtistKey.isEmpty()) {
+                    menu.addAction(QStringLiteral("Go to artist"), this,
+                                   [this, extId = ref->extensionId, key = current.extensionArtistKey, name = current.artistName]() {
+                        openExtensionItemDetail(extId, ExtensionCatalogue::SubjectKind::Artist, key, name);
+                    });
+                }
+            }
+            if (m_ratingSyncController) {
+                if (!menu.isEmpty()) menu.addSeparator();
+                m_ratingSyncController->appendTrackPersonalMenu(menu, current);
+            }
+            return;
+        }
+        menu.addAction(QStringLiteral("Find in library"), this, &MainWindow::jumpToPlayingSong);
+        menu.addAction(QStringLiteral("Open containing directory"), this, [this, current]() {
+            findTrackFile(current);
+        });
     });
     connect(m_playerBar, &PlayerBar::playbackProfileRequested, this, &MainWindow::configurePlaybackProfile);
     connect(m_playerBar, &PlayerBar::playbackResumeRequested, this, &MainWindow::configurePlaybackResume);
@@ -2501,6 +2538,14 @@ QueueScreen *MainWindow::ensureQueueScreen()
     });
     connect(m_queueScreen, &QueueScreen::startExtensionRadioRequested, this, &MainWindow::startExtensionRadioFromTrack);
     connect(m_queueScreen, &QueueScreen::extensionTrackFeedbackRequested, this, &MainWindow::sendExtensionTrackFeedback);
+    connect(m_queueScreen, &QueueScreen::openExtensionAlbumRequested, this,
+            [this](const QString &extensionId, const QString &albumKey, const QString &albumTitle) {
+        openExtensionItemDetail(extensionId, ExtensionCatalogue::SubjectKind::Release, albumKey, albumTitle);
+    });
+    connect(m_queueScreen, &QueueScreen::openExtensionArtistRequested, this,
+            [this](const QString &extensionId, const QString &artistKey, const QString &artistName) {
+        openExtensionItemDetail(extensionId, ExtensionCatalogue::SubjectKind::Artist, artistKey, artistName);
+    });
     connect(m_queueScreen, &QueueScreen::extensionRadioChipSelected, this, &MainWindow::tuneActiveExtensionRadio);
     connect(m_queueScreen, &QueueScreen::extensionRadioNextRequested, this, &MainWindow::loadMoreExtensionRadio);
     connect(m_queueScreen, &QueueScreen::extensionRadioDismissed, this, &MainWindow::dismissActiveExtensionRadio);
@@ -3325,6 +3370,113 @@ void MainWindow::switchMainView(MainView view)
     saveMainWindowViewSettings();
 }
 
+ExtensionCatalogueView *MainWindow::ensureCatalogueView()
+{
+    if (m_catalogueView) return m_catalogueView;
+    m_catalogueView = new ExtensionCatalogueView(m_core, m_artworkCache, m_mainStack);
+    if (m_state) {
+        m_catalogueView->setSettingsAccessors(
+            [state = m_state](const QString &key) { return state->setting(key); },
+            [state = m_state](const QString &key, const QString &val) { state->setSetting(key, val); });
+    }
+    m_catalogueView->setRatingLookup([this](const QStringList &mediaPaths) {
+        return lookupExtensionTrackRatings(mediaPaths);
+    });
+    connect(m_catalogueView, &ExtensionCatalogueView::trackRatingChanged, this,
+        [this](const Track &track, int rating) {
+            applyTrackRating(track, rating, QStringLiteral("extension_catalogue"));
+        });
+    connect(m_catalogueView, &ExtensionCatalogueView::startExtensionRadioRequested,
+            this, &MainWindow::startExtensionRadioFromTrack);
+    connect(m_catalogueView, &ExtensionCatalogueView::personalMenuRequested,
+            m_ratingSyncController, &RatingSyncController::appendTrackPersonalMenu);
+    if (m_player) {
+        m_catalogueView->setPlayingTrackPath(m_player->currentTrack().path);
+    }
+    m_mainStack->addWidget(m_catalogueView);
+    connect(m_catalogueView, &ExtensionCatalogueView::backRequested, this, [this] {
+        switchMainView(m_preCatalogueView);
+        if (m_preCatalogueFocus && m_preCatalogueFocus->isVisible()) m_preCatalogueFocus->setFocus(Qt::OtherFocusReason);
+        m_preCatalogueFocus.clear();
+    });
+    connect(m_catalogueView, &ExtensionCatalogueView::accountsRequested, this,
+        [this](const QString &id, const QString &account) {
+            const QPointer<QWidget> focus = m_catalogueView->focusWidget();
+            auto *dialog = new ExtensionsDialog(m_core, this, id, account);
+            dialog->setAttribute(Qt::WA_DeleteOnClose);
+            connect(dialog, &QDialog::finished, this, [focus] {
+                if (focus && focus->isVisible()) focus->setFocus(Qt::OtherFocusReason);
+            });
+            dialog->open();
+        });
+    connect(m_catalogueView, &ExtensionCatalogueView::destinationRequested, this, &MainWindow::openCatalogue);
+    connect(m_catalogueView, &ExtensionCatalogueView::directActionRequested, this,
+        [this](ExtensionCatalogue::DirectActionSelection selection, const QString &description) {
+            statusBar()->showMessage(QStringLiteral("Loading %1…").arg(description), 3000);
+            m_core->submitDirectCatalogueAction(this, std::move(selection),
+                [owner = QPointer<MainWindow>(this), description](QJsonObject reply) {
+                    if (!owner) return;
+                    const auto error = reply.value(QStringLiteral("error")).toString();
+                    const auto message = reply.value(QStringLiteral("message")).toString();
+                    if (!error.isEmpty()) {
+                        owner->statusBar()->showMessage(error, 7000);
+                    } else if (!message.isEmpty()) {
+                        owner->statusBar()->showMessage(message, 5000);
+                    } else {
+                        owner->statusBar()->showMessage(QStringLiteral("Queued %1").arg(description), 3500);
+                    }
+                });
+        });
+    connect(m_catalogueView, &ExtensionCatalogueView::extensionActionRequested, this,
+        [this](const QString &id, const ExtensionAction &action) {
+            emit m_playerBar->extensionActionRequested(id, action);
+        });
+    connect(m_catalogueView, &ExtensionCatalogueView::actionRequested, this,
+        [this](ExtensionCatalogue::ActionSelection selection, const QString &title,
+               const QVector<ExtensionActionField> &fields) {
+            const auto submit = [this, selection](QJsonObject input) {
+                m_core->post([owner = QPointer<MainWindow>(this), selection, input = std::move(input)](AppCore &core) {
+                    core.submitCatalogueAction(selection, input, [owner](QJsonObject reply) {
+                        if (!owner) return;
+                        QMetaObject::invokeMethod(owner, [owner, reply = std::move(reply)] {
+                            if (!owner) return;
+                            const auto error = reply.value(QStringLiteral("error")).toString();
+                            const auto message = reply.value(QStringLiteral("message")).toString();
+                            owner->statusBar()->showMessage(error.isEmpty()
+                                ? (message.isEmpty() ? QStringLiteral("Catalogue action completed.") : message) : error, 7000);
+                        }, Qt::QueuedConnection);
+                    });
+                });
+            };
+            if (fields.isEmpty()) return submit({});
+            auto *dialog = new QDialog(this);
+            dialog->setAttribute(Qt::WA_DeleteOnClose);
+            dialog->setWindowTitle(title);
+            auto *form = new QFormLayout(dialog);
+            QVector<QLineEdit *> edits;
+            for (const auto &field : fields) {
+                auto *description = new QLabel(field.label, dialog);
+                description->setTextFormat(Qt::PlainText);
+                auto *edit = new QLineEdit(dialog);
+                edit->setMaxLength(1024);
+                description->setBuddy(edit);
+                form->addRow(description, edit);
+                edits.append(edit);
+            }
+            auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, dialog);
+            form->addRow(buttons);
+            connect(buttons, &QDialogButtonBox::accepted, dialog, &QDialog::accept);
+            connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+            connect(dialog, &QDialog::accepted, this, [submit, fields, edits] {
+                QJsonObject input;
+                for (qsizetype i = 0; i < fields.size(); ++i) input.insert(fields[i].id, edits[i]->text());
+                submit(std::move(input));
+            });
+            dialog->open();
+        });
+    return m_catalogueView;
+}
+
 void MainWindow::openCatalogue(const QString &extensionId, const QString &destinationId)
 {
     const auto extension = std::ranges::find(m_extensions, extensionId, &ExtensionStatus::id);
@@ -3334,109 +3486,7 @@ void MainWindow::openCatalogue(const QString &extensionId, const QString &destin
     if (destination == extension->destinations.end()) return;
     const ExtensionStatus extCopy = *extension;
     const ExtensionDestination destCopy = *destination;
-    if (!m_catalogueView) {
-        m_catalogueView = new ExtensionCatalogueView(m_core, m_artworkCache, m_mainStack);
-        if (m_state) {
-            m_catalogueView->setSettingsAccessors(
-                [state = m_state](const QString &key) { return state->setting(key); },
-                [state = m_state](const QString &key, const QString &val) { state->setSetting(key, val); });
-        }
-        m_catalogueView->setRatingLookup([this](const QStringList &mediaPaths) {
-            return lookupExtensionTrackRatings(mediaPaths);
-        });
-        connect(m_catalogueView, &ExtensionCatalogueView::trackRatingChanged, this,
-            [this](const Track &track, int rating) {
-                applyTrackRating(track, rating, QStringLiteral("extension_catalogue"));
-            });
-        connect(m_catalogueView, &ExtensionCatalogueView::startExtensionRadioRequested,
-                this, &MainWindow::startExtensionRadioFromTrack);
-        connect(m_catalogueView, &ExtensionCatalogueView::personalMenuRequested,
-                m_ratingSyncController, &RatingSyncController::appendTrackPersonalMenu);
-        if (m_player) {
-            m_catalogueView->setPlayingTrackPath(m_player->currentTrack().path);
-        }
-        m_mainStack->addWidget(m_catalogueView);
-        connect(m_catalogueView, &ExtensionCatalogueView::backRequested, this, [this] {
-            switchMainView(m_preCatalogueView);
-            if (m_preCatalogueFocus && m_preCatalogueFocus->isVisible()) m_preCatalogueFocus->setFocus(Qt::OtherFocusReason);
-            m_preCatalogueFocus.clear();
-        });
-        connect(m_catalogueView, &ExtensionCatalogueView::accountsRequested, this,
-            [this](const QString &id, const QString &account) {
-                const QPointer<QWidget> focus = m_catalogueView->focusWidget();
-                auto *dialog = new ExtensionsDialog(m_core, this, id, account);
-                dialog->setAttribute(Qt::WA_DeleteOnClose);
-                connect(dialog, &QDialog::finished, this, [focus] {
-                    if (focus && focus->isVisible()) focus->setFocus(Qt::OtherFocusReason);
-                });
-                dialog->open();
-            });
-        connect(m_catalogueView, &ExtensionCatalogueView::destinationRequested, this, &MainWindow::openCatalogue);
-        connect(m_catalogueView, &ExtensionCatalogueView::directActionRequested, this,
-            [this](ExtensionCatalogue::DirectActionSelection selection, const QString &description) {
-                statusBar()->showMessage(QStringLiteral("Loading %1…").arg(description), 3000);
-                m_core->submitDirectCatalogueAction(this, std::move(selection),
-                    [owner = QPointer<MainWindow>(this), description](QJsonObject reply) {
-                        if (!owner) return;
-                        const auto error = reply.value(QStringLiteral("error")).toString();
-                        const auto message = reply.value(QStringLiteral("message")).toString();
-                        if (!error.isEmpty()) {
-                            owner->statusBar()->showMessage(error, 7000);
-                        } else if (!message.isEmpty()) {
-                            owner->statusBar()->showMessage(message, 5000);
-                        } else {
-                            owner->statusBar()->showMessage(QStringLiteral("Queued %1").arg(description), 3500);
-                        }
-                    });
-            });
-        connect(m_catalogueView, &ExtensionCatalogueView::extensionActionRequested, this,
-            [this](const QString &id, const ExtensionAction &action) {
-                emit m_playerBar->extensionActionRequested(id, action);
-            });
-        connect(m_catalogueView, &ExtensionCatalogueView::actionRequested, this,
-            [this](ExtensionCatalogue::ActionSelection selection, const QString &title,
-                   const QVector<ExtensionActionField> &fields) {
-                const auto submit = [this, selection](QJsonObject input) {
-                    m_core->post([owner = QPointer<MainWindow>(this), selection, input = std::move(input)](AppCore &core) {
-                        core.submitCatalogueAction(selection, input, [owner](QJsonObject reply) {
-                            if (!owner) return;
-                            QMetaObject::invokeMethod(owner, [owner, reply = std::move(reply)] {
-                                if (!owner) return;
-                                const auto error = reply.value(QStringLiteral("error")).toString();
-                                const auto message = reply.value(QStringLiteral("message")).toString();
-                                owner->statusBar()->showMessage(error.isEmpty()
-                                    ? (message.isEmpty() ? QStringLiteral("Catalogue action completed.") : message) : error, 7000);
-                            }, Qt::QueuedConnection);
-                        });
-                    });
-                };
-                if (fields.isEmpty()) return submit({});
-                auto *dialog = new QDialog(this);
-                dialog->setAttribute(Qt::WA_DeleteOnClose);
-                dialog->setWindowTitle(title);
-                auto *form = new QFormLayout(dialog);
-                QVector<QLineEdit *> edits;
-                for (const auto &field : fields) {
-                    auto *description = new QLabel(field.label, dialog);
-                    description->setTextFormat(Qt::PlainText);
-                    auto *edit = new QLineEdit(dialog);
-                    edit->setMaxLength(1024);
-                    description->setBuddy(edit);
-                    form->addRow(description, edit);
-                    edits.append(edit);
-                }
-                auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, dialog);
-                form->addRow(buttons);
-                connect(buttons, &QDialogButtonBox::accepted, dialog, &QDialog::accept);
-                connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
-                connect(dialog, &QDialog::accepted, this, [submit, fields, edits] {
-                    QJsonObject input;
-                    for (qsizetype i = 0; i < fields.size(); ++i) input.insert(fields[i].id, edits[i]->text());
-                    submit(std::move(input));
-                });
-                dialog->open();
-            });
-    }
+    ensureCatalogueView();
     if (m_mainView != MainView::ExtensionCatalogue) {
         m_preCatalogueView = m_mainView;
         auto *focus = QApplication::focusWidget();
@@ -3448,6 +3498,31 @@ void MainWindow::openCatalogue(const QString &extensionId, const QString &destin
     if (m_navBar) m_navBar->setExtensions(m_extensions, extCopy.id);
     m_catalogueView->setExtensions(m_extensions);
     m_catalogueView->open(extCopy, destCopy);
+}
+
+void MainWindow::openExtensionItemDetail(const QString &extensionId, ExtensionCatalogue::SubjectKind kind,
+                                         const QString &itemKey, const QString &displayTitle)
+{
+    if (extensionId.isEmpty() || itemKey.isEmpty()) return;
+    const auto extension = std::ranges::find(m_extensions, extensionId, &ExtensionStatus::id);
+    if (extension == m_extensions.end() || !extensionCanInvokeActions(extension->state)
+        || !extension->granted.contains(ExtensionCatalogue::capability)
+        || extension->destinations.isEmpty()) {
+        return;
+    }
+    const ExtensionStatus extCopy = *extension;
+    ensureCatalogueView();
+    if (m_mainView != MainView::ExtensionCatalogue) {
+        m_preCatalogueView = m_mainView;
+        auto *focus = QApplication::focusWidget();
+        auto *active = m_mainStack->currentWidget();
+        m_preCatalogueFocus = focus && isAncestorOf(focus) && !qobject_cast<QMenu *>(focus) && !qobject_cast<QMenuBar *>(focus)
+            ? focus : active ? active->focusWidget() : nullptr;
+        switchMainView(MainView::ExtensionCatalogue);
+    }
+    if (m_navBar) m_navBar->setExtensions(m_extensions, extCopy.id);
+    m_catalogueView->setExtensions(m_extensions);
+    m_catalogueView->openItemDetail(extCopy, kind, itemKey, displayTitle);
 }
 
 bool MainWindow::showDemoArtist(const QString &artistName)
@@ -5426,6 +5501,16 @@ void MainWindow::configureKeybindings()
 
 void MainWindow::jumpToTrackInfoArtist(const QString &artistName)
 {
+    if (m_player) {
+        const Track current = m_player->currentTrack();
+        if (isExtensionMedia(current.path) && !current.extensionArtistKey.isEmpty()) {
+            if (const auto ref = MediaRef::fromUri(current.path); ref && !ref->extensionId.isEmpty()) {
+                openExtensionItemDetail(ref->extensionId, ExtensionCatalogue::SubjectKind::Artist,
+                                        current.extensionArtistKey, artistName.isEmpty() ? current.artistName : artistName);
+                return;
+            }
+        }
+    }
     if (browsingLocalCatalogue()) {
         const auto &track = m_player->currentTrack();
         if (!track.localCatalogue) return;
@@ -5448,6 +5533,16 @@ void MainWindow::jumpToTrackInfoArtist(const QString &artistName)
 
 void MainWindow::jumpToTrackInfoAlbum(const QString &artistName, const QString &albumTitle)
 {
+    if (m_player) {
+        const Track current = m_player->currentTrack();
+        if (isExtensionMedia(current.path) && !current.extensionAlbumKey.isEmpty()) {
+            if (const auto ref = MediaRef::fromUri(current.path); ref && !ref->extensionId.isEmpty()) {
+                openExtensionItemDetail(ref->extensionId, ExtensionCatalogue::SubjectKind::Release,
+                                        current.extensionAlbumKey, albumTitle.isEmpty() ? current.albumTitle : albumTitle);
+                return;
+            }
+        }
+    }
     if (browsingLocalCatalogue()) {
         revealTrackInLibrary(m_player->currentTrack());
         return;

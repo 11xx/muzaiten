@@ -1678,7 +1678,34 @@ void QueueTable::showQueueMenu(const QPoint &pos)
     state.refreshRadioPicksBelowEnabled = row >= m_store->currentIndex();
     TrackMenuSections::appendTrackSections(menu, callbacks, state);
 
-    if (actionRows.size() == 1) emit personalMenuRequested(menu, track);
+    if (actionRows.size() == 1) {
+        if (isExtTrack) {
+            if (const auto ref = MediaRef::fromUri(track.path); ref && !ref->extensionId.isEmpty()) {
+                const bool hasAlbum = !track.extensionAlbumKey.isEmpty();
+                const bool hasArtist = !track.extensionArtistKey.isEmpty();
+                if (hasAlbum || hasArtist) {
+                    if (!menu.actions().isEmpty() && !menu.actions().last()->isSeparator()) {
+                        menu.addSeparator();
+                    }
+                    if (hasAlbum) {
+                        QAction *goAlbum = menu.addAction(QStringLiteral("Go to album"));
+                        connect(goAlbum, &QAction::triggered, this,
+                                [this, extId = ref->extensionId, key = track.extensionAlbumKey, title = track.albumTitle]() {
+                            emit openExtensionAlbumRequested(extId, key, title);
+                        });
+                    }
+                    if (hasArtist) {
+                        QAction *goArtist = menu.addAction(QStringLiteral("Go to artist"));
+                        connect(goArtist, &QAction::triggered, this,
+                                [this, extId = ref->extensionId, key = track.extensionArtistKey, name = track.artistName]() {
+                            emit openExtensionArtistRequested(extId, key, name);
+                        });
+                    }
+                }
+            }
+        }
+        emit personalMenuRequested(menu, track);
+    }
 
     if (!m_extensionRadioProviders.isEmpty()) {
         if (!menu.actions().isEmpty() && !menu.actions().last()->isSeparator()) {
