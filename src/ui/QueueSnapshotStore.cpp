@@ -113,7 +113,7 @@ int QueueSnapshotStore::radioSavedQueueLimitSetting() const { return radioSavedQ
 bool QueueSnapshotStore::savedQueueUnlimitedSetting() const { const auto value = m_state.setting(QStringLiteral("queue.savedQueueUnlimited")).trimmed(); return value == QStringLiteral("1") || value == QStringLiteral("true"); }
 bool QueueSnapshotStore::radioSavedQueueUnlimitedSetting() const { const auto value = m_state.setting(QStringLiteral("queue.radioSavedQueueUnlimited")).trimmed(); return value == QStringLiteral("1") || value == QStringLiteral("true"); }
 void QueueSnapshotStore::ensureCurrentQueueIdentity() { m_client.post([](AppCore &core) { core.queueSession()->ensureCurrentQueueIdentity(); }); }
-bool QueueSnapshotStore::currentQueueBacklogEligible() const { return !m_client.snapshot().queue.tracks.isEmpty() && sourceKind() == QStringLiteral("queue"); }
+bool QueueSnapshotStore::currentQueueBacklogEligible() const { return m_client.snapshot().queue.tracks.size() >= 2 && sourceKind() == QStringLiteral("queue"); }
 QJsonObject QueueSnapshotStore::captureCurrentQueueSnapshot(const QString &source) { return currentQueueBacklogEligible() ? queueSnapshotObject({}, source) : QJsonObject{}; }
 void QueueSnapshotStore::pushQueueSnapshotToBacklog(const QJsonObject &snapshot)
 {

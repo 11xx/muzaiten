@@ -2,16 +2,19 @@
 
 #include "playback/PlaybackBackend.h"
 #include "core/ThreadGuard.h"
+#include "features/AudioFingerprint.h"
 
 #include <QMutex>
 #include <QTimer>
 #include <QStringList>
 
 #include <atomic>
+#include <vector>
 
 class OutputEndpointMonitor;
 class PipeWireStreamWatch;
 
+using GstBuffer = struct _GstBuffer;
 using GstElement = struct _GstElement;
 using GstEvent = struct _GstEvent;
 using GstMessage = struct _GstMessage;
@@ -29,6 +32,7 @@ public:
     void loadPaused(const QUrl &url) override;
     void prepareNext(const QUrl &url) override;
     void setSourceIdentity(const QString &stableMediaUri, const QUrl &resolvedUrl) override;
+    void setPlaybackFingerprintTarget(const QString &stableMediaUri) override;
     void setGaplessStopPending(bool pending) override;
     void pause() override;
     void resume() override;
@@ -321,4 +325,20 @@ private:
     int m_readAheadFd = -1;
     qint64 m_readAheadSize = 0;
     qint64 m_readAheadAdvised = 0;
+
+    // Purely in-RAM streaming Chromaprint accumulator for live extension streams.
+    enum class PcmSampleFormat { Unsupported, S16LE, S24LE, S24_32LE, S32LE, F32LE, F64LE };
+    void disarmFingerprintCapture();
+    void handleSinkCapsForFingerprint(GstEvent *capsEvent);
+    void handleSinkBufferForFingerprint(GstBuffer *buffer);
+    void handleSinkEosForFingerprint();
+    std::atomic<bool> m_fpArmed{false};
+    QMutex m_fpMutex;
+    QString m_fpTargetUri;
+    quint64 m_fpGeneration = 0;
+    PcmSampleFormat m_fpFormat = PcmSampleFormat::Unsupported;
+    int m_fpSampleRate = 0;
+    int m_fpChannels = 0;
+    muzaiten::features::StreamingChromaprint m_fp;
+    std::vector<std::int16_t> m_fpScratch;
 };

@@ -433,6 +433,22 @@ std::size_t boundedBytes(const CoreCommand &command)
             bytes += id.size();
         }
         return bytes;
+    } else if (const auto *art = std::get_if<AdmitArtworkObservation>(&command.body)) {
+        boundedCoordinate(art->recording);
+        boundedCoordinate(art->service);
+        boundedCoordinate(art->artworkKey);
+        boundedCoordinate(art->format);
+        if (art->width == 0 || art->height == 0 || art->pdq[32] > 100 || art->at < 0)
+            detail::fail(CoreErrorCode::Rejected, "Invalid artwork observation command");
+        return 1 + art->recording.size() + art->service.size() + art->artworkKey.size() + 65;
+    } else if (const auto *lfp = std::get_if<AdmitListingChromaprint>(&command.body)) {
+        boundedCoordinate(lfp->listing);
+        boundedCoordinate(lfp->recording);
+        if (lfp->algorithm != 2 || lfp->durationMs == 0 || lfp->at < 0
+            || lfp->fingerprint.size() < 4 || lfp->fingerprint.size() % 4 != 0
+            || lfp->fingerprint.size() > 64 * 1024)
+            detail::fail(CoreErrorCode::Rejected, "Invalid listing chromaprint evidence payload");
+        return 1 + lfp->listing.size() + lfp->recording.size() + lfp->fingerprint.size();
     } else {
         boundedCoordinate(std::get<SetOriginTrust>(command.body).origin);
     }
@@ -874,7 +890,9 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CoreComm
         || std::holds_alternative<AdmitAudioMatch>(command.body)
         || std::holds_alternative<ResolveAudioMatch>(command.body)
         || std::holds_alternative<AdmitAuthorityResolution>(command.body)
-        || std::holds_alternative<AdmitAcoustIdCandidates>(command.body);
+        || std::holds_alternative<AdmitAcoustIdCandidates>(command.body)
+        || std::holds_alternative<AdmitArtworkObservation>(command.body)
+        || std::holds_alternative<AdmitListingChromaprint>(command.body);
     const bool affectsRatings = std::holds_alternative<EditLocalRating>(command.body)
         || (std::holds_alternative<EditAnnotation>(command.body)
             && std::holds_alternative<RatingEdit>(std::get<EditAnnotation>(command.body).value));

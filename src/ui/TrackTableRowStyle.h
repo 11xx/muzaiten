@@ -21,5 +21,5 @@ inline QColor trackTableRowBaseFill(const TrackTableRowStyle &style, const QStyl
     if (style.enabled) {
         return row % 2 == 1 ? style.alternate : style.primary;
     }
-    return row % 2 == 1 ? option.palette.color(QPalette::AlternateBase) : QColor();
+    return row % 2 == 1 ? option.palette.color(QPalette::AlternateBase) : option.palette.color(QPalette::Base);
 }

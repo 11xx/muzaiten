@@ -82,6 +82,7 @@ signals:
     void trackLibraryRequested(const Track &track);
     void viewSettingsChanged();
     void annotationRetryRequested();
+    void nearBottomReached();
 
 private:
     QWidget *m_playlistDiffBar = nullptr;

@@ -46,6 +46,7 @@ class QTimer;
 class QLabel;
 class QProgressBar;
 class QPushButton;
+class QShortcut;
 class QStackedWidget;
 class QSplitter;
 class QueueScreen;
@@ -175,6 +176,10 @@ private:
     void resetPanelOrder();
     void restylePanelBorders();
     void openPanelOrderDialog();
+    void applyTabBarVisible(bool visible);
+    void openCustomizeTabBarDialog();
+    void rebuildNavigationShortcuts();
+    void triggerNavigationAction(const QString &actionId);
     QueueScreen *ensureQueueScreen();
     SearchView *ensureSearchView();
     void ensureFileExplorers();
@@ -440,6 +445,7 @@ private:
     QSplitter *m_centerSplitter = nullptr;
     PlayerBar *m_playerBar = nullptr;
     NavigationBar *m_navBar = nullptr;
+    QVector<QShortcut *> m_navigationShortcuts;
     ReadFailureBanner *m_albumFailureBanner = nullptr;
     AlbumGrid *m_albumGrid = nullptr;
     ReadFailureBanner *m_trackFailureBanner = nullptr;

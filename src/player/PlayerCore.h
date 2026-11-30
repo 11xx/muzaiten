@@ -178,6 +178,7 @@ public:
     bool setPendingDsdResumePosition(qint64 positionMs, bool seekOnResolve = true);
     bool hasPendingServiceResolution() const { return m_resolveRequest != 0 || m_pendingServiceStart.has_value(); }
     void patchExtensionIdentity(const QString &path, const LocalCatalogueIdentity &catalogue, const QString &listingId);
+    void backfillCurrentTrackDuration(qint64 durationMs);
 
     // -- queue mutation ------------------------------------------------------
     void appendAndPlay(const Track &track);

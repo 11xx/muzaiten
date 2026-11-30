@@ -365,6 +365,27 @@ struct AdmitAcoustIdCandidates {
     std::int64_t at = 0;
 };
 
+struct AdmitArtworkObservation {
+    std::string recording;
+    std::string service;
+    std::string artworkKey;
+    std::array<std::uint8_t, 32> sha256{};
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::string format;
+    std::array<std::uint8_t, 33> pdq{};
+    std::int64_t at = 0;
+};
+
+struct AdmitListingChromaprint {
+    std::string listing;
+    std::string recording;
+    std::uint32_t algorithm = 2;
+    std::uint64_t durationMs = 0;
+    musicdata::Bytes fingerprint;
+    std::int64_t at = 0;
+};
+
 struct CoreCommand {
     // For an annotation this is also the portable edit TypeID. Other
     // commands use an independent, opaque client ID.
@@ -373,7 +394,7 @@ struct CoreCommand {
         BeginFileScan, UpdateFilePlacements, CompleteFileCapture, DeferFileCapture, FinishFileScan, ApplyFileBindings, StageFileBindingRestore,
         EditLocalRating, ChangeRatingIntent, ResolveRatingDifference, SplitRatingBinding, PlaylistCommand, QueueCommand, EditRadioAnnotations,
         ProposeListingLink, ReconcileLegacyIdentities, AdmitAdHocLocalFile, AdmitFileChromaprint, AdmitAudioMatch, ResolveAudioMatch,
-        AdmitAuthorityResolution, AdmitAcoustIdCandidates> body;
+        AdmitAuthorityResolution, AdmitAcoustIdCandidates, AdmitArtworkObservation, AdmitListingChromaprint> body;
     std::optional<std::uint64_t> expectedFrontier;
 };
 

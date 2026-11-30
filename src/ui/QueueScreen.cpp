@@ -87,6 +87,7 @@ QueueScreen::QueueScreen(QWidget *parent)
     connect(m_table, &QueueTable::trackLibraryRequested, this, &QueueScreen::trackLibraryRequested);
     connect(m_table, &QueueTable::viewSettingsChanged, this, &QueueScreen::viewSettingsChanged);
     connect(m_table, &QueueTable::annotationRetryRequested, this, &QueueScreen::annotationRetryRequested);
+    connect(m_table, &QueueTable::nearBottomReached, this, &QueueScreen::nearBottomReached);
 }
 
 void QueueScreen::setQueueStore(QueueStore *store)

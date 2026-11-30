@@ -532,6 +532,15 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
         connect(dialog, &ExtensionsDialog::openCatalogueRequested, this, &MainWindow::openCatalogue);
         dialog->open();
     });
+    connect(m_navBar, &NavigationBar::customizeTabsRequested, this, &MainWindow::openCustomizeTabBarDialog);
+    connect(m_navBar, &NavigationBar::hideTabBarRequested, this, [this] { applyTabBarVisible(false); });
+    if (m_state) {
+        const QString tabCfg = m_state->setting(QStringLiteral("ui.tabBarConfig"));
+        if (!tabCfg.isEmpty()) m_navBar->applyTabConfigJson(tabCfg);
+        const bool showTabBar = m_state->setting(QStringLiteral("ui.showTabBar"), QStringLiteral("true")) != QStringLiteral("false");
+        m_navBar->setVisible(showTabBar);
+        m_playerBar->setTabBarVisible(showTabBar);
+    }
 
     m_mainStack = new QStackedWidget(central);
     m_queueStore = new QueueStore(this);
@@ -672,6 +681,9 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
         m_ratingSyncController, &RatingSyncController::appendReleaseRatingMenu);
     for (auto *table : m_rightSidebar->findChildren<QueueTable *>()) {
         connect(table, &QueueTable::personalMenuRequested, m_ratingSyncController, &RatingSyncController::appendTrackPersonalMenu);
+        connect(table, &QueueTable::nearBottomReached, this, [this]() {
+            m_core->post([](AppCore &core) { core.requestMoreDynamicQueueTracks(); });
+        });
     }
     // Frontend snapshots and queued actions keep runtime objects out of views.
     connect(m_queueSnapshotStore, &QueueSnapshotStore::sourceChanged, this, &MainWindow::refreshQueueSourceDependentUi);
@@ -1305,6 +1317,8 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
         m_state->setSetting(QStringLiteral("tray.alwaysVisible"), enabled ? QStringLiteral("true") : QStringLiteral("false"));
     });
     connect(m_playerBar, &PlayerBar::trackInfoPaneVisibleChanged, this, &MainWindow::applyTrackInfoPaneVisible);
+    connect(m_playerBar, &PlayerBar::tabBarVisibleChanged, this, &MainWindow::applyTabBarVisible);
+    connect(m_playerBar, &PlayerBar::customizeTabsRequested, this, &MainWindow::openCustomizeTabBarDialog);
     m_playerBar->setRecoveryFolderAvailable(bool(m_core->environment().localCatalogue));
     connect(m_playerBar, &PlayerBar::recoveryFolderRequested, this, [this] {
         RecoveryFolderDialog::open(*m_core, this);
@@ -1475,50 +1489,7 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
         if (!error.isEmpty()) statusBar()->showMessage(QStringLiteral("Playback error: %1").arg(error), 10000);
     });
 
-    auto *queueShortcut = new QShortcut(QKeySequence(QStringLiteral("1")), this);
-    connect(queueShortcut, &QShortcut::activated, this, [this]() {
-        if (qobject_cast<QLineEdit *>(QApplication::focusWidget()) != nullptr) {
-            return;
-        }
-        if (m_mainView == MainView::Queue) {
-            ensureQueueScreen()->revealCurrentPlaying();
-        } else {
-            switchMainView(MainView::Queue);
-        }
-    });
-    auto *libraryPanelsShortcut = new QShortcut(QKeySequence(QStringLiteral("2")), this);
-    connect(libraryPanelsShortcut, &QShortcut::activated, this, [this]() {
-        if (qobject_cast<QLineEdit *>(QApplication::focusWidget()) != nullptr) {
-            return;
-        }
-        switchMainView(m_mainView == MainView::LibraryPanels ? MainView::LibraryMusicExplorer : MainView::LibraryPanels);
-    });
-    auto *fileExplorerShortcut = new QShortcut(QKeySequence(QStringLiteral("3")), this);
-    connect(fileExplorerShortcut, &QShortcut::activated, this, [this]() {
-        if (qobject_cast<QLineEdit *>(QApplication::focusWidget()) != nullptr) {
-            return;
-        }
-        toggleFileExplorerView();
-    });
-    auto *searchShortcut = new QShortcut(QKeySequence(QStringLiteral("4")), this);
-    connect(searchShortcut, &QShortcut::activated, this, [this]() {
-        // While a text field has focus (including the search box), let '4' type.
-        if (qobject_cast<QLineEdit *>(QApplication::focusWidget()) != nullptr) {
-            return;
-        }
-        if (m_mainView == MainView::Search) {
-            ensureSearchView()->forceRefresh();  // re-press 4 in browse mode forces a refresh
-        } else {
-            switchMainView(MainView::Search);
-        }
-    });
-    auto *playlistShortcut = new QShortcut(QKeySequence(QStringLiteral("5")), this);
-    connect(playlistShortcut, &QShortcut::activated, this, [this]() {
-        if (qobject_cast<QLineEdit *>(QApplication::focusWidget()) != nullptr) {
-            return;
-        }
-        switchMainView(MainView::Playlist);
-    });
+    rebuildNavigationShortcuts();
     auto *jumpToPlayingShortcut = new QShortcut(QKeySequence(QStringLiteral("o")), this);
     connect(jumpToPlayingShortcut, &QShortcut::activated, this, [this]() {
         if (qobject_cast<QLineEdit *>(QApplication::focusWidget()) != nullptr) {
@@ -2181,6 +2152,9 @@ void MainWindow::resetViewPreferences()
         QStringLiteral("fileExplorer.sortReverseGroups"),
         QStringLiteral("queueScreen.keyBindingProfile"),
         QStringLiteral("queueScreen.keyBindingOverrides"),
+        QStringLiteral("navigation.keyBindingOverrides"),
+        QStringLiteral("ui.showTabBar"),
+        QStringLiteral("ui.tabBarConfig"),
         QStringLiteral("mainPanel.keyBindingProfile"),
         QStringLiteral("mainPanel.keyBindingOverrides"),
         QStringLiteral("fileExplorer.keyBindingOverrides"),
@@ -2213,6 +2187,12 @@ void MainWindow::resetViewPreferences()
     m_centerSplitter->setSizes({540, 430});
     m_playerBar->setCompactMenu(false);
     m_playerBar->setTrackInfoPaneVisible(true);
+    m_playerBar->setTabBarVisible(true);
+    if (m_navBar) {
+        m_navBar->setTabConfig(NavigationBar::defaultTabOrder(), {});
+        m_navBar->setVisible(true);
+    }
+    rebuildNavigationShortcuts();
     m_playerBar->setListUnsupportedFiles(false);
 
     const QString explorerProfile = defaultKeyBindingProfiles().isEmpty()
@@ -2282,6 +2262,158 @@ void MainWindow::openPanelOrderDialog()
                         QString::fromUtf8(QJsonDocument(mainPanelFocusOrderToJson(m_panelSearch->focusOrder())).toJson(QJsonDocument::Compact)));
 }
 
+void MainWindow::applyTabBarVisible(bool visible)
+{
+    if (m_navBar) m_navBar->setVisible(visible);
+    if (m_playerBar) m_playerBar->setTabBarVisible(visible);
+    if (m_state) m_state->setSetting(QStringLiteral("ui.showTabBar"), visible ? QStringLiteral("true") : QStringLiteral("false"));
+}
+
+void MainWindow::openCustomizeTabBarDialog()
+{
+    if (!m_navBar) return;
+    QDialog dialog(this);
+    dialog.setWindowTitle(QStringLiteral("Customize tabs"));
+    dialog.resize(360, 340);
+
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *hint = new QLabel(
+        QStringLiteral("Drag tabs to reorder the main tab bar, and uncheck tabs to hide them. "
+                       "Keyboard shortcuts stay bound independently under Settings > Keybinds."),
+        &dialog);
+    hint->setWordWrap(true);
+    layout->addWidget(hint);
+
+    auto *list = new QListWidget(&dialog);
+    list->setDragDropMode(QAbstractItemView::InternalMove);
+    list->setSelectionMode(QAbstractItemView::SingleSelection);
+    layout->addWidget(list, 1);
+
+    const auto populate = [list](const QStringList &order, const QSet<QString> &hidden) {
+        list->clear();
+        for (const QString &id : order) {
+            auto *item = new QListWidgetItem(NavigationBar::tabLabel(id), list);
+            item->setData(Qt::UserRole, id);
+            item->setFlags((item->flags() | Qt::ItemIsUserCheckable | Qt::ItemIsDragEnabled)
+                           & ~Qt::ItemIsDropEnabled);
+            item->setCheckState(hidden.contains(id) ? Qt::Unchecked : Qt::Checked);
+        }
+    };
+    populate(m_navBar->tabOrder(), m_navBar->hiddenTabs());
+
+    auto *buttons = new QDialogButtonBox(
+        QDialogButtonBox::RestoreDefaults | QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    connect(buttons->button(QDialogButtonBox::RestoreDefaults), &QPushButton::clicked, &dialog, [populate] {
+        populate(NavigationBar::defaultTabOrder(), {});
+    });
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    layout->addWidget(buttons);
+
+    if (dialog.exec() != QDialog::Accepted) return;
+
+    QStringList order;
+    QSet<QString> hidden;
+    for (int i = 0; i < list->count(); ++i) {
+        const auto *item = list->item(i);
+        const QString id = item->data(Qt::UserRole).toString();
+        order.append(id);
+        if (item->checkState() != Qt::Checked) hidden.insert(id);
+    }
+    m_navBar->setTabConfig(order, hidden);
+    if (m_state) m_state->setSetting(QStringLiteral("ui.tabBarConfig"), m_navBar->tabConfigJson());
+}
+
+void MainWindow::rebuildNavigationShortcuts()
+{
+    for (QShortcut *sc : m_navigationShortcuts) {
+        if (sc) sc->deleteLater();
+    }
+    m_navigationShortcuts.clear();
+
+    const KeyBindingScope *scope = keyBindingScope(QString::fromLatin1(KeyBindingScopeId::Navigation));
+    if (!scope) return;
+
+    const KeyBindingOverrides overrides = m_state
+        ? savedKeyBindingOverrides(KeyBindingScopeId::Navigation)
+        : KeyBindingOverrides{};
+    const KeyBindingMap bindings = applyKeyBindingOverrides(presetBindings(*scope, scope->defaultPreset), overrides);
+
+    for (auto it = bindings.cbegin(); it != bindings.cend(); ++it) {
+        const QKeySequence seq = it.key();
+        const QString actionId = it.value();
+        if (seq.isEmpty() || actionId.isEmpty()) continue;
+        auto *sc = new QShortcut(seq, this);
+        const bool blocksLineEdit = isTextKey(seq);
+        connect(sc, &QShortcut::activated, this, [this, actionId, blocksLineEdit]() {
+            if (blocksLineEdit && qobject_cast<QLineEdit *>(QApplication::focusWidget()) != nullptr) {
+                return;
+            }
+            triggerNavigationAction(actionId);
+        });
+        m_navigationShortcuts.append(sc);
+    }
+}
+
+void MainWindow::triggerNavigationAction(const QString &actionId)
+{
+    using namespace NavigationAction;
+    if (actionId == QLatin1String(OpenQueue)) {
+        if (m_mainView == MainView::Queue) {
+            ensureQueueScreen()->revealCurrentPlaying();
+        } else {
+            switchMainView(MainView::Queue);
+        }
+        return;
+    }
+    if (actionId == QLatin1String(OpenLibrary)) {
+        switchMainView(m_mainView == MainView::LibraryPanels ? MainView::LibraryMusicExplorer : MainView::LibraryPanels);
+        return;
+    }
+    if (actionId == QLatin1String(OpenPlaylists)) {
+        switchMainView(MainView::Playlist);
+        return;
+    }
+    if (actionId == QLatin1String(OpenSearch)) {
+        if (m_mainView == MainView::Search) {
+            ensureSearchView()->forceRefresh();
+        } else {
+            switchMainView(MainView::Search);
+        }
+        return;
+    }
+    if (actionId == QLatin1String(OpenFiles)) {
+        toggleFileExplorerView();
+        return;
+    }
+    if (actionId == QLatin1String(OpenHistory)) {
+        showListeningHistory();
+        return;
+    }
+    if (actionId == QLatin1String(OpenExtensions)) {
+        for (const auto &ext : m_extensions) {
+            if (extensionCanInvokeActions(ext.state)
+                && ext.granted.contains(ExtensionCatalogue::capability)
+                && !ext.destinations.isEmpty()) {
+                openCatalogue(ext.id, ext.destinations.first().id);
+                return;
+            }
+        }
+        return;
+    }
+    if (const QString extId = navigationExtensionIdFromAction(actionId); !extId.isEmpty()) {
+        for (const auto &ext : m_extensions) {
+            if (ext.id == extId
+                && extensionCanInvokeActions(ext.state)
+                && ext.granted.contains(ExtensionCatalogue::capability)
+                && !ext.destinations.isEmpty()) {
+                openCatalogue(ext.id, ext.destinations.first().id);
+                return;
+            }
+        }
+    }
+}
+
 QueueScreen *MainWindow::ensureQueueScreen()
 {
     if (m_queueScreen != nullptr) {
@@ -2308,6 +2440,9 @@ QueueScreen *MainWindow::ensureQueueScreen()
     m_queueScreen->setRadioActive(m_player->radioActive());
 
     connect(m_queueScreen, &QueueScreen::queueCommandRequested, this, [this](CoreCommand command) { m_core->post(std::move(command)); });
+    connect(m_queueScreen, &QueueScreen::nearBottomReached, this, [this]() {
+        m_core->post([](AppCore &core) { core.requestMoreDynamicQueueTracks(); });
+    });
     connect(m_queueScreen, &QueueScreen::queueTrackActivated, this, [this](int index) {
         playQueueIndex(index, /*notifyScrobbler=*/true, /*startPaused=*/false, /*explicitJump=*/true);
     });
@@ -3060,7 +3195,7 @@ void MainWindow::switchMainView(MainView view)
 {
     if (m_mainView == MainView::LibraryFileExplorer && view != m_mainView && m_libraryFilePlay)
         cancelLibraryFilePlayback();
-    if (m_mainView == MainView::ExtensionCatalogue && view != m_mainView) m_catalogueView->leave();
+    if (m_mainView == MainView::ExtensionCatalogue && view != m_mainView && m_catalogueView) m_catalogueView->suspend();
     const bool wasBrowsing = showsSidebarAlbumArt(m_mainView);
     m_mainView = view;
     if (browsingLocalCatalogue() && wasBrowsing != showsSidebarAlbumArt(view)) {
@@ -3176,6 +3311,14 @@ void MainWindow::openCatalogue(const QString &extensionId, const QString &destin
     const ExtensionDestination destCopy = *destination;
     if (!m_catalogueView) {
         m_catalogueView = new ExtensionCatalogueView(m_core, m_artworkCache, m_mainStack);
+        if (m_state) {
+            m_catalogueView->setSettingsAccessors(
+                [state = m_state](const QString &key) { return state->setting(key); },
+                [state = m_state](const QString &key, const QString &val) { state->setSetting(key, val); });
+        }
+        if (m_player) {
+            m_catalogueView->setPlayingTrackPath(m_player->currentTrack().path);
+        }
         m_mainStack->addWidget(m_catalogueView);
         connect(m_catalogueView, &ExtensionCatalogueView::backRequested, this, [this] {
             switchMainView(m_preCatalogueView);
@@ -5020,6 +5163,15 @@ KeyBindingOverrides MainWindow::savedKeyBindingOverrides(const char *scopeId) co
 void MainWindow::configureKeybindings()
 {
     KeybindingsDialog dialog(this);
+    QVector<QPair<QString, QString>> navExtensions;
+    for (const auto &ext : m_extensions) {
+        if (extensionCanInvokeActions(ext.state)
+            && ext.granted.contains(ExtensionCatalogue::capability)
+            && !ext.destinations.isEmpty()) {
+            navExtensions.append({ext.id, ext.name});
+        }
+    }
+    dialog.setExtensionNavigationTargets(navExtensions);
     for (const KeyBindingScope &scope : editableKeyBindingScopes()) {
         dialog.setOverrides(scope.id, savedKeyBindingOverrides(scope.id.toLatin1().constData()));
     }
@@ -5080,6 +5232,7 @@ void MainWindow::configureKeybindings()
     m_state->setSetting(QStringLiteral("queueScreen.keyBindingProfile"), dialog.queueProfileName());
     m_state->setSetting(QStringLiteral("fileExplorer.showKeyHints"),
                         dialog.fileExplorerKeyHintsVisible() ? QStringLiteral("true") : QStringLiteral("false"));
+    rebuildNavigationShortcuts();
 }
 
 void MainWindow::jumpToTrackInfoArtist(const QString &artistName)
@@ -6186,6 +6339,7 @@ void MainWindow::presentTrack(const Track &track, bool notifyScrobbler)
     presentNowPlaying(track);
     m_playerBar->setPosition(0, track.durationMs);
     refreshPlaylistNowPlaying();
+    if (m_catalogueView) m_catalogueView->setPlayingTrackPath(track.path);
     if (notifyScrobbler) {
         const QString title = track.title.isEmpty() ? track.filename : track.title;
         statusBar()->showMessage(QStringLiteral("Playing %1").arg(title), 3000);
@@ -6208,6 +6362,7 @@ void MainWindow::clearPresentedTrack()
     updateCurrentAlbumArt();
     m_rightSidebar->setTrackInfo({});
     refreshPlaylistNowPlaying();
+    if (m_catalogueView) m_catalogueView->setPlayingTrackPath({});
     // AppCore handles MPRIS clearing.
     savePlaybackState(true);
 }

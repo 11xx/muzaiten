@@ -370,4 +370,114 @@ AudioAlignment alignFingerprints(
     return best;
 }
 
+struct StreamingChromaprint::Impl {
+    ChromaprintPtr ctx;
+    int sampleRate = 0;
+    std::size_t maxSamples = 0;
+    std::size_t fedSamples = 0;
+    bool failed = false;
+};
+
+StreamingChromaprint::StreamingChromaprint()
+    : m_impl(new Impl)
+{
+}
+
+StreamingChromaprint::~StreamingChromaprint()
+{
+    delete m_impl;
+}
+
+bool StreamingChromaprint::start(int sampleRate, int maxSeconds)
+{
+    reset();
+    if (sampleRate <= 0 || maxSeconds <= 0) return false;
+    ChromaprintPtr ctx(chromaprint_new(CHROMAPRINT_ALGORITHM_DEFAULT));
+    if (!ctx || !chromaprint_start(ctx.get(), sampleRate, 1)) return false;
+    m_impl->ctx = std::move(ctx);
+    m_impl->sampleRate = sampleRate;
+    m_impl->maxSamples = static_cast<std::size_t>(sampleRate) * static_cast<std::size_t>(maxSeconds);
+    m_impl->fedSamples = 0;
+    m_impl->failed = false;
+    return true;
+}
+
+void StreamingChromaprint::feedMonoInt16(std::span<const std::int16_t> samples)
+{
+    if (!m_impl || !m_impl->ctx || m_impl->failed || samples.empty()) return;
+    if (m_impl->fedSamples >= m_impl->maxSamples) return;
+    const std::size_t remaining = m_impl->maxSamples - m_impl->fedSamples;
+    const std::size_t count = std::min(samples.size(), remaining);
+    constexpr std::size_t kChunk = 1 << 15;
+    for (std::size_t off = 0; off < count; off += kChunk) {
+        const std::size_t n = std::min(kChunk, count - off);
+        if (!chromaprint_feed(m_impl->ctx.get(), samples.data() + off, static_cast<int>(n))) {
+            m_impl->failed = true;
+            return;
+        }
+        m_impl->fedSamples += n;
+    }
+}
+
+void StreamingChromaprint::reset()
+{
+    if (!m_impl) return;
+    m_impl->ctx.reset();
+    m_impl->sampleRate = 0;
+    m_impl->maxSamples = 0;
+    m_impl->fedSamples = 0;
+    m_impl->failed = false;
+}
+
+bool StreamingChromaprint::active() const noexcept
+{
+    return m_impl && m_impl->ctx && !m_impl->failed;
+}
+
+bool StreamingChromaprint::exhausted() const noexcept
+{
+    return m_impl && m_impl->ctx && m_impl->maxSamples > 0 && m_impl->fedSamples >= m_impl->maxSamples;
+}
+
+double StreamingChromaprint::capturedSeconds() const noexcept
+{
+    if (!m_impl || m_impl->sampleRate <= 0) return 0.0;
+    return static_cast<double>(m_impl->fedSamples) / static_cast<double>(m_impl->sampleRate);
+}
+
+std::expected<ChromaprintResult, QString> StreamingChromaprint::finish(std::uint64_t fullDurationMs)
+{
+    if (!m_impl || !m_impl->ctx || m_impl->failed || m_impl->fedSamples == 0 || m_impl->sampleRate <= 0) {
+        reset();
+        return std::unexpected(QStringLiteral("Streaming chromaprint is not active"));
+    }
+    auto ctx = std::move(m_impl->ctx);
+    const int rate = m_impl->sampleRate;
+    const std::size_t fed = m_impl->fedSamples;
+    reset();
+
+    if (!chromaprint_finish(ctx.get())) {
+        return std::unexpected(QStringLiteral("Failed to finalize streaming chromaprint"));
+    }
+    uint32_t *raw = nullptr;
+    int size = 0;
+    if (!chromaprint_get_raw_fingerprint(ctx.get(), &raw, &size) || raw == nullptr || size <= 0) {
+        if (raw != nullptr) chromaprint_dealloc(raw);
+        return std::unexpected(QStringLiteral("Streaming chromaprint returned an empty fingerprint"));
+    }
+    const auto packed = packRawFingerprint(std::span<const std::uint32_t>(raw, static_cast<std::size_t>(size)));
+    chromaprint_dealloc(raw);
+    if (packed.size() > kMaxChromaprintBytes) {
+        return std::unexpected(QStringLiteral("Streaming chromaprint exceeds size limit"));
+    }
+    const auto decodedDurationMs = static_cast<std::uint64_t>(
+        std::llround(static_cast<double>(fed) * 1000.0 / static_cast<double>(rate)));
+    ChromaprintResult result;
+    result.algorithm = kChromaprintAlgorithm;
+    result.durationMs = fullDurationMs > 0 ? fullDurationMs : std::max<std::uint64_t>(1, decodedDurationMs);
+    result.rawFingerprint = packed;
+    result.fromFeaturesStore = false;
+    return result;
+}
+
 } // namespace muzaiten::features

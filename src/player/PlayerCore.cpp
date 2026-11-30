@@ -2004,8 +2004,41 @@ void PlayerCore::patchExtensionIdentity(const QString &path, const LocalCatalogu
         m_currentTrack.localCatalogue = catalogue;
         if (!listingId.isEmpty()) m_currentTrack.extensionListingId = listingId;
     }
+    if (!listingId.isEmpty()) {
+        if (m_activeSource.mediaPath == path && m_activeSource.listingId.isEmpty()) {
+            m_activeSource.listingId = listingId;
+        }
+        if (m_preparedSource.mediaPath == path && m_preparedSource.listingId.isEmpty()) {
+            m_preparedSource.listingId = listingId;
+        }
+    }
     if (queueTouched) {
         emit queueChanged();
+    }
+}
+
+void PlayerCore::backfillCurrentTrackDuration(qint64 durationMs)
+{
+    if (durationMs <= 0 || m_queueIndex < 0 || m_queueIndex >= m_queue.size()) return;
+    if (!isExtensionMedia(m_currentTrack.path)) return;
+    const QString currentPath = m_currentTrack.path;
+    QVector<int> updatedRows;
+    for (int i = 0; i < m_queue.size(); ++i) {
+        if (m_queue[i].path == currentPath && m_queue[i].durationMs <= 0) {
+            m_queue[i].durationMs = durationMs;
+            updatedRows.append(i);
+        }
+    }
+    bool currentUpdated = false;
+    if (m_currentTrack.durationMs <= 0) {
+        m_currentTrack.durationMs = durationMs;
+        currentUpdated = true;
+    }
+    if (!updatedRows.isEmpty()) {
+        emit queueTracksChanged(updatedRows);
+    }
+    if (currentUpdated) {
+        emit currentTrackUpdated(m_currentTrack);
     }
 }
 

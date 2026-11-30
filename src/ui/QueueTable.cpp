@@ -325,32 +325,31 @@ public:
 
         const bool forcePlayingHighlight = playing && m_forcePlayingHighlight;
 
+        // Always paint the opaque row base first so native table styles (e.g.
+        // Kvantum) cannot bleed an opaque solid selection fill beneath our
+        // translucent highlight tint.
+        painter->fillRect(opt.rect, index.row() % 2 == 1
+            ? opt.palette.color(QPalette::AlternateBase)
+            : opt.palette.color(QPalette::Base));
+
         if (forcePlayingHighlight) {
-            // The sidebar's currently-playing tint is an always-on indicator, so
-            // it must read from the undimmed application palette rather than the
-            // view palette: when the queue panel loses focus the view's Highlight
-            // role is dimmed (refreshInactiveHighlight) to fade remembered
-            // selections, and sourcing the tint from there would fade the playing
-            // marker along with them.
-            QColor tint = QApplication::palette().color(QPalette::Highlight);
-            tint.setAlpha(48);
-            painter->fillRect(opt.rect, tint);
+            painter->fillRect(opt.rect, SelectionColors::tablePlayingFill(opt));
+            if (hovered) {
+                painter->fillRect(opt.rect, SelectionColors::tableHoverFill(opt));
+            }
         } else if (selected) {
-            painter->fillRect(opt.rect, SelectionColors::selectedFill(opt));
-        } else if (hovered) {
-            QColor hover = opt.palette.color(QPalette::Highlight);
-            hover.setAlpha(34);
-            painter->fillRect(opt.rect, hover);
+            painter->fillRect(opt.rect, SelectionColors::tableSelectedFill(opt));
         } else if (playing) {
-            QColor tint = opt.palette.color(QPalette::Highlight);
-            tint.setAlpha(48);
-            painter->fillRect(opt.rect, tint);
-        } else if (index.row() % 2 == 1) {
-            painter->fillRect(opt.rect, opt.palette.color(QPalette::AlternateBase));
+            painter->fillRect(opt.rect, SelectionColors::tablePlayingFill(opt));
+            if (hovered) {
+                painter->fillRect(opt.rect, SelectionColors::tableHoverFill(opt));
+            }
+        } else if (hovered) {
+            painter->fillRect(opt.rect, SelectionColors::tableHoverFill(opt));
         }
 
         if (selected && !forcePlayingHighlight) {
-            SelectionColors::applySelectedPalette(&opt);
+            SelectionColors::applyTableSelectedPalette(&opt);
         } else {
             opt.state &= ~QStyle::State_MouseOver;
         }
@@ -358,7 +357,7 @@ public:
         opt.state &= ~QStyle::State_Selected;
         // The style otherwise paints a focus rectangle (a faint rounded outline)
         // on the clicked cell. We draw our own selection/hover fills, so suppress
-        // it — matching DenseTableDelegate in the library track tables.
+        // it, matching DenseTableDelegate in the library track tables.
         opt.state &= ~QStyle::State_HasFocus;
         opt.features &= ~QStyleOptionViewItem::Alternate;
         opt.backgroundBrush = Qt::NoBrush;
@@ -366,15 +365,19 @@ public:
         if (index.column() == 6 || index.column() == 8) {
             opt.displayAlignment = Qt::AlignRight | Qt::AlignVCenter;
         }
-        opt.rect.adjust(kCellHorizontalPadding, 0, -kCellHorizontalPadding, 0);
+        if (playing && index.column() == 1) {
+            opt.font.setWeight(QFont::DemiBold);
+        }
+        const int hPad = opt.rect.height() <= 22 ? kCellHorizontalPadding : 6;
+        opt.rect.adjust(hPad, 0, -hPad, 0);
         QStyledItemDelegate::paint(painter, opt, index);
 
         if (m_showTitleAccent && index.column() == 1) {
             const int ordinal = index.data(PlayNextOrdinalRole).toInt();
             if (ordinal > 0) {
                 painter->save();
-                QColor color = selected ? SelectionColors::selectedText(option) : option.palette.color(QPalette::Highlight);
-                color.setAlpha(selected ? 160 : 130);
+                QColor color = option.palette.color(QPalette::Highlight);
+                color.setAlpha(selected ? 190 : 140);
                 painter->setPen(color);
                 QFont f = painter->font();
                 f.setPointSizeF(f.pointSizeF() * 0.8);
@@ -700,6 +703,12 @@ QueueTable::QueueTable(QueueTablePreset preset, QWidget *parent)
     connect(m_view->verticalScrollBar(), &QScrollBar::rangeChanged, this, [this](int, int) {
         m_columnLayout->relayout();
         scheduleRestoreScrollToCurrentRow();
+    });
+    connect(m_view->verticalScrollBar(), &QScrollBar::valueChanged, this, [this](int value) {
+        const auto *bar = m_view->verticalScrollBar();
+        if (bar && bar->maximum() > 0 && value >= bar->maximum() - 240) {
+            emit nearBottomReached();
+        }
     });
     connect(m_view, &QWidget::customContextMenuRequested, this, &QueueTable::showQueueMenu);
     connect(queueView, &NavigableTableView::rowsReorderRequested, this,

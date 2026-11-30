@@ -284,6 +284,7 @@ private slots:
     void radioJitCommitsOnlyAfterPlaybackAdmission();
     void radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted();
     void dsdTakeoverAcceptanceRevalidatesPathBeforeCommit();
+    void patchExtensionIdentityPreservesServiceArtworkAndBackfillsDuration();
 
 private:
     // A natural end as the backend reports it: the preloaded row takes over
@@ -3755,6 +3756,74 @@ void PlayerCoreTest::multiStepQueueUndoRedoPreservesPlayback()
     QCOMPARE(m_core->queue().at(0).path, QStringLiteral("/b"));
     QCOMPARE(m_core->queueIndex(), 0);
     QCOMPARE(m_backend->playedUrls.size(), playsBefore);
+}
+
+void PlayerCoreTest::patchExtensionIdentityPreservesServiceArtworkAndBackfillsDuration()
+{
+    class ArtworkMediaResolver final : public MediaResolver {
+    public:
+        Async::RequestId resolve(const Track &track, ResolvePurpose, Done done) override
+        {
+            Async::Result<PlayableSource> result;
+            result.status = Async::Status::Ok;
+            PlayableSource src;
+            src.url = QUrl(QStringLiteral("https://example.invalid/stream"));
+            src.mediaPath = track.path;
+            src.queueOccurrenceId = track.queueOccurrenceId;
+            src.connectionId = track.extensionConnectionId;
+            src.listingId = track.extensionListingId;
+            src.artwork.ref = track.extensionArtworkRef;
+            src.artwork.width = track.extensionArtworkWidth;
+            src.artwork.height = track.extensionArtworkHeight;
+            result.value = std::move(src);
+            done(result);
+            return ++m_req;
+        }
+        void cancel(Async::RequestId) override {}
+        bool sourceIsCurrent(const PlayableSource &) const override { return true; }
+    private:
+        Async::RequestId m_req = 0;
+    };
+
+    ArtworkMediaResolver resolver;
+    m_core->setMediaResolver(&resolver);
+
+    Track ext;
+    ext.path = MediaRef{QStringLiteral("org.muzaiten.ytm"), QStringLiteral("abc123")}.toUri();
+    ext.title = QStringLiteral("Stream Song");
+    ext.artistName = QStringLiteral("Stream Artist");
+    ext.durationMs = 0;
+    ext.extensionConnectionId = QStringLiteral("conn-1");
+    ext.extensionArtworkRef = QStringLiteral("art-ref-1");
+    ext.extensionArtworkWidth = 600;
+    ext.extensionArtworkHeight = 600;
+
+    m_core->resetQueue({ext});
+    m_core->playAt(0);
+    QVERIFY(m_core->currentServiceArtworkSource() != nullptr);
+    QCOMPARE(m_core->currentServiceArtworkSource()->artwork.ref, QStringLiteral("art-ref-1"));
+
+    // Simulate rating an un-admitted playing extension track, which assigns
+    // localCatalogue + extensionListingId onto the queue row mid-playback.
+    LocalCatalogueIdentity identity;
+    identity.recording = QStringLiteral("recording_01testrec");
+    identity.observedRecording = identity.recording;
+    identity.canonicalRecording = identity.recording;
+    m_core->patchExtensionIdentity(ext.path, identity, QStringLiteral("listing_01testlist"));
+
+    QVERIFY(m_core->currentServiceArtworkSource() != nullptr);
+    QCOMPARE(m_core->currentServiceArtworkSource()->artwork.ref, QStringLiteral("art-ref-1"));
+    QCOMPARE(m_core->currentServiceArtworkSource()->listingId, QStringLiteral("listing_01testlist"));
+    QCOMPARE(m_core->currentTrack().extensionListingId, QStringLiteral("listing_01testlist"));
+
+    // Duration resolved by the backend backfills the playing row without resetting playback.
+    const qsizetype playsBefore = m_backend->playedUrls.size();
+    m_core->backfillCurrentTrackDuration(215000);
+    QCOMPARE(m_core->currentTrack().durationMs, 215000LL);
+    QCOMPARE(m_core->queue().at(0).durationMs, 215000LL);
+    QCOMPARE(m_backend->playedUrls.size(), playsBefore);
+
+    m_core->setMediaResolver(nullptr);
 }
 
 QTEST_GUILESS_MAIN(PlayerCoreTest)

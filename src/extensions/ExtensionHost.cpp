@@ -1907,16 +1907,19 @@ public:
         using namespace ExtensionCatalogue;
         const bool detail = std::holds_alternative<Detail>(query);
         const bool detailContinuation = detail && !std::get<Detail>(query).cursor.isNull();
+        const bool browseAppend = !detail && std::holds_alternative<Browse>(query)
+            && !std::get<Browse>(query).cursor.isNull()
+            && std::get<Browse>(query).destination == u"liked"_s;
         if (!detail) closeCatalogueDetail(route);
         (detail ? route.detailSerial : route.pageSerial) = serial;
-        if (!detailContinuation) (detail ? route.detail : route.page).reset();
+        if (!detailContinuation && !browseAppend) (detail ? route.detail : route.page).reset();
         if (const auto *browse = std::get_if<Browse>(&query); browse && browse->destination != route.destination) {
             abandonCatalogue(&route.pageOwner, u"stale_navigation"_s);
             emit q->catalogueUpdated({key, serial, catalogueFailure(0, u"invalid_catalogue_request"_s)});
             return;
         }
         requestCatalogue(detail ? route.detailOwner : route.pageOwner, route.extension,
-                         route.session->connection, std::move(query), [this, key, serial, detail, detailContinuation](auto reply) {
+                         route.session->connection, std::move(query), [this, key, serial, detail, detailContinuation, browseAppend](auto reply) {
             const auto active = catalogueRoutes.value(key);
             if (active && reply.ok() && active->session == reply.value->session
                 && (detail ? active->detailSerial : active->pageSerial) == serial) {
@@ -1924,6 +1927,16 @@ public:
                     active->detail->request = reply.request;
                     for (const auto &child : reply.value->detailItems) {
                         if (active->detail->detailItems.size() < 5000) active->detail->detailItems.append(child);
+                    }
+                } else if (browseAppend && active->page) {
+                    active->page->request = reply.request;
+                    if (auto *existing = std::get_if<Page>(&active->page->content)) {
+                        if (const auto *incoming = std::get_if<Page>(&reply.value->content)) {
+                            for (const auto &row : incoming->items) {
+                                if (existing->items.size() < 5000) existing->items.append(row);
+                            }
+                            existing->next = incoming->next;
+                        }
                     }
                 } else {
                     // Page rows share the checked reply's Qt storage.
@@ -3394,6 +3407,29 @@ ExtensionHost::prepareExtensionTrackObservation(const Track &track)
     const QString title = plainText(track.title);
     item.fields.title = title.isEmpty() ? ref->item : title;
     if (track.durationMs > 0) item.fields.durationMs = static_cast<quint64>(track.durationMs);
+    const QString artist = plainText(track.artistName);
+    if (!artist.isEmpty()) {
+        Credit credit;
+        credit.name = artist;
+        credit.artist.ref = {ref->extensionId, QStringLiteral("artist"), artist.toCaseFolded()};
+        item.fields.credits = QVector<Credit>{std::move(credit)};
+    }
+    const QString date = track.date.trimmed();
+    if (!date.isEmpty()) {
+        static const QRegularExpression isoDateRe(QStringLiteral(R"(^\d{4}(?:-\d{2}(?:-\d{2})?)?$)"));
+        if (isoDateRe.match(date).hasMatch()) {
+            item.fields.released = date;
+        }
+    }
+    QVector<QString> ids;
+    if (ref->extensionId == QLatin1String("org.muzaiten.ytm")) {
+        ids.append(QStringLiteral("youtube:") + ref->item);
+    } else if (ref->extensionId == QLatin1String("org.muzaiten.qobuz")) {
+        ids.append(QStringLiteral("qobuz:") + ref->item);
+    } else {
+        ids.append(ref->extensionId + QLatin1Char(':') + ref->item);
+    }
+    if (!ids.isEmpty()) item.fields.identifiers = std::move(ids);
     Session session{ref->extensionId, {}, 0, {QStringLiteral("media"), 1}};
     return muzaiten::domain::AdmitObservation(std::shared_ptr<PreparedObservation>(
         new PreparedObservation(session, item, muzaiten::musicdata::RecordKind::Recording)));
@@ -3653,6 +3689,31 @@ void ExtensionHost::requestCatalogueArtwork(ExtensionArtwork::RouteRequest reque
     d->requestCatalogueArtwork(std::move(request));
 }
 void ExtensionHost::closeCatalogueRoute(QUuid route) { d->closeCatalogueRoute(route); }
+ExtensionCatalogue::Cursor ExtensionHost::forkCatalogueCursor(QObject &newOwner, QUuid fromRoute, bool detail,
+                                                              ExtensionCatalogue::Cursor cursor)
+{
+    using namespace ExtensionCatalogue;
+    Q_ASSERT(newOwner.thread() == thread());
+    if (cursor.isNull()) return {};
+    const auto route = d->catalogueRoutes.value(fromRoute);
+    if (!route) return {};
+    QObject *srcKey = detail ? &route->detailOwner : &route->pageOwner;
+    const auto src = d->catalogue.find(srcKey);
+    if (src == d->catalogue.end() || src->cursor != cursor || src->wireCursor.isEmpty()) return {};
+    const auto session = src->session;
+    const auto method = src->method;
+    const auto params = src->params;
+    const auto wireCursor = src->wireCursor;
+    d->abandonCatalogue(&newOwner, u"stale_navigation"_s);
+    if (d->catalogue.size() >= Wire::maxNavigations) return {};
+    const auto forked = QUuid::createUuid();
+    auto destroyed = QObject::connect(&newOwner, &QObject::destroyed, this, [this, key = &newOwner] {
+        d->abandonCatalogue(key, u"canceled"_s);
+    });
+    d->catalogue.insert(&newOwner, {session, ++d->nextNavigation, &newOwner, destroyed,
+                                    method, params, forked, wireCursor, {}, {}});
+    return forked;
+}
 void ExtensionHost::cancel(Async::RequestId request) { d->cancel(request); }
 void ExtensionHost::bindPlaybackArtwork(PlayerCore &player)
 {

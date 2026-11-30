@@ -109,6 +109,7 @@ signals:
     void propertiesRequested(const Track &track);
     void viewSettingsChanged();
     void annotationRetryRequested();
+    void nearBottomReached();
 
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;

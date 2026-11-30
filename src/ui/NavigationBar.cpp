@@ -6,6 +6,9 @@
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QIcon>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QMenu>
 #include <QPainter>
 #include <QPainterPath>
@@ -116,16 +119,54 @@ QToolButton *makeNavButton(const QString &label, const QString &objectName, QWid
 
 } // namespace
 
+QStringList NavigationBar::defaultTabOrder()
+{
+    return {
+        QStringLiteral("queue"),
+        QStringLiteral("library"),
+        QStringLiteral("playlists"),
+        QStringLiteral("search"),
+        QStringLiteral("files"),
+        QStringLiteral("history"),
+        QStringLiteral("extensions"),
+    };
+}
+
+QString NavigationBar::tabLabel(const QString &tabId)
+{
+    if (tabId == QLatin1String("queue")) return QStringLiteral("Queue");
+    if (tabId == QLatin1String("library")) return QStringLiteral("Library");
+    if (tabId == QLatin1String("playlists")) return QStringLiteral("Playlists");
+    if (tabId == QLatin1String("search")) return QStringLiteral("Search");
+    if (tabId == QLatin1String("files")) return QStringLiteral("Files");
+    if (tabId == QLatin1String("history")) return QStringLiteral("History");
+    if (tabId == QLatin1String("extensions")) return QStringLiteral("Extensions");
+    return tabId;
+}
+
 NavigationBar::NavigationBar(QWidget *parent)
     : QWidget(parent)
+    , m_tabOrder(defaultTabOrder())
 {
     setObjectName(QStringLiteral("PrimaryNavigationBar"));
     setFixedHeight(34);
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(this, &QWidget::customContextMenuRequested, this, [this](const QPoint &pos) {
+        QMenu menu(this);
+        menu.addAction(QStringLiteral("Customize tabs…"), this, &NavigationBar::customizeTabsRequested);
+        menu.addAction(QStringLiteral("Hide tab bar"), this, &NavigationBar::hideTabBarRequested);
+        menu.exec(mapToGlobal(pos));
+    });
 
-    auto *layout = new QHBoxLayout(this);
-    layout->setContentsMargins(10, 2, 10, 2);
-    layout->setSpacing(2);
+    auto *outer = new QHBoxLayout(this);
+    outer->setContentsMargins(10, 2, 10, 2);
+    outer->setSpacing(2);
+
+    m_tabLayout = new QHBoxLayout;
+    m_tabLayout->setContentsMargins(0, 0, 0, 0);
+    m_tabLayout->setSpacing(2);
+    outer->addLayout(m_tabLayout);
 
     m_libraryBtn = makeNavButton(QStringLiteral("Library"), QStringLiteral("navLibrary"), this);
     m_queueBtn = makeNavButton(QStringLiteral("Queue"), QStringLiteral("navQueue"), this);
@@ -150,18 +191,8 @@ NavigationBar::NavigationBar(QWidget *parent)
     m_attentionBtn->setFixedHeight(24);
     m_attentionBtn->hide();
 
-    layout->addWidget(m_libraryBtn);
-    layout->addWidget(m_queueBtn);
-    layout->addWidget(m_playlistsBtn);
-    layout->addWidget(m_filesBtn);
-    layout->addWidget(m_searchBtn);
-    layout->addWidget(m_historyBtn);
-    layout->addSpacing(6);
-    layout->addWidget(m_extDivider);
-    layout->addSpacing(6);
-    layout->addWidget(m_extensionBtn);
-    layout->addStretch(1);
-    layout->addWidget(m_attentionBtn);
+    outer->addStretch(1);
+    outer->addWidget(m_attentionBtn);
 
     connect(m_libraryBtn, &QToolButton::clicked, this, [this] { emit sectionRequested(Section::Library); });
     connect(m_queueBtn, &QToolButton::clicked, this, [this] { emit sectionRequested(Section::Queue); });
@@ -171,7 +202,6 @@ NavigationBar::NavigationBar(QWidget *parent)
     connect(m_historyBtn, &QToolButton::clicked, this, &NavigationBar::historyRequested);
 
     connect(m_extensionBtn, &QToolButton::clicked, this, [this] {
-        // Open active/sole catalogue extension directly; otherwise open Extensions dialog.
         const auto isCatalogueReady = [](const ExtensionStatus &ext) {
             return extensionCanInvokeActions(ext.state)
                 && ext.granted.contains(QStringLiteral("catalogue"))
@@ -201,9 +231,121 @@ NavigationBar::NavigationBar(QWidget *parent)
         emit manageExtensionsRequested(extId);
     });
 
+    rebuildTabLayout();
     setActiveSection(Section::Library);
     rebuildExtensionControls();
     applyTheme();
+}
+
+QToolButton *NavigationBar::buttonForTabId(const QString &tabId) const
+{
+    if (tabId == QLatin1String("queue")) return m_queueBtn;
+    if (tabId == QLatin1String("library")) return m_libraryBtn;
+    if (tabId == QLatin1String("playlists")) return m_playlistsBtn;
+    if (tabId == QLatin1String("search")) return m_searchBtn;
+    if (tabId == QLatin1String("files")) return m_filesBtn;
+    if (tabId == QLatin1String("history")) return m_historyBtn;
+    if (tabId == QLatin1String("extensions")) return m_extensionBtn;
+    return nullptr;
+}
+
+QStringList NavigationBar::tabOrder() const
+{
+    return m_tabOrder;
+}
+
+QSet<QString> NavigationBar::hiddenTabs() const
+{
+    return m_hiddenTabs;
+}
+
+void NavigationBar::setTabConfig(const QStringList &order, const QSet<QString> &hidden)
+{
+    const QStringList defaults = defaultTabOrder();
+    QStringList sanitized;
+    for (const QString &id : order) {
+        if (defaults.contains(id) && !sanitized.contains(id)) {
+            sanitized.append(id);
+        }
+    }
+    for (const QString &id : defaults) {
+        if (!sanitized.contains(id)) sanitized.append(id);
+    }
+
+    QSet<QString> cleanHidden;
+    for (const QString &id : hidden) {
+        if (defaults.contains(id)) cleanHidden.insert(id);
+    }
+    if (cleanHidden.size() >= sanitized.size()) {
+        cleanHidden.clear();
+    }
+
+    m_tabOrder = std::move(sanitized);
+    m_hiddenTabs = std::move(cleanHidden);
+    rebuildTabLayout();
+}
+
+QString NavigationBar::tabConfigJson() const
+{
+    QJsonObject obj;
+    QJsonArray orderArr;
+    for (const QString &id : m_tabOrder) orderArr.append(id);
+    QJsonArray hiddenArr;
+    for (const QString &id : m_hiddenTabs) hiddenArr.append(id);
+    obj.insert(QStringLiteral("order"), orderArr);
+    obj.insert(QStringLiteral("hidden"), hiddenArr);
+    return QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+}
+
+void NavigationBar::applyTabConfigJson(const QString &json)
+{
+    const QJsonDocument doc = QJsonDocument::fromJson(json.toUtf8());
+    if (!doc.isObject()) {
+        setTabConfig(defaultTabOrder(), {});
+        return;
+    }
+    const QJsonObject obj = doc.object();
+    QStringList order;
+    for (const QJsonValue &v : obj.value(QStringLiteral("order")).toArray()) {
+        order.append(v.toString());
+    }
+    QSet<QString> hidden;
+    for (const QJsonValue &v : obj.value(QStringLiteral("hidden")).toArray()) {
+        hidden.insert(v.toString());
+    }
+    setTabConfig(order, hidden);
+}
+
+void NavigationBar::rebuildTabLayout()
+{
+    if (!m_tabLayout) return;
+    while (QLayoutItem *item = m_tabLayout->takeAt(0)) {
+        delete item;
+    }
+
+    int visibleBeforeExt = 0;
+    for (const QString &id : m_tabOrder) {
+        QToolButton *btn = buttonForTabId(id);
+        if (!btn) continue;
+        const bool visible = !m_hiddenTabs.contains(id);
+        btn->setVisible(visible);
+        if (id == QLatin1String("extensions")) {
+            const bool showDiv = visible && visibleBeforeExt > 0;
+            m_extDivider->setVisible(showDiv);
+            if (showDiv) {
+                m_tabLayout->addSpacing(6);
+                m_tabLayout->addWidget(m_extDivider);
+                m_tabLayout->addSpacing(6);
+            }
+            m_tabLayout->addWidget(btn);
+        } else {
+            if (visible) ++visibleBeforeExt;
+            m_tabLayout->addWidget(btn);
+        }
+    }
+    if (m_hiddenTabs.contains(QStringLiteral("extensions")) || visibleBeforeExt == 0) {
+        m_extDivider->hide();
+    }
 }
 
 void NavigationBar::setActiveSection(Section section)

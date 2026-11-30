@@ -21,6 +21,7 @@
 #include "ui/ArtistSidebar.h"
 #include "ui/FileExplorerView.h"
 #include "ui/MusicExplorerView.h"
+#include "ui/NavigationBar.h"
 #include "ui/PanelSearchController.h"
 #include "ui/PlaylistView.h"
 #include "ui/QueueSnapshotStore.h"
@@ -2055,7 +2056,9 @@ private slots:
         MainWindow &window = *windowOwner;
         Track sentinel;
         sentinel.path = QStringLiteral("/sentinel.wav");
-        window.m_player->resetQueue({sentinel}, 0);
+        Track sentinelTwo;
+        sentinelTwo.path = QStringLiteral("/sentinel-2.wav");
+        window.m_player->resetQueue({sentinel, sentinelTwo}, 0);
         QVERIFY(coreRuntime.drain());
         window.startRadioFromSeeds({missingPath, libraryPath, libraryPath});
         QVERIFY(coreRuntime.drain());
@@ -2069,7 +2072,7 @@ private slots:
                      .first().toObject().value(QStringLiteral("path")).toString(), sentinel.path);
 
         core.stopRadio();
-        window.m_player->resetQueue({sentinel}, 0);
+        window.m_player->resetQueue({sentinel, sentinelTwo}, 0);
         QVERIFY(coreRuntime.drain());
         const int backlogBeforeMissing = window.loadQueueSnapshotsRoot()
             .value(QStringLiteral("radioBacklog")).toArray().size();
@@ -2949,11 +2952,13 @@ private slots:
         const Track displacedOne = makeTrack(m_stateRoot.filePath(QStringLiteral("displaced-one.wav")));
         const Track displacedTwo = makeTrack(m_stateRoot.filePath(QStringLiteral("displaced-two.wav")));
         const Track restored = makeTrack(m_stateRoot.filePath(QStringLiteral("restored.wav")));
+        const Track restoredTwo = makeTrack(m_stateRoot.filePath(QStringLiteral("restored-two.wav")));
         QVERIFY(writeSilentWav(displacedOne.path));
         QVERIFY(writeSilentWav(displacedTwo.path));
         QVERIFY(writeSilentWav(restored.path));
+        QVERIFY(writeSilentWav(restoredTwo.path));
 
-        window.m_player->resetQueue({restored}, 0);
+        window.m_player->resetQueue({restored, restoredTwo}, 0);
         QVERIFY(coreRuntime.drain());
         window.markQueueAsSpontaneous(QStringLiteral("queue:restored"));
         QVERIFY(coreRuntime.drain());
@@ -2980,7 +2985,7 @@ private slots:
         QVERIFY(accepted);
         QVERIFY(coreRuntime.drain());
 
-        QCOMPARE(trackPaths(window.m_player->queue()), (QStringList{restored.path}));
+        QCOMPARE(trackPaths(window.m_player->queue()), (QStringList{restored.path, restoredTwo.path}));
         const QJsonObject root = window.loadQueueSnapshotsRoot();
         QStringList backlogIds;
         for (const QJsonValue &value : root.value(QStringLiteral("backlog")).toArray()) {
@@ -3003,7 +3008,9 @@ private slots:
         track.path = QStringLiteral("/music/radio-seed.flac");
         track.title = QStringLiteral("Radio Seed");
         track.artistName = QStringLiteral("Artist");
-        window.m_player->resetQueue({track}, 0);
+        Track track2 = track;
+        track2.path = QStringLiteral("/music/radio-seed-2.flac");
+        window.m_player->resetQueue({track, track2}, 0);
         QVERIFY(coreRuntime.drain());
         window.markQueueAsSpontaneous(QStringLiteral("queue:radio-test"));
         QVERIFY(coreRuntime.drain());
@@ -3042,7 +3049,9 @@ private slots:
             track.path = QStringLiteral("/music/regular-%1.flac").arg(i);
             track.title = QStringLiteral("Regular %1").arg(i);
             track.artistName = QStringLiteral("Artist");
-            window.m_player->resetQueue({track}, 0);
+            Track track2 = track;
+            track2.path = QStringLiteral("/music/regular-%1-b.flac").arg(i);
+            window.m_player->resetQueue({track, track2}, 0);
             QVERIFY(coreRuntime.drain());
             window.markQueueAsSpontaneous(QStringLiteral("queue:regular-%1").arg(i));
             QVERIFY(coreRuntime.drain());
@@ -3054,7 +3063,9 @@ private slots:
             track.path = QStringLiteral("/music/radio-%1.flac").arg(i);
             track.title = QStringLiteral("Radio %1").arg(i);
             track.artistName = QStringLiteral("Artist");
-            window.m_player->resetQueue({track}, 0);
+            Track track2 = track;
+            track2.path = QStringLiteral("/music/radio-%1-b.flac").arg(i);
+            window.m_player->resetQueue({track, track2}, 0);
             QVERIFY(coreRuntime.drain());
             window.markQueueAsSpontaneous(QStringLiteral("queue:radio-%1").arg(i));
             QVERIFY(coreRuntime.drain());
@@ -3180,7 +3191,9 @@ private slots:
             regularTrack.path = QStringLiteral("/music/unlimited-regular-%1.flac").arg(i);
             regularTrack.title = QStringLiteral("Unlimited Regular %1").arg(i);
             regularTrack.artistName = QStringLiteral("Artist");
-            window.m_player->resetQueue({regularTrack}, 0);
+            Track regularTrack2 = regularTrack;
+            regularTrack2.path = QStringLiteral("/music/unlimited-regular-%1-b.flac").arg(i);
+            window.m_player->resetQueue({regularTrack, regularTrack2}, 0);
             QVERIFY(coreRuntime.drain());
             window.markQueueAsSpontaneous(QStringLiteral("queue:unlimited-regular-%1").arg(i));
             QVERIFY(coreRuntime.drain());
@@ -3191,7 +3204,9 @@ private slots:
             radioTrack.path = QStringLiteral("/music/unlimited-radio-%1.flac").arg(i);
             radioTrack.title = QStringLiteral("Unlimited Radio %1").arg(i);
             radioTrack.artistName = QStringLiteral("Artist");
-            window.m_player->resetQueue({radioTrack}, 0);
+            Track radioTrack2 = radioTrack;
+            radioTrack2.path = QStringLiteral("/music/unlimited-radio-%1-b.flac").arg(i);
+            window.m_player->resetQueue({radioTrack, radioTrack2}, 0);
             QVERIFY(coreRuntime.drain());
             window.markQueueAsSpontaneous(QStringLiteral("queue:unlimited-radio-%1").arg(i));
             QVERIFY(coreRuntime.drain());
@@ -3217,7 +3232,9 @@ private slots:
         radioTrack.path = QStringLiteral("/music/legacy-radio.flac");
         radioTrack.title = QStringLiteral("Legacy Radio");
         radioTrack.artistName = QStringLiteral("Artist");
-        window.m_player->resetQueue({radioTrack}, 0);
+        Track radioTrack2 = radioTrack;
+        radioTrack2.path = QStringLiteral("/music/legacy-radio-2.flac");
+        window.m_player->resetQueue({radioTrack, radioTrack2}, 0);
         QVERIFY(coreRuntime.drain());
         window.markQueueAsSpontaneous(QStringLiteral("queue:legacy-radio"));
         QVERIFY(coreRuntime.drain());
@@ -3227,7 +3244,9 @@ private slots:
         regularTrack.path = QStringLiteral("/music/legacy-regular.flac");
         regularTrack.title = QStringLiteral("Legacy Regular");
         regularTrack.artistName = QStringLiteral("Artist");
-        window.m_player->resetQueue({regularTrack}, 0);
+        Track regularTrack2 = regularTrack;
+        regularTrack2.path = QStringLiteral("/music/legacy-regular-2.flac");
+        window.m_player->resetQueue({regularTrack, regularTrack2}, 0);
         QVERIFY(coreRuntime.drain());
         window.markQueueAsSpontaneous(QStringLiteral("queue:legacy-regular"));
         QVERIFY(coreRuntime.drain());
@@ -3245,7 +3264,9 @@ private slots:
         newRegularTrack.path = QStringLiteral("/music/new-regular.flac");
         newRegularTrack.title = QStringLiteral("New Regular");
         newRegularTrack.artistName = QStringLiteral("Artist");
-        window.m_player->resetQueue({newRegularTrack}, 0);
+        Track newRegularTrack2 = newRegularTrack;
+        newRegularTrack2.path = QStringLiteral("/music/new-regular-2.flac");
+        window.m_player->resetQueue({newRegularTrack, newRegularTrack2}, 0);
         QVERIFY(coreRuntime.drain());
         window.markQueueAsSpontaneous(QStringLiteral("queue:new-regular"));
         QVERIFY(coreRuntime.drain());
@@ -3848,6 +3869,94 @@ private slots:
         QCOMPARE(itemsAfter2.at(1).status, PlaylistItemStatus::Matched);
         QCOMPARE(itemsAfter2.at(2).status, PlaylistItemStatus::Missing);
         QCOMPARE(trackPaths(core.player()->queue()), (QStringList{pathA, pathB}));
+    }
+
+    void singleTrackQueuesSkipAutoBacklogForRegularAndRadio()
+    {
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
+        window.m_state->removeSetting(QStringLiteral("queue.snapshots"));
+
+        Track one;
+        one.path = QStringLiteral("/music/single-only.flac");
+        one.title = QStringLiteral("Single Only");
+        one.artistName = QStringLiteral("Artist");
+        window.m_player->resetQueue({one}, 0);
+        QVERIFY(coreRuntime.drain());
+        window.markQueueAsSpontaneous(QStringLiteral("queue:single-regular"));
+        QVERIFY(coreRuntime.drain());
+        window.snapshotCurrentQueueAsPrevious();
+        QVERIFY(coreRuntime.drain());
+
+        window.markQueueAsSpontaneous(QStringLiteral("queue:single-radio"));
+        QVERIFY(coreRuntime.drain());
+        window.snapshotCurrentQueueAsPrevious(QStringLiteral("radio"));
+        QVERIFY(coreRuntime.drain());
+
+        QJsonObject root = window.loadQueueSnapshotsRoot();
+        QCOMPARE(root.value(QStringLiteral("backlog")).toArray().size(), 0);
+        QCOMPARE(root.value(QStringLiteral("radioBacklog")).toArray().size(), 0);
+
+        Track two = one;
+        two.path = QStringLiteral("/music/pair-second.flac");
+        two.title = QStringLiteral("Pair Second");
+        window.m_player->resetQueue({one, two}, 0);
+        QVERIFY(coreRuntime.drain());
+        window.markQueueAsSpontaneous(QStringLiteral("queue:pair-regular"));
+        QVERIFY(coreRuntime.drain());
+        window.snapshotCurrentQueueAsPrevious();
+        QVERIFY(coreRuntime.drain());
+
+        window.markQueueAsSpontaneous(QStringLiteral("queue:pair-radio"));
+        QVERIFY(coreRuntime.drain());
+        window.snapshotCurrentQueueAsPrevious(QStringLiteral("radio"));
+        QVERIFY(coreRuntime.drain());
+
+        root = window.loadQueueSnapshotsRoot();
+        QCOMPARE(root.value(QStringLiteral("backlog")).toArray().size(), 1);
+        QCOMPARE(root.value(QStringLiteral("radioBacklog")).toArray().size(), 1);
+    }
+
+    void tabBarOrderVisibilityAndNavigationShortcuts()
+    {
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
+        window.show();
+
+        QVERIFY(window.m_navBar != nullptr);
+        QCOMPARE(window.m_navBar->tabOrder(),
+                 (QStringList{QStringLiteral("queue"), QStringLiteral("library"), QStringLiteral("playlists"),
+                              QStringLiteral("search"), QStringLiteral("files"), QStringLiteral("history"),
+                              QStringLiteral("extensions")}));
+        QVERIFY(window.m_navBar->isVisible());
+
+        // Hide and restore the tab bar through the Show tab bar toggle.
+        window.applyTabBarVisible(false);
+        QVERIFY(!window.m_navBar->isVisible());
+        QCOMPARE(window.m_state->setting(QStringLiteral("ui.showTabBar")), QStringLiteral("false"));
+        window.applyTabBarVisible(true);
+        QVERIFY(window.m_navBar->isVisible());
+        QCOMPARE(window.m_state->setting(QStringLiteral("ui.showTabBar")), QStringLiteral("true"));
+
+        // Reordering and hiding tabs is purely visual and does not shift shortcuts.
+        const QStringList customOrder{QStringLiteral("files"), QStringLiteral("search"), QStringLiteral("queue"),
+                                      QStringLiteral("library"), QStringLiteral("playlists"), QStringLiteral("history"),
+                                      QStringLiteral("extensions")};
+        window.m_navBar->setTabConfig(customOrder, {QStringLiteral("history")});
+        QCOMPARE(window.m_navBar->tabOrder(), customOrder);
+        QVERIFY(window.m_navBar->hiddenTabs().contains(QStringLiteral("history")));
+
+        // Default Navigation shortcuts stay bound to their views (3 = Playlists, 5 = Files).
+        window.triggerNavigationAction(QString::fromLatin1(NavigationAction::OpenPlaylists));
+        QCOMPARE(window.m_mainView, MainView::Playlist);
+        window.triggerNavigationAction(QString::fromLatin1(NavigationAction::OpenFiles));
+        QCOMPARE(window.m_mainView, MainView::LibraryFileExplorer);
+        window.triggerNavigationAction(QString::fromLatin1(NavigationAction::OpenQueue));
+        QCOMPARE(window.m_mainView, MainView::Queue);
     }
 
 private:

@@ -113,9 +113,42 @@ QVector<KeyActionInfo> explorerActions()
     };
 }
 
+QVector<KeyActionInfo> navigationActions()
+{
+    using namespace NavigationAction;
+    const QString views = QStringLiteral("Views");
+    const QString extensions = QStringLiteral("Extensions");
+    return {
+        {QString::fromLatin1(OpenQueue), QStringLiteral("Queue (again reveals playing track)"), views},
+        {QString::fromLatin1(OpenLibrary), QStringLiteral("Library (toggles panels and music explorer)"), views},
+        {QString::fromLatin1(OpenPlaylists), QStringLiteral("Playlists"), views},
+        {QString::fromLatin1(OpenSearch), QStringLiteral("Search (again refreshes)"), views},
+        {QString::fromLatin1(OpenFiles), QStringLiteral("Files (toggles library and free-roam explorer)"), views},
+        {QString::fromLatin1(OpenHistory), QStringLiteral("Listening history"), views},
+        {QString::fromLatin1(OpenExtensions), QStringLiteral("Active extension catalogue"), extensions},
+    };
+}
+
+QVector<KeyBindingProfile> defaultNavigationKeyBindingProfiles()
+{
+    using namespace NavigationAction;
+    KeyBindingMap defaults;
+    defaults.insert(QKeySequence(QStringLiteral("1")), QString::fromLatin1(OpenQueue));
+    defaults.insert(QKeySequence(QStringLiteral("2")), QString::fromLatin1(OpenLibrary));
+    defaults.insert(QKeySequence(QStringLiteral("3")), QString::fromLatin1(OpenPlaylists));
+    defaults.insert(QKeySequence(QStringLiteral("4")), QString::fromLatin1(OpenSearch));
+    defaults.insert(QKeySequence(QStringLiteral("5")), QString::fromLatin1(OpenFiles));
+    return {
+        {QStringLiteral("default"), QStringLiteral("Default"), QString(), defaults},
+    };
+}
+
 QVector<KeyBindingScope> buildScopes()
 {
     return {
+        {QString::fromLatin1(KeyBindingScopeId::Navigation), QStringLiteral("Navigation"),
+         QStringLiteral("navigation.keyBindingOverrides"), navigationActions(), defaultNavigationKeyBindingProfiles(),
+         QStringLiteral("default")},
         {QString::fromLatin1(KeyBindingScopeId::Queue), QStringLiteral("Queue"),
          QStringLiteral("queueScreen.keyBindingOverrides"), queueActions(), defaultQueueKeyBindingProfiles(),
          defaultQueueKeyBindingProfileName()},
@@ -255,6 +288,17 @@ QString keyBindingOverridesToJson(const KeyBindingOverrides &overrides)
     return QString::fromUtf8(QJsonDocument(object).toJson(QJsonDocument::Compact));
 }
 
+QString navigationExtensionActionId(const QString &extensionId)
+{
+    return QString::fromLatin1(NavigationAction::ExtensionPrefix) + extensionId;
+}
+
+QString navigationExtensionIdFromAction(const QString &actionId)
+{
+    const QString prefix = QString::fromLatin1(NavigationAction::ExtensionPrefix);
+    return actionId.startsWith(prefix) ? actionId.mid(prefix.size()) : QString();
+}
+
 KeyBindingOverrides keyBindingOverridesFromJson(const QString &json, const KeyBindingScope &scope)
 {
     KeyBindingOverrides overrides;
@@ -263,10 +307,11 @@ KeyBindingOverrides keyBindingOverridesFromJson(const QString &json, const KeyBi
         return overrides;
     }
     const QJsonObject object = document.object();
-    for (const KeyActionInfo &action : scope.actions) {
-        const QJsonValue value = object.value(action.id);
+    const bool isNav = (scope.id == QString::fromLatin1(KeyBindingScopeId::Navigation));
+
+    const auto parseActionKeys = [&](const QString &actionId, const QJsonValue &value) {
         if (!value.isArray()) {
-            continue;
+            return;
         }
         QList<QKeySequence> keys;
         for (const QJsonValue &entry : value.toArray()) {
@@ -281,14 +326,27 @@ KeyBindingOverrides keyBindingOverridesFromJson(const QString &json, const KeyBi
             }
             bool reserved = false;
             for (int stroke = 0; stroke < parsed.count(); ++stroke) {
-                reserved = reserved || !reservedWindowKeyUse(QKeySequence(parsed[stroke])).isEmpty();
+                reserved = reserved || !reservedWindowKeyUse(QKeySequence(parsed[stroke]), isNav).isEmpty();
             }
             const QKeySequence key = normalizedKey(parsed);
             if (!reserved && !keys.contains(key)) {
                 keys.push_back(key);
             }
         }
-        overrides.insert(action.id, keys);
+        overrides.insert(actionId, keys);
+    };
+
+    QSet<QString> knownActions;
+    for (const KeyActionInfo &action : scope.actions) {
+        knownActions.insert(action.id);
+        parseActionKeys(action.id, object.value(action.id));
+    }
+    if (isNav) {
+        for (auto it = object.constBegin(); it != object.constEnd(); ++it) {
+            if (!knownActions.contains(it.key()) && !navigationExtensionIdFromAction(it.key()).isEmpty()) {
+                parseActionKeys(it.key(), it.value());
+            }
+        }
     }
     return overrides;
 }
@@ -318,10 +376,17 @@ QString keyBindingAction(const KeyBindingMap &bindings, const QKeyEvent *event)
     return bindings.value(keySequenceForEvent(event));
 }
 
-QString reservedWindowKeyUse(const QKeySequence &key)
+QString reservedWindowKeyUse(const QKeySequence &key, bool forNavigationScope)
 {
+    const QKeySequence norm = normalizedKey(key);
+    if (forNavigationScope) {
+        if (norm == normalizedKey(QKeySequence(QStringLiteral("O")))) return QStringLiteral("Find the playing track");
+        if (norm == normalizedKey(QKeySequence(QStringLiteral("R")))) return QStringLiteral("Cycle repeat");
+        if (norm == normalizedKey(QKeySequence(QStringLiteral("S")))) return QStringLiteral("Cycle shuffle");
+        return {};
+    }
     for (const auto &[text, use] : windowKeyBindingReference()) {
-        if (normalizedKey(key) == normalizedKey(QKeySequence(text))) {
+        if (norm == normalizedKey(QKeySequence(text))) {
             return use;
         }
     }
@@ -333,9 +398,9 @@ KeyBindingReferenceList windowKeyBindingReference()
     return {
         {QStringLiteral("1"), QStringLiteral("Queue; again reveals the playing track")},
         {QStringLiteral("2"), QStringLiteral("Library panels; again switches to the music explorer")},
-        {QStringLiteral("3"), QStringLiteral("Library or free-roam file explorer")},
+        {QStringLiteral("3"), QStringLiteral("Playlists")},
         {QStringLiteral("4"), QStringLiteral("Search; again refreshes the index")},
-        {QStringLiteral("5"), QStringLiteral("Playlists")},
+        {QStringLiteral("5"), QStringLiteral("Library or free-roam file explorer")},
         {QStringLiteral("O"), QStringLiteral("Find the playing track")},
         {QStringLiteral("R"), QStringLiteral("Cycle repeat")},
         {QStringLiteral("S"), QStringLiteral("Cycle shuffle")},

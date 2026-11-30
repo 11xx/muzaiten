@@ -1801,15 +1801,12 @@ void MusicExplorerView::applyExpandedTrackPalette(const QColor &tint)
     rowStyle.enabled = true;
     rowStyle.primary = rowBase;
     rowStyle.alternate = alternate;
-    rowStyle.hover = blend(rowBase, highlight, dark ? 0.24 : 0.16);
-    rowStyle.playing = blend(rowBase, highlight, dark ? 0.28 : 0.20);
-    // The active selection pairs with full HighlightedText, so use the full
-    // highlight (like the main tracklist) rather than a partial blend that reads
-    // as dimmed under opaque foreground text. Only the inactive selection dims.
-    rowStyle.selected = highlight;
-    rowStyle.inactiveSelected = blend(rowBase, highlight, dark ? 0.30 : 0.22);
+    rowStyle.hover = blend(rowBase, highlight, dark ? 0.14 : 0.10);
+    rowStyle.playing = blend(rowBase, highlight, dark ? 0.22 : 0.16);
+    rowStyle.selected = blend(rowBase, highlight, dark ? 0.34 : 0.24);
+    rowStyle.inactiveSelected = blend(rowBase, highlight, dark ? 0.18 : 0.12);
     rowStyle.text = appPalette.color(QPalette::Text);
-    rowStyle.selectedText = appPalette.color(QPalette::HighlightedText);
+    rowStyle.selectedText = appPalette.color(QPalette::Text);
     QPalette tablePalette = m_inlineTrackTable->palette();
     tablePalette.setColor(QPalette::Base, rowBase);
     tablePalette.setColor(QPalette::AlternateBase, alternate);

@@ -9,9 +9,12 @@
 #include "app/StartupStorage.h"
 #include "app/LegacyConversion.h"
 #include "app/LegacySource.h"
-#include <QScopedValueRollback>
+#include <QCryptographicHash>
 #include <QPointer>
+#include <QScopedValueRollback>
 #include <QTextStream>
+#include <QThreadPool>
+#include <cstring>
 
 #include "app/AppPaths.h"
 #include "core/FoldKey.h"
@@ -23,6 +26,8 @@
 #include "db/PlaylistDatabase.h"
 #include "db/SettingsStore.h"
 #include "db/WalCheckpointer.h"
+#include "features/ArtworkPdq.h"
+#include "features/AudioFingerprint.h"
 #include "features/FeatureStore.h"
 #include "features/FeatureStoreProvenance.h"
 #include "features/QualityRank.h"
@@ -676,6 +681,8 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     else connect(m_extensions, &ExtensionHost::secretVaultChanged, this, vaultChanged);
     m_player->setMediaResolver(&m_extensions->resolver());
     m_extensions->bindPlaybackArtwork(*m_player);
+    connect(m_extensions, &ExtensionHost::playbackArtworkReady, this, &AppCore::observePlaybackArtworkEvidence);
+    connect(m_playback, &PlaybackBackend::playbackFingerprintReady, this, &AppCore::admitPlaybackFingerprintEvidence);
     m_extensions->setQueueBridge({
         .currentQueue = [this]() { return m_player ? m_player->queue() : QVector<Track>{}; },
         .beginEnqueue = [this](bool playNext) { return m_queueSession->beginExtensionEnqueue(playNext); },
@@ -2242,10 +2249,19 @@ void AppCore::setupMprisWiring()
         m_mpris->setDurationMs(track.durationMs);
         m_mpris->setPositionMs(0);
         updateMprisCapabilities();
+        armPlaybackFingerprintIfNeeded(track);
     });
     connect(m_player, &PlayerCore::currentTrackUpdated, this, publishMprisTrack);
     connect(m_player, &PlayerCore::playbackCleared, this, [this]() {
         m_mpris->setTrack({});
+        if (m_playback) m_playback->setPlaybackFingerprintTarget({});
+        clearDynamicQueueContinuation();
+    });
+    connect(m_player, &PlayerCore::queueReset, this, [this]() {
+        if (!m_settingDynamicQueue) clearDynamicQueueContinuation();
+    });
+    connect(m_player, &PlayerCore::currentIndexChanged, this, [this](int index, bool) {
+        maybeTopUpDynamicQueue(index);
     });
     connect(m_player, &PlayerCore::volumeChanged, this, [this](double volume0To1) {
         const int percent = std::clamp(static_cast<int>(std::lround(volume0To1 * 100.0)), 0, 100);
@@ -2267,10 +2283,176 @@ void AppCore::setupMprisWiring()
     connect(m_playback, &PlaybackBackend::durationChanged, this, [this]() {
         const qint64 dur = m_playback->duration();
         m_mpris->setDurationMs(dur);
-        if (m_listenTracker && dur > 0) {
-            m_listenTracker->updateDuration(dur);
+        if (dur > 0) {
+            if (m_listenTracker) m_listenTracker->updateDuration(dur);
+            if (m_player) m_player->backfillCurrentTrackDuration(dur);
         }
     });
+}
+
+void AppCore::armPlaybackFingerprintIfNeeded(const Track &track)
+{
+    if (!m_playback) return;
+    if (m_shutdownStarted || !m_selectedHistory || !m_catalogueOwner || !isExtensionMedia(track.path)) {
+        m_playback->setPlaybackFingerprintTarget({});
+        return;
+    }
+    const auto ref = MediaRef::fromUri(track.path);
+    if (!ref) {
+        m_playback->setPlaybackFingerprintTarget({});
+        return;
+    }
+    if (const auto core = muzaiten::domain::CoreStore::open(m_selectedHistory->corePath())) {
+        const auto lst = core->observationIdentity(
+            ExtensionCatalogue::mediaTrackIdentity(ref->extensionId, ref->item,
+                                                   muzaiten::musicdata::RecordKind::Listing));
+        if (lst && *lst && !(*lst)->empty()) {
+            const auto existing = core->indexedChromaprints(**lst);
+            if (existing && !existing->empty()) {
+                m_playback->setPlaybackFingerprintTarget({});
+                return;
+            }
+        }
+    }
+    m_playback->setPlaybackFingerprintTarget(track.path);
+}
+
+void AppCore::observePlaybackArtworkEvidence(const ExtensionArtwork::PlaybackImage &cover)
+{
+    if (m_shutdownStarted || !m_selectedHistory || !m_catalogueOwner || !m_player) return;
+    constexpr int side = static_cast<int>(ExtensionArtwork::playbackSize);
+    if (cover.rgba.size() != side * side * 4) return;
+    const Track track = m_player->currentTrack();
+    if (!isExtensionMedia(track.path)) return;
+    const auto ref = MediaRef::fromUri(track.path);
+    if (!ref) return;
+    const QString artworkKey = !track.extensionArtworkRef.isEmpty()
+        ? track.extensionArtworkRef : ref->item;
+    if (artworkKey.isEmpty() || artworkKey.contains(QStringLiteral("://"))) return;
+
+    const QByteArray rgba = cover.rgba;
+    const QString service = ref->extensionId;
+    const QPointer<AppCore> guard(this);
+    QThreadPool::globalInstance()->start([guard, track, rgba, service, artworkKey]() {
+        const auto pdq = muzaiten::features::computeArtworkPdq2Rgba8888(
+            side, side,
+            std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(rgba.constData()),
+                                          static_cast<std::size_t>(rgba.size())));
+        const QByteArray digest = QCryptographicHash::hash(rgba, QCryptographicHash::Sha256);
+        if (digest.size() != 32) return;
+        std::array<std::uint8_t, 32> sha{};
+        std::memcpy(sha.data(), digest.constData(), 32);
+
+        QMetaObject::invokeMethod(guard, [guard, track, service, artworkKey, sha, pdq = pdq.encoded]() {
+            if (!guard || guard->m_shutdownStarted || !guard->m_catalogueOwner) return;
+            guard->admitExtensionTracks(guard, {track},
+                [guard, service, artworkKey, sha, pdq](LocalFileAdmissionResult admitted) {
+                    if (!guard || guard->m_shutdownStarted || !guard->m_catalogueOwner) return;
+                    if (!admitted.error.isEmpty() || admitted.items.isEmpty()) return;
+                    const auto &item = admitted.items.first();
+                    if (!item.track || !item.track->localCatalogue) return;
+                    muzaiten::domain::AdmitArtworkObservation cmd;
+                    cmd.recording = item.track->localCatalogue->recording.toStdString();
+                    cmd.service = service.toStdString();
+                    cmd.artworkKey = artworkKey.toStdString();
+                    cmd.sha256 = sha;
+                    cmd.width = static_cast<std::uint32_t>(ExtensionArtwork::playbackSize);
+                    cmd.height = static_cast<std::uint32_t>(ExtensionArtwork::playbackSize);
+                    cmd.format = "rgba";
+                    cmd.pdq = pdq;
+                    cmd.at = QDateTime::currentMSecsSinceEpoch();
+                    (void)guard->m_catalogueOwner->submit(guard, muzaiten::domain::CoreCommand{
+                        QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(),
+                        std::move(cmd), {}}, {});
+                });
+        }, Qt::QueuedConnection);
+    });
+}
+
+void AppCore::admitPlaybackFingerprintEvidence(const QString &mediaUri, quint32 algorithm,
+                                               quint64 durationMs, const QByteArray &rawFingerprint)
+{
+    if (m_shutdownStarted || !m_selectedHistory || !m_catalogueOwner || !m_player) return;
+    if (!isExtensionMedia(mediaUri) || algorithm != muzaiten::features::kChromaprintAlgorithm
+        || durationMs == 0 || rawFingerprint.size() < 4 || rawFingerprint.size() % 4 != 0) {
+        return;
+    }
+    Track track = m_player->currentTrack();
+    if (track.path != mediaUri) {
+        const auto &q = m_player->queue();
+        bool found = false;
+        for (const Track &row : q) {
+            if (row.path == mediaUri) {
+                track = row;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            track = Track{};
+            track.path = mediaUri;
+        }
+    }
+    if (track.durationMs <= 0) track.durationMs = static_cast<qint64>(durationMs);
+
+    const QPointer<AppCore> guard(this);
+    admitExtensionTracks(this, {track},
+        [guard, algorithm, durationMs, rawFingerprint](LocalFileAdmissionResult admitted) {
+            if (!guard || guard->m_shutdownStarted || !guard->m_catalogueOwner || !guard->m_selectedHistory) return;
+            if (!admitted.error.isEmpty() || admitted.items.isEmpty()) return;
+            const auto &item = admitted.items.first();
+            if (!item.track || !item.track->localCatalogue || item.track->extensionListingId.isEmpty()) return;
+
+            const std::string listingId = item.track->extensionListingId.toStdString();
+            const std::string recordingId = item.track->localCatalogue->recording.toStdString();
+            muzaiten::musicdata::Bytes fpBytes(
+                reinterpret_cast<const std::uint8_t *>(rawFingerprint.constData()),
+                reinterpret_cast<const std::uint8_t *>(rawFingerprint.constData()) + rawFingerprint.size());
+
+            muzaiten::domain::AdmitListingChromaprint cmd;
+            cmd.listing = listingId;
+            cmd.recording = recordingId;
+            cmd.algorithm = algorithm;
+            cmd.durationMs = durationMs;
+            cmd.fingerprint = fpBytes;
+            cmd.at = QDateTime::currentMSecsSinceEpoch();
+
+            (void)guard->m_catalogueOwner->submit(guard, muzaiten::domain::CoreCommand{
+                QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(),
+                std::move(cmd), {}},
+                [guard, listingId, fpBytes](muzaiten::domain::CoreResult<muzaiten::domain::CoreCommandOutcome> res) {
+                    if (!guard || guard->m_shutdownStarted || !guard->m_catalogueOwner || !guard->m_selectedHistory) return;
+                    if (!res || !res->evidenceId || res->evidenceId->empty()) return;
+                    const std::string subjectEvId = *res->evidenceId;
+                    const auto core = muzaiten::domain::CoreStore::open(guard->m_selectedHistory->corePath());
+                    if (!core) return;
+                    const auto peers = core->chromaprintLshCandidates(listingId, 64);
+                    if (!peers || peers->empty()) return;
+                    const auto subjectFrames = muzaiten::features::unpackRawFingerprint(fpBytes);
+                    if (subjectFrames.empty()) return;
+
+                    for (const auto &other : *peers) {
+                        const auto otherFrames = muzaiten::features::unpackRawFingerprint(other.fingerprint);
+                        if (otherFrames.empty()) continue;
+                        const auto align = muzaiten::features::alignFingerprints(subjectFrames, otherFrames);
+                        if (align.score < 8500 || align.overlapMs < 3000) continue;
+                        muzaiten::domain::AdmitAudioMatch matchCmd;
+                        matchCmd.subjectFile = listingId;
+                        matchCmd.otherFile = other.fileId;
+                        matchCmd.subjectFingerprintEvidence = subjectEvId;
+                        matchCmd.otherFingerprintEvidence = other.evidenceId;
+                        matchCmd.method = "chromaprint-lsh/1";
+                        matchCmd.score = align.score;
+                        matchCmd.overlapMs = align.overlapMs;
+                        matchCmd.offsetMs = align.offsetMs;
+                        matchCmd.allowAutoLink = true;
+                        matchCmd.at = QDateTime::currentMSecsSinceEpoch();
+                        (void)guard->m_catalogueOwner->submit(guard, muzaiten::domain::CoreCommand{
+                            QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(),
+                            std::move(matchCmd), {}}, {});
+                    }
+                });
+        });
 }
 
 void AppCore::setupScrobbleWiring()
@@ -4854,15 +5036,26 @@ void AppCore::submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelect
         return track;
     };
 
-    const auto submitTracks = [this, reply, reject](QVector<Track> tracks, QueuePlacement placement) {
+    const auto submitTracks = [this, reply, reject](QVector<Track> tracks, QueuePlacement placement,
+                                                    int startIndex = 0,
+                                                    std::optional<DynamicQueueContinuation> continuation = {}) {
         if (m_shutdownStarted) return reject(QStringLiteral("Runtime is shutting down."));
         if (tracks.isEmpty()) return reject(QStringLiteral("Selected items have no playable source."));
         if (placement != QueuePlacement::Replace) {
             m_queueSession->markQueueAsSpontaneous();
             m_queueSession->setPlaylistMirrorSuppressed(true);
         }
-        const auto receipt = submitQueueTracks(tracks, placement);
+        QScopedValueRollback setting(m_settingDynamicQueue, placement == QueuePlacement::Replace && continuation.has_value());
+        const auto receipt = submitQueueTracks(tracks, placement, false, startIndex);
         m_queueSession->setPlaylistMirrorSuppressed(false);
+        if (placement == QueuePlacement::Replace) {
+            if (continuation) {
+                m_dynamicQueueContinuation = std::move(continuation);
+                maybeTopUpDynamicQueue(m_player ? m_player->queueIndex() : startIndex);
+            } else {
+                clearDynamicQueueContinuation();
+            }
+        }
         reply(receipt);
     };
 
@@ -4874,15 +5067,35 @@ void AppCore::submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelect
             return reject(QStringLiteral("Selected items are stale or unavailable."));
         QVector<Track> tracks;
         tracks.reserve(resolved->size());
-        for (const auto &item : *resolved) {
-            if (auto t = trackFromItem(selection.session, item)) tracks.append(std::move(*t));
+        int mappedStart = 0;
+        for (int i = 0; i < resolved->size(); ++i) {
+            if (auto t = trackFromItem(selection.session, resolved->at(i))) {
+                if (i == selection.startIndex) mappedStart = static_cast<int>(tracks.size());
+                tracks.append(std::move(*t));
+            }
         }
         const QueuePlacement placement = selection.action == QLatin1String("enqueue")
             ? QueuePlacement::Append
             : selection.action == QLatin1String("play_next")
                 ? QueuePlacement::Next
                 : QueuePlacement::Replace;
-        submitTracks(std::move(tracks), placement);
+        std::optional<DynamicQueueContinuation> cont;
+        if (placement == QueuePlacement::Replace && !selection.continuationNext.isNull()) {
+            const auto forkedCursor = m_extensions->forkCatalogueCursor(
+                m_dynamicQueueOwner, selection.route, selection.detail, selection.continuationNext);
+            if (!forkedCursor.isNull()) {
+                DynamicQueueContinuation c;
+                c.extensionId = selection.session.extension;
+                c.connection = selection.session.connection;
+                c.destination = selection.continuationDestination;
+                c.detailRef = selection.continuationDetailRef;
+                c.detailKind = selection.continuationDetailKind;
+                c.nextCursor = forkedCursor;
+                c.limit = std::clamp(selection.continuationLimit, 10, 100);
+                cont = std::move(c);
+            }
+        }
+        submitTracks(std::move(tracks), placement, mappedStart, std::move(cont));
         return;
     }
 
@@ -5415,12 +5628,15 @@ QVector<Track> AppCore::portableTracks(const QString &kind, const QString &id) c
     return tracks;
 }
 
-QJsonObject AppCore::submitQueueTracks(const QVector<Track> &tracks, QueuePlacement placement, bool play)
+QJsonObject AppCore::submitQueueTracks(const QVector<Track> &tracks, QueuePlacement placement, bool play,
+                                       int replaceStartIndex)
 {
     const bool replace = placement == QueuePlacement::Replace;
     const bool next = placement == QueuePlacement::Next;
     const bool start = replace || placement == QueuePlacement::Play || play;
-    int startIndex = replace ? 0 : static_cast<int>(m_player->queue().size());
+    int startIndex = replace
+        ? std::clamp(replaceStartIndex, 0, std::max(0, static_cast<int>(tracks.size()) - 1))
+        : static_cast<int>(m_player->queue().size());
     if (next && m_player->queueIndex() >= 0) {
         const int nextIndex = m_player->playNextInsertIndex();
         startIndex = nextIndex > m_player->queueIndex() && nextIndex <= m_player->queue().size()
@@ -5434,7 +5650,7 @@ QJsonObject AppCore::submitQueueTracks(const QVector<Track> &tracks, QueuePlacem
         m_queueSession->snapshotCurrentQueueAsPrevious();
         stopRadio();
         m_queueSession->markQueueAsSpontaneous();
-        m_player->resetQueue(tracks);
+        m_player->resetQueue(tracks, startIndex);
     } else if (placement == QueuePlacement::Play && tracks.size() == 1) {
         m_player->appendAndPlay(tracks.front());
     } else if (next) {
@@ -5446,6 +5662,108 @@ QJsonObject AppCore::submitQueueTracks(const QVector<Track> &tracks, QueuePlacem
         m_player->playAt(startIndex, true, false, /*explicitJump=*/true);
     return {{QStringLiteral("status"), ipcStatus()},
             {QStringLiteral("revision"), static_cast<qint64>(m_player->queueRevision())}};
+}
+
+void AppCore::clearDynamicQueueContinuation()
+{
+    if (!m_dynamicQueueContinuation) return;
+    if (m_extensions) m_extensions->closeCatalogue(m_dynamicQueueOwner);
+    m_dynamicQueueContinuation.reset();
+}
+
+void AppCore::maybeTopUpDynamicQueue(int currentIndex)
+{
+    if (!m_dynamicQueueContinuation || m_dynamicQueueContinuation->inFlight || !m_player) return;
+    const int size = static_cast<int>(m_player->queue().size());
+    if (size <= 0) {
+        clearDynamicQueueContinuation();
+        return;
+    }
+    if (currentIndex >= 0 && (size - 1 - currentIndex) <= 5) {
+        requestMoreDynamicQueueTracks();
+    }
+}
+
+void AppCore::requestMoreDynamicQueueTracks()
+{
+    using namespace ExtensionCatalogue;
+    if (m_shutdownStarted || !m_extensions || !m_player || !m_dynamicQueueContinuation) return;
+    auto &cont = *m_dynamicQueueContinuation;
+    if (cont.inFlight || cont.nextCursor.isNull()) return;
+    cont.inFlight = true;
+
+    Query query;
+    if (cont.detailRef) {
+        query = Detail{*cont.detailRef, cont.detailKind, cont.nextCursor, cont.limit};
+    } else if (!cont.destination.isEmpty()) {
+        query = Browse{cont.destination, cont.nextCursor};
+    } else {
+        clearDynamicQueueContinuation();
+        return;
+    }
+
+    const QPointer<AppCore> guard(this);
+    const QString extId = cont.extensionId;
+    const QString connId = cont.connection.id;
+    m_extensions->requestCatalogue(m_dynamicQueueOwner, cont.extensionId, cont.connection, std::move(query),
+        [guard, extId, connId](Async::Result<Result> reply) {
+            if (!guard || guard->m_shutdownStarted || !guard->m_dynamicQueueContinuation) return;
+            auto &live = *guard->m_dynamicQueueContinuation;
+            live.inFlight = false;
+            if (!reply.ok() || !reply.value) {
+                guard->clearDynamicQueueContinuation();
+                return;
+            }
+            const auto &res = *reply.value;
+            QVector<Item> rawItems;
+            Cursor nextCursor;
+            if (const auto *page = std::get_if<Page>(&res.content)) {
+                rawItems = page->items;
+                nextCursor = page->next;
+            } else {
+                rawItems = res.detailItems;
+                nextCursor = res.detailNext;
+            }
+            QVector<Track> tracks;
+            tracks.reserve(rawItems.size());
+            for (const auto &item : rawItems) {
+                if (item.playable != Playability::Playable
+                    || (item.kind != SubjectKind::Track && item.kind != SubjectKind::Recording)) {
+                    continue;
+                }
+                Track track;
+                track.path = MediaRef{extId, item.source.ref.key}.toUri();
+                if (track.path.isEmpty()) continue;
+                track.extensionConnectionId = connId;
+                if (const auto *title = std::get_if<QString>(&item.fields.title)) track.title = *title;
+                if (track.title.isEmpty()) {
+                    if (const auto *name = std::get_if<QString>(&item.fields.name)) track.title = *name;
+                }
+                if (const auto *credits = std::get_if<QVector<Credit>>(&item.fields.credits)) {
+                    for (const auto &credit : *credits) track.artistName += credit.name + credit.join.value_or(QString());
+                }
+                if (const auto *released = std::get_if<QString>(&item.fields.released)) track.date = *released;
+                if (const auto *duration = std::get_if<quint64>(&item.fields.durationMs))
+                    track.durationMs = static_cast<qint64>(*duration);
+                if (item.artwork) {
+                    track.extensionArtworkRef = item.artwork->ref;
+                    if (item.artwork->sha256)
+                        track.extensionArtworkSha256 = QString::fromLatin1(item.artwork->sha256->toHex());
+                    track.extensionArtworkWidth = item.artwork->width.value_or(0);
+                    track.extensionArtworkHeight = item.artwork->height.value_or(0);
+                }
+                tracks.append(std::move(track));
+            }
+            live.nextCursor = nextCursor;
+            if (nextCursor.isNull()) {
+                guard->clearDynamicQueueContinuation();
+            }
+            if (!tracks.isEmpty() && guard->m_player && guard->m_queueSession) {
+                guard->m_queueSession->setPlaylistMirrorSuppressed(true);
+                guard->m_player->appendTracks(tracks);
+                guard->m_queueSession->setPlaylistMirrorSuppressed(false);
+            }
+        });
 }
 
 void AppCore::editPortableAnnotation(const Track &track, QString recording, const QString &preference,

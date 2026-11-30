@@ -473,7 +473,7 @@ TrackTable::TrackTable(QWidget *parent)
     applyHeaderViewStyle(horizontalHeader(), kTableHeaderStyle);
     applyDefaultTrackColumnOrder(horizontalHeader());
     verticalHeader()->setDefaultSectionSize(20);
-    verticalHeader()->setMinimumSectionSize(20);
+    verticalHeader()->setMinimumSectionSize(18);
     verticalHeader()->setVisible(false);
     setContextMenuPolicy(Qt::CustomContextMenu);
 
@@ -673,7 +673,7 @@ void TrackTable::applyViewSettingsJson(const QString &json)
     }
 
     const int rowHeight = root.value(QStringLiteral("rowHeight")).toInt(20);
-    verticalHeader()->setDefaultSectionSize(std::clamp(rowHeight, 20, 48));
+    verticalHeader()->setDefaultSectionSize(std::clamp(rowHeight, 18, 48));
     setHeaderHeight(root.value(QStringLiteral("headerHeight")).toInt(20));
 
     const int column = columnFromKey(root.value(QStringLiteral("sortColumn")).toString(QStringLiteral("rating")));
@@ -1270,7 +1270,7 @@ void TrackTable::setCurrentTrackMarked(bool marked)
 
 void TrackTable::wheelEvent(QWheelEvent *event)
 {
-    if (ui::applyCtrlWheelRowHeight(event, verticalHeader()->defaultSectionSize(), 20, 48, [this](int h) {
+    if (ui::applyCtrlWheelRowHeight(event, verticalHeader()->defaultSectionSize(), 18, 48, [this](int h) {
             verticalHeader()->setDefaultSectionSize(h);
             emit viewSettingsChanged();
         })) {

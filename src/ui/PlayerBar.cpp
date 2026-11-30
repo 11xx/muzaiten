@@ -723,6 +723,11 @@ PlayerBar::PlayerBar(QWidget *parent)
     historyMenu->addMenu(scrobblersMenu);
 
     auto *viewMenu = new QMenu(QStringLiteral("View"), this);
+    m_showTabBar = viewMenu->addAction(QStringLiteral("Show tab bar"));
+    m_showTabBar->setCheckable(true);
+    m_showTabBar->setChecked(true);
+    QAction *customizeTabs = viewMenu->addAction(QStringLiteral("Customize tabs…"));
+    viewMenu->addSeparator();
     m_trackInfoPaneVisible = viewMenu->addAction(QStringLiteral("Show track information pane"));
     m_trackInfoPaneVisible->setCheckable(true);
     m_trackInfoPaneVisible->setChecked(true);
@@ -1123,6 +1128,8 @@ PlayerBar::PlayerBar(QWidget *parent)
     connect(m_compactMenu, &QAction::toggled, this, &PlayerBar::compactMenuChanged);
     connect(m_alwaysShowTray, &QAction::toggled, this, &PlayerBar::alwaysShowTrayChanged);
     connect(m_listUnsupportedFiles, &QAction::toggled, this, &PlayerBar::listUnsupportedFilesChanged);
+    connect(m_showTabBar, &QAction::toggled, this, &PlayerBar::tabBarVisibleChanged);
+    connect(customizeTabs, &QAction::triggered, this, &PlayerBar::customizeTabsRequested);
     connect(m_trackInfoPaneVisible, &QAction::toggled, this, &PlayerBar::trackInfoPaneVisibleChanged);
     connect(trackInfoPaneSettings, &QAction::triggered, this, &PlayerBar::trackInfoPaneSettingsRequested);
     connect(albumArtResolution, &QAction::triggered, this, &PlayerBar::albumArtResolutionRequested);
@@ -1297,6 +1304,15 @@ void PlayerBar::setTrackInfoPaneVisible(bool visible)
     }
     const QSignalBlocker blocker(m_trackInfoPaneVisible);
     m_trackInfoPaneVisible->setChecked(visible);
+}
+
+void PlayerBar::setTabBarVisible(bool visible)
+{
+    if (m_showTabBar == nullptr) {
+        return;
+    }
+    const QSignalBlocker blocker(m_showTabBar);
+    m_showTabBar->setChecked(visible);
 }
 
 void PlayerBar::setListUnsupportedFiles(bool show)

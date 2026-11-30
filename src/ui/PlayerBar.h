@@ -35,6 +35,7 @@ public:
     };
     void setPersonalControls(bool selected, std::optional<PersonalControls> controls = {});
     void setTrackInfoPaneVisible(bool visible);
+    void setTabBarVisible(bool visible);
     void setScrobbleOffline(bool offline);
     // running: show live status text + Cancel, disable the start actions.
     // idle: hide status unless statusText carries a last-outcome message,
@@ -132,6 +133,8 @@ signals:
     void alwaysShowTrayChanged(bool enabled);
     void listUnsupportedFilesChanged(bool show);
     void trackInfoPaneVisibleChanged(bool visible);
+    void tabBarVisibleChanged(bool visible);
+    void customizeTabsRequested();
     void trackInfoPaneSettingsRequested();
     void albumArtResolutionRequested();
     void artworkCacheRequested();
@@ -254,6 +257,7 @@ private:
     class QAction *m_analysisPowerActions[3] = {nullptr, nullptr, nullptr};
     class QAction *m_showGuessedPlaceholders = nullptr;
     class QAction *m_trackInfoPaneVisible = nullptr;
+    class QAction *m_showTabBar = nullptr;
     class QAction *m_scrobbleOffline = nullptr;
     class QAction *m_backfillStatusAction = nullptr;
     class QAction *m_importListenBrainzAction = nullptr;

@@ -363,7 +363,8 @@ enum class HashedAct : std::uint8_t { Observation = 1, FileScan = 2, FilePlaceme
     FileCapture = 5, DeferCapture = 6, FinishScan = 7, FileBindings = 8, FileContent = 9, CompleteBindingWalk = 10, BindingRestore = 11,
     LocalRating = 12, RatingIntent = 13, RatingDifference = 14, RatingSplit = 15, Playlist = 16, Queue = 17, RadioAnnotation = 18, ProposeListingLink = 19,
     FileRootCapture = 20, RootFilePlacements = 21, RootRereadPlacements = 22, ReconcileLegacyIdentities = 23, AdHocFile = 24,
-    FileChromaprint = 25, AudioMatch = 26, ResolveAudioMatch = 27, AuthorityResolution = 28, AcoustIdCandidates = 29 };
+    FileChromaprint = 25, AudioMatch = 26, ResolveAudioMatch = 27, AuthorityResolution = 28, AcoustIdCandidates = 29,
+    ArtworkObservation = 30, ListingChromaprint = 31 };
 
 class CommandFingerprint {
 public:
@@ -484,7 +485,8 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
     }
     const auto evidence = mintUnused(db, "evidence");
     const auto at = QDateTime::currentMSecsSinceEpoch();
-    const auto batch = observation.materialize(assignments, {evidence, readInstallation(db).writerOrigin, at});
+    const auto installation = readInstallation(db);
+    const auto batch = observation.materialize(assignments, {evidence, installation.writerOrigin, at});
     if (!batch) fail(CoreErrorCode::Rejected, "Invalid prepared catalogue observation");
     commit = acceptBatch(db, *batch, cancelled);
     for (const auto &[key, id] : fresh) key.insert(db, id);
@@ -2074,21 +2076,47 @@ bool disjointNonEmpty(const std::set<std::string> &left, const std::set<std::str
     return true;
 }
 
+std::optional<ActiveLocalFileInfo> lookupActiveAudioSubject(const Database &db, std::string_view subjectId)
+{
+    if (subjectId.starts_with("file_")) {
+        return lookupActiveLocalFile(db, subjectId);
+    }
+    if (subjectId.starts_with("listing_")) {
+        Query listing(db, R"(SELECT i.rid, COALESCE(
+                (SELECT ri.public_id FROM link_key lk
+                    JOIN identity ri ON ri.rid=lk.to_rid
+                    WHERE lk.from_rid=i.rid AND lk.relation='listing-of' AND lk.state=3
+                    LIMIT 1),
+                '')
+            FROM identity i WHERE i.public_id=?1)", subjectId);
+        if (listing.next()) {
+            const std::string rec(listing.text(1));
+            if (!rec.empty()) return ActiveLocalFileInfo{listing.integer(0), rec};
+        }
+    }
+    return std::nullopt;
+}
+
 CoreCommandOutcome admitAudioMatch(const Database &db, const AdmitAudioMatch &command,
     const std::function<bool()> &cancelled, CatalogueCommit &commit)
 {
-    checkIdentity(command.subjectFile, "file");
-    checkIdentity(command.otherFile, "file");
+    const auto checkAudioSubject = [](std::string_view id) {
+        const auto parsed = TypeId::parse(id);
+        if (parsed.prefix != "file" && parsed.prefix != "listing")
+            fail(CoreErrorCode::Rejected, "Audio match subject must be a file or listing");
+    };
+    checkAudioSubject(command.subjectFile);
+    checkAudioSubject(command.otherFile);
     checkIdentity(command.subjectFingerprintEvidence, "evidence");
     checkIdentity(command.otherFingerprintEvidence, "evidence");
     if (command.subjectFile == command.otherFile || command.score > 10000
         || command.overlapMs == 0 || command.at < 0 || !isKindName(command.method))
         fail(CoreErrorCode::Rejected, "Invalid audio match command");
 
-    const auto subjectInfo = lookupActiveLocalFile(db, command.subjectFile);
-    const auto otherInfo = lookupActiveLocalFile(db, command.otherFile);
+    const auto subjectInfo = lookupActiveAudioSubject(db, command.subjectFile);
+    const auto otherInfo = lookupActiveAudioSubject(db, command.otherFile);
     if (!subjectInfo || !otherInfo)
-        fail(CoreErrorCode::Unheld, "Audio match files must be active local files");
+        fail(CoreErrorCode::Unheld, "Audio match subjects must be active local files or admitted listings");
 
     const auto subjectFp = verifyChromaprintEvidence(db, subjectInfo->fileRid, command.subjectFingerprintEvidence);
     const auto otherFp = verifyChromaprintEvidence(db, otherInfo->fileRid, command.otherFingerprintEvidence);
@@ -2717,6 +2745,302 @@ CoreCommandOutcome admitAcoustIdCandidates(const Database &db, const AdmitAcoust
     return {commit.frontier, commit.changed, false, std::move(mintedIds)};
 }
 
+Bytes fingerprint(const AdmitArtworkObservation &command)
+{
+    CommandFingerprint body;
+    body.add(QByteArrayView(command.recording));
+    body.add(QByteArrayView(command.service));
+    body.add(QByteArrayView(command.artworkKey));
+    body.add(QByteArrayView(reinterpret_cast<const char *>(command.sha256.data()), 32));
+    body.add(static_cast<std::uint64_t>(command.width));
+    body.add(static_cast<std::uint64_t>(command.height));
+    body.add(QByteArrayView(command.format));
+    body.add(QByteArrayView(reinterpret_cast<const char *>(command.pdq.data()), 33));
+    body.add(static_cast<std::uint64_t>(command.at));
+    return body.result(HashedAct::ArtworkObservation);
+}
+
+Bytes fingerprint(const AdmitListingChromaprint &command)
+{
+    CommandFingerprint body;
+    body.add(QByteArrayView(command.listing));
+    body.add(QByteArrayView(command.recording));
+    body.add(static_cast<std::uint64_t>(command.algorithm));
+    body.add(command.durationMs);
+    body.add(QByteArrayView(reinterpret_cast<const char *>(command.fingerprint.data()),
+        static_cast<qsizetype>(command.fingerprint.size())));
+    body.add(static_cast<std::uint64_t>(command.at));
+    return body.result(HashedAct::ListingChromaprint);
+}
+
+CoreCommandOutcome admitArtworkObservation(const Database &db, const AdmitArtworkObservation &command,
+    const std::function<bool()> &cancelled, CatalogueCommit &commit)
+{
+    checkIdentity(command.recording, "recording");
+    if (!identityRow(db, command.recording))
+        fail(CoreErrorCode::Unheld, "Artwork observation recording is not held");
+    if (command.service.empty() || command.artworkKey.empty()
+        || command.artworkKey.find("://") != std::string::npos
+        || command.width == 0 || command.height == 0 || command.pdq[32] > 100 || command.at < 0)
+        fail(CoreErrorCode::Rejected, "Invalid artwork observation payload");
+
+    const auto installation = readInstallation(db);
+    const auto atMs = command.at > 0
+        ? command.at
+        : std::max<std::int64_t>(0, QDateTime::currentMSecsSinceEpoch());
+    const Bytes shaBytes(command.sha256.begin(), command.sha256.end());
+    const Bytes pdqBytes(command.pdq.begin(), command.pdq.end());
+
+    std::string artworkId;
+    std::string evidenceId;
+    std::vector<std::tuple<std::string, std::string, std::array<std::uint8_t, 33>>> existingPdqs;
+    {
+        Query rows(db, R"(SELECT si.public_id, ei.public_id, r.body
+            FROM evidence e
+            JOIN identity si ON si.rid=e.subject_rid
+            JOIN identity ei ON ei.rid=e.rid
+            JOIN record r ON r.rid=e.rid
+            WHERE e.kind IN ('private-image/1','catalogue-image/1')
+            ORDER BY e.rid DESC LIMIT 2048)");
+        while (rows.next()) {
+            checkCancelled(cancelled);
+            const std::string artId(rows.text(0));
+            const std::string evId(rows.text(1));
+            const auto body = decodeRecord(rows.bytes(2), CatalogueBatch::maxRecordBytes);
+            const auto *val = member(body, "value");
+            if (!val) continue;
+            if (artworkId.empty()) {
+                if (const auto *existingSha = get<Bytes>(member(val, "sha256")); existingSha && *existingSha == shaBytes) {
+                    artworkId = artId;
+                    evidenceId = evId;
+                }
+            }
+            if (const auto *pdq = get<Bytes>(member(member(val, "signatures"), "pdq")); pdq && pdq->size() == 33) {
+                std::array<std::uint8_t, 33> arr{};
+                std::ranges::copy(*pdq, arr.begin());
+                existingPdqs.emplace_back(artId, evId, arr);
+            }
+        }
+    }
+
+    std::vector<std::pair<RecordKind, Bytes>> pending;
+    if (artworkId.empty()) {
+        artworkId = mintUnused(db, "artwork");
+        evidenceId = mintUnused(db, "evidence");
+
+        auto artBody = object();
+        setMember(artBody, "id", stringValue(artworkId));
+        checkRecordShape(Artwork, artBody, Carrier::Mlb, ValueProfile::Muzaiten);
+        checkSemanticRecord(Artwork, artBody);
+        pending.emplace_back(Artwork, encodeRecord(artBody));
+
+        auto accountSrc = object();
+        setMember(accountSrc, "service", stringValue(command.service));
+        setMember(accountSrc, "key", stringValue(command.artworkKey));
+        auto sourceObj = object();
+        setMember(sourceObj, "account", std::move(accountSrc));
+        auto sigs = object();
+        setMember(sigs, "pdq", Value{pdqBytes});
+
+        auto val = object();
+        setMember(val, "source", std::move(sourceObj));
+        setMember(val, "sha256", Value{shaBytes});
+        if (!command.format.empty()) setMember(val, "format", stringValue(command.format));
+        setMember(val, "width", Value{static_cast<std::uint64_t>(command.width)});
+        setMember(val, "height", Value{static_cast<std::uint64_t>(command.height)});
+        setMember(val, "signatures", std::move(sigs));
+
+        auto attr = object();
+        setMember(attr, "scope", stringValue("private"));
+
+        auto evBody = object();
+        setMember(evBody, "id", stringValue(evidenceId));
+        setMember(evBody, "class", stringValue("private"));
+        setMember(evBody, "subject", stringValue(artworkId));
+        setMember(evBody, "kind", stringValue("private-image/1"));
+        setMember(evBody, "method", stringValue("derived"));
+        setMember(evBody, "at", signedInteger(atMs));
+        setMember(evBody, "origin", stringValue(installation.writerOrigin));
+        setMember(evBody, "attribution", std::move(attr));
+        setMember(evBody, "value", std::move(val));
+        checkRecordShape(Evidence, evBody, Carrier::Mlb, ValueProfile::Muzaiten);
+        checkSemanticRecord(Evidence, evBody);
+        pending.emplace_back(Evidence, encodeRecord(evBody));
+    }
+
+    GraphBudget budget(cancelled);
+    const auto ensureLink = [&](const std::string &fromId, std::string_view relation, const std::string &toId,
+                                std::string_view rule, const std::vector<std::string> &cites) {
+        const LinkKey key{fromId, std::string(relation), EntityTarget{toId}};
+        std::vector<std::string> parents;
+        if (const auto keyRow = exactLinkKey(db, key)) {
+            for (const auto &head : storedHeads(db, {Link, *keyRow}, budget)) {
+                if (head.state == "accepted") return;
+                if (head.state == "rejected" || head.state == "retracted" || head.state == "disputed") return;
+                parents.push_back(head.id);
+            }
+        }
+        std::ranges::sort(parents);
+        auto link = object();
+        setMember(link, "id", stringValue(mintUnused(db, "link")));
+        setMember(link, "origin", stringValue(installation.writerOrigin));
+        setMember(link, "from", stringValue(fromId));
+        setMember(link, "relation", stringValue(relation));
+        setMember(link, "to", stringValue(toId));
+        setMember(link, "rule", stringValue(rule));
+        setMember(link, "state", stringValue("accepted"));
+        setMember(link, "at", signedInteger(atMs));
+        setMember(link, "supersedes", idArray(parents));
+        setMember(link, "cites", idArray(cites));
+        checkRecordShape(Link, link, Carrier::Mlb, ValueProfile::Muzaiten);
+        checkSemanticRecord(Link, link);
+        pending.emplace_back(Link, encodeRecord(link));
+    };
+
+    ensureLink(command.recording, "depicted-by", artworkId, "org.muzaiten.artwork-observation/1", {evidenceId});
+
+    if (command.pdq[32] >= 50) {
+        std::set<std::string> matchedArtworks;
+        for (const auto &[otherArt, otherEv, otherPdq] : existingPdqs) {
+            if (otherArt == artworkId || otherEv == evidenceId || otherPdq[32] < 50) continue;
+            if (!matchedArtworks.insert(otherArt).second) continue;
+            int distance = 0;
+            for (std::size_t i = 0; i < 32; ++i)
+                distance += std::popcount(static_cast<unsigned>(command.pdq[i] ^ otherPdq[i]));
+            if (distance > 31) continue;
+            const auto [fromArt, toArt] = std::minmax(artworkId, otherArt);
+            std::vector<std::string> cites{evidenceId, otherEv};
+            std::ranges::sort(cites);
+            ensureLink(fromArt, "similar-cover", toArt, "pdq-close/1", cites);
+        }
+    }
+
+    if (!pending.empty()) {
+        std::vector<CatalogueRecord> records;
+        records.reserve(pending.size());
+        for (const auto &[recKind, bytes] : pending) records.push_back({recKind, bytes});
+        commit = acceptCatalogue(db, {{Carrier::Mlb, installation.writerOrigin, {}, {}}, records}, cancelled);
+    } else {
+        commit.frontier = readInstallation(db).frontier;
+        commit.changed = false;
+    }
+
+    CoreCommandOutcome outcome{commit.frontier, commit.changed, false, {}};
+    outcome.evidenceId = evidenceId;
+    return outcome;
+}
+
+CoreCommandOutcome admitListingChromaprint(const Database &db, const AdmitListingChromaprint &command,
+    const std::function<bool()> &cancelled, CatalogueCommit &commit)
+{
+    checkIdentity(command.listing, "listing");
+    checkIdentity(command.recording, "recording");
+    if (command.algorithm != 2 || command.durationMs == 0 || command.at < 0
+        || command.fingerprint.size() < 4 || command.fingerprint.size() % 4 != 0
+        || command.fingerprint.size() > 64 * 1024)
+        fail(CoreErrorCode::Rejected, "Invalid listing chromaprint evidence payload");
+
+    const auto listingRid = identityRow(db, command.listing);
+    if (!listingRid || !identityRow(db, command.recording))
+        fail(CoreErrorCode::Unheld, "Listing chromaprint subject or recording is not held");
+
+    {
+        Query existing(db, R"(SELECT i.public_id, r.body
+            FROM evidence e
+            JOIN identity i ON i.rid=e.rid
+            JOIN record r ON r.rid=e.rid
+            WHERE e.subject_rid=?1 AND e.kind='chromaprint/1'
+            ORDER BY e.rid DESC)", *listingRid);
+        while (existing.next()) {
+            checkCancelled(cancelled);
+            const auto body = decodeRecord(existing.bytes(1), CatalogueBatch::maxRecordBytes);
+            const auto *val = member(body, "value");
+            const auto *alg = get<std::uint64_t>(member(val, "algorithm"));
+            const auto *dur = get<std::uint64_t>(member(val, "duration_ms"));
+            const auto *fp = get<Bytes>(member(val, "fingerprint"));
+            if (alg && *alg == command.algorithm && dur && *dur == command.durationMs
+                && fp && *fp == command.fingerprint) {
+                const std::string existingId(existing.text(0));
+                if (const auto existingRid = identityRow(db, existingId)) {
+                    upsertChromaprintIndex(db, *listingRid, *existingRid, command.algorithm, command.durationMs,
+                        ByteView(command.fingerprint));
+                }
+                CoreCommandOutcome outcome{readInstallation(db).frontier, false, false, {}};
+                outcome.evidenceId = existingId;
+                return outcome;
+            }
+        }
+    }
+
+    const auto installation = readInstallation(db);
+    const auto evidenceId = mintUnused(db, "evidence");
+    const auto atMs = command.at > 0
+        ? command.at
+        : std::max<std::int64_t>(0, QDateTime::currentMSecsSinceEpoch());
+    auto value = object();
+    setMember(value, "algorithm", Value{static_cast<std::uint64_t>(command.algorithm)});
+    setMember(value, "duration_ms", Value{command.durationMs});
+    setMember(value, "fingerprint", Value{command.fingerprint});
+
+    auto body = object();
+    setMember(body, "id", stringValue(evidenceId));
+    setMember(body, "subject", stringValue(command.listing));
+    setMember(body, "kind", stringValue("chromaprint/1"));
+    setMember(body, "method", stringValue("derived"));
+    setMember(body, "at", signedInteger(atMs));
+    setMember(body, "origin", stringValue(installation.writerOrigin));
+    setMember(body, "attribution", object());
+    setMember(body, "value", std::move(value));
+    checkRecordShape(Evidence, body, Carrier::Mlb, ValueProfile::Muzaiten);
+    checkSemanticRecord(Evidence, body);
+
+    std::vector<std::pair<RecordKind, Bytes>> pending;
+    pending.emplace_back(Evidence, encodeRecord(body));
+
+    GraphBudget budget(cancelled);
+    const LinkKey listKey{command.listing, "listing-of", EntityTarget{command.recording}};
+    bool hasListingOf = false;
+    std::vector<std::string> parents;
+    if (const auto keyRow = exactLinkKey(db, listKey)) {
+        for (const auto &head : storedHeads(db, {Link, *keyRow}, budget)) {
+            if (head.state == "accepted" || head.state == "rejected" || head.state == "retracted" || head.state == "disputed") {
+                hasListingOf = true;
+                break;
+            }
+            parents.push_back(head.id);
+        }
+    }
+    if (!hasListingOf) {
+        std::ranges::sort(parents);
+        auto link = object();
+        setMember(link, "id", stringValue(mintUnused(db, "link")));
+        setMember(link, "origin", stringValue(installation.writerOrigin));
+        setMember(link, "from", stringValue(command.listing));
+        setMember(link, "relation", stringValue("listing-of"));
+        setMember(link, "to", stringValue(command.recording));
+        setMember(link, "rule", stringValue("org.muzaiten.extension-observation/1"));
+        setMember(link, "state", stringValue("accepted"));
+        setMember(link, "at", signedInteger(atMs));
+        setMember(link, "supersedes", idArray(parents));
+        setMember(link, "cites", idArray(std::array{evidenceId}));
+        checkRecordShape(Link, link, Carrier::Mlb, ValueProfile::Muzaiten);
+        checkSemanticRecord(Link, link);
+        pending.emplace_back(Link, encodeRecord(link));
+    }
+
+    std::vector<CatalogueRecord> records;
+    records.reserve(pending.size());
+    for (const auto &[recKind, bytes] : pending) records.push_back({recKind, bytes});
+    commit = acceptCatalogue(db, {{Carrier::Mlb, installation.writerOrigin, {}, {}}, records}, cancelled);
+    if (const auto evRid = identityRow(db, evidenceId)) {
+        upsertChromaprintIndex(db, *listingRid, *evRid, command.algorithm, command.durationMs,
+            ByteView(command.fingerprint));
+    }
+    CoreCommandOutcome outcome{commit.frontier, commit.changed, false, {}};
+    outcome.evidenceId = evidenceId;
+    return outcome;
+}
+
 }
 
 std::optional<ScanReadWitness> directDiskWitness(const std::string &path)
@@ -2941,6 +3265,8 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
     const auto *resolveMatch = std::get_if<ResolveAudioMatch>(&command.body);
     const auto *authorityRes = std::get_if<AdmitAuthorityResolution>(&command.body);
     const auto *acoustIdCand = std::get_if<AdmitAcoustIdCandidates>(&command.body);
+    const auto *artworkObs = std::get_if<AdmitArtworkObservation>(&command.body);
+    const auto *listingFp = std::get_if<AdmitListingChromaprint>(&command.body);
     const std::string_view kind = edit ? "annotation" : trust ? "trust" : "catalogue";
 
     auto act = object();
@@ -3159,6 +3485,10 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         body = fingerprint(*authorityRes);
     } else if (acoustIdCand) {
         body = fingerprint(*acoustIdCand);
+    } else if (artworkObs) {
+        body = fingerprint(*artworkObs);
+    } else if (listingFp) {
+        body = fingerprint(*listingFp);
     } else {
         if (trust->decision != UserTrust::Grant && trust->decision != UserTrust::Revoke)
             fail(CoreErrorCode::Rejected, "Invalid Core trust decision");
@@ -3290,6 +3620,10 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         outcome = admitAuthorityResolution(db, *authorityRes, cancelled, commit);
     } else if (acoustIdCand) {
         outcome = admitAcoustIdCandidates(db, *acoustIdCand, cancelled, commit);
+    } else if (artworkObs) {
+        outcome = admitArtworkObservation(db, *artworkObs, cancelled, commit);
+    } else if (listingFp) {
+        outcome = admitListingChromaprint(db, *listingFp, cancelled, commit);
     } else {
         commit = changeUserTrust(db, trust->origin, trust->decision, cancelled);
         outcome = {commit.frontier, commit.changed, false, {}};
@@ -3302,7 +3636,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         });
     if (!bindings) {
         if ((batch && !ratingContextOnly) || observation || trust || capture || split || proposeLink || reconcile
-            || audioMatch || resolveMatch || authorityRes || acoustIdCand)
+            || audioMatch || resolveMatch || authorityRes || acoustIdCand || artworkObs || listingFp)
             queueBindingChanges(db, commit.invalidation);
         if (placements)
             for (const auto &file : commit.changedLocalFiles) queueBindingFile(db, file);
@@ -3310,7 +3644,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
     outcome.catalogueChanged = capture || defer || commit.changedFileRoot
         || ((placements || bindings) && outcome.changed)
         || ((radio || split || (batch && !ratingContextOnly) || trust || observation || proposeLink || reconcile
-            || audioMatch || resolveMatch || authorityRes || acoustIdCand) && commit.changed);
+            || audioMatch || resolveMatch || authorityRes || acoustIdCand || artworkObs || listingFp) && commit.changed);
     if (outcome.catalogueChanged)
         db.exec("UPDATE ops_catalogue_revision SET revision=revision+1 WHERE singleton=1");
     const auto result = encodeOutcome(outcome);

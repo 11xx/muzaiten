@@ -75,7 +75,7 @@ void StarRatingDelegate::paint(QPainter *painter, const QStyleOptionViewItem &op
     if (selected) {
         painter->fillRect(opt.rect, m_rowStyle.enabled
                                         ? (SelectionColors::isActiveMainPanel(opt.widget) ? m_rowStyle.selected : m_rowStyle.inactiveSelected)
-                                        : SelectionColors::selectedFill(opt));
+                                        : SelectionColors::tableSelectedFill(opt));
         if (m_rowStyle.enabled) {
             const QColor text = SelectionColors::isActiveMainPanel(opt.widget) ? m_rowStyle.selectedText : m_rowStyle.text;
             for (const QPalette::ColorGroup group : {QPalette::Active, QPalette::Inactive, QPalette::Disabled}) {
@@ -83,20 +83,17 @@ void StarRatingDelegate::paint(QPainter *painter, const QStyleOptionViewItem &op
                 opt.palette.setColor(group, QPalette::Text, text);
             }
         } else {
-            SelectionColors::applySelectedPalette(&opt);
+            SelectionColors::applyTableSelectedPalette(&opt);
+        }
+    } else if (playing) {
+        QColor tint = m_rowStyle.enabled ? m_rowStyle.playing : SelectionColors::tablePlayingFill(opt);
+        painter->fillRect(opt.rect, tint);
+        if (hovered) {
+            painter->fillRect(opt.rect, m_rowStyle.enabled ? m_rowStyle.hover : SelectionColors::tableHoverFill(opt));
         }
     } else if (hovered) {
-        QColor hover = m_rowStyle.enabled ? m_rowStyle.hover : opt.palette.color(QPalette::Highlight);
-        if (!m_rowStyle.enabled) {
-            hover.setAlpha(34);
-        }
+        QColor hover = m_rowStyle.enabled ? m_rowStyle.hover : SelectionColors::tableHoverFill(opt);
         painter->fillRect(opt.rect, hover);
-    } else if (playing) {
-        QColor tint = m_rowStyle.enabled ? m_rowStyle.playing : QApplication::palette().color(QPalette::Highlight);
-        if (!m_rowStyle.enabled) {
-            tint.setAlpha(48);
-        }
-        painter->fillRect(opt.rect, tint);
     }
     if (!selected && m_rowStyle.enabled) {
         for (const QPalette::ColorGroup group : {QPalette::Active, QPalette::Inactive, QPalette::Disabled}) {

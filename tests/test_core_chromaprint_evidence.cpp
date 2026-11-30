@@ -8,7 +8,9 @@
 #include "domain/DomainCommands.h"
 #include "domain/DomainCoordinator.h"
 #include "domain/HistoryStore.h"
+#include "features/ArtworkPdq.h"
 #include "features/AudioFingerprint.h"
+#include "ui/CatalogueTrackTable.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
 #include "scanner/FileTagObservation.h"
@@ -40,6 +42,7 @@
 
 #include <sqlite3.h>
 #include <sys/stat.h>
+#include <cmath>
 
 using namespace Qt::StringLiterals;
 namespace domain = muzaiten::domain;
@@ -223,6 +226,7 @@ private slots:
     void acoustIdTagExtractionAndLink();
     void admitChromaprintIdempotentStaleAndFeaturesImport();
     void cliIdentityFingerprintAndMdmConformExport();
+    void artworkPdqListingChromaprintAndCatalogueTable();
 };
 
 void CoreChromaprintEvidenceTest::acoustIdTagExtractionAndLink()
@@ -562,6 +566,256 @@ void CoreChromaprintEvidenceTest::cliIdentityFingerprintAndMdmConformExport()
     const QJsonObject conformJson = QJsonDocument::fromJson(out).object();
     QCOMPARE(conformJson.value(u"format"_s).toString(), u"mzt"_s);
     QCOMPARE(conformJson.value(u"diagnostics"_s).toArray().size(), 0);
+}
+
+void CoreChromaprintEvidenceTest::artworkPdqListingChromaprintAndCatalogueTable()
+{
+    // 1. In-RAM Mahaf-compatible PDQ2 perceptual hash + letterbox bar cropping.
+    auto makePatternRgb = [](int w, int h, bool alt) {
+        std::vector<std::uint8_t> rgb(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 3U);
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const std::size_t idx = (static_cast<std::size_t>(y) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x)) * 3U;
+                const int cx = x - w / 2;
+                const int cy = y - h / 2;
+                const bool ring = (cx * cx + cy * cy) < (w * w / 10);
+                if (!alt) {
+                    rgb[idx] = static_cast<std::uint8_t>(ring ? 240 : ((x * 255) / std::max(1, w - 1)));
+                    rgb[idx + 1] = static_cast<std::uint8_t>((y * 255) / std::max(1, h - 1));
+                    rgb[idx + 2] = static_cast<std::uint8_t>(((x ^ y) * 3) & 0xff);
+                } else {
+                    rgb[idx] = static_cast<std::uint8_t>(((x / 8 + y / 8) % 2 == 0) ? 235 : 18);
+                    rgb[idx + 1] = static_cast<std::uint8_t>((255 * (h - 1 - y)) / std::max(1, h - 1));
+                    rgb[idx + 2] = static_cast<std::uint8_t>(ring ? 20 : 210);
+                }
+            }
+        }
+        return rgb;
+    };
+
+    const auto coverA = makePatternRgb(128, 128, false);
+    const auto coverB = makePatternRgb(128, 128, true);
+    // Letterboxed version of coverA (black bars left & right, simulating 16:9 YouTube thumbnail).
+    std::vector<std::uint8_t> wideA(224U * 128U * 3U, 0);
+    for (int y = 0; y < 128; ++y) {
+        for (int x = 0; x < 128; ++x) {
+            const std::size_t src = (static_cast<std::size_t>(y) * 128U + static_cast<std::size_t>(x)) * 3U;
+            const std::size_t dst = (static_cast<std::size_t>(y) * 224U + static_cast<std::size_t>(x + 48)) * 3U;
+            wideA[dst] = coverA[src];
+            wideA[dst + 1] = coverA[src + 1];
+            wideA[dst + 2] = coverA[src + 2];
+        }
+    }
+    const auto cropped = features::cropArtworkBarsRgb888(224, 128, wideA);
+    QCOMPARE(cropped.x, 48);
+    QCOMPARE(cropped.y, 0);
+    QCOMPARE(cropped.width, 128);
+    QCOMPARE(cropped.height, 128);
+    const auto pdqA = features::computeArtworkPdq2Rgb888(128, 128, coverA);
+    const auto pdqWideA = features::computeArtworkPdq2Rgb888(224, 128, wideA);
+    const auto pdqB = features::computeArtworkPdq2Rgb888(128, 128, coverB);
+    QCOMPARE(features::pdqHammingDistance(pdqA.encoded, pdqWideA.encoded), 0);
+    QVERIFY(pdqA.quality() >= features::kPdqMinimumQuality);
+    QVERIFY(features::pdqAreClose(pdqA.encoded, pdqWideA.encoded));
+    QVERIFY(!features::pdqAreClose(pdqA.encoded, pdqB.encoded));
+
+    // 2. StreamingChromaprint in-RAM accumulator (no disk file needed).
+    features::StreamingChromaprint streamer;
+    QVERIFY(streamer.start(44100));
+    constexpr int sampleRate = 44100;
+    std::vector<std::int16_t> chunk(sampleRate);
+    for (int sec = 0; sec < 16; ++sec) {
+        for (int i = 0; i < sampleRate; ++i) {
+            const double t = static_cast<double>(sec * sampleRate + i) / static_cast<double>(sampleRate);
+            const double s = 0.35 * std::sin(2.0 * M_PI * 261.63 * t)
+                + 0.25 * std::sin(2.0 * M_PI * 329.63 * t + 0.5 * std::sin(2.0 * M_PI * 2.0 * t))
+                + 0.20 * std::sin(2.0 * M_PI * 392.00 * t + std::sin(2.0 * M_PI * 0.5 * t));
+            chunk[static_cast<std::size_t>(i)] = static_cast<std::int16_t>(std::clamp(s, -1.0, 1.0) * 32000.0);
+        }
+        streamer.feedMonoInt16(chunk);
+    }
+    const auto streamFp = streamer.finish(16000);
+    QVERIFY2(streamFp.has_value(), streamFp.has_value() ? "" : qPrintable(streamFp.error()));
+    QVERIFY(!streamFp->rawFingerprint.empty());
+    QCOMPARE(streamFp->rawFingerprint.size() % 4U, 0U);
+
+    // 3. Domain admission: AdmitArtworkObservation (private-image/1 + depicted-by + similar-cover)
+    //    and AdmitListingChromaprint (chromaprint/1 + listing-of + LSH + cross-subject audio-match/1).
+    const auto previous = qgetenv("MUZAITEN_STATE_ROOT");
+    const auto previousGen = qgetenv("MUZAITEN_STORE_GENERATION");
+    const QScopeGuard restore([previous, previousGen] {
+        qputenv("MUZAITEN_STATE_ROOT", previous);
+        if (previousGen.isEmpty()) qunsetenv("MUZAITEN_STORE_GENERATION");
+        else qputenv("MUZAITEN_STORE_GENERATION", previousGen);
+    });
+    QTemporaryDir state, media;
+    QVERIFY(state.isValid() && media.isValid());
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+    qunsetenv("MUZAITEN_STORE_GENERATION");
+
+    const auto generation = domain::GenerationId::mint();
+    const auto stores = StoreGeneration::select();
+    QVERIFY(initializePair(stores.profile(), generation));
+    qputenv("MUZAITEN_STORE_GENERATION", QByteArray::fromStdString(generation.text()));
+    const auto pair = domain::HistoryPath::checked(stores.profile(), generation);
+    QVERIFY(pair);
+    const QString coreDb = coreDbFile(stores.profile(), generation);
+
+    const QString rootPath = media.filePath(u"music"_s);
+    const QString flacPath = rootPath + u"/Artist/Album/01-stream-match.flac"_s;
+    QVERIFY(writeChordFlac(flacPath, u"Stream Match"_s, u"Artist"_s, u"Album"_s));
+
+    RuntimeFixture fixture;
+    QVERIFY2(fixture.start({}, 10000, &generation), qPrintable(fixture.startupError()));
+    QVERIFY(fixture.core().database()->saveScanRoot(makeScanRoot(rootPath)));
+    QVERIFY(awaitScan(fixture, rootPath));
+
+    const std::string fileId = sqlText(coreDb,
+        "SELECT i.public_id FROM ops_file_placement p JOIN identity i ON i.rid=p.file_rid WHERE p.present=1").toStdString();
+    QVERIFY(!fileId.empty());
+    const std::string fileRecordingId = sqlText(coreDb,
+        "SELECT ri.public_id FROM ops_file_placement p "
+        "JOIN link_key k ON k.from_rid=p.file_rid AND k.relation='file-of' AND k.state=3 "
+        "JOIN identity ri ON ri.rid=k.to_rid WHERE p.present=1").toStdString();
+    QVERIFY(!fileRecordingId.empty());
+
+    const auto witness = scanPathWitness(QFile::encodeName(flacPath).toStdString());
+    QVERIFY(witness.has_value());
+    const auto localFp = features::decodeAndFingerprintFile(flacPath, 8000);
+    QVERIFY(localFp.has_value());
+    domain::AdmitFileChromaprint admitLocalFp;
+    admitLocalFp.file = fileId;
+    admitLocalFp.witness = *witness;
+    admitLocalFp.algorithm = localFp->algorithm;
+    admitLocalFp.durationMs = localFp->durationMs;
+    admitLocalFp.fingerprint = localFp->rawFingerprint;
+    admitLocalFp.at = 1700000100000LL;
+    const auto localFpRes = submitCoreCommand(fixture,
+        domain::CoreCommand{md::TypeId::mint("cmd").format(), std::move(admitLocalFp), std::nullopt});
+    QVERIFY2(localFpRes.has_value(), localFpRes.has_value() ? "" : localFpRes.error().detail.c_str());
+
+    // Mint an extension recording + listing in Core.
+    const std::string extRecId = md::TypeId::mint("recording").format();
+    const std::string extListingId = md::TypeId::mint("listing").format();
+    {
+        auto core = domain::CoreStore::open(pair->corePath());
+        QVERIFY(core.has_value());
+        const auto inst = core->installation();
+        QVERIFY(inst.has_value());
+        domain::AdmitCatalogue seed;
+        seed.origin = inst->writerOrigin;
+        auto recObj = md::object();
+        md::setMember(recObj, "id", md::stringValue(extRecId));
+        seed.records.push_back({md::RecordKind::Recording, md::encodeRecord(recObj)});
+        auto lstObj = md::object();
+        md::setMember(lstObj, "id", md::stringValue(extListingId));
+        md::setMember(lstObj, "scope", md::stringValue("account"));
+        md::setMember(lstObj, "service", md::stringValue("youtube-music"));
+        md::setMember(lstObj, "key", md::stringValue("vid-test-1"));
+        md::setMember(lstObj, "instance", md::stringValue("org.muzaiten.ytm/conn/track/recording"));
+        seed.records.push_back({md::RecordKind::Listing, md::encodeRecord(lstObj)});
+        const auto seeded = submitCoreCommand(fixture,
+            domain::CoreCommand{md::TypeId::mint("cmd").format(), std::move(seed), std::nullopt});
+        QVERIFY2(seeded.has_value(), seeded.has_value() ? "" : seeded.error().detail.c_str());
+    }
+
+    // Admit two perceptually identical artworks (different sha256) and confirm similar-cover link.
+    domain::AdmitArtworkObservation art1;
+    art1.recording = fileRecordingId;
+    art1.service = "local";
+    art1.artworkKey = "local-cover-a";
+    art1.sha256.fill(0x11);
+    art1.format = "png";
+    art1.width = 128;
+    art1.height = 128;
+    art1.pdq = pdqA.encoded;
+    art1.at = 1700000101000LL;
+    const auto art1Res = submitCoreCommand(fixture,
+        domain::CoreCommand{md::TypeId::mint("cmd").format(), art1, std::nullopt});
+    QVERIFY2(art1Res.has_value(), art1Res.has_value() ? "" : art1Res.error().detail.c_str());
+
+    domain::AdmitArtworkObservation art2 = art1;
+    art2.recording = extRecId;
+    art2.service = "youtube-music";
+    art2.artworkKey = "ytm-cover-a";
+    art2.sha256.fill(0x22);
+    art2.pdq = pdqWideA.encoded;
+    art2.at = 1700000102000LL;
+    const auto art2Res = submitCoreCommand(fixture,
+        domain::CoreCommand{md::TypeId::mint("cmd").format(), art2, std::nullopt});
+    QVERIFY2(art2Res.has_value(), art2Res.has_value() ? "" : art2Res.error().detail.c_str());
+
+    // Admit live-playback chromaprint on the extension listing (matching local file audio).
+    domain::AdmitListingChromaprint listFp;
+    listFp.listing = extListingId;
+    listFp.recording = extRecId;
+    listFp.algorithm = localFp->algorithm;
+    listFp.durationMs = localFp->durationMs;
+    listFp.fingerprint = localFp->rawFingerprint;
+    listFp.at = 1700000103000LL;
+    const auto listFpRes = submitCoreCommand(fixture,
+        domain::CoreCommand{md::TypeId::mint("cmd").format(), listFp, std::nullopt});
+    QVERIFY2(listFpRes.has_value(), listFpRes.has_value() ? "" : listFpRes.error().detail.c_str());
+
+    // Verify LSH candidate lookup finds the local file from the listing and AdmitAudioMatch links them.
+    {
+        auto core = domain::CoreStore::open(pair->corePath());
+        QVERIFY(core.has_value());
+        const auto candidates = core->chromaprintLshCandidates(extListingId, 16);
+        QVERIFY(candidates.has_value());
+        const bool foundLocal = std::ranges::any_of(*candidates, [&](const auto &c) {
+            return c.fileId == fileId && c.recordingId == fileRecordingId;
+        });
+        QVERIFY(foundLocal);
+    }
+
+    const auto localFrames = features::unpackRawFingerprint(localFp->rawFingerprint);
+    const auto aligned = features::alignFingerprints(localFrames, localFrames);
+    domain::AdmitAudioMatch matchCmd;
+    matchCmd.subjectFile = extListingId;
+    matchCmd.otherFile = fileId;
+    matchCmd.subjectFingerprintEvidence = *listFpRes->evidenceId;
+    matchCmd.otherFingerprintEvidence = *localFpRes->evidenceId;
+    matchCmd.score = aligned.score;
+    matchCmd.offsetMs = aligned.offsetMs;
+    matchCmd.overlapMs = aligned.overlapMs;
+    matchCmd.at = 1700000104000LL;
+    const auto matchRes = submitCoreCommand(fixture,
+        domain::CoreCommand{md::TypeId::mint("cmd").format(), matchCmd, std::nullopt});
+    QVERIFY2(matchRes.has_value(), matchRes.has_value() ? "" : matchRes.error().detail.c_str());
+    QVERIFY(matchRes->audioMatch.has_value());
+    QCOMPARE(matchRes->audioMatch->disposition, std::string("auto-accepted"));
+
+    // Verify similar-cover link exists in SQLite.
+    {
+        sqlite3 *sql = nullptr;
+        QCOMPARE(sqlite3_open_v2(QFile::encodeName(coreDb).constData(), &sql, SQLITE_OPEN_READONLY, nullptr), SQLITE_OK);
+        sqlite3_stmt *st = nullptr;
+        QCOMPARE(sqlite3_prepare_v2(sql, "SELECT count(*) FROM link_key WHERE relation='similar-cover' AND state=3", -1, &st, nullptr), SQLITE_OK);
+        QCOMPARE(sqlite3_step(st), SQLITE_ROW);
+        QCOMPARE(sqlite3_column_int(st, 0), 1);
+        sqlite3_finalize(st);
+        sqlite3_close(sql);
+    }
+
+    // 4. Unified CatalogueTrackTable: 18px minimum height, nested TrackSubRow support, settings round-trip.
+    CatalogueTrackTable table;
+    CatalogueTrackRow row;
+    row.sourceIndex = 0;
+    row.title = u"Track One"_s;
+    row.artist = u"Artist One"_s;
+    row.duration = u"3:35"_s;
+    row.mediaKey = u"muzaiten-ext:org.muzaiten.ytm/vid-test-1"_s;
+    row.subRows = {{u"2026-11-29 20:00"_s, u"YouTube Music"_s}};
+    table.setRows({row});
+    table.setRowHeightValue(18);
+    QCOMPARE(table.rowHeightValue(), 18);
+    const QString saved = table.viewSettingsJson();
+    CatalogueTrackTable restored;
+    restored.applyViewSettingsJson(saved);
+    QCOMPARE(restored.rowHeightValue(), 18);
+
+    QVERIFY(fixture.shutdown());
 }
 
 QTEST_MAIN(CoreChromaprintEvidenceTest)

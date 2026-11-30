@@ -35,10 +35,25 @@ struct KeyBindingScope {
 using KeyBindingOverrides = QMap<QString, QList<QKeySequence>>;
 
 namespace KeyBindingScopeId {
+    inline constexpr auto Navigation = "navigation";
     inline constexpr auto Queue = "queue";
     inline constexpr auto Library = "library";
     inline constexpr auto Explorer = "explorer";
 }
+
+namespace NavigationAction {
+    inline constexpr auto OpenQueue = "open_queue";
+    inline constexpr auto OpenLibrary = "open_library";
+    inline constexpr auto OpenPlaylists = "open_playlists";
+    inline constexpr auto OpenSearch = "open_search";
+    inline constexpr auto OpenFiles = "open_files";
+    inline constexpr auto OpenHistory = "open_history";
+    inline constexpr auto OpenExtensions = "open_extensions";
+    inline constexpr auto ExtensionPrefix = "ext:";
+}
+
+QString navigationExtensionActionId(const QString &extensionId);
+QString navigationExtensionIdFromAction(const QString &actionId);
 
 const QVector<KeyBindingScope> &editableKeyBindingScopes();
 const KeyBindingScope *keyBindingScope(const QString &id);
@@ -76,7 +91,9 @@ QString keyBindingAction(const KeyBindingMap &bindings, const QKeyEvent *event);
 
 // Keys the main window handles before any screen (view switching, repeat,
 // shuffle). Returns the window's use of the key, or an empty string.
-QString reservedWindowKeyUse(const QKeySequence &key);
+// When forNavigationScope is true, only fixed global playback keys (O, R, S)
+// are reserved so navigation shortcuts can freely bind digit/view keys.
+QString reservedWindowKeyUse(const QKeySequence &key, bool forNavigationScope = false);
 KeyBindingReferenceList windowKeyBindingReference();
 
 QString keyText(const QKeySequence &key);

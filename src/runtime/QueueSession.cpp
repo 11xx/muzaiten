@@ -1591,7 +1591,7 @@ void QueueSession::ensureCurrentQueueIdentity()
 
 bool QueueSession::currentQueueBacklogEligible() const
 {
-    return !m_player.queue().isEmpty() && m_queueSourceKind == QStringLiteral("queue");
+    return m_player.queue().size() >= 2 && m_queueSourceKind == QStringLiteral("queue");
 }
 
 QJsonObject QueueSession::captureCurrentQueueSnapshot(const QString &source)
@@ -1608,7 +1608,7 @@ QJsonObject QueueSession::captureCurrentQueueSnapshot(const QString &source)
 
 void QueueSession::pushQueueSnapshotToBacklog(const QJsonObject &snapshot)
 {
-    if (snapshot.isEmpty()) {
+    if (snapshot.isEmpty() || snapshot.value(QStringLiteral("tracks")).toArray().size() < 2) {
         return;
     }
 

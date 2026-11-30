@@ -40,6 +40,7 @@ public:
     bool fileExplorerKeyHintsVisible() const;
 
     void setOverrides(const QString &scopeId, const KeyBindingOverrides &overrides);
+    void setExtensionNavigationTargets(const QVector<QPair<QString, QString>> &extensions);
     KeyBindingOverrides overrides(const QString &scopeId) const;
     KeyBindingMap effectiveBindings(const QString &scopeId) const;
 

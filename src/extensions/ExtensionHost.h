@@ -112,6 +112,8 @@ public:
                                      ExtensionCatalogue::ActionReply reply);
     void closeCatalogueDetail(QUuid route);
     void closeCatalogueRoute(QUuid route);
+    ExtensionCatalogue::Cursor forkCatalogueCursor(QObject &newOwner, QUuid fromRoute, bool detail,
+                                                   ExtensionCatalogue::Cursor cursor);
     void cancel(Async::RequestId request);
     MediaResolver &resolver();
     bool isStorageHealthy() const;

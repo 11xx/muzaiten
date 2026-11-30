@@ -71,4 +71,27 @@ AudioAlignment alignFingerprints(
     std::span<const std::uint32_t> other,
     int maxOffsetFrames = 16);
 
+// Incremental in-RAM Chromaprint accumulator fed directly from decoded audio
+// buffers without touching disk.
+class StreamingChromaprint final {
+public:
+    StreamingChromaprint();
+    ~StreamingChromaprint();
+    StreamingChromaprint(const StreamingChromaprint &) = delete;
+    StreamingChromaprint &operator=(const StreamingChromaprint &) = delete;
+
+    bool start(int sampleRate, int maxSeconds = kDefaultMaxFingerprintSeconds);
+    void feedMonoInt16(std::span<const std::int16_t> samples);
+    void reset();
+
+    bool active() const noexcept;
+    bool exhausted() const noexcept;
+    double capturedSeconds() const noexcept;
+    std::expected<ChromaprintResult, QString> finish(std::uint64_t fullDurationMs = 0);
+
+private:
+    struct Impl;
+    Impl *m_impl = nullptr;
+};
+
 } // namespace muzaiten::features

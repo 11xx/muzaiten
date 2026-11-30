@@ -1418,7 +1418,7 @@ private slots:
         desktop.showWindow();
         const auto shortcuts = desktop.window()->findChildren<QShortcut *>();
         const auto shortcut = std::ranges::find_if(shortcuts, [](const auto *shortcut) {
-            return shortcut->key() == QKeySequence(u"5"_s) && shortcut->isEnabled();
+            return shortcut->key() == QKeySequence(u"3"_s) && shortcut->isEnabled();
         });
         QVERIFY(shortcut != shortcuts.end());
         (*shortcut)->activated();

@@ -2,9 +2,12 @@
 
 #include "extensions/ExtensionTypes.h"
 
+#include <QSet>
+#include <QStringList>
 #include <QVector>
 #include <QWidget>
 
+class QHBoxLayout;
 class QPushButton;
 class QToolButton;
 class QFrame;
@@ -27,11 +30,21 @@ public:
     void setExtensions(const QVector<ExtensionStatus> &extensions, const QString &activeExtensionId = {});
     void scheduleThemeRefresh();
 
+    static QStringList defaultTabOrder();
+    static QString tabLabel(const QString &tabId);
+    QStringList tabOrder() const;
+    QSet<QString> hiddenTabs() const;
+    void setTabConfig(const QStringList &order, const QSet<QString> &hidden);
+    QString tabConfigJson() const;
+    void applyTabConfigJson(const QString &json);
+
 signals:
     void sectionRequested(Section section);
     void historyRequested();
     void extensionCatalogueRequested(QString extensionId, QString destinationId);
     void manageExtensionsRequested(QString extensionId);
+    void customizeTabsRequested();
+    void hideTabBarRequested();
 
 protected:
     void changeEvent(QEvent *event) override;
@@ -39,12 +52,17 @@ protected:
 
 private:
     void applyTheme();
+    void rebuildTabLayout();
     void rebuildExtensionControls();
+    QToolButton *buttonForTabId(const QString &tabId) const;
 
     Section m_active = Section::Library;
     QVector<ExtensionStatus> m_extensions;
     QString m_activeExtensionId;
+    QStringList m_tabOrder;
+    QSet<QString> m_hiddenTabs;
 
+    QHBoxLayout *m_tabLayout = nullptr;
     QToolButton *m_libraryBtn = nullptr;
     QToolButton *m_queueBtn = nullptr;
     QToolButton *m_playlistsBtn = nullptr;

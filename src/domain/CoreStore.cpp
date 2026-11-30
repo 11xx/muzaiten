@@ -5816,7 +5816,11 @@ CoreResult<std::vector<CoreStore::IndexedChromaprint>> CoreStore::indexedChromap
         std::vector<IndexedChromaprint> result;
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
         if (db->version < chromaprintMatchSchemaVersion) return result;
-        if (fileFilter) checkIdentity(*fileFilter, "file");
+        if (fileFilter) {
+            const auto parsed = musicdata::TypeId::parse(*fileFilter);
+            if (parsed.prefix != "file" && parsed.prefix != "listing")
+                fail(CoreErrorCode::Rejected, "Expected file or listing identity");
+        }
         std::optional<Transaction> snapshot;
         if (db->writable) snapshot.emplace(db->sql, false);
 
@@ -5827,6 +5831,10 @@ CoreResult<std::vector<CoreStore::IndexedChromaprint>> CoreStore::indexedChromap
                         WHERE p.file_rid=ci.file_rid AND p.present=1
                           AND NOT EXISTS (SELECT 1 FROM ops_file_root_unavailable u WHERE u.root=p.root)),
                     (SELECT a.recording FROM ops_adhoc_file a WHERE a.file_rid=ci.file_rid),
+                    (SELECT ri.public_id FROM link_key lk
+                        JOIN identity ri ON ri.rid=lk.to_rid
+                        WHERE lk.from_rid=ci.file_rid AND lk.relation='listing-of' AND lk.state=3
+                        LIMIT 1),
                     '')
             FROM ops_chromaprint_index ci
             JOIN identity fi ON fi.rid=ci.file_rid
@@ -5855,7 +5863,11 @@ CoreResult<std::vector<CoreStore::IndexedChromaprint>> CoreStore::chromaprintLsh
         std::vector<IndexedChromaprint> result;
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
         if (db->version < chromaprintMatchSchemaVersion) return result;
-        checkIdentity(fileId, "file");
+        {
+            const auto parsed = musicdata::TypeId::parse(fileId);
+            if (parsed.prefix != "file" && parsed.prefix != "listing")
+                fail(CoreErrorCode::Rejected, "Expected file or listing identity");
+        }
         if (limit == 0 || limit > 256) limit = 64;
         std::optional<Transaction> snapshot;
         if (db->writable) snapshot.emplace(db->sql, false);
@@ -5870,6 +5882,10 @@ CoreResult<std::vector<CoreStore::IndexedChromaprint>> CoreStore::chromaprintLsh
                         WHERE p.file_rid=ci.file_rid AND p.present=1
                           AND NOT EXISTS (SELECT 1 FROM ops_file_root_unavailable u WHERE u.root=p.root)),
                     (SELECT a.recording FROM ops_adhoc_file a WHERE a.file_rid=ci.file_rid),
+                    (SELECT ri.public_id FROM link_key lk
+                        JOIN identity ri ON ri.rid=lk.to_rid
+                        WHERE lk.from_rid=ci.file_rid AND lk.relation='listing-of' AND lk.state=3
+                        LIMIT 1),
                     '')
             FROM (
                 SELECT b2.file_rid, COUNT(*) AS hits

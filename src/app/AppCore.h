@@ -7,6 +7,7 @@
 #include "core/Track.h"
 #include "domain/DomainCoordinator.h"
 #include "domain/PortableCommands.h"
+#include "extensions/ExtensionCatalogue.h"
 #include "playback/PlaybackTypes.h"
 #include "reco/RadioProfile.h"
 #include "reco/TrackScorer.h"
@@ -32,6 +33,7 @@
 #include <optional>
 
 namespace muzaiten::domain { class HistoryPath; class DomainCoordinator; struct NativeListenAssociation; struct PortableMatch; }
+namespace ExtensionArtwork { struct PlaybackImage; }
 namespace ExtensionCatalogue { struct ActionSelection; struct DirectActionSelection; }
 class CoreScanStore;
 
@@ -315,6 +317,7 @@ public:
                                std::function<void(QJsonObject)> reply);
     void submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelection selection,
                                      std::function<void(QJsonObject)> reply);
+    void requestMoreDynamicQueueTracks();
     const StoreGeneration &stores() const { return m_stores; }
     QString playlistDatabasePath() const;
     QString featuresPath() const;
@@ -430,7 +433,8 @@ private:
     void updateRecoveryBulkActivity();
     void notifyScrobblersTrackStarted(const Track &track);
     enum class QueuePlacement { Append, Next, Play, Replace };
-    QJsonObject submitQueueTracks(const QVector<Track> &tracks, QueuePlacement placement, bool play = false);
+    QJsonObject submitQueueTracks(const QVector<Track> &tracks, QueuePlacement placement, bool play = false,
+                                  int replaceStartIndex = 0);
     QVector<Track> portableTracks(const QString &kind, const QString &id) const;
     Track ipcPathTrack(const RadioSources &sources, const QString &path) const;
     QString queuePrecondition(const QJsonObject &args) const;
@@ -604,6 +608,26 @@ private:
         std::function<void()> accepted);
     void historyFailed(const QString &error);
     bool recordSelectedHistoryEvent(std::string kind, const QJsonObject &body);
+    void armPlaybackFingerprintIfNeeded(const Track &track);
+    void observePlaybackArtworkEvidence(const ExtensionArtwork::PlaybackImage &cover);
+    void admitPlaybackFingerprintEvidence(const QString &mediaUri, quint32 algorithm,
+                                          quint64 durationMs, const QByteArray &rawFingerprint);
+    void clearDynamicQueueContinuation();
+    void maybeTopUpDynamicQueue(int currentIndex);
+
+    struct DynamicQueueContinuation {
+        QString extensionId;
+        ExtensionConnectionRef connection;
+        QString destination;
+        std::optional<ExtensionCatalogue::Reference> detailRef;
+        ExtensionCatalogue::SubjectKind detailKind = ExtensionCatalogue::SubjectKind::Playlist;
+        ExtensionCatalogue::Cursor nextCursor;
+        int limit = 50;
+        bool inFlight = false;
+    };
+    QObject m_dynamicQueueOwner;
+    std::optional<DynamicQueueContinuation> m_dynamicQueueContinuation;
+    bool m_settingDynamicQueue = false;
     // Declared after the stores it watches, so its connections close first and
     // a store's own close remains the one that removes the WAL.
     std::unique_ptr<WalCheckpointer>   m_walCheckpointer;

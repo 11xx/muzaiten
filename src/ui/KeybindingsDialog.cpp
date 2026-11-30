@@ -22,6 +22,7 @@
 #include <QToolButton>
 #include <QTreeWidget>
 #include <QVBoxLayout>
+#include <algorithm>
 
 namespace {
 
@@ -86,7 +87,7 @@ bool isModifierKey(int key)
 } // namespace
 
 struct KeybindingsDialog::Page {
-    const KeyBindingScope *scope = nullptr;
+    KeyBindingScope scope;
     QComboBox *preset = nullptr;
     QCheckBox *hints = nullptr;
     QLineEdit *filter = nullptr;
@@ -112,11 +113,11 @@ struct KeybindingsDialog::Page {
 
     KeyBindingMap presetOnly() const
     {
-        return applyKeyBindingOverrides(presetBindings(*scope, preset->currentData().toString()), {});
+        return applyKeyBindingOverrides(presetBindings(scope, preset->currentData().toString()), {});
     }
     KeyBindingMap effective() const
     {
-        return applyKeyBindingOverrides(presetBindings(*scope, preset->currentData().toString()), overrides);
+        return applyKeyBindingOverrides(presetBindings(scope, preset->currentData().toString()), overrides);
     }
 };
 
@@ -137,7 +138,7 @@ KeybindingsDialog::KeybindingsDialog(QWidget *parent)
 
     for (const KeyBindingScope &scope : editableKeyBindingScopes()) {
         auto *page = new Page;
-        page->scope = &scope;
+        page->scope = scope;
         m_editablePages.push_back(page);
         m_screens->addItem(scope.label);
         m_screenIds.push_back(scope.id);
@@ -163,7 +164,7 @@ KeybindingsDialog::KeybindingsDialog(QWidget *parent)
     m_restoreDefaults = new QPushButton(this);
     connect(m_restoreDefaults, &QPushButton::clicked, this, [this]() {
         if (Page *page = currentPage()) {
-            restoreDefaults(page->scope->id);
+            restoreDefaults(page->scope.id);
         }
     });
     footer->addWidget(m_restoreDefaults);
@@ -191,15 +192,18 @@ QWidget *KeybindingsDialog::buildEditablePage(Page &page)
     layout->setContentsMargins(0, 0, 0, 0);
 
     auto *titleRow = new QHBoxLayout;
-    titleRow->addWidget(pageHeading(page.scope->label, widget));
+    titleRow->addWidget(pageHeading(page.scope.label, widget));
     titleRow->addStretch(1);
     auto *presetLabel = new QLabel(QStringLiteral("Preset"), widget);
     page.preset = new QComboBox(widget);
-    for (const KeyBindingProfile &preset : page.scope->presets) {
+    for (const KeyBindingProfile &preset : page.scope.presets) {
         page.preset->addItem(preset.label, preset.name);
     }
-    page.preset->setCurrentIndex(std::max(0, page.preset->findData(page.scope->defaultPreset)));
+    page.preset->setCurrentIndex(std::max(0, page.preset->findData(page.scope.defaultPreset)));
     presetLabel->setBuddy(page.preset);
+    const bool multiPresets = page.scope.presets.size() > 1;
+    presetLabel->setVisible(multiPresets);
+    page.preset->setVisible(multiPresets);
     titleRow->addWidget(presetLabel);
     titleRow->addWidget(page.preset);
     layout->addLayout(titleRow);
@@ -208,7 +212,7 @@ QWidget *KeybindingsDialog::buildEditablePage(Page &page)
         refreshTree(page);
     });
 
-    if (page.scope->id == QString::fromLatin1(KeyBindingScopeId::Explorer)) {
+    if (page.scope.id == QString::fromLatin1(KeyBindingScopeId::Explorer)) {
         page.hints = new QCheckBox(QStringLiteral("Show key hints below the file explorer"), widget);
         layout->addWidget(page.hints);
     }
@@ -230,7 +234,7 @@ QWidget *KeybindingsDialog::buildEditablePage(Page &page)
     connect(page.find, &QPushButton::toggled, this, [this](bool checked) { setFinding(checked); });
 
     page.tree = bindingTree(widget);
-    page.tree->setObjectName(QStringLiteral("bindings-%1").arg(page.scope->id));
+    page.tree->setObjectName(QStringLiteral("bindings-%1").arg(page.scope.id));
     layout->addWidget(page.tree, 1);
     connect(page.tree, &QTreeWidget::currentItemChanged, this, [this, &page](QTreeWidgetItem *item) {
         const QString action = item != nullptr ? item->data(0, ActionRole).toString() : QString();
@@ -274,7 +278,7 @@ QWidget *KeybindingsDialog::buildEditablePage(Page &page)
     connect(page.addKey, &QToolButton::clicked, this, [this, &page]() { startCapture(page); });
     connect(page.capture, &QKeySequenceEdit::editingFinished, this, [this, &page]() { finishCapture(page); });
     connect(page.resetAction, &QPushButton::clicked, this, [this, &page]() {
-        resetAction(page.scope->id, page.selectedAction);
+        resetAction(page.scope.id, page.selectedAction);
     });
 
     page.notice = new QWidget(widget);
@@ -293,8 +297,8 @@ QWidget *KeybindingsDialog::buildEditablePage(Page &page)
     noticeRow->addWidget(page.keepThere);
     page.notice->hide();
     layout->addWidget(page.notice);
-    connect(page.useHere, &QPushButton::clicked, this, [this, &page]() { confirmUseHere(page.scope->id); });
-    connect(page.keepThere, &QPushButton::clicked, this, [this, &page]() { keepElsewhere(page.scope->id); });
+    connect(page.useHere, &QPushButton::clicked, this, [this, &page]() { confirmUseHere(page.scope.id); });
+    connect(page.keepThere, &QPushButton::clicked, this, [this, &page]() { keepElsewhere(page.scope.id); });
 
     refreshTree(page);
     return widget;
@@ -332,7 +336,7 @@ QWidget *KeybindingsDialog::buildFixedPage(const QString &title, const KeyBindin
 KeybindingsDialog::Page *KeybindingsDialog::page(const QString &scopeId) const
 {
     for (Page *page : m_editablePages) {
-        if (page->scope->id == scopeId) {
+        if (page->scope.id == scopeId) {
             return page;
         }
     }
@@ -355,7 +359,7 @@ void KeybindingsDialog::refreshTree(Page &page)
     QHash<QString, QTreeWidgetItem *> groups;
     QTreeWidgetItem *selected = nullptr;
     QTreeWidgetItem *first = nullptr;
-    for (const KeyActionInfo &action : page.scope->actions) {
+    for (const KeyActionInfo &action : page.scope.actions) {
         QTreeWidgetItem *&group = groups[action.group];
         if (group == nullptr) {
             group = headingItem(page.tree, action.group);
@@ -395,7 +399,7 @@ void KeybindingsDialog::refreshEditor(Page &page)
 {
     const KeyBindingMap bindings = page.effective();
     const QString action = page.selectedAction;
-    page.actionName->setText(action.isEmpty() ? QStringLiteral("Choose an action") : keyActionLabel(*page.scope, action));
+    page.actionName->setText(action.isEmpty() ? QStringLiteral("Choose an action") : keyActionLabel(page.scope, action));
 
     while (QLayoutItem *item = page.chips->takeAt(0)) {
         delete item->widget();
@@ -410,7 +414,7 @@ void KeybindingsDialog::refreshEditor(Page &page)
         chip->setToolTip(QStringLiteral("Remove %1").arg(keyText(key)));
         chip->setAccessibleName(QStringLiteral("Remove %1").arg(keyText(key)));
         connect(chip, &QToolButton::clicked, this, [this, &page, action, key]() {
-            removeKey(page.scope->id, action, key);
+            removeKey(page.scope.id, action, key);
         });
         page.chips->addWidget(chip);
     }
@@ -422,7 +426,7 @@ void KeybindingsDialog::refreshEditor(Page &page)
     if (conflict) {
         const QString owner = bindings.value(page.pendingKey);
         page.noticeText->setText(QStringLiteral("%1 already does %2. Use it here instead?")
-                                     .arg(keyText(page.pendingKey), keyActionLabel(*page.scope, owner)));
+                                     .arg(keyText(page.pendingKey), keyActionLabel(page.scope, owner)));
     }
     const bool informed = !conflict && !page.message.isEmpty() && page.messageAction == action;
     if (informed) {
@@ -487,7 +491,8 @@ KeybindingsDialog::KeyRequest KeybindingsDialog::requestKey(const QString &scope
     page->message.clear();
     page->selectedAction = action;
 
-    if (const QString use = reservedWindowKeyUse(normalized); !use.isEmpty()) {
+    const bool isNavScope = (page->scope.id == QString::fromLatin1(KeyBindingScopeId::Navigation));
+    if (const QString use = reservedWindowKeyUse(normalized, isNavScope); !use.isEmpty()) {
         page->message = QStringLiteral("%1 is a window key (%2), so this screen never receives it. "
                                        "Choose another key.")
                             .arg(keyText(normalized), use);
@@ -571,7 +576,7 @@ void KeybindingsDialog::resetAction(const QString &scopeId, const QString &actio
         QList<QKeySequence> ownerKeys = keysForAction(bindings, owner);
         ownerKeys.removeAll(key);
         setOverride(*page, owner, ownerKeys);
-        reclaimed << QStringLiteral("%1 from %2").arg(keyText(key), keyActionLabel(*page->scope, owner));
+        reclaimed << QStringLiteral("%1 from %2").arg(keyText(key), keyActionLabel(page->scope, owner));
     }
     page->overrides.remove(action);
     page->pendingAction.clear();
@@ -586,7 +591,7 @@ void KeybindingsDialog::restoreDefaults(const QString &scopeId)
         page->overrides.clear();
         page->pendingAction.clear();
         const QSignalBlocker blocker(page->preset);
-        page->preset->setCurrentIndex(std::max(0, page->preset->findData(page->scope->defaultPreset)));
+        page->preset->setCurrentIndex(std::max(0, page->preset->findData(page->scope.defaultPreset)));
         refreshTree(*page);
     }
 }
@@ -637,7 +642,7 @@ void KeybindingsDialog::finishCapture(Page &page)
     page.capture->hide();
     page.addKey->show();
     if (!key.isEmpty()) {
-        requestKey(page.scope->id, page.selectedAction, key);
+        requestKey(page.scope.id, page.selectedAction, key);
     }
     page.tree->setFocus(Qt::OtherFocusReason);
 }
@@ -695,7 +700,7 @@ void KeybindingsDialog::updateFooter()
     const Page *page = currentPage();
     m_restoreDefaults->setVisible(page != nullptr);
     if (page != nullptr) {
-        m_restoreDefaults->setText(QStringLiteral("Restore the %1 defaults").arg(page->scope->label));
+        m_restoreDefaults->setText(QStringLiteral("Restore the %1 defaults").arg(page->scope.label));
     }
 }
 
@@ -763,6 +768,31 @@ void KeybindingsDialog::setOverrides(const QString &scopeId, const KeyBindingOve
         page->overrides = overrides;
         refreshTree(*page);
     }
+}
+
+void KeybindingsDialog::setExtensionNavigationTargets(const QVector<QPair<QString, QString>> &extensions)
+{
+    Page *nav = this->page(QString::fromLatin1(KeyBindingScopeId::Navigation));
+    if (nav == nullptr) {
+        return;
+    }
+    // Keep built-in actions, then append dynamic extension entry points.
+    const KeyBindingScope *base = keyBindingScope(QString::fromLatin1(KeyBindingScopeId::Navigation));
+    nav->scope.actions = base != nullptr ? base->actions : QVector<KeyActionInfo>{};
+    for (const auto &[extId, extName] : extensions) {
+        if (extId.isEmpty()) continue;
+        const QString actionId = navigationExtensionActionId(extId);
+        const bool exists = std::any_of(nav->scope.actions.cbegin(), nav->scope.actions.cend(),
+                                        [&](const KeyActionInfo &info) { return info.id == actionId; });
+        if (!exists) {
+            nav->scope.actions.append({
+                actionId,
+                QStringLiteral("Open %1").arg(extName.isEmpty() ? extId : extName),
+                QStringLiteral("Extensions"),
+            });
+        }
+    }
+    refreshTree(*nav);
 }
 
 KeyBindingOverrides KeybindingsDialog::overrides(const QString &scopeId) const

@@ -628,6 +628,7 @@ set(MUZAITEN_SQL_SOURCES src/db/SqlUtil.cpp src/db/WalCheckpointer.cpp)
 
 set(MUZAITEN_FEATURES_SOURCES
     src/features/AnalysisSource.cpp
+    src/features/ArtworkPdq.cpp
     src/features/FeatureStore.cpp
     src/features/FeatureStoreLock.cpp
     src/features/FeatureStoreProvenance.cpp
@@ -784,6 +785,7 @@ set(MUZAITEN_UI_LIBRARY_SOURCES
 )
 
 set(MUZAITEN_UI_TABLE_SOURCES
+    src/ui/CatalogueTrackTable.cpp
     src/ui/PlaylistView.cpp
     src/ui/QueueScreen.cpp
     src/ui/QueueStore.cpp
@@ -1122,7 +1124,7 @@ target_link_libraries(muzaiten_player PUBLIC muzaiten_core Qt6::Core PRIVATE muz
 
 add_library(muzaiten_playback STATIC ${MUZAITEN_PLAYBACK_SOURCES})
 muzaiten_configure_library(muzaiten_playback)
-target_link_libraries(muzaiten_playback PUBLIC muzaiten_core Qt6::Core PRIVATE Qt6::Network PkgConfig::GSTREAMER)
+target_link_libraries(muzaiten_playback PUBLIC muzaiten_core Qt6::Core PRIVATE muzaiten_audio_fingerprint Qt6::Network PkgConfig::GSTREAMER)
 if(PIPEWIRE_FOUND)
     target_link_libraries(muzaiten_playback PRIVATE PkgConfig::PIPEWIRE)
     target_compile_definitions(muzaiten_playback PRIVATE MUZAITEN_HAVE_PIPEWIRE=1)
@@ -1166,7 +1168,7 @@ target_link_libraries(muzaiten_catalogue_search
 add_library(muzaiten_runtime STATIC ${MUZAITEN_RUNTIME_SOURCES})
 muzaiten_configure_library(muzaiten_runtime)
 target_link_libraries(muzaiten_runtime PUBLIC
-    muzaiten_core muzaiten_catalogue_search muzaiten_db muzaiten_features muzaiten_ipc muzaiten_mpd
+    muzaiten_core muzaiten_audio_fingerprint muzaiten_catalogue_search muzaiten_db muzaiten_features muzaiten_ipc muzaiten_mpd
     muzaiten_mpris muzaiten_player muzaiten_playback muzaiten_playlist
     muzaiten_reco muzaiten_scanner muzaiten_scrobble muzaiten_search
     Qt6::Core Qt6::Concurrent Qt6::DBus Qt6::Network Qt6::Sql

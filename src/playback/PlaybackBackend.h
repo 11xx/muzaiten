@@ -89,6 +89,12 @@ public:
         Q_UNUSED(stableMediaUri);
         Q_UNUSED(resolvedUrl);
     }
+    // Arms in-RAM audio fingerprinting for a contiguous playback pass starting
+    // from 0:00 of stableMediaUri, or disarms when empty. Never writes to disk.
+    virtual void setPlaybackFingerprintTarget(const QString &stableMediaUri)
+    {
+        Q_UNUSED(stableMediaUri);
+    }
     using ServiceSourceCheck = std::function<bool(const QUrl &)>;
     void setServiceSourceCheck(ServiceSourceCheck check) { m_serviceSourceCheck = std::move(check); }
     virtual void setGaplessStopPending(bool pending)
@@ -184,6 +190,7 @@ signals:
     // stayed available: a deliberate choice made outside the app, which the
     // backend now requests in its place.
     void sharedEndpointChosenExternally(QString name, QString label);
+    void playbackFingerprintReady(QString mediaUri, quint32 algorithm, quint64 durationMs, QByteArray rawFingerprint);
 
 private:
     quint64 m_transportRequests = 0;

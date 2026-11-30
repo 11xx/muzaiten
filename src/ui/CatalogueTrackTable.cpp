@@ -1,0 +1,615 @@
+#include "ui/CatalogueTrackTable.h"
+
+#include "ui/HeaderLabelStyle.h"
+#include "ui/NeighborColumnResizer.h"
+#include "ui/OverlayScrollBar.h"
+#include "ui/ResponsiveColumnLayout.h"
+#include "ui/ResponsiveColumnOptionsDialog.h"
+#include "ui/RowHeightWheel.h"
+
+#include <QAbstractTableModel>
+#include <QAction>
+#include <QCursor>
+#include <QHeaderView>
+#include <QItemSelectionModel>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QMenu>
+#include <QMouseEvent>
+#include <QScrollBar>
+#include <QSignalBlocker>
+#include <QWheelEvent>
+
+#include <algorithm>
+#include <utility>
+
+namespace {
+
+constexpr HeaderViewStyle kTableHeaderStyle{
+    HeaderLabelStyle{QFont::Normal, true, HeaderLabelTone::Muted, 0.20},
+    false,
+};
+
+struct ColumnSpec {
+    const char *key;
+    const char *label;
+    int index;
+    int preferredWidth;
+    int minWidth;
+    ResponsiveColumnPriority priority;
+    bool absorber = false;
+};
+
+constexpr ColumnSpec kColumns[] = {
+    {"position", "#",        0,  40, 28, ResponsiveColumnPriority::HideEarly, false},
+    {"cover",    "Art",      1,  44, 24, ResponsiveColumnPriority::Normal,    false},
+    {"title",    "Title",    2, 340, 140, ResponsiveColumnPriority::Keep,     true},
+    {"artist",   "Artist",   3, 220,  90, ResponsiveColumnPriority::Normal,   false},
+    {"album",    "Album",    4, 180,  80, ResponsiveColumnPriority::HideEarly, false},
+    {"duration", "Duration", 5,  68,  44, ResponsiveColumnPriority::Normal,   false},
+};
+
+const ColumnSpec *specForColumn(int column)
+{
+    for (const ColumnSpec &spec : kColumns) {
+        if (spec.index == column) return &spec;
+    }
+    return nullptr;
+}
+
+int minWidthForColumn(int column)
+{
+    if (const ColumnSpec *spec = specForColumn(column)) return spec->minWidth;
+    return 28;
+}
+
+QVector<ResponsiveColumnSpec> catalogueResponsiveSpecs()
+{
+    // Drop order: album, position, cover, duration, artist, title.
+    constexpr int order[] = {4, 0, 1, 5, 3, 2};
+    QVector<ResponsiveColumnSpec> specs;
+    for (int col : order) {
+        if (const ColumnSpec *spec = specForColumn(col)) {
+            specs.push_back({
+                spec->index,
+                QString::fromLatin1(spec->key),
+                spec->preferredWidth,
+                spec->minWidth,
+                spec->priority,
+                spec->absorber,
+            });
+        }
+    }
+    return specs;
+}
+
+QSet<QString> defaultVisibleKeys(bool showPosition, bool showAlbum)
+{
+    QSet<QString> keys{
+        QStringLiteral("cover"),
+        QStringLiteral("title"),
+        QStringLiteral("artist"),
+        QStringLiteral("duration"),
+    };
+    if (showPosition) keys.insert(QStringLiteral("position"));
+    if (showAlbum) keys.insert(QStringLiteral("album"));
+    return keys;
+}
+
+QVector<ResponsiveColumnOption> responsiveColumnOptions()
+{
+    QVector<ResponsiveColumnOption> options;
+    for (const ColumnSpec &spec : kColumns) {
+        options.push_back({QString::fromLatin1(spec.key), QString::fromLatin1(spec.label)});
+    }
+    return options;
+}
+
+void applyDefaultColumnOrder(QHeaderView *header)
+{
+    if (!header) return;
+    for (int visual = 0; visual < static_cast<int>(std::size(kColumns)); ++visual) {
+        const int currentVisual = header->visualIndex(visual);
+        if (currentVisual >= 0 && currentVisual != visual) {
+            header->moveSection(currentVisual, visual);
+        }
+    }
+}
+
+class CatalogueTrackModel final : public QAbstractTableModel {
+public:
+    explicit CatalogueTrackModel(QObject *parent = nullptr)
+        : QAbstractTableModel(parent)
+    {
+    }
+
+    int rowCount(const QModelIndex &parent = {}) const override
+    {
+        return parent.isValid() ? 0 : static_cast<int>(m_rows.size());
+    }
+
+    int columnCount(const QModelIndex &parent = {}) const override
+    {
+        return parent.isValid() ? 0 : static_cast<int>(std::size(kColumns));
+    }
+
+    QVariant headerData(int section, Qt::Orientation orientation, int role) const override
+    {
+        if (orientation != Qt::Horizontal) return {};
+        if (const QVariant styleData = headerLabelStyleData(role, kTableHeaderStyle.labels); styleData.isValid()) {
+            return styleData;
+        }
+        if (role == Qt::TextAlignmentRole) {
+            if (section == 0 || section == 5) return QVariant::fromValue(Qt::Alignment(Qt::AlignRight | Qt::AlignVCenter));
+            if (section == 1) return QVariant::fromValue(Qt::Alignment(Qt::AlignCenter));
+            return QVariant::fromValue(Qt::Alignment(Qt::AlignLeft | Qt::AlignVCenter));
+        }
+        if (role != Qt::DisplayRole) return {};
+        if (const ColumnSpec *spec = specForColumn(section)) {
+            return section == 1 ? QString() : QString::fromLatin1(spec->label);
+        }
+        return {};
+    }
+
+    QVariant data(const QModelIndex &index, int role) const override
+    {
+        if (!index.isValid() || index.row() < 0 || index.row() >= m_rows.size()) return {};
+        const CatalogueTrackRow &row = m_rows.at(index.row());
+
+        if (role == TrackTableRoles::SubRowsRole && !row.subRows.isEmpty()) {
+            return QVariant::fromValue(row.subRows);
+        }
+        if (role == TrackTableRoles::CoverArtRole && index.column() == 1) {
+            return QVariant::fromValue(row.cover);
+        }
+        if (role == TrackTableRoles::TitleEmphasisRole && index.column() == 2) {
+            return true;
+        }
+        if (role == TrackTableRoles::MutedTextRole
+            && (index.column() == 0 || index.column() == 3 || index.column() == 4 || index.column() == 5)) {
+            return true;
+        }
+        if (role == Qt::TextAlignmentRole) {
+            if (index.column() == 0 || index.column() == 5) {
+                return QVariant::fromValue(Qt::Alignment(Qt::AlignRight | Qt::AlignVCenter));
+            }
+            if (index.column() == 1) {
+                return QVariant::fromValue(Qt::Alignment(Qt::AlignCenter));
+            }
+            return QVariant::fromValue(Qt::Alignment(Qt::AlignLeft | Qt::AlignVCenter));
+        }
+        if (role != Qt::DisplayRole) return {};
+
+        switch (index.column()) {
+        case 0: return QString::number(index.row() + 1);
+        case 1: return QString();
+        case 2: return row.title;
+        case 3: return row.artist;
+        case 4: return row.album;
+        case 5: return row.duration;
+        default: return {};
+        }
+    }
+
+    Qt::ItemFlags flags(const QModelIndex &index) const override
+    {
+        return index.isValid() ? (Qt::ItemIsEnabled | Qt::ItemIsSelectable) : Qt::NoItemFlags;
+    }
+
+    void setRows(const QVector<CatalogueTrackRow> &rows)
+    {
+        beginResetModel();
+        m_rows = rows;
+        endResetModel();
+    }
+
+    void appendRows(const QVector<CatalogueTrackRow> &rows)
+    {
+        if (rows.isEmpty()) return;
+        const int first = static_cast<int>(m_rows.size());
+        const int last = first + static_cast<int>(rows.size()) - 1;
+        beginInsertRows({}, first, last);
+        m_rows.append(rows);
+        endInsertRows();
+    }
+
+    void clearRows()
+    {
+        if (m_rows.isEmpty()) return;
+        beginResetModel();
+        m_rows.clear();
+        endResetModel();
+    }
+
+    void setCover(int row, const QPixmap &pixmap)
+    {
+        if (row < 0 || row >= m_rows.size()) return;
+        m_rows[row].cover = pixmap;
+        const QModelIndex idx = index(row, 1);
+        emit dataChanged(idx, idx, {TrackTableRoles::CoverArtRole});
+    }
+
+    void setSubRows(int row, const QVector<TrackSubRow> &subRows)
+    {
+        if (row < 0 || row >= m_rows.size()) return;
+        m_rows[row].subRows = subRows;
+        emit dataChanged(index(row, 0), index(row, columnCount() - 1), {TrackTableRoles::SubRowsRole});
+    }
+
+    const CatalogueTrackRow *rowAt(int row) const
+    {
+        return (row >= 0 && row < m_rows.size()) ? &m_rows.at(row) : nullptr;
+    }
+
+    int findRowByMediaKey(const QString &mediaKey) const
+    {
+        if (mediaKey.isEmpty()) return -1;
+        for (int i = 0; i < m_rows.size(); ++i) {
+            if (m_rows.at(i).mediaKey == mediaKey) return i;
+        }
+        return -1;
+    }
+
+private:
+    QVector<CatalogueTrackRow> m_rows;
+};
+
+} // namespace
+
+CatalogueTrackTable::CatalogueTrackTable(QWidget *parent)
+    : NavigableTableView(parent)
+{
+    setModel(new CatalogueTrackModel(this));
+    m_delegate = new DenseTableDelegate(this);
+    m_delegate->setSubRowColumn(2);
+    setItemDelegate(m_delegate);
+
+    setSelectionBehavior(QAbstractItemView::SelectRows);
+    setSelectionMode(QAbstractItemView::ExtendedSelection);
+    setEditTriggers(QAbstractItemView::NoEditTriggers);
+    setAlternatingRowColors(true);
+    setShowGrid(false);
+    setWordWrap(false);
+    setFrameShape(QFrame::NoFrame);
+    setMouseTracking(true);
+    viewport()->setMouseTracking(true);
+
+    horizontalHeader()->setStretchLastSection(false);
+    horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive);
+    horizontalHeader()->setSectionsMovable(true);
+    horizontalHeader()->setHighlightSections(false);
+    horizontalHeader()->setFixedHeight(24);
+    horizontalHeader()->setMinimumSectionSize(16);
+    horizontalHeader()->setContextMenuPolicy(Qt::CustomContextMenu);
+    applyHeaderViewStyle(horizontalHeader(), kTableHeaderStyle);
+    applyDefaultColumnOrder(horizontalHeader());
+
+    verticalHeader()->setVisible(false);
+    verticalHeader()->setMinimumSectionSize(kMinRowHeight);
+    verticalHeader()->setDefaultSectionSize(kDefaultRowHeight);
+    setContextMenuPolicy(Qt::CustomContextMenu);
+
+    m_columnLayout = new ResponsiveColumnLayout(this, catalogueResponsiveSpecs(), this);
+    m_columnLayout->resetToDefaults();
+    m_columnLayout->setUserVisibleColumns(defaultVisibleKeys(m_showPosition, m_showAlbum));
+
+    connect(this, &NavigableTableView::contentsScrolled, this, [this]() {
+        updateHoverFromCursor();
+        checkNearBottom();
+    });
+    if (auto *vbar = verticalScrollBar()) {
+        connect(vbar, &QScrollBar::valueChanged, this, &CatalogueTrackTable::checkNearBottom);
+    }
+
+    connect(horizontalHeader(), &QHeaderView::customContextMenuRequested, this, &CatalogueTrackTable::showHeaderMenu);
+    connect(this, &QTableView::customContextMenuRequested, this, &CatalogueTrackTable::showCellMenu);
+    connect(horizontalHeader(), &QHeaderView::sectionMoved, this, [this]() {
+        if (!m_applyingSettings) emit viewSettingsChanged();
+    });
+
+    auto *resizer = NeighborColumnResizer::install(
+        horizontalHeader(), [](int column) { return minWidthForColumn(column); });
+    connect(resizer, qOverload<int, int>(&NeighborColumnResizer::columnResized), this,
+            [this](int leftLogical, int rightLogical) {
+                m_columnLayout->updateBaselineWidthsForResize(leftLogical, rightLogical);
+            });
+    connect(m_columnLayout, &ResponsiveColumnLayout::layoutSettingsChanged, this, [this]() {
+        if (!m_applyingSettings) emit viewSettingsChanged();
+    });
+
+    connect(this, &QTableView::doubleClicked, this, [this](const QModelIndex &idx) {
+        if (idx.isValid()) emit rowActivated(idx.row());
+    });
+    connect(selectionModel(), &QItemSelectionModel::selectionChanged, this, [this]() {
+        emit selectionRowsChanged(static_cast<int>(selectedRows().size()));
+    });
+
+    OverlayScrollBar::install(this);
+}
+
+void CatalogueTrackTable::setRows(const QVector<CatalogueTrackRow> &rows)
+{
+    static_cast<CatalogueTrackModel *>(model())->setRows(rows);
+    m_hoveredRow = -1;
+    m_delegate->setHoveredRow(-1);
+    updatePlayingRow();
+}
+
+void CatalogueTrackTable::appendRows(const QVector<CatalogueTrackRow> &rows)
+{
+    static_cast<CatalogueTrackModel *>(model())->appendRows(rows);
+    updatePlayingRow();
+}
+
+void CatalogueTrackTable::clearRows()
+{
+    static_cast<CatalogueTrackModel *>(model())->clearRows();
+    m_hoveredRow = -1;
+    m_delegate->setHoveredRow(-1);
+    m_delegate->setPlayingRow(-1);
+}
+
+void CatalogueTrackTable::setRowCover(int row, const QPixmap &pixmap)
+{
+    static_cast<CatalogueTrackModel *>(model())->setCover(row, pixmap);
+}
+
+void CatalogueTrackTable::setRowSubRows(int row, const QVector<TrackSubRow> &subRows)
+{
+    static_cast<CatalogueTrackModel *>(model())->setSubRows(row, subRows);
+    if (subRows.isEmpty()) {
+        verticalHeader()->resizeSection(row, verticalHeader()->defaultSectionSize());
+    } else {
+        verticalHeader()->resizeSection(row, verticalHeader()->defaultSectionSize()
+                                                 + static_cast<int>(subRows.size()) * 20 + 4);
+    }
+}
+
+void CatalogueTrackTable::setPlayingMediaKey(const QString &mediaKey)
+{
+    if (m_playingMediaKey == mediaKey) return;
+    m_playingMediaKey = mediaKey;
+    updatePlayingRow();
+}
+
+void CatalogueTrackTable::setShowPositionColumn(bool show)
+{
+    m_showPosition = show;
+    QSet<QString> vis = m_columnLayout->userVisibleColumns();
+    if (show) vis.insert(QStringLiteral("position"));
+    else vis.remove(QStringLiteral("position"));
+    m_applyingSettings = true;
+    m_columnLayout->setUserVisibleColumns(vis);
+    m_applyingSettings = false;
+}
+
+void CatalogueTrackTable::setShowAlbumColumn(bool show)
+{
+    m_showAlbum = show;
+    QSet<QString> vis = m_columnLayout->userVisibleColumns();
+    if (show) vis.insert(QStringLiteral("album"));
+    else vis.remove(QStringLiteral("album"));
+    m_applyingSettings = true;
+    m_columnLayout->setUserVisibleColumns(vis);
+    m_applyingSettings = false;
+}
+
+int CatalogueTrackTable::rowCount() const
+{
+    return model()->rowCount();
+}
+
+QVector<int> CatalogueTrackTable::selectedRows() const
+{
+    QVector<int> rows;
+    if (!selectionModel()) return rows;
+    const auto indices = selectionModel()->selectedRows();
+    rows.reserve(indices.size());
+    for (const QModelIndex &idx : indices) rows.append(idx.row());
+    std::sort(rows.begin(), rows.end());
+    return rows;
+}
+
+const CatalogueTrackRow *CatalogueTrackTable::rowAt(int row) const
+{
+    return static_cast<const CatalogueTrackModel *>(model())->rowAt(row);
+}
+
+int CatalogueTrackTable::rowHeightValue() const
+{
+    return verticalHeader()->defaultSectionSize();
+}
+
+void CatalogueTrackTable::setRowHeightValue(int height, bool emitChanged)
+{
+    const int clamped = std::clamp(height, kMinRowHeight, kMaxRowHeight);
+    if (verticalHeader()->defaultSectionSize() == clamped) return;
+    verticalHeader()->setDefaultSectionSize(clamped);
+    // Keep the cover column width comfortably matched to the thumbnail size.
+    const int desiredArtW = std::clamp(clamped + 6, 24, 72);
+    if (!isColumnHidden(1)) {
+        horizontalHeader()->resizeSection(1, desiredArtW);
+    }
+    viewport()->update();
+    if (emitChanged && !m_applyingSettings) emit viewSettingsChanged();
+}
+
+QString CatalogueTrackTable::viewSettingsJson() const
+{
+    QJsonObject root;
+    root.insert(QStringLiteral("rowHeight"), verticalHeader()->defaultSectionSize());
+    QJsonArray order;
+    for (int v = 0; v < static_cast<int>(std::size(kColumns)); ++v) {
+        if (const ColumnSpec *spec = specForColumn(horizontalHeader()->logicalIndex(v))) {
+            order.append(QString::fromLatin1(spec->key));
+        }
+    }
+    root.insert(QStringLiteral("order"), order);
+    QJsonArray visible;
+    for (const QString &key : m_columnLayout->userVisibleColumns()) visible.append(key);
+    root.insert(QStringLiteral("visible"), visible);
+    m_columnLayout->writeSavedWidthsJson(&root);
+    m_columnLayout->writePrioritiesJson(&root);
+    m_columnLayout->writeMinimumWidthsJson(&root);
+    m_columnLayout->writeDropOrderJson(&root);
+    return QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact));
+}
+
+void CatalogueTrackTable::applyViewSettingsJson(const QString &json)
+{
+    if (json.trimmed().isEmpty()) return;
+    const QJsonDocument doc = QJsonDocument::fromJson(json.toUtf8());
+    if (!doc.isObject()) return;
+    const QJsonObject root = doc.object();
+
+    m_applyingSettings = true;
+    const QSignalBlocker headerBlocker(horizontalHeader());
+
+    if (root.contains(QStringLiteral("rowHeight"))) {
+        setRowHeightValue(root.value(QStringLiteral("rowHeight")).toInt(kDefaultRowHeight), false);
+    }
+    if (root.value(QStringLiteral("order")).isArray()) {
+        int targetVisual = 0;
+        for (const QJsonValue &val : root.value(QStringLiteral("order")).toArray()) {
+            const QString key = val.toString();
+            for (const ColumnSpec &spec : kColumns) {
+                if (key == QLatin1String(spec.key)) {
+                    const int cur = horizontalHeader()->visualIndex(spec.index);
+                    if (cur >= 0 && cur != targetVisual) horizontalHeader()->moveSection(cur, targetVisual);
+                    ++targetVisual;
+                    break;
+                }
+            }
+        }
+    }
+    m_columnLayout->applyPrioritiesJson(root);
+    m_columnLayout->applyMinimumWidthsJson(root);
+    m_columnLayout->applyDropOrderJson(root);
+    m_columnLayout->applySavedWidthsJson(root);
+    if (root.value(QStringLiteral("visible")).isArray()) {
+        QSet<QString> vis;
+        for (const QJsonValue &val : root.value(QStringLiteral("visible")).toArray()) {
+            vis.insert(val.toString());
+        }
+        vis.insert(QStringLiteral("title"));
+        m_columnLayout->setUserVisibleColumns(vis);
+    }
+    m_applyingSettings = false;
+}
+
+void CatalogueTrackTable::resetViewSettings()
+{
+    m_applyingSettings = true;
+    const QSignalBlocker headerBlocker(horizontalHeader());
+    for (const ColumnSpec &spec : kColumns) {
+        horizontalHeader()->setSectionResizeMode(spec.index, QHeaderView::Interactive);
+    }
+    applyDefaultColumnOrder(horizontalHeader());
+    m_columnLayout->resetToDefaults();
+    m_columnLayout->setUserVisibleColumns(defaultVisibleKeys(m_showPosition, m_showAlbum));
+    setRowHeightValue(kDefaultRowHeight, false);
+    m_applyingSettings = false;
+    emit viewSettingsChanged();
+}
+
+void CatalogueTrackTable::mouseMoveEvent(QMouseEvent *event)
+{
+    const QModelIndex idx = indexAt(event->pos());
+    setHoveredRow(idx.isValid() ? idx.row() : -1);
+    NavigableTableView::mouseMoveEvent(event);
+}
+
+void CatalogueTrackTable::leaveEvent(QEvent *event)
+{
+    setHoveredRow(-1);
+    NavigableTableView::leaveEvent(event);
+}
+
+void CatalogueTrackTable::wheelEvent(QWheelEvent *event)
+{
+    if (ui::applyCtrlWheelRowHeight(event, verticalHeader()->defaultSectionSize(),
+                                    kMinRowHeight, kMaxRowHeight,
+                                    [this](int h) { setRowHeightValue(h, true); })) {
+        return;
+    }
+    NavigableTableView::wheelEvent(event);
+}
+
+void CatalogueTrackTable::showHeaderMenu(const QPoint &pos)
+{
+    QMenu menu(this);
+    const QSet<QString> visible = m_columnLayout->userVisibleColumns();
+    for (const ColumnSpec &spec : kColumns) {
+        const QString key = QString::fromLatin1(spec.key);
+        QAction *act = menu.addAction(QString::fromLatin1(spec.label));
+        act->setCheckable(true);
+        act->setChecked(visible.contains(key));
+        if (spec.index == 2) act->setEnabled(false); // Title always visible.
+        connect(act, &QAction::toggled, this, [this, key](bool checked) {
+            QSet<QString> next = m_columnLayout->userVisibleColumns();
+            if (checked) next.insert(key);
+            else next.remove(key);
+            next.insert(QStringLiteral("title"));
+            m_columnLayout->setUserVisibleColumns(next);
+            emit viewSettingsChanged();
+        });
+    }
+    menu.addSeparator();
+    menu.addAction(QStringLiteral("Responsive column options..."), this, [this]() {
+        ResponsiveColumnOptionsDialog dlg(m_columnLayout, responsiveColumnOptions(), this);
+        if (dlg.exec() == QDialog::Accepted) {
+            emit viewSettingsChanged();
+        }
+    });
+    menu.addAction(QStringLiteral("Reset columns and row height"), this, &CatalogueTrackTable::resetViewSettings);
+    menu.exec(horizontalHeader()->viewport()->mapToGlobal(pos));
+}
+
+void CatalogueTrackTable::showCellMenu(const QPoint &pos)
+{
+    const QModelIndex idx = indexAt(pos);
+    if (!idx.isValid()) return;
+    if (selectionModel() && !selectionModel()->isRowSelected(idx.row(), QModelIndex())) {
+        selectRow(idx.row());
+    }
+    const QVector<int> rows = selectedRows();
+    if (!rows.isEmpty()) {
+        emit rowsContextMenuRequested(rows, viewport()->mapToGlobal(pos));
+    }
+}
+
+void CatalogueTrackTable::setHoveredRow(int row)
+{
+    if (m_hoveredRow == row) return;
+    m_hoveredRow = row;
+    m_delegate->setHoveredRow(row);
+    viewport()->update();
+}
+
+void CatalogueTrackTable::updateHoverFromCursor()
+{
+    const QPoint pos = viewport()->mapFromGlobal(QCursor::pos());
+    if (!viewport()->rect().contains(pos)) {
+        setHoveredRow(-1);
+        return;
+    }
+    const QModelIndex idx = indexAt(pos);
+    setHoveredRow(idx.isValid() ? idx.row() : -1);
+}
+
+void CatalogueTrackTable::updatePlayingRow()
+{
+    const int row = static_cast<const CatalogueTrackModel *>(model())->findRowByMediaKey(m_playingMediaKey);
+    m_delegate->setPlayingRow(row);
+    viewport()->update();
+}
+
+void CatalogueTrackTable::checkNearBottom()
+{
+    auto *vbar = verticalScrollBar();
+    if (!vbar || vbar->maximum() <= 0) return;
+    if (vbar->value() >= vbar->maximum() - 180) {
+        emit nearBottomReached();
+    }
+}

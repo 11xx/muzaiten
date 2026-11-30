@@ -79,4 +79,63 @@ inline void applySelectedPalette(QStyleOptionViewItem *option)
     }
 }
 
+// Refined translucent table row highlights: lighter blue selection and playing
+// tints with high-contrast base text in both light and dark themes.
+inline QColor tableSelectedFill(const QPalette &pal, bool active)
+{
+    QColor color = pal.color(QPalette::Highlight);
+    color.setAlpha(active ? 62 : 28);
+    return color;
+}
+
+inline QColor tableSelectedFill(const QStyleOptionViewItem &option)
+{
+    return tableSelectedFill(QApplication::palette(), isActiveMainPanel(option.widget));
+}
+
+inline QColor tableHoverFill(const QPalette &pal)
+{
+    QColor color = pal.color(QPalette::Highlight);
+    color.setAlpha(22);
+    return color;
+}
+
+inline QColor tableHoverFill(const QStyleOptionViewItem &option)
+{
+    Q_UNUSED(option);
+    return tableHoverFill(QApplication::palette());
+}
+
+inline QColor tablePlayingFill(const QStyleOptionViewItem &option)
+{
+    Q_UNUSED(option);
+    QColor color = QApplication::palette().color(QPalette::Highlight);
+    color.setAlpha(42);
+    return color;
+}
+
+inline QColor tableSelectedText(const QPalette &pal)
+{
+    return pal.color(QPalette::Text);
+}
+
+inline QColor tableSelectedText(const QStyleOptionViewItem &option)
+{
+    return tableSelectedText(option.palette);
+}
+
+inline void applyTableSelectedPalette(QStyleOptionViewItem *option)
+{
+    if (option == nullptr) {
+        return;
+    }
+    const QColor fill = tableSelectedFill(*option);
+    const QColor text = tableSelectedText(*option);
+    for (const QPalette::ColorGroup group : {QPalette::Active, QPalette::Inactive, QPalette::Disabled}) {
+        option->palette.setColor(group, QPalette::Highlight, fill);
+        option->palette.setColor(group, QPalette::HighlightedText, text);
+        option->palette.setColor(group, QPalette::Text, text);
+    }
+}
+
 } // namespace SelectionColors

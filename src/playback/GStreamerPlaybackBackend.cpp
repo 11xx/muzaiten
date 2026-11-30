@@ -17,7 +17,9 @@
 #include <gst/gst.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <utility>
 
@@ -880,9 +882,193 @@ void GStreamerPlaybackBackend::resume()
     m_pollTimer.start();
 }
 
+void GStreamerPlaybackBackend::setPlaybackFingerprintTarget(const QString &stableMediaUri)
+{
+    assertRuntimeEntry();
+    const QMutexLocker locker(&m_fpMutex);
+    ++m_fpGeneration;
+    m_fp.reset();
+    m_fpFormat = PcmSampleFormat::Unsupported;
+    m_fpSampleRate = 0;
+    m_fpChannels = 0;
+    m_fpTargetUri = stableMediaUri;
+    m_fpArmed.store(!stableMediaUri.isEmpty(), std::memory_order_release);
+}
+
+void GStreamerPlaybackBackend::disarmFingerprintCapture()
+{
+    if (!m_fpArmed.load(std::memory_order_acquire)) return;
+    const QMutexLocker locker(&m_fpMutex);
+    ++m_fpGeneration;
+    m_fpArmed.store(false, std::memory_order_release);
+    m_fpTargetUri.clear();
+    m_fp.reset();
+    m_fpFormat = PcmSampleFormat::Unsupported;
+    m_fpSampleRate = 0;
+    m_fpChannels = 0;
+}
+
+void GStreamerPlaybackBackend::handleSinkCapsForFingerprint(GstEvent *capsEvent)
+{
+    if (!m_fpArmed.load(std::memory_order_acquire) || capsEvent == nullptr) return;
+    GstCaps *caps = nullptr;
+    gst_event_parse_caps(capsEvent, &caps);
+    if (caps == nullptr || gst_caps_get_size(caps) == 0) return;
+    const GstStructure *st = gst_caps_get_structure(caps, 0);
+    if (st == nullptr || !gst_structure_has_name(st, "audio/x-raw")) return;
+    int rate = 0;
+    int channels = 0;
+    const gchar *fmt = gst_structure_get_string(st, "format");
+    const gchar *layout = gst_structure_get_string(st, "layout");
+    if (!gst_structure_get_int(st, "rate", &rate) || !gst_structure_get_int(st, "channels", &channels) || fmt == nullptr)
+        return;
+    if (layout != nullptr && std::strcmp(layout, "interleaved") != 0) return;
+
+    PcmSampleFormat parsed = PcmSampleFormat::Unsupported;
+    if (std::strcmp(fmt, "S16LE") == 0) parsed = PcmSampleFormat::S16LE;
+    else if (std::strcmp(fmt, "S24LE") == 0) parsed = PcmSampleFormat::S24LE;
+    else if (std::strcmp(fmt, "S24_32LE") == 0) parsed = PcmSampleFormat::S24_32LE;
+    else if (std::strcmp(fmt, "S32LE") == 0) parsed = PcmSampleFormat::S32LE;
+    else if (std::strcmp(fmt, "F32LE") == 0) parsed = PcmSampleFormat::F32LE;
+    else if (std::strcmp(fmt, "F64LE") == 0) parsed = PcmSampleFormat::F64LE;
+    if (parsed == PcmSampleFormat::Unsupported || rate <= 0 || channels <= 0 || channels > 8) return;
+
+    const QMutexLocker locker(&m_fpMutex);
+    if (!m_fpArmed.load(std::memory_order_relaxed)) return;
+    m_fpFormat = parsed;
+    m_fpSampleRate = rate;
+    m_fpChannels = channels;
+    if (!m_fp.active()) {
+        m_fp.start(rate, muzaiten::features::kDefaultMaxFingerprintSeconds);
+    }
+}
+
+void GStreamerPlaybackBackend::handleSinkBufferForFingerprint(GstBuffer *buffer)
+{
+    if (!m_fpArmed.load(std::memory_order_acquire) || buffer == nullptr) return;
+    const QMutexLocker locker(&m_fpMutex);
+    if (!m_fpArmed.load(std::memory_order_relaxed) || !m_fp.active()
+        || m_fpFormat == PcmSampleFormat::Unsupported || m_fpChannels <= 0) {
+        return;
+    }
+    GstMapInfo map{};
+    if (!gst_buffer_map(buffer, &map, GST_MAP_READ)) return;
+    const int ch = m_fpChannels;
+    std::size_t bytesPerSample = 0;
+    switch (m_fpFormat) {
+    case PcmSampleFormat::S16LE: bytesPerSample = 2; break;
+    case PcmSampleFormat::S24LE: bytesPerSample = 3; break;
+    case PcmSampleFormat::S24_32LE:
+    case PcmSampleFormat::S32LE:
+    case PcmSampleFormat::F32LE: bytesPerSample = 4; break;
+    case PcmSampleFormat::F64LE: bytesPerSample = 8; break;
+    case PcmSampleFormat::Unsupported: break;
+    }
+    const std::size_t frameBytes = bytesPerSample * static_cast<std::size_t>(ch);
+    const std::size_t frames = frameBytes > 0 ? map.size / frameBytes : 0;
+    if (frames > 0) {
+        m_fpScratch.resize(frames);
+        const std::uint8_t *src = map.data;
+        const auto readSample = [&](const std::uint8_t *p) -> double {
+            switch (m_fpFormat) {
+            case PcmSampleFormat::S16LE: {
+                std::int16_t v = 0;
+                std::memcpy(&v, p, 2);
+                return static_cast<double>(v);
+            }
+            case PcmSampleFormat::S24LE: {
+                std::int32_t v = static_cast<std::int32_t>(p[0])
+                    | (static_cast<std::int32_t>(p[1]) << 8)
+                    | (static_cast<std::int32_t>(static_cast<std::int8_t>(p[2])) << 16);
+                return static_cast<double>(v >> 8);
+            }
+            case PcmSampleFormat::S24_32LE: {
+                std::int32_t v = 0;
+                std::memcpy(&v, p, 4);
+                return static_cast<double>((v << 8) >> 16);
+            }
+            case PcmSampleFormat::S32LE: {
+                std::int32_t v = 0;
+                std::memcpy(&v, p, 4);
+                return static_cast<double>(v >> 16);
+            }
+            case PcmSampleFormat::F32LE: {
+                float v = 0.0f;
+                std::memcpy(&v, p, 4);
+                return std::clamp(static_cast<double>(v), -1.0, 1.0) * 32767.0;
+            }
+            case PcmSampleFormat::F64LE: {
+                double v = 0.0;
+                std::memcpy(&v, p, 8);
+                return std::clamp(v, -1.0, 1.0) * 32767.0;
+            }
+            case PcmSampleFormat::Unsupported:
+                return 0.0;
+            }
+            return 0.0;
+        };
+        for (std::size_t f = 0; f < frames; ++f) {
+            double sum = 0.0;
+            const std::uint8_t *framePtr = src + f * frameBytes;
+            for (int c = 0; c < ch; ++c) {
+                sum += readSample(framePtr + static_cast<std::size_t>(c) * bytesPerSample);
+            }
+            const double avg = std::clamp(sum / static_cast<double>(ch), -32768.0, 32767.0);
+            m_fpScratch[f] = static_cast<std::int16_t>(std::llround(avg));
+        }
+        m_fp.feedMonoInt16(m_fpScratch);
+    }
+    gst_buffer_unmap(buffer, &map);
+
+    if (m_fp.exhausted()) {
+        const QString targetUri = m_fpTargetUri;
+        m_fpArmed.store(false, std::memory_order_release);
+        m_fpTargetUri.clear();
+        auto finished = m_fp.finish(0);
+        if (finished && !targetUri.isEmpty()) {
+            const quint32 alg = finished->algorithm;
+            const quint64 dur = finished->durationMs;
+            const QByteArray bytes(reinterpret_cast<const char *>(finished->rawFingerprint.data()),
+                                   static_cast<qsizetype>(finished->rawFingerprint.size()));
+            QMetaObject::invokeMethod(this, [this, targetUri, alg, dur, bytes]() {
+                const qint64 knownDur = duration();
+                emit playbackFingerprintReady(targetUri, alg,
+                                              knownDur > 0 ? static_cast<quint64>(knownDur) : dur, bytes);
+            }, Qt::QueuedConnection);
+        }
+    }
+}
+
+void GStreamerPlaybackBackend::handleSinkEosForFingerprint()
+{
+    if (!m_fpArmed.load(std::memory_order_acquire)) return;
+    const QMutexLocker locker(&m_fpMutex);
+    if (!m_fpArmed.load(std::memory_order_relaxed)) return;
+    const QString targetUri = m_fpTargetUri;
+    m_fpArmed.store(false, std::memory_order_release);
+    m_fpTargetUri.clear();
+    if (!m_fp.active() || m_fp.capturedSeconds() < 15.0) {
+        m_fp.reset();
+        return;
+    }
+    auto finished = m_fp.finish(0);
+    if (finished && !targetUri.isEmpty()) {
+        const quint32 alg = finished->algorithm;
+        const quint64 dur = finished->durationMs;
+        const QByteArray bytes(reinterpret_cast<const char *>(finished->rawFingerprint.data()),
+                               static_cast<qsizetype>(finished->rawFingerprint.size()));
+        QMetaObject::invokeMethod(this, [this, targetUri, alg, dur, bytes]() {
+            const qint64 knownDur = duration();
+            emit playbackFingerprintReady(targetUri, alg,
+                                          knownDur > 0 ? static_cast<quint64>(knownDur) : dur, bytes);
+        }, Qt::QueuedConnection);
+    }
+}
+
 void GStreamerPlaybackBackend::stop()
 {
     assertRuntimeEntry();
+    disarmFingerprintCapture();
     noteTransportRequest();
     ++m_sourceRevision;
     m_serviceSource = false;
@@ -936,6 +1122,7 @@ bool GStreamerPlaybackBackend::sourceStartPending() const
 void GStreamerPlaybackBackend::seek(qint64 positionMs)
 {
     assertRuntimeEntry();
+    if (positionMs > 0) disarmFingerprintCapture();
     noteTransportRequest();
     if (m_playbin == nullptr) {
         return;
@@ -1408,6 +1595,15 @@ bool GStreamerPlaybackBackend::configureSink()
     m_audioSinkPad = gst_element_get_static_pad(sink, "sink");
     if (m_audioSinkPad != nullptr) {
         const auto probe = +[](GstPad *pad, GstPadProbeInfo *info, gpointer userData) -> GstPadProbeReturn {
+            auto *self = static_cast<GStreamerPlaybackBackend *>(userData);
+            if ((GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_BUFFER) != 0) {
+                if (self->m_fpArmed.load(std::memory_order_acquire)) {
+                    if (GstBuffer *buffer = gst_pad_probe_info_get_buffer(info)) {
+                        self->handleSinkBufferForFingerprint(buffer);
+                    }
+                }
+                return GST_PAD_PROBE_OK;
+            }
             if ((GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM) == 0) {
                 return GST_PAD_PROBE_OK;
             }
@@ -1415,19 +1611,22 @@ bool GStreamerPlaybackBackend::configureSink()
             if (event == nullptr) {
                 return GST_PAD_PROBE_OK;
             }
-            auto *self = static_cast<GStreamerPlaybackBackend *>(userData);
             if (GST_EVENT_TYPE(event) == GST_EVENT_STREAM_START) {
                 self->queueGaplessAdvanceFromSink();
             } else if (GST_EVENT_TYPE(event) == GST_EVENT_CAPS) {
+                self->handleSinkCapsForFingerprint(event);
                 if (GstElement *element = gst_pad_get_parent_element(pad)) {
                     self->retargetBeforeFormatChange(element, event);
                     gst_object_unref(element);
                 }
+            } else if (GST_EVENT_TYPE(event) == GST_EVENT_EOS) {
+                self->handleSinkEosForFingerprint();
             }
             return GST_PAD_PROBE_OK;
         };
         m_audioSinkProbeId = gst_pad_add_probe(m_audioSinkPad,
-                                               GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
+                                               static_cast<GstPadProbeType>(GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM
+                                                                            | GST_PAD_PROBE_TYPE_BUFFER),
                                                probe,
                                                this,
                                                nullptr);

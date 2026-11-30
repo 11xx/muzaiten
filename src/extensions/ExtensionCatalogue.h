@@ -149,6 +149,12 @@ struct DirectActionSelection {
     QVector<Reference> subjects;
     QString action; // "play_now", "play_next", "enqueue", or manifest catalogue action id
     quint64 revision = 0;
+    int startIndex = 0;
+    QString continuationDestination;
+    std::optional<Reference> continuationDetailRef;
+    SubjectKind continuationDetailKind = SubjectKind::Playlist;
+    Cursor continuationNext;
+    int continuationLimit = 50;
 };
 
 struct ActionSelection {
