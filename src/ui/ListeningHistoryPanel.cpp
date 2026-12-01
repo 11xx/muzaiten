@@ -12,6 +12,7 @@
 #include <QAbstractTableModel>
 #include <QAbstractItemView>
 #include <QAction>
+#include <QApplication>
 #include <QCheckBox>
 #include <QCursor>
 #include <QDateTime>
@@ -25,7 +26,9 @@
 #include <QPushButton>
 #include <QScrollBar>
 #include <QSet>
+#include <QStyle>
 #include <QTableView>
+#include <QTimer>
 #include <QVBoxLayout>
 #include <QWheelEvent>
 
@@ -97,7 +100,7 @@ QVector<ResponsiveColumnSpec> historyResponsiveSpecs()
 // to the active ones keeps the selection readable throughout.
 void keepSelectionVisibleWhileUnfocused(QAbstractItemView *view)
 {
-    QPalette palette = view->palette();
+    QPalette palette = QApplication::palette(view);
     palette.setBrush(QPalette::Inactive, QPalette::Highlight, palette.brush(QPalette::Active, QPalette::Highlight));
     palette.setBrush(QPalette::Inactive, QPalette::HighlightedText,
                      palette.brush(QPalette::Active, QPalette::HighlightedText));
@@ -717,4 +720,40 @@ void ListeningHistoryPanel::updateActions()
     m_forgetBehavior->setEnabled(selectedRow.has_value() && !selectedRow->track.path.isEmpty());
     m_clearBacklog->setEnabled(!ids.isEmpty() && pending > 0);
     m_retryPending->setEnabled(!ids.isEmpty() && pending > 0);
+}
+
+void ListeningHistoryPanel::refreshTheme()
+{
+    const auto repolish = [](QWidget *w) {
+        if (w == nullptr) return;
+        if (w->style() != nullptr) {
+            w->style()->unpolish(w);
+            w->style()->polish(w);
+        }
+        w->update();
+    };
+    repolish(this);
+    if (m_view != nullptr) {
+        keepSelectionVisibleWhileUnfocused(m_view);
+        repolish(m_view);
+        repolish(m_view->viewport());
+        if (m_view->horizontalHeader() != nullptr) {
+            repolish(m_view->horizontalHeader());
+            repolish(m_view->horizontalHeader()->viewport());
+        }
+    }
+}
+
+void ListeningHistoryPanel::changeEvent(QEvent *event)
+{
+    QWidget::changeEvent(event);
+    if (event->type() == QEvent::PaletteChange
+        || event->type() == QEvent::ApplicationPaletteChange
+        || event->type() == QEvent::StyleChange
+        || event->type() == QEvent::ThemeChange) {
+        refreshTheme();
+        QTimer::singleShot(0, this, [this]() {
+            refreshTheme();
+        });
+    }
 }

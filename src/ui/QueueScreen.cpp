@@ -3,10 +3,13 @@
 #include "ui/QueueTable.h"
 
 #include <QCheckBox>
+#include <QEvent>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPushButton>
 #include <QSignalBlocker>
+#include <QStyle>
+#include <QTimer>
 #include <QVBoxLayout>
 
 #include <utility>
@@ -284,4 +287,36 @@ void QueueScreen::setExtensionRadioState(bool active, const QString &title,
     }
     m_radioMoreButton->setVisible(hasMore);
     m_radioTunerBar->setVisible(true);
+}
+
+void QueueScreen::refreshTheme()
+{
+    const auto repolish = [](QWidget *w) {
+        if (w == nullptr) return;
+        if (w->style() != nullptr) {
+            w->style()->unpolish(w);
+            w->style()->polish(w);
+        }
+        w->update();
+    };
+    repolish(this);
+    repolish(m_playlistDiffBar);
+    repolish(m_radioTunerBar);
+    if (m_table != nullptr) {
+        m_table->refreshTheme();
+    }
+}
+
+void QueueScreen::changeEvent(QEvent *event)
+{
+    QWidget::changeEvent(event);
+    if (event->type() == QEvent::PaletteChange
+        || event->type() == QEvent::ApplicationPaletteChange
+        || event->type() == QEvent::StyleChange
+        || event->type() == QEvent::ThemeChange) {
+        refreshTheme();
+        QTimer::singleShot(0, this, [this]() {
+            refreshTheme();
+        });
+    }
 }

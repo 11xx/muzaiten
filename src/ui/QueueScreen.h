@@ -59,6 +59,10 @@ public:
     void setExtensionFeedbackProviders(const QSet<QString> &extensionIds);
     void setExtensionRadioState(bool active, const QString &title,
                                 const QVector<ExtensionRadioChip> &chips, bool hasMore);
+    void refreshTheme();
+
+protected:
+    void changeEvent(QEvent *event) override;
 
 signals:
     void reviewPlaylistDiffRequested();

@@ -23,6 +23,9 @@ public:
     // remembered query) for the item. Pass label/value pairs as HTML-safe text.
     void setExtraSection(const QString &title, const QVector<QPair<QString, QString>> &rows);
 
+protected:
+    void changeEvent(QEvent *event) override;
+
 private:
     void rebuild();
 

@@ -2,6 +2,7 @@
 #include "ui/PanelBorderStyle.h"
 
 #include <QAction>
+#include <QApplication>
 #include <QEvent>
 #include <QFrame>
 #include <QHBoxLayout>
@@ -218,7 +219,7 @@ NavigationBar::NavigationBar(QWidget *parent)
             }
         }
         if (chosen) {
-            emit extensionCatalogueRequested(chosen->id, chosen->destinations.first().id);
+            emit extensionCatalogueRequested(chosen->id, QString());
         } else {
             QString targetId;
             if (!m_extensions.isEmpty()) targetId = m_extensions.first().id;
@@ -456,7 +457,8 @@ void NavigationBar::changeEvent(QEvent *event)
 {
     QWidget::changeEvent(event);
     if (event->type() == QEvent::PaletteChange || event->type() == QEvent::StyleChange
-        || event->type() == QEvent::ApplicationPaletteChange) {
+        || event->type() == QEvent::ApplicationPaletteChange
+        || event->type() == QEvent::ThemeChange) {
         m_separatorColor = QColor();
         scheduleThemeRefresh();
     }
@@ -472,7 +474,7 @@ void NavigationBar::paintEvent(QPaintEvent *event)
 
 void NavigationBar::applyTheme()
 {
-    const QPalette pal = palette();
+    const QPalette pal = QApplication::palette(this);
     if (!m_separatorColor.isValid()) {
         m_separatorColor = panelSeparatorColor(this);
     }

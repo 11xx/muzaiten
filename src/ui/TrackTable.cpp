@@ -1167,13 +1167,24 @@ QVector<Search::MatchDocument> TrackTable::searchDocuments() const
     return docs;
 }
 
+void TrackTable::refreshTheme()
+{
+    NavigableTableView::refreshTheme();
+    applyHeaderViewStyle(horizontalHeader(), kTableHeaderStyle, true);
+    viewport()->update();
+    horizontalHeader()->viewport()->update();
+}
+
 void TrackTable::changeEvent(QEvent *event)
 {
     NavigableTableView::changeEvent(event);
     if (event->type() == QEvent::PaletteChange
         || event->type() == QEvent::ApplicationPaletteChange
-        || event->type() == QEvent::StyleChange) {
-        applyHeaderViewStyle(horizontalHeader(), kTableHeaderStyle);
+        || event->type() == QEvent::StyleChange
+        || event->type() == QEvent::ThemeChange) {
+        const bool force = event->type() == QEvent::ApplicationPaletteChange
+            || event->type() == QEvent::ThemeChange;
+        applyHeaderViewStyle(horizontalHeader(), kTableHeaderStyle, force);
         viewport()->update();
         horizontalHeader()->viewport()->update();
     }

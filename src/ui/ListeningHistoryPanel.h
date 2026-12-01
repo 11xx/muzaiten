@@ -33,6 +33,7 @@ public:
     // Restores the persisted Ctrl+wheel row height (the panel is recreated per
     // open, so the owner round-trips it through settings).
     void setRowHeight(int height);
+    void refreshTheme();
 
 signals:
     void backlogChanged(QString service, int changedCount);
@@ -41,6 +42,7 @@ signals:
     void forgetBehaviorRequested(const Track &track, bool includeImportedListens);
 
 protected:
+    void changeEvent(QEvent *event) override;
     bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:

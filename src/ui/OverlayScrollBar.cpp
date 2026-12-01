@@ -134,7 +134,10 @@ void OverlayScrollBar::paintEvent(QPaintEvent *)
 
 void OverlayScrollBar::changeEvent(QEvent *event)
 {
-    if (event->type() == QEvent::PaletteChange || event->type() == QEvent::StyleChange) {
+    if (event->type() == QEvent::PaletteChange
+        || event->type() == QEvent::ApplicationPaletteChange
+        || event->type() == QEvent::StyleChange
+        || event->type() == QEvent::ThemeChange) {
         update();
     }
     QWidget::changeEvent(event);

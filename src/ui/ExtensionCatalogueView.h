@@ -45,8 +45,11 @@ public:
                            int rating0To100, bool hasUserRating);
     void setPlayingTrackPath(const QString &mediaPath);
     void open(const ExtensionStatus &extension, const ExtensionDestination &destination);
+    void resumeOrOpen(const ExtensionStatus &extension, const ExtensionDestination &fallbackDestination);
     void openItemDetail(const ExtensionStatus &extension, ExtensionCatalogue::SubjectKind kind,
                         const QString &itemKey, const QString &displayTitle = {});
+    const QString &activeExtensionId() const { return m_extension; }
+    void refreshTheme();
     void setExtensions(const QVector<ExtensionStatus> &extensions);
     void suspend();
     void leave();
@@ -138,7 +141,7 @@ private:
     void saveDestTabConfigs();
     QString pagePrefsKey() const;
     QString tabCacheKey(const QString &extensionId, const QString &destinationId) const;
-    void saveCurrentTabToCache();
+    bool saveCurrentTabToCache();
     void evictCachedTabsForExtension(const QString &extensionId);
     void evictCachedTabByKey(const QString &key);
     void pruneExpiredCachedTabs();
@@ -239,6 +242,10 @@ private:
     QVector<ExtensionDestination> m_destinations;
     QVector<ExtensionAction> m_actions;
     bool m_ready = false, m_opening = false, m_pageLoading = false, m_pageAppending = false;
+    bool m_detailLoading = false;
+    bool m_suspended = false;
+    bool m_routeStaleOnResume = false;
+    bool m_refreshingTheme = false;
     QPointer<QWidget> m_listFocus;
     ExtensionCatalogue::Query m_pageQuery;
     ExtensionCatalogue::Cursor m_next;
@@ -282,6 +289,9 @@ private:
     bool m_detailLoadFailed = false;
     QVector<DetailHistoryEntry> m_detailHistory;
     std::optional<DetailHistoryEntry> m_pendingDetailOpen;
+    std::optional<DetailHistoryEntry> m_rememberedDetail;
+    QString m_rememberedSearchQuery;
+    QString m_pendingSearchQuery;
     QPointer<QLabel> m_detailHeroMeta;
     QPointer<QWidget> m_detailHeroClip;
     QPointer<SmoothScrollDriver> m_detailUnifiedScroller;

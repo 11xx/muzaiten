@@ -764,23 +764,50 @@ void FileExplorerView::showEvent(QShowEvent *event)
     m_tree->setFocus(Qt::OtherFocusReason);
 }
 
+void FileExplorerView::refreshTheme()
+{
+    const auto repolish = [](QWidget *w) {
+        if (w == nullptr) return;
+        if (w->style() != nullptr) {
+            w->style()->unpolish(w);
+            w->style()->polish(w);
+        }
+        w->update();
+    };
+    repolish(this);
+    applyHintBarPalette();
+    repolish(m_hintBar);
+    if (m_tree != nullptr) {
+        repolish(m_tree);
+        repolish(m_tree->viewport());
+        if (m_tree->header() != nullptr) {
+            repolish(m_tree->header());
+            repolish(m_tree->header()->viewport());
+        }
+        const QBrush muted = palette().brush(QPalette::Disabled, QPalette::Text);
+        for (int row = 0; row < m_tree->topLevelItemCount(); ++row) {
+            auto *item = m_tree->topLevelItem(row);
+            for (int column : {ArtistColumn, AlbumColumn}) {
+                if (item->text(column) == QString(QChar(0x2014))) {
+                    item->setForeground(column, muted);
+                }
+            }
+        }
+        m_tree->viewport()->update();
+    }
+}
+
 void FileExplorerView::changeEvent(QEvent *event)
 {
     QWidget::changeEvent(event);
     if (event->type() == QEvent::PaletteChange
         || event->type() == QEvent::ApplicationPaletteChange
-        || event->type() == QEvent::StyleChange) {
-        applyHintBarPalette();
-        if (m_tree != nullptr) {
-            for (int row = 0; row < m_tree->topLevelItemCount(); ++row) {
-                auto *item = m_tree->topLevelItem(row);
-                for (int column : {ArtistColumn, AlbumColumn}) {
-                    if (item->text(column) == QStringLiteral("—")) {
-                        item->setForeground(column, palette().brush(QPalette::Disabled, QPalette::Text));
-                    }
-                }
-            }
-        }
+        || event->type() == QEvent::StyleChange
+        || event->type() == QEvent::ThemeChange) {
+        refreshTheme();
+        QTimer::singleShot(0, this, [this]() {
+            refreshTheme();
+        });
     }
 }
 

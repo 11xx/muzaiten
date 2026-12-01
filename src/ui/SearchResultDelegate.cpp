@@ -180,6 +180,8 @@ void SearchResultDelegate::paint(QPainter *painter,
         painter->fillRect(opt.rect, hover);
     } else if (index.row() % 2 == 1) {
         painter->fillRect(opt.rect, opt.palette.color(QPalette::AlternateBase));
+    } else {
+        painter->fillRect(opt.rect, opt.palette.color(QPalette::Base));
     }
 
     // Already-added rows (playlist add mode): a green-tinted left bar plus a

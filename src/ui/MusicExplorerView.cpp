@@ -1850,7 +1850,7 @@ void MusicExplorerView::applyExpandedTrackPalette(const QColor &tint)
     rowStyle.inactiveSelected = blend(rowBase, highlight, dark ? 0.18 : 0.12);
     rowStyle.text = appPalette.color(QPalette::Text);
     rowStyle.selectedText = appPalette.color(QPalette::Text);
-    QPalette tablePalette = m_inlineTrackTable->palette();
+    QPalette tablePalette = appPalette;
     tablePalette.setColor(QPalette::Base, rowBase);
     tablePalette.setColor(QPalette::AlternateBase, alternate);
     tablePalette.setColor(QPalette::Window, rowBase);

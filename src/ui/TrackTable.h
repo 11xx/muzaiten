@@ -76,6 +76,7 @@ public:
     // adds (the queue is mirroring a playlist).
     void setQueueIsPlaylistSourced(bool sourced) { m_queueIsPlaylistSourced = sourced; }
     void setTrackFlagResolver(std::function<std::optional<bool>(const Track &, const QString &)> resolver);
+    void refreshTheme();
 
 signals:
     void personalMenuRequested(class QMenu &menu, const Track &track);

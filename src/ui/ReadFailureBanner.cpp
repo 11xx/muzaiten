@@ -117,7 +117,10 @@ void ReadFailureBanner::changeEvent(QEvent *event)
 {
     QFrame::changeEvent(event);
     if (!m_updatingAppearance
-        && (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange)) {
+        && (event->type() == QEvent::PaletteChange
+            || event->type() == QEvent::ApplicationPaletteChange
+            || event->type() == QEvent::StyleChange
+            || event->type() == QEvent::ThemeChange)) {
         updateAppearance();
     }
 }

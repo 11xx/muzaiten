@@ -100,6 +100,7 @@ public:
     void setRadioActive(bool active) { m_radioActive = active; }
     void setExtensionRadioProviders(const QVector<QPair<QString, QString>> &providers);
     void setExtensionFeedbackProviders(const QSet<QString> &extensionIds);
+    void refreshTheme();
 
 signals:
     void personalMenuRequested(class QMenu &menu, const Track &track);

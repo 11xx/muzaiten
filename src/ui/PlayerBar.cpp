@@ -534,7 +534,8 @@ bool isThemeChange(QEvent::Type type)
 {
     return type == QEvent::PaletteChange
         || type == QEvent::ApplicationPaletteChange
-        || type == QEvent::StyleChange;
+        || type == QEvent::StyleChange
+        || type == QEvent::ThemeChange;
 }
 
 void repolish(QWidget *widget)

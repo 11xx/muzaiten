@@ -1021,7 +1021,7 @@ bool QueueTable::autoplayEnabled() const
 
 void QueueTable::applyLoadMoreFooterStyle()
 {
-    const QPalette pal = palette();
+    const QPalette pal = QApplication::palette(this);
     const QColor border = pal.color(QPalette::Mid);
     const QColor text = pal.color(QPalette::Text);
     const QColor hover = pal.color(QPalette::AlternateBase);
@@ -1558,18 +1558,35 @@ bool QueueTable::eventFilter(QObject *watched, QEvent *event)
     return QWidget::eventFilter(watched, event);
 }
 
+void QueueTable::refreshTheme()
+{
+    if (m_view == nullptr) {
+        return;
+    }
+    applyHeaderViewStyle(m_view->horizontalHeader(), kTableHeaderStyle, true);
+    applyTableFrameStyle();
+    applyLoadMoreFooterStyle();
+    if (auto *view = qobject_cast<NavigableTableView *>(m_view)) {
+        view->refreshTheme();
+    }
+    m_view->viewport()->update();
+    m_view->horizontalHeader()->viewport()->update();
+}
+
 void QueueTable::changeEvent(QEvent *event)
 {
     QWidget::changeEvent(event);
-    if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange || event->type() == QEvent::StyleChange || event->type() == QEvent::FontChange) {
-        applyHeaderViewStyle(m_view->horizontalHeader(), kTableHeaderStyle);
-        applyTableFrameStyle();
-        applyLoadMoreFooterStyle();
-        if (auto *view = qobject_cast<NavigableTableView *>(m_view)) {
-            view->refreshTheme();
+    if (event->type() == QEvent::PaletteChange
+        || event->type() == QEvent::ApplicationPaletteChange
+        || event->type() == QEvent::StyleChange
+        || event->type() == QEvent::ThemeChange
+        || event->type() == QEvent::FontChange) {
+        refreshTheme();
+        if (event->type() != QEvent::FontChange) {
+            QTimer::singleShot(0, this, [this]() {
+                refreshTheme();
+            });
         }
-        m_view->viewport()->update();
-        m_view->horizontalHeader()->viewport()->update();
     }
 }
 

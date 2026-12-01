@@ -77,6 +77,7 @@ public:
     QString viewSettingsJson() const;
     void applyViewSettingsJson(const QString &json);
     void resetViewSettings();
+    void refreshTheme();
 
 signals:
     void rowActivated(int row);
@@ -87,6 +88,7 @@ signals:
     void nearBottomReached();
 
 protected:
+    void changeEvent(QEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
     void leaveEvent(QEvent *event) override;
     void wheelEvent(QWheelEvent *event) override;

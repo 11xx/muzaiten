@@ -29,8 +29,13 @@ public:
 
     void showTab(Tab tab);
 
+protected:
+    void changeEvent(QEvent *event) override;
 
 private:
+    void applyTabBarStyle();
+
     QTabWidget *m_tabs = nullptr;
     QPushButton *m_close = nullptr;
+    bool m_refreshingTheme = false;
 };

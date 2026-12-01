@@ -70,6 +70,7 @@ public:
     bool hasAnnotationLoadError() const;
     QStringList resultPaths() const;
     bool hasLoadError() const;
+    void refreshTheme();
 
 signals:
     void personalMenuRequested(class QMenu &menu, const Track &track);

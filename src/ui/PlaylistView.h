@@ -105,6 +105,7 @@ public:
     void applyViewSettingsJson(const QString &json);
     void resetViewSettings();
     void setHeaderHeight(int height);
+    void refreshTheme();
     void configureMetadataDisplay(QWidget *parent = nullptr);
     void updateTrackRating(const QString &path, int effectiveRating0To100, const QString &recordingSubject = {},
                            bool revertToFileTag = false);
@@ -218,7 +219,7 @@ protected:
     void resizeEvent(QResizeEvent *event) override;
 
 private:
-    void restylePanelBorders();
+    void restylePanelBorders(bool force = false);
     void cycleAddedSort();
     void sortByColumn(int column);
     void populateItems();
@@ -386,4 +387,5 @@ private:
     qint64 m_nowPlayingPlaylistId = 0;    // playlist feeding the queue (0 if none)
     int m_itemHoveredRow = -1;
     QModelIndex m_hoverRatingIndex;
+    bool m_refreshingTheme = false;
 };

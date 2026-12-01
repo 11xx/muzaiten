@@ -6,6 +6,7 @@
 #include "ui/ToggleSwitch.h"
 
 #include <QApplication>
+#include <QEvent>
 #include <QFrame>
 #include <QGridLayout>
 #include <QHBoxLayout>
@@ -18,6 +19,7 @@
 #include <QScrollArea>
 #include <QSignalBlocker>
 #include <QStyle>
+#include <QTimer>
 #include <QVBoxLayout>
 #include <algorithm>
 
@@ -44,7 +46,8 @@ enum Column {
 // compound.
 void setMuted(QWidget *widget, bool muted)
 {
-    QPalette palette = widget->palette();
+    widget->setProperty("muzaitenMuted", muted);
+    QPalette palette = QApplication::palette(widget);
     palette.setColor(QPalette::WindowText,
                      QApplication::palette().color(muted ? QPalette::PlaceholderText : QPalette::WindowText));
     widget->setPalette(palette);
@@ -829,4 +832,25 @@ void ScrobblersPanel::updateNotices()
                                            "submitted to each of them, so any server that relays to another may "
                                            "receive it twice.")
                                 .arg(enabledCompatible));
+}
+
+void ScrobblersPanel::changeEvent(QEvent *event)
+{
+    QWidget::changeEvent(event);
+    if (event->type() == QEvent::PaletteChange
+        || event->type() == QEvent::ApplicationPaletteChange
+        || event->type() == QEvent::StyleChange
+        || event->type() == QEvent::ThemeChange) {
+        const auto refreshMuted = [this]() {
+            for (QWidget *child : findChildren<QWidget *>()) {
+                const QVariant mutedProp = child->property("muzaitenMuted");
+                if (mutedProp.isValid()) {
+                    setMuted(child, mutedProp.toBool());
+                }
+            }
+            update();
+        };
+        refreshMuted();
+        QTimer::singleShot(0, this, refreshMuted);
+    }
 }

@@ -70,6 +70,7 @@ public:
     // When true, the context menu also offers "(don't save to playlist)" queue
     // adds (the queue is mirroring a playlist).
     void setQueueIsPlaylistSourced(bool sourced) { m_queueIsPlaylistSourced = sourced; }
+    void refreshTheme();
 
 signals:
     void personalMenuRequested(class QMenu &menu, const Track &track);

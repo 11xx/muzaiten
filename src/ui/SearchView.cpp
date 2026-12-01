@@ -15,6 +15,7 @@
 #include "ui/TrackMenuSections.h"
 
 #include <QAbstractItemView>
+#include <QApplication>
 #include <QClipboard>
 #include <QEvent>
 #include <QFrame>
@@ -33,6 +34,7 @@
 #include <QShowEvent>
 #include <QSizePolicy>
 #include <QStringList>
+#include <QStyle>
 #include <QThread>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -51,7 +53,7 @@ void setSecondaryTextColor(QLabel *label, const QPalette &source)
 {
     const QColor text = source.color(QPalette::WindowText);
     const QColor background = source.color(QPalette::Window);
-    QPalette muted = label->palette();
+    QPalette muted = source;
     muted.setColor(QPalette::WindowText,
                    QColor((2 * text.red() + background.red()) / 3,
                           (2 * text.green() + background.green()) / 3,
@@ -216,14 +218,39 @@ void SearchView::setupUi()
     updateStatusLabel();
 }
 
+void SearchView::refreshTheme()
+{
+    const auto repolish = [](QWidget *w) {
+        if (w == nullptr) return;
+        if (w->style() != nullptr) {
+            w->style()->unpolish(w);
+            w->style()->polish(w);
+        }
+        w->update();
+    };
+    repolish(this);
+    repolish(m_searchBox);
+    if (m_hiddenLabel) {
+        setSecondaryTextColor(m_hiddenLabel, palette());
+        m_hiddenLabel->update();
+    }
+    if (m_resultList != nullptr) {
+        repolish(m_resultList);
+        repolish(m_resultList->viewport());
+    }
+}
+
 void SearchView::changeEvent(QEvent *event)
 {
     QWidget::changeEvent(event);
     if (event->type() == QEvent::PaletteChange
      || event->type() == QEvent::ApplicationPaletteChange
-     || event->type() == QEvent::StyleChange) {
-        if (m_hiddenLabel) setSecondaryTextColor(m_hiddenLabel, palette());
-        m_resultList->viewport()->update();
+     || event->type() == QEvent::StyleChange
+     || event->type() == QEvent::ThemeChange) {
+        refreshTheme();
+        QTimer::singleShot(0, this, [this]() {
+            refreshTheme();
+        });
     }
 }
 

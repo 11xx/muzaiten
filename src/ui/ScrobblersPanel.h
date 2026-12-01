@@ -85,6 +85,9 @@ public slots:
     void refreshPendingCounts();
     void refreshCredentialStatus(const QString &id = {});
 
+protected:
+    void changeEvent(QEvent *event) override;
+
 private:
     friend class DestinationRow;
 

@@ -30,6 +30,7 @@ public:
 
     // Open the customization dialog; emits settingsChanged() if the user accepts.
     void configure(QWidget *dialogParent);
+    void refreshTheme();
 
 signals:
     void artistRequested(const QString &artistName);

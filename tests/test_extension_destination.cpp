@@ -1887,6 +1887,93 @@ private slots:
         }
     }
 
+    void tabSwitchPreservesActiveExtensionPage()
+    {
+        Fixture fixture;
+        QVERIFY(fixture.install(false));
+        NavigationFixture runtime({}, threaded);
+        QVERIFY(runtime.start());
+        QVERIFY(fixture.storageReady(runtime));
+        QVERIFY(fixture.connectHelper(runtime, amber));
+
+        auto window = runtime.makeWindow();
+        window->resize(1024, 720);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window.get()));
+        QTRY_VERIFY(entry(*window, u"Amber Studio: Orchard catalogue"_s));
+
+        auto *navExtBtn = window->findChild<QToolButton *>(u"navExtensions"_s);
+        auto *navQueueBtn = window->findChild<QToolButton *>(u"navQueue"_s);
+        auto *navLibraryBtn = window->findChild<QToolButton *>(u"navLibrary"_s);
+        QVERIFY(navExtBtn != nullptr);
+        QVERIFY(navQueueBtn != nullptr);
+        QVERIFY(navLibraryBtn != nullptr);
+
+        // First click opens the default destination.
+        navExtBtn->click();
+        QTRY_VERIFY(window->findChild<ExtensionCatalogueView *>() != nullptr);
+        auto *view = window->findChild<ExtensionCatalogueView *>();
+        QTRY_VERIFY(results(view) && results(view)->count() > 0);
+        const int initialBrowseCount = fixture.traffic(amber).count(u"page:orchard"_s);
+        QVERIFY(initialBrowseCount >= 1);
+
+        // Open an item detail page inside the extension.
+        const auto firstItem = view->m_items.first();
+        view->requestDetail(firstItem);
+        QTRY_VERIFY(view->m_stack->currentWidget() == view->m_detail && view->m_detailRoot.has_value());
+        const QString detailTrafficTag = u"detail:"_s + firstItem.source.ref.key;
+        const int detailCountBeforeSwitch = fixture.traffic(amber).count(detailTrafficTag);
+        QCOMPARE(detailCountBeforeSwitch, 1);
+
+        // Switch away to Queue and back via the extension tab button: detail page stays active without refetching.
+        navQueueBtn->click();
+        QTRY_VERIFY(!view->isVisible());
+        navExtBtn->click();
+        QTRY_VERIFY(view->isVisible());
+        QCOMPARE(view->m_stack->currentWidget(), view->m_detail);
+        QVERIFY(view->m_detailRoot.has_value());
+        QCOMPARE(view->m_detailRoot->source.ref.key, firstItem.source.ref.key);
+        QCOMPARE(fixture.traffic(amber).count(detailTrafficTag), detailCountBeforeSwitch);
+        QCOMPARE(fixture.traffic(amber).count(u"page:orchard"_s), initialBrowseCount);
+
+        // Switching to Library and back also preserves the active detail page.
+        navLibraryBtn->click();
+        QTRY_VERIFY(!view->isVisible());
+        navExtBtn->click();
+        QTRY_VERIFY(view->isVisible());
+        QCOMPARE(view->m_stack->currentWidget(), view->m_detail);
+        QCOMPARE(fixture.traffic(amber).count(detailTrafficTag), detailCountBeforeSwitch);
+
+        // Clicking Back returns to browse, then searching and switching tabs preserves the search results and scroll.
+        press(button(view, u"Back"_s), Qt::Key_Space);
+        QTRY_VERIFY(view->m_stack->currentWidget() == view->m_page);
+        search(view, u"limit"_s);
+        QTRY_VERIFY(fixture.traffic(amber).count(u"page:limit"_s) == 1 && results(view) && results(view)->count() > 0);
+        const int searchScrollTarget = 120;
+        if (view->m_pageScroll && view->m_pageScroll->verticalScrollBar()->maximum() >= searchScrollTarget) {
+            view->m_pageScroll->verticalScrollBar()->setValue(searchScrollTarget);
+        }
+        const int savedScroll = view->m_pageScroll ? view->m_pageScroll->verticalScrollBar()->value() : 0;
+
+        navQueueBtn->click();
+        QTRY_VERIFY(!view->isVisible());
+        navExtBtn->click();
+        QTRY_VERIFY(view->isVisible());
+        QCOMPARE(view->m_stack->currentWidget(), view->m_page);
+        QVERIFY(std::holds_alternative<ExtensionCatalogue::Search>(view->m_pageQuery));
+        QCOMPARE(std::get<ExtensionCatalogue::Search>(view->m_pageQuery).query, u"limit"_s);
+        QCOMPARE(fixture.traffic(amber).count(u"page:limit"_s), 1);
+        if (view->m_pageScroll) {
+            QCOMPARE(view->m_pageScroll->verticalScrollBar()->value(), savedScroll);
+        }
+
+        // Choosing an explicit destination from the menu still navigates directly to that destination.
+        choose(*window, u"Amber Studio: Standard catalogue"_s);
+        QTRY_VERIFY(fixture.traffic(amber).count(u"page:fallback"_s) == 1);
+        QVERIFY(std::holds_alternative<ExtensionCatalogue::Browse>(view->m_pageQuery));
+        QCOMPARE(std::get<ExtensionCatalogue::Browse>(view->m_pageQuery).destination, u"fallback"_s);
+    }
+
     // Manual qualification uses the production idle timeout.
     void idleReopen()
     {

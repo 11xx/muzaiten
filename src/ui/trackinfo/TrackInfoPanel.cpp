@@ -5,6 +5,7 @@
 #include "ui/trackinfo/TrackInfoSettingsDialog.h"
 
 #include <QAction>
+#include <QApplication>
 #include <QClipboard>
 #include <QColor>
 #include <QDir>
@@ -24,6 +25,7 @@
 #include <QPointer>
 #include <QResizeEvent>
 #include <QShowEvent>
+#include <QStyle>
 #include <QTimer>
 #include <QVBoxLayout>
 
@@ -142,7 +144,10 @@ protected:
         } else if (event->type() == QEvent::ParentChange) {
             syncWindowWatcher();
             updateScrollTimer();
-        } else if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange || event->type() == QEvent::StyleChange) {
+        } else if (event->type() == QEvent::PaletteChange
+                   || event->type() == QEvent::ApplicationPaletteChange
+                   || event->type() == QEvent::StyleChange
+                   || event->type() == QEvent::ThemeChange) {
             update();
         }
     }
@@ -675,12 +680,30 @@ void TrackInfoPanel::restyleTrackInfoLabels()
         styled.setPointSize(std::max(6, baseFont.pointSize() + label->property("muzaitenSizeDelta").toInt()));
         label->setFont(styled);
     }
-    QPalette emptyPalette = palette();
+    QPalette emptyPalette = QApplication::palette(m_noTrackLabel);
     QColor emptyColor = emptyPalette.color(QPalette::Text);
     emptyColor.setAlphaF(0.75);
     emptyPalette.setColor(QPalette::WindowText, emptyColor);
     emptyPalette.setColor(QPalette::Text, emptyColor);
     m_noTrackLabel->setPalette(emptyPalette);
+}
+
+void TrackInfoPanel::refreshTheme()
+{
+    if (style() != nullptr) {
+        style()->unpolish(this);
+        style()->polish(this);
+    }
+    restyleTrackInfoLabels();
+    updateTrackInfoLabels();
+    for (QWidget *label : {m_trackInfoTitle, m_trackInfoArtist, m_trackInfoAlbum,
+                           m_trackInfoYear, m_trackInfoProperties, m_trackInfoFile,
+                           static_cast<QWidget *>(m_noTrackLabel)}) {
+        if (label != nullptr) {
+            label->update();
+        }
+    }
+    update();
 }
 
 QWidget *TrackInfoPanel::trackInfoLabelFromSender() const
@@ -691,10 +714,12 @@ QWidget *TrackInfoPanel::trackInfoLabelFromSender() const
 void TrackInfoPanel::changeEvent(QEvent *event)
 {
     QFrame::changeEvent(event);
-    if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange || event->type() == QEvent::StyleChange || event->type() == QEvent::FontChange) {
-        restyleTrackInfoLabels();
-        updateTrackInfoLabels();
-        update();
+    if (event->type() == QEvent::PaletteChange
+        || event->type() == QEvent::ApplicationPaletteChange
+        || event->type() == QEvent::StyleChange
+        || event->type() == QEvent::ThemeChange
+        || event->type() == QEvent::FontChange) {
+        refreshTheme();
     }
 }
 

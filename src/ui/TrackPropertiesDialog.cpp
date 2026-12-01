@@ -3,12 +3,15 @@
 #include "core/MediaRef.h"
 #include "core/Rating.h"
 
+#include <QApplication>
 #include <QDateTime>
 #include <QDialogButtonBox>
+#include <QEvent>
 #include <QFileInfo>
 #include <QLocale>
 #include <QPalette>
 #include <QTextBrowser>
+#include <QTimer>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -131,7 +134,7 @@ void TrackPropertiesDialog::setExtraSection(const QString &title,
 void TrackPropertiesDialog::rebuild()
 {
     const Track &t = m_track;
-    const QPalette pal = m_view->palette();
+    const QPalette pal = QApplication::palette(m_view);
     const QString textColor = pal.color(QPalette::Text).name();
     const QString labelColor = pal.color(QPalette::Disabled, QPalette::Text).name();
     const QString baseColor = pal.color(QPalette::Base).name();
@@ -230,4 +233,18 @@ void TrackPropertiesDialog::rebuild()
 
     html += QStringLiteral("</div>");
     m_view->setHtml(html);
+}
+
+void TrackPropertiesDialog::changeEvent(QEvent *event)
+{
+    QDialog::changeEvent(event);
+    if (event->type() == QEvent::PaletteChange
+        || event->type() == QEvent::ApplicationPaletteChange
+        || event->type() == QEvent::StyleChange
+        || event->type() == QEvent::ThemeChange) {
+        rebuild();
+        QTimer::singleShot(0, this, [this]() {
+            rebuild();
+        });
+    }
 }

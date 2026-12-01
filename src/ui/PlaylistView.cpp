@@ -424,10 +424,12 @@ public:
         opt.text.clear();
 
         if (index.data(PlaylistSpacerRole).toBool()) {
+            painter->fillRect(opt.rect, opt.palette.color(QPalette::Base));
             return;
         }
 
         if (index.data(PlaylistSeparatorRole).toBool()) {
+            painter->fillRect(opt.rect, opt.palette.color(QPalette::Base));
             const QRect lineRect = option.rect.adjusted(8, 0, -8, 0);
             const int centerY = lineRect.center().y();
             const QString label = index.data(PlaylistNameRole).toString();
@@ -464,6 +466,8 @@ public:
             painter->fillRect(opt.rect, hover);
         } else if (index.row() % 2 == 1) {
             painter->fillRect(opt.rect, opt.palette.color(QPalette::AlternateBase));
+        } else {
+            painter->fillRect(opt.rect, opt.palette.color(QPalette::Base));
         }
 
         const QRect textRect = option.rect.adjusted(6, 0, -6, 0);
@@ -4356,21 +4360,51 @@ bool PlaylistView::eventFilter(QObject *watched, QEvent *event)
     return QWidget::eventFilter(watched, event);
 }
 
+void PlaylistView::refreshTheme()
+{
+    if (m_refreshingTheme) {
+        return;
+    }
+    m_refreshingTheme = true;
+    const auto repolish = [](QWidget *w) {
+        if (w == nullptr) return;
+        if (w->style() != nullptr) {
+            w->style()->unpolish(w);
+            w->style()->polish(w);
+        }
+        w->update();
+    };
+    restylePanelBorders(true);
+    repolish(this);
+    repolish(m_header);
+    repolish(m_splitter);
+    repolish(m_playlistList);
+    if (m_playlistList != nullptr) {
+        repolish(m_playlistList->viewport());
+    }
+    repolish(m_search);
+    repolish(m_dropHint);
+    if (m_itemTable != nullptr) {
+        m_itemTable->refreshTheme();
+        applyHeaderViewStyle(m_itemTable->horizontalHeader(), kTableHeaderStyle, true);
+        m_itemTable->viewport()->update();
+        m_itemTable->horizontalHeader()->viewport()->update();
+    }
+    m_refreshingTheme = false;
+}
+
 void PlaylistView::changeEvent(QEvent *event)
 {
     QWidget::changeEvent(event);
-    if (event->type() == QEvent::PaletteChange
-        || event->type() == QEvent::ApplicationPaletteChange
-        || event->type() == QEvent::StyleChange) {
-        restylePanelBorders();
-        if (m_playlistList != nullptr) {
-            m_playlistList->viewport()->update();
-        }
-        if (m_itemTable != nullptr) {
-            applyHeaderViewStyle(m_itemTable->horizontalHeader(), kTableHeaderStyle);
-            m_itemTable->viewport()->update();
-            m_itemTable->horizontalHeader()->viewport()->update();
-        }
+    if (!m_refreshingTheme
+        && (event->type() == QEvent::PaletteChange
+            || event->type() == QEvent::ApplicationPaletteChange
+            || event->type() == QEvent::StyleChange
+            || event->type() == QEvent::ThemeChange)) {
+        refreshTheme();
+        QTimer::singleShot(0, this, [this]() {
+            refreshTheme();
+        });
     }
 }
 
@@ -4473,20 +4507,21 @@ void PlaylistView::resizeEvent(QResizeEvent *event)
     }
 }
 
-void PlaylistView::restylePanelBorders()
+void PlaylistView::restylePanelBorders(bool force)
 {
     if (m_splitter != nullptr) {
         applyPanelBorderStyleSheet(m_splitter,
                                    QStringLiteral("QSplitter#PlaylistFrame"),
-                                   panelAllBorders());
+                                   panelAllBorders(),
+                                   {},
+                                   force);
     }
     if (m_playlistList != nullptr) {
-        const QString style = panelBorderStyleSheet(QStringLiteral("QListWidget#PlaylistList"),
-                                                    panelRightBorder(),
-                                                    m_playlistList);
-        if (m_playlistList->styleSheet() != style) {
-            m_playlistList->setStyleSheet(style);
-        }
+        applyPanelBorderStyleSheet(m_playlistList,
+                                   QStringLiteral("QListWidget#PlaylistList"),
+                                   panelRightBorder(),
+                                   QStringLiteral(" background: palette(base);"),
+                                   force);
     }
     if (m_itemTable != nullptr) {
         m_itemTable->setPanelBorders(panelNoBorders());

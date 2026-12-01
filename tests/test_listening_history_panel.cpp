@@ -101,6 +101,7 @@ private slots:
     void theEntryUnderTheCursorIsWashedInTheHighlight();
     void rolledBackBridgedClearAndQueueSelectedRestoresBoth();
     void rolledBackBridgedMultiDestinationClearRollsBackAllOnFailure();
+    void themeSwitchRefreshesHistoryTablePalette();
 
 private:
     std::unique_ptr<QTemporaryDir> m_dir;
@@ -581,6 +582,46 @@ void ListeningHistoryPanelTest::rolledBackBridgedMultiDestinationClearRollsBackA
     QVERIFY(execDelivery(QStringLiteral("DROP TRIGGER reject_panel_lb_clear")));
     button(&panel, QStringLiteral("Clear backlog"))->click();
     QTRY_VERIFY(summaryText(&panel).contains(QStringLiteral("0 pending, 1 sent")));
+}
+
+void ListeningHistoryPanelTest::themeSwitchRefreshesHistoryTablePalette()
+{
+    const QPalette savedPalette = QApplication::palette();
+    const auto restorePalette = qScopeGuard([&savedPalette]() {
+        QApplication::setPalette(savedPalette);
+    });
+
+    QPalette darkPalette = savedPalette;
+    darkPalette.setColor(QPalette::Window, QColor(28, 30, 34));
+    darkPalette.setColor(QPalette::Base, QColor(22, 24, 28));
+    darkPalette.setColor(QPalette::AlternateBase, QColor(32, 35, 40));
+    darkPalette.setColor(QPalette::Text, QColor(235, 238, 242));
+    darkPalette.setColor(QPalette::WindowText, QColor(235, 238, 242));
+    darkPalette.setColor(QPalette::Highlight, QColor(62, 132, 224));
+    QApplication::setPalette(darkPalette);
+
+    auto panel = makePanel();
+    QVERIFY(panel != nullptr);
+    auto *view = panel->findChild<QTableView *>();
+    QVERIFY(view != nullptr);
+    QCOMPARE(view->palette().color(QPalette::Base), darkPalette.color(QPalette::Base));
+
+    QPalette lightPalette = savedPalette;
+    lightPalette.setColor(QPalette::Window, QColor(244, 245, 247));
+    lightPalette.setColor(QPalette::Base, QColor(255, 255, 255));
+    lightPalette.setColor(QPalette::AlternateBase, QColor(240, 242, 245));
+    lightPalette.setColor(QPalette::Text, QColor(24, 26, 30));
+    lightPalette.setColor(QPalette::WindowText, QColor(24, 26, 30));
+    lightPalette.setColor(QPalette::Highlight, QColor(42, 114, 214));
+    QApplication::setPalette(lightPalette);
+    QEvent themeEvt(QEvent::ThemeChange);
+    QApplication::sendEvent(panel.get(), &themeEvt);
+    QCoreApplication::processEvents();
+
+    QCOMPARE(view->palette().color(QPalette::Base), lightPalette.color(QPalette::Base));
+    QCOMPARE(view->palette().color(QPalette::Text), lightPalette.color(QPalette::Text));
+    QCOMPARE(view->palette().color(QPalette::Inactive, QPalette::Highlight),
+             lightPalette.color(QPalette::Active, QPalette::Highlight));
 }
 
 // The menus take their hover treatment from the application style, installed

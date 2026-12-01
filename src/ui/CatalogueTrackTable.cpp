@@ -1018,3 +1018,26 @@ void CatalogueTrackTable::scheduleRelayout()
         if (m_columnLayout) m_columnLayout->relayout();
     });
 }
+
+void CatalogueTrackTable::refreshTheme()
+{
+    NavigableTableView::refreshTheme();
+    applyHeaderViewStyle(horizontalHeader(), kTableHeaderStyle, true);
+    viewport()->update();
+    horizontalHeader()->viewport()->update();
+}
+
+void CatalogueTrackTable::changeEvent(QEvent *event)
+{
+    NavigableTableView::changeEvent(event);
+    if (event->type() == QEvent::PaletteChange
+        || event->type() == QEvent::ApplicationPaletteChange
+        || event->type() == QEvent::StyleChange
+        || event->type() == QEvent::ThemeChange) {
+        const bool force = event->type() == QEvent::ApplicationPaletteChange
+            || event->type() == QEvent::ThemeChange;
+        applyHeaderViewStyle(horizontalHeader(), kTableHeaderStyle, force);
+        viewport()->update();
+        horizontalHeader()->viewport()->update();
+    }
+}

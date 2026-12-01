@@ -4,9 +4,12 @@
 #include "ui/ScrobblersPanel.h"
 
 #include <QDialogButtonBox>
+#include <QEvent>
 #include <QPushButton>
+#include <QStyle>
 #include <QTabBar>
 #include <QTabWidget>
+#include <QTimer>
 #include <QVBoxLayout>
 
 ScrobblingDialog::ScrobblingDialog(ScrobblersPanel *scrobblers, ListeningHistoryPanel *history, QWidget *parent)
@@ -21,12 +24,7 @@ ScrobblingDialog::ScrobblingDialog(ScrobblersPanel *scrobblers, ListeningHistory
     // as a container the panels are not in. Every colour is still the palette's,
     // so the strip follows the active theme even though it is not drawn by it.
     m_tabs->setDocumentMode(true);
-    m_tabs->tabBar()->setStyleSheet(QStringLiteral(
-        "QTabBar::tab{border:none;border-radius:0;padding:4px 14px;margin:0;"
-        "background:transparent;color:palette(window-text);}"
-        "QTabBar::tab:hover{background:palette(alternate-base);}"
-        "QTabBar::tab:selected{border-bottom:2px solid palette(highlight);"
-        "color:palette(window-text);}"));
+    applyTabBarStyle();
     m_tabs->addTab(scrobblers, QStringLiteral("Scrobblers"));
     m_tabs->addTab(history, QStringLiteral("Listening history"));
 
@@ -60,4 +58,41 @@ ScrobblingDialog::ScrobblingDialog(ScrobblersPanel *scrobblers, ListeningHistory
 void ScrobblingDialog::showTab(Tab tab)
 {
     m_tabs->setCurrentIndex(tab == Tab::Scrobblers ? 0 : 1);
+}
+
+void ScrobblingDialog::applyTabBarStyle()
+{
+    if (m_tabs == nullptr || m_tabs->tabBar() == nullptr || m_refreshingTheme) {
+        return;
+    }
+    m_refreshingTheme = true;
+    QTabBar *bar = m_tabs->tabBar();
+    bar->setStyleSheet(QString());
+    bar->setStyleSheet(QStringLiteral(
+        "QTabBar::tab{border:none;border-radius:0;padding:4px 14px;margin:0;"
+        "background:transparent;color:palette(window-text);}"
+        "QTabBar::tab:hover{background:palette(alternate-base);}"
+        "QTabBar::tab:selected{border-bottom:2px solid palette(highlight);"
+        "color:palette(window-text);}"));
+    if (bar->style() != nullptr) {
+        bar->style()->unpolish(bar);
+        bar->style()->polish(bar);
+    }
+    bar->update();
+    m_refreshingTheme = false;
+}
+
+void ScrobblingDialog::changeEvent(QEvent *event)
+{
+    QDialog::changeEvent(event);
+    if (!m_refreshingTheme
+        && (event->type() == QEvent::PaletteChange
+            || event->type() == QEvent::ApplicationPaletteChange
+            || event->type() == QEvent::StyleChange
+            || event->type() == QEvent::ThemeChange)) {
+        applyTabBarStyle();
+        QTimer::singleShot(0, this, [this]() {
+            applyTabBarStyle();
+        });
+    }
 }

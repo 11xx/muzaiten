@@ -65,6 +65,7 @@
 #include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListWidget>
 #include <QLayout>
 #include <QProgressBar>
 #include <QLocalSocket>
@@ -3957,6 +3958,100 @@ private slots:
         QCOMPARE(window.m_mainView, MainView::LibraryFileExplorer);
         window.triggerNavigationAction(QString::fromLatin1(NavigationAction::OpenQueue));
         QCOMPARE(window.m_mainView, MainView::Queue);
+    }
+
+    void themeSwitchUpdatesPlaylistSidebarAndFaces()
+    {
+        const QPalette savedPalette = QApplication::palette();
+        const auto restorePalette = qScopeGuard([&savedPalette]() {
+            QApplication::setPalette(savedPalette);
+        });
+
+        auto makePalette = [&savedPalette](bool dark) {
+            QPalette p = savedPalette;
+            if (dark) {
+                p.setColor(QPalette::Window, QColor(28, 30, 34));
+                p.setColor(QPalette::Base, QColor(22, 24, 28));
+                p.setColor(QPalette::AlternateBase, QColor(32, 35, 40));
+                p.setColor(QPalette::Button, QColor(38, 41, 47));
+                p.setColor(QPalette::Mid, QColor(68, 72, 80));
+                p.setColor(QPalette::Text, QColor(235, 238, 242));
+                p.setColor(QPalette::WindowText, QColor(235, 238, 242));
+                p.setColor(QPalette::Highlight, QColor(62, 132, 224));
+                p.setColor(QPalette::HighlightedText, QColor(255, 255, 255));
+            } else {
+                p.setColor(QPalette::Window, QColor(244, 245, 247));
+                p.setColor(QPalette::Base, QColor(255, 255, 255));
+                p.setColor(QPalette::AlternateBase, QColor(240, 242, 245));
+                p.setColor(QPalette::Button, QColor(236, 238, 242));
+                p.setColor(QPalette::Mid, QColor(196, 200, 208));
+                p.setColor(QPalette::Text, QColor(24, 26, 30));
+                p.setColor(QPalette::WindowText, QColor(24, 26, 30));
+                p.setColor(QPalette::Highlight, QColor(42, 114, 214));
+                p.setColor(QPalette::HighlightedText, QColor(255, 255, 255));
+            }
+            return p;
+        };
+
+        QApplication::setPalette(makePalette(true));
+
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
+        window.resize(1100, 720);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+        // Instantiate all main faces so live theme switching exercises every one.
+        window.switchMainView(MainView::Queue);
+        window.switchMainView(MainView::LibraryFileExplorer);
+        window.switchMainView(MainView::Search);
+        window.switchMainView(MainView::Playlist);
+        QCoreApplication::processEvents();
+
+        auto *playlistView = window.m_playlistView;
+        QVERIFY(playlistView != nullptr);
+        auto *playlistList = playlistView->findChild<QListWidget *>(QStringLiteral("PlaylistList"));
+        QVERIFY(playlistList != nullptr);
+        QVERIFY(playlistList->styleSheet().contains(QStringLiteral("background: palette(base)")));
+        const QString darkCss = playlistList->styleSheet();
+        const QImage darkGrab = playlistList->viewport()->grab().toImage();
+        QVERIFY(!darkGrab.isNull());
+        const QColor darkBg = darkGrab.pixelColor(darkGrab.width() / 2, std::max(0, darkGrab.height() - 4));
+        QVERIFY2(darkBg.lightness() < 100,
+                 qPrintable(QStringLiteral("Expected dark playlist sidebar pixel, got %1").arg(darkBg.name())));
+
+        // Switch live to light theme and deliver ThemeChange to MainWindow.
+        QApplication::setPalette(makePalette(false));
+        QEvent themeEvt(QEvent::ThemeChange);
+        QApplication::sendEvent(&window, &themeEvt);
+        QCoreApplication::processEvents();
+        QTest::qWait(20);
+
+        const QString lightCss = playlistList->styleSheet();
+        QVERIFY(lightCss.contains(QStringLiteral("background: palette(base)")));
+        QVERIFY(lightCss != darkCss);
+        const QImage lightGrab = playlistList->viewport()->grab().toImage();
+        QVERIFY(!lightGrab.isNull());
+        const QColor lightBg = lightGrab.pixelColor(lightGrab.width() / 2, std::max(0, lightGrab.height() - 4));
+        QVERIFY2(lightBg.lightness() > 180,
+                 qPrintable(QStringLiteral("Expected light playlist sidebar pixel, got %1").arg(lightBg.name())));
+
+        // Switch back to dark theme and confirm the sidebar flips back cleanly.
+        QApplication::setPalette(makePalette(true));
+        QEvent themeEvtBack(QEvent::ThemeChange);
+        QApplication::sendEvent(&window, &themeEvtBack);
+        QCoreApplication::processEvents();
+        QTest::qWait(20);
+
+        QCOMPARE(playlistList->styleSheet(), darkCss);
+        const QImage darkAgainGrab = playlistList->viewport()->grab().toImage();
+        const QColor darkAgainBg = darkAgainGrab.pixelColor(darkAgainGrab.width() / 2,
+                                                            std::max(0, darkAgainGrab.height() - 4));
+        QVERIFY2(darkAgainBg.lightness() < 100,
+                 qPrintable(QStringLiteral("Expected dark playlist sidebar pixel after toggle back, got %1")
+                                .arg(darkAgainBg.name())));
     }
 
 private:

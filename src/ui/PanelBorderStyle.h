@@ -79,7 +79,9 @@ inline constexpr PanelBorderEdges panelAllBorders(int width = 1)
 // background — i.e. the line the eye actually reads as "the separator".
 inline QColor panelSeparatorColor(const QWidget *widget)
 {
-    const QPalette palette = widget != nullptr ? widget->palette() : QApplication::palette();
+    const QPalette palette = widget != nullptr
+        ? (widget->testAttribute(Qt::WA_SetPalette) ? widget->palette() : QApplication::palette(widget))
+        : QApplication::palette();
     const QColor background = palette.color(QPalette::Window);
     const QString styleName = QApplication::style() != nullptr ? QApplication::style()->objectName() : QString();
     struct CacheKey {

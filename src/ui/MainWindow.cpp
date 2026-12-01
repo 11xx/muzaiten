@@ -1680,14 +1680,22 @@ void MainWindow::changeEvent(QEvent *event)
         || event->type() == QEvent::ApplicationPaletteChange
         || event->type() == QEvent::StyleChange
         || event->type() == QEvent::ThemeChange) {
-        const auto refreshLibraryTheme = [this]() {
+        const auto refreshTheme = [this]() {
             restylePanelBorders(true);
             if (m_artistSidebar != nullptr) m_artistSidebar->refreshTheme();
             if (m_albumGrid != nullptr) m_albumGrid->refreshTheme();
+            if (m_trackTable != nullptr) m_trackTable->refreshTheme();
             if (m_musicExplorerView != nullptr) m_musicExplorerView->refreshTheme();
+            if (m_rightSidebar != nullptr) m_rightSidebar->refreshTheme();
+            if (m_queueScreen != nullptr) m_queueScreen->refreshTheme();
+            if (m_playlistView != nullptr) m_playlistView->refreshTheme();
+            if (m_libraryFileExplorer != nullptr) m_libraryFileExplorer->refreshTheme();
+            if (m_freeRoamFileExplorer != nullptr) m_freeRoamFileExplorer->refreshTheme();
+            if (m_searchView != nullptr) m_searchView->refreshTheme();
+            if (m_catalogueView != nullptr) m_catalogueView->refreshTheme();
         };
-        refreshLibraryTheme();
-        QTimer::singleShot(0, this, refreshLibraryTheme);
+        refreshTheme();
+        QTimer::singleShot(0, this, refreshTheme);
         if (m_playerBar != nullptr) {
             m_playerBar->scheduleThemeRefresh();
             if (m_navBar) m_navBar->scheduleThemeRefresh();
@@ -2480,13 +2488,21 @@ void MainWindow::triggerNavigationAction(const QString &actionId)
         return;
     }
     if (actionId == QLatin1String(OpenExtensions)) {
+        const QString preferredId = m_catalogueView ? m_catalogueView->activeExtensionId() : QString();
+        const ExtensionStatus *chosen = nullptr;
         for (const auto &ext : m_extensions) {
             if (extensionCanInvokeActions(ext.state)
                 && ext.granted.contains(ExtensionCatalogue::capability)
                 && !ext.destinations.isEmpty()) {
-                openCatalogue(ext.id, ext.destinations.first().id);
-                return;
+                if (!preferredId.isEmpty() && ext.id == preferredId) {
+                    chosen = &ext;
+                    break;
+                }
+                if (!chosen) chosen = &ext;
             }
+        }
+        if (chosen) {
+            openCatalogue(chosen->id, QString());
         }
         return;
     }
@@ -2496,7 +2512,7 @@ void MainWindow::triggerNavigationAction(const QString &actionId)
                 && extensionCanInvokeActions(ext.state)
                 && ext.granted.contains(ExtensionCatalogue::capability)
                 && !ext.destinations.isEmpty()) {
-                openCatalogue(ext.id, ext.destinations.first().id);
+                openCatalogue(ext.id, QString());
                 return;
             }
         }
@@ -3515,11 +3531,18 @@ void MainWindow::openCatalogue(const QString &extensionId, const QString &destin
 {
     const auto extension = std::ranges::find(m_extensions, extensionId, &ExtensionStatus::id);
     if (extension == m_extensions.end() || !extensionCanInvokeActions(extension->state)
-        || !extension->granted.contains(ExtensionCatalogue::capability)) return;
-    const auto destination = std::ranges::find(extension->destinations, destinationId, &ExtensionDestination::id);
-    if (destination == extension->destinations.end()) return;
+        || !extension->granted.contains(ExtensionCatalogue::capability)
+        || extension->destinations.isEmpty()) {
+        return;
+    }
+    const bool resumeRequested = destinationId.isEmpty();
+    ExtensionDestination destCopy = extension->destinations.first();
+    if (!resumeRequested) {
+        const auto destination = std::ranges::find(extension->destinations, destinationId, &ExtensionDestination::id);
+        if (destination == extension->destinations.end()) return;
+        destCopy = *destination;
+    }
     const ExtensionStatus extCopy = *extension;
-    const ExtensionDestination destCopy = *destination;
     ensureCatalogueView();
     if (m_mainView != MainView::ExtensionCatalogue) {
         m_preCatalogueView = m_mainView;
@@ -3531,7 +3554,11 @@ void MainWindow::openCatalogue(const QString &extensionId, const QString &destin
     }
     if (m_navBar) m_navBar->setExtensions(m_extensions, extCopy.id);
     m_catalogueView->setExtensions(m_extensions);
-    m_catalogueView->open(extCopy, destCopy);
+    if (resumeRequested) {
+        m_catalogueView->resumeOrOpen(extCopy, destCopy);
+    } else {
+        m_catalogueView->open(extCopy, destCopy);
+    }
 }
 
 void MainWindow::openExtensionItemDetail(const QString &extensionId, ExtensionCatalogue::SubjectKind kind,

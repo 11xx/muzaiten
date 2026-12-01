@@ -10,6 +10,7 @@
 #include "runtime/CoreClient.h"
 
 #include <QAction>
+#include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QCoreApplication>
@@ -529,14 +530,18 @@ void ExtensionsDialog::changeEvent(QEvent *event)
 {
     QDialog::changeEvent(event);
     if (event->type() == QEvent::PaletteChange || event->type() == QEvent::StyleChange
-        || event->type() == QEvent::ApplicationPaletteChange) {
+        || event->type() == QEvent::ApplicationPaletteChange
+        || event->type() == QEvent::ThemeChange) {
         applyTheme();
+        QTimer::singleShot(0, this, [this]() {
+            applyTheme();
+        });
     }
 }
 
 void ExtensionsDialog::applyTheme()
 {
-    const QPalette pal = palette();
+    const QPalette pal = QApplication::palette(this);
     const QColor sep = panelSeparatorColor(this);
     const QColor text = pal.color(QPalette::WindowText);
     QColor muted = text;

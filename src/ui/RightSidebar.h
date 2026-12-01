@@ -64,6 +64,7 @@ public:
     void activateCurrentQueueTrack();
     void setQueueIsPlaylistSourced(bool sourced);
     void setRadioActive(bool active);
+    void refreshTheme();
     QVector<Search::MatchDocument> queueSearchDocuments() const;
 
 signals:

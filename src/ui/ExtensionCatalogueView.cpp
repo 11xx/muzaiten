@@ -168,7 +168,7 @@ protected:
         p.setRenderHint(QPainter::TextAntialiasing, true);
         const QRect cr = contentsRect();
 
-        QColor textCol = palette().color(QPalette::WindowText);
+        QColor textCol = QApplication::palette(this).color(QPalette::WindowText);
         textCol.setAlphaF(static_cast<float>(textCol.alphaF() * m_textAlpha));
         QColor dotCol = textCol;
         dotCol.setAlphaF(static_cast<float>(textCol.alphaF() * m_dotAlphaFactor));
@@ -456,7 +456,8 @@ public:
         if (count > 0) {
             auto *countLbl = makeLabel(QString::number(count), false, 0.88);
             countLbl->setWordWrap(false);
-            QColor muted = palette().color(QPalette::WindowText);
+            countLbl->setProperty("catalogueMutedAlpha", 0.55);
+            QColor muted = QApplication::palette(countLbl).color(QPalette::WindowText);
             muted.setAlphaF(0.55f);
             countLbl->setStyleSheet(QStringLiteral("QLabel { color: %1; }").arg(muted.name(QColor::HexArgb)));
             row->addWidget(countLbl);
@@ -521,7 +522,7 @@ public:
         const bool selected = option.state.testFlag(QStyle::State_Selected);
         const bool active = option.state.testFlag(QStyle::State_Active);
         const bool playable = index.data(RolePlayable).toBool();
-        const QPalette &pal = option.palette;
+        const QPalette pal = option.widget ? QApplication::palette(option.widget) : option.palette;
         const QColor textCol = SelectionColors::tableSelectedText(pal);
         QColor mutedCol = textCol;
         mutedCol.setAlphaF(0.66f);
@@ -1389,11 +1390,11 @@ void ExtensionCatalogueView::clearAllCachedTabs()
     m_tabCache.clear();
 }
 
-void ExtensionCatalogueView::saveCurrentTabToCache()
+bool ExtensionCatalogueView::saveCurrentTabToCache()
 {
-    if (m_route.isNull() || !m_ready || m_opening || m_pageLoading || m_pageAppending || !m_hasRenderedPage) return;
-    if (!std::holds_alternative<Browse>(m_pageQuery)) return;
-    if (m_lastPage.items.isEmpty()) return;
+    if (m_route.isNull() || !m_ready || m_opening || m_pageLoading || m_pageAppending || !m_hasRenderedPage) return false;
+    if (!std::holds_alternative<Browse>(m_pageQuery)) return false;
+    if (m_lastPage.items.isEmpty()) return false;
 
     pruneExpiredCachedTabs();
     const QString key = tabCacheKey(m_extension, m_destination);
@@ -1426,6 +1427,7 @@ void ExtensionCatalogueView::saveCurrentTabToCache()
         const auto oldest = m_tabCache.takeFirst();
         if (m_client && !oldest.route.isNull()) m_client->closeCatalogue(oldest.route);
     }
+    return true;
 }
 
 void ExtensionCatalogueView::closeActiveRoute()
@@ -1437,31 +1439,49 @@ void ExtensionCatalogueView::closeActiveRoute()
     m_opening = false;
     m_pageLoading = false;
     m_pageAppending = false;
+    m_detailLoading = false;
     clearPage();
     clearDetail();
     m_stack->setCurrentWidget(m_page);
 }
 
+void ExtensionCatalogueView::refreshTheme()
+{
+    applyTheme();
+}
+
 void ExtensionCatalogueView::changeEvent(QEvent *event)
 {
     QWidget::changeEvent(event);
-    if (event->type() == QEvent::PaletteChange || event->type() == QEvent::StyleChange
-        || event->type() == QEvent::ApplicationPaletteChange) {
+    if (!m_refreshingTheme
+        && (event->type() == QEvent::PaletteChange
+            || event->type() == QEvent::StyleChange
+            || event->type() == QEvent::ApplicationPaletteChange
+            || event->type() == QEvent::ThemeChange)) {
         applyTheme();
+        QTimer::singleShot(0, this, [this]() {
+            applyTheme();
+        });
     }
 }
 
 void ExtensionCatalogueView::applyTheme()
 {
-    const QPalette pal = palette();
+    if (m_refreshingTheme) return;
+    m_refreshingTheme = true;
+
+    const QPalette pal = QApplication::palette(this);
     const QColor sep = panelSeparatorColor(this);
     m_separatorColor = sep;
     const QColor text = pal.color(QPalette::WindowText);
     QColor muted = text;
     muted.setAlphaF(0.68f);
     const QColor accent = pal.color(QPalette::Highlight);
+    const QColor highlightedText = pal.color(QPalette::HighlightedText);
     QColor hoverBg = text;
     hoverBg.setAlphaF(0.07f);
+    QColor outlineHoverBg = text;
+    outlineHoverBg.setAlphaF(0.08f);
     QColor activeBg = accent;
     activeBg.setAlphaF(0.15f);
 
@@ -1478,6 +1498,72 @@ void ExtensionCatalogueView::applyTheme()
 
     m_pageStatus->setStyleSheet(QStringLiteral("QLabel { color: %1; }").arg(muted.name(QColor::HexArgb)));
     m_detailStatus->setStyleSheet(QStringLiteral("QLabel { color: %1; }").arg(muted.name(QColor::HexArgb)));
+
+    const auto repolish = [](QWidget *w) {
+        if (w == nullptr) return;
+        if (w->style() != nullptr) {
+            w->style()->unpolish(w);
+            w->style()->polish(w);
+        }
+        w->update();
+    };
+    repolish(this);
+    repolish(m_headerBar);
+    repolish(m_overflowBtn);
+    repolish(m_pageScroll);
+    if (m_pageScroll) repolish(m_pageScroll->viewport());
+    repolish(m_detailScroll);
+    if (m_detailScroll) repolish(m_detailScroll->viewport());
+
+    const QString primaryBtnCss = QStringLiteral(
+        "QPushButton { background: %1; color: %2; border: none; border-radius: 5px; padding: 6px 18px; font-weight: 600; }")
+        .arg(accent.name(QColor::HexRgb), highlightedText.name(QColor::HexRgb));
+    const QString outlineBtnCss = QStringLiteral(
+        "QToolButton { border: 1px solid %1; border-radius: 5px; padding: 5px 11px; font-weight: 600; }"
+        "QToolButton:hover { background: %2; }"
+        "QToolButton::menu-indicator { image: none; width: 0px; }")
+        .arg(sep.name(QColor::HexRgb), outlineHoverBg.name(QColor::HexArgb));
+    const QString dividerCss = QStringLiteral("color: %1;").arg(sep.name(QColor::HexRgb));
+
+    for (QWidget *child : findChildren<QWidget *>()) {
+        if (const QVariant alphaVar = child->property("catalogueMutedAlpha"); alphaVar.isValid()) {
+            const double alpha = alphaVar.toDouble();
+            if (alpha > 0.0) {
+                QColor col = text;
+                col.setAlphaF(static_cast<float>(alpha));
+                child->setStyleSheet(QStringLiteral("QLabel { color: %1; }").arg(col.name(QColor::HexArgb)));
+            }
+        }
+        if (child->property("cataloguePrimaryButton").toBool()) {
+            child->setStyleSheet(primaryBtnCss);
+        } else if (child->property("catalogueOutlineButton").toBool()) {
+            child->setStyleSheet(outlineBtnCss);
+        } else if (child->property("catalogueDivider").toBool()) {
+            child->setStyleSheet(dividerCss);
+        }
+        if (auto *lbl = qobject_cast<QLabel *>(child)) {
+            const int placeholderSide = lbl->property("cataloguePlaceholderSide").toInt();
+            if (placeholderSide > 0) {
+                QPixmap placeholder(placeholderSide, placeholderSide);
+                placeholder.fill(Qt::transparent);
+                QPainter p(&placeholder);
+                p.setRenderHint(QPainter::Antialiasing, true);
+                paintPlaceholderCover(&p, QRectF(0, 0, placeholderSide, placeholderSide), pal, 8.0);
+                lbl->setPixmap(placeholder);
+            }
+        }
+        if (auto *dotLbl = dynamic_cast<MutedDotLabel *>(child)) {
+            dotLbl->update();
+        }
+        if (auto *table = qobject_cast<CatalogueTrackTable *>(child)) {
+            table->refreshTheme();
+        } else if (auto *list = qobject_cast<QListWidget *>(child)) {
+            repolish(list);
+            repolish(list->viewport());
+        }
+    }
+
+    m_refreshingTheme = false;
 }
 
 void ExtensionCatalogueView::setExtensions(const QVector<ExtensionStatus> &extensions)
@@ -1497,6 +1583,9 @@ void ExtensionCatalogueView::setExtensions(const QVector<ExtensionStatus> &exten
     if (it == extensions.end()) {
         evictCachedTabsForExtension(m_extension);
         ExtensionCoverRegistry::instance().clearExtension(m_extension);
+        m_rememberedDetail.reset();
+        m_rememberedSearchQuery.clear();
+        m_routeStaleOnResume = true;
         return;
     }
     m_destinations = it->destinations;
@@ -1507,6 +1596,11 @@ void ExtensionCatalogueView::setExtensions(const QVector<ExtensionStatus> &exten
         evictCachedTabsForExtension(m_extension);
         ExtensionCoverRegistry::instance().clearExtension(m_extension);
         m_accountSignature = newSig;
+        m_rememberedDetail.reset();
+        m_rememberedSearchQuery.clear();
+        m_routeStaleOnResume = true;
+    } else if (!extensionCanInvokeActions(it->state)) {
+        m_routeStaleOnResume = true;
     }
     m_accountLabel = it->accountLabel;
     m_accountHandle = it->accountHandle;
@@ -1517,8 +1611,13 @@ void ExtensionCatalogueView::setExtensions(const QVector<ExtensionStatus> &exten
 void ExtensionCatalogueView::open(const ExtensionStatus &extension, const ExtensionDestination &destination)
 {
     loadPreferences();
+    m_suspended = false;
+    m_routeStaleOnResume = false;
     m_detailHistory.clear();
     m_pendingDetailOpen.reset();
+    m_rememberedDetail.reset();
+    m_rememberedSearchQuery.clear();
+    m_pendingSearchQuery.clear();
     const QString newSig = extensionAccountSignature(extension);
     const bool sameTarget = (m_extension == extension.id && m_destination == destination.id
                              && m_accountSignature == newSig);
@@ -1537,13 +1636,20 @@ void ExtensionCatalogueView::open(const ExtensionStatus &extension, const Extens
         if (m_opening || m_pageLoading) {
             closeActiveRoute();
         } else {
-            saveCurrentTabToCache();
-            m_route = {};
-            m_session = {};
-            m_ready = false;
-            clearPage();
-            clearDetail();
-            m_stack->setCurrentWidget(m_page);
+            if (m_stack->currentWidget() == m_detail && m_client) {
+                m_client->closeCatalogueDetail(m_route);
+            }
+            if (saveCurrentTabToCache()) {
+                m_route = {};
+                m_session = {};
+                m_ready = false;
+                m_detailLoading = false;
+                clearPage();
+                clearDetail();
+                m_stack->setCurrentWidget(m_page);
+            } else {
+                closeActiveRoute();
+            }
         }
     }
 
@@ -1570,6 +1676,68 @@ void ExtensionCatalogueView::open(const ExtensionStatus &extension, const Extens
     m_back->setFocus(Qt::OtherFocusReason);
 }
 
+void ExtensionCatalogueView::resumeOrOpen(const ExtensionStatus &extension, const ExtensionDestination &fallbackDestination)
+{
+    loadPreferences();
+    const QString newSig = extensionAccountSignature(extension);
+    const bool sameExtension = (m_extension == extension.id && m_accountSignature == newSig);
+    const bool onDetail = m_stack->currentWidget() == m_detail;
+    const bool hasLiveView = m_ready && !m_route.isNull() && !m_routeStaleOnResume
+        && !m_opening && !m_pageLoading
+        && (onDetail ? m_detailRoot.has_value() : m_hasRenderedPage);
+
+    if (sameExtension && hasLiveView) {
+        m_suspended = false;
+        m_extensionName = extension.name;
+        m_destinations = extension.destinations;
+        m_actions = extension.actions;
+        const bool accountChanged = (m_accountLabel != extension.accountLabel || m_accountHandle != extension.accountHandle);
+        m_accountLabel = extension.accountLabel;
+        m_accountHandle = extension.accountHandle;
+        if (accountChanged) rebuildAccountControls();
+        rebuildOverflowMenu();
+        controls();
+        applyTheme();
+        touchInteraction();
+        queueCovers();
+        return;
+    }
+
+    if (sameExtension && (!m_destination.isEmpty() || m_rememberedDetail.has_value() || !m_rememberedSearchQuery.isEmpty())) {
+        const auto savedDetail = m_rememberedDetail;
+        const QString savedSearch = m_rememberedSearchQuery;
+        ExtensionDestination targetDest = fallbackDestination;
+        if (!m_destination.isEmpty()) {
+            const auto found = std::ranges::find(extension.destinations, m_destination, &ExtensionDestination::id);
+            if (found != extension.destinations.end()) {
+                targetDest = *found;
+            }
+        }
+        open(extension, targetDest);
+        if (savedDetail) {
+            if (m_ready && !m_route.isNull()) {
+                DetailHistoryEntry target = *savedDetail;
+                if (!m_items.isEmpty() && !m_items.first().source.ref.service.isEmpty()) {
+                    target.ref.service = m_items.first().source.ref.service;
+                }
+                requestDetailRef(target.ref, target.kind, target.title, false);
+            } else {
+                m_pendingDetailOpen = savedDetail;
+            }
+        } else if (!savedSearch.isEmpty()) {
+            m_search->setText(savedSearch);
+            if (m_ready && !m_route.isNull()) {
+                requestPage(ExtensionCatalogue::Search{savedSearch, {}});
+            } else {
+                m_pendingSearchQuery = savedSearch;
+            }
+        }
+        return;
+    }
+
+    open(extension, fallbackDestination);
+}
+
 void ExtensionCatalogueView::openItemDetail(const ExtensionStatus &extension, ExtensionCatalogue::SubjectKind kind,
                                             const QString &itemKey, const QString &displayTitle)
 {
@@ -1586,7 +1754,9 @@ void ExtensionCatalogueView::openItemDetail(const ExtensionStatus &extension, Ex
     default: break;
     }
     Reference ref{service, itemType, itemKey};
-    if (m_extension == extension.id && m_ready && !m_route.isNull()) {
+    if (m_extension == extension.id && m_ready && !m_route.isNull() && !m_routeStaleOnResume) {
+        m_suspended = false;
+        m_rememberedDetail.reset();
         if (!m_items.isEmpty() && !m_items.first().source.ref.service.isEmpty()) {
             ref.service = m_items.first().source.ref.service;
         } else if (m_detailRoot && !m_detailRoot->source.ref.service.isEmpty()) {
@@ -1972,26 +2142,47 @@ void ExtensionCatalogueView::suspend()
 {
     if (m_route.isNull()) return;
     if (m_opening || m_pageLoading) {
-        // Cancel any in-flight request immediately on view exit.
+        // Cancel any in-flight page load immediately on view exit.
         closeActiveRoute();
         return;
     }
-    if (m_stack->currentWidget() == m_detail) {
+    if (m_detailLoading) {
+        // Cancel an in-flight detail fetch while keeping the settled browse page intact.
+        ++m_serial;
         if (m_client) m_client->closeCatalogueDetail(m_route);
         clearDetail();
         m_stack->setCurrentWidget(m_page);
+    } else if (m_detailLoadingMore) {
+        ++m_serial;
+        m_detailLoadingMore = false;
+        updateDetailFooter();
     }
-    saveCurrentTabToCache();
-    m_route = {};
-    m_session = {};
-    m_ready = false;
-    clearPage();
-    clearDetail();
-    m_stack->setCurrentWidget(m_page);
+
+    m_suspended = true;
+    if (m_stack->currentWidget() == m_detail && m_detailRoot) {
+        QString title = itemTitle(*m_detailRoot);
+        if ((title == u"Playlist"_s || title == u"Album"_s || title == u"Title unavailable"_s)
+            && !m_requestedDetailTitle.isEmpty()) {
+            title = m_requestedDetailTitle;
+        }
+        m_rememberedDetail = DetailHistoryEntry{m_detailRoot->source.ref, m_detailRoot->kind, title};
+    } else {
+        m_rememberedDetail.reset();
+    }
+    if (std::holds_alternative<ExtensionCatalogue::Search>(m_pageQuery)) {
+        m_rememberedSearchQuery = std::get<ExtensionCatalogue::Search>(m_pageQuery).query;
+    } else {
+        m_rememberedSearchQuery.clear();
+    }
 }
 
 void ExtensionCatalogueView::leave()
 {
+    m_suspended = false;
+    m_routeStaleOnResume = false;
+    m_rememberedDetail.reset();
+    m_rememberedSearchQuery.clear();
+    m_pendingSearchQuery.clear();
     closeActiveRoute();
     clearAllCachedTabs();
 }
@@ -2025,6 +2216,7 @@ void ExtensionCatalogueView::clearDetail()
     m_detailNext = {};
     m_detailTotalCount.reset();
     m_detailDynamic = false;
+    m_detailLoading = false;
     m_detailLoadingMore = false;
     m_detailLoadFailed = false;
     m_detailHeroMeta.clear();
@@ -2061,6 +2253,8 @@ void ExtensionCatalogueView::requestPage(Query query, bool appendChunk)
     if (!appendChunk) {
         m_detailHistory.clear();
         m_pendingDetailOpen.reset();
+        m_rememberedDetail.reset();
+        m_pendingSearchQuery.clear();
         clearPage();
         clearDetail();
         m_stack->setCurrentWidget(m_page);
@@ -2110,6 +2304,7 @@ void ExtensionCatalogueView::requestDetailRef(const Reference &ref, SubjectKind 
     }
     m_requestedDetailTitle = title;
     clearDetail();
+    m_detailLoading = true;
     m_stack->setCurrentWidget(m_detail);
     setStatus(m_detailStatus, u"Loading…"_s);
     controls();
@@ -2141,6 +2336,7 @@ void ExtensionCatalogueView::back()
     }
     ++m_serial;
     if (m_client) m_client->closeCatalogueDetail(m_route);
+    m_rememberedDetail.reset();
     clearDetail();
     m_stack->setCurrentWidget(m_page);
     controls();
@@ -2165,12 +2361,14 @@ void ExtensionCatalogueView::accept(Update update)
     if (update.serial && update.serial != m_serial) return;
     m_opening = false;
     m_pageLoading = false;
+    m_detailLoading = false;
     const bool wasAppending = std::exchange(m_pageAppending, false);
     const bool detail = m_stack->currentWidget() == m_detail;
     if (!update.reply.ok()) {
         const bool wasDetailLoadMore = std::exchange(m_detailLoadingMore, false);
         if (wasDetailLoadMore) m_detailLoadFailed = true;
         m_pendingDetailOpen.reset();
+        m_pendingSearchQuery.clear();
         if (!update.serial) {
             evictCachedTabsForExtension(m_extension);
             m_ready = false;
@@ -2179,7 +2377,9 @@ void ExtensionCatalogueView::accept(Update update)
             clearPage();
             clearDetail();
             m_stack->setCurrentWidget(m_page);
-            m_back->setFocus(Qt::OtherFocusReason);
+            if (!m_suspended && isVisible()) {
+                m_back->setFocus(Qt::OtherFocusReason);
+            }
         }
         setStatus(detail && update.serial ? m_detailStatus : m_pageStatus, failure(update.reply.error.code));
         updateDetailFooter();
@@ -2203,6 +2403,12 @@ void ExtensionCatalogueView::accept(Update update)
                 target.ref.service = m_items.first().source.ref.service;
             }
             requestDetailRef(target.ref, target.kind, target.title, false);
+            return;
+        }
+        if (!m_pendingSearchQuery.isEmpty()) {
+            const QString queryText = std::exchange(m_pendingSearchQuery, {});
+            m_search->setText(queryText);
+            requestPage(ExtensionCatalogue::Search{queryText, {}});
             return;
         }
     } else {
@@ -2683,7 +2889,8 @@ QWidget *ExtensionCatalogueView::buildTrackTableSection(const QVector<int> &rows
         footer->setContentsMargins(4, 4, 4, 4);
         m_likedCountLabel = makeLabel({}, false, 0.92);
         m_likedCountLabel->setWordWrap(false);
-        QColor muted = palette().color(QPalette::WindowText);
+        m_likedCountLabel->setProperty("catalogueMutedAlpha", 0.68);
+        QColor muted = QApplication::palette(this).color(QPalette::WindowText);
         muted.setAlphaF(0.68f);
         m_likedCountLabel->setStyleSheet(QStringLiteral("QLabel { color: %1; }").arg(muted.name(QColor::HexArgb)));
         footer->addWidget(m_likedCountLabel);
@@ -2962,7 +3169,7 @@ void ExtensionCatalogueView::displayDetail(quint64 serial, const Item &item, con
 
     auto *typeMeta = makeMutedDotLabel(metaBits.join(u" · "_s), 0.92, 0.68);
     m_detailHeroMeta = typeMeta;
-    QColor muted = palette().color(QPalette::WindowText);
+    QColor muted = QApplication::palette(this).color(QPalette::WindowText);
     muted.setAlphaF(0.68f);
     metaCol->addWidget(typeMeta);
 
@@ -2980,6 +3187,7 @@ void ExtensionCatalogueView::displayDetail(quint64 serial, const Item &item, con
     }
     if (const auto released = trackdisplay::isoDate(fact(item.fields.released)); !released.isEmpty()) {
         auto *relLbl = makeLabel(u"Released: %1"_s.arg(released), false, 0.92);
+        relLbl->setProperty("catalogueMutedAlpha", 0.68);
         relLbl->setStyleSheet(QStringLiteral("QLabel { color: %1; }").arg(muted.name(QColor::HexArgb)));
         metaCol->addWidget(relLbl);
     }
@@ -2992,6 +3200,7 @@ void ExtensionCatalogueView::displayDetail(quint64 serial, const Item &item, con
         auto *bioLbl = makeLabel(shortBio, false, 0.90);
         bioLbl->setMaximumWidth(680);
         bioLbl->setToolTip(fullBio);
+        bioLbl->setProperty("catalogueMutedAlpha", 0.68);
         bioLbl->setStyleSheet(QStringLiteral("QLabel { color: %1; }").arg(muted.name(QColor::HexArgb)));
         metaCol->addWidget(bioLbl);
     }
@@ -3009,8 +3218,9 @@ void ExtensionCatalogueView::displayDetail(quint64 serial, const Item &item, con
     overflowBtn->setAccessibleName(u"More actions"_s);
     overflowBtn->setPopupMode(QToolButton::InstantPopup);
     overflowBtn->setCursor(Qt::PointingHandCursor);
+    overflowBtn->setProperty("catalogueOutlineButton", true);
     {
-        const QPalette pal = palette();
+        const QPalette pal = QApplication::palette(this);
         const QColor borderCol = m_separatorColor.isValid() ? m_separatorColor : pal.color(QPalette::Mid);
         QColor hoverBg = pal.color(QPalette::WindowText);
         hoverBg.setAlphaF(0.08f);
@@ -3031,7 +3241,8 @@ void ExtensionCatalogueView::displayDetail(quint64 serial, const Item &item, con
             QString label = firstAct.text.isEmpty() ? u"Play now"_s : firstAct.text;
             auto *playBtn = new QPushButton(label.replace(u'&', u"&&"_s));
             playBtn->setCursor(Qt::PointingHandCursor);
-            const QPalette pal = palette();
+            playBtn->setProperty("cataloguePrimaryButton", true);
+            const QPalette pal = QApplication::palette(this);
             playBtn->setStyleSheet(QStringLiteral(
                 "QPushButton { background: %1; color: %2; border: none; border-radius: 5px; padding: 6px 18px; font-weight: 600; }")
                 .arg(pal.color(QPalette::Highlight).name(QColor::HexRgb),
@@ -3056,7 +3267,8 @@ void ExtensionCatalogueView::displayDetail(quint64 serial, const Item &item, con
     } else if (isPlayableTrack(item)) {
         auto *playBtn = new QPushButton(u"Play now"_s);
         playBtn->setCursor(Qt::PointingHandCursor);
-        const QPalette pal = palette();
+        playBtn->setProperty("cataloguePrimaryButton", true);
+        const QPalette pal = QApplication::palette(this);
         playBtn->setStyleSheet(QStringLiteral(
             "QPushButton { background: %1; color: %2; border: none; border-radius: 5px; padding: 6px 18px; font-weight: 600; }")
             .arg(pal.color(QPalette::Highlight).name(QColor::HexRgb),
@@ -3075,7 +3287,8 @@ void ExtensionCatalogueView::displayDetail(quint64 serial, const Item &item, con
     } else if (isPlayableCollection(item) && (hasPlayableDetailTracks || hasCatalogueAction(u"play-collection"_s))) {
         auto *playBtn = new QPushButton(u"Play now"_s);
         playBtn->setCursor(Qt::PointingHandCursor);
-        const QPalette pal = palette();
+        playBtn->setProperty("cataloguePrimaryButton", true);
+        const QPalette pal = QApplication::palette(this);
         playBtn->setStyleSheet(QStringLiteral(
             "QPushButton { background: %1; color: %2; border: none; border-radius: 5px; padding: 6px 18px; font-weight: 600; }")
             .arg(pal.color(QPalette::Highlight).name(QColor::HexRgb),
@@ -3124,8 +3337,9 @@ void ExtensionCatalogueView::displayDetail(quint64 serial, const Item &item, con
     auto *divider = new QFrame;
     divider->setFrameShape(QFrame::HLine);
     divider->setFrameShadow(QFrame::Plain);
+    divider->setProperty("catalogueDivider", true);
     divider->setStyleSheet(QStringLiteral("color: %1;").arg(
-        (m_separatorColor.isValid() ? m_separatorColor : palette().color(QPalette::Mid)).name(QColor::HexRgb)));
+        (m_separatorColor.isValid() ? m_separatorColor : QApplication::palette(this).color(QPalette::Mid)).name(QColor::HexRgb)));
 
     if (!detailItems.isEmpty() && !hasDetailShelves) {
         auto *heroBundle = new QWidget;
@@ -3484,7 +3698,8 @@ void ExtensionCatalogueView::buildDetailTrackSection(const QVector<Item> &initia
     footer->setContentsMargins(4, 4, 4, 4);
     m_detailCountLabel = makeLabel({}, false, 0.92);
     m_detailCountLabel->setWordWrap(false);
-    QColor muted = palette().color(QPalette::WindowText);
+    m_detailCountLabel->setProperty("catalogueMutedAlpha", 0.68);
+    QColor muted = QApplication::palette(this).color(QPalette::WindowText);
     muted.setAlphaF(0.68f);
     m_detailCountLabel->setStyleSheet(QStringLiteral("QLabel { color: %1; }").arg(muted.name(QColor::HexArgb)));
     footer->addWidget(m_detailCountLabel);
@@ -4067,13 +4282,15 @@ void ExtensionCatalogueView::setCover(const CoverTarget &target, ExtensionArtwor
     if (target.label) {
         const int side = target.label->width() > 0 ? target.label->width() : static_cast<int>(size);
         if (icon.isNull()) {
+            target.label->setProperty("cataloguePlaceholderSide", side);
             QPixmap placeholder(side, side);
             placeholder.fill(Qt::transparent);
             QPainter p(&placeholder);
             p.setRenderHint(QPainter::Antialiasing, true);
-            paintPlaceholderCover(&p, QRectF(0, 0, side, side), palette(), 8.0);
+            paintPlaceholderCover(&p, QRectF(0, 0, side, side), QApplication::palette(this), 8.0);
             target.label->setPixmap(placeholder);
         } else {
+            target.label->setProperty("cataloguePlaceholderSide", 0);
             target.label->setPixmap(roundedPixmap(icon.pixmap(static_cast<int>(size)), side, 8.0));
         }
         target.label->setAccessibleName(description);
@@ -4135,7 +4352,8 @@ void ExtensionCatalogueView::action(QLayout *layout, const Component &component,
     auto *button = new QPushButton(text.replace(u'&', u"&&"_s));
     button->setCursor(Qt::PointingHandCursor);
     if (primary) {
-        const QPalette pal = palette();
+        button->setProperty("cataloguePrimaryButton", true);
+        const QPalette pal = QApplication::palette(this);
         button->setStyleSheet(QStringLiteral(
             "QPushButton { background: %1; color: %2; border: none; border-radius: 5px; padding: 6px 18px; font-weight: 600; }")
             .arg(pal.color(QPalette::Highlight).name(QColor::HexRgb),

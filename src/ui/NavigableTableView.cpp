@@ -145,7 +145,8 @@ void NavigableTableView::changeEvent(QEvent *event)
     if (!m_refreshingPalette
         && (event->type() == QEvent::PaletteChange
             || event->type() == QEvent::ApplicationPaletteChange
-            || event->type() == QEvent::StyleChange)) {
+            || event->type() == QEvent::StyleChange
+            || event->type() == QEvent::ThemeChange)) {
         refreshTheme();
     }
 }
@@ -160,6 +161,7 @@ bool NavigableTableView::eventFilter(QObject *watched, QEvent *event)
 {
     if (watched == qApp
         && (event->type() == QEvent::ApplicationPaletteChange
+            || event->type() == QEvent::ThemeChange
             || event->type() == QEvent::ApplicationFontChange)) {
         QTimer::singleShot(0, this, [this]() {
             refreshTheme();

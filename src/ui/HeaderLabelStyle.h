@@ -103,14 +103,17 @@ inline QString headerViewStyleSheet(const HeaderViewStyle &style)
     return headerViewStyleSheet(style, nullptr);
 }
 
-inline void applyHeaderViewStyle(QHeaderView *header, const HeaderViewStyle &style)
+inline void applyHeaderViewStyle(QHeaderView *header, const HeaderViewStyle &style, bool force = false)
 {
     if (header == nullptr) {
         return;
     }
 
     const QString styleSheet = headerViewStyleSheet(style, header);
-    if (header->styleSheet() != styleSheet) {
+    if (force || header->styleSheet() != styleSheet) {
+        if (force && header->styleSheet() == styleSheet) {
+            header->setStyleSheet(QString());
+        }
         header->setStyleSheet(styleSheet);
     }
 }

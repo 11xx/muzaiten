@@ -16,6 +16,8 @@
 #include <QJsonObject>
 #include <QLabel>
 #include <QSplitter>
+#include <QStyle>
+#include <QTimer>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -415,13 +417,37 @@ void RightSidebar::setHeaderHeight(int height)
     m_queueTable->applyViewSettingsJson(QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact)));
 }
 
+void RightSidebar::refreshTheme()
+{
+    if (style() != nullptr) {
+        style()->unpolish(this);
+        style()->polish(this);
+    }
+    if (m_queueTable != nullptr) {
+        m_queueTable->refreshTheme();
+    }
+    if (m_trackInfoPanel != nullptr) {
+        m_trackInfoPanel->refreshTheme();
+    }
+    if (m_usingArtFallback) {
+        setAlbumArt(QString());
+    }
+    update();
+}
+
 void RightSidebar::changeEvent(QEvent *event)
 {
     QWidget::changeEvent(event);
-    if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange || event->type() == QEvent::StyleChange || event->type() == QEvent::FontChange) {
-        m_queueTable->update();
-    }
-    if ((event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange) && m_usingArtFallback) {
-        setAlbumArt(QString());
+    if (event->type() == QEvent::PaletteChange
+        || event->type() == QEvent::ApplicationPaletteChange
+        || event->type() == QEvent::StyleChange
+        || event->type() == QEvent::ThemeChange
+        || event->type() == QEvent::FontChange) {
+        refreshTheme();
+        if (event->type() != QEvent::FontChange) {
+            QTimer::singleShot(0, this, [this]() {
+                refreshTheme();
+            });
+        }
     }
 }
