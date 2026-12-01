@@ -4,6 +4,8 @@
 #include "extensions/ExtensionArtwork.h"
 
 #include <QHash>
+#include <QPair>
+#include <QPixmap>
 #include <QPointer>
 #include <QSet>
 #include <QWidget>
@@ -68,6 +70,7 @@ private:
     struct CoverTarget {
         QString title;
         QString mediaPath;
+        QString albumKey = {};
         QLabel *label = nullptr;
         QListWidget *list = nullptr;
         QListWidgetItem *row = nullptr;
@@ -110,6 +113,7 @@ private:
         ExtensionCatalogue::Query pageQuery;
         ExtensionCatalogue::Page page;
         ExtensionCatalogue::Presentation presentation;
+        QHash<QPair<QUuid, int>, QPixmap> resolvedCovers;
         int scrollY = 0;
         qint64 lastInteractionMs = 0;
     };
@@ -223,6 +227,7 @@ private:
     quint64 m_serial = 0;
     ExtensionCatalogue::Session m_session;
     CoverSurface m_pageCovers, m_detailCovers;
+    QHash<QPair<QUuid, int>, QPixmap> m_pageResolvedCovers;
     QHash<quint64, CoverJob> m_coverJobs;
     quint64 m_coverToken = 0;
     QTimer *m_coverTimer = nullptr;

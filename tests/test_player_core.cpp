@@ -286,6 +286,7 @@ private slots:
     void dsdTakeoverAcceptanceRevalidatesPathBeforeCommit();
     void patchExtensionIdentityPreservesServiceArtworkAndBackfillsDuration();
     void extensionStreamResolveBackfillsMetadataAndDoesNotEmitOnRatingEdits();
+    void mergeExtensionTrackMetadataBackfillsDatesArtAndRatingsInPlace();
 
 private:
     // A natural end as the backend reports it: the preloaded row takes over
@@ -3888,6 +3889,62 @@ void PlayerCoreTest::extensionStreamResolveBackfillsMetadataAndDoesNotEmitOnRati
     QCOMPARE(backfillSpy.count(), 1);
 
     m_core->setMediaResolver(nullptr);
+}
+
+void PlayerCoreTest::mergeExtensionTrackMetadataBackfillsDatesArtAndRatingsInPlace()
+{
+    Track t1;
+    t1.path = MediaRef{QStringLiteral("org.muzaiten.ytm"), QStringLiteral("vid-merge-1")}.toUri();
+    t1.title = QStringLiteral("Track One");
+    t1.artistName = QStringLiteral("Artist A");
+    t1.albumTitle = QStringLiteral("Album X");
+    t1.date = QStringLiteral("2024");
+    t1.effectiveRating0To100 = Rating::unset;
+
+    Track t2;
+    t2.path = MediaRef{QStringLiteral("org.muzaiten.ytm"), QStringLiteral("vid-merge-2")}.toUri();
+    t2.title = QStringLiteral("Track Two");
+    t2.artistName = QStringLiteral("Artist A");
+    t2.effectiveRating0To100 = Rating::unset;
+
+    m_core->resetQueue({t1, t2});
+    QSignalSpy changedSpy(m_core.get(), &PlayerCore::queueTracksChanged);
+
+    Track upd1;
+    upd1.path = t1.path;
+    upd1.date = QStringLiteral("2024-03-15");
+    upd1.extensionAlbumKey = QStringLiteral("MPREb_123");
+    upd1.extensionArtworkRef = QStringLiteral("art-123");
+    upd1.extensionArtworkSha256 = QString(64, QLatin1Char('a'));
+    upd1.effectiveRating0To100 = 80;
+    upd1.hasUserRating = true;
+
+    Track upd2;
+    upd2.path = t2.path;
+    upd2.albumTitle = QStringLiteral("Album X");
+    upd2.date = QStringLiteral("2024-03-15");
+    upd2.extensionAlbumKey = QStringLiteral("MPREb_123");
+    upd2.extensionArtworkRef = QStringLiteral("art-123");
+    upd2.extensionArtworkSha256 = QString(64, QLatin1Char('a'));
+
+    QHash<QString, Track> updates;
+    updates.insert(upd1.path, upd1);
+    updates.insert(upd2.path, upd2);
+
+    QVERIFY(m_core->mergeExtensionTrackMetadata(updates));
+    QCOMPARE(changedSpy.count(), 1);
+    QCOMPARE(m_core->queue().at(0).date, QStringLiteral("2024-03-15"));
+    QCOMPARE(m_core->queue().at(0).extensionAlbumKey, QStringLiteral("MPREb_123"));
+    QCOMPARE(m_core->queue().at(0).extensionArtworkRef, QStringLiteral("art-123"));
+    QCOMPARE(m_core->queue().at(0).extensionArtworkSha256, QString(64, QLatin1Char('a')));
+    QCOMPARE(m_core->queue().at(0).effectiveRating0To100, 80);
+    QVERIFY(m_core->queue().at(0).hasUserRating);
+    QCOMPARE(m_core->queue().at(1).albumTitle, QStringLiteral("Album X"));
+    QCOMPARE(m_core->queue().at(1).date, QStringLiteral("2024-03-15"));
+
+    // Merging the exact same metadata again is a no-op and does not emit redundant signals.
+    QVERIFY(!m_core->mergeExtensionTrackMetadata(updates));
+    QCOMPARE(changedSpy.count(), 1);
 }
 
 QTEST_GUILESS_MAIN(PlayerCoreTest)

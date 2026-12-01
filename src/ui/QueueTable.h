@@ -49,6 +49,7 @@ public:
     void setQueueStore(QueueStore *store);
     void setArtworkCache(ArtworkCache *cache);
     void setExtensionArtworkFetcher(std::function<void(const Track &, std::function<void(QImage)>)> fetcher);
+    void clearMissingExtensionArtwork();
     void setArtworkFitMode(ArtworkFitMode mode, bool emitChanged = false);
     ArtworkFitMode artworkFitMode() const;
     void setLoadMoreState(bool hasMore, bool loading = false, bool dynamicFeed = false);
@@ -153,7 +154,7 @@ private:
     QPixmap coverForRow(int row, const Track &track);
     void onArtworkReady(const QString &token, const QImage &image, quint64 generation);
     void onArtworkMissing(const QString &token, quint64 generation);
-    void onExtensionCoverStored(const QString &mediaPath, const QString &refKey);
+    void onExtensionCoverStored(const QString &mediaPath, const QString &refKey, const QString &albumKey);
     void applyLoadMoreFooterStyle();
 
     QueueTablePreset m_preset = QueueTablePreset::Sidebar;

@@ -37,6 +37,7 @@ public:
     void setTracks(const QVector<Track> &tracks);
     void setArtworkCache(ArtworkCache *cache);
     void setExtensionArtworkFetcher(std::function<void(const Track &, std::function<void(QImage)>)> fetcher);
+    void clearMissingExtensionArtwork();
     void setArtworkFitMode(ArtworkFitMode mode, bool emitChanged = false);
     ArtworkFitMode artworkFitMode() const;
     void setChrome(TrackTableChrome chrome);
@@ -116,7 +117,7 @@ private:
     QPixmap coverForRow(int row, const Track &track);
     void onArtworkReady(const QString &token, const QImage &image, quint64 generation);
     void onArtworkMissing(const QString &token, quint64 generation);
-    void onExtensionCoverStored(const QString &mediaPath, const QString &refKey);
+    void onExtensionCoverStored(const QString &mediaPath, const QString &refKey, const QString &albumKey);
 
     QPersistentModelIndex m_hoverRatingIndex;
     QSet<QString> m_markedTrackPaths;

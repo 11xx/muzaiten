@@ -2557,7 +2557,7 @@ void LocalFileExplorerTest::selectedSearch()
         QTRY_VERIFY(readPlaylist() && readPlaylist()->itemCount == 3);
 
         desktop.window()->setFocus();
-        QVERIFY(triggerShortcut(desktop.window(), u"5"_s));
+        QVERIFY(triggerShortcut(desktop.window(), u"3"_s));
         auto *playlistView = desktop.window()->findChild<PlaylistView *>();
         QVERIFY(playlistView);
         auto *playlistList = playlistView->findChild<QListWidget *>(u"PlaylistList"_s);
@@ -8541,7 +8541,7 @@ void LocalFileExplorerTest::optimisticCoalescedRatingUx()
             QTRY_VERIFY(!playlistId.isEmpty() || !error.isEmpty());
             QVERIFY2(error.isEmpty(), qPrintable(error));
         }
-        QVERIFY(triggerShortcut(desktop.window(), u"5"_s));
+        QVERIFY(triggerShortcut(desktop.window(), u"3"_s));
         auto *playlistView = desktop.window()->findChild<PlaylistView *>();
         QVERIFY(playlistView);
         playlistView->selectCoreOccurrence(playlistId, {});
@@ -11274,13 +11274,13 @@ void LocalFileExplorerTest::multiArtistSplitAndSidebarGrouping()
     QCOMPARE(composerTracks.value->tracks.size(), 1);
     QCOMPARE(composerTracks.value->tracks.first().title, u"Signal Two"_s);
 
-    // UI wiring: ArtistSidebar group button + mode switching + settings JSON round-trip.
+    // UI wiring: ArtistSidebar top group button removed (grouping lives in context menu) + mode switching + settings JSON round-trip.
     auto *sidebar = desktop.window()->findChild<ArtistSidebar *>();
     auto *grid = desktop.window()->findChild<AlbumGrid *>();
     auto *table = desktop.window()->findChild<TrackTable *>();
     QVERIFY(sidebar && grid && table);
     auto *groupButton = sidebar->findChild<QToolButton *>(u"ArtistSidebarGroupButton"_s);
-    QVERIFY(groupButton && groupButton->isVisible());
+    QVERIFY(groupButton == nullptr);
     QCOMPARE(sidebar->groupMode(), BrowseGroupMode::AlbumArtist);
     QTRY_COMPARE(sidebar->rowCount(), 2);
 

@@ -97,11 +97,42 @@ CommandReply executeCommand(AppCore &core, SnapshotPublisher &publisher,
     case Kind::PlayAt:
         player->playAt(command.row.row, command.notifyScrobbler, command.startPaused,
                        command.explicitJump, command.userInitiated); break;
-    case Kind::AppendAndPlay: if (!command.tracks.isEmpty()) player->appendAndPlay(command.tracks.first()); break;
-    case Kind::PlayTracksNext: player->playTracksNext(command.tracks); break;
-    case Kind::AppendTracks: player->appendTracks(command.tracks); break;
-    case Kind::InjectTracks: player->injectTracks(command.tracks); break;
-    case Kind::InsertTracksAt: player->insertTracksAt(command.destination, command.tracks); break;
+    case Kind::AppendAndPlay:
+        if (!command.tracks.isEmpty()) {
+            auto tracks = command.tracks;
+            core.hydrateExtensionTracks(tracks);
+            player->appendAndPlay(tracks.first());
+            core.scheduleExtensionQueueBackfill();
+        }
+        break;
+    case Kind::PlayTracksNext: {
+        auto tracks = command.tracks;
+        core.hydrateExtensionTracks(tracks);
+        player->playTracksNext(tracks);
+        core.scheduleExtensionQueueBackfill();
+        break;
+    }
+    case Kind::AppendTracks: {
+        auto tracks = command.tracks;
+        core.hydrateExtensionTracks(tracks);
+        player->appendTracks(tracks);
+        core.scheduleExtensionQueueBackfill();
+        break;
+    }
+    case Kind::InjectTracks: {
+        auto tracks = command.tracks;
+        core.hydrateExtensionTracks(tracks);
+        player->injectTracks(tracks);
+        core.scheduleExtensionQueueBackfill();
+        break;
+    }
+    case Kind::InsertTracksAt: {
+        auto tracks = command.tracks;
+        core.hydrateExtensionTracks(tracks);
+        player->insertTracksAt(command.destination, tracks);
+        core.scheduleExtensionQueueBackfill();
+        break;
+    }
     case Kind::MoveRows: player->moveRows(rows, command.destination); break;
     case Kind::RemoveRows: core.recordUserQueueRemovals(rows); player->removeRows(rows); break;
     case Kind::DeduplicateQueue: {
@@ -121,13 +152,23 @@ CommandReply executeCommand(AppCore &core, SnapshotPublisher &publisher,
     case Kind::ClearKeepingCurrent: player->clearKeepingCurrent(); break;
     case Kind::ClearAll: player->clearAll(); break;
     case Kind::CollapsePlayNext: player->collapsePlayNext(); break;
-    case Kind::ResetQueue: player->resetQueue(command.tracks, command.index, command.boundary); break;
-    case Kind::ReplaceAndPlay:
-        player->resetQueue(command.tracks, command.index);
+    case Kind::ResetQueue: {
+        auto tracks = command.tracks;
+        core.hydrateExtensionTracks(tracks);
+        player->resetQueue(tracks, command.index, command.boundary);
+        core.scheduleExtensionQueueBackfill();
+        break;
+    }
+    case Kind::ReplaceAndPlay: {
+        auto tracks = command.tracks;
+        core.hydrateExtensionTracks(tracks);
+        player->resetQueue(tracks, command.index);
         if (command.index >= 0 && command.index < player->queue().size())
             player->playAt(command.index, command.notifyScrobbler, command.startPaused,
                            command.explicitJump, command.userInitiated);
+        core.scheduleExtensionQueueBackfill();
         break;
+    }
     case Kind::PresentTrack: if (!command.tracks.isEmpty()) player->presentTrack(command.tracks.first()); break;
     case Kind::PatchTracks: player->patchTracksFromMetadata(command.tracks); break;
     case Kind::MarkMissing: player->markTracksMissing(command.paths); break;

@@ -9,13 +9,10 @@
 #include <QString>
 #include <QVector>
 
-class QActionGroup;
 class QLabel;
 class QListView;
-class QMenu;
 class QStandardItemModel;
 class QTabBar;
-class QToolButton;
 class ReadFailureBanner;
 
 class ArtistSidebar final : public QWidget {
@@ -23,6 +20,7 @@ class ArtistSidebar final : public QWidget {
 
 public:
     explicit ArtistSidebar(QWidget *parent = nullptr);
+    ~ArtistSidebar() override;
 
     void setEmptyMessage(const QString &message);
     void setArtists(const QVector<Artist> &artists);
@@ -51,6 +49,7 @@ public:
     void setCurrentRow(int row, int scrollDirection);
     void moveCurrentRow(int delta, bool activate);
     void activateCurrentArtist();
+    void refreshTheme();
     QVector<Search::MatchDocument> searchDocuments() const;
 
 signals:
@@ -66,7 +65,6 @@ signals:
 private:
     void showContextMenu(const QPoint &pos);
     void applyRowHeight();
-    void updateGroupButton();
     void scrollRowToNavigationAnchor(int row, int direction, int previousTopRow);
 
 protected:
@@ -74,11 +72,8 @@ protected:
     void changeEvent(QEvent *event) override;
 
 private:
-    void restyleChrome();
+    void restyleChrome(bool force = false);
     QTabBar *m_tabBar = nullptr;
-    QToolButton *m_groupButton = nullptr;
-    QMenu *m_groupMenu = nullptr;
-    QActionGroup *m_groupActions = nullptr;
     ReadFailureBanner *m_failureBanner = nullptr;
     QLabel *m_emptyMessage = nullptr;
     QListView *m_view = nullptr;
@@ -88,5 +83,6 @@ private:
     int m_navigationScrollPadding = 3;
     bool m_mpdAvailable = false;
     bool m_groupingAvailable = false;
+    bool m_restylingChrome = false;
     BrowseGroupMode m_groupMode = BrowseGroupMode::AlbumArtist;
 };

@@ -182,18 +182,21 @@ QString mainCenterFrameStyleSheet(const QWidget *widget)
                                  widget);
 }
 
-QString mainAlbumGridStyleSheet(const QWidget *widget)
+void setStyleSheetIfChanged(QWidget *widget, const QString &style, bool force = false)
 {
-    return panelBorderStyleSheet(
-        QStringLiteral("AlbumGrid#MainAlbumGrid"),
-        panelNoBorders(),
-        widget);
-}
-
-void setStyleSheetIfChanged(QWidget *widget, const QString &style)
-{
-    if (widget != nullptr && widget->styleSheet() != style) {
+    if (widget == nullptr) {
+        return;
+    }
+    if (force && widget->styleSheet() == style) {
+        widget->setStyleSheet(QString());
+    }
+    if (widget->styleSheet() != style) {
         widget->setStyleSheet(style);
+    }
+    if (force && widget->style() != nullptr) {
+        widget->style()->unpolish(widget);
+        widget->style()->polish(widget);
+        widget->update();
     }
 }
 
@@ -763,6 +766,7 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
     connect(m_artworkCache, &ArtworkCache::artworkReady, this, &MainWindow::onArtworkReady);
     connect(m_artworkCache, &ArtworkCache::artworkMissing, this, &MainWindow::onArtworkMissing);
     connect(m_artworkCache, &ArtworkCache::extensionRenditionReady, this, &MainWindow::sendServiceAlbumArt);
+    connect(m_artworkCache, &ArtworkCache::extensionRenditionReady, this, &MainWindow::onExtensionThumbCacheReady);
     connect(m_core, &CoreClient::playbackArtworkChanged, this, &MainWindow::updateServiceAlbumArt);
     connect(m_core, &CoreClient::playbackArtworkReady, this, [this](ExtensionArtwork::PlaybackImage cover) {
         constexpr int side = static_cast<int>(ExtensionArtwork::playbackSize);
@@ -774,7 +778,7 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
         const Track cur = m_player->currentTrack();
         if (const auto ref = MediaRef::fromUri(cur.path)) {
             ExtensionCoverRegistry::instance().remember(cur.path, ref->extensionId, cur.extensionArtworkRef,
-                                                        QPixmap::fromImage(image));
+                                                        QPixmap::fromImage(image), cur.extensionAlbumKey);
         }
         onArtworkReady(QStringLiteral("current"), image, m_currentArtGeneration);
     });
@@ -1674,8 +1678,16 @@ void MainWindow::changeEvent(QEvent *event)
     QMainWindow::changeEvent(event);
     if (event->type() == QEvent::PaletteChange
         || event->type() == QEvent::ApplicationPaletteChange
-        || event->type() == QEvent::StyleChange) {
-        restylePanelBorders();
+        || event->type() == QEvent::StyleChange
+        || event->type() == QEvent::ThemeChange) {
+        const auto refreshLibraryTheme = [this]() {
+            restylePanelBorders(true);
+            if (m_artistSidebar != nullptr) m_artistSidebar->refreshTheme();
+            if (m_albumGrid != nullptr) m_albumGrid->refreshTheme();
+            if (m_musicExplorerView != nullptr) m_musicExplorerView->refreshTheme();
+        };
+        refreshLibraryTheme();
+        QTimer::singleShot(0, this, refreshLibraryTheme);
         if (m_playerBar != nullptr) {
             m_playerBar->scheduleThemeRefresh();
             if (m_navBar) m_navBar->scheduleThemeRefresh();
@@ -1744,11 +1756,15 @@ void MainWindow::persistViewState()
     saveAllViewSettings();
 }
 
-void MainWindow::restylePanelBorders()
+void MainWindow::restylePanelBorders(bool force)
 {
-    setStyleSheetIfChanged(m_artistSidebar, mainArtistSidebarStyleSheet(m_artistSidebar));
-    setStyleSheetIfChanged(m_centerSplitter, mainCenterFrameStyleSheet(m_centerSplitter));
-    setStyleSheetIfChanged(m_albumGrid, mainAlbumGridStyleSheet(m_albumGrid));
+    if (m_restylingPanelBorders) return;
+    QScopedValueRollback restyleGuard(m_restylingPanelBorders, true);
+    setStyleSheetIfChanged(m_artistSidebar, mainArtistSidebarStyleSheet(m_artistSidebar), force);
+    setStyleSheetIfChanged(m_centerSplitter, mainCenterFrameStyleSheet(m_centerSplitter), force);
+    if (m_albumGrid != nullptr && !m_albumGrid->styleSheet().isEmpty()) {
+        m_albumGrid->setStyleSheet(QString());
+    }
 }
 
 void MainWindow::startScan(const QString &rootPath) { m_scanController->startScan(rootPath); }
@@ -4298,8 +4314,10 @@ void MainWindow::refreshExtensionQueueCapabilities()
 {
     QVector<QPair<QString, QString>> radioProviders;
     QSet<QString> feedbackProviders;
+    bool anyReadyExtension = false;
     for (const ExtensionStatus &ext : m_extensions) {
         if (!extensionCanInvokeActions(ext.state)) continue;
+        anyReadyExtension = true;
         if (ext.granted.contains(QStringLiteral("radio"))) {
             radioProviders.push_back({ext.id, ext.name});
         }
@@ -4310,16 +4328,25 @@ void MainWindow::refreshExtensionQueueCapabilities()
     if (m_queueScreen != nullptr) {
         m_queueScreen->setExtensionRadioProviders(radioProviders);
         m_queueScreen->setExtensionFeedbackProviders(feedbackProviders);
+        if (anyReadyExtension) {
+            for (auto *table : m_queueScreen->findChildren<QueueTable *>()) {
+                table->clearMissingExtensionArtwork();
+            }
+        }
     }
     if (m_rightSidebar != nullptr) {
         for (auto *table : m_rightSidebar->findChildren<QueueTable *>()) {
             table->setExtensionRadioProviders(radioProviders);
             table->setExtensionFeedbackProviders(feedbackProviders);
+            if (anyReadyExtension) table->clearMissingExtensionArtwork();
             disconnect(table, &QueueTable::startExtensionRadioRequested, this, &MainWindow::startExtensionRadioFromTrack);
             disconnect(table, &QueueTable::extensionTrackFeedbackRequested, this, &MainWindow::sendExtensionTrackFeedback);
             connect(table, &QueueTable::startExtensionRadioRequested, this, &MainWindow::startExtensionRadioFromTrack);
             connect(table, &QueueTable::extensionTrackFeedbackRequested, this, &MainWindow::sendExtensionTrackFeedback);
         }
+    }
+    if (anyReadyExtension && m_trackTable != nullptr) {
+        m_trackTable->clearMissingExtensionArtwork();
     }
 }
 
@@ -4396,7 +4423,8 @@ void MainWindow::startExtensionRadioFromTrackImpl(const QString &extensionId, co
                             }
                             tail.append(t);
                         }
-                        guard->m_core->post([tail = std::move(tail), appendOnly](AppCore &c) {
+                        guard->m_core->post([tail = std::move(tail), appendOnly](AppCore &c) mutable {
+                            c.hydrateExtensionTracks(tail);
                             if (c.queueSession()) {
                                 if (!appendOnly) {
                                     c.queueSession()->pushQueueSnapshotToBacklog(
@@ -4416,6 +4444,7 @@ void MainWindow::startExtensionRadioFromTrackImpl(const QString &extensionId, co
                             if (c.queueSession()) {
                                 c.queueSession()->setPlaylistMirrorSuppressed(false);
                             }
+                            c.scheduleExtensionQueueBackfill();
                         });
                         guard->updateQueueLoadMoreState();
                         if (!tail.isEmpty()) {
@@ -4638,24 +4667,101 @@ void MainWindow::fetchExtensionTrackThumbnail(const Track &track, std::function<
         done({});
         return;
     }
-    const QPointer<MainWindow> guard(this);
     const QString extId = ref->extensionId;
     const QString connId = track.extensionConnectionId;
     const QString artRef = track.extensionArtworkRef;
-    m_core->post([guard, extId, connId, artRef, done = std::move(done)](AppCore &core) mutable {
+    const QString sha256 = track.extensionArtworkSha256;
+
+    if (sha256.size() == 64 && m_artworkCache) {
+        const QPointer<MainWindow> guard(this);
+        m_core->post([guard, extId, connId, artRef, sha256, done = std::move(done)](AppCore &core) mutable {
+            const auto key = core.extensionHost()->trackThumbnailCacheKey(extId, connId, artRef, sha256);
+            if (!guard) return;
+            if (key) {
+                QMetaObject::invokeMethod(guard, [guard, extId, connId, artRef, sha256, key = *key,
+                                                  done = std::move(done)]() mutable {
+                    if (!guard) return;
+                    if (!guard->m_artworkCache) {
+                        guard->requestExtensionTrackThumbnailFromHost(extId, connId, artRef, sha256, std::move(done));
+                        return;
+                    }
+                    const quint64 token = ++guard->m_thumbCacheToken;
+                    guard->m_pendingThumbLookups.insert(token, {extId, connId, artRef, sha256, std::move(done)});
+                    guard->m_artworkCache->lookupExtensionRendition(guard->m_thumbCacheRoute, token, key);
+                }, Qt::QueuedConnection);
+                return;
+            }
+            core.extensionHost()->requestTrackThumbnail(extId, connId, artRef,
+                [guard, done = std::move(done)](QByteArray rgba, int side,
+                                                std::optional<ExtensionArtwork::CacheKey> admission) mutable {
+                    if (!guard) return;
+                    QMetaObject::invokeMethod(guard, [guard, rgba = std::move(rgba), side,
+                                                      admission = std::move(admission),
+                                                      done = std::move(done)]() mutable {
+                        if (!guard || !done) return;
+                        QImage image;
+                        if (side > 0 && rgba.size() == side * side * 4) {
+                            image = QImage(reinterpret_cast<const uchar *>(rgba.constData()),
+                                           side, side, QImage::Format_RGBA8888).copy();
+                        }
+                        if (!image.isNull() && guard->m_artworkCache && admission) {
+                            guard->m_artworkCache->storeExtensionRendition(*admission, image);
+                        }
+                        done(std::move(image));
+                    }, Qt::QueuedConnection);
+                }, sha256);
+        });
+        return;
+    }
+
+    requestExtensionTrackThumbnailFromHost(extId, connId, artRef, sha256, std::move(done));
+}
+
+void MainWindow::onExtensionThumbCacheReady(QUuid route, quint64 token, QImage cached)
+{
+    if (route != m_thumbCacheRoute) return;
+    const auto it = m_pendingThumbLookups.find(token);
+    if (it == m_pendingThumbLookups.end()) return;
+    PendingThumbCacheLookup pending = std::move(it.value());
+    m_pendingThumbLookups.erase(it);
+    if (!pending.done) return;
+    if (!cached.isNull()) {
+        pending.done(std::move(cached));
+        return;
+    }
+    requestExtensionTrackThumbnailFromHost(pending.extId, pending.connId, pending.artRef, pending.sha256,
+                                           std::move(pending.done));
+}
+
+void MainWindow::requestExtensionTrackThumbnailFromHost(const QString &extId, const QString &connId,
+                                                        const QString &artRef, const QString &sha256,
+                                                        std::function<void(QImage)> done)
+{
+    if (!done || !m_core) {
+        if (done) done({});
+        return;
+    }
+    const QPointer<MainWindow> guard(this);
+    m_core->post([guard, extId, connId, artRef, sha256, done = std::move(done)](AppCore &core) mutable {
         core.extensionHost()->requestTrackThumbnail(extId, connId, artRef,
-            [guard, done = std::move(done)](QByteArray rgba, int side) mutable {
+            [guard, done = std::move(done)](QByteArray rgba, int side,
+                                            std::optional<ExtensionArtwork::CacheKey> admission) mutable {
                 if (!guard) return;
-                QMetaObject::invokeMethod(guard, [guard, rgba = std::move(rgba), side, done = std::move(done)]() mutable {
+                QMetaObject::invokeMethod(guard, [guard, rgba = std::move(rgba), side,
+                                                  admission = std::move(admission),
+                                                  done = std::move(done)]() mutable {
                     if (!guard || !done) return;
                     QImage image;
                     if (side > 0 && rgba.size() == side * side * 4) {
                         image = QImage(reinterpret_cast<const uchar *>(rgba.constData()),
                                        side, side, QImage::Format_RGBA8888).copy();
                     }
+                    if (!image.isNull() && guard->m_artworkCache && admission) {
+                        guard->m_artworkCache->storeExtensionRendition(*admission, image);
+                    }
                     done(std::move(image));
                 }, Qt::QueuedConnection);
-            });
+            }, sha256);
     });
 }
 
@@ -4680,8 +4786,13 @@ QHash<QString, std::pair<int, QString>> MainWindow::lookupExtensionTrackRatings(
             ExtensionCatalogue::mediaTrackIdentity(ref->extensionId, ref->item,
                                                    muzaiten::musicdata::RecordKind::Recording));
         if (!rec || !*rec || (*rec)->empty()) continue;
-        pathToRec.insert(path, **rec);
-        subjects.push_back(**rec);
+        std::string canonical = **rec;
+        if (const auto canon = core->canonical(muzaiten::domain::AliasRelation::SameAs, canonical);
+            canon && !canon->canonical.empty()) {
+            canonical = canon->canonical;
+        }
+        pathToRec.insert(path, canonical);
+        subjects.push_back(canonical);
     }
     if (subjects.empty()) return result;
     const auto ratings = core->activeRatings(install->listener, subjects);

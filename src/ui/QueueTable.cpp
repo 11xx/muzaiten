@@ -484,16 +484,22 @@ public:
         }
     }
 
-    void notifyCoverForMedia(const QString &mediaPath, const QString &refKey)
+    void notifyCoverForMedia(const QString &mediaPath, const QString &refKey, const QString &albumKey)
     {
         if (!m_store) return;
         const auto &tracks = m_store->tracks();
         for (int row = 0; row < tracks.size(); ++row) {
             const Track &t = tracks.at(row);
             bool match = !mediaPath.isEmpty() && t.path == mediaPath;
-            if (!match && !refKey.isEmpty() && !t.extensionArtworkRef.isEmpty()) {
+            if (!match && (!refKey.isEmpty() || !albumKey.isEmpty())) {
                 if (const auto ref = MediaRef::fromUri(t.path)) {
-                    match = ExtensionCoverRegistry::refKey(ref->extensionId, t.extensionArtworkRef) == refKey;
+                    if (!refKey.isEmpty() && !t.extensionArtworkRef.isEmpty()
+                        && ExtensionCoverRegistry::refKey(ref->extensionId, t.extensionArtworkRef) == refKey) {
+                        match = true;
+                    } else if (!albumKey.isEmpty() && !t.extensionAlbumKey.isEmpty()
+                               && ExtensionCoverRegistry::albumKey(ref->extensionId, t.extensionAlbumKey) == albumKey) {
+                        match = true;
+                    }
                 }
             }
             if (match) {
@@ -703,9 +709,10 @@ QueueTable::QueueTable(QueueTablePreset preset, QWidget *parent)
 
     auto *queueModel = new QueueTableModel(this);
     queueModel->setCoverLookup([this](int row, const Track &track) { return coverForRow(row, track); });
-    ExtensionCoverRegistry::instance().subscribe(this, [this](const QString &mediaPath, const QString &refKey) {
-        onExtensionCoverStored(mediaPath, refKey);
-    });
+    ExtensionCoverRegistry::instance().subscribe(
+        this, [this](const QString &mediaPath, const QString &refKey, const QString &albumKey) {
+            onExtensionCoverStored(mediaPath, refKey, albumKey);
+        });
     auto *queueView = new QueueTableView(this);
     m_model = queueModel;
     m_view = queueView;
@@ -880,6 +887,10 @@ void QueueTable::setQueueStore(QueueStore *store)
         ++m_artGeneration;
         m_pendingArtTokens.clear();
         m_artTokenRows.clear();
+        for (auto it = m_missingArtTokens.begin(); it != m_missingArtTokens.end();) {
+            if (it->startsWith(QStringLiteral("ext|"))) it = m_missingArtTokens.erase(it);
+            else ++it;
+        }
         if (m_movedRows.has_value()) {
             const MovedRows moved = *m_movedRows;
             m_movedRows.reset();
@@ -906,6 +917,15 @@ void QueueTable::setQueueStore(QueueStore *store)
         // cursor; the status line stays accurate while a search is open.
         if (m_search != nullptr) {
             m_search->refresh();
+        }
+    });
+    connect(m_store, &QueueStore::trackChanged, this, [this](int row) {
+        if (m_store == nullptr || row < 0 || row >= m_store->tracks().size()) return;
+        const Track &track = m_store->tracks().at(row);
+        if (!track.extensionArtworkRef.isEmpty()) {
+            if (const auto ref = MediaRef::fromUri(track.path)) {
+                m_missingArtTokens.remove(QStringLiteral("ext|") + ref->extensionId + QLatin1Char('|') + track.extensionArtworkRef);
+            }
         }
     });
     connect(m_store, &QueueStore::currentIndexChanged, this, [this](int index) {
@@ -941,6 +961,22 @@ void QueueTable::setExtensionArtworkFetcher(std::function<void(const Track &, st
     m_view->viewport()->update();
 }
 
+void QueueTable::clearMissingExtensionArtwork()
+{
+    bool removedAny = false;
+    for (auto it = m_missingArtTokens.begin(); it != m_missingArtTokens.end();) {
+        if (it->startsWith(QStringLiteral("ext|"))) {
+            it = m_missingArtTokens.erase(it);
+            removedAny = true;
+        } else {
+            ++it;
+        }
+    }
+    if (removedAny && m_view && m_view->viewport()) {
+        m_view->viewport()->update();
+    }
+}
+
 void QueueTable::setArtworkFitMode(ArtworkFitMode mode, bool emitChanged)
 {
     auto *delegate = static_cast<QueueItemDelegate *>(m_itemDelegate);
@@ -962,8 +998,8 @@ void QueueTable::setLoadMoreState(bool hasMore, bool loading, bool dynamicFeed)
     m_loadMoreButton->setEnabled(!loading);
     if (dynamicFeed) {
         m_loadMoreButton->setText(loading
-            ? QStringLiteral("Generating more tracks...")
-            : QStringLiteral("Generate more tracks"));
+            ? QStringLiteral("Getting more tracks...")
+            : QStringLiteral("Get more tracks"));
     } else {
         m_loadMoreButton->setText(loading
             ? QStringLiteral("Loading more tracks...")
@@ -1015,23 +1051,28 @@ QPixmap QueueTable::coverForRow(int row, const Track &track)
     if (isExtensionMedia(track.path)) {
         const auto ref = MediaRef::fromUri(track.path);
         const QString extId = ref ? ref->extensionId : QString();
-        const QPixmap cached = ExtensionCoverRegistry::instance().lookup(track.path, extId, track.extensionArtworkRef);
+        const QPixmap cached = ExtensionCoverRegistry::instance().lookup(
+            track.path, extId, track.extensionArtworkRef, track.extensionAlbumKey);
         if (!cached.isNull()) return cached;
-        if (m_extensionArtworkFetcher && !track.extensionArtworkRef.isEmpty()
-            && !m_pendingArtTokens.contains(track.path) && !m_missingArtTokens.contains(track.path)) {
-            m_pendingArtTokens.insert(track.path);
-            const QPointer<QueueTable> guard(this);
-            const QString mediaPath = track.path;
-            const QString artRef = track.extensionArtworkRef;
-            m_extensionArtworkFetcher(track, [guard, mediaPath, extId, artRef](QImage img) {
-                if (!guard) return;
-                guard->m_pendingArtTokens.remove(mediaPath);
-                if (!img.isNull()) {
-                    ExtensionCoverRegistry::instance().remember(mediaPath, extId, artRef, QPixmap::fromImage(img));
-                } else {
-                    guard->m_missingArtTokens.insert(mediaPath);
-                }
-            });
+        if (m_extensionArtworkFetcher && !extId.isEmpty() && !track.extensionArtworkRef.isEmpty()) {
+            const QString fetchKey = QStringLiteral("ext|") + extId + QLatin1Char('|') + track.extensionArtworkRef;
+            if (!m_pendingArtTokens.contains(fetchKey) && !m_missingArtTokens.contains(fetchKey)) {
+                m_pendingArtTokens.insert(fetchKey);
+                const QPointer<QueueTable> guard(this);
+                const QString mediaPath = track.path;
+                const QString artRef = track.extensionArtworkRef;
+                const QString albumKey = track.extensionAlbumKey;
+                m_extensionArtworkFetcher(track, [guard, fetchKey, mediaPath, extId, artRef, albumKey](QImage img) {
+                    if (!guard) return;
+                    guard->m_pendingArtTokens.remove(fetchKey);
+                    if (!img.isNull()) {
+                        ExtensionCoverRegistry::instance().remember(
+                            mediaPath, extId, artRef, QPixmap::fromImage(img), albumKey);
+                    } else {
+                        guard->m_missingArtTokens.insert(fetchKey);
+                    }
+                });
+            }
         }
         return {};
     }
@@ -1072,9 +1113,9 @@ void QueueTable::onArtworkMissing(const QString &token, quint64 generation)
     m_missingArtTokens.insert(token);
 }
 
-void QueueTable::onExtensionCoverStored(const QString &mediaPath, const QString &refKey)
+void QueueTable::onExtensionCoverStored(const QString &mediaPath, const QString &refKey, const QString &albumKey)
 {
-    static_cast<QueueTableModel *>(m_model)->notifyCoverForMedia(mediaPath, refKey);
+    static_cast<QueueTableModel *>(m_model)->notifyCoverForMedia(mediaPath, refKey, albumKey);
 }
 
 void QueueTable::setPickReasonResolver(std::function<QString(const QString &)> resolver)

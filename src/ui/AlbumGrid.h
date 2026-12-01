@@ -25,6 +25,7 @@ class AlbumGrid final : public QListView {
 
 public:
     explicit AlbumGrid(QWidget *parent = nullptr);
+    ~AlbumGrid() override;
 
     void setArtworkCache(ArtworkCache *cache);
     // freshLoad = true when loading a different artist's albums; it shows a
@@ -80,6 +81,7 @@ public:
     // When true, the context menu also offers "(don't save to playlist)" queue
     // adds (the queue is mirroring a playlist).
     void setQueueIsPlaylistSourced(bool sourced) { m_queueIsPlaylistSourced = sourced; }
+    void refreshTheme();
     QVector<Search::MatchDocument> searchDocuments() const;
 
 signals:
@@ -113,6 +115,7 @@ protected:
     void resizeEvent(QResizeEvent *event) override;
     void scrollContentsBy(int dx, int dy) override;
     bool event(QEvent *event) override;
+    void changeEvent(QEvent *event) override;
 
 private:
     QRect ratingRectForIndex(const QModelIndex &index) const;
@@ -213,5 +216,6 @@ private:
     MusicSort::SortField m_sortField = MusicSort::SortField::Year;
     bool m_sortDescending = true; // newest first for Year
     bool m_sortReverseGroups = false;
+    bool m_refreshingTheme = false;
     QPoint m_wheelAngleRemainder;
 };

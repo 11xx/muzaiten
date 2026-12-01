@@ -1,4 +1,5 @@
 #include "core/TrackDisplay.h"
+#include "ui/ExtensionCoverRegistry.h"
 #include "ui/HeaderLabelStyle.h"
 #include "ui/OverlayScrollBar.h"
 #include "ui/PanelSearchBar.h"
@@ -805,11 +806,11 @@ private slots:
         full.setLoadMoreState(true, false, true);
         QVERIFY(!footer->isHidden());
         QVERIFY(btn->isEnabled());
-        QCOMPARE(btn->text(), QStringLiteral("Generate more tracks"));
+        QCOMPARE(btn->text(), QStringLiteral("Get more tracks"));
 
         full.setLoadMoreState(true, true, true);
         QVERIFY(!btn->isEnabled());
-        QCOMPARE(btn->text(), QStringLiteral("Generating more tracks..."));
+        QCOMPARE(btn->text(), QStringLiteral("Getting more tracks..."));
 
         full.setLoadMoreState(false, false);
         QVERIFY(footer->isHidden());
@@ -920,6 +921,54 @@ private slots:
         QCOMPARE(trackTable.model()->index(1, 8).data().toString(), QStringLiteral("2024-03-15"));
         QCOMPARE(trackTable.model()->index(2, 8).data().toString(), QStringLiteral("2026-05-19"));
         QCOMPARE(trackTable.model()->index(3, 8).data().toString(), QString());
+    }
+
+    void extensionCoverRegistrySharesCoversByAlbumKeyAndClearsPerExtension()
+    {
+        auto &reg = ExtensionCoverRegistry::instance();
+        reg.clear();
+
+        QPixmap red(16, 16);
+        red.fill(Qt::red);
+        QPixmap blue(16, 16);
+        blue.fill(Qt::blue);
+
+        QString seenMedia;
+        QString seenRef;
+        QString seenAlbum;
+        QObject owner;
+        reg.subscribe(&owner, [&](const QString &m, const QString &r, const QString &a) {
+            seenMedia = m;
+            seenRef = r;
+            seenAlbum = a;
+        });
+
+        reg.remember(QStringLiteral("muzaiten-ext://org.muzaiten.ytm/v1"),
+                     QStringLiteral("org.muzaiten.ytm"), QStringLiteral("art-1"),
+                     red, QStringLiteral("alb-42"));
+        reg.remember(QStringLiteral("muzaiten-ext://org.muzaiten.other/o1"),
+                     QStringLiteral("org.muzaiten.other"), QStringLiteral("art-o1"),
+                     blue, QStringLiteral("alb-99"));
+
+        QCOMPARE(seenMedia, QStringLiteral("muzaiten-ext://org.muzaiten.other/o1"));
+        QCOMPARE(seenRef, ExtensionCoverRegistry::refKey(QStringLiteral("org.muzaiten.other"), QStringLiteral("art-o1")));
+        QCOMPARE(seenAlbum, ExtensionCoverRegistry::albumKey(QStringLiteral("org.muzaiten.other"), QStringLiteral("alb-99")));
+
+        // A sibling track on the same release hits the shared album cover without its own mediaPath or artRef cached.
+        const QPixmap shared = reg.lookup(QStringLiteral("muzaiten-ext://org.muzaiten.ytm/v2"),
+                                          QStringLiteral("org.muzaiten.ytm"), QStringLiteral("art-unseen"),
+                                          QStringLiteral("alb-42"));
+        QVERIFY(!shared.isNull());
+        QCOMPARE(shared.size(), QSize(16, 16));
+
+        // Clearing one extension preserves covers cached for other extensions.
+        reg.clearExtension(QStringLiteral("org.muzaiten.ytm"));
+        QVERIFY(reg.lookup(QStringLiteral("muzaiten-ext://org.muzaiten.ytm/v2"),
+                           QStringLiteral("org.muzaiten.ytm"), {}, QStringLiteral("alb-42")).isNull());
+        QVERIFY(!reg.lookup(QStringLiteral("muzaiten-ext://org.muzaiten.other/o1"),
+                            QStringLiteral("org.muzaiten.other"), QStringLiteral("art-o1"),
+                            QStringLiteral("alb-99")).isNull());
+        reg.clear();
     }
 };
 

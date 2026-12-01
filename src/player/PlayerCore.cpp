@@ -1916,6 +1916,110 @@ void PlayerCore::patchTracksFromMetadata(const QVector<Track> &tracks)
     }
 }
 
+bool PlayerCore::mergeExtensionTrackMetadata(const QHash<QString, Track> &updates)
+{
+    if (updates.isEmpty() || m_queue.isEmpty()) {
+        return false;
+    }
+
+    const auto mergeOne = [](Track &dst, const Track &src) -> bool {
+        bool changed = false;
+        if (dst.title.isEmpty() && !src.title.isEmpty()) {
+            dst.title = src.title;
+            changed = true;
+        }
+        if (dst.artistName.isEmpty() && !src.artistName.isEmpty()) {
+            dst.artistName = src.artistName;
+            changed = true;
+        }
+        if (dst.albumTitle.isEmpty() && !src.albumTitle.isEmpty()) {
+            dst.albumTitle = src.albumTitle;
+            changed = true;
+        }
+        if (!src.date.isEmpty()
+            && (dst.date.isEmpty()
+                || (src.date.size() > dst.date.size() && src.date.startsWith(dst.date)))) {
+            dst.date = src.date;
+            changed = true;
+        }
+        if (dst.durationMs <= 0 && src.durationMs > 0) {
+            dst.durationMs = src.durationMs;
+            changed = true;
+        }
+        if (dst.trackNumber <= 0 && src.trackNumber > 0) {
+            dst.trackNumber = src.trackNumber;
+            changed = true;
+        }
+        if (dst.extensionAlbumKey.isEmpty() && !src.extensionAlbumKey.isEmpty()) {
+            dst.extensionAlbumKey = src.extensionAlbumKey;
+            changed = true;
+        }
+        if (dst.extensionArtistKey.isEmpty() && !src.extensionArtistKey.isEmpty()) {
+            dst.extensionArtistKey = src.extensionArtistKey;
+            changed = true;
+        }
+        if (dst.extensionLikeStatus.isEmpty() && !src.extensionLikeStatus.isEmpty()) {
+            dst.extensionLikeStatus = src.extensionLikeStatus;
+            changed = true;
+        }
+        if (dst.extensionListingId.isEmpty() && !src.extensionListingId.isEmpty()) {
+            dst.extensionListingId = src.extensionListingId;
+            changed = true;
+        }
+        if (dst.extensionConnectionId.isEmpty() && !src.extensionConnectionId.isEmpty()) {
+            dst.extensionConnectionId = src.extensionConnectionId;
+            changed = true;
+        }
+        if (!src.extensionArtworkRef.isEmpty()
+            && (dst.extensionArtworkRef.isEmpty()
+                || (dst.extensionArtworkSha256.isEmpty() && !src.extensionArtworkSha256.isEmpty()))) {
+            dst.extensionArtworkRef = src.extensionArtworkRef;
+            if (!src.extensionArtworkSha256.isEmpty()) {
+                dst.extensionArtworkSha256 = src.extensionArtworkSha256;
+            }
+            if (src.extensionArtworkWidth > 0) dst.extensionArtworkWidth = src.extensionArtworkWidth;
+            if (src.extensionArtworkHeight > 0) dst.extensionArtworkHeight = src.extensionArtworkHeight;
+            changed = true;
+        }
+        if (!dst.localCatalogue && src.localCatalogue) {
+            dst.localCatalogue = src.localCatalogue;
+            changed = true;
+        }
+        if (dst.effectiveRating0To100 < 0 && src.effectiveRating0To100 >= 0) {
+            dst.effectiveRating0To100 = src.effectiveRating0To100;
+            dst.hasUserRating = src.hasUserRating;
+            changed = true;
+        }
+        return changed;
+    };
+
+    QVector<int> changedRows;
+    bool currentChanged = false;
+    for (int row = 0; row < m_queue.size(); ++row) {
+        Track &queuedTrack = m_queue[row];
+        if (!isExtensionMedia(queuedTrack.path)) continue;
+        const auto it = updates.constFind(queuedTrack.path);
+        if (it == updates.cend()) continue;
+        if (mergeOne(queuedTrack, it.value())) {
+            changedRows.push_back(row);
+            if (m_queueIndex == row || (!m_currentTrack.path.isEmpty() && m_currentTrack.path == queuedTrack.path)) {
+                if (mergeOne(m_currentTrack, queuedTrack)) {
+                    currentChanged = true;
+                }
+            }
+        }
+    }
+
+    if (changedRows.isEmpty()) {
+        return false;
+    }
+    emit queueTracksChanged(changedRows);
+    if (currentChanged) {
+        emit currentTrackUpdated(m_currentTrack);
+    }
+    return true;
+}
+
 void PlayerCore::markTracksMissing(const QStringList &paths)
 {
     setTracksMissing(paths, true);

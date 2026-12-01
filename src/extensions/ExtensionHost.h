@@ -94,9 +94,16 @@ public:
     // Use a descriptor issued to this owner's current catalogue result.
     Async::RequestId requestArtwork(QObject &owner, const ExtensionCatalogue::Session &session,
                                     const ExtensionCatalogue::Artwork &artwork, ExtensionArtwork::Reply done);
-    // Lightweight sandboxed thumbnail fetch for queued/displayed extension tracks (returns RGBA8888 bytes and side px).
+    // Deterministic disk cache key for an extension track thumbnail when sha256 is known.
+    std::optional<ExtensionArtwork::CacheKey> trackThumbnailCacheKey(const QString &extensionId,
+                                                                     const QString &connectionId,
+                                                                     const QString &artworkRef,
+                                                                     const QString &sha256Hex) const;
+    // Lightweight sandboxed thumbnail fetch for queued/displayed extension tracks (returns RGBA8888 bytes, side px, and optional cache admission key).
     Async::RequestId requestTrackThumbnail(const QString &extensionId, const QString &connectionId,
-                                           const QString &artworkRef, std::function<void(QByteArray, int)> done);
+                                           const QString &artworkRef,
+                                           std::function<void(QByteArray, int, std::optional<ExtensionArtwork::CacheKey>)> done,
+                                           const QString &sha256Hex = {});
     void closeCatalogue(QObject &owner);
     void openCatalogueRoute(QUuid route, quint64 serial, QString extension, QString destination);
     void queryCatalogueRoute(QUuid route, quint64 serial, ExtensionCatalogue::Query query);

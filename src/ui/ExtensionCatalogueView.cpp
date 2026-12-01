@@ -75,8 +75,8 @@ constexpr int kMaxListRowH = 64;
 constexpr int kDefaultListRowH = 48;
 constexpr int kListRowStep = 2;
 
-constexpr qint64 kTabCacheIdleTtlMs = 20LL * 60LL * 1000LL;
-constexpr int kMaxCachedTabs = 12;
+constexpr qint64 kTabCacheIdleTtlMs = 60LL * 60LL * 1000LL;
+constexpr int kMaxCachedTabs = 24;
 
 constexpr QLatin1StringView kSettingTableSettings("extensionCatalogue.tableSettings");
 constexpr QLatin1StringView kSettingGridCoverSide("extensionCatalogue.gridCoverSide");
@@ -1415,6 +1415,7 @@ void ExtensionCatalogueView::saveCurrentTabToCache()
     entry.pageQuery = m_pageQuery;
     entry.page = m_lastPage;
     entry.presentation = m_lastPresentation;
+    entry.resolvedCovers = m_pageResolvedCovers;
     entry.scrollY = m_pageScroll ? m_pageScroll->verticalScrollBar()->value() : 0;
     entry.lastInteractionMs = m_activeLastInteractionMs > 0
         ? m_activeLastInteractionMs
@@ -1487,6 +1488,7 @@ void ExtensionCatalogueView::setExtensions(const QVector<ExtensionStatus> &exten
         if (prev != m_allExtensions.end()
             && extensionAccountSignature(*prev) != extensionAccountSignature(ext)) {
             evictCachedTabsForExtension(ext.id);
+            ExtensionCoverRegistry::instance().clearExtension(ext.id);
         }
     }
     m_allExtensions = extensions;
@@ -1494,6 +1496,7 @@ void ExtensionCatalogueView::setExtensions(const QVector<ExtensionStatus> &exten
     const auto it = std::ranges::find(extensions, m_extension, &ExtensionStatus::id);
     if (it == extensions.end()) {
         evictCachedTabsForExtension(m_extension);
+        ExtensionCoverRegistry::instance().clearExtension(m_extension);
         return;
     }
     m_destinations = it->destinations;
@@ -1502,6 +1505,7 @@ void ExtensionCatalogueView::setExtensions(const QVector<ExtensionStatus> &exten
     const bool accountChanged = (m_accountLabel != it->accountLabel || m_accountHandle != it->accountHandle);
     if (newSig != m_accountSignature) {
         evictCachedTabsForExtension(m_extension);
+        ExtensionCoverRegistry::instance().clearExtension(m_extension);
         m_accountSignature = newSig;
     }
     m_accountLabel = it->accountLabel;
@@ -1940,6 +1944,7 @@ void ExtensionCatalogueView::reopen(bool forceRefresh)
                 clearDetail();
                 m_stack->setCurrentWidget(m_page);
                 m_pageCovers.serial = restored.serial;
+                m_pageResolvedCovers = std::move(restored.resolvedCovers);
                 displayPage(restored.page, restored.presentation, false);
                 controls();
                 rebuildOverflowMenu();
@@ -1994,6 +1999,7 @@ void ExtensionCatalogueView::leave()
 void ExtensionCatalogueView::clearPage()
 {
     m_pageCovers = {};
+    m_pageResolvedCovers.clear();
     m_next = {};
     m_items.clear();
     m_lastPage = {};
@@ -2188,6 +2194,7 @@ void ExtensionCatalogueView::accept(Update update)
     touchInteraction();
     if (auto *page = std::get_if<Page>(&result.content)) {
         m_pageCovers.serial = update.serial;
+        if (!wasAppending) m_pageResolvedCovers.clear();
         displayPage(std::move(*page), result.presentation, wasAppending);
         if (m_pendingDetailOpen) {
             DetailHistoryEntry target = *m_pendingDetailOpen;
@@ -3604,7 +3611,7 @@ void ExtensionCatalogueView::updateDetailFooter()
     m_detailLoadMoreBtn->setVisible(hasMore || m_detailLoadingMore);
     m_detailLoadMoreBtn->setEnabled(hasMore && !m_detailLoadingMore);
     if (m_detailDynamic) {
-        m_detailLoadMoreBtn->setText(m_detailLoadingMore ? u"Generating more…"_s : u"Generate more tracks"_s);
+        m_detailLoadMoreBtn->setText(m_detailLoadingMore ? u"Getting more…"_s : u"Get more tracks"_s);
     } else {
         m_detailLoadMoreBtn->setText(m_detailLoadingMore ? u"Loading more…"_s : u"Load more tracks"_s);
     }
@@ -4013,7 +4020,16 @@ void ExtensionCatalogueView::sendCover(QUuid route, quint64 token, QImage cached
 void ExtensionCatalogueView::acceptCover(ExtensionArtwork::RouteImage update)
 {
     if (update.token == 0) {
+        for (auto &tab : m_tabCache) {
+            if (tab.route == update.route || (!m_extension.isEmpty() && tab.extensionId == m_extension)) {
+                tab.resolvedCovers.clear();
+            }
+        }
         if (update.route != m_route) return;
+        m_pageResolvedCovers.clear();
+        if (!m_extension.isEmpty()) {
+            ExtensionCoverRegistry::instance().clearExtension(m_extension);
+        }
         for (auto *surface : {&m_pageCovers, &m_detailCovers}) {
             surface->serial = 0;
             for (const auto &cover : surface->covers)
@@ -4035,11 +4051,16 @@ void ExtensionCatalogueView::acceptCover(ExtensionArtwork::RouteImage update)
     auto image = QImage(reinterpret_cast<const uchar *>(update.rgba.constData()), side, side, QImage::Format_RGBA8888).copy();
     if (m_cache && update.admission) m_cache->storeExtensionRendition(*update.admission, image);
     const QPixmap pm = QPixmap::fromImage(std::move(image));
+    if (!completed.detail && !pm.isNull() && !cover.descriptor.handle.isNull()) {
+        m_pageResolvedCovers.insert({cover.descriptor.handle, static_cast<int>(cover.size)}, pm);
+    }
     const QIcon icon(pm);
     for (const auto &target : cover.targets) {
         setCover(target, cover.size, icon);
-        if (!pm.isNull() && (!target.mediaPath.isEmpty() || !cover.descriptor.ref.isEmpty())) {
-            ExtensionCoverRegistry::instance().remember(target.mediaPath, m_extension, cover.descriptor.ref, pm);
+        if (!pm.isNull()
+            && (!target.mediaPath.isEmpty() || !cover.descriptor.ref.isEmpty() || !target.albumKey.isEmpty())) {
+            ExtensionCoverRegistry::instance().remember(
+                target.mediaPath, m_extension, cover.descriptor.ref, pm, target.albumKey);
         }
     }
 }
@@ -4071,6 +4092,21 @@ void ExtensionCatalogueView::setCover(const CoverTarget &target, ExtensionArtwor
 
 void ExtensionCatalogueView::addCover(const Item &item, ExtensionArtwork::Size size, CoverTarget target, bool detail)
 {
+    if (target.albumKey.isEmpty()) {
+        if (item.release && item.release->ref && !item.release->ref->key.isEmpty()) {
+            target.albumKey = item.release->ref->key;
+        } else if ((item.kind == SubjectKind::Release || item.kind == SubjectKind::ReleaseGroup)
+                   && !item.source.ref.key.isEmpty()) {
+            target.albumKey = item.source.ref.key;
+        }
+    }
+    if (!detail && item.artwork && !item.artwork->handle.isNull()) {
+        const auto resolvedIt = m_pageResolvedCovers.constFind({item.artwork->handle, static_cast<int>(size)});
+        if (resolvedIt != m_pageResolvedCovers.cend() && !resolvedIt.value().isNull()) {
+            setCover(target, size, QIcon(resolvedIt.value()));
+            return;
+        }
+    }
     setCover(target, size, {});
     if (!item.artwork || item.artwork->handle.isNull()) return;
     auto &covers = (detail ? m_detailCovers : m_pageCovers).covers;

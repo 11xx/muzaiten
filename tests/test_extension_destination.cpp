@@ -1710,7 +1710,7 @@ private slots:
             maybeShot(u"detail_album_scrolled"_s);
         }
 
-        // 9. Dynamic Mix detail: never auto-paginates; manual Generate more tracks button stays visible.
+        // 9. Dynamic Mix detail: never auto-paginates; manual Get more tracks button stays visible.
         {
             Item mixRoot = makePlaylistItem(2, u"My Supermix"_s);
             QVector<Item> mixTracks;
@@ -1725,7 +1725,7 @@ private slots:
             QVERIFY(!view.shouldAutoPaginateDetail());
             QVERIFY(view.m_detailFooterWidget && view.m_detailFooterWidget->isVisible());
             QVERIFY(view.m_detailLoadMoreBtn && view.m_detailLoadMoreBtn->isVisible());
-            QCOMPARE(view.m_detailLoadMoreBtn->text(), u"Generate more tracks"_s);
+            QCOMPARE(view.m_detailLoadMoreBtn->text(), u"Get more tracks"_s);
             maybeShot(u"detail_dynamic_mix"_s);
         }
 

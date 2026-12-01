@@ -494,6 +494,13 @@ MusicExplorerView::MusicExplorerView(QWidget *parent)
     });
 }
 
+MusicExplorerView::~MusicExplorerView()
+{
+    if (qApp != nullptr) {
+        qApp->removeEventFilter(this);
+    }
+}
+
 void MusicExplorerView::setArtworkCache(ArtworkCache *cache)
 {
     if (m_artworkCache == cache) return;
@@ -907,7 +914,7 @@ QVector<Search::MatchDocument> MusicExplorerView::trackSearchDocuments() const
 
 bool MusicExplorerView::eventFilter(QObject *watched, QEvent *event)
 {
-    if (watched == m_scroll->viewport() && event->type() == QEvent::Resize && !m_rebuildingLayout) {
+    if (m_scroll != nullptr && watched == m_scroll->viewport() && event->type() == QEvent::Resize && !m_rebuildingLayout) {
         const int columns = columnCountForWidth(availableGridWidth());
         const bool metricsChanged = recomputeEffectiveMetrics();
         if (columns != m_columnCount || metricsChanged) {
@@ -976,15 +983,50 @@ void MusicExplorerView::refreshActiveHighlight()
     }
 }
 
+void MusicExplorerView::refreshTheme()
+{
+    if (m_refreshingTheme) {
+        return;
+    }
+    m_refreshingTheme = true;
+    const auto repolish = [](QWidget *w) {
+        if (w == nullptr) return;
+        if (w->style() != nullptr) {
+            w->style()->unpolish(w);
+            w->style()->polish(w);
+        }
+        w->update();
+    };
+    repolish(this);
+    repolish(m_scroll);
+    if (m_scroll != nullptr) {
+        repolish(m_scroll->viewport());
+    }
+    repolish(m_content);
+    for (AlbumCard *card : m_cards) {
+        if (card != nullptr) {
+            card->update();
+        }
+    }
+    if (m_expandedPanel != nullptr) {
+        repolish(m_expandedPanel);
+        refreshExpandedPanelBackdrop();
+    }
+    m_refreshingTheme = false;
+}
+
 void MusicExplorerView::changeEvent(QEvent *event)
 {
     QWidget::changeEvent(event);
-    if (event->type() == QEvent::PaletteChange
-        || event->type() == QEvent::ApplicationPaletteChange
-        || event->type() == QEvent::StyleChange) {
-        if (m_expandedPanel != nullptr) {
-            refreshExpandedPanelBackdrop();
-        }
+    if (!m_refreshingTheme
+        && (event->type() == QEvent::PaletteChange
+            || event->type() == QEvent::ApplicationPaletteChange
+            || event->type() == QEvent::StyleChange
+            || event->type() == QEvent::ThemeChange)) {
+        refreshTheme();
+        QTimer::singleShot(0, this, [this]() {
+            refreshTheme();
+        });
     } else if (event->type() == QEvent::ActivationChange && window()->isActiveWindow() && isVisible()) {
         // Some window managers reactivate the window without restoring keyboard
         // focus, leaving nothing focused so hjkl stop working until a click.

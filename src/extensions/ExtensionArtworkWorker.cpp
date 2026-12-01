@@ -395,7 +395,9 @@ CheckedImage verify(const Root &root, const StagedFile &file, const ExtensionCat
         if (!permit.active()) return {{}, u"canceled"_s};
         auto scaled = squareRendition(image, *rendition, permit);
         if (scaled.isEmpty()) return {{}, u"canceled"_s};
+        QByteArray verifiedSha = std::move(image.sha256);
         image = {};
+        image.sha256 = std::move(verifiedSha);
         image.rendition = std::move(scaled);
     }
     return {std::move(image), {}};

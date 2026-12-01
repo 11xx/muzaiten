@@ -27,6 +27,7 @@ private slots:
     void unmarkLastKeyboardMarkClearsNarrowing();
     void unmarkAllClearsNarrowing();
     void displayAlbumRatingsSortAndShowToolTips();
+    void livePaletteChangeRefreshesThemeWithoutCrash();
 
 private:
     static QVector<Album> makeAlbums();
@@ -292,6 +293,27 @@ void AlbumGridTest::displayAlbumRatingsSortAndShowToolTips()
     grid->setAlbums(albums, false);
     QCOMPARE(grid->model()->index(0, 0).data(AlbumKeyRole).toString(), QStringLiteral("core-obs-album/unrated"));
     QCOMPARE(grid->model()->index(3, 0).data(AlbumKeyRole).toString(), QStringLiteral("release_01j00000000000000000000001"));
+}
+
+void AlbumGridTest::livePaletteChangeRefreshesThemeWithoutCrash()
+{
+    const QVector<Album> albums = makeAlbums();
+    std::unique_ptr<AlbumGrid> grid(makeGrid(albums));
+
+    const QPalette original = qApp->palette();
+    QPalette dark = original;
+    dark.setColor(QPalette::Window, QColor(24, 24, 28));
+    dark.setColor(QPalette::Base, QColor(30, 30, 34));
+    dark.setColor(QPalette::Text, QColor(235, 235, 240));
+    dark.setColor(QPalette::WindowText, QColor(235, 235, 240));
+    qApp->setPalette(dark);
+    QCoreApplication::processEvents();
+    QCOMPARE(grid->rowCount(), 3);
+    QVERIFY(!grid->model()->index(0, 0).data(Qt::DecorationRole).value<QIcon>().isNull());
+
+    qApp->setPalette(original);
+    QCoreApplication::processEvents();
+    QCOMPARE(grid->rowCount(), 3);
 }
 
 QTEST_MAIN(AlbumGridTest)

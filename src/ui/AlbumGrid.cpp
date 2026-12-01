@@ -163,6 +163,13 @@ AlbumGrid::AlbumGrid(QWidget *parent)
     });
 }
 
+AlbumGrid::~AlbumGrid()
+{
+    if (qApp != nullptr) {
+        qApp->removeEventFilter(this);
+    }
+}
+
 void AlbumGrid::setArtworkCache(ArtworkCache *cache)
 {
     if (m_artworkCache == cache) {
@@ -1144,6 +1151,52 @@ bool AlbumGrid::event(QEvent *event)
         updateArtworkRequestSize();
     }
     return QListView::event(event);
+}
+
+void AlbumGrid::changeEvent(QEvent *event)
+{
+    QListView::changeEvent(event);
+    if (!m_refreshingTheme
+        && (event->type() == QEvent::PaletteChange
+            || event->type() == QEvent::ApplicationPaletteChange
+            || event->type() == QEvent::StyleChange
+            || event->type() == QEvent::ThemeChange)) {
+        refreshTheme();
+        QTimer::singleShot(0, this, [this]() {
+            refreshTheme();
+        });
+    }
+}
+
+void AlbumGrid::refreshTheme()
+{
+    if (m_refreshingTheme) {
+        return;
+    }
+    m_refreshingTheme = true;
+    if (style() != nullptr) {
+        style()->unpolish(this);
+        style()->polish(this);
+        if (viewport() != nullptr && viewport()->style() != nullptr) {
+            viewport()->style()->unpolish(viewport());
+            viewport()->style()->polish(viewport());
+        }
+    }
+    if (auto *itemModel = qobject_cast<QStandardItemModel *>(model()); itemModel != nullptr) {
+        const QIcon fallback = fallbackIcon();
+        for (int row = 0; row < itemModel->rowCount(); ++row) {
+            if (!m_residentArtwork.contains(row)) {
+                if (QStandardItem *item = itemModel->item(row); item != nullptr) {
+                    item->setIcon(fallback);
+                }
+            }
+        }
+    }
+    update();
+    if (viewport() != nullptr) {
+        viewport()->update();
+    }
+    m_refreshingTheme = false;
 }
 
 void AlbumGrid::applySettingsToItems()

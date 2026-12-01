@@ -312,6 +312,18 @@ public:
     Async::RequestId playbackCoverRequest = 0;
     QUuid waitingPlaybackCover;
 
+    using TrackThumbCallback = std::function<void(QByteArray, int, std::optional<ExtensionArtwork::CacheKey>)>;
+    struct PendingTrackThumb {
+        QString key;
+        QString extensionId;
+        QString connectionId;
+        QString artworkRef;
+        QString sha256Hex;
+        QVector<TrackThumbCallback> callbacks;
+    };
+    QVector<PendingTrackThumb> pendingTrackThumbs;
+    QHash<QString, QVector<TrackThumbCallback>> activeTrackThumbCallbacks;
+
     struct ArtworkPending {
         QObject *key;
         QPointer<QObject> owner;
@@ -2115,14 +2127,77 @@ public:
         else finishArtworkFailure(it, code);
         if (cancelWire && sameProcess && entry->process) entry->process->cancel(request);
     }
+    void pumpPendingTrackThumbnails()
+    {
+        using namespace ExtensionArtwork;
+        if (shuttingDown || !waitingPlaybackCover.isNull()) return;
+        while (!pendingTrackThumbs.isEmpty() && artwork.size() < ExtensionArtwork::maxPending) {
+            PendingTrackThumb job = pendingTrackThumbs.takeFirst();
+            if (activeTrackThumbCallbacks.contains(job.key)) {
+                auto &waiters = activeTrackThumbCallbacks[job.key];
+                for (auto &cb : job.callbacks) waiters.append(std::move(cb));
+                continue;
+            }
+            auto *entry = find(job.extensionId);
+            if (!entry || !entry->binding || !entry->process || !entry->process->running()) {
+                for (auto &cb : job.callbacks) {
+                    if (cb) QTimer::singleShot(0, q, [cb = std::move(cb)]() mutable { cb({}, 0, {}); });
+                }
+                continue;
+            }
+            const ExtensionConnectionRef conn = (!job.connectionId.isEmpty() && entry->binding->id == job.connectionId)
+                ? *entry->binding
+                : *entry->binding;
+            ExtensionCatalogue::Session session{job.extensionId, entry->approval.fingerprint, entry->generation, conn};
+            if (!artworkSessionAdmission(session).isEmpty()) {
+                for (auto &cb : job.callbacks) {
+                    if (cb) QTimer::singleShot(0, q, [cb = std::move(cb)]() mutable { cb({}, 0, {}); });
+                }
+                continue;
+            }
+            std::optional<QByteArray> shaOpt;
+            if (job.sha256Hex.size() == 64) {
+                const QByteArray decoded = QByteArray::fromHex(job.sha256Hex.toLatin1());
+                if (decoded.size() == 32) shaOpt = decoded;
+            }
+            ExtensionCatalogue::Artwork descriptor{job.artworkRef, shaOpt, std::nullopt, std::nullopt, QUuid::createUuid()};
+            activeTrackThumbCallbacks.insert(job.key, std::move(job.callbacks));
+            const auto req = ++nextRequest;
+            constexpr int side = static_cast<int>(Size::Header);
+            const QString thumbKey = job.key;
+            fetchArtwork(req, *q, {}, session, descriptor, [this, thumbKey, session, descriptor](auto reply) mutable {
+                auto callbacks = activeTrackThumbCallbacks.take(thumbKey);
+                QByteArray rgba;
+                int outSide = 0;
+                std::optional<ExtensionArtwork::CacheKey> admission;
+                if (reply.ok() && reply.value && reply.value->image.rendition.size() == side * side * 4) {
+                    rgba = std::move(reply.value->image.rendition);
+                    outSide = side;
+                    ExtensionCatalogue::Artwork verified = descriptor;
+                    if (!verified.sha256 && reply.value->image.sha256.size() == 32) {
+                        verified.sha256 = reply.value->image.sha256;
+                    }
+                    admission = ExtensionArtwork::cacheKey(session, verified, Size::Header);
+                }
+                for (auto &cb : callbacks) {
+                    if (cb) cb(rgba, outSide, admission);
+                }
+            }, Size::Header);
+        }
+    }
     void releaseArtworkSlot(QHash<Async::RequestId, ArtworkPending>::iterator it)
     {
         artwork.erase(it);
-        if (waitingPlaybackCover.isNull()) return;
-        QTimer::singleShot(0, q, [this] {
-            if (!shuttingDown && !waitingPlaybackCover.isNull())
-                requestPlaybackArtwork(std::exchange(waitingPlaybackCover, {}), {});
-        });
+        if (!waitingPlaybackCover.isNull()) {
+            QTimer::singleShot(0, q, [this] {
+                if (!shuttingDown && !waitingPlaybackCover.isNull())
+                    requestPlaybackArtwork(std::exchange(waitingPlaybackCover, {}), {});
+            });
+            return;
+        }
+        if (!pendingTrackThumbs.isEmpty()) {
+            QTimer::singleShot(0, q, [this] { pumpPendingTrackThumbnails(); });
+        }
     }
     void finishArtworkFailure(QHash<Async::RequestId, ArtworkPending>::iterator it, QString code)
     {
@@ -3120,11 +3195,15 @@ bool parseRadioPageObject(const QString &extensionId, const QJsonObject &reply, 
     if (tracksArr.size() > 500) {
         return false;
     }
+    const QString connId = reply.value(QStringLiteral("connection")).toString();
     out.tracks.reserve(tracksArr.size());
     for (const auto &value : tracksArr) {
         Track track;
         if (!parseExtensionTrackObject(extensionId, value.toObject(), track)) {
             return false;
+        }
+        if (track.extensionConnectionId.isEmpty() && !connId.isEmpty()) {
+            track.extensionConnectionId = connId;
         }
         out.tracks.append(std::move(track));
     }
@@ -3211,6 +3290,7 @@ Async::RequestId ExtensionHost::readExtensionPlaylist(const QString &id, const Q
                 const auto itemsArr = itemsVal.toArray();
                 bool valid = !detail.playlistId.isEmpty() && !detail.revision.isEmpty()
                     && itemsVal.isArray() && itemsArr.size() <= 5000;
+                const QString connId = reply.value->value(QStringLiteral("connection")).toString();
                 for (const auto &val : itemsArr) {
                     const auto obj = val.toObject();
                     ExtensionPlaylistItem entry;
@@ -3219,6 +3299,9 @@ Async::RequestId ExtensionHost::readExtensionPlaylist(const QString &id, const Q
                     if (entry.occurrenceKey.isEmpty() || !parseExtensionTrackObject(id, obj, entry.track)) {
                         valid = false;
                         break;
+                    }
+                    if (entry.track.extensionConnectionId.isEmpty() && !connId.isEmpty()) {
+                        entry.track.extensionConnectionId = connId;
                     }
                     entry.track.queueOccurrenceId = entry.occurrenceKey;
                     detail.items.append(std::move(entry));
@@ -3379,38 +3462,90 @@ Async::RequestId ExtensionHost::requestArtwork(QObject &owner, const ExtensionCa
 {
     return d->requestArtwork(owner, session, artwork, std::move(done));
 }
-Async::RequestId ExtensionHost::requestTrackThumbnail(const QString &extensionId, const QString &connectionId,
-                                                      const QString &artworkRef, std::function<void(QByteArray, int)> done)
+std::optional<ExtensionArtwork::CacheKey> ExtensionHost::trackThumbnailCacheKey(
+    const QString &extensionId, const QString &connectionId, const QString &artworkRef, const QString &sha256Hex) const
+{
+    using namespace ExtensionArtwork;
+    if (extensionId.isEmpty() || artworkRef.isEmpty() || sha256Hex.size() != 64 || d->shuttingDown) {
+        return std::nullopt;
+    }
+    const QByteArray digest = QByteArray::fromHex(sha256Hex.toLatin1());
+    if (digest.size() != 32) return std::nullopt;
+    const auto *entry = d->find(extensionId);
+    if (!entry) return std::nullopt;
+    ExtensionConnectionRef conn;
+    if (entry->binding) {
+        conn = *entry->binding;
+    } else {
+        for (const auto &stored : entry->connections) {
+            if (stored.removed || stored.status.retired) continue;
+            if (!connectionId.isEmpty() && stored.status.ref.id == connectionId) {
+                conn = stored.status.ref;
+                break;
+            }
+            if (conn.id.isEmpty()) {
+                conn = stored.status.ref;
+            }
+        }
+        if (conn.id.isEmpty() && !connectionId.isEmpty()) {
+            conn.id = connectionId;
+        }
+    }
+    if (conn.id.isEmpty()) return std::nullopt;
+    ExtensionCatalogue::Session session{extensionId, entry->approval.fingerprint, entry->generation, conn};
+    ExtensionCatalogue::Artwork descriptor{artworkRef, digest, std::nullopt, std::nullopt, {}};
+    return ExtensionArtwork::cacheKey(session, descriptor, Size::Header);
+}
+
+Async::RequestId ExtensionHost::requestTrackThumbnail(
+    const QString &extensionId, const QString &connectionId, const QString &artworkRef,
+    std::function<void(QByteArray, int, std::optional<ExtensionArtwork::CacheKey>)> done,
+    const QString &sha256Hex)
 {
     using namespace ExtensionArtwork;
     if (!done || extensionId.isEmpty() || artworkRef.isEmpty() || d->shuttingDown) {
-        if (done) QTimer::singleShot(0, this, [done = std::move(done)]() { done({}, 0); });
+        if (done) QTimer::singleShot(0, this, [done = std::move(done)]() mutable { done({}, 0, {}); });
         return 0;
     }
     auto *entry = d->find(extensionId);
     if (!entry || !entry->binding || !entry->process || !entry->process->running()) {
-        QTimer::singleShot(0, this, [done = std::move(done)]() { done({}, 0); });
+        QTimer::singleShot(0, this, [done = std::move(done)]() mutable { done({}, 0, {}); });
         return 0;
     }
     const ExtensionConnectionRef conn = (!connectionId.isEmpty() && entry->binding->id == connectionId)
         ? *entry->binding
         : *entry->binding;
     ExtensionCatalogue::Session session{extensionId, entry->approval.fingerprint, entry->generation, conn};
-    if (!d->artworkSessionAdmission(session).isEmpty() || d->artwork.size() >= ExtensionArtwork::maxPending) {
-        QTimer::singleShot(0, this, [done = std::move(done)]() { done({}, 0); });
+    if (!d->artworkSessionAdmission(session).isEmpty()) {
+        QTimer::singleShot(0, this, [done = std::move(done)]() mutable { done({}, 0, {}); });
         return 0;
     }
-    ExtensionCatalogue::Artwork descriptor{artworkRef, std::nullopt, std::nullopt, std::nullopt, QUuid::createUuid()};
-    const auto req = ++d->nextRequest;
-    constexpr int side = static_cast<int>(Size::Header);
-    d->fetchArtwork(req, *this, {}, session, descriptor, [done = std::move(done)](auto reply) mutable {
-        if (reply.ok() && reply.value && reply.value->image.rendition.size() == side * side * 4) {
-            done(std::move(reply.value->image.rendition), side);
-            return;
+    const QString key = extensionId + QLatin1Char('|') + conn.id + QLatin1Char('|') + artworkRef;
+    if (const auto activeIt = d->activeTrackThumbCallbacks.find(key); activeIt != d->activeTrackThumbCallbacks.end()) {
+        activeIt.value().append(std::move(done));
+        return ++d->nextRequest;
+    }
+    for (auto &queued : d->pendingTrackThumbs) {
+        if (queued.key == key) {
+            if (queued.sha256Hex.isEmpty() && sha256Hex.size() == 64) queued.sha256Hex = sha256Hex;
+            queued.callbacks.append(std::move(done));
+            return ++d->nextRequest;
         }
-        done({}, 0);
-    }, Size::Header);
-    return req;
+    }
+    if (d->pendingTrackThumbs.size() >= 256) {
+        QTimer::singleShot(0, this, [done = std::move(done)]() mutable { done({}, 0, {}); });
+        return 0;
+    }
+    Impl::PendingTrackThumb job;
+    job.key = key;
+    job.extensionId = extensionId;
+    job.connectionId = conn.id;
+    job.artworkRef = artworkRef;
+    job.sha256Hex = sha256Hex;
+    job.callbacks.append(std::move(done));
+    d->pendingTrackThumbs.append(std::move(job));
+    d->pumpPendingTrackThumbnails();
+    return ++d->nextRequest;
 }
 void ExtensionHost::closeCatalogue(QObject &owner) { d->abandonCatalogue(&owner, u"canceled"_s); }
 void ExtensionHost::openCatalogueRoute(QUuid route, quint64 serial, QString extension, QString destination)

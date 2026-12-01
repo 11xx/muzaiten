@@ -174,7 +174,7 @@ private:
     void saveAllViewSettings();
     void resetViewPreferences();
     void resetPanelOrder();
-    void restylePanelBorders();
+    void restylePanelBorders(bool force = false);
     void openPanelOrderDialog();
     void applyTabBarVisible(bool visible);
     void openCustomizeTabBarDialog();
@@ -334,6 +334,10 @@ private:
     void setQueueAutoplay(bool enabled, bool fromUi);
     void maybeAutoplayQueueTopUp();
     void fetchExtensionTrackThumbnail(const Track &track, std::function<void(QImage)> done);
+    void onExtensionThumbCacheReady(QUuid route, quint64 token, QImage cached);
+    void requestExtensionTrackThumbnailFromHost(const QString &extId, const QString &connId,
+                                                const QString &artRef, const QString &sha256,
+                                                std::function<void(QImage)> done);
     QHash<QString, std::pair<int, QString>> lookupExtensionTrackRatings(const QStringList &mediaPaths) const;
     void sendExtensionTrackFeedback(const QString &extensionId, const QString &itemKey, const QString &feedback);
     void refreshExtensionQueueCapabilities();
@@ -588,6 +592,17 @@ private:
     quint64 m_currentArtGeneration = 0;
     std::optional<QString> m_serviceArtOccurrence;
     QUuid m_serviceArtHandle;
+    struct PendingThumbCacheLookup {
+        QString extId;
+        QString connId;
+        QString artRef;
+        QString sha256;
+        std::function<void(QImage)> done;
+    };
+    QUuid m_thumbCacheRoute = QUuid::createUuid();
+    quint64 m_thumbCacheToken = 0;
+    QHash<quint64, PendingThumbCacheLookup> m_pendingThumbLookups;
+    bool m_restylingPanelBorders = false;
     bool m_backfillWasRunning = false;
     AudioAnalysisData::LiveStatus m_audioAnalysisRunState;
     bool m_audioAnalysisRestartPending = false;

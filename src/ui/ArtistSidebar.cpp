@@ -24,7 +24,7 @@
 #include <QStyledItemDelegate>
 #include <QStyle>
 #include <QTabBar>
-#include <QToolButton>
+#include <QTimer>
 #include <QVBoxLayout>
 #include <QWheelEvent>
 #include <algorithm>
@@ -59,6 +59,8 @@ public:
             painter->fillRect(opt.rect, hover);
         } else if (index.row() % 2 == 1) {
             painter->fillRect(opt.rect, opt.palette.color(QPalette::AlternateBase));
+        } else {
+            painter->fillRect(opt.rect, opt.palette.color(QPalette::Base));
         }
 
         const QRect textRect = option.rect.adjusted(6, 0, -6, 0);
@@ -112,28 +114,20 @@ QString artistListStyleSheet(const QWidget *widget)
     return panelBorderStyleSheet(
         QStringLiteral("QListView#ArtistList"),
         panelAllBorders(),
-        widget);
+        widget,
+        QStringLiteral(" background: palette(base);"));
 }
 
-QString groupButtonStyleSheet(const QWidget *widget)
+void refreshWidgetTheme(QWidget *widget)
 {
-    return QStringLiteral(
-        "QToolButton#ArtistSidebarGroupButton {"
-        "  border: 1px solid %1;"
-        "  border-radius: 3px;"
-        "  padding: 1px 18px 1px 6px;"
-        "  background: palette(button);"
-        "  color: palette(button-text);"
-        "  text-align: left;"
-        "}"
-        "QToolButton#ArtistSidebarGroupButton:hover {"
-        "  background: palette(base);"
-        "}"
-        "QToolButton#ArtistSidebarGroupButton::menu-indicator {"
-        "  subcontrol-origin: padding;"
-        "  subcontrol-position: right center;"
-        "  right: 5px;"
-        "}").arg(panelSeparatorColorCss(widget));
+    if (widget == nullptr) {
+        return;
+    }
+    if (widget->style() != nullptr) {
+        widget->style()->unpolish(widget);
+        widget->style()->polish(widget);
+    }
+    widget->update();
 }
 
 constexpr std::array<BrowseGroupMode, 6> kGroupModes{
@@ -167,30 +161,6 @@ ArtistSidebar::ArtistSidebar(QWidget *parent)
 
     connect(m_tabBar, &QTabBar::currentChanged, this, &ArtistSidebar::librarySourceChanged);
 
-    m_groupButton = new QToolButton(this);
-    m_groupButton->setObjectName(QStringLiteral("ArtistSidebarGroupButton"));
-    m_groupButton->setFixedHeight(22);
-    m_groupButton->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-    m_groupButton->setPopupMode(QToolButton::InstantPopup);
-    m_groupButton->setToolButtonStyle(Qt::ToolButtonTextOnly);
-    m_groupButton->setToolTip(QStringLiteral("Group library sidebar entries"));
-    m_groupMenu = new QMenu(m_groupButton);
-    m_groupActions = new QActionGroup(m_groupMenu);
-    m_groupActions->setExclusive(true);
-    for (const BrowseGroupMode mode : kGroupModes) {
-        QAction *action = m_groupMenu->addAction(browseGroupModeLabel(mode));
-        action->setCheckable(true);
-        action->setData(browseGroupModeKey(mode));
-        m_groupActions->addAction(action);
-        connect(action, &QAction::triggered, this, [this, mode]() {
-            setGroupMode(mode);
-        });
-    }
-    m_groupButton->setMenu(m_groupMenu);
-    m_groupButton->setVisible(false);
-    updateGroupButton();
-    layout->addWidget(m_groupButton);
-
     m_failureBanner = new ReadFailureBanner(this);
     m_failureBanner->setObjectName(QStringLiteral("ArtistReadFailureBanner"));
     connect(m_failureBanner, &ReadFailureBanner::retryRequested, this, &ArtistSidebar::retryRequested);
@@ -220,6 +190,13 @@ ArtistSidebar::ArtistSidebar(QWidget *parent)
     });
     connect(m_view, &QListView::customContextMenuRequested, this, &ArtistSidebar::showContextMenu);
     restyleChrome();
+}
+
+ArtistSidebar::~ArtistSidebar()
+{
+    if (qApp != nullptr) {
+        qApp->removeEventFilter(this);
+    }
 }
 
 void ArtistSidebar::setEmptyMessage(const QString &message)
@@ -301,33 +278,15 @@ void ArtistSidebar::setLibrarySourceIndex(int index)
 void ArtistSidebar::setGroupingAvailable(bool available)
 {
     m_groupingAvailable = available;
-    if (m_groupButton != nullptr) {
-        m_groupButton->setVisible(available);
-    }
 }
 
 void ArtistSidebar::setGroupMode(BrowseGroupMode mode, bool emitSignals)
 {
     const bool changed = m_groupMode != mode;
     m_groupMode = mode;
-    updateGroupButton();
     if (changed && emitSignals) {
         emit viewSettingsChanged();
         emit groupModeChanged(m_groupMode);
-    }
-}
-
-void ArtistSidebar::updateGroupButton()
-{
-    if (m_groupButton != nullptr) {
-        m_groupButton->setText(QStringLiteral("Group: %1").arg(browseGroupModeLabel(m_groupMode)));
-    }
-    if (m_groupActions != nullptr) {
-        const QString targetKey = browseGroupModeKey(m_groupMode);
-        for (QAction *action : m_groupActions->actions()) {
-            const QSignalBlocker blocker(action);
-            action->setChecked(action->data().toString() == targetKey);
-        }
     }
 }
 
@@ -527,7 +486,6 @@ void ArtistSidebar::resetViewSettings()
     m_showAlbumCount = true;
     m_rowHeight = 18;
     m_groupMode = BrowseGroupMode::AlbumArtist;
-    updateGroupButton();
     applyRowHeight();
     emit viewSettingsChanged();
     if (groupChanged) {
@@ -548,7 +506,7 @@ void ArtistSidebar::applyRowHeight()
 
 bool ArtistSidebar::eventFilter(QObject *watched, QEvent *event)
 {
-    if (watched == m_view->viewport() && event->type() == QEvent::Wheel) {
+    if (m_view != nullptr && watched == m_view->viewport() && event->type() == QEvent::Wheel) {
         auto *wheel = static_cast<QWheelEvent *>(event);
         if (ui::applyCtrlWheelRowHeight(wheel, m_rowHeight, 18, 40, [this](int h) {
                 m_rowHeight = h;
@@ -561,39 +519,55 @@ bool ArtistSidebar::eventFilter(QObject *watched, QEvent *event)
     return QWidget::eventFilter(watched, event);
 }
 
+void ArtistSidebar::refreshTheme()
+{
+    restyleChrome(true);
+}
+
 void ArtistSidebar::changeEvent(QEvent *event)
 {
     QWidget::changeEvent(event);
-    if (event->type() == QEvent::PaletteChange
-        || event->type() == QEvent::ApplicationPaletteChange
-        || event->type() == QEvent::StyleChange) {
-        restyleChrome();
-        if (m_view != nullptr) {
-            m_view->viewport()->update();
-        }
+    if (!m_restylingChrome
+        && (event->type() == QEvent::PaletteChange
+            || event->type() == QEvent::ApplicationPaletteChange
+            || event->type() == QEvent::StyleChange
+            || event->type() == QEvent::ThemeChange)) {
+        restyleChrome(true);
+        QTimer::singleShot(0, this, [this]() {
+            restyleChrome(true);
+        });
     }
 }
 
-void ArtistSidebar::restyleChrome()
+void ArtistSidebar::restyleChrome(bool force)
 {
+    if (m_restylingChrome) {
+        return;
+    }
+    m_restylingChrome = true;
     if (m_tabBar != nullptr) {
         const QString style = tabBarStyleSheet(m_tabBar);
+        if (force && m_tabBar->styleSheet() == style) {
+            m_tabBar->setStyleSheet(QString());
+        }
         if (m_tabBar->styleSheet() != style) {
             m_tabBar->setStyleSheet(style);
         }
-    }
-    if (m_groupButton != nullptr) {
-        const QString style = groupButtonStyleSheet(m_groupButton);
-        if (m_groupButton->styleSheet() != style) {
-            m_groupButton->setStyleSheet(style);
-        }
+        refreshWidgetTheme(m_tabBar);
     }
     if (m_view != nullptr) {
         const QString style = artistListStyleSheet(m_view);
+        if (force && m_view->styleSheet() == style) {
+            m_view->setStyleSheet(QString());
+        }
         if (m_view->styleSheet() != style) {
             m_view->setStyleSheet(style);
         }
+        refreshWidgetTheme(m_view);
+        refreshWidgetTheme(m_view->viewport());
     }
+    refreshWidgetTheme(this);
+    m_restylingChrome = false;
 }
 
 void ArtistSidebar::showContextMenu(const QPoint &pos)

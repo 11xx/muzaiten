@@ -29,6 +29,7 @@ class MusicExplorerView final : public QWidget {
 
 public:
     explicit MusicExplorerView(QWidget *parent = nullptr);
+    ~MusicExplorerView() override;
 
     void setArtworkCache(ArtworkCache *cache);
     // Drops decoded card covers while the window is minimized; reloadArtwork()
@@ -94,6 +95,7 @@ public:
     int artworkGenerationForTests() const { return m_artworkGeneration; }
     QVector<Search::MatchDocument> albumSearchDocuments() const;
     QVector<Search::MatchDocument> trackSearchDocuments() const;
+    void refreshTheme();
     TrackTable *inlineTrackTableForTests() const { return m_inlineTrackTable; }
 
 signals:
@@ -205,4 +207,5 @@ private:
     MusicSort::SortField m_sortField = MusicSort::SortField::Year;
     bool m_sortDescending = true;
     bool m_sortReverseGroups = false;
+    bool m_refreshingTheme = false;
 };

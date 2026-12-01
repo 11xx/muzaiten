@@ -841,6 +841,13 @@ void RatingSyncController::applyPresentedControls()
     }
     ui.inspect = [this, track, snapshot] { inspect(track, snapshot); };
     bar->setPersonalControls(true, std::move(ui));
+    if (isExtensionMedia(track.path) && !ratingConflict && activeScore && m_window.m_player) {
+        const Track live = m_window.m_player->currentTrack();
+        const int confirmed = static_cast<int>(*activeScore);
+        if (live.path == track.path && live.effectiveRating0To100 != confirmed) {
+            m_window.m_player->updateTrackRating(track.path, confirmed, true);
+        }
+    }
 }
 
 void RatingSyncController::appendPreferenceActions(QMenu &menu, const Track &track, const Snapshot &snapshot, bool player)

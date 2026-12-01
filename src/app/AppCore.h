@@ -323,6 +323,9 @@ public:
     bool dynamicQueueIsGenerated() const;
     bool queueAutoplay() const { return m_queueAutoplay; }
     void setQueueAutoplay(bool enabled);
+    void hydrateExtensionTracks(QVector<Track> &tracks);
+    void rememberExtensionTrackMetadata(const Track &track);
+    void scheduleExtensionQueueBackfill();
     void propagatePreferenceToExtension(const Track &track, const QString &recordingSubject,
                                         const QString &preference, bool playbackCheckOnly = false);
     const StoreGeneration &stores() const { return m_stores; }
@@ -625,6 +628,41 @@ private:
     void maybeTopUpDynamicQueue(int currentIndex);
     void enrichExtensionTrackObservation(const Track &track);
     void syncExtensionPreferenceOnPlayback(const Track &track);
+    void loadExtensionMetadataCache();
+    void saveExtensionMetadataCache(bool force = false);
+    void pumpExtensionQueueBackfill();
+
+    struct CachedExtensionTrackMeta {
+        QString title;
+        QString artist;
+        QString album;
+        QString date;
+        qint64 durationMs = 0;
+        int trackNumber = 0;
+        QString albumKey;
+        QString artistKey;
+        QString artworkRef;
+        QString artworkSha256;
+        int artworkWidth = 0;
+        int artworkHeight = 0;
+        qint64 updatedMs = 0;
+    };
+    struct CachedExtensionAlbumMeta {
+        QString title;
+        QString date;
+        QString artworkRef;
+        QString artworkSha256;
+        int artworkWidth = 0;
+        int artworkHeight = 0;
+        qint64 updatedMs = 0;
+    };
+    struct PendingBackfillJob {
+        QString extensionId;
+        QString service;
+        QString albumKey;
+        QString itemKey;
+        QString trackPath;
+    };
 
     struct DynamicQueueContinuation {
         QString extensionId;
@@ -639,12 +677,22 @@ private:
         bool inFlight = false;
     };
     QObject m_dynamicQueueOwner;
+    QObject m_extensionBackfillOwner;
     std::optional<DynamicQueueContinuation> m_dynamicQueueContinuation;
     bool m_settingDynamicQueue = false;
     bool m_queueAutoplay = false;
     QSet<QString> m_enrichedExtensionObservationKeys;
     QHash<QString, QString> m_syncedServiceFeedback;
     QSet<QString> m_extensionsWithoutDislike;
+    QHash<QString, CachedExtensionTrackMeta> m_extensionTrackMetaCache;
+    QHash<QString, CachedExtensionAlbumMeta> m_extensionAlbumMetaCache;
+    bool m_extensionMetaCacheDirty = false;
+    qint64 m_extensionMetaLastSavedMs = 0;
+    QSet<QString> m_extensionBackfillAttempted;
+    bool m_extensionBackfillInFlight = false;
+    bool m_extensionBackfillScheduled = false;
+    int m_extensionBackfillRequestsThisRev = 0;
+    quint64 m_extensionBackfillQueueRev = 0;
     // Declared after the stores it watches, so its connections close first and
     // a store's own close remains the one that removes the WAL.
     std::unique_ptr<WalCheckpointer>   m_walCheckpointer;
