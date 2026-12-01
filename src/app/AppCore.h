@@ -325,6 +325,8 @@ public:
     void setQueueAutoplay(bool enabled);
     void hydrateExtensionTracks(QVector<Track> &tracks);
     void rememberExtensionTrackMetadata(const Track &track);
+    void rememberExtensionArtworkSha256(const QString &extensionId, const QString &artworkRef,
+                                        const QString &sha256Hex);
     void scheduleExtensionQueueBackfill();
     void propagatePreferenceToExtension(const Track &track, const QString &recordingSubject,
                                         const QString &preference, bool playbackCheckOnly = false);

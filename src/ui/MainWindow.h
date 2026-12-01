@@ -513,6 +513,7 @@ private:
     QObject *m_bulkAnnotationRequests = nullptr;
     QHash<QObject *, Async::Revision> m_readRevisions;
     quint64 m_extensionsGeneration = 0;
+    QString m_lastExtensionArtTriggerSig;
     quint64 m_catalogueEpoch = 0;
     QTimer *m_catalogueRefresh = nullptr;
     QTimer *m_playlistRefresh = nullptr;

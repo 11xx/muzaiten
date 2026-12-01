@@ -152,6 +152,7 @@ signals:
     void catalogueArtworkUpdated(ExtensionArtwork::RouteImage update);
     void playbackArtworkChanged();
     void playbackArtworkReady(ExtensionArtwork::PlaybackImage image);
+    void trackThumbnailVerified(QString extensionId, QString artworkRef, QString sha256Hex);
     void secretVaultChanged();
     void notice(QString message, int timeoutMs);
     // IPC invokes use this signal. The runtime applies queue-only semantics.

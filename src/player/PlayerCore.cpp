@@ -512,7 +512,7 @@ void PlayerCore::onLeaseInvalidated(const QString &extensionId, const QString &l
 void PlayerCore::resumeCurrentAfterOutputSwitch(int index, qint64 positionMs, bool playing)
 {
     if (index < 0 || index >= m_queue.size()) return;
-    const Track &track = m_queue.at(index);
+    const Track track = m_queue.at(index);
     if (index != m_queueIndex || m_currentTrack.queueOccurrenceId.isEmpty()
         || track.queueOccurrenceId != m_currentTrack.queueOccurrenceId) {
         playAt(index, false, !playing, false, false);
@@ -805,19 +805,19 @@ void PlayerCore::playCurrent(bool notifyScrobbler, bool startPaused, bool staged
     startTrack(track, playbackPath, notifyScrobbler, startPaused, plan);
 }
 
-void PlayerCore::startTrack(const Track &track, const QString &playbackPath, bool notifyScrobbler,
+void PlayerCore::startTrack(Track track, const QString &playbackPath, bool notifyScrobbler,
                             bool startPaused, const PlaybackStartPlan &plan)
 {
-    startResolvedTrack(track, localSource(QUrl::fromLocalFile(playbackPath)),
+    startResolvedTrack(std::move(track), localSource(QUrl::fromLocalFile(playbackPath)),
                        notifyScrobbler, startPaused, plan);
 }
 
-void PlayerCore::admitResolvedTrack(const Track &track, PlayableSource source, bool notifyScrobbler,
+void PlayerCore::admitResolvedTrack(Track track, PlayableSource source, bool notifyScrobbler,
                                     bool startPaused, bool stagedStart, quint64 generation)
 {
     if (!m_mediaResolver->requiresPlaybackAdmission(track)) {
         m_pendingServiceStart.reset();
-        startResolvedTrack(track, source, notifyScrobbler, startPaused, {}, stagedStart);
+        startResolvedTrack(std::move(track), std::move(source), notifyScrobbler, startPaused, {}, stagedStart);
         return;
     }
     m_sessionTracker->stage(track, source, m_startUserInitiated, ++m_playbackSessionGeneration);
@@ -856,7 +856,7 @@ void PlayerCore::admitResolvedTrack(const Track &track, PlayableSource source, b
     });
 }
 
-void PlayerCore::startResolvedTrack(const Track &track, const PlayableSource &source, bool notifyScrobbler,
+void PlayerCore::startResolvedTrack(Track track, PlayableSource source, bool notifyScrobbler,
                                    bool startPaused, const PlaybackStartPlan &plan, bool stagedStart,
                                    const PlaybackSessionEvent *durableStart)
 {
@@ -866,7 +866,7 @@ void PlayerCore::startResolvedTrack(const Track &track, const PlayableSource &so
                              plan.device);
 
     m_pendingStagedStartPath.clear();
-    m_currentTrack = track;
+    m_currentTrack = std::move(track);
     const bool backfilled = applySourceMetadata(m_currentTrack, source);
     if (backfilled && isExtensionMedia(m_currentTrack.path)) {
         QVector<int> updatedRows;
@@ -880,8 +880,8 @@ void PlayerCore::startResolvedTrack(const Track &track, const PlayableSource &so
         }
     }
     // A staged silent start defers its session notification to Play.
-    if (stagedStart) m_pendingStagedStartPath = track.path;
-    m_activeSource = source;
+    if (stagedStart) m_pendingStagedStartPath = m_currentTrack.path;
+    m_activeSource = std::move(source);
     m_activeLeaseInvalidated = false;
     m_pausedAtMs = 0;
     m_resolutionFailures = 0;
@@ -895,11 +895,11 @@ void PlayerCore::startResolvedTrack(const Track &track, const PlayableSource &so
         emit extensionTrackMetadataBackfilled(m_currentTrack);
     }
     if (startGeneration != m_startGeneration) return;
-    m_backend->setSourceIdentity(track.path, source.url);
+    m_backend->setSourceIdentity(m_currentTrack.path, m_activeSource.url);
     if (startPaused) {
-        m_backend->loadPaused(source.url);
+        m_backend->loadPaused(m_activeSource.url);
     } else {
-        m_backend->play(source.url);
+        m_backend->play(m_activeSource.url);
     }
     if (startGeneration == m_startGeneration && !m_withdrawnServicePosition) prepareNext();
 }
@@ -1810,7 +1810,7 @@ void PlayerCore::restoreQueueEditSnapshot(const QueueEditSnapshot &snapshot)
     emit queueChanged();
     emit playNextRangeChanged();
     if (m_queueIndex >= 0 && m_queueIndex < m_queue.size()) {
-        const Track &restoredCurrent = m_queue.at(m_queueIndex);
+        const Track restoredCurrent = m_queue.at(m_queueIndex);
         const bool sameActive = (!prevOccurrence.isEmpty() && restoredCurrent.queueOccurrenceId == prevOccurrence)
             || (!prevPath.isEmpty() && restoredCurrent.path == prevPath);
         if (sameActive) {

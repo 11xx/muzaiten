@@ -64,6 +64,10 @@ public:
         outputModes.push_back(mode);
         outputDevices.push_back(device);
     }
+    void setSourceIdentity(const QString &stableMediaUri, const QUrl &streamUrl) override
+    {
+        sourceIdentities.push_back({stableMediaUri, streamUrl});
+    }
     State state() const override { return m_state; }
     bool hasSource() const override { return !m_source.isEmpty(); }
     qint64 position() const override { return positionMs; }
@@ -93,6 +97,7 @@ public:
     QUrl preparedUrlAtSuppression;
     QVector<OutputMode> outputModes;
     QVector<QString> outputDevices;
+    QVector<QPair<QString, QUrl>> sourceIdentities;
     qint64 lastSeekMs = -1;
     double lastVolume = -1.0;
     qint64 positionMs = 0;
@@ -287,6 +292,7 @@ private slots:
     void patchExtensionIdentityPreservesServiceArtworkAndBackfillsDuration();
     void extensionStreamResolveBackfillsMetadataAndDoesNotEmitOnRatingEdits();
     void mergeExtensionTrackMetadataBackfillsDatesArtAndRatingsInPlace();
+    void startResolvedTrackBackfillSurvivesQueueDetachAndSnapshotRelease();
 
 private:
     // A natural end as the backend reports it: the preloaded row takes over
@@ -3945,6 +3951,78 @@ void PlayerCoreTest::mergeExtensionTrackMetadataBackfillsDatesArtAndRatingsInPla
     // Merging the exact same metadata again is a no-op and does not emit redundant signals.
     QVERIFY(!m_core->mergeExtensionTrackMetadata(updates));
     QCOMPARE(changedSpy.count(), 1);
+}
+
+void PlayerCoreTest::startResolvedTrackBackfillSurvivesQueueDetachAndSnapshotRelease()
+{
+    // Reproduces a copy-on-write detach + old-buffer release inside startResolvedTrack:
+    // an external snapshot holds a shared reference to PlayerCore::queue(), then drops
+    // the old buffer when queueTracksChanged/currentTrackChanged fires during metadata
+    // backfill. Taking track/source by value ensures setSourceIdentity/play never
+    // dereference the freed queue element.
+    struct AdmittingBackfillResolver final : MediaResolver {
+        bool requiresPlaybackAdmission(const Track &) const override { return true; }
+        void admitPlayback(const PlaybackSessionEvent &, std::function<void(bool, QString)> done) override
+        {
+            done(true, {});
+        }
+        Async::RequestId resolve(const Track &track, ResolvePurpose, Done done) override
+        {
+            PlayableSource src;
+            src.url = QUrl(QStringLiteral("http://127.0.0.1:42421/stream/") + track.title);
+            src.extensionId = QStringLiteral("org.muzaiten.ytm");
+            src.mediaPath = track.path;
+            src.connectionId = QStringLiteral("conn-1");
+            src.queueOccurrenceId = track.queueOccurrenceId;
+            src.metadata.album = QStringLiteral("Recovered Album");
+            src.metadata.date = QStringLiteral("2025");
+            src.metadata.durationMs = 195000;
+            done({1, 0, Async::Status::Ok, std::move(src), {}});
+            return 1;
+        }
+        void cancel(Async::RequestId) override {}
+        bool sourceIsCurrent(const PlayableSource &) const override { return true; }
+    };
+
+    AdmittingBackfillResolver resolver;
+    m_core->setMediaResolver(&resolver);
+    const QScopeGuard detach([this] { m_core->setMediaResolver(nullptr); });
+
+    Track t1;
+    t1.path = MediaRef{QStringLiteral("org.muzaiten.ytm"), QStringLiteral("vid-cow-1")}.toUri();
+    t1.title = QStringLiteral("Track1");
+    t1.artistName = QStringLiteral("Artist1");
+
+    Track t2;
+    t2.path = MediaRef{QStringLiteral("org.muzaiten.ytm"), QStringLiteral("vid-cow-2")}.toUri();
+    t2.title = QStringLiteral("Track2");
+    t2.artistName = QStringLiteral("Artist2");
+
+    m_core->resetQueue({t1, t2});
+
+    // Pin a shared COW reference just like SnapshotPublisher does, and replace it
+    // synchronously inside the signal handlers so the old QList buffer is freed
+    // before setSourceIdentity() runs.
+    QVector<Track> snapshotQueue = m_core->queue();
+    connect(m_core.get(), &PlayerCore::queueTracksChanged, this, [&](const QVector<int> &) {
+        snapshotQueue = m_core->queue();
+    });
+    connect(m_core.get(), &PlayerCore::currentTrackChanged, this, [&](const Track &, bool) {
+        snapshotQueue = m_core->queue();
+    });
+
+    m_core->playAt(0);
+    m_core->next();
+
+    QCOMPARE(m_core->queueIndex(), 1);
+    QCOMPARE(m_core->currentTrack().path, t2.path);
+    QCOMPARE(m_core->currentTrack().albumTitle, QStringLiteral("Recovered Album"));
+    QCOMPARE(m_core->currentTrack().date, QStringLiteral("2025"));
+    QCOMPARE(m_core->queue().at(1).albumTitle, QStringLiteral("Recovered Album"));
+    QVERIFY(!m_backend->sourceIdentities.isEmpty());
+    QCOMPARE(m_backend->sourceIdentities.last().first, t2.path);
+    QCOMPARE(m_backend->sourceIdentities.last().second, QUrl(QStringLiteral("http://127.0.0.1:42421/stream/Track2")));
+    QCOMPARE(m_backend->playedUrls.last(), QUrl(QStringLiteral("http://127.0.0.1:42421/stream/Track2")));
 }
 
 QTEST_GUILESS_MAIN(PlayerCoreTest)

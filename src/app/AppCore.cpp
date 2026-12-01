@@ -605,6 +605,9 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     m_queueAutoplay = m_state != nullptr
         && m_state->setting(QStringLiteral("queue.autoplay"), QStringLiteral("0")) == QStringLiteral("1");
     loadExtensionMetadataCache();
+    m_queueSession->setExtensionTrackHydrator(
+        [this](QVector<Track> &tracks) { hydrateExtensionTracks(tracks); },
+        [this]() { scheduleExtensionQueueBackfill(); });
     connect(m_queueSession, &QueueSession::failed, this, [this](const QString &error) { emit notice(error, 10000); });
     m_playbackStateKeeper = new PlaybackStateKeeper(*m_player, *m_playback, *m_database,
                                                    *m_state, *m_queueSession, this);
@@ -661,6 +664,12 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     connect(m_extensions, &ExtensionHost::extensionsChanged, this, [this]() {
         if (!m_shutdownStarted) scheduleExtensionQueueBackfill();
     });
+    connect(m_extensions, &ExtensionHost::trackThumbnailVerified, this,
+            [this](const QString &extensionId, const QString &artworkRef, const QString &sha256Hex) {
+                if (!m_shutdownStarted) {
+                    rememberExtensionArtworkSha256(extensionId, artworkRef, sha256Hex);
+                }
+            });
     auto &settings = scrobbleSettings();
     ScrobbleSessions::RetainedSettings retained;
     if (m_deliveryPath.legacyBridge) retained = [this](const QString &key) {
@@ -6071,6 +6080,70 @@ void AppCore::rememberExtensionTrackMetadata(const Track &track)
     saveExtensionMetadataCache(false);
 }
 
+void AppCore::rememberExtensionArtworkSha256(const QString &extensionId, const QString &artworkRef,
+                                             const QString &sha256Hex)
+{
+    if (extensionId.isEmpty() || artworkRef.isEmpty() || sha256Hex.size() != 64) {
+        return;
+    }
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const QString uriPrefix = QStringLiteral("muzaiten-ext:") + extensionId + QLatin1Char(':');
+    const QString albPrefix = extensionId + QLatin1Char('|');
+    bool cacheChanged = false;
+    for (auto it = m_extensionTrackMetaCache.begin(); it != m_extensionTrackMetaCache.end(); ++it) {
+        if (!it.key().startsWith(uriPrefix)) continue;
+        if (it.value().artworkRef == artworkRef && it.value().artworkSha256 != sha256Hex) {
+            it.value().artworkSha256 = sha256Hex;
+            it.value().updatedMs = now;
+            cacheChanged = true;
+        }
+    }
+    for (auto it = m_extensionAlbumMetaCache.begin(); it != m_extensionAlbumMetaCache.end(); ++it) {
+        if (!it.key().startsWith(albPrefix)) continue;
+        if (it.value().artworkRef == artworkRef && it.value().artworkSha256 != sha256Hex) {
+            it.value().artworkSha256 = sha256Hex;
+            it.value().updatedMs = now;
+            cacheChanged = true;
+        }
+    }
+    if (m_player) {
+        QHash<QString, Track> updates;
+        const auto &queue = m_player->queue();
+        for (const Track &t : queue) {
+            if (!t.path.startsWith(uriPrefix)) continue;
+            if (t.extensionArtworkRef != artworkRef || t.extensionArtworkSha256 == sha256Hex) continue;
+            Track patch;
+            patch.path = t.path;
+            patch.extensionArtworkRef = artworkRef;
+            patch.extensionArtworkSha256 = sha256Hex;
+            updates.insert(t.path, patch);
+            auto &entry = m_extensionTrackMetaCache[t.path];
+            if (entry.artworkRef.isEmpty()) entry.artworkRef = artworkRef;
+            if (entry.artworkRef == artworkRef && entry.artworkSha256 != sha256Hex) {
+                entry.artworkSha256 = sha256Hex;
+                entry.updatedMs = now;
+                cacheChanged = true;
+            }
+            if (!t.extensionAlbumKey.isEmpty()) {
+                auto &alb = m_extensionAlbumMetaCache[albPrefix + t.extensionAlbumKey];
+                if (alb.artworkRef.isEmpty()) alb.artworkRef = artworkRef;
+                if (alb.artworkRef == artworkRef && alb.artworkSha256 != sha256Hex) {
+                    alb.artworkSha256 = sha256Hex;
+                    alb.updatedMs = now;
+                    cacheChanged = true;
+                }
+            }
+        }
+        if (!updates.isEmpty() && m_player->mergeExtensionTrackMetadata(updates) && m_queueSession) {
+            m_queueSession->scheduleQueueStateSave();
+        }
+    }
+    if (cacheChanged) {
+        m_extensionMetaCacheDirty = true;
+        saveExtensionMetadataCache(false);
+    }
+}
+
 void AppCore::hydrateExtensionTracks(QVector<Track> &tracks)
 {
     using namespace muzaiten::domain;
@@ -6223,19 +6296,34 @@ void AppCore::pumpExtensionQueueBackfill()
     if (readyConnections.isEmpty()) return;
 
     const auto &queue = m_player->queue();
+    QStringList ytmBatchIds;
+    QStringList ytmBatchAttemptKeys;
+    qsizetype ytmBatchBytes = 6; // "batch:"
     std::optional<PendingBackfillJob> chosen;
     for (const Track &t : queue) {
         if (!isExtensionMedia(t.path)) continue;
         const bool needsDate = t.date.trimmed().isEmpty();
         const bool needsArt = t.extensionArtworkRef.trimmed().isEmpty();
-        if (!needsDate && !needsArt) continue;
+        const bool needsArtist = t.artistName.trimmed().isEmpty();
+        if (!needsDate && !needsArt && !needsArtist) continue;
         const auto ref = MediaRef::fromUri(t.path);
         if (!ref || ref->extensionId.isEmpty() || ref->item.isEmpty()) continue;
         if (!readyConnections.contains(ref->extensionId)) continue;
 
-        const QString service = (ref->extensionId == QLatin1String("org.muzaiten.ytm"))
-            ? QStringLiteral("ytm")
-            : ref->extensionId;
+        if (ref->extensionId == QLatin1String("org.muzaiten.ytm")) {
+            const QString attemptKey = QStringLiteral("rec|") + t.path;
+            if (m_extensionBackfillAttempted.contains(attemptKey)) continue;
+            const qsizetype itemBytes = ref->item.toUtf8().size() + (ytmBatchIds.isEmpty() ? 0 : 1);
+            if (!ytmBatchIds.contains(ref->item) && ytmBatchIds.size() < 38
+                && ytmBatchBytes + itemBytes <= 480) {
+                ytmBatchIds.append(ref->item);
+                ytmBatchAttemptKeys.append(attemptKey);
+                ytmBatchBytes += itemBytes;
+            }
+            continue;
+        }
+
+        const QString service = ref->extensionId;
         if (!t.extensionAlbumKey.isEmpty()) {
             const QString attemptKey = QStringLiteral("alb|") + ref->extensionId + QLatin1Char('|') + t.extensionAlbumKey;
             if (!m_extensionBackfillAttempted.contains(attemptKey)) {
@@ -6251,8 +6339,20 @@ void AppCore::pumpExtensionQueueBackfill()
             }
         }
     }
-    if (!chosen) return;
-    if (chosen->albumKey.isEmpty()) {
+    if (!ytmBatchIds.isEmpty()) {
+        for (const QString &key : ytmBatchAttemptKeys) {
+            m_extensionBackfillAttempted.insert(key);
+        }
+        chosen = PendingBackfillJob{
+            QStringLiteral("org.muzaiten.ytm"),
+            QStringLiteral("ytm"),
+            {},
+            QStringLiteral("batch:") + ytmBatchIds.join(QLatin1Char(',')),
+            {}
+        };
+    } else if (!chosen) {
+        return;
+    } else if (chosen->albumKey.isEmpty()) {
         m_extensionBackfillAttempted.insert(QStringLiteral("rec|") + chosen->trackPath);
     }
     if (m_extensionBackfillAttempted.size() > 8000) {
@@ -6266,6 +6366,7 @@ void AppCore::pumpExtensionQueueBackfill()
     ++m_extensionBackfillRequestsThisRev;
 
     const bool isRelease = !chosen->albumKey.isEmpty();
+    const bool isBatch = !isRelease && chosen->itemKey.startsWith(QLatin1String("batch:"));
     const Reference queryRef = isRelease
         ? Reference{chosen->service, QStringLiteral("release"), chosen->albumKey}
         : Reference{chosen->service, QStringLiteral("recording"), chosen->itemKey};
@@ -6275,7 +6376,7 @@ void AppCore::pumpExtensionQueueBackfill()
     const QPointer<AppCore> guard(this);
 
     m_extensions->requestCatalogue(m_extensionBackfillOwner, extId, connIt.value(),
-        Detail{queryRef, queryKind, {}, isRelease ? 200 : 1},
+        Detail{queryRef, queryKind, {}, isRelease ? 200 : (isBatch ? 50 : 1)},
         [guard, extId, connId](Async::Result<ExtensionCatalogue::Result> reply) {
             if (!guard || guard->m_shutdownStarted) return;
             guard->m_extensionBackfillInFlight = false;
@@ -6304,6 +6405,7 @@ void AppCore::pumpExtensionQueueBackfill()
                 QHash<QString, Track> updates;
                 const auto collectItem = [&](const ExtensionCatalogue::Item &item) {
                     if (item.kind != SubjectKind::Recording && item.kind != SubjectKind::Track) return;
+                    if (item.source.ref.key.startsWith(QLatin1String("batch:"))) return;
                     const QString uri = MediaRef{extId, item.source.ref.key}.toUri();
                     if (uri.isEmpty()) return;
                     Track t;

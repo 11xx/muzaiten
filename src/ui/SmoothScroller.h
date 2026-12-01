@@ -4,6 +4,7 @@
 #include <QObject>
 #include <QPointer>
 #include <QTimer>
+#include <QVector>
 
 #include <functional>
 #include <utility>
@@ -12,9 +13,12 @@ class QAbstractScrollArea;
 class QScrollBar;
 class QWheelEvent;
 
-// Frame-time-independent ease-out wheel animator over a virtual integer pixel axis.
-// Runs at screen refresh rate only while a glide is active (0% idle CPU).
-// Precision trackpad pixelDelta events bypass animation for 1:1 immediate feel.
+// Frame-time-independent smooth wheel animator over a virtual integer pixel axis.
+// Uses superposed finite-stop velocity steps (exponential decay transitioning to a
+// linear deceleration knee) so consecutive wheel notches blend continuously and settle
+// cleanly without sluggish tail creep. Runs at screen refresh rate only while a glide
+// is active (0% idle CPU). Precision trackpad pixelDelta events bypass animation for
+// 1:1 immediate feel.
 class SmoothScrollDriver final : public QObject {
     Q_OBJECT
 
@@ -26,11 +30,21 @@ public:
         std::function<int()> notchPixels;
     };
 
+    static constexpr double kWheelStepBasePx = 192.0;
+    static constexpr double kWheelFrictionPerSec = 10.0;
+    static constexpr double kWheelStopSec = 0.30;
+
+    static int defaultWheelStepPixels();
+    static double stepProgress(double frictionPerSec, double stopSec, double elapsedSec);
+
     explicit SmoothScrollDriver(Hooks hooks, QObject *parent = nullptr);
 
     // Feeds a wheel delta (positive = scroll down/right, negative = scroll up/left).
     // When immediate is true (precision touchpad pixelDelta), applies directly without lag.
     bool applyWheelDelta(double deltaPixels, bool immediate = false);
+
+    // Deterministic step advance for unit tests (in seconds).
+    void advanceBy(double dtSec);
 
     // Cancels any running glide without modifying the current position.
     void cancel();
@@ -39,14 +53,22 @@ public:
     bool isApplyingStep() const { return m_applying; }
 
 private:
+    struct Step {
+        double elapsedSec = 0.0;
+        double distance = 0.0;
+        double gone = 0.0;
+    };
+
     void step();
+    void advanceInternal(double dtSec);
+    double pendingDistance() const;
     int tickIntervalMs() const;
 
     Hooks m_hooks;
     QTimer m_timer;
     QElapsedTimer m_clock;
-    double m_current = 0.0;
-    double m_target = 0.0;
+    double m_position = 0.0;
+    QVector<Step> m_steps;
     bool m_applying = false;
 };
 

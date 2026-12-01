@@ -12,11 +12,44 @@
 
 namespace {
 
-constexpr double kDecayPerSec = 18.5;
-constexpr double kSnapThresholdPx = 0.5;
-constexpr int kDefaultFallbackNotchPx = 108;
+constexpr double kMinStepDeltaPx = 0.25;
+constexpr double kInitialNudgeSec = 0.008;
+
+double glidePath(double friction, double stopSec, double t)
+{
+    const double held = std::min(stopSec, 1.0 / friction);
+    const double knee = stopSec - held;
+    const double t1 = std::min(t, knee);
+    const double u = std::max(0.0, std::min(t, stopSec) - knee);
+    return (1.0 - std::exp(-friction * t1)) / friction
+        + std::exp(-friction * knee) * (u - (u * u) / (2.0 * held));
+}
 
 } // namespace
+
+int SmoothScrollDriver::defaultWheelStepPixels()
+{
+    const int lines = std::max(1, QApplication::wheelScrollLines());
+    return std::max(1, static_cast<int>(std::lround(kWheelStepBasePx * (static_cast<double>(lines) / 3.0))));
+}
+
+double SmoothScrollDriver::stepProgress(double frictionPerSec, double stopSec, double elapsedSec)
+{
+    if (elapsedSec <= 0.0) {
+        return 0.0;
+    }
+    if (stopSec <= 0.0 || elapsedSec >= stopSec) {
+        return 1.0;
+    }
+    if (frictionPerSec <= 0.0) {
+        return std::clamp(elapsedSec / stopSec, 0.0, 1.0);
+    }
+    const double full = glidePath(frictionPerSec, stopSec, stopSec);
+    if (full <= 0.0) {
+        return 1.0;
+    }
+    return std::clamp(glidePath(frictionPerSec, stopSec, elapsedSec) / full, 0.0, 1.0);
+}
 
 SmoothScrollDriver::SmoothScrollDriver(Hooks hooks, QObject *parent)
     : QObject(parent)
@@ -35,6 +68,15 @@ int SmoothScrollDriver::tickIntervalMs() const
         }
     }
     return std::max(6, static_cast<int>(std::floor(1000.0 / hz)));
+}
+
+double SmoothScrollDriver::pendingDistance() const
+{
+    double sum = 0.0;
+    for (const Step &s : m_steps) {
+        sum += s.distance * (1.0 - s.gone);
+    }
+    return sum;
 }
 
 bool SmoothScrollDriver::applyWheelDelta(double deltaPixels, bool immediate)
@@ -61,27 +103,37 @@ bool SmoothScrollDriver::applyWheelDelta(double deltaPixels, bool immediate)
         return true;
     }
 
-    if (!m_timer.isActive()) {
-        m_current = static_cast<double>(live);
-        m_target = static_cast<double>(live);
+    const bool wasActive = m_timer.isActive();
+    if (!wasActive) {
+        m_position = static_cast<double>(live);
+        m_steps.clear();
         m_clock.start();
     } else {
-        // Keep base synced if range shrunk underneath.
-        m_current = std::clamp(m_current, static_cast<double>(minVal), static_cast<double>(maxVal));
-        m_target = std::clamp(m_target, static_cast<double>(minVal), static_cast<double>(maxVal));
+        const double elapsedSec = std::clamp(static_cast<double>(m_clock.nsecsElapsed()) / 1e9, 0.0, 0.050);
+        m_clock.restart();
+        if (elapsedSec > 0.0) {
+            advanceInternal(elapsedSec);
+        }
+        m_position = std::clamp(m_position, static_cast<double>(minVal), static_cast<double>(maxVal));
     }
 
-    const double desired = std::clamp(m_target + deltaPixels, static_cast<double>(minVal), static_cast<double>(maxVal));
-    if (std::abs(desired - m_current) < kSnapThresholdPx && live == static_cast<int>(std::lround(desired))) {
-        return false;
+    const double projected = m_position + pendingDistance();
+    const double clampedTarget = std::clamp(projected + deltaPixels,
+                                            static_cast<double>(minVal),
+                                            static_cast<double>(maxVal));
+    const double clampedDelta = clampedTarget - projected;
+    if (std::abs(clampedDelta) < kMinStepDeltaPx) {
+        return !m_steps.isEmpty();
     }
 
-    m_target = desired;
+    m_steps.append(Step{0.0, clampedDelta, 0.0});
     if (!m_timer.isActive()) {
         m_timer.start(tickIntervalMs());
     }
-    // Apply a tiny immediate initial nudge so the first frame responds without waiting one interval.
-    step();
+    if (!wasActive) {
+        // Apply a small initial advance so the first notch responds on the current frame.
+        advanceInternal(kInitialNudgeSec);
+    }
     return true;
 }
 
@@ -90,9 +142,30 @@ void SmoothScrollDriver::cancel()
     if (m_timer.isActive()) {
         m_timer.stop();
     }
+    m_steps.clear();
+}
+
+void SmoothScrollDriver::advanceBy(double dtSec)
+{
+    if (dtSec <= 0.0 || m_steps.isEmpty()) {
+        return;
+    }
+    advanceInternal(dtSec);
 }
 
 void SmoothScrollDriver::step()
+{
+    if (m_steps.isEmpty()) {
+        m_timer.stop();
+        return;
+    }
+    const qint64 elapsedNs = m_clock.nsecsElapsed();
+    m_clock.restart();
+    const double dt = std::clamp(static_cast<double>(elapsedNs) / 1e9, 0.002, 0.050);
+    advanceInternal(dt);
+}
+
+void SmoothScrollDriver::advanceInternal(double dtSec)
 {
     if (!m_hooks.range || !m_hooks.value || !m_hooks.setValue) {
         cancel();
@@ -104,25 +177,26 @@ void SmoothScrollDriver::step()
         return;
     }
 
-    m_target = std::clamp(m_target, static_cast<double>(minVal), static_cast<double>(maxVal));
-    const qint64 elapsedNs = m_clock.nsecsElapsed();
-    m_clock.restart();
-    const double dt = std::clamp(static_cast<double>(elapsedNs) / 1e9, 0.004, 0.050);
-    const double alpha = 1.0 - std::exp(-kDecayPerSec * dt);
-    const double diff = m_target - m_current;
-
-    if (std::abs(diff) <= kSnapThresholdPx) {
-        m_current = m_target;
-        m_timer.stop();
-    } else {
-        m_current += diff * alpha;
-        if (std::abs(m_target - m_current) <= kSnapThresholdPx) {
-            m_current = m_target;
-            m_timer.stop();
+    double delta = 0.0;
+    qsizetype writeIdx = 0;
+    for (qsizetype i = 0; i < m_steps.size(); ++i) {
+        Step s = m_steps[i];
+        s.elapsedSec += dtSec;
+        const double nextGone = stepProgress(kWheelFrictionPerSec, kWheelStopSec, s.elapsedSec);
+        delta += s.distance * (nextGone - s.gone);
+        s.gone = nextGone;
+        if (s.elapsedSec < kWheelStopSec && s.gone < 1.0 - 1e-9) {
+            m_steps[writeIdx++] = s;
         }
     }
+    m_steps.resize(writeIdx);
 
-    const int next = std::clamp(static_cast<int>(std::lround(m_current)), minVal, maxVal);
+    m_position = std::clamp(m_position + delta, static_cast<double>(minVal), static_cast<double>(maxVal));
+    if (m_steps.isEmpty()) {
+        m_timer.stop();
+    }
+
+    const int next = std::clamp(static_cast<int>(std::lround(m_position)), minVal, maxVal);
     if (next != m_hooks.value()) {
         m_applying = true;
         m_hooks.setValue(next);
@@ -227,11 +301,8 @@ bool SmoothScroller::eventFilter(QObject *watched, QEvent *event)
     } else {
         int notchPx = m_notchPixels ? m_notchPixels() : 0;
         if (notchPx <= 0) {
-            const int lines = std::max(1, QApplication::wheelScrollLines());
-            const int step = std::max(24, m_bar->singleStep());
-            notchPx = std::clamp(lines * step, 48, 220);
+            notchPx = SmoothScrollDriver::defaultWheelStepPixels();
         }
-        if (notchPx <= 0) notchPx = kDefaultFallbackNotchPx;
         deltaPx = -(static_cast<double>(axisAngle) / 120.0) * notchPx;
     }
 

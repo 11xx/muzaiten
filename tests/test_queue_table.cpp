@@ -2,6 +2,7 @@
 #include "ui/ExtensionCoverRegistry.h"
 #include "ui/HeaderLabelStyle.h"
 #include "ui/OverlayScrollBar.h"
+#include "ui/SmoothScroller.h"
 #include "ui/PanelSearchBar.h"
 #include "ui/QueueStore.h"
 #include "ui/QueueTable.h"
@@ -969,6 +970,59 @@ private slots:
                             QStringLiteral("org.muzaiten.other"), QStringLiteral("art-o1"),
                             QStringLiteral("alb-99")).isNull());
         reg.clear();
+    }
+
+    void smoothScrollDriverUsesMahafFiniteStopAndSuperposesNotches()
+    {
+        QCOMPARE(SmoothScrollDriver::stepProgress(10.0, 0.30, 0.0), 0.0);
+        const double mid = SmoothScrollDriver::stepProgress(10.0, 0.30, 0.15);
+        QVERIFY(mid > 0.5 && mid < 0.99);
+        QCOMPARE(SmoothScrollDriver::stepProgress(10.0, 0.30, 0.30), 1.0);
+        QCOMPARE(SmoothScrollDriver::stepProgress(10.0, 0.30, 0.50), 1.0);
+
+        const int prevLines = QApplication::wheelScrollLines();
+        QApplication::setWheelScrollLines(3);
+        QCOMPARE(SmoothScrollDriver::defaultWheelStepPixels(), 192);
+        QApplication::setWheelScrollLines(prevLines);
+
+        int value = 0;
+        int maxVal = 1000;
+        SmoothScrollDriver::Hooks hooks;
+        hooks.range = [&]() -> std::pair<int, int> { return {0, maxVal}; };
+        hooks.value = [&]() { return value; };
+        hooks.setValue = [&](int v) { value = v; };
+
+        SmoothScrollDriver driver(std::move(hooks));
+        QVERIFY(driver.applyWheelDelta(192.0));
+        QVERIFY(value > 0);
+        QVERIFY(value < 192);
+        QVERIFY(driver.isActive());
+
+        // Advancing by 0.30s finishes the finite-stop glide cleanly at 192px.
+        for (int i = 0; i < 20; ++i) {
+            driver.advanceBy(0.016);
+        }
+        QCOMPARE(value, 192);
+        QVERIFY(!driver.isActive());
+
+        // Two superposed notches mid-glide sum to 384px total travel from 192 -> 576.
+        QVERIFY(driver.applyWheelDelta(192.0));
+        driver.advanceBy(0.05);
+        QVERIFY(driver.applyWheelDelta(192.0));
+        for (int i = 0; i < 25; ++i) {
+            driver.advanceBy(0.016);
+        }
+        QCOMPARE(value, 576);
+        QVERIFY(!driver.isActive());
+
+        // Clamping against maximum range stops cleanly at maxVal.
+        maxVal = 650;
+        QVERIFY(driver.applyWheelDelta(192.0));
+        for (int i = 0; i < 25; ++i) {
+            driver.advanceBy(0.016);
+        }
+        QCOMPARE(value, 650);
+        QVERIFY(!driver.isActive());
     }
 };
 

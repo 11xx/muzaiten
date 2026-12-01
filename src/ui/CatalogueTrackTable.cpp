@@ -600,13 +600,7 @@ void CatalogueTrackTable::setSmoothScrollingEnabled(bool enabled)
 {
     if (enabled) {
         if (!m_smoothScroller) {
-            m_smoothScroller = SmoothScroller::install(this, Qt::Vertical, [this]() {
-                const int lines = std::max(1, QApplication::wheelScrollLines());
-                const int rowH = verticalHeader() && verticalHeader()->defaultSectionSize() > 0
-                    ? verticalHeader()->defaultSectionSize()
-                    : kDefaultRowHeight;
-                return lines * rowH;
-            });
+            m_smoothScroller = SmoothScroller::install(this, Qt::Vertical);
         }
     } else if (m_smoothScroller) {
         delete m_smoothScroller;

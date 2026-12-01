@@ -366,12 +366,12 @@ private:
     void consumePendingStagedStart();
     void playCurrent(bool notifyScrobbler, bool startPaused, bool stagedStart = false,
                      ResolvePurpose purpose = ResolvePurpose::Play);
-    void startTrack(const Track &track, const QString &playbackPath, bool notifyScrobbler,
+    void startTrack(Track track, const QString &playbackPath, bool notifyScrobbler,
                     bool startPaused, const PlaybackStartPlan &plan);
-    void startResolvedTrack(const Track &track, const PlayableSource &source, bool notifyScrobbler,
+    void startResolvedTrack(Track track, PlayableSource source, bool notifyScrobbler,
                             bool startPaused, const PlaybackStartPlan &plan, bool stagedStart = false,
                             const PlaybackSessionEvent *durableStart = nullptr);
-    void admitResolvedTrack(const Track &track, PlayableSource source, bool notifyScrobbler,
+    void admitResolvedTrack(Track track, PlayableSource source, bool notifyScrobbler,
                             bool startPaused, bool stagedStart, quint64 generation);
     void cancelMediaResolution();
     void releaseActiveLease();

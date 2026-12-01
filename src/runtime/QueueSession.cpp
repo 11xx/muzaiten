@@ -1380,6 +1380,13 @@ QByteArray QueueSession::currentQueueStructureFingerprint() const
     return hash.result();
 }
 
+void QueueSession::setExtensionTrackHydrator(std::function<void(QVector<Track> &)> hydrate,
+                                             std::function<void()> onRestored)
+{
+    m_extensionTrackHydrator = std::move(hydrate);
+    m_extensionQueueRestored = std::move(onRestored);
+}
+
 void QueueSession::loadQueueState()
 {
     if (m_restored || (!m_legacyPlaylists && !m_core)) return;
@@ -1408,9 +1415,11 @@ void QueueSession::loadQueueState()
             const auto index = m_core->sourceIndex();
             const auto preferences = sourcePreferences(m_state);
             LegacySource::PlaybackWitnesses bridge(m_core->ratingCorePath());
-            const QVector<Track> tracks = hydrateQueueTracks(*core, bridge, index, m_coreSourceRoots,
+            QVector<Track> tracks = hydrateQueueTracks(*core, bridge, index, m_coreSourceRoots,
                 (*current)->occurrences, preferences);
+            if (m_extensionTrackHydrator) m_extensionTrackHydrator(tracks);
             m_player.resetQueue(tracks, static_cast<int>(meta.currentIndex), static_cast<int>(meta.playNextIndex));
+            if (m_extensionQueueRestored) m_extensionQueueRestored();
             for (const auto &track : m_player.queue()) m_knownCoreOccurrences.insert(track.queueOccurrenceId);
             m_saveTimer->stop();
             m_savedStructureFingerprint = currentQueueStructureFingerprint();
@@ -1434,6 +1443,7 @@ void QueueSession::loadQueueState()
             tracks.push_back(track);
         }
     }
+    if (m_extensionTrackHydrator) m_extensionTrackHydrator(tracks);
 
     // The cursor comes from `queue.cursor` when it belongs to this queue, else
     // from the cursor fields a structure document may carry. resetQueue() clamps
@@ -1452,6 +1462,7 @@ void QueueSession::loadQueueState()
     m_queueSourceName = root.value(QStringLiteral("queueSourceName")).toString();
     m_player.resetQueue(tracks, savedIndex,
                          cursorSource.value(QStringLiteral("playNextInsertIndex")).toInt(savedIndex + 1));
+    if (m_extensionQueueRestored) m_extensionQueueRestored();
 }
 
 void QueueSession::saveQueueState()
@@ -1690,9 +1701,10 @@ void QueueSession::restoreSnapshot(const QJsonObject &snapshot, const QString &s
         const auto sources = m_core->sourceIndex();
         const auto preferences = sourcePreferences(m_state);
         LegacySource::PlaybackWitnesses bridge(m_core->ratingCorePath());
-        const QVector<Track> restored = hydrateQueueTracks(*core, bridge, sources, m_coreSourceRoots,
+        QVector<Track> restored = hydrateQueueTracks(*core, bridge, sources, m_coreSourceRoots,
             (*document)->occurrences, preferences, /*clearOccurrenceId=*/true);
         if (restored.isEmpty()) return;
+        if (m_extensionTrackHydrator) m_extensionTrackHydrator(restored);
         pushCurrentQueueToBacklog({});
         if ((*document)->role != "saved") removeSnapshots({snapshotKey});
         qint64 sourceRow = 0;
@@ -1705,6 +1717,7 @@ void QueueSession::restoreSnapshot(const QJsonObject &snapshot, const QString &s
         const int index = std::clamp(playIndex, 0, static_cast<int>(restored.size()) - 1);
         const int boundary = index == metadata.currentIndex ? static_cast<int>(metadata.playNextIndex) : index + 1;
         m_player.resetQueue(restored, index, boundary);
+        if (m_extensionQueueRestored) m_extensionQueueRestored();
         m_player.playAt(index, true, false, false);
         return;
     }
@@ -1719,6 +1732,7 @@ void QueueSession::restoreSnapshot(const QJsonObject &snapshot, const QString &s
     if (tracks.isEmpty()) {
         return;
     }
+    if (m_extensionTrackHydrator) m_extensionTrackHydrator(tracks);
     pushCurrentQueueToBacklog(QString());
     QJsonObject root = loadQueueSnapshotsRoot();
     removeQueueSnapshotFromRoot(&root, snapshotKey);
@@ -1729,6 +1743,7 @@ void QueueSession::restoreSnapshot(const QJsonObject &snapshot, const QString &s
                      snapshot.value(QStringLiteral("sourceName")).toString());
     const int index = std::clamp(playIndex, 0, static_cast<int>(tracks.size()) - 1);
     m_player.resetQueue(tracks, index);
+    if (m_extensionQueueRestored) m_extensionQueueRestored();
     m_player.playAt(index);
 }
 

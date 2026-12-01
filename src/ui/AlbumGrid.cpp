@@ -157,18 +157,10 @@ AlbumGrid::AlbumGrid(QWidget *parent)
 
     connect(this, &QListView::customContextMenuRequested, this, &AlbumGrid::showContextMenu);
     OverlayScrollBar::install(this);
-    SmoothScroller::install(this, Qt::Vertical, [this]() {
-        const int lines = std::max(1, QApplication::wheelScrollLines());
-        return lines * std::max(28, verticalScrollBar()->singleStep());
-    });
+    SmoothScroller::install(this, Qt::Vertical);
 }
 
-AlbumGrid::~AlbumGrid()
-{
-    if (qApp != nullptr) {
-        qApp->removeEventFilter(this);
-    }
-}
+AlbumGrid::~AlbumGrid() = default;
 
 void AlbumGrid::setArtworkCache(ArtworkCache *cache)
 {

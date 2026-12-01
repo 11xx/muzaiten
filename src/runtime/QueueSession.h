@@ -25,6 +25,8 @@ public:
                                 SettingsStore &state, QObject *parent, bool legacyPlaylists = true);
     void bindCore(muzaiten::domain::DomainCoordinator &owner);
     void setCoreSourceDirectories(const QVector<ScanRoot> &roots);
+    void setExtensionTrackHydrator(std::function<void(QVector<Track> &)> hydrate,
+                                   std::function<void()> onRestored = {});
     QString corePlaybackPath(const Track &track) const;
     static QJsonObject snapshotTrackToJson(const Track &track, bool core);
     static Track snapshotTrackFromJson(const QJsonObject &object);
@@ -128,4 +130,6 @@ private:
     QVector<PlaylistRevision> m_playlistRevisions;
     // Empty until the first successful load or admitted structural save.
     QByteArray m_savedStructureFingerprint;
+    std::function<void(QVector<Track> &)> m_extensionTrackHydrator;
+    std::function<void()> m_extensionQueueRestored;
 };

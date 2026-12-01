@@ -4315,7 +4315,14 @@ void MainWindow::refreshExtensionQueueCapabilities()
     QVector<QPair<QString, QString>> radioProviders;
     QSet<QString> feedbackProviders;
     bool anyReadyExtension = false;
+    QStringList artSigParts;
+    artSigParts.reserve(m_extensions.size());
     for (const ExtensionStatus &ext : m_extensions) {
+        QStringList activeConns;
+        for (const auto &conn : ext.connections) {
+            if (!conn.retired) activeConns.append(conn.ref.id);
+        }
+        artSigParts.append(QStringLiteral("%1:%2:%3").arg(ext.id).arg(static_cast<int>(ext.state)).arg(activeConns.join(QLatin1Char(','))));
         if (!extensionCanInvokeActions(ext.state)) continue;
         anyReadyExtension = true;
         if (ext.granted.contains(QStringLiteral("radio"))) {
@@ -4325,10 +4332,15 @@ void MainWindow::refreshExtensionQueueCapabilities()
             feedbackProviders.insert(ext.id);
         }
     }
+    const QString artSig = artSigParts.join(QLatin1Char(';'));
+    const bool artStateChanged = artSig != m_lastExtensionArtTriggerSig;
+    m_lastExtensionArtTriggerSig = artSig;
+    const bool retryArt = anyReadyExtension || artStateChanged;
+
     if (m_queueScreen != nullptr) {
         m_queueScreen->setExtensionRadioProviders(radioProviders);
         m_queueScreen->setExtensionFeedbackProviders(feedbackProviders);
-        if (anyReadyExtension) {
+        if (retryArt) {
             for (auto *table : m_queueScreen->findChildren<QueueTable *>()) {
                 table->clearMissingExtensionArtwork();
             }
@@ -4338,14 +4350,14 @@ void MainWindow::refreshExtensionQueueCapabilities()
         for (auto *table : m_rightSidebar->findChildren<QueueTable *>()) {
             table->setExtensionRadioProviders(radioProviders);
             table->setExtensionFeedbackProviders(feedbackProviders);
-            if (anyReadyExtension) table->clearMissingExtensionArtwork();
+            if (retryArt) table->clearMissingExtensionArtwork();
             disconnect(table, &QueueTable::startExtensionRadioRequested, this, &MainWindow::startExtensionRadioFromTrack);
             disconnect(table, &QueueTable::extensionTrackFeedbackRequested, this, &MainWindow::sendExtensionTrackFeedback);
             connect(table, &QueueTable::startExtensionRadioRequested, this, &MainWindow::startExtensionRadioFromTrack);
             connect(table, &QueueTable::extensionTrackFeedbackRequested, this, &MainWindow::sendExtensionTrackFeedback);
         }
     }
-    if (anyReadyExtension && m_trackTable != nullptr) {
+    if (retryArt && m_trackTable != nullptr) {
         m_trackTable->clearMissingExtensionArtwork();
     }
 }

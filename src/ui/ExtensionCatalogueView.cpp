@@ -3469,10 +3469,8 @@ void ExtensionCatalogueView::buildDetailTrackSection(const QVector<Item> &initia
         }
         queueCovers(true);
     };
-    hooks.notchPixels = [this]() -> int {
-        const int lines = std::max(1, QApplication::wheelScrollLines());
-        const int rowH = m_detailTable ? std::max(18, m_detailTable->rowHeightValue()) : 34;
-        return lines * rowH;
+    hooks.notchPixels = []() -> int {
+        return SmoothScrollDriver::defaultWheelStepPixels();
     };
     m_detailUnifiedScroller = new SmoothScrollDriver(std::move(hooks), table);
 
@@ -3917,9 +3915,7 @@ bool ExtensionCatalogueView::eventFilter(QObject *object, QEvent *event)
             const int rawX = pd.x() != 0 ? pd.x() : ad.x();
             const int rawY = pd.y() != 0 ? pd.y() : ad.y();
             if (rawY != 0 && std::abs(rawY) >= std::abs(rawX)) {
-                const int lines = std::max(1, QApplication::wheelScrollLines());
-                const int rowH = std::max(18, m_detailTable->rowHeightValue());
-                const int notchPx = lines * rowH;
+                const int notchPx = SmoothScrollDriver::defaultWheelStepPixels();
                 double deltaPx = 0.0;
                 bool immediate = false;
                 if (pd.y() != 0) {
