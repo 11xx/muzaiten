@@ -9,6 +9,7 @@
 #include "extensions/ExtensionArtworkWorker.h"
 #include "extensions/ExtensionCatalogueWire.h"
 #include "extensions/ExtensionHost.h"
+#include "ipc/IpcServer.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/Twin.h"
@@ -34,6 +35,8 @@
 #include <QImageWriter>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QJsonObject>
+#include <QLocalSocket>
 #include <QProcess>
 #include <QScopeGuard>
 #include <QTemporaryDir>
@@ -2821,6 +2824,9 @@ for raw in sys.stdin:
         QVERIFY(core.dynamicQueueHasMore());
     }
 
+    // Runs slightly over 1 s (~1.1-1.2 s) because it starts an isolated NavigationFixture
+    // desktop runtime, opens ExtensionCatalogueView, and drives six route/readiness/stale-context
+    // rounds against the offline helper.
     void authExpiredAllowedAndSurfacedLikeNeedsSignIn()
     {
         QTemporaryDir stateRoot;
@@ -2830,13 +2836,19 @@ for raw in sys.stdin:
         const QString extId = u"example.authexpired"_s;
         const QString scriptPath = stateRoot.filePath(u"auth_expired_fixture.py"_s);
         const QByteArray script = R"PY(#!/usr/bin/env python3
-import json, sys
+import json, os, sys
+from pathlib import Path
+
+state_dir = Path(os.environ["MUZAITEN_EXTENSION_STATE_DIR"])
+state_dir.mkdir(parents=True, exist_ok=True)
+gated_log = state_dir / "gated.jsonl"
 
 def emit(msg):
     sys.stdout.write(json.dumps({"v": 1, **msg}, separators=(",", ":")) + "\n")
     sys.stdout.flush()
 
 binding = {}
+gated = []
 for raw in sys.stdin:
     raw = raw.strip()
     if not raw: continue
@@ -2870,6 +2882,12 @@ for raw in sys.stdin:
                  "action": "invoke", "id": "cat-expired", "subject": {"row": 0}},
                 {"type": "action", "label": "Run needs-sign-in",
                  "action": "invoke", "id": "cat-signin", "subject": {"row": 0}},
+                {"type": "action", "label": "Status then auth-expired",
+                 "action": "invoke", "id": "cat-status-expired", "subject": {"row": 0}},
+                {"type": "action", "label": "Status gated auth-expired",
+                 "action": "invoke", "id": "cat-status-gated-expired", "subject": {"row": 0}},
+                {"type": "action", "label": "Gated auth-expired",
+                 "action": "invoke", "id": "cat-gated-expired", "subject": {"row": 0}},
             ]}
             emit({"type": "reply", "id": req_id,
                   "result": {**binding, "items": [item], "next": None, "presentation": pres}})
@@ -2877,10 +2895,41 @@ for raw in sys.stdin:
             emit({"type": "reply", "id": req_id, "error": {**binding, "code": "auth_expired"}})
         elif method == "actions.invoke":
             action = params.get("action", "")
-            code = (params.get("input") or {}).get("code")
-            if not code:
-                code = "auth_expired" if action == "cat-expired" else "needs_sign_in"
-            emit({"type": "reply", "id": req_id, "error": {**binding, "code": code}})
+            inp = params.get("input") or {}
+            if action == "control":
+                cmd = inp.get("cmd", "")
+                if cmd == "release":
+                    to_release = list(gated)
+                    gated.clear()
+                    for g_id, g_code in to_release:
+                        emit({"type": "reply", "id": g_id, "error": {**binding, "code": g_code}})
+                    emit({"type": "reply", "id": req_id, "result": {**binding, "kind": "message", "text": f"released:{len(to_release)}"}})
+                elif cmd == "ready":
+                    emit({"type": "notify", "name": "status",
+                          "data": {**binding, "capability": "catalogue", "state": "ready"}})
+                    emit({"type": "reply", "id": req_id, "result": {**binding, "kind": "message", "text": "ready"}})
+                else:
+                    emit({"type": "reply", "id": req_id, "result": {**binding, "kind": "message", "text": f"gated:{len(gated)}"}})
+            elif action == "cat-status-expired":
+                emit({"type": "notify", "name": "status",
+                      "data": {**binding, "capability": "catalogue", "state": "needs-sign-in"}})
+                emit({"type": "reply", "id": req_id, "error": {**binding, "code": "auth_expired"}})
+            elif action in ("cat-status-gated-expired", "cat-status-gated-signin"):
+                emit({"type": "notify", "name": "status",
+                      "data": {**binding, "capability": "catalogue", "state": "needs-sign-in"}})
+                code = "auth_expired" if action == "cat-status-gated-expired" else "needs_sign_in"
+                gated.append((req_id, code))
+                with gated_log.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"action": action, "code": code}) + "\n")
+            elif action == "cat-gated-expired":
+                gated.append((req_id, "auth_expired"))
+                with gated_log.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"action": action, "code": "auth_expired"}) + "\n")
+            else:
+                code = inp.get("code")
+                if not code:
+                    code = "auth_expired" if action == "cat-expired" else "needs_sign_in"
+                emit({"type": "reply", "id": req_id, "error": {**binding, "code": code}})
         else:
             emit({"type": "reply", "id": req_id, "error": {**binding, "code": "auth_expired"}})
 )PY";
@@ -2899,10 +2948,24 @@ for raw in sys.stdin:
             {u"actions"_s, QJsonArray{
                 QJsonObject{{u"id"_s, u"probe"_s}, {u"label"_s, u"Probe"_s},
                             {u"placement"_s, u"extensions-menu"_s}, {u"input"_s, u"text"_s}},
+                QJsonObject{{u"id"_s, u"control"_s}, {u"label"_s, u"Control"_s},
+                            {u"placement"_s, u"extensions-menu"_s}, {u"input"_s, u"text"_s}},
                 QJsonObject{{u"id"_s, u"cat-expired"_s}, {u"label"_s, u"Cat Expired"_s},
                             {u"placement"_s, u"extensions-menu"_s}, {u"input"_s, u"none"_s},
                             {u"catalogue"_s, QJsonObject{{u"outcome"_s, u"message"_s}, {u"fields"_s, QJsonArray{}}}}},
                 QJsonObject{{u"id"_s, u"cat-signin"_s}, {u"label"_s, u"Cat SignIn"_s},
+                            {u"placement"_s, u"extensions-menu"_s}, {u"input"_s, u"none"_s},
+                            {u"catalogue"_s, QJsonObject{{u"outcome"_s, u"message"_s}, {u"fields"_s, QJsonArray{}}}}},
+                QJsonObject{{u"id"_s, u"cat-status-expired"_s}, {u"label"_s, u"Cat Status Expired"_s},
+                            {u"placement"_s, u"extensions-menu"_s}, {u"input"_s, u"none"_s},
+                            {u"catalogue"_s, QJsonObject{{u"outcome"_s, u"message"_s}, {u"fields"_s, QJsonArray{}}}}},
+                QJsonObject{{u"id"_s, u"cat-status-gated-expired"_s}, {u"label"_s, u"Cat Status Gated Expired"_s},
+                            {u"placement"_s, u"extensions-menu"_s}, {u"input"_s, u"none"_s},
+                            {u"catalogue"_s, QJsonObject{{u"outcome"_s, u"message"_s}, {u"fields"_s, QJsonArray{}}}}},
+                QJsonObject{{u"id"_s, u"cat-status-gated-signin"_s}, {u"label"_s, u"Cat Status Gated SignIn"_s},
+                            {u"placement"_s, u"extensions-menu"_s}, {u"input"_s, u"none"_s},
+                            {u"catalogue"_s, QJsonObject{{u"outcome"_s, u"message"_s}, {u"fields"_s, QJsonArray{}}}}},
+                QJsonObject{{u"id"_s, u"cat-gated-expired"_s}, {u"label"_s, u"Cat Gated Expired"_s},
                             {u"placement"_s, u"extensions-menu"_s}, {u"input"_s, u"none"_s},
                             {u"catalogue"_s, QJsonObject{{u"outcome"_s, u"message"_s}, {u"fields"_s, QJsonArray{}}}}},
             }},
@@ -3035,7 +3098,187 @@ for raw in sys.stdin:
         QCOMPARE(catExpiredRes->value(u"error"_s).toString(), expectedUiText);
         QCOMPARE(catSignInRes->value(u"error"_s).toString(), expectedUiText);
         QCOMPARE(directExpiredRes->value(u"error"_s).toString(), expectedUiText);
+
+        const QString staleUiText = u"Catalogue action is stale or unavailable."_s;
+        auto sendControl = [&](const QString &cmd) -> QString {
+            std::optional<Async::Result<ActionResult>> ctrlRes;
+            host->invokeAction(extId, u"control"_s, {{u"cmd"_s, cmd}}, [&](auto r) { ctrlRes = std::move(r); });
+            if (!QTest::qWaitFor([&] { return ctrlRes.has_value(); }, 5000)) return {};
+            if (!ctrlRes->ok()) return {};
+            return ctrlRes->value->message;
+        };
+        auto waitCatalogueReady = [&] {
+            QTRY_VERIFY([&] {
+                for (const auto &st : host->extensions()) {
+                    if (st.id != extId) continue;
+                    return std::ranges::any_of(st.readiness, [](const auto &r) {
+                        return r.capability == u"catalogue"_s && r.state == ExtensionReadiness::State::Ready;
+                    });
+                }
+                return false;
+            }());
+        };
+        auto openFreshRoute = [&](QUuid &outRoute) -> std::optional<ExtensionCatalogue::Session> {
+            outRoute = QUuid::createUuid();
+            std::optional<ExtensionCatalogue::Update> upd;
+            const auto c = QObject::connect(host, &ExtensionHost::catalogueUpdated, &view,
+                [&](ExtensionCatalogue::Update u) { if (u.route == outRoute) upd = std::move(u); });
+            host->openCatalogueRoute(outRoute, 1, extId, u"library"_s);
+            const bool ok = QTest::qWaitFor([&] { return upd && upd->reply.ok(); }, 5000);
+            QObject::disconnect(c);
+            if (!ok) return std::nullopt;
+            return upd->reply.value->session;
+        };
+
+        auto catalogueReadinessState = [&]() -> std::optional<ExtensionReadiness::State> {
+            for (const auto &st : host->extensions()) {
+                if (st.id != extId) continue;
+                for (const auto &r : st.readiness) {
+                    if (r.capability == u"catalogue"_s) return r.state;
+                }
+            }
+            return std::nullopt;
+        };
+
+        // 4. Scoped catalogue status needs-sign-in arriving immediately before auth_expired
+        //    must not mask the sign-in error behind "stale or unavailable" on either callback.
+        std::optional<QJsonObject> statusImmediateRes, directStatusImmediateRes;
+        host->invokeCatalogueAction({routeId, 1, false, session, 3, ref, 0}, {},
+            [&](QJsonObject r) { statusImmediateRes = std::move(r); });
+        QTRY_VERIFY(statusImmediateRes.has_value());
+        QCOMPARE(catalogueReadinessState(), std::optional{ExtensionReadiness::State::NeedsSignIn});
+        QCOMPARE(statusImmediateRes->value(u"error"_s).toString(), expectedUiText);
         host->closeCatalogueRoute(routeId);
+
+        QCOMPARE(sendControl(u"ready"_s), u"ready"_s);
+        waitCatalogueReady();
+        QUuid directImmRoute;
+        const auto directImmSessionOpt = openFreshRoute(directImmRoute);
+        QVERIFY(directImmSessionOpt.has_value());
+        DirectActionSelection directStatusImm;
+        directStatusImm.route = directImmRoute;
+        directStatusImm.session = *directImmSessionOpt;
+        directStatusImm.serial = 1;
+        directStatusImm.detail = false;
+        directStatusImm.action = u"cat-status-expired"_s;
+        directStatusImm.subjects = {ref};
+        host->invokeDirectCatalogueAction(directStatusImm, [&](QJsonObject r) { directStatusImmediateRes = std::move(r); });
+        QTRY_VERIFY(directStatusImmediateRes.has_value());
+        QCOMPARE(catalogueReadinessState(), std::optional{ExtensionReadiness::State::NeedsSignIn});
+        QCOMPARE(directStatusImmediateRes->value(u"error"_s).toString(), expectedUiText);
+        host->closeCatalogueRoute(directImmRoute);
+
+        // 5. Even when the queued extensionsChanged -> advanceCatalogueRoute runs and closes the
+        //    route for readiness needs_sign_in BEFORE auth_expired / needs_sign_in replies arrive,
+        //    both invokeCatalogueAction and invokeDirectCatalogueAction still surface sign-in required.
+        QCOMPARE(sendControl(u"ready"_s), u"ready"_s);
+        waitCatalogueReady();
+        QUuid gatedRoute;
+        const auto gatedSessionOpt = openFreshRoute(gatedRoute);
+        QVERIFY(gatedSessionOpt.has_value());
+        const auto gatedSession = *gatedSessionOpt;
+        std::optional<ExtensionCatalogue::Update> routeFailure;
+        const auto failConn = QObject::connect(host, &ExtensionHost::catalogueUpdated, &view,
+            [&](ExtensionCatalogue::Update u) { if (u.route == gatedRoute && !u.reply.ok()) routeFailure = std::move(u); });
+
+        std::optional<QJsonObject> gatedCatRes, gatedDirectRes;
+        host->invokeCatalogueAction({gatedRoute, 1, false, gatedSession, 4, ref, 0}, {},
+            [&](QJsonObject r) { gatedCatRes = std::move(r); });
+        DirectActionSelection directGated;
+        directGated.route = gatedRoute;
+        directGated.session = gatedSession;
+        directGated.serial = 1;
+        directGated.detail = false;
+        directGated.action = u"cat-status-gated-signin"_s;
+        directGated.subjects = {ref};
+        host->invokeDirectCatalogueAction(directGated, [&](QJsonObject r) { gatedDirectRes = std::move(r); });
+
+        // Wait until advanceCatalogueRoute has already failed the route AND both actions are held.
+        QTRY_VERIFY(routeFailure.has_value());
+        QCOMPARE(routeFailure->reply.error.code, u"needs_sign_in"_s);
+        QObject::disconnect(failConn);
+        QTRY_COMPARE(sendControl(u"count"_s), u"gated:2"_s);
+        QVERIFY(!gatedCatRes && !gatedDirectRes);
+
+        QCOMPARE(sendControl(u"release"_s), u"released:2"_s);
+        QTRY_VERIFY(gatedCatRes && gatedDirectRes);
+        QCOMPARE(gatedCatRes->value(u"error"_s).toString(), expectedUiText);
+        QCOMPARE(gatedDirectRes->value(u"error"_s).toString(), expectedUiText);
+        host->closeCatalogueRoute(gatedRoute);
+
+        auto makeDirectSel = [&](QUuid r, const ExtensionCatalogue::Session &s, const QString &act) {
+            DirectActionSelection sel;
+            sel.route = r;
+            sel.session = s;
+            sel.serial = 1;
+            sel.detail = false;
+            sel.action = act;
+            sel.subjects = {ref};
+            return sel;
+        };
+
+        // 6. Stale-context checks still reject auth_expired when the user closes the route,
+        //    navigates to a new page serial, or removes the connection while the action is in flight.
+        QCOMPARE(sendControl(u"ready"_s), u"ready"_s);
+        waitCatalogueReady();
+        QUuid closedRoute;
+        const auto closedSessionOpt = openFreshRoute(closedRoute);
+        QVERIFY(closedSessionOpt.has_value());
+        const auto closedSession = *closedSessionOpt;
+        std::optional<QJsonObject> closedCatRes, closedDirectRes;
+        host->invokeCatalogueAction({closedRoute, 1, false, closedSession, 5, ref, 0}, {},
+            [&](QJsonObject r) { closedCatRes = std::move(r); });
+        host->invokeDirectCatalogueAction(makeDirectSel(closedRoute, closedSession, u"cat-gated-expired"_s),
+            [&](QJsonObject r) { closedDirectRes = std::move(r); });
+        QTRY_COMPARE(sendControl(u"count"_s), u"gated:2"_s);
+        host->closeCatalogueRoute(closedRoute);
+        QCOMPARE(sendControl(u"release"_s), u"released:2"_s);
+        QTRY_VERIFY(closedCatRes && closedDirectRes);
+        QCOMPARE(closedCatRes->value(u"error"_s).toString(), staleUiText);
+        QCOMPARE(closedDirectRes->value(u"error"_s).toString(), staleUiText);
+
+        QUuid navRoute;
+        const auto navSessionOpt = openFreshRoute(navRoute);
+        QVERIFY(navSessionOpt.has_value());
+        const auto navSession = *navSessionOpt;
+        std::optional<QJsonObject> navCatRes, navDirectRes;
+        host->invokeCatalogueAction({navRoute, 1, false, navSession, 5, ref, 0}, {},
+            [&](QJsonObject r) { navCatRes = std::move(r); });
+        host->invokeDirectCatalogueAction(makeDirectSel(navRoute, navSession, u"cat-gated-expired"_s),
+            [&](QJsonObject r) { navDirectRes = std::move(r); });
+        QTRY_COMPARE(sendControl(u"count"_s), u"gated:2"_s);
+        std::optional<ExtensionCatalogue::Update> nav2Update;
+        const auto nav2Conn = QObject::connect(host, &ExtensionHost::catalogueUpdated, &view,
+            [&](ExtensionCatalogue::Update u) { if (u.route == navRoute && u.serial == 2) nav2Update = std::move(u); });
+        host->queryCatalogueRoute(navRoute, 2, Browse{u"library"_s, {}});
+        QTRY_VERIFY(nav2Update && nav2Update->reply.ok());
+        QObject::disconnect(nav2Conn);
+        QCOMPARE(sendControl(u"release"_s), u"released:2"_s);
+        QTRY_VERIFY(navCatRes && navDirectRes);
+        QCOMPARE(navCatRes->value(u"error"_s).toString(), staleUiText);
+        QCOMPARE(navDirectRes->value(u"error"_s).toString(), staleUiText);
+        host->closeCatalogueRoute(navRoute);
+
+        QUuid remRoute;
+        const auto remSessionOpt = openFreshRoute(remRoute);
+        QVERIFY(remSessionOpt.has_value());
+        const auto remSession = *remSessionOpt;
+        std::optional<QJsonObject> remCatRes, remDirectRes;
+        host->invokeCatalogueAction({remRoute, 1, false, remSession, 5, ref, 0}, {},
+            [&](QJsonObject r) { remCatRes = std::move(r); });
+        host->invokeDirectCatalogueAction(makeDirectSel(remRoute, remSession, u"cat-gated-expired"_s),
+            [&](QJsonObject r) { remDirectRes = std::move(r); });
+        QTRY_COMPARE(sendControl(u"count"_s), u"gated:2"_s);
+        const auto remIpc = host->handleIpc(u"extensions-remove-connection"_s, {
+            {u"id"_s, extId},
+            {u"connection"_s, remSession.connection.id},
+            {u"generation"_s, static_cast<qint64>(remSession.connection.generation)},
+        });
+        QVERIFY(remIpc.value(u"ok"_s).toBool());
+        QTRY_VERIFY(remCatRes && remDirectRes);
+        QCOMPARE(remCatRes->value(u"error"_s).toString(), staleUiText);
+        QCOMPARE(remDirectRes->value(u"error"_s).toString(), staleUiText);
+        host->closeCatalogueRoute(remRoute);
     }
 
     void catalogueBackfillMatchesConnectionAndItem()
@@ -3158,6 +3401,222 @@ for raw in sys.stdin:
         QCOMPARE(core.player()->queue().at(2).extensionConnectionId, QString());
         QCOMPARE(core.player()->queue().at(2).extensionLikeStatus, u"like"_s);
         QVERIFY(core.player()->queue().at(2).date.isEmpty());
+    }
+
+    void feedbackNeverWritesToWrongConnection()
+    {
+        QTemporaryDir stateRoot;
+        QVERIFY(stateRoot.isValid());
+        const QString extDir = stateRoot.filePath(u"data/extensions"_s);
+        QVERIFY(QDir().mkpath(extDir));
+        const QString extId = u"example.feedbackiso"_s;
+        const QString scriptPath = stateRoot.filePath(u"feedback_iso_fixture.py"_s);
+        const QByteArray script = R"PY(#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+state_dir = Path(os.environ["MUZAITEN_EXTENSION_STATE_DIR"])
+state_dir.mkdir(parents=True, exist_ok=True)
+fb_log = state_dir / "feedback.jsonl"
+
+def emit(msg):
+    sys.stdout.write(json.dumps({"v": 1, **msg}, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+binding = {}
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw: continue
+    msg = json.loads(raw)
+    t = msg.get("type")
+    if t == "hello":
+        emit({"type": "hello", "protocol_version": 1,
+              "extension": {"id": "example.feedbackiso", "version": "1.0"},
+              "capabilities": msg["granted"]})
+        emit({"type": "request", "id": 1, "method": "connections.open",
+              "params": {"account": "acct-B", "name": "Account B"}, "deadline_ms": 4000})
+    elif t == "reply" and msg.get("id") == 1:
+        binding = msg.get("result", {})
+    elif t == "request" and msg.get("method") == "track.feedback":
+        params = msg.get("params") or {}
+        with fb_log.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "connection": params.get("connection", ""),
+                "generation": params.get("generation", 0),
+                "item": params.get("item", ""),
+                "feedback": params.get("feedback", ""),
+            }) + "\n")
+        emit({"type": "reply", "id": msg["id"],
+              "result": {**binding, "item": params.get("item", ""), "feedback": params.get("feedback", "")}})
+    elif t == "request":
+        emit({"type": "reply", "id": msg["id"], "error": {**binding, "code": "unknown_method"}})
+)PY";
+        QFile py(scriptPath);
+        QVERIFY(py.open(QIODevice::WriteOnly));
+        QCOMPARE(py.write(script), script.size());
+        py.close();
+        QVERIFY(QFile::setPermissions(scriptPath, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+
+        const QJsonObject manifest{
+            {u"manifest_version"_s, 1}, {u"id"_s, extId}, {u"name"_s, u"Feedback Isolation Fixture"_s},
+            {u"version"_s, u"1.0"_s}, {u"executable"_s, scriptPath},
+            {u"protocol_versions"_s, QJsonArray{1}},
+            {u"capabilities"_s, QJsonArray{u"connections"_s, u"playlists.write"_s}},
+        };
+        QFile mf(QDir(extDir).filePath(extId + u".extension.json"_s));
+        QVERIFY(mf.open(QIODevice::WriteOnly));
+        const auto mbytes = QJsonDocument(manifest).toJson(QJsonDocument::Compact);
+        QCOMPARE(mf.write(mbytes), mbytes.size());
+        mf.close();
+
+        const QString oldRoot = qEnvironmentVariable("MUZAITEN_STATE_ROOT");
+        qputenv("MUZAITEN_STATE_ROOT", stateRoot.path().toUtf8());
+        const QScopeGuard restoreEnv([oldRoot] {
+            if (oldRoot.isEmpty()) qunsetenv("MUZAITEN_STATE_ROOT");
+            else qputenv("MUZAITEN_STATE_ROOT", oldRoot.toUtf8());
+        });
+
+        const auto generation = domain::GenerationId::mint();
+        const auto historyPath = domain::HistoryPath::checked(AppPaths::resolveProfile(), generation);
+        QVERIFY(historyPath.has_value());
+        {
+            std::optional<domain::CoreResult<void>> ready;
+            domain::DomainCoordinator seed(*historyPath, domain::DomainOpen::InitializePair,
+                [&](auto result) { ready = std::move(result); });
+            QTRY_VERIFY(ready && *ready);
+            bool closed = false;
+            seed.close([&] { closed = true; });
+            QTRY_VERIFY(closed);
+        }
+
+        NavigationFixture desktop([] { return new RuntimeTest::InertPlayback; });
+        QVERIFY2(desktop.start({}, 10000, &generation), qPrintable(desktop.startupError()));
+        AppCore &core = desktop.core();
+        auto *host = core.extensionHost();
+        QTRY_VERIFY(host->handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool());
+        QVERIFY(host->setEnabled(extId, true));
+        QVERIFY(host->handleIpc(u"extensions-connect"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
+        QString connB;
+        QTRY_VERIFY([&] {
+            connB = host->activeConnectionId(extId);
+            return !connB.isEmpty();
+        }());
+
+        const QString connA = u"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_s;
+        QVERIFY(connA != connB);
+
+        const QString fbLogPath = stateRoot.filePath(u"state/extensions/"_s + extId + u"/feedback.jsonl"_s);
+        auto readFeedbackLog = [&]() -> QVector<QJsonObject> {
+            QVector<QJsonObject> rows;
+            QFile f(fbLogPath);
+            if (!f.open(QIODevice::ReadOnly)) return rows;
+            while (!f.atEnd()) {
+                const QByteArray line = f.readLine().trimmed();
+                if (!line.isEmpty()) rows.append(QJsonDocument::fromJson(line).object());
+            }
+            return rows;
+        };
+
+        auto makeTrack = [&](const QString &item, const QString &connId) {
+            Track t;
+            t.path = MediaRef{extId, item}.toUri();
+            t.title = u"Track "_s + item;
+            t.artistName = u"Artist"_s;
+            t.extensionConnectionId = connId;
+            return t;
+        };
+
+        const Track trackA = makeTrack(u"item-A"_s, connA);
+        const Track unpinned = makeTrack(u"item-unpinned"_s, QString());
+        const Track trackB = makeTrack(u"item-B"_s, connB);
+        const Track sentinel = makeTrack(u"item-sentinel"_s, connB);
+
+        // 1. Direct ExtensionHost::sendTrackFeedback rejects mismatched connectionId with stale_connection.
+        std::optional<Async::Result<ExtensionTrackFeedbackResult>> wrongConnRes;
+        host->sendTrackFeedback(extId, u"item-direct-A"_s, u"like"_s,
+            [&](auto r) { wrongConnRes = std::move(r); }, connA);
+        QTRY_VERIFY(wrongConnRes.has_value());
+        QVERIFY(!wrongConnRes->ok());
+        QCOMPARE(wrongConnRes->error.code, u"stale_connection"_s);
+
+        // 2. AppCore::propagatePreferenceToExtension skips pinned-to-A and unpinned rows while B is open.
+        core.propagatePreferenceToExtension(trackA, QString(), u"like"_s, /*playbackCheckOnly=*/false);
+        core.propagatePreferenceToExtension(trackA, QString(), u"dislike"_s, /*playbackCheckOnly=*/false);
+        core.propagatePreferenceToExtension(unpinned, QString(), u"like"_s, /*playbackCheckOnly=*/false);
+
+        // 3. Full Core preference edit (IPC prefer -> editPortableAnnotation) on a queued A-pinned
+        //    occurrence while B is open commits Core preference without writing feedback under B.
+        std::optional<AppCore::LocalFileAdmissionResult> admitRes;
+        core.admitExtensionTracks(&core, {trackA}, [&](AppCore::LocalFileAdmissionResult r) {
+            admitRes = std::move(r);
+        });
+        QTRY_VERIFY(admitRes.has_value());
+        QVERIFY2(admitRes->error.isEmpty(), qPrintable(admitRes->error));
+        QCOMPARE(admitRes->items.size(), 1);
+        QVERIFY(admitRes->items.at(0).track.has_value());
+        Track admittedTrackA = *admitRes->items.at(0).track;
+        admittedTrackA.extensionConnectionId = connA;
+        QVERIFY(admittedTrackA.localCatalogue.has_value());
+        QVERIFY(admittedTrackA.localCatalogue->recording.startsWith(u"recording_"_s));
+        core.player()->resetQueue({admittedTrackA});
+        const QString occId = core.player()->queue().at(0).queueOccurrenceId;
+        QVERIFY(!occId.isEmpty());
+
+        QVERIFY(core.ipc() != nullptr && !core.ipc()->serverPath().isEmpty());
+        QLocalSocket ipcSock;
+        ipcSock.connectToServer(core.ipc()->serverPath());
+        QVERIFY(QTest::qWaitFor([&] { return ipcSock.state() == QLocalSocket::ConnectedState; }, 5000));
+        const QJsonObject preferReq{
+            {u"command"_s, u"prefer"_s},
+            {u"args"_s, QJsonObject{{u"preference"_s, u"like"_s}, {u"occurrence"_s, occId}}},
+        };
+        const QByteArray reqLine = QJsonDocument(preferReq).toJson(QJsonDocument::Compact) + '\n';
+        QCOMPARE(ipcSock.write(reqLine), reqLine.size());
+        ipcSock.flush();
+        QByteArray ipcBuf;
+        QVERIFY(QTest::qWaitFor([&] {
+            ipcBuf += ipcSock.readAll();
+            return ipcBuf.contains('\n');
+        }, 5000));
+        const QJsonObject editReply = QJsonDocument::fromJson(ipcBuf.left(ipcBuf.indexOf('\n'))).object();
+        QVERIFY2(editReply.value(u"ok"_s).toBool(), qPrintable(QString::fromUtf8(ipcBuf)));
+        ipcSock.disconnectFromServer();
+
+        // Send a valid B-pinned sentinel as a FIFO barrier so any wrongly dispatched A/unpinned writes
+        // would already have arrived in feedback.jsonl before sentinel is logged.
+        core.propagatePreferenceToExtension(sentinel, QString(), u"like"_s, /*playbackCheckOnly=*/false);
+        QTRY_VERIFY([&] {
+            for (const auto &row : readFeedbackLog()) {
+                if (row.value(u"item"_s).toString() == u"item-sentinel"_s) return true;
+            }
+            return false;
+        }());
+        const auto afterSentinel = readFeedbackLog();
+        QCOMPARE(afterSentinel.size(), 1);
+        QCOMPARE(afterSentinel.at(0).value(u"connection"_s).toString(), connB);
+        QCOMPARE(afterSentinel.at(0).value(u"item"_s).toString(), u"item-sentinel"_s);
+
+        // 4. Skipping when the occurrence's own connection is NOT open must NOT falsely cache a success:
+        //    close B, attempt push for trackB (skipped, uncached), reopen B, then playbackCheckOnly=true
+        //    must still send the push to B.
+        QVERIFY(host->setEnabled(extId, false));
+        QVERIFY(host->setEnabled(extId, true));
+        QVERIFY(host->activeConnectionId(extId).isEmpty());
+
+        core.propagatePreferenceToExtension(trackB, QString(), u"like"_s, /*playbackCheckOnly=*/false);
+        QVERIFY(host->activeConnectionId(extId).isEmpty());
+
+        // Re-open connB through a normal connection-scoped cold-start request, then verify trackB pushes.
+        QVERIFY(host->handleIpc(u"extensions-connect"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
+        QTRY_COMPARE(host->activeConnectionId(extId), connB);
+        QCOMPARE(readFeedbackLog().size(), 1);
+
+        core.propagatePreferenceToExtension(trackB, QString(), u"like"_s, /*playbackCheckOnly=*/true);
+        QTRY_COMPARE(readFeedbackLog().size(), 2);
+        const auto finalLog = readFeedbackLog();
+        QCOMPARE(finalLog.at(1).value(u"connection"_s).toString(), connB);
+        QCOMPARE(finalLog.at(1).value(u"item"_s).toString(), u"item-B"_s);
+        QCOMPARE(finalLog.at(1).value(u"feedback"_s).toString(), u"like"_s);
     }
 };
 

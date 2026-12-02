@@ -37,6 +37,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QPointer>
+#include <QProcess>
 #include <QScopeGuard>
 #include <QSemaphore>
 #include <QSignalSpy>
@@ -2696,6 +2697,9 @@ void ExtensionLeasesReportingTest::listenTrackerUpdateDurationShortensThreshold(
     QCOMPARE(reached.count(), 1);
 }
 
+// Runs slightly over 1 s (~1.1 s) because it exercises five offline Python helper
+// launches (direct ExtensionProcess, raw JSONL deadline expiry, and three full
+// ExtensionHost cold-start cycles across SessionMemory and Keyring backends).
 void ExtensionLeasesReportingTest::coldStartScopedWaitsForSecrets()
 {
     const QString secretsExe = secretsFixturePath();
@@ -2703,24 +2707,27 @@ void ExtensionLeasesReportingTest::coldStartScopedWaitsForSecrets()
 
     // Part A: Extension-owned readiness in the offline secrets fixture (ExtensionProcess direct):
     // holds incoming connection-scoped requests while post-open secrets.get is in flight,
-    // honours cancel and deadline_ms, flushes on success, and fails held requests immediately
-    // with the concrete error when secrets.get fails.
+    // honours cancel and deadline_ms, flushes on success, and never dispatches canceled or
+    // expired held requests after secrets.get completes.
     {
         QTemporaryDir procDir;
         QVERIFY(procDir.isValid());
+        const QString statePath = procDir.filePath(u"state"_s);
+        const QString traceFile = QDir(statePath).filePath(u"trace.jsonl"_s);
         ExtensionManifest manifest;
         manifest.valid = true;
         manifest.status.id = u"example.secretsdirect"_s;
         manifest.status.version = u"1.0"_s;
         manifest.status.executable = secretsExe;
-        manifest.arguments = {manifest.status.id, manifest.status.version, u"--bootstrap-slot"_s, u"credential"_s};
+        manifest.arguments = {manifest.status.id, manifest.status.version,
+                              u"--bootstrap-slot"_s, u"credential"_s, u"--trace"_s, u"trace.jsonl"_s};
         manifest.status.capabilities = {u"connections"_s, u"actions"_s, u"media.resolve"_s};
         manifest.status.availableOptional = {u"secrets"_s};
         manifest.status.granted = {u"connections"_s, u"actions"_s, u"media.resolve"_s, u"secrets"_s};
         manifest.secretSlots = {u"credential"_s};
 
         ExtensionProcess process(manifest, procDir.filePath(u"data"_s),
-                                 procDir.filePath(u"state"_s), procDir.filePath(u"cache"_s));
+                                 statePath, procDir.filePath(u"cache"_s));
         const QJsonObject boundRef{{u"connection"_s, u"00112233445566778899aabbccddeeff"_s}, {u"generation"_s, 1}};
         ExtensionProcess::IncomingReply heldSecretReply;
         bool openReplied = false;
@@ -2741,17 +2748,32 @@ void ExtensionLeasesReportingTest::coldStartScopedWaitsForSecrets()
         // While post-open secrets.get is held, send three connection-scoped requests:
         // 1) canceled via cancel message, 2) expires on its own deadline_ms, 3) succeeds once secrets.get replies.
         std::optional<Async::Result<QJsonObject>> canceledReply, expiredReply, okReply;
-        QJsonObject useSecretParams = boundRef;
-        useSecretParams.insert(u"action"_s, u"fixture"_s);
-        useSecretParams.insert(u"input"_s, QJsonObject{{u"op"_s, u"use-secret"_s}, {u"expect"_s, u"first"_s}});
+        QJsonObject cancelActionParams = boundRef;
+        cancelActionParams.insert(u"action"_s, u"fixture"_s);
+        cancelActionParams.insert(u"input"_s, QJsonObject{{u"op"_s, u"use-secret"_s}, {u"expect"_s, u"first"_s},
+                                                         {u"tag"_s, u"canceled-req"_s}});
+
+        QJsonObject okActionParams = boundRef;
+        okActionParams.insert(u"action"_s, u"fixture"_s);
+        okActionParams.insert(u"input"_s, QJsonObject{{u"op"_s, u"use-secret"_s}, {u"expect"_s, u"first"_s},
+                                                     {u"tag"_s, u"ok-req"_s}});
 
         QJsonObject mediaParams = boundRef;
         mediaParams.insert(u"item"_s, u"track-exp"_s);
         mediaParams.insert(u"purpose"_s, u"play"_s);
 
-        process.request(101, u"actions.invoke"_s, useSecretParams, 4000, [&](auto r) { canceledReply = std::move(r); });
+        process.request(101, u"actions.invoke"_s, cancelActionParams, 4000, [&](auto r) { canceledReply = std::move(r); });
         process.request(102, u"media.resolve"_s, mediaParams, 120, [&](auto r) { expiredReply = std::move(r); });
-        process.request(103, u"actions.invoke"_s, useSecretParams, 4000, [&](auto r) { okReply = std::move(r); });
+        process.request(103, u"actions.invoke"_s, okActionParams, 4000, [&](auto r) { okReply = std::move(r); });
+
+        // Confirm all three requests entered the fixture's hold queue before canceling.
+        QVERIFY(QTest::qWaitFor([&] {
+            int heldCount = 0;
+            for (const auto &ev : readJsonl(traceFile)) {
+                if (ev.value(u"event"_s).toString() == u"held"_s) ++heldCount;
+            }
+            return heldCount == 3;
+        }, 5000));
 
         process.cancel(101);
         QVERIFY(QTest::qWaitFor([&] { return canceledReply.has_value(); }, 5000));
@@ -2763,7 +2785,7 @@ void ExtensionLeasesReportingTest::coldStartScopedWaitsForSecrets()
         QCOMPARE(expiredReply->error.code, u"timeout"_s);
         QVERIFY(!okReply.has_value());
 
-        // Deliver the loaded credential; the remaining held request must succeed immediately.
+        // Deliver the loaded credential; only the surviving held request may be dispatched.
         QJsonObject secretResult = boundRef;
         secretResult.insert(u"value"_s, QStringLiteral("\ufeff synthetic-credential-fixture-first") + QChar::Null + QStringLiteral(" \U0001f642 "));
         heldSecretReply(secretResult, {});
@@ -2773,6 +2795,161 @@ void ExtensionLeasesReportingTest::coldStartScopedWaitsForSecrets()
 
         process.stop();
         QVERIFY(QTest::qWaitFor([&] { return !process.running(); }, 5000));
+
+        // Assert from fixture trace that neither the canceled action nor the expired resolve was
+        // dispatched after secrets.get replied, and only ok-req ran.
+        const auto traceEvents = readJsonl(traceFile);
+        bool sawHeldCancel = false;
+        int mediaDispatches = 0;
+        QStringList dispatchedActionTags;
+        for (const auto &ev : traceEvents) {
+            const QString kind = ev.value(u"event"_s).toString();
+            if (kind == u"held_canceled"_s && ev.value(u"tag"_s).toString() == u"canceled-req"_s)
+                sawHeldCancel = true;
+            else if (kind == u"media.resolve"_s)
+                ++mediaDispatches;
+            else if (kind == u"actions.invoke"_s)
+                dispatchedActionTags.append(ev.value(u"tag"_s).toString());
+        }
+        QVERIFY(sawHeldCancel);
+        QCOMPARE(mediaDispatches, 0);
+        QCOMPARE(dispatchedActionTags, QStringList{u"ok-req"_s});
+    }
+
+    // Part A2: Raw JSONL exchange with the fixture without sending any host cancel on the timed-out
+    // request, proving the fixture enforces deadline_ms itself and drops both canceled and expired
+    // held requests rather than executing them after secrets.get replies.
+    {
+        QTemporaryDir rawDir;
+        QVERIFY(rawDir.isValid());
+        const QString statePath = rawDir.filePath(u"state"_s);
+        const QString dataPath = rawDir.filePath(u"data"_s);
+        const QString traceFile = QDir(statePath).filePath(u"direct-trace.jsonl"_s);
+        QVERIFY(QDir().mkpath(statePath));
+        QVERIFY(QDir().mkpath(dataPath));
+
+        QProcess proc;
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert(u"MUZAITEN_EXTENSION_STATE_DIR"_s, statePath);
+        env.insert(u"MUZAITEN_EXTENSION_DATA_DIR"_s, dataPath);
+        proc.setProcessEnvironment(env);
+        proc.start(secretsExe, {u"example.secretsraw"_s, u"1.0"_s,
+                                u"--bootstrap-slot"_s, u"credential"_s, u"--trace"_s, u"direct-trace.jsonl"_s});
+        QVERIFY(proc.waitForStarted(5000));
+
+        QByteArray stdoutBuf;
+        QVector<QJsonObject> messages;
+        auto pumpStdout = [&] {
+            stdoutBuf += proc.readAllStandardOutput();
+            qsizetype nl = -1;
+            while ((nl = stdoutBuf.indexOf('\n')) >= 0) {
+                const QByteArray line = stdoutBuf.left(nl).trimmed();
+                stdoutBuf.remove(0, nl + 1);
+                if (!line.isEmpty()) messages.append(QJsonDocument::fromJson(line).object());
+            }
+        };
+        QObject::connect(&proc, &QProcess::readyReadStandardOutput, &proc, pumpStdout);
+        auto sendJson = [&](const QJsonObject &obj) {
+            const QByteArray line = QJsonDocument(obj).toJson(QJsonDocument::Compact) + '\n';
+            QCOMPARE(proc.write(line), line.size());
+        };
+        auto findMsg = [&](auto pred) -> std::optional<QJsonObject> {
+            for (const auto &m : messages) {
+                if (pred(m)) return m;
+            }
+            return std::nullopt;
+        };
+
+        sendJson({{u"v"_s, 1}, {u"type"_s, u"hello"_s}, {u"protocol_versions"_s, QJsonArray{1}},
+                  {u"host"_s, QJsonObject{{u"name"_s, u"muzaiten"_s}, {u"version"_s, u"test"_s}}},
+                  {u"granted"_s, QJsonArray{u"connections"_s, u"actions"_s, u"media.resolve"_s, u"secrets"_s}}});
+        std::optional<QJsonObject> openReq;
+        QVERIFY(QTest::qWaitFor([&] {
+            pumpStdout();
+            openReq = findMsg([](const QJsonObject &m) {
+                return m.value(u"type"_s) == u"request"_s && m.value(u"method"_s) == u"connections.open"_s;
+            });
+            return openReq.has_value();
+        }, 5000));
+
+        const QJsonObject boundRef{{u"connection"_s, u"00112233445566778899aabbccddeeff"_s}, {u"generation"_s, 1}};
+        sendJson({{u"v"_s, 1}, {u"type"_s, u"reply"_s}, {u"id"_s, openReq->value(u"id"_s)}, {u"result"_s, boundRef}});
+        std::optional<QJsonObject> secretReq;
+        QVERIFY(QTest::qWaitFor([&] {
+            pumpStdout();
+            secretReq = findMsg([](const QJsonObject &m) {
+                return m.value(u"type"_s) == u"request"_s && m.value(u"method"_s) == u"secrets.get"_s;
+            });
+            return secretReq.has_value();
+        }, 5000));
+
+        // Send three held requests; cancel id=1, let id=2 expire on deadline_ms with NO host cancel.
+        QJsonObject cancelParams = boundRef;
+        cancelParams.insert(u"action"_s, u"fixture"_s);
+        cancelParams.insert(u"input"_s, QJsonObject{{u"op"_s, u"use-secret"_s}, {u"expect"_s, u"first"_s},
+                                                   {u"tag"_s, u"direct-cancel"_s}});
+        QJsonObject expParams = boundRef;
+        expParams.insert(u"item"_s, u"direct-exp"_s);
+        expParams.insert(u"purpose"_s, u"play"_s);
+        QJsonObject okParams = boundRef;
+        okParams.insert(u"action"_s, u"fixture"_s);
+        okParams.insert(u"input"_s, QJsonObject{{u"op"_s, u"use-secret"_s}, {u"expect"_s, u"first"_s},
+                                               {u"tag"_s, u"direct-ok"_s}});
+        sendJson({{u"v"_s, 1}, {u"type"_s, u"request"_s}, {u"id"_s, 1},
+                  {u"method"_s, u"actions.invoke"_s}, {u"params"_s, cancelParams}, {u"deadline_ms"_s, 4000}});
+        sendJson({{u"v"_s, 1}, {u"type"_s, u"request"_s}, {u"id"_s, 2},
+                  {u"method"_s, u"media.resolve"_s}, {u"params"_s, expParams}, {u"deadline_ms"_s, 80}});
+        sendJson({{u"v"_s, 1}, {u"type"_s, u"request"_s}, {u"id"_s, 3},
+                  {u"method"_s, u"actions.invoke"_s}, {u"params"_s, okParams}, {u"deadline_ms"_s, 4000}});
+
+        QVERIFY(QTest::qWaitFor([&] {
+            int heldCount = 0;
+            for (const auto &ev : readJsonl(traceFile)) {
+                if (ev.value(u"event"_s).toString() == u"held"_s) ++heldCount;
+            }
+            return heldCount == 3;
+        }, 5000));
+
+        sendJson({{u"v"_s, 1}, {u"type"_s, u"cancel"_s}, {u"id"_s, 1}});
+        std::optional<QJsonObject> r1, r2, r3;
+        QVERIFY(QTest::qWaitFor([&] {
+            pumpStdout();
+            r1 = findMsg([](const QJsonObject &m) { return m.value(u"type"_s) == u"reply"_s && m.value(u"id"_s) == 1; });
+            r2 = findMsg([](const QJsonObject &m) { return m.value(u"type"_s) == u"reply"_s && m.value(u"id"_s) == 2; });
+            return r1.has_value() && r2.has_value();
+        }, 5000));
+        QCOMPARE(r1->value(u"error"_s).toObject().value(u"code"_s).toString(), u"canceled"_s);
+        QCOMPARE(r2->value(u"error"_s).toObject().value(u"code"_s).toString(), u"timeout"_s);
+        QVERIFY(!findMsg([](const QJsonObject &m) { return m.value(u"type"_s) == u"reply"_s && m.value(u"id"_s) == 3; }).has_value());
+
+        QJsonObject secretResult = boundRef;
+        secretResult.insert(u"value"_s, QStringLiteral("\ufeff synthetic-credential-fixture-first") + QChar::Null + QStringLiteral(" \U0001f642 "));
+        sendJson({{u"v"_s, 1}, {u"type"_s, u"reply"_s}, {u"id"_s, secretReq->value(u"id"_s)}, {u"result"_s, secretResult}});
+        QVERIFY(QTest::qWaitFor([&] {
+            pumpStdout();
+            r3 = findMsg([](const QJsonObject &m) { return m.value(u"type"_s) == u"reply"_s && m.value(u"id"_s) == 3; });
+            return r3.has_value();
+        }, 5000));
+        QCOMPARE(r3->value(u"result"_s).toObject().value(u"text"_s).toString(), u"loaded"_s);
+
+        proc.closeWriteChannel();
+        QVERIFY(proc.waitForFinished(5000));
+
+        const auto directTrace = readJsonl(traceFile);
+        bool sawCancel = false, sawTimeout = false;
+        int mediaDispatches = 0;
+        QStringList dispatchedTags;
+        for (const auto &ev : directTrace) {
+            const QString kind = ev.value(u"event"_s).toString();
+            if (kind == u"held_canceled"_s && ev.value(u"tag"_s).toString() == u"direct-cancel"_s) sawCancel = true;
+            else if (kind == u"held_timeout"_s && ev.value(u"item"_s).toString() == u"direct-exp"_s) sawTimeout = true;
+            else if (kind == u"media.resolve"_s) ++mediaDispatches;
+            else if (kind == u"actions.invoke"_s) dispatchedTags.append(ev.value(u"tag"_s).toString());
+        }
+        QVERIFY(sawCancel);
+        QVERIFY(sawTimeout);
+        QCOMPARE(mediaDispatches, 0);
+        QCOMPARE(dispatchedTags, QStringList{u"direct-ok"_s});
     }
 
     // Part B: End-to-end ExtensionHost with the real offline secrets fixture (which publishes NO status
@@ -3059,9 +3236,11 @@ void ExtensionLeasesReportingTest::coldStartQueuedRequestsKeepDeadlines()
     QTcpServer gate;
     QVERIFY(gate.listen(QHostAddress::LocalHost, 0));
     QPointer<QTcpSocket> client;
+    int gateConnections = 0;
     QObject::connect(&gate, &QTcpServer::newConnection, &gate, [&] {
         if (client) client->deleteLater();
         client = gate.nextPendingConnection();
+        ++gateConnections;
     });
 
     HostFixture fx;
@@ -3076,6 +3255,7 @@ import json, os, socket, sys, wave
 from pathlib import Path
 
 port = int(sys.argv[1])
+version = sys.argv[2] if len(sys.argv) > 2 else "1.0"
 state_dir = Path(os.environ["MUZAITEN_EXTENSION_STATE_DIR"])
 data_dir = Path(os.environ["MUZAITEN_EXTENSION_DATA_DIR"])
 state_dir.mkdir(parents=True, exist_ok=True)
@@ -3110,7 +3290,7 @@ for raw in sys.stdin:
     t = msg.get("type")
     if t == "hello":
         emit({"type": "hello", "protocol_version": 1,
-              "extension": {"id": "example.colddeadlines", "version": "1.0"},
+              "extension": {"id": "example.colddeadlines", "version": version},
               "capabilities": msg["granted"]})
         cmd = "open"
         if launch >= 2:
@@ -3163,19 +3343,24 @@ for raw in sys.stdin:
     QJsonObject manifest{
         {u"manifest_version"_s, 1}, {u"id"_s, id}, {u"name"_s, u"Cold Deadlines Fixture"_s},
         {u"version"_s, u"1.0"_s}, {u"executable"_s, exe},
-        {u"args"_s, QJsonArray{QString::number(gate.serverPort())}},
+        {u"args"_s, QJsonArray{QString::number(gate.serverPort()), u"1.0"_s}},
         {u"protocol_versions"_s, QJsonArray{1}},
         {u"capabilities"_s, QJsonArray{u"connections"_s, u"actions"_s, u"media.resolve"_s, u"playlists.write"_s}},
+        {u"optional_capabilities"_s, QJsonArray{u"radio"_s}},
         {u"actions"_s, QJsonArray{QJsonObject{
             {u"id"_s, u"ping"_s}, {u"label"_s, u"Ping"_s},
             {u"placement"_s, u"extensions-menu"_s}, {u"input"_s, u"none"_s},
         }}},
     };
-    QFile mfile(QDir(fx.paths.manifestDirs.first()).filePath(id + u".extension.json"_s));
-    QVERIFY(mfile.open(QIODevice::WriteOnly));
-    const auto mbytes = QJsonDocument(manifest).toJson(QJsonDocument::Compact);
-    QCOMPARE(mfile.write(mbytes), mbytes.size());
-    mfile.close();
+    const QString manifestPath = QDir(fx.paths.manifestDirs.first()).filePath(id + u".extension.json"_s);
+    auto writeManifest = [&](const QJsonObject &obj) {
+        QFile mfile(manifestPath);
+        QVERIFY(mfile.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const auto mbytes = QJsonDocument(obj).toJson(QJsonDocument::Compact);
+        QCOMPARE(mfile.write(mbytes), mbytes.size());
+        mfile.close();
+    };
+    writeManifest(manifest);
 
     QVERIFY(fx.start());
     QVERIFY(fx.host->setEnabled(id, true));
@@ -3267,7 +3452,8 @@ for raw in sys.stdin:
     QCOMPARE(plReply->error.code, u"invalid_connection"_s);
     QCOMPARE(actReply->error.code, u"invalid_connection"_s);
 
-    // Part D: Process exit before connections.open fails every queued request immediately with extension_unavailable.
+    // Part D (preservation witness): Process exit before connections.open fails every queued request
+    // immediately with extension_unavailable.
     resetColdStart();
     plReply.reset();
     actReply.reset();
@@ -3280,6 +3466,110 @@ for raw in sys.stdin:
     QVERIFY(!plReply->ok() && !actReply->ok());
     QCOMPARE(plReply->error.code, u"extension_unavailable"_s);
     QCOMPARE(actReply->error.code, u"extension_unavailable"_s);
+
+    // Part F: Process replacement via capability reapproval (setEnabled(id, true, false, optionalGrants))
+    // while requests are queued before connections.open fails every queued request immediately with
+    // extension_unavailable rather than stranding them after generation increments.
+    resetColdStart();
+    plReply.reset();
+    actReply.reset();
+    fx.host->readExtensionPlaylist(id, u"pl-1"_s, {}, [&](auto r) { plReply = std::move(r); });
+    fx.host->invokeAction(id, u"ping"_s, {}, [&](auto r) { actReply = std::move(r); });
+    QVERIFY(QTest::qWaitFor([&] { return client != nullptr; }, 5000));
+    const int preReapproveLaunch = readRawFile(QDir(fx.stateDir(id)).filePath(u"launch"_s)).trimmed().toInt();
+    QVERIFY(fx.host->setEnabled(id, true, false, {u"radio"_s}));
+    QVERIFY(QTest::qWaitFor([&] { return plReply.has_value() && actReply.has_value(); }, 5000));
+    QVERIFY(!plReply->ok() && !actReply->ok());
+    QCOMPARE(plReply->error.code, u"extension_unavailable"_s);
+    QCOMPARE(actReply->error.code, u"extension_unavailable"_s);
+    for (const auto &obj : readJsonl(QDir(fx.stateDir(id)).filePath(u"deadlines.jsonl"_s))) {
+        QVERIFY(obj.value(u"launch"_s).toInt() != preReapproveLaunch);
+    }
+
+    // Subsequent cold-start request after reapproval succeeds cleanly.
+    const int beforeReapproveOpen = gateConnections;
+    plReply.reset();
+    fx.host->readExtensionPlaylist(id, u"pl-1"_s, {}, [&](auto r) { plReply = std::move(r); });
+    QVERIFY(QTest::qWaitFor([&] { return gateConnections > beforeReapproveOpen && client != nullptr; }, 5000));
+    client->write("open\n");
+    client->flush();
+    QVERIFY(QTest::qWaitFor([&] { return plReply.has_value(); }, 5000));
+    QVERIFY2(plReply->ok(), qPrintable(plReply->error.code));
+
+    // Part G: Sibling process replacement via approveUpdate (with session migration) while requests
+    // are queued before connections.open fails every queued request immediately with extension_unavailable.
+    client = nullptr;
+    QVERIFY(fx.host->setEnabled(id, false));
+    QVERIFY(fx.host->setEnabled(id, true, false, {u"radio"_s}));
+    QVERIFY(!fx.activeConnection(id).has_value());
+    plReply.reset();
+    actReply.reset();
+    const int beforeUpdateGate = gateConnections;
+    fx.host->readExtensionPlaylist(id, u"pl-1"_s, {}, [&](auto r) { plReply = std::move(r); });
+    fx.host->invokeAction(id, u"ping"_s, {}, [&](auto r) { actReply = std::move(r); });
+    QVERIFY(QTest::qWaitFor([&] { return gateConnections > beforeUpdateGate && client != nullptr; }, 5000));
+    const int preUpdateLaunch = readRawFile(QDir(fx.stateDir(id)).filePath(u"launch"_s)).trimmed().toInt();
+
+    QJsonObject updatedManifest = manifest;
+    updatedManifest.insert(u"version"_s, u"1.1"_s);
+    updatedManifest.insert(u"args"_s, QJsonArray{QString::number(gate.serverPort()), u"1.1"_s});
+    writeManifest(updatedManifest);
+
+    std::optional<bool> updateOk;
+    QString updateErr;
+    const int beforeMigratedStart = gateConnections;
+    fx.host->approveUpdate(id, {u"radio"_s}, /*migrateSession=*/true, [&](bool ok, QString err) {
+        updateOk = ok;
+        updateErr = std::move(err);
+    });
+    QVERIFY(QTest::qWaitFor([&] { return updateOk.has_value() && plReply.has_value() && actReply.has_value(); }, 5000));
+    QVERIFY2(*updateOk, qPrintable(updateErr));
+    QVERIFY(!plReply->ok() && !actReply->ok());
+    QCOMPARE(plReply->error.code, u"extension_unavailable"_s);
+    QCOMPARE(actReply->error.code, u"extension_unavailable"_s);
+    for (const auto &obj : readJsonl(QDir(fx.stateDir(id)).filePath(u"deadlines.jsonl"_s))) {
+        QVERIFY(obj.value(u"launch"_s).toInt() != preUpdateLaunch);
+    }
+    // Let the migrated launch open so the saved connection is ready for Part H.
+    QVERIFY(QTest::qWaitFor([&] { return gateConnections > beforeMigratedStart && client != nullptr; }, 5000));
+    client->write("open\n");
+    client->flush();
+    QVERIFY(QTest::qWaitFor([&] { return fx.activeConnection(id).has_value(); }, 5000));
+
+    // Part H: Removing the saved connection while requests are queued before connections.open fails
+    // every queued request immediately with stale_connection and never dispatches them.
+    client = nullptr;
+    QVERIFY(fx.host->setEnabled(id, false));
+    QVERIFY(fx.host->setEnabled(id, true, false, {u"radio"_s}));
+    QVERIFY(!fx.activeConnection(id).has_value());
+    std::optional<ExtensionConnectionRef> savedRef;
+    for (const auto &c : fx.status(id)->connections) {
+        if (!c.retired) { savedRef = c.ref; break; }
+    }
+    QVERIFY(savedRef.has_value());
+
+    plReply.reset();
+    actReply.reset();
+    const int beforeRemoveGate = gateConnections;
+    fx.host->readExtensionPlaylist(id, u"pl-1"_s, {}, [&](auto r) { plReply = std::move(r); });
+    fx.host->invokeAction(id, u"ping"_s, {}, [&](auto r) { actReply = std::move(r); });
+    QVERIFY(QTest::qWaitFor([&] { return gateConnections > beforeRemoveGate && client != nullptr; }, 5000));
+    const int preRemoveLaunch = readRawFile(QDir(fx.stateDir(id)).filePath(u"launch"_s)).trimmed().toInt();
+
+    const auto removeRes = fx.host->handleIpc(u"extensions-remove-connection"_s, {
+        {u"id"_s, id}, {u"connection"_s, savedRef->id}, {u"generation"_s, savedRef->generation},
+    });
+    QVERIFY2(removeRes.value(u"ok"_s).toBool(), qPrintable(removeRes.value(u"error"_s).toString()));
+    QVERIFY(QTest::qWaitFor([&] { return plReply.has_value() && actReply.has_value(); }, 5000));
+    QVERIFY(!plReply->ok() && !actReply->ok());
+    QCOMPARE(plReply->error.code, u"stale_connection"_s);
+    QCOMPARE(actReply->error.code, u"stale_connection"_s);
+    client->write("open\n");
+    client->flush();
+    QVERIFY(QTest::qWaitFor([&] { return !fx.activeConnection(id).has_value(); }, 5000));
+    for (const auto &obj : readJsonl(QDir(fx.stateDir(id)).filePath(u"deadlines.jsonl"_s))) {
+        QVERIFY(obj.value(u"launch"_s).toInt() != preRemoveLaunch);
+    }
 
     QVERIFY(fx.close());
 

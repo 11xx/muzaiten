@@ -81,8 +81,11 @@ public:
                                                 const QVector<ExtensionPlaylistDiffOp> &ops,
                                                 std::function<void(Async::Result<ExtensionPlaylistApplyResult>)> done);
     Async::RequestId sendTrackFeedback(const QString &id, const QString &item, const QString &feedback,
-                                       std::function<void(Async::Result<ExtensionTrackFeedbackResult>)> done);
+                                       std::function<void(Async::Result<ExtensionTrackFeedbackResult>)> done,
+                                       const QString &connectionId = {});
     bool canSendTrackFeedback(const QString &extensionId) const;
+    bool extensionUsesConnections(const QString &extensionId) const;
+    QString activeConnectionId(const QString &extensionId) const;
     Async::RequestId startExtensionRadio(const QString &id, const ExtensionRadioSeed &seed, const QString &chip,
                                          std::function<void(Async::Result<ExtensionRadioPage>)> done);
     Async::RequestId nextExtensionRadio(const QString &id, const QString &sessionId, const QString &cursor,

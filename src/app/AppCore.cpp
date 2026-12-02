@@ -6493,7 +6493,26 @@ void AppCore::propagatePreferenceToExtension(const Track &track, const QString &
 
     const QString extId = ref->extensionId;
     const QString itemKey = ref->item;
-    const QString cacheKey = extId + QLatin1Char('|') + track.extensionConnectionId + QLatin1Char('|') + itemKey;
+    const QString targetConnectionId = track.extensionConnectionId;
+    const bool usesConnections = m_extensions->extensionUsesConnections(extId);
+    if (usesConnections) {
+        const QString openConnectionId = m_extensions->activeConnectionId(extId);
+        if (targetConnectionId.isEmpty() || openConnectionId.isEmpty() || openConnectionId != targetConnectionId) {
+            qInfo("extension-feedback: skipping %s for %s item %s (occurrence connection %s is not open)",
+                  qPrintable(preference),
+                  qPrintable(extId),
+                  qPrintable(itemKey),
+                  targetConnectionId.isEmpty() ? "<unpinned>" : qPrintable(targetConnectionId));
+            return;
+        }
+    } else if (!targetConnectionId.isEmpty()) {
+        qInfo("extension-feedback: skipping %s for %s item %s (extension does not use connections for pinned occurrence)",
+              qPrintable(preference),
+              qPrintable(extId),
+              qPrintable(itemKey));
+        return;
+    }
+    const QString cacheKey = extId + QLatin1Char('|') + targetConnectionId + QLatin1Char('|') + itemKey;
 
     QString desiredFeedback;
     QString desiredState;
@@ -6524,7 +6543,8 @@ void AppCore::propagatePreferenceToExtension(const Track &track, const QString &
 
     const QPointer<AppCore> guard(this);
     m_extensions->sendTrackFeedback(extId, itemKey, desiredFeedback,
-        [guard, extId, itemKey, cacheKey, desiredFeedback, desiredState](Async::Result<ExtensionTrackFeedbackResult> res) {
+        [guard, extId, itemKey, targetConnectionId, usesConnections, cacheKey, desiredFeedback, desiredState]
+        (Async::Result<ExtensionTrackFeedbackResult> res) {
             if (!guard || guard->m_shutdownStarted) return;
             if (res.ok()) {
                 if (guard->m_syncedServiceFeedback.size() >= 4000) {
@@ -6543,15 +6563,27 @@ void AppCore::propagatePreferenceToExtension(const Track &track, const QString &
                     || msg.contains(QLatin1String("dislike"));
                 if (dislikeUnsupported && guard->m_extensions) {
                     guard->m_extensionsWithoutDislike.insert(extId);
+                    if (usesConnections && guard->m_extensions->activeConnectionId(extId) != targetConnectionId) {
+                        qInfo("extension-feedback: skipping fallback clear for %s item %s (occurrence connection %s is no longer open)",
+                              qPrintable(extId),
+                              qPrintable(itemKey),
+                              qPrintable(targetConnectionId));
+                        return;
+                    }
                     guard->m_extensions->sendTrackFeedback(extId, itemKey, QStringLiteral("clear"),
                         [guard, cacheKey](Async::Result<ExtensionTrackFeedbackResult> clearRes) {
-                            if (guard && clearRes.ok()) {
+                            if (guard && !guard->m_shutdownStarted && clearRes.ok()) {
+                                if (guard->m_syncedServiceFeedback.size() >= 4000) {
+                                    guard->m_syncedServiceFeedback.clear();
+                                }
                                 guard->m_syncedServiceFeedback.insert(cacheKey, QStringLiteral("indifferent"));
                             }
-                        });
+                        },
+                        targetConnectionId);
                 }
             }
-        });
+        },
+        targetConnectionId);
 }
 
 void AppCore::syncExtensionPreferenceOnPlayback(const Track &track)

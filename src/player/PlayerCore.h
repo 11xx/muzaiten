@@ -371,7 +371,12 @@ private:
     void startResolvedTrack(Track track, PlayableSource source, bool notifyScrobbler,
                             bool startPaused, const PlaybackStartPlan &plan, bool stagedStart = false,
                             const PlaybackSessionEvent *durableStart = nullptr);
-    bool applyResolvedSourceMetadata(const PlayableSource &source);
+    struct ResolvedMetadataUpdate {
+        bool rowChanged = false;
+        bool metadataBackfilled = false;
+    };
+    static ResolvedMetadataUpdate applySourceMetadata(Track &track, const PlayableSource &source);
+    ResolvedMetadataUpdate applyResolvedSourceMetadata(const PlayableSource &source);
     void admitResolvedTrack(Track track, PlayableSource source, bool notifyScrobbler,
                             bool startPaused, bool stagedStart, quint64 generation);
     void cancelMediaResolution();

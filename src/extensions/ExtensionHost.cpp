@@ -353,7 +353,13 @@ public:
     std::map<QString, Entry> entries;
     QHash<Async::RequestId, QString> requests;
     QHash<QObject *, CatalogueNavigation> catalogue;
+    struct ReadinessInvalidatedRoute {
+        ExtensionCatalogue::Session session;
+        quint64 pageSerial = 0;
+        quint64 detailSerial = 0;
+    };
     QHash<QUuid, std::shared_ptr<CatalogueRoute>> catalogueRoutes;
+    QHash<QUuid, ReadinessInvalidatedRoute> readinessInvalidatedRoutes;
     QHash<Async::RequestId, ArtworkPending> artwork;
     QPointer<muzaiten::domain::DomainCoordinator> catalogueOwner;
     ExtensionQueueBridge queueBridge;
@@ -549,6 +555,17 @@ public:
             });
         }
         syncMaintenanceTimer();
+    }
+    void replaceProcess(Entry &entry, const QString &failMessage)
+    {
+        failPendingScoped(entry, QStringLiteral("extension_unavailable"), failMessage);
+        failPendingTrackThumbs(entry.manifest.status.id);
+        if (entry.process) {
+            ++entry.generation;
+            entry.process->stop();
+            entry.process->deleteLater();
+            entry.process = nullptr;
+        }
     }
     void flushPendingScoped(Entry &entry)
     {
@@ -1332,6 +1349,7 @@ public:
         if (!row || row->status.ref != ref || entry.opening || entry.removing || !initialized || shuttingDown) return false;
         entry.removing = true;
         failPendingScoped(entry, QStringLiteral("stale_connection"), QStringLiteral("Extension connection was removed"));
+        failPendingTrackThumbs(entry.manifest.status.id);
         invalidateCatalogue(entry, u"stale_connection"_s);
         invalidateSecretBinding(entry);
         invalidateSignIn(entry);
@@ -1462,6 +1480,9 @@ public:
         const auto reread = ExtensionManifestReader::read(entry.manifest.path);
         if (!reread.valid || reread.fingerprint != entry.manifest.fingerprint
             || readApproval(settings.setting(approvalKey(entry.manifest.status.id))).fingerprint != reread.fingerprint) {
+            failPendingScoped(entry, QStringLiteral("extension_unavailable"),
+                              QStringLiteral("Extension requires approval before starting"));
+            failPendingTrackThumbs(entry.manifest.status.id);
             entry.manifest.status.granted.clear();
             entry.manifest.status.state = ExtensionStatus::State::NeedsApproval;
             entry.manifest.status.message = QStringLiteral("Manifest or executable changed; explicit approval is required");
@@ -1720,8 +1741,43 @@ public:
             entry->process->cancel(pending.id);
         postCatalogueFailure(navigation.owner, pending.id, code, std::move(pending.done));
     }
-    void invalidateCatalogue(const Entry &entry, const QString &code, bool cancelWire = true)
+    void clearReadinessInvalidatedRoutes(const QString &extensionId)
     {
+        for (auto it = readinessInvalidatedRoutes.begin(); it != readinessInvalidatedRoutes.end();) {
+            if (it->session.extension == extensionId) it = readinessInvalidatedRoutes.erase(it);
+            else ++it;
+        }
+    }
+    bool sameCatalogueActionContext(const QUuid &routeId, const ExtensionCatalogue::Session &session,
+                                    quint64 serial, bool detail) const
+    {
+        if (!serial) return false;
+        const auto entryIt = entries.find(session.extension);
+        if (entryIt == entries.end()) return false;
+        const Entry &entry = entryIt->second;
+        if (!entry.enabled || entry.opening || entry.removing
+            || entry.generation != session.processGeneration
+            || entry.approval.fingerprint != session.fingerprint
+            || entry.binding != session.connection) {
+            return false;
+        }
+        if (const auto route = catalogueRoutes.value(routeId)) {
+            return route->session && *route->session == session
+                && detail == (route->detailSerial != 0)
+                && (detail ? route->detailSerial : route->pageSerial) == serial;
+        }
+        const auto it = readinessInvalidatedRoutes.constFind(routeId);
+        if (it == readinessInvalidatedRoutes.cend()) return false;
+        return it->session == session
+            && detail == (it->detailSerial != 0)
+            && (detail ? it->detailSerial : it->pageSerial) == serial;
+    }
+    void invalidateCatalogue(const Entry &entry, const QString &code, bool cancelWire = true,
+                             bool preserveReadinessContext = false)
+    {
+        if (!preserveReadinessContext) {
+            clearReadinessInvalidatedRoutes(entry.manifest.status.id);
+        }
         for (const auto &route : std::as_const(catalogueRoutes)) {
             if (route->extension != entry.manifest.status.id) continue;
             route->page.reset();
@@ -1742,7 +1798,7 @@ public:
             return;
         }
         if (capability == ExtensionCatalogue::capability) {
-            invalidateCatalogue(entry, code);
+            invalidateCatalogue(entry, code, true, /*preserveReadinessContext=*/true);
         } else {
             failPendingTrackThumbs(entry.manifest.status.id);
             for (auto it = catalogueRoutes.cbegin(); it != catalogueRoutes.cend(); ++it) {
@@ -1772,10 +1828,19 @@ public:
         auto reason = serviceAdmission(entry, session.connection, capability);
         if (reason.isEmpty() && (entry->generation != session.processGeneration || entry->approval.fingerprint != session.fingerprint))
             reason = u"stale_connection"_s;
-        if (reason.isEmpty() && !pending.wireReply->ok()) {
-            reason = pending.wireReply->error.code;
-            if (reason == u"unknown_item"_s && !std::holds_alternative<Detail>(pending.query))
-                reason = u"invalid_catalogue_reply"_s;
+        if (!pending.wireReply->ok()) {
+            const QString &wireCode = pending.wireReply->error.code;
+            const bool sameLiveSession = entry && entry->enabled && !entry->opening && !entry->removing
+                && entry->generation == session.processGeneration
+                && entry->approval.fingerprint == session.fingerprint
+                && entry->binding == session.connection;
+            if (sameLiveSession && (wireCode == u"needs_sign_in"_s || wireCode == u"auth_expired"_s)) {
+                reason = wireCode;
+            } else if (reason.isEmpty()) {
+                reason = wireCode;
+                if (reason == u"unknown_item"_s && !std::holds_alternative<Detail>(pending.query))
+                    reason = u"invalid_catalogue_reply"_s;
+            }
         }
         std::optional<Wire::Decoded> decoded;
         if (reason.isEmpty()) {
@@ -1867,6 +1932,7 @@ public:
     }
     void closeCatalogueRoute(const QUuid &key)
     {
+        readinessInvalidatedRoutes.remove(key);
         const auto route = catalogueRoutes.take(key);
         if (!route) return;
         abandonCatalogue(&route->pageOwner, u"canceled"_s);
@@ -1928,7 +1994,17 @@ public:
             if (!route->openingSerial) fail(u"extension_unavailable"_s);
             return;
         }
-        if (!readiness->isEmpty()) return fail(*readiness);
+        if (!readiness->isEmpty()) {
+            const auto savedSession = route->session;
+            const auto savedPageSerial = route->pageSerial;
+            const auto savedDetailSerial = route->detailSerial;
+            fail(*readiness);
+            if (savedSession) {
+                if (readinessInvalidatedRoutes.size() >= 64) readinessInvalidatedRoutes.clear();
+                readinessInvalidatedRoutes.insert(key, {*savedSession, savedPageSerial, savedDetailSerial});
+            }
+            return;
+        }
         if (entry->binding != row->status.ref) return;
         if (route->openingSerial) {
             route->session = Session{route->extension, route->fingerprint, entry->generation, *entry->binding};
@@ -2661,6 +2737,7 @@ public:
             }
             entry.leases.clear();
             failPendingScoped(entry, QStringLiteral("extension_unavailable"), QStringLiteral("Extension host is shutting down"));
+            failPendingTrackThumbs(id);
             clearLibraryCursors(entry);
             if (entry.process) entry.process->stop();
         }
@@ -2867,12 +2944,7 @@ bool ExtensionHost::setEnabled(const QString &id, bool enabled, bool acknowledge
             entry->disableStopTimer = nullptr;
         }
         d->invalidateSignIn(*entry);
-        if (entry->process) {
-            ++entry->generation;
-            entry->process->stop();
-            entry->process->deleteLater();
-            entry->process = nullptr;
-        }
+        d->replaceProcess(*entry, QStringLiteral("Extension restarted after approval change"));
         d->clearBinding(*entry, QStringLiteral("connection_replaced"));
         entry->opening.reset();
         entry->reopenOnly.reset();
@@ -2895,6 +2967,7 @@ bool ExtensionHost::setEnabled(const QString &id, bool enabled, bool acknowledge
         }
         // Cancel every queued consumer for this extension.
         d->failPendingScoped(*entry, QStringLiteral("extension_unavailable"), QStringLiteral("Extension was disabled"));
+        d->failPendingTrackThumbs(id);
         for (const auto reqId : d->requests.keys()) {
             if (d->requests.value(reqId) == id) d->cancel(reqId);
         }
@@ -3043,14 +3116,11 @@ void ExtensionHost::approveUpdate(const QString &id, const QStringList &optional
                     e->disableStopTimer = nullptr;
                 }
                 d->invalidateSignIn(*e);
-                if (e->process) {
-                    ++e->generation;
-                    e->process->stop();
-                    e->process->deleteLater();
-                    e->process = nullptr;
-                }
+                d->replaceProcess(*e, QStringLiteral("Extension restarted after update"));
                 d->clearBinding(*e, QStringLiteral("connection_replaced"));
                 e->opening.reset();
+                e->reopenOnly.reset();
+                e->reopenRejected = false;
                 e->allowAfterRemoval = false;
                 e->blocked = false; e->crashes.clear(); e->retryAt = 0; e->wakeFailed = false;
                 e->enabled = true;
@@ -3503,9 +3573,11 @@ Async::RequestId ExtensionHost::applyExtensionPlaylistDiff(const QString &id, co
 }
 
 Async::RequestId ExtensionHost::sendTrackFeedback(const QString &id, const QString &item, const QString &feedback,
-                                                  std::function<void(Async::Result<ExtensionTrackFeedbackResult>)> done)
+                                                  std::function<void(Async::Result<ExtensionTrackFeedbackResult>)> done,
+                                                  const QString &connectionId)
 {
-    const QJsonObject params{{QStringLiteral("item"), item}, {QStringLiteral("feedback"), feedback}};
+    QJsonObject params{{QStringLiteral("item"), item}, {QStringLiteral("feedback"), feedback}};
+    if (!connectionId.isEmpty()) params.insert(QStringLiteral("connection"), connectionId);
     return d->request(id, QStringLiteral("track.feedback"), params,
         [done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
             Async::Result<ExtensionTrackFeedbackResult> result;
@@ -3532,6 +3604,23 @@ bool ExtensionHost::canSendTrackFeedback(const QString &extensionId) const
     const auto *entry = d->find(extensionId);
     return entry && entry->enabled
         && entry->manifest.status.granted.contains(QStringLiteral("playlists.write"));
+}
+
+bool ExtensionHost::extensionUsesConnections(const QString &extensionId) const
+{
+    const auto *entry = d->find(extensionId);
+    return entry && entry->enabled
+        && entry->manifest.status.granted.contains(QStringLiteral("connections"));
+}
+
+QString ExtensionHost::activeConnectionId(const QString &extensionId) const
+{
+    const auto *entry = d->find(extensionId);
+    if (!entry || !entry->enabled || !entry->binding || entry->opening || entry->removing
+        || !entry->process || !entry->process->ready()) {
+        return {};
+    }
+    return entry->binding->id;
 }
 
 Async::RequestId ExtensionHost::startExtensionRadio(const QString &id, const ExtensionRadioSeed &seed, const QString &chip,
@@ -3897,14 +3986,16 @@ void ExtensionHost::invokeCatalogueAction(ExtensionCatalogue::ActionSelection se
             || checked->item.kind == ExtensionCatalogue::SubjectKind::Recording);
     d->request(selection.session.extension, u"actions.invoke"_s, params,
         [this, selection, binding, expected = checked->invocation->outcome, singlePlayable, reply](Async::Result<QJsonObject> result) {
+            if (!result.ok()) {
+                const bool authError = result.error.code == u"needs_sign_in"_s || result.error.code == u"auth_expired"_s;
+                if (authError && d->sameCatalogueActionContext(selection.route, selection.session, selection.serial, selection.detail))
+                    return reply({{u"error"_s, u"Sign-in required. Open Accounts and activity to connect or sign in."_s}});
+                if (!checkedCatalogueAction(selection))
+                    return reply({{u"error"_s, u"Catalogue action is stale or unavailable."_s}});
+                return reply({{u"error"_s, u"Catalogue action did not complete."_s}});
+            }
             if (!checkedCatalogueAction(selection))
                 return reply({{u"error"_s, u"Catalogue action is stale or unavailable."_s}});
-            if (!result.ok()) {
-                const QString msg = (result.error.code == u"needs_sign_in"_s || result.error.code == u"auth_expired"_s)
-                    ? u"Sign-in required. Open Accounts and activity to connect or sign in."_s
-                    : u"Catalogue action did not complete."_s;
-                return reply({{u"error"_s, msg}});
-            }
             const auto &response = *result.value;
             if (response.value(u"binding"_s).toObject() != binding || response.value(u"kind"_s) != expected)
                 return reply({{u"error"_s, u"Extension returned a mismatched catalogue action outcome."_s}});
@@ -4018,14 +4109,16 @@ void ExtensionHost::invokeDirectCatalogueAction(ExtensionCatalogue::DirectAction
         && (subjectItem.kind == SubjectKind::Track || subjectItem.kind == SubjectKind::Recording);
     d->request(selection.session.extension, u"actions.invoke"_s, params,
         [this, selection, binding, expected = declared->catalogue->outcome, singlePlayable, reply](Async::Result<QJsonObject> result) {
+            if (!result.ok()) {
+                const bool authError = result.error.code == u"needs_sign_in"_s || result.error.code == u"auth_expired"_s;
+                if (authError && d->sameCatalogueActionContext(selection.route, selection.session, selection.serial, selection.detail))
+                    return reply({{u"error"_s, u"Sign-in required. Open Accounts and activity to connect or sign in."_s}});
+                if (!resolveDirectCatalogueItems(selection))
+                    return reply({{u"error"_s, u"Catalogue action is stale or unavailable."_s}});
+                return reply({{u"error"_s, u"Catalogue action did not complete."_s}});
+            }
             if (!resolveDirectCatalogueItems(selection))
                 return reply({{u"error"_s, u"Catalogue action is stale or unavailable."_s}});
-            if (!result.ok()) {
-                const QString msg = (result.error.code == u"needs_sign_in"_s || result.error.code == u"auth_expired"_s)
-                    ? u"Sign-in required. Open Accounts and activity to connect or sign in."_s
-                    : u"Catalogue action did not complete."_s;
-                return reply({{u"error"_s, msg}});
-            }
             const auto &response = *result.value;
             if (response.value(u"binding"_s).toObject() != binding || response.value(u"kind"_s) != expected)
                 return reply({{u"error"_s, u"Extension returned a mismatched catalogue action outcome."_s}});
@@ -4198,6 +4291,7 @@ void ExtensionHost::shutdown(std::chrono::milliseconds budget, std::function<voi
     d->abandonNavigationArtwork(this, u"canceled"_s);
     for (auto &[id, entry] : d->entries) d->clearLibraryCursors(entry);
     for (const auto &route : d->catalogueRoutes.keys()) d->failCatalogueRoute(route, 0, u"extension_unavailable"_s);
+    d->readinessInvalidatedRoutes.clear();
     d->secrets.stop();
     d->maintenance.stop();
     d->wakeTimer.stop();
@@ -4287,12 +4381,7 @@ QJsonObject ExtensionHost::handleIpc(const QString &command, const QJsonObject &
         if (entry->process && entry->process->ready()
             && (entry->reopenRejected || (!entry->binding && !Impl::currentConnection(*entry)))) {
             // A helper that was refused after removal gets a new handshake.
-            d->failPendingScoped(*entry, QStringLiteral("extension_unavailable"),
-                                 QStringLiteral("Extension restarted for connection"));
-            ++entry->generation;
-            entry->process->stop();
-            entry->process->deleteLater();
-            entry->process = nullptr;
+            d->replaceProcess(*entry, QStringLiteral("Extension restarted for connection"));
             entry->opening.reset();
         }
         entry->allowAfterRemoval = true;

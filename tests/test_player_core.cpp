@@ -4052,8 +4052,9 @@ void PlayerCoreTest::freshServiceLikeStateReplacesExisting()
         bool sourceIsCurrent(const PlayableSource &) const override { return true; }
         Async::RequestId checkLease(const MediaLease &lease, CheckDone done) override
         {
-            done({++resolveCount, 0, Async::Status::Ok, LeaseCheckResult{lease.expiresAtMs}, {}});
-            return resolveCount;
+            const auto reqId = static_cast<Async::RequestId>(++resolveCount);
+            done({reqId, 0, Async::Status::Ok, LeaseCheckResult{lease.expiresAtMs}, {}});
+            return reqId;
         }
     };
 
@@ -4196,6 +4197,60 @@ void PlayerCoreTest::freshServiceLikeStateReplacesExisting()
     QCOMPARE(m_core->currentTrack().extensionConnectionId, QStringLiteral("conn-A"));
     QCOMPARE(m_core->currentTrack().extensionLikeStatus, QStringLiteral("like"));
     QCOMPARE(updatedSpy.count(), 0);
+
+    // 7. Resolving an unpinned row carrying an older like with NO like_status (unobserved)
+    //    assigns the resolved connection, clears the unscoped like on both currentTrack and the
+    //    active queue row, and publishes queueTracksChanged without touching other accounts.
+    rowsSpy.clear();
+    updatedSpy.clear();
+    backfillSpy.clear();
+    resolver.nextConnectionId = QStringLiteral("conn-B");
+    resolver.nextLikeStatus.clear();
+    QCOMPARE(m_core->queue().at(3).extensionConnectionId, QString());
+    QCOMPARE(m_core->queue().at(3).extensionLikeStatus, QStringLiteral("like"));
+    m_core->playAt(3);
+    QCOMPARE(m_core->currentTrack().extensionConnectionId, QStringLiteral("conn-B"));
+    QCOMPARE(m_core->currentTrack().extensionLikeStatus, QString());
+    QCOMPARE(m_core->queue().at(3).extensionConnectionId, QStringLiteral("conn-B"));
+    QCOMPARE(m_core->queue().at(3).extensionLikeStatus, QString());
+    QCOMPARE(m_core->queue().at(0).extensionConnectionId, QStringLiteral("conn-A"));
+    QCOMPARE(m_core->queue().at(0).extensionLikeStatus, QStringLiteral("like"));
+    QCOMPARE(rowsSpy.count(), 1);
+    QVERIFY(rowsSpy.at(0).at(0).value<QVector<int>>().contains(3));
+    QCOMPARE(backfillSpy.count(), 0);
+
+    // 8. A pin-only resolve (unpinned row with no prior like and empty metadata) still emits
+    //    queueTracksChanged for the pinned row without spuriously triggering metadata backfill.
+    m_core->appendTracks({makeRow(QString(), QString())});
+    const int pinOnlyRow = m_core->queue().size() - 1;
+    rowsSpy.clear();
+    backfillSpy.clear();
+    resolver.nextConnectionId = QStringLiteral("conn-B");
+    resolver.nextLikeStatus.clear();
+    m_core->playAt(pinOnlyRow);
+    QCOMPARE(m_core->currentTrack().extensionConnectionId, QStringLiteral("conn-B"));
+    QCOMPARE(m_core->currentTrack().extensionLikeStatus, QString());
+    QCOMPARE(m_core->queue().at(pinOnlyRow).extensionConnectionId, QStringLiteral("conn-B"));
+    QCOMPARE(rowsSpy.count(), 1);
+    QVERIFY(rowsSpy.at(0).at(0).value<QVector<int>>().contains(pinOnlyRow));
+    QCOMPARE(backfillSpy.count(), 0);
+
+    // 9. Resolving an unpinned row carrying an older like WITH a fresh observation replaces the
+    //    like state with the new observation under the resolved connection.
+    m_core->appendTracks({makeRow(QString(), QStringLiteral("like"))});
+    const int freshPinRow = m_core->queue().size() - 1;
+    rowsSpy.clear();
+    backfillSpy.clear();
+    resolver.nextConnectionId = QStringLiteral("conn-B");
+    resolver.nextLikeStatus = QStringLiteral("dislike");
+    m_core->playAt(freshPinRow);
+    QCOMPARE(m_core->currentTrack().extensionConnectionId, QStringLiteral("conn-B"));
+    QCOMPARE(m_core->currentTrack().extensionLikeStatus, QStringLiteral("dislike"));
+    QCOMPARE(m_core->queue().at(freshPinRow).extensionConnectionId, QStringLiteral("conn-B"));
+    QCOMPARE(m_core->queue().at(freshPinRow).extensionLikeStatus, QStringLiteral("dislike"));
+    QCOMPARE(rowsSpy.count(), 1);
+    QVERIFY(rowsSpy.at(0).at(0).value<QVector<int>>().contains(freshPinRow));
+    QCOMPARE(backfillSpy.count(), 1);
 }
 
 QTEST_GUILESS_MAIN(PlayerCoreTest)

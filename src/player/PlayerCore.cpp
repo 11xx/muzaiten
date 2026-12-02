@@ -28,76 +28,6 @@ Track queueOccurrence(Track track, const QVector<Track> &queue)
     return track;
 }
 
-bool applySourceMetadata(Track &track, const PlayableSource &source)
-{
-    if (!track.extensionConnectionId.isEmpty() && !source.connectionId.isEmpty()
-        && track.extensionConnectionId != source.connectionId) {
-        return false;
-    }
-    bool metadataBackfilled = false;
-    if (!source.listingId.isEmpty()) track.extensionListingId = source.listingId;
-    if (track.extensionConnectionId.isEmpty() && !source.connectionId.isEmpty()) {
-        track.extensionConnectionId = source.connectionId;
-    }
-    if (!source.sourceAttribution.isEmpty()) track.sourceAttribution = source.sourceAttribution;
-    if (!source.artwork.ref.isEmpty()) {
-        track.extensionArtworkRef = source.artwork.ref;
-        track.extensionArtworkSha256 = source.artwork.sha256;
-        track.extensionArtworkWidth = source.artwork.width;
-        track.extensionArtworkHeight = source.artwork.height;
-    }
-    const auto &meta = source.metadata;
-    if (!meta.isEmpty()) {
-        if (track.title.isEmpty() && !meta.title.isEmpty()) {
-            track.title = meta.title;
-            metadataBackfilled = true;
-        }
-        if (track.artistName.isEmpty() && !meta.artist.isEmpty()) {
-            track.artistName = meta.artist;
-            metadataBackfilled = true;
-        }
-        if (track.albumTitle.isEmpty() && !meta.album.isEmpty()) {
-            track.albumTitle = meta.album;
-            metadataBackfilled = true;
-        }
-        if (track.albumArtistName.isEmpty() && !meta.albumArtist.isEmpty()) {
-            track.albumArtistName = meta.albumArtist;
-            metadataBackfilled = true;
-        }
-        if (!meta.date.isEmpty()
-            && (track.date.isEmpty()
-                || (meta.date.size() > track.date.size() && meta.date.startsWith(track.date)))) {
-            track.date = meta.date;
-            metadataBackfilled = true;
-        }
-        if (track.durationMs <= 0 && meta.durationMs > 0) {
-            track.durationMs = meta.durationMs;
-            metadataBackfilled = true;
-        }
-        if (track.trackNumber <= 0 && meta.trackNumber > 0) {
-            track.trackNumber = meta.trackNumber;
-            metadataBackfilled = true;
-        }
-        if (track.discNumber <= 0 && meta.discNumber > 0) {
-            track.discNumber = meta.discNumber;
-            metadataBackfilled = true;
-        }
-        if (!meta.likeStatus.isEmpty() && track.extensionLikeStatus != meta.likeStatus) {
-            track.extensionLikeStatus = meta.likeStatus;
-            metadataBackfilled = true;
-        }
-        if (!meta.albumKey.isEmpty() && track.extensionAlbumKey.isEmpty()) {
-            track.extensionAlbumKey = meta.albumKey;
-            metadataBackfilled = true;
-        }
-        if (!meta.artistKey.isEmpty() && track.extensionArtistKey.isEmpty()) {
-            track.extensionArtistKey = meta.artistKey;
-            metadataBackfilled = true;
-        }
-    }
-    return metadataBackfilled;
-}
-
 bool sourceMatchesOccurrence(const PlayableSource &source, const Track &track)
 {
     return (track.extensionConnectionId.isEmpty() || track.extensionConnectionId == source.connectionId)
@@ -364,8 +294,11 @@ void PlayerCore::revalidateAndResumeActive(qint64 resumePositionMs, bool playing
         return;
     }
     const QString connection = m_activeSource.connectionId;
-    if (track.extensionConnectionId.isEmpty() && track.queueOccurrenceId == m_currentTrack.queueOccurrenceId)
+    if (track.extensionConnectionId.isEmpty() && !connection.isEmpty()
+        && track.queueOccurrenceId == m_currentTrack.queueOccurrenceId) {
         track.extensionConnectionId = connection;
+        track.extensionLikeStatus.clear();
+    }
     const quint64 generation = ++m_startGeneration;
     m_pendingServiceResume = ServiceResume{resumePositionMs, playing};
     const auto prevResolve = std::exchange(m_resolveRequest, 0);
@@ -415,10 +348,10 @@ void PlayerCore::revalidateAndResumeActive(qint64 resumePositionMs, bool playing
             guard->m_withdrawnServicePosition.reset();
             guard->m_activeSource = *result.value;
             guard->m_activeLeaseInvalidated = false;
-            const bool backfilled = guard->applyResolvedSourceMetadata(guard->m_activeSource);
-            if (backfilled && isExtensionMedia(guard->m_currentTrack.path)) {
-                emit guard->currentTrackUpdated(guard->m_currentTrack);
-                emit guard->extensionTrackMetadataBackfilled(guard->m_currentTrack);
+            const auto updated = guard->applyResolvedSourceMetadata(guard->m_activeSource);
+            if (isExtensionMedia(guard->m_currentTrack.path)) {
+                if (updated.rowChanged) emit guard->currentTrackUpdated(guard->m_currentTrack);
+                if (updated.metadataBackfilled) emit guard->extensionTrackMetadataBackfilled(guard->m_currentTrack);
             }
             guard->m_sessionTracker->beginOutputSwitch(position);
             guard->m_sessionTracker->updateSource(guard->m_activeSource);
@@ -867,11 +800,89 @@ void PlayerCore::admitResolvedTrack(Track track, PlayableSource source, bool not
     });
 }
 
-bool PlayerCore::applyResolvedSourceMetadata(const PlayableSource &source)
+PlayerCore::ResolvedMetadataUpdate PlayerCore::applySourceMetadata(Track &track, const PlayableSource &source)
 {
-    const bool backfilled = applySourceMetadata(m_currentTrack, source);
+    ResolvedMetadataUpdate result;
+    if (!track.extensionConnectionId.isEmpty() && !source.connectionId.isEmpty()
+        && track.extensionConnectionId != source.connectionId) {
+        return result;
+    }
+    if (!source.listingId.isEmpty()) track.extensionListingId = source.listingId;
+    if (!source.connectionId.isEmpty() && track.extensionConnectionId != source.connectionId) {
+        track.extensionConnectionId = source.connectionId;
+        result.rowChanged = true;
+        if (source.metadata.likeStatus.isEmpty()) {
+            track.extensionLikeStatus.clear();
+        }
+    }
+    if (!source.sourceAttribution.isEmpty()) track.sourceAttribution = source.sourceAttribution;
+    if (!source.artwork.ref.isEmpty()) {
+        track.extensionArtworkRef = source.artwork.ref;
+        track.extensionArtworkSha256 = source.artwork.sha256;
+        track.extensionArtworkWidth = source.artwork.width;
+        track.extensionArtworkHeight = source.artwork.height;
+    }
+    const auto &meta = source.metadata;
+    if (!meta.isEmpty()) {
+        auto markBackfill = [&] {
+            result.rowChanged = true;
+            result.metadataBackfilled = true;
+        };
+        if (track.title.isEmpty() && !meta.title.isEmpty()) {
+            track.title = meta.title;
+            markBackfill();
+        }
+        if (track.artistName.isEmpty() && !meta.artist.isEmpty()) {
+            track.artistName = meta.artist;
+            markBackfill();
+        }
+        if (track.albumTitle.isEmpty() && !meta.album.isEmpty()) {
+            track.albumTitle = meta.album;
+            markBackfill();
+        }
+        if (track.albumArtistName.isEmpty() && !meta.albumArtist.isEmpty()) {
+            track.albumArtistName = meta.albumArtist;
+            markBackfill();
+        }
+        if (!meta.date.isEmpty()
+            && (track.date.isEmpty()
+                || (meta.date.size() > track.date.size() && meta.date.startsWith(track.date)))) {
+            track.date = meta.date;
+            markBackfill();
+        }
+        if (track.durationMs <= 0 && meta.durationMs > 0) {
+            track.durationMs = meta.durationMs;
+            markBackfill();
+        }
+        if (track.trackNumber <= 0 && meta.trackNumber > 0) {
+            track.trackNumber = meta.trackNumber;
+            markBackfill();
+        }
+        if (track.discNumber <= 0 && meta.discNumber > 0) {
+            track.discNumber = meta.discNumber;
+            markBackfill();
+        }
+        if (!meta.likeStatus.isEmpty() && track.extensionLikeStatus != meta.likeStatus) {
+            track.extensionLikeStatus = meta.likeStatus;
+            markBackfill();
+        }
+        if (!meta.albumKey.isEmpty() && track.extensionAlbumKey.isEmpty()) {
+            track.extensionAlbumKey = meta.albumKey;
+            markBackfill();
+        }
+        if (!meta.artistKey.isEmpty() && track.extensionArtistKey.isEmpty()) {
+            track.extensionArtistKey = meta.artistKey;
+            markBackfill();
+        }
+    }
+    return result;
+}
+
+PlayerCore::ResolvedMetadataUpdate PlayerCore::applyResolvedSourceMetadata(const PlayableSource &source)
+{
+    const auto currentUpdate = applySourceMetadata(m_currentTrack, source);
     if (!isExtensionMedia(m_currentTrack.path)) {
-        return backfilled;
+        return currentUpdate;
     }
     QVector<int> updatedRows;
     for (int i = 0; i < m_queue.size(); ++i) {
@@ -884,14 +895,14 @@ bool PlayerCore::applyResolvedSourceMetadata(const PlayableSource &source)
             ? (row.extensionConnectionId.isEmpty() || row.extensionConnectionId == source.connectionId)
             : (row.extensionConnectionId == source.connectionId);
         if (!connectionMatches) continue;
-        if (applySourceMetadata(row, source)) {
+        if (applySourceMetadata(row, source).rowChanged) {
             updatedRows.append(i);
         }
     }
     if (!updatedRows.isEmpty()) {
         emit queueTracksChanged(updatedRows);
     }
-    return backfilled;
+    return currentUpdate;
 }
 
 void PlayerCore::startResolvedTrack(Track track, PlayableSource source, bool notifyScrobbler,
@@ -905,7 +916,7 @@ void PlayerCore::startResolvedTrack(Track track, PlayableSource source, bool not
 
     m_pendingStagedStartPath.clear();
     m_currentTrack = std::move(track);
-    const bool backfilled = applyResolvedSourceMetadata(source);
+    const auto resolvedUpdate = applyResolvedSourceMetadata(source);
     // A staged silent start defers its session notification to Play.
     if (stagedStart) m_pendingStagedStartPath = m_currentTrack.path;
     m_activeSource = std::move(source);
@@ -918,7 +929,7 @@ void PlayerCore::startResolvedTrack(Track track, PlayableSource source, bool not
     if (startGeneration != m_startGeneration) return;
     markVisited(m_queueIndex);
     emit currentTrackChanged(m_currentTrack, notifyScrobbler);
-    if (backfilled && isExtensionMedia(m_currentTrack.path)) {
+    if (resolvedUpdate.metadataBackfilled && isExtensionMedia(m_currentTrack.path)) {
         emit extensionTrackMetadataBackfilled(m_currentTrack);
     }
     if (startGeneration != m_startGeneration) return;
@@ -3427,14 +3438,14 @@ void PlayerCore::onPreparedTrackStarted()
     m_currentTrack = m_queue.at(m_queueIndex);
     m_activeSource = std::exchange(m_preparedSource, PlayableSource{});
     m_activeLeaseInvalidated = false;
-    const bool backfilled = applyResolvedSourceMetadata(m_activeSource);
+    const auto resolvedUpdate = applyResolvedSourceMetadata(m_activeSource);
     m_sessionTracker->gapless(m_currentTrack, m_activeSource, ++m_playbackSessionGeneration);
     if (triggered) {
         m_pendingStagedStartPath = m_currentTrack.path;
     }
     markVisited(m_queueIndex);
     emit currentTrackChanged(m_currentTrack, /*notifyScrobbler=*/!triggered);
-    if (backfilled && isExtensionMedia(m_currentTrack.path)) {
+    if (resolvedUpdate.metadataBackfilled && isExtensionMedia(m_currentTrack.path)) {
         emit extensionTrackMetadataBackfilled(m_currentTrack);
     }
     if (triggered) {

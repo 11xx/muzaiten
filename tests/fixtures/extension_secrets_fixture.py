@@ -118,7 +118,9 @@ def main():
         keep = []
         for req in held_requests:
             if now >= req["deadline"]:
-                trace("held_timeout", id=req["id"], method=req["method"])
+                trace("held_timeout", id=req["id"], method=req["method"],
+                      item=req["params"].get("item", ""),
+                      tag=req["params"].get("input", {}).get("tag", ""))
                 fail_wire(req["id"], req["scope"], "timeout")
             else:
                 keep.append(req)
@@ -127,7 +129,8 @@ def main():
     def dispatch_request(wire, method, params, scope):
         nonlocal account, cancel_target
         if method == "media.resolve":
-            trace("media.resolve", secrets_loaded=(bootstrap_secret is not None), error=bootstrap_error)
+            trace("media.resolve", id=wire, item=params.get("item", ""),
+                  secrets_loaded=(bootstrap_secret is not None), error=bootstrap_error)
             if args.bootstrap_slot and "secrets" in granted and bootstrap_error:
                 fail_wire(wire, scope, bootstrap_error)
                 return
@@ -149,7 +152,8 @@ def main():
         spec = params["input"]
         op = spec["op"]
         if op == "use-secret":
-            trace("actions.invoke", op=op, secrets_loaded=(bootstrap_secret is not None), error=bootstrap_error)
+            trace("actions.invoke", id=wire, op=op, tag=spec.get("tag", ""),
+                  secrets_loaded=(bootstrap_secret is not None), error=bootstrap_error)
             if args.bootstrap_slot and "secrets" in granted and bootstrap_error:
                 fail_wire(wire, scope, bootstrap_error)
                 return
@@ -248,7 +252,9 @@ def main():
             for idx, req in enumerate(held_requests):
                 if req["id"] == wire:
                     held_requests.pop(idx)
-                    trace("held_canceled", id=wire, method=req["method"])
+                    trace("held_canceled", id=wire, method=req["method"],
+                          item=req["params"].get("item", ""),
+                          tag=req["params"].get("input", {}).get("tag", ""))
                     fail_wire(wire, req["scope"], "canceled")
                     return
         elif kind == "notify" and message.get("name") == "connection.retired":
@@ -269,7 +275,9 @@ def main():
             scope = {key: params[key] for key in ("connection", "generation") if key in params}
             deadline_ms = max(1, int(message.get("deadline_ms", 4000)))
             if bootstrap_req is not None and same_scope(scope, bootstrap_binding):
-                trace("held", id=wire, method=method)
+                trace("held", id=wire, method=method,
+                      item=params.get("item", ""),
+                      tag=params.get("input", {}).get("tag", ""))
                 held_requests.append({
                     "id": wire,
                     "method": method,
