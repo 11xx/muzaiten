@@ -639,10 +639,11 @@ std::optional<Decoded> decode(const QJsonObject &response, const Query &query)
         if (response.contains("item"_L1) || !reader.items(response.value("items"_L1), page.items)
             || !reader.next(response.value("next"_L1), result.next))
             return {};
-        if (const auto total = response.value("total_count"_L1); !total.isUndefined() && !total.isNull()) {
+        if (const auto total = response.value("total_count"_L1); total.isDouble()) {
             const qint64 count = total.toInteger(-1);
-            if (!total.isDouble() || count < 0 || count > 1000000) return {};
-            page.totalCount = static_cast<int>(count);
+            if (count >= 0 && count <= 1000000) {
+                page.totalCount = static_cast<int>(count);
+            }
         }
     }
     result.retainedBytes = reader.bytes();

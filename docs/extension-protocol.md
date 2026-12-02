@@ -164,11 +164,15 @@ Desktop queries wait for `ready` scoped to the bound connection.
 
 | Method | Additional request members | Additional result members |
 | --- | --- | --- |
-| `catalogue.page` | `destination`, optional `cursor` | `items` array, `next` string or null |
-| `catalogue.search` | `query`, optional `cursor` | `items` array, `next` string or null |
+| `catalogue.page` | `destination`, optional `cursor` | `items` array, `next` string or null, optional `total_count` |
+| `catalogue.search` | `query`, optional `cursor` | `items` array, `next` string or null, optional `total_count` |
 | `catalogue.detail` | `ref` | `item` matching the exact reference and expected subject kind |
 
 A null `next` ends pagination. An empty `items` array is a successful result.
+`total_count` is optional (or null) on page and search replies and carries the
+known total item count as a non-negative integer from `0` through `1000000`;
+omitted, null, non-integral, negative, or out-of-range values are ignored
+without failing the reply.
 An unknown detail returns `unknown_item`. The host distinguishes
 `needs_sign_in`, `auth_expired`, `degraded`, `upstream_unavailable`,
 `storage_unavailable`, `unavailable`, request cancellation, stale context,

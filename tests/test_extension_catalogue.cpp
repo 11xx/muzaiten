@@ -37,6 +37,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocalSocket>
+#include <QMutex>
 #include <QProcess>
 #include <QScopeGuard>
 #include <QTemporaryDir>
@@ -2508,6 +2509,64 @@ private slots:
         QCOMPARE(badDecoded->presentation.mode, Presentation::Mode::Fallback);
     }
 
+    void pageTotalCountIgnoresInvalidValues()
+    {
+        const QJsonArray items{QJsonObject{
+            {u"ref"_s, QJsonObject{{u"service"_s, u"example"_s}, {u"item"_s, u"recording"_s}, {u"key"_s, u"rec-1"_s}}},
+            {u"subject_kind"_s, u"recording"_s},
+            {u"playable"_s, true},
+            {u"fields"_s, QJsonObject{{u"title"_s, u"Track 1"_s}, {u"duration_ms"_s, 180000}}},
+        }};
+        const std::array<Query, 2> queries{Browse{u"liked"_s, {}}, ExtensionCatalogue::Search{u"synth"_s, {}}};
+
+        for (const auto &query : queries) {
+            const auto decodeWith = [&](const std::optional<QJsonValue> &totalCount) {
+                QJsonObject resp{{u"items"_s, items}, {u"next"_s, QJsonValue::Null}};
+                if (totalCount) resp.insert(u"total_count"_s, *totalCount);
+                return Wire::decode(resp, query);
+            };
+
+            // Valid bounds (0, mid-range, 1000000).
+            for (const int valid : {0, 8, 1000000}) {
+                const auto decoded = decodeWith(QJsonValue(valid));
+                QVERIFY(decoded.has_value());
+                const auto *page = std::get_if<Page>(&decoded->content);
+                QVERIFY(page != nullptr);
+                QCOMPARE(page->items.size(), 1);
+                QCOMPARE(page->totalCount, std::optional<int>(valid));
+            }
+
+            // Omitted and null leave totalCount empty.
+            for (const std::optional<QJsonValue> &absent : {std::optional<QJsonValue>{}, std::optional<QJsonValue>{QJsonValue::Null}}) {
+                const auto decoded = decodeWith(absent);
+                QVERIFY(decoded.has_value());
+                const auto *page = std::get_if<Page>(&decoded->content);
+                QVERIFY(page != nullptr);
+                QCOMPARE(page->items.size(), 1);
+                QVERIFY(!page->totalCount.has_value());
+            }
+
+            // Fractional, negative, out-of-range, and wrong-type values are ignored without rejecting the page.
+            const std::array<QJsonValue, 7> invalidValues{
+                QJsonValue(8.5),
+                QJsonValue(-1),
+                QJsonValue(1000001),
+                QJsonValue(1e20),
+                QJsonValue(u"8"_s),
+                QJsonValue(true),
+                QJsonValue(QJsonArray{}),
+            };
+            for (const auto &bad : invalidValues) {
+                const auto decoded = decodeWith(bad);
+                QVERIFY(decoded.has_value());
+                const auto *page = std::get_if<Page>(&decoded->content);
+                QVERIFY(page != nullptr);
+                QCOMPARE(page->items.size(), 1);
+                QVERIFY(!page->totalCount.has_value());
+            }
+        }
+    }
+
     void likedSongsFiniteCollectionAndTotalCount()
     {
         // 1. Wire decode: catalogue.page accepts optional total_count on Browse pages.
@@ -3539,10 +3598,50 @@ for raw in sys.stdin:
         QVERIFY(!wrongConnRes->ok());
         QCOMPARE(wrongConnRes->error.code, u"stale_connection"_s);
 
-        // 2. AppCore::propagatePreferenceToExtension skips pinned-to-A and unpinned rows while B is open.
-        core.propagatePreferenceToExtension(trackA, QString(), u"like"_s, /*playbackCheckOnly=*/false);
-        core.propagatePreferenceToExtension(trackA, QString(), u"dislike"_s, /*playbackCheckOnly=*/false);
-        core.propagatePreferenceToExtension(unpinned, QString(), u"like"_s, /*playbackCheckOnly=*/false);
+        // 2. AppCore::propagatePreferenceToExtension skips pinned-to-A and unpinned rows while B is open,
+        //    logging the skip reason without preference, item key, or connection ID.
+        {
+            static QMutex logMutex;
+            static QStringList *capturedLogs = nullptr;
+            static QtMessageHandler prevHandler = nullptr;
+            QStringList skipLogs;
+            {
+                const QMutexLocker lock(&logMutex);
+                capturedLogs = &skipLogs;
+            }
+            prevHandler = qInstallMessageHandler([](QtMsgType type, const QMessageLogContext &ctx, const QString &msg) {
+                {
+                    const QMutexLocker lock(&logMutex);
+                    if (capturedLogs && msg.startsWith(u"extension-feedback: "_s)) {
+                        capturedLogs->append(msg);
+                    }
+                }
+                if (prevHandler) prevHandler(type, ctx, msg);
+            });
+            const QScopeGuard restoreHandler([] {
+                qInstallMessageHandler(prevHandler);
+                const QMutexLocker lock(&logMutex);
+                capturedLogs = nullptr;
+                prevHandler = nullptr;
+            });
+
+            core.propagatePreferenceToExtension(trackA, QString(), u"like"_s, /*playbackCheckOnly=*/false);
+            core.propagatePreferenceToExtension(trackA, QString(), u"dislike"_s, /*playbackCheckOnly=*/false);
+            core.propagatePreferenceToExtension(unpinned, QString(), u"like"_s, /*playbackCheckOnly=*/false);
+
+            QCOMPARE(skipLogs.size(), 3);
+            QVERIFY(skipLogs.at(0).contains(u"occurrence connection is not open"_s));
+            QVERIFY(skipLogs.at(1).contains(u"occurrence connection is not open"_s));
+            QVERIFY(skipLogs.at(2).contains(u"occurrence is unpinned"_s));
+            for (const QString &line : skipLogs) {
+                QVERIFY(!line.contains(u"item-A"_s));
+                QVERIFY(!line.contains(u"item-unpinned"_s));
+                QVERIFY(!line.contains(connA));
+                QVERIFY(!line.contains(connB));
+                QVERIFY(!line.contains(u"like"_s));
+                QVERIFY(!line.contains(u"dislike"_s));
+            }
+        }
 
         // 3. Full Core preference edit (IPC prefer -> editPortableAnnotation) on a queued A-pinned
         //    occurrence while B is open commits Core preference without writing feedback under B.

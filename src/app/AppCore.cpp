@@ -6498,18 +6498,14 @@ void AppCore::propagatePreferenceToExtension(const Track &track, const QString &
     if (usesConnections) {
         const QString openConnectionId = m_extensions->activeConnectionId(extId);
         if (targetConnectionId.isEmpty() || openConnectionId.isEmpty() || openConnectionId != targetConnectionId) {
-            qInfo("extension-feedback: skipping %s for %s item %s (occurrence connection %s is not open)",
-                  qPrintable(preference),
+            qInfo("extension-feedback: skipping feedback for %s (%s)",
                   qPrintable(extId),
-                  qPrintable(itemKey),
-                  targetConnectionId.isEmpty() ? "<unpinned>" : qPrintable(targetConnectionId));
+                  targetConnectionId.isEmpty() ? "occurrence is unpinned" : "occurrence connection is not open");
             return;
         }
     } else if (!targetConnectionId.isEmpty()) {
-        qInfo("extension-feedback: skipping %s for %s item %s (extension does not use connections for pinned occurrence)",
-              qPrintable(preference),
-              qPrintable(extId),
-              qPrintable(itemKey));
+        qInfo("extension-feedback: skipping feedback for %s (extension does not use connections for pinned occurrence)",
+              qPrintable(extId));
         return;
     }
     const QString cacheKey = extId + QLatin1Char('|') + targetConnectionId + QLatin1Char('|') + itemKey;
@@ -6564,10 +6560,8 @@ void AppCore::propagatePreferenceToExtension(const Track &track, const QString &
                 if (dislikeUnsupported && guard->m_extensions) {
                     guard->m_extensionsWithoutDislike.insert(extId);
                     if (usesConnections && guard->m_extensions->activeConnectionId(extId) != targetConnectionId) {
-                        qInfo("extension-feedback: skipping fallback clear for %s item %s (occurrence connection %s is no longer open)",
-                              qPrintable(extId),
-                              qPrintable(itemKey),
-                              qPrintable(targetConnectionId));
+                        qInfo("extension-feedback: skipping fallback feedback for %s (occurrence connection is no longer open)",
+                              qPrintable(extId));
                         return;
                     }
                     guard->m_extensions->sendTrackFeedback(extId, itemKey, QStringLiteral("clear"),
