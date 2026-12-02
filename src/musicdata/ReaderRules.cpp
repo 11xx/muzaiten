@@ -17,6 +17,10 @@ struct MemberClass { std::string_view name, path, category; };
 struct Namespace { std::string_view name, subject, format; bool authority; };
 struct Vocabulary { std::string_view name, field, values; };
 struct Markable { std::string_view name, path; };
+struct RegisteredService { std::string_view name, displayName; };
+struct RegisteredServiceItem {
+    std::string_view service, item, subject, keyPattern, keyRegex, keyFormat;
+};
 
 #include "Semantics.inc"
 
@@ -603,6 +607,63 @@ bool isCatalogueSource(std::string_view service, std::string_view item)
 {
     return regex(service, R"(\A[a-z0-9]+(?:[.-][a-z0-9]+)*\z)")
         && (item.empty() || regex(item, R"(\A[a-z][a-z0-9-]*\z)"));
+}
+
+namespace {
+const RegisteredServiceItem *lookupServiceItem(std::string_view service, std::string_view item)
+{
+    for (const auto &entry : registeredServiceItems) {
+        if (entry.service == service && entry.item == item)
+            return &entry;
+    }
+    return nullptr;
+}
+}
+
+bool isRegisteredService(std::string_view service)
+{
+    return lookup(registeredServices, service) != nullptr;
+}
+
+std::optional<ServiceItemProfile> registeredServiceItem(std::string_view service, std::string_view item)
+{
+    const auto *entry = lookupServiceItem(service, item);
+    if (!entry) return std::nullopt;
+    return ServiceItemProfile{entry->service, entry->item, entry->subject, entry->keyPattern};
+}
+
+bool matchesRegisteredServiceKey(std::string_view service, std::string_view item, std::string_view key)
+{
+    if (key.empty() || key.contains("://"))
+        return false;
+    const auto *entry = lookupServiceItem(service, item);
+    if (!entry)
+        return false;
+    if (!entry->keyRegex.empty())
+        return regex(key, entry->keyRegex.data());
+    if (!entry->keyFormat.empty())
+        return canonicalValue(entry->keyFormat, key);
+    return false;
+}
+
+std::optional<ServiceItemProfile> matchRegisteredServiceIdentifier(
+    std::string_view identifier, std::string_view *keyOut)
+{
+    const ExternalKey parsed(identifier);
+    if (!parsed.valid())
+        return std::nullopt;
+    const auto slash = parsed.scheme.find('/');
+    if (slash == std::string_view::npos || slash == 0 || slash + 1 >= parsed.scheme.size()
+        || parsed.scheme.find('/', slash + 1) != std::string_view::npos)
+        return std::nullopt;
+    const auto service = parsed.scheme.substr(0, slash);
+    const auto item = parsed.scheme.substr(slash + 1);
+    const auto profile = registeredServiceItem(service, item);
+    if (!profile || !matchesRegisteredServiceKey(service, item, parsed.value))
+        return std::nullopt;
+    if (keyOut)
+        *keyOut = parsed.value;
+    return profile;
 }
 
 bool oneOf(std::string_view value, std::string_view choices)

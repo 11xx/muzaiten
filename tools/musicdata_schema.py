@@ -293,7 +293,7 @@ def cpp(text):
     return json.dumps(text, ensure_ascii=True)
 
 
-def semantic_tables(core, profile, output):
+def semantic_tables(core, profile, services, output):
     rows = []
     for name, entries in (("kindClasses", core["kinds"]),
                           ("recordClasses", core["record_classes"]),
@@ -323,6 +323,32 @@ def semantic_tables(core, profile, output):
     for kind, fields in core["markable"].items():
         rows.extend(f"    {{{cpp(kind)}, {cpp(field)}}}," for field in fields)
     rows.append("};")
+    service_token = re.compile(r"\A[a-z0-9]+(?:[.-][a-z0-9]+)*\Z")
+    item_token = re.compile(r"\A[a-z][a-z0-9-]*\Z")
+    rows.append("constexpr RegisteredService registeredServices[]{")
+    item_rows = []
+    for service, entry in services.items():
+        if not service_token.fullmatch(service):
+            raise ValueError(f"invalid advisory service token {service!r}")
+        rows.append(f"    {{{cpp(service)}, {cpp(entry['name'])}}},")
+        for item, spec in entry["items"].items():
+            if not item_token.fullmatch(item):
+                raise ValueError(f"invalid advisory service item {service}/{item}")
+            pattern = spec.get("key", "")
+            if pattern:
+                re.compile(pattern)
+                anchored = f"\\A(?:{pattern})\\z"
+                key_format = ""
+            else:
+                namespace = core["identifier_namespaces"].get(f"{service}-{item}")
+                anchored = ""
+                key_format = namespace["format"] if namespace else ""
+            item_rows.append(
+                "    {" + ", ".join(map(cpp, (service, item, spec["subject"], pattern, anchored, key_format))) + "},"
+            )
+    rows.append("};\nconstexpr RegisteredServiceItem registeredServiceItems[]{")
+    rows.extend(item_rows)
+    rows.append("};")
     output.write_text("\n".join(rows) + "\n")
 
 
@@ -336,6 +362,7 @@ def generate(archive, output, semantics):
                 definitions[rule] = definition
         core = json.load(source.extractfile("schema/registry.json"))
         profile = json.load(source.extractfile("profiles/org.muzaiten/profile.json"))
+        services = json.load(source.extractfile("registry/services.json"))
     if (core["wire"], core["mdm"], core["draft"]) != (1, 1, 4):
         raise ValueError("unsupported carrier registry")
     if (profile["name"], profile["version"]) != ("org.muzaiten", 1):
@@ -382,7 +409,7 @@ def generate(archive, output, semantics):
     text.append("};")
     text.append(f"constexpr auto kindPattern = {cpp(core['lexical_grammars']['kind'])};")
     output.write_text("\n".join(text) + "\n")
-    semantic_tables(core, profile, semantics)
+    semantic_tables(core, profile, services, semantics)
 
 
 if __name__ == "__main__":

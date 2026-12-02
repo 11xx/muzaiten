@@ -2,6 +2,7 @@
 #include "musicdata/CodecError.h"
 #include "musicdata/DocumentStructure.h"
 #include "musicdata/Framing.h"
+#include "musicdata/ReaderRules.h"
 #include "musicdata/Twin.h"
 #include "musicdata/TypeId.h"
 
@@ -456,6 +457,53 @@ void checkStructure(int argc, char **argv)
     std::cout << carrierNames[static_cast<unsigned>(carrier)] << '\n';
 }
 
+void serviceRegistry()
+{
+    require(isRegisteredService("youtube"), "youtube must be registered");
+    require(isRegisteredService("youtube-music"), "youtube-music must be registered");
+    require(isRegisteredService("qobuz"), "qobuz must be registered");
+    require(isRegisteredService("musicbrainz"), "musicbrainz must be registered");
+    require(isRegisteredService("acoustid"), "acoustid must be registered");
+    require(!isRegisteredService("ytm"), "unregistered service ytm must be rejected");
+    require(!isRegisteredService("example"), "unregistered service example must be rejected");
+
+    const auto ytVideo = registeredServiceItem("youtube", "video");
+    require(ytVideo && ytVideo->subject == "listing", "youtube/video must map to listing");
+    require(!registeredServiceItem("youtube-music", "video").has_value(),
+        "youtube-music/video must remain absent from advisory registry");
+    const auto ytmAlbum = registeredServiceItem("youtube-music", "album");
+    require(ytmAlbum && ytmAlbum->subject == "release", "youtube-music/album must map to release");
+    const auto acoustId = registeredServiceItem("acoustid", "track");
+    require(acoustId && acoustId->subject == "recording", "acoustid/track must map to recording");
+
+    require(matchesRegisteredServiceKey("youtube", "video", "dQw4w9WgXcQ"), "valid 11-char video id");
+    require(!matchesRegisteredServiceKey("youtube", "video", "short"), "short video id must fail");
+    require(!matchesRegisteredServiceKey("youtube", "video", "dQw4w9WgXcQ\n"), "trailing newline must fail");
+    require(matchesRegisteredServiceKey("youtube", "channel", "UCuAXFkgsw1L7xaCfnd5JJOw"), "valid channel id");
+    require(!matchesRegisteredServiceKey("youtube", "channel", "name-0123456789abcdef"), "fabricated name key must fail");
+    require(matchesRegisteredServiceKey("youtube-music", "album", "MPREb_abc12345678"), "valid MPREb album id");
+    require(!matchesRegisteredServiceKey("youtube-music", "album", "OLAK5uy_1234567890"), "OLAK5uy playlist id must fail album pattern");
+    require(matchesRegisteredServiceKey("qobuz", "track", "123456789"), "valid qobuz track id");
+    require(!matchesRegisteredServiceKey("qobuz", "track", "0123"), "leading zero qobuz track must fail");
+    require(matchesRegisteredServiceKey("qobuz", "album", "0825646910328"), "valid qobuz album id");
+    require(matchesRegisteredServiceKey("acoustid", "track", "550e8400-e29b-41d4-a716-446655440000"), "valid acoustid track uuid");
+    require(!matchesRegisteredServiceKey("acoustid", "track", "550E8400-E29B-41D4-A716-446655440000"), "uppercase acoustid must fail");
+    require(matchesRegisteredServiceKey("musicbrainz", "recording", "550e8400-e29b-41d4-a716-446655440000"), "valid musicbrainz uuid");
+    require(!matchesRegisteredServiceKey("musicbrainz", "recording", "00000000-0000-0000-0000-000000000000"), "nil musicbrainz uuid must fail");
+    require(!matchesRegisteredServiceKey("musicbrainz", "recording", "not-a-uuid"), "malformed musicbrainz key must fail");
+
+    std::string_view key;
+    const auto matched = matchRegisteredServiceIdentifier("youtube/video:dQw4w9WgXcQ", &key);
+    require(matched && matched->service == "youtube" && matched->item == "video" && matched->subject == "listing"
+        && key == "dQw4w9WgXcQ", "registered service identifier must match and extract key");
+    require(!matchRegisteredServiceIdentifier("youtube-music/video:dQw4w9WgXcQ").has_value(),
+        "unregistered service item identifier must not match");
+    require(!matchRegisteredServiceIdentifier("youtube/video:too_short").has_value(),
+        "invalid key pattern identifier must not match");
+    require(!matchRegisteredServiceIdentifier("isrc:GBARL9300135").has_value(),
+        "standard bare identifier is not a service/item identifier");
+}
+
 }
 
 int main(int argc, char **argv)
@@ -483,6 +531,7 @@ int main(int argc, char **argv)
             cborAndTwin();
             depthAndOpaqueJson();
             frames();
+            serviceRegistry();
         }
         return 0;
     } catch (const std::exception &error) {

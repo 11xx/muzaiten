@@ -104,6 +104,17 @@ std::string normalizeIdentifierNamespace(std::string_view name);
 std::optional<std::string> normalizeIdentifier(std::string_view spelling, bool query);
 bool isMetadataField(std::string_view subject, std::string_view field);
 bool isCatalogueSource(std::string_view service, std::string_view item);
+struct ServiceItemProfile {
+    std::string_view service;
+    std::string_view item;
+    std::string_view subject;
+    std::string_view keyPattern;
+};
+bool isRegisteredService(std::string_view service);
+std::optional<ServiceItemProfile> registeredServiceItem(std::string_view service, std::string_view item);
+bool matchesRegisteredServiceKey(std::string_view service, std::string_view item, std::string_view key);
+std::optional<ServiceItemProfile> matchRegisteredServiceIdentifier(
+    std::string_view identifier, std::string_view *keyOut = nullptr);
 bool aliasRelation(std::string_view relation);
 bool referenceRelation(std::string_view relation);
 bool markableMember(std::string_view kind, std::string_view path);

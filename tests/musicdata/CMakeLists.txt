@@ -1,7 +1,7 @@
 # Build alongside the Qt suite with independent link and test dependencies.
 add_executable(test_musicdata_codec test_codec.cpp)
 set_target_properties(test_musicdata_codec PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
-target_link_libraries(test_musicdata_codec PRIVATE muzaiten_musicdata PkgConfig::ZSTD)
+target_link_libraries(test_musicdata_codec PRIVATE muzaiten_musicdata PkgConfig::ZSTD PkgConfig::GLIB)
 target_compile_options(test_musicdata_codec PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
 )
