@@ -33,6 +33,9 @@ foreach(extension_test protocol outbox host)
     set_tests_properties(${extension_target} PROPERTIES
         ENVIRONMENT "MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py")
 endforeach()
+add_test(NAME test_s1_manifest_service_validation COMMAND test_extension_host manifestServicesAndServiceItemsValidation)
+set_tests_properties(test_s1_manifest_service_validation PROPERTIES
+    TIMEOUT 30 ENVIRONMENT "MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py")
 
 add_executable(test_extension_catalogue test_extension_catalogue.cpp)
 target_link_libraries(test_extension_catalogue PRIVATE muzaiten_app muzaiten_ui_app muzaiten_domain Qt6::Test ${MUZAITEN_SQLITE_TARGET})

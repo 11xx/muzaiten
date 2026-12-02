@@ -213,6 +213,7 @@ private slots:
     void foreignAckBelowCommittedOwnSequenceIsRejected();
     void shutdownBudgetReportsUnclean();
     void optionalGrantsRequireExplicitApprovalForTheFingerprint();
+    void manifestServicesAndServiceItemsValidation();
     void directionalRequestsAndConnectionRetirement();
     void durableWakeRespectsDisableAndCurrentBinding();
     void activeWorkHasABoundedIdleHold();
@@ -590,6 +591,181 @@ void ExtensionHostTest::activeWorkHasABoundedIdleHold()
     QCOMPARE(after->work.pending, 2);
     QCOMPARE(after->work.unknown, 1);
     QCOMPARE(fixture.launches(id), 1);
+}
+
+void ExtensionHostTest::manifestServicesAndServiceItemsValidation()
+{
+    Fixture fixture;
+    const QString exe = fixture.executable(QStringLiteral("svc"));
+    QVERIFY(QFile::copy(fixturePath(), exe));
+    QVERIFY(QFile::setPermissions(exe, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+
+    auto writeAndRead = [&](const QString &name, QJsonObject extra) -> ExtensionManifest {
+        QJsonObject manifest{
+            {QStringLiteral("manifest_version"), 1},
+            {QStringLiteral("id"), name},
+            {QStringLiteral("name"), QStringLiteral("Service Test")},
+            {QStringLiteral("version"), QStringLiteral("1.0")},
+            {QStringLiteral("executable"), exe},
+            {QStringLiteral("args"), QJsonArray{QStringLiteral("--id"), name}},
+            {QStringLiteral("protocol_versions"), QJsonArray{1}},
+            {QStringLiteral("capabilities"), QJsonArray{QStringLiteral("media.resolve")}},
+        };
+        for (auto it = extra.constBegin(); it != extra.constEnd(); ++it)
+            manifest.insert(it.key(), it.value());
+        const QString path = fixture.manifestPath(name);
+        QFile file(path);
+        if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) return {};
+        const QByteArray bytes = QJsonDocument(manifest).toJson(QJsonDocument::Compact);
+        if (file.write(bytes) != bytes.size()) return {};
+        file.close();
+        return ExtensionManifestReader::read(path);
+    };
+
+    // Manifests omitting services and service_items keep working.
+    const auto bare = writeAndRead(QStringLiteral("example.bare"), {});
+    QVERIFY2(bare.valid, qPrintable(bare.status.message));
+    QVERIFY(bare.status.services.isEmpty());
+    QVERIFY(bare.status.serviceItems.isEmpty());
+    QVERIFY(bare.status.primaryService().isEmpty());
+    QVERIFY(!bare.status.playableServiceItem().has_value());
+
+    // Valid services + service_items, including default service and secondary key space.
+    const QJsonObject validItems{
+        {QStringLiteral("recording"), QJsonObject{{QStringLiteral("service"), QStringLiteral("youtube")}, {QStringLiteral("item"), QStringLiteral("video")}}},
+        {QStringLiteral("release"), QJsonObject{{QStringLiteral("item"), QStringLiteral("album")}}},
+        {QStringLiteral("artist"), QJsonObject{{QStringLiteral("service"), QStringLiteral("youtube")}, {QStringLiteral("item"), QStringLiteral("channel")}}},
+        {QStringLiteral("playlist"), QJsonObject{{QStringLiteral("item"), QStringLiteral("playlist")}}},
+        {QStringLiteral("genre"), QJsonObject{{QStringLiteral("item"), QStringLiteral("genre")}}},
+    };
+    const auto valid = writeAndRead(QStringLiteral("example.valid"), {
+        {QStringLiteral("services"), QJsonArray{QStringLiteral("youtube-music"), QStringLiteral("youtube")}},
+        {QStringLiteral("service_items"), validItems},
+    });
+    QVERIFY2(valid.valid, qPrintable(valid.status.message));
+    QCOMPARE(valid.status.services, (QStringList{QStringLiteral("youtube-music"), QStringLiteral("youtube")}));
+    QCOMPARE(valid.status.primaryService(), QStringLiteral("youtube-music"));
+    const auto recItem = valid.status.serviceItemFor(QStringLiteral("recording"));
+    QVERIFY(recItem.has_value());
+    QCOMPARE(recItem->service, QStringLiteral("youtube"));
+    QCOMPARE(recItem->item, QStringLiteral("video"));
+    const auto relItem = valid.status.serviceItemFor(QStringLiteral("release"));
+    QVERIFY(relItem.has_value());
+    QCOMPARE(relItem->service, QStringLiteral("youtube-music"));
+    QCOMPARE(relItem->item, QStringLiteral("album"));
+    const auto playable = valid.status.playableServiceItem();
+    QVERIFY(playable.has_value());
+    QCOMPARE(playable->subjectKind, QStringLiteral("recording"));
+
+    // Changing services or service_items changes the manifest fingerprint.
+    const auto changedServices = writeAndRead(QStringLiteral("example.valid"), {
+        {QStringLiteral("services"), QJsonArray{QStringLiteral("youtube-music")}},
+    });
+    QVERIFY(changedServices.valid);
+    QVERIFY(changedServices.fingerprint != valid.fingerprint);
+    const auto changedItem = writeAndRead(QStringLiteral("example.valid"), {
+        {QStringLiteral("services"), QJsonArray{QStringLiteral("youtube-music"), QStringLiteral("youtube")}},
+        {QStringLiteral("service_items"), QJsonObject{
+            {QStringLiteral("recording"), QJsonObject{{QStringLiteral("service"), QStringLiteral("youtube")}, {QStringLiteral("item"), QStringLiteral("clip")}}},
+        }},
+    });
+    QVERIFY(changedItem.valid);
+    QVERIFY(changedItem.fingerprint != valid.fingerprint);
+
+    // Declaring both recording and track is valid when playable: true disambiguates.
+    const auto disambiguated = writeAndRead(QStringLiteral("example.dual"), {
+        {QStringLiteral("services"), QJsonArray{QStringLiteral("qobuz")}},
+        {QStringLiteral("service_items"), QJsonObject{
+            {QStringLiteral("recording"), QJsonObject{{QStringLiteral("item"), QStringLiteral("recording")}}},
+            {QStringLiteral("track"), QJsonObject{{QStringLiteral("item"), QStringLiteral("track")}, {QStringLiteral("playable"), true}}},
+        }},
+    });
+    QVERIFY2(disambiguated.valid, qPrintable(disambiguated.status.message));
+    QVERIFY(disambiguated.status.playableServiceItem().has_value());
+    QCOMPARE(disambiguated.status.playableServiceItem()->subjectKind, QStringLiteral("track"));
+
+    // Malformed services and service_items are rejected with clear reasons.
+    auto expectRejected = [&](const char *label, QJsonObject extra) {
+        const auto m = writeAndRead(QStringLiteral("example.bad"), std::move(extra));
+        QVERIFY2(!m.valid, label);
+        QCOMPARE(m.status.state, ExtensionStatus::State::Refused);
+        QVERIFY2(!m.status.message.isEmpty(), label);
+    };
+
+    expectRejected("services not an array", {{QStringLiteral("services"), QStringLiteral("youtube-music")}});
+    expectRejected("services empty", {{QStringLiteral("services"), QJsonArray{}}});
+    {
+        QJsonArray tooMany;
+        for (int i = 0; i < 17; ++i) tooMany.append(QStringLiteral("svc-%1").arg(i));
+        expectRejected("services > 16", {{QStringLiteral("services"), tooMany}});
+    }
+    expectRejected("services uppercase token", {{QStringLiteral("services"), QJsonArray{QStringLiteral("YouTube")}}});
+    expectRejected("services slash token", {{QStringLiteral("services"), QJsonArray{QStringLiteral("youtube/video")}}});
+    expectRejected("services consecutive dots", {{QStringLiteral("services"), QJsonArray{QStringLiteral("a..b")}}});
+    expectRejected("services duplicate token", {{QStringLiteral("services"), QJsonArray{QStringLiteral("youtube"), QStringLiteral("youtube")}}});
+    expectRejected("services non-string element", {{QStringLiteral("services"), QJsonArray{42}}});
+
+    expectRejected("service_items without services", {
+        {QStringLiteral("service_items"), QJsonObject{{QStringLiteral("recording"), QJsonObject{{QStringLiteral("item"), QStringLiteral("video")}}}}},
+    });
+    expectRejected("service_items not an object", {
+        {QStringLiteral("services"), QJsonArray{QStringLiteral("youtube")}},
+        {QStringLiteral("service_items"), QJsonArray{}},
+    });
+    expectRejected("service_items invalid subject kind (album)", {
+        {QStringLiteral("services"), QJsonArray{QStringLiteral("youtube-music")}},
+        {QStringLiteral("service_items"), QJsonObject{{QStringLiteral("album"), QJsonObject{{QStringLiteral("item"), QStringLiteral("album")}}}}},
+    });
+    expectRejected("service_items invalid subject kind (listing)", {
+        {QStringLiteral("services"), QJsonArray{QStringLiteral("youtube")}},
+        {QStringLiteral("service_items"), QJsonObject{{QStringLiteral("listing"), QJsonObject{{QStringLiteral("item"), QStringLiteral("video")}}}}},
+    });
+    expectRejected("service_items non-object entry", {
+        {QStringLiteral("services"), QJsonArray{QStringLiteral("youtube")}},
+        {QStringLiteral("service_items"), QJsonObject{{QStringLiteral("recording"), QStringLiteral("video")}}},
+    });
+    expectRejected("service_items unknown field", {
+        {QStringLiteral("services"), QJsonArray{QStringLiteral("youtube")}},
+        {QStringLiteral("service_items"), QJsonObject{{QStringLiteral("recording"), QJsonObject{{QStringLiteral("item"), QStringLiteral("video")}, {QStringLiteral("unknown"), true}}}}},
+    });
+    expectRejected("service_items missing item", {
+        {QStringLiteral("services"), QJsonArray{QStringLiteral("youtube")}},
+        {QStringLiteral("service_items"), QJsonObject{{QStringLiteral("recording"), QJsonObject{{QStringLiteral("service"), QStringLiteral("youtube")}}}}},
+    });
+    expectRejected("service_items invalid item token", {
+        {QStringLiteral("services"), QJsonArray{QStringLiteral("youtube")}},
+        {QStringLiteral("service_items"), QJsonObject{{QStringLiteral("recording"), QJsonObject{{QStringLiteral("item"), QStringLiteral("Bad_Item")}}}}},
+    });
+    expectRejected("service_items incompatible well-known item", {
+        {QStringLiteral("services"), QJsonArray{QStringLiteral("youtube-music")}},
+        {QStringLiteral("service_items"), QJsonObject{{QStringLiteral("release"), QJsonObject{{QStringLiteral("item"), QStringLiteral("artist")}}}}},
+    });
+    expectRejected("service_items undeclared service", {
+        {QStringLiteral("services"), QJsonArray{QStringLiteral("youtube-music")}},
+        {QStringLiteral("service_items"), QJsonObject{{QStringLiteral("recording"), QJsonObject{{QStringLiteral("service"), QStringLiteral("youtube")}, {QStringLiteral("item"), QStringLiteral("video")}}}}},
+    });
+    expectRejected("service_items non-boolean playable", {
+        {QStringLiteral("services"), QJsonArray{QStringLiteral("youtube")}},
+        {QStringLiteral("service_items"), QJsonObject{{QStringLiteral("recording"), QJsonObject{{QStringLiteral("item"), QStringLiteral("video")}, {QStringLiteral("playable"), QStringLiteral("yes")}}}}},
+    });
+    expectRejected("service_items playable on release", {
+        {QStringLiteral("services"), QJsonArray{QStringLiteral("youtube-music")}},
+        {QStringLiteral("service_items"), QJsonObject{{QStringLiteral("release"), QJsonObject{{QStringLiteral("item"), QStringLiteral("album")}, {QStringLiteral("playable"), true}}}}},
+    });
+    expectRejected("service_items both recording and track without playable", {
+        {QStringLiteral("services"), QJsonArray{QStringLiteral("qobuz")}},
+        {QStringLiteral("service_items"), QJsonObject{
+            {QStringLiteral("recording"), QJsonObject{{QStringLiteral("item"), QStringLiteral("recording")}}},
+            {QStringLiteral("track"), QJsonObject{{QStringLiteral("item"), QStringLiteral("track")}}},
+        }},
+    });
+    expectRejected("service_items both recording and track marked playable", {
+        {QStringLiteral("services"), QJsonArray{QStringLiteral("qobuz")}},
+        {QStringLiteral("service_items"), QJsonObject{
+            {QStringLiteral("recording"), QJsonObject{{QStringLiteral("item"), QStringLiteral("recording")}, {QStringLiteral("playable"), true}}},
+            {QStringLiteral("track"), QJsonObject{{QStringLiteral("item"), QStringLiteral("track")}, {QStringLiteral("playable"), true}}},
+        }},
+    });
 }
 
 QTEST_GUILESS_MAIN(ExtensionHostTest)

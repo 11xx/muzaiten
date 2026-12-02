@@ -27,6 +27,13 @@ struct ExtensionDestination {
     QString id, label;
     bool operator==(const ExtensionDestination &) const = default;
 };
+struct ExtensionServiceItem {
+    QString subjectKind;
+    QString service;
+    QString item;
+    std::optional<bool> playable = std::nullopt;
+    bool operator==(const ExtensionServiceItem &) const = default;
+};
 struct ExtensionConnectionRef {
     QString id;
     qint64 generation = 0;
@@ -87,6 +94,8 @@ struct ExtensionStatus {
     QString message;
     QVector<ExtensionAction> actions;
     QVector<ExtensionDestination> destinations;
+    QStringList services;
+    QVector<ExtensionServiceItem> serviceItems;
     qint64 outboxBacklog = 0;
     qint64 oldestUnackedMs = 0; // Unix time of the oldest retained event, zero when empty.
     QString lastError;
@@ -100,6 +109,10 @@ struct ExtensionStatus {
     bool hasMigratableSession = false;
     QString accountLabel;
     QString accountHandle;
+
+    QString primaryService() const { return services.isEmpty() ? QString{} : services.first(); }
+    std::optional<ExtensionServiceItem> serviceItemFor(QStringView subjectKind) const;
+    std::optional<ExtensionServiceItem> playableServiceItem() const;
 };
 struct ActionResult {
     QString kind;
@@ -210,6 +223,7 @@ QString extensionStateName(ExtensionStatus::State state);
 bool extensionCanInvokeActions(ExtensionStatus::State state);
 QJsonObject extensionStatusJson(const ExtensionStatus &status);
 Q_DECLARE_METATYPE(ExtensionAction)
+Q_DECLARE_METATYPE(ExtensionServiceItem)
 Q_DECLARE_METATYPE(ExtensionAccountEntry)
 Q_DECLARE_METATYPE(QVector<ExtensionAccountEntry>)
 Q_DECLARE_METATYPE(ExtensionStatus)

@@ -162,6 +162,104 @@ ExtensionManifest read(const QString &path)
     } else if (!destinations.isUndefined()) {
         return fail(QStringLiteral("Catalogue destinations require the catalogue capability"));
     }
+    static const QRegularExpression servicePattern(QStringLiteral("\\A[a-z0-9]+(?:[.-][a-z0-9]+)*\\z"));
+    static const QRegularExpression itemPattern(QStringLiteral("\\A[a-z][a-z0-9-]*\\z"));
+    const auto servicesValue = object.value(QStringLiteral("services"));
+    if (!servicesValue.isUndefined()) {
+        const auto rows = servicesValue.toArray();
+        if (!servicesValue.isArray() || rows.isEmpty() || rows.size() > 16)
+            return fail(QStringLiteral("Extension manifest services must contain one to sixteen service tokens"));
+        QSet<QString> seenServices;
+        for (const auto &row : rows) {
+            if (!row.isString())
+                return fail(QStringLiteral("Invalid or duplicate extension service token"));
+            const QString token = row.toString();
+            if (token.toUtf8().size() > 64 || token.contains(QChar::Null)
+                || !servicePattern.match(token).hasMatch() || seenServices.contains(token))
+                return fail(QStringLiteral("Invalid or duplicate extension service token"));
+            seenServices.insert(token);
+            result.status.services.append(token);
+        }
+    }
+    const auto serviceItemsValue = object.value(QStringLiteral("service_items"));
+    if (!serviceItemsValue.isUndefined()) {
+        if (result.status.services.isEmpty())
+            return fail(QStringLiteral("Extension service_items require declared services"));
+        if (!serviceItemsValue.isObject())
+            return fail(QStringLiteral("Extension manifest service_items must be an object"));
+        const QStringList validSubjectKinds{
+            QStringLiteral("track"), QStringLiteral("recording"), QStringLiteral("release"),
+            QStringLiteral("release_group"), QStringLiteral("artist"), QStringLiteral("work"),
+            QStringLiteral("playlist"), QStringLiteral("genre"), QStringLiteral("link")
+        };
+        const auto wellKnownSubjectForItem = [](const QString &item) -> QString {
+            if (item == QLatin1String("track")) return QStringLiteral("track");
+            if (item == QLatin1String("recording")) return QStringLiteral("recording");
+            if (item == QLatin1String("album") || item == QLatin1String("release")) return QStringLiteral("release");
+            if (item == QLatin1String("release-group")) return QStringLiteral("release_group");
+            if (item == QLatin1String("artist")) return QStringLiteral("artist");
+            if (item == QLatin1String("work")) return QStringLiteral("work");
+            if (item == QLatin1String("playlist")) return QStringLiteral("playlist");
+            if (item == QLatin1String("genre")) return QStringLiteral("genre");
+            if (item == QLatin1String("link")) return QStringLiteral("link");
+            return {};
+        };
+        const auto itemsObj = serviceItemsValue.toObject();
+        QStringList subjectKeys = itemsObj.keys();
+        subjectKeys.sort();
+        bool hasRecording = false;
+        bool hasTrack = false;
+        int explicitPlayableCount = 0;
+        for (const QString &subjectKey : subjectKeys) {
+            if (!validSubjectKinds.contains(subjectKey))
+                return fail(QStringLiteral("Invalid subject kind in extension service_items"));
+            const auto entryValue = itemsObj.value(subjectKey);
+            if (!entryValue.isObject())
+                return fail(QStringLiteral("Invalid extension service_items entry"));
+            const auto entryObj = entryValue.toObject();
+            for (auto it = entryObj.constBegin(); it != entryObj.constEnd(); ++it) {
+                if (it.key() != QLatin1String("item") && it.key() != QLatin1String("service")
+                    && it.key() != QLatin1String("playable"))
+                    return fail(QStringLiteral("Unknown field in extension service_items entry"));
+            }
+            const auto itemValue = entryObj.value(QStringLiteral("item"));
+            if (!itemValue.isString())
+                return fail(QStringLiteral("Invalid item token in extension service_items"));
+            const QString itemToken = itemValue.toString();
+            if (itemToken.toUtf8().size() > 64 || itemToken.contains(QChar::Null)
+                || !itemPattern.match(itemToken).hasMatch())
+                return fail(QStringLiteral("Invalid item token in extension service_items"));
+            const QString wellKnown = wellKnownSubjectForItem(itemToken);
+            if (!wellKnown.isEmpty() && wellKnown != subjectKey)
+                return fail(QStringLiteral("Incompatible item token for subject kind in extension service_items"));
+            QString serviceToken = result.status.services.first();
+            const auto serviceVal = entryObj.value(QStringLiteral("service"));
+            if (!serviceVal.isUndefined()) {
+                if (!serviceVal.isString() || !result.status.services.contains(serviceVal.toString()))
+                    return fail(QStringLiteral("Extension service_items entry references an undeclared service"));
+                serviceToken = serviceVal.toString();
+            }
+            std::optional<bool> playable;
+            const auto playableVal = entryObj.value(QStringLiteral("playable"));
+            if (!playableVal.isUndefined()) {
+                if (!playableVal.isBool())
+                    return fail(QStringLiteral("Extension service_items playable flag must be a boolean"));
+                if (subjectKey != QLatin1String("recording") && subjectKey != QLatin1String("track"))
+                    return fail(QStringLiteral("Only recording and track service_items may set playable"));
+                playable = playableVal.toBool();
+            }
+            if (subjectKey == QLatin1String("recording")) {
+                hasRecording = true;
+                if (playable.value_or(false)) ++explicitPlayableCount;
+            } else if (subjectKey == QLatin1String("track")) {
+                hasTrack = true;
+                if (playable.value_or(false)) ++explicitPlayableCount;
+            }
+            result.status.serviceItems.append(ExtensionServiceItem{subjectKey, serviceToken, itemToken, playable});
+        }
+        if (hasRecording && hasTrack && explicitPlayableCount != 1)
+            return fail(QStringLiteral("Extension service_items declaring both recording and track must mark exactly one as playable"));
+    }
     QFile binary(result.status.executable);
     QCryptographicHash hash(QCryptographicHash::Sha256);
     if (!binary.open(QIODevice::ReadOnly) || !hash.addData(&binary))

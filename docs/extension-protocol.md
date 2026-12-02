@@ -70,6 +70,49 @@ optional-only `library.files`.
 granted. See the [service design](design/extension-v1-services.md) for the
 service boundaries.
 
+### Service declarations and routing
+
+A v1 manifest may optionally declare `services` and `service_items`. Both fields
+are validated at discovery and covered by the approved manifest fingerprint.
+Manifests that omit them remain valid.
+
+```json
+"services": ["youtube-music", "youtube"],
+"service_items": {
+  "recording": {"service": "youtube", "item": "video"},
+  "release":   {"service": "youtube-music", "item": "album"},
+  "artist":    {"service": "youtube", "item": "channel"},
+  "playlist":  {"service": "youtube-music", "item": "playlist"},
+  "genre":     {"service": "youtube-music", "item": "genre"}
+}
+```
+
+- `services` is an optional array of 1 to 16 distinct MDM service tokens
+  matching `[a-z0-9]+([.-][a-z0-9]+)*` (at most 64 UTF-8 bytes each). The first
+  entry is the extension's primary delivering service; subsequent entries declare
+  secondary services or shared key spaces that the extension also serves.
+- `service_items` is an optional object mapping canonical catalogue subject kind
+  names (`track`, `recording`, `release`, `release_group`, `artist`, `work`,
+  `playlist`, `genre`, `link`) to `{"service"?: "<service-token>",
+  "item": "<item-token>", "playable"?: true|false}`. Declaring `service_items`
+  requires a non-empty `services` array. `service` defaults to `services[0]` and
+  must appear in `services`. `item` matches the draft-4 item-token grammar
+  `[a-z][a-z0-9-]*` (at most 64 UTF-8 bytes); well-known item tokens must match
+  their subject kind (`album` maps to `release` and `release-group` maps to
+  `release_group`), while service-specific item tokens are accepted for any
+  subject kind. `playable` is allowed only on `recording` and `track`; when both
+  `recording` and `track` are declared, exactly one must set `"playable": true`.
+
+The host publishes an immutable service routing table built from valid, enabled
+extensions granted `media.resolve`. Extensions without `media.resolve` never
+claim playback routes. Account-scoped listings route only to their owning
+extension. Public listings route by `listing.service` through the sole eligible
+extension, an operator preference (`extensions.serviceRoute.<service>`), or a
+unique primary declarer (`services[0] == listing.service`). When multiple
+eligible providers compete without disambiguation, or when a matching provider
+is disabled or absent, the listing remains unroutable rather than constructing
+an extension URI from a service token.
+
 Per-extension directories are exported as `MUZAITEN_EXTENSION_DATA_DIR`,
 `MUZAITEN_EXTENSION_STATE_DIR` and `MUZAITEN_EXTENSION_CACHE_DIR`, under the
 application's `data/extensions-data/<id>`, `state/extensions/<id>` and

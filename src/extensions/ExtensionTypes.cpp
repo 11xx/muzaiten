@@ -69,12 +69,42 @@ bool extensionCanInvokeActions(ExtensionStatus::State state)
     }
     return false;
 }
+std::optional<ExtensionServiceItem> ExtensionStatus::serviceItemFor(QStringView subjectKind) const
+{
+    for (const auto &entry : serviceItems) {
+        if (entry.subjectKind == subjectKind) return entry;
+    }
+    return std::nullopt;
+}
+
+std::optional<ExtensionServiceItem> ExtensionStatus::playableServiceItem() const
+{
+    const ExtensionServiceItem *soleCandidate = nullptr;
+    int candidateCount = 0;
+    for (const auto &entry : serviceItems) {
+        if (entry.playable.value_or(false)) return entry;
+        if ((entry.subjectKind == QLatin1String("recording") || entry.subjectKind == QLatin1String("track"))
+            && entry.playable != std::optional<bool>(false)) {
+            soleCandidate = &entry;
+            ++candidateCount;
+        }
+    }
+    if (candidateCount == 1 && soleCandidate) return *soleCandidate;
+    return std::nullopt;
+}
+
 QJsonObject extensionStatusJson(const ExtensionStatus &status)
 {
     QJsonArray actions;
     for (const auto &a : status.actions)
         actions.append(QJsonObject{{QStringLiteral("id"), a.id}, {QStringLiteral("label"), a.label},
                                    {QStringLiteral("placement"), a.placement}, {QStringLiteral("input"), a.input}});
+    QJsonObject serviceItems;
+    for (const auto &entry : status.serviceItems) {
+        QJsonObject itemObj{{QStringLiteral("service"), entry.service}, {QStringLiteral("item"), entry.item}};
+        if (entry.playable.has_value()) itemObj.insert(QStringLiteral("playable"), *entry.playable);
+        serviceItems.insert(entry.subjectKind, itemObj);
+    }
     QJsonArray readiness, connections;
     for (const auto &value : status.readiness) {
         QJsonObject row = value.connection ? value.connection->toJson() : QJsonObject{};
@@ -103,6 +133,8 @@ QJsonObject extensionStatusJson(const ExtensionStatus &status)
             {QStringLiteral("optional_capabilities"), QJsonArray::fromStringList(status.optionalCapabilities)},
             {QStringLiteral("available_optional"), QJsonArray::fromStringList(status.availableOptional)},
             {QStringLiteral("granted"), QJsonArray::fromStringList(status.granted)},
+            {QStringLiteral("services"), QJsonArray::fromStringList(status.services)},
+            {QStringLiteral("service_items"), serviceItems},
             {QStringLiteral("sign_in_available"), status.signInAvailable},
             {QStringLiteral("update_available"), status.updateAvailable},
             {QStringLiteral("approved_version"), status.approvedVersion},
