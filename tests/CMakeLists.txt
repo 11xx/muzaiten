@@ -43,6 +43,12 @@ set_tests_properties(test_extension_catalogue PROPERTIES
 add_test(NAME test_s0_liked_songs_finite COMMAND test_extension_catalogue likedSongsFiniteCollectionAndTotalCount)
 set_tests_properties(test_s0_liked_songs_finite PROPERTIES
     TIMEOUT 30 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITEN_CATALOGUE_FIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
+add_test(NAME test_s0_auth_expired COMMAND test_extension_catalogue authExpiredAllowedAndSurfacedLikeNeedsSignIn)
+set_tests_properties(test_s0_auth_expired PROPERTIES
+    TIMEOUT 30 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITEN_CATALOGUE_FIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
+add_test(NAME test_s0_backfill_connection_isolation COMMAND test_extension_catalogue catalogueBackfillMatchesConnectionAndItem)
+set_tests_properties(test_s0_backfill_connection_isolation PROPERTIES
+    TIMEOUT 30 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITEN_CATALOGUE_FIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
 
 add_executable(test_extension_leases_reporting test_extension_leases_reporting.cpp)
 target_include_directories(test_extension_leases_reporting PRIVATE ../src)
@@ -50,13 +56,13 @@ target_link_libraries(test_extension_leases_reporting PRIVATE muzaiten_app muzai
 target_compile_features(test_extension_leases_reporting PRIVATE cxx_std_26)
 add_test(NAME test_extension_leases_reporting COMMAND test_extension_leases_reporting)
 set_tests_properties(test_extension_leases_reporting PROPERTIES
-    TIMEOUT 90 ENVIRONMENT "MUZAITEN_E1B_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_e1b_fixture.py;MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py")
+    TIMEOUT 90 ENVIRONMENT "MUZAITEN_E1B_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_e1b_fixture.py;MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py;MUZAITEN_SECRETS_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_secrets_fixture.py")
 add_test(NAME test_s0_cold_start_secrets_flush COMMAND test_extension_leases_reporting coldStartScopedWaitsForSecrets)
 set_tests_properties(test_s0_cold_start_secrets_flush PROPERTIES
-    TIMEOUT 30 ENVIRONMENT "MUZAITEN_E1B_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_e1b_fixture.py;MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py")
+    TIMEOUT 30 ENVIRONMENT "MUZAITEN_E1B_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_e1b_fixture.py;MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py;MUZAITEN_SECRETS_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_secrets_fixture.py")
 add_test(NAME test_s0_queued_scoped_deadlines COMMAND test_extension_leases_reporting coldStartQueuedRequestsKeepDeadlines)
 set_tests_properties(test_s0_queued_scoped_deadlines PROPERTIES
-    TIMEOUT 30 ENVIRONMENT "MUZAITEN_E1B_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_e1b_fixture.py;MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py")
+    TIMEOUT 30 ENVIRONMENT "MUZAITEN_E1B_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_e1b_fixture.py;MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py;MUZAITEN_SECRETS_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_secrets_fixture.py")
 
 add_executable(test_extension_playlists_radio test_extension_playlists_radio.cpp)
 target_include_directories(test_extension_playlists_radio PRIVATE ../src)

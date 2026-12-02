@@ -660,6 +660,7 @@ private:
     };
     struct PendingBackfillJob {
         QString extensionId;
+        QString connectionId;
         QString service;
         QString albumKey;
         QString itemKey;
@@ -675,6 +676,7 @@ private:
         ExtensionCatalogue::Cursor nextCursor;
         int limit = 50;
         bool isDynamic = true;
+        int consecutiveEmptyPages = 0;
         bool inFlight = false;
     };
     QObject m_dynamicQueueOwner;

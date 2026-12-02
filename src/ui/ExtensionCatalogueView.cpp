@@ -336,7 +336,8 @@ QString normalizeSectionKey(const QString &heading, int fallbackIdx)
 
 QString failure(const QString &code)
 {
-    if (code == u"needs_sign_in"_s) return u"Sign-in required. Open Accounts and activity to connect or sign in."_s;
+    if (code == u"needs_sign_in"_s || code == u"auth_expired"_s)
+        return u"Sign-in required. Open Accounts and activity to connect or sign in."_s;
     if (code == u"stale_connection"_s) return u"Connection changed or disconnected. Open Accounts and activity for its status."_s;
     if (code == u"degraded"_s || code == u"upstream_unavailable"_s || code == u"storage_unavailable"_s)
         return u"The catalogue service is temporarily degraded."_s;
@@ -2031,7 +2032,11 @@ void ExtensionCatalogueView::populateAccountMenu()
                             [this, extId, acct](Async::Result<QJsonObject> switched) {
                                 if (extId != m_extension) return;
                                 if (!switched.ok()) {
-                                    setStatus(m_pageStatus, u"Could not switch channel."_s);
+                                    const QString msg = (switched.error.code == u"needs_sign_in"_s
+                                                         || switched.error.code == u"auth_expired"_s)
+                                        ? failure(switched.error.code)
+                                        : u"Could not switch channel."_s;
+                                    setStatus(m_pageStatus, msg);
                                     return;
                                 }
                                 evictCachedTabsForExtension(extId);

@@ -495,7 +495,10 @@ ExtensionsDialog::ExtensionsDialog(CoreClient *client, QWidget *parent, QString 
         emit openCatalogueRequested(ext->id, ext->destinations.first().id);
         accept();
     });
-    connect(m_keepSessionCheck, &QCheckBox::toggled, this, [this](bool) {
+    connect(m_keepSessionCheck, &QCheckBox::toggled, this, [this](bool checked) {
+        if (!m_updateBannerExtensionId.isEmpty()) {
+            m_updateBannerKeepSession = checked;
+        }
         updateBannerButtonLabel();
     });
     connect(m_updateBtn, &QPushButton::clicked, this, [this] {
@@ -611,7 +614,7 @@ void ExtensionsDialog::updateInspector()
         m_detailVersion->clear();
         m_detailStatusPill->hide();
         m_updateBannerExtensionId.clear();
-        m_updateBannerHadSession = false;
+        m_updateBannerKeepSession = true;
         m_updateBanner->hide();
         m_detailAccount->setText(QStringLiteral("None"));
         m_detailCaps->setText(QStringLiteral("None"));
@@ -638,23 +641,20 @@ void ExtensionsDialog::updateInspector()
             for (const auto &c : ext->addedCapabilities) names.append(shortCapabilityName(c));
             m_updateCaps->setText(QStringLiteral("New capabilities available: %1").arg(names.join(QStringLiteral(", "))));
         }
-        const bool bannerOpened = m_updateBannerExtensionId != ext->id;
-        const bool sessionAppeared = !m_updateBannerHadSession && ext->hasMigratableSession;
-        m_keepSessionCheck->setVisible(ext->hasMigratableSession);
-        if (bannerOpened || sessionAppeared) {
-            const QSignalBlocker blocker(m_keepSessionCheck);
-            m_keepSessionCheck->setChecked(ext->hasMigratableSession);
-        } else if (!ext->hasMigratableSession) {
-            const QSignalBlocker blocker(m_keepSessionCheck);
-            m_keepSessionCheck->setChecked(false);
+        if (m_updateBannerExtensionId != ext->id) {
+            m_updateBannerExtensionId = ext->id;
+            m_updateBannerKeepSession = true;
         }
-        m_updateBannerExtensionId = ext->id;
-        m_updateBannerHadSession = ext->hasMigratableSession;
+        m_keepSessionCheck->setVisible(ext->hasMigratableSession);
+        {
+            const QSignalBlocker blocker(m_keepSessionCheck);
+            m_keepSessionCheck->setChecked(ext->hasMigratableSession && m_updateBannerKeepSession);
+        }
         updateBannerButtonLabel();
         m_updateBanner->show();
     } else {
         m_updateBannerExtensionId.clear();
-        m_updateBannerHadSession = false;
+        m_updateBannerKeepSession = true;
         m_updateBanner->hide();
     }
 

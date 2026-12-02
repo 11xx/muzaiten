@@ -38,6 +38,7 @@ public:
         int idleMs = 600000;
         int activeWorkMs = 300000;
         std::function<qint64()> wakeClock;
+        std::function<qint64()> monotonicClock;
     };
     static Paths defaultPaths(const AppPaths::Profile &profile);
     ExtensionHost(Paths paths, SettingsStore &settings, QObject *parent = nullptr);

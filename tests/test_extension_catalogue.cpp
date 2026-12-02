@@ -1,4 +1,5 @@
 #include "NavigationFixture.h"
+#include "core/MediaRef.h"
 #include "domain/PortableMatch.h"
 #include "ui/CatalogueTrackTable.h"
 #include "ui/ExtensionCatalogueView.h"
@@ -16,9 +17,13 @@
 #include <QComboBox>
 #include <QInputDialog>
 #include <QLabel>
+#include <QLineEdit>
 #include <QListWidget>
 #include <QMenu>
+#include <QPushButton>
+#include <QRegularExpression>
 #include <QShortcut>
+#include <QSignalSpy>
 #include <QTableView>
 #include <QDir>
 #include <QDirIterator>
@@ -2539,23 +2544,35 @@ private slots:
 import json, os, sys, wave
 from pathlib import Path
 
+state_dir = Path(os.environ["MUZAITEN_EXTENSION_STATE_DIR"])
 data_dir = Path(os.environ["MUZAITEN_EXTENSION_DATA_DIR"])
+state_dir.mkdir(parents=True, exist_ok=True)
 data_dir.mkdir(parents=True, exist_ok=True)
 wav_path = data_dir / "tone.wav"
 if not wav_path.exists():
     with wave.open(str(wav_path), "wb") as w:
         w.setnchannels(1); w.setsampwidth(2); w.setframerate(8000); w.writeframes(b"\0\0" * 400)
 
+empty_fetches_path = state_dir / "empty_cap_fetches.txt"
+
 def emit(msg):
     sys.stdout.write(json.dumps({"v": 1, **msg}, separators=(",", ":")) + "\n")
     sys.stdout.flush()
 
-def make_track(key, title):
+def make_track(key, title, playable=True):
     return {
         "ref": {"service": "example", "item": "recording", "key": key},
         "subject_kind": "recording",
-        "playable": True,
+        "playable": playable,
         "fields": {"title": title, "duration_ms": 180000},
+    }
+
+def make_non_track(key, title):
+    return {
+        "ref": {"service": "example", "item": "playlist", "key": key},
+        "subject_kind": "playlist",
+        "playable": False,
+        "fields": {"title": title},
     }
 
 binding = {}
@@ -2588,8 +2605,16 @@ for raw in sys.stdin:
                     {"type": "list", "rows": [0, 1, 2, 3, 4]},
                 ]}
                 emit({"type": "reply", "id": req_id,
-                      "result": {**binding, "items": items, "next": "liked-offset:5",
+                      "result": {**binding, "items": items, "next": "liked-empty-1",
                                  "total_count": 8, "presentation": pres}})
+            elif cursor == "liked-empty-1":
+                items = [make_track("dead-1", "Removed 1", playable=False), make_non_track("pl-skip", "Section")]
+                emit({"type": "reply", "id": req_id,
+                      "result": {**binding, "items": items, "next": "liked-empty-2", "total_count": 8}})
+            elif cursor == "liked-empty-2":
+                items = [make_track("dead-2", "Removed 2", playable=False)]
+                emit({"type": "reply", "id": req_id,
+                      "result": {**binding, "items": items, "next": "liked-offset:5", "total_count": 8}})
             elif cursor == "liked-offset:5":
                 items = [make_track(f"lik-{i}", f"Liked {i}") for i in range(6, 9)]
                 emit({"type": "reply", "id": req_id,
@@ -2598,22 +2623,45 @@ for raw in sys.stdin:
                 emit({"type": "reply", "id": req_id, "error": {"code": "stale_cursor"}})
         elif method == "catalogue.detail":
             cursor = params.get("cursor")
-            root = {
-                "ref": {"service": "example", "item": "playlist", "key": "RD_MIX_1"},
-                "subject_kind": "playlist",
-                "playable": False,
-                "fields": {"title": "Endless Mix"},
-            }
-            if not cursor:
-                items = [make_track(f"mix-{i}", f"Mix {i}") for i in range(1, 6)]
-                emit({"type": "reply", "id": req_id,
-                      "result": {**binding, "item": root, "items": items,
-                                 "next": "mix-page-2", "is_dynamic": True}})
+            ref_key = (params.get("ref") or {}).get("key", "")
+            if ref_key == "PL_EMPTY_CAP":
+                root = {
+                    "ref": {"service": "example", "item": "playlist", "key": "PL_EMPTY_CAP"},
+                    "subject_kind": "playlist",
+                    "playable": False,
+                    "fields": {"title": "Mostly Unavailable"},
+                }
+                if not cursor:
+                    items = [make_track(f"cap-{i}", f"Cap {i}") for i in range(1, 4)]
+                    emit({"type": "reply", "id": req_id,
+                          "result": {**binding, "item": root, "items": items,
+                                     "next": "empty-1", "is_dynamic": False}})
+                else:
+                    idx = int(cursor.split("-")[1])
+                    with empty_fetches_path.open("a", encoding="utf-8") as fh:
+                        fh.write(f"{idx}\n")
+                    items = [make_track(f"unavail-{idx}", f"Unavailable {idx}", playable=False)]
+                    next_tok = f"empty-{idx + 1}" if idx < 20 else None
+                    emit({"type": "reply", "id": req_id,
+                          "result": {**binding, "item": root, "items": items,
+                                     "next": next_tok, "is_dynamic": False}})
             else:
-                items = [make_track(f"mix-{i}", f"Mix {i}") for i in range(6, 9)]
-                emit({"type": "reply", "id": req_id,
-                      "result": {**binding, "item": root, "items": items,
-                                 "next": None, "is_dynamic": True}})
+                root = {
+                    "ref": {"service": "example", "item": "playlist", "key": "RD_MIX_1"},
+                    "subject_kind": "playlist",
+                    "playable": False,
+                    "fields": {"title": "Endless Mix"},
+                }
+                if not cursor:
+                    items = [make_track(f"mix-{i}", f"Mix {i}") for i in range(1, 6)]
+                    emit({"type": "reply", "id": req_id,
+                          "result": {**binding, "item": root, "items": items,
+                                     "next": "mix-page-2", "is_dynamic": True}})
+                else:
+                    items = [make_track(f"mix-{i}", f"Mix {i}") for i in range(6, 9)]
+                    emit({"type": "reply", "id": req_id,
+                          "result": {**binding, "item": root, "items": items,
+                                     "next": None, "is_dynamic": True}})
         elif method == "media.resolve":
             emit({"type": "reply", "id": req_id,
                   "result": {**binding,
@@ -2708,11 +2756,42 @@ for raw in sys.stdin:
         QVERIFY(core.dynamicQueueHasMore());
         QVERIFY(!core.dynamicQueueIsGenerated());
 
-        // Advance near end of page 1 (index 2 -> 5 - 1 - 2 == 2 <= 2) with Autoplay OFF:
-        // Liked Songs continuation MUST fetch page 2 even though Autoplay is OFF.
-        core.player()->playAt(2);
+        // Advance to the last loaded track (index 4) with Autoplay OFF:
+        // Liked Songs continuation MUST keep paging past two consecutive empty/unplayable pages
+        // until playable tracks Liked 6..8 arrive.
+        core.player()->playAt(4);
         QTRY_COMPARE(desktop.client()->snapshot().queue.tracks.size(), 8);
         QVERIFY(!core.dynamicQueueHasMore());
+
+        // Consecutive empty pages on a finite collection MUST stop at the fixed cap (8) and log it.
+        QVERIFY(desktop.drain());
+        view.openItemDetail(extStatus, SubjectKind::Playlist, u"PL_EMPTY_CAP"_s, u"Mostly Unavailable"_s);
+        QTRY_VERIFY([&] {
+            for (auto *tbl : view.findChildren<CatalogueTrackTable *>()) {
+                if (tbl != trackTable && tbl->rowCount() == 3) return true;
+            }
+            return false;
+        }());
+        CatalogueTrackTable *capTable = nullptr;
+        for (auto *tbl : view.findChildren<CatalogueTrackTable *>()) {
+            if (tbl != trackTable && tbl->rowCount() == 3) { capTable = tbl; break; }
+        }
+        QVERIFY(capTable != nullptr);
+        QTest::ignoreMessage(QtWarningMsg,
+            QRegularExpression(u"Stopping finite queue continuation for \"example\\.likedfinite\" after 8 consecutive empty pages"_s));
+        QSignalSpy contSpy(&core, &AppCore::dynamicQueueStateChanged);
+        capturedSelection.reset();
+        emit capTable->rowActivated(2);
+        QTRY_VERIFY(capturedSelection.has_value());
+        QVERIFY(!capturedSelection->continuationDynamic);
+        QTRY_COMPARE(desktop.client()->snapshot().queue.tracks.size(), 3);
+        QTRY_VERIFY(contSpy.count() >= 2 && !core.dynamicQueueHasMore());
+        QVERIFY(desktop.drain());
+        QCOMPARE(desktop.client()->snapshot().queue.tracks.size(), 3);
+        QFile capLog(stateRoot.filePath(u"state/extensions/"_s + extId + u"/empty_cap_fetches.txt"_s));
+        QVERIFY(capLog.open(QIODevice::ReadOnly));
+        const auto capLines = QString::fromUtf8(capLog.readAll()).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+        QCOMPARE(capLines.size(), 8);
 
         // Contrast: a dynamic mix (is_dynamic=true) must NOT continue when Autoplay is OFF.
         QVERIFY(desktop.drain());
@@ -2740,6 +2819,345 @@ for raw in sys.stdin:
         QVERIFY(desktop.drain());
         QCOMPARE(desktop.client()->snapshot().queue.tracks.size(), 5);
         QVERIFY(core.dynamicQueueHasMore());
+    }
+
+    void authExpiredAllowedAndSurfacedLikeNeedsSignIn()
+    {
+        QTemporaryDir stateRoot;
+        QVERIFY(stateRoot.isValid());
+        const QString extDir = stateRoot.filePath(u"data/extensions"_s);
+        QVERIFY(QDir().mkpath(extDir));
+        const QString extId = u"example.authexpired"_s;
+        const QString scriptPath = stateRoot.filePath(u"auth_expired_fixture.py"_s);
+        const QByteArray script = R"PY(#!/usr/bin/env python3
+import json, sys
+
+def emit(msg):
+    sys.stdout.write(json.dumps({"v": 1, **msg}, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+binding = {}
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw: continue
+    msg = json.loads(raw)
+    t = msg.get("type")
+    if t == "hello":
+        emit({"type": "hello", "protocol_version": 1,
+              "extension": {"id": "example.authexpired", "version": "1.0"},
+              "capabilities": msg["granted"]})
+        emit({"type": "request", "id": 1, "method": "connections.open",
+              "params": {"account": "acct-1", "name": "Synthetic"}, "deadline_ms": 4000})
+    elif t == "reply" and msg.get("id") == 1:
+        binding = msg.get("result", {})
+        for cap in ("catalogue", "media.resolve"):
+            emit({"type": "notify", "name": "status",
+                  "data": {**binding, "capability": cap, "state": "ready"}})
+    elif t == "request":
+        req_id = msg["id"]
+        method = msg.get("method", "")
+        params = msg.get("params") or {}
+        if method == "catalogue.page":
+            item = {
+                "ref": {"service": "example", "item": "recording", "key": "trk-1"},
+                "subject_kind": "recording",
+                "playable": True,
+                "fields": {"title": "Track One", "duration_ms": 180000},
+            }
+            pres = {"pm_version": 1, "components": [
+                {"type": "list", "rows": [0]},
+                {"type": "action", "label": "Run auth-expired",
+                 "action": "invoke", "id": "cat-expired", "subject": {"row": 0}},
+                {"type": "action", "label": "Run needs-sign-in",
+                 "action": "invoke", "id": "cat-signin", "subject": {"row": 0}},
+            ]}
+            emit({"type": "reply", "id": req_id,
+                  "result": {**binding, "items": [item], "next": None, "presentation": pres}})
+        elif method == "catalogue.search":
+            emit({"type": "reply", "id": req_id, "error": {**binding, "code": "auth_expired"}})
+        elif method == "actions.invoke":
+            action = params.get("action", "")
+            code = (params.get("input") or {}).get("code")
+            if not code:
+                code = "auth_expired" if action == "cat-expired" else "needs_sign_in"
+            emit({"type": "reply", "id": req_id, "error": {**binding, "code": code}})
+        else:
+            emit({"type": "reply", "id": req_id, "error": {**binding, "code": "auth_expired"}})
+)PY";
+        QFile py(scriptPath);
+        QVERIFY(py.open(QIODevice::WriteOnly));
+        QCOMPARE(py.write(script), script.size());
+        py.close();
+        QVERIFY(QFile::setPermissions(scriptPath, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+
+        const QJsonObject manifest{
+            {u"manifest_version"_s, 1}, {u"id"_s, extId}, {u"name"_s, u"Auth Expired Fixture"_s},
+            {u"version"_s, u"1.0"_s}, {u"executable"_s, scriptPath},
+            {u"protocol_versions"_s, QJsonArray{1}},
+            {u"capabilities"_s, QJsonArray{u"connections"_s, u"actions"_s, u"catalogue"_s, u"media.resolve"_s, u"playlists.write"_s, u"radio"_s}},
+            {u"destinations"_s, QJsonArray{QJsonObject{{u"id"_s, u"library"_s}, {u"label"_s, u"Library"_s}}}},
+            {u"actions"_s, QJsonArray{
+                QJsonObject{{u"id"_s, u"probe"_s}, {u"label"_s, u"Probe"_s},
+                            {u"placement"_s, u"extensions-menu"_s}, {u"input"_s, u"text"_s}},
+                QJsonObject{{u"id"_s, u"cat-expired"_s}, {u"label"_s, u"Cat Expired"_s},
+                            {u"placement"_s, u"extensions-menu"_s}, {u"input"_s, u"none"_s},
+                            {u"catalogue"_s, QJsonObject{{u"outcome"_s, u"message"_s}, {u"fields"_s, QJsonArray{}}}}},
+                QJsonObject{{u"id"_s, u"cat-signin"_s}, {u"label"_s, u"Cat SignIn"_s},
+                            {u"placement"_s, u"extensions-menu"_s}, {u"input"_s, u"none"_s},
+                            {u"catalogue"_s, QJsonObject{{u"outcome"_s, u"message"_s}, {u"fields"_s, QJsonArray{}}}}},
+            }},
+        };
+        QFile mf(QDir(extDir).filePath(extId + u".extension.json"_s));
+        QVERIFY(mf.open(QIODevice::WriteOnly));
+        const auto mbytes = QJsonDocument(manifest).toJson(QJsonDocument::Compact);
+        QCOMPARE(mf.write(mbytes), mbytes.size());
+        mf.close();
+
+        const QString oldRoot = qEnvironmentVariable("MUZAITEN_STATE_ROOT");
+        qputenv("MUZAITEN_STATE_ROOT", stateRoot.path().toUtf8());
+        const QScopeGuard restoreEnv([oldRoot] {
+            if (oldRoot.isEmpty()) qunsetenv("MUZAITEN_STATE_ROOT");
+            else qputenv("MUZAITEN_STATE_ROOT", oldRoot.toUtf8());
+        });
+
+        NavigationFixture desktop([] { return new RuntimeTest::InertPlayback; });
+        QVERIFY2(desktop.start(), qPrintable(desktop.startupError()));
+        AppCore &core = desktop.core();
+        auto *host = core.extensionHost();
+        QTRY_VERIFY(host->handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool());
+        QVERIFY(host->setEnabled(extId, true));
+        QVERIFY(host->handleIpc(u"extensions-connect"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
+        QTRY_VERIFY([&] {
+            for (const auto &st : host->extensions()) {
+                if (st.id != extId) continue;
+                return std::ranges::any_of(st.readiness, [](const auto &r) {
+                    return r.capability == u"catalogue"_s && r.state == ExtensionReadiness::State::Ready;
+                });
+            }
+            return false;
+        }());
+
+        const QString expectedUiText = u"Sign-in required. Open Accounts and activity to connect or sign in."_s;
+
+        // 1. ExtensionProcess::requestError passes auth_expired through on media, playlists, radio, accounts, and actions.invoke.
+        std::optional<Async::Result<PlayableSource>> mediaRes;
+        std::optional<Async::Result<ExtensionPlaylistList>> plRes;
+        std::optional<Async::Result<ExtensionRadioPage>> radioRes;
+        std::optional<Async::Result<QJsonObject>> acctRes;
+        std::optional<Async::Result<ActionResult>> actExpired, actSignIn, actUnknown;
+
+        Track t;
+        t.path = MediaRef{extId, u"trk-1"_s}.toUri();
+        t.title = u"Track One"_s;
+        host->resolver().resolve(t, ResolvePurpose::Play, QualityPolicy{}, [&](auto r) { mediaRes = std::move(r); });
+        host->listExtensionPlaylists(extId, {}, [&](auto r) { plRes = std::move(r); });
+        ExtensionRadioSeed seed;
+        seed.kind = u"item"_s;
+        seed.id = u"trk-1"_s;
+        host->startExtensionRadio(extId, seed, {}, [&](auto r) { radioRes = std::move(r); });
+        host->switchAccount(extId, u"a1"_s, u"Primary"_s, {}, [&](auto r) { acctRes = std::move(r); });
+        host->invokeAction(extId, u"probe"_s, {{u"code"_s, u"auth_expired"_s}}, [&](auto r) { actExpired = std::move(r); });
+        host->invokeAction(extId, u"probe"_s, {{u"code"_s, u"needs_sign_in"_s}}, [&](auto r) { actSignIn = std::move(r); });
+        host->invokeAction(extId, u"probe"_s, {{u"code"_s, u"unallowlisted_internal"_s}}, [&](auto r) { actUnknown = std::move(r); });
+
+        QTRY_VERIFY(mediaRes && plRes && radioRes && acctRes && actExpired && actSignIn && actUnknown);
+        QCOMPARE(mediaRes->error.code, u"auth_expired"_s);
+        QCOMPARE(mediaRes->error.message, expectedUiText);
+        QCOMPARE(plRes->error.code, u"auth_expired"_s);
+        QCOMPARE(radioRes->error.code, u"auth_expired"_s);
+        QCOMPARE(acctRes->error.code, u"auth_expired"_s);
+        QCOMPARE(actExpired->error.code, u"auth_expired"_s);
+        QCOMPARE(actExpired->error.message, expectedUiText);
+        QCOMPARE(actSignIn->error.code, u"needs_sign_in"_s);
+        QCOMPARE(actSignIn->error.message, expectedUiText);
+        QCOMPARE(actUnknown->error.code, u"extension_request_failed"_s);
+
+        // 2. IPC extensions-invoke surfaces auth_expired and needs_sign_in identically via notice().
+        QSignalSpy noticeSpy(host, &ExtensionHost::notice);
+        QVERIFY(host->handleIpc(u"extensions-invoke"_s,
+            {{u"id"_s, extId}, {u"action"_s, u"probe"_s}, {u"input"_s, QJsonObject{{u"code"_s, u"auth_expired"_s}}}}).value(u"ok"_s).toBool());
+        QTRY_COMPARE(noticeSpy.count(), 1);
+        QCOMPARE(noticeSpy.at(0).at(0).toString(), expectedUiText);
+
+        // 3. ExtensionCatalogueView surfaces auth_expired identically to needs_sign_in, and catalogue
+        //    actions (invokeCatalogueAction & invokeDirectCatalogueAction) surface both the same way.
+        ExtensionStatus extStatus;
+        for (const auto &st : host->extensions()) {
+            if (st.id == extId) { extStatus = st; break; }
+        }
+        ExtensionCatalogueView view(desktop.client(), nullptr);
+        view.open(extStatus, extStatus.destinations.first());
+        QTRY_VERIFY([&] {
+            for (auto *tbl : view.findChildren<CatalogueTrackTable *>()) {
+                if (tbl->rowCount() == 1) return true;
+            }
+            return false;
+        }());
+
+        // Trigger catalogue search -> returns auth_expired -> UI status matches needs_sign_in copy.
+        auto *searchEdit = view.findChild<QLineEdit *>();
+        QVERIFY(searchEdit != nullptr);
+        searchEdit->setText(u"trigger-expired"_s);
+        QTest::keyClick(searchEdit, Qt::Key_Return);
+        QTRY_VERIFY([&] {
+            for (auto *lbl : view.findChildren<QLabel *>()) {
+                if (lbl->text() == expectedUiText) return true;
+            }
+            return false;
+        }());
+
+        // Check invokeCatalogueAction and invokeDirectCatalogueAction directly on a live route.
+        const QUuid routeId = QUuid::createUuid();
+        std::optional<ExtensionCatalogue::Update> pageUpdate;
+        const auto conn = QObject::connect(host, &ExtensionHost::catalogueUpdated, &view,
+            [&](ExtensionCatalogue::Update u) { if (u.route == routeId) pageUpdate = std::move(u); });
+        host->openCatalogueRoute(routeId, 1, extId, u"library"_s);
+        QTRY_VERIFY(pageUpdate && pageUpdate->reply.ok());
+        QObject::disconnect(conn);
+        const auto session = pageUpdate->reply.value->session;
+        const Reference ref{u"example"_s, u"recording"_s, u"trk-1"_s};
+
+        std::optional<QJsonObject> catExpiredRes, catSignInRes, directExpiredRes;
+        host->invokeCatalogueAction({routeId, 1, false, session, 1, ref, 0}, {},
+            [&](QJsonObject r) { catExpiredRes = std::move(r); });
+        host->invokeCatalogueAction({routeId, 1, false, session, 2, ref, 0}, {},
+            [&](QJsonObject r) { catSignInRes = std::move(r); });
+        DirectActionSelection directSel;
+        directSel.route = routeId;
+        directSel.session = session;
+        directSel.serial = 1;
+        directSel.detail = false;
+        directSel.action = u"cat-expired"_s;
+        directSel.subjects = {ref};
+        host->invokeDirectCatalogueAction(directSel, [&](QJsonObject r) { directExpiredRes = std::move(r); });
+
+        QTRY_VERIFY(catExpiredRes && catSignInRes && directExpiredRes);
+        QCOMPARE(catExpiredRes->value(u"error"_s).toString(), expectedUiText);
+        QCOMPARE(catSignInRes->value(u"error"_s).toString(), expectedUiText);
+        QCOMPARE(directExpiredRes->value(u"error"_s).toString(), expectedUiText);
+        host->closeCatalogueRoute(routeId);
+    }
+
+    void catalogueBackfillMatchesConnectionAndItem()
+    {
+        QTemporaryDir stateRoot;
+        QVERIFY(stateRoot.isValid());
+        const QString extDir = stateRoot.filePath(u"data/extensions"_s);
+        QVERIFY(QDir().mkpath(extDir));
+        const QString extId = u"example.backfill"_s;
+        const QString scriptPath = stateRoot.filePath(u"backfill_iso_fixture.py"_s);
+        const QByteArray script = R"PY(#!/usr/bin/env python3
+import json, sys
+
+def emit(msg):
+    sys.stdout.write(json.dumps({"v": 1, **msg}, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+binding = {}
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw: continue
+    msg = json.loads(raw)
+    t = msg.get("type")
+    if t == "hello":
+        emit({"type": "hello", "protocol_version": 1,
+              "extension": {"id": "example.backfill", "version": "1.0"},
+              "capabilities": msg["granted"]})
+        emit({"type": "request", "id": 1, "method": "connections.open",
+              "params": {"account": "acct-B", "name": "Account B"}, "deadline_ms": 4000})
+    elif t == "reply" and msg.get("id") == 1:
+        binding = msg.get("result", {})
+        emit({"type": "notify", "name": "status",
+              "data": {**binding, "capability": "catalogue", "state": "ready"}})
+    elif t == "request" and msg.get("method") == "catalogue.detail":
+        ref = (msg.get("params") or {}).get("ref") or {}
+        item = {
+            "ref": ref,
+            "subject_kind": "recording",
+            "playable": True,
+            "like_status": "indifferent",
+            "fields": {"title": "Shared Song", "released": "2025", "duration_ms": 180000},
+            "artwork": {"ref": "cover-shared"},
+        }
+        emit({"type": "reply", "id": msg["id"], "result": {**binding, "item": item}})
+)PY";
+        QFile py(scriptPath);
+        QVERIFY(py.open(QIODevice::WriteOnly));
+        QCOMPARE(py.write(script), script.size());
+        py.close();
+        QVERIFY(QFile::setPermissions(scriptPath, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+
+        const QJsonObject manifest{
+            {u"manifest_version"_s, 1}, {u"id"_s, extId}, {u"name"_s, u"Backfill Isolation Fixture"_s},
+            {u"version"_s, u"1.0"_s}, {u"executable"_s, scriptPath},
+            {u"protocol_versions"_s, QJsonArray{1}},
+            {u"capabilities"_s, QJsonArray{u"connections"_s, u"catalogue"_s}},
+        };
+        QFile mf(QDir(extDir).filePath(extId + u".extension.json"_s));
+        QVERIFY(mf.open(QIODevice::WriteOnly));
+        const auto mbytes = QJsonDocument(manifest).toJson(QJsonDocument::Compact);
+        QCOMPARE(mf.write(mbytes), mbytes.size());
+        mf.close();
+
+        const QString oldRoot = qEnvironmentVariable("MUZAITEN_STATE_ROOT");
+        qputenv("MUZAITEN_STATE_ROOT", stateRoot.path().toUtf8());
+        const QScopeGuard restoreEnv([oldRoot] {
+            if (oldRoot.isEmpty()) qunsetenv("MUZAITEN_STATE_ROOT");
+            else qputenv("MUZAITEN_STATE_ROOT", oldRoot.toUtf8());
+        });
+
+        NavigationFixture desktop([] { return new RuntimeTest::InertPlayback; });
+        QVERIFY2(desktop.start(), qPrintable(desktop.startupError()));
+        AppCore &core = desktop.core();
+        auto *host = core.extensionHost();
+        QTRY_VERIFY(host->handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool());
+        QVERIFY(host->setEnabled(extId, true));
+        QVERIFY(host->handleIpc(u"extensions-connect"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
+        QString connB;
+        QTRY_VERIFY([&] {
+            for (const auto &st : host->extensions()) {
+                if (st.id != extId) continue;
+                for (const auto &c : st.connections) {
+                    if (!c.retired && c.connected) { connB = c.ref.id; break; }
+                }
+                if (connB.isEmpty()) return false;
+                return std::ranges::any_of(st.readiness, [](const auto &r) {
+                    return r.capability == u"catalogue"_s && r.state == ExtensionReadiness::State::Ready;
+                });
+            }
+            return false;
+        }());
+
+        const QString connA = u"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_s;
+        QVERIFY(connA != connB);
+        const QString sharedPath = MediaRef{extId, u"song-shared"_s}.toUri();
+
+        auto makeRow = [&](const QString &connId) {
+            Track t;
+            t.path = sharedPath;
+            t.title = u"Shared Song"_s;
+            t.extensionConnectionId = connId;
+            t.extensionLikeStatus = u"like"_s;
+            return t;
+        };
+
+        // Row 0 is pinned to connA, row 1 is pinned to active connB, row 2 is unpinned.
+        core.player()->resetQueue({makeRow(connA), makeRow(connB), makeRow(QString())});
+        core.scheduleExtensionQueueBackfill();
+
+        // Wait until connB row receives the catalogue backfill (date + indifferent like_status + artwork).
+        QTRY_COMPARE(core.player()->queue().at(1).date, u"2025"_s);
+        QCOMPARE(core.player()->queue().at(1).extensionConnectionId, connB);
+        QCOMPARE(core.player()->queue().at(1).extensionLikeStatus, u"indifferent"_s);
+        QCOMPARE(core.player()->queue().at(1).extensionArtworkRef, u"cover-shared"_s);
+
+        // connA row and unpinned row must NOT receive connB's like state, date, or connection ID.
+        QCOMPARE(core.player()->queue().at(0).extensionConnectionId, connA);
+        QCOMPARE(core.player()->queue().at(0).extensionLikeStatus, u"like"_s);
+        QVERIFY(core.player()->queue().at(0).date.isEmpty());
+        QCOMPARE(core.player()->queue().at(2).extensionConnectionId, QString());
+        QCOMPARE(core.player()->queue().at(2).extensionLikeStatus, u"like"_s);
+        QVERIFY(core.player()->queue().at(2).date.isEmpty());
     }
 };
 

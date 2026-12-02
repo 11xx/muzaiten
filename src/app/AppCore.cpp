@@ -6104,16 +6104,17 @@ void AppCore::rememberExtensionArtworkSha256(const QString &extensionId, const Q
         }
     }
     if (m_player) {
-        QHash<QString, Track> updates;
+        QHash<QPair<QString, QString>, Track> updatesByKey;
         const auto &queue = m_player->queue();
         for (const Track &t : queue) {
             if (!t.path.startsWith(uriPrefix)) continue;
             if (t.extensionArtworkRef != artworkRef || t.extensionArtworkSha256 == sha256Hex) continue;
             Track patch;
             patch.path = t.path;
+            patch.extensionConnectionId = t.extensionConnectionId;
             patch.extensionArtworkRef = artworkRef;
             patch.extensionArtworkSha256 = sha256Hex;
-            updates.insert(t.path, patch);
+            updatesByKey.insert({t.extensionConnectionId, t.path}, std::move(patch));
             auto &entry = m_extensionTrackMetaCache[t.path];
             if (entry.artworkRef.isEmpty()) entry.artworkRef = artworkRef;
             if (entry.artworkRef == artworkRef && entry.artworkSha256 != sha256Hex) {
@@ -6131,8 +6132,15 @@ void AppCore::rememberExtensionArtworkSha256(const QString &extensionId, const Q
                 }
             }
         }
-        if (!updates.isEmpty() && m_player->mergeExtensionTrackMetadata(updates) && m_queueSession) {
-            m_queueSession->scheduleQueueStateSave();
+        if (!updatesByKey.isEmpty()) {
+            QVector<Track> updates;
+            updates.reserve(updatesByKey.size());
+            for (auto it = updatesByKey.begin(); it != updatesByKey.end(); ++it) {
+                updates.append(std::move(it.value()));
+            }
+            if (m_player->mergeExtensionTrackMetadata(updates) && m_queueSession) {
+                m_queueSession->scheduleQueueStateSave();
+            }
         }
     }
     if (cacheChanged) {
@@ -6305,10 +6313,13 @@ void AppCore::pumpExtensionQueueBackfill()
         if (!needsDate && !needsArt && !needsArtist) continue;
         const auto ref = MediaRef::fromUri(t.path);
         if (!ref || ref->extensionId.isEmpty() || ref->item.isEmpty()) continue;
-        if (!readyConnections.contains(ref->extensionId)) continue;
+        const auto readyIt = readyConnections.constFind(ref->extensionId);
+        if (readyIt == readyConnections.cend()) continue;
+        const QString &activeConnId = readyIt.value().id;
+        if (t.extensionConnectionId != activeConnId) continue;
 
         if (ref->extensionId == QLatin1String("org.muzaiten.ytm")) {
-            const QString attemptKey = QStringLiteral("rec|") + t.path;
+            const QString attemptKey = QStringLiteral("rec|") + activeConnId + QLatin1Char('|') + t.path;
             if (m_extensionBackfillAttempted.contains(attemptKey)) continue;
             const qsizetype itemBytes = ref->item.toUtf8().size() + (ytmBatchIds.isEmpty() ? 0 : 1);
             if (!ytmBatchIds.contains(ref->item) && ytmBatchIds.size() < 38
@@ -6322,17 +6333,18 @@ void AppCore::pumpExtensionQueueBackfill()
 
         const QString service = ref->extensionId;
         if (!t.extensionAlbumKey.isEmpty()) {
-            const QString attemptKey = QStringLiteral("alb|") + ref->extensionId + QLatin1Char('|') + t.extensionAlbumKey;
+            const QString attemptKey = QStringLiteral("alb|") + ref->extensionId + QLatin1Char('|')
+                + activeConnId + QLatin1Char('|') + t.extensionAlbumKey;
             if (!m_extensionBackfillAttempted.contains(attemptKey)) {
-                chosen = PendingBackfillJob{ref->extensionId, service, t.extensionAlbumKey, {}, t.path};
+                chosen = PendingBackfillJob{ref->extensionId, activeConnId, service, t.extensionAlbumKey, {}, t.path};
                 m_extensionBackfillAttempted.insert(attemptKey);
                 break;
             }
         }
         if (!chosen) {
-            const QString attemptKey = QStringLiteral("rec|") + t.path;
+            const QString attemptKey = QStringLiteral("rec|") + activeConnId + QLatin1Char('|') + t.path;
             if (!m_extensionBackfillAttempted.contains(attemptKey)) {
-                chosen = PendingBackfillJob{ref->extensionId, service, {}, ref->item, t.path};
+                chosen = PendingBackfillJob{ref->extensionId, activeConnId, service, {}, ref->item, t.path};
             }
         }
     }
@@ -6342,6 +6354,7 @@ void AppCore::pumpExtensionQueueBackfill()
         }
         chosen = PendingBackfillJob{
             QStringLiteral("org.muzaiten.ytm"),
+            readyConnections.value(QStringLiteral("org.muzaiten.ytm")).id,
             QStringLiteral("ytm"),
             {},
             QStringLiteral("batch:") + ytmBatchIds.join(QLatin1Char(',')),
@@ -6350,7 +6363,7 @@ void AppCore::pumpExtensionQueueBackfill()
     } else if (!chosen) {
         return;
     } else if (chosen->albumKey.isEmpty()) {
-        m_extensionBackfillAttempted.insert(QStringLiteral("rec|") + chosen->trackPath);
+        m_extensionBackfillAttempted.insert(QStringLiteral("rec|") + chosen->connectionId + QLatin1Char('|') + chosen->trackPath);
     }
     if (m_extensionBackfillAttempted.size() > 8000) {
         m_extensionBackfillAttempted.clear();
@@ -6399,7 +6412,7 @@ void AppCore::pumpExtensionQueueBackfill()
                         }
                     }
                 }
-                QHash<QString, Track> updates;
+                QHash<QPair<QString, QString>, Track> updatesByKey;
                 const auto collectItem = [&](const ExtensionCatalogue::Item &item) {
                     if (item.kind != SubjectKind::Recording && item.kind != SubjectKind::Track) return;
                     if (item.source.ref.key.startsWith(QLatin1String("batch:"))) return;
@@ -6443,13 +6456,18 @@ void AppCore::pumpExtensionQueueBackfill()
                         t.extensionArtworkHeight = releaseArtH;
                     }
                     guard->rememberExtensionTrackMetadata(t);
-                    updates.insert(uri, std::move(t));
+                    updatesByKey.insert({connId, uri}, std::move(t));
                 };
                 if (const auto *root = std::get_if<ExtensionCatalogue::Item>(&res.content)) {
                     collectItem(*root);
                 }
                 for (const auto &child : res.detailItems) {
                     collectItem(child);
+                }
+                QVector<Track> updates;
+                updates.reserve(updatesByKey.size());
+                for (auto it = updatesByKey.begin(); it != updatesByKey.end(); ++it) {
+                    updates.append(std::move(it.value()));
                 }
                 if (!updates.isEmpty() && guard->m_player && guard->m_player->mergeExtensionTrackMetadata(updates)) {
                     for (const Track &u : updates) {
@@ -6713,6 +6731,26 @@ void AppCore::requestMoreDynamicQueueTracks()
                     nextCursor = {};
                 }
             }
+            constexpr int maxConsecutiveEmptyFinitePages = 8;
+            bool continueEmptyFinitePage = false;
+            ExtensionCatalogue::Cursor expectedNextCursor;
+            if (!live.isDynamic) {
+                if (!tracks.isEmpty()) {
+                    live.consecutiveEmptyPages = 0;
+                } else if (!nextCursor.isNull()) {
+                    ++live.consecutiveEmptyPages;
+                    if (live.consecutiveEmptyPages >= maxConsecutiveEmptyFinitePages) {
+                        qWarning().nospace()
+                            << "Stopping finite queue continuation for " << extId
+                            << " after " << live.consecutiveEmptyPages
+                            << " consecutive empty pages";
+                        nextCursor = {};
+                    } else {
+                        continueEmptyFinitePage = true;
+                        expectedNextCursor = nextCursor;
+                    }
+                }
+            }
             live.nextCursor = nextCursor;
             if (nextCursor.isNull()) {
                 guard->clearDynamicQueueContinuation();
@@ -6725,6 +6763,14 @@ void AppCore::requestMoreDynamicQueueTracks()
                 guard->m_player->appendTracks(tracks);
                 guard->m_queueSession->setPlaylistMirrorSuppressed(false);
                 guard->scheduleExtensionQueueBackfill();
+            }
+            if (continueEmptyFinitePage) {
+                QMetaObject::invokeMethod(guard, [guard, expectedNextCursor]() {
+                    if (!guard || guard->m_shutdownStarted || !guard->m_dynamicQueueContinuation) return;
+                    if (guard->m_dynamicQueueContinuation->isDynamic) return;
+                    if (guard->m_dynamicQueueContinuation->nextCursor != expectedNextCursor) return;
+                    guard->requestMoreDynamicQueueTracks();
+                }, Qt::QueuedConnection);
             }
         });
 }

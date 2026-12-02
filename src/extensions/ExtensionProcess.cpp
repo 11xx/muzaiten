@@ -42,7 +42,8 @@ QString requestError(const QString &method, const QJsonObject &error, const std:
         || method == "playlists.apply_diff"_L1 || method == "track.feedback"_L1;
     const bool radio = method == "radio.start"_L1 || method == "radio.next"_L1 || method == "radio.tune"_L1;
     const bool accounts = method == "accounts.list"_L1 || method == "accounts.switch"_L1;
-    if (resource || mediaOrLease || playlistWrite || radio || accounts
+    const bool actions = method == "actions.invoke"_L1;
+    if (resource || mediaOrLease || playlistWrite || radio || accounts || actions
         || method == "catalogue.page"_L1 || method == "catalogue.search"_L1 || method == "catalogue.detail"_L1) {
         if ((error.contains(QStringLiteral("connection")) || error.contains(QStringLiteral("generation")))
             && ExtensionConnectionRef::read(error) != scope) return QStringLiteral("stale_connection");
@@ -55,7 +56,8 @@ QString requestError(const QString &method, const QJsonObject &error, const std:
         if (radio && (code == "radio_unavailable"_L1 || code == "unknown_session"_L1
                       || code == "invalid_chip"_L1)) return code;
         for (const auto &known : {QStringLiteral("unknown_item"), QStringLiteral("stale_cursor"),
-                 QStringLiteral("stale_connection"), QStringLiteral("needs_sign_in"), QStringLiteral("upstream_unavailable"),
+                 QStringLiteral("stale_connection"), QStringLiteral("needs_sign_in"), QStringLiteral("auth_expired"),
+                 QStringLiteral("upstream_unavailable"),
                  QStringLiteral("storage_unavailable"), QStringLiteral("unavailable"), QStringLiteral("canceled"),
                  QStringLiteral("capability_denied"), QStringLiteral("busy"), QStringLiteral("unknown_destination")})
             if (code == known) return known;
@@ -225,7 +227,10 @@ void ExtensionProcess::finish(qint64 id, Async::Status status, QJsonObject value
             && pending.method == QStringLiteral("media.resolve")
             && m_manifest.status.granted.contains(QStringLiteral("lease")))
             releaseAbandonedMedia(pending.params, value);
-        result.error = {std::move(code), QStringLiteral("Extension request did not complete")};
+        const QString message = (code == QStringLiteral("needs_sign_in") || code == QStringLiteral("auth_expired"))
+            ? QStringLiteral("Sign-in required. Open Accounts and activity to connect or sign in.")
+            : QStringLiteral("Extension request did not complete");
+        result.error = {std::move(code), message};
     }
     if (pending.done) pending.done(std::move(result));
 }

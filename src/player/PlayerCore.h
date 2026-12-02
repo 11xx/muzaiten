@@ -207,7 +207,7 @@ public:
     void clearAll();
     void collapsePlayNext();
     void patchTracksFromMetadata(const QVector<Track> &tracks);
-    bool mergeExtensionTrackMetadata(const QHash<QString, Track> &updates);
+    bool mergeExtensionTrackMetadata(const QVector<Track> &updates);
     void markTracksMissing(const QStringList &paths);
     void markTracksPresent(const QStringList &paths);
     void updateTrackRating(const QString &path, int rating0To100, bool hasUserRating, bool useFileFallback = true);
@@ -371,6 +371,7 @@ private:
     void startResolvedTrack(Track track, PlayableSource source, bool notifyScrobbler,
                             bool startPaused, const PlaybackStartPlan &plan, bool stagedStart = false,
                             const PlaybackSessionEvent *durableStart = nullptr);
+    bool applyResolvedSourceMetadata(const PlayableSource &source);
     void admitResolvedTrack(Track track, PlayableSource source, bool notifyScrobbler,
                             bool startPaused, bool stagedStart, quint64 generation);
     void cancelMediaResolution();

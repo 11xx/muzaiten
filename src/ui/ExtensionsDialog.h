@@ -73,7 +73,7 @@ private:
     QCheckBox *m_keepSessionCheck = nullptr;
     QPushButton *m_updateBtn = nullptr;
     QString m_updateBannerExtensionId;
-    bool m_updateBannerHadSession = false;
+    bool m_updateBannerKeepSession = true;
     QLabel *m_detailAccount = nullptr;
     QLabel *m_detailCaps = nullptr;
     QLabel *m_detailActivityLabel = nullptr;

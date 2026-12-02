@@ -79,6 +79,14 @@ QString v1FixturePath()
         : override;
 }
 
+QString secretsFixturePath()
+{
+    const QString override = qEnvironmentVariable("MUZAITEN_SECRETS_FIXTURE");
+    return override.isEmpty()
+        ? QFileInfo(QDir(QCoreApplication::applicationDirPath()).filePath(u"../../tests/fixtures/extension_secrets_fixture.py"_s)).canonicalFilePath()
+        : override;
+}
+
 class FakeBackend final : public PlaybackBackend {
 public:
     explicit FakeBackend(QObject *parent = nullptr) : PlaybackBackend(parent) {}
@@ -2690,15 +2698,216 @@ void ExtensionLeasesReportingTest::listenTrackerUpdateDurationShortensThreshold(
 
 void ExtensionLeasesReportingTest::coldStartScopedWaitsForSecrets()
 {
-    const QString id = u"example.coldsecrets"_s;
-    HostFixture fx;
-    QVERIFY(fx.dir.isValid());
+    const QString secretsExe = secretsFixturePath();
+    QVERIFY2(QFileInfo(secretsExe).isExecutable(), qPrintable(secretsExe));
 
-    const QString exe = fx.dir.filePath(u"bin/cold_secrets.py"_s);
-    const QByteArray script = R"PY(#!/usr/bin/env python3
-import json, os, sys, wave
+    // Part A: Extension-owned readiness in the offline secrets fixture (ExtensionProcess direct):
+    // holds incoming connection-scoped requests while post-open secrets.get is in flight,
+    // honours cancel and deadline_ms, flushes on success, and fails held requests immediately
+    // with the concrete error when secrets.get fails.
+    {
+        QTemporaryDir procDir;
+        QVERIFY(procDir.isValid());
+        ExtensionManifest manifest;
+        manifest.valid = true;
+        manifest.status.id = u"example.secretsdirect"_s;
+        manifest.status.version = u"1.0"_s;
+        manifest.status.executable = secretsExe;
+        manifest.arguments = {manifest.status.id, manifest.status.version, u"--bootstrap-slot"_s, u"credential"_s};
+        manifest.status.capabilities = {u"connections"_s, u"actions"_s, u"media.resolve"_s};
+        manifest.status.availableOptional = {u"secrets"_s};
+        manifest.status.granted = {u"connections"_s, u"actions"_s, u"media.resolve"_s, u"secrets"_s};
+        manifest.secretSlots = {u"credential"_s};
+
+        ExtensionProcess process(manifest, procDir.filePath(u"data"_s),
+                                 procDir.filePath(u"state"_s), procDir.filePath(u"cache"_s));
+        const QJsonObject boundRef{{u"connection"_s, u"00112233445566778899aabbccddeeff"_s}, {u"generation"_s, 1}};
+        ExtensionProcess::IncomingReply heldSecretReply;
+        bool openReplied = false;
+        process.requested = [&](QString method, QJsonObject, std::shared_ptr<ExtensionProcess::Incoming>,
+                                ExtensionProcess::IncomingReply reply) {
+            if (method == u"connections.open"_s) {
+                openReplied = true;
+                reply(boundRef, {});
+            } else if (method == u"secrets.get"_s) {
+                heldSecretReply = std::move(reply);
+            } else {
+                reply({}, u"unknown_method"_s);
+            }
+        };
+        QVERIFY(process.start());
+        QVERIFY(QTest::qWaitFor([&] { return openReplied && static_cast<bool>(heldSecretReply); }, 5000));
+
+        // While post-open secrets.get is held, send three connection-scoped requests:
+        // 1) canceled via cancel message, 2) expires on its own deadline_ms, 3) succeeds once secrets.get replies.
+        std::optional<Async::Result<QJsonObject>> canceledReply, expiredReply, okReply;
+        QJsonObject useSecretParams = boundRef;
+        useSecretParams.insert(u"action"_s, u"fixture"_s);
+        useSecretParams.insert(u"input"_s, QJsonObject{{u"op"_s, u"use-secret"_s}, {u"expect"_s, u"first"_s}});
+
+        QJsonObject mediaParams = boundRef;
+        mediaParams.insert(u"item"_s, u"track-exp"_s);
+        mediaParams.insert(u"purpose"_s, u"play"_s);
+
+        process.request(101, u"actions.invoke"_s, useSecretParams, 4000, [&](auto r) { canceledReply = std::move(r); });
+        process.request(102, u"media.resolve"_s, mediaParams, 120, [&](auto r) { expiredReply = std::move(r); });
+        process.request(103, u"actions.invoke"_s, useSecretParams, 4000, [&](auto r) { okReply = std::move(r); });
+
+        process.cancel(101);
+        QVERIFY(QTest::qWaitFor([&] { return canceledReply.has_value(); }, 5000));
+        QCOMPARE(canceledReply->status, Async::Status::Canceled);
+        QCOMPARE(canceledReply->error.code, u"canceled"_s);
+
+        QVERIFY(QTest::qWaitFor([&] { return expiredReply.has_value(); }, 5000));
+        QCOMPARE(expiredReply->status, Async::Status::Failed);
+        QCOMPARE(expiredReply->error.code, u"timeout"_s);
+        QVERIFY(!okReply.has_value());
+
+        // Deliver the loaded credential; the remaining held request must succeed immediately.
+        QJsonObject secretResult = boundRef;
+        secretResult.insert(u"value"_s, QStringLiteral("\ufeff synthetic-credential-fixture-first") + QChar::Null + QStringLiteral(" \U0001f642 "));
+        heldSecretReply(secretResult, {});
+        QVERIFY(QTest::qWaitFor([&] { return okReply.has_value(); }, 5000));
+        QVERIFY2(okReply->ok(), qPrintable(okReply->error.code));
+        QCOMPARE(okReply->value->value(u"text"_s).toString(), u"loaded"_s);
+
+        process.stop();
+        QVERIFY(QTest::qWaitFor([&] { return !process.running(); }, 5000));
+    }
+
+    // Part B: End-to-end ExtensionHost with the real offline secrets fixture (which publishes NO status
+    // notifications): host flushes queued media.resolve and actions.invoke immediately on connections.open
+    // reply; the fixture holds both until post-open secrets.get finishes and fails them at once on error.
+    {
+        const QString id = u"example.coldsecrets"_s;
+        HostFixture fx;
+        QVERIFY(fx.dir.isValid());
+
+        QJsonObject manifest{
+            {u"manifest_version"_s, 1}, {u"id"_s, id}, {u"name"_s, u"Cold Secrets Fixture"_s},
+            {u"version"_s, u"1.0"_s}, {u"executable"_s, secretsExe},
+            {u"args"_s, QJsonArray{id, u"1.0"_s, u"--bootstrap-slot"_s, u"credential"_s, u"--trace"_s, u"trace.jsonl"_s}},
+            {u"protocol_versions"_s, QJsonArray{1}},
+            {u"capabilities"_s, QJsonArray{u"connections"_s, u"actions"_s, u"media.resolve"_s}},
+            {u"optional_capabilities"_s, QJsonArray{u"secrets"_s}},
+            {u"secret_slots"_s, QJsonArray{u"credential"_s}},
+            {u"actions"_s, QJsonArray{QJsonObject{
+                {u"id"_s, u"fixture"_s}, {u"label"_s, u"Fixture"_s},
+                {u"placement"_s, u"extensions-menu"_s}, {u"input"_s, u"text"_s},
+            }}},
+        };
+        QFile mfile(QDir(fx.paths.manifestDirs.first()).filePath(id + u".extension.json"_s));
+        QVERIFY(mfile.open(QIODevice::WriteOnly));
+        const auto mbytes = QJsonDocument(manifest).toJson(QJsonDocument::Compact);
+        QCOMPARE(mfile.write(mbytes), mbytes.size());
+        mfile.close();
+
+        QVERIFY(fx.start());
+        QVERIFY(fx.host->selectSecretBackend(ExtensionSecretBackend::SessionMemory));
+        QVERIFY(fx.host->setEnabled(id, true, false, {u"secrets"_s}));
+        QVERIFY(fx.host->handleIpc(u"extensions-connect"_s, {{u"id"_s, id}}).value(u"ok"_s).toBool());
+        QVERIFY(QTest::qWaitFor([&] { return fx.activeConnection(id).has_value(); }, 5000));
+
+        // Launch 1: store a credential in SessionMemory so launch 2 loads it via post-open secrets.get.
+        std::optional<Async::Result<ActionResult>> putReply;
+        fx.host->invokeAction(id, u"fixture"_s, {{u"op"_s, u"put"_s}, {u"expect"_s, u"first"_s}},
+            [&](auto r) { putReply = std::move(r); });
+        QVERIFY(QTest::qWaitFor([&] { return putReply.has_value(); }, 5000));
+        QVERIFY(putReply->ok());
+        QCOMPARE(putReply->value->message, u"ok"_s);
+
+        // Stop cleanly while retaining saved connection and SessionMemory secret.
+        QVERIFY(fx.host->setEnabled(id, false));
+        QVERIFY(fx.host->setEnabled(id, true, false, {u"secrets"_s}));
+        QVERIFY(!fx.activeConnection(id).has_value());
+
+        // Launch 2: cold-start media.resolve AND actions.invoke both queue across connections.open,
+        // flush without any status notification, are held by the fixture during secrets.get, and succeed.
+        Track track = makeExtTrack(id, u"track-cold"_s, u"Cold Track"_s);
+        std::optional<Async::Result<PlayableSource>> resolved;
+        std::optional<Async::Result<ActionResult>> actionRes;
+        fx.host->resolver().resolve(track, ResolvePurpose::Play, QualityPolicy{},
+            [&](auto r) { resolved = std::move(r); });
+        fx.host->invokeAction(id, u"fixture"_s, {{u"op"_s, u"use-secret"_s}, {u"expect"_s, u"first"_s}},
+            [&](auto r) { actionRes = std::move(r); });
+        QVERIFY(QTest::qWaitFor([&] { return resolved.has_value() && actionRes.has_value(); }, 5000));
+        QVERIFY2(resolved->ok(), qPrintable(resolved->error.code + u": "_s + resolved->error.message));
+        QVERIFY2(actionRes->ok(), qPrintable(actionRes->error.code + u": "_s + actionRes->error.message));
+        QCOMPARE(actionRes->value->message, u"loaded"_s);
+
+        // Verify trace shows secrets.get succeeded before both requests ran, with zero status barrier.
+        const auto lines = readJsonl(QDir(fx.stateDir(id)).filePath(u"trace.jsonl"_s));
+        int openPos = -1, getPos = -1, resolvePos = -1, actionPos = -1;
+        for (int i = 0; i < lines.size(); ++i) {
+            const auto &obj = lines.at(i);
+            if (obj.value(u"launch"_s).toInt() != 2) continue;
+            const QString ev = obj.value(u"event"_s).toString();
+            if (ev == u"connections.open"_s) openPos = i;
+            else if (ev == u"secrets.get"_s) { QVERIFY(obj.value(u"ok"_s).toBool()); getPos = i; }
+            else if (ev == u"media.resolve"_s) { QVERIFY(obj.value(u"secrets_loaded"_s).toBool()); resolvePos = i; }
+            else if (ev == u"actions.invoke"_s) { QVERIFY(obj.value(u"secrets_loaded"_s).toBool()); actionPos = i; }
+        }
+        QVERIFY(openPos >= 0 && getPos > openPos && resolvePos > getPos && actionPos > getPos);
+
+        // Launch 3: delete the saved secret, cold-start again -> held requests fail at once with needs_sign_in.
+        std::optional<Async::Result<ActionResult>> delReply;
+        fx.host->invokeAction(id, u"fixture"_s, {{u"op"_s, u"delete"_s}}, [&](auto r) { delReply = std::move(r); });
+        QVERIFY(QTest::qWaitFor([&] { return delReply.has_value(); }, 5000));
+        QVERIFY(delReply->ok());
+
+        QVERIFY(fx.host->setEnabled(id, false));
+        QVERIFY(fx.host->setEnabled(id, true, false, {u"secrets"_s}));
+        resolved.reset();
+        actionRes.reset();
+        fx.host->resolver().resolve(track, ResolvePurpose::Play, QualityPolicy{},
+            [&](auto r) { resolved = std::move(r); });
+        fx.host->invokeAction(id, u"fixture"_s, {{u"op"_s, u"use-secret"_s}, {u"expect"_s, u"first"_s}},
+            [&](auto r) { actionRes = std::move(r); });
+        QVERIFY(QTest::qWaitFor([&] { return resolved.has_value() && actionRes.has_value(); }, 5000));
+        QVERIFY(!resolved->ok());
+        QCOMPARE(resolved->error.code, u"needs_sign_in"_s);
+        QVERIFY(!actionRes->ok());
+        QCOMPARE(actionRes->error.code, u"needs_sign_in"_s);
+
+        // Launch 4: Keyring backend with no Secret Service on private D-Bus -> fails at once with storage_unavailable.
+        QVERIFY(fx.host->selectSecretBackend(ExtensionSecretBackend::Keyring));
+        QVERIFY(fx.host->setEnabled(id, false));
+        QVERIFY(fx.host->setEnabled(id, true, false, {u"secrets"_s}));
+        resolved.reset();
+        actionRes.reset();
+        fx.host->resolver().resolve(track, ResolvePurpose::Play, QualityPolicy{},
+            [&](auto r) { resolved = std::move(r); });
+        fx.host->invokeAction(id, u"fixture"_s, {{u"op"_s, u"use-secret"_s}, {u"expect"_s, u"first"_s}},
+            [&](auto r) { actionRes = std::move(r); });
+        QVERIFY(QTest::qWaitFor([&] { return resolved.has_value() && actionRes.has_value(); }, 5000));
+        QVERIFY(!resolved->ok());
+        QCOMPARE(resolved->error.code, u"storage_unavailable"_s);
+        QVERIFY(!actionRes->ok());
+        QCOMPARE(actionRes->error.code, u"storage_unavailable"_s);
+        QVERIFY(fx.close());
+    }
+
+    // Part C: Every connection-scoped method (including actions.invoke) queues during cold start when a saved
+    // connection exists, and flushes on connections.open reply without any status notification or secrets grant.
+    {
+        const QString id = u"example.scopedall"_s;
+        HostFixture fx;
+        QVERIFY(fx.dir.isValid());
+
+        QTcpServer gate;
+        QVERIFY(gate.listen(QHostAddress::LocalHost, 0));
+        QPointer<QTcpSocket> client;
+        QObject::connect(&gate, &QTcpServer::newConnection, &gate, [&] {
+            if (client) client->deleteLater();
+            client = gate.nextPendingConnection();
+        });
+
+        const QString exe = fx.dir.filePath(u"bin/scoped_all.py"_s);
+        const QByteArray script = R"PY(#!/usr/bin/env python3
+import json, os, socket, sys, wave
 from pathlib import Path
 
+port = int(sys.argv[1])
 state_dir = Path(os.environ["MUZAITEN_EXTENSION_STATE_DIR"])
 data_dir = Path(os.environ["MUZAITEN_EXTENSION_DATA_DIR"])
 state_dir.mkdir(parents=True, exist_ok=True)
@@ -2708,29 +2917,16 @@ if not wav_path.exists():
     with wave.open(str(wav_path), "wb") as w:
         w.setnchannels(1); w.setsampwidth(2); w.setframerate(8000); w.writeframes(b"\0\0" * 400)
 
-trace_path = state_dir / "trace.jsonl"
-def trace(event):
-    with trace_path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(event) + "\n")
+log_path = state_dir / "requests.jsonl"
+launch_path = state_dir / "launch"
+launch = int(launch_path.read_text().strip()) + 1 if launch_path.exists() else 1
+launch_path.write_text(str(launch))
 
 def emit(msg):
     sys.stdout.write(json.dumps({"v": 1, **msg}, separators=(",", ":")) + "\n")
     sys.stdout.flush()
 
-launch_file = state_dir / "launches"
-launches = int(launch_file.read_text().strip()) + 1 if launch_file.exists() else 1
-launch_file.write_text(str(launches))
-
-seq = 0
-pending = {}
 binding = {}
-secrets_loaded = False
-def req(method, params, cb):
-    global seq
-    seq += 1
-    pending[seq] = cb
-    emit({"type": "request", "id": seq, "method": method, "params": params, "deadline_ms": 4000})
-
 for raw in sys.stdin:
     raw = raw.strip()
     if not raw: continue
@@ -2738,119 +2934,161 @@ for raw in sys.stdin:
     t = msg.get("type")
     if t == "hello":
         emit({"type": "hello", "protocol_version": 1,
-              "extension": {"id": "example.coldsecrets", "version": "1.0"},
+              "extension": {"id": "example.scopedall", "version": "1.0"},
               "capabilities": msg["granted"]})
-        def on_open(reply):
-            global binding
-            binding = reply.get("result", {})
-            trace({"launch": launches, "event": "connections.open"})
-            if launches == 1:
-                def on_put(_):
-                    global secrets_loaded
-                    secrets_loaded = True
-                    emit({"type": "notify", "name": "status",
-                          "data": {**binding, "capability": "media.resolve", "state": "ready"}})
-                req("secrets.put", {**binding, "slot": "session", "value": "synthetic-cookie"}, on_put)
-            else:
-                def on_get(sreply):
-                    global secrets_loaded
-                    val = sreply.get("result", {}).get("value", "")
-                    trace({"launch": launches, "event": "secrets.get", "ok": val == "synthetic-cookie"})
-                    secrets_loaded = (val == "synthetic-cookie")
-                    trace({"launch": launches, "event": "status"})
-                    emit({"type": "notify", "name": "status",
-                          "data": {**binding, "capability": "media.resolve", "state": "ready"}})
-                req("secrets.get", {**binding, "slot": "session"}, on_get)
-        req("connections.open", {"account": "acct-1", "name": "Synthetic"}, on_open)
-    elif t == "reply":
-        cb = pending.pop(msg.get("id"), None)
-        if cb: cb(msg)
-    elif t == "request" and msg.get("method") == "media.resolve":
-        trace({"launch": launches, "event": "media.resolve", "secrets_loaded": secrets_loaded})
-        if not secrets_loaded:
-            emit({"type": "reply", "id": msg["id"], "error": {"code": "needs_sign_in", "message": "not loaded"}})
-        else:
+        if launch >= 2:
+            sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+            sock.makefile("r").readline()
+            sock.close()
+        emit({"type": "request", "id": 1, "method": "connections.open",
+              "params": {"account": "acct-1", "name": "Synthetic"}, "deadline_ms": 4000})
+    elif t == "reply" and msg.get("id") == 1:
+        binding = msg.get("result", {})
+    elif t == "request":
+        method = msg["method"]
+        params = msg.get("params", {})
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"launch": launch, "method": method, "bound": bool(binding),
+                                 "has_scope": ("connection" in params and "generation" in params)}) + "\n")
+        if method == "actions.invoke":
+            emit({"type": "reply", "id": msg["id"], "result": {**binding, "kind": "message", "text": "ok"}})
+        elif method == "media.resolve":
             emit({"type": "reply", "id": msg["id"],
                   "result": {**binding,
                              "handle": {"url": wav_path.as_uri(), "expires_at_ms": 4102444800000,
                                         "report_context": {},
                                         "format": {"codec": "pcm", "sample_rate_hz": 8000, "bit_depth": 16, "channels": 1}}}})
+        elif method == "playlists.list":
+            emit({"type": "reply", "id": msg["id"], "result": {**binding, "playlists": [], "next": None}})
+        elif method == "playlists.read":
+            emit({"type": "reply", "id": msg["id"],
+                  "result": {**binding, "playlist_id": "pl-1", "title": "PL", "revision": "r1",
+                             "editable": True, "items": [], "next": None}})
+        elif method == "playlists.apply_diff":
+            emit({"type": "reply", "id": msg["id"], "result": {**binding, "playlist_id": "pl-1", "revision": "r2"}})
+        elif method == "track.feedback":
+            emit({"type": "reply", "id": msg["id"], "result": {**binding, "item": "t1", "feedback": "like"}})
+        elif method in ("radio.start", "radio.next", "radio.tune"):
+            emit({"type": "reply", "id": msg["id"], "result": {**binding, "session_id": "s1", "title": "R", "tracks": []}})
+        elif method == "accounts.list":
+            emit({"type": "reply", "id": msg["id"],
+                  "result": {**binding, "accounts": [{"id": "a1", "label": "Primary", "active": True}]}})
+        elif method == "accounts.switch":
+            emit({"type": "reply", "id": msg["id"], "result": {**binding, "account_label": "Primary"}})
+        else:
+            emit({"type": "reply", "id": msg["id"], "error": {"code": "unknown_method"}})
 )PY";
-    QFile pyFile(exe);
-    QVERIFY(pyFile.open(QIODevice::WriteOnly));
-    QCOMPARE(pyFile.write(script), script.size());
-    pyFile.close();
-    QVERIFY(QFile::setPermissions(exe, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        QFile pyFile(exe);
+        QVERIFY(pyFile.open(QIODevice::WriteOnly));
+        QCOMPARE(pyFile.write(script), script.size());
+        pyFile.close();
+        QVERIFY(QFile::setPermissions(exe, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
 
-    QJsonObject manifest{
-        {u"manifest_version"_s, 1}, {u"id"_s, id}, {u"name"_s, u"Cold Secrets Fixture"_s},
-        {u"version"_s, u"1.0"_s}, {u"executable"_s, exe},
-        {u"protocol_versions"_s, QJsonArray{1}},
-        {u"capabilities"_s, QJsonArray{u"connections"_s, u"media.resolve"_s}},
-        {u"optional_capabilities"_s, QJsonArray{u"secrets"_s}},
-        {u"secret_slots"_s, QJsonArray{u"session"_s}},
-    };
-    QFile mfile(QDir(fx.paths.manifestDirs.first()).filePath(id + u".extension.json"_s));
-    QVERIFY(mfile.open(QIODevice::WriteOnly));
-    QCOMPARE(mfile.write(QJsonDocument(manifest).toJson(QJsonDocument::Compact)),
-             QJsonDocument(manifest).toJson(QJsonDocument::Compact).size());
-    mfile.close();
+        QJsonObject manifest{
+            {u"manifest_version"_s, 1}, {u"id"_s, id}, {u"name"_s, u"Scoped All Fixture"_s},
+            {u"version"_s, u"1.0"_s}, {u"executable"_s, exe},
+            {u"args"_s, QJsonArray{QString::number(gate.serverPort())}},
+            {u"protocol_versions"_s, QJsonArray{1}},
+            {u"capabilities"_s, QJsonArray{u"connections"_s, u"actions"_s, u"media.resolve"_s, u"playlists.write"_s, u"radio"_s}},
+            {u"actions"_s, QJsonArray{QJsonObject{
+                {u"id"_s, u"ping"_s}, {u"label"_s, u"Ping"_s},
+                {u"placement"_s, u"extensions-menu"_s}, {u"input"_s, u"none"_s},
+            }}},
+        };
+        QFile mfile(QDir(fx.paths.manifestDirs.first()).filePath(id + u".extension.json"_s));
+        QVERIFY(mfile.open(QIODevice::WriteOnly));
+        const auto mbytes = QJsonDocument(manifest).toJson(QJsonDocument::Compact);
+        QCOMPARE(mfile.write(mbytes), mbytes.size());
+        mfile.close();
 
-    QVERIFY(fx.start());
-    QVERIFY(fx.host->selectSecretBackend(ExtensionSecretBackend::SessionMemory));
-    QVERIFY(fx.host->setEnabled(id, true, false, {u"secrets"_s}));
-    QVERIFY(fx.host->handleIpc(u"extensions-connect"_s, {{u"id"_s, id}}).value(u"ok"_s).toBool());
-    QVERIFY(QTest::qWaitFor([&] {
-        const auto st = fx.status(id);
-        if (!st) return false;
-        return std::ranges::any_of(st->readiness, [](const auto &r) {
-            return r.capability == u"media.resolve"_s && r.state == ExtensionReadiness::State::Ready;
-        });
-    }, 5000));
+        QVERIFY(fx.start());
+        QVERIFY(fx.host->setEnabled(id, true));
+        QVERIFY(fx.host->handleIpc(u"extensions-connect"_s, {{u"id"_s, id}}).value(u"ok"_s).toBool());
+        QVERIFY(QTest::qWaitFor([&] { return fx.activeConnection(id).has_value(); }, 5000));
 
-    // Stop the running helper cleanly while retaining its saved connection and SessionMemory secret.
-    QVERIFY(fx.host->setEnabled(id, false));
-    QVERIFY(fx.host->setEnabled(id, true, false, {u"secrets"_s}));
-    QVERIFY(!fx.activeConnection(id).has_value());
+        // Stop cleanly while keeping saved connection; on launch 2, helper pauses before connections.open.
+        QVERIFY(fx.host->setEnabled(id, false));
+        QVERIFY(fx.host->setEnabled(id, true));
+        QVERIFY(!fx.activeConnection(id).has_value());
 
-    // Cold-start media.resolve must queue across connections.open and flush only after secrets.get + readiness.
-    Track track = makeExtTrack(id, u"track-cold"_s, u"Cold Track"_s);
-    std::optional<Async::Result<PlayableSource>> resolved;
-    fx.host->resolver().resolve(track, ResolvePurpose::Play, QualityPolicy{},
-        [&](Async::Result<PlayableSource> r) { resolved = std::move(r); });
-    QVERIFY(QTest::qWaitFor([&] { return resolved.has_value(); }, 5000));
-    QVERIFY2(resolved->ok(), qPrintable(resolved->error.code + u": "_s + resolved->error.message));
+        int okCount = 0;
+        int doneCount = 0;
+        auto finish = [&](bool ok) { ++doneCount; if (ok) ++okCount; };
 
-    const auto lines = readJsonl(QDir(fx.stateDir(id)).filePath(u"trace.jsonl"_s));
-    QStringList launch2Events;
-    for (const auto &obj : lines) {
-        if (obj.value(u"launch"_s).toInt() != 2) continue;
-        launch2Events.append(obj.value(u"event"_s).toString());
-        if (obj.value(u"event"_s).toString() == u"secrets.get"_s) {
-            QVERIFY(obj.value(u"ok"_s).toBool());
+        fx.host->invokeAction(id, u"ping"_s, {}, [&](auto r) { finish(r.ok()); });
+        fx.host->resolver().resolve(makeExtTrack(id, u"t1"_s, u"T1"_s), ResolvePurpose::Play, QualityPolicy{},
+            [&](auto r) { finish(r.ok()); });
+        fx.host->listExtensionPlaylists(id, {}, [&](auto r) { finish(r.ok()); });
+        fx.host->readExtensionPlaylist(id, u"pl-1"_s, {}, [&](auto r) { finish(r.ok()); });
+        fx.host->applyExtensionPlaylistDiff(id, u"pl-1"_s, u"r1"_s, {}, [&](auto r) { finish(r.ok()); });
+        fx.host->sendTrackFeedback(id, u"t1"_s, u"like"_s, [&](auto r) { finish(r.ok()); });
+        ExtensionRadioSeed seed;
+        seed.kind = u"item"_s;
+        seed.id = u"t1"_s;
+        fx.host->startExtensionRadio(id, seed, {}, [&](auto r) { finish(r.ok()); });
+        fx.host->nextExtensionRadio(id, u"s1"_s, u"c1"_s, [&](auto r) { finish(r.ok()); });
+        fx.host->tuneExtensionRadio(id, u"s1"_s, u"chill"_s, [&](auto r) { finish(r.ok()); });
+        fx.host->listAccounts(id, [&](auto r) { finish(r.ok()); });
+        fx.host->switchAccount(id, u"a1"_s, u"Primary"_s, {}, [&](auto r) { finish(r.ok()); });
+
+        // Helper has completed hello and paused before connections.open; ZERO requests may have arrived yet.
+        QVERIFY(QTest::qWaitFor([&] { return client != nullptr; }, 5000));
+        QCOMPARE(doneCount, 0);
+        QVERIFY(readJsonl(QDir(fx.stateDir(id)).filePath(u"requests.jsonl"_s)).isEmpty());
+
+        // Release connections.open; all 11 connection-scoped methods flush with connection + generation.
+        client->write("open\n");
+        client->flush();
+        QVERIFY(QTest::qWaitFor([&] { return doneCount == 11; }, 5000));
+        QCOMPARE(okCount, 11);
+
+        const auto seen = readJsonl(QDir(fx.stateDir(id)).filePath(u"requests.jsonl"_s));
+        QCOMPARE(seen.size(), 11);
+        for (const auto &row : seen) {
+            QVERIFY2(row.value(u"bound"_s).toBool(), qPrintable(row.value(u"method"_s).toString()));
+            QVERIFY2(row.value(u"has_scope"_s).toBool(), qPrintable(row.value(u"method"_s).toString()));
         }
-        if (obj.value(u"event"_s).toString() == u"media.resolve"_s) {
-            QVERIFY(obj.value(u"secrets_loaded"_s).toBool());
-        }
+        QVERIFY(fx.close());
     }
-    QCOMPARE(launch2Events, (QStringList{u"connections.open"_s, u"secrets.get"_s, u"status"_s, u"media.resolve"_s}));
-    QVERIFY(fx.close());
 }
 
 void ExtensionLeasesReportingTest::coldStartQueuedRequestsKeepDeadlines()
 {
     const QString id = u"example.colddeadlines"_s;
+
+    QTcpServer gate;
+    QVERIFY(gate.listen(QHostAddress::LocalHost, 0));
+    QPointer<QTcpSocket> client;
+    QObject::connect(&gate, &QTcpServer::newConnection, &gate, [&] {
+        if (client) client->deleteLater();
+        client = gate.nextPendingConnection();
+    });
+
     HostFixture fx;
     QVERIFY(fx.dir.isValid());
+    qint64 fakeNowMs = 1'000'000;
+    fx.timing.maintenanceMs = 10;
+    fx.timing.monotonicClock = [&] { return fakeNowMs; };
 
     const QString exe = fx.dir.filePath(u"bin/cold_deadlines.py"_s);
     const QByteArray script = R"PY(#!/usr/bin/env python3
-import json, os, sys
+import json, os, socket, sys, wave
 from pathlib import Path
 
+port = int(sys.argv[1])
 state_dir = Path(os.environ["MUZAITEN_EXTENSION_STATE_DIR"])
+data_dir = Path(os.environ["MUZAITEN_EXTENSION_DATA_DIR"])
 state_dir.mkdir(parents=True, exist_ok=True)
+data_dir.mkdir(parents=True, exist_ok=True)
+wav_path = data_dir / "tone.wav"
+if not wav_path.exists():
+    with wave.open(str(wav_path), "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(8000); w.writeframes(b"\0\0" * 400)
+
 dl_path = state_dir / "deadlines.jsonl"
+launch_path = state_dir / "launch"
+launch = int(launch_path.read_text().strip()) + 1 if launch_path.exists() else 1
+launch_path.write_text(str(launch))
 
 def emit(msg):
     sys.stdout.write(json.dumps({"v": 1, **msg}, separators=(",", ":")) + "\n")
@@ -2874,24 +3112,45 @@ for raw in sys.stdin:
         emit({"type": "hello", "protocol_version": 1,
               "extension": {"id": "example.colddeadlines", "version": "1.0"},
               "capabilities": msg["granted"]})
+        cmd = "open"
+        if launch >= 2:
+            sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+            cmd = sock.makefile("r").readline().strip()
+            sock.close()
+        if cmd == "exit":
+            sys.exit(0)
         def on_open(reply):
             global binding
-            binding = reply.get("result", {})
-        req("connections.open", {"account": "acct-1", "name": "Synthetic"}, on_open)
+            if "result" in reply:
+                binding = reply["result"]
+        if cmd == "open-wrong":
+            req("connections.open", {"account": "acct-other", "name": "Other"}, on_open)
+        elif cmd == "open-invalid":
+            req("connections.open", {"account": "", "name": "Broken"}, on_open)
+        else:
+            req("connections.open", {"account": "acct-1", "name": "Synthetic"}, on_open)
     elif t == "reply":
         cb = pending.pop(msg.get("id"), None)
         if cb: cb(msg)
     elif t == "request":
         method = msg.get("method", "")
         with dl_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"method": method, "deadline_ms": msg.get("deadline_ms", 0)}) + "\n")
+            fh.write(json.dumps({"launch": launch, "method": method, "deadline_ms": msg.get("deadline_ms", 0)}) + "\n")
         if method == "playlists.read":
             emit({"type": "reply", "id": msg["id"],
                   "result": {**binding, "playlist_id": "pl-1", "title": "PL", "revision": "r1",
                              "editable": True, "items": [], "next": None}})
         elif method == "accounts.list":
             emit({"type": "reply", "id": msg["id"],
-                  "result": {**binding, "accounts": [{"id": "primary", "label": "Primary", "selected": True}]}})
+                  "result": {**binding, "accounts": [{"id": "primary", "label": "Primary", "active": True}]}})
+        elif method == "actions.invoke":
+            emit({"type": "reply", "id": msg["id"], "result": {**binding, "kind": "message", "text": "ok"}})
+        elif method == "media.resolve":
+            emit({"type": "reply", "id": msg["id"],
+                  "result": {**binding,
+                             "handle": {"url": wav_path.as_uri(), "expires_at_ms": 4102444800000,
+                                        "report_context": {},
+                                        "format": {"codec": "pcm", "sample_rate_hz": 8000, "bit_depth": 16, "channels": 1}}}})
         else:
             emit({"type": "reply", "id": msg["id"], "error": {"code": "unknown_method"}})
 )PY";
@@ -2904,13 +3163,18 @@ for raw in sys.stdin:
     QJsonObject manifest{
         {u"manifest_version"_s, 1}, {u"id"_s, id}, {u"name"_s, u"Cold Deadlines Fixture"_s},
         {u"version"_s, u"1.0"_s}, {u"executable"_s, exe},
+        {u"args"_s, QJsonArray{QString::number(gate.serverPort())}},
         {u"protocol_versions"_s, QJsonArray{1}},
-        {u"capabilities"_s, QJsonArray{u"connections"_s, u"playlists.write"_s}},
+        {u"capabilities"_s, QJsonArray{u"connections"_s, u"actions"_s, u"media.resolve"_s, u"playlists.write"_s}},
+        {u"actions"_s, QJsonArray{QJsonObject{
+            {u"id"_s, u"ping"_s}, {u"label"_s, u"Ping"_s},
+            {u"placement"_s, u"extensions-menu"_s}, {u"input"_s, u"none"_s},
+        }}},
     };
     QFile mfile(QDir(fx.paths.manifestDirs.first()).filePath(id + u".extension.json"_s));
     QVERIFY(mfile.open(QIODevice::WriteOnly));
-    QCOMPARE(mfile.write(QJsonDocument(manifest).toJson(QJsonDocument::Compact)),
-             QJsonDocument(manifest).toJson(QJsonDocument::Compact).size());
+    const auto mbytes = QJsonDocument(manifest).toJson(QJsonDocument::Compact);
+    QCOMPARE(mfile.write(mbytes), mbytes.size());
     mfile.close();
 
     QVERIFY(fx.start());
@@ -2918,30 +3182,170 @@ for raw in sys.stdin:
     QVERIFY(fx.host->handleIpc(u"extensions-connect"_s, {{u"id"_s, id}}).value(u"ok"_s).toBool());
     QVERIFY(QTest::qWaitFor([&] { return fx.activeConnection(id).has_value(); }, 5000));
 
-    // Stop cleanly while keeping the saved connection so the next calls enter pendingScoped.
-    QVERIFY(fx.host->setEnabled(id, false));
-    QVERIFY(fx.host->setEnabled(id, true, false, {}));
-    QVERIFY(!fx.activeConnection(id).has_value());
+    auto resetColdStart = [&] {
+        client = nullptr;
+        QVERIFY(fx.host->setEnabled(id, false));
+        QVERIFY(fx.host->setEnabled(id, true, false, {}));
+        QVERIFY(!fx.activeConnection(id).has_value());
+    };
 
+    // Part A: Controlled-clock deadline accounting + expiry while still queued.
+    // 1) Queue media.resolve (8s deadline) at t=1_000_000.
+    // 2) Advance clock by 4s and queue playlists.read (30s), accounts.list (15s), actions.invoke (30s).
+    // 3) Advance clock another 4.5s (total 8.5s for media.resolve, 4.5s for the rest):
+    //    - media.resolve MUST expire while still queued with "timeout" and NEVER be dispatched.
+    //    - Remaining three MUST dispatch with time spent queued deducted (neither clamped to 8s
+    //      nor restarted to full 30s/15s budgets).
+    resetColdStart();
+    std::optional<Async::Result<PlayableSource>> mediaReply;
     std::optional<Async::Result<ExtensionPlaylistDetail>> plReply;
     std::optional<Async::Result<QVector<ExtensionAccountEntry>>> acctReply;
+    std::optional<Async::Result<ActionResult>> actReply;
+
+    fx.host->resolver().resolve(makeExtTrack(id, u"t-exp"_s, u"Exp"_s), ResolvePurpose::Play, QualityPolicy{},
+        [&](auto r) { mediaReply = std::move(r); });
+    QVERIFY(QTest::qWaitFor([&] { return client != nullptr; }, 5000));
+
+    fakeNowMs += 4000;
     fx.host->readExtensionPlaylist(id, u"pl-1"_s, {}, [&](auto r) { plReply = std::move(r); });
     fx.host->listAccounts(id, [&](auto r) { acctReply = std::move(r); });
+    fx.host->invokeAction(id, u"ping"_s, {}, [&](auto r) { actReply = std::move(r); });
 
-    QVERIFY(QTest::qWaitFor([&] { return plReply.has_value() && acctReply.has_value(); }, 5000));
+    fakeNowMs += 4500;
+    QVERIFY(QTest::qWaitFor([&] { return mediaReply.has_value(); }, 5000));
+    QVERIFY(!mediaReply->ok());
+    QCOMPARE(mediaReply->error.code, u"timeout"_s);
+    QVERIFY(!plReply.has_value() && !acctReply.has_value() && !actReply.has_value());
+
+    client->write("open\n");
+    client->flush();
+    QVERIFY(QTest::qWaitFor([&] { return plReply.has_value() && acctReply.has_value() && actReply.has_value(); }, 5000));
     QVERIFY2(plReply->ok(), qPrintable(plReply->error.code));
     QVERIFY2(acctReply->ok(), qPrintable(acctReply->error.code));
+    QVERIFY2(actReply->ok(), qPrintable(actReply->error.code));
 
     QHash<QString, qint64> observed;
     for (const auto &obj : readJsonl(QDir(fx.stateDir(id)).filePath(u"deadlines.jsonl"_s))) {
+        if (obj.value(u"launch"_s).toInt() != 2) continue;
         observed.insert(obj.value(u"method"_s).toString(), obj.value(u"deadline_ms"_s).toInteger());
     }
-    // playlists.read has a 30s deadline and accounts.list has a 15s deadline; neither may clamp to 8s.
-    QVERIFY2(observed.value(u"playlists.read"_s) > 20000,
-             qPrintable(u"playlists.read deadline_ms=%1"_s.arg(observed.value(u"playlists.read"_s))));
-    QVERIFY2(observed.value(u"accounts.list"_s) > 10000,
-             qPrintable(u"accounts.list deadline_ms=%1"_s.arg(observed.value(u"accounts.list"_s))));
+    QVERIFY(!observed.contains(u"media.resolve"_s));
+    const qint64 plDl = observed.value(u"playlists.read"_s);
+    const qint64 acctDl = observed.value(u"accounts.list"_s);
+    const qint64 actDl = observed.value(u"actions.invoke"_s);
+    QVERIFY2(plDl > 20000 && plDl <= 26000, qPrintable(u"playlists.read deadline_ms=%1"_s.arg(plDl)));
+    QVERIFY2(acctDl > 8500 && acctDl <= 11000, qPrintable(u"accounts.list deadline_ms=%1"_s.arg(acctDl)));
+    QVERIFY2(actDl > 20000 && actDl <= 26000, qPrintable(u"actions.invoke deadline_ms=%1"_s.arg(actDl)));
+
+    // Part B: Failed connections.open (reopen account mismatch -> stale_connection) fails every queued request
+    // immediately with stale_connection rather than timeout.
+    resetColdStart();
+    plReply.reset();
+    actReply.reset();
+    fx.host->readExtensionPlaylist(id, u"pl-1"_s, {}, [&](auto r) { plReply = std::move(r); });
+    fx.host->invokeAction(id, u"ping"_s, {}, [&](auto r) { actReply = std::move(r); });
+    QVERIFY(QTest::qWaitFor([&] { return client != nullptr; }, 5000));
+    client->write("open-wrong\n");
+    client->flush();
+    QVERIFY(QTest::qWaitFor([&] { return plReply.has_value() && actReply.has_value(); }, 5000));
+    QVERIFY(!plReply->ok() && !actReply->ok());
+    QCOMPARE(plReply->error.code, u"stale_connection"_s);
+    QCOMPARE(actReply->error.code, u"stale_connection"_s);
+
+    // Part C: Synchronously rejected connections.open (invalid params -> invalid_connection) fails every queued
+    // request immediately with invalid_connection rather than timeout.
+    resetColdStart();
+    plReply.reset();
+    actReply.reset();
+    fx.host->readExtensionPlaylist(id, u"pl-1"_s, {}, [&](auto r) { plReply = std::move(r); });
+    fx.host->invokeAction(id, u"ping"_s, {}, [&](auto r) { actReply = std::move(r); });
+    QVERIFY(QTest::qWaitFor([&] { return client != nullptr; }, 5000));
+    client->write("open-invalid\n");
+    client->flush();
+    QVERIFY(QTest::qWaitFor([&] { return plReply.has_value() && actReply.has_value(); }, 5000));
+    QVERIFY(!plReply->ok() && !actReply->ok());
+    QCOMPARE(plReply->error.code, u"invalid_connection"_s);
+    QCOMPARE(actReply->error.code, u"invalid_connection"_s);
+
+    // Part D: Process exit before connections.open fails every queued request immediately with extension_unavailable.
+    resetColdStart();
+    plReply.reset();
+    actReply.reset();
+    fx.host->readExtensionPlaylist(id, u"pl-1"_s, {}, [&](auto r) { plReply = std::move(r); });
+    fx.host->invokeAction(id, u"ping"_s, {}, [&](auto r) { actReply = std::move(r); });
+    QVERIFY(QTest::qWaitFor([&] { return client != nullptr; }, 5000));
+    client->write("exit\n");
+    client->flush();
+    QVERIFY(QTest::qWaitFor([&] { return plReply.has_value() && actReply.has_value(); }, 5000));
+    QVERIFY(!plReply->ok() && !actReply->ok());
+    QCOMPARE(plReply->error.code, u"extension_unavailable"_s);
+    QCOMPARE(actReply->error.code, u"extension_unavailable"_s);
+
     QVERIFY(fx.close());
+
+    // Part E: Request already expired when flushPendingScoped runs (before maintenance tick fires)
+    // must fail with "timeout" without ever being dispatched to the helper.
+    {
+        HostFixture fxFlush;
+        QVERIFY(fxFlush.dir.isValid());
+        qint64 flushNowMs = 5'000'000;
+        fxFlush.timing.maintenanceMs = 60000;
+        fxFlush.timing.monotonicClock = [&] { return flushNowMs; };
+
+        const QString flushId = u"example.coldflush"_s;
+        const QString flushExe = fxFlush.dir.filePath(u"bin/cold_flush.py"_s);
+        QByteArray flushScript = script;
+        flushScript.replace("example.colddeadlines", "example.coldflush");
+        QFile fpy(flushExe);
+        QVERIFY(fpy.open(QIODevice::WriteOnly));
+        QCOMPARE(fpy.write(flushScript), flushScript.size());
+        fpy.close();
+        QVERIFY(QFile::setPermissions(flushExe, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+
+        QJsonObject fman = manifest;
+        fman.insert(u"id"_s, flushId);
+        fman.insert(u"executable"_s, flushExe);
+        QFile fmf(QDir(fxFlush.paths.manifestDirs.first()).filePath(flushId + u".extension.json"_s));
+        QVERIFY(fmf.open(QIODevice::WriteOnly));
+        const auto fbytes = QJsonDocument(fman).toJson(QJsonDocument::Compact);
+        QCOMPARE(fmf.write(fbytes), fbytes.size());
+        fmf.close();
+
+        QVERIFY(fxFlush.start());
+        QVERIFY(fxFlush.host->setEnabled(flushId, true));
+        QVERIFY(fxFlush.host->handleIpc(u"extensions-connect"_s, {{u"id"_s, flushId}}).value(u"ok"_s).toBool());
+        QVERIFY(QTest::qWaitFor([&] { return fxFlush.activeConnection(flushId).has_value(); }, 5000));
+
+        client = nullptr;
+        QVERIFY(fxFlush.host->setEnabled(flushId, false));
+        QVERIFY(fxFlush.host->setEnabled(flushId, true));
+        QVERIFY(!fxFlush.activeConnection(flushId).has_value());
+
+        std::optional<Async::Result<PlayableSource>> staleMedia;
+        std::optional<Async::Result<ActionResult>> liveAction;
+        fxFlush.host->resolver().resolve(makeExtTrack(flushId, u"t-stale"_s, u"Stale"_s), ResolvePurpose::Play,
+            QualityPolicy{}, [&](auto r) { staleMedia = std::move(r); });
+        QVERIFY(QTest::qWaitFor([&] { return client != nullptr; }, 5000));
+
+        flushNowMs += 9000; // Past media.resolve's 8s deadline, while maintenance timer is 60s away.
+        fxFlush.host->invokeAction(flushId, u"ping"_s, {}, [&](auto r) { liveAction = std::move(r); });
+        QVERIFY(!staleMedia.has_value());
+        client->write("open\n");
+        client->flush();
+        QVERIFY(QTest::qWaitFor([&] { return staleMedia.has_value() && liveAction.has_value(); }, 5000));
+        QVERIFY(!staleMedia->ok());
+        QCOMPARE(staleMedia->error.code, u"timeout"_s);
+        QVERIFY2(liveAction->ok(), qPrintable(liveAction->error.code));
+
+        QHash<QString, qint64> flushSeen;
+        for (const auto &obj : readJsonl(QDir(fxFlush.stateDir(flushId)).filePath(u"deadlines.jsonl"_s))) {
+            if (obj.value(u"launch"_s).toInt() != 2) continue;
+            flushSeen.insert(obj.value(u"method"_s).toString(), obj.value(u"deadline_ms"_s).toInteger());
+        }
+        QVERIFY(!flushSeen.contains(u"media.resolve"_s));
+        QVERIFY(flushSeen.contains(u"actions.invoke"_s));
+        QVERIFY(fxFlush.close());
+    }
 }
 
 QTEST_MAIN(ExtensionLeasesReportingTest)

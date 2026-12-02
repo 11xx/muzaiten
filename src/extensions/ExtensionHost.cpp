@@ -36,6 +36,7 @@
 #include <QStringDecoder>
 #include <QtConcurrentRun>
 #include <algorithm>
+#include <chrono>
 #include <limits>
 #include <map>
 #include <vector>
@@ -235,7 +236,6 @@ public:
         bool reopenRejected = false;
         std::shared_ptr<ExtensionProcess::Incoming> opening;
         std::shared_ptr<std::atomic_bool> secretBinding;
-        int secretGetsInFlight = 0;
         bool removing = false, allowAfterRemoval = false, waking = false, wakeFailed = false, updating = false;
         QString accountLabel, accountHandle;
         int activeWork = 0;
@@ -254,7 +254,6 @@ public:
             Async::RequestId id = 0;
             quint64 generation = 0;
             QString method;
-            QString capability;
             ExtensionConnectionRef connection;
             QJsonObject params;
             std::function<void(Async::Result<QJsonObject>)> done;
@@ -526,21 +525,12 @@ public:
     {
         if (entry.secretBinding) *entry.secretBinding = false;
         entry.secretBinding.reset();
-        entry.secretGetsInFlight = 0;
     }
-    static bool scopedRequestReady(const Entry &entry, const QString &capability)
+    qint64 monotonicNow() const
     {
-        if (!entry.binding || !entry.process || !entry.process->ready()) return false;
-        // Extensions holding the secrets grant load connection credentials after
-        // connections.open and publish connection-scoped readiness once loaded.
-        if (!entry.manifest.status.granted.contains(ExtensionSecrets::capability)) return true;
-        if (entry.secretGetsInFlight > 0) return false;
-        const bool requireSpecific = capability != QStringLiteral("connections");
-        return std::ranges::any_of(entry.manifest.status.readiness, [&](const ExtensionReadiness &ready) {
-            if (ready.connection != entry.binding) return false;
-            if (requireSpecific) return ready.capability == capability;
-            return ready.capability != ExtensionSignIn::capability;
-        });
+        if (timing.monotonicClock) return timing.monotonicClock();
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
     }
     static void clearLibraryCursors(Entry &entry)
     {
@@ -558,14 +548,15 @@ public:
                 if (done) done({id, 0, Async::Status::Failed, {}, {code, message}});
             });
         }
+        syncMaintenanceTimer();
     }
     void flushPendingScoped(Entry &entry)
     {
         if (entry.pendingScoped.isEmpty() || !entry.binding || !entry.process || !entry.process->ready()) return;
         auto queued = std::exchange(entry.pendingScoped, {});
-        QVector<Entry::PendingScopedRequest> deferred;
         const auto context = entry.binding->toJson();
-        const qint64 nowMs = now();
+        const qint64 scopedNowMs = monotonicNow();
+        const qint64 wallNowMs = now();
         for (auto &req : queued) {
             if (req.generation != entry.generation || req.connection.id != entry.binding->id) {
                 requests.remove(req.id);
@@ -575,11 +566,7 @@ public:
                 });
                 continue;
             }
-            if (!scopedRequestReady(entry, req.capability)) {
-                deferred.append(std::move(req));
-                continue;
-            }
-            const qint64 remaining = req.deadlineMs - nowMs;
+            const qint64 remaining = req.deadlineMs - scopedNowMs;
             if (remaining <= 0) {
                 requests.remove(req.id);
                 QTimer::singleShot(0, q, [id = req.id, done = std::move(req.done)]() mutable {
@@ -589,7 +576,7 @@ public:
                 continue;
             }
             for (auto it = context.begin(); it != context.end(); ++it) req.params.insert(it.key(), it.value());
-            entry.idleSince = nowMs;
+            entry.idleSince = wallNowMs;
             const auto reqId = req.id;
             const int timeoutMs = static_cast<int>(std::min<qint64>(remaining, std::numeric_limits<int>::max()));
             entry.process->request(reqId, req.method, req.params, timeoutMs,
@@ -598,9 +585,7 @@ public:
                     if (done) done(std::move(result));
                 });
         }
-        if (!deferred.isEmpty()) {
-            entry.pendingScoped.append(std::move(deferred));
-        }
+        syncMaintenanceTimer();
     }
     static bool reportable(const Entry *entry)
     {
@@ -905,54 +890,42 @@ public:
         if (!entry.secretBinding) entry.secretBinding = std::make_shared<std::atomic_bool>(true);
         const auto permit = entry.secretBinding;
         const auto id = entry.manifest.status.id;
-        const bool isGet = operation == ExtensionSecrets::Operation::Get;
-        if (isGet) ++entry.secretGetsInFlight;
         const QDeadlineTimer deadline(incoming->remainingMs(), Qt::PreciseTimer);
         secrets.request(id, entry.approval.fingerprint, ref->id, slot, operation, std::move(value), deadline,
             [incoming, permit] { return *permit && incoming->active(); },
-            [this, id, ref = *ref, generation, operation, isGet, incoming, permit, reply = std::move(reply)]
+            [this, id, ref = *ref, generation, operation, incoming, permit, reply = std::move(reply)]
             (ExtensionSecrets::Result result, QByteArrayView bytes) {
-                auto *current = find(id);
-                const bool sameBinding = current && *permit && currentSecretBinding(*current, generation, ref);
-                if (isGet && current && *permit && current->secretGetsInFlight > 0)
-                    --current->secretGetsInFlight;
-                if (!incoming->active()) {
-                    if (isGet && sameBinding) flushPendingScoped(*current);
-                    return;
-                }
-                if (!sameBinding) {
+                if (!incoming->active()) return;
+                const auto *current = find(id);
+                if (!current || !*permit || !currentSecretBinding(*current, generation, ref)) {
                     reply({}, QStringLiteral("stale_connection"));
                     return;
                 }
-                auto finish = [&](QJsonObject response, QString code) {
-                    reply(std::move(response), std::move(code));
-                    if (isGet) flushPendingScoped(*current);
-                };
                 using Result = ExtensionSecrets::Result;
                 switch (result) {
-                case Result::Missing: finish({}, QStringLiteral("secret_missing")); return;
-                case Result::Locked: finish({}, QStringLiteral("secret_locked")); return;
-                case Result::Denied: finish({}, QStringLiteral("secret_denied")); return;
-                case Result::ReadOnly: finish({}, QStringLiteral("storage_read_only")); return;
-                case Result::Damaged: finish({}, QStringLiteral("storage_damaged")); return;
-                case Result::Unsupported: finish({}, QStringLiteral("storage_unsupported")); return;
-                case Result::AuthenticationFailed: finish({}, QStringLiteral("secret_locked")); return;
+                case Result::Missing: reply({}, QStringLiteral("secret_missing")); return;
+                case Result::Locked: reply({}, QStringLiteral("secret_locked")); return;
+                case Result::Denied: reply({}, QStringLiteral("secret_denied")); return;
+                case Result::ReadOnly: reply({}, QStringLiteral("storage_read_only")); return;
+                case Result::Damaged: reply({}, QStringLiteral("storage_damaged")); return;
+                case Result::Unsupported: reply({}, QStringLiteral("storage_unsupported")); return;
+                case Result::AuthenticationFailed: reply({}, QStringLiteral("secret_locked")); return;
                 case Result::Unavailable:
                 case Result::WrongProfile:
                 case Result::InvalidPassphrase:
                 case Result::VolatileDestination:
-                case Result::Conflict: finish({}, QStringLiteral("storage_unavailable")); return;
-                case Result::Busy: finish({}, QStringLiteral("storage_busy")); return;
-                case Result::Cancelled: finish({}, QStringLiteral("canceled")); return;
+                case Result::Conflict: reply({}, QStringLiteral("storage_unavailable")); return;
+                case Result::Busy: reply({}, QStringLiteral("storage_busy")); return;
+                case Result::Cancelled: reply({}, QStringLiteral("canceled")); return;
                 case Result::Ok: break;
                 }
                 auto response = ref.toJson();
-                if (isGet) {
+                if (operation == ExtensionSecrets::Operation::Get) {
                     const auto text = secretText(bytes);
-                    if (!text) { finish({}, QStringLiteral("storage_unavailable")); return; }
+                    if (!text) { reply({}, QStringLiteral("storage_unavailable")); return; }
                     response.insert(QStringLiteral("value"), *text);
                 }
-                finish(std::move(response), {});
+                reply(std::move(response), {});
             });
     }
     bool libraryRequestBinding(const Entry &entry, quint64 generation, const QJsonObject &params,
@@ -1164,20 +1137,27 @@ public:
             return;
         }
         if (method != QStringLiteral("connections.open")) { reply({}, QStringLiteral("unknown_method")); return; }
+        const auto rejectOpen = [&](const QString &code) {
+            if (!entry->binding && !entry->opening) {
+                failPendingScoped(*entry, code, QStringLiteral("Extension connection could not be opened"));
+                failPendingTrackThumbs(id);
+            }
+            reply({}, code);
+        };
         if (!entry->manifest.status.granted.contains(QStringLiteral("connections"))) {
-            reply({}, QStringLiteral("capability_denied")); return;
+            rejectOpen(QStringLiteral("capability_denied")); return;
         }
-        if (!initialized || !backlogsLoaded) { reply({}, QStringLiteral("storage_unavailable")); return; }
-        if (entry->opening || entry->removing) { reply({}, QStringLiteral("connection_busy")); return; }
+        if (!initialized || !backlogsLoaded) { rejectOpen(QStringLiteral("storage_unavailable")); return; }
+        if (entry->opening || entry->removing) { rejectOpen(QStringLiteral("connection_busy")); return; }
         const auto account = params.value(QStringLiteral("account")).toString();
         const auto name = params.value(QStringLiteral("name")).toString();
         if (account.isEmpty() || account.toUtf8().size() > 512 || account.contains(QChar::Null)
             || name.isEmpty() || name.size() > 80 || name.contains(QChar::Null)) {
-            reply({}, QStringLiteral("invalid_connection")); return;
+            rejectOpen(QStringLiteral("invalid_connection")); return;
         }
         if ((params.contains(QStringLiteral("connection")) || params.contains(QStringLiteral("generation")))
             && (!entry->binding || ExtensionConnectionRef::read(params) != entry->binding)) {
-            reply({}, QStringLiteral("stale_connection")); return;
+            rejectOpen(QStringLiteral("stale_connection")); return;
         }
         entry->opening = incoming;
         clearLibraryCursors(*entry);
@@ -1197,6 +1177,7 @@ public:
             auto *updated = find(id);
             if (!updated) return;
             if (updated->opening == incoming) updated->opening.reset();
+            const bool sameGen = updated->generation == generation;
             if (code.isEmpty()) {
                 updated->connections = std::move(rows);
                 const auto *row = currentConnection(*updated);
@@ -1212,6 +1193,12 @@ public:
                     if (!pendingTrackThumbs.isEmpty()) {
                         QTimer::singleShot(0, q, [this] { pumpPendingTrackThumbnails(); });
                     }
+                } else if (sameGen && !updated->binding) {
+                    const QString failCode = !incoming->active()
+                        ? (incoming->remainingMs() <= 0 ? QStringLiteral("timeout") : QStringLiteral("canceled"))
+                        : QStringLiteral("stale_connection");
+                    failPendingScoped(*updated, failCode, QStringLiteral("Extension connection could not be opened"));
+                    failPendingTrackThumbs(id);
                 }
                 emit q->extensionsChanged();
             } else {
@@ -1219,8 +1206,10 @@ public:
                     updated->reopenRejected = true;
                     emit q->extensionsChanged();
                 }
-                failPendingScoped(*updated, code, QStringLiteral("Extension connection could not be opened"));
-                failPendingTrackThumbs(id);
+                if (sameGen) {
+                    failPendingScoped(*updated, code, QStringLiteral("Extension connection could not be opened"));
+                    failPendingTrackThumbs(id);
+                }
                 reply({}, code);
                 if (code == QStringLiteral("storage_unavailable"))
                     storageFailure(QStringLiteral("Extension connection could not be saved"));
@@ -1258,7 +1247,6 @@ public:
                     if (known.capability == cap && known.connection == ref) {
                         known = value;
                         serviceReadinessChanged(*entry, cap);
-                        if (scoped) flushPendingScoped(*entry);
                         if (cap == ExtensionSignIn::capability && !signInAvailable(*entry) && entry->signIn)
                             entry->signIn->end(ExtensionSignIn::State::Unavailable);
                         emit q->extensionsChanged();
@@ -1267,7 +1255,6 @@ public:
                 }
                 status.readiness.append(value);
                 serviceReadinessChanged(*entry, cap);
-                if (scoped) flushPendingScoped(*entry);
                 if (cap == ExtensionSignIn::capability && !signInAvailable(*entry) && entry->signIn)
                     entry->signIn->end(ExtensionSignIn::State::Unavailable);
             }
@@ -1344,6 +1331,7 @@ public:
         const auto *row = currentConnection(entry);
         if (!row || row->status.ref != ref || entry.opening || entry.removing || !initialized || shuttingDown) return false;
         entry.removing = true;
+        failPendingScoped(entry, QStringLiteral("stale_connection"), QStringLiteral("Extension connection was removed"));
         invalidateCatalogue(entry, u"stale_connection"_s);
         invalidateSecretBinding(entry);
         invalidateSignIn(entry);
@@ -1583,26 +1571,30 @@ public:
         const auto *storedConn = entry ? currentConnection(*entry) : nullptr;
         const bool hasStoredConn = storedConn && storedConn->fingerprint == entry->manifest.fingerprint;
         const bool media = method == QStringLiteral("media.resolve");
-        const bool connectionScopedFeature = media
+        const bool connectionRequiredFeature = media
             || capability == QStringLiteral("playlists.write")
             || capability == QStringLiteral("radio")
             || method == QStringLiteral("accounts.list")
             || method == QStringLiteral("accounts.switch");
-        const auto expectedId = media ? params.value(QStringLiteral("connection")).toString() : QString{};
+        const bool connectionScopedMethod = connectionRequiredFeature
+            || method == QStringLiteral("actions.invoke");
+        const auto expectedId = params.value(QStringLiteral("connection")).toString();
         const auto expectedBinding = entry && entry->binding ? entry->binding
             : hasStoredConn ? std::optional{storedConn->status.ref} : std::nullopt;
         const bool wrongAccount = !expectedId.isEmpty() && (!usesConnections || !expectedBinding
             || expectedBinding->id != expectedId);
-        const bool connectionReady = entry && scopedRequestReady(*entry, capability);
-        const bool deferForConnection = connectionScopedFeature
-            && usesConnections && entry && !connectionReady
-            && (entry->binding || hasStoredConn) && !entry->removing;
+        const bool reopenRejectedLive = entry && entry->reopenRejected && entry->process && entry->process->running();
+        const bool deferForConnection = connectionScopedMethod
+            && usesConnections && entry && !entry->binding && hasStoredConn && !entry->removing;
         if (wrongAccount || !entry || !entry->manifest.status.granted.contains(capability)
             || (entry->binding && (entry->opening || entry->removing))
-            || (connectionScopedFeature && usesConnections && !entry->binding && !hasStoredConn)
-            || !start(*entry, (deferForConnection && !entry->binding) ? expectedBinding : std::nullopt)) {
-            const QString code = wrongAccount ? QStringLiteral("stale_connection")
-                : (connectionScopedFeature && usesConnections && entry && !entry->binding && !hasStoredConn)
+            || (usesConnections && entry->removing && (connectionScopedMethod || hasStoredConn))
+            || (deferForConnection && reopenRejectedLive)
+            || (connectionRequiredFeature && usesConnections && !entry->binding && !hasStoredConn)
+            || !start(*entry, deferForConnection ? expectedBinding : std::nullopt)) {
+            const QString code = (wrongAccount || (deferForConnection && reopenRejectedLive))
+                ? QStringLiteral("stale_connection")
+                : (connectionRequiredFeature && usesConnections && entry && !entry->binding && !hasStoredConn)
                 ? QStringLiteral("needs_sign_in") : QStringLiteral("extension_unavailable");
             QTimer::singleShot(0, q, [requestId, code, done = std::move(done)]() mutable {
                 done({requestId, 0, Async::Status::Failed, {}, {code, QStringLiteral("Extension is unavailable or needs approval")}});
@@ -1620,7 +1612,8 @@ public:
                 : (method == QStringLiteral("accounts.list") || method == QStringLiteral("accounts.switch"))
                     ? 15000 : 8000;
         if (deferForConnection) {
-            entry->pendingScoped.append({requestId, entry->generation, method, capability, *expectedBinding, params, std::move(done), now() + requestDeadlineMs});
+            entry->pendingScoped.append({requestId, entry->generation, method, *expectedBinding, params,
+                                         std::move(done), monotonicNow() + requestDeadlineMs});
             syncMaintenanceTimer();
             return requestId;
         }
@@ -2612,8 +2605,9 @@ public:
         for (auto &[id, entry] : entries) {
             auto &status = entry.manifest.status;
             const qint64 nowMs = now();
+            const qint64 scopedNowMs = monotonicNow();
             for (qsizetype i = entry.pendingScoped.size() - 1; i >= 0; --i) {
-                if (nowMs < entry.pendingScoped[i].deadlineMs) continue;
+                if (scopedNowMs < entry.pendingScoped[i].deadlineMs) continue;
                 auto expired = std::move(entry.pendingScoped[i]);
                 entry.pendingScoped.removeAt(i);
                 requests.remove(expired.id);
@@ -2881,6 +2875,8 @@ bool ExtensionHost::setEnabled(const QString &id, bool enabled, bool acknowledge
         }
         d->clearBinding(*entry, QStringLiteral("connection_replaced"));
         entry->opening.reset();
+        entry->reopenOnly.reset();
+        entry->reopenRejected = false;
         entry->allowAfterRemoval = false;
         entry->blocked = false; entry->crashes.clear(); entry->retryAt = 0; entry->wakeFailed = false;
     } else {
@@ -3903,7 +3899,12 @@ void ExtensionHost::invokeCatalogueAction(ExtensionCatalogue::ActionSelection se
         [this, selection, binding, expected = checked->invocation->outcome, singlePlayable, reply](Async::Result<QJsonObject> result) {
             if (!checkedCatalogueAction(selection))
                 return reply({{u"error"_s, u"Catalogue action is stale or unavailable."_s}});
-            if (!result.ok()) return reply({{u"error"_s, u"Catalogue action did not complete."_s}});
+            if (!result.ok()) {
+                const QString msg = (result.error.code == u"needs_sign_in"_s || result.error.code == u"auth_expired"_s)
+                    ? u"Sign-in required. Open Accounts and activity to connect or sign in."_s
+                    : u"Catalogue action did not complete."_s;
+                return reply({{u"error"_s, msg}});
+            }
             const auto &response = *result.value;
             if (response.value(u"binding"_s).toObject() != binding || response.value(u"kind"_s) != expected)
                 return reply({{u"error"_s, u"Extension returned a mismatched catalogue action outcome."_s}});
@@ -4019,7 +4020,12 @@ void ExtensionHost::invokeDirectCatalogueAction(ExtensionCatalogue::DirectAction
         [this, selection, binding, expected = declared->catalogue->outcome, singlePlayable, reply](Async::Result<QJsonObject> result) {
             if (!resolveDirectCatalogueItems(selection))
                 return reply({{u"error"_s, u"Catalogue action is stale or unavailable."_s}});
-            if (!result.ok()) return reply({{u"error"_s, u"Catalogue action did not complete."_s}});
+            if (!result.ok()) {
+                const QString msg = (result.error.code == u"needs_sign_in"_s || result.error.code == u"auth_expired"_s)
+                    ? u"Sign-in required. Open Accounts and activity to connect or sign in."_s
+                    : u"Catalogue action did not complete."_s;
+                return reply({{u"error"_s, msg}});
+            }
             const auto &response = *result.value;
             if (response.value(u"binding"_s).toObject() != binding || response.value(u"kind"_s) != expected)
                 return reply({{u"error"_s, u"Extension returned a mismatched catalogue action outcome."_s}});
@@ -4281,6 +4287,8 @@ QJsonObject ExtensionHost::handleIpc(const QString &command, const QJsonObject &
         if (entry->process && entry->process->ready()
             && (entry->reopenRejected || (!entry->binding && !Impl::currentConnection(*entry)))) {
             // A helper that was refused after removal gets a new handshake.
+            d->failPendingScoped(*entry, QStringLiteral("extension_unavailable"),
+                                 QStringLiteral("Extension restarted for connection"));
             ++entry->generation;
             entry->process->stop();
             entry->process->deleteLater();

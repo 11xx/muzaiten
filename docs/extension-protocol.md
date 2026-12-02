@@ -170,11 +170,11 @@ Desktop queries wait for `ready` scoped to the bound connection.
 
 A null `next` ends pagination. An empty `items` array is a successful result.
 An unknown detail returns `unknown_item`. The host distinguishes
-`needs_sign_in`, `degraded`, `upstream_unavailable`, `storage_unavailable`,
-`unavailable`, request cancellation, stale context, malformed results and
-helper loss. An error can echo the connection and generation together. A
-wrong echo is stale. Only defined error codes can reach the native caller.
-The host supplies its own diagnostic wording.
+`needs_sign_in`, `auth_expired`, `degraded`, `upstream_unavailable`,
+`storage_unavailable`, `unavailable`, request cancellation, stale context,
+malformed results and helper loss. An error can echo the connection and
+generation together. A wrong echo is stale. Only defined error codes can reach
+the native caller. The host supplies its own diagnostic wording.
 
 An item has a `ref` of exactly `{service,item,key}`, a `subject_kind` and
 a `fields` object. The service and item use the draft-4 catalogue token
@@ -417,6 +417,27 @@ legacy result shapes. Explicit removal retires the ID and needs a user
 `connect` command before a new binding can open. Process exit leaves the
 current association disconnected and eligible to reopen.
 
+When a stopped helper has a saved connection and receives a connection-scoped
+request (including `media.resolve`, `actions.invoke`, `playlists.*`,
+`track.feedback`, `radio.*` and `accounts.*`), the host starts the helper with
+reopen restriction to that saved connection and queues those requests until its
+`connections.open` reply commits the live binding. Each queued request keeps
+its original deadline measured from when it was queued: an expired request
+fails with `timeout` without dispatch, a failed `connections.open` fails every
+queued request immediately with that error code, and process exit fails the
+queue with `extension_unavailable`. On its `connections.open` reply, the host
+flushes queued connection-scoped requests immediately with their remaining
+deadlines and does not wait for a `status` notification.
+
+The extension owns its per-connection readiness after `connections.open`. An
+extension that loads credentials for a connection holds incoming
+connection-scoped requests for that connection until its post-open
+`secrets.get` finishes, honours each held request's `deadline_ms` and any
+`cancel` message, and fails all held requests immediately with the concrete
+error (such as `needs_sign_in`, `auth_expired` or `storage_unavailable`) if the
+secret load fails. Extensions without the `secrets` grant handle flushed
+requests directly.
+
 With the `work.status` grant and a live binding, the helper can send:
 
 ```json
@@ -491,6 +512,14 @@ association.
 The host serializes storage operations in admission order, with at most 32
 queued or running across extensions and 256 slots in session memory. The
 normal per-helper limit and eight-second deadline include time spent queued.
+Because the host rejects `secrets.get` while `connections.open` is in flight
+and flushes queued connection-scoped requests on its own `connections.open`
+reply, an extension that loads credentials via `secrets.get` after
+`connections.open` must hold incoming connection-scoped requests for that
+connection until `secrets.get` completes. While holding requests, the extension
+honours each request's `deadline_ms` and `cancel`; if `secrets.get` fails, it
+fails all held requests immediately with the concrete error code (for example
+`needs_sign_in` or `storage_unavailable`).
 Cancellation, deadline, backend changes, disablement and binding changes
 prevent pending work from starting and suppress replies using stale
 credentials. A mutation already sent to Secret Service can finish in its

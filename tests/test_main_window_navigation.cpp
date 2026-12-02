@@ -4263,6 +4263,31 @@ for raw in sys.stdin:
             QCOMPARE(dialog.m_table->item(0, 0), item0);
             QCOMPARE(dialog.m_table->item(0, 1), item1);
             QCOMPARE(dialog.m_table->item(0, 2), item2);
+
+            // Opt-out must survive session eligibility disappearing and returning while the same banner stays open.
+            dialog.m_extensions[0].hasMigratableSession = false;
+            dialog.updateInspector();
+            QVERIFY(!dialog.m_updateBanner->isHidden());
+            QVERIFY(dialog.m_keepSessionCheck->isHidden());
+            QCOMPARE(dialog.m_updateBtn->text(), QStringLiteral("&Approve update"));
+
+            dialog.m_extensions[0].hasMigratableSession = true;
+            dialog.updateInspector();
+            QVERIFY(!dialog.m_updateBanner->isHidden());
+            QVERIFY(!dialog.m_keepSessionCheck->isHidden());
+            QVERIFY(!dialog.m_keepSessionCheck->isChecked());
+            QCOMPARE(dialog.m_updateBtn->text(), QStringLiteral("&Approve update"));
+
+            // Closing and reopening the banner resets the default back to keeping the session.
+            dialog.m_extensions[0].updateAvailable = false;
+            dialog.updateInspector();
+            QVERIFY(dialog.m_updateBanner->isHidden());
+
+            dialog.m_extensions[0].updateAvailable = true;
+            dialog.updateInspector();
+            QVERIFY(!dialog.m_updateBanner->isHidden());
+            QVERIFY(dialog.m_keepSessionCheck->isChecked());
+            QCOMPARE(dialog.m_updateBtn->text(), QStringLiteral("&Update and keep session"));
         }
     }
 

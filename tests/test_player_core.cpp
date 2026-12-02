@@ -3934,9 +3934,7 @@ void PlayerCoreTest::mergeExtensionTrackMetadataBackfillsDatesArtAndRatingsInPla
     upd2.extensionArtworkRef = QStringLiteral("art-123");
     upd2.extensionArtworkSha256 = QString(64, QLatin1Char('a'));
 
-    QHash<QString, Track> updates;
-    updates.insert(upd1.path, upd1);
-    updates.insert(upd2.path, upd2);
+    const QVector<Track> updates{upd1, upd2};
 
     QVERIFY(m_core->mergeExtensionTrackMetadata(updates));
     QCOMPARE(changedSpy.count(), 1);
@@ -4030,6 +4028,7 @@ void PlayerCoreTest::freshServiceLikeStateReplacesExisting()
 {
     struct LikeResolver final : MediaResolver {
         QString nextLikeStatus;
+        QString nextConnectionId = QStringLiteral("conn-B");
         int resolveCount = 0;
         Async::RequestId resolve(const Track &track, ResolvePurpose, Done done) override
         {
@@ -4038,7 +4037,7 @@ void PlayerCoreTest::freshServiceLikeStateReplacesExisting()
             src.url = QUrl(QStringLiteral("http://127.0.0.1:42422/stream/%1").arg(resolveCount));
             src.extensionId = QStringLiteral("example.ext");
             src.mediaPath = track.path;
-            src.connectionId = QStringLiteral("conn-1");
+            src.connectionId = track.extensionConnectionId.isEmpty() ? nextConnectionId : track.extensionConnectionId;
             src.queueOccurrenceId = track.queueOccurrenceId;
             src.lease.extensionId = src.extensionId;
             src.lease.leaseId = QStringLiteral("lease-%1").arg(resolveCount);
@@ -4051,76 +4050,152 @@ void PlayerCoreTest::freshServiceLikeStateReplacesExisting()
         }
         void cancel(Async::RequestId) override {}
         bool sourceIsCurrent(const PlayableSource &) const override { return true; }
+        Async::RequestId checkLease(const MediaLease &lease, CheckDone done) override
+        {
+            done({++resolveCount, 0, Async::Status::Ok, LeaseCheckResult{lease.expiresAtMs}, {}});
+            return resolveCount;
+        }
     };
 
     LikeResolver resolver;
     m_core->setMediaResolver(&resolver);
     const QScopeGuard detach([this] { m_core->setMediaResolver(nullptr); });
 
-    Track t;
-    t.path = MediaRef{QStringLiteral("example.ext"), QStringLiteral("item-like")}.toUri();
-    t.title = QStringLiteral("Like Track");
-    t.artistName = QStringLiteral("Artist");
-    t.extensionLikeStatus = QStringLiteral("like");
-    m_core->resetQueue({t});
+    const QString sharedPath = MediaRef{QStringLiteral("example.ext"), QStringLiteral("item-like")}.toUri();
+    auto makeRow = [&](const QString &connId, const QString &likeStatus) {
+        Track row;
+        row.path = sharedPath;
+        row.title = QStringLiteral("Like Track");
+        row.artistName = QStringLiteral("Artist");
+        row.extensionConnectionId = connId;
+        row.extensionLikeStatus = likeStatus;
+        return row;
+    };
+
+    // Queue the same extension URI under conn-A (row 0), conn-B (rows 1 & 2), and unpinned (row 3).
+    m_core->resetQueue({
+        makeRow(QStringLiteral("conn-A"), QStringLiteral("like")),
+        makeRow(QStringLiteral("conn-B"), QStringLiteral("like")),
+        makeRow(QStringLiteral("conn-B"), QStringLiteral("like")),
+        makeRow(QString(), QStringLiteral("like")),
+    });
 
     QSignalSpy rowsSpy(m_core.get(), &PlayerCore::queueTracksChanged);
     QSignalSpy backfillSpy(m_core.get(), &PlayerCore::extensionTrackMetadataBackfilled);
     QSignalSpy updatedSpy(m_core.get(), &PlayerCore::currentTrackUpdated);
 
-    // 1. Fresh indifferent observation from media.resolve replaces existing "like" on both currentTrack and queue.
+    // 1. Fresh indifferent observation from media.resolve on conn-B replaces conn-B rows only;
+    //    conn-A and unpinned occurrences stay untouched and never have their connection ID rewritten.
     resolver.nextLikeStatus = QStringLiteral("indifferent");
-    m_core->playAt(0);
+    m_core->playAt(1);
+    QCOMPARE(m_core->currentTrack().extensionConnectionId, QStringLiteral("conn-B"));
     QCOMPARE(m_core->currentTrack().extensionLikeStatus, QStringLiteral("indifferent"));
-    QCOMPARE(m_core->queue().at(0).extensionLikeStatus, QStringLiteral("indifferent"));
+    QCOMPARE(m_core->queue().at(1).extensionLikeStatus, QStringLiteral("indifferent"));
+    QCOMPARE(m_core->queue().at(2).extensionLikeStatus, QStringLiteral("indifferent"));
+    QCOMPARE(m_core->queue().at(0).extensionConnectionId, QStringLiteral("conn-A"));
+    QCOMPARE(m_core->queue().at(0).extensionLikeStatus, QStringLiteral("like"));
+    QCOMPARE(m_core->queue().at(3).extensionConnectionId, QString());
+    QCOMPARE(m_core->queue().at(3).extensionLikeStatus, QStringLiteral("like"));
     QVERIFY(rowsSpy.count() >= 1);
     QCOMPARE(backfillSpy.count(), 1);
 
-    // 2. mergeExtensionTrackMetadata replaces like state on any fresh observation (dislike -> indifferent -> like).
+    // 2. mergeExtensionTrackMetadata matches by (connection, item) and replaces like state on any fresh observation.
     rowsSpy.clear();
     updatedSpy.clear();
     Track dislikeUpdate;
-    dislikeUpdate.path = t.path;
+    dislikeUpdate.path = sharedPath;
+    dislikeUpdate.extensionConnectionId = QStringLiteral("conn-B");
     dislikeUpdate.extensionLikeStatus = QStringLiteral("dislike");
-    QVERIFY(m_core->mergeExtensionTrackMetadata({{t.path, dislikeUpdate}}));
-    QCOMPARE(m_core->queue().at(0).extensionLikeStatus, QStringLiteral("dislike"));
+    QVERIFY(m_core->mergeExtensionTrackMetadata({dislikeUpdate}));
+    QCOMPARE(m_core->queue().at(1).extensionLikeStatus, QStringLiteral("dislike"));
+    QCOMPARE(m_core->queue().at(2).extensionLikeStatus, QStringLiteral("dislike"));
     QCOMPARE(m_core->currentTrack().extensionLikeStatus, QStringLiteral("dislike"));
+    QCOMPARE(m_core->queue().at(0).extensionConnectionId, QStringLiteral("conn-A"));
+    QCOMPARE(m_core->queue().at(0).extensionLikeStatus, QStringLiteral("like"));
+    QCOMPARE(m_core->queue().at(3).extensionConnectionId, QString());
+    QCOMPARE(m_core->queue().at(3).extensionLikeStatus, QStringLiteral("like"));
     QCOMPARE(rowsSpy.count(), 1);
     QCOMPARE(updatedSpy.count(), 1);
 
     Track indifferentUpdate;
-    indifferentUpdate.path = t.path;
+    indifferentUpdate.path = sharedPath;
+    indifferentUpdate.extensionConnectionId = QStringLiteral("conn-B");
     indifferentUpdate.extensionLikeStatus = QStringLiteral("indifferent");
-    QVERIFY(m_core->mergeExtensionTrackMetadata({{t.path, indifferentUpdate}}));
-    QCOMPARE(m_core->queue().at(0).extensionLikeStatus, QStringLiteral("indifferent"));
+    QVERIFY(m_core->mergeExtensionTrackMetadata({indifferentUpdate}));
+    QCOMPARE(m_core->queue().at(1).extensionLikeStatus, QStringLiteral("indifferent"));
+    QCOMPARE(m_core->queue().at(2).extensionLikeStatus, QStringLiteral("indifferent"));
     QCOMPARE(m_core->currentTrack().extensionLikeStatus, QStringLiteral("indifferent"));
+    QCOMPARE(m_core->queue().at(0).extensionLikeStatus, QStringLiteral("like"));
 
     Track likeUpdate;
-    likeUpdate.path = t.path;
+    likeUpdate.path = sharedPath;
+    likeUpdate.extensionConnectionId = QStringLiteral("conn-B");
     likeUpdate.extensionLikeStatus = QStringLiteral("like");
-    QVERIFY(m_core->mergeExtensionTrackMetadata({{t.path, likeUpdate}}));
-    QCOMPARE(m_core->queue().at(0).extensionLikeStatus, QStringLiteral("like"));
+    QVERIFY(m_core->mergeExtensionTrackMetadata({likeUpdate}));
+    QCOMPARE(m_core->queue().at(1).extensionLikeStatus, QStringLiteral("like"));
+    QCOMPARE(m_core->queue().at(2).extensionLikeStatus, QStringLiteral("like"));
     QCOMPARE(m_core->currentTrack().extensionLikeStatus, QStringLiteral("like"));
 
     // 3. Partial patch without like_status (empty = unobserved) preserves existing observed state.
     Track artOnlyPatch;
-    artOnlyPatch.path = t.path;
+    artOnlyPatch.path = sharedPath;
+    artOnlyPatch.extensionConnectionId = QStringLiteral("conn-B");
     artOnlyPatch.extensionArtworkRef = QStringLiteral("art-ref-1");
-    QVERIFY(m_core->mergeExtensionTrackMetadata({{t.path, artOnlyPatch}}));
-    QCOMPARE(m_core->queue().at(0).extensionLikeStatus, QStringLiteral("like"));
+    QVERIFY(m_core->mergeExtensionTrackMetadata({artOnlyPatch}));
+    QCOMPARE(m_core->queue().at(1).extensionLikeStatus, QStringLiteral("like"));
     QCOMPARE(m_core->currentTrack().extensionLikeStatus, QStringLiteral("like"));
+    QVERIFY(m_core->queue().at(0).extensionArtworkRef.isEmpty());
 
-    // 4. Revalidate path (sibling caller of applySourceMetadata) also replaces like state and updates queue.
+    // 4. Revalidate path (sibling caller of applySourceMetadata) replaces like state on conn-B only.
     rowsSpy.clear();
     updatedSpy.clear();
     backfillSpy.clear();
-    resolver.nextLikeStatus = QStringLiteral("indifferent");
+    resolver.nextLikeStatus = QStringLiteral("dislike");
     emit m_backend->serviceSourceOpenBlocked(0, true);
-    QCOMPARE(m_core->currentTrack().extensionLikeStatus, QStringLiteral("indifferent"));
-    QCOMPARE(m_core->queue().at(0).extensionLikeStatus, QStringLiteral("indifferent"));
+    QCOMPARE(m_core->currentTrack().extensionLikeStatus, QStringLiteral("dislike"));
+    QCOMPARE(m_core->queue().at(1).extensionLikeStatus, QStringLiteral("dislike"));
+    QCOMPARE(m_core->queue().at(2).extensionLikeStatus, QStringLiteral("dislike"));
+    QCOMPARE(m_core->queue().at(0).extensionConnectionId, QStringLiteral("conn-A"));
+    QCOMPARE(m_core->queue().at(0).extensionLikeStatus, QStringLiteral("like"));
+    QCOMPARE(m_core->queue().at(3).extensionConnectionId, QString());
+    QCOMPARE(m_core->queue().at(3).extensionLikeStatus, QStringLiteral("like"));
     QCOMPARE(rowsSpy.count(), 1);
     QCOMPARE(updatedSpy.count(), 1);
     QCOMPARE(backfillSpy.count(), 1);
+
+    // 5. Gapless advance path (sibling caller of applySourceMetadata) also isolates conn-B from conn-A/unpinned.
+    resolver.nextLikeStatus = QStringLiteral("indifferent");
+    emit m_backend->aboutToNeedNext();
+    m_core->prepareNext();
+    emit m_backend->preparedTrackStarted();
+    QCOMPARE(m_core->queueIndex(), 2);
+    QCOMPARE(m_core->currentTrack().extensionConnectionId, QStringLiteral("conn-B"));
+    QCOMPARE(m_core->currentTrack().extensionLikeStatus, QStringLiteral("indifferent"));
+    QCOMPARE(m_core->queue().at(1).extensionLikeStatus, QStringLiteral("indifferent"));
+    QCOMPARE(m_core->queue().at(2).extensionLikeStatus, QStringLiteral("indifferent"));
+    QCOMPARE(m_core->queue().at(0).extensionConnectionId, QStringLiteral("conn-A"));
+    QCOMPARE(m_core->queue().at(0).extensionLikeStatus, QStringLiteral("like"));
+    QCOMPARE(m_core->queue().at(3).extensionConnectionId, QString());
+    QCOMPARE(m_core->queue().at(3).extensionLikeStatus, QStringLiteral("like"));
+
+    // 6. When conn-A is playing, a conn-B merge update must NOT overwrite currentTrack (conn-A).
+    resolver.nextLikeStatus = QStringLiteral("like");
+    m_core->playAt(0);
+    QCOMPARE(m_core->currentTrack().extensionConnectionId, QStringLiteral("conn-A"));
+    QCOMPARE(m_core->currentTrack().extensionLikeStatus, QStringLiteral("like"));
+    updatedSpy.clear();
+    Track connBDislike;
+    connBDislike.path = sharedPath;
+    connBDislike.extensionConnectionId = QStringLiteral("conn-B");
+    connBDislike.extensionLikeStatus = QStringLiteral("dislike");
+    QVERIFY(m_core->mergeExtensionTrackMetadata({connBDislike}));
+    QCOMPARE(m_core->queue().at(1).extensionLikeStatus, QStringLiteral("dislike"));
+    QCOMPARE(m_core->queue().at(2).extensionLikeStatus, QStringLiteral("dislike"));
+    QCOMPARE(m_core->queue().at(0).extensionConnectionId, QStringLiteral("conn-A"));
+    QCOMPARE(m_core->queue().at(0).extensionLikeStatus, QStringLiteral("like"));
+    QCOMPARE(m_core->currentTrack().extensionConnectionId, QStringLiteral("conn-A"));
+    QCOMPARE(m_core->currentTrack().extensionLikeStatus, QStringLiteral("like"));
+    QCOMPARE(updatedSpy.count(), 0);
 }
 
 QTEST_GUILESS_MAIN(PlayerCoreTest)

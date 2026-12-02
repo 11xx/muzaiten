@@ -30,9 +30,15 @@ Track queueOccurrence(Track track, const QVector<Track> &queue)
 
 bool applySourceMetadata(Track &track, const PlayableSource &source)
 {
+    if (!track.extensionConnectionId.isEmpty() && !source.connectionId.isEmpty()
+        && track.extensionConnectionId != source.connectionId) {
+        return false;
+    }
     bool metadataBackfilled = false;
     if (!source.listingId.isEmpty()) track.extensionListingId = source.listingId;
-    if (!source.connectionId.isEmpty()) track.extensionConnectionId = source.connectionId;
+    if (track.extensionConnectionId.isEmpty() && !source.connectionId.isEmpty()) {
+        track.extensionConnectionId = source.connectionId;
+    }
     if (!source.sourceAttribution.isEmpty()) track.sourceAttribution = source.sourceAttribution;
     if (!source.artwork.ref.isEmpty()) {
         track.extensionArtworkRef = source.artwork.ref;
@@ -409,18 +415,8 @@ void PlayerCore::revalidateAndResumeActive(qint64 resumePositionMs, bool playing
             guard->m_withdrawnServicePosition.reset();
             guard->m_activeSource = *result.value;
             guard->m_activeLeaseInvalidated = false;
-            const bool backfilled = applySourceMetadata(guard->m_currentTrack, guard->m_activeSource);
+            const bool backfilled = guard->applyResolvedSourceMetadata(guard->m_activeSource);
             if (backfilled && isExtensionMedia(guard->m_currentTrack.path)) {
-                QVector<int> updatedRows;
-                for (int i = 0; i < guard->m_queue.size(); ++i) {
-                    if (guard->m_queue[i].path == guard->m_currentTrack.path
-                        && applySourceMetadata(guard->m_queue[i], guard->m_activeSource)) {
-                        updatedRows.append(i);
-                    }
-                }
-                if (!updatedRows.isEmpty()) {
-                    emit guard->queueTracksChanged(updatedRows);
-                }
                 emit guard->currentTrackUpdated(guard->m_currentTrack);
                 emit guard->extensionTrackMetadataBackfilled(guard->m_currentTrack);
             }
@@ -871,6 +867,33 @@ void PlayerCore::admitResolvedTrack(Track track, PlayableSource source, bool not
     });
 }
 
+bool PlayerCore::applyResolvedSourceMetadata(const PlayableSource &source)
+{
+    const bool backfilled = applySourceMetadata(m_currentTrack, source);
+    if (!isExtensionMedia(m_currentTrack.path)) {
+        return backfilled;
+    }
+    QVector<int> updatedRows;
+    for (int i = 0; i < m_queue.size(); ++i) {
+        Track &row = m_queue[i];
+        if (row.path != m_currentTrack.path) continue;
+        const bool isActiveOccurrence = (i == m_queueIndex)
+            && (m_currentTrack.queueOccurrenceId.isEmpty()
+                || row.queueOccurrenceId == m_currentTrack.queueOccurrenceId);
+        const bool connectionMatches = isActiveOccurrence
+            ? (row.extensionConnectionId.isEmpty() || row.extensionConnectionId == source.connectionId)
+            : (row.extensionConnectionId == source.connectionId);
+        if (!connectionMatches) continue;
+        if (applySourceMetadata(row, source)) {
+            updatedRows.append(i);
+        }
+    }
+    if (!updatedRows.isEmpty()) {
+        emit queueTracksChanged(updatedRows);
+    }
+    return backfilled;
+}
+
 void PlayerCore::startResolvedTrack(Track track, PlayableSource source, bool notifyScrobbler,
                                    bool startPaused, const PlaybackStartPlan &plan, bool stagedStart,
                                    const PlaybackSessionEvent *durableStart)
@@ -882,18 +905,7 @@ void PlayerCore::startResolvedTrack(Track track, PlayableSource source, bool not
 
     m_pendingStagedStartPath.clear();
     m_currentTrack = std::move(track);
-    const bool backfilled = applySourceMetadata(m_currentTrack, source);
-    if (backfilled && isExtensionMedia(m_currentTrack.path)) {
-        QVector<int> updatedRows;
-        for (int i = 0; i < m_queue.size(); ++i) {
-            if (m_queue[i].path == m_currentTrack.path && applySourceMetadata(m_queue[i], source)) {
-                updatedRows.append(i);
-            }
-        }
-        if (!updatedRows.isEmpty()) {
-            emit queueTracksChanged(updatedRows);
-        }
-    }
+    const bool backfilled = applyResolvedSourceMetadata(source);
     // A staged silent start defers its session notification to Play.
     if (stagedStart) m_pendingStagedStartPath = m_currentTrack.path;
     m_activeSource = std::move(source);
@@ -1931,13 +1943,26 @@ void PlayerCore::patchTracksFromMetadata(const QVector<Track> &tracks)
     }
 }
 
-bool PlayerCore::mergeExtensionTrackMetadata(const QHash<QString, Track> &updates)
+bool PlayerCore::mergeExtensionTrackMetadata(const QVector<Track> &updates)
 {
-    if (updates.isEmpty() || m_queue.isEmpty()) {
+    if (updates.isEmpty() || (m_queue.isEmpty() && m_currentTrack.path.isEmpty())) {
+        return false;
+    }
+
+    QHash<QPair<QString, QString>, const Track *> byConnectionAndPath;
+    byConnectionAndPath.reserve(updates.size());
+    for (const Track &update : updates) {
+        if (!isExtensionMedia(update.path)) continue;
+        byConnectionAndPath.insert({update.extensionConnectionId, update.path}, &update);
+    }
+    if (byConnectionAndPath.isEmpty()) {
         return false;
     }
 
     const auto mergeOne = [](Track &dst, const Track &src) -> bool {
+        if (dst.extensionConnectionId != src.extensionConnectionId) {
+            return false;
+        }
         bool changed = false;
         if (dst.title.isEmpty() && !src.title.isEmpty()) {
             dst.title = src.title;
@@ -1981,10 +2006,6 @@ bool PlayerCore::mergeExtensionTrackMetadata(const QHash<QString, Track> &update
             dst.extensionListingId = src.extensionListingId;
             changed = true;
         }
-        if (dst.extensionConnectionId.isEmpty() && !src.extensionConnectionId.isEmpty()) {
-            dst.extensionConnectionId = src.extensionConnectionId;
-            changed = true;
-        }
         if (!src.extensionArtworkRef.isEmpty()
             && (dst.extensionArtworkRef.isEmpty()
                 || (dst.extensionArtworkSha256.isEmpty() && !src.extensionArtworkSha256.isEmpty()))) {
@@ -2009,26 +2030,21 @@ bool PlayerCore::mergeExtensionTrackMetadata(const QHash<QString, Track> &update
     };
 
     QVector<int> changedRows;
-    bool currentChanged = false;
     for (int row = 0; row < m_queue.size(); ++row) {
         Track &queuedTrack = m_queue[row];
         if (!isExtensionMedia(queuedTrack.path)) continue;
-        const auto it = updates.constFind(queuedTrack.path);
-        if (it == updates.cend()) continue;
-        if (mergeOne(queuedTrack, it.value())) {
+        const auto it = byConnectionAndPath.constFind({queuedTrack.extensionConnectionId, queuedTrack.path});
+        if (it == byConnectionAndPath.cend()) continue;
+        if (mergeOne(queuedTrack, *it.value())) {
             changedRows.push_back(row);
         }
-        if (m_queueIndex == row || (!m_currentTrack.path.isEmpty() && m_currentTrack.path == queuedTrack.path)) {
-            if (mergeOne(m_currentTrack, it.value())) {
-                currentChanged = true;
-            }
-        }
     }
-    if (!currentChanged && isExtensionMedia(m_currentTrack.path)) {
-        if (const auto it = updates.constFind(m_currentTrack.path); it != updates.cend()) {
-            if (mergeOne(m_currentTrack, it.value())) {
-                currentChanged = true;
-            }
+
+    bool currentChanged = false;
+    if (isExtensionMedia(m_currentTrack.path)) {
+        const auto it = byConnectionAndPath.constFind({m_currentTrack.extensionConnectionId, m_currentTrack.path});
+        if (it != byConnectionAndPath.cend() && mergeOne(m_currentTrack, *it.value())) {
+            currentChanged = true;
         }
     }
 
@@ -2216,7 +2232,9 @@ void PlayerCore::backfillCurrentTrackDuration(qint64 durationMs)
     const QString currentPath = m_currentTrack.path;
     QVector<int> updatedRows;
     for (int i = 0; i < m_queue.size(); ++i) {
-        if (m_queue[i].path == currentPath && m_queue[i].durationMs <= 0) {
+        if (m_queue[i].path == currentPath
+            && m_queue[i].extensionConnectionId == m_currentTrack.extensionConnectionId
+            && m_queue[i].durationMs <= 0) {
             m_queue[i].durationMs = durationMs;
             updatedRows.append(i);
         }
@@ -3409,18 +3427,7 @@ void PlayerCore::onPreparedTrackStarted()
     m_currentTrack = m_queue.at(m_queueIndex);
     m_activeSource = std::exchange(m_preparedSource, PlayableSource{});
     m_activeLeaseInvalidated = false;
-    const bool backfilled = applySourceMetadata(m_currentTrack, m_activeSource);
-    if (backfilled && isExtensionMedia(m_currentTrack.path)) {
-        QVector<int> updatedRows;
-        for (int i = 0; i < m_queue.size(); ++i) {
-            if (m_queue[i].path == m_currentTrack.path && applySourceMetadata(m_queue[i], m_activeSource)) {
-                updatedRows.append(i);
-            }
-        }
-        if (!updatedRows.isEmpty()) {
-            emit queueTracksChanged(updatedRows);
-        }
-    }
+    const bool backfilled = applyResolvedSourceMetadata(m_activeSource);
     m_sessionTracker->gapless(m_currentTrack, m_activeSource, ++m_playbackSessionGeneration);
     if (triggered) {
         m_pendingStagedStartPath = m_currentTrack.path;
