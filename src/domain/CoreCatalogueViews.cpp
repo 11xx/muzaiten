@@ -406,7 +406,6 @@ MetadataView CoreView::metadata(const AliasGroup &group, bool catalogueOnly,
             const auto id = textMember(body, "id");
             const auto at = ViewTime::read(member(body, "at"));
             auto source = observationSource(body);
-            if (catalogueOnly && std::get<CatalogueMetadataSource>(source).item.empty()) return;
             const auto [lineage, inserted] = lineages.try_emplace(source, lineages.size());
             if (inserted) {
                 const auto priority = metadataRanks.find(source);

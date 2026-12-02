@@ -3717,6 +3717,101 @@ for raw in sys.stdin:
         QCOMPARE(finalLog.at(1).value(u"item"_s).toString(), u"item-B"_s);
         QCOMPARE(finalLog.at(1).value(u"feedback"_s).toString(), u"like"_s);
     }
+
+    // E1-F9: CoreView::exactCatalogueMetadata (via CoreStore::localEdition) must read
+    // valid draft-4 catalogue-metadata/1 observations whose optional `item` is omitted.
+    void coreCatalogueViewsReadsItemlessCatalogueMetadata()
+    {
+        namespace domain = muzaiten::domain;
+        namespace md = muzaiten::musicdata;
+
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        const AppPaths::Profile profile{root.path(), root.filePath(u"data"_s), root.filePath(u"state"_s),
+            root.filePath(u"cache"_s), root.filePath(u"config"_s)};
+        const auto generation = domain::GenerationId::mint();
+        const auto historyPath = domain::HistoryPath::checked(profile, generation);
+        QVERIFY(historyPath.has_value());
+
+        std::optional<domain::CoreResult<void>> opened;
+        domain::DomainCoordinator owner(*historyPath, domain::DomainOpen::InitializePair,
+            [&](domain::CoreResult<void> result) { opened = std::move(result); });
+        QVERIFY(QTest::qWaitFor([&] { return opened.has_value(); }, 5000));
+        QVERIFY(*opened);
+        const auto closeOwner = qScopeGuard([&] {
+            bool closed = false;
+            owner.close([&] { closed = true; });
+            QVERIFY(QTest::qWaitFor([&] { return closed; }, 5000));
+        });
+
+        const auto storeBefore = domain::CoreStore::open(historyPath->corePath());
+        QVERIFY(storeBefore.has_value());
+        const auto install = storeBefore->installation();
+        QVERIFY(install.has_value());
+        const std::string origin = install->writerOrigin;
+
+        const std::string releaseId = md::TypeId::mint("release").format();
+        const std::string evidenceId = md::TypeId::mint("evidence").format();
+
+        auto releaseBody = md::Value{md::Value::Map{}};
+        md::setMember(releaseBody, "id", md::stringValue(releaseId));
+        md::setMember(releaseBody, "title", md::stringValue("Entity Fallback Title"));
+
+        auto fields = md::Value{md::Value::Map{}};
+        md::setMember(fields, "title", md::stringValue("Observed Itemless Title"));
+        md::setMember(fields, "released", md::stringValue("2024"));
+
+        auto value = md::Value{md::Value::Map{}};
+        md::setMember(value, "service", md::stringValue("example"));
+        md::setMember(value, "key", md::stringValue("rel-itemless-1"));
+        md::setMember(value, "fields", std::move(fields));
+
+        auto attribution = md::Value{md::Value::Map{}};
+        md::setMember(attribution, "scope", md::stringValue("public"));
+
+        auto evidenceBody = md::Value{md::Value::Map{}};
+        md::setMember(evidenceBody, "id", md::stringValue(evidenceId));
+        md::setMember(evidenceBody, "subject", md::stringValue(releaseId));
+        md::setMember(evidenceBody, "kind", md::stringValue("catalogue-metadata/1"));
+        md::setMember(evidenceBody, "origin", md::stringValue(origin));
+        md::setMember(evidenceBody, "at", md::Value{std::uint64_t{1000}});
+        md::setMember(evidenceBody, "method", md::stringValue("observed"));
+        md::setMember(evidenceBody, "attribution", std::move(attribution));
+        md::setMember(evidenceBody, "value", std::move(value));
+
+        domain::AdmitCatalogue batch;
+        batch.carrier = md::Carrier::Mhm;
+        batch.records = {
+            {md::RecordKind::Release, md::encodeRecord(releaseBody)},
+            {md::RecordKind::Evidence, md::encodeRecord(evidenceBody)},
+        };
+
+        std::optional<domain::CoreResult<domain::CoreCommandOutcome>> committed;
+        const auto submitted = owner.submit(nullptr, domain::CoreCommand{"s1-itemless-metadata", std::move(batch), {}},
+            [&](domain::CoreResult<domain::CoreCommandOutcome> result) { committed = std::move(result); });
+        QVERIFY(submitted.has_value());
+        QVERIFY(QTest::qWaitFor([&] { return committed.has_value(); }, 5000));
+        QVERIFY2(committed->has_value(), committed->has_value() ? "" : committed->error().detail.c_str());
+
+        const auto storeAfter = domain::CoreStore::open(historyPath->corePath());
+        QVERIFY(storeAfter.has_value());
+        const auto edition = storeAfter->localEdition(releaseId, {});
+        QVERIFY2(edition.has_value(), edition.has_value() ? "" : edition.error().detail.c_str());
+        QCOMPARE(edition->metadata.observations.size(), 1U);
+        const auto &obs = edition->metadata.observations.front();
+        QCOMPARE(obs.id, evidenceId);
+        const auto *catSource = std::get_if<domain::CatalogueMetadataSource>(&obs.source);
+        QVERIFY(catSource != nullptr);
+        QCOMPARE(catSource->service, std::string("example"));
+        QVERIFY(catSource->item.empty());
+        QCOMPARE(catSource->key, std::string("rel-itemless-1"));
+
+        const auto titleIt = std::ranges::find(edition->metadata.fields, std::string_view("title"),
+            &domain::MetadataField::name);
+        QVERIFY(titleIt != edition->metadata.fields.end());
+        QCOMPARE(titleIt->basis, domain::MetadataBasis::Observation);
+        QCOMPARE(md::asText(titleIt->value), std::string_view("Observed Itemless Title"));
+    }
 };
 
 int main(int argc, char **argv)
