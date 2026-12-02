@@ -1,5 +1,7 @@
 #include "NavigationFixture.h"
 #include "domain/PortableMatch.h"
+#include "ui/CatalogueTrackTable.h"
+#include "ui/ExtensionCatalogueView.h"
 #include "ui/PlaylistView.h"
 #include "db/Database.h"
 #include "domain/DomainCoordinator.h"
@@ -13,6 +15,7 @@
 
 #include <QComboBox>
 #include <QInputDialog>
+#include <QLabel>
 #include <QListWidget>
 #include <QMenu>
 #include <QShortcut>
@@ -2495,6 +2498,248 @@ private slots:
         const auto badDecoded = Wire::decode(badResp, query);
         QVERIFY(badDecoded.has_value());
         QCOMPARE(badDecoded->presentation.mode, Presentation::Mode::Fallback);
+    }
+
+    void likedSongsFiniteCollectionAndTotalCount()
+    {
+        // 1. Wire decode: catalogue.page accepts optional total_count on Browse pages.
+        const ExtensionConnectionRef wireConn{u"0123456789abcdef0123456789abcdef"_s, 1};
+        const Browse browseQuery{u"liked"_s, {}};
+        QJsonArray page1JsonItems;
+        for (int i = 1; i <= 5; ++i) {
+            page1JsonItems.append(QJsonObject{
+                {u"ref"_s, QJsonObject{{u"service"_s, u"example"_s}, {u"item"_s, u"recording"_s}, {u"key"_s, u"lik-%1"_s.arg(i)}}},
+                {u"subject_kind"_s, u"recording"_s},
+                {u"playable"_s, true},
+                {u"fields"_s, QJsonObject{{u"title"_s, u"Liked %1"_s.arg(i)}, {u"duration_ms"_s, 180000}}},
+            });
+        }
+        const QJsonObject wireResp{
+            {u"items"_s, page1JsonItems},
+            {u"next"_s, u"liked-offset:5"_s},
+            {u"total_count"_s, 8},
+        };
+        const auto wireDecoded = Wire::decode(wireResp, browseQuery);
+        QVERIFY(wireDecoded.has_value());
+        const auto *decodedPage = std::get_if<Page>(&wireDecoded->content);
+        QVERIFY(decodedPage != nullptr);
+        QCOMPARE(decodedPage->items.size(), 5);
+        QVERIFY(decodedPage->totalCount.has_value());
+        QCOMPARE(*decodedPage->totalCount, 8);
+
+        // 2. End-to-end offline fixture: Liked Songs shows total count, sets continuationDynamic=false,
+        //    pages lazily (not eager), and continues past page 1 with Autoplay OFF.
+        QTemporaryDir stateRoot;
+        QVERIFY(stateRoot.isValid());
+        const QString extDir = stateRoot.filePath(u"data/extensions"_s);
+        QVERIFY(QDir().mkpath(extDir));
+        const QString extId = u"example.likedfinite"_s;
+        const QString scriptPath = stateRoot.filePath(u"liked_finite_fixture.py"_s);
+        const QByteArray script = R"PY(#!/usr/bin/env python3
+import json, os, sys, wave
+from pathlib import Path
+
+data_dir = Path(os.environ["MUZAITEN_EXTENSION_DATA_DIR"])
+data_dir.mkdir(parents=True, exist_ok=True)
+wav_path = data_dir / "tone.wav"
+if not wav_path.exists():
+    with wave.open(str(wav_path), "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(8000); w.writeframes(b"\0\0" * 400)
+
+def emit(msg):
+    sys.stdout.write(json.dumps({"v": 1, **msg}, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+def make_track(key, title):
+    return {
+        "ref": {"service": "example", "item": "recording", "key": key},
+        "subject_kind": "recording",
+        "playable": True,
+        "fields": {"title": title, "duration_ms": 180000},
+    }
+
+binding = {}
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw: continue
+    msg = json.loads(raw)
+    t = msg.get("type")
+    if t == "hello":
+        emit({"type": "hello", "protocol_version": 1,
+              "extension": {"id": "example.likedfinite", "version": "1.0"},
+              "capabilities": msg["granted"]})
+        emit({"type": "request", "id": 1, "method": "connections.open",
+              "params": {"account": "acct-1", "name": "Synthetic"}, "deadline_ms": 4000})
+    elif t == "reply" and msg.get("id") == 1:
+        binding = msg.get("result", {})
+        for cap in ("catalogue", "media.resolve"):
+            emit({"type": "notify", "name": "status",
+                  "data": {**binding, "capability": cap, "state": "ready"}})
+    elif t == "request":
+        req_id = msg["id"]
+        method = msg.get("method", "")
+        params = msg.get("params") or {}
+        if method == "catalogue.page":
+            cursor = params.get("cursor")
+            if not cursor:
+                items = [make_track(f"lik-{i}", f"Liked {i}") for i in range(1, 6)]
+                pres = {"pm_version": 1, "components": [
+                    {"type": "heading", "text": "Liked Songs"},
+                    {"type": "list", "rows": [0, 1, 2, 3, 4]},
+                ]}
+                emit({"type": "reply", "id": req_id,
+                      "result": {**binding, "items": items, "next": "liked-offset:5",
+                                 "total_count": 8, "presentation": pres}})
+            elif cursor == "liked-offset:5":
+                items = [make_track(f"lik-{i}", f"Liked {i}") for i in range(6, 9)]
+                emit({"type": "reply", "id": req_id,
+                      "result": {**binding, "items": items, "next": None, "total_count": 8}})
+            else:
+                emit({"type": "reply", "id": req_id, "error": {"code": "stale_cursor"}})
+        elif method == "catalogue.detail":
+            cursor = params.get("cursor")
+            root = {
+                "ref": {"service": "example", "item": "playlist", "key": "RD_MIX_1"},
+                "subject_kind": "playlist",
+                "playable": False,
+                "fields": {"title": "Endless Mix"},
+            }
+            if not cursor:
+                items = [make_track(f"mix-{i}", f"Mix {i}") for i in range(1, 6)]
+                emit({"type": "reply", "id": req_id,
+                      "result": {**binding, "item": root, "items": items,
+                                 "next": "mix-page-2", "is_dynamic": True}})
+            else:
+                items = [make_track(f"mix-{i}", f"Mix {i}") for i in range(6, 9)]
+                emit({"type": "reply", "id": req_id,
+                      "result": {**binding, "item": root, "items": items,
+                                 "next": None, "is_dynamic": True}})
+        elif method == "media.resolve":
+            emit({"type": "reply", "id": req_id,
+                  "result": {**binding,
+                             "handle": {"url": wav_path.as_uri(), "expires_at_ms": 4102444800000,
+                                        "report_context": {},
+                                        "format": {"codec": "pcm", "sample_rate_hz": 8000, "bit_depth": 16, "channels": 1}}}})
+        else:
+            emit({"type": "reply", "id": req_id, "error": {"code": "unknown_method"}})
+)PY";
+        QFile py(scriptPath);
+        QVERIFY(py.open(QIODevice::WriteOnly));
+        QCOMPARE(py.write(script), script.size());
+        py.close();
+        QVERIFY(QFile::setPermissions(scriptPath, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+
+        const QJsonObject manifest{
+            {u"manifest_version"_s, 1}, {u"id"_s, extId}, {u"name"_s, u"Liked Finite Fixture"_s},
+            {u"version"_s, u"1.0"_s}, {u"executable"_s, scriptPath},
+            {u"protocol_versions"_s, QJsonArray{1}},
+            {u"capabilities"_s, QJsonArray{u"connections"_s, u"catalogue"_s, u"media.resolve"_s}},
+            {u"destinations"_s, QJsonArray{QJsonObject{{u"id"_s, u"liked"_s}, {u"label"_s, u"Liked Songs"_s}}}},
+        };
+        QFile mf(QDir(extDir).filePath(extId + u".extension.json"_s));
+        QVERIFY(mf.open(QIODevice::WriteOnly));
+        const auto mbytes = QJsonDocument(manifest).toJson(QJsonDocument::Compact);
+        QCOMPARE(mf.write(mbytes), mbytes.size());
+        mf.close();
+
+        const QString oldRoot = qEnvironmentVariable("MUZAITEN_STATE_ROOT");
+        qputenv("MUZAITEN_STATE_ROOT", stateRoot.path().toUtf8());
+        const QScopeGuard restoreEnv([oldRoot] {
+            if (oldRoot.isEmpty()) qunsetenv("MUZAITEN_STATE_ROOT");
+            else qputenv("MUZAITEN_STATE_ROOT", oldRoot.toUtf8());
+        });
+
+        NavigationFixture desktop([] { return new RuntimeTest::InertPlayback; });
+        QVERIFY2(desktop.start(), qPrintable(desktop.startupError()));
+        AppCore &core = desktop.core();
+        QTRY_VERIFY(core.extensionHost()->handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool());
+        QVERIFY(core.extensionHost()->setEnabled(extId, true));
+        QVERIFY(core.extensionHost()->handleIpc(u"extensions-connect"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
+        QTRY_VERIFY([&] {
+            for (const auto &st : core.extensionHost()->extensions()) {
+                if (st.id != extId) continue;
+                return std::ranges::any_of(st.readiness, [](const auto &r) {
+                    return r.capability == u"catalogue"_s && r.state == ExtensionReadiness::State::Ready;
+                });
+            }
+            return false;
+        }());
+
+        core.setQueueAutoplay(false);
+        QVERIFY(!desktop.client()->snapshot().queueAutoplay);
+
+        ExtensionStatus extStatus;
+        for (const auto &st : core.extensionHost()->extensions()) {
+            if (st.id == extId) { extStatus = st; break; }
+        }
+        QCOMPARE(extStatus.id, extId);
+        QVERIFY(!extStatus.destinations.isEmpty());
+
+        ExtensionCatalogueView view(desktop.client(), nullptr);
+        std::optional<DirectActionSelection> capturedSelection;
+        QObject::connect(&view, &ExtensionCatalogueView::directActionRequested, &view,
+            [&](const DirectActionSelection &sel, const QString &) {
+                capturedSelection = sel;
+                desktop.client()->post([sel](AppCore &c) {
+                    c.submitDirectCatalogueAction(sel, [](QJsonObject) {});
+                });
+            });
+        view.open(extStatus, extStatus.destinations.first());
+
+        // Verify Liked Songs total count shows ("Showing 5 of 8 tracks").
+        QTRY_VERIFY([&] {
+            for (auto *lbl : view.findChildren<QLabel *>()) {
+                if (lbl->text() == u"Showing 5 of 8 tracks"_s) return true;
+            }
+            return false;
+        }());
+
+        auto *trackTable = view.findChild<CatalogueTrackTable *>();
+        QVERIFY(trackTable != nullptr);
+        emit trackTable->rowActivated(0);
+
+        QTRY_VERIFY(capturedSelection.has_value());
+        QVERIFY(!capturedSelection->continuationDynamic);
+        QCOMPARE(capturedSelection->continuationDestination, u"liked"_s);
+
+        // Page 1 loads lazily (5 tracks, not eager 8), exposes Load more (not generated), and is playing.
+        QTRY_COMPARE(desktop.client()->snapshot().queue.tracks.size(), 5);
+        QTRY_COMPARE(desktop.client()->snapshot().state, PlaybackBackend::State::Playing);
+        QVERIFY(core.dynamicQueueHasMore());
+        QVERIFY(!core.dynamicQueueIsGenerated());
+
+        // Advance near end of page 1 (index 2 -> 5 - 1 - 2 == 2 <= 2) with Autoplay OFF:
+        // Liked Songs continuation MUST fetch page 2 even though Autoplay is OFF.
+        core.player()->playAt(2);
+        QTRY_COMPARE(desktop.client()->snapshot().queue.tracks.size(), 8);
+        QVERIFY(!core.dynamicQueueHasMore());
+
+        // Contrast: a dynamic mix (is_dynamic=true) must NOT continue when Autoplay is OFF.
+        QVERIFY(desktop.drain());
+        view.openItemDetail(extStatus, SubjectKind::Playlist, u"RD_MIX_1"_s, u"Endless Mix"_s);
+        QTRY_VERIFY([&] {
+            for (auto *tbl : view.findChildren<CatalogueTrackTable *>()) {
+                if (tbl != trackTable && tbl->rowCount() == 5) return true;
+            }
+            return false;
+        }());
+        CatalogueTrackTable *detailTable = nullptr;
+        for (auto *tbl : view.findChildren<CatalogueTrackTable *>()) {
+            if (tbl != trackTable && tbl->rowCount() == 5) { detailTable = tbl; break; }
+        }
+        QVERIFY(detailTable != nullptr);
+        capturedSelection.reset();
+        emit detailTable->rowActivated(0);
+        QTRY_VERIFY(capturedSelection.has_value());
+        QVERIFY(capturedSelection->continuationDynamic);
+        QTRY_COMPARE(desktop.client()->snapshot().queue.tracks.size(), 5);
+        QVERIFY(core.dynamicQueueHasMore());
+        QVERIFY(core.dynamicQueueIsGenerated());
+
+        core.player()->playAt(2);
+        QVERIFY(desktop.drain());
+        QCOMPARE(desktop.client()->snapshot().queue.tracks.size(), 5);
+        QVERIFY(core.dynamicQueueHasMore());
     }
 };
 

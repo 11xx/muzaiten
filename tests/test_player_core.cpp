@@ -293,6 +293,7 @@ private slots:
     void extensionStreamResolveBackfillsMetadataAndDoesNotEmitOnRatingEdits();
     void mergeExtensionTrackMetadataBackfillsDatesArtAndRatingsInPlace();
     void startResolvedTrackBackfillSurvivesQueueDetachAndSnapshotRelease();
+    void freshServiceLikeStateReplacesExisting();
 
 private:
     // A natural end as the backend reports it: the preloaded row takes over
@@ -4023,6 +4024,103 @@ void PlayerCoreTest::startResolvedTrackBackfillSurvivesQueueDetachAndSnapshotRel
     QCOMPARE(m_backend->sourceIdentities.last().first, t2.path);
     QCOMPARE(m_backend->sourceIdentities.last().second, QUrl(QStringLiteral("http://127.0.0.1:42421/stream/Track2")));
     QCOMPARE(m_backend->playedUrls.last(), QUrl(QStringLiteral("http://127.0.0.1:42421/stream/Track2")));
+}
+
+void PlayerCoreTest::freshServiceLikeStateReplacesExisting()
+{
+    struct LikeResolver final : MediaResolver {
+        QString nextLikeStatus;
+        int resolveCount = 0;
+        Async::RequestId resolve(const Track &track, ResolvePurpose, Done done) override
+        {
+            ++resolveCount;
+            PlayableSource src;
+            src.url = QUrl(QStringLiteral("http://127.0.0.1:42422/stream/%1").arg(resolveCount));
+            src.extensionId = QStringLiteral("example.ext");
+            src.mediaPath = track.path;
+            src.connectionId = QStringLiteral("conn-1");
+            src.queueOccurrenceId = track.queueOccurrenceId;
+            src.lease.extensionId = src.extensionId;
+            src.lease.leaseId = QStringLiteral("lease-%1").arg(resolveCount);
+            src.lease.occurrenceId = track.queueOccurrenceId;
+            src.lease.connectionId = src.connectionId;
+            src.lease.expiresAtMs = QDateTime::currentMSecsSinceEpoch() + 60000;
+            src.metadata.likeStatus = nextLikeStatus;
+            done({static_cast<Async::RequestId>(resolveCount), 0, Async::Status::Ok, std::move(src), {}});
+            return static_cast<Async::RequestId>(resolveCount);
+        }
+        void cancel(Async::RequestId) override {}
+        bool sourceIsCurrent(const PlayableSource &) const override { return true; }
+    };
+
+    LikeResolver resolver;
+    m_core->setMediaResolver(&resolver);
+    const QScopeGuard detach([this] { m_core->setMediaResolver(nullptr); });
+
+    Track t;
+    t.path = MediaRef{QStringLiteral("example.ext"), QStringLiteral("item-like")}.toUri();
+    t.title = QStringLiteral("Like Track");
+    t.artistName = QStringLiteral("Artist");
+    t.extensionLikeStatus = QStringLiteral("like");
+    m_core->resetQueue({t});
+
+    QSignalSpy rowsSpy(m_core.get(), &PlayerCore::queueTracksChanged);
+    QSignalSpy backfillSpy(m_core.get(), &PlayerCore::extensionTrackMetadataBackfilled);
+    QSignalSpy updatedSpy(m_core.get(), &PlayerCore::currentTrackUpdated);
+
+    // 1. Fresh indifferent observation from media.resolve replaces existing "like" on both currentTrack and queue.
+    resolver.nextLikeStatus = QStringLiteral("indifferent");
+    m_core->playAt(0);
+    QCOMPARE(m_core->currentTrack().extensionLikeStatus, QStringLiteral("indifferent"));
+    QCOMPARE(m_core->queue().at(0).extensionLikeStatus, QStringLiteral("indifferent"));
+    QVERIFY(rowsSpy.count() >= 1);
+    QCOMPARE(backfillSpy.count(), 1);
+
+    // 2. mergeExtensionTrackMetadata replaces like state on any fresh observation (dislike -> indifferent -> like).
+    rowsSpy.clear();
+    updatedSpy.clear();
+    Track dislikeUpdate;
+    dislikeUpdate.path = t.path;
+    dislikeUpdate.extensionLikeStatus = QStringLiteral("dislike");
+    QVERIFY(m_core->mergeExtensionTrackMetadata({{t.path, dislikeUpdate}}));
+    QCOMPARE(m_core->queue().at(0).extensionLikeStatus, QStringLiteral("dislike"));
+    QCOMPARE(m_core->currentTrack().extensionLikeStatus, QStringLiteral("dislike"));
+    QCOMPARE(rowsSpy.count(), 1);
+    QCOMPARE(updatedSpy.count(), 1);
+
+    Track indifferentUpdate;
+    indifferentUpdate.path = t.path;
+    indifferentUpdate.extensionLikeStatus = QStringLiteral("indifferent");
+    QVERIFY(m_core->mergeExtensionTrackMetadata({{t.path, indifferentUpdate}}));
+    QCOMPARE(m_core->queue().at(0).extensionLikeStatus, QStringLiteral("indifferent"));
+    QCOMPARE(m_core->currentTrack().extensionLikeStatus, QStringLiteral("indifferent"));
+
+    Track likeUpdate;
+    likeUpdate.path = t.path;
+    likeUpdate.extensionLikeStatus = QStringLiteral("like");
+    QVERIFY(m_core->mergeExtensionTrackMetadata({{t.path, likeUpdate}}));
+    QCOMPARE(m_core->queue().at(0).extensionLikeStatus, QStringLiteral("like"));
+    QCOMPARE(m_core->currentTrack().extensionLikeStatus, QStringLiteral("like"));
+
+    // 3. Partial patch without like_status (empty = unobserved) preserves existing observed state.
+    Track artOnlyPatch;
+    artOnlyPatch.path = t.path;
+    artOnlyPatch.extensionArtworkRef = QStringLiteral("art-ref-1");
+    QVERIFY(m_core->mergeExtensionTrackMetadata({{t.path, artOnlyPatch}}));
+    QCOMPARE(m_core->queue().at(0).extensionLikeStatus, QStringLiteral("like"));
+    QCOMPARE(m_core->currentTrack().extensionLikeStatus, QStringLiteral("like"));
+
+    // 4. Revalidate path (sibling caller of applySourceMetadata) also replaces like state and updates queue.
+    rowsSpy.clear();
+    updatedSpy.clear();
+    backfillSpy.clear();
+    resolver.nextLikeStatus = QStringLiteral("indifferent");
+    emit m_backend->serviceSourceOpenBlocked(0, true);
+    QCOMPARE(m_core->currentTrack().extensionLikeStatus, QStringLiteral("indifferent"));
+    QCOMPARE(m_core->queue().at(0).extensionLikeStatus, QStringLiteral("indifferent"));
+    QCOMPARE(rowsSpy.count(), 1);
+    QCOMPARE(updatedSpy.count(), 1);
+    QCOMPARE(backfillSpy.count(), 1);
 }
 
 QTEST_GUILESS_MAIN(PlayerCoreTest)

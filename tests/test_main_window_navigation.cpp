@@ -26,7 +26,6 @@
 #include "ui/PlaylistView.h"
 #include "ui/QueueSnapshotStore.h"
 #include "ui/QueueStore.h"
-#include "ui/QueueScreen.h"
 #include "ui/QueueTable.h"
 #include "ui/SelectionColors.h"
 #include "ui/StopAfterDialog.h"
@@ -38,6 +37,7 @@
 #define private public
 #include "ui/MainWindow.h"
 #include "ui/PlayerBar.h"
+#include "ui/QueueScreen.h"
 #include "ui/RightSidebar.h"
 #include "ui/ExtensionsDialog.h"
 #include "runtime/QueueSession.h"
@@ -62,6 +62,8 @@
 #include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QCheckBox>
+#include <QInputDialog>
 #include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
@@ -4052,6 +4054,216 @@ private slots:
         QVERIFY2(darkAgainBg.lightness() < 100,
                  qPrintable(QStringLiteral("Expected dark playlist sidebar pixel after toggle back, got %1")
                                 .arg(darkAgainBg.name())));
+    }
+
+    void sidebarQueueForwardsAddToPlaylist()
+    {
+        NavigationFixture coreRuntime([] { return new RuntimeTest::InertPlayback; });
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
+
+        Track track;
+        track.path = m_stateRoot.filePath(QStringLiteral("sidebar-add.wav"));
+        track.title = QStringLiteral("Sidebar Song");
+        track.artistName = QStringLiteral("Sidebar Artist");
+        QVERIFY(writeSilentWav(track.path));
+
+        window.m_player->resetQueue({track}, 0);
+        QVERIFY(coreRuntime.drain());
+
+        QSignalSpy sidebarSpy(window.m_rightSidebar, &RightSidebar::addToPlaylistRequested);
+        bool dialogOpened = false;
+        QString dialogTitle;
+        QTimer dismiss;
+        connect(&dismiss, &QTimer::timeout, [&]() {
+            if (auto *dlg = qobject_cast<QInputDialog *>(QApplication::activeModalWidget())) {
+                dialogOpened = true;
+                dialogTitle = dlg->windowTitle();
+                dismiss.stop();
+                dlg->reject();
+            }
+        });
+        dismiss.start(5);
+
+        auto *sidebarTable = window.m_rightSidebar->m_queueTable;
+        QVERIFY(sidebarTable != nullptr);
+        emit sidebarTable->addToPlaylistRequested(QVector<Track>{track});
+        QTRY_VERIFY(dialogOpened);
+        dismiss.stop();
+
+        QCOMPARE(sidebarSpy.count(), 1);
+        const auto forwarded = sidebarSpy.first().first().value<QVector<Track>>();
+        QCOMPARE(forwarded.size(), 1);
+        QCOMPARE(forwarded.first().path, track.path);
+        QCOMPARE(dialogTitle, QStringLiteral("Add to playlist"));
+    }
+
+    void lazyQueueScreenReceivesRadioAndDiffState()
+    {
+        NavigationFixture coreRuntime([] { return new RuntimeTest::InertPlayback; });
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
+        QVERIFY(window.m_queueScreen == nullptr);
+
+        Track t1, t2, t3;
+        t1.path = m_stateRoot.filePath(QStringLiteral("lazy-q-1.wav"));
+        t2.path = m_stateRoot.filePath(QStringLiteral("lazy-q-2.wav"));
+        t3.path = m_stateRoot.filePath(QStringLiteral("lazy-q-3.wav"));
+        t1.title = QStringLiteral("One");
+        t2.title = QStringLiteral("Two");
+        t3.title = QStringLiteral("Three");
+        QVERIFY(writeSilentWav(t1.path));
+        QVERIFY(writeSilentWav(t2.path));
+        QVERIFY(writeSilentWav(t3.path));
+
+        // Establish playlist-backed queue with a live diff (+2 added) and active extension radio BEFORE QueueScreen exists.
+        window.m_player->resetQueue({t1, t2, t3}, 0);
+        window.m_queueSnapshotStore->setQueueIdentity(
+            QStringLiteral("playlist:42"), QStringLiteral("playlist"), 42, QStringLiteral("Road Trip"), {});
+        window.m_queueSnapshotStore->setBasePlaylistTracks({t1});
+        QVERIFY(coreRuntime.drain());
+        QVERIFY(window.queueIsPlaylistSourced());
+        QCOMPARE(window.m_queueSnapshotStore->playlistDiffAdded(), 2);
+
+        window.m_activeExtensionRadio = MainWindow::ActiveExtensionRadio{
+            QStringLiteral("example.radio"),
+            QStringLiteral("session-1"),
+            QStringLiteral("Synth Mix"),
+            QVector<ExtensionRadioChip>{
+                {QStringLiteral("chip-all"), QStringLiteral("All"), true},
+                {QStringLiteral("chip-chill"), QStringLiteral("Chill"), false},
+            },
+            QStringLiteral("cursor-next"),
+            false,
+        };
+
+        QVERIFY(window.m_queueScreen == nullptr);
+        window.switchMainView(MainView::Queue);
+        QCoreApplication::processEvents();
+
+        QVERIFY(window.m_queueScreen != nullptr);
+        QVERIFY(!window.m_queueScreen->m_radioTunerBar->isHidden());
+        QCOMPARE(window.m_queueScreen->m_radioTunerTitle->text(), QStringLiteral("Synth Mix:"));
+        QCOMPARE(window.m_queueScreen->m_radioChipsLayout->count(), 2);
+        QVERIFY(!window.m_queueScreen->m_radioMoreButton->isHidden());
+
+        QVERIFY(!window.m_queueScreen->m_playlistDiffBar->isHidden());
+        QVERIFY2(window.m_queueScreen->m_playlistDiffLabel->text().contains(QStringLiteral("Road Trip")),
+                 qPrintable(window.m_queueScreen->m_playlistDiffLabel->text()));
+        QVERIFY2(window.m_queueScreen->m_playlistDiffLabel->text().contains(QStringLiteral("+2")),
+                 qPrintable(window.m_queueScreen->m_playlistDiffLabel->text()));
+    }
+
+    void updateBannerPreservesKeepSessionAndRowsOnRefresh()
+    {
+        QTemporaryDir stateRoot;
+        QVERIFY(stateRoot.isValid());
+        const QString extDir = stateRoot.filePath(QStringLiteral("data/extensions"));
+        QVERIFY(QDir().mkpath(extDir));
+        const QString id = QStringLiteral("example.banner");
+        const QString scriptPath = stateRoot.filePath(QStringLiteral("banner_fixture.py"));
+        const QByteArray script = R"PY(#!/usr/bin/env python3
+import json, sys
+def emit(msg):
+    sys.stdout.write(json.dumps({"v": 1, **msg}, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw: continue
+    msg = json.loads(raw)
+    if msg.get("type") == "hello":
+        emit({"type": "hello", "protocol_version": 1,
+              "extension": {"id": "example.banner", "version": "1.0"},
+              "capabilities": msg["granted"]})
+        emit({"type": "request", "id": 1, "method": "connections.open",
+              "params": {"account": "acct-1", "name": "Synthetic"}, "deadline_ms": 4000})
+)PY";
+        QFile py(scriptPath);
+        QVERIFY(py.open(QIODevice::WriteOnly));
+        QCOMPARE(py.write(script), script.size());
+        py.close();
+        QVERIFY(QFile::setPermissions(scriptPath, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+
+        const auto writeManifest = [&](const QString &version) {
+            QJsonObject manifest{
+                {QStringLiteral("manifest_version"), 1},
+                {QStringLiteral("id"), id},
+                {QStringLiteral("name"), QStringLiteral("Banner Fixture")},
+                {QStringLiteral("version"), version},
+                {QStringLiteral("executable"), scriptPath},
+                {QStringLiteral("protocol_versions"), QJsonArray{1}},
+                {QStringLiteral("capabilities"), QJsonArray{QStringLiteral("connections")}},
+            };
+            QFile file(QDir(extDir).filePath(id + QStringLiteral(".extension.json")));
+            if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+            const auto bytes = QJsonDocument(manifest).toJson(QJsonDocument::Compact);
+            return file.write(bytes) == bytes.size();
+        };
+
+        // 1. Enable and connect v1.0 so a migratable connection exists on disk.
+        QVERIFY(writeManifest(QStringLiteral("1.0")));
+        const QString oldRoot = qEnvironmentVariable("MUZAITEN_STATE_ROOT");
+        qputenv("MUZAITEN_STATE_ROOT", stateRoot.path().toUtf8());
+        const QScopeGuard restoreEnv([oldRoot] {
+            if (oldRoot.isEmpty()) qunsetenv("MUZAITEN_STATE_ROOT");
+            else qputenv("MUZAITEN_STATE_ROOT", oldRoot.toUtf8());
+        });
+        {
+            NavigationFixture initial([] { return new RuntimeTest::InertPlayback; });
+            QVERIFY2(initial.start(), qPrintable(initial.startupError()));
+            AppCore &core = initial.core();
+            QTRY_VERIFY(core.extensionHost()->handleIpc(QStringLiteral("extensions-status"), {})
+                .value(QStringLiteral("storage_ready")).toBool());
+            QVERIFY(core.extensionHost()->setEnabled(id, true));
+            QVERIFY(core.extensionHost()->handleIpc(QStringLiteral("extensions-connect"), {{QStringLiteral("id"), id}})
+                .value(QStringLiteral("ok")).toBool());
+            QTRY_VERIFY([&] {
+                for (const auto &ext : core.extensionHost()->extensions()) {
+                    if (ext.id != id) continue;
+                    for (const auto &conn : ext.connections)
+                        if (!conn.retired && conn.connected) return true;
+                }
+                return false;
+            }());
+        }
+
+        // 2. Replace manifest with v1.1 so the next launch detects an update with a migratable session.
+        QVERIFY(writeManifest(QStringLiteral("1.1")));
+        {
+            NavigationFixture updated([] { return new RuntimeTest::InertPlayback; });
+            QVERIFY2(updated.start(), qPrintable(updated.startupError()));
+            AppCore &core = updated.core();
+            QTRY_VERIFY(core.extensionHost()->handleIpc(QStringLiteral("extensions-status"), {})
+                .value(QStringLiteral("storage_ready")).toBool());
+
+            auto windowOwner = updated.makeWindow();
+            ExtensionsDialog dialog(updated.client(), windowOwner.get());
+            QTRY_VERIFY(!dialog.m_updateBanner->isHidden() && dialog.m_table->rowCount() == 1);
+            QVERIFY(!dialog.m_keepSessionCheck->isHidden());
+            QVERIFY(dialog.m_keepSessionCheck->isChecked());
+            QCOMPARE(dialog.m_updateBtn->text(), QStringLiteral("&Update and keep session"));
+
+            auto *item0 = dialog.m_table->item(0, 0);
+            auto *item1 = dialog.m_table->item(0, 1);
+            auto *item2 = dialog.m_table->item(0, 2);
+            QVERIFY(item0 && item1 && item2);
+
+            // Unchecking must update the button label and survive periodic refreshes; unchanged rows stay intact.
+            dialog.m_keepSessionCheck->setChecked(false);
+            QCOMPARE(dialog.m_updateBtn->text(), QStringLiteral("&Approve update"));
+
+            const quint64 revBefore = dialog.m_revision;
+            dialog.refresh();
+            QTRY_VERIFY(dialog.m_revision > revBefore && !dialog.m_refreshPending);
+
+            QVERIFY(!dialog.m_keepSessionCheck->isChecked());
+            QCOMPARE(dialog.m_updateBtn->text(), QStringLiteral("&Approve update"));
+            QCOMPARE(dialog.m_table->item(0, 0), item0);
+            QCOMPARE(dialog.m_table->item(0, 1), item1);
+            QCOMPARE(dialog.m_table->item(0, 2), item2);
+        }
     }
 
 private:

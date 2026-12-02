@@ -37,6 +37,7 @@ private:
     void refresh();
     void updateActions();
     void updateInspector();
+    void updateBannerButtonLabel();
     void selectSecretBackend(int index);
     void promptForPassphrase(bool create);
     void copyCredentials();
@@ -71,6 +72,8 @@ private:
     QLabel *m_updateCaps = nullptr;
     QCheckBox *m_keepSessionCheck = nullptr;
     QPushButton *m_updateBtn = nullptr;
+    QString m_updateBannerExtensionId;
+    bool m_updateBannerHadSession = false;
     QLabel *m_detailAccount = nullptr;
     QLabel *m_detailCaps = nullptr;
     QLabel *m_detailActivityLabel = nullptr;

@@ -68,6 +68,7 @@ RightSidebar::RightSidebar(QWidget *parent)
             this, &RightSidebar::refreshRadioPicksBelowRequested);
     connect(m_queueTable, &QueueTable::unlinkFromPlaylistRequested, this, &RightSidebar::unlinkQueueFromPlaylistRequested);
     connect(m_queueTable, &QueueTable::findFileRequested, this, &RightSidebar::findFileRequested);
+    connect(m_queueTable, &QueueTable::addToPlaylistRequested, this, &RightSidebar::addToPlaylistRequested);
     connect(m_queueTable, &QueueTable::propertiesRequested, this, &RightSidebar::propertiesRequested);
     connect(m_queueTable, &QueueTable::startRadioRequested, this, &RightSidebar::startRadioRequested);
     connect(m_queueTable, &QueueTable::trackFlagChanged, this, &RightSidebar::trackFlagChanged);

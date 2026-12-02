@@ -29,6 +29,7 @@
 #include <QProcess>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QSignalBlocker>
 #include <QSplitter>
 #include <QStandardPaths>
 #include <QTableWidget>
@@ -494,8 +495,11 @@ ExtensionsDialog::ExtensionsDialog(CoreClient *client, QWidget *parent, QString 
         emit openCatalogueRequested(ext->id, ext->destinations.first().id);
         accept();
     });
+    connect(m_keepSessionCheck, &QCheckBox::toggled, this, [this](bool) {
+        updateBannerButtonLabel();
+    });
     connect(m_updateBtn, &QPushButton::clicked, this, [this] {
-        approveSelectedUpdate(m_keepSessionCheck->isVisible() && m_keepSessionCheck->isChecked());
+        approveSelectedUpdate(!m_keepSessionCheck->isHidden() && m_keepSessionCheck->isChecked());
     });
     connect(m_enable, &QPushButton::clicked, this, [this] { setSelectedEnabled(true); });
     connect(m_signIn, &QPushButton::clicked, this, &ExtensionsDialog::signIn);
@@ -591,6 +595,14 @@ const ExtensionStatus *ExtensionsDialog::selected() const
     return row >= 0 && row < m_extensions.size() ? &m_extensions.at(row) : nullptr;
 }
 
+void ExtensionsDialog::updateBannerButtonLabel()
+{
+    const bool keepSession = !m_keepSessionCheck->isHidden() && m_keepSessionCheck->isChecked();
+    m_updateBtn->setText(keepSession
+        ? QStringLiteral("&Update and keep session")
+        : QStringLiteral("&Approve update"));
+}
+
 void ExtensionsDialog::updateInspector()
 {
     const ExtensionStatus *ext = selected();
@@ -598,6 +610,8 @@ void ExtensionsDialog::updateInspector()
         m_detailName->setText(m_extensions.isEmpty() ? QStringLiteral("No extensions installed") : QStringLiteral("Select an extension"));
         m_detailVersion->clear();
         m_detailStatusPill->hide();
+        m_updateBannerExtensionId.clear();
+        m_updateBannerHadSession = false;
         m_updateBanner->hide();
         m_detailAccount->setText(QStringLiteral("None"));
         m_detailCaps->setText(QStringLiteral("None"));
@@ -624,13 +638,23 @@ void ExtensionsDialog::updateInspector()
             for (const auto &c : ext->addedCapabilities) names.append(shortCapabilityName(c));
             m_updateCaps->setText(QStringLiteral("New capabilities available: %1").arg(names.join(QStringLiteral(", "))));
         }
+        const bool bannerOpened = m_updateBannerExtensionId != ext->id;
+        const bool sessionAppeared = !m_updateBannerHadSession && ext->hasMigratableSession;
         m_keepSessionCheck->setVisible(ext->hasMigratableSession);
-        m_keepSessionCheck->setChecked(ext->hasMigratableSession);
-        m_updateBtn->setText(ext->hasMigratableSession
-            ? QStringLiteral("&Update and keep session")
-            : QStringLiteral("&Approve update"));
+        if (bannerOpened || sessionAppeared) {
+            const QSignalBlocker blocker(m_keepSessionCheck);
+            m_keepSessionCheck->setChecked(ext->hasMigratableSession);
+        } else if (!ext->hasMigratableSession) {
+            const QSignalBlocker blocker(m_keepSessionCheck);
+            m_keepSessionCheck->setChecked(false);
+        }
+        m_updateBannerExtensionId = ext->id;
+        m_updateBannerHadSession = ext->hasMigratableSession;
+        updateBannerButtonLabel();
         m_updateBanner->show();
     } else {
+        m_updateBannerExtensionId.clear();
+        m_updateBannerHadSession = false;
         m_updateBanner->hide();
     }
 
@@ -801,25 +825,48 @@ void ExtensionsDialog::refresh()
         m_vaultStatus->setText(vaultDescription(vault, storage.backend));
 
         m_table->blockSignals(true);
-        m_table->setRowCount(static_cast<int>(m_extensions.size()));
+        const int rowCount = static_cast<int>(m_extensions.size());
+        if (m_table->rowCount() != rowCount) {
+            m_table->setRowCount(rowCount);
+        }
         int selectedRow = -1;
-        for (int row = 0; row < static_cast<int>(m_extensions.size()); ++row) {
+        for (int row = 0; row < rowCount; ++row) {
             const auto &extension = m_extensions.at(row);
-            auto *nameItem = new QTableWidgetItem(extension.name);
-            QFont nf = nameItem->font();
-            nf.setWeight(QFont::DemiBold);
-            nameItem->setFont(nf);
-            nameItem->setToolTip(extension.id);
+            auto *nameItem = m_table->item(row, 0);
+            if (!nameItem) {
+                nameItem = new QTableWidgetItem(extension.name);
+                QFont nf = nameItem->font();
+                nf.setWeight(QFont::DemiBold);
+                nameItem->setFont(nf);
+                nameItem->setToolTip(extension.id);
+                m_table->setItem(row, 0, nameItem);
+            } else {
+                if (nameItem->text() != extension.name) nameItem->setText(extension.name);
+                if (nameItem->toolTip() != extension.id) nameItem->setToolTip(extension.id);
+            }
 
-            auto *verItem = new QTableWidgetItem(extension.version);
-            auto *statusItem = new QTableWidgetItem(friendlyStatusLabel(extension));
-            m_table->setItem(row, 0, nameItem);
-            m_table->setItem(row, 1, verItem);
-            m_table->setItem(row, 2, statusItem);
+            auto *verItem = m_table->item(row, 1);
+            if (!verItem) {
+                verItem = new QTableWidgetItem(extension.version);
+                m_table->setItem(row, 1, verItem);
+            } else if (verItem->text() != extension.version) {
+                verItem->setText(extension.version);
+            }
+
+            const QString statusLabel = friendlyStatusLabel(extension);
+            auto *statusItem = m_table->item(row, 2);
+            if (!statusItem) {
+                statusItem = new QTableWidgetItem(statusLabel);
+                m_table->setItem(row, 2, statusItem);
+            } else if (statusItem->text() != statusLabel) {
+                statusItem->setText(statusLabel);
+            }
             if (extension.id == keep) selectedRow = row;
         }
-        if (selectedRow >= 0) m_table->selectRow(selectedRow);
-        else if (!m_extensions.isEmpty()) m_table->selectRow(0);
+        const int targetRow = selectedRow >= 0 ? selectedRow : (rowCount > 0 ? 0 : -1);
+        if (targetRow >= 0 && m_table->currentRow() != targetRow) {
+            m_table->selectRow(targetRow);
+        }
         m_table->blockSignals(false);
 
         m_message->setText(!m_signInMessage.isEmpty() ? m_signInMessage

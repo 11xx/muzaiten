@@ -40,6 +40,9 @@ target_compile_features(test_extension_catalogue PRIVATE cxx_std_26)
 add_test(NAME test_extension_catalogue COMMAND test_extension_catalogue)
 set_tests_properties(test_extension_catalogue PROPERTIES
     TIMEOUT 90 ENVIRONMENT "MUZAITEN_CATALOGUE_FIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
+add_test(NAME test_s0_liked_songs_finite COMMAND test_extension_catalogue likedSongsFiniteCollectionAndTotalCount)
+set_tests_properties(test_s0_liked_songs_finite PROPERTIES
+    TIMEOUT 30 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITEN_CATALOGUE_FIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
 
 add_executable(test_extension_leases_reporting test_extension_leases_reporting.cpp)
 target_include_directories(test_extension_leases_reporting PRIVATE ../src)
@@ -48,6 +51,12 @@ target_compile_features(test_extension_leases_reporting PRIVATE cxx_std_26)
 add_test(NAME test_extension_leases_reporting COMMAND test_extension_leases_reporting)
 set_tests_properties(test_extension_leases_reporting PROPERTIES
     TIMEOUT 90 ENVIRONMENT "MUZAITEN_E1B_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_e1b_fixture.py;MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py")
+add_test(NAME test_s0_cold_start_secrets_flush COMMAND test_extension_leases_reporting coldStartScopedWaitsForSecrets)
+set_tests_properties(test_s0_cold_start_secrets_flush PROPERTIES
+    TIMEOUT 30 ENVIRONMENT "MUZAITEN_E1B_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_e1b_fixture.py;MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py")
+add_test(NAME test_s0_queued_scoped_deadlines COMMAND test_extension_leases_reporting coldStartQueuedRequestsKeepDeadlines)
+set_tests_properties(test_s0_queued_scoped_deadlines PROPERTIES
+    TIMEOUT 30 ENVIRONMENT "MUZAITEN_E1B_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_e1b_fixture.py;MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py")
 
 add_executable(test_extension_playlists_radio test_extension_playlists_radio.cpp)
 target_include_directories(test_extension_playlists_radio PRIVATE ../src)
@@ -928,6 +937,8 @@ target_link_libraries(test_player_core PRIVATE muzaiten_player muzaiten_playback
 target_compile_features(test_player_core PRIVATE cxx_std_26)
 add_test(NAME test_player_core COMMAND test_player_core)
 set_tests_properties(test_player_core PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+add_test(NAME test_s0_fresh_like_state COMMAND test_player_core freshServiceLikeStateReplacesExisting)
+set_tests_properties(test_s0_fresh_like_state PROPERTIES TIMEOUT 30 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 add_executable(test_gstreamer_playback
     test_gstreamer_playback.cpp
@@ -1059,6 +1070,12 @@ target_link_libraries(test_main_window_navigation PRIVATE muzaiten_app muzaiten_
 target_compile_features(test_main_window_navigation PRIVATE cxx_std_26)
 add_test(NAME test_main_window_navigation COMMAND test_main_window_navigation)
 set_tests_properties(test_main_window_navigation PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+add_test(NAME test_s0_sidebar_add_to_playlist COMMAND test_main_window_navigation sidebarQueueForwardsAddToPlaylist)
+set_tests_properties(test_s0_sidebar_add_to_playlist PROPERTIES TIMEOUT 30 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+add_test(NAME test_s0_lazy_queue_screen_hydration COMMAND test_main_window_navigation lazyQueueScreenReceivesRadioAndDiffState)
+set_tests_properties(test_s0_lazy_queue_screen_hydration PROPERTIES TIMEOUT 30 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+add_test(NAME test_s0_extensions_dialog_update_banner COMMAND test_main_window_navigation updateBannerPreservesKeepSessionAndRowsOnRefresh)
+set_tests_properties(test_s0_extensions_dialog_update_banner PROPERTIES TIMEOUT 30 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 add_executable(test_local_file_explorer test_local_file_explorer.cpp ../resources/resources.qrc)
 target_link_libraries(test_local_file_explorer PRIVATE muzaiten_app muzaiten_ui_app muzaiten_cli Qt6::Test

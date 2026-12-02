@@ -137,6 +137,7 @@ struct Presentation {
 struct Page {
     QVector<Item> items;
     Cursor next;
+    std::optional<int> totalCount;
 };
 struct Result {
     Session session;

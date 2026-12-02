@@ -76,8 +76,9 @@ bool applySourceMetadata(Track &track, const PlayableSource &source)
             track.discNumber = meta.discNumber;
             metadataBackfilled = true;
         }
-        if (!meta.likeStatus.isEmpty() && track.extensionLikeStatus.isEmpty()) {
+        if (!meta.likeStatus.isEmpty() && track.extensionLikeStatus != meta.likeStatus) {
             track.extensionLikeStatus = meta.likeStatus;
+            metadataBackfilled = true;
         }
         if (!meta.albumKey.isEmpty() && track.extensionAlbumKey.isEmpty()) {
             track.extensionAlbumKey = meta.albumKey;
@@ -408,7 +409,21 @@ void PlayerCore::revalidateAndResumeActive(qint64 resumePositionMs, bool playing
             guard->m_withdrawnServicePosition.reset();
             guard->m_activeSource = *result.value;
             guard->m_activeLeaseInvalidated = false;
-            applySourceMetadata(guard->m_currentTrack, guard->m_activeSource);
+            const bool backfilled = applySourceMetadata(guard->m_currentTrack, guard->m_activeSource);
+            if (backfilled && isExtensionMedia(guard->m_currentTrack.path)) {
+                QVector<int> updatedRows;
+                for (int i = 0; i < guard->m_queue.size(); ++i) {
+                    if (guard->m_queue[i].path == guard->m_currentTrack.path
+                        && applySourceMetadata(guard->m_queue[i], guard->m_activeSource)) {
+                        updatedRows.append(i);
+                    }
+                }
+                if (!updatedRows.isEmpty()) {
+                    emit guard->queueTracksChanged(updatedRows);
+                }
+                emit guard->currentTrackUpdated(guard->m_currentTrack);
+                emit guard->extensionTrackMetadataBackfilled(guard->m_currentTrack);
+            }
             guard->m_sessionTracker->beginOutputSwitch(position);
             guard->m_sessionTracker->updateSource(guard->m_activeSource);
             emit guard->serviceArtworkSourceChanged();
@@ -1958,7 +1973,7 @@ bool PlayerCore::mergeExtensionTrackMetadata(const QHash<QString, Track> &update
             dst.extensionArtistKey = src.extensionArtistKey;
             changed = true;
         }
-        if (dst.extensionLikeStatus.isEmpty() && !src.extensionLikeStatus.isEmpty()) {
+        if (!src.extensionLikeStatus.isEmpty() && dst.extensionLikeStatus != src.extensionLikeStatus) {
             dst.extensionLikeStatus = src.extensionLikeStatus;
             changed = true;
         }
@@ -2002,18 +2017,27 @@ bool PlayerCore::mergeExtensionTrackMetadata(const QHash<QString, Track> &update
         if (it == updates.cend()) continue;
         if (mergeOne(queuedTrack, it.value())) {
             changedRows.push_back(row);
-            if (m_queueIndex == row || (!m_currentTrack.path.isEmpty() && m_currentTrack.path == queuedTrack.path)) {
-                if (mergeOne(m_currentTrack, queuedTrack)) {
-                    currentChanged = true;
-                }
+        }
+        if (m_queueIndex == row || (!m_currentTrack.path.isEmpty() && m_currentTrack.path == queuedTrack.path)) {
+            if (mergeOne(m_currentTrack, it.value())) {
+                currentChanged = true;
+            }
+        }
+    }
+    if (!currentChanged && isExtensionMedia(m_currentTrack.path)) {
+        if (const auto it = updates.constFind(m_currentTrack.path); it != updates.cend()) {
+            if (mergeOne(m_currentTrack, it.value())) {
+                currentChanged = true;
             }
         }
     }
 
-    if (changedRows.isEmpty()) {
+    if (changedRows.isEmpty() && !currentChanged) {
         return false;
     }
-    emit queueTracksChanged(changedRows);
+    if (!changedRows.isEmpty()) {
+        emit queueTracksChanged(changedRows);
+    }
     if (currentChanged) {
         emit currentTrackUpdated(m_currentTrack);
     }

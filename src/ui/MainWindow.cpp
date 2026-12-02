@@ -1532,6 +1532,7 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
     connect(m_trackTable, &TrackTable::startRadioRequested, this, &MainWindow::startRadioFromTracks);
     connect(m_trackTable, &TrackTable::startArtistRadioRequested, this, &MainWindow::startArtistRadio);
     connect(m_rightSidebar, &RightSidebar::findFileRequested, this, &MainWindow::findTrackFile);
+    connect(m_rightSidebar, &RightSidebar::addToPlaylistRequested, this, &MainWindow::openAddToPlaylistDialog);
     connect(m_rightSidebar, &RightSidebar::propertiesRequested, this, &MainWindow::showTrackProperties);
     connect(m_rightSidebar, &RightSidebar::startRadioRequested, this, &MainWindow::startRadioFromTracks);
     connect(m_rightSidebar, &RightSidebar::trackFlagChanged, this, &MainWindow::applyTrackFlag);
@@ -2542,7 +2543,19 @@ QueueScreen *MainWindow::ensureQueueScreen()
                                                   0, 20);
     m_queueScreen->setNavigationScrollPadding(mainPanelScrollPadding);
     m_queueScreen->setQueueIsPlaylistSourced(queueIsPlaylistSourced());
+    m_queueScreen->setPlaylistDiffStatus(queueIsPlaylistSourced(),
+                                         m_queueSnapshotStore->sourceName(),
+                                         m_queueSnapshotStore->playlistDiffAdded(),
+                                         m_queueSnapshotStore->playlistDiffRemoved(),
+                                         m_queueSnapshotStore->playlistDiffMoved(),
+                                         m_queueSnapshotStore->playlistDiffEphemeral(),
+                                         m_queueSnapshotStore->playlistLiveMirror());
     m_queueScreen->setRadioActive(m_player->radioActive());
+    if (m_activeExtensionRadio.has_value()) {
+        m_queueScreen->setExtensionRadioState(
+            true, m_activeExtensionRadio->title, m_activeExtensionRadio->chips,
+            !m_activeExtensionRadio->nextCursor.isEmpty());
+    }
     m_queueScreen->setArtworkCache(m_artworkCache);
     m_queueScreen->setExtensionArtworkFetcher([this](const Track &track, std::function<void(QImage)> done) {
         fetchExtensionTrackThumbnail(track, std::move(done));

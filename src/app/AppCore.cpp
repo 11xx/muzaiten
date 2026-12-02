@@ -4955,14 +4955,9 @@ void AppCore::submitCatalogueAction(ExtensionCatalogue::ActionSelection selectio
         m_queueSession->setPlaylistMirrorSuppressed(false);
         if (placement == QueuePlacement::Replace) {
             if (continuation) {
-                const bool isDynamic = continuation->isDynamic;
                 m_dynamicQueueContinuation = std::move(continuation);
                 emit dynamicQueueStateChanged();
-                if (!isDynamic) {
-                    requestMoreDynamicQueueTracks();
-                } else {
-                    maybeTopUpDynamicQueue(m_player ? m_player->queueIndex() : 0);
-                }
+                maybeTopUpDynamicQueue(m_player ? m_player->queueIndex() : 0);
             } else {
                 clearDynamicQueueContinuation();
             }
@@ -5046,7 +5041,11 @@ void AppCore::submitCatalogueAction(ExtensionCatalogue::ActionSelection selectio
                     track.sampleRateHz = std::max(0, obj.value(QStringLiteral("sample_rate_hz")).toInt());
                     track.bitDepth = std::max(0, obj.value(QStringLiteral("bit_depth")).toInt());
                     track.channels = std::max(0, obj.value(QStringLiteral("channels")).toInt());
-                    track.extensionLikeStatus = obj.value(QStringLiteral("like_status")).toString().trimmed();
+                    const QString likeStatus = obj.value(QStringLiteral("like_status")).toString().trimmed().toLower();
+                    if (likeStatus == QLatin1String("like") || likeStatus == QLatin1String("dislike")
+                        || likeStatus == QLatin1String("indifferent")) {
+                        track.extensionLikeStatus = likeStatus;
+                    }
                     track.extensionAlbumKey = obj.value(QStringLiteral("album_key")).toString().trimmed();
                     track.extensionArtistKey = obj.value(QStringLiteral("artist_key")).toString().trimmed();
                     if (const auto art = obj.value(QStringLiteral("artwork")).toObject(); !art.isEmpty()) {
@@ -5165,14 +5164,9 @@ void AppCore::submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelect
         m_queueSession->setPlaylistMirrorSuppressed(false);
         if (placement == QueuePlacement::Replace) {
             if (continuation) {
-                const bool isDynamic = continuation->isDynamic;
                 m_dynamicQueueContinuation = std::move(continuation);
                 emit dynamicQueueStateChanged();
-                if (!isDynamic) {
-                    requestMoreDynamicQueueTracks();
-                } else {
-                    maybeTopUpDynamicQueue(m_player ? m_player->queueIndex() : startIndex);
-                }
+                maybeTopUpDynamicQueue(m_player ? m_player->queueIndex() : startIndex);
             } else {
                 clearDynamicQueueContinuation();
             }
@@ -5259,7 +5253,11 @@ void AppCore::submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelect
                 track.sampleRateHz = std::max(0, obj.value(QStringLiteral("sample_rate_hz")).toInt());
                 track.bitDepth = std::max(0, obj.value(QStringLiteral("bit_depth")).toInt());
                 track.channels = std::max(0, obj.value(QStringLiteral("channels")).toInt());
-                track.extensionLikeStatus = obj.value(QStringLiteral("like_status")).toString().trimmed();
+                const QString likeStatus = obj.value(QStringLiteral("like_status")).toString().trimmed().toLower();
+                if (likeStatus == QLatin1String("like") || likeStatus == QLatin1String("dislike")
+                    || likeStatus == QLatin1String("indifferent")) {
+                    track.extensionLikeStatus = likeStatus;
+                }
                 track.extensionAlbumKey = obj.value(QStringLiteral("album_key")).toString().trimmed();
                 track.extensionArtistKey = obj.value(QStringLiteral("artist_key")).toString().trimmed();
                 if (const auto art = obj.value(QStringLiteral("artwork")).toObject(); !art.isEmpty()) {
@@ -5838,7 +5836,6 @@ QJsonObject AppCore::submitQueueTracks(const QVector<Track> &tracks, QueuePlacem
 bool AppCore::dynamicQueueHasMore() const
 {
     return m_dynamicQueueContinuation
-        && m_dynamicQueueContinuation->isDynamic
         && !m_dynamicQueueContinuation->nextCursor.isNull();
 }
 
@@ -6596,10 +6593,13 @@ void AppCore::maybeTopUpDynamicQueue(int currentIndex)
         clearDynamicQueueContinuation();
         return;
     }
-    if (!m_dynamicQueueContinuation->isDynamic) return;
-    if (!m_queueAutoplay) return;
+    if (m_dynamicQueueContinuation->isDynamic && !m_queueAutoplay) return;
     if (m_playback && m_playback->state() != PlaybackBackend::State::Playing) return;
-    if (m_player->repeatMode() != RepeatMode::Off) return;
+    if (m_dynamicQueueContinuation->isDynamic
+            ? (m_player->repeatMode() != RepeatMode::Off)
+            : (m_player->repeatMode() == RepeatMode::One)) {
+        return;
+    }
     if (currentIndex >= 0 && (size - 1 - currentIndex) <= 2) {
         requestMoreDynamicQueueTracks();
     }
@@ -6714,8 +6714,6 @@ void AppCore::requestMoreDynamicQueueTracks()
                 }
             }
             live.nextCursor = nextCursor;
-            const bool shouldAutoChain = !live.isDynamic && !nextCursor.isNull()
-                && !tracks.isEmpty() && (++live.autoPagesFetched < 40);
             if (nextCursor.isNull()) {
                 guard->clearDynamicQueueContinuation();
             } else {
@@ -6727,11 +6725,6 @@ void AppCore::requestMoreDynamicQueueTracks()
                 guard->m_player->appendTracks(tracks);
                 guard->m_queueSession->setPlaylistMirrorSuppressed(false);
                 guard->scheduleExtensionQueueBackfill();
-            }
-            if (shouldAutoChain) {
-                QMetaObject::invokeMethod(guard, [guard]() {
-                    if (guard && !guard->m_shutdownStarted) guard->requestMoreDynamicQueueTracks();
-                }, Qt::QueuedConnection);
             }
         });
 }

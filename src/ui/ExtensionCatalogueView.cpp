@@ -1198,14 +1198,22 @@ void ExtensionCatalogueView::updateLikedFooter()
     if (!m_likedCountLabel || !m_likedLoadMoreBtn) return;
     const int shown = static_cast<int>(m_items.size());
     const bool hasMore = !m_next.isNull();
-    if (hasMore) {
+    if (m_lastPage.totalCount && *m_lastPage.totalCount > 0) {
+        const int total = *m_lastPage.totalCount;
+        if (hasMore && shown < total) {
+            m_likedCountLabel->setText(u"Showing %1 of %2 tracks"_s.arg(shown).arg(total));
+        } else {
+            const int displayTotal = hasMore ? total : shown;
+            m_likedCountLabel->setText(displayTotal == 1 ? u"1 track"_s : u"%1 tracks"_s.arg(displayTotal));
+        }
+    } else if (hasMore) {
         m_likedCountLabel->setText(u"Showing %1+ tracks"_s.arg(shown));
     } else {
         m_likedCountLabel->setText(shown == 1 ? u"1 track"_s : u"%1 tracks"_s.arg(shown));
     }
     m_likedLoadMoreBtn->setVisible(hasMore || m_pageAppending);
     m_likedLoadMoreBtn->setEnabled(hasMore && !m_pageAppending);
-    m_likedLoadMoreBtn->setText(m_pageAppending ? u"Loading more..."_s : u"Load more tracks"_s);
+    m_likedLoadMoreBtn->setText(m_pageAppending ? u"Loading more…"_s : u"Load more tracks"_s);
 }
 
 void ExtensionCatalogueView::setPlayingTrackPath(const QString &mediaPath)
@@ -2433,6 +2441,7 @@ void ExtensionCatalogueView::displayPage(Page page, const Presentation &presenta
         m_next = page.next;
         m_lastPage.items = m_items;
         m_lastPage.next = m_next;
+        if (page.totalCount) m_lastPage.totalCount = page.totalCount;
 
         // Re-queue covers whose previous in-flight request was superseded by the new serial.
         for (auto &cover : m_pageCovers.covers) {
@@ -3800,7 +3809,7 @@ void ExtensionCatalogueView::updateDetailFooter()
         return;
     }
 
-    // Dynamic feeds (radio mixes, saved mixes, Liked Music) and unknown-size playlists
+    // Dynamic feeds (radio mixes, saved mixes) and unknown-size playlists
     // never auto-paginate; they always use explicit manual generation/loading.
     if (!hasMore && !m_detailLoadingMore && !m_detailLoadFailed) {
         m_detailFooterWidget->hide();
@@ -3859,7 +3868,7 @@ void ExtensionCatalogueView::triggerDetailTrackPlay(int row)
         sel.continuationDetailKind = m_detailRoot->kind;
         sel.continuationNext = m_detailNext;
         sel.continuationLimit = 50;
-        sel.continuationDynamic = m_detailDynamic || !m_detailTotalCount.has_value();
+        sel.continuationDynamic = m_detailDynamic;
     }
     emit directActionRequested(std::move(sel), itemTitle(m_detailItems.at(row)));
 }
@@ -3892,7 +3901,7 @@ void ExtensionCatalogueView::triggerLikedTrackPlay(int sourceIndex)
         sel.continuationDestination = m_destination;
         sel.continuationNext = m_next;
         sel.continuationLimit = 25;
-        sel.continuationDynamic = true;
+        sel.continuationDynamic = false;
     }
     emit directActionRequested(std::move(sel), itemTitle(m_items.at(sourceIndex)));
 }

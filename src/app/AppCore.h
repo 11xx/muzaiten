@@ -675,7 +675,6 @@ private:
         ExtensionCatalogue::Cursor nextCursor;
         int limit = 50;
         bool isDynamic = true;
-        int autoPagesFetched = 0;
         bool inFlight = false;
     };
     QObject m_dynamicQueueOwner;
