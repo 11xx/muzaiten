@@ -91,7 +91,7 @@ class RunnerSelfTests(unittest.TestCase):
             scenario=self.scenario,
             net_sandbox="none",
         )
-        report = eng.run(mode="full", workers=4)
+        report = eng.run(mode="full", workers=7)
         self.assertEqual(report.coverage_errors, [])
         failed = [c for c in report.cases if not c.passed]
         self.assertTrue(report.passed, f"unexpected runner failures: {failed}")
@@ -136,7 +136,7 @@ class RunnerSelfTests(unittest.TestCase):
             mode = "smoke" if phase == "smoke" else "full"
             return fault, expected, eng.run(mode=mode, phase_filter=phase)
 
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        with ThreadPoolExecutor(max_workers=len(mutations)) as pool:
             results = list(pool.map(run_one, mutations))
 
         for fault, expected, report in results:
@@ -679,10 +679,20 @@ class RunnerSelfTests(unittest.TestCase):
 
     def test_fix_reverse_noop(self) -> None:
         # Both a no-op reverse suite and a no-op library.files omission trigger must fail auth_secrets_library.
-        def run_fault(fault_name: str) -> runner.RunReport:
+        omit_manifest = copy.deepcopy(self.scenario["manifest"])
+        omit_manifest["capabilities"] = ["actions", "connections", "library.read"]
+        omit_manifest["optional_capabilities"] = ["library.files"]
+        omit_manifest.pop("credentials", None)
+        omit_manifest.pop("destinations", None)
+        omit_manifest.pop("feedback", None)
+        omit_manifest.pop("limits", None)
+        omit_manifest["actions"] = [a for a in omit_manifest["actions"] if a["placement"] == "extensions-menu"]
+
+        def run_case(spec: tuple[str, dict]) -> runner.RunReport:
+            fault_name, manifest = spec
             eng = runner.ConformanceRunner(
                 registry=self.registry,
-                manifest=self.scenario["manifest"],
+                manifest=manifest,
                 argv=[sys.executable, "-IB", str(FAKE_HELPER_PATH), "--fault", fault_name],
                 scenario=self.scenario,
                 net_sandbox="none",
@@ -690,7 +700,10 @@ class RunnerSelfTests(unittest.TestCase):
             return eng.run(mode="full", phase_filter="auth_secrets_library")
 
         with ThreadPoolExecutor(max_workers=2) as pool:
-            rep_suite, rep_omit = list(pool.map(run_fault, ("reverse-noop", "omit-locator-noop")))
+            rep_suite, rep_omit = list(pool.map(run_case, [
+                ("reverse-noop", self.scenario["manifest"]),
+                ("omit-locator-noop", omit_manifest),
+            ]))
 
         self.assertFalse(rep_suite.passed)
         self.assertEqual(rep_suite.cases[0].diagnostic_code, "CASE_REVERSE_COVERAGE")
