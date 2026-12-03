@@ -107,12 +107,25 @@ class FakeHelper:
         }
         self._radio_sessions: dict[str, dict[str, Any]] = {}
         self._auth_flows: dict[str, dict[str, Any]] = {}
+        self._workers: list[threading.Thread] = []
         self._eof = False
+
+    def _spawn_worker(self, target: Any, *args: Any) -> None:
+        worker = threading.Thread(target=target, args=args, daemon=True)
+        with self._lock:
+            self._workers = [t for t in self._workers if t.is_alive()]
+            self._workers.append(worker)
+        worker.start()
 
     def _emit_raw(self, raw: bytes) -> None:
         with self._write_lock:
-            sys.stdout.buffer.write(raw)
-            sys.stdout.buffer.flush()
+            if self._eof:
+                return
+            try:
+                sys.stdout.buffer.write(raw)
+                sys.stdout.buffer.flush()
+            except (BrokenPipeError, OSError, ValueError):
+                return
 
     def _emit(self, msg: dict[str, Any]) -> None:
         raw = (json.dumps(msg, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
@@ -213,7 +226,7 @@ class FakeHelper:
         self._emit({"v": 2, "type": "notify", "name": "status", "data": {"state": "ready"}})
 
         # Start post-hello bootstrap on a worker thread so stdin reading never blocks
-        threading.Thread(target=self._post_hello_bootstrap, daemon=True).start()
+        self._spawn_worker(self._post_hello_bootstrap)
 
     def _post_hello_bootstrap(self) -> None:
         conn_handle: tuple[int, threading.Event, dict[str, Any]] | None = None
@@ -776,7 +789,7 @@ class FakeHelper:
                     box["reply"] = msg
                     ev.set()
             elif ftype == "request":
-                threading.Thread(target=self._dispatch_request, args=(msg,), daemon=True).start()
+                self._spawn_worker(self._dispatch_request, msg)
             elif ftype == "cancel":
                 cid = msg["id"]
                 with self._lock:
@@ -787,6 +800,18 @@ class FakeHelper:
                 self._handle_playback_event(msg)
             elif ftype == "notify":
                 pass
+        with self._write_lock:
+            self._eof = True
+        with self._lock:
+            self._scope_ready.set()
+            for ev, _ in self._pending_out.values():
+                ev.set()
+            self._pending_out.clear()
+            for cev in self._cancel_events.values():
+                cev.set()
+            workers = list(self._workers)
+        for worker in workers:
+            worker.join(timeout=0.25)
         return 23 if self.fault == "eof-crash" else 0
 
 

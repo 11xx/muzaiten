@@ -1091,11 +1091,12 @@ class FakeHost:
         if self._proc is None:
             return 0.0
         start = time.monotonic()
-        if self._proc.stdin is not None and not self._proc.stdin.closed:
-            try:
-                self._proc.stdin.close()
-            except OSError:
-                pass
+        with self._write_lock:
+            if self._proc.stdin is not None and not self._proc.stdin.closed:
+                try:
+                    self._proc.stdin.close()
+                except OSError:
+                    pass
         grace_s = self.registry["transport"]["eof_shutdown_grace_ms"] / 1000.0
         try:
             returncode = self._proc.wait(timeout=grace_s)
