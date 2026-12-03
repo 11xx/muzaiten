@@ -49,6 +49,7 @@ PlaybackStateKeeper::PlaybackStateKeeper(PlayerCore &player, PlaybackBackend &ba
             else invalidateResume();
         }
     });
+    connect(&m_player, &PlayerCore::trackStartBlocked, this, &PlaybackStateKeeper::invalidateResume);
     connect(&m_player, &PlayerCore::trackStartSkipped, this, [this](const Track &track) {
         if (m_resume && m_resume->path == track.path) invalidateResume();
     });
@@ -62,7 +63,7 @@ PlaybackStateKeeper::PlaybackStateKeeper(PlayerCore &player, PlaybackBackend &ba
         if (m_resume->generation != m_resumeGeneration || m_resume->path != track.path
             || m_resume->index != m_player.queueIndex() || m_player.currentTrack().path != track.path
             || m_player.currentTrack().queueOccurrenceId != m_resume->occurrenceId
-            || m_player.pendingDsdTakeoverRequest()) return;
+            || m_player.pendingDsdTakeoverRequest() || m_player.hasPendingServiceResolution()) return;
         m_resume->phase = ResumePhase::Settling;
         const quint64 generation = m_resume->generation;
         // Queue settlement past the synchronous backend play/loadPaused call so

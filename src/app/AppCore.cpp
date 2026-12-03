@@ -662,9 +662,11 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
         m_analysisRunning = status.running;
     });
     m_extensions = new ExtensionHost(ExtensionHost::defaultPaths(m_stores.profile().root.isEmpty() ? m_stores.profile() : m_stores.runtimeProfile()), *m_state, this);
-    connect(m_extensions, &ExtensionHost::serviceRoutingChanged, m_queueSession,
-            [this](const std::shared_ptr<const ServiceRoutingTable> &routing) {
-        if (!m_shutdownStarted) m_queueSession->refreshServiceRoutes(*routing);
+    connect(m_extensions, &ExtensionHost::serviceRoutingChanged, m_player, [this] {
+        if (!m_shutdownStarted) m_player->serviceRoutingChanged();
+    });
+    connect(m_player, &PlayerCore::trackStartBlocked, this, [this](const QString &message) {
+        emit notice(message, 8000);
     });
     connect(m_extensions, &ExtensionHost::extensionsChanged, this, [this]() {
         if (!m_shutdownStarted) scheduleExtensionQueueBackfill();
@@ -6115,11 +6117,13 @@ void AppCore::rememberExtensionArtworkSha256(const QString &extensionId, const Q
             if (!t.path.startsWith(uriPrefix)) continue;
             if (t.extensionArtworkRef != artworkRef || t.extensionArtworkSha256 == sha256Hex) continue;
             Track patch;
-            patch.path = t.path;
-            patch.extensionConnectionId = t.extensionConnectionId;
+            const auto route = serviceRouting()->routeTrack(t, ServiceRoutingTable::TrackUse::ExtensionAction);
+            if (route.status != ServiceRouteResult::Status::Routed) continue;
+            patch.path = route.uri;
+            patch.extensionConnectionId = route.connectionId;
             patch.extensionArtworkRef = artworkRef;
             patch.extensionArtworkSha256 = sha256Hex;
-            updatesByKey.insert({t.extensionConnectionId, t.path}, std::move(patch));
+            updatesByKey.insert({patch.extensionConnectionId, patch.path}, std::move(patch));
             auto &entry = m_extensionTrackMetaCache[t.path];
             if (entry.artworkRef.isEmpty()) entry.artworkRef = artworkRef;
             if (entry.artworkRef == artworkRef && entry.artworkSha256 != sha256Hex) {
@@ -6162,8 +6166,9 @@ void AppCore::hydrateExtensionTracks(QVector<Track> &tracks)
 
     bool hasAnyExtension = false;
     for (Track &track : tracks) {
-        if (!isExtensionMedia(track.path)) continue;
+        if (!track.hasServiceSource() && track.extensionListingId.isEmpty()) continue;
         hasAnyExtension = true;
+        if (!isExtensionMedia(track.path)) continue;
         rememberExtensionTrackMetadata(track);
         const auto ref = MediaRef::fromUri(track.path);
         if (const auto it = m_extensionTrackMetaCache.constFind(track.path); it != m_extensionTrackMetaCache.cend()) {
@@ -6206,13 +6211,14 @@ void AppCore::hydrateExtensionTracks(QVector<Track> &tracks)
     const auto core = CoreStore::open(m_selectedHistory->corePath());
     if (!core) return;
     const auto install = core->installation();
+    const auto routing = serviceRouting();
     if (!install || install->listener.empty()) return;
 
     std::vector<std::string> subjects;
     QHash<QString, QVector<qsizetype>> subjectRows;
     for (qsizetype i = 0; i < tracks.size(); ++i) {
         Track &track = tracks[i];
-        if (!isExtensionMedia(track.path)) continue;
+        if (!track.hasServiceSource() && track.extensionListingId.isEmpty()) continue;
         std::string canonical;
         if (track.localCatalogue && !track.localCatalogue->canonicalRecording.isEmpty()) {
             canonical = track.localCatalogue->canonicalRecording.toStdString();
@@ -6246,6 +6252,7 @@ void AppCore::hydrateExtensionTracks(QVector<Track> &tracks)
                 }
             }
         }
+        QueueSession::hydrateListingIdentity(*core, *routing, track);
         if (canonical.empty()) continue;
         const QString key = QString::fromStdString(canonical);
         auto &rows = subjectRows[key];
@@ -6317,12 +6324,14 @@ void AppCore::pumpExtensionQueueBackfill()
         const bool needsArt = t.extensionArtworkRef.trimmed().isEmpty();
         const bool needsArtist = t.artistName.trimmed().isEmpty();
         if (!needsDate && !needsArt && !needsArtist) continue;
-        const auto ref = MediaRef::fromUri(t.path);
+        const auto route = routing->routeTrack(t, ServiceRoutingTable::TrackUse::ExtensionAction);
+        if (route.status != ServiceRouteResult::Status::Routed) continue;
+        const auto ref = MediaRef::fromUri(route.uri);
         if (!ref || ref->extensionId.isEmpty() || ref->item.isEmpty()) continue;
         const auto readyIt = readyConnections.constFind(ref->extensionId);
         if (readyIt == readyConnections.cend()) continue;
         const QString &activeConnId = readyIt.value().id;
-        if (t.extensionConnectionId != activeConnId) continue;
+        if (route.connectionId != activeConnId) continue;
 
         if (ref->extensionId == QLatin1String("org.muzaiten.ytm")) {
             const QString attemptKey = QStringLiteral("rec|") + activeConnId + QLatin1Char('|') + t.path;
@@ -6508,18 +6517,20 @@ void AppCore::propagatePreferenceToExtension(const Track &track, const QString &
                                              const QString &preference, bool playbackCheckOnly)
 {
     Q_UNUSED(recordingSubject);
-    if (m_shutdownStarted || !m_extensions || !isExtensionMedia(track.path)) return;
-    const auto ref = MediaRef::fromUri(track.path);
+    if (m_shutdownStarted || !m_extensions || !track.hasServiceSource()) return;
+    const auto route = serviceRouting()->routeTrack(track, ServiceRoutingTable::TrackUse::ExtensionAction);
+    const bool routed = route.status == ServiceRouteResult::Status::Routed;
+    const auto ref = MediaRef::fromUri(routed ? route.uri : track.path);
     if (!ref || ref->extensionId.isEmpty() || ref->item.isEmpty()) return;
     if (!m_extensions->canSendTrackFeedback(ref->extensionId)) return;
 
     const QString extId = ref->extensionId;
     const QString itemKey = ref->item;
-    const QString targetConnectionId = track.extensionConnectionId;
+    const QString targetConnectionId = routed ? route.connectionId : track.extensionConnectionId;
     const bool usesConnections = m_extensions->extensionUsesConnections(extId);
     if (usesConnections) {
         const QString openConnectionId = m_extensions->activeConnectionId(extId);
-        if (targetConnectionId.isEmpty() || openConnectionId.isEmpty() || openConnectionId != targetConnectionId) {
+        if (!routed || targetConnectionId.isEmpty() || openConnectionId.isEmpty() || openConnectionId != targetConnectionId) {
             qInfo("extension-feedback: skipping feedback for %s (%s)",
                   qPrintable(extId),
                   targetConnectionId.isEmpty() ? "occurrence is unpinned" : "occurrence connection is not open");
@@ -6530,6 +6541,7 @@ void AppCore::propagatePreferenceToExtension(const Track &track, const QString &
               qPrintable(extId));
         return;
     }
+    if (!routed) return;
     const QString cacheKey = extId + QLatin1Char('|') + targetConnectionId + QLatin1Char('|') + itemKey;
 
     QString desiredFeedback;
@@ -6606,8 +6618,10 @@ void AppCore::syncExtensionPreferenceOnPlayback(const Track &track)
 {
     using namespace muzaiten::domain;
     using namespace muzaiten::musicdata;
-    if (m_shutdownStarted || !m_selectedHistory || !m_extensions || !isExtensionMedia(track.path)) return;
-    const auto ref = MediaRef::fromUri(track.path);
+    if (m_shutdownStarted || !m_selectedHistory || !m_extensions || !track.hasServiceSource()) return;
+    const auto route = serviceRouting()->routeTrack(track);
+    if (route.status != ServiceRouteResult::Status::Routed) return;
+    const auto ref = MediaRef::fromUri(route.uri);
     if (!ref || !m_extensions->canSendTrackFeedback(ref->extensionId)) return;
 
     const auto core = CoreStore::open(m_selectedHistory->corePath());
@@ -6633,7 +6647,7 @@ void AppCore::syncExtensionPreferenceOnPlayback(const Track &track)
             : QStringLiteral("dislike");
         propagatePreferenceToExtension(track, QString::fromStdString(recording), prefStr, /*playbackCheckOnly=*/true);
     } else if (prefView->state == PersonalState::Cleared) {
-        const QString cacheKey = ref->extensionId + QLatin1Char('|') + track.extensionConnectionId + QLatin1Char('|') + ref->item;
+        const QString cacheKey = ref->extensionId + QLatin1Char('|') + route.connectionId + QLatin1Char('|') + ref->item;
         const QString cached = m_syncedServiceFeedback.value(cacheKey);
         const QString knownRemote = !cached.isEmpty() ? cached : track.extensionLikeStatus.trimmed().toLower();
         if (knownRemote == QLatin1String("like") || knownRemote == QLatin1String("dislike")) {

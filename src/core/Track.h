@@ -2,6 +2,7 @@
 
 #include "core/ScanFile.h"
 
+#include "core/MediaRef.h"
 #include "core/MusicBrainzIds.h"
 #include "core/Rating.h"
 
@@ -35,6 +36,15 @@ struct LocalCatalogueIdentity {
     QStringList playLinks;
 
     bool operator==(const LocalCatalogueIdentity &) const = default;
+};
+
+struct TrackListingIdentity {
+    QString service;
+    QString key;
+    QString ownerExtension;
+    QString ownerAccount;
+    QString instance;
+    bool accountScoped = false;
 };
 
 struct Track {
@@ -88,11 +98,10 @@ struct Track {
     // Non-secret extension source/artwork references; ephemeral stream URLs
     // and lease secrets are never stored on Track.
     QString extensionListingId;
+    std::optional<TrackListingIdentity> extensionListing;
+    QString extensionListingError;
+    // Historical occurrence hint used to recover the account from the outbox.
     QString extensionConnectionId;
-    // The saved pin survives route changes, including a wait for the owning account.
-    std::optional<QString> savedExtensionConnectionId;
-    QString extensionRouteError;
-    bool extensionRouteNeedsSignIn = false;
     QString extensionArtworkRef;
     QString extensionArtworkSha256;
     int extensionArtworkWidth = 0;
@@ -104,6 +113,12 @@ struct Track {
     // Non-secret catalogue item keys for "Go to album" and "Go to artist" navigation.
     QString extensionAlbumKey;
     QString extensionArtistKey;
+
+    bool hasServiceSource() const
+    {
+        return !localFile && (extensionListing.has_value() || !extensionListingError.isEmpty()
+            || isExtensionMedia(path));
+    }
 
     QString selectionKey() const
     {

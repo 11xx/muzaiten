@@ -94,6 +94,17 @@ QString purposeName(ResolvePurpose purpose, bool leaseGranted)
 ExtensionMediaResolver::ExtensionMediaResolver(ExtensionMediaHooks hooks)
     : m_hooks(std::move(hooks)) {}
 
+std::optional<ServiceRouteResult> ExtensionMediaResolver::trackRoute(
+    const Track &track, ServiceRoutingTable::TrackUse use) const
+{
+    return m_hooks.routeTrack ? std::optional{m_hooks.routeTrack(track, use)} : std::nullopt;
+}
+
+QString ExtensionMediaResolver::playbackWaitReason(const Track &track, const ServiceRouteResult &route) const
+{
+    return m_hooks.playbackWaitReason ? m_hooks.playbackWaitReason(track, route) : QString{};
+}
+
 Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurpose purpose, Done done)
 {
     return resolve(track, purpose, QualityPolicy{}, std::move(done));
@@ -102,16 +113,28 @@ Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurp
 Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurpose purpose,
                                                  const QualityPolicy &policy, Done done)
 {
-    if (!track.extensionRouteError.isEmpty()) {
-        const QString code = track.extensionRouteNeedsSignIn
-            ? QStringLiteral("needs_sign_in") : QStringLiteral("invalid_extension_media");
-        done({0, 0, Async::Status::Failed, {}, {code, track.extensionRouteError}});
+    const auto route = trackRoute(track);
+    if (route && route->status != ServiceRouteResult::Status::Routed) {
+        using Status = ServiceRouteResult::Status;
+        const auto code = route->status == Status::AccountNotSignedIn ? QStringLiteral("needs_sign_in")
+            : route->status == Status::ExtensionDisabled ? QStringLiteral("extension_disabled")
+            : route->status == Status::ConnectionsLoading ? QStringLiteral("connections_loading")
+            : QStringLiteral("invalid_extension_media");
+        done({0, 0, Async::Status::Failed, {}, {code, route->message}});
         return 0;
     }
-    const auto ref = MediaRef::fromUri(track.path);
+    const auto ref = MediaRef::fromUri(route ? route->uri : track.path);
+    const QString connection = route ? route->connectionId : track.extensionConnectionId;
     if (!ref) {
         done({0, 0, Async::Status::Failed, {}, {QStringLiteral("invalid_extension_media"), QStringLiteral("Invalid extension media identity")}});
         return 0;
+    }
+    if (route) {
+        const auto wait = playbackWaitReason(track, *route);
+        if (!wait.isEmpty()) {
+            done({0, 0, Async::Status::Failed, {}, {QStringLiteral("connections_loading"), wait}});
+            return 0;
+        }
     }
     QString storageError;
     if (m_hooks.canAdmitPlayback && !m_hooks.canAdmitPlayback(ref->extensionId, &storageError)) {
@@ -141,8 +164,8 @@ Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurp
         {QStringLiteral("item"), ref->item},
         {QStringLiteral("purpose"), purposeName(purpose, leaseGranted)},
     };
-    if (!track.extensionConnectionId.isEmpty())
-        params.insert(QStringLiteral("connection"), track.extensionConnectionId);
+    if (!connection.isEmpty())
+        params.insert(QStringLiteral("connection"), connection);
     if (!track.extensionListingId.isEmpty())
         params.insert(QStringLiteral("listing"), track.extensionListingId);
     if (!track.queueOccurrenceId.isEmpty())
@@ -154,7 +177,7 @@ Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurp
     const QString expectedOccurrence = track.queueOccurrenceId;
     const QString listingId = track.extensionListingId;
     return m_hooks.request(extensionId, QStringLiteral("media.resolve"), std::move(params),
-                           [this, extensionId, expectedOccurrence, listingId, path = track.path, account = track.extensionConnectionId,
+                           [this, extensionId, expectedOccurrence, listingId, path = ref->toUri(), account = connection,
                             requiresConn, leaseGranted, policy,
                             done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
         Async::Result<PlayableSource> result;

@@ -19,6 +19,7 @@ class QTimer;
 struct Track;
 struct ScanRoot;
 class ServiceRoutingTable;
+namespace muzaiten::domain { class CoreStore; }
 
 class QueueSession final : public QObject {
     Q_OBJECT
@@ -30,8 +31,10 @@ public:
     void setExtensionTrackHydrator(std::function<void(QVector<Track> &)> hydrate,
                                    std::function<void()> onRestored = {});
     QString corePlaybackPath(const Track &track) const;
-    static QJsonObject snapshotTrackToJson(const Track &track, bool core);
+    static QJsonObject snapshotTrackToJson(const Track &track, bool core, bool includeListingIdentity = false);
     static Track snapshotTrackFromJson(const QJsonObject &object);
+    static void hydrateListingIdentity(const muzaiten::domain::CoreStore &core,
+                                       const ServiceRoutingTable &routing, Track &track);
 
     QString queueId() const { return m_queueId; }
     QString sourceKind() const { return m_queueSourceKind; }
@@ -77,8 +80,6 @@ public:
     void markQueueAsSpontaneous(const QString & = {});
     void setServiceRoutingProvider(std::function<std::shared_ptr<const ServiceRoutingTable>()> routing)
     { m_serviceRouting = std::move(routing); }
-    void routeSavedTracks(QVector<Track> &tracks, bool restoredOnly = false);
-    void refreshServiceRoutes(const ServiceRoutingTable &routing);
     void restoreSnapshot(const QJsonObject &snapshot, const QString &snapshotKey, int playIndex);
     int removeSnapshots(const QStringList &keys);
     void applySavedQueueLimits(bool regularUnlimited, bool radioUnlimited);

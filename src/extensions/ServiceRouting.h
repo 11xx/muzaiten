@@ -11,6 +11,8 @@
 #include <memory>
 #include <optional>
 
+struct Track;
+
 struct ExtensionRouteEntry {
     QString id;
     QString name;
@@ -19,11 +21,13 @@ struct ExtensionRouteEntry {
     bool declaresMediaResolve = false;
     bool grantedMediaResolve = false;
     bool usesConnections = false;
+    bool reportsPlayback = false;
     QStringList services;
     QVector<ExtensionServiceItem> serviceItems;
     QString activeConnectionId;
     QString activeAccountId;
     QStringList activeAccountConnectionIds;
+    QHash<QString, QString> accountPinsByConnection;
 
     bool isEligibleForPlayback() const { return valid && enabled && grantedMediaResolve; }
     bool isDisabledPlaybackProvider() const { return valid && declaresMediaResolve && !isEligibleForPlayback(); }
@@ -64,6 +68,10 @@ public:
                                            const QString &owningExtensionId = {},
                                            const QString &owningAccountId = {},
                                            const QString &instance = {}) const;
+    enum class TrackUse { Playback, ExtensionAction };
+    ServiceRouteResult routeTrack(const Track &track, TrackUse use = TrackUse::Playback) const;
+    QString playbackWaitReason(const Track &track, const ServiceRouteResult &route) const;
+    QString artworkConnection(const ServiceRouteResult &route) const;
 
     // An empty pin permits the ordinary route. A nonempty pin must belong to the active account.
     std::optional<QString> connectionForAccountPin(const QString &extensionId, const QString &pin) const;

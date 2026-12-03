@@ -4344,7 +4344,7 @@ void ExtensionCatalogueView::acceptCover(ExtensionArtwork::RouteImage update)
         if (!pm.isNull()
             && (!target.mediaPath.isEmpty() || !cover.descriptor.ref.isEmpty() || !target.albumKey.isEmpty())) {
             ExtensionCoverRegistry::instance().remember(
-                target.mediaPath, m_extension, cover.descriptor.ref, pm, target.albumKey);
+                target.mediaPath, m_extension, cover.descriptor.ref, pm, target.albumKey, m_session.connection.id);
         }
     }
 }

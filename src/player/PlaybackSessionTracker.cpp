@@ -107,7 +107,7 @@ void PlaybackSessionTracker::stage(const Track &track, const PlayableSource &sou
 {
     end(PlaybackSessionEvent::EndReason::Replaced);
     m_event = {};
-    m_event.trackPath = track.path;
+    m_event.trackPath = source.mediaPath.isEmpty() ? track.path : source.mediaPath;
     m_event.occurrenceId = track.queueOccurrenceId;
     m_event.listingId = track.extensionListingId;
     m_event.sessionGeneration = sessionGeneration;

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "extensions/ServiceRouting.h"
+
 #include "core/AsyncResult.h"
 #include "core/Track.h"
 
@@ -173,6 +175,9 @@ public:
         Q_UNUSED(policy);
         return resolve(track, purpose, std::move(done));
     }
+    virtual std::optional<ServiceRouteResult> trackRoute(
+        const Track &, ServiceRoutingTable::TrackUse = ServiceRoutingTable::TrackUse::Playback) const { return std::nullopt; }
+    virtual QString playbackWaitReason(const Track &, const ServiceRouteResult &) const { return {}; }
     using AdmissionDone = std::function<void(bool, QString)>;
     virtual void cancel(Async::RequestId request) = 0;
     virtual bool requiresPlaybackAdmission(const Track &) const { return false; }

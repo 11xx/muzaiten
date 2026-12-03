@@ -134,21 +134,23 @@ public:
         }
     }
 
+    void setServiceRouting(std::shared_ptr<const ServiceRoutingTable> routing)
+    {
+        m_serviceRouting = std::move(routing);
+    }
+
     void notifyCoverForMedia(const QString &mediaPath, const QString &refKey, const QString &albumKey)
     {
         for (int row = 0; row < m_tracks.size(); ++row) {
             const Track &t = m_tracks.at(row);
             bool match = !mediaPath.isEmpty() && t.path == mediaPath;
             if (!match && (!refKey.isEmpty() || !albumKey.isEmpty())) {
-                if (const auto ref = MediaRef::fromUri(t.path)) {
-                    if (!refKey.isEmpty() && !t.extensionArtworkRef.isEmpty()
-                        && ExtensionCoverRegistry::refKey(ref->extensionId, t.extensionArtworkRef) == refKey) {
-                        match = true;
-                    } else if (!albumKey.isEmpty() && !t.extensionAlbumKey.isEmpty()
-                               && ExtensionCoverRegistry::albumKey(ref->extensionId, t.extensionAlbumKey) == albumKey) {
-                        match = true;
-                    }
-                }
+                const auto route = m_serviceRouting ? m_serviceRouting->routeTrack(t, ServiceRoutingTable::TrackUse::ExtensionAction) : ServiceRouteResult{};
+                const auto conn = m_serviceRouting ? m_serviceRouting->artworkConnection(route) : t.extensionConnectionId;
+                const auto ref = MediaRef::fromUri(t.path);
+                const auto ext = m_serviceRouting ? route.extensionId : ref ? ref->extensionId : QString{};
+                match = (!refKey.isEmpty() && ExtensionCoverRegistry::refKey(ext, t.extensionArtworkRef, conn) == refKey)
+                    || (!albumKey.isEmpty() && ExtensionCoverRegistry::albumKey(ext, t.extensionAlbumKey, conn) == albumKey);
             }
             if (match) {
                 const QModelIndex idx = index(row, kCoverColumn);
@@ -375,6 +377,7 @@ private:
         }
     }
 
+    std::shared_ptr<const ServiceRoutingTable> m_serviceRouting;
     QVector<Track> m_tracks;
     QVector<int> m_hoverRatings;
     std::function<QPixmap(int, const Track &)> m_coverLookup;
@@ -880,29 +883,44 @@ ArtworkFitMode TrackTable::artworkFitMode() const
     return ArtworkFitMode::Fit;
 }
 
+void TrackTable::setServiceRouting(std::shared_ptr<const ServiceRoutingTable> routing)
+{
+    if (m_serviceRouting == routing) return;
+    m_serviceRouting = std::move(routing);
+    clearMissingExtensionArtwork();
+    static_cast<TrackTableModel *>(model())->setServiceRouting(m_serviceRouting);
+    viewport()->update();
+}
+
 QPixmap TrackTable::coverForRow(int row, const Track &track)
 {
     if (track.path.isEmpty()) return {};
-    if (isExtensionMedia(track.path)) {
+    if (track.hasServiceSource()) {
         const auto ref = MediaRef::fromUri(track.path);
-        const QString extId = ref ? ref->extensionId : QString();
+        const auto route = m_serviceRouting ? m_serviceRouting->routeTrack(track, ServiceRoutingTable::TrackUse::ExtensionAction)
+            : ServiceRouteResult{.status = ServiceRouteResult::Status::Routed,
+                                 .extensionId = ref ? ref->extensionId : QString{},
+                                 .connectionId = track.extensionConnectionId};
+        if (route.status != ServiceRouteResult::Status::Routed) return {};
+        const auto &extId = route.extensionId;
+        const auto connectionId = m_serviceRouting ? m_serviceRouting->artworkConnection(route) : route.connectionId;
         const QPixmap cached = ExtensionCoverRegistry::instance().lookup(
-            track.path, extId, track.extensionArtworkRef, track.extensionAlbumKey);
+            track.path, extId, track.extensionArtworkRef, track.extensionAlbumKey, connectionId);
         if (!cached.isNull()) return cached;
         if (m_extensionArtworkFetcher && !extId.isEmpty() && !track.extensionArtworkRef.isEmpty()) {
-            const QString fetchKey = QStringLiteral("ext|") + extId + QLatin1Char('|') + track.extensionArtworkRef;
+            const QString fetchKey = QStringLiteral("ext|") + extId + QLatin1Char('|') + connectionId + QLatin1Char('|') + track.extensionArtworkRef;
             if (!m_pendingArtTokens.contains(fetchKey) && !m_missingArtTokens.contains(fetchKey)) {
                 m_pendingArtTokens.insert(fetchKey);
                 const QPointer<TrackTable> guard(this);
                 const QString mediaPath = track.path;
                 const QString artRef = track.extensionArtworkRef;
                 const QString albumKey = track.extensionAlbumKey;
-                m_extensionArtworkFetcher(track, [guard, fetchKey, mediaPath, extId, artRef, albumKey](QImage img) {
+                m_extensionArtworkFetcher(track, [guard, fetchKey, mediaPath, extId, artRef, albumKey, connectionId](QImage img) {
                     if (!guard) return;
                     guard->m_pendingArtTokens.remove(fetchKey);
                     if (!img.isNull()) {
                         ExtensionCoverRegistry::instance().remember(
-                            mediaPath, extId, artRef, QPixmap::fromImage(img), albumKey);
+                            mediaPath, extId, artRef, QPixmap::fromImage(img), albumKey, connectionId);
                     } else {
                         guard->m_missingArtTokens.insert(fetchKey);
                     }

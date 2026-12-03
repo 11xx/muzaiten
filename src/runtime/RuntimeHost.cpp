@@ -108,7 +108,6 @@ CommandReply executeCommand(AppCore &core, SnapshotPublisher &publisher,
     case Kind::PlayTracksNext:
     case Kind::AppendTracks: {
         auto tracks = command.tracks;
-        if (command.savedQueueTracks) core.queueSession()->routeSavedTracks(tracks);
         core.hydrateExtensionTracks(tracks);
         if (command.kind == Kind::PlayTracksNext) player->playTracksNext(tracks);
         else player->appendTracks(tracks);
@@ -141,12 +140,9 @@ CommandReply executeCommand(AppCore &core, SnapshotPublisher &publisher,
     }
     case Kind::UndoQueueEdit:
     case Kind::RedoQueueEdit: {
-        const auto route = [&core](QVector<Track> &tracks) {
-            core.queueSession()->routeSavedTracks(tracks, /*restoredOnly=*/true);
-        };
         if (command.kind == Kind::UndoQueueEdit) {
-            if (player->undoQueueEdit(route)) emit core.notice(QStringLiteral("Undid queue edit"), 2500);
-        } else if (player->redoQueueEdit(route)) {
+            if (player->undoQueueEdit()) emit core.notice(QStringLiteral("Undid queue edit"), 2500);
+        } else if (player->redoQueueEdit()) {
             emit core.notice(QStringLiteral("Redid queue edit"), 2500);
         }
         break;

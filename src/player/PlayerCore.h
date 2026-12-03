@@ -91,6 +91,7 @@ public:
     explicit PlayerCore(PlaybackBackend *backend, QObject *parent = nullptr);
     ~PlayerCore() override;
     void setMediaResolver(MediaResolver *resolver);
+    void serviceRoutingChanged();
     void setQualityPolicy(QualityPolicy policy);
     const QualityPolicy &qualityPolicy() const { return m_qualityPolicy; }
     void setLongPauseThresholdMs(qint64 thresholdMs) { m_longPauseThresholdMs = std::max<qint64>(0, thresholdMs); }
@@ -176,7 +177,7 @@ public:
     // is false, an external resume coordinator (PlaybackStateKeeper) owns the
     // post-start seek and settlement rather than resolveDsdTakeover().
     bool setPendingDsdResumePosition(qint64 positionMs, bool seekOnResolve = true);
-    bool hasPendingServiceResolution() const { return m_resolveRequest != 0 || m_pendingServiceStart.has_value(); }
+    bool hasPendingServiceResolution() const { return m_resolveRequest != 0 || m_pendingServiceStart.has_value() || m_routeWait.has_value(); }
     void patchExtensionIdentity(const QString &path, const LocalCatalogueIdentity &catalogue, const QString &listingId);
     void backfillCurrentTrackDuration(qint64 durationMs);
 
@@ -197,9 +198,8 @@ public:
     void moveRows(const QVector<int> &rows, int destinationRow);
     void removeRows(const QVector<int> &rows);
     int deduplicateQueue();
-    using QueueTrackRouter = std::function<void(QVector<Track> &)>;
-    bool undoQueueEdit(const QueueTrackRouter &route = {});
-    bool redoQueueEdit(const QueueTrackRouter &route = {});
+    bool undoQueueEdit();
+    bool redoQueueEdit();
     bool canUndoQueueEdit() const { return !m_queueUndoStack.isEmpty(); }
     bool canRedoQueueEdit() const { return !m_queueRedoStack.isEmpty(); }
     // Queue clearing; user confirmation and snapshot/backlog policy stay with
@@ -211,7 +211,6 @@ public:
     bool mergeExtensionTrackMetadata(const QVector<Track> &updates);
     void markTracksMissing(const QStringList &paths);
     void markTracksPresent(const QStringList &paths);
-    void refreshQueueExtensionRoutes(const std::function<bool(Track &)> &refresh);
     void updateTrackRating(const QString &path, int rating0To100, bool hasUserRating, bool useFileFallback = true);
     // After a tag write the file rating equals the user rating; patch all three
     // rating fields. Returns true when the current track was affected.
@@ -271,6 +270,7 @@ signals:
     void trackUnresolvable(const Track &track);
     void dsdTakeoverRequested(const Track &track, const QString &device);
     void trackStartSkipped(const Track &track, const QString &reason);
+    void trackStartBlocked(const QString &reason);
     void repeatModeChanged(RepeatMode mode);
     void shuffleModeChanged(ShuffleMode mode);
     void libraryShufflePercentChanged(int percent);
@@ -419,7 +419,8 @@ private:
         int playNextInsertIndex = -1;
     };
     void pushQueueUndoSnapshot();
-    void restoreQueueEditSnapshot(const QueueEditSnapshot &snapshot, const QueueTrackRouter &route);
+    void restoreQueueEditSnapshot(const QueueEditSnapshot &snapshot);
+    bool sourceMatchesOccurrence(const PlayableSource &source, const Track &track) const;
 
     PlaybackBackend *m_backend = nullptr;
     MediaResolver *m_mediaResolver = nullptr;
@@ -447,7 +448,17 @@ private:
         bool startPaused;
         bool stagedStart;
     };
+    bool blockServiceStart(const Track &track, ServiceStart start, ResolvePurpose purpose,
+                           bool explicitJump = false, bool userInitiated = false);
     std::optional<ServiceStart> m_pendingServiceStart;
+    struct RouteWait {
+        QString occurrenceId;
+        ServiceStart start;
+        ResolvePurpose purpose;
+        bool explicitJump;
+        bool userInitiated;
+    };
+    std::optional<RouteWait> m_routeWait;
     struct ServiceResume {
         qint64 position;
         bool playing;
@@ -522,6 +533,7 @@ private:
     };
     PendingDsdTakeover m_pendingDsdTakeover;
     std::optional<PendingInjectedServiceStart> m_pendingInjectedServiceStart;
+    bool m_waitingInjectedStart = false;
     // Unqueued tracks rejected during the current skip cascade, excluded from
     // subsequent provider proposals until admission succeeds or the cascade ends.
     QSet<QString> m_transientExcludePaths;

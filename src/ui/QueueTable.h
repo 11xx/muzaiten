@@ -1,5 +1,7 @@
 #pragma once
 
+#include "extensions/ServiceRouting.h"
+
 #include "core/AsyncResult.h"
 #include "core/Track.h"
 #include "runtime/CoreCommands.h"
@@ -55,6 +57,7 @@ public:
     void setLoadMoreState(bool hasMore, bool loading = false, bool dynamicFeed = false);
     void setAutoplayEnabled(bool enabled);
     bool autoplayEnabled() const;
+    void setServiceRouting(std::shared_ptr<const ServiceRoutingTable> routing);
     void setPickReasonResolver(std::function<QString(const QString &)> resolver);
     void setTrackFlagResolver(std::function<std::optional<bool>(const Track &, const QString &)> resolver);
     void setAnnotationLoadError(const Async::Error &error, bool refreshFailed);
@@ -152,6 +155,7 @@ private:
     Track currentTrackForAction() const;
     void scheduleRestoreScrollToCurrentRow();
     void restoreScrollToCurrentRowOnce();
+    std::shared_ptr<const ServiceRoutingTable> m_serviceRouting;
     QPixmap coverForRow(int row, const Track &track);
     void onArtworkReady(const QString &token, const QImage &image, quint64 generation);
     void onArtworkMissing(const QString &token, quint64 generation);

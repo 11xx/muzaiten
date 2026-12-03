@@ -576,6 +576,10 @@ public:
             font.setItalic(true);
             return font;
         }
+        const bool routeBlocked = item.routeIssue.kind != ListingRouteFailure::Kind::None;
+        if (role == TrackTableRoles::MutedTextRole) return routeBlocked;
+        if (role == Qt::ForegroundRole && routeBlocked)
+            return QApplication::palette().color(QPalette::Disabled, QPalette::Text);
         if (role == Qt::ForegroundRole) {
             // Tint rows that need manual attention; keep Matched at the default
             // colour. The bracketed status text and italic (FontRole) are unchanged.
@@ -617,6 +621,7 @@ public:
         case OrdinalColumn:
             return item.status == PlaylistItemStatus::Missing ? QStringLiteral("×") : QString::number(item.ordinal + 1);
         case TitleColumn: {
+            if (routeBlocked) return QStringLiteral("⊘ %1").arg(item.titleSnapshot);
             const QString status = statusLabel(item.status);
             const QString title = item.status == PlaylistItemStatus::Missing
                 ? QStringLiteral("× %1").arg(item.titleSnapshot)

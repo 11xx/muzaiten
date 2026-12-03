@@ -989,18 +989,19 @@ void ExtensionLeasesReportingTest::acknowledgementsAndPlaybackFollowTheRecordedA
     connect(&player, &PlayerCore::playbackSessionEvent, fx.host.get(), &ExtensionHost::recordSessionEvent);
     auto track = makeExtTrack(id, u"retained-first"_s);
     track.extensionConnectionId = first.id;
+    QSignalSpy blocked(&player, &PlayerCore::trackStartBlocked);
     QSignalSpy skipped(&player, &PlayerCore::trackStartSkipped);
-    player.resetQueue({track});
+    QSignalSpy attempts(&player, &PlayerCore::playbackSessionEvent);
+    player.resetQueue({track}, 0, 1);
     player.playAt(0);
-    QTRY_COMPARE(skipped.size(), 1);
+    QCOMPARE(blocked.size(), 1);
+    QVERIFY(skipped.isEmpty());
+    QVERIFY(attempts.isEmpty());
+    QCOMPARE(player.queueIndex(), 0);
+    QCOMPARE(player.playNextInsertIndex(), 1);
     QVERIFY(backend->playUrls.isEmpty());
     QVERIFY(readJsonl(resolvePath).isEmpty());
-
-    QTRY_COMPARE(fx.outboxEvents(id).size(), 4);
-    const auto failure = fx.outboxEvents(id).last();
-    QCOMPARE(failure.value(u"reason"_s).toString(), u"resolve_failed"_s);
-    QCOMPARE(failure.value(u"connection"_s).toString(), first.id);
-    QVERIFY(!failure.contains(u"generation"_s));
+    QCOMPARE(fx.outboxEvents(id).size(), 3);
 
     track.extensionConnectionId = second.id;
     player.resetQueue({track});
@@ -1022,6 +1023,7 @@ void ExtensionLeasesReportingTest::acknowledgementsAndPlaybackFollowTheRecordedA
     PlayerCore lazyPlayer(lazyBackend);
     lazyPlayer.setMediaResolver(&lazy.host->resolver());
     QSignalSpy lazySkipped(&lazyPlayer, &PlayerCore::trackStartSkipped);
+    QSignalSpy lazyBlocked(&lazyPlayer, &PlayerCore::trackStartBlocked);
     auto retained = makeExtTrack(lazyId, u"lazy-occurrence"_s);
     retained.extensionConnectionId = stored.id;
     lazyPlayer.resetQueue({retained});
@@ -1038,7 +1040,8 @@ void ExtensionLeasesReportingTest::acknowledgementsAndPlaybackFollowTheRecordedA
     retained.extensionConnectionId = replacement.id;
     lazyPlayer.resetQueue({retained});
     lazyPlayer.playAt(0);
-    QTRY_COMPARE(lazySkipped.size(), 1);
+    QTRY_COMPARE(lazyBlocked.size(), 1);
+    QVERIFY(lazySkipped.isEmpty());
     QCOMPARE(lazyBackend->playUrls.size(), 1);
     QCOMPARE(readJsonl(QDir(lazy.stateDir(lazyId)).filePath(u"resolves.jsonl"_s)).size(), 1);
 
@@ -1786,10 +1789,17 @@ void ExtensionLeasesReportingTest::outboxDurabilityLocalFailureStopsAdmissionUps
     {
         HostFixture badStore;
         QVERIFY(badStore.dir.isValid());
-        // Create a directory where the sqlite file belongs so opening/initializing outbox fails.
-        QVERIFY(QDir().mkpath(badStore.paths.outboxPath));
         QVERIFY(badStore.addE1b(u"example.storefail"_s));
+        QVERIFY(badStore.start());
+        QVERIFY(badStore.host->setEnabled(u"example.storefail"_s, true));
+        QVERIFY(badStore.close());
+
+        // The approved provider restarts with a path that cannot hold the outbox.
+        badStore.paths.outboxPath = badStore.dir.filePath(u"unavailable.sqlite"_s);
+        QVERIFY(QDir().mkpath(badStore.paths.outboxPath));
         QVERIFY(badStore.start(/*expectStorageReady=*/false));
+        QTRY_COMPARE(badStore.host->serviceRouting()->connectionStorage(),
+                     ServiceRoutingTable::ConnectionStorage::Unavailable);
         QVERIFY(!badStore.host->isStorageHealthy());
         QString err;
         QVERIFY(!badStore.host->canAdmitReportablePlayback(u"example.storefail"_s, &err));

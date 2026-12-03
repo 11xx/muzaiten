@@ -387,6 +387,12 @@ public:
               .request = [this](QString id, QString method, QJsonObject params, auto done) {
                   return request(id, method, params, std::move(done));
               },
+              .routeTrack = [this](const Track &track, ServiceRoutingTable::TrackUse use) {
+                  return q->serviceRouting()->routeTrack(track, use);
+              },
+              .playbackWaitReason = [this](const Track &track, const ServiceRouteResult &route) {
+                  return q->serviceRouting()->playbackWaitReason(track, route);
+              },
               .cancel = [this](auto id) { cancel(id); },
               .hasLeaseGrant = [this](const QString &id) {
                   const auto *entry = find(id);
@@ -415,8 +421,8 @@ public:
                   return canAdmitReportablePlayback(id, errorOut);
               },
               .requiresPlaybackAdmission = [this](const Track &track) {
-                  const auto ref = MediaRef::fromUri(track.path);
-                  return ref && reportable(find(ref->extensionId));
+                  const auto route = q->serviceRouting()->routeTrack(track);
+                  return reportable(find(route.extensionId));
               },
               .admitPlayback = [this](const PlaybackSessionEvent &event, MediaResolver::AdmissionDone done) {
                   appendReport(event, std::move(done));
@@ -514,10 +520,11 @@ public:
                 || status.availableOptional.contains(QStringLiteral("media.resolve"));
             row.grantedMediaResolve = row.enabled && status.granted.contains(QStringLiteral("media.resolve"));
             row.usesConnections = row.enabled && status.granted.contains(QStringLiteral("connections"));
+            row.reportsPlayback = row.enabled && reportable(&entry);
             row.services = status.services;
             row.serviceItems = status.serviceItems;
             const ExtensionStoredConnection *activeConn = nullptr;
-            if (connectionStorage == ServiceRoutingTable::ConnectionStorage::Loaded && !entry.removing) {
+            if (row.enabled && connectionStorage == ServiceRoutingTable::ConnectionStorage::Loaded && !entry.removing) {
                 if (entry.binding && !entry.binding->id.isEmpty()) {
                     row.activeConnectionId = entry.binding->id;
                     for (const auto &conn : entry.connections) {
@@ -532,6 +539,12 @@ public:
                         row.activeConnectionId = conn->status.ref.id;
                         activeConn = conn;
                     }
+                }
+            }
+            for (const auto &conn : entry.connections) {
+                if (!conn.status.ref.id.isEmpty() && !conn.accountHash.isEmpty()) {
+                    row.accountPinsByConnection.insert(conn.status.ref.id,
+                                                       QString::fromLatin1(conn.accountHash.toHex()));
                 }
             }
             if (activeConn && !activeConn->accountHash.isEmpty()) {
@@ -2347,7 +2360,8 @@ public:
         const auto key = playbackOffer.key;
         constexpr int side = static_cast<int>(playbackSize);
         if (key && cached && cached->key == *key && cached->rgba.size() == side * side * 4) {
-            emit q->playbackArtworkReady({handle, std::move(cached->rgba), {}});
+            emit q->playbackArtworkReady({handle, std::move(cached->rgba), {},
+                                          playbackCover->session.extension, playbackCover->session.connection.id});
             if (!pendingTrackThumbs.isEmpty()) {
                 QTimer::singleShot(0, q, [this] { pumpPendingTrackThumbnails(); });
             }
@@ -2377,7 +2391,8 @@ public:
                     emit q->trackThumbnailVerified(cover.session.extension, cover.descriptor.ref,
                                                    QString::fromLatin1(verified.sha256->toHex()));
                 }
-                emit q->playbackArtworkReady({handle, std::move(reply.value->image.rendition), admission});
+                emit q->playbackArtworkReady({handle, std::move(reply.value->image.rendition), admission,
+                                              cover.session.extension, cover.session.connection.id});
             }
         }, playbackSize);
     }
@@ -2444,6 +2459,13 @@ public:
                 continue;
             }
             const ExtensionConnectionRef conn = *entry->binding;
+            if (conn.id != pendingTrackThumbs.at(idx).connectionId) {
+                auto job = pendingTrackThumbs.takeAt(idx);
+                for (auto &cb : job.callbacks) {
+                    if (cb) QTimer::singleShot(0, q, [cb = std::move(cb)]() mutable { cb({}, 0, {}); });
+                }
+                continue;
+            }
             ExtensionCatalogue::Session session{extId, entry->approval.fingerprint, entry->generation, conn};
             const QString admissionErr = artworkSessionAdmission(session);
             if (!admissionErr.isEmpty()) {
@@ -3869,25 +3891,13 @@ std::optional<ExtensionArtwork::CacheKey> ExtensionHost::trackThumbnailCacheKey(
     const QByteArray digest = QByteArray::fromHex(sha256Hex.toLatin1());
     if (digest.size() != 32) return std::nullopt;
     const auto *entry = d->find(extensionId);
-    if (!entry) return std::nullopt;
-    ExtensionConnectionRef conn;
-    if (entry->binding) {
-        conn = *entry->binding;
-    } else {
-        for (const auto &stored : entry->connections) {
-            if (stored.removed || stored.status.retired) continue;
-            if (!connectionId.isEmpty() && stored.status.ref.id == connectionId) {
-                conn = stored.status.ref;
-                break;
-            }
-            if (conn.id.isEmpty()) {
-                conn = stored.status.ref;
-            }
-        }
-        if (conn.id.isEmpty() && !connectionId.isEmpty()) {
-            conn.id = connectionId;
-        }
-    }
+    if (!entry || !entry->enabled || entry->removing
+        || entry->approval.fingerprint != entry->manifest.fingerprint) return std::nullopt;
+    const auto current = serviceRouting()->connectionForAccountPin(extensionId, connectionId);
+    if (!current) return std::nullopt;
+    const auto *stored = d->currentConnection(*entry);
+    const auto conn = entry->binding.value_or(stored ? stored->status.ref : ExtensionConnectionRef{});
+    if (!current->isEmpty() && conn.id != *current) return std::nullopt;
     if (conn.id.isEmpty()) return std::nullopt;
     ExtensionCatalogue::Session session{extensionId, entry->approval.fingerprint, entry->generation, conn};
     ExtensionCatalogue::Artwork descriptor{artworkRef, digest, std::nullopt, std::nullopt, {}};
@@ -3900,7 +3910,6 @@ Async::RequestId ExtensionHost::requestTrackThumbnail(
     const QString &sha256Hex)
 {
     using namespace ExtensionArtwork;
-    Q_UNUSED(connectionId);
     if (!done || extensionId.isEmpty() || artworkRef.isEmpty() || d->shuttingDown) {
         if (done) QTimer::singleShot(0, this, [done = std::move(done)]() mutable { done({}, 0, {}); });
         return 0;
@@ -3908,6 +3917,11 @@ Async::RequestId ExtensionHost::requestTrackThumbnail(
     auto *entry = d->find(extensionId);
     if (!entry || !entry->enabled || entry->blocked || entry->removing
         || !entry->manifest.status.granted.contains(ExtensionArtwork::capability)) {
+        QTimer::singleShot(0, this, [done = std::move(done)]() mutable { done({}, 0, {}); });
+        return 0;
+    }
+    const auto current = serviceRouting()->connectionForAccountPin(extensionId, connectionId);
+    if (!current) {
         QTimer::singleShot(0, this, [done = std::move(done)]() mutable { done({}, 0, {}); });
         return 0;
     }
@@ -3929,7 +3943,7 @@ Async::RequestId ExtensionHost::requestTrackThumbnail(
     } else {
         const auto *storedConn = d->currentConnection(*entry);
         const bool hasStoredConn = storedConn && storedConn->fingerprint == entry->manifest.fingerprint;
-        if (!hasStoredConn) {
+        if (!hasStoredConn || (!current->isEmpty() && storedConn->status.ref.id != *current)) {
             QTimer::singleShot(0, this, [done = std::move(done)]() mutable { done({}, 0, {}); });
             return 0;
         }
@@ -3938,6 +3952,10 @@ Async::RequestId ExtensionHost::requestTrackThumbnail(
             return 0;
         }
         conn = storedConn->status.ref;
+    }
+    if (!current->isEmpty() && conn.id != *current) {
+        QTimer::singleShot(0, this, [done = std::move(done)]() mutable { done({}, 0, {}); });
+        return 0;
     }
     const QString key = extensionId + QLatin1Char('|') + conn.id + QLatin1Char('|') + artworkRef;
     if (const auto activeIt = d->activeTrackThumbCallbacks.find(key); activeIt != d->activeTrackThumbCallbacks.end()) {

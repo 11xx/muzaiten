@@ -1,5 +1,7 @@
 #pragma once
 
+#include "extensions/ServiceRouting.h"
+
 #include <QHash>
 #include <QImage>
 #include <QPixmap>
@@ -37,6 +39,7 @@ public:
     void setTracks(const QVector<Track> &tracks);
     void setArtworkCache(ArtworkCache *cache);
     void setExtensionArtworkFetcher(std::function<void(const Track &, std::function<void(QImage)>)> fetcher);
+    void setServiceRouting(std::shared_ptr<const ServiceRoutingTable> routing);
     void clearMissingExtensionArtwork();
     void setArtworkFitMode(ArtworkFitMode mode, bool emitChanged = false);
     ArtworkFitMode artworkFitMode() const;
@@ -115,6 +118,7 @@ private:
     void setCurrentTrackMarked(bool marked);
     void setHoveredRow(int row);
     void updateHoverFromCursor();
+    std::shared_ptr<const ServiceRoutingTable> m_serviceRouting;
     QPixmap coverForRow(int row, const Track &track);
     void onArtworkReady(const QString &token, const QImage &image, quint64 generation);
     void onArtworkMissing(const QString &token, quint64 generation);

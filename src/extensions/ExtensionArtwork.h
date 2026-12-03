@@ -63,6 +63,8 @@ struct PlaybackImage {
     QUuid handle;
     QByteArray rgba;
     std::optional<CacheKey> admission;
+    QString extensionId;
+    QString connectionId;
 };
 }
 Q_DECLARE_METATYPE(ExtensionArtwork::RouteImage)

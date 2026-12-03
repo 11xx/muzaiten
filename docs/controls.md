@@ -51,6 +51,11 @@ queue view center the playing row. Clicking the player bar's buttons and
 sliders leaves keyboard focus in the current view, so its keys keep working;
 Tab still reaches them.
 
+Muted extension rows show their waiting reason on hover. When playback waits
+for accounts to load, the queue cursor and the play-next range stay in place.
+A saved playback position and its playing or paused state resume when the
+required account storage is ready.
+
 ## Context menus
 
 Every track surface (library table, queue, playlists, search results,

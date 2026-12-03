@@ -22,30 +22,30 @@ public:
         return registry;
     }
 
-    static QString refKey(const QString &extensionId, const QString &artworkRef)
+    static QString refKey(const QString &extensionId, const QString &artworkRef, const QString &connectionId = {})
     {
         if (extensionId.isEmpty() || artworkRef.isEmpty()) return {};
-        return extensionId + QLatin1Char('|') + artworkRef;
+        return extensionId + QLatin1Char('|') + connectionId + QLatin1Char('|') + artworkRef;
     }
 
-    static QString albumKey(const QString &extensionId, const QString &releaseKey)
+    static QString albumKey(const QString &extensionId, const QString &releaseKey, const QString &connectionId = {})
     {
         if (extensionId.isEmpty() || releaseKey.isEmpty()) return {};
-        return extensionId + QStringLiteral("|alb|") + releaseKey;
+        return extensionId + QLatin1Char('|') + connectionId + QStringLiteral("|alb|") + releaseKey;
     }
 
     void remember(const QString &mediaPath, const QString &extensionId,
                   const QString &artworkRef, const QPixmap &pixmap,
-                  const QString &releaseKey = {})
+                  const QString &releaseKey = {}, const QString &connectionId = {})
     {
         if (pixmap.isNull()) return;
-        const QString rk = refKey(extensionId, artworkRef);
-        const QString ak = albumKey(extensionId, releaseKey);
+        const QString rk = refKey(extensionId, artworkRef, connectionId);
+        const QString ak = albumKey(extensionId, releaseKey, connectionId);
         if (mediaPath.isEmpty() && rk.isEmpty() && ak.isEmpty()) return;
 
         const quint64 stamp = ++m_stamp;
         if (!mediaPath.isEmpty()) {
-            m_byMediaPath.insert(mediaPath, {pixmap, extensionId, stamp});
+            m_byMediaPath.insert(connectionId + QLatin1Char('|') + mediaPath, {pixmap, extensionId, stamp});
             trimIfNeeded(m_byMediaPath);
         }
         if (!rk.isEmpty()) {
@@ -72,16 +72,16 @@ public:
     }
 
     QPixmap lookup(const QString &mediaPath, const QString &extensionId,
-                   const QString &artworkRef, const QString &releaseKey = {}) const
+                   const QString &artworkRef, const QString &releaseKey = {}, const QString &connectionId = {}) const
     {
         if (!mediaPath.isEmpty()) {
-            const auto it = m_byMediaPath.find(mediaPath);
+            const auto it = m_byMediaPath.find(connectionId + QLatin1Char('|') + mediaPath);
             if (it != m_byMediaPath.end() && !it.value().pixmap.isNull()) {
                 it.value().lastUsed = ++m_stamp;
                 return it.value().pixmap;
             }
         }
-        const QString rk = refKey(extensionId, artworkRef);
+        const QString rk = refKey(extensionId, artworkRef, connectionId);
         if (!rk.isEmpty()) {
             const auto it = m_byRefKey.find(rk);
             if (it != m_byRefKey.end() && !it.value().pixmap.isNull()) {
@@ -89,7 +89,7 @@ public:
                 return it.value().pixmap;
             }
         }
-        const QString ak = albumKey(extensionId, releaseKey);
+        const QString ak = albumKey(extensionId, releaseKey, connectionId);
         if (!ak.isEmpty()) {
             const auto it = m_byAlbumKey.find(ak);
             if (it != m_byAlbumKey.end() && !it.value().pixmap.isNull()) {

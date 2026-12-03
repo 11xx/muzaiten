@@ -591,6 +591,7 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
     connect(m_trackFailureBanner, &ReadFailureBanner::retryRequested, this, &MainWindow::refreshTrackTable);
     trackPaneLayout->addWidget(m_trackFailureBanner);
     m_trackTable = new TrackTable(trackPane);
+    m_trackTable->setServiceRouting(m_core->serviceRouting());
     trackPaneLayout->addWidget(m_trackTable, 1);
     m_trackTable->setTrackFlagResolver([this](const Track &track, const QString &flag) -> std::optional<bool> {
         if (track.localFile || track.localCatalogue) {
@@ -687,6 +688,7 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
     connect(m_albumGrid, &AlbumGrid::releaseRatingMenuRequested,
         m_ratingSyncController, &RatingSyncController::appendReleaseRatingMenu);
     for (auto *table : m_rightSidebar->findChildren<QueueTable *>()) {
+        table->setServiceRouting(m_core->serviceRouting());
         connect(table, &QueueTable::personalMenuRequested, m_ratingSyncController, &RatingSyncController::appendTrackPersonalMenu);
     }
     m_queueAutoplay = m_state->setting(QStringLiteral("queue.autoplay"), QStringLiteral("0")) == QStringLiteral("1");
@@ -777,9 +779,12 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
                                   QImage::Format_RGBA8888).copy();
         if (m_artworkCache && cover.admission) m_artworkCache->storeExtensionRendition(*cover.admission, image);
         const Track cur = m_player->currentTrack();
-        if (const auto ref = MediaRef::fromUri(cur.path)) {
-            ExtensionCoverRegistry::instance().remember(cur.path, ref->extensionId, cur.extensionArtworkRef,
-                                                        QPixmap::fromImage(image), cur.extensionAlbumKey);
+        const auto routing = m_core->serviceRouting();
+        const auto route = routing->routeTrack(cur);
+        if (route.status == ServiceRouteResult::Status::Routed && route.extensionId == cover.extensionId
+            && routing->artworkConnection(route) == cover.connectionId) {
+            ExtensionCoverRegistry::instance().remember(cur.path, route.extensionId, cur.extensionArtworkRef,
+                QPixmap::fromImage(image), cur.extensionAlbumKey, cover.connectionId);
         }
         onArtworkReady(QStringLiteral("current"), image, m_currentArtGeneration);
     });
@@ -1186,8 +1191,11 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
             if (!extension || extension->activeConnectionId != m_activeExtensionRadio->accountPin)
                 dismissActiveExtensionRadio();
         }
+        for (auto *table : findChildren<QueueTable *>()) table->setServiceRouting(routing);
+        if (m_trackTable) m_trackTable->setServiceRouting(routing);
         if (m_libraryReader) m_libraryReader->setServiceRouting(std::move(routing));
         if (m_playlistView) m_playlistView->reloadPlaylists();
+        refreshSavedQueuePlaylistEntries();
     });
     connect(m_playerBar, &PlayerBar::extensionDestinationRequested, this, &MainWindow::openCatalogue);
     connect(m_playerBar, &PlayerBar::manageExtensionsRequested, this, [this] {
@@ -2582,6 +2590,7 @@ QueueScreen *MainWindow::ensureQueueScreen()
         playQueueIndex(index, /*notifyScrobbler=*/true, /*startPaused=*/false, /*explicitJump=*/true);
     });
     for (auto *table : m_queueScreen->findChildren<QueueTable *>()) {
+        table->setServiceRouting(m_core->serviceRouting());
         connect(table, &QueueTable::personalMenuRequested, m_ratingSyncController, &RatingSyncController::appendTrackPersonalMenu);
     }
     connect(m_queueScreen, &QueueScreen::queueTrackRatingChanged, this, [this](const Track &track, int rating) {
@@ -3587,19 +3596,15 @@ void MainWindow::openCatalogue(const QString &extensionId, const QString &destin
 void MainWindow::openExtensionTrackDetail(const Track &track, ExtensionCatalogue::SubjectKind kind,
                                           const QString &displayTitle)
 {
-    const auto ref = MediaRef::fromUri(track.path);
     const bool album = kind == ExtensionCatalogue::SubjectKind::Release;
     const auto &itemKey = album ? track.extensionAlbumKey : track.extensionArtistKey;
-    if (!ref || itemKey.isEmpty()) return;
-    if (!track.extensionRouteError.isEmpty()) {
-        statusBar()->showMessage(track.extensionRouteError, 5000);
+    if (itemKey.isEmpty() || !track.hasServiceSource()) return;
+    const auto route = m_core->serviceRouting()->routeTrack(track, ServiceRoutingTable::TrackUse::ExtensionAction);
+    if (route.status != ServiceRouteResult::Status::Routed) {
+        statusBar()->showMessage(route.message, 5000);
         return;
     }
-    const auto &extensionId = ref->extensionId;
-    if (!m_core->serviceRouting()->connectionForAccountPin(extensionId, track.extensionConnectionId)) {
-        statusBar()->showMessage(QStringLiteral("Sign in to the owning account to use this item."), 5000);
-        return;
-    }
+    const auto &extensionId = route.extensionId;
     const auto extension = std::ranges::find(m_extensions, extensionId, &ExtensionStatus::id);
     if (extension == m_extensions.end() || !extensionCanInvokeActions(extension->state)
         || !extension->granted.contains(ExtensionCatalogue::capability)
@@ -3619,7 +3624,7 @@ void MainWindow::openExtensionTrackDetail(const Track &track, ExtensionCatalogue
     if (m_navBar) m_navBar->setExtensions(m_extensions, extCopy.id);
     m_catalogueView->setExtensions(m_extensions);
     const auto &title = displayTitle.isEmpty() ? (album ? track.albumTitle : track.artistName) : displayTitle;
-    m_catalogueView->openItemDetail(extCopy, kind, itemKey, title, track.extensionConnectionId);
+    m_catalogueView->openItemDetail(extCopy, kind, itemKey, title, route.connectionId);
 }
 
 bool MainWindow::showDemoArtist(const QString &artistName)
@@ -4035,7 +4040,14 @@ QVector<SavedQueuePlaylistEntry> MainWindow::savedQueuePlaylistEntries() const
         entry.kind = kind;
         entry.items.reserve(tracks.size());
         for (int i = 0; i < tracks.size(); ++i) {
-            PlaylistItem item = playlistItemFromTrack(tracks.at(i), QString());
+            const Track &track = tracks.at(i);
+            PlaylistItem item = playlistItemFromTrack(track, QString());
+            const auto route = m_core->serviceRouting()->routeTrack(track);
+            const auto wait = m_core->serviceRouting()->playbackWaitReason(track, route);
+            if (route.status != ServiceRouteResult::Status::Routed || !wait.isEmpty()) {
+                item.routeIssue.kind = ListingRouteFailure::Kind::NoProvider;
+                item.routeIssue.message = wait.isEmpty() ? route.message : wait;
+            }
             item.ordinal = i;
             entry.items.push_back(item);
         }
@@ -4080,7 +4092,6 @@ void MainWindow::enqueueSavedQueueTracks(const QVector<Track> &tracks, bool play
     m_core->post(CoreCommand{
         .kind = playNext ? CoreCommand::Kind::PlayTracksNext : CoreCommand::Kind::AppendTracks,
         .tracks = tracks,
-        .savedQueueTracks = true,
     });
 }
 
@@ -4441,30 +4452,35 @@ void MainWindow::startExtensionRadioFromTrack(const QString &extensionId, const 
 
 void MainWindow::startExtensionRadioFromTrackImpl(const QString &extensionId, const Track &seedTrack, bool appendOnly)
 {
-    if (!seedTrack.extensionRouteError.isEmpty()) {
-        if (appendOnly) m_autoplayTopUpInFlight = false;
-        else statusBar()->showMessage(seedTrack.extensionRouteError, 5000);
-        return;
-    }
     ExtensionRadioSeed seed;
-    QString accountPin;
-    if (const auto ref = MediaRef::fromUri(seedTrack.path); ref && ref->extensionId == extensionId) {
-        accountPin = seedTrack.extensionConnectionId;
-        seed.kind = QStringLiteral("item");
-        seed.id = ref->item;
-    } else {
-        seed.kind = QStringLiteral("track");
-        seed.title = seedTrack.title.isEmpty() ? seedTrack.filename : seedTrack.title;
-        seed.artist = seedTrack.artistName.isEmpty() ? seedTrack.albumArtistName : seedTrack.artistName;
-        seed.album = seedTrack.albumTitle;
-        seed.durationMs = seedTrack.durationMs;
-    }
+    seed.kind = QStringLiteral("track");
+    seed.title = seedTrack.title.isEmpty() ? seedTrack.filename : seedTrack.title;
+    seed.artist = seedTrack.artistName.isEmpty() ? seedTrack.albumArtistName : seedTrack.artistName;
+    seed.album = seedTrack.albumTitle;
+    seed.durationMs = seedTrack.durationMs;
     if (!appendOnly) {
         statusBar()->showMessage(QStringLiteral("Starting extension radio..."), 3000);
     }
     const QString seedPath = seedTrack.path;
     QPointer<MainWindow> guard(this);
-    m_core->post([guard, extensionId, seed, seedPath, appendOnly, accountPin](AppCore &core) {
+    m_core->post([guard, extensionId, seedTrack, seed, seedPath, appendOnly](AppCore &core) mutable {
+        QString accountPin;
+        if (seedTrack.hasServiceSource()) {
+            const auto route = core.serviceRouting()->routeTrack(seedTrack, ServiceRoutingTable::TrackUse::ExtensionAction);
+            if (route.status != ServiceRouteResult::Status::Routed) {
+                QMetaObject::invokeMethod(guard, [guard, appendOnly, message = route.message] {
+                    if (!guard) return;
+                    if (appendOnly) guard->m_autoplayTopUpInFlight = false;
+                    else guard->statusBar()->showMessage(message, 5000);
+                }, Qt::QueuedConnection);
+                return;
+            }
+            if (const auto ref = MediaRef::fromUri(route.uri); ref && ref->extensionId == extensionId) {
+                accountPin = route.connectionId;
+                seed.kind = QStringLiteral("item");
+                seed.id = ref->item;
+            }
+        }
         core.extensionHost()->startExtensionRadio(extensionId, seed, {},
             [guard, extensionId, seedPath, appendOnly](Async::Result<ExtensionRadioPage> result) {
                 QMetaObject::invokeMethod(guard, [guard, extensionId, seedPath, appendOnly, result = std::move(result)]() mutable {
@@ -4757,17 +4773,18 @@ void MainWindow::maybeAutoplayQueueTopUp()
 
 void MainWindow::fetchExtensionTrackThumbnail(const Track &track, std::function<void(QImage)> done)
 {
-    if (!done || !m_core || track.extensionArtworkRef.isEmpty() || !track.extensionRouteError.isEmpty()) {
+    if (!done || !m_core || track.extensionArtworkRef.isEmpty()) {
         if (done) done({});
         return;
     }
-    const auto ref = MediaRef::fromUri(track.path);
-    if (!ref || ref->extensionId.isEmpty()) {
+    const auto routing = m_core->serviceRouting();
+    const auto route = routing->routeTrack(track, ServiceRoutingTable::TrackUse::ExtensionAction);
+    if (route.status != ServiceRouteResult::Status::Routed || route.extensionId.isEmpty()) {
         done({});
         return;
     }
-    const QString extId = ref->extensionId;
-    const QString connId = track.extensionConnectionId;
+    const QString extId = route.extensionId;
+    const QString connId = routing->artworkConnection(route);
     const QString artRef = track.extensionArtworkRef;
     const QString sha256 = track.extensionArtworkSha256;
 
@@ -4958,36 +4975,30 @@ void MainWindow::pushTracksToRemotePlaylist(const QString &suggestedTitle, const
         if (idx < 0) return;
         extId = providers.at(idx).first;
     }
-    QStringList itemKeys;
-    QSet<QString> accountPins;
-    for (const Track &t : tracks) {
-        if (const auto ref = MediaRef::fromUri(t.path); ref && ref->extensionId == extId) {
-            if (!t.extensionRouteError.isEmpty()) {
-                statusBar()->showMessage(t.extensionRouteError, 5000);
-                return;
-            }
-            if (!t.extensionConnectionId.isEmpty()) accountPins.insert(t.extensionConnectionId);
-            itemKeys.push_back(ref->item);
-        }
-    }
-    if (itemKeys.isEmpty()) {
-        statusBar()->showMessage(QStringLiteral("No tracks from the selected extension in queue to push"), 5000);
-        return;
-    }
     QPointer<MainWindow> guard(this);
-    m_core->post([guard, extId, suggestedTitle, itemKeys, accountPins](AppCore &core) {
+    m_core->post([guard, extId, suggestedTitle, tracks](AppCore &core) {
+        const auto showFailure = [guard](QString message) {
+            QMetaObject::invokeMethod(guard, [guard, message = std::move(message)] {
+                if (guard) guard->statusBar()->showMessage(message, 5000);
+            }, Qt::QueuedConnection);
+        };
+        QStringList itemKeys;
         QString accountPin;
         const auto routing = core.serviceRouting();
-        for (const auto &pin : accountPins) {
-            const auto connection = routing->connectionForAccountPin(extId, pin);
-            if (!connection) {
-                QMetaObject::invokeMethod(guard, [guard] {
-                    if (guard) guard->statusBar()->showMessage(
-                        QStringLiteral("Sign in to the owning account to use these items."), 5000);
-                }, Qt::QueuedConnection);
-                return;
-            }
-            accountPin = *connection;
+        for (const Track &track : tracks) {
+            if (!track.hasServiceSource()) continue;
+            const auto route = routing->routeTrack(track, ServiceRoutingTable::TrackUse::ExtensionAction);
+            if (route.extensionId != extId) continue;
+            if (route.status != ServiceRouteResult::Status::Routed) return showFailure(route.message);
+            const auto ref = MediaRef::fromUri(route.uri);
+            if (!ref) continue;
+            itemKeys.push_back(ref->item);
+            if (!route.connectionId.isEmpty()) accountPin = route.connectionId;
+        }
+        if (itemKeys.isEmpty())
+            return showFailure(QStringLiteral("No tracks from the selected extension in queue to push"));
+        if (accountPin.isEmpty()) {
+            if (const auto extension = routing->extension(extId)) accountPin = extension->activeConnectionId;
         }
         core.extensionHost()->listExtensionPlaylists(extId, {},
             [guard, extId, suggestedTitle, itemKeys, accountPin](Async::Result<ExtensionPlaylistList> result) {
@@ -5847,11 +5858,9 @@ void MainWindow::jumpToTrackInfoArtist(const QString &artistName)
 {
     if (m_player) {
         const Track current = m_player->currentTrack();
-        if (isExtensionMedia(current.path) && !current.extensionArtistKey.isEmpty()) {
-            if (const auto ref = MediaRef::fromUri(current.path); ref && !ref->extensionId.isEmpty()) {
-                openExtensionTrackDetail(current, ExtensionCatalogue::SubjectKind::Artist, artistName);
-                return;
-            }
+        if (current.hasServiceSource() && !current.extensionArtistKey.isEmpty()) {
+            openExtensionTrackDetail(current, ExtensionCatalogue::SubjectKind::Artist, artistName);
+            return;
         }
     }
     if (browsingLocalCatalogue()) {
@@ -5878,11 +5887,9 @@ void MainWindow::jumpToTrackInfoAlbum(const QString &artistName, const QString &
 {
     if (m_player) {
         const Track current = m_player->currentTrack();
-        if (isExtensionMedia(current.path) && !current.extensionAlbumKey.isEmpty()) {
-            if (const auto ref = MediaRef::fromUri(current.path); ref && !ref->extensionId.isEmpty()) {
-                openExtensionTrackDetail(current, ExtensionCatalogue::SubjectKind::Release, albumTitle);
-                return;
-            }
+        if (current.hasServiceSource() && !current.extensionAlbumKey.isEmpty()) {
+            openExtensionTrackDetail(current, ExtensionCatalogue::SubjectKind::Release, albumTitle);
+            return;
         }
     }
     if (browsingLocalCatalogue()) {

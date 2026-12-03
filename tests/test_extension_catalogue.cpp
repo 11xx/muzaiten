@@ -1,6 +1,10 @@
 #include "NavigationFixture.h"
 #include "StoreFixtureFile.h"
 #include "core/MediaRef.h"
+#include "ui/QueueStore.h"
+#include "ui/QueueTable.h"
+#include "ui/TrackClipboard.h"
+#include "ui/DenseTableDelegate.h"
 #include "domain/PortableMatch.h"
 #include "ui/CatalogueTrackTable.h"
 #include "ui/ExtensionCatalogueView.h"
@@ -336,7 +340,8 @@ void insertListingOwner(domain::DomainCoordinator &owner, const domain::CorePath
 }
 
 bool writeAccountRoutingHelper(const QTemporaryDir &root, const QString &extId,
-                               const QString &manifestDir, const QString &resolveLogPath)
+                               const QString &manifestDir, const QString &resolveLogPath,
+                               bool connected = true, bool reports = false)
 {
     const QString binDir = root.filePath(u"bin"_s);
     if (!QDir().mkpath(manifestDir)) return false;
@@ -381,9 +386,12 @@ for raw in sys.stdin:
     t = msg.get("type")
     if t == "hello":
         emit({"type": "hello", "protocol_version": 1,
-              "extension": {"id": "example.conniso", "version": "1.0"},
+              "extension": {"id": %3, "version": "1.0"},
               "capabilities": msg["granted"]})
-        open_account("acct-A")
+        if "connections" in msg["granted"]:
+            open_account("acct-A")
+    elif t == "event":
+        emit({"type": "ack", "seq": msg["seq"]})
     elif t == "reply":
         rid = msg.get("id")
         if "result" in msg and "connection" in msg["result"]:
@@ -432,7 +440,8 @@ for raw in sys.stdin:
         else:
             emit({"type": "reply", "id": req_id, "error": {**binding, "code": "unknown_method"}})
 )PY").arg(QString::fromUtf8(QJsonDocument(QJsonArray{wavPath}).toJson(QJsonDocument::Compact)).mid(1).chopped(1),
-      QString::fromUtf8(QJsonDocument(QJsonArray{resolveLogPath}).toJson(QJsonDocument::Compact)).mid(1).chopped(1)).toUtf8();
+      QString::fromUtf8(QJsonDocument(QJsonArray{resolveLogPath}).toJson(QJsonDocument::Compact)).mid(1).chopped(1),
+      QString::fromUtf8(QJsonDocument(QJsonArray{extId}).toJson(QJsonDocument::Compact)).mid(1).chopped(1)).toUtf8();
     {
         QFile py(scriptPath);
         if (!py.open(QIODevice::WriteOnly) || py.write(script) != script.size()) return false;
@@ -440,15 +449,20 @@ for raw in sys.stdin:
         if (!QFile::setPermissions(scriptPath, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner)) return false;
     }
 
-    const QJsonObject manifest{
+    QJsonArray capabilities{u"media.resolve"_s};
+    if (connected) capabilities = {
+        u"connections"_s, u"media.resolve"_s, u"actions"_s, u"playlists.write"_s, u"radio"_s, u"resource.fetch"_s};
+    if (reports) capabilities.append(u"playback.report"_s);
+    QJsonObject manifest{
         {u"manifest_version"_s, 1}, {u"id"_s, extId}, {u"name"_s, u"Connection Pin Fixture"_s},
         {u"version"_s, u"1.0"_s}, {u"executable"_s, scriptPath}, {u"args"_s, QJsonArray{}},
         {u"protocol_versions"_s, QJsonArray{1}},
-        {u"capabilities"_s, QJsonArray{u"connections"_s, u"media.resolve"_s, u"actions"_s, u"playlists.write"_s, u"radio"_s}},
+        {u"capabilities"_s, capabilities},
         {u"services"_s, QJsonArray{u"youtube-music"_s}},
         {u"actions"_s, QJsonArray{QJsonObject{{u"id"_s, u"switch"_s}, {u"label"_s, u"Switch"_s},
             {u"placement"_s, u"extensions-menu"_s}, {u"input"_s, u"text"_s}}}},
     };
+    if (!connected) manifest.remove(u"actions"_s);
     {
         QFile mf(manifestDir + u"/"_s + extId + u".extension.json"_s);
         if (!mf.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
@@ -4634,9 +4648,57 @@ for raw in sys.stdin:
             QTest::newRow(row) << QString::fromLatin1(row);
     }
 
+    // The matrix opens a private paired store and helper per scenario to isolate
+    // startup and account changes. Its aggregate exceeds one second.
     void restoredQueueAccountRouting()
     {
         QFETCH(QString, scenario);
+        exerciseQueueAccountRouting(scenario);
+    }
+
+    void waitingQueuePreservesCursor() { exerciseQueueAccountRouting(u"waiting"_s); }
+    void startupAccountResume_data()
+    {
+        QTest::addColumn<QString>("scenario");
+        QTest::newRow("playing") << u"startup-playing"_s;
+        QTest::newRow("paused") << u"startup-paused"_s;
+    }
+
+    // Each row restarts a paired runtime with an account read held.
+    void startupAccountResume()
+    {
+        QFETCH(QString, scenario);
+        exerciseQueueAccountRouting(scenario);
+    }
+    void publicListingSwitchesAccounts() { exerciseQueueAccountRouting(u"public-switch"_s); }
+    void publicListingStartsDuringLoad() { exerciseQueueAccountRouting(u"startup-public"_s); }
+    void publicReportWaitsForDurableStart_data()
+    {
+        QTest::addColumn<QString>("scenario");
+        QTest::newRow("playing") << u"startup-report-playing"_s;
+        QTest::newRow("paused") << u"startup-report-paused"_s;
+    }
+
+    // The two resume modes each restart a runtime and read the committed outbox.
+    void publicReportWaitsForDurableStart()
+    {
+        QFETCH(QString, scenario);
+        exerciseQueueAccountRouting(scenario);
+    }
+    void queueEditKeepsAccountIdentity() { exerciseQueueAccountRouting(u"edit-siblings"_s); }
+    void thumbnailRouteIsolation() { exerciseQueueAccountRouting(u"thumbnail"_s); }
+    void disabledExtensionRefusesStoredPin() { exerciseQueueAccountRouting(u"disabled"_s); }
+
+private:
+    void exerciseQueueAccountRouting(const QString &scenario)
+    {
+        const bool startup = scenario.startsWith(u"startup"_s);
+        const bool reports = scenario.startsWith(u"startup-report"_s);
+        const bool plainPublic = scenario == u"startup-public"_s || reports;
+        const bool publicListing = plainPublic || scenario == u"public-switch"_s;
+        const bool playing = scenario.endsWith(u"-playing"_s);
+        const bool paused = scenario.endsWith(u"-paused"_s);
+        const bool resume = playing || paused;
         QTemporaryDir root;
         QVERIFY(root.isValid());
         const auto previousRoot = qgetenv("MUZAITEN_STATE_ROOT");
@@ -4645,7 +4707,7 @@ for raw in sys.stdin:
         const QString extId = u"example.conniso"_s;
         const QString uri = MediaRef{extId, u"private-a"_s}.toUri();
         const QString resolveLog = root.filePath(u"resolves.jsonl"_s);
-        QVERIFY(writeAccountRoutingHelper(root, extId, root.filePath(u"data/extensions"_s), resolveLog));
+        QVERIFY(writeAccountRoutingHelper(root, extId, root.filePath(u"data/extensions"_s), resolveLog, !plainPublic, reports));
 
         const auto generation = domain::GenerationId::mint();
         const auto profile = StoreGeneration::select().profile();
@@ -4690,8 +4752,10 @@ for raw in sys.stdin:
             auto &host = *seed.core().extensionHost();
             QVERIFY(QTest::qWaitFor([&] { return storageReady(host); }));
             QVERIFY(host.setEnabled(extId, true));
-            QVERIFY(connectAccount(host));
-            QVERIFY(QTest::qWaitFor([&] { connA = host.activeConnectionId(extId); return !connA.isEmpty(); }));
+            if (!plainPublic) {
+                QVERIFY(connectAccount(host));
+                QVERIFY(QTest::qWaitFor([&] { connA = host.activeConnectionId(extId); return !connA.isEmpty(); }));
+            }
             if (scenario == u"sign-in"_s) {
                 QJsonObject remove{{u"id"_s, extId}, {u"connection"_s, connA}, {u"generation"_s, 1}};
                 QVERIFY(host.handleIpc(u"extensions-remove-connection"_s, remove).value(u"ok"_s).toBool());
@@ -4705,11 +4769,20 @@ for raw in sys.stdin:
             QVERIFY(seed.shutdown());
         }
 
+        if (resume) {
+            SettingsStore state(StoreGeneration::select().settings(false).path());
+            QVERIFY(state.isOpen());
+            const QJsonObject playback{{u"queueIndex"_s, 0}, {u"trackPath"_s, uri},
+                {u"positionMs"_s, u"45000"_s}, {u"state"_s, playing ? u"playing"_s : u"paused"_s}};
+            QVERIFY(state.setSetting(u"playback.state"_s,
+                QString::fromUtf8(QJsonDocument(playback).toJson(QJsonDocument::Compact))));
+        }
+
         const auto recording = md::TypeId::mint("recording").format();
         const auto listing = md::TypeId::mint("listing").format();
         const bool unbound = scenario == u"retired-unbound-pin"_s;
         const auto savedListing = scenario == u"missing-listing"_s ? md::TypeId::mint("listing").format() : listing;
-        QString savedId;
+        QString savedId, backingPlaylistId;
         {
             std::optional<domain::CoreResult<void>> opened;
             domain::DomainCoordinator owner(*historyPath, domain::DomainOpen::ExistingPair,
@@ -4734,15 +4807,16 @@ for raw in sys.stdin:
             md::setMember(lst, "id", md::stringValue(listing));
             md::setMember(lst, "service", md::stringValue("youtube-music"));
             md::setMember(lst, "key", md::stringValue("private-a"));
-            md::setMember(lst, "scope", md::stringValue("account"));
-            md::setMember(lst, "instance", md::stringValue((extId + u"/"_s + connA + u"/recording/recording"_s).toStdString()));
+            md::setMember(lst, "scope", md::stringValue(publicListing ? "public" : "account"));
+            if (!publicListing)
+                md::setMember(lst, "instance", md::stringValue((extId + u"/"_s + connA + u"/recording/recording"_s).toStdString()));
             domain::AdmitCatalogue batch;
             batch.carrier = md::Carrier::Mhm;
             batch.records = {{md::RecordKind::Recording, md::encodeRecord(rec)},
                              {md::RecordKind::Listing, md::encodeRecord(lst)}};
             const auto admitted = submit({"routing-witness-admit", std::move(batch), {}});
             QVERIFY(admitted && *admitted);
-            if (scenario != u"empty-service"_s)
+            if (!publicListing && scenario != u"empty-service"_s)
                 insertListingOwner(owner, *corePath, listing, extId, connA, "private-a");
 
             md::Value row{md::Value::Map{}}, hints{md::Value::Map{}};
@@ -4752,20 +4826,33 @@ for raw in sys.stdin:
             md::Value display{md::Value::Map{}};
             md::setMember(display, "title", md::stringValue("Private track"));
             md::setMember(row, "display", std::move(display));
-            md::setMember(hints, "media_uri", md::stringValue(uri.toStdString()));
-            if (scenario == u"retired-pin"_s || unbound)
+            if (!plainPublic || reports)
+                md::setMember(hints, "media_uri", md::stringValue(uri.toStdString()));
+            if (scenario == u"retired-pin"_s || scenario == u"public-switch"_s || unbound)
                 md::setMember(hints, "extension_connection", md::stringValue(connA.toStdString()));
+            if (scenario == u"edit-siblings"_s) {
+                domain::CreatePlaylist playlist;
+                playlist.name = "Account routing source";
+                playlist.occurrences.push_back({md::encodeRecord(row)});
+                const auto created = submit({"routing-witness-backup",
+                    domain::PlaylistCommand{std::move(playlist)}, {}});
+                QVERIFY(created && *created);
+                QVERIFY((*created)->playlistId);
+                backingPlaylistId = QString::fromStdString(*(*created)->playlistId);
+            }
             const domain::QueueOccurrenceInput input{{}, {md::encodeRecord(row)}, md::encodeRecord(hints)};
-            domain::QueueMetadata metadata{.key = "queue:account-test", .name = "Private queue",
-                .currentIndex = 0, .playNextIndex = 1, .sourceKind = "queue"};
-            if (scenario == u"startup"_s || scenario == u"sign-in"_s) {
+            const bool threeRows = scenario == u"waiting"_s || resume;
+            const std::vector<domain::QueueOccurrenceInput> inputs(threeRows ? 3 : 1, input);
+            domain::QueueMetadata metadata{.key = "queue:account-test", .name = "Account routing fixture",
+                .currentIndex = 0, .playNextIndex = threeRows ? 2 : 1, .sourceKind = "queue"};
+            if (startup || scenario == u"sign-in"_s) {
                 const auto saved = submit({"routing-witness-current",
-                    domain::QueueCommand{domain::ReplaceCurrentQueue{metadata, {input}}}, {}});
+                    domain::QueueCommand{domain::ReplaceCurrentQueue{metadata, inputs}}, {}});
                 QVERIFY(saved.has_value());
                 QVERIFY2(*saved, *saved ? "" : saved->error().detail.c_str());
             } else {
                 const auto saved = submit({"routing-witness-saved",
-                    domain::QueueCommand{domain::SaveNamedQueue{metadata, {input}}}, {}});
+                    domain::QueueCommand{domain::SaveNamedQueue{metadata, inputs}}, {}});
                 QVERIFY(saved.has_value());
                 QVERIFY2(*saved, *saved ? "" : saved->error().detail.c_str());
                 QVERIFY((*saved)->playlistId.has_value());
@@ -4773,11 +4860,11 @@ for raw in sys.stdin:
             }
         }
 
-        const auto checkRecovered = [&](PlayerCore &player, const QString &connection) {
+        const auto checkRecovered = [&](PlayerCore &player, ExtensionHost &host, const QString &connection) {
             QCOMPARE(player.queue().size(), 1);
-            QCOMPARE(player.queue().first().extensionConnectionId, connection);
-            QVERIFY(player.queue().first().extensionRouteError.isEmpty());
-            QVERIFY(!player.queue().first().extensionRouteNeedsSignIn);
+            const auto route = host.serviceRouting()->routeTrack(player.queue().first());
+            QCOMPARE(route.status, ServiceRouteResult::Status::Routed);
+            QCOMPARE(route.connectionId, connection);
             QVERIFY(!player.queue().first().missing);
             const auto before = readFile(resolveLog).size();
             player.playAt(0, true, false, false);
@@ -4788,7 +4875,7 @@ for raw in sys.stdin:
             player.stop();
         };
 
-        if (scenario == u"startup"_s) {
+        if (startup) {
             HeldConnectionLoad load;
             RuntimeFixture runtime;
             heldConnectionLoad = &load;
@@ -4803,22 +4890,81 @@ for raw in sys.stdin:
             QVERIFY2(runtime.start({}, 10000, &generation), qPrintable(runtime.startupError()));
             QVERIFY(QTest::qWaitFor([&] { return load.reading.load(); }));
             auto &player = *runtime.core().player();
-            QCOMPARE(player.queue().size(), 1);
-            const auto waiting = player.queue().first();
-            QVERIFY(publishedConnection(*runtime.core().extensionHost()).isEmpty());
+            auto &host = *runtime.core().extensionHost();
+            auto *backend = runtime.core().backend();
+            QCOMPARE(player.queue().size(), resume ? 3 : 1);
+            const auto route = host.serviceRouting()->routeTrack(player.queue().first());
+            if (plainPublic) {
+                QCOMPARE(route.status, ServiceRouteResult::Status::Routed);
+                QCOMPARE(route.uri, uri);
+                QCOMPARE(player.queue().first().path, uri);
+                QVERIFY(route.connectionId.isEmpty());
+                QVERIFY(player.queue().first().extensionConnectionId.isEmpty());
+            } else {
+                QCOMPARE(route.status, ServiceRouteResult::Status::ConnectionsLoading);
+                QCOMPARE(host.serviceRouting()->routeTrack(player.currentTrack()), route);
+            }
+            QVERIFY(publishedConnection(host).isEmpty());
             const auto occurrence = player.queue().first().queueOccurrenceId;
+            if (plainPublic && !reports) {
+                player.playAt(0, true, false, false);
+                QVERIFY(QTest::qWaitFor([&] { return backend->state() == PlaybackBackend::State::Playing; }));
+                QVERIFY(!readFile(resolveLog).isEmpty());
+                return;
+            }
+
+            QCOMPARE(backend->state(), PlaybackBackend::State::Stopped);
+            QVERIFY(readFile(resolveLog).isEmpty());
+            QCOMPARE(player.queueIndex(), 0);
+            QCOMPARE(player.playNextInsertIndex(), resume ? 2 : 1);
+            QCOMPARE(player.hasPendingServiceResolution(), resume);
+            QSignalSpy rowUpdated(&player, &PlayerCore::currentTrackUpdated);
+            QSignalSpy skips(&player, &PlayerCore::trackStartSkipped);
+            std::optional<bool> committedAtOpen;
+            const auto observeOpen = connect(backend, &PlaybackBackend::stateChanged, this, [&](auto state) {
+                if (!reports || state != PlaybackBackend::State::Playing || committedAtOpen) return;
+                sqlite3 *db = nullptr;
+                const auto path = root.filePath(u"state/extensions.sqlite"_s).toUtf8();
+                bool found = false;
+                if (sqlite3_open_v2(path.constData(), &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK) {
+                    sqlite3_stmt *query = nullptr;
+                    if (sqlite3_prepare_v2(db, "SELECT payload FROM events WHERE extension_id=?1 ORDER BY seq LIMIT 1",
+                                         -1, &query, nullptr) == SQLITE_OK) {
+                        sqlite3_bind_text(query, 1, extId.toUtf8().constData(), -1, SQLITE_TRANSIENT);
+                        if (sqlite3_step(query) == SQLITE_ROW) {
+                            const auto payload = QJsonDocument::fromJson(
+                                reinterpret_cast<const char *>(sqlite3_column_text(query, 0))).object();
+                            found = payload.value(u"kind"_s).toString() == u"started"_s
+                                && payload.value(u"occurrence"_s).toString() == occurrence;
+                        }
+                    }
+                    sqlite3_finalize(query);
+                }
+                sqlite3_close(db);
+                committedAtOpen = found;
+            });
+            const auto disconnectOpen = qScopeGuard([&] { disconnect(observeOpen); });
             load.release.release();
             released = true;
-            QVERIFY(QTest::qWaitFor([&] { return publishedConnection(*runtime.core().extensionHost()) == connA; }));
-            QCOMPARE(player.queue().first().queueOccurrenceId, occurrence);
+            QVERIFY(QTest::qWaitFor([&] {
+                return host.serviceRouting()->connectionStorage() == ServiceRoutingTable::ConnectionStorage::Loaded;
+            }));
+            QCOMPARE(player.currentTrack().queueOccurrenceId, occurrence);
             QCOMPARE(player.queueIndex(), 0);
-            QCOMPARE(player.playNextInsertIndex(), 1);
-            QCOMPARE(runtime.client().snapshot().state, PlaybackBackend::State::Stopped);
-            checkRecovered(player, connA);
-            QVERIFY(!waiting.extensionRouteNeedsSignIn);
-            QVERIFY(!waiting.missing);
-            QVERIFY(waiting.extensionConnectionId.isEmpty());
-            QCOMPARE(waiting.extensionRouteError, u"Loading extension accounts."_s);
+            QCOMPARE(player.playNextInsertIndex(), resume ? 2 : 1);
+            QVERIFY(!rowUpdated.isEmpty());
+            if (resume) {
+                const auto expected = playing ? PlaybackBackend::State::Playing : PlaybackBackend::State::Paused;
+                QVERIFY(QTest::qWaitFor([&] { return backend->state() == expected && backend->position() == 45000; }));
+                QVERIFY(skips.isEmpty());
+                QCOMPARE(player.queueIndex(), 0);
+                QCOMPARE(player.playNextInsertIndex(), 2);
+                if (reports) QCOMPARE(committedAtOpen, std::optional{true});
+            } else {
+                QCOMPARE(backend->state(), PlaybackBackend::State::Stopped);
+                QCOMPARE(host.serviceRouting()->routeTrack(player.currentTrack()).connectionId, connA);
+                checkRecovered(player, host, connA);
+            }
             return;
         }
 
@@ -4829,13 +4975,14 @@ for raw in sys.stdin:
         QVERIFY(QTest::qWaitFor([&] { return storageReady(host); }));
         if (scenario == u"sign-in"_s) {
             QCOMPARE(player.queue().size(), 1);
-            QVERIFY(player.queue().first().extensionRouteNeedsSignIn);
+            QCOMPARE(host.serviceRouting()->routeTrack(player.queue().first()).status,
+                     ServiceRouteResult::Status::AccountNotSignedIn);
             const bool wasMissing = player.queue().first().missing;
             const auto occurrence = player.queue().first().queueOccurrenceId;
             QVERIFY(connectAccount(host));
             QVERIFY(QTest::qWaitFor([&] { return !host.activeConnectionId(extId).isEmpty(); }));
             QCOMPARE(player.queue().first().queueOccurrenceId, occurrence);
-            checkRecovered(player, host.activeConnectionId(extId));
+            checkRecovered(player, host, host.activeConnectionId(extId));
             QVERIFY(!wasMissing);
             return;
         }
@@ -4845,6 +4992,138 @@ for raw in sys.stdin:
         auto *queue = runtime.core().queueSession();
         const auto snapshot = queue->queueSnapshotByKey(savedId);
         QVERIFY(!snapshot.isEmpty());
+        if (scenario == u"disabled"_s) {
+            QVERIFY(host.setEnabled(extId, false));
+            QVERIFY(!host.serviceRouting()->connectionForAccountPin(extId, connA));
+            Track pinned;
+            pinned.path = uri;
+            pinned.extensionConnectionId = connA;
+            QCOMPARE(host.serviceRouting()->routeTrack(pinned).status, ServiceRouteResult::Status::ExtensionDisabled);
+            return;
+        }
+        if (scenario == u"public-switch"_s) {
+            queue->restoreSnapshot(snapshot, savedId, 0);
+            QVERIFY(QTest::qWaitFor([&] { return runtime.core().backend()->hasSource(); }));
+            QVERIFY(player.queue().first().extensionConnectionId.isEmpty());
+            const auto connB = rotate(host, u"acct-B"_s, connA);
+            QVERIFY(!connB.isEmpty());
+            const auto route = host.serviceRouting()->routeTrack(player.queue().first());
+            QCOMPARE(route.status, ServiceRouteResult::Status::Routed);
+            QCOMPARE(route.uri, uri);
+            QVERIFY(route.connectionId.isEmpty());
+            const auto before = readFile(resolveLog).size();
+            player.playAt(0, false);
+            QVERIFY(QTest::qWaitFor([&] { return readFile(resolveLog).size() > before && runtime.core().backend()->hasSource(); }));
+            const auto request = QJsonDocument::fromJson(readFile(resolveLog).mid(before).trimmed()).object();
+            QCOMPARE(request.value(u"connection"_s).toString(), connB);
+            QVERIFY(player.queue().first().extensionConnectionId.isEmpty());
+            return;
+        }
+        if (scenario == u"waiting"_s || scenario == u"thumbnail"_s || scenario == u"edit-siblings"_s) {
+            Track live;
+            live.path = uri;
+            live.title = u"Private track"_s;
+            live.extensionConnectionId = connA;
+            live.extensionListingId = QString::fromStdString(listing);
+            QVector<Track> base;
+            if (scenario == u"edit-siblings"_s) {
+                runtime.client()->player()->appendTracks({live});
+                QVERIFY(runtime.drain());
+                QCOMPARE(player.queue().size(), 1);
+                base = player.queue();
+            }
+            const auto digest = QString(64, QChar(u'a'));
+            const auto art = u"thumbnail"_s;
+            const auto keyA = host.trackThumbnailCacheKey(extId, connA, art, digest);
+            const auto connB = rotate(host, u"acct-B"_s, connA);
+            QVERIFY(!connB.isEmpty());
+            if (scenario == u"thumbnail"_s) {
+                const auto keyB = host.trackThumbnailCacheKey(extId, connB, art, digest);
+                QVERIFY(keyA && keyB && keyA != keyB);
+                QVERIFY(!host.trackThumbnailCacheKey(extId, connA, art, digest));
+                bool refused = false;
+                QCOMPARE(host.requestTrackThumbnail(extId, connA, art,
+                    [&](QByteArray data, int side, auto admission) {
+                        refused = data.isEmpty() && side == 0 && !admission;
+                    }, digest), 0u);
+                QVERIFY(QTest::qWaitFor([&] { return refused; }));
+                return;
+            }
+            if (scenario == u"waiting"_s) {
+                QSignalSpy skips(&player, &PlayerCore::trackStartSkipped);
+                queue->restoreSnapshot(snapshot, savedId, 0);
+                QCOMPARE(player.queue().size(), 3);
+                player.playAt(2, true, false, true);
+                QVERIFY(runtime.drain());
+                QVERIFY(skips.isEmpty());
+                QCOMPARE(player.queueIndex(), 0);
+                QCOMPARE(player.playNextInsertIndex(), 2);
+                QVERIFY(readFile(resolveLog).isEmpty());
+                QueueStore store;
+                store.setTracks(player.queue());
+                for (const auto preset : {QueueTablePreset::FullScreen, QueueTablePreset::Sidebar}) {
+                    QueueTable table(preset);
+                    table.setQueueStore(&store);
+                    table.setServiceRouting(host.serviceRouting());
+                    auto *view = table.findChild<QTableView *>();
+                    QVERIFY(view);
+                    const auto index = view->model()->index(0, 1);
+                    QVERIFY(index.data(TrackTableRoles::MutedTextRole).toBool());
+                    QVERIFY(index.data(Qt::ForegroundRole).isValid());
+                    QVERIFY(index.data(Qt::DisplayRole).toString().startsWith(u"⊘"_s));
+                    QVERIFY(index.data(Qt::ToolTipRole).toString().contains(u"owning account"_s));
+                }
+                return;
+            }
+
+            QCOMPARE(host.serviceRouting()->routeTrack(player.queue().first()).status,
+                     ServiceRouteResult::Status::AccountNotSignedIn);
+            TrackClipboard::instance().setTracks({player.queue().first()}, /*cut=*/false);
+            const auto clearClipboard = qScopeGuard([] { TrackClipboard::instance().clear(); });
+            const auto connA2 = rotate(host, u"acct-A"_s, connB);
+            QVERIFY(!connA2.isEmpty() && connA2 != connA);
+            const auto verifyDispatch = [&](int index = 0) {
+                const auto before = readFile(resolveLog).size();
+                player.playAt(index, false);
+                QVERIFY(QTest::qWaitFor([&] { return runtime.core().backend()->hasSource(); }));
+                const auto line = readFile(resolveLog).mid(before).trimmed().split('\n').first();
+                QCOMPARE(QJsonDocument::fromJson(line).object().value(u"connection"_s).toString(), connA2);
+                player.stop();
+            };
+            verifyDispatch();
+            runtime.client()->player()->undoQueueEdit();
+            QVERIFY(runtime.drain());
+            QVERIFY(player.queue().isEmpty());
+            runtime.client()->player()->redoQueueEdit();
+            QVERIFY(runtime.drain());
+            QCOMPARE(player.queue().size(), 1);
+            verifyDispatch();
+            player.removeRows({0});
+            QVERIFY(player.queue().isEmpty());
+            runtime.client()->player()->undoQueueEdit();
+            QVERIFY(runtime.drain());
+            QCOMPARE(player.queue().size(), 1);
+            verifyDispatch();
+            QueueStore store;
+            store.setTracks(player.queue());
+            QueueTable table(QueueTablePreset::FullScreen);
+            table.setQueueStore(&store);
+            connect(&table, &QueueTable::queueCommandRequested, this, [&](const CoreCommand &command) {
+                runtime.client()->player()->insertTracksAt(command.destination, command.tracks);
+            });
+            table.pasteTracks();
+            QVERIFY(runtime.drain());
+            QCOMPARE(player.queue().size(), 2);
+            verifyDispatch(1);
+            queue->setQueueIdentity(u"queue:fixture"_s, u"playlist"_s, 0,
+                                    u"Account routing source"_s, backingPlaylistId);
+            queue->setBasePlaylistTracks(base);
+            queue->resetQueueToBasePlaylist();
+            QCOMPARE(player.queue().size(), 1);
+            verifyDispatch();
+            return;
+        }
+
         if (scenario == u"empty-service"_s) {
             // A malformed holding exercises the legacy-instance guard at the queue read boundary.
             md::Value body{md::Value::Map{}};
@@ -4868,11 +5147,11 @@ for raw in sys.stdin:
             QCOMPARE(sqlite3_changes(db), 1);
         }
         if (scenario == u"missing-listing"_s || scenario == u"empty-service"_s) {
-            QSignalSpy skips(&player, &PlayerCore::trackStartSkipped);
+            QSignalSpy skips(&player, &PlayerCore::trackStartBlocked);
             queue->restoreSnapshot(snapshot, savedId, 0);
             QVERIFY(QTest::qWaitFor([&] { return !skips.isEmpty() || !readFile(resolveLog).isEmpty(); }));
             QVERIFY(readFile(resolveLog).isEmpty());
-            QVERIFY(!player.queue().first().extensionRouteError.isEmpty());
+            QCOMPARE(host.serviceRouting()->routeTrack(player.queue().first()).status, ServiceRouteResult::Status::NoProvider);
             return;
         }
 
@@ -4927,15 +5206,14 @@ for raw in sys.stdin:
             const auto connB = rotate(host, u"acct-B"_s, connA);
             QVERIFY(!connB.isEmpty());
             queue->restoreSnapshot(snapshot, savedId, 0);
-            const auto blocked = player.queue().first();
+            const auto blocked = host.serviceRouting()->routeTrack(player.queue().first());
             const auto connA2 = rotate(host, u"acct-A"_s, connB);
             QVERIFY(!connA2.isEmpty() && connA2 != connA);
-            const auto live = player.queue().first().extensionConnectionId;
+            const auto live = host.serviceRouting()->routeTrack(player.queue().first()).connectionId;
             queue->restoreSnapshot(snapshot, savedId, 0);
-            QVERIFY(blocked.extensionRouteNeedsSignIn);
-            QVERIFY(blocked.extensionConnectionId.isEmpty());
+            QCOMPARE(blocked.status, ServiceRouteResult::Status::AccountNotSignedIn);
             QCOMPARE(live, connA2);
-            checkRecovered(player, connA2);
+            checkRecovered(player, host, connA2);
             return;
         }
 
@@ -4972,12 +5250,12 @@ for raw in sys.stdin:
         QVERIFY(runtime.drain());
         QCOMPARE(player.queue().size(), 2);
         QCOMPARE(player.queue().first().path, existing.path);
-        QSignalSpy skips(&player, &PlayerCore::trackStartSkipped);
+        QSignalSpy skips(&player, &PlayerCore::trackStartBlocked);
         player.playAt(1, true, false, false);
         QVERIFY(QTest::qWaitFor([&] { return !skips.isEmpty() || !readFile(resolveLog).isEmpty(); }));
         QVERIFY2(readFile(resolveLog).isEmpty(), readFile(resolveLog).constData());
-        QVERIFY(player.queue().last().extensionRouteNeedsSignIn);
-        QVERIFY(player.queue().last().extensionConnectionId.isEmpty());
+        QCOMPARE(host.serviceRouting()->routeTrack(player.queue().last()).status,
+                 ServiceRouteResult::Status::AccountNotSignedIn);
         runtime.client()->player()->undoQueueEdit();
         QVERIFY(runtime.drain());
         QCOMPARE(player.queue().size(), 1);
@@ -4986,9 +5264,10 @@ for raw in sys.stdin:
         runtime.client()->player()->redoQueueEdit();
         QVERIFY(runtime.drain());
         QCOMPARE(player.queue().size(), 2);
-        QCOMPARE(player.queue().last().extensionConnectionId, connA2);
+        QCOMPARE(host.serviceRouting()->routeTrack(player.queue().last()).connectionId, connA2);
     }
 
+private slots:
     // Account-scoped listings preserve their owning connection pin from LibraryReader through
     // media.resolve: switching from account A to account B reports AccountNotSignedIn, blocks any
     // media.resolve carrying A's key or listing ID from reaching B, and fails closed on missing
@@ -5425,22 +5704,22 @@ for raw in sys.stdin:
                     return row.value(u"listing"_s).toString() == trackA.extensionListingId;
                 });
             };
-            QSignalSpy skipped(&player, &PlayerCore::trackStartSkipped);
+            QSignalSpy blocked(&player, &PlayerCore::trackStartBlocked);
             const auto before = countSelected();
             queue.restoreSnapshot(savedSnapshot, savedId, 0);
             QCOMPARE(player.queue().size(), 1);
             const auto restored = player.queue().first();
             QCOMPARE(restored.extensionListingId, trackA.extensionListingId);
-            QCOMPARE(restored.extensionConnectionId, expectedConnection);
+            const auto route = host.serviceRouting()->routeTrack(restored);
             if (expectedConnection.isEmpty()) {
-                QVERIFY(QTest::qWaitFor([&] { return !skipped.isEmpty() || countSelected() > before; }));
+                QVERIFY(QTest::qWaitFor([&] { return !blocked.isEmpty() || countSelected() > before; }));
                 QCOMPARE(countSelected(), before);
-                QVERIFY(restored.extensionRouteNeedsSignIn);
-                QVERIFY(std::ranges::any_of(skipped, [](const auto &args) {
-                    return args.at(1).toString().contains(u"owning account"_s);
+                QCOMPARE(route.status, ServiceRouteResult::Status::AccountNotSignedIn);
+                QVERIFY(std::ranges::any_of(blocked, [](const auto &args) {
+                    return args.at(0).toString().contains(u"owning account"_s);
                 }));
             } else {
-                QVERIFY(restored.extensionRouteError.isEmpty());
+                QCOMPARE(route.connectionId, expectedConnection);
                 QVERIFY(QTest::qWaitFor([&] { return countSelected() > before; }));
                 const auto log = readResolveLog();
                 const auto sent = std::ranges::find_if(log.rbegin(), log.rend(), [&](const auto &row) {
@@ -5531,15 +5810,14 @@ for raw in sys.stdin:
             QCOMPARE(decAUnderB[0]->reason, rt::SourceReason::Unavailable);
         }
 
-        // Attempting to resolve the stale trackA (captured while A was signed in) fails closed with
-        // stale_connection and dispatches ZERO media.resolve requests carrying A's key or listing ID to B.
+        // A captured track stays owned by A and cannot resolve on B's connection.
         {
             std::optional<Async::Result<PlayableSource>> blocked;
             host.resolver().resolve(trackA, ResolvePurpose::Play, QualityPolicy{},
                 [&](auto r) { blocked = std::move(r); });
             QVERIFY(QTest::qWaitFor([&] { return blocked.has_value(); }, 5000));
             QVERIFY(!blocked->ok());
-            QCOMPARE(blocked->error.code, u"stale_connection"_s);
+            QCOMPARE(blocked->error.code, u"needs_sign_in"_s);
         }
 
         // Control: B's own track resolves normally on connB, confirming the extension is live.
@@ -5613,14 +5891,13 @@ for raw in sys.stdin:
             QCOMPARE(log[3].value(u"item"_s).toString(), u"acct-a-secret-key"_s);
             QCOMPARE(log[3].value(u"listing"_s).toString(), QString::fromStdString(lstA));
 
-            // Request-time stale connection rejection still blocks the earlier Phase 1 Track (connA).
-            std::optional<Async::Result<PlayableSource>> staleBlocked;
+            std::optional<Async::Result<PlayableSource>> original;
             host.resolver().resolve(trackA, ResolvePurpose::Play, QualityPolicy{},
-                [&](auto r) { staleBlocked = std::move(r); });
-            QVERIFY(QTest::qWaitFor([&] { return staleBlocked.has_value(); }, 5000));
-            QVERIFY(!staleBlocked->ok());
-            QCOMPARE(staleBlocked->error.code, u"stale_connection"_s);
-            QCOMPARE(readResolveLog().size(), 4);
+                [&](auto r) { original = std::move(r); });
+            QVERIFY(QTest::qWaitFor([&] { return original.has_value(); }, 5000));
+            QVERIFY(original->ok());
+            QCOMPARE(original->value->connectionId, connA2);
+            QCOMPARE(readResolveLog().size(), 5);
         }
 
         checkRestoredQueue(host.activeConnectionId(extId));

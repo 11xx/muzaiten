@@ -35,7 +35,6 @@ struct CoreCommand {
     bool startPaused = false;
     bool explicitJump = false;
     bool userInitiated = true;
-    bool savedQueueTracks = false;
     PlaybackProfile profile{};
 };
 

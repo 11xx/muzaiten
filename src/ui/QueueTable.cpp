@@ -389,6 +389,9 @@ public:
             paintTableCoverThumbnail(painter, opt.rect, pm, opt.palette, m_artworkFitMode);
             return;
         }
+        if (index.data(TrackTableRoles::MutedTextRole).toBool()) {
+            opt.palette.setColor(QPalette::Text, opt.palette.color(QPalette::Disabled, QPalette::Text));
+        }
         opt.displayAlignment = opt.displayAlignment | Qt::AlignVCenter;
         if (index.column() == 6 || index.column() == 8) {
             opt.displayAlignment = Qt::AlignRight | Qt::AlignVCenter;
@@ -464,6 +467,12 @@ public:
         endResetModel();
     }
 
+    void setServiceRouting(std::shared_ptr<const ServiceRoutingTable> routing)
+    {
+        m_serviceRouting = std::move(routing);
+        if (rowCount() > 0) emit dataChanged(index(0, 0), index(rowCount() - 1, columnCount() - 1));
+    }
+
     void setPickReasonResolver(std::function<QString(const QString &)> resolver)
     {
         m_pickReasonResolver = std::move(resolver);
@@ -492,15 +501,12 @@ public:
             const Track &t = tracks.at(row);
             bool match = !mediaPath.isEmpty() && t.path == mediaPath;
             if (!match && (!refKey.isEmpty() || !albumKey.isEmpty())) {
-                if (const auto ref = MediaRef::fromUri(t.path)) {
-                    if (!refKey.isEmpty() && !t.extensionArtworkRef.isEmpty()
-                        && ExtensionCoverRegistry::refKey(ref->extensionId, t.extensionArtworkRef) == refKey) {
-                        match = true;
-                    } else if (!albumKey.isEmpty() && !t.extensionAlbumKey.isEmpty()
-                               && ExtensionCoverRegistry::albumKey(ref->extensionId, t.extensionAlbumKey) == albumKey) {
-                        match = true;
-                    }
-                }
+                const auto route = m_serviceRouting ? m_serviceRouting->routeTrack(t) : ServiceRouteResult{};
+                const auto conn = m_serviceRouting ? m_serviceRouting->artworkConnection(route) : t.extensionConnectionId;
+                const auto ref = MediaRef::fromUri(t.path);
+                const auto ext = m_serviceRouting ? route.extensionId : ref ? ref->extensionId : QString{};
+                match = (!refKey.isEmpty() && ExtensionCoverRegistry::refKey(ext, t.extensionArtworkRef, conn) == refKey)
+                    || (!albumKey.isEmpty() && ExtensionCoverRegistry::albumKey(ext, t.extensionAlbumKey, conn) == albumKey);
             }
             if (match) {
                 const QModelIndex idx = index(row, kCoverColumn);
@@ -552,8 +558,17 @@ public:
         if (role == Qt::TextAlignmentRole && index.column() == kCoverColumn) {
             return QVariant::fromValue(Qt::Alignment(Qt::AlignCenter));
         }
+        const bool routeRole = role == Qt::ToolTipRole || role == Qt::ForegroundRole
+            || role == Qt::DisplayRole || role == TrackTableRoles::MutedTextRole;
+        const auto route = m_serviceRouting && routeRole && track.hasServiceSource()
+            ? m_serviceRouting->routeTrack(track) : ServiceRouteResult{ServiceRouteResult::Status::Routed};
+        const QString wait = m_serviceRouting && routeRole ? m_serviceRouting->playbackWaitReason(track, route) : QString{};
+        const bool routeBlocked = route.status != ServiceRouteResult::Status::Routed || !wait.isEmpty();
+        if (role == TrackTableRoles::MutedTextRole) return routeBlocked;
+        if (role == Qt::ForegroundRole && routeBlocked)
+            return QApplication::palette().color(QPalette::Disabled, QPalette::Text);
         if (role == Qt::ToolTipRole) {
-            if (!track.extensionRouteError.isEmpty()) return track.extensionRouteError;
+            if (routeBlocked) return wait.isEmpty() ? route.message : wait;
             if ((index.column() == 2 || index.column() == 3) && (track.localCatalogue || track.localFile)
                 && track.effectiveRating0To100 >= 0)
                 return StarRating::exactText(track.effectiveRating0To100);
@@ -601,6 +616,7 @@ public:
             return QString::number(index.row() + 1);
         }
         case 1:
+            if (routeBlocked) return QStringLiteral("⊘ %1").arg(trackdisplay::title(track));
             return track.missing ? QStringLiteral("× %1").arg(trackdisplay::title(track)) : trackdisplay::title(track);
         case 2:
             return {};
@@ -683,6 +699,7 @@ private:
         return row - m_store->playNextBegin() + 1;
     }
 
+    std::shared_ptr<const ServiceRoutingTable> m_serviceRouting;
     QueueStore *m_store = nullptr;
     std::function<QString(const QString &)> m_pickReasonResolver;
     std::function<QPixmap(int, const Track &)> m_coverLookup;
@@ -1049,26 +1066,32 @@ void QueueTable::applyLoadMoreFooterStyle()
 QPixmap QueueTable::coverForRow(int row, const Track &track)
 {
     if (track.path.isEmpty()) return {};
-    if (isExtensionMedia(track.path)) {
+    if (track.hasServiceSource()) {
         const auto ref = MediaRef::fromUri(track.path);
-        const QString extId = ref ? ref->extensionId : QString();
+        const auto route = m_serviceRouting ? m_serviceRouting->routeTrack(track)
+            : ServiceRouteResult{.status = ServiceRouteResult::Status::Routed,
+                                 .extensionId = ref ? ref->extensionId : QString{},
+                                 .connectionId = track.extensionConnectionId};
+        if (route.status != ServiceRouteResult::Status::Routed) return {};
+        const auto &extId = route.extensionId;
+        const auto connectionId = m_serviceRouting ? m_serviceRouting->artworkConnection(route) : route.connectionId;
         const QPixmap cached = ExtensionCoverRegistry::instance().lookup(
-            track.path, extId, track.extensionArtworkRef, track.extensionAlbumKey);
+            track.path, extId, track.extensionArtworkRef, track.extensionAlbumKey, connectionId);
         if (!cached.isNull()) return cached;
         if (m_extensionArtworkFetcher && !extId.isEmpty() && !track.extensionArtworkRef.isEmpty()) {
-            const QString fetchKey = QStringLiteral("ext|") + extId + QLatin1Char('|') + track.extensionArtworkRef;
+            const QString fetchKey = QStringLiteral("ext|") + extId + QLatin1Char('|') + connectionId + QLatin1Char('|') + track.extensionArtworkRef;
             if (!m_pendingArtTokens.contains(fetchKey) && !m_missingArtTokens.contains(fetchKey)) {
                 m_pendingArtTokens.insert(fetchKey);
                 const QPointer<QueueTable> guard(this);
                 const QString mediaPath = track.path;
                 const QString artRef = track.extensionArtworkRef;
                 const QString albumKey = track.extensionAlbumKey;
-                m_extensionArtworkFetcher(track, [guard, fetchKey, mediaPath, extId, artRef, albumKey](QImage img) {
+                m_extensionArtworkFetcher(track, [guard, fetchKey, mediaPath, extId, artRef, albumKey, connectionId](QImage img) {
                     if (!guard) return;
                     guard->m_pendingArtTokens.remove(fetchKey);
                     if (!img.isNull()) {
                         ExtensionCoverRegistry::instance().remember(
-                            mediaPath, extId, artRef, QPixmap::fromImage(img), albumKey);
+                            mediaPath, extId, artRef, QPixmap::fromImage(img), albumKey, connectionId);
                     } else {
                         guard->m_missingArtTokens.insert(fetchKey);
                     }
@@ -1117,6 +1140,14 @@ void QueueTable::onArtworkMissing(const QString &token, quint64 generation)
 void QueueTable::onExtensionCoverStored(const QString &mediaPath, const QString &refKey, const QString &albumKey)
 {
     static_cast<QueueTableModel *>(m_model)->notifyCoverForMedia(mediaPath, refKey, albumKey);
+}
+
+void QueueTable::setServiceRouting(std::shared_ptr<const ServiceRoutingTable> routing)
+{
+    if (m_serviceRouting == routing) return;
+    m_serviceRouting = std::move(routing);
+    clearMissingExtensionArtwork();
+    static_cast<QueueTableModel *>(m_model)->setServiceRouting(m_serviceRouting);
 }
 
 void QueueTable::setPickReasonResolver(std::function<QString(const QString &)> resolver)

@@ -28,13 +28,6 @@ Track queueOccurrence(Track track, const QVector<Track> &queue)
     return track;
 }
 
-bool sourceMatchesOccurrence(const PlayableSource &source, const Track &track)
-{
-    return track.extensionRouteError.isEmpty()
-        && (track.extensionConnectionId.isEmpty() || track.extensionConnectionId == source.connectionId)
-        && (!source.lease.valid() || source.lease.occurrenceId == track.queueOccurrenceId);
-}
-
 PlayableSource localSource(const QUrl &url)
 {
     PlayableSource source;
@@ -50,6 +43,17 @@ QString canonicalTrackKey(const Track &track)
     }
     return QStringLiteral("path:") + track.path;
 }
+}
+
+bool PlayerCore::sourceMatchesOccurrence(const PlayableSource &source, const Track &track) const
+{
+    if (source.lease.valid() && source.lease.occurrenceId != track.queueOccurrenceId) return false;
+    if (!m_mediaResolver || !track.hasServiceSource()) return true;
+    const auto route = m_mediaResolver->trackRoute(track);
+    if (!route) return track.extensionConnectionId.isEmpty() || track.extensionConnectionId == source.connectionId;
+    return route->status == ServiceRouteResult::Status::Routed && route->extensionId == source.extensionId
+        && (source.mediaPath.isEmpty() || route->uri == source.mediaPath)
+        && (route->connectionId.isEmpty() || route->connectionId == source.connectionId);
 }
 
 qint64 PlayerCore::nowMs() const
@@ -133,6 +137,7 @@ void PlayerCore::setQualityPolicy(QualityPolicy policy)
 {
     if (m_qualityPolicy == policy) return;
     m_qualityPolicy = std::move(policy);
+    if (m_routeWait || m_waitingInjectedStart) return;
     if (m_pendingInjectedServiceStart) {
         PendingInjectedServiceStart pending = *m_pendingInjectedServiceStart;
         const bool stillCurrent = isPendingInjectedServiceCurrent(pending.startGeneration,
@@ -158,7 +163,7 @@ void PlayerCore::setQualityPolicy(QualityPolicy policy)
         revalidateAndResumeActive(pending->position, pending->playing);
         return;
     }
-    if (!isExtensionMedia(m_currentTrack.path) || m_activeSource.url.isEmpty()) return;
+    if (!m_currentTrack.hasServiceSource() || m_activeSource.url.isEmpty()) return;
     if (m_backend->state() == PlaybackBackend::State::Playing && !m_backend->sourceStartPending()) {
         revalidateAndResumeActive(std::max<qint64>(0, m_backend->position()), true);
     } else {
@@ -253,7 +258,7 @@ void PlayerCore::revalidatePreparedLease()
 
 void PlayerCore::withdrawPendingServiceSource()
 {
-    if (!isExtensionMedia(m_currentTrack.path)) return;
+    if (!m_currentTrack.hasServiceSource()) return;
     if (m_pendingServiceStart || currentOccurrenceId() != m_currentTrack.queueOccurrenceId) return;
     if (!m_backend->sourceStartPending() && m_backend->hasSource()) return;
     if (m_withdrawnServicePosition || m_activeSource.url.isEmpty()) return;
@@ -267,7 +272,7 @@ bool PlayerCore::canOpenServiceSource(const QUrl &url) const
     return m_mediaResolver && m_sessionTracker->hasSession()
         && !m_pendingServiceStart && !m_pendingServiceResume && !m_activeLeaseInvalidated
         && m_queueIndex >= 0 && m_queueIndex < m_queue.size()
-        && isExtensionMedia(m_currentTrack.path) && currentOccurrenceId() == m_currentTrack.queueOccurrenceId
+        && m_currentTrack.hasServiceSource() && currentOccurrenceId() == m_currentTrack.queueOccurrenceId
         && url == m_activeSource.url && sourceUsable(m_activeSource)
         && sourceMatchesOccurrence(m_activeSource, m_queue.at(m_queueIndex))
         && m_mediaResolver->sourceIsCurrent(m_activeSource);
@@ -275,7 +280,7 @@ bool PlayerCore::canOpenServiceSource(const QUrl &url) const
 
 void PlayerCore::recoverServiceSource(qint64 positionMs, bool playing)
 {
-    if (!isExtensionMedia(m_currentTrack.path) || currentOccurrenceId() != m_currentTrack.queueOccurrenceId) return;
+    if (!m_currentTrack.hasServiceSource() || currentOccurrenceId() != m_currentTrack.queueOccurrenceId) return;
     positionMs = m_withdrawnServicePosition.value_or(positionMs);
     m_withdrawnServicePosition = positionMs;
     if (m_pendingServiceResume) {
@@ -289,17 +294,12 @@ void PlayerCore::revalidateAndResumeActive(qint64 resumePositionMs, bool playing
 {
     if (!m_mediaResolver || m_queueIndex < 0 || m_queueIndex >= m_queue.size()) return;
     Track track = m_queue.at(m_queueIndex);
-    if (!isExtensionMedia(track.path)) return;
+    if (!track.hasServiceSource()) return;
     if (!m_sessionTracker->hasSession()) {
         playAt(m_queueIndex, true, !playing);
         return;
     }
     const QString connection = m_activeSource.connectionId;
-    if (track.extensionConnectionId.isEmpty() && !connection.isEmpty()
-        && track.queueOccurrenceId == m_currentTrack.queueOccurrenceId) {
-        track.extensionConnectionId = connection;
-        track.extensionLikeStatus.clear();
-    }
     const quint64 generation = ++m_startGeneration;
     m_pendingServiceResume = ServiceResume{resumePositionMs, playing};
     const auto prevResolve = std::exchange(m_resolveRequest, 0);
@@ -323,7 +323,7 @@ void PlayerCore::revalidateAndResumeActive(qint64 resumePositionMs, bool playing
             const auto pending = std::exchange(guard->m_pendingServiceResume, std::nullopt);
             const auto [position, shouldPlay] = *pending;
             if (!result.ok() || !guard->sourceUsable(*result.value) || result.value->connectionId != connection
-                || !sourceMatchesOccurrence(*result.value, guard->m_queue.at(guard->m_queueIndex))
+                || !guard->sourceMatchesOccurrence(*result.value, guard->m_queue.at(guard->m_queueIndex))
                 || !resolver->sourceIsCurrent(*result.value)) {
                 if (result.ok() && result.value->lease.valid() && resolver)
                     resolver->releaseLease(result.value->lease);
@@ -350,7 +350,7 @@ void PlayerCore::revalidateAndResumeActive(qint64 resumePositionMs, bool playing
             guard->m_activeSource = *result.value;
             guard->m_activeLeaseInvalidated = false;
             const auto updated = guard->applyResolvedSourceMetadata(guard->m_activeSource);
-            if (isExtensionMedia(guard->m_currentTrack.path)) {
+            if (guard->m_currentTrack.hasServiceSource()) {
                 if (updated.rowChanged) emit guard->currentTrackUpdated(guard->m_currentTrack);
                 if (updated.metadataBackfilled) emit guard->extensionTrackMetadataBackfilled(guard->m_currentTrack);
             }
@@ -463,7 +463,7 @@ void PlayerCore::resumeCurrentAfterOutputSwitch(int index, qint64 positionMs, bo
         playAt(index, false, !playing, false, false);
         return;
     }
-    if (isExtensionMedia(track.path)) {
+    if (track.hasServiceSource()) {
         if (!canOpenServiceSource(m_activeSource.url)) {
             recoverServiceSource(std::max<qint64>(0, positionMs), playing);
             return;
@@ -508,6 +508,8 @@ void PlayerCore::cancelMediaResolution()
     ++m_startGeneration;
     ++m_prepareNextGeneration;
     m_pendingServiceStart.reset();
+    m_routeWait.reset();
+    m_waitingInjectedStart = false;
     m_pendingServiceResume.reset();
     m_withdrawnServicePosition.reset();
     if (m_pendingInjectedServiceStart) {
@@ -607,6 +609,8 @@ void PlayerCore::playAt(int index, bool notifyScrobbler, bool startPaused,
     // must not start the abandoned track.
     m_pendingDsdTakeover.active = false;
 
+    if (blockServiceStart(m_queue.at(index), {notifyScrobbler, startPaused, false}, purpose, explicitJump, userInitiated))
+        return;
     const int previousIndex = m_queueIndex;
     if (explicitJump && previousIndex >= 0) {
         emit aboutToNavigateWithoutRejecting();
@@ -636,12 +640,34 @@ QString PlayerCore::currentOccurrenceId() const
         ? m_queue.at(m_queueIndex).queueOccurrenceId : QString{};
 }
 
+bool PlayerCore::blockServiceStart(const Track &track, ServiceStart start, ResolvePurpose purpose,
+                                   bool explicitJump, bool userInitiated)
+{
+    if (!m_mediaResolver || !track.hasServiceSource()) return false;
+    const auto route = m_mediaResolver->trackRoute(track);
+    if (!route) return false;
+    const auto wait = m_mediaResolver->playbackWaitReason(track, *route);
+    if (route->status == ServiceRouteResult::Status::Routed && wait.isEmpty()) return false;
+
+    const auto occurrenceId = track.queueOccurrenceId;
+    const bool present = currentOccurrenceId() == occurrenceId && m_currentTrack.queueOccurrenceId != occurrenceId;
+    stop();
+    if (!wait.isEmpty()) {
+        m_routeWait = RouteWait{occurrenceId, start, purpose, explicitJump, userInitiated};
+    } else {
+        emit trackStartBlocked(route->message);
+    }
+    if (present && currentOccurrenceId() == occurrenceId) presentTrack(m_queue.at(m_queueIndex));
+    return true;
+}
+
 void PlayerCore::playCurrent(bool notifyScrobbler, bool startPaused, bool stagedStart, ResolvePurpose purpose)
 {
     const Track track = m_queue.at(m_queueIndex);
     if (track.path.isEmpty()) {
         return;
     }
+    if (blockServiceStart(track, {notifyScrobbler, startPaused, stagedStart}, purpose)) return;
     ++m_playbackCommandGeneration;
     PlayableSource checked;
     if (purpose == ResolvePurpose::Revalidate && m_preparedLeaseChecked && !m_preparedLeaseInvalidated
@@ -652,8 +678,8 @@ void PlayerCore::playCurrent(bool notifyScrobbler, bool startPaused, bool staged
     }
     releaseActiveLease();
     releasePreparedLease();
-    if (isExtensionMedia(track.path)) {
-        if (!m_mediaResolver || !MediaRef::fromUri(track.path)) {
+    if (track.hasServiceSource()) {
+        if (!m_mediaResolver) {
             emit trackUnresolvable(track);
             skipCurrentTrack();
             return;
@@ -671,7 +697,7 @@ void PlayerCore::playCurrent(bool notifyScrobbler, bool startPaused, bool staged
         MediaResolver *resolver = m_mediaResolver;
         const auto completed = std::make_shared<bool>(false);
         const auto request = m_mediaResolver->resolve(track, purpose, m_qualityPolicy,
-            [guard, resolver, completed, generation, occurrenceId = track.queueOccurrenceId, track, notifyScrobbler, startPaused, stagedStart]
+            [guard, resolver, completed, generation, occurrenceId = track.queueOccurrenceId, track, notifyScrobbler, startPaused, stagedStart, purpose]
             (Async::Result<PlayableSource> result) {
                 *completed = true;
                 if (!guard || generation != guard->m_startGeneration
@@ -682,14 +708,23 @@ void PlayerCore::playCurrent(bool notifyScrobbler, bool startPaused, bool staged
                 }
                 guard->m_resolveRequest = 0;
                 if (!result.ok() || !guard->sourceUsable(*result.value) || !resolver->sourceIsCurrent(*result.value)
-                    || !sourceMatchesOccurrence(*result.value, guard->m_queue.at(guard->m_queueIndex))) {
+                    || !guard->sourceMatchesOccurrence(*result.value, guard->m_queue.at(guard->m_queueIndex))) {
                     if (result.ok() && result.value->lease.valid() && resolver)
                         resolver->releaseLease(result.value->lease);
                     guard->m_pendingServiceStart.reset();
+                    const auto &selected = guard->m_queue.at(guard->m_queueIndex);
+                    if (guard->blockServiceStart(selected, {notifyScrobbler, startPaused, stagedStart}, purpose))
+                        return;
                     if (!result.ok() && result.error.code == QStringLiteral("storage_unavailable")) {
+                        guard->stop();
                         emit guard->trackStartSkipped(track, result.error.message.isEmpty()
                             ? QStringLiteral("Extension report storage is unavailable") : result.error.message);
+                        return;
+                    }
+                    if (!result.ok() && (result.error.code == QStringLiteral("needs_sign_in")
+                                         || result.error.code == QStringLiteral("extension_disabled"))) {
                         guard->stop();
+                        emit guard->trackStartBlocked(result.error.message);
                         return;
                     }
                     if (result.status != Async::Status::Canceled && result.status != Async::Status::Superseded) {
@@ -777,7 +812,7 @@ void PlayerCore::admitResolvedTrack(Track track, PlayableSource source, bool not
             && generation == guard->m_startGeneration
             && guard->currentOccurrenceId() == track.queueOccurrenceId;
         if (!current || !ok || !problem.isEmpty() || !guard->sourceUsable(source)
-            || !sourceMatchesOccurrence(source, guard->m_queue.at(guard->m_queueIndex))
+            || !guard->sourceMatchesOccurrence(source, guard->m_queue.at(guard->m_queueIndex))
             || !resolver->sourceIsCurrent(source)) {
             if (sameResolver && source.lease.valid()) resolver->releaseLease(source.lease);
             if (!current) {
@@ -804,17 +839,12 @@ void PlayerCore::admitResolvedTrack(Track track, PlayableSource source, bool not
 PlayerCore::ResolvedMetadataUpdate PlayerCore::applySourceMetadata(Track &track, const PlayableSource &source)
 {
     ResolvedMetadataUpdate result;
-    if (!track.extensionConnectionId.isEmpty() && !source.connectionId.isEmpty()
-        && track.extensionConnectionId != source.connectionId) {
-        return result;
-    }
-    if (!source.listingId.isEmpty()) track.extensionListingId = source.listingId;
-    if (!source.connectionId.isEmpty() && track.extensionConnectionId != source.connectionId) {
+    if (track.extensionListingId.isEmpty() && !source.listingId.isEmpty()) track.extensionListingId = source.listingId;
+    if ((!track.extensionListing || track.extensionListing->accountScoped)
+        && track.extensionConnectionId.isEmpty() && !source.connectionId.isEmpty()) {
         track.extensionConnectionId = source.connectionId;
         result.rowChanged = true;
-        if (source.metadata.likeStatus.isEmpty()) {
-            track.extensionLikeStatus.clear();
-        }
+        if (source.metadata.likeStatus.isEmpty()) track.extensionLikeStatus.clear();
     }
     if (!source.sourceAttribution.isEmpty()) track.sourceAttribution = source.sourceAttribution;
     if (!source.artwork.ref.isEmpty()) {
@@ -882,20 +912,24 @@ PlayerCore::ResolvedMetadataUpdate PlayerCore::applySourceMetadata(Track &track,
 PlayerCore::ResolvedMetadataUpdate PlayerCore::applyResolvedSourceMetadata(const PlayableSource &source)
 {
     const auto currentUpdate = applySourceMetadata(m_currentTrack, source);
-    if (!isExtensionMedia(m_currentTrack.path)) {
+    if (!m_currentTrack.hasServiceSource()) {
         return currentUpdate;
     }
     QVector<int> updatedRows;
     for (int i = 0; i < m_queue.size(); ++i) {
         Track &row = m_queue[i];
         if (row.path != m_currentTrack.path) continue;
-        const bool isActiveOccurrence = (i == m_queueIndex)
-            && (m_currentTrack.queueOccurrenceId.isEmpty()
-                || row.queueOccurrenceId == m_currentTrack.queueOccurrenceId);
-        const bool connectionMatches = isActiveOccurrence
-            ? (row.extensionConnectionId.isEmpty() || row.extensionConnectionId == source.connectionId)
-            : (row.extensionConnectionId == source.connectionId);
-        if (!connectionMatches) continue;
+        if (row.queueOccurrenceId == m_currentTrack.queueOccurrenceId) {
+            if (!sourceMatchesOccurrence(source, row)) continue;
+        } else {
+            const auto route = m_mediaResolver ? m_mediaResolver->trackRoute(row) : std::nullopt;
+            if (route) {
+                if (route->status != ServiceRouteResult::Status::Routed || route->extensionId != source.extensionId
+                    || route->connectionId != source.connectionId || route->uri != source.mediaPath) continue;
+            } else if (row.extensionConnectionId != source.connectionId) {
+                continue;
+            }
+        }
         if (applySourceMetadata(row, source).rowChanged) {
             updatedRows.append(i);
         }
@@ -930,7 +964,7 @@ void PlayerCore::startResolvedTrack(Track track, PlayableSource source, bool not
     if (startGeneration != m_startGeneration) return;
     markVisited(m_queueIndex);
     emit currentTrackChanged(m_currentTrack, notifyScrobbler);
-    if (resolvedUpdate.metadataBackfilled && isExtensionMedia(m_currentTrack.path)) {
+    if (resolvedUpdate.metadataBackfilled && m_currentTrack.hasServiceSource()) {
         emit extensionTrackMetadataBackfilled(m_currentTrack);
     }
     if (startGeneration != m_startGeneration) return;
@@ -1152,8 +1186,11 @@ void PlayerCore::previous()
     // region is [queueIndex+1, insertIndex), so a stale insertIndex from the
     // row we're leaving would spuriously badge that row as "play next".
     // Collapse it exactly like playShuffleJump does for the retrace path.
+    const int index = std::max(0, m_queueIndex - 1);
+    if (blockServiceStart(m_queue.at(index), {true, false, false}, ResolvePurpose::Play,
+                          false, true)) return;
     m_playNextInsertIndex = -1;
-    playAt(std::max(0, m_queueIndex - 1));
+    playAt(index);
 }
 
 void PlayerCore::togglePlayPause()
@@ -1205,7 +1242,7 @@ void PlayerCore::play()
         return;
     }
     if (m_backend->hasSource()) {
-        if (isExtensionMedia(m_currentTrack.path) && m_mediaResolver) {
+        if (m_currentTrack.hasServiceSource() && m_mediaResolver) {
             const bool longPause = m_pausedAtMs > 0 && (nowMs() - m_pausedAtMs) >= m_longPauseThresholdMs;
             const bool sourceCurrent = canOpenServiceSource(m_activeSource.url);
             const bool needsRevalidate = !sourceCurrent || longPause;
@@ -1329,7 +1366,7 @@ void PlayerCore::seekTo(qint64 positionMs)
     positionMs = std::max<qint64>(0, positionMs);
     const auto from = seekPosition();
     const bool withdrawn = !m_backend->hasSource() && m_sessionTracker->hasSession()
-        && isExtensionMedia(m_currentTrack.path) && currentOccurrenceId() == m_currentTrack.queueOccurrenceId;
+        && m_currentTrack.hasServiceSource() && currentOccurrenceId() == m_currentTrack.queueOccurrenceId;
     if (withdrawn) m_withdrawnServicePosition = positionMs;
     if (m_pendingServiceResume) m_pendingServiceResume->position = positionMs;
     m_sessionTracker->seek(from, positionMs);
@@ -1826,7 +1863,7 @@ void PlayerCore::pushQueueUndoSnapshot()
     emit queueUndoStateChanged();
 }
 
-void PlayerCore::restoreQueueEditSnapshot(const QueueEditSnapshot &snapshot, const QueueTrackRouter &route)
+void PlayerCore::restoreQueueEditSnapshot(const QueueEditSnapshot &snapshot)
 {
     m_backend->stabilizeGaplessHandoff();
     const bool suppressPrev = m_suppressQueueUndo;
@@ -1838,7 +1875,6 @@ void PlayerCore::restoreQueueEditSnapshot(const QueueEditSnapshot &snapshot, con
     const int prevIndex = m_queueIndex;
 
     m_queue = snapshot.queue;
-    if (route) route(m_queue);
     m_queueIndex = std::clamp(snapshot.queueIndex, -1, static_cast<int>(m_queue.size()) - 1);
     m_playNextInsertIndex = m_queue.isEmpty() || m_queueIndex < 0
         ? -1
@@ -1872,7 +1908,7 @@ void PlayerCore::restoreQueueEditSnapshot(const QueueEditSnapshot &snapshot, con
     emit queueUndoStateChanged();
 }
 
-bool PlayerCore::undoQueueEdit(const QueueTrackRouter &route)
+bool PlayerCore::undoQueueEdit()
 {
     if (m_queueUndoStack.isEmpty()) {
         return false;
@@ -1883,11 +1919,11 @@ bool PlayerCore::undoQueueEdit(const QueueTrackRouter &route)
         m_queueRedoStack.removeFirst();
     }
     const QueueEditSnapshot snapshot = m_queueUndoStack.takeLast();
-    restoreQueueEditSnapshot(snapshot, route);
+    restoreQueueEditSnapshot(snapshot);
     return true;
 }
 
-bool PlayerCore::redoQueueEdit(const QueueTrackRouter &route)
+bool PlayerCore::redoQueueEdit()
 {
     if (m_queueRedoStack.isEmpty()) {
         return false;
@@ -1898,7 +1934,7 @@ bool PlayerCore::redoQueueEdit(const QueueTrackRouter &route)
         m_queueUndoStack.removeFirst();
     }
     const QueueEditSnapshot snapshot = m_queueRedoStack.takeLast();
-    restoreQueueEditSnapshot(snapshot, route);
+    restoreQueueEditSnapshot(snapshot);
     return true;
 }
 
@@ -1965,17 +2001,24 @@ bool PlayerCore::mergeExtensionTrackMetadata(const QVector<Track> &updates)
     QHash<QPair<QString, QString>, const Track *> byConnectionAndPath;
     byConnectionAndPath.reserve(updates.size());
     for (const Track &update : updates) {
-        if (!isExtensionMedia(update.path)) continue;
+        if (!update.hasServiceSource()) continue;
         byConnectionAndPath.insert({update.extensionConnectionId, update.path}, &update);
     }
     if (byConnectionAndPath.isEmpty()) {
         return false;
     }
 
-    const auto mergeOne = [](Track &dst, const Track &src) -> bool {
-        if (dst.extensionConnectionId != src.extensionConnectionId) {
-            return false;
+    const auto updateFor = [&](const Track &track) -> const Track * {
+        if (!track.hasServiceSource()) return nullptr;
+        if (m_mediaResolver) {
+            if (const auto route = m_mediaResolver->trackRoute(track, ServiceRoutingTable::TrackUse::ExtensionAction)) {
+                if (route->status != ServiceRouteResult::Status::Routed) return nullptr;
+                return byConnectionAndPath.value({route->connectionId, route->uri});
+            }
         }
+        return byConnectionAndPath.value({track.extensionConnectionId, track.path});
+    };
+    const auto mergeOne = [](Track &dst, const Track &src) -> bool {
         bool changed = false;
         if (dst.title.isEmpty() && !src.title.isEmpty()) {
             dst.title = src.title;
@@ -2044,22 +2087,13 @@ bool PlayerCore::mergeExtensionTrackMetadata(const QVector<Track> &updates)
 
     QVector<int> changedRows;
     for (int row = 0; row < m_queue.size(); ++row) {
-        Track &queuedTrack = m_queue[row];
-        if (!isExtensionMedia(queuedTrack.path)) continue;
-        const auto it = byConnectionAndPath.constFind({queuedTrack.extensionConnectionId, queuedTrack.path});
-        if (it == byConnectionAndPath.cend()) continue;
-        if (mergeOne(queuedTrack, *it.value())) {
-            changedRows.push_back(row);
-        }
+        Track &track = m_queue[row];
+        if (const auto *update = updateFor(track); update && mergeOne(track, *update))
+            changedRows.append(row);
     }
 
-    bool currentChanged = false;
-    if (isExtensionMedia(m_currentTrack.path)) {
-        const auto it = byConnectionAndPath.constFind({m_currentTrack.extensionConnectionId, m_currentTrack.path});
-        if (it != byConnectionAndPath.cend() && mergeOne(m_currentTrack, *it.value())) {
-            currentChanged = true;
-        }
-    }
+    const auto *currentUpdate = updateFor(m_currentTrack);
+    const bool currentChanged = currentUpdate && mergeOne(m_currentTrack, *currentUpdate);
 
     if (changedRows.isEmpty() && !currentChanged) {
         return false;
@@ -2073,18 +2107,45 @@ bool PlayerCore::mergeExtensionTrackMetadata(const QVector<Track> &updates)
     return true;
 }
 
-void PlayerCore::refreshQueueExtensionRoutes(const std::function<bool(Track &)> &refresh)
+void PlayerCore::serviceRoutingChanged()
 {
-    QVector<int> changedRows;
-    for (int row = 0; row < m_queue.size(); ++row)
-        if (refresh(m_queue[row])) changedRows.append(row);
-    if (changedRows.isEmpty()) return;
-
-    if (changedRows.contains(m_preparedNext.index)) {
+    if (m_currentTrack.hasServiceSource()) emit currentTrackUpdated(m_currentTrack);
+    if (m_routeWait) {
+        const auto pending = *m_routeWait;
+        const auto it = std::ranges::find(std::as_const(m_queue), pending.occurrenceId, &Track::queueOccurrenceId);
+        if (it == m_queue.cend()) {
+            m_routeWait.reset();
+            return;
+        }
+        const auto route = m_mediaResolver->trackRoute(*it);
+        if (route && !m_mediaResolver->playbackWaitReason(*it, *route).isEmpty()) return;
+        m_routeWait.reset();
+        const auto index = static_cast<int>(std::distance(m_queue.cbegin(), it));
+        if (pending.start.stagedStart) {
+            stageExistingAutoNext({index, {}});
+        } else if (index == m_queueIndex && !pending.explicitJump) {
+            m_startUserInitiated = pending.userInitiated;
+            playCurrent(pending.start.notifyScrobbler, pending.start.startPaused, false, pending.purpose);
+        } else {
+            playAt(index, pending.start.notifyScrobbler, pending.start.startPaused,
+                   pending.explicitJump, pending.userInitiated, pending.purpose);
+        }
+        return;
+    }
+    if (m_waitingInjectedStart && m_pendingInjectedServiceStart) {
+        m_waitingInjectedStart = false;
+        const auto pending = *m_pendingInjectedServiceStart;
+        if (isPendingInjectedServiceCurrent(pending.startGeneration, pending.occurrence.queueOccurrenceId))
+            resolvePendingInjectedServiceStart(pending);
+        else
+            m_pendingInjectedServiceStart.reset();
+        return;
+    }
+    if (m_preparedNext.index >= 0 && m_preparedNext.index < m_queue.size()
+        && m_queue.at(m_preparedNext.index).hasServiceSource()) {
         releasePreparedLease();
         prepareNext();
     }
-    emit queueTracksChanged(changedRows);
 }
 
 void PlayerCore::markTracksMissing(const QStringList &paths)
@@ -2255,7 +2316,7 @@ void PlayerCore::patchExtensionIdentity(const QString &path, const LocalCatalogu
 void PlayerCore::backfillCurrentTrackDuration(qint64 durationMs)
 {
     if (durationMs <= 0 || m_queueIndex < 0 || m_queueIndex >= m_queue.size()) return;
-    if (!isExtensionMedia(m_currentTrack.path)) return;
+    if (!m_currentTrack.hasServiceSource()) return;
     const QString currentPath = m_currentTrack.path;
     QVector<int> updatedRows;
     for (int i = 0; i < m_queue.size(); ++i) {
@@ -2330,7 +2391,7 @@ void PlayerCore::prepareNext()
     const Track candidate = gapless ? m_queue.at(target.index) : Track{};
     // Preserve an existing valid prepared lease when an unrelated queue edit did not
     // change which occurrence is next.
-    if (!stopGapless && gapless && isExtensionMedia(candidate.path)
+    if (!stopGapless && gapless && candidate.hasServiceSource()
         && !isDsdTrack(m_currentTrack) && !isDsdTrack(candidate)
         && !m_preparedOccurrenceId.isEmpty() && m_preparedOccurrenceId == candidate.queueOccurrenceId
         && !m_preparedLeaseInvalidated && sourceUsable(m_preparedSource) && !m_prepareResolveRequest) {
@@ -2360,12 +2421,12 @@ void PlayerCore::prepareNext()
     }
     m_preparedOccurrenceId = candidate.queueOccurrenceId;
     m_preparedSourceGeneration = generation;
-    const QString nextPath = isExtensionMedia(candidate.path) ? QString() : resolvePath(candidate);
+    const QString nextPath = candidate.hasServiceSource() ? QString() : resolvePath(candidate);
     m_backend->setGaplessStopPending(stopGapless);
     if (generation != m_prepareNextGeneration) {
         return;
     }
-    if (!stopGapless && isExtensionMedia(candidate.path)) {
+    if (!stopGapless && candidate.hasServiceSource()) {
         m_backend->prepareNext({});
         if (!m_mediaResolver) return;
         QPointer<PlayerCore> guard(this);
@@ -2665,7 +2726,7 @@ PlayerCore::AutoNext PlayerCore::boundaryAutoNext()
     if (prepared.injected.path.isEmpty()) {
         return validatedRadioAutoNext(decideAutoNext(ShufflePull::Skip));
     }
-    const bool pullPlayable = (isExtensionMedia(prepared.injected.path)
+    const bool pullPlayable = (prepared.injected.hasServiceSource()
             ? (m_mediaResolver != nullptr && MediaRef::fromUri(prepared.injected.path).has_value())
             : !resolvePath(prepared.injected).isEmpty())
         && std::ranges::none_of(m_queue, [&prepared](const Track &track) {
@@ -2788,6 +2849,7 @@ void PlayerCore::cancelPendingInjectedServiceStart()
         return;
     }
     m_pendingInjectedServiceStart.reset();
+    m_waitingInjectedStart = false;
     ++m_startGeneration;
     const auto start = std::exchange(m_resolveRequest, 0);
     if (m_mediaResolver && start) {
@@ -2843,6 +2905,18 @@ void PlayerCore::resolvePendingInjectedServiceStart(
         if (syncOutcome) *syncOutcome = InjectedAdmission::Declined;
         return;
     }
+    if (const auto route = m_mediaResolver->trackRoute(pending.occurrence)) {
+        if (!m_mediaResolver->playbackWaitReason(pending.occurrence, *route).isEmpty()) {
+            m_waitingInjectedStart = true;
+            return;
+        }
+        if (route->status != ServiceRouteResult::Status::Routed) {
+            m_pendingInjectedServiceStart.reset();
+            emit trackStartBlocked(route->message);
+            if (syncOutcome) *syncOutcome = InjectedAdmission::Declined;
+            return;
+        }
+    }
     QPointer<PlayerCore> guard(this);
     MediaResolver *resolver = m_mediaResolver;
     const quint64 generation = pending.startGeneration;
@@ -2865,7 +2939,7 @@ void PlayerCore::resolvePendingInjectedServiceStart(
             }
             guard->m_resolveRequest = 0;
             if (!result.ok() || !guard->sourceUsable(*result.value) || !resolver->sourceIsCurrent(*result.value)
-                || !sourceMatchesOccurrence(*result.value, occurrence)) {
+                || !guard->sourceMatchesOccurrence(*result.value, occurrence)) {
                 if (result.ok() && result.value->lease.valid()) {
                     resolver->releaseLease(result.value->lease);
                 }
@@ -2964,7 +3038,7 @@ void PlayerCore::admitPendingInjectedServiceStart(
         }
         const PendingInjectedServiceStart pendingStart = *guard->m_pendingInjectedServiceStart;
         if (!ok || !problem.isEmpty() || !guard->sourceUsable(source)
-            || !sourceMatchesOccurrence(source, occurrence)
+            || !guard->sourceMatchesOccurrence(source, occurrence)
             || !resolver->sourceIsCurrent(source)) {
             if (source.lease.valid()) {
                 resolver->releaseLease(source.lease);
@@ -3088,7 +3162,7 @@ PlayerCore::InjectedAdmission PlayerCore::applyInjectedAutoNext(
             return InjectedAdmission::Declined;
         }
 
-        if (isExtensionMedia(track.path)) {
+        if (track.hasServiceSource()) {
             if (!m_mediaResolver || !MediaRef::fromUri(track.path)) {
                 emit trackUnresolvable(track);
                 return failSkipped(track);
@@ -3206,6 +3280,8 @@ bool PlayerCore::applyAutoNext(const AutoNext &next, bool userInitiated, Resolve
             != InjectedAdmission::Declined;
     }
     if (next.index >= 0 && next.index < m_queue.size()) {
+        if (blockServiceStart(m_queue.at(next.index), {true, false, false}, purpose,
+                              false, userInitiated)) return true;
         if (endSessionAsSkipped) {
             m_sessionTracker->end(PlaybackSessionEvent::EndReason::Skipped);
         }
@@ -3258,6 +3334,8 @@ void PlayerCore::playShuffleJump(int index)
     // region to collapse to the new current+1 (playAt's stale-collapse will turn
     // the -1 sentinel into queueIndex+1) so the rows between the old and new
     // positions aren't badged. The forward trail is intentionally preserved.
+    if (blockServiceStart(m_queue.at(index), {true, false, false}, ResolvePurpose::Play,
+                          false, true)) return;
     m_playNextInsertIndex = -1;
     playAt(index);
 }
@@ -3292,7 +3370,8 @@ void PlayerCore::stageExistingAutoNext(const AutoNext &next)
 {
     if (next.injected.path.isEmpty() && next.index >= 0 && next.index < m_queue.size()) {
         const Track candidate = m_queue.at(next.index);
-        const bool extension = isExtensionMedia(candidate.path);
+        if (blockServiceStart(candidate, {false, true, true}, ResolvePurpose::Play)) return;
+        const bool extension = candidate.hasServiceSource();
         const QString candidatePath = extension ? candidate.path : resolvePath(candidate);
         const PlaybackStartPlan plan = m_playbackStartPlanner
             ? m_playbackStartPlanner(candidate) : PlaybackStartPlan{};
@@ -3461,7 +3540,7 @@ void PlayerCore::onPreparedTrackStarted()
     }
     markVisited(m_queueIndex);
     emit currentTrackChanged(m_currentTrack, /*notifyScrobbler=*/!triggered);
-    if (resolvedUpdate.metadataBackfilled && isExtensionMedia(m_currentTrack.path)) {
+    if (resolvedUpdate.metadataBackfilled && m_currentTrack.hasServiceSource()) {
         emit extensionTrackMetadataBackfilled(m_currentTrack);
     }
     if (triggered) {
@@ -3536,7 +3615,7 @@ void PlayerCore::finishCurrentTrack(std::optional<PreResolvedAutoNext> preResolv
         && preResolved->providerRevision == m_providerRevision
         && (preResolved->target.injected.path.isEmpty()
             ? (preResolved->target.index < 0 || preResolved->target.index < m_queue.size())
-            : ((isExtensionMedia(preResolved->target.injected.path)
+            : ((preResolved->target.injected.hasServiceSource()
                     ? (m_mediaResolver != nullptr && MediaRef::fromUri(preResolved->target.injected.path).has_value())
                     : !resolvePath(preResolved->target.injected).isEmpty())
                 && std::ranges::none_of(m_queue, [&preResolved](const Track &track) {
@@ -3547,7 +3626,7 @@ void PlayerCore::finishCurrentTrack(std::optional<PreResolvedAutoNext> preResolv
         : boundaryAutoNext();
     if (target.index >= 0 || !target.injected.path.isEmpty()) {
         const bool service = target.injected.path.isEmpty() && target.index >= 0 && target.index < m_queue.size()
-            && isExtensionMedia(m_queue.at(target.index).path);
+            && m_queue.at(target.index).hasServiceSource();
         if (applyAutoNext(target, /*userInitiated=*/false,
                           service ? ResolvePurpose::Revalidate : ResolvePurpose::Play)) {
             return;

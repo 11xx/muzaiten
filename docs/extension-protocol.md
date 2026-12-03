@@ -106,17 +106,22 @@ Manifests that omit them remain valid.
 The host publishes an immutable service routing table built from valid, enabled
 extensions granted `media.resolve`. Extensions without `media.resolve` never
 claim playback routes. Account-scoped listings route through their owning
-extension and account. A missing or unreadable owner, or a conflict with
-the listing's instance, makes the listing unavailable. When restoring an occurrence with a
-known owner and no connection pin, the host uses the owner's current
-connection. A different account receives none of the listing's item keys.
-Legacy profile-wide media rows retain their unpinned behavior. Public
-listings route by `listing.service` through the sole eligible
-extension, an operator preference (`extensions.serviceRoute.<service>`), or a
-unique primary declarer (`services[0] == listing.service`). When multiple
-eligible providers compete without disambiguation, or when a matching provider
-is disabled or absent, the listing remains unroutable rather than constructing
-an extension URI from a service token.
+extension and account. A missing or unreadable owner, or a conflict with the
+listing's instance, makes the listing unavailable. The host resolves the
+owning account to its current connection at use. An older connection hint can
+identify the account across connection rotations. Legacy profile-wide media
+rows without a pin use the ordinary extension route.
+
+Public listings route by service and key while account storage is loading and
+across account changes. The provider is the sole eligible extension, the
+operator preference (`extensions.serviceRoute.<service>`), or the unique
+primary declarer (`services[0] == listing.service`). A public listing carries
+no account pin. Playback still requires the existing durable `started` commit
+for a reporting provider and a live connection for a connection-bound lease.
+If account storage is loading when playback needs one of those prerequisites,
+the selected occurrence waits and retries when loading finishes. An unresolved
+provider choice, disabled provider, or missing provider makes a listing
+unavailable.
 
 Per-extension directories are exported as `MUZAITEN_EXTENSION_DATA_DIR`,
 `MUZAITEN_EXTENSION_STATE_DIR` and `MUZAITEN_EXTENSION_CACHE_DIR`, under the
