@@ -131,21 +131,70 @@ private:
     const std::function<bool()> &stopped;
 };
 
+std::optional<std::uint64_t> flacHeaderOffset(std::span<const char, 10> prefix, std::uint64_t size)
+{
+    if (size < 42) return {};
+    if (prefix[0] == 'I' && prefix[1] == 'D' && prefix[2] == '3') {
+        const auto *u = reinterpret_cast<const std::uint8_t *>(prefix.data());
+        if ((u[6] & 0x80u) || (u[7] & 0x80u) || (u[8] & 0x80u) || (u[9] & 0x80u)) return {};
+        const std::uint64_t tagSize = (std::uint64_t(u[6]) << 21) | (std::uint64_t(u[7]) << 14)
+            | (std::uint64_t(u[8]) << 7) | std::uint64_t(u[9]);
+        const std::uint64_t offset = 10 + tagSize + ((u[5] & 0x10u) ? 10u : 0u);
+        if (offset > size || size - offset < 42) return {};
+        return offset;
+    }
+    if (prefix[0] == 'f' && prefix[1] == 'L' && prefix[2] == 'a' && prefix[3] == 'C') return std::uint64_t{0};
+    return {};
+}
+
+class FlacHeaderCapture {
+public:
+    explicit FlacHeaderCapture(std::uint64_t totalSize) : size(totalSize) {}
+
+    void observe(std::uint64_t chunkOffset, std::span<const char> chunk)
+    {
+        if (chunkOffset == 0 && !decided) {
+            decided = true;
+            if (chunk.size() >= 10) target = flacHeaderOffset(chunk.first<10>(), size);
+        }
+        if (!target) return;
+        const std::uint64_t start = *target;
+        const std::uint64_t end = start + headerBytes.size();
+        const std::uint64_t chunkEnd = chunkOffset + chunk.size();
+        if (chunkEnd <= start || chunkOffset >= end) return;
+        const std::uint64_t overlapStart = std::max(chunkOffset, start);
+        const std::uint64_t overlapEnd = std::min(chunkEnd, end);
+        const auto count = static_cast<std::size_t>(overlapEnd - overlapStart);
+        std::copy_n(chunk.data() + static_cast<std::size_t>(overlapStart - chunkOffset),
+            count, headerBytes.data() + static_cast<std::size_t>(overlapStart - start));
+        captured += count;
+    }
+
+    std::optional<std::span<const char, 42>> header() const
+    {
+        if (!target || captured != headerBytes.size()) return {};
+        return std::span<const char, 42>(headerBytes);
+    }
+
+private:
+    std::uint64_t size = 0;
+    bool decided = false;
+    std::optional<std::uint64_t> target;
+    std::array<char, 42> headerBytes{};
+    std::size_t captured = 0;
+};
+
 std::optional<std::string> sha256(int fd, std::uint64_t offset, std::uint64_t size, ReadBudget &budget,
-    std::array<char, 64 * 1024> *initialChunk = nullptr, std::size_t *initialSize = nullptr)
+    FlacHeaderCapture *flacCapture = nullptr)
 {
     QCryptographicHash hash(QCryptographicHash::Sha256);
     std::array<char, 64 * 1024> buffer;
-    bool first = true;
     while (size > 0) {
         const auto length = std::min<std::uint64_t>(buffer.size(), size);
-        if (!budget.read(fd, offset, std::span(buffer).first(length))) return {};
-        if (first && initialChunk && initialSize) {
-            std::copy_n(buffer.data(), static_cast<std::size_t>(length), initialChunk->data());
-            *initialSize = static_cast<std::size_t>(length);
-        }
-        first = false;
-        hash.addData(QByteArrayView(buffer.data(), static_cast<qsizetype>(length)));
+        const auto chunk = std::span(buffer).first(static_cast<std::size_t>(length));
+        if (!budget.read(fd, offset, chunk)) return {};
+        if (flacCapture) flacCapture->observe(offset, chunk);
+        hash.addData(QByteArrayView(chunk.data(), static_cast<qsizetype>(chunk.size())));
         offset += length;
         size -= length;
     }
@@ -192,36 +241,21 @@ std::optional<ContentMatch> parseFlacStreamInfoHeader(std::span<const char, 42> 
     return ContentMatch{ContentBasis::FlacStreamInfoMd5, std::move(digest), sampleRate, totalSamples, channels, bitDepth};
 }
 
-std::optional<ContentMatch> flacStreamInfoMd5FromPrefix(std::span<const char> initial, int fd,
-    std::uint64_t size, ReadBudget &budget)
-{
-    if (size < 42 || initial.size() < 10) return {};
-    if (initial[0] == 'I' && initial[1] == 'D' && initial[2] == '3') {
-        const auto *u = reinterpret_cast<const std::uint8_t *>(initial.data());
-        if ((u[6] & 0x80u) || (u[7] & 0x80u) || (u[8] & 0x80u) || (u[9] & 0x80u)) return {};
-        const std::uint64_t tagSize = (std::uint64_t(u[6]) << 21) | (std::uint64_t(u[7]) << 14)
-            | (std::uint64_t(u[8]) << 7) | std::uint64_t(u[9]);
-        const std::uint64_t offset = 10 + tagSize + ((u[5] & 0x10u) ? 10u : 0u);
-        if (offset > size || size - offset < 42) return {};
-        if (offset + 42 <= initial.size())
-            return parseFlacStreamInfoHeader(initial.subspan(static_cast<std::size_t>(offset), 42).first<42>());
-        std::array<char, 42> header{};
-        if (!budget.read(fd, offset, header)) return {};
-        return parseFlacStreamInfoHeader(header);
-    }
-    if (initial[0] != 'f' || initial[1] != 'L' || initial[2] != 'a' || initial[3] != 'C') return {};
-    if (initial.size() >= 42) return parseFlacStreamInfoHeader(initial.first<42>());
-    std::array<char, 42> header{};
-    if (!budget.read(fd, 0, header)) return {};
-    return parseFlacStreamInfoHeader(header);
-}
-
 std::optional<ContentMatch> flacStreamInfoMd5(int fd, std::uint64_t size, ReadBudget &budget)
 {
     if (size < 42) return {};
-    std::array<char, 42> initial{};
-    if (!budget.read(fd, 0, initial)) return {};
-    return flacStreamInfoMd5FromPrefix(initial, fd, size, budget);
+    std::array<char, 10> prefix{};
+    if (!budget.read(fd, 0, prefix)) return {};
+    const auto offset = flacHeaderOffset(prefix, size);
+    if (!offset) return {};
+    std::array<char, 42> header{};
+    if (*offset == 0) {
+        std::copy_n(prefix.data(), prefix.size(), header.data());
+        if (!budget.read(fd, prefix.size(), std::span(header).subspan(prefix.size()))) return {};
+    } else {
+        if (!budget.read(fd, *offset, header)) return {};
+    }
+    return parseFlacStreamInfoHeader(header);
 }
 
 constexpr std::array<std::string_view, 9> descriptorNames{
@@ -255,16 +289,14 @@ std::optional<ReadMedia> readMedia(const PlacementWalk &walk, const FilePlacemen
     if (!media || fstat(media.get(), &before) != 0 || !precise(file.signature, before) || before.st_size == 0)
         return {};
     const auto size = static_cast<std::uint64_t>(before.st_size);
-    std::optional<ContentMatch> flac;
+    auto flac = std::optional<ContentMatch>{};
     std::optional<ContentMatch> whole;
     std::optional<ContentMatch> pcm;
     if (size <= maxLocalBindingBytes) {
-        std::array<char, 64 * 1024> initial{};
-        std::size_t initialSize = 0;
-        auto digest = sha256(media.get(), 0, size, budget, &initial, &initialSize);
+        FlacHeaderCapture flacCapture(size);
+        auto digest = sha256(media.get(), 0, size, budget, &flacCapture);
         if (!digest) return {};
-        flac = flacStreamInfoMd5FromPrefix(std::span<const char>(initial.data(), initialSize),
-            media.get(), size, budget);
+        if (const auto header = flacCapture.header()) flac = parseFlacStreamInfoHeader(*header);
         const bool sameKnown = !knownWhole.empty() && *digest == knownWhole;
         if (needPcm && !sameKnown && !flac) pcm = wavePcm(media.get(), size, budget);
         whole = ContentMatch{ContentBasis::WholeFileSha256, std::move(*digest)};

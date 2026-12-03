@@ -586,6 +586,56 @@ void restoredScenario(d::DomainCoordinator &owner, const d::CorePath &core, cons
     print(preview(plan));
 }
 
+void bindingBudgetScenario(d::DomainCoordinator &owner, const d::CorePath &core, const std::filesystem::path &area,
+    int argc, char **argv)
+{
+    namespace fs = std::filesystem;
+    QJsonObject results;
+    for (int i = 5; i < argc; ++i) {
+        const std::string name(argv[i]);
+        const auto caseArea = area / name;
+        const auto root = caseArea / "root";
+        const auto staged = caseArea / "staged";
+        std::vector<fs::path> originals;
+        for (const auto &entry : fs::directory_iterator(root)) {
+            if (entry.is_regular_file()) originals.push_back(entry.path());
+        }
+        require(originals.size() == 1, "Expected exactly one source file in root");
+        const auto oldPath = originals.front();
+        const auto oldRel = oldPath.filename().native();
+
+        const auto start = scan(owner, core, root.native(), name + "-initial", false, true);
+        require(start.walk.has_value(), "Initial placement scan did not finish");
+        const auto initial = take(d::CoreStore::open(core));
+        const auto original = *take(initial.filePlacement(start.walk->scan().root, oldRel));
+        const auto recording = mint("recording");
+        const auto edition = mint("release");
+        const auto track = mint("track");
+        const binding::LocalBindingTarget target{recording, track, edition};
+        admitBinding(owner, core, original, oldPath.native(), track, recording, true, edition);
+
+        const auto heldScan = scan(owner, core, root.native(), name + "-held", false, true);
+        const auto heldCut = seal(core, heldScan);
+        const auto held = take(binding::LocalBindingReader::hold(take(d::CoreStore::open(core)),
+            heldCut, root.native(), oldRel, target));
+
+        fs::remove(oldPath);
+        std::vector<fs::path> candidates;
+        for (const auto &entry : fs::directory_iterator(staged)) {
+            if (entry.is_regular_file()) candidates.push_back(entry.path());
+        }
+        std::ranges::sort(candidates);
+        for (const auto &candidate : candidates)
+            fs::rename(candidate, root / candidate.filename());
+
+        const auto movedScan = scan(owner, core, root.native(), name + "-moved", false, true);
+        const auto cut = seal(core, movedScan);
+        const auto plan = take(binding::LocalBindingReader::move(core, cut, held, {true, 1}));
+        results.insert(QString::fromStdString(name), preview(plan));
+    }
+    print(results);
+}
+
 int run(int argc, char **argv)
 {
     if (argc == 2 && std::string_view(argv[1]) == "sqlite-version") {
@@ -630,12 +680,16 @@ int run(int argc, char **argv)
     muzaiten::test::ProcessCoordinator owner;
     take(await<d::CoreResult<void>>([&](auto reply) {
         owner = muzaiten::test::makeProcessCoordinator(path,
-            operation == "init" || operation == "binding-scenario"
+            operation == "init" || operation == "binding-scenario" || operation == "binding-budget"
                 ? d::DomainOpen::InitializePair : d::DomainOpen::ExistingPair, std::move(reply));
     }));
     if (operation == "open" || operation == "init") return 0;
     if (operation == "binding-scenario" && argc == 6) {
         bindingScenario(*owner, path, core, argv[4], argv[5]);
+        return 0;
+    }
+    if (operation == "binding-budget" && argc >= 6) {
+        bindingBudgetScenario(*owner, core, argv[4], argc, argv);
         return 0;
     }
     if (operation == "binding-restore" && argc == 7) {

@@ -82,6 +82,10 @@ add_test(NAME test_domain_local_binding
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_local_binding.py"
         "$<TARGET_FILE:test_domain_file_placement_caller>")
 set_tests_properties(test_domain_local_binding PROPERTIES TIMEOUT 90)
+add_test(NAME test_domain_local_binding_budget
+    COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_local_binding_budget.py"
+        "$<TARGET_FILE:test_domain_file_placement_caller>")
+set_tests_properties(test_domain_local_binding_budget PROPERTIES TIMEOUT 30)
 add_test(NAME test_domain_file_placement_migration
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_file_placement_migration.py"
         "$<TARGET_FILE:test_domain_file_placement_caller>" "$<TARGET_FILE:test_domain_source_index>"
