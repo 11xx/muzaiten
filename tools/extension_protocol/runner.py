@@ -829,6 +829,14 @@ class ConformanceRunner:
             for item in plan
             if (not phase_filter or item[0] == phase_filter) and (not case_filter or item[1] == case_filter)
         ]
+        known_phases = {item[0] for item in plan}
+        known_cases = {item[1] for item in plan}
+        if phase_filter is not None and phase_filter not in known_phases:
+            coverage_errors.append("RUNNER_UNKNOWN_PHASE")
+        if case_filter is not None and case_filter not in known_cases:
+            coverage_errors.append("RUNNER_UNKNOWN_CASE")
+        if not selected and "RUNNER_UNKNOWN_PHASE" not in coverage_errors and "RUNNER_UNKNOWN_CASE" not in coverage_errors:
+            coverage_errors.append("RUNNER_ZERO_CASES_SELECTED")
 
         def execute_one(item: tuple[str, str, Any]) -> CaseVerdict:
             phase, case_name, fn = item
@@ -872,7 +880,7 @@ class ConformanceRunner:
             verdicts = [execute_one(item) for item in selected]
 
         total_ms = round((time.monotonic() - t0) * 1000.0, 2)
-        all_passed = not coverage_errors and all(v.passed for v in verdicts)
+        all_passed = bool(verdicts) and not coverage_errors and all(v.passed for v in verdicts)
         return RunReport(
             mode=mode,
             passed=all_passed,

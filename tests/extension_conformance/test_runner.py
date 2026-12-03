@@ -697,6 +697,30 @@ class RunnerSelfTests(unittest.TestCase):
         self.assertFalse(rep_omit.passed)
         self.assertEqual(rep_omit.cases[0].diagnostic_code, "CASE_OMIT_LIB_FILES_UNOBSERVED")
 
+    def test_fix_zero_cases(self) -> None:
+        eng = runner.ConformanceRunner(
+            registry=self.registry,
+            manifest=self.scenario["manifest"],
+            argv=[sys.executable, "-IB", str(FAKE_HELPER_PATH)],
+            scenario=self.scenario,
+            net_sandbox="none",
+        )
+        rep_phase = eng.run(mode="full", phase_filter="no-such-phase")
+        self.assertFalse(rep_phase.passed)
+        self.assertIn("RUNNER_UNKNOWN_PHASE", rep_phase.coverage_errors)
+
+        rep_case = eng.run(mode="full", case_filter="no-such-case")
+        self.assertFalse(rep_case.passed)
+        self.assertIn("RUNNER_UNKNOWN_CASE", rep_case.coverage_errors)
+
+        rep_empty = eng.run(mode="full", phase_filter="smoke", case_filter="connections_and_accounts")
+        self.assertFalse(rep_empty.passed)
+        self.assertIn("RUNNER_ZERO_CASES_SELECTED", rep_empty.coverage_errors)
+
+        rep_smoke_mismatch = eng.run(mode="smoke", phase_filter="connections")
+        self.assertFalse(rep_smoke_mismatch.passed)
+        self.assertIn("RUNNER_UNKNOWN_PHASE", rep_smoke_mismatch.coverage_errors)
+
 
 if __name__ == "__main__":
     unittest.main()
