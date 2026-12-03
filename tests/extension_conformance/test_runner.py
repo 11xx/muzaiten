@@ -1,0 +1,157 @@
+"""Isolated positive and negative self-tests for the protocol-2 conformance runner."""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import copy
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+TOOLS_DIR = REPO_ROOT / "tools"
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+from extension_protocol import fake_host, runner, schema_check, wire  # noqa: E402
+
+CASES_DIR = Path(__file__).resolve().parent / "cases"
+EXEMPLARS_PATH = CASES_DIR / "exemplars.jsonl"
+NEGATIVES_PATH = CASES_DIR / "negatives.jsonl"
+SCENARIO_PATH = CASES_DIR / "scenario_minimal.json"
+FAKE_HELPER_PATH = Path(__file__).resolve().parent / "fake_helper.py"
+
+
+class RunnerSelfTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.registry = schema_check.load_registry()
+        cls.scenario = json.loads(SCENARIO_PATH.read_text(encoding="utf-8"))
+
+    def test_exemplars_replay_cleanly_and_cover_registry(self) -> None:
+        lines = [line for line in EXEMPLARS_PATH.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertGreaterEqual(len(lines), 1)
+        seen_methods: set[str] = set()
+        seen_frames: set[str] = set()
+        for line in lines:
+            case = json.loads(line)
+            with self.subTest(exemplar=case["name"]):
+                wire.replay_transcript(self.registry, case)
+                for step in case["steps"]:
+                    frame = step.get("frame")
+                    if not frame:
+                        continue
+                    ftype = frame["type"]
+                    if ftype == "request":
+                        seen_methods.add(frame["method"])
+                    elif ftype == "notify":
+                        seen_frames.add(f"notify:{frame['name']}")
+                    elif ftype == "event":
+                        seen_frames.add(f"event:{frame['name']}")
+                    elif ftype in ("hello", "cancel", "ack", "log"):
+                        seen_frames.add(ftype)
+
+        self.assertEqual(seen_methods, {m["name"] for m in self.registry["methods"]})
+        self.assertEqual(seen_frames, {f["name"] for f in self.registry["frames"]})
+
+    def test_negatives_rejected_with_expected_codes(self) -> None:
+        lines = [line for line in NEGATIVES_PATH.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertGreaterEqual(len(lines), 30)
+        for line in lines:
+            case = json.loads(line)
+            with self.subTest(negative=case["name"]):
+                with self.assertRaises(wire.WireViolation) as ctx:
+                    wire.replay_transcript(self.registry, case)
+                self.assertEqual(
+                    ctx.exception.code,
+                    case["expected_code"],
+                    f"{case['name']}: got {ctx.exception.code} ({ctx.exception.message}), expected {case['expected_code']}",
+                )
+                for secret_val in (case.get("leak_sentinels") or {}).values():
+                    self.assertNotIn(secret_val, ctx.exception.message)
+
+    def test_runner_minimal_scenario_passes(self) -> None:
+        # Verify filtered environment drops arbitrary parent secrets and isolates private dirs.
+        with tempfile.TemporaryDirectory(prefix="muzaiten-s2-env-") as tmp:
+            env, _ = fake_host.build_filtered_env(
+                Path(tmp),
+                base_env={"PATH": "/usr/bin", "LANG": "C.UTF-8", "UNRELATED_API_SECRET": "must-not-leak"},
+            )
+            self.assertNotIn("UNRELATED_API_SECRET", env)
+            self.assertTrue(env["HOME"].startswith(tmp))
+            self.assertTrue(env["MUZAITEN_EXTENSION_CACHE_DIR"].startswith(tmp))
+
+        # Full conformance run against clean fake_helper.py.
+        eng = runner.ConformanceRunner(
+            registry=self.registry,
+            manifest=self.scenario["manifest"],
+            argv=[sys.executable, "-IB", str(FAKE_HELPER_PATH)],
+            scenario=self.scenario,
+            net_sandbox="none",
+        )
+        report = eng.run(mode="full", workers=4)
+        self.assertEqual(report.coverage_errors, [])
+        failed = [c for c in report.cases if not c.passed]
+        self.assertTrue(report.passed, f"unexpected runner failures: {failed}")
+        self.assertEqual(len(report.cases), 7)
+
+        # Missing capability scenario fails full-mode coverage check.
+        incomplete = copy.deepcopy(self.scenario)
+        incomplete.pop("radio", None)
+        eng_missing = runner.ConformanceRunner(
+            registry=self.registry,
+            manifest=incomplete["manifest"],
+            argv=[sys.executable, "-IB", str(FAKE_HELPER_PATH)],
+            scenario=incomplete,
+        )
+        self.assertIn("SCENARIO_MISSING_CAPABILITY_COVERAGE:radio", eng_missing.check_full_coverage())
+
+    def test_mutated_fake_helper_fails(self) -> None:
+        # Exercise at least the three required mutations (wrong error code, oversized line,
+        # backwards ID) plus key protocol-2 failure modes concurrently for fast wall time.
+        mutations: list[tuple[str, str, str]] = [
+            ("wrong-error-code", "smoke", "WIRE_DISALLOWED_METHOD_ERROR"),
+            ("oversized-line", "smoke", "WIRE_OVERSIZED_DEFAULT_LINE"),
+            ("id-backwards", "smoke", "WIRE_ID_NOT_INCREASING"),
+            ("retired-v1-error", "catalogue", "WIRE_RETIRED_V1_ERROR"),
+            ("bad-scope-echo", "smoke", "WIRE_BAD_SCOPE_ECHO"),
+            ("extra-secret-param", "smoke", "WIRE_UNKNOWN_PARAM_REJECTED"),
+            ("v1-hello", "smoke", "WIRE_BAD_PROTOCOL_VERSION"),
+            ("leak-log", "smoke", "WIRE_SECRET_LEAK"),
+            ("leak-stderr", "smoke", "WIRE_SECRET_LEAK"),
+        ]
+        sentinel_val = self.scenario["leak_sentinels"]["synthetic_secret"]
+
+        def run_one(spec: tuple[str, str, str]) -> tuple[str, str, runner.RunReport]:
+            fault, phase, expected = spec
+            eng = runner.ConformanceRunner(
+                registry=self.registry,
+                manifest=self.scenario["manifest"],
+                argv=[sys.executable, "-IB", str(FAKE_HELPER_PATH), "--fault", fault],
+                scenario=self.scenario,
+                net_sandbox="none",
+            )
+            mode = "smoke" if phase == "smoke" else "full"
+            return fault, expected, eng.run(mode=mode, phase_filter=phase)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(run_one, mutations))
+
+        for fault, expected, report in results:
+            with self.subTest(fault=fault):
+                self.assertFalse(report.passed, f"mutated helper --fault {fault} unexpectedly passed")
+                failed = [c for c in report.cases if not c.passed]
+                self.assertGreaterEqual(len(failed), 1)
+                self.assertEqual(
+                    failed[0].diagnostic_code,
+                    expected,
+                    f"--fault {fault}: got {failed[0].diagnostic_code} ({failed[0].detail}), expected {expected}",
+                )
+                if failed[0].detail:
+                    self.assertNotIn(sentinel_val, failed[0].detail)
+
+
+if __name__ == "__main__":
+    unittest.main()
