@@ -406,13 +406,16 @@ class FakeHost:
             raise self.violations[0]
 
     @contextlib.contextmanager
-    def _write_deadline(self, deadline: float | None):
-        prev = getattr(self._write_ctx, "deadline", None)
+    def _write_deadline(self, deadline: float | None, *, on_before_write: Any = None):
+        prev_dl = getattr(self._write_ctx, "deadline", None)
+        prev_cb = getattr(self._write_ctx, "on_before_write", None)
         self._write_ctx.deadline = deadline
+        self._write_ctx.on_before_write = on_before_write
         try:
             yield
         finally:
-            self._write_ctx.deadline = prev
+            self._write_ctx.deadline = prev_dl
+            self._write_ctx.on_before_write = prev_cb
 
     def _signal_shutdown(self) -> None:
         self._shutting_down = True
@@ -504,6 +507,7 @@ class FakeHost:
 
     def _send_frame(self, msg: dict[str, Any]) -> None:
         deadline = getattr(self._write_ctx, "deadline", None)
+        on_before_write = getattr(self._write_ctx, "on_before_write", None)
         if deadline is None:
             deadline = time.monotonic() + (self.registry["transport"]["cancel_reply_deadline_ms"] / 1000.0)
         with self._write_lock:
@@ -513,6 +517,8 @@ class FakeHost:
                 raise BrokenPipeError("helper stdin is closed")
             self.session.feed_frame("host_to_extension", msg)
             raw = (json.dumps(msg, separators=(",", ":"), ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+            if on_before_write is not None:
+                on_before_write()
             self._write_all_bounded(self._proc.stdin, raw, deadline)
 
     def _read_stderr_loop(self) -> None:
@@ -656,23 +662,47 @@ class FakeHost:
         if time.monotonic() > rev_deadline:
             reply_body = {"error": {"code": "timeout"}}
             post_reply_scope = None
-        try:
-            with self._write_deadline(rev_deadline):
-                self._send_frame({"v": self.registry["transport"]["protocol_version"], "type": "reply", "id": wire_id, **reply_body})
+        outcome: dict[str, Any] | None = None
+        prev_conn: tuple[str, int] | None = None
+        prev_acct: str | None = None
+        committed = False
+
+        def commit_before_write() -> None:
+            nonlocal outcome, prev_conn, prev_acct, committed
             with self._cond:
-                self._reverse_outcomes.append({
+                outcome = {
                     "id": wire_id,
                     "method": method,
                     "params": dict(params),
                     "reply": dict(reply_body),
                     "pre_connection": self.active_connection is None,
-                })
+                }
+                self._reverse_outcomes.append(outcome)
                 if post_reply_scope is not None:
+                    prev_conn = self.active_connection
+                    prev_acct = self.active_account
                     self.active_connection = post_reply_scope
                     self.active_account = self._conn_to_account.get(post_reply_scope[0])
+                committed = True
+
+        try:
+            with self._write_deadline(rev_deadline, on_before_write=commit_before_write):
+                self._send_frame({"v": self.registry["transport"]["protocol_version"], "type": "reply", "id": wire_id, **reply_body})
+            if not committed:
+                commit_before_write()
+            with self._cond:
+                if post_reply_scope is not None:
                     self.connections_open_done.set()
                 self._cond.notify_all()
         except (BrokenPipeError, OSError, ValueError, WireViolation) as exc:
+            if committed:
+                with self._cond:
+                    if outcome is not None and outcome in self._reverse_outcomes:
+                        self._reverse_outcomes.remove(outcome)
+                    if post_reply_scope is not None and self.active_connection == post_reply_scope:
+                        self.active_connection = prev_conn
+                        self.active_account = prev_acct
+                    self._cond.notify_all()
             if isinstance(exc, WireViolation):
                 with self._cond:
                     self.violations.append(exc)

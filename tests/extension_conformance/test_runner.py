@@ -929,7 +929,7 @@ class RunnerSelfTests(unittest.TestCase):
     def test_fix_shutdown_write(self) -> None:
         scope = {"connection": "conn-0001", "generation": 1}
         fast_reg = copy.deepcopy(self.registry)
-        fast_reg["transport"]["eof_shutdown_grace_ms"] = 120
+        fast_reg["transport"]["eof_shutdown_grace_ms"] = 80
 
         def run_shutdown_during_blocked_reverse_reply() -> None:
             host = fake_host.FakeHost(
@@ -1030,7 +1030,7 @@ class RunnerSelfTests(unittest.TestCase):
                 try:
                     # Oversized benign additive field fills pipe buffer (>64 KiB) while staying under 1 MiB default line limit.
                     big_params = {"action": "menu-ping", "input": {}, "x_pad": "x" * 200000}
-                    host.send_request("actions.invoke", big_params, deadline_ms=100)
+                    host.send_request("actions.invoke", big_params, deadline_ms=80)
                 except Exception as exc:  # noqa: BLE001
                     req_error.append(exc)
                 finally:
@@ -1059,7 +1059,7 @@ class RunnerSelfTests(unittest.TestCase):
 
     def test_fix_auth_continuation(self) -> None:
         auth_scenario = copy.deepcopy(self.scenario)
-        auth_scenario["auth"]["continue_timeout_ms"] = 120
+        auth_scenario["auth"]["continue_timeout_ms"] = 80
         auth_manifest = copy.deepcopy(auth_scenario["manifest"])
         auth_manifest["capabilities"] = ["auth.interaction", "connections"]
         auth_manifest["optional_capabilities"] = []
