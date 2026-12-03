@@ -111,18 +111,19 @@ public:
         std::string key;
     };
 
-    const Item &checkedItem() const { return item; }
-    const QList<ObservationIdentity> &requiredIdentities() const { return required; }
-    ObservationScope effectiveScope() const { return scope; }
-    const ObservationIdentity &subjectIdentity() const { return required.front(); }
-    bool hasListing() const { return listingIdentityIndex.has_value(); }
-    std::optional<ObservationIdentity> listingIdentity() const
+    [[nodiscard]] const Item &checkedItem() const { return item; }
+    [[nodiscard]] const QList<ObservationIdentity> &requiredIdentities() const { return required; }
+    [[nodiscard]] ObservationScope effectiveScope() const { return scope; }
+    [[nodiscard]] std::optional<ObservationScope> listingScope() const { return listingEffectiveScope; }
+    [[nodiscard]] const ObservationIdentity &subjectIdentity() const { return required.front(); }
+    [[nodiscard]] bool hasListing() const { return listingIdentityIndex.has_value(); }
+    [[nodiscard]] std::optional<ObservationIdentity> listingIdentity() const
     {
         return listingIdentityIndex ? std::optional<ObservationIdentity>(required[*listingIdentityIndex]) : std::nullopt;
     }
-    bool emitsListingOf() const { return emitListingOf && listingIdentityIndex.has_value(); }
-    bool allowsLegacyMediaReuse() const { return legacyMediaReuse; }
-    const QVector<LocalCreditSlot> &localCreditSlots() const { return localCredits; }
+    [[nodiscard]] bool emitsListingOf() const { return emitListingOf && listingIdentityIndex.has_value(); }
+    [[nodiscard]] bool allowsLegacyMediaReuse() const { return legacyMediaReuse; }
+    [[nodiscard]] const QVector<LocalCreditSlot> &localCreditSlots() const { return localCredits; }
     [[nodiscard]] std::vector<DesiredIdentifiedBy> desiredIdentifiedBy() const;
 
     // Encodes the durable act before the writer allocates IDs or timestamps it.
@@ -134,36 +135,43 @@ public:
 
 private:
     friend class ::ExtensionHost;
-    struct PlaybackSpec {
-        ObservationScope scope = ObservationScope::Account;
+    struct Spec {
+        ObservationScope subjectScope = ObservationScope::Account;
+        std::optional<ObservationScope> listingScope = {};
+        QStringList declaredServices = {};
         QString extension;
         QString account;
         Reference subjectRef;
-        Reference listingRef;
+        std::optional<Reference> listingRef = {};
         Item item;
         muzaiten::musicdata::RecordKind subjectRecordKind = muzaiten::musicdata::RecordKind::Recording;
         QVector<QString> listingIdentifiers = {};
+        bool emitListingOf = false;
         bool allowLegacyMediaReuse = false;
     };
 
-    PreparedObservation(const Session &session, const Item &selected, muzaiten::musicdata::RecordKind kind,
-                        bool allowLegacyMediaReuse = false);
-    explicit PreparedObservation(PlaybackSpec spec);
+    explicit PreparedObservation(Spec spec);
     std::optional<ObservationIdentity> artistIdentity(const Source &artist) const;
     void collectCreditAndContributorIdentities();
 
     ObservationScope scope = ObservationScope::Account;
+    std::optional<ObservationScope> listingEffectiveScope;
     bool emitListingOf = false;
     bool legacyMediaReuse = false;
+    QStringList declaredServices;
     QString ownerExtension;
     QString ownerAccount;
     Item item;
-    Reference listingRef;
+    std::optional<Reference> listingRef;
     QVector<QString> listingIdentifiers;
     QList<ObservationIdentity> required;
     std::optional<qsizetype> listingIdentityIndex;
     QVector<LocalCreditSlot> localCredits;
 };
+
+[[nodiscard]] bool isPublicCatalogueSubject(const QStringList &declaredServices, const Item &item);
+[[nodiscard]] bool isPublicCatalogueListing(const QStringList &declaredServices, const Item &item);
+[[nodiscard]] bool isPublicCatalogueArtist(const QStringList &declaredServices, const Source &artist);
 
 using PrepareObservation = std::expected<PreparedObservation, ObservationError>;
 }

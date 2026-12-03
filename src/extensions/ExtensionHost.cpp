@@ -274,11 +274,10 @@ public:
         struct CheckedPublicProvenance {
             ExtensionCatalogue::Reference subjectRef;
             ExtensionCatalogue::Reference listingRef;
-            QString title;
-            std::optional<quint64> durationMs;
-            QString released;
-            QVector<ExtensionCatalogue::Credit> credits;
-            QVector<QString> subjectIdentifiers;
+            ExtensionCatalogue::Fields fields;
+            ExtensionCatalogue::Fact<QString> supplier;
+            ExtensionCatalogue::Fact<QString> listingForm;
+            ExtensionCatalogue::Fact<QVector<ExtensionCatalogue::Rendition>> listingQuality;
             QVector<QString> listingIdentifiers;
         };
         QHash<ExtensionTrackOwnerKey, CheckedPublicProvenance> publicProvenance;
@@ -2073,48 +2072,46 @@ public:
             const auto routing = q->serviceRouting();
             const QString extId = entry->manifest.status.id;
             const auto recordProvenance = [&](const Item &item) {
-                if (item.kind != SubjectKind::Recording && item.kind != SubjectKind::Track) return;
-                const QString primary = routing->primaryService(extId);
-                const QString listingService = primary.isEmpty() ? item.source.ref.service : primary;
-                if (effectiveExtensionScope(*routing, extId, item.source.reportedScope, item.source.ref, listingService)
+                const auto &services = entry->manifest.status.services;
+                if (!item.listing) return;
+                if (effectiveExtensionScope(*routing, extId, item.source.reportedScope, item.source.ref,
+                                            item.listing->source.ref.service)
                     != ObservationScope::Public) {
                     return;
                 }
+                if (!isPublicCatalogueListing(services, item)) return;
                 Entry::CheckedPublicProvenance prov;
                 prov.subjectRef = item.source.ref;
-                prov.listingRef = {listingService, item.source.ref.item, item.source.ref.key};
-                if (const auto *t = std::get_if<QString>(&item.fields.title))
-                    prov.title = plainText(*t);
-                if (prov.title.isEmpty()) {
-                    if (const auto *n = std::get_if<QString>(&item.fields.name))
-                        prov.title = plainText(*n);
-                }
-                if (const auto *dur = std::get_if<quint64>(&item.fields.durationMs); dur && *dur > 0)
-                    prov.durationMs = *dur;
-                if (const auto *rel = std::get_if<QString>(&item.fields.released))
-                    prov.released = rel->trimmed();
-                if (const auto *ids = std::get_if<QVector<QString>>(&item.fields.identifiers)) {
-                    for (const QString &raw : *ids) {
-                        if (const auto norm = muzaiten::musicdata::normalizeIdentifier(raw.toStdString(), false))
-                            prov.subjectIdentifiers.append(QString::fromStdString(*norm));
-                    }
-                }
-                if (const auto *credits = std::get_if<QVector<Credit>>(&item.fields.credits)) {
-                    for (const auto &credit : *credits) {
-                        const QString name = plainText(credit.name);
-                        if (name.isEmpty()) continue;
-                        Credit cleaned;
-                        cleaned.name = name;
-                        cleaned.join = credit.join;
+                prov.listingRef = item.listing->source.ref;
+                prov.fields = item.fields;
+                // Track-only medium_format never enters Recording catalogue evidence.
+                prov.fields.mediumFormat = Absent{};
+                if (auto *credits = std::get_if<QVector<Credit>>(&prov.fields.credits)) {
+                    for (auto &credit : *credits) {
                         if (credit.artist
-                            && effectiveExtensionScope(*routing, extId, credit.artist->reportedScope, credit.artist->ref)
-                                == ObservationScope::Public) {
-                            cleaned.artist = Source{credit.artist->ref, ReportedScope::Public};
+                            && (effectiveExtensionScope(*routing, extId, credit.artist->reportedScope, credit.artist->ref)
+                                    != ObservationScope::Public
+                                || !isPublicCatalogueArtist(services, *credit.artist))) {
+                            credit.artist.reset();
                         }
-                        prov.credits.append(std::move(cleaned));
                     }
                 }
-                const QString uri = MediaRef{extId, item.source.ref.key}.toUri();
+                if (auto *contributors = std::get_if<QVector<Contributor>>(&prov.fields.contributors)) {
+                    for (auto &contributor : *contributors) {
+                        if (contributor.artist
+                            && (effectiveExtensionScope(*routing, extId, contributor.artist->reportedScope,
+                                                        contributor.artist->ref)
+                                    != ObservationScope::Public
+                                || !isPublicCatalogueArtist(services, *contributor.artist))) {
+                            contributor.artist.reset();
+                        }
+                    }
+                }
+                prov.supplier = item.supplier;
+                prov.listingForm = item.listing->form;
+                prov.listingQuality = item.listing->quality;
+                prov.listingIdentifiers = item.listing->identifiers;
+                const QString uri = MediaRef{extId, item.listing->source.ref.key}.toUri();
                 if (uri.isEmpty()) return;
                 const ExtensionTrackOwnerKey key{
                     uri, ObservationScope::Public, extId, {}};
@@ -2128,11 +2125,21 @@ public:
                     }
                     entry->publicProvenanceOrder.append(key);
                 }
+                QString checkedTitle;
+                if (const auto *t = std::get_if<QString>(&prov.fields.title))
+                    checkedTitle = plainText(*t);
+                if (checkedTitle.isEmpty()) {
+                    if (const auto *n = std::get_if<QString>(&prov.fields.name))
+                        checkedTitle = plainText(*n);
+                }
+                qint64 checkedDurationMs = 0;
+                if (const auto *dur = std::get_if<quint64>(&prov.fields.durationMs); dur && *dur > 0)
+                    checkedDurationMs = static_cast<qint64>(*dur);
                 {
                     QMutexLocker lock(&publicCache->mutex);
                     publicCache->checkedByOwnerKey.insert(key.cacheKey(), PublicExtensionMetadata{
-                        prov.title,
-                        prov.durationMs ? static_cast<qint64>(*prov.durationMs) : 0,
+                        checkedTitle,
+                        checkedDurationMs,
                         true,
                     });
                 }
@@ -2408,7 +2415,9 @@ public:
     selectedCatalogueItem(const CatalogueRoute &route, const ExtensionCatalogue::ObservationSelection &selection)
     {
         using namespace ExtensionCatalogue;
-        const bool detail = !selection.row;
+        const bool detailChild = selection.row.has_value() && selection.serial != 0
+            && route.pageSerial != selection.serial && route.detailSerial == selection.serial;
+        const bool detail = !selection.row || detailChild;
         const auto &checked = detail ? route.detail : route.page;
         if (!route.session || !selection.serial || (detail ? route.detailSerial : route.pageSerial) != selection.serial
             || !checked || checked->request != selection.request)
@@ -2419,10 +2428,16 @@ public:
             || entry->generation != session.processGeneration || entry->approval.fingerprint != session.fingerprint)
             return std::unexpected(ObservationError{ObservationError::StaleSelection});
 
-        const auto *item = std::get_if<Item>(&checked->content);
-        if (const auto *page = std::get_if<Page>(&checked->content); page && selection.row
-            && *selection.row >= 0 && *selection.row < page->items.size())
-            item = &page->items.at(*selection.row);
+        const Item *item = nullptr;
+        if (detailChild) {
+            if (*selection.row >= 0 && *selection.row < checked->detailItems.size())
+                item = &checked->detailItems.at(*selection.row);
+        } else if (const auto *page = std::get_if<Page>(&checked->content); page && selection.row) {
+            if (*selection.row >= 0 && *selection.row < page->items.size())
+                item = &page->items.at(*selection.row);
+        } else if (!selection.row) {
+            item = std::get_if<Item>(&checked->content);
+        }
         if (!item || item->source.ref != selection.expected.ref || item->kind != selection.expected.kind)
             return std::unexpected(ObservationError{ObservationError::SubjectMismatch});
         return item;
@@ -4271,25 +4286,77 @@ ExtensionHost::prepareCatalogueObservation(const ExtensionCatalogue::Observation
     if (!route) return std::unexpected(ObservationError{ObservationError::StaleSelection});
     const auto item = d->selectedCatalogueItem(*route, selection);
     if (!item) return std::unexpected(item.error());
+    if ((*item)->isBatchWrapper()) return std::unexpected(ObservationError{ObservationError::BrowseOnly});
+
+    const auto *entry = d->find(route->session->extension);
+    if (!entry) return std::unexpected(ObservationError{ObservationError::StaleSelection});
+
     const auto routing = serviceRouting();
     const auto ext = routing ? routing->extension(route->session->extension) : std::nullopt;
     const bool allowLegacyMediaReuse = !ext || !ext->hasAccountConnections() || ext->eligibleAccounts().size() <= 1;
-    const auto prepare = [&](RecordKind kind) {
-        return PreparedObservation(*route->session, **item, kind,
-                                   allowLegacyMediaReuse && kind == RecordKind::Recording);
-    };
+
+    RecordKind recordKind = RecordKind::Recording;
     switch ((*item)->kind) {
-    case SubjectKind::Artist: return prepare(RecordKind::Artist);
-    case SubjectKind::Work: return prepare(RecordKind::Work);
-    case SubjectKind::ReleaseGroup: return prepare(RecordKind::ReleaseGroup);
-    case SubjectKind::Release: return prepare(RecordKind::Release);
-    case SubjectKind::Recording: return prepare(RecordKind::Recording);
-    case SubjectKind::Track: return std::unexpected(ObservationError{ObservationError::MissingTrackOwnership});
+    case SubjectKind::Artist: recordKind = RecordKind::Artist; break;
+    case SubjectKind::Work: recordKind = RecordKind::Work; break;
+    case SubjectKind::ReleaseGroup: recordKind = RecordKind::ReleaseGroup; break;
+    case SubjectKind::Release: recordKind = RecordKind::Release; break;
+    case SubjectKind::Recording:
+    case SubjectKind::Track: recordKind = RecordKind::Recording; break;
     case SubjectKind::Playlist:
     case SubjectKind::Genre:
-    case SubjectKind::Link: return std::unexpected(ObservationError{ObservationError::BrowseOnly});
+    case SubjectKind::Link:
+        return std::unexpected(ObservationError{ObservationError::BrowseOnly});
     }
-    Q_UNREACHABLE();
+
+    const QStringList &declaredServices = entry->manifest.status.services;
+    const bool publicSubject = routing
+        && effectiveExtensionScope(*routing, route->session->extension, (*item)->source.reportedScope,
+                                   (*item)->source.ref) == ObservationScope::Public
+        && isPublicCatalogueSubject(declaredServices, **item);
+    const ObservationScope subjectScope = publicSubject
+        ? ObservationScope::Public
+        : ObservationScope::Account;
+    const bool hasListing = (*item)->listing.has_value();
+    std::optional<ObservationScope> listingScope;
+    if (hasListing) {
+        const bool publicListing = publicSubject
+            && effectiveExtensionScope(*routing, route->session->extension, (*item)->source.reportedScope,
+                                       (*item)->source.ref, (*item)->listing->source.ref.service)
+                == ObservationScope::Public
+            && isPublicCatalogueListing(declaredServices, **item);
+        listingScope = publicListing
+            ? ObservationScope::Public
+            : ObservationScope::Account;
+    }
+
+    QString ownerAccount = route->session->connection.id;
+    if (ownerAccount.isEmpty() && !entry->manifest.status.capabilities.contains(u"connections"_s))
+        ownerAccount = QString(extensionOwnerAccountToken);
+    const bool needsAccountOwner = subjectScope == ObservationScope::Account
+        || (listingScope && *listingScope == ObservationScope::Account);
+    if (needsAccountOwner && ownerAccount.isEmpty())
+        return std::unexpected(ObservationError{ObservationError::StaleSelection});
+
+    PreparedObservation::Spec spec;
+    spec.subjectScope = subjectScope;
+    spec.listingScope = listingScope;
+    spec.declaredServices = declaredServices;
+    spec.extension = route->session->extension;
+    spec.account = ownerAccount;
+    spec.subjectRef = (*item)->source.ref;
+    spec.item = **item;
+    spec.subjectRecordKind = recordKind;
+    spec.allowLegacyMediaReuse = allowLegacyMediaReuse
+        && subjectScope == ObservationScope::Account
+        && recordKind == RecordKind::Recording;
+    if (hasListing) {
+        spec.listingRef = (*item)->listing->source.ref;
+        if (listingScope == ObservationScope::Public)
+            spec.listingIdentifiers = (*item)->listing->identifiers;
+        spec.emitListingOf = (recordKind == RecordKind::Recording);
+    }
+    return PreparedObservation(std::move(spec));
 }
 std::expected<muzaiten::domain::AdmitObservation, QString>
 ExtensionHost::prepareExtensionTrackObservation(const Track &track) const
@@ -4333,13 +4400,36 @@ ExtensionHost::prepareExtensionTrackObservation(const Track &track) const
 
     const auto route = routing->routeTrack(track, ServiceRoutingTable::TrackUse::ExtensionAction);
     const auto owner = extensionTrackOwnerKey(track, routing.get(), &route);
-    const bool explicitPublicListing = owner && owner->isPublic();
-    const bool provedByCatalogue = registeredCoords && explicitPublicListing
+    const bool explicitPublicListing = owner && owner->isPublic()
+        && track.extensionListing && !track.extensionListing->accountScoped;
+    const auto subjectProfile = muzaiten::musicdata::registeredServiceItem(
+        refs.subjectRef.service.toStdString(), refs.subjectRef.item.toStdString());
+    const bool playableSubjectRegistered = subjectProfile
+        && (subjectProfile->subject == "listing" || subjectProfile->subject == "recording" || subjectProfile->subject == "track");
+    const auto matchesCheckedListing = [&]() {
+        if (!checkedProv || !explicitPublicListing) return false;
+        if (checkedProv->subjectRef != refs.subjectRef || checkedProv->listingRef != refs.listingRef) return false;
+        if (track.extensionListing->key != checkedProv->listingRef.key) return false;
+        if (track.extensionListing->service == checkedProv->listingRef.service) return true;
+        if (track.extensionListing->service == checkedProv->subjectRef.service) {
+            const std::string subjectId = checkedProv->subjectRef.service.toStdString() + "/"
+                + checkedProv->subjectRef.item.toStdString() + ":" + checkedProv->subjectRef.key.toStdString();
+            const auto normSubject = muzaiten::musicdata::normalizeIdentifier(subjectId, false);
+            if (normSubject) {
+                for (const QString &raw : checkedProv->listingIdentifiers) {
+                    if (const auto norm = muzaiten::musicdata::normalizeIdentifier(raw.toStdString(), false);
+                        norm && *norm == *normSubject) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    };
+    const bool provedByCatalogue = registeredCoords && playableSubjectRegistered && explicitPublicListing
         && track.extensionConnectionId.isEmpty()
-        && checkedProv
-        && checkedProv->subjectRef == refs.subjectRef
-        && checkedProv->listingRef == refs.listingRef;
-    const bool provedByDirectRegisteredTuple = registeredCoords && explicitPublicListing
+        && matchesCheckedListing();
+    const bool provedByDirectRegisteredTuple = registeredCoords && playableSubjectRegistered && explicitPublicListing
         && track.extensionConnectionId.isEmpty()
         && track.extensionListing && !track.extensionListing->accountScoped
         && track.extensionListing->service == refs.subjectRef.service
@@ -4384,30 +4474,19 @@ ExtensionHost::prepareExtensionTrackObservation(const Track &track) const
     item.kind = SubjectKind::Recording;
     item.source.ref = refs.subjectRef;
     item.source.reportedScope = scope == ObservationScope::Public ? ReportedScope::Public : ReportedScope::Account;
-    item.listing = Listing{
-        .source = Source{refs.listingRef, item.source.reportedScope},
-        .playable = Playability::Playable,
-    };
+    Listing listing;
+    listing.source = Source{refs.listingRef, item.source.reportedScope};
+    listing.playable = Playability::Playable;
+    item.listing = std::move(listing);
 
     if (provedByCatalogue) {
         // Public catalogue evidence takes every field exclusively from the checked public
         // catalogue source so unproved or account-scoped playback fields never leak publicly.
-        item.fields.title = checkedProv->title.isEmpty() ? ref->item : checkedProv->title;
-        if (checkedProv->durationMs && *checkedProv->durationMs > 0)
-            item.fields.durationMs = *checkedProv->durationMs;
-        if (!checkedProv->credits.isEmpty())
-            item.fields.credits = checkedProv->credits;
-        if (!checkedProv->released.isEmpty())
-            item.fields.released = checkedProv->released;
-        if (!checkedProv->subjectIdentifiers.isEmpty()) {
-            std::set<std::string> sortedIds;
-            for (const QString &id : checkedProv->subjectIdentifiers)
-                sortedIds.insert(id.toStdString());
-            QVector<QString> ids;
-            ids.reserve(static_cast<qsizetype>(sortedIds.size()));
-            for (const std::string &id : sortedIds) ids.append(QString::fromStdString(id));
-            item.fields.identifiers = std::move(ids);
-        }
+        item.fields = checkedProv->fields;
+        item.supplier = checkedProv->supplier;
+        item.listing->form = checkedProv->listingForm;
+        item.listing->quality = checkedProv->listingQuality;
+        item.listing->identifiers = checkedProv->listingIdentifiers;
     } else {
         Track::PersistedDisplayFields display;
         if (scope == ObservationScope::Public) {
@@ -4493,14 +4572,17 @@ ExtensionHost::prepareExtensionTrackObservation(const Track &track) const
         }
     }
 
-    PreparedObservation::PlaybackSpec spec;
-    spec.scope = scope;
+    PreparedObservation::Spec spec;
+    spec.subjectScope = scope;
+    spec.listingScope = scope;
+    spec.declaredServices = ext ? ext->services : QStringList{};
     spec.extension = ref->extensionId;
     spec.account = account;
     spec.subjectRef = refs.subjectRef;
     spec.listingRef = refs.listingRef;
     spec.item = std::move(item);
     spec.subjectRecordKind = muzaiten::musicdata::RecordKind::Recording;
+    spec.emitListingOf = true;
     spec.allowLegacyMediaReuse = (scope == ObservationScope::Account)
         && (!ext || !ext->hasAccountConnections() || ext->eligibleAccounts().size() <= 1);
     if (provedByCatalogue) spec.listingIdentifiers = checkedProv->listingIdentifiers;
