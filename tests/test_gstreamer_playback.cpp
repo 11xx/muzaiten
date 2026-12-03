@@ -1470,15 +1470,18 @@ private slots:
         QVERIFY(dir.isValid());
 
         QVector<Track> tracks;
-        for (const auto [name, frequency] : {
-                 std::pair{QStringLiteral("queue-one.wav"), 440.0},
-                 std::pair{QStringLiteral("queue-two.wav"), 660.0},
-                 std::pair{QStringLiteral("queue-three.wav"), 880.0},
+        // Keep the middle tone above GStreamer playbin's ~2 s decode buffer so
+        // its about-to-finish handoff fires after it becomes audible, while
+        // keeping the opening and closing tones short.
+        for (const auto [name, frequency, durationMs] : {
+                 std::tuple{QStringLiteral("queue-one.wav"), 440.0, 300},
+                 std::tuple{QStringLiteral("queue-two.wav"), 660.0, 2200},
+                 std::tuple{QStringLiteral("queue-three.wav"), 880.0, 300},
              }) {
             Track track;
             track.path = dir.filePath(name);
             track.title = name;
-            QVERIFY(writeToneWav(track.path, frequency, 2500));
+            QVERIFY(writeToneWav(track.path, frequency, durationMs));
             tracks.push_back(track);
         }
 
