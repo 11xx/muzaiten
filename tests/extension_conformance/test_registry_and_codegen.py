@@ -25,6 +25,47 @@ VERIFY_CPP = Path(__file__).resolve().parent / "verify_table.cpp"
 
 
 class RegistryAndCodegenTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._codegen_tmpdir = tempfile.TemporaryDirectory(prefix="muzaiten-s2-codegen-")
+        cls._codegen_root = Path(cls._codegen_tmpdir.name)
+        cls._inc1 = cls._codegen_root / "run1" / "ExtensionProtocolTables.inc"
+        cls._doc1 = cls._codegen_root / "run1" / "reference.md"
+        cls._codegen_rc = codegen.main(["--cpp-out", str(cls._inc1), "--doc-out", str(cls._doc1)])
+        cxx = os.environ.get("CXX", "c++")
+        cls._cxx_proc: subprocess.Popen[str] | None = None
+        cls._cxx_result: tuple[int, str] | None = None
+        if cls._codegen_rc == 0:
+            cls._cxx_proc = subprocess.Popen(
+                [
+                    cxx,
+                    "-std=c++26",
+                    "-fsyntax-only",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-I",
+                    str(REPO_ROOT / "src"),
+                    "-I",
+                    str(cls._inc1.parent),
+                    str(VERIFY_CPP),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls._cxx_proc is not None:
+            if cls._cxx_proc.poll() is None:
+                cls._cxx_proc.kill()
+                cls._cxx_proc.wait(timeout=2)
+            for stream in (cls._cxx_proc.stdout, cls._cxx_proc.stderr):
+                if stream is not None and not stream.closed:
+                    stream.close()
+        cls._codegen_tmpdir.cleanup()
+
     def test_appendix_a_completeness_and_schema(self) -> None:
         reg = schema_check.validate_registry_file(schema_check.REGISTRY_PATH)
 
@@ -151,75 +192,62 @@ class RegistryAndCodegenTests(unittest.TestCase):
         self.assertIn("registry.json", manifest_text)
         self.assertEqual(digest, schema_check.bundle_digest())
 
-    def test_codegen_roundtrip_and_cpp26_compile(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="muzaiten-s2-codegen-") as tmp:
-            tpath = Path(tmp)
-            inc1 = tpath / "run1" / "ExtensionProtocolTables.inc"
-            doc1 = tpath / "run1" / "reference.md"
-            inc2 = tpath / "run2" / "ExtensionProtocolTables.inc"
-            doc2 = tpath / "run2" / "reference.md"
+    def test_codegen_roundtrip(self) -> None:
+        self.assertEqual(self._codegen_rc, 0)
+        tpath = self._codegen_root
+        inc1 = self._inc1
+        doc1 = self._doc1
+        inc2 = tpath / "run2" / "ExtensionProtocolTables.inc"
+        doc2 = tpath / "run2" / "reference.md"
 
-            self.assertEqual(codegen.main(["--cpp-out", str(inc1), "--doc-out", str(doc1)]), 0)
-            self.assertEqual(codegen.main(["--cpp-out", str(inc2), "--doc-out", str(doc2)]), 0)
+        self.assertEqual(codegen.main(["--cpp-out", str(inc2), "--doc-out", str(doc2)]), 0)
 
-            # Byte-identical deterministic outputs with zero absolute checkout paths.
-            inc_bytes = inc1.read_bytes()
-            doc_bytes = doc1.read_bytes()
-            self.assertEqual(inc_bytes, inc2.read_bytes())
-            self.assertEqual(doc_bytes, doc2.read_bytes())
-            self.assertNotIn(str(REPO_ROOT).encode("utf-8"), inc_bytes)
-            self.assertNotIn(str(REPO_ROOT).encode("utf-8"), doc_bytes)
-            self.assertNotIn(b"/home/", inc_bytes)
-            self.assertNotIn(b"/home/", doc_bytes)
+        # Byte-identical deterministic outputs with zero absolute checkout paths.
+        inc_bytes = inc1.read_bytes()
+        doc_bytes = doc1.read_bytes()
+        self.assertEqual(inc_bytes, inc2.read_bytes())
+        self.assertEqual(doc_bytes, doc2.read_bytes())
+        self.assertNotIn(str(REPO_ROOT).encode("utf-8"), inc_bytes)
+        self.assertNotIn(str(REPO_ROOT).encode("utf-8"), doc_bytes)
+        self.assertNotIn(b"/home/", inc_bytes)
+        self.assertNotIn(b"/home/", doc_bytes)
 
-            # Drift-check passes on exact match and fails on 1-byte mutation.
-            self.assertEqual(codegen.main(["--check-cpp", str(inc1), "--check-doc", str(doc1)]), 0)
+        # Drift-check passes on exact match and fails on 1-byte mutation.
+        self.assertEqual(codegen.main(["--check-cpp", str(inc1), "--check-doc", str(doc1)]), 0)
 
-            mutated_inc = tpath / "mutated.inc"
-            mutated_inc.write_bytes(inc_bytes[:-1] + b"X")
-            with contextlib.redirect_stderr(io.StringIO()):
-                self.assertNotEqual(codegen.main(["--check-cpp", str(mutated_inc)]), 0)
+        mutated_inc = tpath / "mutated.inc"
+        mutated_inc.write_bytes(inc_bytes[:-1] + b"X")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertNotEqual(codegen.main(["--check-cpp", str(mutated_inc)]), 0)
 
-            mutated_doc = tpath / "mutated.md"
-            mutated_doc.write_bytes(doc_bytes[:-1] + b"X")
-            with contextlib.redirect_stderr(io.StringIO()):
-                self.assertNotEqual(codegen.main(["--check-doc", str(mutated_doc)]), 0)
+        mutated_doc = tpath / "mutated.md"
+        mutated_doc.write_bytes(doc_bytes[:-1] + b"X")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertNotEqual(codegen.main(["--check-doc", str(mutated_doc)]), 0)
 
-            # Embedded marker update and drift check.
-            host_doc = tpath / "host.md"
-            host_doc.write_text(
-                "# Preamble\n\n"
-                f"{codegen.DOC_BEGIN_MARKER}\nstale\n{codegen.DOC_END_MARKER}\n\n# Footer\n",
-                encoding="utf-8",
-            )
-            self.assertEqual(codegen.main(["--update-doc", str(host_doc)]), 0)
-            self.assertEqual(codegen.main(["--check-doc", str(host_doc)]), 0)
-            updated_text = host_doc.read_text(encoding="utf-8")
-            self.assertTrue(updated_text.startswith("# Preamble\n\n"))
-            self.assertTrue(updated_text.endswith("\n# Footer\n"))
+        # Embedded marker update and drift check.
+        host_doc = tpath / "host.md"
+        host_doc.write_text(
+            "# Preamble\n\n"
+            f"{codegen.DOC_BEGIN_MARKER}\nstale\n{codegen.DOC_END_MARKER}\n\n# Footer\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(codegen.main(["--update-doc", str(host_doc)]), 0)
+        self.assertEqual(codegen.main(["--check-doc", str(host_doc)]), 0)
+        updated_text = host_doc.read_text(encoding="utf-8")
+        self.assertTrue(updated_text.startswith("# Preamble\n\n"))
+        self.assertTrue(updated_text.endswith("\n# Footer\n"))
 
-            # Standalone C++26 compile witness with -fsyntax-only -Wall -Wextra -Werror.
-            cxx = os.environ.get("CXX", "c++")
-            proc = subprocess.run(
-                [
-                    cxx,
-                    "-std=c++26",
-                    "-fsyntax-only",
-                    "-Wall",
-                    "-Wextra",
-                    "-Werror",
-                    "-I",
-                    str(REPO_ROOT / "src"),
-                    "-I",
-                    str(inc1.parent),
-                    str(VERIFY_CPP),
-                ],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            self.assertEqual(proc.returncode, 0, f"C++26 witness failed:\n{proc.stderr}")
-            self.assertEqual(proc.stderr, "")
+    def test_verify_cpp26_compile(self) -> None:
+        # Standalone C++26 compile witness with -fsyntax-only -Wall -Wextra -Werror (started in setUpClass).
+        self.assertEqual(self._codegen_rc, 0)
+        assert self._cxx_proc is not None
+        if self._cxx_result is None:
+            _, stderr = self._cxx_proc.communicate(timeout=10)
+            type(self)._cxx_result = (self._cxx_proc.returncode, stderr)
+        returncode, stderr = self._cxx_result
+        self.assertEqual(returncode, 0, f"C++26 witness failed:\n{stderr}")
+        self.assertEqual(stderr, "")
 
     def test_manifest_validation_rules(self) -> None:
         reg = schema_check.load_registry()
