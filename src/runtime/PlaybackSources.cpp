@@ -156,22 +156,14 @@ SourceAvailability populateServiceAvailability(
                     entry.bound.emplace(route.connection, route);
             } else {
                 const QString instance = address->instance ? QString::fromStdString(*address->instance) : QString{};
-                const auto routed = routing.routeAccountListing(service, key, {}, instance);
-                if (routed.status != ServiceRouteResult::Status::Routed) continue;
-                const auto ext = routing.extension(routed.extensionId);
-                if (!ext) continue;
-                // Extract connection segment from "<ext>/<conn>/..." when present.
-                QString instanceConn;
-                const QStringList parts = instance.split(QLatin1Char('/'));
-                if (parts.size() >= 2 && parts.at(0) == ext->id)
-                    instanceConn = parts.at(1);
-                if (instanceConn.isEmpty() || ext->activeConnectionId != instanceConn) continue;
+                const auto routed = routing.routeAccountListing(service, key, {}, {}, instance);
+                if (routed.status != ServiceRouteResult::Status::Routed || routed.connectionId.isEmpty()) continue;
                 ListingRoute route;
-                route.connection = instanceConn.toStdString();
+                route.connection = routed.connectionId.toStdString();
                 route.service = address->service;
                 route.accountMatched = true;
                 route.listingInstance = address->instance;
-                route.extensionId = ext->id.toStdString();
+                route.extensionId = routed.extensionId.toStdString();
                 auto &entry = base.listings[source.accepted.id];
                 entry.preferred = route;
                 entry.bound.emplace(route.connection, route);

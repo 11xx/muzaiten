@@ -510,12 +510,18 @@ public:
             row.declaresMediaResolve = status.capabilities.contains(QStringLiteral("media.resolve"))
                 || status.availableOptional.contains(QStringLiteral("media.resolve"));
             row.grantedMediaResolve = row.enabled && status.granted.contains(QStringLiteral("media.resolve"));
+            row.usesConnections = row.enabled && status.granted.contains(QStringLiteral("connections"));
             row.services = status.services;
             row.serviceItems = status.serviceItems;
-            if (entry.binding && !entry.binding->id.isEmpty()) {
-                row.activeConnectionId = entry.binding->id;
-            } else if (const auto *conn = currentConnection(entry); conn && !conn->status.ref.id.isEmpty()) {
-                row.activeConnectionId = conn->status.ref.id;
+            if (!entry.removing) {
+                if (entry.binding && !entry.binding->id.isEmpty()) {
+                    row.activeConnectionId = entry.binding->id;
+                } else if (!entry.reopenRejected) {
+                    if (const auto *conn = currentConnection(entry);
+                        conn && conn->fingerprint == entry.manifest.fingerprint && !conn->status.ref.id.isEmpty()) {
+                        row.activeConnectionId = conn->status.ref.id;
+                    }
+                }
             }
             for (const QString &svc : row.services) allServices.insert(svc);
             rows.append(std::move(row));

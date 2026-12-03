@@ -1506,6 +1506,9 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                     case ServiceRouteResult::Status::Ambiguous:
                         failure.kind = ListingRouteFailure::Kind::Ambiguous;
                         break;
+                    case ServiceRouteResult::Status::AccountNotSignedIn:
+                        failure.kind = ListingRouteFailure::Kind::AccountNotSignedIn;
+                        break;
                     case ServiceRouteResult::Status::ExtensionDisabled:
                         failure.kind = ListingRouteFailure::Kind::ExtensionDisabled;
                         break;
@@ -1518,20 +1521,22 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                     }
                     failure.service = route.service;
                     failure.extensionId = route.extensionId;
+                    failure.connectionId = route.connectionId;
                     failure.candidates = route.candidates;
                     failure.message = route.message;
                     return failure;
                 };
                 const auto failurePriority = [](ServiceRouteResult::Status status) {
                     switch (status) {
-                    case ServiceRouteResult::Status::Ambiguous: return 3;
+                    case ServiceRouteResult::Status::Ambiguous: return 4;
+                    case ServiceRouteResult::Status::AccountNotSignedIn: return 3;
                     case ServiceRouteResult::Status::ExtensionDisabled: return 2;
                     case ServiceRouteResult::Status::NoProvider: return 1;
                     case ServiceRouteResult::Status::Routed: return 0;
                     }
                     return 0;
                 };
-                const auto routeHeldListing = [&](const QString &listingId) -> std::optional<ServiceRouteResult> {
+                const auto routeHeldListing = [&](const QString &listingId, bool allowAccount = true) -> std::optional<ServiceRouteResult> {
                     const auto held = core.find(listingId.toStdString());
                     if (!held || !*held || (*held)->body.empty()) return std::nullopt;
                     try {
@@ -1541,16 +1546,20 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                         const QString scope = text(listingBody, "scope");
                         const QString instance = text(listingBody, "instance");
                         if (scope == QLatin1String("account")) {
+                            if (!allowAccount) return std::nullopt;
                             QString ownerExt;
+                            QString ownerAccount;
                             if (const auto owner = core.listingObservationOwner(listingId.toStdString());
-                                owner && *owner && !(*owner)->extension.empty()) {
+                                owner && *owner) {
                                 ownerExt = QString::fromStdString((*owner)->extension);
+                                ownerAccount = QString::fromStdString((*owner)->account);
                             }
-                            return serviceRouting->routeAccountListing(service, key, ownerExt, instance);
+                            return serviceRouting->routeAccountListing(service, key, ownerExt, ownerAccount, instance);
                         }
                         if (scope == QLatin1String("public"))
                             return serviceRouting->routePublicListing(service, key);
-                        return ServiceRouteResult{ServiceRouteResult::Status::NoProvider, {}, service, {}, {},
+                        if (!allowAccount) return std::nullopt;
+                        return ServiceRouteResult{ServiceRouteResult::Status::NoProvider, {}, {}, service, {}, {},
                             QStringLiteral("Listing has an unsupported scope.")};
                     } catch (const CodecError &) {
                         return std::nullopt;
@@ -1564,6 +1573,7 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                     slot.track.albumTitle = item.albumSnapshot;
                     slot.track.durationMs = item.durationMs;
                     slot.track.extensionListingId = listingId;
+                    slot.track.extensionConnectionId = route.connectionId;
                     LocalCatalogueIdentity identity;
                     identity.recording = item.recordingId;
                     identity.observedRecording = item.recordingId;
@@ -1626,9 +1636,9 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                                 std::optional<ServiceRouteResult> bestFailure;
                                 for (const auto &source : *sources) {
                                     if (cancelled()) return;
-                                    if (source.kind != RecordingSourceKind::Listing) continue;
+                                    if (source.kind != RecordingSourceKind::Listing || source.privateSource) continue;
                                     const QString listingId = QString::fromStdString(source.id);
-                                    const auto routed = routeHeldListing(listingId);
+                                    const auto routed = routeHeldListing(listingId, /*allowAccount=*/false);
                                     if (!routed) continue;
                                     if (routed->status == ServiceRouteResult::Status::Routed && !routed->uri.isEmpty()) {
                                         const bool isPrimary = serviceRouting->primaryService(routed->extensionId) == routed->service;

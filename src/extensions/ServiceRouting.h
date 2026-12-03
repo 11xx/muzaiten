@@ -18,6 +18,7 @@ struct ExtensionRouteEntry {
     bool enabled = false;
     bool declaresMediaResolve = false;
     bool grantedMediaResolve = false;
+    bool usesConnections = false;
     QStringList services;
     QVector<ExtensionServiceItem> serviceItems;
     QString activeConnectionId;
@@ -31,9 +32,10 @@ struct ExtensionRouteEntry {
 };
 
 struct ServiceRouteResult {
-    enum class Status { Routed, Ambiguous, ExtensionDisabled, NoProvider };
+    enum class Status { Routed, Ambiguous, ExtensionDisabled, AccountNotSignedIn, NoProvider };
     Status status = Status::NoProvider;
     QString extensionId;
+    QString connectionId;
     QString service;
     QString uri;
     QStringList candidates;
@@ -54,6 +56,7 @@ public:
     ServiceRouteResult routePublicListing(const QString &service, const QString &key) const;
     ServiceRouteResult routeAccountListing(const QString &service, const QString &key,
                                            const QString &owningExtensionId = {},
+                                           const QString &owningAccountId = {},
                                            const QString &instance = {}) const;
 
     std::optional<ExtensionRouteEntry> extension(const QString &extensionId) const;
@@ -68,7 +71,7 @@ public:
 
 private:
     ServiceRouteResult routeToSpecificExtension(const QString &extensionId, const QString &service,
-                                                const QString &key) const;
+                                                const QString &key, const QString &connectionId = {}) const;
 
     QVector<ExtensionRouteEntry> m_extensions;
     QHash<QString, qsizetype> m_extensionIndex;

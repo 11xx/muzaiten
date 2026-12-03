@@ -133,6 +133,7 @@ private:
         ExtensionCatalogue::Reference ref;
         ExtensionCatalogue::SubjectKind kind = ExtensionCatalogue::SubjectKind::Playlist;
         QString title;
+        bool preserveService = true;
     };
 
     bool eventFilter(QObject *object, QEvent *event) override;

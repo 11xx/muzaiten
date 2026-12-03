@@ -64,6 +64,12 @@ set_tests_properties(test_s1_mahaf_playlist_routing PROPERTIES
 add_test(NAME test_s1_routing_failure_states COMMAND test_extension_catalogue serviceRoutingAmbiguousDisabledAndNoProvider)
 set_tests_properties(test_s1_routing_failure_states PROPERTIES
     TIMEOUT 30 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITEN_CATALOGUE_FIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
+add_test(NAME test_s1_account_connection_pin COMMAND test_extension_catalogue accountListingConnectionPinIsolation)
+set_tests_properties(test_s1_account_connection_pin PROPERTIES
+    TIMEOUT 30 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITEN_CATALOGUE_FIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
+add_test(NAME test_s1_catalogue_detail_service COMMAND test_extension_catalogue catalogueDetailPreservesDeclaredServiceAcrossPageAndResume)
+set_tests_properties(test_s1_catalogue_detail_service PROPERTIES
+    TIMEOUT 30 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITEN_CATALOGUE_FIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
 
 add_executable(test_extension_leases_reporting test_extension_leases_reporting.cpp)
 target_include_directories(test_extension_leases_reporting PRIVATE ../src)

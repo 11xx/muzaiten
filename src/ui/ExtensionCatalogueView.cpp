@@ -1749,7 +1749,7 @@ void ExtensionCatalogueView::resumeOrOpen(const ExtensionStatus &extension, cons
         if (savedDetail) {
             if (m_ready && !m_route.isNull()) {
                 DetailHistoryEntry target = *savedDetail;
-                if (!m_items.isEmpty() && !m_items.first().source.ref.service.isEmpty()) {
+                if (!target.preserveService && !m_items.isEmpty() && !m_items.first().source.ref.service.isEmpty()) {
                     target.ref.service = m_items.first().source.ref.service;
                 }
                 requestDetailRef(target.ref, target.kind, target.title, false);
@@ -1839,7 +1839,7 @@ void ExtensionCatalogueView::openItemDetail(const ExtensionStatus &extension, Ex
         }
         requestDetailRef(ref, kind, displayTitle, false);
     } else {
-        m_pendingDetailOpen = DetailHistoryEntry{ref, kind, displayTitle};
+        m_pendingDetailOpen = DetailHistoryEntry{ref, kind, displayTitle, hasDeclaredService};
     }
 }
 
@@ -2467,7 +2467,7 @@ void ExtensionCatalogueView::accept(Update update)
         if (m_pendingDetailOpen) {
             DetailHistoryEntry target = *m_pendingDetailOpen;
             m_pendingDetailOpen.reset();
-            if (!m_items.isEmpty() && !m_items.first().source.ref.service.isEmpty()) {
+            if (!target.preserveService && !m_items.isEmpty() && !m_items.first().source.ref.service.isEmpty()) {
                 target.ref.service = m_items.first().source.ref.service;
             }
             requestDetailRef(target.ref, target.kind, target.title, false);

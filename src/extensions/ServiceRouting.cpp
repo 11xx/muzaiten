@@ -61,36 +61,46 @@ std::shared_ptr<const ServiceRoutingTable> ServiceRoutingTable::build(
     return table;
 }
 
+namespace {
+std::optional<std::pair<QString, QString>> parseAccountInstance(const QString &instance)
+{
+    const QStringList parts = instance.split(QLatin1Char('/'));
+    if (parts.size() < 3 || parts.at(0).isEmpty() || parts.at(1).isEmpty())
+        return std::nullopt;
+    return std::pair{parts.at(0), parts.at(1)};
+}
+} // namespace
+
 ServiceRouteResult ServiceRoutingTable::routeToSpecificExtension(
-    const QString &extensionId, const QString &service, const QString &key) const
+    const QString &extensionId, const QString &service, const QString &key, const QString &connectionId) const
 {
     const auto it = m_extensionIndex.constFind(extensionId);
     if (it == m_extensionIndex.cend()) {
-        return {ServiceRouteResult::Status::NoProvider, {}, service, {}, {},
+        return {ServiceRouteResult::Status::NoProvider, {}, {}, service, {}, {},
                 QStringLiteral("Owning extension %1 is not installed.").arg(extensionId)};
     }
     const auto &ext = m_extensions.at(it.value());
     if (ext.isEligibleForPlayback()) {
         const QString uri = MediaRef{ext.id, key}.toUri();
         if (uri.isEmpty()) {
-            return {ServiceRouteResult::Status::NoProvider, {}, service, {}, {},
+            return {ServiceRouteResult::Status::NoProvider, {}, {}, service, {}, {},
                     QStringLiteral("Listing key cannot be represented as a media URI.")};
         }
-        return {ServiceRouteResult::Status::Routed, ext.id, service, uri, {}, {}};
+        return {ServiceRouteResult::Status::Routed, ext.id, connectionId, service, uri, {}, {}};
     }
     if (ext.isDisabledPlaybackProvider()) {
         const QString displayName = ext.name.isEmpty() ? ext.id : ext.name;
-        return {ServiceRouteResult::Status::ExtensionDisabled, ext.id, service, {}, {ext.id},
+        return {ServiceRouteResult::Status::ExtensionDisabled, ext.id, connectionId, service, {}, {ext.id},
                 QStringLiteral("Enable extension %1 to play this item.").arg(displayName)};
     }
-    return {ServiceRouteResult::Status::NoProvider, {}, service, {}, {},
+    return {ServiceRouteResult::Status::NoProvider, {}, {}, service, {}, {},
             QStringLiteral("Extension %1 does not provide media playback.").arg(ext.id)};
 }
 
 ServiceRouteResult ServiceRoutingTable::routePublicListing(const QString &service, const QString &key) const
 {
     if (service.isEmpty() || key.isEmpty()) {
-        return {ServiceRouteResult::Status::NoProvider, {}, service, {}, {},
+        return {ServiceRouteResult::Status::NoProvider, {}, {}, service, {}, {},
                 QStringLiteral("Listing is missing a service or item key.")};
     }
 
@@ -125,8 +135,8 @@ ServiceRouteResult ServiceRoutingTable::routePublicListing(const QString &servic
         if (primaryCount == 1)
             return routeToSpecificExtension(primaryExt, service, key);
 
-        return {ServiceRouteResult::Status::Ambiguous, {}, service, {}, candidates,
-                QStringLiteral("Multiple extensions provide %1. Choose a provider in Extensions settings.").arg(service)};
+        return {ServiceRouteResult::Status::Ambiguous, {}, {}, service, {}, candidates,
+                QStringLiteral("Several enabled extensions provide %1.").arg(service)};
     }
 
     const auto disabledIt = m_disabledByService.constFind(service);
@@ -141,42 +151,86 @@ ServiceRouteResult ServiceRoutingTable::routePublicListing(const QString &servic
         const QString msg = indices.size() == 1
             ? QStringLiteral("Enable extension %1 to play %2 items.").arg(displayName, service)
             : QStringLiteral("Enable an extension for %1 to play this item.").arg(service);
-        return {ServiceRouteResult::Status::ExtensionDisabled, first.id, service, {}, disabledIds, msg};
+        return {ServiceRouteResult::Status::ExtensionDisabled, first.id, {}, service, {}, disabledIds, msg};
     }
 
-    return {ServiceRouteResult::Status::NoProvider, {}, service, {}, {},
+    return {ServiceRouteResult::Status::NoProvider, {}, {}, service, {}, {},
             QStringLiteral("No installed extension provides playback for %1.").arg(service)};
 }
 
 ServiceRouteResult ServiceRoutingTable::routeAccountListing(
-    const QString &service, const QString &key, const QString &owningExtensionId, const QString &instance) const
+    const QString &service, const QString &key, const QString &owningExtensionId,
+    const QString &owningAccountId, const QString &instance) const
 {
     if (key.isEmpty()) {
-        return {ServiceRouteResult::Status::NoProvider, {}, service, {}, {},
+        return {ServiceRouteResult::Status::NoProvider, {}, {}, service, {}, {},
                 QStringLiteral("Listing is missing an item key.")};
     }
-    if (!owningExtensionId.isEmpty())
-        return routeToSpecificExtension(owningExtensionId, service, key);
 
-    if (!instance.isEmpty()) {
-        const qsizetype slash = instance.indexOf(QLatin1Char('/'));
-        if (slash > 0) {
-            const QString prefixExt = instance.left(slash);
-            if (m_extensionIndex.contains(prefixExt))
-                return routeToSpecificExtension(prefixExt, service, key);
+    QString resolvedExt;
+    QString resolvedAccount;
+    if (!owningExtensionId.isEmpty() || !owningAccountId.isEmpty()) {
+        if (owningExtensionId.isEmpty() || owningAccountId.isEmpty()) {
+            return {ServiceRouteResult::Status::NoProvider, {}, {}, service, {}, {},
+                    QStringLiteral("Account listing is missing ownership details.")};
         }
+        if (!instance.isEmpty()) {
+            const auto parsed = parseAccountInstance(instance);
+            if (!parsed || parsed->first != owningExtensionId || parsed->second != owningAccountId) {
+                return {ServiceRouteResult::Status::NoProvider, {}, {}, service, {}, {},
+                        QStringLiteral("Account listing ownership does not match its instance.")};
+            }
+        }
+        resolvedExt = owningExtensionId;
+        resolvedAccount = owningAccountId;
+    } else if (!instance.isEmpty()) {
+        const auto parsed = parseAccountInstance(instance);
+        if (!parsed) {
+            return {ServiceRouteResult::Status::NoProvider, {}, {}, service, {}, {},
+                    QStringLiteral("Account listing has an invalid ownership instance.")};
+        }
+        resolvedExt = parsed->first;
+        resolvedAccount = parsed->second;
+    } else {
+        return {ServiceRouteResult::Status::NoProvider, {}, {}, service, {}, {},
+                QStringLiteral("Account listing is missing an owning extension or account.")};
     }
 
-    // Pre-conversion fallback for account listings whose service equals an installed extension ID.
-    if (!service.isEmpty() && m_extensionIndex.contains(service)
-        && (instance.isEmpty() || instance.startsWith(service + QLatin1Char('/')))) {
-        return routeToSpecificExtension(service, service, key);
+    const auto it = m_extensionIndex.constFind(resolvedExt);
+    if (it == m_extensionIndex.cend()) {
+        return {ServiceRouteResult::Status::NoProvider, {}, {}, service, {}, {},
+                QStringLiteral("Owning extension %1 is not installed.").arg(resolvedExt)};
+    }
+    const auto &ext = m_extensions.at(it.value());
+    if (ext.isDisabledPlaybackProvider()) {
+        const QString displayName = ext.name.isEmpty() ? ext.id : ext.name;
+        return {ServiceRouteResult::Status::ExtensionDisabled, ext.id, resolvedAccount, service, {}, {ext.id},
+                QStringLiteral("Enable extension %1 to play this item.").arg(displayName)};
+    }
+    if (!ext.isEligibleForPlayback()) {
+        return {ServiceRouteResult::Status::NoProvider, {}, {}, service, {}, {},
+                QStringLiteral("Extension %1 does not provide media playback.").arg(ext.id)};
     }
 
-    const QString msg = service.isEmpty()
-        ? QStringLiteral("Owning extension is not installed.")
-        : QStringLiteral("No owning extension is installed for %1.").arg(service);
-    return {ServiceRouteResult::Status::NoProvider, {}, service, {}, {}, msg};
+    const QString displayName = ext.name.isEmpty() ? ext.id : ext.name;
+    // Profile-wide legacy extension media observations carry the sentinel account "media"
+    // with service == extensionId and instance "<extensionId>/media/recording/recording".
+    const bool isLegacyMediaSentinel = resolvedAccount == QLatin1String("media")
+        && service == ext.id
+        && (instance.isEmpty() || instance == ext.id + QLatin1String("/media/recording/recording"));
+    if (isLegacyMediaSentinel) {
+        if (ext.usesConnections && ext.activeConnectionId.isEmpty()) {
+            return {ServiceRouteResult::Status::AccountNotSignedIn, ext.id, {}, service, {}, {ext.id},
+                    QStringLiteral("Sign in to %1 to play this item.").arg(displayName)};
+        }
+        return routeToSpecificExtension(ext.id, service, key, {});
+    }
+
+    if (!ext.usesConnections || ext.activeConnectionId.isEmpty() || ext.activeConnectionId != resolvedAccount) {
+        return {ServiceRouteResult::Status::AccountNotSignedIn, ext.id, resolvedAccount, service, {}, {ext.id},
+                QStringLiteral("Sign in to the owning account in %1 to play this item.").arg(displayName)};
+    }
+    return routeToSpecificExtension(ext.id, service, key, resolvedAccount);
 }
 
 std::optional<ExtensionRouteEntry> ServiceRoutingTable::extension(const QString &extensionId) const

@@ -19,10 +19,11 @@ enum class PlaylistItemStatus {
 };
 
 struct ListingRouteFailure {
-    enum class Kind { None, Ambiguous, ExtensionDisabled, NoProvider };
+    enum class Kind { None, Ambiguous, ExtensionDisabled, AccountNotSignedIn, NoProvider };
     Kind kind = Kind::None;
     QString service;
     QString extensionId;
+    QString connectionId;
     QStringList candidates;
     QString message;
     bool operator==(const ListingRouteFailure &) const = default;
