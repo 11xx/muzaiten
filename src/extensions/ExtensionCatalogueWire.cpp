@@ -59,6 +59,13 @@ bool compatible(const Reference &ref, SubjectKind kind)
     return !wellKnown || wellKnown->kind == kind;
 }
 
+bool compatibleListingItem(const Reference &ref)
+{
+    if (ref.item == "release-group"_L1) return false;
+    const auto *wellKnown = subject(ref.item);
+    return !wellKnown || wellKnown->kind == SubjectKind::Track || wellKnown->kind == SubjectKind::Recording;
+}
+
 bool validRef(const Reference &ref)
 {
     return safeText(ref.service, tokenBytes) && servicePattern.match(ref.service).hasMatch()
@@ -117,23 +124,22 @@ public:
         if (!scope.isUndefined() && !scope.isNull()
             && (!scope.isString() || !bounded(scope.toString(), tokenBytes))) return false;
         item.source.reportedScope = reportedScope(scope);
-        const auto playable = obj.value("playable"_L1);
-        if (playable.isBool()) item.playable = playable.toBool() ? Playability::Playable : Playability::Unplayable;
-        else if (!playable.isUndefined() && !playable.isNull()) return false;
         return metadata(obj.value("fields"_L1), *kind, item.source.reportedScope, item.fields)
             && fact(obj, "supplier"_L1, item.supplier, [this](auto v, auto &out) { return text(v, out) && !out.isEmpty(); })
-            && fact(obj, "form"_L1, item.form, [this](auto v, auto &out) {
-                return text(v, out, tokenBytes) && (out == "audio-track"_L1 || out == "official-video"_L1
-                    || out == "user-upload"_L1 || formPattern.match(out).hasMatch());
-            })
-            && fact(obj, "quality"_L1, item.quality, [this](auto v, auto &out) {
-                return array(v, out, [this](auto row, auto &rendition) { return readRendition(row, rendition); }, 32);
+            && optional(obj, "listing"_L1, item.listing, [this, k = kind->kind, s = item.source.reportedScope](auto v, auto &out) {
+                return readListing(v, k, s, out);
             })
             && optional(obj, "artwork"_L1, item.artwork, [this](auto v, auto &out) { return readArtwork(v, out); })
             && optional(obj, "release"_L1, item.release, [this](auto v, auto &out) { return readReleaseSummary(v, out); })
             && optional(obj, "track_number"_L1, item.trackNumber, [](auto v, int &num) {
                 quint64 n = 0;
                 if (!number(v, n) || n == 0 || n > 9999) return false;
+                num = static_cast<int>(n);
+                return true;
+            })
+            && optional(obj, "disc_number"_L1, item.discNumber, [](auto v, int &num) {
+                quint64 n = 0;
+                if (!number(v, n) || n == 0 || n > 999) return false;
                 num = static_cast<int>(n);
                 return true;
             })
@@ -204,14 +210,51 @@ private:
 
     bool readRef(const QJsonValue &value, Reference &ref, bool scoped = false)
     {
+        if (!value.isObject()) return false;
         const auto obj = value.toObject();
         return obj.size() == 3 + (scoped && obj.contains("scope"_L1))
             && text(obj.value("service"_L1), ref.service, tokenBytes) && text(obj.value("item"_L1), ref.item, tokenBytes)
             && text(obj.value("key"_L1), ref.key, keyBytes) && validRef(ref);
     }
 
+    bool readListing(const QJsonValue &value, SubjectKind subjectKind, ReportedScope inherited, Listing &out)
+    {
+        if (subjectKind != SubjectKind::Track && subjectKind != SubjectKind::Recording) return false;
+        if (!value.isObject() || !charge(sizeof(Listing))) return false;
+        const auto obj = value.toObject();
+        if (!text(obj.value("service"_L1), out.source.ref.service, tokenBytes)
+            || !text(obj.value("item"_L1), out.source.ref.item, tokenBytes)
+            || !text(obj.value("key"_L1), out.source.ref.key, keyBytes)
+            || !validRef(out.source.ref) || !compatibleListingItem(out.source.ref))
+            return false;
+        const auto scope = obj.value("scope"_L1);
+        if (!scope.isUndefined() && !scope.isNull()
+            && (!scope.isString() || !bounded(scope.toString(), tokenBytes)))
+            return false;
+        out.source.reportedScope = scope.isUndefined() ? inherited : reportedScope(scope);
+        const auto playable = obj.value("playable"_L1);
+        if (playable.isBool())
+            out.playable = playable.toBool() ? Playability::Playable : Playability::Unplayable;
+        else if (!playable.isUndefined() && !playable.isNull())
+            return false;
+        if (!fact(obj, "form"_L1, out.form, [this](auto v, auto &formOut) {
+                return text(v, formOut, tokenBytes) && (formOut == "audio-track"_L1 || formOut == "official-video"_L1
+                    || formOut == "user-upload"_L1 || formPattern.match(formOut).hasMatch());
+            }))
+            return false;
+        if (!fact(obj, "quality"_L1, out.quality, [this](auto v, auto &qualityOut) {
+                return array(v, qualityOut, [this](auto row, auto &rendition) { return readRendition(row, rendition); }, 32);
+            }))
+            return false;
+        if (const auto ids = obj.value("identifiers"_L1); !ids.isUndefined()) {
+            if (!identifiers(ids, out.identifiers)) return false;
+        }
+        return true;
+    }
+
     bool artist(const QJsonValue &value, Source &out, ReportedScope inherited)
     {
+        if (!value.isObject()) return false;
         const auto scope = value.toObject().value("scope"_L1);
         out.reportedScope = scope.isUndefined() ? inherited : reportedScope(scope);
         return (scope.isUndefined() || scope.isNull() || (scope.isString() && bounded(scope.toString(), tokenBytes)))
@@ -220,9 +263,10 @@ private:
 
     bool credit(const QJsonValue &value, Credit &out, ReportedScope inherited)
     {
+        if (!value.isObject()) return false;
         const auto obj = value.toObject();
-        return artist(obj.value("artist"_L1), out.artist.emplace(), inherited)
-            && text(obj.value("name"_L1), out.name)
+        return optional(obj, "artist"_L1, out.artist, [this, inherited](auto v, auto &source) { return artist(v, source, inherited); })
+            && text(obj.value("name"_L1), out.name) && !out.name.isEmpty()
             && optional(obj, "join"_L1, out.join, [this](auto v, auto &join) { return text(v, join); });
     }
 
@@ -243,8 +287,9 @@ private:
 
     bool contributor(const QJsonValue &value, Contributor &out, ReportedScope inherited)
     {
+        if (!value.isObject()) return false;
         const auto obj = value.toObject();
-        return text(obj.value("name"_L1), out.name)
+        return text(obj.value("name"_L1), out.name) && !out.name.isEmpty()
             && optional(obj, "artist"_L1, out.artist, [this, inherited](auto v, auto &source) { return artist(v, source, inherited); })
             && array(obj.value("roles"_L1), out.roles, [this](auto v, auto &role) { return contributorRole(v, role); }, 16)
             && !out.roles.isEmpty();

@@ -4382,9 +4382,12 @@ ExtensionHost::prepareExtensionTrackObservation(const Track &track) const
 
     Item item;
     item.kind = SubjectKind::Recording;
-    item.playable = Playability::Playable;
     item.source.ref = refs.subjectRef;
     item.source.reportedScope = scope == ObservationScope::Public ? ReportedScope::Public : ReportedScope::Account;
+    item.listing = Listing{
+        .source = Source{refs.listingRef, item.source.reportedScope},
+        .playable = Playability::Playable,
+    };
 
     if (provedByCatalogue) {
         // Public catalogue evidence takes every field exclusively from the checked public
@@ -4586,8 +4589,7 @@ ExtensionHost::checkedCatalogueAction(const ExtensionCatalogue::ActionSelection 
     }
     const bool directQueue = component->action == Enqueue || component->action == PlayNow || component->action == PlayNext;
     const bool invokeQueue = invoke && invoke->outcome != u"message"_s;
-    if (directQueue && (!granted(u"media.resolve"_s) || component->actionRow < 0
-        || subject.playable != Playability::Playable || (subject.kind != SubjectKind::Track && subject.kind != SubjectKind::Recording)))
+    if (directQueue && (!granted(u"media.resolve"_s) || component->actionRow < 0 || !subject.isDeliverable()))
         return {};
     if (invokeQueue && (!granted(u"media.resolve"_s) || component->actionRow < 0))
         return {};
@@ -4609,9 +4611,7 @@ void ExtensionHost::invokeCatalogueAction(ExtensionCatalogue::ActionSelection se
     for (auto it = binding.begin(); it != binding.end(); ++it) params.insert(it.key(), it.value());
     params.insert(u"input"_s, std::move(input));
     params.insert(u"outcome"_s, checked->invocation->outcome);
-    const bool singlePlayable = checked->item.playable == ExtensionCatalogue::Playability::Playable
-        && (checked->item.kind == ExtensionCatalogue::SubjectKind::Track
-            || checked->item.kind == ExtensionCatalogue::SubjectKind::Recording);
+    const bool singlePlayable = checked->item.isDeliverable();
     d->request(selection.session.extension, u"actions.invoke"_s, params,
         [this, selection, binding, expected = checked->invocation->outcome, singlePlayable, reply](Async::Result<QJsonObject> result) {
             if (!result.ok()) {
@@ -4733,8 +4733,7 @@ void ExtensionHost::invokeDirectCatalogueAction(ExtensionCatalogue::DirectAction
     for (auto it = binding.begin(); it != binding.end(); ++it) params.insert(it.key(), it.value());
     params.insert(u"input"_s, QJsonObject{});
     params.insert(u"outcome"_s, declared->catalogue->outcome);
-    const bool singlePlayable = subjectItem.playable == Playability::Playable
-        && (subjectItem.kind == SubjectKind::Track || subjectItem.kind == SubjectKind::Recording);
+    const bool singlePlayable = subjectItem.isDeliverable();
     d->request(selection.session.extension, u"actions.invoke"_s, params,
         [this, selection, binding, expected = declared->catalogue->outcome, singlePlayable, reply](Async::Result<QJsonObject> result) {
             if (!result.ok()) {

@@ -305,7 +305,7 @@ bool isTrackLike(const Item &item)
 
 bool isPlayableTrack(const Item &item)
 {
-    return item.playable == Playability::Playable && isTrackLike(item);
+    return item.isDeliverable();
 }
 
 bool isPlayableCollection(const Item &item)

@@ -43,11 +43,12 @@ QString requestError(const QString &method, const QJsonObject &error, const std:
     const bool radio = method == "radio.start"_L1 || method == "radio.next"_L1 || method == "radio.tune"_L1;
     const bool accounts = method == "accounts.list"_L1 || method == "accounts.switch"_L1;
     const bool actions = method == "actions.invoke"_L1;
-    if (resource || mediaOrLease || playlistWrite || radio || accounts || actions
-        || method == "catalogue.page"_L1 || method == "catalogue.search"_L1 || method == "catalogue.detail"_L1) {
+    const bool catalogue = method == "catalogue.page"_L1 || method == "catalogue.search"_L1 || method == "catalogue.detail"_L1;
+    if (resource || mediaOrLease || playlistWrite || radio || accounts || actions || catalogue) {
         if ((error.contains(QStringLiteral("connection")) || error.contains(QStringLiteral("generation")))
             && ExtensionConnectionRef::read(error) != scope) return QStringLiteral("stale_connection");
         const auto code = error.value(QStringLiteral("code")).toString();
+        if (catalogue && code == "degraded"_L1) return code;
         if (resource && (code == "resource_unavailable"_L1 || code == "stale_ticket"_L1)) return code;
         if (mediaOrLease && (code == "rendition_unavailable"_L1 || code == "lease_unavailable"_L1
                              || code == "source_unavailable"_L1)) return code;

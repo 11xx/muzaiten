@@ -25,6 +25,7 @@ struct Reference {
 struct Source {
     Reference ref;
     ReportedScope reportedScope = ReportedScope::Unspecified;
+    bool operator==(const Source &) const = default;
 };
 struct Credit {
     std::optional<Source> artist;
@@ -75,17 +76,48 @@ struct ReleaseSummary {
     std::optional<Reference> ref;
     bool operator==(const ReleaseSummary &) const = default;
 };
+struct Listing {
+    Source source;
+    Playability playable = Playability::Unknown;
+    Fact<QString> form;
+    Fact<QVector<Rendition>> quality;
+    QVector<QString> identifiers;
+};
 struct Item {
     Source source;
     SubjectKind kind = SubjectKind::Track;
     Fields fields;
-    Fact<QString> supplier, form;
-    Fact<QVector<Rendition>> quality;
-    Playability playable = Playability::Unknown;
+    Fact<QString> supplier;
+    std::optional<Listing> listing;
     std::optional<Artwork> artwork;
     std::optional<ReleaseSummary> release;
     std::optional<int> trackNumber;
+    std::optional<int> discNumber;
     QString likeStatus;
+
+    [[nodiscard]] bool isTrackLike() const
+    {
+        return kind == SubjectKind::Track || kind == SubjectKind::Recording;
+    }
+    [[nodiscard]] bool isBatchWrapper() const
+    {
+        return source.ref.key.startsWith(QLatin1String("batch:"))
+            || (listing && listing->source.ref.key.startsWith(QLatin1String("batch:")));
+    }
+    [[nodiscard]] Playability playability() const
+    {
+        return listing ? listing->playable : Playability::Unknown;
+    }
+    [[nodiscard]] bool isDeliverable() const
+    {
+        return isTrackLike() && !isBatchWrapper() && listing.has_value()
+            && !listing->source.ref.key.isEmpty()
+            && listing->playable != Playability::Unplayable;
+    }
+    [[nodiscard]] QString deliveringKey() const
+    {
+        return listing ? listing->source.ref.key : QString{};
+    }
 };
 
 // Sources and descriptors in the result are scoped to this live account.

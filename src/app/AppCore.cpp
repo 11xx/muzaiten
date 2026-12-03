@@ -5389,8 +5389,7 @@ void AppCore::submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelect
 
     const auto directRouting = serviceRouting();
     const auto trackFromItem = [directRouting](const Session &session, const Item &item) -> std::optional<Track> {
-        if (item.playable != Playability::Playable
-            || (item.kind != SubjectKind::Track && item.kind != SubjectKind::Recording))
+        if (!item.isDeliverable())
             return std::nullopt;
         Track track;
         track.path = MediaRef{session.extension, item.source.ref.key}.toUri();
@@ -7300,8 +7299,7 @@ void AppCore::requestMoreDynamicQueueTracks()
             QVector<Track> tracks;
             tracks.reserve(rawItems.size());
             for (const auto &item : rawItems) {
-                if (item.playable != Playability::Playable
-                    || (item.kind != SubjectKind::Track && item.kind != SubjectKind::Recording)) {
+                if (!item.isDeliverable()) {
                     continue;
                 }
                 Track track;

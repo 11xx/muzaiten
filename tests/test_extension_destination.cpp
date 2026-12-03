@@ -1447,8 +1447,11 @@ private slots:
         auto makeTrackItem = [](int n, const QString &prefix = u"Track"_s) {
             Item it;
             it.kind = SubjectKind::Recording;
-            it.source.ref.key = u"vid-%1-%2"_s.arg(prefix).arg(n);
-            it.playable = Playability::Playable;
+            it.source.ref = {u"example"_s, u"video"_s, u"vid-%1-%2"_s.arg(prefix).arg(n)};
+            it.listing = Listing{
+                .source = Source{{u"example"_s, u"video"_s, it.source.ref.key}, ReportedScope::Account},
+                .playable = Playability::Playable,
+            };
             it.fields.title = u"%1 %2"_s.arg(prefix).arg(n);
             Credit cr;
             cr.name = u"Artist %1"_s.arg((n % 5) + 1);
@@ -1460,8 +1463,7 @@ private slots:
         auto makePlaylistItem = [](int n, const QString &prefix = u"Playlist"_s) {
             Item it;
             it.kind = SubjectKind::Playlist;
-            it.source.ref.key = u"PL-%1-%2"_s.arg(prefix).arg(n);
-            it.playable = Playability::Unknown;
+            it.source.ref = {u"example"_s, u"playlist"_s, u"PL-%1-%2"_s.arg(prefix).arg(n)};
             it.fields.title = u"%1 %2"_s.arg(prefix).arg(n);
             return it;
         };

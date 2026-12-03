@@ -159,8 +159,10 @@ Value metadata(const Fields &fields, CreditArtistId creditArtistId, ContributorA
 Value listingDetails(const Item &item)
 {
     auto listing = object();
-    putFact(listing, "form", item.form);
-    putFact(listing, "quality", item.quality);
+    if (item.listing) {
+        putFact(listing, "form", item.listing->form);
+        putFact(listing, "quality", item.listing->quality);
+    }
     return listing;
 }
 
