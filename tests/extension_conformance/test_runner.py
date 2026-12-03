@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import resource
 import subprocess
 import sys
 import tempfile
@@ -1106,8 +1107,19 @@ class RunnerSelfTests(unittest.TestCase):
         self.assertFalse(rep_missing_handle.passed, "loopback-wait without loopback handle must fail")
         self.assertEqual(rep_missing_handle.cases[0].diagnostic_code, "CASE_LOOPBACK_MISSING")
 
+    def _require_open_descriptor_limit(self, needed: int) -> None:
+        # The witness holds descriptors past 1050; raise the soft limit to the hard limit's allowance for this test only.
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if soft == resource.RLIM_INFINITY or soft >= needed:
+            return
+        if hard != resource.RLIM_INFINITY and hard < needed:
+            self.skipTest(f"RLIMIT_NOFILE hard limit {hard} is below the {needed} descriptors this witness holds")
+        resource.setrlimit(resource.RLIMIT_NOFILE, (needed, hard))
+        self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
+
     def test_fix_high_fd(self) -> None:
         # Launch the real helper while the parent holds descriptors above 1024 (both wakeup pipe and stdin > 1024).
+        self._require_open_descriptor_limit(1200)
         host: fake_host.FakeHost | None = None
         held: list[int] = []
         with open(os.devnull, "rb") as source:
