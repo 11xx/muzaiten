@@ -4608,6 +4608,30 @@ std::uint64_t CoreStore::observationCollisionRefusals()
     return g_observationCollisionRefusals.load(std::memory_order_relaxed);
 }
 
+CoreResult<bool> CoreStore::hasPairedHistoryListen(std::string_view recordingId) const
+{
+    return storeResult([&]() -> bool {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (recordingId.empty()) return false;
+        const auto gen = GenerationId::parse(db->generation);
+        if (!gen) return false;
+        const auto historyPath = HistoryPath::checked(db->profile, *gen);
+        if (!historyPath || !historyPath->storesExist()) return false;
+        const auto history = HistoryStore::open(*historyPath);
+        if (!history) return false;
+        if (const auto direct = history->hasListenForRecording(recordingId); direct && *direct)
+            return true;
+        if (const auto canon = canonical(AliasRelation::SameAs, recordingId); canon) {
+            for (const auto &member : canon->members) {
+                if (member == recordingId) continue;
+                if (const auto hit = history->hasListenForRecording(member); hit && *hit)
+                    return true;
+            }
+        }
+        return false;
+    });
+}
+
 CoreResult<std::optional<std::string>> CoreStore::observationIdentity(const ExtensionCatalogue::ObservationIdentity &key) const
 {
     return storeResult([&]() -> std::optional<std::string> {

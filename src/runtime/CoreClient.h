@@ -92,7 +92,8 @@ public:
     void clearKeepingCurrent(); void clearAll(); void collapsePlayNext();
     void patchTracksFromMetadata(const QVector<Track> &tracks);
     void markTracksMissing(const QStringList &paths);
-    void updateTrackRating(const QString &path, int rating, bool hasUserRating, const QString &recordingSubject = {});
+    void updateTrackRating(const QString &path, int rating, bool hasUserRating, const QString &recordingSubject = {},
+                           const std::optional<ExtensionTrackOwnerKey> &ownerKey = std::nullopt);
     void applyRatingSync(const QString &path, int rating);
     void resetQueue(const QVector<Track> &tracks, int index = -1, int boundary = -1);
     void replaceAndPlay(const QVector<Track> &tracks, int index = 0,

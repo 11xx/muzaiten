@@ -70,6 +70,7 @@ struct ExtensionObservationMatch {
     QString account;
     bool collisionRefused = false;
     bool fromHeldListing = false;
+    bool pairConflict = false;
 
     bool found() const { return !recordingId.empty(); }
 };
@@ -168,17 +169,58 @@ private:
     QHash<QString, QString> m_preferredRoutes;
 };
 
-std::optional<ExtensionTrackOwnerKey> extensionTrackOwnerKey(
-    const Track &track,
-    const ServiceRoutingTable *routing = nullptr,
-    const ServiceRouteResult *resolvedRoute = nullptr);
+// Single authoritative effective-scope decision for an extension coordinate claim.
+// A coordinate is Public only when claimed Public, its service (and optional listing
+// service) is declared on the extension, and its (service, item, key) passes registry
+// validation. Every path (projection, provenance, admission, lookup) shares this rule.
+ExtensionCatalogue::ObservationScope effectiveExtensionScope(
+    const ServiceRoutingTable &routing,
+    const QString &extensionId,
+    ExtensionCatalogue::ReportedScope reportedScope,
+    const ExtensionCatalogue::Reference &subjectRef,
+    const QString &listingService = {});
 
-QString trackFlagCacheKey(const Track &track, const ServiceRoutingTable *routing = nullptr);
-QString extensionAlbumCacheKey(const ExtensionTrackOwnerKey &owner, const QString &albumKey);
 bool isEffectivePublicCatalogueSource(
     const ServiceRoutingTable &routing,
     const QString &extensionId,
-    const ExtensionCatalogue::Source &source);
+    const ExtensionCatalogue::Source &source,
+    const QString &listingService = {});
+
+// Applies the single effective-scope rule to a Track projected from a catalogue Item.
+void applyEffectiveCatalogueScope(
+    Track &track,
+    const ServiceRoutingTable *routing,
+    const QString &extensionId,
+    const QString &sessionConnectionId,
+    const ExtensionCatalogue::Source &source,
+    bool playable = true);
+
+// Applies the single effective-scope rule to a Track projected from an action items entry.
+void applyEffectiveActionItemScope(
+    Track &track,
+    const ServiceRoutingTable *routing,
+    const QString &extensionId,
+    const QString &sessionConnectionId,
+    const QString &wireScope,
+    const QString &wireService,
+    const QString &itemKey,
+    const QString &itemListingId = {});
+
+// Single authoritative effective-owner function shared by admission, lookup, projections,
+// caches, rating updates, and the player. When `routing` is null (e.g., unit-test mock
+// MediaResolver), `fallbackActiveConnection` supplies the active connection if any;
+// `@extension` applies only when the extension has no account connection.
+std::optional<ExtensionTrackOwnerKey> extensionTrackOwnerKey(
+    const Track &track,
+    const ServiceRoutingTable *routing = nullptr,
+    const ServiceRouteResult *resolvedRoute = nullptr,
+    const QString *fallbackActiveConnection = nullptr);
+
+QString trackFlagCacheKey(const Track &track, const ServiceRoutingTable *routing = nullptr);
+QString extensionAlbumCacheKey(const ExtensionTrackOwnerKey &owner, const QString &albumKey);
+
+// Count of dual-annotated legacy-vs-account coordinate conflicts detected during lookup.
+std::uint64_t observationPairConflictCount();
 
 ExtensionObservationMatch resolveExtensionObservation(
     const muzaiten::domain::CoreStore &core,

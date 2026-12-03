@@ -1,13 +1,9 @@
 #include "extensions/ServiceRouting.h"
 #include "core/Track.h"
-#include "domain/CoreStore.h"
-#include "domain/DomainCommands.h"
 #include "musicdata/ReaderRules.h"
-#include "musicdata/TransformRecords.h"
 
 #include <QSet>
 #include <algorithm>
-#include <array>
 
 QStringList ExtensionRouteEntry::eligibleAccounts() const
 {
@@ -528,14 +524,132 @@ bool ServiceRoutingTable::operator==(const ServiceRoutingTable &other) const
         && m_extensions == other.m_extensions && m_preferredRoutes == other.m_preferredRoutes;
 }
 
+ExtensionCatalogue::ObservationScope effectiveExtensionScope(
+    const ServiceRoutingTable &routing,
+    const QString &extensionId,
+    ExtensionCatalogue::ReportedScope reportedScope,
+    const ExtensionCatalogue::Reference &subjectRef,
+    const QString &listingService)
+{
+    using ExtensionCatalogue::ObservationScope;
+    using ExtensionCatalogue::ReportedScope;
+    if (reportedScope != ReportedScope::Public) return ObservationScope::Account;
+    const auto ext = routing.extension(extensionId);
+    if (!ext || !ext->services.contains(subjectRef.service)) return ObservationScope::Account;
+    if (!muzaiten::musicdata::matchesRegisteredServiceKey(
+            subjectRef.service.toStdString(),
+            subjectRef.item.toStdString(),
+            subjectRef.key.toStdString())) {
+        return ObservationScope::Account;
+    }
+    if (!listingService.isEmpty()) {
+        if (!ext->services.contains(listingService)
+            || !muzaiten::musicdata::isRegisteredService(listingService.toStdString())) {
+            return ObservationScope::Account;
+        }
+    }
+    return ObservationScope::Public;
+}
+
+bool isEffectivePublicCatalogueSource(
+    const ServiceRoutingTable &routing,
+    const QString &extensionId,
+    const ExtensionCatalogue::Source &source,
+    const QString &listingService)
+{
+    return effectiveExtensionScope(routing, extensionId, source.reportedScope, source.ref, listingService)
+        == ExtensionCatalogue::ObservationScope::Public;
+}
+
+void applyEffectiveCatalogueScope(
+    Track &track,
+    const ServiceRoutingTable *routing,
+    const QString &extensionId,
+    const QString &sessionConnectionId,
+    const ExtensionCatalogue::Source &source,
+    bool playable)
+{
+    const QString listingSvc = (routing && playable) ? routing->primaryService(extensionId) : QString{};
+    if (routing && isEffectivePublicCatalogueSource(*routing, extensionId, source, listingSvc)) {
+        track.extensionListing = TrackListingIdentity{
+            .service = source.ref.service,
+            .key = source.ref.key,
+            .ownerExtension = {},
+            .ownerAccount = {},
+            .instance = {},
+            .accountScoped = false,
+        };
+        track.extensionConnectionId.clear();
+    } else {
+        track.extensionListing.reset();
+        track.extensionConnectionId = sessionConnectionId;
+    }
+}
+
+void applyEffectiveActionItemScope(
+    Track &track,
+    const ServiceRoutingTable *routing,
+    const QString &extensionId,
+    const QString &sessionConnectionId,
+    const QString &wireScope,
+    const QString &wireService,
+    const QString &itemKey,
+    const QString &itemListingId)
+{
+    using ExtensionCatalogue::ObservationScope;
+    using ExtensionCatalogue::ReportedScope;
+    const QString normalizedScope = wireScope.trimmed().toLower();
+    const QString trimmedService = wireService.trimmed();
+    if (routing && normalizedScope == QLatin1String("public")) {
+        const auto refs = routing->derivePlaybackRefs(extensionId, itemKey);
+        ExtensionCatalogue::Reference subjectRef = refs.subjectRef;
+        if (!trimmedService.isEmpty() && trimmedService != refs.subjectRef.service
+            && trimmedService != refs.listingRef.service) {
+            subjectRef = {trimmedService, refs.subjectRef.item, itemKey};
+            if (const auto ext = routing->extension(extensionId)) {
+                for (const auto &si : ext->serviceItems) {
+                    if (si.service == trimmedService && !si.item.isEmpty()
+                        && (si.playable.value_or(false)
+                            || si.subjectKind == QLatin1String("recording")
+                            || si.subjectKind == QLatin1String("track"))) {
+                        subjectRef = {si.service, si.item, itemKey};
+                        break;
+                    }
+                }
+            }
+        }
+        const QString listingSvc = !refs.listingRef.service.isEmpty() ? refs.listingRef.service : subjectRef.service;
+        if (effectiveExtensionScope(*routing, extensionId, ReportedScope::Public, subjectRef, listingSvc)
+            == ObservationScope::Public) {
+            const QString resolvedService = !trimmedService.isEmpty() ? trimmedService : listingSvc;
+            track.extensionListing = TrackListingIdentity{
+                .service = resolvedService,
+                .key = itemKey,
+                .ownerExtension = {},
+                .ownerAccount = {},
+                .instance = {},
+                .accountScoped = false,
+            };
+            track.extensionConnectionId.clear();
+            return;
+        }
+    }
+    track.extensionListing.reset();
+    if (itemListingId.isEmpty()) {
+        track.extensionConnectionId = sessionConnectionId;
+    }
+}
+
 std::optional<ExtensionTrackOwnerKey> extensionTrackOwnerKey(
     const Track &track,
     const ServiceRoutingTable *routing,
-    const ServiceRouteResult *resolvedRoute)
+    const ServiceRouteResult *resolvedRoute,
+    const QString *fallbackActiveConnection)
 {
     using ExtensionCatalogue::ObservationScope;
     using ExtensionCatalogue::extensionOwnerAccountToken;
     if (!track.hasServiceSource()) return std::nullopt;
+    if (track.extensionConnectionId == extensionOwnerAccountToken) return std::nullopt;
 
     std::optional<ServiceRouteResult> computedRoute;
     const ServiceRouteResult *route = resolvedRoute;
@@ -572,7 +686,6 @@ std::optional<ExtensionTrackOwnerKey> extensionTrackOwnerKey(
 
     QString account;
     if (!track.extensionConnectionId.isEmpty()) {
-        if (track.extensionConnectionId == extensionOwnerAccountToken) return std::nullopt;
         account = normalizeAccount(track.extensionConnectionId);
     } else if (track.extensionListing && track.extensionListing->accountScoped) {
         const QString ownerAcct = track.extensionListing->ownerAccount;
@@ -589,6 +702,8 @@ std::optional<ExtensionTrackOwnerKey> extensionTrackOwnerKey(
             } else {
                 account = ownerAcct.isEmpty() ? QStringLiteral("media") : ownerAcct;
             }
+        } else if (fallbackActiveConnection && !fallbackActiveConnection->isEmpty()) {
+            account = *fallbackActiveConnection;
         } else {
             account = ownerAcct.isEmpty() ? QString(extensionOwnerAccountToken) : ownerAcct;
         }
@@ -602,6 +717,10 @@ std::optional<ExtensionTrackOwnerKey> extensionTrackOwnerKey(
         } else {
             account = QString(extensionOwnerAccountToken);
         }
+    } else if (fallbackActiveConnection && !fallbackActiveConnection->isEmpty()) {
+        account = *fallbackActiveConnection;
+    } else if (!route || route->status == ServiceRouteResult::Status::Routed) {
+        account = QString(extensionOwnerAccountToken);
     } else {
         return std::nullopt;
     }
@@ -627,375 +746,4 @@ QString extensionAlbumCacheKey(const ExtensionTrackOwnerKey &owner, const QStrin
     return QStringLiteral("ext-alb|") + scopeTag + QLatin1Char('|') + owner.extension
         + QLatin1Char('|') + (owner.isPublic() ? QString{} : owner.account)
         + QLatin1Char('|') + albumKey;
-}
-
-bool isEffectivePublicCatalogueSource(
-    const ServiceRoutingTable &routing,
-    const QString &extensionId,
-    const ExtensionCatalogue::Source &source)
-{
-    if (source.reportedScope != ExtensionCatalogue::ReportedScope::Public) return false;
-    const auto ext = routing.extension(extensionId);
-    if (!ext || !ext->services.contains(source.ref.service)) return false;
-    return muzaiten::musicdata::matchesRegisteredServiceKey(
-        source.ref.service.toStdString(),
-        source.ref.item.toStdString(),
-        source.ref.key.toStdString());
-}
-
-namespace {
-bool recordingHasPersonalAnnotations(const muzaiten::domain::CoreStore &core,
-                                     const std::string &listener,
-                                     const std::string &recordingId)
-{
-    using namespace muzaiten::domain;
-    if (listener.empty() || recordingId.empty()) return false;
-    const std::array subjects{recordingId};
-    if (const auto views = core.personalViews(listener, subjects); views && !views->empty()) {
-        const auto &v = views->front();
-        if (v.active.state != PersonalState::Unobserved
-            || v.preference.state != PersonalState::Unobserved) {
-            return true;
-        }
-    }
-    for (const auto key : {RadioAnnotation::NeverRadio, RadioAnnotation::NoLearn, RadioAnnotation::ContentPin}) {
-        if (const auto ann = core.groupedAnnotations(listener, recordingId, radioAnnotationKind(key));
-            ann && !ann->heads.empty()) {
-            return true;
-        }
-    }
-    return false;
-}
-} // namespace
-
-ExtensionObservationMatch resolveExtensionObservation(
-    const muzaiten::domain::CoreStore &core,
-    const ServiceRoutingTable &routing,
-    const Track &track)
-{
-    using namespace ExtensionCatalogue;
-    using muzaiten::musicdata::RecordKind;
-
-    ExtensionObservationMatch match;
-    if (!track.extensionListingId.isEmpty()) {
-        const std::string listingId = track.extensionListingId.toStdString();
-        const auto held = core.find(listingId);
-        if (held && *held && (*held)->kind == "listing") {
-            try {
-                const auto body = muzaiten::musicdata::decodeRecord((*held)->body);
-                const auto storedScope = muzaiten::musicdata::textMember(body, "scope");
-                const bool trackExplicitPublic = track.extensionListing && !track.extensionListing->accountScoped;
-                const bool trackExplicitAccount = (track.extensionListing && track.extensionListing->accountScoped)
-                    || !track.extensionConnectionId.isEmpty();
-
-                if (storedScope == "public") {
-                    if (!trackExplicitAccount) {
-                        const auto rec = core.recordingForHeldListing(listingId);
-                        if (rec && *rec && !(*rec)->empty()) {
-                            match.recordingId = **rec;
-                            match.listingId = listingId;
-                            match.scope = ObservationScope::Public;
-                            match.fromHeldListing = true;
-                            return match;
-                        }
-                    }
-                } else if (storedScope == "account") {
-                    // A held account-scoped listing is never accepted as public.
-                    if (!trackExplicitPublic) {
-                        QString storedExt;
-                        QString storedAcct;
-                        if (const auto owner = core.listingObservationOwner(listingId); owner && *owner) {
-                            storedExt = QString::fromStdString((*owner)->extension);
-                            storedAcct = QString::fromStdString((*owner)->account);
-                        }
-                        if (storedExt.isEmpty() || storedAcct.isEmpty()) {
-                            const QString inst = QString::fromStdString(std::string(muzaiten::musicdata::textMember(body, "instance")));
-                            if (const auto parsed = parseAccountInstance(inst)) {
-                                storedExt = parsed->first;
-                                storedAcct = parsed->second;
-                            }
-                        }
-                        const auto accountMatchesPin = [&](const QString &pin) -> bool {
-                            if (pin.isEmpty() || pin == extensionOwnerAccountToken) return false;
-                            if (storedAcct == pin) return true;
-                            if (const auto active = routing.connectionForAccountPin(storedExt, pin)) {
-                                if (storedAcct == QLatin1String("media") || storedAcct == extensionOwnerAccountToken)
-                                    return true;
-                                if (storedAcct == *active) return true;
-                                if (const auto ext = routing.extension(storedExt)) {
-                                    if (storedAcct == ext->activeAccountId
-                                        || ext->activeAccountConnectionIds.contains(storedAcct)) {
-                                        return true;
-                                    }
-                                }
-                            }
-                            return false;
-                        };
-                        bool ownerAuthorized = false;
-                        if (!storedExt.isEmpty() && !storedAcct.isEmpty()) {
-                            if (!track.extensionConnectionId.isEmpty()) {
-                                ownerAuthorized = accountMatchesPin(track.extensionConnectionId);
-                            } else if (track.extensionListing && track.extensionListing->accountScoped
-                                       && !track.extensionListing->ownerAccount.isEmpty()) {
-                                ownerAuthorized = (track.extensionListing->ownerAccount == storedAcct)
-                                    || accountMatchesPin(track.extensionListing->ownerAccount);
-                            } else {
-                                const auto ext = routing.extension(storedExt);
-                                if (storedAcct == extensionOwnerAccountToken || storedAcct == QLatin1String("media")) {
-                                    ownerAuthorized = !ext || !ext->hasAccountConnections()
-                                        || (!ext->activeConnectionId.isEmpty() && ext->eligibleAccounts().size() == 1);
-                                } else {
-                                    ownerAuthorized = routing.connectionForAccountPin(storedExt, storedAcct).has_value();
-                                }
-                            }
-                        }
-                        if (ownerAuthorized) {
-                            const auto rec = core.recordingForHeldListing(listingId);
-                            if (rec && *rec && !(*rec)->empty()) {
-                                match.recordingId = **rec;
-                                match.listingId = listingId;
-                                match.scope = ObservationScope::Account;
-                                match.account = storedAcct;
-                                match.fromHeldListing = true;
-                                return match;
-                            }
-                        }
-                    }
-                }
-            } catch (const muzaiten::musicdata::CodecError &) {
-            }
-        }
-    }
-
-    auto ref = MediaRef::fromUri(track.path);
-    if (!ref && track.extensionListing) {
-        const auto route = routing.routeTrack(track, ServiceRoutingTable::TrackUse::ExtensionAction);
-        if (route.status == ServiceRouteResult::Status::Routed)
-            ref = MediaRef::fromUri(route.uri);
-    }
-    if (!ref || ref->extensionId.isEmpty() || ref->item.isEmpty()) return match;
-
-    const auto ext = routing.extension(ref->extensionId);
-    const auto refs = routing.derivePlaybackRefs(ref->extensionId, ref->item);
-
-    const auto tryPair = [&](const ObservationIdentity &subjectCoord,
-                             const ObservationIdentity &listingCoord,
-                             ExtensionObservationMatch &out) -> bool {
-        out = {};
-        if (!subjectCoord.valid()) return false;
-        const auto recRes = core.observationIdentity(subjectCoord);
-        if (!recRes) {
-            if (recRes.error().detail == "observation_identity_collision") {
-                out.collisionRefused = true;
-                return true;
-            }
-            return false;
-        }
-        if (!*recRes || (*recRes)->empty()) return false;
-        out.recordingId = **recRes;
-        out.scope = subjectCoord.scope;
-        out.account = subjectCoord.account;
-        if (listingCoord.valid()) {
-            const auto lstRes = core.observationIdentity(listingCoord);
-            if (!lstRes && lstRes.error().detail == "observation_identity_collision") {
-                out = {};
-                out.collisionRefused = true;
-                return true;
-            }
-            if (lstRes && *lstRes) out.listingId = **lstRes;
-        }
-        return true;
-    };
-
-    const bool explicitPublicListing = track.extensionListing && !track.extensionListing->accountScoped;
-    const bool explicitAccountListing = track.extensionListing && track.extensionListing->accountScoped;
-    const bool explicitAccount = explicitAccountListing || !track.extensionConnectionId.isEmpty();
-    const bool publicEligible = !explicitAccount && ext
-        && ext->services.contains(refs.subjectRef.service)
-        && muzaiten::musicdata::matchesRegisteredServiceKey(
-            refs.subjectRef.service.toStdString(),
-            refs.subjectRef.item.toStdString(),
-            refs.subjectRef.key.toStdString());
-
-    // An explicitly public track resolves strictly in the public lane and never falls back to account data.
-    if (explicitPublicListing) {
-        if (publicEligible) {
-            (void)tryPair(ObservationIdentity::publicCoordinate(refs.subjectRef, RecordKind::Recording),
-                          ObservationIdentity::publicCoordinate(refs.listingRef, RecordKind::Listing),
-                          match);
-        }
-        return match;
-    }
-
-    QStringList authorizedAccounts;
-    bool allowLegacyMedia = false;
-    if (!track.extensionConnectionId.isEmpty()) {
-        if (track.extensionConnectionId == extensionOwnerAccountToken) return match;
-        if (const auto active = routing.connectionForAccountPin(ref->extensionId, track.extensionConnectionId)) {
-            if (!active->isEmpty()) authorizedAccounts.append(*active);
-            if (!authorizedAccounts.contains(track.extensionConnectionId))
-                authorizedAccounts.append(track.extensionConnectionId);
-            if (ext) {
-                for (const QString &connId : ext->activeAccountConnectionIds) {
-                    if (!connId.isEmpty() && !authorizedAccounts.contains(connId))
-                        authorizedAccounts.append(connId);
-                }
-            }
-            const bool isLegacyListing = explicitAccountListing
-                && (track.extensionListing->ownerAccount.isEmpty()
-                    || track.extensionListing->ownerAccount == QLatin1String("media")
-                    || track.extensionListing->ownerAccount == extensionOwnerAccountToken);
-            allowLegacyMedia = isLegacyListing || !ext || ext->eligibleAccounts().size() <= 1;
-        } else {
-            return match;
-        }
-    } else if (explicitAccountListing && !track.extensionListing->ownerAccount.isEmpty()
-               && track.extensionListing->ownerAccount != QLatin1String("media")
-               && track.extensionListing->ownerAccount != extensionOwnerAccountToken) {
-        if (const auto active = routing.connectionForAccountPin(ref->extensionId, track.extensionListing->ownerAccount)) {
-            if (!active->isEmpty()) authorizedAccounts.append(*active);
-            if (!authorizedAccounts.contains(track.extensionListing->ownerAccount))
-                authorizedAccounts.append(track.extensionListing->ownerAccount);
-            if (ext) {
-                for (const QString &connId : ext->activeAccountConnectionIds) {
-                    if (!connId.isEmpty() && !authorizedAccounts.contains(connId))
-                        authorizedAccounts.append(connId);
-                }
-            }
-        } else {
-            return match;
-        }
-    } else if (ext && ext->hasAccountConnections()) {
-        if (!ext->activeConnectionId.isEmpty()) {
-            authorizedAccounts.append(ext->activeConnectionId);
-            for (const QString &connId : ext->activeAccountConnectionIds) {
-                if (!connId.isEmpty() && !authorizedAccounts.contains(connId))
-                    authorizedAccounts.append(connId);
-            }
-            if (ext->eligibleAccounts().size() == 1)
-                allowLegacyMedia = true;
-        }
-    } else {
-        authorizedAccounts.append(QString(extensionOwnerAccountToken));
-        allowLegacyMedia = true;
-    }
-
-    ExtensionObservationMatch accountMatch;
-    for (const QString &account : authorizedAccounts) {
-        if (tryPair(ObservationIdentity::accountCoordinate(ref->extensionId, account, refs.subjectRef, RecordKind::Recording),
-                    ObservationIdentity::accountCoordinate(ref->extensionId, account, refs.listingRef, RecordKind::Listing),
-                    accountMatch)) {
-            break;
-        }
-    }
-    if (accountMatch.collisionRefused) return accountMatch;
-
-    ExtensionObservationMatch legacyMatch;
-    if (allowLegacyMedia) {
-        const Reference legacyRef{ref->extensionId, QStringLiteral("recording"), ref->item};
-        (void)tryPair(ObservationIdentity::accountCoordinate(ref->extensionId, QStringLiteral("media"), legacyRef, RecordKind::Recording),
-                      ObservationIdentity::accountCoordinate(ref->extensionId, QStringLiteral("media"), legacyRef, RecordKind::Listing),
-                      legacyMatch);
-        if (legacyMatch.collisionRefused) return legacyMatch;
-    }
-
-    if (accountMatch.found() && legacyMatch.found() && accountMatch.recordingId != legacyMatch.recordingId) {
-        // Never prefer an unannotated fresher coordinate over an authorized held legacy pair carrying annotations.
-        if (const auto install = core.installation(); install && !install->listener.empty()) {
-            const bool legacyAnnotated = recordingHasPersonalAnnotations(core, install->listener, legacyMatch.recordingId);
-            const bool accountAnnotated = recordingHasPersonalAnnotations(core, install->listener, accountMatch.recordingId);
-            if (legacyAnnotated && !accountAnnotated) return legacyMatch;
-        }
-    }
-    if (accountMatch.found()) return accountMatch;
-    if (legacyMatch.found()) return legacyMatch;
-
-    if (!explicitAccount && publicEligible) {
-        (void)tryPair(ObservationIdentity::publicCoordinate(refs.subjectRef, RecordKind::Recording),
-                      ObservationIdentity::publicCoordinate(refs.listingRef, RecordKind::Listing),
-                      match);
-    }
-    return match;
-}
-
-ExtensionObservationMatch resolveExtensionObservation(
-    const muzaiten::domain::CoreStore &core,
-    const ServiceRoutingTable &routing,
-    const MediaRef &ref,
-    const QString &connectionPin)
-{
-    Track stub;
-    stub.path = ref.toUri();
-    stub.extensionConnectionId = connectionPin;
-    return resolveExtensionObservation(core, routing, stub);
-}
-
-std::optional<std::string> resolveCatalogueItemObservation(
-    const muzaiten::domain::CoreStore &core,
-    const ServiceRoutingTable &routing,
-    const ExtensionCatalogue::Session &session,
-    const ExtensionCatalogue::Item &item,
-    muzaiten::musicdata::RecordKind recordKind,
-    bool *collisionRefused)
-{
-    using namespace ExtensionCatalogue;
-    if (collisionRefused) *collisionRefused = false;
-    const auto lookup = [&](const ObservationIdentity &coord) -> std::optional<std::string> {
-        if (!coord.valid()) return std::nullopt;
-        const auto res = core.observationIdentity(coord);
-        if (!res) {
-            if (res.error().detail == "observation_identity_collision" && collisionRefused)
-                *collisionRefused = true;
-            return std::nullopt;
-        }
-        return *res;
-    };
-
-    const auto ext = routing.extension(session.extension);
-    const bool effectivePublic = isEffectivePublicCatalogueSource(routing, session.extension, item.source);
-    if (effectivePublic) {
-        if (auto found = lookup(ObservationIdentity::publicCoordinate(item.source.ref, recordKind)))
-            return found;
-        if (collisionRefused && *collisionRefused) return std::nullopt;
-        if (recordKind == muzaiten::musicdata::RecordKind::Recording && !item.source.ref.key.isEmpty()) {
-            Track pubStub;
-            pubStub.path = MediaRef{session.extension, item.source.ref.key}.toUri();
-            pubStub.extensionListing = TrackListingIdentity{
-                .service = item.source.ref.service,
-                .key = item.source.ref.key,
-                .ownerExtension = {},
-                .ownerAccount = {},
-                .instance = {},
-                .accountScoped = false,
-            };
-            const auto playback = resolveExtensionObservation(core, routing, pubStub);
-            if (playback.collisionRefused && collisionRefused) *collisionRefused = true;
-            if (playback.found()) return playback.recordingId;
-        }
-        return std::nullopt;
-    }
-
-    if (!session.connection.id.isEmpty() && session.connection.id != extensionOwnerAccountToken) {
-        if (auto found = lookup(ObservationIdentity::accountCoordinate(
-                session.extension, session.connection.id, item.source.ref, recordKind)))
-            return found;
-        if (collisionRefused && *collisionRefused) return std::nullopt;
-        if (ext && ext->activeConnectionId == session.connection.id) {
-            for (const QString &connId : ext->activeAccountConnectionIds) {
-                if (connId.isEmpty() || connId == session.connection.id) continue;
-                if (auto found = lookup(ObservationIdentity::accountCoordinate(
-                        session.extension, connId, item.source.ref, recordKind)))
-                    return found;
-                if (collisionRefused && *collisionRefused) return std::nullopt;
-            }
-        }
-    }
-
-    if (recordKind == muzaiten::musicdata::RecordKind::Recording && !item.source.ref.key.isEmpty()) {
-        const auto playback = resolveExtensionObservation(
-            core, routing, MediaRef{session.extension, item.source.ref.key}, session.connection.id);
-        if (playback.collisionRefused && collisionRefused) *collisionRefused = true;
-        if (playback.found()) return playback.recordingId;
-    }
-    return std::nullopt;
 }

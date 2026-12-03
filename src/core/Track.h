@@ -115,6 +115,28 @@ struct Track {
     QString extensionArtistKey;
     // Stated recording ISRC carried from extension metadata/catalogue (never minted by host).
     QString isrc;
+    // Bitmask of display-only fields populated on a public row from an account-authenticated
+    // playback reply. Public admission, enrichment, caches, and persistence ignore these fields.
+    enum AccountDisplayField : quint32 {
+        AccountDisplayNone = 0,
+        AccountDisplayTitle = 1u << 0,
+        AccountDisplayDuration = 1u << 1,
+    };
+    quint32 extensionAccountDisplayMask = AccountDisplayNone;
+
+    bool hasAccountDisplayMetadata() const
+    {
+        return extensionAccountDisplayMask != AccountDisplayNone;
+    }
+
+    Track withoutAccountDisplayMetadata() const
+    {
+        Track clean = *this;
+        if (clean.extensionAccountDisplayMask & AccountDisplayTitle) clean.title.clear();
+        if (clean.extensionAccountDisplayMask & AccountDisplayDuration) clean.durationMs = 0;
+        clean.extensionAccountDisplayMask = AccountDisplayNone;
+        return clean;
+    }
 
     bool hasServiceSource() const
     {

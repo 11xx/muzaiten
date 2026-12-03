@@ -208,8 +208,13 @@ QVector<QJsonObject> automaticQueueSnapshotsFromRoot(const QJsonObject &root)
     return snapshots;
 }
 
-QJsonObject trackToJson(const Track &track)
+QJsonObject trackToJson(const Track &rawTrack)
 {
+    const bool isPublic = rawTrack.extensionListing && !rawTrack.extensionListing->accountScoped;
+    const Track cleanTrack = (isPublic && rawTrack.hasAccountDisplayMetadata())
+        ? rawTrack.withoutAccountDisplayMetadata()
+        : rawTrack;
+    const Track &track = cleanTrack;
     QJsonObject root;
     root.insert(QStringLiteral("path"), track.path);
     root.insert(QStringLiteral("parentDir"), track.parentDir);
@@ -334,8 +339,13 @@ void scrubPrivateQueueFields(Value &body, Value *extractedHints = nullptr)
         eraseMember(body, "extensions");
 }
 
-std::pair<Value, Value> queueOccurrenceParts(const Track &track)
+std::pair<Value, Value> queueOccurrenceParts(const Track &rawTrack)
 {
+    const bool publicListing = rawTrack.extensionListing && !rawTrack.extensionListing->accountScoped;
+    const Track cleanTrack = (publicListing && rawTrack.hasAccountDisplayMetadata())
+        ? rawTrack.withoutAccountDisplayMetadata()
+        : rawTrack;
+    const Track &track = cleanTrack;
     auto body = track.queueOccurrenceBody.isEmpty() ? object() : decodeRecord(ByteView{
         reinterpret_cast<const std::uint8_t *>(track.queueOccurrenceBody.constData()),
         static_cast<std::size_t>(track.queueOccurrenceBody.size())});
@@ -355,7 +365,6 @@ std::pair<Value, Value> queueOccurrenceParts(const Track &track)
         if (track.localFile) setMember(body, "bound_to", stringValue(track.localFile->id.toStdString()));
         else if (!track.extensionListingId.isEmpty()) setMember(body, "bound_to", stringValue(track.extensionListingId.toStdString()));
     }
-    const bool publicListing = track.extensionListing && !track.extensionListing->accountScoped;
     if (publicListing) {
         eraseMember(body, "connection");
         eraseMember(privateHints, "extension_connection");
@@ -950,8 +959,13 @@ std::vector<PlaylistOccurrenceInput> playlistMirrorInputs(const QVector<Track> &
         const auto row = core->find(id);
         return row && *row && (*row)->kind == kind;
     };
-    for (const auto &track : tracks) {
-        if (track.path.isEmpty()) continue;
+    for (const auto &rawTrack : tracks) {
+        if (rawTrack.path.isEmpty()) continue;
+        const bool trackExplicitPublic = rawTrack.extensionListing && !rawTrack.extensionListing->accountScoped;
+        const Track cleanTrack = (trackExplicitPublic && rawTrack.hasAccountDisplayMetadata())
+            ? rawTrack.withoutAccountDisplayMetadata()
+            : rawTrack;
+        const Track &track = cleanTrack;
         auto body = object();
         auto display = object();
         setMember(display, "title", stringValue(track.title.toStdString()));
@@ -983,7 +997,6 @@ std::vector<PlaylistOccurrenceInput> playlistMirrorInputs(const QVector<Track> &
         setMember(body, "recording", recording.empty() ? Value{} : stringValue(recording));
         setMember(body, "status", stringValue(!recording.empty() ? "resolved" : track.missing ? "missing" : "unresolved"));
         bool storedPublicListing = false;
-        const bool trackExplicitPublic = track.extensionListing && !track.extensionListing->accountScoped;
         const bool trackExplicitAccount = (track.extensionListing && track.extensionListing->accountScoped)
             || !track.extensionConnectionId.isEmpty();
         if (track.localFile) {
@@ -1101,8 +1114,13 @@ QueueSession::QueueSession(PlayerCore &player, Database &database, PlaylistDatab
     });
 }
 
-QJsonObject QueueSession::snapshotTrackToJson(const Track &track, bool core, bool includeListingIdentity)
+QJsonObject QueueSession::snapshotTrackToJson(const Track &rawTrack, bool core, bool includeListingIdentity)
 {
+    const bool isPublic = rawTrack.extensionListing && !rawTrack.extensionListing->accountScoped;
+    const Track cleanTrack = (isPublic && rawTrack.hasAccountDisplayMetadata())
+        ? rawTrack.withoutAccountDisplayMetadata()
+        : rawTrack;
+    const Track &track = cleanTrack;
     auto json = trackToJson(track);
     if (core) {
         if (includeListingIdentity && track.extensionListing) {

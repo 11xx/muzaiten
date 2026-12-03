@@ -2,6 +2,7 @@
 
 #include "app/StoreFile.h"
 #include "domain/RatingIntents.h"
+#include "extensions/ServiceRouting.h"
 
 #include "scanner/RatingTagSyncWorker.h"
 #include <QObject>
@@ -57,14 +58,16 @@ public:
                              QString expectedSubject = {}, bool immediateRead = false,
                              quint64 editToken = 0);
     void editPersonalAnnotation(QString subject, const QString &preference, int rating,
-        std::optional<std::vector<std::string>> expectedHeads, std::function<void(QString, QString)> reply);
+        std::optional<std::vector<std::string>> expectedHeads, std::function<void(QString, QString)> reply,
+        std::optional<ExtensionTrackOwnerKey> ownerKey = std::nullopt);
     void editPersonalAnnotation(QString subject, const QString &preference, int rating,
         std::optional<std::vector<std::string>> expectedHeads,
         std::function<void(QString, std::vector<std::string>, QString)> reply,
-        quint64 editToken = 0);
+        quint64 editToken = 0, std::optional<ExtensionTrackOwnerKey> ownerKey = std::nullopt);
     struct PendingFlushEdit {
         Track track;
         QString rawSubject;
+        std::optional<ExtensionTrackOwnerKey> ownerKey;
         bool isPreference = false;
         bool isRelease = false;
         bool initialized = false;
@@ -143,7 +146,8 @@ private:
                                         std::optional<std::vector<std::string>> expectedHeads,
                                         std::function<void(QString, std::vector<std::string>, QString)> reply,
                                         bool allowDuringShutdown, bool *busyOut = nullptr,
-                                        quint64 editToken = 0);
+                                        quint64 editToken = 0,
+                                        std::optional<ExtensionTrackOwnerKey> ownerKey = std::nullopt);
     void pumpFlushQueue();
     void maybeEmitStopped();
     const bool m_isolated;

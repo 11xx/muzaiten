@@ -341,7 +341,8 @@ void RatingSyncService::submitPreparedRating(std::shared_ptr<LocalRatingAttempt>
             }
             const auto &displayPath = attempt->track.path;
             if (scanPathWitness(QFile::encodeName(displayPath).toStdString()) == selected->selectedSource) {
-                m_player.updateTrackRating(displayPath, attempt->rating, attempt->rating >= 0, /*useFileFallback=*/false);
+                m_player.updateTrackRating(displayPath, attempt->rating, attempt->rating >= 0, /*useFileFallback=*/false,
+                                           QString::fromStdString(selected->recording));
                 emit ratingChanged(displayPath, attempt->rating, attempt->rating >= 0);
             }
             emit queueChanged();
@@ -425,26 +426,29 @@ void RatingSyncService::applyIsolatedRatingInternal(const Track &track, int rati
 }
 
 void RatingSyncService::editPersonalAnnotation(QString subject, const QString &preference, int rating,
-    std::optional<std::vector<std::string>> expectedHeads, std::function<void(QString, QString)> reply)
+    std::optional<std::vector<std::string>> expectedHeads, std::function<void(QString, QString)> reply,
+    std::optional<ExtensionTrackOwnerKey> ownerKey)
 {
     editPersonalAnnotation(std::move(subject), preference, rating, std::move(expectedHeads),
         [reply = std::move(reply)](QString id, std::vector<std::string>, QString error) {
             reply(std::move(id), std::move(error));
-        });
+        }, 0, std::move(ownerKey));
 }
 
 void RatingSyncService::editPersonalAnnotation(QString subject, const QString &preference, int rating,
     std::optional<std::vector<std::string>> expectedHeads,
-    std::function<void(QString, std::vector<std::string>, QString)> reply, quint64 editToken)
+    std::function<void(QString, std::vector<std::string>, QString)> reply, quint64 editToken,
+    std::optional<ExtensionTrackOwnerKey> ownerKey)
 {
     editPersonalAnnotationInternal(std::move(subject), preference, rating, std::move(expectedHeads),
-        std::move(reply), /*allowDuringShutdown=*/false, nullptr, editToken);
+        std::move(reply), /*allowDuringShutdown=*/false, nullptr, editToken, std::move(ownerKey));
 }
 
 void RatingSyncService::editPersonalAnnotationInternal(QString subject, const QString &preference, int rating,
     std::optional<std::vector<std::string>> expectedHeads,
     std::function<void(QString, std::vector<std::string>, QString)> reply,
-    bool allowDuringShutdown, bool *busyOut, quint64 editToken)
+    bool allowDuringShutdown, bool *busyOut, quint64 editToken,
+    std::optional<ExtensionTrackOwnerKey> ownerKey)
 {
     using namespace muzaiten::domain;
     if (busyOut) *busyOut = false;
@@ -481,7 +485,8 @@ void RatingSyncService::editPersonalAnnotationInternal(QString subject, const QS
     }
     ++m_activeCoreCommits;
     const auto result = m_coreOwner->submit(this, CoreCommand{id, std::move(edit), {}},
-        [this, reply, reject, id, editToken, isPreference, allowDuringShutdown, isRating, subject, rating](CoreResult<CoreCommandOutcome> saved) {
+        [this, reply, reject, id, editToken, isPreference, allowDuringShutdown, isRating, subject, rating,
+         ownerKey = std::move(ownerKey)](CoreResult<CoreCommandOutcome> saved) {
             Q_ASSERT(m_activeCoreCommits > 0);
             --m_activeCoreCommits;
             if (!saved) {
@@ -492,14 +497,17 @@ void RatingSyncService::editPersonalAnnotationInternal(QString subject, const QS
                     QSet<QString> matchingPaths;
                     const auto matches = [&](const Track &track) {
                         return track.localCatalogue && (track.localCatalogue->recording == subject
-                            || track.localCatalogue->canonicalRecording == subject);
+                            || track.localCatalogue->canonicalRecording == subject
+                            || track.localCatalogue->observedRecording == subject);
                     };
                     for (const Track &queued : m_player.queue()) {
                         if (matches(queued)) matchingPaths.insert(queued.path);
                     }
                     if (matches(m_player.currentTrack())) matchingPaths.insert(m_player.currentTrack().path);
+                    if (ownerKey && ownerKey->valid()) matchingPaths.insert(ownerKey->uri);
                     for (const QString &path : matchingPaths) {
-                        m_player.updateTrackRating(path, rating, true, /*useFileFallback=*/false);
+                        m_player.updateTrackRating(path, rating, rating >= 0, /*useFileFallback=*/false,
+                                                   subject, ownerKey);
                     }
                 }
                 recordTrackedEditOutcome(editToken, {}, isPreference, {}, allowDuringShutdown);
@@ -670,11 +678,16 @@ void RatingSyncService::pumpFlushQueue()
         } else if (!item.rawSubject.startsWith(QLatin1String("file:"))) {
             const QString prefText = item.isPreference ? item.preference : QString();
             const int score = item.isPreference ? -1 : item.rating;
+            auto ownerKey = item.ownerKey;
+            if (!ownerKey && item.track.hasServiceSource()) {
+                const auto routing = m_player.mediaResolver() ? m_player.mediaResolver()->serviceRouting() : nullptr;
+                ownerKey = extensionTrackOwnerKey(item.track, routing.get());
+            }
             editPersonalAnnotationInternal(item.rawSubject, prefText, score, expected,
                 [this, resolvedSubject, isPreference = item.isPreference](QString, std::vector<std::string>, QString error) {
                     if (!error.isEmpty()) recordFlushFailure(resolvedSubject, isPreference, error);
                 },
-                /*allowDuringShutdown=*/true, &busy);
+                /*allowDuringShutdown=*/true, &busy, 0, std::move(ownerKey));
         } else {
             recordFlushFailure(resolvedSubject, item.isPreference,
                 QStringLiteral("Pending edit target could not be resolved"));

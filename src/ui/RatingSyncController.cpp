@@ -875,7 +875,9 @@ void RatingSyncController::applyPresentedControls()
                     || live.localCatalogue->canonicalRecording == recSubject
                     || live.localCatalogue->observedRecording == recSubject));
         if (sameOccurrence && live.path == track.path && live.effectiveRating0To100 != confirmed) {
-            m_window.m_player->updateTrackRating(track.path, confirmed, true, recSubject);
+            const auto routing = m_window.m_core ? m_window.m_core->serviceRouting() : nullptr;
+            const auto ownerKey = extensionTrackOwnerKey(track, routing.get());
+            m_window.m_player->updateTrackRating(track.path, confirmed, true, recSubject, ownerKey);
         }
     }
 }
@@ -1308,6 +1310,9 @@ void RatingSyncController::dispatchEdit(const EditKey &key, bool immediateRead)
                     onReply(std::move(result.revisions), std::move(result.error));
                 }, commitSource, {}, expectedHeads, subject, immediateRead, editToken);
         } else {
+            const auto ownerKey = commitTrack.hasServiceSource()
+                ? extensionTrackOwnerKey(commitTrack, core.serviceRouting().get())
+                : std::nullopt;
             core.ratingSyncService()->editPersonalAnnotation(subject, prefText, commitRating, expectedHeads,
                 [corePtr = QPointer<AppCore>(&core), commitTrack, subject, isPref, prefText, onReply = std::move(onReply)]
                 (QString, std::vector<std::string> revisions, QString error) mutable {
@@ -1315,7 +1320,7 @@ void RatingSyncController::dispatchEdit(const EditKey &key, bool immediateRead)
                         corePtr->propagatePreferenceToExtension(commitTrack, subject, prefText, /*playbackCheckOnly=*/false);
                     }
                     onReply(std::move(revisions), std::move(error));
-                }, editToken);
+                }, editToken, ownerKey);
         }
     });
 }
@@ -1588,6 +1593,10 @@ void RatingSyncController::flushPendingEdits(bool forShutdown)
             RatingSyncService::PendingFlushEdit item;
             item.track = entry.track;
             item.rawSubject = key.subject;
+            if (entry.track.hasServiceSource()) {
+                const auto routing = m_window.m_core ? m_window.m_core->serviceRouting() : nullptr;
+                item.ownerKey = extensionTrackOwnerKey(entry.track, routing.get());
+            }
             item.isPreference = isPref;
             item.isRelease = entry.isRelease;
             item.initialized = initialized;

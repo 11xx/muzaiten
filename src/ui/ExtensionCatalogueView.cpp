@@ -1190,23 +1190,8 @@ Track ExtensionCatalogueView::trackFromCatalogueItem(const Item &item) const
     Track track;
     track.path = MediaRef{m_extension, item.source.ref.key}.toUri();
     const auto routing = m_client ? m_client->serviceRouting() : nullptr;
-    const auto ext = routing ? routing->extension(m_extension) : std::nullopt;
-    const bool declaredPublic = item.source.reportedScope == ReportedScope::Public
-        && (!ext || ext->services.isEmpty() || ext->services.contains(item.source.ref.service));
-    if (declaredPublic) {
-        if (!item.source.ref.service.isEmpty() && !item.source.ref.key.isEmpty()) {
-            track.extensionListing = TrackListingIdentity{
-                .service = item.source.ref.service,
-                .key = item.source.ref.key,
-                .ownerExtension = {},
-                .ownerAccount = {},
-                .instance = {},
-                .accountScoped = false,
-            };
-        }
-    } else {
-        track.extensionConnectionId = m_session.connection.id;
-    }
+    applyEffectiveCatalogueScope(track, routing.get(), m_extension, m_session.connection.id,
+                                 item.source, /*playable=*/true);
     track.title = itemTitle(item);
     track.artistName = credits(item);
     if (const auto *cr = std::get_if<QVector<Credit>>(&item.fields.credits)) {

@@ -1,7 +1,9 @@
 #pragma once
 
+#include "extensions/ServiceRouting.h"
 #include "runtime/PlayerSnapshot.h"
 #include <QJsonObject>
+#include <optional>
 
 struct CoreCommand {
     enum class Kind {
@@ -26,6 +28,7 @@ struct CoreCommand {
     QStringList paths{};
     QString text{};
     QString subject{};
+    std::optional<ExtensionTrackOwnerKey> ownerKey{};
     qint64 number = 0;
     int destination = -1;
     int index = -1;

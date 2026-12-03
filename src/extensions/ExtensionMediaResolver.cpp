@@ -94,6 +94,11 @@ QString purposeName(ResolvePurpose purpose, bool leaseGranted)
 ExtensionMediaResolver::ExtensionMediaResolver(ExtensionMediaHooks hooks)
     : m_hooks(std::move(hooks)) {}
 
+std::shared_ptr<const ServiceRoutingTable> ExtensionMediaResolver::serviceRouting() const
+{
+    return m_hooks.serviceRouting ? m_hooks.serviceRouting() : nullptr;
+}
+
 std::optional<ServiceRouteResult> ExtensionMediaResolver::trackRoute(
     const Track &track, ServiceRoutingTable::TrackUse use) const
 {
@@ -182,9 +187,8 @@ Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurp
     const QString extensionId = ref->extensionId;
     const QString expectedOccurrence = track.queueOccurrenceId;
     const QString listingId = track.extensionListingId;
-    const bool publicScope = track.extensionListing && !track.extensionListing->accountScoped;
     return m_hooks.request(extensionId, QStringLiteral("media.resolve"), std::move(params),
-                           [this, extensionId, expectedOccurrence, listingId, publicScope, path = ref->toUri(), account = connection,
+                           [this, extensionId, expectedOccurrence, listingId, path = ref->toUri(), account = connection,
                             requiresConn, leaseGranted, policy,
                             done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
         Async::Result<PlayableSource> result;
@@ -392,7 +396,6 @@ Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurp
                 source.sourceAttribution = std::move(sourceAttribution);
                 source.metadata = std::move(resolvedMeta);
                 source.listingId = listingId;
-                source.publicScope = publicScope;
                 source.mediaPath = path;
                 source.queueOccurrenceId = expectedOccurrence;
                 if (effectiveConn) {

@@ -201,6 +201,7 @@ public:
     CoreResult<std::uint64_t> listenCount() const;
     CoreResult<std::uint64_t> nativeListenCount() const;
     CoreResult<std::uint64_t> importedListenCount() const;
+    CoreResult<bool> hasListenForRecording(std::string_view recordingId) const;
     CoreResult<std::vector<HistoryRuntimeRecord>> recentRuntimeRecords(std::string_view kind, unsigned limit) const;
     CoreResult<void> visitRadioListens(
         const std::function<void(const musicdata::Value &listen, std::string_view lineage)> &visit) const;

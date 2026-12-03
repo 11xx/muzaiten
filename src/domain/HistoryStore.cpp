@@ -738,6 +738,22 @@ CoreResult<std::uint64_t> HistoryStore::importedListenCount() const
     });
 }
 
+CoreResult<bool> HistoryStore::hasListenForRecording(std::string_view recordingId) const
+{
+    return storeResult([&] {
+        if (recordingId.empty()) return false;
+        const auto &sql = connection().sql;
+        Query direct(sql, "SELECT 1 FROM history_listen WHERE recording_id=?1 LIMIT 1", recordingId);
+        if (direct.next()) return true;
+        Query linked(sql, R"(SELECT 1 FROM history_assertion_key k
+            JOIN history_head h USING(k)
+            JOIN history_revision v ON v.rid=h.rid
+            WHERE k.kind='link' AND k.second='listen-of' AND k.third=?1 AND v.state='accepted'
+            LIMIT 1)", recordingId);
+        return linked.next();
+    });
+}
+
 CoreResult<void> HistoryStore::visitRadioListens(
     const std::function<void(const musicdata::Value &, std::string_view)> &visit) const
 {

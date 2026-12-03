@@ -501,9 +501,48 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
 
     const auto &keys = observation.requiredIdentities();
     if (keys.isEmpty()) fail(CoreErrorCode::Rejected, "Invalid prepared catalogue observation");
+    const auto &subjectKey = observation.subjectIdentity();
+    const auto listingKey = observation.listingIdentity();
+
+    std::optional<std::string> legacySubjectId;
+    std::optional<std::string> legacyListingId;
+    bool reuseExistingListing = false;
+    if (observation.allowsLegacyMediaReuse()
+        && observation.effectiveScope() == ExtensionCatalogue::ObservationScope::Account
+        && subjectKey.recordKind == RecordKind::Recording
+        && subjectKey.valid()) {
+        checkCancelled(cancelled);
+        const auto existingSubject = ObservationCoordinate(subjectKey).find(db);
+        if (!existingSubject) {
+            const ExtensionCatalogue::Reference legacyRef{
+                subjectKey.extension, QStringLiteral("recording"), subjectKey.ref.key};
+            const auto legacySubCoord = ExtensionCatalogue::ObservationIdentity::accountCoordinate(
+                subjectKey.extension, QStringLiteral("media"), legacyRef, RecordKind::Recording);
+            if (auto foundRec = ObservationCoordinate(legacySubCoord).find(db)) {
+                legacySubjectId = std::move(*foundRec);
+                if (listingKey && listingKey->valid()) {
+                    const auto legacyLstCoord = ExtensionCatalogue::ObservationIdentity::accountCoordinate(
+                        subjectKey.extension, QStringLiteral("media"), legacyRef, RecordKind::Listing);
+                    if (auto foundLst = ObservationCoordinate(legacyLstCoord).find(db)) {
+                        legacyListingId = std::move(*foundLst);
+                        reuseExistingListing = true;
+                    }
+                }
+            }
+        }
+    }
+
     for (const auto &key : keys) {
         checkCancelled(cancelled);
         if (!key.valid()) fail(CoreErrorCode::Rejected, "Invalid observation coordinate");
+        if (legacySubjectId && key == subjectKey) {
+            assignments.insert(key, *legacySubjectId);
+            continue;
+        }
+        if (legacyListingId && listingKey && key == *listingKey) {
+            assignments.insert(key, *legacyListingId);
+            continue;
+        }
         ObservationCoordinate coordinate(key);
         auto id = coordinate.find(db);
         if (!id) {
@@ -513,8 +552,7 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
         assignments.insert(key, std::move(*id));
     }
 
-    const std::string &subjectId = assignments.value(observation.subjectIdentity());
-    const auto listingKey = observation.listingIdentity();
+    const std::string &subjectId = assignments.value(subjectKey);
     const std::string listingId = listingKey ? assignments.value(*listingKey) : std::string{};
 
     QHash<qsizetype, std::string> localCreditArtists;
@@ -583,7 +621,7 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
     const auto installation = readInstallation(db);
     ExtensionCatalogue::ObservationFact fact{
         evidence, installation.writerOrigin, at,
-        localCreditArtists, std::move(listingOfLink), std::move(identifiedByLinks)};
+        localCreditArtists, std::move(listingOfLink), std::move(identifiedByLinks), reuseExistingListing};
     const auto batch = observation.materialize(assignments, fact);
     if (!batch) fail(CoreErrorCode::Rejected, "Invalid prepared catalogue observation");
     commit = acceptBatch(db, *batch, cancelled);

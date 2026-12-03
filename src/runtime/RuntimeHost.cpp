@@ -170,7 +170,7 @@ CommandReply executeCommand(AppCore &core, SnapshotPublisher &publisher,
     case Kind::PresentTrack: if (!command.tracks.isEmpty()) player->presentTrack(command.tracks.first()); break;
     case Kind::PatchTracks: player->patchTracksFromMetadata(command.tracks); break;
     case Kind::MarkMissing: player->markTracksMissing(command.paths); break;
-    case Kind::UpdateRating: player->updateTrackRating(command.text, static_cast<int>(command.number), command.flag, true, command.subject); break;
+    case Kind::UpdateRating: player->updateTrackRating(command.text, static_cast<int>(command.number), command.flag, true, command.subject, command.ownerKey); break;
     case Kind::ApplyRatingSync: player->applyRatingSync(command.text, static_cast<int>(command.number)); break;
     case Kind::PrepareNext: player->prepareNext(); break;
     case Kind::ArmStopAfterMinutes: player->armStopAfterMinutes(static_cast<int>(command.number)); break;

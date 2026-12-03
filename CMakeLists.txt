@@ -692,6 +692,7 @@ set(MUZAITEN_PLAYER_SOURCES
     src/player/PlayerCore.cpp
     src/player/LocalMediaResolver.cpp
     src/player/PlaybackSessionTracker.cpp
+    src/extensions/ServiceRouting.cpp
 )
 
 set(MUZAITEN_PLAYBACK_SOURCES
@@ -910,7 +911,7 @@ set(MUZAITEN_RUNTIME_SOURCES
     src/extensions/ExtensionOutbox.cpp
     src/extensions/ExtensionProcess.cpp
     src/extensions/ExtensionTypes.cpp
-    src/extensions/ServiceRouting.cpp
+    src/extensions/ObservationLookup.cpp
 )
 
 set(MUZAITEN_ARTWORK_SOURCES src/scanner/ArtworkCache.cpp)
@@ -1124,7 +1125,7 @@ target_link_libraries(muzaiten_playlist PUBLIC
 
 add_library(muzaiten_player STATIC ${MUZAITEN_PLAYER_SOURCES})
 muzaiten_configure_library(muzaiten_player)
-target_link_libraries(muzaiten_player PUBLIC muzaiten_core Qt6::Core PRIVATE muzaiten_musicdata)
+target_link_libraries(muzaiten_player PUBLIC muzaiten_core Qt6::Core PRIVATE muzaiten_musicdata PkgConfig::GLIB)
 
 add_library(muzaiten_playback STATIC ${MUZAITEN_PLAYBACK_SOURCES})
 muzaiten_configure_library(muzaiten_playback)

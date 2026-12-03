@@ -11,6 +11,7 @@ struct ExtensionMediaHooks {
     using Request = std::function<Async::RequestId(QString, QString, QJsonObject,
                                                    std::function<void(Async::Result<QJsonObject>)>)>;
     Request request;
+    std::function<std::shared_ptr<const ServiceRoutingTable>()> serviceRouting;
     std::function<ServiceRouteResult(const Track &, ServiceRoutingTable::TrackUse)> routeTrack;
     std::function<QString(const Track &, const ServiceRouteResult &)> playbackWaitReason;
     std::function<QString(const ServiceRouteResult &)> routedConnection;
@@ -36,6 +37,7 @@ public:
     Async::RequestId resolve(const Track &track, ResolvePurpose purpose,
                              const QualityPolicy &policy, Done done) override;
     void cancel(Async::RequestId request) override;
+    std::shared_ptr<const ServiceRoutingTable> serviceRouting() const override;
     std::optional<ServiceRouteResult> trackRoute(const Track &track,
         ServiceRoutingTable::TrackUse use = ServiceRoutingTable::TrackUse::Playback) const override;
     QString playbackWaitReason(const Track &track, const ServiceRouteResult &route) const override;

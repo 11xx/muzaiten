@@ -508,6 +508,7 @@ public:
     CoreResult<std::optional<std::string>> observationIdentity(const ExtensionCatalogue::ObservationIdentity &key) const;
     CoreResult<std::optional<std::string>> recordingForHeldListing(std::string_view listing,
         const CoreViewOptions &options = {}) const;
+    CoreResult<bool> hasPairedHistoryListen(std::string_view recordingId) const;
     static std::uint64_t observationCollisionRefusals();
     CoreResult<std::optional<Holding>> find(std::string_view id) const;
     CoreResult<bool> holdsOccurrence(std::string_view id) const;

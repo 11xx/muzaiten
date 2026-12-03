@@ -92,6 +92,7 @@ struct ObservationFact {
     QHash<qsizetype, std::string> localCreditArtists = {};
     std::optional<ObservationLinkAssignment> listingOfLink = {};
     std::vector<ObservationIdentifiedByAssignment> identifiedByLinks = {};
+    bool reuseExistingListing = false;
 };
 
 struct ObservationError {
@@ -120,6 +121,7 @@ public:
         return listingIdentityIndex ? std::optional<ObservationIdentity>(required[*listingIdentityIndex]) : std::nullopt;
     }
     bool emitsListingOf() const { return emitListingOf && listingIdentityIndex.has_value(); }
+    bool allowsLegacyMediaReuse() const { return legacyMediaReuse; }
     const QVector<LocalCreditSlot> &localCreditSlots() const { return localCredits; }
     [[nodiscard]] std::vector<DesiredIdentifiedBy> desiredIdentifiedBy() const;
 
@@ -141,15 +143,18 @@ private:
         Item item;
         muzaiten::musicdata::RecordKind subjectRecordKind = muzaiten::musicdata::RecordKind::Recording;
         QVector<QString> listingIdentifiers = {};
+        bool allowLegacyMediaReuse = false;
     };
 
-    PreparedObservation(const Session &session, const Item &selected, muzaiten::musicdata::RecordKind kind);
+    PreparedObservation(const Session &session, const Item &selected, muzaiten::musicdata::RecordKind kind,
+                        bool allowLegacyMediaReuse = false);
     explicit PreparedObservation(PlaybackSpec spec);
     std::optional<ObservationIdentity> artistIdentity(const Source &artist) const;
     void collectCreditAndContributorIdentities();
 
     ObservationScope scope = ObservationScope::Account;
     bool emitListingOf = false;
+    bool legacyMediaReuse = false;
     QString ownerExtension;
     QString ownerAccount;
     Item item;

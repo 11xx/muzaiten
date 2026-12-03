@@ -211,9 +211,11 @@ bool isCompatiblePublicIdentifier(std::string_view canonical, std::string_view s
 
 } // namespace
 
-PreparedObservation::PreparedObservation(const Session &session, const Item &selected, RecordKind kind)
+PreparedObservation::PreparedObservation(const Session &session, const Item &selected, RecordKind kind,
+                                         bool allowLegacyMediaReuse)
     : scope(ObservationScope::Account),
       emitListingOf(false),
+      legacyMediaReuse(allowLegacyMediaReuse && kind == RecordKind::Recording),
       ownerExtension(session.extension),
       ownerAccount(session.connection.id),
       item(selected),
@@ -228,6 +230,8 @@ PreparedObservation::PreparedObservation(const Session &session, const Item &sel
 PreparedObservation::PreparedObservation(PlaybackSpec spec)
     : scope(spec.scope),
       emitListingOf(spec.subjectRecordKind == RecordKind::Recording),
+      legacyMediaReuse(spec.allowLegacyMediaReuse && spec.scope == ObservationScope::Account
+                       && spec.subjectRecordKind == RecordKind::Recording),
       ownerExtension(std::move(spec.extension)),
       ownerAccount(std::move(spec.account)),
       item(std::move(spec.item)),
@@ -454,7 +458,7 @@ PreparedObservation::materialize(const ObservationAssignments &assignments, cons
             add(RecordKind::Artist, body);
         }
 
-        if (listingIdOpt) {
+        if (listingIdOpt && !fact.reuseExistingListing) {
             auto listing = listingDetails(item);
             setMember(listing, "id", stringValue(*listingIdOpt));
             setMember(listing, "service", value(listingRef.service));

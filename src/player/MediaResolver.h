@@ -155,7 +155,6 @@ struct PlayableSource {
     QString listingId;
     QString connectionId;
     qint64 connectionGeneration = 0;
-    bool publicScope = false;
     // Live identity of the resolved queue source, including unleased media.
     QString mediaPath, queueOccurrenceId;
 };
@@ -177,6 +176,7 @@ public:
         Q_UNUSED(policy);
         return resolve(track, purpose, std::move(done));
     }
+    virtual std::shared_ptr<const ServiceRoutingTable> serviceRouting() const { return nullptr; }
     virtual std::optional<ServiceRouteResult> trackRoute(
         const Track &, ServiceRoutingTable::TrackUse = ServiceRoutingTable::TrackUse::Playback) const { return std::nullopt; }
     virtual QString playbackWaitReason(const Track &, const ServiceRouteResult &) const { return {}; }

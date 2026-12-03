@@ -36,53 +36,34 @@ PlayableSource localSource(const QUrl &url)
     return source;
 }
 
-std::optional<ExtensionTrackOwnerKey> trackOwnerKeyForPlayer(const Track &track, const MediaResolver *resolver)
+bool hasExplicitAccountPin(const Track &track)
 {
-    using ExtensionCatalogue::ObservationScope;
-    using ExtensionCatalogue::extensionOwnerAccountToken;
-    if (!track.hasServiceSource()) return std::nullopt;
+    if (!track.extensionConnectionId.isEmpty()) return true;
+    if (track.extensionListing && track.extensionListing->accountScoped) {
+        const QString &acct = track.extensionListing->ownerAccount;
+        if (!acct.isEmpty() && acct != QLatin1String("media")
+            && acct != ExtensionCatalogue::extensionOwnerAccountToken) {
+            return true;
+        }
+    }
+    return false;
+}
 
+std::optional<ExtensionTrackOwnerKey> playerTrackOwnerKey(const Track &track, const MediaResolver *resolver)
+{
+    if (!track.hasServiceSource()) return std::nullopt;
+    if (const auto routing = resolver ? resolver->serviceRouting() : nullptr) {
+        return extensionTrackOwnerKey(track, routing.get());
+    }
     const auto route = resolver
         ? resolver->trackRoute(track, ServiceRoutingTable::TrackUse::ExtensionAction)
         : std::nullopt;
-    const bool routed = route && route->status == ServiceRouteResult::Status::Routed && !route->uri.isEmpty();
-
-    std::optional<MediaRef> ref;
-    if (routed) ref = MediaRef::fromUri(route->uri);
-    if (!ref) ref = MediaRef::fromUri(track.path);
-    if (!ref && track.extensionListing && !track.extensionListing->ownerExtension.isEmpty()
-        && !track.extensionListing->key.isEmpty()) {
-        ref = MediaRef{track.extensionListing->ownerExtension, track.extensionListing->key};
+    QString fallbackActiveConn;
+    if (resolver && route && route->status == ServiceRouteResult::Status::Routed) {
+        fallbackActiveConn = resolver->routedConnection(*route);
     }
-    if (!ref || ref->extensionId.isEmpty() || ref->item.isEmpty()) return std::nullopt;
-
-    const QString uri = ref->toUri();
-    const QString extId = ref->extensionId;
-    if (track.extensionListing && !track.extensionListing->accountScoped) {
-        return ExtensionTrackOwnerKey{uri, ObservationScope::Public, extId, {}};
-    }
-
-    QString account;
-    if (routed && !route->connectionId.isEmpty()) {
-        account = route->connectionId;
-    } else if (!track.extensionConnectionId.isEmpty()) {
-        if (track.extensionConnectionId == extensionOwnerAccountToken) return std::nullopt;
-        account = track.extensionConnectionId;
-    } else if (track.extensionListing && track.extensionListing->accountScoped
-               && !track.extensionListing->ownerAccount.isEmpty()
-               && track.extensionListing->ownerAccount != QLatin1String("media")
-               && track.extensionListing->ownerAccount != extensionOwnerAccountToken) {
-        account = track.extensionListing->ownerAccount;
-    } else if (routed) {
-        account = QString(extensionOwnerAccountToken);
-    } else if (!route.has_value()) {
-        // No routing table attached (unit-test mock resolver): treat unpinned bare track as extension-owned.
-        account = QString(extensionOwnerAccountToken);
-    } else {
-        return std::nullopt;
-    }
-
-    return ExtensionTrackOwnerKey{uri, ObservationScope::Account, extId, account};
+    return extensionTrackOwnerKey(track, nullptr, route ? &*route : nullptr,
+                                  fallbackActiveConn.isEmpty() ? nullptr : &fallbackActiveConn);
 }
 
 QString canonicalTrackKey(const Track &track, const MediaResolver *resolver)
@@ -91,7 +72,7 @@ QString canonicalTrackKey(const Track &track, const MediaResolver *resolver)
         return QStringLiteral("rec:") + track.localCatalogue->recording;
     }
     if (track.hasServiceSource()) {
-        if (const auto owner = trackOwnerKeyForPlayer(track, resolver); owner && owner->valid()) {
+        if (const auto owner = playerTrackOwnerKey(track, resolver); owner && owner->valid()) {
             return QStringLiteral("svc:") + owner->cacheKey();
         }
         return QStringLiteral("svc:") + track.path;
@@ -99,29 +80,21 @@ QString canonicalTrackKey(const Track &track, const MediaResolver *resolver)
     return QStringLiteral("path:") + track.path;
 }
 
-std::optional<ExtensionTrackOwnerKey> sourceOwnerKeyForPlayer(const PlayableSource &source,
-                                                              const Track &originTrack)
+// Effective owner of a media.resolve reply itself (never inherited from the requested row's scope).
+std::optional<ExtensionTrackOwnerKey> sourceReplyOwnerKey(const PlayableSource &source,
+                                                          const Track &originTrack)
 {
     using ExtensionCatalogue::ObservationScope;
     using ExtensionCatalogue::extensionOwnerAccountToken;
-    const bool originPublic = originTrack.extensionListing && !originTrack.extensionListing->accountScoped;
-    const bool mismatchedAccountListing = !source.publicScope && !source.listingId.isEmpty()
-        && source.listingId != originTrack.extensionListingId;
-    const bool isPublic = source.publicScope || (originPublic && !mismatchedAccountListing);
     const QString uri = !source.mediaPath.isEmpty() ? source.mediaPath : originTrack.path;
     const auto ref = MediaRef::fromUri(uri);
     const QString extId = !source.extensionId.isEmpty()
         ? source.extensionId
         : (ref ? ref->extensionId : QString{});
     if (uri.isEmpty() || extId.isEmpty()) return std::nullopt;
-    if (isPublic) {
-        return ExtensionTrackOwnerKey{uri, ObservationScope::Public, extId, {}};
-    }
     const QString account = !source.connectionId.isEmpty()
         ? source.connectionId
-        : (!originTrack.extensionConnectionId.isEmpty()
-               ? originTrack.extensionConnectionId
-               : QString(extensionOwnerAccountToken));
+        : QString(extensionOwnerAccountToken);
     return ExtensionTrackOwnerKey{uri, ObservationScope::Account, extId, account};
 }
 }
@@ -989,11 +962,40 @@ void PlayerCore::admitResolvedTrack(Track track, PlayableSource source, bool not
     });
 }
 
-PlayerCore::ResolvedMetadataUpdate PlayerCore::applySourceMetadata(Track &track, const PlayableSource &source)
+PlayerCore::ResolvedMetadataUpdate PlayerCore::applySourceMetadata(Track &track, const PlayableSource &source,
+                                                                   bool isPlayingRow) const
 {
     ResolvedMetadataUpdate result;
-    const bool trackPublic = track.extensionListing && !track.extensionListing->accountScoped;
-    if (track.extensionListingId.isEmpty() && !source.listingId.isEmpty() && trackPublic == source.publicScope) {
+    const auto owner = playerTrackOwnerKey(track, m_mediaResolver);
+    const bool trackPublic = owner
+        ? owner->isPublic()
+        : (track.extensionListing && !track.extensionListing->accountScoped);
+    if (trackPublic) {
+        // A media.resolve reply carries no public scope proof (and may be account-authenticated).
+        // Likes, identifiers, keys, credits, dates, artwork, and pins never land on a public row
+        // or its same-URI siblings. Display-only title and duration may show on the playing row
+        // with explicit account provenance so public caches, enrichment, and admission ignore them.
+        if (!isPlayingRow) return result;
+        const auto &meta = source.metadata;
+        if (meta.isEmpty()) return result;
+        auto markDisplayFill = [&] {
+            result.rowChanged = true;
+            result.metadataBackfilled = true;
+        };
+        if (track.title.isEmpty() && !meta.title.isEmpty()) {
+            track.title = meta.title;
+            track.extensionAccountDisplayMask |= Track::AccountDisplayTitle;
+            markDisplayFill();
+        }
+        if (track.durationMs <= 0 && meta.durationMs > 0) {
+            track.durationMs = meta.durationMs;
+            track.extensionAccountDisplayMask |= Track::AccountDisplayDuration;
+            markDisplayFill();
+        }
+        return result;
+    }
+
+    if (track.extensionListingId.isEmpty() && !source.listingId.isEmpty()) {
         track.extensionListingId = source.listingId;
     }
     const bool pinEligibleListing = track.extensionListing && track.extensionListing->accountScoped
@@ -1085,30 +1087,32 @@ PlayerCore::ResolvedMetadataUpdate PlayerCore::applySourceMetadata(Track &track,
 
 PlayerCore::ResolvedMetadataUpdate PlayerCore::applyResolvedSourceMetadata(const PlayableSource &source)
 {
-    const auto sourceOwner = sourceOwnerKeyForPlayer(source, m_currentTrack);
-    PlayableSource scopedSource = source;
-    if (sourceOwner) scopedSource.publicScope = sourceOwner->isPublic();
-    const auto currentUpdate = applySourceMetadata(m_currentTrack, scopedSource);
+    const auto currentOwner = playerTrackOwnerKey(m_currentTrack, m_mediaResolver);
+    const auto replyOwner = sourceReplyOwnerKey(source, m_currentTrack);
+    const auto currentUpdate = applySourceMetadata(m_currentTrack, source, /*isPlayingRow=*/true);
     if (!m_currentTrack.hasServiceSource()) {
         return currentUpdate;
     }
+    const bool allowAccountSiblings = currentOwner && !currentOwner->isPublic()
+        && replyOwner && *replyOwner == *currentOwner;
     QVector<int> updatedRows;
     for (int i = 0; i < m_queue.size(); ++i) {
         Track &row = m_queue[i];
         if (!row.hasServiceSource()) continue;
-        if (row.queueOccurrenceId == m_currentTrack.queueOccurrenceId) {
-            if (!sourceMatchesOccurrence(scopedSource, row)) continue;
-            const bool rowPublic = row.extensionListing && !row.extensionListing->accountScoped;
-            if (sourceOwner && rowPublic != sourceOwner->isPublic()) continue;
+        const bool sameOccurrence = row.queueOccurrenceId == m_currentTrack.queueOccurrenceId;
+        if (sameOccurrence) {
+            if (!sourceMatchesOccurrence(source, row)) continue;
         } else {
-            const auto rowOwner = trackOwnerKeyForPlayer(row, m_mediaResolver);
-            if (!sourceOwner || !rowOwner || *rowOwner != *sourceOwner) continue;
-            if (!row.extensionListingId.isEmpty() && !scopedSource.listingId.isEmpty()
-                && row.extensionListingId != scopedSource.listingId) {
+            if (!allowAccountSiblings) continue;
+            const auto rowOwner = playerTrackOwnerKey(row, m_mediaResolver);
+            if (!rowOwner || *rowOwner != *currentOwner) continue;
+            if (hasExplicitAccountPin(row) != hasExplicitAccountPin(m_currentTrack)) continue;
+            if (!row.extensionListingId.isEmpty() && !source.listingId.isEmpty()
+                && row.extensionListingId != source.listingId) {
                 continue;
             }
         }
-        if (applySourceMetadata(row, scopedSource).rowChanged) {
+        if (applySourceMetadata(row, source, /*isPlayingRow=*/sameOccurrence).rowChanged) {
             updatedRows.append(i);
         }
     }
@@ -1129,9 +1133,6 @@ void PlayerCore::startResolvedTrack(Track track, PlayableSource source, bool not
 
     m_pendingStagedStartPath.clear();
     m_currentTrack = std::move(track);
-    if (const auto sourceOwner = sourceOwnerKeyForPlayer(source, m_currentTrack)) {
-        source.publicScope = sourceOwner->isPublic();
-    }
     const auto resolvedUpdate = applyResolvedSourceMetadata(source);
     // A staged silent start defers its session notification to Play.
     if (stagedStart) m_pendingStagedStartPath = m_currentTrack.path;
@@ -2207,7 +2208,7 @@ bool PlayerCore::mergeExtensionTrackMetadata(const QVector<Track> &updates)
     byOwner.reserve(updates.size());
     for (const Track &update : updates) {
         if (!update.hasServiceSource()) continue;
-        if (const auto key = trackOwnerKeyForPlayer(update, m_mediaResolver); key && key->valid()) {
+        if (const auto key = playerTrackOwnerKey(update, m_mediaResolver); key && key->valid()) {
             byOwner.insert(*key, &update);
         }
     }
@@ -2217,17 +2218,24 @@ bool PlayerCore::mergeExtensionTrackMetadata(const QVector<Track> &updates)
 
     const auto updateFor = [&](const Track &track) -> const Track * {
         if (!track.hasServiceSource()) return nullptr;
-        const auto key = trackOwnerKeyForPlayer(track, m_mediaResolver);
+        const auto key = playerTrackOwnerKey(track, m_mediaResolver);
         if (!key || !key->valid()) return nullptr;
         return byOwner.value(*key, nullptr);
     };
-    const auto mergeOne = [this](Track &dst, const Track &src) -> bool {
-        const auto dstOwner = trackOwnerKeyForPlayer(dst, m_mediaResolver);
-        const auto srcOwner = trackOwnerKeyForPlayer(src, m_mediaResolver);
+    const auto mergeOne = [this](Track &dst, const Track &rawSrc) -> bool {
+        const auto dstOwner = playerTrackOwnerKey(dst, m_mediaResolver);
+        const auto srcOwner = playerTrackOwnerKey(rawSrc, m_mediaResolver);
         if (!dstOwner || !srcOwner || *dstOwner != *srcOwner) return false;
+        if (!dstOwner->isPublic() && hasExplicitAccountPin(dst) != hasExplicitAccountPin(rawSrc)) return false;
+        const Track cleanSrc = (dstOwner->isPublic() && rawSrc.hasAccountDisplayMetadata())
+            ? rawSrc.withoutAccountDisplayMetadata()
+            : rawSrc;
+        const Track &src = cleanSrc;
         bool changed = false;
-        if (dst.title.isEmpty() && !src.title.isEmpty()) {
+        if ((dst.title.isEmpty() || (dst.extensionAccountDisplayMask & Track::AccountDisplayTitle))
+            && !src.title.isEmpty()) {
             dst.title = src.title;
+            dst.extensionAccountDisplayMask &= ~Track::AccountDisplayTitle;
             changed = true;
         }
         if (dst.artistName.isEmpty() && !src.artistName.isEmpty()) {
@@ -2244,8 +2252,10 @@ bool PlayerCore::mergeExtensionTrackMetadata(const QVector<Track> &updates)
             dst.date = src.date;
             changed = true;
         }
-        if (dst.durationMs <= 0 && src.durationMs > 0) {
+        if ((dst.durationMs <= 0 || (dst.extensionAccountDisplayMask & Track::AccountDisplayDuration))
+            && src.durationMs > 0) {
             dst.durationMs = src.durationMs;
+            dst.extensionAccountDisplayMask &= ~Track::AccountDisplayDuration;
             changed = true;
         }
         if (dst.trackNumber <= 0 && src.trackNumber > 0) {
@@ -2445,16 +2455,38 @@ void PlayerCore::setTracksMissing(const QStringList &paths, bool missing)
 }
 
 void PlayerCore::updateTrackRating(const QString &path, int rating0To100, bool hasUserRating,
-                                   bool useFileFallback, const QString &recordingSubject)
+                                   bool useFileFallback, const QString &recordingSubject,
+                                   const std::optional<ExtensionTrackOwnerKey> &ownerKey)
 {
+    const auto matchesRecording = [&](const Track &track) -> bool {
+        return track.localCatalogue
+            && (track.localCatalogue->recording == recordingSubject
+                || track.localCatalogue->canonicalRecording == recordingSubject
+                || track.localCatalogue->observedRecording == recordingSubject);
+    };
     const auto matchesTrack = [&](const Track &track) -> bool {
-        if (track.hasServiceSource() && !recordingSubject.isEmpty()) {
-            return track.localCatalogue
-                && (track.localCatalogue->recording == recordingSubject
-                    || track.localCatalogue->canonicalRecording == recordingSubject
-                    || track.localCatalogue->observedRecording == recordingSubject);
+        if (track.hasServiceSource()) {
+            const bool hasBoundRecording = track.localCatalogue
+                && (!track.localCatalogue->recording.isEmpty()
+                    || !track.localCatalogue->canonicalRecording.isEmpty()
+                    || !track.localCatalogue->observedRecording.isEmpty());
+            if (hasBoundRecording) {
+                if (!recordingSubject.isEmpty()) return matchesRecording(track);
+                if (ownerKey && ownerKey->valid()) {
+                    const auto rowOwner = playerTrackOwnerKey(track, m_mediaResolver);
+                    return rowOwner && *rowOwner == *ownerKey;
+                }
+                return !path.isEmpty() && track.path == path;
+            }
+            if (ownerKey && ownerKey->valid()) {
+                const auto rowOwner = playerTrackOwnerKey(track, m_mediaResolver);
+                return rowOwner && *rowOwner == *ownerKey;
+            }
+            if (!recordingSubject.isEmpty()) return false;
+            return !path.isEmpty() && track.path == path;
         }
-        return track.path == path;
+        if (!path.isEmpty() && track.path == path) return true;
+        return !recordingSubject.isEmpty() && matchesRecording(track);
     };
     QVector<int> changedRows;
     for (int row = 0; row < m_queue.size(); ++row) {
@@ -2556,34 +2588,32 @@ void PlayerCore::patchExtensionIdentity(const ExtensionTrackOwnerKey &ownerKey,
         if (!track.hasServiceSource()) return false;
         if (!track.extensionListingId.isEmpty() && !listingId.isEmpty() && track.extensionListingId != listingId)
             return false;
-        const auto rowOwner = trackOwnerKeyForPlayer(track, m_mediaResolver);
+        const auto rowOwner = playerTrackOwnerKey(track, m_mediaResolver);
         return rowOwner && *rowOwner == ownerKey;
     };
-    const auto matchesSource = [&](const PlayableSource &source) -> bool {
-        if (source.mediaPath != ownerKey.uri || !source.listingId.isEmpty()) return false;
-        if (ownerKey.isPublic()) return source.publicScope;
-        if (source.publicScope) return false;
-        const QString sourceAccount = source.connectionId.isEmpty()
-            ? QString(ExtensionCatalogue::extensionOwnerAccountToken)
-            : source.connectionId;
-        return sourceAccount == ownerKey.account;
-    };
     bool queueTouched = false;
+    bool preparedRowMatched = false;
     for (Track &row : m_queue) {
         if (!matchesRow(row)) continue;
         row.localCatalogue = catalogue;
         if (!listingId.isEmpty()) row.extensionListingId = listingId;
+        if (!m_preparedOccurrenceId.isEmpty() && row.queueOccurrenceId == m_preparedOccurrenceId) {
+            preparedRowMatched = true;
+        }
         queueTouched = true;
     }
-    if (matchesRow(m_currentTrack)) {
+    const bool currentRowMatched = matchesRow(m_currentTrack);
+    if (currentRowMatched) {
         m_currentTrack.localCatalogue = catalogue;
         if (!listingId.isEmpty()) m_currentTrack.extensionListingId = listingId;
     }
     if (!listingId.isEmpty()) {
-        if (matchesSource(m_activeSource)) {
+        if (currentRowMatched && m_activeSource.listingId.isEmpty() && m_activeSource.mediaPath == ownerKey.uri
+            && (m_activeSource.queueOccurrenceId.isEmpty()
+                || m_activeSource.queueOccurrenceId == m_currentTrack.queueOccurrenceId)) {
             m_activeSource.listingId = listingId;
         }
-        if (matchesSource(m_preparedSource)) {
+        if (preparedRowMatched && m_preparedSource.listingId.isEmpty() && m_preparedSource.mediaPath == ownerKey.uri) {
             m_preparedSource.listingId = listingId;
         }
     }
@@ -2615,27 +2645,29 @@ void PlayerCore::backfillCurrentTrackDuration(qint64 durationMs)
 {
     if (durationMs <= 0 || m_queueIndex < 0 || m_queueIndex >= m_queue.size()) return;
     if (!m_currentTrack.hasServiceSource()) return;
-    const auto currentOwner = !m_activeSource.mediaPath.isEmpty()
-        ? sourceOwnerKeyForPlayer(m_activeSource, m_currentTrack)
-        : trackOwnerKeyForPlayer(m_currentTrack, m_mediaResolver);
+    const auto currentOwner = playerTrackOwnerKey(m_currentTrack, m_mediaResolver);
+    const bool currentIsPublic = currentOwner && currentOwner->isPublic();
+    const bool markAccountDuration = currentIsPublic && !m_activeSource.connectionId.isEmpty();
     QVector<int> updatedRows;
     for (int i = 0; i < m_queue.size(); ++i) {
         if (m_queue[i].durationMs > 0) continue;
         bool matches = false;
         if (m_queue[i].queueOccurrenceId == m_currentTrack.queueOccurrenceId) {
             matches = true;
-        } else if (currentOwner) {
-            const auto rowOwner = trackOwnerKeyForPlayer(m_queue[i], m_mediaResolver);
+        } else if (currentOwner && !currentIsPublic) {
+            const auto rowOwner = playerTrackOwnerKey(m_queue[i], m_mediaResolver);
             matches = rowOwner && *rowOwner == *currentOwner;
         }
         if (matches) {
             m_queue[i].durationMs = durationMs;
+            if (markAccountDuration) m_queue[i].extensionAccountDisplayMask |= Track::AccountDisplayDuration;
             updatedRows.append(i);
         }
     }
     bool currentUpdated = false;
     if (m_currentTrack.durationMs <= 0) {
         m_currentTrack.durationMs = durationMs;
+        if (markAccountDuration) m_currentTrack.extensionAccountDisplayMask |= Track::AccountDisplayDuration;
         currentUpdated = true;
     }
     if (!updatedRows.isEmpty()) {

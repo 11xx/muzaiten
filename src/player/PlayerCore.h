@@ -91,6 +91,7 @@ public:
     explicit PlayerCore(PlaybackBackend *backend, QObject *parent = nullptr);
     ~PlayerCore() override;
     void setMediaResolver(MediaResolver *resolver);
+    MediaResolver *mediaResolver() const { return m_mediaResolver; }
     void serviceRoutingChanged();
     void setQualityPolicy(QualityPolicy policy);
     const QualityPolicy &qualityPolicy() const { return m_qualityPolicy; }
@@ -219,7 +220,8 @@ public:
     void markTracksMissing(const QStringList &paths);
     void markTracksPresent(const QStringList &paths);
     void updateTrackRating(const QString &path, int rating0To100, bool hasUserRating,
-                           bool useFileFallback = true, const QString &recordingSubject = {});
+                           bool useFileFallback = true, const QString &recordingSubject = {},
+                           const std::optional<ExtensionTrackOwnerKey> &ownerKey = std::nullopt);
     // After a tag write the file rating equals the user rating; patch all three
     // rating fields. Returns true when the current track was affected.
     bool applyRatingSync(const QString &path, int effectiveRating0To100);
@@ -387,7 +389,8 @@ private:
         bool rowChanged = false;
         bool metadataBackfilled = false;
     };
-    static ResolvedMetadataUpdate applySourceMetadata(Track &track, const PlayableSource &source);
+    ResolvedMetadataUpdate applySourceMetadata(Track &track, const PlayableSource &source,
+                                               bool isPlayingRow = true) const;
     ResolvedMetadataUpdate applyResolvedSourceMetadata(const PlayableSource &source);
     void admitResolvedTrack(Track track, PlayableSource source, bool notifyScrobbler,
                             bool startPaused, bool stagedStart, quint64 generation);

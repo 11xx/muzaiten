@@ -4520,7 +4520,11 @@ void PlayerCoreTest::publicListingDuplicateMetadataAndArtworkPreservation()
 {
     class PublicRouteResolver final : public MediaResolver {
     public:
+        QString nextTitle;
+        qint64 nextDurationMs = 0;
         QString nextDate;
+        QString nextLikeStatus;
+        QString nextIsrc;
         QString nextArtRef;
 
         std::optional<ServiceRouteResult> trackRoute(
@@ -4552,7 +4556,11 @@ void PlayerCoreTest::publicListingDuplicateMetadataAndArtworkPreservation()
             src.mediaPath = MediaRef{QStringLiteral("ext.pub"), QStringLiteral("shared-key")}.toUri();
             src.queueOccurrenceId = track.queueOccurrenceId;
             src.artwork.ref = nextArtRef;
+            src.metadata.title = nextTitle;
+            src.metadata.durationMs = nextDurationMs;
             src.metadata.date = nextDate;
+            src.metadata.likeStatus = nextLikeStatus;
+            src.metadata.isrc = nextIsrc;
             res.value = std::move(src);
             done(std::move(res));
             return 1;
@@ -4575,29 +4583,43 @@ void PlayerCoreTest::publicListingDuplicateMetadataAndArtworkPreservation()
 
     Track row0;
     row0.path = MediaRef{QStringLiteral("ext.pub"), QStringLiteral("shared-key")}.toUri();
-    row0.title = QStringLiteral("Public Song");
     row0.extensionListing = pubIdentity;
     row0.extensionArtworkRef = QStringLiteral("shared");
 
     Track row1;
     row1.path = QStringLiteral("queue-occurrence:hintless-dup");
-    row1.title = QStringLiteral("Public Song");
     row1.extensionListing = pubIdentity;
 
     m_core->resetQueue({row0, row1}, 0, 1);
+    resolver.nextTitle = QStringLiteral("Resolved Display Title");
+    resolver.nextDurationMs = 195000;
     resolver.nextDate = QStringLiteral("2026-05-01");
+    resolver.nextLikeStatus = QStringLiteral("like");
+    resolver.nextIsrc = QStringLiteral("USRC17607839");
     resolver.nextArtRef = QStringLiteral("green");
     m_core->playAt(0, true, false, false);
 
-    // Row 0 keeps its existing queue artwork hint ("shared"), receives date backfill, and stays unpinned.
-    QCOMPARE(m_core->queue().at(0).date, QStringLiteral("2026-05-01"));
+    // Playing public row 0 keeps its existing queue artwork hint ("shared"), stays unpinned,
+    // rejects account-authenticated date/like/ISRC/artwork, and marks display-only title/duration
+    // with account provenance so caches, enrichment, and public admission ignore them.
+    QCOMPARE(m_core->queue().at(0).title, QStringLiteral("Resolved Display Title"));
+    QCOMPARE(m_core->queue().at(0).durationMs, qint64{195000});
+    QCOMPARE(m_core->queue().at(0).extensionAccountDisplayMask,
+             quint32{Track::AccountDisplayTitle | Track::AccountDisplayDuration});
+    QVERIFY(m_core->queue().at(0).date.isEmpty());
+    QVERIFY(m_core->queue().at(0).extensionLikeStatus.isEmpty());
+    QVERIFY(m_core->queue().at(0).isrc.isEmpty());
     QCOMPARE(m_core->queue().at(0).extensionArtworkRef, QStringLiteral("shared"));
     QVERIFY(m_core->queue().at(0).extensionConnectionId.isEmpty());
 
-    // Duplicate public row 1 (even with hintless queue-occurrence path on a connected extension)
-    // receives metadata + artwork backfill and stays unpinned.
-    QCOMPARE(m_core->queue().at(1).date, QStringLiteral("2026-05-01"));
-    QCOMPARE(m_core->queue().at(1).extensionArtworkRef, QStringLiteral("green"));
+    // Duplicate public sibling row 1 receives no fields from an account-authenticated reply and stays unpinned.
+    QVERIFY(m_core->queue().at(1).title.isEmpty());
+    QCOMPARE(m_core->queue().at(1).durationMs, qint64{0});
+    QVERIFY(!m_core->queue().at(1).hasAccountDisplayMetadata());
+    QVERIFY(m_core->queue().at(1).date.isEmpty());
+    QVERIFY(m_core->queue().at(1).extensionLikeStatus.isEmpty());
+    QVERIFY(m_core->queue().at(1).isrc.isEmpty());
+    QVERIFY(m_core->queue().at(1).extensionArtworkRef.isEmpty());
     QVERIFY(m_core->queue().at(1).extensionConnectionId.isEmpty());
 }
 
