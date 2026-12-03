@@ -87,13 +87,23 @@ public:
 
 private:
     ServiceRouteResult routeToSpecificExtension(const QString &extensionId, const QString &service,
-                                                const QString &key, const QString &connectionId = {}) const;
+                                                const QString &key, const QString &connectionId = {},
+                                                bool requirePlayback = true) const;
+    ServiceRouteResult routePublicListingImpl(const QString &service, const QString &key,
+                                              bool requirePlayback) const;
+    ServiceRouteResult routeAccountListingImpl(const QString &service, const QString &key,
+                                               const QString &owningExtensionId,
+                                               const QString &owningAccountId,
+                                               const QString &instance,
+                                               bool requirePlayback) const;
 
     ConnectionStorage m_connectionStorage = ConnectionStorage::Loaded;
     QVector<ExtensionRouteEntry> m_extensions;
     QHash<QString, qsizetype> m_extensionIndex;
     QHash<QString, QVector<qsizetype>> m_eligibleByService;
     QHash<QString, QVector<qsizetype>> m_disabledByService;
+    QHash<QString, QVector<qsizetype>> m_actionEligibleByService;
+    QHash<QString, QVector<qsizetype>> m_actionDisabledByService;
     QHash<QString, QString> m_preferredRoutes;
 };
 

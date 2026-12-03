@@ -105,6 +105,11 @@ QString ExtensionMediaResolver::playbackWaitReason(const Track &track, const Ser
     return m_hooks.playbackWaitReason ? m_hooks.playbackWaitReason(track, route) : QString{};
 }
 
+QString ExtensionMediaResolver::routedConnection(const ServiceRouteResult &route) const
+{
+    return m_hooks.routedConnection ? m_hooks.routedConnection(route) : route.connectionId;
+}
+
 Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurpose purpose, Done done)
 {
     return resolve(track, purpose, QualityPolicy{}, std::move(done));
@@ -435,7 +440,8 @@ void ExtensionMediaResolver::setLeaseInvalidatedCallback(LeaseInvalidated callba
     m_invalidated = std::move(callback);
 }
 
-void ExtensionMediaResolver::notifyLeaseInvalidated(const QString &extensionId, const QString &leaseId, const QString &reason)
+void ExtensionMediaResolver::notifyLeaseInvalidated(const QString &extensionId, const QString &connectionId,
+                                                    const QString &leaseId, const QString &reason)
 {
-    if (m_invalidated) m_invalidated(extensionId, leaseId, reason);
+    if (m_invalidated) m_invalidated(extensionId, connectionId, leaseId, reason);
 }

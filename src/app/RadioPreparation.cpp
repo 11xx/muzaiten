@@ -1249,7 +1249,7 @@ QHash<QString, TrackScorer::Affinity> RadioSources::localAffinities(
 Track RadioSources::bestCopyForPick(const Track &track, const QSet<QString> &blockedPaths) const
 {
     if (m_selected) {
-        if (!m_selected->core || track.path.isEmpty() || isExtensionMedia(track.path)) return {};
+        if (!m_selected->core || track.path.isEmpty() || track.hasServiceSource()) return {};
         const auto available = [&](const QString &path) {
             const auto *entry = localFile(path);
             return entry != nullptr && !blockedPaths.contains(path)

@@ -80,6 +80,7 @@ public:
     void markQueueAsSpontaneous(const QString & = {});
     void setServiceRoutingProvider(std::function<std::shared_ptr<const ServiceRoutingTable>()> routing)
     { m_serviceRouting = std::move(routing); }
+    void serviceRoutingChanged();
     void restoreSnapshot(const QJsonObject &snapshot, const QString &snapshotKey, int playIndex);
     int removeSnapshots(const QStringList &keys);
     void applySavedQueueLimits(bool regularUnlimited, bool radioUnlimited);

@@ -107,6 +107,7 @@ void PlaybackSessionTracker::stage(const Track &track, const PlayableSource &sou
 {
     end(PlaybackSessionEvent::EndReason::Replaced);
     m_event = {};
+    m_stagedTrackPath = track.path;
     m_event.trackPath = source.mediaPath.isEmpty() ? track.path : source.mediaPath;
     m_event.occurrenceId = track.queueOccurrenceId;
     m_event.listingId = track.extensionListingId;
@@ -153,10 +154,15 @@ void PlaybackSessionTracker::publishDurableStart(const PlaybackSessionEvent &eve
     emit eventReady(published);
 }
 
-std::optional<PlaybackReportScope> PlaybackSessionTracker::admittedReportScope(const Track &track) const
+std::optional<PlaybackReportScope> PlaybackSessionTracker::admittedReportScope(
+    const Track &track, const QString &routedPath) const
 {
-    if (!m_admittedConnection || !m_started || m_event.trackPath != track.path
-        || m_event.occurrenceId != track.queueOccurrenceId) return std::nullopt;
+    if (!m_admittedConnection || !m_started || m_event.occurrenceId != track.queueOccurrenceId)
+        return std::nullopt;
+    const bool pathMatches = m_event.trackPath == track.path
+        || (!m_stagedTrackPath.isEmpty() && m_stagedTrackPath == track.path)
+        || (!routedPath.isEmpty() && m_event.trackPath == routedPath);
+    if (!pathMatches) return std::nullopt;
     return PlaybackReportScope{m_event.sessionId, *m_admittedConnection};
 }
 
@@ -183,6 +189,7 @@ void PlaybackSessionTracker::settleAdmittedStart(const PlaybackSessionEvent &sta
         terminal = m_event;
         terminal.alreadyDurable = false;
         m_started = false;
+        m_stagedTrackPath.clear();
         m_admittedConnection.reset();
         m_admitting = false;
         m_staged = false;
@@ -227,13 +234,14 @@ void PlaybackSessionTracker::gapless(const Track &track, const PlayableSource &s
 void PlaybackSessionTracker::recordResolveFailed(const Track &track, const QString &errorCode,
                                                  const MediaRendition &requestedRendition,
                                                  const QString &connectionId, qint64 connectionGeneration,
-                                                 bool userInitiated, quint64 sessionGeneration)
+                                                 bool userInitiated, quint64 sessionGeneration,
+                                                 const QString &mediaPath)
 {
     PlaybackSessionEvent terminal;
     terminal.sessionId = QUuid::createUuid().toString(QUuid::WithoutBraces);
     terminal.eventSeq = 1;
     terminal.kind = PlaybackSessionEvent::Kind::Ended;
-    terminal.trackPath = track.path;
+    terminal.trackPath = mediaPath.isEmpty() ? track.path : mediaPath;
     terminal.occurrenceId = track.queueOccurrenceId;
     terminal.listingId = track.extensionListingId;
     terminal.sessionGeneration = sessionGeneration;
@@ -371,6 +379,7 @@ void PlaybackSessionTracker::end(PlaybackSessionEvent::EndReason reason, const Q
         terminal = m_event;
     }
     m_started = false;
+    m_stagedTrackPath.clear();
     m_admittedConnection.reset();
     m_admitting = false;
     m_staged = false;

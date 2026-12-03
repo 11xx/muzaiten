@@ -393,6 +393,9 @@ public:
               .playbackWaitReason = [this](const Track &track, const ServiceRouteResult &route) {
                   return q->serviceRouting()->playbackWaitReason(track, route);
               },
+              .routedConnection = [this](const ServiceRouteResult &route) {
+                  return q->serviceRouting()->artworkConnection(route);
+              },
               .cancel = [this](auto id) { cancel(id); },
               .hasLeaseGrant = [this](const QString &id) {
                   const auto *entry = find(id);
@@ -914,7 +917,8 @@ public:
             });
         return reqId;
     }
-    void invalidateLeases(Entry &entry, const QString &leaseId, const QString &reason)
+    void invalidateLeases(Entry &entry, const QString &leaseId, const QString &reason,
+                          const QString &connectionId = {})
     {
         const QString id = entry.manifest.status.id;
         if (leaseId.isEmpty()) {
@@ -925,12 +929,12 @@ public:
                 || reason == QStringLiteral("connection_removed")
                 || reason == QStringLiteral("connection_replaced")
                 || reason == QStringLiteral("extension_exited")) {
-                mediaResolver.notifyLeaseInvalidated(id, {}, reason);
+                mediaResolver.notifyLeaseInvalidated(id, connectionId, {}, reason);
             }
             return;
         }
         entry.leases.remove(leaseId);
-        mediaResolver.notifyLeaseInvalidated(id, leaseId, reason);
+        mediaResolver.notifyLeaseInvalidated(id, connectionId, leaseId, reason);
     }
     static void resetDelivery(Entry &entry)
     {
@@ -947,6 +951,7 @@ public:
     void clearBinding(Entry &entry, const QString &leaseReason = QStringLiteral("connection_replaced"))
     {
         const bool hadBinding = entry.binding.has_value();
+        const QString previousConnectionId = entry.binding ? entry.binding->id : QString{};
         invalidateCatalogue(entry, u"stale_connection"_s);
         invalidateSignIn(entry, false);
         invalidateSecretBinding(entry);
@@ -960,8 +965,11 @@ public:
             std::remove_if(entry.manifest.status.readiness.begin(), entry.manifest.status.readiness.end(),
                 [](const auto &status) { return status.connection.has_value(); }),
             entry.manifest.status.readiness.end());
-        if (hadBinding || !entry.leases.isEmpty())
-            invalidateLeases(entry, {}, leaseReason);
+        if (hadBinding || !entry.leases.isEmpty()) {
+            const bool extensionWide = leaseReason == QStringLiteral("extension_disabled")
+                || leaseReason == QStringLiteral("extension_exited");
+            invalidateLeases(entry, {}, leaseReason, extensionWide ? QString{} : previousConnectionId);
+        }
     }
     void invalidateBinding(Entry &entry, const QString &leaseReason = QStringLiteral("connection_replaced"))
     {
@@ -1123,14 +1131,15 @@ public:
             liveQueue = queueBridge.currentQueue();
 
         const auto corePath = catalogueOwner->ratingCorePath();
+        const auto routing = q->serviceRouting();
         const QString id = entry.manifest.status.id;
         entry.idleSince = now();
         const QDeadlineTimer deadline(750, Qt::PreciseTimer);
         const auto job = libraryRead = entry.libraryRead = std::make_shared<LibraryReadJob>(
             [corePath, id, connId, request = *parsed, position, allowFileLocators,
-             liveQueue = std::move(liveQueue), incoming, deadline](const std::atomic_bool &permit) {
+             liveQueue = std::move(liveQueue), routing, incoming, deadline](const std::atomic_bool &permit) {
                 return ExtensionLibrary::executeRead(corePath, id, connId, request, position, allowFileLocators,
-                    liveQueue, [&] { return !permit || !incoming->active() || deadline.hasExpired(); });
+                    liveQueue, [&] { return !permit || !incoming->active() || deadline.hasExpired(); }, routing);
             });
         incoming->onRetired = [weak = std::weak_ptr(job)] {
             if (const auto active = weak.lock()) active->cancel();
@@ -1387,7 +1396,7 @@ public:
                 return;
             const QString leaseId = data.value(QStringLiteral("lease")).toString();
             const QString reason = normalizeLeaseInvalidationReason(data.value(QStringLiteral("reason")).toString());
-            invalidateLeases(*entry, leaseId, reason);
+            invalidateLeases(*entry, leaseId, reason, ref ? ref->id : QString{});
             return;
         }
         if (!ref || !status.granted.contains(QStringLiteral("work.status"))) return;
@@ -2383,9 +2392,6 @@ public:
                 ExtensionCatalogue::Artwork verified = cover.descriptor;
                 if (!verified.sha256 && reply.value->image.sha256.size() == 32) {
                     verified.sha256 = reply.value->image.sha256;
-                }
-                if (!admission && verified.sha256) {
-                    admission = ExtensionArtwork::cacheKey(cover.session, verified, playbackSize);
                 }
                 if (verified.sha256 && verified.sha256->size() == 32) {
                     emit q->trackThumbnailVerified(cover.session.extension, cover.descriptor.ref,
@@ -3471,8 +3477,9 @@ Async::RequestId ExtensionHost::invokeAction(const QString &id, const QString &a
         });
         return request;
     }
+    const QString primaryService = serviceRouting()->primaryService(id);
     return d->request(id, QStringLiteral("actions.invoke"), {{QStringLiteral("action"), action}, {QStringLiteral("input"), input}},
-        [id, done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
+        [id, primaryService, done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
             Async::Result<ActionResult> result;
             result.request = reply.request; result.status = reply.status; result.error = reply.error;
             if (reply.ok()) {
@@ -3503,7 +3510,25 @@ Async::RequestId ExtensionHost::invokeAction(const QString &id, const QString &a
                         track.sampleRateHz = std::max(0, object.value(QStringLiteral("sample_rate_hz")).toInt());
                         track.bitDepth = std::max(0, object.value(QStringLiteral("bit_depth")).toInt());
                         track.channels = std::max(0, object.value(QStringLiteral("channels")).toInt());
-                        track.extensionConnectionId = connId;
+                        const QString scope = object.value(QStringLiteral("scope")).toString().trimmed().toLower();
+                        const QString listing = object.value(QStringLiteral("listing")).toString().trimmed();
+                        if (!listing.isEmpty()) track.extensionListingId = listing;
+                        if (scope == QLatin1String("public")) {
+                            const QString service = object.value(QStringLiteral("service")).toString().trimmed();
+                            const QString resolvedService = !service.isEmpty() ? service : primaryService;
+                            if (!resolvedService.isEmpty()) {
+                                track.extensionListing = TrackListingIdentity{
+                                    .service = resolvedService,
+                                    .key = item,
+                                    .ownerExtension = {},
+                                    .ownerAccount = {},
+                                    .instance = {},
+                                    .accountScoped = false,
+                                };
+                            }
+                        } else if (listing.isEmpty()) {
+                            track.extensionConnectionId = connId;
+                        }
                         const QString likeStatus = plainText(object.value(QStringLiteral("like_status")).toString()).toLower();
                         if (likeStatus == QLatin1String("like") || likeStatus == QLatin1String("dislike")
                             || likeStatus == QLatin1String("indifferent")) {
@@ -3592,11 +3617,17 @@ bool parseRadioPageObject(const QString &extensionId, const QJsonObject &reply, 
     out.accountPin = binding ? binding->id : QString{};
     out.tracks.reserve(tracksArr.size());
     for (const auto &value : tracksArr) {
+        const auto obj = value.toObject();
         Track track;
-        if (!parseExtensionTrackObject(extensionId, value.toObject(), track)) {
+        if (!parseExtensionTrackObject(extensionId, obj, track)) {
             return false;
         }
-        track.extensionConnectionId = out.accountPin;
+        const QString scope = obj.value(QStringLiteral("scope")).toString().trimmed().toLower();
+        const QString listing = obj.value(QStringLiteral("listing")).toString().trimmed();
+        if (!listing.isEmpty()) track.extensionListingId = listing;
+        if (scope != QLatin1String("public") && listing.isEmpty()) {
+            track.extensionConnectionId = out.accountPin;
+        }
         out.tracks.append(std::move(track));
     }
     if (reply.contains(QStringLiteral("chips"))) {
@@ -3694,7 +3725,11 @@ Async::RequestId ExtensionHost::readExtensionPlaylist(const QString &id, const Q
                         valid = false;
                         break;
                     }
-                    if (entry.track.extensionConnectionId.isEmpty() && !connId.isEmpty()) {
+                    const QString scope = obj.value(QStringLiteral("scope")).toString().trimmed().toLower();
+                    const QString listing = obj.value(QStringLiteral("listing")).toString().trimmed();
+                    if (!listing.isEmpty()) entry.track.extensionListingId = listing;
+                    if (scope != QLatin1String("public") && listing.isEmpty()
+                        && entry.track.extensionConnectionId.isEmpty() && !connId.isEmpty()) {
                         entry.track.extensionConnectionId = connId;
                     }
                     entry.track.queueOccurrenceId = entry.occurrenceKey;

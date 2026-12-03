@@ -429,7 +429,7 @@ void TrackInfoPanel::updateTrackInfoLabels()
                                           m_trackInfoMetadataItems,
                                           m_trackInfoMetadataSeparator,
                                           m_trackInfoMetadataSpacing);
-    const QString sourceLine = isExtensionMedia(m_currentTrack.path)
+    const QString sourceLine = m_currentTrack.hasServiceSource()
         ? (!m_currentTrack.sourceAttribution.trimmed().isEmpty()
                ? m_currentTrack.sourceAttribution.trimmed()
                : QStringLiteral("Extension stream"))

@@ -723,7 +723,7 @@ void RatingSyncController::presentTrackInternal(const Track &track, bool keepExi
     auto *reader = m_window.m_libraryReader;
     reader->supersede(this, revision);
     if (recordingOf(track).isEmpty() && !track.localFile) {
-        if (isExtensionMedia(track.path)) {
+        if (track.hasServiceSource()) {
             reader->personalAnnotations(this, revision, {}, track, [this, track, revision, bar](auto result) {
                 if (revision != m_playerRead || !sameSelection(track, m_window.m_player->currentTrack())) return;
                 if (result.ok()) {
@@ -841,7 +841,7 @@ void RatingSyncController::applyPresentedControls()
     }
     ui.inspect = [this, track, snapshot] { inspect(track, snapshot); };
     bar->setPersonalControls(true, std::move(ui));
-    if (isExtensionMedia(track.path) && !ratingConflict && activeScore && m_window.m_player) {
+    if (track.hasServiceSource() && !ratingConflict && activeScore && m_window.m_player) {
         const Track live = m_window.m_player->currentTrack();
         const int confirmed = static_cast<int>(*activeScore);
         if (live.path == track.path && live.effectiveRating0To100 != confirmed) {
@@ -878,13 +878,13 @@ void RatingSyncController::appendPreferenceActions(QMenu &menu, const Track &tra
 void RatingSyncController::appendTrackPersonalMenu(QMenu &menu, const Track &track)
 {
     if (!m_window.m_core->environment().selectedHistory
-        || (recordingOf(track).isEmpty() && !track.localFile && !isExtensionMedia(track.path))) return;
+        || (recordingOf(track).isEmpty() && !track.localFile && !track.hasServiceSource())) return;
     auto *personal = menu.addMenu(QStringLiteral("Rating && preference"));
     personal->addAction(QStringLiteral("Loading Core annotations…"))->setEnabled(false);
     m_window.m_libraryReader->personalAnnotations(personal, 1, recordingOf(track), track, [this, personal, track](auto result) {
         personal->clear();
         if (!result.ok()) {
-            if (isExtensionMedia(track.path)) {
+            if (track.hasServiceSource()) {
                 auto applyPref = [this, track](const QString &pref) {
                     m_window.m_core->admitExtensionTracks(this, {track},
                         [this, receiver = QPointer(this), pref](AppCore::LocalFileAdmissionResult admitted) {
@@ -1624,7 +1624,7 @@ void RatingSyncController::applyTrackRating(const Track &track, int rating, cons
     if (m_window.m_core->environment().selectedHistory) {
         if (track.localFile || !recordingOf(track).isEmpty())
             return applyCoreRating(track, recordingOf(track), rating, source);
-        if (isExtensionMedia(track.path)) {
+        if (track.hasServiceSource()) {
             m_window.m_core->admitExtensionTracks(this, {track},
                 [this, receiver = QPointer(this), rating, source](AppCore::LocalFileAdmissionResult result) {
                     if (!receiver) return;
@@ -1641,7 +1641,7 @@ void RatingSyncController::applyTrackRating(const Track &track, int rating, cons
                 });
             return;
         }
-        if (!track.path.isEmpty() && !isExtensionMedia(track.path) && !track.mpdCatalogue) {
+        if (!track.path.isEmpty() && !track.hasServiceSource() && !track.mpdCatalogue) {
             m_window.m_core->admitLocalFiles(this, {track.path},
                 [this, receiver = QPointer(this), rating, source](AppCore::LocalFileAdmissionResult result) {
                     if (!receiver) return;

@@ -271,12 +271,6 @@ Track trackFromJson(const QJsonObject &root)
     track.fileSize = root.value(QStringLiteral("fileSize")).toString().toLongLong();
     track.missing = root.value(QStringLiteral("missing")).toBool(false);
     track.codec = root.value(QStringLiteral("codec")).toString();
-    // Snapshots written before codec was persisted (and any other gap) fall back
-    // to the lower-cased file extension, which is exactly what the scanner stores
-    // — so DSD detection recovers immediately even for an old saved queue.
-    if (track.codec.isEmpty() && !isExtensionMedia(track.path)) {
-        track.codec = QFileInfo(track.path).suffix().toLower();
-    }
     track.sampleRateHz = root.value(QStringLiteral("sampleRateHz")).toInt();
     track.bitrateKbps = root.value(QStringLiteral("bitrateKbps")).toInt();
     track.channels = root.value(QStringLiteral("channels")).toInt();
@@ -290,6 +284,11 @@ Track trackFromJson(const QJsonObject &root)
     track.extensionAlbumKey = root.value(QStringLiteral("extensionAlbumKey")).toString();
     track.extensionArtistKey = root.value(QStringLiteral("extensionArtistKey")).toString();
     track.sourceAttribution = root.value(QStringLiteral("sourceAttribution")).toString();
+    // Snapshots without persisted codec fall back to the lower-cased file extension
+    // for local paths so DSD detection recovers immediately.
+    if (track.codec.isEmpty() && !track.hasServiceSource()) {
+        track.codec = QFileInfo(track.path).suffix().toLower();
+    }
     return track;
 }
 const Value *queueFields(const Value &body)
@@ -676,28 +675,39 @@ void readQueueListingIdentity(const CoreStore &core, const ServiceRoutingTable &
                 identity.ownerExtension = QString::fromStdString((*owner)->extension);
                 identity.ownerAccount = QString::fromStdString((*owner)->account);
             }
-            const auto extension = identity.ownerExtension.isEmpty() ? identity.service : identity.ownerExtension;
-            const auto uri = MediaRef{extension, identity.key}.toUri();
+            const auto prevRef = MediaRef::fromUri(track.path);
+            const auto extension = !identity.ownerExtension.isEmpty() ? identity.ownerExtension
+                : (prevRef ? prevRef->extensionId : identity.service);
+            const auto uri = !identity.ownerExtension.isEmpty() || !prevRef
+                ? MediaRef{extension, identity.key}.toUri()
+                : track.path;
             if (!uri.isEmpty() && track.path != uri) {
+                const bool extensionChanged = prevRef && prevRef->extensionId != extension;
                 track.path = uri;
-                track.extensionAlbumKey.clear();
-                track.extensionArtistKey.clear();
-                track.extensionArtworkRef.clear();
-                track.extensionArtworkSha256.clear();
-                track.extensionArtworkWidth = 0;
-                track.extensionArtworkHeight = 0;
+                if (extensionChanged) {
+                    track.extensionAlbumKey.clear();
+                    track.extensionArtistKey.clear();
+                    track.extensionArtworkRef.clear();
+                    track.extensionArtworkSha256.clear();
+                    track.extensionArtworkWidth = 0;
+                    track.extensionArtworkHeight = 0;
+                }
             }
         } else if (scope == "public") {
             track.extensionConnectionId.clear();
+            const auto prevRef = MediaRef::fromUri(track.path);
             const auto route = routing.routePublicListing(identity.service, identity.key);
             if (!route.uri.isEmpty() && route.uri != track.path) {
+                const bool extensionChanged = prevRef && prevRef->extensionId != route.extensionId;
                 track.path = route.uri;
-                track.extensionAlbumKey.clear();
-                track.extensionArtistKey.clear();
-                track.extensionArtworkRef.clear();
-                track.extensionArtworkSha256.clear();
-                track.extensionArtworkWidth = 0;
-                track.extensionArtworkHeight = 0;
+                if (extensionChanged) {
+                    track.extensionAlbumKey.clear();
+                    track.extensionArtistKey.clear();
+                    track.extensionArtworkRef.clear();
+                    track.extensionArtworkSha256.clear();
+                    track.extensionArtworkWidth = 0;
+                    track.extensionArtworkHeight = 0;
+                }
             }
         } else {
             track.extensionListingError = QStringLiteral("Could not read the saved listing.");
@@ -733,7 +743,7 @@ QVector<Track> hydrateQueueTracks(CoreStore &core, LegacySource::PlaybackWitness
 
     for (const auto &row : occurrences) {
         auto track = queueOccurrenceTrack(row.body, row.privateHints);
-        const bool extensionMedia = isExtensionMedia(track.path);
+        const bool extensionMedia = track.hasServiceSource();
         if (!extensionMedia) track.missing = true;
         if (const auto occurrence = sourceOccurrenceFromBody(row.body, track.queueOccurrenceId, track.extensionConnectionId)) {
             bool resolvedOriginal = false;
@@ -916,7 +926,8 @@ std::vector<QueueOccurrenceInput> queueInputs(const QVector<Track> &tracks, cons
     return inputs;
 }
 
-std::vector<PlaylistOccurrenceInput> playlistMirrorInputs(const QVector<Track> &tracks, const CorePath &path)
+std::vector<PlaylistOccurrenceInput> playlistMirrorInputs(const QVector<Track> &tracks, const CorePath &path,
+                                                          const ServiceRoutingTable *routing = nullptr)
 {
     std::vector<PlaylistOccurrenceInput> inputs;
     inputs.reserve(tracks.size());
@@ -955,8 +966,14 @@ std::vector<PlaylistOccurrenceInput> playlistMirrorInputs(const QVector<Track> &
                             recording = std::string(file.recording);
                     });
             }
-        } else if (isExtensionMedia(track.path) && (recording.empty() || extensionListing.empty())) {
-            if (const auto ref = MediaRef::fromUri(track.path)) {
+        } else if (track.hasServiceSource() && (recording.empty() || extensionListing.empty())) {
+            std::optional<MediaRef> ref;
+            if (routing) {
+                const auto route = routing->routeTrack(track, ServiceRoutingTable::TrackUse::ExtensionAction);
+                if (route.status == ServiceRouteResult::Status::Routed) ref = MediaRef::fromUri(route.uri);
+            }
+            if (!ref) ref = MediaRef::fromUri(track.path);
+            if (ref) {
                 if (auto *core = ensureReader()) {
                     if (recording.empty()) {
                         if (const auto rec = core->observationIdentity(
@@ -983,7 +1000,8 @@ std::vector<PlaylistOccurrenceInput> playlistMirrorInputs(const QVector<Track> &
         } else if (!extensionListing.empty()) {
             if (isHeld(extensionListing, "listing")) setMember(body, "bound_to", stringValue(extensionListing));
         }
-        if (validConnectionTypeId(track.extensionConnectionId)) {
+        const bool publicListing = track.extensionListing && !track.extensionListing->accountScoped;
+        if (!publicListing && validConnectionTypeId(track.extensionConnectionId)) {
             const auto id = track.extensionConnectionId.toStdString();
             if (isHeld(id, "connection")) setMember(body, "connection", stringValue(id));
         }
@@ -1194,6 +1212,14 @@ void QueueSession::bindCore(DomainCoordinator &owner)
     });
 }
 
+void QueueSession::serviceRoutingChanged()
+{
+    m_hydratedSnapshots.clear();
+    m_hydratedSnapshotRevision.reset();
+    if (!m_core || !m_restored || (!m_coreSnapshots.isEmpty() && !hasCoreSavedQueues(m_coreSnapshots))) return;
+    scheduleCoreSnapshotRefresh();
+}
+
 void QueueSession::scheduleCoreSnapshotRefresh()
 {
     if (!m_core || !m_restored || m_coreSnapshotRefreshPending) return;
@@ -1334,6 +1360,24 @@ void QueueSession::finishExtensionEnqueue(const CoreCommandOutcome *outcome, boo
             else tracks.append(std::move(track));
         }
         if (!tracks.isEmpty() || !placements.isEmpty()) {
+            const auto routing = m_serviceRouting ? m_serviceRouting() : ServiceRoutingTable::empty();
+            if (m_core) {
+                if (const auto core = CoreStore::open(m_core->ratingCorePath())) {
+                    for (Track &track : tracks) hydrateListingIdentity(*core, *routing, track);
+                    for (auto &[place, track] : placements) hydrateListingIdentity(*core, *routing, track);
+                }
+            }
+            if (m_extensionTrackHydrator) {
+                if (!tracks.isEmpty()) m_extensionTrackHydrator(tracks);
+                if (!placements.isEmpty()) {
+                    QVector<Track> placedTracks;
+                    placedTracks.reserve(placements.size());
+                    for (const auto &[place, track] : placements) placedTracks.append(track);
+                    m_extensionTrackHydrator(placedTracks);
+                    for (qsizetype i = 0; i < placements.size() && i < placedTracks.size(); ++i)
+                        placements[i].second = std::move(placedTracks[i]);
+                }
+            }
             const bool matchesCommittedBase = !m_deferredQueueSave && !m_coreSaveFailed
                 && QString::fromStdString(outcome->committedQueueKey) == m_queueId
                 && m_queueSourceKind == QStringLiteral("queue")
@@ -1544,7 +1588,7 @@ void QueueSession::loadQueueState()
     for (const QJsonValue &value : trackValues) {
         Track track = trackFromJson(value.toObject());
         if (!track.path.isEmpty()) {
-            const Track refreshed = isExtensionMedia(track.path) ? Track{} : m_database.trackForPath(track.path);
+            const Track refreshed = track.hasServiceSource() ? Track{} : m_database.trackForPath(track.path);
             if (!refreshed.path.isEmpty()) {
                 track = refreshed;
             }
@@ -1652,7 +1696,10 @@ QJsonObject QueueSession::queueSnapshotObject(const QString &name, const QString
 
 QJsonObject QueueSession::loadQueueSnapshotsRoot() const
 {
-    if (!m_legacyPlaylists) return m_coreSnapshots;
+    if (!m_legacyPlaylists) {
+        if (m_coreSnapshotRefreshPending) const_cast<QueueSession *>(this)->refreshCoreSnapshots();
+        return m_coreSnapshots;
+    }
     return QJsonDocument::fromJson(m_state.setting(QStringLiteral("queue.snapshots")).toUtf8()).object();
 }
 
@@ -2111,7 +2158,8 @@ bool QueueSession::applyTracksToBackingPlaylist(const QVector<Track> &targetTrac
         }
 
         if (!newTracks.isEmpty()) {
-            auto inputs = playlistMirrorInputs(newTracks, m_core->ratingCorePath());
+            const auto routing = m_serviceRouting ? m_serviceRouting() : nullptr;
+            auto inputs = playlistMirrorInputs(newTracks, m_core->ratingCorePath(), routing.get());
             if (!inputs.empty()) {
                 const auto admitted = m_core->submit(this,
                     {newQueueIdentity().toStdString(),
@@ -2206,7 +2254,8 @@ bool QueueSession::forkQueueAsNewPlaylist(const QString &name, const QVector<Tra
         return false;
     }
     if (m_core) {
-        auto inputs = playlistMirrorInputs(tracks, m_core->ratingCorePath());
+        const auto routing = m_serviceRouting ? m_serviceRouting() : nullptr;
+        auto inputs = playlistMirrorInputs(tracks, m_core->ratingCorePath(), routing.get());
         if (inputs.empty()) return false;
         return submitCore({newQueueIdentity().toStdString(),
                            PlaylistCommand{CreatePlaylist{trimmed.toStdString(), {}, "manual", "private",
@@ -2278,7 +2327,8 @@ void QueueSession::prepareQueueForTrackAddition(const QVector<Track> &tracks)
         if (m_core) {
             if (m_suppressPlaylistMirror || m_queueSourcePlaylistCoreId.isEmpty()) return;
             AppendPlaylistOccurrences append{m_queueSourcePlaylistCoreId.toStdString(),
-                playlistMirrorInputs(tracks, m_core->ratingCorePath())};
+                playlistMirrorInputs(tracks, m_core->ratingCorePath(),
+                    m_serviceRouting ? m_serviceRouting().get() : nullptr)};
             if (!append.occurrences.empty()) {
                 m_playlistRevisions.push_back({QStringLiteral("Live mirror %1").arg(QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss"))), m_basePlaylistTracks});
                 if (m_playlistRevisions.size() > 32) m_playlistRevisions.removeFirst();

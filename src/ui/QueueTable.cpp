@@ -500,13 +500,17 @@ public:
         for (int row = 0; row < tracks.size(); ++row) {
             const Track &t = tracks.at(row);
             bool match = !mediaPath.isEmpty() && t.path == mediaPath;
-            if (!match && (!refKey.isEmpty() || !albumKey.isEmpty())) {
+            if (!match && t.hasServiceSource()) {
                 const auto route = m_serviceRouting ? m_serviceRouting->routeTrack(t) : ServiceRouteResult{};
-                const auto conn = m_serviceRouting ? m_serviceRouting->artworkConnection(route) : t.extensionConnectionId;
-                const auto ref = MediaRef::fromUri(t.path);
-                const auto ext = m_serviceRouting ? route.extensionId : ref ? ref->extensionId : QString{};
-                match = (!refKey.isEmpty() && ExtensionCoverRegistry::refKey(ext, t.extensionArtworkRef, conn) == refKey)
-                    || (!albumKey.isEmpty() && ExtensionCoverRegistry::albumKey(ext, t.extensionAlbumKey, conn) == albumKey);
+                if (!mediaPath.isEmpty() && !route.uri.isEmpty() && route.uri == mediaPath) {
+                    match = true;
+                } else if (!refKey.isEmpty() || !albumKey.isEmpty()) {
+                    const auto conn = m_serviceRouting ? m_serviceRouting->artworkConnection(route) : t.extensionConnectionId;
+                    const auto ref = MediaRef::fromUri(t.path);
+                    const auto ext = m_serviceRouting ? route.extensionId : ref ? ref->extensionId : QString{};
+                    match = (!refKey.isEmpty() && ExtensionCoverRegistry::refKey(ext, t.extensionArtworkRef, conn) == refKey)
+                        || (!albumKey.isEmpty() && ExtensionCoverRegistry::albumKey(ext, t.extensionAlbumKey, conn) == albumKey);
+                }
             }
             if (match) {
                 const QModelIndex idx = index(row, kCoverColumn);
@@ -561,7 +565,10 @@ public:
         const bool routeRole = role == Qt::ToolTipRole || role == Qt::ForegroundRole
             || role == Qt::DisplayRole || role == TrackTableRoles::MutedTextRole;
         const auto route = m_serviceRouting && routeRole && track.hasServiceSource()
-            ? m_serviceRouting->routeTrack(track) : ServiceRouteResult{ServiceRouteResult::Status::Routed};
+            ? m_serviceRouting->routeTrack(track)
+            : ServiceRouteResult{.status = ServiceRouteResult::Status::Routed,
+                                 .extensionId = {}, .connectionId = {}, .service = {},
+                                 .uri = {}, .candidates = {}, .message = {}};
         const QString wait = m_serviceRouting && routeRole ? m_serviceRouting->playbackWaitReason(track, route) : QString{};
         const bool routeBlocked = route.status != ServiceRouteResult::Status::Routed || !wait.isEmpty();
         if (role == TrackTableRoles::MutedTextRole) return routeBlocked;
@@ -941,8 +948,21 @@ void QueueTable::setQueueStore(QueueStore *store)
         if (m_store == nullptr || row < 0 || row >= m_store->tracks().size()) return;
         const Track &track = m_store->tracks().at(row);
         if (!track.extensionArtworkRef.isEmpty()) {
-            if (const auto ref = MediaRef::fromUri(track.path)) {
-                m_missingArtTokens.remove(QStringLiteral("ext|") + ref->extensionId + QLatin1Char('|') + track.extensionArtworkRef);
+            QString extId;
+            QString connectionId = track.extensionConnectionId;
+            if (m_serviceRouting && track.hasServiceSource()) {
+                const auto route = m_serviceRouting->routeTrack(track);
+                if (route.status == ServiceRouteResult::Status::Routed) {
+                    extId = route.extensionId;
+                    connectionId = m_serviceRouting->artworkConnection(route);
+                }
+            }
+            if (extId.isEmpty()) {
+                if (const auto ref = MediaRef::fromUri(track.path)) extId = ref->extensionId;
+            }
+            if (!extId.isEmpty()) {
+                m_missingArtTokens.remove(QStringLiteral("ext|") + extId + QLatin1Char('|')
+                    + connectionId + QLatin1Char('|') + track.extensionArtworkRef);
             }
         }
     });
@@ -1071,19 +1091,20 @@ QPixmap QueueTable::coverForRow(int row, const Track &track)
         const auto route = m_serviceRouting ? m_serviceRouting->routeTrack(track)
             : ServiceRouteResult{.status = ServiceRouteResult::Status::Routed,
                                  .extensionId = ref ? ref->extensionId : QString{},
-                                 .connectionId = track.extensionConnectionId};
+                                 .connectionId = track.extensionConnectionId,
+                                 .service = {}, .uri = {}, .candidates = {}, .message = {}};
         if (route.status != ServiceRouteResult::Status::Routed) return {};
         const auto &extId = route.extensionId;
         const auto connectionId = m_serviceRouting ? m_serviceRouting->artworkConnection(route) : route.connectionId;
+        const QString mediaPath = !route.uri.isEmpty() ? route.uri : track.path;
         const QPixmap cached = ExtensionCoverRegistry::instance().lookup(
-            track.path, extId, track.extensionArtworkRef, track.extensionAlbumKey, connectionId);
+            mediaPath, extId, track.extensionArtworkRef, track.extensionAlbumKey, connectionId);
         if (!cached.isNull()) return cached;
         if (m_extensionArtworkFetcher && !extId.isEmpty() && !track.extensionArtworkRef.isEmpty()) {
             const QString fetchKey = QStringLiteral("ext|") + extId + QLatin1Char('|') + connectionId + QLatin1Char('|') + track.extensionArtworkRef;
             if (!m_pendingArtTokens.contains(fetchKey) && !m_missingArtTokens.contains(fetchKey)) {
                 m_pendingArtTokens.insert(fetchKey);
                 const QPointer<QueueTable> guard(this);
-                const QString mediaPath = track.path;
                 const QString artRef = track.extensionArtworkRef;
                 const QString albumKey = track.extensionAlbumKey;
                 m_extensionArtworkFetcher(track, [guard, fetchKey, mediaPath, extId, artRef, albumKey, connectionId](QImage img) {
@@ -1789,16 +1810,22 @@ void QueueTable::showQueueMenu(const QPoint &pos)
     }
     callbacks.setNeverRadio = [setFlagForTracks](bool on) { setFlagForTracks(QStringLiteral("never_radio"), on); };
     callbacks.setNoLearn = [setFlagForTracks](bool on) { setFlagForTracks(QStringLiteral("no_learn"), on); };
-    const bool isExtTrack = isExtensionMedia(track.path);
+    const bool isExtTrack = track.hasServiceSource();
     if (!isExtTrack) {
         callbacks.findInLibrary = [this, track]() { emit trackLibraryRequested(track); };
         callbacks.openContainingDirectory = [this, track]() { emit findFileRequested(track); };
     }
-    callbacks.copyPath = [actionTracks]() {
+    callbacks.copyPath = [actionTracks, routing = m_serviceRouting]() {
         QStringList lines;
         lines.reserve(actionTracks.size());
         for (const Track &t : actionTracks) {
-            if (const auto ref = MediaRef::fromUri(t.path)) {
+            std::optional<MediaRef> ref;
+            if (routing && t.hasServiceSource()) {
+                const auto route = routing->routeTrack(t, ServiceRoutingTable::TrackUse::ExtensionAction);
+                if (route.status == ServiceRouteResult::Status::Routed) ref = MediaRef::fromUri(route.uri);
+            }
+            if (!ref) ref = MediaRef::fromUri(t.path);
+            if (ref) {
                 if (ref->extensionId == QLatin1String("org.muzaiten.ytm") && !ref->item.isEmpty()) {
                     lines.append(QStringLiteral("https://music.youtube.com/watch?v=%1").arg(ref->item));
                     continue;
@@ -1818,7 +1845,14 @@ void QueueTable::showQueueMenu(const QPoint &pos)
 
     if (actionRows.size() == 1) {
         if (isExtTrack) {
-            if (const auto ref = MediaRef::fromUri(track.path); ref && !ref->extensionId.isEmpty()) {
+            QString routedExtId;
+            if (m_serviceRouting) {
+                const auto route = m_serviceRouting->routeTrack(track, ServiceRoutingTable::TrackUse::ExtensionAction);
+                if (route.status == ServiceRouteResult::Status::Routed) routedExtId = route.extensionId;
+            } else if (const auto ref = MediaRef::fromUri(track.path)) {
+                routedExtId = ref->extensionId;
+            }
+            if (!routedExtId.isEmpty()) {
                 const bool hasAlbum = !track.extensionAlbumKey.isEmpty();
                 const bool hasArtist = !track.extensionArtistKey.isEmpty();
                 if (hasAlbum || hasArtist) {

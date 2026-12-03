@@ -1280,8 +1280,9 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
     connect(m_playerBar, &PlayerBar::currentTrackContextMenuRequested, this, [this](QMenu &menu) {
         const Track current = m_player->currentTrack();
         if (current.path.isEmpty()) return;
-        if (isExtensionMedia(current.path)) {
-            if (const auto ref = MediaRef::fromUri(current.path); ref && !ref->extensionId.isEmpty()) {
+        if (current.hasServiceSource()) {
+            const auto route = m_core->serviceRouting()->routeTrack(current, ServiceRoutingTable::TrackUse::ExtensionAction);
+            if (route.status == ServiceRouteResult::Status::Routed && !route.extensionId.isEmpty()) {
                 if (!current.extensionAlbumKey.isEmpty()) {
                     menu.addAction(QStringLiteral("Go to album"), this,
                                    [this, current] {
@@ -3753,7 +3754,7 @@ void MainWindow::jumpToPlayingSong()
 
 void MainWindow::revealTrackInLibrary(const Track &track)
 {
-    if (isExtensionMedia(track.path)) {
+    if (track.hasServiceSource()) {
         statusBar()->showMessage(QStringLiteral("This track belongs to an extension and has no local library file"), 5000);
         return;
     }
@@ -4284,7 +4285,7 @@ void MainWindow::openQueuePlaylistDiffDialog()
                 ctx.baseTracks, ctx.liveTracks, dialog.currentDiff(), dialog.selectedHunkIds());
             QVector<Track> extToAdmit;
             for (const Track &t : target) {
-                if (isExtensionMedia(t.path) && (!t.localCatalogue || t.extensionListingId.isEmpty()))
+                if (t.hasServiceSource() && (!t.localCatalogue || t.extensionListingId.isEmpty()))
                     extToAdmit.push_back(t);
             }
             auto applyNow = [this](QVector<Track> readyTracks) {
@@ -4351,7 +4352,7 @@ void MainWindow::openQueuePlaylistDiffDialog()
             QVector<Track> tracks = ctx.liveTracks;
             QVector<Track> extToAdmit;
             for (const Track &t : tracks) {
-                if (isExtensionMedia(t.path) && (!t.localCatalogue || t.extensionListingId.isEmpty()))
+                if (t.hasServiceSource() && (!t.localCatalogue || t.extensionListingId.isEmpty()))
                     extToAdmit.push_back(t);
             }
             auto forkNow = [this, name](QVector<Track> readyTracks) {
@@ -4753,14 +4754,17 @@ void MainWindow::maybeAutoplayQueueTopUp()
     if (seedKey == m_autoplayLastSeedKey) return;
     m_autoplayLastSeedKey = seedKey;
 
-    if (const auto ref = MediaRef::fromUri(current.path)) {
-        const bool canRadio = std::ranges::any_of(m_extensions, [&](const ExtensionStatus &ext) {
-            return ext.id == ref->extensionId && extensionCanInvokeActions(ext.state)
-                && ext.granted.contains(QStringLiteral("radio"));
-        });
-        if (canRadio) {
-            m_autoplayTopUpInFlight = true;
-            startExtensionRadioFromTrackImpl(ref->extensionId, current, /*appendOnly=*/true);
+    if (current.hasServiceSource()) {
+        const auto route = m_core->serviceRouting()->routeTrack(current, ServiceRoutingTable::TrackUse::ExtensionAction);
+        if (route.status == ServiceRouteResult::Status::Routed && !route.extensionId.isEmpty()) {
+            const bool canRadio = std::ranges::any_of(m_extensions, [&](const ExtensionStatus &ext) {
+                return ext.id == route.extensionId && extensionCanInvokeActions(ext.state)
+                    && ext.granted.contains(QStringLiteral("radio"));
+            });
+            if (canRadio) {
+                m_autoplayTopUpInFlight = true;
+                startExtensionRadioFromTrackImpl(route.extensionId, current, /*appendOnly=*/true);
+            }
         }
         return;
     }
@@ -5592,7 +5596,7 @@ void MainWindow::configureSourceDirectories()
 
 void MainWindow::findTrackFile(const Track &track)
 {
-    if (isExtensionMedia(track.path)) {
+    if (track.hasServiceSource()) {
         statusBar()->showMessage(QStringLiteral("This track belongs to an extension and has no local library file"), 5000);
         return;
     }
@@ -7054,7 +7058,7 @@ void MainWindow::appendAndPlayTrack(const Track &track)
         readLibraryFileForPlayback(false);
         return;
     }
-    if (m_libraryReader->readsLocalCatalogue() && !isExtensionMedia(track.path) && !track.mpdCatalogue) {
+    if (m_libraryReader->readsLocalCatalogue() && !track.hasServiceSource() && !track.mpdCatalogue) {
         if (m_librarySourcesChanging) {
             statusBar()->showMessage(QStringLiteral("Library sources are updating; try again"), 5000);
             return;
@@ -7292,7 +7296,7 @@ void MainWindow::startArtistRadio(const QString &artist)
 void MainWindow::applyTrackFlag(const Track &track, const QString &flag, bool on)
 {
     if (track.path.isEmpty()) return;
-    if (isExtensionMedia(track.path) && m_core->environment().selectedHistory
+    if (track.hasServiceSource() && m_core->environment().selectedHistory
         && (!track.localCatalogue || track.localCatalogue->observedRecording.isEmpty())) {
         m_core->admitExtensionTracks(this, {track},
             [this, receiver = QPointer(this), flag, on](AppCore::LocalFileAdmissionResult admitted) {
@@ -7656,7 +7660,7 @@ void MainWindow::updatePlaybackPosition()
 void MainWindow::updateCurrentAlbumArt(bool keepShown)
 {
     const auto track = m_player->currentTrack();
-    if (isExtensionMedia(track.path)) {
+    if (track.hasServiceSource()) {
         updateServiceAlbumArt();
         return;
     }
@@ -7677,7 +7681,7 @@ void MainWindow::updateCurrentAlbumArt(bool keepShown)
 void MainWindow::updateServiceAlbumArt()
 {
     const auto &snapshot = m_core->snapshot();
-    if (!isExtensionMedia(snapshot.currentTrack.path)) return;
+    if (!snapshot.currentTrack.hasServiceSource()) return;
     const auto &offer = snapshot.playbackArtwork;
     const auto &occurrence = snapshot.currentTrack.queueOccurrenceId;
     if (occurrence == m_serviceArtOccurrence && offer.handle == m_serviceArtHandle) return;
@@ -7756,7 +7760,7 @@ void MainWindow::validatePlaylistTracks(const QVector<Track> &tracks, std::funct
     QVector<qsizetype> extIndices;
     QVector<Track> extTracks;
     for (qsizetype i = 0; i < tracks.size(); ++i) {
-        if (isExtensionMedia(tracks.at(i).path)) {
+        if (tracks.at(i).hasServiceSource()) {
             extIndices.push_back(i);
             extTracks.push_back(tracks.at(i));
         } else {
@@ -8561,7 +8565,7 @@ void MainWindow::validateCatalogueTracks(const QVector<Track> &tracks, std::func
         if (track.localFile || track.localCatalogue) {
             coreIndices.push_back(i);
             coreTracks.push_back(track);
-        } else if (!isExtensionMedia(track.path) && !track.mpdCatalogue) {
+        } else if (!track.hasServiceSource() && !track.mpdCatalogue) {
             rawIndices.push_back(i);
             rawPaths.push_back(track.path);
         }

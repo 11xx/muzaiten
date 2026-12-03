@@ -36,7 +36,7 @@ QString titleForTrack(const Track &track)
         return track.title.trimmed();
     }
     const auto path = TrackJson::publicPath(track.path);
-    if (path.isEmpty() || isExtensionMedia(path)) return {};
+    if (path.isEmpty() || track.hasServiceSource() || isExtensionMedia(path)) return {};
     return track.filename.trimmed().isEmpty() ? QFileInfo(path).fileName() : track.filename.trimmed();
 }
 
@@ -449,7 +449,7 @@ void MprisService::setTrack(const Track &track, MetadataBlob::FullMetadata captu
 {
     m_track = track;
     m_currentMeta = std::move(captured);
-    if (m_database != nullptr && !TrackJson::publicPath(track.path).isEmpty() && !isExtensionMedia(track.path)) {
+    if (m_database != nullptr && !TrackJson::publicPath(track.path).isEmpty() && !track.hasServiceSource()) {
         // The queue/album loaders build a light Track; pull the full scanned
         // record so the rich sections (audio, MusicBrainz, sort names, blob
         // tags) are actually populated for the now-playing track.
@@ -609,7 +609,8 @@ QVariantMap MprisService::buildMetadata(const Track &track) const
         map.insert(QStringLiteral("mpris:length"), msToUsec(track.durationMs > 0 ? track.durationMs : m_durationMs));
     }
     if (const auto path = TrackJson::publicPath(track.path); !path.isEmpty()) {
-        map.insert(QStringLiteral("xesam:url"), isExtensionMedia(path) ? path : QUrl::fromLocalFile(path).toString());
+        map.insert(QStringLiteral("xesam:url"),
+                   (track.hasServiceSource() || isExtensionMedia(path)) ? path : QUrl::fromLocalFile(path).toString());
     }
     const QString title = titleForTrack(track);
     if (!title.isEmpty()) {
@@ -765,9 +766,10 @@ QString MprisService::buildCurrentTrackJson(const Track &track) const
     QJsonObject file;
     const auto path = TrackJson::publicPath(track.path);
     if (!path.isEmpty()) {
+        const bool serviceTrack = track.hasServiceSource() || isExtensionMedia(path);
         insertString(file, QStringLiteral("path"), path);
-        insertString(file, QStringLiteral("url"), isExtensionMedia(path) ? path : QUrl::fromLocalFile(path).toString());
-        if (!isExtensionMedia(path)) {
+        insertString(file, QStringLiteral("url"), serviceTrack ? path : QUrl::fromLocalFile(path).toString());
+        if (!serviceTrack) {
             insertString(file, QStringLiteral("parent_dir"), track.parentDir);
             insertString(file, QStringLiteral("name"), track.filename);
         }

@@ -53,6 +53,13 @@ std::shared_ptr<const ServiceRoutingTable> ServiceRoutingTable::build(
             for (const QString &service : ext.services)
                 table->m_disabledByService[service].append(i);
         }
+        if (ext.valid && ext.enabled) {
+            for (const QString &service : ext.services)
+                table->m_actionEligibleByService[service].append(i);
+        } else if (ext.valid && !ext.enabled) {
+            for (const QString &service : ext.services)
+                table->m_actionDisabledByService[service].append(i);
+        }
     }
     for (auto it = preferredRoutes.constBegin(); it != preferredRoutes.constEnd(); ++it) {
         const QString service = it.key().trimmed();
@@ -74,7 +81,8 @@ std::optional<std::pair<QString, QString>> parseAccountInstance(const QString &i
 } // namespace
 
 ServiceRouteResult ServiceRoutingTable::routeToSpecificExtension(
-    const QString &extensionId, const QString &service, const QString &key, const QString &connectionId) const
+    const QString &extensionId, const QString &service, const QString &key, const QString &connectionId,
+    bool requirePlayback) const
 {
     const auto it = m_extensionIndex.constFind(extensionId);
     if (it == m_extensionIndex.cend()) {
@@ -82,7 +90,8 @@ ServiceRouteResult ServiceRoutingTable::routeToSpecificExtension(
                 QStringLiteral("Owning extension %1 is not installed.").arg(extensionId)};
     }
     const auto &ext = m_extensions.at(it.value());
-    if (ext.isEligibleForPlayback()) {
+    const bool eligible = requirePlayback ? ext.isEligibleForPlayback() : (ext.valid && ext.enabled);
+    if (eligible) {
         const QString uri = MediaRef{ext.id, key}.toUri();
         if (uri.isEmpty()) {
             return {ServiceRouteResult::Status::NoProvider, {}, {}, service, {}, {},
@@ -90,7 +99,8 @@ ServiceRouteResult ServiceRoutingTable::routeToSpecificExtension(
         }
         return {ServiceRouteResult::Status::Routed, ext.id, connectionId, service, uri, {}, {}};
     }
-    if (ext.isDisabledPlaybackProvider()) {
+    const bool disabled = requirePlayback ? ext.isDisabledPlaybackProvider() : (ext.valid && !ext.enabled);
+    if (disabled) {
         const QString displayName = ext.name.isEmpty() ? ext.id : ext.name;
         return {ServiceRouteResult::Status::ExtensionDisabled, ext.id, connectionId, service, {}, {ext.id},
                 QStringLiteral("Enable extension %1 to play this item.").arg(displayName)};
@@ -101,16 +111,23 @@ ServiceRouteResult ServiceRoutingTable::routeToSpecificExtension(
 
 ServiceRouteResult ServiceRoutingTable::routePublicListing(const QString &service, const QString &key) const
 {
+    return routePublicListingImpl(service, key, true);
+}
+
+ServiceRouteResult ServiceRoutingTable::routePublicListingImpl(
+    const QString &service, const QString &key, bool requirePlayback) const
+{
     if (service.isEmpty() || key.isEmpty()) {
         return {ServiceRouteResult::Status::NoProvider, {}, {}, service, {}, {},
                 QStringLiteral("Listing is missing a service or item key.")};
     }
 
-    const auto eligibleIt = m_eligibleByService.constFind(service);
-    if (eligibleIt != m_eligibleByService.cend() && !eligibleIt.value().isEmpty()) {
+    const auto &eligibleMap = requirePlayback ? m_eligibleByService : m_actionEligibleByService;
+    const auto eligibleIt = eligibleMap.constFind(service);
+    if (eligibleIt != eligibleMap.cend() && !eligibleIt.value().isEmpty()) {
         const auto &indices = eligibleIt.value();
         if (indices.size() == 1) {
-            return routeToSpecificExtension(m_extensions.at(indices.first()).id, service, key);
+            return routeToSpecificExtension(m_extensions.at(indices.first()).id, service, key, {}, requirePlayback);
         }
 
         // Multiple eligible providers: operator setting first, then unique primary declarer.
@@ -118,7 +135,7 @@ ServiceRouteResult ServiceRoutingTable::routePublicListing(const QString &servic
         if (!preferred.isEmpty()) {
             for (const qsizetype idx : indices) {
                 if (m_extensions.at(idx).id == preferred)
-                    return routeToSpecificExtension(preferred, service, key);
+                    return routeToSpecificExtension(preferred, service, key, {}, requirePlayback);
             }
         }
 
@@ -135,14 +152,15 @@ ServiceRouteResult ServiceRoutingTable::routePublicListing(const QString &servic
             }
         }
         if (primaryCount == 1)
-            return routeToSpecificExtension(primaryExt, service, key);
+            return routeToSpecificExtension(primaryExt, service, key, {}, requirePlayback);
 
         return {ServiceRouteResult::Status::Ambiguous, {}, {}, service, {}, candidates,
                 QStringLiteral("Several enabled extensions provide %1.").arg(service)};
     }
 
-    const auto disabledIt = m_disabledByService.constFind(service);
-    if (disabledIt != m_disabledByService.cend() && !disabledIt.value().isEmpty()) {
+    const auto &disabledMap = requirePlayback ? m_disabledByService : m_actionDisabledByService;
+    const auto disabledIt = disabledMap.constFind(service);
+    if (disabledIt != disabledMap.cend() && !disabledIt.value().isEmpty()) {
         const auto &indices = disabledIt.value();
         QStringList disabledIds;
         disabledIds.reserve(indices.size());
@@ -163,6 +181,13 @@ ServiceRouteResult ServiceRoutingTable::routePublicListing(const QString &servic
 ServiceRouteResult ServiceRoutingTable::routeAccountListing(
     const QString &service, const QString &key, const QString &owningExtensionId,
     const QString &owningAccountId, const QString &instance) const
+{
+    return routeAccountListingImpl(service, key, owningExtensionId, owningAccountId, instance, true);
+}
+
+ServiceRouteResult ServiceRoutingTable::routeAccountListingImpl(
+    const QString &service, const QString &key, const QString &owningExtensionId,
+    const QString &owningAccountId, const QString &instance, bool requirePlayback) const
 {
     if (key.isEmpty()) {
         return {ServiceRouteResult::Status::NoProvider, {}, {}, service, {}, {},
@@ -199,12 +224,14 @@ ServiceRouteResult ServiceRoutingTable::routeAccountListing(
                 QStringLiteral("Owning extension %1 is not installed.").arg(resolvedExt)};
     }
     const auto &ext = m_extensions.at(it.value());
-    if (ext.isDisabledPlaybackProvider()) {
+    const bool disabled = requirePlayback ? ext.isDisabledPlaybackProvider() : (ext.valid && !ext.enabled);
+    if (disabled) {
         const QString displayName = ext.name.isEmpty() ? ext.id : ext.name;
         return {ServiceRouteResult::Status::ExtensionDisabled, ext.id, resolvedAccount, service, {}, {ext.id},
                 QStringLiteral("Enable extension %1 to play this item.").arg(displayName)};
     }
-    if (!ext.isEligibleForPlayback()) {
+    const bool eligible = requirePlayback ? ext.isEligibleForPlayback() : (ext.valid && ext.enabled);
+    if (!eligible) {
         return {ServiceRouteResult::Status::NoProvider, {}, {}, service, {}, {},
                 QStringLiteral("Extension %1 does not provide media playback.").arg(ext.id)};
     }
@@ -224,7 +251,7 @@ ServiceRouteResult ServiceRoutingTable::routeAccountListing(
             return {ServiceRouteResult::Status::AccountNotSignedIn, ext.id, {}, service, {}, {ext.id},
                     QStringLiteral("Sign in to %1 to play this item.").arg(displayName)};
         }
-        return routeToSpecificExtension(ext.id, service, key, {});
+        return routeToSpecificExtension(ext.id, service, key, {}, requirePlayback);
     }
 
     if (m_connectionStorage == ConnectionStorage::Loading) {
@@ -245,7 +272,7 @@ ServiceRouteResult ServiceRoutingTable::routeAccountListing(
         return {ServiceRouteResult::Status::AccountNotSignedIn, ext.id, resolvedAccount, service, {}, {ext.id},
                 QStringLiteral("Sign in to the owning account in %1 to play this item.").arg(displayName)};
     }
-    return routeToSpecificExtension(ext.id, service, key, ext.activeConnectionId);
+    return routeToSpecificExtension(ext.id, service, key, ext.activeConnectionId, requirePlayback);
 }
 
 std::optional<QString> ServiceRoutingTable::connectionForAccountPin(const QString &extensionId, const QString &pin) const
@@ -264,51 +291,77 @@ std::optional<QString> ServiceRoutingTable::connectionForAccountPin(const QStrin
 ServiceRouteResult ServiceRoutingTable::routeTrack(const Track &track, TrackUse use) const
 {
     using Status = ServiceRouteResult::Status;
+    const bool requirePlayback = use == TrackUse::Playback;
     if (track.localFile) return {Status::Routed, {}, {}, {}, track.path, {}, {}};
     if (!track.extensionListingError.isEmpty())
         return {Status::NoProvider, {}, {}, {}, {}, {}, track.extensionListingError};
     auto ref = MediaRef::fromUri(track.path);
+    ServiceRouteResult route;
+    bool handledListing = false;
     if (track.extensionListing) {
         const auto &listing = *track.extensionListing;
-        if (!listing.accountScoped) return routePublicListing(listing.service, listing.key);
-        const bool legacyInstance = !listing.service.isEmpty()
-            && listing.instance == listing.service + QLatin1String("/media/recording/recording");
-        const bool legacy = (listing.ownerExtension.isEmpty() && listing.ownerAccount.isEmpty() && legacyInstance)
-            || (!listing.service.isEmpty() && listing.ownerExtension == listing.service
-                && listing.ownerAccount == QLatin1String("media") && (listing.instance.isEmpty() || legacyInstance));
-        if (!legacy || track.extensionConnectionId.isEmpty()) {
-            return routeAccountListing(listing.service, listing.key, listing.ownerExtension,
-                                       listing.ownerAccount, listing.instance);
-        }
-        ref = MediaRef{listing.service, listing.key};
-    }
-    if (!ref) return {Status::Routed, {}, {}, {}, track.path, {}, {}};
-    const auto ext = extension(ref->extensionId);
-    const auto service = ext ? ext->primaryService() : QString{};
-    auto route = routeToSpecificExtension(ref->extensionId, service, ref->item);
-    if (use == TrackUse::ExtensionAction && ext && ext->valid && ext->enabled) {
-        const auto uri = ref->toUri();
-        if (!uri.isEmpty()) route = {Status::Routed, ext->id, {}, service, uri, {}, {}};
-    }
-    if (route.status != Status::Routed || track.extensionConnectionId.isEmpty()) return route;
-    if (m_connectionStorage == ConnectionStorage::Loading)
-        return {Status::ConnectionsLoading, ref->extensionId, {}, service, {}, {},
-                QStringLiteral("Waiting for accounts to load")};
-    if (m_connectionStorage == ConnectionStorage::Unavailable)
-        return {Status::NoProvider, ref->extensionId, {}, service, {}, {},
-                QStringLiteral("Extension account storage is unavailable.")};
-    if (ext && ext->usesConnections) {
-        if (const auto active = connectionForAccountPin(ref->extensionId, track.extensionConnectionId)) {
-            route.connectionId = *active;
-            return route;
+        if (!listing.accountScoped) {
+            route = routePublicListingImpl(listing.service, listing.key, requirePlayback);
+            handledListing = true;
+        } else {
+            const bool legacyInstance = !listing.service.isEmpty()
+                && listing.instance == listing.service + QLatin1String("/media/recording/recording");
+            const bool legacy = (listing.ownerExtension.isEmpty() && listing.ownerAccount.isEmpty() && legacyInstance)
+                || (!listing.service.isEmpty() && listing.ownerExtension == listing.service
+                    && listing.ownerAccount == QLatin1String("media") && (listing.instance.isEmpty() || legacyInstance));
+            if (!legacy || track.extensionConnectionId.isEmpty()) {
+                route = routeAccountListingImpl(listing.service, listing.key, listing.ownerExtension,
+                                                listing.ownerAccount, listing.instance, requirePlayback);
+                handledListing = true;
+            } else {
+                ref = MediaRef{listing.service, listing.key};
+            }
         }
     }
-    return {Status::AccountNotSignedIn, ref->extensionId, {}, service, {}, {},
-            QStringLiteral("Sign in to the owning account to play this item.")};
+    if (!handledListing) {
+        if (!ref) return {Status::Routed, {}, {}, {}, track.path, {}, {}};
+        const auto ext = extension(ref->extensionId);
+        const auto service = ext ? ext->primaryService() : QString{};
+        route = routeToSpecificExtension(ref->extensionId, service, ref->item, {}, requirePlayback);
+        if (route.status == Status::Routed && !track.extensionConnectionId.isEmpty()) {
+            if (m_connectionStorage == ConnectionStorage::Loading)
+                return {Status::ConnectionsLoading, ref->extensionId, {}, service, {}, {},
+                        QStringLiteral("Waiting for accounts to load")};
+            if (m_connectionStorage == ConnectionStorage::Unavailable)
+                return {Status::NoProvider, ref->extensionId, {}, service, {}, {},
+                        QStringLiteral("Extension account storage is unavailable.")};
+            if (ext && ext->usesConnections) {
+                if (const auto active = connectionForAccountPin(ref->extensionId, track.extensionConnectionId)) {
+                    route.connectionId = *active;
+                    return route;
+                }
+            }
+            return {Status::AccountNotSignedIn, ref->extensionId, {}, service, {}, {},
+                    QStringLiteral("Sign in to the owning account to play this item.")};
+        }
+    }
+    if (route.status == Status::Routed && requirePlayback) {
+        if (const auto ext = extension(route.extensionId);
+            ext && ext->usesConnections && ext->activeConnectionId.isEmpty()) {
+            if (m_connectionStorage == ConnectionStorage::Loading) {
+                return {Status::ConnectionsLoading, ext->id, {}, route.service, {}, {ext->id},
+                        QStringLiteral("Waiting for accounts to load")};
+            }
+            if (m_connectionStorage == ConnectionStorage::Unavailable) {
+                return {Status::NoProvider, ext->id, {}, route.service, {}, {ext->id},
+                        QStringLiteral("Extension account storage is unavailable.")};
+            }
+            const QString displayName = ext->name.isEmpty() ? ext->id : ext->name;
+            return {Status::AccountNotSignedIn, ext->id, {}, route.service, {}, {ext->id},
+                    QStringLiteral("Sign in to %1 to play this item.").arg(displayName)};
+        }
+    }
+    return route;
 }
 
 QString ServiceRoutingTable::playbackWaitReason(const Track &track, const ServiceRouteResult &route) const
 {
+    Q_UNUSED(track);
     if (route.status == ServiceRouteResult::Status::ConnectionsLoading) return route.message;
     if (route.status != ServiceRouteResult::Status::Routed) return {};
     const auto it = m_extensionIndex.constFind(route.extensionId);
@@ -316,9 +369,6 @@ QString ServiceRoutingTable::playbackWaitReason(const Track &track, const Servic
     const auto &ext = m_extensions.at(it.value());
     if (m_connectionStorage == ConnectionStorage::Loading && (ext.reportsPlayback || ext.usesConnections))
         return QStringLiteral("Waiting for accounts to load");
-    if (m_connectionStorage == ConnectionStorage::Loaded && ext.usesConnections && ext.activeConnectionId.isEmpty()
-        && track.extensionListing && !track.extensionListing->accountScoped)
-        return QStringLiteral("Waiting for an extension connection");
     return {};
 }
 

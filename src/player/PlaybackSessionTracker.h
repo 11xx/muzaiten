@@ -18,7 +18,8 @@ public:
     void gapless(const Track &track, const PlayableSource &source, quint64 sessionGeneration = 0);
     void recordResolveFailed(const Track &track, const QString &errorCode, const MediaRendition &requestedRendition,
                              const QString &connectionId, qint64 connectionGeneration,
-                             bool userInitiated, quint64 sessionGeneration = 0);
+                             bool userInitiated, quint64 sessionGeneration = 0,
+                             const QString &mediaPath = {});
     // Keep the logical session alive across output profile/sink switches or
     // in-place lease revalidation without resetting rendered progress or
     // emitting spurious seeks.
@@ -34,7 +35,7 @@ public:
     bool hasSession() const { return m_staged && !m_admitting; }
     bool isAdmitting() const { return m_admitting; }
     QString currentSessionId() const { return m_started && !m_admitting ? m_event.sessionId : QString(); }
-    std::optional<PlaybackReportScope> admittedReportScope(const Track &track) const;
+    std::optional<PlaybackReportScope> admittedReportScope(const Track &track, const QString &routedPath = {}) const;
     bool attachListenId(const QString &sessionId, const QString &listenId);
     void stateChanged(PlaybackBackend::State state);
     void sample(qint64 positionMs);
@@ -47,6 +48,7 @@ private:
     void emitEvent(PlaybackSessionEvent::Kind kind);
     void applySource(const PlayableSource &source);
     PlaybackSessionEvent m_event;
+    QString m_stagedTrackPath;
     std::optional<QString> m_admittedConnection;
     PlaybackBackend::State m_state = PlaybackBackend::State::Stopped;
     QElapsedTimer m_clock;

@@ -4,6 +4,7 @@
 #include "domain/CoreStore.h"
 #include "domain/DomainCommands.h"
 #include "extensions/ExtensionTypes.h"
+#include "extensions/ServiceRouting.h"
 
 #include <QByteArray>
 #include <QJsonArray>
@@ -14,6 +15,7 @@
 
 #include <expected>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -79,7 +81,8 @@ std::expected<ReadResponse, QString> executeRead(const muzaiten::domain::CorePat
                                                  ReadPosition position,
                                                  bool allowFileLocators,
                                                  const QVector<Track> &liveQueueFallback,
-                                                 const std::function<bool()> &cancelled);
+                                                 const std::function<bool()> &cancelled,
+                                                 std::shared_ptr<const ServiceRoutingTable> routing = {});
 
 std::expected<ParsedCommand, QString> parseCommandRequest(const QString &extensionId,
                                                           const QString &connectionId,

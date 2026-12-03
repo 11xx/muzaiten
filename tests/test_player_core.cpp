@@ -294,6 +294,8 @@ private slots:
     void mergeExtensionTrackMetadataBackfillsDatesArtAndRatingsInPlace();
     void startResolvedTrackBackfillSurvivesQueueDetachAndSnapshotRelease();
     void freshServiceLikeStateReplacesExisting();
+    void serviceDeferralCancellationAndNoEarlyMutation();
+    void publicListingDuplicateMetadataAndArtworkPreservation();
 
 private:
     // A natural end as the backend reports it: the preloaded row takes over
@@ -4251,6 +4253,311 @@ void PlayerCoreTest::freshServiceLikeStateReplacesExisting()
     QCOMPARE(rowsSpy.count(), 1);
     QVERIFY(rowsSpy.at(0).at(0).value<QVector<int>>().contains(freshPinRow));
     QCOMPARE(backfillSpy.count(), 1);
+}
+
+void PlayerCoreTest::serviceDeferralCancellationAndNoEarlyMutation()
+{
+    class RouteTestResolver final : public MediaResolver {
+    public:
+        struct Pending {
+            Async::RequestId id;
+            Track track;
+            Done done;
+        };
+        QHash<QString, ServiceRouteResult> routesByPath;
+        QHash<QString, QString> waitByPath;
+        QVector<Pending> pending;
+        bool asyncResolve = false;
+
+        std::optional<ServiceRouteResult> trackRoute(
+            const Track &track, ServiceRoutingTable::TrackUse = ServiceRoutingTable::TrackUse::Playback) const override
+        {
+            if (const auto it = routesByPath.constFind(track.path); it != routesByPath.cend())
+                return it.value();
+            return ServiceRouteResult{ServiceRouteResult::Status::Routed, QStringLiteral("ext.demo"),
+                                      QStringLiteral("conn-1"), QStringLiteral("svc"), track.path, {}, {}};
+        }
+        QString playbackWaitReason(const Track &track, const ServiceRouteResult &route) const override
+        {
+            if (route.status == ServiceRouteResult::Status::ConnectionsLoading) return route.message;
+            return waitByPath.value(track.path);
+        }
+        Async::RequestId resolve(const Track &track, ResolvePurpose, Done done) override
+        {
+            const auto id = ++m_next;
+            if (asyncResolve) {
+                pending.push_back({id, track, std::move(done)});
+                return id;
+            }
+            Async::Result<PlayableSource> res;
+            res.request = id;
+            res.status = Async::Status::Ok;
+            PlayableSource src;
+            src.url = QUrl(QStringLiteral("https://example.invalid/%1").arg(id));
+            src.local = false;
+            src.extensionId = QStringLiteral("ext.demo");
+            src.connectionId = QStringLiteral("conn-1");
+            src.mediaPath = track.path;
+            src.queueOccurrenceId = track.queueOccurrenceId;
+            res.value = std::move(src);
+            done(std::move(res));
+            return id;
+        }
+        void cancel(Async::RequestId) override {}
+
+    private:
+        Async::RequestId m_next = 0;
+    };
+
+    RouteTestResolver resolver;
+    m_core->setMediaResolver(&resolver);
+    const QScopeGuard clearResolver([this] { m_core->setMediaResolver(nullptr); });
+
+    const auto makeExt = [](const QString &item) {
+        Track t = makeTrack(MediaRef{QStringLiteral("ext.demo"), item}.toUri());
+        t.title = item;
+        return t;
+    };
+    const ServiceRouteResult loadingRoute{ServiceRouteResult::Status::ConnectionsLoading, QStringLiteral("ext.demo"),
+                                          {}, QStringLiteral("svc"), {}, {}, QStringLiteral("Waiting for accounts to load")};
+    const ServiceRouteResult blockedRoute{ServiceRouteResult::Status::AccountNotSignedIn, QStringLiteral("ext.demo"),
+                                          {}, QStringLiteral("svc"), {}, {}, QStringLiteral("Sign in required.")};
+
+    // (a) Non-current removeRows and undo cancel m_routeWait so later routing never hijacks playback.
+    {
+        const Track t0 = makeTrack(QStringLiteral("/local-0"));
+        const Track t1 = makeExt(QStringLiteral("loading-1"));
+        resolver.routesByPath.insert(t1.path, loadingRoute);
+        m_core->resetQueue({t0, t1}, 0, 1);
+        m_core->playAt(1, true, false, true);
+        QVERIFY(m_core->hasPendingServiceResolution());
+        m_core->removeRows({1});
+        QVERIFY(!m_core->hasPendingServiceResolution());
+        QVERIFY(m_core->undoQueueEdit());
+        QVERIFY(!m_core->hasPendingServiceResolution());
+        resolver.routesByPath.remove(t1.path);
+        m_core->serviceRoutingChanged();
+        QCOMPARE(m_backend->state(), PlaybackBackend::State::Stopped);
+        QCOMPARE(m_core->queueIndex(), 0);
+    }
+
+    // (b) Queue mutations that move the deferred row (insert before it, move it, clearKeepingCurrent) cancel m_routeWait.
+    {
+        const Track t0 = makeTrack(QStringLiteral("/local-a"));
+        const Track t1 = makeExt(QStringLiteral("loading-move"));
+        resolver.routesByPath.insert(t1.path, loadingRoute);
+        m_core->resetQueue({t0, t1}, 0, 1);
+        m_core->playAt(1, true, false, true);
+        QVERIFY(m_core->hasPendingServiceResolution());
+        m_core->insertTracksAt(0, {makeTrack(QStringLiteral("/inserted"))});
+        QVERIFY(!m_core->hasPendingServiceResolution());
+
+        m_core->resetQueue({t0, t1}, 0, 1);
+        m_core->playAt(1, true, false, true);
+        QVERIFY(m_core->hasPendingServiceResolution());
+        m_core->moveRows({1}, 0);
+        QVERIFY(!m_core->hasPendingServiceResolution());
+
+        m_core->resetQueue({t0, t1}, 0, 1);
+        m_core->playAt(1, true, false, true);
+        QVERIFY(m_core->hasPendingServiceResolution());
+        m_core->clearKeepingCurrent();
+        QVERIFY(!m_core->hasPendingServiceResolution());
+        resolver.routesByPath.remove(t1.path);
+    }
+
+    // (c) appendAndPlay onto an already-queued blocked row preserves playNextInsertIndex and cursor.
+    {
+        const Track t0 = makeTrack(QStringLiteral("/local-play"));
+        const Track t1 = makeExt(QStringLiteral("blocked-pn"));
+        const Track t2 = makeTrack(QStringLiteral("/local-after"));
+        resolver.routesByPath.insert(t1.path, blockedRoute);
+        m_core->resetQueue({t0, t1, t2}, 0, 2);
+        QCOMPARE(m_core->playNextInsertIndex(), 2);
+        QSignalSpy blockedSpy(m_core.get(), &PlayerCore::trackStartBlocked);
+        m_core->appendAndPlay(t1);
+        QCOMPARE(blockedSpy.count(), 1);
+        QCOMPARE(m_core->queueIndex(), 0);
+        QCOMPARE(m_core->playNextInsertIndex(), 2);
+        resolver.routesByPath.remove(t1.path);
+    }
+
+    // (d) previous() under Shuffle onto a blocked row checks route before emitting navigation or popping history.
+    {
+        const Track t0 = makeExt(QStringLiteral("blocked-prev"));
+        const Track t1 = makeTrack(QStringLiteral("/local-cur"));
+        m_core->setShuffleMode(ShuffleMode::Queue);
+        m_core->resetQueue({t0, t1}, 0, 1);
+        m_core->playAt(0, true, false, true);
+        m_core->playAt(1, true, false, true);
+        QCOMPARE(m_core->queueIndex(), 1);
+        resolver.routesByPath.insert(t0.path, blockedRoute);
+        QSignalSpy blockedSpy(m_core.get(), &PlayerCore::trackStartBlocked);
+        QSignalSpy navSpy(m_core.get(), &PlayerCore::aboutToNavigateWithoutRejecting);
+        m_core->previous();
+        m_core->previous();
+        QCOMPARE(blockedSpy.count(), 2);
+        QCOMPARE(navSpy.count(), 0);
+        QCOMPARE(m_core->queueIndex(), 1);
+        resolver.routesByPath.remove(t0.path);
+        m_core->setShuffleMode(ShuffleMode::Off);
+    }
+
+    // (e) Resumed deferred auto-next goes through applyAutoNext, preserving shuffle history and collapsing play-next.
+    {
+        const Track t0 = makeTrack(QStringLiteral("/shuf-0"));
+        const Track t1 = makeExt(QStringLiteral("shuf-loading-1"));
+        resolver.routesByPath.insert(t1.path, loadingRoute);
+        m_core->setShuffleMode(ShuffleMode::Queue);
+        m_core->resetQueue({t0, t1}, 0, 2);
+        m_core->playAt(0, true, false, false);
+        m_core->next();
+        QVERIFY(m_core->hasPendingServiceResolution());
+        QCOMPARE(m_core->queueIndex(), 0);
+        resolver.routesByPath.remove(t1.path);
+        m_core->serviceRoutingChanged();
+        QCOMPARE(m_core->queueIndex(), 1);
+        QCOMPARE(m_backend->state(), PlaybackBackend::State::Playing);
+        m_core->previous();
+        QCOMPARE(m_core->queueIndex(), 0);
+        m_core->setShuffleMode(ShuffleMode::Off);
+    }
+
+    // (f) Injected async resolve failure on route block (needs_sign_in) stops with trackStartBlocked,
+    //     does not record resolve_failed, and does not cascade-skip.
+    {
+        resolver.asyncResolve = true;
+        resolver.pending.clear();
+        const Track seed = makeTrack(QStringLiteral("/seed"));
+        const Track pick1 = makeExt(QStringLiteral("radio-1"));
+        const Track pick2 = makeTrack(QStringLiteral("/radio-fallback-2"));
+        int radioCalls = 0;
+        m_core->resetQueue({seed}, 0, 1);
+        m_core->setRadioProvider(
+            [&](int, const QSet<QString> &exclude) {
+                ++radioCalls;
+                if (!exclude.contains(pick1.path)) return QVector<Track>{pick1};
+                if (!exclude.contains(pick2.path)) return QVector<Track>{pick2};
+                return QVector<Track>{};
+            });
+        m_core->setRadioActive(true);
+        QVector<PlaybackSessionEvent> events;
+        connect(m_core.get(), &PlayerCore::playbackSessionEvent, this, [&](const PlaybackSessionEvent &ev) {
+            events.push_back(ev);
+        });
+        QSignalSpy blockedSpy(m_core.get(), &PlayerCore::trackStartBlocked);
+        QSignalSpy skippedSpy(m_core.get(), &PlayerCore::trackStartSkipped);
+        m_core->playAt(0, true, false, false);
+        m_core->next();
+        QCOMPARE(resolver.pending.size(), 1);
+        const int callsBeforeFail = radioCalls;
+
+        resolver.routesByPath.insert(pick1.path, blockedRoute);
+        auto req = std::move(resolver.pending.front());
+        resolver.pending.clear();
+        Async::Result<PlayableSource> fail;
+        fail.request = req.id;
+        fail.status = Async::Status::Failed;
+        fail.error = {QStringLiteral("needs_sign_in"), QStringLiteral("Sign in required.")};
+        req.done(std::move(fail));
+
+        QCOMPARE(blockedSpy.count(), 1);
+        QCOMPARE(skippedSpy.count(), 0);
+        QCOMPARE(radioCalls, callsBeforeFail);
+        QCOMPARE(m_core->queue().size(), 1);
+        QCOMPARE(m_backend->state(), PlaybackBackend::State::Stopped);
+        const bool anyResolveFailed = std::ranges::any_of(events, [](const PlaybackSessionEvent &ev) {
+            return ev.endReason == PlaybackSessionEvent::EndReason::ResolveFailed;
+        });
+        QVERIFY(!anyResolveFailed);
+        m_core->setRadioActive(false);
+        m_core->setRadioProvider({});
+    }
+}
+
+void PlayerCoreTest::publicListingDuplicateMetadataAndArtworkPreservation()
+{
+    class PublicRouteResolver final : public MediaResolver {
+    public:
+        QString nextDate;
+        QString nextArtRef;
+
+        std::optional<ServiceRouteResult> trackRoute(
+            const Track &track, ServiceRoutingTable::TrackUse = ServiceRoutingTable::TrackUse::Playback) const override
+        {
+            if (track.extensionListing && !track.extensionListing->accountScoped) {
+                return ServiceRouteResult{
+                    ServiceRouteResult::Status::Routed,
+                    QStringLiteral("ext.pub"),
+                    {}, // Public listings carry no account pin in route.connectionId.
+                    track.extensionListing->service,
+                    MediaRef{QStringLiteral("ext.pub"), track.extensionListing->key}.toUri(),
+                    {},
+                    {},
+                };
+            }
+            return ServiceRouteResult{ServiceRouteResult::Status::Routed, QStringLiteral("ext.pub"),
+                                      track.extensionConnectionId, QStringLiteral("svc"), track.path, {}, {}};
+        }
+        Async::RequestId resolve(const Track &track, ResolvePurpose, Done done) override
+        {
+            Async::Result<PlayableSource> res;
+            res.status = Async::Status::Ok;
+            PlayableSource src;
+            src.url = QUrl(QStringLiteral("https://example.invalid/pub"));
+            src.local = false;
+            src.extensionId = QStringLiteral("ext.pub");
+            src.connectionId = QStringLiteral("conn-A"); // Active connection on a connected extension.
+            src.mediaPath = MediaRef{QStringLiteral("ext.pub"), QStringLiteral("shared-key")}.toUri();
+            src.queueOccurrenceId = track.queueOccurrenceId;
+            src.artwork.ref = nextArtRef;
+            src.metadata.date = nextDate;
+            res.value = std::move(src);
+            done(std::move(res));
+            return 1;
+        }
+        void cancel(Async::RequestId) override {}
+    };
+
+    PublicRouteResolver resolver;
+    m_core->setMediaResolver(&resolver);
+    const QScopeGuard clearResolver([this] { m_core->setMediaResolver(nullptr); });
+
+    const TrackListingIdentity pubIdentity{
+        .service = QStringLiteral("svc"),
+        .key = QStringLiteral("shared-key"),
+        .ownerExtension = {},
+        .ownerAccount = {},
+        .instance = {},
+        .accountScoped = false,
+    };
+
+    Track row0;
+    row0.path = MediaRef{QStringLiteral("ext.pub"), QStringLiteral("shared-key")}.toUri();
+    row0.title = QStringLiteral("Public Song");
+    row0.extensionListing = pubIdentity;
+    row0.extensionArtworkRef = QStringLiteral("shared");
+
+    Track row1;
+    row1.path = QStringLiteral("queue-occurrence:hintless-dup");
+    row1.title = QStringLiteral("Public Song");
+    row1.extensionListing = pubIdentity;
+
+    m_core->resetQueue({row0, row1}, 0, 1);
+    resolver.nextDate = QStringLiteral("2026-05-01");
+    resolver.nextArtRef = QStringLiteral("green");
+    m_core->playAt(0, true, false, false);
+
+    // Row 0 keeps its existing queue artwork hint ("shared"), receives date backfill, and stays unpinned.
+    QCOMPARE(m_core->queue().at(0).date, QStringLiteral("2026-05-01"));
+    QCOMPARE(m_core->queue().at(0).extensionArtworkRef, QStringLiteral("shared"));
+    QVERIFY(m_core->queue().at(0).extensionConnectionId.isEmpty());
+
+    // Duplicate public row 1 (even with hintless queue-occurrence path on a connected extension)
+    // receives metadata + artwork backfill and stays unpinned.
+    QCOMPARE(m_core->queue().at(1).date, QStringLiteral("2026-05-01"));
+    QCOMPARE(m_core->queue().at(1).extensionArtworkRef, QStringLiteral("green"));
+    QVERIFY(m_core->queue().at(1).extensionConnectionId.isEmpty());
 }
 
 QTEST_GUILESS_MAIN(PlayerCoreTest)

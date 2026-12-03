@@ -187,8 +187,12 @@ void AppCore::recordSelectedListen(const Track &track, qint64 startedAt, const Q
                 ? m_player->activeSource().listingId : track.extensionListingId;
             if (const auto listing = held(activeListing, "listing"); !listing.empty()) {
                 setMember(source, "listing", stringValue(listing));
-                const QString activeConn = m_player && !m_player->activeSource().connectionId.isEmpty()
-                    ? m_player->activeSource().connectionId : track.extensionConnectionId;
+                QString activeConn = m_player ? m_player->activeSource().connectionId : QString{};
+                if (activeConn.isEmpty() && m_extensions) {
+                    const auto route = m_extensions->serviceRouting()->routeTrack(track);
+                    if (route.status == ServiceRouteResult::Status::Routed)
+                        activeConn = route.connectionId;
+                }
                 if (const auto connection = held(activeConn, "connection"); !connection.empty())
                     setMember(source, "connection", stringValue(connection));
             }
@@ -197,10 +201,20 @@ void AppCore::recordSelectedListen(const Track &track, qint64 startedAt, const Q
     }
     command.snapshot = QJsonDocument(ListenHistoryStore::trackSnapshot(track)).toJson(QJsonDocument::Compact);
     const auto id = QString::fromStdString(command.id);
-    if (const auto ref = MediaRef::fromUri(track.path); ref && m_player && m_extensions) {
+    if (m_player && m_extensions && track.hasServiceSource()) {
         if (const auto scope = m_player->admittedReportScope(track)) {
-            command.association.emplace(ref->extensionId.toStdString(), scope->sessionId.toStdString(),
-                command.recording, track.queueOccurrenceId.toStdString(), scope->connectionId.toStdString());
+            QString extId = m_player->activeSource().extensionId;
+            if (extId.isEmpty()) {
+                const auto route = m_extensions->serviceRouting()->routeTrack(track);
+                if (route.status == ServiceRouteResult::Status::Routed) extId = route.extensionId;
+            }
+            if (extId.isEmpty()) {
+                if (const auto ref = MediaRef::fromUri(track.path)) extId = ref->extensionId;
+            }
+            if (!extId.isEmpty()) {
+                command.association.emplace(extId.toStdString(), scope->sessionId.toStdString(),
+                    command.recording, track.queueOccurrenceId.toStdString(), scope->connectionId.toStdString());
+            }
         }
     }
     const bool staged = m_delivery->owe({id, startedAt, track}, owed, false) >= 0;

@@ -165,7 +165,8 @@ class MediaResolver {
 public:
     using Done = std::function<void(Async::Result<PlayableSource>)>;
     using CheckDone = std::function<void(Async::Result<LeaseCheckResult>)>;
-    using LeaseInvalidated = std::function<void(const QString &extensionId, const QString &leaseId, const QString &reason)>;
+    using LeaseInvalidated = std::function<void(const QString &extensionId, const QString &connectionId,
+                                                const QString &leaseId, const QString &reason)>;
 
     virtual ~MediaResolver() = default;
     virtual Async::RequestId resolve(const Track &track, ResolvePurpose purpose, Done done) = 0;
@@ -178,6 +179,7 @@ public:
     virtual std::optional<ServiceRouteResult> trackRoute(
         const Track &, ServiceRoutingTable::TrackUse = ServiceRoutingTable::TrackUse::Playback) const { return std::nullopt; }
     virtual QString playbackWaitReason(const Track &, const ServiceRouteResult &) const { return {}; }
+    virtual QString routedConnection(const ServiceRouteResult &route) const { return route.connectionId; }
     using AdmissionDone = std::function<void(bool, QString)>;
     virtual void cancel(Async::RequestId request) = 0;
     virtual bool requiresPlaybackAdmission(const Track &) const { return false; }

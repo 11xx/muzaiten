@@ -328,6 +328,8 @@ private:
         quint64 startGeneration = 0;
         quint64 queueRevision = 0;
         QSet<QString> excludePaths;
+        QString routedExtensionId;
+        QString routedConnectionId;
     };
     InjectedAdmission applyInjectedAutoNext(AutoNext next, bool userInitiated, bool recordHistory,
                                             bool endSessionAsSkipped, bool enterSkipCascade);
@@ -391,7 +393,8 @@ private:
     bool canOpenServiceSource(const QUrl &url) const;
     void recoverServiceSource(qint64 positionMs, bool playing);
     void withdrawPendingServiceSource();
-    void onLeaseInvalidated(const QString &extensionId, const QString &leaseId, const QString &reason);
+    void onLeaseInvalidated(const QString &extensionId, const QString &connectionId,
+                            const QString &leaseId, const QString &reason);
     qint64 nowMs() const;
     bool sourceUsable(const PlayableSource &source) const;
     void skipCurrentTrack(const QString &excludePath = {});
@@ -448,17 +451,28 @@ private:
         bool startPaused;
         bool stagedStart;
     };
-    bool blockServiceStart(const Track &track, ServiceStart start, ResolvePurpose purpose,
-                           bool explicitJump = false, bool userInitiated = false);
-    std::optional<ServiceStart> m_pendingServiceStart;
     struct RouteWait {
+        enum class Kind { PlayAt, PlayCurrent, AutoNext, StagedAutoNext, PreviousLinear, PreviousShuffle, NextLinear };
         QString occurrenceId;
+        int rowIndex = -1;
         ServiceStart start;
         ResolvePurpose purpose;
         bool explicitJump;
         bool userInitiated;
+        Kind kind = Kind::PlayAt;
+        bool endSessionAsSkipped = false;
     };
+    bool blockServiceStart(const Track &track, ServiceStart start, ResolvePurpose purpose,
+                           bool explicitJump = false, bool userInitiated = false,
+                           RouteWait::Kind kind = RouteWait::Kind::PlayAt,
+                           bool endSessionAsSkipped = false);
+    void cancelRouteWaitIfRowMovedOrRemoved();
+    std::optional<ServiceStart> m_pendingServiceStart;
     std::optional<RouteWait> m_routeWait;
+    QString m_activeResolveExtensionId;
+    QString m_activeResolveConnectionId;
+    QString m_preparedResolveExtensionId;
+    QString m_preparedResolveConnectionId;
     struct ServiceResume {
         qint64 position;
         bool playing;

@@ -13,6 +13,7 @@ struct ExtensionMediaHooks {
     Request request;
     std::function<ServiceRouteResult(const Track &, ServiceRoutingTable::TrackUse)> routeTrack;
     std::function<QString(const Track &, const ServiceRouteResult &)> playbackWaitReason;
+    std::function<QString(const ServiceRouteResult &)> routedConnection;
     std::function<void(Async::RequestId)> cancel;
     std::function<bool(const QString &extensionId)> hasLeaseGrant;
     std::function<bool(const QString &extensionId)> requiresConnection;
@@ -38,13 +39,15 @@ public:
     std::optional<ServiceRouteResult> trackRoute(const Track &track,
         ServiceRoutingTable::TrackUse use = ServiceRoutingTable::TrackUse::Playback) const override;
     QString playbackWaitReason(const Track &track, const ServiceRouteResult &route) const override;
+    QString routedConnection(const ServiceRouteResult &route) const override;
     bool requiresPlaybackAdmission(const Track &track) const override;
     void admitPlayback(const PlaybackSessionEvent &event, AdmissionDone done) override;
     bool sourceIsCurrent(const PlayableSource &source) const override;
     Async::RequestId checkLease(const MediaLease &lease, CheckDone done) override;
     void releaseLease(const MediaLease &lease) override;
     void setLeaseInvalidatedCallback(LeaseInvalidated callback) override;
-    void notifyLeaseInvalidated(const QString &extensionId, const QString &leaseId, const QString &reason);
+    void notifyLeaseInvalidated(const QString &extensionId, const QString &connectionId,
+                                const QString &leaseId, const QString &reason);
 private:
     ExtensionMediaHooks m_hooks;
     LeaseInvalidated m_invalidated;

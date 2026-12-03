@@ -12,7 +12,7 @@ Async::RequestId LocalMediaResolver::resolve(const Track &track, ResolvePurpose,
 {
     Async::Result<PlayableSource> result;
     result.request = ++m_nextRequest;
-    const QString path = isExtensionMedia(track.path) ? QString() : m_resolver ? m_resolver(track) : track.path;
+    const QString path = track.hasServiceSource() ? QString() : m_resolver ? m_resolver(track) : track.path;
     if (!path.isEmpty()) {
         result.status = Async::Status::Ok;
         PlayableSource source;

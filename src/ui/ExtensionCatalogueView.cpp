@@ -1185,7 +1185,20 @@ Track ExtensionCatalogueView::trackFromCatalogueItem(const Item &item) const
 {
     Track track;
     track.path = MediaRef{m_extension, item.source.ref.key}.toUri();
-    track.extensionConnectionId = m_session.connection.id;
+    if (item.source.reportedScope == ReportedScope::Public) {
+        if (!item.source.ref.service.isEmpty() && !item.source.ref.key.isEmpty()) {
+            track.extensionListing = TrackListingIdentity{
+                .service = item.source.ref.service,
+                .key = item.source.ref.key,
+                .ownerExtension = {},
+                .ownerAccount = {},
+                .instance = {},
+                .accountScoped = false,
+            };
+        }
+    } else {
+        track.extensionConnectionId = m_session.connection.id;
+    }
     track.title = itemTitle(item);
     track.artistName = credits(item);
     if (const auto *cr = std::get_if<QVector<Credit>>(&item.fields.credits)) {

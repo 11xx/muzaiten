@@ -4375,18 +4375,33 @@ void appendCurrentQueue(const Database &db, const AppendQueueOccurrences &edit, 
             occurrence = TypeId::mint("occurrence").format();
         auto value = checkedOccurrence(input.value, occurrence);
         checkQueueMedia(value);
+        bool boundPublicListing = false;
         if (const auto bound = textMember(value, "bound_to"); !bound.empty() && prefix(bound) == "listing") {
             if (!listingOwnedBy(db, edit.extension, edit.connection, bound))
                 fail(CoreErrorCode::Rejected, "scope_denied");
+            Query lst(db, R"(SELECT r.body FROM identity i JOIN entity e USING(rid) JOIN record r USING(rid)
+                WHERE i.public_id=?1 AND e.kind='listing')", bound);
+            if (lst.next()) {
+                const auto lstBody = decodeRecord(lst.bytes(0));
+                boundPublicListing = textMember(lstBody, "scope") == "public";
+            }
         }
-        if (const auto conn = textMember(value, "connection"); !conn.empty()) {
+        if (boundPublicListing) {
+            eraseMember(value, "connection");
+        } else if (const auto conn = textMember(value, "connection"); !conn.empty()) {
             Query heldConn(db, "SELECT 1 FROM identity i JOIN record r ON r.rid=i.rid "
                 "WHERE i.public_id=?1 AND r.kind='connection' LIMIT 1", conn);
             if (!heldConn.next()) eraseMember(value, "connection");
         }
+        Bytes privateHints = input.privateHints;
+        if (boundPublicListing && !privateHints.empty()) {
+            auto decodedHints = decodeRecord(privateHints);
+            eraseMember(decodedHints, "extension_connection");
+            privateHints = encodeRecord(decodedHints);
+        }
         const auto occRid = holdIdentity(db, occurrence);
         auto savedBody = saveOccurrence(db, row, occRid, value);
-        auto savedHints = saveQueueHints(db, occRid, input.privateHints);
+        auto savedHints = saveQueueHints(db, occRid, privateHints);
         outcome.committedQueueAppend.push_back({std::move(savedBody), -1, std::move(savedHints)});
         seen.insert(occurrence);
         all.insert(occurrence);

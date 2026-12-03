@@ -188,16 +188,21 @@ void TrackPropertiesDialog::rebuild()
         {QStringLiteral("Play count"), t.playCount > 0 ? QString::number(t.playCount) : QString()},
     }, textColor, labelColor);
 
-    if (isExtensionMedia(t.path)) {
+    if (t.hasServiceSource()) {
         const auto ref = MediaRef::fromUri(t.path);
+        const QString itemId = ref ? ref->item
+            : (t.extensionListing && !t.extensionListing->key.isEmpty() ? t.extensionListing->key : t.path);
+        const QString serviceLabel = !t.sourceAttribution.trimmed().isEmpty()
+            ? t.sourceAttribution.trimmed()
+            : (t.extensionListing && !t.extensionListing->service.isEmpty()
+                   ? t.extensionListing->service
+                   : (ref ? ref->extensionId : QStringLiteral("Extension")));
         const QString webUrl = (ref && ref->extensionId == QLatin1String("org.muzaiten.ytm") && !ref->item.isEmpty())
             ? QStringLiteral("https://music.youtube.com/watch?v=%1").arg(ref->item)
             : QString();
         html += section(QStringLiteral("Source"), {
-            {QStringLiteral("Service"), !t.sourceAttribution.trimmed().isEmpty()
-                 ? t.sourceAttribution.trimmed()
-                 : (ref ? ref->extensionId : QStringLiteral("Extension"))},
-            {QStringLiteral("Item ID"), ref ? ref->item : t.path},
+            {QStringLiteral("Service"), serviceLabel},
+            {QStringLiteral("Item ID"), itemId},
             {QStringLiteral("Web link"), webUrl},
         }, textColor, labelColor);
     } else {

@@ -144,13 +144,17 @@ public:
         for (int row = 0; row < m_tracks.size(); ++row) {
             const Track &t = m_tracks.at(row);
             bool match = !mediaPath.isEmpty() && t.path == mediaPath;
-            if (!match && (!refKey.isEmpty() || !albumKey.isEmpty())) {
+            if (!match && t.hasServiceSource()) {
                 const auto route = m_serviceRouting ? m_serviceRouting->routeTrack(t, ServiceRoutingTable::TrackUse::ExtensionAction) : ServiceRouteResult{};
-                const auto conn = m_serviceRouting ? m_serviceRouting->artworkConnection(route) : t.extensionConnectionId;
-                const auto ref = MediaRef::fromUri(t.path);
-                const auto ext = m_serviceRouting ? route.extensionId : ref ? ref->extensionId : QString{};
-                match = (!refKey.isEmpty() && ExtensionCoverRegistry::refKey(ext, t.extensionArtworkRef, conn) == refKey)
-                    || (!albumKey.isEmpty() && ExtensionCoverRegistry::albumKey(ext, t.extensionAlbumKey, conn) == albumKey);
+                if (!mediaPath.isEmpty() && !route.uri.isEmpty() && route.uri == mediaPath) {
+                    match = true;
+                } else if (!refKey.isEmpty() || !albumKey.isEmpty()) {
+                    const auto conn = m_serviceRouting ? m_serviceRouting->artworkConnection(route) : t.extensionConnectionId;
+                    const auto ref = MediaRef::fromUri(t.path);
+                    const auto ext = m_serviceRouting ? route.extensionId : ref ? ref->extensionId : QString{};
+                    match = (!refKey.isEmpty() && ExtensionCoverRegistry::refKey(ext, t.extensionArtworkRef, conn) == refKey)
+                        || (!albumKey.isEmpty() && ExtensionCoverRegistry::albumKey(ext, t.extensionAlbumKey, conn) == albumKey);
+                }
             }
             if (match) {
                 const QModelIndex idx = index(row, kCoverColumn);
@@ -900,19 +904,20 @@ QPixmap TrackTable::coverForRow(int row, const Track &track)
         const auto route = m_serviceRouting ? m_serviceRouting->routeTrack(track, ServiceRoutingTable::TrackUse::ExtensionAction)
             : ServiceRouteResult{.status = ServiceRouteResult::Status::Routed,
                                  .extensionId = ref ? ref->extensionId : QString{},
-                                 .connectionId = track.extensionConnectionId};
+                                 .connectionId = track.extensionConnectionId,
+                                 .service = {}, .uri = {}, .candidates = {}, .message = {}};
         if (route.status != ServiceRouteResult::Status::Routed) return {};
         const auto &extId = route.extensionId;
         const auto connectionId = m_serviceRouting ? m_serviceRouting->artworkConnection(route) : route.connectionId;
+        const QString mediaPath = !route.uri.isEmpty() ? route.uri : track.path;
         const QPixmap cached = ExtensionCoverRegistry::instance().lookup(
-            track.path, extId, track.extensionArtworkRef, track.extensionAlbumKey, connectionId);
+            mediaPath, extId, track.extensionArtworkRef, track.extensionAlbumKey, connectionId);
         if (!cached.isNull()) return cached;
         if (m_extensionArtworkFetcher && !extId.isEmpty() && !track.extensionArtworkRef.isEmpty()) {
             const QString fetchKey = QStringLiteral("ext|") + extId + QLatin1Char('|') + connectionId + QLatin1Char('|') + track.extensionArtworkRef;
             if (!m_pendingArtTokens.contains(fetchKey) && !m_missingArtTokens.contains(fetchKey)) {
                 m_pendingArtTokens.insert(fetchKey);
                 const QPointer<TrackTable> guard(this);
-                const QString mediaPath = track.path;
                 const QString artRef = track.extensionArtworkRef;
                 const QString albumKey = track.extensionAlbumKey;
                 m_extensionArtworkFetcher(track, [guard, fetchKey, mediaPath, extId, artRef, albumKey, connectionId](QImage img) {
