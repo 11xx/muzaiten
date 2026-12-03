@@ -564,7 +564,7 @@ class WireSession:
         if cred_scope is None:
             decl = self.credentials_by_id.get(cred_id)
             cred_scope = decl["scope"] if decl is not None else None
-        owner_key = scope[0] if (cred_scope == "account" and scope is not None) else None
+        owner_key = scope[0] if (scope is not None and (cred_scope == "account" or cred_scope is None)) else None
         self.observed_credential_revisions.setdefault((cred_id, owner_key), set()).add(revision)
 
     def _remember_tombstone(self, state: DirectionState, wire_id: int, reason: str) -> None:
@@ -1536,9 +1536,16 @@ class WireSession:
                     raise WireViolation("WIRE_INVALID_ERROR_DETAIL",
                                         f"{code} cannot name an account credential on an unscoped call",
                                         method=method_name)
-                owner_key = call.scope[0] if (cred_scope == "account" and call.scope is not None) else None
-                observed = self.observed_credential_revisions.get((cred, owner_key))
-                if observed is not None and rev not in observed:
+                if cred_scope == "account":
+                    observed = self.observed_credential_revisions.get((cred, call.scope[0])) if call.scope is not None else None
+                elif cred_scope is not None:
+                    observed = self.observed_credential_revisions.get((cred, None))
+                else:
+                    observed = set()
+                    if call.scope is not None:
+                        observed.update(self.observed_credential_revisions.get((cred, call.scope[0]), ()))
+                    observed.update(self.observed_credential_revisions.get((cred, None), ()))
+                if not observed or rev not in observed:
                     raise WireViolation("WIRE_INVALID_ERROR_DETAIL",
                                         f"{code} revision does not match a disclosed credential revision",
                                         method=method_name)

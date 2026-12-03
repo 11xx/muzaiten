@@ -1372,6 +1372,89 @@ class RunnerSelfTests(unittest.TestCase):
         finally:
             host.cleanup()
 
+    def test_fix_phantom_credential_revision(self) -> None:
+        scope_a1 = {"connection": "conn-0001", "generation": 1}
+        scope_b1 = {"connection": "conn-0002", "generation": 1}
+        scope_a2 = {"connection": "conn-0001", "generation": 2}
+        ref1 = {"service": "example", "item": "recording", "key": "trk-1"}
+
+        # 1. Undisclosed account and application revisions fail on both service RPC and catalogue.hydrate per-ref errors.
+        w = self._ready_session("connections", "catalogue", "catalogue.hydrate", "secrets")
+        w.feed_frame("extension_to_host", {"v": 2, "type": "request", "id": 1, "method": "connections.open", "deadline_ms": 4000, "params": {"account": "acct-a", "name": "A"}})
+        w.feed_frame("host_to_extension", {"v": 2, "type": "reply", "id": 1, "result": scope_a1})
+
+        req_id = 1
+        for cred, code in (
+            ("session-token", "credential_invalid"),
+            ("session-token", "credential_expired"),
+            ("app-api-key", "credential_invalid"),
+            ("app-api-key", "credential_expired"),
+        ):
+            with self.subTest(surface="service_rpc", cred=cred, code=code):
+                w.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": req_id, "method": "catalogue.page", "deadline_ms": 8000, "params": {**scope_a1, "destination": "discover"}})
+                with self.assertRaises(wire.WireViolation) as ctx:
+                    w.feed_frame("extension_to_host", {"v": 2, "type": "reply", "id": req_id, "error": {"code": code, "credential": cred, "revision": "never-disclosed"}})
+                self.assertEqual(ctx.exception.code, "WIRE_INVALID_ERROR_DETAIL")
+                req_id += 1
+
+            with self.subTest(surface="hydrate_per_ref", cred=cred, code=code):
+                w.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": req_id, "method": "catalogue.hydrate", "deadline_ms": 8000, "params": {**scope_a1, "refs": [ref1]}})
+                with self.assertRaises(wire.WireViolation) as ctx:
+                    w.feed_frame(
+                        "extension_to_host",
+                        {"v": 2, "type": "reply", "id": req_id, "result": {**scope_a1, "entries": [{"ref": ref1, "error": {"code": code, "credential": cred, "revision": "never-disclosed"}}]}},
+                    )
+                self.assertEqual(ctx.exception.code, "WIRE_INVALID_ERROR_DETAIL")
+                req_id += 1
+
+        # 2. Disclosing on A via secrets.get, secrets.put, and notify:credential.changed authorizes only that (credential, connection).
+        # Cross-connection reuse on B is rejected; legal A -> B -> A switch preserves A's disclosed revisions.
+        w_sw = self._ready_session("connections", "accounts", "catalogue", "catalogue.hydrate", "secrets")
+        w_sw.feed_frame("extension_to_host", {"v": 2, "type": "request", "id": 1, "method": "connections.open", "deadline_ms": 4000, "params": {"account": "acct-a", "name": "A"}})
+        w_sw.feed_frame("host_to_extension", {"v": 2, "type": "reply", "id": 1, "result": scope_a1})
+        w_sw.feed_frame("extension_to_host", {"v": 2, "type": "request", "id": 2, "method": "secrets.get", "deadline_ms": 4000, "params": {**scope_a1, "credential": "session-token"}})
+        w_sw.feed_frame("host_to_extension", {"v": 2, "type": "reply", "id": 2, "result": {**scope_a1, "value": "synthetic", "revision": "rA-get"}})
+        w_sw.feed_frame("extension_to_host", {"v": 2, "type": "request", "id": 3, "method": "secrets.put", "deadline_ms": 4000, "params": {**scope_a1, "credential": "session-token", "value": "synthetic-2"}})
+        w_sw.feed_frame("host_to_extension", {"v": 2, "type": "reply", "id": 3, "result": {**scope_a1, "revision": "rA-put"}})
+        w_sw.feed_frame("host_to_extension", {"v": 2, "type": "notify", "name": "credential.changed", "data": {**scope_a1, "credential": "session-token", "change": "updated", "revision": "rA-notify"}})
+
+        # Switch A -> B
+        w_sw.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 1, "method": "accounts.switch", "deadline_ms": 15000, "params": {**scope_a1, "account_id": "acct-b", "switch_id": "sw1"}})
+        w_sw.feed_frame("extension_to_host", {"v": 2, "type": "request", "id": 4, "method": "connections.open", "deadline_ms": 4000, "params": {"account": "acct-b", "name": "B", "switch_id": "sw1"}})
+        w_sw.feed_frame("host_to_extension", {"v": 2, "type": "reply", "id": 4, "result": scope_b1})
+        w_sw.feed_frame("extension_to_host", {"v": 2, "type": "reply", "id": 1, "result": {**scope_a1, "account_id": "acct-b", "switch_id": "sw1"}})
+
+        # B has no disclosed revision for session-token, so A's revision cannot be claimed on B.
+        w_sw.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 2, "method": "catalogue.page", "deadline_ms": 8000, "params": {**scope_b1, "destination": "discover"}})
+        with self.assertRaises(wire.WireViolation) as ctx:
+            w_sw.feed_frame("extension_to_host", {"v": 2, "type": "reply", "id": 2, "error": {"code": "credential_invalid", "credential": "session-token", "revision": "rA-get"}})
+        self.assertEqual(ctx.exception.code, "WIRE_INVALID_ERROR_DETAIL")
+
+        w_sw.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 3, "method": "catalogue.hydrate", "deadline_ms": 8000, "params": {**scope_b1, "refs": [ref1]}})
+        with self.assertRaises(wire.WireViolation) as ctx:
+            w_sw.feed_frame(
+                "extension_to_host",
+                {"v": 2, "type": "reply", "id": 3, "result": {**scope_b1, "entries": [{"ref": ref1, "error": {"code": "credential_invalid", "credential": "session-token", "revision": "rA-get"}}]}},
+            )
+        self.assertEqual(ctx.exception.code, "WIRE_INVALID_ERROR_DETAIL")
+
+        # Switch B -> A (same connection conn-0001, generation 2): A's disclosed revisions from all three sources remain valid.
+        w_sw.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 4, "method": "accounts.switch", "deadline_ms": 15000, "params": {**scope_b1, "account_id": "acct-a", "switch_id": "sw2"}})
+        w_sw.feed_frame("extension_to_host", {"v": 2, "type": "request", "id": 5, "method": "connections.open", "deadline_ms": 4000, "params": {"account": "acct-a", "name": "A", "switch_id": "sw2"}})
+        w_sw.feed_frame("host_to_extension", {"v": 2, "type": "reply", "id": 5, "result": scope_a2})
+        w_sw.feed_frame("extension_to_host", {"v": 2, "type": "reply", "id": 4, "result": {**scope_b1, "account_id": "acct-a", "switch_id": "sw2"}})
+
+        next_id = 5
+        for rev in ("rA-get", "rA-put", "rA-notify"):
+            w_sw.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": next_id, "method": "catalogue.page", "deadline_ms": 8000, "params": {**scope_a2, "destination": "discover"}})
+            w_sw.feed_frame("extension_to_host", {"v": 2, "type": "reply", "id": next_id, "error": {"code": "credential_invalid", "credential": "session-token", "revision": rev}})
+            next_id += 1
+        w_sw.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": next_id, "method": "catalogue.hydrate", "deadline_ms": 8000, "params": {**scope_a2, "refs": [ref1]}})
+        w_sw.feed_frame(
+            "extension_to_host",
+            {"v": 2, "type": "reply", "id": next_id, "result": {**scope_a2, "entries": [{"ref": ref1, "error": {"code": "credential_expired", "credential": "session-token", "revision": "rA-get"}}]}},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
