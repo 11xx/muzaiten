@@ -1,0 +1,2242 @@
+{
+  "capabilities": [
+    {
+      "events": [],
+      "mandatory_methods": [
+        "accounts.list",
+        "accounts.switch"
+      ],
+      "manifest_requirements": [],
+      "name": "accounts",
+      "notifications": [],
+      "optional_methods": [],
+      "optional_only": false,
+      "requires_capabilities": [
+        "connections"
+      ],
+      "requires_connections_when": "always",
+      "status": "active",
+      "summary": "List and switch provider accounts bound to the active connection."
+    },
+    {
+      "events": [],
+      "mandatory_methods": [
+        "actions.invoke"
+      ],
+      "manifest_requirements": [],
+      "name": "actions",
+      "notifications": [],
+      "optional_methods": [],
+      "optional_only": false,
+      "requires_capabilities": [],
+      "requires_connections_when": "never",
+      "status": "active",
+      "summary": "Invoke manifest-declared menu or catalogue actions."
+    },
+    {
+      "events": [],
+      "mandatory_methods": [
+        "auth.answer",
+        "auth.begin",
+        "auth.interaction"
+      ],
+      "manifest_requirements": [],
+      "name": "auth.interaction",
+      "notifications": [],
+      "optional_methods": [],
+      "optional_only": false,
+      "requires_capabilities": [
+        "connections"
+      ],
+      "requires_connections_when": "always",
+      "status": "active",
+      "summary": "Host-owned native sign-in prompts and loopback callbacks."
+    },
+    {
+      "events": [],
+      "mandatory_methods": [
+        "catalogue.detail",
+        "catalogue.page",
+        "catalogue.search"
+      ],
+      "manifest_requirements": [],
+      "name": "catalogue",
+      "notifications": [],
+      "optional_methods": [],
+      "optional_only": false,
+      "requires_capabilities": [
+        "connections"
+      ],
+      "requires_connections_when": "always",
+      "status": "active",
+      "summary": "Browse destinations, search, and inspect exact catalogue items."
+    },
+    {
+      "events": [],
+      "mandatory_methods": [
+        "catalogue.hydrate"
+      ],
+      "manifest_requirements": [],
+      "name": "catalogue.hydrate",
+      "notifications": [],
+      "optional_methods": [],
+      "optional_only": false,
+      "requires_capabilities": [
+        "catalogue",
+        "connections"
+      ],
+      "requires_connections_when": "always",
+      "status": "active",
+      "summary": "Hydrate bounded batches of exact service item references."
+    },
+    {
+      "events": [],
+      "mandatory_methods": [
+        "connections.open"
+      ],
+      "manifest_requirements": [],
+      "name": "connections",
+      "notifications": [
+        "connection.retired"
+      ],
+      "optional_methods": [],
+      "optional_only": false,
+      "requires_capabilities": [],
+      "requires_connections_when": "never",
+      "status": "active",
+      "summary": "Establish and retire host-issued connection and generation bindings."
+    },
+    {
+      "events": [],
+      "mandatory_methods": [
+        "track.feedback"
+      ],
+      "manifest_requirements": [
+        "feedback.values"
+      ],
+      "name": "feedback",
+      "notifications": [],
+      "optional_methods": [],
+      "optional_only": false,
+      "requires_capabilities": [],
+      "requires_connections_when": "never",
+      "status": "active",
+      "summary": "Submit declared track preference values (subset of like, dislike, clear)."
+    },
+    {
+      "events": [],
+      "mandatory_methods": [
+        "lease.check",
+        "lease.release"
+      ],
+      "manifest_requirements": [],
+      "name": "lease",
+      "notifications": [
+        "lease.invalidated"
+      ],
+      "optional_methods": [],
+      "optional_only": false,
+      "requires_capabilities": [
+        "media.resolve"
+      ],
+      "requires_connections_when": "never",
+      "status": "active",
+      "summary": "Process-scoped playback lease validation, release, and invalidation."
+    },
+    {
+      "events": [],
+      "mandatory_methods": [
+        "library.command"
+      ],
+      "manifest_requirements": [],
+      "name": "library.command",
+      "notifications": [],
+      "optional_methods": [],
+      "optional_only": false,
+      "requires_capabilities": [],
+      "requires_connections_when": "never",
+      "status": "active",
+      "summary": "Submit idempotent typed host library commands."
+    },
+    {
+      "events": [],
+      "mandatory_methods": [],
+      "manifest_requirements": [],
+      "name": "library.files",
+      "notifications": [],
+      "optional_methods": [],
+      "optional_only": true,
+      "requires_capabilities": [
+        "library.read"
+      ],
+      "requires_connections_when": "never",
+      "status": "active",
+      "summary": "Optional-only grant allowing local file locators in library.read source queries."
+    },
+    {
+      "events": [],
+      "mandatory_methods": [
+        "library.read"
+      ],
+      "manifest_requirements": [],
+      "name": "library.read",
+      "notifications": [],
+      "optional_methods": [],
+      "optional_only": false,
+      "requires_capabilities": [],
+      "requires_connections_when": "never",
+      "status": "active",
+      "summary": "Query typed host library sources, personal state, and queue occurrences."
+    },
+    {
+      "events": [],
+      "mandatory_methods": [
+        "media.resolve"
+      ],
+      "manifest_requirements": [],
+      "name": "media.resolve",
+      "notifications": [],
+      "optional_methods": [],
+      "optional_only": false,
+      "requires_capabilities": [],
+      "requires_connections_when": "never",
+      "status": "active",
+      "summary": "Resolve playable ephemeral handles, renditions, and metadata."
+    },
+    {
+      "events": [],
+      "mandatory_methods": [],
+      "manifest_requirements": [],
+      "name": "operations",
+      "notifications": [],
+      "optional_methods": [],
+      "optional_only": false,
+      "requires_capabilities": [],
+      "requires_connections_when": "never",
+      "status": "reserved",
+      "summary": "Reserved capability token; never advertised or granted."
+    },
+    {
+      "events": [
+        "playback.session"
+      ],
+      "mandatory_methods": [],
+      "manifest_requirements": [],
+      "name": "playback.report",
+      "notifications": [],
+      "optional_methods": [],
+      "optional_only": false,
+      "requires_capabilities": [],
+      "requires_connections_when": "never",
+      "status": "active",
+      "summary": "Receive durable playback.session events and send cumulative acks."
+    },
+    {
+      "events": [],
+      "mandatory_methods": [
+        "playlists.apply_diff",
+        "playlists.list",
+        "playlists.read"
+      ],
+      "manifest_requirements": [],
+      "name": "playlists.write",
+      "notifications": [],
+      "optional_methods": [],
+      "optional_only": false,
+      "requires_capabilities": [],
+      "requires_connections_when": "never",
+      "status": "active",
+      "summary": "List, read, and apply revision-checked diffs to provider playlists."
+    },
+    {
+      "events": [],
+      "mandatory_methods": [
+        "radio.next",
+        "radio.start"
+      ],
+      "manifest_requirements": [],
+      "name": "radio",
+      "notifications": [],
+      "optional_methods": [
+        "radio.tune"
+      ],
+      "optional_only": false,
+      "requires_capabilities": [],
+      "requires_connections_when": "never",
+      "status": "active",
+      "summary": "Start and paginate provider radio sessions with optional chip tuning."
+    },
+    {
+      "events": [],
+      "mandatory_methods": [
+        "resource.consumed",
+        "resource.fetch"
+      ],
+      "manifest_requirements": [],
+      "name": "resource.fetch",
+      "notifications": [],
+      "optional_methods": [],
+      "optional_only": false,
+      "requires_capabilities": [
+        "connections"
+      ],
+      "requires_connections_when": "always",
+      "status": "active",
+      "summary": "Stage and release verified PNG/JPEG artwork files under the cache root."
+    },
+    {
+      "events": [],
+      "mandatory_methods": [
+        "secrets.delete",
+        "secrets.get",
+        "secrets.put"
+      ],
+      "manifest_requirements": [
+        "credentials"
+      ],
+      "name": "secrets",
+      "notifications": [
+        "credential.changed"
+      ],
+      "optional_methods": [],
+      "optional_only": true,
+      "requires_capabilities": [],
+      "requires_connections_when": "account_credential_declared",
+      "status": "active",
+      "summary": "Optional-only grant for host-managed account, application, and service credentials."
+    },
+    {
+      "events": [],
+      "mandatory_methods": [],
+      "manifest_requirements": [],
+      "name": "ui.surface",
+      "notifications": [],
+      "optional_methods": [],
+      "optional_only": false,
+      "requires_capabilities": [],
+      "requires_connections_when": "never",
+      "status": "reserved",
+      "summary": "Reserved capability token; never advertised or granted."
+    },
+    {
+      "events": [],
+      "mandatory_methods": [],
+      "manifest_requirements": [],
+      "name": "work.status",
+      "notifications": [
+        "work.status"
+      ],
+      "optional_methods": [],
+      "optional_only": false,
+      "requires_capabilities": [
+        "connections"
+      ],
+      "requires_connections_when": "always",
+      "status": "active",
+      "summary": "Publish scoped background work counts and scheduled wake times."
+    }
+  ],
+  "error_groups": {
+    "common": [
+      "busy",
+      "canceled",
+      "capability_denied",
+      "invalid_request",
+      "timeout",
+      "unsupported"
+    ],
+    "scoped": [
+      "stale_connection"
+    ],
+    "service": [
+      "auth_expired",
+      "credential_expired",
+      "credential_invalid",
+      "degraded",
+      "offline",
+      "rate_limited",
+      "region_blocked"
+    ],
+    "store": [
+      "storage_busy",
+      "storage_damaged",
+      "storage_read_only",
+      "storage_unavailable",
+      "storage_unsupported"
+    ]
+  },
+  "errors": [
+    {
+      "code": "auth_expired",
+      "detail_schema": null,
+      "group": "service",
+      "host_behavior": "Invalidate affected account readiness and permits; prompt sign-in with that account pinned."
+    },
+    {
+      "code": "busy",
+      "detail_schema": null,
+      "group": "common",
+      "host_behavior": "Surface bounded contention with host-owned wording."
+    },
+    {
+      "code": "canceled",
+      "detail_schema": null,
+      "group": "common",
+      "host_behavior": "Terminate request once; keep local cancellation distinct from helper failures."
+    },
+    {
+      "code": "capability_denied",
+      "detail_schema": null,
+      "group": "common",
+      "host_behavior": "Refuse ungranted capability or feature with host-owned wording."
+    },
+    {
+      "code": "command_conflict",
+      "detail_schema": null,
+      "group": "domain",
+      "host_behavior": "Reject library.command when operation_id is reused with changed arguments."
+    },
+    {
+      "code": "connection_busy",
+      "detail_schema": null,
+      "group": "domain",
+      "host_behavior": "Hold or fail connection open/switch while a conflicting transition is active."
+    },
+    {
+      "code": "connection_removed",
+      "detail_schema": null,
+      "group": "domain",
+      "host_behavior": "Require fresh explicit user connect after explicit connection removal."
+    },
+    {
+      "code": "connection_unavailable",
+      "detail_schema": null,
+      "group": "domain",
+      "host_behavior": "Fail connection open when the host cannot establish a binding."
+    },
+    {
+      "code": "credential_expired",
+      "detail_schema": {
+        "fields": {
+          "credential": {
+            "required": true,
+            "type": "string"
+          },
+          "revision": {
+            "required": true,
+            "type": "string"
+          }
+        },
+        "optional_on_secrets_get": true
+      },
+      "group": "service",
+      "host_behavior": "Invalidate only the named credential revision and prompt refresh or re-entry; also returned by secrets.get when expires_at_ms blocks release."
+    },
+    {
+      "code": "credential_invalid",
+      "detail_schema": {
+        "fields": {
+          "credential": {
+            "required": true,
+            "type": "string"
+          },
+          "revision": {
+            "required": true,
+            "type": "string"
+          }
+        }
+      },
+      "group": "service",
+      "host_behavior": "Invalidate only the named credential revision that failed upstream validation."
+    },
+    {
+      "code": "degraded",
+      "detail_schema": null,
+      "group": "service",
+      "host_behavior": "Keep last good content, report service impairment, and require explicit retry."
+    },
+    {
+      "code": "interaction_busy",
+      "detail_schema": null,
+      "group": "domain",
+      "host_behavior": "Reject concurrent auth interaction exceeding active flow or ticket bounds."
+    },
+    {
+      "code": "interaction_unavailable",
+      "detail_schema": null,
+      "group": "domain",
+      "host_behavior": "End auth interaction when native prompts or flows are unavailable."
+    },
+    {
+      "code": "invalid_chip",
+      "detail_schema": null,
+      "group": "domain",
+      "host_behavior": "Reject an unrecognized or inapplicable radio tuner chip."
+    },
+    {
+      "code": "invalid_connection",
+      "detail_schema": null,
+      "group": "domain",
+      "host_behavior": "Reject malformed or disallowed connection parameters."
+    },
+    {
+      "code": "invalid_diff",
+      "detail_schema": null,
+      "group": "domain",
+      "host_behavior": "Reject malformed or unsupported playlist diff operations before any mutation."
+    },
+    {
+      "code": "invalid_interaction",
+      "detail_schema": null,
+      "group": "domain",
+      "host_behavior": "Reject malformed auth interaction form parameters."
+    },
+    {
+      "code": "invalid_library_request",
+      "detail_schema": null,
+      "group": "domain",
+      "host_behavior": "Reject malformed typed library read or command arguments."
+    },
+    {
+      "code": "invalid_request",
+      "detail_schema": null,
+      "group": "common",
+      "host_behavior": "Refuse syntactically or structurally invalid request parameters."
+    },
+    {
+      "code": "invalid_secret_request",
+      "detail_schema": null,
+      "group": "domain",
+      "host_behavior": "Reject undeclared credential, invalid value bounds, or unexpected request members."
+    },
+    {
+      "code": "lease_unavailable",
+      "detail_schema": null,
+      "group": "domain",
+      "host_behavior": "Treat lease as expired, revoked, or unavailable and re-resolve through playback policy."
+    },
+    {
+      "code": "offline",
+      "detail_schema": null,
+      "group": "service",
+      "host_behavior": "Show temporary connectivity loss, keep last good view, and allow explicit retry."
+    },
+    {
+      "code": "playlist_occurrence_unavailable",
+      "detail_schema": null,
+      "group": "domain",
+      "host_behavior": "Report that the addressed playlist occurrence or anchor is absent without mutating."
+    },
+    {
+      "code": "radio_unavailable",
+      "detail_schema": null,
+      "group": "domain",
+      "host_behavior": "Surface inability to start, continue, or tune the requested radio session."
+    },
+    {
+      "code": "rate_limited",
+      "detail_schema": {
+        "fields": {
+          "retry_after_ms": {
+            "max": 300000,
+            "min": 0,
+            "required": false,
+            "type": "integer"
+          }
+        }
+      },
+      "group": "service",
+      "host_behavior": "Surface temporary throttling and optionally consume bounded retry_after_ms hint."
+    },
+    {
+      "code": "read_only_playlist",
+      "detail_schema": null,
+      "group": "domain",
+      "host_behavior": "Refuse playlist mutation on a read-only playlist."
+    },
+    {
+      "code": "region_blocked",
+      "detail_schema": null,
+      "group": "service",
+      "host_behavior": "Mark item unavailable for current territory/account and observe other authorized sources."
+    },
+    {
+      "code": "removed",
+      "detail_schema": null,
+      "group": "domain",
+      "host_behavior": "Mark exact ref, playlist, or account absent while retaining local evidence."
+    },
+    {
+      "code": "rendition_unavailable",
+      "detail_schema": null,
+      "group": "domain",
+      "host_behavior": "Retain strict quality refusal when a track cannot deliver the requested rendition."
+    },
+    {
+      "code": "resource_limit",
+      "detail_schema": null,
+      "group": "domain",
+      "host_behavior": "Drop oversized typed library projection or command batch."
+    },
+    {
+      "code": "resource_unavailable",
+      "detail_schema": null,
+      "group": "domain",
+      "host_behavior": "Fall back to placeholder artwork when staging or fetch fails."
+    },
+    {
+      "code": "revision_conflict",
+      "detail_schema": null,
+      "group": "domain",
+      "host_behavior": "Reject playlist diff on revision mismatch and require a fresh snapshot."
+    },
+    {
+      "code": "scope_denied",
+      "detail_schema": null,
+      "group": "domain",
+      "host_behavior": "Refuse library access to unowned listings or subjects."
+    },
+    {
+      "code": "secret_denied",
+      "detail_schema": null,
+      "group": "domain",
+      "host_behavior": "Refuse secret access or helper writes to user-provisioned, application, or service credentials."
+    },
+    {
+      "code": "secret_locked",
+      "detail_schema": null,
+      "group": "domain",
+      "host_behavior": "Indicate that the keyring or passphrase vault must be unlocked natively."
+    },
+    {
+      "code": "secret_missing",
+      "detail_schema": null,
+      "group": "domain",
+      "host_behavior": "Indicate that no value is stored for the declared credential."
+    },
+    {
+      "code": "source_unavailable",
+      "detail_schema": null,
+      "group": "domain",
+      "host_behavior": "Report that a media source cannot be delivered for playback."
+    },
+    {
+      "code": "stale_connection",
+      "detail_schema": null,
+      "group": "scoped",
+      "host_behavior": "Retire work referencing a superseded, removed, or mismatched connection binding."
+    },
+    {
+      "code": "stale_cursor",
+      "detail_schema": null,
+      "group": "domain",
+      "host_behavior": "Discard expired or mismatched continuation cursor and require fresh navigation."
+    },
+    {
+      "code": "stale_interaction",
+      "detail_schema": null,
+      "group": "domain",
+      "host_behavior": "Reject retired, mismatched, or already-completed auth flow or ticket."
+    },
+    {
+      "code": "stale_revision",
+      "detail_schema": null,
+      "group": "domain",
+      "host_behavior": "Reject library read/command whose Core snapshot revision is superseded."
+    },
+    {
+      "code": "stale_ticket",
+      "detail_schema": null,
+      "group": "domain",
+      "host_behavior": "Reject expired, mismatched, or already-consumed artwork ticket."
+    },
+    {
+      "code": "storage_busy",
+      "detail_schema": null,
+      "group": "store",
+      "host_behavior": "Indicate bounded secret store contention or unacknowledged-mutation ceiling."
+    },
+    {
+      "code": "storage_damaged",
+      "detail_schema": null,
+      "group": "store",
+      "host_behavior": "Indicate vault authentication or integrity failure without overwriting."
+    },
+    {
+      "code": "storage_read_only",
+      "detail_schema": null,
+      "group": "store",
+      "host_behavior": "Indicate secret store can be read but cannot commit changes."
+    },
+    {
+      "code": "storage_unavailable",
+      "detail_schema": null,
+      "group": "store",
+      "host_behavior": "Indicate unreachable host or helper storage backend."
+    },
+    {
+      "code": "storage_unsupported",
+      "detail_schema": null,
+      "group": "store",
+      "host_behavior": "Indicate unsupported vault format or KDF."
+    },
+    {
+      "code": "timeout",
+      "detail_schema": null,
+      "group": "common",
+      "host_behavior": "Terminate request on monotonic deadline expiration."
+    },
+    {
+      "code": "unknown_destination",
+      "detail_schema": null,
+      "group": "domain",
+      "host_behavior": "Refuse catalogue.page for a destination not declared or supported by helper."
+    },
+    {
+      "code": "unknown_session",
+      "detail_schema": null,
+      "group": "domain",
+      "host_behavior": "Retire radio continuation or tune for an unknown or expired session."
+    },
+    {
+      "code": "unknown_subject",
+      "detail_schema": null,
+      "group": "domain",
+      "host_behavior": "Reject library read/command referencing an absent Core subject or listing."
+    },
+    {
+      "code": "unsupported",
+      "detail_schema": null,
+      "group": "common",
+      "host_behavior": "Suppress unavailable method or value; never rewrite a feedback refusal into another write."
+    }
+  ],
+  "features": {
+    "presentation": {
+      "current_version": 1,
+      "supported_versions": [
+        1
+      ]
+    }
+  },
+  "frames": [
+    {
+      "capability": "playback.report",
+      "deadline_ms": 0,
+      "direction": "extension_to_host",
+      "extra_capabilities": [],
+      "name": "ack",
+      "reply_line_limit": "default",
+      "scope_policy": "none",
+      "summary": "Cumulative acknowledgement of delivered playback.session event sequences.",
+      "wire_name": "",
+      "wire_type": "ack"
+    },
+    {
+      "capability": "core",
+      "deadline_ms": 2000,
+      "direction": "bidirectional",
+      "extra_capabilities": [],
+      "name": "cancel",
+      "reply_line_limit": "default",
+      "scope_policy": "none",
+      "summary": "Cancel an in-flight request in the caller's direction; helper replies within 2 s.",
+      "wire_name": "",
+      "wire_type": "cancel"
+    },
+    {
+      "capability": "playback.report",
+      "deadline_ms": 0,
+      "direction": "host_to_extension",
+      "extra_capabilities": [
+        "connections"
+      ],
+      "name": "event:playback.session",
+      "reply_line_limit": "default",
+      "scope_policy": "when_connections_granted",
+      "summary": "Sequenced durable playback session lifecycle event acknowledged via ack.",
+      "wire_name": "playback.session",
+      "wire_type": "event"
+    },
+    {
+      "capability": "core",
+      "deadline_ms": 5000,
+      "direction": "bidirectional",
+      "extra_capabilities": [],
+      "name": "hello",
+      "reply_line_limit": "default",
+      "scope_policy": "none",
+      "summary": "Protocol-2 startup handshake negotiating version, capabilities, features, methods, and application_config.",
+      "wire_name": "",
+      "wire_type": "hello"
+    },
+    {
+      "capability": "core",
+      "deadline_ms": 0,
+      "direction": "extension_to_host",
+      "extra_capabilities": [],
+      "name": "log",
+      "reply_line_limit": "default",
+      "scope_policy": "none",
+      "summary": "Optional untrusted extension log frame drained without persisting or surfacing.",
+      "wire_name": "",
+      "wire_type": "log"
+    },
+    {
+      "capability": "connections",
+      "deadline_ms": 0,
+      "direction": "host_to_extension",
+      "extra_capabilities": [],
+      "name": "notify:connection.retired",
+      "reply_line_limit": "default",
+      "scope_policy": "required",
+      "summary": "Notify helper that a connection binding has been superseded or removed.",
+      "wire_name": "connection.retired",
+      "wire_type": "notify"
+    },
+    {
+      "capability": "secrets",
+      "deadline_ms": 0,
+      "direction": "host_to_extension",
+      "extra_capabilities": [
+        "connections"
+      ],
+      "name": "notify:credential.changed",
+      "payload_schema": {
+        "changes": [
+          "deleted",
+          "expired",
+          "revoked",
+          "updated"
+        ],
+        "revision_on_changes": [
+          "expired",
+          "updated"
+        ],
+        "scope_fields_for_account_only": true
+      },
+      "reply_line_limit": "default",
+      "scope_policy": "per_credential_declaration",
+      "summary": "Notify helper of credential update, revocation, deletion, or expiry; scope fields iff account-scoped.",
+      "wire_name": "credential.changed",
+      "wire_type": "notify"
+    },
+    {
+      "capability": "lease",
+      "deadline_ms": 0,
+      "direction": "extension_to_host",
+      "extra_capabilities": [
+        "connections"
+      ],
+      "name": "notify:lease.invalidated",
+      "reply_line_limit": "default",
+      "scope_policy": "when_connections_granted",
+      "summary": "Invalidate one lease or all active and prepared leases for a connection.",
+      "wire_name": "lease.invalidated",
+      "wire_type": "notify"
+    },
+    {
+      "capability": "core",
+      "deadline_ms": 0,
+      "direction": "extension_to_host",
+      "extra_capabilities": [
+        "connections"
+      ],
+      "name": "notify:status",
+      "payload_schema": {
+        "capability_states": [
+          "degraded",
+          "needs-credential",
+          "needs-sign-in",
+          "ready",
+          "unavailable"
+        ],
+        "optional_fields": [
+          "credential",
+          "reason"
+        ],
+        "root_states": [
+          "needs-attention",
+          "ready",
+          "unavailable"
+        ]
+      },
+      "reply_line_limit": "default",
+      "scope_policy": "when_connections_granted",
+      "summary": "Report root readiness or granted capability readiness including needs-credential.",
+      "wire_name": "status",
+      "wire_type": "notify"
+    },
+    {
+      "capability": "work.status",
+      "deadline_ms": 0,
+      "direction": "extension_to_host",
+      "extra_capabilities": [
+        "connections"
+      ],
+      "name": "notify:work.status",
+      "reply_line_limit": "default",
+      "scope_policy": "required",
+      "summary": "Report scoped active, pending, and unknown background work counts and next_wake_ms.",
+      "wire_name": "work.status",
+      "wire_type": "notify"
+    }
+  ],
+  "manifest": {
+    "actions": {
+      "catalogue_outcomes": [
+        "enqueue",
+        "message",
+        "play-next",
+        "play-now"
+      ],
+      "inputs": [
+        "none",
+        "text"
+      ],
+      "max_entries": 100,
+      "max_form_fields": 8,
+      "max_form_label_bytes": 160,
+      "max_form_value_bytes": 1024,
+      "max_label_chars": 80,
+      "placements": [
+        "catalogue",
+        "extensions-menu"
+      ],
+      "roles": [
+        "collection.enqueue",
+        "collection.play",
+        "collection.play-next",
+        "radio.start"
+      ]
+    },
+    "application_config": {
+      "key_pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+      "max_entries": 16,
+      "max_value_bytes": 256
+    },
+    "credentials": {
+      "access_modes": [
+        "disclose"
+      ],
+      "flow_allowed_scopes": [
+        "account"
+      ],
+      "forbid_url_in_text": true,
+      "kinds": [
+        "api-key",
+        "client-id",
+        "client-secret",
+        "opaque",
+        "password",
+        "signing-key",
+        "token"
+      ],
+      "max_bytes_ceiling": 16384,
+      "max_entries": 16,
+      "max_label_chars": 80,
+      "max_purpose_chars": 256,
+      "min_entries": 1,
+      "min_max_bytes": 1,
+      "provisions": [
+        "flow",
+        "user"
+      ],
+      "required_fields": [
+        "access",
+        "id",
+        "kind",
+        "label",
+        "max_bytes",
+        "provision",
+        "purpose",
+        "required_for",
+        "scope",
+        "service"
+      ],
+      "scopes": [
+        "account",
+        "application",
+        "service"
+      ],
+      "service_allowed_provisions": [
+        "user"
+      ],
+      "unmaskable_kinds": [
+        "client-id"
+      ]
+    },
+    "destinations": {
+      "max_entries": 16,
+      "max_label_chars": 80,
+      "min_entries": 1,
+      "pagination_modes": [
+        "append",
+        "page"
+      ],
+      "roles": [
+        "initial",
+        "liked-items"
+      ]
+    },
+    "feedback": {
+      "allowed_values": [
+        "clear",
+        "dislike",
+        "like"
+      ],
+      "min_values": 1
+    },
+    "id_pattern": "^[a-z0-9][a-z0-9.-]{0,63}$",
+    "item_token_pattern": "^[a-z][a-z0-9-]*$",
+    "item_url": {
+      "forbid_controls": true,
+      "forbid_userinfo": true,
+      "max_bytes": 4096,
+      "schemes": [
+        "https"
+      ]
+    },
+    "limits": {
+      "catalogue.detail": {
+        "default_items": 50,
+        "max_items_ceiling": 200
+      },
+      "catalogue.hydrate": {
+        "max_refs_bytes_ceiling": 65536,
+        "max_refs_ceiling": 200
+      },
+      "catalogue.page": {
+        "max_items_ceiling": 200
+      },
+      "catalogue.search": {
+        "max_items_ceiling": 200
+      }
+    },
+    "manifest_version": 1,
+    "max_arg_chars": 4096,
+    "max_args": 64,
+    "max_capabilities": 64,
+    "max_file_bytes": 1048576,
+    "max_item_token_bytes": 64,
+    "max_name_chars": 80,
+    "max_publisher_chars": 256,
+    "max_service_token_bytes": 64,
+    "max_services": 16,
+    "max_version_chars": 80,
+    "service_token_pattern": "^[a-z0-9]+([.-][a-z0-9]+)*$"
+  },
+  "methods": [
+    {
+      "capability": "accounts",
+      "deadline_model": "fixed",
+      "deadline_ms": 15000,
+      "direction": "host_to_extension",
+      "error_groups": [
+        "common",
+        "scoped",
+        "service"
+      ],
+      "extra_capabilities": [
+        "connections"
+      ],
+      "extra_errors": [],
+      "limits": {
+        "max_account_id_bytes": 512,
+        "max_accounts": 500,
+        "max_display_chars": 120
+      },
+      "name": "accounts.list",
+      "optional_in_capability": false,
+      "paging": {
+        "mode": "snapshot"
+      },
+      "per_ref_errors": [],
+      "readiness_policy": "connection_bound",
+      "reply_line_limit": "default",
+      "scope_policy": "required",
+      "scoped_error_groups": [],
+      "summary": "List available provider accounts for the current connection.",
+      "unknown_param_policy": "ignore"
+    },
+    {
+      "capability": "accounts",
+      "deadline_model": "fixed",
+      "deadline_ms": 15000,
+      "direction": "host_to_extension",
+      "error_groups": [
+        "common",
+        "scoped",
+        "service"
+      ],
+      "extra_capabilities": [
+        "connections"
+      ],
+      "extra_errors": [
+        "connection_busy",
+        "removed"
+      ],
+      "limits": {
+        "max_account_id_bytes": 512,
+        "max_switch_id_bytes": 128
+      },
+      "name": "accounts.switch",
+      "optional_in_capability": false,
+      "paging": {
+        "mode": "none"
+      },
+      "per_ref_errors": [],
+      "readiness_policy": "connection_bound",
+      "reply_line_limit": "default",
+      "scope_policy": "required",
+      "scoped_error_groups": [],
+      "summary": "Switch active account by opaque account_id correlated with switch_id.",
+      "unknown_param_policy": "ignore"
+    },
+    {
+      "capability": "actions",
+      "deadline_model": "fixed",
+      "deadline_ms": 30000,
+      "direction": "host_to_extension",
+      "error_groups": [
+        "common",
+        "service"
+      ],
+      "extra_capabilities": [
+        "catalogue",
+        "connections",
+        "media.resolve"
+      ],
+      "extra_errors": [
+        "removed",
+        "stale_cursor"
+      ],
+      "limits": {
+        "cursor_max_bytes": 512,
+        "max_input_bytes": 16384,
+        "max_item_id_bytes": 512,
+        "max_items": 5000,
+        "max_message_bytes": 1024
+      },
+      "name": "actions.invoke",
+      "optional_in_capability": false,
+      "paging": {
+        "bound_to": "action_subject_route",
+        "cursor_field": "cursor",
+        "cursor_max_bytes": 512,
+        "mode": "cursor",
+        "next_field": "next"
+      },
+      "per_ref_errors": [],
+      "readiness_policy": "conditional_placement",
+      "reply_line_limit": "bulk",
+      "scope_policy": "conditional_menu_or_catalogue",
+      "scoped_error_groups": [
+        "scoped"
+      ],
+      "summary": "Invoke a manifest-declared menu or catalogue action; bulk reply up to 5,000 items.",
+      "unknown_param_policy": "ignore"
+    },
+    {
+      "capability": "auth.interaction",
+      "deadline_model": "fixed",
+      "deadline_ms": 8000,
+      "direction": "host_to_extension",
+      "error_groups": [
+        "common",
+        "scoped",
+        "service"
+      ],
+      "extra_capabilities": [
+        "connections"
+      ],
+      "extra_errors": [
+        "interaction_busy",
+        "interaction_unavailable",
+        "invalid_interaction",
+        "stale_interaction"
+      ],
+      "limits": {
+        "max_callback_code_bytes": 2048,
+        "max_input_bytes": 1024,
+        "min_input_bytes": 1
+      },
+      "name": "auth.answer",
+      "optional_in_capability": false,
+      "paging": {
+        "continue_field": "continue",
+        "mode": "ticket_chain"
+      },
+      "per_ref_errors": [],
+      "readiness_policy": "connection_bound",
+      "reply_line_limit": "default",
+      "scope_policy": "required",
+      "scoped_error_groups": [],
+      "summary": "Deliver a terminal user or callback outcome for an auth interaction ticket.",
+      "unknown_param_policy": "ignore"
+    },
+    {
+      "capability": "auth.interaction",
+      "deadline_model": "fixed",
+      "deadline_ms": 8000,
+      "direction": "host_to_extension",
+      "error_groups": [
+        "common",
+        "scoped",
+        "service"
+      ],
+      "extra_capabilities": [
+        "connections"
+      ],
+      "extra_errors": [
+        "interaction_busy",
+        "interaction_unavailable",
+        "invalid_interaction",
+        "stale_interaction"
+      ],
+      "limits": {
+        "max_flow_ms": 300000,
+        "max_tickets": 16
+      },
+      "name": "auth.begin",
+      "optional_in_capability": false,
+      "paging": {
+        "mode": "none"
+      },
+      "per_ref_errors": [],
+      "readiness_policy": "connection_bound",
+      "reply_line_limit": "default",
+      "scope_policy": "required",
+      "scoped_error_groups": [],
+      "summary": "Start a host-owned native sign-in flow and receive the first ticket.",
+      "unknown_param_policy": "ignore"
+    },
+    {
+      "capability": "auth.interaction",
+      "deadline_model": "reverse_cap_with_flow",
+      "deadline_ms": 8000,
+      "direction": "extension_to_host",
+      "error_groups": [
+        "common",
+        "scoped"
+      ],
+      "extra_capabilities": [
+        "connections"
+      ],
+      "extra_errors": [
+        "interaction_busy",
+        "interaction_unavailable",
+        "invalid_interaction",
+        "stale_interaction"
+      ],
+      "limits": {
+        "allowed_kinds": [
+          "choose",
+          "confirm",
+          "device-code",
+          "loopback-wait",
+          "masked-input",
+          "open-url",
+          "text-input"
+        ],
+        "masked_input_credentials": [
+          "one-time-code",
+          "password",
+          "token"
+        ],
+        "max_choice_id_bytes": 64,
+        "max_choice_label_bytes": 160,
+        "max_choices": 8,
+        "max_device_code_bytes": 64,
+        "max_flow_ms": 300000,
+        "max_loopback_path_bytes": 128,
+        "max_prompt_ms": 120000,
+        "max_purpose_bytes": 512,
+        "max_tickets": 16,
+        "max_url_bytes": 4096,
+        "text_input_fields": [
+          "email",
+          "identifier",
+          "username"
+        ]
+      },
+      "name": "auth.interaction",
+      "optional_in_capability": false,
+      "paging": {
+        "mode": "none"
+      },
+      "per_ref_errors": [],
+      "readiness_policy": "connection_bound",
+      "reply_line_limit": "default",
+      "scope_policy": "required",
+      "scoped_error_groups": [],
+      "summary": "Request a native sign-in interaction ticket or loopback listener within a flow.",
+      "unknown_param_policy": "ignore"
+    },
+    {
+      "capability": "catalogue",
+      "deadline_model": "fixed",
+      "deadline_ms": 8000,
+      "direction": "host_to_extension",
+      "error_groups": [
+        "common",
+        "scoped",
+        "service"
+      ],
+      "extra_capabilities": [
+        "connections"
+      ],
+      "extra_errors": [
+        "removed",
+        "stale_cursor"
+      ],
+      "limits": {
+        "cursor_max_bytes": 512,
+        "declared_limit_key": "catalogue.detail.max_items",
+        "default_items": 50,
+        "max_items": 200,
+        "max_total_count": 1000000
+      },
+      "name": "catalogue.detail",
+      "optional_in_capability": false,
+      "paging": {
+        "bound_to": "ref_and_scope",
+        "cursor_field": "cursor",
+        "cursor_max_bytes": 512,
+        "mode": "optional_child_cursor",
+        "next_field": "next"
+      },
+      "per_ref_errors": [],
+      "readiness_policy": "capability_ready",
+      "reply_line_limit": "default",
+      "scope_policy": "required",
+      "scoped_error_groups": [],
+      "summary": "Fetch exact catalogue item detail and optional paged child items.",
+      "unknown_param_policy": "ignore"
+    },
+    {
+      "capability": "catalogue.hydrate",
+      "deadline_model": "fixed",
+      "deadline_ms": 8000,
+      "direction": "host_to_extension",
+      "error_groups": [
+        "common",
+        "scoped",
+        "service"
+      ],
+      "extra_capabilities": [
+        "catalogue",
+        "connections"
+      ],
+      "extra_errors": [],
+      "limits": {
+        "declared_max_refs_bytes_key": "catalogue.hydrate.max_refs_bytes",
+        "declared_max_refs_key": "catalogue.hydrate.max_refs",
+        "max_refs": 200,
+        "max_refs_bytes_ceiling": 65536
+      },
+      "name": "catalogue.hydrate",
+      "optional_in_capability": false,
+      "paging": {
+        "mode": "caller_chunked"
+      },
+      "per_ref_errors": [
+        "auth_expired",
+        "credential_expired",
+        "credential_invalid",
+        "degraded",
+        "offline",
+        "rate_limited",
+        "region_blocked",
+        "removed",
+        "unsupported"
+      ],
+      "readiness_policy": "capability_ready",
+      "reply_line_limit": "default",
+      "scope_policy": "required",
+      "scoped_error_groups": [],
+      "summary": "Hydrate up to 200 distinct refs in request order with per-ref errors.",
+      "unknown_param_policy": "ignore"
+    },
+    {
+      "capability": "catalogue",
+      "deadline_model": "fixed",
+      "deadline_ms": 8000,
+      "direction": "host_to_extension",
+      "error_groups": [
+        "common",
+        "scoped",
+        "service"
+      ],
+      "extra_capabilities": [
+        "connections"
+      ],
+      "extra_errors": [
+        "stale_cursor",
+        "unknown_destination"
+      ],
+      "limits": {
+        "cursor_max_bytes": 512,
+        "declared_limit_key": "catalogue.page.max_items",
+        "max_destination_bytes": 512,
+        "max_items": 200,
+        "max_total_count": 1000000
+      },
+      "name": "catalogue.page",
+      "optional_in_capability": false,
+      "paging": {
+        "bound_to": "destination_and_scope",
+        "cursor_field": "cursor",
+        "cursor_max_bytes": 512,
+        "mode": "cursor",
+        "next_field": "next"
+      },
+      "per_ref_errors": [],
+      "readiness_policy": "capability_ready",
+      "reply_line_limit": "default",
+      "scope_policy": "required",
+      "scoped_error_groups": [],
+      "summary": "Fetch a page of catalogue items for a declared destination.",
+      "unknown_param_policy": "ignore"
+    },
+    {
+      "capability": "catalogue",
+      "deadline_model": "fixed",
+      "deadline_ms": 8000,
+      "direction": "host_to_extension",
+      "error_groups": [
+        "common",
+        "scoped",
+        "service"
+      ],
+      "extra_capabilities": [
+        "connections"
+      ],
+      "extra_errors": [
+        "stale_cursor"
+      ],
+      "limits": {
+        "cursor_max_bytes": 512,
+        "declared_limit_key": "catalogue.search.max_items",
+        "max_items": 200,
+        "max_query_bytes": 4096,
+        "max_total_count": 1000000
+      },
+      "name": "catalogue.search",
+      "optional_in_capability": false,
+      "paging": {
+        "bound_to": "query_and_scope",
+        "cursor_field": "cursor",
+        "cursor_max_bytes": 512,
+        "mode": "cursor",
+        "next_field": "next"
+      },
+      "per_ref_errors": [],
+      "readiness_policy": "capability_ready",
+      "reply_line_limit": "default",
+      "scope_policy": "required",
+      "scoped_error_groups": [],
+      "summary": "Search provider catalogue with a bounded UTF-8 query and cursor.",
+      "unknown_param_policy": "ignore"
+    },
+    {
+      "capability": "connections",
+      "deadline_model": "reverse_cap",
+      "deadline_ms": 8000,
+      "direction": "extension_to_host",
+      "error_groups": [
+        "common"
+      ],
+      "extra_capabilities": [],
+      "extra_errors": [
+        "connection_busy",
+        "connection_removed",
+        "connection_unavailable",
+        "invalid_connection",
+        "stale_connection",
+        "storage_unavailable"
+      ],
+      "limits": {
+        "max_account_bytes": 512,
+        "max_name_chars": 80
+      },
+      "name": "connections.open",
+      "optional_in_capability": false,
+      "paging": {
+        "mode": "none"
+      },
+      "per_ref_errors": [],
+      "readiness_policy": "hello_only",
+      "reply_line_limit": "default",
+      "scope_policy": "none",
+      "scoped_error_groups": [],
+      "summary": "Open or reopen a host-issued connection and generation binding.",
+      "unknown_param_policy": "ignore"
+    },
+    {
+      "capability": "lease",
+      "deadline_model": "fixed",
+      "deadline_ms": 4000,
+      "direction": "host_to_extension",
+      "error_groups": [
+        "common",
+        "service"
+      ],
+      "extra_capabilities": [
+        "connections",
+        "media.resolve"
+      ],
+      "extra_errors": [
+        "lease_unavailable",
+        "removed",
+        "source_unavailable"
+      ],
+      "limits": {
+        "max_lease_token_bytes": 512
+      },
+      "name": "lease.check",
+      "optional_in_capability": false,
+      "paging": {
+        "mode": "none"
+      },
+      "per_ref_errors": [],
+      "readiness_policy": "connection_bound",
+      "reply_line_limit": "default",
+      "scope_policy": "when_connections_granted",
+      "scoped_error_groups": [
+        "scoped"
+      ],
+      "summary": "Revalidate a prepared or active playback lease before handoff or resume.",
+      "unknown_param_policy": "ignore"
+    },
+    {
+      "capability": "lease",
+      "deadline_model": "fixed",
+      "deadline_ms": 2000,
+      "direction": "host_to_extension",
+      "error_groups": [
+        "common"
+      ],
+      "extra_capabilities": [
+        "connections",
+        "media.resolve"
+      ],
+      "extra_errors": [
+        "lease_unavailable"
+      ],
+      "limits": {
+        "max_lease_token_bytes": 512
+      },
+      "name": "lease.release",
+      "optional_in_capability": false,
+      "paging": {
+        "mode": "none"
+      },
+      "per_ref_errors": [],
+      "readiness_policy": "connection_bound",
+      "reply_line_limit": "default",
+      "scope_policy": "when_connections_granted",
+      "scoped_error_groups": [
+        "scoped"
+      ],
+      "summary": "Release a live playback lease on track end, skip, cancel, or disable.",
+      "unknown_param_policy": "ignore"
+    },
+    {
+      "capability": "library.command",
+      "deadline_model": "reverse_cap",
+      "deadline_ms": 8000,
+      "direction": "extension_to_host",
+      "error_groups": [
+        "common"
+      ],
+      "extra_capabilities": [
+        "connections"
+      ],
+      "extra_errors": [
+        "command_conflict",
+        "invalid_library_request",
+        "resource_limit",
+        "scope_denied",
+        "stale_revision",
+        "storage_unavailable",
+        "unknown_subject"
+      ],
+      "limits": {
+        "allowed_commands": [
+          "enqueue",
+          "propose-link"
+        ],
+        "max_args_depth": 8,
+        "max_enqueue_entries": 200
+      },
+      "name": "library.command",
+      "optional_in_capability": false,
+      "paging": {
+        "mode": "none"
+      },
+      "per_ref_errors": [],
+      "readiness_policy": "connection_bound",
+      "reply_line_limit": "default",
+      "scope_policy": "when_connections_granted",
+      "scoped_error_groups": [
+        "scoped"
+      ],
+      "summary": "Execute an idempotent typed library command (enqueue or propose-link).",
+      "unknown_param_policy": "ignore"
+    },
+    {
+      "capability": "library.read",
+      "deadline_model": "reverse_cap_with_core_read",
+      "deadline_ms": 8000,
+      "direction": "extension_to_host",
+      "error_groups": [
+        "common"
+      ],
+      "extra_capabilities": [
+        "connections",
+        "library.files"
+      ],
+      "extra_errors": [
+        "invalid_library_request",
+        "resource_limit",
+        "scope_denied",
+        "stale_cursor",
+        "stale_revision",
+        "storage_unavailable",
+        "unknown_subject"
+      ],
+      "limits": {
+        "allowed_queries": [
+          "personal",
+          "queue-occurrences",
+          "sources"
+        ],
+        "core_read_deadline_ms": 750,
+        "cursor_max_bytes": 512,
+        "default_rows": 50,
+        "max_expanded_rows": 256,
+        "max_page_bytes": 524288,
+        "max_row_bytes": 65536,
+        "max_rows": 64
+      },
+      "name": "library.read",
+      "optional_in_capability": false,
+      "paging": {
+        "bound_to": "query_revision_and_scope",
+        "cursor_field": "cursor",
+        "cursor_max_bytes": 512,
+        "mode": "snapshot_cursor",
+        "next_field": "next"
+      },
+      "per_ref_errors": [],
+      "readiness_policy": "connection_bound",
+      "reply_line_limit": "default",
+      "scope_policy": "when_connections_granted",
+      "scoped_error_groups": [
+        "scoped"
+      ],
+      "summary": "Read bounded typed pages of owned sources, personal state, or queue occurrences.",
+      "unknown_param_policy": "ignore"
+    },
+    {
+      "capability": "media.resolve",
+      "deadline_model": "fixed",
+      "deadline_ms": 8000,
+      "direction": "host_to_extension",
+      "error_groups": [
+        "common",
+        "service"
+      ],
+      "extra_capabilities": [
+        "connections",
+        "lease"
+      ],
+      "extra_errors": [
+        "lease_unavailable",
+        "removed",
+        "rendition_unavailable",
+        "source_unavailable"
+      ],
+      "limits": {
+        "max_item_url_bytes": 4096,
+        "max_report_context_bytes": 4096,
+        "max_source_attribution_chars": 256,
+        "max_url_bytes": 16384,
+        "min_expiry_margin_ms": 30000
+      },
+      "name": "media.resolve",
+      "optional_in_capability": false,
+      "paging": {
+        "mode": "none"
+      },
+      "per_ref_errors": [],
+      "readiness_policy": "connection_bound",
+      "reply_line_limit": "default",
+      "scope_policy": "when_connections_granted",
+      "scoped_error_groups": [
+        "scoped"
+      ],
+      "summary": "Resolve an ephemeral playback handle, actual rendition, metadata, and optional lease.",
+      "unknown_param_policy": "ignore"
+    },
+    {
+      "capability": "playlists.write",
+      "deadline_model": "fixed",
+      "deadline_ms": 30000,
+      "direction": "host_to_extension",
+      "error_groups": [
+        "common",
+        "service"
+      ],
+      "extra_capabilities": [
+        "connections"
+      ],
+      "extra_errors": [
+        "invalid_diff",
+        "playlist_occurrence_unavailable",
+        "read_only_playlist",
+        "removed",
+        "revision_conflict"
+      ],
+      "limits": {
+        "allowed_ops": [
+          "add",
+          "create",
+          "move_before",
+          "remove",
+          "rename"
+        ]
+      },
+      "name": "playlists.apply_diff",
+      "optional_in_capability": false,
+      "paging": {
+        "mode": "none"
+      },
+      "per_ref_errors": [],
+      "readiness_policy": "connection_bound",
+      "reply_line_limit": "default",
+      "scope_policy": "when_connections_granted",
+      "scoped_error_groups": [
+        "scoped"
+      ],
+      "summary": "Apply ordered revision-checked diff operations to a provider playlist.",
+      "unknown_param_policy": "ignore"
+    },
+    {
+      "capability": "playlists.write",
+      "deadline_model": "fixed",
+      "deadline_ms": 8000,
+      "direction": "host_to_extension",
+      "error_groups": [
+        "common",
+        "service"
+      ],
+      "extra_capabilities": [
+        "connections"
+      ],
+      "extra_errors": [
+        "stale_cursor"
+      ],
+      "limits": {
+        "cursor_max_bytes": 512,
+        "max_summaries": 500
+      },
+      "name": "playlists.list",
+      "optional_in_capability": false,
+      "paging": {
+        "bound_to": "scope",
+        "cursor_field": "cursor",
+        "cursor_max_bytes": 512,
+        "mode": "cursor",
+        "next_field": "next"
+      },
+      "per_ref_errors": [],
+      "readiness_policy": "connection_bound",
+      "reply_line_limit": "default",
+      "scope_policy": "when_connections_granted",
+      "scoped_error_groups": [
+        "scoped"
+      ],
+      "summary": "List provider playlists with revisions and editability flags.",
+      "unknown_param_policy": "ignore"
+    },
+    {
+      "capability": "playlists.write",
+      "deadline_model": "fixed",
+      "deadline_ms": 30000,
+      "direction": "host_to_extension",
+      "error_groups": [
+        "common",
+        "service"
+      ],
+      "extra_capabilities": [
+        "connections"
+      ],
+      "extra_errors": [
+        "removed",
+        "stale_cursor"
+      ],
+      "limits": {
+        "cursor_max_bytes": 512,
+        "max_occurrences": 5000
+      },
+      "name": "playlists.read",
+      "optional_in_capability": false,
+      "paging": {
+        "bound_to": "playlist_revision_and_scope",
+        "cursor_field": "cursor",
+        "cursor_max_bytes": 512,
+        "mode": "cursor",
+        "next_field": "next"
+      },
+      "per_ref_errors": [],
+      "readiness_policy": "connection_bound",
+      "reply_line_limit": "bulk",
+      "scope_policy": "when_connections_granted",
+      "scoped_error_groups": [
+        "scoped"
+      ],
+      "summary": "Read playlist occurrences and unique occurrence keys; bulk reply up to 5,000 entries.",
+      "unknown_param_policy": "ignore"
+    },
+    {
+      "capability": "radio",
+      "deadline_model": "fixed",
+      "deadline_ms": 8000,
+      "direction": "host_to_extension",
+      "error_groups": [
+        "common",
+        "service"
+      ],
+      "extra_capabilities": [
+        "connections"
+      ],
+      "extra_errors": [
+        "radio_unavailable",
+        "stale_cursor",
+        "unknown_session"
+      ],
+      "limits": {
+        "cursor_max_bytes": 512,
+        "max_chips": 32,
+        "max_tracks": 500
+      },
+      "name": "radio.next",
+      "optional_in_capability": false,
+      "paging": {
+        "bound_to": "session_and_scope",
+        "cursor_field": "cursor",
+        "cursor_max_bytes": 512,
+        "mode": "session_cursor",
+        "next_field": "next_cursor"
+      },
+      "per_ref_errors": [],
+      "readiness_policy": "connection_bound",
+      "reply_line_limit": "default",
+      "scope_policy": "when_connections_granted",
+      "scoped_error_groups": [
+        "scoped"
+      ],
+      "summary": "Fetch the next page of tracks for an active radio session.",
+      "unknown_param_policy": "ignore"
+    },
+    {
+      "capability": "radio",
+      "deadline_model": "fixed",
+      "deadline_ms": 8000,
+      "direction": "host_to_extension",
+      "error_groups": [
+        "common",
+        "service"
+      ],
+      "extra_capabilities": [
+        "connections"
+      ],
+      "extra_errors": [
+        "invalid_chip",
+        "radio_unavailable",
+        "removed"
+      ],
+      "limits": {
+        "allowed_seed_kinds": [
+          "artist",
+          "item",
+          "mix",
+          "playlist",
+          "track"
+        ],
+        "cursor_max_bytes": 512,
+        "max_chips": 32,
+        "max_tracks": 500
+      },
+      "name": "radio.start",
+      "optional_in_capability": false,
+      "paging": {
+        "bound_to": "session_and_scope",
+        "cursor_field": "cursor",
+        "cursor_max_bytes": 512,
+        "mode": "session_cursor",
+        "next_field": "next_cursor"
+      },
+      "per_ref_errors": [],
+      "readiness_policy": "connection_bound",
+      "reply_line_limit": "default",
+      "scope_policy": "when_connections_granted",
+      "scoped_error_groups": [
+        "scoped"
+      ],
+      "summary": "Start a provider radio session from a typed seed and optional chip.",
+      "unknown_param_policy": "ignore"
+    },
+    {
+      "capability": "radio",
+      "deadline_model": "fixed",
+      "deadline_ms": 8000,
+      "direction": "host_to_extension",
+      "error_groups": [
+        "common",
+        "service"
+      ],
+      "extra_capabilities": [
+        "connections"
+      ],
+      "extra_errors": [
+        "invalid_chip",
+        "radio_unavailable",
+        "unknown_session"
+      ],
+      "limits": {
+        "cursor_max_bytes": 512,
+        "max_chips": 32,
+        "max_tracks": 500
+      },
+      "name": "radio.tune",
+      "optional_in_capability": true,
+      "paging": {
+        "bound_to": "session_and_scope",
+        "cursor_field": "cursor",
+        "cursor_max_bytes": 512,
+        "mode": "session_cursor",
+        "next_field": "next_cursor"
+      },
+      "per_ref_errors": [],
+      "readiness_policy": "connection_bound",
+      "reply_line_limit": "default",
+      "scope_policy": "when_connections_granted",
+      "scoped_error_groups": [
+        "scoped"
+      ],
+      "summary": "Optional radio method to select a live tuner chip and restart continuation.",
+      "unknown_param_policy": "ignore"
+    },
+    {
+      "capability": "resource.fetch",
+      "deadline_model": "shared_job",
+      "deadline_ms": 8000,
+      "direction": "host_to_extension",
+      "error_groups": [
+        "common",
+        "scoped"
+      ],
+      "extra_capabilities": [
+        "connections"
+      ],
+      "extra_errors": [
+        "resource_unavailable",
+        "stale_ticket"
+      ],
+      "limits": {},
+      "name": "resource.consumed",
+      "optional_in_capability": false,
+      "paging": {
+        "mode": "none"
+      },
+      "per_ref_errors": [],
+      "readiness_policy": "capability_ready",
+      "reply_line_limit": "default",
+      "scope_policy": "required",
+      "scoped_error_groups": [],
+      "summary": "Acknowledge verified artwork consumption so helper unlinks the staged file.",
+      "unknown_param_policy": "ignore"
+    },
+    {
+      "capability": "resource.fetch",
+      "deadline_model": "shared_job",
+      "deadline_ms": 8000,
+      "direction": "host_to_extension",
+      "error_groups": [
+        "common",
+        "scoped",
+        "service"
+      ],
+      "extra_capabilities": [
+        "connections"
+      ],
+      "extra_errors": [
+        "removed",
+        "resource_unavailable",
+        "stale_ticket"
+      ],
+      "limits": {
+        "allowed_mimes": [
+          "image/jpeg",
+          "image/png"
+        ],
+        "max_dimension_px": 32768,
+        "max_encoded_bytes": 8388608,
+        "max_path_bytes": 512,
+        "max_path_components": 16
+      },
+      "name": "resource.fetch",
+      "optional_in_capability": false,
+      "paging": {
+        "mode": "none"
+      },
+      "per_ref_errors": [],
+      "readiness_policy": "capability_ready",
+      "reply_line_limit": "default",
+      "scope_policy": "required",
+      "scoped_error_groups": [],
+      "summary": "Stage a verified PNG or JPEG artwork resource under MUZAITEN_EXTENSION_CACHE_DIR.",
+      "unknown_param_policy": "ignore"
+    },
+    {
+      "capability": "secrets",
+      "deadline_model": "reverse_cap",
+      "deadline_ms": 8000,
+      "direction": "extension_to_host",
+      "error_groups": [
+        "common",
+        "scoped",
+        "store"
+      ],
+      "extra_capabilities": [
+        "connections"
+      ],
+      "extra_errors": [
+        "invalid_secret_request",
+        "secret_denied",
+        "secret_locked",
+        "secret_missing"
+      ],
+      "limits": {},
+      "name": "secrets.delete",
+      "optional_in_capability": false,
+      "paging": {
+        "mode": "none"
+      },
+      "per_ref_errors": [],
+      "readiness_policy": "connection_bound",
+      "reply_line_limit": "default",
+      "scope_policy": "account_only",
+      "scoped_error_groups": [],
+      "summary": "Delete an account-scoped flow-provisioned credential; user/application/service return secret_denied.",
+      "unknown_param_policy": "reject"
+    },
+    {
+      "capability": "secrets",
+      "deadline_model": "reverse_cap",
+      "deadline_ms": 8000,
+      "direction": "extension_to_host",
+      "error_groups": [
+        "common",
+        "store"
+      ],
+      "extra_capabilities": [
+        "connections"
+      ],
+      "extra_errors": [
+        "credential_expired",
+        "invalid_secret_request",
+        "secret_denied",
+        "secret_locked",
+        "secret_missing"
+      ],
+      "limits": {
+        "max_value_bytes": 16384
+      },
+      "name": "secrets.get",
+      "optional_in_capability": false,
+      "paging": {
+        "mode": "none"
+      },
+      "per_ref_errors": [],
+      "readiness_policy": "per_credential_scope",
+      "reply_line_limit": "default",
+      "scope_policy": "per_credential_declaration",
+      "scoped_error_groups": [
+        "scoped"
+      ],
+      "summary": "Disclose a declared credential value and revision; application and service reads work pre-connection.",
+      "unknown_param_policy": "reject"
+    },
+    {
+      "capability": "secrets",
+      "deadline_model": "reverse_cap",
+      "deadline_ms": 8000,
+      "direction": "extension_to_host",
+      "error_groups": [
+        "common",
+        "scoped",
+        "store"
+      ],
+      "extra_capabilities": [
+        "connections"
+      ],
+      "extra_errors": [
+        "invalid_secret_request",
+        "secret_denied",
+        "secret_locked"
+      ],
+      "limits": {
+        "max_value_bytes": 16384,
+        "min_value_bytes": 1
+      },
+      "name": "secrets.put",
+      "optional_in_capability": false,
+      "paging": {
+        "mode": "none"
+      },
+      "per_ref_errors": [],
+      "readiness_policy": "connection_bound",
+      "reply_line_limit": "default",
+      "scope_policy": "account_only",
+      "scoped_error_groups": [],
+      "summary": "Store an account-scoped flow-provisioned credential; user/application/service return secret_denied.",
+      "unknown_param_policy": "reject"
+    },
+    {
+      "capability": "feedback",
+      "deadline_model": "fixed",
+      "deadline_ms": 8000,
+      "direction": "host_to_extension",
+      "error_groups": [
+        "common",
+        "service"
+      ],
+      "extra_capabilities": [
+        "connections"
+      ],
+      "extra_errors": [
+        "removed"
+      ],
+      "limits": {
+        "allowed_values": [
+          "clear",
+          "dislike",
+          "like"
+        ]
+      },
+      "name": "track.feedback",
+      "optional_in_capability": false,
+      "paging": {
+        "mode": "none"
+      },
+      "per_ref_errors": [],
+      "readiness_policy": "connection_bound",
+      "reply_line_limit": "default",
+      "scope_policy": "when_connections_granted",
+      "scoped_error_groups": [
+        "scoped"
+      ],
+      "summary": "Submit a manifest-declared preference value for one item.",
+      "unknown_param_policy": "ignore"
+    }
+  ],
+  "retired_v1_errors": [
+    {
+      "code": "extension_busy",
+      "disposition": "Normalize wire extension_busy to busy.",
+      "replacements": [
+        "busy"
+      ]
+    },
+    {
+      "code": "invalid_feedback",
+      "disposition": "Map valid undeclared values to unsupported and malformed syntax to invalid_request.",
+      "replacements": [
+        "invalid_request",
+        "unsupported"
+      ]
+    },
+    {
+      "code": "needs_sign_in",
+      "disposition": "Use auth_expired on RPC replies; needs-sign-in remains a capability readiness state.",
+      "replacements": [
+        "auth_expired"
+      ]
+    },
+    {
+      "code": "not_supported",
+      "disposition": "Use unsupported.",
+      "replacements": [
+        "unsupported"
+      ]
+    },
+    {
+      "code": "playlist_not_found",
+      "disposition": "Use removed when lookup proves absence, or invalid_request for malformed input.",
+      "replacements": [
+        "invalid_request",
+        "removed"
+      ]
+    },
+    {
+      "code": "unavailable",
+      "disposition": "Classify at source into offline, region_blocked, or degraded.",
+      "replacements": [
+        "degraded",
+        "offline",
+        "region_blocked"
+      ]
+    },
+    {
+      "code": "unknown_item",
+      "disposition": "Use removed when lookup proves absence, or invalid_request for malformed input.",
+      "replacements": [
+        "invalid_request",
+        "removed"
+      ]
+    },
+    {
+      "code": "unknown_method",
+      "disposition": "Use unsupported.",
+      "replacements": [
+        "unsupported"
+      ]
+    },
+    {
+      "code": "unsupported_feedback",
+      "disposition": "Use unsupported.",
+      "replacements": [
+        "unsupported"
+      ]
+    },
+    {
+      "code": "upstream_unavailable",
+      "disposition": "Classify connectivity loss as offline and generic upstream failure as degraded.",
+      "replacements": [
+        "degraded",
+        "offline"
+      ]
+    }
+  ],
+  "schema_version": 1,
+  "transport": {
+    "bulk_line_bytes": 16777216,
+    "cancel_reply_deadline_ms": 2000,
+    "cursor_max_bytes": 512,
+    "default_line_bytes": 1048576,
+    "eof_shutdown_grace_ms": 500,
+    "hello_deadline_ms": 5000,
+    "manifest_version": 1,
+    "max_inflight_per_direction": 16,
+    "max_json_depth": 16,
+    "max_safe_id": 9007199254740991,
+    "protocol_version": 2,
+    "reverse_rpc_max_deadline_ms": 8000,
+    "tombstone_max_entries": 256,
+    "tombstone_ttl_ms": 120000
+  }
+}
