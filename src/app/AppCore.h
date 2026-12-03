@@ -656,6 +656,7 @@ private:
         QString date;
         qint64 durationMs = 0;
         int trackNumber = 0;
+        int discNumber = 0;
         QString albumKey;
         QString artistKey;
         QString artworkRef;

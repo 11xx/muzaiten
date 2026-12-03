@@ -1448,10 +1448,10 @@ private slots:
             Item it;
             it.kind = SubjectKind::Recording;
             it.source.ref = {u"example"_s, u"video"_s, u"vid-%1-%2"_s.arg(prefix).arg(n)};
-            it.listing = Listing{
-                .source = Source{{u"example"_s, u"video"_s, it.source.ref.key}, ReportedScope::Account},
-                .playable = Playability::Playable,
-            };
+            Listing listing;
+            listing.source = Source{{u"example"_s, u"video"_s, it.source.ref.key}, ReportedScope::Account};
+            listing.playable = Playability::Playable;
+            it.listing = std::move(listing);
             it.fields.title = u"%1 %2"_s.arg(prefix).arg(n);
             Credit cr;
             cr.name = u"Artist %1"_s.arg((n % 5) + 1);

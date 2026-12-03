@@ -1,4 +1,7 @@
 #include "extensions/ExtensionCatalogueWire.h"
+#include "core/MediaRef.h"
+#include "extensions/CatalogueObservation.h"
+#include "extensions/ServiceRouting.h"
 #include "musicdata/ReaderRules.h"
 
 #include <QDate>
@@ -709,5 +712,104 @@ std::optional<Decoded> decode(const QJsonObject &response, const Query &query)
         }
     }
     return result;
+}
+}
+
+namespace ExtensionCatalogue {
+std::optional<Track> projectTrackFromItem(
+    const QString &extensionId,
+    const QString &connectionId,
+    const ServiceRoutingTable *routing,
+    const Item &item,
+    bool requireDeliverable)
+{
+    if (extensionId.isEmpty() || !item.isTrackLike() || item.isBatchWrapper())
+        return std::nullopt;
+    if (requireDeliverable && !item.isDeliverable())
+        return std::nullopt;
+    const QString deliveryKey = item.listing ? item.listing->source.ref.key : item.source.ref.key;
+    if (deliveryKey.isEmpty())
+        return std::nullopt;
+    const QString uri = MediaRef{extensionId, deliveryKey}.toUri();
+    if (uri.isEmpty())
+        return std::nullopt;
+
+    Track track;
+    track.path = uri;
+    const QStringList declaredServices = routing ? routing->declaredServices(extensionId) : QStringList{};
+    const bool publicListing = routing
+        && item.listing
+        && isEffectivePublicCatalogueSource(*routing, extensionId, item.source, item.listing->source.ref.service)
+        && isPublicCatalogueListing(declaredServices, item);
+    if (publicListing) {
+        track.extensionListing = TrackListingIdentity{
+            .service = item.listing->source.ref.service,
+            .key = item.listing->source.ref.key,
+            .ownerExtension = {},
+            .ownerAccount = {},
+            .instance = {},
+            .accountScoped = false,
+        };
+    } else if (!connectionId.isEmpty() && connectionId != extensionOwnerAccountToken) {
+        track.extensionConnectionId = connectionId;
+    }
+
+    if (const auto *title = std::get_if<QString>(&item.fields.title))
+        track.title = *title;
+    if (track.title.isEmpty()) {
+        if (const auto *name = std::get_if<QString>(&item.fields.name))
+            track.title = *name;
+    }
+    if (const auto *credits = std::get_if<QVector<Credit>>(&item.fields.credits)) {
+        for (const auto &credit : *credits) {
+            track.artistName += credit.name + credit.join.value_or(QString());
+            if (track.extensionArtistKey.isEmpty() && credit.artist && !credit.artist->ref.key.isEmpty()
+                && !credit.artist->ref.key.startsWith(QLatin1String("name-"))
+                && (!publicListing
+                    || (routing && isEffectivePublicCatalogueSource(*routing, extensionId, *credit.artist)
+                        && isPublicCatalogueArtist(declaredServices, *credit.artist)))) {
+                track.extensionArtistKey = credit.artist->ref.key;
+            }
+        }
+    }
+    if (const auto *ids = std::get_if<QVector<QString>>(&item.fields.identifiers)) {
+        for (const QString &raw : *ids) {
+            if (!raw.startsWith(QLatin1String("isrc:"), Qt::CaseInsensitive))
+                continue;
+            const auto normalized = muzaiten::musicdata::normalizeIdentifier(raw.toStdString(), false);
+            if (normalized && normalized->starts_with("isrc:")) {
+                const QString code = QString::fromStdString(normalized->substr(5));
+                if (!code.isEmpty() && code.size() <= 32 && !code.contains(QLatin1String("://"))) {
+                    track.isrc = code;
+                    break;
+                }
+            }
+        }
+    }
+    if (item.release) {
+        track.albumTitle = item.release->title;
+        if (item.release->ref && !item.release->ref->key.isEmpty()) {
+            const bool allowAlbumKey = !publicListing
+                || (routing
+                    && effectiveExtensionScope(*routing, extensionId, ReportedScope::Public, *item.release->ref)
+                        == ObservationScope::Public);
+            if (allowAlbumKey)
+                track.extensionAlbumKey = item.release->ref->key;
+        }
+    }
+    if (item.trackNumber) track.trackNumber = *item.trackNumber;
+    if (item.discNumber) track.discNumber = *item.discNumber;
+    if (!item.likeStatus.isEmpty()) track.extensionLikeStatus = item.likeStatus;
+    if (const auto *released = std::get_if<QString>(&item.fields.released)) track.date = *released;
+    if (const auto *duration = std::get_if<quint64>(&item.fields.durationMs))
+        track.durationMs = static_cast<qint64>(*duration);
+    if (item.artwork) {
+        track.extensionArtworkRef = item.artwork->ref;
+        if (item.artwork->sha256)
+            track.extensionArtworkSha256 = QString::fromLatin1(item.artwork->sha256->toHex());
+        track.extensionArtworkWidth = item.artwork->width.value_or(0);
+        track.extensionArtworkHeight = item.artwork->height.value_or(0);
+    }
+    return track;
 }
 }

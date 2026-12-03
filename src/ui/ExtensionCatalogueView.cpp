@@ -8,6 +8,8 @@
 
 #include "core/MediaRef.h"
 #include "core/TrackDisplay.h"
+#include "extensions/CatalogueObservation.h"
+#include "extensions/ExtensionCatalogueWire.h"
 #include "extensions/ServiceRouting.h"
 #include "runtime/CoreClient.h"
 #include "scanner/ArtworkCache.h"
@@ -300,12 +302,18 @@ QString kindLabel(SubjectKind subject)
 
 bool isTrackLike(const Item &item)
 {
-    return item.kind == SubjectKind::Track || item.kind == SubjectKind::Recording;
+    return item.isTrackLike();
 }
 
 bool isPlayableTrack(const Item &item)
 {
     return item.isDeliverable();
+}
+
+QString mediaUriForItem(const QString &extension, const Item &item)
+{
+    const QString key = item.listing ? item.listing->source.ref.key : item.source.ref.key;
+    return MediaRef{extension, key}.toUri();
 }
 
 bool isPlayableCollection(const Item &item)
@@ -1172,7 +1180,7 @@ CatalogueTrackRow ExtensionCatalogueView::buildTrackRow(
     if (const auto *dur = std::get_if<quint64>(&item.fields.durationMs)) {
         row.durationMs = static_cast<qint64>(*dur);
     }
-    row.mediaKey = MediaRef{m_extension, item.source.ref.key}.toUri();
+    row.mediaKey = mediaUriForItem(m_extension, item);
     row.playable = isPlayableTrack(item);
     const auto routing = m_client ? m_client->serviceRouting() : nullptr;
     const QString ratingKey = trackFlagCacheKey(trackFromCatalogueItem(item), routing.get());
@@ -1187,52 +1195,10 @@ CatalogueTrackRow ExtensionCatalogueView::buildTrackRow(
 
 Track ExtensionCatalogueView::trackFromCatalogueItem(const Item &item) const
 {
-    Track track;
-    track.path = MediaRef{m_extension, item.source.ref.key}.toUri();
     const auto routing = m_client ? m_client->serviceRouting() : nullptr;
-    applyEffectiveCatalogueScope(track, routing.get(), m_extension, m_session.connection.id,
-                                 item.source, /*playable=*/true);
-    track.title = itemTitle(item);
-    track.artistName = credits(item);
-    if (const auto *cr = std::get_if<QVector<Credit>>(&item.fields.credits)) {
-        for (const auto &credit : *cr) {
-            if (credit.artist && !credit.artist->ref.key.isEmpty()
-                && !credit.artist->ref.key.startsWith(QLatin1String("name-"))) {
-                track.extensionArtistKey = credit.artist->ref.key;
-                break;
-            }
-        }
-    }
-    if (const auto *ids = std::get_if<QVector<QString>>(&item.fields.identifiers)) {
-        for (const QString &raw : *ids) {
-            if (raw.startsWith(QLatin1String("isrc:"), Qt::CaseInsensitive)) {
-                const QString code = raw.mid(5).trimmed();
-                if (!code.isEmpty() && code.size() <= 32 && !code.contains(QLatin1String("://"))) {
-                    track.isrc = code;
-                    break;
-                }
-            }
-        }
-    }
-    if (item.release) {
-        track.albumTitle = item.release->title;
-        if (item.release->ref && !item.release->ref->key.isEmpty()) {
-            track.extensionAlbumKey = item.release->ref->key;
-        }
-    }
-    if (item.trackNumber) track.trackNumber = *item.trackNumber;
-    if (!item.likeStatus.isEmpty()) track.extensionLikeStatus = item.likeStatus;
-    track.date = trackdisplay::isoDate(fact(item.fields.released));
-    if (const auto *dur = std::get_if<quint64>(&item.fields.durationMs)) {
-        track.durationMs = static_cast<qint64>(*dur);
-    }
-    if (item.artwork) {
-        track.extensionArtworkRef = item.artwork->ref;
-        if (item.artwork->sha256) track.extensionArtworkSha256 = QString::fromLatin1(item.artwork->sha256->toHex());
-        track.extensionArtworkWidth = item.artwork->width.value_or(0);
-        track.extensionArtworkHeight = item.artwork->height.value_or(0);
-    }
-    return track;
+    if (auto projected = projectTrackFromItem(m_extension, m_session.connection.id, routing.get(), item, false))
+        return std::move(*projected);
+    return {};
 }
 
 void ExtensionCatalogueView::updateLikedFooter()
@@ -2544,7 +2510,7 @@ void ExtensionCatalogueView::displayPage(Page page, const Presentation &presenta
         for (int i = 0; i < incoming.size(); ++i) {
             const auto &it = incoming.at(i);
             addCover(it, ExtensionArtwork::Size::Row,
-                     {.title = itemTitle(it), .mediaPath = MediaRef{m_extension, it.source.ref.key}.toUri(),
+                     {.title = itemTitle(it), .mediaPath = mediaUriForItem(m_extension, it),
                       .trackTable = m_likedTrackTable, .trackRow = startIdx + i},
                      false);
         }
@@ -2914,7 +2880,7 @@ QWidget *ExtensionCatalogueView::buildTrackTableSection(const QVector<int> &rows
     for (const int r : rows) {
         const auto &item = m_items.at(r);
         addCover(item, ExtensionArtwork::Size::Row,
-                 {.title = itemTitle(item), .mediaPath = MediaRef{m_extension, item.source.ref.key}.toUri(),
+                 {.title = itemTitle(item), .mediaPath = mediaUriForItem(m_extension, item),
                   .trackTable = table, .trackRow = r}, false);
     }
 
@@ -3070,7 +3036,7 @@ QWidget *ExtensionCatalogueView::buildListSection(const QVector<int> &rows, bool
 
         const auto artSize = grid ? ExtensionArtwork::Size::Detail : ExtensionArtwork::Size::Row;
         addCover(item, artSize,
-                 {.title = title, .mediaPath = MediaRef{m_extension, item.source.ref.key}.toUri(),
+                 {.title = title, .mediaPath = mediaUriForItem(m_extension, item),
                   .list = list, .row = entry}, false);
     }
 
@@ -3522,7 +3488,7 @@ QWidget *ExtensionCatalogueView::buildDetailShelfTrackTable(const QVector<int> &
     for (const int srcIdx : rows) {
         const auto &item = m_detailItems.at(srcIdx);
         addCover(item, ExtensionArtwork::Size::Row,
-                 {.title = itemTitle(item), .mediaPath = MediaRef{m_extension, item.source.ref.key}.toUri(),
+                 {.title = itemTitle(item), .mediaPath = mediaUriForItem(m_extension, item),
                   .trackTable = table, .trackRow = srcIdx}, true);
     }
 
@@ -3627,7 +3593,7 @@ QWidget *ExtensionCatalogueView::buildDetailShelfCarousel(const QVector<int> &ro
         entry->setData(RoleGridMode, true);
 
         addCover(item, ExtensionArtwork::Size::Detail,
-                 {.title = title, .mediaPath = MediaRef{m_extension, item.source.ref.key}.toUri(),
+                 {.title = title, .mediaPath = mediaUriForItem(m_extension, item),
                   .list = list, .row = entry}, true);
     }
 
@@ -3835,7 +3801,7 @@ void ExtensionCatalogueView::appendDetailTrackRows(const QVector<Item> &chunk)
         const int srcIdx = startRow + i;
         const auto &trackItem = chunk.at(i);
         addCover(trackItem, ExtensionArtwork::Size::Row,
-                 {.title = itemTitle(trackItem), .mediaPath = MediaRef{m_extension, trackItem.source.ref.key}.toUri(),
+                 {.title = itemTitle(trackItem), .mediaPath = mediaUriForItem(m_extension, trackItem),
                   .trackTable = m_detailTable, .trackRow = srcIdx}, true);
     }
 }
@@ -4023,21 +3989,42 @@ void ExtensionCatalogueView::appendGoToNavigationActions(QMenu *menu, const Item
         }
     }
 
-    QVector<std::pair<Reference, QString>> artistNavs;
+    struct ArtistNav {
+        Reference ref;
+        QString name;
+        QString accountPin;
+    };
+    QVector<ArtistNav> artistNavs;
     QSet<QString> seenArtistKeys;
+    const QStringList declaredServices = routing ? routing->declaredServices(m_extension) : QStringList{};
+    const auto extEntry = routing ? routing->extension(m_extension) : std::nullopt;
+    const bool usesAccountConnections = extEntry && extEntry->hasAccountConnections();
     if (const auto *cr = std::get_if<QVector<Credit>>(&item.fields.credits)) {
         for (const auto &credit : *cr) {
             if (!credit.artist || credit.artist->ref.key.isEmpty() || credit.artist->ref.key.startsWith(u"name-"_s)) continue;
-            if (seenArtistKeys.contains(credit.artist->ref.key)) continue;
-            seenArtistKeys.insert(credit.artist->ref.key);
-            const bool sameAsCurrent = excludeCurrentDetail && m_detailRoot
-                && m_detailRoot->kind == SubjectKind::Artist
-                && m_detailRoot->source.ref.key == credit.artist->ref.key;
-            if (sameAsCurrent) continue;
             Reference ref = credit.artist->ref;
             if (ref.service.isEmpty())
                 ref.service = serviceNameForItem(item, m_extension, routing.get(), SubjectKind::Artist);
-            artistNavs.append({ref, credit.name});
+            const bool artistPublic = routing
+                && isEffectivePublicCatalogueSource(*routing, m_extension, *credit.artist)
+                && isPublicCatalogueArtist(declaredServices, *credit.artist);
+            QString accountPin;
+            if (!artistPublic && usesAccountConnections) {
+                if (m_session.connection.id.isEmpty()
+                    || m_session.connection.id == extensionOwnerAccountToken) {
+                    continue;
+                }
+                accountPin = m_session.connection.id;
+            }
+            const QString dedupKey = ref.service + u'\0' + ref.item + u'\0' + ref.key + u'\0' + accountPin;
+            if (seenArtistKeys.contains(dedupKey)) continue;
+            seenArtistKeys.insert(dedupKey);
+            const bool sameAsCurrent = excludeCurrentDetail && m_detailRoot
+                && m_detailRoot->kind == SubjectKind::Artist
+                && m_detailRoot->source.ref == ref
+                && m_detailAccountPin == accountPin;
+            if (sameAsCurrent) continue;
+            artistNavs.append({std::move(ref), credit.name, std::move(accountPin)});
         }
     }
 
@@ -4051,17 +4038,17 @@ void ExtensionCatalogueView::appendGoToNavigationActions(QMenu *menu, const Item
         });
     }
     if (artistNavs.size() == 1) {
-        const auto [ref, name] = artistNavs.first();
-        menu->addAction(u"Go to artist"_s, this, [this, ref, name] {
-            requestDetailRef(ref, SubjectKind::Artist, name, true);
+        const auto [ref, name, pin] = artistNavs.first();
+        menu->addAction(u"Go to artist"_s, this, [this, ref, name, pin] {
+            requestDetailRef(ref, SubjectKind::Artist, name, true, pin);
         });
     } else if (artistNavs.size() > 1) {
         auto *artistMenu = menu->addMenu(u"Go to artist"_s);
-        for (const auto &[ref, name] : artistNavs) {
+        for (const auto &[ref, name, pin] : artistNavs) {
             QString label = name.isEmpty() ? u"Artist"_s : name;
             label.replace(u'&', u"&&"_s);
-            artistMenu->addAction(label, this, [this, ref, name] {
-                requestDetailRef(ref, SubjectKind::Artist, name, true);
+            artistMenu->addAction(label, this, [this, ref, name, pin] {
+                requestDetailRef(ref, SubjectKind::Artist, name, true, pin);
             });
         }
     }

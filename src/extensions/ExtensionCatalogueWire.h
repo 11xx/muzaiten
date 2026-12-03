@@ -1,6 +1,18 @@
 #pragma once
 
+#include "core/Track.h"
 #include "extensions/ExtensionCatalogue.h"
+
+class ServiceRoutingTable;
+
+namespace ExtensionCatalogue {
+[[nodiscard]] std::optional<Track> projectTrackFromItem(
+    const QString &extensionId,
+    const QString &connectionId,
+    const ServiceRoutingTable *routing,
+    const Item &item,
+    bool requireDeliverable = true);
+}
 
 namespace ExtensionCatalogue::Wire {
 inline constexpr qsizetype maxNavigations = 32;
