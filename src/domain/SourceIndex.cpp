@@ -1,6 +1,7 @@
 #include "domain/SourceIndexWriter.h"
 
 #include "core/AllocatorTuning.h"
+#include "domain/CoreSchema.h"
 #include "domain/CoreViewsInternal.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/Utf8.h"
@@ -892,12 +893,43 @@ void SourceIndexWriter::publish(std::shared_ptr<PublishedSources> published, con
         }
     }
     base->listingOwnersRead = storeResult([&] {
-        Query rows(db, R"(SELECT public_id,extension,account FROM ops_observation_identity
-            WHERE public_id>='listing_' AND public_id<'listing`' AND record_kind='listing')");
-        while (rows.next()) {
-            checkCancelled(cancelled);
-            base->listingOwners.emplace(std::string(rows.text(0)),
-                ListingObservationOwner{std::string(rows.text(1)), std::string(rows.text(2))});
+        const auto version = pragma(db, "PRAGMA user_version");
+        std::set<std::string> ambiguous;
+        const auto recordOwner = [&](std::string_view idView, std::string_view extView, std::string_view acctView) {
+            if (extView.empty() || acctView.empty()) return;
+            std::string id(idView);
+            if (ambiguous.contains(id)) return;
+            ListingObservationOwner owner{std::string(extView), std::string(acctView)};
+            const auto [it, inserted] = base->listingOwners.emplace(id, owner);
+            if (!inserted && (it->second.extension != owner.extension || it->second.account != owner.account)) {
+                base->listingOwners.erase(it);
+                ambiguous.insert(std::move(id));
+            }
+        };
+        if (version >= detail::observationCoordinateSchemaVersion) {
+            Query rows(db, R"(SELECT public_id,extension,account FROM ops_observation_identity
+                WHERE scope=1 AND public_id>='listing_' AND public_id<'listing`' AND record_kind='listing')");
+            while (rows.next()) {
+                checkCancelled(cancelled);
+                recordOwner(rows.text(0), rows.text(1), rows.text(2));
+            }
+            Query legacy(db, R"(SELECT public_id,extension,account FROM ops_observation_identity_v29
+                WHERE public_id>='listing_' AND public_id<'listing`' AND record_kind='listing'
+                    AND extension<>'' AND account<>'')");
+            while (legacy.next()) {
+                checkCancelled(cancelled);
+                if (!base->listingOwners.contains(std::string(legacy.text(0)))
+                    && !ambiguous.contains(std::string(legacy.text(0)))) {
+                    recordOwner(legacy.text(0), legacy.text(1), legacy.text(2));
+                }
+            }
+        } else if (version >= detail::observationSchemaVersion) {
+            Query rows(db, R"(SELECT public_id,extension,account FROM ops_observation_identity
+                WHERE public_id>='listing_' AND public_id<'listing`' AND record_kind='listing')");
+            while (rows.next()) {
+                checkCancelled(cancelled);
+                recordOwner(rows.text(0), rows.text(1), rows.text(2));
+            }
         }
     }).has_value();
     contents->base = std::move(base);

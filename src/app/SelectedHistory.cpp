@@ -152,6 +152,12 @@ void AppCore::recordSelectedListen(const Track &track, qint64 startedAt, const Q
         };
         if (track.localCatalogue)
             command.recording = held(track.localCatalogue->recording, "recording");
+        if (command.recording.empty() && track.hasServiceSource()) {
+            const auto routing = m_extensions ? m_extensions->serviceRouting() : ServiceRoutingTable::empty();
+            const auto match = resolveExtensionObservation(*core, *routing, track);
+            if (match.found())
+                command.recording = held(QString::fromStdString(match.recordingId), "recording");
+        }
         if (!track.queueOccurrenceId.isEmpty()) {
             const auto id = track.queueOccurrenceId.toStdString();
             if (const auto occurrence = core->holdsOccurrence(id); occurrence && *occurrence)

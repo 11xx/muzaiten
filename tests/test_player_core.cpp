@@ -3820,12 +3820,53 @@ void PlayerCoreTest::patchExtensionIdentityPreservesServiceArtworkAndBackfillsDu
     identity.recording = QStringLiteral("recording_01testrec");
     identity.observedRecording = identity.recording;
     identity.canonicalRecording = identity.recording;
-    m_core->patchExtensionIdentity(ext.path, identity, QStringLiteral("listing_01testlist"));
+    m_core->patchExtensionIdentity(ext.path, identity, QStringLiteral("listing_01testlist"),
+                                   PlayerCore::ExtensionIdentityScope{.publicScope = false, .connectionId = QStringLiteral("conn-1")});
 
     QVERIFY(m_core->currentServiceArtworkSource() != nullptr);
     QCOMPARE(m_core->currentServiceArtworkSource()->artwork.ref, QStringLiteral("art-ref-1"));
     QCOMPARE(m_core->currentServiceArtworkSource()->listingId, QStringLiteral("listing_01testlist"));
     QCOMPARE(m_core->currentTrack().extensionListingId, QStringLiteral("listing_01testlist"));
+
+    // Cross-account and cross-scope path-equal rows must never receive another account's ID.
+    Track acctARow = ext;
+    acctARow.localCatalogue.reset();
+    acctARow.extensionListingId.clear();
+    acctARow.extensionConnectionId = QStringLiteral("conn-account-a");
+    Track acctBRow = ext;
+    acctBRow.localCatalogue.reset();
+    acctBRow.extensionListingId.clear();
+    acctBRow.extensionConnectionId = QStringLiteral("conn-account-b");
+    Track publicRow = ext;
+    publicRow.localCatalogue.reset();
+    publicRow.extensionListingId.clear();
+    publicRow.extensionConnectionId.clear();
+    publicRow.extensionListing = TrackListingIdentity{
+        .service = QStringLiteral("youtube-music"),
+        .key = QStringLiteral("track-1"),
+        .accountScoped = false,
+    };
+    m_core->resetQueue({acctARow, acctBRow, publicRow});
+    LocalCatalogueIdentity acctAId;
+    acctAId.recording = QStringLiteral("recording_01accounta");
+    acctAId.observedRecording = acctAId.recording;
+    acctAId.canonicalRecording = acctAId.recording;
+    m_core->patchExtensionIdentity(ext.path, acctAId, QStringLiteral("listing_01accounta"),
+                                   PlayerCore::ExtensionIdentityScope{.publicScope = false,
+                                                                      .connectionId = QStringLiteral("conn-account-a")});
+    QVERIFY(m_core->queue().at(0).localCatalogue.has_value());
+    QCOMPARE(m_core->queue().at(0).localCatalogue->recording, QStringLiteral("recording_01accounta"));
+    QCOMPARE(m_core->queue().at(0).extensionListingId, QStringLiteral("listing_01accounta"));
+    QVERIFY(!m_core->queue().at(1).localCatalogue.has_value());
+    QVERIFY(m_core->queue().at(1).extensionListingId.isEmpty());
+    QVERIFY(!m_core->queue().at(2).localCatalogue.has_value());
+    QVERIFY(m_core->queue().at(2).extensionListingId.isEmpty());
+
+    // Restore original single-row queue for the duration backfill check below.
+    m_core->resetQueue({ext});
+    m_core->playAt(0);
+    m_core->patchExtensionIdentity(ext.path, identity, QStringLiteral("listing_01testlist"),
+                                   PlayerCore::ExtensionIdentityScope{.publicScope = false, .connectionId = QStringLiteral("conn-1")});
 
     // Duration resolved by the backend backfills the playing row without resetting playback.
     const qsizetype playsBefore = m_backend->playedUrls.size();

@@ -34,7 +34,7 @@ const ListingRoute *eligibleRoute(const IndexedSource &source, const ListingSour
     }
     if (!route || route->service != address.service) return nullptr;
     if (address.accountScoped) {
-        if (route->connection.empty() || !route->accountMatched
+        if ((!route->extensionOwned && route->connection.empty()) || !route->accountMatched
             || (address.instance && route->listingInstance != address.instance))
             return nullptr;
     } else if (route->connection.empty() && route->extensionId.empty()) {
@@ -164,16 +164,21 @@ SourceAvailability populateServiceAvailability(
                 const QString ownerAccount = owner ? QString::fromStdString(owner->account) : QString{};
                 const QString instance = address->instance ? QString::fromStdString(*address->instance) : QString{};
                 const auto routed = routing.routeAccountListing(service, key, ownerExt, ownerAccount, instance);
-                if (routed.status != ServiceRouteResult::Status::Routed || routed.connectionId.isEmpty()) continue;
+                const bool extensionOwned = ownerAccount == ExtensionCatalogue::extensionOwnerAccountToken
+                    && routed.connectionId.isEmpty();
+                if (routed.status != ServiceRouteResult::Status::Routed
+                    || (routed.connectionId.isEmpty() && !extensionOwned)) continue;
                 ListingRoute route;
                 route.connection = routed.connectionId.toStdString();
                 route.service = address->service;
                 route.accountMatched = true;
+                route.extensionOwned = extensionOwned;
                 route.listingInstance = address->instance;
                 route.extensionId = routed.extensionId.toStdString();
                 auto &entry = base.listings[source.accepted.id];
                 entry.preferred = route;
-                entry.bound.emplace(route.connection, route);
+                if (!route.connection.empty())
+                    entry.bound.emplace(route.connection, route);
             }
         }
     }

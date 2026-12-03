@@ -14,11 +14,13 @@
 #include "core/MediaRef.h"
 #include "db/SettingsMirror.h"
 #include "db/SettingsStore.h"
+#include "musicdata/ReaderRules.h"
 #include "player/PlaybackSessionEvent.h"
 #include "player/PlayerCore.h"
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
+#include <QDate>
 #include <QDeadlineTimer>
 #include <QDateTime>
 #include <QDir>
@@ -38,6 +40,7 @@
 #include <QtConcurrentRun>
 #include <algorithm>
 #include <chrono>
+#include <set>
 #include <limits>
 #include <map>
 #include <vector>
@@ -265,6 +268,15 @@ public:
         QHash<QString, ExtensionLibrary::CursorState> libraryCursors;
         QVector<QString> libraryCursorOrder;
         std::shared_ptr<LibraryReadJob> libraryRead;
+        struct CheckedPublicProvenance {
+            ExtensionCatalogue::Reference subjectRef;
+            ExtensionCatalogue::Reference listingRef;
+            QVector<QString> subjectIdentifiers;
+            QVector<QString> listingIdentifiers;
+            std::optional<ExtensionCatalogue::Reference> artistRef;
+        };
+        QHash<QString, CheckedPublicProvenance> publicProvenance;
+        QVector<QString> publicProvenanceOrder;
         QTimer *disableStopTimer = nullptr;
     };
     struct CataloguePending {
@@ -546,10 +558,14 @@ public:
             }
             for (const auto &conn : entry.connections) {
                 if (!conn.status.ref.id.isEmpty() && !conn.accountHash.isEmpty()) {
-                    row.accountPinsByConnection.insert(conn.status.ref.id,
-                                                       QString::fromLatin1(conn.accountHash.toHex()));
+                    const QString accountHex = QString::fromLatin1(conn.accountHash.toHex());
+                    row.accountPinsByConnection.insert(conn.status.ref.id, accountHex);
+                    if (!conn.removed) row.connectedAccountIds.append(accountHex);
                 }
             }
+            std::ranges::sort(row.connectedAccountIds);
+            row.connectedAccountIds.erase(std::ranges::unique(row.connectedAccountIds).begin(),
+                                          row.connectedAccountIds.end());
             if (activeConn && !activeConn->accountHash.isEmpty()) {
                 row.activeAccountId = QString::fromLatin1(activeConn->accountHash.toHex());
                 QStringList accountConnIds;
@@ -1204,7 +1220,7 @@ public:
         }
         const QString id = entry.manifest.status.id;
         const QString connId = scoped ? scoped->id : QString{};
-        auto parsed = ExtensionLibrary::parseCommandRequest(id, connId, params);
+        auto parsed = ExtensionLibrary::parseCommandRequest(id, connId, params, entry.manifest.status.services);
         if (!parsed) {
             reply({}, parsed.error());
             return;
@@ -1280,7 +1296,8 @@ public:
         if (entry->opening || entry->removing) { rejectOpen(QStringLiteral("connection_busy")); return; }
         const auto account = params.value(QStringLiteral("account")).toString();
         const auto name = params.value(QStringLiteral("name")).toString();
-        if (account.isEmpty() || account.toUtf8().size() > 512 || account.contains(QChar::Null)
+        if (account.isEmpty() || account == ExtensionCatalogue::extensionOwnerAccountToken
+            || account.toUtf8().size() > 512 || account.contains(QChar::Null)
             || name.isEmpty() || name.size() > 80 || name.contains(QChar::Null)) {
             rejectOpen(QStringLiteral("invalid_connection")); return;
         }
@@ -1981,6 +1998,63 @@ public:
         if (reason.isEmpty()) {
             decoded = Wire::decode(*pending.wireReply->value, pending.query);
             if (!decoded) reason = u"invalid_catalogue_reply"_s;
+        }
+        if (decoded) {
+            const auto recordProvenance = [&](const Item &item) {
+                if (item.kind != SubjectKind::Recording && item.kind != SubjectKind::Track) return;
+                if (item.source.reportedScope != ReportedScope::Public) return;
+                const auto &services = entry->manifest.status.services;
+                if (!services.contains(item.source.ref.service)) return;
+                if (!muzaiten::musicdata::matchesRegisteredServiceKey(
+                        item.source.ref.service.toStdString(),
+                        item.source.ref.item.toStdString(),
+                        item.source.ref.key.toStdString())) {
+                    return;
+                }
+                const QString listingService = services.isEmpty() ? item.source.ref.service : services.first();
+                if (!services.contains(listingService)
+                    || !muzaiten::musicdata::isRegisteredService(listingService.toStdString())) {
+                    return;
+                }
+                Entry::CheckedPublicProvenance prov;
+                prov.subjectRef = item.source.ref;
+                prov.listingRef = {listingService, item.source.ref.item, item.source.ref.key};
+                if (const auto *ids = std::get_if<QVector<QString>>(&item.fields.identifiers)) {
+                    for (const QString &raw : *ids) {
+                        if (const auto norm = muzaiten::musicdata::normalizeIdentifier(raw.toStdString(), false))
+                            prov.subjectIdentifiers.append(QString::fromStdString(*norm));
+                    }
+                }
+                if (const auto *credits = std::get_if<QVector<Credit>>(&item.fields.credits)) {
+                    for (const auto &credit : *credits) {
+                        if (credit.artist && credit.artist->reportedScope == ReportedScope::Public
+                            && services.contains(credit.artist->ref.service)
+                            && muzaiten::musicdata::matchesRegisteredServiceKey(
+                                credit.artist->ref.service.toStdString(),
+                                credit.artist->ref.item.toStdString(),
+                                credit.artist->ref.key.toStdString())) {
+                            prov.artistRef = credit.artist->ref;
+                            break;
+                        }
+                    }
+                }
+                const QString key = item.source.ref.key;
+                if (!entry->publicProvenance.contains(key)) {
+                    constexpr qsizetype maxProvenanceEntries = 4096;
+                    while (entry->publicProvenanceOrder.size() >= maxProvenanceEntries) {
+                        const QString evicted = entry->publicProvenanceOrder.takeFirst();
+                        entry->publicProvenance.remove(evicted);
+                    }
+                    entry->publicProvenanceOrder.append(key);
+                }
+                entry->publicProvenance.insert(key, std::move(prov));
+            };
+            if (const auto *page = std::get_if<Page>(&decoded->content)) {
+                for (const auto &item : page->items) recordProvenance(item);
+            } else {
+                recordProvenance(std::get<Item>(decoded->content));
+                for (const auto &child : decoded->detailItems) recordProvenance(child);
+            }
         }
         if (decoded && entry->manifest.status.granted.contains(ExtensionArtwork::capability)) {
             const auto issue = [&](Item &item) {
@@ -3122,6 +3196,8 @@ bool ExtensionHost::setEnabled(const QString &id, bool enabled, bool acknowledge
             d->error = QStringLiteral("Cannot save extension approval"); return false;
         }
         d->invalidateCatalogue(*entry, u"capability_denied"_s);
+        entry->publicProvenance.clear();
+        entry->publicProvenanceOrder.clear();
         entry->approval = std::move(approval);
         const auto backlog = entry->manifest.status.outboxBacklog;
         const auto oldest = entry->manifest.status.oldestUnackedMs;
@@ -3162,6 +3238,8 @@ bool ExtensionHost::setEnabled(const QString &id, bool enabled, bool acknowledge
             if (d->requests.value(reqId) == id) d->cancel(reqId);
         }
         d->invalidateCatalogue(*entry, u"capability_denied"_s);
+        entry->publicProvenance.clear();
+        entry->publicProvenanceOrder.clear();
         entry->approval = std::move(approval);
         entry->enabled = false;
         entry->manifest.status.granted.clear();
@@ -3294,6 +3372,8 @@ void ExtensionHost::approveUpdate(const QString &id, const QStringList &optional
                 }
                 e->connections = std::move(rows);
                 d->invalidateCatalogue(*e, u"capability_denied"_s);
+                e->publicProvenance.clear();
+                e->publicProvenanceOrder.clear();
                 e->approval = std::move(approval);
                 const auto backlog = e->manifest.status.outboxBacklog;
                 const auto oldest = e->manifest.status.oldestUnackedMs;
@@ -3411,6 +3491,15 @@ Async::RequestId ExtensionHost::switchAccount(const QString &id, const QString &
                                               const QString &label, const QString &handle,
                                               std::function<void(Async::Result<QJsonObject>)> done)
 {
+    if (accountId == ExtensionCatalogue::extensionOwnerAccountToken) {
+        if (done) {
+            QTimer::singleShot(0, this, [done = std::move(done)]() mutable {
+                done({0, 0, Async::Status::Failed, {},
+                      {QStringLiteral("invalid_connection"), QStringLiteral("Reserved account identifier")}});
+            });
+        }
+        return 0;
+    }
     QJsonObject params{{QStringLiteral("account_id"), accountId}};
     if (!label.isEmpty()) params.insert(QStringLiteral("label"), label);
     if (!handle.isEmpty()) params.insert(QStringLiteral("handle"), handle);
@@ -3541,6 +3630,9 @@ Async::RequestId ExtensionHost::invokeAction(const QString &id, const QString &a
                         if (!albumKey.isEmpty() && albumKey.size() <= 512) track.extensionAlbumKey = albumKey;
                         const QString artistKey = plainText(object.value(QStringLiteral("artist_key")).toString());
                         if (!artistKey.isEmpty() && artistKey.size() <= 512) track.extensionArtistKey = artistKey;
+                        const QString isrc = plainText(object.value(QStringLiteral("isrc")).toString());
+                        if (!isrc.isEmpty() && isrc.size() <= 32 && !isrc.contains(QLatin1String("://")))
+                            track.isrc = isrc;
                         if (const auto art = object.value(QStringLiteral("artwork")).toObject(); !art.isEmpty()) {
                             track.extensionArtworkRef = art.value(QStringLiteral("ref")).toString();
                             track.extensionArtworkSha256 = art.value(QStringLiteral("sha256")).toString();
@@ -3596,6 +3688,9 @@ bool parseExtensionTrackObject(const QString &extensionId, const QJsonObject &ob
     if (!albumKey.isEmpty() && albumKey.size() <= 512) out.extensionAlbumKey = albumKey;
     const QString artistKey = plainText(object.value(QStringLiteral("artist_key")).toString());
     if (!artistKey.isEmpty() && artistKey.size() <= 512) out.extensionArtistKey = artistKey;
+    const QString isrc = plainText(object.value(QStringLiteral("isrc")).toString());
+    if (!isrc.isEmpty() && isrc.size() <= 32 && !isrc.contains(QLatin1String("://")))
+        out.isrc = isrc;
     return true;
 }
 
@@ -4059,46 +4154,163 @@ ExtensionHost::prepareCatalogueObservation(const ExtensionCatalogue::Observation
     Q_UNREACHABLE();
 }
 std::expected<muzaiten::domain::AdmitObservation, QString>
-ExtensionHost::prepareExtensionTrackObservation(const Track &track)
+ExtensionHost::prepareExtensionTrackObservation(const Track &track) const
 {
     using namespace ExtensionCatalogue;
     const auto ref = MediaRef::fromUri(track.path);
     if (!ref || ref->extensionId.isEmpty() || ref->item.isEmpty())
         return std::unexpected(QStringLiteral("Track is not a valid extension media item"));
+    if (track.extensionConnectionId == extensionOwnerAccountToken)
+        return std::unexpected(QStringLiteral("Invalid extension account pin"));
+
+    const auto routing = serviceRouting();
+    const auto ext = routing->extension(ref->extensionId);
+    const auto refs = routing->derivePlaybackRefs(ref->extensionId, ref->item);
+    const Impl::Entry *hostEntry = d->find(ref->extensionId);
+    const Impl::Entry::CheckedPublicProvenance *checkedProv = nullptr;
+    if (hostEntry) {
+        if (const auto provIt = hostEntry->publicProvenance.constFind(ref->item);
+            provIt != hostEntry->publicProvenance.cend()) {
+            checkedProv = &provIt.value();
+        }
+    }
+
+    const bool servicesDeclared = ext
+        && ext->services.contains(refs.subjectRef.service)
+        && ext->services.contains(refs.listingRef.service);
+    const bool registeredCoords = servicesDeclared
+        && muzaiten::musicdata::isRegisteredService(refs.listingRef.service.toStdString())
+        && muzaiten::musicdata::matchesRegisteredServiceKey(
+            refs.subjectRef.service.toStdString(),
+            refs.subjectRef.item.toStdString(),
+            refs.subjectRef.key.toStdString());
+
+    // Validate any carried account pin before deciding public vs account scope so stale
+    // or unexpected pins are always refused cleanly.
+    QString validatedAccount;
+    if (!track.extensionConnectionId.isEmpty()) {
+        if (!ext || !ext->hasAccountConnections())
+            return std::unexpected(QStringLiteral("Unexpected account pin on connectionless extension"));
+        if (routing->connectionStorage() != ServiceRoutingTable::ConnectionStorage::Loaded)
+            return std::unexpected(QStringLiteral("Extension account storage is not ready"));
+        const auto active = routing->connectionForAccountPin(ref->extensionId, track.extensionConnectionId);
+        if (!active || active->isEmpty())
+            return std::unexpected(QStringLiteral("Track account pin does not match the active account"));
+        validatedAccount = *active;
+    }
+
+    const bool explicitAccountListing = track.extensionListing && track.extensionListing->accountScoped;
+    const bool provedByCatalogue = registeredCoords && !explicitAccountListing && checkedProv
+        && checkedProv->subjectRef == refs.subjectRef
+        && checkedProv->listingRef == refs.listingRef;
+    const bool provedByDirectRegisteredTuple = registeredCoords && !explicitAccountListing
+        && track.extensionConnectionId.isEmpty()
+        && track.extensionListing && !track.extensionListing->accountScoped
+        && track.extensionListing->service == refs.subjectRef.service
+        && track.extensionListing->service == refs.listingRef.service
+        && track.extensionListing->key == ref->item;
+    const bool publicProved = provedByCatalogue || provedByDirectRegisteredTuple;
+
+    ObservationScope scope = ObservationScope::Account;
+    QString account;
+    if (publicProved) {
+        scope = ObservationScope::Public;
+    } else if (ext && ext->hasAccountConnections()) {
+        if (routing->connectionStorage() != ServiceRoutingTable::ConnectionStorage::Loaded)
+            return std::unexpected(QStringLiteral("Extension account storage is not ready"));
+        if (!validatedAccount.isEmpty()) {
+            account = validatedAccount;
+        } else {
+            if (ext->activeConnectionId.isEmpty())
+                return std::unexpected(QStringLiteral("Extension account is not connected"));
+            account = ext->activeConnectionId;
+        }
+    } else {
+        account = QString(extensionOwnerAccountToken);
+    }
+
     Item item;
     item.kind = SubjectKind::Recording;
     item.playable = Playability::Playable;
-    item.source.ref = {ref->extensionId, QStringLiteral("recording"), ref->item};
-    item.supplier = ref->extensionId;
+    item.source.ref = refs.subjectRef;
+    item.source.reportedScope = scope == ObservationScope::Public ? ReportedScope::Public : ReportedScope::Account;
+
     const QString title = plainText(track.title);
     item.fields.title = title.isEmpty() ? ref->item : title;
     if (track.durationMs > 0) item.fields.durationMs = static_cast<quint64>(track.durationMs);
+
     const QString artist = plainText(track.artistName);
     if (!artist.isEmpty()) {
         Credit credit;
         credit.name = artist;
-        credit.artist.ref = {ref->extensionId, QStringLiteral("artist"), artist.toCaseFolded()};
+        const QString artistKey = track.extensionArtistKey.trimmed();
+        if (!artistKey.isEmpty() && !artistKey.startsWith(QLatin1String("name-"))) {
+            const auto artistServiceItem = ext ? ext->serviceItemFor(u"artist") : std::nullopt;
+            if (scope == ObservationScope::Public) {
+                if (provedByCatalogue && checkedProv->artistRef && checkedProv->artistRef->key == artistKey) {
+                    credit.artist = Source{*checkedProv->artistRef, ReportedScope::Public};
+                } else if (artistServiceItem && ext && ext->services.contains(artistServiceItem->service)
+                           && muzaiten::musicdata::matchesRegisteredServiceKey(
+                               artistServiceItem->service.toStdString(),
+                               artistServiceItem->item.toStdString(),
+                               artistKey.toStdString())) {
+                    credit.artist = Source{{artistServiceItem->service, artistServiceItem->item, artistKey},
+                                           ReportedScope::Public};
+                }
+            } else if (artistServiceItem && !artistServiceItem->service.isEmpty() && !artistServiceItem->item.isEmpty()) {
+                credit.artist = Source{{artistServiceItem->service, artistServiceItem->item, artistKey},
+                                       ReportedScope::Account};
+            }
+        }
         item.fields.credits = QVector<Credit>{std::move(credit)};
     }
+
     const QString date = track.date.trimmed();
     if (!date.isEmpty()) {
         static const QRegularExpression isoDateRe(QStringLiteral(R"(^\d{4}(?:-\d{2}(?:-\d{2})?)?$)"));
         if (isoDateRe.match(date).hasMatch()) {
-            item.fields.released = date;
+            const int year = date.first(4).toInt();
+            const int month = date.size() >= 7 ? date.sliced(5, 2).toInt() : 1;
+            const int day = date.size() == 10 ? date.last(2).toInt() : 1;
+            if (QDate::isValid(year, month, day))
+                item.fields.released = date;
         }
     }
-    QVector<QString> ids;
-    if (ref->extensionId == QLatin1String("org.muzaiten.ytm")) {
-        ids.append(QStringLiteral("youtube:") + ref->item);
-    } else if (ref->extensionId == QLatin1String("org.muzaiten.qobuz")) {
-        ids.append(QStringLiteral("qobuz:") + ref->item);
-    } else {
-        ids.append(ref->extensionId + QLatin1Char(':') + ref->item);
+
+    std::set<std::string> sortedIds;
+    const QString rawIsrc = track.isrc.trimmed();
+    if (!rawIsrc.isEmpty() && rawIsrc.size() <= 32 && !rawIsrc.contains(QLatin1String("://"))) {
+        const std::string candidate = rawIsrc.startsWith(QLatin1String("isrc:"), Qt::CaseInsensitive)
+            ? rawIsrc.toStdString()
+            : ("isrc:" + rawIsrc.toStdString());
+        if (const auto normalized = muzaiten::musicdata::normalizeIdentifier(candidate, false);
+            normalized && normalized->starts_with("isrc:")) {
+            sortedIds.insert(*normalized);
+        }
     }
-    if (!ids.isEmpty()) item.fields.identifiers = std::move(ids);
-    Session session{ref->extensionId, {}, 0, {QStringLiteral("media"), 1}};
+    if (provedByCatalogue) {
+        for (const QString &id : checkedProv->subjectIdentifiers)
+            sortedIds.insert(id.toStdString());
+    }
+    if (!sortedIds.empty()) {
+        QVector<QString> ids;
+        ids.reserve(static_cast<qsizetype>(sortedIds.size()));
+        for (const std::string &id : sortedIds) ids.append(QString::fromStdString(id));
+        item.fields.identifiers = std::move(ids);
+    }
+
+    PreparedObservation::PlaybackSpec spec;
+    spec.scope = scope;
+    spec.extension = ref->extensionId;
+    spec.account = account;
+    spec.subjectRef = refs.subjectRef;
+    spec.listingRef = refs.listingRef;
+    spec.item = std::move(item);
+    spec.subjectRecordKind = muzaiten::musicdata::RecordKind::Recording;
+    if (provedByCatalogue) spec.listingIdentifiers = checkedProv->listingIdentifiers;
+
     return muzaiten::domain::AdmitObservation(std::shared_ptr<PreparedObservation>(
-        new PreparedObservation(session, item, muzaiten::musicdata::RecordKind::Recording)));
+        new PreparedObservation(std::move(spec))));
 }
 void ExtensionHost::bindCatalogueOwner(muzaiten::domain::DomainCoordinator &owner)
 {

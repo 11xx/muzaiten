@@ -122,6 +122,7 @@ Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurp
     if (route && route->status != ServiceRouteResult::Status::Routed) {
         using Status = ServiceRouteResult::Status;
         const auto code = route->status == Status::AccountNotSignedIn ? QStringLiteral("needs_sign_in")
+            : route->status == Status::ChooseAccount ? QStringLiteral("choose_account")
             : route->status == Status::ExtensionDisabled ? QStringLiteral("extension_disabled")
             : route->status == Status::ConnectionsLoading ? QStringLiteral("connections_loading")
             : QStringLiteral("invalid_extension_media");

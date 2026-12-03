@@ -1720,7 +1720,7 @@ private slots:
             albumRoot.fields.released = u"2026-05-19"_s;
             Credit artistCredit;
             artistCredit.name = u"Featured Collective"_s;
-            artistCredit.artist.ref = {u"ytm"_s, u"artist"_s, u"UC_ART_MAIN"_s};
+            artistCredit.artist.emplace().ref = {u"ytm"_s, u"artist"_s, u"UC_ART_MAIN"_s};
             albumRoot.fields.credits = QVector<Credit>{artistCredit};
 
             QVector<Item> albumTracks;
@@ -1927,8 +1927,8 @@ private slots:
             // Verify Go-to navigation menu helper (single artist vs 2+ artists submenu + album).
             Item trackWithNav = makeTrackItem(1, u"Collab Song"_s);
             trackWithNav.release = ReleaseSummary{u"Collab Album"_s, Reference{u"ytm"_s, u"album"_s, u"MPRE_COLLAB"_s}};
-            Credit c1; c1.name = u"Artist One"_s; c1.artist.ref = {u"ytm"_s, u"artist"_s, u"UC_1"_s};
-            Credit c2; c2.name = u"Artist Two"_s; c2.artist.ref = {u"ytm"_s, u"artist"_s, u"UC_2"_s};
+            Credit c1; c1.name = u"Artist One"_s; c1.artist.emplace().ref = {u"ytm"_s, u"artist"_s, u"UC_1"_s};
+            Credit c2; c2.name = u"Artist Two"_s; c2.artist.emplace().ref = {u"ytm"_s, u"artist"_s, u"UC_2"_s};
             trackWithNav.fields.credits = QVector<Credit>{c1, c2};
             QMenu navMenu;
             view.appendGoToNavigationActions(&navMenu, trackWithNav, false);

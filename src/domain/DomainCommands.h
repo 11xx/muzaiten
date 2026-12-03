@@ -258,6 +258,8 @@ struct AppendQueueOccurrences {
     bool playNext = false;
     std::vector<std::string> listingIds;
     std::vector<QueueOccurrenceInput> occurrences;
+    // Host-owned manifest service names authorizing public listings (excluded from command fingerprint).
+    std::vector<std::string> allowedServices = {};
 };
 
 struct QueueCommand {
@@ -268,6 +270,8 @@ struct QueueCommand {
 struct ProposeListingLink {
     std::string extension, connection, listing, recording;
     musicdata::Bytes evidence;
+    // Host-owned manifest service names authorizing public listings (excluded from command fingerprint).
+    std::vector<std::string> allowedServices = {};
 };
 
 inline constexpr std::string_view legacyBridgeRule = "org.muzaiten.legacy-bridge/1";

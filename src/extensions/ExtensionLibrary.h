@@ -86,7 +86,8 @@ std::expected<ReadResponse, QString> executeRead(const muzaiten::domain::CorePat
 
 std::expected<ParsedCommand, QString> parseCommandRequest(const QString &extensionId,
                                                           const QString &connectionId,
-                                                          const QJsonObject &params);
+                                                          const QJsonObject &params,
+                                                          const QStringList &allowedServices = {});
 
 QString mapCoreError(const muzaiten::domain::CoreError &error);
 

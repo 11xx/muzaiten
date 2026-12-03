@@ -792,6 +792,7 @@ void PlayerCore::playCurrent(bool notifyScrobbler, bool startPaused, bool staged
                         return;
                     }
                     if (!result.ok() && (result.error.code == QStringLiteral("needs_sign_in")
+                                         || result.error.code == QStringLiteral("choose_account")
                                          || result.error.code == QStringLiteral("extension_disabled"))) {
                         guard->stop();
                         emit guard->trackStartBlocked(result.error.message);
@@ -911,11 +912,16 @@ PlayerCore::ResolvedMetadataUpdate PlayerCore::applySourceMetadata(Track &track,
 {
     ResolvedMetadataUpdate result;
     if (track.extensionListingId.isEmpty() && !source.listingId.isEmpty()) track.extensionListingId = source.listingId;
-    if (!track.extensionListing && track.extensionListingId.isEmpty()
-        && track.extensionConnectionId.isEmpty() && !source.connectionId.isEmpty()) {
+    const bool pinEligibleListing = track.extensionListing && track.extensionListing->accountScoped
+        && (track.extensionListing->ownerAccount == QLatin1String("media")
+            || track.extensionListing->ownerAccount == ExtensionCatalogue::extensionOwnerAccountToken
+            || track.extensionListing->instance.endsWith(QLatin1String("/media/recording/recording")));
+    if ((!track.extensionListing && track.extensionListingId.isEmpty()
+         && track.extensionConnectionId.isEmpty() && !source.connectionId.isEmpty())
+        || (pinEligibleListing && track.extensionConnectionId.isEmpty() && !source.connectionId.isEmpty())) {
         track.extensionConnectionId = source.connectionId;
         result.rowChanged = true;
-        if (source.metadata.likeStatus.isEmpty()) track.extensionLikeStatus.clear();
+        if (!pinEligibleListing && source.metadata.likeStatus.isEmpty()) track.extensionLikeStatus.clear();
     }
     if (!source.sourceAttribution.isEmpty()) track.sourceAttribution = source.sourceAttribution;
     if (!source.artwork.ref.isEmpty()) {
@@ -983,6 +989,10 @@ PlayerCore::ResolvedMetadataUpdate PlayerCore::applySourceMetadata(Track &track,
         }
         if (!meta.artistKey.isEmpty() && track.extensionArtistKey.isEmpty()) {
             track.extensionArtistKey = meta.artistKey;
+            markBackfill();
+        }
+        if (!meta.isrc.isEmpty() && track.isrc != meta.isrc) {
+            track.isrc = meta.isrc;
             markBackfill();
         }
     }
@@ -2164,6 +2174,16 @@ bool PlayerCore::mergeExtensionTrackMetadata(const QVector<Track> &updates)
             dst.extensionArtistKey = src.extensionArtistKey;
             changed = true;
         }
+        const bool sameProvenance = [&] {
+            const bool dstPublic = dst.extensionListing && !dst.extensionListing->accountScoped;
+            const bool srcPublic = src.extensionListing && !src.extensionListing->accountScoped;
+            if (dstPublic != srcPublic) return false;
+            return dstPublic || dst.extensionConnectionId == src.extensionConnectionId;
+        }();
+        if (sameProvenance && dst.isrc.isEmpty() && !src.isrc.isEmpty()) {
+            dst.isrc = src.isrc;
+            changed = true;
+        }
         if (!src.extensionLikeStatus.isEmpty() && dst.extensionLikeStatus != src.extensionLikeStatus) {
             dst.extensionLikeStatus = src.extensionLikeStatus;
             changed = true;
@@ -2438,35 +2458,79 @@ void PlayerCore::resetQueue(const QVector<Track> &tracks, int index, int playNex
 }
 
 void PlayerCore::patchExtensionIdentity(const QString &path, const LocalCatalogueIdentity &catalogue,
-                                        const QString &listingId)
+                                        const QString &listingId, const ExtensionIdentityScope &scope)
 {
     if (path.isEmpty()) return;
-    const auto matchesPath = [&](const Track &track) {
-        if (track.path == path) return true;
-        if (m_mediaResolver && track.hasServiceSource()) {
-            if (const auto route = m_mediaResolver->trackRoute(track, ServiceRoutingTable::TrackUse::ExtensionAction);
-                route && route->status == ServiceRouteResult::Status::Routed && route->uri == path) {
-                return true;
+    const auto matchesRow = [&](const Track &track) -> bool {
+        if (!track.hasServiceSource()) return false;
+        std::optional<ServiceRouteResult> route;
+        bool pathMatches = track.path == path;
+        if (m_mediaResolver) {
+            route = m_mediaResolver->trackRoute(track, ServiceRoutingTable::TrackUse::ExtensionAction);
+            if (!pathMatches && route && route->status == ServiceRouteResult::Status::Routed && route->uri == path)
+                pathMatches = true;
+        }
+        if (!pathMatches) return false;
+        if (!track.extensionListingId.isEmpty() && !listingId.isEmpty() && track.extensionListingId != listingId)
+            return false;
+
+        const bool explicitPublic = track.extensionListing && !track.extensionListing->accountScoped;
+        const bool explicitAccount = track.extensionListing && track.extensionListing->accountScoped;
+        if (scope.publicScope) {
+            if (explicitAccount || !track.extensionConnectionId.isEmpty()) return false;
+            if (route && route->status == ServiceRouteResult::Status::Routed && !route->connectionId.isEmpty())
+                return false;
+            return true;
+        }
+        if (explicitPublic) return false;
+        if (scope.connectionId.isEmpty()) {
+            if (!track.extensionConnectionId.isEmpty()) return false;
+            if (explicitAccount && !track.extensionListing->ownerAccount.isEmpty()
+                && track.extensionListing->ownerAccount != ExtensionCatalogue::extensionOwnerAccountToken) {
+                return false;
             }
+            if (route && route->status == ServiceRouteResult::Status::Routed && !route->connectionId.isEmpty())
+                return false;
+            return true;
+        }
+        if (!track.extensionConnectionId.isEmpty()) {
+            if (track.extensionConnectionId == scope.connectionId) return true;
+            return route && route->status == ServiceRouteResult::Status::Routed
+                && route->connectionId == scope.connectionId;
+        }
+        if (explicitAccount) {
+            if (track.extensionListing->ownerAccount == scope.connectionId) return true;
+            return route && route->status == ServiceRouteResult::Status::Routed
+                && route->connectionId == scope.connectionId;
+        }
+        if (route && route->status == ServiceRouteResult::Status::Routed) {
+            if (route->connectionId == scope.connectionId) return true;
+            if (route->connectionId.isEmpty() && m_mediaResolver)
+                return m_mediaResolver->routedConnection(*route) == scope.connectionId;
         }
         return false;
     };
+    const auto matchesSource = [&](const PlayableSource &source) -> bool {
+        if (source.mediaPath != path || !source.listingId.isEmpty()) return false;
+        if (scope.publicScope) return true;
+        return source.connectionId == scope.connectionId;
+    };
     bool queueTouched = false;
     for (Track &row : m_queue) {
-        if (!matchesPath(row)) continue;
+        if (!matchesRow(row)) continue;
         row.localCatalogue = catalogue;
         if (!listingId.isEmpty()) row.extensionListingId = listingId;
         queueTouched = true;
     }
-    if (matchesPath(m_currentTrack)) {
+    if (matchesRow(m_currentTrack)) {
         m_currentTrack.localCatalogue = catalogue;
         if (!listingId.isEmpty()) m_currentTrack.extensionListingId = listingId;
     }
     if (!listingId.isEmpty()) {
-        if (m_activeSource.mediaPath == path && m_activeSource.listingId.isEmpty()) {
+        if (matchesSource(m_activeSource)) {
             m_activeSource.listingId = listingId;
         }
-        if (m_preparedSource.mediaPath == path && m_preparedSource.listingId.isEmpty()) {
+        if (matchesSource(m_preparedSource)) {
             m_preparedSource.listingId = listingId;
         }
     }
@@ -3171,6 +3235,7 @@ void PlayerCore::resolvePendingInjectedServiceStart(
                     return;
                 }
                 if (!result.ok() && (result.error.code == QStringLiteral("needs_sign_in")
+                                     || result.error.code == QStringLiteral("choose_account")
                                      || result.error.code == QStringLiteral("extension_disabled"))) {
                     guard->stop();
                     emit guard->trackStartBlocked(result.error.message);

@@ -34,7 +34,8 @@ inline constexpr int adHocContentProofSchemaVersion = 26;
 inline constexpr int chromaprintMatchSchemaVersion = 27;
 inline constexpr int fileSummarySchemaVersion = 28;
 inline constexpr int fileSummaryRadioSchemaVersion = 29;
-inline constexpr int schemaVersion = fileSummaryRadioSchemaVersion;
+inline constexpr int observationCoordinateSchemaVersion = 30;
+inline constexpr int schemaVersion = observationCoordinateSchemaVersion;
 
 inline constexpr const char *fileSummarySchema = R"(CREATE TABLE ops_file_summary(
         file_rid INTEGER PRIMARY KEY REFERENCES ops_file_capture(file_rid) ON DELETE CASCADE,
@@ -541,6 +542,42 @@ inline constexpr const char *observationSchema[] = {
         record_kind TEXT NOT NULL COLLATE BINARY,
         public_id TEXT NOT NULL COLLATE BINARY UNIQUE REFERENCES identity(public_id),
         PRIMARY KEY(extension,account,service,item,opaque_key,subject_kind,record_kind)
+    ) WITHOUT ROWID)",
+};
+
+inline constexpr const char *observationCoordinateSchema[] = {
+    R"(CREATE TABLE ops_observation_identity(
+        scope INTEGER NOT NULL CHECK(scope IN (0,1)),
+        extension TEXT NOT NULL COLLATE BINARY,
+        account TEXT NOT NULL COLLATE BINARY,
+        service TEXT NOT NULL COLLATE BINARY,
+        item TEXT NOT NULL COLLATE BINARY,
+        opaque_key TEXT NOT NULL COLLATE BINARY,
+        record_kind TEXT NOT NULL COLLATE BINARY,
+        public_id TEXT NOT NULL COLLATE BINARY REFERENCES identity(public_id),
+        PRIMARY KEY(scope,extension,account,service,item,opaque_key,record_kind),
+        CHECK((scope=0 AND extension='' AND account='') OR (scope=1 AND extension<>'' AND account<>''))
+    ) WITHOUT ROWID)",
+    "CREATE INDEX ops_observation_by_id ON ops_observation_identity(public_id,record_kind)",
+    R"(CREATE TABLE ops_observation_identity_v29(
+        extension TEXT NOT NULL COLLATE BINARY,
+        account TEXT NOT NULL COLLATE BINARY,
+        service TEXT NOT NULL COLLATE BINARY,
+        item TEXT NOT NULL COLLATE BINARY,
+        opaque_key TEXT NOT NULL COLLATE BINARY,
+        subject_kind INTEGER NOT NULL,
+        record_kind TEXT NOT NULL COLLATE BINARY,
+        public_id TEXT NOT NULL COLLATE BINARY REFERENCES identity(public_id),
+        PRIMARY KEY(extension,account,service,item,opaque_key,subject_kind,record_kind)
+    ) WITHOUT ROWID)",
+    "CREATE INDEX ops_observation_v29_coordinate ON ops_observation_identity_v29(extension,account,service,item,opaque_key,record_kind)",
+    "CREATE INDEX ops_observation_v29_by_id ON ops_observation_identity_v29(public_id,record_kind)",
+    R"(CREATE TABLE ops_local_credit_artist(
+        subject_id TEXT NOT NULL COLLATE BINARY REFERENCES identity(public_id),
+        slot_index INTEGER NOT NULL CHECK(slot_index>=0),
+        credit_name TEXT NOT NULL COLLATE BINARY,
+        artist_id TEXT NOT NULL COLLATE BINARY REFERENCES identity(public_id),
+        PRIMARY KEY(subject_id,slot_index,credit_name)
     ) WITHOUT ROWID)",
 };
 

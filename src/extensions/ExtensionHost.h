@@ -123,8 +123,8 @@ public:
                              const QString &accountPin = {});
     [[nodiscard]] ExtensionCatalogue::PrepareObservation
     prepareCatalogueObservation(const ExtensionCatalogue::ObservationSelection &selection);
-    [[nodiscard]] static std::expected<muzaiten::domain::AdmitObservation, QString>
-    prepareExtensionTrackObservation(const Track &track);
+    [[nodiscard]] std::expected<muzaiten::domain::AdmitObservation, QString>
+    prepareExtensionTrackObservation(const Track &track) const;
     void admitCatalogue(ExtensionCatalogue::AdmissionRequest request, ExtensionCatalogue::AdmissionReply reply);
     void requestCatalogueArtwork(ExtensionArtwork::RouteRequest request);
     ExtensionArtwork::PlaybackOffer playbackArtwork() const;

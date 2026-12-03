@@ -506,6 +506,9 @@ public:
 
     CoreResult<bool> hasOwnOriginTrust(std::string_view origin) const;
     CoreResult<std::optional<std::string>> observationIdentity(const ExtensionCatalogue::ObservationIdentity &key) const;
+    CoreResult<std::optional<std::string>> recordingForHeldListing(std::string_view listing,
+        const CoreViewOptions &options = {}) const;
+    static std::uint64_t observationCollisionRefusals();
     CoreResult<std::optional<Holding>> find(std::string_view id) const;
     CoreResult<bool> holdsOccurrence(std::string_view id) const;
     CoreResult<std::vector<Holding>> evidenceFor(std::string_view subject, std::string_view kind,
@@ -591,14 +594,16 @@ public:
     CoreResult<std::vector<RecordingSource>> recordingSources(std::string_view recording,
         const CoreViewOptions &options = {}) const;
     CoreResult<bool> ownsListing(std::string_view extension, std::string_view connection,
-        std::string_view listing) const;
+        std::string_view listing, std::span<const std::string> allowedServices = {}) const;
     using ListingObservationOwner = domain::ListingObservationOwner;
     CoreResult<std::optional<ListingObservationOwner>> listingObservationOwner(std::string_view listing) const;
     CoreResult<std::vector<std::string>> listingCandidates(std::string_view after, unsigned limit) const;
     CoreResult<std::optional<std::string>> listingForResolvedSubject(std::string_view extension,
-        std::string_view connection, std::string_view subject, const CoreViewOptions &options) const;
+        std::string_view connection, std::string_view subject, const CoreViewOptions &options,
+        std::span<const std::string> allowedServices = {}) const;
     CoreResult<std::vector<std::string>> listingResolvedSubjects(std::string_view extension,
-        std::string_view connection, std::string_view listing, const CoreViewOptions &options = {}) const;
+        std::string_view connection, std::string_view listing, const CoreViewOptions &options = {},
+        std::span<const std::string> allowedServices = {}) const;
     CoreResult<std::optional<std::string>> fileLocator(std::string_view fileId) const;
     struct LocalChromaprintCandidate {
         std::string fileId;

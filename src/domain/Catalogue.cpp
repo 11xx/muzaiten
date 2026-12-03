@@ -22,14 +22,21 @@ bool coreCatalogueOwnerKind(std::string_view kind)
 void indexPortableListingKey(const Database &db, RowId listing, const musicdata::Value &body)
 {
     using namespace musicdata;
-    if (textMember(body, "scope") != "account") return;
+    const auto scope = textMember(body, "scope");
     const auto service = textMember(body, "service");
-    const auto instance = textMember(body, "instance");
     const auto key = textMember(body, "key");
-    if (service.empty() || instance.empty() || key.empty()) return;
-    write(db, R"(INSERT INTO ops_portable_listing_key VALUES(?1,?2,?3,?4)
-        ON CONFLICT(rid) DO UPDATE SET service=excluded.service,instance=excluded.instance,opaque_key=excluded.opaque_key)",
-        listing, service, instance, key);
+    if (service.empty() || key.empty()) return;
+    if (scope == "account") {
+        const auto instance = textMember(body, "instance");
+        if (instance.empty()) return;
+        write(db, R"(INSERT INTO ops_portable_listing_key VALUES(?1,?2,?3,?4)
+            ON CONFLICT(rid) DO UPDATE SET service=excluded.service,instance=excluded.instance,opaque_key=excluded.opaque_key)",
+            listing, service, instance, key);
+    } else if (scope == "public") {
+        write(db, R"(INSERT INTO ops_portable_listing_key VALUES(?1,?2,'',?3)
+            ON CONFLICT(rid) DO UPDATE SET service=excluded.service,instance='',opaque_key=excluded.opaque_key)",
+            listing, service, key);
+    }
 }
 
 void indexFileLocator(const Database &db, RowId fileRid, const musicdata::Value &body)

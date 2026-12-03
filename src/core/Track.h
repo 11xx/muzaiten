@@ -113,6 +113,8 @@ struct Track {
     // Non-secret catalogue item keys for "Go to album" and "Go to artist" navigation.
     QString extensionAlbumKey;
     QString extensionArtistKey;
+    // Stated recording ISRC carried from extension metadata/catalogue (never minted by host).
+    QString isrc;
 
     bool hasServiceSource() const
     {

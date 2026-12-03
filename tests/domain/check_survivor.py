@@ -586,6 +586,22 @@ def test_survivor_suite(root: Path):
         shutil.copytree(g0_core_dir, schema19_dir)
         con = sqlite3.connect(schema19_dir / "core.sqlite")
         try:
+            con.execute("DROP TABLE IF EXISTS ops_local_credit_artist")
+            con.execute("DROP TABLE IF EXISTS ops_observation_identity_v29")
+            con.execute("DROP TABLE IF EXISTS ops_observation_identity")
+            con.execute(
+                "CREATE TABLE ops_observation_identity(\n"
+                "        extension TEXT NOT NULL COLLATE BINARY,\n"
+                "        account TEXT NOT NULL COLLATE BINARY,\n"
+                "        service TEXT NOT NULL COLLATE BINARY,\n"
+                "        item TEXT NOT NULL COLLATE BINARY,\n"
+                "        opaque_key TEXT NOT NULL COLLATE BINARY,\n"
+                "        subject_kind INTEGER NOT NULL,\n"
+                "        record_kind TEXT NOT NULL COLLATE BINARY,\n"
+                "        public_id TEXT NOT NULL COLLATE BINARY UNIQUE REFERENCES identity(public_id),\n"
+                "        PRIMARY KEY(extension,account,service,item,opaque_key,subject_kind,record_kind)\n"
+                "    ) WITHOUT ROWID"
+            )
             con.execute("DROP TABLE IF EXISTS ops_file_summary")
             con.execute("DROP TABLE IF EXISTS ops_chromaprint_band")
             con.execute("DROP TABLE IF EXISTS ops_chromaprint_index")

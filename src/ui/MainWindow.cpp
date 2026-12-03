@@ -4046,7 +4046,25 @@ QVector<SavedQueuePlaylistEntry> MainWindow::savedQueuePlaylistEntries() const
             const auto route = m_core->serviceRouting()->routeTrack(track);
             const auto wait = m_core->serviceRouting()->playbackWaitReason(track, route);
             if (route.status != ServiceRouteResult::Status::Routed || !wait.isEmpty()) {
-                item.routeIssue.kind = ListingRouteFailure::Kind::NoProvider;
+                switch (route.status) {
+                case ServiceRouteResult::Status::Ambiguous:
+                    item.routeIssue.kind = ListingRouteFailure::Kind::Ambiguous;
+                    break;
+                case ServiceRouteResult::Status::AccountNotSignedIn:
+                    item.routeIssue.kind = ListingRouteFailure::Kind::AccountNotSignedIn;
+                    break;
+                case ServiceRouteResult::Status::ChooseAccount:
+                    item.routeIssue.kind = ListingRouteFailure::Kind::ChooseAccount;
+                    break;
+                case ServiceRouteResult::Status::ExtensionDisabled:
+                    item.routeIssue.kind = ListingRouteFailure::Kind::ExtensionDisabled;
+                    break;
+                case ServiceRouteResult::Status::ConnectionsLoading:
+                case ServiceRouteResult::Status::NoProvider:
+                case ServiceRouteResult::Status::Routed:
+                    item.routeIssue.kind = ListingRouteFailure::Kind::NoProvider;
+                    break;
+                }
                 item.routeIssue.message = wait.isEmpty() ? route.message : wait;
             }
             item.ordinal = i;
@@ -4899,14 +4917,13 @@ QHash<QString, std::pair<int, QString>> MainWindow::lookupExtensionTrackRatings(
     QHash<QString, std::string> pathToRec;
     std::vector<std::string> subjects;
     subjects.reserve(static_cast<std::size_t>(mediaPaths.size()));
+    const auto routing = m_core->serviceRouting();
     for (const QString &path : mediaPaths) {
         const auto ref = MediaRef::fromUri(path);
         if (!ref) continue;
-        const auto rec = core->observationIdentity(
-            ExtensionCatalogue::mediaTrackIdentity(ref->extensionId, ref->item,
-                                                   muzaiten::musicdata::RecordKind::Recording));
-        if (!rec || !*rec || (*rec)->empty()) continue;
-        std::string canonical = **rec;
+        const auto match = resolveExtensionObservation(*core, *routing, *ref);
+        if (!match.found()) continue;
+        std::string canonical = match.recordingId;
         if (const auto canon = core->canonical(muzaiten::domain::AliasRelation::SameAs, canonical);
             canon && !canon->canonical.empty()) {
             canonical = canon->canonical;

@@ -1,6 +1,7 @@
 #include "domain/PortableMatch.h"
 
 #include "domain/CoreGraph.h"
+#include "domain/CoreSchema.h"
 #include "domain/PairProtocol.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TransformRecords.h"
@@ -103,22 +104,33 @@ std::vector<Offer> offers(const Database &db, std::string_view recording)
 
     // Start from either endpoint. At least one accepted edge for the
     // exact coordinate must start at a listing issued by this installation.
+    const bool hasObservationScope = pragma(db, "PRAGMA user_version") >= observationCoordinateSchemaVersion;
     Query sourceKeys(db, R"(SELECT DISTINCT s.service,s.instance,s.opaque_key
         FROM link_key k INDEXED BY link_to CROSS JOIN ops_portable_listing_key s ON s.rid=k.from_rid
-        WHERE k.to_rid=?1 AND k.relation='listing-of' AND k.state=3 ORDER BY 1,2,3)", *row);
+        WHERE k.to_rid=?1 AND k.relation='listing-of' AND k.state=3 AND s.instance<>'' ORDER BY 1,2,3)", *row);
     while (sourceKeys.next()) {
         budget.step();
         const auto service = sourceKeys.text(0);
         const auto instance = sourceKeys.text(1);
         const auto key = sourceKeys.text(2);
-        Query matched(db, R"(SELECT l.k,t.public_id,o.account FROM ops_portable_listing_key s
-            CROSS JOIN link_key l ON l.from_rid=s.rid AND l.relation='listing-of' AND l.state=3
-            CROSS JOIN entity e ON e.rid=l.to_rid AND e.kind='recording'
-            CROSS JOIN identity t ON t.rid=e.rid CROSS JOIN identity q ON q.rid=s.rid
-            LEFT JOIN ops_observation_identity o ON o.public_id=q.public_id AND o.record_kind='listing'
-                AND o.service=s.service AND o.opaque_key=s.opaque_key
-                AND o.extension || '/' || o.account || '/' || o.item || '/recording'=s.instance
-            WHERE s.service=?1 AND s.instance=?2 AND s.opaque_key=?3)", service, instance, key);
+        const char *matchedSql = hasObservationScope
+            ? R"(SELECT l.k,t.public_id,o.account FROM ops_portable_listing_key s
+                CROSS JOIN link_key l ON l.from_rid=s.rid AND l.relation='listing-of' AND l.state=3
+                CROSS JOIN entity e ON e.rid=l.to_rid AND e.kind='recording'
+                CROSS JOIN identity t ON t.rid=e.rid CROSS JOIN identity q ON q.rid=s.rid
+                LEFT JOIN ops_observation_identity o ON o.scope=1 AND o.public_id=q.public_id AND o.record_kind='listing'
+                    AND o.service=s.service AND o.opaque_key=s.opaque_key
+                    AND o.extension || '/' || o.account || '/' || o.item || '/recording'=s.instance
+                WHERE s.service=?1 AND s.instance=?2 AND s.opaque_key=?3 AND s.instance<>'')"
+            : R"(SELECT l.k,t.public_id,o.account FROM ops_portable_listing_key s
+                CROSS JOIN link_key l ON l.from_rid=s.rid AND l.relation='listing-of' AND l.state=3
+                CROSS JOIN entity e ON e.rid=l.to_rid AND e.kind='recording'
+                CROSS JOIN identity t ON t.rid=e.rid CROSS JOIN identity q ON q.rid=s.rid
+                LEFT JOIN ops_observation_identity o ON o.public_id=q.public_id AND o.record_kind='listing'
+                    AND o.service=s.service AND o.opaque_key=s.opaque_key
+                    AND o.extension || '/' || o.account || '/' || o.item || '/recording'=s.instance
+                WHERE s.service=?1 AND s.instance=?2 AND s.opaque_key=?3 AND s.instance<>'')";
+        Query matched(db, matchedSql, service, instance, key);
         Proofs candidates;
         bool local = false;
         while (matched.next()) {

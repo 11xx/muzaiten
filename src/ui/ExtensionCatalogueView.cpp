@@ -1203,9 +1203,21 @@ Track ExtensionCatalogueView::trackFromCatalogueItem(const Item &item) const
     track.artistName = credits(item);
     if (const auto *cr = std::get_if<QVector<Credit>>(&item.fields.credits)) {
         for (const auto &credit : *cr) {
-            if (!credit.artist.ref.key.isEmpty() && !credit.artist.ref.key.startsWith(QLatin1String("name-"))) {
-                track.extensionArtistKey = credit.artist.ref.key;
+            if (credit.artist && !credit.artist->ref.key.isEmpty()
+                && !credit.artist->ref.key.startsWith(QLatin1String("name-"))) {
+                track.extensionArtistKey = credit.artist->ref.key;
                 break;
+            }
+        }
+    }
+    if (const auto *ids = std::get_if<QVector<QString>>(&item.fields.identifiers)) {
+        for (const QString &raw : *ids) {
+            if (raw.startsWith(QLatin1String("isrc:"), Qt::CaseInsensitive)) {
+                const QString code = raw.mid(5).trimmed();
+                if (!code.isEmpty() && code.size() <= 32 && !code.contains(QLatin1String("://"))) {
+                    track.isrc = code;
+                    break;
+                }
             }
         }
     }
@@ -4022,14 +4034,14 @@ void ExtensionCatalogueView::appendGoToNavigationActions(QMenu *menu, const Item
     QSet<QString> seenArtistKeys;
     if (const auto *cr = std::get_if<QVector<Credit>>(&item.fields.credits)) {
         for (const auto &credit : *cr) {
-            if (credit.artist.ref.key.isEmpty() || credit.artist.ref.key.startsWith(u"name-"_s)) continue;
-            if (seenArtistKeys.contains(credit.artist.ref.key)) continue;
-            seenArtistKeys.insert(credit.artist.ref.key);
+            if (!credit.artist || credit.artist->ref.key.isEmpty() || credit.artist->ref.key.startsWith(u"name-"_s)) continue;
+            if (seenArtistKeys.contains(credit.artist->ref.key)) continue;
+            seenArtistKeys.insert(credit.artist->ref.key);
             const bool sameAsCurrent = excludeCurrentDetail && m_detailRoot
                 && m_detailRoot->kind == SubjectKind::Artist
-                && m_detailRoot->source.ref.key == credit.artist.ref.key;
+                && m_detailRoot->source.ref.key == credit.artist->ref.key;
             if (sameAsCurrent) continue;
-            Reference ref = credit.artist.ref;
+            Reference ref = credit.artist->ref;
             if (ref.service.isEmpty())
                 ref.service = serviceNameForItem(item, m_extension, routing.get(), SubjectKind::Artist);
             artistNavs.append({ref, credit.name});

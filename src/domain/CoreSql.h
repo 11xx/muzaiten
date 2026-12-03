@@ -98,6 +98,10 @@ void markSchemaVerified(VerifiedSchemaKey key);
 
 RowId pragma(const Database &db, const char *sql);
 std::optional<ListingObservationOwner> readListingObservationOwner(const Database &db, std::string_view listing);
+bool listingOwnedBy(const Database &db, std::string_view extension, std::string_view connection,
+    std::string_view listing, std::span<const std::string> allowedServices = {}, bool boundedRead = false);
+std::uint64_t recordObservationCollisionRefusal(std::string_view context,
+    const ExtensionCatalogue::ObservationIdentity &key);
 
 void verifyCoreSchemaObjects(const Database &db, RowId version);
 

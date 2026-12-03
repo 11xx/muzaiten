@@ -1509,6 +1509,9 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                     case ServiceRouteResult::Status::AccountNotSignedIn:
                         failure.kind = ListingRouteFailure::Kind::AccountNotSignedIn;
                         break;
+                    case ServiceRouteResult::Status::ChooseAccount:
+                        failure.kind = ListingRouteFailure::Kind::ChooseAccount;
+                        break;
                     case ServiceRouteResult::Status::ExtensionDisabled:
                         failure.kind = ListingRouteFailure::Kind::ExtensionDisabled;
                         break;
@@ -1530,7 +1533,8 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                 const auto failurePriority = [](ServiceRouteResult::Status status) {
                     switch (status) {
                     case ServiceRouteResult::Status::Ambiguous: return 4;
-                    case ServiceRouteResult::Status::AccountNotSignedIn: return 3;
+                    case ServiceRouteResult::Status::AccountNotSignedIn:
+                    case ServiceRouteResult::Status::ChooseAccount: return 3;
                     case ServiceRouteResult::Status::ExtensionDisabled: return 2;
                     case ServiceRouteResult::Status::ConnectionsLoading:
                     case ServiceRouteResult::Status::NoProvider: return 1;
@@ -1751,7 +1755,8 @@ void LibraryReader::trackFlags(QObject *context, Async::Revision revision, QVect
 {
     auto value = std::make_shared<TrackFlagBatch>();
     m_impl->workers.submitCancellable(context, revision,
-        [path = m_catalogue, budgets = m_impl->budgets, value, tracks = std::move(tracks)](ReadStores &owned, const auto &cancelled) {
+        [path = m_catalogue, budgets = m_impl->budgets, routing = m_impl->routing, value, tracks = std::move(tracks)]
+        (ReadStores &owned, const auto &cancelled) {
             const auto limits = budgets->snapshot();
             const auto checkFlagBudget = [&](qsizetype observed) {
                 if (observed > limits.trackFlagEntries) {
@@ -1787,6 +1792,7 @@ void LibraryReader::trackFlags(QObject *context, Async::Revision revision, QVect
             auto [core, snapshot] = owned.core.acquire(*path, QStringLiteral("track_flags"));
             const auto installation = requireRead(core.installation(), QStringLiteral("track_flags"));
             const auto roots = configuredLocalRoots(owned.library, {});
+            const auto serviceRouting = routing->snapshot();
             QSet<QString> resolved;
             for (const auto &track : tracks) {
                 if (cancelled()) return;
@@ -1794,13 +1800,9 @@ void LibraryReader::trackFlags(QObject *context, Async::Revision revision, QVect
                 checkFlagBudget(value->size() + 1);
                 auto subject = requireRead(SelectedRadioLibrary::observedRecording(core, track, roots),
                     QStringLiteral("track_flags"));
-                if (subject.empty() && isExtensionMedia(track.path)) {
-                    if (const auto ref = MediaRef::fromUri(track.path)) {
-                        const auto obs = requireRead(core.observationIdentity(
-                            ExtensionCatalogue::mediaTrackIdentity(ref->extensionId, ref->item,
-                                muzaiten::musicdata::RecordKind::Recording)), QStringLiteral("track_flags"));
-                        if (obs && !obs->empty()) subject = *obs;
-                    }
+                if (subject.empty() && track.hasServiceSource()) {
+                    const auto match = resolveExtensionObservation(core, *serviceRouting, track);
+                    if (match.found()) subject = match.recordingId;
                 }
                 auto &flags = (*value)[track.path];
                 if (subject.empty()) continue;
@@ -1842,18 +1844,15 @@ void LibraryReader::personalAnnotations(QObject *context, Async::Revision revisi
     Q_ASSERT(m_catalogue);
     auto result = std::make_shared<PersonalAnnotations>();
     m_impl->workers.submitCancellable(context, revision,
-        [path = m_catalogue, result, subject = std::move(subject), file = std::move(file)]
+        [path = m_catalogue, routing = m_impl->routing, result, subject = std::move(subject), file = std::move(file)]
         (ReadStores &owned, const auto &cancelled) {
             auto [core, snapshot] = owned.core.acquire(*path);
             const auto install = requireRead(core.installation());
+            const auto serviceRouting = routing->snapshot();
             auto original = subject.toStdString();
-            if (original.empty() && isExtensionMedia(file.path)) {
-                if (const auto ref = MediaRef::fromUri(file.path)) {
-                    const auto obs = requireRead(core.observationIdentity(
-                        ExtensionCatalogue::mediaTrackIdentity(ref->extensionId, ref->item,
-                            muzaiten::musicdata::RecordKind::Recording)));
-                    if (obs && !obs->empty()) original = *obs;
-                }
+            if (original.empty() && file.hasServiceSource()) {
+                const auto match = resolveExtensionObservation(core, *serviceRouting, file);
+                if (match.found()) original = match.recordingId;
             }
             if (original.empty() && !file.localFile) {
                 throw AsyncStoreRejection("Extension track has no Core annotations yet");

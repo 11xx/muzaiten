@@ -16,7 +16,7 @@ std::optional<ExtensionConnectionRef> ExtensionConnectionRef::read(const QJsonOb
     const QString id = object.value(QStringLiteral("connection")).toString();
     qint64 generation = 0;
     static const QRegularExpression format(QStringLiteral("\\A[0-9a-f]{32}\\z"));
-    if (!format.match(id).hasMatch()
+    if (id == QLatin1String("@extension") || !format.match(id).hasMatch()
         || !extensionPositiveInteger(object.value(QStringLiteral("generation")), generation)) return {};
     return ExtensionConnectionRef{id, generation};
 }

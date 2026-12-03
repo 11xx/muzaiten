@@ -442,28 +442,47 @@ std::string mintUnused(const Database &db, std::string_view kind)
 
 struct ObservationCoordinate {
     explicit ObservationCoordinate(const ExtensionCatalogue::ObservationIdentity &key)
-        : extension(key.extension.toStdString()), account(key.account.toStdString()),
+        : raw(key),
+          scope(static_cast<RowId>(key.scope)),
+          extension(key.extension.toStdString()), account(key.account.toStdString()),
           service(key.ref.service.toStdString()), item(key.ref.item.toStdString()), opaqueKey(key.ref.key.toStdString()),
-          subjectKind(static_cast<RowId>(key.subjectKind)), recordKind(recordName(key.recordKind))
+          recordKind(recordName(key.recordKind))
     {}
 
     std::optional<std::string> find(const Database &db) const
     {
         Query row(db, R"(SELECT public_id FROM ops_observation_identity
-            WHERE extension=?1 AND account=?2 AND service=?3 AND item=?4 AND opaque_key=?5
-                AND subject_kind=?6 AND record_kind=?7)", extension, account, service, item, opaqueKey, subjectKind, recordKind);
-        if (!row.next()) return {};
-        return std::string(row.text(0));
+            WHERE scope=?1 AND extension=?2 AND account=?3 AND service=?4 AND item=?5 AND opaque_key=?6
+                AND record_kind=?7)", scope, extension, account, service, item, opaqueKey, recordKind);
+        if (row.next()) return std::string(row.text(0));
+        if (raw.scope == ExtensionCatalogue::ObservationScope::Account) {
+            Query legacy(db, R"(SELECT public_id FROM ops_observation_identity_v29
+                WHERE extension=?1 AND account=?2 AND service=?3 AND item=?4 AND opaque_key=?5
+                    AND record_kind=?6)", extension, account, service, item, opaqueKey, recordKind);
+            std::optional<std::string> found;
+            while (legacy.next()) {
+                if (found) {
+                    recordObservationCollisionRefusal("admit", raw);
+                    fail(CoreErrorCode::Rejected, "observation_identity_collision");
+                }
+                found = std::string(legacy.text(0));
+            }
+            if (found) return found;
+        }
+        return std::nullopt;
     }
 
     void insert(const Database &db, std::string_view id) const
     {
-        write(db, "INSERT INTO ops_observation_identity VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-            extension, account, service, item, opaqueKey, subjectKind, recordKind, id);
+        write(db, R"(INSERT INTO ops_observation_identity(
+                scope,extension,account,service,item,opaque_key,record_kind,public_id)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8))",
+            scope, extension, account, service, item, opaqueKey, recordKind, id);
     }
 
+    ExtensionCatalogue::ObservationIdentity raw;
+    RowId scope;
     std::string extension, account, service, item, opaqueKey;
-    RowId subjectKind;
     std::string_view recordKind;
 };
 
@@ -472,28 +491,116 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
 {
     ExtensionCatalogue::ObservationAssignments assignments;
     std::vector<std::pair<ObservationCoordinate, std::string>> fresh;
+    std::set<std::string> mintedInBatch;
+    const auto mintDistinct = [&](std::string_view kind) {
+        for (;;) {
+            auto id = mintUnused(db, kind);
+            if (mintedInBatch.insert(id).second) return id;
+        }
+    };
+
     const auto &keys = observation.requiredIdentities();
+    if (keys.isEmpty()) fail(CoreErrorCode::Rejected, "Invalid prepared catalogue observation");
     for (const auto &key : keys) {
         checkCancelled(cancelled);
+        if (!key.valid()) fail(CoreErrorCode::Rejected, "Invalid observation coordinate");
         ObservationCoordinate coordinate(key);
         auto id = coordinate.find(db);
         if (!id) {
-            id = mintUnused(db, coordinate.recordKind);
+            id = mintDistinct(coordinate.recordKind);
             fresh.emplace_back(std::move(coordinate), *id);
         }
         assignments.insert(key, std::move(*id));
     }
-    const auto evidence = mintUnused(db, "evidence");
+
+    const std::string &subjectId = assignments.value(observation.subjectIdentity());
+    const auto listingKey = observation.listingIdentity();
+    const std::string listingId = listingKey ? assignments.value(*listingKey) : std::string{};
+
+    QHash<qsizetype, std::string> localCreditArtists;
+    std::vector<std::tuple<std::string, RowId, std::string, std::string>> freshLocalCredits;
+    for (const auto &slot : observation.localCreditSlots()) {
+        checkCancelled(cancelled);
+        const std::string nameUtf8 = slot.name.toUtf8().toStdString();
+        Query existing(db, R"(SELECT artist_id FROM ops_local_credit_artist
+            WHERE subject_id=?1 AND slot_index=?2 AND credit_name=?3)",
+            subjectId, static_cast<RowId>(slot.slotIndex), nameUtf8);
+        std::string artistId;
+        if (existing.next()) {
+            artistId = std::string(existing.text(0));
+        } else {
+            artistId = mintDistinct("artist");
+            freshLocalCredits.emplace_back(subjectId, static_cast<RowId>(slot.slotIndex), nameUtf8, artistId);
+        }
+        localCreditArtists.insert(slot.slotIndex, std::move(artistId));
+    }
+
+    GraphBudget budget(cancelled);
+    std::optional<ExtensionCatalogue::ObservationLinkAssignment> listingOfLink;
+    if (observation.emitsListingOf() && !listingId.empty()) {
+        const LinkKey listKey{listingId, "listing-of", EntityTarget{subjectId}};
+        bool skipListingOf = false;
+        std::vector<std::string> parents;
+        if (const auto keyRow = exactLinkKey(db, listKey)) {
+            const auto heads = storedHeads(db, {Link, *keyRow}, budget);
+            if (heads.size() > 1) {
+                skipListingOf = true;
+            } else {
+                for (const auto &head : heads) {
+                    if (head.state == "accepted" || head.state == "rejected"
+                        || head.state == "retracted" || head.state == "disputed") {
+                        skipListingOf = true;
+                        break;
+                    }
+                    parents.push_back(head.id);
+                }
+            }
+        }
+        if (!skipListingOf) {
+            std::ranges::sort(parents);
+            listingOfLink = ExtensionCatalogue::ObservationLinkAssignment{
+                mintDistinct("link"), std::move(parents)};
+        }
+    }
+
+    std::vector<ExtensionCatalogue::ObservationIdentifiedByAssignment> identifiedByLinks;
+    if (observation.effectiveScope() == ExtensionCatalogue::ObservationScope::Public) {
+        for (const auto &desired : observation.desiredIdentifiedBy()) {
+            checkCancelled(cancelled);
+            const auto fromIt = assignments.constFind(desired.from);
+            if (fromIt == assignments.cend()) continue;
+            const LinkKey key{*fromIt, "identified-by", LiteralTarget{desired.key}};
+            if (const auto keyRow = exactLinkKey(db, key)) {
+                if (!storedHeads(db, {Link, *keyRow}, budget).empty()) continue;
+            }
+            identifiedByLinks.push_back(ExtensionCatalogue::ObservationIdentifiedByAssignment{
+                *fromIt, desired.key, mintDistinct("link")});
+        }
+    }
+
+    const auto evidence = mintDistinct("evidence");
     const auto at = QDateTime::currentMSecsSinceEpoch();
     const auto installation = readInstallation(db);
-    const auto batch = observation.materialize(assignments, {evidence, installation.writerOrigin, at});
+    ExtensionCatalogue::ObservationFact fact{
+        evidence, installation.writerOrigin, at,
+        localCreditArtists, std::move(listingOfLink), std::move(identifiedByLinks)};
+    const auto batch = observation.materialize(assignments, fact);
     if (!batch) fail(CoreErrorCode::Rejected, "Invalid prepared catalogue observation");
     commit = acceptBatch(db, *batch, cancelled);
     for (const auto &[key, id] : fresh) key.insert(db, id);
+    for (const auto &[subj, slotIdx, name, artistId] : freshLocalCredits) {
+        write(db, R"(INSERT INTO ops_local_credit_artist(subject_id,slot_index,credit_name,artist_id)
+            VALUES(?1,?2,?3,?4))", subj, slotIdx, name, artistId);
+    }
 
-    ObservationAdmission result{assignments.value(keys[0]), assignments.value(keys[1]), evidence, {}};
-    for (qsizetype index = 2; index < keys.size(); ++index)
-        result.artists.push_back(assignments.value(keys[index]));
+    ObservationAdmission result{subjectId, listingId, evidence, {}};
+    for (const auto &key : keys) {
+        if (key == observation.subjectIdentity()) continue;
+        if (listingKey && key == *listingKey) continue;
+        result.artists.push_back(assignments.value(key));
+    }
+    for (const auto &slot : observation.localCreditSlots())
+        result.artists.push_back(localCreditArtists.value(slot.slotIndex));
     return {commit.frontier, commit.changed, false, {}, std::move(result)};
 }
 
@@ -748,7 +855,7 @@ Bytes encodeOutcome(const CoreCommandOutcome &outcome)
     if (const auto &observation = outcome.observation) {
         auto value = object();
         setMember(value, "subject", stringValue(observation->subject));
-        setMember(value, "listing", stringValue(observation->listing));
+        if (!observation->listing.empty()) setMember(value, "listing", stringValue(observation->listing));
         setMember(value, "evidence", stringValue(observation->evidence));
         setMember(value, "artists", idArray(observation->artists));
         setMember(body, "observation", std::move(value));
@@ -866,10 +973,11 @@ CoreCommandOutcome previousOutcome(const Query &row)
     for (const auto &id : *ids) outcome.revisions.emplace_back(asText(id));
     if (const auto *value = member(body, "observation")) {
         const auto subject = textMember(*value, "subject");
-        const auto listing = textMember(*value, "listing");
+        const auto *listingValue = member(*value, "listing");
+        const auto listing = listingValue ? asText(*listingValue) : std::string_view{};
         const auto evidence = textMember(*value, "evidence");
         const auto *artists = get<Value::Array>(member(*value, "artists"));
-        if (subject.empty() || listing.empty() || evidence.empty() || !artists)
+        if (subject.empty() || (listingValue && listing.empty()) || evidence.empty() || !artists)
             fail(CoreErrorCode::Storage, "Invalid Core observation receipt");
         auto &observation = outcome.observation.emplace(std::string(subject), std::string(listing), std::string(evidence));
         for (const auto &artist : *artists) observation.artists.emplace_back(asText(artist));
@@ -1021,28 +1129,6 @@ void checkSafeProposalEvidence(const Value &value, int depth = 0)
     }
 }
 
-bool listingOwnedByExtension(const Database &db, std::string_view extension, std::string_view connection,
-    std::string_view listing)
-{
-    if (extension.empty() || prefix(listing) != "listing") return false;
-    Query obs(db, R"(SELECT extension,account FROM ops_observation_identity
-        WHERE public_id=?1 AND record_kind='listing')", listing);
-    if (obs.next()) return obs.text(0) == extension && obs.text(1) == connection;
-    Query rec(db, R"(SELECT r.body FROM identity i JOIN entity e USING(rid) JOIN record r USING(rid)
-        WHERE i.public_id=?1 AND e.kind='listing')", listing);
-    if (!rec.next()) return false;
-    const auto body = decodeRecord(rec.bytes(0));
-    const auto instance = textMember(body, "instance");
-    if (instance.empty() || (connection.empty() && textMember(body, "scope") == "account")) return false;
-    std::string expected(extension);
-    expected.push_back('/');
-    if (!connection.empty()) {
-        expected.append(connection);
-        expected.push_back('/');
-    }
-    return instance.starts_with(expected);
-}
-
 CoreCommandOutcome proposeListingLink(const Database &db, const ProposeListingLink &proposal,
     const std::function<bool()> &cancelled, CatalogueCommit &commit)
 {
@@ -1055,7 +1141,7 @@ CoreCommandOutcome proposeListingLink(const Database &db, const ProposeListingLi
         fail(CoreErrorCode::Rejected, "Link proposal evidence must be a map");
     checkSafeProposalEvidence(evidenceValue);
 
-    if (!listingOwnedByExtension(db, proposal.extension, proposal.connection, proposal.listing))
+    if (!listingOwnedBy(db, proposal.extension, proposal.connection, proposal.listing, proposal.allowedServices))
         fail(CoreErrorCode::Rejected, "scope_denied");
     Query heldListing(db, R"(SELECT 1 FROM identity i JOIN entity e USING(rid)
         WHERE i.public_id=?1 AND e.kind='listing')", proposal.listing);

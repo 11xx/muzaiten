@@ -1471,6 +1471,9 @@ bool provisionalScannerRecording(const Database &db, RowId former, std::string_v
         return false;
     if (Query(db, "SELECT 1 FROM ops_observation_identity WHERE public_id=?1 LIMIT 1", recordingId).next())
         return false;
+    if (hasTable(db, "ops_observation_identity_v29")
+        && Query(db, "SELECT 1 FROM ops_observation_identity_v29 WHERE public_id=?1 LIMIT 1", recordingId).next())
+        return false;
     if (hasTable(db, "occurrence")
         && Query(db, "SELECT 1 FROM occurrence WHERE recording_rid=?1 OR bound_to_rid=?1 LIMIT 1", *recordingRid).next())
         return false;
@@ -1544,6 +1547,10 @@ bool provisionalScannerTrack(const Database &db, RowId former, std::string_view 
     if (Query(db, "SELECT 1 FROM ops_binding_restore WHERE target=?1 LIMIT 1", trackId).next())
         return false;
     if (Query(db, "SELECT 1 FROM ops_observation_identity WHERE public_id IN (?1,?2) LIMIT 1",
+            trackId, releaseId).next())
+        return false;
+    if (hasTable(db, "ops_observation_identity_v29")
+        && Query(db, "SELECT 1 FROM ops_observation_identity_v29 WHERE public_id IN (?1,?2) LIMIT 1",
             trackId, releaseId).next())
         return false;
     if (hasTable(db, "occurrence")

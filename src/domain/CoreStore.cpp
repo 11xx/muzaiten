@@ -38,6 +38,7 @@
 #include "musicdata/TypeId.h"
 #include "mpd/MpdCatalogueSql.h"
 
+#include <QDebug>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -261,7 +262,10 @@ const std::vector<std::string_view> &expectedCoreSchemaDefinitions(RowId version
     if (version >= viewSchemaVersion) appendRange(viewSchema);
     if (version >= commandSchemaVersion) appendRange(commandSchema);
     if (version >= pairSchemaVersion) appendRange(corePairSchema);
-    if (version >= observationSchemaVersion) appendRange(observationSchema);
+    if (version >= observationSchemaVersion && version < observationCoordinateSchemaVersion)
+        appendRange(observationSchema);
+    if (version >= observationCoordinateSchemaVersion)
+        appendRange(observationCoordinateSchema);
     if (version >= sourceSchemaVersion) definitions.push_back(sourceSchema);
     if (version >= placementSchemaVersion) appendRange(filePlacementSchema);
     if (version >= captureSchemaVersion) appendRange(fileCaptureSchema);
@@ -464,7 +468,8 @@ enum class FileState {
     AdHocContentProof = adHocContentProofSchemaVersion,
     ChromaprintMatch = chromaprintMatchSchemaVersion,
     FileSummary = fileSummarySchemaVersion,
-    FileSummaryRadio = fileSummaryRadioSchemaVersion
+    FileSummaryRadio = fileSummaryRadioSchemaVersion,
+    ObservationCoordinate = observationCoordinateSchemaVersion
 };
 
 FileState diskFile(const fs::path &file)
@@ -505,6 +510,7 @@ FileState diskFile(const fs::path &file)
     case chromaprintMatchSchemaVersion: return FileState::ChromaprintMatch;
     case fileSummarySchemaVersion: return FileState::FileSummary;
     case fileSummaryRadioSchemaVersion: return FileState::FileSummaryRadio;
+    case observationCoordinateSchemaVersion: return FileState::ObservationCoordinate;
     default: fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
     }
 }
@@ -573,7 +579,7 @@ void upgrade(const Database &db, const GenerationId &generation, const std::func
     if (version < pairSchemaVersion)
         for (const auto *definition : corePairSchema) db.exec(definition);
     if (version < observationSchemaVersion)
-        for (const auto *definition : observationSchema) db.exec(definition);
+        for (const auto *definition : observationCoordinateSchema) db.exec(definition);
     if (version < sourceSchemaVersion) {
         db.exec(sourceSchema);
         SourceIndexWriter::backfill(db, cancelled);
@@ -685,6 +691,42 @@ void upgrade(const Database &db, const GenerationId &generation, const std::func
         db.exec("DROP TABLE ops_file_summary");
         db.exec(fileSummaryRadioSchema);
     }
+    if (version < observationCoordinateSchemaVersion) {
+        if (version >= observationSchemaVersion) {
+            db.exec(observationCoordinateSchema[2]); // ops_observation_identity_v29
+            db.exec(R"(INSERT INTO ops_observation_identity_v29(
+                    extension,account,service,item,opaque_key,subject_kind,record_kind,public_id)
+                SELECT extension,account,service,item,opaque_key,subject_kind,record_kind,public_id
+                FROM ops_observation_identity)");
+            db.exec("DROP TABLE ops_observation_identity");
+            db.exec(observationCoordinateSchema[0]); // v30 ops_observation_identity
+            db.exec(observationCoordinateSchema[1]); // ops_observation_by_id
+            db.exec(observationCoordinateSchema[3]); // ops_observation_v29_coordinate
+            db.exec(observationCoordinateSchema[4]); // ops_observation_v29_by_id
+            db.exec(observationCoordinateSchema[5]); // ops_local_credit_artist
+            db.exec(R"(INSERT INTO ops_observation_identity(
+                    scope,extension,account,service,item,opaque_key,record_kind,public_id)
+                SELECT 1,v.extension,v.account,v.service,v.item,v.opaque_key,v.record_kind,v.public_id
+                FROM ops_observation_identity_v29 v
+                WHERE v.extension<>'' AND v.account<>''
+                  AND NOT EXISTS (
+                      SELECT 1 FROM ops_observation_identity_v29 other
+                      WHERE other.extension=v.extension AND other.account=v.account
+                        AND other.service=v.service AND other.item=v.item
+                        AND other.opaque_key=v.opaque_key AND other.record_kind=v.record_kind
+                        AND other.subject_kind<>v.subject_kind
+                  ))");
+        }
+        if (version >= portableProvenanceSchemaVersion) {
+            Query listings(db, R"(SELECT e.rid,r.body FROM entity e JOIN record r USING(rid) WHERE e.kind='listing')");
+            while (listings.next()) {
+                if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Core schema upgrade cancelled");
+                const auto body = musicdata::decodeRecord(listings.bytes(1));
+                if (musicdata::textMember(body, "scope") == "public")
+                    indexPortableListingKey(db, listings.integer(0), body);
+            }
+        }
+    }
     db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     tx.commit();
 }
@@ -741,7 +783,7 @@ void initializeCoreSchema(const Database &db, std::string_view generation, std::
     installViewIndexes(db);
     for (const auto *definition : commandSchema) db.exec(definition);
     for (const auto *definition : corePairSchema) db.exec(definition);
-    for (const auto *definition : observationSchema) db.exec(definition);
+    for (const auto *definition : observationCoordinateSchema) db.exec(definition);
     db.exec(sourceSchema);
     for (const auto *definition : filePlacementSchema) db.exec(definition);
     for (const auto *definition : fileCaptureSchema) db.exec(definition);
@@ -4544,16 +4586,173 @@ CoreResult<bool> CoreStore::hasOwnOriginTrust(std::string_view origin) const
     });
 }
 
+namespace {
+std::atomic<std::uint64_t> g_observationCollisionRefusals{0};
+}
+
+std::uint64_t detail::recordObservationCollisionRefusal(std::string_view context,
+    const ExtensionCatalogue::ObservationIdentity &key)
+{
+    const auto count = g_observationCollisionRefusals.fetch_add(1, std::memory_order_relaxed) + 1;
+    qWarning() << "Refusing durable observation on colliding v29 coordinate"
+               << QByteArrayView(context.data(), static_cast<qsizetype>(context.size()))
+               << "ext=" << key.extension << "account=" << key.account
+               << "service=" << key.ref.service << "item=" << key.ref.item << "key=" << key.ref.key
+               << "record_kind=" << musicdata::recordName(key.recordKind)
+               << "refusals=" << count;
+    return count;
+}
+
+std::uint64_t CoreStore::observationCollisionRefusals()
+{
+    return g_observationCollisionRefusals.load(std::memory_order_relaxed);
+}
+
 CoreResult<std::optional<std::string>> CoreStore::observationIdentity(const ExtensionCatalogue::ObservationIdentity &key) const
 {
     return storeResult([&]() -> std::optional<std::string> {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (!key.valid()) return std::nullopt;
+        if (db->version < observationSchemaVersion) return std::nullopt;
+        const std::string ext = key.extension.toStdString();
+        const std::string acct = key.account.toStdString();
+        const std::string svc = key.ref.service.toStdString();
+        const std::string item = key.ref.item.toStdString();
+        const std::string opaque = key.ref.key.toStdString();
+        const auto kind = musicdata::recordName(key.recordKind);
+        if (db->version >= observationCoordinateSchemaVersion) {
+            Query row(db->sql, R"(SELECT public_id FROM ops_observation_identity
+                WHERE scope=?1 AND extension=?2 AND account=?3 AND service=?4 AND item=?5 AND opaque_key=?6
+                    AND record_kind=?7)",
+                static_cast<RowId>(key.scope), ext, acct, svc, item, opaque, kind);
+            if (row.next()) return std::string(row.text(0));
+            if (key.scope == ExtensionCatalogue::ObservationScope::Account) {
+                Query legacy(db->sql, R"(SELECT public_id FROM ops_observation_identity_v29
+                    WHERE extension=?1 AND account=?2 AND service=?3 AND item=?4 AND opaque_key=?5
+                        AND record_kind=?6)",
+                    ext, acct, svc, item, opaque, kind);
+                std::optional<std::string> found;
+                while (legacy.next()) {
+                    if (found) {
+                        detail::recordObservationCollisionRefusal("lookup", key);
+                        fail(CoreErrorCode::Rejected, "observation_identity_collision");
+                    }
+                    found = std::string(legacy.text(0));
+                }
+                if (found) return found;
+            }
+            return std::nullopt;
+        }
+        if (key.scope != ExtensionCatalogue::ObservationScope::Account) return std::nullopt;
         Query row(db->sql, R"(SELECT public_id FROM ops_observation_identity
             WHERE extension=?1 AND account=?2 AND service=?3 AND item=?4 AND opaque_key=?5
-                AND subject_kind=?6 AND record_kind=?7)", key.extension.toStdString(), key.account.toStdString(),
-            key.ref.service.toStdString(), key.ref.item.toStdString(), key.ref.key.toStdString(),
-            static_cast<RowId>(key.subjectKind), recordName(key.recordKind));
-        return row.next() ? std::optional(std::string(row.text(0))) : std::nullopt;
+                AND record_kind=?6)",
+            ext, acct, svc, item, opaque, kind);
+        std::optional<std::string> found;
+        while (row.next()) {
+            if (found) {
+                detail::recordObservationCollisionRefusal("lookup-v29", key);
+                fail(CoreErrorCode::Rejected, "observation_identity_collision");
+            }
+            found = std::string(row.text(0));
+        }
+        return found;
+    });
+}
+
+CoreResult<std::optional<std::string>> CoreStore::recordingForHeldListing(std::string_view listing,
+    const CoreViewOptions &options) const
+{
+    return storeResult([&]() -> std::optional<std::string> {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (listing.empty() || musicdata::prefix(listing) != "listing") return std::nullopt;
+        std::optional<Transaction> snapshot;
+        if (db->writable) snapshot.emplace(db->sql, false);
+        const auto listingRid = identityRow(db->sql, listing);
+        if (!listingRid) return std::nullopt;
+        GraphBudget budget(options.cancelled, options.maxRows, options.maxBytes);
+        const GraphTrust trust(options.trust);
+        std::set<std::string> recordings;
+        if (db->version >= assertionSchemaVersion) {
+            Query targets(db->sql, R"(SELECT i.public_id,k.to_rid FROM link_key k JOIN identity i ON i.rid=k.to_rid
+                WHERE k.from_rid=?1 AND k.relation='listing-of' AND k.state=3 AND k.to_rid IS NOT NULL
+                ORDER BY i.public_id)", *listingRid);
+            while (targets.next()) {
+                budget.step();
+                const std::string target(targets.text(0));
+                const auto kind = musicdata::prefix(target);
+                if (kind == "recording") {
+                    const auto group = readCanonical(db->sql, AliasRelation::SameAs, target, trust, budget);
+                    recordings.insert(group.canonical);
+                } else if (kind == "track") {
+                    Query plays(db->sql, R"(SELECT r.public_id FROM link_key k JOIN identity r ON r.rid=k.to_rid
+                        WHERE k.from_rid=?1 AND k.relation='plays-recording' AND k.state=3 AND k.to_rid IS NOT NULL)",
+                        targets.integer(1));
+                    while (plays.next()) {
+                        budget.step();
+                        const auto group = readCanonical(db->sql, AliasRelation::SameAs, plays.text(0), trust, budget);
+                        recordings.insert(group.canonical);
+                    }
+                }
+            }
+        }
+        if (recordings.size() == 1) return *recordings.begin();
+        if (recordings.size() > 1) return std::nullopt;
+
+        // Pre-S1 account-scoped observations may predate listing-of edges; inspect scoped legacy siblings only.
+        Query rec(db->sql, R"(SELECT r.body FROM entity e JOIN record r USING(rid)
+            WHERE e.rid=?1 AND e.kind='listing')", *listingRid);
+        if (!rec.next()) return std::nullopt;
+        const auto body = musicdata::decodeRecord(rec.bytes(0));
+        if (musicdata::textMember(body, "scope") != "account") return std::nullopt;
+        if (db->version >= observationCoordinateSchemaVersion) {
+            Query sibling(db->sql, R"(SELECT DISTINCT s.public_id FROM ops_observation_identity l
+                JOIN ops_observation_identity s ON s.scope=1 AND s.extension=l.extension AND s.account=l.account
+                    AND s.service=l.service AND s.item=l.item AND s.opaque_key=l.opaque_key
+                    AND s.record_kind='recording'
+                WHERE l.scope=1 AND l.public_id=?1 AND l.record_kind='listing')", listing);
+            while (sibling.next()) {
+                budget.step();
+                if (db->version >= assertionSchemaVersion) {
+                    const auto group = readCanonical(db->sql, AliasRelation::SameAs, sibling.text(0), trust, budget);
+                    recordings.insert(group.canonical);
+                } else {
+                    recordings.emplace(sibling.text(0));
+                }
+            }
+            if (recordings.empty()) {
+                Query legacy(db->sql, R"(SELECT DISTINCT s.public_id FROM ops_observation_identity_v29 l
+                    JOIN ops_observation_identity_v29 s ON s.extension=l.extension AND s.account=l.account
+                        AND s.service=l.service AND s.item=l.item AND s.opaque_key=l.opaque_key
+                        AND s.subject_kind=l.subject_kind AND s.record_kind='recording'
+                    WHERE l.public_id=?1 AND l.record_kind='listing')", listing);
+                while (legacy.next()) {
+                    budget.step();
+                    if (db->version >= assertionSchemaVersion) {
+                        const auto group = readCanonical(db->sql, AliasRelation::SameAs, legacy.text(0), trust, budget);
+                        recordings.insert(group.canonical);
+                    } else {
+                        recordings.emplace(legacy.text(0));
+                    }
+                }
+            }
+        } else if (db->version >= observationSchemaVersion) {
+            Query sibling(db->sql, R"(SELECT DISTINCT s.public_id FROM ops_observation_identity l
+                JOIN ops_observation_identity s ON s.extension=l.extension AND s.account=l.account
+                    AND s.service=l.service AND s.item=l.item AND s.opaque_key=l.opaque_key
+                    AND s.subject_kind=l.subject_kind AND s.record_kind='recording'
+                WHERE l.public_id=?1 AND l.record_kind='listing')", listing);
+            while (sibling.next()) {
+                budget.step();
+                if (db->version >= assertionSchemaVersion) {
+                    const auto group = readCanonical(db->sql, AliasRelation::SameAs, sibling.text(0), trust, budget);
+                    recordings.insert(group.canonical);
+                } else {
+                    recordings.emplace(sibling.text(0));
+                }
+            }
+        }
+        return recordings.size() == 1 ? std::optional<std::string>(*recordings.begin()) : std::nullopt;
     });
 }
 
@@ -5558,47 +5757,126 @@ CoreResult<std::vector<RecordingSource>> CoreStore::recordingSources(std::string
     return queryView(options, [&](CoreView &view) { return view.recordingSources(recording); });
 }
 
+namespace detail {
+namespace {
+std::optional<std::pair<std::string_view, std::string_view>> parseAccountInstanceOwner(std::string_view instance)
+{
+    const auto firstSlash = instance.find('/');
+    if (firstSlash == std::string_view::npos || firstSlash == 0) return std::nullopt;
+    const auto ext = instance.substr(0, firstSlash);
+    const auto rest = instance.substr(firstSlash + 1);
+    const auto secondSlash = rest.find('/');
+    const auto acct = secondSlash == std::string_view::npos ? rest : rest.substr(0, secondSlash);
+    if (acct.empty()) return std::nullopt;
+    return std::pair{ext, acct};
+}
+} // namespace
+
+bool listingOwnedBy(const Database &db, std::string_view extension, std::string_view connection,
+    std::string_view listing, std::span<const std::string> allowedServices, bool boundedRead)
+{
+    if (extension.empty() || listing.empty() || musicdata::prefix(listing) != "listing")
+        return false;
+    if (connection == ExtensionCatalogue::extensionOwnerAccountTokenUtf8)
+        return false;
+
+    Query rec(db, R"(SELECT r.body FROM identity i JOIN entity e USING(rid) JOIN record r USING(rid)
+        WHERE i.public_id=?1 AND e.kind='listing')", listing);
+    if (!rec.next()) return false;
+    const auto bytes = rec.bytes(0);
+    if (boundedRead && bytes.size() > 64 * 1024)
+        fail(CoreErrorCode::ResourceRefused, "Listing exceeds the projection limit");
+    const auto body = musicdata::decodeRecord(bytes, boundedRead ? 256 * 1024 : CatalogueBatch::maxBytes);
+    const auto scope = musicdata::textMember(body, "scope");
+    const auto service = musicdata::textMember(body, "service");
+    const auto instance = musicdata::textMember(body, "instance");
+
+    if (scope == "public") {
+        if (!instance.empty() || service.empty()) return false;
+        return std::ranges::find(allowedServices, service) != allowedServices.end();
+    }
+    if (scope != "account") return false;
+
+    const auto parsed = parseAccountInstanceOwner(instance);
+    if (!parsed) return false;
+    const auto [instExt, instAcct] = *parsed;
+    if (instExt != extension) return false;
+    const bool extensionOwned = instAcct == ExtensionCatalogue::extensionOwnerAccountTokenUtf8;
+    if (!extensionOwned && (connection.empty() || instAcct != connection))
+        return false;
+
+    const auto version = pragma(db, "PRAGMA user_version");
+    const auto verifyRows = [&](Query &rows) -> bool {
+        while (rows.next()) {
+            if (rows.text(0) != instExt || rows.text(1) != instAcct)
+                return false;
+        }
+        return true;
+    };
+    if (version >= observationCoordinateSchemaVersion) {
+        Query obs(db, R"(SELECT extension,account FROM ops_observation_identity
+            WHERE scope=1 AND public_id=?1 AND record_kind='listing')", listing);
+        if (!verifyRows(obs)) return false;
+        Query legacy(db, R"(SELECT extension,account FROM ops_observation_identity_v29
+            WHERE public_id=?1 AND record_kind='listing')", listing);
+        if (!verifyRows(legacy)) return false;
+    } else if (version >= observationSchemaVersion) {
+        Query obs(db, R"(SELECT extension,account FROM ops_observation_identity
+            WHERE public_id=?1 AND record_kind='listing')", listing);
+        if (!verifyRows(obs)) return false;
+    }
+    return true;
+}
+
+std::optional<ListingObservationOwner> readListingObservationOwner(
+    const Database &db, std::string_view listing)
+{
+    const auto version = pragma(db, "PRAGMA user_version");
+    if (version < observationSchemaVersion) return std::nullopt;
+    std::optional<ListingObservationOwner> found;
+    const auto merge = [&](std::string_view ext, std::string_view acct) -> bool {
+        if (ext.empty() || acct.empty()) return true;
+        if (!found) {
+            found = ListingObservationOwner{std::string(ext), std::string(acct)};
+            return true;
+        }
+        if (found->extension != ext || found->account != acct) {
+            found.reset();
+            return false;
+        }
+        return true;
+    };
+    if (version >= observationCoordinateSchemaVersion) {
+        Query obs(db, R"(SELECT extension,account FROM ops_observation_identity
+            WHERE scope=1 AND public_id=?1 AND record_kind='listing')", listing);
+        while (obs.next()) {
+            if (!merge(obs.text(0), obs.text(1))) return std::nullopt;
+        }
+        Query legacy(db, R"(SELECT extension,account FROM ops_observation_identity_v29
+            WHERE public_id=?1 AND record_kind='listing')", listing);
+        while (legacy.next()) {
+            if (!merge(legacy.text(0), legacy.text(1))) return std::nullopt;
+        }
+        return found;
+    }
+    Query obs(db, R"(SELECT extension,account FROM ops_observation_identity
+        WHERE public_id=?1 AND record_kind='listing')", listing);
+    while (obs.next()) {
+        if (!merge(obs.text(0), obs.text(1))) return std::nullopt;
+    }
+    return found;
+}
+} // namespace detail
+
 CoreResult<bool> CoreStore::ownsListing(std::string_view extension, std::string_view connection,
-    std::string_view listing) const
+    std::string_view listing, std::span<const std::string> allowedServices) const
 {
     return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
-        if (extension.empty() || listing.empty() || musicdata::prefix(listing) != "listing")
-            return false;
         std::optional<Transaction> snapshot;
         if (db->writable) snapshot.emplace(db->sql, false);
-        if (db->version >= observationSchemaVersion) {
-            Query obs(db->sql, R"(SELECT extension,account FROM ops_observation_identity
-                WHERE public_id=?1 AND record_kind='listing')", listing);
-            if (obs.next()) return obs.text(0) == extension && obs.text(1) == connection;
-        }
-        Query rec(db->sql, R"(SELECT r.body FROM identity i JOIN entity e USING(rid) JOIN record r USING(rid)
-            WHERE i.public_id=?1 AND e.kind='listing')", listing);
-        if (!rec.next()) return false;
-        const auto bytes = rec.bytes(0);
-        if (db->readCancelled && bytes.size() > 64 * 1024)
-            fail(CoreErrorCode::ResourceRefused, "Listing exceeds the projection limit");
-        const auto body = musicdata::decodeRecord(bytes, db->readCancelled ? 256 * 1024 : CatalogueBatch::maxBytes);
-        const auto instance = musicdata::textMember(body, "instance");
-        if (instance.empty() || (connection.empty() && musicdata::textMember(body, "scope") == "account"))
-            return false;
-        std::string expectedPrefix(extension);
-        expectedPrefix.push_back('/');
-        if (!connection.empty()) {
-            expectedPrefix.append(connection);
-            expectedPrefix.push_back('/');
-        }
-        return instance.starts_with(expectedPrefix);
+        return detail::listingOwnedBy(db->sql, extension, connection, listing, allowedServices, bool(db->readCancelled));
     });
-}
-
-std::optional<ListingObservationOwner> detail::readListingObservationOwner(
-    const Database &db, std::string_view listing)
-{
-    Query obs(db, R"(SELECT extension,account FROM ops_observation_identity
-        WHERE public_id=?1 AND record_kind='listing')", listing);
-    if (!obs.next()) return std::nullopt;
-    return ListingObservationOwner{std::string(obs.text(0)), std::string(obs.text(1))};
 }
 
 CoreResult<std::optional<CoreStore::ListingObservationOwner>> CoreStore::listingObservationOwner(
@@ -5631,7 +5909,8 @@ CoreResult<std::vector<std::string>> CoreStore::listingCandidates(std::string_vi
 }
 
 CoreResult<std::optional<std::string>> CoreStore::listingForResolvedSubject(std::string_view extension,
-    std::string_view connection, std::string_view subject, const CoreViewOptions &options) const
+    std::string_view connection, std::string_view subject, const CoreViewOptions &options,
+    std::span<const std::string> allowedServices) const
 {
     return storeResult([&]() -> std::optional<std::string> {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
@@ -5641,6 +5920,7 @@ CoreResult<std::optional<std::string>> CoreStore::listingForResolvedSubject(std:
         GraphBudget budget(options.cancelled, options.maxRows, options.maxBytes);
         const auto group = readCanonical(db->sql, AliasRelation::SameAs, subject, GraphTrust(options.trust), budget);
         std::set<RowId> targets;
+        const bool bounded = bool(db->readCancelled);
         for (const auto &member : group.members) {
             budget.step();
             const auto row = identityRow(db->sql, member);
@@ -5654,15 +5934,6 @@ CoreResult<std::optional<std::string>> CoreStore::listingForResolvedSubject(std:
                     targets.insert(tracks.integer(0));
                 }
             }
-            if (db->version >= observationSchemaVersion) {
-                Query sibling(db->sql, R"(SELECT l.public_id FROM ops_observation_identity s
-                    JOIN ops_observation_identity l ON l.extension=s.extension AND l.account=s.account
-                      AND l.service=s.service AND l.item=s.item AND l.opaque_key=s.opaque_key
-                      AND l.subject_kind=s.subject_kind AND l.record_kind='listing'
-                    WHERE s.public_id=?1 AND s.extension=?2 AND s.account=?3 AND s.record_kind<>'listing'
-                    LIMIT 1)", member, extension, connection);
-                if (sibling.next()) return std::string(sibling.text(0));
-            }
         }
         for (const auto target : targets) {
             Query listings(db->sql, R"(SELECT i.public_id FROM link_key k JOIN identity i ON i.rid=k.from_rid
@@ -5670,7 +5941,52 @@ CoreResult<std::optional<std::string>> CoreStore::listingForResolvedSubject(std:
             while (listings.next()) {
                 budget.step();
                 const std::string id(listings.text(0));
-                if (checkedResult(ownsListing(extension, connection, id))) return id;
+                if (detail::listingOwnedBy(db->sql, extension, connection, id, allowedServices, bounded))
+                    return id;
+            }
+        }
+        for (const auto &member : group.members) {
+            budget.step();
+            if (db->version >= observationCoordinateSchemaVersion) {
+                Query sibling(db->sql, R"(SELECT l.public_id FROM ops_observation_identity s
+                    JOIN ops_observation_identity l ON l.scope=1 AND l.extension=s.extension AND l.account=s.account
+                      AND l.service=s.service AND l.item=s.item AND l.opaque_key=s.opaque_key
+                      AND l.record_kind='listing'
+                    WHERE s.scope=1 AND s.public_id=?1 AND s.extension=?2
+                      AND (s.account=?3 OR s.account=?4) AND s.record_kind<>'listing')",
+                    member, extension, connection, ExtensionCatalogue::extensionOwnerAccountTokenUtf8);
+                while (sibling.next()) {
+                    budget.step();
+                    const std::string id(sibling.text(0));
+                    if (detail::listingOwnedBy(db->sql, extension, connection, id, allowedServices, bounded))
+                        return id;
+                }
+                Query legacy(db->sql, R"(SELECT l.public_id FROM ops_observation_identity_v29 s
+                    JOIN ops_observation_identity_v29 l ON l.extension=s.extension AND l.account=s.account
+                      AND l.service=s.service AND l.item=s.item AND l.opaque_key=s.opaque_key
+                      AND l.subject_kind=s.subject_kind AND l.record_kind='listing'
+                    WHERE s.public_id=?1 AND s.extension=?2
+                      AND (s.account=?3 OR s.account=?4) AND s.record_kind<>'listing')",
+                    member, extension, connection, ExtensionCatalogue::extensionOwnerAccountTokenUtf8);
+                while (legacy.next()) {
+                    budget.step();
+                    const std::string id(legacy.text(0));
+                    if (detail::listingOwnedBy(db->sql, extension, connection, id, allowedServices, bounded))
+                        return id;
+                }
+            } else if (db->version >= observationSchemaVersion) {
+                Query sibling(db->sql, R"(SELECT l.public_id FROM ops_observation_identity s
+                    JOIN ops_observation_identity l ON l.extension=s.extension AND l.account=s.account
+                      AND l.service=s.service AND l.item=s.item AND l.opaque_key=s.opaque_key
+                      AND l.subject_kind=s.subject_kind AND l.record_kind='listing'
+                    WHERE s.public_id=?1 AND s.extension=?2 AND s.account=?3 AND s.record_kind<>'listing')",
+                    member, extension, connection);
+                while (sibling.next()) {
+                    budget.step();
+                    const std::string id(sibling.text(0));
+                    if (detail::listingOwnedBy(db->sql, extension, connection, id, allowedServices, bounded))
+                        return id;
+                }
             }
         }
         return std::nullopt;
@@ -5678,17 +5994,19 @@ CoreResult<std::optional<std::string>> CoreStore::listingForResolvedSubject(std:
 }
 
 CoreResult<std::vector<std::string>> CoreStore::listingResolvedSubjects(std::string_view extension,
-    std::string_view connection, std::string_view listing, const CoreViewOptions &options) const
+    std::string_view connection, std::string_view listing, const CoreViewOptions &options,
+    std::span<const std::string> allowedServices) const
 {
     return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
         db->requireAssertions();
         if (extension.empty() || musicdata::prefix(listing) != "listing")
             fail(CoreErrorCode::Rejected, "Invalid listing identifier");
-        const auto owned = checkedResult(ownsListing(extension, connection, listing));
-        if (!owned) fail(CoreErrorCode::Rejected, "scope_denied");
         std::optional<Transaction> snapshot;
         if (db->writable) snapshot.emplace(db->sql, false);
+        const bool owned = detail::listingOwnedBy(db->sql, extension, connection, listing, allowedServices,
+            bool(db->readCancelled));
+        if (!owned) fail(CoreErrorCode::Rejected, "scope_denied");
         checkTrust(options.trust);
         GraphBudget budget(options.cancelled, options.maxRows, options.maxBytes);
         const GraphTrust trust(options.trust);
@@ -5699,7 +6017,8 @@ CoreResult<std::vector<std::string>> CoreStore::listingResolvedSubjects(std::str
             subjects.insert(group.canonical);
             for (const auto &member : group.members) subjects.insert(member);
         };
-        if (const auto rid = identityRow(db->sql, listing)) {
+        const auto rid = identityRow(db->sql, listing);
+        if (rid) {
             Query targets(db->sql, R"(SELECT i.public_id,k.to_rid FROM link_key k JOIN identity i ON i.rid=k.to_rid
                 WHERE k.from_rid=?1 AND k.relation='listing-of' AND k.state=3 AND k.to_rid IS NOT NULL
                 ORDER BY i.public_id)", *rid);
@@ -5718,16 +6037,46 @@ CoreResult<std::vector<std::string>> CoreStore::listingResolvedSubjects(std::str
                 }
             }
         }
-        if (db->version >= observationSchemaVersion) {
-            Query sibling(db->sql, R"(SELECT s.public_id FROM ops_observation_identity l
-                JOIN ops_observation_identity s ON s.extension=l.extension AND s.account=l.account
-                    AND s.service=l.service AND s.item=l.item AND s.opaque_key=l.opaque_key
-                    AND s.subject_kind=l.subject_kind AND s.record_kind<>'listing'
-                WHERE l.public_id=?1 AND l.record_kind='listing' AND l.extension=?2 AND (?3='' OR l.account=?3))",
-                listing, extension, connection);
-            while (sibling.next()) {
-                budget.step();
-                addCanonical(sibling.text(0));
+        bool accountScoped = false;
+        if (rid) {
+            Query rec(db->sql, "SELECT r.body FROM entity e JOIN record r USING(rid) WHERE e.rid=?1 AND e.kind='listing'", *rid);
+            if (rec.next()) accountScoped = musicdata::textMember(musicdata::decodeRecord(rec.bytes(0)), "scope") == "account";
+        }
+        if (accountScoped) {
+            if (db->version >= observationCoordinateSchemaVersion) {
+                Query sibling(db->sql, R"(SELECT s.public_id FROM ops_observation_identity l
+                    JOIN ops_observation_identity s ON s.scope=1 AND s.extension=l.extension AND s.account=l.account
+                        AND s.service=l.service AND s.item=l.item AND s.opaque_key=l.opaque_key
+                        AND s.record_kind<>'listing'
+                    WHERE l.scope=1 AND l.public_id=?1 AND l.record_kind='listing' AND l.extension=?2
+                        AND (l.account=?3 OR l.account=?4))",
+                    listing, extension, connection, ExtensionCatalogue::extensionOwnerAccountTokenUtf8);
+                while (sibling.next()) {
+                    budget.step();
+                    addCanonical(sibling.text(0));
+                }
+                Query legacy(db->sql, R"(SELECT s.public_id FROM ops_observation_identity_v29 l
+                    JOIN ops_observation_identity_v29 s ON s.extension=l.extension AND s.account=l.account
+                        AND s.service=l.service AND s.item=l.item AND s.opaque_key=l.opaque_key
+                        AND s.subject_kind=l.subject_kind AND s.record_kind<>'listing'
+                    WHERE l.public_id=?1 AND l.record_kind='listing' AND l.extension=?2
+                        AND (l.account=?3 OR l.account=?4))",
+                    listing, extension, connection, ExtensionCatalogue::extensionOwnerAccountTokenUtf8);
+                while (legacy.next()) {
+                    budget.step();
+                    addCanonical(legacy.text(0));
+                }
+            } else if (db->version >= observationSchemaVersion) {
+                Query sibling(db->sql, R"(SELECT s.public_id FROM ops_observation_identity l
+                    JOIN ops_observation_identity s ON s.extension=l.extension AND s.account=l.account
+                        AND s.service=l.service AND s.item=l.item AND s.opaque_key=l.opaque_key
+                        AND s.subject_kind=l.subject_kind AND s.record_kind<>'listing'
+                    WHERE l.public_id=?1 AND l.record_kind='listing' AND l.extension=?2 AND (?3='' OR l.account=?3))",
+                    listing, extension, connection);
+                while (sibling.next()) {
+                    budget.step();
+                    addCanonical(sibling.text(0));
+                }
             }
         }
         return std::vector<std::string>(subjects.begin(), subjects.end());

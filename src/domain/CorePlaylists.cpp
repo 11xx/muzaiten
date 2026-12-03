@@ -4283,35 +4283,13 @@ void storeQueue(const Database &db, std::string_view role, const QueueMetadata &
     outcome.occurrenceIds = std::move(order);
 }
 
-bool listingOwnedBy(const Database &db, std::string_view extension, std::string_view connection,
-    std::string_view listing)
-{
-    if (extension.empty() || prefix(listing) != "listing") return false;
-    Query obs(db, R"(SELECT extension,account FROM ops_observation_identity
-        WHERE public_id=?1 AND record_kind='listing')", listing);
-    if (obs.next()) return obs.text(0) == extension && obs.text(1) == connection;
-    Query rec(db, R"(SELECT r.body FROM identity i JOIN entity e USING(rid) JOIN record r USING(rid)
-        WHERE i.public_id=?1 AND e.kind='listing')", listing);
-    if (!rec.next()) return false;
-    const auto body = decodeRecord(rec.bytes(0));
-    const auto instance = textMember(body, "instance");
-    if (instance.empty() || (connection.empty() && textMember(body, "scope") == "account")) return false;
-    std::string expected(extension);
-    expected.push_back('/');
-    if (!connection.empty()) {
-        expected.append(connection);
-        expected.push_back('/');
-    }
-    return instance.starts_with(expected);
-}
-
 void appendCurrentQueue(const Database &db, const AppendQueueOccurrences &edit, CoreCommandOutcome &outcome,
     const std::function<bool()> &cancelled)
 {
     if (edit.extension.empty() || edit.occurrences.empty() || edit.occurrences.size() > 200)
         fail(CoreErrorCode::Rejected, "Invalid queue append command");
     for (const auto &listing : edit.listingIds) {
-        if (!listingOwnedBy(db, edit.extension, edit.connection, listing))
+        if (!listingOwnedBy(db, edit.extension, edit.connection, listing, edit.allowedServices))
             fail(CoreErrorCode::Rejected, "scope_denied");
     }
 
@@ -4377,7 +4355,7 @@ void appendCurrentQueue(const Database &db, const AppendQueueOccurrences &edit, 
         checkQueueMedia(value);
         bool boundPublicListing = false;
         if (const auto bound = textMember(value, "bound_to"); !bound.empty() && prefix(bound) == "listing") {
-            if (!listingOwnedBy(db, edit.extension, edit.connection, bound))
+            if (!listingOwnedBy(db, edit.extension, edit.connection, bound, edit.allowedServices))
                 fail(CoreErrorCode::Rejected, "scope_denied");
             Query lst(db, R"(SELECT r.body FROM identity i JOIN entity e USING(rid) JOIN record r USING(rid)
                 WHERE i.public_id=?1 AND e.kind='listing')", bound);

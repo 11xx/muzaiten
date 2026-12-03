@@ -29,6 +29,7 @@ struct ListingRoute {
     bool accountMatched = false;
     std::optional<std::string> listingInstance;
     std::string extensionId = {};
+    bool extensionOwned = false;
 };
 
 struct ListingAvailability {

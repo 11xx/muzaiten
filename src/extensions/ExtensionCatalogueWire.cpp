@@ -221,7 +221,7 @@ private:
     bool credit(const QJsonValue &value, Credit &out, ReportedScope inherited)
     {
         const auto obj = value.toObject();
-        return artist(obj.value("artist"_L1), out.artist, inherited)
+        return artist(obj.value("artist"_L1), out.artist.emplace(), inherited)
             && text(obj.value("name"_L1), out.name)
             && optional(obj, "join"_L1, out.join, [this](auto v, auto &join) { return text(v, join); });
     }

@@ -675,6 +675,15 @@ void readQueueListingIdentity(const CoreStore &core, const ServiceRoutingTable &
                 identity.ownerExtension = QString::fromStdString((*owner)->extension);
                 identity.ownerAccount = QString::fromStdString((*owner)->account);
             }
+            if (track.extensionConnectionId.isEmpty()
+                && (identity.ownerAccount == QLatin1String("media")
+                    || identity.ownerAccount == ExtensionCatalogue::extensionOwnerAccountToken
+                    || identity.instance == identity.service + QLatin1String("/media/recording/recording"))) {
+                const auto routed = routing.routeAccountListing(
+                    identity.service, identity.key, identity.ownerExtension, identity.ownerAccount, identity.instance);
+                if (routed.status == ServiceRouteResult::Status::Routed && !routed.connectionId.isEmpty())
+                    track.extensionConnectionId = routed.connectionId;
+            }
             const auto prevRef = MediaRef::fromUri(track.path);
             const auto extension = !identity.ownerExtension.isEmpty() ? identity.ownerExtension
                 : (prevRef ? prevRef->extensionId : identity.service);
@@ -786,28 +795,23 @@ QVector<Track> hydrateQueueTracks(CoreStore &core, LegacySource::PlaybackWitness
             if (indices.isEmpty()) subjects.push_back(subject);
             indices.push_back(tracks.size());
         } else if (extensionMedia) {
-            if (const auto ref = MediaRef::fromUri(track.path)) {
-                const auto rec = core.observationIdentity(
-                    ExtensionCatalogue::mediaTrackIdentity(ref->extensionId, ref->item, RecordKind::Recording));
-                if (rec && *rec && !(*rec)->empty()) {
-                    auto &identity = track.localCatalogue.emplace();
-                    identity.recording = QString::fromStdString(**rec);
-                    identity.observedRecording = identity.recording;
-                    if (const auto canonicalGroup = core.canonical(AliasRelation::SameAs, **rec);
-                        canonicalGroup && !canonicalGroup->canonical.empty()) {
-                        identity.canonicalRecording = QString::fromStdString(canonicalGroup->canonical);
-                    } else {
-                        identity.canonicalRecording = identity.recording;
-                    }
-                    const auto lst = core.observationIdentity(
-                        ExtensionCatalogue::mediaTrackIdentity(ref->extensionId, ref->item, RecordKind::Listing));
-                    if (lst && *lst && !(*lst)->empty() && track.extensionListingId.isEmpty())
-                        track.extensionListingId = QString::fromStdString(**lst);
-                    const std::string subject = identity.canonicalRecording.toStdString();
-                    auto &indices = subjectTracks[identity.canonicalRecording];
-                    if (indices.isEmpty()) subjects.push_back(subject);
-                    indices.push_back(tracks.size());
+            const auto match = resolveExtensionObservation(core, routing, track);
+            if (match.found()) {
+                auto &identity = track.localCatalogue.emplace();
+                identity.recording = QString::fromStdString(match.recordingId);
+                identity.observedRecording = identity.recording;
+                if (const auto canonicalGroup = core.canonical(AliasRelation::SameAs, match.recordingId);
+                    canonicalGroup && !canonicalGroup->canonical.empty()) {
+                    identity.canonicalRecording = QString::fromStdString(canonicalGroup->canonical);
+                } else {
+                    identity.canonicalRecording = identity.recording;
                 }
+                if (!match.listingId.empty() && track.extensionListingId.isEmpty())
+                    track.extensionListingId = QString::fromStdString(match.listingId);
+                const std::string subject = identity.canonicalRecording.toStdString();
+                auto &indices = subjectTracks[identity.canonicalRecording];
+                if (indices.isEmpty()) subjects.push_back(subject);
+                indices.push_back(tracks.size());
             }
         }
         if (clearOccurrenceId) track.queueOccurrenceId.clear();
@@ -967,29 +971,13 @@ std::vector<PlaylistOccurrenceInput> playlistMirrorInputs(const QVector<Track> &
                     });
             }
         } else if (track.hasServiceSource() && (recording.empty() || extensionListing.empty())) {
-            std::optional<MediaRef> ref;
-            if (routing) {
-                const auto route = routing->routeTrack(track, ServiceRoutingTable::TrackUse::ExtensionAction);
-                if (route.status == ServiceRouteResult::Status::Routed) ref = MediaRef::fromUri(route.uri);
-            }
-            if (!ref) ref = MediaRef::fromUri(track.path);
-            if (ref) {
-                if (auto *core = ensureReader()) {
-                    if (recording.empty()) {
-                        if (const auto rec = core->observationIdentity(
-                                ExtensionCatalogue::mediaTrackIdentity(ref->extensionId, ref->item, RecordKind::Recording));
-                            rec && *rec && !(*rec)->empty()) {
-                            recording = **rec;
-                        }
-                    }
-                    if (extensionListing.empty()) {
-                        if (const auto lst = core->observationIdentity(
-                                ExtensionCatalogue::mediaTrackIdentity(ref->extensionId, ref->item, RecordKind::Listing));
-                            lst && *lst && !(*lst)->empty()) {
-                            extensionListing = **lst;
-                        }
-                    }
-                }
+            if (auto *core = ensureReader()) {
+                const auto &effectiveRouting = routing ? *routing : *ServiceRoutingTable::empty();
+                const auto match = resolveExtensionObservation(*core, effectiveRouting, track);
+                if (recording.empty() && !match.recordingId.empty())
+                    recording = match.recordingId;
+                if (extensionListing.empty() && !match.listingId.empty())
+                    extensionListing = match.listingId;
             }
         }
         setMember(body, "recording", recording.empty() ? Value{} : stringValue(recording));

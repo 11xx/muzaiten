@@ -25,36 +25,73 @@ struct AdmissionRequest {
 using AdmissionResult = muzaiten::domain::CoreResult<muzaiten::domain::CoreCommandOutcome>;
 using AdmissionReply = std::function<void(AdmissionResult)>;
 
+enum class ObservationScope : int {
+    Public = 0,
+    Account = 1,
+};
+
+// Reserved account-lane owner token for extensions with no account connection.
+inline constexpr QLatin1StringView extensionOwnerAccountToken{"@extension"};
+inline constexpr std::string_view extensionOwnerAccountTokenUtf8{"@extension"};
+
 // Durable lookup coordinate within the host profile.
 struct ObservationIdentity {
+    ObservationScope scope = ObservationScope::Account;
     QString extension, account;
     Reference ref;
-    SubjectKind subjectKind;
-    muzaiten::musicdata::RecordKind recordKind;
+    muzaiten::musicdata::RecordKind recordKind = muzaiten::musicdata::RecordKind::Recording;
+
+    static ObservationIdentity publicCoordinate(const Reference &ref, muzaiten::musicdata::RecordKind recordKind)
+    {
+        return {ObservationScope::Public, {}, {}, ref, recordKind};
+    }
+
+    static ObservationIdentity accountCoordinate(const QString &extension, const QString &account,
+                                                 const Reference &ref, muzaiten::musicdata::RecordKind recordKind)
+    {
+        return {ObservationScope::Account, extension, account, ref, recordKind};
+    }
+
+    [[nodiscard]] bool valid() const
+    {
+        if (ref.service.isEmpty() || ref.item.isEmpty() || ref.key.isEmpty()) return false;
+        if (scope == ObservationScope::Public) return extension.isEmpty() && account.isEmpty();
+        return !extension.isEmpty() && !account.isEmpty();
+    }
 
     bool operator==(const ObservationIdentity &) const = default;
     friend size_t qHash(const ObservationIdentity &key, size_t seed = 0) noexcept
     {
-        return qHashMulti(seed, key.extension, key.account, key.ref.service, key.ref.item, key.ref.key,
-                          static_cast<int>(key.subjectKind), static_cast<int>(key.recordKind));
+        return qHashMulti(seed, static_cast<int>(key.scope), key.extension, key.account,
+                          key.ref.service, key.ref.item, key.ref.key, static_cast<int>(key.recordKind));
     }
 };
 
-// Canonical profile-scoped observation coordinate for an extension media track
-// (independent of ephemeral connection UUIDs so Core ratings, flags, and local
-// playlists survive extension updates and re-sign-in).
-inline ObservationIdentity mediaTrackIdentity(const QString &extension, const QString &itemKey,
-                                              muzaiten::musicdata::RecordKind recordKind)
-{
-    return {extension, QStringLiteral("media"), {extension, QStringLiteral("recording"), itemKey},
-            SubjectKind::Recording, recordKind};
-}
-
 using ObservationAssignments = QHash<ObservationIdentity, std::string>;
+
+struct LocalCreditSlot {
+    qsizetype slotIndex = 0;
+    QString name;
+    bool operator==(const LocalCreditSlot &) const = default;
+};
+
+struct ObservationLinkAssignment {
+    std::string id;
+    std::vector<std::string> supersedes = {};
+};
+
+struct ObservationIdentifiedByAssignment {
+    std::string from;
+    std::string key;
+    std::string linkId;
+};
 
 struct ObservationFact {
     std::string evidence, origin;
     std::int64_t at; // Unix milliseconds of the observation.
+    QHash<qsizetype, std::string> localCreditArtists = {};
+    std::optional<ObservationLinkAssignment> listingOfLink = {};
+    std::vector<ObservationIdentifiedByAssignment> identifiedByLinks = {};
 };
 
 struct ObservationError {
@@ -68,8 +105,23 @@ struct ObservationError {
 
 class PreparedObservation {
 public:
+    struct DesiredIdentifiedBy {
+        ObservationIdentity from;
+        std::string key;
+    };
+
     const Item &checkedItem() const { return item; }
     const QList<ObservationIdentity> &requiredIdentities() const { return required; }
+    ObservationScope effectiveScope() const { return scope; }
+    const ObservationIdentity &subjectIdentity() const { return required.front(); }
+    bool hasListing() const { return listingIdentityIndex.has_value(); }
+    std::optional<ObservationIdentity> listingIdentity() const
+    {
+        return listingIdentityIndex ? std::optional<ObservationIdentity>(required[*listingIdentityIndex]) : std::nullopt;
+    }
+    bool emitsListingOf() const { return emitListingOf && listingIdentityIndex.has_value(); }
+    const QVector<LocalCreditSlot> &localCreditSlots() const { return localCredits; }
+    [[nodiscard]] std::vector<DesiredIdentifiedBy> desiredIdentifiedBy() const;
 
     // Encodes the durable act before the writer allocates IDs or timestamps it.
     [[nodiscard]] muzaiten::musicdata::Bytes encodeAct() const;
@@ -80,11 +132,32 @@ public:
 
 private:
     friend class ::ExtensionHost;
-    PreparedObservation(const Session &session, const Item &selected, muzaiten::musicdata::RecordKind kind);
-    ObservationIdentity artistIdentity(const Source &artist) const;
+    struct PlaybackSpec {
+        ObservationScope scope = ObservationScope::Account;
+        QString extension;
+        QString account;
+        Reference subjectRef;
+        Reference listingRef;
+        Item item;
+        muzaiten::musicdata::RecordKind subjectRecordKind = muzaiten::musicdata::RecordKind::Recording;
+        QVector<QString> listingIdentifiers = {};
+    };
 
+    PreparedObservation(const Session &session, const Item &selected, muzaiten::musicdata::RecordKind kind);
+    explicit PreparedObservation(PlaybackSpec spec);
+    std::optional<ObservationIdentity> artistIdentity(const Source &artist) const;
+    void collectCreditAndContributorIdentities();
+
+    ObservationScope scope = ObservationScope::Account;
+    bool emitListingOf = false;
+    QString ownerExtension;
+    QString ownerAccount;
     Item item;
+    Reference listingRef;
+    QVector<QString> listingIdentifiers;
     QList<ObservationIdentity> required;
+    std::optional<qsizetype> listingIdentityIndex;
+    QVector<LocalCreditSlot> localCredits;
 };
 
 using PrepareObservation = std::expected<PreparedObservation, ObservationError>;

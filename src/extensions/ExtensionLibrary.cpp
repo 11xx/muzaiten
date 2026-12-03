@@ -158,26 +158,29 @@ QString coreText(const Value *body, std::string_view field)
 
 CoreResult<bool> ownsListingForAccount(const CoreStore &core, const QString &extensionId,
                                        const QString &connectionId, const QSet<QString> &allowedConnections,
+                                       std::span<const std::string> allowedServices,
                                        const QString &listing)
 {
     const auto ext = extensionId.toStdString();
     const auto lst = listing.toStdString();
     if (allowedConnections.isEmpty())
-        return core.ownsListing(ext, connectionId.toStdString(), lst);
+        return core.ownsListing(ext, connectionId.toStdString(), lst, allowedServices);
     if (!connectionId.isEmpty()) {
-        const auto direct = core.ownsListing(ext, connectionId.toStdString(), lst);
+        const auto direct = core.ownsListing(ext, connectionId.toStdString(), lst, allowedServices);
         if (!direct || *direct) return direct;
     }
     for (const auto &candidate : allowedConnections) {
         if (candidate == connectionId) continue;
-        const auto owned = core.ownsListing(ext, candidate.toStdString(), lst);
+        const auto owned = core.ownsListing(ext, candidate.toStdString(), lst, allowedServices);
         if (!owned || *owned) return owned;
     }
     return false;
 }
 
 CoreResult<bool> ownsOccurrence(const QString &extensionId, const QString &connectionId,
-                                const QSet<QString> &allowedConnections, const QString &rowExtension,
+                                const QSet<QString> &allowedConnections,
+                                std::span<const std::string> allowedServices,
+                                const QString &rowExtension,
                                 const QString &rowConnection, const QString &listing, const CoreStore &core)
 {
     const auto connMatches = [&](const QString &candidate) {
@@ -187,12 +190,13 @@ CoreResult<bool> ownsOccurrence(const QString &extensionId, const QString &conne
     if (!rowExtension.isEmpty() && rowExtension != extensionId) return false;
     if (!rowConnection.isEmpty() && !connMatches(rowConnection)) return false;
     if (!listing.isEmpty())
-        return ownsListingForAccount(core, extensionId, connectionId, allowedConnections, listing);
+        return ownsListingForAccount(core, extensionId, connectionId, allowedConnections, allowedServices, listing);
     return rowExtension == extensionId && connMatches(rowConnection);
 }
 
 CoreResult<QJsonObject> occurrenceJsonFromCore(const CorePlaylistOccurrence &row, const QString &extensionId,
                                    const QString &connectionId, const QSet<QString> &allowedConnections,
+                                   std::span<const std::string> allowedServices,
                                    const CoreStore &core)
 {
     const Value &body = row.body;
@@ -219,7 +223,7 @@ CoreResult<QJsonObject> occurrenceJsonFromCore(const CorePlaylistOccurrence &row
         || (!listingField.isEmpty() && listingField != effectiveListing)) return {};
     const auto ref = MediaRef::fromUri(mediaUri);
     if (!mediaUri.isEmpty() && (!ref || ref->extensionId != extensionId)) return {};
-    const auto owned = ownsOccurrence(extensionId, connectionId, allowedConnections,
+    const auto owned = ownsOccurrence(extensionId, connectionId, allowedConnections, allowedServices,
         extField.isEmpty() && ref ? ref->extensionId : extField,
         connField, effectiveListing, core);
     if (!owned) return std::unexpected(owned.error());
@@ -266,6 +270,7 @@ CoreResult<QJsonObject> occurrenceJsonFromCore(const CorePlaylistOccurrence &row
 
 CoreResult<QJsonObject> occurrenceJsonFromTrack(const Track &track, qsizetype position, const QString &extensionId,
                                     const QString &connectionId, const QSet<QString> &allowedConnections,
+                                    std::span<const std::string> allowedServices,
                                     const ServiceRoutingTable *routing, const CoreStore &core)
 {
     std::optional<MediaRef> ref;
@@ -283,8 +288,8 @@ CoreResult<QJsonObject> occurrenceJsonFromTrack(const Track &track, qsizetype po
         rowConnection = track.extensionConnectionId;
     }
     if (!ref) return {};
-    const auto owned = ownsOccurrence(extensionId, connectionId, allowedConnections, rowExtension, rowConnection,
-        track.extensionListingId, core);
+    const auto owned = ownsOccurrence(extensionId, connectionId, allowedConnections, allowedServices,
+        rowExtension, rowConnection, track.extensionListingId, core);
     if (!owned) return std::unexpected(owned.error());
     if (!*owned) return {};
     QJsonObject entry{
@@ -432,9 +437,14 @@ std::expected<ReadResponse, QString> executeRead(const CorePath &corePath, const
     const CoreViewOptions options{{}, cancelled, 4096, 1024 * 1024};
     const std::string ext = extensionId.toStdString();
     const std::string conn = connectionId.toStdString();
+    if (connectionId == ExtensionCatalogue::extensionOwnerAccountToken)
+        return std::unexpected(u"stale_connection"_s);
+    std::vector<std::string> allowedServices;
     QSet<QString> allowedConnections;
     if (!connectionId.isEmpty()) allowedConnections.insert(connectionId);
     if (routing) {
+        for (const QString &svc : routing->declaredServices(extensionId))
+            allowedServices.push_back(svc.toStdString());
         if (const auto entry = routing->extension(extensionId);
             entry && entry->activeConnectionId == connectionId) {
             if (!entry->activeAccountId.isEmpty()) allowedConnections.insert(entry->activeAccountId);
@@ -472,7 +482,7 @@ std::expected<ReadResponse, QString> executeRead(const CorePath &corePath, const
             for (const auto &row : **page) {
                 if (cancelled()) return std::unexpected(u"canceled"_s);
                 if (++visited > queueWindow) return continuation();
-                auto item = occurrenceJsonFromCore(row, extensionId, connectionId, allowedConnections, *core);
+                auto item = occurrenceJsonFromCore(row, extensionId, connectionId, allowedConnections, allowedServices, *core);
                 if (!item) return std::unexpected(readError(item.error()));
                 if (!item->isEmpty() && !append(std::move(*item))) return continuation();
                 response.next.queuePlace = row.place + 1;
@@ -482,7 +492,7 @@ std::expected<ReadResponse, QString> executeRead(const CorePath &corePath, const
             for (auto i = position.queuePlace; i < end; ++i) {
                 if (cancelled()) return std::unexpected(u"canceled"_s);
                 auto item = occurrenceJsonFromTrack(liveQueueFallback.at(i), i, extensionId, connectionId,
-                                                    allowedConnections, routing.get(), *core);
+                                                    allowedConnections, allowedServices, routing.get(), *core);
                 if (!item) return std::unexpected(readError(item.error()));
                 if (!item->isEmpty() && !append(std::move(*item))) return continuation();
                 response.next.queuePlace = i + 1;
@@ -514,7 +524,7 @@ std::expected<ReadResponse, QString> executeRead(const CorePath &corePath, const
         for (const auto &requested : request.subjects) {
             if (cancelled()) return std::unexpected(u"canceled"_s);
             auto id = requested.toStdString();
-            const auto listing = core->listingForResolvedSubject(ext, conn, id, options);
+            const auto listing = core->listingForResolvedSubject(ext, conn, id, options, allowedServices);
             if (!listing) return std::unexpected(readError(listing.error()));
             if (!*listing) return std::unexpected(u"scope_denied"_s);
             subjects.emplace_back(**listing, std::move(id));
@@ -537,7 +547,7 @@ std::expected<ReadResponse, QString> executeRead(const CorePath &corePath, const
         // Validate the complete explicit scope before emitting any part of it.
         for (const auto &listing : request.listings) {
             const auto id = listing.toStdString();
-            const auto owned = core->ownsListing(ext, conn, id);
+            const auto owned = core->ownsListing(ext, conn, id, allowedServices);
             if (!owned) return std::unexpected(readError(owned.error()));
             if (!*owned) return std::unexpected(u"scope_denied"_s);
             if (listing > position.afterListing) candidates.push_back(id);
@@ -550,10 +560,10 @@ std::expected<ReadResponse, QString> executeRead(const CorePath &corePath, const
     for (const auto &listing : candidates) {
         if (cancelled()) return std::unexpected(u"canceled"_s);
         if (++visited > listingWindow || response.items.size() >= request.limit) return continuation();
-        const auto owned = core->ownsListing(ext, conn, listing);
+        const auto owned = core->ownsListing(ext, conn, listing, allowedServices);
         if (!owned) return std::unexpected(readError(owned.error()));
         if (*owned) {
-            const auto subjects = core->listingResolvedSubjects(ext, conn, listing, options);
+            const auto subjects = core->listingResolvedSubjects(ext, conn, listing, options, allowedServices);
             if (!subjects) return std::unexpected(readError(subjects.error()));
             if (subjects->size() > maxExpandedRows) return std::unexpected(u"resource_limit"_s);
             qsizetype count = 0;
@@ -573,7 +583,7 @@ std::expected<ReadResponse, QString> executeRead(const CorePath &corePath, const
                     for (const auto &src : *sources) {
                         if (cancelled()) return std::unexpected(u"canceled"_s);
                         if (src.kind == RecordingSourceKind::Listing && src.privateSource) {
-                            const auto owns = core->ownsListing(ext, conn, src.id);
+                            const auto owns = core->ownsListing(ext, conn, src.id, allowedServices);
                             if (!owns) return std::unexpected(readError(owns.error()));
                             if (!*owns) continue;
                         }
@@ -612,8 +622,15 @@ std::expected<ReadResponse, QString> executeRead(const CorePath &corePath, const
 
 std::expected<ParsedCommand, QString> parseCommandRequest(const QString &extensionId,
                                                           const QString &connectionId,
-                                                          const QJsonObject &params)
+                                                          const QJsonObject &params,
+                                                          const QStringList &allowedServices)
 {
+    if (connectionId == ExtensionCatalogue::extensionOwnerAccountToken)
+        return std::unexpected(u"invalid_library_request"_s);
+    std::vector<std::string> allowedServiceList;
+    allowedServiceList.reserve(static_cast<std::size_t>(allowedServices.size()));
+    for (const QString &svc : allowedServices)
+        allowedServiceList.push_back(svc.toStdString());
     static const QSet<QString> allowedTop{
         u"connection"_s, u"generation"_s, u"operation_id"_s, u"command"_s, u"expected_revision"_s, u"args"_s,
     };
@@ -665,6 +682,7 @@ std::expected<ParsedCommand, QString> parseCommandRequest(const QString &extensi
         cmd.extension = extensionId.toStdString();
         cmd.connection = connectionId.toStdString();
         cmd.playNext = parsed.playNext;
+        cmd.allowedServices = allowedServiceList;
         cmd.occurrences.reserve(static_cast<std::size_t>(items.size()));
 
         for (const auto &entryVal : items) {
@@ -812,6 +830,7 @@ std::expected<ParsedCommand, QString> parseCommandRequest(const QString &extensi
         proposal.listing = listing.toStdString();
         proposal.recording = recording.toStdString();
         proposal.evidence = std::move(encoded);
+        proposal.allowedServices = std::move(allowedServiceList);
         parsed.coreCommand.body = std::move(proposal);
         return parsed;
     }

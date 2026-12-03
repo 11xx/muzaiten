@@ -105,8 +105,8 @@ void putFact(Value &body, std::string_view name, const Fact<T> &fact)
     putFact(body, name, fact, [](const T &input) { return value(input); });
 }
 
-template<typename ArtistId>
-Value metadata(const Fields &fields, ArtistId artistId)
+template<typename CreditArtistId, typename ContributorArtistId>
+Value metadata(const Fields &fields, CreditArtistId creditArtistId, ContributorArtistId contributorArtistId)
 {
     auto body = object();
     putFact(body, "name", fields.name);
@@ -129,18 +129,25 @@ Value metadata(const Fields &fields, ArtistId artistId)
     putFact(body, "replaygain", fields.replayGain);
     putFact(body, "alternates", fields.alternates);
     putFact(body, "credits", fields.credits, [&](const auto &entries) {
-        return array(entries, [&](const Credit &credit) {
+        Value::Array result;
+        result.reserve(static_cast<std::size_t>(entries.size()));
+        for (qsizetype i = 0; i < entries.size(); ++i) {
+            const auto &credit = entries[i];
             auto entry = object();
-            setMember(entry, "artist", stringValue(artistId(credit.artist)));
+            setMember(entry, "artist", stringValue(creditArtistId(i, credit)));
             setMember(entry, "name", value(credit.name));
             putOptional(entry, "join", credit.join);
-            return entry;
-        });
+            result.push_back(std::move(entry));
+        }
+        return Value{std::move(result)};
     });
     putFact(body, "contributors", fields.contributors, [&](const auto &entries) {
         return array(entries, [&](const Contributor &contributor) {
             auto entry = object();
-            if (contributor.artist) setMember(entry, "artist", stringValue(artistId(*contributor.artist)));
+            if (contributor.artist) {
+                if (const auto id = contributorArtistId(*contributor.artist); !id.empty())
+                    setMember(entry, "artist", stringValue(id));
+            }
             setMember(entry, "name", value(contributor.name));
             setMember(entry, "roles", value(contributor.roles));
             return entry;
@@ -157,11 +164,22 @@ Value listingDetails(const Item &item)
     return listing;
 }
 
-Value attribution(const Item &item)
+Value privateAttribution(const Item &item)
 {
     auto body = object();
     setMember(body, "scope", stringValue("private"));
     putFact(body, "label", item.supplier);
+    return body;
+}
+
+Value publicAttribution(const Reference &subjectRef, std::optional<std::string_view> listingId)
+{
+    auto body = object();
+    setMember(body, "scope", stringValue("public"));
+    const std::string key = subjectRef.service.toStdString() + "/" + subjectRef.item.toStdString()
+        + ":" + subjectRef.key.toStdString();
+    setMember(body, "key", stringValue(key));
+    if (listingId && !listingId->empty()) setMember(body, "ref", stringValue(*listingId));
     return body;
 }
 
@@ -182,29 +200,124 @@ bool validId(std::string_view id, std::string_view kind)
     }
 }
 
+bool isCompatiblePublicIdentifier(std::string_view canonical, std::string_view subjectKind)
+{
+    if (const auto stdSubject = identifierSubjectKind(canonical); !stdSubject.empty())
+        return stdSubject == subjectKind;
+    if (const auto registered = matchRegisteredServiceIdentifier(canonical))
+        return registered->subject == subjectKind;
+    return false;
+}
+
 } // namespace
 
 PreparedObservation::PreparedObservation(const Session &session, const Item &selected, RecordKind kind)
-    : item(selected), required{{session.extension, session.connection.id, item.source.ref, item.kind, kind},
-                               {session.extension, session.connection.id, item.source.ref, item.kind, RecordKind::Listing}}
+    : scope(ObservationScope::Account),
+      emitListingOf(false),
+      ownerExtension(session.extension),
+      ownerAccount(session.connection.id),
+      item(selected),
+      listingRef(selected.source.ref),
+      required{ObservationIdentity::accountCoordinate(session.extension, session.connection.id, selected.source.ref, kind),
+               ObservationIdentity::accountCoordinate(session.extension, session.connection.id, selected.source.ref, RecordKind::Listing)},
+      listingIdentityIndex(1)
 {
-    QSet<ObservationIdentity> seen(required.begin(), required.end());
-    const auto addArtist = [&](const Source &source) {
-        auto key = artistIdentity(source);
-        if (seen.contains(key)) return;
-        seen.insert(key);
-        required.append(std::move(key));
-    };
-    if (const auto *credits = std::get_if<QVector<Credit>>(&item.fields.credits))
-        for (const auto &credit : *credits) addArtist(credit.artist);
-    if (const auto *contributors = std::get_if<QVector<Contributor>>(&item.fields.contributors))
-        for (const auto &contributor : *contributors)
-            if (contributor.artist) addArtist(*contributor.artist);
+    collectCreditAndContributorIdentities();
 }
 
-ObservationIdentity PreparedObservation::artistIdentity(const Source &artist) const
+PreparedObservation::PreparedObservation(PlaybackSpec spec)
+    : scope(spec.scope),
+      emitListingOf(spec.subjectRecordKind == RecordKind::Recording),
+      ownerExtension(std::move(spec.extension)),
+      ownerAccount(std::move(spec.account)),
+      item(std::move(spec.item)),
+      listingRef(std::move(spec.listingRef)),
+      listingIdentifiers(std::move(spec.listingIdentifiers)),
+      listingIdentityIndex(1)
 {
-    return {required.front().extension, required.front().account, artist.ref, SubjectKind::Artist, RecordKind::Artist};
+    if (scope == ObservationScope::Public) {
+        required.append(ObservationIdentity::publicCoordinate(spec.subjectRef, spec.subjectRecordKind));
+        required.append(ObservationIdentity::publicCoordinate(listingRef, RecordKind::Listing));
+    } else {
+        required.append(ObservationIdentity::accountCoordinate(ownerExtension, ownerAccount, spec.subjectRef, spec.subjectRecordKind));
+        required.append(ObservationIdentity::accountCoordinate(ownerExtension, ownerAccount, listingRef, RecordKind::Listing));
+    }
+    collectCreditAndContributorIdentities();
+}
+
+std::optional<ObservationIdentity> PreparedObservation::artistIdentity(const Source &artist) const
+{
+    if (artist.ref.service.isEmpty() || artist.ref.item.isEmpty() || artist.ref.key.isEmpty())
+        return std::nullopt;
+    if (scope == ObservationScope::Public) {
+        if (artist.reportedScope != ReportedScope::Public) return std::nullopt;
+        const auto service = artist.ref.service.toStdString();
+        const auto itemKind = artist.ref.item.toStdString();
+        const auto key = artist.ref.key.toStdString();
+        const auto profile = registeredServiceItem(service, itemKind);
+        if (!profile || profile->subject != "artist" || !matchesRegisteredServiceKey(service, itemKind, key))
+            return std::nullopt;
+        return ObservationIdentity::publicCoordinate(artist.ref, RecordKind::Artist);
+    }
+    if (ownerExtension.isEmpty() || ownerAccount.isEmpty()) return std::nullopt;
+    return ObservationIdentity::accountCoordinate(ownerExtension, ownerAccount, artist.ref, RecordKind::Artist);
+}
+
+void PreparedObservation::collectCreditAndContributorIdentities()
+{
+    QSet<ObservationIdentity> seen(required.begin(), required.end());
+    const auto addArtist = [&](const ObservationIdentity &key) {
+        if (seen.contains(key)) return;
+        seen.insert(key);
+        required.append(key);
+    };
+    if (const auto *credits = std::get_if<QVector<Credit>>(&item.fields.credits)) {
+        for (qsizetype i = 0; i < credits->size(); ++i) {
+            const auto &credit = (*credits)[i];
+            if (credit.artist) {
+                if (const auto key = artistIdentity(*credit.artist)) {
+                    addArtist(*key);
+                    continue;
+                }
+            }
+            localCredits.append(LocalCreditSlot{i, credit.name});
+        }
+    }
+    if (const auto *contributors = std::get_if<QVector<Contributor>>(&item.fields.contributors)) {
+        for (const auto &contributor : *contributors) {
+            if (!contributor.artist) continue;
+            if (const auto key = artistIdentity(*contributor.artist))
+                addArtist(*key);
+        }
+    }
+}
+
+std::vector<PreparedObservation::DesiredIdentifiedBy> PreparedObservation::desiredIdentifiedBy() const
+{
+    std::vector<DesiredIdentifiedBy> links;
+    if (scope != ObservationScope::Public) return links;
+    std::set<std::pair<int, std::string>> seen;
+    if (const auto listing = listingIdentity()) {
+        for (const auto &raw : listingIdentifiers) {
+            const auto canonical = normalizeIdentifier(raw.toStdString(), false);
+            if (!canonical) continue;
+            if (!isCompatiblePublicIdentifier(*canonical, "listing")) continue;
+            if (seen.emplace(0, *canonical).second)
+                links.push_back(DesiredIdentifiedBy{*listing, *canonical});
+        }
+    }
+    if (const auto *identifiers = std::get_if<QVector<QString>>(&item.fields.identifiers)) {
+        const auto &subject = subjectIdentity();
+        const auto subjectKind = recordName(subject.recordKind);
+        for (const auto &raw : *identifiers) {
+            const auto canonical = normalizeIdentifier(raw.toStdString(), false);
+            if (!canonical) continue;
+            if (!isCompatiblePublicIdentifier(*canonical, subjectKind)) continue;
+            if (seen.emplace(1, *canonical).second)
+                links.push_back(DesiredIdentifiedBy{subject, *canonical});
+        }
+    }
+    return links;
 }
 
 Bytes PreparedObservation::encodeAct() const
@@ -215,19 +328,54 @@ Bytes PreparedObservation::encodeAct() const
     for (const auto &key : required) {
         ordinals.insert(key, std::to_string(keys.size()));
         Value::Array parts;
+        parts.push_back(Value{static_cast<std::uint64_t>(key.scope)});
         for (const auto *text : {&key.extension, &key.account, &key.ref.service, &key.ref.item, &key.ref.key})
             parts.push_back(value(*text));
-        parts.push_back(Value{std::uint64_t(key.subjectKind)});
         parts.push_back(stringValue(recordName(key.recordKind)));
         keys.push_back(Value{std::move(parts)});
     }
+    Value::Array localSlots;
+    localSlots.reserve(static_cast<std::size_t>(localCredits.size()));
+    for (const auto &slot : localCredits) {
+        Value::Array entry;
+        entry.push_back(Value{static_cast<std::uint64_t>(slot.slotIndex)});
+        entry.push_back(value(slot.name));
+        localSlots.push_back(Value{std::move(entry)});
+    }
     auto act = object();
+    setMember(act, "scope", Value{static_cast<std::uint64_t>(scope)});
+    setMember(act, "emit_listing_of", Value{emitListingOf});
     setMember(act, "keys", Value{std::move(keys)});
+    if (!localSlots.empty()) setMember(act, "local_credits", Value{std::move(localSlots)});
+    if (hasListing()) {
+        auto lref = object();
+        setMember(lref, "service", value(listingRef.service));
+        setMember(lref, "item", value(listingRef.item));
+        setMember(lref, "key", value(listingRef.key));
+        setMember(act, "listing_ref", std::move(lref));
+        if (!listingIdentifiers.isEmpty()) setMember(act, "listing_identifiers", value(listingIdentifiers));
+    }
     setMember(act, "listing", listingDetails(item));
-    setMember(act, "attribution", attribution(item));
-    setMember(act, "fields", metadata(item.fields, [&](const Source &artist) {
-        return *ordinals.constFind(artistIdentity(artist));
-    }));
+    if (scope == ObservationScope::Public) {
+        setMember(act, "attribution", publicAttribution(subjectIdentity().ref, std::nullopt));
+        putFact(act, "supplier", item.supplier);
+    } else {
+        setMember(act, "attribution", privateAttribution(item));
+    }
+    setMember(act, "fields", metadata(
+        item.fields,
+        [&](qsizetype slotIndex, const Credit &credit) -> std::string {
+            if (credit.artist) {
+                if (const auto key = artistIdentity(*credit.artist))
+                    return "id:" + *ordinals.constFind(*key);
+            }
+            return "local:" + std::to_string(slotIndex);
+        },
+        [&](const Source &artist) -> std::string {
+            if (const auto key = artistIdentity(artist))
+                return "id:" + *ordinals.constFind(*key);
+            return {};
+        }));
     return encodeRecord(act);
 }
 
@@ -246,54 +394,169 @@ PreparedObservation::materialize(const ObservationAssignments &assignments, cons
         if (!used.insert(*id).second)
             return std::unexpected(ObservationError{ObservationError::ConflictingAssignment, identity});
     }
+    for (const auto &slot : localCredits) {
+        const auto it = fact.localCreditArtists.constFind(slot.slotIndex);
+        if (it == fact.localCreditArtists.cend())
+            return std::unexpected(ObservationError{ObservationError::MissingAssignment});
+        if (!validId(*it, "artist"))
+            return std::unexpected(ObservationError{ObservationError::InvalidAssignment});
+        if (!used.insert(*it).second)
+            return std::unexpected(ObservationError{ObservationError::ConflictingAssignment});
+    }
+    if (fact.listingOfLink) {
+        if (!emitsListingOf() || !validId(fact.listingOfLink->id, "link") || !used.insert(fact.listingOfLink->id).second)
+            return std::unexpected(ObservationError{ObservationError::InvalidFact});
+        for (const auto &parent : fact.listingOfLink->supersedes) {
+            if (!validId(parent, "link"))
+                return std::unexpected(ObservationError{ObservationError::InvalidFact});
+        }
+    }
+    if (!fact.identifiedByLinks.empty() && scope != ObservationScope::Public)
+        return std::unexpected(ObservationError{ObservationError::InvalidFact});
+    for (const auto &link : fact.identifiedByLinks) {
+        if (!validId(link.linkId, "link") || !used.insert(link.linkId).second)
+            return std::unexpected(ObservationError{ObservationError::InvalidFact});
+    }
+
     const auto resolved = [&](const ObservationIdentity &identity) -> const std::string & {
         return *assignments.constFind(identity);
     };
 
     AdmitCatalogue batch;
     batch.origin = fact.origin;
-    batch.records.reserve(static_cast<std::size_t>(required.size()) + 1);
+    batch.records.reserve(static_cast<std::size_t>(required.size() + localCredits.size()) + 2 + fact.identifiedByLinks.size());
     const auto add = [&](RecordKind kind, const Value &body) {
         checkRecordShape(kind, body, batch.carrier, batch.profile);
         checkSemanticRecord(kind, body);
         batch.records.push_back({kind, encodeRecord(body)});
     };
+    const auto makeAt = [&]() {
+        return fact.at >= 0
+            ? Value{std::uint64_t(fact.at)}
+            : Value{Negative{std::uint64_t(-(fact.at + 1))}};
+    };
+
     try {
-        const auto &subject = required[0];
-        const auto &listingId = resolved(required[1]);
+        const auto &subject = subjectIdentity();
+        const auto &subjectId = resolved(subject);
+        std::optional<std::string_view> listingIdOpt;
+        if (const auto listingKey = listingIdentity())
+            listingIdOpt = resolved(*listingKey);
+
         for (const auto &identity : required)
             if (identity.recordKind != RecordKind::Listing)
                 add(identity.recordKind, anchor(resolved(identity)));
 
-        auto listing = listingDetails(item);
-        setMember(listing, "id", stringValue(listingId));
-        setMember(listing, "scope", stringValue("account"));
-        setMember(listing, "service", value(subject.ref.service));
-        setMember(listing, "key", value(subject.ref.key));
-        // Each segment is a checked token. The service and opaque key have their own members.
-        const QStringList instance{subject.extension, subject.account, subject.ref.item,
-                                   QString::fromUtf8(recordName(subject.recordKind))};
-        setMember(listing, "instance", value(instance.join(u'/')));
-        add(RecordKind::Listing, listing);
+        for (const auto &slot : localCredits) {
+            const auto &artistId = *fact.localCreditArtists.constFind(slot.slotIndex);
+            auto body = anchor(artistId);
+            if (!slot.name.isEmpty()) setMember(body, "name", value(slot.name));
+            add(RecordKind::Artist, body);
+        }
 
-        auto source = object();
-        setMember(source, "listing", stringValue(listingId));
-        auto observation = object();
-        setMember(observation, "source", std::move(source));
-        setMember(observation, "fields", metadata(item.fields, [&](const Source &artist) {
-            return resolved(artistIdentity(artist));
-        }));
+        if (listingIdOpt) {
+            auto listing = listingDetails(item);
+            setMember(listing, "id", stringValue(*listingIdOpt));
+            setMember(listing, "service", value(listingRef.service));
+            setMember(listing, "key", value(listingRef.key));
+            if (scope == ObservationScope::Public) {
+                setMember(listing, "scope", stringValue("public"));
+            } else {
+                setMember(listing, "scope", stringValue("account"));
+                // Each segment is a checked token. The service and opaque key have their own members.
+                const QStringList instance{ownerExtension, ownerAccount, listingRef.item,
+                                           QString::fromUtf8(recordName(subject.recordKind))};
+                setMember(listing, "instance", value(instance.join(u'/')));
+            }
+            add(RecordKind::Listing, listing);
+        }
+
+        auto fieldsBody = metadata(
+            item.fields,
+            [&](qsizetype slotIndex, const Credit &credit) -> const std::string & {
+                if (credit.artist) {
+                    if (const auto key = artistIdentity(*credit.artist))
+                        return resolved(*key);
+                }
+                return *fact.localCreditArtists.constFind(slotIndex);
+            },
+            [&](const Source &artist) -> std::string_view {
+                if (const auto key = artistIdentity(artist))
+                    return resolved(*key);
+                return {};
+            });
 
         auto evidence = anchor(fact.evidence);
-        setMember(evidence, "class", stringValue("private"));
-        setMember(evidence, "subject", stringValue(resolved(subject)));
-        setMember(evidence, "kind", stringValue("private-metadata/1"));
-        setMember(evidence, "value", std::move(observation));
-        setMember(evidence, "attribution", attribution(item));
+        setMember(evidence, "subject", stringValue(subjectId));
         setMember(evidence, "method", stringValue("observed"));
-        setMember(evidence, "at", fact.at >= 0 ? Value{std::uint64_t(fact.at)} : Value{Negative{std::uint64_t(-(fact.at + 1))}});
+        setMember(evidence, "at", makeAt());
         setMember(evidence, "origin", stringValue(fact.origin));
+        if (scope == ObservationScope::Public) {
+            auto observation = object();
+            setMember(observation, "service", value(subject.ref.service));
+            if (!subject.ref.item.isEmpty()) setMember(observation, "item", value(subject.ref.item));
+            setMember(observation, "key", value(subject.ref.key));
+            putFact(observation, "supplier", item.supplier);
+            setMember(observation, "fields", std::move(fieldsBody));
+
+            setMember(evidence, "kind", stringValue("catalogue-metadata/1"));
+            setMember(evidence, "value", std::move(observation));
+            setMember(evidence, "attribution", publicAttribution(subject.ref, listingIdOpt));
+        } else {
+            auto source = object();
+            if (listingIdOpt) {
+                setMember(source, "listing", stringValue(*listingIdOpt));
+            } else {
+                const QString sourceKey = QStringList{ownerExtension, ownerAccount,
+                    subject.ref.service, subject.ref.item, subject.ref.key}.join(u'/');
+                setMember(source, "key", value(sourceKey));
+            }
+            auto observation = object();
+            setMember(observation, "source", std::move(source));
+            setMember(observation, "fields", std::move(fieldsBody));
+
+            setMember(evidence, "class", stringValue("private"));
+            setMember(evidence, "kind", stringValue("private-metadata/1"));
+            setMember(evidence, "value", std::move(observation));
+            setMember(evidence, "attribution", privateAttribution(item));
+        }
         add(RecordKind::Evidence, evidence);
+
+        if (fact.listingOfLink && listingIdOpt) {
+            auto link = anchor(fact.listingOfLink->id);
+            setMember(link, "origin", stringValue(fact.origin));
+            setMember(link, "from", stringValue(*listingIdOpt));
+            setMember(link, "relation", stringValue("listing-of"));
+            setMember(link, "to", stringValue(subjectId));
+            setMember(link, "state", stringValue("accepted"));
+            setMember(link, "rule", stringValue("org.muzaiten.extension-observation/1"));
+            setMember(link, "at", makeAt());
+            Value::Array supersedes;
+            supersedes.reserve(fact.listingOfLink->supersedes.size());
+            for (const auto &parent : fact.listingOfLink->supersedes)
+                supersedes.push_back(stringValue(parent));
+            setMember(link, "supersedes", Value{std::move(supersedes)});
+            Value::Array cites;
+            cites.push_back(stringValue(fact.evidence));
+            setMember(link, "cites", Value{std::move(cites)});
+            add(RecordKind::Link, link);
+        }
+
+        for (const auto &entry : fact.identifiedByLinks) {
+            auto link = anchor(entry.linkId);
+            setMember(link, "origin", stringValue(fact.origin));
+            setMember(link, "from", stringValue(entry.from));
+            setMember(link, "relation", stringValue("identified-by"));
+            setMember(link, "to", stringValue(entry.key));
+            setMember(link, "state", stringValue("candidate"));
+            setMember(link, "rule", stringValue("org.muzaiten.extension-observation/1"));
+            setMember(link, "at", makeAt());
+            setMember(link, "supersedes", Value{Value::Array{}});
+            Value::Array cites;
+            cites.push_back(stringValue(fact.evidence));
+            setMember(link, "cites", Value{std::move(cites)});
+            add(RecordKind::Link, link);
+        }
     } catch (const CodecError &) {
         return std::unexpected(ObservationError{ObservationError::InvalidRecord});
     }

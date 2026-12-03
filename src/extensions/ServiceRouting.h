@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/MediaRef.h"
+#include "extensions/CatalogueObservation.h"
 #include "extensions/ExtensionTypes.h"
 
 #include <QHash>
@@ -10,8 +11,10 @@
 #include <QVector>
 #include <memory>
 #include <optional>
+#include <string>
 
 struct Track;
+namespace muzaiten::domain { class CoreStore; }
 
 struct ExtensionRouteEntry {
     QString id;
@@ -27,18 +30,24 @@ struct ExtensionRouteEntry {
     QString activeConnectionId;
     QString activeAccountId;
     QStringList activeAccountConnectionIds;
+    QStringList connectedAccountIds;
     QHash<QString, QString> accountPinsByConnection;
 
     bool isEligibleForPlayback() const { return valid && enabled && grantedMediaResolve; }
     bool isDisabledPlaybackProvider() const { return valid && declaresMediaResolve && !isEligibleForPlayback(); }
     QString primaryService() const { return services.isEmpty() ? QString{} : services.first(); }
+    QStringList eligibleAccounts() const;
+    bool hasAccountConnections() const
+    {
+        return usesConnections || !activeConnectionId.isEmpty() || !eligibleAccounts().isEmpty();
+    }
     std::optional<ExtensionServiceItem> serviceItemFor(QStringView subjectKind) const;
     std::optional<ExtensionServiceItem> playableServiceItem() const;
     bool operator==(const ExtensionRouteEntry &) const = default;
 };
 
 struct ServiceRouteResult {
-    enum class Status { Routed, Ambiguous, ExtensionDisabled, ConnectionsLoading, AccountNotSignedIn, NoProvider };
+    enum class Status { Routed, Ambiguous, ExtensionDisabled, ConnectionsLoading, AccountNotSignedIn, ChooseAccount, NoProvider };
     Status status = Status::NoProvider;
     QString extensionId;
     QString connectionId;
@@ -47,6 +56,22 @@ struct ServiceRouteResult {
     QStringList candidates;
     QString message;
     bool operator==(const ServiceRouteResult &) const = default;
+};
+
+struct DerivedPlaybackRefs {
+    ExtensionCatalogue::Reference subjectRef;
+    ExtensionCatalogue::Reference listingRef;
+};
+
+struct ExtensionObservationMatch {
+    std::string recordingId;
+    std::string listingId;
+    std::optional<ExtensionCatalogue::ObservationScope> scope;
+    QString account;
+    bool collisionRefused = false;
+    bool fromHeldListing = false;
+
+    bool found() const { return !recordingId.empty(); }
 };
 
 // Immutable snapshot of manifest-declared service routing built by ExtensionHost.
@@ -67,11 +92,13 @@ public:
     ServiceRouteResult routeAccountListing(const QString &service, const QString &key,
                                            const QString &owningExtensionId = {},
                                            const QString &owningAccountId = {},
-                                           const QString &instance = {}) const;
+                                           const QString &instance = {},
+                                           const QString &savedAccountPin = {}) const;
     enum class TrackUse { Playback, ExtensionAction };
     ServiceRouteResult routeTrack(const Track &track, TrackUse use = TrackUse::Playback) const;
     QString playbackWaitReason(const Track &track, const ServiceRouteResult &route) const;
     QString artworkConnection(const ServiceRouteResult &route) const;
+    DerivedPlaybackRefs derivePlaybackRefs(const QString &extensionId, const QString &itemKey) const;
 
     // An empty pin permits the ordinary route. A nonempty pin must belong to the active account.
     std::optional<QString> connectionForAccountPin(const QString &extensionId, const QString &pin) const;
@@ -95,7 +122,8 @@ private:
                                                const QString &owningExtensionId,
                                                const QString &owningAccountId,
                                                const QString &instance,
-                                               bool requirePlayback) const;
+                                               bool requirePlayback,
+                                               const QString &savedAccountPin = {}) const;
 
     ConnectionStorage m_connectionStorage = ConnectionStorage::Loaded;
     QVector<ExtensionRouteEntry> m_extensions;
@@ -106,5 +134,24 @@ private:
     QHash<QString, QVector<qsizetype>> m_actionDisabledByService;
     QHash<QString, QString> m_preferredRoutes;
 };
+
+ExtensionObservationMatch resolveExtensionObservation(
+    const muzaiten::domain::CoreStore &core,
+    const ServiceRoutingTable &routing,
+    const Track &track);
+
+ExtensionObservationMatch resolveExtensionObservation(
+    const muzaiten::domain::CoreStore &core,
+    const ServiceRoutingTable &routing,
+    const MediaRef &ref,
+    const QString &connectionPin = {});
+
+std::optional<std::string> resolveCatalogueItemObservation(
+    const muzaiten::domain::CoreStore &core,
+    const ServiceRoutingTable &routing,
+    const ExtensionCatalogue::Session &session,
+    const ExtensionCatalogue::Item &item,
+    muzaiten::musicdata::RecordKind recordKind,
+    bool *collisionRefused = nullptr);
 
 Q_DECLARE_METATYPE(std::shared_ptr<const ServiceRoutingTable>)

@@ -27,7 +27,7 @@ struct Source {
     ReportedScope reportedScope = ReportedScope::Unspecified;
 };
 struct Credit {
-    Source artist;
+    std::optional<Source> artist;
     QString name;
     std::optional<QString> join;
 };

@@ -19,7 +19,7 @@ enum class PlaylistItemStatus {
 };
 
 struct ListingRouteFailure {
-    enum class Kind { None, Ambiguous, ExtensionDisabled, AccountNotSignedIn, NoProvider };
+    enum class Kind { None, Ambiguous, ExtensionDisabled, AccountNotSignedIn, ChooseAccount, NoProvider };
     Kind kind = Kind::None;
     QString service;
     QString extensionId;
