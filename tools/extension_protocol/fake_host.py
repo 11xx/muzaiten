@@ -430,9 +430,10 @@ class FakeHost:
         wire_id = req["id"]
         method = req["method"]
         params = req["params"]
+        post_reply_scope: tuple[str, int] | None = None
         try:
             if method == "connections.open":
-                reply_body = self._serve_connections_open(params)
+                reply_body, post_reply_scope = self._serve_connections_open(params)
             elif method == "secrets.get":
                 reply_body = self._serve_secrets_get(params)
             elif method == "secrets.put":
@@ -454,19 +455,24 @@ class FakeHost:
             return
         try:
             self._send_frame({"v": self.registry["transport"]["protocol_version"], "type": "reply", "id": wire_id, **reply_body})
+            if post_reply_scope is not None:
+                with self._cond:
+                    self.active_connection = post_reply_scope
+                    self.connections_open_done.set()
+                    self._cond.notify_all()
         except (BrokenPipeError, OSError, WireViolation) as exc:
             if isinstance(exc, WireViolation):
                 with self._cond:
                     self.violations.append(exc)
                     self._cond.notify_all()
 
-    def _serve_connections_open(self, params: dict[str, Any]) -> dict[str, Any]:
+    def _serve_connections_open(self, params: dict[str, Any]) -> tuple[dict[str, Any], tuple[str, int] | None]:
         account = params.get("account")
         name = params.get("name", "")
         if not isinstance(account, str) or not account or len(account.encode("utf-8")) > 512:
-            return {"error": {"code": "invalid_connection"}}
+            return {"error": {"code": "invalid_connection"}}, None
         if not isinstance(name, str) or len(name) > 80:
-            return {"error": {"code": "invalid_connection"}}
+            return {"error": {"code": "invalid_connection"}}, None
 
         # Optional deterministic pause while connections.open is in flight
         self.connections_open_inflight.set()
@@ -487,9 +493,6 @@ class FakeHost:
             if self.active_connection is not None and self.active_connection != new_scope:
                 old_scope = self.active_connection
             self._account_to_conn[account] = new_scope
-            self.active_connection = new_scope
-            self.connections_open_done.set()
-            self._cond.notify_all()
 
         if old_scope is not None:
             self._send_frame({
@@ -498,7 +501,7 @@ class FakeHost:
                 "name": "connection.retired",
                 "data": {"connection": old_scope[0], "generation": old_scope[1]},
             })
-        return {"result": {"connection": new_scope[0], "generation": new_scope[1]}}
+        return {"result": {"connection": new_scope[0], "generation": new_scope[1]}}, new_scope
 
     def _find_cred(self, cid: str, scope_obj: tuple[str, int] | None) -> tuple[dict[str, Any] | None, CredentialRecord | None]:
         decl = next((c for c in self.manifest.get("credentials", []) if c["id"] == cid), None)
