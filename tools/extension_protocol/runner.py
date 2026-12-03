@@ -126,6 +126,7 @@ class ConformanceRunner:
 
         self.declared_caps = set(self.manifest.get("capabilities", [])) | set(self.manifest.get("optional_capabilities", []))
         self.all_grants = sorted(self.declared_caps)
+        self._registry_methods = {m["name"] for m in self.registry["methods"]}
 
     def check_full_coverage(self) -> list[str]:
         """Verify every declared capability in the manifest has scenario coverage."""
@@ -727,14 +728,15 @@ class ConformanceRunner:
                     duration_ms=round((time.monotonic() - c0) * 1000.0, 2),
                 )
             except WireViolation as exc:
+                safe_method = exc.method if exc.method in self._registry_methods else None
                 return CaseVerdict(
                     phase=phase,
                     case=case_name,
                     passed=False,
                     duration_ms=round((time.monotonic() - c0) * 1000.0, 2),
                     diagnostic_code=exc.code,
-                    method=exc.method,
-                    detail=exc.message,
+                    method=safe_method,
+                    detail=exc.code,
                 )
             except Exception as exc:  # noqa: BLE001
                 return CaseVerdict(

@@ -627,6 +627,56 @@ class RunnerSelfTests(unittest.TestCase):
                 self.assertFalse(rep.passed)
                 self.assertEqual(rep.cases[0].diagnostic_code, "WIRE_SECRET_LEAK")
 
+    def test_fix_report_leak(self) -> None:
+        sentinel = self.scenario["leak_sentinels"]["synthetic_secret"]
+        eng = runner.ConformanceRunner(
+            registry=self.registry,
+            manifest=self.scenario["manifest"],
+            argv=[sys.executable, "-IB", str(FAKE_HELPER_PATH), "--fault", "leak-invalid-v"],
+            scenario=self.scenario,
+            net_sandbox="none",
+        )
+        report = eng.run(mode="smoke")
+        self.assertFalse(report.passed)
+        serialized = json.dumps([
+            {"code": v.diagnostic_code, "method": v.method, "detail": v.detail}
+            for v in report.cases
+        ])
+        self.assertNotIn(sentinel, serialized)
+        self.assertEqual(report.cases[0].detail, report.cases[0].diagnostic_code)
+
+        # Sweep diagnostic paths in WireSession: helper-controlled fields must never echo into WireViolation.message.
+        scope = {"connection": "conn-0001", "generation": 1}
+        w = self._ready_session("connections", "catalogue", "media.resolve")
+        probes = [
+            lambda: w.feed_frame("extension_to_host", {"v": sentinel, "type": "log"}),
+            lambda: w.feed_frame("extension_to_host", {"v": 2, "type": sentinel}),
+            lambda: w.feed_frame("extension_to_host", {"v": 2, "type": "request", "id": sentinel, "method": "connections.open", "deadline_ms": 4000, "params": {}}),
+            lambda: w.feed_frame("extension_to_host", {"v": 2, "type": "request", "id": 1, "method": sentinel, "deadline_ms": 4000, "params": {}}),
+            lambda: w.feed_frame("extension_to_host", {"v": 2, "type": "notify", "name": sentinel, "data": {}}),
+        ]
+        for idx, probe in enumerate(probes):
+            with self.subTest(probe=idx):
+                with self.assertRaises(wire.WireViolation) as ctx:
+                    probe()
+                self.assertNotIn(sentinel, ctx.exception.message)
+
+        # Error replies with sentinel in code, connection, or retry_after_ms must not echo sentinel.
+        w.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 1, "method": "catalogue.page", "deadline_ms": 8000, "params": {**scope, "destination": "discover"}})
+        with self.assertRaises(wire.WireViolation) as ctx:
+            w.feed_frame("extension_to_host", {"v": 2, "type": "reply", "id": 1, "error": {"code": sentinel}})
+        self.assertNotIn(sentinel, ctx.exception.message)
+
+        w.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 2, "method": "catalogue.page", "deadline_ms": 8000, "params": {**scope, "destination": "discover"}})
+        with self.assertRaises(wire.WireViolation) as ctx:
+            w.feed_frame("extension_to_host", {"v": 2, "type": "reply", "id": 2, "error": {"code": "rate_limited", "retry_after_ms": sentinel}})
+        self.assertNotIn(sentinel, ctx.exception.message)
+
+        w.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 3, "method": "catalogue.page", "deadline_ms": 8000, "params": {**scope, "destination": "discover"}})
+        with self.assertRaises(wire.WireViolation) as ctx:
+            w.feed_frame("extension_to_host", {"v": 2, "type": "reply", "id": 3, "error": {"code": "busy", "connection": sentinel, "generation": 1}})
+        self.assertNotIn(sentinel, ctx.exception.message)
+
 
 if __name__ == "__main__":
     unittest.main()

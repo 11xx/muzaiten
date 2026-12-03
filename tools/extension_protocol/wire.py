@@ -566,7 +566,7 @@ class WireSession:
         try:
             text = raw.decode("utf-8")
         except UnicodeDecodeError as exc:
-            raise WireViolation("WIRE_INVALID_UTF8", f"frame is not valid UTF-8: {exc}") from exc
+            raise WireViolation("WIRE_INVALID_UTF8", "frame is not valid UTF-8") from exc
         try:
             obj = json.loads(text, parse_constant=_reject_json_constant)
         except json.JSONDecodeError as exc:
@@ -593,18 +593,18 @@ class WireSession:
 
         ftype = msg.get("type")
         if ftype not in ("hello", "request", "reply", "cancel", "notify", "event", "ack", "log"):
-            raise WireViolation("WIRE_UNKNOWN_FRAME_TYPE", f"unknown frame type {ftype!r}")
+            raise WireViolation("WIRE_UNKNOWN_FRAME_TYPE", "unknown frame type")
 
         if ftype != "reply" and raw_len > self.transport["default_line_bytes"]:
             raise WireViolation("WIRE_OVERSIZED_DEFAULT_LINE",
-                                f"non-reply frame size {raw_len} exceeds default limit")
+                                "non-reply frame size exceeds default limit")
 
         if ftype == "hello":
             self._handle_hello(direction, msg)
             return msg
 
         if self.host_hello is None or self.extension_hello is None:
-            raise WireViolation("WIRE_HELLO_REQUIRED", f"frame {ftype!r} received before hello completed")
+            raise WireViolation("WIRE_HELLO_REQUIRED", "frame received before hello completed")
 
         if ftype == "request":
             self._handle_request(direction, msg)
@@ -700,7 +700,7 @@ class WireSession:
             raise WireViolation("WIRE_HELLO_MISMATCH", "extension hello features must be an object")
         for fk, fv in feats.items():
             if fk not in self.offered_features or not _is_int(fv) or fv != self.offered_features[fk]:
-                raise WireViolation("WIRE_HELLO_MISMATCH", f"extension selected unoffered feature {fk!r}={fv!r}")
+                raise WireViolation("WIRE_HELLO_MISMATCH", "extension selected unoffered feature")
         self.negotiated_features = dict(feats)
 
         # Methods subset + mandatory check
@@ -714,7 +714,7 @@ class WireSession:
             sel_set = set(selected)
             unoffered = sel_set - self.offered_methods[dkey]
             if unoffered:
-                raise WireViolation("WIRE_HELLO_MISMATCH", f"extension selected unoffered methods: {sorted(unoffered)}")
+                raise WireViolation("WIRE_HELLO_MISMATCH", "extension selected unoffered methods")
             self.negotiated_methods[dkey] = sel_set
 
         for cname in sorted(self.granted):
@@ -731,22 +731,20 @@ class WireSession:
 
     def _validate_wire_id(self, value: Any) -> int:
         if not _is_int(value) or not (1 <= value <= self.transport["max_safe_id"]):
-            raise WireViolation("WIRE_INVALID_ID", f"id {value!r} outside 1..{self.transport['max_safe_id']}")
+            raise WireViolation("WIRE_INVALID_ID", "wire id outside valid range")
         return value
 
     def _handle_request(self, direction: str, msg: dict[str, Any]) -> None:
         wire_id = self._validate_wire_id(msg.get("id"))
         state = self.directions[direction]
         if wire_id <= state.last_id:
-            raise WireViolation("WIRE_ID_NOT_INCREASING",
-                                f"request id {wire_id} is not strictly greater than {state.last_id}")
+            raise WireViolation("WIRE_ID_NOT_INCREASING", "request id is not strictly increasing")
         if state.active_slots() >= self.transport["max_inflight_per_direction"]:
-            raise WireViolation("WIRE_INFLIGHT_LIMIT",
-                                f"in-flight limit {self.transport['max_inflight_per_direction']} exceeded")
+            raise WireViolation("WIRE_INFLIGHT_LIMIT", "in-flight limit exceeded")
 
         method_name = msg.get("method")
         if not isinstance(method_name, str) or method_name not in self.methods_by_name:
-            raise WireViolation("WIRE_UNKNOWN_METHOD", f"unknown RPC method {method_name!r}")
+            raise WireViolation("WIRE_UNKNOWN_METHOD", "unknown RPC method")
         method = self.methods_by_name[method_name]
         if method["direction"] != direction:
             raise WireViolation("WIRE_WRONG_DIRECTION",
@@ -1292,7 +1290,7 @@ class WireSession:
             for k, v in obj.items():
                 if not isinstance(k, str) or k.lower() in SECRET_KEY_NAMES:
                     raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE",
-                                        f"disallowed secret key {k!r} in report_context",
+                                        "disallowed secret key in report_context",
                                         method="media.resolve")
                 if lease_tok and lease_tok in k:
                     raise WireViolation("WIRE_SECRET_LEAK", "lease token leaked in report_context key",
@@ -1316,7 +1314,7 @@ class WireSession:
             raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "catalogue item requires ref.{service,item,key}",
                                 method=method_name)
         if item.get("subject_kind") not in CATALOGUE_SUBJECT_KINDS:
-            raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", f"invalid subject_kind {item.get('subject_kind')!r}",
+            raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "invalid subject_kind",
                                 method=method_name)
         if not isinstance(item.get("fields"), dict):
             raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "catalogue item requires fields object", method=method_name)
@@ -1405,11 +1403,11 @@ class WireSession:
                                         method=call.method)
                 code = err.get("code")
                 if code in self.retired_v1_codes:
-                    raise WireViolation("WIRE_RETIRED_V1_ERROR", f"retired v1 error {code!r} in per-ref error",
+                    raise WireViolation("WIRE_RETIRED_V1_ERROR", "retired v1 error in per-ref error",
                                         method=call.method)
                 if code not in allowed_per_ref:
                     raise WireViolation("WIRE_INVALID_PER_REF_ERROR",
-                                        f"disallowed per-ref error code {code!r}",
+                                        "disallowed per-ref error code",
                                         method=call.method)
                 self._validate_error_detail(code, err, call.method)
 
@@ -1419,7 +1417,7 @@ class WireSession:
         if reply_scope is not None:
             if call.scope is None or reply_scope != call.scope:
                 raise WireViolation("WIRE_BAD_SCOPE_ECHO",
-                                    f"error reply echoed foreign scope {reply_scope!r}",
+                                    "error reply echoed foreign scope",
                                     method=call.method)
 
         code = error.get("code")
@@ -1427,15 +1425,15 @@ class WireSession:
             raise WireViolation("WIRE_UNKNOWN_ERROR_CODE", "error reply missing string code", method=call.method)
         if code in self.retired_v1_codes:
             raise WireViolation("WIRE_RETIRED_V1_ERROR",
-                                f"retired v1 error code {code!r} is forbidden on protocol 2",
+                                "retired v1 error code is forbidden on protocol 2",
                                 method=call.method)
         if code not in self.errors_by_code:
-            raise WireViolation("WIRE_UNKNOWN_ERROR_CODE", f"unknown error code {code!r}", method=call.method)
+            raise WireViolation("WIRE_UNKNOWN_ERROR_CODE", "unknown error code", method=call.method)
 
         allowed = self._allowed_errors_for(call.method, call.scoped)
         if code not in allowed:
             raise WireViolation("WIRE_DISALLOWED_METHOD_ERROR",
-                                f"error code {code!r} is not allowed for {call.method} (scoped={call.scoped})",
+                                f"error code is not allowed for {call.method}",
                                 method=call.method)
         self._validate_error_detail(code, error, call.method)
         if call.method == "accounts.switch" and call.switch_id:
@@ -1454,7 +1452,7 @@ class WireSession:
             fspec = fields["retry_after_ms"]
             if not _is_int(val) or not (fspec["min"] <= val <= fspec["max"]):
                 raise WireViolation("WIRE_INVALID_ERROR_DETAIL",
-                                    f"rate_limited.retry_after_ms={val!r} outside {fspec['min']}..{fspec['max']}",
+                                    "rate_limited.retry_after_ms out of range",
                                     method=method_name)
         if code in ("credential_invalid", "credential_expired"):
             cred = error.get("credential")
@@ -1480,11 +1478,11 @@ class WireSession:
         frame_key = f"notify:{name}"
         frame = self.frames_by_name.get(frame_key)
         if frame is None:
-            raise WireViolation("WIRE_BAD_NOTIFY_SHAPE", f"unknown notification {name!r}")
+            raise WireViolation("WIRE_BAD_NOTIFY_SHAPE", "unknown notification")
         if frame["direction"] != direction:
-            raise WireViolation("WIRE_WRONG_DIRECTION", f"notify {name!r} sent in wrong direction")
+            raise WireViolation("WIRE_WRONG_DIRECTION", "notify sent in wrong direction")
         if frame["capability"] != "core" and frame["capability"] not in self.granted:
-            raise WireViolation("WIRE_METHOD_NOT_NEGOTIATED", f"notify {name!r} requires grant {frame['capability']!r}")
+            raise WireViolation("WIRE_METHOD_NOT_NEGOTIATED", "notify capability is not granted")
 
         scope = _extract_scope(data)
         self.scan_sentinels(f"notify:{name}", data)

@@ -196,6 +196,8 @@ class FakeHelper:
 
         if self.fault == "leak-log":
             self._emit({"v": 2, "type": "log", "level": "info", "message": f"debug {SENTINEL_VALUE}"})
+        if self.fault == "leak-invalid-v":
+            self._emit({"v": SENTINEL_VALUE, "type": "log"})
         if self.fault == "leak-stderr":
             sys.stderr.write(f"stderr debug {SENTINEL_VALUE}\n")
             sys.stderr.flush()

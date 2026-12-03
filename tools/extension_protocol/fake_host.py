@@ -1024,7 +1024,7 @@ class FakeHost:
         elif mime == "image/jpeg" and not data.startswith(b"\xff\xd8\xff"):
             raise WireViolation("ARTWORK_BAD_MAGIC", "staged file does not have JPEG signature")
         elif mime not in ("image/png", "image/jpeg"):
-            raise WireViolation("ARTWORK_BAD_MIME", f"disallowed artwork mime {mime!r}")
+            raise WireViolation("ARTWORK_BAD_MIME", "disallowed artwork mime")
         self.session.scan_sentinels("staged_artwork", data)
         return staged
 
