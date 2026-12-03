@@ -739,11 +739,29 @@ class FakeHelper:
     def _handle_auth_answer(self, req_id: int, params: dict[str, Any]) -> None:
         flow = params.get("flow", "")
         ticket = params.get("ticket", "")
+        if self.fault == "auth-continue-noop":
+            self._reply_ok(req_id, {**self._scope_obj(), "ticket": ticket, "accepted": True, "continue": True})
+            return
         fstate = self._auth_flows.get(flow)
         if fstate is None or fstate["ticket"] != ticket:
             self._reply_err(req_id, "stale_interaction")
             return
         if fstate["step"] == 1:
+            if self.fault == "auth-continue-no-loopback":
+                rep = self._call_reverse("auth.interaction", {
+                    **self._scope_obj(),
+                    "flow": flow,
+                    "kind": "confirm",
+                    "purpose": "Confirm synthetic sign-in without loopback",
+                    "expires_in_ms": 60000,
+                })
+                if "result" not in rep:
+                    self._reply_err(req_id, "interaction_unavailable")
+                    return
+                fstate["step"] = 2
+                fstate["ticket"] = rep["result"]["ticket"]
+                self._reply_ok(req_id, {**self._scope_obj(), "ticket": ticket, "accepted": True, "continue": True})
+                return
             rep = self._call_reverse("auth.interaction", {
                 **self._scope_obj(),
                 "flow": flow,

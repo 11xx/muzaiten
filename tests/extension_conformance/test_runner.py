@@ -1057,6 +1057,58 @@ class RunnerSelfTests(unittest.TestCase):
             f1.result()
             f2.result()
 
+    def test_fix_auth_continuation(self) -> None:
+        auth_scenario = copy.deepcopy(self.scenario)
+        auth_scenario["auth"]["continue_timeout_ms"] = 120
+        auth_manifest = copy.deepcopy(auth_scenario["manifest"])
+        auth_manifest["capabilities"] = ["auth.interaction", "connections"]
+        auth_manifest["optional_capabilities"] = []
+        for drop_key in ("actions", "credentials", "destinations", "feedback", "limits"):
+            auth_manifest.pop(drop_key, None)
+
+        def run_fault(fault_name: str) -> runner.RunReport:
+            eng = runner.ConformanceRunner(
+                registry=self.registry,
+                manifest=auth_manifest,
+                argv=[sys.executable, "-IB", str(FAKE_HELPER_PATH), "--fault", fault_name],
+                scenario=auth_scenario,
+                net_sandbox="none",
+            )
+            return eng.run(mode="full", phase_filter="auth_secrets_library")
+
+        def run_missing_loopback_handle() -> runner.RunReport:
+            eng = runner.ConformanceRunner(
+                registry=self.registry,
+                manifest=auth_manifest,
+                argv=[sys.executable, "-IB", str(FAKE_HELPER_PATH)],
+                scenario=auth_scenario,
+                net_sandbox="none",
+            )
+            orig_spawn = eng._spawn
+
+            def spawn_without_loopback(*args, **kwargs):
+                host = orig_spawn(*args, **kwargs)
+                host.get_loopback = lambda _ticket: None  # type: ignore[method-assign]
+                return host
+
+            eng._spawn = spawn_without_loopback  # type: ignore[method-assign]
+            return eng.run(mode="full", phase_filter="auth_secrets_library")
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_noop = pool.submit(run_fault, "auth-continue-noop")
+            f_no_lb = pool.submit(run_fault, "auth-continue-no-loopback")
+            f_missing_handle = pool.submit(run_missing_loopback_handle)
+            rep_noop = f_noop.result()
+            rep_no_lb = f_no_lb.result()
+            rep_missing_handle = f_missing_handle.result()
+
+        self.assertFalse(rep_noop.passed, "continuing auth.answer without a next interaction must fail")
+        self.assertEqual(rep_noop.cases[0].diagnostic_code, "CASE_AUTH_CONTINUATION_MISSING")
+        self.assertFalse(rep_no_lb.passed, "second interaction without loopback form must fail form coverage")
+        self.assertEqual(rep_no_lb.cases[0].diagnostic_code, "CASE_AUTH_FORMS_COVERAGE")
+        self.assertFalse(rep_missing_handle.passed, "loopback-wait without loopback handle must fail")
+        self.assertEqual(rep_missing_handle.cases[0].diagnostic_code, "CASE_LOOPBACK_MISSING")
+
 
 if __name__ == "__main__":
     unittest.main()

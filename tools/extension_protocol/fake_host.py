@@ -1180,6 +1180,43 @@ class FakeHost:
     def get_loopback(self, ticket: str) -> LoopbackServerHandle | None:
         return self._loopbacks.get(ticket)
 
+    def get_auth_interaction(self, ticket: str, *, flow: str | None = None) -> dict[str, Any] | None:
+        with self._cond:
+            for item in self.auth_interactions:
+                if item["reply"]["ticket"] == ticket and (flow is None or item["flow"] == flow):
+                    return item
+            return None
+
+    def wait_next_auth_interaction(
+        self,
+        seen_tickets: set[str],
+        *,
+        flow: str,
+        timeout_s: float = 0.5,
+    ) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout_s
+        with self._cond:
+            while not self.violations:
+                for item in self.auth_interactions:
+                    if item["flow"] == flow and item["reply"]["ticket"] not in seen_tickets:
+                        return item
+                if self._eof:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise WireViolation(
+                        "CASE_AUTH_CONTINUATION_MISSING",
+                        "continuing auth.answer was not followed by another auth.interaction",
+                        method="auth.interaction",
+                    )
+                self._cond.wait(timeout=remaining)
+            self._raise_if_violated()
+            raise WireViolation(
+                "HOST_EOF_BEFORE_AUTH_INTERACTION",
+                "helper exited before opening expected auth.interaction",
+                method="auth.interaction",
+            )
+
     def verify_staged_artwork(self, descriptor: dict[str, Any]) -> Path:
         """Verify staged PNG/JPEG path containment, magic bytes, size, sha256, and leak sentinels."""
         rel = descriptor.get("path")

@@ -627,8 +627,14 @@ class ConformanceRunner:
                 if acct_cred is not None and scope is not None:
                     host.send_credential_changed(acct_cred["id"], "updated", revision="rev-2", scope=scope)
 
-            # Auth interaction flow (including text-input and loopback-wait callback)
+            # Auth interaction flow (ticket chain including text-input and loopback-wait callback)
             if "auth.interaction" in self.declared_caps:
+                auth_cfg = self.scenario.get("auth", {})
+                raw_cont_ms = auth_cfg.get("continue_timeout_ms", 500)
+                cont_timeout_s = max(0.05, min(float(raw_cont_ms) / 1000.0, 8.0))
+                max_tickets = int(
+                    next(m for m in self.registry["methods"] if m["name"] == "auth.begin")["limits"]["max_tickets"]
+                )
                 flow_id = "flow-conformance-1"
                 host.active_flow = flow_id
                 begin_id = host.send_request("auth.begin", self._scope_params(host, {"flow": flow_id}))
@@ -636,35 +642,112 @@ class ConformanceRunner:
                 self._assert("result" in begin_rep and begin_rep["result"].get("ticket"),
                              "CASE_AUTH_BEGIN", "auth.begin failed", method="auth.begin")
                 first_tkt = begin_rep["result"]["ticket"]
-                self._assert(len(host.auth_interactions) >= 1,
-                             "CASE_AUTH_TICKET_ORDER", "auth.interaction must precede auth.begin reply")
+                current_meta = host.get_auth_interaction(first_tkt, flow=flow_id)
+                self._assert(current_meta is not None,
+                             "CASE_AUTH_TICKET_ORDER", "auth.interaction must precede auth.begin reply",
+                             method="auth.interaction")
+                assert current_meta is not None
 
-                # Answer first interaction (text-input) with continue chain
-                first_meta = host.auth_interactions[0]
-                if first_meta["kind"] == "text-input":
-                    ans1 = host.call(
-                        "auth.answer",
-                        self._scope_params(host, {"flow": flow_id, "ticket": first_tkt, "outcome": "submitted", "answer": {"value": "user@example.invalid"}}),
-                    )
-                    self._assert("result" in ans1 and ans1["result"].get("accepted") is True,
-                                 "CASE_AUTH_ANSWER_TEXT", "auth.answer text-input failed", method="auth.answer")
+                seen_tickets: set[str] = set()
+                observed_forms: set[str] = set()
+                loopback_exercised = False
 
-                # If helper requested a second ticket (e.g. loopback-wait), exercise invalid + valid HTTP callback
-                if len(host.auth_interactions) >= 2:
-                    tkt2 = host.auth_interactions[1]["reply"]["ticket"]
-                    lb = host.get_loopback(tkt2)
-                    if lb is not None:
+                while True:
+                    tkt = current_meta["reply"]["ticket"]
+                    self._assert(tkt not in seen_tickets,
+                                 "CASE_AUTH_DUPLICATE_TICKET", "duplicate auth interaction ticket",
+                                 method="auth.interaction")
+                    seen_tickets.add(tkt)
+                    kind = current_meta["kind"]
+                    observed_forms.add(kind)
+
+                    if kind == "text-input":
+                        outcome = "submitted"
+                        answer: dict[str, Any] = {"value": "user@example.invalid"}
+                        fail_code = "CASE_AUTH_ANSWER_TEXT"
+                    elif kind == "loopback-wait":
+                        lb = host.get_loopback(tkt)
+                        self._assert(
+                            lb is not None,
+                            "CASE_LOOPBACK_MISSING",
+                            "loopback-wait interaction did not establish a loopback handle",
+                            method="auth.interaction",
+                        )
+                        assert lb is not None
                         bad_status = _http_get_loopback(f"{lb.redirect_uri}?state=wrong-state&code=abc")
                         self._assert(bad_status == 400, "CASE_LOOPBACK_BAD_STATE", f"expected HTTP 400, got {bad_status}")
                         ok_status = _http_get_loopback(f"{lb.redirect_uri}?state={lb.state}&code=valid-code-1")
                         self._assert(ok_status == 204, "CASE_LOOPBACK_GOOD_STATE", f"expected HTTP 204, got {ok_status}")
                         self._assert(lb.result_event.wait(timeout=2.0), "CASE_LOOPBACK_EVENT", "loopback callback not recorded")
-                        ans2 = host.call(
-                            "auth.answer",
-                            self._scope_params(host, {"flow": flow_id, "ticket": tkt2, "outcome": lb.outcome, "answer": lb.answer}),
+                        outcome = lb.outcome or "callback"
+                        answer = lb.answer
+                        loopback_exercised = True
+                        fail_code = "CASE_AUTH_ANSWER_LOOPBACK"
+                    elif kind == "masked-input":
+                        outcome = "submitted"
+                        answer = {"value": "synthetic-masked-value"}
+                        fail_code = "CASE_AUTH_ANSWER"
+                    elif kind == "confirm":
+                        outcome = "confirmed"
+                        answer = {}
+                        fail_code = "CASE_AUTH_ANSWER"
+                    elif kind == "choose":
+                        choices = current_meta["params"].get("choices", [])
+                        self._assert(
+                            isinstance(choices, list) and len(choices) >= 1 and isinstance(choices[0], dict) and "id" in choices[0],
+                            "CASE_AUTH_BAD_CHOICES",
+                            "choose interaction requires non-empty choices",
+                            method="auth.interaction",
                         )
-                        self._assert("result" in ans2 and ans2["result"].get("accepted") is True,
-                                     "CASE_AUTH_ANSWER_LOOPBACK", "auth.answer callback failed", method="auth.answer")
+                        outcome = "chosen"
+                        answer = {"id": choices[0]["id"]}
+                        fail_code = "CASE_AUTH_ANSWER"
+                    elif kind in ("open-url", "device-code"):
+                        outcome = "opened"
+                        answer = {}
+                        fail_code = "CASE_AUTH_ANSWER"
+                    else:
+                        raise WireViolation("CASE_AUTH_UNSUPPORTED_KIND", "unsupported auth interaction kind", method="auth.interaction")
+
+                    ans_params: dict[str, Any] = {"flow": flow_id, "ticket": tkt, "outcome": outcome}
+                    if answer:
+                        ans_params["answer"] = answer
+                    ans = host.call("auth.answer", self._scope_params(host, ans_params))
+                    self._assert(
+                        "result" in ans
+                        and ans["result"].get("accepted") is True
+                        and ans["result"].get("ticket") == tkt,
+                        fail_code,
+                        f"auth.answer failed for {kind}",
+                        method="auth.answer",
+                    )
+                    cont = ans["result"].get("continue", False)
+                    self._assert(isinstance(cont, bool), "CASE_AUTH_BAD_CONTINUE", "auth.answer continue must be boolean", method="auth.answer")
+                    if not cont:
+                        break
+                    self._assert(
+                        len(seen_tickets) < max_tickets,
+                        "CASE_AUTH_CONTINUATION_LIMIT",
+                        "continuing auth.answer exceeded max_tickets",
+                        method="auth.answer",
+                    )
+                    current_meta = host.wait_next_auth_interaction(seen_tickets, flow=flow_id, timeout_s=cont_timeout_s)
+
+                expected_forms = set(auth_cfg.get("forms", []))
+                missing_forms = expected_forms - observed_forms
+                self._assert(
+                    not missing_forms,
+                    "CASE_AUTH_FORMS_COVERAGE",
+                    "auth flow did not exercise declared scenario forms",
+                    method="auth.interaction",
+                )
+                if "loopback-wait" in expected_forms:
+                    self._assert(
+                        loopback_exercised,
+                        "CASE_LOOPBACK_MISSING",
+                        "declared loopback-wait form did not complete loopback callback proof",
+                        method="auth.interaction",
+                    )
 
             # Exercise helper-originated library.read / library.command / secrets.* via scenario trigger
             trigger = self.scenario.get("reverse_rpc_trigger")
