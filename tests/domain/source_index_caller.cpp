@@ -3413,6 +3413,7 @@ int publicationRuntime(int argc, char **argv)
     std::string edit;
     if (operation == "--rating-publication-restart") {
         edit = argv[4];
+        runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
     } else if (operation == "--rating-publication-review") {
         edit = argv[5];
         const auto file = QString::fromUtf8(argv[4]);

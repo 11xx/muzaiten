@@ -4,6 +4,7 @@ from contextlib import closing
 import base64
 import fcntl
 import hashlib
+import itertools
 import json
 import os
 from pathlib import Path
@@ -207,7 +208,7 @@ def check_review(root, case):
     anchor, copy = media / "a.flac", media / "b.flac"
     mbid = "00000000-0000-4000-8000-000000000471" if case.startswith("pending-mbid") else None
     moved_copy = case.startswith("move-replacement")
-    create(anchor, "flac", cover, mbid, frequency=617 if moved_copy else 459)
+    create(anchor, "flac", cover, mbid, frequency=617)
     if case not in ("keep-late", "stamps"):
         create(copy, "flac", cover, mbid, positioned=case == "replacement")
     generation = run(caller, "--rating-publication-init", profile, media).decode().splitlines()[-1]
@@ -335,16 +336,17 @@ def check(root):
     profile, media = root / "profile", root / "media"
     media.mkdir()
     cover = write_cover(root)
+    next_freq = itertools.count(401, 13)
     tracks = {media / f"fixture.{suffix}": codec for suffix, codec in
               (("flac", "flac"), ("mp3", "libmp3lame"), ("opus", "libopus"))}
     for path, codec in tracks.items():
-        create(path, codec, cover)
+        create(path, codec, cover, frequency=next(next_freq))
     blocked = media / "locked.flac"
-    create(blocked, "flac", cover)
+    create(blocked, "flac", cover, frequency=next(next_freq))
     blocked.chmod(0o440)
     multi_a, multi_b, multi_locked = (media / f"group-{part}.flac" for part in ("a", "b", "locked"))
     for file in (multi_a, multi_b, multi_locked):
-        create(file, "flac", cover)
+        create(file, "flac", cover, frequency=next(next_freq))
     multi_locked.chmod(0o440)
     multi_saved = digest(multi_locked)
     saved = {file: (inspect(file), audio(file), digest(file)) for file in [*tracks, blocked]}
@@ -423,12 +425,12 @@ def check(root):
     print("One recording edit published both accepted writable copies, blocked the read-only copy, and left the candidate unchanged")
 
     late_anchor = media / "late-anchor.flac"
-    create(late_anchor, "flac", cover)
+    create(late_anchor, "flac", cover, frequency=next(next_freq))
     run(caller, "--rating-publication-rescan", profile, generation, media)
     edit, report = rate(profile, generation, late_anchor, 87)
     assert b"state 12\n" in report
     late = media / "late-arrival.flac"
-    create(late, "flac", cover)
+    create(late, "flac", cover, frequency=next(next_freq))
     untouched = digest(late)
     run(caller, "--rating-publication-rescan", profile, generation, media)
     run(caller, "--rating-publication-pair", profile, generation, late_anchor, late)
@@ -446,11 +448,11 @@ def check(root):
     for resolution in ("Apply correction", "Keep file", "Refuse stale correction"):
         slug = resolution.split(" ")[0].lower()
         anchor, target = (media / f"split-{slug}-{name}.flac" for name in ("anchor", "target"))
-        create(anchor, "flac", cover)
+        create(anchor, "flac", cover, frequency=next(next_freq))
         if resolution == "Apply correction":
-            create(target, "flac", cover, raw_rating=("FMPS_RATING=0.8500",))
+            create(target, "flac", cover, raw_rating=("FMPS_RATING=0.8500",), frequency=next(next_freq))
         else:
-            create(target, "flac", cover)
+            create(target, "flac", cover, frequency=next(next_freq))
         saved_target = (inspect(target), audio(target))
         run(caller, "--rating-publication-rescan", profile, generation, media)
         run(caller, "--rating-publication-pair", profile, generation, anchor, target)
@@ -475,7 +477,7 @@ def check(root):
 
     anchor, target = (media / f"later-rating-{name}.flac" for name in ("anchor", "target"))
     for file in (anchor, target):
-        create(file, "flac", cover)
+        create(file, "flac", cover, frequency=next(next_freq))
     run(caller, "--rating-publication-rescan", profile, generation, media)
     run(caller, "--rating-publication-pair", profile, generation, anchor, target)
     _, report = rate(profile, generation, anchor, 87)
@@ -488,7 +490,7 @@ def check(root):
 
     supported = [media / f"independent-{part}.flac" for part in ("a", "b", "c")]
     for file in supported:
-        create(file, "flac", cover)
+        create(file, "flac", cover, frequency=next(next_freq))
     run(caller, "--rating-publication-rescan", profile, generation, media)
     for first, second in ((0, 1), (0, 2), (1, 2)):
         run(caller, "--rating-publication-pair", profile, generation, supported[first], supported[second])
@@ -501,8 +503,9 @@ def check(root):
 
     for marker in ("before-scan", "rescan"):
         selected, replacement = media / f"held-{marker}.flac", root / f"replacement-{marker}.flac"
-        create(selected, "flac", cover, "00000000-0000-4000-8000-000000000441")
-        create(replacement, "flac", cover, "00000000-0000-4000-8000-000000000442")
+        held_freq = next(next_freq)
+        create(selected, "flac", cover, "00000000-0000-4000-8000-000000000441", frequency=held_freq)
+        create(replacement, "flac", cover, "00000000-0000-4000-8000-000000000442", frequency=held_freq)
         stat_selected = selected.stat()
         assert replacement.stat().st_size == stat_selected.st_size
         os.utime(replacement, ns=(stat_selected.st_atime_ns, stat_selected.st_mtime_ns))
